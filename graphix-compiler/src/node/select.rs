@@ -1390,7 +1390,10 @@ impl Update for Select {
                     .map(Type::resolve_tvars)
                     .filter(|t| {
                         !t.is_uninhabited()
-                            && !matches!(t, Type::TVar(_) | Type::Rigid(_))
+                            && !matches!(
+                                t,
+                                Type::TVar(_) | Type::Rigid(_) | Type::Scheme(_)
+                            )
                     })
                     .unwrap_or_else(|| tested.clone()),
                 false => tested.clone(),
@@ -1503,7 +1506,7 @@ impl Select {
                     Type::Set(ms) => &ms[..],
                     t => std::slice::from_ref(t),
                 };
-                let decided = |m: &&Type| bounds::cells_in(m).is_empty();
+                let decided = |m: &&Type| bounds::var_addrs_in(m).is_empty();
                 let tests = self.arms.iter().filter(|(p, _)| p.explicit_type_predicate);
                 tests.map(|(p, _)| &p.type_predicate).find_map(|written| {
                     let test = bounds::written_test(written);

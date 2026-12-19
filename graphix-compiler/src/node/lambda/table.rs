@@ -13,8 +13,8 @@ use crate::{
     node::{error::QopExtends, pattern::StructPatternNode, select::ArmDiscriminants},
     stack::ensure_sufficient,
     typ::{
-        FnType, ResolvedRef, RigidGroupId, TVar, Type, bounds, tvar::current_level,
-        unskolemize_reachable_cells_memo,
+        FnType, ResolvedRef, RigidGroupId, SchemeRemapMap, TVar, Type, bounds,
+        seal_reachable_cells_memo, tvar::current_level, unskolemize_reachable_cells_memo,
     },
 };
 use ahash::{AHashMap, AHashSet};
@@ -82,7 +82,7 @@ pub struct DefTable {
     /// scheme's cell each copies: an instance's call is an instance of
     /// that copy as the instance has it. Not imaged: a restored
     /// definition's calls find their instances' types again.
-    copies: AHashMap<ExprId, Box<[(usize, TVar)]>>,
+    copies: AHashMap<ExprId, Box<[(usize, Type)]>>,
     /// Which parameters the body's text writes, by position
     /// ([`Self::written`]): read off the body by its first instance.
     written: OnceLock<Box<[bool]>>,
@@ -142,9 +142,16 @@ impl Captured {
     }
 }
 
-/// One instance's cell map, shared with the lambdas its body defines:
-/// their own instances read the enclosing body's cells through it.
-pub(super) type Known = SArc<Mutex<AHashMap<usize, TVar>>>;
+/// One instance's cell and scheme-graph map, shared with the lambdas its body
+/// defines: their own instances read the enclosing body's cells and specialized
+/// inner schemes through it.
+#[derive(Debug, Default, Clone)]
+pub(super) struct KnownMap {
+    pub(super) cells: AHashMap<usize, TVar>,
+    pub(super) schemes: SchemeRemapMap,
+}
+
+pub(super) type Known = SArc<Mutex<KnownMap>>;
 
 /// What a definition's instances substitute: its table and, for a lambda
 /// defined in an instance, the enclosing instance's map, through which
@@ -299,38 +306,63 @@ impl DefTable {
 
     /// Replace every `Type::Rigid(r)` of `group_id` inside `self` (and nested
     /// lambda tables + reachable cells) with `Type::TVar(replacement[r.slot()])`.
-    pub(super) fn unskolemize(&mut self, group_id: RigidGroupId, replacement: &[TVar]) {
+    pub(super) fn unskolemize(
+        &mut self,
+        group_id: RigidGroupId,
+        replacement: &[TVar],
+        graphs: &mut SchemeRemapMap,
+    ) {
         let mut memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
         for t in self.types.values_mut() {
-            if let Some(u) = t.unskolemize_memo(group_id, replacement, &mut memo) {
+            if let Some(u) = t.unskolemize_memo(group_id, replacement, graphs, &mut memo)
+            {
                 *t = u;
             }
         }
         for ft in self.ftypes.values_mut() {
-            if let Some(u) = ft.unskolemize_memo(group_id, replacement, &mut memo) {
+            if let Some(u) = ft.unskolemize_memo(group_id, replacement, graphs, &mut memo)
+            {
                 *ft = Gc::new(u);
             }
         }
         for ts in self.aux.values_mut() {
             for t in ts.iter_mut() {
-                if let Some(u) = t.unskolemize_memo(group_id, replacement, &mut memo) {
+                if let Some(u) =
+                    t.unskolemize_memo(group_id, replacement, graphs, &mut memo)
+                {
                     *t = u;
                 }
             }
         }
         for t in self.formals.iter_mut() {
-            if let Some(u) = t.unskolemize_memo(group_id, replacement, &mut memo) {
+            if let Some(u) = t.unskolemize_memo(group_id, replacement, graphs, &mut memo)
+            {
                 *t = u;
             }
         }
+        for pairs in self.copies.values_mut() {
+            for (_, t) in pairs.iter_mut() {
+                if let Some(u) =
+                    t.unskolemize_memo(group_id, replacement, graphs, &mut memo)
+                {
+                    *t = u;
+                }
+            }
+        }
         for child in self.lambdas.values_mut() {
-            if let Some(u) = child.unskolemized_memo(group_id, replacement, &mut memo) {
+            if let Some(u) =
+                child.unskolemized_memo(group_id, replacement, graphs, &mut memo)
+            {
                 *child = SArc::new(u);
             }
         }
         let mut extra_cells: LPooled<Vec<TVar>> = LPooled::take();
         for pairs in self.copies.values() {
-            extra_cells.extend(pairs.iter().map(|(_, tv)| tv.clone()));
+            for (_, t) in pairs.iter() {
+                if let Type::TVar(tv) = t {
+                    extra_cells.push(tv.clone());
+                }
+            }
         }
         let fn_roots: SmallVec<[Type; 4]> =
             self.ftypes.values().map(|ft| Type::Fn(ft.clone())).collect();
@@ -342,6 +374,7 @@ impl DefTable {
             &extra_cells,
             group_id,
             replacement,
+            graphs,
             &mut memo,
         );
     }
@@ -352,20 +385,26 @@ impl DefTable {
         &self,
         group_id: RigidGroupId,
         replacement: &[TVar],
+        graphs: &mut SchemeRemapMap,
     ) -> Option<Self> {
         let mut memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
-        self.unskolemized_memo(group_id, replacement, &mut memo)
+        self.unskolemized_memo(group_id, replacement, graphs, &mut memo)
     }
 
     fn unskolemized_memo(
         &self,
         group_id: RigidGroupId,
         replacement: &[TVar],
+        graphs: &mut SchemeRemapMap,
         memo: &mut AHashMap<usize, Option<Type>>,
     ) -> Option<Self> {
         let mut extra_cells: LPooled<Vec<TVar>> = LPooled::take();
         for pairs in self.copies.values() {
-            extra_cells.extend(pairs.iter().map(|(_, tv)| tv.clone()));
+            for (_, t) in pairs.iter() {
+                if let Type::TVar(tv) = t {
+                    extra_cells.push(tv.clone());
+                }
+            }
         }
         let fn_roots: SmallVec<[Type; 4]> =
             self.ftypes.values().map(|ft| Type::Fn(ft.clone())).collect();
@@ -377,6 +416,7 @@ impl DefTable {
             &extra_cells,
             group_id,
             replacement,
+            graphs,
             memo,
         );
 
@@ -384,7 +424,7 @@ impl DefTable {
         let types: AHashMap<ExprId, Type> = self
             .types
             .iter()
-            .map(|(k, t)| match t.unskolemize_memo(group_id, replacement, memo) {
+            .map(|(k, t)| match t.unskolemize_memo(group_id, replacement, graphs, memo) {
                 Some(u) => {
                     changed = true;
                     (*k, u)
@@ -395,12 +435,14 @@ impl DefTable {
         let ftypes: AHashMap<ExprId, Gc<FnType>> = self
             .ftypes
             .iter()
-            .map(|(k, ft)| match ft.unskolemize_memo(group_id, replacement, memo) {
-                Some(u) => {
-                    changed = true;
-                    (*k, Gc::new(u))
+            .map(|(k, ft)| {
+                match ft.unskolemize_memo(group_id, replacement, graphs, memo) {
+                    Some(u) => {
+                        changed = true;
+                        (*k, Gc::new(u))
+                    }
+                    None => (*k, ft.clone()),
                 }
-                None => (*k, ft.clone()),
             })
             .collect();
         let aux: AHashMap<ExprId, Box<[Type]>> = self
@@ -409,12 +451,14 @@ impl DefTable {
             .map(|(k, ts)| {
                 let out: Box<[Type]> = ts
                     .iter()
-                    .map(|t| match t.unskolemize_memo(group_id, replacement, memo) {
-                        Some(u) => {
-                            changed = true;
-                            u
+                    .map(|t| {
+                        match t.unskolemize_memo(group_id, replacement, graphs, memo) {
+                            Some(u) => {
+                                changed = true;
+                                u
+                            }
+                            None => t.clone(),
                         }
-                        None => t.clone(),
                     })
                     .collect();
                 (*k, out)
@@ -423,7 +467,7 @@ impl DefTable {
         let formals: Box<[Type]> = self
             .formals
             .iter()
-            .map(|t| match t.unskolemize_memo(group_id, replacement, memo) {
+            .map(|t| match t.unskolemize_memo(group_id, replacement, graphs, memo) {
                 Some(u) => {
                     changed = true;
                     u
@@ -431,11 +475,30 @@ impl DefTable {
                 None => t.clone(),
             })
             .collect();
+        let copies: AHashMap<ExprId, Box<[(usize, Type)]>> = self
+            .copies
+            .iter()
+            .map(|(k, ps)| {
+                let out: Box<[(usize, Type)]> = ps
+                    .iter()
+                    .map(|(addr, t)| {
+                        match t.unskolemize_memo(group_id, replacement, graphs, memo) {
+                            Some(u) => {
+                                changed = true;
+                                (*addr, u)
+                            }
+                            None => (*addr, t.clone()),
+                        }
+                    })
+                    .collect();
+                (*k, out)
+            })
+            .collect();
         let lambdas: AHashMap<ExprId, SArc<DefTable>> = self
             .lambdas
             .iter()
             .map(|(k, child)| {
-                match child.unskolemized_memo(group_id, replacement, memo) {
+                match child.unskolemized_memo(group_id, replacement, graphs, memo) {
                     Some(u) => {
                         changed = true;
                         (*k, SArc::new(u))
@@ -460,7 +523,210 @@ impl DefTable {
             self.captures.clone(),
         );
         out.defaults = self.defaults.clone();
-        out.copies = self.copies.clone();
+        out.copies = copies;
+        out.qop_extends = self.qop_extends.clone();
+        out.ref_binds = self.ref_binds.clone();
+        Some(out)
+    }
+
+    /// Apply a sealed scheme's `(map, graphs)` to every row, signature, copy,
+    /// and nested lambda table in `self`.
+    pub(super) fn seal(
+        &mut self,
+        map: &AHashMap<usize, Type>,
+        graphs: &mut SchemeRemapMap,
+    ) {
+        let mut memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
+        {
+            let mut extra_cells: LPooled<Vec<TVar>> = LPooled::take();
+            for pairs in self.copies.values() {
+                for (_, t) in pairs.iter() {
+                    if let Type::TVar(tv) = t {
+                        extra_cells.push(tv.clone());
+                    }
+                }
+            }
+            let fn_roots: SmallVec<[Type; 4]> =
+                self.ftypes.values().map(|ft| Type::Fn(ft.clone())).collect();
+            let mut root_refs: LPooled<Vec<&Type>> = LPooled::take();
+            root_refs.extend(self.rows());
+            root_refs.extend(fn_roots.iter());
+            seal_reachable_cells_memo(&root_refs, &extra_cells, map, graphs, &mut memo);
+        }
+        for t in self.types.values_mut() {
+            if let Some(u) = t.seal_with_memo(map, graphs, &mut memo) {
+                *t = u;
+            }
+        }
+        for ft in self.ftypes.values_mut() {
+            if let Some(u) = ft.seal_with_memo(map, graphs, &mut memo) {
+                *ft = Gc::new(u);
+            }
+        }
+        for ts in self.aux.values_mut() {
+            for t in ts.iter_mut() {
+                if let Some(u) = t.seal_with_memo(map, graphs, &mut memo) {
+                    *t = u;
+                }
+            }
+        }
+        for t in self.formals.iter_mut() {
+            if let Some(u) = t.seal_with_memo(map, graphs, &mut memo) {
+                *t = u;
+            }
+        }
+        for pairs in self.copies.values_mut() {
+            for (addr, t) in pairs.iter_mut() {
+                if let Some(Type::Scheme(sr)) = map.get(addr) {
+                    *addr = sr.slot_addr();
+                }
+                if let Some(u) = t.seal_with_memo(map, graphs, &mut memo) {
+                    *t = u;
+                }
+            }
+        }
+        for child in self.lambdas.values_mut() {
+            if let Some(u) = child.sealed_memo(map, graphs, &mut memo) {
+                *child = SArc::new(u);
+            }
+        }
+    }
+
+    pub(super) fn sealed(
+        &self,
+        map: &AHashMap<usize, Type>,
+        graphs: &mut SchemeRemapMap,
+    ) -> Option<Self> {
+        let mut memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
+        self.sealed_memo(map, graphs, &mut memo)
+    }
+
+    fn sealed_memo(
+        &self,
+        map: &AHashMap<usize, Type>,
+        graphs: &mut SchemeRemapMap,
+        memo: &mut AHashMap<usize, Option<Type>>,
+    ) -> Option<Self> {
+        let mut extra_cells: LPooled<Vec<TVar>> = LPooled::take();
+        for pairs in self.copies.values() {
+            for (_, t) in pairs.iter() {
+                if let Type::TVar(tv) = t {
+                    extra_cells.push(tv.clone());
+                }
+            }
+        }
+        let fn_roots: SmallVec<[Type; 4]> =
+            self.ftypes.values().map(|ft| Type::Fn(ft.clone())).collect();
+        let mut root_refs: LPooled<Vec<&Type>> = LPooled::take();
+        root_refs.extend(self.rows());
+        root_refs.extend(fn_roots.iter());
+        seal_reachable_cells_memo(&root_refs, &extra_cells, map, graphs, memo);
+
+        let mut changed = false;
+        let types: AHashMap<ExprId, Type> = self
+            .types
+            .iter()
+            .map(|(k, t)| match t.seal_with_memo(map, graphs, memo) {
+                Some(u) => {
+                    changed = true;
+                    (*k, u)
+                }
+                None => (*k, t.clone()),
+            })
+            .collect();
+        let ftypes: AHashMap<ExprId, Gc<FnType>> = self
+            .ftypes
+            .iter()
+            .map(|(k, ft)| match ft.seal_with_memo(map, graphs, memo) {
+                Some(u) => {
+                    changed = true;
+                    (*k, Gc::new(u))
+                }
+                None => (*k, ft.clone()),
+            })
+            .collect();
+        let aux: AHashMap<ExprId, Box<[Type]>> = self
+            .aux
+            .iter()
+            .map(|(k, ts)| {
+                let out: Box<[Type]> = ts
+                    .iter()
+                    .map(|t| match t.seal_with_memo(map, graphs, memo) {
+                        Some(u) => {
+                            changed = true;
+                            u
+                        }
+                        None => t.clone(),
+                    })
+                    .collect();
+                (*k, out)
+            })
+            .collect();
+        let formals: Box<[Type]> = self
+            .formals
+            .iter()
+            .map(|t| match t.seal_with_memo(map, graphs, memo) {
+                Some(u) => {
+                    changed = true;
+                    u
+                }
+                None => t.clone(),
+            })
+            .collect();
+        let copies: AHashMap<ExprId, Box<[(usize, Type)]>> = self
+            .copies
+            .iter()
+            .map(|(k, ps)| {
+                let out: Box<[(usize, Type)]> = ps
+                    .iter()
+                    .map(|(addr, t)| {
+                        let new_addr = match map.get(addr) {
+                            Some(Type::Scheme(sr)) => {
+                                changed = true;
+                                sr.slot_addr()
+                            }
+                            _ => *addr,
+                        };
+                        match t.seal_with_memo(map, graphs, memo) {
+                            Some(u) => {
+                                changed = true;
+                                (new_addr, u)
+                            }
+                            None => (new_addr, t.clone()),
+                        }
+                    })
+                    .collect();
+                (*k, out)
+            })
+            .collect();
+        let lambdas: AHashMap<ExprId, SArc<DefTable>> = self
+            .lambdas
+            .iter()
+            .map(|(k, child)| match child.sealed_memo(map, graphs, memo) {
+                Some(u) => {
+                    changed = true;
+                    (*k, SArc::new(u))
+                }
+                None => (*k, child.clone()),
+            })
+            .collect();
+        if !changed {
+            return None;
+        }
+        let mut out = DefTable::with(
+            types,
+            ftypes,
+            aux,
+            formals,
+            lambdas,
+            self.typedefs.clone(),
+            self.facts,
+            self.calls_own,
+            self.calls_captured.clone(),
+            self.captures.clone(),
+        );
+        out.defaults = self.defaults.clone();
+        out.copies = copies;
         out.qop_extends = self.qop_extends.clone();
         out.ref_binds = self.ref_binds.clone();
         Some(out)
@@ -529,7 +795,8 @@ impl DefTable {
                         self.ftypes.insert(id, ft.clone());
                     }
                     if let Some(copies) = cs.copies() {
-                        let pairs = copies.iter().map(|(a, v)| (*a, v.clone()));
+                        let pairs =
+                            copies.iter().map(|(a, v)| (*a, Type::TVar(v.clone())));
                         self.copies.insert(id, pairs.collect());
                     }
                 }
@@ -589,16 +856,16 @@ impl DefTable {
         }
     }
 
-    fn specialized(&self, known: &mut AHashMap<usize, TVar>) -> DefTable {
+    fn specialized(&self, known: &mut KnownMap) -> DefTable {
         ensure_sufficient(|| {
-            let spec_t = |t: &Type, known: &mut AHashMap<usize, TVar>| {
+            let spec_t = |t: &Type, known: &mut KnownMap| {
                 if bounds::scheme(t) {
-                    bounds::specialize(t, known)
+                    bounds::specialize_with(t, &mut known.cells, &mut known.schemes)
                 } else {
-                    t.rename_with(known)
+                    t.rename_with(&known.cells)
                 }
             };
-            let spec_ft = |ft: &Gc<FnType>, known: &mut AHashMap<usize, TVar>| {
+            let spec_ft = |ft: &Gc<FnType>, known: &mut KnownMap| {
                 let t = Type::Fn(ft.clone());
                 match &spec_t(&t, known) {
                     Type::Fn(ft) => ft.clone(),
@@ -653,7 +920,7 @@ impl DefTable {
                     pos: e.pos,
                     end: e.end.get(),
                     typ: t.snapshot(),
-                    cell: matches!(t, Type::TVar(_)),
+                    cell: matches!(t, Type::TVar(_) | Type::Scheme(_)),
                     bind: self.ref_binds.get(&e.id).copied(),
                 });
             }
@@ -979,18 +1246,20 @@ fn rename_tvar(known: &AHashMap<usize, TVar>, v: &TVar) -> TVar {
     }
 }
 
-/// Compose an enclosing instance's cell map `outer` with this instance's
-/// `own` map so every nested lookup and `specialize` sees both without
-/// mutating `outer`.
+/// Compose an enclosing instance's cell and scheme map `outer` with this
+/// instance's `own` map so every nested lookup and `specialize` sees both
+/// without mutating `outer`.
 fn compose_known(outer: Option<&Known>, mut own: AHashMap<usize, TVar>) -> Known {
+    let mut schemes = SchemeRemapMap::default();
     if let Some(outer) = outer {
         let outer = outer.lock();
-        for (&addr, tv) in outer.iter() {
+        for (&addr, tv) in outer.cells.iter() {
             let target = own.get(&tv.cell_addr()).cloned().unwrap_or_else(|| tv.clone());
             own.entry(addr).or_insert(target);
         }
+        schemes.extend(outer.schemes.iter().map(|(&k, v)| (k, v.clone())));
     }
-    SArc::new(Mutex::new(own))
+    SArc::new(Mutex::new(KnownMap { cells: own, schemes }))
 }
 
 /// Whether a concrete top-level signature is safe to memoize across
@@ -1042,7 +1311,7 @@ impl InstanceTypes {
                 let own = site
                     .and_then(|site| {
                         let site = Gc::new(site.clone());
-                        instance_cells(ctx, &def.typ, &site, std::slice::from_ref(name))
+                        instance_cells(ctx, def.sig(), &site, std::slice::from_ref(name))
                     })
                     .unwrap_or_default();
                 let known = compose_known(tables.outer.as_ref(), own);
@@ -1090,16 +1359,19 @@ impl InstanceTypes {
                 let mut ftypes = AHashMap::with_capacity(tables.table.ftypes.len());
                 for (&id, ft) in tables.table.ftypes.iter() {
                     let t = Type::Fn(ft.clone());
-                    let all_in_own = bounds::cells_in(&t)
-                        .iter()
-                        .all(|c| own.contains_key(&c.cell_addr()));
+                    let all_in_own =
+                        bounds::var_addrs_in(&t).iter().all(|a| own.contains_key(a));
                     if !all_in_own {
                         continue;
                     }
                     let mut tmp = own.clone();
-                    if let Type::Fn(ref inst) =
-                        bounds::instantiate_through(&t, current_level(), &mut tmp)
-                    {
+                    let mut tmp_schemes = SchemeRemapMap::default();
+                    if let Type::Fn(ref inst) = bounds::instantiate_through_with(
+                        &t,
+                        current_level(),
+                        &mut tmp,
+                        &mut tmp_schemes,
+                    ) {
                         let resolved = match inst.resolve_tvars_opt() {
                             Some(r) => Gc::new(r),
                             None => inst.clone(),
@@ -1137,11 +1409,14 @@ impl InstanceTypes {
     ) -> Option<Self> {
         let tables = table.get()?;
         let sig = Type::Fn(def.clone());
-        if !bounds::cells_in(&sig).iter().all(|c| copies.contains_key(&c.cell_addr())) {
+        if !bounds::var_addrs_in(&sig).iter().all(|a| copies.contains_key(a)) {
             return None;
         }
         // a copy the check left open is no instance's types
-        if copies.values().any(|v| !bounds::cells_in(&Type::TVar(v.clone())).is_empty()) {
+        if copies
+            .values()
+            .any(|v| !bounds::var_addrs_in(&Type::TVar(v.clone())).is_empty())
+        {
             return None;
         }
         let known = compose_known(tables.outer.as_ref(), copies.clone());
@@ -1149,14 +1424,16 @@ impl InstanceTypes {
     }
 
     /// A row read from this definition's check, instantiated through this
-    /// instance's composed cell map.
+    /// instance's composed cell and scheme map.
     pub(super) fn instance_of(&self, t: &Type) -> Type {
         // a row a check by bounds made holds scheme cells: the instance's
         // own, or those of a generic definition inside it
+        let mut known = self.known.lock();
+        let KnownMap { cells, schemes } = &mut *known;
         if bounds::scheme(t) {
-            return bounds::specialize(t, &mut self.known.lock());
+            return bounds::specialize_with(t, cells, schemes);
         }
-        bounds::instantiate_through(t, current_level(), &mut self.known.lock())
+        bounds::instantiate_through_with(t, current_level(), cells, schemes)
     }
 
     /// The type of the node at `id` as its definition's check left it,
@@ -1228,12 +1505,19 @@ impl InstanceTypes {
         let pairs = self.tables.table.copies.get(&id)?.clone();
         let mut out = AHashMap::default();
         for (addr, d) in pairs.iter() {
-            let _ = self.instance_of(&Type::TVar(d.clone()));
+            let inst = self.instance_of(d);
             let known = self.known.lock();
-            let key = known.get(addr).map(|t| t.cell_addr()).unwrap_or(*addr);
-            let v = rename_tvar(&known, d);
+            let key = known.cells.get(addr).map(|t| t.cell_addr()).unwrap_or(*addr);
+            let v = match &inst {
+                Type::TVar(tv) => rename_tvar(&known.cells, tv),
+                _ => {
+                    let tv = TVar::default();
+                    tv.bind(inst);
+                    tv
+                }
+            };
             // a copy this instance has not settled is no instance's types
-            if !bounds::cells_in(&Type::TVar(v.clone())).is_empty() {
+            if !bounds::var_addrs_in(&Type::TVar(v.clone())).is_empty() {
                 return None;
             }
             out.insert(key, v);
@@ -1298,7 +1582,9 @@ impl InstanceTypes {
         }
         let ft = self.tables.table.ftypes.get(&id)?;
         let t = Type::Fn(ft.clone());
-        match &bounds::instantiate_through(&t, current_level(), &mut self.known.lock()) {
+        let mut known = self.known.lock();
+        let KnownMap { cells, schemes } = &mut *known;
+        match &bounds::instantiate_through_with(&t, current_level(), cells, schemes) {
             Type::Fn(ft) => Some(match ft.resolve_tvars_opt() {
                 Some(r) => Gc::new(r),
                 None => ft.clone(),

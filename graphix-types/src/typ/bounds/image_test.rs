@@ -28,19 +28,25 @@ fn pat_litval_and_directed_slices_round_trip() {
         pat.image_encode(&mut buf).unwrap();
     }
     let mut cur = buf.freeze();
-    assert!(matches!(Pat::image_decode(&mut cur).unwrap(), Pat::Bool(Some(_), true)));
-    assert!(matches!(Pat::image_decode(&mut cur).unwrap(), Pat::Bool(None, false)));
     assert!(matches!(
-        Pat::image_decode(&mut cur).unwrap(),
+        Pat::<TVar>::image_decode(&mut cur).unwrap(),
+        Pat::Bool(Some(_), true)
+    ));
+    assert!(matches!(
+        Pat::<TVar>::image_decode(&mut cur).unwrap(),
+        Pat::Bool(None, false)
+    ));
+    assert!(matches!(
+        Pat::<TVar>::image_decode(&mut cur).unwrap(),
         Pat::LitVal(_, Value::I64(42))
     ));
     assert!(matches!(
-        Pat::image_decode(&mut cur).unwrap(),
+        Pat::<TVar>::image_decode(&mut cur).unwrap(),
         Pat::ElemsPrefix { all: Some(_), list: true, ref elems, tail: Some(_) }
             if elems.len() == 1
     ));
     assert!(matches!(
-        Pat::image_decode(&mut cur).unwrap(),
+        Pat::<TVar>::image_decode(&mut cur).unwrap(),
         Pat::ElemsSuffix { all: None, list: false, head: Some(_), ref elems }
             if elems.len() == 2
     ));
@@ -50,7 +56,7 @@ fn pat_litval_and_directed_slices_round_trip() {
 #[test]
 fn deep_pat_drops_iteratively_and_rejects_decode_over_depth_limit() {
     // Iterative Drop handles deep nesting without stack overflow.
-    let mut pat = Pat::Any(None);
+    let mut pat: Pat = Pat::Any(None);
     for _ in 0..5_000 {
         pat = Pat::Struct(None, vec![(arcstr::literal!("f"), pat)], true);
     }
@@ -66,5 +72,5 @@ fn deep_pat_drops_iteratively_and_rejects_decode_over_depth_limit() {
     buf.put_u8(0); // Pat::Any
     buf.put_u8(0);
     let mut cur = buf.freeze();
-    assert!(matches!(Pat::image_decode(&mut cur), Err(PackError::InvalidFormat)));
+    assert!(matches!(Pat::<TVar>::image_decode(&mut cur), Err(PackError::InvalidFormat)));
 }

@@ -21,7 +21,7 @@ use graphix_compiler::{
         ModPath, ModuleKind, Name, SeqExpr, SeqTrigger, SigKind, StructurePattern,
         TypeDefBody, TypeDefExpr, UseItem,
     },
-    typ::{TVar, Type, TypeRef},
+    typ::{Type, TypeRef},
 };
 use poolshark::local::LPooled;
 use std::collections::{HashMap, HashSet};
@@ -674,7 +674,7 @@ pub fn extract_typed(
     if ft.args.len() != l.args.len() {
         return None;
     }
-    let mut names: LPooled<Vec<(TVar, Type)>> = LPooled::take();
+    let mut names: LPooled<Vec<(usize, Type)>> = LPooled::take();
     let mut args: LPooled<Vec<Arg>> = LPooled::take();
     for (a, fa) in l.args.iter().zip(ft.args.iter()) {
         let constraint = match &a.constraint {
@@ -693,7 +693,7 @@ pub fn extract_typed(
 /// `t` as an annotation writes it: every binding followed, each open cell
 /// a variable of its own (`'tm__0`, ..). `None` at an open cell with a
 /// bound or a lower bound.
-fn written(t: &Type, names: &mut Vec<(TVar, Type)>) -> Option<Type> {
+fn written(t: &Type, names: &mut Vec<(usize, Type)>) -> Option<Type> {
     match t {
         Type::TVar(tv) => match tv.open_cell() {
             None => written(&tv.binding()?, names),
@@ -701,15 +701,29 @@ fn written(t: &Type, names: &mut Vec<(TVar, Type)>) -> Option<Type> {
                 if !c.cell_above().is_empty() || !c.cell_lower().is_empty() {
                     return None;
                 }
-                if let Some((_, n)) = names.iter().find(|(o, _)| o.same_cell(&c)) {
+                let addr = c.cell_addr();
+                if let Some((_, n)) = names.iter().find(|(o, _)| *o == addr) {
                     return Some(n.clone());
                 }
                 let name = format_compact!("tm__{}", names.len());
                 let n = Type::Param(name.as_str().into());
-                names.push((c, n.clone()));
+                names.push((addr, n.clone()));
                 Some(n)
             }
         },
+        Type::Scheme(sr) => {
+            if !sr.bounds().is_empty() || !sr.lower().is_empty() {
+                return None;
+            }
+            let addr = sr.slot_addr();
+            if let Some((_, n)) = names.iter().find(|(o, _)| *o == addr) {
+                return Some(n.clone());
+            }
+            let name = format_compact!("tm__{}", names.len());
+            let n = Type::Param(name.as_str().into());
+            names.push((addr, n.clone()));
+            Some(n)
+        }
         t => {
             let mut ok = true;
             let r = t.cow_children(&mut |c| match ok {

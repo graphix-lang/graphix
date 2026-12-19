@@ -76,7 +76,7 @@ pub(in crate::typ) fn match_head(
     target: &Type,
     params: &[TVar],
 ) -> Option<SmallVec<[Option<Type>; 4]>> {
-    let (target_rigid, group) = target.skolemize_open(Level::TOP);
+    let (target_rigid, group) = target.skolemize_quant(Level::TOP);
     let mut taken: Option<SmallVec<[Option<Type>; 4]>> = None;
     let ok = Solving { unifying: true, ..Solving::default() }.trying(false, |s| {
         s.equal(env, head, &target_rigid)?;
@@ -107,7 +107,7 @@ pub(in crate::typ) fn match_head(
         if let Some((gid, vars)) = group {
             for slot in out.iter_mut() {
                 if let Some(t) = slot {
-                    *t = t.unskolemize_cloned(gid, &vars);
+                    *t = t.unskolemize_types_cloned(gid, &vars);
                 }
             }
         }
@@ -132,7 +132,7 @@ pub fn match_head_concrete(
     }
     let declared_bounds: SmallVec<[SmallVec<[Type; 1]>; 4]> =
         params.iter().map(|p| p.cell_above().into()).collect();
-    let (target_rigid, _) = target.skolemize_open(Level::TOP);
+    let (target_rigid, _) = target.skolemize_quant(Level::TOP);
     let mut s = Solving { sealed: true, unifying: true, ..Solving::default() };
     let res = s.equal(env, head, &target_rigid).and_then(|()| s.finish(env));
     if res.is_err() {
@@ -340,6 +340,7 @@ pub(super) fn one_node(a: &Type, b: &Type) -> bool {
     match (a, b) {
         (Type::TVar(x), Type::TVar(y)) => x.same_cell(y),
         (Type::Rigid(x), Type::Rigid(y)) => x.same_rigid(y),
+        (Type::Scheme(x), Type::Scheme(y)) => x.same_scheme(y),
         _ => node_addr(a).is_some_and(|n| node_addr(b) == Some(n)),
     }
 }
@@ -458,7 +459,7 @@ pub fn fits(env: &Env, made: &Type, declared: &Type, outer: Level) -> Result<()>
         s.quantify(made, outer.depth());
         let level = Level::Def { depth: outer.depth() + 1, owner: LambdaId::new() };
         let _at = AtLevel::enter(level);
-        let held = declared.reset_tvars();
+        let held = declared.open_schemes_for_fits(level);
         // a variable passed to a typedef's bounded parameter is within
         // the bound, as wherever the name is written: here, and in each
         // instance a client takes of the declaration
@@ -624,7 +625,9 @@ pub fn take(own: &Type, row: &Type) -> bool {
 pub fn method_typing(sig: &Type, target: &Type) -> Type {
     fn at(t: &Type, target: &Type) -> Option<Type> {
         ensure_sufficient(|| match t {
-            Type::App(head, arg) if matches!(&**head, Type::TVar(v) if &*v.name == "self") =>
+            Type::App(head, arg)
+                if matches!(&**head, Type::TVar(v) if &*v.name == "self")
+                    || matches!(&**head, Type::Scheme(sr) if &*sr.name == "self") =>
             {
                 let arg = at(arg, target).unwrap_or_else(|| (**arg).clone());
                 target.fill_hole(&arg)
@@ -951,6 +954,7 @@ impl Solving {
                     }
                 },
                 Type::Rigid(r) => *deepest = (*deepest).max(r.level().depth()),
+                Type::Scheme(_) => *deepest = (*deepest).max(Level::GENERIC.depth()),
                 t if node_addr(t).is_some_and(|n| !seen.insert(n)) => (),
                 t => {
                     let _ = t.try_for_each_child::<()>(&mut |c| {
@@ -973,6 +977,9 @@ impl Solving {
     }
 
     pub(super) fn external_scheme(&self, t: &Type) -> bool {
+        if t.has_scheme() {
+            return true;
+        }
         let Some(closing) = &self.closing else { return scheme(t) };
         let mut cells: SmallVec<[TVar; 4]> = SmallVec::new();
         cells_of(t, true, &mut cells);
@@ -2010,6 +2017,25 @@ impl SubMode for Solving {
 
     fn relate_fn(&mut self, env: &Env, f: &FnType, g: &FnType) -> SubResult {
         self.made_by_calls(f);
+        let f_inst;
+        let f = if !self.signature && !self.decl_sig {
+            let ft_ty = Type::Fn(Gc::new(f.clone()));
+            if ft_ty.has_scheme() {
+                let cur = crate::typ::tvar::current_level();
+                let at = if cur.is_generic() { Level::TOP } else { cur };
+                match self.instantiate(&ft_ty, Level::GENERIC.depth() - 1, at) {
+                    Type::Fn(ref inst) => {
+                        f_inst = inst.clone();
+                        &*f_inst
+                    }
+                    _ => f,
+                }
+            } else {
+                f
+            }
+        } else {
+            f
+        };
         let signature = std::mem::take(&mut self.signature);
         let decl_sig = std::mem::take(&mut self.decl_sig);
         let deriving = self.deriving;

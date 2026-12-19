@@ -38,7 +38,7 @@ use crate::{
     tracked::{SameValue, TrackedMap},
     typ::{Bound, FnType, Type, TypeDefId},
 };
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashSet;
 use anyhow::Result;
 use arcstr::ArcStr;
 use bytes::{Buf, BufMut};
@@ -305,9 +305,24 @@ fn formal_reaches(ft: &FnType, t: &Type, env: &Env) -> bool {
     if bounds.is_empty() {
         return false;
     }
-    let mut tvs: LPooled<AHashMap<ArcStr, _>> = LPooled::take();
-    t.collect_tvars(&mut tvs);
-    bounds.iter().any(|(tv, _)| tvs.contains_key(&tv.name))
+    let mut names: LPooled<AHashSet<ArcStr>> = LPooled::take();
+    fn collect_var_names(t: &Type, out: &mut AHashSet<ArcStr>) {
+        match t {
+            Type::TVar(tv) => {
+                out.insert(tv.name.clone());
+            }
+            Type::Scheme(sr) => {
+                out.insert(sr.name().clone());
+            }
+            t => t.for_each_child(&mut |c| collect_var_names(c, out)),
+        }
+    }
+    collect_var_names(t, &mut names);
+    bounds.iter().any(|(v, _)| match v {
+        Type::TVar(tv) => names.contains(&tv.name),
+        Type::Scheme(sr) => names.contains(sr.name()),
+        _ => false,
+    })
 }
 
 fn is_local_name(name: &ModPath, locals: &[ArcStr]) -> bool {
@@ -368,11 +383,18 @@ fn is_callback_formal(ft: &FnType, formal: &Type, env: &Env) -> bool {
             Type::Set(ms) => ms.iter().any(|m| walk(ft, m, env, seen)),
             Type::TVar(tv) => t.with_deref(|inner| match inner {
                 Some(inner) => walk(ft, inner, env, seen),
-                None => ft
-                    .constraint_view()
-                    .iter()
-                    .any(|(c, bound)| c.name == tv.name && walk(ft, bound, env, seen)),
+                None => ft.constraint_view().iter().any(|(c, bound)| {
+                    let same = match c {
+                        Type::TVar(c) => c.name == tv.name,
+                        Type::Scheme(sr) => *sr.name() == tv.name,
+                        _ => false,
+                    };
+                    same && walk(ft, bound, env, seen)
+                }),
             }),
+            Type::Scheme(sr) => {
+                sr.bounds().iter().any(|bound| walk(ft, bound, env, seen))
+            }
             Type::Ref(_) => match t.lookup_ref_probe(env) {
                 Some((id, expanded)) => {
                     if !seen.insert(id) {
@@ -440,17 +462,18 @@ fn can_use_self_bind(cs: &CallSite, bind: BindId, ctx: &CompileCtx) -> bool {
     else {
         return false;
     };
+    let sig = def.sig();
     if def.is_collection()
-        || !def.typ.quantifiers.is_empty()
+        || !sig.quantifiers.is_empty()
         || !cs.omitted_labels(def).is_empty()
         || cs.typ().holds_abstract(&ctx.env)
-        || def.typ.args.iter().any(|a| a.typ.reaches_out(&ctx.env))
+        || sig.args.iter().any(|a| a.typ.reaches_out(&ctx.env))
     {
         return false;
     }
     let mut cells: LPooled<AddrSet> = LPooled::take();
     let mut traits: SmallVec<[crate::typ::TraitId; 2]> = SmallVec::new();
-    Type::Fn(def.typ.clone()).named_traits(&mut cells, &mut traits);
+    Type::Fn(sig.clone()).named_traits(&mut cells, &mut traits);
     if !traits.is_empty() {
         return false;
     }

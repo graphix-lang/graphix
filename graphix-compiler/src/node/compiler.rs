@@ -790,6 +790,13 @@ pub(super) fn eta_dispatcher(
     // receiver's `#self` as `|self: T|` names it (`self` names an impl's);
     // an unbounded one a definition around this one declares would be that
     // one's by name, so it is numbered apart
+    fn var_name(v: &Type) -> Option<&ArcStr> {
+        match v {
+            Type::TVar(tv) => Some(&tv.name),
+            Type::Scheme(sr) => Some(sr.name()),
+            _ => None,
+        }
+    }
     let view = ft.constraint_view();
     let mut tvs: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
     ft.collect_tvars(&mut tvs);
@@ -803,7 +810,7 @@ pub(super) fn eta_dispatcher(
             "self" => arcstr::literal!("#self"),
             _ => n.clone(),
         };
-        let bounded = view.iter().any(|(tv, _)| tv.name == *n);
+        let bounded = view.iter().any(|(v, _)| var_name(v) == Some(n));
         let own = match bounded || !enclosing.contains_key(&own) {
             true => own,
             false => {
@@ -819,7 +826,7 @@ pub(super) fn eta_dispatcher(
     }
     let constraints: SmallVec<[(ArcStr, Type); 2]> = view
         .iter()
-        .filter_map(|(tv, bound)| match renamed.get(&tv.name) {
+        .filter_map(|(v, bound)| match var_name(v).and_then(|n| renamed.get(n)) {
             Some(Type::Param(r)) => Some((r.clone(), bound.replace_tvars(&renamed))),
             _ => None,
         })

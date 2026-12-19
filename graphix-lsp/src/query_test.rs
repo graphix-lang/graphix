@@ -103,7 +103,7 @@ fn typedef_decl_prints_abstract_representations_and_hidden_form() {
         ori.clone(),
     )
     .unwrap();
-    let param = TVar::empty_named(arcstr::literal!("a"));
+    let param = graphix_types::typ::TVar::empty_named(arcstr::literal!("a"));
     env.deftype(
         &scope,
         "Boxed",

@@ -225,6 +225,10 @@ impl Graph {
                         let s = format_compact!("R{:?}", r.id());
                         self.leaf(b'R', s.as_bytes())
                     }
+                    Type::Scheme(sr) => {
+                        let s = format_compact!("S{:?}", sr.id());
+                        self.leaf(b'S', s.as_bytes())
+                    }
                     Type::Local(slot) => self.leaf(b'L', &slot.to_le_bytes()),
                     Type::Settled(s) => return self.node(&s.typ),
                     Type::TVar(_) | Type::Ref(_) => unreachable!(),

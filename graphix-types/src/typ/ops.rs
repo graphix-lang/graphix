@@ -1,12 +1,13 @@
 use super::{
     AbstractId, CORE_SCOPE, Copies, DefaultType, ERRCHAIN_NAME, FnArgKind, FnArgType,
-    FnType, MapType, Mutability, NameMeans, QUANTIFIED_FN, ResolvedRef, RigidRef, TVar,
-    TraitId, Type, TypeDefId, TypeRef, Unguarded, node_addr,
+    FnType, MapType, Mutability, NameMeans, QUANTIFIED_FN, ResolvedRef, RigidRef,
+    SchemeRef, TVar, TraitId, Type, TypeDefId, TypeRef, Unguarded, node_addr,
 };
 
 pub(crate) enum OpenVarOwned {
     Cell(TVar),
     Rigid(RigidRef),
+    Scheme(SchemeRef),
 }
 use crate::{
     AddrMap, AddrSet, Gc, GcSlice, SourcePosition,
@@ -159,16 +160,17 @@ impl SeedMemo {
                 }
                 (ok, low)
             }),
+            Type::Scheme(sr) => self.visit_node(sr.slot_addr(), |memo| {
+                let (mut ok, mut low) = (true, u32::MAX);
+                for c in sr.bounds().iter().chain(sr.lower().iter()) {
+                    let (co, cl) = memo.visit_type(c, env);
+                    ok &= co;
+                    low = low.min(cl);
+                }
+                (ok, low)
+            }),
             Type::TVar(tv) => self.visit_node(tv.cell_addr(), |memo| {
                 let (mut ok, mut low) = (true, u32::MAX);
-                if let Some((_, cons)) = tv.frozen_parts() {
-                    for c in cons.iter() {
-                        let (co, cl) = memo.visit_type(c, env);
-                        ok &= co;
-                        low = low.min(cl);
-                    }
-                    return (ok, low);
-                }
                 let (binding, cons, lower) = tv.peek(|cell| {
                     (
                         cell.binding.clone(),
@@ -258,6 +260,7 @@ impl Type {
             | Type::Primitive(_)
             | Type::Param(_)
             | Type::Rigid(_)
+            | Type::Scheme(_)
             | Type::Local(_)
             | Type::TVar(_)
             | Type::Hole
@@ -316,6 +319,13 @@ impl Type {
                     }
                 }
             }
+            Type::Scheme(sr) => {
+                if cells.insert(sr.slot_addr()) {
+                    for c in sr.bounds().iter() {
+                        c.named_defs(cells, out)
+                    }
+                }
+            }
             Type::TVar(tv) => {
                 if cells.insert(tv.cell_addr()) {
                     if let Some(b) = tv.binding() {
@@ -362,6 +372,13 @@ impl Type {
                     }
                 }
             }
+            Type::Scheme(sr) => {
+                if cells.insert(sr.slot_addr()) {
+                    for c in sr.bounds().iter() {
+                        c.named_traits(cells, out)
+                    }
+                }
+            }
             Type::TVar(tv) => {
                 if cells.insert(tv.cell_addr()) {
                     if let Some(b) = tv.binding() {
@@ -393,6 +410,7 @@ impl Type {
         }
         crate::stack::ensure_sufficient(|| match self {
             Type::TVar(tv) if &*tv.name == "self" => true,
+            Type::Scheme(sr) if &**sr.name() == "self" => true,
             Type::Param(name) if &**name == "self" => true,
             t => {
                 let mut found = false;
@@ -419,6 +437,7 @@ impl Type {
     ) -> bool {
         ensure_sufficient(|| match self {
             Type::TVar(tv) => taken && &*tv.name == "self",
+            Type::Scheme(sr) => taken && &**sr.name() == "self",
             Type::Param(name) => taken && &**name == "self",
             Type::Fn(ft) => {
                 ft.bound_mentions_self()
@@ -485,13 +504,15 @@ impl Type {
             (Type::Abstract { id: a, .. }, Type::Abstract { id: b, .. }) => a == b,
             (Type::Ref(a), Type::Ref(b)) => a.scope == b.scope && a.name == b.name,
             (Type::App(f, _), Type::App(g, _)) => {
-                matches!(
-                    (&**f, &**g),
-                    (Type::TVar(f), Type::TVar(g)) if f.name == g.name
-                ) || matches!(
-                    (&**f, &**g),
-                    (Type::Param(f), Type::Param(g)) if f == g
-                )
+                fn ctor_name(t: &Type) -> Option<&str> {
+                    match t {
+                        Type::TVar(tv) => Some(tv.name.as_str()),
+                        Type::Scheme(sr) => Some(sr.name().as_str()),
+                        Type::Param(p) => Some(p.as_str()),
+                        _ => None,
+                    }
+                }
+                matches!((ctor_name(f), ctor_name(g)), (Some(a), Some(b)) if a == b)
             }
             _ => false,
         }
@@ -518,7 +539,7 @@ impl Type {
         f: &mut impl FnMut(&ArcStr, &TVar),
     ) {
         ensure_sufficient(|| match self {
-            Type::Rigid(_) | Type::Param(_) | Type::Local(_) => (),
+            Type::Rigid(_) | Type::Scheme(_) | Type::Param(_) | Type::Local(_) => (),
             Type::TVar(tv) => {
                 if seen.insert(tv.cell_addr())
                     && !(open_only && tv.ground_now())
@@ -548,6 +569,13 @@ impl Type {
             Type::Rigid(r) => {
                 if seen.insert(r.slot_addr()) {
                     for t in r.lower().iter() {
+                        t.held_fns_seen(seen, f)
+                    }
+                }
+            }
+            Type::Scheme(sr) => {
+                if seen.insert(sr.slot_addr()) {
+                    for t in sr.lower().iter() {
                         t.held_fns_seen(seen, f)
                     }
                 }
@@ -583,6 +611,7 @@ impl Type {
             | Type::Primitive(_)
             | Type::Param(_)
             | Type::Rigid(_)
+            | Type::Scheme(_)
             | Type::Local(_)
             | Type::TVar(_)
             | Type::Hole
@@ -876,6 +905,7 @@ impl Type {
             Type::TVar(_)
             | Type::Param(_)
             | Type::Rigid(_)
+            | Type::Scheme(_)
             | Type::Settled(_)
             | Type::Local(_) => false,
             Type::Fn(ft) => {
@@ -968,6 +998,10 @@ impl Type {
                     tv.cell_above().iter().for_each(|c| go(c, seen, f))
                 }
                 Type::TVar(_) => (),
+                Type::Scheme(sr) if seen.insert(sr.slot_addr()) => {
+                    sr.bounds().iter().for_each(|c| go(c, seen, f))
+                }
+                Type::Scheme(_) => (),
                 Type::Fn(ft) => {
                     ft.for_each_type(&mut |t| go(t, seen, f));
                     ft.bounds.iter().for_each(|(_, c)| go(c, seen, f));
@@ -1062,14 +1096,16 @@ impl Type {
                             }
                         }
                     }
-                    Type::TVar(tv) => {
-                        if !seen.insert(tv.cell_addr()) {
+                    Type::Scheme(sr) => {
+                        if !seen.insert(sr.slot_addr()) {
                             return;
                         }
-                        if let Some((_, cons)) = tv.frozen_parts() {
-                            for t in cons.iter() {
-                                go(t, env, seen, bodies, fills);
-                            }
+                        for t in sr.bounds().iter().chain(sr.lower().iter()) {
+                            go(t, env, seen, bodies, fills);
+                        }
+                    }
+                    Type::TVar(tv) => {
+                        if !seen.insert(tv.cell_addr()) {
                             return;
                         }
                         let (binding, cons, lower) = tv.peek(|cell| {
@@ -1612,6 +1648,7 @@ impl Type {
                 Some(t) => t.open_var(env),
             },
             Self::Rigid(r) => Some(OpenVarOwned::Rigid(r.clone())),
+            Self::Scheme(sr) => Some(OpenVarOwned::Scheme(sr.clone())),
             Self::Ref(_) => self.lookup_ref_probe(env).and_then(|(_, t)| t.open_var(env)),
             _ => None,
         })
@@ -1634,7 +1671,7 @@ impl Type {
                 None => f(Some(self)),
             },
             Self::Param(_) | Self::Hole | Self::Bound(_) => f(Some(self)),
-            Self::Rigid(_) | Self::Local(_) => f(None),
+            Self::Rigid(_) | Self::Scheme(_) | Self::Local(_) => f(None),
             Self::Settled(s) => ensure_sufficient(|| s.typ.with_deref(f)),
             Self::Bottom
             | Self::Abstract { .. }
@@ -1672,6 +1709,7 @@ impl Type {
             | Type::Set(_)
             | Type::Param(_)
             | Type::Rigid(_)
+            | Type::Scheme(_)
             | Type::Settled(_)
             | Type::Local(_)
             | Type::TVar(_)
@@ -1733,7 +1771,7 @@ impl Type {
         ensure_sufficient(|| match self {
             Type::Ref(tr) if env.trait_of_ref(tr).is_some() => Some(tr.name.clone()),
             Type::Ref(tr) => tr.params.iter().find_map(|p| p.trait_as_type(env)),
-            Type::TVar(_) => None,
+            Type::TVar(_) | Type::Scheme(_) => None,
             Type::Fn(ft) => {
                 let FnType { args, vargs, rtype, throws, .. } = &**ft;
                 let parts = args
@@ -1990,6 +2028,38 @@ impl Type {
         match self {
             Type::Param(name) => Some(copies.param(name)),
             Type::Rigid(_) | Type::Local(_) => None,
+            Type::Scheme(sr) => {
+                let addr = sr.slot_addr();
+                if let Some(copy_t) = copies.get_by(addr, &sr.name) {
+                    if let Type::TVar(copy) = &copy_t {
+                        let met = match copies {
+                            Copies::Names(_, met) | Copies::Scoped(_, met) => Some(met),
+                            Copies::Cells(..) => None,
+                        };
+                        if let Some(met) = met
+                            && met.insert(addr)
+                        {
+                            for c in sr.declared().iter() {
+                                let c = c
+                                    .scope_refs_int(scope, copies)
+                                    .unwrap_or_else(|| c.clone());
+                                copy.add_cell_constraint(c)
+                            }
+                        }
+                    }
+                    return Some(copy_t);
+                }
+                let fresh = TVar::empty_generic(sr.name.clone());
+                copies.insert_by(addr, &sr.name, fresh.clone());
+                if let Copies::Names(_, met) | Copies::Scoped(_, met) = copies {
+                    met.insert(addr);
+                }
+                for c in sr.declared().iter() {
+                    let c = c.scope_refs_int(scope, copies).unwrap_or_else(|| c.clone());
+                    fresh.add_cell_constraint(c);
+                }
+                Some(Type::TVar(fresh))
+            }
             Type::TVar(tv) => {
                 if let Some(copy_t) = copies.get(tv) {
                     // a bound written at any occurrence of a name is the
@@ -2014,15 +2084,12 @@ impl Type {
                     }
                     return Some(copy_t);
                 }
-                let (bound, cons) = match tv.frozen_parts() {
-                    Some((_, cons)) => (None, SmallVec::<[Type; 1]>::from(&cons[..])),
-                    None => tv.peek(|cell| {
-                        (
-                            cell.binding.clone(),
-                            SmallVec::<[Type; 1]>::from(cell.above.declared()),
-                        )
-                    }),
-                };
+                let (bound, cons) = tv.peek(|cell| {
+                    (
+                        cell.binding.clone(),
+                        SmallVec::<[Type; 1]>::from(cell.above.declared()),
+                    )
+                });
                 let fresh = tv.fresh_copy();
                 copies.insert(tv, fresh.clone());
                 if let Copies::Names(_, met) | Copies::Scoped(_, met) = copies {

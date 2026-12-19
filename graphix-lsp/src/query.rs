@@ -19,7 +19,7 @@ use graphix_types::{
     format_with_flags,
     ide::{Ide, ModuleRefSite, TypeSigImplLink},
     mod_root,
-    typ::{TVar, Type, tvar::HeldQuantifiers},
+    typ::{Type, tvar::HeldQuantifiers},
 };
 use lsp_types::{
     Hover, HoverContents, Location, MarkupContent, MarkupKind, Position, Range, Uri,
@@ -76,7 +76,7 @@ pub fn display_type(typ: &Type) -> CompactString {
 
 /// The quantifiers of the definitions whose text holds `cursor` in
 /// `file`: there they are each definition's own, which no call picks.
-pub(crate) fn held_at(ide: &Ide, file: &Path, cursor: Position) -> LPooled<Vec<TVar>> {
+pub(crate) fn held_at(ide: &Ide, file: &Path, cursor: Position) -> LPooled<Vec<Type>> {
     let around = ide.held.iter().filter(|h| {
         in_file(&h.ori, file) && zero_based(h.pos) <= cursor && cursor < zero_based(h.end)
     });
@@ -84,9 +84,10 @@ pub(crate) fn held_at(ide: &Ide, file: &Path, cursor: Position) -> LPooled<Vec<T
 }
 
 /// A type shown where `held` ([`held_at`]) are held ([`display_type`]).
-pub(crate) fn display_holding(typ: &Type, held: &[TVar]) -> CompactString {
-    let read = typ.read_off(held);
-    let (resolved, held) = HeldQuantifiers::resolving(&read, held);
+pub(crate) fn display_holding(typ: &Type, held: &[Type]) -> CompactString {
+    let (opened, held) = typ.open_schemes_for_display(held);
+    let read = opened.read_off(&held);
+    let (resolved, held) = HeldQuantifiers::resolving(&read, &held);
     let resolved = resolved.name_auto_variables(held.cells());
     format_with_flags(PrintFlag::ReplacePrims | PrintFlag::StandingHeaders, || {
         held.printing(|| format_compact!("{resolved}"))
@@ -363,7 +364,7 @@ impl<'a> Query<'a> {
     }
 
     /// The field selected under the cursor (`s.f`), with its type.
-    fn field(&self, held: &[TVar]) -> Option<Hover> {
+    fn field(&self, held: &[Type]) -> Option<Hover> {
         let fields = self.checked.ide.field_refs.iter();
         let mut here = fields.filter(|f| {
             in_file(&f.ori, self.file)

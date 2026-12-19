@@ -574,7 +574,7 @@ impl Type {
                 return r;
             }
             Type::Settled(s) => return s.typ.cast_int(env, cx, src, v),
-            Type::Param(_) | Type::Rigid(_) | Type::Local(_) => {
+            Type::Param(_) | Type::Rigid(_) | Type::Scheme(_) | Type::Local(_) => {
                 cx.transparent = false;
                 return Err(self.cast_fail("a type parameter", v));
             }
@@ -628,6 +628,7 @@ impl Type {
             Type::App(..)
             | Type::Param(_)
             | Type::Rigid(_)
+            | Type::Scheme(_)
             | Type::Settled(_)
             | Type::Local(_)
             | Type::TVar(_)
@@ -1715,7 +1716,7 @@ impl Type {
                 }
                 None => false,
             },
-            Type::Param(_) | Type::Rigid(_) | Type::Local(_) => {
+            Type::Param(_) | Type::Rigid(_) | Type::Scheme(_) | Type::Local(_) => {
                 !flags.contains(IsAFlags::Strict)
             }
             Type::TVar(tv) => match tv.binding() {

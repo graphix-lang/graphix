@@ -500,7 +500,10 @@ impl Type {
                 Some(t1) => t0.could_match_int(env, hist, &t1),
                 None => Ok(true),
             },
-            (Type::Rigid(_), _) | (_, Type::Rigid(_)) => Ok(true),
+            (Type::Rigid(_), _)
+            | (_, Type::Rigid(_))
+            | (Type::Scheme(_), _)
+            | (_, Type::Scheme(_)) => Ok(true),
             (
                 Type::Abstract { id: id0, params: p0 },
                 Type::Abstract { id: id1, params: p1 },

@@ -218,8 +218,9 @@ impl CallSite {
         let mut flags = flags;
         flags.remove(CFlag::WarnUnhandled);
         self.clear_prepared_bind(ctx);
-        let formals = f.typ.args.iter().zip(f.argspec.iter());
-        for ((farg, argspec), key) in formals.zip(ArgKey::of_formals(&f.typ.args)) {
+        let sig = f.sig();
+        let formals = sig.args.iter().zip(f.argspec.iter());
+        for ((farg, argspec), key) in formals.zip(ArgKey::of_formals(&sig.args)) {
             if let Some(arg) = self.args.get(&key) {
                 let r = arg_ref(ctx, self.top_id, arg, &farg.typ);
                 self.arg_refs.push(r);
@@ -249,8 +250,8 @@ impl CallSite {
             self.args
                 .insert(key, Arg::new(id, Some(default_node), ArgStage::Compiled, spec));
         }
-        if f.typ.vargs.is_some() {
-            let positional = f.typ.args.iter().filter(|a| a.is_positional()).count();
+        if sig.vargs.is_some() {
+            let positional = sig.args.iter().filter(|a| a.is_positional()).count();
             for key in ArgKey::variadic(positional) {
                 let Some(arg) = self.args.get(&key) else { break };
                 let r = arg_ref(ctx, self.top_id, arg, &Type::Bottom);
@@ -297,11 +298,12 @@ impl CallSite {
         // an argument that is no value says nothing of its parameter: the
         // definition's own type for it stands, which a collection's
         // callback is built from
+        let sig = f.sig();
         let silent = view.args.iter().any(|a| matches!(a.typ, Type::Bottom));
-        if same_parameters(view, &f.typ) && !silent {
+        if same_parameters(view, sig) && !silent {
             return Ok(None);
         }
-        let fitted = crate::node::lambda::fit_callee(ctx, view, &f.typ)?;
+        let fitted = crate::node::lambda::fit_callee(ctx, view, sig)?;
         let mut flags = self.flags;
         flags.remove(CFlag::WarnUnhandled);
         for farg in fitted.args.iter() {
@@ -478,7 +480,7 @@ impl CallSite {
 
     /// The labels of `def` with a default this site does not pass.
     pub(crate) fn omitted_labels(&self, def: &LambdaDef) -> SmallVec<[ArcStr; 2]> {
-        def.typ
+        def.sig()
             .args
             .iter()
             .zip(def.argspec.iter())

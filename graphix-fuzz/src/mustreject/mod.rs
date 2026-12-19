@@ -32,7 +32,7 @@ use graphix_compiler::{
         SigItem, Source, StructurePattern, WrittenAt, parser,
     },
     ide::ExprTypeSite,
-    typ::{FnType, TVar, Type},
+    typ::{FnType, Type},
 };
 use netidx_core::path::Path;
 use netidx_value::{Typ, Value};
@@ -314,13 +314,13 @@ impl TypeMap {
 fn open_return(t: &Type) -> bool {
     t.with_deref(|d| match d {
         Some(Type::Fn(ft)) => {
-            let mut held: LPooled<AHashMap<usize, TVar>> = LPooled::take();
+            let mut held: LPooled<AHashMap<usize, bool>> = LPooled::take();
             for p in ft.args.iter().map(|a| &a.typ).chain(&ft.vargs) {
                 open_cells(p, true, &mut held)
             }
-            let mut ret: LPooled<AHashMap<usize, TVar>> = LPooled::take();
+            let mut ret: LPooled<AHashMap<usize, bool>> = LPooled::take();
             open_cells(&ft.rtype, false, &mut ret);
-            ret.iter().any(|(c, tv)| !held.contains_key(c) && tv.cell_lower().is_empty())
+            ret.iter().any(|(c, &lower_empty)| !held.contains_key(c) && lower_empty)
         }
         _ => false,
     })
@@ -328,11 +328,13 @@ fn open_return(t: &Type) -> bool {
 
 /// The open cells `t` holds, by identity, bindings followed; with
 /// `bounds`, those each one's bound holds too.
-fn open_cells(t: &Type, bounds: bool, out: &mut AHashMap<usize, TVar>) {
+fn open_cells(t: &Type, bounds: bool, out: &mut AHashMap<usize, bool>) {
     match t {
         Type::TVar(tv) => match tv.open_cell() {
             Some(c) => {
-                if out.insert(c.cell_addr(), c.clone()).is_none() && bounds {
+                if out.insert(c.cell_addr(), c.cell_lower().is_empty()).is_none()
+                    && bounds
+                {
                     for b in c.cell_above() {
                         open_cells(&b, bounds, out)
                     }
@@ -344,6 +346,13 @@ fn open_cells(t: &Type, bounds: bool, out: &mut AHashMap<usize, TVar>) {
                 }
             }
         },
+        Type::Scheme(sr) => {
+            if out.insert(sr.slot_addr(), sr.lower().is_empty()).is_none() && bounds {
+                for b in sr.bounds().iter() {
+                    open_cells(b, bounds, out)
+                }
+            }
+        }
         t => t.for_each_child(&mut |c| open_cells(c, bounds, out)),
     }
 }

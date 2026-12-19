@@ -806,10 +806,18 @@ pub(super) fn shared_var(
             }
             _ => false,
         };
-        let same = |a: &Type, b: &Type| matches!((a, b), (Type::TVar(x), Type::TVar(y)) if x.same_cell(y));
+        let same = |a: &Type, b: &Type| match (a, b) {
+            (Type::TVar(x), Type::TVar(y)) => x.same_cell(y),
+            (Type::Scheme(x), Type::Scheme(y)) => x.same_scheme(y),
+            _ => false,
+        };
         let bound = |t: &Type| match t {
             Type::TVar(tv) if !tv.is_bound() => {
                 let bounds = if self_rec { tv.cell_declared() } else { tv.cell_above() };
+                bounds.iter().find(|c| primitive_class(c)).cloned()
+            }
+            Type::Scheme(sr) => {
+                let bounds = if self_rec { sr.declared() } else { sr.bounds() };
                 bounds.iter().find(|c| primitive_class(c)).cloned()
             }
             _ => None,
@@ -877,6 +885,9 @@ pub(super) fn function_bound(
     let bounded = |t: &Type| match t {
         Type::TVar(tv) => {
             tv.cell_above().iter().any(|c| matches!(c, Type::Bound(Bound::Function)))
+        }
+        Type::Scheme(sr) => {
+            sr.bounds().iter().any(|c| matches!(c, Type::Bound(Bound::Function)))
         }
         _ => false,
     };
@@ -1541,9 +1552,10 @@ pub(super) fn mono_reuse(
         let open_param = types.of(&b.value).first().is_some_and(|t| {
             t.with_deref(|d| match d {
                 Some(Type::Fn(ft)) => {
-                    ft.args.iter().find(|a| a.is_positional()).is_some_and(
-                        |a| matches!(&a.typ, Type::TVar(tv) if !tv.is_bound()),
-                    )
+                    ft.args.iter().find(|a| a.is_positional()).is_some_and(|a| {
+                        matches!(&a.typ, Type::Scheme(_))
+                            || matches!(&a.typ, Type::TVar(tv) if !tv.is_bound())
+                    })
                 }
                 _ => false,
             })

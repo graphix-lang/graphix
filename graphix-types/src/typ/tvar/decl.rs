@@ -7,8 +7,8 @@ use crate::{
     env::Env,
     stack::ensure_sufficient,
     typ::{
-        FnType, PRINT_FLAGS, PrintFlag, RigidRef, Type, node_addr,
-        setops::written_identical,
+        FnType, PRINT_FLAGS, PrintFlag, RigidRef, SchemeRef, Type, node_addr,
+        rigid::QuantVar, setops::written_identical,
     },
 };
 use ahash::{AHashMap, AHashSet};
@@ -80,18 +80,29 @@ impl<'a> Subst<'a> {
 /// The cells of `ft`'s quantifiers `names`, where a position names them
 /// (a nested function type quantifying a name hides it), else as
 /// [`FnType::each_quantifier`] finds them.
-fn quantifier_cells(ft: &FnType, names: &[ArcStr], out: &mut AHashMap<ArcStr, TVar>) {
+fn quantifier_vars(ft: &FnType, names: &[ArcStr], out: &mut AHashMap<ArcStr, QuantVar>) {
     fn go(
         t: &Type,
         names: &[ArcStr],
         hidden: &mut SmallVec<[ArcStr; 4]>,
-        out: &mut AHashMap<ArcStr, TVar>,
+        out: &mut AHashMap<ArcStr, QuantVar>,
         seen: &mut AHashSet<usize>,
     ) -> ControlFlow<()> {
         ensure_sufficient(|| match t {
             Type::TVar(tv) => {
                 if names.contains(&tv.name) && !hidden.contains(&tv.name) {
-                    out.entry(tv.name.clone()).or_insert_with(|| tv.clone());
+                    out.entry(tv.name.clone())
+                        .or_insert_with(|| QuantVar::Cell(tv.clone()));
+                }
+                match out.len() == names.len() {
+                    true => ControlFlow::Break(()),
+                    false => ControlFlow::Continue(()),
+                }
+            }
+            Type::Scheme(sr) => {
+                if names.contains(&sr.name) && !hidden.contains(&sr.name) {
+                    out.entry(sr.name.clone())
+                        .or_insert_with(|| QuantVar::Scheme(sr.clone()));
                 }
                 match out.len() == names.len() {
                     true => ControlFlow::Break(()),
@@ -118,9 +129,9 @@ fn quantifier_cells(ft: &FnType, names: &[ArcStr], out: &mut AHashMap<ArcStr, TV
     let _ =
         ft.try_for_each_type(&mut |t| go(t, names, &mut SmallVec::new(), out, &mut seen));
     if out.len() < names.len() {
-        ft.each_quantifier(|q, tv| {
+        ft.each_quantifier_var(|q, qv| {
             if names.contains(q) {
-                out.entry(q.clone()).or_insert_with(|| tv.clone());
+                out.entry(q.clone()).or_insert_with(|| qv.clone());
             }
         })
     }
@@ -169,32 +180,84 @@ pub(super) fn under_quantifiers(
         known.iter().filter(|(n, _)| !bound(n)).map(|(n, t)| (n.clone(), t.clone())),
     );
     avoid.extend(held.drain());
-    let mut cells: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
-    quantifier_cells(ft, &captured, &mut cells);
+    let mut vars: LPooled<AHashMap<ArcStr, QuantVar>> = LPooled::take();
+    quantifier_vars(ft, &captured, &mut vars);
     let mut renames: SmallVec<[(ArcStr, ArcStr); 2]> = SmallVec::new();
-    let mut copies: SmallVec<[(TVar, TVar); 2]> = SmallVec::new();
+    let mut copies: SmallVec<[(QuantVar, TVar); 2]> = SmallVec::new();
     for q in captured {
         let name = name_apart(&q, |n| avoid.contains(n));
         avoid.insert(name.clone());
-        if let Some(tv) = cells.get(&q) {
-            let copy = match fresh.get(&tv.cell_addr()) {
-                Some(f) => f.renamed(name.clone()),
-                None => {
-                    let f = tv.fresh_copy().renamed(name.clone());
-                    fresh.insert(tv.cell_addr(), f.clone());
-                    copies.push((tv.clone(), f.clone()));
-                    f
-                }
-            };
-            inner.insert(q.clone(), Type::TVar(copy));
-        } else {
-            inner.insert(q.clone(), Type::Param(name.clone()));
+        match vars.get(&q) {
+            Some(qv @ QuantVar::Cell(tv)) => {
+                let copy = match fresh.get(&tv.cell_addr()) {
+                    Some(f) => f.renamed(name.clone()),
+                    None => {
+                        let f = tv.fresh_copy().renamed(name.clone());
+                        fresh.insert(tv.cell_addr(), f.clone());
+                        copies.push((qv.clone(), f.clone()));
+                        f
+                    }
+                };
+                inner.insert(q.clone(), Type::TVar(copy));
+            }
+            Some(qv @ QuantVar::Scheme(sr)) => {
+                let copy = match fresh.get(&sr.slot_addr()) {
+                    Some(f) => f.renamed(name.clone()),
+                    None => {
+                        let f = TVar::empty_named(name.clone());
+                        fresh.insert(sr.slot_addr(), f.clone());
+                        copies.push((qv.clone(), f.clone()));
+                        f
+                    }
+                };
+                inner.insert(q.clone(), Type::TVar(copy));
+            }
+            None => {
+                inner.insert(q.clone(), Type::Param(name.clone()));
+            }
         }
         renames.push((q, name));
     }
     let mut scoped = Subst::new(&inner);
-    for (tv, copy) in copies {
-        tv.copy_into(&copy, fresh, &mut scoped, |t, f, s| t.replace_tvars_int(s, f));
+    for (qv, copy) in copies {
+        match qv {
+            QuantVar::Cell(tv) => {
+                tv.copy_into(&copy, fresh, &mut scoped, |t, f, s| {
+                    t.replace_tvars_int(s, f)
+                });
+            }
+            QuantVar::Scheme(sr) => {
+                let declared: SmallVec<[Type; 1]> = sr
+                    .declared()
+                    .iter()
+                    .map(|b| {
+                        b.replace_tvars_int(&mut scoped, fresh)
+                            .unwrap_or_else(|| b.clone())
+                    })
+                    .collect();
+                let upper: SmallVec<[Type; 1]> = sr
+                    .upper()
+                    .iter()
+                    .map(|b| {
+                        b.replace_tvars_int(&mut scoped, fresh)
+                            .unwrap_or_else(|| b.clone())
+                    })
+                    .collect();
+                let lower: SmallVec<[Type; 1]> = sr
+                    .lower()
+                    .iter()
+                    .map(|l| {
+                        l.replace_tvars_int(&mut scoped, fresh)
+                            .unwrap_or_else(|| l.clone())
+                    })
+                    .collect();
+                copy.with_cell(|cell| {
+                    let mut c = cell.write();
+                    c.above.set(declared, upper);
+                    c.lower = lower;
+                });
+            }
+        }
     }
     Some((inner, renames))
 }
@@ -827,6 +890,90 @@ pub(in crate::typ) fn printed_rigid_name(r: &RigidRef) -> ArcStr {
     })
 }
 
+pub(in crate::typ) fn printed_scheme_name(sr: &SchemeRef) -> ArcStr {
+    if !crate::print_standing() || PRINT_DEPTH.get() == 0 {
+        return sr.name().clone();
+    }
+    let addr = sr.slot_addr();
+    SHOWN.with_borrow_mut(|s| match s.names.get(&addr) {
+        Some(name) => name.clone(),
+        None if sr.unwritten() => sr.name().clone(),
+        None => {
+            let name = match s.declared.get(&addr) {
+                Some(name) => name.clone(),
+                None => match sr.generated() {
+                    true => s.next_generated(),
+                    false => s.free_name(sr.name()),
+                },
+            };
+            s.show(addr, name.clone());
+            name
+        }
+    })
+}
+
+pub(in crate::typ) fn fmt_scheme(
+    sr: &SchemeRef,
+    f: &mut fmt::Formatter<'_>,
+) -> fmt::Result {
+    if !PRINT_FLAGS.get().contains(PrintFlag::DerefTVars) {
+        if sr.name().as_str() == "self" {
+            return write!(f, "self");
+        }
+        if sr.name().starts_with('#') {
+            let cons = sr.bounds();
+            if let [c] = &cons[..] {
+                return write!(f, "{c}");
+            }
+        }
+        write!(f, "'{}", ShortName(&printed_scheme_name(sr)))
+    } else {
+        let _printing = Printing::enter(|| Type::Scheme(sr.clone()));
+        let addr = sr.slot_addr();
+        if !PRINTING_CELLS.with_borrow_mut(|s| s.insert(addr)) {
+            return write!(f, "'{}: …", ShortName(&printed_scheme_name(sr)));
+        }
+        let res = (|| {
+            let cons = sr.bounds();
+            let below = sr.lower();
+            let held = !below.is_empty() && sr.generated();
+            if held {
+                match &below[..] {
+                    [l] => return write!(f, "{l}"),
+                    many => {
+                        write!(f, "[")?;
+                        for (i, l) in many.iter().enumerate() {
+                            write!(f, "{}{l}", if i == 0 { "" } else { ", " })?;
+                        }
+                        return write!(f, "]");
+                    }
+                }
+            }
+            let name = printed_scheme_name(sr);
+            if crate::is_lowered(&name) && below.is_empty() && !cons.is_empty() {
+                for (n, c) in cons.iter().enumerate() {
+                    write!(f, "{}{c}", if n == 0 { "" } else { " + " })?;
+                }
+                return Ok(());
+            }
+            write!(f, "'{}: unbound", ShortName(&name))?;
+            let once = cons
+                .iter()
+                .enumerate()
+                .filter(|(i, c)| !cons[..*i].iter().any(|p| written_identical(p, c)));
+            for (n, (_, c)) in once.enumerate() {
+                write!(f, "{}{c}", if n == 0 { " within " } else { " & " })?;
+            }
+            for (i, t) in below.iter().enumerate() {
+                write!(f, "{}{t}", if i == 0 { " above " } else { " | " })?;
+            }
+            Ok(())
+        })();
+        PRINTING_CELLS.with_borrow_mut(|s| s.remove(&addr));
+        res
+    }
+}
+
 pub(in crate::typ) fn fmt_rigid(r: &RigidRef, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     if !PRINT_FLAGS.get().contains(PrintFlag::DerefTVars) {
         if r.name().as_str() == "self" {
@@ -949,18 +1096,25 @@ pub(in crate::typ) fn quantifiers_apart<R>(ft: &FnType, f: impl FnOnce() -> R) -
     if ft.quantifiers.is_empty() {
         return f();
     }
-    let mut own: SmallVec<[(ArcStr, TVar); 2]> = SmallVec::new();
-    ft.each_quantifier(|q, tv| {
-        if tv.heads_a_printed_signature() {
-            own.push((q.clone(), tv.clone()))
+    let mut own: SmallVec<[(ArcStr, usize); 2]> = SmallVec::new();
+    ft.each_quantifier_var(|q, v| match v {
+        QuantVar::Cell(tv) => {
+            if tv.heads_a_printed_signature() {
+                own.push((q.clone(), tv.cell_addr()));
+            }
+        }
+        QuantVar::Scheme(sr) => {
+            let held = HELD.with_borrow(|h| h.contains(&sr.slot_addr()));
+            if !held {
+                own.push((q.clone(), sr.slot_addr()));
+            }
         }
     });
     if own.is_empty() {
         return f();
     }
     let mut listed = Listed(LPooled::take());
-    for (q, tv) in own {
-        let addr = tv.cell_addr();
+    for (q, addr) in own {
         let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
         let alone = ft
             .try_for_each_type(&mut |t| t.holds_other_cell(&q, addr, &mut seen))

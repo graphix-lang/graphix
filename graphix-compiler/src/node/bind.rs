@@ -791,6 +791,10 @@ impl Bind {
                 match b.typ.is_some() {
                     false => {
                         solving(|s| s.name_as(&self.typ, &value));
+                        if value.has_scheme() {
+                            self.typ = value.clone();
+                            self.pattern.ids(&mut |id| ctx.env.retype(id, value.clone()));
+                        }
                     }
                     // the written type is the scheme: one instance of
                     // the value fits it
@@ -818,6 +822,15 @@ impl Bind {
                                 )
                             })
                         )?;
+                        let mut sealed = crate::typ::SchemeGraph::seal(&self.typ);
+                        if !sealed.map.is_empty() || !sealed.graphs.is_empty() {
+                            solving(|s| {
+                                s.seal_since(mark, &sealed.map, &mut sealed.graphs, &[]);
+                            });
+                            self.typ = sealed.typ;
+                            self.pattern
+                                .ids(&mut |id| ctx.env.retype(id, self.typ.clone()));
+                        }
                     }
                 }
             }
@@ -1179,12 +1192,19 @@ impl Update for Bind {
         // a name forwarding a generic binding holds that binding's scheme,
         // which no instance's row may bind; a let its definition's check
         // left no row holds its value's type, related in a check of its own
-        if !matches!(self.held, Held::Scheme)
-            && !types.settle(ctx, &self.spec, &self.typ)?
-        {
-            let check = bounds::Check::begin();
-            wrap!(self.node, self.typ.check_contains(&ctx.env, self.node.typ()))
-                .and_then(|()| check.end(&ctx.env))?
+        if !matches!(self.held, Held::Scheme) {
+            if matches!(self.held, Held::Definition(_))
+                && let Some(row) = types.typ(self.spec.id)
+                && row.has_scheme()
+            {
+                let _ = self.typ.take_row(&row);
+                self.typ = row.clone();
+                self.pattern.ids(&mut |id| ctx.env.retype(id, row.clone()));
+            } else if !types.settle(ctx, &self.spec, &self.typ)? {
+                let check = bounds::Check::begin();
+                wrap!(self.node, self.typ.check_contains(&ctx.env, self.node.typ()))
+                    .and_then(|()| check.end(&ctx.env))?
+            }
         }
         // each name a pattern binds takes its own row
         if let Some(rows) = types.aux(self.spec.id) {

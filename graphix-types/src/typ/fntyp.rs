@@ -11,6 +11,7 @@ use crate::{
         Mutability, TVar, TVarsSeen, Type, bounds, key_text,
         matches::MatchHist,
         normalize::NormCx,
+        rigid::QuantVar,
         tvar::{self, Fresh, Level},
     },
 };
@@ -418,7 +419,7 @@ thread_local! {
     /// signature it pins, so a walk collects each signature's once rather
     /// than once per signature above it. A cell's handle follows its
     /// aliases, so an entry stands while the parse aliases.
-    static POSITIONS: RefCell<AddrMap<(Gc<FnType>, Vec<(ArcStr, TVar)>)>> =
+    static POSITIONS: RefCell<AddrMap<(Gc<FnType>, Vec<(ArcStr, QuantVar)>)>> =
         RefCell::new(AddrMap::default());
     /// For the outermost `for_each_part` call: what each nested quantified
     /// signature holds from outside itself, as `collect_held` finds it,
@@ -443,7 +444,7 @@ struct FreeCells {
 
 /// What `collect_held` found of a signature: the signature, the cells, and
 /// the guard keys the walk entered, sorted, which it found them under.
-type FreeEntry = (Gc<FnType>, Vec<(ArcStr, TVar)>, Vec<usize>);
+type FreeEntry = (Gc<FnType>, Vec<(ArcStr, QuantVar)>, Vec<usize>);
 
 impl FreeCells {
     /// The entries that still stand: none after a cell write.
@@ -504,7 +505,7 @@ impl Drop for PartsDepth {
 /// free cells of a signature nested in them are read from the memo
 /// ([`free_cells`]); a cell reached again while its bounds are read is cut
 /// ([`HOLDING`]).
-fn collect_held(ft: &FnType, known: &mut AHashMap<ArcStr, TVar>) {
+fn collect_held(ft: &FnType, known: &mut AHashMap<ArcStr, QuantVar>) {
     let _depth = PartsDepth::enter();
     let mut quant_set: LPooled<AHashSet<ArcStr>> = LPooled::take();
     if ft.quantifiers.len() > 8 {
@@ -520,44 +521,44 @@ fn collect_held(ft: &FnType, known: &mut AHashMap<ArcStr, TVar>) {
         }
     };
     ft.in_name_scope(&mut TVarsSeen::take(), |seen| {
-        ft.for_each_type(&mut |t| t.collect_tvars_seen(known, seen));
-        let mut todo: LPooled<Vec<TVar>> = LPooled::take();
+        ft.for_each_type(&mut |t| t.collect_quant_vars_seen(known, seen));
+        let mut todo: LPooled<Vec<QuantVar>> = LPooled::take();
         todo.extend(ft.quantifiers.iter().filter_map(|q| known.get(q).cloned()));
-        let mut found: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
-        while let Some(tv) = todo.pop() {
-            let Some(_holding) = Walking::enter_key(&HOLDING, tv.cell_addr()) else {
+        let mut found: LPooled<AHashMap<ArcStr, QuantVar>> = LPooled::take();
+        while let Some(qv) = todo.pop() {
+            let Some(_holding) = Walking::enter_key(&HOLDING, qv.addr()) else {
                 continue;
             };
-            for tc in tv.cell_above() {
+            for tc in qv.above() {
                 match tc.normalize_int(&mut seen.norm) {
-                    Some(n) => n.collect_tvars_seen(&mut found, seen),
-                    None => tc.collect_tvars_seen(&mut found, seen),
+                    Some(n) => n.collect_quant_vars_seen(&mut found, seen),
+                    None => tc.collect_quant_vars_seen(&mut found, seen),
                 }
             }
-            for (name, tv) in found.drain() {
+            for (name, qv) in found.drain() {
                 if let Entry::Vacant(e) = known.entry(name) {
                     if is_quant(e.key()) {
-                        todo.push(tv.clone())
+                        todo.push(qv.clone())
                     }
-                    e.insert(tv);
+                    e.insert(qv);
                 }
             }
         }
     })
 }
 
-/// The cells the quantified signature `ft` holds from outside itself
+/// The variables the quantified signature `ft` holds from outside itself
 /// ([`collect_held`]), its own quantifiers' left out, into `known`:
 /// memoized while a `for_each_part` walk is in progress. A walk no guard
 /// cut is the same under every set of guards that holds none of the
 /// signatures and cells it entered them for, and one that found nothing
 /// finds nothing under any.
-pub(super) fn free_cells(ft: &Gc<FnType>, known: &mut AHashMap<ArcStr, TVar>) {
+pub(super) fn free_quant_vars(ft: &Gc<FnType>, known: &mut AHashMap<ArcStr, QuantVar>) {
     let key = Gc::as_ptr(ft) as usize;
     let hit = FREE.with_borrow_mut(|m| match m.current().get(&key) {
-        Some((_, cells, entered)) if cells.is_empty() || !Walking::holds_any(entered) => {
-            for (name, tv) in cells {
-                known.entry(name.clone()).or_insert_with(|| tv.clone());
+        Some((_, vars, entered)) if vars.is_empty() || !Walking::holds_any(entered) => {
+            for (name, qv) in vars {
+                known.entry(name.clone()).or_insert_with(|| qv.clone());
             }
             if TOUCHING.with(|t| t.get()) > 0 {
                 TOUCHED.with_borrow_mut(|t| t.extend_from_slice(entered));
@@ -570,45 +571,55 @@ pub(super) fn free_cells(ft: &Gc<FnType>, known: &mut AHashMap<ArcStr, TVar>) {
         return;
     }
     let cuts = CUTS.with(|c| c.get());
-    let mut inner: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
+    let mut inner: LPooled<AHashMap<ArcStr, QuantVar>> = LPooled::take();
     let touching = Touching::begin();
     collect_held(ft, &mut inner);
     for q in ft.quantifiers.iter() {
         inner.remove(q);
     }
     if PARTS_DEPTH.with(|d| d.get()) > 0 && CUTS.with(|c| c.get()) == cuts {
-        let cells = inner.iter().map(|(n, tv)| (n.clone(), tv.clone())).collect();
+        let vars = inner.iter().map(|(n, qv)| (n.clone(), qv.clone())).collect();
         let entered = touching.keys();
-        FREE.with_borrow_mut(|m| m.current().insert(key, (ft.clone(), cells, entered)));
+        FREE.with_borrow_mut(|m| m.current().insert(key, (ft.clone(), vars, entered)));
     }
-    for (name, tv) in inner.drain() {
-        known.entry(name).or_insert(tv);
+    for (name, qv) in inner.drain() {
+        known.entry(name).or_insert(qv);
     }
 }
 
-/// The cells `ft`'s positions name, its own quantifiers' included, into
+pub(super) fn free_cells(ft: &Gc<FnType>, known: &mut AHashMap<ArcStr, TVar>) {
+    let mut vars: LPooled<AHashMap<ArcStr, QuantVar>> = LPooled::take();
+    free_quant_vars(ft, &mut vars);
+    for (name, qv) in vars.drain() {
+        if let QuantVar::Cell(tv) = qv {
+            known.entry(name).or_insert(tv);
+        }
+    }
+}
+
+/// The variables `ft`'s positions name, its own quantifiers' included, into
 /// `out`: memoized while a `for_each_part` walk is in progress.
-pub(super) fn position_cells(ft: &Gc<FnType>, out: &mut AHashMap<ArcStr, TVar>) {
+pub(super) fn position_quant_vars(ft: &Gc<FnType>, out: &mut AHashMap<ArcStr, QuantVar>) {
     let key = Gc::as_ptr(ft) as usize;
     let hit = POSITIONS.with_borrow(|m| {
-        m.get(&key).map(|(_, cells)| {
-            for (name, tv) in cells {
-                out.entry(name.clone()).or_insert_with(|| tv.clone());
+        m.get(&key).map(|(_, vars)| {
+            for (name, qv) in vars {
+                out.entry(name.clone()).or_insert_with(|| qv.clone());
             }
         })
     });
     if hit.is_some() {
         return;
     }
-    let mut inner: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
+    let mut inner: LPooled<AHashMap<ArcStr, QuantVar>> = LPooled::take();
     let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
-    ft.for_each_type(&mut |t| t.collect_position_tvars(&mut inner, &mut seen));
+    ft.for_each_type(&mut |t| t.collect_position_quant_vars(&mut inner, &mut seen));
     if PARTS_DEPTH.with(|d| d.get()) > 0 {
-        let cells = inner.iter().map(|(n, tv)| (n.clone(), tv.clone())).collect();
-        POSITIONS.with_borrow_mut(|m| m.insert(key, (ft.clone(), cells)));
+        let vars = inner.iter().map(|(n, qv)| (n.clone(), qv.clone())).collect();
+        POSITIONS.with_borrow_mut(|m| m.insert(key, (ft.clone(), vars)));
     }
-    for (name, tv) in inner.drain() {
-        out.entry(name).or_insert(tv);
+    for (name, qv) in inner.drain() {
+        out.entry(name).or_insert(qv);
     }
 }
 
@@ -860,7 +871,7 @@ fn close_through_bounds(
         todo.extend(known.values().cloned());
         let mut found: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
         while let Some(tv) = todo.pop() {
-            if !seen.passes(&tv) {
+            if !seen.passes(&tv.name) {
                 continue;
             }
             for tc in tv.cell_above() {
@@ -882,6 +893,8 @@ fn var_names(t: &Type) -> LPooled<Vec<ArcStr>> {
         crate::stack::ensure_sufficient(|| match t {
             Type::Param(name) => out.push(name.clone()),
             Type::TVar(tv) => out.push(tv.name.clone()),
+            Type::Scheme(sr) => out.push(sr.name.clone()),
+            Type::Rigid(r) => out.push(r.name().clone()),
             Type::Fn(ft) => ft.for_each_part(&mut |t, _| walk(t, out)),
             t => t.for_each_child(&mut |c| walk(c, out)),
         })
@@ -930,7 +943,10 @@ impl FnType {
         if !self.bounds.is_empty() {
             self.bounds.iter().cloned().collect()
         } else {
-            self.constraint_view().drain(..).map(|(tv, t)| (tv.name.clone(), t)).collect()
+            self.constraint_view_vars()
+                .drain(..)
+                .map(|(qv, t)| (qv.name().clone(), t))
+                .collect()
         }
     }
 
@@ -1002,6 +1018,15 @@ impl FnType {
                             let ty = Type::Rigid(r.clone());
                             known.insert(name.clone(), ty.clone());
                             added.push((name.clone(), ty));
+                        }
+                    }
+                }
+                Type::Scheme(sr) => {
+                    if hidden.is_empty() || !hidden.contains_key(&sr.name) {
+                        if !known.contains_key(&sr.name) {
+                            let ty = Type::Scheme(sr.clone());
+                            known.insert(sr.name.clone(), ty.clone());
+                            added.push((sr.name.clone(), ty));
                         }
                     }
                 }
@@ -1086,6 +1111,24 @@ impl FnType {
                             }
                         }
                     }
+                    Type::Scheme(sr) => {
+                        if done.insert(sr.slot_addr()) {
+                            for b in sr.bounds().iter() {
+                                go(
+                                    b,
+                                    &mut hidden,
+                                    &mut known,
+                                    &mut seen_nodes,
+                                    &mut added,
+                                );
+                                for (n, t) in added.drain(..) {
+                                    if quant_set.contains(&n) {
+                                        work.push(t);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     _ => (),
                 }
             }
@@ -1102,81 +1145,63 @@ impl FnType {
         if self.bounds.iter().any(|(_, t)| t.mentions_self()) {
             return true;
         }
-        let mut held: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
-        self.collect_tvars_through_bounds(&mut held);
-        held.values().any(|tv| tv.cell_above().iter().any(Type::mentions_self))
+        let mut held: LPooled<AHashMap<ArcStr, QuantVar>> = LPooled::take();
+        collect_held(self, &mut held);
+        held.values().any(|qv| qv.above().iter().any(Type::mentions_self))
     }
 
-    /// `(tvar, conjunct)` for every conjunct of every declared quantifier,
-    /// normalized (so equality and display agree on the canonical form),
-    /// sorted by name then conjunct: the part of the constraints that is
-    /// the signature's identity.
-    pub fn constraint_view(&self) -> LPooled<Vec<(TVar, Type)>> {
-        let mut view: LPooled<Vec<(TVar, Type)>> = LPooled::take();
+    /// `(var, conjunct)` for every conjunct of every declared quantifier
+    /// (`Type::TVar` or `Type::Scheme`), normalized (so equality and display
+    /// agree on the canonical form), sorted by name then conjunct: the part of
+    /// the constraints that is the signature's identity.
+    pub fn constraint_view(&self) -> LPooled<Vec<(Type, Type)>> {
+        self.constraint_view_vars().drain(..).map(|(qv, t)| (qv.as_type(), t)).collect()
+    }
+
+    fn constraint_view_vars(&self) -> LPooled<Vec<(QuantVar, Type)>> {
+        let mut view: LPooled<Vec<(QuantVar, Type)>> = LPooled::take();
         if self.quantifiers.is_empty() {
             return view;
         }
         let Some(_guard) = Walking::enter(&VIEWING, self) else { return view };
-        // every cell the signature reaches, through its conjuncts too: a
-        // quantifier may occur only inside another's bound
-        let mut reached: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
-        self.collect_tvars(&mut reached);
-        if !self.quantifiers.iter().all(|q| reached.contains_key(q)) {
-            close_through_bounds(self, &mut reached, &mut TVarsSeen::take());
-        }
-        self.view_of(&mut reached, &mut view);
+        let mut reached: LPooled<AHashMap<ArcStr, QuantVar>> = LPooled::take();
+        collect_held(self, &mut reached);
+        self.view_of_vars(&mut reached, &mut view);
         view
     }
 
-    /// The part of [`Self::constraint_view`] after the cells are found:
+    /// The part of [`Self::constraint_view`] after the variables are found:
     /// the conjuncts of the quantifiers in `reached`, into `view`.
-    fn view_of(
+    fn view_of_vars(
         &self,
-        reached: &mut AHashMap<ArcStr, TVar>,
-        view: &mut Vec<(TVar, Type)>,
+        reached: &mut AHashMap<ArcStr, QuantVar>,
+        view: &mut Vec<(QuantVar, Type)>,
     ) {
         let mut cx = NormCx::take();
         for q in self.quantifiers.iter() {
-            let Some(tv) = reached.remove(q) else { continue };
-            for tc in tv.cell_above() {
+            let Some(qv) = reached.remove(q) else { continue };
+            for tc in qv.above() {
                 let n = tc.normalize_int(&mut cx).unwrap_or_else(|| tc.clone());
-                view.push((tv.clone(), n));
+                view.push((qv.clone(), n));
             }
         }
         // equality is blind to an open variable's name: `'a: 'b + 'c` holds two
         view.sort_by(|(a, x), (b, y)| {
-            a.name
-                .cmp(&b.name)
+            a.name()
+                .cmp(b.name())
                 .then_with(|| x.cmp(y))
                 .then_with(|| var_names(x).as_slice().cmp(var_names(y).as_slice()))
         });
         view.dedup_by(|(a, x), (b, y)| {
-            a.name == b.name
+            a.name() == b.name()
                 && x == y
                 && var_names(x).as_slice() == var_names(y).as_slice()
         });
     }
 
-    /// [`Self::constraint_view`] for printing, which asks it of every
-    /// signature of a nest: the quantifiers are looked up among the
-    /// cells the positions name (a nested signature's, once a print), and
-    /// only a quantifier no position names takes the walk through the
-    /// bounds of its own cells ([`collect_held`]).
-    fn printed_view(&self) -> LPooled<Vec<(TVar, Type)>> {
-        let mut view: LPooled<Vec<(TVar, Type)>> = LPooled::take();
-        if self.quantifiers.is_empty() {
-            return view;
-        }
-        let Some(_guard) = Walking::enter(&VIEWING, self) else { return view };
-        let mut reached: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
-        let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
-        self.for_each_type(&mut |t| t.collect_position_tvars(&mut reached, &mut seen));
-        if !self.quantifiers.iter().all(|q| reached.contains_key(q)) {
-            reached.clear();
-            collect_held(self, &mut reached);
-        }
-        self.view_of(&mut reached, &mut view);
-        view
+    /// [`Self::constraint_view_vars`] for printing.
+    fn printed_view(&self) -> LPooled<Vec<(QuantVar, Type)>> {
+        self.constraint_view_vars()
     }
 
     /// The canonical bytes the image keys this type by: the shape with
@@ -1580,7 +1605,7 @@ impl FnType {
     /// conjuncts are guarded per `FnType` address: one can reach back.
     #[doc(hidden)]
     pub fn for_each_part(&self, f: &mut impl FnMut(&Type, bool)) {
-        self.for_each_part_passing(&mut (), |_, _| true, &mut |_, t, c| f(t, c))
+        self.for_each_part_passing(&mut (), |_, _, _| true, &mut |_, t, c| f(t, c))
     }
 
     /// [`Self::for_each_part`] over the walk state `cx`, passing the
@@ -1588,7 +1613,7 @@ impl FnType {
     fn for_each_part_passing<C>(
         &self,
         cx: &mut C,
-        pass: impl Fn(&C, &TVar) -> bool,
+        mut pass: impl FnMut(&mut C, &ArcStr, usize) -> bool,
         f: &mut impl FnMut(&mut C, &Type, bool),
     ) {
         let _depth = PartsDepth::enter();
@@ -1619,16 +1644,21 @@ impl FnType {
         } else if let Some(_guard) =
             Walking::enter_guard(&CONSTRAINING, self as *const FnType as usize)
         {
-            // the cells the positions name, each nested signature's own
+            // the variables the positions name, each nested signature's own
             // conjunct pass left to that signature's walk
-            let mut cells: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
+            let mut vars: LPooled<AHashMap<ArcStr, QuantVar>> = LPooled::take();
             let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
-            self.for_each_type(&mut |t| t.collect_position_tvars(&mut cells, &mut seen));
-            for (_, tv) in sorted_tvars(cells.drain()).drain(..) {
-                if let Some(_cell) = Walking::enter_guard(&CONJUNCTS, tv.cell_addr())
-                    && pass(cx, &tv)
-                {
-                    for tc in tv.cell_above() {
+            self.for_each_type(&mut |t| {
+                t.collect_position_quant_vars(&mut vars, &mut seen)
+            });
+            let mut sorted: LPooled<Vec<(ArcStr, QuantVar)>> = vars.drain().collect();
+            sorted.sort_by(|a, b| a.0.cmp(&b.0));
+            for (name, qv) in sorted.drain(..) {
+                if !pass(cx, &name, qv.addr()) {
+                    continue;
+                }
+                if let Some(_cell) = Walking::enter_guard(&CONJUNCTS, qv.addr()) {
+                    for tc in qv.above() {
                         f(cx, &tc, true);
                     }
                 }
@@ -1820,6 +1850,21 @@ impl FnType {
         }
     }
 
+    /// Each of the signature's own quantifiers (`TVar` or `SchemeRef`), as the
+    /// signature names it.
+    pub(crate) fn each_quantifier_var(&self, mut f: impl FnMut(&ArcStr, &QuantVar)) {
+        if self.quantifiers.is_empty() {
+            return;
+        }
+        let mut named: LPooled<AHashMap<ArcStr, QuantVar>> = LPooled::take();
+        collect_held(self, &mut named);
+        for q in self.quantifiers.iter() {
+            if let Some(qv) = named.get(q) {
+                f(q, qv);
+            }
+        }
+    }
+
     /// Refuse a declared quantifier the signature does not hold: no
     /// position names it, nor a bound of a variable the signature holds.
     /// No call can choose one, so its declaration would decide nothing.
@@ -1862,29 +1907,8 @@ impl FnType {
                 ),
             };
         }
-        let mut held: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
-        self.in_name_scope(&mut TVarsSeen::take(), |seen| {
-            self.collect_tvars_seen(&mut held, seen);
-            let mut todo: LPooled<Vec<TVar>> = held.values().cloned().collect();
-            let mut found: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
-            while let Some(tv) = todo.pop() {
-                if !seen.passes(&tv) {
-                    continue;
-                }
-                for tc in tv.cell_above() {
-                    match tc.normalize_int(&mut seen.norm) {
-                        Some(n) => n.collect_tvars_seen(&mut found, seen),
-                        None => tc.collect_tvars_seen(&mut found, seen),
-                    }
-                }
-                for (name, tv) in found.drain() {
-                    if !held.contains_key(&name) {
-                        todo.push(tv.clone());
-                        held.insert(name, tv);
-                    }
-                }
-            }
-        });
+        let mut held: LPooled<AHashMap<ArcStr, QuantVar>> = LPooled::take();
+        collect_held(self, &mut held);
         match self.quantifiers.iter().find(|q| !held.contains_key(*q)) {
             None => Ok(()),
             Some(q) => bail!(
@@ -1983,13 +2007,36 @@ impl FnType {
         self.in_name_scope(seen, |seen| {
             self.for_each_part_passing(
                 seen,
-                TVarsSeen::passes,
+                TVarsSeen::pass_conjunct,
                 &mut |seen, t, constraint| match constraint {
                     true => match t.normalize_int(&mut seen.norm) {
                         Some(n) => n.collect_tvars_seen(known, seen),
                         None => t.collect_tvars_seen(known, seen),
                     },
                     false => t.collect_tvars_seen(known, seen),
+                },
+            )
+        })
+    }
+
+    pub(super) fn collect_quant_vars_seen(
+        &self,
+        known: &mut AHashMap<ArcStr, QuantVar>,
+        seen: &mut TVarsSeen,
+    ) {
+        if self.is_tvar_free() {
+            return;
+        }
+        self.in_name_scope(seen, |seen| {
+            self.for_each_part_passing(
+                seen,
+                TVarsSeen::pass_conjunct,
+                &mut |seen, t, constraint| match constraint {
+                    true => match t.normalize_int(&mut seen.norm) {
+                        Some(n) => n.collect_quant_vars_seen(known, seen),
+                        None => t.collect_quant_vars_seen(known, seen),
+                    },
+                    false => t.collect_quant_vars_seen(known, seen),
                 },
             )
         })
@@ -2408,6 +2455,7 @@ impl FnType {
             && match &self.throws {
                 Type::Bottom => true,
                 Type::Settled(s) => s.is_bottom(),
+                Type::Scheme(sr) => sr.generated(),
                 Type::TVar(tv) => match tv.binding() {
                     Some(b) => b.with_deref(|t| matches!(t, Some(Type::Bottom))),
                     None => tv.name.starts_with('_'),
@@ -2423,6 +2471,7 @@ impl FnType {
 fn is_self_param(a: &FnArgType) -> bool {
     let is_self = |t: &Type| {
         matches!(t, Type::TVar(tv) if &*tv.name == "self")
+            || matches!(t, Type::Scheme(sr) if &*sr.name == "self")
             || matches!(t, Type::Param(n) if &**n == "self")
     };
     matches!(&a.kind, FnArgKind::Positional { name: Some(n) } if &**n == "self")
@@ -2440,11 +2489,14 @@ fn is_self_param(a: &FnArgType) -> bool {
 /// or one instance's, is left out too: it prints where it occurs, as an
 /// inferred variable does. One entry per conjunct, a variable's conjuncts
 /// adjacent.
-fn printed_quantifiers(ft: &FnType) -> LPooled<Vec<(TVar, Type)>> {
+fn printed_quantifiers(ft: &FnType) -> LPooled<Vec<(QuantVar, Type)>> {
     let mut v = ft.printed_view();
     let as_they_stand = crate::print_standing();
-    v.retain(|(tv, _)| {
-        !tv.unwritten() && (!as_they_stand || tv.heads_a_printed_signature())
+    v.retain(|(qv, _)| match qv {
+        QuantVar::Cell(tv) => {
+            !tv.unwritten() && (!as_they_stand || tv.heads_a_printed_signature())
+        }
+        QuantVar::Scheme(sr) => !sr.unwritten(),
     });
     v
 }
@@ -2463,6 +2515,10 @@ pub(crate) fn same_written(a: &Type, b: &Type) -> bool {
     }
     fn go(a: &Type, b: &Type, seen: &mut ahash::AHashSet<(usize, usize)>) -> bool {
         crate::stack::ensure_sufficient(|| match (a, b) {
+            (Type::Scheme(x), Type::Scheme(y)) => {
+                x.same_scheme(y) || (!x.generated() && !y.generated() && x.name == y.name)
+            }
+            (Type::Rigid(x), Type::Rigid(y)) => x.same_rigid(y),
             (Type::TVar(x), Type::TVar(y)) => match (x.binding(), y.binding()) {
                 (Some(bx), Some(by)) => go(&bx, &by, seen),
                 (Some(bx), None) => go(&bx, b, seen),
@@ -2531,15 +2587,9 @@ pub(crate) fn same_written(a: &Type, b: &Type) -> bool {
                             let xc = x.constraint_view();
                             let yc = y.constraint_view();
                             xc.len() == yc.len()
-                                && xc.iter().zip(yc.iter()).all(
-                                    |((tv0, c0), (tv1, c1))| {
-                                        go(
-                                            &Type::TVar(tv0.clone()),
-                                            &Type::TVar(tv1.clone()),
-                                            seen,
-                                        ) && go(c0, c1, seen)
-                                    },
-                                )
+                                && xc.iter().zip(yc.iter()).all(|((v0, c0), (v1, c1))| {
+                                    go(v0, v1, seen) && go(c0, c1, seen)
+                                })
                         };
                         x.explicit_throws == y.explicit_throws
                             && x.quantifiers == y.quantifiers
@@ -2667,15 +2717,18 @@ impl fmt::Display for Ret<'_> {
 }
 
 /// Bounds as written: a variable's adjacent bounds joined with ` + `.
-pub(crate) fn write_bounds(
-    f: &mut impl fmt::Write,
-    bounds: &[(TVar, Type)],
-) -> fmt::Result {
-    for (i, (tv, t)) in bounds.iter().enumerate() {
+fn write_bounds(f: &mut impl fmt::Write, bounds: &[(QuantVar, Type)]) -> fmt::Result {
+    let name_of = |qv: &QuantVar| -> ArcStr {
+        match qv {
+            QuantVar::Cell(tv) => tvar::printed_name(tv),
+            QuantVar::Scheme(sr) => tvar::printed_scheme_name(sr),
+        }
+    };
+    for (i, (qv, t)) in bounds.iter().enumerate() {
         match i.checked_sub(1).map(|j| &bounds[j].0) {
-            Some(prev) if prev.name == tv.name => write!(f, " + {t}")?,
-            Some(_) => write!(f, ", '{}: {t}", tvar::printed_name(tv))?,
-            None => write!(f, "'{}: {t}", tvar::printed_name(tv))?,
+            Some(prev) if prev.name() == qv.name() => write!(f, " + {t}")?,
+            Some(_) => write!(f, ", '{}: {t}", name_of(qv))?,
+            None => write!(f, "'{}: {t}", name_of(qv))?,
         }
     }
     Ok(())
@@ -2820,8 +2873,13 @@ impl FnType {
             write_pretty_bounds(
                 buf,
                 &constraints,
-                |a, b| a.name == b.name,
-                |b, tv| write!(b, "'{}", tvar::printed_name(tv)),
+                |a, b| a.name() == b.name(),
+                |b, qv| match qv {
+                    QuantVar::Cell(tv) => write!(b, "'{}", tvar::printed_name(tv)),
+                    QuantVar::Scheme(sr) => {
+                        write!(b, "'{}", tvar::printed_scheme_name(sr))
+                    }
+                },
             )?;
         }
         // with no arguments the return type follows `fn(`'s `)` on its line

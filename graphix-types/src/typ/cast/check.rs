@@ -212,7 +212,9 @@ impl Type {
                 Some(t) => t.check_cast_int(env, seen),
                 None => bail!("can't cast a value to a free type variable"),
             },
-            Type::Rigid(_) => bail!("can't cast a value to a free type variable"),
+            Type::Rigid(_) | Type::Scheme(_) => {
+                bail!("can't cast a value to a free type variable")
+            }
             Type::ByRef(..) => bail!("can't cast a reference"),
             Type::Ref(tr) => {
                 let t = self.lookup_ref(env)?;
@@ -299,7 +301,7 @@ impl Type {
     pub fn ref_over_any(&self, env: &Env, reaching: &Type) -> bool {
         fn widen_tvars(t: &Type) -> Option<Type> {
             ensure_sufficient(|| match t {
-                Type::TVar(_) | Type::Rigid(_) => Some(Type::Any),
+                Type::TVar(_) | Type::Rigid(_) | Type::Scheme(_) => Some(Type::Any),
                 t => t.cow_children(&mut widen_tvars),
             })
         }
@@ -355,6 +357,24 @@ impl Type {
                         seen.keep(Some(r_head));
                         return res;
                     }
+                    if let Type::Scheme(sr) = r_ref {
+                        let key = (crate::typ::node_addr(p_ref), sr.slot_addr());
+                        if !seen_tvars.insert(key) {
+                            return false;
+                        }
+                        let bounds = sr.typed_bounds(env);
+                        let res = if bounds.is_empty() {
+                            !(sr.bounds().contains(&Type::Bound(Bound::NoError))
+                                && error_only(env, p_ref))
+                                && go(env, seen, seen_tvars, p_ref, &Type::Any)
+                        } else {
+                            bounds.iter().all(|b| go(env, seen, seen_tvars, p_ref, b))
+                        };
+                        seen_tvars.remove(&key);
+                        seen.keep(Some(p_head));
+                        seen.keep(Some(r_head));
+                        return res;
+                    }
                     if let Type::TVar(tv) = r_ref {
                         let key = (crate::typ::node_addr(p_ref), tv.cell_addr());
                         if !seen_tvars.insert(key) {
@@ -372,9 +392,13 @@ impl Type {
                         return res;
                     }
                     if let Type::App(c, arg) = r_ref {
-                        let res = if let Type::Rigid(cv) = &**c {
-                            let sealed: SmallVec<[crate::typ::TraitId; 2]> = cv
-                                .bounds()
+                        let ctor_bounds = match &**c {
+                            Type::Rigid(cv) => Some(cv.bounds()),
+                            Type::Scheme(cv) => Some(cv.bounds()),
+                            _ => None,
+                        };
+                        let res = if let Some(cbounds) = ctor_bounds {
+                            let sealed: SmallVec<[crate::typ::TraitId; 2]> = cbounds
                                 .iter()
                                 .filter_map(|b| match b {
                                     Type::Ref(tr) => env.trait_of_ref(tr).filter(|id| {
@@ -552,7 +576,7 @@ impl Type {
 
     pub(super) fn holds_unknown_in(&self, env: &Env, seen: &mut Verdicts<bool>) -> bool {
         self.holds(env, seen, &|t| match t {
-            Type::Any | Type::Rigid(_) => Some(true),
+            Type::Any | Type::Rigid(_) | Type::Scheme(_) => Some(true),
             Type::TVar(tv) if tv.binding().is_none() => Some(true),
             Type::Primitive(p) if p.intersects(SHARED_PRIMS | Typ::Abstract) => {
                 Some(true)
@@ -709,6 +733,16 @@ impl Type {
                     }
                     seen.beneath.push(addr);
                     let found = r.lower().iter().any(|l| l.holds(env, seen, leaf));
+                    seen.beneath.pop();
+                    found
+                }
+                Type::Scheme(sr) => {
+                    let addr = sr.slot_addr();
+                    if seen.beneath.contains(&addr) {
+                        return false;
+                    }
+                    seen.beneath.push(addr);
+                    let found = sr.lower().iter().any(|l| l.holds(env, seen, leaf));
                     seen.beneath.pop();
                     found
                 }

@@ -797,7 +797,9 @@ impl Checker {
             },
             Type::Bound(b) => unsupported(format!("bound {b:?} as a type"))?,
             Type::Settled(s) => self.conv(&s.typ, module)?,
-            Type::Rigid(_) | Type::Local(_) => unsupported("rigid type in AST")?,
+            Type::Rigid(_) | Type::Scheme(_) | Type::Local(_) => {
+                unsupported("rigid/scheme type in AST")?
+            }
         })
     }
 

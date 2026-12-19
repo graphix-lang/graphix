@@ -415,7 +415,7 @@ pub(super) fn write_mismatch(
     let holds_fn = |t: &Type| holds_fn(t, &mut LPooled::take());
     if !infinite
         && settled.is_none()
-        && (matches!(held, Type::TVar(_) | Type::Rigid(_))
+        && (matches!(held, Type::TVar(_) | Type::Rigid(_) | Type::Scheme(_))
             || holds_fn(&held)
             || holds_fn(&written))
     {

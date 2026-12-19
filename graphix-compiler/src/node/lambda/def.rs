@@ -1,6 +1,6 @@
 use super::{
     instance::{BuiltInLambda, GXLambda, UnknownBuiltIn, instance_type, instantiate},
-    table::{DefTable, DefTables, InstanceTypes, decode_lazy},
+    table::{DefTable, DefTables, InstanceTypes, KnownMap, decode_lazy},
 };
 use crate::{
     Apply, BindId, BindMode, CFlag, CompileCtx, Gc, InitFn, LambdaId, Node, Scope,
@@ -12,7 +12,9 @@ use crate::{
     node::collection::CollectionIntrinsic,
     reference::{Captures, Lives},
     typ::{
-        FnType, RigidGroupId, TVar, Type, rigid::unskolemize_reachable_cells, tvar::Level,
+        FnType, RigidGroupId, SchemeRemapMap, TVar, Type, bounds,
+        rigid::{seal_reachable_cells_memo, unskolemize_reachable_cells_memo},
+        tvar::Level,
     },
 };
 use ahash::{AHashMap, AHashSet};
@@ -184,13 +186,21 @@ pub(in crate::node) fn enclosing_tvars(
 /// instance's map of its definition's cells), the instance's copies.
 pub(super) fn written_tvars(
     def: &FnType,
-    known: Option<&AHashMap<usize, TVar>>,
+    mut known: Option<&mut KnownMap>,
 ) -> LPooled<Vec<(ArcStr, Type)>> {
-    let held = |ty: Type| match known {
-        None => ty,
-        Some(known) => ty.rename_with(known),
-    };
-    def.written_vars().drain(..).map(|(n, ty)| (n, held(ty))).collect()
+    def.written_vars()
+        .drain(..)
+        .map(|(n, ty)| {
+            let ty = match known.as_deref_mut() {
+                None => ty,
+                Some(k) if bounds::scheme(&ty) => {
+                    bounds::specialize_with(&ty, &mut k.cells, &mut k.schemes)
+                }
+                Some(k) => ty.rename_with(&k.cells),
+            };
+            (n, ty)
+        })
+        .collect()
 }
 
 /// What a body takes from the definitions lexically around it, innermost
@@ -214,12 +224,40 @@ impl Around {
         &self,
         group_id: RigidGroupId,
         replacement: &[TVar],
+        graphs: &mut SchemeRemapMap,
+        memo: &mut AHashMap<usize, Option<Type>>,
+    ) -> Option<Self> {
+        self.map_types(
+            &mut (graphs, memo),
+            |(g, m), t| t.unskolemize_memo(group_id, replacement, g, m),
+            |(g, m), ft| ft.unskolemize_memo(group_id, replacement, g, m),
+        )
+    }
+
+    pub(super) fn sealed(
+        &self,
+        map: &AHashMap<usize, Type>,
+        graphs: &mut SchemeRemapMap,
+        memo: &mut AHashMap<usize, Option<Type>>,
+    ) -> Option<Self> {
+        self.map_types(
+            &mut (graphs, memo),
+            |(g, m), t| t.seal_with_memo(map, g, m),
+            |(g, m), ft| ft.seal_with_memo(map, g, m),
+        )
+    }
+
+    fn map_types<C>(
+        &self,
+        cx: &mut C,
+        mut map_t: impl FnMut(&mut C, &Type) -> Option<Type>,
+        mut map_ft: impl FnMut(&mut C, &FnType) -> Option<FnType>,
     ) -> Option<Self> {
         let mut changed = false;
         let declared: SmallVec<[(ArcStr, Type); 4]> = self
             .declared
             .iter()
-            .map(|(n, t)| match t.unskolemize(group_id, replacement) {
+            .map(|(n, t)| match map_t(cx, t) {
                 Some(u) => {
                     changed = true;
                     (n.clone(), u)
@@ -230,7 +268,7 @@ impl Around {
         let instances: SmallVec<[Gc<FnType>; 2]> = self
             .instances
             .iter()
-            .map(|ft| match ft.unskolemize(group_id, replacement) {
+            .map(|ft| match map_ft(cx, ft) {
                 Some(u) => {
                     changed = true;
                     Gc::new(u)
@@ -297,6 +335,10 @@ pub struct LambdaDef {
     pub scope: Scope,
     pub argspec: Arc<[Arg]>,
     pub typ: Gc<FnType>,
+    /// The finalized signature after generalization seals its scheme cells to
+    /// immutable `Type::Scheme` nodes (or after unskolemizing an inner def).
+    /// Read through [`LambdaDef::sig`].
+    pub sealed_typ: OnceLock<Gc<FnType>>,
     /// What the definition's check settled, for its instances.
     pub table: SArc<DefTables>,
     /// What every compile of its body shares.
@@ -491,6 +533,7 @@ impl LambdaDef {
             scope,
             argspec,
             typ,
+            sealed_typ: OnceLock::new(),
             table,
             shared,
             facts: Mutex::new(facts),
@@ -654,10 +697,20 @@ pub struct ParamCalls {
 }
 
 impl LambdaDef {
+    /// The definition's current signature: its sealed scheme once generalized,
+    /// or its initial `typ` during checking / for non-generic defs.
+    pub fn sig(&self) -> &Gc<FnType> {
+        self.sealed_typ.get().unwrap_or(&self.typ)
+    }
+
+    pub(super) fn set_sealed_typ(&self, ft: Gc<FnType>) {
+        let _ = self.sealed_typ.set(ft);
+    }
+
     /// The dispatchers of the traits the definition's signature names as
     /// a bound.
     pub(super) fn bound_ids(&self, env: &Env, f: &mut impl FnMut(BindId)) {
-        env.bound_dispatchers(&self.typ, f)
+        env.bound_dispatchers(self.sig(), f)
     }
 
     /// Put back into `env` the bindings this definition captures that
@@ -777,7 +830,34 @@ impl LambdaDef {
         ctx: &mut CompileCtx,
         group_id: RigidGroupId,
         replacement: &[TVar],
+        graphs: &mut SchemeRemapMap,
     ) {
+        let mut memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
+        self.rewrite_held(
+            ctx,
+            &mut HeldRewrite::Unskolemize {
+                group_id,
+                replacement,
+                graphs,
+                memo: &mut memo,
+            },
+        );
+    }
+
+    /// Apply a sealed scheme's `(map, graphs)` to every `held` nested
+    /// definition (and its captured binds, unresolved trait calls, and pending
+    /// names) reachable from `self.shared`.
+    pub(super) fn seal_held(
+        &self,
+        ctx: &mut CompileCtx,
+        map: &AHashMap<usize, Type>,
+        graphs: &mut SchemeRemapMap,
+    ) {
+        let mut memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
+        self.rewrite_held(ctx, &mut HeldRewrite::Seal { map, graphs, memo: &mut memo });
+    }
+
+    fn rewrite_held(&self, ctx: &mut CompileCtx, rw: &mut HeldRewrite<'_>) {
         let mut held_ids: SmallVec<[LambdaId; 4]> = SmallVec::new();
         let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
         let mut work: LPooled<Vec<BodyShare>> = LPooled::take();
@@ -789,8 +869,8 @@ impl LambdaDef {
             let mut l = share.lock();
             if let Some(held) = &mut l.held {
                 for b in held.binds.iter_mut() {
-                    unskolemize_reachable_cells(&[&b.typ], &[], group_id, replacement);
-                    if let Some(t) = b.typ.unskolemize(group_id, replacement) {
+                    rw.pre_type(&b.typ);
+                    if let Some(t) = rw.typ(&b.typ) {
                         *b = Arc::new(Bind { typ: t, ..(**b).clone() });
                     }
                 }
@@ -805,11 +885,12 @@ impl LambdaDef {
                 else {
                     continue;
                 };
-                let ty = Type::Fn(inner.typ.clone());
-                unskolemize_reachable_cells(&[&ty], &[], group_id, replacement);
-                let new_typ = inner.typ.unskolemize(group_id, replacement).map(Gc::new);
+                let cur_sig = inner.sig();
+                let ty = Type::Fn(cur_sig.clone());
+                rw.pre_type(&ty);
+                let new_typ = rw.fntyp(cur_sig).map(Gc::new);
                 let new_table = inner.table.get().and_then(|ts| {
-                    ts.table.unskolemized(group_id, replacement).map(|t| {
+                    rw.table(&ts.table).map(|t| {
                         let dt = DefTables::default();
                         dt.set(super::table::Tables {
                             table: SArc::new(t),
@@ -819,9 +900,9 @@ impl LambdaDef {
                     })
                 });
                 let new_enclosing = match &inner.origin {
-                    DefOrigin::Source { data, .. } => data
-                        .get()
-                        .and_then(|d| d.enclosing.unskolemized(group_id, replacement)),
+                    DefOrigin::Source { data, .. } => {
+                        data.get().and_then(|d| rw.around(&d.enclosing))
+                    }
                     DefOrigin::Runtime(_) => None,
                 };
                 let new_argspec = {
@@ -829,18 +910,12 @@ impl LambdaDef {
                     let out: SmallVec<[Arg; 4]> = inner
                         .argspec
                         .iter()
-                        .map(|a| {
-                            match a
-                                .constraint
-                                .as_ref()
-                                .and_then(|c| c.unskolemize(group_id, replacement))
-                            {
-                                Some(u) => {
-                                    changed = true;
-                                    Arg { constraint: Some(u), ..a.clone() }
-                                }
-                                None => a.clone(),
+                        .map(|a| match a.constraint.as_ref().and_then(|c| rw.typ(c)) {
+                            Some(u) => {
+                                changed = true;
+                                Arg { constraint: Some(u), ..a.clone() }
                             }
+                            None => a.clone(),
                         })
                         .collect();
                     changed.then(|| Arc::from_iter(out))
@@ -862,7 +937,7 @@ impl LambdaDef {
                     inner.env.clone(),
                     inner.scope.clone(),
                     new_argspec.unwrap_or_else(|| inner.argspec.clone()),
-                    new_typ.unwrap_or_else(|| inner.typ.clone()),
+                    new_typ.unwrap_or_else(|| cur_sig.clone()),
                     new_table.unwrap_or_else(|| inner.table.clone()),
                     inner.shared.get().clone(),
                     *inner.facts.lock(),
@@ -890,14 +965,12 @@ impl LambdaDef {
                     .0
                     .iter()
                     .map(|(m, ty)| {
-                        let new_ty = ty.as_ref().map(|t| {
-                            match t.unskolemize(group_id, replacement) {
-                                Some(u) => {
-                                    changed = true;
-                                    u
-                                }
-                                None => t.clone(),
+                        let new_ty = ty.as_ref().map(|t| match rw.typ(t) {
+                            Some(u) => {
+                                changed = true;
+                                u
                             }
+                            None => t.clone(),
                         });
                         (*m, new_ty)
                     })
@@ -920,7 +993,7 @@ impl LambdaDef {
                     let params: SmallVec<[Type; 4]> = tr
                         .params
                         .iter()
-                        .map(|t| match t.unskolemize(group_id, replacement) {
+                        .map(|t| match rw.typ(t) {
                             Some(u) => {
                                 changed = true;
                                 u
@@ -936,7 +1009,7 @@ impl LambdaDef {
                 | crate::Pending::Written(t, _)
                 | crate::Pending::Raise { raised: t, .. }
                 | crate::Pending::SilentCatch { binder: t, .. } => {
-                    if let Some(u) = t.unskolemize(group_id, replacement) {
+                    if let Some(u) = rw.typ(t) {
                         *t = u;
                     }
                 }
@@ -982,9 +1055,9 @@ impl LambdaDef {
         };
         let def_typ = match mode {
             BindMode::Definition => {
-                ctx.rec_defs.get(&self.id).cloned().unwrap_or_else(|| self.typ.clone())
+                ctx.rec_defs.get(&self.id).cloned().unwrap_or_else(|| self.sig().clone())
             }
-            _ => self.typ.clone(),
+            _ => self.sig().clone(),
         };
         // the definition's names, the call site's handlers
         let scope =
@@ -1090,7 +1163,77 @@ impl fmt::Debug for LambdaDef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.origin.spec() {
             Some(spec) => write!(f, "{spec}"),
-            None => write!(f, "{}", self.typ),
+            None => write!(f, "{}", self.sig()),
+        }
+    }
+}
+
+enum HeldRewrite<'a> {
+    Unskolemize {
+        group_id: RigidGroupId,
+        replacement: &'a [TVar],
+        graphs: &'a mut SchemeRemapMap,
+        memo: &'a mut AHashMap<usize, Option<Type>>,
+    },
+    Seal {
+        map: &'a AHashMap<usize, Type>,
+        graphs: &'a mut SchemeRemapMap,
+        memo: &'a mut AHashMap<usize, Option<Type>>,
+    },
+}
+
+impl HeldRewrite<'_> {
+    fn pre_type(&mut self, t: &Type) {
+        match self {
+            Self::Unskolemize { group_id, replacement, graphs, memo } => {
+                unskolemize_reachable_cells_memo(
+                    &[t],
+                    &[],
+                    *group_id,
+                    replacement,
+                    graphs,
+                    memo,
+                );
+            }
+            Self::Seal { map, graphs, memo } => {
+                seal_reachable_cells_memo(&[t], &[], map, graphs, memo);
+            }
+        }
+    }
+
+    fn typ(&mut self, t: &Type) -> Option<Type> {
+        match self {
+            Self::Unskolemize { group_id, replacement, graphs, memo } => {
+                t.unskolemize_memo(*group_id, replacement, graphs, memo)
+            }
+            Self::Seal { map, graphs, memo } => t.seal_with_memo(map, graphs, memo),
+        }
+    }
+
+    fn fntyp(&mut self, ft: &FnType) -> Option<FnType> {
+        match self {
+            Self::Unskolemize { group_id, replacement, graphs, memo } => {
+                ft.unskolemize_memo(*group_id, replacement, graphs, memo)
+            }
+            Self::Seal { map, graphs, memo } => ft.seal_with_memo(map, graphs, memo),
+        }
+    }
+
+    fn table(&mut self, table: &DefTable) -> Option<DefTable> {
+        match self {
+            Self::Unskolemize { group_id, replacement, graphs, .. } => {
+                table.unskolemized(*group_id, replacement, graphs)
+            }
+            Self::Seal { map, graphs, .. } => table.sealed(map, graphs),
+        }
+    }
+
+    fn around(&mut self, around: &Around) -> Option<Around> {
+        match self {
+            Self::Unskolemize { group_id, replacement, graphs, memo } => {
+                around.unskolemized(*group_id, replacement, graphs, memo)
+            }
+            Self::Seal { map, graphs, memo } => around.sealed(map, graphs, memo),
         }
     }
 }

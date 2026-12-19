@@ -1155,26 +1155,29 @@ mod decode_tests {
     }
 
     #[test]
-    fn frozen_tvar_round_trip_preserves_frozen_state_sharing_and_constraints() {
+    fn sealed_scheme_round_trip_preserves_sharing_and_constraints() {
+        use crate::typ::SchemeGraph;
+
         let a = TVar::empty_generic(literal!("a"));
         let b = TVar::empty_generic(literal!("b"));
         b.add_cell_constraint(Type::Array(Gc::new(Type::TVar(a.clone()))));
         a.generalize();
         b.generalize();
         let a2 = a.renamed(literal!("a2"));
-        let orig = Type::Tuple(GcSlice::from_iter([
+        let orig = SchemeGraph::seal_declared(&Type::Tuple(GcSlice::from_iter([
             Type::TVar(a),
             Type::TVar(a2),
             Type::TVar(b),
-        ]))
-        .freeze_scheme();
+        ])));
         let Type::Tuple(orig_parts) = &orig else { unreachable!() };
-        let (Type::TVar(oa), Type::TVar(oa2), Type::TVar(ob)) =
+        let (Type::Scheme(oa), Type::Scheme(oa2), Type::Scheme(ob)) =
             (&orig_parts[0], &orig_parts[1], &orig_parts[2])
         else {
             unreachable!()
         };
-        assert!(oa.is_frozen() && oa2.is_frozen() && ob.is_frozen());
+        assert!(oa.same_scheme(oa2));
+        assert_eq!(oa2.name().as_str(), "a2");
+        assert!(!oa.same_scheme(ob));
 
         let mut enc = ImageEncoder::new();
         let buf = EncodeImage::with(&mut enc, || {
@@ -1189,19 +1192,18 @@ mod decode_tests {
             Type::decode(&mut b).unwrap()
         });
         let Type::Tuple(parts) = &back else { unreachable!() };
-        let (Type::TVar(ba), Type::TVar(ba2), Type::TVar(bb)) =
+        let (Type::Scheme(ba), Type::Scheme(ba2), Type::Scheme(bb)) =
             (&parts[0], &parts[1], &parts[2])
         else {
             unreachable!()
         };
-        assert!(ba.is_frozen() && ba2.is_frozen() && bb.is_frozen());
-        assert!(ba.same_cell(ba2), "shared frozen cell must stay shared after decode");
-        assert!(!ba.same_cell(oa), "decoded frozen cell must get a fresh cell_id");
-        assert!(ba.is_closed() && bb.is_closed());
-        let cons = bb.cell_declared();
+        assert!(ba.same_scheme(ba2), "shared scheme slot must stay shared after decode");
+        assert_eq!(ba2.name().as_str(), "a2");
+        assert!(!ba.same_scheme(oa), "decoded scheme graph must get a fresh graph id");
+        let cons = bb.declared();
         assert_eq!(cons.len(), 1);
         let Type::Array(elem) = &cons[0] else { unreachable!() };
-        let Type::TVar(ca) = &**elem else { unreachable!() };
-        assert!(ca.is_frozen() && ca.same_cell(ba));
+        let Type::Scheme(ca) = &**elem else { unreachable!() };
+        assert!(ca.same_scheme(ba));
     }
 }

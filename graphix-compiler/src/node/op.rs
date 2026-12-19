@@ -979,7 +979,12 @@ pub(crate) fn arith_rule(
     // the operands are one type here: one that holds no number is named
     Type::Primitive(Typ::number()).check_contains(env, &t).map_err(|e| {
         let one = match bounds::standing(&t) {
-            Type::Set(_) | Type::TVar(_) | Type::Rigid(_) | Type::Bottom | Type::Any => {
+            Type::Set(_)
+            | Type::TVar(_)
+            | Type::Rigid(_)
+            | Type::Scheme(_)
+            | Type::Bottom
+            | Type::Any => {
                 return told(e);
             }
             Type::Primitive(p) if p.len() != 1 => return told(e),

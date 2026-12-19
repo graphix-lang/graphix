@@ -1010,6 +1010,9 @@ fn abandon_stmt(
 /// Whether `t` holds a generic cell, a variable of a function it holds that
 /// a read copies.
 pub(crate) fn holds_generic(t: &Type) -> bool {
+    if t.has_scheme() {
+        return true;
+    }
     let mut cells: LPooled<AHashMap<usize, typ::TVar>> = LPooled::take();
     t.reached_cells(&mut cells);
     cells.values().any(|tv| tv.level().is_generic())

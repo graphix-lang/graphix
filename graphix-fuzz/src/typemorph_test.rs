@@ -1,4 +1,5 @@
 use super::*;
+use graphix_compiler::typ::TVar;
 
 const BODY: &str =
     "{ let a = i64:1; let b = array::map([i64:1], |x| x + i64:2); let c = a + i64:3; c }";

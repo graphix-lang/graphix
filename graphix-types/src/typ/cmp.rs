@@ -288,6 +288,7 @@ impl Type {
             (Type::Primitive(a), _) => matches!(other, Type::Primitive(b) if a == b),
             (Type::Param(a), _) => matches!(other, Type::Param(b) if a == b),
             (Type::Rigid(a), _) => matches!(other, Type::Rigid(b) if a == b),
+            (Type::Scheme(_), _) => matches!(other, Type::Scheme(_)),
             (Type::Settled(a), _) => matches!(other, Type::Settled(b) if a.id == b.id),
             (Type::Local(a), _) => matches!(other, Type::Local(b) if a == b),
             _ => ensure_sufficient(|| self.eq_composite_with(other, rc, memo)),
@@ -419,6 +420,7 @@ impl Type {
             Type::Primitive(a) => matches!(other, Type::Primitive(b) if a == b),
             Type::Param(a) => matches!(other, Type::Param(b) if a == b),
             Type::Rigid(a) => matches!(other, Type::Rigid(b) if a == b),
+            Type::Scheme(_) => matches!(other, Type::Scheme(_)),
             Type::Settled(a) => matches!(other, Type::Settled(b) if a.id == b.id),
             Type::Local(a) => matches!(other, Type::Local(b) if a == b),
             Type::Ref(a) => match other {
@@ -579,31 +581,32 @@ impl Type {
             Type::Set(_) => 5,
             Type::Param(_) => 6,
             Type::Rigid(_) => 7,
-            Type::Settled(_) => 8,
-            Type::Local(_) => 9,
-            Type::TVar(_) => 10,
-            Type::Error(_) => 11,
-            Type::Array(_) => 12,
-            Type::List(_) => 13,
-            Type::ByRef(Mutability::Shared, _) => 14,
-            Type::ByRef(Mutability::Mut, _) => 15,
-            Type::Tuple(_) => 16,
-            Type::Struct(_) => 17,
-            Type::Variant(..) => 18,
-            Type::Map { .. } => 19,
-            Type::Abstract { .. } => 20,
-            Type::App(..) => 21,
-            Type::Hole => 22,
-            Type::Bound(Bound::Concrete) => 23,
-            Type::Bound(Bound::Data) => 24,
-            Type::Bound(Bound::Function) => 25,
-            Type::Bound(Bound::Singleton) => 26,
-            Type::Bound(Bound::OneNumber) => 27,
-            Type::Bound(Bound::NoError) => 28,
-            Type::Bound(Bound::Discernible) => 29,
-            Type::Bound(Bound::Ordered) => 30,
-            Type::Bound(Bound::JsonData) => 31,
-            Type::Bound(Bound::TomlData) => 32,
+            Type::Scheme(_) => 8,
+            Type::Settled(_) => 9,
+            Type::Local(_) => 10,
+            Type::TVar(_) => 11,
+            Type::Error(_) => 12,
+            Type::Array(_) => 13,
+            Type::List(_) => 14,
+            Type::ByRef(Mutability::Shared, _) => 15,
+            Type::ByRef(Mutability::Mut, _) => 16,
+            Type::Tuple(_) => 17,
+            Type::Struct(_) => 18,
+            Type::Variant(..) => 19,
+            Type::Map { .. } => 20,
+            Type::Abstract { .. } => 21,
+            Type::App(..) => 22,
+            Type::Hole => 23,
+            Type::Bound(Bound::Concrete) => 24,
+            Type::Bound(Bound::Data) => 25,
+            Type::Bound(Bound::Function) => 26,
+            Type::Bound(Bound::Singleton) => 27,
+            Type::Bound(Bound::OneNumber) => 28,
+            Type::Bound(Bound::NoError) => 29,
+            Type::Bound(Bound::Discernible) => 30,
+            Type::Bound(Bound::Ordered) => 31,
+            Type::Bound(Bound::JsonData) => 32,
+            Type::Bound(Bound::TomlData) => 33,
         }
     }
 
@@ -660,6 +663,7 @@ impl Type {
             }
             (Type::Param(a), Type::Param(b)) => a.cmp(b),
             (Type::Rigid(a), Type::Rigid(b)) => a.cmp(b),
+            (Type::Scheme(_), Type::Scheme(_)) => Ordering::Equal,
             (Type::Settled(a), Type::Settled(b)) => a.id.cmp(&b.id),
             (Type::Local(a), Type::Local(b)) => a.cmp(b),
             (Type::TVar(a), Type::TVar(b)) => a.cmp_with_memo(b, rc, memo),
@@ -746,6 +750,7 @@ impl Type {
             | Type::Primitive(_)
             | Type::Param(_)
             | Type::Rigid(_)
+            | Type::Scheme(_)
             | Type::Settled(_)
             | Type::Local(_) => self.cmp_fields_with(other, rc, memo),
             _ => ensure_sufficient(|| self.cmp_fields_with(other, rc, memo)),
@@ -756,7 +761,9 @@ impl Type {
         let mut h = HashMemo::hasher();
         self.rank().hash(&mut h);
         match self {
-            Type::Bottom | Type::Any | Type::Hole | Type::Bound(_) => return h.finish(),
+            Type::Bottom | Type::Any | Type::Hole | Type::Bound(_) | Type::Scheme(_) => {
+                return h.finish();
+            }
             Type::Primitive(p) => {
                 p.hash(&mut h);
                 return h.finish();
@@ -862,6 +869,7 @@ impl Type {
             | Type::Primitive(_)
             | Type::Param(_)
             | Type::Rigid(_)
+            | Type::Scheme(_)
             | Type::Settled(_)
             | Type::Local(_) => (),
         });
@@ -870,7 +878,7 @@ impl Type {
 
     pub(crate) fn hash_with<H: Hasher, R: RefCmp>(&self, state: &mut H, rc: R) {
         match self {
-            Type::Bottom | Type::Any | Type::Hole | Type::Bound(_) => {
+            Type::Bottom | Type::Any | Type::Hole | Type::Bound(_) | Type::Scheme(_) => {
                 self.rank().hash(state);
             }
             Type::Primitive(p) => {
@@ -919,6 +927,7 @@ impl Type {
             | Type::Primitive(_)
             | Type::Param(_)
             | Type::Rigid(_)
+            | Type::Scheme(_)
             | Type::Local(_)
             | Type::Hole
             | Type::Bound(_) => None,

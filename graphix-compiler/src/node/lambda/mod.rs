@@ -526,15 +526,35 @@ impl Update for Lambda {
             elab_audit::fallback(&self.spec);
             return self.check_alone(ctx);
         };
-        if !bounds::take(&self.typ, &row) {
-            bailat!(self.spec, "BUG: a lambda's signature took no row")
-        }
         // a definition a check by bounds made generic is that scheme, as
         // the instance holds it
-        match (bounds::scheme(&row), self.named) {
-            (true, _) => (),
-            (false, true) => def.typ.generalize(def.level.depth()),
-            (false, false) => def.typ.claim(current_level()),
+        if bounds::scheme(&row) {
+            if let Type::Fn(row_ft) = &row {
+                let mut ft = (**row_ft).clone();
+                ft.lambda_ids = def.typ.lambda_ids.clone();
+                let sealed_ft = Gc::new(ft);
+                def.set_sealed_typ(sealed_ft.clone());
+                self.typ = Type::Fn(sealed_ft);
+            } else if !bounds::take(&self.typ, &row) {
+                bailat!(self.spec, "BUG: a lambda's signature took no row")
+            }
+        } else {
+            if !bounds::take(&self.typ, &row) {
+                bailat!(self.spec, "BUG: a lambda's signature took no row")
+            }
+            match self.named {
+                true => {
+                    def.typ.generalize(def.level.depth());
+                    let sealed = crate::typ::SchemeGraph::seal(&self.typ);
+                    if let Type::Fn(ref ft) = sealed.typ
+                        && (!sealed.map.is_empty() || !sealed.graphs.is_empty())
+                    {
+                        def.set_sealed_typ(ft.clone());
+                        self.typ = sealed.typ;
+                    }
+                }
+                false => def.typ.claim(current_level()),
+            }
         }
         let own = tables.table.calls_own;
         let mut facts = tables.table.facts;

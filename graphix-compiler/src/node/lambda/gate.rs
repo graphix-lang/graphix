@@ -9,11 +9,11 @@ use crate::{
     env::{Env, Lexical},
     expr::{At, Expr, ExprId, ModPath, WrittenPath},
     fusion,
-    ide::{HeldSpan, Ide, ModuleRefSite},
+    ide::{HeldSpan, ModuleRefSite},
     node::{Nop, compiler::compile, error::RaiseProbe, solving},
     typ::{
-        FnArgType, FnType, RigidGroup, RigidGroupId, RigidRef, TVar, TraitId, Type,
-        TypeMismatch, bounds,
+        FnArgType, FnType, RigidGroup, RigidGroupId, RigidRef, SchemeGraph,
+        SchemeRemapMap, TVar, TraitId, Type, TypeMismatch, bounds,
         tvar::{AtLevel, Declaring, Level, current_level},
     },
 };
@@ -47,6 +47,7 @@ struct DefGate {
     /// definition's.
     declared: LPooled<Vec<TVar>>,
     closing: Closing,
+    ide_bind_mark: usize,
 }
 
 /// How a definition's check by bounds closes.
@@ -212,6 +213,8 @@ impl DefGate {
         let declaring = Declaring::enter_with_tvars(rigid_pairs);
         ctx.rec_defs.insert(def.id, rigid_sig.clone());
         ctx.def_gate_depth += 1;
+        let mut ide_bind_mark = 0;
+        ctx.env.with_ide(|ide| ide_bind_mark = ide.binds.len());
         Ok(Self {
             def: def.id,
             depth: def.level.depth(),
@@ -225,6 +228,7 @@ impl DefGate {
             _declaring: declaring,
             declared,
             closing,
+            ide_bind_mark,
         })
     }
 
@@ -233,27 +237,36 @@ impl DefGate {
         self.faux.raised(ctx)
     }
 
-    /// Close the definition: a named definition generalizes to its scheme;
-    /// an unnamed lambda tracks its inline cells; both unskolemize their
-    /// rigid group back onto the definition's `TVar`s.
+    /// Close the definition: a named definition generalizes and seals to its
+    /// immutable scheme; an unnamed lambda tracks its inline cells; both
+    /// unskolemize their rigid group back onto the definition's `TVar`s.
     fn close(
         self,
         ctx: &mut CompileCtx,
         def: &LambdaDef,
         checked: &mut Option<DefTable>,
         spec: &Expr,
-    ) -> Result<()> {
+        body_ok: bool,
+    ) -> Result<Option<Gc<FnType>>> {
         ctx.def_gate_depth -= 1;
         let mut closed = Ok(());
         let orig_sig = Type::Fn(self.sig.clone());
         let unskolem =
             self.rigid_group.as_ref().map(|(gid, vars)| (*gid, vars.as_slice()));
+        let mut unsk_graphs: LPooled<SchemeRemapMap> = LPooled::take();
+        let mut held_cells: SmallVec<[TVar; 2]> = SmallVec::new();
         match self.closing {
             Closing::Inline { mark } => {
                 solving(|s| {
                     if let Some((gid, vars)) = unskolem {
                         s.flush_rigid_sinks(gid, vars);
-                        s.unskolemize_since(mark, gid, vars, &[&orig_sig]);
+                        s.unskolemize_since_with_graphs(
+                            mark,
+                            gid,
+                            vars,
+                            &[&orig_sig],
+                            &mut unsk_graphs,
+                        );
                     }
                     for v in bounds::cells_in(&orig_sig) {
                         if !v.level().is_generic() {
@@ -263,17 +276,20 @@ impl DefGate {
                 });
             }
             Closing::Scheme { mark } => {
-                ctx.env.with_ide(|ide| self.tell_held(ide, spec));
+                if ctx.env.ide.is_lsp() {
+                    self.collect_held(&mut held_cells);
+                }
                 let sig = Type::Fn(self.rigid_sig.clone());
                 let unsk_with_orig =
                     unskolem.map(|(gid, vars)| (gid, vars, Some(&orig_sig)));
                 closed = solving(|s| {
-                    s.generalize_closing(
+                    s.generalize_closing_with_graphs(
                         &ctx.env,
                         &sig,
                         self.depth - 1,
                         mark,
                         unsk_with_orig,
+                        Some(&mut unsk_graphs),
                     )
                 })
                 .at(spec);
@@ -282,22 +298,114 @@ impl DefGate {
                 }
             }
         }
+        let mut updated_sig = None;
         if let Some((gid, vars)) = unskolem {
-            if let Some(table) = checked.as_mut() {
-                table.unskolemize(gid, vars);
+            let mut memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
+            if let Some(u) =
+                self.sig.unskolemize_memo(gid, vars, &mut unsk_graphs, &mut memo)
+            {
+                updated_sig = Some(Gc::new(u));
             }
-            def.unskolemize_held(ctx, gid, vars);
+            if let Some(table) = checked.as_mut() {
+                table.unskolemize(gid, vars, &mut unsk_graphs);
+            }
+            def.unskolemize_held(ctx, gid, vars, &mut unsk_graphs);
+            let bind_mark = self.ide_bind_mark;
+            ctx.env.with_ide(|ide| {
+                for b in ide.binds.iter_mut().skip(bind_mark) {
+                    if let Some(u) =
+                        b.typ.unskolemize_memo(gid, vars, &mut unsk_graphs, &mut memo)
+                    {
+                        b.typ = u;
+                    }
+                }
+            });
+        }
+        if let Closing::Scheme { mark } = self.closing
+            && body_ok
+            && closed.is_ok()
+        {
+            let unsk_sig = updated_sig.as_ref().unwrap_or(&self.sig);
+            let mut sealed = SchemeGraph::seal(&Type::Fn(unsk_sig.clone()));
+            let sealed_changed = !sealed.map.is_empty() || !sealed.graphs.is_empty();
+            if sealed_changed {
+                let sealed_ft = match &sealed.typ {
+                    Type::Fn(ft) => ft.clone(),
+                    _ => unreachable!("sealing a FnType"),
+                };
+                def.set_sealed_typ(sealed_ft.clone());
+                solving(|s| {
+                    s.seal_since(mark, &sealed.map, &mut sealed.graphs, &[]);
+                });
+                if let Some(table) = checked.as_mut() {
+                    table.seal(&sealed.map, &mut sealed.graphs);
+                }
+                def.seal_held(ctx, &sealed.map, &mut sealed.graphs);
+                let bind_mark = self.ide_bind_mark;
+                ctx.env.with_ide(|ide| {
+                    let mut memo: LPooled<AHashMap<usize, Option<Type>>> =
+                        LPooled::take();
+                    for b in ide.binds.iter_mut().skip(bind_mark) {
+                        if let Some(u) = b.typ.seal_with_memo(
+                            &sealed.map,
+                            &mut sealed.graphs,
+                            &mut memo,
+                        ) {
+                            b.typ = u;
+                        }
+                    }
+                });
+                updated_sig = Some(sealed_ft);
+            } else if let Some(ref ft) = updated_sig {
+                def.set_sealed_typ(ft.clone());
+            }
+            if !held_cells.is_empty() {
+                let mut sealed_held: SmallVec<[Type; 2]> =
+                    SmallVec::with_capacity(held_cells.len());
+                for c in held_cells.drain(..) {
+                    let ty = match sealed.map.get(&c.cell_addr()) {
+                        Some(Type::Scheme(sr)) => {
+                            Type::Scheme(sr.renamed(c.name.clone()))
+                        }
+                        Some(other) => other.clone(),
+                        None => Type::TVar(c),
+                    };
+                    sealed_held.push(ty);
+                }
+                ctx.env.with_ide(|ide| {
+                    if let Some(end) = spec.end.get() {
+                        ide.held.push(HeldSpan {
+                            ori: spec.ori.clone(),
+                            pos: spec.pos,
+                            end,
+                            cells: sealed_held,
+                        })
+                    }
+                });
+            }
+        } else if let Some(ref ft) = updated_sig {
+            def.set_sealed_typ(ft.clone());
+        } else if !held_cells.is_empty() {
+            let cells = held_cells.drain(..).map(Type::TVar).collect();
+            ctx.env.with_ide(|ide| {
+                if let Some(end) = spec.end.get() {
+                    ide.held.push(HeldSpan {
+                        ori: spec.ori.clone(),
+                        pos: spec.pos,
+                        end,
+                        cells,
+                    })
+                }
+            });
         }
         ctx.rec_defs.remove(&self.def);
         self.faux.close(ctx);
-        closed
+        closed.map(|()| updated_sig)
     }
 
-    /// Tell the editor the quantifiers the close is about to generalize,
-    /// which a type shown in the definition's text holds as its own.
-    fn tell_held(&self, ide: &mut Ide, spec: &Expr) {
-        let Some(end) = spec.end.get() else { return };
-        let mut cells = SmallVec::new();
+    /// Collect the quantifiers the close is about to generalize, which a type
+    /// shown in the definition's text holds as its own.
+    fn collect_held(&self, cells: &mut SmallVec<[TVar; 2]>) {
         self.sig.each_quantifier(|name, tv| {
             if let Some(c) = tv.open_cell()
                 && !c.level().is_generic()
@@ -306,9 +414,6 @@ impl DefGate {
                 cells.push(c.renamed(name.clone()))
             }
         });
-        if !cells.is_empty() {
-            ide.held.push(HeldSpan { ori: spec.ori.clone(), pos: spec.pos, end, cells })
-        }
     }
 }
 
@@ -526,7 +631,7 @@ fn judge_default(ctx: &mut CompileCtx, at: &FnArgType, node: &mut Node) -> Resul
         // a parameter whose type a call decides takes the default at each
         // call that leaves the label out, and at no other; over a declared
         // variable, some instance of it has to
-        match (at.typ.has_rigid(), bounds::cells_in(&at.typ).is_empty()) {
+        match (at.typ.has_rigid(), bounds::var_addrs_in(&at.typ).is_empty()) {
             (true, _) => {
                 let target = at.typ.open_rigids(None).reset_tvars();
                 target.check_contains(&ctx.env, &inst)?;
@@ -655,10 +760,14 @@ impl Lambda {
         for n in defaults.drain(..) {
             ctx.discard(n)
         }
-        let closed = gate.close(ctx, def, &mut checked, spec);
+        let closed = gate.close(ctx, def, &mut checked, spec, res.is_ok());
         if let Some(table) = checked {
             def.table.set(Tables { table: SArc::new(table), outer: None })
         }
-        res.and(closed)
+        res?;
+        if let Some(sealed_ft) = closed? {
+            self.typ = Type::Fn(sealed_ft);
+        }
+        Ok(())
     }
 }

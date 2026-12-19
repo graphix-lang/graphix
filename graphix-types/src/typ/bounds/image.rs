@@ -48,7 +48,7 @@ fn get_all<T: Pack, A: smallvec::Array<Item = T>>(
     Ok(out)
 }
 
-fn put_cell(v: &Option<TVar>, buf: &mut impl BufMut) -> Result<(), PackError> {
+fn put_cell<V: Pack>(v: &Option<V>, buf: &mut impl BufMut) -> Result<(), PackError> {
     match v {
         None => Ok(buf.put_u8(0)),
         Some(v) => {
@@ -58,17 +58,17 @@ fn put_cell(v: &Option<TVar>, buf: &mut impl BufMut) -> Result<(), PackError> {
     }
 }
 
-fn get_cell(buf: &mut impl Buf) -> Result<Option<TVar>, PackError> {
+fn get_cell<V: Pack>(buf: &mut impl Buf) -> Result<Option<V>, PackError> {
     match u8::decode(buf)? {
         0 => Ok(None),
-        1 => Ok(Some(TVar::decode(buf)?)),
+        1 => Ok(Some(V::decode(buf)?)),
         _ => Err(PackError::InvalidFormat),
     }
 }
 
-impl Pat {
+impl<V: Pack> Pat<V> {
     fn image_encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
-        let all = |ps: &[Pat], buf: &mut _| -> Result<(), PackError> {
+        let all = |ps: &[Pat<V>], buf: &mut _| -> Result<(), PackError> {
             put_len(ps.len(), buf);
             ps.iter().try_for_each(|p| p.image_encode(buf))
         };
@@ -173,11 +173,11 @@ impl Pat {
         }
         let next = depth + 1;
         let mut decode_body = || -> Result<Self, PackError> {
-            let all = |buf: &mut _| -> Result<Vec<Pat>, PackError> {
+            let all = |buf: &mut _| -> Result<Vec<Pat<V>>, PackError> {
                 let n = get_count(buf)?;
                 let mut out = Vec::with_capacity(n.min(PREALLOC_CAP));
                 for _ in 0..n {
-                    out.push(Pat::image_decode_depth(buf, next)?);
+                    out.push(Pat::<V>::image_decode_depth(buf, next)?);
                 }
                 Ok(out)
             };
@@ -185,7 +185,7 @@ impl Pat {
                 0 => Pat::Any(get_cell(buf)?),
                 1 => Pat::Test(
                     Type::decode(buf)?,
-                    Box::new(Pat::image_decode_depth(buf, next)?),
+                    Box::new(Pat::<V>::image_decode_depth(buf, next)?),
                 ),
                 2 => Pat::Lit(Type::decode(buf)?, bool::decode(buf)?),
                 3 => Pat::Tuple(get_cell(buf)?, all(buf)?),
@@ -197,7 +197,7 @@ impl Pat {
                     for _ in 0..n {
                         fields.push((
                             ArcStr::decode(buf)?,
-                            Pat::image_decode_depth(buf, next)?,
+                            Pat::<V>::image_decode_depth(buf, next)?,
                         ));
                     }
                     Pat::Struct(v, fields, bool::decode(buf)?)
@@ -218,11 +218,11 @@ impl Pat {
                     let Type::Abstract { id, .. } = Type::decode(buf)? else {
                         return Err(PackError::InvalidFormat);
                     };
-                    Pat::Abs(v, id, Box::new(Pat::image_decode_depth(buf, next)?))
+                    Pat::Abs(v, id, Box::new(Pat::<V>::image_decode_depth(buf, next)?))
                 }
                 9 => Pat::Whole(
-                    TVar::decode(buf)?,
-                    Box::new(Pat::image_decode_depth(buf, next)?),
+                    V::decode(buf)?,
+                    Box::new(Pat::<V>::image_decode_depth(buf, next)?),
                 ),
                 10 => Pat::LitVal(Type::decode(buf)?, Value::decode(buf)?),
                 11 => Pat::ElemsPrefix {
@@ -251,8 +251,11 @@ impl Pat {
     }
 }
 
-impl Template {
-    fn image_encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
+impl<V: Pack> Template<V> {
+    pub(in crate::typ) fn image_encode(
+        &self,
+        buf: &mut impl BufMut,
+    ) -> Result<(), PackError> {
         let (arms, at, let_pattern) = self.parts();
         put_len(arms.len(), buf);
         for arm in arms.iter() {
@@ -263,15 +266,27 @@ impl Template {
         let_pattern.encode(buf)
     }
 
-    fn image_decode(buf: &mut impl Buf) -> Result<Gc<Self>, PackError> {
+    pub(in crate::typ) fn image_decode_raw(
+        buf: &mut impl Buf,
+    ) -> Result<Self, PackError> {
         let n = get_count(buf)?;
         let mut arms = Vec::with_capacity(n.min(PREALLOC_CAP));
         for _ in 0..n {
-            arms.push(Arm { pat: Pat::image_decode(buf)?, guarded: bool::decode(buf)? });
+            arms.push(Arm {
+                pat: Pat::<V>::image_decode(buf)?,
+                guarded: bool::decode(buf)?,
+            });
         }
         let at = ArcStr::decode(buf)?;
         let let_pattern = Option::<ArcStr>::decode(buf)?;
-        Ok(Gc::new(Self::of_parts(arms, at, let_pattern)))
+        Ok(Self::of_parts(arms, at, let_pattern))
+    }
+
+    fn image_decode(buf: &mut impl Buf) -> Result<Gc<Self>, PackError>
+    where
+        V: crate::gc::Trace + Send + Sync + 'static,
+    {
+        Ok(Gc::new(Self::image_decode_raw(buf)?))
     }
 }
 

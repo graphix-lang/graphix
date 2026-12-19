@@ -35,6 +35,16 @@ fn reaches_no_open_cell(
         }
         match t {
             Type::Rigid(_) => false,
+            Type::Scheme(sr) => {
+                if !sr.has_external_vars() {
+                    return true;
+                }
+                let mut ok = true;
+                sr.graph.for_each_external(&mut |ext| {
+                    ok = ok && reaches_no_open_cell(ext, epoch, seen, walked);
+                });
+                ok
+            }
             Type::Ref(r) => {
                 r.params.iter().all(|p| reaches_no_open_cell(p, epoch, seen, walked))
             }
@@ -249,14 +259,6 @@ pub(in crate::typ) fn would_cycle_inner(cell: &CellLock, t: &Type) -> bool {
 pub(in crate::typ) fn would_cycle_tv(tv: &TVar, t: &Type) -> bool {
     if t.is_tvar_free() {
         return false;
-    }
-    if let Some((cell_id, _)) = tv.frozen_parts() {
-        let mut walk = CycleWalk::new(cell_id, None, false);
-        let found = walk.go(t, Toward::Any, false).is_break();
-        if !found {
-            walk.number()
-        }
-        return found;
     }
     tv.with_cell(|c| would_cycle_inner(c, t))
 }
@@ -550,6 +552,26 @@ impl<'a> CycleWalk<'a> {
                 })
             }
             Type::TVar(tv) => self.cell(tv, toward, under),
+            Type::Scheme(sr) => {
+                let addr = sr.slot_addr();
+                if !self.visit(addr, toward, under) {
+                    return ControlFlow::Continue(());
+                }
+                if sr.has_external_vars() {
+                    if matches!(toward, Toward::Any | Toward::Above) {
+                        for c in sr.bounds().iter() {
+                            self.go(c, toward, under)?;
+                        }
+                    }
+                    if matches!(toward, Toward::Any | Toward::Below) {
+                        for l in sr.lower().iter() {
+                            self.go(l, toward, under)?;
+                        }
+                    }
+                }
+                self.leave();
+                ControlFlow::Continue(())
+            }
             Type::Fn(ft) => {
                 for a in ft.args.iter() {
                     let p_toward = match a.kind {
@@ -590,13 +612,6 @@ impl<'a> CycleWalk<'a> {
         }
         #[cfg(test)]
         CYCLE_CELLS.with(|n| n.set(n.get() + 1));
-        if let Some((_, constraints)) = tv.frozen_parts() {
-            if matches!(toward, Toward::Any | Toward::Above) {
-                constraints.iter().try_for_each(|c| self.go(c, toward, under))?;
-            }
-            self.leave();
-            return ControlFlow::Continue(());
-        }
         let (edges, place) = tv.peek(|c| (toward.edges(c), c.place()));
         // whether the cell's number stands, and it may then reach the target
         let stands = match (&mut self.visits, &place) {

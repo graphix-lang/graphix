@@ -14,7 +14,7 @@
 
 use super::{
     AbstractId, Bound, CoreTrait, DefSlice, DefaultType, FnArgKind, FnArgType, FnType,
-    Mutability, RigidGroup, TVar, TraitId, Type, TypeDefId, TypeRef, node_addr,
+    Mutability, RigidGroup, TraitId, Type, TypeDefId, TypeRef, node_addr,
     setops::strictly_identical, tvar::RigidCheck, variance,
 };
 use crate::{
@@ -168,6 +168,7 @@ pub(crate) fn step<M: SubMode>(
     match (&sub, &sup) {
         (Type::TVar(x), Type::TVar(y)) if x.same_cell(y) => return Ok(()),
         (Type::Rigid(x), Type::Rigid(y)) if x.same_rigid(y) => return Ok(()),
+        (Type::Scheme(x), Type::Scheme(y)) if x.same_scheme(y) => return Ok(()),
         (Type::Bottom, _) => {
             m.track(&sup);
             return Ok(());
@@ -225,7 +226,17 @@ pub(crate) fn step<M: SubMode>(
                 return Ok(());
             }
         }
-        if !matches!(sub, Type::TVar(_) | Type::Rigid(_)) {
+        if !matches!(sub, Type::TVar(_) | Type::Rigid(_) | Type::Scheme(_)) {
+            return Err(m.mismatch(&sub, &sup));
+        }
+    }
+    if let Type::Scheme(w) = &sup {
+        for l in w.lower().iter() {
+            if m.try_sub(|m| m.sub(env, &sub, l))? {
+                return Ok(());
+            }
+        }
+        if !matches!(sub, Type::TVar(_) | Type::Rigid(_) | Type::Scheme(_)) {
             return Err(m.mismatch(&sub, &sup));
         }
     }
@@ -235,7 +246,7 @@ pub(crate) fn step<M: SubMode>(
                 return Ok(());
             }
         }
-        if !matches!(sub, Type::TVar(_) | Type::Rigid(_)) {
+        if !matches!(sub, Type::TVar(_) | Type::Rigid(_) | Type::Scheme(_)) {
             return Err(m.mismatch(&sub, &sup));
         }
     }
@@ -244,6 +255,48 @@ pub(crate) fn step<M: SubMode>(
             && ms
                 .iter()
                 .any(|elem| matches!(&*decided(elem), Type::Rigid(w) if w.same_rigid(v)))
+        {
+            m.track(&sub);
+            m.track(&sup);
+            return Ok(());
+        }
+        let addr = v.slot_addr();
+        if !m.push_through(addr) {
+            return Err(m.mismatch(&sub, &sup));
+        }
+        let mut fits = false;
+        let mut hard = None;
+        for u in v.bounds().iter() {
+            if matches!(u, Type::Bound(_)) {
+                continue;
+            }
+            match m.try_sub(|m| m.sub(env, u, &sup)) {
+                Ok(true) => {
+                    fits = true;
+                    break;
+                }
+                Ok(false) => (),
+                Err(e) => {
+                    hard = Some(e);
+                    break;
+                }
+            }
+        }
+        m.pop_through();
+        if let Some(e) = hard {
+            return Err(e);
+        }
+        return match (fits, &sup) {
+            (true, _) => Ok(()),
+            (false, Type::Set(ms)) => m.below_union(env, &sub, ms, &sup),
+            (false, _) => Err(m.mismatch(&sub, &sup)),
+        };
+    }
+    if let Type::Scheme(v) = &sub {
+        if let Type::Set(ms) = &sup
+            && ms.iter().any(
+                |elem| matches!(&*decided(elem), Type::Scheme(w) if w.same_scheme(v)),
+            )
         {
             m.track(&sub);
             m.track(&sup);
@@ -800,6 +853,7 @@ fn hash_type_node(env: &Env, t: &Type, parts: &[Side]) -> Side {
         match t {
             Type::TVar(tv) => tv.cell_addr().hash(&mut h),
             Type::Rigid(r) => r.id().hash(&mut h),
+            Type::Scheme(sr) => sr.id().hash(&mut h),
             Type::Param(n) => n.hash(&mut h),
             Type::Local(s) => s.hash(&mut h),
             Type::Primitive(p) => p.bits().hash(&mut h),
@@ -1079,22 +1133,30 @@ impl<'e> Decided<'e> {
         }
     }
 
+    fn var_addr(t: &Type) -> Option<usize> {
+        match t {
+            Type::TVar(tv) => Some(tv.cell_addr()),
+            Type::Scheme(sr) => Some(sr.slot_addr()),
+            _ => None,
+        }
+    }
+
     fn decided_inst<'a>(&self, t: &'a Type) -> Cow<'a, Type> {
         let mut cur = decided(t);
         if self.inst.is_empty() {
             return cur;
         }
         loop {
-            let Type::TVar(tv) = &*cur else { return cur };
-            let Some((_, Some(next))) = self.inst.get(&tv.cell_addr()) else {
+            let Some(addr) = Self::var_addr(&cur) else { return cur };
+            let Some((_, Some(next))) = self.inst.get(&addr) else {
                 return cur;
             };
             cur = Cow::Owned(decided(next).into_owned());
         }
     }
 
-    fn is_unbound_quant(&self, tv: &TVar) -> bool {
-        matches!(self.inst.get(&tv.cell_addr()), Some((_, None)))
+    fn is_unbound_quant_addr(&self, addr: usize) -> bool {
+        matches!(self.inst.get(&addr), Some((_, None)))
     }
 
     fn occurs_or_escapes(&self, addr: usize, quant_depth: u32, t: &Type) -> bool {
@@ -1116,8 +1178,8 @@ impl<'e> Decided<'e> {
                             ControlFlow::Continue(())
                         }
                     }
-                    Type::TVar(tv) => {
-                        let a = tv.cell_addr();
+                    Type::TVar(_) | Type::Scheme(_) => {
+                        let a = Decided::var_addr(t).unwrap();
                         if a == addr
                             || matches!(
                                 d.inst.get(&a),
@@ -1162,6 +1224,13 @@ impl<'e> Decided<'e> {
                         other => Some(go(d, other).unwrap_or_else(|| other.clone())),
                     }
                 }
+                Type::Scheme(sr) => {
+                    let cur = d.decided_inst(t);
+                    match &*cur {
+                        Type::Scheme(u) if u.same_scheme(sr) => None,
+                        other => Some(go(d, other).unwrap_or_else(|| other.clone())),
+                    }
+                }
                 t => t.cow_children(&mut |c| go(d, c)),
             })
         }
@@ -1172,15 +1241,20 @@ impl<'e> Decided<'e> {
         }
     }
 
-    fn cell_kind(&self, tv: &TVar) -> CellKind {
-        if super::bounds::made(&Type::TVar(tv.clone())) {
+    fn cell_kind_var(&self, t: &Type) -> Option<CellKind> {
+        let is_made = match t {
+            Type::TVar(_) => super::bounds::made(t),
+            Type::Scheme(sr) => sr.is_solver_made(),
+            _ => return None,
+        };
+        Some(if is_made {
             match self.invariant {
                 true => CellKind::Rigid,
                 false => CellKind::Made,
             }
         } else {
             CellKind::Open
-        }
+        })
     }
 
     fn ident(&mut self, t: &Type) -> Side {
@@ -1364,7 +1438,7 @@ impl<'e> Decided<'e> {
                     }
                 }
                 Type::Bound(_) | Type::Ref(_) => has_other = true,
-                Type::TVar(tv) if matches!(self.cell_kind(tv), CellKind::Open) => {
+                other if matches!(self.cell_kind_var(other), Some(CellKind::Open)) => {
                     has_other = true;
                 }
                 other => {
@@ -1608,7 +1682,7 @@ impl<'e> Decided<'e> {
         &mut self,
         f_sub: &FnType,
         f_sup: &FnType,
-        own: &[(TVar, usize)],
+        own: &[(super::rigid::QuantVar, usize)],
     ) -> SubResult {
         let env = self.env;
         relate_fn_core(self, env, f_sub, f_sup, FnPolicy::Decided)?;
@@ -1625,7 +1699,7 @@ impl<'e> Decided<'e> {
                     };
                     checked[idx] = true;
                     progress = true;
-                    for c in q.cell_above().iter() {
+                    for c in q.above().iter() {
                         self.sub(env, &target, c)?;
                     }
                 }
@@ -1745,11 +1819,10 @@ impl SubMode for Decided<'_> {
         {
             return Ok(None);
         }
-        match (sub, sup) {
-            (Type::TVar(y), Type::TVar(x))
-                if self.is_unbound_quant(x) && self.is_unbound_quant(y) =>
-            {
-                let (xa, ya) = (x.cell_addr(), y.cell_addr());
+        let sub_q = Self::var_addr(sub).filter(|&a| self.is_unbound_quant_addr(a));
+        let sup_q = Self::var_addr(sup).filter(|&a| self.is_unbound_quant_addr(a));
+        match (sub_q, sup_q) {
+            (Some(ya), Some(xa)) => {
                 let dx = self.inst[&xa].0;
                 let dy = self.inst[&ya].0;
                 if dx >= dy {
@@ -1757,55 +1830,72 @@ impl SubMode for Decided<'_> {
                 } else {
                     self.bind_quantifier(ya, sup)?;
                 }
-                Ok(Some(()))
+                return Ok(Some(()));
             }
-            (_, Type::TVar(x)) if self.is_unbound_quant(x) => {
-                self.bind_quantifier(x.cell_addr(), sub)?;
-                Ok(Some(()))
+            (_, Some(xa)) => {
+                self.bind_quantifier(xa, sub)?;
+                return Ok(Some(()));
             }
-            (Type::TVar(y), _) if self.is_unbound_quant(y) => {
-                self.bind_quantifier(y.cell_addr(), sup)?;
-                Ok(Some(()))
+            (Some(ya), _) => {
+                self.bind_quantifier(ya, sup)?;
+                return Ok(Some(()));
             }
-            (Type::TVar(y), Type::TVar(x)) => {
-                match (self.cell_kind(y), self.cell_kind(x)) {
-                    (CellKind::Rigid, CellKind::Rigid) => Ok(None),
-                    _ => {
-                        let (yl, yu, xu) =
-                            (y.cell_lower(), y.cell_above(), x.cell_above());
-                        self.relate_cell_pair(
-                            y.cell_addr(),
-                            &yl,
-                            &yu,
-                            x.cell_addr(),
-                            &xu,
-                        )?;
-                        Ok(Some(()))
-                    }
+            (None, None) => (),
+        }
+        let cell_bounds =
+            |t: &Type| -> (usize, SmallVec<[Type; 1]>, SmallVec<[Type; 1]>) {
+                match t {
+                    Type::TVar(tv) => (tv.cell_addr(), tv.cell_lower(), tv.cell_above()),
+                    Type::Scheme(sr) => (
+                        sr.slot_addr(),
+                        sr.lower().iter().cloned().collect(),
+                        sr.bounds().iter().cloned().collect(),
+                    ),
+                    Type::Rigid(r) => (
+                        r.slot_addr(),
+                        r.lower().iter().cloned().collect(),
+                        r.bounds().iter().cloned().collect(),
+                    ),
+                    _ => unreachable!(),
                 }
-            }
-            (Type::Rigid(y), Type::TVar(x)) => match self.cell_kind(x) {
-                CellKind::Rigid => Ok(None),
-                CellKind::Made | CellKind::Open => {
-                    let (yl, yu, xu) = (y.lower(), y.bounds(), x.cell_above());
-                    self.relate_cell_pair(y.slot_addr(), &yl, &yu, x.cell_addr(), &xu)?;
+            };
+        let sub_kind = self.cell_kind_var(sub);
+        let sup_kind = self.cell_kind_var(sup);
+        match (sub_kind, sup_kind) {
+            (Some(yk), Some(xk)) => match (yk, xk) {
+                (CellKind::Rigid, CellKind::Rigid) => Ok(None),
+                _ => {
+                    let (ya, yl, yu) = cell_bounds(sub);
+                    let (xa, _, xu) = cell_bounds(sup);
+                    self.relate_cell_pair(ya, &yl, &yu, xa, &xu)?;
                     Ok(Some(()))
                 }
             },
-            (Type::TVar(y), Type::Rigid(x)) => match self.cell_kind(y) {
+            (None, Some(xk)) if matches!(sub, Type::Rigid(_)) => match xk {
                 CellKind::Rigid => Ok(None),
                 CellKind::Made | CellKind::Open => {
-                    let (yl, yu, xu) = (y.cell_lower(), y.cell_above(), x.bounds());
-                    self.relate_cell_pair(y.cell_addr(), &yl, &yu, x.slot_addr(), &xu)?;
+                    let (ya, yl, yu) = cell_bounds(sub);
+                    let (xa, _, xu) = cell_bounds(sup);
+                    self.relate_cell_pair(ya, &yl, &yu, xa, &xu)?;
                     Ok(Some(()))
                 }
             },
-            (_, Type::TVar(x)) => match self.cell_kind(x) {
+            (Some(yk), None) if matches!(sup, Type::Rigid(_)) => match yk {
+                CellKind::Rigid => Ok(None),
+                CellKind::Made | CellKind::Open => {
+                    let (ya, yl, yu) = cell_bounds(sub);
+                    let (xa, _, xu) = cell_bounds(sup);
+                    self.relate_cell_pair(ya, &yl, &yu, xa, &xu)?;
+                    Ok(Some(()))
+                }
+            },
+            (None, Some(xk)) => match xk {
                 CellKind::Made => Ok(Some(())),
                 CellKind::Rigid => Ok(None),
                 CellKind::Open => {
+                    let (xa, _, xu) = cell_bounds(sup);
                     let sub_id = self.ident(sub);
-                    let key = (x.cell_addr(), sub_id, self.invariant);
+                    let key = (xa, sub_id, self.invariant);
                     if let Some(&(_, _, _, d)) = self
                         .open_through
                         .iter()
@@ -1816,7 +1906,7 @@ impl SubMode for Decided<'_> {
                     }
                     self.open_through.push((key.0, key.1, key.2, self.depth));
                     let res = (|| -> SubResult {
-                        for c in x.cell_above().iter() {
+                        for c in xu.iter() {
                             self.sub(env, sub, c)?;
                         }
                         Ok(())
@@ -1826,11 +1916,11 @@ impl SubMode for Decided<'_> {
                     Ok(Some(()))
                 }
             },
-            (Type::TVar(y), _) => match self.cell_kind(y) {
+            (Some(yk), None) => match yk {
                 CellKind::Made | CellKind::Open => Ok(Some(())),
                 CellKind::Rigid => Ok(None),
             },
-            _ => Ok(None),
+            (None, None) => Ok(None),
         }
     }
 
@@ -2034,29 +2124,38 @@ impl SubMode for Decided<'_> {
     }
 
     fn relate_fn(&mut self, _env: &Env, f_sub: &FnType, f_sup: &FnType) -> SubResult {
-        let mut added_skolems: SmallVec<[TVar; 4]> = SmallVec::new();
+        use super::rigid::QuantVar;
+        let mut added_skolems: SmallVec<[QuantVar; 4]> = SmallVec::new();
         if !f_sup.quantifiers.is_empty() {
-            f_sup.each_quantifier(|_, tv| {
-                if let Some(open) = tv.open_cell() {
-                    let addr = open.cell_addr();
+            f_sup.each_quantifier_var(|_, qv| {
+                let canon = match qv {
+                    QuantVar::Cell(tv) => tv.open_cell().map(QuantVar::Cell),
+                    QuantVar::Scheme(sr) => Some(QuantVar::Scheme(sr.clone())),
+                };
+                if let Some(c) = canon {
+                    let addr = c.addr();
                     if !self.inst.contains_key(&addr)
-                        && !added_skolems.iter().any(|a| a.cell_addr() == addr)
+                        && !added_skolems.iter().any(|a| a.addr() == addr)
                     {
-                        added_skolems.push(open);
+                        added_skolems.push(c);
                     }
                 }
             });
         }
-        let mut own: SmallVec<[(TVar, usize); 4]> = SmallVec::new();
+        let mut own: SmallVec<[(QuantVar, usize); 4]> = SmallVec::new();
         if !f_sub.quantifiers.is_empty() {
-            f_sub.each_quantifier(|_, tv| {
-                if let Some(open) = tv.open_cell() {
-                    let addr = open.cell_addr();
+            f_sub.each_quantifier_var(|_, qv| {
+                let canon = match qv {
+                    QuantVar::Cell(tv) => tv.open_cell().map(QuantVar::Cell),
+                    QuantVar::Scheme(sr) => Some(QuantVar::Scheme(sr.clone())),
+                };
+                if let Some(c) = canon {
+                    let addr = c.addr();
                     if !self.inst.contains_key(&addr)
-                        && !added_skolems.iter().any(|a| a.cell_addr() == addr)
+                        && !added_skolems.iter().any(|a| a.addr() == addr)
                         && !own.iter().any(|(_, a)| *a == addr)
                     {
-                        own.push((open, addr));
+                        own.push((c, addr));
                     }
                 }
             });
@@ -2069,7 +2168,7 @@ impl SubMode for Decided<'_> {
         let trail_base = self.trail.len();
         let added_n = added_skolems.len() as u32;
         let (f_sub_skolem, f_sup_skolem) = if !added_skolems.is_empty() {
-            let map = RigidGroup::from_tvars(&added_skolems, None, false, depth).map;
+            let map = RigidGroup::from_quant_vars(&added_skolems, None, false, depth).map;
             self.skolem_count += added_n;
             (f_sub.replace_cells(&map), f_sup.replace_cells(&map))
         } else {
@@ -2167,7 +2266,7 @@ fn check_fixed_vars(env: &Env, p: Bound, t: &Type, rigid: RigidCheck) -> Result<
                     }
                     r.conjunct_implies(self.env, &self.bound)
                 }
-                Type::Rigid(_) => Ok(true),
+                Type::Rigid(_) | Type::Scheme(_) => Ok(true),
                 Type::TVar(tv) => match tv.binding() {
                     Some(b) => self.go(&b, nested),
                     None => Ok(true),

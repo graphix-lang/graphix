@@ -266,6 +266,7 @@ fn identity(t: &Type) -> Option<(Identity, Type)> {
         | Type::Abstract { .. }
         | Type::Param(_)
         | Type::Rigid(_)
+        | Type::Scheme(_)
         | Type::Local(_)
         | Type::Hole
         | Type::Bound(_) => return None,

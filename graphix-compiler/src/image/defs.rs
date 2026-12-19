@@ -225,7 +225,8 @@ pub(crate) fn def_encode(
         env,
         scope,
         argspec,
-        typ,
+        typ: _,
+        sealed_typ: _,
         table,
         shared,
         facts,
@@ -237,6 +238,7 @@ pub(crate) fn def_encode(
         level,
         captures: _,
     } = def;
+    let typ = def.sig();
     // a runtime-built definition exists only once a cycle ran
     let DefOrigin::Source { kind, flags, data, body_lexical: _ } = origin else {
         return Err(PackError::Application(super::NOT_QUIESCENT));

@@ -12,7 +12,7 @@ use crate::{
     BindId, SourcePosition,
     env::{Bind, TypeDef},
     expr::{ModPath, Origin, WrittenPath},
-    typ::{TVar, Type},
+    typ::Type,
 };
 use ahash::{AHashMap, AHashSet};
 use arcstr::ArcStr;
@@ -190,7 +190,7 @@ pub struct HeldSpan {
     pub ori: Arc<Origin>,
     pub pos: SourcePosition,
     pub end: SourcePosition,
-    pub cells: SmallVec<[TVar; 2]>,
+    pub cells: SmallVec<[Type; 2]>,
 }
 
 /// The warnings printed while a record is open (`Some`), in the order

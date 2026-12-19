@@ -561,7 +561,7 @@ impl GXLambda {
         // under the definition's names
         let written = match (&types, &typing) {
             (Some(types), Typing::Substituted(_, def)) => {
-                written_tvars(def, Some(&types.known.lock()))
+                written_tvars(def, Some(&mut types.known.lock()))
             }
             _ => written_tvars(&typ, None),
         };

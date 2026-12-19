@@ -60,8 +60,9 @@ fn builtin_access(cs: &CallSite, ctx: &CompileCtx, detail: Detail, s: &mut Summa
             Some(Type::Fn(ft)) => Some(ft.clone()),
             _ => None,
         });
-        let cb_ft = inst.as_deref().unwrap_or(&def.typ);
-        if cb_ft.rtype.reaches_out(env) || def.typ.rtype.reaches_out(env) {
+        let sig = def.sig();
+        let cb_ft = inst.as_deref().unwrap_or(sig);
+        if cb_ft.rtype.reaches_out(env) || sig.rtype.reaches_out(env) {
             s.dynamic_call();
             return;
         }
@@ -101,7 +102,7 @@ fn summarize_def(
     s: &mut Summary,
 ) {
     let env = &ctx.env;
-    let ft = inst_ft.unwrap_or(&def.typ);
+    let ft = inst_ft.unwrap_or_else(|| def.sig());
     let may_abstract = caller_may_abstract
         || ft.args.iter().any(|a| a.typ.holds_abstract(env) || a.typ.holds_unknown(env))
         || ft

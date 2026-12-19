@@ -21,11 +21,10 @@ use crate::{
     expr::{Expr, ExprId, ModPath, Origin, Source, WrittenAt},
     ids::{IdRelocation, IdSpan, IdSpans},
     typ::{
-        FnType, MapType, ResolvedRef, Settled, SettledId, TVar, Type,
+        FnType, MapType, ResolvedRef, SchemeGraph, SchemeRef, Settled, SettledId, TVar,
+        Type,
         fntyp::LambdaIds,
-        tvar::{
-            CellLock, CellRef, TCell, TVarId, TVarImage, current_task, fresh_cell_id,
-        },
+        tvar::{CellLock, CellRef, TCell, TVarId, TVarImage},
     },
 };
 use ahash::AHashMap;
@@ -222,7 +221,7 @@ pub struct ImageEncoder {
     origins: Table<usize, Arc<Origin>>,
     tvars: Table<usize, TVar>,
     cells: Table<usize, CellRef>,
-    frozen_cells: Table<usize, GcSlice<Type>>,
+    schemes: Table<usize, Arc<SchemeGraph>>,
     settled: Table<usize, Arc<Settled>>,
     /// Expressions by the address of the session's clone
     /// ([`expr_key`]).
@@ -293,13 +292,6 @@ impl ImageEncoder {
     }
 }
 
-#[doc(hidden)]
-#[derive(Clone)]
-pub struct FrozenCell {
-    cell_id: usize,
-    constraints: GcSlice<Type>,
-}
-
 /// A decoded object in its ordinal's slot of the store.
 #[doc(hidden)]
 pub enum Obj {
@@ -309,7 +301,7 @@ pub enum Obj {
     Origin(Arc<Origin>),
     TVar(TVar),
     Cell(CellRef),
-    FrozenCell(FrozenCell),
+    Scheme(Arc<SchemeGraph>),
     Settled(Arc<Settled>),
     Expr(Box<Expr>),
     Type(Type),
@@ -361,7 +353,7 @@ object!(Resolved, Resolved);
 object!(Arc<Origin>, Origin);
 object!(TVar, TVar);
 object!(CellRef, Cell);
-object!(FrozenCell, FrozenCell);
+object!(Arc<SchemeGraph>, Scheme);
 object!(Arc<Settled>, Settled);
 object!(box Expr, Expr);
 object!(Type, Type);
@@ -1687,28 +1679,61 @@ pub(crate) fn tvar_encode(tv: &TVar, buf: &mut impl BufMut) -> Result<(), PackEr
                 id.encode(buf)?;
                 cell_encode(&cell, buf)
             }
-            TVarImage::Frozen { id, cell_id, constraints } => {
-                1u8.encode(buf)?;
-                tv.name.encode(buf)?;
-                id.encode(buf)?;
-                frozen_cell_encode(cell_id, constraints, buf)
-            }
         },
     )
 }
 
-fn frozen_cell_encode(
-    cell_id: usize,
-    constraints: &GcSlice<Type>,
+pub(crate) fn scheme_ref_len(sr: &SchemeRef) -> usize {
+    let g_len = object_len(
+        &(Arc::as_ptr(&sr.graph) as usize),
+        |k| (*k, sr.graph.clone()),
+        |e| &mut e.schemes,
+    );
+    let custom = sr.name != sr.graph.slots[sr.slot as usize].name;
+    g_len
+        + varint_len(sr.slot as u64)
+        + 1
+        + if custom { sr.name.encoded_len() } else { 0 }
+}
+
+pub(crate) fn scheme_ref_encode(
+    sr: &SchemeRef,
     buf: &mut impl BufMut,
 ) -> Result<(), PackError> {
+    let key = Arc::as_ptr(&sr.graph) as usize;
     object_encode(
-        &cell_id,
-        |k| (*k, constraints.clone()),
-        |e| &mut e.frozen_cells,
+        &key,
+        |k| (*k, sr.graph.clone()),
+        |e| &mut e.schemes,
         buf,
-        |buf| slice_encode(constraints, buf),
-    )
+        |buf| sr.graph.image_encode(buf),
+    )?;
+    encode_varint(sr.slot as u64, buf);
+    let custom = sr.name != sr.graph.slots[sr.slot as usize].name;
+    custom.encode(buf)?;
+    if custom {
+        sr.name.encode(buf)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn scheme_ref_decode(buf: &mut impl Buf) -> Result<SchemeRef, PackError> {
+    let graph = scheme_graph_decode(buf)?;
+    let slot =
+        u32::try_from(decode_varint(buf)?).map_err(|_| PackError::InvalidFormat)?;
+    if slot as usize >= graph.slots.len() {
+        return Err(PackError::InvalidFormat);
+    }
+    let name = if bool::decode(buf)? {
+        ArcStr::decode(buf)?
+    } else {
+        graph.slots[slot as usize].name.clone()
+    };
+    Ok(SchemeRef { graph, slot, name })
+}
+
+fn scheme_graph_decode(buf: &mut impl Buf) -> Result<Arc<SchemeGraph>, PackError> {
+    object_decode(buf, |sub| SchemeGraph::image_decode(sub), |b| scheme_graph_decode(b))
 }
 
 pub(crate) fn settled_len(s: &Arc<Settled>) -> usize {
@@ -1836,40 +1861,10 @@ pub(crate) fn tvar_decode(buf: &mut impl Buf) -> Result<TVar, PackError> {
                 tv.init_cell(cell);
                 Ok(tv)
             }
-            1 => {
-                let name = Pack::decode(sub)?;
-                let id = TVarId::decode(sub)?;
-                let fc = frozen_cell_decode(sub)?;
-                let tv = TVar::from_frozen(
-                    name,
-                    id,
-                    fc.cell_id,
-                    current_task(),
-                    fc.constraints,
-                );
-                if !enter(Obj::TVar(tv.clone()))? {
-                    return Err(PackError::InvalidFormat);
-                }
-                Ok(tv)
-            }
             _ => Err(PackError::InvalidFormat),
         },
         |b| tvar_decode(b),
         unknown_tag,
-    )
-}
-
-fn frozen_cell_decode(buf: &mut impl Buf) -> Result<FrozenCell, PackError> {
-    object_decode(
-        buf,
-        |sub| {
-            let constraints: Vec<Type> = Pack::decode(sub)?;
-            Ok(FrozenCell {
-                cell_id: fresh_cell_id(),
-                constraints: GcSlice::from_iter(constraints),
-            })
-        },
-        |b| frozen_cell_decode(b),
     )
 }
 

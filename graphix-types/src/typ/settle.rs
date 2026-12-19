@@ -266,14 +266,22 @@ fn walk_reached_inner(
         return;
     }
     crate::stack::ensure_sufficient(|| match t {
+        Type::Scheme(sr) => {
+            if nodes.insert(sr.slot_addr()) {
+                for t in sr.bounds().iter().chain(sr.lower().iter()) {
+                    walk_reached_inner(t, nodes, include_throws, first)
+                }
+                if sr.has_external_vars()
+                    && nodes.insert(triomphe::Arc::as_ptr(sr.graph()) as usize)
+                {
+                    sr.graph().for_each_external(&mut |ext| {
+                        walk_reached_inner(ext, nodes, include_throws, first)
+                    });
+                }
+            }
+        }
         Type::TVar(tv) => {
             if first(tv) {
-                if let Some((_, cons)) = tv.frozen_parts() {
-                    for t in cons.iter() {
-                        walk_reached_inner(t, nodes, include_throws, first)
-                    }
-                    return;
-                }
                 let (bound, cons, below) = tv.peek(|cell| {
                     (
                         cell.binding.clone(),

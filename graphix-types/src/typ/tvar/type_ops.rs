@@ -1,10 +1,10 @@
 #[cfg(test)]
 use super::MAY_BE_ERROR_NAMES;
 use super::{
-    CellFact, Level, RigidCheck, TVar,
+    Level, RigidCheck, TVar,
     decl::{Subst, keep_quantifiers, under_quantifiers},
     order::would_cycle_tv,
-    task::{CopyMemo, Fresh, next_cell_id, once},
+    task::{CopyMemo, Fresh, once},
 };
 use crate::{
     Gc, GcSlice,
@@ -12,8 +12,8 @@ use crate::{
     expr::TypeDefBody,
     stack::ensure_sufficient,
     typ::{
-        Bound, NodeKey, RefKey, RigidGroupId, RigidId, RigidRef, TVarsSeen, Type,
-        TypeDefId, node_addr, setops::union_identical,
+        Bound, NodeKey, RefKey, RigidGroupId, RigidId, RigidRef, SchemeGraph, SchemeRef,
+        SchemeRemapMap, TVarsSeen, Type, TypeDefId, node_addr, setops::union_identical,
     },
 };
 use ahash::{AHashMap, AHashSet};
@@ -28,6 +28,46 @@ use triomphe::Arc;
 pub(crate) enum OpenVar<'a> {
     TVar(&'a TVar),
     Rigid(&'a RigidRef),
+    Scheme,
+}
+
+fn freshen_scheme<C>(
+    sr: &SchemeRef,
+    known: &mut AHashMap<usize, TVar>,
+    cx: &mut C,
+    mut map: impl FnMut(&Type, &mut AHashMap<usize, TVar>, &mut C) -> Option<Type>,
+) -> TVar {
+    let addr = sr.slot_addr();
+    if let Some(existing) = known.get(&addr) {
+        return if existing.name == sr.name {
+            existing.clone()
+        } else {
+            existing.renamed(sr.name.clone())
+        };
+    }
+    let tv = TVar::empty_named(sr.name.clone());
+    known.insert(addr, tv.clone());
+    let declared: SmallVec<[Type; 1]> = sr
+        .declared()
+        .iter()
+        .map(|b| map(b, known, cx).unwrap_or_else(|| b.clone()))
+        .collect();
+    let upper: SmallVec<[Type; 1]> = sr
+        .upper()
+        .iter()
+        .map(|b| map(b, known, cx).unwrap_or_else(|| b.clone()))
+        .collect();
+    let lower: SmallVec<[Type; 1]> = sr
+        .lower()
+        .iter()
+        .map(|l| map(l, known, cx).unwrap_or_else(|| l.clone()))
+        .collect();
+    tv.with_cell(|cell| {
+        let mut c = cell.write();
+        c.above.set(declared, upper);
+        c.lower = lower;
+    });
+    tv
 }
 
 // Each walk below spells out only the arms whose policy differs from
@@ -60,6 +100,7 @@ impl Type {
                     false => Ok(true),
                 },
                 Type::Settled(s) => go(&s.typ, env, commit, rigid, seen),
+                Type::Scheme(_) => Ok(true),
                 Type::TVar(tv) => match tv.binding() {
                     None => Ok(true),
                     Some(b) => go(&b, env, commit, rigid, seen),
@@ -185,6 +226,7 @@ impl Type {
                 false => Ok(false),
             },
             Type::Settled(s) => s.typ.may_be_error_past(env, (commit, rigid), named),
+            Type::Scheme(_) => Ok(false),
             Type::TVar(tv) => match tv.binding() {
                 Some(b) => b.may_be_error_past(env, (commit, rigid), named),
                 None => Ok(false),
@@ -224,6 +266,10 @@ impl Type {
             Type::Settled(s) => s.typ.union_parts(env, parts),
             Type::Set(ts) => ts.iter().try_for_each(|t| t.union_parts(env, parts)),
             Type::Rigid(r) => Ok(parts.rigid.push(r.clone())),
+            Type::Scheme(_) => {
+                parts.has_scheme = true;
+                Ok(())
+            }
             Type::TVar(tv) => match tv.binding() {
                 None => Ok(parts.open.push(tv.clone())),
                 Some(b) => b.union_parts(env, parts),
@@ -304,7 +350,6 @@ impl Type {
                 Some(b) => b.take_row_at(row, lenient, seen),
                 None => match row {
                     Type::TVar(r) if r.cell_addr() == tv.cell_addr() => true,
-                    _ if tv.is_frozen() => false,
                     row if would_cycle_tv(tv, row) => false,
                     row => {
                         if lenient {
@@ -318,6 +363,12 @@ impl Type {
             },
             (Type::Settled(s), row) => s.typ.take_row_at(row, lenient, seen),
             (t, Type::Settled(s)) => t.take_row_at(&s.typ, lenient, seen),
+            (Type::Scheme(a), Type::Scheme(b)) if a.slot_addr() == b.slot_addr() => true,
+            (t, Type::Scheme(sr)) if lenient => match &sr.lower()[..] {
+                [lower] => t.take_row_at(lower, lenient, seen),
+                _ => !t.has_unbound(),
+            },
+            (t, Type::Scheme(_)) => !t.has_unbound(),
             (t, Type::TVar(r)) => match r.binding() {
                 Some(b) => t.take_row_at(&b, lenient, seen),
                 None if lenient => match &r.cell_lower()[..] {
@@ -478,6 +529,10 @@ impl Type {
                 open(OpenVar::Rigid(r));
                 return Ok(());
             }
+            if let Type::Scheme(_) = t {
+                open(OpenVar::Scheme);
+                return Ok(());
+            }
             if let Type::TVar(tv) = t {
                 if stop(tv) {
                     open(OpenVar::TVar(tv));
@@ -493,6 +548,8 @@ impl Type {
                         open(OpenVar::TVar(tv));
                     } else if let Type::Rigid(r) = t {
                         open(OpenVar::Rigid(r));
+                    } else if let Type::Scheme(_) = t {
+                        open(OpenVar::Scheme);
                     }
                     Ok(())
                 }
@@ -541,10 +598,9 @@ impl Type {
         ensure_sufficient(|| match self {
             Type::TVar(tv) => match tv.binding() {
                 Some(b) => b.drop_bounds(),
-                None if !tv.is_frozen() => {
+                None => {
                     tv.with_cell(|cell| cell.write().above.set([], []));
                 }
-                None => (),
             },
             Type::Fn(ft) => ft.for_each_part(&mut |t, _| t.drop_bounds()),
             t => t.for_each_child(&mut |c| c.drop_bounds()),
@@ -619,6 +675,12 @@ impl Type {
             }
             ensure_sufficient(|| match t {
                 Type::Rigid(r) => r.slot_addr() == addr,
+                Type::Scheme(sr) => {
+                    let cell = sr.slot_addr();
+                    cell == addr
+                        || (seen.insert(cell)
+                            && sr.lower().iter().any(|l| go(l, addr, seen)))
+                }
                 // an open cell reaches what flows into it
                 Type::TVar(tv) => {
                     let cell = tv.cell_addr();
@@ -662,6 +724,11 @@ impl Type {
                 Type::TVar(tv) => {
                     if !hidden.contains(&tv.name) {
                         out.insert(tv.name.clone());
+                    }
+                }
+                Type::Scheme(sr) => {
+                    if !hidden.contains(&sr.name) {
+                        out.insert(sr.name.clone());
                     }
                 }
                 Type::Fn(ft) => {
@@ -722,6 +789,42 @@ impl Type {
         })
     }
 
+    /// [`Self::collect_tvars_seen`] collecting both `TVar` and `SchemeRef` as
+    /// `QuantVar`, sharing the memoized `FREE` cache on nested quantified `Fn`s.
+    pub(in crate::typ) fn collect_quant_vars_seen(
+        &self,
+        known: &mut AHashMap<ArcStr, crate::typ::rigid::QuantVar>,
+        seen: &mut TVarsSeen,
+    ) {
+        if self.is_tvar_free() {
+            return;
+        }
+        #[cfg(test)]
+        crate::typ::fntyp::TVAR_WALK_STEPS.with(|c| c.set(c.get() + 1));
+        if let Some(n) = node_addr(self)
+            && seen.nodes.insert(n, self.clone()).is_some()
+        {
+            return;
+        }
+        ensure_sufficient(|| match self {
+            Type::TVar(tv) => {
+                known
+                    .entry(tv.name.clone())
+                    .or_insert_with(|| crate::typ::rigid::QuantVar::Cell(tv.clone()));
+            }
+            Type::Scheme(sr) => {
+                known
+                    .entry(sr.name.clone())
+                    .or_insert_with(|| crate::typ::rigid::QuantVar::Scheme(sr.clone()));
+            }
+            Type::Fn(ft) if !ft.quantifiers.is_empty() => {
+                crate::typ::fntyp::free_quant_vars(ft, known)
+            }
+            Type::Fn(ft) => ft.collect_quant_vars_seen(known, seen),
+            t => t.for_each_child(&mut |c| c.collect_quant_vars_seen(known, seen)),
+        })
+    }
+
     /// Every variable name `self` holds, bound or free: its cells', their
     /// conjuncts', lower bounds' and bindings', and its function types'
     /// quantifiers. Each cell and shared node (`seen`) is walked once.
@@ -738,6 +841,14 @@ impl Type {
                 out.insert(r.name().clone());
                 if seen.insert(r.slot_addr()) {
                     for t in r.bounds().iter().chain(r.lower().iter()) {
+                        t.names_held(out, seen)
+                    }
+                }
+            }
+            Type::Scheme(sr) => {
+                out.insert(sr.name.clone());
+                if seen.insert(sr.slot_addr()) {
+                    for t in sr.bounds().iter().chain(sr.lower().iter()) {
                         t.names_held(out, seen)
                     }
                 }
@@ -783,6 +894,17 @@ impl Type {
                 }
                 if seen.insert(r.slot_addr()) {
                     for t in r.bounds().iter().chain(r.lower().iter()) {
+                        t.holds_other_cell(q, addr, seen)?
+                    }
+                }
+                ControlFlow::Continue(())
+            }
+            Type::Scheme(sr) => {
+                if sr.name == *q && sr.slot_addr() != addr {
+                    return ControlFlow::Break(());
+                }
+                if seen.insert(sr.slot_addr()) {
+                    for t in sr.bounds().iter().chain(sr.lower().iter()) {
                         t.holds_other_cell(q, addr, seen)?
                     }
                 }
@@ -834,12 +956,12 @@ impl Type {
         })
     }
 
-    /// [`Self::collect_tvars`] over positions alone: a nested signature's
-    /// cells by its own positions, never its conjuncts, each shared node
-    /// (`seen`) walked once, so the walk is linear in the type.
-    pub(crate) fn collect_position_tvars(
+    /// [`Self::collect_quant_vars_seen`] over positions alone: a nested
+    /// signature's variables by its own positions, never its conjuncts, each
+    /// shared node (`seen`) walked once, so the walk is linear in the type.
+    pub(in crate::typ) fn collect_position_quant_vars(
         &self,
-        known: &mut AHashMap<ArcStr, TVar>,
+        known: &mut AHashMap<ArcStr, crate::typ::rigid::QuantVar>,
         seen: &mut AHashSet<usize>,
     ) {
         if self.is_tvar_free() {
@@ -854,18 +976,26 @@ impl Type {
         }
         ensure_sufficient(|| match self {
             Type::TVar(tv) => {
-                known.entry(tv.name.clone()).or_insert_with(|| tv.clone());
+                known
+                    .entry(tv.name.clone())
+                    .or_insert_with(|| crate::typ::rigid::QuantVar::Cell(tv.clone()));
+            }
+            Type::Scheme(sr) => {
+                known
+                    .entry(sr.name.clone())
+                    .or_insert_with(|| crate::typ::rigid::QuantVar::Scheme(sr.clone()));
             }
             Type::Fn(ft) => {
-                let mut inner: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
-                crate::typ::fntyp::position_cells(ft, &mut inner);
-                for (name, tv) in inner.drain() {
+                let mut inner: LPooled<AHashMap<ArcStr, crate::typ::rigid::QuantVar>> =
+                    LPooled::take();
+                crate::typ::fntyp::position_quant_vars(ft, &mut inner);
+                for (name, qv) in inner.drain() {
                     if !ft.quantifiers.contains(&name) {
-                        known.entry(name).or_insert(tv);
+                        known.entry(name).or_insert(qv);
                     }
                 }
             }
-            t => t.for_each_child(&mut |c| c.collect_position_tvars(known, seen)),
+            t => t.for_each_child(&mut |c| c.collect_position_quant_vars(known, seen)),
         })
     }
 
@@ -898,6 +1028,13 @@ impl Type {
                     Ok(())
                 }
             }
+            Type::Scheme(sr) => {
+                if !declared.contains(&sr.name) {
+                    bail!("undeclared type variable '{}'", sr.name)
+                } else {
+                    Ok(())
+                }
+            }
             // a fn type's own quantifiers are declared within it
             Type::Fn(ft) if !ft.quantifiers.is_empty() || !ft.bounds.is_empty() => {
                 let mut inner: LPooled<AHashSet<ArcStr>> = LPooled::take();
@@ -912,9 +1049,10 @@ impl Type {
         })
     }
 
-    /// An open cell or rigid variable anywhere beneath, through bindings.
+    /// An open cell, scheme variable, or rigid variable anywhere beneath,
+    /// through bindings.
     pub fn has_unbound(&self) -> bool {
-        self.open_beneath_in(false, true, &|_| true)
+        self.open_beneath_in(false, true, true, &|_| true)
     }
 
     /// The lower bounds of the open cell `self` ends in, if it is one.
@@ -922,30 +1060,31 @@ impl Type {
         match self {
             Type::TVar(tv) => tv.open_cell().map(|c| c.cell_lower()).unwrap_or_default(),
             Type::Rigid(r) => r.lower().iter().cloned().collect(),
+            Type::Scheme(sr) => sr.lower().iter().cloned().collect(),
             _ => SmallVec::new(),
         }
     }
 
     /// [`Self::has_unbound`] less the rigid variables: an open non-rigid cell
-    /// anywhere beneath, through bindings.
+    /// or scheme variable anywhere beneath, through bindings.
     pub fn has_free(&self) -> bool {
-        self.open_beneath_in(false, false, &|_| true)
+        self.open_beneath_in(false, false, true, &|_| true)
     }
 
     /// [`Self::has_free`] outside every function type.
     pub fn has_free_in_data(&self) -> bool {
-        self.open_beneath_in(true, false, &|_| true)
+        self.open_beneath_in(true, false, true, &|_| true)
     }
 
     /// [`Self::has_unbound`] outside every function type.
     pub(crate) fn has_unbound_in_data(&self) -> bool {
-        self.open_beneath_in(true, true, &|_| true)
+        self.open_beneath_in(true, true, true, &|_| true)
     }
 
     /// The first open cell `counts` beneath, through bindings.
     pub fn first_open(&self, counts: &dyn Fn(&TVar) -> bool) -> Option<TVar> {
         let found = std::cell::RefCell::new(None);
-        self.open_beneath_in(false, false, &|tv| match counts(tv) {
+        self.open_beneath_in(false, false, false, &|tv| match counts(tv) {
             false => false,
             true => {
                 *found.borrow_mut() = Some(tv.clone());
@@ -957,15 +1096,16 @@ impl Type {
 
     /// A rigid variable anywhere beneath, through bindings.
     pub fn has_rigid(&self) -> bool {
-        self.open_beneath_in(false, true, &|_| false)
+        self.open_beneath_in(false, true, false, &|_| false)
     }
 
-    /// An open cell `counts` (or rigid variable when `count_rigid`) beneath,
+    /// An open cell `counts` (or rigid / scheme variable when enabled) beneath,
     /// through bindings, outside every function type where `data`.
     fn open_beneath_in(
         &self,
         data: bool,
         count_rigid: bool,
+        count_scheme: bool,
         counts: &dyn Fn(&TVar) -> bool,
     ) -> bool {
         if self.is_tvar_free() {
@@ -975,6 +1115,7 @@ impl Type {
             t: &Type,
             data: bool,
             count_rigid: bool,
+            count_scheme: bool,
             counts: &dyn Fn(&TVar) -> bool,
             seen: &mut AHashSet<usize>,
         ) -> bool {
@@ -983,11 +1124,29 @@ impl Type {
             }
             ensure_sufficient(|| match t {
                 Type::Rigid(_) => count_rigid,
+                Type::Scheme(sr) => {
+                    if count_scheme {
+                        return true;
+                    }
+                    if sr.has_external_vars()
+                        && seen.insert(Arc::as_ptr(&sr.graph) as usize)
+                    {
+                        let mut hit = false;
+                        sr.graph.for_each_external(&mut |ext| {
+                            hit = hit
+                                || go(ext, data, count_rigid, count_scheme, counts, seen);
+                        });
+                        return hit;
+                    }
+                    false
+                }
                 Type::TVar(tv) => {
                     seen.insert(tv.cell_addr())
                         && !tv.ground_now()
                         && match tv.binding() {
-                            Some(b) => go(&b, data, count_rigid, counts, seen),
+                            Some(b) => {
+                                go(&b, data, count_rigid, count_scheme, counts, seen)
+                            }
                             None => counts(tv),
                         }
                 }
@@ -995,7 +1154,7 @@ impl Type {
                 t if node_addr(t).is_some_and(|n| !seen.insert(n)) => false,
                 t => t
                     .try_for_each_child(&mut |c| {
-                        if go(c, data, count_rigid, counts, seen) {
+                        if go(c, data, count_rigid, count_scheme, counts, seen) {
                             ControlFlow::Break(())
                         } else {
                             ControlFlow::Continue(())
@@ -1004,7 +1163,7 @@ impl Type {
                     .is_break(),
             })
         }
-        go(self, data, count_rigid, counts, &mut LPooled::take())
+        go(self, data, count_rigid, count_scheme, counts, &mut LPooled::take())
     }
 
     /// Replace every `Type::Rigid(r)` (or only those in `only_group` when `Some`)
@@ -1017,6 +1176,7 @@ impl Type {
             t: &Type,
             only_group: Option<RigidGroupId>,
             opened: &mut AHashMap<RigidId, TVar>,
+            graphs: &mut SchemeRemapMap,
             memo: &mut AHashMap<usize, Option<Type>>,
         ) -> Option<Type> {
             if t.is_tvar_free() {
@@ -1030,11 +1190,35 @@ impl Type {
                     let tv = TVar::empty_named(r.name().clone());
                     opened.insert(r.id(), tv.clone());
                     for b in r.bounds().iter() {
-                        let b =
-                            go(b, only_group, opened, memo).unwrap_or_else(|| b.clone());
+                        let b = go(b, only_group, opened, graphs, memo)
+                            .unwrap_or_else(|| b.clone());
                         tv.add_cell_constraint(b);
                     }
                     Some(Type::TVar(tv))
+                }
+                Type::Scheme(sr) => {
+                    let gptr = Arc::as_ptr(&sr.graph) as usize;
+                    if let Some(remap) = graphs.get(&gptr) {
+                        return (!remap.is_identity(&sr.graph))
+                            .then(|| Type::Scheme(remap.map_ref(sr)));
+                    }
+                    if !sr.has_external_vars() {
+                        return None;
+                    }
+                    let mut inner_memo: LPooled<AHashMap<usize, Option<Type>>> =
+                        LPooled::take();
+                    let ng = SchemeGraph::map_types(
+                        &sr.graph,
+                        &mut |sub, gmap| {
+                            go(sub, only_group, opened, gmap, &mut inner_memo)
+                        },
+                        graphs,
+                    )?;
+                    Some(Type::Scheme(SchemeRef {
+                        graph: ng,
+                        slot: sr.slot,
+                        name: sr.name.clone(),
+                    }))
                 }
                 Type::TVar(tv) => {
                     let b = tv.binding()?;
@@ -1042,7 +1226,7 @@ impl Type {
                     if let Some(cached) = memo.get(&addr) {
                         return cached.clone();
                     }
-                    let out = go(&b, only_group, opened, memo);
+                    let out = go(&b, only_group, opened, graphs, memo);
                     memo.insert(addr, out.clone());
                     out
                 }
@@ -1052,7 +1236,8 @@ impl Type {
                     {
                         return cached.clone();
                     }
-                    let out = t.cow_children(&mut |c| go(c, only_group, opened, memo));
+                    let out =
+                        t.cow_children(&mut |c| go(c, only_group, opened, graphs, memo));
                     if let Some(addr) = node_addr(t) {
                         memo.insert(addr, out.clone());
                     }
@@ -1060,8 +1245,14 @@ impl Type {
                 }
             })
         }
-        go(self, only_group, &mut LPooled::take(), &mut LPooled::take())
-            .unwrap_or_else(|| self.clone())
+        go(
+            self,
+            only_group,
+            &mut LPooled::take(),
+            &mut LPooled::take(),
+            &mut LPooled::take(),
+        )
+        .unwrap_or_else(|| self.clone())
     }
 
     /// A copy of self with fresh type variable cells: unbound cells
@@ -1095,19 +1286,6 @@ impl Type {
         (params, body)
     }
 
-    /// Replace eligible closed generic `TVar`s (unbound, `Level::Generic`,
-    /// `CellFact::Closed`, empty lower/upper/solving, acyclic declared
-    /// constraints) with lock-free [`TVarTarget::Frozen`] templates, preserving
-    /// cell sharing.
-    #[doc(hidden)]
-    pub fn freeze_scheme(&self) -> Type {
-        if self.is_tvar_free() {
-            return self.clone();
-        }
-        let mut memo = FreezeMemo::default();
-        freeze_type(self, &mut memo).unwrap_or_else(|| self.clone())
-    }
-
     /// The freshening map is keyed by cell identity, not name, so an
     /// instance preserves the source's alias topology. `None` when no
     /// TVar is beneath.
@@ -1132,6 +1310,11 @@ impl Type {
                 Some(Type::TVar(
                     tv.freshen(known, nodes, how, |t, k, n| t.reset_memo(k, n, how)),
                 ))
+            }
+            Type::Scheme(sr) => {
+                Some(Type::TVar(freshen_scheme(sr, known, nodes, |t, k, n| {
+                    t.reset_memo(k, n, how)
+                })))
             }
             // `cow_children` rebuilds a Ref through `with_params`, which
             // shares the resolution cell; commit copies rely on that.
@@ -1186,6 +1369,13 @@ impl Type {
                 })),
                 None => known.get(&tv.cell_addr()).map(|f| Type::TVar(f.named_as(tv))),
             },
+            Type::Scheme(sr) => known.get(&sr.slot_addr()).map(|f| {
+                Type::TVar(if f.name == sr.name {
+                    f.clone()
+                } else {
+                    f.renamed(sr.name.clone())
+                })
+            }),
             Type::Fn(ft) => ft.cow_walk(|t| t.rename_memo(known, memo)).map(|f| {
                 let image = |tv: &TVar| Type::TVar(tv.clone()).rename_memo(known, memo);
                 Type::Fn(Gc::new(keep_quantifiers(ft, f, image)))
@@ -1229,6 +1419,11 @@ impl Type {
                         t.instantiate_memo(k, m, how)
                     })),
                 })
+            }
+            Type::Scheme(sr) => {
+                Some(Type::TVar(freshen_scheme(sr, known, memo, |t, k, m| {
+                    t.instantiate_memo(k, m, how)
+                })))
             }
             Type::Fn(ft) => Some(Type::Fn(Gc::new(ft.instantiate_how(known, how)))),
             t => once(t, memo, |memo| {
@@ -1283,6 +1478,29 @@ impl Type {
                     None => {
                         w.unwritable = true;
                         Type::Bottom
+                    }
+                }),
+                Type::Scheme(sr) => Some({
+                    if !w.walking.insert(sr.slot_addr()) {
+                        w.unwritable = true;
+                        Type::Bottom
+                    } else {
+                        let lower: SmallVec<[Type; 4]> = sr
+                            .lower()
+                            .iter()
+                            .map(|l| {
+                                go(l, name, rigid_name, w).unwrap_or_else(|| l.clone())
+                            })
+                            .collect();
+                        w.walking.remove(&sr.slot_addr());
+                        if !lower.is_empty() {
+                            Type::Set(GcSlice::from_iter(lower))
+                        } else if !sr.generated() && !crate::is_lowered(&sr.name) {
+                            Type::Param(sr.name.clone())
+                        } else {
+                            w.unwritable = true;
+                            Type::Bottom
+                        }
                     }
                 }),
                 Type::TVar(tv) => Some(match name(tv) {
@@ -1370,6 +1588,12 @@ impl Type {
                     })),
                 })
             }
+            Type::Scheme(sr) => Some(match s.known.get(&sr.name) {
+                Some(t) => t.clone(),
+                None => Type::TVar(freshen_scheme(sr, fresh, s, |t, f, s| {
+                    t.replace_tvars_int(s, f)
+                })),
+            }),
             // a nested fn type's lambda_ids is the copy's own
             Type::Fn(ft) => {
                 let scoped = under_quantifiers(ft, s, fresh);
@@ -1495,6 +1719,7 @@ struct UnionParts {
     first: Option<Type>,
     open: SmallVec<[TVar; 2]>,
     rigid: SmallVec<[RigidRef; 2]>,
+    has_scheme: bool,
     /// The primitives and the other members counted so far: a member
     /// met twice is one.
     prims: BitFlags<netidx_value::Typ>,
@@ -1509,6 +1734,7 @@ impl UnionParts {
             first: None,
             open: SmallVec::new(),
             rigid: SmallVec::new(),
+            has_scheme: false,
             prims: BitFlags::empty(),
             others: SmallVec::new(),
         }
@@ -1544,7 +1770,11 @@ impl UnionParts {
                     c.union_parts(Some((env, false)), &mut own)?;
                     // `known` beyond the numeric primitives is an `Any` member
                     let named = (own.prims & netidx_value::Typ::number()).len();
-                    if own.open.is_empty() && own.rigid.is_empty() && own.known == named {
+                    if own.open.is_empty()
+                        && own.rigid.is_empty()
+                        && !own.has_scheme
+                        && own.known == named
+                    {
                         numbers &= own.prims
                     }
                 }
@@ -1591,94 +1821,4 @@ impl UnionParts {
             self.first = Some(t.clone())
         }
     }
-}
-
-#[derive(Default)]
-struct FreezeMemo {
-    cells: LPooled<AHashMap<usize, Option<TVar>>>,
-    active: LPooled<AHashSet<usize>>,
-    nodes: LPooled<AHashMap<usize, Option<Type>>>,
-    cyclic: bool,
-}
-
-fn freeze_tvar(tv: &TVar, memo: &mut FreezeMemo) -> Option<TVar> {
-    if tv.is_frozen() {
-        return None;
-    }
-    let addr = tv.cell_addr();
-    if let Some(entry) = memo.cells.get(&addr) {
-        return entry.as_ref().map(|f| {
-            if f.name == tv.name { f.clone() } else { f.renamed(tv.name.clone()) }
-        });
-    }
-    if !memo.active.insert(addr) {
-        memo.cyclic = true;
-        return None;
-    }
-    let eligible = tv.peek(|c| {
-        if c.binding.is_some()
-            || !c.lower.is_empty()
-            || !c.above.upper().is_empty()
-            || c.level != Level::Generic
-            || c.solving.is_some()
-            || c.facts != BitFlags::from(CellFact::Closed)
-        {
-            return None;
-        }
-        Some((c.task, SmallVec::<[Type; 2]>::from(c.above.declared())))
-    });
-    let Some((task, declared)) = eligible else {
-        memo.active.remove(&addr);
-        memo.cells.insert(addr, None);
-        return None;
-    };
-    let prev_cyclic = mem::replace(&mut memo.cyclic, false);
-    let mut frozen_cons: SmallVec<[Type; 2]> = SmallVec::with_capacity(declared.len());
-    for con in declared {
-        let c = freeze_type(&con, memo).unwrap_or(con);
-        frozen_cons.push(c);
-    }
-    let hit_cycle = memo.cyclic;
-    memo.cyclic |= prev_cyclic;
-    memo.active.remove(&addr);
-    if hit_cycle {
-        memo.cells.insert(addr, None);
-        return None;
-    }
-    let frozen = TVar::from_frozen(
-        tv.name.clone(),
-        tv.tvar_id(),
-        next_cell_id(),
-        task,
-        GcSlice::from_iter(frozen_cons),
-    );
-    memo.cells.insert(addr, Some(frozen.clone()));
-    Some(frozen)
-}
-
-fn freeze_type(t: &Type, memo: &mut FreezeMemo) -> Option<Type> {
-    if t.is_tvar_free() {
-        return None;
-    }
-    ensure_sufficient(|| match t {
-        Type::TVar(tv) => freeze_tvar(tv, memo).map(Type::TVar),
-        t => {
-            let key = node_addr(t);
-            if let Some(r) = key.and_then(|k| memo.nodes.get(&k)) {
-                return r.clone();
-            }
-            let r = match t {
-                Type::Fn(ft) => {
-                    ft.cow_walk(|c| freeze_type(c, memo)).map(|f| Type::Fn(Gc::new(f)))
-                }
-                _ => t.cow_children(&mut |c| freeze_type(c, memo)),
-            };
-            if !memo.cyclic
-                && let Some(k) = key
-            {
-                memo.nodes.insert(k, r.clone());
-            }
-            r
-        }
-    })
 }

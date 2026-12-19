@@ -475,7 +475,7 @@ fn unified_subtyping_eliminates_mode_divergences() {
 
     // 3. `Primitive(Array) <= [Array<'x>, i64]` succeeds in Solving too.
     let _check = bounds::Check::begin();
-    let x = TVar::empty_named(literal!("_x"));
+    let x = crate::typ::TVar::empty_named(literal!("_x"));
     let union = Type::Set(GcSlice::from_iter([
         Type::Array(Gc::new(Type::TVar(x.clone()))),
         Type::Primitive(Typ::I64.into()),

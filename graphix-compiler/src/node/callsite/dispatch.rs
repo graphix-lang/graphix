@@ -88,7 +88,7 @@ impl CallSite {
                     .with_context(|| context(&self.spec))?
                     .unwrap_or(view)
             }
-            None => f.typ.instantiate(current_level()),
+            None => f.sig().instantiate(current_level()),
         };
         let mode = BindMode::Dynamic(&view, self.kept.as_deref());
         let mut apply = f

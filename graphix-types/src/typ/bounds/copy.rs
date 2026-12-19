@@ -2,15 +2,16 @@ use super::{
     Added, Asked, Cells, Kept, Left, Polarity, Solving, Use, cells_in, cells_of, copied,
     debug, deep, feeders,
     generalize::{frozen, negative_cells},
-    isolated, known, known_mut, map_cells_in, quantified, reads_type, shallow, uses,
-    with,
+    isolated, known, known_mut, quantified, reads_type, shallow, uses, with,
 };
 use crate::{
     Gc, GcSlice,
     env::Env,
     stack::ensure_sufficient,
     typ::{
-        Bound, DefaultType, FnArgKind, FnArgType, FnType, Mutability, TVar, Type,
+        Bound, DefaultType, FnArgKind, FnArgType, FnType, Mutability, SchemeBind,
+        SchemeGraph, SchemeLeft, SchemeRef, SchemeRemapMap, SchemeUse, TVar, Type,
+        node_addr,
         setops::strictly_identical,
         tvar::{AtLevel, Level, ShortName},
         variance,
@@ -21,6 +22,7 @@ use anyhow::Result;
 use arcstr::ArcStr;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
+use triomphe::Arc;
 
 /// The types of the instance of the scheme `def` that is used as `at`, a
 /// decided type: a copy of each of the scheme's cells, fixed, under the
@@ -51,7 +53,18 @@ pub fn instantiate_through(
     at: Level,
     copies: &mut AHashMap<usize, TVar>,
 ) -> Type {
-    let t = match copies.is_empty() {
+    instantiate_through_with(t, at, copies, &mut LPooled::take())
+}
+
+/// [`instantiate_through`], chasing any scheme remaps in `schemes` before
+/// instantiating remaining `Type::Scheme` slots.
+pub fn instantiate_through_with(
+    t: &Type,
+    at: Level,
+    copies: &mut AHashMap<usize, TVar>,
+    schemes: &mut SchemeRemapMap,
+) -> Type {
+    let t = match copies.is_empty() && schemes.is_empty() {
         true => t.clone(),
         false => t.rename_with(copies),
     };
@@ -59,16 +72,19 @@ pub fn instantiate_through(
         return t;
     }
     let above = Level::GENERIC.depth() - 1;
-    if let Some(t) = with(|s| s.instantiate_into(&t, above, at, copies)) {
+    if let Some(t) = with(|s| s.instantiate_into_with(&t, above, at, copies, schemes)) {
         return t;
     }
     let mut s = isolated();
-    s.instantiate_into(&t, above, at, copies)
+    s.instantiate_into_with(&t, above, at, copies, schemes)
 }
 
-/// Whether `t` holds an open cell no definition owns, which a use copies
-/// ([`instantiate`]).
+/// Whether `t` holds an open cell or sealed scheme variable no definition owns,
+/// which a use copies ([`instantiate`]).
 pub(crate) fn holds_unowned(t: &Type) -> bool {
+    if t.has_scheme() {
+        return true;
+    }
     let mut cells = SmallVec::new();
     cells_of(t, true, &mut cells);
     cells.iter().any(|v: &TVar| v.level().is_generic())
@@ -176,8 +192,19 @@ fn instance_above(
 /// (a generic definition inside the first) is copied as a scheme, over the
 /// instance's cells, the copies added to `known`.
 pub fn specialize(t: &Type, known: &mut AHashMap<usize, TVar>) -> Type {
+    specialize_with(t, known, &mut LPooled::take())
+}
+
+/// [`specialize`], sharing `schemes` across multiple types of the same
+/// instance so nested sealed `SchemeGraph`s specialize once and keep one
+/// shared `Arc<SchemeGraph>` identity across every row of the instance.
+pub fn specialize_with(
+    t: &Type,
+    known: &mut AHashMap<usize, TVar>,
+    schemes: &mut SchemeRemapMap,
+) -> Type {
     let mut solving = Solving { scheming: true, ..Solving::default() };
-    solving.copy(t, Level::GENERIC.depth() - 1, Level::GENERIC, known)
+    solving.copy_with(t, None, Level::GENERIC.depth() - 1, Level::GENERIC, known, schemes)
 }
 
 impl Solving {
@@ -192,6 +219,17 @@ impl Solving {
         pol: Polarity,
         at: Level,
     ) -> Result<Type> {
+        self.extrude_in(env, t, pol, at, &mut LPooled::take())
+    }
+
+    fn extrude_in(
+        &mut self,
+        env: &Env,
+        t: &Type,
+        pol: Polarity,
+        at: Level,
+        graphs: &mut SchemeRemapMap,
+    ) -> Result<Type> {
         ensure_sufficient(|| {
             if self.effective_depth(t) <= at.depth() {
                 return Ok(t.clone());
@@ -202,6 +240,48 @@ impl Solving {
             };
             let t = shallow(t);
             match &t {
+                Type::Scheme(sr) => {
+                    let gptr = Arc::as_ptr(&sr.graph) as usize;
+                    if let Some(remap) = graphs.get(&gptr) {
+                        return Ok(if remap.is_identity(&sr.graph) {
+                            Type::Scheme(sr.clone())
+                        } else {
+                            Type::Scheme(remap.map_ref(sr))
+                        });
+                    }
+                    if !sr.has_external_vars() {
+                        return Ok(t.clone());
+                    }
+                    let mut err: Option<anyhow::Error> = None;
+                    let ng = SchemeGraph::map_types(
+                        &sr.graph,
+                        &mut |sub, gmap| {
+                            if err.is_some() {
+                                return None;
+                            }
+                            match self.extrude_in(env, sub, Polarity::Inv, at, gmap) {
+                                Ok(nt) if !strictly_identical(&nt, sub) => Some(nt),
+                                Ok(_) => None,
+                                Err(e) => {
+                                    err = Some(e);
+                                    None
+                                }
+                            }
+                        },
+                        graphs,
+                    );
+                    if let Some(e) = err {
+                        return Err(e);
+                    }
+                    Ok(match ng {
+                        Some(ng) => Type::Scheme(SchemeRef {
+                            graph: ng,
+                            slot: sr.slot,
+                            name: sr.name.clone(),
+                        }),
+                        None => t.clone(),
+                    })
+                }
                 Type::Rigid(r) => match pol {
                     Polarity::Neg | Polarity::Inv => Ok(t.clone()),
                     Polarity::Pos => {
@@ -245,35 +325,34 @@ impl Solving {
                     self.track(v);
                     self.track(&n);
                     let (lower, upper) = (v.cell_lower(), v.cell_above());
-                    let link_upper = |s: &mut Self| -> Result<()> {
+                    let link_upper = |s: &mut Self,
+                                      graphs: &mut SchemeRemapMap|
+                     -> Result<()> {
                         s.write(v, Kept::Upper(Type::TVar(n.clone())));
                         s.sent(&n, v);
                         let mut extruded: SmallVec<[Type; 1]> =
                             SmallVec::with_capacity(lower.len());
                         for l in lower.iter() {
-                            let el = s.extrude(env, l, Polarity::Pos, at)?;
+                            let el = s.extrude_in(env, l, Polarity::Pos, at, graphs)?;
                             s.escapes(&el, at)?;
                             extruded.push(el);
                         }
                         n.with_cell(|c| c.write().lower = extruded);
                         Ok(())
                     };
-                    let link_lower = |s: &mut Self| -> Result<()> {
-                        let made = if v.is_frozen() {
-                            v.check_frozen_write(None);
-                            false
-                        } else {
-                            v.with_cell(|cell| {
-                                let mut c = cell.write();
-                                let made = crate::typ::tvar::decided(&c)
-                                    && !crate::typ::tvar::earlier_task(&c)
-                                    && !s.keeps(&c);
-                                if made {
-                                    c.lower.push(Type::TVar(n.clone()))
-                                }
-                                made
-                            })
-                        };
+                    let link_lower = |s: &mut Self,
+                                      graphs: &mut SchemeRemapMap|
+                     -> Result<()> {
+                        let made = v.with_cell(|cell| {
+                            let mut c = cell.write();
+                            let made = crate::typ::tvar::decided(&c)
+                                && !crate::typ::tvar::earlier_task(&c)
+                                && !s.keeps(&c);
+                            if made {
+                                c.lower.push(Type::TVar(n.clone()))
+                            }
+                            made
+                        });
                         if made {
                             s.note(v, Added::Lower)
                         }
@@ -281,7 +360,7 @@ impl Solving {
                         let mut extruded: SmallVec<[Type; 1]> =
                             SmallVec::with_capacity(upper.len());
                         for u in upper.iter() {
-                            let eu = s.extrude(env, u, Polarity::Neg, at)?;
+                            let eu = s.extrude_in(env, u, Polarity::Neg, at, graphs)?;
                             s.escapes(&eu, at)?;
                             extruded.push(eu);
                         }
@@ -296,11 +375,11 @@ impl Solving {
                         Ok(())
                     };
                     match pol {
-                        Polarity::Pos => link_upper(self)?,
-                        Polarity::Neg => link_lower(self)?,
+                        Polarity::Pos => link_upper(self, graphs)?,
+                        Polarity::Neg => link_lower(self, graphs)?,
                         Polarity::Inv => {
-                            link_upper(self)?;
-                            link_lower(self)?;
+                            link_upper(self, graphs)?;
+                            link_lower(self, graphs)?;
                         }
                     }
                     Ok(Type::TVar(n))
@@ -323,20 +402,22 @@ impl Solving {
                             } => FnArgKind::Labeled {
                                 name: name.clone(),
                                 default: Some(DefaultType::Of(
-                                    self.extrude(env, d, pol, at)?,
+                                    self.extrude_in(env, d, pol, at, graphs)?,
                                 )),
                             },
                             kind => kind.clone(),
                         };
-                        let typ = self.extrude(env, &a.typ, arg_pol, at)?;
+                        let typ = self.extrude_in(env, &a.typ, arg_pol, at, graphs)?;
                         args.push(FnArgType { kind, typ });
                     }
                     let vargs = match &ft.vargs {
-                        Some(t) => Some(self.extrude(env, t, pol.flip(), at)?),
+                        Some(t) => {
+                            Some(self.extrude_in(env, t, pol.flip(), at, graphs)?)
+                        }
                         None => None,
                     };
-                    let rtype = self.extrude(env, &ft.rtype, pol, at)?;
-                    let throws = self.extrude(env, &ft.throws, pol, at)?;
+                    let rtype = self.extrude_in(env, &ft.rtype, pol, at, graphs)?;
+                    let throws = self.extrude_in(env, &ft.throws, pol, at, graphs)?;
                     Ok(Type::Fn(Gc::new(FnType {
                         args: GcSlice::from_iter(args),
                         vargs,
@@ -350,19 +431,19 @@ impl Solving {
                 }
                 Type::ByRef(Mutability::Mut, x) => Ok(Type::ByRef(
                     Mutability::Mut,
-                    Gc::new(self.extrude(env, x, Polarity::Inv, at)?),
+                    Gc::new(self.extrude_in(env, x, Polarity::Inv, at, graphs)?),
                 )),
                 Type::Abstract { id, params } => {
                     let mut out: SmallVec<[Type; 4]> =
                         SmallVec::with_capacity(params.len());
                     for p in params.iter() {
-                        out.push(self.extrude(env, p, Polarity::Inv, at)?);
+                        out.push(self.extrude_in(env, p, Polarity::Inv, at, graphs)?);
                     }
                     Ok(Type::Abstract { id: *id, params: GcSlice::from_iter(out) })
                 }
                 Type::App(c, x) => Ok(Type::App(
-                    Gc::new(self.extrude(env, c, Polarity::Inv, at)?),
-                    Gc::new(self.extrude(env, x, Polarity::Inv, at)?),
+                    Gc::new(self.extrude_in(env, c, Polarity::Inv, at, graphs)?),
+                    Gc::new(self.extrude_in(env, x, Polarity::Inv, at, graphs)?),
                 )),
                 Type::Ref(r) if !r.params.is_empty() => {
                     let def = r.resolve_peek(env);
@@ -396,7 +477,7 @@ impl Solving {
                             }
                             _ => Polarity::Inv,
                         };
-                        out.push(self.extrude(env, p, param_pol, at)?);
+                        out.push(self.extrude_in(env, p, param_pol, at, graphs)?);
                     }
                     Ok(Type::Ref(Gc::new(r.with_params(GcSlice::from_iter(out)))))
                 }
@@ -407,7 +488,7 @@ impl Solving {
                             if err.is_some() {
                                 return None;
                             }
-                            match self.extrude(env, c, pol, at) {
+                            match self.extrude_in(env, c, pol, at, graphs) {
                                 Ok(t) => Some(t),
                                 Err(e) => {
                                     err = Some(e);
@@ -440,7 +521,6 @@ impl Solving {
     pub fn name_as(&mut self, held: &Type, value: &Type) {
         if let Type::TVar(v) = &shallow(held)
             && !v.is_bound()
-            && !v.is_frozen()
             && !cells_in(value).iter().any(|u| u.same_cell(v))
         {
             debug(|| format!("name '{} as {value}", ShortName(&v.name)));
@@ -459,57 +539,189 @@ impl Solving {
         at: Level,
         copies: &mut AHashMap<usize, TVar>,
     ) -> Type {
+        self.instantiate_into_with(t, above, at, copies, &mut LPooled::take())
+    }
+
+    pub(crate) fn instantiate_into_with(
+        &mut self,
+        t: &Type,
+        above: u32,
+        at: Level,
+        copies: &mut AHashMap<usize, TVar>,
+        schemes: &mut SchemeRemapMap,
+    ) -> Type {
         let outer = std::mem::take(&mut self.copied);
+        let outer_schemes = std::mem::take(&mut self.copied_schemes);
         let outer_parts = self.copied_parts.replace(LPooled::take());
         self.copy_frozen(t, at, copies);
-        let t = self.copy(t, above, at, copies);
+        let t = self.copy_with(t, None, above, at, copies, schemes);
         // what the definition left to its instances, each once
         let mut done: SmallVec<[Left; 4]> = SmallVec::new();
-        while let Some(v) = self.copied.pop() {
-            if v.is_frozen() {
-                continue;
+        let mut done_schemes: LPooled<AHashSet<(usize, u32)>> = LPooled::take();
+        while !self.copied.is_empty() || !self.copied_schemes.is_empty() {
+            while let Some(v) = self.copied.pop() {
+                let left = v.peek(|c| c.solving.as_ref().map(|k| k.left.clone()));
+                for l in left.into_iter().flatten() {
+                    if done.iter().any(|d| d.same(&l)) {
+                        continue;
+                    }
+                    match &l {
+                        Left::Held(pair) => {
+                            let a =
+                                self.copy_with(&pair.0, None, above, at, copies, schemes);
+                            let b =
+                                self.copy_with(&pair.1, None, above, at, copies, schemes);
+                            self.push_held(a, b, false)
+                        }
+                        Left::Compared(pair) => {
+                            let a =
+                                self.copy_with(&pair.0, None, above, at, copies, schemes);
+                            let b =
+                                self.copy_with(&pair.1, None, above, at, copies, schemes);
+                            self.compare(a, b, pair.2)
+                        }
+                        Left::Asked(asked) => {
+                            let t = self
+                                .copy_with(&asked.0, None, above, at, copies, schemes);
+                            self.asked.push(Gc::new(Asked(
+                                t,
+                                asked.1.clone(),
+                                asked.2.clone(),
+                            )))
+                        }
+                        Left::Single(u) => {
+                            self.copy_with(
+                                &Type::TVar(u.clone()),
+                                None,
+                                above,
+                                at,
+                                copies,
+                                schemes,
+                            );
+                        }
+                        // a select that waited on one of the scheme's
+                        // variables is the instance's to finish
+                        Left::Waiting(of, w) => {
+                            let new = self.select_copy(of, &mut |s, v| {
+                                s.copy_cell(v, above, at, copies, schemes)
+                            });
+                            let w = self.copy_with(w, None, above, at, copies, schemes);
+                            self.select_wait(new, w)
+                        }
+                    }
+                    done.push(l)
+                }
             }
-            let left = v.peek(|c| c.solving.as_ref().map(|k| k.left.clone()));
-            for l in left.into_iter().flatten() {
-                if done.iter().any(|d| d.same(&l)) {
-                    continue;
+            while let Some((graph, slot_idx)) = self.copied_schemes.pop() {
+                let gptr = Arc::as_ptr(&graph) as usize;
+                let left_indices = graph.slots[slot_idx as usize].left.clone();
+                for li in left_indices {
+                    if !done_schemes.insert((gptr, li)) {
+                        continue;
+                    }
+                    match &graph.left[li as usize] {
+                        SchemeLeft::Held(a, b) => {
+                            let a = self.copy_with(
+                                a,
+                                Some(&graph),
+                                above,
+                                at,
+                                copies,
+                                schemes,
+                            );
+                            let b = self.copy_with(
+                                b,
+                                Some(&graph),
+                                above,
+                                at,
+                                copies,
+                                schemes,
+                            );
+                            self.push_held(a, b, false);
+                        }
+                        SchemeLeft::Compared(a, b, ord) => {
+                            let a = self.copy_with(
+                                a,
+                                Some(&graph),
+                                above,
+                                at,
+                                copies,
+                                schemes,
+                            );
+                            let b = self.copy_with(
+                                b,
+                                Some(&graph),
+                                above,
+                                at,
+                                copies,
+                                schemes,
+                            );
+                            self.compare(a, b, *ord);
+                        }
+                        SchemeLeft::Asked(t, preds, name) => {
+                            let t = self.copy_with(
+                                t,
+                                Some(&graph),
+                                above,
+                                at,
+                                copies,
+                                schemes,
+                            );
+                            let preds: SmallVec<[Type; 1]> = preds
+                                .iter()
+                                .map(|p| {
+                                    self.copy_with(
+                                        p,
+                                        Some(&graph),
+                                        above,
+                                        at,
+                                        copies,
+                                        schemes,
+                                    )
+                                })
+                                .collect();
+                            self.asked.push(Gc::new(Asked(t, preds, name.clone())));
+                        }
+                        SchemeLeft::Single(b) => {
+                            let _ = self
+                                .copy_scheme_bind(b, &graph, above, at, copies, schemes);
+                        }
+                        SchemeLeft::Waiting(of, w) => {
+                            let new = self.select_copy_scheme(
+                                of,
+                                &mut (&mut *copies, &mut *schemes),
+                                |s, (copies, schemes), ty| {
+                                    s.copy_with(
+                                        ty,
+                                        Some(&graph),
+                                        above,
+                                        at,
+                                        copies,
+                                        schemes,
+                                    )
+                                },
+                                |s, (copies, schemes), b| {
+                                    s.copy_scheme_bind_cell(
+                                        b, &graph, above, at, copies, schemes,
+                                    )
+                                },
+                            );
+                            let w = self.copy_with(
+                                w,
+                                Some(&graph),
+                                above,
+                                at,
+                                copies,
+                                schemes,
+                            );
+                            self.select_wait(new, w);
+                        }
+                    }
                 }
-                match &l {
-                    Left::Held(pair) => {
-                        let a = self.copy(&pair.0, above, at, copies);
-                        let b = self.copy(&pair.1, above, at, copies);
-                        self.push_held(a, b, false)
-                    }
-                    Left::Compared(pair) => {
-                        let a = self.copy(&pair.0, above, at, copies);
-                        let b = self.copy(&pair.1, above, at, copies);
-                        self.compare(a, b, pair.2)
-                    }
-                    Left::Asked(asked) => {
-                        let t = self.copy(&asked.0, above, at, copies);
-                        self.asked.push(Gc::new(Asked(
-                            t,
-                            asked.1.clone(),
-                            asked.2.clone(),
-                        )))
-                    }
-                    Left::Single(u) => {
-                        self.copy(&Type::TVar(u.clone()), above, at, copies);
-                    }
-                    // a select that waited on one of the scheme's
-                    // variables is the instance's to finish
-                    Left::Waiting(of, w) => {
-                        let new = self.select_copy(of, &mut |s, v| {
-                            s.copy_cell(v, above, at, copies)
-                        });
-                        let w = self.copy(w, above, at, copies);
-                        self.select_wait(new, w)
-                    }
-                }
-                done.push(l)
             }
         }
         self.copied = outer;
+        self.copied_schemes = outer_schemes;
         self.copied_parts = outer_parts;
         if !self.deriving && !self.scheming && !at.is_generic() {
             self.mark_return_reads_type(&t);
@@ -685,35 +897,87 @@ impl Solving {
         above: u32,
         at: Level,
         copies: &mut AHashMap<usize, TVar>,
+        schemes: &mut SchemeRemapMap,
     ) -> TVar {
-        match &self.copy(&Type::TVar(v.clone()), above, at, copies) {
+        match &self.copy_with(&Type::TVar(v.clone()), None, above, at, copies, schemes) {
             Type::TVar(n) => n.clone(),
             _ => v.clone(),
         }
     }
 
-    fn copy(
+    fn copy_scheme_bind(
         &mut self,
-        t: &Type,
+        b: &SchemeBind,
+        graph: &Arc<SchemeGraph>,
         above: u32,
         at: Level,
         copies: &mut AHashMap<usize, TVar>,
+        schemes: &mut SchemeRemapMap,
     ) -> Type {
-        ensure_sufficient(|| self.copy_in(t, above, at, copies))
+        match b {
+            SchemeBind::Local(idx) => self.copy_with(
+                &Type::Local(*idx),
+                Some(graph),
+                above,
+                at,
+                copies,
+                schemes,
+            ),
+            SchemeBind::External(t) => {
+                self.copy_with(t, Some(graph), above, at, copies, schemes)
+            }
+        }
+    }
+
+    fn copy_scheme_bind_cell(
+        &mut self,
+        b: &SchemeBind,
+        graph: &Arc<SchemeGraph>,
+        above: u32,
+        at: Level,
+        copies: &mut AHashMap<usize, TVar>,
+        schemes: &mut SchemeRemapMap,
+    ) -> TVar {
+        let t = self.copy_scheme_bind(b, graph, above, at, copies, schemes);
+        if let Type::TVar(tv) = &t {
+            return tv.clone();
+        }
+        let tv = {
+            let _at = AtLevel::enter(at);
+            TVar::default()
+        };
+        tv.with_cell(|c| c.write().set_binding(Some(t)));
+        tv
+    }
+
+    fn copy_with(
+        &mut self,
+        t: &Type,
+        cur_graph: Option<&Arc<SchemeGraph>>,
+        above: u32,
+        at: Level,
+        copies: &mut AHashMap<usize, TVar>,
+        schemes: &mut SchemeRemapMap,
+    ) -> Type {
+        ensure_sufficient(|| self.copy_in(t, cur_graph, above, at, copies, schemes))
     }
 
     fn copy_in(
         &mut self,
         t: &Type,
+        cur_graph: Option<&Arc<SchemeGraph>>,
         above: u32,
         at: Level,
         copies: &mut AHashMap<usize, TVar>,
+        schemes: &mut SchemeRemapMap,
     ) -> Type {
         if t.is_tvar_free() {
             return t.clone();
         }
         let mut made: SmallVec<[(TVar, TVar); 4]> = SmallVec::new();
-        let mut parts = self.copied_parts.take();
+        let mut made_schemes: SmallVec<[(Arc<SchemeGraph>, u32, TVar); 4]> =
+            SmallVec::new();
+        let mut parts = if cur_graph.is_none() { self.copied_parts.take() } else { None };
         let mut own: LPooled<AHashMap<usize, Option<Type>>>;
         let mapped = match parts.as_mut() {
             Some(parts) => &mut **parts,
@@ -723,37 +987,463 @@ impl Solving {
             }
         };
         let closing = self.closing.as_deref();
+        let scheming = self.scheming;
         let copied = &mut self.copied;
-        let t = map_cells_in(
-            t,
-            &mut |v| {
-                if let Some(n) = copies.get(&v.cell_addr()) {
-                    return Some(Type::TVar(n.clone()));
+        let copied_schemes = &mut self.copied_schemes;
+        let judged = &mut self.judged;
+
+        fn instantiate_scheme_slot(
+            sr: &SchemeRef,
+            at: Level,
+            copies: &mut AHashMap<usize, TVar>,
+            schemes: &SchemeRemapMap,
+            made_schemes: &mut SmallVec<[(Arc<SchemeGraph>, u32, TVar); 4]>,
+            copied_schemes: &mut Vec<(Arc<SchemeGraph>, u32)>,
+            judged: &mut Vec<TVar>,
+        ) -> TVar {
+            let orig_name = &sr.name;
+            let mut cur = sr.clone();
+            loop {
+                if let Some(n) = copies.get(&cur.slot_addr()) {
+                    return if n.name == *orig_name {
+                        n.clone()
+                    } else {
+                        n.renamed(orig_name.clone())
+                    };
                 }
-                if v.level().depth() <= above
-                    || closing.is_some_and(|c| c.contains(&v.cell_addr()))
-                {
-                    return None;
+                let gptr = Arc::as_ptr(&cur.graph) as usize;
+                if let Some(remap) = schemes.get(&gptr) {
+                    if remap.is_identity(&cur.graph) {
+                        break;
+                    }
+                    if let Some(next) = remap.try_map_ref(&cur) {
+                        cur = next;
+                        continue;
+                    }
                 }
+                break;
+            }
+            let addr = cur.slot_addr();
+            if let Some(val) = cur.frozen_value() {
                 let n = {
                     let _at = AtLevel::enter(at);
-                    TVar::empty_named(v.name.clone())
+                    TVar::empty_named(orig_name.clone())
                 };
-                copies.insert(v.cell_addr(), n.clone());
-                made.push((v.clone(), n.clone()));
-                copied.push(v.clone());
-                Some(Type::TVar(n))
-            },
+                let slot = cur.entry();
+                let dlen = slot.declared_len as usize;
+                let declared: SmallVec<[Type; 1]> = slot.bounds[..dlen]
+                    .iter()
+                    .filter(|c| matches!(c, Type::Bound(_)))
+                    .cloned()
+                    .collect();
+                let upper: SmallVec<[Type; 1]> = slot.bounds[dlen..]
+                    .iter()
+                    .filter(|c| matches!(c, Type::Bound(_)))
+                    .cloned()
+                    .collect();
+                let is_judged = !declared.is_empty() || !upper.is_empty();
+                n.with_cell(|cell| {
+                    let mut c = cell.write();
+                    c.above.set(declared, upper);
+                    c.set_binding(Some(val.clone()));
+                });
+                if is_judged {
+                    judged.push(n.clone());
+                }
+                copies.insert(addr, n.clone());
+                return n;
+            }
+            let n = {
+                let _at = AtLevel::enter(at);
+                TVar::empty_named(orig_name.clone())
+            };
+            copies.insert(addr, n.clone());
+            made_schemes.push((cur.graph.clone(), cur.slot, n.clone()));
+            if !cur.entry().left.is_empty() {
+                copied_schemes.push((cur.graph.clone(), cur.slot));
+            }
+            n
+        }
+
+        struct WalkCtx<'a> {
+            cur_graph: Option<&'a Arc<SchemeGraph>>,
+            above: u32,
+            at: Level,
+            scheming: bool,
+            closing: Option<&'a AHashSet<usize>>,
+            copies: &'a mut AHashMap<usize, TVar>,
+            schemes: &'a mut SchemeRemapMap,
+            made: &'a mut SmallVec<[(TVar, TVar); 4]>,
+            made_schemes: &'a mut SmallVec<[(Arc<SchemeGraph>, u32, TVar); 4]>,
+            copied: &'a mut Vec<TVar>,
+            copied_schemes: &'a mut Vec<(Arc<SchemeGraph>, u32)>,
+            judged: &'a mut Vec<TVar>,
+            mapped: &'a mut AHashMap<usize, Option<Type>>,
+        }
+
+        fn map_copy(t: &Type, w: &mut WalkCtx<'_>) -> Option<Type> {
+            if t.is_tvar_free() {
+                return None;
+            }
+            ensure_sufficient(|| match t {
+                Type::Local(idx) => {
+                    let g = w.cur_graph?;
+                    let sr = SchemeRef::of(g, *idx);
+                    Some(Type::TVar(instantiate_scheme_slot(
+                        &sr,
+                        w.at,
+                        w.copies,
+                        w.schemes,
+                        w.made_schemes,
+                        w.copied_schemes,
+                        w.judged,
+                    )))
+                }
+                Type::Scheme(sr) => {
+                    if w.scheming {
+                        SchemeGraph::resolve_specialize(sr, w.copies, w.schemes)
+                    } else {
+                        Some(Type::TVar(instantiate_scheme_slot(
+                            sr,
+                            w.at,
+                            w.copies,
+                            w.schemes,
+                            w.made_schemes,
+                            w.copied_schemes,
+                            w.judged,
+                        )))
+                    }
+                }
+                Type::TVar(tv) => match tv.binding() {
+                    Some(b) => {
+                        let addr = tv.cell_addr();
+                        if let Some(r) = w.mapped.get(&addr) {
+                            return r.clone();
+                        }
+                        let r = Some(map_copy(&b, w).unwrap_or(b));
+                        w.mapped.insert(addr, r.clone());
+                        r
+                    }
+                    None => {
+                        if let Some(n) = w.copies.get(&tv.cell_addr()) {
+                            return Some(Type::TVar(n.clone()));
+                        }
+                        if tv.level().depth() <= w.above
+                            || w.closing.is_some_and(|c| c.contains(&tv.cell_addr()))
+                        {
+                            return None;
+                        }
+                        let n = {
+                            let _at = AtLevel::enter(w.at);
+                            TVar::empty_named(tv.name.clone())
+                        };
+                        w.copies.insert(tv.cell_addr(), n.clone());
+                        w.made.push((tv.clone(), n.clone()));
+                        w.copied.push(tv.clone());
+                        Some(Type::TVar(n))
+                    }
+                },
+                t => {
+                    let addr = node_addr(t);
+                    if let Some(r) = addr.and_then(|a| w.mapped.get(&a)) {
+                        return r.clone();
+                    }
+                    let r = t.cow_children(&mut |c| map_copy(c, w));
+                    if let Some(a) = addr {
+                        w.mapped.insert(a, r.clone());
+                    }
+                    r
+                }
+            })
+        }
+
+        let mut wctx = WalkCtx {
+            cur_graph,
+            above,
+            at,
+            scheming,
+            closing,
+            copies,
+            schemes,
+            made: &mut made,
+            made_schemes: &mut made_schemes,
+            copied,
+            copied_schemes,
+            judged,
             mapped,
-        );
-        self.copied_parts = parts;
+        };
+        let t = map_copy(t, &mut wctx).unwrap_or_else(|| t.clone());
+        if cur_graph.is_none() {
+            self.copied_parts = parts;
+        }
+
+        // Populate newly instantiated `SchemeGraph` slots.
+        for (graph, slot_idx, n) in made_schemes {
+            let slot = &graph.slots[slot_idx as usize];
+            let dlen = slot.declared_len as usize;
+            let orig_lower_empty = slot.lower.is_empty();
+            let orig_feeders_empty = slot.feeders.is_empty();
+            let mut lower: SmallVec<[Type; 1]> = slot
+                .lower
+                .iter()
+                .map(|l| self.copy_with(l, Some(&graph), above, at, copies, schemes))
+                .collect();
+            let declared: SmallVec<[Type; 1]> = slot.bounds[..dlen]
+                .iter()
+                .map(|b| self.copy_with(b, Some(&graph), above, at, copies, schemes))
+                .collect();
+            let mut upper: SmallVec<[Type; 1]> = slot.bounds[dlen..]
+                .iter()
+                .map(|b| self.copy_with(b, Some(&graph), above, at, copies, schemes))
+                .collect();
+            for s in slot.sinks.iter() {
+                upper.push(self.copy_scheme_bind(s, &graph, above, at, copies, schemes));
+            }
+            let mut feeds: SmallVec<[TVar; 1]> = SmallVec::new();
+            for f in slot.feeders.iter() {
+                let copied = self.copy_scheme_bind(f, &graph, above, at, copies, schemes);
+                match &shallow(&copied) {
+                    Type::TVar(w) => feeds.push(w.clone()),
+                    Type::Bottom => (),
+                    t => {
+                        if !lower.iter().any(|l| strictly_identical(l, t)) {
+                            lower.push(t.clone())
+                        }
+                    }
+                }
+            }
+            let mut sent_from: SmallVec<[TVar; 1]> = SmallVec::new();
+            for fr in slot.from.iter() {
+                match fr {
+                    SchemeBind::Local(idx) => {
+                        if let Some(w) = copies.get(&graph.slot_addr(*idx)) {
+                            sent_from.push(w.clone());
+                        }
+                    }
+                    SchemeBind::External(Type::TVar(u)) => {
+                        sent_from.push(
+                            copies
+                                .get(&u.cell_addr())
+                                .cloned()
+                                .unwrap_or_else(|| u.clone()),
+                        );
+                    }
+                    SchemeBind::External(Type::Scheme(sr)) => {
+                        if let Some(w) = copies.get(&sr.slot_addr()) {
+                            sent_from.push(w.clone());
+                        }
+                    }
+                    SchemeBind::External(_) => (),
+                }
+            }
+            if !self.has_type_directed
+                && declared
+                    .iter()
+                    .chain(&upper)
+                    .any(|b| matches!(b, Type::Bound(Bound::Concrete | Bound::Function)))
+            {
+                self.has_type_directed = true;
+            }
+            n.with_cell(|cell| {
+                let mut c = cell.write();
+                c.lower = lower;
+                c.above.set(declared, upper);
+                let k = c.solving.get_or_insert_default();
+                k.copied = true;
+                k.copied_formal = orig_lower_empty && orig_feeders_empty;
+                k.feeders = feeds;
+                k.from = sent_from;
+                k.made = slot.made;
+            });
+            for (su, met, orig_made) in slot.uses.iter() {
+                let u = match su {
+                    SchemeUse::Field { field, out, write } => Use::Field {
+                        field: field.clone(),
+                        out: self.copy_with(
+                            out,
+                            Some(&graph),
+                            above,
+                            at,
+                            copies,
+                            schemes,
+                        ),
+                        write: *write,
+                    },
+                    SchemeUse::Index { i, out, write, from } => Use::Index {
+                        i: *i,
+                        out: self.copy_with(
+                            out,
+                            Some(&graph),
+                            above,
+                            at,
+                            copies,
+                            schemes,
+                        ),
+                        write: *write,
+                        from: from.clone(),
+                    },
+                    SchemeUse::Element { out } => Use::Element {
+                        out: self.copy_with(
+                            out,
+                            Some(&graph),
+                            above,
+                            at,
+                            copies,
+                            schemes,
+                        ),
+                    },
+                    SchemeUse::Call { args, out, throws } => Use::Call {
+                        args: args
+                            .iter()
+                            .map(|(l, t)| {
+                                (
+                                    l.clone(),
+                                    self.copy_with(
+                                        t,
+                                        Some(&graph),
+                                        above,
+                                        at,
+                                        copies,
+                                        schemes,
+                                    ),
+                                )
+                            })
+                            .collect(),
+                        out: self.copy_with(
+                            out,
+                            Some(&graph),
+                            above,
+                            at,
+                            copies,
+                            schemes,
+                        ),
+                        throws: self.copy_with(
+                            throws,
+                            Some(&graph),
+                            above,
+                            at,
+                            copies,
+                            schemes,
+                        ),
+                    },
+                    SchemeUse::With { fields, out } => Use::With {
+                        fields: fields
+                            .iter()
+                            .map(|(name, t)| {
+                                (
+                                    name.clone(),
+                                    self.copy_with(
+                                        t,
+                                        Some(&graph),
+                                        above,
+                                        at,
+                                        copies,
+                                        schemes,
+                                    ),
+                                )
+                            })
+                            .collect(),
+                        out: self.copy_with(
+                            out,
+                            Some(&graph),
+                            above,
+                            at,
+                            copies,
+                            schemes,
+                        ),
+                    },
+                    SchemeUse::Write { value } => Use::Write {
+                        value: self.copy_with(
+                            value,
+                            Some(&graph),
+                            above,
+                            at,
+                            copies,
+                            schemes,
+                        ),
+                    },
+                    SchemeUse::Routed(of) => {
+                        let new = self.select_copy_scheme(
+                            of,
+                            &mut (&mut *copies, &mut *schemes),
+                            |s, (copies, schemes), ty| {
+                                s.copy_with(ty, Some(&graph), above, at, copies, schemes)
+                            },
+                            |s, (copies, schemes), b| {
+                                s.copy_scheme_bind_cell(
+                                    b, &graph, above, at, copies, schemes,
+                                )
+                            },
+                        );
+                        self.select_scrutinee(new, Type::TVar(n.clone()));
+                        Use::Routed(new, self.selects[new].template.clone())
+                    }
+                    SchemeUse::Method {
+                        method,
+                        name,
+                        typings,
+                        receiver,
+                        at: nth,
+                        args,
+                        out,
+                        throws,
+                    } => Use::Method {
+                        method: *method,
+                        name: name.clone(),
+                        typings: GcSlice::from_iter(typings.iter().cloned()),
+                        receiver: *receiver,
+                        at: *nth,
+                        args: args
+                            .iter()
+                            .map(|(l, t)| {
+                                (
+                                    l.clone(),
+                                    self.copy_with(
+                                        t,
+                                        Some(&graph),
+                                        above,
+                                        at,
+                                        copies,
+                                        schemes,
+                                    ),
+                                )
+                            })
+                            .collect(),
+                        out: self.copy_with(
+                            out,
+                            Some(&graph),
+                            above,
+                            at,
+                            copies,
+                            schemes,
+                        ),
+                        throws: self.copy_with(
+                            throws,
+                            Some(&graph),
+                            above,
+                            at,
+                            copies,
+                            schemes,
+                        ),
+                        level: at,
+                    },
+                };
+                let met = *met
+                    && !matches!(
+                        u,
+                        Use::Select(_) | Use::Routed(..) | Use::Method { .. }
+                    );
+                let made = self.site().or_else(|| orig_made.clone());
+                known_mut(&n, |k| k.uses.push((u, met, made)));
+            }
+            self.track(&n);
+        }
+
         // the copy is bounded and fed as the original is
         for (v, n) in made {
             let (lower, declared, mut upper) =
                 (v.cell_lower(), v.cell_declared(), v.cell_upper());
-            let (fed, sinks, used, from, by_calls) = if v.is_frozen() {
-                Default::default()
-            } else {
+            let (fed, sinks, used, from, by_calls) =
                 v.peek(|c| match c.solving.as_ref() {
                     Some(k) => (
                         k.feeders.clone(),
@@ -763,19 +1453,30 @@ impl Solving {
                         k.made,
                     ),
                     None => Default::default(),
-                })
-            };
+                });
             upper.extend(sinks.into_iter().map(Type::TVar));
-            let all = |s: &mut Self, ts: &[Type], copies: &mut AHashMap<usize, TVar>| {
-                ts.iter().map(|t| s.copy(t, above, at, copies)).collect()
+            let all = |s: &mut Self,
+                       ts: &[Type],
+                       copies: &mut AHashMap<usize, TVar>,
+                       schemes: &mut SchemeRemapMap| {
+                ts.iter()
+                    .map(|t| s.copy_with(t, None, above, at, copies, schemes))
+                    .collect()
             };
             let orig_lower = lower;
-            let mut lower: SmallVec<[Type; 1]> = all(self, &orig_lower, copies);
-            let declared: SmallVec<[Type; 1]> = all(self, &declared, copies);
-            let upper: SmallVec<[Type; 1]> = all(self, &upper, copies);
+            let mut lower: SmallVec<[Type; 1]> = all(self, &orig_lower, copies, schemes);
+            let declared: SmallVec<[Type; 1]> = all(self, &declared, copies, schemes);
+            let upper: SmallVec<[Type; 1]> = all(self, &upper, copies, schemes);
             let mut feeds: SmallVec<[TVar; 1]> = SmallVec::new();
             for u in fed.iter() {
-                let copied = self.copy(&Type::TVar(u.clone()), above, at, copies);
+                let copied = self.copy_with(
+                    &Type::TVar(u.clone()),
+                    None,
+                    above,
+                    at,
+                    copies,
+                    schemes,
+                );
                 match &shallow(&copied) {
                     Type::TVar(w) => feeds.push(w.clone()),
                     Type::Bottom => (),
@@ -816,18 +1517,20 @@ impl Solving {
                 let u = match u {
                     Use::Routed(_, of) if self.scheming => {
                         let of = self.template_copy(of, &mut |s, v| {
-                            s.copy_cell(v, above, at, copies)
+                            s.copy_cell(v, above, at, copies, schemes)
                         });
                         Use::Routed(usize::MAX, of)
                     }
                     Use::Routed(_, of) => {
                         let new = self.select_copy(of, &mut |s, v| {
-                            s.copy_cell(v, above, at, copies)
+                            s.copy_cell(v, above, at, copies, schemes)
                         });
                         self.select_scrutinee(new, Type::TVar(n.clone()));
                         Use::Routed(new, self.selects[new].template.clone())
                     }
-                    u => u.map(&mut |t| self.copy(t, above, at, copies)),
+                    u => u.map(&mut |t| {
+                        self.copy_with(t, None, above, at, copies, schemes)
+                    }),
                 };
                 let u = match u {
                     Use::Method {
@@ -861,37 +1564,38 @@ impl Solving {
                 let made = self.site().or_else(|| orig_made.clone());
                 known_mut(&n, |k| k.uses.push((u, met, made)));
             }
-            if !self.scheming || v.is_frozen() {
-                if !self.scheming {
-                    self.track(&n);
-                }
+            if !self.scheming {
+                self.track(&n);
                 continue;
             }
             let left = v.peek(|c| c.solving.as_ref().map(|k| k.left.clone()));
             for l in left.into_iter().flatten() {
                 let l = match l {
                     Left::Held(pair) => Left::Held(Gc::new((
-                        self.copy(&pair.0, above, at, copies),
-                        self.copy(&pair.1, above, at, copies),
+                        self.copy_with(&pair.0, None, above, at, copies, schemes),
+                        self.copy_with(&pair.1, None, above, at, copies, schemes),
                     ))),
                     Left::Compared(pair) => Left::Compared(Gc::new((
-                        self.copy(&pair.0, above, at, copies),
-                        self.copy(&pair.1, above, at, copies),
+                        self.copy_with(&pair.0, None, above, at, copies, schemes),
+                        self.copy_with(&pair.1, None, above, at, copies, schemes),
                         pair.2,
                     ))),
                     Left::Asked(asked) => Left::Asked(Gc::new(Asked(
-                        self.copy(&asked.0, above, at, copies),
+                        self.copy_with(&asked.0, None, above, at, copies, schemes),
                         asked.1.clone(),
                         asked.2.clone(),
                     ))),
                     Left::Single(u) => {
-                        Left::Single(self.copy_cell(&u, above, at, copies))
+                        Left::Single(self.copy_cell(&u, above, at, copies, schemes))
                     }
                     Left::Waiting(of, w) => {
                         let of = self.template_copy(&of, &mut |s, v| {
-                            s.copy_cell(v, above, at, copies)
+                            s.copy_cell(v, above, at, copies, schemes)
                         });
-                        Left::Waiting(of, self.copy(&w, above, at, copies))
+                        Left::Waiting(
+                            of,
+                            self.copy_with(&w, None, above, at, copies, schemes),
+                        )
                     }
                 };
                 known_mut(&n, |k| k.left.push(l))

@@ -1517,6 +1517,13 @@ impl Type {
     /// ([the module](self)); `held` are the cells of the definition the
     /// type is shown in, which stand for themselves.
     pub fn read_off(&self, held: &[TVar]) -> Type {
+        let opened;
+        let this = if self.has_scheme() {
+            opened = self.open_schemes_for_display(&[]).0;
+            &opened
+        } else {
+            self
+        };
         let mut reading = Reading {
             graph: Graph::default(),
             standing: Standing::default(),
@@ -1531,14 +1538,14 @@ impl Type {
             read: AHashSet::default(),
             expanded_uses: AHashSet::default(),
         };
-        reading.stands(self);
+        reading.stands(this);
         if reading.standing.is_empty() {
-            return self.clone();
+            return this.clone();
         }
-        reading.graph.explore(self);
+        reading.graph.explore(this);
         let alias = reading.graph.merge_cycles(&reading.declared);
         reading.record_aliases(&alias);
-        let mut cur = substitute(self, &alias);
+        let mut cur = substitute(this, &alias);
         reading.graph.rewrite_types(&alias);
         let top = match &bound_of(&cur) {
             Type::TVar(tv) => Some(tv.cell_addr()),

@@ -226,7 +226,7 @@ impl<'a> Walk<'a> {
         loop {
             t = match &t {
                 Type::TVar(tv) => tv.binding()?,
-                Type::Rigid(_) => return None,
+                Type::Rigid(_) | Type::Scheme(_) => return None,
                 Type::Ref(_) => self.expand(&t)?.1,
                 _ => return Some(t),
             }
@@ -286,6 +286,7 @@ impl<'a> Walk<'a> {
             | Type::App(..)
             | Type::Param(_)
             | Type::Rigid(_)
+            | Type::Scheme(_)
             | Type::Local(_)
             | Type::Hole
             | Type::Bound(_) => Ok(()),
@@ -578,6 +579,7 @@ impl<'a> Walk<'a> {
             | Type::ByRef(..)
             | Type::Param(_)
             | Type::Rigid(_)
+            | Type::Scheme(_)
             | Type::Local(_)
             | Type::Hole
             | Type::Bound(_) => None,
@@ -624,6 +626,7 @@ impl Type {
                 | Type::Bottom
                 | Type::TVar(_)
                 | Type::Rigid(_)
+                | Type::Scheme(_)
                 | Type::Ref(_)
                 | Type::App(..)
                 | Type::Hole

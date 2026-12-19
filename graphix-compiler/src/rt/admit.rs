@@ -73,7 +73,7 @@ fn has_open_in_data(t: &Type) -> bool {
                 }
             }
             Type::Settled(s) => go(&s.typ, seen),
-            Type::Rigid(_) => true,
+            Type::Rigid(_) | Type::Scheme(_) => true,
             Type::Fn(_)
             | Type::Any
             | Type::Bottom
@@ -106,12 +106,13 @@ fn types_subtyped_strict(env: &Env, sup: &Type, sub: &Type, rigid_sub: bool) -> 
         return false;
     }
     let (sup_snap, sub_snap) = if rigid_sub {
-        let (mut ts, _) = Type::skolemize_open_slice(&[&sup_snap, &sub_snap], Level::TOP);
+        let (mut ts, _) =
+            Type::skolemize_quant_slice(&[&sup_snap, &sub_snap], Level::TOP);
         let sub_s = ts.pop().unwrap();
         let sup_s = ts.pop().unwrap();
         (sup_s, sub_s)
     } else {
-        (sup_snap.skolemize_open(Level::TOP).0, sub_snap)
+        (sup_snap.skolemize_quant(Level::TOP).0, sub_snap)
     };
     let _level = AtLevel::enter(Level::TOP);
     let check = bounds::Check::begin();
@@ -120,10 +121,10 @@ fn types_subtyped_strict(env: &Env, sup: &Type, sub: &Type, rigid_sub: bool) -> 
 
 fn admits_fn(env: &Env, expected_ft: &FnType, lb: &LambdaDef) -> bool {
     let (expected, _) =
-        Type::Fn(Gc::new(expected_ft.clone())).snapshot().skolemize_open(Level::TOP);
+        Type::Fn(Gc::new(expected_ft.clone())).snapshot().skolemize_quant(Level::TOP);
     let _level = AtLevel::enter(Level::TOP);
     let check = bounds::Check::begin();
-    let inst = lb.typ.instantiate(current_level());
+    let inst = lb.sig().instantiate(current_level());
     expected
         .check_contains(env, &Type::Fn(Gc::new(inst)))
         .and_then(|()| check.end(env))
@@ -139,6 +140,7 @@ fn peel_src_members(env: &Env, src: &Type, out: &mut Vec<Type>) -> bool {
             Type::Bottom
             | Type::Param(_)
             | Type::Rigid(_)
+            | Type::Scheme(_)
             | Type::Local(_)
             | Type::Hole
             | Type::Bound(_) => false,
@@ -372,6 +374,7 @@ fn admits_inner(
         Type::Bottom
         | Type::Param(_)
         | Type::Rigid(_)
+        | Type::Scheme(_)
         | Type::Local(_)
         | Type::Hole
         | Type::Bound(_) => false,

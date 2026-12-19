@@ -25,7 +25,11 @@ use smallvec::SmallVec;
 /// The open cells of `t` where it takes a value (a function's argument, a
 /// writable reference, a parameter of an abstract or named type, which are
 /// read both ways), `positive` where `t` itself gives one.
-pub(super) fn negative_cells(t: &Type, positive: bool, out: &mut SmallVec<[TVar; 8]>) {
+pub(in crate::typ) fn negative_cells(
+    t: &Type,
+    positive: bool,
+    out: &mut SmallVec<[TVar; 8]>,
+) {
     // a part many places share is walked once each way: a type is a
     // graph, and its paths are exponentially many
     fn go(
@@ -306,9 +310,16 @@ impl Solving {
 
     /// Whether `t` reaches a scheme's variable.
     pub(super) fn reaches_scheme(&self, t: &Type) -> bool {
+        if t.has_scheme() {
+            return true;
+        }
         let mut all = Cells::new();
         self.reach(t, &mut all);
-        all.iter().any(quantified)
+        all.iter().any(|v| {
+            quantified(v)
+                || v.cell_lower().iter().any(Type::has_scheme)
+                || v.cell_above().iter().any(Type::has_scheme)
+        })
     }
 
     /// Whether `v` may be fixed by a definition closing at `min`: nothing
@@ -346,7 +357,7 @@ impl Solving {
         self.reach_above(t, depth, None, kept);
         let mut out = Cells::new();
         for v in kept.iter() {
-            if quantified(v) || v.is_frozen() {
+            if quantified(v) {
                 out.insert(v);
             } else if v.level().depth() > depth {
                 debug(|| format!("quantify '{}", ShortName(&v.name)));
@@ -452,6 +463,18 @@ impl Solving {
         mark: usize,
         unskolem: Option<(RigidGroupId, &[TVar], Option<&Type>)>,
     ) -> Result<()> {
+        self.generalize_closing_with_graphs(env, t, depth, mark, unskolem, None)
+    }
+
+    pub fn generalize_closing_with_graphs(
+        &mut self,
+        env: &Env,
+        t: &Type,
+        depth: u32,
+        mark: usize,
+        unskolem: Option<(RigidGroupId, &[TVar], Option<&Type>)>,
+        graphs: Option<&mut crate::typ::SchemeRemapMap>,
+    ) -> Result<()> {
         let mut declared: LPooled<AHashSet<RigidId>> = LPooled::take();
         let mut declared_work: LPooled<Vec<RigidRef>> = LPooled::take();
         let mut extra: LPooled<Vec<RigidRef>> = LPooled::take();
@@ -500,7 +523,7 @@ impl Solving {
         }
         let mut own: SmallVec<[TVar; 8]> = kept
             .iter()
-            .filter(|v| !v.is_frozen() && v.level().depth() > depth && !v.is_bound())
+            .filter(|v| v.level().depth() > depth && !v.is_bound())
             .cloned()
             .collect();
         self.check_scheme_own(env, &own, &declared)?;
@@ -536,8 +559,7 @@ impl Solving {
             let after_own: SmallVec<[TVar; 8]> = after_kept
                 .iter()
                 .filter(|v| {
-                    !v.is_frozen()
-                        && v.level().depth() > depth
+                    v.level().depth() > depth
                         && !v.is_bound()
                         && !own_addrs.contains(&v.cell_addr())
                 })
@@ -622,12 +644,30 @@ impl Solving {
         let t_final: std::borrow::Cow<'_, Type> = match unskolem {
             Some((group_id, declared_tvars, orig)) => {
                 self.flush_rigid_sinks(group_id, declared_tvars);
-                self.unskolemize_since(mark, group_id, declared_tvars, &[t]);
+                let mut local_graphs: LPooled<crate::typ::SchemeRemapMap> =
+                    LPooled::take();
+                let gmap = match graphs {
+                    Some(g) => g,
+                    None => &mut local_graphs,
+                };
+                self.unskolemize_since_with_graphs(
+                    mark,
+                    group_id,
+                    declared_tvars,
+                    &[t],
+                    gmap,
+                );
                 declared.retain(|id| id.0 != group_id);
                 match orig {
                     Some(o) => std::borrow::Cow::Borrowed(o),
                     None => std::borrow::Cow::Owned(
-                        t.unskolemize_cloned(group_id, declared_tvars),
+                        t.unskolemize_memo(
+                            group_id,
+                            declared_tvars,
+                            gmap,
+                            &mut LPooled::take(),
+                        )
+                        .unwrap_or_else(|| t.clone()),
                     ),
                 }
             }
@@ -810,13 +850,12 @@ impl Solving {
         // quantified and generalized so each instance copies its own bindings
         // and `fix_scope(0)` does not prematurely freeze the scheme's cells.
         let quantifiable = |u: &TVar| {
-            !u.is_frozen()
-                && u.peek(|c| {
-                    c.binding.is_none()
-                        && !crate::typ::tvar::earlier_task(c)
-                        && !c.solving.as_ref().is_some_and(|k| k.quantified)
-                        && (c.level.is_generic() || c.level.depth() > depth)
-                })
+            u.peek(|c| {
+                c.binding.is_none()
+                    && !crate::typ::tvar::earlier_task(c)
+                    && !c.solving.as_ref().is_some_and(|k| k.quantified)
+                    && (c.level.is_generic() || c.level.depth() > depth)
+            })
         };
         for id in left_selects {
             for cell in self.select_cells(id) {
@@ -1330,10 +1369,7 @@ impl Solving {
     pub(super) fn leave(&self, t: &Type, left: impl Fn(&[Left]) -> Option<Left>) {
         let mut cells = SmallVec::new();
         cells_of(t, true, &mut cells);
-        for v in cells
-            .iter()
-            .filter(|v| v.level().is_generic() && !v.earlier_task() && !v.is_frozen())
-        {
+        for v in cells.iter().filter(|v| v.level().is_generic() && !v.earlier_task()) {
             // `left` reads cells, `v` among them, so not under its lock
             let ls = known(v, |k| k.left.clone());
             if let Some(l) = left(&ls) {

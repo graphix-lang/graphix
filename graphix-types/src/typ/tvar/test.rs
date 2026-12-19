@@ -970,17 +970,17 @@ fn tvar_free_matches_structural_tvars_for_mutable_and_frozen() {
         ft.generalize(0);
     }
     assert!(!poly_fn.is_tvar_free());
-    let frozen_fn = poly_fn.freeze_scheme();
+    let sealed_fn = crate::typ::SchemeGraph::seal_declared(&poly_fn);
     assert!(
-        !frozen_fn.is_tvar_free(),
-        "frozen TVars must stay cyclic for O(1) is_tvar_free"
+        !sealed_fn.is_tvar_free(),
+        "sealed schemes must stay non-tvar-free for O(1) is_tvar_free"
     );
-    let wrapped_frozen = Type::Struct(GcSlice::from_iter([(
+    let wrapped_sealed = Type::Struct(GcSlice::from_iter([(
         literal!("f"),
-        frozen_fn,
+        sealed_fn,
         WrittenAt::default(),
     )]));
-    assert!(!wrapped_frozen.is_tvar_free());
+    assert!(!wrapped_sealed.is_tvar_free());
 
     let mut_tv = Type::TVar(TVar::empty_named(literal!("x")));
     assert!(!mut_tv.is_tvar_free());
@@ -988,12 +988,14 @@ fn tvar_free_matches_structural_tvars_for_mutable_and_frozen() {
 }
 
 #[test]
-fn freeze_scheme_preserves_sharing_closed_flag_and_constraints() {
+fn seal_scheme_preserves_sharing_and_constraints() {
+    use crate::typ::{SchemeGraph, bounds::Solving, tvar::Level};
     use netidx_value::Typ;
 
     let a = TVar::empty_generic(literal!("a"));
     let b = TVar::empty_generic(literal!("b"));
-    let c = TVar::empty_generic(literal!("c"));
+    let c = TVar::empty_named(literal!("c"));
+    c.set_level(Level::TOP);
     b.add_cell_constraint(Type::Array(Gc::new(Type::TVar(a.clone()))));
     a.generalize();
     b.generalize();
@@ -1004,42 +1006,39 @@ fn freeze_scheme_preserves_sharing_closed_flag_and_constraints() {
         Type::TVar(b.clone()),
         Type::TVar(c.clone()),
     ]));
-    let frozen = scheme.freeze_scheme();
-    let Type::Tuple(parts) = &frozen else { unreachable!() };
-    let (Type::TVar(fa), Type::TVar(fa2), Type::TVar(fb), Type::TVar(fc)) =
+    let sealed = SchemeGraph::seal(&scheme).typ;
+    let Type::Tuple(parts) = &sealed else { unreachable!() };
+    let (Type::Scheme(fa), Type::Scheme(fa2), Type::Scheme(fb), Type::TVar(fc)) =
         (&parts[0], &parts[1], &parts[2], &parts[3])
     else {
         unreachable!()
     };
-    assert!(fa.is_frozen());
-    assert!(fa2.is_frozen());
-    assert!(fb.is_frozen());
-    assert!(!fc.is_frozen(), "unclosed generic TVar must not be frozen");
-    assert!(fa.same_cell(fa2), "renamed wrappers must keep shared cell_id");
-    assert_eq!(&*fa2.name, "a2");
-    assert!(fa.is_closed() && fb.is_closed());
-    assert!(!fa.same_cell(&a));
+    assert!(fc.same_cell(&c), "non-generic TVar must stay a TVar");
+    assert!(fa.same_scheme(fa2), "renamed wrappers must share scheme slot");
+    assert_eq!(fa2.name().as_str(), "a2");
+    assert!(!fa.same_scheme(fb));
 
-    let fb_cons = fb.cell_declared();
+    let fb_cons = fb.declared();
     assert_eq!(fb_cons.len(), 1);
     let Type::Array(elem) = &fb_cons[0] else { unreachable!() };
-    let Type::TVar(cons_a) = &**elem else { unreachable!() };
-    assert!(cons_a.is_frozen());
-    assert!(cons_a.same_cell(fa), "constraints must share the frozen TVar cell");
+    let Type::Scheme(cons_a) = &**elem else { unreachable!() };
+    assert!(cons_a.same_scheme(fa), "constraints must share the scheme slot");
 
-    let unfrozen = frozen.reset_tvars();
-    let Type::Tuple(uparts) = &unfrozen else { unreachable!() };
-    let (Type::TVar(ua), Type::TVar(ua2), Type::TVar(ub)) =
+    let mut s = Solving::default();
+    let inst = s.instantiate(&sealed, Level::GENERIC.depth() - 1, Level::TOP);
+    let Type::Tuple(uparts) = &inst else { unreachable!() };
+    let (Type::TVar(ua), Type::TVar(ua2), Type::TVar(_ub)) =
         (&uparts[0], &uparts[1], &uparts[2])
     else {
         unreachable!()
     };
-    assert!(!ua.is_frozen() && !ub.is_frozen());
     assert!(ua.same_cell(ua2));
-    assert!(ua.is_closed() && ub.is_closed());
     ua.bind(Type::Primitive(Typ::I64.into()));
     assert!(ua2.is_bound());
-    assert!(!fa.is_bound(), "mutating unfrozen copy must not affect frozen template");
+    assert!(
+        sealed.has_scheme(),
+        "mutating instantiated copy must not affect sealed scheme"
+    );
 }
 
 #[test]
@@ -1106,10 +1105,11 @@ fn plain_body_typedef_shares_body_and_fn_typedef_mints_lambda_ids() {
 }
 
 #[test]
-fn frozen_scheme_tvar_survives_solver_paths_without_mutation() {
+fn sealed_scheme_survives_solver_paths_without_mutation() {
     use crate::{
         expr::parser::parse_type,
         typ::{
+            SchemeGraph,
             bounds::{self, Solving},
             tvar::Level,
         },
@@ -1125,29 +1125,23 @@ fn frozen_scheme_tvar_survives_solver_paths_without_mutation() {
     for tv in raw_vars.values() {
         tv.generalize();
     }
-    let frozen = raw.freeze_scheme();
-    let mut fvar_map = AHashMap::default();
-    frozen.collect_tvars(&mut fvar_map);
-    let fvars: Vec<TVar> = fvar_map.into_values().collect();
-    assert_eq!(fvars.len(), 1);
-    assert!(fvars[0].is_frozen());
+    let sealed = SchemeGraph::seal_declared(&raw);
+    assert!(sealed.has_scheme());
 
     let declared =
         parse_type("fn('a) -> i64").unwrap().scope_refs(&crate::expr::ModPath::root());
-    let res = bounds::fits(&env, &frozen, &declared, Level::TOP);
+    let res = bounds::fits(&env, &sealed, &declared, Level::TOP);
     assert!(res.is_err(), "fn('a) -> Array<'a> must not fit fn('a) -> i64");
 
     let mut s = Solving::default();
     let mark = s.mark();
-    s.quantify(&frozen, 0);
-    s.track(&fvars[0]);
-    s.own(&fvars[0]);
+    s.quantify(&sealed, 0);
     let mut copies = AHashMap::default();
     let inst =
-        s.instantiate_into(&frozen, Level::GENERIC.depth() - 1, Level::TOP, &mut copies);
-    s.name_as(&Type::TVar(fvars[0].clone()), &inst);
-    assert!(!frozen.take_row(&inst));
-    s.generalize(&env, &frozen, 0, mark).unwrap();
+        s.instantiate_into(&sealed, Level::GENERIC.depth() - 1, Level::TOP, &mut copies);
+    assert!(!inst.has_scheme());
+    assert!(!sealed.take_row(&inst));
+    s.generalize(&env, &sealed, 0, mark).unwrap();
     s.finish(&env).unwrap();
-    assert!(fvars[0].is_frozen() && !fvars[0].is_bound());
+    assert!(sealed.has_scheme());
 }

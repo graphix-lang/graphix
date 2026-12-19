@@ -3,9 +3,11 @@ use crate::{
     env::Env,
     stack::ensure_sufficient,
     typ::{
-        Bound, Kept, Lazy, NodeKey, NodePairs, RefHist, RefPair, TVar, Type, TypeRef,
+        Bound, Kept, Lazy, NodeKey, NodePairs, RefHist, RefPair, SchemeRef, TVar, Type,
+        TypeRef,
         mismatch::AmbiguousMember,
         node_addr,
+        rigid::QuantVar,
         tvar::{Level, StandingEnds, cell_writes},
     },
 };
@@ -15,7 +17,7 @@ use enumflags2::BitFlags;
 use netidx_value::Typ;
 use poolshark::local::LPooled;
 use smallvec::{SmallVec, smallvec};
-use std::{iter, mem, ops::ControlFlow, slice};
+use std::{borrow::Cow, iter, mem, ops::ControlFlow, slice};
 
 /// diff's walk state: each pair in progress with what it subtracts when
 /// met again inside its own difference (nothing), and the difference of
@@ -1104,8 +1106,8 @@ impl<'a> Identity<'a> {
         backtrack(self, a, b, 0, &mut used)
     }
 
-    fn cells(&mut self, a: &TVar, b: &TVar) -> bool {
-        let (x, y) = (a.cell_addr(), b.cell_addr());
+    fn vars(&mut self, a: IdVar<'_>, b: IdVar<'_>) -> bool {
+        let (x, y) = (a.addr(), b.addr());
         let Some(pairs) = &mut self.pairs else {
             return x == y;
         };
@@ -1115,12 +1117,12 @@ impl<'a> Identity<'a> {
                 if x == y {
                     return true;
                 }
-                if a.name != b.name {
+                if a.name() != b.name() {
                     return false;
                 }
                 if !pairs.contains(&(x, y)) {
                     pairs.push((x, y));
-                    let (ca, cb) = (a.cell_above(), b.cell_above());
+                    let (ca, cb) = (a.above(), b.above());
                     return self.all(&ca, &cb);
                 }
                 true
@@ -1130,7 +1132,7 @@ impl<'a> Identity<'a> {
             | Pairing::Across
             | Pairing::Collapsing(_) => {
                 let across = matches!(self.pairing, Pairing::Across);
-                if !across && a.level().is_generic() != b.level().is_generic() {
+                if !across && a.is_generic() != b.is_generic() {
                     return false;
                 }
                 match pairs.iter().find(|(p, q)| *p == x || *q == y) {
@@ -1138,7 +1140,7 @@ impl<'a> Identity<'a> {
                     None => {
                         if x == y {
                             pairs.push((x, x));
-                            let ca = a.cell_above();
+                            let ca = a.above();
                             if !across {
                                 return self.all(&ca, &ca);
                             }
@@ -1150,17 +1152,14 @@ impl<'a> Identity<'a> {
                             }
                             return true;
                         }
-                        // two live, written, or rigid cells are one only where
-                        // they are; making them one would decide what neither
-                        // has decided
                         if self.in_lower {
                             return false;
                         }
                         if matches!(
                             self.pairing,
                             Pairing::ByPosition | Pairing::Collapsing(_)
-                        ) && (a.level() != Level::Generic
-                            || b.level() != Level::Generic
+                        ) && (!a.is_level_generic()
+                            || !b.is_level_generic()
                             || !self.fn_quants.as_ref().is_some_and(|(q0, q1)| {
                                 q0.contains(&x) && q1.contains(&y)
                             }))
@@ -1170,12 +1169,12 @@ impl<'a> Identity<'a> {
                         pairs.push((x, y));
                         self.renamed = true;
                         self.paired += 1;
-                        let (ca, cb) = (a.cell_above(), b.cell_above());
+                        let (ca, cb) = (a.above(), b.above());
                         if !across {
                             if !self.same_unordered(&ca, &cb) {
                                 return false;
                             }
-                            let (la, lb) = (a.cell_lower(), b.cell_lower());
+                            let (la, lb) = (a.lower(), b.lower());
                             if la.is_empty() && lb.is_empty() {
                                 return true;
                             }
@@ -1295,18 +1294,29 @@ impl<'a> Identity<'a> {
                 (Some(x), Some(y)) => {
                     (self.pairs.is_none() && a.same_cell(b)) || self.same(&x, &y)
                 }
-                (None, None) => self.cells(a, b),
+                (None, None) => self.vars(IdVar::Cell(a), IdVar::Cell(b)),
                 (None, Some(y)) => {
-                    (matches!(y, Type::TVar(_))
+                    (matches!(y, Type::TVar(_) | Type::Scheme(_))
                         || (matches!(y, Type::Ref(_)) && self.expanding.is_some()))
                         && self.same(t0, &y)
                 }
                 (Some(x), None) => {
-                    (matches!(x, Type::TVar(_))
+                    (matches!(x, Type::TVar(_) | Type::Scheme(_))
                         || (matches!(x, Type::Ref(_)) && self.expanding.is_some()))
                         && self.same(&x, t1)
                 }
             },
+            (Type::TVar(a), Type::Scheme(b)) => match a.binding() {
+                Some(x) => self.same(&x, t1),
+                None => self.vars(IdVar::Cell(a), IdVar::Scheme(b)),
+            },
+            (Type::Scheme(a), Type::TVar(b)) => match b.binding() {
+                Some(y) => self.same(t0, &y),
+                None => self.vars(IdVar::Scheme(a), IdVar::Cell(b)),
+            },
+            (Type::Scheme(a), Type::Scheme(b)) => {
+                self.vars(IdVar::Scheme(a), IdVar::Scheme(b))
+            }
             (Type::Settled(s), t) => self.same(&s.typ, t),
             (t, Type::Settled(s)) => self.same(t, &s.typ),
             (Type::TVar(a), t) => match a.binding() {
@@ -1325,6 +1335,9 @@ impl<'a> Identity<'a> {
                         && self.expansions(t0, t1)
                 }
             },
+            (Type::Scheme(_), Type::Ref(_)) | (Type::Ref(_), Type::Scheme(_)) => {
+                self.expanding.is_some() && self.expansions(t0, t1)
+            }
             (Type::Bottom, Type::Bottom)
             | (Type::Any, Type::Any)
             | (Type::Hole, Type::Hole)
@@ -1391,15 +1404,21 @@ impl<'a> Identity<'a> {
                 }
                 let saved_q = self.fn_quants.as_mut().map(|(q0, q1)| {
                     let lens = (q0.len(), q1.len());
-                    f0.each_quantifier(|_, tv| {
-                        if let Some(open) = tv.open_cell() {
-                            q0.push(open.cell_addr());
+                    f0.each_quantifier_var(|_, qv| match qv {
+                        QuantVar::Cell(tv) => {
+                            if let Some(open) = tv.open_cell() {
+                                q0.push(open.cell_addr());
+                            }
                         }
+                        QuantVar::Scheme(sr) => q0.push(sr.slot_addr()),
                     });
-                    f1.each_quantifier(|_, tv| {
-                        if let Some(open) = tv.open_cell() {
-                            q1.push(open.cell_addr());
+                    f1.each_quantifier_var(|_, qv| match qv {
+                        QuantVar::Cell(tv) => {
+                            if let Some(open) = tv.open_cell() {
+                                q1.push(open.cell_addr());
+                            }
                         }
+                        QuantVar::Scheme(sr) => q1.push(sr.slot_addr()),
                     });
                     lens
                 });
@@ -1447,6 +1466,65 @@ impl<'a> Identity<'a> {
                 r
             }
             _ => false,
+        }
+    }
+}
+
+enum IdVar<'a> {
+    Cell(&'a TVar),
+    Scheme(&'a SchemeRef),
+}
+
+enum IdSlice<'a> {
+    Cow(Cow<'a, [Type]>),
+    Small(SmallVec<[Type; 1]>),
+}
+
+impl std::ops::Deref for IdSlice<'_> {
+    type Target = [Type];
+    fn deref(&self) -> &[Type] {
+        match self {
+            Self::Cow(c) => c,
+            Self::Small(s) => s,
+        }
+    }
+}
+
+impl<'a> IdVar<'a> {
+    fn addr(&self) -> usize {
+        match self {
+            Self::Cell(tv) => tv.cell_addr(),
+            Self::Scheme(sr) => sr.slot_addr(),
+        }
+    }
+    fn name(&self) -> &str {
+        match self {
+            Self::Cell(tv) => tv.name.as_str(),
+            Self::Scheme(sr) => sr.name().as_str(),
+        }
+    }
+    fn is_generic(&self) -> bool {
+        match self {
+            Self::Cell(tv) => tv.level().is_generic(),
+            Self::Scheme(_) => true,
+        }
+    }
+    fn is_level_generic(&self) -> bool {
+        match self {
+            Self::Cell(tv) => tv.level() == Level::Generic,
+            Self::Scheme(_) => true,
+        }
+    }
+    fn above(&self) -> IdSlice<'a> {
+        match self {
+            Self::Cell(tv) => IdSlice::Small(tv.cell_above()),
+            Self::Scheme(sr) => IdSlice::Cow(sr.bounds()),
+        }
+    }
+    fn lower(&self) -> IdSlice<'a> {
+        match self {
+            Self::Cell(tv) => IdSlice::Small(tv.cell_lower()),
+            Self::Scheme(sr) => IdSlice::Cow(sr.lower()),
         }
     }
 }
@@ -2279,6 +2357,9 @@ impl Type {
             (Type::Rigid(a), Type::Rigid(b)) if a.same_rigid(b) => {
                 Ok(Type::Primitive(BitFlags::empty()))
             }
+            (Type::Scheme(a), Type::Scheme(b)) if a.same_scheme(b) => {
+                Ok(Type::Primitive(BitFlags::empty()))
+            }
             (Type::Local(a), Type::Local(b)) if a == b => {
                 Ok(Type::Primitive(BitFlags::empty()))
             }
@@ -2286,6 +2367,8 @@ impl Type {
             | (_, Type::Param(_))
             | (Type::Rigid(_), _)
             | (_, Type::Rigid(_))
+            | (Type::Scheme(_), _)
+            | (_, Type::Scheme(_))
             | (Type::Local(_), _)
             | (_, Type::Local(_))
             | (Type::Abstract { .. }, _)

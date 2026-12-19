@@ -249,13 +249,13 @@ fn bind_sig_item(
                 ft.generalize(0)
             }
             let typ = match &typ {
-                Type::Fn(_) => typ.freeze_scheme(),
+                Type::Fn(_) => crate::typ::SchemeGraph::seal_declared(&typ),
                 _ => typ,
             };
             if ctx.env.ide.is_lsp() {
                 typ.record_ide_refs(&ctx.env, &scope.lexical);
             }
-            let poly = matches!(typ, Type::Fn(_)) || {
+            let poly = matches!(typ, Type::Fn(_)) || typ.has_scheme() || {
                 let mut cells: LPooled<AHashMap<usize, TVar>> = LPooled::take();
                 typ.reached_cells(&mut cells);
                 cells.values().any(|tv| !tv.is_bound())
@@ -473,6 +473,7 @@ fn type_addr(t: &Type) -> Option<usize> {
         Type::Abstract { params, .. } => Some(params.as_ptr() as usize),
         Type::TVar(tv) => Some(tv.cell_addr()),
         Type::Rigid(r) => Some(r.slot_addr()),
+        Type::Scheme(sr) => Some(sr.slot_addr()),
         Type::Settled(s) => Some(s.addr()),
         Type::Bottom
         | Type::Any
@@ -1225,6 +1226,40 @@ fn check_interface_names(
                     c.check_bound(view)?;
                 }
             }
+            if t.has_scheme() {
+                let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+                fn check_scheme_bounds(
+                    view: &Env,
+                    t: &Type,
+                    seen: &mut AHashSet<usize>,
+                ) -> Result<()> {
+                    if t.is_tvar_free() {
+                        return Ok(());
+                    }
+                    match t {
+                        Type::Scheme(sr) => {
+                            if seen.insert(sr.slot_addr()) {
+                                for c in sr.bounds().iter() {
+                                    c.check_bound(view)?;
+                                    check_scheme_bounds(view, c, seen)?;
+                                }
+                            }
+                            Ok(())
+                        }
+                        t if type_addr(t).is_some_and(|a| !seen.insert(a)) => Ok(()),
+                        t => {
+                            let mut err = Ok(());
+                            t.for_each_child(&mut |c| {
+                                if err.is_ok() {
+                                    err = check_scheme_bounds(view, c, seen);
+                                }
+                            });
+                            err
+                        }
+                    }
+                }
+                check_scheme_bounds(view, t, &mut seen)?;
+            }
         }
         Ok(())
     })
@@ -1779,6 +1814,10 @@ pub fn check_script_sig(
                 if let Type::Fn(ft) = &declared {
                     ft.generalize(0)
                 }
+                let declared = match &declared {
+                    Type::Fn(_) => crate::typ::SchemeGraph::seal_declared(&declared),
+                    _ => declared,
+                };
                 check_interface_names(&view, scope, si, Some(&declared), None)
                     .map_err(at)?;
                 check_one_meaning(

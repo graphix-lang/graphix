@@ -34,6 +34,7 @@ impl Type {
         match self {
             Type::TVar(tv) => Some(tv.cell_addr()),
             Type::Rigid(r) => Some(r.slot_addr()),
+            Type::Scheme(sr) => Some(sr.slot_addr()),
             Type::Ref(r) => Some(Gc::as_ptr(r).addr()),
             t => node_addr(t),
         }
@@ -113,6 +114,7 @@ impl Type {
                 out.extend([24, h.finish() as usize]);
             }
             Type::Rigid(r) => out.extend([25, r.slot_addr()]),
+            Type::Scheme(sr) => out.extend([28, sr.slot_addr()]),
             Type::Settled(s) => out.extend([27, s.addr()]),
             Type::Local(slot) => out.extend([26, *slot as usize]),
             Type::TVar(tv) => out.extend([5, tv.cell_addr()]),
@@ -401,6 +403,7 @@ pub(crate) fn node_addr(t: &Type) -> Option<usize> {
         | Type::Bottom
         | Type::Param(_)
         | Type::Rigid(_)
+        | Type::Scheme(_)
         | Type::Settled(_)
         | Type::Local(_)
         | Type::TVar(_) => None,
@@ -416,6 +419,7 @@ pub(crate) struct TVarsSeen {
     pub(crate) nodes: LPooled<AHashMap<usize, Type>>,
     pub(super) norm: super::normalize::NormCx,
     pub(crate) scope: Option<LPooled<AHashSet<ArcStr>>>,
+    pub(crate) conjuncts: LPooled<AHashSet<usize>>,
 }
 
 impl TVarsSeen {
@@ -424,15 +428,22 @@ impl TVarsSeen {
             nodes: LPooled::take(),
             norm: super::normalize::NormCx::take(),
             scope: None,
+            conjuncts: LPooled::take(),
         }
     }
 
-    /// Whether the walk passes `tv`'s conjuncts. A signature's walk passes
-    /// those of its own quantifiers alone: a cell declared outside it is
-    /// its declarer's, whose bounds name its declarer's variables, never
-    /// the signature's. A walk no signature encloses passes every cell's.
-    pub(crate) fn passes(&self, tv: &TVar) -> bool {
-        self.scope.as_ref().is_none_or(|own| own.contains(&tv.name))
+    /// Whether the walk passes the conjuncts of a variable named `name` at
+    /// `addr`, visiting each variable's conjuncts at most once per walk. A
+    /// signature's walk passes those of its own quantifiers alone: a variable
+    /// declared outside it is its declarer's, whose bounds name its declarer's
+    /// variables, never the signature's. A walk no signature encloses passes
+    /// every variable's.
+    pub(crate) fn passes(&self, name: &ArcStr) -> bool {
+        self.scope.as_ref().is_none_or(|own| own.contains(name))
+    }
+
+    pub(crate) fn pass_conjunct(&mut self, name: &ArcStr, addr: usize) -> bool {
+        self.passes(name) && self.conjuncts.insert(addr)
     }
 }
 
@@ -614,6 +625,14 @@ fn shape_hash_node(
                 (10u8, r.id()).hash(&mut h);
                 return (h.finish(), true);
             }
+            Type::Scheme(sr) => {
+                if in_fn {
+                    return (0, false);
+                }
+                let mut h = ahash::AHasher::default();
+                (11u8, sr.slot_addr()).hash(&mut h);
+                return (h.finish(), false);
+            }
             t => node_hash(t, in_fn, true, &mut part),
         };
         (h, cell_free)
@@ -687,23 +706,31 @@ pub(crate) enum Copies<'a> {
 
 impl Copies<'_> {
     pub(super) fn get(&self, tv: &TVar) -> Option<Type> {
+        self.get_by(tv.cell_addr(), &tv.name)
+    }
+
+    pub(super) fn get_by(&self, addr: usize, name: &ArcStr) -> Option<Type> {
         match self {
-            Copies::Cells(m, _) => m.get(&tv.cell_addr()).cloned().map(Type::TVar),
-            Copies::Names(m, _) => m.get(&tv.name).cloned().map(Type::TVar),
-            Copies::Scoped(m, _) => m.get(&tv.name).cloned(),
+            Copies::Cells(m, _) => m.get(&addr).cloned().map(Type::TVar),
+            Copies::Names(m, _) => m.get(name).cloned().map(Type::TVar),
+            Copies::Scoped(m, _) => m.get(name).cloned(),
         }
     }
 
     pub(super) fn insert(&mut self, tv: &TVar, copy: TVar) {
+        self.insert_by(tv.cell_addr(), &tv.name, copy)
+    }
+
+    pub(super) fn insert_by(&mut self, addr: usize, name: &ArcStr, copy: TVar) {
         match self {
             Copies::Cells(m, _) => {
-                m.insert(tv.cell_addr(), copy);
+                m.insert(addr, copy);
             }
             Copies::Names(m, _) => {
-                m.insert(tv.name.clone(), copy);
+                m.insert(name.clone(), copy);
             }
             Copies::Scoped(m, _) => {
-                m.insert(tv.name.clone(), Type::TVar(copy));
+                m.insert(name.clone(), Type::TVar(copy));
             }
         }
     }
@@ -862,6 +889,7 @@ impl<H: IsoPoolable> RefHist<H> {
             },
             Type::Settled(s) => return self.ref_id(&s.typ, env),
             Type::Rigid(r) => (d, r.slot_addr(), 0),
+            Type::Scheme(sr) => (d, sr.slot_addr(), 0),
             Type::Primitive(p) => (d, p.bits() as usize, 0),
             Type::Abstract { id, params } => {
                 (d, (**params).as_ptr().addr(), id.0 as usize)

@@ -17,7 +17,7 @@ use graphix_types::{
     env::{Bind, Env},
     expr::ModPath,
     ide::ScopeMapEntry,
-    typ::{FnArgKind, FnType, TVar, Type},
+    typ::{FnArgKind, FnType, Type},
 };
 use lsp_types::{
     CompletionItem, CompletionItemKind, CompletionTextEdit, Documentation,
@@ -73,7 +73,7 @@ struct Completer<'a> {
     scope: ModPath,
     /// The quantifiers the definitions around the cursor hold
     /// ([`held_at`]), which every type shown here holds.
-    held: LPooled<Vec<TVar>>,
+    held: LPooled<Vec<Type>>,
 }
 
 impl<'a> Completer<'a> {

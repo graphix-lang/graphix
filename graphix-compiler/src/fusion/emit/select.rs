@@ -2430,6 +2430,7 @@ fn unique_variant_payloads<'a>(
             | Type::Set(_)
             | Type::Param(_)
             | Type::Rigid(_)
+            | Type::Scheme(_)
             | Type::Settled(_)
             | Type::Local(_)
             | Type::TVar(_)

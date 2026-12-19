@@ -14,7 +14,7 @@ use bytes::{Buf, BufMut};
 use compact_str::{CompactString, format_compact};
 use enumflags2::BitFlags;
 use netidx_core::{
-    pack::{Pack as PackTrait, PackError, encode_varint},
+    pack::{Pack as PackTrait, PackError, decode_varint, encode_varint, varint_len},
     path::Path,
 };
 use netidx_value::Typ;
@@ -72,11 +72,15 @@ mod readoff;
 pub(crate) mod regular;
 pub mod rigid;
 pub use rigid::{
-    RigidBuilt, RigidGroup, RigidGroupId, RigidId, RigidRef, unskolemize_reachable_cells,
-    unskolemize_reachable_cells_memo,
+    RigidBuilt, RigidGroup, RigidGroupId, RigidId, RigidRef, seal_reachable_cells_memo,
+    unskolemize_reachable_cells, unskolemize_reachable_cells_memo,
 };
 pub mod scheme;
-pub use scheme::{Settled, SettledId};
+pub(crate) use scheme::{SchemeBind, SchemeLeft, SchemeUse};
+pub use scheme::{
+    SchemeGraph, SchemeGraphId, SchemeId, SchemeRef, SchemeRemap, SchemeRemapMap,
+    SealedScheme, Settled, SettledId,
+};
 mod setops;
 #[doc(hidden)]
 pub use setops::strictly_identical;
@@ -1105,6 +1109,11 @@ impl TypeRef {
                         return Ok(false);
                     }
                 }
+                Some(ops::OpenVarOwned::Scheme(sr)) => {
+                    if !commit && !sr.conjunct_implies(env, &bound)? {
+                        return Ok(false);
+                    }
+                }
                 None if commit => {
                     for v in bound.open_members(env, arg) {
                         match v {
@@ -1112,6 +1121,7 @@ impl TypeRef {
                                 tv.add_body_bound(env, bound.clone())?
                             }
                             ops::OpenVarOwned::Rigid(r) => check_rigid(&r, &bound)?,
+                            ops::OpenVarOwned::Scheme(_) => (),
                         }
                     }
                     match bound.check_contains(env, arg) {
@@ -1271,17 +1281,33 @@ impl TypeRef {
                 tvar::ShortName(r.name()),
             )
         };
+        let check_scheme = |sr: &SchemeRef, bound: &Type| -> Result<()> {
+            if matches!(bound, Type::Scheme(u) if u.slot_addr() == sr.slot_addr()) {
+                return Ok(());
+            }
+            if sr.conjunct_implies(env, bound)? {
+                return Ok(());
+            }
+            bail!(
+                "the body needs '{} within {bound}, which the signature does not \
+                 declare: add {bound} to the bound of '{}'",
+                tvar::ShortName(sr.name()),
+                tvar::ShortName(sr.name()),
+            )
+        };
         for ((_, bound), arg) in def.params.iter().zip(self.params.iter()) {
             let Some(bound) = bound else { continue };
             let bound = bound.replace_tvars(&known);
             match arg.open_var(env) {
                 Some(ops::OpenVarOwned::Cell(tv)) => add_bound(&tv, &bound)?,
                 Some(ops::OpenVarOwned::Rigid(r)) => check_rigid(&r, &bound)?,
+                Some(ops::OpenVarOwned::Scheme(sr)) => check_scheme(&sr, &bound)?,
                 None => {
                     for v in bound.open_members(env, arg) {
                         match v {
                             ops::OpenVarOwned::Cell(tv) => add_bound(&tv, &bound)?,
                             ops::OpenVarOwned::Rigid(r) => check_rigid(&r, &bound)?,
+                            ops::OpenVarOwned::Scheme(sr) => check_scheme(&sr, &bound)?,
                         }
                     }
                     if !arg.has_unbound() && !bound.has_unbound() {
@@ -1510,10 +1536,12 @@ pub enum Type {
     Param(ArcStr),
     /// Immutable skolem / rigid type variable (never escapes `typecheck0`).
     Rigid(RigidRef),
+    /// Immutable quantified scheme variable inside a sealed `Arc<SchemeGraph>`.
+    Scheme(SchemeRef),
     /// Immutable provenance tombstone for an input-settled `Bottom` or
     /// upper-bound-fixed (`demanded`) cell.
     Settled(Arc<Settled>),
-    /// Private intra-group slot reference inside `RigidGroup` tables.
+    /// Private intra-group slot reference inside `RigidGroup` / `SchemeGraph` tables.
     #[doc(hidden)]
     Local(u32),
     TVar(TVar),
@@ -1560,6 +1588,7 @@ unsafe impl Trace for Type {
             | Type::Bound(_) => true,
             Type::Param(_)
             | Type::Rigid(_)
+            | Type::Scheme(_)
             | Type::Settled(_)
             | Type::Local(_)
             | Type::TVar(_) => false,
@@ -1588,6 +1617,7 @@ unsafe impl Trace for Type {
             | Type::Local(_)
             | Type::Hole
             | Type::Bound(_) => Ok(()),
+            Type::Scheme(sr) => sr.graph.trace_external(visitor),
             Type::Settled(s) => {
                 s.typ.trace(visitor)?;
                 for b in s.above.iter() {
@@ -1675,6 +1705,7 @@ impl Debug for Type {
             Self::Set(ts) => f.debug_tuple("Set").field(ts).finish(),
             Self::Param(name) => f.debug_tuple("Param").field(name).finish(),
             Self::Rigid(r) => f.debug_tuple("Rigid").field(r).finish(),
+            Self::Scheme(sr) => f.debug_tuple("Scheme").field(sr).finish(),
             Self::Settled(s) => f.debug_tuple("Settled").field(s).finish(),
             Self::Local(slot) => f.debug_tuple("Local").field(slot).finish(),
             Self::TVar(tv) => f.debug_tuple("TVar").field(tv).finish(),
@@ -1761,6 +1792,8 @@ mod tag {
     pub const TOML_DATA: u8 = 28;
     pub const PARAM: u8 = 29;
     pub const SETTLED: u8 = 30;
+    pub const SCHEME: u8 = 31;
+    pub const LOCAL: u8 = 32;
 }
 
 pub(super) fn key_text(s: &str, out: &mut Vec<u8>) {
@@ -1856,12 +1889,18 @@ impl Type {
                 out.put_u8(tag::TVAR);
                 out.put_u64_le(r.slot_addr() as u64);
             }
+            Type::Scheme(sr) => {
+                out.put_u8(tag::SCHEME);
+                out.put_u64_le(Arc::as_ptr(&sr.graph) as usize as u64);
+                out.put_u32_le(sr.slot);
+                key_text(&sr.name, out);
+            }
             Type::Settled(s) => {
                 out.put_u8(tag::SETTLED);
                 out.put_u64_le(Arc::as_ptr(s) as usize as u64);
             }
             Type::Local(slot) => {
-                out.put_u8(tag::TVAR);
+                out.put_u8(tag::LOCAL);
                 out.put_u32_le(*slot);
             }
             Type::TVar(tv) => {
@@ -1940,8 +1979,10 @@ impl Type {
             Type::Ref(r) => r.encoded_len(),
             Type::Fn(f) => f.encoded_len(),
             Type::Param(name) => name.encoded_len(),
-            Type::Rigid(_) | Type::Local(_) => 0,
+            Type::Rigid(_) => 0,
+            Type::Scheme(sr) => image::scheme_ref_len(sr),
             Type::Settled(s) => image::settled_len(s),
+            Type::Local(slot) => varint_len(*slot as u64),
             Type::TVar(tv) => tv.encoded_len(),
             Type::Set(ts) | Type::Tuple(ts) => ts.encoded_len(),
             Type::Error(t) | Type::Array(t) | Type::List(t) | Type::ByRef(_, t) => {
@@ -1990,10 +2031,19 @@ impl Type {
                 buf.put_u8(tag::PARAM);
                 name.encode(buf)
             }
-            Type::Rigid(_) | Type::Local(_) => Err(PackError::InvalidFormat),
+            Type::Rigid(_) => Err(PackError::InvalidFormat),
+            Type::Scheme(sr) => {
+                buf.put_u8(tag::SCHEME);
+                image::scheme_ref_encode(sr, buf)
+            }
             Type::Settled(s) => {
                 buf.put_u8(tag::SETTLED);
                 image::settled_encode(s, buf)
+            }
+            Type::Local(slot) => {
+                buf.put_u8(tag::LOCAL);
+                encode_varint(*slot as u64, buf);
+                Ok(())
             }
             Type::TVar(tv) => {
                 buf.put_u8(tag::TVAR);
@@ -2072,7 +2122,12 @@ impl Type {
             tag::REF => Type::Ref(PackTrait::decode(buf)?),
             tag::FN => Type::Fn(PackTrait::decode(buf)?),
             tag::PARAM => Type::Param(PackTrait::decode(buf)?),
+            tag::SCHEME => Type::Scheme(image::scheme_ref_decode(buf)?),
             tag::SETTLED => Type::Settled(image::settled_decode(buf)?),
+            tag::LOCAL => Type::Local(
+                u32::try_from(decode_varint(buf)?)
+                    .map_err(|_| PackError::InvalidFormat)?,
+            ),
             tag::TVAR => Type::TVar(PackTrait::decode(buf)?),
             tag::SET => Type::Set(PackTrait::decode(buf)?),
             tag::TUPLE => Type::Tuple(PackTrait::decode(buf)?),
@@ -2178,6 +2233,7 @@ impl Drop for Type {
             | Type::Primitive(_)
             | Type::Param(_)
             | Type::Rigid(_)
+            | Type::Scheme(_)
             | Type::Local(_)
             | Type::TVar(_) => false,
             Type::Settled(s) => Arc::is_unique(s),
@@ -2209,6 +2265,7 @@ impl Drop for Type {
                 Type::Fn(f) => drop(ptr::read(f)),
                 Type::Param(name) => drop(ptr::read(name)),
                 Type::Rigid(r) => drop(ptr::read(r)),
+                Type::Scheme(sr) => drop(ptr::read(sr)),
                 Type::Settled(s) => drop(ptr::read(s)),
                 Type::TVar(tv) => drop(ptr::read(tv)),
                 Type::Set(ts) | Type::Tuple(ts) => drop(ptr::read(ts)),

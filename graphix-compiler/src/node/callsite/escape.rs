@@ -81,6 +81,24 @@ impl Reach {
                     .chain(r.lower().iter())
                     .any(|t| self.reaches_rigid(t, group_id))
             }
+            Type::Scheme(sr) => {
+                if !self.seen.insert(sr.slot_addr()) {
+                    return false;
+                }
+                sr.bounds()
+                    .iter()
+                    .chain(sr.lower().iter())
+                    .any(|t| self.reaches_rigid(t, group_id))
+                    || (sr.has_external_vars()
+                        && self.seen.insert(triomphe::Arc::as_ptr(sr.graph()) as usize)
+                        && {
+                            let mut found = false;
+                            sr.graph().for_each_external(&mut |ext| {
+                                found = found || self.reaches_rigid(ext, group_id);
+                            });
+                            found
+                        })
+            }
             Type::TVar(tv) => {
                 if !self.seen.insert(tv.cell_addr()) {
                     return false;

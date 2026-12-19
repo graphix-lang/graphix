@@ -83,7 +83,15 @@ pub(super) fn compared_vars(
                         }
                     }
                 }
+                Type::Scheme(sr) if follow_lowers => {
+                    if seen_addrs.insert(sr.slot_addr()) {
+                        for l in sr.lower().iter() {
+                            go(env, l, bound, follow_lowers, out, seen, seen_addrs, keep)
+                        }
+                    }
+                }
                 Type::TVar(_)
+                | Type::Scheme(_)
                 | Type::Param(_)
                 | Type::Local(_)
                 | Type::Fn(_)
@@ -444,7 +452,9 @@ pub(super) fn kinds_apart(env: &Env, a: &Type, b: &Type) -> Result<bool> {
 pub(super) fn one_type(env: &Env, t: &Type) -> Result<bool> {
     Ok(match &stands_for(env, t)? {
         Type::Primitive(p) => p.exactly_one().is_some() || p.is_empty(),
-        Type::Set(_) | Type::TVar(_) | Type::Rigid(_) | Type::Any => false,
+        Type::Set(_) | Type::TVar(_) | Type::Rigid(_) | Type::Scheme(_) | Type::Any => {
+            false
+        }
         _ => true,
     })
 }
@@ -679,7 +689,9 @@ impl Solving {
                 continue;
             }
             let (avs, bvs) = (open_cells(a), open_cells(b));
-            if avs.iter().chain(bvs.iter()).all(|v| self.fixable(&held, v, min))
+            if !a.has_scheme()
+                && !b.has_scheme()
+                && avs.iter().chain(bvs.iter()).all(|v| self.fixable(&held, v, min))
                 && !fed_by(&fed, (Pending::Held, i), &avs)
             {
                 bail!(
@@ -695,6 +707,9 @@ impl Solving {
             )
         };
         for (i, (operand, _, _, _, made)) in self.strips.iter().enumerate() {
+            if operand.has_scheme() {
+                continue;
+            }
             let ins = open_cells(operand);
             if ins.iter().all(|v| self.fixable(&held, v, min))
                 && fed_by(&fed, (Pending::Strip, i), &ins)
@@ -704,6 +719,9 @@ impl Solving {
         }
         for (id, s) in self.selects.iter().enumerate() {
             for t in &s.waiting {
+                if t.has_scheme() {
+                    continue;
+                }
                 let ins = open_cells(t);
                 if ins.iter().all(|v| self.fixable(&held, v, min))
                     && fed_by(&fed, (Pending::Select, id), &ins)
@@ -713,7 +731,7 @@ impl Solving {
             }
         }
         for (i, (a, b, scheme)) in self.held.iter().enumerate() {
-            if *scheme {
+            if *scheme || a.has_scheme() || b.has_scheme() {
                 continue;
             }
             let (avs, bvs) = (open_cells(a), open_cells(b));
@@ -737,7 +755,7 @@ impl Solving {
             let free = |key: (Pending, usize), ins: &[TVar]| !fed_by(&fed, key, ins);
             for i in (0..self.held.len()).rev() {
                 let Some((a, b, scheme)) = self.held.get(i).cloned() else { continue };
-                if scheme {
+                if scheme || a.has_scheme() || b.has_scheme() {
                     continue;
                 }
                 let (avs, bvs) = (open_cells(&a), open_cells(&b));
@@ -749,6 +767,8 @@ impl Solving {
                         let ins = open_cells(aj);
                         let joins = j == i
                             || (!sj
+                                && !aj.has_scheme()
+                                && !bj.has_scheme()
                                 && strictly_identical(bj, &b)
                                 && ins.iter().all(|v| self.fixable(&held, v, min))
                                 && free((Pending::Held, j), &ins));
@@ -785,6 +805,9 @@ impl Solving {
                 }
             }
             let ready = |s: &Self, id: usize, t: &Type| {
+                if t.has_scheme() {
+                    return false;
+                }
                 let ins = open_cells(t);
                 ins.iter().all(|v| s.fixable(&held, v, min))
                     && free((Pending::Select, id), &ins)
@@ -795,6 +818,9 @@ impl Solving {
             progress |= self.select_waiting(env, &ready, &awaited)?;
             for i in (0..self.strips.len()).rev() {
                 let (operand, out, raised, extends, made) = self.strips[i].clone();
+                if operand.has_scheme() {
+                    continue;
+                }
                 let ins = open_cells(&operand);
                 let unfed = free((Pending::Strip, i), &ins);
                 if ins.iter().all(|v| self.fixable(&held, v, min)) && unfed {
@@ -804,7 +830,8 @@ impl Solving {
                     if !strippable(env, &deep(&operand), raises)? {
                         self.fix_in(env, &operand)?;
                         if !strippable(env, &deep(&operand), raises)?
-                            && open_cells(&operand).iter().any(quantified)
+                            && (operand.has_scheme()
+                                || open_cells(&operand).iter().any(quantified))
                         {
                             let unknown = anyhow!(
                                 "the type of the operand of ? or $ is not known here: annotate it"
@@ -881,10 +908,7 @@ impl Solving {
     ) -> Result<bool> {
         let roots = open_cells(t);
         if !roots.iter().any(|v| {
-            !v.is_frozen()
-                && !quantified(v)
-                && !v.level().is_generic()
-                && v.level().depth() <= max_depth
+            !quantified(v) && !v.level().is_generic() && v.level().depth() <= max_depth
         }) {
             return Ok(true);
         }
@@ -898,7 +922,6 @@ impl Solving {
         let mut work: SmallVec<[TVar; 8]> = roots.iter().cloned().collect();
         while let Some(u) = work.pop() {
             if !u.is_open()
-                || u.is_frozen()
                 || quantified(&u)
                 || u.level().is_generic()
                 || !seen.insert(u.cell_addr())
@@ -920,7 +943,6 @@ impl Solving {
         }
         for v in roots {
             if v.is_open()
-                && !v.is_frozen()
                 && !quantified(&v)
                 && !v.level().is_generic()
                 && v.level().depth() <= max_depth
@@ -954,7 +976,8 @@ impl Solving {
         let mut fixed = false;
         if force {
             let mine = |s: &Self, id: usize, t: &Type| {
-                s.looked(env, id, &deep(t)).iter().all(|v| fixes(v, min))
+                !t.has_scheme()
+                    && s.looked(env, id, &deep(t)).iter().all(|v| fixes(v, min))
             };
             fixed |= self.select_waiting(env, &mine, &|_, _| false)?;
         }
@@ -1071,11 +1094,7 @@ impl Solving {
     }
 
     fn fix_cell(&mut self, env: &Env, v: &TVar) -> Result<()> {
-        if v.is_bound()
-            || v.is_frozen()
-            || quantified(v)
-            || !self.fixing.insert(v.cell_addr())
-        {
+        if v.is_bound() || quantified(v) || !self.fixing.insert(v.cell_addr()) {
             return Ok(());
         }
         let mut open_below: SmallVec<[TVar; 2]> = SmallVec::new();
@@ -1225,7 +1244,7 @@ impl Solving {
             || !v
                 .cell_lower()
                 .iter()
-                .any(|l| !matches!(l, Type::TVar(_)) && !l.has_free());
+                .any(|l| !matches!(l, Type::TVar(_) | Type::Scheme(_)) && !l.has_free());
         if self.hold_inner(env, &v.name, &above, &t, check_single_trait).is_err() {
             // a refusal names the type copied out of its cells
             self.hold_inner(env, &v.name, &above, &deep(&t), check_single_trait)?
@@ -1296,7 +1315,7 @@ impl Solving {
     pub(super) fn of_declared(&self, t: &Type) -> bool {
         !self.sealed
             && self.attempts == 0
-            && !matches!(t, Type::TVar(_) | Type::Rigid(_))
+            && !matches!(t, Type::TVar(_) | Type::Rigid(_) | Type::Scheme(_))
             && t.has_rigid()
             && !t.has_free()
             && t.first_rigid(&|v| !v.declared_here()).is_none()
@@ -1429,7 +1448,7 @@ impl Solving {
             }
             return Ok(());
         }
-        if matches!(t, Type::TVar(_)) {
+        if matches!(t, Type::TVar(_) | Type::Scheme(_)) {
             return Ok(());
         }
         let named = |what: &Type| match name.starts_with('_') {
@@ -1590,8 +1609,10 @@ impl Solving {
             [] if !reads_type(v) => Type::Bottom,
             [] => {
                 let says = |env: &Env, u: &Type| {
-                    !matches!(u, Type::TVar(_) | Type::Rigid(_) | Type::Bound(_))
-                        && !u.is_trait_ref(env)
+                    !matches!(
+                        u,
+                        Type::TVar(_) | Type::Rigid(_) | Type::Scheme(_) | Type::Bound(_)
+                    ) && !u.is_trait_ref(env)
                 };
                 let mut demands: SmallVec<[Type; 4]> = SmallVec::new();
                 let mut variables: SmallVec<[Type; 2]> = SmallVec::new();
@@ -1641,6 +1662,14 @@ impl Solving {
                                 variables.push(Type::Rigid(w.clone()));
                             }
                         }
+                        Type::Scheme(w) => {
+                            if !variables
+                                .iter()
+                                .any(|x| matches!(x, Type::Scheme(s) if s.same_scheme(w)))
+                            {
+                                variables.push(Type::Scheme(w.clone()));
+                            }
+                        }
                         Type::TVar(w) if quantified(w) => {
                             if !variables
                                 .iter()
@@ -1675,13 +1704,17 @@ impl Solving {
                 }
                 let q_group = (!q_vars.is_empty()).then(|| {
                     let built = RigidGroup::from_tvars(&q_vars, None, false, 0);
+                    let mut graphs: LPooled<crate::typ::SchemeRemapMap> = LPooled::take();
                     let mut memo: LPooled<AHashMap<usize, Option<Type>>> =
                         LPooled::take();
                     let mut visiting: SmallVec<[usize; 8]> = SmallVec::new();
                     for d in &mut demands {
-                        if let Some(r) =
-                            d.replace_cells_memo(&built.map, &mut memo, &mut visiting)
-                        {
+                        if let Some(r) = d.replace_cells_memo(
+                            &built.map,
+                            &mut graphs,
+                            &mut memo,
+                            &mut visiting,
+                        ) {
                             *d = r;
                         }
                     }
@@ -1714,6 +1747,9 @@ impl Solving {
                         }
                         holds
                     }
+                    [Type::Scheme(w)] if !matches!(t, Type::Bottom) => {
+                        w.conjunct_implies(env, &t)?
+                    }
                     _ => false,
                 };
                 let t = match takes(&t, v) {
@@ -1729,7 +1765,9 @@ impl Solving {
                         if !matches!(t, Type::Bottom) {
                             for w in &variables {
                                 match w {
-                                    Type::Rigid(_) => self.constrain(env, &t, w)?,
+                                    Type::Rigid(_) | Type::Scheme(_) => {
+                                        self.constrain(env, &t, w)?
+                                    }
                                     Type::TVar(q) => {
                                         let m = self.mark();
                                         let mut built = RigidGroup::from_tvars(
@@ -1761,7 +1799,7 @@ impl Solving {
                 }
                 let t = if made_by_type(v)
                     && !matches!(t, Type::Bottom)
-                    && !matches!(&t, Type::Rigid(_))
+                    && !matches!(&t, Type::Rigid(_) | Type::Scheme(_))
                     && !one_type(env, &t)?
                     && self.singleton_above(v)
                 {
@@ -1798,6 +1836,11 @@ impl Solving {
             match &t {
                 Type::Rigid(_) => {
                     self.constrain(env, &t, &Type::Bound(Bound::Singleton))?
+                }
+                Type::Scheme(sr) => {
+                    if !sr.conjunct_implies(env, &Type::Bound(Bound::Singleton))? {
+                        not_one(env, &t)?
+                    }
                 }
                 Type::TVar(r) if quantified(r) => {
                     let mut ok = false;
@@ -1866,7 +1909,7 @@ impl Solving {
                 // decided it since
                 match &u {
                     // each instance gives a definition's variable its type
-                    Type::Rigid(_) => return true,
+                    Type::Rigid(_) | Type::Scheme(_) => return true,
                     Type::TVar(c) if quantified(c) => return true,
                     Type::TVar(c) => {
                         if !seen.contains(&c.cell_addr()) {

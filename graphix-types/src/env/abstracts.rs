@@ -264,15 +264,17 @@ pub(super) fn collect_candidate_abstracts(
                 collect_candidate_abstracts(p, candidates, pinned, seen);
             }
         }
-        Type::TVar(tv) => {
-            if let Some((addr, cons)) = tv.frozen_parts() {
-                if seen.insert(addr) {
-                    for c in cons.iter() {
-                        collect_candidate_abstracts(c, candidates, pinned, seen);
-                    }
+        Type::Scheme(sr) => {
+            if seen.insert(sr.slot_addr()) {
+                for c in sr.bounds().iter() {
+                    collect_candidate_abstracts(c, candidates, pinned, seen);
                 }
-                return;
+                for l in sr.lower().iter() {
+                    collect_candidate_abstracts(l, candidates, pinned, seen);
+                }
             }
+        }
+        Type::TVar(tv) => {
             let parts = tv.peek_if_alive(|addr, c| {
                 seen.insert(addr).then(|| {
                     (

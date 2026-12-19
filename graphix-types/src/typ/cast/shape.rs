@@ -273,6 +273,7 @@ fn member_facts(t: &Type) -> MemberFacts {
         | Type::Ref(_)
         | Type::Param(_)
         | Type::Rigid(_)
+        | Type::Scheme(_)
         | Type::Local(_)
         | Type::TVar(_)
         | Type::App(..)
@@ -531,7 +532,7 @@ pub(super) fn flatten_union_members(
                 Some(t) => go(&t, env, out, seen, unfolded),
                 None => None,
             },
-            Type::Any | Type::Hole | Type::Rigid(_) => None,
+            Type::Any | Type::Hole | Type::Rigid(_) | Type::Scheme(_) => None,
             t => {
                 out.push(t.clone());
                 Some(())
@@ -554,7 +555,7 @@ pub(super) fn resolved_head<'a>(env: &Env, t: &'a Type) -> Option<Cow<'a, Type>>
         Type::TVar(_) => t.deref_cloned().and_then(owned),
         Type::App(c, a) => Type::app_filled(c, a).and_then(owned),
         Type::Ref(_) => t.lookup_ref(env).ok().and_then(owned),
-        Type::Rigid(_) | Type::Hole | Type::Bound(_) => None,
+        Type::Rigid(_) | Type::Scheme(_) | Type::Hole | Type::Bound(_) => None,
         t => Some(Cow::Borrowed(t)),
     })
 }
@@ -612,6 +613,35 @@ pub(super) fn uncastable_source(
                 return None;
             }
             let lowers = r.lower();
+            let mut first = None;
+            let mut any_non_bottom = false;
+            beneath.push(addr);
+            for l in lowers.iter() {
+                if matches!(rep_head(env, l).as_deref(), Some(Type::Bottom)) {
+                    continue;
+                }
+                any_non_bottom = true;
+                match uncastable_source(env, seen, beneath, target, l) {
+                    Some(bad) => {
+                        if first.is_none() {
+                            first = Some(bad);
+                        }
+                    }
+                    None => {
+                        beneath.pop();
+                        return None;
+                    }
+                }
+            }
+            beneath.pop();
+            return any_non_bottom.then_some(first).flatten();
+        }
+        if let Type::Scheme(sr) = src {
+            let addr = sr.slot_addr();
+            if beneath.contains(&addr) {
+                return None;
+            }
+            let lowers = sr.lower();
             let mut first = None;
             let mut any_non_bottom = false;
             beneath.push(addr);
@@ -848,24 +878,28 @@ fn open_collision(
     enum OpenVar<'a> {
         Cell(crate::typ::TVar),
         Rigid(&'a crate::typ::RigidRef),
+        Scheme(&'a crate::typ::SchemeRef),
     }
     impl OpenVar<'_> {
         fn addr(&self) -> usize {
             match self {
                 Self::Cell(c) => c.cell_addr(),
                 Self::Rigid(r) => r.slot_addr(),
+                Self::Scheme(sr) => sr.slot_addr(),
             }
         }
         fn has_no_error(&self) -> bool {
             match self {
                 Self::Cell(c) => c.cell_above().contains(&Type::Bound(Bound::NoError)),
                 Self::Rigid(r) => r.bounds().contains(&Type::Bound(Bound::NoError)),
+                Self::Scheme(sr) => sr.bounds().contains(&Type::Bound(Bound::NoError)),
             }
         }
         fn typed_bounds(&self, env: &Env) -> SmallVec<[Type; 1]> {
             match self {
                 Self::Cell(c) => c.typed_bounds(env),
                 Self::Rigid(r) => r.typed_bounds(env),
+                Self::Scheme(sr) => sr.typed_bounds(env),
             }
         }
     }
@@ -873,6 +907,7 @@ fn open_collision(
         match t {
             Type::TVar(tv) => tv.open_cell().map(OpenVar::Cell),
             Type::Rigid(r) => Some(OpenVar::Rigid(r)),
+            Type::Scheme(sr) => Some(OpenVar::Scheme(sr)),
             _ => None,
         }
     }
@@ -915,6 +950,16 @@ impl TVar {
 
 impl crate::typ::RigidRef {
     /// The bounds of this rigid variable that are types, each holding every
+    /// value of it: its bounds less marker bounds (`Concrete`, a trait).
+    pub fn typed_bounds(&self, env: &Env) -> SmallVec<[Type; 1]> {
+        let mut bounds: SmallVec<[Type; 1]> = self.bounds().iter().cloned().collect();
+        bounds.retain(|b| rep_head(env, b).is_some());
+        bounds
+    }
+}
+
+impl crate::typ::SchemeRef {
+    /// The bounds of this scheme variable that are types, each holding every
     /// value of it: its bounds less marker bounds (`Concrete`, a trait).
     pub fn typed_bounds(&self, env: &Env) -> SmallVec<[Type; 1]> {
         let mut bounds: SmallVec<[Type; 1]> = self.bounds().iter().cloned().collect();
@@ -1150,7 +1195,7 @@ struct Passes {
 /// map passes the test for any, and a reference or function the test for
 /// any other.
 fn may_pass(env: &Env, seen: &mut Passes, binds: bool, a: &Type, b: &Type) -> bool {
-    if binds && matches!(a, Type::TVar(_) | Type::Rigid(_)) {
+    if binds && matches!(a, Type::TVar(_) | Type::Rigid(_) | Type::Scheme(_)) {
         return true;
     }
     seen.pairs += 1;
@@ -1339,6 +1384,9 @@ fn strictly_identical_in(env: &Env, a: &Type, b: &Type) -> bool {
             if let (Type::Rigid(x), Type::Rigid(y)) = (a, b) {
                 return x.same_rigid(y);
             }
+            if let (Type::Scheme(x), Type::Scheme(y)) = (a, b) {
+                return x.same_scheme(y);
+            }
             if let (Type::Ref(r0), Type::Ref(r1)) = (a, b)
                 && r0.same_definition(r1, env)
                 && r0.params.len() == r1.params.len()
@@ -1380,6 +1428,7 @@ fn strictly_identical_in(env: &Env, a: &Type, b: &Type) -> bool {
                 let ok = match (a, b) {
                     (Type::TVar(x), Type::TVar(y)) => x.same_cell(y),
                     (Type::Rigid(x), Type::Rigid(y)) => x.same_rigid(y),
+                    (Type::Scheme(x), Type::Scheme(y)) => x.same_scheme(y),
                     (Type::Bottom, Type::Bottom)
                     | (Type::Any, Type::Any)
                     | (Type::Hole, Type::Hole) => true,
@@ -1490,7 +1539,9 @@ fn rep_collision(
     a: &Type,
     b: &Type,
 ) -> Option<Indiscernible> {
-    if subject == Subject::Binds && matches!(a, Type::TVar(_) | Type::Rigid(_)) {
+    if subject == Subject::Binds
+        && matches!(a, Type::TVar(_) | Type::Rigid(_) | Type::Scheme(_))
+    {
         return None;
     }
     ensure_sufficient(|| {
@@ -1844,7 +1895,7 @@ fn rep_ambiguity(
                         seen.keep(Some(Cow::Owned(rep)));
                         let inside = inside?;
                         let open = |t: &Type| {
-                            matches!(t, Type::Rigid(_))
+                            matches!(t, Type::Rigid(_) | Type::Scheme(_))
                                 || matches!(t, Type::TVar(tv) if tv.open_cell().is_some())
                         };
                         // an unknown part is judged as it would be outside

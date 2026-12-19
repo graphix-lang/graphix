@@ -3,7 +3,7 @@ use crate::{
     expr::WrittenAt,
     stack::ensure_sufficient,
     typ::{
-        AbstractId, Mutability, NodeKey, TVar, Type,
+        AbstractId, Mutability, NodeKey, SchemeGraph, SchemeRemapMap, TVar, Type,
         setops::{
             Alternatives, Collapsing, strictly_identical, union_collapses,
             written_identical,
@@ -154,6 +154,8 @@ pub(super) struct ResolveTvarsCx {
     pub(super) quantifiers: LPooled<AddrSet>,
     /// How many copies of open cells the walk has made or met.
     opened: usize,
+    /// Remapped nested `SchemeGraph`s whose external cells were resolved.
+    schemes: LPooled<SchemeRemapMap>,
 }
 
 impl ResolveTvarsCx {
@@ -168,6 +170,7 @@ impl ResolveTvarsCx {
             demanded_bottom: false,
             quantifiers: LPooled::take(),
             opened: 0,
+            schemes: LPooled::take(),
         }
     }
 }
@@ -221,6 +224,7 @@ pub fn norm_key(t: &Type) -> Option<NormKey> {
         | Type::Ref(_)
         | Type::Param(_)
         | Type::Rigid(_)
+        | Type::Scheme(_)
         | Type::Settled(_)
         | Type::Local(_)
         | Type::TVar(_) => None,
@@ -262,6 +266,7 @@ impl CellSig {
                         *slot = c.cell_addr()
                     }
                     Type::Rigid(r) => *slot = r.slot_addr(),
+                    Type::Scheme(sr) => *slot = sr.slot_addr(),
                     _ => (),
                 }
             }
@@ -287,6 +292,9 @@ impl MergeKey {
             }
             Type::Rigid(r) if !matches!(members, Members::Written) => {
                 Some(Self::Cell(r.slot_addr()))
+            }
+            Type::Scheme(sr) if !matches!(members, Members::Written) => {
+                Some(Self::Cell(sr.slot_addr()))
             }
             Type::Variant(tag, args, _) => Some(Self::Variant(tag.clone(), args.len())),
             Type::Struct(fields) => {
@@ -583,6 +591,32 @@ impl Type {
             } else {
                 s.typ.resolve_tvars_seen_int(cx).unwrap_or_else(|| s.typ.clone())
             }),
+            Type::Scheme(sr) => {
+                if !sr.has_external_vars() {
+                    None
+                } else {
+                    cx.opened += 1;
+                    let mut schemes = mem::take(&mut cx.schemes);
+                    let ng = SchemeGraph::map_types(
+                        sr.graph(),
+                        &mut |ext, s| {
+                            mem::swap(&mut *cx.schemes, s);
+                            let out = ext.resolve_tvars_seen_int(cx);
+                            mem::swap(&mut *cx.schemes, s);
+                            out
+                        },
+                        &mut schemes,
+                    );
+                    cx.schemes = schemes;
+                    ng.map(|graph| {
+                        Type::Scheme(super::SchemeRef {
+                            graph,
+                            slot: sr.slot(),
+                            name: sr.name().clone(),
+                        })
+                    })
+                }
+            }
             Type::TVar(tv) => Some({
                 let addr = tv.cell_addr();
                 if let Some(t) = cx.done.get(&addr) {
@@ -793,6 +827,9 @@ impl Type {
             // Strict tvar/rigid identity: two distinct unbound cells or rigids never merge.
             (Type::Param(a), Type::Param(b)) if a == b => Some(self.clone()),
             (Type::Rigid(a), Type::Rigid(b)) if a.same_rigid(b) => Some(self.clone()),
+            (Type::Scheme(_), Type::Scheme(_)) if cx.collapses(self, t, collapsing) => {
+                Some(self.clone())
+            }
             (Type::Local(a), Type::Local(b)) if a == b => Some(self.clone()),
             (t0v @ Type::TVar(_), t1v @ Type::TVar(_))
                 if cx.collapses(t0v, t1v, collapsing) =>
@@ -968,6 +1005,7 @@ impl Type {
             }
             (Type::Param(_), _) | (_, Type::Param(_)) => None,
             (Type::Rigid(_), _) | (_, Type::Rigid(_)) => None,
+            (Type::Scheme(_), _) | (_, Type::Scheme(_)) => None,
             (Type::Local(_), _) | (_, Type::Local(_)) => None,
             (Type::TVar(_), _) | (_, Type::TVar(_)) => None,
             (Type::ByRef(..), _)
