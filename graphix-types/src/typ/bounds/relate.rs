@@ -902,13 +902,10 @@ impl Solving {
         let r = ensure_sufficient(|| sub::step(self, env, a, b));
         match r {
             Ok(()) => Ok(()),
-            Err(e) if self.attempts == 0 => match b {
-                Type::TVar(tv) if tv.settled_bottom() => {
-                    let ae = self.into_error(env, a, b, e);
-                    Err(SubErr::Error(settled_told(env, b, ae)))
-                }
-                _ => Err(e),
-            },
+            Err(e) if self.attempts == 0 && b.is_settled_bottom() => {
+                let ae = self.into_error(env, a, b, e);
+                Err(SubErr::Error(settled_told(env, b, ae)))
+            }
             Err(e) => Err(e),
         }
     }
@@ -1508,8 +1505,17 @@ impl SubMode for Solving {
             };
         }
         if open(a).is_some() || open(b).is_some() {
-            let b = match (b, given) {
-                (Type::Bottom, Type::TVar(tv)) if tv.settled_bottom() => given,
+            let settled_b;
+            let b = match b {
+                Type::Bottom => {
+                    match given.settled_ref().filter(|s| s.is_settled_bottom()) {
+                        Some(s) => {
+                            settled_b = Type::Settled(s);
+                            &settled_b
+                        }
+                        None => b,
+                    }
+                }
                 _ => b,
             };
             self.cells(env, a, b)?;
@@ -2038,7 +2044,7 @@ impl SubMode for Solving {
     fn enrich_param_err(&self, env: &Env, fa: &Type, ga: &Type, e: SubErr) -> SubErr {
         if self.attempts > 0
             || !matches!(shallow(fa), Type::Bottom)
-            || matches!(fa, Type::TVar(tv) if tv.settled_bottom())
+            || fa.is_settled_bottom()
         {
             return e;
         }

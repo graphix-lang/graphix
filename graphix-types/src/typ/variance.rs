@@ -201,6 +201,7 @@ impl<'a> Scan<'a> {
             | Type::Rigid(_)
             | Type::Local(_) => (),
             Type::Param(name) => self.record(d, name, at),
+            Type::Settled(s) => self.walk(d, &s.typ, at),
             Type::TVar(tv) => match tv.binding() {
                 Some(b) => self.walk(d, &b, at),
                 None => self.record(d, &tv.name, at),
@@ -462,6 +463,7 @@ pub(crate) fn covariant_in(env: &Env, t: &Type, formals: &[ArcStr]) -> bool {
                 Type::Param(name) => {
                     !self.formals.contains(name) || at.0 & !Meets::HOLDS == 0
                 }
+                Type::Settled(s) => self.walk(&s.typ, at),
                 Type::TVar(tv) => match tv.binding() {
                     Some(b) => self.walk(&b, at),
                     None => !self.formals.contains(&tv.name) || at.0 & !Meets::HOLDS == 0,

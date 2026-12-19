@@ -1307,6 +1307,8 @@ impl<'a> Identity<'a> {
                         && self.same(&x, t1)
                 }
             },
+            (Type::Settled(s), t) => self.same(&s.typ, t),
+            (t, Type::Settled(s)) => self.same(t, &s.typ),
             (Type::TVar(a), t) => match a.binding() {
                 Some(x) => self.same(&x, t),
                 None => {
@@ -2004,6 +2006,8 @@ impl Type {
             return self.diff_int(env, hist, &filled);
         }
         match (self, t) {
+            (Type::Settled(s), t) => s.typ.diff_int(env, hist, t),
+            (t, Type::Settled(s)) => t.diff_int(env, hist, &s.typ),
             (Type::Ref(tr0), Type::Ref(tr1)) if same_ref(env, tr0, tr1) => {
                 tr0.hold_bounds_with(tr1, env, true)?;
                 Ok(Type::Primitive(BitFlags::empty()))

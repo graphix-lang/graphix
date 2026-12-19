@@ -59,6 +59,7 @@ impl Type {
                     true => r.conjunct_implies(env, &Type::Bound(Bound::Function)),
                     false => Ok(true),
                 },
+                Type::Settled(s) => go(&s.typ, env, commit, rigid, seen),
                 Type::TVar(tv) => match tv.binding() {
                     None => Ok(true),
                     Some(b) => go(&b, env, commit, rigid, seen),
@@ -183,6 +184,7 @@ impl Type {
                 true => Ok(!r.conjunct_implies(env, &Type::Bound(Bound::NoError))?),
                 false => Ok(false),
             },
+            Type::Settled(s) => s.typ.may_be_error_past(env, (commit, rigid), named),
             Type::TVar(tv) => match tv.binding() {
                 Some(b) => b.may_be_error_past(env, (commit, rigid), named),
                 None => Ok(false),
@@ -219,6 +221,7 @@ impl Type {
     ) -> Result<()> {
         ensure_sufficient(|| match self {
             Type::Bottom => Ok(()),
+            Type::Settled(s) => s.typ.union_parts(env, parts),
             Type::Set(ts) => ts.iter().try_for_each(|t| t.union_parts(env, parts)),
             Type::Rigid(r) => Ok(parts.rigid.push(r.clone())),
             Type::TVar(tv) => match tv.binding() {
@@ -313,6 +316,8 @@ impl Type {
                     }
                 },
             },
+            (Type::Settled(s), row) => s.typ.take_row_at(row, lenient, seen),
+            (t, Type::Settled(s)) => t.take_row_at(&s.typ, lenient, seen),
             (t, Type::TVar(r)) => match r.binding() {
                 Some(b) => t.take_row_at(&b, lenient, seen),
                 None if lenient => match &r.cell_lower()[..] {
@@ -1171,7 +1176,6 @@ impl Type {
         }
         ensure_sufficient(|| match self {
             Type::TVar(tv) => match tv.binding() {
-                Some(_) if tv.settled_bottom() => None,
                 Some(t) => Some(tv.forwarded_as(match memo.built.get(&tv.cell_addr()) {
                     Some(r) => r.clone().unwrap_or(t),
                     None => {
@@ -1268,6 +1272,9 @@ impl Type {
                 return r.clone();
             }
             let r = ensure_sufficient(|| match t {
+                Type::Settled(s) => {
+                    Some(go(&s.typ, name, rigid_name, w).unwrap_or_else(|| s.typ.clone()))
+                }
                 Type::Rigid(r) => Some(match rigid_name(r) {
                     Some(t) => t,
                     None if !r.generated() && !crate::is_lowered(r.name()) => {
@@ -1421,7 +1428,8 @@ impl Type {
             return;
         }
         ensure_sufficient(|| match self {
-            Type::TVar(tv) if tv.peek(|c| c.facts.contains(CellFact::Settled)) => (),
+            Type::Settled(_) => (),
+            Type::TVar(tv) if tv.is_closed() => (),
             Type::TVar(tv) => tv.unbind(),
             // Sig-level Ref params are concrete or rigid: nothing to unbind.
             Type::Ref(_) => (),
@@ -1429,7 +1437,7 @@ impl Type {
         })
     }
 
-    /// This type with each ⊥ its input's end settled ([`CellFact::Settled`])
+    /// This type with each ⊥ its input's end settled (`Type::Settled`)
     /// replaced by the part of `written` at its place, children paired in
     /// order; `None` where it holds no such ⊥ or the two differ in arity on
     /// the way to one.
@@ -1439,14 +1447,14 @@ impl Type {
             return None;
         }
         ensure_sufficient(|| match self {
-            Type::TVar(tv) => {
-                let (binding, settled) =
-                    tv.peek(|c| (c.binding.clone(), c.facts.contains(CellFact::Settled)));
-                match binding? {
-                    Type::Bottom if settled => Some(written.clone()),
-                    b => b.fill_settled(written),
+            Type::Settled(s) => {
+                if s.is_settled_bottom() {
+                    Some(written.clone())
+                } else {
+                    s.typ.fill_settled(written)
                 }
             }
+            Type::TVar(tv) => tv.binding()?.fill_settled(written),
             held => {
                 let written = written.deref_cloned()?;
                 let mut parts: SmallVec<[Type; 4]> = SmallVec::new();

@@ -288,6 +288,7 @@ impl Type {
             (Type::Primitive(a), _) => matches!(other, Type::Primitive(b) if a == b),
             (Type::Param(a), _) => matches!(other, Type::Param(b) if a == b),
             (Type::Rigid(a), _) => matches!(other, Type::Rigid(b) if a == b),
+            (Type::Settled(a), _) => matches!(other, Type::Settled(b) if a.id == b.id),
             (Type::Local(a), _) => matches!(other, Type::Local(b) if a == b),
             _ => ensure_sufficient(|| self.eq_composite_with(other, rc, memo)),
         }
@@ -418,6 +419,7 @@ impl Type {
             Type::Primitive(a) => matches!(other, Type::Primitive(b) if a == b),
             Type::Param(a) => matches!(other, Type::Param(b) if a == b),
             Type::Rigid(a) => matches!(other, Type::Rigid(b) if a == b),
+            Type::Settled(a) => matches!(other, Type::Settled(b) if a.id == b.id),
             Type::Local(a) => matches!(other, Type::Local(b) if a == b),
             Type::Ref(a) => match other {
                 Type::Ref(b) => {
@@ -577,30 +579,31 @@ impl Type {
             Type::Set(_) => 5,
             Type::Param(_) => 6,
             Type::Rigid(_) => 7,
-            Type::Local(_) => 8,
-            Type::TVar(_) => 9,
-            Type::Error(_) => 10,
-            Type::Array(_) => 11,
-            Type::List(_) => 12,
-            Type::ByRef(Mutability::Shared, _) => 13,
-            Type::ByRef(Mutability::Mut, _) => 14,
-            Type::Tuple(_) => 15,
-            Type::Struct(_) => 16,
-            Type::Variant(..) => 17,
-            Type::Map { .. } => 18,
-            Type::Abstract { .. } => 19,
-            Type::App(..) => 20,
-            Type::Hole => 21,
-            Type::Bound(Bound::Concrete) => 22,
-            Type::Bound(Bound::Data) => 23,
-            Type::Bound(Bound::Function) => 24,
-            Type::Bound(Bound::Singleton) => 25,
-            Type::Bound(Bound::OneNumber) => 26,
-            Type::Bound(Bound::NoError) => 27,
-            Type::Bound(Bound::Discernible) => 28,
-            Type::Bound(Bound::Ordered) => 29,
-            Type::Bound(Bound::JsonData) => 30,
-            Type::Bound(Bound::TomlData) => 31,
+            Type::Settled(_) => 8,
+            Type::Local(_) => 9,
+            Type::TVar(_) => 10,
+            Type::Error(_) => 11,
+            Type::Array(_) => 12,
+            Type::List(_) => 13,
+            Type::ByRef(Mutability::Shared, _) => 14,
+            Type::ByRef(Mutability::Mut, _) => 15,
+            Type::Tuple(_) => 16,
+            Type::Struct(_) => 17,
+            Type::Variant(..) => 18,
+            Type::Map { .. } => 19,
+            Type::Abstract { .. } => 20,
+            Type::App(..) => 21,
+            Type::Hole => 22,
+            Type::Bound(Bound::Concrete) => 23,
+            Type::Bound(Bound::Data) => 24,
+            Type::Bound(Bound::Function) => 25,
+            Type::Bound(Bound::Singleton) => 26,
+            Type::Bound(Bound::OneNumber) => 27,
+            Type::Bound(Bound::NoError) => 28,
+            Type::Bound(Bound::Discernible) => 29,
+            Type::Bound(Bound::Ordered) => 30,
+            Type::Bound(Bound::JsonData) => 31,
+            Type::Bound(Bound::TomlData) => 32,
         }
     }
 
@@ -657,6 +660,7 @@ impl Type {
             }
             (Type::Param(a), Type::Param(b)) => a.cmp(b),
             (Type::Rigid(a), Type::Rigid(b)) => a.cmp(b),
+            (Type::Settled(a), Type::Settled(b)) => a.id.cmp(&b.id),
             (Type::Local(a), Type::Local(b)) => a.cmp(b),
             (Type::TVar(a), Type::TVar(b)) => a.cmp_with_memo(b, rc, memo),
             (Type::Set(a), Type::Set(b)) | (Type::Tuple(a), Type::Tuple(b)) => {
@@ -742,6 +746,7 @@ impl Type {
             | Type::Primitive(_)
             | Type::Param(_)
             | Type::Rigid(_)
+            | Type::Settled(_)
             | Type::Local(_) => self.cmp_fields_with(other, rc, memo),
             _ => ensure_sufficient(|| self.cmp_fields_with(other, rc, memo)),
         })
@@ -762,6 +767,10 @@ impl Type {
             }
             Type::Rigid(r) => {
                 r.hash(&mut h);
+                return h.finish();
+            }
+            Type::Settled(s) => {
+                s.id.hash(&mut h);
                 return h.finish();
             }
             Type::Local(s) => {
@@ -853,6 +862,7 @@ impl Type {
             | Type::Primitive(_)
             | Type::Param(_)
             | Type::Rigid(_)
+            | Type::Settled(_)
             | Type::Local(_) => (),
         });
         h.finish()
@@ -874,6 +884,10 @@ impl Type {
             Type::Rigid(r) => {
                 self.rank().hash(state);
                 r.hash(state);
+            }
+            Type::Settled(s) => {
+                self.rank().hash(state);
+                s.id.hash(state);
             }
             Type::Local(s) => {
                 self.rank().hash(state);
@@ -908,6 +922,16 @@ impl Type {
             | Type::Local(_)
             | Type::Hole
             | Type::Bound(_) => None,
+            Type::Settled(s) => s.typ.detach_open_refs_memo(env, memo).map(|nt| {
+                Type::Settled(Arc::new(super::Settled {
+                    id: s.id,
+                    name: s.name.clone(),
+                    typ: nt,
+                    above: s.above.clone(),
+                    demanded: s.demanded,
+                    at_input_end: s.at_input_end,
+                }))
+            }),
             Type::TVar(tv) => {
                 let Some(b) = tv.binding() else { return None };
                 let addr = tv.cell_addr();

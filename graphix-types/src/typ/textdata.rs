@@ -251,6 +251,7 @@ impl<'a> Walk<'a> {
             return Ok(());
         }
         crate::stack::ensure_sufficient(|| match t {
+            Type::Settled(s) => self.walk(&s.typ),
             Type::TVar(tv) => match tv.binding() {
                 Some(b) => self.walk(&b),
                 None => Ok(()),
@@ -334,6 +335,7 @@ impl<'a> Walk<'a> {
         seen: &mut Vec<Type>,
     ) {
         crate::stack::ensure_sufficient(|| match t {
+            Type::Settled(s) => self.members(&s.typ, out, seen),
             Type::TVar(tv) => match tv.binding() {
                 Some(b) => self.members(&b, out, seen),
                 None => out.push((t.clone(), t.clone())),
@@ -506,6 +508,7 @@ impl<'a> Walk<'a> {
             return None;
         }
         crate::stack::ensure_sufficient(|| match t {
+            Type::Settled(s) => self.unsupported_toml_leaf(&s.typ),
             Type::TVar(tv) => tv.binding().and_then(|b| self.unsupported_toml_leaf(&b)),
             Type::App(c, a) => {
                 Type::app_filled(c, a).and_then(|b| self.unsupported_toml_leaf(&b))

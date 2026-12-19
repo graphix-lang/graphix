@@ -573,6 +573,7 @@ impl Type {
                 cx.hist.remove(&key);
                 return r;
             }
+            Type::Settled(s) => return s.typ.cast_int(env, cx, src, v),
             Type::Param(_) | Type::Rigid(_) | Type::Local(_) => {
                 cx.transparent = false;
                 return Err(self.cast_fail("a type parameter", v));
@@ -627,6 +628,7 @@ impl Type {
             Type::App(..)
             | Type::Param(_)
             | Type::Rigid(_)
+            | Type::Settled(_)
             | Type::Local(_)
             | Type::TVar(_)
             | Type::Ref(_)
@@ -1554,6 +1556,7 @@ impl Type {
                 Some(t) => t.is_a_int(env, hist, flags, v),
                 None => !flags.contains(IsAFlags::Strict),
             },
+            Type::Settled(s) => s.typ.is_a_int(env, hist, flags, v),
             Type::Hole | Type::Bound(_) => false,
             // `hist` is the current path, not a visited set: a repeat
             // on the path is a name expanding without consuming value

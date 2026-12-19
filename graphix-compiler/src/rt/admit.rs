@@ -72,6 +72,7 @@ fn has_open_in_data(t: &Type) -> bool {
                     None => true,
                 }
             }
+            Type::Settled(s) => go(&s.typ, seen),
             Type::Rigid(_) => true,
             Type::Fn(_)
             | Type::Any
@@ -374,6 +375,7 @@ fn admits_inner(
         | Type::Local(_)
         | Type::Hole
         | Type::Bound(_) => false,
+        Type::Settled(s) => admits_int(env, hist, &s.typ, v, src, src_id),
         Type::TVar(tv) => {
             tv.binding().is_some_and(|t| admits_int(env, hist, &t, v, src, src_id))
         }

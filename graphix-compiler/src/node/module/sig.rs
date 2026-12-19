@@ -473,6 +473,7 @@ fn type_addr(t: &Type) -> Option<usize> {
         Type::Abstract { params, .. } => Some(params.as_ptr() as usize),
         Type::TVar(tv) => Some(tv.cell_addr()),
         Type::Rigid(r) => Some(r.slot_addr()),
+        Type::Settled(s) => Some(s.addr()),
         Type::Bottom
         | Type::Any
         | Type::Primitive(_)

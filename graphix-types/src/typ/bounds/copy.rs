@@ -745,7 +745,6 @@ impl Solving {
                 Some(Type::TVar(n))
             },
             mapped,
-            true,
         );
         self.copied_parts = parts;
         // the copy is bounded and fed as the original is
@@ -770,16 +769,10 @@ impl Solving {
             let all = |s: &mut Self, ts: &[Type], copies: &mut AHashMap<usize, TVar>| {
                 ts.iter().map(|t| s.copy(t, above, at, copies)).collect()
             };
-            // a bound that is a cell an input's end settled stays that
-            // cell, which a refusal that meets it names the binding of
-            let settled = |t: &Type| matches!(t, Type::TVar(u) if u.settled_bottom());
-            let (told, upper): (SmallVec<[Type; 1]>, SmallVec<[Type; 1]>) =
-                upper.into_iter().partition(settled);
             let orig_lower = lower;
             let mut lower: SmallVec<[Type; 1]> = all(self, &orig_lower, copies);
             let declared: SmallVec<[Type; 1]> = all(self, &declared, copies);
-            let mut upper: SmallVec<[Type; 1]> = all(self, &upper, copies);
-            upper.extend(told);
+            let upper: SmallVec<[Type; 1]> = all(self, &upper, copies);
             let mut feeds: SmallVec<[TVar; 1]> = SmallVec::new();
             for u in fed.iter() {
                 let copied = self.copy(&Type::TVar(u.clone()), above, at, copies);

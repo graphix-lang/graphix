@@ -21,7 +21,7 @@ use crate::{
     expr::{Expr, ExprId, ModPath, Origin, Source, WrittenAt},
     ids::{IdRelocation, IdSpan, IdSpans},
     typ::{
-        FnType, MapType, ResolvedRef, TVar, Type,
+        FnType, MapType, ResolvedRef, Settled, SettledId, TVar, Type,
         fntyp::LambdaIds,
         tvar::{
             CellLock, CellRef, TCell, TVarId, TVarImage, current_task, fresh_cell_id,
@@ -223,6 +223,7 @@ pub struct ImageEncoder {
     tvars: Table<usize, TVar>,
     cells: Table<usize, CellRef>,
     frozen_cells: Table<usize, GcSlice<Type>>,
+    settled: Table<usize, Arc<Settled>>,
     /// Expressions by the address of the session's clone
     /// ([`expr_key`]).
     pub(crate) exprs: Table<usize>,
@@ -309,6 +310,7 @@ pub enum Obj {
     TVar(TVar),
     Cell(CellRef),
     FrozenCell(FrozenCell),
+    Settled(Arc<Settled>),
     Expr(Box<Expr>),
     Type(Type),
     FnType(Box<FnType>),
@@ -360,6 +362,7 @@ object!(Arc<Origin>, Origin);
 object!(TVar, TVar);
 object!(CellRef, Cell);
 object!(FrozenCell, FrozenCell);
+object!(Arc<Settled>, Settled);
 object!(box Expr, Expr);
 object!(Type, Type);
 object!(box FnType, FnType);
@@ -1705,6 +1708,60 @@ fn frozen_cell_encode(
         |e| &mut e.frozen_cells,
         buf,
         |buf| slice_encode(constraints, buf),
+    )
+}
+
+pub(crate) fn settled_len(s: &Arc<Settled>) -> usize {
+    if is_encoding() {
+        object_len(&(Arc::as_ptr(s) as usize), |k| (*k, s.clone()), |e| &mut e.settled)
+    } else {
+        s.name.encoded_len()
+            + s.typ.encoded_len()
+            + varint_len(s.above.len() as u64)
+            + s.above.iter().map(Pack::encoded_len).sum::<usize>()
+            + 2
+    }
+}
+
+pub(crate) fn settled_encode(
+    s: &Arc<Settled>,
+    buf: &mut impl BufMut,
+) -> Result<(), PackError> {
+    let key = Arc::as_ptr(s) as usize;
+    object_encode(
+        &key,
+        |k| (*k, s.clone()),
+        |e| &mut e.settled,
+        buf,
+        |buf| {
+            s.name.encode(buf)?;
+            s.typ.encode(buf)?;
+            slice_encode(&s.above, buf)?;
+            s.demanded.encode(buf)?;
+            s.at_input_end.encode(buf)
+        },
+    )
+}
+
+pub(crate) fn settled_decode(buf: &mut impl Buf) -> Result<Arc<Settled>, PackError> {
+    object_decode(
+        buf,
+        |sub| {
+            let name = Pack::decode(sub)?;
+            let typ = Pack::decode(sub)?;
+            let above: Vec<Type> = Pack::decode(sub)?;
+            let demanded = bool::decode(sub)?;
+            let at_input_end = bool::decode(sub)?;
+            Ok(Arc::new(Settled {
+                id: SettledId::new(),
+                name,
+                typ,
+                above: above.into_boxed_slice(),
+                demanded,
+                at_input_end,
+            }))
+        },
+        |b| settled_decode(b),
     )
 }
 

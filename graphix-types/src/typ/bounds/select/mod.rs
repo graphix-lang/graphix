@@ -638,7 +638,9 @@ fn has(t: &Type, bit: Typ) -> bool {
 }
 
 fn nothing(t: &Type) -> bool {
-    matches!(t, Type::Bottom) || matches!(t, Type::Primitive(p) if p.is_empty())
+    matches!(t, Type::Bottom)
+        || matches!(t, Type::Settled(s) if s.is_bottom())
+        || matches!(t, Type::Primitive(p) if p.is_empty())
 }
 
 /// No value has the type: a product with such a part, at any depth. A
@@ -1131,7 +1133,10 @@ impl Solving {
                 v.name()
             )
         }
-        let t = map_parts(t, &mut |t| matches!(t, Type::Bottom).then_some(Type::Any));
+        let t = map_parts(t, &mut |t| {
+            (matches!(t, Type::Bottom) || matches!(t, Type::Settled(s) if s.is_bottom()))
+                .then_some(Type::Any)
+        });
         let test = super::map_cells(&t, &mut |_| Some(Type::Any));
         let whole = match &inner {
             Pat::Any(Some(v)) => v.clone(),

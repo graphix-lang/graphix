@@ -221,6 +221,7 @@ pub fn norm_key(t: &Type) -> Option<NormKey> {
         | Type::Ref(_)
         | Type::Param(_)
         | Type::Rigid(_)
+        | Type::Settled(_)
         | Type::Local(_)
         | Type::TVar(_) => None,
     }
@@ -577,6 +578,11 @@ impl Type {
         #[cfg(test)]
         RESOLVED.with(|n| n.set(n.get() + 1));
         let r = match self {
+            Type::Settled(s) => Some(if cx.demanded_bottom && s.demanded {
+                Type::Bottom
+            } else {
+                s.typ.resolve_tvars_seen_int(cx).unwrap_or_else(|| s.typ.clone())
+            }),
             Type::TVar(tv) => Some({
                 let addr = tv.cell_addr();
                 if let Some(t) = cx.done.get(&addr) {
@@ -594,7 +600,7 @@ impl Type {
                     t.resolve_tvars_seen_int(cx).unwrap_or_else(|| t.clone())
                 };
                 let ground = if cx.demanded_bottom {
-                    if tv.is_demanded() { Some(Type::Bottom) } else { None }
+                    None
                 } else {
                     tv.ground_resolved(|t| {
                         let opened = cx.opened;
@@ -793,6 +799,8 @@ impl Type {
             {
                 Some(t0v.clone())
             }
+            (Type::Settled(s), other) => s.typ.merge(other, cx, collapsing),
+            (other, Type::Settled(s)) => other.merge(&s.typ, cx, collapsing),
             (Type::TVar(tv), other) if let Some(b) = tv.binding() => {
                 b.merge(other, cx, collapsing)
             }

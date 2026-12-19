@@ -113,6 +113,7 @@ impl Type {
                 out.extend([24, h.finish() as usize]);
             }
             Type::Rigid(r) => out.extend([25, r.slot_addr()]),
+            Type::Settled(s) => out.extend([27, s.addr()]),
             Type::Local(slot) => out.extend([26, *slot as usize]),
             Type::TVar(tv) => out.extend([5, tv.cell_addr()]),
             Type::Fn(f) if !f.quantifiers.is_empty() => {
@@ -400,6 +401,7 @@ pub(crate) fn node_addr(t: &Type) -> Option<usize> {
         | Type::Bottom
         | Type::Param(_)
         | Type::Rigid(_)
+        | Type::Settled(_)
         | Type::Local(_)
         | Type::TVar(_) => None,
     }
@@ -606,6 +608,7 @@ fn shape_hash_node(
                 None if in_fn => return (0, false),
                 None => return (cell_hash(tv), false),
             },
+            Type::Settled(s) => return (part(&s.typ, in_fn), false),
             Type::Rigid(r) => {
                 let mut h = ahash::AHasher::default();
                 (10u8, r.id()).hash(&mut h);
@@ -857,6 +860,7 @@ impl<H: IsoPoolable> RefHist<H> {
                 Some(b) => return self.ref_id(&b, env),
                 None => (d, tv.cell_addr(), 0),
             },
+            Type::Settled(s) => return self.ref_id(&s.typ, env),
             Type::Rigid(r) => (d, r.slot_addr(), 0),
             Type::Primitive(p) => (d, p.bits() as usize, 0),
             Type::Abstract { id, params } => {

@@ -372,7 +372,7 @@ fn unbinding_leaves_a_settled_cell() {
     let i64 = Type::Primitive(netidx_value::Typ::I64.into());
     let [settled, open] = ["s", "o"].map(|n| TVar::empty_named(n.into()));
     settled.bind(i64.clone());
-    settled.mark_settled();
+    settled.settle_at_input_end();
     open.bind(i64.clone());
     let t = Type::Tuple(GcSlice::from_iter([
         Type::TVar(settled.clone()),
@@ -491,7 +491,7 @@ fn settled_cause_blames_only_when_opening_settled_lifts_refusal() {
     let mut env = Env::default();
     let settled = TVar::empty_named(literal!("_1"));
     settled.bind(Type::Bottom);
-    settled.mark_settled();
+    settled.settle_at_input_end();
     let arr_settled = Type::Array(Gc::new(Type::TVar(settled)));
     let ori = Arc::new(Origin::unspecified("let e = []"));
     env.bind_variable(
@@ -545,9 +545,12 @@ fn settled_cause_blames_only_when_opening_settled_lifts_refusal() {
     let num = Type::Primitive(Typ::number());
     let q = TVar::empty_named(literal!("q"));
     q.add_cell_constraint(num.clone());
-    q.bind(num);
-    q.mark_demanded();
-    q.mark_settled();
+    q.bind(Type::Settled(crate::typ::Settled::demanded(
+        literal!("q"),
+        num.clone(),
+        [num],
+        true,
+    )));
     let fn_of = |a: Type, r: Type| {
         Type::Fn(Gc::new(FnType {
             args: GcSlice::from_iter([crate::typ::FnArgType {
@@ -758,13 +761,13 @@ fn requires_and_mark_settled_respect_bounds_and_task_ownership() {
     let task = new_task();
     let _in_task = InTask::enter(task);
     let _writes = OwnWrites::enter(task);
-    old.mark_settled();
-    assert!(!old.settled_bottom());
+    old.settle_at_input_end();
+    assert!(!Type::TVar(old).is_settled_bottom());
 
     let own = TVar::empty_named(literal!("own"));
     own.bind(Type::Bottom);
-    own.mark_settled();
-    assert!(own.settled_bottom());
+    own.settle_at_input_end();
+    assert!(Type::TVar(own).is_settled_bottom());
 }
 
 #[test]

@@ -247,6 +247,7 @@ fn identity(t: &Type) -> Option<(Identity, Type)> {
         Gc::as_ptr(p) as usize
     }
     let (x, y) = match t {
+        Type::Settled(s) => return identity(&s.typ),
         Type::TVar(tv) => match tv.binding() {
             Some(b) => return identity(&b),
             None => (tv.cell_addr(), 0),

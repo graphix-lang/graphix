@@ -2407,10 +2407,10 @@ impl FnType {
         !self.explicit_throws
             && match &self.throws {
                 Type::Bottom => true,
+                Type::Settled(s) => s.is_bottom(),
                 Type::TVar(tv) => match tv.binding() {
-                    Some(Type::Bottom) => true,
+                    Some(b) => b.with_deref(|t| matches!(t, Some(Type::Bottom))),
                     None => tv.name.starts_with('_'),
-                    Some(_) => false,
                 },
                 _ => false,
             }

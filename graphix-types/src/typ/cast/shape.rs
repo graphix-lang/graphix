@@ -266,6 +266,7 @@ fn member_facts(t: &Type) -> MemberFacts {
         Type::Abstract { .. } | Type::Fn(_) | Type::ByRef(..) | Type::Bottom => {
             MemberFacts::EXACT
         }
+        Type::Settled(s) => member_facts(&s.typ),
         // `flatten_union_members` never yields these.
         Type::Any
         | Type::Set(_)

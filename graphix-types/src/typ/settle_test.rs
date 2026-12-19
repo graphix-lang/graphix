@@ -30,7 +30,7 @@ fn settle_input_settles_and_marks_reached_cells() {
     let Type::TVar(c2) = &**nested else {
         panic!("expected nested TVar in Array binding, got {nested}");
     };
-    assert!(c2.settled_bottom());
+    assert!(Type::TVar(c2.clone()).is_settled_bottom());
 }
 
 #[test]

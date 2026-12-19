@@ -226,6 +226,7 @@ impl Graph {
                         self.leaf(b'R', s.as_bytes())
                     }
                     Type::Local(slot) => self.leaf(b'L', &slot.to_le_bytes()),
+                    Type::Settled(s) => return self.node(&s.typ),
                     Type::TVar(_) | Type::Ref(_) => unreachable!(),
                 };
                 if let Some(k) = memo_key {

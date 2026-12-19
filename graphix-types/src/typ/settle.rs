@@ -201,7 +201,7 @@ pub fn settle_input(
             && !tv.earlier_task()
             && !quantifiers.contains_key(&tv.cell_addr())
         {
-            tv.mark_settled();
+            tv.settle_at_input_end();
         }
     }
     Ok(())
@@ -244,7 +244,7 @@ pub fn mark_decided_settled(walk: impl FnOnce(&mut dyn FnMut(&Type))) {
             && !tv.earlier_task()
             && !quantifiers.contains_key(&tv.cell_addr())
         {
-            tv.mark_settled();
+            tv.settle_at_input_end();
         }
     }
 }

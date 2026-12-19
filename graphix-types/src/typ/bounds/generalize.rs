@@ -159,7 +159,7 @@ pub(super) fn frozen(
 /// abstract value whose instance is not known.
 pub(super) fn takes_nothing(formal: &Type, e: anyhow::Error) -> anyhow::Error {
     // a cell an input's end settled says so itself
-    let settled = matches!(formal, Type::TVar(tv) if tv.settled_bottom());
+    let settled = formal.is_settled_bottom();
     match shallow(formal) {
         Type::Bottom if !settled => Told::over(
             e,

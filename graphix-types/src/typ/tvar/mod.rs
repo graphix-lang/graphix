@@ -308,14 +308,6 @@ pub(crate) enum CellFact {
     /// a `_` annotation, a `-> _` return): a fact the gate keeps, where a
     /// ⊥ nothing required is vacuous and reopens.
     BottomRequired,
-    /// The end of the input that made the cell settled it
-    /// ([`settle_input`](super::settle::settle_input)): what it holds is
-    /// decided, so a ⊥ it holds is required of whatever a later input sends
-    /// into it, and a dynamic load reopens nothing of it.
-    Settled,
-    /// The cell was fixed to a non-bottom type solely from its upper bounds
-    /// with nothing flowing into it (`bounds::fix_cell`).
-    Demanded,
     /// The cell was closed over by its definition's generalization (`TVar::generalize`):
     /// later written-type application checks must verify rather than mutate its bounds.
     Closed,
@@ -382,9 +374,6 @@ impl TCell {
     /// Bind the cell, or clear its binding with `None`.
     pub(crate) fn set_binding(&mut self, binding: Option<Type>) {
         BIND_EPOCH.fetch_add(1, atomic::Ordering::SeqCst);
-        if binding.is_none() {
-            self.facts.remove(CellFact::Demanded);
-        }
         self.binding = binding;
         self.of_binding = None
     }
@@ -398,23 +387,20 @@ impl TCell {
 /// input's end settled to ⊥: the binding a later input can name that
 /// holds the cell, made first, to declare.
 pub fn settled_note(env: &Env, types: &[&Type]) -> Option<CompactString> {
-    let mut cells: LPooled<AHashMap<usize, TVar>> = LPooled::take();
+    let mut all: LPooled<Vec<Arc<super::Settled>>> = LPooled::take();
     for t in types {
-        t.reached_cells(&mut cells);
+        t.collect_settled(&mut all);
     }
-    let settled: SmallVec<[usize; 4]> = cells
-        .values()
-        .filter(|tv| tv.settled_bottom())
-        .map(|tv| tv.cell_addr())
-        .collect();
+    let settled: SmallVec<[super::SettledId; 4]> =
+        all.drain(..).filter(|s| s.is_settled_bottom()).map(|s| s.id).collect();
     settled_note_for(env, &settled)
 }
 
-fn settled_note_for(env: &Env, settled: &[usize]) -> Option<CompactString> {
+fn settled_note_for(env: &Env, settled: &[super::SettledId]) -> Option<CompactString> {
     if settled.is_empty() {
         return None;
     }
-    let b = binding_holding(env, settled)?;
+    let b = binding_holding_settled(env, settled)?;
     Some(format_compact!(
         "it holds the type of `{}` ({}), settled when its input ended; declare {}'s \
          type where it is bound",
@@ -422,6 +408,22 @@ fn settled_note_for(env: &Env, settled: &[usize]) -> Option<CompactString> {
         BoundAt(b, None),
         b.name
     ))
+}
+
+/// The binding a program can name, made first, whose type reaches one of
+/// the settled tombstones in `ids`.
+fn binding_holding_settled<'a>(
+    env: &'a Env,
+    ids: &[super::SettledId],
+) -> Option<&'a Arc<Bind>> {
+    (&env.lexical.binds)
+        .into_iter()
+        .flat_map(|(_, names)| names.into_iter().map(|(_, id)| *id))
+        .filter_map(|id| env.by_id.get(&id))
+        .filter(|b| {
+            !crate::is_lowered(&b.name) && ids.iter().any(|id| b.typ.reaches_settled(*id))
+        })
+        .min_by_key(|b| b.id)
 }
 
 /// The binding a program can name, made first, whose type reaches one of
@@ -450,9 +452,9 @@ pub fn settled_cause_note(
     settled_note_for(env, &settled)
 }
 
-/// The settled-⊥ or bound-settled cells whose settling is why `container`
+/// The settled-⊥ or bound-settled tombstones whose settling is why `container`
 /// fails to hold `contained`: the relation fails on copies as they stand, and
-/// passes on copies with those cells opened (preserving their upper bounds).
+/// passes on copies with those tombstones opened (preserving their upper bounds).
 /// A refusal another part or union member causes still fails with them open,
 /// so declaring the binding would not lift it.
 fn settled_cause(
@@ -460,50 +462,55 @@ fn settled_cause(
     container: &Type,
     contained: &Type,
     exact: bool,
-) -> SmallVec<[usize; 4]> {
+) -> SmallVec<[super::SettledId; 4]> {
     thread_local! {
         static PROBING: Cell<bool> = const { Cell::new(false) };
     }
     if PROBING.get() {
         return SmallVec::new();
     }
-    let mut cells: LPooled<AHashMap<usize, TVar>> = LPooled::take();
-    container.reached_cells(&mut cells);
-    contained.reached_cells(&mut cells);
-    let settled: SmallVec<[(usize, TVar); 4]> = cells
-        .iter()
-        .filter(|(_, tv)| tv.settled_undecided())
-        .map(|(&addr, tv)| (addr, tv.clone()))
-        .collect();
+    let mut all: LPooled<Vec<Arc<super::Settled>>> = LPooled::take();
+    container.collect_settled(&mut all);
+    contained.collect_settled(&mut all);
+    let settled: SmallVec<[Arc<super::Settled>; 4]> =
+        all.drain(..).filter(|s| s.is_settled_undecided()).collect();
     if settled.is_empty() {
         return SmallVec::new();
     }
     let probe_copies = |open_settled: bool| {
         let mut known: LPooled<AHashMap<usize, TVar>> = LPooled::take();
         let mut opened_cells: SmallVec<[TVar; 4]> = SmallVec::new();
-        if open_settled {
-            let opened: SmallVec<[(TVar, TVar); 4]> = settled
-                .iter()
-                .map(|(addr, tv)| {
-                    let open = TVar::empty_named(tv.name.clone());
-                    known.insert(*addr, open.clone());
-                    (tv.clone(), open)
-                })
-                .collect();
-            for (orig, open) in &opened {
-                for c in orig.cell_above() {
+        let (container, contained) = if open_settled {
+            let mut opened: LPooled<AHashMap<super::SettledId, TVar>> = LPooled::take();
+            for s in settled.iter() {
+                let open = TVar::empty_named(s.name.clone());
+                known.insert(open.cell_addr(), open.clone());
+                opened.insert(s.id, open.clone());
+                opened_cells.push(open);
+            }
+            for (s, open) in settled.iter().zip(opened_cells.iter()) {
+                for c in s.above.iter() {
+                    let c = c.open_settled(&opened).unwrap_or_else(|| c.clone());
                     let c = c.reset_tvars_int(&mut known, Fresh::Copy).unwrap_or(c);
                     open.add_cell_constraint(c);
                 }
-                opened_cells.push(open.clone());
             }
-        }
-        let container = container
-            .reset_tvars_int(&mut known, Fresh::Copy)
-            .unwrap_or_else(|| container.clone());
-        let contained = contained
-            .reset_tvars_int(&mut known, Fresh::Copy)
-            .unwrap_or_else(|| contained.clone());
+            let c1 = container.open_settled(&opened).unwrap_or_else(|| container.clone());
+            let c2 = contained.open_settled(&opened).unwrap_or_else(|| contained.clone());
+            (
+                c1.reset_tvars_int(&mut known, Fresh::Copy).unwrap_or(c1),
+                c2.reset_tvars_int(&mut known, Fresh::Copy).unwrap_or(c2),
+            )
+        } else {
+            (
+                container
+                    .reset_tvars_int(&mut known, Fresh::Copy)
+                    .unwrap_or_else(|| container.clone()),
+                contained
+                    .reset_tvars_int(&mut known, Fresh::Copy)
+                    .unwrap_or_else(|| contained.clone()),
+            )
+        };
         match exact {
             true => super::bounds::unifies(env, &[(&container, &contained)]),
             false => super::bounds::Solving::default().probe_opened(
@@ -516,7 +523,7 @@ fn settled_cause(
     };
     let _probing = crate::Restore::replace(&PROBING, true);
     match probe_copies(true) && !probe_copies(false) {
-        true => settled.into_iter().map(|(addr, _)| addr).collect(),
+        true => settled.into_iter().map(|s| s.id).collect(),
         false => SmallVec::new(),
     }
 }
@@ -1729,42 +1736,6 @@ impl TVar {
         }
     }
 
-    /// Whether the cell holds ⊥ as its input's end settled it.
-    pub(super) fn settled_bottom(&self) -> bool {
-        if !self.is_settled() || !self.is_bound() {
-            return false;
-        }
-        self.peek(|c| {
-            matches!(c.binding, Some(Type::Bottom)) && c.facts.contains(CellFact::Settled)
-        })
-    }
-
-    /// Whether the cell holds a non-bottom type settled solely from its upper
-    /// bounds when its input ended (nothing flowed into it).
-    pub(super) fn settled_at_bound(&self) -> bool {
-        if !self.is_settled() || !self.is_demanded() || !self.is_bound() {
-            return false;
-        }
-        self.peek(|c| {
-            c.facts.contains(CellFact::Settled | CellFact::Demanded)
-                && c.binding.as_ref().is_some_and(|b| !matches!(b, Type::Bottom))
-        })
-    }
-
-    #[inline]
-    pub(crate) fn is_settled(&self) -> bool {
-        match &self.0.target {
-            TVarTarget::Frozen { .. } => false,
-            _ => self.with_cell(CellLock::is_settled),
-        }
-    }
-
-    /// Whether the cell was settled by its input's end with nothing flowing in
-    /// (to ⊥ or to its upper bound).
-    pub(super) fn settled_undecided(&self) -> bool {
-        self.settled_bottom() || self.settled_at_bound()
-    }
-
     fn mark(&self, fact: CellFact) {
         self.with_cell(|cell| {
             let mut c = cell.write();
@@ -1774,25 +1745,31 @@ impl TVar {
         });
     }
 
-    /// Mark the cell settled by its input's end; see [`CellFact::Settled`].
-    pub(super) fn mark_settled(&self) {
-        self.mark(CellFact::Settled)
-    }
-
-    /// Mark the cell as fixed solely from its upper bounds; see [`CellFact::Demanded`].
-    pub(super) fn mark_demanded(&self) {
-        self.mark(CellFact::Demanded)
-    }
-
-    /// Whether the cell was fixed solely from its upper bounds; see
-    /// [`CellFact::Demanded`].
-    #[inline]
-    #[doc(hidden)]
-    pub fn is_demanded(&self) -> bool {
-        match &self.0.target {
-            TVarTarget::Frozen { .. } => false,
-            _ => self.with_cell(CellLock::is_demanded),
+    /// Close this cell at its input's end, replacing a `Bottom` or provisional
+    /// `Settled` binding with an input-settled `Type::Settled` tombstone.
+    pub(super) fn settle_at_input_end(&self) {
+        if self.is_frozen() {
+            return;
         }
+        self.with_cell(|cell| {
+            let mut c = cell.write();
+            if !decided(&c) {
+                return;
+            }
+            c.facts |= CellFact::Closed;
+            match &c.binding {
+                Some(Type::Bottom) => {
+                    let above: SmallVec<[Type; 1]> = c.above.all().into();
+                    let s = super::Settled::bottom(self.name.clone(), above);
+                    c.set_binding(Some(Type::Settled(s)));
+                }
+                Some(Type::Settled(s)) if !s.at_input_end => {
+                    let s = s.with_input_end();
+                    c.set_binding(Some(Type::Settled(s)));
+                }
+                _ => (),
+            }
+        });
     }
 
     /// Whether a ⊥ was produced into the cell while it was open: a

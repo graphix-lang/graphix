@@ -330,6 +330,8 @@ impl Type {
             }
         }
         match (self, t) {
+            (Self::Settled(s), t) => s.typ.could_match_int(env, hist, t),
+            (t, Self::Settled(s)) => t.could_match_int(env, hist, &s.typ),
             (t0 @ Self::Ref(_), t1) | (t0, t1 @ Self::Ref(_)) => {
                 let key = (hist.ref_id(t0, env), hist.ref_id(t1, env));
                 if memo_on() && hist.refuted.get().is_some_and(|m| m.contains_key(&key)) {

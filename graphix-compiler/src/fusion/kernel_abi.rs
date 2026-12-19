@@ -693,6 +693,7 @@ impl TypeFp {
                     ffp.hash(&mut h);
                     (h.finish(), closed)
                 }
+                Type::Settled(s) => self.fp_type_in(&s.typ, env),
                 Type::TVar(tv) => {
                     // Match `TVar::eq`, which follows `Type::TVar` alias chains
                     // to the terminal cell.

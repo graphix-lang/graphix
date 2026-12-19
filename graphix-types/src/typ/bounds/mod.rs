@@ -1154,11 +1154,10 @@ pub fn union_of(ts: impl IntoIterator<Item = Type>) -> Type {
 /// names the binding a later input can declare
 /// ([`super::mismatch::TypeMismatch::noting_settled`]).
 fn settled_told(env: &Env, b: &Type, e: anyhow::Error) -> anyhow::Error {
-    match b {
-        Type::TVar(tv) if tv.settled_bottom() => {
-            super::mismatch::TypeMismatch::noting_settled(env, b, e)
-        }
-        _ => e,
+    if b.is_settled_bottom() {
+        super::mismatch::TypeMismatch::noting_settled(env, b, e)
+    } else {
+        e
     }
 }
 
@@ -1170,6 +1169,7 @@ fn shallow(t: &Type) -> Type {
             Some(b) => ensure_sufficient(|| shallow(&b)),
             None => t.clone(),
         },
+        Type::Settled(s) => ensure_sufficient(|| shallow(&s.typ)),
         t => t.clone(),
     }
 }
@@ -1436,19 +1436,48 @@ fn rep(env: &Env, id: &AbstractId, params: &[Type]) -> Option<Type> {
     Some(made.rep.replace_tvars(&at))
 }
 
-/// `t` with every bound cell replaced by what it is bound to.
+/// `t` with every bound cell and settled tombstone replaced by what it stands for.
 fn deep(t: &Type) -> Type {
-    match t {
-        Type::Bottom | Type::Any | Type::Primitive(_) | Type::Bound(_) => {
-            return t.clone();
+    fn go(t: &Type, mapped: &mut AHashMap<usize, Option<Type>>) -> Option<Type> {
+        if t.is_tvar_free() {
+            return None;
         }
-        Type::TVar(tv) => match tv.binding() {
-            None => return t.clone(),
-            Some(b) => return ensure_sufficient(|| deep(&b)),
-        },
-        _ => {}
+        ensure_sufficient(|| match t {
+            Type::TVar(tv) => match tv.binding() {
+                Some(b) => {
+                    let addr = tv.cell_addr();
+                    if let Some(r) = mapped.get(&addr) {
+                        return r.clone();
+                    }
+                    let r = Some(go(&b, mapped).unwrap_or(b));
+                    mapped.insert(addr, r.clone());
+                    r
+                }
+                None => None,
+            },
+            Type::Settled(s) => Some(go(&s.typ, mapped).unwrap_or_else(|| s.typ.clone())),
+            t => {
+                let addr = node_addr(t);
+                if let Some(r) = addr.and_then(|a| mapped.get(&a)) {
+                    return r.clone();
+                }
+                let r = t.cow_children(&mut |c| go(c, mapped));
+                if let Some(a) = addr {
+                    mapped.insert(a, r.clone());
+                }
+                r
+            }
+        })
     }
-    map_cells(t, &mut |_| None)
+    match t {
+        Type::Bottom | Type::Any | Type::Primitive(_) | Type::Bound(_) => t.clone(),
+        Type::TVar(tv) => match tv.binding() {
+            None => t.clone(),
+            Some(b) => ensure_sufficient(|| deep(&b)),
+        },
+        Type::Settled(s) => ensure_sufficient(|| deep(&s.typ)),
+        _ => go(t, &mut LPooled::take()).unwrap_or_else(|| t.clone()),
+    }
 }
 
 /// `t` with each open cell `f` answers for replaced, bound cells looked
@@ -1463,17 +1492,15 @@ fn map_cells(t: &Type, f: &mut impl FnMut(&TVar) -> Option<Type>) -> Type {
     if t.is_tvar_free() {
         return t.clone();
     }
-    map_cells_in(t, f, &mut LPooled::take(), false)
+    map_cells_in(t, f, &mut LPooled::take())
 }
 
 /// [`map_cells`] with the parts mapped so far, by address, which calls
-/// with one `f` share. When `keep_settled_bottom` is true, cells settled to ⊥
-/// stay undereferenced so later refusals can still name the settled binding.
+/// with one `f` share.
 fn map_cells_in(
     t: &Type,
     f: &mut impl FnMut(&TVar) -> Option<Type>,
     mapped: &mut AHashMap<usize, Option<Type>>,
-    keep_settled_bottom: bool,
 ) -> Type {
     if t.is_tvar_free() {
         return t.clone();
@@ -1484,20 +1511,18 @@ fn map_cells_in(
         t: &Type,
         f: &mut impl FnMut(&TVar) -> Option<Type>,
         mapped: &mut AHashMap<usize, Option<Type>>,
-        keep_settled_bottom: bool,
     ) -> Option<Type> {
         if t.is_tvar_free() {
             return None;
         }
         ensure_sufficient(|| match t {
             Type::TVar(tv) => match tv.binding() {
-                Some(_) if keep_settled_bottom && tv.settled_bottom() => None,
                 Some(b) => {
                     let addr = tv.cell_addr();
                     if let Some(r) = mapped.get(&addr) {
                         return r.clone();
                     }
-                    let r = Some(go(&b, f, mapped, keep_settled_bottom).unwrap_or(b));
+                    let r = Some(go(&b, f, mapped).unwrap_or(b));
                     mapped.insert(addr, r.clone());
                     r
                 }
@@ -1508,7 +1533,7 @@ fn map_cells_in(
                 if let Some(r) = addr.and_then(|a| mapped.get(&a)) {
                     return r.clone();
                 }
-                let r = t.cow_children(&mut |c| go(c, f, mapped, keep_settled_bottom));
+                let r = t.cow_children(&mut |c| go(c, f, mapped));
                 if let Some(a) = addr {
                     mapped.insert(a, r.clone());
                 }
@@ -1516,7 +1541,7 @@ fn map_cells_in(
             }
         })
     }
-    go(t, f, mapped, keep_settled_bottom).unwrap_or_else(|| t.clone())
+    go(t, f, mapped).unwrap_or_else(|| t.clone())
 }
 
 /// The unbound cells of `t`, each once, bound cells looked through.

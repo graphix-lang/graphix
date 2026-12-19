@@ -360,6 +360,7 @@ impl Type {
             }
             Self::TVar(tv) => write!(f, "{tv}"),
             Self::Rigid(r) => write!(f, "{r}"),
+            Self::Settled(s) => write!(f, "{}", s.typ),
             Self::Local(slot) => write!(f, "'#{slot}"),
             Self::Param(name) if &**name == "self" => write!(f, "self"),
             Self::Param(name) => write!(f, "'{name}"),
@@ -426,6 +427,7 @@ fn standing_members(s: &[Type], out: &mut Vec<Type>) {
                     push(m, seen_cells, seen_sets, out);
                 }
             }
+            Type::Settled(s) => push(&s.typ, seen_cells, seen_sets, out),
             Type::TVar(tv) => match tv.standing_parts() {
                 Some((Some(b), _)) => {
                     let addr = tv.cell_addr();
@@ -650,6 +652,7 @@ fn opens_with_bracket(t: &Type) -> bool {
         Type::Variant(_, args, _) => !args.is_empty(),
         Type::Ref(tr) => !tr.params.is_empty(),
         Type::ByRef(Mutability::Shared, t) => opens_with_bracket(t),
+        Type::Settled(s) => opens_with_bracket(&s.typ),
         Type::ByRef(Mutability::Mut, _) => false,
         Type::Bottom
         | Type::Any
@@ -714,6 +717,7 @@ impl Type {
             }
             Self::TVar(tv) => writeln!(buf, "{tv}"),
             Self::Rigid(r) => writeln!(buf, "{r}"),
+            Self::Settled(s) => s.typ.pretty(buf, notes),
             Self::Local(slot) => writeln!(buf, "'#{slot}"),
             Self::Param(name) if &**name == "self" => writeln!(buf, "self"),
             Self::Param(name) => writeln!(buf, "'{name}"),

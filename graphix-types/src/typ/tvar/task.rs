@@ -59,8 +59,6 @@ pub(crate) fn next_cell_id() -> usize {
 
 const STATE_BOUND: u8 = 1 << 0;
 const STATE_CLOSED: u8 = 1 << 2;
-const STATE_SETTLED: u8 = 1 << 3;
-const STATE_DEMANDED: u8 = 1 << 4;
 const STATE_BOTTOM_FED: u8 = 1 << 5;
 const STATE_LEVEL_GENERIC: u8 = 1 << 6;
 const STATE_LEVEL_TOP: u8 = 1 << 7;
@@ -73,12 +71,6 @@ fn encode_state(c: &TCell) -> u8 {
     }
     if c.facts.contains(CellFact::Closed) {
         s |= STATE_CLOSED;
-    }
-    if c.facts.contains(CellFact::Settled) {
-        s |= STATE_SETTLED;
-    }
-    if c.facts.contains(CellFact::Demanded) {
-        s |= STATE_DEMANDED;
     }
     if c.facts.contains(CellFact::BottomFed) {
         s |= STATE_BOTTOM_FED;
@@ -187,17 +179,7 @@ impl CellLock {
 
     #[inline]
     pub(super) fn is_closed(&self) -> bool {
-        (self.state.load(atomic::Ordering::Acquire) & (STATE_CLOSED | STATE_SETTLED)) != 0
-    }
-
-    #[inline]
-    pub(super) fn is_settled(&self) -> bool {
-        (self.state.load(atomic::Ordering::Acquire) & STATE_SETTLED) != 0
-    }
-
-    #[inline]
-    pub(super) fn is_demanded(&self) -> bool {
-        (self.state.load(atomic::Ordering::Acquire) & STATE_DEMANDED) != 0
+        (self.state.load(atomic::Ordering::Acquire) & STATE_CLOSED) != 0
     }
 
     #[inline]

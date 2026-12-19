@@ -938,14 +938,21 @@ struct Decided<'e> {
 
 /// `t` with the bindings of its top cells followed.
 pub(crate) fn decided(t: &Type) -> Cow<'_, Type> {
-    let Type::TVar(tv) = t else { return Cow::Borrowed(t) };
-    let Some(mut b) = tv.binding() else { return Cow::Borrowed(t) };
+    let mut b = match t {
+        Type::TVar(tv) => match tv.binding() {
+            Some(b) => b,
+            None => return Cow::Borrowed(t),
+        },
+        Type::Settled(s) => s.typ.clone(),
+        _ => return Cow::Borrowed(t),
+    };
     loop {
         match &b {
             Type::TVar(tv) => match tv.binding() {
                 Some(next) => b = next,
                 None => return Cow::Owned(b),
             },
+            Type::Settled(s) => b = s.typ.clone(),
             _ => return Cow::Owned(b),
         }
     }

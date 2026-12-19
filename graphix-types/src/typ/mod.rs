@@ -75,6 +75,8 @@ pub use rigid::{
     RigidBuilt, RigidGroup, RigidGroupId, RigidId, RigidRef, unskolemize_reachable_cells,
     unskolemize_reachable_cells_memo,
 };
+pub mod scheme;
+pub use scheme::{Settled, SettledId};
 mod setops;
 #[doc(hidden)]
 pub use setops::strictly_identical;
@@ -1508,6 +1510,9 @@ pub enum Type {
     Param(ArcStr),
     /// Immutable skolem / rigid type variable (never escapes `typecheck0`).
     Rigid(RigidRef),
+    /// Immutable provenance tombstone for an input-settled `Bottom` or
+    /// upper-bound-fixed (`demanded`) cell.
+    Settled(Arc<Settled>),
     /// Private intra-group slot reference inside `RigidGroup` tables.
     #[doc(hidden)]
     Local(u32),
@@ -1553,7 +1558,11 @@ unsafe impl Trace for Type {
             | Type::Primitive(_)
             | Type::Hole
             | Type::Bound(_) => true,
-            Type::Param(_) | Type::Rigid(_) | Type::Local(_) | Type::TVar(_) => false,
+            Type::Param(_)
+            | Type::Rigid(_)
+            | Type::Settled(_)
+            | Type::Local(_)
+            | Type::TVar(_) => false,
             Type::Ref(r) => Gc::is_acyclic(r),
             Type::Fn(f) => Gc::is_acyclic(f),
             Type::Set(ts) | Type::Tuple(ts) | Type::Variant(_, ts, _) => {
@@ -1579,6 +1588,13 @@ unsafe impl Trace for Type {
             | Type::Local(_)
             | Type::Hole
             | Type::Bound(_) => Ok(()),
+            Type::Settled(s) => {
+                s.typ.trace(visitor)?;
+                for b in s.above.iter() {
+                    b.trace(visitor)?;
+                }
+                Ok(())
+            }
             Type::Ref(r) => r.trace(visitor),
             Type::Fn(f) => f.trace(visitor),
             Type::Set(ts) | Type::Tuple(ts) | Type::Variant(_, ts, _) => {
@@ -1659,6 +1675,7 @@ impl Debug for Type {
             Self::Set(ts) => f.debug_tuple("Set").field(ts).finish(),
             Self::Param(name) => f.debug_tuple("Param").field(name).finish(),
             Self::Rigid(r) => f.debug_tuple("Rigid").field(r).finish(),
+            Self::Settled(s) => f.debug_tuple("Settled").field(s).finish(),
             Self::Local(slot) => f.debug_tuple("Local").field(slot).finish(),
             Self::TVar(tv) => f.debug_tuple("TVar").field(tv).finish(),
             Self::Error(t) => f.debug_tuple("Error").field(t).finish(),
@@ -1743,6 +1760,7 @@ mod tag {
     pub const JSON_DATA: u8 = 27;
     pub const TOML_DATA: u8 = 28;
     pub const PARAM: u8 = 29;
+    pub const SETTLED: u8 = 30;
 }
 
 pub(super) fn key_text(s: &str, out: &mut Vec<u8>) {
@@ -1838,6 +1856,10 @@ impl Type {
                 out.put_u8(tag::TVAR);
                 out.put_u64_le(r.slot_addr() as u64);
             }
+            Type::Settled(s) => {
+                out.put_u8(tag::SETTLED);
+                out.put_u64_le(Arc::as_ptr(s) as usize as u64);
+            }
             Type::Local(slot) => {
                 out.put_u8(tag::TVAR);
                 out.put_u32_le(*slot);
@@ -1919,6 +1941,7 @@ impl Type {
             Type::Fn(f) => f.encoded_len(),
             Type::Param(name) => name.encoded_len(),
             Type::Rigid(_) | Type::Local(_) => 0,
+            Type::Settled(s) => image::settled_len(s),
             Type::TVar(tv) => tv.encoded_len(),
             Type::Set(ts) | Type::Tuple(ts) => ts.encoded_len(),
             Type::Error(t) | Type::Array(t) | Type::List(t) | Type::ByRef(_, t) => {
@@ -1968,6 +1991,10 @@ impl Type {
                 name.encode(buf)
             }
             Type::Rigid(_) | Type::Local(_) => Err(PackError::InvalidFormat),
+            Type::Settled(s) => {
+                buf.put_u8(tag::SETTLED);
+                image::settled_encode(s, buf)
+            }
             Type::TVar(tv) => {
                 buf.put_u8(tag::TVAR);
                 tv.encode(buf)
@@ -2045,6 +2072,7 @@ impl Type {
             tag::REF => Type::Ref(PackTrait::decode(buf)?),
             tag::FN => Type::Fn(PackTrait::decode(buf)?),
             tag::PARAM => Type::Param(PackTrait::decode(buf)?),
+            tag::SETTLED => Type::Settled(image::settled_decode(buf)?),
             tag::TVAR => Type::TVar(PackTrait::decode(buf)?),
             tag::SET => Type::Set(PackTrait::decode(buf)?),
             tag::TUPLE => Type::Tuple(PackTrait::decode(buf)?),
@@ -2152,6 +2180,7 @@ impl Drop for Type {
             | Type::Rigid(_)
             | Type::Local(_)
             | Type::TVar(_) => false,
+            Type::Settled(s) => Arc::is_unique(s),
             Type::Ref(tr) => tr.is_unique() && tr.params.is_unique(),
             Type::Fn(f) => f.is_unique(),
             Type::Set(ts) | Type::Tuple(ts) | Type::Variant(_, ts, _) => ts.is_unique(),
@@ -2180,6 +2209,7 @@ impl Drop for Type {
                 Type::Fn(f) => drop(ptr::read(f)),
                 Type::Param(name) => drop(ptr::read(name)),
                 Type::Rigid(r) => drop(ptr::read(r)),
+                Type::Settled(s) => drop(ptr::read(s)),
                 Type::TVar(tv) => drop(ptr::read(tv)),
                 Type::Set(ts) | Type::Tuple(ts) => drop(ptr::read(ts)),
                 Type::Error(a) | Type::Array(a) | Type::List(a) | Type::ByRef(_, a) => {

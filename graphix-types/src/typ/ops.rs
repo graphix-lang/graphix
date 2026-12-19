@@ -291,6 +291,7 @@ impl Type {
                 ControlFlow::Continue(())
             }
             Type::Error(t) | Type::Array(t) | Type::List(t) | Type::ByRef(_, t) => f(t),
+            Type::Settled(s) => f(&s.typ),
             Type::Map(m) => {
                 f(&m.key)?;
                 f(&m.value)
@@ -598,6 +599,32 @@ impl Type {
             Type::Abstract { id, params } => Type::cow_slice(params, |t| f(t))
                 .map(|params| Type::Abstract { id: *id, params }),
             Type::Error(t) => f(t).map(|t| Type::Error(Gc::new(t))),
+            Type::Settled(s) => {
+                let nt = f(&s.typ);
+                let mut na: Option<SmallVec<[Type; 2]>> = None;
+                for (i, b) in s.above.iter().enumerate() {
+                    if let Some(nb) = f(b) {
+                        let v = na.get_or_insert_with(|| SmallVec::from(&s.above[..i]));
+                        v.push(nb);
+                    } else if let Some(v) = &mut na {
+                        v.push(b.clone());
+                    }
+                }
+                if nt.is_none() && na.is_none() {
+                    None
+                } else {
+                    Some(Type::Settled(Arc::new(super::Settled {
+                        id: s.id,
+                        name: s.name.clone(),
+                        typ: nt.unwrap_or_else(|| s.typ.clone()),
+                        above: na
+                            .map(|v| v.into_boxed_slice())
+                            .unwrap_or_else(|| s.above.clone()),
+                        demanded: s.demanded,
+                        at_input_end: s.at_input_end,
+                    })))
+                }
+            }
             Type::Array(t) => f(t).map(|t| Type::Array(Gc::new(t))),
             Type::List(t) => f(t).map(|t| Type::List(Gc::new(t))),
             Type::ByRef(m, t) => f(t).map(|t| Type::ByRef(*m, Gc::new(t))),
@@ -846,7 +873,11 @@ impl Type {
     /// tvar-free type's identity is stable, so it can key a cache.
     pub fn tvar_free(&self) -> bool {
         ensure_sufficient(|| match self {
-            Type::TVar(_) | Type::Param(_) | Type::Rigid(_) | Type::Local(_) => false,
+            Type::TVar(_)
+            | Type::Param(_)
+            | Type::Rigid(_)
+            | Type::Settled(_)
+            | Type::Local(_) => false,
             Type::Fn(ft) => {
                 ft.try_for_each_type(&mut |c| match c.tvar_free() {
                     true => ControlFlow::Continue(()),
@@ -1604,6 +1635,7 @@ impl Type {
             },
             Self::Param(_) | Self::Hole | Self::Bound(_) => f(Some(self)),
             Self::Rigid(_) | Self::Local(_) => f(None),
+            Self::Settled(s) => ensure_sufficient(|| s.typ.with_deref(f)),
             Self::Bottom
             | Self::Abstract { .. }
             | Self::Any
@@ -1640,6 +1672,7 @@ impl Type {
             | Type::Set(_)
             | Type::Param(_)
             | Type::Rigid(_)
+            | Type::Settled(_)
             | Type::Local(_)
             | Type::TVar(_)
             | Type::Error(_)

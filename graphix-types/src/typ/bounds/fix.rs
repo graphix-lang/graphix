@@ -1095,7 +1095,17 @@ impl Solving {
             let cells = traced_cells(&[&Type::TVar(v.clone()), &r]);
             format!("fix '{} := {r}{cells}", ShortName(&v.name))
         });
-        v.with_cell(|c| c.write().set_binding(Some(r.clone())));
+        let fixed_from_bound = demanded(v) && !matches!(r, Type::Bottom);
+        let bound = match fixed_from_bound {
+            true => Type::Settled(crate::typ::Settled::demanded(
+                v.name.clone(),
+                r.clone(),
+                v.cell_above(),
+                false,
+            )),
+            false => r.clone(),
+        };
+        v.with_cell(|c| c.write().set_binding(Some(bound)));
         if !matches!(r, Type::Bottom) {
             for i in 0..uses(v).len() {
                 let (u, met, made) = uses(v)[i].clone();
@@ -1106,10 +1116,6 @@ impl Solving {
                     self.write(v, Kept::Met(i));
                 }
             }
-        }
-        let fixed_from_bound = demanded(v) && !matches!(r, Type::Bottom);
-        if fixed_from_bound {
-            v.mark_demanded();
         }
         // a cell still open that flows into this one is decided later, by
         // its own scope: whatever decides it must fit what this one now is.
