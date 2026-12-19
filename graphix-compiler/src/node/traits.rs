@@ -38,7 +38,7 @@ use crate::{
     typ::{
         AbstractId, AmbiguousMember, CoreTrait, FnArgKind, FnArgType, FnType,
         ResolvedRef, TVar, TraitId, Type, TypeDefId, TypeRef, bounds,
-        check_bounds_acyclic, seed_conjuncts,
+        check_param_bounds_acyclic, seed_conjuncts,
         tvar::{RigidGate, current_level},
     },
     wrap,
@@ -1403,45 +1403,51 @@ pub(crate) fn impl_head(
     declared: bool,
 ) -> Result<(Type, Arc<[TVar]>)> {
     let mut known: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
-    let params: Arc<[TVar]> = Arc::from_iter(head.params.iter().map(|tv| {
-        let tv = TVar::empty_generic(tv.name.clone());
-        known.insert(tv.name.clone(), tv.clone());
+    let params: Arc<[TVar]> = Arc::from_iter(head.params.iter().map(|name| {
+        let tv = TVar::empty_generic(name.clone());
+        known.insert(name.clone(), tv.clone());
         tv
     }));
-    let mut in_target: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
-    head.target.collect_tvars(&mut in_target);
+    let mut in_target: LPooled<AHashSet<ArcStr>> = LPooled::take();
+    head.target.collect_param_names(&mut in_target);
     // read before scoping the target adds its names
-    let undeclared = in_target.keys().find(|name| !known.contains_key(*name)).cloned();
+    let undeclared = in_target.iter().find(|name| !known.contains_key(*name)).cloned();
     let target = head.target.scope_refs_named(scope, &mut known);
     for tv in params.iter() {
-        if !in_target.contains_key(&tv.name) {
+        if !in_target.contains(&tv.name) {
             bail!("impl type variable {tv} does not occur in the target {target}")
         }
     }
     if let Some(name) = undeclared {
         bail!("undeclared type variable '{name} in impl target {target}")
     }
-    for (tv, tc) in head.constraints.iter() {
+    for (name, tc) in head.constraints.iter() {
         in_target.clear();
-        tc.collect_tvars(&mut in_target);
-        for (name, _) in in_target.iter() {
-            if !known.contains_key(name) {
-                bail!("undeclared type variable '{name} in the constraint on {tv}")
+        tc.collect_param_names(&mut in_target);
+        for used in in_target.iter() {
+            if !known.contains_key(used) {
+                bail!("undeclared type variable '{used} in the constraint on '{name}")
             }
         }
     }
-    check_bounds_acyclic(&head.constraints)?;
-    let constraints: LPooled<Vec<(&TVar, Type)>> = head
+    check_param_bounds_acyclic(&head.constraints)?;
+    let constraints: LPooled<Vec<(TVar, Type)>> = head
         .constraints
         .iter()
-        .map(|(tv, tc)| {
+        .map(|(name, tc)| {
+            let tv = known
+                .get(name)
+                .ok_or_else(|| {
+                    anyhow!("undeclared type variable '{name} in impl constraint")
+                })?
+                .clone();
             let tc = tc.scope_refs_named(scope, &mut known);
             tc.check_bound(env)?;
             super::lambda::record_trait_ref(env, &tc);
             Ok((tv, tc))
         })
         .collect::<Result<_>>()?;
-    seed_conjuncts(&known, constraints.iter().map(|(tv, tc)| (*tv, tc.clone())))?;
+    seed_conjuncts(&known, constraints.iter().map(|(tv, tc)| (tv, tc.clone())))?;
     let holes = target.holes();
     if trait_def.hole {
         if holes != 1 || !matches!(target.decompose(), Some((_, Type::Hole))) {

@@ -145,7 +145,7 @@ impl<'a> Scan<'a> {
         let i = self.defs.len();
         self.defs.push(Def {
             def: def.clone(),
-            formals: def.params().iter().map(|(tv, _)| tv.name.clone()).collect(),
+            formals: def.params().iter().map(|(name, _)| name.clone()).collect(),
             meets: def.params().iter().map(|_| Meets::default()).collect(),
         });
         self.index.insert(key, i);
@@ -198,6 +198,7 @@ impl<'a> Scan<'a> {
             | Type::Primitive(_)
             | Type::Hole
             | Type::Bound(_) => (),
+            Type::Param(name) => self.record(d, name, at),
             Type::TVar(tv) => match tv.binding() {
                 Some(b) => self.walk(d, &b, at),
                 None => self.record(d, &tv.name, at),
@@ -326,6 +327,7 @@ impl<'a> Scan<'a> {
         }
         ensure_sufficient(|| match m {
             Type::Set(ms) => ms.iter().all(|m| self.heads(d, m, out)),
+            Type::Param(_) => false,
             Type::TVar(tv) => match tv.binding() {
                 Some(b) => self.heads(d, &b, out),
                 None => false,
@@ -453,6 +455,9 @@ pub(crate) fn covariant_in(env: &Env, t: &Type, formals: &[ArcStr]) -> bool {
                 | Type::Primitive(_)
                 | Type::Hole
                 | Type::Bound(_) => true,
+                Type::Param(name) => {
+                    !self.formals.contains(name) || at.0 & !Meets::HOLDS == 0
+                }
                 Type::TVar(tv) => match tv.binding() {
                     Some(b) => self.walk(&b, at),
                     None => !self.formals.contains(&tv.name) || at.0 & !Meets::HOLDS == 0,
@@ -557,6 +562,11 @@ pub(crate) fn held_at_every(env: &Env, t: &Type, at: &AHashMap<ArcStr, Type>) ->
                 return all(above);
             }
             ensure_sufficient(|| match t {
+                Type::Param(name) => match self.at.get(name) {
+                    Some(w) if above => w.clone(),
+                    Some(_) => Type::Bottom,
+                    None => t.clone(),
+                },
                 Type::TVar(tv) => match (tv.binding(), self.at.get(&tv.name)) {
                     (Some(b), _) => self.of(&b, above),
                     (None, Some(w)) if above => w.clone(),
@@ -600,6 +610,7 @@ pub(crate) fn held_at_every(env: &Env, t: &Type, at: &AHashMap<ArcStr, Type>) ->
                 throws: self.of(&f.throws, above),
                 explicit_throws: f.explicit_throws,
                 quantifiers: f.quantifiers.clone(),
+                bounds: f.bounds.clone(),
                 lambda_ids: f.lambda_ids.clone(),
             }))
         }
@@ -845,8 +856,8 @@ pub(crate) fn bodies_embed(env: &Env, sub: &ResolvedRef, sup: &ResolvedRef) -> b
         env,
         sub_key: sub.def_key(),
         sup_key: sup.def_key(),
-        sub_formals: sub_params.iter().map(|(tv, _)| &tv.name).collect(),
-        sup_formals: sup_params.iter().map(|(tv, _)| &tv.name).collect(),
+        sub_formals: sub_params.iter().map(|(name, _)| name).collect(),
+        sup_formals: sup_params.iter().map(|(name, _)| name).collect(),
         strict_subset: false,
         steps: 0,
     };

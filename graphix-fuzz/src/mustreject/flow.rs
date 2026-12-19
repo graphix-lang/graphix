@@ -636,11 +636,11 @@ fn rigid_probe(l: &LambdaExpr, mode: RigidProbe) -> Option<(Expr, Option<Type>)>
     l.args.iter().filter(|a| !a.kind.is_labeled()).find_map(|a| {
         let StructurePattern::Bind(x) = &a.pattern else { return None };
         match a.constraint.as_ref()? {
-            Type::TVar(tv) if mode == RigidProbe::Needs => {
+            Type::Param(name) if mode == RigidProbe::Needs => {
                 let any = l
                     .constraints
                     .iter()
-                    .find(|(c, _)| c.name == tv.name)
+                    .find(|(c, _)| c == name)
                     .is_none_or(|(_, b)| matches!(b, Type::Any));
                 any.then(|| {
                     (
@@ -654,10 +654,10 @@ fn rigid_probe(l: &LambdaExpr, mode: RigidProbe) -> Option<(Expr, Option<Type>)>
                     )
                 })
             }
-            Type::TVar(_) if mode == RigidProbe::Bottom => {
+            Type::Param(_) if mode == RigidProbe::Bottom => {
                 Some(((*name_ref(x)).clone(), Some(Type::Bottom)))
             }
-            Type::TVar(_) => Some((
+            Type::Param(_) => Some((
                 ExprKind::BinOp {
                     op: BinOp::Add,
                     lhs: name_ref(x),
@@ -670,8 +670,8 @@ fn rigid_probe(l: &LambdaExpr, mode: RigidProbe) -> Option<(Expr, Option<Type>)>
                 if ft.vargs.is_none()
                     && ft.args.len() == 1
                     && ft.args[0].is_positional()
-                    && matches!(&ft.args[0].typ, Type::TVar(tv)
-                        if !ft.quantifiers.contains(&tv.name)) =>
+                    && matches!(&ft.args[0].typ, Type::Param(name)
+                        if !ft.quantifiers.contains(name)) =>
             {
                 Some((call(name_ref(x), vec![(None, one())]), None))
             }
@@ -1521,8 +1521,8 @@ pub(super) fn mono_reuse(
         // holds the variable is then refused, at the definition
         let positional = |a: &&Arg| matches!(a.kind, ArgKind::Positional);
         let first = l.args.iter().find(positional).and_then(|a| a.constraint.as_ref());
-        let shared = l.constraints.iter().any(|(tv, _)| {
-            let named = |t: &Type| names(t, &tv.name);
+        let shared = l.constraints.iter().any(|(name, _)| {
+            let named = |t: &Type| names(t, name);
             first.is_some_and(named)
                 && l.args
                     .iter()

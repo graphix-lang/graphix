@@ -80,6 +80,8 @@ pub(super) struct Input<'a> {
     pub(super) printed_data: bool,
     /// Parsing a `.gxi` interface or a dynamic module's `sig { .. }`.
     pub(super) in_sig: bool,
+    /// Nesting depth of `fn(...) -> ...` types currently being parsed.
+    pub(super) fn_depth: usize,
     pub(super) g: State,
     /// Lookaheads and probes in progress, whose expressions what follows
     /// them may read again.
@@ -131,6 +133,7 @@ impl<'a> Input<'a> {
             at: Mark::start(),
             printed_data,
             in_sig,
+            fn_depth: 0,
             g: State::new(mode),
             speculating: 0,
             memo: LPooled::take(),

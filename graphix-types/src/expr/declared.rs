@@ -11,7 +11,7 @@ use crate::{
     stack::ensure_sufficient,
     typ::{FnArgKind, FnType, TVar, Type},
 };
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use anyhow::{Result, anyhow};
 use arcstr::{ArcStr, literal};
 use poolshark::local::LPooled;
@@ -23,9 +23,9 @@ fn only_head_tvars(t: &Type, head_vars: &[ArcStr]) -> bool {
     if head_vars.is_empty() {
         return t.tvar_free();
     }
-    let mut tvars: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
-    t.collect_tvars(&mut tvars);
-    tvars.keys().all(|k| head_vars.iter().any(|h| h == k))
+    let mut names: LPooled<AHashSet<ArcStr>> = LPooled::take();
+    t.collect_param_names(&mut names);
+    names.iter().all(|k| head_vars.iter().any(|h| h == k))
 }
 
 /// Fill a lambda's missing parameter, return, and throws annotations
@@ -93,7 +93,7 @@ fn annotate_lambda_expr(
     };
     let constraints = match fill_constraints {
         true => {
-            let mut c = sig.constraint_view();
+            let mut c = sig.param_bounds();
             if !c.is_empty() {
                 changed = true;
                 Arc::from_iter(c.drain(..))
@@ -102,17 +102,17 @@ fn annotate_lambda_expr(
             }
         }
         false if !head_vars.is_empty() => {
-            let mut extra: LPooled<Vec<(TVar, Type)>> = sig
-                .constraint_view()
+            let mut extra: LPooled<Vec<(ArcStr, Type)>> = sig
+                .param_bounds()
                 .drain(..)
-                .filter(|(tv, _)| {
-                    head_vars.iter().any(|h| h == &tv.name)
-                        && !l.constraints.iter().any(|(c, _)| c.name == tv.name)
+                .filter(|(name, _)| {
+                    head_vars.iter().any(|h| h == name)
+                        && !l.constraints.iter().any(|(c, _)| c == name)
                 })
                 .collect();
             if !extra.is_empty() {
                 changed = true;
-                let mut out: LPooled<Vec<(TVar, Type)>> =
+                let mut out: LPooled<Vec<(ArcStr, Type)>> =
                     l.constraints.iter().cloned().collect();
                 out.extend(extra.drain(..));
                 Arc::from_iter(out.drain(..))
@@ -196,8 +196,15 @@ pub fn annotate_lambda(value: &Expr, sig: &FnType, head_vars: &[ArcStr]) -> Expr
 pub fn method_sig_at(sig: &FnType, target: &Type) -> FnType {
     let mut ours: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
     sig.collect_tvars_through_bounds(&mut ours);
+    let mut param_names: LPooled<AHashSet<ArcStr>> = LPooled::take();
+    sig.for_each_type(&mut |t| t.collect_param_names(&mut param_names));
+    for (q, b) in sig.bounds.iter() {
+        param_names.insert(q.clone());
+        b.collect_param_names(&mut param_names);
+    }
+    param_names.extend(ours.keys().cloned());
     let mut names: LPooled<Vec<ArcStr>> =
-        ours.keys().filter(|n| n.as_str() != "self").cloned().collect();
+        param_names.drain().filter(|n| n.as_str() != "self").collect();
     names.sort_unstable();
     let own =
         FnType { quantifiers: Arc::from_iter(names.iter().cloned()), ..sig.clone() };
@@ -280,7 +287,7 @@ fn declared_builtin(value: &Expr, sig: &FnType) -> Result<Expr> {
             l.vargs = sig.vargs.clone().map(Some)
         }
         if l.constraints.is_empty() {
-            l.constraints = Arc::from_iter(sig.constraint_view().drain(..))
+            l.constraints = Arc::from_iter(sig.param_bounds().drain(..))
         }
         e.kind = ExprKind::Lambda(Arc::new(l))
     }
@@ -362,8 +369,9 @@ fn fn_sig(sig: &Sig, env: Option<&Env>, t: &Type) -> Option<Gc<FnType>> {
                         } else {
                             let mut known: LPooled<AHashMap<ArcStr, Type>> =
                                 LPooled::take();
-                            for ((tv, _), arg) in td.params.iter().zip(tr.params.iter()) {
-                                known.insert(tv.name.clone(), arg.clone());
+                            for ((name, _), arg) in td.params.iter().zip(tr.params.iter())
+                            {
+                                known.insert(name.clone(), arg.clone());
                             }
                             Some(body.replace_tvars(&known))
                         }
@@ -470,7 +478,7 @@ fn annotate_val_lambda(
 fn is_monomorphic_val(t: &Type, may_be_trait: &impl Fn(&Type) -> bool) -> bool {
     fn go(t: &Type, may_be_trait: &impl Fn(&Type) -> bool) -> bool {
         ensure_sufficient(|| match t {
-            Type::TVar(_) | Type::Hole => false,
+            Type::TVar(_) | Type::Param(_) | Type::Hole => false,
             Type::Fn(ft) => {
                 ft.quantifiers.is_empty()
                     && !ft.args.iter().any(|a| may_be_trait(&a.typ))

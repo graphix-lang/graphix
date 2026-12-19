@@ -16,7 +16,7 @@ use crate::{
     },
     prune::ReadStamp,
     typ::{
-        TVar, Type,
+        Type,
         bounds::{self, Solving},
         tvar::{AtLevel, InTask, Level, new_task},
     },
@@ -837,7 +837,7 @@ impl TypeDef {
         spec: Arc<Expr>,
         scope: &Scope,
         name: &Name,
-        params: &Arc<[(TVar, Option<Type>)]>,
+        params: &Arc<[(ArcStr, Option<Type>)]>,
         body: &TypeDefBody,
     ) -> Result<Node> {
         let (params, body) = Type::reset_typedef_tvars(params, body);

@@ -7,12 +7,12 @@ fn fnlabeled_default_type_distinguishes_distinct_named_tvars() {
     let Type::Fn(ref ft) = parsed else {
         panic!("expected fn type");
     };
-    let FnArgKind::Labeled { default: Some(DefaultType::Of(Type::TVar(d))), .. } =
+    let FnArgKind::Labeled { default: Some(DefaultType::Of(Type::Param(d))), .. } =
         &ft.args[0].kind
     else {
         panic!("expected DefaultType::Of('b), got {:?}", ft.args[0].kind);
     };
-    assert_eq!(&*d.name, "b");
+    assert_eq!(&**d, "b");
 
     let parsed_arr = parse_type("fn(?#x: Array<'a> = Array<'b>) -> i64").unwrap();
     let Type::Fn(ref ft_arr) = parsed_arr else {

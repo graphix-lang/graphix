@@ -815,12 +815,12 @@ pub(super) fn eta_dispatcher(
                 apart
             }
         };
-        renamed.insert(n.clone(), Type::TVar(TVar::empty_generic(own)));
+        renamed.insert(n.clone(), Type::Param(own));
     }
-    let constraints: SmallVec<[(TVar, Type); 2]> = view
+    let constraints: SmallVec<[(ArcStr, Type); 2]> = view
         .iter()
         .filter_map(|(tv, bound)| match renamed.get(&tv.name) {
-            Some(Type::TVar(r)) => Some((r.clone(), bound.replace_tvars(&renamed))),
+            Some(Type::Param(r)) => Some((r.clone(), bound.replace_tvars(&renamed))),
             _ => None,
         })
         .collect();

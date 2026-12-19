@@ -8,7 +8,7 @@ mod type_ops;
 
 use decl::{DECLARED, HELD, prints_held};
 use order::{Ground, keep_judgment};
-use task::{TASK, count_write, gated, lower_in, union_member};
+use task::{TASK, gated, lower_in, union_member};
 
 pub(crate) use decl::{Declared, Message};
 pub use decl::{Declaring, HeldQuantifiers};
@@ -36,7 +36,7 @@ use crate::{
     AddrSet, Gc, GcSlice, LambdaId,
     env::{Bind, Env},
     expr::{ModPath, Origin},
-    gc::{GcOnceLock, GcRwLock, Trace},
+    gc::{GcOnceLock, Trace},
     image,
     stack::ensure_sufficient,
     typ::{
@@ -58,7 +58,7 @@ use std::{
     cmp::Ordering,
     fmt::{self, Debug},
     hash::Hash,
-    mem::{self, ManuallyDrop},
+    mem::ManuallyDrop,
     ops::Deref,
     sync::atomic::{self, AtomicU64},
 };
@@ -601,13 +601,6 @@ impl fmt::Display for BoundAt<'_> {
     }
 }
 
-#[derive(Debug, Trace)]
-pub(crate) struct LateLink {
-    #[trace(ignore)]
-    pub(crate) id: TVarId,
-    pub(crate) cell: CellRef,
-}
-
 /// How a `TVar` reaches its binding cell. Marked `cyclic` so `Type::is_acyclic()`
 /// stays exact as an O(1) "contains no TVar" predicate for all traversal fast paths.
 #[derive(Debug)]
@@ -616,9 +609,6 @@ pub(crate) enum TVarTarget {
     Direct { id: TVarId, cell: CellRef },
     /// Image-decoded variable whose cell is installed once by [`TVar::init_cell`].
     Once { id: TVarId, cell: GcOnceLock<CellRef> },
-    /// Forward-referenced quantifier written in a signature's bounds before its
-    /// declaration (`ParseDepth::quantifiers_end`), re-pointed via [`TVar::point_at`].
-    Late(GcRwLock<LateLink>),
     /// Immutable template variable for closed `.gxi` schemes: unbound,
     /// `Level::Generic`, `CellFact::Closed`, with zero `CellLock` allocation
     /// and lock-free reads.
@@ -640,7 +630,6 @@ unsafe impl Trace for TVarTarget {
         match self {
             Self::Direct { cell, .. } => cell.trace(visitor),
             Self::Once { cell, .. } => cell.trace(visitor),
-            Self::Late(lock) => lock.trace(visitor),
             Self::Frozen { constraints, .. } => constraints.trace(visitor),
         }
     }
@@ -1026,19 +1015,6 @@ impl TVar {
         Self::from_parts(name, TVarId::new(), CellRef::new(CellLock::new(cell)))
     }
 
-    /// A forward-referenced variable created while parsing signature bounds
-    /// before its declaration (`ParseDepth::quantifiers_end`).
-    pub(crate) fn empty_waiting(name: ArcStr) -> Self {
-        let cell = TCell { level: Level::GENERIC, ..TCell::default() };
-        Self(ManuallyDrop::new(Gc::new(TVarInner {
-            name,
-            target: TVarTarget::Late(GcRwLock::new(LateLink {
-                id: TVarId::new(),
-                cell: CellRef::new(CellLock::new(cell)),
-            })),
-        })))
-    }
-
     /// An immutable template variable for a closed scheme.
     pub(crate) fn from_frozen(
         name: ArcStr,
@@ -1081,10 +1057,6 @@ impl TVar {
                 *id,
                 cell.get().expect("uninitialized decoded TVar").clone(),
             ),
-            TVarTarget::Late(lock) => {
-                let link = lock.read();
-                TVarImage::Cell(link.id, link.cell.clone())
-            }
             TVarTarget::Frozen { id, cell_id, constraints, .. } => {
                 TVarImage::Frozen { id: *id, cell_id: *cell_id, constraints }
             }
@@ -1248,23 +1220,6 @@ impl TVar {
         }
     }
 
-    /// Point this handle at `other`'s cell: a variable a parse wrote by a
-    /// name before it knew which variable the name is, whose own cell
-    /// holds nothing yet ([`super::fntyp::ParseDepth::quantifiers_end`]).
-    pub(crate) fn point_at(&self, other: &TVar) {
-        let (id, cell) = other.parts();
-        let TVarTarget::Late(lock) = &self.0.target else {
-            unreachable!("point_at called on non-waiting TVar");
-        };
-        count_write();
-        let old = {
-            let mut l = lock.write();
-            l.id = id;
-            mem::replace(&mut l.cell, cell)
-        };
-        drop(old);
-    }
-
     /// The wrapper's id.
     #[inline]
     pub(crate) fn tvar_id(&self) -> TVarId {
@@ -1272,7 +1227,6 @@ impl TVar {
             TVarTarget::Direct { id, .. }
             | TVarTarget::Once { id, .. }
             | TVarTarget::Frozen { id, .. } => *id,
-            TVarTarget::Late(lock) => lock.read().id,
         }
     }
 
@@ -1282,10 +1236,6 @@ impl TVar {
             TVarTarget::Direct { id, cell } => (*id, cell.clone()),
             TVarTarget::Once { id, cell } => {
                 (*id, cell.get().expect("uninitialized decoded TVar").clone())
-            }
-            TVarTarget::Late(lock) => {
-                let link = lock.read();
-                (link.id, link.cell.clone())
             }
             TVarTarget::Frozen { .. } => unreachable!("parts() called on frozen TVar"),
         }
@@ -1304,10 +1254,6 @@ impl TVar {
             TVarTarget::Once { cell, .. } => {
                 f(cell.get().expect("uninitialized decoded TVar"))
             }
-            TVarTarget::Late(lock) => {
-                let link = lock.read();
-                f(&link.cell)
-            }
             TVarTarget::Frozen { .. } => {
                 unreachable!("with_cell() called on frozen TVar")
             }
@@ -1321,7 +1267,6 @@ impl TVar {
             TVarTarget::Once { cell, .. } => {
                 cell.get().expect("uninitialized decoded TVar").clone()
             }
-            TVarTarget::Late(lock) => lock.read().cell.clone(),
             TVarTarget::Frozen { .. } => unreachable!("cell() called on frozen TVar"),
         }
     }
@@ -2124,7 +2069,6 @@ impl TVar {
             TVarTarget::Once { cell, .. } => {
                 cell.get().expect("uninitialized decoded TVar").addr()
             }
-            TVarTarget::Late(lock) => lock.read().cell.addr(),
             TVarTarget::Frozen { cell_id, .. } => *cell_id,
         }
     }

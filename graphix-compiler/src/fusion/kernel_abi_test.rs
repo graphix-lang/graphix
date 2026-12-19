@@ -93,7 +93,7 @@ fn typed(defs: &[(String, String)], name: &str) -> (crate::env::Env, Type) {
         let params = params.trim_end_matches('>').split(',').map(str::trim);
         let params = params
             .filter(|p| !p.is_empty())
-            .map(|p| (TVar::empty_named(ArcStr::from(p.trim_start_matches('\''))), None));
+            .map(|p| (ArcStr::from(p.trim_start_matches('\'')), None));
         env.deftype(
             &ModPath::root(),
             name,
@@ -517,7 +517,7 @@ fn same_named_distinct_typedefs_do_not_collide_in_abi_caches() {
         .deftype(
             &root,
             "Id",
-            Arc::from_iter([(id_p.clone(), None)]),
+            Arc::from_iter([(id_p.name.clone(), None)]),
             &crate::expr::TypeDefBody::Alias(Type::TVar(id_p)),
             true,
             None,

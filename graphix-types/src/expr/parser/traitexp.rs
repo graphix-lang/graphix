@@ -10,8 +10,9 @@ use crate::{
         Attr, Comments, Doc, Eol, Expr, ExprKind, ImplExpr, ImplHead, ModPath, Name,
         StructurePattern, TraitExpr, TraitMethod, WrittenPath,
     },
-    typ::{FnArgKind, TVar, Type},
+    typ::{FnArgKind, Type},
 };
+use arcstr::ArcStr;
 use poolshark::local::LPooled;
 use triomphe::Arc;
 
@@ -161,12 +162,12 @@ fn impl_head(i: &mut Input) -> R<ImplHead> {
     i.spaces();
     let target = typ(i)?;
     let mut params = params.unwrap_or_else(LPooled::take);
-    let tvs: Arc<[TVar]> = Arc::from_iter(params.iter().map(|(tv, _)| tv.clone()));
-    if !distinct(tvs.iter().map(|tv| &tv.name)) {
+    let tvs: Arc<[ArcStr]> = Arc::from_iter(params.iter().map(|(n, _)| n.clone()));
+    if !distinct(tvs.iter()) {
         return Err(i.refuse(at_params, "duplicate impl type variable"));
     }
     let mut constraints =
-        flatten_bounds(params.drain(..).filter_map(|(tv, b)| b.map(|b| (tv, b))));
+        flatten_bounds(params.drain(..).filter_map(|(n, b)| b.map(|b| (n, b))));
     Ok(ImplHead {
         trait_name,
         trait_at,

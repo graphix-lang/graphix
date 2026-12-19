@@ -1019,6 +1019,7 @@ impl CallSite {
             throws,
             explicit_throws: false,
             quantifiers: TArc::from_iter([]),
+            bounds: GcSlice::from_iter([]),
             lambda_ids: Default::default(),
         };
         let raised = handler

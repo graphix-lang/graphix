@@ -559,19 +559,23 @@ fn opaque(t: &Type) -> bool {
 
 /// Whether the written type `t` names the variable `name`.
 fn names(t: &Type, name: &str) -> bool {
-    let mut found = matches!(t, Type::TVar(tv) if &*tv.name == name);
+    let mut found = matches!(t, Type::Param(n) if &**n == name)
+        || matches!(t, Type::TVar(tv) if &*tv.name == name);
+    if let Type::Fn(ft) = t {
+        found |= ft.bounds.iter().any(|(_, b)| names(b, name));
+    }
     t.for_each_child(&mut |c| found |= names(c, name));
     found
 }
 
 /// The variables `l` declares that its signature holds: one a parameter,
 /// the return or the throws names, or the bound of one held.
-fn held_constraints(l: &LambdaExpr) -> Arc<[(TVar, Type)]> {
+fn held_constraints(l: &LambdaExpr) -> Arc<[(ArcStr, Type)]> {
     let written = || {
         let args = l.args.iter().filter_map(|a| a.constraint.as_ref());
         args.chain(l.vargs.iter().flatten()).chain(&l.rtype).chain(&l.throws)
     };
-    let name = |i: usize| &*l.constraints[i].0.name;
+    let name = |i: usize| &*l.constraints[i].0;
     let mut held: Vec<bool> =
         (0..l.constraints.len()).map(|i| written().any(|t| names(t, name(i)))).collect();
     while let Some(i) = (0..held.len()).find(|i| {

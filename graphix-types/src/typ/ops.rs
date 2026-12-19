@@ -141,6 +141,7 @@ impl SeedMemo {
             Type::Bottom
             | Type::Any
             | Type::Primitive(_)
+            | Type::Param(_)
             | Type::Hole
             | Type::Bound(_) => (true, u32::MAX),
             Type::TVar(tv) => self.visit_node(tv.cell_addr(), |memo| {
@@ -186,6 +187,26 @@ impl SeedMemo {
                     None => step(self),
                 }
             }
+            Type::Fn(ft) => {
+                let children = |memo: &mut Self| {
+                    let (mut ok, mut low) = (true, u32::MAX);
+                    ft.for_each_type(&mut |c| {
+                        let (co, cl) = memo.visit_type(c, env);
+                        ok &= co;
+                        low = low.min(cl);
+                    });
+                    for (_, c) in ft.bounds.iter() {
+                        let (co, cl) = memo.visit_type(c, env);
+                        ok &= co;
+                        low = low.min(cl);
+                    }
+                    (ok, low)
+                };
+                match node_addr(t) {
+                    Some(node) => self.visit_node(node, children),
+                    None => children(self),
+                }
+            }
             t => {
                 let children = |memo: &mut Self| {
                     let (mut ok, mut low) = (true, u32::MAX);
@@ -220,6 +241,7 @@ impl Type {
             Type::Bottom
             | Type::Any
             | Type::Primitive(_)
+            | Type::Param(_)
             | Type::TVar(_)
             | Type::Hole
             | Type::Bound(_) => ControlFlow::Continue(()),
@@ -339,6 +361,7 @@ impl Type {
         }
         crate::stack::ensure_sufficient(|| match self {
             Type::TVar(tv) if &*tv.name == "self" => true,
+            Type::Param(name) if &**name == "self" => true,
             t => {
                 let mut found = false;
                 t.for_each_child(&mut |c| found |= c.mentions_self());
@@ -364,6 +387,7 @@ impl Type {
     ) -> bool {
         ensure_sufficient(|| match self {
             Type::TVar(tv) => taken && &*tv.name == "self",
+            Type::Param(name) => taken && &**name == "self",
             Type::Fn(ft) => {
                 ft.bound_mentions_self()
                     || ft.args.iter().any(|a| a.typ.self_taken_in(env, !taken, seen))
@@ -429,7 +453,13 @@ impl Type {
             (Type::Abstract { id: a, .. }, Type::Abstract { id: b, .. }) => a == b,
             (Type::Ref(a), Type::Ref(b)) => a.scope == b.scope && a.name == b.name,
             (Type::App(f, _), Type::App(g, _)) => {
-                matches!((&**f, &**g), (Type::TVar(f), Type::TVar(g)) if f.name == g.name)
+                matches!(
+                    (&**f, &**g),
+                    (Type::TVar(f), Type::TVar(g)) if f.name == g.name
+                ) || matches!(
+                    (&**f, &**g),
+                    (Type::Param(f), Type::Param(g)) if f == g
+                )
             }
             _ => false,
         }
@@ -511,6 +541,7 @@ impl Type {
             Type::Bottom
             | Type::Any
             | Type::Primitive(_)
+            | Type::Param(_)
             | Type::TVar(_)
             | Type::Hole
             | Type::Bound(_) => None,
@@ -617,11 +648,15 @@ impl Type {
     /// type. A trait uses one form throughout.
     pub(crate) fn self_shape(&self, applied: &mut bool, bare: &mut bool) {
         ensure_sufficient(|| match self {
-            Type::App(c, a) if matches!(&**c, Type::TVar(tv) if &*tv.name == "self") => {
+            Type::App(c, a)
+                if matches!(&**c, Type::TVar(tv) if &*tv.name == "self")
+                    || matches!(&**c, Type::Param(n) if &**n == "self") =>
+            {
                 *applied = true;
                 a.self_shape(applied, bare)
             }
             Type::TVar(tv) if &*tv.name == "self" => *bare = true,
+            Type::Param(n) if &**n == "self" => *bare = true,
             t => t.for_each_child(&mut |c| c.self_shape(applied, bare)),
         })
     }
@@ -770,7 +805,15 @@ impl Type {
     /// tvar-free type's identity is stable, so it can key a cache.
     pub fn tvar_free(&self) -> bool {
         ensure_sufficient(|| match self {
-            Type::TVar(_) => false,
+            Type::TVar(_) | Type::Param(_) => false,
+            Type::Fn(ft) => {
+                ft.try_for_each_type(&mut |c| match c.tvar_free() {
+                    true => ControlFlow::Continue(()),
+                    false => ControlFlow::Break(()),
+                })
+                .is_continue()
+                    && ft.bounds.iter().all(|(_, b)| b.tvar_free())
+            }
             t => t
                 .try_for_each_child(&mut |c| {
                     if c.tvar_free() {
@@ -853,7 +896,10 @@ impl Type {
                     tv.cell_above().iter().for_each(|c| go(c, seen, f))
                 }
                 Type::TVar(_) => (),
-                Type::Fn(ft) => ft.for_each_type(&mut |t| go(t, seen, f)),
+                Type::Fn(ft) => {
+                    ft.for_each_type(&mut |t| go(t, seen, f));
+                    ft.bounds.iter().for_each(|(_, c)| go(c, seen, f));
+                }
                 t => t.for_each_child(&mut |c| go(c, seen, f)),
             })
         }
@@ -1100,7 +1146,7 @@ impl Type {
                 }
                 self.active.push(key);
                 let formals: SmallVec<[ArcStr; 4]> =
-                    r.params.iter().map(|(tv, _)| tv.name.clone()).collect();
+                    r.params.iter().map(|(name, _)| name.clone()).collect();
                 let mut params = smallvec![false; r.params.len()];
                 let mut child_hit_cycle = false;
                 let direct =
@@ -1130,7 +1176,7 @@ impl Type {
                             (r.clone(), s.clone())
                         };
                         let formals: SmallVec<[ArcStr; 4]> =
-                            r.params.iter().map(|(tv, _)| tv.name.clone()).collect();
+                            r.params.iter().map(|(name, _)| name.clone()).collect();
                         let mut next_params = prev.params.clone();
                         let mut dummy = false;
                         let next_direct = prev.direct.or(self.eval(
@@ -1512,7 +1558,7 @@ impl Type {
                 Some(filled) => ensure_sufficient(|| filled.with_deref(f)),
                 None => f(Some(self)),
             },
-            Self::Hole | Self::Bound(_) => f(Some(self)),
+            Self::Param(_) | Self::Hole | Self::Bound(_) => f(Some(self)),
             Self::Bottom
             | Self::Abstract { .. }
             | Self::Any
@@ -1547,6 +1593,7 @@ impl Type {
             | Type::Ref(_)
             | Type::Fn(_)
             | Type::Set(_)
+            | Type::Param(_)
             | Type::TVar(_)
             | Type::Error(_)
             | Type::Array(_)
@@ -1690,7 +1737,7 @@ impl Type {
                 if !scheme && !ft.quantifiers.is_empty() {
                     bail!("{QUANTIFIED_FN}")
                 }
-                for (_, c) in ft.constraint_view().iter() {
+                for (_, c) in ft.param_bounds().iter() {
                     c.check_bound(env)?;
                 }
                 let mut quantifiers: LPooled<Vec<ArcStr>> =
@@ -1768,6 +1815,7 @@ impl Type {
                     throws,
                     explicit_throws: ft.explicit_throws,
                     quantifiers: Arc::from_iter(quantifiers.drain(..)),
+                    bounds: ft.bounds.clone(),
                     lambda_ids: ft.lambda_ids.clone(),
                 };
                 if ctors.is_empty() {
@@ -1808,7 +1856,7 @@ impl Type {
         scope: &ModPath,
         copies: &mut AHashMap<usize, TVar>,
     ) -> Type {
-        let mut copies = Copies::Cells(copies);
+        let mut copies = Copies::Cells(copies, LPooled::take());
         self.scope_refs_int(Some(scope), &mut copies).unwrap_or_else(|| self.clone())
     }
 
@@ -1849,6 +1897,7 @@ impl Type {
         copies: &mut Copies,
     ) -> Option<Type> {
         match self {
+            Type::Param(name) => Some(Type::TVar(copies.param(name))),
             Type::TVar(tv) => {
                 if let Some(copy) = copies.get(tv) {
                     // a bound written at any occurrence of a name is the

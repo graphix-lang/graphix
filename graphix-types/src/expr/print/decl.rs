@@ -65,8 +65,8 @@ impl TypeDefExpr {
         write!(f, "type {}", self.name)?;
         if !self.params.is_empty() {
             write!(f, "<")?;
-            for (i, (tv, ct)) in self.params.iter().enumerate() {
-                write!(f, "{tv}")?;
+            for (i, (name, ct)) in self.params.iter().enumerate() {
+                write!(f, "'{name}")?;
                 if let Some(ct) = ct {
                     write!(f, ": {ct}")?;
                 }
@@ -226,11 +226,11 @@ impl fmt::Display for ImplHead {
         write!(f, "impl")?;
         if !self.params.is_empty() {
             write!(f, "<")?;
-            for (i, tv) in self.params.iter().enumerate() {
-                write!(f, "{tv}")?;
+            for (i, name) in self.params.iter().enumerate() {
+                write!(f, "'{name}")?;
                 let mut first = true;
-                for (ctv, c) in self.constraints.iter() {
-                    if ctv.name == tv.name {
+                for (cname, c) in self.constraints.iter() {
+                    if cname == name {
                         write!(f, "{}{c}", if first { ": " } else { " + " })?;
                         first = false;
                     }

@@ -98,9 +98,9 @@ pub(crate) fn display_holding(typ: &Type, held: &[TVar]) -> CompactString {
 /// `type Counter = Abstract<..>` when it is hidden.
 pub(crate) fn typedef_decl(name: &str, td: &TypeDef) -> CompactString {
     let mut decl = format_compact!("type {name}");
-    for (i, (tv, bound)) in td.params().iter().enumerate() {
+    for (i, (name, bound)) in td.params().iter().enumerate() {
         decl.push_str(if i == 0 { "<" } else { ", " });
-        let _ = write!(decl, "{tv}");
+        let _ = write!(decl, "'{name}");
         if let Some(bound) = bound {
             let _ = write!(decl, ": {bound}");
         }

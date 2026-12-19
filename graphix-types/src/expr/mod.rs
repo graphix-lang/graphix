@@ -2,7 +2,7 @@ use crate::{
     Gc, PRINT_FLAGS, PrintFlag, SourcePosition,
     expr::print::{PrettyBuf, PrettyDisplay},
     list, rep,
-    typ::{FnType, Mutability, TVar, Type},
+    typ::{FnType, Mutability, Type},
 };
 use arcstr::{ArcStr, literal};
 pub use binop::BinOp;
@@ -285,7 +285,7 @@ pub enum PlaceAccess<'a> {
 #[pack(unwrapped)]
 pub struct TypeDefExpr {
     pub name: Name,
-    pub params: Arc<[(TVar, Option<Type>)]>,
+    pub params: Arc<[(ArcStr, Option<Type>)]>,
     pub body: TypeDefBody,
     pub notes: TypeNotes,
 }
@@ -349,8 +349,8 @@ pub struct ImplHead {
     pub trait_name: ModPath,
     /// Where each segment of `trait_name` was written.
     pub trait_at: WrittenPath,
-    pub params: Arc<[TVar]>,
-    pub constraints: Arc<[(TVar, Type)]>,
+    pub params: Arc<[ArcStr]>,
+    pub constraints: Arc<[(ArcStr, Type)]>,
     pub target: Type,
 }
 
@@ -682,7 +682,7 @@ pub struct LambdaExpr {
     pub args: Arc<[Arg]>,
     pub vargs: Option<Option<Type>>,
     pub rtype: Option<Type>,
-    pub constraints: Arc<[(TVar, Type)]>,
+    pub constraints: Arc<[(ArcStr, Type)]>,
     pub throws: Option<Type>,
     pub body: LambdaBody,
 }
@@ -1751,7 +1751,7 @@ impl Expr {
                 lowered
             }
             ExprKind::Lambda(l) => {
-                l.constraints.iter().any(|(tv, _)| crate::is_lowered(&tv.name))
+                l.constraints.iter().any(|(name, _)| crate::is_lowered(name))
             }
             ExprKind::Connect { name, .. } => {
                 Path::basename(&name.0).is_some_and(crate::is_lowered)

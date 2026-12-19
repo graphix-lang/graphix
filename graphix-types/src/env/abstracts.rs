@@ -2,7 +2,7 @@ use super::{Env, InputTables};
 use crate::{
     AddrSet, GcSlice,
     expr::ModPath,
-    typ::{AbstractId, ResolvedRef, TVar, Type, variance},
+    typ::{AbstractId, ResolvedRef, Type, variance},
 };
 use ahash::AHashMap;
 use arcstr::ArcStr;
@@ -142,7 +142,7 @@ pub struct AbstractRep {
     pub scope: ModPath,
     pub name: ArcStr,
     /// The formals and their bounds, as the definition declares them.
-    pub params: Arc<[(TVar, Option<Type>)]>,
+    pub params: Arc<[(ArcStr, Option<Type>)]>,
     pub rep: Type,
     /// The definition is exported, so the constructor is usable
     /// wherever the type is; otherwise only inside `scope`.
@@ -214,7 +214,7 @@ impl AbstractRep {
     /// the formals and satisfied by the widened parameters.
     pub fn widest_holds_each(&self, env: &Env) -> bool {
         let formals: SmallVec<[ArcStr; 4]> =
-            self.params.iter().map(|(tv, _)| tv.name.clone()).collect();
+            self.params.iter().map(|(name, _)| name.clone()).collect();
         if !variance::covariant_in(env, &self.rep, &formals) {
             return false;
         }
@@ -240,7 +240,7 @@ impl AbstractRep {
     fn formals(&self, params: &[Type]) -> LPooled<AHashMap<ArcStr, Type>> {
         self.params
             .iter()
-            .map(|(tv, _)| tv.name.clone())
+            .map(|(name, _)| name.clone())
             .zip(params.iter().cloned())
             .collect()
     }

@@ -791,6 +791,7 @@ impl Callback {
                     throws: Type::Bottom,
                     explicit_throws: false,
                     quantifiers: Arc::from_iter([]),
+                    bounds: GcSlice::from_iter([]),
                     lambda_ids: Default::default(),
                 })
             }
@@ -816,6 +817,7 @@ impl Callback {
                     throws: union_elems(throws),
                     explicit_throws,
                     quantifiers: Arc::from_iter([]),
+                    bounds: GcSlice::from_iter([]),
                     lambda_ids: Default::default(),
                 })
             }

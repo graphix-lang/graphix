@@ -400,7 +400,9 @@ impl Type {
             (t0, Type::App(c, a)) => {
                 Self::app_could_match(c, a, env, |f| t0.could_match_int(env, hist, f))
             }
-            (Type::Hole, _)
+            (Type::Param(_), _)
+            | (_, Type::Param(_))
+            | (Type::Hole, _)
             | (_, Type::Hole)
             | (Type::Bound(_), _)
             | (_, Type::Bound(_)) => Ok(self == t),

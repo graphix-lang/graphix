@@ -352,7 +352,7 @@ impl Checker {
                 (rep.clone(), Some(ArcStr::from(name.as_str())))
             }
         };
-        let params = td.params.iter().map(|(tv, _)| tv.name.clone()).collect();
+        let params = td.params.iter().map(|(name, _)| name.clone()).collect();
         let def = TypeDef {
             module: module.to_string(),
             params,
@@ -407,8 +407,8 @@ impl Checker {
     /// read in the innermost scope; and the variable in the target's hole,
     /// where it is a constructor (`Array<'_>`).
     fn impl_head(&mut self, head: &ImplHead, module: &str) -> Result<(Ty, Option<Var>)> {
-        for (tv, c) in head.constraints.iter() {
-            if let Ty::Var(v) | Ty::Rigid(v) = self.tvar(tv, module, true)? {
+        for (name, c) in head.constraints.iter() {
+            if let Ty::Var(v) | Ty::Rigid(v) = self.param(name, true) {
                 self.bound(v, c, module)?
             }
         }
@@ -581,15 +581,13 @@ impl Checker {
         r
     }
 
-    /// The variable a written name stands for; `own` where the innermost
-    /// definition declares it, whatever an enclosing one calls by that name.
-    fn tvar(&mut self, tv: &TVar, module: &str, own: bool) -> Result<Ty> {
+    fn param(&mut self, name: &ArcStr, own: bool) -> Ty {
         let found = match own {
-            true => self.tvs.last().unwrap().tvs.get(&tv.name),
-            false => self.tvs.iter().rev().find_map(|s| s.tvs.get(&tv.name)),
+            true => self.tvs.last().unwrap().tvs.get(name),
+            false => self.tvs.iter().rev().find_map(|s| s.tvs.get(name)),
         };
         if let Some(t) = found {
-            return Ok(t.clone());
+            return t.clone();
         }
         let (level, rigid) = {
             let s = self.tvs.last().unwrap();
@@ -597,9 +595,22 @@ impl Checker {
         };
         let v = self.s.fresh(level, Kind::Single);
         let t = if rigid { Ty::Rigid(v) } else { Ty::Var(v) };
-        self.tvs.last_mut().unwrap().tvs.insert(tv.name.clone(), t.clone());
-        for c in tv.cell_above() {
-            self.bound(v, &c, module)?
+        self.tvs.last_mut().unwrap().tvs.insert(name.clone(), t.clone());
+        t
+    }
+
+    /// The variable a written name stands for; `own` where the innermost
+    /// definition declares it, whatever an enclosing one calls by that name.
+    fn tvar(&mut self, tv: &TVar, module: &str, own: bool) -> Result<Ty> {
+        let already = match own {
+            true => self.tvs.last().unwrap().tvs.contains_key(&tv.name),
+            false => self.tvs.iter().rev().any(|s| s.tvs.contains_key(&tv.name)),
+        };
+        let t = self.param(&tv.name, own);
+        if !already && let Ty::Var(v) | Ty::Rigid(v) = t {
+            for c in tv.cell_above() {
+                self.bound(v, &c, module)?
+            }
         }
         Ok(t)
     }
@@ -740,6 +751,7 @@ impl Checker {
             Type::Ref(r) => self.named(&parts(&r.name), &r.params, module)?,
             Type::Fn(ft) => Ty::Fn(Rc::new(self.conv_fn(ft, module)?)),
             Type::Set(ts) => union(all(self, ts)?.iter().cloned()),
+            Type::Param(name) => self.param(name, false),
             Type::TVar(tv) => self.tvar(tv, module, false)?,
             Type::Error(t) => Ty::Error(Rc::new(self.conv(t, module)?)),
             Type::Array(t) => Ty::Array(Rc::new(self.conv(t, module)?)),
@@ -770,6 +782,13 @@ impl Checker {
                         _ => None,
                     })
                 }
+                (Type::Param(n), Some((target, hole))) if &**n == "self" => {
+                    let arg = self.conv(arg, module)?;
+                    target.map(&mut |t| match t {
+                        Ty::Var(v) if *v == hole => Some(arg.clone()),
+                        _ => None,
+                    })
+                }
                 _ => unsupported("type application")?,
             },
             Type::Hole => match self.hole {
@@ -781,6 +800,11 @@ impl Checker {
     }
 
     fn conv_fn(&mut self, ft: &FnType, module: &str) -> Result<FnTy> {
+        for (name, c) in ft.bounds.iter() {
+            if let Ty::Var(v) | Ty::Rigid(v) = self.param(name, false) {
+                self.bound(v, c, module)?
+            }
+        }
         let mut args = vec![];
         for a in ft.args.iter() {
             let (label, optional) = match &a.kind {
@@ -1290,8 +1314,8 @@ impl Checker {
             let w = self.conv(written, "")?;
             self.s.constrain(&throws, &w)?
         }
-        for (tv, c) in l.constraints.iter() {
-            match self.tvar(tv, "", true)? {
+        for (name, c) in l.constraints.iter() {
+            match self.param(name, true) {
                 Ty::Var(v) | Ty::Rigid(v) => self.bound(v, c, "")?,
                 _ => (),
             }

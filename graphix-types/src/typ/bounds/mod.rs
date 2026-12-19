@@ -1188,9 +1188,10 @@ pub(in crate::typ) fn bottom_below(
 /// a writable reference, a function's argument, another abstract type or a
 /// named type (whose variance this does not look into). `reads` is false
 /// below a place that is not read-only.
-fn read_only(t: &Type, formal: &TVar, reads: bool) -> bool {
+fn read_only(t: &Type, formal: &ArcStr, reads: bool) -> bool {
     ensure_sufficient(|| match t {
-        Type::TVar(v) if v.same_cell(formal) || v.name == formal.name => reads,
+        Type::Param(name) if name == formal => reads,
+        Type::TVar(v) if v.name == *formal => reads,
         Type::TVar(v) => match v.binding() {
             Some(b) => read_only(&b, formal, reads),
             None => true,
@@ -1421,7 +1422,7 @@ fn rep(env: &Env, id: &AbstractId, params: &[Type]) -> Option<Type> {
         .params
         .iter()
         .zip(params.iter())
-        .map(|((formal, _), p)| (formal.name.clone(), p.clone()))
+        .map(|((formal, _), p)| (formal.clone(), p.clone()))
         .collect();
     Some(made.rep.replace_tvars(&at))
 }

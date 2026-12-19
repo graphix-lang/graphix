@@ -549,7 +549,7 @@ pub(crate) fn probes_with_types(
             let Some(t) = b.typ.as_ref().filter(|t| t.tvar_free()) else { continue };
             let td = ExprKind::TypeDef(Arc::new(TypeDefExpr {
                 name: Name::from(TYP),
-                params: Arc::from_iter(std::iter::empty::<(TVar, Option<Type>)>()),
+                params: Arc::from_iter(std::iter::empty::<(ArcStr, Option<Type>)>()),
                 body: TypeDefBody::Alias(t.clone()),
                 notes: Default::default(),
             }))
@@ -705,7 +705,7 @@ fn written(t: &Type, names: &mut Vec<(TVar, Type)>) -> Option<Type> {
                     return Some(n.clone());
                 }
                 let name = format_compact!("tm__{}", names.len());
-                let n = Type::TVar(TVar::empty_named(name.as_str().into()));
+                let n = Type::Param(name.as_str().into());
                 names.push((c, n.clone()));
                 Some(n)
             }

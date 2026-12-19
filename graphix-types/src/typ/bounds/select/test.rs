@@ -936,7 +936,7 @@ fn blind_parameterized_abstract_and_partial_struct_refused_order_independently()
     env.deftype(
         &ModPath::root(),
         "W",
-        triomphe::Arc::from_iter([(param.clone(), None)]),
+        triomphe::Arc::from_iter([(param.name.clone(), None)]),
         &TypeDefBody::Abstract(Some(Type::TVar(param))),
         true,
         None,
@@ -1162,7 +1162,7 @@ fn same_params_bool_alias_and_leaks_form_siblings_and_array_prim() {
     env.deftype(
         &ModPath::root(),
         "W",
-        triomphe::Arc::from_iter([(param.clone(), None)]),
+        triomphe::Arc::from_iter([(param.name.clone(), None)]),
         &TypeDefBody::Abstract(Some(Type::TVar(param))),
         true,
         None,

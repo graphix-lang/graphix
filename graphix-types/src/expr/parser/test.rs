@@ -6,7 +6,7 @@ use crate::{
         ModuleKind, SelectExpr, SigKind, StructExpr, StructurePattern, TypeDefBody,
         UseItem, WrittenAt, print::PrettyDisplay,
     },
-    typ::{DefaultType, FnArgKind, FnArgType, Mutability, TVar, Type, TypeRef},
+    typ::{DefaultType, FnArgKind, FnArgType, Mutability, Type, TypeRef},
 };
 use arcstr::literal;
 use netidx_value::Typ;
@@ -1494,15 +1494,13 @@ fn typed_array() {
                 comments: Default::default(),
                 kind: ArgKind::Positional,
                 pattern: StructurePattern::Bind("a".into()),
-                constraint: Some(Type::Array(Gc::new(Type::TVar(TVar::empty_named(
-                    "a".into(),
-                ))))),
+                constraint: Some(Type::Array(Gc::new(Type::Param("a".into())))),
                 pos: Default::default(),
             }]),
             vargs: None,
             constraints: Arc::from_iter([]),
             throws: None,
-            rtype: Some(Type::TVar(TVar::empty_named("a".into()))),
+            rtype: Some(Type::Param("a".into())),
             body: LambdaBody::Expr(refx("a")),
         }))
         .to_expr_nopos(),

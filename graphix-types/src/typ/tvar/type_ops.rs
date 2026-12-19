@@ -617,6 +617,49 @@ impl Type {
         go(self, addr, &mut LPooled::take())
     }
 
+    /// Every free syntactic parameter or type variable name occurring in `self`
+    /// (excluding each nested `FnType`'s own quantifiers, walking `FnType::bounds`).
+    pub fn collect_param_names(&self, out: &mut AHashSet<ArcStr>) {
+        fn go(
+            t: &Type,
+            hidden: &mut SmallVec<[ArcStr; 4]>,
+            out: &mut AHashSet<ArcStr>,
+            seen: &mut AHashSet<usize>,
+        ) {
+            if t.is_tvar_free() {
+                return;
+            }
+            ensure_sufficient(|| match t {
+                Type::Param(name) => {
+                    if !hidden.contains(name) {
+                        out.insert(name.clone());
+                    }
+                }
+                Type::TVar(tv) => {
+                    if !hidden.contains(&tv.name) {
+                        out.insert(tv.name.clone());
+                    }
+                }
+                Type::Fn(ft) => {
+                    let depth = hidden.len();
+                    hidden.extend(ft.quantifiers.iter().cloned());
+                    ft.for_each_type(&mut |c| go(c, hidden, out, seen));
+                    for (_, b) in ft.bounds.iter() {
+                        go(b, hidden, out, seen);
+                    }
+                    hidden.truncate(depth);
+                }
+                t if hidden.is_empty()
+                    && node_addr(t).is_some_and(|n| !seen.insert(n)) =>
+                {
+                    ()
+                }
+                t => t.for_each_child(&mut |c| go(c, hidden, out, seen)),
+            })
+        }
+        go(self, &mut SmallVec::new(), out, &mut LPooled::take());
+    }
+
     pub fn collect_tvars(&self, known: &mut AHashMap<ArcStr, TVar>) {
         if self.is_tvar_free() {
             return;
@@ -664,6 +707,9 @@ impl Type {
         seen: &mut AHashSet<usize>,
     ) {
         ensure_sufficient(|| match self {
+            Type::Param(name) => {
+                out.insert(name.clone());
+            }
             Type::TVar(tv) => {
                 out.insert(tv.name.clone());
                 if seen.insert(tv.cell_addr()) {
@@ -678,7 +724,10 @@ impl Type {
             t if node_addr(t).is_some_and(|n| !seen.insert(n)) => (),
             Type::Fn(ft) => {
                 out.extend(ft.quantifiers.iter().cloned());
-                ft.for_each_type(&mut |t| t.names_held(out, seen))
+                ft.for_each_type(&mut |t| t.names_held(out, seen));
+                for (_, c) in ft.bounds.iter() {
+                    c.names_held(out, seen);
+                }
             }
             t => t.for_each_child(&mut |c| c.names_held(out, seen)),
         })
@@ -792,6 +841,13 @@ impl Type {
             return Ok(());
         }
         ensure_sufficient(|| match self {
+            Type::Param(name) => {
+                if !declared.contains(name) {
+                    bail!("undeclared type variable '{name}")
+                } else {
+                    Ok(())
+                }
+            }
             Type::TVar(tv) => {
                 if !declared.contains(&tv.name) {
                     bail!("undeclared type variable '{}'", tv.name)
@@ -800,10 +856,13 @@ impl Type {
                 }
             }
             // a fn type's own quantifiers are declared within it
-            Type::Fn(ft) if !ft.quantifiers.is_empty() => {
+            Type::Fn(ft) if !ft.quantifiers.is_empty() || !ft.bounds.is_empty() => {
                 let mut inner: LPooled<AHashSet<ArcStr>> = LPooled::take();
                 inner.extend(declared.iter().cloned());
                 inner.extend(ft.quantifiers.iter().cloned());
+                for (_, b) in ft.bounds.iter() {
+                    b.check_tvars_declared(&inner)?;
+                }
                 Type::Fn(ft.clone()).check_parts_declared(&inner)
             }
             t => t.check_parts_declared(declared),
@@ -916,20 +975,18 @@ impl Type {
     /// with their alias topology: what [`crate::env::Env::deftype`] aliases
     /// and freezes in place, shared across epochs through [`crate::env::BlockTypes`].
     pub fn reset_typedef_tvars(
-        params: &[(TVar, Option<Type>)],
+        params: &[(ArcStr, Option<Type>)],
         body: &TypeDefBody,
-    ) -> (Arc<[(TVar, Option<Type>)]>, TypeDefBody) {
+    ) -> (Arc<[(ArcStr, Option<Type>)]>, TypeDefBody) {
         let mut known: LPooled<AHashMap<usize, TVar>> = LPooled::take();
         let mut copy = |t: &Type| {
             t.reset_tvars_int(&mut known, Fresh::Copy).unwrap_or_else(|| t.clone())
         };
-        let params = Arc::from_iter(params.iter().map(|(tv, bound)| {
-            let tv = match &copy(&Type::TVar(tv.clone())) {
-                Type::TVar(tv) => tv.clone(),
-                _ => unreachable!("a variable copies to a variable"),
-            };
-            (tv, bound.as_ref().map(&mut copy))
-        }));
+        let params = Arc::from_iter(
+            params
+                .iter()
+                .map(|(name, bound)| (name.clone(), bound.as_ref().map(&mut copy))),
+        );
         let body = match body {
             TypeDefBody::Alias(t) => TypeDefBody::Alias(copy(t)),
             TypeDefBody::Abstract(rep) => TypeDefBody::Abstract(rep.as_ref().map(copy)),
@@ -1179,6 +1236,7 @@ impl Type {
         fresh: &mut AHashMap<usize, TVar>,
     ) -> Option<Type> {
         ensure_sufficient(|| match self {
+            Type::Param(name) => s.known.get(name).cloned(),
             Type::TVar(tv) => {
                 Some(match s.known.get(&tv.name) {
                     Some(t) => t.clone(),
@@ -1206,6 +1264,11 @@ impl Type {
                             None => q.clone(),
                         };
                     f.quantifiers = f.quantifiers.iter().map(renamed).collect();
+                    if !f.bounds.is_empty() {
+                        f.bounds = GcSlice::from_iter(
+                            f.bounds.iter().map(|(q, b)| (renamed(q), b.clone())),
+                        );
+                    }
                 }
                 f.lambda_ids = ft.lambda_ids.instantiate();
                 Some(Type::Fn(Gc::new(f)))

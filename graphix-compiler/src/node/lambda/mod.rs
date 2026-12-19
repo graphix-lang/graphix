@@ -118,17 +118,16 @@ impl Lambda {
         let ctor_bound = |tc: &Type| {
             Type::is_ctor_trait_bound(&ctx.env, &tc.scope_refs(&scope.lexical))
         };
-        for (tv, tc) in l.constraints.iter() {
-            let bounds = || l.constraints.iter().filter(|(t, _)| t.name == tv.name);
+        for (name, tc) in l.constraints.iter() {
+            let bounds = || l.constraints.iter().filter(|(n, _)| n == name);
             if !ctor_bound(tc)
-                || ctors.iter().any(|(n, _)| *n == tv.name)
+                || ctors.iter().any(|(n, _)| n == name)
                 || !bounds().all(|(_, tc)| ctor_bound(tc))
             {
                 continue;
             }
-            let elem =
-                TVar::empty_named(format_compact!("{}#elem", tv.name).as_str().into());
-            ctors.push((tv.name.clone(), Type::TVar(elem)));
+            let elem = TVar::empty_named(format_compact!("{name}#elem").as_str().into());
+            ctors.push((name.clone(), Type::TVar(elem)));
         }
         let signature = l.args.iter().filter_map(|a| a.constraint.as_ref());
         let signature = signature
@@ -146,7 +145,7 @@ impl Lambda {
         let mut names: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
         enclosing_tvars(ctx, &mut names);
         names.retain(|name, _| {
-            !l.constraints.iter().any(|(tv, _)| tv.name == *name)
+            !l.constraints.iter().any(|(n, _)| n == name)
                 && !ctors
                     .iter()
                     .any(|(_, e)| matches!(e, Type::TVar(e) if e.name == *name))
@@ -156,8 +155,8 @@ impl Lambda {
         let mut constraints: LPooled<Vec<_>> = l
             .constraints
             .iter()
-            .map(|(tv, tc)| {
-                let tv = match &Type::TVar(tv.clone())
+            .map(|(name, tc)| {
+                let tv = match &Type::Param(name.clone())
                     .scope_refs_named(&scope.lexical, &mut names)
                 {
                     Type::TVar(tv) => tv.clone(),

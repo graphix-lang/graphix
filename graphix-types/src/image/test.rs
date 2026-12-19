@@ -849,7 +849,7 @@ mod decode_tests {
         env.deftype(
             &core,
             "ErrChain",
-            Arc::from_iter([(param, None)]),
+            Arc::from_iter([(param.name.clone(), None)]),
             &TypeDefBody::Alias(body),
             true,
             None,

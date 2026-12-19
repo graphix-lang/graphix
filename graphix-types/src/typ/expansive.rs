@@ -19,10 +19,7 @@ use crate::{
     env::Env,
     expr::ModPath,
     stack::ensure_sufficient,
-    typ::{
-        AbstractId, AppKey, Peeked, ResolvedRef, TVar, Type, TypeDefId, TypeRef,
-        node_addr,
-    },
+    typ::{AbstractId, AppKey, Peeked, ResolvedRef, Type, TypeDefId, TypeRef, node_addr},
 };
 use ahash::{AHashMap, AHashSet};
 use arcstr::ArcStr;
@@ -33,12 +30,12 @@ use triomphe::Arc;
 pub(crate) enum Expansive {
     Regular,
     /// The parameter whose flow returns to it under a constructor.
-    Grows(TVar),
+    Grows(ArcStr),
     /// The parameter whose flow returns to it through nothing but
     /// applications of the alias named, which no walk looks through.
-    Through(TVar, ModPath, Blind),
+    Through(ArcStr, ModPath, Blind),
     /// The parameter whose declared bound reaches this typedef recursively.
-    CyclicBound(TVar),
+    CyclicBound(ArcStr),
     /// A name the body reaches is not defined yet.
     Unknown,
 }
@@ -77,7 +74,7 @@ enum Key {
     Abstract(AbstractId),
 }
 
-type Params = Arc<[(TVar, Option<Type>)]>;
+type Params = Arc<[(ArcStr, Option<Type>)]>;
 type DefRef = std::sync::Arc<ResolvedRef>;
 
 /// A definition a walk reached. Its nodes are its parameters, from
@@ -164,7 +161,7 @@ impl<'a> Flow<'a> {
         let Def { params, body, .. } = &self.defs[d];
         let (params, body) = (params.clone(), body.clone());
         let formals: LPooled<Vec<ArcStr>> =
-            params.iter().map(|(f, _)| f.name.clone()).collect();
+            params.iter().map(|(f, _)| f.clone()).collect();
         self.walk(d, &formals, &body);
         for (_, bound) in params.iter() {
             if let Some(bound) = bound {
@@ -480,8 +477,7 @@ pub(crate) fn through_aliases(
     if params.is_empty() {
         return None;
     }
-    let formals: LPooled<Vec<ArcStr>> =
-        params.iter().map(|(f, _)| f.name.clone()).collect();
+    let formals: LPooled<Vec<ArcStr>> = params.iter().map(|(f, _)| f.clone()).collect();
     Aliases::new(env, &formals).stored(name, body)
 }
 
@@ -502,6 +498,7 @@ pub(super) fn definition(tr: &TypeRef, env: &Env) -> Named {
 /// The formal `arg` is, when it is one bare.
 fn bare_formal(arg: &Type) -> Option<ArcStr> {
     match arg {
+        Type::Param(name) => Some(name.clone()),
         Type::TVar(tv) => match tv.binding() {
             Some(b) => bare_formal(&b),
             None => Some(tv.name.clone()),
@@ -518,6 +515,7 @@ fn passes_formal(args: &[Type], formals: &[ArcStr]) -> bool {
 
 pub(super) fn holds_formal(t: &Type, f: &ArcStr) -> bool {
     ensure_sufficient(|| match t {
+        Type::Param(name) => name == f,
         Type::TVar(tv) => match tv.binding() {
             Some(b) => holds_formal(&b, f),
             None => &tv.name == f,
@@ -537,7 +535,7 @@ pub(super) fn holds_formal(t: &Type, f: &ArcStr) -> bool {
 /// one's own walk is a part of this one.
 /// Whether any parameter bound of `def` reaches `def` itself (through typedef
 /// bodies, other typedef parameter bounds, or abstract representations).
-fn cyclic_param_bound(env: &Env, def: &DefRef) -> Option<Result<TVar, ()>> {
+fn cyclic_param_bound(env: &Env, def: &DefRef) -> Option<Result<ArcStr, ()>> {
     struct Walk<'a> {
         env: &'a Env,
         target_def: TypeDefId,
@@ -625,7 +623,7 @@ fn cyclic_param_bound(env: &Env, def: &DefRef) -> Option<Result<TVar, ()>> {
         _ => None,
     };
     let mut unknown = false;
-    for (tv, bound) in def.params().iter() {
+    for (name, bound) in def.params().iter() {
         let Some(bound) = bound else { continue };
         let mut walk = Walk {
             env,
@@ -636,7 +634,7 @@ fn cyclic_param_bound(env: &Env, def: &DefRef) -> Option<Result<TVar, ()>> {
             unknown: false,
         };
         if walk.reaches(bound) {
-            return Some(Ok(tv.clone()));
+            return Some(Ok(name.clone()));
         }
         unknown |= walk.unknown;
     }

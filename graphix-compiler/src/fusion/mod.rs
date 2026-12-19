@@ -263,6 +263,7 @@ fn identity(t: &Type) -> Option<(Identity, Type)> {
         | Type::Any
         | Type::Primitive(_)
         | Type::Abstract { .. }
+        | Type::Param(_)
         | Type::Hole
         | Type::Bound(_) => return None,
     };

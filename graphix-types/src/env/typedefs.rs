@@ -45,7 +45,7 @@ pub struct TypeDef {
 }
 
 impl TypeDef {
-    pub fn params(&self) -> &Arc<[(TVar, Option<Type>)]> {
+    pub fn params(&self) -> &Arc<[(ArcStr, Option<Type>)]> {
         self.def.params()
     }
 
@@ -365,14 +365,6 @@ fn rep_changed(env: &Env, name: &str, old: &Type) -> CompactString {
     )
 }
 
-/// Whether a definition's formals are the cells a compile wrote: a block
-/// compiled again declares its live definition, whose formals are the
-/// first compile's.
-fn same_formals(def: &[(TVar, Option<Type>)], written: &[(TVar, Option<Type>)]) -> bool {
-    def.len() == written.len()
-        && def.iter().zip(written).all(|((a, _), (b, _))| a.same_cell(b))
-}
-
 fn non_contractive(name: &str) -> String {
     format!(
         "recursive type {name} refers back to itself through unions and aliases \
@@ -381,16 +373,16 @@ fn non_contractive(name: &str) -> String {
     )
 }
 
-fn expansive(name: &str, param: &TVar) -> String {
+fn expansive(name: &str, param: &str) -> String {
     format!(
-        "recursive type {name} grows its parameter {param} as it recurses: {param} \
+        "recursive type {name} grows its parameter '{param} as it recurses: '{param} \
          comes back wrapped in a constructor, so {name} unfolds to ever larger types \
          and no check over it ends; a recursive type must pass its parameters on \
          unwrapped"
     )
 }
 
-fn expansive_through(name: &str, param: &TVar, alias: &ModPath, why: Blind) -> String {
+fn expansive_through(name: &str, param: &str, alias: &ModPath, why: Blind) -> String {
     let why = match why {
         Blind::Late => {
             format!("is not defined above the type that applies it: define {alias} first")
@@ -401,7 +393,7 @@ fn expansive_through(name: &str, param: &TVar, alias: &ModPath, why: Blind) -> S
         ),
     };
     format!(
-        "recursive type {name} passes its parameter {param} back to itself through \
+        "recursive type {name} passes its parameter '{param} back to itself through \
          {alias}, which {why}"
     )
 }
@@ -424,13 +416,13 @@ impl std::error::Error for AppliedLate {}
 /// scoped to `scope`, where the definition is.
 #[doc(hidden)]
 pub fn scope_params(
-    params: &[(TVar, Option<Type>)],
+    params: &[(ArcStr, Option<Type>)],
     scope: &ModPath,
-) -> Arc<[(TVar, Option<Type>)]> {
+) -> Arc<[(ArcStr, Option<Type>)]> {
     Arc::from_iter(
         params
             .iter()
-            .map(|(tv, tc)| (tv.clone(), tc.as_ref().map(|t| t.scope_refs(scope)))),
+            .map(|(name, tc)| (name.clone(), tc.as_ref().map(|t| t.scope_refs(scope)))),
     )
 }
 
@@ -440,7 +432,7 @@ impl Env {
         &mut self,
         scope: &ModPath,
         name: &str,
-        params: Arc<[(TVar, Option<Type>)]>,
+        params: Arc<[(ArcStr, Option<Type>)]>,
         body: &TypeDefBody,
         public: bool,
         doc: Option<ArcStr>,
@@ -463,7 +455,7 @@ impl Env {
         &mut self,
         scope: &ModPath,
         name: &str,
-        params: Arc<[(TVar, Option<Type>)]>,
+        params: Arc<[(ArcStr, Option<Type>)]>,
         body: &TypeDefBody,
         pos: SourcePosition,
         decl: SourcePosition,
@@ -477,7 +469,7 @@ impl Env {
         &mut self,
         scope: &ModPath,
         name: &str,
-        params: Arc<[(TVar, Option<Type>)]>,
+        params: Arc<[(ArcStr, Option<Type>)]>,
         body: &TypeDefBody,
         site: TypeDefSite,
         defer: bool,
@@ -495,8 +487,8 @@ impl Env {
         // a parameter's name, wherever the definition writes it, is the
         // parameter
         let mut known: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
-        for (tv, _) in params.iter() {
-            known.entry(tv.name.clone()).or_insert_with(|| tv.clone());
+        for (p, _) in params.iter() {
+            known.entry(p.clone()).or_insert_with(|| TVar::empty_generic(p.clone()));
         }
         let (typ, rep, own_of_load) = match body {
             TypeDefBody::Alias(typ) => (
@@ -506,7 +498,7 @@ impl Env {
             ),
             TypeDefBody::Abstract(rep) => {
                 let formals = GcSlice::from_iter(
-                    params.iter().map(|(tv, _)| Type::TVar(tv.clone())),
+                    params.iter().map(|(p, _)| Type::TVar(known[p].clone())),
                 );
                 let site = self.module_site(scope);
                 let id = AbstractId::declared_unnamed(
@@ -530,9 +522,9 @@ impl Env {
                 (typ, rep, own_of_load)
             }
         };
-        let params: Arc<[(TVar, Option<Type>)]> =
-            Arc::from_iter(params.iter().map(|(tv, tc)| {
-                (tv.clone(), tc.as_ref().map(|t| t.scope_refs_named(scope, &mut known)))
+        let params: Arc<[(ArcStr, Option<Type>)]> =
+            Arc::from_iter(params.iter().map(|(p, tc)| {
+                (p.clone(), tc.as_ref().map(|t| t.scope_refs_named(scope, &mut known)))
             }));
         for b in params.iter().filter_map(|(_, b)| b.as_ref()) {
             b.check_bound(self)?;
@@ -543,9 +535,9 @@ impl Env {
         for t in rep.iter().chain(params.iter().filter_map(|(_, tc)| tc.as_ref())) {
             t.collect_tvars(&mut used);
         }
-        for (tv, _) in params.iter() {
-            if !declared.insert(tv.name.clone()) {
-                bail!("duplicate type variable {tv} in definition of {name}");
+        for (p, _) in params.iter() {
+            if !declared.insert(p.clone()) {
+                bail!("duplicate type variable '{p} in definition of {name}");
             }
         }
         for (_, t) in params.iter() {
@@ -558,9 +550,9 @@ impl Env {
         if let Some(rep) = &rep {
             rep.check_tvars_declared(&declared)?;
         }
-        for (tv, _) in params.iter() {
-            if !used.contains_key(&tv.name) {
-                bail!("unused type parameter {tv} in definition of {name}")
+        for (p, _) in params.iter() {
+            if !used.contains_key(p) {
+                bail!("unused type parameter '{p} in definition of {name}")
             }
         }
         if self.ide.is_lsp() {
@@ -584,19 +576,8 @@ impl Env {
         } else {
             (new(), Arc::new(AtomicBool::new(false)))
         };
-        let written = match &rep {
-            Some(r) if !same_formals(def.params(), &params) => {
-                let formals: LPooled<AHashMap<ArcStr, Type>> = def
-                    .params()
-                    .iter()
-                    .map(|(tv, _)| (tv.name.clone(), Type::TVar(tv.clone())))
-                    .collect();
-                Some(r.replace_tvars(&formals))
-            }
-            r => r.clone(),
-        };
         let td_def = def.clone();
-        let td = TypeDef { def, rep: written, doc, seeded };
+        let td = TypeDef { def, rep: rep.clone(), doc, seeded };
         let ide_td = self.ide.is_lsp().then(|| td.clone());
         let defs = self.lexical.typedefs.get_or_default_cow(scope.clone());
         defs.insert_cow(name.into(), td);
@@ -709,10 +690,9 @@ impl Env {
         let guarded = self.typedef_guard(name, typ, def)?;
         match crate::typ::expansive::expansive(self, def) {
             Expansive::Grows(param) => bail!("{}", expansive(name, &param)),
-            Expansive::CyclicBound(param) => bail!(
-                "recursive type {name} names itself in the bound of '{}",
-                param.name
-            ),
+            Expansive::CyclicBound(param) => {
+                bail!("recursive type {name} names itself in the bound of '{param}")
+            }
             Expansive::Through(param, alias, why) => {
                 let told = expansive_through(name, &param, &alias, why);
                 match why {
@@ -744,7 +724,7 @@ impl Env {
     fn rep_unchanged(
         &self,
         old: &AbstractRep,
-        params: &[(TVar, Option<Type>)],
+        params: &[(ArcStr, Option<Type>)],
         rep: &Type,
     ) -> bool {
         if old.params.len() != params.len()
@@ -756,13 +736,20 @@ impl Env {
         {
             return false;
         }
-        let shape = |params: &[(TVar, Option<Type>)], rep: &Type| {
+        let shape = |params: &[(ArcStr, Option<Type>)], rep: &Type| {
+            let mut formals: LPooled<AHashMap<ArcStr, Type>> = LPooled::take();
+            let mut tvs: SmallVec<[Type; 4]> = SmallVec::with_capacity(params.len());
+            for (name, _) in params.iter() {
+                let tv = Type::TVar(TVar::empty_generic(name.clone()));
+                formals.insert(name.clone(), tv.clone());
+                tvs.push(tv);
+            }
             Type::Tuple(GcSlice::from_iter(
-                params
-                    .iter()
-                    .map(|(tv, _)| Type::TVar(tv.clone()))
-                    .chain(params.iter().filter_map(|(_, b)| b.clone()))
-                    .chain([rep.clone()]),
+                tvs.into_iter()
+                    .chain(params.iter().filter_map(|(_, b)| {
+                        b.as_ref().map(|b| b.replace_tvars(&formals))
+                    }))
+                    .chain([rep.replace_tvars(&formals)]),
             ))
         };
         let (was, now) = (shape(&old.params, &old.rep), shape(params, rep));
@@ -1006,9 +993,11 @@ impl Env {
         for (name, body) in defs {
             let (name, params) = name.split_once('<').unwrap_or((name, ""));
             let params = params.trim_end_matches('>').split(',').map(str::trim);
-            let params = Arc::from_iter(params.filter(|p| !p.is_empty()).map(|p| {
-                (TVar::empty_named(ArcStr::from(p.trim_start_matches('\''))), None)
-            }));
+            let params = Arc::from_iter(
+                params
+                    .filter(|p| !p.is_empty())
+                    .map(|p| (ArcStr::from(p.trim_start_matches('\'')), None)),
+            );
             env.deftype(
                 &root,
                 name,

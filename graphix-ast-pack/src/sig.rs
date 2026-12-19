@@ -268,8 +268,7 @@ impl<'a> Traits<'a> {
     fn declared(&self, im: &ImplExpr) -> Option<Vec<Expr>> {
         let name = Path::basename(&im.head.trait_name.0)?;
         let [t] = self.0.get(name)?.as_slice() else { return None };
-        let head_vars: Vec<ArcStr> =
-            im.head.params.iter().map(|tv| tv.name.clone()).collect();
+        let head_vars: Vec<ArcStr> = im.head.params.iter().cloned().collect();
         let methods = im.methods.iter().map(|m| {
             let ExprKind::Bind(b) = &m.kind else { return m.clone() };
             let decl = b

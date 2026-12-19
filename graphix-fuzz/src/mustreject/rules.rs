@@ -11,7 +11,7 @@ use graphix_compiler::{
         BindExpr, Expr, ExprKind, ImplExpr, ImplHead, LambdaBody, LambdaExpr, ModuleKind,
         Name, Sig, StructurePattern, TraitExpr, TypeDefBody, TypeDefExpr, parser,
     },
-    typ::{Bound, DefaultType, FnArgKind, Mutability, TVar, Type, TypeRef},
+    typ::{Bound, DefaultType, FnArgKind, Mutability, Type, TypeRef},
 };
 use netidx_core::path::Path;
 use netidx_value::Typ;
@@ -38,11 +38,11 @@ fn disjoint_prim(t: &Type) -> Option<Typ> {
 
 /// The first positional parameter `x: 'a` of `l` typed directly by a type
 /// variable.
-fn top_tvar_param(l: &LambdaExpr) -> Option<(&Name, &TVar)> {
+fn top_tvar_param(l: &LambdaExpr) -> Option<(&Name, &ArcStr)> {
     l.args.iter().filter(|a| !a.kind.is_labeled()).find_map(|a| {
         let StructurePattern::Bind(x) = &a.pattern else { return None };
-        let Some(Type::TVar(tv)) = a.constraint.as_ref() else { return None };
-        Some((x, tv))
+        let Some(Type::Param(name)) = a.constraint.as_ref() else { return None };
+        Some((x, name))
     })
 }
 
@@ -108,7 +108,7 @@ pub(super) fn escape_mut(root: &Expr, cap: usize, out: &mut Vec<RejectProbe>) {
             0 => ("let tm__0 = never()".to_string(), format!("tm__0 <- &mut {}", x.name)),
             _ => (
                 "type Tm__0<'p> = fn('p) -> i64; let tm__0 = never()".to_string(),
-                format!("let tm__1: Tm__0<'{}> = |tm__2| 0; tm__0 <- tm__1", tv.name),
+                format!("let tm__1: Tm__0<'{}> = |tm__2| 0; tm__0 <- tm__1", tv),
             ),
         };
         let Some(prefix) = parse_stmts(&prefix_src) else { continue };
@@ -164,7 +164,7 @@ pub(super) fn variance_coerce(
             continue;
         }
         let TypeDefBody::Alias(body) = &td.body else { continue };
-        let pname = &*td.params[0].0.name;
+        let pname = &*td.params[0].0;
         let coerce = match body {
             Type::Fn(ft) if ft.quantifiers.is_empty() => {
                 let in_opt_param = ft.args.iter().any(|a| {
@@ -311,7 +311,7 @@ pub(super) fn qop_no_error(
         let unguarded = l
             .constraints
             .iter()
-            .filter(|(c, _)| c.name == tv.name)
+            .filter(|(c, _)| c == tv)
             .all(|(_, bound)| allows_error(bound));
         let in_typedef = l
             .args
@@ -319,7 +319,7 @@ pub(super) fn qop_no_error(
             .filter_map(|a| a.constraint.as_ref())
             .chain(&l.rtype)
             .chain(&l.throws)
-            .any(|t| tvar_in_ref(t, &tv.name));
+            .any(|t| tvar_in_ref(t, tv));
         if !unguarded || in_typedef {
             continue;
         }
@@ -337,7 +337,7 @@ pub(super) fn qop_no_error(
                 format!(
                     "let tm__0 = {{ catch(tm__e) 0; let tm__1: ['{}, Error<`Tm__0>] = {}; \
                      tm__1? }}",
-                    tv.name, x.name
+                    tv, x.name
                 ),
             ),
             _ => (
@@ -346,7 +346,7 @@ pub(super) fn qop_no_error(
                     "let tm__0 = {{ catch(tm__e) 0; let tm__1: Tm__0<'{}> = {}; \
                      let tm__2 = never(); tm__2 <- error(`Tm__0); tm__2 <- tm__1; \
                      tm__2? }}",
-                    tv.name, x.name
+                    tv, x.name
                 ),
             ),
         };
@@ -603,7 +603,10 @@ pub(super) fn trait_bound_args(
 fn is_hole_trait(t: &TraitExpr) -> bool {
     fn has_self_app(ty: &Type) -> bool {
         match ty {
-            Type::App(c, _) => matches!(&**c, Type::TVar(tv) if &*tv.name == "self"),
+            Type::App(c, _) => {
+                matches!(&**c, Type::Param(n) if &**n == "self")
+                    || matches!(&**c, Type::TVar(tv) if &*tv.name == "self")
+            }
             _ => {
                 let mut found = false;
                 ty.for_each_child(&mut |c| found |= has_self_app(c));
@@ -755,10 +758,11 @@ fn make_expansive(ty: &Type, tname: &str, params: &[ArcStr], done: &mut bool) ->
     if let Type::Ref(tr) = ty
         && Path::basename(&tr.name.0) == Some(tname)
         && tr.params.len() == params.len()
-        && let Some(k) =
-            tr.params.iter().enumerate().position(
-                |(j, arg)| matches!(arg, Type::TVar(tv) if tv.name == params[j]),
-            )
+        && let Some(k) = tr
+            .params
+            .iter()
+            .enumerate()
+            .position(|(j, arg)| matches!(arg, Type::Param(n) if *n == params[j]))
     {
         *done = true;
         let mut new_params: LPooled<Vec<Type>> = tr.params.iter().cloned().collect();
@@ -804,8 +808,7 @@ pub(super) fn non_contractive(
             continue;
         }
         let TypeDefBody::Alias(body) = &td.body else { continue };
-        let pnames: Vec<ArcStr> =
-            td.params.iter().map(|(tv, _)| tv.name.clone()).collect();
+        let pnames: Vec<ArcStr> = td.params.iter().map(|(n, _)| n.clone()).collect();
         let mut done = false;
         let grown = make_expansive(body, td.name.as_str(), &pnames, &mut done);
         if !done {
@@ -910,7 +913,7 @@ pub(super) fn abstract_cast(
             continue;
         }
         let TypeDefBody::Abstract(Some(rep)) = &td.body else { continue };
-        if !names(rep, &td.params[0].0.name) {
+        if !names(rep, &td.params[0].0) {
             continue;
         }
         let src = format!("impl Cast for {}<fn(i64) -> i64> {{}}", td.name);

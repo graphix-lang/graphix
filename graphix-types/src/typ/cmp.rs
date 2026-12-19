@@ -1,4 +1,6 @@
-use super::{Bound, FnType, Lazy, RefTarget, Resolution, Type, TypeRef, node_addr, tag};
+use super::{
+    Bound, FnType, Lazy, Mutability, RefTarget, Resolution, Type, TypeRef, node_addr,
+};
 use crate::{Gc, GcSlice, env::Env, stack::ensure_sufficient};
 use ahash::{AHashMap, AHashSet};
 use poolshark::local::LPooled;
@@ -284,6 +286,7 @@ impl Type {
                 matches!(other, Type::Bound(Bound::TomlData))
             }
             (Type::Primitive(a), _) => matches!(other, Type::Primitive(b) if a == b),
+            (Type::Param(a), _) => matches!(other, Type::Param(b) if a == b),
             _ => ensure_sufficient(|| self.eq_composite_with(other, rc, memo)),
         }
     }
@@ -411,6 +414,7 @@ impl Type {
             Type::Bound(Bound::JsonData) => matches!(other, Type::Bound(Bound::JsonData)),
             Type::Bound(Bound::TomlData) => matches!(other, Type::Bound(Bound::TomlData)),
             Type::Primitive(a) => matches!(other, Type::Primitive(b) if a == b),
+            Type::Param(a) => matches!(other, Type::Param(b) if a == b),
             Type::Ref(a) => match other {
                 Type::Ref(b) => {
                     if Gc::ptr_eq(a, b) {
@@ -558,37 +562,39 @@ impl Type {
         self.hash_with(state, FilledRef)
     }
 
-    /// The variant's position in declaration order (its image tag).
+    /// The variant's position in declaration order.
     fn rank(&self) -> u8 {
         match self {
-            Type::Bottom => tag::BOTTOM,
-            Type::Any => tag::ANY,
-            Type::Primitive(_) => tag::PRIMITIVE,
-            Type::Ref(_) => tag::REF,
-            Type::Fn(_) => tag::FN,
-            Type::Set(_) => tag::SET,
-            Type::TVar(_) => tag::TVAR,
-            Type::Error(_) => tag::ERROR,
-            Type::Array(_) => tag::ARRAY,
-            Type::List(_) => tag::LIST,
-            Type::ByRef(m, _) => m.tag(),
-            Type::Tuple(_) => tag::TUPLE,
-            Type::Struct(_) => tag::STRUCT,
-            Type::Variant(..) => tag::VARIANT,
-            Type::Map { .. } => tag::MAP,
-            Type::Abstract { .. } => tag::ABSTRACT,
-            Type::App(..) => tag::APP,
-            Type::Hole => tag::HOLE,
-            Type::Bound(Bound::Concrete) => tag::CONCRETE,
-            Type::Bound(Bound::Data) => tag::DATA,
-            Type::Bound(Bound::Function) => tag::FUNCTION,
-            Type::Bound(Bound::Singleton) => tag::SINGLETON,
-            Type::Bound(Bound::OneNumber) => tag::ONE_NUMBER,
-            Type::Bound(Bound::NoError) => tag::NO_ERROR,
-            Type::Bound(Bound::Discernible) => tag::DISCERNIBLE,
-            Type::Bound(Bound::Ordered) => tag::ORDERED,
-            Type::Bound(Bound::JsonData) => tag::JSON_DATA,
-            Type::Bound(Bound::TomlData) => tag::TOML_DATA,
+            Type::Bottom => 0,
+            Type::Any => 1,
+            Type::Primitive(_) => 2,
+            Type::Ref(_) => 3,
+            Type::Fn(_) => 4,
+            Type::Set(_) => 5,
+            Type::Param(_) => 6,
+            Type::TVar(_) => 7,
+            Type::Error(_) => 8,
+            Type::Array(_) => 9,
+            Type::List(_) => 10,
+            Type::ByRef(Mutability::Shared, _) => 11,
+            Type::ByRef(Mutability::Mut, _) => 12,
+            Type::Tuple(_) => 13,
+            Type::Struct(_) => 14,
+            Type::Variant(..) => 15,
+            Type::Map { .. } => 16,
+            Type::Abstract { .. } => 17,
+            Type::App(..) => 18,
+            Type::Hole => 19,
+            Type::Bound(Bound::Concrete) => 20,
+            Type::Bound(Bound::Data) => 21,
+            Type::Bound(Bound::Function) => 22,
+            Type::Bound(Bound::Singleton) => 23,
+            Type::Bound(Bound::OneNumber) => 24,
+            Type::Bound(Bound::NoError) => 25,
+            Type::Bound(Bound::Discernible) => 26,
+            Type::Bound(Bound::Ordered) => 27,
+            Type::Bound(Bound::JsonData) => 28,
+            Type::Bound(Bound::TomlData) => 29,
         }
     }
 
@@ -643,6 +649,7 @@ impl Type {
                 }
                 ord
             }
+            (Type::Param(a), Type::Param(b)) => a.cmp(b),
             (Type::TVar(a), Type::TVar(b)) => a.cmp_with_memo(b, rc, memo),
             (Type::Set(a), Type::Set(b)) | (Type::Tuple(a), Type::Tuple(b)) => {
                 Self::slice_cmp_with_memo(a, b, rc, memo)
@@ -724,7 +731,8 @@ impl Type {
             | Type::Any
             | Type::Hole
             | Type::Bound(_)
-            | Type::Primitive(_) => self.cmp_fields_with(other, rc, memo),
+            | Type::Primitive(_)
+            | Type::Param(_) => self.cmp_fields_with(other, rc, memo),
             _ => ensure_sufficient(|| self.cmp_fields_with(other, rc, memo)),
         })
     }
@@ -736,6 +744,10 @@ impl Type {
             Type::Bottom | Type::Any | Type::Hole | Type::Bound(_) => return h.finish(),
             Type::Primitive(p) => {
                 p.hash(&mut h);
+                return h.finish();
+            }
+            Type::Param(n) => {
+                n.hash(&mut h);
                 return h.finish();
             }
             _ => (),
@@ -820,7 +832,8 @@ impl Type {
             | Type::Any
             | Type::Hole
             | Type::Bound(_)
-            | Type::Primitive(_) => (),
+            | Type::Primitive(_)
+            | Type::Param(_) => (),
         });
         h.finish()
     }
@@ -833,6 +846,10 @@ impl Type {
             Type::Primitive(p) => {
                 self.rank().hash(state);
                 p.hash(state);
+            }
+            Type::Param(n) => {
+                self.rank().hash(state);
+                n.hash(state);
             }
             _ => {
                 let mut memo = HashMemo::new();
@@ -858,6 +875,7 @@ impl Type {
             Type::Bottom
             | Type::Any
             | Type::Primitive(_)
+            | Type::Param(_)
             | Type::Hole
             | Type::Bound(_) => None,
             Type::TVar(tv) => {

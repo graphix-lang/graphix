@@ -359,6 +359,8 @@ impl Type {
                 Ok(())
             }
             Self::TVar(tv) => write!(f, "{tv}"),
+            Self::Param(name) if &**name == "self" => write!(f, "self"),
+            Self::Param(name) => write!(f, "'{name}"),
             Self::Fn(t) => write!(f, "{t}"),
             Self::Error(t) => write!(f, "Error<{t}>"),
             Self::Array(t) => write!(f, "Array<{t}>"),
@@ -650,6 +652,7 @@ fn opens_with_bracket(t: &Type) -> bool {
         Type::Bottom
         | Type::Any
         | Type::Primitive(_)
+        | Type::Param(_)
         | Type::TVar(_)
         | Type::Abstract { .. }
         | Type::App(..)
@@ -706,6 +709,8 @@ impl Type {
                 }
             }
             Self::TVar(tv) => writeln!(buf, "{tv}"),
+            Self::Param(name) if &**name == "self" => writeln!(buf, "self"),
+            Self::Param(name) => writeln!(buf, "'{name}"),
             Self::Fn(t) => t.fmt_pretty(buf),
             Self::Error(t) => pretty_lone_arg(buf, "Error<", t, ">"),
             Self::Array(t) => pretty_lone_arg(buf, "Array<", t, ">"),

@@ -12,16 +12,9 @@ use std::{
 };
 
 fn def_type(env: &mut Env, name: &str, params: &[&str], body: &str) {
-    let mut pvars: SmallVec<[(TVar, Option<Type>); 4]> =
-        params.iter().map(|p| (TVar::empty_generic(ArcStr::from(*p)), None)).collect();
-    let mut known: AHashMap<ArcStr, Type> =
-        pvars.iter().map(|(tv, _)| (tv.name.clone(), Type::TVar(tv.clone()))).collect();
-    let mut t = parse_type(body).unwrap().scope_refs(&ModPath::root());
-    if !known.is_empty() {
-        t = t.replace_tvars(&known);
-    }
-    let params: Arc<[(TVar, Option<Type>)]> = Arc::from_iter(pvars.drain(..));
-    known.clear();
+    let params: Arc<[(ArcStr, Option<Type>)]> =
+        Arc::from_iter(params.iter().map(|p| (ArcStr::from(*p), None)));
+    let t = parse_type(body).unwrap();
     env.deftype(
         &ModPath::root(),
         &ArcStr::from(name),
@@ -86,17 +79,13 @@ fn chain_error_type_handles_deep_errchain_alias_chain() {
     let mut env = Env::default();
     let core = ModPath::from(["core"]);
     env.lexical.modules.insert_cow(core.clone());
-    let p = TVar::empty_generic(literal!("e"));
-    let mut known = AHashMap::default();
-    known.insert(literal!("e"), Type::TVar(p.clone()));
     let ec_body =
         parse_type("Array<{ error: 'e, origin: string, pos: { col: i32, line: i32 } }>")
-            .unwrap()
-            .replace_tvars(&known);
+            .unwrap();
     env.deftype(
         &core,
         &literal!("ErrChain"),
-        Arc::from_iter([(p, None)]),
+        Arc::from_iter([(literal!("e"), None)]),
         &TypeDefBody::Alias(ec_body),
         true,
         None,
@@ -178,8 +167,9 @@ fn take_row_refuses_cyclic_binding_unconditionally() {
 #[test]
 fn holds_function_skolemizes_outer_quantifiers_and_checks_escape() {
     let env = Env::default();
-    let poly = parse_type("fn<'a: Any>(x: 'a) -> 'a").unwrap();
-    let mono = parse_type("fn(x: i64) -> i64").unwrap();
+    let poly =
+        parse_type("fn<'a: Any>(x: 'a) -> 'a").unwrap().scope_refs(&ModPath::root());
+    let mono = parse_type("fn(x: i64) -> i64").unwrap().scope_refs(&ModPath::root());
     assert!(sub::holds(&env, &mono, &poly).unwrap());
     assert!(!sub::holds(&env, &poly, &mono).unwrap());
     let a = TVar::empty_generic(literal!("a"));

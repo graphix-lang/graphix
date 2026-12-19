@@ -106,6 +106,11 @@ impl Type {
             Type::Hole => out.push(2),
             Type::Bound(b) => out.extend([3, *b as usize]),
             Type::Primitive(p) => out.extend([4, p.bits() as usize]),
+            Type::Param(name) => {
+                let mut h = super::cmp::HashMemo::hasher();
+                name.hash(&mut h);
+                out.extend([19, h.finish() as usize]);
+            }
             Type::TVar(tv) => out.extend([5, tv.cell_addr()]),
             Type::Fn(f) if !f.quantifiers.is_empty() => {
                 out.extend([6, Gc::as_ptr(f).addr()])
@@ -185,10 +190,15 @@ impl Type {
                     throws,
                     explicit_throws,
                     quantifiers: _,
+                    bounds,
                     lambda_ids,
                 } = &**f;
                 let own = lambda_ids.own().map_or(0, |id| id.inner() as usize + 1);
-                out.extend([23, own, args.len()]);
+                out.extend([23, own, args.len(), bounds.len()]);
+                for (name, b) in bounds.iter() {
+                    text_words(name, out);
+                    b.key_words(out, walk);
+                }
                 for a in args.iter() {
                     match &a.kind {
                         FnArgKind::Positional { name: None } => out.push(0),
@@ -385,6 +395,7 @@ pub(crate) fn node_addr(t: &Type) -> Option<usize> {
         | Type::Primitive(_)
         | Type::Any
         | Type::Bottom
+        | Type::Param(_)
         | Type::TVar(_) => None,
     }
 }
@@ -445,7 +456,7 @@ pub(crate) enum Held {
 impl Held {
     pub(crate) fn of(t: &Type) -> Self {
         match t {
-            Type::TVar(_) => Held::Cell,
+            Type::TVar(_) | Type::Param(_) => Held::Cell,
             t => Held::Node { _node: t.clone() },
         }
     }
@@ -652,7 +663,7 @@ pub(crate) fn node_hash(
 /// cell once, so what was one variable stays one, or each name once, so
 /// same-named variables are one.
 pub(crate) enum Copies<'a> {
-    Cells(&'a mut AHashMap<usize, TVar>),
+    Cells(&'a mut AHashMap<usize, TVar>, LPooled<AHashMap<ArcStr, TVar>>),
     /// The variable of each name, and the cells of the written type met
     /// so far.
     Names(&'a mut AHashMap<ArcStr, TVar>, LPooled<AHashSet<usize>>),
@@ -661,20 +672,32 @@ pub(crate) enum Copies<'a> {
 impl Copies<'_> {
     pub(super) fn get(&self, tv: &TVar) -> Option<TVar> {
         match self {
-            Copies::Cells(m) => m.get(&tv.cell_addr()).cloned(),
+            Copies::Cells(m, _) => m.get(&tv.cell_addr()).cloned(),
             Copies::Names(m, _) => m.get(&tv.name).cloned(),
         }
     }
 
     pub(super) fn insert(&mut self, tv: &TVar, copy: TVar) {
         match self {
-            Copies::Cells(m) => {
+            Copies::Cells(m, _) => {
                 m.insert(tv.cell_addr(), copy);
             }
             Copies::Names(m, _) => {
                 m.insert(tv.name.clone(), copy);
             }
         }
+    }
+
+    /// Resolve a syntactic [`Type::Param`] name to its scoped `TVar`, minting
+    /// one once per name in the current scope.
+    pub(crate) fn param(&mut self, name: &ArcStr) -> TVar {
+        let map = match self {
+            Copies::Cells(_, params) => &mut **params,
+            Copies::Names(m, _) => *m,
+        };
+        map.entry(name.clone())
+            .or_insert_with(|| TVar::empty_generic(name.clone()))
+            .clone()
     }
 
     /// `f` with the names `quantifiers` declares its own: none of them is
@@ -684,15 +707,21 @@ impl Copies<'_> {
         quantifiers: &[ArcStr],
         f: impl FnOnce(&mut Self) -> T,
     ) -> T {
-        let Copies::Names(m, _) = self else { return f(self) };
+        let map = match self {
+            Copies::Cells(_, params) => &mut **params,
+            Copies::Names(m, _) => *m,
+        };
         let outer: SmallVec<[(ArcStr, Option<TVar>); 4]> =
-            quantifiers.iter().map(|q| (q.clone(), m.remove(q))).collect();
+            quantifiers.iter().map(|q| (q.clone(), map.remove(q))).collect();
         let r = f(self);
-        let Copies::Names(m, _) = self else { unreachable!() };
+        let map = match self {
+            Copies::Cells(_, params) => &mut **params,
+            Copies::Names(m, _) => *m,
+        };
         for (q, tv) in outer {
-            m.remove(&q);
+            map.remove(&q);
             if let Some(tv) = tv {
-                m.insert(q, tv);
+                map.insert(q, tv);
             }
         }
         r

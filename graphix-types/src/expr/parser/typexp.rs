@@ -15,8 +15,7 @@ use crate::{
         TypeNote, TypeNotes, WrittenAt, WrittenPath, get_origin, noted_items,
     },
     typ::{
-        Bound, DefaultType, FnArgKind, FnArgType, FnType, ParseDepth, QUANTIFIED_FN,
-        TVar, Type, TypeRef, check_bounds_acyclic, declared_name, written_name,
+        Bound, DefaultType, FnArgKind, FnArgType, FnType, QUANTIFIED_FN, Type, TypeRef,
     },
 };
 use arcstr::{ArcStr, literal};
@@ -102,18 +101,18 @@ fn bound(i: &mut Input) -> R<LPooled<Vec<Type>>> {
     Ok(v)
 }
 
-/// `'a: A + B`: a type variable and its bound.
-pub(super) fn tvar_bound(i: &mut Input) -> R<(TVar, LPooled<Vec<Type>>)> {
+/// `'a: A + B`: a type parameter and its bound.
+pub(super) fn tvar_bound(i: &mut Input) -> R<(ArcStr, LPooled<Vec<Type>>)> {
     i.spaces();
-    let tv = declared_tvar(i)?;
+    let tv = tvar(i)?;
     i.sptoken(':')?;
     Ok((tv, bound(i)?))
 }
 
 /// `'a`, or `'a: A + B`.
-pub(super) fn tvar_opt_bound(i: &mut Input) -> R<(TVar, Option<LPooled<Vec<Type>>>)> {
+pub(super) fn tvar_opt_bound(i: &mut Input) -> R<(ArcStr, Option<LPooled<Vec<Type>>>)> {
     i.spaces();
-    let tv = declared_tvar(i)?;
+    let tv = tvar(i)?;
     let b = i.optional(|i| {
         i.attempt(|i| i.sptoken(':'))?;
         bound(i)
@@ -132,9 +131,9 @@ pub(super) fn angle_list<O>(
     Ok(items)
 }
 
-fn fnconstraints(i: &mut Input, nest: &ParseDepth) -> R<LPooled<Vec<(TVar, Type)>>> {
+fn fnconstraints(i: &mut Input, nested: bool) -> R<LPooled<Vec<(ArcStr, Type)>>> {
     i.spaces();
-    if nest.nested() && i.peek() == Some('<') {
+    if nested && i.peek() == Some('<') {
         let at = i.pos();
         return Err(i.refuse(at, QUANTIFIED_FN));
     }
@@ -232,9 +231,15 @@ pub(super) fn fntype(i: &mut Input) -> R<FnType> {
 
 fn fnshared(i: &mut Input) -> R<Gc<FnType>> {
     keyword(i, "fn")?;
-    let nest = ParseDepth::enter();
-    let constraints = fnconstraints(i, &nest)?;
-    nest.quantifiers_end();
+    let nested = i.fn_depth > 0;
+    i.fn_depth += 1;
+    let res = fnshared_body(i, nested);
+    i.fn_depth -= 1;
+    res
+}
+
+fn fnshared_body(i: &mut Input, nested: bool) -> R<Gc<FnType>> {
+    let constraints = fnconstraints(i, nested)?;
     let mut args = fnargs(i)?;
     i.spstring("->")?;
     let rtype = typ(i)?;
@@ -281,9 +286,7 @@ fn fnshared(i: &mut Input) -> R<Gc<FnType>> {
         i.g.note_reason(end, None, || format_compact!("{e}"));
         i.because(why)
     };
-    let declared =
-        check_bounds_acyclic(&constraints).and_then(|()| ft.declaring(&constraints));
-    let ft = match declared {
+    let ft = match ft.declaring_params(&constraints) {
         Ok(ft) => ft,
         Err(e) => return Err(refuse(i, e, "a quantifier whose bound reaches it")),
     };
@@ -293,16 +296,10 @@ fn fnshared(i: &mut Input) -> R<Gc<FnType>> {
     Ok(ft)
 }
 
-/// A type variable written in a type ([`written_name`]).
-pub(super) fn tvar(i: &mut Input) -> R<TVar> {
+/// A syntactic type variable name written in a type.
+pub(super) fn tvar(i: &mut Input) -> R<ArcStr> {
     i.token('\'')?;
-    fname_noting(i, NoteReserved::All).map(written_name)
-}
-
-/// A type variable a signature declares ([`declared_name`]).
-fn declared_tvar(i: &mut Input) -> R<TVar> {
-    i.token('\'')?;
-    fname_noting(i, NoteReserved::All).map(declared_name)
+    fname_noting(i, NoteReserved::All)
 }
 
 fn varianttyp(i: &mut Input) -> R<Type> {
@@ -464,10 +461,10 @@ pub(super) fn typ(i: &mut Input) -> R<Type> {
             },
             |i| keyword(i, "'_").map(|_| Type::Hole),
             |i| {
-                let tv = tvar(i)?;
+                let name = tvar(i)?;
                 Ok(match i.optional(|i| i.attempt(|i| angles(i, typ)))? {
-                    None => Type::TVar(tv),
-                    Some(arg) => Type::App(Gc::new(Type::TVar(tv)), Gc::new(arg)),
+                    None => Type::Param(name),
+                    Some(arg) => Type::App(Gc::new(Type::Param(name)), Gc::new(arg)),
                 })
             },
             typref
@@ -489,7 +486,7 @@ fn noted_typ(i: &mut Input) -> R<Noted> {
     })
 }
 
-fn typedef_params(i: &mut Input) -> R<Arc<[(TVar, Option<Type>)]>> {
+fn typedef_params(i: &mut Input) -> R<Arc<[(ArcStr, Option<Type>)]>> {
     let mut ps = angle_list(i, &tvar_opt_bound)?;
     let end = i.pos();
     let one = |b: &Option<LPooled<Vec<Type>>>| b.as_ref().is_none_or(|b| b.len() == 1);
@@ -532,22 +529,22 @@ pub(super) fn typedef(i: &mut Input) -> R<TypeDefExpr> {
     Ok(TypeDefExpr { name, params, body, notes: TypeNotes::of(&mut notes) })
 }
 
-/// Flatten `(tvar, bounds)` pairs into one `(tvar, type)` pair per
+/// Flatten `(param_name, bounds)` pairs into one `(param_name, type)` pair per
 /// conjunct, the shape every constraint consumer takes.
 pub(super) fn flatten_bounds(
-    cs: impl IntoIterator<Item = (TVar, LPooled<Vec<Type>>)>,
-) -> LPooled<Vec<(TVar, Type)>> {
-    let mut out: LPooled<Vec<(TVar, Type)>> = LPooled::take();
-    for (tv, mut bs) in cs {
-        out.extend(bs.drain(..).map(|b| (tv.clone(), b)));
+    cs: impl IntoIterator<Item = (ArcStr, LPooled<Vec<Type>>)>,
+) -> LPooled<Vec<(ArcStr, Type)>> {
+    let mut out: LPooled<Vec<(ArcStr, Type)>> = LPooled::take();
+    for (name, mut bs) in cs {
+        out.extend(bs.drain(..).map(|b| (name.clone(), b)));
     }
     out
 }
 
-/// The receiver type of a trait method signature: the type variable
+/// The receiver type of a trait method signature: the type parameter
 /// spelled `self`.
 pub(crate) fn self_tvar() -> Type {
-    Type::TVar(TVar::empty_generic(literal!("self")))
+    Type::Param(literal!("self"))
 }
 
 /// A type with the notes of the lists in it that take comments.

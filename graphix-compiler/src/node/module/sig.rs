@@ -472,9 +472,12 @@ fn type_addr(t: &Type) -> Option<usize> {
         Type::App(a, _) => Some(Gc::as_ptr(a) as usize),
         Type::Abstract { params, .. } => Some(params.as_ptr() as usize),
         Type::TVar(tv) => Some(tv.cell_addr()),
-        Type::Bottom | Type::Any | Type::Primitive(_) | Type::Hole | Type::Bound(_) => {
-            None
-        }
+        Type::Bottom
+        | Type::Any
+        | Type::Primitive(_)
+        | Type::Param(_)
+        | Type::Hole
+        | Type::Bound(_) => None,
     }
 }
 
@@ -1096,13 +1099,13 @@ fn check_hidden_typedef(
             params.len()
         )
     }
-    for ((tv0, con0), (tv1, con1)) in params.iter().zip(sig_params.iter()) {
-        if tv0.name != tv1.name {
+    for ((name0, con0), (name1, con1)) in params.iter().zip(sig_params.iter()) {
+        if name0 != name1 {
             bail!(
                 "signature mismatch in {}, parameter {} where the interface declares {}",
                 td.name,
-                tv0.name,
-                tv1.name
+                name0,
+                name1
             )
         }
         if con0 != con1 {
@@ -1113,7 +1116,7 @@ fn check_hidden_typedef(
             bail!(
                 "signature mismatch in {}, constraint mismatch on {}, signature constraint {} vs implementation constraint {}",
                 td.name,
-                tv0.name,
+                name0,
                 show(con1),
                 show(con0)
             )

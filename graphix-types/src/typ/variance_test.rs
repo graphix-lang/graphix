@@ -136,7 +136,7 @@ fn a_body_is_covariant_where_each_parameter_is() {
         let Type::Ref(tr) = &t else { panic!("T is no name") };
         let def = tr.resolve_peek(&env).expect("resolved");
         let formals: Vec<arcstr::ArcStr> =
-            def.params().iter().map(|(tv, _)| tv.name.clone()).collect();
+            def.params().iter().map(|(name, _)| name.clone()).collect();
         covariant_in(&env, def.typ(), &formals)
     };
     assert!(co(&[("T<'a>", "&'a")]));
@@ -222,7 +222,7 @@ fn fn_labeled_defaults_record_covariant_and_invariant_variance() {
         let Type::Ref(tr) = &t else { panic!("T is no name") };
         let def = tr.resolve_peek(&env).expect("resolved");
         let formals: Vec<arcstr::ArcStr> =
-            def.params().iter().map(|(tv, _)| tv.name.clone()).collect();
+            def.params().iter().map(|(name, _)| name.clone()).collect();
         covariant_in(&env, def.typ(), &formals)
     };
     let inv = Meets(Meets::HOLDS | Meets::HELD_SWAPPED);

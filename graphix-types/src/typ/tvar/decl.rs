@@ -146,6 +146,9 @@ pub(super) fn under_quantifiers(
     avoid.extend(ft.quantifiers.iter().cloned());
     let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
     ft.for_each_type(&mut |t| t.names_held(&mut avoid, &mut seen));
+    for (_, b) in ft.bounds.iter() {
+        b.names_held(&mut avoid, &mut seen);
+    }
     let mut held: LPooled<AHashSet<ArcStr>> = LPooled::take();
     seen.clear();
     for (n, t) in known.iter() {
@@ -181,6 +184,8 @@ pub(super) fn under_quantifiers(
                 }
             };
             inner.insert(q.clone(), Type::TVar(copy));
+        } else {
+            inner.insert(q.clone(), Type::Param(name.clone()));
         }
         renames.push((q, name));
     }

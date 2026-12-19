@@ -664,6 +664,7 @@ fn translate_bound(
                     throws,
                     explicit_throws: ft.explicit_throws,
                     quantifiers: ft.quantifiers.clone(),
+                    bounds: ft.bounds.clone(),
                     lambda_ids: ft.lambda_ids.clone(),
                 })))
             }

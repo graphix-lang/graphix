@@ -16,7 +16,7 @@ use crate::{
     stack::ensure_sufficient,
     typ::{
         Type,
-        fntyp::{Ret, write_bounds},
+        fntyp::{Ret, write_param_bounds},
     },
 };
 use arcstr::ArcStr;
@@ -686,7 +686,7 @@ impl LambdaExpr {
     /// between them and it.
     fn write_constraints(&self, f: &mut impl Write) -> fmt::Result {
         if !self.constraints.is_empty() {
-            write_bounds(f, &self.constraints)?;
+            write_param_bounds(f, &self.constraints)?;
             write!(f, " ")?;
         }
         Ok(())

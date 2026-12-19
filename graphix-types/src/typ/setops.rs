@@ -1265,6 +1265,7 @@ impl<'a> Identity<'a> {
                 self.same(c0, c1) && self.same(a0, a1)
             }
             (Type::Primitive(a), Type::Primitive(b)) => a == b,
+            (Type::Param(a), Type::Param(b)) => a == b,
             (
                 Type::Abstract { id: i0, params: p0 },
                 Type::Abstract { id: i1, params: p1 },
@@ -1343,6 +1344,12 @@ impl<'a> Identity<'a> {
                         _ => false,
                     }
                     && self.same(&f0.rtype, &f1.rtype)
+                    && f0.bounds.len() == f1.bounds.len()
+                    && f0
+                        .bounds
+                        .iter()
+                        .zip(f1.bounds.iter())
+                        .all(|((n0, b0), (n1, b1))| n0 == n1 && self.same(b0, b1))
                     && {
                         let prev = mem::replace(&mut self.in_throws, true);
                         let ok = self.same(&f0.throws, &f1.throws);
@@ -2185,7 +2192,12 @@ impl Type {
             {
                 Ok(Type::Primitive(BitFlags::empty()))
             }
-            (Type::Abstract { .. }, _)
+            (Type::Param(a), Type::Param(b)) if a == b => {
+                Ok(Type::Primitive(BitFlags::empty()))
+            }
+            (Type::Param(_), _)
+            | (_, Type::Param(_))
+            | (Type::Abstract { .. }, _)
             | (_, Type::Abstract { .. })
             | (Type::App(..), _)
             | (_, Type::App(..))

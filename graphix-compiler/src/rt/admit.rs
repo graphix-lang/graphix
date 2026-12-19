@@ -75,6 +75,7 @@ fn has_open_in_data(t: &Type) -> bool {
             Type::Fn(_)
             | Type::Any
             | Type::Bottom
+            | Type::Param(_)
             | Type::Hole
             | Type::Bound(_)
             | Type::Primitive(_) => false,
@@ -140,7 +141,7 @@ fn peel_src_members(env: &Env, src: &Type, out: &mut Vec<Type>) -> bool {
     fn go(env: &Env, t: &Type, seen: &mut AHashSet<RefKey>, out: &mut Vec<Type>) -> bool {
         ensure_sufficient(|| match t {
             Type::Any => true,
-            Type::Bottom | Type::Hole | Type::Bound(_) => false,
+            Type::Bottom | Type::Param(_) | Type::Hole | Type::Bound(_) => false,
             Type::TVar(tv) => tv.binding().is_some_and(|b| go(env, &b, seen, out)),
             Type::App(c, a) => app_filled(c, a).is_some_and(|f| go(env, &f, seen, out)),
             Type::Ref(tr) => {
@@ -368,7 +369,7 @@ fn admits_inner(
 ) -> bool {
     match target {
         Type::Any => true,
-        Type::Bottom | Type::Hole | Type::Bound(_) => false,
+        Type::Bottom | Type::Param(_) | Type::Hole | Type::Bound(_) => false,
         Type::TVar(tv) => {
             tv.binding().is_some_and(|t| admits_int(env, hist, &t, v, src, src_id))
         }

@@ -39,7 +39,7 @@ fn map_key_holds_abstract_checks_distinct_typedef_instantiations() {
     env.deftype(
         &scope,
         "MyMap",
-        Arc::from_iter([(param, None)]),
+        Arc::from_iter([(param.name.clone(), None)]),
         &TypeDefBody::Alias(map_body),
         true,
         None,

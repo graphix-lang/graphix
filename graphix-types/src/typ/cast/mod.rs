@@ -573,6 +573,10 @@ impl Type {
                 cx.hist.remove(&key);
                 return r;
             }
+            Type::Param(_) => {
+                cx.transparent = false;
+                return Err(self.cast_fail("a type parameter", v));
+            }
             Type::Hole => {
                 cx.transparent = false;
                 return Err(self.cast_fail("a type constructor", v));
@@ -621,6 +625,7 @@ impl Type {
         }
         match self {
             Type::App(..)
+            | Type::Param(_)
             | Type::TVar(_)
             | Type::Ref(_)
             | Type::Hole
@@ -1705,6 +1710,7 @@ impl Type {
                 }
                 None => false,
             },
+            Type::Param(_) => !flags.contains(IsAFlags::Strict),
             Type::TVar(tv) => match tv.binding() {
                 None => !flags.contains(IsAFlags::Strict),
                 Some(t) => t.is_a_int(env, hist, flags, v),

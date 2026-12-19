@@ -773,6 +773,11 @@ impl TypeFp {
                     pfp.hash(&mut h);
                     (h.finish(), closed)
                 }
+                Type::Param(name) => {
+                    19u8.hash(&mut h);
+                    name.hash(&mut h);
+                    (h.finish(), true)
+                }
                 Type::App(c, a) => {
                     18u8.hash(&mut h);
                     let (cfp, cc) = self.fp_one(c, env);

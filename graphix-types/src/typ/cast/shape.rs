@@ -270,6 +270,7 @@ fn member_facts(t: &Type) -> MemberFacts {
         Type::Any
         | Type::Set(_)
         | Type::Ref(_)
+        | Type::Param(_)
         | Type::TVar(_)
         | Type::App(..)
         | Type::Hole

@@ -282,6 +282,7 @@ impl<'a> Walk<'a> {
             | Type::Fn(_)
             | Type::ByRef(..)
             | Type::App(..)
+            | Type::Param(_)
             | Type::Hole
             | Type::Bound(_) => Ok(()),
         })
@@ -571,6 +572,7 @@ impl<'a> Walk<'a> {
             | Type::Error(_)
             | Type::Fn(_)
             | Type::ByRef(..)
+            | Type::Param(_)
             | Type::Hole
             | Type::Bound(_) => None,
         })

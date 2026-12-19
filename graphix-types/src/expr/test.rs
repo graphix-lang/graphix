@@ -3,10 +3,7 @@ use crate::{
     Gc, GcSlice,
     expr::parser::parse_one,
     format_with_flags,
-    typ::{
-        Bound, FnArgKind, FnArgType, FnType, Mutability, TVar, Type, TypeRef,
-        check_bounds_acyclic,
-    },
+    typ::{Bound, FnArgKind, FnArgType, FnType, Mutability, Type, TypeRef},
 };
 use bytes::Bytes;
 use chrono::prelude::*;
@@ -461,8 +458,8 @@ fn field_name() -> impl Strategy<Value = ArcStr> {
     ]
 }
 
-fn tvar() -> impl Strategy<Value = TVar> {
-    random_fname().prop_map(|n| TVar::empty_named(n))
+fn tvar() -> impl Strategy<Value = ArcStr> {
+    random_fname()
 }
 
 /// Optional keyword root (`self`/`package`/a `super` chain), legal
@@ -603,6 +600,47 @@ fn bound(inner: impl Strategy<Value = Type>) -> impl Strategy<Value = Type> {
     prop_oneof![6 => inner, 10 => bounds.prop_map(Type::Bound)]
 }
 
+/// Strip quantifiers/bounds from any `FnType` reachable inside `t`: nested
+/// `fn<'a: ..>(..)` headers are refused by the parser (`QUANTIFIED_FN`).
+fn strip_fn_quantifiers(t: Type) -> Type {
+    fn go(t: &Type) -> Option<Type> {
+        match t {
+            Type::Fn(ft) => {
+                let args = GcSlice::from_iter(ft.args.iter().map(|a| FnArgType {
+                    kind: match &a.kind {
+                        FnArgKind::Labeled {
+                            name,
+                            default: Some(crate::typ::DefaultType::Of(d)),
+                        } => FnArgKind::Labeled {
+                            name: name.clone(),
+                            default: Some(crate::typ::DefaultType::Of(
+                                go(d).unwrap_or_else(|| d.clone()),
+                            )),
+                        },
+                        k => k.clone(),
+                    },
+                    typ: go(&a.typ).unwrap_or_else(|| a.typ.clone()),
+                }));
+                let vargs = ft.vargs.as_ref().map(|v| go(v).unwrap_or_else(|| v.clone()));
+                let rtype = go(&ft.rtype).unwrap_or_else(|| ft.rtype.clone());
+                let throws = go(&ft.throws).unwrap_or_else(|| ft.throws.clone());
+                Some(Type::Fn(Gc::new(FnType {
+                    args,
+                    vargs,
+                    rtype,
+                    throws,
+                    explicit_throws: ft.explicit_throws,
+                    quantifiers: Arc::from_iter([]),
+                    bounds: GcSlice::from_iter([]),
+                    lambda_ids: ft.lambda_ids.clone(),
+                })))
+            }
+            _ => t.cow_children(&mut go),
+        }
+    }
+    go(&t).unwrap_or(t)
+}
+
 fn typexp() -> impl Strategy<Value = Type> {
     let leaf = prop_oneof![
         Just(Type::Bottom),
@@ -612,7 +650,7 @@ fn typexp() -> impl Strategy<Value = Type> {
             prims.dedup();
             Type::Primitive(BitFlags::from_iter(prims))
         }),
-        tvar().prop_map(Type::TVar),
+        tvar().prop_map(Type::Param),
     ];
     leaf.prop_recursive(5, 20, 10, |inner| {
         prop_oneof![
@@ -640,7 +678,7 @@ fn typexp() -> impl Strategy<Value = Type> {
             inner.clone().prop_map(|t| Type::Error(Gc::new(t))),
             (inner.clone(), inner.clone()).prop_map(|(k, v)| Type::map(k, v)),
             (tvar(), inner.clone())
-                .prop_map(|(c, t)| Type::App(Gc::new(Type::TVar(c)), Gc::new(t))),
+                .prop_map(|(c, t)| Type::App(Gc::new(Type::Param(c)), Gc::new(t))),
             (mutability(), inner.clone()).prop_map(|(m, t)| Type::ByRef(m, Gc::new(t))),
             (typath(), collection::vec(inner.clone(), (0, 8))).prop_map(
                 |(name, params)| {
@@ -686,10 +724,12 @@ fn typexp() -> impl Strategy<Value = Type> {
                                 },
                                 None => FnArgKind::Positional { name: Some(pos_name) },
                             };
-                            FnArgType { kind, typ }
+                            FnArgType { kind, typ: strip_fn_quantifiers(typ) }
                         });
+                    let vargs = vargs.map(strip_fn_quantifiers);
+                    let rtype = strip_fn_quantifiers(rtype);
                     let explicit_throws = throws.is_some();
-                    let throws = throws.unwrap_or(Type::Bottom);
+                    let throws = throws.map(strip_fn_quantifiers).unwrap_or(Type::Bottom);
                     let ft = FnType {
                         args: GcSlice::from_iter(args),
                         vargs,
@@ -700,24 +740,26 @@ fn typexp() -> impl Strategy<Value = Type> {
                     };
                     // a fn type declares only variables its positions hold
                     // as the parser reads them (`[Any, 'a]` is `Any`)
-                    let mut held = ahash::AHashMap::new();
-                    ft.for_each_type(&mut |t| t.normalize().collect_tvars(&mut held));
-                    let mut held: Vec<ArcStr> = held.into_keys().collect();
+                    let mut held = ahash::AHashSet::new();
+                    ft.for_each_type(&mut |t| {
+                        t.normalize().collect_param_names(&mut held)
+                    });
+                    let mut held: Vec<ArcStr> = held.into_iter().collect();
                     held.sort();
-                    let mut declared: Vec<(TVar, Type)> = vec![];
+                    let mut declared: Vec<(ArcStr, Type)> = vec![];
                     if !held.is_empty() {
                         for (i, t) in constraints {
                             let name = held[i.index(held.len())].clone();
-                            declared.push((TVar::empty_named(name), t));
+                            declared.push((name, strip_fn_quantifiers(t)));
                             // nor a bound that reaches its own variable
-                            if check_bounds_acyclic(&declared).is_err() {
+                            if crate::typ::check_param_bounds_acyclic(&declared).is_err()
+                            {
                                 declared.pop();
                             }
                         }
                     }
-                    // nor one that reaches its own cell once seeded
                     let undeclared = Gc::new(ft.clone());
-                    Type::Fn(ft.declaring(&declared).unwrap_or(undeclared))
+                    Type::Fn(ft.declaring_params(&declared).unwrap_or(undeclared))
                 })
         ]
     })
@@ -1018,25 +1060,21 @@ fn trait_method_sig() -> impl Strategy<Value = Gc<FnType>> {
             args.dedup_by(|(a, _), (b, _)| a == b);
             let recv = FnArgType {
                 kind: FnArgKind::Positional { name: Some(ArcStr::from("self")) },
-                typ: Type::TVar(TVar::empty_named(ArcStr::from("self"))),
+                typ: Type::Param(ArcStr::from("self")),
             };
-            let args = iter::once(recv).chain(args.into_iter().map(|(n, typ)| {
-                FnArgType { kind: FnArgKind::Positional { name: Some(n) }, typ }
-            }));
-            let ft = FnType {
+            let args =
+                iter::once(recv).chain(args.into_iter().map(|(n, typ)| FnArgType {
+                    kind: FnArgKind::Positional { name: Some(n) },
+                    typ: strip_fn_quantifiers(typ),
+                }));
+            Gc::new(FnType {
                 args: GcSlice::from_iter(args),
                 vargs: None,
-                rtype,
+                rtype: strip_fn_quantifiers(rtype),
                 throws: Type::Bottom,
                 explicit_throws: false,
                 ..Default::default()
-            };
-            // Same-named leaves of one signature share one cell, as in the
-            // parser.
-            match &Type::Fn(Gc::new(ft)).named_in(&mut ahash::AHashMap::default()) {
-                Type::Fn(ft) => ft.clone(),
-                _ => unreachable!(),
-            }
+            })
         },
     )
 }
@@ -1121,13 +1159,11 @@ macro_rules! impl_decl {
         )
             .prop_map(|(params, trait_name, target, methods, trailers)| {
                 let mut seen: ahash::AHashSet<ArcStr> = ahash::AHashSet::default();
-                let params: Vec<(TVar, Vec<Type>)> = params
-                    .into_iter()
-                    .filter(|(tv, _)| seen.insert(tv.name.clone()))
-                    .collect();
+                let params: Vec<(ArcStr, Vec<Type>)> =
+                    params.into_iter().filter(|(n, _)| seen.insert(n.clone())).collect();
                 let constraints = params
                     .iter()
-                    .flat_map(|(tv, bs)| bs.iter().map(move |b| (tv.clone(), b.clone())));
+                    .flat_map(|(n, bs)| bs.iter().map(move |b| (n.clone(), b.clone())));
                 let mut seen: ahash::AHashSet<ArcStr> = ahash::AHashSet::default();
                 let mut methods: Vec<Expr> = methods
                     .into_iter()
@@ -1408,9 +1444,7 @@ macro_rules! lambda {
                             }
                         },
                     );
-                    let constraints = Arc::from_iter(
-                        constraints.into_iter().map(|(a, t)| (TVar::empty_named(a), t)),
-                    );
+                    let constraints = Arc::from_iter(constraints);
                     ExprKind::Lambda(Arc::new(LambdaExpr {
                         vargs_comments: Default::default(),
                         below: Default::default(),
@@ -1752,13 +1786,13 @@ fn check_impl(i0: &ImplExpr, i1: &ImplExpr) -> bool {
 fn check_impl_head(i0: &ImplHead, i1: &ImplHead) -> bool {
     (i0.trait_name == i1.trait_name)
         && (i0.params.len() == i1.params.len())
-        && i0.params.iter().zip(i1.params.iter()).all(|(a, b)| a.name == b.name)
+        && i0.params.iter().zip(i1.params.iter()).all(|(a, b)| a == b)
         && (i0.constraints.len() == i1.constraints.len())
         && i0
             .constraints
             .iter()
             .zip(i1.constraints.iter())
-            .all(|((a, ta), (b, tb))| a.name == b.name && check_type(ta, tb))
+            .all(|((a, ta), (b, tb))| a == b && check_type(ta, tb))
         && (check_type(&i0.target, &i1.target))
 }
 
@@ -2118,8 +2152,8 @@ fn undecorated_expr() -> impl Strategy<Value = Expr> {
 /// canonical text. A written type's variable is its name, so each side's
 /// same-named cells are one first.
 fn check_type(t0: &Type, t1: &Type) -> bool {
-    let t0 = t0.named_in(&mut ahash::AHashMap::new()).normalize();
-    let t1 = t1.named_in(&mut ahash::AHashMap::new()).normalize();
+    let t0 = t0.normalize();
+    let t1 = t1.normalize();
     t0 == t1 && t0.to_string() == t1.to_string()
 }
 
@@ -2279,7 +2313,7 @@ fn check_typedef(td0: &TypeDefExpr, td1: &TypeDefExpr) -> bool {
         && (name0 == name1)
         && (p0.len() == p1.len()
             && p0.iter().zip(p1.iter()).all(|((t0, c0), (t1, c1))| {
-                t0.name == t1.name
+                t0 == t1
                     && match (c0.as_ref(), c1.as_ref()) {
                         (Some(c0), Some(c1)) => check_type(c0, c1),
                         (None, None) => true,
@@ -2574,11 +2608,10 @@ fn check(s0: &Expr, s1: &Expr) -> bool {
                 })
                 && check_type_opt(rtype0, rtype1)
                 && constraints0.len() == constraints1.len()
-                && constraints0.iter().zip(constraints1.iter()).all(
-                    |((tv0, tc0), (tv1, tc1))| {
-                        tv0.name == tv1.name && check_type(tc0, tc1)
-                    },
-                )
+                && constraints0
+                    .iter()
+                    .zip(constraints1.iter())
+                    .all(|((tv0, tc0), (tv1, tc1))| tv0 == tv1 && check_type(tc0, tc1))
                 && check_type_opt(throws0, throws1)
                 && match (body0, body1) {
                     (LambdaBody::Expr(b0), LambdaBody::Expr(b1)) => check(b0, b1),
@@ -3489,7 +3522,7 @@ fn map_written_types_reaches_each_kind() {
         assert!(n.map_written_types(&mut |_| None).is_none());
         if let Some(m) = n.map_written_types(&mut |t| {
             own += 1;
-            assert!(matches!(t, Type::TVar(tv) if &*tv.name == "z"), "{t}");
+            assert!(matches!(t, Type::Param(n) if &**n == "z"), "{t}");
             Some(Type::Bottom)
         }) {
             assert_eq!(m.id, n.id);

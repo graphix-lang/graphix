@@ -220,6 +220,7 @@ impl Graph {
                         let s = format_compact!("{t}");
                         self.leaf(b'f', s.as_bytes())
                     }
+                    Type::Param(name) => self.leaf(b'\'', name.as_bytes()),
                     Type::TVar(_) | Type::Ref(_) => unreachable!(),
                 };
                 if let Some(k) = memo_key {

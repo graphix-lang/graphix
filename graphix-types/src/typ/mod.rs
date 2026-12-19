@@ -83,8 +83,8 @@ pub mod tvar;
 pub(crate) mod variance;
 
 pub use fntyp::{
-    DefaultType, FnArgKind, FnArgType, FnType, ParseDepth, check_bounds_acyclic,
-    declared_name, seed_conjuncts, written_name,
+    DefaultType, FnArgKind, FnArgType, FnType, check_bounds_acyclic,
+    check_param_bounds_acyclic, seed_conjuncts,
 };
 pub use tval::{Naked, NakedPrefix, PlainScalar, TVal, member_of};
 pub use tvar::TVar;
@@ -501,7 +501,7 @@ pub struct ResolvedRef {
     canonical_scope: ModPath,
     pos: SourcePosition,
     ori: Arc<Origin>,
-    params: Arc<[(TVar, Option<Type>)]>,
+    params: Arc<[(ArcStr, Option<Type>)]>,
     typ: Type,
     /// `params` is empty and `typ` holds neither a `TVar` nor a structural `Fn`
     /// (so expanding this ref needs no substitution or `lambda_ids` minting).
@@ -524,6 +524,7 @@ impl ResolvedRef {
         fn go(t: &Type, name: &ArcStr, under: bool, n: &mut usize) {
             match t {
                 Type::TVar(tv) if &tv.name == name => *n += if under { 2 } else { 1 },
+                Type::Param(p) if p == name => *n += if under { 2 } else { 1 },
                 Type::Set(_)
                 | Type::Tuple(_)
                 | Type::Struct(_)
@@ -538,7 +539,7 @@ impl ResolvedRef {
         }
         let Some((formal, _)) = self.params.get(i) else { return false };
         let mut n = 0;
-        go(&self.typ, &formal.name, false, &mut n);
+        go(&self.typ, formal, false, &mut n);
         n == 1
     }
 
@@ -564,6 +565,7 @@ impl ResolvedRef {
         ) -> bool {
             ensure_sufficient(|| match t {
                 Type::TVar(tv) => under && &tv.name == name,
+                Type::Param(p) => under && p == name,
                 Type::Set(ms) => ms.iter().any(|m| go(m, name, under, memo)),
                 Type::Ref(r) => {
                     let def = r.resolved();
@@ -587,7 +589,7 @@ impl ResolvedRef {
         }
         let Some((formal, _)) = self.params.get(i) else { return false };
         memo.insert(key, false);
-        let guarded = go(&self.typ, &formal.name, false, memo);
+        let guarded = go(&self.typ, formal, false, memo);
         memo.insert(key, guarded);
         guarded
     }
@@ -596,7 +598,7 @@ impl ResolvedRef {
         canonical_scope: ModPath,
         pos: SourcePosition,
         ori: Arc<Origin>,
-        params: Arc<[(TVar, Option<Type>)]>,
+        params: Arc<[(ArcStr, Option<Type>)]>,
         typ: Type,
     ) -> Self {
         Self::with_id(TypeDefId::new(), canonical_scope, pos, ori, params, typ)
@@ -607,7 +609,7 @@ impl ResolvedRef {
         canonical_scope: ModPath,
         pos: SourcePosition,
         ori: Arc<Origin>,
-        params: Arc<[(TVar, Option<Type>)]>,
+        params: Arc<[(ArcStr, Option<Type>)]>,
         typ: Type,
     ) -> Self {
         let plain_body =
@@ -633,7 +635,7 @@ impl ResolvedRef {
         &self.ori
     }
 
-    pub(crate) fn params(&self) -> &Arc<[(TVar, Option<Type>)]> {
+    pub(crate) fn params(&self) -> &Arc<[(ArcStr, Option<Type>)]> {
         &self.params
     }
 
@@ -659,8 +661,8 @@ impl ResolvedRef {
             return None;
         }
         let mut known: LPooled<AHashMap<ArcStr, Type>> = LPooled::take();
-        for ((tv, _), arg) in self.params.iter().zip(args.iter()) {
-            known.insert(tv.name.clone(), arg.clone());
+        for ((name, _), arg) in self.params.iter().zip(args.iter()) {
+            known.insert(name.clone(), arg.clone());
         }
         Some(known)
     }
@@ -1437,17 +1439,18 @@ pub enum Bound {
 /// = [x1]; ..` builds a type as deep as the program is long), so every
 /// recursive walk, `Eq`, `Ord`, `Hash` and `Debug` included, runs under
 /// [`ensure_sufficient`].
-#[derive(Clone, Trace)]
+#[derive(Clone)]
 pub enum Type {
     Bottom,
     Any,
-    #[trace(ignore)]
     Primitive(BitFlags<Typ>),
     /// Boxed: inline, a ref (two paths, params, position, origin and
     /// cell) would make every type half again as large.
     Ref(Gc<TypeRef>),
     Fn(Gc<FnType>),
     Set(GcSlice<Type>),
+    /// Syntactic type variable parameter (parsed AST, signatures, typedefs).
+    Param(ArcStr),
     TVar(TVar),
     Error(Gc<Type>),
     Array(Gc<Type>),
@@ -1474,6 +1477,64 @@ pub enum Type {
     /// A conjunct a cell's constraints may hold ([`Bound`]). Legal only as
     /// a constraint.
     Bound(Bound),
+}
+
+// SAFETY: visits each owned `Gc`/`GcSlice`/`TVar` field at most once with no
+// cloning, dropping, or locking. `is_acyclic` returns `false` for `Param` and
+// `TVar` so `Type::is_tvar_free` stays exact in O(1) across both.
+unsafe impl Trace for Type {
+    const MAY_CYCLE: bool = true;
+
+    #[inline]
+    fn is_acyclic(&self) -> bool {
+        match self {
+            Type::Bottom
+            | Type::Any
+            | Type::Primitive(_)
+            | Type::Hole
+            | Type::Bound(_) => true,
+            Type::Param(_) | Type::TVar(_) => false,
+            Type::Ref(r) => Gc::is_acyclic(r),
+            Type::Fn(f) => Gc::is_acyclic(f),
+            Type::Set(ts) | Type::Tuple(ts) | Type::Variant(_, ts, _) => {
+                GcSlice::is_acyclic(ts)
+            }
+            Type::Error(t) | Type::Array(t) | Type::List(t) | Type::ByRef(_, t) => {
+                Gc::is_acyclic(t)
+            }
+            Type::Struct(fs) => GcSlice::is_acyclic(fs),
+            Type::Map(m) => Gc::is_acyclic(m),
+            Type::Abstract { params, .. } => GcSlice::is_acyclic(params),
+            Type::App(c, a) => Gc::is_acyclic(c) && Gc::is_acyclic(a),
+        }
+    }
+
+    fn trace(&self, visitor: &mut crate::gc::Visitor<'_>) -> crate::gc::TraceResult {
+        match self {
+            Type::Bottom
+            | Type::Any
+            | Type::Primitive(_)
+            | Type::Param(_)
+            | Type::Hole
+            | Type::Bound(_) => Ok(()),
+            Type::Ref(r) => r.trace(visitor),
+            Type::Fn(f) => f.trace(visitor),
+            Type::Set(ts) | Type::Tuple(ts) | Type::Variant(_, ts, _) => {
+                ts.trace(visitor)
+            }
+            Type::TVar(tv) => tv.trace(visitor),
+            Type::Error(t) | Type::Array(t) | Type::List(t) | Type::ByRef(_, t) => {
+                t.trace(visitor)
+            }
+            Type::Struct(fs) => fs.trace(visitor),
+            Type::Map(m) => m.trace(visitor),
+            Type::Abstract { params, .. } => params.trace(visitor),
+            Type::App(c, a) => {
+                c.trace(visitor)?;
+                a.trace(visitor)
+            }
+        }
+    }
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -1534,6 +1595,7 @@ impl Debug for Type {
             Self::Ref(r) => f.debug_tuple("Ref").field(r).finish(),
             Self::Fn(t) => f.debug_tuple("Fn").field(t).finish(),
             Self::Set(ts) => f.debug_tuple("Set").field(ts).finish(),
+            Self::Param(name) => f.debug_tuple("Param").field(name).finish(),
             Self::TVar(tv) => f.debug_tuple("TVar").field(tv).finish(),
             Self::Error(t) => f.debug_tuple("Error").field(t).finish(),
             Self::Array(t) => f.debug_tuple("Array").field(t).finish(),
@@ -1616,6 +1678,7 @@ mod tag {
     pub const NO_ERROR: u8 = 26;
     pub const JSON_DATA: u8 = 27;
     pub const TOML_DATA: u8 = 28;
+    pub const PARAM: u8 = 29;
 }
 
 pub(super) fn key_text(s: &str, out: &mut Vec<u8>) {
@@ -1703,6 +1766,10 @@ impl Type {
                     f.content_key(out)
                 });
             }
+            Type::Param(name) => {
+                out.put_u8(tag::PARAM);
+                key_text(name, out);
+            }
             Type::TVar(tv) => {
                 out.put_u8(tag::TVAR);
                 out.put_u64_le(tv.wrapper_addr() as u64);
@@ -1778,6 +1845,7 @@ impl Type {
             Type::Primitive(p) => p.encoded_len(),
             Type::Ref(r) => r.encoded_len(),
             Type::Fn(f) => f.encoded_len(),
+            Type::Param(name) => name.encoded_len(),
             Type::TVar(tv) => tv.encoded_len(),
             Type::Set(ts) | Type::Tuple(ts) => ts.encoded_len(),
             Type::Error(t) | Type::Array(t) | Type::List(t) | Type::ByRef(_, t) => {
@@ -1821,6 +1889,10 @@ impl Type {
             Type::Fn(f) => {
                 buf.put_u8(tag::FN);
                 f.encode(buf)
+            }
+            Type::Param(name) => {
+                buf.put_u8(tag::PARAM);
+                name.encode(buf)
             }
             Type::TVar(tv) => {
                 buf.put_u8(tag::TVAR);
@@ -1898,6 +1970,7 @@ impl Type {
             tag::PRIMITIVE => Type::Primitive(PackTrait::decode(buf)?),
             tag::REF => Type::Ref(PackTrait::decode(buf)?),
             tag::FN => Type::Fn(PackTrait::decode(buf)?),
+            tag::PARAM => Type::Param(PackTrait::decode(buf)?),
             tag::TVAR => Type::TVar(PackTrait::decode(buf)?),
             tag::SET => Type::Set(PackTrait::decode(buf)?),
             tag::TUPLE => Type::Tuple(PackTrait::decode(buf)?),
@@ -2001,6 +2074,7 @@ impl Drop for Type {
             | Type::Hole
             | Type::Bound(_)
             | Type::Primitive(_)
+            | Type::Param(_)
             | Type::TVar(_) => false,
             Type::Ref(tr) => tr.is_unique() && tr.params.is_unique(),
             Type::Fn(f) => f.is_unique(),
@@ -2027,6 +2101,7 @@ impl Drop for Type {
                 | Type::Primitive(_) => (),
                 Type::Ref(r) => drop(ptr::read(r)),
                 Type::Fn(f) => drop(ptr::read(f)),
+                Type::Param(name) => drop(ptr::read(name)),
                 Type::TVar(tv) => drop(ptr::read(tv)),
                 Type::Set(ts) | Type::Tuple(ts) => drop(ptr::read(ts)),
                 Type::Error(a) | Type::Array(a) | Type::List(a) | Type::ByRef(_, a) => {

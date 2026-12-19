@@ -41,13 +41,17 @@ fn an_inlined_binding_captures_no_quantifier() {
             ("resolve_tvars", ft.resolve_tvars()),
         ]
     };
-    let ft = parse_fn_type("fn<'a: Number>(y: 'p, x: 'a) -> 'a").unwrap();
+    let ft = parse_fn_type("fn<'a: Number>(y: 'p, x: 'a) -> 'a")
+        .unwrap()
+        .scope_refs(&crate::expr::ModPath::root());
     for (walk, copy) in walks(&ft) {
         let q = quantifier(&copy, &copy.quantifiers[0]);
         assert_eq!(q.cell_addr(), cell(&copy.args[1].typ), "{walk}: {copy}");
         assert!(!q.cell_above().is_empty(), "{walk}: {copy}");
     }
-    let ft = parse_fn_type("fn<'a: Any, 'b: ['a, null]>(y: 'p, x: 'b) -> 'b").unwrap();
+    let ft = parse_fn_type("fn<'a: Any, 'b: ['a, null]>(y: 'p, x: 'b) -> 'b")
+        .unwrap()
+        .scope_refs(&crate::expr::ModPath::root());
     for (walk, copy) in walks(&ft) {
         assert_ne!(quantifier(&copy, "a").cell_addr(), element(&copy), "{walk}: {copy}");
     }
@@ -441,7 +445,11 @@ fn cells_by_depth(t: &Type) -> Vec<(String, usize, usize)> {
 // one cell, at every depth.
 #[test]
 fn a_nest_names_each_variable_once() {
-    let t = Type::Fn(Gc::new(parse_fn_type(&nested_naming_a_variable(6)).unwrap()));
+    let t = Type::Fn(Gc::new(
+        parse_fn_type(&nested_naming_a_variable(6))
+            .unwrap()
+            .scope_refs(&crate::expr::ModPath::root()),
+    ));
     let mut cells = cells_by_depth(&t).into_iter().map(|(_, _, c)| c).collect::<Vec<_>>();
     cells.sort();
     cells.dedup();
@@ -644,7 +652,9 @@ fn a_refused_entry_leaves_the_key_held() {
 fn a_held_walk_cuts_a_cell_whose_bounds_it_is_reading() {
     use super::{FnType, HOLDING, Walking, collect_held};
     use crate::typ::Type;
-    let ft = parse_fn_type("fn<'b: 'c, 'c: Array<'q>>(y: 'b) -> 'b").unwrap();
+    let ft = parse_fn_type("fn<'b: 'c, 'c: Array<'q>>(y: 'b) -> 'b")
+        .unwrap()
+        .scope_refs(&crate::expr::ModPath::root());
     let Type::TVar(b) = &ft.args[0].typ else { panic!("{ft}") };
     let Type::TVar(c) = &b.cell_above()[0] else { panic!("{ft}") };
     let mut held = ahash::AHashMap::default();

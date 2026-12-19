@@ -791,7 +791,7 @@ fn imported_view_resolves_synthetic_errchain_without_core_import() {
     env.deftype(
         &core,
         "ErrChain",
-        Arc::from_iter([(param, None)]),
+        Arc::from_iter([(ArcStr::from("a"), None)]),
         &TypeDefBody::Alias(body),
         true,
         None,
@@ -820,7 +820,7 @@ fn reaches_unguarded_follows_filled_cells_in_imported_view() {
         .deftype(
             &root,
             "Hidden",
-            Arc::from_iter([(a.clone(), None)]),
+            Arc::from_iter([(a.name.clone(), None)]),
             &TypeDefBody::Alias(Type::TVar(a.clone())),
             true,
             None,
@@ -840,7 +840,7 @@ fn reaches_unguarded_follows_filled_cells_in_imported_view() {
         .deftype(
             &root,
             "Alias",
-            Arc::from_iter([(a.clone(), None)]),
+            Arc::from_iter([(a.name.clone(), None)]),
             &TypeDefBody::Alias(hidden_ref),
             true,
             None,
@@ -911,7 +911,7 @@ fn chain_error_type_recognizes_filled_user_errchain_without_core() {
         .deftype(
             &core,
             "ErrChain",
-            Arc::from_iter([(param, None)]),
+            Arc::from_iter([(param.name.clone(), None)]),
             &TypeDefBody::Alias(body),
             true,
             None,
@@ -1311,6 +1311,7 @@ fn rewrite_trait_args_disambiguates_colliding_synthesized_names() {
             throws: Type::Bottom,
             explicit_throws: false,
             quantifiers: Arc::from_iter([]),
+            bounds: GcSlice::from_iter([]),
             lambda_ids: Default::default(),
         }));
         let rewritten_ty = ft.rewrite_declared_args(&env).unwrap();
@@ -1592,7 +1593,7 @@ fn heads_overlap_unifies_shared_vars_outside_bounds_solver() {
         .deftype(
             &root,
             "Pair",
-            Arc::from_iter([(p_a, None), (p_b, None)]),
+            Arc::from_iter([(p_a.name.clone(), None), (p_b.name.clone(), None)]),
             &TypeDefBody::Abstract(Some(rep)),
             true,
             None,
@@ -1723,9 +1724,9 @@ fn abstract_rep_widest_respects_variance_and_predicate_bounds() {
         scope: root.clone(),
         name: arcstr::literal!("W"),
         params: Arc::from_iter([
-            (a.clone(), None),
+            (a.name.clone(), None),
             (
-                b.clone(),
+                b.name.clone(),
                 Some(Type::ByRef(crate::typ::Mutability::Mut, Gc::new(Type::TVar(a)))),
             ),
         ]),
@@ -1749,7 +1750,7 @@ fn abstract_rep_widest_respects_variance_and_predicate_bounds() {
     let rep_trait = AbstractRep {
         scope: root,
         name: arcstr::literal!("S"),
-        params: Arc::from_iter([(c.clone(), Some(sh_ref))]),
+        params: Arc::from_iter([(c.name.clone(), Some(sh_ref))]),
         rep: Type::TVar(c),
         public: true,
         named: Arc::new(OnceLock::new()),
@@ -1871,7 +1872,7 @@ fn rep_unchanged_rejects_changed_parameter_bounds() {
         .deftype(
             &root,
             "Box",
-            Arc::from_iter([(a.clone(), None)]),
+            Arc::from_iter([(a.name.clone(), None)]),
             &TypeDefBody::Abstract(Some(Type::TVar(a))),
             true,
             None,
@@ -1885,7 +1886,7 @@ fn rep_unchanged_rejects_changed_parameter_bounds() {
     let res = env.deftype(
         &root,
         "Box",
-        Arc::from_iter([(b.clone(), Some(Type::Primitive(Typ::I64.into())))]),
+        Arc::from_iter([(b.name.clone(), Some(Type::Primitive(Typ::I64.into())))]),
         &TypeDefBody::Abstract(Some(Type::TVar(b))),
         true,
         None,
@@ -1956,7 +1957,7 @@ fn resolved_and_head_abstract_follow_alias_chains_with_cycle_guard() {
         .deftype(
             &root,
             "Box",
-            Arc::from_iter([(a.clone(), None)]),
+            Arc::from_iter([(a.name.clone(), None)]),
             &TypeDefBody::Abstract(Some(Type::TVar(a))),
             true,
             None,
@@ -1975,7 +1976,7 @@ fn resolved_and_head_abstract_follow_alias_chains_with_cycle_guard() {
         .deftype(
             &root,
             "Id",
-            Arc::from_iter([(id_p.clone(), None)]),
+            Arc::from_iter([(id_p.name.clone(), None)]),
             &TypeDefBody::Alias(Type::TVar(id_p)),
             true,
             None,
@@ -2004,7 +2005,7 @@ fn resolved_and_head_abstract_follow_alias_chains_with_cycle_guard() {
         .deftype(
             &root,
             "Alias",
-            Arc::from_iter([(al_p, None)]),
+            Arc::from_iter([(al_p.name.clone(), None)]),
             &TypeDefBody::Alias(id_outer),
             true,
             None,

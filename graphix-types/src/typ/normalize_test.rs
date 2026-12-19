@@ -61,7 +61,9 @@ fn only_a_union_that_merges_cells_collapses_a_renaming() {
 fn a_union_of_alternatives_keeps_a_signature_union_of_renamings() {
     let sig = "fn(y: 'c, z: 'd) -> [fn(q: 'c) -> i64, fn(q: 'd) -> i64]";
     for generic in [false, true] {
-        let t = crate::expr::parser::parse_type(sig).unwrap();
+        let t = crate::expr::parser::parse_type(sig)
+            .unwrap()
+            .scope_refs(&crate::expr::ModPath::root());
         let Type::Fn(ft) = &t else { unreachable!() };
         if generic {
             ft.generalize(0)

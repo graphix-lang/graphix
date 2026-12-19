@@ -339,6 +339,7 @@ impl Solving {
                         throws,
                         explicit_throws: ft.explicit_throws,
                         quantifiers: ft.quantifiers.clone(),
+                        bounds: ft.bounds.clone(),
                         lambda_ids: ft.lambda_ids.clone(),
                     })))
                 }
@@ -381,7 +382,7 @@ impl Solving {
                                 } else if variance::covariant_in(
                                     env,
                                     d.typ(),
-                                    std::slice::from_ref(&d.params()[i].0.name),
+                                    std::slice::from_ref(&d.params()[i].0),
                                 ) {
                                     pol
                                 } else {

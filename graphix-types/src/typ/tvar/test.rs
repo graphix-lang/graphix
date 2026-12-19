@@ -559,6 +559,7 @@ fn settled_cause_blames_only_when_opening_settled_lifts_refusal() {
             throws: Type::Bottom,
             explicit_throws: false,
             quantifiers: Arc::from_iter([]),
+            bounds: GcSlice::from_iter([]),
             lambda_ids: Default::default(),
         }))
     };
@@ -1117,7 +1118,9 @@ fn frozen_scheme_tvar_survives_solver_paths_without_mutation() {
     use ahash::AHashMap;
 
     let env = Env::default();
-    let raw = parse_type("fn('a) -> Array<'a>").unwrap();
+    let raw = parse_type("fn('a) -> Array<'a>")
+        .unwrap()
+        .scope_refs(&crate::expr::ModPath::root());
     let mut raw_vars = AHashMap::default();
     raw.collect_tvars(&mut raw_vars);
     for tv in raw_vars.values() {
@@ -1130,7 +1133,8 @@ fn frozen_scheme_tvar_survives_solver_paths_without_mutation() {
     assert_eq!(fvars.len(), 1);
     assert!(fvars[0].is_frozen());
 
-    let declared = parse_type("fn('a) -> i64").unwrap();
+    let declared =
+        parse_type("fn('a) -> i64").unwrap().scope_refs(&crate::expr::ModPath::root());
     let res = bounds::fits(&env, &frozen, &declared, Level::TOP);
     assert!(res.is_err(), "fn('a) -> Array<'a> must not fit fn('a) -> i64");
 

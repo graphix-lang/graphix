@@ -159,6 +159,7 @@ impl Mirror {
             throws: self.typ(s, &ft.throws),
             explicit_throws: false,
             quantifiers: Arc::from(Vec::<ArcStr>::new()),
+            bounds: GcSlice::from_iter([]),
             lambda_ids: Default::default(),
         }
     }
@@ -174,11 +175,10 @@ impl Mirror {
         params: usize,
         body: impl FnOnce(&mut Self, &Solver) -> TypeDefBody,
     ) {
-        let formals: Vec<(TVar, Option<Type>)> = (0..params)
-            .map(|i| (TVar::empty_named(ArcStr::from(format!("p{i}"))), None))
-            .collect();
-        for (v, (tv, _)) in vars.iter().zip(formals.iter()) {
-            self.cells.insert(*v, tv.clone());
+        let formals: Vec<(ArcStr, Option<Type>)> =
+            (0..params).map(|i| (ArcStr::from(format!("p{i}")), None)).collect();
+        for (v, (name, _)) in vars.iter().zip(formals.iter()) {
+            self.cells.insert(*v, TVar::empty_named(name.clone()));
         }
         let outer = std::mem::replace(&mut self.in_body, true);
         let body = body(self, s);

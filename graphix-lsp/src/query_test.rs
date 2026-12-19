@@ -107,7 +107,7 @@ fn typedef_decl_prints_abstract_representations_and_hidden_form() {
     env.deftype(
         &scope,
         "Boxed",
-        Arc::from_iter([(param.clone(), None)]),
+        Arc::from_iter([(param.name.clone(), None)]),
         &TypeDefBody::Abstract(Some(Type::TVar(param))),
         true,
         None,

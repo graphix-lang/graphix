@@ -11,9 +11,10 @@ use crate::{
         ApplyExpr, Arg, ArgKind, Expr, ExprKind, LambdaBody, LambdaExpr, Name,
         SeqTrigger, StructurePattern, WrittenAt,
     },
-    typ::{TVar, Type},
+    typ::Type,
 };
 use anyhow::{Result, bail};
+use arcstr::ArcStr;
 use compact_str::format_compact;
 use poolshark::local::LPooled;
 use triomphe::Arc;
@@ -44,7 +45,7 @@ pub(super) fn desugar(seq: &Parts) -> Result<Expr> {
         }]),
         vargs: None,
         rtype: None,
-        constraints: Arc::from(Vec::<(TVar, Type)>::new()),
+        constraints: Arc::from(Vec::<(ArcStr, Type)>::new()),
         throws: None,
         body: LambdaBody::Expr(block),
     }))

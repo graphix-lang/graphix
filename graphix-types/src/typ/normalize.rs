@@ -219,6 +219,7 @@ pub fn norm_key(t: &Type) -> Option<NormKey> {
         | Type::Hole
         | Type::Bound(_)
         | Type::Ref(_)
+        | Type::Param(_)
         | Type::TVar(_) => None,
     }
 }
@@ -777,6 +778,7 @@ impl Type {
         }
         match (self, t) {
             // Strict tvar identity: two distinct unbound cells never merge.
+            (Type::Param(a), Type::Param(b)) if a == b => Some(self.clone()),
             (t0v @ Type::TVar(_), t1v @ Type::TVar(_))
                 if cx.collapses(t0v, t1v, collapsing) =>
             {
@@ -947,6 +949,7 @@ impl Type {
                     }
                 }
             }
+            (Type::Param(_), _) | (_, Type::Param(_)) => None,
             (Type::TVar(_), _) | (_, Type::TVar(_)) => None,
             (Type::ByRef(..), _)
             | (_, Type::ByRef(..))

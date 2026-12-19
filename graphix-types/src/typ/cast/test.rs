@@ -585,8 +585,8 @@ fn unmarked_data_starting_with_a_tag_falls_back_when_payload_misses() {
 fn ordered_admits_numeric_unions_without_tls_and_does_not_poison_ground_verdict() {
     let mut env = Env::default();
     let root = ModPath::root();
-    let param = TVar::empty_named(literal!("a"));
-    let params = Arc::from_iter([(param, Some(Type::Bound(crate::typ::Bound::Ordered)))]);
+    let params =
+        Arc::from_iter([(literal!("a"), Some(Type::Bound(crate::typ::Bound::Ordered)))]);
     env.deftype(
         &root,
         "OrdBox",
@@ -746,7 +746,7 @@ fn is_a_rejects_bottom_and_strictly_checks_abstracts() {
     env.deftype(
         &ModPath::root(),
         "W",
-        triomphe::Arc::from_iter([(param.clone(), None)]),
+        triomphe::Arc::from_iter([(param.name.clone(), None)]),
         &crate::expr::TypeDefBody::Abstract(Some(Type::TVar(param))),
         true,
         None,

@@ -19,7 +19,7 @@ use crate::{
     expr::{At, Name, Origin, OriginScope},
     ide::Lowered,
     stack::ensure_sufficient,
-    typ::{TVar, Type},
+    typ::Type,
 };
 use anyhow::{Result, anyhow, bail};
 use arcstr::{ArcStr, literal};
@@ -602,7 +602,7 @@ fn lambda_sampling(pos: SourcePosition, level: &str) -> Expr {
         }]),
         vargs: None,
         rtype: None,
-        constraints: Arc::from(Vec::<(TVar, Type)>::new()),
+        constraints: Arc::from(Vec::<(ArcStr, Type)>::new()),
         throws: None,
         body: LambdaBody::Expr(sample(pos, r#ref(pos, &x), r#ref(pos, level))),
     }))

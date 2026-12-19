@@ -377,11 +377,14 @@ pub struct FnType {
     pub throws: Type,
     pub explicit_throws: bool,
     /// The quantifier names the `fn<...>` header declared, in source
-    /// order (the constraint types live in the cells). They decide which
-    /// cells a call freshens or holds rigid, and which conjuncts
-    /// `constraint_view`, and so Eq and Ord, see; the image keys them.
+    /// order. They decide which variables a call freshens or holds rigid,
+    /// and which conjuncts `constraint_view`, and so Eq and Ord, see.
     #[trace(ignore)]
     pub quantifiers: Arc<[ArcStr]>,
+    /// Declared bounds `(quantifier_name, bound_type)` carried on syntactic
+    /// signatures (parsed AST). Empty on compiled solver signatures where
+    /// bounds live in `TVar` cells.
+    pub bounds: GcSlice<(ArcStr, Type)>,
     /// Every LambdaId this type might represent.
     #[trace(ignore)]
     pub lambda_ids: LambdaIds,
@@ -429,10 +432,6 @@ thread_local! {
     static TOUCHING: Cell<usize> = const { Cell::new(0) };
     /// How many times a walk's guard has refused a signature or a cell.
     static CUTS: Cell<u64> = const { Cell::new(0) };
-    /// How deep signature parses nest on this thread.
-    static PARSE_DEPTH: Cell<usize> = const { Cell::new(0) };
-    /// The variables of the outermost signature being parsed.
-    static NAMES: RefCell<Option<SigNames>> = const { RefCell::new(None) };
 }
 
 #[derive(Default)]
@@ -481,14 +480,11 @@ impl Drop for PartsDepth {
             d.get() == 0
         });
         if outermost {
-            // a signature's parse keeps the positions memo to its end
-            if PARSE_DEPTH.with(|d| d.get()) == 0 {
-                POSITIONS.with_borrow_mut(|m| {
-                    if !m.is_empty() {
-                        m.clear()
-                    }
-                });
-            }
+            POSITIONS.with_borrow_mut(|m| {
+                if !m.is_empty() {
+                    m.clear()
+                }
+            });
             FREE.with_borrow_mut(|m| {
                 if !m.of.is_empty() {
                     m.of.clear()
@@ -496,118 +492,6 @@ impl Drop for PartsDepth {
             });
         }
     }
-}
-
-/// One signature's parse, which the signatures it holds are parsed
-/// inside; the outermost forgets its variables and the positions memo on
-/// its way out, unwind too.
-pub struct ParseDepth;
-
-impl ParseDepth {
-    pub fn enter() -> Self {
-        let depth = PARSE_DEPTH.with(|d| {
-            d.set(d.get() + 1);
-            d.get()
-        });
-        if depth == 1 {
-            NAMES.with_borrow_mut(|n| *n = Some(SigNames::default()));
-        }
-        ParseDepth
-    }
-
-    /// Whether this signature is parsed inside another, whose variables
-    /// are all it writes.
-    pub fn nested(&self) -> bool {
-        PARSE_DEPTH.with(|d| d.get()) > 1
-    }
-
-    /// The outermost signature's declarations are parsed: each variable
-    /// its bounds wrote by a name it had not declared yet is the variable
-    /// that name is now.
-    pub fn quantifiers_end(&self) {
-        if self.nested() {
-            return;
-        }
-        NAMES.with_borrow_mut(|n| {
-            let Some(sig) = n else { return };
-            for (name, tv) in sig.waiting.take().unwrap_or_default() {
-                let named = sig.names.entry(name).or_insert_with(|| tv.clone()).clone();
-                if !named.same_cell(&tv) {
-                    tv.point_at(&named)
-                }
-            }
-        })
-    }
-}
-
-impl Drop for ParseDepth {
-    fn drop(&mut self) {
-        let outermost = PARSE_DEPTH.with(|d| {
-            d.set(d.get() - 1);
-            d.get() == 0
-        });
-        if outermost {
-            NAMES.with_borrow_mut(|n| *n = None);
-            if PARTS_DEPTH.with(|d| d.get()) == 0 {
-                POSITIONS.with_borrow_mut(|m| m.clear());
-            }
-        }
-    }
-}
-
-/// The outermost signature's variables while it parses, by name: its
-/// quantifiers and every other name its parse writes.
-struct SigNames {
-    names: AHashMap<ArcStr, TVar>,
-    /// While its quantifiers parse, the variables their bounds write by a
-    /// name the signature has not declared yet: which variable each is
-    /// waits for the declarations' end ([`ParseDepth::quantifiers_end`]).
-    waiting: Option<Vec<(ArcStr, TVar)>>,
-}
-
-impl Default for SigNames {
-    fn default() -> Self {
-        Self { names: AHashMap::default(), waiting: Some(Vec::new()) }
-    }
-}
-
-/// The variable the signature's quantifier `name` is. Outside a
-/// signature's parse, a variable of its own.
-pub fn declared_name(name: ArcStr) -> TVar {
-    NAMES.with_borrow_mut(|n| match n {
-        Some(sig) => sig
-            .names
-            .entry(name.clone())
-            .or_insert_with(|| TVar::empty_generic(name))
-            .clone(),
-        None => TVar::empty_generic(name),
-    })
-}
-
-/// The variable `name` written in a type is: the signature's variable of
-/// that name. One written in the signature's bounds before its
-/// declarations end waits for them. Outside a signature's parse, a
-/// variable of its own, which the compile names
-/// ([`Type::scope_refs_named`]).
-pub fn written_name(name: ArcStr) -> TVar {
-    NAMES.with_borrow_mut(|n| {
-        let Some(sig) = n else { return TVar::empty_generic(name) };
-        if let Some(tv) = sig.names.get(&name) {
-            return tv.clone();
-        }
-        match &mut sig.waiting {
-            Some(waiting) => {
-                let tv = TVar::empty_waiting(name.clone());
-                waiting.push((name, tv.clone()));
-                tv
-            }
-            None => {
-                let tv = TVar::empty_generic(name.clone());
-                sig.names.insert(name, tv.clone());
-                tv
-            }
-        }
-    })
 }
 
 /// The cells `ft` holds into `known`: those its positions name, and,
@@ -806,25 +690,36 @@ fn recursive_bound(q: &ArcStr, path: &str) -> anyhow::Error {
 /// a constructor (`'a: Array<'a>`) or through another declared variable's
 /// bound (`'a: 'b, 'b: 'a`). A recursive bound is a recursive type.
 pub fn check_bounds_acyclic(constraints: &[(TVar, Type)]) -> Result<()> {
+    check_bounds_acyclic_by(constraints.iter().map(|(tv, tc)| (&tv.name, tc)))
+}
+
+/// [`check_bounds_acyclic`] over syntactic `(param_name, bound)` pairs.
+pub fn check_param_bounds_acyclic(constraints: &[(ArcStr, Type)]) -> Result<()> {
+    check_bounds_acyclic_by(constraints.iter().map(|(name, tc)| (name, tc)))
+}
+
+fn check_bounds_acyclic_by<'a>(
+    constraints: impl Iterator<Item = (&'a ArcStr, &'a Type)> + Clone,
+) -> Result<()> {
     // each declared variable's node, numbered in the order first declared
     let mut node: LPooled<AHashMap<&ArcStr, usize>> = LPooled::take();
     let mut names: LPooled<Vec<&ArcStr>> = LPooled::take();
-    for (tv, _) in constraints {
-        node.entry(&tv.name).or_insert_with(|| {
-            names.push(&tv.name);
+    for (name, _) in constraints.clone() {
+        node.entry(name).or_insert_with(|| {
+            names.push(name);
             names.len() - 1
         });
     }
     // (variable, a declared variable one of its bounds names): each bound's
     // names sorted, the bounds in the order written, grouped by variable
     let mut edges: LPooled<Vec<(usize, usize)>> = LPooled::take();
-    let mut named: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
+    let mut named: LPooled<AHashSet<ArcStr>> = LPooled::take();
     let mut to: LPooled<Vec<ArcStr>> = LPooled::take();
-    for (tv, tc) in constraints {
-        tc.collect_tvars(&mut named);
-        to.extend(named.drain().map(|(n, _)| n).filter(|n| node.contains_key(n)));
+    for (name, tc) in constraints.clone() {
+        tc.collect_param_names(&mut named);
+        to.extend(named.drain().filter(|n| node.contains_key(n)));
         to.sort_unstable();
-        let from = node[&tv.name];
+        let from = node[name];
         edges.extend(to.drain(..).map(|n| (from, node[&n])));
     }
     edges.sort_by_key(|(from, _)| *from);
@@ -832,8 +727,7 @@ pub fn check_bounds_acyclic(constraints: &[(TVar, Type)]) -> Result<()> {
     start.extend((0..=names.len()).map(|v| edges.partition_point(|(f, _)| *f < v)));
     let named_by = |v: usize| edges[start[v]..start[v + 1]].iter().map(|(_, to)| *to);
     let cyclic = on_cycles(&start, &edges);
-    let Some(q) = constraints.iter().map(|(tv, _)| node[&tv.name]).find(|q| cyclic[*q])
-    else {
+    let Some(q) = constraints.map(|(name, _)| node[name]).find(|q| cyclic[*q]) else {
         return Ok(());
     };
     let mut seen: LPooled<Vec<bool>> = LPooled::take();
@@ -971,6 +865,7 @@ fn close_through_bounds(
 fn var_names(t: &Type) -> LPooled<Vec<ArcStr>> {
     fn walk(t: &Type, out: &mut Vec<ArcStr>) {
         crate::stack::ensure_sufficient(|| match t {
+            Type::Param(name) => out.push(name.clone()),
             Type::TVar(tv) => out.push(tv.name.clone()),
             Type::Fn(ft) => ft.for_each_part(&mut |t, _| walk(t, out)),
             t => t.for_each_child(&mut |c| walk(c, out)),
@@ -982,13 +877,51 @@ fn var_names(t: &Type) -> LPooled<Vec<ArcStr>> {
 }
 
 impl FnType {
+    /// `self` declaring syntactic `constraints` over [`Type::Param`]: its
+    /// quantifiers are their names in source order, and its normalized, sorted
+    /// conjuncts live directly on [`Self::bounds`] with no mutable cells.
+    pub fn declaring_params(
+        mut self,
+        constraints: &[(ArcStr, Type)],
+    ) -> Result<Gc<Self>> {
+        check_param_bounds_acyclic(constraints)?;
+        let mut names: LPooled<Vec<ArcStr>> = LPooled::take();
+        let mut cx = NormCx::take();
+        let mut bounds: LPooled<Vec<(ArcStr, Type)>> = LPooled::take();
+        for (name, tc) in constraints.iter() {
+            if !names.iter().any(|n| n == name) {
+                names.push(name.clone());
+            }
+            let n = tc.normalize_int(&mut cx).unwrap_or_else(|| tc.clone());
+            bounds.push((name.clone(), n));
+        }
+        bounds.sort_by(|(a, x), (b, y)| {
+            a.cmp(b)
+                .then_with(|| x.cmp(y))
+                .then_with(|| var_names(x).as_slice().cmp(var_names(y).as_slice()))
+        });
+        bounds.dedup_by(|(a, x), (b, y)| {
+            a == b && x == y && var_names(x).as_slice() == var_names(y).as_slice()
+        });
+        self.quantifiers = Arc::from_iter(names.drain(..));
+        self.bounds = GcSlice::from_iter(bounds.drain(..));
+        Ok(Gc::new(self))
+    }
+
+    /// Declared `(name, bound)` pairs: reads [`Self::bounds`] on syntactic
+    /// signatures and [`Self::constraint_view`] on compiled ones.
+    pub fn param_bounds(&self) -> LPooled<Vec<(ArcStr, Type)>> {
+        if !self.bounds.is_empty() {
+            self.bounds.iter().cloned().collect()
+        } else {
+            self.constraint_view().drain(..).map(|(tv, t)| (tv.name.clone(), t)).collect()
+        }
+    }
+
     /// `self` declaring `constraints`: its quantifiers are their names
     /// in source order (a `+`-bound variable is one quantifier), whose
     /// cells hold the conjuncts; refused where a conjunct reaches its own
-    /// cell ([`seed_conjuncts`]). The signature's variables and its
-    /// conjuncts' are the quantifiers' already: a parse names each written
-    /// name once ([`written_name`]), a compile copies by name
-    /// ([`Type::scope_refs_named`]).
+    /// cell ([`seed_conjuncts`]).
     pub fn declaring(mut self, constraints: &[(TVar, Type)]) -> Result<Gc<Self>> {
         let mut known: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
         let mut names: LPooled<Vec<ArcStr>> = LPooled::take();
@@ -1032,6 +965,9 @@ impl FnType {
     /// Whether a trait method's `self` occurs in a bound of a variable the
     /// signature holds, through its bounds.
     pub fn bound_mentions_self(&self) -> bool {
+        if self.bounds.iter().any(|(_, t)| t.mentions_self()) {
+            return true;
+        }
         let mut held: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
         self.collect_tvars_through_bounds(&mut held);
         held.values().any(|tv| tv.cell_above().iter().any(Type::mentions_self))
@@ -1112,11 +1048,24 @@ impl FnType {
     /// The canonical bytes the image keys this type by: the shape with
     /// every variable by identity, and the lambda ids cell by identity.
     pub(crate) fn content_key(&self, out: &mut Vec<u8>) {
-        let Self { args, vargs, rtype, throws, explicit_throws, quantifiers, lambda_ids } =
-            self;
+        let Self {
+            args,
+            vargs,
+            rtype,
+            throws,
+            explicit_throws,
+            quantifiers,
+            bounds,
+            lambda_ids,
+        } = self;
         encode_varint(quantifiers.len() as u64, out);
         for q in quantifiers.iter() {
             key_text(q, out);
+        }
+        encode_varint(bounds.len() as u64, out);
+        for (q, t) in bounds.iter() {
+            key_text(q, out);
+            t.content_key(out);
         }
         encode_varint(args.len() as u64, out);
         for a in args.iter() {
@@ -1185,7 +1134,12 @@ impl FnType {
             }
             && self.rtype.eq_with_memo(&other.rtype, rc, memo)
             && self.throws.eq_with_memo(&other.throws, rc, memo)
-            && {
+            && if !self.bounds.is_empty() || !other.bounds.is_empty() {
+                self.bounds.len() == other.bounds.len()
+                    && self.bounds.iter().zip(other.bounds.iter()).all(
+                        |((n0, t0), (n1, t1))| n0 == n1 && t0.eq_with_memo(t1, rc, memo),
+                    )
+            } else {
                 let c0 = self.constraint_view();
                 let c1 = other.constraint_view();
                 c0.len() == c1.len()
@@ -1223,17 +1177,29 @@ impl FnType {
             })
             .then_with(|| self.rtype.cmp_with_memo(&other.rtype, rc, memo))
             .then_with(|| {
-                let c0 = self.constraint_view();
-                let c1 = other.constraint_view();
-                for ((tv0, t0), (tv1, t1)) in c0.iter().zip(c1.iter()) {
-                    let ord = tv0
-                        .cmp_with_memo(tv1, rc, memo)
-                        .then_with(|| t0.cmp_with_memo(t1, rc, memo));
-                    if ord != Ordering::Equal {
-                        return ord;
+                if !self.bounds.is_empty() || !other.bounds.is_empty() {
+                    for ((n0, t0), (n1, t1)) in
+                        self.bounds.iter().zip(other.bounds.iter())
+                    {
+                        let ord = n0.cmp(n1).then_with(|| t0.cmp_with_memo(t1, rc, memo));
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
                     }
+                    self.bounds.len().cmp(&other.bounds.len())
+                } else {
+                    let c0 = self.constraint_view();
+                    let c1 = other.constraint_view();
+                    for ((tv0, t0), (tv1, t1)) in c0.iter().zip(c1.iter()) {
+                        let ord = tv0
+                            .cmp_with_memo(tv1, rc, memo)
+                            .then_with(|| t0.cmp_with_memo(t1, rc, memo));
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                    c0.len().cmp(&c1.len())
                 }
-                c0.len().cmp(&c1.len())
             })
             .then_with(|| self.throws.cmp_with_memo(&other.throws, rc, memo))
     }
@@ -1329,6 +1295,7 @@ impl Default for FnType {
             throws: Default::default(),
             explicit_throws: false,
             quantifiers: Arc::from_iter([]),
+            bounds: GcSlice::from_iter([]),
             lambda_ids: LambdaIds::default(),
         }
     }
@@ -1377,8 +1344,16 @@ impl FnType {
         &self,
         mut f: impl FnMut(&Type) -> Option<Type>,
     ) -> Option<Self> {
-        let Self { args, vargs, rtype, throws, explicit_throws, quantifiers, lambda_ids } =
-            self;
+        let Self {
+            args,
+            vargs,
+            rtype,
+            throws,
+            explicit_throws,
+            quantifiers,
+            bounds,
+            lambda_ids,
+        } = self;
         let new_args = Type::cow_slice(args, |a| {
             let typ = f(&a.typ);
             let kind = match &a.kind {
@@ -1400,10 +1375,12 @@ impl FnType {
         let new_vargs = vargs.as_ref().and_then(&mut f);
         let new_rtype = f(rtype);
         let new_throws = f(throws);
+        let new_bounds = Type::cow_slice(bounds, |(n, t)| f(t).map(|t| (n.clone(), t)));
         if new_args.is_none()
             && new_vargs.is_none()
             && new_rtype.is_none()
             && new_throws.is_none()
+            && new_bounds.is_none()
         {
             return None;
         }
@@ -1417,6 +1394,7 @@ impl FnType {
             throws: new_throws.unwrap_or_else(|| throws.clone()),
             explicit_throws: *explicit_throws,
             quantifiers: quantifiers.clone(),
+            bounds: new_bounds.unwrap_or_else(|| bounds.clone()),
             lambda_ids: lambda_ids.clone(),
         })
     }
@@ -1436,6 +1414,7 @@ impl FnType {
             throws,
             explicit_throws: _,
             quantifiers: _,
+            bounds: _,
             lambda_ids: _,
         } = self;
         for arg in args.iter() {
@@ -1486,6 +1465,7 @@ impl FnType {
             throws,
             explicit_throws: _,
             quantifiers: _,
+            bounds,
             lambda_ids: _,
         } = self;
         for arg in args.iter() {
@@ -1498,7 +1478,11 @@ impl FnType {
             f(cx, vargs, false)
         }
         f(cx, rtype, false);
-        if let Some(_guard) =
+        if !bounds.is_empty() {
+            for (_, tc) in bounds.iter() {
+                f(cx, tc, true);
+            }
+        } else if let Some(_guard) =
             Walking::enter_guard(&CONSTRAINING, self as *const FnType as usize)
         {
             // the cells the positions name, each nested signature's own
@@ -1708,6 +1692,37 @@ impl FnType {
     pub fn check_quantifiers_held(&self) -> Result<()> {
         if self.quantifiers.is_empty() {
             return Ok(());
+        }
+        if !self.bounds.is_empty() {
+            let mut held: LPooled<AHashSet<ArcStr>> = LPooled::take();
+            self.for_each_type(&mut |t| t.collect_param_names(&mut held));
+            let mut todo: LPooled<Vec<ArcStr>> = held.iter().cloned().collect();
+            let mut found: LPooled<AHashSet<ArcStr>> = LPooled::take();
+            let mut cx = NormCx::take();
+            while let Some(name) = todo.pop() {
+                for (q, tc) in self.bounds.iter() {
+                    if *q != name {
+                        continue;
+                    }
+                    match tc.normalize_int(&mut cx) {
+                        Some(n) => n.collect_param_names(&mut found),
+                        None => tc.collect_param_names(&mut found),
+                    }
+                }
+                for next in found.drain() {
+                    if held.insert(next.clone()) {
+                        todo.push(next);
+                    }
+                }
+            }
+            return match self.quantifiers.iter().find(|q| !held.contains(*q)) {
+                None => Ok(()),
+                Some(q) => bail!(
+                    "'{q} is declared but the signature does not hold it: write it on \
+                     a parameter, the return type, the throws or the bound of a \
+                     quantifier the signature holds, or remove it"
+                ),
+            };
         }
         let mut held: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
         self.in_name_scope(&mut TVarsSeen::take(), |seen| {
@@ -1933,6 +1948,7 @@ impl FnType {
                 throws: throws.unwrap_or_else(|| self.throws.clone()),
                 explicit_throws: self.explicit_throws,
                 quantifiers: self.quantifiers.clone(),
+                bounds: self.bounds.clone(),
                 lambda_ids: self.lambda_ids.clone(),
             },
         )
@@ -2048,7 +2064,70 @@ impl FnType {
 
     pub fn scope_refs(&self, scope: &ModPath) -> Self {
         let mut copies: LPooled<AHashMap<usize, TVar>> = LPooled::take();
-        self.scope_refs_in(Some(scope), &mut super::Copies::Cells(&mut copies))
+        self.scope_refs_in(
+            Some(scope),
+            &mut super::Copies::Cells(&mut copies, LPooled::take()),
+        )
+    }
+
+    fn scope_positions_and_seed(
+        &self,
+        scope: Option<&ModPath>,
+        copies: &mut super::Copies,
+    ) -> Self {
+        let Self {
+            args,
+            vargs,
+            rtype,
+            throws,
+            explicit_throws,
+            quantifiers,
+            bounds,
+            lambda_ids,
+        } = self;
+        let scope_one = |t: &Type, copies: &mut super::Copies| {
+            t.scope_refs_int(scope, copies).unwrap_or_else(|| t.clone())
+        };
+        let new_args = Type::cow_slice(args, |a| {
+            let typ = a.typ.scope_refs_int(scope, copies);
+            let kind = match &a.kind {
+                FnArgKind::Labeled { name, default: Some(DefaultType::Of(d)) } => {
+                    d.scope_refs_int(scope, copies).map(|d| FnArgKind::Labeled {
+                        name: name.clone(),
+                        default: Some(DefaultType::Of(d)),
+                    })
+                }
+                FnArgKind::Labeled { .. } | FnArgKind::Positional { .. } => None,
+            };
+            match (typ, kind) {
+                (None, None) => None,
+                (typ, kind) => Some(FnArgType {
+                    kind: kind.unwrap_or_else(|| a.kind.clone()),
+                    typ: typ.unwrap_or_else(|| a.typ.clone()),
+                }),
+            }
+        });
+        let new_vargs = vargs.as_ref().and_then(|t| t.scope_refs_int(scope, copies));
+        let new_rtype = rtype.scope_refs_int(scope, copies);
+        let new_throws = throws.scope_refs_int(scope, copies);
+        for (q, tc) in bounds.iter() {
+            let q_tv = copies.param(q);
+            let tc = scope_one(tc, copies).normalize();
+            q_tv.add_cell_constraint(tc);
+        }
+        FnType {
+            args: new_args.unwrap_or_else(|| args.clone()),
+            vargs: match new_vargs {
+                Some(t) => Some(t),
+                None => vargs.clone(),
+            },
+            rtype: new_rtype.unwrap_or_else(|| rtype.clone()),
+            throws: new_throws.unwrap_or_else(|| throws.clone()),
+            explicit_throws: *explicit_throws,
+            quantifiers: quantifiers.clone(),
+            bounds: GcSlice::from_iter([]),
+            lambda_ids: lambda_ids.instantiate(),
+        }
     }
 
     /// [`Type::scope_refs_named`] of this signature's parts: its own
@@ -2059,11 +2138,7 @@ impl FnType {
         names: &mut AHashMap<ArcStr, TVar>,
     ) -> Self {
         let mut copies = super::Copies::Names(names, LPooled::take());
-        let mut fresh = self
-            .cow_walk(|t| t.scope_refs_int(Some(scope), &mut copies))
-            .unwrap_or_else(|| self.clone());
-        fresh.lambda_ids = self.lambda_ids.instantiate();
-        fresh
+        self.scope_positions_and_seed(Some(scope), &mut copies)
     }
 
     /// A signature of its own: each scoping of a written type is one
@@ -2074,12 +2149,9 @@ impl FnType {
         scope: Option<&ModPath>,
         copies: &mut super::Copies,
     ) -> Self {
-        let mut fresh = copies.within(&self.quantifiers, |copies| {
-            self.cow_walk(|t| t.scope_refs_int(scope, copies))
-                .unwrap_or_else(|| self.clone())
-        });
-        fresh.lambda_ids = self.lambda_ids.instantiate();
-        fresh
+        copies.within(&self.quantifiers, |copies| {
+            self.scope_positions_and_seed(scope, copies)
+        })
     }
 }
 
@@ -2200,7 +2272,10 @@ impl FnType {
 /// typed by the `self` variable or its application)? It prints as its
 /// type alone.
 fn is_self_param(a: &FnArgType) -> bool {
-    let is_self = |t: &Type| matches!(t, Type::TVar(tv) if &*tv.name == "self");
+    let is_self = |t: &Type| {
+        matches!(t, Type::TVar(tv) if &*tv.name == "self")
+            || matches!(t, Type::Param(n) if &**n == "self")
+    };
     matches!(&a.kind, FnArgKind::Positional { name: Some(n) } if &**n == "self")
         && match &a.typ {
             Type::App(c, _) => is_self(c),
@@ -2262,6 +2337,7 @@ pub(crate) fn same_written(a: &Type, b: &Type) -> bool {
                     | (Type::Any, Type::Any)
                     | (Type::Hole, Type::Hole) => true,
                     (Type::Primitive(x), Type::Primitive(y)) => x == y,
+                    (Type::Param(x), Type::Param(y)) => x == y,
                     (Type::Bound(x), Type::Bound(y)) => x == y,
                     (Type::Ref(x), Type::Ref(y)) => {
                         x.scope == y.scope
@@ -2297,8 +2373,25 @@ pub(crate) fn same_written(a: &Type, b: &Type) -> bool {
                         Type::Abstract { id: i1, params: p1 },
                     ) => i0 == i1 && slice(p0, p1, seen),
                     (Type::Fn(x), Type::Fn(y)) => {
-                        let xc = x.constraint_view();
-                        let yc = y.constraint_view();
+                        let bounds_eq = if !x.bounds.is_empty() || !y.bounds.is_empty() {
+                            x.bounds.len() == y.bounds.len()
+                                && x.bounds.iter().zip(y.bounds.iter()).all(
+                                    |((n0, c0), (n1, c1))| n0 == n1 && go(c0, c1, seen),
+                                )
+                        } else {
+                            let xc = x.constraint_view();
+                            let yc = y.constraint_view();
+                            xc.len() == yc.len()
+                                && xc.iter().zip(yc.iter()).all(
+                                    |((tv0, c0), (tv1, c1))| {
+                                        go(
+                                            &Type::TVar(tv0.clone()),
+                                            &Type::TVar(tv1.clone()),
+                                            seen,
+                                        ) && go(c0, c1, seen)
+                                    },
+                                )
+                        };
                         x.explicit_throws == y.explicit_throws
                             && x.quantifiers == y.quantifiers
                             && x.args.len() == y.args.len()
@@ -2337,14 +2430,7 @@ pub(crate) fn same_written(a: &Type, b: &Type) -> bool {
                             }
                             && go(&x.rtype, &y.rtype, seen)
                             && go(&x.throws, &y.throws, seen)
-                            && xc.len() == yc.len()
-                            && xc.iter().zip(yc.iter()).all(|((tv0, c0), (tv1, c1))| {
-                                go(
-                                    &Type::TVar(tv0.clone()),
-                                    &Type::TVar(tv1.clone()),
-                                    seen,
-                                ) && go(c0, c1, seen)
-                            })
+                            && bounds_eq
                     }
                     _ => false,
                 }
@@ -2446,8 +2532,69 @@ pub(crate) fn write_bounds(
     Ok(())
 }
 
+/// Syntactic bounds as written: a parameter's adjacent bounds joined with ` + `.
+pub(crate) fn write_param_bounds(
+    f: &mut impl fmt::Write,
+    bounds: &[(ArcStr, Type)],
+) -> fmt::Result {
+    for (i, (name, t)) in bounds.iter().enumerate() {
+        match i.checked_sub(1).map(|j| &bounds[j].0) {
+            Some(prev) if prev == name => write!(f, " + {t}")?,
+            Some(_) => write!(f, ", '{name}: {t}")?,
+            None => write!(f, "'{name}: {t}")?,
+        }
+    }
+    Ok(())
+}
+
+fn printed_param_bounds(ft: &FnType) -> LPooled<Vec<(ArcStr, Type)>> {
+    ft.bounds
+        .iter()
+        .filter(|(n, _)| &**n != "self" && !n.starts_with('#'))
+        .cloned()
+        .collect()
+}
+
+fn write_pretty_bounds<'a, T>(
+    buf: &mut PrettyBuf,
+    constraints: &'a [(T, Type)],
+    same: impl Fn(&T, &T) -> bool,
+    write_name: impl Fn(&mut PrettyBuf, &T) -> fmt::Result,
+) -> fmt::Result {
+    if constraints.is_empty() {
+        return write!(buf, "fn(");
+    }
+    writeln!(buf, "fn<")?;
+    buf.nested(|buf| {
+        for (i, (k, t)) in constraints.iter().enumerate() {
+            match i.checked_sub(1).map(|j| &constraints[j].0) {
+                Some(prev) if same(prev, k) => {
+                    buf.kill_newline();
+                    write!(buf, " + ")?;
+                }
+                Some(_) => {
+                    buf.kill_newline();
+                    writeln!(buf, ",")?;
+                    write_name(buf, k)?;
+                    write!(buf, ": ")?;
+                }
+                None => {
+                    write_name(buf, k)?;
+                    write!(buf, ": ")?;
+                }
+            }
+            buf.nested(|buf| t.fmt_pretty(buf))?;
+        }
+        Ok(())
+    })?;
+    write!(buf, ">(")
+}
+
 impl fmt::Display for FnType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if !self.bounds.is_empty() {
+            return self.write_flat(f);
+        }
         tvar::quantifiers_apart(self, || self.write_flat(f))
     }
 }
@@ -2455,13 +2602,24 @@ impl fmt::Display for FnType {
 impl FnType {
     fn write_flat(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let _scope = PartsDepth::enter();
-        let constraints = printed_quantifiers(self);
-        if constraints.len() == 0 {
-            write!(f, "fn(")?;
+        if !self.bounds.is_empty() {
+            let constraints = printed_param_bounds(self);
+            if constraints.is_empty() {
+                write!(f, "fn(")?;
+            } else {
+                write!(f, "fn<")?;
+                write_param_bounds(f, &constraints)?;
+                write!(f, ">(")?;
+            }
         } else {
-            write!(f, "fn<")?;
-            write_bounds(f, &constraints)?;
-            write!(f, ">(")?;
+            let constraints = printed_quantifiers(self);
+            if constraints.len() == 0 {
+                write!(f, "fn(")?;
+            } else {
+                write!(f, "fn<")?;
+                write_bounds(f, &constraints)?;
+                write!(f, ">(")?;
+            }
         }
         for (i, a) in self.args.iter().enumerate() {
             if is_self_param(a) {
@@ -2490,6 +2648,9 @@ impl FnType {
 
 impl PrettyDisplay for FnType {
     fn fmt_pretty_inner(&self, buf: &mut PrettyBuf) -> fmt::Result {
+        if !self.bounds.is_empty() {
+            return self.write_pretty(buf);
+        }
         tvar::quantifiers_apart(self, || self.write_pretty(buf))
     }
 }
@@ -2497,30 +2658,22 @@ impl PrettyDisplay for FnType {
 impl FnType {
     fn write_pretty(&self, buf: &mut PrettyBuf) -> fmt::Result {
         let _scope = PartsDepth::enter();
-        let constraints = printed_quantifiers(self);
-        if constraints.is_empty() {
-            write!(buf, "fn(")?;
+        if !self.bounds.is_empty() {
+            let constraints = printed_param_bounds(self);
+            write_pretty_bounds(
+                buf,
+                &constraints,
+                |a, b| a == b,
+                |b, n| write!(b, "'{n}"),
+            )?;
         } else {
-            writeln!(buf, "fn<")?;
-            buf.nested(|buf| {
-                for (i, (tv, t)) in constraints.iter().enumerate() {
-                    match i.checked_sub(1).map(|j| &constraints[j].0) {
-                        Some(prev) if prev.name == tv.name => {
-                            buf.kill_newline();
-                            write!(buf, " + ")?;
-                        }
-                        Some(_) => {
-                            buf.kill_newline();
-                            writeln!(buf, ",")?;
-                            write!(buf, "'{}: ", tvar::printed_name(tv))?;
-                        }
-                        None => write!(buf, "'{}: ", tvar::printed_name(tv))?,
-                    }
-                    buf.nested(|buf| t.fmt_pretty(buf))?;
-                }
-                Ok(())
-            })?;
-            write!(buf, ">(")?;
+            let constraints = printed_quantifiers(self);
+            write_pretty_bounds(
+                buf,
+                &constraints,
+                |a, b| a.name == b.name,
+                |b, tv| write!(b, "'{}", tvar::printed_name(tv)),
+            )?;
         }
         // with no arguments the return type follows `fn(`'s `)` on its line
         if self.args.is_empty() && self.vargs.is_none() {
@@ -2581,6 +2734,7 @@ impl FnType {
             + self.throws.encoded_len()
             + self.explicit_throws.encoded_len()
             + self.quantifiers.encoded_len()
+            + self.bounds.encoded_len()
     }
 
     fn shape_encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
@@ -2589,7 +2743,8 @@ impl FnType {
         self.rtype.encode(buf)?;
         self.throws.encode(buf)?;
         self.explicit_throws.encode(buf)?;
-        self.quantifiers.encode(buf)
+        self.quantifiers.encode(buf)?;
+        self.bounds.encode(buf)
     }
 
     fn shape_decode(
@@ -2602,6 +2757,7 @@ impl FnType {
         let throws = <Type as Pack>::decode(buf)?;
         let explicit_throws = <bool as Pack>::decode(buf)?;
         let quantifiers = <Arc<[ArcStr]> as Pack>::decode(buf)?;
+        let bounds = <GcSlice<(ArcStr, Type)> as Pack>::decode(buf)?;
         // Provenance only; excluded from FnType identity.
         let lambda_ids = LambdaIds::default();
         if let Some(id) = own {
@@ -2614,6 +2770,7 @@ impl FnType {
             throws,
             explicit_throws,
             quantifiers,
+            bounds,
             lambda_ids,
         })
     }

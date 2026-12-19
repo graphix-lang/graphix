@@ -15,7 +15,7 @@ fn nested_tuple_pattern_memo_scales_linearly() -> Result<()> {
     };
     let t_body = crate::expr::TypeDefBody::Alias(parse_t("[(T, i64), (U, string)]")?);
     let u_body = crate::expr::TypeDefBody::Alias(parse_t("[(T, bool), (U, f64)]")?);
-    let no_params: Arc<[(TVar, Option<Type>)]> = Arc::from_iter([]);
+    let no_params: Arc<[(ArcStr, Option<Type>)]> = Arc::from_iter([]);
     ctx.env.deftype(
         &scope.lexical,
         "T",
@@ -328,7 +328,7 @@ fn realign_decided_abstract_union_exact_width_and_any_named() -> Result<()> {
     state.cx.env.deftype(
         &scope.lexical,
         "W",
-        Arc::from_iter([(param.clone(), None)]),
+        Arc::from_iter([(param.name.clone(), None)]),
         &crate::expr::TypeDefBody::Abstract(Some(Type::TVar(param))),
         true,
         None,

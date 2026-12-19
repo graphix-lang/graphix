@@ -1109,7 +1109,10 @@ fn a_cell_met_beside_itself_pairs_with_no_other() {
     let written = |src: &str, cells: &[(&str, &Type)]| {
         let known: AHashMap<arcstr::ArcStr, Type> =
             cells.iter().map(|(n, t)| (arcstr::ArcStr::from(*n), (*t).clone())).collect();
-        parse_type(src).unwrap().replace_tvars(&known)
+        parse_type(src)
+            .unwrap()
+            .scope_refs(&crate::expr::ModPath::root())
+            .replace_tvars(&known)
     };
     let (a, b, c) = (cell("a"), cell("b"), cell("c"));
     let f0 = written("fn<'a: Any>(x: 'a) -> 'a", &[("a", &a)]);
@@ -1144,7 +1147,10 @@ fn a_bound_cell_on_the_right_keeps_the_sides() {
     let written = |src: &str, cells: &[(&str, &Type)]| {
         let known: AHashMap<arcstr::ArcStr, Type> =
             cells.iter().map(|(n, t)| (arcstr::ArcStr::from(*n), (*t).clone())).collect();
-        parse_type(src).unwrap().replace_tvars(&known)
+        parse_type(src)
+            .unwrap()
+            .scope_refs(&crate::expr::ModPath::root())
+            .replace_tvars(&known)
     };
     let (a, b, c, e) = (cell("a"), cell("b"), cell("c"), cell("e"));
     let f0 = written("fn(x: Array<'a>, y: 'a) -> null", &[("a", &a)]);

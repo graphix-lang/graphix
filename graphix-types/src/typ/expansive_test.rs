@@ -202,7 +202,7 @@ fn opaque_abstract_does_not_cache_regular_before_rep_registered() {
         .deftype(
             &m,
             "W",
-            Arc::from_iter([(a.clone(), None)]),
+            Arc::from_iter([(a.name.clone(), None)]),
             &TypeDefBody::Abstract(None),
             true,
             None,
@@ -237,7 +237,7 @@ fn opaque_abstract_does_not_cache_regular_before_rep_registered() {
         .deftype(
             &root,
             "Helper",
-            Arc::from_iter([(a.clone(), None)]),
+            Arc::from_iter([(a.name.clone(), None)]),
             &TypeDefBody::Alias(helper_body),
             true,
             None,
@@ -283,7 +283,7 @@ fn opaque_abstract_does_not_cache_regular_before_rep_registered() {
         .deftype(
             &m,
             "W",
-            Arc::from_iter([(a, None)]),
+            Arc::from_iter([(a.name.clone(), None)]),
             &TypeDefBody::Abstract(Some(helper_ref)),
             false,
             None,
