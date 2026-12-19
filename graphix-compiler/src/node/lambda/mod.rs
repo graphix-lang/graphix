@@ -423,10 +423,25 @@ impl Lambda {
     /// are, in a check of its own.
     fn check_alone(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         let mut check = bounds::Check::begin();
-        Update::typecheck0(self, ctx).and_then(|()| check.end(&ctx.env))?;
-        let mut memo = crate::typ::ZonkMemo::input_end();
-        self.zonk_types(&mut memo);
-        Ok(())
+        let zmark = check.began().then(|| crate::ZonkMark::begin(ctx));
+        let res = Update::typecheck0(self, ctx).and_then(|()| check.end(&ctx.env));
+        match res {
+            Ok(()) => {
+                if let Some(zmark) = zmark {
+                    let mut memo = crate::typ::ZonkMemo::input_end();
+                    self.zonk_types(&mut memo);
+                    zmark.zonk(ctx, &mut memo);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                bounds::freeze_err(&e);
+                if let Some(zmark) = zmark {
+                    zmark.discard(ctx);
+                }
+                Err(e)
+            }
+        }
     }
 }
 
@@ -522,7 +537,7 @@ impl Update for Lambda {
             false => types.lambda(self.spec.id),
             true => None,
         };
-        let Some(tables) = tables else { return self.check_alone(ctx) };
+        let Some(mut tables) = tables else { return self.check_alone(ctx) };
         let level = def.level;
         let row = {
             let _at = AtLevel::enter(level);
@@ -556,10 +571,11 @@ impl Update for Lambda {
                 if let Type::Fn(ref ft) = self.typ {
                     ft.generalize(def.level.depth());
                 }
-                let sealed = crate::typ::SchemeGraph::seal(&self.typ);
+                let mut sealed = crate::typ::SchemeGraph::seal(&self.typ);
                 if let Type::Fn(ref ft) = sealed.typ
                     && (!sealed.map.is_empty() || !sealed.graphs.is_empty())
                 {
+                    tables.seal(&sealed.map, &mut sealed.graphs);
                     def.set_sealed_typ(ft.clone());
                     self.typ = sealed.typ;
                 } else if let Type::Fn(ref ft) = self.typ {

@@ -11,7 +11,7 @@ use decl::{DECLARED, HELD, prints_held};
 use order::Ground;
 use task::{lower_in, union_member};
 
-pub use arena::{ArenaSnapshot, AtStatement, CellId, DetachedArena, ForeignWrite};
+pub use arena::{AtStatement, CellId, CellScope, ForeignWrite};
 pub(crate) use arena::{CellMut, InferCell, bind_epoch, bump_ground_epoch, ground_epoch};
 pub(crate) use decl::{Declared, Message};
 pub use decl::{Declaring, HeldQuantifiers};
@@ -464,20 +464,18 @@ impl fmt::Debug for TVar {
         let r = ensure_sufficient(|| {
             let mut s = f.debug_struct("TVar");
             s.field("name", &self.name).field("cell", &self.cell);
-            if arena::active() {
-                let (binding, above, lower, level) = self.peek(|c| {
-                    (
-                        c.binding.clone(),
-                        SmallVec::<[Type; 1]>::from(c.above.all()),
-                        c.lower.clone(),
-                        c.level,
-                    )
-                });
-                s.field("binding", &binding)
-                    .field("above", &above)
-                    .field("lower", &lower)
-                    .field("level", &level);
-            }
+            let (binding, above, lower, level) = self.peek(|c| {
+                (
+                    c.binding.clone(),
+                    SmallVec::<[Type; 1]>::from(c.above.all()),
+                    c.lower.clone(),
+                    c.level,
+                )
+            });
+            s.field("binding", &binding)
+                .field("above", &above)
+                .field("lower", &lower)
+                .field("level", &level);
             s.finish()
         });
         DEBUGGING.with_borrow_mut(|s| s.remove(&addr));
@@ -828,7 +826,7 @@ impl TVar {
 
     #[inline]
     pub(crate) fn is_owned(&self) -> bool {
-        arena::is_owned(self.cell)
+        arena::is_owned(&self.cell)
     }
 
     pub(crate) fn set_level(&self, level: Level) {
@@ -889,28 +887,28 @@ impl TVar {
 
     /// The same cell under another name.
     pub fn renamed(&self, name: ArcStr) -> Self {
-        Self { name, cell: self.cell }
+        Self { name, cell: self.cell.clone() }
     }
 
-    /// The cell's arena handle.
+    /// The cell's handle.
     #[inline]
-    pub(crate) fn cell_id(&self) -> CellId {
-        self.cell
+    pub(crate) fn cell_id(&self) -> &CellId {
+        &self.cell
     }
 
-    /// Write to this cell if it is owned by the active arena.
+    /// Write to this cell if it is owned by the active scope.
     #[inline]
     pub(crate) fn try_write<R>(
         &self,
         f: impl FnOnce(&mut CellMut<'_>) -> R,
     ) -> Option<R> {
-        arena::try_write(self.cell, f)
+        arena::try_write(&self.cell, f)
     }
 
-    /// Write to this cell, panicking if it is not owned by the active arena.
+    /// Write to this cell, panicking if it is not owned by the active scope.
     #[inline]
     pub(crate) fn write_cell<R>(&self, f: impl FnOnce(&mut CellMut<'_>) -> R) -> R {
-        arena::try_write(self.cell, f)
+        arena::try_write(&self.cell, f)
             .expect("BUG: write_cell on unowned parent/foreign cell")
     }
 
@@ -921,27 +919,19 @@ impl TVar {
         would: impl FnOnce() -> Option<Type>,
         f: impl FnOnce(&mut CellMut<'_>) -> R,
     ) -> Option<R> {
-        arena::try_decide_write(self.cell, would, f)
+        arena::try_decide_write(&self.cell, would, f)
     }
 
     /// Record a foreign decision attempt on this cell if it is not owned.
     #[inline]
     pub(crate) fn decide(&self, would: impl FnOnce() -> Option<Type>) -> bool {
-        arena::decide(self.cell, would)
+        arena::decide(&self.cell, would)
     }
 
     /// The cell's binding, cloned out (never recurse under the borrow).
     #[inline]
     pub fn binding(&self) -> Option<Type> {
         self.peek(|c| c.binding.clone())
-    }
-
-    /// Read the cell's identity and contents.
-    pub(crate) fn peek_if_alive<R>(
-        &self,
-        f: impl FnOnce(usize, &InferCell) -> R,
-    ) -> Option<R> {
-        Some(self.peek(|c| f(self.cell.addr(), c)))
     }
 
     #[inline]
@@ -952,7 +942,7 @@ impl TVar {
     /// `f` of the cell, read once (never mutate cells inside `f`).
     #[inline]
     pub(crate) fn peek<R>(&self, f: impl FnOnce(&InferCell) -> R) -> R {
-        arena::read(self.cell, f)
+        arena::read(&self.cell, f)
     }
 
     /// The open cells this bound cell's binding reaches, as kept
@@ -977,7 +967,7 @@ impl TVar {
         let is_already_ground = self.peek(|c| c.binding.is_none() || c.ground == epoch);
         if !is_already_ground {
             arena::cache_of_binding(
-                self.cell,
+                &self.cell,
                 epoch,
                 OfBinding::OpenBelow(OpenBelow { epoch, cells: cells.into() }),
                 false,
@@ -1023,7 +1013,7 @@ impl TVar {
             Ground::Unjudged { binding, epoch } => {
                 let (r, keep) = judge(&binding);
                 if keep && r.is_none() {
-                    arena::keep_judgment(self.cell, epoch, j, false);
+                    arena::keep_judgment(&self.cell, epoch, j, false);
                 }
                 Some(r)
             }
@@ -1044,7 +1034,7 @@ impl TVar {
             Ground::Unjudged { binding, epoch } => {
                 let (found, keep) = judge(&binding);
                 if keep {
-                    arena::keep_judgment(self.cell, epoch, j, found);
+                    arena::keep_judgment(&self.cell, epoch, j, found);
                 }
                 Some(found)
             }
@@ -1079,7 +1069,7 @@ impl TVar {
             });
             if same {
                 arena::cache_of_binding(
-                    self.cell,
+                    &self.cell,
                     epoch,
                     OfBinding::Resolved(r.clone()),
                     true,
@@ -1421,14 +1411,15 @@ impl TVar {
 
     /// The end-of-forwarding address and binding (`None` when unbound).
     fn end_addr_and_binding(&self) -> (usize, Option<Type>) {
-        let mut cur = self.cell;
+        let mut owned: Option<CellId> = None;
+        let mut cur: &CellId = &self.cell;
         loop {
             match arena::read(cur, |c| match &c.binding {
-                Some(Type::TVar(next)) => Err(next.cell),
+                Some(Type::TVar(next)) => Err(next.cell.clone()),
                 other => Ok((cur.addr(), other.clone())),
             }) {
                 Ok(v) => return v,
-                Err(next) => cur = next,
+                Err(next) => cur = owned.insert(next),
             }
         }
     }
@@ -1441,15 +1432,16 @@ impl TVar {
 
     /// The address of the cell this var stands for (following forwarding links).
     pub fn stands_for(&self) -> usize {
-        let mut cur = self.cell;
+        let mut owned: Option<CellId> = None;
+        let mut cur: &CellId = &self.cell;
         loop {
             match arena::read(cur, |c| match &c.binding {
-                Some(Type::TVar(next)) => Err(next.cell),
+                Some(Type::TVar(next)) => Err(next.cell.clone()),
                 Some(Type::Rigid(r)) => Ok(r.slot_addr()),
                 _ => Ok(cur.addr()),
             }) {
                 Ok(addr) => return addr,
-                Err(next) => cur = next,
+                Err(next) => cur = owned.insert(next),
             }
         }
     }

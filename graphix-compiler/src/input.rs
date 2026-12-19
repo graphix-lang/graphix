@@ -432,6 +432,8 @@ fn check_and_fuse_inner(
     let p = profile::phase(Phase::Typecheck1);
     node::lambda::elab_audit::enter();
     let res = node.typecheck1(ctx);
+    ctx.pending_names.clear();
+    ctx.pending_imports.clear();
     node::lambda::elab_audit::leave(0, "typecheck1", node.spec(), &res);
     res?;
     {

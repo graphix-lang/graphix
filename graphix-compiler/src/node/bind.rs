@@ -1269,12 +1269,29 @@ impl Update for Bind {
                 self.pattern.ids(&mut |id| ctx.env.retype(id, row.clone()));
             } else if !types.settle(ctx, &self.spec, &mut self.typ)? {
                 let mut check = bounds::Check::begin();
-                wrap!(self.node, self.typ.check_contains(&ctx.env, self.node.typ()))
-                    .and_then(|()| check.end(&ctx.env))?;
-                let mut memo = crate::typ::ZonkMemo::new();
-                self.typ.zonk(&mut memo);
-                if let Some(id) = self.pattern.single_bind_id() {
-                    ctx.env.retype(id, self.typ.clone());
+                let zmark = check.began().then(|| crate::ZonkMark::begin(ctx));
+                let res =
+                    wrap!(self.node, self.typ.check_contains(&ctx.env, self.node.typ()))
+                        .and_then(|()| check.end(&ctx.env));
+                match res {
+                    Ok(()) => {
+                        if let Some(zmark) = zmark {
+                            let mut memo = crate::typ::ZonkMemo::input_end();
+                            self.typ.zonk(&mut memo);
+                            self.node.zonk(&mut memo);
+                            zmark.zonk(ctx, &mut memo);
+                        }
+                        if let Some(id) = self.pattern.single_bind_id() {
+                            ctx.env.retype(id, self.typ.clone());
+                        }
+                    }
+                    Err(e) => {
+                        bounds::freeze_err(&e);
+                        if let Some(zmark) = zmark {
+                            zmark.discard(ctx);
+                        }
+                        return Err(e);
+                    }
                 }
             } else if let Some(id) = self.pattern.single_bind_id() {
                 ctx.env.retype(id, self.typ.clone());

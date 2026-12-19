@@ -1017,9 +1017,8 @@ fn absorb_replays_demanded_on_buffered_upper_and_use() {
                 Use::Field { field: ArcStr::from("foo"), out: tout, write: false },
             )
             .unwrap();
-            let (res, arenas, _) = crate::typ::tvar::arena::in_store(
+            let (res, scopes, _) = crate::typ::tvar::arena::in_store(
                 smallvec::SmallVec::new(),
-                Some(super::snapshot()),
                 false,
                 || {
                     let mut inner = Solving::default();
@@ -1040,7 +1039,7 @@ fn absorb_replays_demanded_on_buffered_upper_and_use() {
                 },
             );
             let _ = (out, task);
-            (res.0, (res.1, arenas))
+            (res.0, (res.1, scopes))
         });
         crate::typ::tvar::arena::absorb(task.1);
         outer.absorb(task.0);

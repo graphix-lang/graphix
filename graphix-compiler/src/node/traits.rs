@@ -1962,19 +1962,34 @@ impl Impl {
             }
             let prefix = format_compact!("#proto{}_{k}", self.spec.id.inner());
             let call = bounds::scoped(|| -> Result<Option<SynthCall>> {
-                let instance = ftype.instantiate(current_level());
-                if !is_core
-                    && instance.args.iter().any(|a| {
-                        a.typ.has_unbound()
-                            || crate::analysis::may_be_function(&a.typ, &ctx.env)
-                    })
-                {
-                    return Ok(None);
+                let zmark = crate::ZonkMark::begin(ctx);
+                let res = (|| -> Result<Option<SynthCall>> {
+                    let instance = ftype.instantiate(current_level());
+                    if !is_core
+                        && instance.args.iter().any(|a| {
+                            a.typ.has_unbound()
+                                || crate::analysis::may_be_function(&a.typ, &ctx.env)
+                        })
+                    {
+                        return Ok(None);
+                    }
+                    let types = instance.args.iter().map(|a| a.typ.clone());
+                    Ok(Some(SynthCall::build(
+                        ctx, &scope, &prefix, *bind, &ftype, types, top_id,
+                    )?))
+                })();
+                match res {
+                    Ok(call) => {
+                        let mut memo = crate::typ::ZonkMemo::input_end();
+                        zmark.zonk(ctx, &mut memo);
+                        Ok(call)
+                    }
+                    Err(e) => {
+                        bounds::freeze_err(&e);
+                        zmark.discard(ctx);
+                        Err(e)
+                    }
                 }
-                let types = instance.args.iter().map(|a| a.typ.clone());
-                Ok(Some(SynthCall::build(
-                    ctx, &scope, &prefix, *bind, &ftype, types, top_id,
-                )?))
             })?;
             if let Some(call) = call {
                 self.prototypes.push(call);

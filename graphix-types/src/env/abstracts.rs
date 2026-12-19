@@ -275,8 +275,8 @@ pub(super) fn collect_candidate_abstracts(
             }
         }
         Type::TVar(tv) => {
-            let parts = tv.peek_if_alive(|addr, c| {
-                seen.insert(addr).then(|| {
+            let parts = seen.insert(tv.cell_addr()).then(|| {
+                tv.peek(|c| {
                     (
                         c.binding.clone(),
                         SmallVec::<[Type; 1]>::from(c.above.all()),
@@ -284,7 +284,7 @@ pub(super) fn collect_candidate_abstracts(
                     )
                 })
             });
-            if let Some(Some((binding, above, lower))) = parts {
+            if let Some((binding, above, lower)) = parts {
                 if let Some(b) = binding {
                     collect_candidate_abstracts(&b, candidates, pinned, seen);
                 }

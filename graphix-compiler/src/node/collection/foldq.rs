@@ -734,6 +734,9 @@ impl<C: MapCollection> Update for FoldQ<C> {
 
     fn zonk_types(&mut self, memo: &mut crate::typ::ZonkMemo) {
         self.base.typ.zonk(memo);
+        for t in self.base.element_types.iter_mut() {
+            t.zonk(memo);
+        }
         self.acc_type.zonk(memo);
         self.callback.zonk(memo);
     }

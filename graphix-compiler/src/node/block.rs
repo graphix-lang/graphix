@@ -733,7 +733,6 @@ fn check_in_tasks(
 ) -> Result<()> {
     let cx = TaskContext::current();
     let by_bounds = bounds::checking();
-    let snap = by_bounds.then(bounds::snapshot);
     let control = ctx.control.clone();
     let control = &*control;
     let tokio = tokio::runtime::Handle::try_current().ok();
@@ -742,9 +741,8 @@ fn check_in_tasks(
     let check_task = |(n, task): &mut (&mut Node, CompileCtx)| {
         as_part(control, tokio.as_ref(), &live, || {
             let _cx = cx.clone().enter();
-            let (r, solved) = bounds::in_task(by_bounds, snap.clone(), || {
-                task.run_task(|task| check(n, task))
-            });
+            let (r, solved) =
+                bounds::in_task(by_bounds, || task.run_task(|task| check(n, task)));
             (statement_result(r, n, module), solved)
         })
     };

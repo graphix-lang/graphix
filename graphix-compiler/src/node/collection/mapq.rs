@@ -1061,6 +1061,9 @@ impl<C: MapCollection> Update for MapQ<C> {
 
     fn zonk_types(&mut self, memo: &mut crate::typ::ZonkMemo) {
         self.base.typ.zonk(memo);
+        for t in self.base.element_types.iter_mut() {
+            t.zonk(memo);
+        }
         self.callback.zonk(memo);
     }
 

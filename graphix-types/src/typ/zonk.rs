@@ -19,6 +19,10 @@ pub struct ZonkMemo {
     cells: LPooled<AHashMap<usize, Option<Type>>>,
     nodes: LPooled<AHashMap<usize, Option<Type>>>,
     schemes: LPooled<SchemeRemapMap>,
+    /// Pin source allocations whose raw addresses are keyed in `nodes`/`schemes`
+    /// so pointer reuse (ABA) cannot collide within one zonk pass.
+    pinned_types: LPooled<Vec<Type>>,
+    pinned_graphs: LPooled<Vec<Arc<SchemeGraph>>>,
     /// Active recursion frames (cell addrs end in `0b111`, scheme graph ptrs in `0b001`).
     visiting: SmallVec<[usize; 8]>,
     /// Shallowest `visiting` index hit by a cycle during the current frame, or
@@ -27,6 +31,7 @@ pub struct ZonkMemo {
     cycle_to: usize,
     at_input_end: bool,
     detach_unbound: bool,
+    break_cycles: bool,
 }
 
 impl Default for ZonkMemo {
@@ -41,10 +46,13 @@ impl ZonkMemo {
             cells: LPooled::take(),
             nodes: LPooled::take(),
             schemes: LPooled::take(),
+            pinned_types: LPooled::take(),
+            pinned_graphs: LPooled::take(),
             visiting: SmallVec::new(),
             cycle_to: usize::MAX,
             at_input_end: false,
             detach_unbound: false,
+            break_cycles: false,
         }
     }
 
@@ -61,10 +69,58 @@ impl ZonkMemo {
         Self { at_input_end: true, detach_unbound: true, ..Self::new() }
     }
 
+    /// Zonk used when closing a `CellScope`: collapses bound cell chains and
+    /// breaks any remaining cycle so closed cells cannot retain reference cycles.
+    pub(crate) fn for_close() -> Self {
+        Self { break_cycles: true, ..Self::new() }
+    }
+
+    /// Zonk `binding` for the cell at `cell_addr` when closing its scope.
+    /// Returns `None` if `binding` reaches back into a cycle (clearing the
+    /// cell's binding to break the cycle).
+    pub(crate) fn zonk_for_close(
+        &mut self,
+        cell_addr: usize,
+        binding: &Type,
+    ) -> Option<Type> {
+        let prev = mem::replace(&mut self.cycle_to, usize::MAX);
+        self.visiting.push(cell_addr);
+        let z = self.zonk_type(binding);
+        self.visiting.pop();
+        let hit_cycle = self.cycle_to != usize::MAX;
+        self.cycle_to = prev;
+        if hit_cycle { None } else { Some(z.unwrap_or_else(|| binding.clone())) }
+    }
+
     /// Pointer of the zonked graph if `gptr` was remapped by this memo.
     pub fn remapped_graph_ptr(&self, gptr: usize) -> Option<usize> {
         let remap = self.schemes.get(&gptr)?;
         (!remap.is_identity_key(gptr)).then(|| Arc::as_ptr(&remap.graph) as usize)
+    }
+
+    /// Forward `types` entries keyed by old `SchemeGraph::slot_addr` to the
+    /// corresponding zonked `SchemeGraph::slot_addr` for every graph remapped
+    /// during this zonk pass.
+    pub fn forward_slot_types(&self, types: &mut AHashMap<usize, Type>) -> bool {
+        let mut added = false;
+        for old in self.pinned_graphs.iter() {
+            let gptr = Arc::as_ptr(old) as usize;
+            let Some(remap) = self.schemes.get(&gptr) else { continue };
+            if remap.is_identity(old) {
+                continue;
+            }
+            for i in 0..old.len() as u32 {
+                if let Some(t) = types.get(&old.slot_addr(i)).cloned()
+                    && let Some(ns) = remap.try_map_slot(i)
+                {
+                    types.entry(remap.graph.slot_addr(ns)).or_insert_with(|| {
+                        added = true;
+                        t
+                    });
+                }
+            }
+        }
+        added
     }
 
     /// Zonk external types inside `graph`, reusing this memo's scheme map.
@@ -72,7 +128,11 @@ impl ZonkMemo {
         &mut self,
         graph: &Arc<SchemeGraph>,
     ) -> Option<Arc<SchemeGraph>> {
-        if !graph.external_flags().intersects(TypeFlags::TVAR | TypeFlags::SCHEME) {
+        let wanted = match self.at_input_end {
+            true => TypeFlags::TVAR | TypeFlags::SCHEME | TypeFlags::SETTLED,
+            false => TypeFlags::TVAR | TypeFlags::SCHEME,
+        };
+        if !graph.external_flags().intersects(wanted) {
             return None;
         }
         let gptr = Arc::as_ptr(graph) as usize;
@@ -87,7 +147,7 @@ impl ZonkMemo {
         let prev_visiting = mem::take(&mut self.visiting);
         let mut graph_orig: SmallVec<[usize; 4]> = SmallVec::new();
         for (i, &f) in prev_visiting.iter().enumerate() {
-            if f & 7 == 1 {
+            if f & 7 == 1 || self.break_cycles {
                 self.visiting.push(f);
                 graph_orig.push(i);
             }
@@ -115,6 +175,9 @@ impl ZonkMemo {
             self.schemes.remove(&gptr);
             self.cycle_to = prev.min(graph_orig[child_cycle]);
         } else {
+            if self.schemes.contains_key(&gptr) {
+                self.pinned_graphs.push(graph.clone());
+            }
             self.cycle_to = prev;
         }
         ng
@@ -133,7 +196,7 @@ impl ZonkMemo {
                 let frame = addr;
                 if let Some(pos) = self.visiting.iter().position(|&f| f == frame) {
                     self.cycle_to = self.cycle_to.min(pos);
-                    return None;
+                    return self.break_cycles.then_some(Type::Bottom);
                 }
                 let b = tv.binding();
                 if b.is_none() && !self.detach_unbound {
@@ -219,6 +282,7 @@ impl ZonkMemo {
                 if child_cycle >= my_depth
                     && let Some(addr) = node_addr(t)
                 {
+                    self.pinned_types.push(t.clone());
                     self.nodes.insert(addr, out.clone());
                 }
                 out

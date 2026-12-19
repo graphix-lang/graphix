@@ -474,7 +474,11 @@ impl CallSite {
         drop(p);
         let res = self.bind_instance(&mut task, def, identity);
         let _p = profile::phase(Phase::TaskJoin);
-        ctx.join(task);
+        if res.is_ok() {
+            ctx.join(task);
+        } else {
+            ctx.discarded.extend(task.discarded);
+        }
         res
     }
 
@@ -585,6 +589,13 @@ impl CallSite {
                     if let Some(z) = resolved_ftype.zonk_with(&mut memo) {
                         resolved_ftype = z;
                     }
+                    if let Some(instance) = instance {
+                        ctx.update_resolving_ftype(
+                            def.id,
+                            instance,
+                            resolved_ftype.clone(),
+                        );
+                    }
                     for (_, a) in self.args.iter_mut() {
                         if let Some(n) = &mut a.node {
                             n.zonk(&mut memo);
@@ -613,8 +624,8 @@ impl CallSite {
                         format!("in the instance of {} at this call site", self.spec)
                     })
             });
-        self.refresh_static_ftype().expect("static callee must have an apply");
         if res.is_ok() {
+            self.refresh_static_ftype().expect("static callee must have an apply");
             if let Callee::Static { apply, .. } = &self.callee {
                 if let ApplyView::Lambda(g) = apply.view() {
                     profile::instance_signature(g.instance_id(), g.typ(), || {
@@ -1177,36 +1188,71 @@ impl CallSite {
         // a call the build makes (a collection's callback, a lowering) is
         // checked as a program's are, in a check of its own
         let mut check = bounds::Check::begin();
-        self.note_kept_view(ctx);
-        if self.constructor_method(ctx).is_none() {
-            if let Some(r) = self.fnode.downcast_mut::<Ref>() {
-                self.copies = wrap!(self.fnode, r.copy_scheme(ctx))?.map(|m| {
-                    share_copies(m.into_iter().map(|(a, v)| (a, Type::TVar(v))).collect())
-                });
-            }
-            wrap!(self.fnode, self.fnode.typecheck0(ctx))?;
-        } else if let Some(r) = self.fnode.downcast_mut::<Ref>() {
-            r.set_dispatcher_typ(ctx);
-        }
         let began = check.began();
-        self.check_by_bounds(ctx, !began)?;
-        check.end(&ctx.env)?;
-        if began {
-            let mut memo = crate::typ::ZonkMemo::input_end();
-            self.rtype.zonk(&mut memo);
-            if let Some(ft) = &mut self.ftype
-                && let Some(z) = ft.zonk_with(&mut memo)
-            {
-                *ft = TypArc::new(z);
-            }
-            self.fnode.zonk(&mut memo);
-            for (_, a) in self.args.iter_mut() {
-                if let Some(n) = &mut a.node {
-                    n.zonk(&mut memo);
+        let zmark = began.then(|| crate::ZonkMark::begin(ctx));
+        self.note_kept_view(ctx);
+        let checked = (|| -> Result<()> {
+            if self.constructor_method(ctx).is_none() {
+                if let Some(r) = self.fnode.downcast_mut::<Ref>() {
+                    self.copies = wrap!(self.fnode, r.copy_scheme(ctx))?.map(|m| {
+                        share_copies(
+                            m.into_iter().map(|(a, v)| (a, Type::TVar(v))).collect(),
+                        )
+                    });
                 }
+                wrap!(self.fnode, self.fnode.typecheck0(ctx))?;
+            } else if let Some(r) = self.fnode.downcast_mut::<Ref>() {
+                r.set_dispatcher_typ(ctx);
+            }
+            self.check_by_bounds(ctx, !began)?;
+            check.end(&ctx.env)
+        })();
+        match checked {
+            Ok(()) => {
+                if let Some(zmark) = zmark {
+                    let mut memo = crate::typ::ZonkMemo::input_end();
+                    self.rtype.zonk(&mut memo);
+                    if let Some(ft) = &mut self.ftype
+                        && let Some(z) = ft.zonk_with(&mut memo)
+                    {
+                        *ft = TypArc::new(z);
+                    }
+                    if let Some(copies) = &mut self.copies {
+                        let mut changed = false;
+                        let mut out = AHashMap::with_capacity(copies.len());
+                        for (&k, t) in copies.iter() {
+                            match t.zonk_with(&mut memo) {
+                                Some(z) => {
+                                    changed = true;
+                                    out.insert(k, z);
+                                }
+                                None => {
+                                    out.insert(k, t.clone());
+                                }
+                            }
+                        }
+                        if changed {
+                            *copies = share_copies(out);
+                        }
+                    }
+                    self.fnode.zonk(&mut memo);
+                    for (_, a) in self.args.iter_mut() {
+                        if let Some(n) = &mut a.node {
+                            n.zonk(&mut memo);
+                        }
+                    }
+                    zmark.zonk(ctx, &mut memo);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                bounds::freeze_err(&e);
+                if let Some(zmark) = zmark {
+                    zmark.discard(ctx);
+                }
+                Err(e)
             }
         }
-        Ok(())
     }
 
     pub(crate) fn typecheck0_instance(

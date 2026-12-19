@@ -15,7 +15,7 @@ use crate::{
         node_hash,
         setops::strictly_identical,
         tvar::{
-            ArenaSnapshot, DetachedArena, ForeignWrite, InferCell, Level, ShortName,
+            CellScope, ForeignWrite, InferCell, Level, ShortName,
             arena::{self, FrameGuard},
             bind_epoch,
         },
@@ -46,7 +46,7 @@ mod select;
 mod test;
 mod uses;
 
-pub use super::tvar::arena::{attach, detached, snapshot};
+pub use super::tvar::arena::{attach, detached};
 pub(crate) use copy::holds_unowned;
 pub use copy::{
     instance, instance_of_owned, instantiate, instantiate_through,
@@ -265,11 +265,11 @@ pub fn with<T>(f: impl FnOnce(&mut Solving) -> T) -> Option<T> {
     Some(r)
 }
 
-/// The solver and cell arenas of a module's check under a check by bounds
+/// The solver and cell scopes of a module's check under a check by bounds
 /// ([`in_task`], [`in_module_task`]), for the enclosing check to [`absorb`].
 pub struct Tasked {
     solving: Solving,
-    arenas: SmallVec<[DetachedArena; 1]>,
+    scopes: SmallVec<[CellScope; 1]>,
     bound_by_old: Option<usize>,
 }
 
@@ -288,37 +288,32 @@ impl Drop for SolvingAside {
     }
 }
 
-/// Run `f`, a parallel check task, with a solver of its own and read-only
-/// snapshot `parents` of enclosing arenas, where `by_bounds` says a check by
-/// bounds runs around it; what this thread runs is set aside meanwhile.
-pub fn in_task<T>(
-    by_bounds: bool,
-    parents: Option<Arc<ArenaSnapshot>>,
-    f: impl FnOnce() -> T,
-) -> (T, Option<Tasked>) {
+/// Run `f`, a parallel check task, with a solver and cell scope of its own,
+/// where `by_bounds` says a check by bounds runs around it; what this thread
+/// runs is set aside meanwhile.
+pub fn in_task<T>(by_bounds: bool, f: impl FnOnce() -> T) -> (T, Option<Tasked>) {
     if !by_bounds {
         return (f(), None);
     }
     let aside = SolvingAside(ACTIVE.take(), BOUND_BY_OLD.take(), BUILDING.replace(false));
     begin();
-    let (r, arenas, _) = arena::in_store(SmallVec::new(), parents, false, f);
+    let (r, scopes, _) = arena::in_store(SmallVec::new(), false, f);
     let solving = ACTIVE.take().unwrap_or_default();
-    let tasked = Tasked { solving, arenas, bound_by_old: BOUND_BY_OLD.take() };
+    let tasked = Tasked { solving, scopes, bound_by_old: BOUND_BY_OLD.take() };
     drop(aside);
     (r, Some(tasked))
 }
 
-/// Run `f`, a static module body's check, owning `arena` (or a fresh one)
-/// against an immutable snapshot of enclosing arenas with foreign-write
-/// recording enabled. Freezes any error before leaving the arena store.
+/// Run `f`, a static module body's check, owning `scope` (or a fresh one)
+/// with foreign-write recording enabled against enclosing cells. Freezes any
+/// error before leaving the scope.
 pub fn in_module_task<T>(
     by_bounds: bool,
-    arena: Option<DetachedArena>,
+    scope: Option<CellScope>,
     f: impl FnOnce() -> Result<T>,
 ) -> (Result<T>, SmallVec<[ForeignWrite; 4]>, Option<Tasked>) {
-    let parents = Some(arena::snapshot());
-    let mut owned: SmallVec<[DetachedArena; 1]> = SmallVec::new();
-    owned.push(arena.unwrap_or_else(DetachedArena::new));
+    let mut owned: SmallVec<[CellScope; 1]> = SmallVec::new();
+    owned.push(scope.unwrap_or_else(CellScope::new));
     let aside = by_bounds.then(|| {
         SolvingAside(ACTIVE.take(), BOUND_BY_OLD.take(), BUILDING.replace(false))
     });
@@ -326,10 +321,10 @@ pub fn in_module_task<T>(
         begin();
     }
     let (res, out_owned, foreign) =
-        arena::in_store(owned, parents, true, || f().inspect_err(freeze_err));
+        arena::in_store(owned, true, || f().inspect_err(freeze_err));
     let tasked = if by_bounds {
         let solving = ACTIVE.take().unwrap_or_default();
-        Some(Tasked { solving, arenas: out_owned, bound_by_old: BOUND_BY_OLD.take() })
+        Some(Tasked { solving, scopes: out_owned, bound_by_old: BOUND_BY_OLD.take() })
     } else {
         arena::absorb(out_owned);
         None
@@ -338,13 +333,13 @@ pub fn in_module_task<T>(
     (res, foreign, tasked)
 }
 
-/// The check this thread runs takes in the solver and cell arenas of a
+/// The check this thread runs takes in the solver and cell scopes of a
 /// module's check ([`in_task`], [`in_module_task`]).
 pub fn absorb(task: Tasked) {
     if let (Some(n), Some(m)) = (BOUND_BY_OLD.get(), task.bound_by_old) {
         BOUND_BY_OLD.set(Some(n + m))
     }
-    arena::absorb(task.arenas);
+    arena::absorb(task.scopes);
     with(|s| s.absorb(task.solving));
 }
 

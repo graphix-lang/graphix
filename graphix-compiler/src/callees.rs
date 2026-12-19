@@ -44,7 +44,7 @@ struct Holds {
 
 /// A binding's side of the interface pairs it is in
 /// ([`StaticCallees::join`]).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Side {
     /// It implements the `val` whose binding this is.
     Inner(BindId),
@@ -64,6 +64,29 @@ impl Side {
 }
 
 impl StaticCallees {
+    /// Snapshot the `joined` map so a rolled-back check or panic restores it.
+    fn snapshot_joined(&self) -> AHashMap<BindId, Side> {
+        self.0.lock().joined.clone()
+    }
+
+    /// Restore `joined` to a previously snapshotted state.
+    fn restore_joined(&self, joined: AHashMap<BindId, Side>) {
+        let mut held = self.0.lock();
+        if held.joined.len() == joined.len()
+            && held.joined.keys().all(|k| joined.contains_key(k))
+        {
+            held.joined = joined;
+            return;
+        }
+        let old = std::mem::replace(&mut held.joined, joined);
+        for k in old.into_keys() {
+            held.touched.push(k);
+        }
+        let new_keys: SmallVec<[BindId; 8]> = held.joined.keys().copied().collect();
+        held.touched.extend(new_keys);
+        self.1.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Hold `id` for the call `call`, until the hold drops.
     pub(crate) fn hold(
         index: &Arc<Self>,
@@ -387,6 +410,7 @@ pub struct Saved {
     unresolved_trait_calls: TrackedMap<LambdaId, UnresolvedTraitCalls>,
     tags: TrackedSet<ArcStr>,
     def_assertions: DefAssertions,
+    static_callees_joined: AHashMap<BindId, Side>,
     _guard: SavedGuard,
 }
 
@@ -413,7 +437,7 @@ impl Saved {
             bind_to_lambda,
             batch_connect_targets,
             connect_targets,
-            static_callees: _,
+            static_callees,
             bind_reads,
             unresolved_trait_calls,
             written: _,
@@ -456,6 +480,7 @@ impl Saved {
             unresolved_trait_calls: unresolved_trait_calls.lock().clone(),
             tags: tags.clone(),
             def_assertions: def_assertions.lock().clone(),
+            static_callees_joined: static_callees.snapshot_joined(),
             _guard: SavedGuard::enter(control),
         }
     }
@@ -488,6 +513,7 @@ impl Saved {
             unresolved_trait_calls,
             tags,
             def_assertions,
+            static_callees_joined,
             _guard: _,
         } = self;
         ctx.env = env;
@@ -501,5 +527,6 @@ impl Saved {
         *ctx.unresolved_trait_calls.lock() = unresolved_trait_calls;
         ctx.tags = tags;
         *ctx.def_assertions.lock() = def_assertions;
+        ctx.static_callees.restore_joined(static_callees_joined);
     }
 }

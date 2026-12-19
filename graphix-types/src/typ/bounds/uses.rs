@@ -614,6 +614,9 @@ impl Solving {
 
     /// Register a use of whatever `t` turns out to be.
     pub fn watch(&mut self, env: &Env, t: &Type, u: Use) -> Result<()> {
+        for v in use_outs(&u) {
+            self.track(&v);
+        }
         let u = match u {
             Use::Select(id) => {
                 self.select_scrutinee(id, t.clone());

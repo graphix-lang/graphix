@@ -79,9 +79,9 @@ fn a_forwarded_var_orders_as_the_cell_it_stands_for() {
     assert_eq!(a.cmp(&c), Ordering::Greater);
 }
 
-/// Parallel workers reading one immutable `ArenaSnapshot` over an enclosing
-/// chain while mutating their own thread-local arenas agree with a fresh walk
-/// on every occurs check.
+/// Parallel workers reading an enclosing scope's shared cells concurrently
+/// while mutating their own thread-local scopes agree with a fresh walk on
+/// every occurs check.
 #[test]
 fn parallel_snapshot_occurs_checks_answer_as_a_fresh_walk_does() {
     let reaches = |from: &TVar, to: &TVar| {
@@ -92,15 +92,13 @@ fn parallel_snapshot_occurs_checks_answer_as_a_fresh_walk_does() {
     for round in 0..16u64 {
         crate::typ::bounds::scoped(|| {
             let shared = chain_of_bounds("s", 64);
-            let snap = arena::snapshot();
             let barrier = std::sync::Barrier::new(4);
             std::thread::scope(|s| {
                 for thread in 0..4u64 {
-                    let (shared, snap, barrier) = (&shared, &snap, &barrier);
+                    let (shared, barrier) = (&shared, &barrier);
                     s.spawn(move || {
                         let (_, _, _) = arena::in_store(
-                            SmallVec::from_iter([DetachedArena::new()]),
-                            Some(snap.clone()),
+                            SmallVec::from_iter([CellScope::new()]),
                             false,
                             || {
                                 let mut seed =

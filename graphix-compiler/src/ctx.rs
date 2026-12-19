@@ -278,6 +278,35 @@ impl Resolving {
     }
 
     /// Remove the innermost frame of `def` for `instance`.
+    fn update_ftype(&mut self, def: LambdaId, instance: LambdaInstanceId, ftype: FnType) {
+        let mut above: SmallVec<
+            [(LambdaId, ExprId, ResolvingLambda, Arc<AtomicUsize>); 4],
+        > = SmallVec::new();
+        let mut at = self.clone();
+        while let Some(f) = at.0.clone() {
+            if f.def == def && f.r.instance == instance {
+                let mut r = f.r.clone();
+                r.ftype = ftype;
+                let mut rebuilt = Resolving(Some(Arc::new(ResolvingFrame {
+                    def: f.def,
+                    source: f.source,
+                    r,
+                    total: f.total.clone(),
+                    next: f.next.clone(),
+                })));
+                for (d, source, r, total) in above.drain(..).rev() {
+                    let next = mem::take(&mut rebuilt);
+                    rebuilt.0 =
+                        Some(Arc::new(ResolvingFrame { def: d, source, r, total, next }));
+                }
+                *self = rebuilt;
+                return;
+            }
+            above.push((f.def, f.source, f.r.clone(), f.total.clone()));
+            at = f.next.clone();
+        }
+    }
+
     fn remove(&mut self, def: LambdaId, instance: LambdaInstanceId) {
         let mut above: SmallVec<
             [(LambdaId, ExprId, ResolvingLambda, Arc<AtomicUsize>); 4],
@@ -404,6 +433,16 @@ impl CompileCtx {
         r: ResolvingLambda,
     ) {
         self.resolving_lambdas.lock().push(def, source, r)
+    }
+
+    /// Update the cached `ftype` of an active resolving frame after zonking.
+    pub(crate) fn update_resolving_ftype(
+        &self,
+        def: LambdaId,
+        instance: LambdaInstanceId,
+        ftype: FnType,
+    ) {
+        self.resolving_lambdas.lock().update_ftype(def, instance, ftype)
     }
 
     /// Retire the innermost entry `push_resolving` made for `instance`.
@@ -2072,6 +2111,9 @@ impl<'a> ExecCtx<'a> {
         self.fn_param_args.clear();
         self.written.clear();
         self.block_typedefs.clear();
+        self.declared_returns.clear();
+        self.declared_vals.clear();
+        self.boundary = None;
         *self.resolving_lambdas.lock() = Resolving::default();
         self.defaults_in_check.clear();
         self.body = None;

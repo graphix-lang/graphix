@@ -37,7 +37,7 @@ use crate::{
     shared_map::SharedMap,
     typ::{
         CoreTrait, Type, bounds,
-        tvar::{DetachedArena, ForeignWrite},
+        tvar::{CellScope, ForeignWrite},
     },
     wrap,
 };
@@ -71,9 +71,9 @@ static DYNAMIC_TYP: LazyLock<Type> = LazyLock::new(|| {
 /// Where a module's body comes from.
 #[derive(Debug)]
 enum Body {
-    /// Compiled with the program, in its own detached cell arena: the cells it
-    /// creates belong to that arena, and its check writes no enclosing cells.
-    Static { arena: Option<DetachedArena> },
+    /// Compiled with the program, in its own detached cell scope: the cells it
+    /// creates belong to that scope, and its check writes no enclosing cells.
+    Static { scope: Option<CellScope> },
     /// Loaded at run time from the text `source` produces. The program's
     /// check of the signature and each load's run in `sig_env`: a dynamic
     /// module not exported from its parent would otherwise lose its bound
@@ -290,7 +290,7 @@ impl Module {
         let spec = image::LazySpec::decode(buf)?;
         let flags = image::flags_decode(buf)?;
         let mut body = match u8::decode(buf)? {
-            0 => Body::Static { arena: None },
+            0 => Body::Static { scope: None },
             1 => Body::dynamic(
                 decode_node(ctx, buf)?,
                 image::lexical_decode(buf)?,
@@ -455,7 +455,7 @@ impl Module {
         let mut t = Self::with(
             spec,
             flags,
-            Body::Static { arena: None },
+            Body::Static { scope: None },
             LoadedBody::empty(env),
             sig_binds(&ctx.env, scope),
             sig_decls,
@@ -464,14 +464,14 @@ impl Module {
             top_id,
         );
         let _module = profile::module(&scope.lexical);
-        let (compiled, arena) = bounds::detached(|| {
+        let (compiled, mod_scope) = bounds::detached(|| {
             t.compile_inner(ctx, &exprs)
                 .with_context(|| format_compact!("compiling module {}", scope.lexical))
                 .inspect_err(bounds::freeze_err)
         });
         compiled?;
-        if let Body::Static { arena: slot } = &mut t.body {
-            *slot = Some(arena);
+        if let Body::Static { scope: slot } = &mut t.body {
+            *slot = Some(mod_scope);
         }
         Ok(Node::new(t))
     }
@@ -1035,9 +1035,9 @@ impl Update for Module {
                 .at(&self.spec)?;
                 return wrap!(source, source.typecheck0_instance(ctx, types));
             }
-            Body::Static { arena } => {
-                if let Some(arena) = arena.take() {
-                    bounds::attach(arena);
+            Body::Static { scope } => {
+                if let Some(scope) = scope.take() {
+                    bounds::attach(scope);
                 }
             }
         }
@@ -1399,11 +1399,11 @@ impl Update for Module {
                 let t = Type::Primitive(Typ::String | Typ::Error);
                 wrap!(source, t.check_contains(&ctx.env, source.typ()))?;
             }
-            Body::Static { arena } => {
-                let own_arena = arena.take();
+            Body::Static { scope } => {
+                let own_scope = scope.take();
                 let _module = profile::module(&self.scope.lexical);
                 let (checked, foreign, solved) =
-                    bounds::in_module_task(bounds::checking(), own_arena, || {
+                    bounds::in_module_task(bounds::checking(), own_scope, || {
                         self.check_body(ctx)
                     });
                 if let Some(solved) = solved {

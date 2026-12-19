@@ -66,7 +66,7 @@ fn reaches_no_open_cell(
                     Ok(v) => v,
                     Err(done) => return done,
                 };
-                walked.push(tv.cell);
+                walked.push(tv.cell.clone());
                 reaches_no_open_cell(&binding, epoch, seen, walked)
                     && cons
                         .iter()
@@ -100,7 +100,7 @@ pub(in crate::typ) fn would_cycle_tv(tv: &TVar, t: &Type) -> bool {
     if t.is_tvar_free() {
         return false;
     }
-    let mut walk = CycleWalk::new(tv.cell, false);
+    let mut walk = CycleWalk::new(&tv.cell, false);
     let found = walk.go(t, Toward::Any, false).is_break();
     if !found {
         walk.number()
@@ -151,7 +151,7 @@ pub(crate) fn prove_ground_by_parts(v: &TVar) {
     let ground = parts_ground(&binding, epoch, &mut seen)
         && cons.iter().chain(below.iter()).all(|t| parts_ground(t, epoch, &mut seen));
     if ground {
-        arena::mark_ground(&[v.cell], epoch);
+        arena::mark_ground(std::slice::from_ref(&v.cell), epoch);
     }
 }
 
@@ -229,7 +229,7 @@ pub(in crate::typ) fn cycle_toward_tv(
     if !would_cycle_tv(tv, t) {
         return None;
     }
-    let mut walk = CycleWalk::new(tv.cell, true);
+    let mut walk = CycleWalk::new(&tv.cell, true);
     match walk.go(t, toward, false) {
         ControlFlow::Break(()) => Some(Cycle::Constructor),
         ControlFlow::Continue(()) => walk.bare.then_some(Cycle::Bare),
@@ -256,7 +256,7 @@ struct Numbering {
 }
 
 impl Numbering {
-    fn toward(target: CellId) -> Self {
+    fn toward(target: &CellId) -> Self {
         Self {
             target_n: arena::standing_place(target),
             path: SmallVec::new(),
@@ -284,7 +284,7 @@ struct CycleWalk {
 }
 
 impl CycleWalk {
-    fn new(target: CellId, track: bool) -> Self {
+    fn new(target: &CellId, track: bool) -> Self {
         let visits = match track {
             false => Visits::Once(LPooled::take(), Numbering::toward(target)),
             true => Visits::PerState(LPooled::take()),
@@ -420,7 +420,7 @@ impl CycleWalk {
                     numbering.ordered = false;
                     None
                 } else {
-                    arena::standing_place(tv.cell).map(|n| numbering.may_reach_target(n))
+                    arena::standing_place(&tv.cell).map(|n| numbering.may_reach_target(n))
                 }
             }
             Visits::PerState(_) => None,
@@ -433,7 +433,7 @@ impl CycleWalk {
             && tv.is_owned()
             && let Visits::Once(_, numbering) = &mut self.visits
         {
-            numbering.walked.push(tv.cell);
+            numbering.walked.push(tv.cell.clone());
         }
         ControlFlow::Continue(())
     }

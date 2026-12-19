@@ -170,55 +170,121 @@ pub(super) enum OuterKnown {
 
 impl OuterKnown {
     fn zonk(&self, memo: &mut ZonkMemo) -> Option<Self> {
-        let Self::Live(known) = self else { return None };
-        let known = known.lock();
-        let mut types: AHashMap<usize, Type> = known
-            .cells
-            .iter()
-            .filter_map(|(&addr, tv)| {
-                let t = Type::TVar(tv.clone());
-                let z = memo.zonk_type(&t).unwrap_or(t);
-                (!z.has_tvar()).then_some((addr, z))
-            })
-            .collect();
-        let mut schemes: SchemeRemapMap = AHashMap::with_capacity(known.schemes.len());
-        for (&k, remap) in known.schemes.iter() {
-            let mut cur = remap.clone();
-            let mut hops = 0usize;
-            while hops < known.schemes.len() {
-                let ptr = Arc::as_ptr(&cur.graph) as usize;
-                let Some(next) = known.schemes.get(&ptr) else { break };
-                if next.is_identity(&cur.graph) {
-                    break;
+        match self {
+            Self::Zonked(zk) => {
+                let mut types = zk.types.clone();
+                let mut changed = false;
+                for t in types.values_mut() {
+                    changed |= t.zonk(memo);
                 }
-                cur = cur.compose(next);
-                hops += 1;
-            }
-            let nr = match memo.zonk_scheme_graph(&cur.graph) {
-                Some(graph) => {
-                    for i in 0..cur.graph.len() as u32 {
-                        if let Some(t) = types.get(&cur.graph.slot_addr(i)).cloned() {
-                            types.entry(graph.slot_addr(i)).or_insert(t);
+                let mut schemes = zk.schemes.clone();
+                let keys: SmallVec<[usize; 4]> = schemes.keys().copied().collect();
+                for k in keys {
+                    let cur = schemes[&k].clone();
+                    let nr = match memo.zonk_scheme_graph(&cur.graph) {
+                        Some(graph) => {
+                            changed = true;
+                            for i in 0..cur.graph.len() as u32 {
+                                if let Some(t) =
+                                    types.get(&cur.graph.slot_addr(i)).cloned()
+                                {
+                                    types.entry(graph.slot_addr(i)).or_insert(t);
+                                }
+                            }
+                            crate::typ::SchemeRemap {
+                                graph,
+                                offset: cur.offset,
+                                slots: cur.slots,
+                            }
                         }
+                        None => cur,
+                    };
+                    if !nr.is_identity_key(k) {
+                        schemes.insert(k, nr.clone());
                     }
-                    crate::typ::SchemeRemap {
-                        graph,
-                        offset: cur.offset,
-                        slots: cur.slots,
+                    if let Some(zk_ptr) = memo.remapped_graph_ptr(k)
+                        && !nr.is_identity_key(zk_ptr)
+                        && !schemes.contains_key(&zk_ptr)
+                    {
+                        changed = true;
+                        schemes.insert(zk_ptr, nr);
                     }
                 }
-                None => cur,
-            };
-            if !nr.is_identity_key(k) {
-                schemes.insert(k, nr.clone());
+                changed |= memo.forward_slot_types(&mut types);
+                changed.then(|| Self::Zonked(SArc::new(ZonkedKnown { types, schemes })))
             }
-            if let Some(zk) = memo.remapped_graph_ptr(k)
-                && !nr.is_identity_key(zk)
-            {
-                schemes.insert(zk, nr);
+            Self::Live(known) => {
+                let known = known.lock();
+                let mut types: AHashMap<usize, Type> = known
+                    .cells
+                    .iter()
+                    .filter_map(|(&addr, tv)| {
+                        let t = Type::TVar(tv.clone());
+                        let z = memo.zonk_type(&t).unwrap_or(t);
+                        (!z.has_tvar() || tv.is_bound()).then_some((addr, z))
+                    })
+                    .collect();
+                let mut schemes: SchemeRemapMap =
+                    AHashMap::with_capacity(known.schemes.len());
+                for (&k, remap) in known.schemes.iter() {
+                    let mut cur = remap.clone();
+                    let mut hops = 0usize;
+                    while hops < known.schemes.len() {
+                        let ptr = Arc::as_ptr(&cur.graph) as usize;
+                        let Some(next) = known.schemes.get(&ptr) else { break };
+                        if next.is_identity(&cur.graph) {
+                            break;
+                        }
+                        // Don't collapse past a hop that drops a slot (`u32::MAX`)
+                        // whose intermediate `cur.graph.slot_addr` has a substitution
+                        // in `types`; leave `ptr -> next` for hop-by-hop lookup.
+                        let drops_known = (0..cur.graph.len() as u32).any(|i| {
+                            next.try_map_slot(i).is_none()
+                                && types.contains_key(&cur.graph.slot_addr(i))
+                        });
+                        if drops_known {
+                            break;
+                        }
+                        for i in 0..cur.graph.len() as u32 {
+                            if let Some(t) = types.get(&cur.graph.slot_addr(i)).cloned()
+                                && let Some(ns) = next.try_map_slot(i)
+                            {
+                                types.entry(next.graph.slot_addr(ns)).or_insert(t);
+                            }
+                        }
+                        cur = cur.compose(next);
+                        hops += 1;
+                    }
+                    let nr = match memo.zonk_scheme_graph(&cur.graph) {
+                        Some(graph) => {
+                            for i in 0..cur.graph.len() as u32 {
+                                if let Some(t) =
+                                    types.get(&cur.graph.slot_addr(i)).cloned()
+                                {
+                                    types.entry(graph.slot_addr(i)).or_insert(t);
+                                }
+                            }
+                            crate::typ::SchemeRemap {
+                                graph,
+                                offset: cur.offset,
+                                slots: cur.slots,
+                            }
+                        }
+                        None => cur,
+                    };
+                    if !nr.is_identity_key(k) {
+                        schemes.insert(k, nr.clone());
+                    }
+                    if let Some(zk) = memo.remapped_graph_ptr(k)
+                        && !nr.is_identity_key(zk)
+                    {
+                        schemes.insert(zk, nr);
+                    }
+                }
+                memo.forward_slot_types(&mut types);
+                Some(Self::Zonked(SArc::new(ZonkedKnown { types, schemes })))
             }
         }
-        Some(Self::Zonked(SArc::new(ZonkedKnown { types, schemes })))
     }
 
     fn materialize(&self) -> KnownMap {
@@ -243,6 +309,82 @@ impl OuterKnown {
 pub struct Tables {
     pub(super) table: SArc<DefTable>,
     pub(super) outer: Option<OuterKnown>,
+}
+
+impl Tables {
+    /// Apply a nested lambda's freshly sealed scheme `(map, graphs)` to both
+    /// its own table and its view of the enclosing instance's map, without
+    /// mutating the enclosing instance's shared `Known`.
+    pub(crate) fn seal(
+        &mut self,
+        map: &AHashMap<usize, Type>,
+        graphs: &mut SchemeRemapMap,
+    ) {
+        if let Some(t) = self.table.sealed(map, graphs) {
+            self.table = SArc::new(t);
+        }
+        let Some(outer) = &mut self.outer else { return };
+        let mut memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
+        match outer {
+            OuterKnown::Live(known) => {
+                let src = known.lock();
+                let mut cells = AHashMap::with_capacity(src.cells.len());
+                for (&addr, tv) in src.cells.iter() {
+                    let target = if let Some(st) = map.get(&tv.cell_addr()) {
+                        TVar::bound(st.clone())
+                    } else if let Some(b) = tv.binding()
+                        && let Some(st) = b.seal_with_memo(map, graphs, &mut memo)
+                    {
+                        TVar::bound(st)
+                    } else {
+                        tv.clone()
+                    };
+                    cells.insert(addr, target);
+                }
+                let mut schemes = src.schemes.clone();
+                for remap in schemes.values_mut() {
+                    let ptr = Arc::as_ptr(&remap.graph) as usize;
+                    if let Some(next) = graphs.get(&ptr)
+                        && !next.is_identity(&remap.graph)
+                    {
+                        *remap = remap.compose(next);
+                    }
+                }
+                for (&k, v) in graphs.iter() {
+                    if !v.is_identity_key(k) {
+                        schemes.entry(k).or_insert_with(|| v.clone());
+                    }
+                }
+                drop(src);
+                *outer =
+                    OuterKnown::Live(SArc::new(Mutex::new(KnownMap { cells, schemes })));
+            }
+            OuterKnown::Zonked(zk) => {
+                let mut types = AHashMap::with_capacity(zk.types.len());
+                for (&addr, t) in zk.types.iter() {
+                    let nt = t
+                        .seal_with_memo(map, graphs, &mut memo)
+                        .unwrap_or_else(|| t.clone());
+                    types.insert(addr, nt);
+                }
+                let mut schemes = zk.schemes.clone();
+                for remap in schemes.values_mut() {
+                    let ptr = Arc::as_ptr(&remap.graph) as usize;
+                    if let Some(next) = graphs.get(&ptr)
+                        && !next.is_identity(&remap.graph)
+                    {
+                        *remap = remap.compose(next);
+                    }
+                }
+                for (&k, v) in graphs.iter() {
+                    if !v.is_identity_key(k) {
+                        schemes.entry(k).or_insert_with(|| v.clone());
+                    }
+                }
+                *outer = OuterKnown::Zonked(SArc::new(ZonkedKnown { types, schemes }));
+            }
+        }
+    }
 }
 
 /// Which rows of a [`DefTable`] a walk takes.
@@ -1496,8 +1638,16 @@ fn compose_known(outer: Option<&OuterKnown>, mut own: AHashMap<usize, TVar>) -> 
             OuterKnown::Live(outer) => {
                 let outer = outer.lock();
                 for (&addr, tv) in outer.cells.iter() {
-                    let target =
-                        own.get(&tv.cell_addr()).cloned().unwrap_or_else(|| tv.clone());
+                    let target = own
+                        .get(&tv.cell_addr())
+                        .cloned()
+                        .or_else(|| match tv.binding() {
+                            Some(Type::Scheme(ref sr)) => {
+                                own.get(&sr.slot_addr()).cloned()
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| tv.clone());
                     own.entry(addr).or_insert(target);
                 }
                 schemes.extend(
@@ -1862,9 +2012,7 @@ impl InstanceTypes {
         }
         let ft = self.tables.table.ftypes.get(&id)?;
         let t = Type::Fn(ft.clone());
-        let mut known = self.known.lock();
-        let KnownMap { cells, schemes } = &mut *known;
-        match &bounds::instantiate_through_with(&t, current_level(), cells, schemes) {
+        match &self.instance_of(&t) {
             Type::Fn(ft) => Some(match ft.resolve_tvars_opt() {
                 Some(r) => TypArc::new(r),
                 None => ft.clone(),
