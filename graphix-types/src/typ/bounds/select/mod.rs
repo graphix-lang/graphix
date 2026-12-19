@@ -1057,7 +1057,6 @@ impl Solving {
             written: None,
             sites: None,
         });
-        self.late_selects.push(id);
         id
     }
 

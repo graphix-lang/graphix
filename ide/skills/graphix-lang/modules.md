@@ -239,14 +239,14 @@ returns (`mk(0)`), a struct field holding a lambda (`s.g`), and a binding
 something writes are one monomorphic instance, whose types all uses share:
 one fits a declaration at one type and is refused under a variable each
 call picks, as the method's value or called by the method's lambda. So is
-a method that writes an outer binding. The refusal says only "a declared
-type variable meets a value from outside the definition that declares it",
-or, for the outer write and for `let put = mk(0)` alike, "the
-implementation writes it to a binding outside its let, which has one type
-all uses share". Write the call inside the lambda (`|s, x| mk(0)(s, x)`),
-a direct `let` binding in the function's place, a type on the written
-binding that holds every `'a` (`let y: Any`), or the declaration at one
-type.
+a method that writes an outer binding. The refusal says "a generic function
+cannot capture `<name>` whose type is not yet decided: annotate `<name>` where
+it is bound", "a declared type variable meets a value from outside the
+definition that declares it", or, for `let put = mk(0)`, "the implementation
+writes it to a binding outside its let, which has one type all uses share".
+Write the call inside the lambda (`|s, x| mk(0)(s, x)`), a direct `let` binding
+in the function's place, a type on the written binding that holds every `'a`
+(`let y: Any`), or the declaration at one type.
 
 ```graphix,cases
 ok let g = |s, x| x; trait Put { val put: fn(self, x: 'a) -> 'a = g }; impl Put for i64 {}; (Put::put(1, 1), Put::put(1, "s"))
@@ -258,9 +258,9 @@ no "the implementation writes it to a binding outside its let, which has one typ
 ok let mk = |z| |s, x| x; trait Put { val put: fn(self, x: 'a) -> 'a }; impl Put for i64 { let put = |s, x| mk(0)(s, x) }; (Put::put(1, 1), Put::put(1, "s"))
 ok let mk = |z| |s, x| x + z; trait Put { val put: fn(self, x: i64) -> i64 }; impl Put for i64 { let put = mk(1) }; Put::put(1, 2)
 no "a declared type variable meets a value from outside the definition that declares it" let g = |s, x| x; g <- |s, x| x; trait Put { val put: fn(self, x: 'a) -> 'a }; impl Put for i64 { let put = g }; (Put::put(1, 1), Put::put(1, "s"))
-no "a declared type variable meets a value from outside the definition that declares it" let mk = || |s, x| x; let s0 = {g: |s, x| x, h: mk()}; trait Put { val put: fn(self, x: 'a) -> 'a }; impl Put for i64 { let put = |s, x| s0.h(s, x) }; (Put::put(1, 1), Put::put(1, "s"))
-no "a declared type variable meets a value from outside the definition that declares it" let s0 = {g: |s, x| x, h: |s, x| x}; trait Put { val put: fn(self, x: 'a) -> 'a }; impl Put for i64 { let put = |s, x| s0.h(s, x) }; (Put::put(1, 1), Put::put(1, "s"))
-no "give that binding a type that holds every 'a" let y = never(); trait T { val m: fn(self, x: 'a) -> 'a }; impl T for i64 { let m = |s, x| { y <- x; x } }; T::m(1, 1)
+no "a generic function cannot capture `s0` whose type is not yet decided" let mk = || |s, x| x; let s0 = {g: |s, x| x, h: mk()}; trait Put { val put: fn(self, x: 'a) -> 'a }; impl Put for i64 { let put = |s, x| s0.h(s, x) }; (Put::put(1, 1), Put::put(1, "s"))
+no "a generic function cannot capture `s0` whose type is not yet decided" let s0 = {g: |s, x| x, h: |s, x| x}; trait Put { val put: fn(self, x: 'a) -> 'a }; impl Put for i64 { let put = |s, x| s0.h(s, x) }; (Put::put(1, 1), Put::put(1, "s"))
+no "a generic function cannot capture `y` whose type is not yet decided" let y = never(); trait T { val m: fn(self, x: 'a) -> 'a }; impl T for i64 { let m = |s, x| { y <- x; x } }; T::m(1, 1)
 ok let y: Any = never(); trait T { val m: fn(self, x: 'a) -> 'a }; impl T for i64 { let m = |s, x| { y <- x; x } }; T::m(1, 1)
 ```
 

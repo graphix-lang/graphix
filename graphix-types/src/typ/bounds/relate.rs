@@ -858,77 +858,11 @@ fn used_as(ts: &[Type]) -> String {
     format!("a value here is used as {}, and no value is {all}", said.join(" and as "))
 }
 
-enum RefAppDispatch {
-    SplitOnly,
-    UnfoldOnly,
-    SplitThenUnfold,
-}
-
-fn ref_app_dispatch(env: &Env, mut body: Type) -> Result<RefAppDispatch> {
-    let mut seen: SmallVec<[crate::typ::TypeDefId; 4]> = SmallVec::new();
-    while let Type::Ref(tr) = &body {
-        if env.trait_of_ref(tr).is_some() {
-            break;
-        }
-        let key = tr.resolve_in(env).map(|r| r.def_key());
-        if let Some(k) = key
-            && seen.contains(&k)
-        {
-            break;
-        }
-        let next = match body.lookup_ref(env) {
-            Ok(n) if n != body => n,
-            _ => break,
-        };
-        if let Some(k) = key {
-            seen.push(k);
-        }
-        body = next;
-    }
-    if matches!(body, Type::Abstract { .. }) {
-        return Ok(RefAppDispatch::SplitOnly);
-    }
-    let fb = flat(env, body)?;
-    let member_may_app = |m: &Type| match &shallow(m) {
-        Type::App(..)
-        | Type::Array(_)
-        | Type::List(_)
-        | Type::Map(_)
-        | Type::Error(_)
-        | Type::TVar(_)
-        | Type::Any => true,
-        Type::Ref(r) => !r.params.is_empty(),
-        Type::Abstract { params, .. } => !params.is_empty(),
-        Type::Primitive(p) => p.intersects(Typ::Array | Typ::Map | Typ::Error),
-        _ => false,
-    };
-    let set_may_app = match &fb {
-        Type::Set(ms) => ms.iter().any(member_may_app),
-        _ => false,
-    };
-    if set_may_app || matches!(fb, Type::TVar(_)) {
-        return Ok(RefAppDispatch::UnfoldOnly);
-    }
-    let unfoldable = matches!(
-        fb,
-        Type::App(..) | Type::Array(_) | Type::List(_) | Type::Map(_) | Type::Error(_)
-    ) || matches!(
-        fb,
-        Type::Primitive(p) if p.intersects(Typ::Array | Typ::Map | Typ::Error)
-    );
-    Ok(if unfoldable {
-        RefAppDispatch::SplitThenUnfold
-    } else {
-        RefAppDispatch::SplitOnly
-    })
-}
-
 impl Solving {
     /// `a` fits where `b` is wanted. An open cell on either side takes the
     /// other as a bound, and the bound meets every bound the cell has on
     /// its other side.
     pub fn constrain(&mut self, env: &Env, a: &Type, b: &Type) -> Result<()> {
-        self.drain_outer_replay(env)?;
         self.relate(env, a, b)
     }
 
@@ -1370,55 +1304,41 @@ impl Solving {
                 Ok(())
             }
             (Type::Set(ms), _) => ms.iter().try_for_each(|m| self.constrain(env, m, &b)),
-            // a name against an application is split by its own parameters,
-            // except union/identity/transparent aliases that unfold to meet it
             (Type::Ref(_), Type::App(c, y)) => {
-                let body = shallow(&a.lookup_ref(env)?);
-                let split = |s: &mut Self| match Type::app_split(&a, env)? {
-                    Some((ctor, arg)) => {
+                if let Some((ctor, arg)) = Type::app_split(&a, env)? {
+                    let apply = |s: &mut Self| {
                         s.constrain(env, &ctor, c)?;
                         match ctor.fill_hole(y) {
                             Some(filled) => s.constrain(env, &a, &filled),
                             None => s.equal(env, &arg, y),
                         }
+                    };
+                    if matches!(shallow(&a.lookup_ref(env)?), Type::Abstract { .. }) {
+                        return apply(self);
                     }
-                    None => mismatch(env, &b, &a),
-                };
-                match ref_app_dispatch(env, body)? {
-                    RefAppDispatch::SplitOnly => split(self),
-                    RefAppDispatch::UnfoldOnly => self.unfolded(env, &a, &b),
-                    RefAppDispatch::SplitThenUnfold => {
-                        if self.attempting(split) {
-                            Ok(())
-                        } else {
-                            self.unfolded(env, &a, &b)
-                        }
+                    if self.attempting(apply) {
+                        return Ok(());
                     }
                 }
+                self.unfolded(env, &a, &b)
             }
             (Type::App(c, x), Type::Ref(_)) => {
-                let body = shallow(&b.lookup_ref(env)?);
-                let split = |s: &mut Self| match Type::app_split(&b, env)? {
-                    Some((ctor, arg)) => {
+                if let Some((ctor, arg)) = Type::app_split(&b, env)? {
+                    let apply = |s: &mut Self| {
                         s.constrain(env, c, &ctor)?;
                         match ctor.fill_hole(x) {
                             Some(filled) => s.constrain(env, &filled, &b),
                             None => s.equal(env, x, &arg),
                         }
+                    };
+                    if matches!(shallow(&b.lookup_ref(env)?), Type::Abstract { .. }) {
+                        return apply(self);
                     }
-                    None => mismatch(env, &b, &a),
-                };
-                match ref_app_dispatch(env, body)? {
-                    RefAppDispatch::SplitOnly => split(self),
-                    RefAppDispatch::UnfoldOnly => self.unfolded(env, &a, &b),
-                    RefAppDispatch::SplitThenUnfold => {
-                        if self.attempting(split) {
-                            Ok(())
-                        } else {
-                            self.unfolded(env, &a, &b)
-                        }
+                    if self.attempting(apply) {
+                        return Ok(());
                     }
                 }
+                self.unfolded(env, &a, &b)
             }
             (Type::Ref(_), _) | (_, Type::Ref(_)) => self.unfolded(env, &a, &b),
             // a variable held rigid with lower bounds (a generic binding's
@@ -1694,7 +1614,6 @@ impl Solving {
                 self.track(&u);
             }
             self.sent(w, &u);
-            self.record_shallow_flow(&u, w);
             // a shallower cell keeps the types `w` is held to and not `w`:
             // that all `w` holds is one type is said of it too, but where
             // an operation makes its values, of the type asked of it
@@ -1818,15 +1737,6 @@ impl Solving {
                 }
             }
             return Err(first);
-        }
-        if !self.shallow_flow.is_empty()
-            && let Some(tos) = self.shallow_flow.get(&w.cell_addr()).cloned()
-        {
-            for to in tos {
-                if !to.is_bound() && !quantified(&to) && !to.level().is_generic() {
-                    self.relate(env, a, &Type::TVar(to))?;
-                }
-            }
         }
         Ok(())
     }

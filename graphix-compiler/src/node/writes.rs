@@ -50,6 +50,23 @@ pub(super) fn written_formal_names(
     w.written.drain().map(|(_, n)| n).collect()
 }
 
+/// Free variable and connect references in a lambda's default expressions and
+/// body, respecting all inner lexical bindings and shadowing.
+pub(crate) fn free_refs(argspec: &[expr::Arg], body: &Expr) -> LPooled<Vec<ModPath>> {
+    let mut w = Writes::new(None);
+    w.refs = Some(LPooled::take());
+    for a in argspec {
+        if let Some(d) = a.kind.default() {
+            w.expr(d);
+        }
+    }
+    for a in argspec {
+        w.bound(&a.pattern);
+    }
+    w.expr(body);
+    w.refs.take().unwrap()
+}
+
 /// Per block being compiled, innermost last, the lets something in it
 /// writes ([`written_lets`]).
 #[derive(Default)]
@@ -128,6 +145,9 @@ struct Writes<'a> {
     /// The lambda bodies around the walk's position: a write in one
     /// compiles after the checks of the lets it may name.
     lambdas: usize,
+    /// When collecting free references ([`free_refs`]), unshadowed `Ref` and
+    /// `Connect` targets met during the walk.
+    refs: Option<LPooled<Vec<ModPath>>>,
 }
 
 static SINGLE_SCOPE: [u32; 1] = [0];
@@ -165,6 +185,7 @@ impl<'a> Writes<'a> {
             written: LPooled::take(),
             nested_globs: 0,
             lambdas: 0,
+            refs: None,
         }
     }
 
@@ -294,12 +315,25 @@ impl<'a> Writes<'a> {
         })
     }
 
+    fn note_ref(&mut self, name: &ModPath) {
+        let Some(refs) = &mut self.refs else { return };
+        let parts: SmallVec<[&str; 4]> = Path::parts(&**name).collect();
+        if let [n] = &parts[..]
+            && self.shadow.get(*n).is_some_and(|c| *c > 0)
+        {
+            return;
+        }
+        refs.push(name.clone());
+    }
+
     fn expr(&mut self, e: &Expr) {
         crate::stack::ensure_sufficient(|| match &e.kind {
+            ExprKind::Ref { name } => self.note_ref(name),
             ExprKind::Connect { name, value, deref, .. } => {
                 if !deref {
                     self.target(name)
                 }
+                self.note_ref(name);
                 self.expr(value)
             }
             ExprKind::ByRef(Mutability::Mut, inner) => {

@@ -227,7 +227,7 @@ let same = 'a: Number |y, x: 'a| { let z: 'a = y; x };
 fn a_hover_numbers_a_header_past_a_held_name() {
     const SRC: &str = "\
 let h = 'a: Number |x: 'a| -> 'a x;
-let rec rf = 'a: Number |x: 'a| -> 'a { let g = |y: i64| (rf, h); x };
+let rec rf = 'a: Number |x: 'a| -> 'a throws _ { let g = |y: i64| (rf, h); x };
 0
 ";
     let mut c = Client::start(&[("main.gx", SRC)]);
@@ -236,7 +236,7 @@ let rec rf = 'a: Number |x: 'a| -> 'a { let g = |y: i64| (rf, h); x };
     hover_is(
         &mut c,
         "let |g ",
-        "g: fn(y: i64) -> (fn(x: 'a) -> 'a, fn<'a1: Number>(x: 'a1) -> 'a1)",
+        "g: fn(y: i64) -> (fn(x: 'a) -> 'a throws _, fn<'a1: Number>(x: 'a1) -> 'a1)",
     );
 }
 

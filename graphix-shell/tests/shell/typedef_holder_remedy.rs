@@ -40,15 +40,15 @@ async fn typedef_holding_a_call_result_names_a_lambda() -> Result<()> {
     refused(
         "type H<'b> = {h: fn(x: 'b) -> 'b};\nlet mk = || |x| x;\n\
          let s0: H<'b> = {h: mk()};\nlet f = |x| s0.h(x)\n",
-        "a declared type variable meets a value from outside the definition that \
-         declares it ('a)",
+        "a generic function cannot capture `s0` whose type is not yet decided: \
+         annotate `s0` where it is bound",
     )
     .await?;
     refused(
         "type H<'b> = {h: fn(x: 'b) -> 'b};\nlet s0: H<'b> = {h: |x| x};\n\
          let f = |x| s0.h(x)\n",
-        "a declared type variable meets a value from outside the definition that \
-         declares it ('a)",
+        "a generic function cannot capture `s0` whose type is not yet decided: \
+         annotate `s0` where it is bound",
     )
     .await?;
     accepted("let h = |x| x;\nlet f = |x| h(x)\n").await
@@ -65,9 +65,8 @@ async fn typedef_holding_the_cell_in_data_names_its_type() -> Result<()> {
     };
     refused(
         &m("'b"),
-        "the implementation writes it to s0, a binding outside its let, which has one \
-         type all uses share: give s0 a type that holds every 'a, or declare the val at \
-         one type",
+        "a generic function cannot capture `s0` whose type is not yet decided: \
+         annotate `s0` where it is bound",
     )
     .await?;
     accepted(&m("Any")).await

@@ -1024,7 +1024,7 @@ run!(
 
 run!(
     a_quantified_trait_default_writing_an_outer_binding_is_refused,
-    refused("where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused("a generic function cannot capture `v` whose type is not yet decided: annotate `v` where it is bound"),
     "/test.gx" => r#"
         let v = never();
         trait T { val m: fn<'a: Any>(self, x: 'a) -> 'a = |s, x| { v <- x; x } };
@@ -1058,7 +1058,7 @@ run!(
 
 run!(
     an_impl_methods_quantified_annotation_over_an_outer_writer_is_refused,
-    refused("where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused("a generic function cannot capture `v` whose type is not yet decided: annotate `v` where it is bound"),
     "/test.gx" => r#"
         trait T { val m: fn(self, x: 'a) -> 'a };
         let v = never();
@@ -1111,7 +1111,7 @@ run!(
 
 run!(
     an_unannotated_impl_method_under_a_quantified_val_writing_an_outer_binding_is_refused,
-    refused("where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused("a generic function cannot capture `v` whose type is not yet decided: annotate `v` where it is bound"),
     "/test.gx" => r#"
         let v = never();
         trait T { val m: fn<'a: Any>(self, x: 'a) -> 'a };
@@ -2026,7 +2026,7 @@ run!(
     };
     f("s")
 }"#,
-    is(Value::String(arcstr::literal!("s")));
+    refused("a generic function cannot capture `g` whose type is not yet decided: annotate `g` where it is bound");
     FuseExpect::None
 );
 
@@ -2045,8 +2045,8 @@ run!(
     };
     f(21)
 }"#,
-    is(Value::I64(21));
-    FuseExpect::Jit
+    refused("a generic function cannot capture `g` whose type is not yet decided: annotate `g` where it is bound");
+    FuseExpect::None
 );
 
 run!(

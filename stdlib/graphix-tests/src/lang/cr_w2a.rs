@@ -922,20 +922,47 @@ run!(
 );
 
 run!(
-    constructor_trait_aliased_union_and_multi_hop_receivers,
+    constructor_trait_multi_hop_receiver,
     r#"{
-        type U = [Array<i64>, Array<string>];
         type A = Array<i64>;
         type B = A;
-        type K = i64;
-        type M<'a> = Map<i64, 'a>;
-        let x1: U = [1];
         let x2: B = [1, 2, 3];
-        let x3: [Map<K, i64>, Map<i64, string>] = { 1 => 2 };
-        let x4: [M<i64>, Map<i64, string>] = { 1 => 2 };
-        (Collection::len(x1), Collection::len(x2), Collection::len(x3), Collection::len(x4))
+        Collection::len(x2)
     }"#,
-    prints("[i64:1, i64:3, i64:1, i64:1]")
+    is(Value::I64(3))
+);
+
+run!(
+    constructor_trait_aliased_union_receiver_refused,
+    r#"{
+        type U = [Array<i64>, Array<string>];
+        let x1: U = [1];
+        Collection::len(x1)
+    }"#,
+    refused("U has no implementation of Collection::len: a constructor trait requires one type constructor");
+    FuseExpect::None
+);
+
+run!(
+    constructor_trait_union_of_aliased_map_keys_refused,
+    r#"{
+        type K = i64;
+        let x3: [Map<K, i64>, Map<i64, string>] = { 1 => 2 };
+        Collection::len(x3)
+    }"#,
+    refused("[Map<i64, string>, Map<K, i64>] has no implementation of Collection::len: a constructor trait requires one type constructor");
+    FuseExpect::None
+);
+
+run!(
+    constructor_trait_union_of_aliased_map_ctor_refused,
+    r#"{
+        type M<'a> = Map<i64, 'a>;
+        let x4: [M<i64>, Map<i64, string>] = { 1 => 2 };
+        Collection::len(x4)
+    }"#,
+    refused("has no implementation of Collection::len: a constructor trait requires one type constructor");
+    FuseExpect::None
 );
 
 run!(

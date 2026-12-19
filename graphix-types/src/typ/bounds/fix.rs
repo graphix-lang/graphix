@@ -542,7 +542,6 @@ impl Solving {
         last: bool,
         mark: usize,
     ) -> Result<()> {
-        self.drain_outer_replay(env)?;
         let prev_min = std::mem::replace(&mut self.fixing_min, min);
         let res = (|| {
             loop {
@@ -612,12 +611,6 @@ impl Solving {
                     negative_cells(u, false, &mut work);
                 }
                 work.extend(known(&v, |k| k.sinks.clone()));
-                if let Some((_, tos)) = self.shallow_to_deep.get(&v.cell_addr()) {
-                    work.extend(tos.iter().cloned());
-                }
-                if let Some(tos) = self.shallow_flow.get(&v.cell_addr()) {
-                    work.extend(tos.iter().cloned());
-                }
                 for (u, _, _) in uses(&v).iter() {
                     match u {
                         Use::Field { out, write: true, .. }
@@ -838,6 +831,102 @@ impl Solving {
         Ok(any)
     }
 
+    /// Open cells reachable from unmet uses, held unions, pending selects, or
+    /// pending `?`/`$` strips starting from `mark`.
+    fn waiting_cells(&self, mark: usize) -> Cells {
+        let mut waiting = Cells::new();
+        for v in self.cells[mark..].iter().filter(|v| !v.is_bound() && !quantified(v)) {
+            for (u, _, _) in uses(v).iter().filter(|(_, met, _)| !met) {
+                for o in use_outs(u).iter() {
+                    self.reach(&Type::TVar(o.clone()), &mut waiting)
+                }
+            }
+        }
+        for (_, b, _) in self.held.iter() {
+            for v in open_cells(b) {
+                self.reach(&Type::TVar(v), &mut waiting)
+            }
+        }
+        for id in 0..self.selects.len() {
+            if self.select_pending(id) {
+                for v in self.select_cells(id) {
+                    self.reach(&Type::TVar(v), &mut waiting)
+                }
+            }
+        }
+        for (_, out, raised, _, _) in self.strips.iter() {
+            for v in open_cells(out).into_iter().chain(raised.iter().flat_map(open_cells))
+            {
+                self.reach(&Type::TVar(v), &mut waiting)
+            }
+        }
+        waiting
+    }
+
+    /// Settle already-decided, non-written, positive open cells of a captured
+    /// outer binding `t` (such as `let n = 1 + 2` or `let xs = [1, 2]`) so a
+    /// closure capturing `t` stays polymorphic when `t`'s type is already
+    /// determined. Returns `true` if `t` now has no open non-generic cells at
+    /// `max_depth` or shallower.
+    pub fn try_settle_captured(
+        &mut self,
+        env: &Env,
+        t: &Type,
+        max_depth: u32,
+        written_cells: &AHashSet<usize>,
+    ) -> Result<bool> {
+        let roots = open_cells(t);
+        if !roots.iter().any(|v| {
+            !v.is_frozen()
+                && !quantified(v)
+                && !v.level().is_generic()
+                && v.level().depth() <= max_depth
+        }) {
+            return Ok(true);
+        }
+        let mut neg: SmallVec<[TVar; 8]> = SmallVec::new();
+        negative_cells(t, true, &mut neg);
+        if !neg.is_empty() {
+            return Ok(false);
+        }
+        let waiting = self.waiting_cells(0);
+        let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut work: SmallVec<[TVar; 8]> = roots.iter().cloned().collect();
+        while let Some(u) = work.pop() {
+            if !u.is_open()
+                || u.is_frozen()
+                || quantified(&u)
+                || u.level().is_generic()
+                || !seen.insert(u.cell_addr())
+            {
+                continue;
+            }
+            if written_cells.contains(&u.cell_addr())
+                || !decided(&u)
+                || waiting.has(&u)
+                || uses(&u).iter().any(|(_, met, _)| !met)
+            {
+                return Ok(false);
+            }
+            let mut below: SmallVec<[TVar; 4]> = SmallVec::new();
+            u.cell_lower().iter().for_each(|l| cells_of(l, false, &mut below));
+            work.extend(below);
+            work.extend(feeders(&u));
+            work.extend(known(&u, |k| k.from.clone()));
+        }
+        for v in roots {
+            if v.is_open()
+                && !v.is_frozen()
+                && !quantified(&v)
+                && !v.level().is_generic()
+                && v.level().depth() <= max_depth
+            {
+                self.fix(env, &v)?;
+            }
+        }
+        Ok(!super::has_open_cell_at_or_below(t, max_depth))
+    }
+
     /// Fix open cells from `mark` onward at depth `>= min`; with `force`,
     /// routes remaining waiting selects and fixes cells regardless of `waiting`.
     fn fix_cells(
@@ -857,50 +946,7 @@ impl Solving {
             flowing.into_iter().partition(|v| copied_formal(v) || singleton(v));
         let (reads_type_empty, rest_empty): (Vec<TVar>, Vec<TVar>) =
             empty.into_iter().partition(|v| reads_type(v));
-        let mut waiting = Cells::new();
-        if !force {
-            for v in self.cells[mark..].iter().filter(|v| !v.is_bound() && !quantified(v))
-            {
-                for (u, _, _) in uses(v).iter().filter(|(_, met, _)| !met) {
-                    for o in use_outs(u).iter() {
-                        self.reach(&Type::TVar(o.clone()), &mut waiting)
-                    }
-                }
-            }
-            for (_, b, _) in self.held.iter() {
-                for v in open_cells(b) {
-                    self.reach(&Type::TVar(v), &mut waiting)
-                }
-            }
-            for id in 0..self.selects.len() {
-                if self.select_pending(id) {
-                    for v in self.select_cells(id) {
-                        self.reach(&Type::TVar(v), &mut waiting)
-                    }
-                }
-            }
-            for (_, out, raised, _, _) in self.strips.iter() {
-                for v in
-                    open_cells(out).into_iter().chain(raised.iter().flat_map(open_cells))
-                {
-                    self.reach(&Type::TVar(v), &mut waiting)
-                }
-            }
-            if !self.shallow_to_deep.is_empty() {
-                let mut i = 0;
-                while i < waiting.met.len() {
-                    let addr = waiting.met[i].cell_addr();
-                    i += 1;
-                    if let Some((_, tos)) = self.shallow_to_deep.get(&addr) {
-                        for to in tos.clone() {
-                            if !to.is_bound() && !quantified(&to) {
-                                self.reach(&Type::TVar(to), &mut waiting);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let waiting = if force { Cells::new() } else { self.waiting_cells(mark) };
         let mut fixed = false;
         if force {
             let mine = |s: &Self, id: usize, t: &Type| {
@@ -1140,18 +1186,6 @@ impl Solving {
                         }
                     }
                     _ => return true,
-                }
-            }
-            if let Some(tos) = self.shallow_flow.get(&v.cell_addr()) {
-                for u in tos {
-                    if twin(u) {
-                        if !seen.contains(&u.cell_addr()) {
-                            seen.push(u.cell_addr());
-                            work.push(u.clone());
-                        }
-                    } else {
-                        return true;
-                    }
                 }
             }
         }
@@ -1559,9 +1593,6 @@ impl Solving {
                 seen_above.insert(v.cell_addr());
                 let mut above_work: SmallVec<[Type; 4]> =
                     v.cell_above().into_iter().collect();
-                if let Some(tos) = self.shallow_flow.get(&v.cell_addr()) {
-                    above_work.extend(tos.iter().cloned().map(Type::TVar));
-                }
                 let mut idx = 0;
                 while idx < above_work.len() {
                     let u = above_work[idx].clone();
@@ -1575,9 +1606,6 @@ impl Solving {
                     {
                         if seen_above.insert(c.cell_addr()) {
                             above_work.extend(c.cell_above());
-                            if let Some(tos) = self.shallow_flow.get(&c.cell_addr()) {
-                                above_work.extend(tos.iter().cloned().map(Type::TVar));
-                            }
                         }
                         continue;
                     }
@@ -1793,17 +1821,6 @@ impl Solving {
                     Type::Bound(_) => (),
                     u if u.is_trait_ref(env) => (),
                     _ => return true,
-                }
-            }
-            if let Some(tos) = self.shallow_flow.get(&w.cell_addr()) {
-                for c in tos {
-                    if c.is_rigid() || quantified(c) {
-                        return true;
-                    }
-                    if !seen.contains(&c.cell_addr()) {
-                        seen.push(c.cell_addr());
-                        work.push(c.clone());
-                    }
                 }
             }
         }

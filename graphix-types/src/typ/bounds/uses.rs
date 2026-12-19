@@ -8,7 +8,8 @@ use crate::{
     env::Env,
     stack::ensure_sufficient,
     typ::{
-        FnArgKind, FnArgType, FnType, Mutability, PrintFlag, TVar, Type, node_addr,
+        FnArgKind, FnArgType, FnType, Mutability, PrintFlag, TVar, Type, TypeDefId,
+        node_addr,
         setops::strictly_identical,
         tvar::{AtLevel, Level, ShortName},
     },
@@ -287,107 +288,6 @@ pub fn raised_payload(env: &Env, handler: &Type) -> Option<Type> {
         }
         _ => None,
     })
-}
-
-enum CtorCollapse {
-    Empty,
-    Open,
-    One { whole: Type },
-    Mixed,
-}
-
-fn collapse_constructor(env: &Env, t: &Type) -> Result<CtorCollapse> {
-    fn collect(
-        env: &Env,
-        t: &Type,
-        seen: &mut TypeSeen,
-        out: &mut SmallVec<[Type; 4]>,
-    ) -> Result<()> {
-        ensure_sufficient(|| {
-            let s = shallow(t);
-            match &s {
-                Type::Bottom => Ok(()),
-                Type::Set(ms) => ms.iter().try_for_each(|m| collect(env, m, seen, out)),
-                Type::App(c, x) => match Type::app_filled(c, x) {
-                    Some(filled) => collect(env, &filled, seen, out),
-                    None => Ok(out.push(s)),
-                },
-                named @ Type::Ref(r)
-                    if r.params.is_empty() && !named.is_trait_ref(env) =>
-                {
-                    let body = shallow(&named.lookup_ref(env)?);
-                    if !seen.insert(named.clone()) {
-                        return Ok(());
-                    }
-                    match &body {
-                        Type::Set(_) | Type::TVar(_) | Type::Ref(_) | Type::App(..) => {
-                            collect(env, &body, seen, out)
-                        }
-                        _ => Ok(out.push(s)),
-                    }
-                }
-                _ => Ok(out.push(s)),
-            }
-        })
-    }
-    let mut flat: SmallVec<[Type; 4]> = SmallVec::new();
-    collect(env, t, &mut TypeSeen::new(), &mut flat)?;
-    if flat.is_empty() {
-        return Ok(CtorCollapse::Empty);
-    }
-    let mut seen_ctor: Option<Type> = None;
-    let mut elems: SmallVec<[Type; 4]> = SmallVec::new();
-    for m in flat.iter() {
-        if open(m).is_some() {
-            return Ok(CtorCollapse::Open);
-        }
-        let (ctor, elem) = match m {
-            Type::App(c, x) => {
-                let cs = shallow(c);
-                if open(&cs).is_some() {
-                    return Ok(CtorCollapse::Open);
-                }
-                (cs, (**x).clone())
-            }
-            _ if m.holes() > 0 => (m.clone(), Type::Hole),
-            _ => match Type::app_split(m, env)? {
-                Some(pair) => pair,
-                None => return Ok(CtorCollapse::Mixed),
-            },
-        };
-        match &seen_ctor {
-            None => seen_ctor = Some(ctor),
-            Some(prev) => {
-                let same = strictly_identical(prev, &ctor)
-                    || (!prev.has_free()
-                        && !ctor.has_free()
-                        && prev.decided_holds(env, &ctor)?
-                        && ctor.decided_holds(env, prev)?);
-                if !same {
-                    if prev.has_free() || ctor.has_free() {
-                        return Ok(CtorCollapse::Open);
-                    }
-                    return Ok(CtorCollapse::Mixed);
-                }
-            }
-        }
-        elems.push(elem);
-    }
-    let Some(ctor) = seen_ctor else { return Ok(CtorCollapse::Empty) };
-    let elem = match &mut elems[..] {
-        [] => Type::Bottom,
-        [one] => std::mem::take(one),
-        many => union_of(many.iter().cloned()),
-    };
-    let whole = match &ctor {
-        Type::TVar(_) => Type::App(Gc::new(ctor), Gc::new(elem)),
-        _ if matches!(elem, Type::Hole) => ctor,
-        _ => match ctor.fill_hole(&elem) {
-            Some(w) => w,
-            None => return Ok(CtorCollapse::Mixed),
-        },
-    };
-    Ok(CtorCollapse::One { whole })
 }
 
 fn same_use(a: &Use, b: &Use) -> bool {
@@ -852,29 +752,42 @@ impl Solving {
                 }
                 return Ok(false);
             }
-            return match collapse_constructor(env, &a)? {
-                CtorCollapse::Empty => Ok(false),
-                CtorCollapse::Open => {
-                    self.watch_method_open(env, &a, u.clone())?;
-                    Ok(false)
+            if let Type::App(c, _) = &a
+                && open(&shallow(c)).is_some()
+            {
+                self.watch_method_open(env, &a, u.clone())?;
+                return Ok(false);
+            }
+            let mut peeled = a.clone();
+            let mut seen: SmallVec<[TypeDefId; 4]> = SmallVec::new();
+            while let Type::Ref(tr) = &peeled
+                && tr.params.is_empty()
+                && !peeled.is_trait_ref(env)
+            {
+                let Some(r) = tr.resolve_in(env) else { break };
+                let key = r.def_key();
+                if seen.contains(&key) {
+                    break;
                 }
-                CtorCollapse::Mixed => bail!(
+                seen.push(key);
+                let next = shallow(&peeled.lookup_ref(env)?);
+                if next == peeled {
+                    break;
+                }
+                peeled = next;
+            }
+            if matches!(peeled, Type::Set(_)) {
+                bail!(
                     "{a} has no implementation of {name}: a constructor trait requires \
                      one type constructor"
-                ),
-                CtorCollapse::One { whole } => {
-                    if !strictly_identical(&a, &whole) {
-                        self.constrain(env, &a, &whole)?;
-                    }
-                    if self.apply_method_typing(
-                        env, &whole, typings, *receiver, *at, args, out, throws, *level,
-                    )? {
-                        Ok(true)
-                    } else {
-                        bail!("{whole} has no implementation of {name}")
-                    }
-                }
-            };
+                );
+            }
+            if self.apply_method_typing(
+                env, &a, typings, *receiver, *at, args, out, throws, *level,
+            )? {
+                return Ok(true);
+            }
+            bail!("{a} has no implementation of {name}")
         }
         ensure_sufficient(|| match (&a, u) {
             (Type::Bottom, _) => Ok(false),

@@ -712,14 +712,40 @@ impl Bind {
         }
         let around = current_level();
         let is_written = written(ctx, &self.pattern);
+        let mut captures_open_outer = false;
+        if let Held::Definition(level) = self.held
+            && !is_written
+            && let Some(lam) = direct_lambda_value(&self.node)
+            && let Some(def) = lam.def_value().downcast_ref::<LambdaDef>()
+        {
+            let mut own_ids: SmallVec<[BindId; 2]> = SmallVec::new();
+            self.pattern.ids(&mut |id| own_ids.push(id));
+            if let Some(cap) =
+                super::lambda::open_outer_capture(ctx, def, &own_ids, around)?
+            {
+                let explicit_generic = super::lambda::has_declared_tvar(
+                    &Type::Fn(def.typ.clone()),
+                    def.level,
+                ) || (b.typ.is_some()
+                    && super::lambda::has_declared_tvar(&self.typ, level));
+                if explicit_generic {
+                    bailat!(
+                        self.spec,
+                        "a generic function cannot capture `{cap}` whose type is not yet \
+                         decided: annotate `{cap}` where it is bound"
+                    );
+                }
+                captures_open_outer = true;
+            }
+        }
         let generalize_def = if matches!(self.held, Held::Definition(_)) {
-            if is_written {
+            if is_written || captures_open_outer {
                 self.pattern.ids(&mut |id| {
                     ctx.env.poly_binds.remove(&id);
                 });
                 mark_value(&mut self.node, false, true);
             }
-            !is_written
+            !is_written && !captures_open_outer
         } else {
             if is_written {
                 mark_value(&mut self.node, false, true);
@@ -1559,6 +1585,26 @@ fn mark_value(node: &mut Node, named: bool, method_block: bool) {
         && let Some(last) = b.children.last_mut()
     {
         mark_value(last, named, true)
+    }
+}
+
+/// The direct lambda `node` is, through grouping parentheses, seq wrappers,
+/// and pass-through samples, without descending into blocks.
+fn direct_lambda_value(node: &Node) -> Option<&super::lambda::Lambda> {
+    if let Some(l) = node.downcast_ref::<super::lambda::Lambda>() {
+        Some(l)
+    } else if let Some(p) = node.downcast_ref::<super::ExplicitParens>() {
+        direct_lambda_value(&p.n)
+    } else if let Some(g) = node.downcast_ref::<super::error::SeqGuard>() {
+        direct_lambda_value(&g.n)
+    } else if let Some(c) = node.downcast_ref::<super::seq_machine::SeqCapture>() {
+        direct_lambda_value(&c.live)
+    } else if let Some(s) = node.downcast_ref::<super::Sample>()
+        && s.is_pass_through()
+    {
+        direct_lambda_value(&s.arg.node)
+    } else {
+        None
     }
 }
 

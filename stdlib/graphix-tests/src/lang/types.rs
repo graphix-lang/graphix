@@ -2558,19 +2558,22 @@ run!(
     default_factory_open_array,
     "{ let mk = |z| { let g = |#d: Array<'q> = [z], x| [d, [x]]; g }; \
        let f = mk(1); f(2) }",
-    prints("[[i64:1], [i64:2]]"); FuseExpect::None
+    refused("a generic function cannot capture `z` whose type is not yet decided: annotate `z` where it is bound");
+    FuseExpect::None
 );
 run!(
     default_factory_open_struct,
     "{ let mk = |z| { let g = |#d: {v: 'q} = {v: z}, x| (d, x); g }; \
        let f = mk(1); f(2) }",
-    prints(r#"[[["v", i64:1]], i64:2]"#); FuseExpect::None
+    refused("a generic function cannot capture `z` whose type is not yet decided: annotate `z` where it is bound");
+    FuseExpect::None
 );
 run!(
     default_factory_open_union,
     "{ let mk = |z| { let g = |#d: [null, 'q] = z, x| (d, x); g }; \
        let f = mk(1); f(2) }",
-    prints("[i64:1, i64:2]"); FuseExpect::None
+    refused("a generic function cannot capture `z` whose type is not yet decided: annotate `z` where it is bound");
+    FuseExpect::None
 );
 run!(
     default_factory_closed_parameter,
@@ -3120,9 +3123,8 @@ const NEVER_OF_AN_UNBOUNDED_APPLICATION: &str = r#"{
     never<Num<string>>()
 }"#;
 
-// A cell of a definition that an undecided binding outside it flows into
-// is decided outside, where the definition's declared variables stand for
-// nothing: one flowing in beside it is refused, naming the binding.
+// A generic function cannot capture an outer binding whose type is not yet
+// decided: capturing it is refused, naming the binding to annotate.
 const DECLARED_CONSTRAINS_OUTER: &str = r#"{
     let y = never();
     let g = 'b: 'c, 'c: Any |p: 'b, q: 'c| q;
@@ -3306,10 +3308,10 @@ mod unsound_acceptances {
         PRODUCT_UNION => "does not contain",
         PRODUCT_UNION_VARIANT => "does not contain",
         REF_UNION_PARAMS => "i64 does not contain string",
-        DECLARED_CONSTRAINS_OUTER => "the declared type variable 'a meets a value from \
-            outside the definition that declares it, whose type the code around decides: \
-            declare `y`'s type where it is bound",
-        DECLARED_BESIDE_AN_OUTER_ELEMENT => "declare `y`'s type where it is bound",
+        DECLARED_CONSTRAINS_OUTER => "a generic function cannot capture `y` whose type \
+            is not yet decided: annotate `y` where it is bound",
+        DECLARED_BESIDE_AN_OUTER_ELEMENT => "a generic function cannot capture `y` whose \
+            type is not yet decided: annotate `y` where it is bound",
         RIGID_BELOW_UNANNOTATED => "does not contain i64",
         NEVER_OF_AN_UNBOUNDED_APPLICATION => "Number does not contain string",
         TYPE_TEST_HOLDING_A_FN => "can't match on a type holding a function",
@@ -4349,9 +4351,9 @@ const RIGID_SURVIVES_ALIAS: &str = r#"
 
 run!(rigid_survives_alias, RIGID_SURVIVES_ALIAS, refused("type mismatch i64 does not contain 'a"); FuseExpect::None);
 
-// A declared variable is each call's own: nothing outside the definition
-// may hold a value of it, written directly, through a reference or by a
-// function that shares the outer binding's type.
+// A generic function cannot capture an outer binding whose type is not yet
+// decided, whether written directly, through a collection, through a
+// reference, or via a helper.
 run!(
     declared_variable_escapes_by_a_write,
     r#"{
@@ -4361,7 +4363,7 @@ run!(
     let k: i64 = y;
     k
 }"#,
-    refused("type mismatch i64 does not contain string");
+    refused("a generic function cannot capture `y` whose type is not yet decided: annotate `y` where it is bound");
     FuseExpect::None
 );
 run!(
@@ -4373,7 +4375,7 @@ run!(
     let k: i64 = y;
     k
 }"#,
-    refused("type mismatch i64 does not contain string");
+    refused("a generic function cannot capture `y` whose type is not yet decided: annotate `y` where it is bound");
     FuseExpect::None
 );
 run!(
@@ -4384,7 +4386,7 @@ run!(
     let f = 'a: Concrete |x: 'a| -> 'a { *r <- x; x };
     f(1)
 }"#,
-    prints("i64:1");
+    refused("a generic function cannot capture `r` whose type is not yet decided: annotate `r` where it is bound");
     FuseExpect::None
 );
 run!(
@@ -4395,12 +4397,11 @@ run!(
     let f = 'a: Concrete |x: 'a| -> 'a put(x);
     f(1)
 }"#,
-    prints("i64:1");
+    refused("a generic function cannot capture `put` whose type is not yet decided: annotate `put` where it is bound");
     FuseExpect::None
 );
-// A variable the signature only names is no quantifier: a write of it
-// outside the definition makes the definition monomorphic in it, so a
-// second type is refused at its call.
+// A function naming a type variable in its signature is generic and cannot
+// capture an outer binding whose type is not yet decided.
 run!(
     written_variable_written_outside_is_monomorphic,
     r#"{
@@ -4412,7 +4413,7 @@ run!(
     let k: i64 = y;
     (v, k, note(2, 3), last)
 }"#,
-    prints("[i64:1, i64:1, i64:2, i64:3]");
+    refused("a generic function cannot capture `y` whose type is not yet decided: annotate `y` where it is bound");
     FuseExpect::None
 );
 run!(
@@ -4422,7 +4423,7 @@ run!(
     let h = |x: 'a| -> 'a { y <- x; x };
     (h(1), h("s"), y)
 }"#,
-    prints(r#"[i64:1, "s", i64:1]"#);
+    refused("a generic function cannot capture `y` whose type is not yet decided: annotate `y` where it is bound");
     FuseExpect::None
 );
 
@@ -4433,7 +4434,7 @@ run!(
     let h = |x: 'a| -> 'a { y <- x; x };
     (h(1), h("s"), y + 1)
 }"#,
-    refused("both operands must be one numeric type");
+    refused("a generic function cannot capture `y` whose type is not yet decided: annotate `y` where it is bound");
     FuseExpect::None
 );
 run!(
@@ -4625,7 +4626,8 @@ run!(
   };
   outer(1)
 }"#,
-    refused("string does not contain i64")
+    refused("a generic function cannot capture `n` whose type is not yet decided: annotate `n` where it is bound");
+    FuseExpect::None
 );
 
 /// A union implements no trait whose method takes `self` beyond the
@@ -8181,11 +8183,11 @@ run!(
     FuseExpect::None
 );
 
-// A write to a binding outside is the escape itself, whatever else is unwritten.
+// A generic definition capturing an undecided outer binding is refused.
 run!(
     a_named_definition_writing_outside_hands_its_value_out,
     "{ let y = never(); let t = 'a: Concrete |x: 'a| { y <- x; x }; t(1) }",
-    prints("i64:1");
+    refused("a generic function cannot capture `y` whose type is not yet decided: annotate `y` where it is bound");
     FuseExpect::None
 );
 
@@ -19555,8 +19557,8 @@ run!(
     FuseExpect::Jit
 );
 
-// A rigid quantifier cannot be unified with an outer cell through a
-// polymorphic helper (`g(y, x)` where `y` is outer and returned as `'a`).
+// A generic function cannot capture an outer binding whose type is not yet
+// decided (`g` holds open cells from calling an unannotated wrapper).
 run!(
     rigid_quantifier_escape_through_helper_refused,
     r#"{
@@ -19568,12 +19570,12 @@ run!(
     y <- 5;
     (f(1), t)
 }"#,
-    refused("a declared type variable meets a value from outside the definition that declares it ('a)");
+    refused("a generic function cannot capture `g` whose type is not yet decided: annotate `g` where it is bound");
     FuseExpect::None
 );
 
-// Discarding a covariant outer call `g(y, x)` while returning `x` extrudes
-// `x` covariantly and keeps `f` polymorphic.
+// Even when the outer call result is discarded, a generic function cannot
+// capture an outer binding whose type is not yet decided.
 run!(
     covariant_outer_call_discard_keeps_polymorphic_return,
     r#"{
@@ -19588,7 +19590,7 @@ run!(
     y <- 5;
     (f(1), t)
 }"#,
-    prints(r#"[i64:1, "s"]"#);
+    refused("a generic function cannot capture `g` whose type is not yet decided: annotate `g` where it is bound");
     FuseExpect::None
 );
 
@@ -19736,9 +19738,7 @@ run!(
     FuseExpect::Jit
 );
 
-// Declared bounds on `late` cells detach from `kept` scheme cells, compound
-// lower bounds containing scheme cells stay out of `late`, and wired outer
-// feeders replay existing arrivals into newly copied instances.
+// A generic function cannot capture an undecided outer binding (`z`).
 run!(
     late_declared_upper_compound_lower_and_outer_replay,
     r#"{
@@ -19754,12 +19754,11 @@ run!(
     z <- { a: 42 };
     (f1(1), t1, f2(2), t2, t3, f3(true, "z"))
 }"#,
-    prints(r#"[i64:1, "s", i64:2, "s", "s", i64:42]"#);
-    FuseExpect::Jit
+    refused("a generic function cannot capture `z` whose type is not yet decided: annotate `z` where it is bound");
+    FuseExpect::None
 );
 
-// An outer feeder that already received an arrival replays it into a later
-// call's copied upper bounds, refusing a narrower target annotation.
+// A generic function cannot capture an undecided outer binding (`y`).
 run!(
     outer_feeder_replay_refuses_narrower_return_annotation,
     r#"{
@@ -19770,13 +19769,12 @@ run!(
     let s: string = f(true, "z");
     s
 }"#,
-    refused("string does not contain i64");
+    refused("a generic function cannot capture `y` whose type is not yet decided: annotate `y` where it is bound");
     FuseExpect::None
 );
 
-// A late cell produced from an outer undecided binding cannot flow into a
-// declared rigid type variable, even when explicit `throws` leaves no deep
-// open cells in the signature.
+// A generic function cannot capture an undecided outer binding (`y`), even
+// when explicit `throws` leaves no deep open cells in the signature.
 run!(
     late_outer_field_into_declared_rigid_refused,
     r#"{
@@ -19786,7 +19784,7 @@ run!(
     y <- { a: 0 };
     (t, f())
 }"#,
-    refused("a declared type variable meets a value from outside");
+    refused("a generic function cannot capture `y` whose type is not yet decided: annotate `y` where it is bound");
     FuseExpect::None
 );
 
@@ -19811,8 +19809,8 @@ run!(
     FuseExpect::Jit
 );
 
-// Claiming a late cell that also depends on an enclosing scope's binding
-// clamps to that enclosing scope's level instead of dragging it to Top.
+// A generic function cannot capture an undecided outer binding (`y`), even
+// through an inner closure.
 run!(
     late_claim_respects_enclosing_scope_level,
     r#"{
@@ -19828,8 +19826,8 @@ run!(
     y <- 5;
     (t, y + 1)
 }"#,
-    prints(r#"["s", i64:6]"#);
-    FuseExpect::Jit
+    refused("a generic function cannot capture `y` whose type is not yet decided: annotate `y` where it is bound");
+    FuseExpect::None
 );
 
 // `quantify_in` does not orphan unreachable deep cells behind outer cells:

@@ -2941,8 +2941,8 @@ run!(
     FuseExpect::Jit
 );
 
-// A parse nothing asks a type of takes none from another default of the
-// same variable.
+// A generic function capturing an undecided parse binding in a default is
+// refused.
 run!(
     omitted_default_of_a_parse_nothing_asks_of_is_refused,
     r#"{
@@ -2951,7 +2951,7 @@ run!(
   let f = |#b: 'a = n, #a: 'a = u, y: 'a| -> 'a y;
   (f(1), u)
 }"#,
-    refused("must be known here, an operation reads it to know what to make");
+    refused("a generic function cannot capture `u` whose type is not yet decided: annotate `u` where it is bound");
     FuseExpect::None
 );
 
@@ -2964,8 +2964,8 @@ run!(
     FuseExpect::None
 );
 
-// A default passes its value into the parameter, and nothing comes back: a
-// parse whose result only a default reads is decided by nothing.
+// A generic function capturing an undecided parse binding in a default is
+// refused regardless of default parameter order.
 run!(
     omitted_undecided_default_before_a_wider_one_refused,
     r#"{
@@ -2974,7 +2974,7 @@ run!(
   let f = |#a: 'a = u, #b: 'a = n, y: 'a| -> 'a y;
   (f(1), u)
 }"#,
-    refused("must be known here, an operation reads it to know what to make: annotate where its result goes");
+    refused("a generic function cannot capture `u` whose type is not yet decided: annotate `u` where it is bound");
     FuseExpect::None
 );
 
@@ -2988,11 +2988,12 @@ run!(
   u <- null;
   r
 }"#,
-    prints("i64:1")
+    refused("a generic function cannot capture `u` whose type is not yet decided: annotate `u` where it is bound");
+    FuseExpect::None
 );
 
-// An omitted default's refusal names the undecided bindings it reads, as
-// the same default written does.
+// A generic function capturing an undecided binding in a compound default is
+// refused, naming that binding.
 run!(
     omitted_undecided_default_is_decided_by_a_later_write,
     r#"{
@@ -3002,8 +3003,8 @@ run!(
   u <- 3;
   r
 }"#,
-    prints("i64:1");
-    FuseExpect::Jit
+    refused("a generic function cannot capture `u` whose type is not yet decided: annotate `u` where it is bound");
+    FuseExpect::None
 );
 
 run!(
@@ -4341,12 +4342,12 @@ const DEFAULT_FROM_THE_ENVIRONMENT: &str = r#"
 }
 "#;
 
-run!(default_from_the_environment, DEFAULT_FROM_THE_ENVIRONMENT, |v: Result<&Value>| match v {
-    Ok(Value::Array(a)) => a.len() == 2
-        && a[0] == Value::Array([Value::I64(2), Value::I64(3)].into())
-        && a[1] == Value::I64(3),
-    _ => false,
-}; FuseExpect::Jit);
+run!(
+    default_from_the_environment,
+    DEFAULT_FROM_THE_ENVIRONMENT,
+    refused("a generic function cannot capture `d` whose type is not yet decided: annotate `d` where it is bound");
+    FuseExpect::None
+);
 
 // A destructuring let that rebinds a builtin-bound name forgets the
 // builtin: the call reaches the new function.

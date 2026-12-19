@@ -371,12 +371,12 @@ Mutation: bind an outer open cell `let tm__0 = never()` before `f`, and
 prepend inside `f`'s body either `tm__0 <- &mut x` (escaping an invariant
 writable reference) or `let tm__1: Tm__0<'a> = |tm__2| 0; tm__0 <- tm__1`
 over `type Tm__0<'p> = fn('p) -> i64` (escaping a contravariant typedef
-application). Rule: `Solving::extrude` (`typ/bounds/mod.rs`) extrudes
-`ByRef(Mut, _)` invariantly (`Polarity::Inv`) and contravariant `Type::Ref`
-parameters negatively (`Polarity::Neg`), refusing to twin a rigid declared
-variable so `escapes()` / `DefGate::check_declared_kept` rejects the escape
-("declared type variable meets a value from outside"). Right site: the
-inserted outer binding(s) and the mutated `let f`. Built (`escape-mut`).
+application). Rule: an explicitly generic function cannot capture an outer
+binding whose type is still open (`node/bind.rs` / `open_outer_capture`,
+"a generic function cannot capture"), and `Solving::extrude` rejects any
+remaining rigid escape ("declared type variable meets a value from outside").
+Right site: the inserted outer binding(s) and the mutated `let f`. Built
+(`escape-mut`).
 
 **14. Contravariant and invariant typedef subtyping.** Site: (a) an
 existing single-parameter unconstrained alias `type Foo<'a> = ...` whose

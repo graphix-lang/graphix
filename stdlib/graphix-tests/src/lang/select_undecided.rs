@@ -3894,7 +3894,7 @@ run!(
     *outer <- "WRONG";
     got + 1
 }"#,
-    refused("does not contain string");
+    refused("a generic function cannot capture `outer` whose type is not yet decided: annotate `outer` where it is bound");
     FuseExpect::None
 );
 
@@ -3905,7 +3905,7 @@ run!(
     let f = |z: 'a| { outer <- &mut z; z };
     f(10)
 }"#,
-    refused("declared type variable meets a value from outside");
+    refused("a generic function cannot capture `outer` whose type is not yet decided: annotate `outer` where it is bound");
     FuseExpect::None
 );
 
@@ -3921,7 +3921,7 @@ run!(
     };
     f(10)
 }"#,
-    refused("declared type variable meets a value from outside");
+    refused("a generic function cannot capture `outer` whose type is not yet decided: annotate `outer` where it is bound");
     FuseExpect::None
 );
 
@@ -3936,7 +3936,7 @@ run!(
     *r <- "WRONG";
     got + 1
 }"#,
-    refused("does not contain string");
+    refused("a generic function cannot capture `outer` whose type is not yet decided: annotate `outer` where it is bound");
     FuseExpect::None
 );
 
@@ -3953,7 +3953,7 @@ run!(
     };
     0
 }"#,
-    refused("a declared type variable meets a value from outside");
+    refused("a generic function cannot capture `w` whose type is not yet decided: annotate `w` where it is bound");
     FuseExpect::None
 );
 
@@ -4045,6 +4045,6 @@ run!(
     }, tm_x: i64| 0;
     tm_f(0)
 }"#,
-    refused("defaults are only allowed on direct calls (wrap the call in a lambda)");
+    refused("a generic function cannot capture `mk` whose type is not yet decided: annotate `mk` where it is bound");
     FuseExpect::None
 );

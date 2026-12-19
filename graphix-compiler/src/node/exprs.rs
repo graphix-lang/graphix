@@ -1393,7 +1393,6 @@ impl Connect {
         };
         let mut rigid: LPooled<AHashMap<usize, TVar>> = LPooled::take();
         if generic {
-            bounds::drain_outer_replay(&ctx.env)?;
             held_cells(&held, &mut rigid);
         }
         let _gates: LPooled<Vec<_>> = rigid.values().map(|tv| tv.open_rigid()).collect();

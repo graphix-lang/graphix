@@ -26,7 +26,7 @@ trace	audit-jul2026/03_fold_callback_shared_adt_double_count.gx
 reject	N: recursive type B refers back to itself through unions and aliases alone, so it names no value; a recursive type must recurse through a structural body (variant, tuple, struct, array, ...)	bare-alias-cycle-aug2026/00_alias_cycle_absorbs_all.gx
 reject	N: type mismatch Number does not contain Array<string>	bottom-connect-target-aug2026/00_typedef_let.gx
 reject	N: a connect (`<-`) produces no value — it may only appear as a statement, select arm body, lambda body, or block's last expression (for less-than a negative number, add a space: `< -`)	bottom-connect-target-aug2026/01_connect_let.gx
-trace	bottom-feeder-decided-dec2026/01_bottom_default_bounded_param_instance.gx
+reject	N: a generic function cannot capture `d` whose type is not yet decided: annotate `d` where it is bound	bottom-feeder-decided-dec2026/01_bottom_default_bounded_param_instance.gx
 trace	bottom-out-aug2026/00_class5_witness.gx
 trace	bottom-out-aug2026/01_probe_native_depth1.gx
 trace	bottom-out-aug2026/02_probe_tail_depth1.gx
@@ -545,14 +545,14 @@ reject	N: infinite type: a variable holds itself in fn(x: '_N) -> '_N	soak-dec04
 trace	soak-dec05a-dec2026/01_bound_join_cell_not_bypassed_by_nested_list_cons.gx
 trace	soak-dec05a-dec2026/02_bound_join_cell_array_init_list_cons.gx
 trace	soak-dec05a-dec2026/03_declared_upper_detached_from_late_cell_in_quantify.gx
-trace	soak-dec05a-dec2026/04_declared_upper_detached_undecided_outer_never.gx
-trace	soak-dec05a-dec2026/05_compound_lower_late_cell_and_outer_feeder_replay.gx
-reject	N: a declared type variable meets a value from outside the definition that declares it ('a)	soak-dec05a-dec2026/06_late_outer_field_into_declared_rigid_refused.gx
+reject	N: a generic function cannot capture `y` whose type is not yet decided: annotate `y` where it is bound	soak-dec05a-dec2026/04_declared_upper_detached_undecided_outer_never.gx
+reject	N: a generic function cannot capture `y` whose type is not yet decided: annotate `y` where it is bound	soak-dec05a-dec2026/05_compound_lower_late_cell_and_outer_feeder_replay.gx
+reject	N: a generic function cannot capture `y` whose type is not yet decided: annotate `y` where it is bound	soak-dec05a-dec2026/06_late_outer_field_into_declared_rigid_refused.gx
 trace	soak-dec05a-dec2026/07_bound_of_self_cycle_in_select_narrowing.gx
 trace	soak-dec05a-dec2026/08_pure_runner_rejects_var_written_behind_fused_lambda.gx
-trace	soak-dec05b-dec2026/01_late_claim_respects_enclosing_scope_level.gx
+reject	N: a generic function cannot capture `y` whose type is not yet decided: annotate `y` where it is bound	soak-dec05b-dec2026/01_late_claim_respects_enclosing_scope_level.gx
 reject	N: a function with defaulted label ?#d cannot be passed through a function type with optional ?#d: defaults are only allowed on direct calls (wrap the call in a lambda)	soak-dec05b-dec2026/02_warm_image_preserves_bind_name_position.gx
-reject	N: type mismatch fn(iN) -> '_N: unbound within iN does not contain iN	soak-dec05b-dec2026/03_quantify_does_not_orphan_call_use_behind_outer_cell.gx
+reject	N: type mismatch fn(iN) -> _ does not contain iN	soak-dec05b-dec2026/03_quantify_does_not_orphan_call_use_behind_outer_cell.gx
 reject	N: [iN, fn(n: uN) -> uN, Array<iN>, Array<((iN, iN), iN)>] must be Ordered here, but it holds the function fn(n: uN) -> uN: functions have no order, and only == and != compare them, by identity	soak-dec05b-dec2026/04_quantify_does_not_orphan_ordered_behind_outer_cell.gx
 reject	N: cannot order iN against List<iN>: neither type holds the other, so the answer never depends on the values	soak-dec05b-dec2026/05_quantify_does_not_orphan_list_comparison_behind_outer_cell.gx
 trace	soak-dec05b-dec2026/06_quantify_does_not_orphan_find_map_option_behind_outer_cell.gx
@@ -579,7 +579,7 @@ reject	N: cannot compute with [uN, iN]: both operands must be one numeric type	s
 reject	N: a declaration is not allowed inside an on block: write it outside the block or inside a lambda	soak-dec07a-dec2026/06_on_block_nested_typedef_not_hoisted.gx
 reject	N: no argument #tm__N: the function is fn(?#foo: '_N = '_N, x: '_N) -> '_N	soak-dec07a-dec2026/07_deferred_call_unknown_label_site.gx
 trace	soak-dec10b/01_hz0_unused_default_waiting_select_array_len.gx
-reject	N: a function with defaulted label ?#d cannot be passed through a function type with optional ?#d: defaults are only allowed on direct calls (wrap the call in a lambda)	soak-dec10b/02_ryouko_contravariant_default_param_extrude.gx
+reject	N: a generic function cannot capture `mk` whose type is not yet decided: annotate `mk` where it is bound	soak-dec10b/02_ryouko_contravariant_default_param_extrude.gx
 trace	soak-dec10c/01_infallible_div_mod_constant_hoists_in_on_block.gx
 reject	N: a type variable ('b) on an unnamed lambda cannot be generalized: bind the lambda with `let`, or drop the type variable	soak-dec10d/01_quantified_lower_bound_settled_in_outer_scope_static.gx
 reject	N: a type variable ('b) on an unnamed lambda cannot be generalized: bind the lambda with `let`, or drop the type variable	soak-dec10d/02_quantified_lower_bound_settled_in_outer_scope_warm.gx
@@ -695,7 +695,7 @@ trace	soak-nov25b-nov2026/03_dereference_of_what_a_late_strip_leaves.gx
 reject	N: type mismatch iN does not contain string	soak-nov25b-nov2026/04_dereference_of_what_a_late_strip_leaves_held_to_its_type.gx
 trace	soak-nov25b-nov2026/05_second_strip_over_an_error.gx
 trace	soak-nov25b-nov2026/06_seq_under_a_handler_nothing_raises_to.gx
-trace	soak-nov25b-nov2026/07_constructor_trait_over_a_union_of_arrays.gx
+reject	N: [Array<iN>, Array<Array<iN>>] has no implementation of Collection::fold: a constructor trait requires one type constructor	soak-nov25b-nov2026/07_constructor_trait_over_a_union_of_arrays.gx
 reject	N: impl Cast is in a labeled argument's default; an implementation is global, declare it outside every function	soak-nov25b-nov2026/08_impl_in_a_labeled_default.gx
 reject	N: missing match cases: nothing matches `Done(_) (N:N)	soak-nov25b-nov2026/09_select_over_a_bound_variant_nothing_reaches.gx
 trace	soak-nov25b-nov2026/10_named_union_and_number_meet.gx

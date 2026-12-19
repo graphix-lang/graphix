@@ -354,24 +354,31 @@ async fn unread_select_and_bottom_default_inference() -> Result<()> {
             });
             42
         }"#,
-        // A bottom-bound default flowing into a bounded type variable stays
-        // undecided until solved from its bound so instance derivation matches check.
-        r#"{
-            let d = never();
-            let f = 'a: Number |#x: 'a = d, y| [x, y];
-            let g = |_: i64| (
-                f((|#t = { let f1 = f; f1((|_: i64| f)(0)) }, _: i64| t)(0)),
-                (|#t = d, _: i64| t)(0) + 1
-            );
-            let _ = g(0);
-            42
-        }"#,
     ];
     for src in accepted {
         let v =
             eval_modes(src, crate::TEST_REGISTER).await?.map_err(anyhow::Error::msg)?;
         assert_eq!(v, Value::I64(42), "{src}");
     }
+    // A generic function capturing an open default binding is refused.
+    let refused_open_default = r#"{
+        let d = never();
+        let f = 'a: Number |#x: 'a = d, y| [x, y];
+        let g = |_: i64| (
+            f((|#t = { let f1 = f; f1((|_: i64| f)(0)) }, _: i64| t)(0)),
+            (|#t = d, _: i64| t)(0) + 1
+        );
+        let _ = g(0);
+        42
+    }"#;
+    let msg = match eval_modes(refused_open_default, crate::TEST_REGISTER).await? {
+        Err(msg) => msg,
+        Ok(v) => panic!("must be refused: {refused_open_default} => {v:?}"),
+    };
+    assert!(
+        msg.contains("a generic function cannot capture `d` whose type is not yet decided: annotate `d` where it is bound"),
+        "wrong refusal: {msg}"
+    );
     Ok(())
 }
 

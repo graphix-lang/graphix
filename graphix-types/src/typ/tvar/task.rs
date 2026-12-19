@@ -913,21 +913,6 @@ impl Above {
         }
     }
 
-    /// Keep only bounds matching `f`, updating the declared prefix count.
-    pub(crate) fn retain_all(&mut self, mut f: impl FnMut(&Type) -> bool) {
-        let mut i = 0;
-        while i < self.all.len() {
-            if f(&self.all[i]) {
-                i += 1;
-            } else {
-                self.all.remove(i);
-                if i < self.declared as usize {
-                    self.declared -= 1;
-                }
-            }
-        }
-    }
-
     /// `declared`, then `upper`, in place of what the cell had.
     pub(crate) fn set(
         &mut self,

@@ -58,6 +58,73 @@ enum Closing {
     Scheme { mark: usize },
 }
 
+/// Whether `t` declares any non-generated type variable owned by `level`.
+pub(in crate::node) fn has_declared_tvar(t: &Type, level: Level) -> bool {
+    let mut named: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
+    match t {
+        Type::Fn(ft) => ft.collect_tvars_through_bounds(&mut named),
+        t => t.collect_tvars(&mut named),
+    }
+    named.retain(|name, _| !name.starts_with('_'));
+    named.values().any(|tv| tv.level() == level)
+}
+
+/// If `def` (a source expression lambda) captures an outer binding (excluding
+/// `own_ids`) whose type holds an open non-generic cell at `around` or
+/// shallower that cannot be settled immediately, return that binding's name.
+pub(in crate::node) fn open_outer_capture(
+    ctx: &mut CompileCtx,
+    def: &LambdaDef,
+    own_ids: &[BindId],
+    around: Level,
+) -> Result<Option<CompactString>> {
+    let Some(body) = def.origin.body_expr() else { return Ok(None) };
+    let refs = crate::node::writes::free_refs(&def.argspec, body);
+    if refs.is_empty() {
+        return Ok(None);
+    }
+    let depth = around.depth();
+    let mut candidates: SmallVec<[(BindId, CompactString, Type); 4]> = SmallVec::new();
+    let mut seen: LPooled<AHashSet<BindId>> = LPooled::take();
+    ctx.with_restored(def.env.clone(), |ctx| {
+        for name in refs.iter() {
+            if let Ok(Some((_, bind))) = ctx.env.lookup_bind(&def.scope.lexical, name)
+                && !own_ids.contains(&bind.id)
+                && seen.insert(bind.id)
+                && bounds::has_open_cell_at_or_below(&bind.typ, depth)
+            {
+                candidates.push((bind.id, bind.name.clone(), bind.typ.clone()));
+            }
+        }
+    });
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let mut written_cells: LPooled<AHashSet<usize>> = LPooled::take();
+    for id in ctx.connect_targets.iter() {
+        if let Some(b) = ctx.env.by_id.get(id)
+            && !b.typ.is_tvar_free()
+        {
+            for c in bounds::cells_in(&b.typ) {
+                if !c.is_rigid() && !c.level().is_generic() {
+                    written_cells.insert(c.cell_addr());
+                }
+            }
+        }
+    }
+    for (id, name, typ) in candidates {
+        if ctx.var_written(id) {
+            return Ok(Some(name));
+        }
+        let settled =
+            solving(|s| s.try_settle_captured(&ctx.env, &typ, depth, &written_cells))?;
+        if !settled {
+            return Ok(Some(name));
+        }
+    }
+    Ok(None)
+}
+
 impl DefGate {
     fn open(
         ctx: &mut CompileCtx,
@@ -85,6 +152,16 @@ impl DefGate {
                 spec,
                 "a type variable ('{first}) on an unnamed lambda cannot be generalized: \
                  bind the lambda with `let`, or drop the type variable"
+            );
+        }
+        if binding_names
+            && !eta
+            && let Some(cap) = open_outer_capture(ctx, def, &[], around)?
+        {
+            bailat!(
+                spec,
+                "a generic function cannot capture `{cap}` whose type is not yet \
+                 decided: annotate `{cap}` where it is bound"
             );
         }
         let closing = match binding_names {

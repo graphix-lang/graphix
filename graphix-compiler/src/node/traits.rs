@@ -392,7 +392,10 @@ fn peel_bare_aliases(env: &Env, t: &Type) -> Result<Option<Type>> {
 /// The constructor a constructor trait selects its implementation by,
 /// and the receiver as one application of it. A union's constructor is
 /// the one each member applies, as the check held each member to the
-/// receiver's one constructor, over what the members hold between them.
+/// The constructor and whole type of a constructor-trait receiver, peeling
+/// bare type aliases and collapsing a union of one constructor's applications
+/// (produced when an open receiver cell or generic parameter collects multiple
+/// applications of the same constructor).
 fn receiver_constructor(env: &Env, t: &Type) -> Result<Option<(Type, Type)>> {
     let Some(cur) = peel_bare_aliases(env, t)? else { return Ok(None) };
     let Type::Set(ms) = &cur else {

@@ -2984,7 +2984,7 @@ run!(
 
 run!(
     generic_val_whose_argument_a_written_let_holds_refused,
-    refused("a declared type variable meets a value from outside the definition that declares it (fn(x: 'a) -> 'a)"),
+    refused("a generic function cannot capture `f` whose type is not yet decided: annotate `f` where it is bound"),
     "/test.gx" => "mod m; let result = m::set(|x: i64| -> i64 x + 100)",
     "/test/m.gxi" => "val set: fn(g: fn(x: 'a) -> 'a) -> null",
     "/test/m.gx" => "let f = |x| x; let set = |g| { f <- g; null }"
@@ -2992,7 +2992,7 @@ run!(
 
 run!(
     rank2_val_over_an_outer_binding_refused,
-    refused("val h is declared fn<'a: Any>(x: 'a) -> 'a but implemented fn<'a: Any>(x: 'a: unbound within Any) -> 'a: unbound within Any: where the signature declares 'a, a type each use picks, the implementation writes it to y, a binding outside its let, which has one type all uses share: give y a type that holds every 'a, or declare the val at one type"),
+    refused("a generic function cannot capture `y` whose type is not yet decided: annotate `y` where it is bound"),
     "/test.gx" => "mod m; let result = (m::h(1), m::h(\"s\"))",
     "/test/m.gxi" => "val h: fn<'a: Any>(x: 'a) -> 'a",
     "/test/m.gx" => "let y = never(); let h = |x| { y <- x; x }"
@@ -3000,7 +3000,7 @@ run!(
 
 run!(
     aliased_function_val_over_an_outer_binding_refused,
-    refused("val f is declared F<'a> but implemented fn(x: 'a: unbound) -> 'a: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to y, a binding outside its let, which has one type all uses share: give y a type that holds every 'a, or declare the val at one type"),
+    refused("a generic function cannot capture `y` whose type is not yet decided: annotate `y` where it is bound"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "type F<'a> = fn(x: 'a) -> 'a; val f: F<'a>",
     "/test/m.gx" => "let y = never(); let f = |x| { y <- x; x }"
@@ -3008,17 +3008,17 @@ run!(
 
 run!(
     val_over_an_outer_binding_names_its_type,
-    refused("val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound) -> 'a: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to y, a binding outside its let, which has one type all uses share: give y a type that holds every 'a, or declare the val at one type"),
+    refused("a generic function cannot capture `y` whose type is not yet decided: annotate `y` where it is bound"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let y = never(); let f = |x| { y <- x; x }"
 );
 
-// Of the captures that hold the cell, the refusal names the binding the
-// program writes first, and its annotation lifts the refusal.
+// A generic val capturing an undecided outer binding names the open capture;
+// annotating the underlying binding decides both and lifts the refusal.
 run!(
     val_names_the_holder_written_first_of_one_lambda_s_captures,
-    refused("val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound) -> 'a: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to q, a binding outside its let, which has one type all uses share: give q a type that holds every 'a, or declare the val at one type"),
+    refused("a generic function cannot capture `r` whose type is not yet decided: annotate `r` where it is bound"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let p = never(); let q = [p]; let r = [q]; let f = |x| { let n = array::len(r); q <- [x]; x }"
@@ -3033,12 +3033,11 @@ run!(
     ; FuseExpect::None
 );
 
-// Of two captures that hold the cell in lambdas they hold as data and that
-// something writes, the one written first is named, then the other, and
-// with both annotated it runs.
+// A generic val capturing written structs of lambdas refuses each unannotated
+// capture; once both are annotated it runs.
 run!(
     val_names_the_lambda_holder_written_first,
-    refused("val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound) -> 'a: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to st, a binding outside its let that something writes, which holds one type for every reader: give st a type that holds every 'a, or declare the val at one type"),
+    refused("a generic function cannot capture `st2` whose type is not yet decided: annotate `st2` where it is bound"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let st = {f: |x| x}; st <- {f: |x| x}; let st2 = {f: |x| x}; st2 <- {f: |x| x}; let f = |x| { st2.f(x); st.f(x); x }"
@@ -3046,7 +3045,7 @@ run!(
 
 run!(
     val_names_the_second_lambda_holder_once_the_first_is_annotated,
-    refused("val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound) -> 'a: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to st2, a binding outside its let that something writes, which holds one type for every reader: give st2 a type that holds every 'a, or declare the val at one type"),
+    refused("a generic function cannot capture `st2` whose type is not yet decided: annotate `st2` where it is bound"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let st: {f: fn(x: Any) -> Any} = {f: |x| x}; st <- {f: |x| x}; let st2 = {f: |x| x}; st2 <- {f: |x| x}; let f = |x| { st2.f(x); st.f(x); x }"
@@ -3063,7 +3062,7 @@ run!(
 
 run!(
     val_names_a_written_lambda_it_calls,
-    refused("a declared type variable meets a value from outside the definition that declares it ('a)"),
+    refused("a generic function cannot capture `k` whose type is not yet decided: annotate `k` where it is bound"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let k = |x| x; k <- |x| x; let f = |x| k(x)"
@@ -3071,7 +3070,7 @@ run!(
 
 run!(
     val_names_a_written_lambda_it_hands_its_argument,
-    refused("val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound) -> 'a: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to k, a binding outside its let that something writes, which holds one type for every reader: give k a type that holds every 'a, or declare the val at one type"),
+    refused("a generic function cannot capture `k` whose type is not yet decided: annotate `k` where it is bound"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let k = |x| x; k <- |x| x; let f = |x| { k(x); x }"
@@ -3095,11 +3094,10 @@ run!(
     ; FuseExpect::Jit
 );
 
-// Past a generic lambda the implementation calls, to the written one it
-// calls in turn.
+// Calling a helper monomorphized by a written capture refuses the open helper capture.
 run!(
     val_names_a_written_lambda_behind_a_generic_one,
-    refused("a declared type variable meets a value from outside the definition that declares it ('a)"),
+    refused("a generic function cannot capture `g` whose type is not yet decided: annotate `g` where it is bound"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let k = |x| x; k <- |x| x; let g = |x| k(x); let f = |x| g(x)"
@@ -3109,7 +3107,7 @@ run!(
 // annotation's to widen while every read of the binding shares its type.
 run!(
     val_names_a_written_lambda_not_what_it_captures,
-    refused("a declared type variable meets a value from outside the definition that declares it ('a)"),
+    refused("a generic function cannot capture `k` whose type is not yet decided: annotate `k` where it is bound"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let d: Any = never(); let k = |x| { d <- x; x }; k <- |x| x; let f = |x| k(x)"
@@ -3117,7 +3115,7 @@ run!(
 
 run!(
     val_names_a_written_lambda_over_an_open_capture,
-    refused("a declared type variable meets a value from outside the definition that declares it ('a)"),
+    refused("a generic function cannot capture `k` whose type is not yet decided: annotate `k` where it is bound"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let d = never(); let k = |x| { d <- x; x }; k <- |x| x; let f = |x| k(x)"
@@ -3125,7 +3123,7 @@ run!(
 
 run!(
     val_names_a_written_struct_of_lambdas_not_what_they_capture,
-    refused("a declared type variable meets a value from outside the definition that declares it ('a)"),
+    refused("a generic function cannot capture `st` whose type is not yet decided: annotate `st` where it is bound"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let d = never(); let st = {h: |x| { d <- x; x }}; st <- {h: |x| x}; let f = |x| st.h(x)"
@@ -3143,10 +3141,10 @@ run!(
 
 // A function binding written through a reference, a written read of a
 // generic function and a written call's result are each one type for every
-// reader, named as written as a written lambda is.
+// reader, refused when captured by a generic val.
 run!(
     val_names_a_lambda_a_reference_writes,
-    refused("a declared type variable meets a value from outside the definition that declares it ('a)"),
+    refused("a generic function cannot capture `k` whose type is not yet decided: annotate `k` where it is bound"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let k = |x| x; let r = &mut k; *r <- |x| x; let f = |x| k(x)"
@@ -3154,7 +3152,7 @@ run!(
 
 run!(
     val_names_a_written_read_of_a_function,
-    refused("a declared type variable meets a value from outside the definition that declares it ('a)"),
+    refused("a generic function cannot capture `j` whose type is not yet decided: annotate `j` where it is bound"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let s0 = {g: |x| x}; let j = s0.g; j <- |x| x; let f = |x| j(x)"
@@ -3171,18 +3169,17 @@ run!(
 
 run!(
     val_names_a_written_call_result,
-    refused("a declared type variable meets a value from outside the definition that declares it ('a)"),
+    refused("a generic function cannot capture `k` whose type is not yet decided: annotate `k` where it is bound"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let mk = || |x| x; let k = mk(); k <- |x| x; let f = |x| k(x)"
 );
 
-// A capture whose own type is the cell (even in a lambda further in) is
-// named before a nearer capture that only holds the cell in data: only its
-// annotation lifts the refusal.
+// Capturing an open holder `q` whose element cell comes from `p` is refused;
+// annotating `p` decides both `q` and `g` and lifts the refusal.
 run!(
     val_names_the_capture_whose_type_is_the_cell_past_a_nearer_holder,
-    refused("val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound) -> 'a: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to p, a binding outside its let, which has one type all uses share: give p a type that holds every 'a, or declare the val at one type"),
+    refused("a generic function cannot capture `q` whose type is not yet decided: annotate `q` where it is bound"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let p = never(); let q = [p]; let g = |y| { p <- y; y }; let f = |x| { let n = array::len(q); g(x) }"
@@ -3225,7 +3222,7 @@ run!(
 
 run!(
     val_capturing_a_struct_holding_a_call_result_names_a_lambda,
-    refused("a declared type variable meets a value from outside the definition that declares it ('a)"),
+    refused("a generic function cannot capture `s0` whose type is not yet decided: annotate `s0` where it is bound"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let mk = || |x| x; let s0 = {g: |x| x, h: mk()}; let f = |x| s0.h(x)"
@@ -3233,7 +3230,7 @@ run!(
 
 run!(
     val_capturing_a_generic_read_of_a_call_result_names_a_lambda,
-    refused("a declared type variable meets a value from outside the definition that declares it ('a)"),
+    refused("a generic function cannot capture `j` whose type is not yet decided: annotate `j` where it is bound"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let mk = || |x| x; let s0 = {g: |x| x, h: mk()}; let j = s0.h; let f = |x| j(x)"
@@ -3241,7 +3238,7 @@ run!(
 
 run!(
     val_capturing_a_call_result_names_a_lambda,
-    refused("a declared type variable meets a value from outside the definition that declares it ('a)"),
+    refused("a generic function cannot capture `k` whose type is not yet decided: annotate `k` where it is bound"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let mk = || |x| x; let k = mk(); let f = |x| k(x)"
@@ -3255,11 +3252,10 @@ run!(
     "/test/m.gx" => "let mk = || |x| x; let k = |x| mk()(x); let f = |x| k(x)"
 ; FuseExpect::None);
 
-// Past a struct whose lambda calls into another, to the one holding the
-// call's result.
+// Capturing an unannotated struct holding a lambda refuses the struct capture.
 run!(
     val_names_the_struct_holding_the_call_result_past_one_calling_into_it,
-    refused("a declared type variable meets a value from outside the definition that declares it ('a)"),
+    refused("a generic function cannot capture `b0` whose type is not yet decided: annotate `b0` where it is bound"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let mk = || |x| x; let b1 = {h: mk()}; let b0 = {g: |x| b1.h(x)}; let f = |x| b0.g(x)"
@@ -3273,11 +3269,11 @@ run!(
     "/test/m.gx" => "let mk = || |x| x; let s0 = {g: |x| x, h: mk()}; let f = |x| s0.h(x); f <- |x| s0.h(x)"
 );
 
-// A struct of lambdas that holds the cell in data beside them is named as a
-// holder in data, and its annotation lifts the refusal.
+// Capturing an unannotated struct holding an open ref beside lambdas names it,
+// and annotating it lifts the refusal.
 run!(
     val_struct_holding_the_cell_beside_lambdas_names_its_type,
-    refused("val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound) -> 'a: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to s0, a binding outside its let, which has one type all uses share: give s0 a type that holds every 'a, or declare the val at one type"),
+    refused("a generic function cannot capture `s0` whose type is not yet decided: annotate `s0` where it is bound"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let y = never(); let s0 = {g: |x| x, r: &mut y}; let f = |x| { let r = s0.r; *r <- x; x }"

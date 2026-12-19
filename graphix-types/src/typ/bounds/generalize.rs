@@ -1,11 +1,9 @@
 use super::{
-    Asked, Cells, Comparison, HeldBack, Keeps, Kept, Left, Made, SealedSink, Solving,
-    Use, cells_of,
+    Asked, Cells, Comparison, HeldBack, Keeps, Kept, Left, Solving, Use, cells_of,
     copy::holds_unowned,
     debug, deep, feeders,
     fix::{finite_all, incomparable, kinds_apart, not_one, one_type},
-    fixes, is_predicate, known, known_mut, later, map_cells, open, open_cells, open_own,
-    placed, produced_outs, quantified,
+    is_predicate, known, known_mut, later, map_cells, open, open_own, placed, quantified,
     relate::join,
     scheme, shallow, singleton, union_of, use_outs, uses,
 };
@@ -16,127 +14,13 @@ use crate::{
     stack::ensure_sufficient,
     typ::{
         Bound, DefaultType, Mutability, TVar, Type, node_addr,
-        setops::strictly_identical,
-        tvar::{AtLevel, Level, ShortName},
+        setops::strictly_identical, tvar::ShortName,
     },
 };
 use ahash::{AHashMap, AHashSet};
-use anyhow::{Result, anyhow, bail};
-use compact_str::format_compact;
+use anyhow::{Result, anyhow};
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
-
-/// The deepest enclosing level (at most `depth`, and at least `w`'s depth)
-/// reachable from `p` through the edges [`TVar::claim`] traverses, so claiming
-/// `p` never lowers an enclosing scope's cell below its own level.
-fn claim_level_for(p: &TVar, w: &TVar, depth: u32) -> Level {
-    fn push_tvars(
-        t: &Type,
-        seen_nodes: &mut AHashSet<usize>,
-        out: &mut SmallVec<[TVar; 8]>,
-    ) {
-        ensure_sufficient(|| match t {
-            Type::TVar(tv) => {
-                if !tv.level().is_generic() {
-                    out.push(tv.clone());
-                }
-            }
-            t if node_addr(t).is_some_and(|n| !seen_nodes.insert(n)) => (),
-            t => t.for_each_child(&mut |c| push_tvars(c, seen_nodes, out)),
-        })
-    }
-    let mut target = w.level();
-    if target.depth() >= depth {
-        return target;
-    }
-    let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
-    let mut seen_nodes: LPooled<AHashSet<usize>> = LPooled::take();
-    let mut work: SmallVec<[TVar; 8]> = SmallVec::from_iter([p.clone()]);
-    while let Some(v) = work.pop() {
-        if !seen.insert(v.cell_addr()) {
-            continue;
-        }
-        let (rigid, level, binding, above, lower, feeders) = v.peek(|c| {
-            let feeders =
-                c.solving.as_ref().map(|k| k.feeders.clone()).unwrap_or_default();
-            (
-                c.rigid_gates > 0,
-                c.level,
-                c.binding.clone(),
-                SmallVec::<[Type; 1]>::from(c.above.all()),
-                c.lower.clone(),
-                feeders,
-            )
-        });
-        if rigid || level.is_generic() || level.depth() <= target.depth() {
-            continue;
-        }
-        if level.depth() <= depth {
-            target = level;
-            if target.depth() >= depth {
-                break;
-            }
-            continue;
-        }
-        for t in binding.iter().chain(above.iter()).chain(lower.iter()) {
-            push_tvars(t, &mut seen_nodes, &mut work);
-        }
-        for u in feeders {
-            if !u.level().is_generic() {
-                work.push(u);
-            }
-        }
-    }
-    target
-}
-
-/// An open cell at `depth` or shallower that `v` is produced into by a use
-/// of (directly, or through intermediate local cells for projections): a
-/// field, an element or a payload read of a value still undecided.
-pub(super) fn produced_from_outside(v: &TVar, depth: u32) -> Option<TVar> {
-    let sources = known(v, |k| k.from.clone());
-    let mut work: SmallVec<[TVar; 4]> = SmallVec::new();
-    let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
-    for w in sources {
-        if w.is_bound() {
-            continue;
-        }
-        if w.level().depth() <= depth {
-            if uses(&w).iter().any(|(u, _, _)| use_outs(u).iter().any(|p| p.same_cell(v)))
-            {
-                return Some(w);
-            }
-        } else if !w.level().is_generic()
-            && uses(&w)
-                .iter()
-                .any(|(u, _, _)| produced_outs(u).iter().any(|p| p.same_cell(v)))
-            && seen.insert(w.cell_addr())
-        {
-            work.push(w);
-        }
-    }
-    while let Some(cur) = work.pop() {
-        let from = known(&cur, |k| k.from.clone());
-        let lower = cur.cell_lower();
-        for next in
-            from.into_iter().chain(lower.into_iter().filter_map(|l| match &shallow(&l) {
-                Type::TVar(u) => Some(u.clone()),
-                _ => None,
-            }))
-        {
-            if next.is_bound() || next.level().is_generic() || quantified(&next) {
-                continue;
-            }
-            if next.level().depth() <= depth {
-                return Some(next);
-            }
-            if seen.insert(next.cell_addr()) {
-                work.push(next);
-            }
-        }
-    }
-    None
-}
 
 /// The open cells of `t` where it takes a value (a function's argument, a
 /// writable reference, a parameter of an abstract or named type, which are
@@ -451,7 +335,7 @@ impl Solving {
     /// wherever it stands.
     pub fn quantify(&mut self, t: &Type, depth: u32) {
         let mut kept = Cells::new();
-        let _ = self.quantify_in(t, depth, &mut kept, false, None);
+        let _ = self.quantify_in(t, depth, &mut kept, None);
     }
 
     fn quantify_in(
@@ -459,148 +343,8 @@ impl Solving {
         t: &Type,
         depth: u32,
         kept: &mut Cells,
-        closing: bool,
         mut newly: Option<&mut AHashSet<usize>>,
     ) -> Cells {
-        self.reach_above(t, depth, None, kept);
-        let mut out = Cells::new();
-        for v in kept.iter().filter(|v| quantified(v) || v.is_frozen()) {
-            out.insert(v);
-        }
-        let has_deep_kept = kept
-            .iter()
-            .any(|v| !quantified(v) && !v.is_frozen() && v.level().depth() > depth);
-        if !has_deep_kept && !closing {
-            return out;
-        }
-        let late = self.given_late(depth, kept);
-        if !has_deep_kept && late.is_empty() {
-            return out;
-        }
-        let late_targets: SmallVec<[(TVar, Level); 4]> =
-            late.iter().map(|(p, w)| (p.clone(), claim_level_for(p, w, depth))).collect();
-        let mut claiming: LPooled<AHashSet<usize>> = LPooled::take();
-        for (p, target) in &late_targets {
-            if !p.is_bound()
-                && !quantified(p)
-                && !p.level().is_generic()
-                && p.level().depth() > target.depth()
-            {
-                claiming.insert(p.cell_addr());
-            }
-        }
-        let mut live_without_late = Cells::new();
-        if !claiming.is_empty() {
-            self.reach_above(t, depth, Some(&claiming), &mut live_without_late);
-        }
-        // Detach bare `p <= x` edges (declared or upper) from `late` cells
-        // into deeper non-rigid scheme cells reachable without `late` before
-        // claiming `p`, so `p.claim` does not lower scheme cells out of the
-        // scheme; re-attach as `shallow_flow` and a feeder on `x`.
-        let mut detached: SmallVec<[(TVar, TVar); 4]> = SmallVec::new();
-        for (p, target) in &late_targets {
-            if !claiming.contains(&p.cell_addr()) {
-                continue;
-            }
-            let mut drop_idx: SmallVec<[usize; 2]> = SmallVec::new();
-            for (i, u) in p.cell_above().iter().enumerate() {
-                if let Type::TVar(x) = &shallow(u)
-                    && !x.is_rigid()
-                    && !claiming.contains(&x.cell_addr())
-                    && live_without_late.has(x)
-                    && !x.is_bound()
-                    && !quantified(x)
-                    && !x.level().is_generic()
-                    && x.level().depth() > target.depth()
-                {
-                    drop_idx.push(i);
-                    detached.push((p.clone(), x.clone()));
-                }
-            }
-            if !drop_idx.is_empty() {
-                let mut cur = 0usize;
-                p.with_cell(|cell| {
-                    cell.write().above.retain_all(|_| {
-                        let keep = !drop_idx.contains(&cur);
-                        cur += 1;
-                        keep
-                    });
-                });
-            }
-        }
-        for (p, target) in &late_targets {
-            if !p.is_bound()
-                && !quantified(p)
-                && !p.level().is_generic()
-                && p.level().depth() > target.depth()
-            {
-                self.track(p);
-                p.claim(*target);
-            }
-        }
-        for v in kept
-            .iter()
-            .filter(|v| !quantified(v) && !v.is_frozen() && v.level().depth() > depth)
-        {
-            if let Some(w) = produced_from_outside(v, depth) {
-                self.track(v);
-                v.claim(claim_level_for(v, &w, depth));
-            }
-        }
-        for (p, x) in detached {
-            if x.level().depth() <= p.level().depth() {
-                self.write(&p, Kept::Upper(Type::TVar(x)));
-            } else {
-                self.record_shallow_flow(&p, &x);
-                if !known(&x, |k| k.feeders.iter().any(|f| f.same_cell(&p))) {
-                    self.write(&x, Kept::Feeder(p));
-                }
-            }
-        }
-        if !late.is_empty() && !self.shallow_flow.is_empty() {
-            let mut promote: SmallVec<[(TVar, TVar); 4]> = SmallVec::new();
-            for (addr, (w, _)) in &self.shallow_to_deep {
-                if !w.is_open()
-                    || quantified(w)
-                    || w.level().is_generic()
-                    || w.level().depth() > depth
-                {
-                    continue;
-                }
-                if let Some(tos) = self.shallow_flow.get(addr) {
-                    for to in tos {
-                        if !to.is_bound()
-                            && !quantified(to)
-                            && !to.level().is_generic()
-                            && to.level().depth() <= w.level().depth()
-                        {
-                            promote.push((w.clone(), to.clone()));
-                        }
-                    }
-                }
-            }
-            for (w, to) in promote {
-                let has = w
-                    .cell_upper()
-                    .iter()
-                    .any(|b| matches!(&shallow(b), Type::TVar(t) if t.same_cell(&to)));
-                if !has {
-                    self.write(&w, Kept::Upper(Type::TVar(to.clone())));
-                }
-                if self.attempts == 0
-                    && let Some(tos) = self.shallow_flow.get_mut(&w.cell_addr())
-                {
-                    let wa = w.cell_addr();
-                    let ta = to.cell_addr();
-                    self.shallow_flow_edges.remove(&(wa, ta));
-                    tos.retain(|t| !t.same_cell(&to));
-                    if tos.is_empty() {
-                        self.shallow_flow.remove(&wa);
-                    }
-                }
-            }
-        }
-        *kept = Cells::new();
         self.reach_above(t, depth, None, kept);
         let mut out = Cells::new();
         for v in kept.iter() {
@@ -620,258 +364,6 @@ impl Solving {
             }
         }
         out
-    }
-
-    /// Whether `v` reaches an un-claimed `kept` cell deeper than `depth`
-    /// through its lower bounds or feeders: claiming `v` would lower that
-    /// scheme cell out of the scheme.
-    fn reaches_kept_below(
-        v: &TVar,
-        kept: &Cells,
-        late_idx: &AHashMap<usize, usize>,
-        depth: u32,
-    ) -> bool {
-        if kept.met.is_empty() {
-            return false;
-        }
-        let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
-        seen.insert(v.cell_addr());
-        let mut work: SmallVec<[TVar; 4]> = SmallVec::from_iter([v.clone()]);
-        while let Some(cur) = work.pop() {
-            let mut next: SmallVec<[TVar; 4]> = SmallVec::new();
-            cur.cell_lower().iter().for_each(|l| cells_of(l, false, &mut next));
-            next.extend(known(&cur, |k| k.feeders.clone()));
-            for u in next {
-                if u.is_bound()
-                    || quantified(&u)
-                    || u.level().is_generic()
-                    || u.level().depth() <= depth
-                    || late_idx.contains_key(&u.cell_addr())
-                {
-                    continue;
-                }
-                if kept.has(&u) && produced_from_outside(&u, depth).is_none() {
-                    return true;
-                }
-                if seen.insert(u.cell_addr()) {
-                    work.push(u);
-                }
-            }
-        }
-        false
-    }
-
-    /// The cells a `?`, a `$`, a chain, a select, a held relation, or an outer
-    /// open cell's uses / non-`kept` cross-depth flows give a type after the
-    /// definition closing over `depth` has closed, each with a cell at `depth`
-    /// or shallower that decides it. What such a cell gives in turn is given
-    /// as late, except where it flows directly into a bare variable of the
-    /// scheme (`kept`) or a cell fed by one, which stays at its own depth.
-    fn given_late(&mut self, depth: u32, kept: &Cells) -> SmallVec<[(TVar, TVar); 4]> {
-        let mut late: SmallVec<[(TVar, TVar); 4]> = SmallVec::new();
-        let mut late_idx: LPooled<AHashMap<usize, usize>> = LPooled::take();
-        let push_late = |late: &mut SmallVec<[(TVar, TVar); 4]>,
-                         late_idx: &mut AHashMap<usize, usize>,
-                         c: TVar,
-                         w: &TVar| {
-            if c.is_bound() || c.level().is_generic() || c.level().depth() <= depth {
-                return;
-            }
-            let addr = c.cell_addr();
-            if let Some(&i) = late_idx.get(&addr) {
-                if w.level().depth() > late[i].1.level().depth() {
-                    late[i].1 = w.clone();
-                }
-            } else {
-                let i = late.len();
-                late_idx.insert(addr, i);
-                late.push((c, w.clone()));
-            }
-        };
-        for (_, (w, _)) in &self.shallow_to_deep {
-            if !w.is_open()
-                || quantified(w)
-                || w.level().is_generic()
-                || w.level().depth() > depth
-            {
-                continue;
-            }
-            for (u, _, _) in uses(w) {
-                for p in use_outs(&u) {
-                    push_late(&mut late, &mut late_idx, p, w);
-                }
-            }
-        }
-        if let Some(buckets) = self.with_uses.get(depth as usize..) {
-            let mut seen_w: LPooled<AHashSet<usize>> = LPooled::take();
-            for bucket in buckets {
-                for w in bucket {
-                    let wa = w.cell_addr();
-                    if !seen_w.insert(wa)
-                        || !w.is_open()
-                        || quantified(w)
-                        || w.level().is_generic()
-                        || w.level().depth() > depth
-                        || self.shallow_to_deep.contains_key(&wa)
-                    {
-                        continue;
-                    }
-                    for (u, _, _) in uses(w) {
-                        for p in use_outs(&u) {
-                            push_late(&mut late, &mut late_idx, p, w);
-                        }
-                    }
-                }
-            }
-        }
-        for (addr, (w, _)) in &self.shallow_to_deep {
-            if !w.is_open()
-                || quantified(w)
-                || w.level().is_generic()
-                || w.level().depth() > depth
-            {
-                continue;
-            }
-            if let Some(tos) = self.shallow_flow.get(addr) {
-                for to in tos {
-                    if !to.is_bound()
-                        && !quantified(to)
-                        && !to.level().is_generic()
-                        && to.level().depth() > depth
-                        && !kept.has(to)
-                        && !Self::reaches_kept_below(to, kept, &late_idx, depth)
-                    {
-                        push_late(&mut late, &mut late_idx, to.clone(), w);
-                    }
-                }
-            }
-        }
-        if late.is_empty()
-            && self.strips.is_empty()
-            && self.late_selects.is_empty()
-            && self.held.is_empty()
-        {
-            return late;
-        }
-        type Ends = (SmallVec<[TVar; 4]>, SmallVec<[TVar; 4]>);
-        let mut held: SmallVec<[Ends; 4]> = SmallVec::new();
-        for (operand, out, raised, _, _) in self.strips.iter() {
-            let mut outs = open_cells(out);
-            raised.iter().for_each(|r| outs.extend(open_cells(r)));
-            held.push((open_cells(operand), outs))
-        }
-        let mut i = 0;
-        while i < self.late_selects.len() {
-            let id = self.late_selects[i];
-            let mut outs = self.select_cells(id);
-            outs.retain(|v| {
-                !v.is_bound()
-                    && !quantified(v)
-                    && !v.level().is_generic()
-                    && v.level().depth() > 0
-            });
-            if outs.is_empty() {
-                self.late_selects.swap_remove(i);
-                continue;
-            }
-            outs.retain(|v| v.level().depth() > depth);
-            if !outs.is_empty() {
-                let ins = self.select_ins(id);
-                if !ins.is_empty() {
-                    held.push((ins, outs));
-                }
-            }
-            i += 1;
-        }
-        for (a, b, scheme) in self.held.iter() {
-            if !scheme {
-                let mut outs = open_cells(b);
-                outs.retain(|v| {
-                    !quantified(v) && !v.level().is_generic() && v.level().depth() > depth
-                });
-                if !outs.is_empty() {
-                    let ins = open_cells(a);
-                    if !ins.is_empty() {
-                        held.push((ins, outs));
-                    }
-                }
-            }
-        }
-        if late.is_empty() && held.is_empty() {
-            return late;
-        }
-        let mut spread = 0;
-        loop {
-            while spread < late.len() {
-                let (p, w) = late[spread].clone();
-                spread += 1;
-                let mut given: SmallVec<[TVar; 4]> = SmallVec::new();
-                for u in p.cell_above().iter() {
-                    match &shallow(u) {
-                        // a variable of the scheme (or a cell fed by one) takes
-                        // it at each copy, which keeps that edge
-                        Type::TVar(x)
-                            if kept.has(x)
-                                || Self::reaches_kept_below(
-                                    x, kept, &late_idx, depth,
-                                ) =>
-                        {
-                            ()
-                        }
-                        u => cells_of(u, false, &mut given),
-                    }
-                }
-                if let Some(tos) = self.shallow_flow.get(&p.cell_addr()) {
-                    for x in tos {
-                        if !x.is_bound()
-                            && !quantified(x)
-                            && !x.level().is_generic()
-                            && !kept.has(x)
-                            && !Self::reaches_kept_below(x, kept, &late_idx, depth)
-                        {
-                            given.push(x.clone());
-                        }
-                    }
-                }
-                uses(&p).iter().for_each(|(u, _, _)| given.extend(use_outs(u)));
-                for c in given {
-                    push_late(&mut late, &mut late_idx, c, &w);
-                }
-            }
-            let before = late.len();
-            held.retain(|(ins, outs)| {
-                let mut read = Cells::new();
-                ins.iter().for_each(|v| self.reach(&Type::TVar(v.clone()), &mut read));
-                let outer = read
-                    .iter()
-                    .filter(|w| w.level().depth() <= depth)
-                    .max_by_key(|w| w.level().depth())
-                    .cloned();
-                let given = || {
-                    late.iter()
-                        .filter(|(p, _)| read.has(p))
-                        .map(|(_, w)| w)
-                        .max_by_key(|w| w.level().depth())
-                };
-                match outer.or_else(|| given().cloned()) {
-                    None => true,
-                    Some(w) => {
-                        for p in outs {
-                            if kept.has(p)
-                                || !Self::reaches_kept_below(p, kept, &late_idx, depth)
-                            {
-                                push_late(&mut late, &mut late_idx, p.clone(), &w);
-                            }
-                        }
-                        false
-                    }
-                }
-            });
-            if late.len() == before {
-                break;
-            }
-        }
-        late
     }
 
     /// A use of `v` that met no value: it needs a shape nothing gave it.
@@ -894,82 +386,11 @@ impl Solving {
         }
     }
 
-    /// When a `Singleton` cell in a closing scheme meets multiple enclosing-scope
-    /// lower bounds and at least one is still open, keep a witness `Singleton`
-    /// cell at their deepest enclosing level so later flows into those outer
-    /// cells are still checked to be one type even if the scheme is never called.
-    fn preserve_outer_singleton(
-        &mut self,
-        env: &Env,
-        v: &TVar,
-        declared: &Cells,
-        depth: u32,
-    ) -> Result<()> {
-        if !singleton(v) {
-            return Ok(());
-        }
-        let mut outer_lowers: SmallVec<[Type; 4]> = SmallVec::new();
-        let mut target_level: Option<Level> = None;
-        for l in v.cell_lower().iter().map(deep) {
-            if matches!(l, Type::Bottom) {
-                continue;
-            }
-            let mut cs: SmallVec<[TVar; 4]> = SmallVec::new();
-            cells_of(&l, true, &mut cs);
-            let outer_only = cs.iter().all(|c| {
-                !quantified(c)
-                    && !c.level().is_generic()
-                    && c.level().depth() <= depth
-                    && !declared.has(c)
-            });
-            if !outer_only {
-                continue;
-            }
-            for c in cs.iter().filter(|c| c.is_open()) {
-                let lv = c.level();
-                if target_level.is_none_or(|cur| lv.depth() > cur.depth()) {
-                    target_level = Some(lv);
-                }
-            }
-            outer_lowers.push(l);
-        }
-        let Some(target) = target_level else {
-            return Ok(());
-        };
-        if outer_lowers.len() < 2
-            && !outer_lowers.iter().any(|l| matches!(l, Type::Set(_)))
-        {
-            return Ok(());
-        }
-        let made = self
-            .cells
-            .iter()
-            .position(|c| c.same_cell(v))
-            .and_then(|i| self.made_at[i].clone());
-        let w = {
-            let _at = AtLevel::enter(target);
-            TVar::default()
-        };
-        self.declare(&w, Type::Bound(Bound::Singleton));
-        if let Some(m) = made
-            && let Some(i) = self.cells.iter().position(|c| c.same_cell(&w))
-        {
-            self.made_at[i] = Some(m);
-        }
-        let wt = Type::TVar(w);
-        for l in outer_lowers {
-            self.constrain(env, &l, &wt)?;
-        }
-        Ok(())
-    }
-
     fn check_scheme_own(
         &mut self,
         env: &Env,
         own: &[TVar],
-        newly: &AHashSet<usize>,
         declared: &Cells,
-        depth: u32,
     ) -> Result<()> {
         finite_all(own.iter())?;
         for v in own.iter() {
@@ -1002,9 +423,6 @@ impl Solving {
                     if !one_type(env, &t)? {
                         not_one(env, &t)?
                     }
-                }
-                if newly.contains(&v.cell_addr()) {
-                    self.preserve_outer_singleton(env, v, declared, depth)?;
                 }
             }
         }
@@ -1049,8 +467,7 @@ impl Solving {
         debug(|| format!("generalize {t} over depth {depth}"));
         let mut kept = Cells::new();
         let mut newly: LPooled<AHashSet<usize>> = LPooled::take();
-        let mut scheme_vars =
-            self.quantify_in(t, depth, &mut kept, true, Some(&mut newly));
+        let mut scheme_vars = self.quantify_in(t, depth, &mut kept, Some(&mut newly));
         if !scheme_vars.is_empty() {
             self.quantify_fed(depth, mark, &mut scheme_vars, &mut kept, Some(&mut newly));
         }
@@ -1059,7 +476,7 @@ impl Solving {
             .filter(|v| !v.is_frozen() && v.level().depth() > depth && !v.is_bound())
             .cloned()
             .collect();
-        self.check_scheme_own(env, &own, &newly, &declared, depth)?;
+        self.check_scheme_own(env, &own, &declared)?;
         let prev_closing = match newly.is_empty() {
             true => self.closing.take(),
             false => self.closing.replace(newly),
@@ -1074,7 +491,7 @@ impl Solving {
             let mut after_kept = Cells::new();
             let mut after_newly: LPooled<AHashSet<usize>> = LPooled::take();
             let after_scheme =
-                self.quantify_in(t, depth, &mut after_kept, true, Some(&mut after_newly));
+                self.quantify_in(t, depth, &mut after_kept, Some(&mut after_newly));
             for v in after_scheme.iter() {
                 scheme_vars.insert(v);
             }
@@ -1099,14 +516,10 @@ impl Solving {
                 })
                 .cloned()
                 .collect();
-            self.check_scheme_own(env, &after_own, &after_newly, &declared, depth)?;
+            self.check_scheme_own(env, &after_own, &declared)?;
             own.extend(after_own);
             newly.extend(after_newly.iter().copied());
         }
-        if !declared.is_empty() {
-            self.normalize_claimed_uses(env, &declared, depth)?;
-        }
-        self.outlived(env, &declared, depth, mark)?;
         // Cells bound by waiting selects whose waiting values depend on the
         // scheme are also each instance's to decide.
         if !scheme_vars.is_empty() {
@@ -1138,7 +551,6 @@ impl Solving {
                 }
             }
         }
-        let mut pending_singles: SmallVec<[TVar; 4]> = SmallVec::new();
         for v in self.cells[mark..].iter() {
             let pending = open_own(v, depth)
                 && v.cell_above().iter().any(|c| matches!(c, Type::Bound(_)));
@@ -1150,7 +562,6 @@ impl Solving {
             if !self.reaches_variable(v, &scheme_vars) {
                 continue;
             }
-            pending_singles.push(v.clone());
             self.singles.push(v.clone());
             // each instance whose variables it reaches checks a copy
             let reached = self.instances_own(v, depth);
@@ -1160,9 +571,6 @@ impl Solving {
                     (!ls.iter().any(same)).then(|| Left::Single(v.clone()))
                 })
             }
-        }
-        for v in pending_singles {
-            self.preserve_outer_singleton(env, &v, &declared, depth)?;
         }
         // a predicate on a fixed cell that holds a declared variable of this
         // definition must already be declared by the signature
@@ -1392,28 +800,6 @@ impl Solving {
             }
         }
         self.contract_passthrough(t, &own, &newly, depth, mark);
-        if self.attempts == 0 && (depth as usize) < self.with_uses.len() {
-            let drained: SmallVec<[Vec<TVar>; 2]> =
-                self.with_uses.drain(depth as usize..).collect();
-            let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
-            for bucket in drained {
-                for v in bucket {
-                    if !seen.insert(v.cell_addr())
-                        || !v.is_open()
-                        || quantified(&v)
-                        || v.level().is_generic()
-                    {
-                        continue;
-                    }
-                    let d = uses(&v)
-                        .iter()
-                        .map(|(u, _, _)| super::use_max_depth(u))
-                        .max()
-                        .unwrap_or(0);
-                    self.record_deep_use(&v, d);
-                }
-            }
-        }
         Ok(())
     }
 
@@ -1593,23 +979,6 @@ impl Solving {
         for (a, b) in self.after.iter().chain(self.cycles.iter()) {
             pinned.insert(a.cell_addr());
             pinned.insert(b.cell_addr());
-        }
-        for (ty, v) in self.pending_replay.iter() {
-            add_cells(ty, &mut pinned);
-            pinned.insert(v.cell_addr());
-        }
-        for (&k, vs) in self.shallow_flow.iter() {
-            pinned.insert(k);
-            for v in vs {
-                pinned.insert(v.cell_addr());
-            }
-        }
-        for (&k, (w, vs)) in self.shallow_to_deep.iter() {
-            pinned.insert(k);
-            pinned.insert(w.cell_addr());
-            for v in vs {
-                pinned.insert(v.cell_addr());
-            }
         }
         for (&(k, _, _), (v1, _, v2)) in self.twins.iter() {
             pinned.insert(k);
@@ -1865,224 +1234,6 @@ impl Solving {
             return Ok(());
         }
         self.hold(env, &v.name, &shape, &deep(t)).map_err(|e| self.placed_at(v, e))
-    }
-
-    /// Re-normalize `Use` entries on cells that were lowered to `<= depth`
-    /// after the `Use` was attached, so covariant rigid declared variables
-    /// extrude to sinks at the cell's new level while contravariant/invariant
-    /// escapes are refused.
-    fn normalize_claimed_uses(
-        &mut self,
-        env: &Env,
-        declared: &Cells,
-        depth: u32,
-    ) -> Result<()> {
-        let mut targets: SmallVec<[TVar; 4]> = SmallVec::new();
-        if let Some(buckets) = self.with_uses.get(depth as usize..) {
-            let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
-            for bucket in buckets {
-                for v in bucket {
-                    if seen.insert(v.cell_addr())
-                        && fixes(v, 0)
-                        && v.level().depth() <= depth
-                    {
-                        let mut used_cells: SmallVec<[TVar; 4]> = SmallVec::new();
-                        for (u, _, _) in uses(v).iter() {
-                            u.each(&mut |t| cells_of(t, true, &mut used_cells));
-                        }
-                        if used_cells.iter().any(|u| declared.has(u)) {
-                            targets.push(v.clone());
-                        }
-                    }
-                }
-            }
-        }
-        for v in targets {
-            let current = uses(&v);
-            let mut normalized: SmallVec<[(Use, bool, Option<Made>); 1]> =
-                SmallVec::with_capacity(current.len());
-            for (u, met, made) in current {
-                let nu = self.normalize_use_for_cell(env, &v, u)?;
-                normalized.push((nu, met, made));
-            }
-            v.with_cell(|cell| {
-                if let Some(k) = cell.write().solving.as_mut() {
-                    k.uses = normalized;
-                }
-            });
-        }
-        Ok(())
-    }
-
-    /// Whether an unfixed cell `v` deeper than `depth` with a single composite
-    /// lower bound is an inert wrapper (no outer feeders/sources, no unmet uses,
-    /// no predicates or open upper bounds, and not referenced by any pending
-    /// constraint or other cell).
-    fn is_inert_wrapper(&self, env: &Env, v: &TVar, depth: u32, mark: usize) -> bool {
-        if v.level().depth() <= depth {
-            return false;
-        }
-        let lowers = v.cell_lower();
-        if lowers.len() != 1
-            || open(&shallow(&lowers[0])).is_some()
-            || matches!(shallow(&lowers[0]), Type::Set(_))
-        {
-            return false;
-        }
-        if feeders(v)
-            .into_iter()
-            .chain(known(v, |k| k.from.clone()))
-            .any(|u| u.is_open() && u.level().depth() <= depth)
-        {
-            return false;
-        }
-        if !uses(v).iter().all(|(_, met, _)| *met) {
-            return false;
-        }
-        if v.cell_above().iter().any(|u| {
-            matches!(u, Type::Bound(_))
-                || u.is_trait_ref(env)
-                || open(&shallow(u)).is_some()
-        }) {
-            return false;
-        }
-        let mentions_v = |t: &Type| {
-            let mut cs: SmallVec<[TVar; 4]> = SmallVec::new();
-            cells_of(t, true, &mut cs);
-            cs.iter().any(|u| u.same_cell(v))
-        };
-        if self.strips.iter().any(|(op, out, r, _, _)| {
-            mentions_v(op) || mentions_v(out) || r.as_ref().is_some_and(&mentions_v)
-        }) || self.selects.iter().enumerate().any(|(id, s)| {
-            (!s.waiting.is_empty() || !self.select_ins(id).is_empty())
-                && (s.waiting.iter().any(&mentions_v)
-                    || self.select_cells(id).iter().any(|c| c.same_cell(v)))
-        }) || self.held.iter().any(|(a, b, _)| mentions_v(a) || mentions_v(b))
-            || self.compared.iter().any(|c| mentions_v(&c.a) || mentions_v(&c.b))
-            || self.compared_kinds.iter().any(|c| mentions_v(&c.a) || mentions_v(&c.b))
-            || self.judged.iter().any(|c| c.same_cell(v))
-            || self.asked.iter().any(|a| mentions_v(&a.0))
-        {
-            return false;
-        }
-        !self.cells[mark..].iter().any(|w| {
-            !w.same_cell(v)
-                && (w.cell_lower().iter().any(&mentions_v)
-                    || w.cell_above().iter().any(&mentions_v))
-        })
-    }
-
-    /// A cell of the definition closing at `depth` that an open cell outside
-    /// it flows into is decided outside, where the variables the definition
-    /// `declared` stand for nothing: none of them may flow into it too.
-    fn outlived(
-        &self,
-        env: &Env,
-        declared: &Cells,
-        depth: u32,
-        mark: usize,
-    ) -> Result<()> {
-        if declared.is_empty() {
-            return Ok(());
-        }
-        let variable = |u: &TVar| declared.has(u);
-        for v in self.cells[mark..].iter().filter(|v| fixes(v, 0)) {
-            if v.level().depth() <= depth {
-                let mut upper = SmallVec::new();
-                v.cell_above().iter().for_each(|u| cells_of(u, true, &mut upper));
-                if let Some(var) = upper.iter().find(|u| variable(u)) {
-                    if let Some(sink) = known(var, |k| k.sinks.first().cloned()) {
-                        return Err(anyhow::Error::new(SealedSink {
-                            var: var.clone(),
-                            receiver: sink,
-                        }));
-                    }
-                    let name = var.declared_name().unwrap_or_else(|| var.name.clone());
-                    bail!(
-                        "a declared type variable meets a value from outside the \
-                         definition that declares it ('{})",
-                        ShortName(&name)
-                    )
-                }
-                let mut lower = SmallVec::new();
-                v.cell_lower().iter().for_each(|l| cells_of(l, true, &mut lower));
-                let mut used_cells = SmallVec::new();
-                for (u, _, _) in uses(v).iter() {
-                    u.each(&mut |t| cells_of(t, true, &mut used_cells));
-                }
-                if let Some(var) =
-                    lower.iter().chain(used_cells.iter()).find(|u| variable(u))
-                {
-                    let mut outside: SmallVec<[usize; 2]> =
-                        SmallVec::from_iter([v.cell_addr()]);
-                    for u in lower
-                        .iter()
-                        .chain(feeders(v).iter())
-                        .chain(known(v, |k| k.from.clone()).iter())
-                    {
-                        if u.is_open()
-                            && u.level().depth() <= depth
-                            && !outside.contains(&u.cell_addr())
-                        {
-                            outside.push(u.cell_addr());
-                        }
-                    }
-                    let name = var.declared_name().unwrap_or_else(|| var.name.clone());
-                    let annotate = match crate::typ::tvar::binding_holding(env, &outside)
-                    {
-                        Some(b) => format_compact!(
-                            "declare `{}`'s type where it is bound ({})",
-                            b.name,
-                            crate::typ::tvar::BoundAt(b, None)
-                        ),
-                        None => {
-                            format_compact!("declare the type of the value it meets")
-                        }
-                    };
-                    bail!(
-                        "the declared type variable '{} meets a value from outside the \
-                         definition that declares it, whose type the code around \
-                         decides: {annotate}",
-                        ShortName(&name)
-                    )
-                }
-            }
-            let mut lower = SmallVec::new();
-            v.cell_lower().iter().for_each(|l| cells_of(l, true, &mut lower));
-            let Some(var) = lower.iter().find(|u| variable(u)) else { continue };
-            let mut outside: SmallVec<[usize; 2]> = lower
-                .iter()
-                .filter(|u| u.is_open() && u.level().depth() <= depth)
-                .map(|u| u.cell_addr())
-                .collect();
-            for u in feeders(v).into_iter().chain(known(v, |k| k.from.clone())) {
-                if u.is_open()
-                    && u.level().depth() <= depth
-                    && !outside.contains(&u.cell_addr())
-                {
-                    outside.push(u.cell_addr());
-                }
-            }
-            if outside.is_empty() || self.is_inert_wrapper(env, v, depth, mark) {
-                continue;
-            }
-            let name = var.declared_name().unwrap_or_else(|| var.name.clone());
-            let annotate = match crate::typ::tvar::binding_holding(env, &outside) {
-                Some(b) => format_compact!(
-                    "declare `{}`'s type where it is bound ({})",
-                    b.name,
-                    crate::typ::tvar::BoundAt(b, None)
-                ),
-                None => format_compact!("declare the type of the value it meets"),
-            };
-            bail!(
-                "the declared type variable '{} meets a value from outside the \
-                 definition that declares it, whose type the code around decides: \
-                 {annotate}",
-                ShortName(&name)
-            )
-        }
-        Ok(())
     }
 
     /// A cell of the definition closing over `depth` that one of its

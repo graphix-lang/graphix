@@ -1537,7 +1537,7 @@ run!(
         *r <- "WRONG";
         got + 1
     }"#,
-    refused("outside the definition");
+    refused("a generic function cannot capture `outer` whose type is not yet decided: annotate `outer` where it is bound");
     FuseExpect::None
 );
 
@@ -1716,7 +1716,7 @@ run!(
         let res: string = f(42);
         str::len(res)
     }"#,
-    refused("outside the definition");
+    refused("a generic function cannot capture `outer` whose type is not yet decided: annotate `outer` where it is bound");
     FuseExpect::None
 );
 
@@ -1847,7 +1847,7 @@ run!(
         outer_ref <- &mut n;
         n + 1
     }"#,
-    refused("i64 does not contain string");
+    refused("a generic function cannot capture `outer_ref` whose type is not yet decided: annotate `outer_ref` where it is bound");
     FuseExpect::None
 );
 
@@ -1861,7 +1861,7 @@ run!(
         };
         0
     }"#,
-    refused("outside the definition");
+    refused("a generic function cannot capture `outer_ref` whose type is not yet decided: annotate `outer_ref` where it is bound");
     FuseExpect::None
 );
 

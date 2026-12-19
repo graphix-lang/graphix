@@ -1,9 +1,9 @@
 use super::{
     Added, Asked, Cells, Kept, Left, Polarity, Solving, Use, cells_in, cells_of, copied,
     debug, deep, feeders,
-    generalize::{frozen, negative_cells, produced_from_outside},
-    isolated, known, known_mut, map_cells_in, open, quantified, reads_type, shallow,
-    uses, with,
+    generalize::{frozen, negative_cells},
+    isolated, known, known_mut, map_cells_in, quantified, reads_type, shallow, uses,
+    with,
 };
 use crate::{
     Gc, GcSlice,
@@ -11,7 +11,6 @@ use crate::{
     stack::ensure_sufficient,
     typ::{
         Bound, DefaultType, FnArgKind, FnArgType, FnType, Mutability, TVar, Type,
-        node_addr,
         setops::strictly_identical,
         tvar::{AtLevel, Level, ShortName},
         variance,
@@ -22,7 +21,6 @@ use anyhow::Result;
 use arcstr::ArcStr;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
-use std::ops::ControlFlow;
 
 /// The types of the instance of the scheme `def` that is used as `at`, a
 /// decided type: a copy of each of the scheme's cells, fixed, under the
@@ -65,7 +63,6 @@ pub fn instantiate_through(
         return t;
     }
     let mut s = isolated();
-    s.no_replay = true;
     s.instantiate_into(&t, above, at, copies)
 }
 
@@ -183,66 +180,6 @@ pub fn specialize(t: &Type, known: &mut AHashMap<usize, TVar>) -> Type {
     solving.copy(t, Level::GENERIC.depth() - 1, Level::GENERIC, known)
 }
 
-/// Whether `u` is an already-bound cell outside the scheme being copied
-/// (`<= above`, non-generic, not mapped by `copies`) whose resolved binding
-/// reaches no unbound cell mapped by `copies` or deeper than `above`.
-fn is_bound_outer_cell(u: &TVar, above: u32, copies: &AHashMap<usize, TVar>) -> bool {
-    if u.level().depth() > above
-        || u.level().is_generic()
-        || copies.contains_key(&u.cell_addr())
-    {
-        return false;
-    }
-    let Some(b) = u.binding() else {
-        return false;
-    };
-    let s = shallow(&b);
-    if open(&s).is_some() || matches!(s, Type::Bottom) {
-        return false;
-    }
-    let mut cs: SmallVec<[TVar; 4]> = SmallVec::new();
-    cells_of(&b, true, &mut cs);
-    !cs.iter().any(|c| copies.contains_key(&c.cell_addr()) || c.level().depth() > above)
-}
-
-/// Whether `t` reaches a bound cell outside the scheme being copied (at or
-/// above `above`, not copied into `copies`): its binding may hold arrivals
-/// added after the definition check that the copy's uses have not seen.
-fn has_bound_outer_cell(t: &Type, above: u32, copies: &AHashMap<usize, TVar>) -> bool {
-    fn go(
-        t: &Type,
-        above: u32,
-        copies: &AHashMap<usize, TVar>,
-        seen: &mut AHashSet<usize>,
-    ) -> ControlFlow<()> {
-        ensure_sufficient(|| match t {
-            Type::TVar(u) => {
-                let addr = u.cell_addr();
-                if !seen.insert(addr) {
-                    return ControlFlow::Continue(());
-                }
-                let Some(b) = u.binding() else {
-                    return ControlFlow::Continue(());
-                };
-                if is_bound_outer_cell(u, above, copies) {
-                    return ControlFlow::Break(());
-                }
-                go(&b, above, copies, seen)
-            }
-            t => {
-                if let Some(a) = node_addr(t)
-                    && !seen.insert(a)
-                {
-                    return ControlFlow::Continue(());
-                }
-                t.try_for_each_child(&mut |c| go(c, above, copies, seen))
-            }
-        })
-    }
-    let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
-    go(t, above, copies, &mut seen).is_break()
-}
-
 impl Solving {
     /// A copy of `t` no deeper than `at`: each deeper cell gets a twin at
     /// `at` per polarity, joined to it by a bound, and has that one twin
@@ -334,7 +271,6 @@ impl Solving {
                                     s.note(v, Added::Lower)
                                 }
                                 s.sent(v, &n);
-                                s.record_shallow_flow(&n, v);
                                 let mut extruded: SmallVec<[Type; 1]> =
                                     SmallVec::with_capacity(upper.len());
                                 for u in upper.iter() {
@@ -502,7 +438,8 @@ impl Solving {
             && !cells_in(value).iter().any(|u| u.same_cell(v))
         {
             debug(|| format!("name '{} as {value}", ShortName(&v.name)));
-            v.with_cell(|cell| cell.write().set_binding(Some(value.clone())))
+            v.with_cell(|cell| cell.write().set_binding(Some(value.clone())));
+            crate::typ::tvar::prove_ground_by_parts(v);
         }
     }
 
@@ -750,56 +687,6 @@ impl Solving {
         }
     }
 
-    /// Copy `t` while keeping already-bound outer cells (`<= above`, non-generic)
-    /// undereferenced so a specialized nested scheme still sees them for replay
-    /// when concretely instantiated later.
-    fn copy_keeping_bound_outer(
-        &mut self,
-        t: &Type,
-        above: u32,
-        at: Level,
-        copies: &mut AHashMap<usize, TVar>,
-    ) -> Type {
-        let mut memo: LPooled<AHashMap<usize, Type>> = LPooled::take();
-        self.copy_keeping_bound_outer_in(t, above, at, copies, &mut memo)
-    }
-
-    fn copy_keeping_bound_outer_in(
-        &mut self,
-        t: &Type,
-        above: u32,
-        at: Level,
-        copies: &mut AHashMap<usize, TVar>,
-        memo: &mut AHashMap<usize, Type>,
-    ) -> Type {
-        ensure_sufficient(|| match t {
-            Type::TVar(u) => {
-                if let Some(c) = copies.get(&u.cell_addr()) {
-                    return Type::TVar(c.clone());
-                }
-                if is_bound_outer_cell(u, above, copies) {
-                    return Type::TVar(u.clone());
-                }
-                self.copy(t, above, at, copies)
-            }
-            other => {
-                let addr = node_addr(other);
-                if let Some(cached) = addr.and_then(|a| memo.get(&a)) {
-                    return cached.clone();
-                }
-                let built = other
-                    .cow_children(&mut |c| {
-                        Some(self.copy_keeping_bound_outer_in(c, above, at, copies, memo))
-                    })
-                    .unwrap_or_else(|| other.clone());
-                if let Some(a) = addr {
-                    memo.insert(a, built.clone());
-                }
-                built
-            }
-        })
-    }
-
     fn copy(
         &mut self,
         t: &Type,
@@ -884,113 +771,27 @@ impl Solving {
             let (told, upper): (SmallVec<[Type; 1]>, SmallVec<[Type; 1]>) =
                 upper.into_iter().partition(settled);
             let orig_lower = lower;
-            let replay = !self.scheming && !at.is_generic() && !self.no_replay;
-            let needs_replay = !used.is_empty() || !upper.is_empty();
-            let mut lower: SmallVec<[Type; 1]> =
-                SmallVec::with_capacity(orig_lower.len());
-            for orig in &orig_lower {
-                if (self.scheming || at.is_generic())
-                    && has_bound_outer_cell(orig, above, copies)
-                {
-                    lower.push(self.copy_keeping_bound_outer(orig, above, at, copies));
-                    continue;
-                }
-                let copied = self.copy(orig, above, at, copies);
-                if replay {
-                    if let (Type::TVar(u), Type::TVar(w)) =
-                        (&shallow(orig), &shallow(&copied))
-                        && w.same_cell(u)
-                    {
-                        self.wire_outer_flow(w, &n, at);
-                    } else if needs_replay && has_bound_outer_cell(orig, above, copies) {
-                        if !matches!(&shallow(&copied), Type::Bottom) {
-                            self.pending_replay.push((copied, n.clone()));
-                        }
-                        continue;
-                    }
-                }
-                lower.push(copied);
-            }
+            let mut lower: SmallVec<[Type; 1]> = all(self, &orig_lower, copies);
             let declared: SmallVec<[Type; 1]> = all(self, &declared, copies);
             let mut upper: SmallVec<[Type; 1]> = all(self, &upper, copies);
             upper.extend(told);
-            if !self.scheming && !at.is_generic() {
-                for u in from.iter() {
-                    if u.level().depth() <= above
-                        && !copies.contains_key(&u.cell_addr())
-                        && produced_from_outside(u, at.depth()).is_some()
-                    {
-                        let flows_into_v = u.cell_upper().iter().any(
-                            |b| matches!(&shallow(b), Type::TVar(t) if t.same_cell(&v)),
-                        ) || self.has_shallow_flow(u, &v);
-                        if flows_into_v {
-                            self.wire_outer_flow(u, &n, at);
-                        }
-                    }
-                }
-            }
             let mut feeds: SmallVec<[TVar; 1]> = SmallVec::new();
             for u in fed.iter() {
-                if self.scheming || at.is_generic() {
-                    if let Some(c) = copies.get(&u.cell_addr()) {
-                        feeds.push(c.clone());
-                        continue;
-                    }
-                    if is_bound_outer_cell(u, above, copies) {
-                        feeds.push(u.clone());
-                        continue;
-                    }
-                }
                 let copied = self.copy(&Type::TVar(u.clone()), above, at, copies);
-                if (self.scheming || at.is_generic())
-                    && let Type::TVar(w) = &copied
-                    && w.is_bound()
-                {
-                    feeds.push(w.clone());
-                    continue;
-                }
                 match &shallow(&copied) {
-                    Type::TVar(w) => {
-                        // a feeder outside the scheme is no copy: it passes
-                        // what flows into it on to this copy as it does to
-                        // the original
-                        if w.same_cell(u) {
-                            if !self.scheming && !at.is_generic() {
-                                self.wire_outer_flow(w, &n, at)
-                            } else {
-                                self.write(w, Kept::Upper(Type::TVar(n.clone())));
-                            }
-                        }
-                        feeds.push(w.clone())
-                    }
+                    Type::TVar(w) => feeds.push(w.clone()),
                     Type::Bottom => (),
                     t => {
-                        if replay {
-                            self.pending_replay.push((t.clone(), n.clone()));
-                        } else if !lower.iter().any(|l| strictly_identical(l, t)) {
+                        if !lower.iter().any(|l| strictly_identical(l, t)) {
                             lower.push(t.clone())
                         }
                     }
                 }
             }
-            // a source is the copy this instance has made of it, or else the
-            // cell itself, which reads as outside any scheme the copy is
-            // part of; making copies for sources alone would copy what the
-            // scheme never reaches
             let sent_from: SmallVec<[TVar; 1]> = from
                 .iter()
                 .map(|u| copies.get(&u.cell_addr()).cloned().unwrap_or_else(|| u.clone()))
                 .collect();
-            if !self.scheming && !at.is_generic() {
-                for u in &sent_from {
-                    self.record_shallow_to_deep(u, &n);
-                }
-                for l in &lower {
-                    if let Type::TVar(u) = &shallow(l) {
-                        self.record_shallow_to_deep(u, &n);
-                    }
-                }
-            }
             if !self.has_type_directed
                 && declared
                     .iter()
@@ -1059,10 +860,8 @@ impl Solving {
                         u,
                         Use::Select(_) | Use::Routed(..) | Use::Method { .. }
                     );
-                let deep_use = super::use_max_depth(&u);
                 let made = self.site().or_else(|| orig_made.clone());
                 known_mut(&n, |k| k.uses.push((u, met, made)));
-                self.record_deep_use(&n, deep_use);
             }
             if !self.scheming || v.is_frozen() {
                 if !self.scheming {

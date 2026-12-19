@@ -14,11 +14,10 @@ is refused (no call could choose `'a`), and so is a written
 directly or through another's bound (`'a: [i64, Array<'a>]`, `'a: 'b,
 'b: 'a`): bound it by a recursive type, `type T = [i64, Array<T>]` and
 `'a: T`. It may name another declared variable, inside a union too
-(`'x: Array<['a, null]>`). Each call picks a declared variable anew. A
-value of it written to a binding outside the function (`y <- x`) flows
-into that binding as any value does: an unannotated `y` is the union of
-what the calls pass, and an annotated one must hold every `'a` (the
-bound's type, or `Any`).
+(`'x: Array<['a, null]>`). Each call picks a declared variable anew. A generic function cannot capture an
+outer binding whose type is not yet decided (annotate that outer binding with a
+type that holds every `'a`, such as the bound's type or `Any`); an unannotated
+`let f = |..| ..` capturing an open outer binding is monomorphic.
 
 ```graphix,cases
 no "declared but the signature does not hold" 'a: Number |x: i64| -> i64 { let v: 'a = 1; x }
@@ -28,8 +27,8 @@ no "bound names" 'a: [i64, Array<'a>] |x: 'a| x
 no "bound reaches" 'a: 'b, 'b: 'a |x: 'a, y: 'b| x
 ok let f = 'x: Array<['a, null]> |y: 'x| y; f([1])
 ok let g = 'b: ['c, null] |s: 'c, x: 'b| -> 'b x; let f = |v: 'a, w: ['a, null]| g(v, w); f(1, 2)
-ok let y = never(); let f = 'a: Number |x: 'a| -> 'a { y <- x; x }; (f(1), f(1.5))
-no "i64 does not contain f64" let y = never(); let f = 'a: Number |x: 'a| -> 'a { y <- x; x }; let r = (f(1), f(1.5)); let z: i64 = y; z
+no "a generic function cannot capture `y` whose type is not yet decided" let y = never(); let f = 'a: Number |x: 'a| -> 'a { y <- x; x }; (f(1), f(1.5))
+ok let y: Number = never(); let f = 'a: Number |x: 'a| -> 'a { y <- x; x }; (f(1), f(1.5))
 no "y is i64 and cannot hold 'a" let y: i64 = never(); let f = 'a: Number |x: 'a| -> 'a { y <- x; x }; f(1)
 ok let y: Number = never(); let f = 'a: Number |x: 'a| -> 'a { y <- x; x }; f(1)
 ```

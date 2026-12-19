@@ -26,7 +26,7 @@ let arr = |xs: Array<'a>| array::len(xs);
 let def_concrete = |#d = 1, x: i64| d + x;
 let add1 = |x| x + 1;
 let sel = |x| select x { `A => 1, `B => 2 };
-let sink_val = false;
+let sink_val: bool = false;
 let sink = |v| { sink_val <- v; null };
 let any_arg = |x: Any| x;
 let i = |x: i64| -> i64 x;

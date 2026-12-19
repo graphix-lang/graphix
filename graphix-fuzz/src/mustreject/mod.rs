@@ -152,7 +152,10 @@ impl Family {
             Family::RefWrite => &["read-only reference", "does not contain &"],
             Family::RefWiden => &["does not contain", "missing match cases"],
             Family::SameForm => &["the same runtime form"],
-            Family::EscapeMut => &["declared type variable meets a value from outside"],
+            Family::EscapeMut => &[
+                "declared type variable meets a value from outside",
+                "a generic function cannot capture",
+            ],
             Family::VarianceCoerce => &["does not contain"],
             Family::QopNoError => &["NoError"],
             Family::TraitBoundArgs => &["takes no type arguments"],

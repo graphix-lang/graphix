@@ -1477,14 +1477,14 @@ const LOADED_BUILTIN_IN_A_LAMBDA: &str = r#"
 run!(loaded_builtin_in_a_lambda, LOADED_BUILTIN_IN_A_LAMBDA,
     load_refused("defining builtins is not allowed"); FuseExpect::Jit);
 
-// A loaded body checks as a program's top level does: a function writing a
-// top-level cell stays generic, and the cell takes what every call writes.
+// A loaded body checks as a program's top level does: a function writing an
+// annotated top-level binding stays generic and calls at different types.
 const LOADED_BODY_IS_TOP_LEVEL: &str = r#"
 {
     let status = mod foo dynamic {
         sig { use core; val w: i64 };
         source """
-            let z = never();
+            let z: Any = never();
             let f = |x| { z <- x; x };
             let a = f("s");
             let w = f(1)

@@ -33,7 +33,7 @@ run!(
     let g = |v: i64| v + 1;
     h(g(h(1, 1)), n)
 }"#,
-    refused("outside the definition");
+    refused("a generic function cannot capture `st` whose type is not yet decided: annotate `st` where it is bound");
     FuseExpect::None
 );
 
@@ -3739,18 +3739,13 @@ run!(
     prints("[i64:1, \"hi\"]")
 );
 
-// Val SealedSink refusals distinguish a binding holding a one-instance
-// function (call result), including through a typedef and past calling
-// helpers, and a written lambda behind a generic helper.
+// A generic val capturing an undecided outer binding holding a one-instance
+// function (directly, through a typedef, or past a helper) is refused.
 
 run!(
     val_holder_instance_names_binding_and_lambda_remedy,
     refused(
-        "val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound) -> 'a: unbound: \
-         where the signature declares 'a, a type each use picks, the implementation writes it \
-         to s0, a binding outside its let holding a function that is one instance, as a call's \
-         result is: declare the val at one type, or write a lambda over variables of its own \
-         in that function's place"
+        "a generic function cannot capture `s0` whose type is not yet decided: annotate `s0` where it is bound"
     ),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
@@ -3760,11 +3755,7 @@ run!(
 run!(
     val_holder_instance_through_typedef_names_binding_and_lambda_remedy,
     refused(
-        "val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound) -> 'a: unbound: \
-         where the signature declares 'a, a type each use picks, the implementation writes it \
-         to s0, a binding outside its let holding a function that is one instance, as a call's \
-         result is: declare the val at one type, or write a lambda over variables of its own \
-         in that function's place"
+        "a generic function cannot capture `s0` whose type is not yet decided: annotate `s0` where it is bound"
     ),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
@@ -3774,7 +3765,7 @@ run!(
 run!(
     val_holder_instance_past_calling_struct_names_inner_holder,
     refused(
-        "a declared type variable meets a value from outside the definition that declares it ('a)"
+        "a generic function cannot capture `b0` whose type is not yet decided: annotate `b0` where it is bound"
     ),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
@@ -3784,9 +3775,7 @@ run!(
 run!(
     val_holder_written_past_generic_helper_names_written_lambda,
     refused(
-        "where the signature declares 'a, a type each use picks, the implementation writes it \
-         to k, a binding outside its let that something writes, which holds one type for every \
-         reader: give k a type that holds every 'a, or declare the val at one type"
+        "a generic function cannot capture `g` whose type is not yet decided: annotate `g` where it is bound"
     ),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",

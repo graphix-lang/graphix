@@ -1226,7 +1226,7 @@ run!(
 
 run!(
     ctor_quantifier_wrong_bound_refused,
-    refused("val csize is declared fn<'c: Collection>(c: 'c<'c#elem>) -> i64 but implemented fn<'c: Number>(c: 'c: unbound within Number) -> i64: type mismatch Number does not contain 'c: unbound within Collection<'c#elem: unbound>"),
+    refused("val csize is declared fn<'c: Collection>(c: 'c<'c#elem>) -> i64 but implemented fn<'c: Number>(c: 'c: unbound within Number) -> i64: type mismatch Number does not contain 'c<'c#elem>"),
     "/test.gx" => r#"
         mod m;
         let result = (m::csize(["a", "b"]), m::csize([<1, 2, 3>]))
@@ -3861,12 +3861,11 @@ run!(
     (Put::put(c, 1), Put::put(c, "s"))
 }"#,
     refused(
-        "where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"
+        "a generic function cannot capture `y` whose type is not yet decided: annotate `y` where it is bound"
     )
 );
 
-// Through a helper lambda the method calls, the binding named is the one
-// the helper writes: an annotation on the helper cannot widen it.
+// Calling a helper monomorphized by an open outer capture refuses the helper capture.
 run!(
     method_over_a_helper_names_what_the_helper_writes,
     r#"{
@@ -3879,12 +3878,11 @@ run!(
     (Put::put(c, 1), Put::put(c, "s"))
 }"#,
     refused(
-        "where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"
+        "a generic function cannot capture `keep` whose type is not yet decided: annotate `keep` where it is bound"
     )
 );
 
-// A method that calls into a struct of lambdas, or into a struct holding a
-// named helper, is told the binding the helper writes, not the struct.
+// A generic method that captures an unannotated struct of lambdas refuses the struct capture.
 run!(
     method_over_a_struct_of_lambdas_names_what_they_write,
     r#"{
@@ -3897,7 +3895,7 @@ run!(
     (Put::put(c, 1), Put::put(c, "s"))
 }"#,
     refused(
-        "a declared type variable meets a value from outside the definition that declares it ('a)"
+        "a generic function cannot capture `st` whose type is not yet decided: annotate `st` where it is bound"
     )
 );
 
@@ -3914,7 +3912,7 @@ run!(
     (Put::put(c, 1), Put::put(c, "s"))
 }"#,
     refused(
-        "a declared type variable meets a value from outside the definition that declares it ('a)"
+        "a generic function cannot capture `st` whose type is not yet decided: annotate `st` where it is bound"
     )
 );
 
@@ -3930,7 +3928,7 @@ run!(
     (Put::put(1, 1), Put::put(1, "s"))
 }"#,
     refused(
-        "a declared type variable meets a value from outside the definition that declares it ('a)"
+        "a generic function cannot capture `s0` whose type is not yet decided: annotate `s0` where it is bound"
     )
 );
 
@@ -3948,7 +3946,7 @@ run!(
     (Put::put(c, 1), Put::put(c, "s"))
 }"#,
     refused(
-        "a declared type variable meets a value from outside the definition that declares it ('a)"
+        "a generic function cannot capture `k` whose type is not yet decided: annotate `k` where it is bound"
     )
 );
 
@@ -3967,11 +3965,11 @@ run!(
     FuseExpect::Jit
 );
 
-// A method over outer bindings names the one whose own type is the shared
-// cell, not one built from it, and that annotation lifts the refusal.
+// A generic method capturing an undecided outer binding `q` built from `p`
+// refuses `q`; annotating `p` decides both and lifts the refusal.
 run!(
     method_over_outer_bindings_names_the_one_whose_type_is_the_cell,
-    refused("where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused("a generic function cannot capture `q` whose type is not yet decided: annotate `q` where it is bound"),
     "/test.gx" => r#"
         let p = never();
         let q = [p];
@@ -4259,13 +4257,13 @@ run!(
     (Put::put(c, 1), Put::put(c, "s"))
 }"#,
     refused(
-        "where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"
+        "a generic function cannot capture `y` whose type is not yet decided: annotate `y` where it is bound"
     )
 );
 
 run!(
     declared_method_over_an_outer_binding_refused,
-    refused("where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
+    refused("a generic function cannot capture `y` whose type is not yet decided: annotate `y` where it is bound"),
     "/test.gx" => r#"
         mod m;
         use m::Put;
@@ -6278,23 +6276,25 @@ run!(
     refused("impl Cast is in a labeled argument's default")
 );
 
-// A receiver that is a union of one constructor's applications is that
-// constructor applied to what its members hold: a constructor trait
-// selects the constructor's implementation, as the check held each member
-// to it.
+// A constructor trait requires one type constructor; a union of applications
+// is refused.
 run!(
-    a_constructor_trait_call_over_a_union_of_one_constructor_resolves,
+    a_constructor_trait_call_over_a_union_of_one_constructor_refused,
     "{ let y: [Array<i64>, Array<Array<i64>>] = [[1], [2, 3]]; \
        Collection::fold(y, 0, |acc, x| acc + 1) }",
-    is(Value::I64(2))
+    refused(
+        "[Array<i64>, Array<Array<i64>>] has no implementation of Collection::fold: a constructor trait requires one type constructor"
+    )
 );
 
 run!(
-    a_constructor_trait_call_over_a_union_of_one_constructor_in_a_function_resolves,
+    a_constructor_trait_call_over_a_union_of_one_constructor_in_a_function_refused,
     "{ let csize = 'c: Collection |c: 'c| Collection::fold( \
          { let y: [Array<i64>, Array<Array<i64>>] = [1]; y }, 0, |acc, x| acc + 1); \
        csize([\"a\", [1]]) }",
-    is(Value::I64(1))
+    refused(
+        "[Array<i64>, Array<Array<i64>>] has no implementation of Collection::fold: a constructor trait requires one type constructor"
+    )
 );
 
 // Supertraits (`trait Sub: Base`): what implements the trait implements

@@ -826,9 +826,6 @@ pub struct Solving {
     /// own solver (`places`): one that asks a question of two types
     /// stands at no expression.
     made_at: Vec<Option<Made>>,
-    /// Cells with a `Use` referencing a non-generic cell at depth `d > 0`,
-    /// bucketed at index `d - 1`.
-    with_uses: SmallVec<[Vec<TVar>; 4]>,
     /// Signatures called in `call_at` while any type-directed cell exists,
     /// consulted only on a ⊥ type-directed refusal so the error names the
     /// result or parameter to annotate.
@@ -845,15 +842,6 @@ pub struct Solving {
     selects: Vec<select::Select>,
     /// Undo log for mutations to existing `selects` entries during speculative `trying`.
     select_undo: Vec<select::SelectUndo>,
-    /// Indices into `selects` that may still have open unquantified cells
-    /// deeper than depth 0 for `given_late`.
-    late_selects: Vec<usize>,
-    /// Cross-depth reachability `from -> to` where `to` is deeper than `from`
-    /// (both subtyping flows and `Use` outputs), keeping `from` so outer-fed
-    /// quantification and `waiting` propagation can start from it directly.
-    shallow_to_deep: AHashMap<usize, (TVar, SmallVec<[TVar; 2]>)>,
-    shallow_to_deep_edges: AHashSet<(usize, usize)>,
-    shallow_to_deeped: Vec<(usize, usize)>,
     /// Minimum cell depth owned by the currently executing `fix_scope`.
     fixing_min: u32,
     /// Cells newly quantified by the currently closing `generalize` call,
@@ -861,19 +849,6 @@ pub struct Solving {
     closing: Option<LPooled<AHashSet<usize>>>,
     /// Whether `fix_scope` in the currently closing `generalize` touched a closing cell.
     closing_touched: bool,
-    /// Cross-depth subtyping flows `from <= to` where `to` is deeper than
-    /// `from` so `from.upper` omits `to`; and those recorded during an attempt
-    /// for rollback.
-    shallow_flow: AHashMap<usize, SmallVec<[TVar; 2]>>,
-    shallow_flow_edges: AHashSet<(usize, usize)>,
-    shallow_flowed: Vec<(usize, usize)>,
-    /// Outer-to-copy edges wired during instantiation whose outer source
-    /// already holds arrivals to replay into the copy on the next solve step.
-    pending_replay: SmallVec<[(Type, TVar); 4]>,
-    draining_replay: bool,
-    /// Copying without a following solve step (standalone `instantiate_through`)
-    /// keeps bound outer lowers in place instead of queuing `pending_replay`.
-    no_replay: bool,
     /// The operand and the result of each `?` or `$` whose operand is not
     /// decided yet; the third is where the payloads of the errors a `?`
     /// raises go, the fourth records whether `?` flattened a visibly typed
@@ -1360,24 +1335,6 @@ fn reads_type(v: &TVar) -> bool {
         .any(|c| matches!(c, Type::Bound(Bound::Concrete | Bound::Function)))
 }
 
-/// Whether `v` is an open cell with no bounds, no uses, and no feeders/sinks.
-pub fn untouched_cell(v: &TVar) -> bool {
-    if let Some((_, cons)) = v.frozen_parts() {
-        return cons.is_empty();
-    }
-    v.peek(|c| {
-        c.binding.is_none()
-            && c.lower.is_empty()
-            && c.above.is_empty()
-            && c.solving.as_ref().is_none_or(|k| {
-                k.uses.is_empty()
-                    && k.feeders.is_empty()
-                    && k.from.is_empty()
-                    && k.sinks.is_empty()
-            })
-    })
-}
-
 /// The cells `t` holds that nothing has decided, declared variables
 /// among them.
 pub fn cells_in(t: &Type) -> SmallVec<[TVar; 4]> {
@@ -1437,10 +1394,16 @@ fn traced_cells(ts: &[&Type]) -> String {
     out
 }
 
-/// Replay any queued outer-to-copy bounds on the running check before opening
-/// rigid gates over newly instantiated cells.
-pub fn drain_outer_replay(env: &Env) -> Result<()> {
-    with(|s| s.drain_outer_replay(env)).unwrap_or(Ok(()))
+/// Whether `t` holds any open non-generic inference cell at `max_depth` or
+/// shallower (rigid declared variables and quantified scheme variables are
+/// excluded).
+pub fn has_open_cell_at_or_below(t: &Type, max_depth: u32) -> bool {
+    open_cells(t).iter().any(|v| {
+        !v.is_frozen()
+            && !quantified(v)
+            && !v.level().is_generic()
+            && v.level().depth() <= max_depth
+    })
 }
 
 /// A standalone solver that leaves cells from earlier tasks untouched so an
@@ -1768,41 +1731,6 @@ fn feeders(v: &TVar) -> SmallVec<[TVar; 1]> {
         return SmallVec::new();
     }
     v.peek(|c| c.solving.as_ref().map(|k| k.feeders.clone()).unwrap_or_default())
-}
-
-/// Maximum depth of any open/rigid non-generic cell referenced by `u` (0 if none).
-fn use_max_depth(u: &Use) -> u32 {
-    let mut cs: SmallVec<[TVar; 4]> = SmallVec::new();
-    u.each(&mut |t| cells_of(t, true, &mut cs));
-    if let Use::Routed(_, of) = u {
-        of.cells(&mut cs);
-    }
-    cs.iter()
-        .filter(|c| !c.is_bound() && !c.level().is_generic())
-        .map(|c| c.level().depth())
-        .max()
-        .unwrap_or(0)
-}
-
-/// The open cells produced by a use's output positions.
-fn produced_outs(u: &Use) -> SmallVec<[TVar; 4]> {
-    let mut outs = SmallVec::new();
-    match u {
-        Use::Field { out, .. }
-        | Use::Index { out, .. }
-        | Use::Element { out }
-        | Use::With { out, .. } => {
-            cells_of(out, false, &mut outs);
-        }
-        Use::Call { out, throws, .. } | Use::Method { out, throws, .. } => {
-            cells_of(out, false, &mut outs);
-            cells_of(throws, false, &mut outs);
-        }
-        Use::Routed(_, of) => of.cells(&mut outs),
-        Use::Write { .. } | Use::Select(_) => (),
-    }
-    outs.retain(|v: &mut TVar| !v.is_bound());
-    outs
 }
 
 fn singleton(v: &TVar) -> bool {
@@ -2217,26 +2145,8 @@ impl Solving {
         }
     }
 
-    fn record_deep_use(&mut self, v: &TVar, depth: u32) {
-        if depth == 0 {
-            return;
-        }
-        let idx = (depth - 1) as usize;
-        if self.with_uses.len() <= idx {
-            self.with_uses.resize_with(idx + 1, Vec::new);
-        }
-        let bucket = &mut self.with_uses[idx];
-        if bucket.last().is_none_or(|last| !last.same_cell(v)) {
-            bucket.push(v.clone());
-        }
-    }
-
     /// Make the write `k` into the cell of `v`, or keep it ([`Keeps`]).
     fn write(&mut self, v: &TVar, k: Kept) -> WriteOutcome {
-        let deep_use = match &k {
-            Kept::Use(u, _, _) => use_max_depth(u),
-            _ => 0,
-        };
         enum Step {
             Kept(Kept),
             Skipped,
@@ -2268,7 +2178,6 @@ impl Solving {
             }
             Step::Skipped => WriteOutcome::Skipped,
             Step::Applied(added) => {
-                self.record_deep_use(v, deep_use);
                 if let Some(what) = added {
                     self.note(v, what)
                 }
@@ -2291,7 +2200,6 @@ impl Solving {
             held,
             cells,
             made_at,
-            with_uses,
             called,
             has_type_directed,
             places: _,
@@ -2299,19 +2207,9 @@ impl Solving {
             singles,
             selects,
             select_undo: _,
-            late_selects,
-            shallow_to_deep,
-            shallow_to_deep_edges: _,
-            shallow_to_deeped: _,
             fixing_min: _,
             closing: _,
             closing_touched: _,
-            shallow_flow,
-            shallow_flow_edges: _,
-            shallow_flowed: _,
-            pending_replay,
-            draining_replay: _,
-            no_replay: _,
             strips,
             copied_parts: _,
             resolving: _,
@@ -2363,34 +2261,9 @@ impl Solving {
         self.held.extend(held);
         self.cells.extend(cells);
         self.made_at.extend(made_at);
-        if self.with_uses.len() < with_uses.len() {
-            self.with_uses.resize_with(with_uses.len(), Vec::new);
-        }
-        for (dst, src) in self.with_uses.iter_mut().zip(with_uses) {
-            dst.extend(src);
-        }
         self.called.extend(called);
         self.has_type_directed |= has_type_directed;
         self.singles.extend(singles);
-        self.late_selects.extend(late_selects.into_iter().map(|id| select_base + id));
-        for (k, (from, vs)) in shallow_to_deep {
-            let e =
-                self.shallow_to_deep.entry(k).or_insert_with(|| (from, SmallVec::new()));
-            for v in vs {
-                if self.shallow_to_deep_edges.insert((k, v.cell_addr())) {
-                    e.1.push(v);
-                }
-            }
-        }
-        for (k, vs) in shallow_flow {
-            let e = self.shallow_flow.entry(k).or_default();
-            for v in vs {
-                if self.shallow_flow_edges.insert((k, v.cell_addr())) {
-                    e.push(v);
-                }
-            }
-        }
-        self.pending_replay.extend(pending_replay);
         self.strips.extend(strips);
         self.twins.extend(twins);
         self.judged.extend(judged);
@@ -2420,16 +2293,10 @@ impl Solving {
     fn trying(&mut self, keep: bool, f: impl FnOnce(&mut Self) -> Result<()>) -> bool {
         let (mark, held) = (self.added.len(), self.held.len());
         let (unfolded, twinned) = (self.unfolded.len(), self.twinned.len());
-        let shallow_to_deeped = self.shallow_to_deeped.len();
-        let shallow_flowed = self.shallow_flowed.len();
-        let pending_replay = self.pending_replay.len();
         let kept = self.kept.len();
         let (cells_mark, made_at_mark) = (self.cells.len(), self.made_at.len());
-        let with_uses_marks: SmallVec<[usize; 4]> =
-            self.with_uses.iter().map(Vec::len).collect();
         let (called_mark, singles_mark) = (self.called.len(), self.singles.len());
-        let (selects_mark, late_selects_mark) =
-            (self.selects.len(), self.late_selects.len());
+        let selects_mark = self.selects.len();
         let select_undo_mark = self.select_undo.len();
         let (compared_mark, compared_kinds_mark) =
             (self.compared.len(), self.compared_kinds.len());
@@ -2442,19 +2309,13 @@ impl Solving {
         self.attempts -= 1;
         if !(fits && keep) {
             self.kept.truncate(kept);
-            self.pending_replay.truncate(pending_replay);
             self.held.truncate(held);
             self.unfolded.truncate(unfolded);
             self.cells.truncate(cells_mark);
             self.made_at.truncate(made_at_mark);
-            self.with_uses.truncate(with_uses_marks.len());
-            for (bucket, len) in self.with_uses.iter_mut().zip(with_uses_marks) {
-                bucket.truncate(len);
-            }
             self.called.truncate(called_mark);
             self.singles.truncate(singles_mark);
             self.selects.truncate(selects_mark);
-            self.late_selects.truncate(late_selects_mark);
             let undone: SmallVec<[select::SelectUndo; 4]> =
                 self.select_undo.drain(select_undo_mark..).rev().collect();
             for u in undone {
@@ -2469,25 +2330,6 @@ impl Solving {
             self.has_type_directed = has_type_directed;
             for key in self.twinned.drain(twinned..) {
                 self.twins.remove(&key);
-            }
-            for (addr, to_addr) in self.shallow_to_deeped.drain(shallow_to_deeped..).rev()
-            {
-                self.shallow_to_deep_edges.remove(&(addr, to_addr));
-                if let Some((_, vs)) = self.shallow_to_deep.get_mut(&addr) {
-                    vs.pop();
-                    if vs.is_empty() {
-                        self.shallow_to_deep.remove(&addr);
-                    }
-                }
-            }
-            for (addr, to_addr) in self.shallow_flowed.drain(shallow_flowed..).rev() {
-                self.shallow_flow_edges.remove(&(addr, to_addr));
-                if let Some(vs) = self.shallow_flow.get_mut(&addr) {
-                    vs.pop();
-                    if vs.is_empty() {
-                        self.shallow_flow.remove(&addr);
-                    }
-                }
             }
             for (v, what) in self.added.drain(mark..).rev() {
                 v.with_cell(|cell| {
@@ -2515,8 +2357,6 @@ impl Solving {
         if self.attempts == 0 {
             self.added.clear();
             self.twinned.clear();
-            self.shallow_to_deeped.clear();
-            self.shallow_flowed.clear();
             self.select_undo.clear();
         }
         fits
@@ -2528,113 +2368,10 @@ impl Solving {
         }
     }
 
-    /// Record that a value may reach the cell `to` from the cell `from`.
-    fn record_shallow_to_deep(&mut self, from: &TVar, to: &TVar) {
-        if to.same_cell(from) || to.is_bound() || from.is_bound() {
-            return;
-        }
-        let tl = to.level();
-        if !tl.is_generic() && tl.depth() > from.level().depth() {
-            let from_addr = from.cell_addr();
-            let to_addr = to.cell_addr();
-            if self.shallow_to_deep_edges.insert((from_addr, to_addr)) {
-                self.shallow_to_deep
-                    .entry(from_addr)
-                    .or_insert_with(|| (from.clone(), SmallVec::new()))
-                    .1
-                    .push(to.clone());
-                if self.attempts > 0 {
-                    self.shallow_to_deeped.push((from_addr, to_addr));
-                }
-            }
-        }
-    }
-
-    /// Record a cross-depth subtyping edge `from <= to` where `to` is deeper
-    /// than `from`.
-    fn record_shallow_flow(&mut self, from: &TVar, to: &TVar) {
-        self.record_shallow_to_deep(from, to);
-        if to.same_cell(from) || to.is_bound() || from.is_bound() {
-            return;
-        }
-        let tl = to.level();
-        if !tl.is_generic() && tl.depth() > from.level().depth() {
-            let from_addr = from.cell_addr();
-            let to_addr = to.cell_addr();
-            if self.shallow_flow_edges.insert((from_addr, to_addr)) {
-                self.shallow_flow.entry(from_addr).or_default().push(to.clone());
-                if self.attempts > 0 {
-                    self.shallow_flowed.push((from_addr, to_addr));
-                }
-            }
-        }
-    }
-
-    fn has_shallow_flow(&self, from: &TVar, to: &TVar) -> bool {
-        self.shallow_flow
-            .get(&from.cell_addr())
-            .is_some_and(|vs| vs.iter().any(|w| w.same_cell(to)))
-    }
-
-    /// Forward future arrivals on an un-copied open cell `from` into copy `to`
-    /// at level `at`, and schedule already-arrived values on `from` for replay.
-    fn wire_outer_flow(&mut self, from: &TVar, to: &TVar, at: Level) {
-        if !from.is_open() || quantified(from) || from.level().is_generic() {
-            return;
-        }
-        if at.depth() <= from.level().depth() {
-            let has = from
-                .cell_upper()
-                .iter()
-                .any(|b| matches!(&shallow(b), Type::TVar(t) if t.same_cell(to)));
-            if !has {
-                self.write(from, Kept::Upper(Type::TVar(to.clone())));
-            }
-        } else {
-            self.record_shallow_flow(from, to);
-        }
-        if !flowing(from, &mut SmallVec::new()).is_empty() {
-            self.pending_replay.push((Type::TVar(from.clone()), to.clone()));
-        }
-    }
-
-    fn drain_outer_replay(&mut self, env: &Env) -> Result<()> {
-        if self.draining_replay || self.attempts > 0 || self.pending_replay.is_empty() {
-            return Ok(());
-        }
-        self.draining_replay = true;
-        let res = (|| -> Result<()> {
-            while !self.pending_replay.is_empty() {
-                let pairs = std::mem::take(&mut self.pending_replay);
-                for (from, to) in pairs {
-                    if to.is_bound() || quantified(&to) || to.level().is_generic() {
-                        continue;
-                    }
-                    let s = shallow(&from);
-                    match open(&s) {
-                        Some(v) => {
-                            for l in flowing(v, &mut SmallVec::new()) {
-                                self.relate(env, &l, &Type::TVar(to.clone()))?;
-                            }
-                        }
-                        None if !matches!(s, Type::Bottom) => {
-                            self.relate(env, &s, &Type::TVar(to))?;
-                        }
-                        None => (),
-                    }
-                }
-            }
-            Ok(())
-        })();
-        self.draining_replay = false;
-        res
-    }
-
     fn sent(&mut self, to: &TVar, from: &TVar) {
         if to.same_cell(from) || to.is_bound() {
             return;
         }
-        self.record_shallow_to_deep(from, to);
         let from_addr = from.cell_addr();
         if !known(to, |k| k.has_from(from_addr)) {
             self.write(to, Kept::From(from.clone()));
