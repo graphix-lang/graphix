@@ -533,23 +533,8 @@ async fn dropped_distinct_block_inputs_sweep_block_names_and_abstract_reps() -> 
     Ok(())
 }
 
-// Reading or expanding an error chain whose payload's chain-ness depends on an
-// instance's instantiation is refused inside its definition.
-run!(
-    chain_error_over_union_with_declared_var_refused,
-    r#"{
-        let f = |x: ['a, ErrChain<`Foo>]| -> ['a, ErrChain<`Foo>, null] {
-            let r: ['a, ErrChain<`Foo>, null] = null;
-            catch(e) r <- e ~ e.0.error;
-            error(x)?;
-            r
-        };
-        f(`Foo)
-    }"#,
-    refused("the error of a chain raised over 'a is not known here");
-    FuseExpect::None
-);
-
+// Raising an opaque type variable or structural lookalike wraps it into a
+// new ErrChain without flattening; visibly typed ErrChain<'e> extends.
 run!(
     chain_error_over_union_with_concrete_non_chain_accepted,
     r#"{
@@ -566,146 +551,24 @@ run!(
 );
 
 run!(
-    chain_error_over_union_with_bounded_var_and_chain_refused,
-    r#"{
-        let f = 'b: Number |x: ['b, ErrChain<`Foo>]| -> ['b, ErrChain<`Foo>, null] {
-            let r: ['b, ErrChain<`Foo>, null] = null;
-            catch(e) r <- e ~ e.0.error;
-            error(x)?;
-            r
-        };
-        f(1)
-    }"#,
-    refused("the error of a chain raised over 'b is not known here");
-    FuseExpect::None
-);
-
-run!(
-    chain_struct_raised_through_generic_helper_refused,
+    chain_struct_raised_through_generic_helper_wraps,
     r#"{
         let must = |r: Result<i64, 'e>| -> i64 r?;
-        let relay = |x: {cause: 'c, error: 'a, ori: 'o, pos: 'p}| -> ['a, {cause: 'c, error: 'a, ori: 'o, pos: 'p}, null] {
-            let r: ['a, {cause: 'c, error: 'a, ori: 'o, pos: 'p}, null] = null;
-            catch(e) r <- e ~ e.0.error;
+        let relay = |x: {cause: 'c, error: 'a, ori: 'o, pos: 'p}| -> ['c, null] {
+            let r: ['c, null] = never();
+            catch(e) r <- e ~ e.0.error.cause;
             must(error(x));
             r
         };
         relay({cause: 5, error: "e", ori: true, pos: null})
     }"#,
-    refused("whether this raises an error chain is not known here");
-    FuseExpect::None
-);
-
-run!(
-    chain_error_read_via_select_refused,
-    r#"{
-        let f = |x: 'a| -> ['a, null] {
-            let r: ['a, null] = null;
-            catch(e) r <- select e.0 { s => s.error };
-            error(x)?;
-            r
-        };
-        f(1)
-    }"#,
-    refused("the error of a chain raised over 'a is not known here");
-    FuseExpect::None
-);
-
-run!(
-    chain_error_read_via_nested_select_refused,
-    r#"{
-        let f = |x: 'a| -> ['a, null] {
-            let r: ['a, null] = null;
-            catch(e) r <- select (e.0, 1) { ({ error, .. }, _) => error };
-            error(x)?;
-            r
-        };
-        f(1)
-    }"#,
-    refused("the error of a chain raised over 'a is not known here");
-    FuseExpect::None
-);
-
-run!(
-    chain_error_read_via_type_test_inner_pattern_refused,
-    r#"{
-        let f = |x: 'a| -> ['a, null] {
-            let r: ['a, null] = null;
-            catch(e) r <- select (e.0, 1) { (Any, i64) as ({ error, .. }, _) => error, _ => null };
-            error(x)?;
-            r
-        };
-        f(1)
-    }"#,
-    refused("the error of a chain raised over 'a is not known here");
-    FuseExpect::None
-);
-
-run!(
-    chain_error_read_via_type_test_error_chain_refused,
-    r#"{
-        let f = |x: 'a| -> [i64, null] {
-            let r: [i64, null] = null;
-            catch(e) r <- select e { Error<ErrChain<`Foo>> as _ => 1, _ => 2 };
-            error(x)?;
-            r
-        };
-        f(1)
-    }"#,
-    refused("the error of a chain raised over 'a is not known here");
-    FuseExpect::None
-);
-
-run!(
-    chain_error_read_via_abstract_wrapper_pattern_refused,
-    r#"{
-        type Wrap<'t> = Abstract<'t>;
-        let f = |x: 'a| -> ['a, null] {
-            let r: ['a, null] = null;
-            catch(e) r <- select Wrap(e.0) { Wrap({ error, .. }) => error };
-            error(x)?;
-            r
-        };
-        f(1)
-    }"#,
-    refused("the error of a chain raised over 'a is not known here");
-    FuseExpect::None
-);
-
-run!(
-    chain_widening_to_non_flattening_union_refused,
-    r#"{
-        let f = |x: 'a| -> [Error<ErrChain<['a, `Bar]>>, null] {
-            let r: [Error<ErrChain<['a, `Bar]>>, null] = null;
-            catch(e) r <- e;
-            error(x)?;
-            r
-        };
-        f(1)
-    }"#,
-    refused("the error of a chain raised over 'a is not known here");
-    FuseExpect::None
-);
-
-run!(
-    chain_struct_with_variable_error_refused,
-    r#"{
-        let f = |x: {cause: null, error: 'a, ori: Ori, pos: Pos}| -> ['a, {cause: null, error: 'a, ori: Ori, pos: Pos}, null] {
-            let r: ['a, {cause: null, error: 'a, ori: Ori, pos: Pos}, null] = null;
-            catch(e) r <- e ~ e.0.error;
-            error(x)?;
-            r
-        };
-        1
-    }"#,
-    refused("whether this raises an error chain is not known here");
-    FuseExpect::None
+    is(Value::I64(5))
 );
 
 run!(
     generic_reraise_select_reads_first_error,
     r#"{
-        let must = |r: Result<i64, 'e>| -> i64 r?;
+        let must = |r: Result<i64, ErrChain<'e>>| -> i64 r?;
         let inner = |x: i64| -> i64 select x { 0 => error(`Zero)?, x => x };
         let relay = |x: i64| -> [i64, Error<ErrChain<`Zero>>] {
             let r: [i64, Error<ErrChain<`Zero>>] = never();
@@ -1791,7 +1654,7 @@ run!(
 );
 
 run!(
-    bounds_may_be_chain_detects_narrowed_chain_subtype_refused,
+    fake_chain_struct_under_tvar_wraps_instead_of_flattening,
     r#"{
         type FakeChain = { cause: null, error: string, ori: Ori, pos: Pos };
         let f = 'a: FakeChain |x: 'a| {
@@ -1807,10 +1670,10 @@ run!(
             pos: { line: i32:1, column: i32:1 }
         };
         let got: FakeChain = f(fc);
-        (got, got.error)
+        got.error
     }"#,
-    refused("the error of a chain raised over 'a is not known here");
-    FuseExpect::None
+    prints(r#""NOT_A_STRUCT""#);
+    FuseExpect::Jit
 );
 
 run!(

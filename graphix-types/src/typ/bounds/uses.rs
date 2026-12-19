@@ -1,16 +1,14 @@
 use super::{
-    Arg, CallRole, Chained, Kept, Made, Polarity, Solving, TypeSeen, Use, WriteOutcome,
-    deep, flowing, generalize::takes_nothing, is_predicate, known, open, open_cells,
-    placed, quantified, relate::stands_for, rep, shallow, union_of, use_outs, uses,
+    Arg, CallRole, Kept, Polarity, Solving, TypeSeen, Use, WriteOutcome, deep, flowing,
+    generalize::takes_nothing, is_predicate, known, open, open_cells, quantified, rep,
+    shallow, union_of, use_outs, uses,
 };
 use crate::{
     Gc, GcSlice,
     env::Env,
-    expr::WrittenAt,
     stack::ensure_sufficient,
     typ::{
-        Bound, FnArgKind, FnArgType, FnType, Mutability, PrintFlag, TVar, Type, TypeRef,
-        node_addr,
+        FnArgKind, FnArgType, FnType, Mutability, PrintFlag, TVar, Type, node_addr,
         setops::strictly_identical,
         tvar::{AtLevel, Level, ShortName},
     },
@@ -22,7 +20,11 @@ use compact_str::{CompactString, format_compact};
 use netidx_value::Typ;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
-use std::ops::ControlFlow;
+use std::{
+    ops::ControlFlow,
+    sync::atomic::{AtomicBool, Ordering},
+};
+use triomphe::Arc;
 
 /// The shape of a strip's operand `t` where it is an open cell whose
 /// lower bounds decide it: their union, if a strip can take it apart.
@@ -46,8 +48,13 @@ pub fn strips_nothing(op: char, t: &Type) -> anyhow::Error {
 /// What `?` and `$` leave of the decided type `t`: `t` less its errors,
 /// or, where it holds none, less null, and one of the two it must hold.
 /// With it, the payloads of the errors taken off, which a `?` raises
-/// (`raises`) and so must know.
-pub fn strip(env: &Env, t: &Type, raises: bool) -> Result<(Type, SmallVec<[Type; 2]>)> {
+/// (`raises`) and so must know, and whether a `?` extends a visibly typed
+/// `ErrChain` rather than wrapping a new one.
+pub fn strip(
+    env: &Env,
+    t: &Type,
+    raises: bool,
+) -> Result<(Type, SmallVec<[Type; 2]>, bool)> {
     strip_inner(env, t, raises, raises)
 }
 
@@ -62,7 +69,7 @@ fn strip_inner(
     t: &Type,
     raises: bool,
     check_open: bool,
-) -> Result<(Type, SmallVec<[Type; 2]>)> {
+) -> Result<(Type, SmallVec<[Type; 2]>, bool)> {
     let mut members: SmallVec<[Type; 4]> = SmallVec::new();
     members_of(env, t, &mut members)?;
     if raises && members.iter().any(|m| matches!(m, Type::Any)) {
@@ -89,28 +96,18 @@ fn strip_inner(
         let raised = (ArcStr::from("NullError"), GcSlice::from_iter([text]));
         payloads.push(Type::Variant(raised.0, raised.1, Default::default()))
     }
-    // a raise extends a chain rather than nesting it: an error that is a
-    // chain already is raised as what the chain is over
-
+    // a raise extends a chain only when the stripped error payload is visibly
+    // typed as core's `ErrChain`
+    let mut extends = false;
     if raises && !payloads.is_empty() {
         let combined = deep(&union_of(payloads.iter().cloned()));
-        match chain_status(env, &combined)? {
-            ChainStatus::AmbiguousStruct => return Err(chain_struct_ambiguous()),
-            ChainStatus::Always => {
-                let error = combined.chain_error_type(env)?.unwrap_or(combined);
-                payloads.clear();
-                payloads.push(error);
-            }
-            ChainStatus::Undecided | ChainStatus::AmbiguousVar(_) => {
-                if let Some(error) = combined.chain_error_type(env)? {
-                    payloads.clear();
-                    payloads.push(error);
-                }
-            }
-            ChainStatus::NeverConcrete | ChainStatus::NeverVar(_) => (),
+        if let Some(error) = combined.chain_error_type(env)? {
+            payloads.clear();
+            payloads.push(error);
+            extends = true;
         }
     }
-    Ok((left, payloads))
+    Ok((left, payloads, extends))
 }
 
 /// `?` raises the errors its operand's decided members hold, and the handler
@@ -193,26 +190,6 @@ pub(super) fn members_of(
     go(env, t, out, &mut seen)
 }
 
-/// Whether a member of the union `u` is a variable nothing decided: a
-/// value of any type asked to be of `u` would have decided it, so `u`
-/// asks nothing that a use as another type contradicts.
-pub(super) fn undecided_member(env: &Env, u: &Type) -> Result<bool> {
-    let undecided =
-        |t: &Type| matches!(t, Type::TVar(_)) && matches!(shallow(t), Type::Bottom);
-    Ok(match u {
-        Type::Set(ms) => ms.iter().any(undecided),
-        Type::Ref(r) if r.params.iter().any(undecided) => {
-            let params = r.params.iter().map(|p| match undecided(p) {
-                true => Type::Any,
-                false => p.clone(),
-            });
-            let any = Type::Ref(Gc::new(r.with_params(GcSlice::from_iter(params))));
-            matches!(stands_for(env, &any)?, Type::Any)
-        }
-        _ => false,
-    })
-}
-
 /// Whether `?` (`raises`) or `$` (`!raises`) can tell here what it takes
 /// off `t`: `t` holds an error, which is what goes (with no open member
 /// that could still hold an error when raising), or nothing in it is
@@ -245,18 +222,6 @@ pub fn strippable(env: &Env, t: &Type, raises: bool) -> Result<bool> {
         }
         _ => false,
     };
-    if ready && raises && holds_errors(&members) {
-        let payloads = collect_error_payloads(&members);
-        if !payloads.is_empty() {
-            let combined = deep(&union_of(payloads.iter().cloned()));
-            if (payloads.len() > 1 || matches!(&combined, Type::Set(_)))
-                && matches!(chain_status(env, &combined)?, ChainStatus::Undecided)
-                && !open_cells(&combined).iter().any(quantified)
-            {
-                return Ok(false);
-            }
-        }
-    }
     Ok(ready)
 }
 
@@ -322,284 +287,6 @@ pub fn raised_payload(env: &Env, handler: &Type) -> Option<Type> {
         }
         _ => None,
     })
-}
-
-/// Whether every ground instantiation of a type is an error chain, none
-/// is, or an open cell / declared variable / chain-shaped struct leaves
-/// it to an instance to decide.
-pub(super) enum ChainStatus {
-    Always,
-    NeverConcrete,
-    NeverVar(TVar),
-    Undecided,
-    AmbiguousVar(TVar),
-    AmbiguousStruct,
-}
-
-pub(super) fn chain_var_ambiguous(v: &TVar) -> anyhow::Error {
-    let name = v.declared_name().unwrap_or_else(|| v.name.clone());
-    let name = ShortName(&name);
-    anyhow!(
-        "the error of a chain raised over '{name} is not known here: where \
-         a call makes '{name} a chain, the raise extends that chain and its \
-         error is the chain's own; give '{name} a bound no chain meets, or \
-         a type"
-    )
-}
-
-pub(super) fn chain_struct_ambiguous() -> anyhow::Error {
-    anyhow!(
-        "whether this raises an error chain is not known here: a struct of a \
-         chain's fields whose cause, ori or pos is a variable is a chain at some \
-         calls and not at others; give those fields types"
-    )
-}
-
-fn is_chain_field_names(fields: &[(ArcStr, Type, WrittenAt)]) -> bool {
-    const NAMES: [&str; 4] = ["cause", "error", "ori", "pos"];
-    fields.len() == NAMES.len()
-        && fields.iter().zip(NAMES).all(|((n, _, _), m)| n.as_str() == m)
-}
-
-/// Classify whether `payload` is definitely a chain, definitely not a
-/// chain, waiting on an open cell, or left ambiguous by a declared
-/// variable or chain-shaped struct over variables.
-pub(super) fn chain_status(env: &Env, payload: &Type) -> Result<ChainStatus> {
-    fn go(env: &Env, t: &Type, seen: &mut TypeSeen) -> Result<ChainStatus> {
-        ensure_sufficient(|| {
-            let t = shallow(t);
-            match &t {
-                Type::TVar(v) => {
-                    if !may_be_chain(env, v)? {
-                        Ok(ChainStatus::NeverVar(v.clone()))
-                    } else if v.is_rigid() {
-                        Ok(ChainStatus::AmbiguousVar(v.clone()))
-                    } else {
-                        Ok(ChainStatus::Undecided)
-                    }
-                }
-                Type::Ref(tr) => match tr.resolve_peek(env) {
-                    Some(r) if env.is_core_errchain(&r) => match &tr.params[..] {
-                        [inner] => match go(env, inner, seen)? {
-                            ChainStatus::Always
-                            | ChainStatus::NeverConcrete
-                            | ChainStatus::NeverVar(_) => Ok(ChainStatus::Always),
-                            other => Ok(other),
-                        },
-                        _ => Ok(ChainStatus::NeverConcrete),
-                    },
-                    _ => {
-                        if !seen.insert(t.clone()) {
-                            return Ok(ChainStatus::NeverConcrete);
-                        }
-                        match t.lookup_ref_by(env, false, TypeRef::resolve_peek)? {
-                            Some(body) => go(env, &body, seen),
-                            None => Ok(ChainStatus::NeverConcrete),
-                        }
-                    }
-                },
-                Type::App(c, x) => match Type::app_filled(c, x) {
-                    Some(filled) => go(env, &filled, seen),
-                    None => Ok(ChainStatus::NeverConcrete),
-                },
-                Type::Struct(fields) if is_chain_field_names(fields) => {
-                    if !Type::err_chain(Type::Any).could_match(env, &t)? {
-                        return Ok(ChainStatus::NeverConcrete);
-                    }
-                    let (cause, error, ori, pos) =
-                        (&fields[0].1, &fields[1].1, &fields[2].1, &fields[3].1);
-                    if cause.has_free() || ori.has_free() || pos.has_free() {
-                        return Ok(ChainStatus::Undecided);
-                    }
-                    match go(env, error, seen)? {
-                        ChainStatus::Undecided => return Ok(ChainStatus::Undecided),
-                        ChainStatus::AmbiguousVar(_) | ChainStatus::AmbiguousStruct => {
-                            return Ok(ChainStatus::AmbiguousStruct);
-                        }
-                        ChainStatus::Always
-                        | ChainStatus::NeverConcrete
-                        | ChainStatus::NeverVar(_) => (),
-                    }
-                    if Type::err_chain(error.clone()).decided_holds(env, &t)? {
-                        Ok(ChainStatus::Always)
-                    } else if cause.has_unbound()
-                        || ori.has_unbound()
-                        || pos.has_unbound()
-                    {
-                        Ok(ChainStatus::AmbiguousStruct)
-                    } else {
-                        Ok(ChainStatus::NeverConcrete)
-                    }
-                }
-                Type::Set(ms) => {
-                    let mut any_non_bottom = false;
-                    let mut any_concrete_never = false;
-                    let mut any_always = false;
-                    let mut any_undecided = false;
-                    let mut ambig_var: Option<TVar> = None;
-                    let mut any_ambig_struct = false;
-                    let mut never_vars: SmallVec<[TVar; 2]> = SmallVec::new();
-                    for m in ms.iter() {
-                        let m = shallow(m);
-                        if matches!(m, Type::Bottom) {
-                            continue;
-                        }
-                        any_non_bottom = true;
-                        match go(env, &m, seen)? {
-                            ChainStatus::Always => any_always = true,
-                            ChainStatus::NeverConcrete => any_concrete_never = true,
-                            ChainStatus::NeverVar(v) => never_vars.push(v),
-                            ChainStatus::Undecided => any_undecided = true,
-                            ChainStatus::AmbiguousVar(v) => {
-                                ambig_var.get_or_insert(v);
-                            }
-                            ChainStatus::AmbiguousStruct => any_ambig_struct = true,
-                        }
-                    }
-                    if !any_non_bottom || any_concrete_never {
-                        Ok(ChainStatus::NeverConcrete)
-                    } else if any_undecided {
-                        Ok(ChainStatus::Undecided)
-                    } else if let Some(v) = ambig_var {
-                        Ok(ChainStatus::AmbiguousVar(v))
-                    } else if any_ambig_struct {
-                        Ok(ChainStatus::AmbiguousStruct)
-                    } else if !never_vars.is_empty() {
-                        if any_always {
-                            if never_vars.iter().any(|v| !v.is_rigid()) {
-                                Ok(ChainStatus::Undecided)
-                            } else {
-                                Ok(ChainStatus::AmbiguousVar(never_vars[0].clone()))
-                            }
-                        } else {
-                            Ok(ChainStatus::NeverVar(never_vars[0].clone()))
-                        }
-                    } else {
-                        Ok(ChainStatus::Always)
-                    }
-                }
-                _ => Ok(ChainStatus::NeverConcrete),
-            }
-        })
-    }
-    let mut seen = TypeSeen::new();
-    go(env, payload, &mut seen)
-}
-
-/// The open cells whose resolution decides [`chain_status`] for `payload`.
-fn chain_undecided_cells(
-    env: &Env,
-    payload: &Type,
-    seen: &mut TypeSeen,
-    out: &mut SmallVec<[TVar; 4]>,
-) {
-    let push = |v: &TVar, out: &mut SmallVec<[TVar; 4]>| {
-        if !v.is_bound() && !v.is_rigid() && !out.iter().any(|u| u.same_cell(v)) {
-            out.push(v.clone())
-        }
-    };
-    ensure_sufficient(|| {
-        let t = shallow(payload);
-        match &t {
-            Type::TVar(v) => push(v, out),
-            Type::Ref(tr) => match tr.resolve_peek(env) {
-                Some(r) if env.is_core_errchain(&r) => {
-                    if let [inner] = &tr.params[..] {
-                        chain_undecided_cells(env, inner, seen, out)
-                    }
-                }
-                _ => {
-                    if seen.insert(t.clone())
-                        && let Ok(Some(body)) =
-                            t.lookup_ref_by(env, false, TypeRef::resolve_peek)
-                    {
-                        chain_undecided_cells(env, &body, seen, out)
-                    }
-                }
-            },
-            Type::App(c, x) => {
-                if let Some(filled) = Type::app_filled(c, x) {
-                    chain_undecided_cells(env, &filled, seen, out)
-                }
-            }
-            Type::Struct(fields) if is_chain_field_names(fields) => {
-                if Type::err_chain(Type::Any).could_match(env, &t).unwrap_or(false) {
-                    for f in [&fields[0].1, &fields[2].1, &fields[3].1] {
-                        for v in open_cells(f) {
-                            push(&v, out)
-                        }
-                    }
-                    chain_undecided_cells(env, &fields[1].1, seen, out)
-                }
-            }
-            Type::Set(ms) => {
-                for m in ms.iter() {
-                    if !matches!(&shallow(m), Type::Bottom) {
-                        chain_undecided_cells(env, m, seen, out)
-                    }
-                }
-            }
-            _ => (),
-        }
-    })
-}
-
-/// The open cells of every `ErrChain` payload reached inside `t`.
-pub(super) fn chain_wait_cells(
-    env: &Env,
-    t: &Type,
-    seen: &mut TypeSeen,
-    out: &mut SmallVec<[TVar; 4]>,
-) {
-    ensure_sufficient(|| {
-        let t = shallow(t);
-        if let Some(p) = chain_payload(env, &t) {
-            let mut inner_seen = TypeSeen::new();
-            chain_undecided_cells(env, &p, &mut inner_seen, out);
-            return;
-        }
-        match &t {
-            Type::Ref(_) => {
-                if seen.insert(t.clone())
-                    && let Ok(Some(body)) =
-                        t.lookup_ref_by(env, false, TypeRef::resolve_peek)
-                {
-                    chain_wait_cells(env, &body, seen, out)
-                }
-            }
-            Type::Fn(_) | Type::TVar(_) => (),
-            other => {
-                let _ = other.try_for_each_child::<()>(&mut |c| {
-                    chain_wait_cells(env, c, seen, out);
-                    ControlFlow::Continue(())
-                });
-            }
-        }
-    })
-}
-
-/// What a chain over `payload` holds as its error: the payload's own
-/// error where it is a chain, which a raise extends, else the payload.
-pub(super) fn chain_error(env: &Env, payload: Type) -> Result<Type> {
-    Ok(payload.chain_error_type(env)?.unwrap_or(payload))
-}
-
-/// Whether the variable `v` may stand for a chain: each of its bounds
-/// admits one.
-fn may_be_chain(env: &Env, v: &TVar) -> Result<bool> {
-    let any_chain = Type::err_chain(Type::Any);
-    for c in v.cell_above().iter() {
-        if matches!(c, Type::Bound(Bound::Function)) {
-            return Ok(false);
-        }
-        if matches!(c, Type::Bound(_)) || c.is_trait_ref(env) {
-            continue;
-        }
-        if !any_chain.could_match(env, c)? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 enum CtorCollapse {
@@ -756,41 +443,23 @@ fn same_use(a: &Use, b: &Use) -> bool {
 }
 
 impl Solving {
-    /// The read `u` of the error the chain `chain` over `payload` holds. A
-    /// payload that is a chain is extended by the raise, so the read waits
-    /// until the payload is decided; a declared variable or chain-shaped
-    /// struct that may be a chain leaves it unknown in its definition.
-    fn chain_read(
-        &mut self,
-        env: &Env,
-        u: &Use,
-        chain: &Type,
-        payload: &Type,
-    ) -> Result<bool> {
-        match chain_status(env, payload)? {
-            ChainStatus::AmbiguousVar(v) => Err(chain_var_ambiguous(&v)),
-            ChainStatus::AmbiguousStruct => Err(chain_struct_ambiguous()),
-            ChainStatus::Undecided => {
-                let made = self.site();
-                self.push_chain(Chained::Read(u.clone(), chain.clone()), made);
-                Ok(true)
-            }
-            ChainStatus::Always
-            | ChainStatus::NeverConcrete
-            | ChainStatus::NeverVar(_) => self.apply(env, u, &chain.lookup_ref(env)?),
-        }
-    }
-
     /// Hold a `?` or `$` whose operand is not decided yet: `out` takes
-    /// what it leaves of the operand once that is, and `raised` the
-    /// payloads of the errors a `?` takes off.
-    pub fn hold_strip(&mut self, operand: Type, out: Type, raised: Option<Type>) {
+    /// what it leaves of the operand once that is, `raised` the payloads of
+    /// the errors a `?` takes off, and `extends` records whether a `?`
+    /// flattened a visibly typed `ErrChain`.
+    pub fn hold_strip(
+        &mut self,
+        operand: Type,
+        out: Type,
+        raised: Option<Type>,
+        extends: Option<Arc<AtomicBool>>,
+    ) {
         self.track_open_non_generic(&operand);
         self.track_open_non_generic(&out);
         if let Some(r) = &raised {
             self.track_open_non_generic(r);
         }
-        self.strips.push((operand, out, raised, self.site()))
+        self.strips.push((operand, out, raised, extends, self.site()))
     }
 
     /// What a `?` or `$` leaves of the decided operand `shape` goes to
@@ -804,9 +473,13 @@ impl Solving {
         shape: &Type,
         out: &Type,
         raised: &Option<Type>,
+        extends: &Option<Arc<AtomicBool>>,
         min: u32,
     ) -> Result<()> {
-        let (left, payloads) = strip(env, shape, raised.is_some())?;
+        let (left, payloads, ext) = strip(env, shape, raised.is_some())?;
+        if let Some(slot) = extends {
+            slot.store(ext, Ordering::Relaxed);
+        }
         self.constrain(env, &left, out)?;
         for to in raised.iter() {
             payloads.iter().try_for_each(|p| self.constrain(env, p, to))?
@@ -1023,31 +696,6 @@ impl Solving {
                 }
                 WriteOutcome::Kept | WriteOutcome::Skipped => (),
             }
-            // where nothing has flowed in, a shape demanded of the cell
-            // serves, since nothing wider can
-            match outcome {
-                WriteOutcome::Applied => {
-                    for b in v.cell_above() {
-                        if open(&shallow(&b)).is_none() {
-                            self.demanded(env, &v, &b)?
-                        }
-                    }
-                }
-                WriteOutcome::Kept if !met => {
-                    for b in v.cell_above() {
-                        if open(&shallow(&b)).is_none() {
-                            let b = match shallow(&b) {
-                                r @ Type::Ref(_) if !r.is_trait_ref(env) => {
-                                    r.lookup_ref(env)?
-                                }
-                                b => b,
-                            };
-                            self.demanded_one(env, &v, None, &u, &site, &b)?;
-                        }
-                    }
-                }
-                WriteOutcome::Kept | WriteOutcome::Skipped => (),
-            }
             Ok(met)
         })();
         self.watching.pop();
@@ -1075,90 +723,6 @@ impl Solving {
             return self.watch_inner(env, v, u).map(|_| ());
         }
         self.apply(env, &u, &t).map(|_| ())
-    }
-
-    /// Check one unmet use `u` against an upper bound `b` already peeled of
-    /// non-trait `Type::Ref`s. Only invariant `Use::Write` commits `Kept::Met`;
-    /// `Field`, `Index`, `With`, and `Call` validate structural compatibility
-    /// and wait for the cell's final fixed type in [`Self::fix_cell`].
-    fn demanded_one(
-        &mut self,
-        env: &Env,
-        v: &TVar,
-        idx: Option<usize>,
-        u: &Use,
-        made: &Option<Made>,
-        b: &Type,
-    ) -> Result<()> {
-        if self.deriving && !self.is_made(v) {
-            return Ok(());
-        }
-        if let (Use::Call { args, .. }, Type::Fn(ft)) = (u, b) {
-            let given = args.iter().filter(|(l, _)| l.is_none()).count();
-            let expected = ft.args.iter().filter(|a| a.is_positional()).count();
-            if given > expected && ft.vargs.is_none() {
-                return Err(placed(
-                    made,
-                    anyhow!("too many arguments: the function is {ft}"),
-                ));
-            }
-            if given < expected {
-                return Err(placed(
-                    made,
-                    anyhow!("missing argument: the function is {ft}"),
-                ));
-            }
-            return Ok(());
-        }
-        match (u, b) {
-            (Use::Field { field, .. }, Type::Struct(fs)) => {
-                if !fs.iter().any(|(n, ..)| n == field) {
-                    return Err(placed(made, anyhow!("{b} has no field {field}")));
-                }
-            }
-            (Use::With { fields, .. }, Type::Struct(fs)) => {
-                if let Some((n, _)) =
-                    fields.iter().find(|(n, _)| !fs.iter().any(|(m, ..)| m == n))
-                {
-                    return Err(placed(made, anyhow!("{b} has no field {n}")));
-                }
-            }
-            (Use::Index { i, .. }, Type::Tuple(ts)) => {
-                if *i >= ts.len() {
-                    return Err(placed(made, anyhow!("{b} has no element {i}")));
-                }
-            }
-            (Use::Write { .. }, Type::ByRef(Mutability::Mut, _)) => {
-                if self.apply(env, u, b).map_err(|e| placed(made, e))?
-                    && let Some(i) = idx
-                {
-                    self.write(v, Kept::Met(i));
-                }
-            }
-            _ => (),
-        }
-        Ok(())
-    }
-
-    /// `b` is an upper bound of `v`: a use that needs a shape, and that
-    /// nothing reaching `v` has given one, takes it from a shape demanded
-    /// of `v`. One that has its shape reads what flows in, which is no
-    /// wider than any demand. A function upper bound checks only positional
-    /// arity for an unmet call, since a subtype may add optional labels,
-    /// default required ones, or widen parameter types.
-    pub(super) fn demanded(&mut self, env: &Env, v: &TVar, b: &Type) -> Result<()> {
-        let b = match shallow(b) {
-            r @ Type::Ref(_) if !r.is_trait_ref(env) => r.lookup_ref(env)?,
-            b => b,
-        };
-        for i in 0..uses(v).len() {
-            let (u, met, made) = uses(v)[i].clone();
-            if met {
-                continue;
-            }
-            self.demanded_one(env, v, Some(i), &u, &made, &b)?;
-        }
-        Ok(())
     }
 
     /// The part `t` of a value goes to `out`, the place a read or a
@@ -1321,15 +885,7 @@ impl Solving {
                 }
                 Ok(any)
             }
-            (Type::Ref(_), Use::Field { field, .. })
-                if field == "ori" || field == "pos" =>
-            {
-                self.apply(env, u, &a.lookup_ref(env)?)
-            }
-            (Type::Ref(_), _) => match chain_payload(env, &a) {
-                Some(payload) => self.chain_read(env, u, &a, &payload),
-                None => self.apply(env, u, &a.lookup_ref(env)?),
-            },
+            (Type::Ref(_), _) => self.apply(env, u, &a.lookup_ref(env)?),
             (
                 Type::TVar(v),
                 Use::Field { write: true, .. } | Use::Index { write: true, .. },

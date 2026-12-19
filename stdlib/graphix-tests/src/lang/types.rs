@@ -3163,6 +3163,13 @@ const TRAIT_BESIDE_UNSATISFIABLE: &str = r#"{
   let g = |a: P<'q>, b: Q<'q>, c: R<'q>| 0;
   g([], [], [])
 }"#;
+const TRAIT_BESIDE_UNSATISFIABLE_NON_EMPTY: &str = r#"{
+  type P<'x: string> = Array<'x>;
+  type Q<'x: Eq> = Array<'x>;
+  type R<'x: i64> = Array<'x>;
+  let g = |a: P<'q>, b: Q<'q>, c: R<'q>| 0;
+  g(["s"], ["s"], ["s"])
+}"#;
 const TRAIT_BESIDE_WITNESS: &str = r#"{
   type Q<'x: Eq> = Array<'x>;
   type R<'x: i64> = Array<'x>;
@@ -3319,7 +3326,7 @@ mod unsound_acceptances {
         ABSTRACT_PATTERN_OVER_A_UNION => "missing match cases: nothing matches i64",
         RIGID_PARAM_CALL => "'a: unbound does not contain string",
         RIGID_PARAM_CALL_STRING => "'a: unbound does not contain string",
-        TRAIT_BESIDE_UNSATISFIABLE => "no value is both: nothing can be passed for it",
+        TRAIT_BESIDE_UNSATISFIABLE_NON_EMPTY => "P<'q> does not contain Array<string>",
     }
 
     cases! { evaluates:
@@ -3334,6 +3341,7 @@ mod unsound_acceptances {
         PRODUCT_UNION_ONE_DIFFERS => 1,
         REF_UNION_SAME_PARAMS => 2,
         DIFF_REF_PARAMS => 1,
+        TRAIT_BESIDE_UNSATISFIABLE => 0,
         TRAIT_BESIDE_WITNESS => 0,
         ERROR_UNION_DISTRIBUTES => 1,
         NO_ERROR_OPEN_MEMBER_TOLD => 1,
@@ -9958,7 +9966,7 @@ run!(
   let f = |x| select `A(1, x) { `A(1, a) => a + 1, `A(2, a) => str::len(a), _ => 0 };
   f("q")
 }"#,
-    refused("a value here is used as string and as i64, and no value is both: nothing can be passed for it");
+    refused("does not contain string");
     FuseExpect::None
 );
 run!(
@@ -13620,10 +13628,10 @@ run!(
 );
 
 run!(
-    an_empty_array_annotated_at_two_types_is_refused,
+    an_empty_array_annotated_at_two_types_is_accepted,
     r#"{ let a = []; let b: Array<i64> = a; let c: Array<string> = a; 0 }"#,
-    refused("a value here is used as i64 and as string, and no value is both");
-    FuseExpect::None
+    is(Value::I64(0));
+    FuseExpect::Jit
 );
 
 // A use as a union that holds a variable nothing decided asks nothing of a
@@ -13652,11 +13660,9 @@ run!(
 );
 
 run!(
-    a_never_let_is_no_string_and_option_of_a_number,
+    a_never_let_fits_disjoint_upper_bounds,
     "{ let v = never(); let g = |o: [i64, null]| 0; (g(v), str::len(v)); 1 }",
-    refused(
-        "a value here is used as [i64, null] and as string, and no value is both"
-    );
+    is(Value::I64(1));
     FuseExpect::None
 );
 
@@ -14026,10 +14032,17 @@ async fn repl_inputs_declare_distinct_abstract_types() -> anyhow::Result<()> {
     Ok(())
 }
 
-// A renaming import of ErrChain is ErrChain: a chain of it is a chain.
+// A renaming import of ErrChain is the same nominal typedef, and does not
+// collapse nested ErrChain<ErrChain<..>>.
 run!(
-    renamed_errchain_collapses,
+    renamed_errchain_matches_single_layer,
     is(Value::I64(0)),
+    "/test.gx" => "use core::ErrChain as EC; let f = |e: Error<ErrChain<`A>>| 0; let h = |g: Error<EC<`A>>| f(g); let result = 0"; FuseExpect::None
+);
+
+run!(
+    renamed_errchain_does_not_collapse,
+    refused("type mismatch"),
     "/test.gx" => "use core::ErrChain as EC; let f = |e: Error<ErrChain<`A>>| 0; let h = |g: Error<EC<EC<`A>>>| f(g); let result = 0"; FuseExpect::None
 );
 
@@ -17077,19 +17090,19 @@ run!(
   let h = |v| f(v, v, 1);
   h(2)
 }"#,
-    refused("a value here is used as Number and as string, and no value is both: nothing can be passed for it");
+    refused("string does not contain i64");
     FuseExpect::None
 );
 
 run!(
-    undecided_binding_at_two_variables_of_disjoint_bounds_refused,
+    undecided_binding_at_two_variables_of_disjoint_bounds_accepted,
     r#"{
   let f = 'b: Number, 'c: string |x0: 'c, x1: 'b, x2: 'b| (x0, x1, x2);
   let v = never();
   let r = f(v, v, 1);
-  r
+  0
 }"#,
-    refused("a value here is used as string and as Number, and no value is both");
+    is(Value::I64(0));
     FuseExpect::None
 );
 
@@ -18701,9 +18714,16 @@ run!(
 );
 
 run!(
-    an_uncalled_function_s_parameter_at_two_disjoint_bounds_is_refused,
+    an_uncalled_function_s_parameter_at_two_disjoint_bounds_is_accepted,
     "{ let f = 'b: Number, 'c: string |x0: 'c, x1: 'b| 0; (|v| f(v, v)); 0 }",
-    refused("a value here is used as string and as Number, and no value is both");
+    is(Value::I64(0));
+    FuseExpect::Jit
+);
+
+run!(
+    a_called_function_s_parameter_at_two_disjoint_bounds_is_refused,
+    "{ let f = 'b: Number, 'c: string |x0: 'c, x1: 'b| 0; (|v| f(v, v))(1); 0 }",
+    refused("string does not contain i64");
     FuseExpect::None
 );
 
@@ -18818,9 +18838,10 @@ run!(
 );
 
 run!(
-    a_value_nothing_reaches_used_as_a_named_union_with_no_number_and_as_a_number_is_refused,
+    a_value_nothing_reaches_used_as_a_named_union_with_no_number_and_as_a_number_is_accepted,
     "{ let x = never(); type T = [string, null]; let p: T = x; let r = [10, 20][-x]$; 3 }",
-    refused("a value here is used as T and as")
+    is(Value::I64(3));
+    FuseExpect::None
 );
 
 // A type with a part nothing reaches fits where its shape does, a part of
@@ -19891,8 +19912,8 @@ run!(
         let _ = |_: i64| x > 10;
         ({ let h = x; h(0) })(0)(0)
     }, x: i64| d;
-    let wrap = |#w = ({ let a = |_: i64| f; a(0) })(0), z: i64| z;
-    wrap(0)
+    let wrap = |#w = ({ let a = |_: i64| f; a(0) })(0), z: i64| w;
+    wrap(0)(|_| |_| |_| 0)
 }"#,
     refused("must be Ordered here");
     FuseExpect::None
@@ -19957,9 +19978,9 @@ run!(
     r#"{
     let m = Collection::map;
     let f = |c| (m(c, |_| 1), (|s: string| s)(c));
-    0
+    f("s")
 }"#,
-    refused("nothing can be passed for it");
+    refused("does not contain string");
     FuseExpect::None
 );
 
@@ -20296,7 +20317,7 @@ run!(
     unannotated_fn_mismatched_positional_arity_refused,
     r#"{
     let h = |g| g(2) + g(#d: 3, 1, 2);
-    0
+    h(|#d: i64, x: i64| x)
 }"#,
     refused("too many arguments");
     FuseExpect::None

@@ -10,7 +10,7 @@ use crate::{
     fusion,
     ide::ExprTypeSite,
     image::{self, ImageDecoder},
-    node::{pattern::StructPatternNode, select::ArmDiscriminants},
+    node::{error::QopExtends, pattern::StructPatternNode, select::ArmDiscriminants},
     stack::ensure_sufficient,
     typ::{FnType, ResolvedRef, TVar, Type, bounds, tvar::current_level},
 };
@@ -83,6 +83,8 @@ pub struct DefTable {
     /// Which parameters the body's text writes, by position
     /// ([`Self::written`]): read off the body by its first instance.
     written: OnceLock<Box<[bool]>>,
+    /// Whether each `?` node in the body extends a visibly typed `ErrChain`.
+    qop_extends: AHashMap<ExprId, QopExtends>,
     /// The binding each `Ref` in the definition's check names, recorded
     /// only under `CFlag::CheckOnly` for `record_expr_types`. Not imaged.
     ref_binds: AHashMap<ExprId, BindId>,
@@ -204,6 +206,7 @@ impl DefTable {
             defaults: AHashSet::default(),
             copies: AHashMap::default(),
             written: OnceLock::new(),
+            qop_extends: AHashMap::default(),
             ref_binds: AHashMap::default(),
         }
     }
@@ -375,6 +378,7 @@ impl DefTable {
                 }
                 NodeView::Qop(q) => {
                     self.aux.insert(id, Box::new([q.strip.removed()]));
+                    self.qop_extends.insert(id, q.extends.clone());
                 }
                 _ => (),
             }
@@ -385,6 +389,7 @@ impl DefTable {
             self.lambdas.remove(&id);
             self.aux.remove(&id);
             self.copies.remove(&id);
+            self.qop_extends.remove(&id);
             self.ref_binds.remove(&id);
         }
     }
@@ -455,6 +460,7 @@ impl DefTable {
                 self.calls_captured.clone(),
                 self.captures.clone(),
             );
+            table.qop_extends = self.qop_extends.clone();
             table.ref_binds = self.ref_binds.clone();
             table.own_typedefs();
             table
@@ -558,6 +564,11 @@ impl DefTable {
                     source.encode(buf)?;
                     i.encode(buf)?;
                 }
+                encode_varint(table.qop_extends.len() as u64, buf);
+                for (id, ext) in table.qop_extends.iter() {
+                    id.encode(buf)?;
+                    ext.is_true().encode(buf)?;
+                }
                 Ok(())
             },
         )
@@ -625,7 +636,14 @@ impl DefTable {
                                 .push((ExprId::decode(sub)?, u32::decode(sub)?));
                         }
                         let calls_captured = calls_captured.into_boxed_slice();
-                        Ok(SArc::new(DefTable::with(
+                        let n = image::count_decode(sub)?;
+                        let mut qop_extends = AHashMap::with_capacity(image::prealloc(n));
+                        for _ in 0..n {
+                            let id = ExprId::decode(sub)?;
+                            let ext = bool::decode(sub)?;
+                            qop_extends.insert(id, QopExtends::Fixed(ext));
+                        }
+                        let mut table = DefTable::with(
                             types,
                             ftypes,
                             aux,
@@ -636,7 +654,9 @@ impl DefTable {
                             calls_own,
                             calls_captured,
                             captures,
-                        )))
+                        );
+                        table.qop_extends = qop_extends;
+                        Ok(SArc::new(table))
                     },
                     |b| Self::image_decode(b),
                 )
@@ -1028,6 +1048,10 @@ impl InstanceTypes {
     /// at `id` took, as this instance has it: each cell, the scheme's and
     /// the copy's, through the enclosing instance's map, then this one's
     /// (a scheme the body defines is the instance's own copy of it).
+    pub(crate) fn qop_extends(&self, id: ExprId) -> Option<bool> {
+        self.tables.table.qop_extends.get(&id).map(QopExtends::is_true)
+    }
+
     pub(crate) fn call_copies(&mut self, id: ExprId) -> Option<AHashMap<usize, TVar>> {
         let pairs = self.tables.table.copies.get(&id)?.clone();
         let mut out = AHashMap::default();

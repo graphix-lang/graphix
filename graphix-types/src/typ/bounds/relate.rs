@@ -1,11 +1,8 @@
-use super::uses::{
-    ChainStatus, chain_error, chain_payload, chain_status, chain_struct_ambiguous,
-    chain_var_ambiguous, members_of,
-};
+use super::uses::members_of;
 use super::{
-    Added, Asked, Cells, Chained, Kept, Polarity, Prints, SealedSink, Site, Solving,
-    TypeSeen, UNNAMED, Unfold, Use, alike, at_lower_bound, bottom_below, cells_in,
-    cells_of, copied, debug, deep, depth,
+    Added, Asked, Cells, Kept, Polarity, Prints, SealedSink, Site, Solving, TypeSeen,
+    UNNAMED, Unfold, Use, alike, at_lower_bound, bottom_below, cells_in, cells_of, debug,
+    deep, depth,
     fix::{
         compared_vars, incomparable, kinds_apart, refuse_bottom_type_directed_with_role,
     },
@@ -1173,40 +1170,6 @@ impl Solving {
             };
             return self.cells(env, &a, b);
         }
-        let (pa, pb) = (chain_payload(env, &a), chain_payload(env, &b));
-        if pa.is_some() || pb.is_some() {
-            if let (Some(p), Some(q)) = (&pa, &pb) {
-                let (ps, qs) = (shallow(p), shallow(q));
-                if strictly_identical(&ps, &qs) || matches!(qs, Type::Any) {
-                    self.track_open_non_generic(&ps);
-                    self.track_open_non_generic(&qs);
-                    return Ok(());
-                }
-                if open(&qs).is_some()
-                    && matches!(
-                        chain_status(env, p)?,
-                        ChainStatus::Always
-                            | ChainStatus::NeverConcrete
-                            | ChainStatus::NeverVar(_)
-                    )
-                {
-                    let e = chain_error(env, p.clone())?;
-                    return self.constrain(env, &e, &qs);
-                }
-            }
-            let waits = |p: &Option<Type>| -> Result<bool> {
-                match p {
-                    Some(p) => {
-                        Ok(matches!(chain_status(env, p)?, ChainStatus::Undecided))
-                    }
-                    None => Ok(false),
-                }
-            };
-            if waits(&pa)? || waits(&pb)? {
-                let made = self.site();
-                return Ok(self.push_chain(Chained::Relation(a.clone(), b.clone()), made));
-            }
-        }
         match (&a, &b) {
             // what no decided member of `b` takes goes to its open member
             // as one type
@@ -1311,10 +1274,8 @@ impl Solving {
                         x => {
                             let is_ref = matches!(x, Type::Ref(_));
                             let sx = stood(x);
-                            let safe_direct = !is_ref || chain_payload(env, x).is_none();
-                            if safe_direct
-                                && ((is_ref && seen.contains(x))
-                                    || shapes.contains(&shallow(&sx)))
+                            if (is_ref && seen.contains(x))
+                                || shapes.contains(&shallow(&sx))
                             {
                                 self.track_open_non_generic(x);
                                 continue;
@@ -1400,13 +1361,12 @@ impl Solving {
                 }
                 for x in xs_rem {
                     let direct = match &x {
-                        Type::Ref(_) if chain_payload(env, &x).is_none() => {
+                        Type::Ref(_) => {
                             seen_refs.contains(&x)
                                 || x.lookup_ref(env).ok().is_some_and(|body| {
                                     expanded.contains(&shallow(&body))
                                 })
                         }
-                        Type::Ref(_) => false,
                         other => expanded.contains(other),
                     };
                     if direct {
@@ -1674,7 +1634,6 @@ impl Solving {
                 if vb.map_or_else(|| self.effective_depth(b), |w| w.level().depth())
                     <= at.depth() =>
             {
-                self.meets_demands(env, v, b)?;
                 let Some(lower) = self.record(v, b, false) else { return Ok(()) };
                 self.track(v);
                 if let Some(w) = vb {
@@ -1684,7 +1643,6 @@ impl Solving {
                 } else {
                     self.track_open_non_generic(b);
                 }
-                if matches!(b, Type::Bound(Bound::Singleton)) {}
                 if let Type::TVar(w) = b
                     && !w.is_bound()
                     && !w.is_rigid()
@@ -1695,8 +1653,6 @@ impl Solving {
                     if w.level().depth() == self.cell_depth(v) {
                         self.write(w, Kept::Feeder(v.clone()));
                     }
-                } else {
-                    self.demanded(env, v, b)?
                 }
                 self.one_at_every_call(v, &[])?;
                 if let Some(w) = vb {
@@ -1730,35 +1686,6 @@ impl Solving {
             }
             (None, None) => unreachable!(),
         }
-    }
-
-    /// The decided type `b`, newly demanded of the cell `v`, shares a
-    /// value with each decided type demanded of it before. Fixing `v`
-    /// would refuse two that share none ([`Self::meet`]) where no use is
-    /// at hand to name: the second use is refused here. A cell something
-    /// flows into refuses the flow, a question decides nothing, and an
-    /// instance's copy is no type there ([`Known::copied`]).
-    fn meets_demands(&mut self, env: &Env, v: &TVar, b: &Type) -> Result<()> {
-        if !self.places || self.attempts > 0 || !v.cell_lower().is_empty() || copied(v) {
-            return Ok(());
-        }
-        let says = |t: &Type| {
-            !matches!(t, Type::TVar(_) | Type::Bound(_) | Type::Bottom | Type::Any)
-                && !t.is_trait_ref(env)
-                && !t.has_free()
-        };
-        let b = deep(b);
-        // the type of a cell it flows into is no type written for it
-        let written = |u: &&Type| !matches!(u, Type::TVar(_));
-        let mut demands: SmallVec<[Type; 4]> =
-            v.cell_above().iter().filter(written).map(deep).filter(|u| says(u)).collect();
-        if demands.is_empty() || !says(&b) {
-            return Ok(());
-        }
-        demands.push(b);
-        self.meet_in(env, &demands, false)
-            .or_else(|_| self.meet_compatible(env, &demands))
-            .map(|_| ())
     }
 
     /// `a` is a new lower bound of the open cell `w`: it must fit whatever
@@ -2171,77 +2098,8 @@ impl Solving {
         }
     }
 
-    /// Relate `ErrChain<p> <= ErrChain<q>`. Defer when either payload is still
-    /// undecided (if `defer` is true); refuse when a variable or chain-shaped
-    /// struct leaves flattening unknown unless `p <= q` already fails.
-    pub(super) fn relate_chains(
-        &mut self,
-        env: &Env,
-        a: &Type,
-        b: &Type,
-        p: &Type,
-        q: &Type,
-        defer: bool,
-    ) -> Result<()> {
-        let (pd, qd) = (deep(p), deep(q));
-        if matches!(pd, Type::Bottom)
-            || strictly_identical(&pd, &qd)
-            || matches!(qd, Type::Any)
-        {
-            self.track_open_non_generic(&pd);
-            self.track_open_non_generic(&qd);
-            return Ok(());
-        }
-        let mut ambig: Option<anyhow::Error> = None;
-        for x in [p, q] {
-            match chain_status(env, x)? {
-                ChainStatus::AmbiguousVar(v) => {
-                    ambig.get_or_insert_with(|| chain_var_ambiguous(&v));
-                }
-                ChainStatus::AmbiguousStruct => {
-                    ambig.get_or_insert_with(chain_struct_ambiguous);
-                }
-                ChainStatus::Undecided if defer => {
-                    let made = self.site();
-                    self.push_chain(Chained::Relation(a.clone(), b.clone()), made);
-                    return Ok(());
-                }
-                ChainStatus::Undecided
-                | ChainStatus::Always
-                | ChainStatus::NeverConcrete
-                | ChainStatus::NeverVar(_) => (),
-            }
-        }
-        if let Some(err) = ambig {
-            if !self.probe(env, p, q) {
-                return self.constrain(env, p, q);
-            }
-            return Err(err);
-        }
-        let (p, q) = (chain_error(env, p.clone())?, chain_error(env, q.clone())?);
-        self.constrain(env, &p, &q)
-    }
-
     /// A pair with a typedef's name on a side, by what the name stands for.
     fn unfolded(&mut self, env: &Env, a: &Type, b: &Type) -> Result<()> {
-        let (pa, pb) = (chain_payload(env, a), chain_payload(env, b));
-        if let (Some(p), Some(q)) = (&pa, &pb) {
-            return self.relate_chains(env, a, b, p, q, true);
-        }
-        if let Some(p) = pa.as_ref().or(pb.as_ref()) {
-            match chain_status(env, p)? {
-                ChainStatus::AmbiguousVar(v) => return Err(chain_var_ambiguous(&v)),
-                ChainStatus::AmbiguousStruct => return Err(chain_struct_ambiguous()),
-                ChainStatus::Undecided => {
-                    let made = self.site();
-                    self.push_chain(Chained::Relation(a.clone(), b.clone()), made);
-                    return Ok(());
-                }
-                ChainStatus::Always
-                | ChainStatus::NeverConcrete
-                | ChainStatus::NeverVar(_) => (),
-            }
-        }
         // two applications of one definition are related by their
         // arguments, each as the definition's body meets its parameter,
         // where the body leaves that no choice, or where an instance's
@@ -2493,35 +2351,6 @@ impl Solving {
         }
         self.constrain(env, &f.rtype, &g.rtype)?;
         self.constrain(env, &f.throws, &g.throws)
-    }
-
-    /// Whether every type in `ts` shares a value under compatibility testing
-    /// (`both(..., test = true)`): returns their common upper bound, or refuses
-    /// the prefix that shares no value.
-    pub(super) fn meet_compatible(&self, env: &Env, ts: &[Type]) -> Result<Type> {
-        let mut active: SmallVec<[Type; 4]> = SmallVec::new();
-        for u in ts.iter() {
-            let d = deep(u);
-            if !matches!(d, Type::Bottom | Type::Any) {
-                active.push(d);
-            }
-        }
-        if active.is_empty() {
-            return Ok(Type::Bottom);
-        }
-        if active.len() == 1 {
-            return Ok(active.swap_remove(0));
-        }
-        let mut common = Type::Any;
-        for (i, u) in active.iter().enumerate() {
-            // as a test meets them: two function types, two references
-            // or two abstract types may share values no walk can list
-            common = self.both(env, true, &common, u);
-            if matches!(common, Type::Bottom) {
-                bail!("{}", used_as(&active[..=i]))
-            }
-        }
-        Ok(common)
     }
 
     /// The one of `ts` every other holds; nothing demanded is bottom.

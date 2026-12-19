@@ -110,17 +110,6 @@ fn strippable_defers_open_non_rigid_tvar_in_error_union() -> Result<()> {
 }
 
 #[test]
-fn raised_payload_expands_filled_type_app() -> Result<()> {
-    let env = Env::default();
-    let err_ctor = Type::Error(Gc::new(Type::Hole));
-    let tag = Type::Variant(literal!("Boom"), GcSlice::from_iter([]), Default::default());
-    let app = Type::App(Gc::new(err_ctor), Gc::new(tag.clone()));
-    let payload = super::raised_payload(&env, &app)?;
-    assert_eq!(payload, Some(tag));
-    Ok(())
-}
-
-#[test]
 fn catch_image_roundtrips_scoped_written_type() -> Result<()> {
     use crate::image::{
         EncodeImage, ImageBuf, ImageDecoder, ImageEncoder, nodes::decode_node,

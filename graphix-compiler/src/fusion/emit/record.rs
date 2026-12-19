@@ -543,7 +543,7 @@ impl Pack for KernelConst {
                 image::handler_len(&q.handler)
                     + q.own_top.encoded_len()
                     + q.spec.encoded_len()
-                    + q.raised.typ.encoded_len()
+                    + q.extends.encoded_len()
             }
             KernelConst::IoSite(s) => {
                 s.builtin.encoded_len() + s.arg.encoded_len() + s.typ().encoded_len()
@@ -581,7 +581,7 @@ impl Pack for KernelConst {
                 image::handler_encode(&q.handler, buf)?;
                 q.own_top.encode(buf)?;
                 q.spec.encode(buf)?;
-                q.raised.typ.encode(buf)
+                q.extends.encode(buf)
             }
             KernelConst::IoSite(s) => {
                 buf.put_u8(tag::IO_SITE);
@@ -627,12 +627,12 @@ impl Pack for KernelConst {
                 let handler = image::handler_decode(buf)?;
                 let own_top = ExprId::decode(buf)?;
                 let spec = Expr::decode(buf)?;
-                let raised = KernelType::new(&Type::decode(buf)?);
+                let extends = bool::decode(buf)?;
                 KernelConst::QopSite(Box::new(QopSite {
                     handler,
                     own_top,
                     spec: Arc::new(spec),
-                    raised,
+                    extends,
                     values: Default::default(),
                 }))
             }

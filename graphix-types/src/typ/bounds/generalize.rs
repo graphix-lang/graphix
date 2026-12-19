@@ -1,11 +1,9 @@
 use super::{
-    Asked, Cells, Chained, Comparison, HeldBack, Keeps, Kept, Left, Made, SealedSink,
-    Solving, Use, cells_of,
+    Asked, Cells, Comparison, HeldBack, Keeps, Kept, Left, Made, SealedSink, Solving,
+    Use, cells_of,
     copy::holds_unowned,
     debug, deep, feeders,
-    fix::{
-        CellGraph, finite_all, incomparable, kinds_apart, not_one, one_type, tarjan_scc,
-    },
+    fix::{finite_all, incomparable, kinds_apart, not_one, one_type},
     fixes, is_predicate, known, known_mut, later, map_cells, open, open_cells, open_own,
     placed, produced_outs, quantified,
     relate::join,
@@ -750,7 +748,6 @@ impl Solving {
         }
         if late.is_empty()
             && self.strips.is_empty()
-            && self.chains.is_empty()
             && self.late_selects.is_empty()
             && self.held.is_empty()
         {
@@ -758,21 +755,10 @@ impl Solving {
         }
         type Ends = (SmallVec<[TVar; 4]>, SmallVec<[TVar; 4]>);
         let mut held: SmallVec<[Ends; 4]> = SmallVec::new();
-        for (operand, out, raised, _) in self.strips.iter() {
+        for (operand, out, raised, _, _) in self.strips.iter() {
             let mut outs = open_cells(out);
             raised.iter().for_each(|r| outs.extend(open_cells(r)));
             held.push((open_cells(operand), outs))
-        }
-        for (c, _) in self.chains.iter() {
-            let ins = match c {
-                Chained::Read(_, chain) => open_cells(chain),
-                Chained::Relation(a, b) => {
-                    let mut ins = open_cells(a);
-                    ins.extend(open_cells(b));
-                    ins
-                }
-            };
-            held.push((ins, c.outs(self)))
         }
         let mut i = 0;
         while i < self.late_selects.len() {
@@ -888,173 +874,6 @@ impl Solving {
         late
     }
 
-    /// What the definition closing over `depth` asks of its scheme's
-    /// variable `v` can be met: some value is of every type it is used as.
-    /// One that cannot is a parameter no call can pass.
-    fn meetable(&self, env: &Env, v: &TVar, depth: u32) -> Result<()> {
-        // what is asked of the cells it is wanted as is asked of it
-        let mut asked: SmallVec<[Type; 4]> = SmallVec::new();
-        let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
-        seen.insert(v.cell_addr());
-        let mut work: SmallVec<[TVar; 4]> = SmallVec::from_iter([v.clone()]);
-        while let Some(w) = work.pop() {
-            for u in w.cell_above().iter() {
-                match &shallow(u) {
-                    // a cell outside the definition is asked more after it
-                    // closes: each call's flow into it is judged there
-                    Type::TVar(c) if c.level().depth() <= depth => (),
-                    Type::TVar(c) if seen.insert(c.cell_addr()) => work.push(c.clone()),
-                    // nothing is asked of a cell wanted as nothing but
-                    // that nothing flows into it, which its flows are
-                    // held to
-                    Type::TVar(_) | Type::Bound(_) | Type::Bottom => (),
-                    s if s.is_trait_ref(env) => (),
-                    s => asked.push(deep(s)),
-                }
-            }
-        }
-        self.meet_compatible(env, &asked)
-            .map(|_| ())
-            .map_err(|e| anyhow!("{e}: nothing can be passed for it"))
-    }
-
-    /// Check [`Self::meetable`] for every cell of `own` in one pass over the
-    /// upper-bound graph above `depth`.
-    fn meetable_all(&self, env: &Env, own: &[TVar], depth: u32) -> Result<()> {
-        if own.is_empty() {
-            return Ok(());
-        }
-        if own.len() == 1 {
-            return self.meetable(env, &own[0], depth);
-        }
-        let mut g = CellGraph::new();
-        for v in own.iter() {
-            g.add(v);
-        }
-        let mut edges: LPooled<Vec<SmallVec<[usize; 4]>>> = LPooled::take();
-        let mut direct: LPooled<Vec<SmallVec<[Type; 2]>>> = LPooled::take();
-        let mut any_direct = false;
-        while let Some(i) = g.work.pop() {
-            let w = g.nodes[i].clone();
-            let mut out: SmallVec<[usize; 4]> = SmallVec::new();
-            let mut dir: SmallVec<[Type; 2]> = SmallVec::new();
-            for u in w.cell_above().iter() {
-                match &shallow(u) {
-                    Type::TVar(c) if c.level().depth() <= depth => (),
-                    Type::TVar(c) => out.push(g.add(c)),
-                    Type::Bound(_) | Type::Bottom | Type::Any => (),
-                    s if s.is_trait_ref(env) => (),
-                    s => {
-                        let d = deep(s);
-                        if !matches!(d, Type::Bottom | Type::Any) {
-                            dir.push(d);
-                            any_direct = true;
-                        }
-                    }
-                }
-            }
-            if edges.len() <= i {
-                edges.resize_with(i + 1, SmallVec::new);
-                direct.resize_with(i + 1, SmallVec::new);
-            }
-            edges[i] = out;
-            direct[i] = dir;
-        }
-        if !any_direct {
-            return Ok(());
-        }
-        edges.resize_with(g.nodes.len(), SmallVec::new);
-        direct.resize_with(g.nodes.len(), SmallVec::new);
-        let (comp, members, ranges) =
-            tarjan_scc(g.nodes.len(), |v, e| edges[v].get(e).copied());
-        const EMPTY: usize = usize::MAX;
-        let num_scc = ranges.len();
-        let mut source: LPooled<Vec<usize>> = LPooled::take();
-        source.resize(num_scc, EMPTY);
-        // If every demand reachable from SCC `s` is structurally identical to a
-        // single type `T`, record `(T, pair_checked)`.
-        let mut single: LPooled<Vec<Option<(Type, bool)>>> = LPooled::take();
-        single.resize_with(num_scc, || None);
-        for (s, &(start, end)) in ranges.iter().enumerate() {
-            let scc = &members[start..end];
-            let mut direct_count = 0usize;
-            let mut common_ty: Option<Type> = None;
-            let mut uniform = true;
-            for &u in scc {
-                for t in direct[u].iter() {
-                    direct_count += 1;
-                    match &common_ty {
-                        None => common_ty = Some(t.clone()),
-                        Some(cur) if !strictly_identical(cur, t) => uniform = false,
-                        _ => (),
-                    }
-                }
-            }
-            let mut child_src = EMPTY;
-            let mut multi_src = false;
-            let mut child_count = 0usize;
-            let mut child_pair_checked = false;
-            for &u in scc {
-                for &v in edges[u].iter() {
-                    let c = comp[v];
-                    if c == s || source[c] == EMPTY {
-                        continue;
-                    }
-                    let cs = source[c];
-                    if child_src == EMPTY {
-                        child_src = cs;
-                    } else if child_src != cs {
-                        multi_src = true;
-                    }
-                    child_count += 1;
-                    if uniform {
-                        match (&common_ty, &single[c]) {
-                            (_, None) => uniform = false,
-                            (None, Some((ct, checked))) => {
-                                common_ty = Some(ct.clone());
-                                child_pair_checked |= *checked;
-                            }
-                            (Some(cur), Some((ct, checked))) => {
-                                if strictly_identical(cur, ct) {
-                                    child_pair_checked |= *checked;
-                                } else {
-                                    uniform = false;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if direct_count == 0 && child_src == EMPTY {
-                continue;
-            }
-            if direct_count == 0 && !multi_src {
-                source[s] = child_src;
-                single[s] = single[child_src].clone();
-                continue;
-            }
-            if uniform && let Some(t) = common_ty {
-                let total = direct_count + child_count;
-                let pair_checked = if total <= 1 {
-                    false
-                } else if child_pair_checked {
-                    true
-                } else {
-                    if self.meet_compatible(env, &[t.clone(), t.clone()]).is_err() {
-                        self.meetable(env, &g.nodes[scc[0]], depth)?;
-                    }
-                    true
-                };
-                source[s] = s;
-                single[s] = Some((t, pair_checked));
-                continue;
-            }
-            self.meetable(env, &g.nodes[scc[0]], depth)?;
-            source[s] = s;
-        }
-        Ok(())
-    }
-
     /// A use of `v` that met no value: it needs a shape nothing gave it.
     pub(super) fn unread(&self, v: &TVar) -> Result<()> {
         let waits = |u: &Use| {
@@ -1153,8 +972,6 @@ impl Solving {
         depth: u32,
     ) -> Result<()> {
         finite_all(own.iter())?;
-        self.meetable_all(env, own, depth)?;
-        self.meetable_all(env, &declared.met, depth)?;
         for v in own.iter() {
             for l in v.cell_lower().iter() {
                 self.hold_shape(env, v, l)?
@@ -1608,12 +1425,7 @@ impl Solving {
                 pending.insert(v.cell_addr());
             }
         };
-        for v in self
-            .judged
-            .iter()
-            .chain(self.singles.iter())
-            .chain(self.pending_demanded.iter())
-        {
+        for v in self.judged.iter().chain(self.singles.iter()) {
             pending.insert(v.cell_addr());
         }
         for c in self.compared.iter().chain(self.compared_kinds.iter()) {
@@ -1627,23 +1439,11 @@ impl Solving {
             add_cells(a, pending);
             add_cells(b, pending);
         }
-        for (op, out, raised, _) in self.strips.iter() {
+        for (op, out, raised, _, _) in self.strips.iter() {
             add_cells(op, pending);
             add_cells(out, pending);
             if let Some(r) = raised {
                 add_cells(r, pending);
-            }
-        }
-        for (ch, _) in self.chains.iter() {
-            match ch {
-                Chained::Read(u, ty) => {
-                    u.each(&mut |ut| add_cells(ut, pending));
-                    add_cells(ty, pending);
-                }
-                Chained::Relation(a, b) => {
-                    add_cells(a, pending);
-                    add_cells(b, pending);
-                }
             }
         }
         for s in self.selects.iter() {
@@ -2151,15 +1951,8 @@ impl Solving {
             cells_of(t, true, &mut cs);
             cs.iter().any(|u| u.same_cell(v))
         };
-        if self.strips.iter().any(|(op, out, r, _)| {
+        if self.strips.iter().any(|(op, out, r, _, _)| {
             mentions_v(op) || mentions_v(out) || r.as_ref().is_some_and(&mentions_v)
-        }) || self.chains.iter().any(|(c, _)| match c {
-            Chained::Read(u, t) => {
-                let mut hit = mentions_v(t);
-                u.each(&mut |x| hit |= mentions_v(x));
-                hit
-            }
-            Chained::Relation(a, b) => mentions_v(a) || mentions_v(b),
         }) || self.selects.iter().enumerate().any(|(id, s)| {
             (!s.waiting.is_empty() || !self.select_ins(id).is_empty())
                 && (s.waiting.iter().any(&mentions_v)

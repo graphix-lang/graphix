@@ -28,10 +28,9 @@ use std::{
     fmt,
     hash::{Hash, Hasher},
     ops::ControlFlow,
-    sync::LazyLock,
+    sync::{LazyLock, atomic::AtomicBool},
 };
 use triomphe::Arc;
-use uses::chain_wait_cells;
 
 mod copy;
 mod fix;
@@ -853,9 +852,6 @@ pub struct Solving {
     /// Cells proved `!made_at` during the active `fix_round`, invalidated on
     /// any new lower/feeder or type-directed bound.
     not_made: Option<LPooled<AHashSet<usize>>>,
-    /// Cells proved to reach no written or predicate upper bounds during the
-    /// active `fix_round`, invalidated on any upper/declared/non-⊥ write.
-    empty_above: Option<LPooled<AHashSet<usize>>>,
     /// Cells inside a generic definition that take more than one value
     /// and whose one type its variables decide: each instance checks a
     /// copy.
@@ -894,13 +890,9 @@ pub struct Solving {
     no_replay: bool,
     /// The operand and the result of each `?` or `$` whose operand is not
     /// decided yet; the third is where the payloads of the errors a `?`
-    /// raises go, the last the expression checked when it was held.
-    strips: Vec<(Type, Type, Option<Type>, Option<Made>)>,
-    /// What meets core's `ErrChain` over a payload not decided yet: a raise
-    /// extends a payload that is a chain, never nests it, so the chain is
-    /// not known until the payload is. With each, the expression checked
-    /// when it was held.
-    chains: Vec<(Chained, Option<Made>)>,
+    /// raises go, the fourth records whether `?` flattened a visibly typed
+    /// `ErrChain`, and the last the expression checked when it was held.
+    strips: Vec<(Type, Type, Option<Type>, Option<Arc<AtomicBool>>, Option<Made>)>,
     /// The copy each part of the scheme an instantiation is copying has
     /// made, by address: a part its type and a cell's bound share is
     /// copied once.
@@ -974,9 +966,6 @@ pub struct Solving {
     /// Isolated unification probe ([`unifies`]): skip type-directed `Bottom`
     /// refusals on open cells while still enforcing all predicates and held choices.
     unifying: bool,
-    /// Cells whose absorbed `Kept::Upper` or `Kept::Use` need [`Self::demanded`]
-    /// run on the next solve step.
-    pending_demanded: SmallVec<[TVar; 4]>,
     /// `(cell_addr, use)` currently being watched (cycle guard for [`Self::apply`]).
     watching: SmallVec<[(usize, Use); 4]>,
     /// Which of its writes this solver keeps for the check around it.
@@ -1066,7 +1055,6 @@ enum Pending {
     Held,
     Select,
     Strip,
-    Chain,
 }
 
 /// Which other pending uses one waits for before it is paid
@@ -1080,43 +1068,6 @@ enum Order {
     Flow,
     /// None.
     Free,
-}
-
-/// What waits for the payload of a chain to be decided ([`Solving::chains`]).
-#[derive(Clone)]
-enum Chained {
-    /// The read of the error the chain holds.
-    Read(Use, Type),
-    /// A relation, a side of which is the chain.
-    Relation(Type, Type),
-}
-
-impl Chained {
-    /// The cells of the payloads it waits for.
-    fn ins(&self, env: &Env) -> SmallVec<[TVar; 4]> {
-        let mut ins = SmallVec::new();
-        let mut of = |t: &Type| {
-            let mut seen = TypeSeen::new();
-            chain_wait_cells(env, t, &mut seen, &mut ins);
-        };
-        match self {
-            Chained::Read(_, chain) => of(chain),
-            Chained::Relation(a, b) => {
-                of(a);
-                of(b)
-            }
-        }
-        ins
-    }
-
-    /// The open cells what it gives goes to.
-    fn outs(&self, s: &Solving) -> SmallVec<[TVar; 4]> {
-        match self {
-            Chained::Read(Use::Select(id), _) => s.select_cells(*id),
-            Chained::Read(u, _) => use_outs(u),
-            Chained::Relation(_, b) => open_cells(b),
-        }
-    }
 }
 
 fn strict_bucket(t: &Type) -> Option<u64> {
@@ -2341,7 +2292,6 @@ impl Solving {
             Kept::Use(u, _, _) => use_max_depth(u),
             _ => 0,
         };
-        let is_upper = matches!(&k, Kept::Upper(_));
         let is_feeder = matches!(&k, Kept::Feeder(_));
         let is_type_dir =
             matches!(&k, Kept::Upper(Type::Bound(Bound::Concrete | Bound::Function)));
@@ -2376,9 +2326,6 @@ impl Solving {
             }
             Step::Skipped => WriteOutcome::Skipped,
             Step::Applied(added) => {
-                if is_upper {
-                    self.empty_above = None;
-                }
                 if is_feeder || is_type_dir {
                     self.not_made = None;
                 }
@@ -2412,7 +2359,6 @@ impl Solving {
             fixing: _,
             deferred: _,
             not_made: _,
-            empty_above: _,
             singles,
             selects,
             select_undo: _,
@@ -2430,7 +2376,6 @@ impl Solving {
             draining_replay: _,
             no_replay: _,
             strips,
-            mut chains,
             copied_parts: _,
             resolving: _,
             placing: _,
@@ -2454,7 +2399,6 @@ impl Solving {
             after,
             asked,
             unifying: _,
-            pending_demanded,
             watching: _,
             keeps: _,
             mut kept,
@@ -2472,11 +2416,6 @@ impl Solving {
                             }
                         }
                     });
-                }
-            }
-            for (c, _) in &mut chains {
-                if let Chained::Read(u, _) = c {
-                    shift_use(u, select_base);
                 }
             }
             for (_, k) in &mut kept {
@@ -2517,7 +2456,6 @@ impl Solving {
         }
         self.pending_replay.extend(pending_replay);
         self.strips.extend(strips);
-        self.chains.extend(chains);
         self.twins.extend(twins);
         self.judged.extend(judged);
         self.compared.extend(compared);
@@ -2525,20 +2463,11 @@ impl Solving {
         self.cycles.extend(cycles);
         self.after.extend(after);
         self.asked.extend(asked);
-        for v in pending_demanded {
-            if !self.pending_demanded.iter().any(|w| w.same_cell(&v)) {
-                self.pending_demanded.push(v);
-            }
-        }
         for (v, k) in kept {
-            let needs_demanded = matches!(k, Kept::Upper(_) | Kept::Use(..));
             match k {
                 Kept::Upper(t) => drop(self.record(&v, &t, false)),
                 Kept::From(u) => self.sent(&v, &u),
                 k => drop(self.write(&v, k)),
-            }
-            if needs_demanded && !self.pending_demanded.iter().any(|w| w.same_cell(&v)) {
-                self.pending_demanded.push(v.clone());
             }
             self.track(&v)
         }
@@ -2554,7 +2483,6 @@ impl Solving {
     /// and where it succeeds too unless `keep`.
     fn trying(&mut self, keep: bool, f: impl FnOnce(&mut Self) -> Result<()>) -> bool {
         let (mark, held) = (self.added.len(), self.held.len());
-        let chains = self.chains.len();
         let (unfolded, twinned) = (self.unfolded.len(), self.twinned.len());
         let shallow_to_deeped = self.shallow_to_deeped.len();
         let shallow_flowed = self.shallow_flowed.len();
@@ -2571,7 +2499,6 @@ impl Solving {
             (self.compared.len(), self.compared_kinds.len());
         let (asked_mark, judged_mark, strips_mark) =
             (self.asked.len(), self.judged.len(), self.strips.len());
-        let pending_demanded_mark = self.pending_demanded.len();
         let sunk = self.sunk.clone();
         let has_type_directed = self.has_type_directed;
         self.attempts += 1;
@@ -2580,9 +2507,7 @@ impl Solving {
         if !(fits && keep) {
             self.kept.truncate(kept);
             self.pending_replay.truncate(pending_replay);
-            self.pending_demanded.truncate(pending_demanded_mark);
             self.held.truncate(held);
-            self.chains.truncate(chains);
             self.unfolded.truncate(unfolded);
             self.cells.truncate(cells_mark);
             self.made_at.truncate(made_at_mark);
@@ -2607,7 +2532,6 @@ impl Solving {
             self.sunk = sunk;
             self.has_type_directed = has_type_directed;
             self.not_made = None;
-            self.empty_above = None;
             for key in self.twinned.drain(twinned..) {
                 self.twins.remove(&key);
             }
@@ -2740,26 +2664,12 @@ impl Solving {
     }
 
     fn drain_outer_replay(&mut self, env: &Env) -> Result<()> {
-        if self.draining_replay
-            || self.attempts > 0
-            || (self.pending_replay.is_empty() && self.pending_demanded.is_empty())
-        {
+        if self.draining_replay || self.attempts > 0 || self.pending_replay.is_empty() {
             return Ok(());
         }
         self.draining_replay = true;
         let res = (|| -> Result<()> {
-            while !self.pending_demanded.is_empty() || !self.pending_replay.is_empty() {
-                let demanded = std::mem::take(&mut self.pending_demanded);
-                for v in demanded {
-                    if v.is_bound() || quantified(&v) || v.level().is_generic() {
-                        continue;
-                    }
-                    for b in v.cell_above() {
-                        if open(&shallow(&b)).is_none() {
-                            self.demanded(env, &v, &b)?;
-                        }
-                    }
-                }
+            while !self.pending_replay.is_empty() {
                 let pairs = std::mem::take(&mut self.pending_replay);
                 for (from, to) in pairs {
                     if to.is_bound() || quantified(&to) || to.level().is_generic() {
@@ -2831,20 +2741,6 @@ impl Solving {
         self.held.push((a, b, scheme));
     }
 
-    fn push_chain(&mut self, c: Chained, made: Option<Made>) {
-        match &c {
-            Chained::Read(u, chain) => {
-                u.each(&mut |ut| self.track_open_non_generic(ut));
-                self.track_open_non_generic(chain);
-            }
-            Chained::Relation(a, b) => {
-                self.track_open_non_generic(a);
-                self.track_open_non_generic(b);
-            }
-        }
-        self.chains.push((c, made));
-    }
-
     /// Declare `bound` of the open cell `v`, which nothing has flowed into
     /// yet: every value of it will be one of `bound`.
     pub fn declare(&mut self, v: &TVar, bound: Type) {
@@ -2852,7 +2748,6 @@ impl Solving {
             self.has_type_directed = true;
             self.not_made = None;
         }
-        self.empty_above = None;
         v.with_cell(|cell| cell.write().above.add_declared(bound));
         self.track(v)
     }

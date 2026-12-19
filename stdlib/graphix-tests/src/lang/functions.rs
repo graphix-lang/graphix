@@ -455,7 +455,7 @@ async fn a_refusal_judged_once_its_types_are_decided_is_placed() -> Result<()> {
         (r#"{ let v: string = (-1 /? 2)$; 0 }"#, "(-1 /? 2)$"),
         (
             r#"{ let r = never(); catch(e) r <- e.0.error; (1 +? 1)?; let t: null = r; t }"#,
-            "e.0.error",
+            "(1 +? 1)?",
         ),
     ] {
         let e = match eval(src, crate::TEST_REGISTER).await {
@@ -6186,9 +6186,9 @@ run!(
 );
 
 run!(
-    a_parameter_used_as_a_number_and_as_a_function_inside_its_definition_is_refused,
-    "{ let t = |x| { let g = |z| z + x; x(1) }; 42 }",
-    refused("and no value is both: nothing can be passed for it")
+    a_parameter_used_as_a_number_and_as_a_function_is_refused_when_called,
+    "{ let t = |x| { let g = |z| z + x; x(1) }; t(1) }",
+    refused("does not contain i64")
 );
 
 // A recursive function's result reaches a lambda called where it is written

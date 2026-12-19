@@ -13,9 +13,8 @@ Pins: `stdlib/graphix-tests/src/lang/{types,select,select_undecided,quantified,t
 **Cells.** A type the program does not write is a cell (`TVar`). A cell holds lower
 bounds (what flows into it) and upper bounds (what its uses demand), never a guess. A
 relation `a <= b` ("a value of `a` may stand where a `b` is wanted") between a type and a
-cell records a bound and passes it on: a new lower bound meets every upper bound, a new
-upper bound meets every lower bound and is checked against the cell's other upper bounds
-(`Solving::relate_in`, `cells`, `arrive`, `record`, `meets_demands`). Two types with no
+cell records a bound and passes it on: a new lower bound meets every upper bound and a new
+upper bound meets every lower bound (`Solving::relate_in`, `cells`, `arrive`, `record`). Two types with no
 open cell are related by `typ/holds.rs`, which `relate_in` delegates every such pair to.
 Open union choices are held rather than eagerly committed on arrival, and pending work
 at fixing follows dataflow order with source-position tie-breaking, so statement order
@@ -27,12 +26,11 @@ instance's own solver, on demand for a waiting use, and at the end of a check
 never fixed, and a cell in a cycle may be fixed again once its feeder settles
 (`fixed_again_after`). Fixing gives a cell the union of its lower bounds, or with none:
 for a cell a type-directed operation makes (`Solving::is_made`), the narrowest type its
-uses demand; for any other cell, bottom (`_`), after validating that its written upper
-bounds have a non-empty meet and satisfy its predicates (`check_unmade_empty`). A use
+uses demand; for any other cell, bottom (`_`). A use
 registered on a cell (`Use::Field`, `Index`, `Element`, `Call`, `With`, `Write`,
 `Defaults`, `Method`, `Select`/`Routed`) runs at every arrival and, if still unmet, at
-fixing. A `?` or `$`, an `ErrChain` check, and a held union choice wait in
-`Solving::strips`, `chains`, and `held` and are paid in `fix_scope` (`fix_pending` /
+fixing. A `?` or `$` and a held union choice wait in
+`Solving::strips` and `held` and are paid in `fix_scope` (`fix_pending` /
 `place_multi_held` / `fix_cells`), breaking remaining `Order::Free` ties among source SCCs
 of `fed_by` by source position. `Number` is a union of numeric primitives, not a
 predicate; `Singleton` is enforced in `fixed`; predicates (`Ordered`, `Discernible`,
@@ -149,7 +147,7 @@ no "must be known here" let f = |x: 'a, y: 'a| -> 'a y; f(str::parse("1"), 1)
 | an argument that is no value says nothing of its parameter: the instance keeps the definition's own type for it (a callback's, which a collection is built from) | `CallSite::instance_signature` |
 | a function no binding names is checked at the level it was compiled at: one written in a statement that a function-giving block runs once belongs to the level around the block | `node/lambda/` (`Lambda::around`, `DefGate::open`) |
 | a function held as a function type is called as that type lists its arguments; a variadic one is called as one wherever its own type reaches the call | `Solving::fn_below`, `Use::Call` |
-| `?` and `$` take the errors off their operand, or with none the null, and it holds one of the two; over an operand no value reaches there is nothing to take, and a `?` raises nothing | `bounds::strip` |
+| `?` and `$` take the errors off their operand, or with none the null, and it holds one of the two; over an operand no value reaches there is nothing to take, and a `?` raises nothing. `ErrChain` is a plain nominal covariant typedef: `?` extends an existing `ErrChain` only when its error operand is visibly typed `ErrChain<..>`, and wraps any other error (including a structural lookalike or an opaque type variable) | `bounds::strip`, `typ/ops.rs` (`chain_error_type`), `node/error.rs` (`QopExtends`) |
 | a handler nothing raises to takes its type from what it is used as, which need hold no error; a seq's own handler in a function called under one has nothing to rethrow, and its instance judges no `?` of it | `Qop::typecheck0_instance` |
 | a constructor trait's receiver that is a union of one constructor's applications is that constructor applied to what its members hold, at the check and at the build alike | `Solving::relate_in`, `node/traits.rs` (`receiver_constructor`) |
 | an impl in a labeled argument's default is refused where the function is defined: the default compiles at every call that leaves the label out | `node/traits.rs` (`impl_outside_defaults`) |
@@ -162,7 +160,7 @@ no "must be known here" let f = |x: 'a, y: 'a| -> 'a y; f(str::parse("1"), 1)
 | an order asked of a function is refused where the definition asking it closes, called or not | `Solving::generalize` (`hold_shape`) |
 | a cell of a definition that a variable of its scheme flows into (a call's cell in a function inside it) is the scheme's too, so each instance has its own | `Solving::quantify_fed` |
 | a cell a definition leaves undecided that must be one type is left to its instances only where it reaches a variable of its scheme; one that waits on a cell of the code around (arithmetic over an outer function's parameter) is left by the definition around whose variable it reaches | `Solving::generalize` |
-| an empty cell nothing flows into stays bottom (`_`) unless an operation makes values at its type (`Concrete` or `Function` on the cell or a feeder, `made_at`): type-directed empty cells take the meet of what is demanded above them (narrowed by `NoError` alone via `within_no_error`), while unmade empty cells validate that their written upper bounds have a non-empty meet and (outside instance derivation) that at least one member satisfies their predicates (`check_unmade_empty`) before fixing to bottom | `Solving::fixed`, `Solving::check_unmade_empty`, `bounds::made_at`, `bounds::within_no_error` |
+| an empty cell nothing flows into stays bottom (`_`) unless an operation makes values at its type (`Concrete` or `Function` on the cell or a feeder, `made_at`): type-directed empty cells take the meet of what is demanded above them (narrowed by `NoError` alone via `within_no_error`), while unmade empty cells fix to bottom (`⊥ <: T`) | `Solving::fixed`, `bounds::made_at`, `bounds::within_no_error` |
 | a waiting select left to a scheme's instances quantifies and generalizes its pattern-binding cells (and own cells they reach) so each instance copies its own bindings and the end of the input does not prematurely freeze the scheme's cells | `Solving::generalize` (`Left::Waiting`) |
 | a type-directed cell nothing flows into is no type where the type demanded of it holds a cell it flows into: fixed at that type it would hold itself | `Solving::fixed`, `bounds::takes` |
 | a type-directed cell nothing flows into that is asked for as one declared variable of a definition is that variable where the variable's own bounds hold whatever else is asked of the cell: the result of `math::zero()` used as a function's `'a: Number + Singleton` is `'a`, each instance's own type, where the cell's bound `Number` alone made it `Number`, which no declared variable takes | `Solving::fixed` (`as_declared`) |
@@ -170,14 +168,13 @@ no "must be known here" let f = |x: 'a, y: 'a| -> 'a y; f(str::parse("1"), 1)
 | a cell that flows into a deeper cell held to one type is held to one type too: a bound is kept by the deeper side, so the shallower cell keeps the types the deeper one is held to and not the cell. With nothing flowing into it it is no type, where fixed at those types it would flow on as a value of each; given two, it is refused whether they come before the deeper cell's definition or after | `Solving::arrive` |
 | a type with a part nothing reaches (a tuple, struct or variant holding bottom) is judged by its shape in every relation, the part fitting any type as bottom does: the check and the build hold it alike, written in place or bound first. A select routes such a type down no arm, so what its arms' tests admit judges its shape where it is routed, as the bound they put on a scrutinee nothing has decided does | `Solving::select_shape`, `bounds::admitted` |
 | a type-directed cell fixed by what is asked of it holds that type for the cells fixed after it, and a type-directed cell nothing flowed into and nothing is asked of holds what the cells below it became, one fixed by what was asked of it before among them, so the order they are fixed in decides nothing: a typed read asked its type through a block is that type in a call that only holds it, and a callback's parameter is the type a builtin's variable took from what was asked of its result. A cell nothing decided while a cell that flows into it was being fixed around it is fixed again once that cell is, and asks nothing of it meanwhile: a `let` that names a pattern's bind before an operator reads it gives the operator the bind's type, never no type | `Solving::settled`, `Solving::held_below`, `Solving::fix_cell` |
-| what a closing definition asks of its scheme's variable must be met by some value, and what is asked of a cell outside the definition is no part of it: that cell is asked more after the definition closes, so counting it would make the verdict the order of two statements. A call's argument is judged where it flows into that cell | `Solving::meetable` |
 | a scheme's variable no instance could change is copied as its value, the union of what flows into it and into each cell it holds as a bound: a cell that closed before a shallower one took its type holds that one as a bound and was given nothing since | `Solving::copy_frozen`, `bounds::frozen` |
-| a write through a reference takes its shape from a writable reference asked of the cell, never from a read-only one: a read of `*r` asks only that `r` be a reference, so a parameter read and written through is each call's reference | `Solving::demanded` |
+| a write through a reference takes its shape from a writable reference asked of the cell, never from a read-only one: a read of `*r` asks only that `r` be a reference, so a parameter read and written through is each call's reference | `Use::Write`, `Solving::apply_use` |
 | a writable place through a dereference (`&mut (*r)[i]`, `&mut *r`) writes through `r`: what `*r` reads is written back whole, so the place's root is exactly `r`'s referent and `r` is writable | `node/place.rs` (`ByRef::typecheck0_with`) |
 | the last fixing round is repeated while it fixes something: a cell it fixes may give a waiting select its value, and the select a cell its first bound | `Solving::fix_scope` |
 | at an input's end every scheme has closed: a cell that reaches a scheme's variable (a value a named function reads) waits for nothing, and is fixed in order with the rest, so a use waiting on it is paid | `bounds::later`, `Solving::fixable` |
 | a monomorphic function value surviving in an input's bindings or result at its end cannot leave a return-only `Concrete` or `Function` cell undecided: a cell in its return absent from its parameters is refused at the check rather than settled to bottom, while a parameter-bounded builtin held as a value stays accepted | `Solving::cells`, `settle::settle_input` |
-| a waiting use (a held choice, a select, a `?` or `$`, a chain) is paid after any other whose result flows into what it reads; `Order::Reach` uses and non-waiting cells fix to a fixed point before escalating step by step through `Order::Flow`, `Order::Free` (restricted to source SCCs of `fed_by`, breaking ties by source position), `place_multi_held`, and forced cells | `Solving::fix_scope`, `fix_pending`, `pick_free_source_scc`, `fed_by` |
+| a waiting use (a held choice, a select, a `?` or `$`) is paid after any other whose result flows into what it reads; `Order::Reach` uses and non-waiting cells fix to a fixed point before escalating step by step through `Order::Flow`, `Order::Free` (restricted to source SCCs of `fed_by`, breaking ties by source position), `place_multi_held`, and forced cells | `Solving::fix_scope`, `fix_pending`, `pick_free_source_scc`, `fed_by` |
 | a join cell downstream of an undecided type-directed (`made_at`) feeder is deferred in `fix_cells` past `ready_flowing` and `empty` so the feeder fixes by what is asked of it first; `Solving::fixed` walks upward through downstream join cells without forcing sibling lower bounds | `Solving::fix_cells`, `reaching_undecided`, `Solving::constrains_by_siblings`, `Solving::fixed` |
 | distinct recursive typedefs whose bodies are identical (at any polarity) or disjoint-head strict-subset unions (at covariant self-reference polarity) compare by parameter variance instead of unfolding; divergent recursive pairs hit a per-`(def_a, def_b)` `WALK_PAIRS` expansion cap rather than exhausting memory | `variance::bodies_embed`, `Solving::unfolded`, `Holds::expanded` |
 | type-mismatch refusals print generated open cells at their lower bounds while keeping user-written variable names intact | `Solving::at_lower_bound`, `Solving::unfolded` |
@@ -229,14 +226,14 @@ ok let f = 'a: Discernible |o: ['a, null], v: 'a| select o { null => false, x =>
 ok let c = ["a", "b"]; let r = Collection::fold(c, 0, never()); 0
 ok type T0 = Any; let n: T0 = 1; let m = {n => 1, |k| k * 2 => 2}; map::len(m)
 ok let x = never(); let a = ([x, [x, 1]], 2 - { let t = x; t }); 0
-no "used as i64 and as string, and no value is both" let x = never(); let y: i64 = x; let z: string = x; 0
-no "used as string and as Number, and no value is both" let f = 'b: Number, 'c: string |x0: 'c, x1: 'b| 0; let v = never(); f(v, v)
+ok let x = never(); let y: i64 = x; let z: string = x; 0
+ok let f = 'b: Number, 'c: string |x0: 'c, x1: 'b| 0; let v = never(); f(v, v)
 ok (|v| -> [i64, Error<`Oops>] select v { 1 => error(`Oops), _ => v }); 0
 ok let a = []; let b: Array<i64> = a; array::len(array::push(a, "s"))
-no "used as i64 and as string, and no value is both" let a = []; let b: Array<i64> = a; let c: Array<string> = a; 0
+ok let a = []; let b: Array<i64> = a; let c: Array<string> = a; 0
 ok let a = never(); let g = |x: i64| a; array::find_map(a, g); 0
 ok let v = never(); let g = |o: Option<'a>| 0; (g(v), str::len(v)); 0
-no "used as [i64, null] and as string, and no value is both" let v = never(); let g = |o: [i64, null]| 0; (g(v), str::len(v)); 0
+ok let v = never(); let g = |o: [i64, null]| 0; (g(v), str::len(v)); 0
 ok let x = never(); let f = |i| array::map([0, x], |j| x); let r = array::map([2], f); 1
 ok let s = json::read("1")$; let u = { let t = s; t } + 1; (u, once(s))
 no "i64 does not contain string" let k = |p: {f: fn(x: i64) -> i64}| 0; let s = {f: |x| x}; let t = {a: s, b: seqq 1 { k(s) }}; t.a.f("x")
@@ -264,7 +261,7 @@ ok let f = |x| [<1>] == { let t = [<x>]; t }; (f(1), f(2))
 no "cannot compare List<i64> with List<string>" let f = |x| [<1>] == { let t = [<x>]; t }; f("a")
 ok let f = |x, y| cast<[i64, duration]>("3.0")$ == { let t = [<0, x>]; t }; 1
 ok let x = never(); type T = [i64, null]; let p: T = x; let r = [10, 20][-x]$; 3
-no "used as T and as" let x = never(); type T = [string, null]; let p: T = x; let r = [10, 20][-x]$; 3
+ok let x = never(); type T = [string, null]; let p: T = x; let r = [10, 20][-x]$; 3
 no "nothing matches `Done(_)" let s = select { let t = `Done({ 1; 0; }); t } { error as e => 1, null as _ => 2 }; 5
 no "nothing matches `Done(_)" let s = select `Done({ 1; 0; }) { error as e => 1, null as _ => 2 }; 5
 ok let s = select { let t = `Done({ 1; 0; }); t } { `Done(x) => 1, null as _ => 2 }; 5
@@ -284,7 +281,8 @@ no "cannot compute with [i64, f64]" let y = never(); let t = |x| x + y; y <- 1; 
 ok let y = array::iter(never()); let t = |x| x + y; let m = array::map([1], y); 42
 ok let y = array::iter(never()); let m = array::map([1], y); let t = |x| x + y; 42
 no "does not contain i64" let y = array::iter(never()); let m = array::map([1], y); let t = |x| x + y; t(1)
-no "nothing can be passed for it" let t = |x| { let g = |z| z + x; x(1) }; 42
+ok let t = |x| { let g = |z| z + x; x(1) }; 42
+no "does not contain i64" let t = |x| { let g = |z| z + x; x(1) }; t(1)
 ok let f = |acc, v| select { let t = v; t } % 2 { 0 => v, _ => acc }; let m = { let z = 1; { let q = f; q } }; 7
 ok let rec f = |x: i64| select x > 5 { true => (|v| f(v))(x - 1), false => x }; f(8)
 no "i64 does not contain string" let a: Array<i64> = [10, 20]; let r = &mut a; let s = &mut (*r)[0]; *s <- "kiwi"; a

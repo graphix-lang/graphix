@@ -11,7 +11,7 @@ use crate::{
     format_with_flags,
     fusion::{
         self,
-        emit::{BodyCx, CompiledExpr, KernelType, QopSink, emit_qop_node},
+        emit::{BodyCx, CompiledExpr, QopSink, emit_qop_node},
         fuse,
     },
     image::{
@@ -23,19 +23,17 @@ use crate::{
     typ::{Type, bounds},
     wrap,
 };
-use ahash::AHashSet;
 use anyhow::{Result, anyhow, bail};
 use arcstr::{ArcStr, literal};
 use compact_str::{CompactString, format_compact};
 use enumflags2::BitFlags;
 use netidx_core::pack::{Pack, PackError};
 use netidx_value::{Typ, Value};
-use poolshark::local::LPooled;
 use std::{
     fmt,
     sync::{
         OnceLock,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
 };
 use triomphe::Arc;
@@ -134,12 +132,10 @@ fn chain_site_and_error(e: &Value) -> Option<(CompactString, Value)> {
 }
 
 /// What every raise at one `?` site writes alike, built at its first
-/// raise: the chain link's `ori` and `pos`, the site's `NullError`, and
-/// whether what it raises is a chain the raise extends.
+/// raise: the chain link's `ori` and `pos`, and the site's `NullError`.
 #[derive(Debug, Default)]
 pub(crate) struct SiteValues {
     values: OnceLock<[Value; 3]>,
-    extends: OnceLock<bool>,
 }
 
 impl SiteValues {
@@ -157,17 +153,11 @@ impl SiteValues {
         self.get(spec)[2].clone()
     }
 
-    /// `e`, a value of `raised`, raised at `spec`: the next link of its
-    /// chain when `raised` is chains, else the first link of a new one.
-    fn wrap_error(&self, env: &Env, raised: &Type, spec: &Expr, e: Value) -> Value {
+    /// `e`, raised at `spec`: the next link of its chain when `extends` is
+    /// true (the `?` site flattened a visibly typed `ErrChain`), else the
+    /// first link of a new chain.
+    fn wrap_error(&self, extends: bool, spec: &Expr, e: Value) -> Value {
         let [ori, pos, _] = self.get(spec);
-        let extends = *self.extends.get_or_init(|| match raised_chain(env, raised) {
-            Ok(chain) => chain.is_some(),
-            Err(err) => {
-                report_failure!(&format_compact!("{}: {err}", diagnostic_site(spec)));
-                false
-            }
-        });
         let (cause, error) = match extends.then(|| chain_error(&e)).flatten() {
             Some(error) => (e, error),
             None => (Value::Null, e),
@@ -1100,23 +1090,22 @@ macro_rules! report_ignored {
 }
 pub(crate) use report_ignored;
 
-/// Deliver a `?`'s raw error payload `e`, a value of `raised`, to
-/// `handler` on behalf of the `?` at `spec` under `own_top`. The one handler path, shared by
-/// `Qop::update` and the fused kernel's delivery drain. The error is
-/// stored as any write is: a same-top delivery lands in this cycle's
-/// event, a cross-top one or a second one this cycle goes through
-/// `rt.set_var`.
+/// Deliver a `?`'s raw error payload `e` to `handler` on behalf of the `?`
+/// at `spec` under `own_top`. The one handler path, shared by `Qop::update`
+/// and the fused kernel's delivery drain. The error is stored as any write
+/// is: a same-top delivery lands in this cycle's event, a cross-top one or a
+/// second one this cycle goes through `rt.set_var`.
 pub(crate) fn deliver_error(
     ctx: &mut ExecCtx<'_>,
     handler: &ErrorHandler,
     own_top: ExprId,
     spec: &Expr,
-    raised: &Type,
+    extends: bool,
     values: &SiteValues,
     e: Value,
 ) {
     let (id, handler_top) = handler.id();
-    let e = values.wrap_error(&ctx.env, raised, spec, e);
+    let e = values.wrap_error(extends, spec, e);
     let v = Value::Error(e.into());
     if handler_top != own_top || ctx.event.variables.contains_key(&id) {
         ctx.rt.set_var(id, v)
@@ -1125,65 +1114,21 @@ pub(crate) fn deliver_error(
     }
 }
 
-/// What the errors of `t` carry, the union of their payloads, or `None`
-/// when `t` holds no error.
-fn raised_payload(env: &Env, t: &Type) -> Result<Option<Type>> {
-    fn walk(
-        env: &Env,
-        t: &Type,
-        payloads: &mut Vec<Type>,
-        seen: &mut AHashSet<Type>,
-    ) -> Result<()> {
-        crate::stack::ensure_sufficient(|| {
-            t.with_deref(|t| match t {
-                None => Ok(()),
-                Some(t @ Type::Ref(_)) => {
-                    if !seen.insert(t.clone()) {
-                        return Ok(());
-                    }
-                    walk(env, &t.lookup_ref_peek(env)?, payloads, seen)
-                }
-                Some(Type::App(c, x)) => {
-                    let filled = c.with_deref(|c| match c {
-                        None | Some(Type::TVar(_)) => None,
-                        Some(c) => c.fill_hole(x),
-                    });
-                    match filled {
-                        Some(body) => walk(env, &body, payloads, seen),
-                        None => Ok(()),
-                    }
-                }
-                Some(Type::Set(ts)) => {
-                    ts.iter().try_for_each(|t| walk(env, t, payloads, seen))
-                }
-                Some(Type::Error(payload)) => Ok(payloads.push(
-                    payload
-                        .with_deref(|t| t.cloned())
-                        .unwrap_or_else(|| (**payload).clone()),
-                )),
-                Some(Type::Primitive(p)) if p.contains(Typ::Error) => {
-                    Ok(payloads.push(Type::Any))
-                }
-                Some(_) => Ok(()),
-            })
-        })
-    }
-    let mut payloads: LPooled<Vec<Type>> = LPooled::take();
-    let mut seen: LPooled<AHashSet<Type>> = LPooled::take();
-    walk(env, t, &mut payloads, &mut seen)?;
-    Ok(match payloads.len() {
-        0 => None,
-        1 => payloads.pop(),
-        _ => Some(Type::Set(GcSlice::from_iter(payloads.drain(..)))),
-    })
+/// Whether a `?` site extends a visibly typed `ErrChain` rather than wrapping
+/// a new chain. Deferred `?` sites share an atomic flag filled when `fix_scope`
+/// resolves the strip.
+#[derive(Debug, Clone)]
+pub(crate) enum QopExtends {
+    Fixed(bool),
+    Deferred(Arc<AtomicBool>),
 }
 
-/// The error type of the chains `raised` raises when it raises nothing
-/// else.
-fn raised_chain(env: &Env, raised: &Type) -> Result<Option<Type>> {
-    match raised_payload(env, raised)? {
-        Some(payload) => payload.chain_error_type(env),
-        None => Ok(None),
+impl QopExtends {
+    pub(crate) fn is_true(&self) -> bool {
+        match self {
+            Self::Fixed(b) => *b,
+            Self::Deferred(slot) => slot.load(Ordering::Relaxed),
+        }
     }
 }
 
@@ -1194,8 +1139,8 @@ pub struct QopSite {
     pub(crate) handler: ErrorHandler,
     pub own_top: ExprId,
     pub spec: Arc<Expr>,
-    /// What the site raises: the operand's type, or `NullError`'s.
-    pub raised: KernelType,
+    /// Whether this `?` site extends a visibly typed `ErrChain`.
+    pub extends: bool,
     pub(crate) values: SiteValues,
 }
 
@@ -1258,23 +1203,29 @@ pub struct Qop {
     pub n: Node,
     pub(crate) strip: Strip,
     pub(crate) mode: QopMode,
-    /// What a raise carries ([`Self::raised_typ`]).
-    raised: Type,
+    /// Whether this `?` site extends a visibly typed `ErrChain`.
+    pub(crate) extends: QopExtends,
     /// An instance whose strip its definition decided.
     of_definition: bool,
     resident: TagValue,
 }
 
 impl Qop {
-    fn with(spec: Arc<Expr>, typ: Type, n: Node, strip: Strip, mode: QopMode) -> Node {
-        let raised = Self::raised_typ(strip, &n);
+    fn with(
+        spec: Arc<Expr>,
+        typ: Type,
+        n: Node,
+        strip: Strip,
+        mode: QopMode,
+        extends: bool,
+    ) -> Node {
         Node::new(Self {
             spec,
             typ,
             n,
             strip,
             mode,
-            raised,
+            extends: QopExtends::Fixed(extends),
             of_definition: false,
             resident: TagValue::phantom(),
         })
@@ -1289,7 +1240,8 @@ impl Qop {
         let n = decode_node(ctx, buf)?;
         let strip = Strip::decode(buf)?;
         let mode = QopMode::decode(buf)?;
-        Ok(Self::with(spec, typ, n, strip, mode))
+        let extends = bool::decode(buf)?;
+        Ok(Self::with(spec, typ, n, strip, mode, extends))
     }
 
     pub(crate) fn compile(
@@ -1307,7 +1259,8 @@ impl Qop {
         };
         let typ = Type::empty_tvar();
         let strip = Strip::Error;
-        Ok(Self::with(spec, typ, n, strip, mode))
+        let extends = matches!(spec.kind, ExprKind::Rethrow(_));
+        Ok(Self::with(spec, typ, n, strip, mode, extends))
     }
 
     pub(crate) fn check_unhandled(
@@ -1355,17 +1308,8 @@ impl Qop {
     fn strip_of(&mut self, env: &Env, t: &Type) -> Result<()> {
         if let Some(strip) = Strip::by_bounds(env, t, self.raises())? {
             self.strip = strip;
-            self.raised = Self::raised_typ(self.strip, &self.n)
         }
         Ok(())
-    }
-
-    /// The type of what a raise here carries.
-    fn raised_typ(strip: Strip, n: &Node) -> Type {
-        match strip {
-            Strip::Error => n.typ().clone(),
-            Strip::Null => NULL_ERR.clone(),
-        }
     }
 
     /// The handler a raise here goes to and the top this node lives under.
@@ -1411,6 +1355,9 @@ impl Update for Qop {
 
     fn typecheck1(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         wrap!(self.n, self.n.typecheck1(ctx))?;
+        if let QopExtends::Deferred(slot) = &self.extends {
+            self.extends = QopExtends::Fixed(slot.load(Ordering::Relaxed));
+        }
         // an operand the check decided after this node was checked says
         // what goes only now
         if !self.of_definition && !matches!(self.spec.kind, ExprKind::Rethrow(_)) {
@@ -1426,7 +1373,8 @@ impl Update for Qop {
         self.typ.encode(buf)?;
         self.n.image_encode(buf)?;
         self.strip.encode(buf)?;
-        self.mode.encode(buf)
+        self.mode.encode(buf)?;
+        self.extends.is_true().encode(buf)
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
@@ -1434,7 +1382,7 @@ impl Update for Qop {
         if ctx.control.interrupted() {
             return self.resident.ride();
         }
-        let (spec, mode, raised) = (&self.spec, &self.mode, &self.raised);
+        let (spec, mode, extends) = (&self.spec, &self.mode, self.extends.is_true());
         strip_production(self.strip, tv, &mut self.resident, |v| match mode {
             QopMode::Raise { handler, top_id, values, .. } => {
                 let e = match v {
@@ -1444,7 +1392,7 @@ impl Update for Qop {
                 match handler {
                     Some(handler) => {
                         handler.raise(ctx);
-                        deliver_error(ctx, handler, *top_id, spec, raised, values, e);
+                        deliver_error(ctx, handler, *top_id, spec, extends, values, e);
                     }
                     None => report_failure!(&unhandled_msg(&diagnostic_site(spec), &e)),
                 }
@@ -1528,7 +1476,15 @@ impl Update for Qop {
         }
         let (strip, left) = wrap!(self, strip_typ(ctx, op, self.n.typ(), decided))?;
         self.strip = strip;
-        self.raised = Self::raised_typ(strip, &self.n);
+        let extends = if matches!(self.spec.kind, ExprKind::Rethrow(_)) {
+            true
+        } else if let Some(ext) = types.qop_extends(self.spec.id) {
+            ext
+        } else {
+            self.raises()
+                && bounds::strip(&ctx.env, self.n.typ(), true).is_ok_and(|(_, _, e)| e)
+        };
+        self.extends = QopExtends::Fixed(extends);
         // where the definition's check left this node no row, its type is
         // what the strip leaves of the operand
         if !row && !bounds::take(&self.typ, &left) {
@@ -1562,7 +1518,7 @@ impl Update for Qop {
                     handler: handler.clone(),
                     own_top: *top_id,
                     spec: self.spec.clone(),
-                    raised: KernelType::new(&self.raised),
+                    extends: self.extends.is_true(),
                     values: SiteValues::default(),
                 })?;
                 match strip {
@@ -2037,6 +1993,7 @@ impl Qop {
         let handler = self.handler().and_then(|h| handler_target_type(env, h));
         let sealed = self.handler().is_some_and(|h| h.sealed());
         if matches!(self.spec.kind, ExprKind::Rethrow(_)) {
+            self.extends = QopExtends::Fixed(true);
             return match handler {
                 Some(h) => h
                     .check_contains(env, self.n.typ())
@@ -2069,7 +2026,9 @@ impl Qop {
         match self.n.typ().with_deref(|t| t.cloned()) {
             Some(t) if bounds::strippable(env, &t, payload.is_some())? => {
                 self.strip_of(env, &t)?;
-                let (left, payloads) = bounds::strip(env, &t, payload.is_some())?;
+                let (left, payloads, extends) =
+                    bounds::strip(env, &t, payload.is_some())?;
+                self.extends = QopExtends::Fixed(extends);
                 for (p, to) in
                     payloads.iter().flat_map(|p| payload.iter().map(move |to| (p, to)))
                 {
@@ -2082,7 +2041,12 @@ impl Qop {
             }
             _ => {
                 let (operand, out) = (self.n.typ().clone(), self.typ.clone());
-                super::solving(|s| s.hold_strip(operand, out, payload));
+                let slot = payload.is_some().then(|| Arc::new(AtomicBool::new(false)));
+                self.extends = match &slot {
+                    Some(s) => QopExtends::Deferred(s.clone()),
+                    None => QopExtends::Fixed(false),
+                };
+                super::solving(|s| s.hold_strip(operand, out, payload, slot));
                 Ok(())
             }
         }

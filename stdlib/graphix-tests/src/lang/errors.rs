@@ -817,7 +817,7 @@ run!(raise_wraps_a_chain_lookalike, r#"
 }; FuseExpect::Jit);
 
 run!(
-    raise_extends_a_struct_that_fits_a_chain,
+    raise_wraps_a_struct_that_fits_a_chain,
     r#"
 {
     let o = never();
@@ -825,11 +825,35 @@ run!(
     let pos = {line: i32:7, column: i32:9};
     {
         catch(e) o <- (
+            (e.0).error.error,
+            (e.0).cause,
+            (e.0).error.pos.line
+        );
+        error({cause: null, error: 20, ori, pos})?
+    };
+    o
+}
+"#,
+    |v: Result<&Value>| {
+        matches!(v, Ok(v) if v.to_string() == "[i64:20, null, i32:7]")
+    }
+);
+
+run!(
+    raise_extends_an_annotated_errchain,
+    r#"
+{
+    let o = never();
+    let ori = {parent: null, source: `Vfs("x"), text: "t"};
+    let pos = {line: i32:7, column: i32:9};
+    let c: ErrChain<i64> = {cause: null, error: 20, ori, pos};
+    {
+        catch(e) o <- (
             (e.0).error,
             select (e.0).cause { null => i32:0, c => c.pos.line },
             (e.0).pos.line != i32:7
         );
-        error({cause: null, error: 20, ori, pos})?
+        error(c)?
     };
     o
 }
@@ -960,12 +984,11 @@ run!(generic_error_raises, GENERIC_ERROR_RAISES, |v: Result<&Value>| {
     format!("{}", v.unwrap()).contains(r#"["error", "Neg"]"#)
 });
 
-// A chain raised again through a generic `?` keeps its type, as the run
-// time extends it rather than nesting it, and its history: the first
-// raise is the new link's cause.
+// A chain raised again through a visibly ErrChain-typed `?` extends the chain
+// rather than nesting it: the first raise is the new link's cause.
 const GENERIC_RERAISE_KEEPS_THE_CHAIN: &str = r#"
 {
-    let must = |r: Result<i64, 'e>| -> i64 r?;
+    let must = |r: Result<i64, ErrChain<'e>>| -> i64 r?;
     let inner = |x: i64| -> i64 select x { 0 => error(`Zero)?, x => x };
     let relay = |x: i64| -> [i64, Error<ErrChain<`Zero>>] {
         let r: [i64, Error<ErrChain<`Zero>>] = never();
@@ -987,12 +1010,12 @@ run!(generic_reraise_keeps_the_chain, GENERIC_RERAISE_KEEPS_THE_CHAIN, |v: Resul
     s.starts_with(r#"error:[["cause", [["cause", null], ["error", "Zero"]"#)
 });
 
-// A generic re-raise extends the chain it is given: its error is the first
-// raise's, typed so where the payload is decided.
+// A re-raise visibly typed ErrChain<'e> extends the chain: its error is the
+// first raise's.
 run!(
     generic_reraise_reads_the_first_error,
     r#"{
-    let must = |r: Result<i64, 'e>| -> i64 r?;
+    let must = |r: Result<i64, ErrChain<'e>>| -> i64 r?;
     let inner = |x: i64| -> i64 select x { 0 => error(`Zero)?, x => x };
     let relay = |x: i64| -> [i64, Error<ErrChain<`Zero>>] {
         let r: [i64, Error<ErrChain<`Zero>>] = never();
@@ -1007,8 +1030,11 @@ run!(
 }"#,
     prints(r#""zero""#)
 );
+
+// Raising through an opaque error variable `'e` wraps `'e` into a new ErrChain
+// layer without flattening, matching its static type `ErrChain<ErrChain<`Zero>>`.
 run!(
-    generic_reraise_error_is_not_a_chain,
+    generic_reraise_over_opaque_var_wraps_chain,
     r#"{
     let must = |r: Result<i64, 'e>| -> i64 r?;
     let inner = |x: i64| -> i64 select x { 0 => error(`Zero)?, x => x };
@@ -1021,22 +1047,20 @@ run!(
     let out: ErrChain<`Zero> = never();
     catch(e) out <- e.0.error;
     must(relay(0));
-    out
+    select out.error { `Zero => "zero" }
 }"#,
-    refused("type mismatch ErrChain<`Zero> does not contain `Zero");
-    FuseExpect::None
+    prints(r#""zero""#);
+    FuseExpect::Jit
 );
 
-// Inside its definition, the error of a chain raised over a declared
-// variable is not known: a call that makes the variable a chain gets that
-// chain extended. A bound no chain meets says it.
+// Raising an unconstrained declared variable is parametric: it always wraps.
 run!(
-    chain_error_over_a_declared_variable_is_refused,
+    chain_error_over_a_declared_variable_is_parametric,
     r#"{
     let f = |x: 'a| -> 'a { let r: 'a = never(); catch(e) r <- e ~ e.0.error; error(x)?; r };
     f(1)
 }"#,
-    refused("the error of a chain raised over 'a is not known here");
+    prints("i64:1");
     FuseExpect::None
 );
 run!(
@@ -1049,20 +1073,19 @@ run!(
     FuseExpect::None
 );
 
-// A struct of a chain's fields over variables is a chain at some calls and
-// not at others, so what raising it makes is not known in its definition.
+// A structural lookalike struct over variables wraps rather than extending.
 run!(
-    raise_of_a_chain_shaped_struct_over_variables_is_refused,
+    raise_of_a_chain_shaped_struct_over_variables_wraps,
     r#"{
     let relay = |x: {cause: 'c, error: 'a, ori: 'o, pos: 'p}| -> ['c, null] {
-        let r: ['c, null] = null;
+        let r: ['c, null] = never();
         catch(e) r <- e ~ e.0.error.cause;
         error(x)?;
         r
     };
     relay({cause: 5, error: {cause: 1, error: 2, ori: 3, pos: 4}, ori: true, pos: null})
 }"#,
-    refused("whether this raises an error chain is not known here");
+    is(Value::I64(5));
     FuseExpect::None
 );
 
@@ -1725,7 +1748,7 @@ fn two_raised_cells_beside_named_tags(n: usize, arms: &str) -> String {
 run!(
     one_name_behind_a_wrapper_past_the_pair_budget_raises_both_cells_missing_arm_refused,
     two_raised_cells_beside_named_tags(1100, "`L(`A) => 1"),
-    refused("missing match cases: nothing matches `R(`B)");
+    refused("missing match cases: nothing matches `R('b)");
     FuseExpect::None
 );
 

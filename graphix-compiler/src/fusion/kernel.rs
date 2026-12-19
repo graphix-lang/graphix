@@ -584,7 +584,7 @@ impl Update for FusedKernel {
                     handler,
                     top,
                     &site.spec,
-                    &site.raised.typ,
+                    site.extends,
                     &site.values,
                     (*e).clone(),
                 );

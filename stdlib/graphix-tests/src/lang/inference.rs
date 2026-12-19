@@ -256,6 +256,14 @@ async fn transitive_bound_narrowing_in_unmade_cells() -> Result<()> {
             let _ = f(0);
             42
         }"#,
+        r#"{
+            let f = |x| {
+                let a: fn(i64) -> i64 = x;
+                x > x
+            };
+            let _ = f;
+            42
+        }"#,
     ];
     for src in accepted {
         let v =
@@ -269,7 +277,7 @@ async fn transitive_bound_narrowing_in_unmade_cells() -> Result<()> {
                     let a: fn(i64) -> i64 = x;
                     x > x
                 };
-                f
+                f(|n| n)
             }"#,
             "must be Ordered here",
         ),
@@ -528,16 +536,15 @@ async fn statement_order_and_monotonicity_pins() -> Result<()> {
         assert!(err.contains("pattern string will never match"), "{src}: {err}");
     }
 
-    // Contradictory demands on an unmade empty cell remain refused as sibling writes are added.
+    // Unannotated empty cells are bottom regardless of sibling writes.
     for src in [
         r#"{ let v = never(); let c = never(); c <- v; let p: i64 = c; let q: string = v; 0 }"#,
         r#"{ let v = never(); let c = never(); c <- v; c <- 1; let p: i64 = c; let q: string = v; 0 }"#,
         r#"{ let v = never(); let c = never(); c <- v; c <- 1; c <- json::read("1")$; let p: i64 = c; let q: string = v; 0 }"#,
     ] {
-        let err = eval_modes(src, crate::TEST_REGISTER)
-            .await?
-            .expect_err("contradictory demands through c must stay refused");
-        assert!(err.contains("no value is both"), "{src}: {err}");
+        let v =
+            eval_modes(src, crate::TEST_REGISTER).await?.map_err(anyhow::Error::msg)?;
+        assert_eq!(v, Value::I64(0), "{src}");
     }
     Ok(())
 }

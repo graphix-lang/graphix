@@ -452,8 +452,8 @@ fn unmade_cell_stays_bottom_while_checking_transitive_ordered_bound() {
     s.finish(&env).unwrap();
     assert_eq!(fixed(&x), "_");
 
-    // When no member satisfies the transitive predicate on a non-copied
-    // unmade cell, fixing must still refuse the contradictory demand.
+    // Under B4, unmade empty cells are uniformly `⊥ <: T` and never check
+    // upper bounds against one another.
     let mut s = Solving::default();
     let ((x, tx), (join, tj), (ret, tr)) = (var("x"), var("join"), var("ret"));
     s.track(&x);
@@ -463,7 +463,8 @@ fn unmade_cell_stays_bottom_while_checking_transitive_ordered_bound() {
     s.constrain(&env, &tx, &tj).unwrap();
     s.constrain(&env, &tx, &tr).unwrap();
     s.constrain(&env, &tr, &parsed(&env, "fn(y: i64) -> i64")).unwrap();
-    assert!(s.finish(&env).is_err());
+    s.finish(&env).unwrap();
+    assert_eq!(fixed(&x), "_");
 }
 
 #[test]
@@ -603,10 +604,9 @@ fn waiting_select_pattern_bindings_quantify_for_each_instance() {
 }
 
 #[test]
-fn absorb_shifts_select_and_routed_uses_across_cells_chains_and_kept() {
-    use super::{Chained, Kept, known_mut, uses};
+fn absorb_shifts_select_and_routed_uses_across_cells_and_kept() {
+    use super::{Kept, known_mut, uses};
     use select::{Arm, Pat};
-    let (env, _) = typed(&[], "null");
     let mut outer = Solving::default();
     let outer_id = outer
         .select(vec![Arm { pat: Pat::Any(None), guarded: false }], ArcStr::from("outer"));
@@ -625,7 +625,6 @@ fn absorb_shifts_select_and_routed_uses_across_cells_chains_and_kept() {
         k.uses.push((Use::Routed(task_id, tmpl.clone()), false, None));
         k.uses.push((Use::Routed(usize::MAX, tmpl.clone()), false, None));
     });
-    task.chains.push((Chained::Read(Use::Select(task_id), parsed(&env, "i64")), None));
     task.kept.push((
         kept_cell.clone(),
         Kept::Use(Use::Routed(task_id, tmpl.clone()), false, None),
@@ -648,7 +647,6 @@ fn absorb_shifts_select_and_routed_uses_across_cells_chains_and_kept() {
         })
         .collect();
     assert_eq!(kept_ids, vec![1]);
-    assert!(matches!(&outer.chains[0].0, Chained::Read(Use::Select(1), _)));
 }
 
 #[test]
@@ -815,7 +813,7 @@ fn labeled_call_on_open_cell_respects_function_subtyping_against_upper_bound() {
         );
     }
 
-    // Positional arity conflict against upper bound is refused immediately.
+    // Positional arity conflict is refused when a matching function arrives.
     {
         let mut s = Solving::default();
         let (_, tg) = var("g");
@@ -833,7 +831,8 @@ fn labeled_call_on_open_cell_respects_function_subtyping_against_upper_bound() {
             out: tr2,
             throws: te2,
         };
-        assert!(s.watch(&env, &tg, too_many).is_err());
+        s.watch(&env, &tg, too_many).unwrap();
+        assert!(s.constrain(&env, &parsed(&env, "fn(x: i64) -> i64"), &tg).is_err());
     }
 
     // Demand-fixed Function cell checks unmet Use::Call when fixed.
@@ -878,7 +877,7 @@ fn trying_rolls_back_met_use_made_demanded() {
     let ok = s.trying(false, |s| {
         let _ = s.write(&w, Kept::Made);
         let _ = s.write(&w, Kept::Demanded);
-        s.constrain(&env, &tw, &parsed(&env, "&mut i64"))?;
+        s.constrain(&env, &parsed(&env, "&mut i64"), &tw)?;
         s.watch(
             &env,
             &tw,
@@ -896,9 +895,9 @@ fn trying_rolls_back_met_use_made_demanded() {
     assert!(!is_made(&w));
     assert!(!demanded(&w));
 
-    // After rollback, an incompatible upper bound is still rejected by the
+    // After rollback, an incompatible lower bound is still rejected by the
     // restored unmet `Use::Write`.
-    assert!(s.constrain(&env, &tw, &parsed(&env, "&mut string")).is_err());
+    assert!(s.constrain(&env, &parsed(&env, "&mut string"), &tw).is_err());
 }
 
 #[test]
@@ -1079,39 +1078,6 @@ fn contract_passthrough_keeps_chained_wrappers_constant_size() {
     let call = parsed(&env, "fn(x: i64) -> i64");
     s.constrain(&env, &inst, &call).unwrap();
     s.finish(&env).unwrap();
-}
-
-#[test]
-fn meetable_all_scales_on_deep_chain_and_catches_conflict() {
-    let (env, _) = typed(&[], "null");
-    // Deep chain with uniform bound `Number` checks quickly and succeeds.
-    let mut s = Solving::default();
-    let m0 = s.mark();
-    let num = parsed(&env, "[i64, f64]");
-    let vars: Vec<(TVar, Type)> =
-        (0..500).map(|i| var_at(&format!("_v{i}"), 1)).collect();
-    for w in vars.windows(2) {
-        s.constrain(&env, &w[0].1, &w[1].1).unwrap();
-        s.constrain(&env, &w[0].1, &num).unwrap();
-    }
-    let f = over(&env, "fn(x: 'a) -> 'b", &[("a", &vars[0].1), ("b", &vars[499].1)]);
-    s.generalize(&env, &f, 0, m0).unwrap();
-
-    // Adding a conflicting bound at the end is still refused with the exact error.
-    let mut s = Solving::default();
-    let m1 = s.mark();
-    let vars: Vec<(TVar, Type)> = (0..50).map(|i| var_at(&format!("_c{i}"), 1)).collect();
-    for w in vars.windows(2) {
-        s.constrain(&env, &w[0].1, &w[1].1).unwrap();
-    }
-    s.constrain(&env, &vars[10].1, &parsed(&env, "i64")).unwrap();
-    s.constrain(&env, &vars[40].1, &parsed(&env, "string")).unwrap();
-    let g = over(&env, "fn(x: 'a) -> 'b", &[("a", &vars[0].1), ("b", &vars[49].1)]);
-    let err = s.generalize(&env, &g, 0, m1).unwrap_err().to_string();
-    assert!(
-        err.contains("nothing can be passed for it"),
-        "expected meetable refusal, got: {err}"
-    );
 }
 
 #[test]

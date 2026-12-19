@@ -997,7 +997,6 @@ impl Solving {
                 self.has_type_directed = true;
             }
             self.not_made = None;
-            self.empty_above = None;
             n.with_cell(|cell| {
                 let mut c = cell.write();
                 c.lower = lower;

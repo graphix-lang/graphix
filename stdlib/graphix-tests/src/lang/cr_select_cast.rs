@@ -408,9 +408,9 @@ run!(
     FuseExpect::None
 );
 
-// ErrChain seen-set distinguishes distinct unbound TVars in sibling wrappers.
+// Raising over distinct unbound type variables wraps each parametrically.
 run!(
-    errchain_seen_distinguishes_distinct_tvars_refused,
+    errchain_over_distinct_tvars_is_parametric,
     r#"{
     type R<'x> = { e: ErrChain<'x> };
     let unpack = |e: Error<'x>| -> 'x e.0;
@@ -435,8 +435,8 @@ run!(
     };
     g(1, "boom")
 }"#,
-    refused("the error of a chain raised over 'b is not known here");
-    FuseExpect::None
+    prints(r#""boom""#);
+    FuseExpect::Jit
 );
 
 // Recursive typedef leaks_form catches trait-only-bounded TVars and accepts told-apart siblings.

@@ -1,10 +1,10 @@
-use super::uses::{chain_payload, shaped, strippable, undecided_member};
+use super::uses::{shaped, strippable};
 use super::{
-    Added, Asked, CallRole, Cells, Chained, Comparison, Kept, Left, Made, Order, Pending,
-    Polarity, Solving, Use, cells_of, copied, copied_formal, debug, decided, deep,
-    demanded, feeders, fixes, flowing, is_predicate, known, made_at, made_by_type, open,
+    Added, Asked, CallRole, Cells, Comparison, Kept, Left, Made, Order, Pending,
+    Polarity, Solving, Use, cells_of, copied_formal, debug, decided, deep, demanded,
+    feeders, fixes, flowing, is_predicate, known, made_at, made_by_type, open,
     open_cells, placed, quantified, reads_type,
-    relate::{flatten_members, join, join_flows, one_node, stands_for, within_no_error},
+    relate::{join, join_flows, one_node, stands_for, within_no_error},
     shallow, singleton, standing_head, takes, traced_cells, use_outs, uses, with,
 };
 use crate::{
@@ -902,7 +902,7 @@ impl Solving {
     }
 
     fn has_pending(&self) -> bool {
-        !(self.held.is_empty() && self.strips.is_empty() && self.chains.is_empty())
+        !(self.held.is_empty() && self.strips.is_empty())
             || self.selects.iter().any(|x| !x.waiting.is_empty())
     }
 
@@ -941,9 +941,7 @@ impl Solving {
                     pending.chain(self.selects.iter().flat_map(|s| s.waiting.iter()));
                 let pending =
                     pending.chain(self.strips.iter().map(|(operand, ..)| operand));
-                let mut pending: SmallVec<[TVar; 4]> =
-                    pending.flat_map(open_cells).collect();
-                self.chains.iter().for_each(|(c, _)| pending.extend(c.ins(env)));
+                let pending: SmallVec<[TVar; 4]> = pending.flat_map(open_cells).collect();
                 self.held_back(own.chain(pending), min)
             };
             // Each pending use's kind, index, and the cells it gives a value.
@@ -958,13 +956,10 @@ impl Solving {
                     results.push(((Pending::Select, id), self.select_cells(id)))
                 }
             }
-            for (i, (_, out, raised, _)) in self.strips.iter().enumerate() {
+            for (i, (_, out, raised, _, _)) in self.strips.iter().enumerate() {
                 let mut outs = open_cells(out);
                 raised.iter().for_each(|p| outs.extend(open_cells(p)));
                 results.push(((Pending::Strip, i), outs))
-            }
-            for (i, (c, _)) in self.chains.iter().enumerate() {
-                results.push(((Pending::Chain, i), c.outs(self)))
             }
             // everything each one's result reaches
             let mut produced: Vec<((Pending, usize), Cells)> = vec![];
@@ -1028,24 +1023,12 @@ impl Solving {
                         });
                     }
                 }
-                for (i, (operand, _, _, made)) in self.strips.iter().enumerate() {
+                for (i, (operand, _, _, _, made)) in self.strips.iter().enumerate() {
                     let ins = open_cells(operand);
                     if ins.iter().all(|v| self.fixable(&held, v, min)) {
                         candidates.push(FreeCandidate {
                             kind: 2,
                             pending: Pending::Strip,
-                            idx: i,
-                            pos: made_pos(made),
-                            ins,
-                        });
-                    }
-                }
-                for (i, (chained, made)) in self.chains.iter().enumerate() {
-                    let ins = chained.ins(env);
-                    if ins.iter().all(|v| self.fixable(&held, v, min)) {
-                        candidates.push(FreeCandidate {
-                            kind: 3,
-                            pending: Pending::Chain,
                             idx: i,
                             pos: made_pos(made),
                             ins,
@@ -1172,10 +1155,10 @@ impl Solving {
                 if free_pick.is_some_and(|p| p != (2, i)) {
                     continue;
                 }
-                let (operand, out, raised, made) = self.strips[i].clone();
+                let (operand, out, raised, extends, made) = self.strips[i].clone();
                 let ins = open_cells(&operand);
                 // the strip fixes its operand, and with it every cell the
-                // operand holds: a chain's payload another raise still pays
+                // operand holds
                 let mut read = Cells::new();
                 ins.iter().for_each(|v| self.reach(&Type::TVar(v.clone()), &mut read));
                 // what the operand reaches is its to fix
@@ -1198,7 +1181,7 @@ impl Solving {
                             return Err(placed(&made, unknown));
                         }
                     }
-                    self.stripped(env, &deep(&operand), &out, &raised, min)
+                    self.stripped(env, &deep(&operand), &out, &raised, &extends, min)
                         .map_err(|e| placed(&made, e))?;
                     progress = true;
                     if order != Order::Reach {
@@ -1220,47 +1203,12 @@ impl Solving {
                     // waits for no use that gives a part its value: one each
                     // instance decides would hold it past the scheme's close
                     self.strips.swap_remove(i);
-                    self.stripped(env, &shape, &out, &raised, min)
+                    self.stripped(env, &shape, &out, &raised, &extends, min)
                         .map_err(|e| placed(&made, e))?;
                     progress = true;
                     if order != Order::Reach {
                         return Ok(true);
                     }
-                }
-            }
-            for i in (0..self.chains.len()).rev() {
-                if free_pick.is_some_and(|p| p != (3, i)) {
-                    continue;
-                }
-                let (chained, made) = self.chains[i].clone();
-                let ins = chained.ins(env);
-                if ins.iter().all(|v| self.fixable(&held, v, min))
-                    && free((Pending::Chain, i), &ins)
-                {
-                    self.chains.swap_remove(i);
-                    ins.iter().try_for_each(|v| self.fix(env, v))?;
-                    let met = match &chained {
-                        Chained::Read(u, chain) => self.apply(env, u, chain).map(drop),
-                        Chained::Relation(a, b) => {
-                            match (chain_payload(env, a), chain_payload(env, b)) {
-                                (Some(p), Some(q)) => {
-                                    self.relate_chains(env, a, b, &p, &q, false)
-                                }
-                                _ => self.relate(env, a, b),
-                            }
-                        }
-                    };
-                    met.map_err(|e| placed(&made, e))?;
-                    progress = true;
-                    if order != Order::Reach {
-                        return Ok(true);
-                    }
-                } else if ins.iter().any(quantified) {
-                    let unknown = anyhow!(
-                        "the error of this chain is not known here: what was raised may \
-                         be a chain itself, which the raise extends; annotate it"
-                    );
-                    return Err(placed(&made, unknown));
                 }
             }
             any |= progress;
@@ -1371,15 +1319,10 @@ impl Solving {
                     }
                 }
             }
-            for (_, out, raised, _) in self.strips.iter() {
+            for (_, out, raised, _, _) in self.strips.iter() {
                 for v in
                     open_cells(out).into_iter().chain(raised.iter().flat_map(open_cells))
                 {
-                    self.reach(&Type::TVar(v), &mut waiting)
-                }
-            }
-            for (c, _) in self.chains.iter() {
-                for v in c.outs(self) {
                     self.reach(&Type::TVar(v), &mut waiting)
                 }
             }
@@ -1434,43 +1377,17 @@ impl Solving {
         if !deferred_flowing.is_empty() {
             self.deferred.extend(deferred_flowing.iter().map(|v| v.cell_addr()));
         }
-        let mut above_refs: LPooled<AHashSet<usize>> = LPooled::take();
-        for v in &made_empty {
-            for u in v.cell_above().iter() {
-                for w in open_cells(u) {
-                    above_refs.insert(w.cell_addr());
-                }
-            }
-        }
-        let (isolated_empty, other_empty): (Vec<TVar>, Vec<TVar>) =
-            empty.into_iter().partition(|v| {
-                !above_refs.contains(&v.cell_addr())
-                    && !self.shallow_to_deep.contains_key(&v.cell_addr())
-                    && v.peek(|c| {
-                        c.lower.is_empty()
-                            && c.above.is_empty()
-                            && c.solving.as_ref().is_none_or(|k| {
-                                !k.made
-                                    && k.feeders.is_empty()
-                                    && k.sinks.is_empty()
-                                    && k.uses.is_empty()
-                            })
-                    })
-            });
-        let (made_other, rest_other): (Vec<TVar>, Vec<TVar>) =
-            other_empty.into_iter().partition(|v| made_addrs.contains(&v.cell_addr()));
-        let made_other = topo_order_made(made_other);
+        let (made_empty_list, rest_empty): (Vec<TVar>, Vec<TVar>) =
+            empty.into_iter().partition(|v| made_addrs.contains(&v.cell_addr()));
+        let made_empty_list = topo_order_made(made_empty_list);
         let prev_not_made = self.not_made.replace(unmade_addrs);
-        let prev_empty_above = self.empty_above.replace(LPooled::take());
         let res = (|| -> Result<()> {
-            fixed |= fix_pass(self, isolated_empty)?;
             fixed |= fix_pass(self, ready_flowing)?;
-            fixed |= fix_pass(self, made_other)?;
-            fixed |= fix_pass(self, rest_other)?;
+            fixed |= fix_pass(self, made_empty_list)?;
+            fixed |= fix_pass(self, rest_empty)?;
             Ok(())
         })();
         self.not_made = prev_not_made;
-        self.empty_above = prev_empty_above;
         self.deferred.clear();
         if let Some(prev) = prev_deferred {
             self.deferred = prev;
@@ -1643,8 +1560,7 @@ impl Solving {
             return Ok(());
         }
         let mut open_below: SmallVec<[TVar; 2]> = SmallVec::new();
-        let mut unmade_meet: Option<Type> = None;
-        let r = self.fixed(env, v, &mut open_below, &mut unmade_meet);
+        let r = self.fixed(env, v, &mut open_below);
         self.fixing.remove(&v.cell_addr());
         // one that holds only a cell being fixed around it is what that
         // cell becomes ([`Self::after`])
@@ -1668,9 +1584,6 @@ impl Solving {
         });
         v.with_cell(|c| c.write().set_binding(Some(r.clone())));
         if !matches!(r, Type::Bottom) {
-            self.empty_above = None;
-        }
-        if !matches!(r, Type::Bottom) {
             for i in 0..uses(v).len() {
                 let (u, met, made) = uses(v)[i].clone();
                 if !met
@@ -1678,22 +1591,6 @@ impl Solving {
                     && self.apply(env, &u, &r).map_err(|e| placed(&made, e))?
                 {
                     self.write(v, Kept::Met(i));
-                }
-            }
-        } else if let Some(w) = unmade_meet {
-            let ws = shallow(&w);
-            if !matches!(ws, Type::Bottom | Type::Any | Type::TVar(_)) && !ws.has_free() {
-                for i in 0..uses(v).len() {
-                    let (u, met, made) = uses(v)[i].clone();
-                    if !met
-                        && matches!(
-                            u,
-                            Use::Field { .. } | Use::Index { .. } | Use::With { .. }
-                        )
-                        && self.apply(env, &u, &ws).map_err(|e| placed(&made, e))?
-                    {
-                        self.write(v, Kept::Met(i));
-                    }
                 }
             }
         }
@@ -1718,7 +1615,6 @@ impl Solving {
                 }
                 let Some(lower) = self.record(u, &held, false) else { continue };
                 self.track(u);
-                self.demanded(env, u, &r)?;
                 self.one_at_every_call(u, &[])?;
                 lower.iter().try_for_each(|l| self.relate(env, l, &r))?
             }
@@ -2168,7 +2064,6 @@ impl Solving {
         env: &Env,
         v: &TVar,
         open_below: &mut SmallVec<[TVar; 2]>,
-        unmade_meet: &mut Option<Type>,
     ) -> Result<Option<Type>> {
         // a cell nothing has decided may stay open inside a bound: a
         // holder that shares it can still decide it
@@ -2205,16 +2100,7 @@ impl Solving {
         }
         let single = singleton(v);
         let t = match &flows[..] {
-            [] if single && !self.is_made(v) => Type::Bottom,
-            [] if !self.is_made(v) => {
-                if around.is_none() && !self.deriving {
-                    let w = self.check_unmade_empty(env, v)?;
-                    if !matches!(w, Type::Bottom) {
-                        *unmade_meet = Some(w);
-                    }
-                }
-                Type::Bottom
-            }
+            [] if !self.is_made(v) => Type::Bottom,
             [] => {
                 let says = |env: &Env, u: &Type| {
                     !matches!(u, Type::TVar(_) | Type::Bound(_)) && !u.is_trait_ref(env)
@@ -2300,21 +2186,7 @@ impl Solving {
                         }
                     }
                 }
-                let t = match self.meet(env, &demands) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        let mut asked: SmallVec<[Type; 4]> = SmallVec::new();
-                        for u in demands.iter() {
-                            if !undecided_member(env, u)? {
-                                asked.push(u.clone())
-                            }
-                        }
-                        if asked.len() == demands.len() {
-                            return Err(e);
-                        }
-                        self.meet(env, &asked)?
-                    }
-                };
+                let t = self.meet(env, &demands)?;
                 drop(q_gates);
                 let t = within_no_error(env, t, &predicates)?;
                 // a value a type-directed operation makes takes its type
@@ -2448,140 +2320,6 @@ impl Solving {
             return false;
         }
         made_at(v)
-    }
-
-    /// Validate that an unmade empty cell's written upper bounds have a
-    /// non-empty compatible meet and that at least one member of that meet
-    /// satisfies its predicates.
-    fn check_unmade_empty(&mut self, env: &Env, v: &TVar) -> Result<Type> {
-        let va = v.cell_addr();
-        if self.empty_above.as_ref().is_some_and(|ea| ea.contains(&va)) {
-            return Ok(Type::Bottom);
-        }
-        let says = |env: &Env, u: &Type| {
-            !matches!(u, Type::TVar(_) | Type::Bound(_) | Type::Bottom | Type::Any)
-                && !u.is_trait_ref(env)
-        };
-        let mut written: SmallVec<[Type; 4]> = SmallVec::new();
-        let mut predicates: SmallVec<[Type; 4]> = SmallVec::new();
-        let mut seen_above: LPooled<AHashSet<usize>> = LPooled::take();
-        seen_above.insert(va);
-        let mut above_work: SmallVec<[Type; 4]> = v.cell_above().into_iter().collect();
-        let mut idx = 0;
-        while idx < above_work.len() {
-            let u = above_work[idx].clone();
-            idx += 1;
-            if is_predicate(env, &u) {
-                if !predicates.iter().any(|p| strictly_identical(p, &u)) {
-                    predicates.push(u);
-                }
-            } else if let Type::TVar(c) = &u {
-                let ca = c.cell_addr();
-                if self.empty_above.as_ref().is_some_and(|ea| ea.contains(&ca)) {
-                    continue;
-                }
-                if !c.is_rigid()
-                    && !quantified(c)
-                    && !reads_type(c)
-                    && !singleton(c)
-                    && seen_above.insert(ca)
-                {
-                    above_work.extend(c.cell_above());
-                } else if copied(c) {
-                    for b in c.cell_above() {
-                        if says(env, &b) && !matches!(b, Type::Bottom | Type::Any) {
-                            written.push(b);
-                        }
-                    }
-                }
-            } else if says(env, &u) {
-                written.push(u);
-            }
-        }
-        if written.is_empty() {
-            if predicates.is_empty()
-                && let Some(ea) = &mut self.empty_above
-            {
-                ea.extend(seen_above.iter().copied());
-            }
-            return Ok(Type::Bottom);
-        }
-        let mut q_gates: SmallVec<[crate::typ::tvar::RigidGate; 2]> = SmallVec::new();
-        if written.len() > 1 {
-            for d in written.iter() {
-                let mut cells = SmallVec::new();
-                cells_of(d, false, &mut cells);
-                for c in cells {
-                    if quantified(&c) {
-                        q_gates.push(c.open_rigid());
-                    }
-                }
-            }
-        }
-        let has_quantified = |u: &Type| {
-            let mut cells = SmallVec::new();
-            cells_of(u, true, &mut cells);
-            cells.iter().any(quantified)
-        };
-        let w = match self
-            .meet_in(env, &written, false)
-            .or_else(|_| self.meet_compatible(env, &written))
-        {
-            Ok(t) => t,
-            Err(_) if copied(v) => Type::Bottom,
-            Err(e) => {
-                let mut asked: SmallVec<[Type; 4]> = SmallVec::new();
-                for u in written.iter() {
-                    if !undecided_member(env, u)? && !has_quantified(u) {
-                        asked.push(u.clone());
-                    }
-                }
-                if asked.len() == written.len() {
-                    return Err(e);
-                }
-                self.meet_in(env, &asked, false)
-                    .or_else(|_| self.meet_compatible(env, &asked))?
-            }
-        };
-        drop(q_gates);
-        if matches!(w, Type::Bottom) {
-            return Ok(w);
-        }
-        let is_copied = copied(v);
-        predicates.retain(|p| match p {
-            Type::Bound(Bound::NoError | Bound::Concrete | Bound::Function) => false,
-            p if is_copied && p.is_trait_ref(env) => false,
-            _ => true,
-        });
-        if predicates.is_empty() {
-            return Ok(w);
-        }
-        let w_deep = deep(&w);
-        let members = flatten_members(env, &w_deep)?;
-        if members.is_empty() {
-            return Ok(w);
-        }
-        for m in members.iter() {
-            let mut ok = self.hold(env, &v.name, &predicates, m).is_ok();
-            if ok && !m.has_unbound() {
-                for tr in predicates.iter().filter(|p| p.is_trait_ref(env)) {
-                    if !tr.contains(env, m)? {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-            if ok {
-                return Ok(w);
-            }
-        }
-        self.hold(env, &v.name, &predicates, &w_deep)?;
-        for tr in predicates.iter().filter(|p| p.is_trait_ref(env)) {
-            if let Some(e) = Type::bound_refusal(env, tr, &w_deep, &mut Vec::new()) {
-                return Err(e);
-            }
-        }
-        Ok(w)
     }
 
     /// The type of the type-directed cell `v`, which nothing has flowed into

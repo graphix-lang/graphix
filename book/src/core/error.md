@@ -99,7 +99,9 @@ type ErrChain<'a> = {
 
 This gives the full context of where the error happened, and whether it was
 previously caught and reraised, giving the full history back to the first time
-it was ever raised.
+it was ever raised. Re-raising an error visibly typed `ErrChain<..>` (such as
+a caught error `e?`) extends that chain; raising any other type (including an
+opaque type variable `'e` or a lookalike struct) wraps it in a new `ErrChain`.
 
 The scope is dynamic, not lexical, mirroring exception systems that unwind the
 stack,

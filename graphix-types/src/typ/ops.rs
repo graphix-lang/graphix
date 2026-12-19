@@ -1315,15 +1315,6 @@ impl Type {
                     return Ok(None);
                 }
                 let known = resolved.bindings(params).expect("arity checked");
-                // a raise extends a chain rather than nesting it, so a chain
-                // of a chain is that chain
-                if env.is_core_errchain(&resolved)
-                    && let [payload] = &params[..]
-                    && let Some(error) = payload.chain_error_type(env)?
-                {
-                    let known = resolved.bindings(&[error]).expect("arity checked");
-                    return Ok(Some(def_typ.replace_tvars(&known)));
-                }
                 Ok(Some(def_typ.replace_tvars(&known)))
             }
             t => Ok(Some(t.clone())),
@@ -1339,10 +1330,9 @@ impl Type {
         )))
     }
 
-    /// `E` when every value of this type is a link of an error chain,
-    /// which a raise extends: core's `ErrChain<E>`, a struct of its field
-    /// names that `ErrChain<E>` contains (`E` its `error` field), or a
-    /// union of chains (`E` the union of theirs).
+    /// `E` when every non-bottom member of this type is visibly core's
+    /// `ErrChain<E>` (through bound cells, type aliases, or filled type
+    /// applications), peeling one chain layer to match `wrap_error`.
     pub fn chain_error_type(&self, env: &Env) -> Result<Option<Type>> {
         thread_local! {
             static JUDGING: RefCell<AHashSet<Type>> = RefCell::new(AHashSet::default());
@@ -1372,11 +1362,7 @@ impl Type {
             match self {
                 Type::Ref(tr) => match tr.resolve_peek(env) {
                     Some(r) if env.is_core_errchain(&r) => match &tr.params[..] {
-                        [payload] => Ok(Some(
-                            payload
-                                .chain_error_type(env)?
-                                .unwrap_or_else(|| payload.clone()),
-                        )),
+                        [payload] => Ok(Some(payload.clone())),
                         _ => Ok(None),
                     },
                     _ => match self.lookup_ref_by(env, false, TypeRef::resolve_peek)? {
@@ -1384,23 +1370,6 @@ impl Type {
                         None => Ok(None),
                     },
                 },
-                Type::Struct(fields) => {
-                    const NAMES: [&str; 4] = ["cause", "error", "ori", "pos"];
-                    if fields.len() != NAMES.len()
-                        || !fields.iter().zip(NAMES).all(|((n, _, _), m)| n.as_str() == m)
-                    {
-                        return Ok(None);
-                    }
-                    if fields[0].1.has_free()
-                        || fields[2].1.has_free()
-                        || fields[3].1.has_free()
-                    {
-                        return Ok(None);
-                    }
-                    let error = fields[1].1.clone();
-                    let fits = Type::err_chain(error.clone()).decided_holds(env, self)?;
-                    Ok(fits.then_some(error))
-                }
                 Type::App(c, x) => match Type::app_filled(c, x) {
                     Some(t) => t.chain_error_type(env),
                     None => Ok(None),
