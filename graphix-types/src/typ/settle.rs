@@ -122,28 +122,6 @@ impl TVar {
             }
             return Ok(Ok(Witness::Conjunct(c.clone())));
         }
-        let type_cons: SmallVec<[Type; 4]> = cons
-            .iter()
-            .filter(|c| {
-                !c.is_predicate() && !c.is_trait_ref(env) && !would_cycle_open_tv(self, c)
-            })
-            .cloned()
-            .collect();
-        if type_cons.len() > 1
-            && let Some(m) = super::bounds::meet_types(env, &type_cons)
-            && !would_cycle_open_tv(self, &m)
-        {
-            let mut fits = true;
-            for o in cons.iter() {
-                if !o.decided_holds(env, &m)? {
-                    fits = false;
-                    break;
-                }
-            }
-            if fits {
-                return Ok(Ok(Witness::Conjunct(m)));
-            }
-        }
         Ok(Err(candidates))
     }
 }
@@ -163,17 +141,15 @@ impl FnType {
 }
 
 /// The end of the check of an input (a REPL input, a script, a dynamic
-/// load), over `types`, each paired with whether a later input can reach
-/// it: every open top-level cell of the input's own they reach settles as
-/// a terminal settle does, to ⊥ where nothing bounds it, and is
-/// [`CellFact::Settled`], and surviving monomorphic functions are refused
-/// when a return holds a type-directed cell settled to ⊥. A scheme's cells
-/// stay open, as do a quantifier of a function type they hold and what its
-/// bound reaches: each use copies them. Each part is walked once, whichever
-/// type reaches it first; a refusal comes with the index of that type.
+/// load), over `types`: every open top-level cell of the input's own they
+/// reach settles as a terminal settle does, to ⊥ where nothing bounds it,
+/// and is [`CellFact::Settled`]. A scheme's cells stay open, as do a
+/// quantifier of a function type they hold and what its bound reaches: each
+/// use copies them. Each part is walked once, whichever type reaches it
+/// first; a refusal comes with the index of that type.
 pub fn settle_input(
     env: &Env,
-    types: &[(&Type, bool)],
+    types: &[&Type],
 ) -> std::result::Result<(), (usize, anyhow::Error)> {
     let mut seen: LPooled<AddrSet> = LPooled::take();
     let mut nodes: LPooled<AddrSet> = LPooled::take();
@@ -198,7 +174,7 @@ pub fn settle_input(
                 }
             }
         };
-    for (i, (t, _)) in types.iter().enumerate() {
+    for (i, t) in types.iter().enumerate() {
         reach_new(t, i, &mut seen, &mut nodes, &mut reached);
         collect_quantifiers(t, &mut walked, &mut quantifiers);
     }
@@ -218,31 +194,6 @@ pub fn settle_input(
         if let Some(b) = tv.binding() {
             collect_quantifiers(&b, &mut walked, &mut quantifiers);
             reach_new(&b, i, &mut seen, &mut nodes, &mut reached);
-        }
-    }
-    let mut bottom_td: LPooled<AddrSet> = LPooled::take();
-    for (_, tv) in reached.iter() {
-        if tv.level() == Level::Top
-            && !tv.earlier_task()
-            && !quantifiers.contains_key(&tv.cell_addr())
-            && tv
-                .cell_above()
-                .iter()
-                .any(|p| matches!(p, Type::Bound(Bound::Concrete | Bound::Function)))
-            && tv
-                .binding()
-                .is_some_and(|b| b.with_deref(|t| matches!(t, Some(Type::Bottom))))
-        {
-            bottom_td.insert(tv.cell_addr());
-        }
-    }
-    if !bottom_td.is_empty() {
-        let mut seen: LPooled<AddrSet> = LPooled::take();
-        for (i, (t, survives)) in types.iter().enumerate() {
-            if *survives && let Some(tv) = first_bottom_td(t, &bottom_td, &mut seen) {
-                return super::bounds::refuse_bottom_type_directed(&tv, true)
-                    .map_err(|e| (i, e));
-            }
         }
     }
     for (_, tv) in reached.iter() {
@@ -296,50 +247,6 @@ pub fn mark_decided_settled(walk: impl FnOnce(&mut dyn FnMut(&Type))) {
             tv.mark_settled();
         }
     }
-}
-
-/// The first cell in `bottom_td` reachable from a surviving binding's type `t`.
-fn first_bottom_td(t: &Type, bottom_td: &AddrSet, seen: &mut AddrSet) -> Option<TVar> {
-    crate::stack::ensure_sufficient(|| match t {
-        Type::TVar(tv) => {
-            let addr = tv.cell_addr();
-            if bottom_td.contains(&addr) {
-                return Some(tv.clone());
-            }
-            if !seen.insert(addr) {
-                return None;
-            }
-            tv.binding().and_then(|b| first_bottom_td(&b, bottom_td, seen))
-        }
-        Type::Fn(ft) => {
-            if let Some(n) = t.shared_identity()
-                && !seen.insert(n)
-            {
-                return None;
-            }
-            let mut found = None;
-            ft.for_each_type(&mut |c| {
-                if found.is_none() {
-                    found = first_bottom_td(c, bottom_td, seen);
-                }
-            });
-            found
-        }
-        other => {
-            if let Some(n) = other.shared_identity()
-                && !seen.insert(n)
-            {
-                return None;
-            }
-            let mut found = None;
-            other.for_each_child(&mut |c| {
-                if found.is_none() {
-                    found = first_bottom_td(c, bottom_td, seen);
-                }
-            });
-            found
-        }
-    })
 }
 
 /// Visits every cell `t` reaches, through bindings, conjuncts and lower

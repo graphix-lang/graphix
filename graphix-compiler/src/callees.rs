@@ -385,7 +385,6 @@ pub struct Saved {
     batch_connect_targets: TrackedSet<BindId>,
     bind_reads: TrackedMap<BindId, analysis::BindReads>,
     unresolved_trait_calls: TrackedMap<LambdaId, UnresolvedTraitCalls>,
-    dyn_surviving_binds: TrackedSet<BindId>,
     tags: TrackedSet<ArcStr>,
     def_assertions: DefAssertions,
     _guard: SavedGuard,
@@ -417,7 +416,6 @@ impl Saved {
             static_callees: _,
             bind_reads,
             unresolved_trait_calls,
-            dyn_surviving_binds,
             written: _,
             block_typedefs: _,
             declared_returns: _,
@@ -456,7 +454,6 @@ impl Saved {
             batch_connect_targets: batch_connect_targets.clone(),
             bind_reads: bind_reads.lock().clone(),
             unresolved_trait_calls: unresolved_trait_calls.lock().clone(),
-            dyn_surviving_binds: dyn_surviving_binds.clone(),
             tags: tags.clone(),
             def_assertions: def_assertions.lock().clone(),
             _guard: SavedGuard::enter(control),
@@ -489,7 +486,6 @@ impl Saved {
             batch_connect_targets,
             bind_reads,
             unresolved_trait_calls,
-            dyn_surviving_binds,
             tags,
             def_assertions,
             _guard: _,
@@ -503,7 +499,6 @@ impl Saved {
         ctx.batch_connect_targets = batch_connect_targets;
         *ctx.bind_reads.lock() = bind_reads;
         *ctx.unresolved_trait_calls.lock() = unresolved_trait_calls;
-        ctx.dyn_surviving_binds = dyn_surviving_binds;
         ctx.tags = tags;
         *ctx.def_assertions.lock() = def_assertions;
     }

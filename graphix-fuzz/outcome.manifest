@@ -200,7 +200,7 @@ trace	fresh-start-nov2026/01_a_later_start_takes_the_first_ones_kernels.gx
 trace	fresh-start-nov2026/02_a_capture_stood_again_fires_at_the_start.gx
 reject	N: iN must be Function here: it is no function	function-bound-oct2026/00_queuefn_non_function.gx
 reject	N: fn(?#d: iN, x: iN) -> iN must be Function here: it has a defaulted label, and a function passed here is called with every argument and no other; wrap it in a lambda that calls it	function-bound-oct2026/01_queuefn_defaulted_label.gx
-reject	N: the type 'a must be a function here, an operation reads its signature: annotate it	function-scheme-arg-oct2026/00_seq_trigger_builtin.gx
+reject	N: the type 'a must be a function here, an operation reads its signature: annotate it (parameter v)	function-scheme-arg-oct2026/00_seq_trigger_builtin.gx
 trace	fusion-flips-display-backend-aug2026/00_tui_backend_selection.gx
 reject	N: type mismatch string does not contain iN	fusion-mutates-tvars-aug2026/00_check_diagnostic_type_differs.gx
 trace	guard-bind-store-tag-aug2026/00_refwrite_guard_livelock.gx
@@ -242,7 +242,7 @@ trace	instance-held-at-nov2026/00_two_undecided_payloads.gx
 trace	instance-held-at-nov2026/01_bound_names_a_wider_variable.gx
 trace	instance-held-at-nov2026/02_select_of_two_undecided_payloads.gx
 trace	instance-in-another-scope-nov2026/00_function_in_a_shared_statement.gx
-trace	instance-in-another-scope-nov2026/01_generic_builtin_held_in_a_result.gx
+reject	N: the type 'a must be a function here, an operation reads its signature: annotate it (parameter a)	instance-in-another-scope-nov2026/01_generic_builtin_held_in_a_result.gx
 trace	instance-in-another-scope-nov2026/02_trait_bound_of_a_block_s_type.gx
 trace	instance-written-name-nov2026/00_dynamic_module_reads_an_instance_s_type.gx
 trace	interface-ctor-trait-oct2026/00_two_collections.gx
@@ -536,7 +536,7 @@ trace	soak-dec04d-dec2026/19_copied_formal_vs_copied_join_cell.gx
 trace	soak-dec04d-dec2026/20_hkt_app_alike_and_trait_within.gx
 trace	soak-dec04d-dec2026/21_trait_bounded_optional_through_nested_lambdas.gx
 reject	N: use: no `N` in `core`	soak-dec04d-dec2026/22_pending_import_in_lambda_default_refused.gx
-trace	soak-dec04d-dec2026/23_settle_input_skips_closed_block_bindings.gx
+reject	N: the type 'b must be known here, an operation reads it to know what to make: annotate where its result goes (the binding taking this call's result or the function's return type)	soak-dec04d-dec2026/23_settle_input_skips_closed_block_bindings.gx
 reject	N: cannot order string against iN: neither type holds the other, so the answer never depends on the values	soak-dec04d-dec2026/24_retype_seq_outer_binding_mismatch_refused.gx
 trace	soak-dec04d-dec2026/25_let_inline_select_tail_array_union.gx
 reject	N: a type variable ('z) on an unnamed lambda cannot be generalized: bind the lambda with `let`, or drop the type variable	soak-dec04d-dec2026/26_outer_fed_default_and_qop_throws.gx
@@ -618,7 +618,7 @@ trace	soak-dec16a/04_place_held_unmade_contravariant_param.gx
 trace	soak-dec16a/05_resolving_frame_source_expr_reentry_cap.gx
 reject	N: type mismatch List<'a> does not contain L<'a>	soak-dec18a/00_frozen_scheme_tvar_in_impl_fits.gx
 trace	soak-dec18b/00_select_scrutinee_strip_waits_for_ready_cells.gx
-trace	soak-dec18c/00_settle_input_check_build_dyn_module_in_lambda.gx
+reject	N: the type 'a must be a function here, an operation reads its signature: annotate it	soak-dec18c/00_settle_input_check_build_dyn_module_in_lambda.gx
 trace	soak-dec18c/01_instance_select_pending_waits_before_downstream_select.gx
 reject	N: a type definition is not an expression — it may only appear as a statement in a block or module body, not where a value is expected	soak-jul2026/01_clone_rebind_typedef_panic.gx
 trace	soak-jul2026/02_slice_taint_placeholder_error.gx
@@ -784,7 +784,7 @@ trace	tval-union-blind-print-jul2026/03_never_arm_orphan_member.gx
 trace	tvar-alias-sever-jul2026/00_fn_elem_find.gx
 trace	tvar-alias-sever-jul2026/01_string_elem_map.gx
 reject	N: cannot compare (iN, iN) with iN: neither type holds the other, so the two are never equal	tvar-alias-sever-jul2026/02_acceptance_hole_rejects.gx
-reject	N: the type 'b must be known here, an operation reads it to know what to make: annotate where its result goes	tvar-lock-jul2026/01_constraint_eq_self_deadlock.gx
+reject	N: the type 'b must be known here, an operation reads it to know what to make: annotate where its result goes (the binding taking this call's result or the function's return type)	tvar-lock-jul2026/01_constraint_eq_self_deadlock.gx
 trace	twochannel-jul2026/late_init_priming.gx
 trace	twochannel-jul2026/p10_const_callee_body.gx
 trace	twochannel-jul2026/p11_letrec_group.gx

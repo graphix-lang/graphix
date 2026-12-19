@@ -892,7 +892,8 @@ run!(
             null => d::h
         }
     }"#,
-    is(Value::I64(1))
+    refused("must be a function here");
+    FuseExpect::None
 );
 
 run!(

@@ -47,10 +47,8 @@ pub use copy::{
     instance, instance_of_owned, instantiate, instantiate_through, specialize,
     undecided_owned,
 };
-pub(crate) use fix::refuse_bottom_type_directed;
 pub use fix::{lookup_key_compared, settle_left};
 pub(super) use relate::match_head;
-pub(crate) use relate::meet_types;
 pub use relate::{
     bounded_by_names, fits, match_head_concrete, method_typing, take, unifies,
 };
@@ -721,12 +719,6 @@ impl Prints {
 #[derive(Debug, Clone, PartialEq, Trace)]
 pub(crate) struct Made(#[trace(ignore)] Arc<Origin>, #[trace(ignore)] SourcePosition);
 
-impl Made {
-    pub(super) fn pos(&self) -> (i32, i32) {
-        (self.1.line, self.1.column)
-    }
-}
-
 /// `e`, a refusal found with no expression at hand, placed at `made`
 /// unless it says where it arose.
 fn placed(made: &Option<Made>, e: anyhow::Error) -> anyhow::Error {
@@ -846,12 +838,6 @@ pub struct Solving {
     places: bool,
     /// The cells being fixed, by address.
     fixing: AHashSet<usize>,
-    /// Join cells held in `deferred_flowing` during the current `fix_round`
-    /// while `ready_flowing` and `empty` run.
-    deferred: AHashSet<usize>,
-    /// Cells proved `!made_at` during the active `fix_round`, invalidated on
-    /// any new lower/feeder or type-directed bound.
-    not_made: Option<LPooled<AHashSet<usize>>>,
     /// Cells inside a generic definition that take more than one value
     /// and whose one type its variables decide: each instance checks a
     /// copy.
@@ -900,8 +886,6 @@ pub struct Solving {
     /// A held choice is being made: a decided member that does not fit is
     /// out.
     resolving: bool,
-    /// The choice is tried for a value whose parts are still open.
-    placing: bool,
     /// The scheme's cells the use being made has copied, whose
     /// [`Known::left`] it has still to take.
     copied: Vec<TVar>,
@@ -1055,19 +1039,6 @@ enum Pending {
     Held,
     Select,
     Strip,
-}
-
-/// Which other pending uses one waits for before it is paid
-/// ([`Solving::fix_round`]).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Order {
-    /// Any whose result reaches what it reads, by any path, or flows
-    /// into it.
-    Reach,
-    /// Any whose result flows into what it reads.
-    Flow,
-    /// None.
-    Free,
 }
 
 fn strict_bucket(t: &Type) -> Option<u64> {
@@ -1834,28 +1805,6 @@ fn produced_outs(u: &Use) -> SmallVec<[TVar; 4]> {
     outs
 }
 
-/// Whether an operation makes values at the type of `v`, or of a cell that
-/// flows into it: a builtin's read, or the argument it hands a function.
-fn made_at(v: &TVar) -> bool {
-    let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
-    let mut work: SmallVec<[TVar; 4]> = SmallVec::from_iter([v.clone()]);
-    while let Some(u) = work.pop() {
-        if !seen.insert(u.cell_addr()) {
-            continue;
-        }
-        if reads_type(&u) {
-            return true;
-        }
-        work.extend(feeders(&u));
-        for l in u.cell_lower() {
-            if let Some(w) = open(&shallow(&l)) {
-                work.push(w.clone());
-            }
-        }
-    }
-    false
-}
-
 fn singleton(v: &TVar) -> bool {
     v.cell_above().iter().any(|c| matches!(c, Type::Bound(Bound::Singleton)))
 }
@@ -2234,7 +2183,7 @@ impl Solving {
                     v.check_frozen_write(Some(t));
                     return None;
                 }
-                let res = v.with_cell(|cell| {
+                v.with_cell(|cell| {
                     let mut c = cell.write();
                     // what flows into a cell an earlier task made widens a type
                     // the code around this one decides: refused, and not made
@@ -2246,11 +2195,7 @@ impl Solving {
                     }
                     c.lower.push(t.clone());
                     Some(SmallVec::<[Type; 1]>::from(c.above.all()))
-                });
-                if res.is_some() {
-                    self.not_made = None;
-                }
-                res
+                })
             }
             false => {
                 if matches!(t, Type::Bound(Bound::Concrete | Bound::Function)) {
@@ -2292,9 +2237,6 @@ impl Solving {
             Kept::Use(u, _, _) => use_max_depth(u),
             _ => 0,
         };
-        let is_feeder = matches!(&k, Kept::Feeder(_));
-        let is_type_dir =
-            matches!(&k, Kept::Upper(Type::Bound(Bound::Concrete | Bound::Function)));
         enum Step {
             Kept(Kept),
             Skipped,
@@ -2326,9 +2268,6 @@ impl Solving {
             }
             Step::Skipped => WriteOutcome::Skipped,
             Step::Applied(added) => {
-                if is_feeder || is_type_dir {
-                    self.not_made = None;
-                }
                 self.record_deep_use(v, deep_use);
                 if let Some(what) = added {
                     self.note(v, what)
@@ -2357,8 +2296,6 @@ impl Solving {
             has_type_directed,
             places: _,
             fixing: _,
-            deferred: _,
-            not_made: _,
             singles,
             selects,
             select_undo: _,
@@ -2378,7 +2315,6 @@ impl Solving {
             strips,
             copied_parts: _,
             resolving: _,
-            placing: _,
             copied: _,
             scheming: _,
             walks: _,
@@ -2531,7 +2467,6 @@ impl Solving {
             self.strips.truncate(strips_mark);
             self.sunk = sunk;
             self.has_type_directed = has_type_directed;
-            self.not_made = None;
             for key in self.twinned.drain(twinned..) {
                 self.twins.remove(&key);
             }
@@ -2746,7 +2681,6 @@ impl Solving {
     pub fn declare(&mut self, v: &TVar, bound: Type) {
         if matches!(bound, Type::Bound(Bound::Concrete | Bound::Function)) {
             self.has_type_directed = true;
-            self.not_made = None;
         }
         v.with_cell(|cell| cell.write().above.add_declared(bound));
         self.track(v)

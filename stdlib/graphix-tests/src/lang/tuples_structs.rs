@@ -566,8 +566,8 @@ run!(
     y <- 2;
     a
 }"#,
-    prints("[i64:1]");
-    FuseExpect::Jit
+    refused("could go to more than one member");
+    FuseExpect::None
 );
 
 run!(
@@ -582,8 +582,8 @@ run!(
     y <- 2;
     a
 }"#,
-    prints("[i64:1]");
-    FuseExpect::Jit
+    refused("could go to more than one member");
+    FuseExpect::None
 );
 
 run!(
@@ -593,7 +593,7 @@ run!(
     let f = |{a, ..}: S<'p, 'q>| a;
     f({a: 1, c: 1})
 }"#,
-    prints("i64:1");
+    refused("could go to more than one member");
     FuseExpect::None
 );
 
@@ -636,8 +636,8 @@ run!(
     let f = |({a, ..}, n): (S<'p, 'q>, i64)| a + n;
     f(({a: 1, c: 1}, 2))
 }"#,
-    prints("i64:3");
-    FuseExpect::Jit
+    refused("could go to more than one member");
+    FuseExpect::None
 );
 
 // A partial struct pattern over members decided apart is refused in its

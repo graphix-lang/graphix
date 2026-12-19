@@ -5,7 +5,7 @@
 use anyhow::Result;
 use graphix_package_core::{
     run,
-    testing::{FuseExpect, is, prints, refused, refused_renumbered, settles},
+    testing::{FuseExpect, is, prints, refused, refused_renumbered},
 };
 use netidx::publisher::Value;
 
@@ -1305,7 +1305,7 @@ run!(
 // decides.
 run!(
     open_union_call_refused,
-    settles(),
+    refused("could go to more than one member"),
     "/test.gx" => "mod m; let result = m::f([1], never())",
     "/test/m.gxi" => "type A<'x> = Array<'x>;\ntype B<'x> = Array<'x>;\nval f: fn(x: [A<'a>, B<'b>], y: 'a) -> 'a;",
     "/test/m.gx" => "let f = |x: [A<'b>, B<'a>], y: 'a| -> 'a y"
@@ -1325,11 +1325,11 @@ run!(
 // checked; one whose variables stand at the declaration's places is not.
 run!(
     val_implementation_at_a_union_of_two_variables_holds,
-    prints("i64:0"),
+    refused("could go to more than one member"),
     "/test.gx" => "mod m; let result = m::f(1)",
     "/test/m.gxi" => "type E<'p, 'q> = ['p, 'q];\nval f: fn(x: 'a) -> i64;",
     "/test/m.gx" => "let f = |x: E<'a, 'b>| -> i64 0"
-; FuseExpect::Jit);
+; FuseExpect::None);
 
 run!(
     val_at_one_variable_implemented_at_two,
@@ -3624,13 +3624,13 @@ run!(
 // variables may stand for a union of the signature's.
 run!(
     a_val_over_three_unions_of_shared_variables_checks_at_once,
-    prints("i64:0"),
+    refused("could go to more than one member"),
     "/test.gx" => "mod m; let result = m::f(1, [1], [1], [1])",
     "/test/m.gxi" => r#"type U<'a, 'b, 'c, 'd, 'e, 'f> = [Array<'a>, Array<'b>, Array<'c>, Array<'d>, Array<'e>, Array<'f>];
 type V<'a, 'b, 'c, 'd, 'e, 'f> = [Array<'a>, Array<'b>, Array<'c>, Array<'d>, Array<'e>, Array<'f>];
 val f: fn(w: 'g, x: U<'a, 'b, 'c, 'd, 'e, 'f>, y: U<'a, 'b, 'c, 'd, 'e, 'f>, z: U<'a, 'b, 'c, 'd, 'e, 'f>) -> i64;"#,
     "/test/m.gx" => r#"let f = |w: 'p1, x: V<'p1, 'p2, 'p3, 'p4, 'p5, 'p6>, y: V<'p2, 'q2, 'q3, 'q4, 'q5, 'q6>, z: V<'p3, 'r2, 'r3, 'r4, 'r5, 'r6>| 0"#;
-    FuseExpect::Jit
+    FuseExpect::None
 );
 
 // A val's bound that crosses nine names is the implementation's bound

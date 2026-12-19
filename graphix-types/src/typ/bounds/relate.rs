@@ -8,9 +8,9 @@ use super::{
     },
     flowing,
     generalize::takes_nothing,
-    is_predicate, isolated, known, made_at, mismatch, open, placed, quantified,
-    reads_type, scheme, settled_told, shallow, singleton, traced_cells, union_of, uses,
-    with, written_type,
+    is_predicate, isolated, known, mismatch, open, placed, quantified, reads_type,
+    scheme, settled_told, shallow, singleton, traced_cells, union_of, uses, with,
+    written_type,
 };
 use crate::{
     Gc, GcSlice, LambdaId,
@@ -532,6 +532,7 @@ pub fn fits(env: &Env, made: &Type, declared: &Type, outer: Level) -> Result<()>
             // the instance is decided here, where the declaration's
             // variables are still constants and sealed remains active
             s.generalize(env, &held, outer.depth(), mark)?;
+            s.fix_scope(env, outer.depth() + 1, true, mark)?;
             let mentions = |t: &Type| -> bool {
                 let mut cs = SmallVec::new();
                 cells_of(t, true, &mut cs);
@@ -920,15 +921,6 @@ fn ref_app_dispatch(env: &Env, mut body: Type) -> Result<RefAppDispatch> {
     } else {
         RefAppDispatch::SplitOnly
     })
-}
-
-/// A type that satisfies every type bound in `ts`, if their meet exists.
-pub(crate) fn meet_types(env: &Env, ts: &[Type]) -> Option<Type> {
-    if ts.is_empty() {
-        return None;
-    }
-    let mut s = isolated();
-    s.meet_in(env, ts, false).ok().filter(|t| !matches!(t, Type::Bottom))
 }
 
 impl Solving {
@@ -1711,7 +1703,7 @@ impl Solving {
                 && !quantified(&u)
                 && !u.level().is_generic()
                 && !singleton(&u)
-                && !made_at(&u)
+                && !reads_type(&u)
             {
                 debug(|| {
                     let (u, w) = (ShortName(&u.name), ShortName(&w.name));
@@ -1839,8 +1831,8 @@ impl Solving {
         Ok(())
     }
 
-    /// Propagate `Bound::Singleton` downward through open, non-`made_at` cells
-    /// flowing into `root`.
+    /// Propagate `Bound::Singleton` downward through open, non-`reads_type`
+    /// cells flowing into `root`.
     fn propagate_singleton(&mut self, root: &TVar) {
         let mut work: SmallVec<[TVar; 4]> = SmallVec::from_iter([root.clone()]);
         while let Some(cur) = work.pop() {
@@ -1850,7 +1842,7 @@ impl Solving {
                     && !quantified(u)
                     && !u.level().is_generic()
                     && !singleton(u)
-                    && !made_at(u)
+                    && !reads_type(u)
                 {
                     debug(|| {
                         let (u, w) = (ShortName(&u.name), ShortName(&cur.name));
@@ -2016,26 +2008,14 @@ impl Solving {
             ([], []) => mismatch(env, b, a),
             // the choice is made once `a` is decided: a decided member
             // takes it or is out, and what is left takes it if it is one
-            _ if self.resolving && (self.placing || !a.has_free()) => {
+            _ if self.resolving && !a.has_free() => {
                 let (decided, loose): (SmallVec<[&Type; 2]>, SmallVec<[&Type; 2]>) =
                     takers.iter().copied().partition(|m| !m.has_free());
-                // a value with open parts goes to every decided member
-                // that takes it, together: no order among them decides it
-                if a.has_free() {
-                    let fits: SmallVec<[&Type; 2]> = decided
-                        .iter()
-                        .copied()
-                        .filter(|m| self.probe(env, a, m))
-                        .collect();
-                    if !fits.is_empty() {
-                        return fits.iter().try_for_each(|m| self.constrain(env, a, m));
-                    }
-                } else if decided.iter().any(|m| self.attempt(env, a, m)) {
+                if decided.iter().any(|m| self.attempt(env, a, m)) {
                     return Ok(());
                 }
                 // a member written in the value's shape takes it before a
                 // bare variable does
-
                 let loose_probed = self.attempts == 0 && loose.len() > 1;
                 let able: SmallVec<[&Type; 2]> = if loose_probed {
                     let prev = std::mem::replace(&mut self.resolving, false);
@@ -2200,6 +2180,43 @@ impl Solving {
         })
     }
 
+    /// Mark every return-position `reads_type` (`Concrete`/`Function`) cell
+    /// reachable from `t` as made (`Kept::Made`), skipping function parameters
+    /// so parameter-only bounds (e.g. `net::publish`'s `#on_write`) stay
+    /// unmade when uncalled.
+    pub(super) fn mark_return_reads_type(&mut self, t: &Type) {
+        if self.deriving || t.is_tvar_free() {
+            return;
+        }
+        fn go(s: &mut Solving, t: &Type, in_fn_return: bool, seen: &mut AHashSet<usize>) {
+            ensure_sufficient(|| match &shallow(t) {
+                Type::TVar(v) => {
+                    if in_fn_return && reads_type(v) {
+                        s.has_type_directed = true;
+                        s.write(v, Kept::Made);
+                    }
+                }
+                Type::Fn(ft) => {
+                    if let Some(a) = node_addr(t)
+                        && !seen.insert(a)
+                    {
+                        return;
+                    }
+                    go(s, &ft.rtype, true, seen);
+                }
+                other => {
+                    if let Some(a) = node_addr(other)
+                        && !seen.insert(a)
+                    {
+                        return;
+                    }
+                    other.for_each_child(&mut |c| go(s, c, in_fn_return, seen));
+                }
+            })
+        }
+        go(self, t, false, &mut LPooled::take());
+    }
+
     /// What the result of `ft` is read to make is made by its calls. An
     /// instance's types are fitted to what the check decided, where its
     /// copies carry what the check's calls made.
@@ -2353,118 +2370,66 @@ impl Solving {
         self.constrain(env, &f.throws, &g.throws)
     }
 
-    /// The one of `ts` every other holds; nothing demanded is bottom.
+    /// The narrowest existing demand in `ts` that every other holds; nothing
+    /// demanded is bottom.
     pub(super) fn meet(&mut self, env: &Env, ts: &[Type]) -> Result<Type> {
-        self.meet_in(env, ts, true)
-    }
-
-    pub(super) fn meet_in(&mut self, env: &Env, ts: &[Type], keep: bool) -> Result<Type> {
         if ts.is_empty() {
             return Ok(Type::Bottom);
-        }
-        fn holds_bottom(t: &Type) -> bool {
-            fn go(t: &Type, seen: &mut AHashSet<usize>) -> bool {
-                ensure_sufficient(|| {
-                    let s = shallow(t);
-                    if matches!(s, Type::Bottom) {
-                        return true;
-                    }
-                    if let Some(a) = node_addr(&s)
-                        && !seen.insert(a)
-                    {
-                        return false;
-                    }
-                    let mut hit = false;
-                    let _ = s.try_for_each_child::<()>(&mut |c| {
-                        if go(c, seen) {
-                            hit = true;
-                            ControlFlow::Break(())
-                        } else {
-                            ControlFlow::Continue(())
-                        }
-                    });
-                    hit
-                })
-            }
-            go(t, &mut LPooled::take())
         }
         // Try fully-decided candidates first so e.g. `i64` matches `['b, null]`
         // and decides `'b := i64` rather than letting `['b, null]` fail first.
         for t in ts.iter().filter(|t| !t.has_free()) {
-            if self.trying(keep, |s| ts.iter().try_for_each(|o| s.constrain(env, t, o))) {
+            if self.attempting(|s| ts.iter().try_for_each(|o| s.constrain(env, t, o))) {
                 return Ok(t.clone());
             }
         }
-        // a name is the union or the primitives it stands for
-        let stood: SmallVec<[Type; 4]> =
-            ts.iter().map(|t| stands_for(env, t)).collect::<Result<_>>()?;
-        let has_non_bottom = ts.iter().any(|o| !holds_bottom(o));
-        // the members across all union demands that every bound holds meet them all
-        let mut all_kept: SmallVec<[Type; 4]> = SmallVec::new();
-        for t in stood.iter() {
-            let Type::Set(ms) = t else { continue };
-            for m in ms.iter() {
-                if !matches!(shallow(m), Type::Bottom)
-                    && (!has_non_bottom || !holds_bottom(m))
-                    && ts.iter().all(|o| self.probe(env, m, o))
-                    && !all_kept.iter().any(|k| strictly_identical(k, m))
-                {
-                    all_kept.push(m.clone());
+        for t in ts.iter().filter(|t| t.has_free()) {
+            if self.attempting(|s| ts.iter().try_for_each(|o| s.constrain(env, t, o))) {
+                return Ok(t.clone());
+            }
+        }
+        // If a demand is a union and a unique non-Bottom member across the
+        // demands fits every demand, pick that member.
+        let mut unique: Option<Type> = None;
+        let mut ambiguous = false;
+        'outer: for t in ts {
+            let ms = flatten_members(env, t)?;
+            if ms.len() <= 1 {
+                continue;
+            }
+            for m in ms {
+                if matches!(shallow(&m), Type::Bottom) {
+                    continue;
+                }
+                if ts.iter().all(|o| self.probe(env, &m, o)) {
+                    match &unique {
+                        None => unique = Some(m),
+                        Some(prev) if strictly_identical(prev, &m) => (),
+                        Some(_) => {
+                            ambiguous = true;
+                            break 'outer;
+                        }
+                    }
                 }
             }
         }
-        if !all_kept.is_empty() {
-            let u = join(env, &all_kept)?;
-            if self.trying(keep, |s| ts.iter().try_for_each(|o| s.constrain(env, &u, o)))
-            {
-                return Ok(u);
-            }
+        if !ambiguous
+            && let Some(m) = unique
+            && self.attempting(|s| ts.iter().try_for_each(|o| s.constrain(env, &m, o)))
+        {
+            return Ok(m);
         }
-        let common = stood.iter().try_fold(None, |acc: Option<_>, t| match (acc, t) {
-            (None, Type::Primitive(p)) => Some(Some(*p)),
-            (Some(a), Type::Primitive(p)) => Some(Some(a & *p)),
-            _ => None,
+        let apart = |a: &Type, b: &Type| {
+            let (a, b) = (deep(a), deep(b));
+            matches!(self.both(env, true, &a, &b), Type::Bottom)
+        };
+        let pair = ts.iter().enumerate().find_map(|(i, a)| {
+            let b = ts[i + 1..].iter().find(|b| apart(a, b))?;
+            Some([a.clone(), b.clone()])
         });
-        match common {
-            Some(Some(p)) if !p.is_empty() => Ok(Type::Primitive(p)),
-            _ => {
-                for t in ts.iter().filter(|t| t.has_free()) {
-                    if self.trying(keep, |s| {
-                        ts.iter().try_for_each(|o| s.constrain(env, t, o))
-                    }) {
-                        return Ok(t.clone());
-                    }
-                }
-                let inter = ts.iter().fold(None, |acc: Option<Type>, t| {
-                    let s = deep(t);
-                    Some(match acc {
-                        None => s,
-                        Some(a) => self.both(env, false, &a, &s),
-                    })
-                });
-                if let Some(u) = inter {
-                    if !matches!(u, Type::Bottom)
-                        && self.trying(keep, |s| {
-                            ts.iter().try_for_each(|o| s.constrain(env, &u, o))
-                        })
-                    {
-                        return Ok(u);
-                    }
-                }
-                // two of them that share no value say it
-                let apart = |a: &Type, b: &Type| {
-                    let (a, b) = (deep(a), deep(b));
-                    matches!(self.both(env, true, &a, &b), Type::Bottom)
-                };
-                let pair = ts.iter().enumerate().find_map(|(i, a)| {
-                    let b = ts[i + 1..].iter().find(|b| apart(a, b))?;
-                    Some([a.clone(), b.clone()])
-                });
-                match pair {
-                    Some(pair) => bail!(used_as(&pair)),
-                    None => bail!(used_as(ts)),
-                }
-            }
+        match pair {
+            Some(pair) => bail!(used_as(&pair)),
+            None => bail!(used_as(ts)),
         }
     }
 }

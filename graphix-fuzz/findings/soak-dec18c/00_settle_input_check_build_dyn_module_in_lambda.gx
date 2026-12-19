@@ -1,6 +1,6 @@
-// `settle_input` must judge the same check-phase bindings and dynamic-module
-// `sig` reach in `--check` and full builds so elaboration-created instance
-// bindings beside an unrelated nested dynamic module never diverge.
+// expect: reject
+// Under B8, an undecided Function-bounded return cell (queuefn) beside a
+// nested dynamic module is refused at Solving::finish by both check and build.
 // Found by dec18c (ryouko, check vs build divergence).
 {
   let inner = |x: i64| {

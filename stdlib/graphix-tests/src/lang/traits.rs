@@ -5596,7 +5596,7 @@ run!(
 // instance every call would build.
 run!(
     trait_method_typedef_union_at_the_call,
-    prints("i64:0"),
+    refused("could go to more than one member"),
     "/test.gx" => r#"
         let result = {
             trait T { val m: fn(self, x: E<'a, 'b>) -> i64 = |s, x| 0 };
@@ -5605,11 +5605,11 @@ run!(
             T::m(0, 1)
         }
     "#
-; FuseExpect::Jit);
+; FuseExpect::None);
 
 run!(
     default_body_typedef_union_holds,
-    prints("i64:0"),
+    refused("could go to more than one member"),
     "/test.gx" => r#"
         let result = {
             trait T { val m: fn(self, x: 'a) -> i64 = |s, x: E<'a, 'b>| 0 };
@@ -5618,11 +5618,11 @@ run!(
             T::m(0, 1)
         }
     "#
-; FuseExpect::Jit);
+; FuseExpect::None);
 
 run!(
     impl_method_typedef_union_holds,
-    prints("i64:0"),
+    refused("could go to more than one member"),
     "/test.gx" => r#"
         let result = {
             trait T { val m: fn(self, x: 'a) -> i64 };
@@ -5631,7 +5631,7 @@ run!(
             T::m(0, 1)
         }
     "#
-; FuseExpect::Jit);
+; FuseExpect::None);
 
 run!(
     impl_method_typedef_at_one_variable,

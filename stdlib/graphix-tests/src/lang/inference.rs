@@ -491,7 +491,7 @@ async fn statement_order_and_monotonicity_pins() -> Result<()> {
         let err = eval_modes(src, crate::TEST_REGISTER)
             .await?
             .expect_err("both annotation orders must refuse untagged union");
-        assert!(err.contains("JsonData refuses [Array<i64>, `K]"), "{src}: {err}");
+        assert!(err.contains("a value here is used as "), "{src}: {err}");
     }
     for src in [
         r#"{ let x = json::read("\"K\"")$; let a: [`A(i64), `K, `X] = x; let b: [`A([i64, null]), `K, `Y] = x; let c: [`A(i64), `K] = x; select c { `K => 1, `A(n) => n } }"#,

@@ -200,7 +200,7 @@
 5	fresh-start-nov2026/02_a_capture_stood_again_fires_at_the_start.gx
 0	function-bound-oct2026/00_queuefn_non_function.gx
 0	function-bound-oct2026/01_queuefn_defaulted_label.gx
-1	function-scheme-arg-oct2026/00_seq_trigger_builtin.gx
+0	function-scheme-arg-oct2026/00_seq_trigger_builtin.gx
 1	fusion-flips-display-backend-aug2026/00_tui_backend_selection.gx
 0	fusion-mutates-tvars-aug2026/00_check_diagnostic_type_differs.gx
 1	guard-bind-store-tag-aug2026/00_refwrite_guard_livelock.gx
@@ -536,7 +536,7 @@
 0	soak-dec04d-dec2026/20_hkt_app_alike_and_trait_within.gx
 0	soak-dec04d-dec2026/21_trait_bounded_optional_through_nested_lambdas.gx
 0	soak-dec04d-dec2026/22_pending_import_in_lambda_default_refused.gx
-1	soak-dec04d-dec2026/23_settle_input_skips_closed_block_bindings.gx
+0	soak-dec04d-dec2026/23_settle_input_skips_closed_block_bindings.gx
 0	soak-dec04d-dec2026/24_retype_seq_outer_binding_mismatch_refused.gx
 2	soak-dec04d-dec2026/25_let_inline_select_tail_array_union.gx
 0	soak-dec04d-dec2026/26_outer_fed_default_and_qop_throws.gx
@@ -784,7 +784,7 @@
 1	tvar-alias-sever-jul2026/00_fn_elem_find.gx
 1	tvar-alias-sever-jul2026/01_string_elem_map.gx
 0	tvar-alias-sever-jul2026/02_acceptance_hole_rejects.gx
-1	tvar-lock-jul2026/01_constraint_eq_self_deadlock.gx
+0	tvar-lock-jul2026/01_constraint_eq_self_deadlock.gx
 3	twochannel-jul2026/late_init_priming.gx
 1	twochannel-jul2026/p10_const_callee_body.gx
 2	twochannel-jul2026/p11_letrec_group.gx

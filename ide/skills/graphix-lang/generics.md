@@ -145,7 +145,8 @@ wherever they stand or what is asked of the result, and goes to the
 member that holds it. A decided member takes no other type, so a
 variable in such a union does not widen at it: `f(true, 1, "s")` is
 refused, "goes to no member". A value two members could still take when
-the check ends goes to both. In an impl, `self` is the impl's target, so
+the check ends is refused ("could go to more than one member"): annotate
+so one member takes it. In an impl, `self` is the impl's target, so
 `[self, 'a]` in `impl T for i64` is `[i64, 'a]`.
 
 ```graphix,cases
@@ -155,7 +156,7 @@ ok type P<'p, 'q> = [Array<'p>, Array<'q>]; let f = |x: P<'a, 'b>, y: 'a, z: 'b|
 ok type P<'p, 'q> = [Array<'p>, Array<'q>]; let f = |y: 'a, z: 'b, x: P<'a, 'b>| x; f(1, "s", [1])
 no "does not contain Array<bool>" type P<'p, 'q> = [Array<'p>, Array<'q>]; let f = |x: P<'a, 'b>, y: 'a, z: 'b| x; f([true], 1, "s")
 ok type P<'p, 'q> = [Array<'p>, Array<'q>]; let f = |x: P<'a, 'b>| -> (Array<'a>, Array<'b>) ([], []); let r: (Array<string>, Array<i64>) = f([1]); r
-ok type F2<'p, 'q> = [fn(q: 'p) -> i64, fn(q: 'q) -> i64]; let h = |x: F2<'a, 'b>| x; let mk = |z| {fld: h}; let s = mk(0); let r = s.fld(|q: string| 1); 0
+no "could go to more than one member" type F2<'p, 'q> = [fn(q: 'p) -> i64, fn(q: 'q) -> i64]; let h = |x: F2<'a, 'b>| x; let mk = |z| {fld: h}; let s = mk(0); let r = s.fld(|q: string| 1); 0
 ok type F2<'p, 'q> = [fn(q: 'p) -> i64, fn(q: 'q) -> i64]; let h = |x: F2<'a, 'a>| x; let mk = |z| {fld: h}; let s = mk(0); let r = s.fld(|q: string| 1); 0
 ok let f = |x: ['a, null]| 1; f
 ok trait T { val m: fn(self, x: [self, 'a]) -> i64 }; impl T for i64 { let m = |s, x| 0 }; T::m(1, 2)
@@ -192,7 +193,7 @@ ok let f = 'a: [Array<i64>, 'b] |v: 'a, w: 'b| v; let z = never(); let r = f([z]
 ok let f = 'a: [Array<i64>, 'b] |w: 'b, v: 'a| v; f(["s"], ["x"])
 ok let f = |x: [Array<i64>, Array<string>]| x; let z = never(); let r = f([z]); z <- "t"; r
 ok let x: [Array<i64>, Array<string>] = []; x
-ok let f = |k: [fn(x: i64) -> i64, fn(x: string) -> i64]| 0; f(|x| 0)
+no "does not contain fn(x: _) -> i64" let f = |k: [fn(x: i64) -> i64, fn(x: string) -> i64]| 0; f(|x| 0)
 no "does not contain fn(x: _) -> _" let f = |k: [fn(x: i64) -> i64, fn(x: string) -> string]| k; f(|x| x)
 ok let f = |k: [fn(x: i64) -> i64, fn(x: string) -> string]| k; f(|x: string| x)
 ```

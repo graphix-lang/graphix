@@ -915,7 +915,9 @@ fn unifies_checks_predicate_bounds_and_held_unions() {
     b.cell().write().above.push_declared(Type::Bound(Bound::Ordered));
     let u = over(&env, "[Array<'a>, Array<'b>]", &[("a", &ta), ("b", &tb)]);
     assert!(!super::unifies(&env, &[(&u, &fn_arr)]));
-    assert!(super::unifies(&env, &[(&u, &int_arr)]));
+    assert!(!super::unifies(&env, &[(&u, &int_arr)]));
+    let u_one = over(&env, "[Array<'a>, Array<i64>]", &[("a", &ta)]);
+    assert!(super::unifies(&env, &[(&u_one, &int_arr)]));
 }
 
 #[test]
@@ -1174,66 +1176,7 @@ fn watch_registers_use_before_applying_to_existing_lower_bounds() {
 }
 
 #[test]
-fn free_pick_prefers_source_scc_over_earlier_downstream_consumer() {
-    use super::{
-        Pending,
-        fix::{FreeCandidate, pick_free_source_scc},
-    };
-    use ahash::AHashMap;
-    use smallvec::smallvec;
-
-    let (env, _) = typed(&[], "null");
-    let mut s = Solving::default();
-    let (a_in, ta_in) = var("a_in");
-    let (a_out, ta_out) = var("a_out");
-    let (b_out, tb_out) = var("b_out");
-    let (_join, tjoin) = var("join");
-    let (scrut, tscrut) = var("scrut");
-    // Cycle between Strip 0 (a_in -> a_out) and Strip 1 (a_out -> b_out -> a_in),
-    // feeding downstream Select 0 (b_out -> join -> scrut) whose source position
-    // (line 1, col 1) precedes both strips.
-    s.constrain(&env, &ta_out, &ta_in).unwrap();
-    s.constrain(&env, &tb_out, &ta_in).unwrap();
-    s.constrain(&env, &tb_out, &tjoin).unwrap();
-    s.constrain(&env, &tjoin, &tscrut).unwrap();
-
-    let mut outs: AHashMap<usize, smallvec::SmallVec<[(Pending, usize); 1]>> =
-        AHashMap::default();
-    outs.insert(a_out.cell_addr(), smallvec![(Pending::Strip, 0)]);
-    outs.insert(b_out.cell_addr(), smallvec![(Pending::Strip, 1)]);
-
-    let candidates = [
-        FreeCandidate {
-            kind: 1,
-            pending: Pending::Select,
-            idx: 0,
-            pos: (1, 1),
-            ins: smallvec![scrut.clone()],
-        },
-        FreeCandidate {
-            kind: 2,
-            pending: Pending::Strip,
-            idx: 0,
-            pos: (1, 30),
-            ins: smallvec![a_in.clone()],
-        },
-        FreeCandidate {
-            kind: 2,
-            pending: Pending::Strip,
-            idx: 1,
-            pos: (1, 20),
-            ins: smallvec![a_out.clone()],
-        },
-    ];
-    assert_eq!(
-        pick_free_source_scc(&outs, &candidates),
-        Some((2, 1)),
-        "must pick earliest item in the upstream source SCC, never the earlier downstream select"
-    );
-}
-
-#[test]
-fn multi_held_places_finite_nested_union_and_refuses_recursive_choice() {
+fn multi_held_refuses_ambiguous_multi_member_unions() {
     let (env, _) = typed(
         &[(
             "D<'a0, 'a1, 'a2>",
@@ -1241,10 +1184,10 @@ fn multi_held_places_finite_nested_union_and_refuses_recursive_choice() {
         )],
         "null",
     );
-    let (a, ta) = var("a");
-    let (b, tb) = var("b");
-    let (c, tc) = var("c");
-    let (d, td) = var("d");
+    let (_, ta) = var("a");
+    let (_, tb) = var("b");
+    let (_, tc) = var("c");
+    let (_, td) = var("d");
     let nested = over(
         &env,
         "[Array<['a, 'b]>, Array<['c, 'd]>]",
@@ -1252,10 +1195,11 @@ fn multi_held_places_finite_nested_union_and_refuses_recursive_choice() {
     );
     let mut s = Solving::default();
     s.constrain(&env, &parsed(&env, "Array<i64>"), &nested).unwrap();
-    s.finish(&env).unwrap();
-    for v in [&a, &b, &c, &d] {
-        assert_eq!(fixed(v), "i64");
-    }
+    let err = s.finish(&env).unwrap_err();
+    assert!(
+        err.to_string().contains("could go to more than one member"),
+        "expected ambiguous multi-member refusal, got {err:#}"
+    );
 
     let (_, tq1) = var("q1");
     let (_, tq2) = var("q2");
@@ -1265,7 +1209,8 @@ fn multi_held_places_finite_nested_union_and_refuses_recursive_choice() {
     s.constrain(&env, &rec_lhs, &rec_rhs).unwrap();
     let err = s.finish(&env).unwrap_err();
     assert!(
-        err.to_string().contains("`Y(D<Any, i64, Any>) could go to more than one member"),
+        err.to_string()
+            .contains("`Y(D<Any, Any, null>) could go to more than one member"),
         "expected immediate recursive union refusal without unfolding, got {err:#}"
     );
 }

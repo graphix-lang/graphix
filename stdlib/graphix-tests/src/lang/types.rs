@@ -4163,7 +4163,7 @@ run!(result_success_bound_reaches_a_generic_call, r#"{
     let succeed = |x: 'a| -> Result<'a, `E> x;
     let e: [i64, Error<`F>] = 1;
     succeed(e)
-}"#, refused("NoError does not contain 'a: [i64, Error<`F>]"); FuseExpect::None);
+}"#, refused("[i64, Error<`F>] must be NoError here"); FuseExpect::None);
 
 run!(
     result_success_without_errors,
@@ -8728,8 +8728,8 @@ run!(
 run!(
     typedef_union_of_variables_at_its_use,
     r#"{ type E<'p, 'q> = ['p, 'q]; let f = |x: Array<E<'a, 'b>>| -> i64 0; f([1]) }"#,
-    prints("i64:0");
-    FuseExpect::Jit
+    refused("could go to more than one member");
+    FuseExpect::None
 );
 run!(
     typedef_union_of_variables_decided_by_an_earlier_parameter,
@@ -8781,8 +8781,8 @@ run!(
 run!(
     data_union_of_variables_in_an_annotation,
     r#"{ let v: ['r, 'q] = select true { true => 1, false => "s" }; v }"#,
-    prints("i64:1");
-    FuseExpect::Jit
+    refused("could go to more than one member");
+    FuseExpect::None
 );
 run!(
     data_union_of_one_variable_in_an_annotation,
@@ -8809,14 +8809,14 @@ run!(
 run!(
     identity_member_at_its_use,
     r#"{ type Id<'x> = 'x; let f = |x: ['a, Id<'b>]| -> i64 0; f(1) }"#,
-    prints("i64:0");
-    FuseExpect::Jit
+    refused("could go to more than one member");
+    FuseExpect::None
 );
 run!(
     option_member_at_its_use,
     r#"{ type M<'x> = ['x, null]; let f = |x: ['a, M<'b>]| -> i64 0; f(1) }"#,
-    prints("i64:0");
-    FuseExpect::Jit
+    refused("could go to more than one member");
+    FuseExpect::None
 );
 run!(
     option_member_takes_its_null,
@@ -8864,8 +8864,8 @@ run!(
 run!(
     nested_union_typedef_at_its_use,
     r#"{ type M<'x> = Array<'x>; let f = |x: [M<'c>, Array<'d>]| -> i64 0; f([1]) }"#,
-    prints("i64:0");
-    FuseExpect::Jit
+    refused("could go to more than one member");
+    FuseExpect::None
 );
 run!(
     nested_union_typedef_decided_by_an_earlier_parameter,
@@ -8876,8 +8876,8 @@ run!(
 run!(
     nested_data_union_of_variables_in_an_annotation,
     r#"{ let v: [Array<'r>, Array<'q>] = [1]; v }"#,
-    prints("[i64:1]");
-    FuseExpect::Jit
+    refused("could go to more than one member");
+    FuseExpect::None
 );
 run!(
     nested_data_union_of_one_variable_in_an_annotation,
@@ -8944,8 +8944,8 @@ run!(
   let f = |k: T<'a, 'b>| -> i64 0;
   f(|x: i64| 0)
 }"#,
-    prints("i64:0");
-    FuseExpect::Jit
+    refused("could go to more than one member");
+    FuseExpect::None
 );
 run!(
     typedef_union_of_function_types_decided_by_the_parameters_before,
@@ -8966,7 +8966,7 @@ run!(
   let l = |y: 'a, z: 'b, k: T<'a, 'b>| -> i64 1;
   l(1, "s", |x| 0)
 }"#,
-    prints("i64:1");
+    refused("does not contain fn(x: _) -> i64");
     FuseExpect::None
 );
 
@@ -8988,8 +8988,8 @@ run!(
   let f = |k: E<fn(x: 'c) -> i64, fn(x: 'd) -> i64>| -> i64 0;
   f(|x: string| 0)
 }"#,
-    prints("i64:0");
-    FuseExpect::Jit
+    refused("could go to more than one member");
+    FuseExpect::None
 );
 run!(
     function_types_as_typedef_arguments_decided_by_the_parameters_before,
@@ -9033,7 +9033,7 @@ run!(
   let f = |k: E<T<fn(x: 'c) -> i64>, T<fn(x: 'd) -> i64>>| -> i64 0;
   f({v: |x: i64| 0})
 }"#,
-    prints("i64:0");
+    refused("could go to more than one member");
     FuseExpect::None
 );
 run!(
@@ -9228,7 +9228,7 @@ run!(
   let g = |k: [fn(x: i64) -> i64, fn(x: string) -> i64]| 4;
   g(|x| 0)
 }"#,
-    prints("i64:4");
+    refused("does not contain fn(x: _) -> i64");
     FuseExpect::None
 );
 
@@ -9348,8 +9348,8 @@ run!(
   let g = |p, q| { let u = never(); let r = f(u); u <- p; u <- q; r };
   g(1, "s")
 }"#,
-    prints("[[], []]");
-    FuseExpect::Jit
+    refused("could go to more than one member");
+    FuseExpect::None
 );
 run!(
     argument_into_an_identity_argument_union,
@@ -9360,8 +9360,8 @@ run!(
   let g = |p, q| { let u = never(); let r = f(u); u <- p; u <- q; r };
   g(1, "s")
 }"#,
-    prints("[[], []]");
-    FuseExpect::Jit
+    refused("could go to more than one member");
+    FuseExpect::None
 );
 run!(
     argument_into_an_identity_body_union,
@@ -9372,8 +9372,8 @@ run!(
   let g = |p, q| { let u = never(); let r = f(u); u <- p; u <- q; r };
   g(1, "s")
 }"#,
-    prints("[[], []]");
-    FuseExpect::Jit
+    refused("could go to more than one member");
+    FuseExpect::None
 );
 run!(
     argument_into_a_typedef_union_of_one_variable,
@@ -10292,8 +10292,8 @@ run!(
   let f = |x: P<'a, 'b>| -> i64 0;
   f([1])
 }"#,
-    prints("i64:0");
-    FuseExpect::Jit
+    refused("could go to more than one member");
+    FuseExpect::None
 );
 run!(
     decided_array_into_a_typedef_union_of_one_variable,
@@ -10423,8 +10423,8 @@ run!(
   let g = |y| f(y);
   g(([null], null))
 }"#,
-    prints("[[null], null]");
-    FuseExpect::Jit
+    refused("could go to more than one member");
+    FuseExpect::None
 );
 run!(
     wrapper_into_a_bound_union_one_member_takes,
@@ -10444,8 +10444,8 @@ run!(
   let g = |u| { let h = |w| f(w); h(u) };
   g(([null], null))
 }"#,
-    prints("[[null], null]");
-    FuseExpect::Jit
+    refused("could go to more than one member");
+    FuseExpect::None
 );
 run!(
     nested_function_into_a_bound_union_one_member_takes,
@@ -10485,8 +10485,8 @@ run!(
   let f = |x: P<'a, 'b>| -> i64 0;
   f([])
 }"#,
-    prints("i64:0");
-    FuseExpect::Jit
+    refused("could go to more than one member");
+    FuseExpect::None
 );
 run!(
     empty_array_into_a_typedef_union_of_two_decided_arrays,
@@ -10517,7 +10517,7 @@ run!(
   let g = |u, v, w| f(u, v, w);
   g([], never(), never())
 }"#,
-    prints("[]");
+    refused("could go to more than one member");
     FuseExpect::None
 );
 
@@ -10555,7 +10555,7 @@ run!(
   let f = |x: P<'a, 'b>, y: 'a, z: 'b| x;
   f([1], never(), never())
 }"#,
-    prints("[i64:1]");
+    refused("could go to more than one member");
     FuseExpect::None
 );
 run!(
@@ -10673,8 +10673,8 @@ run!(
   let f = |x: P<'a, 'b>, y: E<'a, 'c>, z: 'd| (x, y);
   f([1], 5, "s")
 }"#,
-    prints("[[i64:1], i64:5]");
-    FuseExpect::Jit
+    refused("could go to more than one member");
+    FuseExpect::None
 );
 // A variable standing in a union beside another undecided member does
 // not widen: the first argument that meets it decides it, so that
@@ -10738,8 +10738,8 @@ run!(
   let l = |y: 'a, x: P3<'a, 'b, 'c>| x;
   l("s", [1])
 }"#,
-    prints("[i64:1]");
-    FuseExpect::Jit
+    refused("could go to more than one member");
+    FuseExpect::None
 );
 
 run!(
@@ -10750,8 +10750,8 @@ run!(
   let f = |x1: P<'a, 'b>, x2: E<'b, 'c>, x3: E<'c, 'a>| (x1, x2, x3);
   f([1], "s", 2)
 }"#,
-    prints(r#"[[i64:1], "s", i64:2]"#);
-    FuseExpect::Jit
+    refused("could go to more than one member");
+    FuseExpect::None
 );
 // The member the argument went to is the one the result reads: a test of
 // the result's members, and a result typed by the variable of the member
@@ -11892,7 +11892,7 @@ run!(
   let r = g(|q: i64| q);
   0
 }"#,
-    prints("i64:0");
+    refused("could go to more than one member");
     FuseExpect::None
 );
 run!(
@@ -12034,7 +12034,7 @@ run!(
   let r = g([], |q: i64| 0);
   0
 }"#,
-    prints("i64:0");
+    refused("could go to more than one member");
     FuseExpect::None
 );
 
@@ -12162,7 +12162,7 @@ run!(
   let r = s.fld(|q: string| 1);
   0
 }"#,
-    is(Value::I64(0));
+    refused("could go to more than one member");
     FuseExpect::None
 );
 run!(
@@ -12508,8 +12508,8 @@ run!(
   let g = |v: 'r| f(v);
   g(1)
 }"#,
-    prints("i64:0");
-    FuseExpect::Jit
+    refused("could go to more than one member");
+    FuseExpect::None
 );
 run!(
     declared_variable_into_a_union_with_a_named_member_of_one_variable,
@@ -15014,7 +15014,7 @@ run!(
   let g: fn(k: D<Any, Any, i64>, z: i64) -> i64 = outer;
   g(`U(|x0, x1, x2| 0), 1)
 }"#,
-    refused("`Y(D<Any, i64, Any>) could go to more than one member of the union");
+    refused("`Y(D<Any, Any, null>) could go to more than one member of the union");
     FuseExpect::None
 );
 
@@ -17586,7 +17586,8 @@ run!(
   let f = 'a3: O<'a4>, 'a4: [Array<'a5>, Array<O<'a5>>], 'a5: string |x3: 'a3| x3;
   f(["s"])
 }"#,
-    prints("[\"s\"]")
+    refused("could go to more than one member");
+    FuseExpect::None
 );
 
 run!(
@@ -17597,7 +17598,7 @@ run!(
     |x3: 'a3, x5: 'a5| x3;
   f(["s"], never())
 }"#,
-    prints("[\"s\"]");
+    refused("could go to more than one member");
     FuseExpect::None
 );
 
@@ -19703,7 +19704,7 @@ run!(
     { let f = |_: i64| str::parse; { let g = f(0); g } };
     1
 }"#,
-    is(Value::I64(1));
+    refused("the type 'b must be known here");
     FuseExpect::None
 );
 

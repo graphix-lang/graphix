@@ -996,28 +996,6 @@ impl Type {
         self.rename_int(known).unwrap_or_else(|| self.clone())
     }
 
-    /// Self with each open cell `image` maps, by its address, replaced by
-    /// its image; every other cell, bound or open, is kept.
-    pub(crate) fn swap_cells(&self, image: &dyn Fn(usize) -> Option<Type>) -> Type {
-        if self.is_tvar_free() {
-            return self.clone();
-        }
-        self.swap_int(image).unwrap_or_else(|| self.clone())
-    }
-
-    fn swap_int(&self, image: &dyn Fn(usize) -> Option<Type>) -> Option<Type> {
-        if self.is_tvar_free() {
-            return None;
-        }
-        ensure_sufficient(|| match self {
-            Type::TVar(tv) => tv.open_cell().and_then(|o| image(o.cell_addr())),
-            Type::Fn(ft) => {
-                ft.cow_walk(|t| t.swap_int(image)).map(|f| Type::Fn(Gc::new(f)))
-            }
-            t => t.cow_children(&mut |c| c.swap_int(image)),
-        })
-    }
-
     pub(in crate::typ) fn rename_int(
         &self,
         known: &AHashMap<usize, TVar>,

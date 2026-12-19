@@ -552,9 +552,6 @@ pub struct CompileCtx {
     /// so `callback_facts` and uncalled `assertion_failure` resolve them once
     /// impls are registered instead of treating them as `PURE`.
     pub(crate) unresolved_trait_calls: Mutex<TrackedMap<LambdaId, UnresolvedTraitCalls>>,
-    /// Block-scoped bindings kept in a dynamic module's imported view, so
-    /// `settle_input` treats only bindings a dynamic load can reach as surviving.
-    pub(crate) dyn_surviving_binds: TrackedSet<BindId>,
     /// The lets each block being compiled writes, by statement and name.
     pub(crate) written: node::BlockWrites,
     /// Per block being compiled that declares types, innermost last: its
@@ -875,7 +872,6 @@ impl CompileCtx {
             static_callees: self.static_callees.clone(),
             bind_reads: Mutex::new(self.bind_reads.lock().fork()),
             unresolved_trait_calls: Mutex::new(self.unresolved_trait_calls.lock().fork()),
-            dyn_surviving_binds: self.dyn_surviving_binds.fork(),
             written: self.written.fork(),
             block_typedefs: self.block_typedefs.clone(),
             declared_returns: AHashSet::new(),
@@ -943,7 +939,6 @@ impl CompileCtx {
             static_callees: _,
             bind_reads,
             unresolved_trait_calls,
-            dyn_surviving_binds,
             written: _,
             block_typedefs: _,
             declared_returns: _,
@@ -991,7 +986,6 @@ impl CompileCtx {
                 _ => None,
             },
         );
-        self.dyn_surviving_binds.join(dyn_surviving_binds);
         self.builtin_bindings.join(builtin_bindings);
         self.fn_forward_resolutions.join(fn_forward_resolutions);
         self.pending_imports.extend(pending_imports);
@@ -1303,7 +1297,6 @@ impl ExecState {
                 static_callees: Arc::new(StaticCallees::default()),
                 bind_reads: Mutex::new(TrackedMap::default()),
                 unresolved_trait_calls: Mutex::new(TrackedMap::default()),
-                dyn_surviving_binds: TrackedSet::default(),
                 written: node::BlockWrites::default(),
                 block_typedefs: Vec::new(),
                 declared_returns: AHashSet::new(),

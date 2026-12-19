@@ -568,6 +568,9 @@ impl Solving {
         }
         self.copied = outer;
         self.copied_parts = outer_parts;
+        if !self.deriving && !self.scheming && !at.is_generic() {
+            self.mark_return_reads_type(&t);
+        }
         t
     }
 
@@ -996,7 +999,6 @@ impl Solving {
             {
                 self.has_type_directed = true;
             }
-            self.not_made = None;
             n.with_cell(|cell| {
                 let mut c = cell.write();
                 c.lower = lower;

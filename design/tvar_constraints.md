@@ -17,22 +17,26 @@ cell records a bound and passes it on: a new lower bound meets every upper bound
 upper bound meets every lower bound (`Solving::relate_in`, `cells`, `arrive`, `record`). Two types with no
 open cell are related by `typ/holds.rs`, which `relate_in` delegates every such pair to.
 Open union choices are held rather than eagerly committed on arrival, and pending work
-at fixing follows dataflow order with source-position tie-breaking, so statement order
-does not change the verdict.
+at fixing follows directed dataflow order (cycles of pending uses and ambiguous
+multi-member union choices are refused rather than picked arbitrarily), so statement
+order does not change the verdict.
 
 **Fixing.** Cells are fixed at each definition's close (`generalize`), in each
 instance's own solver, on demand for a waiting use, and at the end of a check
-(`Solving::finish`, `fix_round`, `fix`, `fixed`); a scheme's quantified variables are
+(`Solving::finish`, `fix_scope`, `fix`, `fixed`); a scheme's quantified variables are
 never fixed, and a cell in a cycle may be fixed again once its feeder settles
 (`fixed_again_after`). Fixing gives a cell the union of its lower bounds, or with none:
-for a cell a type-directed operation makes (`Solving::is_made`), the narrowest type its
-uses demand; for any other cell, bottom (`_`). A use
+for a type-directed cell (`reads_type`: bounded `Concrete` or `Function`), the narrowest
+existing demand (or unique union member) its uses ask for; for any other cell, bottom
+(`_`). A use
 registered on a cell (`Use::Field`, `Index`, `Element`, `Call`, `With`, `Write`,
-`Defaults`, `Method`, `Select`/`Routed`) runs at every arrival and, if still unmet, at
+`Method`, `Select`/`Routed`) runs at every arrival and, if still unmet, at
 fixing. A `?` or `$` and a held union choice wait in
-`Solving::strips` and `held` and are paid in `fix_scope` (`fix_pending` /
-`place_multi_held` / `fix_cells`), breaking remaining `Order::Free` ties among source SCCs
-of `fed_by` by source position. `Number` is a union of numeric primitives, not a
+`Solving::strips` and `held` and are paid in `fix_scope` (`fix_pending` and `fix_cells`
+in two stages: first draining unfed pending uses and non-waiting cells to a fixed point,
+then refusing any unblocked ambiguous union choice or directed cycle of pending uses via
+`refuse_pending_cycle` before forcing remaining cells). `Number` is a union of numeric
+primitives, not a
 predicate; `Singleton` is enforced in `fixed`; predicates (`Ordered`, `Discernible`,
 `NoError`, `Function`, `Concrete`, traits) are queued by `fix_cell` and judged in
 `judge_cell` from `judge` once every cell of the input is fixed. Type-directed builtins
@@ -72,10 +76,10 @@ untyped parameter's bound is what its body needs.
 **Unions.** A value two members of a union could take — or an open-feeder value
 against a union with a variable member, or any check inside a trial (`attempts > 0`) —
 is held until something decides (`below_union`, `held`); a member that can never take
-it is out at once. At an input's end (`fix_scope`), a decided value nothing chose
-between goes to every member that takes it (`place_multi_held`, refusing placements that
-leave a recursive typedef choice held), and what is still held after that is
-refused; an open member something else decided is fixed first and takes no other type.
+it is out at once. At an input's end (`fix_scope`), if one member uniquely holds the
+value (or one open member remains beside decided ones) it goes there; if more than one
+member could still take it, the choice is refused (`refuse_pending_cycle`); an open
+member something else decided is fixed first and takes no other type.
 
 **Selects.** A select registers its arms on its scrutinee (`bounds::select`). Each value
 that reaches the scrutinee is routed down the arms (`select_route`, `route_reach`,
@@ -160,22 +164,21 @@ no "must be known here" let f = |x: 'a, y: 'a| -> 'a y; f(str::parse("1"), 1)
 | an order asked of a function is refused where the definition asking it closes, called or not | `Solving::generalize` (`hold_shape`) |
 | a cell of a definition that a variable of its scheme flows into (a call's cell in a function inside it) is the scheme's too, so each instance has its own | `Solving::quantify_fed` |
 | a cell a definition leaves undecided that must be one type is left to its instances only where it reaches a variable of its scheme; one that waits on a cell of the code around (arithmetic over an outer function's parameter) is left by the definition around whose variable it reaches | `Solving::generalize` |
-| an empty cell nothing flows into stays bottom (`_`) unless an operation makes values at its type (`Concrete` or `Function` on the cell or a feeder, `made_at`): type-directed empty cells take the meet of what is demanded above them (narrowed by `NoError` alone via `within_no_error`), while unmade empty cells fix to bottom (`⊥ <: T`) | `Solving::fixed`, `bounds::made_at`, `bounds::within_no_error` |
+| an empty cell nothing flows into stays bottom (`_`) unless it carries `Concrete` or `Function` (`reads_type`): type-directed empty cells take the narrowest existing demand (or unique union member) above them (narrowed by `NoError` via `within_no_error`), while all other empty cells fix to bottom (`⊥ <: T`) | `Solving::fixed`, `bounds::reads_type`, `bounds::within_no_error` |
 | a waiting select left to a scheme's instances quantifies and generalizes its pattern-binding cells (and own cells they reach) so each instance copies its own bindings and the end of the input does not prematurely freeze the scheme's cells | `Solving::generalize` (`Left::Waiting`) |
 | a type-directed cell nothing flows into is no type where the type demanded of it holds a cell it flows into: fixed at that type it would hold itself | `Solving::fixed`, `bounds::takes` |
 | a type-directed cell nothing flows into that is asked for as one declared variable of a definition is that variable where the variable's own bounds hold whatever else is asked of the cell: the result of `math::zero()` used as a function's `'a: Number + Singleton` is `'a`, each instance's own type, where the cell's bound `Number` alone made it `Number`, which no declared variable takes | `Solving::fixed` (`as_declared`) |
-| the types demanded of a cell nothing flows into are met through their names: a named union and a set of primitives share what the union's members and the set share | `Solving::meet` |
+| the types demanded of a type-directed cell nothing flows into are met by picking an existing demand (or unique member of a union demand) that every other demand holds | `Solving::meet` |
 | a cell that flows into a deeper cell held to one type is held to one type too: a bound is kept by the deeper side, so the shallower cell keeps the types the deeper one is held to and not the cell. With nothing flowing into it it is no type, where fixed at those types it would flow on as a value of each; given two, it is refused whether they come before the deeper cell's definition or after | `Solving::arrive` |
 | a type with a part nothing reaches (a tuple, struct or variant holding bottom) is judged by its shape in every relation, the part fitting any type as bottom does: the check and the build hold it alike, written in place or bound first. A select routes such a type down no arm, so what its arms' tests admit judges its shape where it is routed, as the bound they put on a scrutinee nothing has decided does | `Solving::select_shape`, `bounds::admitted` |
-| a type-directed cell fixed by what is asked of it holds that type for the cells fixed after it, and a type-directed cell nothing flowed into and nothing is asked of holds what the cells below it became, one fixed by what was asked of it before among them, so the order they are fixed in decides nothing: a typed read asked its type through a block is that type in a call that only holds it, and a callback's parameter is the type a builtin's variable took from what was asked of its result. A cell nothing decided while a cell that flows into it was being fixed around it is fixed again once that cell is, and asks nothing of it meanwhile: a `let` that names a pattern's bind before an operator reads it gives the operator the bind's type, never no type | `Solving::settled`, `Solving::held_below`, `Solving::fix_cell` |
+| a type-directed cell fixed by what is asked of it holds that type for the cells fixed after it, and `fix_cells` fixes constraining flowing cells (`copied_formal` / `singleton`), then `reads_type` empty cells, then remaining flowing and empty cells; `Solving::fixed` walks upward through open undecided cells (and `shallow_flow`) without forcing sibling lower bounds. A cell nothing decided while a cell that flows into it was being fixed around it is fixed again once that cell is, and asks nothing of it meanwhile | `Solving::settled`, `Solving::fix_cells`, `Solving::fixed`, `Solving::fix_cell` |
 | a scheme's variable no instance could change is copied as its value, the union of what flows into it and into each cell it holds as a bound: a cell that closed before a shallower one took its type holds that one as a bound and was given nothing since | `Solving::copy_frozen`, `bounds::frozen` |
 | a write through a reference takes its shape from a writable reference asked of the cell, never from a read-only one: a read of `*r` asks only that `r` be a reference, so a parameter read and written through is each call's reference | `Use::Write`, `Solving::apply_use` |
 | a writable place through a dereference (`&mut (*r)[i]`, `&mut *r`) writes through `r`: what `*r` reads is written back whole, so the place's root is exactly `r`'s referent and `r` is writable | `node/place.rs` (`ByRef::typecheck0_with`) |
 | the last fixing round is repeated while it fixes something: a cell it fixes may give a waiting select its value, and the select a cell its first bound | `Solving::fix_scope` |
 | at an input's end every scheme has closed: a cell that reaches a scheme's variable (a value a named function reads) waits for nothing, and is fixed in order with the rest, so a use waiting on it is paid | `bounds::later`, `Solving::fixable` |
-| a monomorphic function value surviving in an input's bindings or result at its end cannot leave a return-only `Concrete` or `Function` cell undecided: a cell in its return absent from its parameters is refused at the check rather than settled to bottom, while a parameter-bounded builtin held as a value stays accepted | `Solving::cells`, `settle::settle_input` |
-| a waiting use (a held choice, a select, a `?` or `$`) is paid after any other whose result flows into what it reads; `Order::Reach` uses and non-waiting cells fix to a fixed point before escalating step by step through `Order::Flow`, `Order::Free` (restricted to source SCCs of `fed_by`, breaking ties by source position), `place_multi_held`, and forced cells | `Solving::fix_scope`, `fix_pending`, `pick_free_source_scc`, `fed_by` |
-| a join cell downstream of an undecided type-directed (`made_at`) feeder is deferred in `fix_cells` past `ready_flowing` and `empty` so the feeder fixes by what is asked of it first; `Solving::fixed` walks upward through downstream join cells without forcing sibling lower bounds | `Solving::fix_cells`, `reaching_undecided`, `Solving::constrains_by_siblings`, `Solving::fixed` |
+| every return-position `Concrete` or `Function` cell instantiated from a scheme is marked made (`mark_return_reads_type`) and refused at `Solving::finish` if it fixes to bottom, regardless of whether its binding survives | `Solving::mark_return_reads_type`, `Solving::judge_cell` |
+| a waiting use (a held choice, a select, a `?` or `$`) is paid in directed dataflow order (`!fed_by` over forward `pending_reaches`) in a two-stage fixpoint; unblocked ambiguous multi-member union choices and directed cycles of pending uses are refused at `last` | `Solving::fix_scope`, `fix_pending`, `pending_reaches`, `refuse_pending_cycle` |
 | distinct recursive typedefs whose bodies are identical (at any polarity) or disjoint-head strict-subset unions (at covariant self-reference polarity) compare by parameter variance instead of unfolding; divergent recursive pairs hit a per-`(def_a, def_b)` `WALK_PAIRS` expansion cap rather than exhausting memory | `variance::bodies_embed`, `Solving::unfolded`, `Holds::expanded` |
 | type-mismatch refusals print generated open cells at their lower bounds while keeping user-written variable names intact | `Solving::at_lower_bound`, `Solving::unfolded` |
 | refutable or shape-mismatched `let` destructuring patterns report `let pattern {written} does not match {type}` (preserving written patterns across generic instances) | `node/pattern/compile.rs` (`destructure_let`), `Solving::destructure_written` |

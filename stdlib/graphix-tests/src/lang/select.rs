@@ -6972,7 +6972,7 @@ run!(partial_struct_under_a_test_of_undecided_members, r#"{
     x <- 1;
     y <- 2;
     r
-}"#, prints("[i64:1]"); FuseExpect::Jit);
+}"#, refused("could go to more than one member"); FuseExpect::None);
 
 run!(partial_struct_under_a_test_of_decided_members, r#"{
     let t = true;
@@ -7006,7 +7006,7 @@ run!(nested_partial_struct_under_a_test_of_undecided_members, r#"{
     x <- 1;
     y <- 2;
     r
-}"#, prints("i64:1"); FuseExpect::Jit);
+}"#, refused("could go to more than one member"); FuseExpect::None);
 
 run!(partial_struct_unnamed_cell_beside_a_named_one_settles, r#"{
     let b = true;

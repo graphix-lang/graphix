@@ -5789,15 +5789,22 @@ run!(
 // held to nothing its definition's check did not ask.
 run!(
     a_function_holding_a_generic_builtin_is_called_through_a_collection,
-    r#"{ let t = |x| [queuefn, x]; array::len(array::flat_map([1], t)) }"#,
+    r#"{ let t = |x| [once, x]; array::len(array::flat_map([1], t)) }"#,
     is(Value::I64(2));
     FuseExpect::None
 );
 
 run!(
     a_function_holding_a_generic_builtin_is_called_by_another,
-    r#"{ let t = |x| [queuefn, x]; let u = |f| f(1); array::len(u(t)) }"#,
+    r#"{ let t = |x| [once, x]; let u = |f| f(1); array::len(u(t)) }"#,
     is(Value::I64(2));
+    FuseExpect::None
+);
+
+run!(
+    a_function_holding_uncalled_function_bounded_builtin_is_refused,
+    r#"{ let t = |x| [queuefn, x]; let u = |f| f(1); array::len(u(t)) }"#,
+    refused("must be a function here");
     FuseExpect::None
 );
 

@@ -1644,8 +1644,8 @@ run!(
 run!(
     a_call_result_in_a_lets_two_variables_prints_its_name,
     "{ let m = 'c: Number |g: fn() -> 'c| -> i64 { let r: ['x, 'y] = g(); 0 }; m(|| 1) }",
-    prints("i64:0");
-    FuseExpect::Jit
+    refused("could go to more than one member");
+    FuseExpect::None
 );
 
 run!(
