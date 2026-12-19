@@ -2867,16 +2867,15 @@ run!(
     is(Value::I64(2))
 );
 
-// A trait method with an optional label is called, never used as a value:
-// its default is each impl's, which a value of the method cannot give.
+// Trait methods do not support defaulted labels (`?#`): use a required label.
 run!(
-    optional_labeled_method_value_refused,
+    trait_method_defaulted_label_refused,
     r#"{
     trait Show { val show: fn(?#n: i64, self) -> string };
     impl Show for i64 { let show = |#n = 1, i| "i[i * n]" };
     array::map([1, 2], Show::show)
 }"#,
-    refused("Show::show takes the optional label #n");
+    refused("trait method show cannot have defaulted label ?#n: trait methods do not support defaulted labels (use a required label `#n`)");
     FuseExpect::None
 );
 
@@ -3919,8 +3918,8 @@ run!(
     )
 );
 
-// A method that calls into a struct holding a call's result is told the
-// function is one instance: a lambda in its place lifts the refusal.
+// A method that calls into a struct holding a call's result is refused:
+// a struct holding lambdas is monomorphic.
 run!(
     method_over_a_struct_holding_a_call_result_names_a_lambda,
     r#"{
@@ -3933,18 +3932,6 @@ run!(
     refused(
         "a declared type variable meets a value from outside the definition that declares it ('a)"
     )
-);
-
-run!(
-    method_over_a_struct_holding_a_lambda_in_place_of_the_call,
-    r#"{
-    let s0 = {g: |s, x| x, h: |s, x| x};
-    trait Put { val put: fn(self, x: 'a) -> 'a };
-    impl Put for i64 { let put = |s, x| s0.h(s, x) };
-    (Put::put(1, 1), Put::put(1, "s"))
-}"#,
-    prints(r#"[i64:1, "s"]"#);
-    FuseExpect::None
 );
 
 // A method that calls a lambda something writes is told that binding, by
@@ -4022,8 +4009,9 @@ run!(
     (Put::put(c, 1), Put::put(c, "s"))
 }"#,
     refused(
-        "a declared type variable meets a value from outside the definition that declares it ('a)"
-    )
+        "where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"
+    );
+    FuseExpect::None
 );
 
 run!(
@@ -4075,175 +4063,24 @@ run!(
     )
 );
 
-// A method whose value reads a generic binding, or a field or tuple of
-// one, past parentheses and a block's final expression, carries its scheme
-// as a `let` of it does: each call copies it.
+// A struct holding a lambda is monomorphic, so reading its field cannot
+// implement a generic trait method.
 run!(
-    method_value_read_from_a_generic_struct_runs_at_two_types,
+    method_value_read_from_struct_is_monomorphic_refused,
     r#"{
     type C = Abstract<i64>;
     let s = {g: |s, x| x};
-    trait Put { val put: fn(self, x: 'a) -> 'a };
-    impl Put for C { let put = s.g };
-    let c = C(1);
-    (Put::put(c, 1), Put::put(c, "s"))
-}"#,
-    prints("[i64:1, \"s\"]")
-);
-
-run!(
-    method_value_read_from_a_generic_tuple_runs_at_two_types,
-    r#"{
-    type C = Abstract<i64>;
-    let p = (|s, x| x, 1);
-    trait Put { val put: fn(self, x: 'a) -> 'a };
-    impl Put for C { let put = p.0 };
-    let c = C(1);
-    (Put::put(c, 1), Put::put(c, "s"))
-}"#,
-    prints("[i64:1, \"s\"]")
-);
-
-run!(
-    method_value_read_through_parens_a_block_and_a_sibling_method,
-    r#"{
-    type C = Abstract<i64>;
-    let s = {g: |s, x| x};
-    trait Put {
-      val put: fn(self, x: 'a) -> 'a;
-      val two: fn(self, x: 'a) -> ('a, 'a) = |s, x| (put(s, x), put(s, x))
-    };
-    impl Put for C { let put = (s).g; let two = |s, x| (put(s, x), x) };
-    impl Put for i64 { let put = { let k = 1; s.g } };
-    impl Put for string { let put = s.g; let two = |s, x| (x, x) };
-    let c = C(1);
-    (Put::put(c, 1), Put::put(c, "s"), Put::two(c, 2), Put::two(3, "t"), Put::put("u", 4))
-}"#,
-    prints("[i64:1, \"s\", [i64:2, i64:2], [\"t\", \"t\"], i64:4]")
-);
-
-run!(
-    default_method_value_read_from_a_generic_struct_runs_at_two_types,
-    r#"{
-    type C = Abstract<i64>;
-    let s = {g: |s, x| x};
-    trait Put { val put: fn(self, x: 'a) -> 'a = s.g };
-    impl Put for C {};
-    impl Put for i64 {};
-    let c = C(1);
-    (Put::put(c, 1), Put::put(c, "s"), Put::put(2, 1.5))
-}"#,
-    prints("[i64:1, \"s\", f64:1.5]")
-);
-
-run!(
-    method_value_read_in_a_generic_impl_and_a_union_dispatch,
-    r#"{
-    type B<'a> = Abstract<'a>;
-    let s = {g: |s, x| x};
-    trait Put { val put: fn(self, x: 'a) -> 'a };
-    impl<'b> Put for B<'b> { let put = s.g };
-    impl Put for string { let put = |s, x| x };
-    let c: B<i64> = B(1);
-    let d: B<string> = B("q");
-    let f = |v: [B<i64>, string], x| (Put::put(v, x), Put::put(v, 0));
-    let g = 'a: Put |v: 'a, x| Put::put(v, x);
-    (Put::put(c, 1), Put::put(d, "s"), f(c, "a"), f("z", 1.5), g(c, 2), g(d, "t"))
-}"#,
-    prints("[i64:1, \"s\", [\"a\", i64:0], [f64:1.5, i64:0], i64:2, \"t\"]")
-);
-
-// The declaration holds the scheme a method's value reads as it holds a
-// lambda's signature: its shape, its variables and its bounds.
-run!(
-    method_value_read_less_general_than_declared_is_refused,
-    r#"{
-    type C = Abstract<i64>;
-    let s = {g: |s, x: i64| x};
-    trait Put { val put: fn(self, x: 'a) -> 'a };
-    impl Put for C { let put = s.g };
-    let c = C(1);
-    (Put::put(c, 1), Put::put(c, "s"))
-}"#,
-    refused("type mismatch i64 does not contain 'a")
-);
-
-run!(
-    method_value_read_with_a_bound_the_declaration_lacks_is_refused,
-    r#"{
-    type C = Abstract<i64>;
-    let s = {g: |s, x| x + x};
     trait Put { val put: fn(self, x: 'a) -> 'a };
     impl Put for C { let put = s.g };
     let c = C(1);
     (Put::put(c, 1), Put::put(c, "s"))
 }"#,
     refused(
-        "the implementation requires 'a: Number + Singleton, which the signature does not declare"
-    )
+        "a declared type variable meets a value from outside the definition that declares it (fn(self: C, x: 'a) -> 'a)"
+    );
+    FuseExpect::None
 );
 
-run!(
-    method_value_read_joining_self_and_a_declared_variable_is_refused,
-    r#"{
-    type C = Abstract<i64>;
-    let s = {g: |s: 'q, x: 'q| -> 'q select true { true => s, false => x }};
-    trait Put { val put: fn(self, x: 'a) -> 'a };
-    impl Put for C { let put = s.g };
-    let c = C(1);
-    (Put::put(c, 1), Put::put(c, "s"))
-}"#,
-    refused("type mismatch 'a does not contain C")
-);
-
-run!(
-    method_value_read_of_another_self_is_refused,
-    r#"{
-    type C = Abstract<i64>;
-    let s = {g: |s: i64, x| x};
-    trait Put { val put: fn(self, x: 'a) -> 'a };
-    impl Put for C { let put = s.g };
-    let c = C(1);
-    (Put::put(c, 1), Put::put(c, "s"))
-}"#,
-    refused("type mismatch i64 does not contain C")
-);
-
-// A cell of the scheme that a binding outside holds is one type, which no
-// call copies: the read is followed to the lambda behind it, and what that
-// lambda writes is named.
-run!(
-    method_value_read_over_an_outer_binding_is_refused,
-    r#"{
-    type C = Abstract<i64>;
-    let y = never();
-    let s = {g: |s, x| { y <- x; x }};
-    trait Put { val put: fn(self, x: 'a) -> 'a };
-    impl Put for C { let put = s.g };
-    let c = C(1);
-    (Put::put(c, 1), Put::put(c, "s"))
-}"#,
-    refused(
-        "where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"
-    )
-);
-
-run!(
-    method_value_read_over_an_outer_binding_of_every_type,
-    r#"{
-    type C = Abstract<i64>;
-    let y: Any = never();
-    let s = {g: |s, x| { y <- x; x }};
-    trait Put { val put: fn(self, x: 'a) -> 'a };
-    impl Put for C { let put = s.g };
-    let c = C(1);
-    (Put::put(c, 1), Put::put(c, "s"))
-}"#,
-    prints("[i64:1, \"s\"]")
-);
-
-// A generic binding's read of a call's result is that result's one
-// instance: no binding holds it, and a lambda in its place lifts it.
 run!(
     method_value_read_of_a_call_result_names_a_lambda,
     r#"{
@@ -4260,34 +4097,6 @@ run!(
     )
 );
 
-run!(
-    method_value_read_of_a_lambda_in_place_of_the_call,
-    r#"{
-    type C = Abstract<i64>;
-    let s = {g: |s, x| x, h: |s, x| x};
-    trait Put { val put: fn(self, x: 'a) -> 'a };
-    impl Put for C { let put = s.h };
-    let c = C(1);
-    (Put::put(c, 1), Put::put(c, "s"))
-}"#,
-    prints("[i64:1, \"s\"]")
-);
-
-// An annotated `let` of a generic binding's read is one instance, a
-// method's as any other.
-run!(
-    method_value_read_under_an_annotation_fits,
-    r#"{
-    type C = Abstract<i64>;
-    let s = {g: |s, x| x};
-    trait Put { val put: fn(self, x: 'a) -> 'a };
-    impl Put for C { let put: fn(self, x: 'a) -> 'a = s.g };
-    let c = C(1);
-    (Put::put(c, 1), Put::put(c, "s"))
-}"#,
-    prints("[i64:1, \"s\"]")
-);
-
 // At one type the declaration decides what a method's value leaves open,
 // as an annotation on its `let` would.
 run!(
@@ -4295,12 +4104,12 @@ run!(
     r#"{
     type C = Abstract<i64>;
     let mk = |z| |s, x| x + z;
-    let s = {g: |s, x| x};
+    let g = |s, x| x;
     trait Put { val put: fn(self, x: i64) -> i64; val get: fn(self, x: i64) -> i64 };
-    impl Put for C { let put = mk(1); let get = s.g };
-    impl Put for i64 { let put = select 1 { _ => |s, x| s + x }; let get = s.g };
+    impl Put for C { let put = mk(1); let get = g };
+    impl Put for i64 { let put = select 1 { _ => |s, x| s + x }; let get = g };
     let c = C(1);
-    (Put::put(c, 1), Put::get(c, 2), Put::put(3, 4), Put::get(5, 6), s.g(1, "a"))
+    (Put::put(c, 1), Put::get(c, 2), Put::put(3, 4), Put::get(5, 6), g(1, "a"))
 }"#,
     prints("[i64:2, i64:2, i64:7, i64:6, \"a\"]")
 );
@@ -4357,12 +4166,12 @@ run!(
 run!(
     method_value_read_with_a_narrower_generic_result_fits,
     r#"{
-    let s = {g: |s, x| x};
+    let g = |s, x| x;
     trait T { val k: fn(self, x: 'a) -> ['a, null] };
-    impl T for i64 { let k = s.g };
+    impl T for i64 { let k = g };
     (T::k(1, 2), T::k(1, "s"))
 }"#,
-    prints("[i64:2, \"s\"]"); FuseExpect::None
+    prints("[i64:2, \"s\"]")
 );
 
 run!(
@@ -5738,7 +5547,7 @@ run!(
     "/test.gx" => r#"
         let mk = |f: fn(x: [i64, string], y: string) -> i64| |s: i64, n: i64| -> i64 f(n, "s");
         trait Sz { val sz: fn(self, n: i64) -> i64 };
-        impl Sz for i64 { let sz = mk(|x: [self, 'b], y: 'b| -> i64 0) };
+        impl Sz for i64 { let sz = mk(|x: [self, string], y: string| -> i64 0) };
         let result = Sz::sz(1, 2)
     "#
 ; FuseExpect::None);
@@ -5746,12 +5555,12 @@ run!(
 // In the body of a lambda other than the method's own, the head's names
 // are that lambda's or its own.
 run!(
-    impl_head_variable_in_a_default_lambda_body_is_generic,
+    impl_head_variable_in_a_nested_lambda_body_is_generic,
     is(Value::I64(1)),
     "/test.gx" => r#"
-        trait T { val m: fn(?#g: fn(x: i64) -> i64, self) -> i64 };
+        trait T { val m: fn(self) -> i64 };
         impl<'a, 'b> T for (Array<'a>, Array<'b>) {
-            let m = |#g = |x: i64| -> i64 { let h = |z: 'a| -> i64 0; h(1) + h("s") + x }, s| array::len(s.0)
+            let m = { let g = |x: i64| -> i64 { let h = |z: 'a| -> i64 0; h(1) + h("s") + x }; |s| g(array::len(s.0)) }
         };
         let result = T::m(([1], ["s"]))
     "#
@@ -5903,16 +5712,14 @@ run!(
     "#
 );
 
-// A call of a method reads its trait's signature, which names no impl's
-// function, so no call judges the default of a function the method
-// returns: the method's value is held to the declared return as it is
-// written. A declared variable refuses the default, and the written type,
-// a default of the variable's own type and a hidden label pass.
+// Defaulted labels (`?#`) are only allowed on direct calls, not on
+// functions returned through a trait method's signature (whether optional
+// or omitted in the declared function type).
 run!(
-    method_return_default_under_a_declared_variable_refused,
-    refused("type mismatch 'z: unbound does not contain i64"),
+    method_return_default_optional_label_refused,
+    refused("a function with defaulted label ?#d cannot be passed through a function type with optional ?#d: defaults are only allowed on direct calls (wrap the call in a lambda)"),
     "/test.gx" => r#"
-        trait T { val mk: fn(self) -> {cb: fn(?#d: 'z, x: i64) -> string, n: i64} };
+        trait T { val mk: fn(self) -> {cb: fn(?#d: i64, x: i64) -> string, n: i64} };
         impl T for i64 { let mk = |s| {cb: |#d = 1, x: i64| cast<string>(d)$, n: 1} };
         let result = T::mk(1).cb(7)
     "#
@@ -5920,59 +5727,8 @@ run!(
 );
 
 run!(
-    method_return_default_refused_whatever_the_calls_pass,
-    refused("type mismatch 'z: unbound does not contain i64"),
-    "/test.gx" => r#"
-        trait T { val mk: fn(self) -> {cb: fn(?#d: 'z, x: i64) -> string, n: i64} };
-        impl T for i64 { let mk = |s| {cb: |#d = 1, x: i64| cast<string>(d)$, n: 1} };
-        let result = T::mk(1).cb(#d: "s", 7)
-    "#
-    ; FuseExpect::None
-);
-
-run!(
-    method_return_default_written_in_the_signature,
-    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if s == "1 1 s"),
-    "/test.gx" => r#"
-        trait T { val mk: fn(self) -> {cb: fn(?#d: i64, x: i64) -> string, n: i64} };
-        trait U { val mk: fn(self) -> {cb: fn(?#d: [i64, string], x: i64) -> string, n: i64} };
-        impl T for i64 { let mk = |s| {cb: |#d = 1, x: i64| cast<string>(d)$, n: 1} };
-        impl U for i64 { let mk = |s| {cb: |#d = 1, x: i64| cast<string>(d)$, n: 1} };
-        let result = "[T::mk(1).cb(7)] [U::mk(1).cb(7)] [U::mk(1).cb(#d: "s", 7)]"
-    "#
-    ; FuseExpect::None
-);
-
-run!(
-    method_return_default_of_the_signatures_variable,
-    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if s == "s 2 3 1 2"),
-    "/test.gx" => r#"
-        trait T { val mk: fn(self, v: 'z) -> {cb: fn(?#d: 'z, x: i64) -> string, n: i64} };
-        trait U { val mk: fn(self, v: 'z) -> {cb: fn(?#d: Array<'z>, x: i64) -> string, n: i64} };
-        impl T for i64 { let mk = |s, v| {cb: |#d = v, x: i64| cast<string>(d)$, n: 1} };
-        impl U for i64 { let mk = |s, v| {cb: |#d = [v], x: i64| "[array::len(d)]", n: 1} };
-        let a = "[T::mk(1, "s").cb(7)] [T::mk(1, 2).cb(7)] [T::mk(1, 2).cb(#d: 3, 7)]";
-        let result = "[a] [U::mk(1, "s").cb(7)] [U::mk(1, 2).cb(#d: [3, 4], 7)]"
-    "#
-    ; FuseExpect::None
-);
-
-run!(
-    method_return_default_open_under_the_declared_variable,
-    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if s == "7 8 7"),
-    "/test.gx" => r#"
-        trait T { val mk: fn(self) -> {cb: fn(?#d: Array<'z>, x: i64) -> i64, n: i64} };
-        trait U { val mk: fn(self) -> {cb: fn(?#d: 'z, x: i64) -> i64, n: i64} };
-        impl T for i64 { let mk = |s| {cb: |#d = [], x: i64| array::len(d) + x, n: 1} };
-        impl U for i64 { let mk = |s| {cb: |#d = never(), x: i64| x, n: 1} };
-        let result = "[T::mk(1).cb(7)] [T::mk(1).cb(#d: ["a"], 7)] [U::mk(1).cb(#d: 4, 7)]"
-    "#
-    ; FuseExpect::None
-);
-
-run!(
-    method_return_default_hidden_by_the_signature,
-    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if s == "1"),
+    method_return_default_omitted_by_signature_refused,
+    refused("a function with defaulted label ?#d cannot be passed where #d is omitted: defaults are only allowed on direct calls (wrap the call in a lambda)"),
     "/test.gx" => r#"
         trait T { val mk: fn(self) -> {cb: fn(x: i64) -> string, n: i64} };
         impl T for i64 { let mk = |s| {cb: |#d = 1, x: i64| cast<string>(d)$, n: 1} };
@@ -5981,366 +5737,13 @@ run!(
     ; FuseExpect::None
 );
 
-// The rule holds whatever the method's value is: a block, a binding's
-// read, a default body, a returned function, a part of the return.
-run!(
-    block_method_return_default_refused,
-    refused("write the default's type in the declared type"),
-    "/test.gx" => r#"
-        trait T { val mk: fn(self) -> {cb: fn(?#d: 'z, x: i64) -> string, n: i64} };
-        impl T for i64 { let mk = { let k = 1; |s| {cb: |#d = k, x: i64| cast<string>(d)$, n: 1} } };
-        let result = T::mk(1).cb(7)
-    "#
-    ; FuseExpect::None
-);
-
-run!(
-    method_reading_a_binding_return_default_refused,
-    refused("no default decides its type: write the default's type in the trait's declaration"),
-    "/test.gx" => r#"
-        let helper = |s: i64| {cb: |#d = 1, x: i64| cast<string>(d)$, n: 1};
-        trait T { val mk: fn(self) -> {cb: fn(?#d: 'z, x: i64) -> string, n: i64} };
-        impl T for i64 { let mk = helper };
-        let result = T::mk(1).cb(7)
-    "#
-    ; FuseExpect::None
-);
-
-run!(
-    method_reading_a_binding_return_default_holds,
-    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if s == "1 s s 3"),
-    "/test.gx" => r#"
-        let helper = |s: i64| {cb: |#d = 1, x: i64| cast<string>(d)$, n: 1};
-        let other = |s: i64, v: 'a| {cb: |#d = v, x: i64| cast<string>(d)$, n: 1};
-        trait T { val mk: fn(self) -> {cb: fn(?#d: i64, x: i64) -> string, n: i64} };
-        trait U { val mk: fn(self, v: 'z) -> {cb: fn(?#d: 'z, x: i64) -> string, n: i64} };
-        impl T for i64 { let mk = helper };
-        impl U for i64 { let mk = other };
-        let a = "[T::mk(1).cb(7)] [helper(1).cb(#d: "s", 7)]";
-        let result = "[a] [U::mk(1, "s").cb(7)] [U::mk(1, 2).cb(#d: 3, 7)]"
-    "#
-    ; FuseExpect::None
-);
-
-run!(
-    default_method_return_default_refused,
-    refused("type mismatch 'z: unbound does not contain i64"),
-    "/test.gx" => r#"
-        trait T {
-            val mk: fn(self) -> {cb: fn(?#d: 'z, x: i64) -> string, n: i64} =
-                |s| {cb: |#d = 1, x: i64| cast<string>(d)$, n: 1}
-        };
-        impl T for i64 { let mk = |s| {cb: |#d = never(), x: i64| cast<string>(x)$, n: 1} };
-        let result = T::mk(1).cb(#d: 4, 7)
-    "#
-    ; FuseExpect::None
-);
-
-run!(
-    default_method_return_default_of_self,
-    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if s == "a a"),
-    "/test.gx" => r#"
-        trait T {
-            val mk: fn(self) -> {cb: fn(?#d: self, x: i64) -> string, n: i64} =
-                |s| {cb: |#d = s, x: i64| "a", n: 1}
-        };
-        impl T for i64 {};
-        impl T for string {};
-        let result = "[T::mk(1).cb(7)] [T::mk("s").cb(#d: "t", 7)]"
-    "#
-    ; FuseExpect::None
-);
-
 run!(
     method_returned_function_default_refused,
-    refused("type mismatch 'z: unbound does not contain i64"),
+    refused("a function with defaulted label ?#d cannot be passed through a function type with optional ?#d: defaults are only allowed on direct calls (wrap the call in a lambda)"),
     "/test.gx" => r#"
-        trait T { val mk: fn(self) -> fn(?#d: 'z, x: i64) -> string };
+        trait T { val mk: fn(self) -> fn(?#d: i64, x: i64) -> string };
         impl T for i64 { let mk = |s| |#d = 1, x: i64| cast<string>(d)$ };
         let result = T::mk(1)(7)
-    "#
-    ; FuseExpect::None
-);
-
-run!(
-    method_return_default_in_an_array_of_options_refused,
-    refused("write the default's type in the declared type"),
-    "/test.gx" => r#"
-        trait T { val mk: fn(self) -> Array<[fn(?#d: 'z, x: i64) -> string, null]> };
-        impl T for i64 { let mk = |s| [|#d = 1, x: i64| cast<string>(d)$] };
-        let result = select T::mk(1)[0]$ { null as _ => "n", f => f(7) }
-    "#
-    ; FuseExpect::None
-);
-
-run!(
-    method_return_default_under_a_bounded_variable_refused,
-    refused("'z: unbound within Number does not contain i64"),
-    "/test.gx" => r#"
-        trait T { val mk: fn<'z: Number>(self) -> {cb: fn(?#d: 'z, x: i64) -> string, n: i64} };
-        impl T for i64 { let mk = |s| {cb: |#d = 1, x: i64| cast<string>(d)$, n: 1} };
-        let result = T::mk(1).cb(7)
-    "#
-    ; FuseExpect::None
-);
-
-// The judgment decides nothing of the impl's own variables: the method
-// of a generic impl is still each call's own.
-run!(
-    generic_impl_method_return_default_of_self,
-    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if s == "1 2 1 s"),
-    "/test.gx" => r#"
-        trait T { val mk: fn(self) -> {cb: fn(?#d: self, x: i64) -> string, n: i64} };
-        impl<'a> T for Array<'a> { let mk = |s| {cb: |#d = s, x: i64| "[array::len(d)]", n: 1} };
-        impl T for i64 { let mk = |s| {cb: |#d = 1, x: i64| cast<string>(d)$, n: 1} };
-        impl T for string { let mk = |s| {cb: |#d = s, x: i64| d, n: 1} };
-        let a = "[T::mk([1]).cb(7)] [T::mk(["a"]).cb(#d: ["b", "c"], 7)]";
-        let result = "[a] [T::mk(1).cb(7)] [T::mk("s").cb(7)]"
-    "#
-    ; FuseExpect::None
-);
-
-run!(
-    generic_impl_method_return_default_refused,
-    refused("type mismatch 'z: unbound does not contain i64"),
-    "/test.gx" => r#"
-        trait T { val mk: fn(self) -> {cb: fn(?#d: 'z, x: i64) -> string, n: i64} };
-        impl<'a> T for Array<'a> { let mk = |s| {cb: |#d = 1, x: i64| cast<string>(d)$, n: 1} };
-        let result = T::mk([1]).cb(7)
-    "#
-    ; FuseExpect::None
-);
-
-// A default whose type nothing has decided where the method is held to
-// its signature cannot stand under a declared variable; under a written
-// type it takes that type.
-run!(
-    method_return_default_undecided_under_a_declared_variable_refused,
-    refused("a declared type variable meets a value from outside the definition that declares it ('z)"),
-    "/test.gx" => r#"
-        let k = never();
-        trait T { val mk: fn(self) -> {cb: fn(?#d: 'z, x: i64) -> string, n: i64} };
-        impl T for i64 { let mk = |s| {cb: |#d = k, x: i64| cast<string>(d)$, n: 1} };
-        k <- 1;
-        let result = T::mk(1).cb(7)
-    "#
-    ; FuseExpect::None
-);
-
-run!(
-    method_return_default_undecided_array_under_a_declared_variable_refused,
-    refused("write the default's type in the declared type"),
-    "/test.gx" => r#"
-        let k = [];
-        trait T { val mk: fn(self) -> {cb: fn(?#d: Array<'z>, x: i64) -> i64, n: i64} };
-        impl T for i64 { let mk = { let j = 1; |s| {cb: |#d = k, x: i64| array::len(d) + x, n: j} } };
-        k <- ["a"];
-        let result = T::mk(1).cb(7)
-    "#
-    ; FuseExpect::None
-);
-
-run!(
-    method_return_default_undecided_under_a_written_type,
-    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if s == "1"),
-    "/test.gx" => r#"
-        let k = never();
-        trait T { val mk: fn(self) -> {cb: fn(?#d: i64, x: i64) -> string, n: i64} };
-        impl T for i64 { let mk = |s| {cb: |#d = k, x: i64| cast<string>(d)$, n: 1} };
-        k <- 1;
-        let result = T::mk(1).cb(7)
-    "#
-    ; FuseExpect::None
-);
-
-// A label the signature hides holds the returned function's own
-// variable, which the bind picks with the default: an undecided default
-// stands there. One level into a label the signature declares, the
-// variable is the signature's.
-run!(
-    method_return_hidden_label_undecided_array_default,
-    |v: Result<&Value>| matches!(v, Ok(Value::I64(7))),
-    "/test.gx" => r#"
-        let k = [];
-        trait T { val mk: fn(self) -> fn(x: i64) -> i64 };
-        impl T for i64 {
-            let mk = |s| |#w: fn(?#d: Array<'q>, x: i64) -> i64 = |#d = k, x: i64| array::len(d) + x, x: i64| w(x)
-        };
-        let result = T::mk(1)(7)
-    "#
-    ; FuseExpect::Jit
-);
-
-run!(
-    method_return_hidden_label_undecided_default,
-    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if s == "1"),
-    "/test.gx" => r#"
-        let k = never();
-        trait T { val mk: fn(self) -> fn(x: i64) -> string };
-        impl T for i64 {
-            let mk = |s| |#w: fn(?#d: 'q, x: i64) -> string = |#d = k, x: i64| cast<string>(d)$, x: i64| w(x)
-        };
-        k <- 1;
-        let result = T::mk(1)(7)
-    "#
-    ; FuseExpect::None
-);
-
-run!(
-    method_return_declared_label_undecided_default_one_level_in_refused,
-    refused("a declared type variable meets a value from outside the definition that declares it ('z)"),
-    "/test.gx" => r#"
-        let k = never();
-        trait T { val mk: fn(self) -> fn(?#w: fn(?#d: 'z, x: i64) -> string, x: i64) -> string };
-        impl T for i64 {
-            let mk = |s| |#w: fn(?#d: 'z, x: i64) -> string = |#d = k, x: i64| cast<string>(d)$, x: i64| w(x)
-        };
-        k <- 1;
-        let result = T::mk(1)(7)
-    "#
-    ; FuseExpect::None
-);
-
-// The walk judges the return alone: a method's own labeled default is
-// left to the call that omits it, a union self's included.
-run!(
-    method_own_default_is_left_to_its_calls,
-    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if s == "q 1 2.0"),
-    "/test.gx" => r#"
-        trait T { val cb: fn(?#d: 'z, self, x: i64) -> string };
-        impl T for i64 { let cb = |#d = 1, s, x: i64| cast<string>(d)$ };
-        impl T for string { let cb = |#d = "q", s, x: i64| cast<string>(d)$ };
-        let v: [i64, string] = "a";
-        let result = "[T::cb(v, 7)] [T::cb(1, 7)] [T::cb(#d: 2.0, 1, 7)]"
-    "#
-);
-
-// A call that omits a method's labeled default judges the default of the
-// impl its self argument decides, as a named function's is.
-run!(
-    method_own_default_beside_an_argument_of_another_type_takes_both,
-    prints("\"1 q\""),
-    "/test.gx" => r#"
-        trait T { val m: fn(?#w: 'z, self, y: 'z, x: i64) -> string };
-        impl T for i64 { let m = |#w: 'z = 1, s, y: 'z, x: i64| "[w] [y]" };
-        let result = T::m(1, "q", 7)
-    "#
-);
-
-run!(
-    method_own_default_of_a_union_self_member_beside_an_argument_of_another_type_takes_both,
-    prints("\"1 2\""),
-    "/test.gx" => r#"
-        trait T { val m: fn(?#w: 'z, self, y: 'z, x: i64) -> string };
-        impl T for i64 { let m = |#w: 'z = 1, s, y: 'z, x: i64| "[w] [y]" };
-        impl T for string { let m = |#w: 'z = "a", s, y: 'z, x: i64| "[w] [y]" };
-        let g = |s: [i64, string]| T::m(s, 2, 7);
-        let result = g(1)
-    "#
-);
-
-run!(
-    method_own_default_of_a_union_self_fitting_its_arguments,
-    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if s == "1 2 2 2 s q s q"),
-    "/test.gx" => r#"
-        trait T { val m: fn(?#w: 'z, self, y: 'z, x: i64) -> string };
-        impl T for i64 { let m = |#w: 'z = 1, s, y: 'z, x: i64| "[w] [y]" };
-        impl T for string { let m = |#w: 'z = 2, s, y: 'z, x: i64| "[w] [y]" };
-        let g = |s: [i64, string]| T::m(s, 2, 7);
-        let h = |s: [i64, string]| T::m(#w: "s", s, "q", 7);
-        let a: [i64, string] = 1;
-        let b: [i64, string] = "a";
-        let result = "[g(a)] [g(b)] [h(a)] [h(b)]"
-    "#
-);
-
-run!(
-    method_own_default_fitting_its_arguments,
-    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if s == "1 2 s q"),
-    "/test.gx" => r#"
-        trait T { val m: fn(?#w: 'z, self, y: 'z, x: i64) -> string };
-        impl T for i64 { let m = |#w: 'z = 1, s, y: 'z, x: i64| "[w] [y]" };
-        let result = "[T::m(1, 2, 7)] [T::m(#w: "s", 1, "q", 7)]"
-    "#
-);
-
-// The trait's own default body is the one an impl that writes no `m`
-// runs: its default widens 'z beside the argument as an impl's does.
-run!(
-    trait_body_default_beside_an_argument_of_another_type_takes_both,
-    prints("\"1 q\""),
-    "/test.gx" => r#"
-        trait T { val m: fn(?#w: 'z, self, y: 'z, x: i64) -> string = |#w: 'z = 1, s, y: 'z, x: i64| "[w] [y]" };
-        impl T for i64 { };
-        let result = T::m(1, "q", 7)
-    "#
-);
-
-run!(
-    method_own_default_holding_a_defaulted_fn_beside_an_argument_of_another_type,
-    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if s == "1"),
-    "/test.gx" => r#"
-        trait T { val m: fn(?#w: fn(?#d: 'z, x: i64) -> string, self, y: 'z, x: i64) -> string };
-        impl T for i64 {
-            let m = |#w: fn(?#d: 'z, x: i64) -> string = |#d = 1, x: i64| cast<string>(d)$, s, y: 'z, x: i64| w(x + s)
-        };
-        let result = T::m(1, "q", 7)
-    "#
-);
-
-run!(
-    method_own_default_holding_a_defaulted_fn_fitting,
-    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if s == "1"),
-    "/test.gx" => r#"
-        trait T { val m: fn(?#w: fn(?#d: 'z, x: i64) -> string, self, y: 'z, x: i64) -> string };
-        impl T for i64 {
-            let m = |#w: fn(?#d: 'z, x: i64) -> string = |#d = 1, x: i64| cast<string>(d)$, s, y: 'z, x: i64| w(x * 0 + s)
-        };
-        let result = T::m(1, 2, 7)
-    "#
-);
-
-// The walk goes as deep as the defaults nest, and reaches an impl of a
-// trait an interface declares.
-run!(
-    method_returned_functions_default_holding_a_defaulted_fn_refused,
-    refused("type mismatch 'z: unbound does not contain i64"),
-    "/test.gx" => r#"
-        trait T { val mk: fn(self) -> fn(?#w: fn(?#d: 'z, x: i64) -> string, x: i64) -> string };
-        impl T for i64 {
-            let mk = |s| |#w: fn(?#d: 'z, x: i64) -> string = |#d = 1, x: i64| cast<string>(d)$, x: i64| w(x)
-        };
-        let result = T::mk(1)(7)
-    "#
-    ; FuseExpect::None
-);
-
-run!(
-    method_returned_functions_default_holding_a_defaulted_fn_written,
-    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if s == "1 12"),
-    "/test.gx" => r#"
-        trait T { val mk: fn(self) -> fn(?#w: fn(?#d: i64, x: i64) -> string, x: i64) -> string };
-        impl T for i64 {
-            let mk = |s| |#w: fn(?#d: i64, x: i64) -> string = |#d = 1, x: i64| cast<string>(d)$, x: i64| w(x)
-        };
-        let result = "[T::mk(1)(7)] [T::mk(1)(#w: |#d = 5, x: i64| cast<string>(d + x)$, 7)]"
-    "#
-    ; FuseExpect::None
-);
-
-run!(
-    interface_trait_method_return_default_refused,
-    refused("type mismatch 'z: unbound does not contain i64"),
-    "/test.gx" => r#"
-        mod inner;
-        let result = inner::T::mk(1).cb(7)
-    "#,
-    "/test/inner.gxi" => r#"
-        trait T { val mk: fn(self) -> {cb: fn(?#d: 'z, x: i64) -> string, n: i64} };
-        impl T for i64
-    "#,
-    "/test/inner.gx" => r#"
-        impl T for i64 { let mk = |s| {cb: |#d = 1, x: i64| cast<string>(d)$, n: 1} }
     "#
     ; FuseExpect::None
 );
@@ -6713,34 +6116,6 @@ run!(
     "#
 );
 
-// A method's returned default that raises is called through the
-// signature's function type, which declares what it raises.
-run!(
-    method_returned_default_that_raises_is_refused,
-    refused("type mismatch _ does not contain Error<ErrChain<`E>>"),
-    "/test.gx" => r#"
-        trait T { val mk: fn(self) -> fn(?#d: i64, x: i64) -> i64 };
-        impl T for i64 { let mk = |s| |#d = error(`E)?, x: i64| d + x };
-        let r: [i64, null] = null;
-        { catch(e) r <- e ~ 42; T::mk(1)(7) };
-        let result = r$
-    "#
-    ; FuseExpect::None
-);
-
-run!(
-    method_returned_default_that_raises_is_declared,
-    is(Value::I64(42)),
-    "/test.gx" => r#"
-        trait T { val mk: fn(self) -> fn(?#d: i64, x: i64) -> i64 throws Error<ErrChain<`E>> };
-        impl T for i64 { let mk = |s| |#d = error(`E)?, x: i64| d + x };
-        let r: [i64, null] = null;
-        { catch(e) r <- e ~ 42; T::mk(1)(7) };
-        let result = r$
-    "#
-    ; FuseExpect::Jit
-);
-
 run!(
     method_lambda_written_variable_beside_member_holds,
     prints("[\"x\"]"),
@@ -6785,49 +6160,6 @@ run!(
 }"#,
     is(Value::I64(2));
     FuseExpect::Jit
-);
-
-// Each implementation of a trait method fits its declaration, so no
-// implementation's default decides one of the declaration's variables: a
-// default the declaration keeps optional fits the label as it is written.
-run!(
-    an_impls_default_narrowing_a_trait_variable_refused,
-    refused("write the default's type in the declared type"),
-    "/test.gx" => r#"
-        let k: Array<string> = ["b"];
-        trait T { val mk: fn(self) -> {cb: fn(?#d: Array<'z>, x: i64) -> i64, n: i64} };
-        impl T for i64 {
-            let mk = { let j = 1; |s| {cb: |#d = k, x: i64| array::len(d) + x, n: j} }
-        };
-        let result = T::mk(1).cb(7)
-    "#
-);
-
-run!(
-    an_impls_default_the_trait_declares,
-    |v: Result<&Value>| matches!(v, Ok(Value::I64(8))),
-    "/test.gx" => r#"
-        let k: Array<string> = ["b"];
-        trait T { val mk: fn(self) -> {cb: fn(?#d: Array<string>, x: i64) -> i64, n: i64} };
-        impl T for i64 {
-            let mk = { let j = 1; |s| {cb: |#d = k, x: i64| array::len(d) + x, n: j} }
-        };
-        let result = T::mk(1).cb(7)
-    "#
-);
-
-run!(
-    a_trait_defaults_default_narrowing_a_trait_variable_refused,
-    refused("write the default's type in the declared type"),
-    "/test.gx" => r#"
-        let k: Array<string> = ["b"];
-        trait T {
-            val mk: fn(self) -> {cb: fn(?#d: Array<'z>, x: i64) -> i64, n: i64} =
-                { let j = 1; |s| {cb: |#d = k, x: i64| array::len(d) + x, n: j} }
-        };
-        impl T for i64 {};
-        let result = T::mk(1).cb(7)
-    "#
 );
 
 run!(
@@ -6892,17 +6224,6 @@ run!(
         }
     "#
 ; FuseExpect::None);
-
-run!(
-    method_own_default_reaches_what_the_method_returns,
-    refused("string does not contain i64"),
-    "/test.gx" => r#"
-        trait T { val m: fn(?#w: 'z, self, y: 'z, x: i64) -> 'z };
-        impl T for i64 { let m = |#w: 'z = 1, s, y: 'z, x: i64| w };
-        let r: string = T::m(1, "q", 7);
-        let result = r
-    "#
-);
 
 run!(
     method_variable_in_two_bounds_calling_its_function_argument_at_another_type_refused,
@@ -7524,39 +6845,27 @@ run!(
     FuseExpect::None
 );
 
-// nc-02: Constructor trait calls with omitted optional labels locate self by
-// positional offset, check impl defaults, and push Pending::Raise.
+// Constructor trait methods forbid defaulted labels (`?#`), locate self by
+// positional offset after required labels, and push Pending::Raise.
 run!(
-    constructor_trait_omitted_optional_label_sole_positional_self,
-    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if s == "arr:2 x:3"),
+    constructor_trait_defaulted_label_refused,
+    refused("trait method tag cannot have defaulted label ?#prefix: trait methods do not support defaulted labels (use a required label `#prefix`)"),
     "/test.gx" => r#"
         trait Tag { val tag: fn(?#prefix: string, self<'a>) -> string };
         impl Tag for Array<'_> { let tag = |#prefix = "arr", xs| "[prefix]:[array::len(xs)]" };
         let result = "[Tag::tag([1, 2])] [Tag::tag(#prefix: "x", [1, 2, 3])]"
-    "#
-);
-
-run!(
-    constructor_trait_omitted_optional_label_with_extra_positional,
-    prints("[i64:18, i64:23]"),
-    "/test.gx" => r#"
-        trait Shift { val shift: fn(?#by: i64, self<'a>, extra: i64) -> i64 };
-        impl Shift for Array<'_> { let shift = |#by = 10, xs, extra| array::len(xs) + by + extra };
-        let result = (Shift::shift([1, 2, 3], 5), Shift::shift(#by: 20, [1, 2], 1))
-    "#
-);
-
-run!(
-    constructor_trait_omitted_optional_label_checks_impl_default,
-    refused("string does not contain"),
-    "/test.gx" => r#"
-        trait T { val m: fn(?#w: 'z, self<'a>, y: 'z) -> 'z };
-        impl T for Array<'_> {
-            let m = |#w: 'z = 1, xs, y: 'z| select true { true => w, false => y }
-        };
-        let result = str::len(T::m([1], "q"))
     "#;
     FuseExpect::None
+);
+
+run!(
+    constructor_trait_required_label_with_extra_positional,
+    prints("[i64:18, i64:23]"),
+    "/test.gx" => r#"
+        trait Shift { val shift: fn(#by: i64, self<'a>, extra: i64) -> i64 };
+        impl Shift for Array<'_> { let shift = |#by, xs, extra| array::len(xs) + by + extra };
+        let result = (Shift::shift(#by: 10, [1, 2, 3], 5), Shift::shift(#by: 20, [1, 2], 1))
+    "#
 );
 
 async fn constructor_trait_unhandled_throws_warns(mode: Mode) -> Result<()> {

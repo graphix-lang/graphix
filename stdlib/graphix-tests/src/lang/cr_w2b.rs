@@ -148,7 +148,7 @@ run!(
         let h = { id: 'a: Any |y: 'a| -> Array<'a> array::map([y], s) };
         (h.id(1), h.id("z"))
     }"#,
-    prints(r#"[[i64:1], ["z"]]"#);
+    refused("a type variable ('a) on an unnamed lambda cannot be generalized");
     FuseExpect::None
 );
 
@@ -436,7 +436,7 @@ run!(
     c_data_map_02_native_in_collection_callback_default,
     r#"{
         let f = |#d = #[native] (1 + 2), x: i64| x + d;
-        array::map([1, 2], f)
+        array::map([1, 2], |x| f(x))
     }"#,
     prints("[i64:4, i64:5]")
 );
@@ -461,23 +461,7 @@ run!(
         let call_it = |c: T<'a>, y: 'z| T::m(c, y);
         str::len(call_it([1], "q"))
     }"#,
-    refused("string does not contain i64");
-    FuseExpect::None
-);
-
-run!(
-    t_fntyp_05_ctor_trait_app_receiver_impl_default_refused,
-    r#"{
-        trait C {
-            val m: fn(?#d: 'a, self<'a>) -> 'a
-        };
-        impl C for Array<'_> {
-            let m = |#d = 1, s| d
-        };
-        let call = |c: C<string>| -> string C::m(c);
-        str::len(call(["hello"]))
-    }"#,
-    refused("string does not contain i64");
+    refused("trait methods do not support defaulted labels");
     FuseExpect::None
 );
 

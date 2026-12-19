@@ -1,9 +1,4 @@
-use super::{
-    WakeBit,
-    callsite::{Narrowing, check_hidden_defaults},
-    compiler::compile,
-    dense_gate, one_bound, read_bound, solving,
-};
+use super::{WakeBit, compiler::compile, dense_gate, one_bound, read_bound, solving};
 use crate::cost::ForkSite;
 use crate::{
     CFlag, CompileCtx, ExecCtx, GcSlice, Node, NodeView, Scope, TagValue, Update,
@@ -1191,18 +1186,7 @@ impl Construct {
             return Ok(());
         }
         let contain = |t: &Type| t.check_contains(&ctx.env, &self.arg.typ());
-        wrap!(self.arg, contain(&self.rep))?;
-        let defaults = check_hidden_defaults(
-            ctx,
-            BitFlags::empty(),
-            &Scope::root(),
-            self.spec.id,
-            &self.rep,
-            self.arg.typ(),
-            Narrowing::Constructed,
-        );
-        wrap!(self.arg, defaults)?;
-        Ok(())
+        wrap!(self.arg, contain(&self.rep))
     }
 }
 

@@ -52,10 +52,14 @@ pub struct Lambda {
     spec: image::LazySpec,
     def: Value,
     typ: Type,
-    /// A binding names it (a `let` of it, or of a data literal holding
-    /// it): its gate generalizes its signature. Anywhere else its
-    /// signature is one instance, its enclosing level's.
+    /// A binding names it (a direct `let` of it): its gate generalizes its
+    /// signature. Anywhere else its signature is one instance, its enclosing
+    /// level's.
     pub(crate) named: bool,
+    /// Compiler-synthesized eta wrapper for a trait method used as a value
+    /// (`compiler::eta_dispatcher`): allowed to hold its own trait quantifier
+    /// when unnamed, checked inline at `around`.
+    pub(crate) eta: bool,
     /// The level around it where it was compiled. One no binding names
     /// is checked there, whatever level its check is run from: a part of
     /// a definition that is computed once is compiled at the level around
@@ -412,6 +416,7 @@ impl Lambda {
             def: def.clone(),
             typ,
             named: false,
+            eta: false,
             around,
             resident: TagValue::stale(def),
             charged,
@@ -496,10 +501,7 @@ impl Update for Lambda {
     }
 
     fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
-        let saved_reads = ctx.holder_reads.take();
-        let res = self.typecheck0_inner(ctx);
-        ctx.holder_reads = saved_reads;
-        res
+        self.typecheck0_inner(ctx)
     }
 
     fn typecheck0_instance(

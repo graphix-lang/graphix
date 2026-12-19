@@ -1,3 +1,4 @@
+// expect: reject
 // A Name preserves its written position across session image roundtrips so
 // restored definitions report identical binding positions in dynamic load
 // errors.

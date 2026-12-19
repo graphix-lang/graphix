@@ -1,6 +1,6 @@
 use super::{
-    Added, Asked, CellSnap, Cells, Instantiated, Kept, Left, Polarity, Solving, Use,
-    cells_in, cells_of, copied, debug, deep, feeders,
+    Added, Asked, Cells, Kept, Left, Polarity, Solving, Use, cells_in, cells_of, copied,
+    debug, deep, feeders,
     generalize::{frozen, negative_cells, produced_from_outside},
     isolated, known, known_mut, map_cells_in, open, quantified, reads_type, shallow,
     uses, with,
@@ -490,33 +490,6 @@ impl Solving {
         self.instantiate_into(t, above, at, &mut LPooled::take())
     }
 
-    /// The scheme `t` is used once, by the instance whose cells are
-    /// `copies` ([`Self::instantiate_into`]): each of its variables (both those
-    /// in `t` and every internal cell `generalized` by its close) is that
-    /// instance's cell from here on.
-    pub fn stand_as(
-        &mut self,
-        t: &Type,
-        generalized: &[TVar],
-        copies: &AHashMap<usize, TVar>,
-    ) {
-        let forward = |v: &TVar| {
-            if !v.is_bound()
-                && !v.is_frozen()
-                && let Some(c) = copies.get(&v.cell_addr())
-                && !v.same_cell(c)
-            {
-                v.with_cell(|cell| cell.write().set_binding(Some(Type::TVar(c.clone()))))
-            }
-        };
-        for v in cells_in(t) {
-            forward(&v);
-        }
-        for v in generalized {
-            forward(v);
-        }
-    }
-
     /// The cell `held`, which a definition's name was given when its
     /// value was compiled, is `value`, the value's type now it is checked:
     /// a read of a generic name is compiled as a cell its instance flows
@@ -545,14 +518,6 @@ impl Solving {
     ) -> Type {
         let outer = std::mem::take(&mut self.copied);
         let outer_parts = self.copied_parts.replace(LPooled::take());
-        let track_collapse = above == Level::GENERIC.depth() - 1
-            && at.depth() > 0
-            && !at.is_generic()
-            && !self.scheming
-            && !self.no_replay
-            && copies.is_empty();
-        let outer_saw = std::mem::replace(&mut self.copy_saw_non_generic, false);
-        let scheme_addr = track_collapse.then(|| node_addr(&shallow(t))).flatten();
         self.copy_frozen(t, at, copies);
         let t = self.copy(t, above, at, copies);
         // what the definition left to its instances, each once
@@ -603,27 +568,6 @@ impl Solving {
         }
         self.copied = outer;
         self.copied_parts = outer_parts;
-        let saw_non_generic =
-            std::mem::replace(&mut self.copy_saw_non_generic, outer_saw);
-        self.copy_saw_non_generic |= saw_non_generic;
-        if track_collapse
-            && !saw_non_generic
-            && !copies.is_empty()
-            && done.is_empty()
-            && let Some(t_addr) = node_addr(&t)
-            && let Some(scheme_addr) = scheme_addr
-            && t_addr != scheme_addr
-        {
-            let cells: SmallVec<[CellSnap; 4]> =
-                copies.values().map(|v| CellSnap::of(v.clone())).collect();
-            self.instantiated.push(Instantiated {
-                scheme_addr,
-                copy: t.clone(),
-                cells,
-                cell_mark: self.cells.len(),
-                at_depth: at.depth(),
-            });
-        }
         t
     }
 
@@ -885,7 +829,6 @@ impl Solving {
         };
         let closing = self.closing.as_deref();
         let copied = &mut self.copied;
-        let mut saw_non_generic = false;
         let t = map_cells_in(
             t,
             &mut |v| {
@@ -895,7 +838,6 @@ impl Solving {
                 if v.level().depth() <= above
                     || closing.is_some_and(|c| c.contains(&v.cell_addr()))
                 {
-                    saw_non_generic = true;
                     return None;
                 }
                 let n = {
@@ -910,7 +852,6 @@ impl Solving {
             mapped,
             true,
         );
-        self.copy_saw_non_generic |= saw_non_generic;
         self.copied_parts = parts;
         // the copy is bounded and fed as the original is
         for (v, n) in made {
@@ -1110,18 +1051,12 @@ impl Solving {
                         throws,
                         level: at,
                     },
-                    Use::Defaults { method, name, labels, .. } => {
-                        Use::Defaults { method, name, labels, level: at }
-                    }
                     u => u,
                 };
                 let met = *met
                     && !matches!(
                         u,
-                        Use::Select(_)
-                            | Use::Routed(..)
-                            | Use::Method { .. }
-                            | Use::Defaults { .. }
+                        Use::Select(_) | Use::Routed(..) | Use::Method { .. }
                     );
                 let deep_use = super::use_max_depth(&u);
                 let made = self.site().or_else(|| orig_made.clone());

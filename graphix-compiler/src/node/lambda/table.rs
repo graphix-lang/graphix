@@ -461,45 +461,6 @@ impl DefTable {
         })
     }
 
-    /// This table with an enclosing definition's cells renamed through
-    /// `known`, its lambdas' tables included, which name them too.
-    pub(super) fn renamed(&self, known: &AHashMap<usize, TVar>) -> DefTable {
-        ensure_sufficient(|| {
-            let mut table = DefTable::with(
-                self.types.iter().map(|(id, t)| (*id, t.rename_with(known))).collect(),
-                self.ftypes
-                    .iter()
-                    .map(|(id, ft)| (*id, Gc::new(ft.rename_with(known))))
-                    .collect(),
-                self.aux
-                    .iter()
-                    .map(|(id, ts)| {
-                        (*id, ts.iter().map(|t| t.rename_with(known)).collect())
-                    })
-                    .collect(),
-                self.formals.iter().map(|t| t.rename_with(known)).collect(),
-                self.lambdas
-                    .iter()
-                    .map(|(id, t)| (*id, SArc::new(t.renamed(known))))
-                    .collect(),
-                self.typedefs.clone(),
-                self.facts,
-                self.calls_own,
-                self.calls_captured.clone(),
-                self.captures.clone(),
-            );
-            let rename = |v: &TVar| rename_tvar(known, v);
-            table.copies = self
-                .copies
-                .iter()
-                .map(|(id, cs)| (*id, cs.iter().map(|(a, v)| (*a, rename(v))).collect()))
-                .collect();
-            table.ref_binds = self.ref_binds.clone();
-            table.own_typedefs();
-            table
-        })
-    }
-
     pub(super) fn record_expr(
         &self,
         e: &Expr,

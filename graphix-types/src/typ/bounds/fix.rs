@@ -1168,19 +1168,6 @@ impl Solving {
             if progress && order != Order::Reach {
                 return Ok(true);
             }
-            if !self.pending_defaults.is_empty() {
-                for i in (0..self.pending_defaults.len()).rev() {
-                    let t = deep(&self.pending_defaults[i].0);
-                    if !t.has_free() {
-                        let (_, u, made) = self.pending_defaults.swap_remove(i);
-                        self.apply(env, &u, &t).map_err(|e| placed(&made, e))?;
-                        progress = true;
-                    }
-                }
-                if progress && order != Order::Reach {
-                    return Ok(true);
-                }
-            }
             for i in (0..self.strips.len()).rev() {
                 if free_pick.is_some_and(|p| p != (2, i)) {
                     continue;
@@ -1396,11 +1383,6 @@ impl Solving {
                     self.reach(&Type::TVar(v), &mut waiting)
                 }
             }
-            for (_, u, _) in self.pending_defaults.iter() {
-                for o in use_outs(u).iter() {
-                    self.reach(&Type::TVar(o.clone()), &mut waiting)
-                }
-            }
             // a deeper cell receiving a shallower cell (`from <= to`) records
             // `from` in its lower bounds without `to` in `from.upper`, so reach
             // from `from` does not see `to`: propagate waiting across those edges
@@ -1496,16 +1478,6 @@ impl Solving {
         res?;
         if !fixed && (force || !last) {
             fixed |= fix_pass(self, deferred_flowing)?;
-        }
-        if !self.pending_defaults.is_empty() {
-            for i in (0..self.pending_defaults.len()).rev() {
-                let t = deep(&self.pending_defaults[i].0);
-                if !t.has_free() {
-                    let (_, u, made) = self.pending_defaults.swap_remove(i);
-                    self.apply(env, &u, &t).map_err(|e| placed(&made, e))?;
-                    fixed = true;
-                }
-            }
         }
         if force && let Some((a, b, _)) = self.held.iter().find(|h| !h.2) {
             bail!(

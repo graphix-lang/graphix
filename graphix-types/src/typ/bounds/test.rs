@@ -753,12 +753,13 @@ fn labeled_call_on_open_cell_respects_function_subtyping_against_upper_bound() {
         (r, u)
     };
 
-    // Upper bound before labeled call, and labeled call before upper bound.
+    // Upper bound before labeled call, and labeled call before upper bound:
+    // passing a defaulted-label fn where the label is required in the upper bound.
     for upper_first in [true, false] {
         let mut s = Solving::default();
         let (_, tg) = var("g");
         let (r1, tr1) = var("r1");
-        let upper = over(&env, "fn(x: i64) -> 'r", &[("r", &tr1)]);
+        let upper = over(&env, "fn(#d: i64, x: i64) -> 'r", &[("r", &tr1)]);
         let (r2, call) = make_call("i64", "i64");
         if upper_first {
             s.constrain(&env, &tg, &upper).unwrap();
@@ -779,7 +780,7 @@ fn labeled_call_on_open_cell_respects_function_subtyping_against_upper_bound() {
         let mut s = Solving::default();
         let (_, tg) = var("g");
         let (r1, tr1) = var("r1");
-        let upper = over(&env, "fn(x: i64) -> 'r", &[("r", &tr1)]);
+        let upper = over(&env, "fn(#d: i64, x: i64) -> 'r", &[("r", &tr1)]);
         let (r2, call) = make_call("i64", "string");
         s.constrain(&env, &tg, &upper).unwrap();
         s.watch(&env, &tg, call).unwrap();
@@ -794,11 +795,12 @@ fn labeled_call_on_open_cell_respects_function_subtyping_against_upper_bound() {
         assert_eq!(fixed(&r2), "i64");
     }
 
-    // Plain fn, wrong label type, and required label must all be refused on arrival.
+    // Plain fn, wrong label type, and omitted defaulted label must all be refused on arrival.
     for bad in [
         "fn(x: i64) -> i64",
         "fn(?#d: string = string, x: i64) -> i64",
         "fn(#d: i64, x: i64) -> i64",
+        "fn(?#d: i64 = i64, x: i64) -> i64",
     ] {
         let mut s = Solving::default();
         let (_, tg) = var("g");
@@ -1011,88 +1013,6 @@ fn absorb_replays_demanded_on_buffered_upper_and_use() {
         }
         outer.finish(&env).unwrap();
         assert_eq!(fixed(&out), "i64");
-    }
-}
-
-#[test]
-fn defaults_on_type_app_attaches_to_ctor_cell_and_replays() {
-    use crate::{
-        SourcePosition,
-        env::{ImplDef, Map, TraitMethodRef, TraitMethodSig},
-        expr::{ModPath, Origin},
-    };
-    use triomphe::Arc;
-
-    let (mut env, _) = typed(&[], "null");
-    let root = ModPath::root();
-    let pos = SourcePosition::default();
-    let ori = Arc::new(Origin::default());
-    let sig_t = parsed(&env, "fn(?#d: 'a, s: self<'a>) -> 'a");
-    let Type::Fn(sig_ft) = &sig_t else { panic!() };
-    let def = env
-        .deftrait(
-            &root,
-            &ArcStr::from("C"),
-            &[],
-            false,
-            std::iter::once(TraitMethodSig {
-                name: ArcStr::from("m"),
-                pos: pos.clone(),
-                typ: sig_ft.clone(),
-                self_index: Some(1),
-                requires: Arc::from_iter([]),
-            }),
-            None,
-            pos.clone(),
-            ori.clone(),
-        )
-        .unwrap();
-    let impl_fn = parsed(&env, "fn(?#d: i64 = i64, s: Array<'a>) -> 'a");
-    let m_bind =
-        env.bind_variable(&root, "__impl_m", impl_fn, pos.clone(), ori.clone()).id;
-    let mut methods = Map::new();
-    methods.insert_cow(compact_str::CompactString::from("m"), m_bind);
-    env.register_impl(Arc::new(ImplDef {
-        trait_id: def.id,
-        trait_anchor: def.anchor,
-        target: parsed(&env, "Array<'_>"),
-        params: Arc::from_iter([]),
-        scope: root.clone(),
-        methods,
-        declared: false,
-        load: None,
-        pos,
-        ori,
-    }))
-    .unwrap();
-
-    let method = TraitMethodRef { trait_id: def.id, index: 0 };
-    let c_trait = parsed(&env, "C");
-
-    for (elem, expect_ok) in [("i64", true), ("string", false)] {
-        let mut s = Solving::default();
-        let mark = s.mark();
-        let (c, tc) = var_at("c", 1);
-        s.track(&c);
-        c.cell().write().above.push_declared(c_trait.clone());
-        let gate = c.open_rigid();
-        let elem_t = parsed(&env, elem);
-        let app = Type::App(crate::Gc::new(tc.clone()), crate::Gc::new(elem_t.clone()));
-        let u = Use::Defaults {
-            method,
-            name: ArcStr::from("m"),
-            labels: smallvec::smallvec![(ArcStr::from("d"), elem_t.clone())],
-            level: c.level(),
-        };
-        s.watch(&env, &app, u).unwrap();
-        let f = over(&env, "fn(s: 'app) -> 'r", &[("app", &app), ("r", &elem_t)]);
-        s.generalize(&env, &f, 0, mark).unwrap();
-        drop(gate);
-        s.own(&c);
-        let inst = s.instantiate(&f, 0, Level::TOP);
-        let call = parsed(&env, &format!("fn(Array<{elem}>) -> {elem}"));
-        let res = s.constrain(&env, &inst, &call).and_then(|()| s.finish(&env));
-        assert_eq!(res.is_ok(), expect_ok, "elem={elem}, res={res:?}");
     }
 }
 

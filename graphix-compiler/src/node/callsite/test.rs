@@ -1,8 +1,6 @@
 use super::{
     ArgMap, CallSite, Callee, Feeds, ImagedRefs, QuietAtRoot, carried_out,
-    defaults::{Expanded, first_expansion, same_type_strict},
-    escape::WALK_STEPS,
-    publish_production,
+    escape::WALK_STEPS, publish_production,
 };
 use crate::{
     ApplyView, CFlag, Gc, GcSlice, LambdaId, LambdaInstanceId, Node, NodeView, Notify,
@@ -10,14 +8,13 @@ use crate::{
     expr::{Expr, ExprId},
     image,
     node::pattern::StructPatternNode,
-    typ::{FnArgKind, FnArgType, FnType, TVar, Type, tvar::StandingEnds},
+    typ::{FnArgKind, FnArgType, FnType, Type},
 };
 use anyhow::Result;
 use arcstr::{ArcStr, literal};
 use enumflags2::BitFlags;
 use netidx_core::pack::PackError;
 use netidx_value::{Typ, Value};
-use nohash::IntMap;
 use std::sync::OnceLock;
 use triomphe::Arc as TArc;
 
@@ -35,23 +32,6 @@ fn carried_out_walks_a_shared_node_once() {
     WALK_STEPS.with(|n| n.set(0));
     assert!(carried_out(&[], &t).is_none());
     assert!(WALK_STEPS.with(|n| n.get()) <= 2 * (2 * 25 + 2));
-}
-
-#[test]
-fn first_expansion_distinguishes_distinct_open_cells() {
-    let a = Type::TVar(TVar::empty_named(literal!("a")));
-    let b = Type::TVar(TVar::empty_named(literal!("b")));
-    let mut seen: Expanded = IntMap::default();
-    let mut ends = StandingEnds::default();
-    let pa: GcSlice<Type> = GcSlice::from_iter([a.clone()]);
-    let pb: GcSlice<Type> = GcSlice::from_iter([b.clone()]);
-    let def = crate::typ::TypeDefId::new();
-    assert!(first_expansion(&mut seen, def, &pa, &mut ends));
-    assert!(first_expansion(&mut seen, def, &pb, &mut ends));
-    assert!(!first_expansion(&mut seen, def, &pa, &mut ends));
-    assert!(!first_expansion(&mut seen, def, &pb, &mut ends));
-    assert!(!same_type_strict(&a, &b, &mut ends));
-    assert!(same_type_strict(&a, &a, &mut ends));
 }
 
 #[test]

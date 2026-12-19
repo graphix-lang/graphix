@@ -451,8 +451,8 @@ no "not known here" let f = |r| r?; f(1)
 ok |r: Result<i64, `E>| r?
 ok let x = never(); let y = never(); let u = select true { true => x, false => y }; u$
 ok let x: null = never(); let y: i64 = never(); let u = select true { true => x, false => y }; u$
-no "declare 'a: NoError" |x: ['a, Error<`A>]| x?
-ok 'a: NoError |x: ['a, Error<`A>]| x?
+no "declare 'a: NoError" let f = |x: ['a, Error<`A>]| x?; f
+ok let f = 'a: NoError |x: ['a, Error<`A>]| x?; f
 ```
 
 ## Functions
@@ -466,22 +466,28 @@ greet(#greeting: "hi", "world");   // labeled always by name, before positionals
 let f = |@args: i64| args         // variadic (builtins only)
 ```
 
-A function stays generic only where a binding names it: a `let` of a
-lambda or of a data literal holding lambdas, a `val`, a trait method, a `let`
-of a generic name or of a field read of one. Anything else is one instance:
-a function a call returns, an element, a reference, a binding something
-writes. Its variables are what all its uses pass between them, so a second
+A function stays generic only where a binding names it directly: a `let`
+or `let rec` of a lambda (`let f = |..| ..`, `let f = c ~ |..| ..`), a
+`let` alias of a generic name (`let g = f`, `let g = c ~ f`), a `val`, or
+a trait method. Anything else is one monomorphic instance: a lambda inside
+a struct or tuple literal, a block, a function a call returns, an element,
+a reference, or a binding something writes. Unnamed lambdas cannot declare
+type variables (`'a`) or trait bounds; bind them with `let`. A monomorphic
+instance's variables are what all its uses pass between them, so a second
 use at another type widens them, and is refused only where the body takes
 one type (arithmetic). A signature's variables and bounds have rules the
 check enforces and names: `generics.md`. A variadic builtin is called as
 one wherever its own type is at hand (its name, a field or an element
 holding it); it does not stand where a function type lists its arguments
-(`fn(x: i64) -> i64`).
+(`fn(x: i64) -> i64`). Defaulted labels (`?#`) work on direct calls only
+(passing a defaulted function where a function type requires the label is
+allowed; omitting or keeping it optional is refused, and trait methods do
+not allow defaulted labels).
 
 ```graphix,cases
-ok let f = { let n = 1; |x| x }; (f(1), f("s"))
-ok let s = {f: |x| x}; (s.f(1), s.f("a"))
-ok let s = {g: |x| x}; let j = s.g; (j(1), j("s"))
+ok let f = |x| x; let g = f; (g(1), g("s"))
+ok let c = 1; let f = c ~ |x| x; (f(1), f("s"))
+no "cannot compute with [i64, f64]" let s = {f: |x| x + x}; (s.f(1), s.f(1.5))
 ok let mk = |z| |x| x; let h = mk(0); (h(1), h("s"))
 no "cannot compute with [i64, f64]" let mk = |z| |x| x + x; let h = mk(0); (h(1), h(1.5))
 ok let mk = |z| |x| x + x; let a = mk(0); let b = mk(0); (a(1), b(1.5))

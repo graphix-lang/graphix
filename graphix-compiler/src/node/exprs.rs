@@ -286,7 +286,7 @@ impl Connect {
         let mut node = compile(ctx, flags, value.clone(), scope, top_id)?;
         // a generalized binding names what is written to it
         if ctx.env.poly_binds.contains(&id) {
-            bind::name_value(&mut node, true);
+            bind::name_value(&mut node);
         }
         Ok(Self::with(spec, node, id))
     }
@@ -1171,6 +1171,12 @@ impl Sample {
         Ok(Self::with(spec, banking, typ, top_id, trigger, arg))
     }
 
+    /// Whether this sample passes its RHS value and type straight through
+    /// (every sample except `~@`, which pairs values with a queue payment).
+    pub(crate) fn is_pass_through(&self) -> bool {
+        !matches!(self.banking, Banking::Each(_))
+    }
+
     /// The payment variable of a [`Banking::Each`] sample.
     fn pay_id(&self) -> Option<BindId> {
         match &self.banking {
@@ -1456,22 +1462,6 @@ impl Connect {
             })
             .map_err(|e| e.at(&self.spec));
         }
-        let scope = Scope::root();
-        wrap!(
-            self,
-            callsite::check_hidden_defaults(
-                ctx,
-                BitFlags::empty(),
-                &scope,
-                self.spec.id,
-                &held,
-                written,
-                match generic {
-                    true => callsite::Narrowing::Copy,
-                    false => callsite::Narrowing::Written,
-                }
-            )
-        )?;
         // the two copies of a generic comparison are its own, and nothing
         // outside reaches them once it holds: no value is of their types
         if generic {

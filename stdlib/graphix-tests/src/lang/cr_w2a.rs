@@ -708,9 +708,9 @@ run!(
 run!(
     static_interface_non_lambda_trait_default_primed_on_late_select_arm,
     prints(r#""default""#),
-    "/test.gx" => r#"let s = { g: |x| "default" };
+    "/test.gx" => r#"let f = |x| "default";
 trait Show {
-    val show: fn(self) -> string = s.g
+    val show: fn(self) -> string = f
 };
 let step = 0;
 step <- select step { 0 => 1, _ => never() };

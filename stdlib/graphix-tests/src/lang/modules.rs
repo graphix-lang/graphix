@@ -1324,15 +1324,15 @@ run!(
     module_writing_its_own_let_over_an_import_keeps_the_holder_generic,
     prints(r#"["w", i64:1, i64:2]"#),
     "/test.gx" => r#"
-        let s = {f: |x| x};
-        let w = s.f("w");
+        let s = |x| x;
+        let w = s("w");
         mod m;
-        let z = s.f(1);
+        let z = s(1);
         let result = (w, z, m::n)
     "#,
     "/test/m.gx" => r#"
         use super::s;
-        let k = s.f(2);
+        let k = s(2);
         let s = 0;
         s <- 1;
         let n = s + k

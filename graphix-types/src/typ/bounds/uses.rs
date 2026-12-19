@@ -1,15 +1,12 @@
 use super::{
     Arg, CallRole, Chained, Kept, Made, Polarity, Solving, TypeSeen, Use, WriteOutcome,
-    deep, flowing,
-    generalize::takes_nothing,
-    is_predicate, known, open, open_cells, placed, quantified,
-    relate::{method_typing, stands_for},
-    rep, scheme, shallow, union_of, use_outs, uses, written_type,
+    deep, flowing, generalize::takes_nothing, is_predicate, known, open, open_cells,
+    placed, quantified, relate::stands_for, rep, shallow, union_of, use_outs, uses,
 };
 use crate::{
     Gc, GcSlice,
-    env::{Env, TraitMethodRef},
-    expr::{Told, WrittenAt},
+    env::Env,
+    expr::WrittenAt,
     stack::ensure_sufficient,
     typ::{
         Bound, FnArgKind, FnArgType, FnType, Mutability, PrintFlag, TVar, Type, TypeRef,
@@ -742,18 +739,6 @@ fn same_use(a: &Use, b: &Use) -> bool {
         (Use::Write { value: v0 }, Use::Write { value: v1 }) => {
             strictly_identical(v0, v1)
         }
-        (
-            Use::Defaults { method: m0, labels: l0, level: lv0, .. },
-            Use::Defaults { method: m1, labels: l1, level: lv1, .. },
-        ) => {
-            m0 == m1
-                && lv0 == lv1
-                && l0.len() == l1.len()
-                && l0
-                    .iter()
-                    .zip(l1.iter())
-                    .all(|((n0, x0), (n1, x1))| n0 == n1 && strictly_identical(x0, x1))
-        }
         (Use::Select(i0), Use::Select(i1)) | (Use::Routed(i0, _), Use::Routed(i1, _)) => {
             i0 == i1
         }
@@ -942,32 +927,7 @@ impl Solving {
                     level,
                 })
             }
-            Use::Defaults { method, name, mut labels, mut level } => {
-                for (_, slot) in labels.iter_mut() {
-                    self.extrude_use_type(env, v, slot, Polarity::Neg, at)?;
-                }
-                if level.depth() > at.depth() {
-                    level = at;
-                }
-                Ok(Use::Defaults { method, name, labels, level })
-            }
             u @ (Use::Select(_) | Use::Routed(..)) => Ok(u),
-        }
-    }
-
-    fn attach_use_to_var(&mut self, env: &Env, v: &TVar, u: Use) -> Result<bool> {
-        if v.is_open() && !quantified(v) {
-            self.watch_inner(env, v, u)
-        } else {
-            let v = v.clone();
-            for p in use_outs(&u).iter() {
-                self.sent(p, &v);
-            }
-            let site = self.site();
-            u.each(&mut |ut| self.track_open_non_generic(ut));
-            self.write(&v, Kept::Use(u, false, site));
-            self.track(&v);
-            Ok(false)
         }
     }
 
@@ -1221,7 +1181,6 @@ impl Solving {
     fn apply_method_typing(
         &mut self,
         env: &Env,
-        method: TraitMethodRef,
         recv: &Type,
         typings: &[Type],
         receiver: usize,
@@ -1254,30 +1213,6 @@ impl Solving {
                 args[at].1 = recv.clone();
                 self.call(env, &ft, &args, out)?;
                 self.constrain(env, &ft.throws, throws)?;
-                if let Some(mname) = env
-                    .trait_def(method.trait_id)
-                    .and_then(|d| d.methods.get(method.index).map(|m| m.name.clone()))
-                {
-                    let labels: SmallVec<[(ArcStr, Type); 1]> = ft
-                        .args
-                        .iter()
-                        .filter_map(|fa| match &fa.kind {
-                            FnArgKind::Labeled { name, default: Some(_) }
-                                if !args
-                                    .iter()
-                                    .any(|(l, _)| l.as_ref() == Some(name)) =>
-                            {
-                                Some((name.clone(), fa.typ.clone()))
-                            }
-                            _ => None,
-                        })
-                        .collect();
-                    if !labels.is_empty() {
-                        let defaults =
-                            Use::Defaults { method, name: mname, labels, level };
-                        self.watch(env, recv, defaults)?;
-                    }
-                }
                 return Ok(true);
             }
         }
@@ -1296,7 +1231,7 @@ impl Solving {
             _ => a,
         };
         if let Use::Method {
-            method,
+            method: _,
             name,
             typings,
             receiver,
@@ -1316,8 +1251,7 @@ impl Solving {
                     _ => a.clone(),
                 };
                 if self.apply_method_typing(
-                    env, *method, &recv, typings, *receiver, *at, args, out, throws,
-                    *level,
+                    env, &recv, typings, *receiver, *at, args, out, throws, *level,
                 )? {
                     return Ok(true);
                 }
@@ -1332,8 +1266,8 @@ impl Solving {
                     if let Type::App(_, elem) = &shallow(&args[*at].1) {
                         let recv = Type::App(Gc::new(a.clone()), elem.clone());
                         if self.apply_method_typing(
-                            env, *method, &recv, typings, *receiver, *at, args, out,
-                            throws, *level,
+                            env, &recv, typings, *receiver, *at, args, out, throws,
+                            *level,
                         )? {
                             return Ok(true);
                         }
@@ -1369,8 +1303,7 @@ impl Solving {
                         self.constrain(env, &a, &whole)?;
                     }
                     if self.apply_method_typing(
-                        env, *method, &whole, typings, *receiver, *at, args, out, throws,
-                        *level,
+                        env, &whole, typings, *receiver, *at, args, out, throws, *level,
                     )? {
                         Ok(true)
                     } else {
@@ -1397,12 +1330,6 @@ impl Solving {
                 Some(payload) => self.chain_read(env, u, &a, &payload),
                 None => self.apply(env, u, &a.lookup_ref(env)?),
             },
-            (Type::App(c, _), Use::Defaults { .. }) => {
-                if let Type::TVar(cv) = &shallow(c) {
-                    return self.attach_use_to_var(env, cv, u.clone());
-                }
-                Ok(false)
-            }
             (
                 Type::TVar(v),
                 Use::Field { write: true, .. } | Use::Index { write: true, .. },
@@ -1416,16 +1343,10 @@ impl Solving {
             }
             (Type::TVar(v), _) if v.is_rigid() => {
                 let mut any = false;
-                let mut has_trait = false;
                 for b in v.cell_above() {
-                    if b.is_trait_ref(env) {
-                        has_trait = true;
-                    } else if !matches!(b, Type::Bound(_)) {
+                    if !is_predicate(env, &b) {
                         any |= self.apply(env, u, &b)?
                     }
-                }
-                if matches!(u, Use::Defaults { .. }) && (has_trait || !any) {
-                    return self.attach_use_to_var(env, v, u.clone());
                 }
                 match any {
                     true => Ok(true),
@@ -1499,68 +1420,6 @@ impl Solving {
                 )
             }
             (_, Use::Write { .. }) => bail!("expected a reference not {a}"),
-            (t, Use::Defaults { method, name, labels, level }) => {
-                let hole = env.trait_def(method.trait_id).is_some_and(|d| d.hole);
-                let lookup = match hole {
-                    true if t.holes() > 0 => t.clone(),
-                    true => match Type::app_split(t, env)? {
-                        Some((ctor, _)) => ctor,
-                        None => return Ok(false),
-                    },
-                    false => t.clone(),
-                };
-                if !hole && t.has_free() {
-                    self.track_open_non_generic(t);
-                    u.each(&mut |ut| self.track_open_non_generic(ut));
-                    self.pending_defaults.push((t.clone(), u.clone(), self.site()));
-                    return Ok(false);
-                }
-                let Some(im) = env.find_impl(method.trait_id, &lookup)? else {
-                    if !hole && Type::trait_dispatches_by_member(env, method.trait_id, t)?
-                    {
-                        let members = Type::dispatch_members_of(env, method.trait_id, t)?;
-                        if !(members.len() == 1 && strictly_identical(&members[0], t)) {
-                            let mut any = false;
-                            for m in members.iter() {
-                                any |= self.apply(env, u, m)?;
-                            }
-                            return Ok(any);
-                        }
-                    }
-                    return Ok(false);
-                };
-                // an implementation that writes no body of the method runs
-                // the trait's default one
-                let body = im.methods.get(name.as_str()).copied().or_else(|| {
-                    env.trait_def(method.trait_id)?.methods.get(method.index)?.default
-                });
-                let typ = match body.and_then(|id| env.by_id.get(&id)) {
-                    Some(b) => b.typ.clone(),
-                    None => return Ok(false),
-                };
-                let typ = match scheme(&typ) {
-                    true => self.instantiate(&typ, Level::GENERIC.depth() - 1, *level),
-                    false => typ,
-                };
-                let typ = deep(&typ);
-                let Type::Fn(ft) = &typ else { return Ok(false) };
-                for (label, slot) in labels.iter() {
-                    if let Some(p) = ft.args.iter().find(|a| a.label() == Some(label)) {
-                        self.omitted(env, label, p)?;
-                        let slot = match hole {
-                            true => method_typing(slot, &im.target),
-                            false => slot.clone(),
-                        };
-                        self.constrain(env, &p.typ, &slot).map_err(|e| {
-                            e.context(format!(
-                                "the default of #{label} is passed where the call leaves \
-                                 #{label} out"
-                            ))
-                        })?
-                    }
-                }
-                Ok(true)
-            }
             (_, Use::Field { field, .. }) => bail!("{a} has no field {field}"),
             (_, Use::Index { i, .. }) => bail!("{a} has no element {i}"),
             (_, Use::Call { .. }) => bail!("{a} is not a function"),
@@ -1707,47 +1566,6 @@ impl Solving {
             }
         }
         None
-    }
-
-    /// `fa`, an argument of a function that lets a call leave its label
-    /// `name` out, goes where a function type's `ga` lets a call leave it
-    /// out too: a call through the type that leaves it out is typed with the
-    /// type's default and passes the function's, which must be one.
-    pub(super) fn passed_default(
-        &mut self,
-        env: &Env,
-        name: &ArcStr,
-        fa: &FnArgType,
-        ga: &FnArgType,
-    ) -> Result<()> {
-        let (Some(given), Some(wanted)) = (fa.kind.default(), ga.kind.default()) else {
-            return Ok(());
-        };
-        let wanted = wanted.of(&ga.typ);
-        let shared = self.shared;
-        let told = |e: anyhow::Error| match shared {
-            true => Told::over(
-                e,
-                &format!(
-                    "the default of #{name} is passed where a call through the \
-                     trait's ?#{name}: {wanted} leaves #{name} out, and each \
-                     implementation passes its own, so no default decides its type: \
-                     write the default's type in the trait's declaration"
-                ),
-            ),
-            false => Told::over(
-                e,
-                &format!(
-                    "the default of #{name} is passed where a call through a function \
-                     type with ?#{name}: {wanted} leaves #{name} out: write the \
-                     default's type in the declared type (`?#{name}: {wanted} = {given}`)",
-                    given = written_type(given.of(&fa.typ))
-                ),
-            ),
-        };
-        let given = given.of(&fa.typ).clone();
-        let wanted = wanted.clone();
-        self.constrain(env, &given, &wanted).map_err(told)
     }
 
     /// A call leaves out the label `name` of the argument `a`: its default

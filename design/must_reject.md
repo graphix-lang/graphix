@@ -81,27 +81,19 @@ definition, and meeting the variable is its escape, refused first. Nor one
 whose first parameter's declared variable another parameter or the return
 holds: the copy narrowed to one type asks its body to take the two as one,
 which the definition refuses ("['a, T] must be one type").
-Mutation: route the lambda through a binding something writes, and write
-it the lambda with its first parameter annotated at the first use's type
-and without the declared variables that leaves its signature not holding
+Mutation: instantiate the lambda once through a block into a written binding,
+and write it the lambda with its first parameter annotated at the first use's
+type and without the declared variables that leaves its signature not holding
 (one declared and held nowhere is refused first, for itself),
-`let f = { let tm__0 = |..| ..; let tm__1 = &mut tm__0; *tm__1 <- |x: T,
-..| ..; tm__0 }`. Rule: a binding something writes is not generalized
-(the value restriction, `CompileCtx::monomorphic`), and `f`, a `let` of a
-block whose value names it, forwards that one instance (a block's own
-let that the block writes is no definition, `bind::binds_definition`,
-pinned by `lang::quantified::a_written_local_a_block_gives_is_one_instance`;
-a single name something writes holds an instance of its own, pinned by
-`lang::interfaces::written_alias_of_*`), so every use, a call's included,
-shares its cells. The instance's type is the union of what flows into it
-(R1 is dropped), so the two uses alone meet as the union and check; the
-written value takes only the first use's type, and a call through the
-instance may reach it, so the other use's argument is refused:
-`f(1); f(1.5)` over it is refused. A block alone would not hold it: a
-`let` of a block whose value is a lambda, a generalized binding or a
-field or tuple read of one generalizes (Generalization, "Generic only
-where a binding names it", in `tvar_constraints.md`); a select's arms
-are not seen through. Right site: the
+`let f = { let tm__0 = |..| ..; let tm__2 = { 0; tm__0 }; let tm__1 = &mut tm__2;
+*tm__1 <- |x: T, ..| ..; tm__2 }`. Rule: only a direct `let` of a lambda or a
+generic alias generalizes (`bind::defines`), and a binding something writes is
+not generalized, so `tm__2` (and `f`, a `let` of a block) holds one monomorphic
+instance whose cells every use shares. The instance's type is the union of what
+flows into it (R1 is dropped), so the two uses alone meet as the union and
+check; the written value takes only the first use's type, and a call through
+the instance may reach it, so the other use's argument is refused:
+`f(1); f(1.5)` over it is refused. Right site: the
 definition, or the statement of any use up to the second of the two:
 every use shares the written binding's cells, so the checker refuses at
 whichever conflicts first, a use the map gives no primitive first
@@ -275,28 +267,25 @@ them:
   whole) and again at each site that omits it, where it may narrow that
   site's cells, never an enclosing definition's scheme
   (`callsite::Judge`);
-- `F ⊇ G` for function types (`fntyp.rs::align`): the same number of
-  positionals, paired in order; every label of `F` present in `G`;
-  every label of `G` that `F` lacks optional in `G`; and never `?#x` in
-  `F` against a required `#x` in `G` (a caller of `F` may omit `x`).
+- `F ⊇ G` for function types (`fntyp.rs::try_relate` and
+  `bounds/relate.rs::fn_below`): the same number of positionals, paired in
+  order; the same set of labels (a defaulted label in `G` may be passed where
+  `F` requires that label, never where `F` omits it or keeps it optional
+  outside a top-level declaration); and never `?#x` in `F` against a required
+  `#x` in `G`.
 
 Mutations, shallow first: a label the callee lacks; a required label
 dropped; a label passed twice. Deep, from the type map: a labeled
 argument of a type disjoint from the parameter's resolved type; an
 omitted default made explicit with a disjoint value (the site then
-narrows differently from the definition); a labeled function passed
-where the expected function type fails `align`, by a label the
-expected type has and the value lacks, or a required label where the
-expected type says optional. Skip: a parameter typed `Any`, a
+narrows differently from the definition); a defaulted lambda called
+directly (or through an alias) omitting its defaulted label loses its
+default, making the label required. Skip: a parameter typed `Any`, a
 polymorphic labeled parameter whose other uses are not concrete. Built,
 as three families so their ids stay distinct: `label-unknown` (a label
-the callee lacks) and `label-missing` (a required label dropped), right site the call; `label-default` (a labeled lambda passed as a value
-loses a default the expected type lets a caller omit), right site the
-definition and every statement using the lambda; the expected type is
-one the callee declares (a parameter typed by a variable, as `error`'s,
-or by nothing takes the argument's own type and expects nothing of it,
-and so does a callee whose type its uses decide, `let g = never()`).
-Open: a label passed
+the callee lacks) and `label-missing` (a required label dropped), right site the call; `label-default` (a defaulted lambda called omitting its
+defaulted label loses that default), right site the definition and every
+statement using the lambda. Open: a label passed
 twice, the disjoint labeled argument, the explicit disjoint default.
 
 **8. Function bounds.** Site: a call argument whose parameter type is a

@@ -854,7 +854,10 @@ run!(
 run!(
     c_lib_02_settle_input_catches_shadowed_dynmod_capture,
     r#"{
-        let mk = |u| 'a: Concrete + NoError |x: [i64, 'a]| -> 'a str::parse("\"hello\"")$;
+        let mk = |u| {
+            let g = 'a: Concrete + NoError |x: [i64, 'a]| -> 'a str::parse("\"hello\"")$;
+            g
+        };
         let f = mk(0);
         let src = "let n: i64 = f(1); let res = n + 1";
         let st = mod d dynamic {

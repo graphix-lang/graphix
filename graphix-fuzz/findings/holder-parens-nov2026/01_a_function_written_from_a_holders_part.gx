@@ -1,3 +1,4 @@
+// expect: reject
 // A `let` of a data literal reads each generic name once in its value, with
 // grouping parentheses around the literal or without (generics.md, Functions in
 // data; node::bind::holds_literally). This subject is bound as `let result = (..)`,

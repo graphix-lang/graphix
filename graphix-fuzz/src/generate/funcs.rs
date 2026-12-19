@@ -203,12 +203,9 @@ fn param_names_excluding(
 }
 
 /// A labeled lambda passed as a value: a wrapper taking a function of a
-/// VIEW of its type and calling it, then the wrapper applied to it. The
-/// view keeps every required label and each optional one dropped, kept
-/// optional or made required (`fntyp.rs::align` admits all three); the
-/// wrapper's call supplies what the view requires and each optional
-/// label of the view at even odds. The wrapper stays out of the callable
-/// vocabulary (a function-typed argument has no generated value).
+/// VIEW of its type (making every optional label required, as B2 admits) and
+/// calling it, then the wrapper applied to it. The wrapper stays out of the
+/// callable vocabulary (a function-typed argument has no generated value).
 pub(super) fn gen_labeled_hof(
     ctx: &mut GenCtx,
     rng: &mut Rng,
@@ -230,15 +227,8 @@ pub(super) fn gen_labeled_hof(
     }
     stats.labeled_hof = true;
     let (f, labels, params, ret) = labeled[rng.below(labeled.len())].clone();
-    let view: Vec<Label> = labels
-        .into_iter()
-        .filter_map(|l| match (l.optional, rng.below(3)) {
-            (false, _) => Some(l),
-            (true, 0) => None,
-            (true, 1) => Some(l),
-            (true, _) => Some(Label { optional: false, ..l }),
-        })
-        .collect();
+    let view: Vec<Label> =
+        labels.into_iter().map(|l| Label { optional: false, ..l }).collect();
     let fty = GenType::Fn {
         labels: view.clone(),
         params: params.clone(),
@@ -265,10 +255,10 @@ pub(super) fn gen_labeled_hof(
     stmts
 }
 
-/// Polymorphic higher-order functions with optional labeled defaults and
-/// `select` arms over `fn` types: callers omit vs supply optional labels, pass
-/// default-carrying functions through views, and dispatch over tagged, paired,
-/// or nullable function unions.
+/// Polymorphic higher-order functions with labeled arguments and `select` arms
+/// over `fn` types: direct calls omitting vs supplying defaulted labels,
+/// passing defaulted functions where the label is required, and dispatching
+/// over tagged, paired, or nullable function unions.
 pub(super) fn gen_poly_opt_hof(
     ctx: &mut GenCtx,
     rng: &mut Rng,
@@ -288,16 +278,18 @@ pub(super) fn gen_poly_opt_hof(
             if rng.below(2) == 0 {
                 vec![
                     format!(
-                        "let {outer} = 'c: Any |f: fn(?#extra: 'c = i64, x: 'c) -> 'c| \
-                         -> [fn(?#extra: 'c = i64, x: 'c) -> 'c, null] \
+                        "let {outer} = 'c: Any |f: fn(#extra: 'c, x: 'c) -> 'c| \
+                         -> [fn(#extra: 'c, x: 'c) -> 'c, null] \
                          select ({flag}) {{ true => f, false => null }}"
                     ),
                     format!(
                         "let {cb} = |#extra: i64 = i64:{d0}, x: i64| -> i64 (extra + x)"
                     ),
-                    format!("let {got}: [fn(x: i64) -> i64, null] = {outer}({cb})"),
                     format!(
-                        "let {r1} = select {got} {{ null as _ => i64:0, g => g({n}) }}"
+                        "let {got}: [fn(#extra: i64, x: i64) -> i64, null] = {outer}({cb})"
+                    ),
+                    format!(
+                        "let {r1} = select {got} {{ null as _ => i64:0, g => g(#extra: i64:{d0}, {n}) }}"
                     ),
                     format!("let {r2} = {cb}({n}) + {cb}(#extra: i64:{d1}, {n})"),
                     format!("let {r} = {r1} + {r2}"),
@@ -305,8 +297,8 @@ pub(super) fn gen_poly_opt_hof(
             } else {
                 vec![
                     format!(
-                        "let {outer} = 'c: Any |f: fn(?#extra: 'c, x: 'c) -> 'c| \
-                         -> [fn(x: 'c) -> 'c, null] select ({flag}) {{ true => f, false => null }}"
+                        "let {outer} = 'c: Any |f: fn(#extra: 'c, x: 'c) -> 'c| \
+                         -> [fn(#extra: 'c, x: 'c) -> 'c, null] select ({flag}) {{ true => f, false => null }}"
                     ),
                     format!(
                         "let {cb} = |#extra: [i64, string] = i64:{d0}, x: [i64, string]| \
@@ -316,7 +308,7 @@ pub(super) fn gen_poly_opt_hof(
                     format!(
                         "let {r} = select {got} {{ \
                          null as _ => i64:0, \
-                         g => select g({s}) {{ i64 as k => k, string as t => str::len(t) }} \
+                         g => select g(#extra: i64:{d0}, {s}) {{ i64 as k => k, string as t => str::len(t) }} \
                          }}"
                     ),
                 ]
@@ -329,19 +321,19 @@ pub(super) fn gen_poly_opt_hof(
                 format!(
                     "let {mk} = |k: i64| |#d = i64:{d0}, x: i64| -> string \"[d]:[x + k]\""
                 ),
+                format!("let {f} = |#d = i64:{d0}, x: i64| -> string \"[d]:[x]\""),
                 format!(
-                    "let {f} = |#w: fn(?#d: 'z, x: i64) -> string = {mk}(i64:0), y: 'z, x: i64| \
-                     -> string select ({flag}) {{ true => w(x), false => w(#d: y, x) }}"
+                    "let {f2} = |#w: fn(#d: 'z, x: i64) -> string = {mk}(i64:1), y: 'z, x: i64| \
+                     -> string w(#d: y, x)"
                 ),
                 format!(
-                    "let {f2} = |#w: fn(?#d: 'z, x: i64) -> string = {mk}(i64:1), x: i64| \
-                     -> string w(x)"
+                    "let {r1} = str::len({f}({n})) + str::len({f}(#d: i64:{d1}, {n}))"
                 ),
-                format!("let {r1} = str::len({f}(i64:{d1}, {n}))"),
+                format!("let {r2} = str::len({mk}(i64:0)({n}))"),
                 format!(
-                    "let {r2} = str::len({f}(#w: |#d = {s}, x: i64| -> string \"[d]:[x]\", {s}, {n}))"
+                    "let {r3} = str::len({f2}(i64:{d1}, {n})) \
+                     + str::len({f2}(#w: |#d = {s}, x: i64| -> string \"[d]:[x]\", {s}, {n}))"
                 ),
-                format!("let {r3} = str::len({f2}({n}))"),
                 format!("let {r} = {r1} + {r2} + {r3}"),
             ]
         }
@@ -350,8 +342,8 @@ pub(super) fn gen_poly_opt_hof(
             let (r1, r2) = (ctx.fresh(), ctx.fresh());
             vec![
                 format!(
-                    "let {hof}: [fn(cb: fn(?#opt: i64, x: i64) -> i64) -> i64, null] = \
-                     select ({flag}) {{ true => |cb: fn(x: i64) -> i64| cb({n}), false => null }}"
+                    "let {hof}: [fn(cb: fn(#opt: i64, x: i64) -> i64) -> i64, null] = \
+                     select ({flag}) {{ true => |cb: fn(#opt: i64, x: i64) -> i64| cb(#opt: i64:{d0}, {n}), false => null }}"
                 ),
                 format!(
                     "let {r1} = select {hof} {{ \
@@ -360,7 +352,7 @@ pub(super) fn gen_poly_opt_hof(
                      }}"
                 ),
                 format!(
-                    "let {fv}: [`WithOpt(fn(?#d: i64, x: i64) -> i64), `Plain(fn(x: i64) -> i64)] = \
+                    "let {fv}: [`WithOpt(fn(#d: i64, x: i64) -> i64), `Plain(fn(x: i64) -> i64)] = \
                      select ({flag}) {{ \
                        true => `WithOpt(|#d: i64 = i64:{d0}, x: i64| d + x), \
                        false => `Plain(|x: i64| x * i64:2) \
@@ -368,7 +360,7 @@ pub(super) fn gen_poly_opt_hof(
                 ),
                 format!(
                     "let {r2} = select {fv} {{ \
-                     `WithOpt(g) => g({n}) + g(#d: i64:{d1}, {n}), \
+                     `WithOpt(g) => g(#d: i64:{d0}, {n}) + g(#d: i64:{d1}, {n}), \
                      `Plain(g) => g({n}) \
                      }}"
                 ),
@@ -381,7 +373,7 @@ pub(super) fn gen_poly_opt_hof(
                 format!("let {id} = |x: 'a| -> 'a x"),
                 format!("let {use_id} = |g: fn(x: i64) -> i64, v: i64| -> i64 g(v)"),
                 format!(
-                    "let {ft}: [(i64, fn(?#d: i64, x: i64) -> i64), (string, fn(x: i64) -> i64)] = \
+                    "let {ft}: [(i64, fn(#d: i64, x: i64) -> i64), (string, fn(x: i64) -> i64)] = \
                      select ({flag}) {{ \
                        true => ({n}, |#d: i64 = i64:{d0}, x: i64| d + x), \
                        false => ({s}, {id}) \
@@ -389,7 +381,7 @@ pub(super) fn gen_poly_opt_hof(
                 ),
                 format!(
                     "let {r} = {use_id}({id}, {n}) + select {ft} {{ \
-                     (i64, _) as (k, g) => g(k) + g(#d: i64:{d1}, k), \
+                     (i64, _) as (k, g) => g(#d: i64:{d0}, k) + g(#d: i64:{d1}, k), \
                      (string, _) as (t, g) => g(str::len(t)) \
                      }}"
                 ),
@@ -1143,7 +1135,7 @@ fn gen_variance_typedefs(
         ctx.fresh(),
     );
     let invopt = format_compact!("InvOpt{}", ctx.fresh());
-    let (invf, inv_pass, invg) = (ctx.fresh(), ctx.fresh(), ctx.fresh());
+    let (invf, invg) = (ctx.fresh(), ctx.fresh());
     let mut stmts = vec![
         format!("type {cons}<'a> = fn(x: 'a) -> i64"),
         format!(
@@ -1160,8 +1152,7 @@ fn gen_variance_typedefs(
         format!("let {optg}: {optc}<i64> = {optf}"),
         format!("type {invopt}<'a> = fn(?#d: 'a, x: i64) -> i64"),
         format!("let {invf}: {invopt}<i64> = |#d: i64 = i64:2, x: i64| d + x"),
-        format!("let {inv_pass} = |f: {invopt}<'a>| -> {invopt}<'a> f"),
-        format!("let {invg} = {inv_pass}({invf})"),
+        format!("let {invg}: {invopt}<i64> = {invf}"),
         format!("type {mbox}<'a> = &mut 'a"),
         format!("let {cell} = {n}"),
         format!("let {mb}: {mbox}<i64> = &mut {cell}"),
@@ -1417,20 +1408,20 @@ fn gen_ctor_labeled_trait(
     let stmts = vec![
         format!(
             "{seal}trait {tr} {{ \
-               val step: fn(?#by: i64, ?#scale: i64, self<'a>, extra: i64) -> i64; \
-               val at_second: fn(?#off: i64, k: i64, self<'a>) -> i64 \
+               val step: fn(#by: i64, #scale: i64, self<'a>, extra: i64) -> i64; \
+               val at_second: fn(#off: i64, k: i64, self<'a>) -> i64 \
              }}"
         ),
         format!(
             "impl {tr} for Array<'_> {{ \
-               let step = |#by = i64:10, #scale = i64:2, xs, extra| array::len(xs) * scale + by + extra; \
-               let at_second = |#off = i64:1, k, xs| array::len(xs) + k + off \
+               let step = |#by, #scale, xs, extra| array::len(xs) * scale + by + extra; \
+               let at_second = |#off, k, xs| array::len(xs) + k + off \
              }}"
         ),
         format!(
             "impl {tr} for List<'_> {{ \
-               let step = |#by = i64:5, #scale = i64:3, xs, extra| list::len(xs) * scale + by + extra; \
-               let at_second = |#off = i64:2, k, xs| list::len(xs) + k + off \
+               let step = |#by, #scale, xs, extra| list::len(xs) * scale + by + extra; \
+               let at_second = |#off, k, xs| list::len(xs) + k + off \
              }}"
         ),
         format!("type {bag}<'a> = Abstract<Array<'a>>"),
@@ -1438,17 +1429,19 @@ fn gen_ctor_labeled_trait(
         format!("type {bag2}<'a> = {bag1}<'a>"),
         format!(
             "impl {tr} for {bag2}<'_> {{ \
-               let step = |#by = i64:7, #scale = i64:4, b, extra| array::len(b.0) * scale + by + extra; \
-               let at_second = |#off = i64:3, k, b| array::len(b.0) + k + off \
+               let step = |#by, #scale, b, extra| array::len(b.0) * scale + by + extra; \
+               let at_second = |#off, k, b| array::len(b.0) + k + off \
              }}"
         ),
-        format!("let {disp} = |c: {tr}, k: i64| {tr}::step(c, k)"),
         format!(
-            "let {r} = {tr}::step([{n}, i64:1], i64:3) \
-             + {tr}::step(#by: i64:{by}, [{n}], i64:2) \
+            "let {disp} = |c: {tr}, k: i64| {tr}::step(#by: i64:{by}, #scale: i64:{sc}, c, k)"
+        ),
+        format!(
+            "let {r} = {tr}::step(#by: i64:10, #scale: i64:2, [{n}, i64:1], i64:3) \
+             + {tr}::step(#by: i64:{by}, #scale: i64:2, [{n}], i64:2) \
              + {tr}::step(#scale: i64:{sc}, #by: i64:{by}, [<{n}, i64:4>], i64:1) \
-             + {tr}::step(#scale: i64:{sc}, {bag}([{n}, i64:2]), i64:5) \
-             + {tr}::at_second({n}, [{n}]) \
+             + {tr}::step(#scale: i64:{sc}, #by: i64:7, {bag}([{n}, i64:2]), i64:5) \
+             + {tr}::at_second(#off: i64:1, {n}, [{n}]) \
              + {tr}::at_second(#off: i64:{by}, {n}, [<{n}>]) \
              + {disp}([{n}], i64:2) \
              + {disp}([<{n}, i64:3>], i64:4) \

@@ -202,46 +202,46 @@ no "i64 does not contain string" let e1 = []; let e2 = []; let b = true; let t =
 ok let e1 = []; let e2 = []; let b = true; let t = select b { true => (e1, 1), false => (e2, "s") }; let z = select t { (a, n) => a[0]$ + 1 }; e1 <- [1]; e2 <- [2]; z
 no "annotate where its result goes" let u = str::parse("1")$; select u { i64 as n => n, _ => 0 }
 ok let u: [i64, string] = str::parse("1")$; select u { i64 as n => n, _ => 0 }
-ok 'a: [{a: i64, b: string}, i64] |x: 'a| -> i64 select x { {a, ..} => a, i64 as n => n }
-no "pattern _ will never match" 'a: [{a: i64, b: string}, i64] |x: 'a| select x { {a, ..} => a, i64 as n => n, _ => 0 }
-no "missing match cases: nothing matches 'a" 'a: [{a: i64, b: string}, i64] |x: 'a| select x { {a, ..} => a }
-ok |x: ['a, null]| -> 'a select x { null => never(), v => v }
-no "['a, i64] must be one type, but the declared variable 'a may differ" 'a: [{a: i64, b: string}, i64] |x: 'a| select x { {a, ..} => a + 1, n => n + 1 }
-ok 'a: [{a: i64, b: string}, i64] |x: 'a| select x { {a, ..} => a + 1, i64 as n => n + 1 }
-no "Number does not contain Any" |x: 'a| select x { (a, b) => a + b, _ => 1 }
-no "missing match cases: nothing matches 'a" |x: 'a| select x { (a, b) => 0 }
-ok |x: 'a| select x { (a, b) => 0, i64 as n => n, _ => 1 }
-ok 'b: [i64, string] |x: (bool, ['b, null])| select x { (true, _) => 0, (false, null) => 3, (false, v) => 1 }
-ok 'b: [i64, string] |x: (bool, ['b, null])| select x { (true, _) => 0, (bool, i64) as (false, n) => 1, (bool, string) as (false, s) => 2, (false, null) => 3 }
-no "missing match cases: nothing matches (false, 'b)" 'b: [i64, string] |x: (bool, ['b, null])| select x { (true, _) => 0, (false, null) => 3 }
+ok let f = 'a: [{a: i64, b: string}, i64] |x: 'a| -> i64 select x { {a, ..} => a, i64 as n => n }; f
+no "pattern _ will never match" let f = 'a: [{a: i64, b: string}, i64] |x: 'a| select x { {a, ..} => a, i64 as n => n, _ => 0 }; f
+no "missing match cases: nothing matches 'a" let f = 'a: [{a: i64, b: string}, i64] |x: 'a| select x { {a, ..} => a }; f
+ok let f = |x: ['a, null]| -> 'a select x { null => never(), v => v }; f
+no "['a, i64] must be one type, but the declared variable 'a may differ" let f = 'a: [{a: i64, b: string}, i64] |x: 'a| select x { {a, ..} => a + 1, n => n + 1 }; f
+ok let f = 'a: [{a: i64, b: string}, i64] |x: 'a| select x { {a, ..} => a + 1, i64 as n => n + 1 }; f
+no "Number does not contain Any" let f = |x: 'a| select x { (a, b) => a + b, _ => 1 }; f
+no "missing match cases: nothing matches 'a" let f = |x: 'a| select x { (a, b) => 0 }; f
+ok let f = |x: 'a| select x { (a, b) => 0, i64 as n => n, _ => 1 }; f
+ok let f = 'b: [i64, string] |x: (bool, ['b, null])| select x { (true, _) => 0, (false, null) => 3, (false, v) => 1 }; f
+ok let f = 'b: [i64, string] |x: (bool, ['b, null])| select x { (true, _) => 0, (bool, i64) as (false, n) => 1, (bool, string) as (false, s) => 2, (false, null) => 3 }; f
+no "missing match cases: nothing matches (false, 'b)" let f = 'b: [i64, string] |x: (bool, ['b, null])| select x { (true, _) => 0, (false, null) => 3 }; f
 ok let g = 'c: CoreCollection, 'b: (i64, i64) |x: 'c<'b>| -> [i64, null] select x { [h, ..] => h.0, _ => null }; g([(3, 4)])
-ok 'c: CoreCollection, 'b: (i64, i64) |x: 'c<'b>| -> i64 select x { [(a, b), ..] => a, _ => 0 }
-ok 'c: CoreCollection |x: 'c<'b>| -> ['b, null] select x { [h, ..] => h, _ => null }
-no "missing match cases: nothing matches 'c<'b>" 'c: CoreCollection |x: 'c<'b>| -> i64 select x { [h, ..] => 1, [] => 0 }
+ok let f = 'c: CoreCollection, 'b: (i64, i64) |x: 'c<'b>| -> i64 select x { [(a, b), ..] => a, _ => 0 }; f
+ok let f = 'c: CoreCollection |x: 'c<'b>| -> ['b, null] select x { [h, ..] => h, _ => null }; f
+no "missing match cases: nothing matches 'c<'b>" let f = 'c: CoreCollection |x: 'c<'b>| -> i64 select x { [h, ..] => 1, [] => 0 }; f
 ok let g = 'b: (i64, i64) |x: {a: Array<'b>, n: i64}| -> i64 select x { {a: [h, ..], n} => h.0 + n, _ => 0 }; g({a: [(3, 4)], n: 1})
-ok 'a: (i64, i64) |x: 'a| { let (a, b) = x; a + b }
-ok 'a: (i64, i64) |x: 'a| { let r = &mut (x, 0); let ((a, b), c) = *r; a + b }
-no "the parameter (a, b) binds inside a value of 'a" 'a: (i64, i64) |(a, b): 'a| a + b
-no "a test cannot name a declared type variable ('a)" |x: ['a, null]| select x { 'a as v => 0, _ => 1 }
-no "a test cannot name a declared type variable ('b)" |x: [Array<'a>, i64], y: 'b| select x { Array<'b> as a => 1, i64 as n => n }
-no "write `_` there, and the name takes the value's own type" 'b: [i64, string] |x: (bool, ['b, null])| select x { (true, _) => 0, (bool, 'b) as (false, v) => 1, (false, null) => 3 }
-no "a test cannot name a declared type variable ('t)" 't: Number + Singleton |x: Any| -> 't select x { ('t, 't) as (a, b) => a + b, _ => never() }
-ok |x: ('a, i64)| -> 'a select x { (_, i64) as (w, n) => w }
-ok |z: [(i64, 'a), (string, 'a)]| -> ['a, null] select z { (i64, _) as (n, w) => w, _ => null }
-ok 'b: [`A(i64), `B] |x: 'b| select x { 'c as `A(z) => z + 1, _ => 2 }
+ok let f = 'a: (i64, i64) |x: 'a| { let (a, b) = x; a + b }; f
+ok let f = 'a: (i64, i64) |x: 'a| { let r = &mut (x, 0); let ((a, b), c) = *r; a + b }; f
+no "the parameter (a, b) binds inside a value of 'a" let f = 'a: (i64, i64) |(a, b): 'a| a + b; f
+no "a test cannot name a declared type variable ('a)" let f = |x: ['a, null]| select x { 'a as v => 0, _ => 1 }; f
+no "a test cannot name a declared type variable ('b)" let f = |x: [Array<'a>, i64], y: 'b| select x { Array<'b> as a => 1, i64 as n => n }; f
+no "write `_` there, and the name takes the value's own type" let f = 'b: [i64, string] |x: (bool, ['b, null])| select x { (true, _) => 0, (bool, 'b) as (false, v) => 1, (false, null) => 3 }; f
+no "a test cannot name a declared type variable ('t)" let f = 't: Number + Singleton |x: Any| -> 't select x { ('t, 't) as (a, b) => a + b, _ => never() }; f
+ok let f = |x: ('a, i64)| -> 'a select x { (_, i64) as (w, n) => w }; f
+ok let f = |z: [(i64, 'a), (string, 'a)]| -> ['a, null] select z { (i64, _) as (n, w) => w, _ => null }; f
+ok let f = 'b: [`A(i64), `B] |x: 'b| select x { 'c as `A(z) => z + 1, _ => 2 }; f
 ok let f = |v: [Array<'b>, i64]| -> 'b select v { Array<['c, null]> as [x, ..] => x, _ => never() }; f(["s"])
-no "does not contain Any" |z: 'a| -> 'a select z { _ as w => w }
-ok |z: 'a| -> 'a select z { w => w }
-ok |x: 'a| select x { (i64, string) as (n, s) => n, _ => 0 }
-no "can't tell Array<i64> from 'a" |x: 'a| select x { Array<i64> as a => 0, _ => 0 }
-ok 'a: (i64, string) |x: 'a| select x { (i64, string) as (n, s) => n }
-ok |x: ['b, (i64, i64)]| select x { (i64, i64) as (a, b) => a + b, _ => 0 }
-no "can't tell (Array<i64>, i64) from 'b: both have the same runtime form" |x: ['b, (Array<i64>, i64)]| select x { (Array<i64>, i64) as (a, b) => b, _ => 0 }
-ok 'b: i64 |x: ['b, (i64, i64)]| select x { (i64, i64) as (a, b) => a + b, v => v }
-ok |x: ['b, i64]| select x { i64 as n => n + 1, _ => 0 }
-ok type W<'a> = Abstract<'a>; |x: W<'b>| select x { W<(i64, string)> as W((n, s)) => n, _ => 0 }
-no "missing match cases: nothing matches W<'b>" type W<'a> = Abstract<'a>; |x: W<'b>| select x { W<(i64, string)> as W((n, s)) => n }
-ok type W<'a> = Abstract<'a>; 'b: (i64, string) |x: W<'b>| select x { W((n, s)) => n }
+no "does not contain Any" let f = |z: 'a| -> 'a select z { _ as w => w }; f
+ok let f = |z: 'a| -> 'a select z { w => w }; f
+ok let f = |x: 'a| select x { (i64, string) as (n, s) => n, _ => 0 }; f
+no "can't tell Array<i64> from 'a" let f = |x: 'a| select x { Array<i64> as a => 0, _ => 0 }; f
+ok let f = 'a: (i64, string) |x: 'a| select x { (i64, string) as (n, s) => n }; f
+ok let f = |x: ['b, (i64, i64)]| select x { (i64, i64) as (a, b) => a + b, _ => 0 }; f
+no "can't tell (Array<i64>, i64) from 'b: both have the same runtime form" let f = |x: ['b, (Array<i64>, i64)]| select x { (Array<i64>, i64) as (a, b) => b, _ => 0 }; f
+ok let f = 'b: i64 |x: ['b, (i64, i64)]| select x { (i64, i64) as (a, b) => a + b, v => v }; f
+ok let f = |x: ['b, i64]| select x { i64 as n => n + 1, _ => 0 }; f
+ok type W<'a> = Abstract<'a>; let f = |x: W<'b>| select x { W<(i64, string)> as W((n, s)) => n, _ => 0 }; f
+no "missing match cases: nothing matches W<'b>" type W<'a> = Abstract<'a>; let f = |x: W<'b>| select x { W<(i64, string)> as W((n, s)) => n }; f
+ok type W<'a> = Abstract<'a>; let f = 'b: (i64, string) |x: W<'b>| select x { W((n, s)) => n }; f
 ok type W<'a> = Abstract<'a>; |x: [W<i64>, W<string>]| -> [i64, string] select x { W(n) => n }
 ok type W<'a> = Abstract<'a>; |x: [W<i64>, W<string>]| select x { W<i64> as W(n) => n, W(s) => str::len(s) }
 ok |x: (bool, [i64, null])| select x { (true, _) => 0, (bool, i64) as (false, n) => n, (bool, null) as (false, _) => 1 }

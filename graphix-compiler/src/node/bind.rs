@@ -7,8 +7,8 @@ use super::{
     read_var_by, solving,
 };
 use crate::{
-    BindId, BuiltinBindInfo, CFlag, CompileCtx, ExecCtx, Gc, GcSlice, LambdaId, Node,
-    NodeView, Notify, Refs, Scope, StaticHold, TagValue, Update, bailat,
+    BindId, BuiltinBindInfo, CFlag, CompileCtx, ExecCtx, LambdaId, Node, NodeView,
+    Notify, Refs, Scope, StaticHold, TagValue, Update, bailat,
     compiler::compile,
     dbgenv,
     env::Env,
@@ -25,13 +25,13 @@ use crate::{
     },
     seek::BoundBy,
     typ::{
-        CoreTrait, DefaultType, FnArgKind, FnArgType, FnType, TVar, Type,
+        CoreTrait, TVar, Type,
         bounds::{self, SealedSink},
         tvar::{AtLevel, Level, current_level},
     },
     wrap,
 };
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
 use anyhow::{Result, anyhow, bail};
 use arcstr::ArcStr;
 use compact_str::{CompactString, format_compact};
@@ -40,68 +40,20 @@ use graphix_types::tracked::SameValue;
 use netidx_core::pack::{Pack, PackError};
 use netidx_value::Value;
 use smallvec::SmallVec;
-use std::{
-    cell::{Cell, RefCell},
-    mem,
-};
+use std::mem;
 use triomphe::Arc;
-
-/// The parts recorded for a definition's compile or check ([`OUTSIDE`]),
-/// dropped with it.
-struct OutsideParts(usize);
-
-impl OutsideParts {
-    fn record(parts: impl IntoIterator<Item = (ExprId, Level)>) -> Self {
-        OUTSIDE.with_borrow_mut(|held| {
-            let before = held.len();
-            held.extend(parts);
-            Self(before)
-        })
-    }
-}
-
-impl Drop for OutsideParts {
-    fn drop(&mut self) {
-        OUTSIDE.with_borrow_mut(|parts| parts.truncate(self.0))
-    }
-}
 
 /// What a `let` binds, under a check by bounds.
 #[derive(Debug, Clone, Copy)]
 enum Held {
     /// One value: its type flows into the binding's.
     Value,
-    /// A definition (a lambda, data holding lambdas, a read of a generic
-    /// name's part) nothing writes: its value is checked at this level,
-    /// one deeper than the `let`, and what its type reaches there is the
-    /// binding's scheme.
+    /// A direct lambda (`let f = |..| ..`, `let rec f = |..| ..`, `let f = c ~ |..| ..`)
+    /// or annotated alias of a generic binding: its annotation (if any) is
+    /// generalized at this level, one deeper than the `let`.
     Definition(Level),
-    /// Another generic binding's scheme, as it is (`let g = f`).
+    /// Another generic binding's scheme, as it is (`let g = f`, `let g = c ~ f`).
     Scheme,
-}
-
-/// The copies the value reads of a holder's literal share: each generic
-/// binding it reads is one copy of that binding's scheme, made at the
-/// holder's level, so a chain of holders each reading the last twice holds
-/// one copy a link. A call through a read takes a copy of its own.
-pub(crate) struct HolderReads {
-    level: Level,
-    /// The binding read, its scheme, and the copy: a binding that is
-    /// another's scheme as it is (`let t = x`) shares that one's copy.
-    copies: SmallVec<[(BindId, Type, Type); 4]>,
-    /// Bindings defined inside a scope not enclosing `level` (and scheme
-    /// aliases of them): their schemes may hold cells outside `level`'s
-    /// ancestry and must not be instantiated at `level`.
-    excluded: SmallVec<[BindId; 4]>,
-}
-
-impl HolderReads {
-    fn copy_of(&self, id: BindId, scheme: &Type) -> Option<&Type> {
-        self.copies
-            .iter()
-            .find(|(of, s, _)| *of == id || s.same_node(scheme))
-            .map(|(_, _, copy)| copy)
-    }
 }
 
 /// Refuse a `let rec` whose body contains a direct self-call outside every
@@ -304,335 +256,26 @@ fn walk_unguarded_rec(e: &Expr, scope: &mut SmallVec<[(ArcStr, bool); 8]>) -> Re
     })
 }
 
-/// Whether `e` is a literal that holds its parts, under any grouping
-/// parentheses: an array, list, map, tuple, variant or struct.
-fn holds_literally(e: &Expr) -> bool {
-    matches!(
-        e.unparen().kind,
-        ExprKind::Array { .. }
-            | ExprKind::List { .. }
-            | ExprKind::Map { .. }
-            | ExprKind::Tuple { .. }
-            | ExprKind::Variant { .. }
-            | ExprKind::Struct(_)
-    )
-}
-
-/// Whether a `let` of `e` that nothing writes is a definition: a lambda,
-/// a generic name, a read of a part of one, a sample of one, or data, a
-/// block or an `any` that holds one of those.
+/// Whether a `let` of `e` that nothing writes is a direct definition:
+/// a lambda or generic name (through parens, seq wrappers, or `~` / `~!`).
 fn defines(ctx: &CompileCtx, scope: &Scope, e: &Expr) -> bool {
-    defines_among(ctx, scope, e, &mut SmallVec::new())
-}
-
-/// A name a block around an expression has bound so far, and whether it
-/// is bound to a definition: the latest binding of a name shadows the
-/// others.
-type Local = (ArcStr, bool);
-
-/// The lets a block writes ([`super::written_ahead`]).
-type Written = AHashSet<(ExprId, CompactString)>;
-
-/// Whether `stmt`, a statement of a block that writes the lets `written`,
-/// binds one name to a definition: a write makes its let one value, which
-/// every instance of what the block defines shares.
-fn binds_definition(
-    ctx: &CompileCtx,
-    scope: &Scope,
-    stmt: &Expr,
-    written: &Written,
-    locals: &mut SmallVec<[Local; 4]>,
-) -> bool {
-    let ExprKind::Bind(b) = &stmt.kind else { return false };
-    let unwritten = b
-        .pattern
-        .single_bind()
-        .is_some_and(|n| !written.contains(&(stmt.id, CompactString::from(n.as_str()))));
-    unwritten && b.typ.is_none() && defines_among(ctx, scope, &b.value, locals)
-}
-
-/// The names `stmts`, statements before the value of a block that writes
-/// the lets `written`, bind, after those `locals` holds.
-fn bind_locals(
-    ctx: &CompileCtx,
-    scope: &Scope,
-    stmts: &[Expr],
-    written: &Written,
-    locals: &mut SmallVec<[Local; 4]>,
-) {
-    for stmt in stmts {
-        let ExprKind::Bind(b) = &stmt.kind else { continue };
-        let defined = binds_definition(ctx, scope, stmt, written, locals);
-        b.pattern.with_names(&mut |name| locals.push((name.clone(), defined)))
-    }
-}
-
-/// Whether the latest of `locals` to bind the plain name `name` binds a
-/// definition; `None` where none binds it.
-fn local_defines(locals: &[Local], name: &str) -> Option<bool> {
-    let base = netidx_core::path::Path::basename(name)
-        .filter(|_| netidx_core::path::Path::levels(name) == 1)?;
-    locals.iter().rev().find(|(l, _)| l.as_str() == base).map(|(_, d)| *d)
-}
-
-/// [`defines`], where `locals` are the names the blocks around `e` have
-/// bound so far.
-fn defines_among(
-    ctx: &CompileCtx,
-    scope: &Scope,
-    e: &Expr,
-    locals: &mut SmallVec<[Local; 4]>,
-) -> bool {
-    let any = |es: &[Expr], locals: &mut SmallVec<[Local; 4]>| {
-        es.iter().any(|e| defines_among(ctx, scope, e, locals))
-    };
-    match &e.kind {
+    match &expr_value(e).kind {
         ExprKind::Lambda(_) => true,
-        ExprKind::ExplicitParens(e) | ExprKind::SeqGuard(e) | ExprKind::Live(e) => {
-            defines_among(ctx, scope, e, locals)
-        }
-        // a seqq's capture of a definition is that definition, whichever
-        // of the queued copy and the name it reads
-        ExprKind::SeqCapture(c) => defines_among(ctx, scope, &c.live, locals),
-        ExprKind::Block { exprs } => {
-            let bound = locals.len();
-            let Some((last, before)) = exprs.split_last() else { return false };
-            bind_locals(ctx, scope, before, &super::written_ahead(exprs), locals);
-            let defined = defines_among(ctx, scope, last, locals);
-            locals.truncate(bound);
-            defined
-        }
-        ExprKind::Struct(s) => {
-            s.args.iter().any(|(_, e)| defines_among(ctx, scope, e, locals))
-        }
-        ExprKind::Tuple { args }
-        | ExprKind::Variant { args, .. }
-        | ExprKind::Array { args }
-        | ExprKind::List { args }
-        | ExprKind::Any { args } => any(args, locals),
-        ExprKind::StructWith(w) => {
-            defines_among(ctx, scope, &w.source, locals)
-                || w.replace.iter().any(|(_, e)| defines_among(ctx, scope, e, locals))
-        }
-        ExprKind::StructRef { source, .. } | ExprKind::TupleRef { source, .. } => {
-            defines_among(ctx, scope, source, locals)
-        }
-        ExprKind::Ref { name } => match local_defines(locals, &**name) {
-            Some(defined) => defined,
-            None => scheme_named(ctx, scope, name).is_some(),
-        },
-        // a sample of a definition is that definition
-        ExprKind::BinOp {
-            op: BinOp::Sample | BinOp::StrictSample | BinOp::BankedSample,
-            rhs,
-            ..
-        } => defines_among(ctx, scope, rhs, locals),
+        ExprKind::Ref { name } => scheme_named(ctx, scope, name).is_some(),
         _ => false,
     }
 }
 
-thread_local! {
-    /// The parts of the definitions being compiled or checked that are no
-    /// definition themselves, each with the level it is computed at.
-    static OUTSIDE: RefCell<Vec<(ExprId, Level)>> = const { RefCell::new(Vec::new()) };
-    /// The definition whose value is being compiled, and the level its
-    /// once-computed parts are of.
-    static DEFINING: Cell<Option<(Level, Level)>> = const { Cell::new(None) };
-}
-
-/// [`DEFINING`] while a definition's value compiles.
-struct Defining(Option<(Level, Level)>);
-
-impl Defining {
-    fn enter(definition: Level, around: Level) -> Self {
-        Self(DEFINING.replace(Some((definition, around))))
-    }
-
-    /// The level a part computed once is of, for a definition compiled
-    /// now: the level around it, or, where it is itself a part of another
-    /// definition's value, the level that one's parts are of. A part of
-    /// either is computed once whatever instance reads it, so its cells
-    /// are no scheme's.
-    fn around() -> Level {
-        let here = current_level();
-        match DEFINING.get() {
-            Some((definition, around)) if definition == here => around,
-            _ => here,
-        }
-    }
-}
-
-impl Drop for Defining {
-    fn drop(&mut self) {
-        DEFINING.set(self.0)
-    }
-}
-
-/// The level `e` is computed at, where `e` is a part of a definition's
-/// value that is no definition itself ([`outside_parts`]): it is compiled
-/// and checked there.
-pub(crate) fn outside(e: &Expr) -> Option<Level> {
-    OUTSIDE.with_borrow(|parts| {
-        parts.iter().rev().find(|(id, _)| *id == e.id).map(|(_, level)| *level)
-    })
-}
-
-/// The parts of a definition's value `e` that are computed once, outside
-/// it: a part of the data it is built of that is no definition itself,
-/// and what a sample of one is sampled by.
-fn outside_parts(
-    ctx: &CompileCtx,
-    scope: &Scope,
-    e: &Expr,
-    out: &mut SmallVec<[ExprId; 4]>,
-) {
-    outside_among(ctx, scope, e, &mut SmallVec::new(), out)
-}
-
-/// [`outside_parts`], where `locals` are the names the blocks around `e`
-/// have bound so far.
-fn outside_among(
-    ctx: &CompileCtx,
-    scope: &Scope,
-    e: &Expr,
-    locals: &mut SmallVec<[Local; 4]>,
-    out: &mut SmallVec<[ExprId; 4]>,
-) {
-    let part =
-        |e: &Expr, locals: &mut SmallVec<[Local; 4]>, out: &mut SmallVec<[ExprId; 4]>| {
-            match defines_among(ctx, scope, e, locals) {
-                true => outside_among(ctx, scope, e, locals, out),
-                false => out.push(e.id),
-            }
-        };
-    match &e.kind {
-        ExprKind::ExplicitParens(e) | ExprKind::SeqGuard(e) | ExprKind::Live(e) => {
-            outside_among(ctx, scope, e, locals, out)
-        }
-        ExprKind::SeqCapture(c) => {
-            out.push(c.snapshot.id);
-            outside_among(ctx, scope, &c.live, locals, out)
-        }
-        // a statement that binds no definition runs once, and every
-        // instance shares what it binds
-        ExprKind::Block { exprs } => {
-            let bound = locals.len();
-            let Some((last, before)) = exprs.split_last() else { return };
-            let written = super::written_ahead(exprs);
-            for stmt in before.iter() {
-                if !binds_definition(ctx, scope, stmt, &written, locals) {
-                    out.push(stmt.id)
-                }
-                bind_locals(ctx, scope, std::slice::from_ref(stmt), &written, locals)
-            }
-            outside_among(ctx, scope, last, locals, out);
-            locals.truncate(bound)
-        }
-        ExprKind::Struct(s) => s.args.iter().for_each(|(_, e)| part(e, locals, out)),
-        ExprKind::Tuple { args }
-        | ExprKind::Variant { args, .. }
-        | ExprKind::Array { args }
-        | ExprKind::List { args }
-        | ExprKind::Any { args } => args.iter().for_each(|e| part(e, locals, out)),
-        ExprKind::StructWith(w) => {
-            part(&w.source, locals, out);
-            w.replace.iter().for_each(|(_, e)| part(e, locals, out))
-        }
-        ExprKind::StructRef { source, .. } | ExprKind::TupleRef { source, .. } => {
-            part(source, locals, out)
-        }
-        ExprKind::BinOp {
-            op: BinOp::Sample | BinOp::StrictSample | BinOp::BankedSample,
-            lhs,
-            rhs,
-        } => {
-            out.push(lhs.id);
-            part(rhs, locals, out)
-        }
-        _ => (),
-    }
-}
-
-/// Where `pat` takes apart a literal of its own shape (a tuple pattern
-/// over a tuple literal, a struct pattern over a struct literal, nested),
-/// each name it binds with the expression it names; false where it does
-/// not, or where it tests anything.
-fn literal_parts<'a>(
-    pat: &'a expr::StructurePattern,
-    e: &'a Expr,
-    out: &mut SmallVec<[(&'a ArcStr, &'a Expr); 4]>,
-) -> bool {
-    use expr::StructurePattern as P;
-    let e = e.unparen();
-    match (pat, &e.kind) {
-        (P::Ignore, _) => true,
-        (P::Bind(n), _) => {
-            out.push((&n.name, e));
-            true
-        }
-        (P::Tuple { all: None, binds }, ExprKind::Tuple { args }) => {
-            binds.len() == args.len()
-                && binds.iter().zip(args.iter()).all(|(p, e)| literal_parts(p, e, out))
-        }
-        (P::Struct { exhaustive: true, all: None, binds }, ExprKind::Struct(s)) => {
-            binds.len() == s.args.len()
-                && binds.iter().all(|(field, p, _)| {
-                    match s.args.iter().find(|(name, _)| name == field) {
-                        Some((_, e)) => literal_parts(p, e, out),
-                        None => false,
-                    }
-                })
-        }
-        _ => false,
-    }
-}
-
-/// The type each name of `pat` has where `pat` takes apart a literal `e`
-/// ([`literal_parts`]) of type `t`.
-fn literal_part_types<'a>(
-    pat: &'a expr::StructurePattern,
-    e: &Expr,
-    t: &Type,
-    out: &mut SmallVec<[(&'a ArcStr, Type); 4]>,
-) -> bool {
-    use expr::StructurePattern as P;
-    let e = e.unparen();
-    match (pat, &e.kind, &t.with_deref(|t| t.cloned())) {
-        (P::Ignore, ..) => true,
-        // a part nothing has decided yet is its name's type as it stands
-        (P::Bind(n), _, decided) => {
-            out.push((&n.name, decided.clone().unwrap_or_else(|| t.clone())));
-            true
-        }
-        (P::Tuple { binds, .. }, ExprKind::Tuple { args }, Some(Type::Tuple(ts))) => {
-            binds.len() == ts.len()
-                && binds
-                    .iter()
-                    .zip(args.iter())
-                    .zip(ts.iter())
-                    .all(|((p, e), t)| literal_part_types(p, e, t, out))
-        }
-        (P::Struct { binds, .. }, ExprKind::Struct(s), Some(Type::Struct(fs))) => {
-            binds.iter().all(|(field, p, _)| {
-                let e = s.args.iter().find(|(name, _)| name == field);
-                let t = fs.iter().find(|(name, ..)| name == field);
-                match (e, t) {
-                    (Some((_, e)), Some((_, t, _))) => literal_part_types(p, e, t, out),
-                    _ => false,
-                }
-            })
-        }
-        _ => false,
-    }
-}
-
-/// `e` past grouping parentheses and seq wrappers.
+/// `e` past grouping parentheses, seq wrappers, and pass-through samples.
 fn expr_value(e: &Expr) -> &Expr {
     match &e.kind {
         ExprKind::ExplicitParens(e) | ExprKind::SeqGuard(e) | ExprKind::Live(e) => {
             expr_value(e)
         }
         ExprKind::SeqCapture(c) => expr_value(&c.live),
+        ExprKind::BinOp { op: BinOp::Sample | BinOp::StrictSample, rhs, .. } => {
+            expr_value(rhs)
+        }
         _ => e,
     }
 }
@@ -645,19 +288,20 @@ fn scheme_named(ctx: &CompileCtx, scope: &Scope, name: &ModPath) -> Option<Type>
     generic.then(|| bind.typ.clone())
 }
 
-/// The target binding of a `Held::Scheme` forwarding expression.
+/// The target binding of a scheme-forwarding expression (`f`, `c ~ f`, ...).
 fn scheme_ref_target(node: &Node) -> Option<BindId> {
     match node.view() {
         NodeView::Ref(r) => Some(r.id),
         NodeView::ExplicitParens(p) => scheme_ref_target(&p.n),
         NodeView::SeqGuard(g) => scheme_ref_target(&g.n),
         NodeView::SeqCapture(c) => scheme_ref_target(&c.live),
+        NodeView::Sample(s) if s.is_pass_through() => scheme_ref_target(&s.arg.node),
         _ => None,
     }
 }
 
-/// A `Held::Scheme` binding forwards the target binding's scheme without
-/// instantiating a throwaway copy at the forwarding `Ref`.
+/// Forward the target binding's scheme without instantiating a throwaway
+/// copy at the forwarding `Ref`.
 fn forward_scheme_ref(
     node: &mut Node,
     ctx: &CompileCtx,
@@ -676,6 +320,10 @@ fn forward_scheme_ref(
         forward_scheme_ref(&mut g.n, ctx, scheme)
     } else if let Some(c) = node.downcast_mut::<super::seq_machine::SeqCapture>() {
         forward_scheme_ref(&mut c.live, ctx, scheme)
+    } else if let Some(s) = node.downcast_mut::<super::Sample>()
+        && s.is_pass_through()
+    {
+        forward_scheme_ref(&mut s.arg.node, ctx, scheme)
     } else {
         None
     }
@@ -703,11 +351,6 @@ pub struct Bind {
     static_hold: Option<StaticHold>,
     /// What the name holds, where the check is by bounds.
     held: Held,
-    /// The parts of a definition's value computed once, each with the
-    /// level it is computed at ([`outside_parts`]).
-    outside: SmallVec<[(ExprId, Level); 4]>,
-    /// The destructuring pattern bindings initially compiled generic.
-    generic_parts: SmallVec<[BindId; 4]>,
 }
 
 /// Rewrite a node into a block: each already-compiled operand becomes a
@@ -812,8 +455,6 @@ impl Bind {
             around: None,
             static_hold: None,
             held: Held::Value,
-            outside: SmallVec::new(),
-            generic_parts: SmallVec::new(),
         })
     }
 
@@ -905,9 +546,6 @@ impl Bind {
                 .at(&spec)
         };
         let mut held = Held::Value;
-        let mut outside: SmallVec<[(ExprId, Level); 4]> = SmallVec::new();
-        let mut defining = None;
-        let parts_generic: Option<SmallVec<[ArcStr; 4]>>;
         let (node, pattern, typ) = {
             if *rec && pat.single_bind().is_none() {
                 bailat!(spec, "can't use rec on a complex pattern")
@@ -926,67 +564,31 @@ impl Bind {
                 }
                 _ => None,
             };
-            // a pattern over a literal of its own shape names the
-            // literal's parts: those that are unwritten definitions are generic
-            let is_written = |n: &ArcStr| {
-                ctx.written.innermost().is_some_and(|w| {
-                    w.contains(&(spec.id, CompactString::from(n.as_str())))
-                })
-            };
-            let mut named: SmallVec<[(&ArcStr, &Expr); 4]> = SmallVec::new();
-            let generic_parts: SmallVec<[ArcStr; 4]> = if pat.single_bind().is_none()
-                && annotation.is_none()
-                && literal_parts(pat, value, &mut named)
-            {
-                named
-                    .iter()
-                    .filter(|(n, e)| !is_written(n) && defines(ctx, scope, e))
-                    .map(|(n, _)| (*n).clone())
-                    .collect()
-            } else {
-                SmallVec::new()
-            };
-            let parts_defined = !generic_parts.is_empty();
             if forwarded.is_some() {
                 held = Held::Scheme
-            } else if parts_defined || (unwritten && defines(ctx, scope, value)) {
+            } else if unwritten
+                && (defines(ctx, scope, value)
+                    || (declares_method && expr::declared::has_lambda_tail(value)))
+            {
                 let depth = match current_level() {
                     l if l.is_generic() => 1,
                     l => l.depth() + 1,
                 };
                 held = Held::Definition(Level::Def { depth, owner: LambdaId::new() })
             }
-            parts_generic = Some(generic_parts).filter(|_| parts_defined);
-            if let Held::Definition(level) = held {
-                let around = Defining::around();
-                let mut ids: SmallVec<[ExprId; 4]> = SmallVec::new();
-                outside_parts(ctx, scope, value, &mut ids);
-                if parts_defined {
-                    for (n, e) in &named {
-                        if is_written(n) {
-                            ids.push(e.id);
-                        }
-                    }
-                }
-                outside = ids.into_iter().map(|id| (id, around)).collect();
-                defining = Some(Defining::enter(level, around))
-            }
-            let _defining = defining;
-            let _parts = OutsideParts::record(outside.iter().copied());
-            let _at = match held {
-                Held::Definition(level) => Some(AtLevel::enter(level)),
-                Held::Value | Held::Scheme => None,
-            };
-            // a name stands for its value's type as a scheme only where
-            // it is one; any other takes a cell of its own, which the
-            // value flows into
-            let own = |annotation: Option<Type>| match annotation {
-                // a written function type's own variables are the
-                // binding's, as any other it writes
+            // a written annotation on a direct definition belongs to the
+            // definition's level; its value compiles at `around` so `c` in
+            // `let f = c ~ |..| ..` stays at `around` while the lambda opens
+            // its own level
+            let own = |annotation: Option<Type>, held: Held| match annotation {
                 Some(t) => {
+                    let level = match held {
+                        Held::Definition(level) => level,
+                        Held::Value | Held::Scheme => current_level(),
+                    };
                     match &t {
-                        Type::Fn(ft) => ft.claim(current_level()),
-                        t => t.claim_free(current_level()),
+                        Type::Fn(ft) => ft.claim(level),
+                        t => t.claim_free(level),
                     }
                     t
                 }
@@ -996,7 +598,7 @@ impl Bind {
                 // the name is its definition's own signature while the
                 // definition is checked: its body, built then, calls that
                 let annotated = annotation.is_some();
-                let typ = own(annotation);
+                let typ = own(annotation, held);
                 let pattern = compile_pattern(ctx, &typ)?;
                 let node = compile(ctx, flags, value.clone(), &scope, top_id)?;
                 let typ = match annotated {
@@ -1012,13 +614,13 @@ impl Bind {
                 let node = compile(ctx, flags, value.clone(), &scope, top_id)?;
                 let written = annotation.is_some();
                 let typ = match (annotation, forwarded, held) {
-                    (Some(t), ..) => own(Some(t)),
+                    (Some(t), ..) => own(Some(t), held),
                     (None, Some(scheme), _) if scheme_ref_target(&node).is_none() => {
                         scheme
                     }
-                    (None, Some(_), _) => own(None),
+                    (None, Some(_), _) => own(None, held),
                     (None, None, Held::Definition(_)) => node.typ().clone(),
-                    (None, None, _) => own(None),
+                    (None, None, _) => own(None, held),
                 };
                 let pattern = match pat.single_bind() {
                     Some(_) => compile_pattern(ctx, &typ)?,
@@ -1043,45 +645,11 @@ impl Bind {
         // Registered after the value compiled so a `let rec` body's
         // self-references keep the definition's cells.
         let mut node = node;
-        let mut generic_parts: SmallVec<[BindId; 4]> = SmallVec::new();
         if !matches!(held, Held::Value) {
-            match &parts_generic {
-                Some(names) => {
-                    mark_literal_parts(
-                        &mut node,
-                        pat,
-                        &|n| names.iter().any(|g| g == n),
-                        Naming::Named,
-                    );
-                }
-                None => name_value(&mut node, true),
-            }
-            let mut generic: SmallVec<[BindId; 4]> = SmallVec::new();
-            let mut non_generic: SmallVec<[BindId; 4]> = SmallVec::new();
+            mark_value(&mut node, true, declares_method);
             pattern.ids(&mut |id| {
-                let named = |names: &SmallVec<[ArcStr; 4]>| {
-                    ctx.env
-                        .by_id
-                        .get(&id)
-                        .is_some_and(|b| names.iter().any(|n| n.as_str() == b.name))
-                };
-                if parts_generic.as_ref().is_none_or(named) {
-                    generic.push(id)
-                } else {
-                    non_generic.push(id)
-                }
-            });
-            for &id in &generic {
                 ctx.env.poly_binds.insert(id);
-            }
-            if parts_generic.is_some() {
-                generic_parts = generic;
-            }
-            // non-generic parts of a destructuring literal take cells at the
-            // enclosing level, not the definition's
-            for id in non_generic {
-                ctx.env.retype(id, Type::empty_tvar());
-            }
+            });
         }
         // a name its block writes, wherever the writer stands, is a `<-`
         // target from its binding on
@@ -1118,8 +686,6 @@ impl Bind {
         let mut bind = Self::with(spec, typ, pattern, node);
         if let Some(b) = bind.downcast_mut::<Self>() {
             b.held = held;
-            b.outside = outside;
-            b.generic_parts = generic_parts;
         }
         Ok(bind)
     }
@@ -1135,108 +701,44 @@ impl Bind {
     }
 
     /// The check by bounds: the value's type flows into the binding's,
-    /// or, where the value is a definition, what its type reaches at the
-    /// definition's level becomes the binding's scheme.
-    /// The check of the `let`. A written or annotated one's value reads
-    /// copies of their own, inside a holder's literal too.
+    /// or, where the value is a direct definition, what its type reaches
+    /// becomes the binding's scheme.
     fn check_by_bounds(&mut self, ctx: &mut CompileCtx) -> Result<()> {
-        let ExprKind::Bind(b) = &self.spec.kind else {
-            bail!("BUG: a let without its expression")
-        };
-        let own = b.typ.is_some() || written(ctx, &self.pattern);
-        let outer = own.then(|| ctx.holder_reads.take()).flatten();
-        let _parts = OutsideParts::record(self.outside.iter().copied());
-        let checked = self.check_value(ctx);
-        if outer.is_some() {
-            ctx.holder_reads = outer
-        }
-        checked
-    }
-
-    fn check_value(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         let ExprKind::Bind(b) = &self.spec.kind else {
             bail!("BUG: a let without its expression")
         };
         if b.typ.is_some() {
             crate::defer_written_names(ctx, &self.typ, &self.spec)?;
         }
-        // a write compiled after this let makes the written name one value
-        // after all; in a pattern over a literal, unwritten generic siblings
-        // stay generic
-        let single = b.pattern.single_bind().is_some();
         let around = current_level();
-        let mut extra_outside: SmallVec<[(ExprId, Level); 4]> = SmallVec::new();
+        let is_written = written(ctx, &self.pattern);
         let generalize_def = if matches!(self.held, Held::Definition(_)) {
-            if single {
-                let w = written(ctx, &self.pattern);
-                if w {
-                    self.pattern.ids(&mut |id| {
-                        ctx.env.poly_binds.remove(&id);
-                    });
-                    mark_value(&mut self.node, true, Naming::Unnamed);
-                }
-                !w
-            } else {
-                let mut newly_written: SmallVec<[ArcStr; 4]> = SmallVec::new();
-                let mut any_poly = false;
-                for &id in &self.generic_parts {
-                    if ctx.connect_targets.contains(&id)
-                        || !ctx.env.poly_binds.contains(&id)
-                    {
-                        ctx.env.poly_binds.remove(&id);
-                        if let Some(bind) = ctx.env.by_id.get(&id) {
-                            bind.typ.claim_free(around);
-                            newly_written.push(ArcStr::from(bind.name.as_str()));
-                        }
-                    } else {
-                        any_poly = true;
-                    }
-                }
-                if !newly_written.is_empty() {
-                    mark_literal_parts(
-                        &mut self.node,
-                        &b.pattern,
-                        &|n| newly_written.iter().any(|w| w == n),
-                        Naming::Unnamed,
-                    );
-                    let mut named: SmallVec<[(&ArcStr, &Expr); 4]> = SmallVec::new();
-                    if literal_parts(&b.pattern, &b.value, &mut named) {
-                        for (n, e) in named {
-                            if newly_written.iter().any(|w| w == n) {
-                                extra_outside.push((e.id, around));
-                            }
-                        }
-                    }
-                }
-                if !any_poly {
-                    mark_value(&mut self.node, true, Naming::Unnamed);
-                }
-                any_poly
+            if is_written {
+                self.pattern.ids(&mut |id| {
+                    ctx.env.poly_binds.remove(&id);
+                });
+                mark_value(&mut self.node, false, true);
             }
+            !is_written
         } else {
-            if written(ctx, &self.pattern) {
-                mark_value(&mut self.node, true, Naming::Unnamed);
+            if is_written {
+                mark_value(&mut self.node, false, true);
             }
             false
         };
-        let _extra = OutsideParts::record(extra_outside);
         let node = &mut self.node;
         match self.held {
             Held::Definition(level) if generalize_def => {
-                let mark = solving(|s| s.mark());
-                let depth = level.depth() - 1;
-                let generalize = |ctx: &CompileCtx, t: &Type| {
-                    solving(|s| s.generalize_rewriting(&ctx.env, t, depth, mark))
-                };
-                let _at = AtLevel::enter(level);
-                let saved_reads = ctx.holder_reads.take();
-                let opens = single && b.typ.is_none() && holds_literally(&b.value);
-                if opens {
-                    ctx.holder_reads = Some(HolderReads {
-                        level,
-                        copies: SmallVec::new(),
-                        excluded: SmallVec::new(),
-                    })
+                // an annotated alias of a generic binding (`let g: T = f`,
+                // `let g: T = c ~ f`) forwards `f`'s scheme so `c` checks at
+                // `around` and `f` is instantiated once at `level`
+                if b.typ.is_some()
+                    && let Some(target_id) = scheme_ref_target(node)
+                    && ctx.env.poly_binds.contains(&target_id)
+                    && let Some(scheme) =
+                        ctx.env.by_id.get(&target_id).map(|b| b.typ.clone())
+                {
+                    forward_scheme_ref(node, ctx, &scheme);
                 }
                 // a recursive definition's name is its own signature while
                 // it is checked, whatever its let writes: its body calls
@@ -1249,110 +751,27 @@ impl Bind {
                 if own.is_some() {
                     self.pattern.ids(&mut |id| ctx.env.retype(id, self.typ.clone()))
                 }
-                ctx.holder_reads = saved_reads;
-                if let Some(r) = ctx.holder_reads.as_mut()
-                    && around.depth() >= r.level.depth()
-                    && around != r.level
-                {
-                    self.pattern.ids(&mut |id| r.excluded.push(id));
-                }
                 checked?;
                 let value = node.typ().clone();
                 match b.typ.is_some() {
                     false => {
                         solving(|s| s.name_as(&self.typ, &value));
-                        if single {
-                            if let Some(nt) = wrap!(node, generalize(ctx, &value))? {
-                                self.typ = nt.clone();
-                                self.pattern
-                                    .ids(&mut |id| ctx.env.retype(id, nt.clone()));
-                            }
-                        } else {
-                            // a pattern over a literal: generalize only the
-                            // unwritten scheme parts; every other part flows
-                            // through destructuring so an uninhabited sibling
-                            // leaves it empty as a variable's destructuring does
-                            let mut parts: SmallVec<[(&ArcStr, Type); 4]> =
-                                SmallVec::new();
-                            if !literal_part_types(
-                                &b.pattern, &b.value, &value, &mut parts,
-                            ) {
-                                bailat!(
-                                    self.spec,
-                                    "BUG: a pattern over a literal lost its parts"
-                                )
-                            }
-                            let mut ids: SmallVec<[BindId; 4]> = SmallVec::new();
-                            self.pattern.ids(&mut |id| ids.push(id));
-                            let mut any_non_poly = false;
-                            for id in ids {
-                                let part = ctx.env.by_id.get(&id).and_then(|bind| {
-                                    parts.iter().find(|(n, _)| n.as_str() == bind.name)
-                                });
-                                match part {
-                                    Some((_, t)) if ctx.env.poly_binds.contains(&id) => {
-                                        let collapsed = wrap!(node, generalize(ctx, t))?;
-                                        let t = collapsed.as_ref().unwrap_or(t);
-                                        if bounds::scheme(t) {
-                                            if let Some(held) = ctx
-                                                .env
-                                                .by_id
-                                                .get(&id)
-                                                .map(|b| b.typ.clone())
-                                            {
-                                                solving(|s| s.name_as(&held, t));
-                                            }
-                                        } else {
-                                            ctx.env.poly_binds.remove(&id);
-                                            t.claim_free(around);
-                                            if let Some(held) = ctx
-                                                .env
-                                                .by_id
-                                                .get(&id)
-                                                .map(|b| b.typ.clone())
-                                            {
-                                                held.claim_free(around);
-                                            }
-                                            any_non_poly = true;
-                                        }
-                                    }
-                                    Some((_, t)) => {
-                                        t.claim_free(around);
-                                        if let Some(held) =
-                                            ctx.env.by_id.get(&id).map(|b| b.typ.clone())
-                                        {
-                                            held.claim_free(around);
-                                        }
-                                        any_non_poly = true;
-                                    }
-                                    None => (),
-                                }
-                            }
-                            if any_non_poly {
-                                let _at = AtLevel::enter(around);
-                                let pat = self
-                                    .pattern
-                                    .by_bounds_skip_poly(ctx)
-                                    .at(&self.spec)?;
-                                super::pattern::destructure_let(
-                                    ctx,
-                                    pat,
-                                    &b.pattern,
-                                    &value,
-                                    self.spec.pos,
-                                )
-                                .at(&self.spec)?;
-                            }
-                        }
                     }
                     // the written type is the scheme: one instance of
                     // the value fits it
                     true => {
-                        let value =
-                            wrap!(node, generalize(ctx, &value))?.unwrap_or(value);
+                        let mark = solving(|s| s.mark());
+                        let depth = level.depth() - 1;
+                        let _at = AtLevel::enter(level);
                         let one = solving(|s| s.instantiate(&value, depth, level));
-                        wrap!(node, self.typ.check_contains(&ctx.env, &one))?;
-                        wrap!(node, generalize(ctx, &self.typ))?;
+                        wrap!(
+                            node,
+                            solving(|s| s.constrain_decl(&ctx.env, &one, &self.typ))
+                        )?;
+                        wrap!(
+                            node,
+                            solving(|s| s.generalize(&ctx.env, &self.typ, depth, mark))
+                        )?;
                     }
                 }
             }
@@ -1384,7 +803,6 @@ impl Bind {
             }
             Held::Scheme => {
                 let target_id = scheme_ref_target(node);
-                let is_written = written(ctx, &self.pattern);
                 let target_poly =
                     target_id.is_none_or(|id| ctx.env.poly_binds.contains(&id));
                 if !is_written && target_poly {
@@ -1396,12 +814,7 @@ impl Bind {
                         self.typ = t.clone();
                         self.pattern.ids(&mut |id| ctx.env.retype(id, t.clone()));
                     }
-                    let target = forward_scheme_ref(node, ctx, &self.typ);
-                    if let Some(r) = ctx.holder_reads.as_mut()
-                        && target.is_some_and(|id| r.excluded.contains(&id))
-                    {
-                        self.pattern.ids(&mut |id| r.excluded.push(id));
-                    }
+                    forward_scheme_ref(node, ctx, &self.typ);
                     wrap!(node, node.typecheck0(ctx))?
                 } else {
                     self.pattern.ids(&mut |id| {
@@ -1413,10 +826,6 @@ impl Bind {
                     wrap!(node, self.typ.check_contains(&ctx.env, node.typ()))?
                 }
             }
-        }
-        if let Some(t) = defaults_taken(&self.typ, self.node.typ()) {
-            self.pattern.ids(&mut |id| ctx.env.retype(id, t.clone()));
-            self.typ = t
         }
         self.settle_builtin_alias(ctx);
         if let Some(fv) = self.lambda_def_value().or_else(|| self.aliased_lambda(ctx)) {
@@ -1754,17 +1163,6 @@ pub struct Ref {
     pub(super) top_id: ExprId,
     pub(crate) resident: TagValue,
     pub(crate) signature: Signature,
-    pub(crate) naming: Naming,
-}
-
-/// Whether a binding names the value a reference reads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Naming {
-    /// A generalized binding's read is one instance of it.
-    Unnamed,
-    /// A binding names it (`let g = f`, or a data literal a generalized
-    /// `let` holds): the read is a copy of the scheme.
-    Named,
 }
 
 /// Whose cells a reference's signature holds. The first `typecheck0`
@@ -1781,40 +1179,20 @@ pub(crate) enum Signature {
     Decided,
 }
 
-/// Whether `node`, past grouping parentheses and a block's final
-/// expression, reads a generalized binding or a field or tuple of one.
+/// Whether `node`, past grouping parentheses, reads a generalized binding.
 pub(super) fn reads_generic(env: &Env, node: &Node) -> bool {
     match value_of(node).view() {
         NodeView::Ref(r) => env.poly_binds.contains(&r.id),
-        NodeView::StructRef(s) => reads_generic(env, &s.source),
-        NodeView::TupleRef(t) => reads_generic(env, &t.source),
         _ => false,
     }
 }
 
-/// The scheme [`reads_generic`]'s read names: the generalized binding's
-/// type, or its field or element; `None` where a part is not decided.
+/// The scheme [`reads_generic`]'s read names: the generalized binding's type.
 pub(super) fn read_scheme(env: &Env, node: &Node) -> Option<Type> {
-    let decided = |t: Type| -> Option<Type> {
-        match t.deref_cloned()? {
-            r @ Type::Ref(_) => r.lookup_ref(env).ok(),
-            t => Some(t),
-        }
-    };
     match value_of(node).view() {
         NodeView::Ref(r) if env.poly_binds.contains(&r.id) => {
             env.by_id.get(&r.id).map(|b| b.typ.clone())
         }
-        NodeView::StructRef(s) => match &decided(read_scheme(env, &s.source)?)? {
-            Type::Struct(fs) => {
-                fs.iter().find(|(n, ..)| *n == s.field_name).map(|(_, t, _)| t.clone())
-            }
-            _ => None,
-        },
-        NodeView::TupleRef(t) => match &decided(read_scheme(env, &t.source)?)? {
-            Type::Tuple(ts) => ts.get(t.field).cloned(),
-            _ => None,
-        },
         _ => None,
     }
 }
@@ -1871,7 +1249,6 @@ impl Ref {
             top_id,
             resident: TagValue::phantom(),
             signature,
-            naming: Naming::Unnamed,
         })
     }
 
@@ -1947,7 +1324,11 @@ impl Ref {
                         )
                     })?
                 {
-                    return compile(ctx, flags, eta, scope, top_id);
+                    let mut node = compile(ctx, flags, eta, scope, top_id)?;
+                    if let Some(l) = node.downcast_mut::<super::lambda::Lambda>() {
+                        l.eta = true;
+                    }
+                    return Ok(node);
                 }
                 let bind_id = bind.id;
                 let (typ, signature) = match ctx.env.poly_binds.contains(&bind_id) {
@@ -1981,7 +1362,6 @@ impl Ref {
     pub(crate) fn copy_scheme(
         &mut self,
         ctx: &mut CompileCtx,
-        shared: bool,
     ) -> Result<Option<AHashMap<usize, TVar>>> {
         let generic = ctx.env.poly_binds.contains(&self.id);
         match self.signature {
@@ -2005,24 +1385,11 @@ impl Ref {
             bail!("BUG missing bind {:?}", self.id)
         };
         let mut copies = AHashMap::default();
-        let mut reads = ctx
-            .holder_reads
-            .as_mut()
-            .filter(|r| shared && !r.excluded.contains(&self.id));
-        let one = match reads.as_ref().and_then(|r| r.copy_of(self.id, &scheme)) {
-            Some(one) => one.clone(),
-            None => {
-                let at = reads.as_ref().map_or_else(current_level, |r| r.level);
-                let one = solving(|s| {
-                    let above = Level::GENERIC.depth() - 1;
-                    s.instantiate_into(&scheme, above, at, &mut copies)
-                });
-                if let Some(r) = reads.as_mut() {
-                    r.copies.push((self.id, scheme.clone(), one.clone()))
-                }
-                one
-            }
-        };
+        let at = current_level();
+        let one = solving(|s| {
+            let above = Level::GENERIC.depth() - 1;
+            s.instantiate_into(&scheme, above, at, &mut copies)
+        });
         let held = mem::replace(&mut self.typ, one);
         if matches!(
             mem::replace(&mut self.signature, Signature::Decided),
@@ -2148,7 +1515,7 @@ impl Update for Ref {
         if !bounds::active() {
             return Ok(());
         }
-        self.copy_scheme(ctx, true).map(|_| ())
+        self.copy_scheme(ctx).map(|_| ())
     }
 
     fn view(&self) -> NodeView<'_> {
@@ -2167,98 +1534,31 @@ fn written(ctx: &CompileCtx, pattern: &StructPatternNode) -> bool {
     written
 }
 
-/// Whether `view` is a data literal whose parts a generalized binding names.
-fn data_literal(view: NodeView<'_>) -> bool {
-    matches!(
-        view,
-        NodeView::Struct(_)
-            | NodeView::StructWith(_)
-            | NodeView::Tuple(_)
-            | NodeView::Variant(_)
-            | NodeView::Array(_)
-            | NodeView::ListLit(_)
-            | NodeView::Map(_)
-    )
+/// Mark a direct lambda named by a `let` (through parens, seq wrappers,
+/// or pass-through samples).
+pub(crate) fn name_value(node: &mut Node) {
+    mark_value(node, true, false)
 }
 
-/// Mark the lambdas and references a binding names in its value `node`:
-/// the value itself past parentheses and a block's final expression, the
-/// binding a field or tuple read reads, and where `data`, every part of the
-/// data literals it is built of.
-pub(crate) fn name_value(node: &mut Node, data: bool) {
-    mark_value(node, data, Naming::Named)
-}
-
-/// [`name_value`]'s walk, giving each reference and lambda it reaches `naming`.
-fn mark_value(node: &mut Node, data: bool, naming: Naming) {
+fn mark_value(node: &mut Node, named: bool, method_block: bool) {
     if let Some(l) = node.downcast_mut::<super::lambda::Lambda>() {
-        return l.named = naming == Naming::Named;
-    }
-    if let Some(r) = node.downcast_mut::<Ref>() {
-        return r.naming = naming;
-    }
-    if let Some(p) = node.downcast_mut::<super::ExplicitParens>() {
-        return mark_value(&mut p.n, data, naming);
-    }
-    if let Some(b) = node.downcast_mut::<super::Block>() {
-        if !b.module
-            && let Some(last) = b.children.last_mut()
-        {
-            mark_value(last, data, naming)
-        }
-        return;
-    }
-    if let Some(s) = node.downcast_mut::<super::data::StructRef>() {
-        return mark_value(&mut s.source, false, naming);
-    }
-    if let Some(t) = node.downcast_mut::<super::data::TupleRef>() {
-        return mark_value(&mut t.source, false, naming);
-    }
-    if data && data_literal(node.view()) {
-        node.for_each_child_mut(&mut |c| mark_value(c, true, naming))
-    }
-}
-
-/// Apply `naming` to the sub-nodes of a literal `node` whose names in `pat`
-/// satisfy `select` (mirroring [`literal_parts`]).
-fn mark_literal_parts(
-    node: &mut Node,
-    pat: &expr::StructurePattern,
-    select: &impl Fn(&ArcStr) -> bool,
-    naming: Naming,
-) {
-    use expr::StructurePattern as P;
-    if let Some(p) = node.downcast_mut::<super::ExplicitParens>() {
-        return mark_literal_parts(&mut p.n, pat, select, naming);
-    }
-    match pat {
-        P::Ignore => (),
-        P::Bind(n) => {
-            if select(&n.name) {
-                mark_value(node, true, naming);
-            }
-        }
-        P::Tuple { all: None, binds } => {
-            if let Some(t) = node.downcast_mut::<super::data::Tuple>()
-                && binds.len() == t.n.len()
-            {
-                for (p, c) in binds.iter().zip(t.n.iter_mut()) {
-                    mark_literal_parts(c, p, select, naming);
-                }
-            }
-        }
-        P::Struct { exhaustive: true, all: None, binds } => {
-            if let Some(s) = node.downcast_mut::<super::data::Struct>()
-                && binds.len() == s.n.len()
-            {
-                for (field, p, _) in binds.iter() {
-                    if let Some(idx) = s.names.iter().position(|n| n == field) {
-                        mark_literal_parts(&mut s.n[idx], p, select, naming);
-                    }
-                }
-            }
-        }
-        _ => (),
+        l.named = named;
+    } else if let Some(p) = node.downcast_mut::<super::ExplicitParens>() {
+        mark_value(&mut p.n, named, method_block)
+    } else if let Some(g) = node.downcast_mut::<super::error::SeqGuard>() {
+        mark_value(&mut g.n, named, method_block)
+    } else if let Some(c) = node.downcast_mut::<super::seq_machine::SeqCapture>() {
+        mark_value(&mut c.live, named, method_block)
+    } else if let Some(s) = node.downcast_mut::<super::Sample>()
+        && s.is_pass_through()
+    {
+        mark_value(&mut s.arg.node, named, method_block)
+    } else if method_block
+        && let Some(b) = node.downcast_mut::<super::Block>()
+        && !b.module
+        && let Some(last) = b.children.last_mut()
+    {
+        mark_value(last, named, true)
     }
 }
 
@@ -2269,38 +1569,4 @@ fn lambda_value(node: &Node) -> Option<&super::lambda::Lambda> {
         NodeView::Lambda(l) => Some(l),
         _ => None,
     }
-}
-
-/// `annotation` with each label it leaves to each implementation
-/// ([`DefaultType::Each`]) defaulting as `value`, the function the binding
-/// holds, does: the binding keeps its own defaults' types. `None` where the
-/// annotation leaves none.
-fn defaults_taken(annotation: &Type, value: &Type) -> Option<Type> {
-    let Type::Fn(a) = annotation else { return None };
-    if !a.args.iter().any(|x| matches!(x.kind.default(), Some(DefaultType::Each))) {
-        return None;
-    }
-    let value = value.with_deref(|t| match t {
-        Some(Type::Fn(v)) => Some(v.clone()),
-        _ => None,
-    })?;
-    let args = a.args.iter().map(|x| match &x.kind {
-        FnArgKind::Labeled { name, default: Some(DefaultType::Each) } => {
-            let own = value
-                .args
-                .iter()
-                .find(|v| v.label() == Some(name))
-                .and_then(|v| v.kind.own_default())
-                .cloned();
-            FnArgType {
-                kind: FnArgKind::Labeled {
-                    name: name.clone(),
-                    default: Some(own.map_or(DefaultType::Each, DefaultType::Of)),
-                },
-                typ: x.typ.clone(),
-            }
-        }
-        _ => x.clone(),
-    });
-    Some(Type::Fn(Gc::new(FnType { args: GcSlice::from_iter(args), ..(**a).clone() })))
 }

@@ -349,24 +349,6 @@ const FILTER_MAP_TOTAL_CALLBACK: &str = r#"
 
 run!(filter_map_total_callback, FILTER_MAP_TOTAL_CALLBACK, is(Value::I64(145)); FuseExpect::Jit);
 
-// A collection callback with a labeled-default parameter before its
-// positional one receives the element in the positional slot; an outer
-// binding of the same name does not leak in. Result 2.
-const LABELED_CALLBACK_OUTER_SHADOW: &str = r#"
-{
-  let x = f64:0.;
-  {
-    let a = array::init(i64:3, |#foo: i64 = i64:42, x| x);
-    array::fold(a, i64:0, |acc, x| x)
-  }
-}
-"#;
-
-run!(labeled_callback_outer_shadow, LABELED_CALLBACK_OUTER_SHADOW,
-    is(Value::I64(2));
-    FuseExpect::Jit);
-
-// The labeled default is read in the body: (42+10)+(42+20)+(42+30) = 186.
 const LABELED_CALLBACK_DEFAULT_USED: &str = r#"
 {
   let x = f64:0.;
@@ -378,21 +360,12 @@ const LABELED_CALLBACK_DEFAULT_USED: &str = r#"
 }
 "#;
 
-run!(labeled_callback_default_used, LABELED_CALLBACK_DEFAULT_USED,
-    is(Value::I64(186));
-    FuseExpect::Jit);
-
-// A callback with a labeled parameter has no fused loop: the collection
-// interprets it, and #[native] names the parameter.
-run!(labeled_callback_map_node_walks,
-    "#[native] array::map([10, 20, 30], |#foo: i64 = 42, x| foo + x)",
-    refused("a collection callback with a labeled parameter (`#foo`) has no fused loop");
-    FuseExpect::None; jit_only);
-
-run!(labeled_callback_fold_node_walks,
-    "#[native] array::fold([1, 2], 0, |#foo: i64 = 42, a, x| a + x + foo)",
-    refused("a collection callback with a labeled parameter (`#foo`) has no fused loop");
-    FuseExpect::None; jit_only);
+run!(
+    labeled_callback_default_used,
+    LABELED_CALLBACK_DEFAULT_USED,
+    refused("defaults are only allowed on direct calls (wrap the call in a lambda)");
+    FuseExpect::None
+);
 
 // A HOF nested under its own callback is a nested loop, not recursion:
 // instantiation keys on identity, so the shape fuses.
@@ -467,13 +440,19 @@ run!(
 // A function a callback returns is one instance, which its uses decide:
 // no binding names it, so it is generic nowhere.
 run!(collection_returns_a_generic_function, r#"{
-    let fs = array::map([1, 2], |r| 'a: Number + Singleton |#start: 'a = 0, x: 'a| -> 'a start + x);
+    let fs = array::map([1, 2], |r| {
+        let f = 'a: Number + Singleton |#start: 'a = 0, x: 'a| -> 'a start + x;
+        f
+    });
     let g = fs[0]$;
     g(#start: 3, 4)
 }"#, is(Value::I64(7)); FuseExpect::None);
 
 run!(collection_returned_function_is_one_instance, r#"{
-    let fs = array::map([1, 2], |r| 'a: Number + Singleton |#start: 'a = 0, x: 'a| -> 'a start + x);
+    let fs = array::map([1, 2], |r| {
+        let f = 'a: Number + Singleton |#start: 'a = 0, x: 'a| -> 'a start + x;
+        f
+    });
     let g = fs[0]$;
     (g(#start: 3, 4), g(#start: 1.5, 2.0))
 }"#, refused("cannot compute with [i64, f64]: both operands must be one numeric type"); FuseExpect::None);
@@ -850,12 +829,9 @@ run!(
     "#
 );
 
-// A callback that defaults labels of its own is called with the
-// collection's arguments alone, and fills the labels, whichever
-// implementation the receiver picks and wherever the receiver is decided.
 run!(
     a_callback_fills_the_labels_it_defaults,
-    prints("[[i64:100, i64:101], [i64:100, i64:101], i64:23, {\"b\" => i64:5}]"),
+    refused("defaults are only allowed on direct calls (wrap the call in a lambda)"),
     "/test.gx" => r#"
         use Collection::*;
         let cb = |#foo: i64 = 100, #bar: i64 = 1, baz| (foo - bar) + baz;

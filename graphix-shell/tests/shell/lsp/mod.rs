@@ -81,8 +81,8 @@ fn a_typedef_hover_shows_its_parameters() {
 fn one_instance_hovers_with_no_header() {
     const SRC: &str = "\
 let h = 'a: Number |x: 'a| -> 'a x;
-let fs = array::map([1], |r| 'a: Number |x: 'a| -> 'a x);
-let mk = |z: i64| 'a: Number |x: 'a| -> 'a x;
+let fs = array::map([1], |r| h);
+let mk = |z: i64| h;
 let k = mk(0);
 let pair = (k, mk(1));
 let hs = array::map([1], |r| h);
@@ -227,13 +227,17 @@ let same = 'a: Number |y, x: 'a| { let z: 'a = y; x };
 fn a_hover_numbers_a_header_past_a_held_name() {
     const SRC: &str = "\
 let h = 'a: Number |x: 'a| -> 'a x;
-let rec rf = 'a: Number |x: 'a| -> 'a { let t = (rf, h); x };
+let rec rf = 'a: Number |x: 'a| -> 'a { let g = |y: i64| (rf, h); x };
 0
 ";
     let mut c = Client::start(&[("main.gx", SRC)]);
     c.open("main.gx");
     assert_eq!(c.files_with_diagnostics(), Vec::<String>::new());
-    hover_is(&mut c, "let |t ", "t: (fn(x: 'a) -> 'a, fn<'a1: Number>(x: 'a1) -> 'a1)");
+    hover_is(
+        &mut c,
+        "let |g ",
+        "g: fn(y: i64) -> (fn(x: 'a) -> 'a, fn<'a1: Number>(x: 'a1) -> 'a1)",
+    );
 }
 
 /// A parameter's cell a callee's instance merged into hovers under one
@@ -307,8 +311,8 @@ let f = |x| { let id = |y| y; let loc = |q| h(q); (id(x), loc(x)) };
     c.open("main.gx");
     assert_eq!(c.files_with_diagnostics(), Vec::<String>::new());
     let hovers = [
-        ("let |s ", "s: { f: fn<'a: Number>(x: 'a) -> 'a, n: i64 }"),
-        ("let |xs ", "xs: Array<fn<'a: Number>(x: 'a) -> 'a>"),
+        ("let |s ", "s: { f: fn(x: _) -> _, n: i64 }"),
+        ("let |xs ", "xs: Array<fn(x: _) -> _>"),
         ("let |id ", "id: fn(y: 'a) -> 'a"),
         ("let |loc ", "loc: fn<'a: Number>(q: 'a) -> 'a"),
     ];

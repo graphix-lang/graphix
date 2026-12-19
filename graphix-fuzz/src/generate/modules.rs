@@ -882,13 +882,13 @@ fn gen_abstract_section(
         stats.ctor_labeled_trait = true;
         let by = 1 + rng.below(7);
         let sc = 1 + rng.below(4);
-        let ctr_decl = "trait CTr { val shift: fn(?#by: i64, ?#scale: i64, self<'a>, extra: i64) -> i64 };\n";
-        let ctr_impls = "impl CTr for Array<'_> { let shift = |#by = i64:10, #scale = i64:2, xs, extra| array::len(xs) * scale + by + extra };\n\
-                         impl CTr for List<'_> { let shift = |#by = i64:5, #scale = i64:3, xs, extra| list::len(xs) * scale + by + extra };\n";
+        let ctr_decl = "trait CTr { val shift: fn(#by: i64, #scale: i64, self<'a>, extra: i64) -> i64 };\n";
+        let ctr_impls = "impl CTr for Array<'_> { let shift = |#by, #scale, xs, extra| array::len(xs) * scale + by + extra };\n\
+                         impl CTr for List<'_> { let shift = |#by, #scale, xs, extra| list::len(xs) * scale + by + extra };\n";
         let ctest_body = format_compact!(
             "let ctest = |x: i64| -> i64 \
-               CTr::shift([x, i64:1], i64:3) \
-               + CTr::shift(#by: i64:{by}, [x], i64:2) \
+               CTr::shift(#by: i64:10, #scale: i64:2, [x, i64:1], i64:3) \
+               + CTr::shift(#by: i64:{by}, #scale: i64:2, [x], i64:2) \
                + CTr::shift(#scale: i64:{sc}, #by: i64:{by}, [<x, i64:5>], i64:1);\n"
         );
         if has_gxi {

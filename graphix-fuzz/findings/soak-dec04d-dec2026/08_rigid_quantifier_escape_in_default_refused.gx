@@ -1,3 +1,4 @@
+// expect: reject
 // Discarding a covariant outer call `g(y, x)` inside a nested default extrudes
 // `'a` via a covariant sink twin while returning `x` stays polymorphic.
 // Found by dec04d (ryouko).

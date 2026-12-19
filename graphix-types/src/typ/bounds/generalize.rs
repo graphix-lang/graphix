@@ -1,6 +1,6 @@
 use super::{
-    Asked, Cells, Chained, Comparison, HeldBack, Instantiated, Keeps, Kept, Left, Made,
-    SealedSink, Solving, Use, cells_of,
+    Asked, Cells, Chained, Comparison, HeldBack, Keeps, Kept, Left, Made, SealedSink,
+    Solving, Use, cells_of,
     copy::holds_unowned,
     debug, deep, feeders,
     fix::{
@@ -27,34 +27,6 @@ use anyhow::{Result, anyhow, bail};
 use compact_str::format_compact;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
-
-fn rewrite_collapsed(
-    t: &Type,
-    collapse: &AHashMap<usize, Type>,
-    memo: &mut AHashMap<usize, Option<Type>>,
-) -> Option<Type> {
-    ensure_sufficient(|| {
-        if let Some(addr) = node_addr(t) {
-            if let Some(scheme) = collapse.get(&addr) {
-                return Some(scheme.clone());
-            }
-            if let Some(cached) = memo.get(&addr) {
-                return cached.clone();
-            }
-            memo.insert(addr, None);
-            let out = t.cow_children(&mut |c| rewrite_collapsed(c, collapse, memo));
-            memo.insert(addr, out.clone());
-            out
-        } else {
-            match t {
-                Type::App(..) => {
-                    t.cow_children(&mut |ch| rewrite_collapsed(ch, collapse, memo))
-                }
-                _ => None,
-            }
-        }
-    })
-}
 
 /// The deepest enclosing level (at most `depth`, and at least `w`'s depth)
 /// reachable from `p` through the edges [`TVar::claim`] traverses, so claiming
@@ -201,7 +173,7 @@ pub(super) fn negative_cells(t: &Type, positive: bool, out: &mut SmallVec<[TVar;
                     match a.kind.default() {
                         Some(DefaultType::Of(d)) => go(d, positive, out, seen),
                         Some(DefaultType::Param) => go(&a.typ, positive, out, seen),
-                        Some(DefaultType::Each) | None => (),
+                        None => (),
                     }
                 }
                 if let Some(v) = &f.vargs {
@@ -1182,6 +1154,7 @@ impl Solving {
     ) -> Result<()> {
         finite_all(own.iter())?;
         self.meetable_all(env, own, depth)?;
+        self.meetable_all(env, &declared.met, depth)?;
         for v in own.iter() {
             for l in v.cell_lower().iter() {
                 self.hold_shape(env, v, l)?
@@ -1232,40 +1205,6 @@ impl Solving {
         depth: u32,
         mark: usize,
     ) -> Result<()> {
-        self.generalize_in(env, t, depth, mark, None).map(|_| ())
-    }
-
-    /// [`Self::generalize`], recording every cell transitioned to
-    /// `Level::GENERIC` by this close in `generalized`.
-    pub fn generalize_collecting(
-        &mut self,
-        env: &Env,
-        t: &Type,
-        depth: u32,
-        mark: usize,
-        generalized: &mut Vec<TVar>,
-    ) -> Result<()> {
-        self.generalize_in(env, t, depth, mark, Some(generalized)).map(|_| ())
-    }
-
-    pub fn generalize_rewriting(
-        &mut self,
-        env: &Env,
-        t: &Type,
-        depth: u32,
-        mark: usize,
-    ) -> Result<Option<Type>> {
-        self.generalize_in(env, t, depth, mark, None)
-    }
-
-    fn generalize_in(
-        &mut self,
-        env: &Env,
-        t: &Type,
-        depth: u32,
-        mark: usize,
-        mut generalized: Option<&mut Vec<TVar>>,
-    ) -> Result<Option<Type>> {
         let mut declared = Cells::new();
         let mut extra: SmallVec<[TVar; 4]> = SmallVec::new();
         cells_of(t, true, &mut extra);
@@ -1397,7 +1336,7 @@ impl Solving {
             pending_singles.push(v.clone());
             self.singles.push(v.clone());
             // each instance whose variables it reaches checks a copy
-            let reached = self.instances_own(v, depth, generalized.as_deref_mut());
+            let reached = self.instances_own(v, depth);
             for u in reached.iter().filter(|u| !u.same_cell(v)) {
                 self.leave(&Type::TVar(u.clone()), |ls| {
                     let same = |l: &Left| matches!(l, Left::Single(w) if w.same_cell(v));
@@ -1450,6 +1389,53 @@ impl Solving {
             })
         }
         self.judge_declared(env)?;
+        for i in 0..self.held.len() {
+            if self.held[i].2 {
+                continue;
+            }
+            let (a, b) = (self.held[i].0.clone(), self.held[i].1.clone());
+            let mentions = |t: &Type| {
+                let mut cs = SmallVec::new();
+                cells_of(t, true, &mut cs);
+                cs.iter().any(|c| {
+                    quantified(c)
+                        || scheme_vars.has(c)
+                        || (!self.sealed && declared.has(c))
+                })
+            };
+            if mentions(&a) || mentions(&b) {
+                self.held[i].2 = true;
+                for t in [&a, &b] {
+                    let mut cs = SmallVec::new();
+                    cells_of(t, false, &mut cs);
+                    for c in cs {
+                        if open_own(&c, depth) {
+                            let mut reached = Cells::new();
+                            self.reach(&Type::TVar(c.clone()), &mut reached);
+                            for u in std::iter::once(&c)
+                                .chain(reached.iter().filter(|u| open_own(u, depth)))
+                            {
+                                known_mut(u, |k| k.quantified = true);
+                                u.generalize();
+                            }
+                        }
+                    }
+                }
+                let pair = Gc::new((a, b));
+                let leave_held = |ls: &[Left]| {
+                    let same = |l: &Left| match l {
+                        Left::Held(p) => {
+                            strictly_identical(&p.0, &pair.0)
+                                && strictly_identical(&p.1, &pair.1)
+                        }
+                        _ => false,
+                    };
+                    (!ls.iter().any(same)).then(|| Left::Held(pair.clone()))
+                };
+                self.leave(&pair.0, &leave_held);
+                self.leave(&pair.1, &leave_held);
+            }
+        }
         // a comparison whose operands a variable of the scheme decides is
         // each instance's to judge: an operand that holds a cell each
         // instance copies, or a cell of the definition that waits on one
@@ -1511,7 +1497,7 @@ impl Solving {
             };
             // the variables a waiting cell reaches carry it to each copy
             for c in waiting.iter() {
-                for u in self.instances_own(c, depth, generalized.as_deref_mut()).iter() {
+                for u in self.instances_own(c, depth).iter() {
                     self.leave(&Type::TVar(u.clone()), &judges)
                 }
             }
@@ -1550,9 +1536,7 @@ impl Solving {
                 for c in cells.iter().filter(|c| {
                     open_own(c, depth) && self.reaches_variable(c, &scheme_vars)
                 }) {
-                    for u in
-                        self.instances_own(c, depth, generalized.as_deref_mut()).iter()
-                    {
+                    for u in self.instances_own(c, depth).iter() {
                         self.leave(&Type::TVar(u.clone()), &waits)
                     }
                 }
@@ -1584,31 +1568,13 @@ impl Solving {
                     for u in std::iter::once(&cell)
                         .chain(reached.iter().filter(|u| quantifiable(u)))
                     {
-                        let was_generic = u.level().is_generic();
                         known_mut(u, |k| k.quantified = true);
                         u.generalize();
-                        if !was_generic && let Some(out) = generalized.as_deref_mut() {
-                            out.push(u.clone());
-                        }
                     }
                 }
             }
         }
-        let collapsed = self.collapse_untouched(t, depth, mark);
-        self.contract_passthrough(
-            collapsed.as_ref().unwrap_or(t),
-            &own,
-            &newly,
-            depth,
-            mark,
-        );
-        if let Some(out) = generalized {
-            for v in own.iter() {
-                if newly.contains(&v.cell_addr()) && !v.is_bound() {
-                    out.push(v.clone());
-                }
-            }
-        }
+        self.contract_passthrough(t, &own, &newly, depth, mark);
         if self.attempts == 0 && (depth as usize) < self.with_uses.len() {
             let drained: SmallVec<[Vec<TVar>; 2]> =
                 self.with_uses.drain(depth as usize..).collect();
@@ -1631,7 +1597,7 @@ impl Solving {
                 }
             }
         }
-        Ok(collapsed)
+        Ok(())
     }
 
     fn collect_pending_cells(&self, pending: &mut AHashSet<usize>) {
@@ -1649,10 +1615,6 @@ impl Solving {
             .chain(self.pending_demanded.iter())
         {
             pending.insert(v.cell_addr());
-        }
-        for (ty, u, _) in self.pending_defaults.iter() {
-            add_cells(ty, pending);
-            u.each(&mut |ut| add_cells(ut, pending));
         }
         for c in self.compared.iter().chain(self.compared_kinds.iter()) {
             add_cells(&c.a, pending);
@@ -1835,12 +1797,6 @@ impl Solving {
         for (ty, v) in self.pending_replay.iter() {
             add_cells(ty, &mut pinned);
             pinned.insert(v.cell_addr());
-        }
-        for inst in self.instantiated.iter() {
-            add_cells(&inst.copy, &mut pinned);
-            for snap in inst.cells.iter() {
-                pinned.insert(snap.cell.cell_addr());
-            }
         }
         for (&k, vs) in self.shallow_flow.iter() {
             pinned.insert(k);
@@ -2085,286 +2041,6 @@ impl Solving {
         }
     }
 
-    fn collapse_untouched(&mut self, t: &Type, depth: u32, mark: usize) -> Option<Type> {
-        let first = self
-            .instantiated
-            .iter()
-            .rposition(|e| e.cell_mark < mark || e.at_depth <= depth)
-            .map_or(0, |i| i + 1);
-        if first >= self.instantiated.len() {
-            return None;
-        }
-        let entries: SmallVec<[Instantiated; 4]> =
-            self.instantiated.drain(first..).collect();
-        let mut pending: LPooled<AHashSet<usize>> = LPooled::take();
-        self.collect_pending_cells(&mut pending);
-        let mut untouched_entries: SmallVec<[(usize, Instantiated); 4]> = SmallVec::new();
-        for inst in entries {
-            let Some(addr) = node_addr(&inst.copy) else { continue };
-            let untouched = inst.cells.iter().all(|snap| {
-                !pending.contains(&snap.cell.cell_addr())
-                    && (snap.was_bound || snap.cell.level().is_generic())
-                    && snap.unchanged()
-            });
-            if untouched {
-                untouched_entries.push((addr, inst));
-            }
-        }
-        if untouched_entries.is_empty() {
-            return None;
-        }
-        let mut reachable: LPooled<AHashSet<usize>> = LPooled::take();
-        {
-            let mut work: LPooled<Vec<Type>> = LPooled::take();
-            let mut seen_cells: LPooled<AHashSet<usize>> = LPooled::take();
-            work.push(t.clone());
-            while let Some(cur) = work.pop() {
-                if let Some(addr) = node_addr(&cur)
-                    && !reachable.insert(addr)
-                {
-                    continue;
-                }
-                match &cur {
-                    Type::TVar(u) => {
-                        if seen_cells.insert(u.cell_addr()) {
-                            if let Some(b) = u.binding() {
-                                work.push(b);
-                            }
-                            for l in u.cell_lower() {
-                                work.push(l);
-                            }
-                            for d in u.cell_declared() {
-                                work.push(d);
-                            }
-                            for ub in u.cell_upper() {
-                                work.push(ub);
-                            }
-                            for f in feeders(u) {
-                                work.push(Type::TVar(f));
-                            }
-                            for (us, _, _) in uses(u) {
-                                us.each(&mut |ut| work.push(ut.clone()));
-                            }
-                        }
-                    }
-                    _ => cur.for_each_child(&mut |ch| work.push(ch.clone())),
-                }
-            }
-        }
-        let mut groups: LPooled<AHashMap<usize, SmallVec<[(usize, Instantiated); 2]>>> =
-            LPooled::take();
-        for (addr, inst) in untouched_entries {
-            if !reachable.contains(&addr) {
-                continue;
-            }
-            let g = groups.entry(inst.scheme_addr).or_default();
-            if g.iter().all(|(a, _)| *a != addr) {
-                g.push((addr, inst));
-            }
-        }
-        let mut defer: SmallVec<[Instantiated; 4]> = SmallVec::new();
-        let can_defer = depth > 0 && self.attempts == 0;
-        let mut multi: LPooled<AHashMap<usize, SmallVec<[(usize, Instantiated); 2]>>> =
-            LPooled::take();
-        for (scheme_addr, mut g) in groups.drain() {
-            if g.len() >= 2 {
-                multi.insert(scheme_addr, g);
-            } else if can_defer && let Some((_, mut inst)) = g.pop() {
-                inst.at_depth = depth;
-                inst.cell_mark = mark;
-                defer.push(inst);
-            }
-        }
-        if multi.is_empty() {
-            self.instantiated.extend(defer);
-            return None;
-        }
-        // Only collapse a duplicate untouched copy into its group's kept copy
-        // if none of its copied cells is reachable outside its own copy node.
-        let mut candidates: LPooled<AHashMap<usize, (Type, SmallVec<[TVar; 4]>)>> =
-            LPooled::take();
-        let mut cell_owner: LPooled<AHashMap<usize, usize>> = LPooled::take();
-        for g in multi.values() {
-            for (addr, inst) in g.iter() {
-                let mut cells: SmallVec<[TVar; 4]> = SmallVec::new();
-                for snap in inst.cells.iter() {
-                    cell_owner.insert(snap.cell.cell_addr(), *addr);
-                    cells.push(snap.cell.clone());
-                }
-                candidates.insert(*addr, (inst.copy.clone(), cells));
-            }
-        }
-        let mut leaked: LPooled<AHashSet<usize>> = LPooled::take();
-        let mut work: LPooled<Vec<Type>> = LPooled::take();
-        let mut seen_nodes: LPooled<AHashSet<usize>> = LPooled::take();
-        let mut seen_cells: LPooled<AHashSet<usize>> = LPooled::take();
-        let push_cell_edges = |v: &TVar, work: &mut Vec<Type>| {
-            if let Some(b) = v.binding() {
-                work.push(b);
-            }
-            for l in v.cell_lower() {
-                work.push(l);
-            }
-            for d in v.cell_declared() {
-                work.push(d);
-            }
-            for u in v.cell_upper() {
-                work.push(u);
-            }
-            for f in feeders(v) {
-                work.push(Type::TVar(f));
-            }
-            for (u, _, _) in uses(v) {
-                u.each(&mut |ut| work.push(ut.clone()));
-            }
-        };
-        work.push(t.clone());
-        for v in self.cells[mark..].iter() {
-            if !cell_owner.contains_key(&v.cell_addr())
-                && seen_cells.insert(v.cell_addr())
-            {
-                push_cell_edges(v, &mut work);
-            }
-        }
-        while let Some(cur) = work.pop() {
-            if let Some(addr) = node_addr(&cur)
-                && candidates.contains_key(&addr)
-            {
-                continue;
-            }
-            match &cur {
-                Type::TVar(u) => {
-                    let ua = u.cell_addr();
-                    if let Some(&owner) = cell_owner.get(&ua)
-                        && let Some((copy, cells)) = candidates.remove(&owner)
-                    {
-                        leaked.insert(owner);
-                        work.push(copy);
-                        for c in cells {
-                            if seen_cells.insert(c.cell_addr()) {
-                                push_cell_edges(&c, &mut work);
-                            }
-                        }
-                    }
-                    if seen_cells.insert(ua) {
-                        push_cell_edges(u, &mut work);
-                    }
-                }
-                _ => {
-                    if node_addr(&cur).is_none_or(|a| seen_nodes.insert(a)) {
-                        cur.for_each_child(&mut |ch| work.push(ch.clone()));
-                    }
-                }
-            }
-        }
-        let mut collapse: LPooled<AHashMap<usize, Type>> = LPooled::take();
-        let mut abandoned: LPooled<AHashSet<usize>> = LPooled::take();
-        for (_, g) in multi.drain() {
-            let keep_idx =
-                g.iter().position(|(addr, _)| leaked.contains(addr)).unwrap_or(0);
-            let keep_copy = g[keep_idx].1.copy.clone();
-            for (i, (addr, mut inst)) in g.into_iter().enumerate() {
-                if i == keep_idx || leaked.contains(&addr) {
-                    if i == keep_idx && can_defer {
-                        inst.at_depth = depth;
-                        inst.cell_mark = mark;
-                        defer.push(inst);
-                    }
-                    continue;
-                }
-                for snap in inst.cells {
-                    abandoned.insert(snap.cell.cell_addr());
-                }
-                collapse.insert(addr, keep_copy.clone());
-            }
-        }
-        self.instantiated.extend(defer);
-        if collapse.is_empty() {
-            return None;
-        }
-        let mut memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
-        let mut target_cells: LPooled<Vec<TVar>> = LPooled::take();
-        let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
-        let keeps = self.keeps;
-        let can_rewrite = |v: &TVar| {
-            !v.is_frozen()
-                && (v.level().is_generic() || v.level().depth() > depth)
-                && !abandoned.contains(&v.cell_addr())
-                && v.peek(|c| {
-                    !crate::typ::tvar::earlier_task(c)
-                        && !match keeps {
-                            Keeps::Nothing => false,
-                            Keeps::Before(t) => c.task < t,
-                            Keeps::All => true,
-                        }
-                })
-        };
-        let mut consider = |v: &TVar| {
-            if can_rewrite(v) && seen.insert(v.cell_addr()) {
-                target_cells.push(v.clone());
-            }
-        };
-        for v in self.cells[mark..].iter() {
-            consider(v);
-        }
-        let mut in_t: SmallVec<[TVar; 4]> = SmallVec::new();
-        cells_of(t, true, &mut in_t);
-        for v in in_t.iter() {
-            consider(v);
-        }
-        for v in target_cells.drain(..) {
-            let binding = v.binding();
-            let new_binding =
-                binding.as_ref().and_then(|b| rewrite_collapsed(b, &collapse, &mut memo));
-            let lower = v.cell_lower();
-            let mut new_lower: Option<SmallVec<[Type; 1]>> = None;
-            for (i, l) in lower.iter().enumerate() {
-                if let Some(nl) = rewrite_collapsed(l, &collapse, &mut memo) {
-                    let vec = new_lower.get_or_insert_with(|| lower.clone());
-                    vec[i] = nl;
-                }
-            }
-            let declared = v.cell_declared();
-            let upper = v.cell_upper();
-            let mut new_decl: Option<SmallVec<[Type; 1]>> = None;
-            for (i, d) in declared.iter().enumerate() {
-                if let Some(nd) = rewrite_collapsed(d, &collapse, &mut memo) {
-                    let vec = new_decl.get_or_insert_with(|| declared.clone());
-                    vec[i] = nd;
-                }
-            }
-            let mut new_upper: Option<SmallVec<[Type; 1]>> = None;
-            for (i, u) in upper.iter().enumerate() {
-                if let Some(nu) = rewrite_collapsed(u, &collapse, &mut memo) {
-                    let vec = new_upper.get_or_insert_with(|| upper.clone());
-                    vec[i] = nu;
-                }
-            }
-            if new_binding.is_some()
-                || new_lower.is_some()
-                || new_decl.is_some()
-                || new_upper.is_some()
-            {
-                v.with_cell(|cell| {
-                    let mut w = cell.write();
-                    if let Some(nb) = new_binding {
-                        w.set_binding(Some(nb));
-                    }
-                    if let Some(nl) = new_lower {
-                        w.lower = nl;
-                    }
-                    if new_decl.is_some() || new_upper.is_some() {
-                        w.above.set(
-                            new_decl.unwrap_or(declared),
-                            new_upper.unwrap_or(upper),
-                        );
-                    }
-                });
-            }
-        }
-        rewrite_collapsed(t, &collapse, &mut memo)
-    }
-
     /// Whether the cell `v` reaches a variable of this scheme (`scheme_vars`).
     fn reaches_variable(&self, v: &TVar, scheme_vars: &Cells) -> bool {
         if scheme_vars.is_empty() {
@@ -2493,11 +2169,6 @@ impl Solving {
             || self.compared_kinds.iter().any(|c| mentions_v(&c.a) || mentions_v(&c.b))
             || self.judged.iter().any(|c| c.same_cell(v))
             || self.asked.iter().any(|a| mentions_v(&a.0))
-            || self.pending_defaults.iter().any(|(t, u, _)| {
-                let mut hit = mentions_v(t);
-                u.each(&mut |x| hit |= mentions_v(x));
-                hit
-            })
         {
             return false;
         }
@@ -2673,24 +2344,12 @@ impl Solving {
     /// Make the closing definition's cell `v` each instance's, with what
     /// stands between it and the scheme's variables it reaches, so a copy
     /// reads no cell of the definition; the cells it reaches.
-    fn instances_own(
-        &self,
-        v: &TVar,
-        depth: u32,
-        mut generalized: Option<&mut Vec<TVar>>,
-    ) -> Cells {
-        let was_generic = v.level().is_generic();
+    fn instances_own(&self, v: &TVar, depth: u32) -> Cells {
         v.generalize();
-        if !was_generic && let Some(out) = generalized.as_deref_mut() {
-            out.push(v.clone());
-        }
         let mut reached = Cells::new();
         self.reach(&Type::TVar(v.clone()), &mut reached);
         for u in reached.iter().filter(|u| open_own(u, depth)) {
             u.generalize();
-            if let Some(out) = generalized.as_deref_mut() {
-                out.push(u.clone());
-            }
         }
         reached
     }

@@ -4,10 +4,8 @@
 //! rebuilds the root's value along it.
 
 use super::{
-    VarRead, audit_quiet,
-    bind::{Naming, Ref},
-    coretraits::with_value_hooks,
-    delivered_view, read_var_by, solving,
+    VarRead, audit_quiet, bind::Ref, coretraits::with_value_hooks, delivered_view,
+    read_var_by, solving,
 };
 use crate::{
     BindId, CFlag, CompileCtx, ExecCtx, Gc, Node, NodeView, Notify, Refs, Scope, Tag,
@@ -804,13 +802,7 @@ impl ByRef {
         // still mints a cell so embedders keep reading the mirror.
         let (referent, typ) = match Place::of(expr) {
             Some((root, specs)) => {
-                let mut place = Place::compile(ctx, flags, scope, top_id, root, specs)?;
-                // a writable place in a generalized binding is its scheme's
-                if let Mutability::Mut = mutability
-                    && let Some(r) = place.root.downcast_mut::<Ref>()
-                {
-                    r.naming = Naming::Named;
-                }
+                let place = Place::compile(ctx, flags, scope, top_id, root, specs)?;
                 (
                     Referent::Place(place),
                     Type::ByRef(mutability, Gc::new(Type::empty_tvar())),

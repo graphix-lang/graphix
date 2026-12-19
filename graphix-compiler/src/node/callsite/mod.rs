@@ -7,9 +7,6 @@ mod resolve;
 #[cfg(test)]
 mod test;
 
-pub(crate) use defaults::{
-    Narrowing, check_hidden_defaults, check_hidden_defaults_untouched,
-};
 pub(crate) use dispatch::CallNode;
 pub(crate) use escape::carried_out;
 pub(crate) use feeds::{Feeds, QuietAtRoot, publish_production};
@@ -681,12 +678,10 @@ impl CallSite {
         reject_dead_variadic_call(ctx, scope, f, args).at(&spec)?;
         // a call's function is compiled as written: a trait method named
         // here is the dispatcher itself, never its eta-expansion
-        let mut fnode = match &f.kind {
+        let fnode = match &f.kind {
             ExprKind::Ref { name } => Ref::compile(ctx, f.clone(), scope, top_id, name)?,
             _ => compile(ctx, flags, (**f).clone(), scope, top_id)?,
         };
-        // a call by name reads its callee's scheme, which the call copies
-        super::bind::name_value(&mut fnode, false);
         let args = compile_apply_args(ctx, flags, scope, top_id, &spec, args)?;
         let rtype = ctx.instance_node_type(spec.id).unwrap_or_else(Type::empty_tvar);
         let site =

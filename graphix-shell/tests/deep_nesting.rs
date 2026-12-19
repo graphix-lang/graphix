@@ -1358,20 +1358,30 @@ fn hidden_defaults_judge_in_linear_time() {
     const DEPTH: usize = 60;
     let tree = "type T = [`Leaf(fn(x: i64) -> i64), `Node(T, T, T, T, T, T, T, T)];\n\
                 let f = |t: T| { let u: T = t; u };\nf";
-    let mut typedef = String::from("let x0 = |#d = 1, x: i64| x + d;\n");
-    for i in 1..=DEPTH {
-        let x = format!("x{}", i - 1);
-        typedef.push_str(&format!("let x{i} = ({x}, {x}, {x}, {x});\n"));
-    }
-    typedef.push_str("type T0 = fn(x: i64) -> i64;\n");
-    for i in 1..=DEPTH {
-        let t = format!("T{}", i - 1);
-        typedef.push_str(&format!("type T{i} = ({t}, {t}, {t}, {t});\n"));
-    }
-    typedef.push_str(&format!("let y: T{DEPTH} = x{DEPTH};\ny"));
-    for program in [tree.to_string(), typedef] {
+    let dag = |t0: &str| {
+        let mut s = String::from("let x0 = |#d = 1, x: i64| x + d;\n");
+        for i in 1..=DEPTH {
+            let x = format!("x{}", i - 1);
+            s.push_str(&format!("let x{i} = ({x}, {x}, {x}, {x});\n"));
+        }
+        s.push_str(&format!("type T0 = {t0};\n"));
+        for i in 1..=DEPTH {
+            let t = format!("T{}", i - 1);
+            s.push_str(&format!("type T{i} = ({t}, {t}, {t}, {t});\n"));
+        }
+        s.push_str(&format!("let y: T{DEPTH} = x{DEPTH};\ny"));
+        s
+    };
+    for program in [tree.to_string(), dag("fn(#d: i64, x: i64) -> i64")] {
         checks_within(&program, 10 * BILLION)
     }
+    let refused = dag("fn(x: i64) -> i64");
+    let out = exits_within(
+        &["--check", "--no-cache"],
+        &[("program.gx", &refused)],
+        10 * BILLION,
+    );
+    assert!(!out.status.success(), "omitted defaulted label must be refused");
 }
 
 // An instance's types are its definition's, taken row by row: a shared

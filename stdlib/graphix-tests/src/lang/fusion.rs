@@ -160,15 +160,12 @@ run!(a_name_a_later_alias_shadows_is_not_its_builtin, r#"
 }
 "#, |v: Result<&Value>| matches!(v, Ok(Value::I64(50))); FuseExpect::Jit);
 
-// An alias whose written type leaves out the builtin's defaulted label is
-// called as that type says: its site has no default to marshal, so it runs
-// in the node-walk.
 run!(an_alias_typed_without_a_builtin_label, r#"
 {
     let g: fn(x: i64) -> i64 = dbg;
     g(7)
 }
-"#, |v: Result<&Value>| matches!(v, Ok(Value::I64(7))); FuseExpect::None);
+"#, refused("defaults are only allowed on direct calls (wrap the call in a lambda)"); FuseExpect::None);
 
 run!(neg_widened_f64, r#"
 {

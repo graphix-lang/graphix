@@ -1,3 +1,4 @@
+// expect: reject
 // An uncalled inline lambda with a destructuring parameter whose scrutinee
 // fixes to bottom leaves no open scrutinee for its select, so `fix_round`
 // must not treat it as pending and block `?`'s strip from firing before the

@@ -24,6 +24,7 @@ val g: IdFn<[i64, null]>;
         &body,
         None,
         false,
+        |_, _| false,
         |_| false,
         |_, t| Ok(t.clone()),
         |_, _, _, _| (),

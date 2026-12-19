@@ -720,21 +720,10 @@ fn fn_could_match_is_contravariant_in_args_and_vargs_and_handles_defaults() {
     // Parameter contravariance: `Bottom` on the left is held by `i64` on the right.
     check("fn(x: _) -> i64", "fn(x: i64) -> i64", true);
     check("fn(x: i64) -> i64", "fn(x: _) -> i64", false);
-    // Nested callback with omitted optional label: `fn(x: i64) -> i64` holds
-    // `fn(?#opt: i64, x: i64) -> i64`, so contravariantly the outer fn matches.
-    check(
-        "fn(cb: fn(?#opt: i64, x: i64) -> i64) -> i64",
-        "fn(cb: fn(x: i64) -> i64) -> i64",
-        true,
-    );
-    // Omitted optional label whose default doesn't match the param type.
-    check("fn(x: i64) -> i64", "fn(?#opt: Number = string, x: i64) -> i64", false);
-    check("fn(x: i64) -> i64", "fn(?#opt: Number = i64, x: i64) -> i64", true);
-    // Variadic argument contravariance and shape.
-    check("fn(@args: _) -> i64", "fn(@args: i64) -> i64", true);
-    check("fn(@args: i64) -> i64", "fn(@args: _) -> i64", false);
-    check("fn(@args: i64) -> i64", "fn() -> i64", false);
-    // Explicit default types are covariant.
+    // Passing a defaulted-label fn where the label is required is allowed;
+    // omitting it is refused; matching defaults are covariant and reflexive.
+    check("fn(#opt: i64, x: i64) -> i64", "fn(?#opt: Number = i64, x: i64) -> i64", true);
+    check("fn(x: i64) -> i64", "fn(?#opt: Number = i64, x: i64) -> i64", false);
     check(
         "fn(?#x: [i64, string] = i64) -> i64",
         "fn(?#x: [i64, string] = string) -> i64",
@@ -745,4 +734,8 @@ fn fn_could_match_is_contravariant_in_args_and_vargs_and_handles_defaults() {
         "fn(?#x: [i64, string] = i64) -> i64",
         true,
     );
+    // Variadic argument contravariance and shape.
+    check("fn(@args: _) -> i64", "fn(@args: i64) -> i64", true);
+    check("fn(@args: i64) -> i64", "fn(@args: _) -> i64", false);
+    check("fn(@args: i64) -> i64", "fn() -> i64", false);
 }

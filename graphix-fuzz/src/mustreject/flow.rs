@@ -967,11 +967,13 @@ pub(super) fn labels(
     labels_default(root, pre, types, &sizes, cap, out);
 }
 
-/// The default half of family 7 (see [`labels`]).
+/// The default half of family 7 (see [`labels`]): a defaulted lambda that a
+/// direct call (or alias call) invokes omitting the label loses its default,
+/// making the label required and refusing the call that omits it.
 fn labels_default(
     root: &Expr,
     pre: &[Expr],
-    types: &TypeMap,
+    _types: &TypeMap,
     sizes: &[usize],
     cap: usize,
     out: &mut Vec<RejectProbe>,
@@ -990,42 +992,17 @@ fn labels_default(
         else {
             continue;
         };
-        let (_, refs, _) = forwarded_uses(&stmts, si, f);
-        // a value use of `f` as an argument, and the parameter it meets
-        let expected = pre.iter().enumerate().find_map(|(i, n)| {
-            let ExprKind::Apply(ap) = &n.kind else { return None };
-            // a callee whose type its uses decided (`let g = never()`) has
-            // the parameter this very call gave it
-            if types.cell(&ap.function) {
-                return None;
-            }
-            let ft = callee_type(types, ap)?;
-            // the callee declares a function type there: a variable or an
-            // untyped parameter takes the argument's own type, and expects
-            // nothing of it
-            let declared = types.declared(&ap.function)?;
-            let written = |p: &FnArgType| {
-                let k = ft.args.iter().position(|a| std::ptr::eq(a, p))?;
-                let t = &declared.args.get(k)?.typ;
-                t.with_deref(|d| matches!(d, Some(Type::Fn(_)))).then_some(())
-            };
-            paired(&ft, ap, i, sizes).into_iter().find_map(|(ix, _, param)| {
-                refs.iter().any(|(r, _)| *r == ix).then(|| {
-                    param.filter(|p| written(p).is_some()).map(|p| p.typ.clone())
-                })?
-            })
-        });
-        let Some(expected) = expected else { continue };
-        let expected = expected.with_deref(|d| match d {
-            Some(Type::Fn(ft)) => Some(ft.clone()),
-            _ => None,
-        });
-        let Some(expected) = expected else { continue };
-        // a defaulted label the expected type omits or keeps optional
+        let (calls, _, _) = forwarded_uses(&stmts, si, f);
+        if calls.is_empty() {
+            continue;
+        }
+        // a defaulted label that at least one direct call omits
         let Some(k) = l.args.iter().position(|a| {
             matches!((&a.kind, &a.pattern), (ArgKind::Defaulted(_), StructurePattern::Bind(n))
-                if expected.args.iter().find(|e| e.label().map(|x| &**x) == Some(n.name.as_str()))
-                    .is_none_or(|e| e.has_default()))
+                if calls.iter().any(|&c| {
+                    matches!(&pre[c].kind, ExprKind::Apply(ap)
+                        if !ap.args.iter().any(|(lbl, _)| lbl.as_deref() == Some(n.name.as_str())))
+                }))
         }) else {
             continue;
         };
@@ -1628,7 +1605,15 @@ pub(super) fn mono_reuse(
             }))
             .to_expr_nopos()
         };
-        let held = ExprKind::Ref { name: ModPath::from(["tm__0"]) }.to_expr_nopos();
+        let def = ExprKind::Ref { name: ModPath::from(["tm__0"]) }.to_expr_nopos();
+        let inst = ExprKind::Block {
+            exprs: Arc::from_iter([
+                ExprKind::Constant(Value::I64(0)).to_expr_nopos(),
+                def,
+            ]),
+        }
+        .to_expr_nopos();
+        let held = ExprKind::Ref { name: ModPath::from(["tm__2"]) }.to_expr_nopos();
         let writer =
             ExprKind::ByRef(Mutability::Mut, Arc::new(held.clone())).to_expr_nopos();
         // the one instance is a cell every value of it flows into: a value
@@ -1654,6 +1639,7 @@ pub(super) fn mono_reuse(
         let wrapped = ExprKind::Block {
             exprs: Arc::from_iter([
                 bind("tm__0", b.value.clone()),
+                bind("tm__2", inst),
                 bind("tm__1", writer),
                 write,
                 held,

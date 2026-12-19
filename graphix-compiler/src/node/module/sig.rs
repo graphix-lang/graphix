@@ -543,8 +543,24 @@ fn same_name_apart_note(env: &Env, t0: &Type, t1: &Type) -> Option<CompactString
         seen: &mut AHashSet<(usize, usize)>,
     ) -> Option<CompactString> {
         ensure_sufficient(|| match (t0, t1) {
-            (Type::TVar(tv), _) => walk(env, &tv.binding()?, t1, seen),
-            (_, Type::TVar(tv)) => walk(env, t0, &tv.binding()?, seen),
+            (Type::TVar(tv), _) => {
+                if let Some(b) = tv.binding() {
+                    return walk(env, &b, t1, seen);
+                }
+                if !seen.insert((tv.cell_addr(), type_addr(t1).unwrap_or(0))) {
+                    return None;
+                }
+                tv.cell_lower().iter().find_map(|l| walk(env, l, t1, seen))
+            }
+            (_, Type::TVar(tv)) => {
+                if let Some(b) = tv.binding() {
+                    return walk(env, t0, &b, seen);
+                }
+                if !seen.insert((type_addr(t0).unwrap_or(0), tv.cell_addr())) {
+                    return None;
+                }
+                tv.cell_lower().iter().find_map(|l| walk(env, t0, l, seen))
+            }
             (Type::Ref(r0), Type::Ref(r1)) if r0.name == r1.name => {
                 if let (Some(d0), Some(d1)) = (r0.resolve_in(env), r1.resolve_in(env))
                     && r0.def_key() != r1.def_key()
@@ -711,7 +727,7 @@ fn check_val(
     // a binding the check typed is its declaration where one instance of
     // it fits the declaration, its variables constants
     let outer = crate::typ::tvar::current_level();
-    crate::typ::bounds::fits(env, typ, declared, outer, false).map_err(refused)
+    crate::typ::bounds::fits(env, typ, declared, outer).map_err(refused)
 }
 
 /// What holds a cell of an implementation's binding outside its value.
@@ -1009,7 +1025,7 @@ fn check_impl_head(
     }
     // the relation's refusal where it has one: a bound the implementation
     // needs that the declaration does not give
-    let why = match bounds::fits(env, &implemented_sig, &declared, Level::TOP, false) {
+    let why = match bounds::fits(env, &implemented_sig, &declared, Level::TOP) {
         Err(e) => format_compact!("{e:#}"),
         Ok(()) => format_compact!("{implemented_sig} is not {declared}"),
     };

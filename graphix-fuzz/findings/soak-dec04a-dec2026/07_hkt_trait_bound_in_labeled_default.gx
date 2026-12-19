@@ -1,3 +1,4 @@
+// expect: reject
 // Higher-kinded trait-bounded lambdas inside labeled defaults elaborate
 // identically in check and build.
 // Found by dec04a (ryouko).

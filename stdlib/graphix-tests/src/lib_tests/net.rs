@@ -1127,7 +1127,8 @@ run!(net_write_not_repeated_after_wake, r#"{
 // write reaches the handler cast.
 run!(net_on_write_open_type_refused, r#"{
     let n: i64 = -1;
-    sys::net::publish(#on_write: |v: Array<'b>| n <- v ~ array::len(v), "/local/ow_open", 0);
+    let h = |v: Array<'b>| n <- v ~ array::len(v);
+    sys::net::publish(#on_write: h, "/local/ow_open", 0);
     n
 }"#, testing::refused("must be fully known"); FuseExpect::None);
 

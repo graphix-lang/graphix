@@ -66,16 +66,13 @@ pub enum DefaultType {
     /// A type of its own: a definition's default's, or a written
     /// `?#d: T = D`'s.
     Of(Type),
-    /// A trait method's own label: a call that leaves it out passes the
-    /// default of the implementation its receiver picks, whatever its type.
-    Each,
 }
 
 impl DefaultType {
     /// The type a call that leaves the label out passes to `param`.
     pub fn of<'a>(&'a self, param: &'a Type) -> &'a Type {
         match self {
-            DefaultType::Param | DefaultType::Each => param,
+            DefaultType::Param => param,
             DefaultType::Of(t) => t,
         }
     }
@@ -83,7 +80,7 @@ impl DefaultType {
     /// The type of its own, where it has one.
     pub fn own(&self) -> Option<&Type> {
         match self {
-            DefaultType::Param | DefaultType::Each => None,
+            DefaultType::Param => None,
             DefaultType::Of(t) => Some(t),
         }
     }
@@ -95,8 +92,7 @@ impl DefaultType {
         memo: &mut super::CmpMemo,
     ) -> bool {
         match (self, other) {
-            (DefaultType::Param, DefaultType::Param)
-            | (DefaultType::Each, DefaultType::Each) => true,
+            (DefaultType::Param, DefaultType::Param) => true,
             (DefaultType::Of(a), DefaultType::Of(b)) => a.eq_with_memo(b, rc, memo),
             _ => false,
         }
@@ -109,13 +105,10 @@ impl DefaultType {
         memo: &mut super::CmpMemo,
     ) -> Ordering {
         match (self, other) {
-            (DefaultType::Param, DefaultType::Param)
-            | (DefaultType::Each, DefaultType::Each) => Ordering::Equal,
+            (DefaultType::Param, DefaultType::Param) => Ordering::Equal,
             (DefaultType::Param, _) => Ordering::Less,
             (_, DefaultType::Param) => Ordering::Greater,
             (DefaultType::Of(a), DefaultType::Of(b)) => a.cmp_with_memo(b, rc, memo),
-            (DefaultType::Of(_), DefaultType::Each) => Ordering::Less,
-            (DefaultType::Each, DefaultType::Of(_)) => Ordering::Greater,
         }
     }
 
@@ -131,7 +124,6 @@ impl DefaultType {
                 1u8.hash(state);
                 t.structural_hash(rc, memo).hash(state);
             }
-            DefaultType::Each => 2u8.hash(state),
         }
     }
 }
@@ -1145,7 +1137,6 @@ impl FnType {
                     match default {
                         None => out.put_u8(0),
                         Some(DefaultType::Param) => out.put_u8(1),
-                        Some(DefaultType::Each) => out.put_u8(3),
                         Some(DefaultType::Of(d)) => {
                             out.put_u8(2);
                             d.content_key(out)
@@ -1878,9 +1869,8 @@ impl FnType {
 
     /// Visit every type position of `self` with its [`Polarity`]: each
     /// argument's parameter contravariantly, its default covariantly
-    /// (`DefaultType::Of(d)` as `d`, `DefaultType::Param` as `&arg.typ`,
-    /// `DefaultType::Each` skipped), `vargs` contravariantly, and `rtype`
-    /// and `throws` covariantly.
+    /// (`DefaultType::Of(d)` as `d`, `DefaultType::Param` as `&arg.typ`),
+    /// `vargs` contravariantly, and `rtype` and `throws` covariantly.
     pub(crate) fn try_for_each_polarized<B>(
         &self,
         mut f: impl FnMut(&Type, Polarity) -> ControlFlow<B>,
@@ -1890,7 +1880,7 @@ impl FnType {
             match a.kind.default() {
                 Some(DefaultType::Of(d)) => f(d, Polarity::Covariant)?,
                 Some(DefaultType::Param) => f(&a.typ, Polarity::Covariant)?,
-                Some(DefaultType::Each) | None => (),
+                None => (),
             }
         }
         if let Some(v) = &self.vargs {
@@ -1918,7 +1908,7 @@ impl FnType {
                 Some(DefaultType::Param) => f(&a.typ, Polarity::Covariant)
                     .map(DefaultType::Of)
                     .or_else(|| typ.is_some().then(|| DefaultType::Of(a.typ.clone()))),
-                Some(DefaultType::Each) | None => None,
+                None => None,
             };
             args_changed |= typ.is_some() || default.is_some();
             let kind = match (&a.kind, default) {
@@ -1952,11 +1942,10 @@ impl FnType {
     /// (given/subtype), then visit every directional type obligation
     /// `(sup, sub)` needed for `self` to accept `t`:
     /// - `vargs` contravariantly: `(v1, v0)`
-    /// - each aligned parameter `(s, b)` contravariantly: `(b.typ, s.typ)`,
-    ///   plus its default covariantly when both have defaults and `s` is not
-    ///   [`DefaultType::Each`]: `(ds.of(&s.typ), db.of(&b.typ))`
-    /// - each optional labeled argument `b` of `t` with an own default
-    ///   omitted by `self`: `(b.typ, def)`
+    /// - each aligned parameter `(s, b)` contravariantly: `(b.typ, s.typ)`.
+    ///   Defaulted labels are only allowed on direct calls, never omitted or
+    ///   kept optional through a function type (passing a defaulted function
+    ///   where the label is required is allowed, since every call supplies it).
     /// - `rtype` and `throws` covariantly.
     pub(super) fn try_relate(
         &self,
@@ -1979,15 +1968,16 @@ impl FnType {
             if a.has_default() && !b.has_default() {
                 return Ok(false);
             }
+            if let (Some(ad), Some(bd)) = (a.kind.default(), b.kind.default())
+                && !f(ad.of(&a.typ), bd.of(&b.typ))?
+            {
+                return Ok(false);
+            }
             pairs.push((a, b));
         }
-        let mut omitted: SmallVec<[&FnArgType; 4]> = SmallVec::new();
         for b in &t.args[..tul] {
             if !self.args[..sul].iter().any(|a| a.label() == b.label()) {
-                if !b.has_default() {
-                    return Ok(false);
-                }
-                omitted.push(b);
+                return Ok(false);
             }
         }
         pairs.extend(self.args[sul..].iter().zip(t.args[tul..].iter()));
@@ -1998,19 +1988,6 @@ impl FnType {
         }
         for (s, b) in pairs {
             if !f(&b.typ, &s.typ)? {
-                return Ok(false);
-            }
-            if let (Some(ds), Some(db)) = (s.kind.default(), b.kind.default())
-                && !matches!(ds, DefaultType::Each)
-                && !f(ds.of(&s.typ), db.of(&b.typ))?
-            {
-                return Ok(false);
-            }
-        }
-        for b in omitted {
-            if let Some(def) = b.kind.own_default()
-                && !f(&b.typ, def)?
-            {
                 return Ok(false);
             }
         }
@@ -2341,10 +2318,6 @@ pub(crate) fn same_written(a: &Type, b: &Type) -> bool {
                                                 | (
                                                     Some(DefaultType::Param),
                                                     Some(DefaultType::Param),
-                                                )
-                                                | (
-                                                    Some(DefaultType::Each),
-                                                    Some(DefaultType::Each),
                                                 ) => true,
                                                 (
                                                     Some(DefaultType::Of(t0)),

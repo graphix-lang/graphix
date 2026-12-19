@@ -4,7 +4,7 @@ use crate::{
     BuiltinBindInfo, CFlag, Control, Effect, Event, LambdaId, LambdaInstanceId, LibState,
     Native, Node, Notify, ParMode, Pending, PendingImport, PruneMode, StaticCallees,
     StaticHold, TagValue, View, WriteTarget, abstract_value, analysis, arg, branch,
-    env::{self, Env, ImplDef, Lexical, TraitDef},
+    env::{Env, ImplDef, Lexical, TraitDef},
     expr::{self, Expr, ExprId, ModPath},
     fusion, holds_generic, image,
     node::{self, lambda::LambdaDef},
@@ -576,9 +576,6 @@ pub struct CompileCtx {
     /// self-call inside such a body unifies against the def's own
     /// ftype cells (monomorphic recursion), not a freshening.
     pub(crate) rec_defs: nohash::IntSet<LambdaId>,
-    /// The copies the value reads of a holder's literal being checked
-    /// share, one per generic binding ([`node::bind::HolderReads`]).
-    pub(crate) holder_reads: Option<node::bind::HolderReads>,
     /// The parameter BindIds of the defs being body-checked, with their
     /// definition source and position: a call through one unifies against
     /// the param's own declared cells, so `f(v)` types as the def's rigid 'b.
@@ -598,14 +595,6 @@ pub struct CompileCtx {
     /// innermost last: a site its own omitted default's elaboration
     /// reaches stays dynamic.
     pub(crate) defaults_in_check: SmallVec<[(LambdaId, ArcStr); 4]>,
-    /// Nesting depth of `checked_default(..., Judge::Check(_))` compiles;
-    /// `judge_default` skips redundant `check_hidden_defaults` walks while
-    /// an outer hidden-default check is already walking them.
-    pub(crate) default_check_depth: usize,
-    /// `(def_id, label)` hidden-default targets already checked cleanly by
-    /// `judge_default` during this compile pass (with no mutated open cells).
-    pub(crate) judged_hidden_defaults:
-        AHashMap<(LambdaId, ArcStr), (Type, env::ActiveLoads)>,
     /// Per-instance fn-formal BindId → the `LambdaId` forwarded to it:
     /// the persistent record the kernel cache fingerprint reads after
     /// the re-drive's `bind_to_lambda` entry is gone.
@@ -893,15 +882,12 @@ impl CompileCtx {
             declared_vals: AHashMap::new(),
             builtin_bindings: self.builtin_bindings.fork(),
             rec_defs: self.rec_defs.clone(),
-            holder_reads: None,
             def_gate_params: self.def_gate_params.clone(),
             instance_fn_params: self.instance_fn_params.clone(),
             fn_param_args: self.fn_param_args.clone(),
             def_gate_depth: self.def_gate_depth,
             resolving_lambdas: Mutex::new(self.resolving_lambdas.lock().clone()),
             defaults_in_check: self.defaults_in_check.clone(),
-            default_check_depth: self.default_check_depth,
-            judged_hidden_defaults: AHashMap::default(),
             fn_forward_resolutions: self.fn_forward_resolutions.fork(),
             body: self.body.clone(),
             pending_imports: Vec::new(),
@@ -964,15 +950,12 @@ impl CompileCtx {
             declared_vals: _,
             builtin_bindings,
             rec_defs: _,
-            holder_reads: _,
             def_gate_params: _,
             instance_fn_params: _,
             fn_param_args: _,
             def_gate_depth: _,
             resolving_lambdas: _,
             defaults_in_check: _,
-            default_check_depth: _,
-            judged_hidden_defaults: _,
             fn_forward_resolutions,
             body: _,
             pending_imports,
@@ -1327,15 +1310,12 @@ impl ExecState {
                 declared_vals: AHashMap::new(),
                 builtin_bindings: TrackedMap::default(),
                 rec_defs: nohash::IntSet::default(),
-                holder_reads: None,
                 def_gate_params: nohash::IntMap::default(),
                 instance_fn_params: AHashMap::default(),
                 fn_param_args: nohash::IntMap::default(),
                 def_gate_depth: 0,
                 resolving_lambdas: Mutex::new(Resolving::default()),
                 defaults_in_check: SmallVec::new(),
-                default_check_depth: 0,
-                judged_hidden_defaults: AHashMap::default(),
                 fn_forward_resolutions: TrackedMap::default(),
                 body: None,
                 pending_imports: Vec::new(),
@@ -2086,7 +2066,6 @@ impl<'a> ExecCtx<'a> {
             && self.block_typedefs.is_empty()
             && self.resolving_lambdas.lock().0.is_none()
             && self.defaults_in_check.is_empty()
-            && self.default_check_depth == 0
             && self.body.is_none()
     }
 
@@ -2102,8 +2081,6 @@ impl<'a> ExecCtx<'a> {
         self.block_typedefs.clear();
         *self.resolving_lambdas.lock() = Resolving::default();
         self.defaults_in_check.clear();
-        self.default_check_depth = 0;
-        self.judged_hidden_defaults.clear();
         self.body = None;
     }
     env_restore_methods!();

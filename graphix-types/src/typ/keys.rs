@@ -202,7 +202,6 @@ impl Type {
                                 None => 0,
                                 Some(DefaultType::Param) => 1,
                                 Some(DefaultType::Of(_)) => 2,
-                                Some(DefaultType::Each) => 3,
                             };
                             out.extend([2, kind]);
                             text_words(name, out);

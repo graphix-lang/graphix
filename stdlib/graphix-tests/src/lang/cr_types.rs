@@ -747,10 +747,10 @@ run!(
     r#"{
         let fs = [|| str::parse("42"), || str::parse("43")];
         let a: Result<i64, `ParseError(string)> = fs[0]$();
-        let b: Result<f64, `ParseError(string)> = fs[1]$();
+        let b: Result<i64, `ParseError(string)> = fs[1]$();
         (a$, b$)
     }"#,
-    prints("[i64:42, f64:43.]");
+    prints("[i64:42, i64:43]");
     FuseExpect::Jit
 );
 
@@ -758,13 +758,14 @@ run!(
 async fn concrete_parse_in_array_of_lambdas_repl() -> Result<()> {
     let (tx, _rx) = tokio::sync::mpsc::channel(100);
     let ctx = TestCtx::start(config(tx, crate::TEST_REGISTER, vec![], |_| {})?).await?;
-    let h = ctx
-        .rt
-        .compile(ArcStr::from(r#"let fs = [|| str::parse("42"), || str::parse("43")]"#))
-        .await?;
+    let h = ctx.rt.compile(ArcStr::from(r#"let f = || str::parse("42")"#)).await?;
     for (input, needle) in [
-        (r#"let e: Error<`ParseError(string)> = fs[0]$()"#, "must be NoError here"),
-        (r#"fs[0]$()"#, "the type 'b must be known here"),
+        (
+            r#"let fs = [|| str::parse("42"), || str::parse("43")]"#,
+            "the type 'b must be known here",
+        ),
+        (r#"let e: Error<`ParseError(string)> = f()"#, "must be NoError here"),
+        (r#"f()"#, "the type 'b must be known here"),
         (
             r#"let (m, set) = { let a = [str::parse]; (a, |f| { a <- f; null }) }"#,
             "the type 'b must be known here",
@@ -781,7 +782,7 @@ async fn concrete_parse_in_array_of_lambdas_repl() -> Result<()> {
     }
     let _ok = ctx
         .rt
-        .compile(ArcStr::from(r#"let n: Result<i64, `ParseError(string)> = fs[0]$()"#))
+        .compile(ArcStr::from(r#"let n: Result<i64, `ParseError(string)> = f()"#))
         .await?;
     drop(h);
     // Aliasing a polymorphic deserializer at top level or in a block stays polymorphic.
@@ -1366,7 +1367,7 @@ run!(
         let g = coerce(f0);
         g(#b: "boom")
     }"#,
-    refused("type mismatch");
+    refused("defaults are only allowed on direct calls");
     FuseExpect::None
 );
 
@@ -1548,8 +1549,8 @@ run!(
         type W<'a> = Abstract<'a>;
         let h1: fn(x: _) -> i64 = |x: i64| x;
         let run1 = 'a: [W<F<_>>, i64] |x: 'a| select x { W(g) => 42, _ => 0 };
-        let h2 = |cb: fn(?#opt: _) -> i64| 0;
-        let run2 = |x: [W<fn(cb: fn(?#opt: _) -> i64) -> i64>, i64]| select x { W(g) => 42, _ => 0 };
+        let h2 = |cb: fn(#opt: _) -> i64| 0;
+        let run2 = |x: [W<fn(cb: fn(#opt: _) -> i64) -> i64>, i64]| select x { W(g) => 42, _ => 0 };
         ((run1(W(h1)), run1(7)), (run2(W(h2)), run2(7)))
     }"#,
     prints("[[i64:42, i64:0], [i64:42, i64:0]]")
@@ -1832,8 +1833,8 @@ run!(
     bounds_generalize_attaches_left_asked_for_declared_vars_refused,
     r#"{
         type Box<'t> = Abstract<'t>;
-        let r = (|x: 'a, y: 'a| { let m = { Box(x) => 1, Box(y) => 2 }; map::len(m) })(|z: i64| z, |z: i64| z + 1);
-        r
+        let f = |x: 'a, y: 'a| { let m = { Box(x) => 1, Box(y) => 2 }; map::len(m) };
+        f(|z: i64| z, |z: i64| z + 1)
     }"#,
     refused("Ordered");
     FuseExpect::None
@@ -1895,25 +1896,6 @@ run!(
         outer(1)(0)
     }"#,
     prints(r#"[i64:1, i64:0, [false, "hi", duration:30.m]]"#)
-);
-
-run!(
-    bounds_copy_in_updates_use_defaults_level,
-    r#"{
-        trait Tr { val m: fn(?#d: 'q, self) -> 'q };
-        impl Tr for i64 { let m = |#d = |u| u, s| d };
-        let f = |x| Tr::m(x);
-        let outer = |k: i64| {
-            let g = 'a: Any |y: 'a| -> 'a {
-                let r: fn('a) -> 'a = f(1);
-                r(y)
-            };
-            g("hi")
-        };
-        outer(1)
-    }"#,
-    prints(r#""hi""#);
-    FuseExpect::None
 );
 
 run!(
@@ -2094,7 +2076,8 @@ run!(
         let call = |v: Tr, x: i64| -> i64 Tr::m(v, x);
         call(0, 5)
     }"#,
-    is(Value::I64(6))
+    refused("trait methods do not support defaulted labels");
+    FuseExpect::None
 );
 
 run!(
@@ -2108,47 +2091,5 @@ run!(
         f(s)
     }"#,
     refused("string does not contain i64");
-    FuseExpect::None
-);
-
-run!(
-    bounds_use_defaults_dispatches_folded_composite_union_by_member,
-    r#"{
-        trait T { val m: fn(?#w: 'z, self, y: 'z, x: i64) -> 'z };
-        impl T for `L(i64) { let m = |#w: 'z = 1, s, y: 'z, x: i64| w };
-        impl T for `L(string) { let m = |#w: 'z = "a", s, y: 'z, x: i64| w };
-        let x: [`L(i64), `L(string)] = `L(1);
-        let r = T::m(x, 2, 7);
-        r
-    }"#,
-    is(Value::I64(1))
-);
-
-run!(
-    bounds_use_defaults_folded_union_widens_return_type_refused,
-    r#"{
-        trait T { val m: fn(?#w: 'z, self, y: 'z, x: i64) -> 'z };
-        impl T for `L(i64) { let m = |#w: 'z = 1, s, y: 'z, x: i64| w };
-        impl T for `L(string) { let m = |#w: 'z = "a", s, y: 'z, x: i64| w };
-        let x: [`L(i64), `L(string)] = `L(1);
-        let r = T::m(x, 2, 7);
-        r + 1
-    }"#,
-    refused("string");
-    FuseExpect::None
-);
-
-run!(
-    bounds_use_defaults_defers_open_cell_receiver_until_widened_refused,
-    r#"{
-        trait T { val m: fn(?#w: 'z, self, y: 'z, x: i64) -> 'z };
-        impl T for (i64, i64) { let m = |#w: 'z = 1, s, y: 'z, x: i64| w };
-        impl T for (i64, string) { let m = |#w: 'z = "a", s, y: 'z, x: i64| w };
-        let b = 1;
-        let r = T::m((0, b), 2, 7);
-        b <- "hi";
-        r + 1
-    }"#,
-    refused("string");
     FuseExpect::None
 );

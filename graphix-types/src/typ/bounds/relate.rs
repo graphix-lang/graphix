@@ -13,7 +13,7 @@ use super::{
     generalize::takes_nothing,
     is_predicate, isolated, known, made_at, mismatch, open, placed, quantified,
     reads_type, scheme, settled_told, shallow, singleton, traced_cells, union_of, uses,
-    with,
+    with, written_type,
 };
 use crate::{
     Gc, GcSlice, LambdaId,
@@ -21,8 +21,8 @@ use crate::{
     expr::Told,
     stack::ensure_sufficient,
     typ::{
-        AbstractId, Bound, DefaultType, FnArgKind, FnArgType, FnType, Mutability,
-        PrintFlag, TVar, Type, node_addr,
+        AbstractId, Bound, FnArgKind, FnArgType, FnType, Mutability, PrintFlag, TVar,
+        Type, node_addr,
         setops::{WALK_PAIRS, strictly_identical, union_identical},
         tvar::{AtLevel, Fresh, Level, ShortName},
         variance,
@@ -398,6 +398,74 @@ pub(super) fn stands_for(env: &Env, t: &Type) -> Result<Type> {
     Ok(t)
 }
 
+/// Whether `t` contains any function type with a defaulted label (`?#`),
+/// expanding typedef references. Keeps decided ground `b.contains(&a)` from
+/// bypassing `fn_below`'s refusal of higher-order defaulted labels.
+fn has_default_label(env: &Env, t: &Type) -> bool {
+    fn walk(
+        env: &Env,
+        t: &Type,
+        nodes: &mut AHashSet<usize>,
+        cells: &mut AHashSet<usize>,
+        refs: &mut AHashSet<crate::typ::TypeDefId>,
+    ) -> bool {
+        ensure_sufficient(|| {
+            if let Some(addr) = node_addr(t)
+                && !nodes.insert(addr)
+            {
+                return false;
+            }
+            match t {
+                Type::Primitive(_) | Type::Bottom | Type::Any | Type::Bound(_) => false,
+                Type::TVar(tv) => {
+                    if !cells.insert(tv.cell_addr()) {
+                        return false;
+                    }
+                    tv.binding().is_some_and(|b| walk(env, &b, nodes, cells, refs))
+                }
+                Type::Fn(ft) => {
+                    ft.args.iter().any(|a| a.has_default())
+                        || ft.args.iter().any(|a| walk(env, &a.typ, nodes, cells, refs))
+                        || ft
+                            .vargs
+                            .as_ref()
+                            .is_some_and(|v| walk(env, v, nodes, cells, refs))
+                        || walk(env, &ft.rtype, nodes, cells, refs)
+                        || walk(env, &ft.throws, nodes, cells, refs)
+                }
+                Type::Ref(tr) => {
+                    if tr.params.iter().any(|p| walk(env, p, nodes, cells, refs)) {
+                        return true;
+                    }
+                    let Some(def) = tr.resolve_peek(env) else {
+                        return false;
+                    };
+                    if !refs.insert(def.def_key()) {
+                        return false;
+                    }
+                    walk(env, def.typ(), nodes, cells, refs)
+                }
+                _ => {
+                    let mut hit = false;
+                    t.for_each_child(&mut |c| {
+                        if !hit && walk(env, c, nodes, cells, refs) {
+                            hit = true;
+                        }
+                    });
+                    hit
+                }
+            }
+        })
+    }
+    if matches!(t, Type::Primitive(_) | Type::Bottom | Type::Any | Type::Bound(_)) {
+        return false;
+    }
+    let mut nodes: LPooled<AHashSet<usize>> = LPooled::take();
+    let mut cells: LPooled<AHashSet<usize>> = LPooled::take();
+    let mut refs: LPooled<AHashSet<crate::typ::TypeDefId>> = LPooled::take();
+    walk(env, t, &mut nodes, &mut cells, &mut refs)
+}
+
 /// Hold each open cell `t` passes to a typedef's bounded parameter to the
 /// bound, as an expansion of the name does: a signature that applies a
 /// typedef writes the parameter's bound for the variable it applies it to.
@@ -424,15 +492,7 @@ pub fn bounded_by_names(env: &Env, t: &Type) -> Result<()> {
 /// variables held as constants. `outer` is the level the declaration is
 /// read at. Asked of the solver the check is running, where there is one,
 /// since a cell of `made` the check has not decided takes the bound.
-/// `shared` where the declaration is a trait method's, which each of its
-/// implementations fits ([`Solving::shared`]).
-pub fn fits(
-    env: &Env,
-    made: &Type,
-    declared: &Type,
-    outer: Level,
-    shared: bool,
-) -> Result<()> {
+pub fn fits(env: &Env, made: &Type, declared: &Type, outer: Level) -> Result<()> {
     let _asked = Site::nowhere();
     let fits = |s: &mut Solving, is_isolated: bool| -> Result<()> {
         let mark = s.mark();
@@ -470,12 +530,10 @@ pub fn fits(
         let _held: SmallVec<[_; 4]> = constants.iter().map(|v| v.open_rigid()).collect();
         let one = s.instantiate(made, Level::GENERIC.depth() - 1, level);
         let sealed = std::mem::replace(&mut s.sealed, true);
-        let outside = std::mem::replace(&mut s.shared, shared);
-        let prev_method = std::mem::replace(&mut s.method, shared);
         let res = (|| -> Result<()> {
-            s.constrain(env, &one, &held)?;
+            s.constrain_decl(env, &one, &held)?;
             // the instance is decided here, where the declaration's
-            // variables are still constants and sealed/shared remain active
+            // variables are still constants and sealed remains active
             s.generalize(env, &held, outer.depth(), mark)?;
             let mentions = |t: &Type| -> bool {
                 let mut cs = SmallVec::new();
@@ -575,7 +633,7 @@ pub fn fits(
             }
             Ok(())
         })();
-        (s.sealed, s.shared, s.method) = (sealed, outside, prev_method);
+        s.sealed = sealed;
         if is_isolated {
             s.release();
         }
@@ -885,6 +943,16 @@ impl Solving {
         self.relate(env, a, b)
     }
 
+    /// [`Self::constrain`] for a top-level declaration (`val` or direct
+    /// annotated `let`), where a top-level function type may match defaulted
+    /// labels (`?#`).
+    pub fn constrain_decl(&mut self, env: &Env, a: &Type, b: &Type) -> Result<()> {
+        let prev = std::mem::replace(&mut self.decl_sig, true);
+        let res = self.constrain(env, a, b);
+        self.decl_sig = prev;
+        res
+    }
+
     /// [`Self::constrain`] as a question: where `a` does not fit, every
     /// bound the try added is taken back and nothing is changed.
     pub fn attempt(&mut self, env: &Env, a: &Type, b: &Type) -> bool {
@@ -940,6 +1008,7 @@ impl Solving {
         {
             debug(|| format!("relate {a} <= {b}{}", traced_cells(&[a, b])));
             if Gc::ptr_eq(f, g) {
+                self.signature = false;
                 return Ok(());
             }
             return self.fn_below(env, f, g);
@@ -952,6 +1021,23 @@ impl Solving {
         let given = b;
         let (a, b) = (applied(shallow(a)), applied(shallow(b)));
         let (a, b) = (flat(env, a)?, flat(env, b)?);
+        if self.decl_sig {
+            if let (Type::Fn(f), Type::Fn(g)) = (&a, &b) {
+                let any_default = f.args.iter().any(|x| x.has_default())
+                    || g.args.iter().any(|x| x.has_default());
+                if any_default {
+                    debug(|| format!("relate {a} <= {b}{}", traced_cells(&[&a, &b])));
+                    if Gc::ptr_eq(f, g) {
+                        self.decl_sig = false;
+                        return Ok(());
+                    }
+                    return self.fn_below(env, f, g);
+                }
+                self.decl_sig = false;
+            } else if !matches!(&a, Type::Ref(_)) && !matches!(&b, Type::Ref(_)) {
+                self.decl_sig = false;
+            }
+        }
         debug(|| format!("relate {a} <= {b}{}", traced_cells(&[&a, &b])));
         // one type fits itself, whatever it holds
         if one_node(&a, &b) {
@@ -1064,9 +1150,12 @@ impl Solving {
             // relation over decided types. A declared variable is not
             // handed over: there it could take a bound nobody declared.
             _ if !self.signature
+                && !self.decl_sig
                 && !a.has_unbound()
                 && !b.has_unbound()
-                && !at_bottom(&a) =>
+                && !at_bottom(&a)
+                && (self.deriving
+                    || (!has_default_label(env, &a) && !has_default_label(env, &b))) =>
             {
                 return match b.contains(env, &a)? {
                     true => Ok(()),
@@ -2174,6 +2263,7 @@ impl Solving {
             let deriving = self.deriving;
             let by_argument = |m: &variance::Meets| !m.walk() || (deriving && m.asks());
             if pairs().all(|((x, y), m)| by_argument(m) || strictly_identical(x, y)) {
+                self.decl_sig = false;
                 for ((x, y), m) in pairs().filter(|(_, m)| by_argument(m)) {
                     let holds = m.holds() || m.holds_swapped();
                     let held = m.held() || m.held_swapped();
@@ -2231,13 +2321,24 @@ impl Solving {
         }
         // a refusal names the types as they were written, with open cells at
         // their lower bounds
-        r.map_err(|e| match e.to_string().starts_with("type mismatch") {
-            true => {
-                let (b, a) = (at_lower_bound(b), at_lower_bound(a));
-                crate::typ::contains::TypeMismatch::beyond_bound(env, &b, &a)
-                    .unwrap_or_else(|| anyhow!("type mismatch {b} does not contain {a}"))
+        r.map_err(|e| {
+            let is_mismatch =
+                e.downcast_ref::<crate::typ::contains::TypeMismatch>().is_some()
+                    || e.to_string().starts_with("type mismatch");
+            match is_mismatch {
+                true => {
+                    let (b, a) = (at_lower_bound(b), at_lower_bound(a));
+                    crate::typ::contains::TypeMismatch::beyond_bound(env, &b, &a)
+                        .unwrap_or_else(|| {
+                            anyhow!(
+                                "type mismatch {} does not contain {}",
+                                crate::typ::print::BriefAsIs(&b),
+                                crate::typ::print::BriefAsIs(&a)
+                            )
+                        })
+                }
+                false => e,
             }
-            false => e,
         })
     }
 
@@ -2260,9 +2361,7 @@ impl Solving {
         // through it: what its result's type is read to make is made
         self.made_by_calls(f);
         let signature = std::mem::take(&mut self.signature);
-        let own = std::mem::take(&mut self.method);
-        let shared = self.shared;
-        self.shared = shared && !own;
+        let decl_sig = std::mem::take(&mut self.decl_sig);
         let positional = |ft: &FnType| -> SmallVec<[Type; 4]> {
             let args = ft.args.iter();
             args.filter(|a| matches!(a.kind, FnArgKind::Positional { .. }))
@@ -2333,14 +2432,48 @@ impl Solving {
                         }
                     }
                 }
-                // a trait method's own label: a call that leaves it out
-                // passes the default of the implementation its receiver
-                // picks ([`Use::Defaults`])
-                Some((_, ga)) if matches!(ga.kind.default(), Some(DefaultType::Each)) => {
-                    ()
+                // a direct call site's view (`fit_callee`) omits the label
+                None if signature => self.omitted(env, name, fa)?,
+                // top-level declaration (`val` or direct annotated `let`)
+                Some((_, ga)) if decl_sig => {
+                    if let (Some(given), Some(wanted)) =
+                        (fa.kind.default(), ga.kind.default())
+                    {
+                        let (given, wanted) =
+                            (given.of(&fa.typ).clone(), wanted.of(&ga.typ).clone());
+                        self.constrain(env, &given, &wanted).map_err(|e| {
+                            Told::over(
+                                e,
+                                &format!(
+                                    "the default of #{name} does not fit `?#{name}: \
+                                     {wanted}`: write the default's type in the \
+                                     declared type (`?#{name}: {wanted} = {given}`)",
+                                    given = written_type(&given)
+                                ),
+                            )
+                        })?;
+                    }
                 }
-                Some((_, ga)) => self.passed_default(env, name, fa, ga)?,
-                None => self.omitted(env, name, fa)?,
+                // deriving an instance of a definition already checked
+                Some((_, ga)) if self.deriving => {
+                    if let (Some(given), Some(wanted)) =
+                        (fa.kind.default(), ga.kind.default())
+                    {
+                        let (given, wanted) =
+                            (given.of(&fa.typ).clone(), wanted.of(&ga.typ).clone());
+                        self.constrain(env, &given, &wanted)?;
+                    }
+                }
+                Some(_) => bail!(
+                    "a function with defaulted label ?#{name} cannot be \
+                     passed through a function type with optional ?#{name}: defaults are \
+                     only allowed on direct calls (wrap the call in a lambda)"
+                ),
+                None => bail!(
+                    "a function with defaulted label ?#{name} cannot be \
+                     passed where #{name} is omitted: defaults are only allowed on \
+                     direct calls (wrap the call in a lambda)"
+                ),
             }
         }
         for (name, ga) in gl.iter() {
@@ -2358,7 +2491,6 @@ impl Solving {
         {
             bail!("type mismatch: #{name} is required")
         }
-        self.shared = shared;
         self.constrain(env, &f.rtype, &g.rtype)?;
         self.constrain(env, &f.throws, &g.throws)
     }

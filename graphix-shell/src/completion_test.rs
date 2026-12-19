@@ -48,7 +48,7 @@ async fn a_completion_describes_a_binding_as_a_hover_does() -> anyhow::Result<()
         .await?;
     let src = "let h = 'a: Number |x: 'a| -> 'a x;\n\
                let decided = |q: i64| h(q);\n\
-               let mk = |z: i64| 'a: Number |x: 'a| -> 'a x;\n\
+               let mk = |z: i64| h;\n\
                let one = mk(0);\n\
                let labeled = |#w, v: i64| h(v) + w";
     let env = gx.compile(src.into()).await?.env;

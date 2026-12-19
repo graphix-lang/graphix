@@ -239,10 +239,10 @@ ok let v = never(); let g = |o: Option<'a>| 0; (g(v), str::len(v)); 0
 no "used as [i64, null] and as string, and no value is both" let v = never(); let g = |o: [i64, null]| 0; (g(v), str::len(v)); 0
 ok let x = never(); let f = |i| array::map([0, x], |j| x); let r = array::map([2], f); 1
 ok let s = json::read("1")$; let u = { let t = s; t } + 1; (u, once(s))
-ok let k = |p: {f: fn(x: i64) -> i64}| 0; let s = {f: |x| x}; let t = {a: s, b: seqq 1 { k(s) }}; t.a.f("x")
+no "i64 does not contain string" let k = |p: {f: fn(x: i64) -> i64}| 0; let s = {f: |x| x}; let t = {a: s, b: seqq 1 { k(s) }}; t.a.f("x")
 ok let t = |k: i64| str::parse("[k]")$; let a: i64 = t(1); let b: f64 = t(2); (a, b)
 no "must be known here" let t = |k: i64| str::parse("[k]")$; t(0)
-ok let f = |x| x; let g = { 0; f }; let a = g(1); let b = g("s"); a + 1
+no "i64 does not contain string" let f = |x| x; let g = { 0; f }; let a = g(1); let b = g("s"); a + 1
 ok let f = |x| x; let c = 1; let g = c ~ f; let a = g(1); let b = g("s"); a + 1
 no "must be known here" let r = { let f = (1, |k: i64| str::parse("[k]")); 0; f }; r
 no "must be known here" let r = { 0; (1, |k: i64| str::parse("[k]")) }; r
@@ -255,7 +255,7 @@ ok let f = |a| { let g = |x| { let rec s = |n| select n { 0 => 0, _ => s(n - a) 
 ok |x| [x, cast<string>(x), |acc, (k, v)| map::insert(acc, k, x)]; 100
 ok let v0 = (cast<i64>(1)$, 1); let v1 = select v0 { (2, 1) => 1.0, (_, v3) => 2.5 }; let tm = |v2| v0.0; tm(0)
 ok let err0: Error<ErrChain<`A(string)>> = never(); catch(e) err0 <- e; catch(e) e?; 10
-ok let ka = |s| { let r = (|x: [i64, 'a]| -> [i64, 'a] x)(s); "[r]" }; (ka("abc"), ka(1.5))
+ok let ka = |s| { let f = |x: [i64, 'a]| -> [i64, 'a] x; let r = f(s); "[r]" }; (ka("abc"), ka(1.5))
 ok let v1 = [&"a"]; let v4 = |v5: i64| { let t = v1[-1]; *(t$) }; let s: string = v4(1); s
 no "i64 does not contain string" let v1 = [&"a"]; let v4 = |v5: i64| { let t = v1[-1]; *(t$) }; let s: i64 = v4(1); s
 no "i64 does not contain string" let v1 = [{x: "a"}]; let v4 = |v5: i64| { let t = v1[-1]; (t$).x }; let s: i64 = v4(1); s

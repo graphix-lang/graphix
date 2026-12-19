@@ -1,3 +1,4 @@
+// expect: reject
 // The check accepted and the build refused "an instance at fn(x: [f32, string,
 // `A]) -> [i64, string] throws _ of a definition typed fn(v: '_: unbound within
 // [f32, string, `A]) -> [i64, string]" (soak nov25b). The lambda called where

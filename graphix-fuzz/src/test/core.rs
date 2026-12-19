@@ -447,15 +447,10 @@ async fn must_reject_families_are_refused_where_their_rules_say() {
         ("{ let f = |#a: i64, x: i64| -> i64 a + x; f(#a: 1, 3) }", "label-unknown#"),
         ("{ let f = |#a: i64, x: i64| -> i64 a + x; f(#a: 1, 3) }", "label-missing#"),
         ("{ let qf = queuefn(#clock: 0, |x: i64| -> i64 x); qf(7) }", "function-bound#"),
+        ("{ let f = |#a: i64 = 1, x: i64| -> i64 a + x; f(2) }", "label-default#"),
         (
             "{ let f = |#a: i64 = 1, x: i64| -> i64 a + x; \
-                 let w = |h: fn(?#a: i64, x: i64) -> i64| -> i64 h(2); w(f) }",
-            "label-default#",
-        ),
-        (
-            "{ let f = |#a: i64 = 1, x: i64| -> i64 a + x; \
-                 let w = |h: fn(?#a: i64, x: i64) -> i64| -> i64 h(2); \
-                 let g = f; let p = w(g); let q = w(f); p + q }",
+                 let g = f; let p = g(2); let q = f(3); p + q }",
             "label-default#",
         ),
         // the retyped `m` reaches the writer of `src` through `src`'s let
@@ -677,7 +672,7 @@ async fn must_reject_alias_and_shadowing_sites_stay_placed() {
     for prog in [
         "{ let x = i64:1; let r = &mut x; let p = r; let f = |u: &mut i64| *u; let y = f(p); *r <- i64:2; y }",
         "{ let x = i64:1; let n = never(); let v = select n { x => x }; let r = n + i64:1; (v, r) }",
-        "{ let f = |#a = i64:1, x: i64| a + x; let h = |g: fn(x: i64) -> i64| g(i64:2); let s = { g: f }; let p = s.g(i64:2); h(f) + p }",
+        "{ let f = |#a = i64:1, x: i64| a + x; let g = f; let p = g(i64:2); f(i64:2) + p }",
         "{ let f = |x| x; let n = never(); let a = f(n); let b = f(\"s\"); let c = n + i64:1; (a, b, c) }",
         "{ let f = |x| x; let s = { g: f }; let a = f(i64:1); let b = s.g(\"s\"); (a, b) }",
         // Retype must not delete an initializer that pins an earlier open binding

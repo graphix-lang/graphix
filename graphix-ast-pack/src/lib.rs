@@ -130,6 +130,7 @@ pub fn emit() -> Result<()> {
                 exprs,
                 None,
                 true,
+                |_, _| false,
                 |_| false,
                 |_, t| Ok(t.clone()),
                 |_, _, _, _| (),

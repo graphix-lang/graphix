@@ -1,3 +1,4 @@
+// expect: reject
 // A collection's callback that defaults labels of its own, reached through the
 // Collection trait: the impl's method takes its callback untyped, so its instance
 // held the callback's own type, three parameters, and the build refused it ("this

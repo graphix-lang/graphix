@@ -186,19 +186,22 @@ error: ... a function type with type variables of its own (`fn<'a: ..>(..)`, or 
 6
 ```
 
-A function stays generic only where a binding names it: a `let` of a
-lambda or of a data literal holding lambdas, a `let` of a generic name or
-of a field of one (`let j = s.g`), or of a block ending in one of these,
-a `val`, a trait method. Anywhere else, an element of a collection a call
-returns, a callback's result, a field of a call's result, an argument, a
-reference (`&f`), it is one instance,
-which its uses decide between them. Here `g` is one instance of the
-lambda the callback returns, and its one variable is what every call
-passes: after `g(3)` a second call `g(1.5)` would make it an `[i64,
-f64]`, which `x + x` refuses:
+A function stays generic only where a binding names it directly: a `let`
+or `let rec` of a lambda (`let f = |..| ..`, `let f = c ~ |..| ..`), a
+`let` alias of a generic name (`let g = f`, `let g = c ~ f`), a `val`, or
+a trait method. Anywhere else — a lambda inside a struct or tuple literal,
+an element of a collection, a callback's result, a field of a call's
+result, an argument, a reference (`&f`), or a written binding (`f <- ..`)
+— it is one monomorphic instance, which its uses decide between them. An
+unnamed lambda cannot declare type variables (`'a`) or trait parameter
+bounds; bind it with `let` first. Here `g` is one instance of `f` returned
+through `array::map`, and its one variable is what every call passes:
+after `g(3)` a second call `g(1.5)` would make it an `[i64, f64]`, which
+`x + x` refuses:
 
 ```graphix
-let fs = array::map([1, 2], |r| 'a: Number + Singleton |x: 'a| -> 'a x + x);
+let f = 'a: Number + Singleton |x: 'a| -> 'a x + x;
+let fs = array::map([1, 2], |r| f);
 let g = fs[0]$;
 g(3)
 ```
@@ -209,7 +212,8 @@ instance prints without the header, at the type its uses gave its
 variable; one nothing has called stands at `_`:
 
 ```graphix
-〉let mk = |z: i64| 'a: Number |x: 'a| -> 'a x
+〉let f = 'a: Number |x: 'a| -> 'a x
+〉let mk = |z: i64| f
 〉let h = mk(0)
 〉h
 -: fn(x: _) -> _

@@ -1,3 +1,4 @@
+// expect: reject
 // The same bug as 01, where it gave a wrong answer: the instance read the
 // lambda's result as `[i64, _]`, so the JIT printed the string's address as
 // an i64 ("139712871119472") where the node-walk printed "abc".

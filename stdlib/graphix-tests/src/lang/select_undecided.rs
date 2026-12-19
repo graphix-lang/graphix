@@ -2547,7 +2547,8 @@ run!(undecided_nested_index_part_unannotated, r#"{
 }"#, prints("i64:2"); FuseExpect::Jit);
 
 run!(undecided_part_of_a_function_a_struct_holds, r#"{
-    let s = {g: |x| select (x[0]$, 0) { (`J, _) => 1, _ => 2 }};
+    let g = |x| select (x[0]$, 0) { (`J, _) => 1, _ => 2 };
+    let s = {g: g};
     s.g([`M])
 }"#, prints("i64:2"); FuseExpect::None);
 
@@ -4044,6 +4045,6 @@ run!(
     }, tm_x: i64| 0;
     tm_f(0)
 }"#,
-    is(Value::I64(0));
+    refused("defaults are only allowed on direct calls (wrap the call in a lambda)");
     FuseExpect::None
 );

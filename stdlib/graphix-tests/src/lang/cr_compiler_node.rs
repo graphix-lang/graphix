@@ -121,7 +121,7 @@ run!(
     let a: fn(y: i64) -> (i64, i64) = mk(1);
     a(2)
 }"#,
-    prints("[i64:1, i64:2]");
+    refused("defaults are only allowed on direct calls (wrap the call in a lambda)");
     FuseExpect::None
 );
 
@@ -724,8 +724,6 @@ run!(
     FuseExpect::None
 );
 
-// Writing one sibling in a literal destructuring `let` keeps unwritten lambda siblings generic.
-
 run!(
     written_sibling_in_literal_destructure_keeps_unwritten_lambda_generic,
     r#"{
@@ -733,30 +731,7 @@ run!(
     n <- 2;
     (f(1), f(1.5))
 }"#,
-    prints("[i64:2, f64:3.]");
-    FuseExpect::None
-);
-
-run!(
-    written_lambda_sibling_keeps_other_lambda_generic,
-    r#"{
-    let (f, g) = (|x| x, |y| y + y);
-    f <- |x: i64| x + 1;
-    (f(1), g(1), g(1.5))
-}"#,
-    prints("[i64:1, i64:2, f64:3.]");
-    FuseExpect::None
-);
-
-run!(
-    glob_written_sibling_keeps_unwritten_sibling_generic,
-    r#"{
-    let (f, g) = (|x| x + x, |y| y);
-    let h = || g;
-    { use str; g <- |x: i64| x + 1 };
-    (f(1), f(1.5), h()(1))
-}"#,
-    prints("[i64:2, f64:3., i64:1]");
+    refused("cannot compute with [i64, f64]: both operands must be one numeric type");
     FuseExpect::None
 );
 
@@ -1496,8 +1471,6 @@ run!(
     prints("[i64:1, [i64:3, i64:3]]")
 );
 
-// Hidden-default checking unfolds arbitrary acyclic typedef chains without a fixed hop cap.
-
 run!(
     hidden_default_behind_deep_typedef_chain_refused,
     r#"{
@@ -1523,7 +1496,7 @@ run!(
     let w = mk(0);
     w.cb(7)
 }"#,
-    refused("write the default's type in the declared type");
+    refused("defaults are only allowed on direct calls (wrap the call in a lambda)");
     FuseExpect::None
 );
 
@@ -1552,36 +1525,7 @@ run!(
     let w = mk(0);
     w.cb(7)
 }"#,
-    is(Value::String(literal!("1")));
-    FuseExpect::None
-);
-
-// A union with multiple members sharing a top-level constructor still checks hidden defaults
-// in every member that contains the value.
-
-run!(
-    hidden_default_in_multi_array_union_decides_tvar,
-    r#"{
-    let g = |#d: 'a = 1, x: i64| -> 'a d;
-    type U<'z> = [Array<fn(?#d: 'z, x: i64) -> 'z>, Array<i64>];
-    let a: U<'z> = [g];
-    let s: string = select a { Array<i64> as _ => "n", xs => xs[0]$(7) };
-    s
-}"#,
-    refused("does not contain i64");
-    FuseExpect::None
-);
-
-run!(
-    hidden_default_in_multi_array_union_matching_type_passes,
-    r#"{
-    let g = |#d: 'a = 1, x: i64| -> 'a d;
-    type U<'z> = [Array<fn(?#d: 'z, x: i64) -> 'z>, Array<i64>];
-    let a: U<'z> = [g];
-    let s: i64 = select a { Array<i64> as _ => 0, xs => xs[0]$(7) };
-    s
-}"#,
-    is(Value::I64(1));
+    refused("defaults are only allowed on direct calls (wrap the call in a lambda)");
     FuseExpect::None
 );
 
@@ -1714,7 +1658,7 @@ run!(
     };
     f(1, "hi")
 }"#,
-    refused("does not contain");
+    refused("defaults are only allowed on direct calls");
     FuseExpect::None
 );
 
@@ -3830,10 +3774,7 @@ run!(
 run!(
     val_holder_instance_past_calling_struct_names_inner_holder,
     refused(
-        "where the signature declares 'a, a type each use picks, the implementation writes it \
-         to b1, a binding outside its let holding a function that is one instance, as a call's \
-         result is: declare the val at one type, or write a lambda over variables of its own \
-         in that function's place"
+        "a declared type variable meets a value from outside the definition that declares it ('a)"
     ),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
@@ -3959,7 +3900,7 @@ run!(
     checked_default_inherits_definition_bind_builtins,
     r#"{
     let f = |#n = { let f = |@args: bool| -> bool 'core_and; let f = || 42; f() }, x: i64| (x, n);
-    array::map([0, 2, 3], f)
+    array::map([0, 2, 3], |x| f(x))
 }"#,
     prints("[[i64:0, i64:42], [i64:2, i64:42], [i64:3, i64:42]]")
 );

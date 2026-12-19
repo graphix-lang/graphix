@@ -622,11 +622,15 @@ impl Module {
         let allow_builtins = matches!(self.body, Body::Static { .. });
         let mut filled: LPooled<Vec<ExprId>> = LPooled::take();
         let mut vals: LPooled<Vec<(ExprId, ArcStr, Type)>> = LPooled::take();
+        let refs: LPooled<Vec<&Expr>> = exprs.iter().collect();
+        let top = crate::node::block_top(ctx, &self.scope);
+        let written = crate::node::written_lets(&refs, top);
         let declared = declare_vals(
             &self.sig,
             exprs,
             Some(&ctx.env),
             allow_builtins,
+            |id, name| written.contains(&(id, CompactString::new(name))),
             |t| matches!(t, Type::Ref(tr) if ctx.env.trait_of_ref(tr).is_some()),
             |name, parsed| {
                 let t =
@@ -1366,12 +1370,10 @@ impl Update for Module {
                 let task = InTask::enter(task_id);
                 let _module = profile::module(&self.scope.lexical);
                 let writes = OwnWrites::enter(task_id);
-                let saved_reads = ctx.holder_reads.take();
                 let (checked, solved) =
                     bounds::in_task(bounds::checking(), Keeps::Before(task_id), || {
                         self.check_body(ctx)
                     });
-                ctx.holder_reads = saved_reads;
                 let res = match (checked, writes.foreign()) {
                     (res, None) => res,
                     (res, Some(w)) => {

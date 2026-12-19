@@ -501,11 +501,22 @@ fn is_monomorphic_val(t: &Type, may_be_trait: &impl Fn(&Type) -> bool) -> bool {
 /// as their `let` annotation. Only the last top-level binding of each
 /// name is touched; destructuring patterns and already-annotated `let`s
 /// are left to the interface check. Returns `None` when nothing changes.
+pub fn is_direct_lambda(mut value: &Expr) -> bool {
+    loop {
+        match &value.kind {
+            ExprKind::Lambda(l) => break matches!(l.body, LambdaBody::Expr(_)),
+            ExprKind::ExplicitParens(inner) => value = inner,
+            _ => break false,
+        }
+    }
+}
+
 pub fn declare_vals<'a>(
     sig: &'a Sig,
     exprs: &'a [Expr],
     env: Option<&Env>,
     allow_builtins: bool,
+    is_written: impl Fn(ExprId, &str) -> bool,
     may_be_trait: impl Fn(&Type) -> bool,
     prepare: impl Fn(&str, &Type) -> Result<Type>,
     mut on_declared: impl FnMut(ExprId, &ArcStr, &Type, Option<ExprId>),
@@ -569,14 +580,18 @@ pub fn declare_vals<'a>(
                 None => None,
             }
         } else if has_lambda_tail(&b.value) {
+            let mono = is_monomorphic_val(&typ, &may_be_trait);
+            let generalizable =
+                !is_written(e.id, name.as_str()) && is_direct_lambda(&b.value);
             match fn_sig(sig, env, &typ) {
-                Some(ft) => {
+                Some(ft) if mono || generalizable => {
                     annotate_val_lambda(&b.value, &ft, &may_be_trait, &mut |id| {
                         filled_return = Some(id)
                     })
                     .map(|value| BindExpr { value, ..b.clone() })
                 }
-                None if !b.rec && is_monomorphic_val(&typ, &may_be_trait) => {
+                Some(_) => None,
+                None if !b.rec && mono => {
                     Some(BindExpr { typ: Some(typ.clone()), ..b.clone() })
                 }
                 None => None,

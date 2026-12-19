@@ -507,18 +507,6 @@ pub enum Use {
     /// A write through a reference: `value` goes to what each writable
     /// reference reaching the cell refers to.
     Write { value: Type },
-    /// The receiver of a call of the trait method `method` (`name`) that
-    /// leaves out `labels`, each with the call's type for it: the
-    /// implementation the receiver's type decides passes its own default,
-    /// of its parameter's type. Its typing's cells are made at `level`.
-    Defaults {
-        #[trace(ignore)]
-        method: TraitMethodRef,
-        name: ArcStr,
-        labels: SmallVec<[(ArcStr, Type); 1]>,
-        #[trace(ignore)]
-        level: Level,
-    },
     /// The scrutinee of a select ([`Solving::select`]).
     Select(usize),
     /// [`Use::Select`] as a cell keeps it: with the select as written,
@@ -554,7 +542,6 @@ impl Use {
             Use::Call { .. } => "reading a fn",
             Use::With { .. } => "updating a struct",
             Use::Write { .. } => "writing through a reference",
-            Use::Defaults { .. } => "calling a method",
             Use::Select(_) | Use::Routed(..) => "a select",
             Use::Method { .. } => "calling a method",
         }
@@ -580,12 +567,6 @@ impl Use {
                 out: f(out),
             },
             Use::Write { value } => Use::Write { value: f(value) },
-            Use::Defaults { method, name, labels, level } => Use::Defaults {
-                method: *method,
-                name: name.clone(),
-                labels: labels.iter().map(|(l, t)| (l.clone(), f(t))).collect(),
-                level: *level,
-            },
             Use::Select(id) => Use::Select(*id),
             Use::Routed(id, of) => Use::Routed(*id, of.clone()),
             Use::Method {
@@ -623,7 +604,6 @@ impl Use {
                 fields.iter().for_each(|(_, t)| f(t))
             }
             Use::Select(_) | Use::Routed(..) => (),
-            Use::Defaults { labels, .. } => labels.iter().for_each(|(_, t)| f(t)),
             Use::Call { args, out, throws } | Use::Method { args, out, throws, .. } => {
                 f(out);
                 f(throws);
@@ -949,15 +929,11 @@ pub struct Solving {
     /// The declared variables being met are a signature others read
     /// ([`fits`]): nothing it does not say holds of them.
     sealed: bool,
-    /// The sealed signature is a trait method's, which each implementation
-    /// fits: no implementation's default in what the method returns
-    /// decides its variables, so a default it keeps optional there fits
-    /// the label for every value of them.
-    shared: bool,
-    /// The next function relation is that trait method's own signature:
-    /// its labels are left to the calls that omit them, which judge the
-    /// default of the implementation `self` picks.
-    method: bool,
+    /// The next function relation is a top-level declaration signature (`val`
+    /// or direct annotated `let f: fn(...) = ...`), which allows matching
+    /// defaulted labels (`?#`). Cleared as soon as relation descends into any
+    /// nested type.
+    decl_sig: bool,
     /// A variable of a sealed signature whose values a copy out carried to
     /// a cell outside: its callers, reading the signature alone, would not
     /// carry theirs.
@@ -1001,171 +977,12 @@ pub struct Solving {
     /// Cells whose absorbed `Kept::Upper` or `Kept::Use` need [`Self::demanded`]
     /// run on the next solve step.
     pending_demanded: SmallVec<[TVar; 4]>,
-    /// Deferred `Use::Defaults` member-dispatch applications waiting on open
-    /// cells inside a folded composite or union receiver.
-    pending_defaults: SmallVec<[(Type, Use, Option<Made>); 2]>,
     /// `(cell_addr, use)` currently being watched (cycle guard for [`Self::apply`]).
     watching: SmallVec<[(usize, Use); 4]>,
     /// Which of its writes this solver keeps for the check around it.
     keeps: Keeps,
     /// The writes it kept ([`Kept`]), in order.
     kept: Vec<(TVar, Kept)>,
-    /// Closed generic scheme instantiations recorded for untouched-copy collapse
-    /// during [`Self::generalize`].
-    instantiated: Vec<Instantiated>,
-    /// Set during [`Self::copy_in`] when any visited cell is not strictly above `above`.
-    copy_saw_non_generic: bool,
-}
-
-struct CellSnap {
-    cell: TVar,
-    level: Level,
-    was_bound: bool,
-    lower_len: usize,
-    declared_len: usize,
-    upper_len: usize,
-    uses_len: usize,
-    uses_met: usize,
-    left_len: usize,
-    feeders_len: usize,
-    sinks_len: usize,
-    from_len: usize,
-    demanded: bool,
-    made: bool,
-    facts_bits: u8,
-    rigid_gates: u32,
-}
-
-impl CellSnap {
-    fn of(cell: TVar) -> Self {
-        let (
-            level,
-            was_bound,
-            lower_len,
-            declared_len,
-            upper_len,
-            uses_len,
-            uses_met,
-            left_len,
-            feeders_len,
-            sinks_len,
-            from_len,
-            demanded,
-            made,
-            facts_bits,
-            rigid_gates,
-        ) = cell.peek(|c| {
-            let (
-                uses_len,
-                uses_met,
-                left_len,
-                feeders_len,
-                sinks_len,
-                from_len,
-                demanded,
-                made,
-            ) = match c.solving.as_ref() {
-                Some(k) => (
-                    k.uses.len(),
-                    k.uses.iter().filter(|(_, m, _)| *m).count(),
-                    k.left.len(),
-                    k.feeders.len(),
-                    k.sinks.len(),
-                    k.from.len(),
-                    k.demanded,
-                    k.made,
-                ),
-                None => (0, 0, 0, 0, 0, 0, false, false),
-            };
-            (
-                c.level,
-                c.binding.is_some(),
-                c.lower.len(),
-                c.above.declared().len(),
-                c.above.upper().len(),
-                uses_len,
-                uses_met,
-                left_len,
-                feeders_len,
-                sinks_len,
-                from_len,
-                demanded,
-                made,
-                c.facts.bits(),
-                c.rigid_gates,
-            )
-        });
-        Self {
-            cell,
-            level,
-            was_bound,
-            lower_len,
-            declared_len,
-            upper_len,
-            uses_len,
-            uses_met,
-            left_len,
-            feeders_len,
-            sinks_len,
-            from_len,
-            demanded,
-            made,
-            facts_bits,
-            rigid_gates,
-        }
-    }
-
-    fn unchanged(&self) -> bool {
-        self.cell.peek(|c| {
-            let level_ok = c.level == self.level || c.level.is_generic();
-            let (
-                uses_len,
-                uses_met,
-                left_len,
-                feeders_len,
-                sinks_len,
-                from_len,
-                demanded,
-                made,
-            ) = match c.solving.as_ref() {
-                Some(k) => (
-                    k.uses.len(),
-                    k.uses.iter().filter(|(_, m, _)| *m).count(),
-                    k.left.len(),
-                    k.feeders.len(),
-                    k.sinks.len(),
-                    k.from.len(),
-                    k.demanded,
-                    k.made,
-                ),
-                None => (0, 0, 0, 0, 0, 0, false, false),
-            };
-            level_ok
-                && c.binding.is_some() == self.was_bound
-                && c.lower.len() == self.lower_len
-                && c.above.declared().len() == self.declared_len
-                && c.above.upper().len() == self.upper_len
-                && uses_len == self.uses_len
-                && uses_met == self.uses_met
-                && left_len == self.left_len
-                && feeders_len == self.feeders_len
-                && sinks_len == self.sinks_len
-                && from_len == self.from_len
-                && demanded == self.demanded
-                && made == self.made
-                && (c.facts.bits() & !(super::tvar::CellFact::Closed as u8))
-                    == (self.facts_bits & !(super::tvar::CellFact::Closed as u8))
-                && c.rigid_gates == self.rigid_gates
-        })
-    }
-}
-
-struct Instantiated {
-    scheme_addr: usize,
-    copy: Type,
-    cells: SmallVec<[CellSnap; 4]>,
-    cell_mark: usize,
-    at_depth: u32,
 }
 
 /// Which of its writes a solver keeps ([`Kept`]) for the check around it
@@ -1492,7 +1309,7 @@ fn read_only(t: &Type, formal: &TVar, reads: bool) -> bool {
                     && match a.kind.default() {
                         Some(DefaultType::Of(d)) => read_only(d, formal, reads),
                         Some(DefaultType::Param) => read_only(&a.typ, formal, reads),
-                        Some(DefaultType::Each) | None => true,
+                        None => true,
                     }
             }) && f.vargs.as_ref().is_none_or(|v| read_only(v, formal, false))
                 && read_only(&f.rtype, formal, reads)
@@ -2059,11 +1876,6 @@ fn produced_outs(u: &Use) -> SmallVec<[TVar; 4]> {
             cells_of(out, false, &mut outs);
             cells_of(throws, false, &mut outs);
         }
-        Use::Defaults { labels, .. } => {
-            for (_, t) in labels.iter() {
-                cells_of(t, false, &mut outs);
-            }
-        }
         Use::Routed(_, of) => of.cells(&mut outs),
         Use::Write { .. } | Use::Select(_) => (),
     }
@@ -2373,40 +2185,86 @@ fn written_type(t: &Type) -> Type {
 /// generated cells followed to their bindings) so outer typedef refusals show
 /// the type that failed rather than an unnamed solver cell.
 fn at_lower_bound(t: &Type) -> Type {
-    fn walk(t: &Type, seen: &mut SmallVec<[usize; 8]>) -> Option<Type> {
+    fn walk(
+        t: &Type,
+        stack: &mut SmallVec<[usize; 8]>,
+        cell_memo: &mut AHashMap<usize, Option<Type>>,
+        node_memo: &mut AHashMap<usize, Option<Type>>,
+        hit_cycle: &mut bool,
+    ) -> Option<Type> {
         ensure_sufficient(|| match t {
             Type::TVar(v) => {
                 let addr = v.cell_addr();
-                if seen.contains(&addr) || !v.generated() {
+                if !v.generated() {
                     return None;
                 }
-                if let Some(b) = v.binding() {
-                    seen.push(addr);
-                    let out = walk(&b, seen).unwrap_or(b);
-                    seen.pop();
-                    return Some(out);
-                }
-                let lower = v.cell_lower();
-                if lower.is_empty() {
+                if stack.contains(&addr) {
+                    *hit_cycle = true;
                     return None;
                 }
-                seen.push(addr);
-                let mut parts: SmallVec<[Type; 4]> = SmallVec::new();
-                for l in lower.iter() {
-                    let resolved = walk(l, seen).unwrap_or_else(|| l.clone());
-                    if !matches!(&resolved, Type::TVar(u) if u.cell_addr() == addr)
-                        && !parts.iter().any(|p| strictly_identical(p, &resolved))
-                    {
-                        parts.push(resolved);
+                if let Some(cached) = cell_memo.get(&addr) {
+                    return cached.clone();
+                }
+                let mut sub_cycle = false;
+                let out = if let Some(b) = v.binding() {
+                    stack.push(addr);
+                    let out = walk(&b, stack, cell_memo, node_memo, &mut sub_cycle)
+                        .unwrap_or(b);
+                    stack.pop();
+                    Some(out)
+                } else {
+                    let lower = v.cell_lower();
+                    if lower.is_empty() {
+                        None
+                    } else {
+                        stack.push(addr);
+                        let mut parts: SmallVec<[Type; 4]> = SmallVec::new();
+                        for l in lower.iter() {
+                            let resolved =
+                                walk(l, stack, cell_memo, node_memo, &mut sub_cycle)
+                                    .unwrap_or_else(|| l.clone());
+                            if !matches!(&resolved, Type::TVar(u) if u.cell_addr() == addr)
+                                && !parts.iter().any(|p| strictly_identical(p, &resolved))
+                            {
+                                parts.push(resolved);
+                            }
+                        }
+                        stack.pop();
+                        (!parts.is_empty()).then(|| union_of(parts))
                     }
+                };
+                if sub_cycle {
+                    *hit_cycle = true;
+                } else {
+                    cell_memo.insert(addr, out.clone());
                 }
-                seen.pop();
-                (!parts.is_empty()).then(|| union_of(parts))
+                out
             }
-            other => other.cow_children(&mut |c| walk(c, seen)),
+            other => {
+                let addr = node_addr(other);
+                if let Some(a) = addr
+                    && let Some(cached) = node_memo.get(&a)
+                {
+                    return cached.clone();
+                }
+                let mut sub_cycle = false;
+                let out = other.cow_children(&mut |c| {
+                    walk(c, stack, cell_memo, node_memo, &mut sub_cycle)
+                });
+                if sub_cycle {
+                    *hit_cycle = true;
+                } else if let Some(a) = addr {
+                    node_memo.insert(a, out.clone());
+                }
+                out
+            }
         })
     }
-    walk(t, &mut SmallVec::new()).unwrap_or_else(|| t.clone())
+    let mut cell_memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
+    let mut node_memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
+    let mut hit_cycle = false;
+    walk(t, &mut SmallVec::new(), &mut cell_memo, &mut node_memo, &mut hit_cycle)
+        .unwrap_or_else(|| t.clone())
 }
 
 impl Solving {
@@ -2583,8 +2441,7 @@ impl Solving {
             twins,
             twinned: _,
             sealed: _,
-            shared: _,
-            method: _,
+            decl_sig: _,
             sunk: _,
             through: _,
             deriving: _,
@@ -2598,12 +2455,9 @@ impl Solving {
             asked,
             unifying: _,
             pending_demanded,
-            pending_defaults,
             watching: _,
             keeps: _,
             mut kept,
-            instantiated: _,
-            copy_saw_non_generic: _,
         } = task;
         let select_base = self.selects.len();
         self.selects.extend(selects);
@@ -2676,7 +2530,6 @@ impl Solving {
                 self.pending_demanded.push(v);
             }
         }
-        self.pending_defaults.extend(pending_defaults);
         for (v, k) in kept {
             let needs_demanded = matches!(k, Kept::Upper(_) | Kept::Use(..));
             match k {
@@ -2718,9 +2571,7 @@ impl Solving {
             (self.compared.len(), self.compared_kinds.len());
         let (asked_mark, judged_mark, strips_mark) =
             (self.asked.len(), self.judged.len(), self.strips.len());
-        let (pending_defaults_mark, pending_demanded_mark) =
-            (self.pending_defaults.len(), self.pending_demanded.len());
-        let instantiated_mark = self.instantiated.len();
+        let pending_demanded_mark = self.pending_demanded.len();
         let sunk = self.sunk.clone();
         let has_type_directed = self.has_type_directed;
         self.attempts += 1;
@@ -2729,7 +2580,6 @@ impl Solving {
         if !(fits && keep) {
             self.kept.truncate(kept);
             self.pending_replay.truncate(pending_replay);
-            self.pending_defaults.truncate(pending_defaults_mark);
             self.pending_demanded.truncate(pending_demanded_mark);
             self.held.truncate(held);
             self.chains.truncate(chains);
@@ -2754,7 +2604,6 @@ impl Solving {
             self.asked.truncate(asked_mark);
             self.judged.truncate(judged_mark);
             self.strips.truncate(strips_mark);
-            self.instantiated.truncate(instantiated_mark);
             self.sunk = sunk;
             self.has_type_directed = has_type_directed;
             self.not_made = None;

@@ -79,40 +79,24 @@ fn held_function_quantifiers_instantiate_locally() {
 }
 
 #[test]
-fn holds_fn_checks_omitted_optional_labeled_default() {
+fn holds_fn_optional_labels_reflexive_and_rejects_omitted() {
     let (env, _) = typed(&[("Number", "[i64, f64]")], "null");
-    // Omitted optional label whose default `i64` is not held by `'c` (Any)
-    // must be refused.
-    let mut names = AHashMap::default();
-    let s =
-        crate::expr::parser::parse_type("fn(x: 'c) -> 'c").unwrap().named_in(&mut names);
-    let t = crate::expr::parser::parse_type("fn(?#extra: 'c = i64, x: 'c) -> 'c")
-        .unwrap()
-        .named_in(&mut names);
-    let c_tv = names.get("c").unwrap().clone();
-    c_tv.add_cell_constraint(Type::Any);
-    let _gate = c_tv.open_rigid();
-    assert!(!holds(&env, &s, &t).unwrap());
-
-    // Concrete omitted optional label: default must be held by param type.
+    // Passing a defaulted-label fn where the label is omitted is refused.
     let s = parsed(&env, "fn(x: i64) -> i64");
-    let t_bad = parsed(&env, "fn(?#extra: Number = string, x: i64) -> i64");
     let t_ok = parsed(&env, "fn(?#extra: Number = i64, x: i64) -> i64");
-    assert!(!holds(&env, &s, &t_bad).unwrap());
-    assert!(holds(&env, &s, &t_ok).unwrap());
+    assert!(!holds(&env, &s, &t_ok).unwrap());
 
-    // Present optional label: `DefaultType::Param` is invariant (default
-    // covariant while param is contravariant).
-    let s_narrow = parsed(&env, "fn(?#extra: i64, x: i64) -> i64");
-    let t_wide = parsed(&env, "fn(?#extra: Number, x: i64) -> i64");
-    assert!(!holds(&env, &s_narrow, &t_wide).unwrap());
-    assert!(!holds(&env, &t_wide, &s_narrow).unwrap());
+    // Reflexive and covariant in default type for decided `holds` (bounds
+    // solver refuses higher-order `fn(?#...)` outside top-level declarations).
+    assert!(holds(&env, &t_ok, &t_ok).unwrap());
+    let s_opt = parsed(&env, "fn(?#extra: i64 = Number, x: i64) -> i64");
+    assert!(holds(&env, &s_opt, &t_ok).unwrap());
+    assert!(!holds(&env, &t_ok, &s_opt).unwrap());
 
-    // Explicit `DefaultType::Of` is covariant while param is contravariant.
-    let s_of_wide = parsed(&env, "fn(?#extra: i64 = Number, x: i64) -> i64");
-    let t_of_narrow = parsed(&env, "fn(?#extra: Number = i64, x: i64) -> i64");
-    assert!(holds(&env, &s_of_wide, &t_of_narrow).unwrap());
-    assert!(!holds(&env, &t_of_narrow, &s_of_wide).unwrap());
+    // Passing a defaulted-label fn where the label is required is allowed.
+    let s_req = parsed(&env, "fn(#extra: i64, x: i64) -> i64");
+    assert!(holds(&env, &s_req, &t_ok).unwrap());
+    assert!(!holds(&env, &t_ok, &s_req).unwrap());
 }
 
 #[test]

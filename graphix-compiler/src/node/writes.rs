@@ -26,22 +26,13 @@ use std::mem;
 /// under a nested block's glob is left to the resolver: it compiles
 /// before the binding's check, which then holds a binding it reaches to
 /// one instance ([`crate::CompileCtx::mark_connect_target`]).
-fn written_lets(
+pub(crate) fn written_lets(
     exprs: &[&Expr],
     top: Option<CompactString>,
 ) -> LPooled<AHashSet<(ExprId, CompactString)>> {
     let mut w = Writes::new(top);
     w.statements(exprs.iter().copied());
     mem::take(&mut w.written)
-}
-
-/// [`written_lets`] of a block whose statements are `exprs`, read before
-/// its compile.
-pub(super) fn written_ahead(
-    exprs: &[Expr],
-) -> LPooled<AHashSet<(ExprId, CompactString)>> {
-    let exprs: SmallVec<[&Expr; 32]> = exprs.iter().collect();
-    written_lets(&exprs, None)
 }
 
 /// The names among `argspec`'s formal parameters that `body` writes via

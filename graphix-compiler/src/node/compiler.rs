@@ -29,7 +29,7 @@ use crate::{
         op::{CheckedAdd, CheckedDiv, CheckedMod, CheckedMul, CheckedSub},
     },
     stack::ensure_sufficient,
-    typ::{TVar, Type, tvar::AtLevel},
+    typ::{TVar, Type},
 };
 use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, Result};
@@ -72,9 +72,6 @@ pub(crate) fn compile(
     scope: &Scope,
     top_id: ExprId,
 ) -> Result<Node> {
-    // a part of a definition's value that is no definition itself is
-    // one value, of the level around the definition
-    let _outside = super::bind::outside(&spec).map(AtLevel::enter);
     ensure_sufficient(|| compile_inner(ctx, flags, spec, scope, top_id, Pos::Value))
 }
 
@@ -87,7 +84,6 @@ pub(crate) fn compile_sink(
     scope: &Scope,
     top_id: ExprId,
 ) -> Result<Node> {
-    let _outside = super::bind::outside(&spec).map(AtLevel::enter);
     ensure_sufficient(|| compile_inner(ctx, flags, spec, scope, top_id, Pos::Sink))
 }
 
@@ -100,7 +96,6 @@ pub(crate) fn compile_statement_expr(
     scope: &Scope,
     top_id: ExprId,
 ) -> Result<Node> {
-    let _outside = super::bind::outside(&spec).map(AtLevel::enter);
     ensure_sufficient(|| compile_inner(ctx, flags, spec, scope, top_id, Pos::Statement))
 }
 
@@ -788,19 +783,6 @@ pub(super) fn eta_dispatcher(
             spec,
             "{name} is variadic: a trait method with a rest argument can be called, \
              not used as a value"
-        )
-    }
-    // the default of an optional label is each impl's, which no value of
-    // the method can give
-    if let Some(label) = ft.args.iter().find_map(|a| match &a.kind {
-        crate::typ::FnArgKind::Labeled { name, default: Some(_) } => Some(name),
-        _ => None,
-    }) {
-        bailat!(
-            spec,
-            "{name} takes the optional label #{label}, whose default each impl gives: \
-             a trait method with an optional label can be called, not used as a value \
-             (wrap the call in a lambda)"
         )
     }
 

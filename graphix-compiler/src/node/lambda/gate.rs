@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     AddrSet, ApplyView, BindId, BindMode, CFlag, CompileCtx, Gc, LambdaId, Node,
-    NodeView, Scope, SourcePosition,
+    NodeView, Scope, SourcePosition, bailat,
     env::{Env, Lexical},
     expr::{At, Expr, ExprId, ModPath, WrittenPath},
     fusion,
@@ -20,7 +20,6 @@ use ahash::{AHashMap, AHashSet};
 use anyhow::{Result, anyhow};
 use arcstr::ArcStr;
 use compact_str::{CompactString, format_compact};
-use enumflags2::BitFlags;
 use netidx_core::path::Path;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
@@ -34,9 +33,6 @@ use std::sync::Arc as SArc;
 struct DefGate {
     def: LambdaId,
     depth: u32,
-    /// The level the definition stands at, where an unnamed one's
-    /// signature belongs.
-    outer: Level,
     _at: AtLevel,
     sig: Gc<FnType>,
     faux: RaiseProbe,
@@ -54,13 +50,12 @@ struct DefGate {
 /// How a definition's check by bounds closes.
 #[derive(Clone, Copy)]
 enum Closing {
-    /// A lambda no binding names that declares no variable: checked at
-    /// the level around it, as any expression there.
+    /// An unnamed lambda: checked at the level around it, as any expression
+    /// there.
     Inline,
-    /// A definition of its own: the cells the check met since `mark` are
-    /// fixed, all but its signature's, which are the scheme's. Where no
-    /// binding names it, it then stands as one instance of that scheme.
-    Scheme { mark: usize, named: bool },
+    /// A named definition: the cells the check met since `mark` are fixed,
+    /// all but its signature's, which are the scheme's.
+    Scheme { mark: usize },
 }
 
 impl DefGate {
@@ -68,13 +63,32 @@ impl DefGate {
         ctx: &mut CompileCtx,
         def: &LambdaDef,
         binding_names: bool,
+        eta: bool,
         around: Level,
-    ) -> Self {
+        spec: &Expr,
+    ) -> Result<Self> {
         let mut named: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
         def.typ.collect_tvars_through_bounds(&mut named);
         named.retain(|name, _| !name.starts_with('_'));
-        let closing = match binding_names || !named.is_empty() {
-            true => Closing::Scheme { mark: solving(|s| s.mark()), named: binding_names },
+        let declared: LPooled<Vec<TVar>> =
+            named.values().filter(|tv| tv.level() == def.level).cloned().collect();
+        if !binding_names && !eta && !declared.is_empty() {
+            let first = declared.iter().map(|tv| tv.name.as_str()).min().unwrap();
+            if let Some(param) = first.strip_prefix('#') {
+                bailat!(
+                    spec,
+                    "an unnamed lambda cannot be generic (trait bound on parameter \
+                     `{param}`): bind the lambda with `let`, or write a concrete type"
+                );
+            }
+            bailat!(
+                spec,
+                "a type variable ('{first}) on an unnamed lambda cannot be generalized: \
+                 bind the lambda with `let`, or drop the type variable"
+            );
+        }
+        let closing = match binding_names {
+            true => Closing::Scheme { mark: solving(|s| s.mark()) },
             false => Closing::Inline,
         };
         let at = match closing {
@@ -95,14 +109,11 @@ impl DefGate {
         });
         let rigid = named.values().map(|tv| tv.open_rigid()).collect();
         let declaring = Declaring::enter(named.values().cloned());
-        let declared =
-            named.values().filter(|tv| tv.level() == def.level).cloned().collect();
         ctx.rec_defs.insert(def.id);
         ctx.def_gate_depth += 1;
-        Self {
+        Ok(Self {
             def: def.id,
             depth: def.level.depth(),
-            outer: around,
             _at: at,
             sig: def.typ.clone(),
             faux,
@@ -112,7 +123,7 @@ impl DefGate {
             _declaring: declaring,
             declared,
             closing,
-        }
+        })
     }
 
     /// What the body raised.
@@ -120,19 +131,14 @@ impl DefGate {
         self.faux.raised(ctx)
     }
 
-    /// A definition of its own becomes its scheme; where no binding names
-    /// it, the one instance of that scheme the lambda stands as: its type,
-    /// and its cell for each of the scheme's, by that cell's address.
-    fn close(
-        mut self,
-        ctx: &mut CompileCtx,
-        spec: &Expr,
-    ) -> Result<Option<(Type, AHashMap<usize, TVar>)>> {
+    /// Close the definition: a named definition generalizes to its scheme;
+    /// an unnamed lambda releases its rigid gates and tracks its inline cells.
+    fn close(mut self, ctx: &mut CompileCtx, spec: &Expr) -> Result<()> {
         ctx.def_gate_depth -= 1;
-        let mut stands = None;
         let mut closed = Ok(());
         match self.closing {
             Closing::Inline => {
+                self.rigid.clear();
                 let sig = Type::Fn(self.sig.clone());
                 solving(|s| {
                     for v in bounds::cells_in(&sig) {
@@ -142,50 +148,21 @@ impl DefGate {
                     }
                 });
             }
-            Closing::Scheme { mark, named } => {
-                if named {
-                    ctx.env.with_ide(|ide| self.tell_held(ide, spec))
-                }
+            Closing::Scheme { mark } => {
+                ctx.env.with_ide(|ide| self.tell_held(ide, spec));
                 let sig = Type::Fn(self.sig.clone());
-                let mut generalized: LPooled<Vec<TVar>> = LPooled::take();
-                closed = solving(|s| match named {
-                    true => s.generalize(&ctx.env, &sig, self.depth - 1, mark),
-                    false => s.generalize_collecting(
-                        &ctx.env,
-                        &sig,
-                        self.depth - 1,
-                        mark,
-                        &mut generalized,
-                    ),
-                })
-                .at(spec);
+                closed = solving(|s| s.generalize(&ctx.env, &sig, self.depth - 1, mark))
+                    .at(spec);
                 self.rigid.clear();
                 for tv in self.declared.iter() {
                     solving(|s| s.own(tv));
-                    if !named {
-                        generalized.push(tv.clone());
-                    }
-                }
-                if !named && closed.is_ok() {
-                    let mut copies = AHashMap::default();
-                    let one = solving(|s| {
-                        let one = s.instantiate_into(
-                            &sig,
-                            self.depth - 1,
-                            self.outer,
-                            &mut copies,
-                        );
-                        s.stand_as(&sig, &generalized, &copies);
-                        one
-                    });
-                    stands = Some((one, copies))
                 }
             }
         }
         ctx.rec_defs.remove(&self.def);
         self.faux.close(ctx);
         self.rigid.clear();
-        closed.map(|()| stands)
+        closed
     }
 
     /// Tell the editor the quantifiers the close is about to generalize,
@@ -357,8 +334,7 @@ fn check_defaults(
             let mut node = def.in_signature(ctx, None, |ctx| {
                 compile(ctx, flags, expr.clone(), scope, ExprId::new())
             })?;
-            crate::node::bind::name_value(&mut node, true);
-            let res = judge_default(ctx, flags, scope, def.id, at, &mut node);
+            let res = judge_default(ctx, at, &mut node);
             Ok::<_, anyhow::Error>((node, res))
         })?;
         if let Err(e) = res {
@@ -402,14 +378,7 @@ pub(in crate::node) fn record_trait_ref(env: &Env, t: &Type) {
 
 /// The default `node` of the parameter `at` checked against it, in the
 /// lexical environment the default compiled in.
-fn judge_default(
-    ctx: &mut CompileCtx,
-    flags: BitFlags<CFlag>,
-    scope: &Scope,
-    def_id: LambdaId,
-    at: &FnArgType,
-    node: &mut Node,
-) -> Result<()> {
+fn judge_default(ctx: &mut CompileCtx, at: &FnArgType, node: &mut Node) -> Result<()> {
     node.typecheck0(ctx).and_then(|()| {
         let typ = node.typ().clone();
         // the default's own type is what a call that leaves the label out
@@ -426,38 +395,14 @@ fn judge_default(
         // a parameter whose type a call decides takes the default at each
         // call that leaves the label out, and at no other; over a declared
         // variable, some instance of it has to
-        let target = match (at.typ.has_rigid(), bounds::cells_in(&at.typ).is_empty()) {
+        match (at.typ.has_rigid(), bounds::cells_in(&at.typ).is_empty()) {
             (true, _) => {
                 let target = at.typ.reset_tvars();
                 target.check_contains(&ctx.env, &inst)?;
-                Some(target)
             }
-            (false, false) => None,
+            (false, false) => (),
             (false, true) => {
                 at.typ.check_contains(&ctx.env, &inst)?;
-                Some(at.typ.clone())
-            }
-        };
-        if (ctx.default_check_depth == 0 || ctx.env.kept_impls.len() > 0)
-            && let Some(target) = target
-        {
-            let untouched = crate::node::callsite::check_hidden_defaults_untouched(
-                ctx,
-                flags,
-                scope,
-                node.spec().id,
-                &target,
-                &inst,
-                crate::node::callsite::Narrowing::Copy,
-            )?;
-            if untouched
-                && ctx.default_check_depth == 0
-                && ctx.env.kept_impls.len() == 0
-                && let Some(label) = at.label()
-                && typ.first_open(&|tv| !tv.level().is_generic()).is_none()
-            {
-                ctx.judged_hidden_defaults
-                    .insert((def_id, label.clone()), (target, scope.load.clone()));
             }
         }
         Ok(())
@@ -476,7 +421,7 @@ impl Lambda {
         // its declared type. The defaults are checked first: a call in the
         // body that leaves a label out takes the default its parameter
         // records.
-        let mut gate = DefGate::open(ctx, def, self.named, self.around);
+        let mut gate = DefGate::open(ctx, def, self.named, self.eta, self.around, spec)?;
         let mut table = None;
         let mut captures: LPooled<AHashSet<(ModPath, CompactString)>> = LPooled::take();
         let mut defaults: LPooled<Vec<Node>> = LPooled::take();
@@ -573,20 +518,9 @@ impl Lambda {
             ctx.discard(n)
         }
         let closed = gate.close(ctx, spec);
-        // a lambda that stands as one instance of its scheme reads its
-        // check's types as that instance has them
-        let one = closed.as_ref().ok().and_then(|stands| stands.as_ref());
         if let Some(table) = checked {
-            let table = match one {
-                Some((_, copies)) => SArc::new(table.renamed(copies)),
-                None => table,
-            };
             def.table.set(Tables { table, outer: None })
         }
-        res.and(closed).map(|stands| {
-            if let Some((t, _)) = stands {
-                self.typ = t
-            }
-        })
+        res.and(closed)
     }
 }

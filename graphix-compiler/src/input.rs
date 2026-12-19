@@ -609,11 +609,14 @@ pub fn compile_script(
                 let scratch = script_scratch_env(&ctx.env, scope, sig);
                 let mut filled: LPooled<Vec<ExprId>> = LPooled::take();
                 let mut vals: LPooled<Vec<(ExprId, ArcStr, Type)>> = LPooled::take();
+                let refs: LPooled<Vec<&Expr>> = exprs.iter().collect();
+                let written = node::written_lets(&refs, node::block_top(ctx, scope));
                 let res = expr::declared::declare_vals(
                     sig,
                     exprs,
                     Some(&scratch),
                     !flags.contains(CFlag::NoBuiltins),
+                    |id, name| written.contains(&(id, CompactString::new(name))),
                     |t| script_may_be_trait(&scratch, sig, t),
                     |_, parsed| {
                         Ok(parsed.scope_refs_named(&scope.lexical, &mut LPooled::take()))
@@ -713,7 +716,6 @@ fn compile_top(
             let e = input.refused(ctx, e);
             ctx.declared_returns.clear();
             ctx.declared_vals.clear();
-            ctx.judged_hidden_defaults.clear();
             ctx.drop_deferred();
             if ctx.env.ide.is_lsp() {
                 ctx.partial_env = Some(ctx.env.clone());
@@ -737,7 +739,6 @@ fn compile_top(
         };
     ctx.declared_returns.clear();
     ctx.declared_vals.clear();
-    ctx.judged_hidden_defaults.clear();
     ctx.apply_deferred();
     if fusion_on(flags)
         && !flags.contains(CFlag::CheckOnly)
@@ -1042,7 +1043,6 @@ fn abandon_stmt(
 ) -> anyhow::Error {
     ctx.declared_returns.clear();
     ctx.declared_vals.clear();
-    ctx.judged_hidden_defaults.clear();
     if ctx.env.ide.is_lsp() {
         ctx.partial_env = Some(ctx.env.clone());
     }

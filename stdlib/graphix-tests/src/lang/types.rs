@@ -2604,7 +2604,7 @@ run!(
     default_of_a_declared_variable_outside_the_factory,
     "{ let mk = |z: 'a| { let g = |#d: Array<'a> = [z], y: i64| (d, y); g }; \
        let f = mk(1); let h = mk(\"s\"); \
-       let k: fn(y: i64) -> (Array<string>, i64) = h; \
+       let k: fn(y: i64) -> (Array<string>, i64) = |y| h(y); \
        (f(2), h(3), f(#d: [7], 4), k(5)) }",
     prints(r#"[[[i64:1], i64:2], [["s"], i64:3], [[i64:7], i64:4], [["s"], i64:5]]"#);
     FuseExpect::None
@@ -2639,7 +2639,7 @@ run!(
     default_lambda_names_the_factorys_variable,
     "{ let mk = |z: 'a| -> 'a { let g = |#d: fn(q: i64) -> 'a = |q: i64| -> 'a z, y: i64| d(y); \
        g(1) }; \
-       let mk2 = |z: 'a| -> 'a { let g = |#d: fn(q: i64) -> 'a = |#e: 'a = z, q: i64| e, y: i64| \
+       let mk2 = |z: 'a| -> 'a { let g = |#d: fn(q: i64) -> 'a = { let f = |#e: 'a = z, q: i64| e; |q: i64| f(q) }, y: i64| \
        d(y); g(1) }; \
        let mk3 = |z: 'a| -> 'a { let g = |#d: 'a = { let v: 'a = z; v }, y: i64| d; g(1) }; \
        (mk(1), mk(\"s\"), mk2(2), mk2(\"t\"), mk3(3), mk3(\"u\")) }",
@@ -2647,14 +2647,14 @@ run!(
 );
 run!(
     default_lambda_names_the_factorys_variable_outside_it,
-    "{ let mk = |z: 'a| { let g = |#d: fn(q: i64) -> 'a = |#e: 'a = z, q: i64| e, y: i64| d(y); \
+    "{ let mk = |z: 'a| { let g = |#d: fn(q: i64) -> 'a = { let f = |#e: 'a = z, q: i64| e; |q: i64| f(q) }, y: i64| d(y); \
        g }; \
        let f = mk(1); let h = mk(\"s\"); (f(2), h(3)) }",
     prints(r#"[i64:1, "s"]"#); FuseExpect::None
 );
 run!(
     default_lambda_names_the_factorys_variable_at_the_instance,
-    "{ let mk = |z: 'a| { let g = |#d: fn(q: i64) -> 'a = |#e: 'a = z, q: i64| e, y: i64| d(y); \
+    "{ let mk = |z: 'a| { let g = |#d: fn(q: i64) -> 'a = { let f = |#e: 'a = z, q: i64| e; |q: i64| f(q) }, y: i64| d(y); \
        g }; \
        let f = mk(1); let r: string = f(2); r }",
     refused("string does not contain i64"); FuseExpect::None
@@ -3016,11 +3016,15 @@ const DEFAULTED_LABEL: &str = r#"{
   let a: Array<fn(?#x: i64) -> i64> = [f];
   0
 }"#;
-const DEFAULTED_LABEL_OK: &str = r#"{
+const DEFAULTED_LABEL_HIGHER_ORDER: &str = r#"{
   let g = |#x: i64 = 1| x + 1;
   let a: Array<fn(?#x: i64) -> i64> = [g];
+  0
+}"#;
+const DEFAULTED_LABEL_OK: &str = r#"{
+  let g = |#x: i64 = 1| x + 1;
   let b: Array<fn(#x: i64) -> i64> = [g];
-  array::len(a) + array::len(b)
+  array::len(b)
 }"#;
 const PRODUCT_UNION: &str = r#"{
   let x: [(i64, i64), (string, string)] = (1, "a");
@@ -3290,7 +3294,8 @@ mod unsound_acceptances {
         RIGID_IN_SET => "does not contain",
         RIGID_IN_SET_ARRAY => "does not contain",
         SET_MEMBER_PROBE_BINDS => "does not contain",
-        DEFAULTED_LABEL => "does not contain",
+        DEFAULTED_LABEL => "#x is required",
+        DEFAULTED_LABEL_HIGHER_ORDER => "defaults are only allowed on direct calls (wrap the call in a lambda)",
         PRODUCT_UNION => "does not contain",
         PRODUCT_UNION_VARIANT => "does not contain",
         REF_UNION_PARAMS => "i64 does not contain string",
@@ -3325,7 +3330,7 @@ mod unsound_acceptances {
         RIGID_IN_SET_OK => 1,
         SET_MEMBER_PROBE => 42,
         SET_MEMBER_PROBE_WIDENS => 7,
-        DEFAULTED_LABEL_OK => 2,
+        DEFAULTED_LABEL_OK => 1,
         PRODUCT_UNION_ONE_DIFFERS => 1,
         REF_UNION_SAME_PARAMS => 2,
         DIFF_REF_PARAMS => 1,
@@ -3484,7 +3489,7 @@ run!(comparison_one_type, COMPARISON_ONE_TYPE, |v: Result<&Value>| match v {
 // itself.
 run!(a_nested_signature_names_the_enclosing_variable, r#"{
   let mk = 'a: Number + Singleton |k: 'a| |x: 'a| x + k;
-  let own = 'a: Number |k: 'a| 'a: Any |x: 'a| [x];
+  let own = 'a: Number |k: 'a| { let f = 'a: Any |x: 'a| [x]; f };
   (mk(1)(2), own(1)("s"))
 }"#, prints(r#"[i64:3, ["s"]]"#); FuseExpect::None);
 
@@ -4569,12 +4574,9 @@ run!(
     FuseExpect::Jit
 );
 
-// A lambda no binding names is its one instance, so the variable it
-// declares stands bound in its signature. In an instance of the
-// definition around it the name is still the lambda's, never that
-// definition's variable of the same name.
+// An unnamed lambda cannot declare its own type variable.
 run!(
-    one_instance_lambdas_variable_shadows_in_a_nested_signature,
+    unnamed_quantified_lambda_in_callback_refused,
     r#"{
   let g = |p: 'a, n: i64| {
     let r = array::map([(p, n)], 'a: Any |s: 'a| { let f = |x: 'a| -> 'a x; f(s) });
@@ -4582,47 +4584,7 @@ run!(
   };
   (g("s", 1), g(null, 2))
 }"#,
-    prints(r#"[["s", [["s", i64:1]]], [null, [[null, i64:2]]]]"#);
-    FuseExpect::Jit
-);
-
-run!(
-    one_instance_lambdas_variable_shadows_in_a_body_annotation,
-    r#"{
-  let g = |p: 'a, n: i64| {
-    let r = array::map([n], 'a: Any |s: 'a| { let v: 'a = s; v });
-    (p, r)
-  };
-  (g("s", 1), g(null, 2))
-}"#,
-    prints(r#"[["s", [i64:1]], [null, [i64:2]]]"#);
-    FuseExpect::Jit
-);
-
-run!(
-    one_instance_lambdas_variable_shadows_in_a_default,
-    r#"{
-  let g = |p: 'a, n: i64| {
-    let r = array::map([n], 'a: Any |s: 'a| { let f = |#d: 'a = s, y: i64| d; f(1) });
-    (p, r)
-  };
-  (g("s", 1), g(null, 2))
-}"#,
-    prints(r#"[["s", [i64:1]], [null, [i64:2]]]"#);
-    FuseExpect::Jit
-);
-
-run!(
-    returned_lambdas_variable_shadows_at_a_run_time_bind,
-    r#"{
-  let g = |p: 'a, n: i64| {
-    let mk = |z| 'a: Any |s: 'a| { let f = |x: 'a| -> 'a { let v: 'a = x; v }; f(s) };
-    let h = mk(0);
-    (p, h(n))
-  };
-  (g("s", 1), g(null, 2))
-}"#,
-    prints(r#"[["s", i64:1], [null, i64:2]]"#);
+    refused("a type variable ('a) on an unnamed lambda cannot be generalized");
     FuseExpect::None
 );
 
@@ -4643,25 +4605,6 @@ run!(
 }"#,
     prints(r#"[[i64:1, i64:1], ["w", "w"]]"#);
     FuseExpect::Jit
-);
-
-run!(
-    written_variable_an_enclosing_parameter_decides_in_a_holder,
-    r#"{
-  let outer = |n| {
-    let inner = |m| {
-      let s = (|x| (x, m), |y| [y, n]);
-      let p: (fn(x: string) -> (string, 'm), fn(y: 'n) -> Array<'n>) = s;
-      (s.0(1), p.0("s"), s.1(n), p.1(n))
-    };
-    inner(n)
-  };
-  (outer(1), outer("w"))
-}"#,
-    prints(
-        r#"[[[i64:1, i64:1], ["s", i64:1], [i64:1, i64:1], [i64:1, i64:1]], [[i64:1, "w"], ["s", "w"], ["w", "w"], ["w", "w"]]]"#
-    );
-    FuseExpect::None
 );
 
 run!(
@@ -8221,41 +8164,12 @@ run!(
     FuseExpect::None
 );
 
-// A function something writes is one instance, so a part of its signature left
-// unwritten is a cell outside it, and a declared variable meeting that cell is
-// told the annotation that keeps it the definition's.
+// A written binding is monomorphic, so a lambda bound to it cannot declare
+// type variables.
 run!(
-    a_written_definition_s_unwritten_return_needs_no_annotation,
-    "{ let t = 'a: Number |x: 'a| x; let r = &mut t; t(1) }",
-    prints("i64:1");
-    FuseExpect::None
-);
-
-run!(
-    a_written_definition_s_unwritten_return_holding_it_needs_no_annotation,
-    "{ let t = 'a: Number |x: 'a| [x]; let r = &mut t; t(1) }",
-    prints("[i64:1]");
-    FuseExpect::None
-);
-
-run!(
-    a_written_definition_s_unwritten_parameter_needs_no_annotation,
-    "{ let t = 'a: Number |x: 'a, y| -> bool x == y; let r = &mut t; t(1, 2) }",
-    prints("false");
-    FuseExpect::None
-);
-
-run!(
-    a_written_definition_s_unwritten_parameter_compared_with_another_type_refused,
-    "{ let t = 'a: Number |x: 'a, y| -> bool x == y; let r = &mut t; t(1, \"s\") }",
-    refused("cannot compare i64 with string: neither type holds the other");
-    FuseExpect::None
-);
-
-run!(
-    a_written_definition_with_its_signature_written,
+    a_written_definition_with_declared_tvar_refused,
     "{ let t = 'a: Number + Singleton |x: 'a, y: 'a| -> 'a x + y; let r = &mut t; t(1, 2) }",
-    |v: Result<&Value>| matches!(v, Ok(Value::I64(3)));
+    refused("a type variable ('a) on an unnamed lambda cannot be generalized");
     FuseExpect::None
 );
 
@@ -8495,84 +8409,33 @@ run!(
     FuseExpect::Jit
 );
 
-// A lambda a struct, tuple or array holds keeps its signature generic: a
-// call through it handed a value holding it decides nothing of the
-// signature, so its instance is typed at the call's types.
+// A lambda inside a struct literal is monomorphic, so passing the struct to
+// its own field creates an infinite type.
 run!(
-    holder_of_a_lambda_passed_to_it,
+    holder_of_a_lambda_passed_to_it_is_refused,
     r#"{
   let s = {f: |x| 0};
-  let g = s.f;
-  let t = (|x| 1, 1);
-  let a = [|x| 2];
-  (s.f(s), s.f([s]), s.f({a: s}), s.f(s.f), g(s), t.0([t]), a[0]$([a]))
+  s.f(s)
 }"#,
-    prints("[i64:0, i64:0, i64:0, i64:0, i64:0, i64:1, i64:2]");
+    refused("infinite type: a variable holds itself");
     FuseExpect::None
 );
 
-// A binding holding a lambda in a struct, its update, a tuple or an array
-// is a scheme of it, as a let of the lambda is: each read copies the
-// signature, so an annotation, a typed formal, a call handed the holder or
-// a bound settled to ⊥ decides nothing of the definition, and every call
-// is typed at its own types.
-run!(
-    holder_reads_copy_its_signatures,
-    r#"{
-  let s = {f: |x| x == x};
-  let g = {f: 'a: Concrete |x: 'a| -> 'a x};
-  let t = (|x| x, 0);
-  let fs = [|x| x];
-  let w = {s with f: |y| y == y};
-  let h = |p| 0;
-  let k = |p: (fn(x: i64) -> i64, i64)| p.0(p.1);
-  let a: {f: fn(x: i64) -> i64} = g;
-  let b: Array<fn(x: i64) -> i64> = fs;
-  let c: {f: fn(x: string) -> bool} = w;
-  (s.f(s.f), s.f(s), h(s), s.f(1), g.f("g"), a.f(1), t.0("t"), k(t),
-   fs[0]$("f"), b[0]$(2), w.f(w), w.f(3), c.f("c"))
-}"#,
-    prints(r#"[true, true, i64:0, true, "g", i64:1, "t", i64:0, "f", i64:2, true, true, true]"#);
-    FuseExpect::None
-);
-
-/// A holder an earlier input made stays a scheme: a later input's
-/// annotation of it decides nothing for the earlier input's calls.
+/// A struct literal holding a lambda is monomorphic: its open type variable
+/// settles when its input ends, refusing a later input's call.
 #[tokio::test(flavor = "current_thread")]
-async fn holder_of_an_earlier_input_stays_generic() -> Result<()> {
+async fn holder_of_an_earlier_input_settles_monomorphic() -> Result<()> {
     use arcstr::ArcStr;
     use graphix_package_core::testing::init;
     let (tx, _rx) = tokio::sync::mpsc::channel(1000);
     let ctx = init(tx, crate::TEST_REGISTER).await?;
     let _s = ctx.rt.compile(ArcStr::from("let s = {f: |x| x}")).await?;
-    let _n = ctx.rt.compile(ArcStr::from("let n = s.f(1)")).await?;
-    let t = "let t: {f: fn(x: string) -> string} = s";
-    let _t = ctx.rt.compile(ArcStr::from(t)).await?;
-    let _m = ctx.rt.compile(ArcStr::from("let m = s.f(2)")).await?;
+    let e = ctx.rt.compile(ArcStr::from("let n = s.f(1)")).await.unwrap_err();
+    let msg = format!("{e:#}");
+    assert!(msg.contains("settled when its input ended"), "{msg}");
     ctx.shutdown().await;
     Ok(())
 }
-
-// A destructuring let that writes one of its names reads each holder in its
-// value as a copy: the written name's writer or annotation decides nothing
-// of what the holder's other reads share.
-run!(
-    holder_destructured_beside_a_written_name,
-    r#"{
-  let s = {f: |x| x};
-  let v = s.f("x");
-  let (a, b) = (s, s);
-  let {c, d} = {c: s, d: 0};
-  let ((e, i), k) = ((s, 1), 0);
-  a <- never<{f: fn(x: i64) -> i64}>();
-  c <- never<{f: fn(x: bool) -> bool}>();
-  e <- never<{f: fn(x: f64) -> f64}>();
-  let t: {f: fn(x: i64) -> i64} = a;
-  (v, t.f(1), b.f("b"), c.f(true), d, e.f(1.5), i, k, s.f(2))
-}"#,
-    prints(r#"["x", i64:1, "b", true, i64:0, f64:1.5, i64:1, i64:0, i64:2]"#);
-    FuseExpect::None
-);
 // A holder's value reads each binding once: what a call in one part decides
 // of the copy holds for the others.
 run!(
@@ -8689,7 +8552,7 @@ run!(
   };
   g(1)
 }"#,
-    refused("infinite type: a variable holds itself");
+    refused("infinite type: a value here would hold a value of its own type");
     FuseExpect::None
 );
 
@@ -11335,7 +11198,8 @@ run!(
     field_read_keeps_a_signature_union_of_functions_over_its_variables,
     r#"{
   type F2<'p, 'q> = [fn(q: 'p) -> i64, fn(q: 'q) -> i64];
-  let s = {fld: |y: 'a, z: 'b, x: F2<'a, 'b>| (x, y, z)};
+  let f = |y: 'a, z: 'b, x: F2<'a, 'b>| (x, y, z);
+  let s = {fld: f};
   let r = s.fld(1, "s", |q: i64| 0);
   (r.1, r.2)
 }"#,
@@ -11346,7 +11210,8 @@ run!(
     field_read_of_a_signature_union_of_functions_with_the_union_first,
     r#"{
   type F2<'p, 'q> = [fn(q: 'p) -> i64, fn(q: 'q) -> i64];
-  let s = {fld: |x: F2<'a, 'b>, y: 'a, z: 'b| (x, y, z)};
+  let f = |x: F2<'a, 'b>, y: 'a, z: 'b| (x, y, z);
+  let s = {fld: f};
   let j = s.fld;
   let r = j(|q: i64| 0, 1, "s");
   (r.1, r.2)
@@ -11358,7 +11223,8 @@ run!(
     tuple_read_keeps_a_signature_union_of_functions_over_its_variables,
     r#"{
   type F2<'p, 'q> = [fn(q: 'p) -> i64, fn(q: 'q) -> i64];
-  let s = (|y: 'a, z: 'b, x: F2<'a, 'b>| (x, y, z), 1);
+  let f = |y: 'a, z: 'b, x: F2<'a, 'b>| (x, y, z);
+  let s = (f, 1);
   let r = s.0(1, "s", |q: i64| 0);
   (r.1, r.2)
 }"#,
@@ -11384,7 +11250,8 @@ run!(
     field_read_result_of_a_signature_union_of_functions_is_no_one_function,
     r#"{
   type F2<'p, 'q> = [fn(q: 'p) -> i64, fn(q: 'q) -> i64];
-  let s = {fld: |y: 'a, z: 'b, x: F2<'a, 'b>| x};
+  let f = |y: 'a, z: 'b, x: F2<'a, 'b>| x;
+  let s = {fld: f};
   let g = s.fld(1, "s", |q: i64| q + 1);
   g("s")
 }"#,
@@ -11613,13 +11480,14 @@ run!(
   type P<'p, 'q> = [Array<'p>, Array<'q>];
   type Q<'p, 'q> = [Array<'q>, Array<'p>];
   let f = |x0: 'b, x2: F2<'b, 'a>| 0;
+  let f2 = |x0: 'b, x2: G2<'a, 'b>| 0;
   let app_g1 = |k: fn(x0: 'c, x2: G2<'d, 'c>) -> i64, v: 'c, w: 'd| 0;
   let app_g2 = |k: fn(x0: 'c, x2: G2<'c, 'd>) -> i64, v: 'c, w: 'd| 0;
   let pf = |x0: 'b, x2: P<'b, 'a>| 0;
   let app_p = |k: fn(x0: 'c, x2: P<'c, 'd>) -> i64, v: 'c, w: 'd| 0;
   let app_q = |k: fn(x0: 'c, x2: Q<'d, 'c>) -> i64, v: 'c, w: 'd| 0;
   let c = true;
-  let tw = select c { true => f, false => |x0: 'b, x2: G2<'a, 'b>| 0 };
+  let tw = select c { true => f, false => f2 };
   (app_g1(f, 1, "s"), app_g2(f, 1, "s"), app_p(pf, 1, "s"), app_q(pf, 1, "s"), tw(1, |q: string| 0))
 }"#,
     prints("[i64:0, i64:0, i64:0, i64:0, i64:0]");
@@ -11664,7 +11532,8 @@ run!(
   type F2<'p, 'q> = [fn(q: 'p) -> i64, fn(q: 'q) -> i64];
   let c = true;
   let f = |x0: 'b, x2: F2<'b, 'a>| 0;
-  let g = select c { true => f, false => |x0: 'b, x2: F2<'a, 'b>| 0 };
+  let h = |x0: 'b, x2: F2<'a, 'b>| 0;
+  let g = select c { true => f, false => h };
   g(1, |q: string| 0)
 }"#,
     prints("i64:0");
@@ -12068,9 +11937,10 @@ run!(
     r#"{
   type P<'p, 'q> = [Array<'p>, Array<'q>];
   let f = |y: 'a, x: P<'a, 'b>| (x, y);
+  let f2 = |y: 'a, x: P<'a, 'b>| (x, y);
   let c = true;
-  let g = select c { true => f, false => |y: 'a, x: P<'a, 'b>| (x, y) };
-  let h = select c { true => |y: 'a, x: P<'a, 'b>| (x, y), false => f };
+  let g = select c { true => f, false => f2 };
+  let h = select c { true => f2, false => f };
   (g(1, ["s"]).1, h("t", [2]).1)
 }"#,
     prints(r#"[i64:1, "t"]"#);
@@ -12080,14 +11950,16 @@ run!(
     select_of_twins_in_composites_of_a_signature_union_under_one_constructor,
     r#"{
   type P<'p, 'q> = [Array<'p>, Array<'q>];
+  let f1 = |y: 'a, x: P<'a, 'b>| (x, y);
+  let f2 = |y: 'a, x: P<'a, 'b>| (x, y);
   let c = true;
   let s = select c {
-    true => {fld: |y: 'a, x: P<'a, 'b>| (x, y), n: 1},
-    false => {fld: |y: 'a, x: P<'a, 'b>| (x, y), n: 2}
+    true => {fld: f1, n: 1},
+    false => {fld: f2, n: 2}
   };
   let t = select c {
-    true => (|y: 'a, x: P<'a, 'b>| (x, y), 1),
-    false => (|y: 'a, x: P<'a, 'b>| (x, y), "s")
+    true => (f1, 1),
+    false => (f2, "s")
   };
   (s.fld(1, ["s"]).1, t.0("t", [2]).1)
 }"#,
@@ -12100,9 +11972,11 @@ run!(
   type P<'p, 'q> = [Array<'p>, Array<'q>];
   let c = true;
   let h = |v, w| {
+    let f1 = |y: 'a, x: P<'a, 'b>| (x, y);
+    let f2 = |y: 'a, x: P<'a, 'b>| (x, y);
     let g = select c {
-      true => |y: 'a, x: P<'a, 'b>| (x, y),
-      false => |y: 'a, x: P<'a, 'b>| (x, y)
+      true => f1,
+      false => f2
     };
     g(v, w)
   };
@@ -12116,7 +11990,8 @@ run!(
     r#"{
   type P<'p, 'q> = [Array<'p>, Array<'q>];
   let f = |y: 'a, x: P<'a, 'b>| (x, y);
-  let fs = [f, f, |y: 'a, x: P<'a, 'b>| (x, y)];
+  let f2 = |y: 'a, x: P<'a, 'b>| (x, y);
+  let fs = [f, f, f2];
   fs[2]$(1, ["s"]).1
 }"#,
     prints("i64:1");
@@ -12131,8 +12006,9 @@ run!(
     r#"{
   type F2<'p, 'q> = [fn(q: 'p) -> i64, fn(q: 'q) -> i64];
   let f = |x0: 'b, x2: F2<'b, 'a>| x0;
+  let f2 = |x0: 'b, x2: F2<'b, 'a>| x0;
   let c = true;
-  let g = select c { true => f, false => |x0: 'b, x2: F2<'b, 'a>| x0 };
+  let g = select c { true => f, false => f2 };
   g(1, |q: string| 0)
 }"#,
     prints("i64:1");
@@ -12144,8 +12020,9 @@ run!(
   type F2<'p, 'q> = [fn(q: 'p) -> i64, fn(q: 'q) -> i64];
   type FA<'p, 'q> = [fn(q: 'p) -> i64, Array<'q>];
   let f = |x0: FA<'b, 'a>, x1: F2<'a, 'b>| (x0, x1);
+  let f2 = |x0: FA<'b, 'a>, x1: F2<'a, 'b>| (x0, x1);
   let c = true;
-  let g = select c { true => f, false => |x0: FA<'b, 'a>, x1: F2<'a, 'b>| (x0, x1) };
+  let g = select c { true => f, false => f2 };
   let r = g([], |q: i64| 0);
   0
 }"#,
@@ -12161,9 +12038,11 @@ run!(
     r#"{
   type P<'p, 'q> = [Array<'p>, Array<'q>];
   let f = |y: 'a, x: P<'a, 'b>| (x, y);
+  let f2 = |y: 'b, x: P<'b, 'a>| (x, y);
+  let f3 = |y: 'm, x: P<'m, 'n>| (x, y);
   let c = false;
-  let g = select c { true => f, false => |y: 'b, x: P<'b, 'a>| (x, y) };
-  let h = select c { true => |y: 'm, x: P<'m, 'n>| (x, y), false => f };
+  let g = select c { true => f, false => f2 };
+  let h = select c { true => f3, false => f };
   let k = select c { true => select c { true => f, false => f }, false => f };
   (g(1, ["s"]).1, h("t", [2]).1, k(2, ["u"]).1)
 }"#,
@@ -12175,8 +12054,9 @@ run!(
     r#"{
   type P<'p, 'q> = [Array<'p>, Array<'q>];
   let f = |y: 'a, x: P<'a, 'b>| (x, y);
+  let f2 = |y: 'a, x: P<'a, 'b>| (x, y);
   let c = false;
-  let t = select c { true => `A(f), false => `B(|y: 'a, x: P<'a, 'b>| (x, y)) };
+  let t = select c { true => `A(f), false => `B(f2) };
   select t { `A(k) | `B(k) => k(1, ["s"]).1 }
 }"#,
     prints("i64:1");
@@ -12187,8 +12067,9 @@ run!(
     r#"{
   type P<'p, 'q> = [Array<'p>, Array<'q>];
   let f = 'a: Number + Singleton |y: 'a, x: P<'a, 'b>| (x, y + y);
+  let f2 = 'a: Number + Singleton |y: 'a, x: P<'a, 'b>| (x, y + y + y);
   let c = false;
-  let g = select c { true => f, false => 'a: Number + Singleton |y: 'a, x: P<'a, 'b>| (x, y + y + y) };
+  let g = select c { true => f, false => f2 };
   g(1, ["s"]).1
 }"#,
     prints("i64:3");
@@ -12199,8 +12080,9 @@ run!(
     r#"{
   type P<'p, 'q> = [Array<'p>, Array<'q>];
   let f = 'a: Number + Singleton |y: 'a, x: P<'a, 'b>| (x, y + y);
+  let f2 = 'a: Number + Singleton |y: 'a, x: P<'a, 'b>| (x, y + y + y);
   let c = false;
-  let g = select c { true => f, false => 'a: Number + Singleton |y: 'a, x: P<'a, 'b>| (x, y + y + y) };
+  let g = select c { true => f, false => f2 };
   g("t", ["s"]).1
 }"#,
     refused("type mismatch Number does not contain string");
@@ -12223,8 +12105,9 @@ run!(
     r#"{
   type P<'p, 'q> = [Array<'p>, Array<'q>];
   let f = 'a: Number + Singleton |y: 'a, x: P<'a, 'b>| (x, y + y);
+  let f2 = 'a: Ordered |y: 'a, x: P<'a, 'b>| (x, y);
   let c = false;
-  let g = select c { true => f, false => 'a: Ordered |y: 'a, x: P<'a, 'b>| (x, y) };
+  let g = select c { true => f, false => f2 };
   g(1, ["s"]).1
 }"#,
     prints("i64:1");
@@ -12235,8 +12118,9 @@ run!(
     r#"{
   type P<'p, 'q> = [Array<'p>, Array<'q>];
   let f = 'a: Int + Singleton |y: 'a, x: P<'a, 'b>| (x, y + y);
+  let f2 = 'a: Float |y: 'a, x: P<'a, 'b>| (x, y);
   let c = false;
-  let g = select c { true => f, false => 'a: Float |y: 'a, x: P<'a, 'b>| (x, y) };
+  let g = select c { true => f, false => f2 };
   g(1, ["s"]).1
 }"#,
     refused("type mismatch Float does not contain i64");
@@ -12247,13 +12131,12 @@ run!(
 // its calls decide: read through a field it keeps its signature's union
 // as well, so another argument decides the member, and an argument both
 // members could take goes to both, as at a call of the instance itself.
-// The literal that holds the function reads its type as that instance
-// (`Solving::stand_as`), never as the scheme beside a copy of itself.
 run!(
     field_read_of_an_instance_keeps_a_signature_union_of_functions_over_its_variables,
     r#"{
   type F2<'p, 'q> = [fn(q: 'p) -> i64, fn(q: 'q) -> i64];
-  let mk = |z| {fld: |y: 'a, z: 'b, x: F2<'a, 'b>| (x, y, z)};
+  let f = |y: 'a, z: 'b, x: F2<'a, 'b>| (x, y, z);
+  let mk = |z| {fld: f};
   let s = mk(0);
   let r = s.fld(1, "s", |q: i64| 0);
   (r.1, r.2)
@@ -12265,7 +12148,8 @@ run!(
     field_read_of_an_instance_gives_an_argument_to_both_members_of_a_signature_union,
     r#"{
   type F2<'p, 'q> = [fn(q: 'p) -> i64, fn(q: 'q) -> i64];
-  let mk = |z| {fld: |x: F2<'a, 'b>| x};
+  let f = |x: F2<'a, 'b>| x;
+  let mk = |z| {fld: f};
   let s = mk(0);
   let r = s.fld(|q: string| 1);
   0
@@ -12277,7 +12161,8 @@ run!(
     field_read_of_an_instance_of_a_signature_union_of_functions_over_one_variable,
     r#"{
   type F2<'p, 'q> = [fn(q: 'p) -> i64, fn(q: 'q) -> i64];
-  let mk = |z| {fld: |x: F2<'a, 'a>| x};
+  let f = |x: F2<'a, 'a>| x;
+  let mk = |z| {fld: f};
   let s = mk(0);
   let r = s.fld(|q: string| 1);
   r("s")
@@ -15772,12 +15657,11 @@ run!(
     written_value_of_two_reads_holds_two_instances,
     r#"{
   let g = |x| x;
-  let h = {f: |x| x};
   let p = (|x: i64| x, |x: string| x);
   p <- (g, g);
-  let q: ({f: fn(x: i64) -> i64}, {f: fn(x: string) -> string}) = (h, h);
+  let q: (fn(x: i64) -> i64, fn(x: string) -> string) = (g, g);
   q <- never();
-  (p.0(1), p.1("s"), q.0.f(2), q.1.f("a"))
+  (p.0(1), p.1("s"), q.0(2), q.1("a"))
 }"#,
     prints(r#"[i64:1, "s", i64:2, "a"]"#);
     FuseExpect::None
@@ -17851,7 +17735,8 @@ run!(
 run!(
     literal_narrower_than_what_a_bounds_holder_put_a_one_instance_variable_above,
     r#"{
-  let mk = |z| 'a1: ['a2, duration] |x0: 'a1, x2: Array<'a2>| x2;
+  let f = 'a1: ['a2, duration] |x0: 'a1, x2: Array<'a2>| x2;
+  let mk = |z| f;
   let h = mk(0);
   let w0: [null, string] = null;
   let r = h(w0, ["s"]);
@@ -19634,9 +19519,10 @@ run!(
     cyclic_struct_with_polymorphic_lambda_terminates,
     r#"{
     let selected = { x: 0, y: 0 };
+    let f = |x: [`A('a, i64), `A(Array<i64>, string)], d: 'a| -> 'a d;
     let handle = |e: `Up| -> `Stop select e {
         e@ `Up => {
-            selected <- e ~ { selected with y: |x: [`A('a, i64), `A(Array<i64>, string)], d: 'a| -> 'a d };
+            selected <- e ~ { selected with y: f };
             `Stop
         }
     };
@@ -19653,7 +19539,8 @@ run!(
     rigid_quantifier_escape_through_helper_refused,
     r#"{
     let y = never();
-    let g = (|#d = 'b: 'c, 'c: Any |p: 'b, q: 'c| q, _: i64| d)(0);
+    let k = 'b: 'c, 'c: Any |p: 'b, q: 'c| q;
+    let g = (|#d = k, _: i64| d)(0);
     let f = 'a: Any |x| -> 'a (|_: i64| g(y, x))(0);
     let t = f("s");
     y <- 5;
@@ -19669,7 +19556,8 @@ run!(
     covariant_outer_call_discard_keeps_polymorphic_return,
     r#"{
     let y = never();
-    let g = (|#d = 'b: 'c, 'c: Any |p: 'b, q: 'c| q, _: i64| d)(0);
+    let k = 'b: 'c, 'c: Any |p: 'b, q: 'c| q;
+    let g = (|#d = k, _: i64| d)(0);
     let f = 'a: Any |x| -> 'a {
         (|_: i64| g(y, x))(0);
         (|_: i64| x)(0)
@@ -20142,7 +20030,8 @@ run!(
     r#"{
     let outer = array::map([1], |_| {
         let src = [[10, 20]];
-        array::map(src, |c: Collection| cast<Array<i64>>(c))
+        let to_arr = |c: Collection| cast<Array<i64>>(c);
+        array::map(src, to_arr)
     });
     outer
 }"#,
@@ -20266,7 +20155,7 @@ run!(
     let s: string = g("ok");
     s
 }"#,
-    refused("type mismatch");
+    refused("defaults are only allowed on direct calls");
     FuseExpect::None
 );
 
@@ -20323,8 +20212,8 @@ run!(
     };
     (a, b)
 }"#,
-    prints("[i64:6, i64:6]");
-    FuseExpect::Jit
+    refused("defaults are only allowed on direct calls (wrap the call in a lambda)");
+    FuseExpect::None
 );
 
 run!(
@@ -20342,23 +20231,28 @@ run!(
     };
     (a, b)
 }"#,
-    prints("[i64:8, i64:8]");
-    FuseExpect::Jit
+    refused("defaults are only allowed on direct calls (wrap the call in a lambda)");
+    FuseExpect::None
 );
 
 run!(
-    unannotated_param_optional_labeled_fn_and_contravariant_arg,
+    unannotated_param_optional_labeled_fn_refused,
     r#"{
     let h1 = |g| g(2) + g(#d: 3, 2);
-    let h2 = |g| g(#d: 3, 2) + g(2);
     let opt = |#d: i64 = 1, x: i64| d + x;
-    let wide = select (1, |#d: i64 = 1, x: [i64, string]| d) {
-        (k, g) => g(k) + g(#d: 3, "hi")
-    };
-    (h1(opt), h2(opt), wide)
+    h1(opt)
 }"#,
-    prints("[i64:8, i64:8, i64:4]");
-    FuseExpect::Jit
+    refused("defaults are only allowed on direct calls (wrap the call in a lambda)");
+    FuseExpect::None
+);
+
+run!(
+    required_label_fn_bound_in_select_contravariant_arg,
+    r#"select (1, |#d: i64 = 1, x: [i64, string]| d) {
+        (k, g) => g(#d: 1, k) + g(#d: 3, "hi")
+    }"#,
+    is(Value::I64(4));
+    FuseExpect::None
 );
 
 run!(

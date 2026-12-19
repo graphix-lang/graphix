@@ -63,13 +63,13 @@ body's (`-> {n: i64}`). Another variable is not that variable either:
 there the body must change and the refusal names no return type.
 
 ```graphix,cases
-no "drop `-> 'a`, or write the body's type, `-> i64`" 'a: Number |x: 'a| -> 'a 1
-no "drop `-> 'a`, or write the body's type, `-> { n: i64 }`" 'a: {n: i64} |s: 'a| -> 'a {s with n: s.n + 1}
-ok 'a: {n: i64} |s: 'a| {s with n: s.n + 1}
-ok 'a: {n: i64} |s: 'a| -> {n: i64} {s with n: s.n + 1}
-no "drop `-> 'a`, or write the body's type, `-> i64`" |x: 'a| -> 'a 1
-no "drop `-> 'a`, or write the body's type, `-> 'b`" |x: 'a, y: 'b| -> 'a y
-ok |x: 'a, y: 'b| -> 'b y
+no "drop `-> 'a`, or write the body's type, `-> i64`" let f = 'a: Number |x: 'a| -> 'a 1; f
+no "drop `-> 'a`, or write the body's type, `-> { n: i64 }`" let f = 'a: {n: i64} |s: 'a| -> 'a {s with n: s.n + 1}; f
+ok let f = 'a: {n: i64} |s: 'a| {s with n: s.n + 1}; f
+ok let f = 'a: {n: i64} |s: 'a| -> {n: i64} {s with n: s.n + 1}; f
+no "drop `-> 'a`, or write the body's type, `-> i64`" let f = |x: 'a| -> 'a 1; f
+no "drop `-> 'a`, or write the body's type, `-> 'b`" let f = |x: 'a, y: 'b| -> 'a y; f
+ok let f = |x: 'a, y: 'b| -> 'b y; f
 no "does not contain i64" trait T { val m: fn<'b: Number>(self, x: 'b) -> 'b }; impl T for i64 { let m = |s, x| 1 }; T::m(1, 2)
 ```
 
@@ -80,7 +80,7 @@ of the bound's type it is a value of the bound.
 ```graphix,cases
 ok let m = 'b: Number |s: i64, f: fn(x: i64) -> 'b| -> 'b f(s); let r: f64 = m(3, |x| 1.5); r
 ok trait T { val m: fn<'b: [i64, null]>(self, f: fn(x: self) -> 'b) -> 'b }; impl T for i64 { let m = |s, f| f(s) }; let r: i64 = T::m(3, |x| x + 1); r
-no "drop `-> 'b`, or write the body's type, `-> [i64, null]`" 'b: [i64, null] |s: i64, f: fn(x: i64) -> 'b| -> 'b { let r: [i64, null] = f(s); r }
+no "drop `-> 'b`, or write the body's type, `-> [i64, null]`" let f = 'b: [i64, null] |s: i64, f: fn(x: i64) -> 'b| -> 'b { let r: [i64, null] = f(s); r }; f
 ```
 
 An unannotated parameter the declared result takes is of that variable,
@@ -91,7 +91,7 @@ variable as an argument of `x: 'e` does.
 ok let f = |x: 'e, c: bool, a, b| -> 'e select c { true => a, false => b }; f(1, true, 2, 3)
 ok let f = |x: 'e, c: bool, a, b| -> 'e select c { true => a, false => b }; f(1, true, 2, "s")
 no "i64 does not contain string" let f = |x: 'e, c: bool, a, b| -> 'e select c { true => a, false => b }; let r: i64 = f(1, true, 2, "s"); r
-no "drop `-> 'e`, or write the body's type" |x: 'e, c: bool, a| -> 'e select c { true => a, false => 1 }
+no "drop `-> 'e`, or write the body's type" let f = |x: 'e, c: bool, a| -> 'e select c { true => a, false => 1 }; f
 ```
 
 ## What a call decides
@@ -155,9 +155,9 @@ ok type P<'p, 'q> = [Array<'p>, Array<'q>]; let f = |x: P<'a, 'b>, y: 'a, z: 'b|
 ok type P<'p, 'q> = [Array<'p>, Array<'q>]; let f = |y: 'a, z: 'b, x: P<'a, 'b>| x; f(1, "s", [1])
 no "does not contain Array<bool>" type P<'p, 'q> = [Array<'p>, Array<'q>]; let f = |x: P<'a, 'b>, y: 'a, z: 'b| x; f([true], 1, "s")
 ok type P<'p, 'q> = [Array<'p>, Array<'q>]; let f = |x: P<'a, 'b>| -> (Array<'a>, Array<'b>) ([], []); let r: (Array<string>, Array<i64>) = f([1]); r
-ok type F2<'p, 'q> = [fn(q: 'p) -> i64, fn(q: 'q) -> i64]; let mk = |z| {fld: |x: F2<'a, 'b>| x}; let s = mk(0); let r = s.fld(|q: string| 1); 0
-ok type F2<'p, 'q> = [fn(q: 'p) -> i64, fn(q: 'q) -> i64]; let mk = |z| {fld: |x: F2<'a, 'a>| x}; let s = mk(0); let r = s.fld(|q: string| 1); 0
-ok |x: ['a, null]| 1
+ok type F2<'p, 'q> = [fn(q: 'p) -> i64, fn(q: 'q) -> i64]; let h = |x: F2<'a, 'b>| x; let mk = |z| {fld: h}; let s = mk(0); let r = s.fld(|q: string| 1); 0
+ok type F2<'p, 'q> = [fn(q: 'p) -> i64, fn(q: 'q) -> i64]; let h = |x: F2<'a, 'a>| x; let mk = |z| {fld: h}; let s = mk(0); let r = s.fld(|q: string| 1); 0
+ok let f = |x: ['a, null]| 1; f
 ok trait T { val m: fn(self, x: [self, 'a]) -> i64 }; impl T for i64 { let m = |s, x| 0 }; T::m(1, 2)
 ok trait T { val m: fn(self, x: [i64, string]) -> i64 }; impl T for i64 { let m = |s, x: [self, 'c]| 0 }; T::m(1, "q")
 ```
@@ -247,30 +247,30 @@ over one numeric type, and a comparison in such a body is judged at each
 call.
 
 ```graphix,cases
-no "Number does not contain 'c" let f = 'a: Number |x: 'a| -> 'a x; 'c: Any |y: 'c| -> 'c f(y)
-no "Number does not contain 'c" let f = 'a: Number |x: 'a| -> 'a x; 'c: [i64, string] |y: 'c| -> 'c f(y)
-ok let f = 'a: Number |x: 'a| -> 'a x; 'c: Number |y: 'c| -> 'c f(y)
-ok let f = 'a: Number |x: 'a| -> 'a x; 'c: Int |y: 'c| -> 'c f(y)
-no "write 'c: Number" let f = 'a: Number |x: 'a| -> 'a x; |y: 'c| -> 'c f(y)
+no "Number does not contain 'c" let f = 'a: Number |x: 'a| -> 'a x; let g = 'c: Any |y: 'c| -> 'c f(y); g
+no "Number does not contain 'c" let f = 'a: Number |x: 'a| -> 'a x; let g = 'c: [i64, string] |y: 'c| -> 'c f(y); g
+ok let f = 'a: Number |x: 'a| -> 'a x; let g = 'c: Number |y: 'c| -> 'c f(y); g
+ok let f = 'a: Number |x: 'a| -> 'a x; let g = 'c: Int |y: 'c| -> 'c f(y); g
+no "write 'c: Number" let f = 'a: Number |x: 'a| -> 'a x; let g = |y: 'c| -> 'c f(y); g
 no "write 'c: [i64, null]" let g = |x: [i64, null]| x; let f = |y: 'c| g(y); f(1)
 no "write 'c: i64" let g = |x: i64| x; let f = |y: 'c| g(y); f(1)
 ok let g = |x: i64| x; let f = 'c: i64 |y: 'c| g(y); f(1)
 ok let g = |x: i64| x; let f = |y| g(y); f(1)
-no "write 'a: Number + Singleton" 'a: Any |x: 'a, y: 'a| -> 'a x + y
-no "write 'a: Number + Singleton" 'a: Number |x: 'a, y: 'a| -> 'a x + y
-no "write 'a: Number + Singleton" |x: 'a, y: 'a| -> 'a x + y
-ok 'a: Number + Singleton |x: 'a, y: 'a| -> 'a x + y
+no "write 'a: Number + Singleton" let f = 'a: Any |x: 'a, y: 'a| -> 'a x + y; f
+no "write 'a: Number + Singleton" let f = 'a: Number |x: 'a, y: 'a| -> 'a x + y; f
+no "write 'a: Number + Singleton" let f = |x: 'a, y: 'a| -> 'a x + y; f
+ok let f = 'a: Number + Singleton |x: 'a, y: 'a| -> 'a x + y; f
 ok let f = |x, y| x + y; (f(1, 2), f(1.5, 2.5))
-no "must be one type, but the declared variable 'a may differ" 'a: Number + Singleton |x: 'a| -> 'a x + 1
-ok 'a: Number |x: 'a, y: 'a| x < y
-no "add Ordered to the bound of 'a" 'a: Any |x: 'a, y: 'a| x < y
-no "add Discernible to the bound of 'a" 'a: Any |x: 'a, y: 'a| x == y
-no "add Ordered to the bound of 'a" 'a: Any |x: 'a| array::sort([x])
+no "must be one type, but the declared variable 'a may differ" let f = 'a: Number + Singleton |x: 'a| -> 'a x + 1; f
+ok let f = 'a: Number |x: 'a, y: 'a| x < y; f
+no "add Ordered to the bound of 'a" let f = 'a: Any |x: 'a, y: 'a| x < y; f
+no "add Discernible to the bound of 'a" let f = 'a: Any |x: 'a, y: 'a| x == y; f
+no "add Ordered to the bound of 'a" let f = 'a: Any |x: 'a| array::sort([x]); f
 no "add Discernible to the bound of 'c" let f = |x: 'c, y: 'c| x == y; f(1, 2)
 ok let f = 'c: Discernible |x: 'c, y: 'c| x == y; f(1, 2)
 no "add Ordered to the bound of 'c" let f = |x: 'c, y: 'c| x < y; let g = |q: i64| q; f(g, g)
-no "add Discernible to the bound of 'a" 'a: Any |x: 'a, y: 'a| (x, 1) == (y, 1)
-no "add Discernible to the bound of 'a" 'a: Any |x: Array<'a>| uniq(x)
+no "add Discernible to the bound of 'a" let f = 'a: Any |x: 'a, y: 'a| (x, 1) == (y, 1); f
+no "add Discernible to the bound of 'a" let f = 'a: Any |x: Array<'a>| uniq(x); f
 ok let f = |x, y| x == y; (f(1, 2), f("a", "b"))
 no "cannot compare i64 with string" let f = |x, y| x == y; f(1, "s")
 no "must be Ordered here" let f = |x, y| x < y; let g = |q: i64| q; f(g, g)
@@ -352,7 +352,7 @@ no "type variables of its own" |f: fn<'a: Number>(x: 'a) -> 'a| 1
 no "type variables of its own" let g: fn<'a: Number>(x: 'a) -> 'a = |x| x; g(1)
 no "type variables of its own" let f = |g: fn(c: Collection) -> i64| 1; 1
 ok let g = 'a: Number |f: fn(x: 'a) -> 'a, x: 'a| f(x); g(|x| x, 1)
-ok |c: Collection| 1
+ok let f = |c: Collection| 1; f
 no "trait Sh used as a type" type T = Array<Sh>; trait Sh { val m: fn(self) -> i64 }; 0
 no "trait Sh used as a type" trait Sh { val m: fn(self) -> i64 }; type T = Array<Sh>; 0
 ok type T<'a: Sh> = Array<'a>; trait Sh { val m: fn(self) -> i64 }; impl Sh for i64 { let m = |s| 1 }; let v: T<i64> = [1]; v
@@ -360,37 +360,34 @@ ok type T<'a: Sh> = Array<'a>; trait Sh { val m: fn(self) -> i64 }; impl Sh for 
 
 ## What stays generic
 
-A function stays generic only where a binding names it: a `let` of a
-lambda (or of a data literal holding lambdas, below), a `val`, a trait
-method, and a `let` of a generic name or of a field or tuple read of
-one (`let j = s.g`, `let j = t.0`), or of a block whose value is one of
-these (`let f = { let n = 1; |x| x }`). Each read of it is an instance
-of its own. Anything else is one instance, whose variables are what all
-its uses pass between them: a function a call returns (`let h = mk(0)`
-over `let mk = |z| |x| x`), an element bound by a `let` (`let g =
-fs[0]$`), a field of a call's result, a reference (`let r = &f`, then
-`(*r)(1)`) and a binding something writes (`j <- ..`, `&mut j`), with
-whatever a block around it gives by its name (`let f = { let tm = |x| x;
-let r = &mut tm; ..; tm }`: every use of `f` shares the one `tm`). A
-second use at another type widens the variable: `(h(1), h("s"))` checks,
-and `h`'s parameter is an `[i64, string]`. Only a body that takes one
-type refuses it: arithmetic, "cannot compute with [i64, f64]: both
-operands must be one numeric type". Each call of `mk` is an instance of
-its own: `let a = mk(0); let b = mk(0)` takes `a(1)` and `b(1.5)`.
-Whatever holds such an instance beside a generic value is that instance
-too: with `let j = s.f; j <- ..`, a `{s with f: j}`, a `[s, {f: j}]` or
-a `select b { true => s, false => {f: j} }` is `j`'s one type in every
-element and arm, while `s` read by its name stays generic. A select
-arm's name over members that hold lambdas is those lambdas: `select t {
-(r, n) => r.f(v) }` over `({f: |x| x}, 1)` and `({f: |y| y}, "s")` calls
-either one. The result of `|c, a, b| select c { true => a, false => b }`
-over two functions is one function to call, and the argument must fit
-both.
+A function stays generic only where a binding names it directly: a `let`
+or `let rec` of a lambda (`let f = |..| ..`, `let f = c ~ |..| ..`), a
+`let` alias of a generic name (`let g = f`, `let g = c ~ f`), a `val`, or
+a trait method. Each read of it is an instance of its own. Anything else
+is one monomorphic instance, whose variables are what all its uses pass
+between them: a lambda inside a struct, tuple, array, or block, a function
+a call returns (`let h = mk(0)` over `let mk = |z| |x| x`), an element
+bound by a `let` (`let g = fs[0]$`), a field of a struct (`s.g`), a
+reference (`let r = &f`, then `(*r)(1)`), and a binding something writes
+(`j <- ..`, `&mut j`). An unnamed lambda cannot declare type variables
+(`'a`) or trait parameter bounds: bind it with `let` first. A second use
+of a monomorphic instance at another type widens its variable: `(h(1),
+h("s"))` checks, and `h`'s parameter is an `[i64, string]`. Only a body
+that takes one type refuses it: arithmetic, "cannot compute with [i64,
+f64]: both operands must be one numeric type". Each call of `mk` is an
+instance of its own: `let a = mk(0); let b = mk(0)` takes `a(1)` and
+`b(1.5)`. A select arm's name over members that hold lambdas is those
+lambdas: `select t { (r, n) => r.f(v) }` over `({f: |x| x}, 1)` and
+`({f: |y| y}, "s")` calls either one. The result of `|c, a, b| select c {
+true => a, false => b }` over two functions is one function to call, and
+the argument must fit both.
 
 ```graphix,cases
-ok let s = {g: |x| x + x}; let j = s.g; (j(1), j(1.5))
-ok let t = (|x| x + x, 0); let j = t.0; (j(1), j(1.5))
-ok let f = { let n = 1; |x| x + x }; (f(1), f(1.5))
+ok let f = |x| x + x; let j = f; (j(1), j(1.5))
+ok let c = 1; let j = c ~ |x| x + x; (j(1), j(1.5))
+no "cannot compute with [i64, f64]" let s = {g: |x| x + x}; (s.g(1), s.g(1.5))
+no "cannot compute with [i64, f64]" let t = (|x| x + x, 0); (t.0(1), t.0(1.5))
+no "cannot compute with [i64, f64]" let f = { let n = 1; |x| x + x }; (f(1), f(1.5))
 ok let fs = array::map([1], |r| |x| x); let g = fs[0]$; (g(1), g("s"))
 no "cannot compute with [i64, f64]" let fs = array::map([1], |r| |x| x + x); let g = fs[0]$; (g(1), g(1.5))
 no "cannot compute with [i64, f64]" let mk = |z| |x| x + x; let h = mk(0); (h(1), h(1.5))
@@ -399,15 +396,8 @@ no "cannot compute with [i64, f64]" let mk = |z| {f: |x| x + x}; let j = mk(0).f
 ok let f = |x| x; let r = &f; ((*r)(1), (*r)("s"))
 no "cannot compute with [i64, f64]" let f = |x| x + x; let r = &f; ((*r)(1), (*r)(1.5))
 no "cannot compute with [i64, f64]" let f = |x| x + x; let r = &mut f; (f(1), f(1.5))
-no "cannot compute with [i64, f64]" let s = {g: |x| x + x}; let j = s.g; j <- s.g; (j(1), j(1.5))
 no "i64 does not contain string" let f = |x| x; f <- |y: i64| y; f("s")
-ok let f = { let t = sys::net::publish; t }; f(never(), 10)
 ok let f = sys::net::publish; f(never(), 10)
-ok let s = {f: |x| x + x}; let j = s.f; j <- s.f; let t = {s with f: j}; (t.f(1), s.f(1.5), s.f(2))
-no "cannot compute with [i64, f64]" let s = {f: |x| x + x}; let j = s.f; j <- s.f; let t = {s with f: j}; (t.f(1), t.f(1.5))
-no "cannot compute with [i64, f64]" let s = {f: |x| x + x}; let j = s.f; j <- s.f; let a = [s, {f: j}]; (a[0]$.f(1), a[1]$.f(1.5))
-no "cannot compute with [i64, f64]" let s = {f: |x| x + x}; let j = s.f; j <- s.f; let p = |b| select b { true => s, false => {f: j} }; (p(true).f(1.5), p(false).f(1))
-ok let s = {f: |x| x}; let j = s.f; let p = |b| select b { true => s, false => {f: j} }; (p(true).f("s"), p(false).f(1))
 ok let k = |v| { let t = select v > 0 { true => ({f: |x| x}, 1), false => ({f: |y| y}, "s") }; select t { (r, n) => r.f(v) } }; (k(2), k(-2))
 ok let pick = |c, a, b| select c { true => a, false => b }; let f = |x: i64| x; let g = |x: i64| x + 1; pick(false, f, g)(1)
 no "string does not contain i64" let pick = |c, a, b| select c { true => a, false => b }; pick(false, |x: i64| x, |x: string| x)(1)
@@ -427,7 +417,7 @@ no "Any has no field x" let f = 'a: Any |a: 'a| a.x; f({x: 1})
 ok let f = 'a: {x: i64} |a: 'a| a.x; f({x: 1})
 ok let f = 'a: (i64, i64) |a: 'a| a.0; f((1, 2))
 ok let f = 'a: {x: i64}, 'b: {x: i64} |c: bool, a: 'a, b: 'b| (select c { true => a, false => b }).x; f(true, {x: 1}, {x: 2})
-no "has no field x" 'a: {x: i64}, 'b: {y: i64} |c: bool, a: 'a, b: 'b| (select c { true => a, false => b }).x
+no "has no field x" let f = 'a: {x: i64}, 'b: {y: i64} |c: bool, a: 'a, b: 'b| (select c { true => a, false => b }).x; f
 ```
 
 A message prints one instance's function type without the `fn<'a: ..>`
@@ -439,34 +429,27 @@ for a generic binding alone; one instance nothing has called stands at
 its variable's bound (`fn(x: Number) -> Number`), `_` with none.
 
 ```graphix,cases
-no "does not contain fn(x: 'a: unbound within Number) -> 'a: unbound within Number" let mk = |z| 'a: Number |x: 'a| -> 'a x; let h = mk(0); let n: i64 = h; n
+no "does not contain fn(x: 'a: unbound within Number) -> 'a: unbound within Number" let id = 'a: Number |x: 'a| -> 'a x; let mk = |z| id; let h = mk(0); let n: i64 = h; n
 no "does not contain fn(x: string) -> string" let mk = |z| |x| x; let h = mk(0); let r = h("s"); let n: i64 = h; n
 no "does not contain fn(x: [i64, string]) -> [i64, string]" let mk = |z| |x| x; let h = mk(0); let r = (h(1), h("s")); let n: i64 = h; n
-no "-> 'a: unbound within Number, fn(x: 'a1: unbound within Number) -> 'a1: unbound within Number)" let mk = |z: i64| 'a: Number |x: 'a| -> 'a x; let h = mk(0); let k = mk(1); let n: i64 = (h, k); n
+no "-> 'a: unbound within Number, fn(x: 'a1: unbound within Number) -> 'a1: unbound within Number)" let id = 'a: Number |x: 'a| -> 'a x; let mk = |z: i64| id; let h = mk(0); let k = mk(1); let n: i64 = (h, k); n
 ```
 
 ## Functions in data
 
-A `let` nothing writes that holds lambdas in a struct, tuple, array or
-other data literal is as generic as a `let` of a lambda: `let s = {f:
-|x| x}` serves `s.f(1)` and `s.f("a")`, and an annotation of one use
-(`let t: {f: fn(x: i64) -> i64} = s`) decides nothing of the others. A
-`seq` step or a `seqq` request reads `s` as generically as a `let` of
-it, unless the seq writes `s`. A `let` nothing writes or annotates reads
-`s` once in its value, wherever it reads it: in `let t = {a: s, b:
-k(s)}`, a `k` taking `{f: fn(x: i64) -> i64}` makes `t.a.f` take `i64`
-too, with parentheses around the literal or without. A step is no such
-read: `b: seqq 1 { k(s) }` decides nothing of `t.a.f`.
+A data literal (`{f: |x| x}`, `(|x| x, 0)`, `[|x| x]`) is monomorphic:
+each lambda inside it is one instance shared by all reads of that data
+binding. Bind a function directly with `let f = |..| ..` when you want
+each use to instantiate independently.
 
 ```graphix,cases
-ok let s = {f: |x| x}; let t: {f: fn(x: i64) -> i64} = s; (t.f(1), s.f("a"))
+no "i64 does not contain string" let s = {f: |x| x}; let t: {f: fn(x: i64) -> i64} = s; (t.f(1), s.f("a"))
 ok let t = 1; let s = {f: |x| x}; seq t { (s.f(1), s.f("s")) }
 ok let t = 1; let s = {f: |x| x}; seqq t { (s.f(1), s.f("s")) }
 ok let s = {f: |x| x}; let h = {g: |k| seqq k { (s.f(1), s.f("s")) }}; h.g(1)
 no "cannot compute with [i64, f64]" let t = 1; let s = {f: |x| x + x}; seq t { s <- {f: |x| x + x}; (s.f(1), s.f(1.5)) }
 no "i64 does not contain string" let k = |p: {f: fn(x: i64) -> i64}| 0; let s = {f: |x| x}; let t = {a: s, b: k(s)}; t.a.f("x")
 no "i64 does not contain string" let k = |p: {f: fn(x: i64) -> i64}| 0; let s = {f: |x| x}; let t = ({a: s, b: k(s)}); t.a.f("x")
-ok let k = |p: {f: fn(x: i64) -> i64}| 0; let s = {f: |x| x}; let t = {a: s, b: seqq 1 { k(s) }}; t.a.f("x")
 ```
 
 Lambdas that meet in one value (an array's elements, a select's arms, a
@@ -474,9 +457,10 @@ name an or-pattern's alternatives share, a field read over two struct
 shapes, an optional callback beside a lambda) are one function to call:
 the argument must fit every one's parameter, so `|x| x` beside `|y| y +
 1` takes `i64`. They meet uncalled whatever their types. Each keeps its
-own labeled default: a call that leaves `#d` out passes each its own,
-and one that passes `#d` must suit every body. A function beside itself,
-or beside the same lambda written again, is that function.
+own labeled default when called directly: a direct call that leaves `#d`
+out passes each its own, and one that passes `#d` must suit every body. A
+function beside itself, or beside another bound generic function, is that
+function.
 
 ```graphix,cases
 ok let g = |cb: [fn(x: i64) -> i64, null], b: bool| { let h = select b { true => cb, false => |x| x + 1 }; select h { null as _ => 0, f => f(2) } }; g(null, false)
@@ -490,7 +474,7 @@ no "string does not contain i64" let t = [|x| x, |w| w, |y: i64| y + 1, |z: stri
 ok let fs = [|#d = 1, x: i64| d + x, |#d = "q", x: i64| x]; fs[0]$(7)
 no "i64 does not contain string" let fs = [|#d = 1, x: i64| d + x, |#d = "q", x: i64| x]; fs[0]$(#d: "s", 7)
 ok type P<'p, 'q> = [Array<'p>, Array<'q>]; let f = |y: 'a, x: P<'a, 'b>| x; let b = true; let g = select b { true => f, false => f }; g(1, ["s"])
-ok type P<'p, 'q> = [Array<'p>, Array<'q>]; let f = |y: 'a, x: P<'a, 'b>| x; let b = true; let g = select b { true => f, false => |y: 'a, x: P<'a, 'b>| x }; g(1, ["s"])
+ok type P<'p, 'q> = [Array<'p>, Array<'q>]; let f = |y: 'a, x: P<'a, 'b>| x; let f2 = |y: 'a, x: P<'a, 'b>| x; let b = true; let g = select b { true => f, false => f2 }; g(1, ["s"])
 ```
 
 ## Writes to a generic binding
@@ -530,8 +514,8 @@ no "Number does not contain string" let f = 'a: Number |x: 'a| -> 'a x; let g: f
 
 ## Labeled defaults
 
-A lambda's labeled default is its own: a call that leaves the label out
-passes it, and one that passes the label must suit the body. A default
+A lambda's labeled default is its own: a direct call that leaves the label
+out passes it, and one that passes the label must suit the body. A default
 may read an enclosing function's parameter (`|z| { let g = |#d = z, x|
 (d, x); g }`).
 
@@ -539,82 +523,24 @@ may read an enclosing function's parameter (`|z| { let g = |#d = z, x|
 ok let f = |#d = 1, x: i64| cast<string>(d)$; (f(7), f(#d: "s", 7))
 no "i64 does not contain string" let f = |#d = 1, x: i64| d + x; f(#d: "s", 7)
 ok let mk = |z| { let g = |#d = z, x| (d, x); g }; let h = mk(1); (h(2), h(#d: "s", 3))
-ok |z: 'a| { let g = |#d: 'a = z, y: i64| d; g(1) }
+ok let f = |z: 'a| { let g = |#d: 'a = z, y: i64| d; g(1) }; f
 ```
 
-A lambda with a default, returned at a declared type whose label is the
-function's own variable (`-> {cb: fn(?#d: 'z, x: i64) -> string}` over
-`#d = 1`, written out, through a typedef, one function type deeper or
-behind an abstract type's constructor), is refused: a call picks `'z`,
-and the default need not be of it. Write the label's type (`?#d: i64`,
-`W<i64>`, `C<i64>`), give the default the variable's type (`|z: 'z| ..
-#d = z`), or drop the return type. A `let w: W<'p> = ..` annotation
-takes the default as it is, and so does a call's own variable: a
-callback returning such a lambda fits `fn(j: i64) -> fn(?#d: 'z, x: i64)
--> string`.
+Defaulted labels (`?#`) are only omitted on direct calls, and matched only
+at a top-level declaration (`val` or a direct annotated `let`). Passing a
+defaulted-label function where a function type omits the label or keeps it
+optional is refused (wrap the direct call in a lambda); passing it where
+the label is required (`#d`) is allowed because every call supplies it.
 
 ```graphix,cases
-no "write the default's type in the declared type" type W<'z> = {cb: fn(?#d: 'z, x: i64) -> string}; let mk = |j: i64| -> W<'z> {cb: |#d = 1, x: i64| cast<string>(d)$}; mk(0).cb(7)
-ok type W<'z> = {cb: fn(?#d: 'z, x: i64) -> string}; let mk = |j: i64| -> W<i64> {cb: |#d = 1, x: i64| cast<string>(d)$}; mk(0).cb(7)
-ok type W<'z> = {cb: fn(?#d: 'z, x: i64) -> string}; let mk = |z: 'z| -> W<'z> {cb: |#d = z, x: i64| cast<string>(d)$}; mk("s").cb(7)
-no "write the default's type in the declared type" let mk = |j: i64| -> {cb: fn(?#d: 'z, x: i64) -> string} {cb: |#d = 1, x: i64| cast<string>(d)$}; mk(0).cb(7)
+no "defaults are only allowed on direct calls" type W<'z> = {cb: fn(?#d: 'z, x: i64) -> string}; let mk = |j: i64| -> W<'z> {cb: |#d = 1, x: i64| cast<string>(d)$}; mk(0).cb(7)
+no "defaults are only allowed on direct calls" let f = |#d = 1, x: i64| d + x; let apply = |g: fn(x: i64) -> i64| g(7); apply(f)
+ok let f = |#d = 1, x: i64| d + x; let apply = |g: fn(x: i64) -> i64| g(7); apply(|x| f(x))
+ok let f = |#d = 1, x: i64| d + x; let apply = |g: fn(#d: i64, x: i64) -> i64| g(#d: 2, 7); apply(f)
+ok let f: fn(?#d: i64, x: i64) -> i64 = |#d = 1, x: i64| d + x; (f(7), f(#d: 2, 7))
 ok let mk = |j: i64| {cb: |#d = 1, x: i64| cast<string>(d)$}; mk(0).cb(#d: "s", 7)
-ok type W<'z> = {cb: fn(?#d: 'z, x: i64) -> string}; let w: W<'p> = {cb: |#d = 1, x: i64| cast<string>(d)$}; w.cb(#d: "s", 7)
-no "write the default's type in the declared type" type W<'z> = {cb: fn(?#d: 'z, x: i64) -> string}; let mk = |j: i64| -> fn(k: i64) -> W<'z> |k: i64| {cb: |#d = 1, x: i64| cast<string>(d)$}; mk(0)(0).cb(7)
-no "C<'z> does not contain" type C<'z> = Abstract<fn(?#d: 'z, x: i64) -> string>; let mk = |j: i64| -> C<'z> C(|#d = 1, x: i64| cast<string>(d)$); mk(0).0(7)
-ok type C<'z> = Abstract<fn(?#d: 'z, x: i64) -> string>; let mk = |j: i64| -> C<i64> C(|#d = 1, x: i64| cast<string>(d)$); mk(0).0(7)
-ok type C<'z> = Abstract<fn(?#d: 'z, x: i64) -> string>; let c = C(|#d = 1, x: i64| cast<string>(d)$); c.0(7)
-ok let app = |f: fn(j: i64) -> fn(?#d: 'z, x: i64) -> string| f(0)(7); app(|j: i64| |#d = 1, x: i64| cast<string>(d)$)
-```
-
-A binding's written function type holds every default written to it:
-`let v: fn(?#d: string, x: i64) -> string` refuses a write of `#d = 1`.
-Write the label wide enough for every default (`?#d: [i64, string]`), or
-as a variable (`?#d: 'q`), which is the union of them. A write through a
-parameter's `&mut fn(?#d: 'a, ..)` may
-not decide the function's own `'a`: write the label's type (`?#d: i64`),
-or the default's beside it (`?#d: 'a = i64`).
-
-```graphix,cases
-ok let v: fn(?#d: 'q, x: i64) -> string = never(); v <- |#d = "q", x: i64| cast<string>(d)$; v(7)
-ok let v: fn(?#d: 'q, x: i64) -> string = |#d = "a", x: i64| cast<string>(d)$; let t = 1; v <- t ~ |#d = 1, x: i64| cast<string>(d)$; v(7)
-no "write the default's type in the declared type" let v: fn(?#d: string, x: i64) -> string = |#d = "a", x: i64| cast<string>(d)$; let t = 1; v <- t ~ |#d = 1, x: i64| cast<string>(d)$; v(7)
-ok let v: fn(?#d: [i64, string], x: i64) -> string = |#d = "a", x: i64| cast<string>(d)$; let t = 1; v <- t ~ |#d = 1, x: i64| cast<string>(d)$; v(7)
-ok let j = 0; let o: [fn(?#d: [i64, string], x: i64) -> string, null] = select j { 0 => |#d = 1, x: i64| cast<string>(d)$, _ => null }; let t = 1; o <- t ~ |#d = "q", x: i64| cast<string>(d)$; select o { null as _ => "n", f => f(7) }
-no "write the default's type in the declared type" |r: &mut fn(?#d: 'a, x: i64) -> string, t: Any| { *r <- t ~ |#d = 1, x: i64| cast<string>(d)$; null }
-ok |r: &mut fn(?#d: i64, x: i64) -> string, t: Any| { *r <- t ~ |#d = 1, x: i64| cast<string>(d)$; null }
-ok |r: &mut fn(?#d: 'a = i64, x: i64) -> string, t: Any| { *r <- t ~ |#d = 1, x: i64| cast<string>(d)$; null }
-```
-
-A labeled default that raises (`#d = e?`) raises at each call that omits
-it, so a written function type that hides the label or makes it optional
-must declare what it raises: a typedef or written return type over `|#d
-= error(`E)?, x: i64|` is refused until it writes `throws
-Error<ErrChain<`E>>`. With no return type written nothing is needed. A
-default that raises through the factory's variables (`k? + j?` over
-`Result<i64, 'e>` and `Result<i64, 'f>`) needs a written `throws` that
-holds every one, `Error<ErrChain<['e, 'f]>>`.
-
-```graphix,cases
-no "W does not contain" type W = fn(?#d: i64, x: i64) -> i64; let mk = |k: i64| -> W |#d = error(`E)?, x: i64| d + x; mk(0)(7)
-no "does not contain Error<ErrChain<`E>>" let mk = |k: i64| -> fn(x: i64) -> i64 |#d = error(`E)?, x: i64| d + x; mk(0)(7)
-ok type W = fn(?#d: i64, x: i64) -> i64 throws Error<ErrChain<`E>>; let mk = |k: i64| -> W |#d = error(`E)?, x: i64| d + x; { catch(e) 0; mk(0)(7) }
 ok let mk = |k: i64| |#d = error(`E)?, x: i64| d + x; { catch(e) 0; mk(0)(7) }
 ok let mk = |k: Result<i64, 'e>| |#d = k?, x: i64| d + x; { catch(e) 0; mk(error(`E))(7) }
-ok let mk = |k: Result<i64, 'e>| -> fn(?#d: i64, x: i64) -> i64 throws Error<ErrChain<'e>> |#d = k?, x: i64| d + x; { catch(e) 0; mk(error(`E))(7) }
-no "does not contain 'f" let mk = |k: Result<i64, 'e>, j: Result<i64, 'f>| -> fn(?#d: i64, x: i64) -> i64 throws Error<ErrChain<'e>> |#d = k? + j?, x: i64| d + x; { catch(e) 0; mk(error(`E), 1)(7) }
-ok let mk = |k: Result<i64, 'e>, j: Result<i64, 'f>| -> fn(?#d: i64, x: i64) -> i64 throws Error<ErrChain<['e, 'f]>> |#d = k? + j?, x: i64| d + x; { catch(e) 0; mk(error(`E), 1)(7) }
-```
-
-A labeled default that holds a function is judged as that function
-written at the call is: where the call leaves the outer label out, the
-inner function must fit the label's type as the call's arguments left
-it. Pass the outer label where it does not.
-
-```graphix,cases
-ok let f = |#w: fn(?#d: 'z, x: i64) -> string = |#d = 1, x: i64| cast<string>(d)$, x: i64| w(x); f(7)
-no "the default of #w is passed here, where the call leaves #w out" let f = |#w: fn(?#d: 'z, x: i64) -> string = |#d = 1, x: i64| "[d + 1]", y: 'z, x: i64| w(#d: y, x); f("q", 7)
-ok let f = |#w: fn(?#d: 'z, x: i64) -> string = |#d = 1, x: i64| "[d + 1]", y: 'z, x: i64| w(#d: y, x); f(#w: |#d = "s", x: i64| cast<string>(d)$, "q", 7)
 ```
 
 ## Abstract comparisons

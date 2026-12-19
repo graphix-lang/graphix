@@ -61,8 +61,8 @@ run!(
     late_bind_multi_json,
     r#"{
     let apply = |f: fn(x: [string, bytes]) -> Result<i64, json::ReadError>, data| f(data);
-    let a: i64 = apply(json::read, json::write_str(42)$)?;
-    let b: i64 = apply(json::read, json::write_str(42)$)?;
+    let a: i64 = apply(|x| json::read(x), json::write_str(42)$)?;
+    let b: i64 = apply(|x| json::read(x), json::write_str(42)$)?;
     a + b
 }"#,
     |v: Result<&Value>| { matches!(v, Ok(Value::I64(84))) }; FuseExpect::Jit);
@@ -73,8 +73,8 @@ run!(
     late_bind_mixed_deser,
     r#"{
     let apply = |f: fn(x: bytes) -> Result<i64, [`JsonError(string), `PackError(string), `InvalidCast(string), sys::io::IOError, `Eof]>, data| f(data);
-    let a: i64 = apply(json::read, json::write_bytes(42)$)?;
-    let b: i64 = apply(pack::read, pack::write_bytes(42)$)?;
+    let a: i64 = apply(|x| json::read(x), json::write_bytes(42)$)?;
+    let b: i64 = apply(|x| pack::read(x), pack::write_bytes(42)$)?;
     a + b
 }"#,
     |v: Result<&Value>| { matches!(v, Ok(Value::I64(84))) }; FuseExpect::Jit);
@@ -99,7 +99,7 @@ run!(
     r#"{
     let data = [json::write_str(42)$];
     let results: Array<Result<i64, json::ReadError>> =
-        array::map(data, json::read);
+        array::map(data, |x| json::read(x));
     results[0]
 }"#,
     |v: Result<&Value>| {
@@ -111,7 +111,7 @@ run!(
     hof_map_json_untyped,
     r#"{
     let data = [json::write_str(42)$];
-    let results = array::map(data, json::read);
+    let results = array::map(data, |x| json::read(x));
     results[0]
 }"#,
     refused("the type 'b must be known here, an operation reads it to know what to make: annotate where its result goes"); FuseExpect::None);
@@ -152,15 +152,14 @@ run!(
 }"#,
     |v: Result<&Value>| { matches!(v, Ok(Value::I64(7))) }; FuseExpect::Jit);
 
-// Nested array::map with json::read passed as a bare fn value to the
-// inner map: the annotated result type reaches it through the inner
-// callback's own fn-typed cell.
+// Nested array::map with json::read inside the inner map: the annotated
+// result type reaches it through the nested callbacks.
 run!(
     hof_nested_map_json_read,
     r#"{
     let data = [[json::write_str(1)$, json::write_str(2)$], [json::write_str(3)$]];
     let results: Array<Array<Result<i64, json::ReadError>>> =
-        array::map(data, |x| array::map(x, json::read));
+        array::map(data, |x| array::map(x, |s| json::read(s)));
     let row = results[0]$;
     row[0]$
 }"#,

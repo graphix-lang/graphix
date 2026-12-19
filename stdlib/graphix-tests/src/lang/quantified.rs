@@ -258,7 +258,7 @@ run!(
 
 run!(
     a_functions_result_is_one_instance,
-    "{ let mk = |z| 'a: Number |x: 'a| x; let h = mk(0); (h(1), h(1.5)) }",
+    "{ let id = 'a: Number |x: 'a| x; let mk = |z| id; let h = mk(0); (h(1), h(1.5)) }",
     prints("[i64:1, f64:1.5]");
     FuseExpect::None
 );
@@ -364,8 +364,8 @@ run!(
 );
 
 run!(
-    an_interface_val_implemented_by_a_field_read,
-    prints(r#"[i64:1, "s"]"#),
+    an_interface_val_implemented_by_a_field_read_is_refused,
+    refused("a declared type variable meets a value from outside the definition that declares it"),
     "/test.gx" => r#"
         mod m;
         let result = (m::f(1), m::f("s"))
@@ -624,25 +624,10 @@ run!(
 );
 
 run!(
-    a_holder_with_a_call_part_in_a_seq_step_is_generic,
+    a_holder_in_a_seq_step_is_monomorphic,
     "seq { let s = {g: |x| x, n: str::len(\"ab\")}; (s.g(1) + 1, str::len(s.g(\"s\")), s.n) }",
-    prints("[i64:2, i64:1, i64:2]");
-    FuseExpect::Jit
-);
-
-run!(
-    a_holder_with_a_user_call_part_in_a_seq_step_is_generic,
-    "{ let f = |q| q; seq { let s = {g: |x| x, n: f(2)}; \
-       let a = s.g(1) + 1; let b = str::len(s.g(\"abc\")); (a, b, s.n) } }",
-    prints("[i64:2, i64:3, i64:2]");
-    FuseExpect::Jit
-);
-
-run!(
-    a_holder_with_a_call_part_in_a_seqq_step_is_generic,
-    "seqq 1 { let s = {g: |x| x, n: str::len(\"ab\")}; (s.g(1) + 1, str::len(s.g(\"s\")), s.n) }",
-    prints("[i64:2, i64:1, i64:2]");
-    FuseExpect::Jit
+    refused("type mismatch i64 does not contain string");
+    FuseExpect::None
 );
 
 run!(
@@ -739,9 +724,9 @@ run!(
 );
 
 run!(
-    each_queued_seqq_request_reads_an_outer_holder_generically,
-    "{ let s = {g: |x| x}; \
-       let r = seqq let n = array::iter([1, 2]) { let a = s.g(n); let b = s.g(\"s\"); (a, b, s.g(n * 10)) }; \
+    each_queued_seqq_request_reads_an_outer_function_generically,
+    "{ let g = |x| x; \
+       let r = seqq let n = array::iter([1, 2]) { let a = g(n); let b = g(\"s\"); (a, b, g(n * 10)) }; \
        let acc: Array<(i64, string, i64)> = []; acc <- r ~ array::push(acc, r); \
        select array::len(acc) { 2 => acc, _ => never() } }",
     prints(r#"[[i64:1, "s", i64:10], [i64:2, "s", i64:20]]"#);
@@ -752,19 +737,6 @@ run!(
     an_outer_holder_read_in_a_flushed_seqq_is_generic,
     "{ let s = {g: |x| x}; seqq 1; flush(never(s.g(false))) { let a = s.g(1); (a, s.g(\"s\")) } }",
     prints(r#"[i64:1, "s"]"#);
-    FuseExpect::Jit
-);
-
-// No step calls `s.g`, so the capture stays the request's snapshot: each
-// request reads its own `s.n`, and `s.g` at both types.
-run!(
-    each_queued_seqq_request_snapshots_an_outer_holder_generically,
-    "{ let c = array::iter([1, 2, 3]); let s = {g: |x| x, n: c}; \
-       let i = |f: fn(x: i64) -> i64| 1; let t = |f: fn(x: string) -> string| \"s\"; \
-       let r = seqq let k = c { let w = sys::time::after_idle(duration:30.ms, k); (w, s.n, i(s.g), t(s.g)) }; \
-       let acc: Array<(i64, i64, i64, string)> = []; acc <- r ~ array::push(acc, r); \
-       select array::len(acc) { 3 => acc, _ => never() } }",
-    prints(r#"[[i64:1, i64:1, i64:1, "s"], [i64:2, i64:2, i64:1, "s"], [i64:3, i64:3, i64:1, "s"]]"#);
     FuseExpect::Jit
 );
 
@@ -833,37 +805,11 @@ run!(
 );
 
 run!(
-    two_reads_in_a_holder_are_one_copy_under_parentheses_too,
-    "{ let f = |x| x; let s = ((f, f)); \
-       let w: (fn(x: i64) -> i64, fn(x: string) -> string) = s; 0 }",
-    refused("type mismatch i64 does not contain string");
-    FuseExpect::None
-);
-
-// A function a once-computed part of a holder writes into a binding leaves
-// the holder's level with a parameter of its own, so the binding's type is
-// finite with parentheses around the literal as without them.
-run!(
-    a_function_written_from_a_holders_part_checks_under_parentheses_too,
-    "{ let b = [|x| 1]; let f = |x| { x <- b[0]$; 2 }; \
-       let r = ({ b <- [f]; 0 }, |z| z); let q = (({ b <- [f]; 0 }, |z| z)); \
-       (r.0, q.0) }",
-    prints("[i64:0, i64:0]");
-    FuseExpect::None
-);
-
-run!(
-    a_seqq_step_in_a_holder_decides_nothing_of_the_holders_copy,
+    a_seqq_step_in_a_holder_shares_the_holders_instance,
     "{ let k = |p: {g: fn(x: i64) -> i64}| 0; let s = {g: |x| x}; \
        let t = {a: s, b: seqq 1 { k(s) }}; (t.a.g(\"x\"), t.b) }",
-    prints(r#"["x", i64:0]"#)
-);
-
-run!(
-    a_seq_step_in_a_holder_decides_nothing_of_the_holders_copy,
-    "{ let k = |p: {g: fn(x: f64) -> f64}| p.g(1.5); let s = {g: |x| x + x}; \
-       let t = {a: s, b: seq 1 { k(s) }}; (t.a.g(1), t.b) }",
-    prints("[i64:2, f64:3.]")
+    refused("type mismatch i64 does not contain string");
+    FuseExpect::None
 );
 
 run!(
@@ -1351,34 +1297,29 @@ run!(
 
 run!(
     a_printed_quantifier_is_not_read_for_a_cell_of_its_name,
-    refused_renumbered("val g is declared fn(y: Array<i64>, x: string) -> string but implemented fn<'a1: Number>(y: '_0: unbound within Array<'a: unbound>, x: 'a1: unbound within Number) -> 'a1: unbound within Number: type mismatch Number does not contain string"),
+    refused_renumbered("val g is declared fn(y: Array<i64>, x: string) -> 'u but implemented fn<'a1: Number>(y: '_0: unbound within Array<'a: unbound>, x: 'a1: unbound within Number) -> 'a1: unbound within Number: type mismatch Number does not contain string"),
     "/test.gx" => "mod m; let result = 0",
-    "/test/m.gxi" => "val g: fn(y: Array<i64>, x: string) -> string;",
-    "/test/m.gx" => "let (g, _) = ('a: Number |y, x: 'a| -> 'a { let z = array::len(y); x }, 0)"
+    "/test/m.gxi" => "val g: fn(y: Array<i64>, x: string) -> 'u;",
+    "/test/m.gx" => "let f = 'a: Number |y, x: 'a| -> 'a { let z = array::len(y); x }; let g = f"
+    ; FuseExpect::None
 );
 
 run!(
     a_printed_quantifier_is_renamed_inside_a_binding_too,
-    refused_renumbered("val g is declared fn(y: Array<i64>, x: string) -> string but implemented fn<'a1: Number>(y: '_0: unbound within Array<'a: unbound>, x: 'a1: unbound within Number) -> Array<'a1: unbound within Number>: type mismatch Number does not contain string"),
+    refused_renumbered("val g is declared fn(y: Array<i64>, x: string) -> 'u but implemented fn<'a1: Number>(y: '_0: unbound within Array<'a: unbound>, x: 'a1: unbound within Number) -> Array<'a1: unbound within Number>: type mismatch Number does not contain string"),
     "/test.gx" => "mod m; let result = 0",
-    "/test/m.gxi" => "val g: fn(y: Array<i64>, x: string) -> string;",
-    "/test/m.gx" => "let (g, _) = ('a: Number |y, x: 'a| { let z = array::len(y); [x] }, 0)"
+    "/test/m.gxi" => "val g: fn(y: Array<i64>, x: string) -> 'u;",
+    "/test/m.gx" => "let f = 'a: Number |y, x: 'a| { let z = array::len(y); [x] }; let g = f"
+    ; FuseExpect::None
 );
 
 run!(
     a_printed_quantifier_names_its_cell_inside_a_binding_too,
     refused("but implemented fn<'a: Number>(x: 'a: unbound within Number) -> Array<'a: unbound within Number>:"),
     "/test.gx" => "mod m; let result = 0",
-    "/test/m.gxi" => "val g: fn(x: string) -> string;",
-    "/test/m.gx" => "let (g, _) = ('a: Number |x: 'a| { let z = 1; [x] }, 0)"
-);
-
-run!(
-    an_inner_quantifier_prints_apart_from_an_outer_of_its_name,
-    refused("but implemented fn<'a: Number>(x: 'a: unbound within Number) -> fn<'a1: Number>(y: 'a1: unbound within Number) -> Array<['a: unbound within Number, 'a1: unbound within Number]>:"),
-    "/test.gx" => "mod m; let result = 0",
-    "/test/m.gxi" => "val g: fn(x: string) -> string;",
-    "/test/m.gx" => "let (g, _) = ('a: Number |x: 'a| 'a: Number |y: 'a| [x, y], 0)"
+    "/test/m.gxi" => "val g: fn(x: string) -> 'u;",
+    "/test/m.gx" => "let f = 'a: Number |x: 'a| { let z = 1; [x] }; let g = f"
+    ; FuseExpect::None
 );
 
 // One instance of a function type prints no `fn<..>` header in a message:
@@ -1392,9 +1333,9 @@ run!(
 );
 
 run!(
-    one_read_names_an_inner_variable_apart_from_an_outer_of_its_name,
+    unnamed_inner_quantified_lambda_is_refused,
     "{ let g = 'a: Number |x: 'a| 'a: Number |y: 'a| [x, y]; let h: fn(x: string) -> string = g; h }",
-    refused("type mismatch Number does not contain string");
+    refused("a type variable ('a) on an unnamed lambda cannot be generalized");
     FuseExpect::None
 );
 
@@ -1403,21 +1344,21 @@ run!(
 // decided or not.
 run!(
     two_instances_in_one_printed_type_name_their_variables_apart,
-    "{ let mk = |z: i64| 'a: Number |x: 'a| -> 'a x; let h = mk(0); let k = mk(1); let y = never(); y <- (h, k); let r = y.0(1); let s = y.1(1.5); y <- 1; y }",
+    "{ let id = 'a: Number |x: 'a| -> 'a x; let mk = |z: i64| id; let h = mk(0); let k = mk(1); let y = never(); y <- (h, k); let r = y.0(1); let s = y.1(1.5); y <- 1; y }",
     refused("i64 has no element 0");
     FuseExpect::None
 );
 
 run!(
     two_instances_one_decided_and_an_i64_written_to_one_binding_widen_it,
-    "{ let mk = |z: i64| 'a: Number |x: 'a| -> 'a x; let h = mk(0); let k = mk(1); let r = h(1); let y = never(); y <- (h, k); y <- 1; y }",
+    "{ let id = 'a: Number |x: 'a| -> 'a x; let mk = |z: i64| id; let h = mk(0); let k = mk(1); let r = h(1); let y = never(); y <- (h, k); y <- 1; y }",
     prints("[abstract:, abstract:]");
     FuseExpect::None
 );
 
 run!(
     two_instances_in_one_printed_type_stay_apart_while_one_is_open,
-    "{ let mk = |z: i64| 'a: Number |x: 'a| -> 'a x; let h = mk(0); let k = mk(1); let r = h(1); let y: i64 = never(); y <- (h, k); y }",
+    "{ let id = 'a: Number |x: 'a| -> 'a x; let mk = |z: i64| id; let h = mk(0); let k = mk(1); let r = h(1); let y: i64 = never(); y <- (h, k); y }",
     refused("y is i64 and cannot hold (fn(x: 'a: unbound within Number & i64 above i64) -> 'a: unbound within Number & i64 above i64, fn(x: 'a1: unbound within Number) -> 'a1: unbound within Number)");
     FuseExpect::None
 );
@@ -1425,14 +1366,14 @@ run!(
 // One message prints a cell under one name in each type it shows.
 run!(
     two_instances_and_one_of_them_written_to_one_binding_widen_it,
-    "{ let mk = |z: i64| 'a: Number |x: 'a| -> 'a x; let h = mk(0); let k = mk(1); let r = k(1.5); let y = never(); y <- (h, k); y <- k; y }",
+    "{ let id = 'a: Number |x: 'a| -> 'a x; let mk = |z: i64| id; let h = mk(0); let k = mk(1); let r = k(1.5); let y = never(); y <- (h, k); y <- k; y }",
     prints("[abstract:, abstract:]");
     FuseExpect::None
 );
 
 run!(
     one_message_names_a_cell_alike_in_each_type_it_prints,
-    "{ let mk = |z: i64| 'a: Number |x: 'a| -> 'a x; let h = mk(0); let k = mk(1); let r = k(1.5); let y: i64 = never(); y <- (h, k); y }",
+    "{ let id = 'a: Number |x: 'a| -> 'a x; let mk = |z: i64| id; let h = mk(0); let k = mk(1); let r = k(1.5); let y: i64 = never(); y <- (h, k); y }",
     refused("y is i64 and cannot hold (fn(x: 'a: unbound within Number) -> 'a: unbound within Number, fn(x: 'a1: unbound within Number & f64 above f64) -> 'a1: unbound within Number & f64 above f64); declare y: [i64, (fn(x: 'a) -> 'a, fn(x: f64) -> f64)]");
     FuseExpect::None
 );
@@ -1441,7 +1382,7 @@ run!(
 // one declared name print apart.
 run!(
     an_instance_passed_at_another_type_takes_both,
-    "{ let f = 'a: Number |x: 'a, g: fn(y: 'a) -> 'a| -> 'a g(x); let mk = |z: i64| 'a: Number |x: 'a| -> 'a x; let h = mk(0); let r = h(1); f(1.5, h) }",
+    "{ let f = 'a: Number |x: 'a, g: fn(y: 'a) -> 'a| -> 'a g(x); let id = 'a: Number |x: 'a| -> 'a x; let mk = |z: i64| id; let h = mk(0); let r = h(1); f(1.5, h) }",
     prints("f64:1.5");
     FuseExpect::None
 );
@@ -1450,14 +1391,14 @@ run!(
 // stays its own.
 run!(
     three_instances_and_an_i64_written_to_one_binding_widen_it,
-    "{ let mk = |z: i64| 'a: Number |x: 'a| -> 'a x; let h = mk(0); let k = mk(1); let mk1 = |z: i64| 'a1: Number |x: 'a1| -> 'a1 x; let m = mk1(0); let y = never(); y <- (h, k, m); y <- 1; y }",
+    "{ let id = 'a: Number |x: 'a| -> 'a x; let mk = |z: i64| id; let h = mk(0); let k = mk(1); let id1 = 'a1: Number |x: 'a1| -> 'a1 x; let mk1 = |z: i64| id1; let m = mk1(0); let y = never(); y <- (h, k, m); y <- 1; y }",
     prints("[abstract:, abstract:, abstract:]");
     FuseExpect::None
 );
 
 run!(
     a_name_numbered_apart_takes_no_name_the_type_declares,
-    "{ let mk = |z: i64| 'a: Number |x: 'a| -> 'a x; let h = mk(0); let k = mk(1); let mk1 = |z: i64| 'a1: Number |x: 'a1| -> 'a1 x; let m = mk1(0); let y: i64 = never(); y <- (h, k, m); y }",
+    "{ let id = 'a: Number |x: 'a| -> 'a x; let mk = |z: i64| id; let h = mk(0); let k = mk(1); let id1 = 'a1: Number |x: 'a1| -> 'a1 x; let mk1 = |z: i64| id1; let m = mk1(0); let y: i64 = never(); y <- (h, k, m); y }",
     refused("y is i64 and cannot hold (fn(x: 'a: unbound within Number) -> 'a: unbound within Number, fn(x: 'a2: unbound within Number) -> 'a2: unbound within Number, fn(x: 'a1: unbound within Number) -> 'a1: unbound within Number)");
     FuseExpect::None
 );
@@ -1465,14 +1406,14 @@ run!(
 // One instance held twice is one cell, under one name.
 run!(
     one_instance_twice_and_an_i64_written_to_one_binding_widen_it,
-    "{ let mk = |z: i64| 'a: Number |x: 'a| -> 'a x; let h = mk(0); let y = never(); y <- (h, h); y <- 1; y }",
+    "{ let id = 'a: Number |x: 'a| -> 'a x; let mk = |z: i64| id; let h = mk(0); let y = never(); y <- (h, h); y <- 1; y }",
     prints("[abstract:, abstract:]");
     FuseExpect::None
 );
 
 run!(
     one_instance_twice_in_one_printed_type_keeps_one_name,
-    "{ let mk = |z: i64| 'a: Number |x: 'a| -> 'a x; let h = mk(0); let y: i64 = never(); y <- (h, h); y }",
+    "{ let id = 'a: Number |x: 'a| -> 'a x; let mk = |z: i64| id; let h = mk(0); let y: i64 = never(); y <- (h, h); y }",
     refused("y is i64 and cannot hold (fn(x: 'a: unbound within Number) -> 'a: unbound within Number, fn(x: 'a: unbound within Number) -> 'a: unbound within Number)");
     FuseExpect::None
 );
@@ -1544,58 +1485,10 @@ run!(
     FuseExpect::None
 );
 
-// A header scopes its variable: two generic functions in one printed type
-// each list their own `'a`.
 run!(
-    two_generic_functions_in_one_printed_type_keep_their_headers,
-    refused("but implemented (fn<'a: Number>(x: 'a: unbound within Number) -> 'a: unbound within Number, fn<'a: Number>(y: 'a: unbound within Number) -> 'a: unbound within Number):"),
-    "/test.gx" => "mod m; let result = 0",
-    "/test/m.gxi" => "val p: i64;",
-    "/test/m.gx" => "let (p, _) = (('a: Number |x: 'a| -> 'a x, 'a: Number |y: 'a| -> 'a y), 0)"
-);
-
-// A header's variable takes no name the printed type shows another cell
-// under, its own or one numbered apart: inside the signature the header's
-// variable and the instance it holds read as two.
-run!(
-    a_header_prints_apart_from_an_instance_shown_before_it,
-    refused("but implemented (fn(x: 'a: unbound within Number) -> 'a: unbound within Number, fn<'a1: Number>(x: 'a1: unbound within Number) -> ('a1: unbound within Number, fn(x: 'a: unbound within Number) -> 'a: unbound within Number)):"),
-    "/test.gx" => "mod m; let result = 0",
-    "/test/m.gxi" => "val p: i64;",
-    "/test/m.gx" => "let mk = |z: i64| 'a: Number |x: 'a| -> 'a x; let h = mk(0); let (p, _) = ((h, 'a: Number |x: 'a| (x, h)), 0)"
-);
-
-// A header keeps the name it declares where an instance's variable would
-// number apart to it.
-run!(
-    a_header_keeps_its_name_beside_a_name_numbered_apart,
-    refused("fn(x: 'a2: unbound within Number) -> 'a2: unbound within Number, fn<'a1: Number>(x: 'a1: unbound within Number) -> ('a1: unbound within Number, fn(x: 'a2: unbound within Number) -> 'a2: unbound within Number)):"),
-    "/test.gx" => "mod m; let result = 0",
-    "/test/m.gxi" => "val p: i64;",
-    "/test/m.gx" => "let mk = |z: i64| 'a: Number |x: 'a| -> 'a x; let h = mk(0); let k = mk(1); let (p, _) = ((h, k, 'a1: Number |x: 'a1| (x, k)), 0)"
-);
-
-// A name a header listed stays the header's once its signature ends: a
-// later cell numbered apart takes another.
-run!(
-    a_later_cell_takes_no_name_a_header_listed,
-    refused("val p is declared i64 but implemented (fn(x: 'a: unbound within Number) -> 'a: unbound within Number, fn<'a1: Number>(x: 'a1: unbound within Number) -> 'a1: unbound within Number, fn(x: 'a2: unbound within Number) -> 'a2: unbound within Number): type mismatch i64 does not contain (fn(x: 'a: unbound within Number) -> 'a: unbound within Number, fn(x: 'a1: unbound within Number) -> 'a1: unbound within Number, fn(x: 'a2: unbound within Number) -> 'a2: unbound within Number)"),
-    "/test.gx" => "mod m; let result = 0",
-    "/test/m.gxi" => "val p: i64;",
-    "/test/m.gx" => "let mk = |z: i64| 'a: Number |x: 'a| -> 'a x; let h = mk(0); let (p, _) = ((h, 'a: Number |x: 'a| -> 'a x, mk(1)), 0)"
-);
-
-run!(
-    a_callbacks_lambda_and_an_i64_written_to_one_binding_widen_it,
-    "{ let fs = array::map([1], |r| 'a: Number |x: 'a| -> 'a x); let y = never(); y <- fs; y <- 1; 0 }",
-    prints("i64:0");
-    FuseExpect::None
-);
-
-run!(
-    a_callbacks_lambda_prints_no_header,
-    "{ let fs = array::map([1], |r| 'a: Number |x: 'a| -> 'a x); let y: i64 = never(); y <- fs; 0 }",
-    refused("i64 does not contain Array<'b: unbound above fn(x: 'a: unbound within Number) -> 'a: unbound within Number>");
+    a_callbacks_quantified_lambda_is_refused,
+    "{ let fs = array::map([1], |r| 'a: Number |x: 'a| -> 'a x); 0 }",
+    refused("a type variable ('a) on an unnamed lambda cannot be generalized");
     FuseExpect::None
 );
 
@@ -1615,14 +1508,14 @@ run!(
 
 run!(
     a_function_a_call_returns_and_an_i64_written_to_one_binding_widen_it,
-    "{ let mk = |z| 'a: Number |x: 'a| -> 'a x; let h = mk(0); let y = never(); y <- h; y <- 1; 0 }",
+    "{ let id = 'a: Number |x: 'a| -> 'a x; let mk = |z| id; let h = mk(0); let y = never(); y <- h; y <- 1; 0 }",
     prints("i64:0");
     FuseExpect::None
 );
 
 run!(
     a_function_a_call_returns_prints_no_header,
-    "{ let mk = |z| 'a: Number |x: 'a| -> 'a x; let h = mk(0); let y: i64 = never(); y <- h; 0 }",
+    "{ let id = 'a: Number |x: 'a| -> 'a x; let mk = |z| id; let h = mk(0); let y: i64 = never(); y <- h; 0 }",
     refused("i64 does not contain fn(x: 'a: unbound within Number) -> 'a: unbound within Number");
     FuseExpect::None
 );
@@ -1643,27 +1536,16 @@ run!(
 
 run!(
     a_picked_variable_and_an_i64_written_to_one_binding_widen_it,
-    "{ let fs = array::map([1], |r| 'a: Number |x: 'a| -> 'a x); let z = fs[0]$(1); let y = never(); y <- fs; y <- 1; 0 }",
+    "{ let id = 'a: Number |x: 'a| -> 'a x; let fs = array::map([1], |r| id); let z = fs[0]$(1); let y = never(); y <- fs; y <- 1; 0 }",
     prints("i64:0");
     FuseExpect::None
 );
 
-// `'a: unbound within Number & i64 above i64`, where it printed `'a: i64`)
 run!(
     a_picked_variable_prints_no_header,
-    "{ let fs = array::map([1], |r| 'a: Number |x: 'a| -> 'a x); let z = fs[0]$(1); let y: i64 = never(); y <- fs; 0 }",
+    "{ let id = 'a: Number |x: 'a| -> 'a x; let fs = array::map([1], |r| id); let z = fs[0]$(1); let y: i64 = never(); y <- fs; 0 }",
     refused("fn(x: 'a: unbound within Number & i64 above i64) -> 'a: unbound within Number & i64 above i64");
     FuseExpect::None
-);
-
-// What a function returns stays generic in its scheme: each call of `mk`
-// gives a function whose variable is still to pick.
-run!(
-    a_returned_functions_variable_keeps_its_header_in_the_scheme,
-    refused("but implemented fn(z: i64) -> fn<'a: Number>(x: 'a: unbound within Number) -> 'a: unbound within Number:"),
-    "/test.gx" => "mod m; let result = 0",
-    "/test/m.gxi" => "val mk: fn(z: i64) -> i64;",
-    "/test/m.gx" => "let (mk, _) = (|z: i64| 'a: Number |x: 'a| -> 'a x, 0)"
 );
 
 // A refused write names the generic binding by its scheme, header and all.
@@ -1798,7 +1680,7 @@ run!(
 
 run!(
     a_functions_result_returns_the_union_of_its_calls,
-    "{ let mk = |z| 'a: Number |x: 'a| x; let h = mk(0); (h(1) + 1, h(1.5)) }",
+    "{ let id = 'a: Number |x: 'a| x; let mk = |z| id; let h = mk(0); (h(1) + 1, h(1.5)) }",
     refused("i64 does not contain f64");
     FuseExpect::None
 );
@@ -1876,7 +1758,7 @@ run!(
 
 run!(
     an_instance_arithmetic_decides_takes_no_other_type,
-    "{ let f = 'a: Number |x: 'a, g: fn(y: 'a) -> 'a| -> 'a g(x); let mk = |z: i64| 'a: Number |x: 'a| -> 'a x; let h = mk(0); let r = h(1) + 1; f(1.5, h) }",
+    "{ let f = 'a: Number |x: 'a, g: fn(y: 'a) -> 'a| -> 'a g(x); let id = 'a: Number |x: 'a| -> 'a x; let mk = |z: i64| id; let h = mk(0); let r = h(1) + 1; f(1.5, h) }",
     refused("i64 does not contain f64");
     FuseExpect::None
 );
@@ -2045,26 +1927,13 @@ run!(
     is(Value::Bool(true))
 );
 
-// A let of a block that ends in a generic name, or of a sample of one, is
-// that name's instance closed as the let's own scheme: each use takes a
-// copy, and a typed read in it that nothing decides is refused where the
-// name is read, as it is where the block ends in the data itself.
+// A `let` of a sample of a generic name forwards its scheme; a `let` of a
+// block ending in a generic name is monomorphic.
 run!(
-    a_block_ending_in_a_generic_name_names_its_scheme,
+    a_block_ending_in_a_generic_name_is_monomorphic,
     r#"{ let f = |x| x; let g = { 0; f }; let a = g(1); let b = g("s"); (a + 1, b) }"#,
-    prints(r#"[i64:2, "s"]"#)
-);
-
-run!(
-    a_block_binding_the_generic_name_it_ends_in_names_its_scheme,
-    r#"{ let g = { let f = |x| x; let h = f; h }; let a = g(1); let b = g("s"); (a + 1, b) }"#,
-    prints(r#"[i64:2, "s"]"#)
-);
-
-run!(
-    a_block_ending_in_generic_data_s_name_names_its_scheme,
-    r#"{ let s = {f: |x| x}; let t = { 0; s }; let a = t.f(1); let b = t.f("s"); (a + 1, b) }"#,
-    prints(r#"[i64:2, "s"]"#)
+    refused("i64 does not contain string");
+    FuseExpect::None
 );
 
 run!(
@@ -2074,15 +1943,10 @@ run!(
 );
 
 run!(
-    a_name_of_a_block_ending_in_a_generic_name_is_forwarded_as_its_scheme,
-    r#"{ let f = |x| x; let g = { 0; f }; let h = g; let a = h(1); let b = h("s"); (a + 1, b) }"#,
-    prints(r#"[i64:2, "s"]"#)
-);
-
-run!(
-    a_typed_read_in_a_block_ending_in_a_generic_name_is_decided_by_each_use,
+    a_typed_read_in_a_block_ending_in_a_generic_name_is_monomorphic,
     r#"{ let t = { let f = |k: i64| str::parse("[k]")$; 0; f }; let a: i64 = t(1); let b: f64 = t(2); (a, b) }"#,
-    prints("[i64:1, f64:2.]")
+    refused("a value here is used as i64 and as f64, and no value is both");
+    FuseExpect::None
 );
 
 run!(
@@ -2149,7 +2013,7 @@ run!(
 run!(
     quantified_lower_bound_held_to_finish_elaborates_static,
     r#"{
-    let g = { let h = |_| 'b: 'c, 'c: Any |p: 'b, q: 'c| q; h(0) };
+    let g = { let k = 'b: 'c, 'c: Any |p: 'b, q: 'c| q; let h = |_| k; h(0) };
     let f = 'a: Any |x: 'a| -> 'a {
         let r = g(false, {
             let outer = {
@@ -2169,7 +2033,7 @@ run!(
 run!(
     quantified_lower_bound_held_to_finish_singleton_checks,
     r#"{
-    let g = { let h = |_| 'b: 'c, 'c: Any |p: 'b, q: 'c| q; h(0) };
+    let g = { let k = 'b: 'c, 'c: Any |p: 'b, q: 'c| q; let h = |_| k; h(0) };
     let f = 'a: Number + Singleton |x: 'a| -> 'a {
         let r = g(false, {
             let inner = |n: i64| x;

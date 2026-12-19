@@ -232,20 +232,19 @@ async fn arguments_print_in_written_order(mode: Mode) -> Result<()> {
 
 modes!(arguments_print_in_written_order);
 
-/// A builtin handed to a collection whole reports the place it was
-/// handed, in every engine and session.
+/// A builtin handed as a callback reports the argument it was called
+/// with, in every engine and session.
 async fn dbg_as_a_callback_reports_its_argument(mode: Mode) -> Result<()> {
     let code = r#"{
         let xs = [1, 2];
-        array::map(xs, dbg)
+        let apply = |f: fn(#dest: `Stderr, x: i64) -> i64, x: i64|
+            f(#dest: `Stderr, x);
+        array::map(xs, |x| apply(dbg, x))
     }"#;
     let (_, out) = run_delta(code, mode).await?;
     assert_eq!(
         sorted_lines(&out),
-        [
-            "line: 3, column: 24 dbg(collection_element): 1",
-            "line: 3, column: 24 dbg(collection_element): 2"
-        ],
+        ["line: 4, column: 31 dbg(x): 1", "line: 4, column: 31 dbg(x): 2"],
         "{out}"
     );
     Ok(())

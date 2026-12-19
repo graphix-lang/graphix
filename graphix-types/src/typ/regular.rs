@@ -3,7 +3,7 @@
 //! equi-recursive containment (`type R = [i64, Array<R>]` and `type S =
 //! [i64, Array<R>]`) have one key, whatever form each was written in.
 
-use crate::typ::{DefSlice, DefaultType, FnArgKind, FnArgType, Type, TypeDefId};
+use crate::typ::{DefSlice, FnArgKind, FnArgType, Type, TypeDefId};
 use ahash::AHashMap;
 use compact_str::format_compact;
 use netidx_core::pack::encode_varint;
@@ -196,7 +196,6 @@ impl Graph {
                             kids.push(a.typ.clone());
                             match default {
                                 None => meta.push(0),
-                                Some(DefaultType::Each) => meta.push(2),
                                 Some(d) => {
                                     meta.push(1);
                                     kids.push(d.of(&a.typ).clone());

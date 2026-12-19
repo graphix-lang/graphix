@@ -389,20 +389,7 @@ impl Apply for GXLambda {
                             false => picked_return(&ctx.env, rtype, &body, e),
                         }
                     });
-                    wrap!(self.body, contain)?;
-                    let top = self.body.spec().id;
-                    wrap!(
-                        self.body,
-                        crate::node::callsite::check_hidden_defaults(
-                            ctx,
-                            BitFlags::empty(),
-                            &Scope::root(),
-                            top,
-                            &self.typ.rtype,
-                            &body,
-                            crate::node::callsite::Narrowing::Copy
-                        )
-                    )
+                    wrap!(self.body, contain)
                 }
             })
         })();

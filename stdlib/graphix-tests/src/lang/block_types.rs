@@ -200,8 +200,6 @@ run!(
     prints("[i64:1, i64:6]")
 );
 
-// A default's block type reaches a call through a field, which binds the
-// callee at run time.
 run!(
     default_block_type_through_a_field,
     r#"{
@@ -215,7 +213,8 @@ run!(
     let p = t.g(1);
     (p, p == p)
 }"#,
-    prints(r#"[[["Cons", i64:1, "Nil"], i64:1], true]"#)
+    refused("defaults are only allowed on direct calls (wrap the call in a lambda)");
+    FuseExpect::None
 );
 
 // Data reads into the type a default's block declares, never into an

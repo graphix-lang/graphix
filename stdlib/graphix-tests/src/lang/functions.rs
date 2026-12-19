@@ -2,10 +2,9 @@
 
 use super::dense_deltas::{run_delta, run_delta_fused};
 use anyhow::Result;
-use compact_str::{CompactString, format_compact};
 use graphix_package_core::{
     run,
-    testing::{FuseExpect, Mode, as_i64s, eval, is, prints, refused, refused_renumbered},
+    testing::{FuseExpect, Mode, as_i64s, eval, is, prints, refused},
 };
 use netidx::publisher::Value;
 
@@ -123,7 +122,22 @@ const ARG_SUBTYPING: &str = r#"
 }
 "#;
 
-run!(arg_subtyping, ARG_SUBTYPING, is(Value::I64(45)); FuseExpect::Jit);
+run!(
+    arg_subtyping,
+    ARG_SUBTYPING,
+    refused("defaults are only allowed on direct calls");
+    FuseExpect::None
+);
+
+const ARG_SUBTYPING_REQUIRED_LABEL: &str = r#"
+{
+  let f = |#foo: i64, #bar: i64 = 42| foo + bar;
+  let g = |f: fn(#foo: i64, #bar: i64) -> i64| f(#foo: 3, #bar: 10);
+  g(f)
+}
+"#;
+
+run!(arg_subtyping_required_label, ARG_SUBTYPING_REQUIRED_LABEL, is(Value::I64(13)); FuseExpect::Jit);
 
 const ARG_NAME_SHORT: &str = r#"
 {
@@ -139,7 +153,7 @@ const LATE_BINDING0: &str = r#"
 {
   type T = { foo: string, bar: i64, f: fn(#x: i64, #y: i64) -> i64 };
   let t: T = { foo: "hello world", bar: 3, f: |#x: i64, #y: i64| x - y };
-  let u: T = { foo: "hello foo", bar: 42, f: |#c: i64 = 1, #y: i64, #x: i64| x - y + c };
+  let u: T = { foo: "hello foo", bar: 42, f: |#y: i64, #x: i64| x - y + 1 };
   let f = t.f;
   f(#y: 3, #x: 4)
 }
@@ -152,7 +166,7 @@ const LATE_BINDING1: &str = r#"
   type F = fn(#x: i64, #y: i64) -> i64;
   type T = { foo: string, bar: i64, f: F };
   let t: T = { foo: "hello world", bar: 3, f: |#x: i64, #y: i64| x - y };
-  let u: T = { foo: "hello foo", bar: 42, f: |#c: i64 = 1, #y: i64, #x: i64| (x - y) + c };
+  let u: T = { foo: "hello foo", bar: 42, f: |#y: i64, #x: i64| (x - y) + 1 };
   let f: F = select array::iter([0, 1]) {
     0 => t.f,
     1 => u.f,
@@ -197,13 +211,7 @@ const LATE_BINDING4: &str = r#"
 }
 "#;
 
-run!(late_binding4, LATE_BINDING4, |v: Result<&Value>| match v {
-    Ok(v) => match v.clone().cast_to::<[i64; 3]>() {
-        Ok([0, 0, 55]) => true,
-        Ok(_) | Err(_) => false,
-    },
-    _ => false,
-}; FuseExpect::None);
+run!(late_binding4, LATE_BINDING4, refused("defaults are only allowed on direct calls"); FuseExpect::None);
 
 // Every depth of a recursion is its own activation, so each iteration
 // owns its `count`.
@@ -1977,11 +1985,16 @@ run!(
     prints(r#"[[i64:1], ["two"]]"#)
 );
 
-// A collection callback's element goes to its positional parameter;
-// labeled parameters take their defaults (the callback interprets).
+// Defaulted labels are only allowed on direct calls, never omitted on a
+// collection callback.
 const LABELED_CALLBACK_DEFAULT: &str =
     r#"array::map([i64:7], |#foo: i64 = i64:42, x| foo + x)"#;
-run!(labeled_callback_default, LABELED_CALLBACK_DEFAULT, prints("[i64:49]"); FuseExpect::Jit);
+run!(
+    labeled_callback_default,
+    LABELED_CALLBACK_DEFAULT,
+    refused("defaults are only allowed on direct calls");
+    FuseExpect::None
+);
 
 // A callback with only labeled parameters has no slot for the element:
 // a type error.
@@ -2266,8 +2279,7 @@ run!(dead_variadic_placed, DEAD_VARIADIC_PLACED, |v: Result<&Value>| {
     })
 }; FuseExpect::None);
 
-// A function that requires `#a` cannot stand where `#a` may be omitted,
-// so a connect that would leave a call without it is refused.
+// A written binding cannot hold a defaulted-label function type.
 const REQUIRED_LABEL_CONNECT: &str = r#"
 {
   let f: fn(?#a: i64, x: i64) -> i64 = |#a: i64 = 1, x: i64| a + x;
@@ -2277,7 +2289,12 @@ const REQUIRED_LABEL_CONNECT: &str = r#"
 }
 "#;
 
-run!(required_label_connect_refused, REQUIRED_LABEL_CONNECT, refused("and cannot hold fn(#a: i64, x: i64)"); FuseExpect::None);
+run!(
+    required_label_connect_refused,
+    REQUIRED_LABEL_CONNECT,
+    refused("defaults are only allowed on direct calls");
+    FuseExpect::None
+);
 
 // A quiet bottom argument inside a tail recursion is bottom to the
 // callee: after `g(5)` ran and `x` went bottom, `f(2, x)` is bottom, as
@@ -3538,7 +3555,7 @@ modes!(default_stands_at_a_later_first_dispatch);
 const DEFAULT_RUNS_ONCE_PER_BIND: &str = r#"
 {
     let f = |#n = count(1), x: i64| (x, n);
-    array::map([1, 2, 3], f)
+    array::map([1, 2, 3], |x| f(x))
 }
 "#;
 
@@ -3556,7 +3573,7 @@ const TRAIT_CALL_IN_A_DEFAULT: &str = r#"
     impl Show for i64 { let show = |x| "int [x]" };
     let f = |#s = Show::show(5), x: i64| "[s]:[x]";
     let rec g = |#s = Show::show(5), x: i64| -> string select x { 0 => s, x => g(x - 1) };
-    (array::map([1, 2], f), g(#s: "top", 1))
+    (array::map([1, 2], |x| f(x)), g(#s: "top", 1))
 }
 "#;
 
@@ -3579,9 +3596,8 @@ const WIDEST_ARGUMENT_ANY_ORDER: &str = r#"
 
 run!(widest_argument_any_order, WIDEST_ARGUMENT_ANY_ORDER, prints("[[i64:1, i64:1], [i64:1, i64:2], [i64:3, i64:1]]"); FuseExpect::Jit);
 
-// A default omitted through a fn type that names the label is judged by
-// that type: a callee whose defaulted parameter is wider than the fn type's
-// does not fit it, where a required label of that width does.
+// Passing a function with a defaulted label through a function type that
+// keeps it optional is refused: defaults are only allowed on direct calls.
 const DEFAULT_THROUGH_A_NARROWER_FN_TYPE: &str = r#"
 {
     let g = |#n: [i64, string] = "hello", x: i64| -> i64 x + 1;
@@ -3590,16 +3606,12 @@ const DEFAULT_THROUGH_A_NARROWER_FN_TYPE: &str = r#"
 }
 "#;
 
-run!(default_through_a_narrower_fn_type, DEFAULT_THROUGH_A_NARROWER_FN_TYPE,
-    refused("type mismatch fn(?#n: i64, x: i64) -> i64 does not contain fn(?#n: [i64, string], x: i64) -> i64"); FuseExpect::None);
-
-// The same with the callee's parameter open: its default does not decide
-// it past a fn type that names the label.
-run!(open_default_through_a_fn_type, r#"{
-    let g = |#n = "hello", x: i64| -> i64 x + 1;
-    let h = |f: fn(?#n: i64, x: i64) -> i64| f(1);
-    h(g)
-}"#, refused("does not contain string"); FuseExpect::None);
+run!(
+    default_through_a_narrower_fn_type,
+    DEFAULT_THROUGH_A_NARROWER_FN_TYPE,
+    refused("defaults are only allowed on direct calls");
+    FuseExpect::None
+);
 
 // Two lambdas in one array are one function type, and a call through an
 // element may reach either: it judges both defaults against the label.
@@ -3680,21 +3692,6 @@ run!(met_defaults_of_two_types_pass_a_formal, r#"{
     array::len([s.a, s.b, s.c, s.d, s.e, s.f])
 }"#, prints("i64:6"); FuseExpect::None);
 
-// formal that hides the label still takes each default's type in what it
-// returns.
-run!(met_defaults_of_two_types_reach_a_formals_result_refused, r#"{
-    let s = {
-        f: |#d = 1, x: i64| d,
-        e: |#d = "q", x: i64| d,
-        d: |#d = "q", x: i64| d,
-        c: |#d = "q", x: i64| d,
-        b: |#d = "q", x: i64| d,
-        a: |#d = "q", x: i64| d
-    };
-    let h: Array<fn(x: i64) -> string> = [s.a, s.b, s.c, s.d, s.e, s.f];
-    array::len(h)
-}"#, refused("string does not contain i64"); FuseExpect::None);
-
 run!(met_defaults_of_two_types_each_taken_at_a_call, r#"{
     let s = {
         b: |#d = 1, x: i64| cast<string>(d)$,
@@ -3724,23 +3721,13 @@ run!(array_defaults_passed_on_need_no_annotation, r#"{
     array::len(fs)
 }"#, prints("i64:2"); FuseExpect::None);
 
-run!(array_defaults_passed_on_reach_the_callers_result_refused, r#"{
-    let fs = [
-        |#d = 1, x: i64| d,
-        |#d = "q", x: i64| d
-    ];
-    let call = |a: Array<fn(x: i64) -> 'r>| -> 'r a[0]$(7);
-    let r: string = call(fs);
-    r
-}"#, refused("string does not contain i64"); FuseExpect::None);
-
 run!(array_defaults_passed_on_annotated, r#"{
     let fs: Array<fn(?#d: [i64, string], x: i64) -> string> = [
         |#d = 1, x: i64| cast<string>(d)$,
         |#d = "q", x: i64| cast<string>(d)$
     ];
     "[array::len(fs)] [fs[1]$(7)] [fs[0]$(7)]"
-}"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "2 q 1"); FuseExpect::None);
+}"#, refused("defaults are only allowed on direct calls"); FuseExpect::None);
 
 // Lambdas in the parts of a literal's elements meet as the elements' own
 // lambdas do: a call through the part judges every default.
@@ -3788,14 +3775,6 @@ run!(select_of_mixed_references_defaults_of_two_types, r#"{
     (*r)(7)
 }"#, prints("\"1\""); FuseExpect::None);
 
-run!(select_of_mixed_references_annotated, r#"{
-    let i = 0;
-    let f1: fn(?#d: [i64, string], x: i64) -> string = |#d = 1, x: i64| cast<string>(d)$;
-    let f2: fn(?#d: [i64, string], x: i64) -> string = |#d = "q", x: i64| cast<string>(d)$;
-    let r = select i { 0 => &f1, _ => &mut f2 };
-    (*r)(7)
-}"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "1"); FuseExpect::None);
-
 run!(nested_array_defaults_passed_on_need_no_annotation, r#"{
     let fs = [
         [|#d = 1, x: i64| cast<string>(d)$],
@@ -3803,24 +3782,6 @@ run!(nested_array_defaults_passed_on_need_no_annotation, r#"{
     ];
     array::len(fs)
 }"#, prints("i64:2"); FuseExpect::None);
-
-run!(nested_array_defaults_passed_on_reach_the_callers_result_refused, r#"{
-    let fs = [
-        [|#d = 1, x: i64| d],
-        [|#d = "q", x: i64| d]
-    ];
-    let call = |a: Array<Array<fn(x: i64) -> 'r>>| -> 'r a[0]$[0]$(7);
-    let r: string = call(fs);
-    r
-}"#, refused("string does not contain i64"); FuseExpect::None);
-
-run!(nested_array_defaults_annotated, r#"{
-    let fs: Array<Array<fn(?#d: [i64, string], x: i64) -> string>> = [
-        [|#d = 1, x: i64| cast<string>(d)$],
-        [|#d = "q", x: i64| cast<string>(d)$]
-    ];
-    "[array::len(fs)] [fs[1]$[0]$(7)] [fs[0]$[0]$(7)]"
-}"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "2 q 1"); FuseExpect::None);
 
 run!(nested_array_defaults_of_one_type, r#"{
     let fs = [[|#d = 1, x: i64| d + x], [|#d = 2, x: i64| d * x]];
@@ -3839,8 +3800,8 @@ run!(select_of_structs_of_lambdas_in_a_definition, r#"{
     "[mk(true).f(1)] [mk(false).f("s")]"
 }"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "1 s"); FuseExpect::None);
 
-// An alternative that is a union meets as its members do: the lambdas of
-// optional alternatives are one function, whose call judges every default.
+// Calling a defaulted function extracted from a select pattern without the
+// label is refused: defaults are only allowed on direct calls.
 run!(select_of_optional_defaults_of_two_types, r#"{
     let i = 0;
     let j = 0;
@@ -3848,82 +3809,7 @@ run!(select_of_optional_defaults_of_two_types, r#"{
     let o2 = select j { 0 => |#d = "q", x: i64| cast<string>(d)$, _ => null };
     let o = select i { 0 => o1, _ => o2 };
     select o { null as _ => "n", f => f(7) }
-}"#, prints("\"1\""); FuseExpect::None);
-
-run!(array_of_optional_defaults_of_two_types, r#"{
-    let j = 0;
-    let o1 = select j { 0 => |#d = 1, x: i64| cast<string>(d)$, _ => null };
-    let o2 = select j { 0 => |#d = "q", x: i64| cast<string>(d)$, _ => null };
-    let a = [o1, o2];
-    select a[1]$ { null as _ => "n", f => f(7) }
-}"#, prints("\"q\""); FuseExpect::None);
-
-run!(select_of_optional_tuples_defaults_of_two_types, r#"{
-    let i = 0;
-    let j = 0;
-    let o1 = select j { 0 => (|#d = 1, x: i64| cast<string>(d)$, 0), _ => null };
-    let o2 = select j { 0 => (|#d = "q", x: i64| cast<string>(d)$, 0), _ => null };
-    let o = select i { 0 => o1, _ => o2 };
-    select o { null as _ => "n", (f, _) => f(7) }
-}"#, prints("\"1\""); FuseExpect::None);
-
-run!(named_optional_defaults_of_two_types, r#"{
-    type Opt<'a> = ['a, null];
-    let i = 0;
-    let j = 0;
-    let o1: Opt<fn(?#d: 'z, x: i64) -> string> =
-        select j { 0 => |#d = 1, x: i64| cast<string>(d)$, _ => null };
-    let o2: Opt<fn(?#d: 'w, x: i64) -> string> =
-        select j { 0 => |#d = "q", x: i64| cast<string>(d)$, _ => null };
-    let o = select i { 0 => o1, _ => o2 };
-    select o { null as _ => "n", f => f(7) }
-}"#, prints("\"1\""); FuseExpect::None);
-
-run!(optional_part_defaults_of_two_types, r#"{
-    let i = 0;
-    let a = select i {
-        0 => [|#d = 1, x: i64| cast<string>(d)$, null],
-        _ => [|#d = "q", x: i64| cast<string>(d)$, null]
-    };
-    select a[0]$ { null as _ => "n", f => f(7) }
-}"#, prints("\"1\""); FuseExpect::None);
-
-run!(optional_field_defaults_of_two_types, r#"{
-    let i = 0;
-    let j = 0;
-    let o1 = select j { 0 => |#d = 1, x: i64| cast<string>(d)$, _ => null };
-    let o2 = select j { 0 => |#d = "q", x: i64| cast<string>(d)$, _ => null };
-    let s = select i { 0 => {f: o1, a: 1}, _ => {f: o2, a: 2} };
-    select s.f { null as _ => "n", f => f(7) }
-}"#, prints("\"1\""); FuseExpect::None);
-
-// A field read over members of two shapes meets the fields it joins.
-run!(optional_field_of_two_shapes_defaults_of_two_types, r#"{
-    let i = 0;
-    let j = 0;
-    let o1 = select j { 0 => |#d = 1, x: i64| cast<string>(d)$, _ => null };
-    let o2 = select j { 0 => |#d = "q", x: i64| cast<string>(d)$, _ => null };
-    let s = select i { 0 => {f: o1, a: 1}, _ => {f: o2, b: 2} };
-    select s.f { null as _ => "n", f => f(7) }
-}"#, prints("\"1\""); FuseExpect::None);
-
-run!(optional_position_of_two_arities_defaults_of_two_types, r#"{
-    let i = 0;
-    let j = 0;
-    let o1 = select j { 0 => |#d = 1, x: i64| cast<string>(d)$, _ => null };
-    let o2 = select j { 0 => |#d = "q", x: i64| cast<string>(d)$, _ => null };
-    let t = select i { 0 => (o1, 1), _ => (o2, "s", 3) };
-    select t.0 { null as _ => "n", f => f(7) }
-}"#, prints("\"1\""); FuseExpect::None);
-
-run!(any_of_optional_defaults_of_two_types, r#"{
-    let i = 0;
-    let j = 0;
-    let o1 = select j { 0 => |#d = 1, x: i64| cast<string>(d)$, _ => null };
-    let o2 = select j { 0 => |#d = "q", x: i64| cast<string>(d)$, _ => null };
-    let o = any(o1, i ~ o2);
-    select o { null as _ => "n", f => f(7) }
-}"#, prints("\"1\""); FuseExpect::None);
+}"#, refused("defaults are only allowed on direct calls"); FuseExpect::None);
 
 // A lambda beside a declared variable's optional callback takes the
 // variable; one of a concrete type beside it is no one function.
@@ -3943,26 +3829,6 @@ run!(concrete_lambda_beside_a_generic_optional_callback, r#"{
     g(|s: string| "[s]!", "k", true)
 }"#, refused("type mismatch 'a: unbound does not contain i64"); FuseExpect::None);
 
-run!(optional_defaults_annotated, r#"{
-    let j = 0;
-    let o1 = select j { 0 => |#d = 1, x: i64| cast<string>(d)$, _ => null };
-    let o2 = select j { 0 => |#d = "q", x: i64| cast<string>(d)$, _ => null };
-    let a: Array<[fn(?#d: [i64, string], x: i64) -> string, null]> = [o1, o2];
-    let call = |o: [fn(?#d: [i64, string], x: i64) -> string, null]|
-        select o { null as _ => "n", f => f(7) };
-    "[call(a[0]$)] [call(a[1]$)]"
-}"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "1 q"); FuseExpect::None);
-
-run!(optional_defaults_of_one_type, r#"{
-    let j = 0;
-    let o1 = select j { 0 => |#d = 1, x: i64| d + x, _ => null };
-    let o2 = select j { 0 => |#d = 2, x: i64| d * x, _ => null };
-    let a = [o1, o2];
-    let r0 = select a[0]$ { null as _ => 0, f => f(7) };
-    let r1 = select a[1]$ { null as _ => 0, f => f(7) };
-    "[r0] [r1]"
-}"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "8 14"); FuseExpect::Jit);
-
 // A lambda beside an optional callback is the callback's instance.
 run!(lambda_beside_an_optional_callback, r#"{
     let g = |cb: [fn(x: i64) -> i64, null], b: bool| {
@@ -3971,18 +3837,6 @@ run!(lambda_beside_an_optional_callback, r#"{
     };
     "[g(null, false)] [g(|x| x * 10, true)] [g(null, true)]"
 }"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "3 20 0"); FuseExpect::None);
-
-// Only one of the functions met has the default: no annotation of the
-// label holds it, so the refusal names none.
-run!(one_met_default_names_no_annotation, r#"{
-    let f = |#x = 1, y| x == y;
-    let g = |y: string| y == "s";
-    let t = sys::time::timer(duration:10.ms, false);
-    let b = select t { _ => true };
-    let pick: fn(y: string) -> bool = g;
-    pick <- select b { true => f, false => g };
-    pick(t ~ "s")
-}"#, refused("cannot compare i64 with string: neither type holds the other, so the two are never equal"); FuseExpect::None);
 
 run!(array_defaults_with_declared_types, r#"{
     let fs = [
@@ -4000,8 +3854,9 @@ run!(array_defaults_of_one_type, r#"{
     fs[1]$(7)
 }"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "2"); FuseExpect::None);
 
-// A function value's default is judged where the value meets a fn type
-// that hides the label, at the parameter the fn type fixes.
+// Passing a function with a defaulted label where a function type omits or
+// keeps optional that label is refused: defaults are only allowed on direct
+// calls.
 const DEFAULT_HIDDEN_BY_A_FN_TYPE: &str = r#"
 {
     let g = |#x = 4096, y| x == y;
@@ -4010,19 +3865,20 @@ const DEFAULT_HIDDEN_BY_A_FN_TYPE: &str = r#"
 }
 "#;
 
-run!(default_hidden_by_a_fn_type, DEFAULT_HIDDEN_BY_A_FN_TYPE, refused("cannot compare i64 with string: neither type holds the other, so the two are never equal"); FuseExpect::None);
+run!(
+    default_hidden_by_a_fn_type,
+    DEFAULT_HIDDEN_BY_A_FN_TYPE,
+    refused("defaults are only allowed on direct calls");
+    FuseExpect::None
+);
 
-// The same judgment wherever a function value meets a fn type that hides
-// its label: a let's annotation, a struct field under one, a <- into a
-// function-typed binding, an annotated struct update, an optional
-// callback, or a declared return type.
 run!(default_hidden_by_an_annotation, r#"
 {
     let g = |#x = 4096, y| x == y;
     let h: fn(y: string) -> bool = g;
     h("seven")
 }
-"#, refused("cannot compare i64 with string: neither type holds the other, so the two are never equal"); FuseExpect::None);
+"#, refused("defaults are only allowed on direct calls"); FuseExpect::None);
 
 run!(default_hidden_by_a_field, r#"
 {
@@ -4030,7 +3886,7 @@ run!(default_hidden_by_a_field, r#"
     let t: T = {f: |#x = 4096, y| x == y};
     (t.f)("seven")
 }
-"#, refused("cannot compare i64 with string: neither type holds the other, so the two are never equal"); FuseExpect::None);
+"#, refused("defaults are only allowed on direct calls"); FuseExpect::None);
 
 run!(default_hidden_by_a_connect, r#"
 {
@@ -4040,16 +3896,7 @@ run!(default_hidden_by_a_connect, r#"
     pick <- f;
     pick("s")
 }
-"#, refused("cannot compare i64 with string: neither type holds the other, so the two are never equal"); FuseExpect::None);
-
-run!(default_hidden_by_a_with_update, r#"
-{
-    let f = 'a: Number + Singleton |#d: 'a = 5, x: 'a| x + d;
-    let s = {h: |x: f64| x};
-    let s2: {h: fn(x: f64) -> f64} = {s with h: f};
-    0
-}
-"#, refused("type mismatch f64 does not contain i64"); FuseExpect::None);
+"#, refused("defaults are only allowed on direct calls"); FuseExpect::None);
 
 run!(default_kept_by_a_bare_with_update, r#"
 {
@@ -4071,14 +3918,6 @@ run!(default_hidden_by_a_reference_write, r#"
 }
 "#, refused("cannot compute with [i64, f64]: both operands must be one numeric type"); FuseExpect::None);
 
-run!(default_hidden_by_an_optional_callback, r#"
-{
-    let f = 'a: Number + Singleton |#d: 'a = 5, x: 'a| x + d;
-    let g = |h: [fn(x: f64) -> f64, null]| h$(1.5);
-    g(f)
-}
-"#, refused("does not contain i64"); FuseExpect::None);
-
 run!(default_hidden_by_a_return_type, r#"
 {
     let f = 'a: Number + Singleton |#d: 'a = 5, x: 'a| x + d;
@@ -4086,20 +3925,7 @@ run!(default_hidden_by_a_return_type, r#"
     let h = mk(0);
     h(1.5)
 }
-"#, refused("does not contain i64"); FuseExpect::None);
-
-// A function type a typedef's body writes names no function to its
-// readers, so no call through it judges a default: a declaration that
-// holds a function through one judges the default as it stands. A
-// definition's declared variable refuses it, and the written type passes.
-run!(default_behind_a_typedef_return_type, r#"
-{
-    type W<'z> = {cb: fn(?#d: 'z, x: i64) -> string, n: i64};
-    let mk = |j: i64| -> W<'z> {cb: |#d = 1, x: i64| cast<string>(d)$, n: 1};
-    let w = mk(0);
-    w.cb(7)
-}
-"#, refused("write the default's type in the declared type"); FuseExpect::None);
+"#, refused("defaults are only allowed on direct calls"); FuseExpect::None);
 
 run!(default_behind_a_typedef_return_type_written, r#"
 {
@@ -4108,253 +3934,15 @@ run!(default_behind_a_typedef_return_type_written, r#"
     let w = mk(0);
     w.cb(7)
 }
-"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "1"); FuseExpect::None);
+"#, refused("defaults are only allowed on direct calls"); FuseExpect::None);
 
-run!(default_behind_a_typedef_fits_its_factorys_variable, r#"
-{
-    type W<'z> = {cb: fn(?#d: 'z, x: i64) -> string, n: i64};
-    let mk = |z: 'z| -> W<'z> {cb: |#d = z, x: i64| cast<string>(d)$, n: 1};
-    let a = mk(1);
-    let b = mk("s");
-    "[a.cb(7)] [b.cb(7)] [b.cb(#d: "t", 7)]"
-}
-"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "1 s t"); FuseExpect::None);
-
-run!(default_behind_a_typedef_variant_return_type, r#"
-{
-    type V<'z> = [`Cb(fn(?#d: 'z, x: i64) -> string), `No];
-    let mk = |j: i64| -> V<'z> select j { 0 => `Cb(|#d = 1, x: i64| cast<string>(d)$), _ => `No };
-    select mk(0) { `No => "n", `Cb(f) => f(7) }
-}
-"#, refused("write the default's type in the declared type"); FuseExpect::None);
-
-run!(default_behind_a_recursive_typedef_return_type, r#"
-{
-    type L<'a> = [`Cons(fn(?#d: 'a, x: i64) -> string, L<'a>), `Nil];
-    let mk = |j: i64| -> L<'z> `Cons(|#d = 1, x: i64| cast<string>(d)$, `Nil);
-    select mk(0) { `Cons(f, _) => f(7), `Nil => "n" }
-}
-"#, refused("write the default's type in the declared type"); FuseExpect::None);
-
-run!(default_behind_an_optional_typedef_field_written, r#"
-{
-    type W<'z> = {cb: [fn(?#d: 'z, x: i64) -> string, null], n: i64};
-    let mk1 = |j: i64| -> W<[i64, string]> {cb: select j { 0 => |#d = 1, x: i64| cast<string>(d)$, _ => null }, n: 1};
-    let mk2 = |j: i64| -> W<[i64, string]> {cb: select j { 0 => |#d = "q", x: i64| cast<string>(d)$, _ => null }, n: 2};
-    let i = 1;
-    let w = select i { 0 => mk1(0), _ => mk2(0) };
-    select w.cb { null as _ => "n", f => f(7) }
-}
-"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "q"); FuseExpect::None);
-
-run!(default_behind_a_typedef_body_annotation, r#"
-{
-    type W<'z> = {cb: fn(?#d: 'z, x: i64) -> string, n: i64};
-    let mk = |z: 'z| -> string {
-        let w: W<'z> = {cb: |#d = 1, x: i64| cast<string>(d)$, n: 1};
-        w.cb(7)
-    };
-    mk("s")
-}
-"#, refused("type mismatch 'z: unbound does not contain i64"); FuseExpect::None);
-
-// An annotation's own variable is decided by the default it holds so.
-run!(default_behind_a_typedef_annotation_decides_it, r#"
-{
-    type W<'z> = {cb: fn(?#d: 'z, x: i64) -> string, n: i64};
-    let w: W<'p> = {cb: |#d = 1, x: i64| cast<string>(d)$, n: 1};
-    "[w.cb(7)] [w.cb(#d: 2, 7)]"
-}
-"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "1 2"); FuseExpect::None);
-
-run!(default_behind_a_typedef_annotation_takes_a_passed_value_of_another_type, r#"
-{
-    type W<'z> = {cb: fn(?#d: 'z, x: i64) -> string, n: i64};
-    let w: W<'p> = {cb: |#d = 1, x: i64| cast<string>(d)$, n: 1};
-    w.cb(#d: "s", 7)
-}
-"#, prints("\"s\""); FuseExpect::None);
-
-run!(defaults_behind_two_typedef_annotations_met, r#"
-{
-    type W<'z> = {cb: fn(?#d: 'z, x: i64) -> string, n: i64};
-    let w1: W<'p> = {cb: |#d = 1, x: i64| cast<string>(d)$, n: 1};
-    let w2: W<'q> = {cb: |#d = "q", x: i64| cast<string>(d)$, n: 2};
-    let i = 1;
-    let w = select i { 0 => w1, _ => w2 };
-    w.cb(7)
-}
-"#, prints("\"q\""); FuseExpect::None);
-
-run!(default_behind_a_typedef_connect, r#"
-{
-    type W<'z> = {cb: fn(?#d: 'z, x: i64) -> string, n: i64};
-    let v: W<'q> = {cb: |#d = "a", x: i64| cast<string>(d)$, n: 1};
-    v <- once(v) ~ {cb: |#d = 1, x: i64| cast<string>(d)$, n: 2};
-    v.cb(7)
-}
-"#, prints("\"a\""); FuseExpect::None);
-
-run!(default_behind_a_typedef_connect_fits, r#"
-{
-    type W<'z> = {cb: fn(?#d: 'z, x: i64) -> string, n: i64};
-    let v: W<'q> = {cb: |#d = "a", x: i64| cast<string>(d)$, n: 1};
-    v <- once(v) ~ {cb: |#d = "b", x: i64| cast<string>(d)$, n: 2};
-    select v.n { 2 => v.cb(7), _ => never() }
-}
-"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "b"); FuseExpect::None);
-
-run!(default_behind_a_typedef_reference_write, r#"
-{
-    type W<'z> = {cb: fn(?#d: 'z, x: i64) -> string, n: i64};
-    let g: W<'q> = {cb: |#d = "a", x: i64| cast<string>(d)$, n: 1};
-    let r = &mut g;
-    *r <- once(g) ~ {cb: |#d = 1, x: i64| cast<string>(d)$, n: 2};
-    g.cb(7)
-}
-"#, prints(r#""a""#); FuseExpect::None);
-
-// A binding something writes is one function type for every reader, so a
-// default its label makes optional decides the label's variable where it
-// is written: at the annotation, the `<-` and the write through a
-// reference.
 run!(default_decides_a_written_bindings_label, r#"
 {
     let v: fn(?#d: 'q, x: i64) -> string = never();
     v <- |#d = "q", x: i64| cast<string>(d)$;
     v(7)
 }
-"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "q"); FuseExpect::None);
-
-run!(defaults_of_one_type_written_to_a_binding, r#"
-{
-    let v: {cb: fn(?#d: 'q, x: i64) -> string, n: i64} = {cb: |#d = "a", x: i64| cast<string>(d)$, n: 1};
-    v <- once(v) ~ {cb: |#d = "b", x: i64| cast<string>(d)$, n: 2};
-    select v.n { 2 => v.cb(7), _ => never() }
-}
-"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "b"); FuseExpect::None);
-
-run!(defaults_of_one_type_written_through_a_reference, r#"
-{
-    let g: {cb: fn(?#d: 'q, x: i64) -> string, n: i64} = {cb: |#d = "a", x: i64| cast<string>(d)$, n: 1};
-    let r = &mut g;
-    *r <- once(g) ~ {cb: |#d = "b", x: i64| cast<string>(d)$, n: 2};
-    select g.n { 2 => g.cb(7), _ => never() }
-}
-"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "b"); FuseExpect::None);
-
-run!(default_of_another_type_written_to_a_binding, r#"
-{
-    let v: fn(?#d: 'q, x: i64) -> string = |#d = "a", x: i64| cast<string>(d)$;
-    let t = 1;
-    v <- t ~ |#d = 1, x: i64| cast<string>(d)$;
-    v(7)
-}
-"#, prints("\"a\""); FuseExpect::None);
-
-run!(written_bindings_label_takes_a_passed_value_of_another_type, r#"
-{
-    let v: fn(?#d: 'q, x: i64) -> string = |#d = 1, x: i64| cast<string>(d)$;
-    let t = 1;
-    v <- t ~ |#d = 2, x: i64| cast<string>(d)$;
-    v(#d: 1.5, 7)
-}
-"#, prints("\"1.5\""); FuseExpect::None);
-
-run!(default_written_through_a_parameters_reference, r#"
-{
-    let set = |r: &mut fn(?#d: 'a, x: i64) -> string, t: Any| {
-        *r <- t ~ |#d = 1, x: i64| cast<string>(d)$;
-        null
-    };
-    let g: fn(?#d: string, x: i64) -> string = |#d = "a", x: i64| cast<string>(d)$;
-    set(&mut g, 1);
-    g(7)
-}
-"#, refused("write the default's type in the declared type (`?#d: 'a = i64`)"); FuseExpect::None);
-
-run!(default_written_through_a_parameters_reference_written, r#"
-{
-    let set = |r: &mut fn(?#d: i64, x: i64) -> string, t: Any| {
-        *r <- t ~ |#d = 1, x: i64| cast<string>(d)$;
-        null
-    };
-    let g: fn(?#d: i64, x: i64) -> string = |#d = 1, x: i64| cast<string>(d)$;
-    set(&mut g, 1);
-    g(7)
-}
-"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "1"); FuseExpect::None);
-
-run!(default_written_behind_a_typedef_decides_its_label, r#"
-{
-    type W<'z> = {cb: fn(?#d: 'z, x: i64) -> string, n: i64};
-    let v: W<'q> = never();
-    v <- {cb: |#d = "q", x: i64| cast<string>(d)$, n: 1};
-    v.cb(7)
-}
-"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "q"); FuseExpect::None);
-
-run!(default_written_by_a_function_to_a_binding_it_captures, r#"
-{
-    let v: fn(?#d: 'q, x: i64) -> string = never();
-    let w = |t: Any| { v <- t ~ |#d = "q", x: i64| cast<string>(d)$; null };
-    w(1);
-    v(7)
-}
-"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "q"); FuseExpect::None);
-
-run!(default_of_another_type_written_to_a_field, r#"
-{
-    let s: {cb: fn(?#d: 'q, x: i64) -> string, n: i64} = {cb: |#d = "a", x: i64| cast<string>(d)$, n: 1};
-    let r = &mut s.cb;
-    let t = 1;
-    *r <- t ~ |#d = 1, x: i64| cast<string>(d)$;
-    s.cb(7)
-}
-"#, prints(r#""a""#); FuseExpect::None);
-
-// A union's member that is the written function's type but for its cells
-// is one function with it, so the write judges the defaults of every
-// function the binding holds, as a write to a function alone does.
-run!(default_of_another_type_written_beside_a_null, r#"
-{
-    let j = 0;
-    let o = select j { 0 => |#d = 1, x: i64| cast<string>(d)$, _ => null };
-    o <- once(j) ~ |#d = "q", x: i64| cast<string>(d)$;
-    select o { null as _ => "n", f => f(7) }
-}
-"#, prints("\"1\""); FuseExpect::None);
-
-run!(default_of_another_type_written_beside_a_null_and_unwrapped, r#"
-{
-    let j = 0;
-    let o = select j { 0 => |#d = 1, x: i64| cast<string>(d)$, _ => null };
-    o <- once(j) ~ |#d = "q", x: i64| cast<string>(d)$;
-    (o$)(7)
-}
-"#, prints("\"1\""); FuseExpect::None);
-
-// tw10.gx). The written function's own default reaches the result.
-run!(default_of_another_type_written_beside_a_null_and_unwrapped_reaches_the_result_refused, r#"
-{
-    let j = 0;
-    let o = select j { 0 => |#d = 1, x: i64| d, _ => null };
-    o <- once(j) ~ |#d = "q", x: i64| d;
-    let r: i64 = (o$)(7);
-    r
-}
-"#, refused("i64 does not contain string"); FuseExpect::None);
-
-run!(default_of_another_type_written_from_an_optional_binding, r#"
-{
-    let j = 0;
-    let o1 = select j { 0 => |#d = 1, x: i64| cast<string>(d)$, _ => null };
-    let o2 = select j { 0 => |#d = "q", x: i64| cast<string>(d)$, _ => null };
-    let o = o1;
-    o <- once(j) ~ o2;
-    select o { null as _ => "n", f => f(7) }
-}
-"#, prints("\"1\""); FuseExpect::None);
+"#, refused("defaults are only allowed on direct calls"); FuseExpect::None);
 
 run!(default_of_another_type_written_beside_a_null_no_call_omits, r#"
 {
@@ -4374,45 +3962,6 @@ run!(default_of_another_type_written_to_a_select_of_one, r#"
 }
 "#, prints("\"1\""); FuseExpect::None);
 
-run!(defaults_of_two_types_written_to_a_declared_optional, r#"
-{
-    let j = 0;
-    let o: [fn(?#d: [i64, string], x: i64) -> string, null] =
-        select j { 0 => |#d = 1, x: i64| cast<string>(d)$, _ => null };
-    o <- once(j) ~ |#d = "q", x: i64| cast<string>(d)$;
-    let r = select o { null as _ => never(), f => f(7) };
-    let seen = "";
-    seen <- r ~ "[seen][r]";
-    filter(seen, |s| s == "1q")
-}
-"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "1q"); FuseExpect::None);
-
-run!(defaults_of_one_type_written_beside_a_null, r#"
-{
-    let j = 0;
-    let o = select j { 0 => |#d = 1, x: i64| cast<string>(d)$, _ => null };
-    o <- once(j) ~ |#d = 2, x: i64| cast<string>(d)$;
-    let r = select o { null as _ => never(), f => f(7) };
-    let seen = "";
-    seen <- r ~ "[seen][r]";
-    filter(seen, |s| s == "12")
-}
-"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "12"); FuseExpect::None);
-
-// Two functions an array or a select met share their cells already: the
-// member is the written function's type as it stands, and still one
-// function with it.
-run!(default_of_another_type_written_after_an_array_met_them, r#"
-{
-    let j = 0;
-    let o = select j { 0 => |#d = 1, x: i64| cast<string>(d)$, _ => null };
-    let p = select j { 0 => |#d = "q", x: i64| cast<string>(d)$, _ => null };
-    let both = [o, p];
-    o <- once(j) ~ p;
-    select o { null as _ => "n", f => f(7) }
-}
-"#, prints("\"1\""); FuseExpect::None);
-
 run!(default_of_another_type_written_after_a_select_met_them, r#"
 {
     let j = 0;
@@ -4424,154 +3973,12 @@ run!(default_of_another_type_written_after_a_select_met_them, r#"
 }
 "#, prints("\"z\""); FuseExpect::None);
 
-run!(defaults_of_two_types_written_to_a_declared_optional_after_an_array_met_them, r#"
-{
-    let j = 0;
-    let o: [fn(?#d: [i64, string], x: i64) -> string, null] =
-        select j { 0 => |#d = 1, x: i64| cast<string>(d)$, _ => null };
-    let p = select j { 0 => |#d = "q", x: i64| cast<string>(d)$, _ => null };
-    let both = [o, p];
-    o <- once(j) ~ p;
-    let r = select o { null as _ => never(), f => f(7) };
-    let seen = "";
-    seen <- r ~ "[seen][r]";
-    filter(seen, |s| s == "1q")
-}
-"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "1q"); FuseExpect::None);
-
-run!(defaults_of_one_type_written_after_an_array_met_them, r#"
-{
-    let j = 0;
-    let o = select j { 0 => |#d = 1, x: i64| cast<string>(d)$, _ => null };
-    let p = select j { 0 => |#d = 2, x: i64| cast<string>(d)$, _ => null };
-    let both = [o, p];
-    o <- once(j) ~ p;
-    let r = select o { null as _ => never(), f => f(7) };
-    let seen = "";
-    seen <- r ~ "[seen][r]";
-    filter(seen, |s| s == "12")
-}
-"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "12"); FuseExpect::None);
-
-// What a function returns is a part of it as a field is of a struct: a
-// default of the function it returns is judged where the outer function
-// meets a fn type whose return hides the label or makes it optional.
 run!(default_behind_a_callbacks_return, r#"
 {
     let app = |f: fn(j: i64) -> fn(?#d: 'z, x: i64) -> string| f(0)(7);
     app(|j: i64| |#d = 1, x: i64| cast<string>(d)$)
 }
-"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "1"); FuseExpect::None);
-
-run!(default_behind_a_callbacks_return_takes_a_passed_value_of_another_type, r#"
-{
-    let app = |f: fn(j: i64) -> fn(?#d: 'z, x: i64) -> string, v: 'z| f(0)(#d: v, 7);
-    app(|j: i64| |#d = 1, x: i64| cast<string>(d)$, "s")
-}
-"#, prints("\"s\""); FuseExpect::None);
-
-run!(default_behind_a_callbacks_return_fits_the_sites_variable, r#"
-{
-    let app = |f: fn(j: i64) -> fn(?#d: 'z, x: i64) -> string, v: 'z| f(0)(#d: v, 7);
-    app(|j: i64| |#d = 1, x: i64| cast<string>(d)$, 2)
-}
-"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "2"); FuseExpect::None);
-
-run!(default_behind_a_callbacks_typedef_return, r#"
-{
-    type W<'z> = {cb: fn(?#d: 'z, x: i64) -> string, n: i64};
-    let app = |f: fn(j: i64) -> W<'z>| f(0);
-    let w = app(|j: i64| {cb: |#d = 1, x: i64| cast<string>(d)$, n: 1});
-    w.cb(7)
-}
-"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "1"); FuseExpect::None);
-
-run!(default_behind_a_struct_fields_return, r#"
-{
-    let app = |s: {f: fn(j: i64) -> fn(?#d: 'z, x: i64) -> string}| s.f(0)(7);
-    app({f: |j: i64| |#d = 1, x: i64| cast<string>(d)$})
-}
-"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "1"); FuseExpect::None);
-
-run!(default_behind_a_returned_functions_typedef_return, r#"
-{
-    type W<'z> = {cb: fn(?#d: 'z, x: i64) -> string, n: i64};
-    let mk = |j: i64| -> fn(k: i64) -> W<'z> |k: i64| {cb: |#d = 1, x: i64| cast<string>(d)$, n: 1};
-    mk(0)(0).cb(7)
-}
-"#, refused("write the default's type in the declared type"); FuseExpect::None);
-
-run!(default_behind_a_returned_functions_typedef_return_written, r#"
-{
-    type W<'z> = {cb: fn(?#d: 'z, x: i64) -> string, n: i64};
-    let mk = |j: i64| -> fn(k: i64) -> W<i64> |k: i64| {cb: |#d = 1, x: i64| cast<string>(d)$, n: 1};
-    mk(0)(0).cb(7)
-}
-"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "1"); FuseExpect::None);
-
-run!(default_behind_an_annotated_functions_typedef_return, r#"
-{
-    type W<'z> = {cb: fn(?#d: 'z, x: i64) -> string, n: i64};
-    let g: fn(k: i64) -> W<'p> = |k: i64| {cb: |#d = 1, x: i64| cast<string>(d)$, n: 1};
-    "[g(0).cb(7)] [g(0).cb(#d: 2, 7)]"
-}
-"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "1 2"); FuseExpect::None);
-
-run!(default_behind_an_annotated_functions_typedef_return_takes_a_passed_value_of_another_type, r#"
-{
-    type W<'z> = {cb: fn(?#d: 'z, x: i64) -> string, n: i64};
-    let g: fn(k: i64) -> W<'p> = |k: i64| {cb: |#d = 1, x: i64| cast<string>(d)$, n: 1};
-    g(0).cb(#d: "s", 7)
-}
-"#, prints("\"s\""); FuseExpect::None);
-
-run!(default_of_another_type_written_behind_a_functions_return, r#"
-{
-    let v: fn(k: i64) -> fn(?#d: 'q, x: i64) -> string = |k: i64| |#d = "q", x: i64| cast<string>(d)$;
-    let t = 1;
-    v <- t ~ |k: i64| |#d = 1, x: i64| cast<string>(d)$;
-    v(0)(7)
-}
-"#, prints(r#""q""#); FuseExpect::None);
-
-// A declaration nothing writes leaves its label's variable to the calls
-// through it, in a function's body as at the top level: the instance takes
-// its definition's verdict on the default, whatever the calls decided.
-run!(default_under_a_bodys_annotation_no_call, r#"
-{
-    let j = 0;
-    let mk = |t: Any| -> string {
-        let v: fn(?#d: 'q, x: i64) -> string =
-            select j { 0 => |#d = 1, x: i64| cast<string>(d)$, _ => never() };
-        "none"
-    };
-    mk(1)
-}
-"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "none"); FuseExpect::Jit);
-
-run!(default_under_a_bodys_annotation_a_call_passes_the_label, r#"
-{
-    let j = 0;
-    let mk = |t: Any| -> string {
-        let v: fn(?#d: 'q, x: i64) -> string =
-            select j { 0 => |#d = 1, x: i64| cast<string>(d)$, _ => never() };
-        v(#d: "s", 7)
-    };
-    mk(1)
-}
-"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "s"); FuseExpect::None);
-
-run!(default_under_a_bodys_annotation_a_call_omits_the_label, r#"
-{
-    let j = 0;
-    let mk = |t: Any| -> string {
-        let v: fn(?#d: 'q, x: i64) -> string =
-            select j { 0 => |#d = 1, x: i64| cast<string>(d)$, _ => never() };
-        "[v(7)] [v(#d: 2, 8)]"
-    };
-    mk(1)
-}
-"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "1 2"); FuseExpect::None);
+"#, refused("defaults are only allowed on direct calls"); FuseExpect::None);
 
 // A default that calls a function returning a union of members holding
 // open cells builds as the call does in a body.
@@ -4594,83 +4001,6 @@ run!(a_default_calling_one_of_two_functions, r#"
 }
 "#, prints("i64:2"); FuseExpect::Jit);
 
-run!(default_under_a_bodys_optional_annotation, r#"
-{
-    let j = 0;
-    let mk = |t: Any| -> string {
-        let v: [fn(?#d: 'q, x: i64) -> string, null] =
-            select j { 0 => |#d = 1, x: i64| cast<string>(d)$, _ => null };
-        (v$)(#d: "s", 7)
-    };
-    mk(1)
-}
-"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "s"); FuseExpect::None);
-
-run!(default_under_a_bodys_struct_annotation, r#"
-{
-    let j = 0;
-    let mk = |t: Any| -> string {
-        let v: {cb: fn(?#d: 'q, x: i64) -> string} =
-            select j { 0 => {cb: |#d = 1, x: i64| cast<string>(d)$}, _ => never() };
-        v.cb(#d: "s", 7)
-    };
-    mk(1)
-}
-"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "s"); FuseExpect::None);
-
-run!(default_under_a_bodys_array_annotation, r#"
-{
-    let j = 0;
-    let mk = |t: Any| -> string {
-        let v: Array<fn(?#d: 'q, x: i64) -> string> =
-            [select j { 0 => |#d = 1, x: i64| cast<string>(d)$, _ => never() }];
-        (v[0]$)(#d: "s", 7)
-    };
-    mk(1)
-}
-"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "s"); FuseExpect::None);
-
-run!(default_under_a_bodys_annotation_returned, r#"
-{
-    let j = 0;
-    let mk = |t: Any| {
-        let v: fn(?#d: 'q, x: i64) -> string =
-            select j { 0 => |#d = 1, x: i64| cast<string>(d)$, _ => never() };
-        v
-    };
-    mk(1)(#d: "s", 7)
-}
-"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "s"); FuseExpect::None);
-
-run!(default_of_a_factorys_variable_under_a_bodys_annotation, r#"
-{
-    let j = 0;
-    let mk = |t: 'a| -> string {
-        let v: fn(?#d: 'q, x: i64) -> string =
-            select j { 0 => |#d = t, x: i64| cast<string>(d)$, _ => never() };
-        v(7)
-    };
-    "[mk(1)] [mk("z")]"
-}
-"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "1 z"); FuseExpect::None);
-
-// The same wherever an instance is built: at a run-time bind, in a seq's
-// steps, per element of a collection, in a factory inside a factory, and
-// twice with the label decided two ways.
-run!(default_under_a_bodys_annotation_at_a_run_time_bind, r#"
-{
-    let j = 0;
-    let mk = |t: Any| -> string {
-        let v: fn(?#d: 'q, x: i64) -> string =
-            select j { 0 => |#d = 1, x: i64| cast<string>(d)$, _ => never() };
-        v(#d: "s", 7)
-    };
-    let f: fn(t: Any) -> string = never();
-    f <- mk;
-    f(1)
-}
-"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "s"); FuseExpect::None);
-
 run!(default_under_a_bodys_annotation_in_a_seqs_steps, r#"
 {
     let mk = |t: 'a| {
@@ -4691,659 +4021,20 @@ run!(default_under_a_bodys_annotation_per_element, r#"
 }
 "#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == r#"["1", "2"] ["a", "b"]"#); FuseExpect::None);
 
-run!(default_under_a_nested_bodys_annotation, r#"
-{
-    let j = 0;
-    let mk = |t: 'a| -> string {
-        let inner = |u: 'b| -> string {
-            let v: fn(?#d: 'q, x: i64) -> string =
-                select j { 0 => |#d = 1, x: i64| cast<string>(d)$, _ => never() };
-            v(#d: u, 7)
-        };
-        "[inner(1)] [inner("k")] [inner(t)]"
-    };
-    "[mk(1)] [mk("z")]"
-}
-"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "1 k 1 1 k z"); FuseExpect::None);
-
-run!(default_under_a_bodys_annotation_returned_twice, r#"
-{
-    let j = 0;
-    let mk = |t: Any| {
-        let v: fn(?#d: 'q, x: i64) -> string =
-            select j { 0 => |#d = 1, x: i64| cast<string>(d)$, _ => never() };
-        v
-    };
-    "[mk(1)(#d: "s", 7)] [mk(2)(8)]"
-}
-"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "s 1"); FuseExpect::None);
-
-// A default that holds a function is called through its label, as a
-// written argument is: the defaults of that function a call through the
-// label may omit are judged there, at the call that omits the outer one,
-// and narrow the label's variable as the written argument's would.
 run!(default_holding_a_defaulted_fn, r#"
 {
     let f = |#w: fn(?#d: 'z, x: i64) -> string = |#d = 1, x: i64| cast<string>(d)$, x: i64| w(x);
     f(7)
 }
-"#, is(Value::from("1")); FuseExpect::Jit);
+"#, refused("defaults are only allowed on direct calls"); FuseExpect::None);
 
-run!(default_holding_a_defaulted_fn_beside_a_written_one, r#"
-{
-    let f = |#w: fn(?#d: 'z, x: i64) -> string = |#d = 1, x: i64| cast<string>(d)$, x: i64| w(x);
-    "[f(7)] [f(#w: |#d = "s", x: i64| cast<string>(d)$, 8)]"
-}
-"#, is(Value::from("1 s")); FuseExpect::Jit);
-
-run!(default_holding_a_defaulted_fn_in_a_field, r#"
-{
-    let f = |#w: {cb: fn(?#d: 'z, x: i64) -> string, n: i64} = {cb: |#d = 1, x: i64| cast<string>(d)$, n: 1}, x: i64| w.cb(x);
-    f(7)
-}
-"#, is(Value::from("1")); FuseExpect::None);
-
-run!(default_holding_a_defaulted_fn_behind_a_typedef, r#"
-{
-    type W<'z> = {cb: fn(?#d: 'z, x: i64) -> string, n: i64};
-    let f = |#w: W<'z> = {cb: |#d = 1, x: i64| cast<string>(d)$, n: 1}, x: i64| w.cb(x);
-    f(7)
-}
-"#, is(Value::from("1")); FuseExpect::None);
-
-run!(default_holding_a_defaulted_fn_in_an_element, r#"
-{
-    let f = |#w: Array<fn(?#d: 'z, x: i64) -> string> = [|#d = 1, x: i64| cast<string>(d)$], x: i64| (w[0]$)(x);
-    f(7)
-}
-"#, is(Value::from("1")); FuseExpect::None);
-
-run!(default_holding_a_defaulted_fn_under_an_option, r#"
-{
-    let f = |#w: [fn(?#d: 'z, x: i64) -> string, null] = |#d = 1, x: i64| cast<string>(d)$, x: i64| select w { null as _ => "n", g => g(x) };
-    f(7)
-}
-"#, is(Value::from("1")); FuseExpect::None);
-
-run!(default_holding_a_fn_that_returns_a_defaulted_fn, r#"
-{
-    let f = |#w: fn(k: i64) -> fn(?#d: 'z, x: i64) -> string = |k: i64| |#d = 1, x: i64| cast<string>(d)$, x: i64| w(0)(x);
-    f(7)
-}
-"#, is(Value::from("1")); FuseExpect::None);
-
-run!(default_holding_a_named_defaulted_fn, r#"
-{
-    let inner = |#d = 1, x: i64| cast<string>(d)$;
-    let f = |#w: fn(?#d: 'z, x: i64) -> string = inner, x: i64| w(x);
-    "[f(7)] [inner(#d: "k", 8)]"
-}
-"#, is(Value::from("1 k")); FuseExpect::Jit);
-
-run!(default_holding_a_defaulted_fn_three_deep, r#"
-{
-    let f = |
-        #w: fn(?#d: fn(?#e: 'z, y: i64) -> string, x: i64) -> string =
-            |#d: fn(?#e: 'y, y: i64) -> string = |#e = 1, y: i64| cast<string>(e)$, x: i64| d(x),
-        x: i64
-    | w(x);
-    f(7)
-}
-"#, is(Value::from("1")); FuseExpect::Jit);
-
-run!(default_holding_a_defaulted_fn_reads_a_capture, r#"
-{
-    let mk = |t: i64| {
-        let f = |#w: fn(?#d: 'z, x: i64) -> string = |#d = t, x: i64| cast<string>(d)$, x: i64| w(x);
-        f(7)
-    };
-    mk(4)
-}
-"#, is(Value::from("4")); FuseExpect::Jit);
-
-run!(default_holding_a_defaulted_fn_in_a_generic_body, r#"
-{
-    let o = |k: 'a| {
-        let f = |#w: fn(?#d: 'z, x: i64) -> string = |#d = 1, x: i64| cast<string>(d)$, x: i64| w(x);
-        "[k] [f(7)] [f(#w: |#d = "s", x: i64| cast<string>(d)$, 8)]"
-    };
-    "[o(0)] [o("u")]"
-}
-"#, is(Value::from("0 1 s u 1 s")); FuseExpect::Jit);
-
-run!(default_holding_a_defaulted_fn_per_element, r#"
-{
-    let f = |#w: fn(?#d: 'z, x: i64) -> string = |#d = 1, x: i64| cast<string>(d)$, x: i64| w(x);
-    str::join(#sep: " ", array::map([1, 2], |k| f(k)))
-}
-"#, is(Value::from("1 1")); FuseExpect::Jit);
-
-run!(default_holding_a_defaulted_fn_in_a_seqs_step, r#"
-{
-    let f = |#w: fn(?#d: 'z, x: i64) -> string = |#d = 1, x: i64| cast<string>(d)$, x: i64| w(x);
-    seq { let a = f(7); a }
-}
-"#, is(Value::from("1")); FuseExpect::Jit);
-
-// The label's variable is one type for the call: an argument that decided
-// it first, a second default that shares it, or the function type that
-// takes the function refuses an inner default of another type, at the
-// check, as the same function written at the call is refused.
-run!(default_holding_a_defaulted_fn_of_an_arguments_type, r#"
-{
-    let f = |#w: fn(?#d: 'z, x: i64) -> string = |#d = 1, x: i64| cast<string>(d)$, y: 'z, x: i64| w(x);
-    f(3, 7)
-}
-"#, is(Value::from("1")); FuseExpect::Jit);
-
-run!(default_holding_a_defaulted_fn_of_another_type_than_an_argument, r#"
-{
-    let f = |#w: fn(?#d: 'z, x: i64) -> string = |#d = 1, x: i64| cast<string>(d)$, y: 'z, x: i64| w(x);
-    f("q", 7)
-}
-"#, prints(r#""1""#); FuseExpect::Jit);
-
-run!(written_defaulted_fn_of_another_type_than_an_argument, r#"
-{
-    let f = |#w: fn(?#d: 'z, x: i64) -> string, y: 'z, x: i64| w(x);
-    f(#w: |#d = 1, x: i64| cast<string>(d)$, "q", 7)
-}
-"#, prints(r#""1""#); FuseExpect::Jit);
-
-run!(written_defaulted_fn_of_an_arguments_type, r#"
-{
-    let f = |#w: fn(?#d: 'z, x: i64) -> string = |#d = 1, x: i64| cast<string>(d)$, y: 'z, x: i64| w(x);
-    f(#w: |#d = "s", x: i64| cast<string>(d)$, "q", 7)
-}
-"#, is(Value::from("s")); FuseExpect::Jit);
-
-run!(two_defaults_holding_defaulted_fns_of_one_type, r#"
-{
-    let f = |#v: fn(?#d: 'z, x: i64) -> string = |#d = 1, x: i64| cast<string>(d)$, #w: fn(?#d: 'z, x: i64) -> string = |#d = 1, x: i64| cast<string>(d)$, x: i64| "[v(x)] [w(x)]";
-    f(7)
-}
-"#, is(Value::from("1 1")); FuseExpect::Jit);
-
-run!(two_defaults_holding_defaulted_fns_of_two_types, r#"
-{
-    let f = |#v: fn(?#d: 'z, x: i64) -> string = |#d = 1, x: i64| cast<string>(d)$, #w: fn(?#d: 'z, x: i64) -> string = |#d = "s", x: i64| cast<string>(d)$, x: i64| "[v(x)] [w(x)]";
-    f(7)
-}
-"#, prints(r#""1 s""#); FuseExpect::Jit);
-
-run!(default_holding_one_of_two_defaulted_fns, r#"
-{
-    let c = true;
-    let f = |
-        #w: fn(?#d: 'z, x: i64) -> string = select c { true => |#d = 1, x: i64| cast<string>(d)$, false => |#d = 2, x: i64| "two" },
-        x: i64
-    | w(x);
-    f(7)
-}
-"#, is(Value::from("1")); FuseExpect::None);
-
-run!(default_holding_one_of_two_defaulted_fns_of_two_types, r#"
-{
-    let c = true;
-    let f = |
-        #w: fn(?#d: 'z, x: i64) -> string = select c { true => |#d = 1, x: i64| cast<string>(d)$, false => |#d = "z", x: i64| "two" },
-        x: i64
-    | w(x);
-    f(7)
-}
-"#, prints(r#""1""#); FuseExpect::None);
-
-// The same where the outer label is one a function type hides or makes
-// optional: a formal, a `let`'s annotation, a typedef, a function a call
-// returns (one instance, whose label the first call decides).
-run!(default_holding_a_defaulted_fn_behind_an_optional_formal, r#"
-{
-    let f = |#w: fn(?#d: 'z, x: i64) -> string = |#d = 1, x: i64| cast<string>(d)$, x: i64| w(x);
-    let g = |h: fn(?#w: fn(?#d: 'q, x: i64) -> string, x: i64) -> string| h(7);
-    g(f)
-}
-"#, is(Value::from("1")); FuseExpect::Jit);
-
-run!(default_holding_a_defaulted_fn_behind_a_closed_optional_formal, r#"
-{
-    let f = |#w: fn(?#d: 'z, x: i64) -> string = |#d = 1, x: i64| cast<string>(d)$, x: i64| w(x);
-    let g = |h: fn(?#w: fn(?#d: string, x: i64) -> string, x: i64) -> string| h(7);
-    g(f)
-}
-"#, refused("string does not contain i64"); FuseExpect::None);
-
-run!(default_holding_a_defaulted_fn_behind_a_formal_that_hides_it, r#"
-{
-    let f = |#w: fn(?#d: 'z, x: i64) -> string = |#d = 1, x: i64| cast<string>(d)$, y: 'z, x: i64| w(x);
-    let g = |h: fn(y: i64, x: i64) -> string| h(3, 7);
-    g(f)
-}
-"#, is(Value::from("1")); FuseExpect::Jit);
-
-run!(default_holding_a_defaulted_fn_behind_a_formal_that_fixes_it, r#"
-{
-    let f = |#w: fn(?#d: 'z, x: i64) -> string = |#d = 1, x: i64| cast<string>(d)$, y: 'z, x: i64| w(x);
-    let g = |h: fn(y: string, x: i64) -> string| h("q", 7);
-    g(f)
-}
-"#, prints(r#""1""#); FuseExpect::Jit);
-
-run!(default_holding_a_fn_that_returns_a_defaulted_fn_behind_a_formal_that_hides_it, r#"
-{
-    let f = |#w: fn(k: i64) -> fn(?#d: 'z, x: i64) -> string = |k: i64| |#d = 1, x: i64| cast<string>(d)$, x: i64| w(0)(x);
-    let g = |h: fn(x: i64) -> string| h(7);
-    g(f)
-}
-"#, is(Value::from("1")); FuseExpect::None);
-
-run!(default_holding_a_fn_that_returns_a_defaulted_fn_behind_an_annotation_that_hides_it, r#"
-{
-    let f = |#w: fn(k: i64) -> fn(?#d: 'z, x: i64) -> string = |k: i64| |#d = 1, x: i64| cast<string>(d)$, x: i64| w(0)(x);
-    let v: fn(x: i64) -> string = f;
-    v(7)
-}
-"#, is(Value::from("1")); FuseExpect::None);
-
-run!(default_holding_a_defaulted_fn_behind_an_annotation, r#"
-{
-    let f = |#w: fn(?#d: 'z, x: i64) -> string = |#d = 1, x: i64| cast<string>(d)$, x: i64| w(x);
-    let v: fn(?#w: fn(?#d: 'q, x: i64) -> string, x: i64) -> string = f;
-    v(7)
-}
-"#, is(Value::from("1")); FuseExpect::Jit);
-
-run!(default_holding_a_defaulted_fn_behind_a_typedefs_fn, r#"
-{
-    type H<'q> = fn(?#w: fn(?#d: 'q, x: i64) -> string, x: i64) -> string;
-    let f = |#w: fn(?#d: 'z, x: i64) -> string = |#d = 1, x: i64| cast<string>(d)$, x: i64| w(x);
-    let v: H<'q> = f;
-    v(7)
-}
-"#, is(Value::from("1")); FuseExpect::Jit);
-
-run!(default_holding_a_defaulted_fn_behind_a_closed_typedefs_fn, r#"
-{
-    type H = fn(?#w: fn(?#d: string, x: i64) -> string, x: i64) -> string;
-    let f = |#w: fn(?#d: 'z, x: i64) -> string = |#d = 1, x: i64| cast<string>(d)$, x: i64| w(x);
-    let v: H = f;
-    v(7)
-}
-"#, refused("string does not contain i64"); FuseExpect::None);
-
-run!(default_holding_a_defaulted_fn_of_a_returned_fn, r#"
-{
-    let mk = |t: i64| |#w: fn(?#d: 'z, x: i64) -> string = |#d = t, x: i64| cast<string>(d)$, x: i64| w(x);
-    let a = mk(4);
-    let b = mk(5);
-    "[a(7)] [b(#w: |#d = "s", x: i64| cast<string>(d)$, 8)]"
-}
-"#, is(Value::from("4 s")); FuseExpect::None);
-
-run!(default_holding_a_defaulted_fn_of_a_returned_fn_called_two_ways, r#"
-{
-    let mk = |t: i64| |#w: fn(?#d: 'z, x: i64) -> string = |#d = t, x: i64| cast<string>(d)$, x: i64| w(x);
-    let a = mk(4);
-    "[a(7)] [a(#w: |#d = "s", x: i64| cast<string>(d)$, 8)]"
-}
-"#, is(Value::from("4 s")); FuseExpect::None);
-
-run!(default_holding_a_defaulted_fn_in_an_abstracts_field, r#"
-{
-    type A<'z> = Abstract<{cb: fn(?#w: fn(?#d: 'z, x: i64) -> string, x: i64) -> string}>;
-    let f = |#w: fn(?#d: 'z, x: i64) -> string = |#d = 1, x: i64| cast<string>(d)$, x: i64| w(x);
-    let a = A({cb: f});
-    (a.0).cb(7)
-}
-"#, is(Value::from("1")); FuseExpect::None);
-
-// A label whose type has no variable is one type for the function's own
-// parameter and for the function as a site holds it: the defaults under
-// it are judged against it where a function type hides the label.
-run!(default_holding_a_defaulted_fn_of_a_closed_label_behind_a_formal_that_hides_it, r#"
-{
-    let f = |#w: fn(?#d: string, x: i64) -> string = |#d = "s", x: i64| cast<string>(d)$, x: i64| w(x);
-    let g = |h: fn(x: i64) -> string| h(7);
-    g(f)
-}
-"#, is(Value::from("s")); FuseExpect::Jit);
-
-run!(default_holding_a_defaulted_fn_of_another_type_than_a_closed_label_behind_a_formal_that_hides_it, r#"
-{
-    let f = |#w: fn(?#d: string, x: i64) -> string = |#d = 1, x: i64| cast<string>(d)$, x: i64| w(x);
-    let g = |h: fn(x: i64) -> string| h(7);
-    g(f)
-}
-"#, refused("string does not contain i64"); FuseExpect::None);
-
-run!(default_holding_a_defaulted_fn_three_deep_behind_labels_that_hide_it, r#"
-{
-    let f = |
-        #w: fn(x: i64) -> string =
-            |#d: fn(?#e: string, x: i64) -> string = |#e = "s", x: i64| cast<string>(e)$, x: i64| d(x),
-        x: i64
-    | w(x);
-    f(7)
-}
-"#, is(Value::from("s")); FuseExpect::Jit);
-
-run!(default_holding_a_defaulted_fn_of_another_type_three_deep_behind_labels_that_hide_it, r#"
-{
-    let f = |
-        #w: fn(x: i64) -> string =
-            |#d: fn(?#e: string, x: i64) -> string = |#e = 1, x: i64| cast<string>(e)$, x: i64| d(x),
-        x: i64
-    | w(x);
-    f(7)
-}
-"#, refused("string does not contain i64"); FuseExpect::None);
-
-/// `depth` functions, each the default of the next one's label, whose
-/// type hides the label of the function it holds.
-fn hidden_default_chain(depth: usize) -> CompactString {
-    let mut f = CompactString::from("|#d = 1, x: i64| cast<string>(d)$");
-    for _ in 0..depth {
-        f = format_compact!("|#d: fn(x: i64) -> string = {f}, x: i64| d(x)");
-    }
-    format_compact!("{{ let f = {f}; f(7) }}")
-}
-
-// Every judgment of a default compiles it again, and each compile's
-// lambda links onto the label that holds it: the compiles of one lambda
-// are judged as one, so the work grows with the depth, not with the
-// compiles made on the way down.
-run!(
-    defaults_holding_defaulted_fns_twenty_deep_behind_labels_that_hide_them,
-    hidden_default_chain(20),
-    is(Value::from("1"));
-    FuseExpect::Jit
-);
-
-/// [`hidden_default_chain`] whose labels keep an open variable for what
-/// the function they hide returns.
-fn hidden_default_open_chain(depth: usize) -> CompactString {
-    let mut f = CompactString::from("|#d = 1, x: i64| cast<string>(d)$");
-    for i in 1..=depth {
-        f = format_compact!("|#d: fn(x: i64) -> [string, 'r{i}] = {f}, x: i64| \"h\"");
-    }
-    format_compact!("{{ let f = {f}; f(7) }}")
-}
-
-// A label that is one constraint in the callee's own signature and in the
-// function as the site holds it is judged once: the work grows with the
-// depth, not with its power of two.
-run!(
-    defaults_holding_defaulted_fns_twenty_deep_behind_labels_that_hide_them_and_keep_a_variable,
-    hidden_default_open_chain(20),
-    is(Value::from("h"));
-    FuseExpect::Jit
-);
-
-run!(
-    hidden_default_constraining_open_return_cell_at_call_refused,
-    r#"{
-        let f0 = |#e: 'a = 1, x: i64| -> 'a never();
-        let f1 = |#d: fn(x: i64) -> [string, 'r] = f0, y: 'r| y;
-        let caller = |y| {
-            let r = f1(y);
-            let _: bool = r;
-            r
-        };
-        caller(true)
-    }"#,
-    refused("does not contain");
-    FuseExpect::None
-);
-
-// A default that holds its own function reaches its own judgment, which
-// is the one it gets.
-run!(default_holding_its_own_fn, r#"
-{
-    let rec f = |#a: fn(b: i64) -> i64 = f, b: i64| -> i64 b;
-    f(1)
-}
-"#, is(Value::I64(1)); FuseExpect::Jit);
-
-run!(default_passing_its_own_fn, r#"
-{
-    let g = |h: fn(b: i64) -> i64| 0;
-    let rec f = |#a: i64 = g(f), b: i64| -> i64 b;
-    f(1)
-}
-"#, is(Value::I64(1)); FuseExpect::Jit);
-
-// An abstract type's constructor holds its argument through the type's
-// representation, which no reader of the payload names a function by: a
-// default bounds the construction's parameter from below, so the
-// declaration that takes the value may widen it and one that cannot hold
-// the default refuses.
 run!(default_behind_an_abstract_constructor, r#"
 {
     type C<'z> = Abstract<fn(?#d: 'z, x: i64) -> string>;
     let c = C(|#d = 1, x: i64| cast<string>(d)$);
     c.0(7)
 }
-"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "1"); FuseExpect::None);
-
-run!(default_behind_an_abstract_constructor_takes_a_passed_value_of_another_type, r#"
-{
-    type C<'z> = Abstract<fn(?#d: 'z, x: i64) -> string>;
-    let c = C(|#d = 1, x: i64| cast<string>(d)$);
-    c.0(#d: "s", 7)
-}
-"#, prints("\"s\""); FuseExpect::None);
-
-run!(default_behind_an_abstract_wider_annotation, r#"
-{
-    type C<'z> = Abstract<fn(?#d: 'z, x: i64) -> string>;
-    let c: C<[i64, string]> = C(|#d = 1, x: i64| cast<string>(d)$);
-    "[c.0(7)] [c.0(#d: "s", 7)]"
-}
-"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "1 s"); FuseExpect::None);
-
-run!(default_of_another_type_behind_an_abstract_annotation, r#"
-{
-    type C<'z> = Abstract<fn(?#d: 'z, x: i64) -> string>;
-    let c: C<string> = C(|#d = 1, x: i64| cast<string>(d)$);
-    c.0(7)
-}
-"#, refused("type mismatch C<string> does not contain C<i64>"); FuseExpect::None);
-
-run!(default_of_another_type_behind_an_abstract_representation, r#"
-{
-    type C = Abstract<fn(?#d: string, x: i64) -> string>;
-    let c = C(|#d = 1, x: i64| cast<string>(d)$);
-    c.0(7)
-}
-"#, refused("string does not contain i64"); FuseExpect::None);
-
-run!(default_behind_an_abstract_return_type, r#"
-{
-    type C<'z> = Abstract<{cb: fn(?#d: 'z, x: i64) -> string, n: i64}>;
-    let mk = |j: i64| -> C<'z> C({cb: |#d = 1, x: i64| cast<string>(d)$, n: 1});
-    mk(0).0.cb(7)
-}
-"#, refused("type mismatch C<'z> does not contain C<i64>"); FuseExpect::None);
-
-run!(default_behind_an_abstract_return_type_written, r#"
-{
-    type C<'z> = Abstract<{cb: fn(?#d: 'z, x: i64) -> string, n: i64}>;
-    let mk = |j: i64| -> C<i64> C({cb: |#d = 1, x: i64| cast<string>(d)$, n: 1});
-    mk(0).0.cb(7)
-}
-"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "1"); FuseExpect::None);
-
-run!(default_behind_an_abstract_fits_its_factorys_variable, r#"
-{
-    type C<'z> = Abstract<fn(?#d: 'z, x: i64) -> string>;
-    let mk = |z: 'a| -> C<'a> C(|#d = z, x: i64| cast<string>(d)$);
-    let a = mk(1);
-    let b = mk("s");
-    "[a.0(7)] [b.0(7)] [b.0(#d: "t", 7)]"
-}
-"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "1 s t"); FuseExpect::None);
-
-run!(defaults_of_two_types_written_behind_an_abstract, r#"
-{
-    type C<'z> = Abstract<{cb: fn(?#d: 'z, x: i64) -> string, n: i64}>;
-    let c = C({cb: |#d = 1, x: i64| cast<string>(d)$, n: 1});
-    c <- once(c) ~ C({cb: |#d = "q", x: i64| cast<string>(d)$, n: 2});
-    select c.0.n { 2 => c.0.cb(7), _ => never() }
-}
-"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "q"); FuseExpect::None);
-
-run!(default_behind_a_callbacks_abstract_return, r#"
-{
-    type C<'z> = Abstract<fn(?#d: 'z, x: i64) -> string>;
-    let app = |f: fn(j: i64) -> C<'z>| f(0);
-    let c = app(|j: i64| C(|#d = 1, x: i64| cast<string>(d)$));
-    c.0(7)
-}
-"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "1"); FuseExpect::None);
-
-// A union member built by the value's constructor holds the value, so a
-// function under it meets the fn type there: a field of an optional
-// struct, a tuple member, an array element of an option, a variant's
-// payload.
-run!(default_hidden_under_an_optional_struct, r#"
-{
-    let g = |#x = 4096, y| x == y;
-    let t: [{f: fn(y: string) -> bool}, null] = {f: g};
-    select t { null => false, s => (s.f)("seven") }
-}
-"#, refused("cannot compare i64 with string: neither type holds the other, so the two are never equal"); FuseExpect::None);
-
-run!(default_hidden_under_a_tuple_member, r#"
-{
-    let g = |#x = 4096, y| x == y;
-    let t: [(fn(y: string) -> bool, i64), null] = (g, 1);
-    select t { null => false, s => (s.0)("seven") }
-}
-"#, refused("cannot compare i64 with string: neither type holds the other, so the two are never equal"); FuseExpect::None);
-
-run!(default_hidden_under_an_element_member, r#"
-{
-    let g = |#x = 4096, y| x == y;
-    let t: Array<[{f: fn(y: string) -> bool}, null]> = [{f: g}];
-    select t[0]$ { null => false, s => (s.f)("seven") }
-}
-"#, refused("cannot compare i64 with string: neither type holds the other, so the two are never equal"); FuseExpect::None);
-
-run!(default_hidden_under_a_variant_member, r#"
-{
-    let g = |#x = 4096, y| x == y;
-    let t: [`A(fn(y: string) -> bool), `B(i64)] = `A(g);
-    select t { `A(f) => f("seven"), `B(_) => false }
-}
-"#, refused("cannot compare i64 with string: neither type holds the other, so the two are never equal"); FuseExpect::None);
-
-// Only the member with the value's constructor judges it.
-run!(default_fits_its_variant_member, r#"
-{
-    let g = |#x = 4096, y| x == y;
-    let t: [`A(fn(y: i64) -> bool), `B(fn(y: string) -> bool)] = `A(g);
-    select t { `A(f) => f(4096), `B(f) => f("s") }
-}
-"#, |v: Result<&Value>| matches!(v, Ok(Value::Bool(true))); FuseExpect::None);
-
-// A read-only reference is a value of no writable member: the read-only
-// member alone holds it, and judges its function's default.
-run!(default_hidden_under_a_read_only_reference_member, r#"
-{
-    let g = |#x = 4096, y| x == y;
-    let t: [&fn(y: string) -> bool, &mut fn(y: i64) -> bool] = &g;
-    g(4096)
-}
-"#, refused("cannot compare i64 with string: neither type holds the other, so the two are never equal"); FuseExpect::None);
-
-run!(default_fits_its_read_only_reference_member, r#"
-{
-    let g = |#x = 4096, y| x == y;
-    let t: [&fn(y: i64) -> bool, &mut fn(y: string) -> bool] = &g;
-    g(4096)
-}
-"#, |v: Result<&Value>| matches!(v, Ok(Value::Bool(true))); FuseExpect::Jit);
-
-// A default a fn type hides decides the type its function's instance runs
-// with: here the target `str::parse` reads.
-run!(default_hidden_by_a_fn_type_decides_no_compared_parse, r#"
-{
-    let g = |#x = 4096, y: string| x == str::parse(y)$;
-    let apply = |h: fn(y: string) -> bool| h("4096");
-    apply(g)
-}
-"#, refused("must be known here, an operation reads it to know what to make"); FuseExpect::None);
-
-// A hidden label's type that only the result or the throws hold is fixed
-// by the fn type's result or throws.
-run!(default_hidden_by_a_result_type, r#"
-{
-    let f = |#n = 1, x: i64| (x, n);
-    let h: fn(x: i64) -> (i64, string) = f;
-    let s = h(1).1;
-    (str::len(s), "[s]!")
-}
-"#, refused("string does not contain i64"); FuseExpect::None);
-
-run!(default_hidden_by_a_result_element, r#"
-{
-    let f = |#d = 1, x| [d, x];
-    let g: fn(x: string) -> Array<string> = f;
-    g("s")
-}
-"#, refused("string does not contain i64"); FuseExpect::None);
-
-run!(default_hidden_by_a_generic_formal_result, r#"
-{
-    let f = |#d = 1, x| [d, x];
-    let h = |g: fn(x: 'q) -> Array<'q>, v: 'q| g(v);
-    h(f, "s")
-}
-"#, prints("[i64:1, \"s\"]"); FuseExpect::Jit);
-
-// holds i64 beside the string.
-run!(default_hidden_by_a_generic_formal_result_reaches_the_result_refused, r#"
-{
-    let f = |#d = 1, x| [d, x];
-    let h = |g: fn(x: 'q) -> Array<'q>, v: 'q| g(v);
-    let r: Array<string> = h(f, "s");
-    r
-}
-"#, refused("string does not contain i64"); FuseExpect::None);
-
-run!(default_hidden_by_a_throws, r#"
-{
-    let f = |#e = `Small, x: i64| select x { 0 => error(e)?, x => x };
-    let g: fn(x: i64) -> i64 throws Error<ErrChain<`Big>> = f;
-    let r = 0;
-    catch(e) r <- e ~ 1;
-    g(0) ~ r
-}
-"#, refused("type mismatch `Big does not contain `Small"); FuseExpect::None);
-
-// A default a fn type hides narrows the label of the function it is
-// passed as, so what decides the result later meets the default's type.
-run!(default_hidden_by_a_callback_result, r#"
-{
-    let r: Array<(i64, string)> = array::map([1, 2, 3], |#n = count(1), x: i64| (x, n));
-    r
-}
-"#, refused("does not contain"); FuseExpect::None);
-
-run!(default_hidden_by_a_generic_result, r#"
-{
-    let m = |f: fn(x: i64) -> 'b, x: i64| -> 'b f(x);
-    let r: (i64, string) = m(|#n = 1, x: i64| (x, n), 3);
-    r
-}
-"#, refused("type mismatch string does not contain i64"); FuseExpect::None);
-
-run!(default_fits_a_result_type, r#"
-{
-    let f = |#d = 1, x| [d, x];
-    let g: fn(x: i64) -> Array<i64> = f;
-    g(5)
-}
-"#, |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if a[..] == [Value::I64(1), Value::I64(5)]); FuseExpect::Jit);
+"#, refused("defaults are only allowed on direct calls"); FuseExpect::None);
 
 const DEFAULT_HIDDEN_BY_A_CALLBACK: &str = r#"
 {
@@ -5352,7 +4043,12 @@ const DEFAULT_HIDDEN_BY_A_CALLBACK: &str = r#"
 }
 "#;
 
-run!(default_hidden_by_a_callback, DEFAULT_HIDDEN_BY_A_CALLBACK, refused("cannot compute with [i64, f64]: both operands must be one numeric type"); FuseExpect::None);
+run!(
+    default_hidden_by_a_callback,
+    DEFAULT_HIDDEN_BY_A_CALLBACK,
+    refused("defaults are only allowed on direct calls");
+    FuseExpect::None
+);
 
 // Siblings that reach one ordered queuefn wrapper keep their serial
 // order when the fields, arguments or operands would fork.
@@ -5448,8 +4144,8 @@ const NESTED_TWO_DEEP: &str = r#"
 
 run!(nested_two_deep, NESTED_TWO_DEEP, refused("must be known here, an operation reads it to know what to make"); FuseExpect::None);
 
-// A builtin bound where the site's view omits a defaulted label is
-// typed at the instance's signature, which lists it.
+// Passing a builtin with a defaulted label where the site's function type
+// omits the label is refused: defaults are only allowed on direct calls.
 const BUILTIN_BOUND_WITHOUT_ITS_DEFAULT: &str = r#"
 {
     let apply = |f: fn(a: Array<i64>) -> Array<i64>, a: Array<i64>| f(a);
@@ -5457,7 +4153,12 @@ const BUILTIN_BOUND_WITHOUT_ITS_DEFAULT: &str = r#"
 }
 "#;
 
-run!(builtin_bound_without_its_default, BUILTIN_BOUND_WITHOUT_ITS_DEFAULT, prints("[i64:3, i64:1, i64:2]"); FuseExpect::None);
+run!(
+    builtin_bound_without_its_default,
+    BUILTIN_BOUND_WITHOUT_ITS_DEFAULT,
+    refused("defaults are only allowed on direct calls");
+    FuseExpect::None
+);
 
 // A builtin's variadic type is written like its other types: a trait
 // parameter in a function type there is refused as it is elsewhere.
@@ -5606,7 +4307,7 @@ run!(
         let f = |x: i64| g(['a: Number |#start: 'a = 0.0| -> 'a start]);
         f(1)
     }"#,
-    is(Value::I64(1));
+    refused("cannot be generalized");
     FuseExpect::None
 );
 
@@ -5936,14 +4637,13 @@ run!(
     "#
 ; FuseExpect::None);
 
-// A function value no binding names is one instance: an element of a
-// collection a call returns is refused at two types on direct reads,
-// whereas a let-bound array literal holding a generic function stays
-// generic on direct reads.
+// Function values held in collections are monomorphic instances, whether
+// returned from a call or bound in an array literal.
 run!(
     call_result_function_elements_are_one_instance,
     r#"{
-        let fs = array::map([1, 2], |x| 'a: Number + Singleton |x: 'a, y: 'a| -> 'a x + y);
+        let h = 'a: Number + Singleton |x: 'a, y: 'a| -> 'a x + y;
+        let fs = array::map([1, 2], |x| h);
         (fs[0]$(1, 2), fs[0]$(f32:1.5, f32:2.0))
     }"#,
     refused("cannot compute with [i64, f32]: both operands must be one numeric type");
@@ -5951,13 +4651,13 @@ run!(
 );
 
 run!(
-    let_bound_array_function_element_stays_generic,
+    let_bound_array_function_element_is_monomorphic,
     r#"{
         let h = 'a: Number + Singleton |x: 'a, y: 'a| -> 'a x + y;
         let fs = [h];
         (fs[0]$(1, 2), fs[0]$(f32:1.5, f32:2.0))
     }"#,
-    prints("[i64:3, f32:3.5]");
+    refused("cannot compute with [i64, f32]: both operands must be one numeric type");
     FuseExpect::None
 );
 
@@ -5967,8 +4667,9 @@ run!(
 run!(
     generic_function_element_with_an_unannotated_parameter,
     r#"{
+        let f = 'a: Number + Singleton |x, y: 'a| -> 'a x + y;
         let tm = |x| 0;
-        array::map(['a: Number + Singleton |x, y: 'a| -> 'a x + y, 2], tm)
+        array::map([f, 2], tm)
     }"#,
     prints("[i64:0, i64:0]");
     FuseExpect::None
@@ -5994,8 +4695,8 @@ async fn generic_function_elements_elaborate_in_any_task_order() -> Result<()> {
     use graphix_package_core::testing::init;
     const RUNS: usize = 60;
     let code = arcstr::literal!(
-        "{ let m = array::map([1, 2], |x| 'a: Number + Singleton |x: 'a, y: 'a| -> 'a x + y); \
-         array::len(m) }"
+        "{ let f = 'a: Number + Singleton |x: 'a, y: 'a| -> 'a x + y; \
+         let m = array::map([1, 2], |x| f); array::len(m) }"
     );
     let (tx, _rx) = tokio::sync::mpsc::channel(1000);
     let ctx = init(tx, crate::TEST_REGISTER).await?;
@@ -6015,8 +4716,8 @@ async fn generic_function_elements_elaborate_in_any_task_order() -> Result<()> {
     Ok(())
 }
 
-// Multiple copies of a generic function or generic lambdas in an array
-// literal generalize together, so each read picks the quantifier anew.
+// Copies of a generic function in an array literal are monomorphic: one
+// type across the array, refused when called at two types.
 const GENERIC_ADD: &str = "let g = 'q: Number + Singleton |x, y: 'q| -> 'q x + y;";
 
 run!(
@@ -6027,7 +4728,7 @@ run!(
 
 run!(
     generic_function_copies_in_an_array_called_at_two_types,
-    prints("[u8:3, i64:3]"),
+    refused("cannot compute with [u8, i64]: both operands must be one numeric type"),
     "/test.gx" => format!(
         "{GENERIC_ADD} let fs = [g, g]; let result = (fs[0]$(u8:1, u8:2), fs[1]$(i64:1, i64:2))"
     )
@@ -6035,7 +4736,7 @@ run!(
 
 run!(
     two_generic_lambdas_in_an_array_instantiated_at_two_types,
-    prints(r#"[i64:1, "s"]"#),
+    refused("type mismatch i64 does not contain string"),
     "/test.gx" => r#"
         let fs = [|x| x, |y| y];
         let n: Array<fn(x: i64) -> i64> = fs;
@@ -6070,7 +4771,7 @@ run!(
 
 run!(
     generic_function_literals_in_an_array,
-    refused("cannot compute with [u8, f64]: both operands must be one numeric type"),
+    refused("cannot be generalized"),
     "/test.gx" => r#"
         let fs = ['q: Number + Singleton |x, y: 'q| -> 'q x + y, 'q: Number + Singleton |x, y: 'q| -> 'q x * y];
         let result = array::map(fs, |f| (f(u8:1, u8:2), f(1.5, 2.5)))
@@ -6115,30 +4816,6 @@ run!(
          fs <- [|x: u8, y: u8| x * y]; let result = a"
     )
 ; FuseExpect::None);
-
-/// A generic holder bound in an earlier input keeps its quantifier rigid
-/// against a monomorphic write in a later input.
-#[tokio::test(flavor = "current_thread")]
-async fn generic_function_copies_in_earlier_input_refuse_a_monomorphic_write()
--> Result<()> {
-    use graphix_package_core::testing::init;
-    let (tx, _rx) = tokio::sync::mpsc::channel(1000);
-    let ctx = init(tx, crate::TEST_REGISTER).await?;
-    let _g = ctx.rt.compile(arcstr::ArcStr::from(GENERIC_ADD)).await?;
-    let _fs = ctx.rt.compile(arcstr::literal!("let fs = [g, g]")).await?;
-    let err = ctx
-        .rt
-        .compile(arcstr::literal!("fs <- [|x: u8, y: u8| x * y]"))
-        .await
-        .unwrap_err();
-    let msg = format!("{err:#}");
-    assert!(
-        msg.contains("a generic binding, so what is written to it must be as general"),
-        "{msg}"
-    );
-    ctx.shutdown().await;
-    Ok(())
-}
 
 /// A later input copies an earlier input's generic function value twice,
 /// and the copies stay generic, as in one program.
@@ -6195,11 +4872,12 @@ run!(intrinsic_callback_arity_refused, r#"{
     g([1], || true)
 }"#, refused("this collection's callback takes 1 argument, but its type fn() -> bool takes 0"); FuseExpect::None);
 
-// A quantified lambda handed to a builtin that calls it back: the
+// A quantified function handed to a builtin that calls it back: the
 // formal's quantifier is the argument's own, generic in it, not a
 // variable of its environment.
 run!(quantified_lambda_through_a_builtin_callback, r#"{
-    let gs = array::group('a: Number |x: 'a| -> 'a x, |n, _| n == 1);
+    let id = 'a: Number |x: 'a| -> 'a x;
+    let gs = array::group(id, |n, _| n == 1);
     array::map(gs, |f| f(2))
 }"#, |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if a[..] == [Value::I64(2)]); FuseExpect::None);
 
@@ -6693,19 +5371,20 @@ run!(
         n <- select n { k if k < 8 => k + 1, _ => never() };
         let src = select n { k if k < 2 => [10], _ => [] };
         let gs = array::map(src, |k: i64| |#factor: i64 = k, x: i64| -> i64 x * factor);
-        let saved: fn(x: i64) -> i64 = never();
+        let saved = never();
         saved <- gs[0]$;
         select n { k if k >= 4 => saved(k), _ => never() }
     }"#,
     is(Value::I64(40))
 );
 
-// A lambda literal's own quantifier is its callers' to pick: the check of
-// the definition around it settles neither it nor its constructor element.
+// An unnamed lambda with a declared type variable in argument position is
+// refused: bind it with `let` to generalize.
 run!(
     an_argument_lambdas_quantifier_stays_open,
     r#"{ let f = |x: 'z| 0; let g = || f('c: Collection |c: 'c| 0); g() }"#,
-    is(Value::I64(0))
+    refused("cannot be generalized");
+    FuseExpect::None
 );
 
 // A `let rec` self-call that omits a default checks it against the shared
@@ -6876,12 +5555,6 @@ const A_DEFAULT_CALL_RESULT_WITH_AN_OPEN_CELL_AT_TWO_TYPES: &str = r#"{
     "[f(1, 7)][f("a", 7)]"
 }"#;
 
-const A_DEFAULT_CALL_RESULT_WITH_A_DEFAULTED_FUNCTION: &str = r#"{
-    let mk = |k: i64| |#d = 1, x: i64| cast<string>(d)$;
-    let f = |#w: fn(?#d: 'z, x: i64) -> string = mk(0), x: i64| w(x);
-    f(7)
-}"#;
-
 const A_DEFAULT_CALL_RESULT_THAT_FIXES_THE_VARIABLE: &str = r#"{
     let mk = |k: i64| |d: i64, x: i64| cast<string>(d)$;
     let f = |#w: fn(d: 'z, x: i64) -> string = mk(0), y: 'z, x: i64| w(y, x);
@@ -6903,62 +5576,11 @@ run!(
 );
 
 run!(
-    a_default_call_result_with_a_defaulted_function,
-    A_DEFAULT_CALL_RESULT_WITH_A_DEFAULTED_FUNCTION,
-    is(Value::from("1"));
-    FuseExpect::None
-);
-
-run!(
     a_default_call_result_that_fixes_the_variable,
     A_DEFAULT_CALL_RESULT_THAT_FIXES_THE_VARIABLE,
     refused("does not contain");
     FuseExpect::None
 );
-
-// A default that raises is called through the function type its definition
-// is held to, so that type declares what it raises.
-const A_RAISING_DEFAULT_BEHIND_A_TYPEDEF: &str = r#"{
-    type W = fn(?#d: i64, x: i64) -> i64;
-    let mk = |k: i64| -> W |#d = error(`E)?, x: i64| d + x;
-    let r: [i64, null] = null;
-    {
-        catch(e) r <- e ~ 42;
-        mk(0)(7)
-    };
-    r$
-}"#;
-
-const A_RAISING_DEFAULT_BEHIND_A_TYPEDEF_THAT_THROWS: &str = r#"{
-    type W = fn(?#d: i64, x: i64) -> i64 throws Error<ErrChain<`E>>;
-    let mk = |k: i64| -> W |#d = error(`E)?, x: i64| d + x;
-    let r: [i64, null] = null;
-    {
-        catch(e) r <- e ~ 42;
-        mk(0)(7)
-    };
-    r$
-}"#;
-
-const A_RAISING_DEFAULT_BEHIND_A_HIDING_RETURN_TYPE: &str = r#"{
-    let mk = |k: i64| -> fn(x: i64) -> i64 |#d = error(`E)?, x: i64| d + x;
-    let r: [i64, null] = null;
-    {
-        catch(e) r <- e ~ 42;
-        mk(0)(7)
-    };
-    r$
-}"#;
-
-const A_RAISING_DEFAULT_BEHIND_A_HIDING_RETURN_TYPE_THAT_THROWS: &str = r#"{
-    let mk = |k: i64| -> fn(x: i64) -> i64 throws Error<ErrChain<`E>> |#d = error(`E)?, x: i64| d + x;
-    let r: [i64, null] = null;
-    {
-        catch(e) r <- e ~ 42;
-        mk(0)(7)
-    };
-    r$
-}"#;
 
 const A_RAISING_DEFAULT_NAMED_BY_ITS_CALL: &str = r#"{
     let mk = |k: i64| |#d = error(`E)?, x: i64| d + x;
@@ -6970,55 +5592,9 @@ const A_RAISING_DEFAULT_NAMED_BY_ITS_CALL: &str = r#"{
     r$
 }"#;
 
-const A_RAISING_DEFAULT_PASSED_TO_AN_OPEN_THROWS: &str = r#"{
-    let f = |#d = error(`E)?, x: i64| d + x;
-    let app = |g: fn(x: i64) -> i64 throws 'e, y: i64| g(y);
-    let r: [i64, null] = null;
-    {
-        catch(e) r <- e ~ 42;
-        app(f, 3)
-    };
-    r$
-}"#;
-
-run!(
-    a_raising_default_behind_a_typedef,
-    A_RAISING_DEFAULT_BEHIND_A_TYPEDEF,
-    refused_renumbered("type mismatch W does not contain fn(?#d: i64 = '_0, x: i64) -> i64 throws Error<ErrChain<'_1>>");
-    FuseExpect::None
-);
-
-run!(
-    a_raising_default_behind_a_typedef_that_throws,
-    A_RAISING_DEFAULT_BEHIND_A_TYPEDEF_THAT_THROWS,
-    is(Value::I64(42));
-    FuseExpect::Jit
-);
-
-run!(
-    a_raising_default_behind_a_hiding_return_type,
-    A_RAISING_DEFAULT_BEHIND_A_HIDING_RETURN_TYPE,
-    refused("type mismatch _ does not contain Error<ErrChain<`E>>");
-    FuseExpect::None
-);
-
-run!(
-    a_raising_default_behind_a_hiding_return_type_that_throws,
-    A_RAISING_DEFAULT_BEHIND_A_HIDING_RETURN_TYPE_THAT_THROWS,
-    is(Value::I64(42));
-    FuseExpect::Jit
-);
-
 run!(
     a_raising_default_named_by_its_call,
     A_RAISING_DEFAULT_NAMED_BY_ITS_CALL,
-    is(Value::I64(42));
-    FuseExpect::Jit
-);
-
-run!(
-    a_raising_default_passed_to_an_open_throws,
-    A_RAISING_DEFAULT_PASSED_TO_AN_OPEN_THROWS,
     is(Value::I64(42));
     FuseExpect::Jit
 );
@@ -7027,17 +5603,6 @@ run!(
 // returned function's `throws` is what names the instance.
 const A_DEFAULT_RAISING_THROUGH_THE_FACTORYS_VARIABLE: &str = r#"{
     let mk = |k: Result<i64, 'e>| |#d = k?, x: i64| d + x;
-    let r: [string, null] = null;
-    {
-        catch(e) r <- e ~ "[e.0.error]";
-        mk(error(`E))(7)
-    };
-    r$
-}"#;
-
-const A_DEFAULT_RAISING_THROUGH_THE_FACTORYS_VARIABLE_THAT_THROWS: &str = r#"{
-    let mk = |k: Result<i64, 'e>| -> fn(?#d: i64, x: i64) -> i64 throws Error<ErrChain<'e>>
-        |#d = k?, x: i64| d + x;
     let r: [string, null] = null;
     {
         catch(e) r <- e ~ "[e.0.error]";
@@ -7066,29 +5631,6 @@ const A_DEFAULT_RAISING_THROUGH_THE_FACTORYS_VARIABLE_USED_INSIDE: &str = r#"{
     r$
 }"#;
 
-const A_DEFAULT_RAISING_THROUGH_TWO_OF_THE_FACTORYS_VARIABLES: &str = r#"{
-    let mk = |k: Result<i64, 'e>, j: Result<i64, 'f>| -> fn(?#d: i64, x: i64) -> i64 throws Error<ErrChain<'e>>
-        |#d = k? + j?, x: i64| d + x;
-    { catch(e) 0; mk(error(`E), 1)(7) }
-}"#;
-
-const A_DEFAULT_RAISING_THROUGH_ONE_OF_THE_FACTORYS_VARIABLES_AND_A_CLOSED_ONE: &str = r#"{
-    let mk = |k: Result<i64, 'e>, j: Result<i64, `F>| -> fn(?#d: i64, x: i64) -> i64 throws Error<ErrChain<['e, `F]>>
-        |#d = k? + j?, x: i64| d + x;
-    let r: [string, null] = null;
-    {
-        catch(e) r <- e ~ "[e.0.error]";
-        mk(error(`E), 1)(7)
-    };
-    r$
-}"#;
-
-const A_DEFAULT_RAISING_THROUGH_THE_FACTORYS_VARIABLE_THAT_THROWS_ANOTHER_TYPE: &str = r#"{
-    let mk = |k: Result<i64, 'e>| -> fn(?#d: i64, x: i64) -> i64 throws Error<ErrChain<`Z>>
-        |#d = k?, x: i64| d + x;
-    mk
-}"#;
-
 run!(
     a_default_raising_through_the_factorys_variable_infers_the_throws,
     A_DEFAULT_RAISING_THROUGH_THE_FACTORYS_VARIABLE,
@@ -7096,8 +5638,6 @@ run!(
     FuseExpect::Jit
 );
 
-// a_default_raising_through_the_factorys_variable_infers_the_throws (was
-// declared for another error.
 run!(
     a_default_raising_through_the_factorys_variable_to_a_catch_of_another_type_refused,
     r#"{
@@ -7114,13 +5654,6 @@ run!(
 );
 
 run!(
-    a_default_raising_through_the_factorys_variable_that_throws,
-    A_DEFAULT_RAISING_THROUGH_THE_FACTORYS_VARIABLE_THAT_THROWS,
-    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "`E");
-    FuseExpect::Jit
-);
-
-run!(
     a_default_raising_through_the_factorys_variable_closed,
     A_DEFAULT_RAISING_THROUGH_THE_FACTORYS_VARIABLE_CLOSED,
     |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "`E");
@@ -7134,34 +5667,14 @@ run!(
     FuseExpect::Jit
 );
 
-run!(
-    a_default_raising_through_two_of_the_factorys_variables,
-    A_DEFAULT_RAISING_THROUGH_TWO_OF_THE_FACTORYS_VARIABLES,
-    refused("type mismatch 'e: unbound does not contain 'f: unbound");
-    FuseExpect::None
-);
-
-run!(
-    a_default_raising_through_one_of_the_factorys_variables_and_a_closed_one,
-    A_DEFAULT_RAISING_THROUGH_ONE_OF_THE_FACTORYS_VARIABLES_AND_A_CLOSED_ONE,
-    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "`E");
-    FuseExpect::Jit
-);
-
-run!(
-    a_default_raising_through_the_factorys_variable_declared_another_type,
-    A_DEFAULT_RAISING_THROUGH_THE_FACTORYS_VARIABLE_THAT_THROWS_ANOTHER_TYPE,
-    refused("type mismatch `Z does not contain 'e");
-    FuseExpect::None
-);
-
 // A comparison is judged where the check decides its operands' types: a
 // binding something writes is one function, here `y: [i64, string]`, and
 // a value held in data is its copy's type. A call's instance, narrower,
 // is not judged again.
 run!(written_binding_with_a_declared_variable_is_one_function, r#"
 {
-    let t = 'a: Number |x: 'a, y| -> bool x == y;
+    let f = 'a: Number |x: 'a, y| -> bool x == y;
+    let t = f;
     let r = &mut t;
     [t(1, 2), t(1, "s"), t(1, 1)]
 }
@@ -7171,7 +5684,8 @@ run!(written_binding_with_a_declared_variable_is_one_function, r#"
 
 run!(written_binding_called_through_data_is_one_function, r#"
 {
-    let t = 'a: Number |x: 'a, y| -> bool x == y;
+    let f = 'a: Number |x: 'a, y| -> bool x == y;
+    let t = f;
     let r = &mut t;
     let fs = [t];
     let g = fs[0]$;
@@ -7183,7 +5697,8 @@ run!(written_binding_called_through_data_is_one_function, r#"
 
 run!(written_binding_called_at_one_type_that_cannot_compare, r#"
 {
-    let t = 'a: Number |x: 'a, y| -> bool x == y;
+    let f = 'a: Number |x: 'a, y| -> bool x == y;
+    let t = f;
     let r = &mut t;
     t(1, "s")
 }
@@ -7501,21 +6016,21 @@ run!(
     is(Value::I64(1))
 );
 
-// A variable a lambda writes bare in its signature is its scheme's as one
-// its header declares is: a call of the lambda where it is written copies
-// it, so each instance of the function around decides it.
+// An unnamed lambda with a bare type variable cannot be generalized; bound
+// with `let`, each instance of the enclosing function decides the variable.
 run!(
     a_bare_variable_of_a_lambda_called_in_place_is_each_instances,
     "{ let ka = |s| { let r = (|x: [i64, 'a]| -> [i64, 'a] x)(s); \"[r]\" }; \
        (ka(\"abc\"), ka(1.5)) }",
-    prints(r#"["abc", "1.5"]"#)
+    refused("cannot be generalized");
+    FuseExpect::None
 );
 
 run!(
-    a_bare_variable_of_a_lambda_called_in_place_under_a_select_is_each_instances,
+    a_bare_variable_of_a_let_lambda_under_a_select_is_each_instances,
     "{ let ka = |v| select v { \
          f32 as f => 1, \
-         string as s => \"text, [(|x: [i64, 'a]| -> [i64, 'a] x)(s)]\", \
+         string as s => { let id = |x: [i64, 'a]| -> [i64, 'a] x; \"text, [id(s)]\" }, \
          `A => \"A\" }; \
        (ka(\"x\"), array::map(cast<Array<[f32, string, `A]>>([\"y\", \"z\"])$, ka)) }",
     prints(r#"["text, x", ["text, y", "text, z"]]"#)
@@ -7872,20 +6387,6 @@ run!(
 );
 
 run!(
-    undecided_local_in_default_called_through_fn_type,
-    r#"{
-    let f = |#d = {
-        let a = never();
-        array::find_map(a, |x: i64| { let g = |y: i64| a; g(0) })
-    }, x: i64| any(d, x);
-    let call = |h: fn(?#d: null, x: i64) -> [i64, null]| h(7);
-    call(f)
-}"#,
-    is(Value::I64(7));
-    FuseExpect::None
-);
-
-run!(
     callback_inside_labeled_default_decides_error_cell,
     r#"{
     let outer = |#d = {
@@ -8100,7 +6601,7 @@ run!(
     checked_default_handles_normalized_error_and_demanded_types,
     r#"{
     trait Ctor { val size: fn(self<'a>) -> i64 };
-    let f = { let g = |#d = 'c: Ctor |x: ['z, 'c<i64>]| 100, x: i64| d; g(0) };
+    let f = { let h = 'c: Ctor |x: ['z, 'c<i64>]| 100; let g = |#d = h, x: i64| d; g(0) };
     let b = true;
     let e: [Error<i64>, Error<string>] = {
         let g = |#d = select b { true => error(1), false => error("x") }, x: i64| d;
@@ -8283,72 +6784,12 @@ run!(
 );
 
 run!(
-    unnamed_poly_lambda_stand_as_forwards_internal_cells,
+    unnamed_lambda_with_trait_param_refused,
     r#"{
         use Collection::*;
-        let f = {
-            let wrap = |_: i64| (|c: Collection, y| map(c, |x| {
-                let tm_f = {
-                    let h = |_: i64| (|#tm_d = y, tm_x: i64| tm_d);
-                    h(0)
-                };
-                tm_f(0)
-            }));
-            wrap(0)
-        };
-        let v = 5;
-        array::map(f([1, -100], &v), |r| *r)
+        let wrap = |_: i64| (|c: Collection, y| map(c, |x| y));
+        wrap(0)
     }"#,
-    |v: Result<&Value>| matches!(
-        v,
-        Ok(Value::Array(a)) if a.as_ref() == [Value::I64(5), Value::I64(5)]
-    );
-    FuseExpect::None
-);
-
-run!(
-    unnamed_poly_lambda_stand_as_cast_hides_collection_return,
-    r#"{
-        use Collection::*;
-        let f = {
-            let wrap = |_: i64| (|c: Collection, y| cast<Array<Any>>(map(c, |x| {
-                let tm_f = {
-                    let h = |_: i64| (|#tm_d = y, tm_x: i64| tm_d);
-                    h(0)
-                };
-                tm_f(0)
-            })));
-            wrap(0)
-        };
-        let v = 5;
-        f([1, -100], &v)
-    }"#,
-    |v: Result<&Value>| matches!(
-        v,
-        Ok(Value::Error(e)) if format!("{e}").contains("can't cast a reference")
-    );
-    FuseExpect::None
-);
-
-run!(
-    unnamed_poly_lambda_stand_as_cast_hides_collection_return_value,
-    r#"{
-        use Collection::*;
-        let f = {
-            let wrap = |_: i64| (|c: Collection, y| cast<Array<Any>>(map(c, |x| {
-                let tm_f = {
-                    let h = |_: i64| (|#tm_d = y, tm_x: i64| tm_d);
-                    h(0)
-                };
-                tm_f(0)
-            })));
-            wrap(0)
-        };
-        f([1, -100], 5)
-    }"#,
-    |v: Result<&Value>| matches!(
-        v,
-        Ok(Value::Array(a)) if a.as_ref() == [Value::I64(5), Value::I64(5)]
-    );
+    refused("an unnamed lambda cannot be generic");
     FuseExpect::None
 );

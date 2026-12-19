@@ -679,7 +679,7 @@ async fn a_restored_block_type_is_found() -> Result<()> {
     let mk = |#k = { type L = [`Nil, `Cons(i64, L)]; |v: [`Y, `Z(L)]| v }, z: i64| (z, k);
     let (n, k) = mk(1);
     let h = |#d = { type K = [`Nil, `Cons(i64, K)]; let l: K = `Cons(1, `Nil); l }, x: i64| (d, x);
-    let s = {k: h};
+    let s = {k: |x: i64| h(x)};
     let t: {k: fn(x: i64) -> 'r} = s;
     let r = json::read(r#"["Z",["Cons",1,"Nil"]]"#);
     k(r$);
@@ -732,7 +732,10 @@ async fn a_restored_block_trait_dispatches() -> Result<()> {
     let r = {
         trait Tr { val m: fn(self) -> i64 };
         impl Tr for i64 { let m = |x| x + 1 };
-        let mk = |z: i64| |x: Tr| Tr::m(x) + z;
+        let mk = |z: i64| {
+            let f = |x: Tr| Tr::m(x) + z;
+            f
+        };
         let xs = [10, 20];
         let fs = array::map(xs, |i| mk(i));
         let saved = once(fs);
@@ -1735,7 +1738,7 @@ async fn restored_nested_instances_specialize_enclosing_bounds() -> Result<()> {
 #[tokio::test]
 async fn program_image_preserves_bind_name_position() -> Result<()> {
     let prog = r#"{
-        let mk = |k: i64| -> fn(?#d: string, x: i64) -> string |#d = {
+        let mk = |k: i64| |#d = {
             let y = never();
             let r = &mut y;
             let status = mod d dynamic {

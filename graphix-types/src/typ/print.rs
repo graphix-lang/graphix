@@ -252,6 +252,16 @@ impl fmt::Display for Brief<'_> {
     }
 }
 
+/// Like [`Brief`], capped at [`Brief::BYTES`] under the current print flags
+/// without adding [`PrintFlag::DerefTVars`].
+pub(crate) struct BriefAsIs<'a>(pub &'a Type);
+
+impl fmt::Display for BriefAsIs<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_capped(f, self.0, Brief::BYTES)
+    }
+}
+
 /// `typ`'s first `bytes` as printed under the current flags, then `…`
 /// where it was cut.
 fn write_capped(f: &mut fmt::Formatter<'_>, typ: &Type, bytes: usize) -> fmt::Result {

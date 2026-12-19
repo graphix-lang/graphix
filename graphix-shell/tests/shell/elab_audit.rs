@@ -79,7 +79,8 @@ fn an_instance_returning_the_sites_union_narrows_nothing() {
 fn a_read_of_a_declared_variables_bound_narrows_nothing() {
     let dir = tempfile::tempdir().expect("tempdir");
     let program = "let w = |u| {\n\
-                     let v = |q| 'a: {n: i64} |s: 'a| s.n;\n\
+                     let r = 'a: {n: i64} |s: 'a| s.n;\n\
+                     let v = |q| r;\n\
                      v(u)\n\
                    };\n\
                    let f = w(0);\n\

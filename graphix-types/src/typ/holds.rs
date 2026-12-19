@@ -1286,8 +1286,7 @@ impl<'e> Holds<'e> {
                         let def_tag: u8 = match a.kind.default() {
                             None => 0,
                             Some(DefaultType::Param) => 1,
-                            Some(DefaultType::Each) => 2,
-                            Some(DefaultType::Of(_)) => 3,
+                            Some(DefaultType::Of(_)) => 2,
                         };
                         def_tag.hash(&mut h);
                         a.is_positional().hash(&mut h);

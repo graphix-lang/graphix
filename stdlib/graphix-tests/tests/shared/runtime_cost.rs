@@ -23,7 +23,8 @@ async fn idle_slots_do_not_enter_their_call_sites() -> Result<()> {
             i <- select i { x if x < 100 => x + 1, _ => never() };
             let z = 0;
             let rs = array::concat([&i], array::init(200, |_| &z));
-            let mapped = array::map(rs, |#extra: i64 = i, r| *r + extra + 1);
+            let step = |#extra: i64 = i, r| *r + extra + 1;
+            let mapped = array::map(rs, |r| step(r));
             (i, mapped[0]$, mapped[200]$)
           }"#
         } else {

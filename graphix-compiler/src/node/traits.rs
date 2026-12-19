@@ -36,8 +36,8 @@ use crate::{
     },
     stack::ensure_sufficient,
     typ::{
-        AbstractId, AmbiguousMember, CoreTrait, DefaultType, FnArgKind, FnArgType,
-        FnType, ResolvedRef, TVar, TraitId, Type, TypeDefId, TypeRef, bounds,
+        AbstractId, AmbiguousMember, CoreTrait, FnArgKind, FnArgType, FnType,
+        ResolvedRef, TVar, TraitId, Type, TypeDefId, TypeRef, bounds,
         check_bounds_acyclic, seed_conjuncts,
         tvar::{RigidGate, current_level},
     },
@@ -96,23 +96,7 @@ pub(crate) fn method_sig(
     if !quantifiers.iter().any(|q| &**q == "self") {
         quantifiers.push(literal!("self"));
     }
-    // a label the method lets a call leave out takes the default of the
-    // implementation the call's receiver picks
-    let args = ft.args.iter().map(|a| match &a.kind {
-        FnArgKind::Labeled { name, default: Some(_) } => FnArgType {
-            kind: FnArgKind::Labeled {
-                name: name.clone(),
-                default: Some(DefaultType::Each),
-            },
-            typ: a.typ.clone(),
-        },
-        _ => a.clone(),
-    });
-    Ok(FnType {
-        args: GcSlice::from_iter(args),
-        quantifiers: Arc::from_iter(quantifiers.drain(..)),
-        ..ft
-    })
+    Ok(FnType { quantifiers: Arc::from_iter(quantifiers.drain(..)), ..ft })
 }
 
 /// Under a check by bounds, whether a method's body, whose binding holds
@@ -121,7 +105,7 @@ pub(crate) fn method_sig(
 /// declaration with its variables held as constants. The variables the
 /// body's check held as constants are the scheme's from here on.
 fn fits_declared(ctx: &CompileCtx, made: &Type, declared: &Type) -> Result<()> {
-    bounds::fits(&ctx.env, made, declared, current_level(), true)
+    bounds::fits(&ctx.env, made, declared, current_level())
 }
 
 /// A trait method as the trait declares it: its signature
@@ -142,6 +126,16 @@ pub(crate) fn method_decl(
             "trait method {} takes no `self` argument, so no call can dispatch it: \
              only a core trait's method, which the runtime calls, may return `self` \
              alone",
+            m.name.name
+        )
+    }
+    if let Some(label) = m.typ.args.iter().find_map(|a| match &a.kind {
+        FnArgKind::Labeled { name, default: Some(_) } => Some(name),
+        _ => None,
+    }) {
+        bail!(
+            "trait method {} cannot have defaulted label ?#{label}: trait methods do \
+             not support defaulted labels (use a required label `#{label}`)",
             m.name.name
         )
     }

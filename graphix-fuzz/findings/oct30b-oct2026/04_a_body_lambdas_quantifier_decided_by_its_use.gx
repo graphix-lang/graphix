@@ -1,3 +1,4 @@
+// expect: reject
 // A generic lambda literal in a function body, used at one type through an
 // array: the definition's check decided its quantifier, and an instance of
 // the body, typing the literal from that check, held the quantifier rigid

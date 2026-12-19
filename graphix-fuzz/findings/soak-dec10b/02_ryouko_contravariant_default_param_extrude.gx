@@ -1,3 +1,4 @@
+// expect: reject
 // Extruding a function type with an optional labeled default parameter
 // (`?#d: 'z`) across a scope boundary must extrude DefaultType::Param
 // invariantly so the argument's concrete type flows back into `'z`.

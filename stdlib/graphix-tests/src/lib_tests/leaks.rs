@@ -94,7 +94,7 @@ async fn rebind_defaults_leave_no_store_entries() -> Result<()> {
         "{
           let f = |#a: i64 = 1, x: i64| x + a;
           let g = |#b: i64 = 2, x: i64| x * b;
-          let h: fn(x: i64) -> i64 = f;
+          let h = f;
           let k = 0;
           k <- sys::time::timer(duration:0.005s, true) ~ k + 1;
           h <- select k % 2 { 0 => f, _ => g };
@@ -2479,7 +2479,7 @@ async fn orphaned_arena_bind_and_dynamic_calls_keep_no_leaks(mode: Mode) -> Resu
     ctx.rt.wait_idle().await?;
     let base = held(&ctx).await?;
     let prog = r#"{
-        type W = fn(?#d: i64, x: i64) -> i64 throws Error<ErrChain<`E>>;
+        type W = fn(#d: i64, x: i64) -> i64 throws Error<ErrChain<`E>>;
         |k: i64| -> W |#d = { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (error(`E)?); tm_g(0) }; tm_f(0) }, x| {
             let tm_f = |#tm_d = (d / x), tm_x: i64| tm_d;
             tm_f(0)

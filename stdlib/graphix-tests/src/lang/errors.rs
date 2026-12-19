@@ -2072,7 +2072,7 @@ run!(
         {
             catch(e) hits <- e ~ (hits + 1);
             let a = app(f_body, 3);
-            let b = app(f_def, 3);
+            let b = f_def(3);
             a + b
         };
         select hits { 2 => hits, _ => never() }

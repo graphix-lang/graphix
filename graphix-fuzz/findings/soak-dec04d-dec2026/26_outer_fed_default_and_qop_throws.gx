@@ -1,3 +1,4 @@
+// expect: reject
 // An outer-fed defaulted function parameter with an open variable and `?`
 // throws agrees between check and elaboration.
 // Found by dec04d (ryouko).

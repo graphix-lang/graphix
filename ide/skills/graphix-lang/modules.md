@@ -231,26 +231,26 @@ ok trait T { val m: fn(self, x: [Array<'a>, Array<string>], y: 'a) -> 'a }; impl
 no "does not implement the declared fn(self: i64, x: 'a) -> 'a" trait T { val m: fn(self, x: 'a) -> 'a }; impl T for i64 { let m: fn(self, x: i64) -> i64 = |s, x| x }; T::m(1, 1)
 ```
 
-A method whose value reads a binding (a name, or a field or tuple of
-one: `let put = s.g`) is held to the declaration by one instance of the
-binding fitting it, annotated or not: the binding may be more general,
-take more or return less (`let m = f` over `f: fn(s: i64) -> i64` under
-`-> [i64, null]`). A function a call returns (`mk(0)`) and a binding
-something writes are one instance, whose types all uses share: one fits
-a declaration at one type and is refused under a variable each call
-picks, as the method's value or called by the method's lambda through a
-binding (`s0.h` over `let s0 = {h: mk()}`). So is a method that writes
-an outer binding. The refusal says only "a declared type variable meets
-a value from outside the definition that declares it", or, for the
-outer write and for `let put = mk(0)` alike, "the implementation writes
-it to a binding outside its let, which has one type all uses share".
-Write the call inside the lambda (`|s, x| mk(0)(s, x)`), a lambda in the
-function's place, a type on the written binding that holds every `'a`
-(`let y: Any`), or the declaration at one type.
+A method whose value reads a generic binding (`let put = g`) is held to
+the declaration by one instance of the binding fitting it, annotated or
+not: the binding may be more general, take more or return less (`let m =
+f` over `f: fn(s: i64) -> i64` under `-> [i64, null]`). A function a call
+returns (`mk(0)`), a struct field holding a lambda (`s.g`), and a binding
+something writes are one monomorphic instance, whose types all uses share:
+one fits a declaration at one type and is refused under a variable each
+call picks, as the method's value or called by the method's lambda. So is
+a method that writes an outer binding. The refusal says only "a declared
+type variable meets a value from outside the definition that declares it",
+or, for the outer write and for `let put = mk(0)` alike, "the
+implementation writes it to a binding outside its let, which has one type
+all uses share". Write the call inside the lambda (`|s, x| mk(0)(s, x)`),
+a direct `let` binding in the function's place, a type on the written
+binding that holds every `'a` (`let y: Any`), or the declaration at one
+type.
 
 ```graphix,cases
-ok let s = {g: |s, x| x}; trait Put { val put: fn(self, x: 'a) -> 'a = s.g }; impl Put for i64 {}; (Put::put(1, 1), Put::put(1, "s"))
-ok let s = {g: |s, x| x}; trait Put { val put: fn(self, x: 'a) -> 'a }; impl Put for i64 { let put: fn(self, x: 'a) -> 'a = s.g }; (Put::put(1, 1), Put::put(1, "s"))
+ok let g = |s, x| x; trait Put { val put: fn(self, x: 'a) -> 'a = g }; impl Put for i64 {}; (Put::put(1, 1), Put::put(1, "s"))
+ok let g = |s, x| x; trait Put { val put: fn(self, x: 'a) -> 'a }; impl Put for i64 { let put: fn(self, x: 'a) -> 'a = g }; (Put::put(1, 1), Put::put(1, "s"))
 ok let g = |s, x| x; trait T { val m: fn(self, x: i64) -> i64 }; impl T for i64 { let m = g }; T::m(1, 2)
 ok let f = |s: i64| -> i64 s + 1; trait T { val m: fn(self) -> [i64, null] }; impl T for i64 { let m = f }; T::m(1)
 no "does not contain fn(s: i64) -> [i64, null]" let f = |s: i64| -> [i64, null] s; trait T { val m: fn(self) -> i64 }; impl T for i64 { let m = f }; T::m(1)
@@ -259,26 +259,22 @@ ok let mk = |z| |s, x| x; trait Put { val put: fn(self, x: 'a) -> 'a }; impl Put
 ok let mk = |z| |s, x| x + z; trait Put { val put: fn(self, x: i64) -> i64 }; impl Put for i64 { let put = mk(1) }; Put::put(1, 2)
 no "a declared type variable meets a value from outside the definition that declares it" let g = |s, x| x; g <- |s, x| x; trait Put { val put: fn(self, x: 'a) -> 'a }; impl Put for i64 { let put = g }; (Put::put(1, 1), Put::put(1, "s"))
 no "a declared type variable meets a value from outside the definition that declares it" let mk = || |s, x| x; let s0 = {g: |s, x| x, h: mk()}; trait Put { val put: fn(self, x: 'a) -> 'a }; impl Put for i64 { let put = |s, x| s0.h(s, x) }; (Put::put(1, 1), Put::put(1, "s"))
-ok let s0 = {g: |s, x| x, h: |s, x| x}; trait Put { val put: fn(self, x: 'a) -> 'a }; impl Put for i64 { let put = |s, x| s0.h(s, x) }; (Put::put(1, 1), Put::put(1, "s"))
+no "a declared type variable meets a value from outside the definition that declares it" let s0 = {g: |s, x| x, h: |s, x| x}; trait Put { val put: fn(self, x: 'a) -> 'a }; impl Put for i64 { let put = |s, x| s0.h(s, x) }; (Put::put(1, 1), Put::put(1, "s"))
 no "give that binding a type that holds every 'a" let y = never(); trait T { val m: fn(self, x: 'a) -> 'a }; impl T for i64 { let m = |s, x| { y <- x; x } }; T::m(1, 1)
 ok let y: Any = never(); trait T { val m: fn(self, x: 'a) -> 'a }; impl T for i64 { let m = |s, x| { y <- x; x } }; T::m(1, 1)
 ```
 
-A call of a method reads the trait's signature, where a function the
-method returns is not known, so no call judges that function's labeled
-default: the method's value must fit the declared return as it is
-written. Under a declared variable (`fn(self) -> {cb: fn(?#d: 'z, x:
-i64) -> string}` over `#d = 1`) it is refused, whatever the calls pass,
-"write the default's type in the declared type": write `?#d: i64` in
-the trait's signature, or give the default the variable's type
-(`fn(self, v: 'z) -> ..` over `#d = v`). A default of the method's own
-label is left to the call that omits it.
+Trait methods do not support defaulted labels (`?#`): use a required label
+(`#d`) in the trait signature instead. Functions with defaulted labels
+also cannot be passed or returned through a function type that omits or
+keeps the label optional (`fn(?#d: ...)`); require the label in the
+function type (`fn(#d: ...)`) or wrap the direct call in a lambda.
 
 ```graphix,cases
-no "write the default's type in the declared type" trait T { val mk: fn(self) -> {cb: fn(?#d: 'z, x: i64) -> string} }; impl T for i64 { let mk = |s| {cb: |#d = 1, x: i64| cast<string>(d)$} }; T::mk(1).cb(7)
-ok trait T { val mk: fn(self) -> {cb: fn(?#d: i64, x: i64) -> string} }; impl T for i64 { let mk = |s| {cb: |#d = 1, x: i64| cast<string>(d)$} }; T::mk(1).cb(7)
-ok trait T { val mk: fn(self, v: 'z) -> {cb: fn(?#d: 'z, x: i64) -> string} }; impl T for i64 { let mk = |s, v| {cb: |#d = v, x: i64| cast<string>(d)$} }; T::mk(1, "s").cb(7)
-ok trait T { val cb: fn(?#d: 'z, self, x: i64) -> string }; impl T for i64 { let cb = |#d = 1, s, x: i64| cast<string>(d)$ }; T::cb(1, 7)
+no "defaults are only allowed on direct calls" trait T { val mk: fn(self) -> {cb: fn(?#d: 'z, x: i64) -> string} }; impl T for i64 { let mk = |s| {cb: |#d = 1, x: i64| cast<string>(d)$} }; T::mk(1).cb(7)
+ok trait T { val mk: fn(self) -> {cb: fn(#d: i64, x: i64) -> string} }; impl T for i64 { let mk = |s| {cb: |#d = 1, x: i64| cast<string>(d)$} }; T::mk(1).cb(#d: 1, 7)
+ok trait T { val cb: fn(#d: 'z, self, x: i64) -> string }; impl T for i64 { let cb = |#d, s, x: i64| cast<string>(d)$ }; T::cb(#d: 1, 1, 7)
+no "trait methods do not support defaulted labels" trait T { val cb: fn(?#d: 'z, self, x: i64) -> string }; impl T for i64 { let cb = |#d = 1, s, x: i64| cast<string>(d)$ }; T::cb(1, 7)
 ```
 
 A trait method's `#[pure]` or `#[sync]` holds for every implementation, even

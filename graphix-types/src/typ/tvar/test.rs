@@ -1131,7 +1131,7 @@ fn frozen_scheme_tvar_survives_solver_paths_without_mutation() {
     assert!(fvars[0].is_frozen());
 
     let declared = parse_type("fn('a) -> i64").unwrap();
-    let res = bounds::fits(&env, &frozen, &declared, Level::TOP, true);
+    let res = bounds::fits(&env, &frozen, &declared, Level::TOP);
     assert!(res.is_err(), "fn('a) -> Array<'a> must not fit fn('a) -> i64");
 
     let mut s = Solving::default();
@@ -1142,7 +1142,6 @@ fn frozen_scheme_tvar_survives_solver_paths_without_mutation() {
     let mut copies = AHashMap::default();
     let inst =
         s.instantiate_into(&frozen, Level::GENERIC.depth() - 1, Level::TOP, &mut copies);
-    s.stand_as(&frozen, &fvars, &copies);
     s.name_as(&Type::TVar(fvars[0].clone()), &inst);
     assert!(!frozen.take_row(&inst));
     s.generalize(&env, &frozen, 0, mark).unwrap();

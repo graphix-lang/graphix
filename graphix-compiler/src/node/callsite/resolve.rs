@@ -1,6 +1,6 @@
 use super::{
     Arg, ArgKey, ArgMap, ArgStage, CallSite, Callee, StaticCallTarget,
-    defaults::{Join, Judge, KeptImpls, checked_default},
+    defaults::{KeptImpls, checked_default},
     lambda_literal, static_builtin,
 };
 use crate::{
@@ -241,8 +241,6 @@ impl CallSite {
                 expr,
                 self.ftype.as_deref(),
                 kept,
-                Judge::Bind,
-                None,
             )?;
             let typ = default_node.typ().clone();
             let id = BindId::new();
@@ -262,12 +260,8 @@ impl CallSite {
         Ok(())
     }
 
-    /// `f`'s default for the labeled argument `name` as this site sees
-    /// it: compiled in `f`'s environment under the site's handlers, and
-    /// checked against the site's view of the parameter, else, where the
-    /// site's fn type hides the label, `f`'s own parameter as that type
-    /// instantiates it; `join` meets it with the site's view of the
-    /// parameter, else it is checked against it.
+    /// `f`'s default for the labeled argument `name` as this site sees it,
+    /// compiled in `f`'s environment under the site's error handlers.
     #[allow(clippy::too_many_arguments)]
     fn checked_default(
         &self,
@@ -279,24 +273,10 @@ impl CallSite {
         expr: &Expr,
         site: Option<&FnType>,
         kept: KeptImpls<'_>,
-        judge: Judge,
-        join: Option<&mut Join<'_>>,
     ) -> Result<Node> {
         let entered = ctx.enter_default(f.id, name);
-        let node = checked_default(
-            ctx,
-            flags,
-            scope,
-            self.top_id,
-            f,
-            name,
-            expr,
-            site,
-            None,
-            kept,
-            judge,
-            join,
-        );
+        let node =
+            checked_default(ctx, flags, scope, self.top_id, f, name, expr, site, kept);
         if entered {
             ctx.leave_default(f.id, name)
         }
@@ -962,38 +942,6 @@ impl CallSite {
         self.copies.as_deref()
     }
 
-    /// A call of a trait method that leaves out labels the trait gives
-    /// defaults: the receiver's implementation passes its own, as its
-    /// parameter's type ([`Use::Defaults`]), on the receiver's type.
-    fn method_defaults(
-        &self,
-        ctx: &CompileCtx,
-        ft: &FnType,
-        args: &[bounds::Arg],
-    ) -> Option<(Type, Use)> {
-        let NodeView::Ref(r) = self.fnode.view() else { return None };
-        let method = *ctx.env.trait_methods.get(&r.id)?;
-        let def = ctx.env.trait_def(method.trait_id)?;
-        let m = def.methods.get(method.index)?;
-        let before = &m.typ.args[..m.self_index?];
-        let receiver = before.iter().filter(|a| a.is_positional()).count();
-        let of = args.iter().filter(|(l, _)| l.is_none()).nth(receiver)?.1.clone();
-        let left = ft.args.iter().filter_map(|a| match &a.kind {
-            FnArgKind::Labeled { name, default: Some(_) }
-                if !args.iter().any(|(l, _)| l.as_ref() == Some(name)) =>
-            {
-                Some((name.clone(), a.typ.clone()))
-            }
-            _ => None,
-        });
-        let labels: SmallVec<[(ArcStr, Type); 1]> = left.collect();
-        if labels.is_empty() {
-            return None;
-        }
-        let name = m.name.clone();
-        Some((of, Use::Defaults { method, name, labels, level: current_level() }))
-    }
-
     /// The positional index of the slot callback when this call targets a
     /// collection intrinsic directly (`Map` -> 1, `Fold` -> 2).
     fn collection_callback_pos(&self, ctx: &CompileCtx) -> Option<usize> {
@@ -1139,9 +1087,6 @@ impl CallSite {
                     self,
                     solving(|s| s.call_at(&ctx.env, ft, &args, &self.rtype, &mut at))
                 )?;
-                if let Some((of, defaults)) = self.method_defaults(ctx, ft, &args) {
-                    wrap!(self, solving(|s| s.watch(&ctx.env, &of, defaults)))?
-                }
                 match handler {
                     Some(h) => wrap!(self, join_raised(&ctx.env, &h, &ft.throws)),
                     None => {
@@ -1186,8 +1131,7 @@ impl CallSite {
         self.note_kept_view(ctx);
         if self.constructor_method(ctx).is_none() {
             if let Some(r) = self.fnode.downcast_mut::<Ref>() {
-                self.copies =
-                    wrap!(self.fnode, r.copy_scheme(ctx, false))?.map(share_copies);
+                self.copies = wrap!(self.fnode, r.copy_scheme(ctx))?.map(share_copies);
             }
             wrap!(self.fnode, self.fnode.typecheck0(ctx))?;
         }

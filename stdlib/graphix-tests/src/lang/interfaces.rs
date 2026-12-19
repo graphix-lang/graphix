@@ -369,7 +369,7 @@ run!(
 
 run!(
     throws_mismatch_names_the_written_types,
-    refused("val f is declared fn(x: i64) -> i64 throws Error<ErrChain<`A>> but implemented fn(x: i64) -> i64: type mismatch `A does not contain `Zero"),
+    refused("val f is declared fn(x: i64) -> i64 throws Error<ErrChain<`A>> but implemented fn(x: i64) -> i64 throws Error<ErrChain<`Zero>>: type mismatch fn(x: i64) -> i64 throws Error<ErrChain<`A>> does not contain fn(x: i64) -> i64 throws Error<ErrChain<`Zero>>"),
     "/test.gx" => r#"
         mod inner;
         let result = inner::f(1)
@@ -378,7 +378,7 @@ run!(
         val f: fn(x: i64) -> i64 throws Error<ErrChain<`A>>
     "#,
     "/test/inner.gx" => r#"
-        let (f, _) = (|x: i64| -> i64 select x { 0 => error(`Zero)?, n => n }, 0)
+        let f = |x: i64| -> i64 throws Error<ErrChain<`Zero>> select x { 0 => error(`Zero)?, n => n }
     "#
 ; FuseExpect::None);
 
@@ -1332,14 +1332,6 @@ run!(
 ; FuseExpect::Jit);
 
 run!(
-    val_in_data_implementation_at_a_union_of_two_variables_holds,
-    prints("i64:0"),
-    "/test.gx" => "mod m; let result = m::s.g([1])",
-    "/test/m.gxi" => "type E<'p, 'q> = ['p, 'q];\nval s: {g: fn(x: Array<'a>) -> i64};",
-    "/test/m.gx" => "let s = {g: |x: Array<E<'a, 'b>>| -> i64 0}"
-; FuseExpect::None);
-
-run!(
     val_at_one_variable_implemented_at_two,
     prints("[[], []]"),
     "/test.gx" => "mod m; let result = m::f(1, 2)",
@@ -1505,7 +1497,7 @@ run!(
     refused("but implemented fn(x: f64) -> f64"),
     "/test.gx" => "mod m; let result = m::add(1)",
     "/test/m.gxi" => "val add: fn(x: i64) -> i64;",
-    "/test/m.gx" => "let (add, _) = (|x| x + 1., 0)"
+    "/test/m.gx" => "let (add, _) = (|x: f64| x + 1., 0)"
 ; FuseExpect::None);
 
 // A signature and its implementation each name their own variables: a
@@ -2700,9 +2692,9 @@ run!(
 run!(
     recursive_typedef_of_functions_val_pairs_its_union,
     is(Value::I64(1)),
-    "/test.gx" => "mod m; let result = select m::l { `C(f, _) => f(1), `N => 0 }",
-    "/test/m.gxi" => "type L<'a> = [`N, `C(fn(x: 'a) -> 'a, L<'a>)]; val l: L<'a>",
-    "/test/m.gx" => "let l: L<'q> = `C(|x| x, `N)"
+    "/test.gx" => "mod m; let result = select m::f() { `C(g, _) => g(1), `N => 0 }",
+    "/test/m.gxi" => "type L<'a> = [`N, `C(fn(x: 'a) -> 'a, L<'a>)]; val f: fn() -> L<'a>",
+    "/test/m.gx" => "let f = || -> L<'q> { let id = |x| x; `C(id, `N) }"
 ; FuseExpect::None);
 
 // A val's type variable outside every function type would be one type all
@@ -2939,12 +2931,12 @@ run!(
     "#
 ; FuseExpect::Jit);
 
-// Inside function types each use picks a val's variable: a struct of
-// functions, an alias of a function type (the alias defined after the
-// module included) and a recursive typedef of functions.
+// Data literals holding lambdas are monomorphic, so a struct literal
+// cannot implement a generic struct `val`. Function-type aliases stay
+// generic per use (including an alias defined after the module).
 run!(
-    struct_of_functions_val_is_generic_per_use,
-    prints("[i64:1, \"s\"]"),
+    struct_of_functions_val_refused,
+    refused("a declared type variable meets a value from outside the definition that declares it ({ f: fn(x: 'a) -> 'a })"),
     "/test.gx" => "mod m; let result = (m::s.f(1), m::s.f(\"s\"))",
     "/test/m.gxi" => "val s: {f: fn(x: 'a) -> 'a}",
     "/test/m.gx" => "let s = {f: |x| x}"
@@ -2976,7 +2968,7 @@ run!(
 // does.
 run!(
     generic_val_over_a_written_let_refused,
-    refused_renumbered("val f is declared fn(x: 'a) -> 'a but implemented [fn(x: 'a: unbound) -> 'a: unbound, fn(x: '_0: unbound within '_1: unbound) -> '_1: unbound]: a declared type variable meets a value from outside the definition that declares it (fn(x: 'a) -> 'a)"),
+    refused_renumbered("val f is declared fn(x: 'a) -> 'a but implemented [fn(x: '_0: unbound within '_1: unbound) -> '_1: unbound, fn(x: '_2: unbound within '_3: unbound) -> '_3: unbound]: a declared type variable meets a value from outside the definition that declares it (fn(x: 'a) -> 'a)"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let f = |x| x; f <- |x| x"
@@ -3007,20 +2999,6 @@ run!(
 );
 
 run!(
-    struct_of_functions_val_over_an_outer_binding_refused,
-    refused_renumbered("val s is declared { f: fn(x: 'a) -> 'a, g: fn(t: Any) -> 'a } but implemented { f: fn(x: '_0: unbound within '_1: unbound & '_2: unbound) -> '_2: unbound, g: fn(t: '_3: unbound) -> '_1: unbound }: where the signature declares 'a, a type each use picks, the implementation writes it to y, a binding outside its let, which has one type all uses share: give y a type that holds every 'a, or declare the val at one type"),
-    "/test.gx" => r#"
-        mod m;
-        let a = m::s.f(1);
-        let b = m::s.f("s");
-        let v: i64 = m::s.g(null);
-        let result = v + 1
-    "#,
-    "/test/m.gxi" => "val s: {f: fn(x: 'a) -> 'a, g: fn(t: Any) -> 'a}",
-    "/test/m.gx" => "let y = never(); let s = {f: |x| { y <- x; x }, g: |t| t ~ y}"
-);
-
-run!(
     aliased_function_val_over_an_outer_binding_refused,
     refused("val f is declared F<'a> but implemented fn(x: 'a: unbound) -> 'a: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to y, a binding outside its let, which has one type all uses share: give y a type that holds every 'a, or declare the val at one type"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
@@ -3036,39 +3014,11 @@ run!(
     "/test/m.gx" => "let y = never(); let f = |x| { y <- x; x }"
 );
 
-// A data literal's helper that writes an outer binding is followed: the
-// refusal names the binding written, not the holder or nothing.
-run!(
-    val_struct_holding_a_writing_helper_names_what_it_writes,
-    refused_renumbered("val c is declared { f: fn(x: 'a) -> 'a, g: fn(x: 'a) -> 'a } but implemented { f: fn(x: '_0: unbound within '_1: unbound) -> '_1: unbound, g: fn(x: '_2: unbound within '_3: unbound) -> '_3: unbound }: where the signature declares 'a, a type each use picks, the implementation writes it to y, a binding outside its let, which has one type all uses share: give y a type that holds every 'a, or declare the val at one type"),
-    "/test.gx" => "mod m; let result = (m::c.g(1), m::c.g(\"s\"))",
-    "/test/m.gxi" => "val c: {f: fn(x: 'a) -> 'a, g: fn(x: 'a) -> 'a}",
-    "/test/m.gx" => "let y = never(); let store = |x| { y <- x; y }; let c = {f: |x| x, g: store}"
-);
-
-// Of the captures that hold the cell in data, the refusal names the binding
-// the program writes first, whichever lambda captures it: one built from
-// another is written after it, and the first's annotation lifts the refusal.
-run!(
-    val_struct_names_the_holder_written_first,
-    refused_renumbered("val c is declared { a: fn(x: 'a) -> i64, b: fn(x: 'b) -> 'b } but implemented { a: fn(x: '_0: unbound) -> i64, b: fn(x: '_1: unbound within '_2: unbound within '_3: unbound & '_4: unbound) -> '_4: unbound }: where the signature declares 'b, a type each use picks, the implementation writes it to q, a binding outside its let, which has one type all uses share: give q a type that holds every 'b, or declare the val at one type"),
-    "/test.gx" => "mod m; let result = (m::c.b(1), m::c.b(\"s\"))",
-    "/test/m.gxi" => "val c: {a: fn(x: 'a) -> i64, b: fn(x: 'b) -> 'b}",
-    "/test/m.gx" => "let p = never(); let q = [p]; let r = [q]; let c = {a: |x| array::len(r), b: |x| { q <- [x]; x }}"
-);
-
-run!(
-    val_struct_holder_written_first_annotated,
-    prints(r#"[i64:1, "s"]"#),
-    "/test.gx" => "mod m; let result = (m::c.b(1), m::c.b(\"s\"))",
-    "/test/m.gxi" => "val c: {a: fn(x: 'a) -> i64, b: fn(x: 'b) -> 'b}",
-    "/test/m.gx" => "let p = never(); let q: Array<Any> = [p]; let r = [q]; let c = {a: |x| array::len(r), b: |x| { q <- [x]; x }}"
-    ; FuseExpect::None
-);
-
+// Of the captures that hold the cell, the refusal names the binding the
+// program writes first, and its annotation lifts the refusal.
 run!(
     val_names_the_holder_written_first_of_one_lambda_s_captures,
-    refused("val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound within 'a: …) -> 'a: unbound within 'a: …: where the signature declares 'a, a type each use picks, the implementation writes it to q, a binding outside its let, which has one type all uses share: give q a type that holds every 'a, or declare the val at one type"),
+    refused("val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound) -> 'a: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to q, a binding outside its let, which has one type all uses share: give q a type that holds every 'a, or declare the val at one type"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let p = never(); let q = [p]; let r = [q]; let f = |x| { let n = array::len(r); q <- [x]; x }"
@@ -3185,7 +3135,7 @@ run!(
 // type is the way out.
 run!(
     val_written_implementation_names_the_written_lambda_it_calls,
-    refused("a declared type variable meets a value from outside the definition that declares it ('a)"),
+    refused("a declared type variable meets a value from outside the definition that declares it (fn(x: 'a) -> 'a)"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let k = |x| x; k <- |x| x; let f = |x| k(x); f <- |x| k(x)"
@@ -3227,31 +3177,12 @@ run!(
     "/test/m.gx" => "let mk = || |x| x; let k = mk(); k <- |x| x; let f = |x| k(x)"
 );
 
-// A capture whose own type is the cell is named before one that holds it
-// in data, whichever lambda is written first: only its annotation lifts
-// the refusal.
-run!(
-    val_struct_names_the_capture_whose_type_is_the_cell,
-    refused_renumbered("val c is declared { a: fn(x: 'a) -> 'a, b: fn(x: 'b) -> i64 } but implemented { a: fn(x: '_0: unbound within '_1: unbound within '_2: unbound within 'a: unbound within 'a1: unbound above 'a: … & '_3: unbound) -> '_3: unbound, b: fn(x: '_4: unbound) -> i64 }: where the signature declares 'a, a type each use picks, the implementation writes it to p, a binding outside its let, which has one type all uses share: give p a type that holds every 'a, or declare the val at one type"),
-    "/test.gx" => "mod m; let result = (m::c.a(1), m::c.a(\"s\"))",
-    "/test/m.gxi" => "val c: {a: fn(x: 'a) -> 'a, b: fn(x: 'b) -> i64}",
-    "/test/m.gx" => "let p = never(); let q = [p]; let c = {b: |x| array::len(q), a: |x| { p <- x; x }}"
-);
-
-run!(
-    val_struct_capture_whose_type_is_the_cell_annotated,
-    prints(r#"[i64:1, "s"]"#),
-    "/test.gx" => "mod m; let result = (m::c.a(1), m::c.a(\"s\"))",
-    "/test/m.gxi" => "val c: {a: fn(x: 'a) -> 'a, b: fn(x: 'b) -> i64}",
-    "/test/m.gx" => "let p: Any = never(); let q = [p]; let c = {b: |x| array::len(q), a: |x| { p <- x; x }}"
-    ; FuseExpect::None
-);
-
-// So is one a lambda further in captures, past a nearer capture that only
-// holds the cell in data.
+// A capture whose own type is the cell (even in a lambda further in) is
+// named before a nearer capture that only holds the cell in data: only its
+// annotation lifts the refusal.
 run!(
     val_names_the_capture_whose_type_is_the_cell_past_a_nearer_holder,
-    refused("val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound within 'a: … & 'a: … & 'a: …) -> 'a: unbound within 'a: … & 'a: … & 'a: …: where the signature declares 'a, a type each use picks, the implementation writes it to p, a binding outside its let, which has one type all uses share: give p a type that holds every 'a, or declare the val at one type"),
+    refused("val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound) -> 'a: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to p, a binding outside its let, which has one type all uses share: give p a type that holds every 'a, or declare the val at one type"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let p = never(); let q = [p]; let g = |y| { p <- y; y }; let f = |x| { let n = array::len(q); g(x) }"
@@ -3274,68 +3205,8 @@ run!(
     "/test/m.gx" => "let mk = |z| {f: |x| select true { true => x, false => z }}; let c = mk(never())"
 );
 
-// A struct update holding a call's result is generic in the parts it takes
-// from a generic binding alone: the result is one instance, which no
-// binding's annotation widens, so the refusal names a lambda in its place.
-run!(
-    val_struct_update_holding_a_call_result_refused,
-    refused_renumbered("val s is declared { g: fn(x: 'a) -> 'a, h: fn(x: 'a) -> 'a } but implemented { g: fn(x: '_0: unbound within '_1: unbound) -> '_1: unbound, h: fn(x: '_2: unbound within '_3: unbound & '_4: unbound) -> '_4: unbound }: a declared type variable meets a value from outside the definition that declares it (fn(x: 'a) -> 'a)"),
-    "/test.gx" => "mod m; let result = (m::s.h(1), m::s.h(\"s\"))",
-    "/test/m.gxi" => "val s: {g: fn(x: 'a) -> 'a, h: fn(x: 'a) -> 'a}",
-    "/test/m.gx" => "let mk = || { let v = never(); |x| { v <- x; x } }; let base = {g: |x| x, h: |x| x}; let s = {base with h: mk()}"
-);
-
-run!(
-    val_struct_update_holding_a_read_of_a_call_result_names_a_lambda,
-    refused_renumbered("val s is declared { g: fn(x: 'a) -> 'a, h: fn(x: 'a) -> 'a } but implemented { g: fn(x: '_0: unbound within '_1: unbound) -> '_1: unbound, h: fn(x: '_2: unbound within '_3: unbound) -> '_3: unbound }: a declared type variable meets a value from outside the definition that declares it (fn(x: 'a) -> 'a)"),
-    "/test.gx" => "mod m; let result = (m::s.h(1), m::s.h(\"s\"))",
-    "/test/m.gxi" => "val s: {g: fn(x: 'a) -> 'a, h: fn(x: 'a) -> 'a}",
-    "/test/m.gx" => "let mk = || |x| x; let g0 = mk(); let base = {g: |x| x, h: |x| x}; let s = {base with h: g0}"
-);
-
-run!(
-    val_struct_update_holding_a_lambda_in_place_of_the_call,
-    prints("[i64:1, \"s\"]"),
-    "/test.gx" => "mod m; let result = (m::s.h(1), m::s.h(\"s\"))",
-    "/test/m.gxi" => "val s: {g: fn(x: 'a) -> 'a, h: fn(x: 'a) -> 'a}",
-    "/test/m.gx" => "let base = {g: |x| x, h: |x| x}; let s = {base with h: |x| x}"
-; FuseExpect::None);
-
-// A generic binding's read of a function is followed to the lambdas behind
-// it: what they capture is named, and a call's result behind it is a
-// lambda to write in its place.
-run!(
-    val_generic_read_names_the_binding_its_lambda_writes,
-    refused_renumbered("val f is declared fn(x: 'a) -> 'a but implemented fn(x: '_0: unbound within '_1: unbound & '_2: unbound) -> '_2: unbound: where the signature declares 'a, a type each use picks, the implementation writes it to y, a binding outside its let, which has one type all uses share: give y a type that holds every 'a, or declare the val at one type"),
-    "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
-    "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
-    "/test/m.gx" => "let y = never(); let s0 = {g: |x| { y <- x; x }}; let f = s0.g"
-);
-
-run!(
-    val_generic_read_over_a_binding_of_every_type,
-    prints("[i64:1, \"s\"]"),
-    "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
-    "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
-    "/test/m.gx" => "let y: Any = never(); let s0 = {g: |x| { y <- x; x }}; let f = s0.g"
-; FuseExpect::None);
-
-run!(
-    val_names_what_a_captured_generic_read_writes,
-    refused("val f is declared fn(x: 'a) -> 'a but implemented fn(x: 'a: unbound within 'a: … & 'a: … & 'a: …) -> 'a: unbound within 'a: … & 'a: … & 'a: …: where the signature declares 'a, a type each use picks, the implementation writes it to y, a binding outside its let, which has one type all uses share: give y a type that holds every 'a, or declare the val at one type"),
-    "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
-    "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
-    "/test/m.gx" => "let y = never(); let s0 = {g: |x| { y <- x; x }}; let j = s0.g; let f = |x| j(x)"
-);
-
-run!(
-    val_captured_generic_read_over_a_binding_of_every_type,
-    prints("[i64:1, \"s\"]"),
-    "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
-    "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
-    "/test/m.gx" => "let y: Any = never(); let s0 = {g: |x| { y <- x; x }}; let j = s0.g; let f = |x| j(x)"
-; FuseExpect::None);
-
+// A struct field holding a lambda is monomorphic, so reading it cannot
+// implement a generic `val`.
 run!(
     val_generic_read_of_a_call_result_names_a_lambda,
     refused_renumbered("val f is declared fn(x: 'a) -> 'a but implemented fn(x: '_0: unbound within '_1: unbound) -> '_1: unbound: a declared type variable meets a value from outside the definition that declares it (fn(x: 'a) -> 'a)"),
@@ -3345,8 +3216,8 @@ run!(
 );
 
 run!(
-    val_generic_read_of_a_lambda_in_place_of_the_call,
-    prints("[i64:1, \"s\"]"),
+    val_struct_field_read_is_monomorphic_refused,
+    refused("a declared type variable meets a value from outside the definition that declares it (fn(x: 'a) -> 'a)"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let s0 = {g: |x| x, h: |x| x}; let f = s0.h"
@@ -3361,28 +3232,12 @@ run!(
 );
 
 run!(
-    val_capturing_a_struct_holding_a_lambda_in_place_of_the_call,
-    prints("[i64:1, \"s\"]"),
-    "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
-    "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
-    "/test/m.gx" => "let s0 = {g: |x| x, h: |x| x}; let f = |x| s0.h(x)"
-; FuseExpect::None);
-
-run!(
     val_capturing_a_generic_read_of_a_call_result_names_a_lambda,
     refused("a declared type variable meets a value from outside the definition that declares it ('a)"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let mk = || |x| x; let s0 = {g: |x| x, h: mk()}; let j = s0.h; let f = |x| j(x)"
 );
-
-run!(
-    val_capturing_a_generic_read_of_a_lambda_in_place_of_the_call,
-    prints("[i64:1, \"s\"]"),
-    "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
-    "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
-    "/test/m.gx" => "let s0 = {g: |x| x, h: |x| x}; let j = s0.h; let f = |x| j(x)"
-; FuseExpect::None);
 
 run!(
     val_capturing_a_call_result_names_a_lambda,
@@ -3411,16 +3266,8 @@ run!(
 );
 
 run!(
-    val_struct_calling_into_one_holding_a_lambda_in_place_of_the_call,
-    prints("[i64:1, \"s\"]"),
-    "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
-    "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
-    "/test/m.gx" => "let b1 = {h: |x| x}; let b0 = {g: |x| b1.h(x)}; let f = |x| b0.g(x)"
-; FuseExpect::None);
-
-run!(
     written_val_capturing_a_struct_holding_a_call_result_names_one_type,
-    refused("a declared type variable meets a value from outside the definition that declares it ('a)"),
+    refused("a declared type variable meets a value from outside the definition that declares it (fn(x: 'a) -> 'a)"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let mk = || |x| x; let s0 = {g: |x| x, h: mk()}; let f = |x| s0.h(x); f <- |x| s0.h(x)"
@@ -3445,14 +3292,6 @@ run!(
 ; FuseExpect::None);
 
 run!(
-    val_struct_update_holding_a_call_result_at_one_type,
-    prints("[i64:1, \"s\", i64:2]"),
-    "/test.gx" => "mod m; let result = (m::s.g(1), m::s.g(\"s\"), m::s.h(2))",
-    "/test/m.gxi" => "val s: {g: fn(x: 'a) -> 'a, h: fn(x: i64) -> i64}",
-    "/test/m.gx" => "let mk = || { let v = never(); |x| { v <- x; x } }; let base = {g: |x| x, h: |x| x}; let s = {base with h: mk()}"
-; FuseExpect::None);
-
-run!(
     val_over_an_outer_binding_of_every_type,
     prints("[i64:1, \"s\"]"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
@@ -3462,7 +3301,7 @@ run!(
 
 run!(
     written_val_over_an_outer_binding_names_one_type,
-    refused_renumbered("val f is declared fn(x: 'a) -> 'a but implemented [fn(x: 'a: unbound within 'a1: unbound within '_0: unbound) -> 'a: unbound within 'a1: unbound within '_0: unbound, fn(x: '_1: unbound within '_0: unbound & '_2: unbound) -> '_2: unbound]: a declared type variable meets a value from outside the definition that declares it (fn(x: 'a) -> 'a)"),
+    refused_renumbered("val f is declared fn(x: 'a) -> 'a but implemented [fn(x: '_0: unbound within '_1: unbound & '_2: unbound) -> '_2: unbound, fn(x: '_3: unbound within '_1: unbound & '_4: unbound) -> '_4: unbound]: a declared type variable meets a value from outside the definition that declares it (fn(x: 'a) -> 'a)"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let y = never(); let f = |x| { y <- x; x }; f <- |x| { y <- x; x }"
@@ -3509,7 +3348,7 @@ run!(
 
 run!(
     rank2_val_over_a_written_let_refused,
-    refused_renumbered("val h is declared fn<'a: Any>(x: 'a) -> 'a but implemented [fn(x: 'a: unbound within Any) -> 'a: unbound within Any, fn(x: '_0: unbound within '_1: unbound) -> '_1: unbound]: a declared type variable meets a value from outside the definition that declares it (fn(x: 'a) -> 'a)"),
+    refused_renumbered("val h is declared fn<'a: Any>(x: 'a) -> 'a but implemented [fn(x: '_0: unbound within '_1: unbound) -> '_1: unbound, fn(x: '_2: unbound within '_3: unbound) -> '_3: unbound]: a declared type variable meets a value from outside the definition that declares it (fn(x: 'a) -> 'a)"),
     "/test.gx" => "mod m; let result = (m::h(1), m::h(\"s\"))",
     "/test/m.gxi" => "val h: fn<'a: Any>(x: 'a) -> 'a",
     "/test/m.gx" => "let h = |x| x; h <- |x| x"
@@ -3753,47 +3592,6 @@ run!(
 // A name that aliases a generic val and is written holds one instance of
 // the val, its own: what is written decides it, for every use.
 run!(
-    written_alias_of_a_struct_of_functions_val_is_one_instance,
-    refused("type mismatch"),
-    "/test.gx" => r#"
-        mod m;
-        let g = m::c;
-        let h = |v| { g <- v; v };
-        let w = h({f: |x: i64| -> i64 x + 100});
-        let result: string = g.f("s")
-    "#,
-    "/test/m.gxi" => "val c: {f: fn(x: 'a) -> 'a}",
-    "/test/m.gx" => "let c = {f: |x| x}"
-);
-
-run!(
-    written_alias_of_a_struct_of_functions_val_holds_its_writes,
-    prints(r#"["s", i64:1]"#),
-    "/test.gx" => r#"
-        mod m;
-        let y = never();
-        let g = m::c;
-        g <- {f: |x| { y <- x; x }};
-        let result = (g.f("s"), g.f(1))
-    "#,
-    "/test/m.gxi" => "val c: {f: fn(x: 'a) -> 'a}",
-    "/test/m.gx" => "let c = {f: |x| x}"
-; FuseExpect::None);
-
-run!(
-    written_alias_of_a_struct_of_functions_val_at_one_type,
-    is(Value::I64(1)),
-    "/test.gx" => r#"
-        mod m;
-        let g = m::c;
-        g <- {f: |x: i64| -> i64 x};
-        let result = g.f(1)
-    "#,
-    "/test/m.gxi" => "val c: {f: fn(x: 'a) -> 'a}",
-    "/test/m.gx" => "let c = {f: |x| x}"
-; FuseExpect::None);
-
-run!(
     written_alias_of_a_function_val_is_one_instance,
     refused("type mismatch"),
     "/test.gx" => r#"
@@ -3820,18 +3618,6 @@ run!(
     "/test/m.gxi" => "type F<'a> = fn(x: 'a) -> 'a; val f: F<'a>",
     "/test/m.gx" => "let f = |x| x"
 ; FuseExpect::Jit);
-
-run!(
-    struct_of_typedef_val_annotated_read_decides_nothing,
-    prints("[i64:1, \"s\"]"),
-    "/test.gx" => r#"
-        mod m;
-        let g: {f: fn(x: i64) -> i64} = m::c;
-        let result = (g.f(1), m::c.f("s"))
-    "#,
-    "/test/m.gxi" => "type F<'a> = fn(x: 'a) -> 'a; val c: {f: F<'a>}",
-    "/test/m.gx" => "let c = {f: |x| x}"
-; FuseExpect::None);
 
 // A val whose signature and implementation hold unions of open variables
 // over shared parameters is judged at once: each of the implementation's

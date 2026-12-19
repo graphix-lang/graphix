@@ -6484,7 +6484,7 @@ run!(
         };
         k(false)
     }"#,
-    prints("i64:8");
+    refused("defaults are only allowed on direct calls (wrap the call in a lambda)");
     FuseExpect::None
 );
 
@@ -6586,79 +6586,6 @@ run!(
     FuseExpect::None
 );
 
-// The met function is every one of its definitions wherever the
-// alternatives stand: under a constructor, in a slice or a list, where two
-// of them read one member, and where a member's own join meets another's.
-run!(
-    or_name_judges_every_default_under_a_constructor,
-    r#"{
-        let k = |b: bool| {
-            let t = `W(select b { true => `A(|#d = 1, x: i64| x), false => `B(|#d = "q", x: i64| x + 1) });
-            select t { `W(`A(r) | `B(r)) => r(7) }
-        };
-        k(false)
-    }"#,
-    prints("i64:8");
-    FuseExpect::None
-);
-
-run!(
-    or_name_judges_every_default_in_a_slice,
-    r#"{
-        let k = |b: bool| {
-            let t = [select b { true => `A(|#d = 1, x: i64| x), false => `B(|#d = "q", x: i64| x + 1) }];
-            select t { [`A(r) | `B(r), ..] => r(7), _ => 0 }
-        };
-        k(false)
-    }"#,
-    prints("i64:8");
-    FuseExpect::None
-);
-
-run!(
-    or_name_judges_every_default_in_a_list,
-    r#"{
-        let k = |b: bool| {
-            let t = [<select b { true => `A(|#d = 1, x: i64| x), false => `B(|#d = "q", x: i64| x + 1) }>];
-            select t { [<`A(r) | `B(r), ..>] => r(7), _ => 0 }
-        };
-        k(false)
-    }"#,
-    prints("i64:8");
-    FuseExpect::None
-);
-
-run!(
-    or_name_judges_every_default_of_one_member,
-    r#"{
-        let k = |n: i64| {
-            let t = (|#d = 1, x: i64| x, |#d = "q", x: i64| x + 1, n);
-            select t { (r, _, 0) | (_, r, _) => r(7) }
-        };
-        k(1)
-    }"#,
-    prints("i64:8");
-    FuseExpect::None
-);
-
-run!(
-    or_name_judges_every_default_a_member_joined,
-    r#"{
-        let k = |b: bool, n: i64| {
-            let t = select b {
-                true => `A(|#d = 1, x: i64| x, |#d = "q", x: i64| x + 1, n),
-                false => `B(|#d = 2, x: i64| x + 2)
-            };
-            select t { `A(r, _, 0) | `A(_, r, _) | `B(r) => r(7) }
-        };
-        k(true, 1)
-    }"#,
-    prints("i64:8");
-    FuseExpect::None
-);
-
-// The annotation the refusal names: one function type whose label holds
-// every default, and each definition runs its own.
 run!(
     or_name_defaults_under_one_written_type,
     r#"{
@@ -6679,7 +6606,7 @@ run!(
         };
         array::concat(k(true, 0), k(false, 1))
     }"#,
-    i64s(&[7, 7, 7, 9, 7, 8, 8, 8, 10, 8]);
+    refused("defaults are only allowed on direct calls (wrap the call in a lambda)");
     FuseExpect::None
 );
 

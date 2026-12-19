@@ -49,17 +49,17 @@ written inside the default names the enclosing function's variables too,
 as one written in its body does: `|#d: fn(q: i64) -> 'a = |q: i64| -> 'a
 z, y: i64|` is a function returning the factory's `'a`.
 
-The compiler implements subtyping for functions with optional arguments. For
-example if you write a function that takes a function with a labeled argument
-`foo`, you can pass any function that has a labeled argument `foo`, even if it
-also has other optional arguments. The non optional and non labeled arguments
-must match, of course. For example,
+Defaulted labels are only omitted on direct calls. Passing a function
+with a defaulted label where a function type requires that label is
+allowed (every call through the type supplies the label); passing it
+where the function type omits the label or keeps it optional is refused
+— wrap the call in a lambda instead:
 
 ```graphix
 let f = |g: fn(#foo: i64, x: i64) -> i64, x: i64| g(#foo: x, x);
-let g = |#foo:i64, #bar: i64 = 0, x: i64| foo + bar + x;
-// valid call
-f(g, 42)
+let g = |#foo: i64, #bar: i64 = 0, x: i64| foo + bar + x;
+// wrap a direct call to use #bar's default
+f(|#foo, x| g(#foo, x), 42)
 ```
 
 outputs

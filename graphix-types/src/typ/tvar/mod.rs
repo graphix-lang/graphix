@@ -286,8 +286,6 @@ pub enum Judgment {
     HoldsUnknown,
     /// [`Type::holds_abstract`].
     HoldsAbstract,
-    /// Whether a function or a type reference stands in it.
-    MayHoldFn,
 }
 
 /// What a ground cell keeps of the judgments of its binding: those that

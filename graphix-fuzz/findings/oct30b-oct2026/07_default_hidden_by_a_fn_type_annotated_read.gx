@@ -1,3 +1,4 @@
+// expect: reject
 // 03 with its type-directed read annotated: the labeled default a fn type
 // hides types the instance's `x`, which the body compares with what it
 // reads.

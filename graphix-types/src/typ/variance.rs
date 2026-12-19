@@ -590,7 +590,7 @@ pub(crate) fn held_at_every(env: &Env, t: &Type, at: &AHashMap<ArcStr, Type>) ->
             let both_ways = |a: &FnArgType| match a.kind.default() {
                 Some(DefaultType::Of(d)) => self.holds(d) || self.holds(&a.typ),
                 Some(DefaultType::Param) => self.holds(&a.typ),
-                Some(DefaultType::Each) | None => false,
+                None => false,
             };
             if !f.quantifiers.is_empty() || f.args.iter().any(both_ways) {
                 return all(above);
@@ -680,8 +680,9 @@ pub(crate) fn bodies_embed(env: &Env, sub: &ResolvedRef, sup: &ResolvedRef) -> b
                     na == nb
                         && match (da, db) {
                             (None, None)
-                            | (Some(DefaultType::Param), Some(DefaultType::Param))
-                            | (Some(DefaultType::Each), Some(DefaultType::Each)) => true,
+                            | (Some(DefaultType::Param), Some(DefaultType::Param)) => {
+                                true
+                            }
                             (Some(DefaultType::Of(ta)), Some(DefaultType::Of(tb))) => {
                                 self.same(ta, tb, at)
                             }

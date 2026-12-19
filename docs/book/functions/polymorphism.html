@@ -299,16 +299,20 @@ error: ... a function type with type variables of its own (`fn&lt;'a: ..&gt;(..)
 -: i64
 6
 </code></pre>
-<p>A function stays generic only where a binding names it: a <code>let</code> of a
-lambda or of a data literal holding lambdas, a <code>let</code> of a generic name or
-of a field of one (<code>let j = s.g</code>), or of a block ending in one of these,
-a <code>val</code>, a trait method. Anywhere else, an element of a collection a call
-returns, a callback's result, a field of a call's result, an argument, a
-reference (<code>&amp;f</code>), it is one instance,
-which its uses decide between them. Here <code>g</code> is one instance of the
-lambda the callback returns, and its one variable is what every call
-passes: after <code>g(3)</code> a second call <code>g(1.5)</code> would make it an <code>[i64, f64]</code>, which <code>x + x</code> refuses:</p>
-<pre><code class="language-graphix">let fs = array::map([1, 2], |r| 'a: Number + Singleton |x: 'a| -&gt; 'a x + x);
+<p>A function stays generic only where a binding names it directly: a <code>let</code>
+or <code>let rec</code> of a lambda (<code>let f = |..| ..</code>, <code>let f = c ~ |..| ..</code>), a
+<code>let</code> alias of a generic name (<code>let g = f</code>, <code>let g = c ~ f</code>), a <code>val</code>, or
+a trait method. Anywhere else — a lambda inside a struct or tuple literal,
+an element of a collection, a callback's result, a field of a call's
+result, an argument, a reference (<code>&amp;f</code>), or a written binding (<code>f &lt;- ..</code>)
+— it is one monomorphic instance, which its uses decide between them. An
+unnamed lambda cannot declare type variables (<code>'a</code>) or trait parameter
+bounds; bind it with <code>let</code> first. Here <code>g</code> is one instance of <code>f</code> returned
+through <code>array::map</code>, and its one variable is what every call passes:
+after <code>g(3)</code> a second call <code>g(1.5)</code> would make it an <code>[i64, f64]</code>, which
+<code>x + x</code> refuses:</p>
+<pre><code class="language-graphix">let f = 'a: Number + Singleton |x: 'a| -&gt; 'a x + x;
+let fs = array::map([1, 2], |r| f);
 let g = fs[0]$;
 g(3)
 </code></pre>
@@ -316,7 +320,8 @@ g(3)
 only while the function is generic, each call still picking it. One
 instance prints without the header, at the type its uses gave its
 variable; one nothing has called stands at <code>_</code>:</p>
-<pre><code class="language-graphix">〉let mk = |z: i64| 'a: Number |x: 'a| -&gt; 'a x
+<pre><code class="language-graphix">〉let f = 'a: Number |x: 'a| -&gt; 'a x
+〉let mk = |z: i64| f
 〉let h = mk(0)
 〉h
 -: fn(x: _) -&gt; _

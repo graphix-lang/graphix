@@ -44,11 +44,14 @@ async fn typedef_holding_a_call_result_names_a_lambda() -> Result<()> {
          declares it ('a)",
     )
     .await?;
-    accepted(
+    refused(
         "type H<'b> = {h: fn(x: 'b) -> 'b};\nlet s0: H<'b> = {h: |x| x};\n\
          let f = |x| s0.h(x)\n",
+        "a declared type variable meets a value from outside the definition that \
+         declares it ('a)",
     )
-    .await
+    .await?;
+    accepted("let h = |x| x;\nlet f = |x| h(x)\n").await
 }
 
 #[tokio::test(flavor = "multi_thread")]

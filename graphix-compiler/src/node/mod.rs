@@ -73,10 +73,9 @@ pub use exprs::{
 };
 pub(crate) use exprs::{Owed, check_same_module_write};
 pub use graphix_types::list;
-use writes::written_ahead;
 pub(crate) use {
     write_mismatch::{Holders, generic_target},
-    writes::BlockWrites,
+    writes::{BlockWrites, written_lets},
 };
 
 /// A variable read's provenance under dense delivery — see [`read_var`].
