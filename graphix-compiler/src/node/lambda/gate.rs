@@ -120,6 +120,18 @@ pub(in crate::node) fn open_outer_capture(
             }
         }
     }
+    for dir in Path::dirnames(&def.scope.lexical.0) {
+        if let Some(binds) = def.env.binds.get(dir) {
+            for (_, id) in binds.into_iter() {
+                if !own_ids.contains(id)
+                    && let Some(b) = ctx.env.by_id.get(id)
+                    && !b.typ.is_tvar_free()
+                {
+                    bounds::collect_negative_open(&b.typ, &mut written_cells);
+                }
+            }
+        }
+    }
     for (id, name, typ) in candidates {
         if ctx.var_written(id) {
             return Ok(Some(name));

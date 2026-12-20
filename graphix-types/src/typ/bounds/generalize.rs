@@ -184,7 +184,12 @@ fn has_declared(t: &Type, declared: &AHashSet<RigidId>) -> bool {
 }
 
 impl Solving {
-    fn reach_filtered(&self, t: &Type, seen: &mut Cells, admit: impl Fn(&TVar) -> bool) {
+    pub(super) fn reach_filtered(
+        &self,
+        t: &Type,
+        seen: &mut Cells,
+        admit: impl Fn(&TVar) -> bool,
+    ) {
         let mut initial = SmallVec::new();
         cells_of(t, false, &mut initial);
         let mut work: LPooled<Vec<TVar>> = LPooled::take();

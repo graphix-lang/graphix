@@ -1875,7 +1875,7 @@ run!(
         let out: (i64, i64) = s;
         out.0 + 1
     }"#,
-    refused("string does not contain i64");
+    refused("i64 does not contain string");
     FuseExpect::None
 );
 

@@ -624,6 +624,9 @@ trace	soak-dec19b/00_seqq_capture_in_lambda_default_zonks.gx
 trace	soak-dec19b/01_seqq_capture_in_nested_lambda_default_images.gx
 trace	soak-dec19c/00_scheme_slot_addr_aba_dynamic_bind.gx
 trace	soak-dec19c/01_scheme_slot_addr_aba_jit_return_tag.gx
+trace	soak-dec19d/00_vacuous_union_bottom_array_instance.gx
+trace	soak-dec19d/01_waiting_list_elem_lower_into.gx
+trace	soak-dec19d/02_capture_inline_lambda_select_pending.gx
 reject	N: a type definition is not an expression — it may only appear as a statement in a block or module body, not where a value is expected	soak-jul2026/01_clone_rebind_typedef_panic.gx
 trace	soak-jul2026/02_slice_taint_placeholder_error.gx
 trace	soak-jul2026/03_dead_dollar_stmt_kernel_abort.gx

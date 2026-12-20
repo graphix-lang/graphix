@@ -1491,6 +1491,28 @@ pub fn has_open_cell_at_or_below(t: &Type, max_depth: u32) -> bool {
     })
 }
 
+/// Record every open non-generic cell appearing in a negative (parameter or
+/// `&mut`) position of `t` or its open cells' current lower bounds.
+pub fn collect_negative_open(t: &Type, out: &mut AHashSet<usize>) {
+    if t.is_tvar_free() {
+        return;
+    }
+    let mut neg: SmallVec<[TVar; 8]> = SmallVec::new();
+    negative_cells_of(t, true, &mut neg);
+    for c in open_cells(t) {
+        if !quantified(&c) && !c.level().is_generic() {
+            for l in c.cell_lower().iter() {
+                negative_cells_of(l, true, &mut neg);
+            }
+        }
+    }
+    for v in neg {
+        if !quantified(&v) && !v.level().is_generic() {
+            out.insert(v.cell_addr());
+        }
+    }
+}
+
 /// A standalone solver (used under [`scoped`] where outer arenas are read-only).
 fn isolated() -> Solving {
     Solving::default()

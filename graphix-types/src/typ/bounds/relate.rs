@@ -984,6 +984,35 @@ impl Solving {
         self.trying(false, |s| s.relate_sub(env, a, b))
     }
 
+    /// Whether `a <= b` holds unconditionally with zero solver writes or
+    /// pending constraints (for example `Array<_> <= Array<'a>`).
+    pub(super) fn probe_vacuous(&mut self, env: &Env, a: &Type, b: &Type) -> bool {
+        let state = |s: &Self| {
+            (
+                [
+                    s.added.len(),
+                    s.held.len(),
+                    s.kept.len(),
+                    s.strips.len(),
+                    s.selects.len(),
+                    s.select_undo.len(),
+                    s.compared.len(),
+                    s.twinned.len(),
+                    s.rigid_twinned.len(),
+                    s.rigid_sinks_log.len(),
+                    s.asked.len(),
+                    s.judged.len(),
+                ],
+                s.sunk.is_some(),
+            )
+        };
+        self.trying(false, |s| {
+            let before = state(s);
+            s.relate_sub(env, a, b)?;
+            if state(s) == before { Ok(()) } else { Err(SubErr::Mismatch) }
+        })
+    }
+
     /// Like [`Self::probe`], and verifies that each freshly opened cell in
     /// `opened` still has compatible decided upper bounds.
     pub(in crate::typ) fn probe_opened(

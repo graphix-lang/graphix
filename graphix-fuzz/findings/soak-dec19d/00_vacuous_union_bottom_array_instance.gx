@@ -1,0 +1,2 @@
+// Static and dynamic calls instantiating a contravariant union of arrays at Bottom.
+{ type P<'p, 'q> = [Array<'p>, Array<'q>]; let f = |#k: fn(q: P<'b, 'a>) -> i64 = |q| 7, y: 'a| k; let _ = f(never()); let g = select true { true => f, false => f }; let _ = g(never()); 1 }

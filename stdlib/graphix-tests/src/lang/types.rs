@@ -20418,3 +20418,85 @@ run!(
     refused("missing match cases: nothing matches [_]");
     FuseExpect::None
 );
+
+run!(
+    vacuous_bottom_array_union_instance_static_and_dynamic,
+    r#"{
+    type P<'p, 'q> = [Array<'p>, Array<'q>];
+    let f = |#k: fn(q: P<'b, 'a>) -> i64 = |q| 7, y: 'a| k;
+    let _ = f(never());
+    let _ = f(1);
+    let g = select true { true => f, false => f };
+    let k1 = g(never());
+    let k2 = g(1);
+    k1([1]) + k2([2])
+}"#,
+    prints("i64:14");
+    FuseExpect::None
+);
+
+run!(
+    unannotated_list_binding_waits_for_pending_select_element,
+    r#"{
+    let y = never();
+    let x = str::parse("52")$;
+    let a: i64 = x;
+    y <- x;
+    let tm__0 = (y, [<null, select y { i64 as v => v }, null>]);
+    tm__0
+}"#,
+    prints("[i64:52, [null, i64:52, null]]")
+);
+
+run!(
+    generic_capture_settles_inline_lambda_select,
+    r#"{
+    let v6 = select (|v5: i64| select v5 { 0 => true, _ => error(false) })(1) {
+        error as _ => (!false),
+        bool as n => n
+    };
+    let v12 = 'c: Any |f: fn(x: 'c) -> 'c| select (false || v6) { true => f, false => null };
+    select v12(|x: i64| x + 1) { null as _ => 0, g => g(41) }
+}"#,
+    prints("i64:42")
+);
+
+run!(
+    generic_capture_settles_nested_select,
+    r#"{
+    let v6 = select (select 1 { 0 => true, _ => error(false) }) {
+        error as _ => (!false),
+        bool as n => n
+    };
+    let v12 = 'c: Any |f: fn(x: 'c) -> 'c| select (false || v6) { true => f, false => null };
+    select v12(|x: i64| x + 1) { null as _ => 0, g => g(41) }
+}"#,
+    prints("i64:42")
+);
+
+run!(
+    generic_capture_refuses_unannotated_inline_lambda_param,
+    r#"{
+    let p = (|x| select x { i64 as n => true, _ => error(false) }, 1);
+    let v6 = select (p.0)(1) { error as _ => false, bool as b => b };
+    let v12 = 'c: Any |y: 'c| (y, v6);
+    let _ = (p.0)("hi");
+    v12(1)
+}"#,
+    refused("a generic function cannot capture `v6`");
+    FuseExpect::None
+);
+
+run!(
+    singleton_array_waits_for_pending_select_widening,
+    r#"{
+    let f = 'a: Singleton |x: 'a, y: 'a| x;
+    let a: Array<i64> = [1];
+    let y = never();
+    let x = str::parse("""[1, "a"]""")$;
+    let n: Array<[i64, string]> = x;
+    y <- x;
+    f(a, select y { Array<[i64, string]> as v => v })
+}"#,
+    prints("[i64:1]")
+);
