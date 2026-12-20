@@ -8,7 +8,7 @@ use crate::{
     },
     image,
     typ::{
-        Mutability, TVar, TVarsSeen, Type, bounds, key_text,
+        Mutability, NodeKey, TVar, TVarsSeen, Type, bounds, key_text,
         matches::MatchHist,
         normalize::NormCx,
         rigid::QuantVar,
@@ -2396,11 +2396,11 @@ impl Type {
         fn go(
             t: &Type,
             held: &[TVar],
-            memo: &mut AHashMap<usize, Option<Type>>,
+            memo: &mut AHashMap<NodeKey, Option<Type>>,
         ) -> Option<Type> {
             crate::stack::ensure_sufficient(|| match t {
                 Type::Fn(ft) => {
-                    let key = super::node_addr(t);
+                    let key = t.part_key();
                     if let Some(k) = key
                         && let Some(cached) = memo.get(&k)
                     {
@@ -2415,7 +2415,7 @@ impl Type {
                     res
                 }
                 t => {
-                    let key = super::node_addr(t);
+                    let key = t.part_key();
                     if let Some(k) = key
                         && let Some(cached) = memo.get(&k)
                     {

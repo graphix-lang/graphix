@@ -668,3 +668,121 @@ fn decided_negative_cache_not_poisoned_by_through_cycle() {
     ]));
     assert!(holds(&env, &sup_t, &sub_t).unwrap());
 }
+
+#[test]
+fn rewrite_memo_distinguishes_shared_slice_variant_and_abstract() {
+    use crate::{
+        LambdaId,
+        expr::{ModPath, WrittenAt},
+        typ::{AbstractId, RewriteMemo, RigidGroup, SchemeGraph, SchemeRemapMap, TVar},
+    };
+    use arcstr::literal;
+
+    let v = TVar::empty_generic(literal!("a"));
+    v.generalize();
+    let sealed = SchemeGraph::seal(&Type::TVar(v.clone()));
+    let shared = TypSlice::from_iter([Type::TVar(v)]);
+    let va = Type::Variant(literal!("A"), shared.clone(), WrittenAt::default());
+    let vb = Type::Variant(literal!("B"), shared.clone(), WrittenAt::default());
+    let id1 = AbstractId::of(&ModPath::root(), "A1");
+    let id2 = AbstractId::of(&ModPath::root(), "A2");
+    let aa = Type::Abstract { id: id1, params: shared.clone() };
+    let ab = Type::Abstract { id: id2, params: shared };
+
+    let mut graphs = sealed.graphs.clone();
+    let mut memo = RewriteMemo::new();
+    let sa = va.seal_with_memo(&sealed.map, &mut graphs, &mut memo).unwrap();
+    let sb = vb.seal_with_memo(&sealed.map, &mut graphs, &mut memo).unwrap();
+    let saa = aa.seal_with_memo(&sealed.map, &mut graphs, &mut memo).unwrap();
+    let sab = ab.seal_with_memo(&sealed.map, &mut graphs, &mut memo).unwrap();
+    assert!(matches!(&sa, Type::Variant(tag, _, _) if &**tag == "A"), "{sa}");
+    assert!(matches!(&sb, Type::Variant(tag, _, _) if &**tag == "B"), "{sb}");
+    assert!(matches!(&saa, Type::Abstract { id, .. } if *id == id1), "{saa}");
+    assert!(matches!(&sab, Type::Abstract { id, .. } if *id == id2), "{sab}");
+
+    let rvar = TVar::empty_named(literal!("r"));
+    rvar.set_level(Level::Def { depth: 1, owner: LambdaId::new() });
+    let built = RigidGroup::from_tvars(&[rvar], None, false, 0);
+    let rep = vec![TVar::empty_named(literal!("r"))];
+    let rshared = TypSlice::from_iter([Type::Rigid(built.rigids[0].clone())]);
+    let rva = Type::Variant(literal!("A"), rshared.clone(), WrittenAt::default());
+    let rvb = Type::Variant(literal!("B"), rshared.clone(), WrittenAt::default());
+    let raa = Type::Abstract { id: id1, params: rshared.clone() };
+    let rab = Type::Abstract { id: id2, params: rshared };
+
+    let mut ugraphs = SchemeRemapMap::default();
+    let mut umemo = RewriteMemo::new();
+    let ua = rva.unskolemize_memo(built.id, &rep, &mut ugraphs, &mut umemo).unwrap();
+    let ub = rvb.unskolemize_memo(built.id, &rep, &mut ugraphs, &mut umemo).unwrap();
+    let uaa = raa.unskolemize_memo(built.id, &rep, &mut ugraphs, &mut umemo).unwrap();
+    let uab = rab.unskolemize_memo(built.id, &rep, &mut ugraphs, &mut umemo).unwrap();
+    assert!(matches!(&ua, Type::Variant(tag, _, _) if &**tag == "A"), "{ua}");
+    assert!(matches!(&ub, Type::Variant(tag, _, _) if &**tag == "B"), "{ub}");
+    assert!(matches!(&uaa, Type::Abstract { id, .. } if *id == id1), "{uaa}");
+    assert!(matches!(&uab, Type::Abstract { id, .. } if *id == id2), "{uab}");
+}
+
+#[test]
+fn seal_reachable_cells_memo_pins_dropped_fntypes_against_aba() {
+    use crate::typ::{
+        FnArgKind, FnArgType, FnType, RewriteMemo, SchemeGraph, TVar,
+        seal_reachable_cells_memo,
+    };
+    use arcstr::literal;
+
+    let g = TVar::empty_generic(literal!("g"));
+    g.generalize();
+    let sealed = SchemeGraph::seal(&Type::TVar(g.clone()));
+    let i64_t = Type::Primitive(Typ::I64.into());
+    let mk_fn = |param: &str, rtype: Type| {
+        Type::Fn(TypArc::new(FnType {
+            args: TypSlice::from_iter([FnArgType {
+                kind: FnArgKind::Positional { name: Some(ArcStr::from(param)) },
+                typ: i64_t.clone(),
+            }]),
+            vargs: None,
+            rtype,
+            throws: Type::Bottom,
+            explicit_throws: false,
+            quantifiers: triomphe::Arc::from_iter([]),
+            bounds: TypSlice::default(),
+            lambda_ids: Default::default(),
+        }))
+    };
+
+    // Alternating single-ref FnType bindings and indirect TVar wrappers exercise
+    // allocator reuse across in-place `c.set_binding` updates sharing one memo.
+    let mut pairs = Vec::new();
+    let mut extra = Vec::new();
+    for _ in 0..64 {
+        let inner = TVar::empty_named(literal!("_inner"));
+        inner.bind(mk_fn("x5", Type::TVar(g.clone())));
+        let outer = TVar::empty_named(literal!("_outer"));
+        outer.bind(mk_fn("b4", Type::TVar(inner.clone())));
+        let alias = TVar::empty_named(literal!("_alias"));
+        alias.bind(Type::TVar(outer.clone()));
+        extra.push(inner.clone());
+        extra.push(outer.clone());
+        extra.push(alias.clone());
+        pairs.push((inner, outer, alias));
+    }
+
+    let mut graphs = sealed.graphs.clone();
+    let mut memo = RewriteMemo::new();
+    seal_reachable_cells_memo(&[], &extra, &sealed.map, &mut graphs, &mut memo);
+    for (_, outer, alias) in &pairs {
+        let alias_t = Type::TVar(alias.clone());
+        let sealed_alias = alias_t
+            .seal_with_memo(&sealed.map, &mut graphs, &mut memo)
+            .unwrap_or_else(|| alias_t.resolve_tvars());
+        let Type::Fn(ref ft) = sealed_alias.resolve_tvars() else {
+            panic!("expected fn(b4: i64) -> ..., got {sealed_alias}");
+        };
+        assert_eq!(
+            ft.args[0].kind,
+            FnArgKind::Positional { name: Some(literal!("b4")) },
+            "outer fn corrupted by ABA memo reuse: {ft} (outer={})",
+            Type::TVar(outer.clone()).resolve_tvars(),
+        );
+    }
+}

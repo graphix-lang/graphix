@@ -13,6 +13,86 @@ use smallvec::SmallVec;
 use std::{mem, ops::ControlFlow};
 use triomphe::Arc;
 
+/// DAG-memoized rewrite state for passes (`seal_with_memo`, `unskolemize_memo`)
+/// that may overwrite source bindings or fields in place. Composite entries are
+/// keyed by `part_key()` and pin their source `Type` so freed allocations cannot
+/// be recycled at the same address (ABA) during a pass.
+pub struct RewriteMemo {
+    cells: LPooled<AHashMap<usize, Option<Type>>>,
+    nodes: LPooled<AHashMap<NodeKey, Option<Type>>>,
+    pinned: LPooled<Vec<Type>>,
+    visiting: SmallVec<[usize; 8]>,
+    cycle_to: usize,
+}
+
+impl Default for RewriteMemo {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RewriteMemo {
+    pub fn new() -> Self {
+        Self {
+            cells: LPooled::take(),
+            nodes: LPooled::take(),
+            pinned: LPooled::take(),
+            visiting: SmallVec::new(),
+            cycle_to: usize::MAX,
+        }
+    }
+
+    pub(super) fn rewrite_cell(
+        &mut self,
+        addr: usize,
+        f: impl FnOnce(&mut Self) -> Option<Type>,
+    ) -> Option<Type> {
+        if let Some(pos) = self.visiting.iter().position(|&v| v == addr) {
+            self.cycle_to = self.cycle_to.min(pos);
+            return None;
+        }
+        if let Some(cached) = self.cells.get(&addr) {
+            return cached.clone();
+        }
+        let my_depth = self.visiting.len();
+        let prev = mem::replace(&mut self.cycle_to, usize::MAX);
+        self.visiting.push(addr);
+        let out = f(self);
+        self.visiting.pop();
+        let child_cycle = self.cycle_to;
+        self.cycle_to = prev.min(child_cycle);
+        if child_cycle >= my_depth {
+            self.cells.insert(addr, out.clone());
+        }
+        out
+    }
+
+    pub(super) fn rewrite_node(
+        &mut self,
+        t: &Type,
+        f: impl FnOnce(&mut Self) -> Option<Type>,
+    ) -> Option<Type> {
+        let key = t.part_key();
+        if let Some(k) = key
+            && let Some(cached) = self.nodes.get(&k)
+        {
+            return cached.clone();
+        }
+        let my_depth = self.visiting.len();
+        let prev = mem::replace(&mut self.cycle_to, usize::MAX);
+        let out = f(self);
+        let child_cycle = self.cycle_to;
+        self.cycle_to = prev.min(child_cycle);
+        if child_cycle >= my_depth
+            && let Some(k) = key
+        {
+            self.pinned.push(t.clone());
+            self.nodes.insert(k, out.clone());
+        }
+        out
+    }
+}
+
 /// DAG-memoized state shared across a zonk pass over a node tree, env, and
 /// definition tables.
 pub struct ZonkMemo {

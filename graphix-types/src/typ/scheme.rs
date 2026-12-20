@@ -10,7 +10,8 @@
 //!   the enclosing `SchemeGraph` so `Arc<SchemeGraph>` is always a strict DAG).
 
 use super::{
-    Bound, DefaultType, FnType, Mutability, NodeKey, RIGID_LOCAL_BIT, TVar, Type,
+    Bound, DefaultType, FnType, Mutability, NodeKey, RIGID_LOCAL_BIT, RewriteMemo, TVar,
+    Type,
     bounds::{self, Arm, Left, Made, Template, Use},
     node_addr,
     setops::strictly_identical,
@@ -1466,8 +1467,7 @@ fn rewrite_type_with_graphs(
     t: &Type,
     cell_map: &AHashMap<usize, Type>,
     graphs: &mut SchemeRemapMap,
-    memo: &mut AHashMap<usize, Option<Type>>,
-    visiting: &mut SmallVec<[usize; 8]>,
+    memo: &mut RewriteMemo,
 ) -> Option<Type> {
     if t.is_tvar_free() {
         return None;
@@ -1483,18 +1483,10 @@ fn rewrite_type_with_graphs(
                     other => other.clone(),
                 });
             }
-            if visiting.contains(&addr) {
-                return None;
-            }
-            if let Some(cached) = memo.get(&addr) {
-                return cached.clone();
-            }
             let b = tv.binding()?;
-            visiting.push(addr);
-            let out = rewrite_type_with_graphs(&b, cell_map, graphs, memo, visiting);
-            visiting.pop();
-            memo.insert(addr, out.clone());
-            out
+            memo.rewrite_cell(addr, |memo| {
+                rewrite_type_with_graphs(&b, cell_map, graphs, memo)
+            })
         }
         Type::Scheme(sr) => {
             let gid = sr.graph.id();
@@ -1505,18 +1497,11 @@ fn rewrite_type_with_graphs(
             if !sr.graph.has_external_vars() {
                 return None;
             }
-            let mut inner_memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
-            let mut inner_visiting: SmallVec<[usize; 8]> = SmallVec::new();
+            let mut inner_memo = RewriteMemo::new();
             let ng = SchemeGraph::map_types(
                 &sr.graph,
                 &mut |sub, gmap| {
-                    rewrite_type_with_graphs(
-                        sub,
-                        cell_map,
-                        gmap,
-                        &mut inner_memo,
-                        &mut inner_visiting,
-                    )
+                    rewrite_type_with_graphs(sub, cell_map, gmap, &mut inner_memo)
                 },
                 graphs,
             )?;
@@ -1526,45 +1511,10 @@ fn rewrite_type_with_graphs(
                 name: sr.name.clone(),
             }))
         }
-        Type::Settled(s) => {
-            let nt = rewrite_type_with_graphs(&s.typ, cell_map, graphs, memo, visiting);
-            let mut nabove: Option<Vec<Type>> = None;
-            for (i, b) in s.above.iter().enumerate() {
-                if let Some(nb) =
-                    rewrite_type_with_graphs(b, cell_map, graphs, memo, visiting)
-                {
-                    let v = nabove.get_or_insert_with(|| s.above[..i].to_vec());
-                    v.push(nb);
-                } else if let Some(v) = &mut nabove {
-                    v.push(b.clone());
-                }
-            }
-            (nt.is_some() || nabove.is_some()).then(|| {
-                Type::Settled(Settled::with_parts(
-                    s.id,
-                    s.name.clone(),
-                    nt.unwrap_or_else(|| s.typ.clone()),
-                    nabove.map(Vec::into_boxed_slice).unwrap_or_else(|| s.above.clone()),
-                    s.demanded,
-                    s.at_input_end,
-                ))
-            })
-        }
         Type::Rigid(_) | Type::Param(_) | Type::Local(_) => None,
-        t => {
-            if let Some(addr) = node_addr(t)
-                && let Some(cached) = memo.get(&addr)
-            {
-                return cached.clone();
-            }
-            let out = t.cow_children(&mut |c| {
-                rewrite_type_with_graphs(c, cell_map, graphs, memo, visiting)
-            });
-            if let Some(addr) = node_addr(t) {
-                memo.insert(addr, out.clone());
-            }
-            out
-        }
+        t => memo.rewrite_node(t, |memo| {
+            t.cow_children(&mut |c| rewrite_type_with_graphs(c, cell_map, graphs, memo))
+        }),
     })
 }
 
@@ -1869,9 +1819,8 @@ impl SchemeGraph {
             );
         }
         let mut graphs: SchemeRemapMap = AHashMap::default();
-        let mut memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
-        let mut visiting: SmallVec<[usize; 8]> = SmallVec::new();
-        rewrite_type_with_graphs(t, &ext_map, &mut graphs, &mut memo, &mut visiting)
+        let mut memo = RewriteMemo::new();
+        rewrite_type_with_graphs(t, &ext_map, &mut graphs, &mut memo)
             .unwrap_or_else(|| t.clone())
     }
 
@@ -2610,16 +2559,9 @@ impl SchemeGraph {
             let off = absorbed_offsets[&gid];
             graphs.insert(gid, SchemeRemap::from_graph(g, graph.clone(), off));
         }
-        let mut memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
-        let mut visiting: SmallVec<[usize; 8]> = SmallVec::new();
-        let typ = rewrite_type_with_graphs(
-            root,
-            &ext_map,
-            &mut graphs,
-            &mut memo,
-            &mut visiting,
-        )
-        .unwrap_or_else(|| root.clone());
+        let mut memo = RewriteMemo::new();
+        let typ = rewrite_type_with_graphs(root, &ext_map, &mut graphs, &mut memo)
+            .unwrap_or_else(|| root.clone());
         SealedScheme { typ, map: ext_map, graphs }
     }
 
@@ -3139,7 +3081,7 @@ impl SchemeGraph {
                            cells: &AHashMap<usize, TVar>,
                            graphs: &mut SchemeRemapMap,
                            visiting: &mut SmallVec<[SchemeGraphId; 8]>,
-                           memo: &mut AHashMap<usize, Option<Type>>|
+                           memo: &mut AHashMap<NodeKey, Option<Type>>|
          -> Option<Type> {
             fn go(
                 t: &Type,
@@ -3148,7 +3090,7 @@ impl SchemeGraph {
                 cells: &AHashMap<usize, TVar>,
                 graphs: &mut SchemeRemapMap,
                 visiting: &mut SmallVec<[SchemeGraphId; 8]>,
-                memo: &mut AHashMap<usize, Option<Type>>,
+                memo: &mut AHashMap<NodeKey, Option<Type>>,
             ) -> Option<Type> {
                 if t.is_tvar_free() {
                     return None;
@@ -3166,16 +3108,16 @@ impl SchemeGraph {
                     Type::Local(_) => None,
                     Type::TVar(tv) => match tv.binding() {
                         Some(b) => {
-                            let addr = tv.cell_addr();
-                            if let Some(cached) = memo.get(&addr) {
+                            let key = (tv.cell_addr(), 0);
+                            if let Some(cached) = memo.get(&key) {
                                 return cached.clone();
                             }
-                            memo.insert(addr, None);
+                            memo.insert(key, None);
                             let r = Some(
                                 go(&b, this, slot_remap, cells, graphs, visiting, memo)
                                     .unwrap_or(b),
                             );
-                            memo.insert(addr, r.clone());
+                            memo.insert(key, r.clone());
                             r
                         }
                         None => {
@@ -3195,16 +3137,16 @@ impl SchemeGraph {
                         SchemeGraph::resolve_specialize_inner(sr, cells, graphs, visiting)
                     }
                     t => {
-                        if let Some(addr) = node_addr(t)
-                            && let Some(cached) = memo.get(&addr)
+                        if let Some(key) = t.part_key()
+                            && let Some(cached) = memo.get(&key)
                         {
                             return cached.clone();
                         }
                         let out = t.cow_children(&mut |c| {
                             go(c, this, slot_remap, cells, graphs, visiting, memo)
                         });
-                        if let Some(addr) = node_addr(t) {
-                            memo.insert(addr, out.clone());
+                        if let Some(key) = t.part_key() {
+                            memo.insert(key, out.clone());
                         }
                         out
                     }
@@ -3218,7 +3160,7 @@ impl SchemeGraph {
                             cells: &AHashMap<usize, TVar>,
                             graphs: &mut SchemeRemapMap,
                             visiting: &mut SmallVec<[SchemeGraphId; 8]>,
-                            memo: &mut AHashMap<usize, Option<Type>>|
+                            memo: &mut AHashMap<NodeKey, Option<Type>>|
          -> Option<SchemeBind> {
             match b {
                 SchemeBind::Local(idx) => {
@@ -3242,7 +3184,7 @@ impl SchemeGraph {
         };
 
         let mut changed = any_own_in_cells;
-        let mut memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
+        let mut memo: LPooled<AHashMap<NodeKey, Option<Type>>> = LPooled::take();
         // Remap only the `left` entries still referenced by kept slots.
         let mut left_remap: LPooled<Vec<u32>> = LPooled::take();
         left_remap.resize(this.left.len(), u32::MAX);
@@ -3946,7 +3888,7 @@ pub(crate) fn open_schemes_raw(
         level: Level,
         include_uses: bool,
         opened: &mut AHashMap<usize, TVar>,
-        memo: &mut AHashMap<usize, Option<Type>>,
+        memo: &mut AHashMap<NodeKey, Option<Type>>,
     ) -> Option<Type> {
         if t.is_tvar_free() {
             return None;
@@ -3963,26 +3905,26 @@ pub(crate) fn open_schemes_raw(
             }
             Type::TVar(tv) => {
                 let b = tv.binding()?;
-                let addr = tv.cell_addr();
-                if let Some(cached) = memo.get(&addr) {
+                let key = (tv.cell_addr(), 0);
+                if let Some(cached) = memo.get(&key) {
                     return cached.clone();
                 }
-                memo.insert(addr, None);
+                memo.insert(key, None);
                 let out = map_t(&b, cur_graph, level, include_uses, opened, memo);
-                memo.insert(addr, out.clone());
+                memo.insert(key, out.clone());
                 out
             }
             t => {
-                if let Some(addr) = node_addr(t)
-                    && let Some(cached) = memo.get(&addr)
+                if let Some(key) = t.part_key()
+                    && let Some(cached) = memo.get(&key)
                 {
                     return cached.clone();
                 }
                 let out = t.cow_children(&mut |c| {
                     map_t(c, cur_graph, level, include_uses, opened, memo)
                 });
-                if let Some(addr) = node_addr(t) {
-                    memo.insert(addr, out.clone());
+                if let Some(key) = t.part_key() {
+                    memo.insert(key, out.clone());
                 }
                 out
             }
@@ -4041,7 +3983,7 @@ pub(crate) fn open_schemes_raw(
         opened.insert(addr, tv.clone());
         let slot = sr.entry();
         let g = &sr.graph;
-        let mut memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
+        let mut memo: LPooled<AHashMap<NodeKey, Option<Type>>> = LPooled::take();
         let declared: SmallVec<[Type; 1]> = slot.bounds[..slot.declared_len as usize]
             .iter()
             .map(|ty| {
@@ -4164,7 +4106,7 @@ pub(crate) fn open_schemes_raw(
         });
         tv
     }
-    let mut memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
+    let mut memo: LPooled<AHashMap<NodeKey, Option<Type>>> = LPooled::take();
     map_t(t, None, level, include_uses, opened, &mut memo).unwrap_or_else(|| t.clone())
 }
 
@@ -4261,10 +4203,9 @@ impl Type {
         &self,
         map: &AHashMap<usize, Type>,
         graphs: &mut SchemeRemapMap,
-        memo: &mut AHashMap<usize, Option<Type>>,
+        memo: &mut RewriteMemo,
     ) -> Option<Type> {
-        let mut visiting: SmallVec<[usize; 8]> = SmallVec::new();
-        rewrite_type_with_graphs(self, map, graphs, memo, &mut visiting)
+        rewrite_type_with_graphs(self, map, graphs, memo)
     }
 
     /// If `self` (following bound `TVar`s) resolves directly to a `Type::Settled`,
@@ -4442,8 +4383,7 @@ impl Type {
         fn go(
             t: &Type,
             opened: &AHashMap<SettledId, TVar>,
-            memo: &mut AHashMap<usize, Option<Type>>,
-            visiting: &mut SmallVec<[usize; 8]>,
+            memo: &mut RewriteMemo,
         ) -> Option<Type> {
             if t.is_tvar_free() {
                 return None;
@@ -4453,7 +4393,7 @@ impl Type {
                     if let Some(tv) = opened.get(&s.id) {
                         return Some(Type::TVar(tv.clone()));
                     }
-                    go(&s.typ, opened, memo, visiting).map(|nt| {
+                    go(&s.typ, opened, memo).map(|nt| {
                         Type::Settled(Settled::with_parts(
                             s.id,
                             s.name.clone(),
@@ -4465,38 +4405,17 @@ impl Type {
                     })
                 }
                 Type::TVar(tv) => {
-                    let addr = tv.cell_addr();
-                    if visiting.contains(&addr) {
-                        return None;
-                    }
-                    if let Some(cached) = memo.get(&addr) {
-                        return cached.clone();
-                    }
                     let b = tv.binding()?;
-                    visiting.push(addr);
-                    let out = go(&b, opened, memo, visiting);
-                    visiting.pop();
-                    memo.insert(addr, out.clone());
-                    out
+                    memo.rewrite_cell(tv.cell_addr(), |memo| go(&b, opened, memo))
                 }
                 Type::Rigid(_) | Type::Scheme(_) | Type::Param(_) | Type::Local(_) => {
                     None
                 }
-                t => {
-                    if let Some(addr) = node_addr(t)
-                        && let Some(cached) = memo.get(&addr)
-                    {
-                        return cached.clone();
-                    }
-                    let out = t.cow_children(&mut |c| go(c, opened, memo, visiting));
-                    if let Some(addr) = node_addr(t) {
-                        memo.insert(addr, out.clone());
-                    }
-                    out
-                }
+                t => memo
+                    .rewrite_node(t, |memo| t.cow_children(&mut |c| go(c, opened, memo))),
             })
         }
-        go(self, opened, &mut LPooled::take(), &mut SmallVec::new())
+        go(self, opened, &mut RewriteMemo::new())
     }
 }
 
@@ -4506,9 +4425,8 @@ impl FnType {
         &self,
         map: &AHashMap<usize, Type>,
         graphs: &mut SchemeRemapMap,
-        memo: &mut AHashMap<usize, Option<Type>>,
+        memo: &mut RewriteMemo,
     ) -> Option<Self> {
-        let mut visiting: SmallVec<[usize; 8]> = SmallVec::new();
-        self.cow_walk(|t| rewrite_type_with_graphs(t, map, graphs, memo, &mut visiting))
+        self.cow_walk(|t| rewrite_type_with_graphs(t, map, graphs, memo))
     }
 }

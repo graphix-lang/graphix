@@ -12,7 +12,7 @@ use crate::{
     ide::{HeldSpan, ModuleRefSite},
     node::{Nop, compiler::compile, error::RaiseProbe, solving},
     typ::{
-        FnArgType, FnType, RigidGroup, RigidGroupId, RigidRef, SchemeGraph,
+        FnArgType, FnType, RewriteMemo, RigidGroup, RigidGroupId, RigidRef, SchemeGraph,
         SchemeRemapMap, TVar, TraitId, Type, TypeMismatch, bounds,
         tvar::{AtLevel, Declaring, Level, current_level},
     },
@@ -320,7 +320,7 @@ impl DefGate {
         }
         let mut updated_sig = None;
         if let Some((gid, vars)) = unskolem {
-            let mut memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
+            let mut memo = RewriteMemo::new();
             if let Some(u) =
                 self.sig.unskolemize_memo(gid, vars, &mut unsk_graphs, &mut memo)
             {
@@ -381,8 +381,7 @@ impl DefGate {
                 let (bind_mark, field_ref_mark, held_mark) =
                     (self.ide_bind_mark, self.ide_field_ref_mark, self.ide_held_mark);
                 ctx.env.with_ide(|ide| {
-                    let mut memo: LPooled<AHashMap<usize, Option<Type>>> =
-                        LPooled::take();
+                    let mut memo = RewriteMemo::new();
                     for b in ide.binds.iter_mut().skip(bind_mark) {
                         if let Some(u) = b.typ.seal_with_memo(
                             &sealed.map,

@@ -12,8 +12,8 @@
 //! lower bounds. `Type::Local` never escapes `RigidGroup`'s private tables.
 
 use super::{
-    Bound, FnType, NodeKey, RIGID_LOCAL_BIT, SchemeGraph, SchemeRef, SchemeRemapMap,
-    TVar, Type, node_addr, tvar::Level,
+    Bound, FnType, NodeKey, RIGID_LOCAL_BIT, RewriteMemo, SchemeGraph, SchemeGraphId,
+    SchemeRef, SchemeRemapMap, TVar, Type, node_addr, tvar::Level,
 };
 use crate::{TypArc, TypeFlags, env::Env, stack::ensure_sufficient};
 use ahash::{AHashMap, AHashSet};
@@ -1406,7 +1406,7 @@ impl Type {
             group_id,
             replacement,
             &mut LPooled::take(),
-            &mut LPooled::take(),
+            &mut RewriteMemo::new(),
         )
     }
 
@@ -1415,7 +1415,7 @@ impl Type {
         group_id: RigidGroupId,
         replacement: &[TVar],
         graphs: &mut SchemeRemapMap,
-        memo: &mut AHashMap<usize, Option<Type>>,
+        memo: &mut RewriteMemo,
     ) -> Option<Type> {
         self.unskolemize_with(
             group_id,
@@ -1437,7 +1437,7 @@ impl Type {
             group_id,
             &|slot| replacement[slot].clone(),
             &mut LPooled::take(),
-            &mut LPooled::take(),
+            &mut RewriteMemo::new(),
         )
         .unwrap_or_else(|| self.clone())
     }
@@ -1447,7 +1447,7 @@ impl Type {
         group_id: RigidGroupId,
         replace: &dyn Fn(usize) -> Type,
         graphs: &mut SchemeRemapMap,
-        memo: &mut AHashMap<usize, Option<Type>>,
+        memo: &mut RewriteMemo,
     ) -> Option<Type> {
         if self.is_tvar_free() {
             return None;
@@ -1457,7 +1457,7 @@ impl Type {
             group_id: RigidGroupId,
             replace: &dyn Fn(usize) -> Type,
             graphs: &mut SchemeRemapMap,
-            memo: &mut AHashMap<usize, Option<Type>>,
+            memo: &mut RewriteMemo,
         ) -> Option<Type> {
             if t.is_tvar_free() {
                 return None;
@@ -1474,8 +1474,7 @@ impl Type {
                     if !sr.has_external_vars() {
                         return None;
                     }
-                    let mut inner_memo: LPooled<AHashMap<usize, Option<Type>>> =
-                        LPooled::take();
+                    let mut inner_memo = RewriteMemo::new();
                     let ng = SchemeGraph::map_types(
                         &sr.graph,
                         &mut |sub, gmap| {
@@ -1490,30 +1489,9 @@ impl Type {
                     }))
                 }
                 Type::Rigid(_) | Type::TVar(_) | Type::Param(_) | Type::Local(_) => None,
-                Type::Fn(ft) => {
-                    let addr = TypArc::as_ptr(ft) as usize;
-                    if let Some(cached) = memo.get(&addr) {
-                        return cached.clone();
-                    }
-                    let out = ft
-                        .cow_walk(|c| go(c, group_id, replace, graphs, memo))
-                        .map(|f| Type::Fn(TypArc::new(f)));
-                    memo.insert(addr, out.clone());
-                    out
-                }
-                t => {
-                    if let Some(addr) = node_addr(t)
-                        && let Some(cached) = memo.get(&addr)
-                    {
-                        return cached.clone();
-                    }
-                    let out =
-                        t.cow_children(&mut |c| go(c, group_id, replace, graphs, memo));
-                    if let Some(addr) = node_addr(t) {
-                        memo.insert(addr, out.clone());
-                    }
-                    out
-                }
+                t => memo.rewrite_node(t, |memo| {
+                    t.cow_children(&mut |c| go(c, group_id, replace, graphs, memo))
+                }),
             })
         }
         go(self, group_id, replace, graphs, memo)
@@ -1550,7 +1528,7 @@ impl FnType {
         replacement: &[TVar],
     ) -> Option<FnType> {
         let mut graphs: LPooled<SchemeRemapMap> = LPooled::take();
-        let mut memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
+        let mut memo = RewriteMemo::new();
         self.unskolemize_memo(group_id, replacement, &mut graphs, &mut memo)
     }
 
@@ -1559,7 +1537,7 @@ impl FnType {
         group_id: RigidGroupId,
         replacement: &[TVar],
         graphs: &mut SchemeRemapMap,
-        memo: &mut AHashMap<usize, Option<Type>>,
+        memo: &mut RewriteMemo,
     ) -> Option<FnType> {
         self.cow_walk(|c| c.unskolemize_memo(group_id, replacement, graphs, memo))
     }
@@ -1575,7 +1553,7 @@ pub fn unskolemize_reachable_cells(
     replacement: &[TVar],
 ) {
     let mut graphs: LPooled<SchemeRemapMap> = LPooled::take();
-    let mut memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
+    let mut memo = RewriteMemo::new();
     unskolemize_reachable_cells_memo(
         roots,
         extra_cells,
@@ -1592,7 +1570,7 @@ pub fn unskolemize_reachable_cells_memo(
     group_id: RigidGroupId,
     replacement: &[TVar],
     graphs: &mut SchemeRemapMap,
-    memo: &mut AHashMap<usize, Option<Type>>,
+    memo: &mut RewriteMemo,
 ) {
     rewrite_reachable_cells(
         roots,
@@ -1609,7 +1587,7 @@ pub fn seal_reachable_cells_memo(
     extra_cells: &[TVar],
     map: &AHashMap<usize, Type>,
     graphs: &mut SchemeRemapMap,
-    memo: &mut AHashMap<usize, Option<Type>>,
+    memo: &mut RewriteMemo,
 ) {
     rewrite_reachable_cells(
         roots,
@@ -1626,12 +1604,15 @@ fn rewrite_reachable_cells(
     mut rewrite: impl FnMut(&Type) -> Option<Type>,
 ) {
     let mut seen_cells: LPooled<AHashSet<usize>> = LPooled::take();
-    let mut seen_nodes: LPooled<AHashSet<usize>> = LPooled::take();
+    let mut seen_nodes: LPooled<AHashSet<NodeKey>> = LPooled::take();
+    let mut seen_graphs: LPooled<AHashSet<SchemeGraphId>> = LPooled::take();
     let mut work: LPooled<Vec<TVar>> = LPooled::take();
+    let mut to_rewrite: LPooled<Vec<TVar>> = LPooled::take();
     fn collect(
         t: &Type,
         seen_cells: &mut AHashSet<usize>,
-        seen_nodes: &mut AHashSet<usize>,
+        seen_nodes: &mut AHashSet<NodeKey>,
+        seen_graphs: &mut AHashSet<SchemeGraphId>,
         work: &mut Vec<TVar>,
     ) {
         if t.is_tvar_free() {
@@ -1644,44 +1625,51 @@ fn rewrite_reachable_cells(
                 }
             }
             Type::Scheme(sr) => {
-                if sr.has_external_vars()
-                    && seen_nodes.insert(Arc::as_ptr(&sr.graph) as usize)
-                {
+                if sr.has_external_vars() && seen_graphs.insert(sr.graph.id()) {
                     sr.graph.for_each_external(&mut |ext| {
-                        collect(ext, seen_cells, seen_nodes, work)
+                        collect(ext, seen_cells, seen_nodes, seen_graphs, work)
                     });
                 }
             }
             Type::Rigid(_) | Type::Param(_) | Type::Local(_) => (),
-            t if node_addr(t).is_some_and(|n| !seen_nodes.insert(n)) => (),
-            t => t.for_each_child(&mut |c| collect(c, seen_cells, seen_nodes, work)),
+            t if t.part_key().is_some_and(|k| !seen_nodes.insert(k)) => (),
+            t => t.for_each_child(&mut |c| {
+                collect(c, seen_cells, seen_nodes, seen_graphs, work)
+            }),
         })
     }
     for r in roots {
-        collect(r, &mut seen_cells, &mut seen_nodes, &mut work);
+        collect(r, &mut seen_cells, &mut seen_nodes, &mut seen_graphs, &mut work);
     }
     for tv in extra_cells {
         if seen_cells.insert(tv.cell_addr()) {
             work.push(tv.clone());
         }
     }
-    let mut bumped_ground = false;
+    // Collect every reachable cell before mutating any binding/bound so no
+    // `Arc` drops while `seen_nodes` is populated.
     while let Some(tv) = work.pop() {
         if skip_cell(tv.cell_addr()) {
             continue;
         }
-        let update = tv.peek(|c| {
+        tv.peek(|c| {
             if let Some(b) = &c.binding {
-                collect(b, &mut seen_cells, &mut seen_nodes, &mut work);
+                collect(b, &mut seen_cells, &mut seen_nodes, &mut seen_graphs, &mut work);
             }
-            let above = c.above.all();
-            for b in above.iter() {
-                collect(b, &mut seen_cells, &mut seen_nodes, &mut work);
+            for b in c.above.all().iter() {
+                collect(b, &mut seen_cells, &mut seen_nodes, &mut seen_graphs, &mut work);
             }
             for l in c.lower.iter() {
-                collect(l, &mut seen_cells, &mut seen_nodes, &mut work);
+                collect(l, &mut seen_cells, &mut seen_nodes, &mut seen_graphs, &mut work);
             }
-            let new_binding = c.binding.as_ref().and_then(|b| rewrite(b));
+        });
+        to_rewrite.push(tv);
+    }
+    let mut bumped_ground = false;
+    for tv in to_rewrite.drain(..) {
+        let update = tv.peek(|c| {
+            let above = c.above.all();
+            let new_binding = c.binding.as_ref().and_then(&mut rewrite);
             let mut new_above: Option<SmallVec<[Type; 2]>> = None;
             for (i, b) in above.iter().enumerate() {
                 if let Some(u) = rewrite(b) {

@@ -12,7 +12,7 @@ use crate::{
     node::collection::CollectionIntrinsic,
     reference::{Captures, Lives},
     typ::{
-        FnType, RigidGroupId, SchemeRemapMap, TVar, Type, ZonkMemo, bounds,
+        FnType, RewriteMemo, RigidGroupId, SchemeRemapMap, TVar, Type, ZonkMemo, bounds,
         rigid::{seal_reachable_cells_memo, unskolemize_reachable_cells_memo},
         tvar::Level,
     },
@@ -225,7 +225,7 @@ impl Around {
         group_id: RigidGroupId,
         replacement: &[TVar],
         graphs: &mut SchemeRemapMap,
-        memo: &mut AHashMap<usize, Option<Type>>,
+        memo: &mut RewriteMemo,
     ) -> Option<Self> {
         self.map_types(
             &mut (graphs, memo),
@@ -238,7 +238,7 @@ impl Around {
         &self,
         map: &AHashMap<usize, Type>,
         graphs: &mut SchemeRemapMap,
-        memo: &mut AHashMap<usize, Option<Type>>,
+        memo: &mut RewriteMemo,
     ) -> Option<Self> {
         self.map_types(
             &mut (graphs, memo),
@@ -913,7 +913,7 @@ impl LambdaDef {
         replacement: &[TVar],
         graphs: &mut SchemeRemapMap,
     ) {
-        let mut memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
+        let mut memo = RewriteMemo::new();
         self.rewrite_held(
             ctx,
             &mut HeldRewrite::Unskolemize {
@@ -934,7 +934,7 @@ impl LambdaDef {
         map: &AHashMap<usize, Type>,
         graphs: &mut SchemeRemapMap,
     ) {
-        let mut memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
+        let mut memo = RewriteMemo::new();
         self.rewrite_held(ctx, &mut HeldRewrite::Seal { map, graphs, memo: &mut memo });
     }
 
@@ -1235,12 +1235,12 @@ enum HeldRewrite<'a> {
         group_id: RigidGroupId,
         replacement: &'a [TVar],
         graphs: &'a mut SchemeRemapMap,
-        memo: &'a mut AHashMap<usize, Option<Type>>,
+        memo: &'a mut RewriteMemo,
     },
     Seal {
         map: &'a AHashMap<usize, Type>,
         graphs: &'a mut SchemeRemapMap,
-        memo: &'a mut AHashMap<usize, Option<Type>>,
+        memo: &'a mut RewriteMemo,
     },
 }
 

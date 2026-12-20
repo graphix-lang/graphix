@@ -855,9 +855,7 @@ impl Bind {
                                 s.seal_since(mark, &sealed.map, &mut sealed.graphs, &[]);
                             });
                             ctx.env.with_ide(|ide| {
-                                let mut memo: poolshark::local::LPooled<
-                                    AHashMap<usize, Option<Type>>,
-                                > = poolshark::local::LPooled::take();
+                                let mut memo = crate::typ::RewriteMemo::new();
                                 for b in ide.binds.iter_mut().skip(ide_bind_mark) {
                                     if let Some(u) = b.typ.seal_with_memo(
                                         &sealed.map,

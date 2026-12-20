@@ -20596,3 +20596,34 @@ run!(
     refused("a generic function cannot capture `v6`");
     FuseExpect::None
 );
+
+run!(
+    nested_defaulted_lambdas_dynamic_bind_under_sealed_wrappers,
+    r#"{
+    let w1 = |a1: i64| {
+        let w0 = |a0: i64| {
+            let f1 = |#d1 = 3, x1: i64| {
+                let f2 = {
+                    let f3 = |a3: i64| {
+                        let g4 = |b4: i64| {
+                            let f5 = |#d5 = ((|x5: i64| (d1))), x5b: i64| d5;
+                            f5(0)
+                        };
+                        ({
+                            let f6 = |#d6 = (g4), x6: i64| d6;
+                            ({ let f7 = |x7: i64| (f6); f7(0) })(0)
+                        })(0)
+                    };
+                    { let f8 = |#d8 = (f3(0)), x8: i64| d8; f8(0) }
+                };
+                { let f9 = |x9: i64| (f2(-1)); f9(0) }
+            };
+            ({ let u = |au: i64| f1; u(0) })(0)
+        };
+        w0(0)
+    };
+    w1(0)
+}"#,
+    |v: Result<&Value>| matches!(v, Ok(Value::I64(3)));
+    FuseExpect::None
+);

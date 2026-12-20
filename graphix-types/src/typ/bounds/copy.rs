@@ -9,9 +9,9 @@ use crate::{
     env::Env,
     stack::ensure_sufficient,
     typ::{
-        Bound, DefaultType, FnArgKind, FnArgType, FnType, Mutability, SchemeBind,
-        SchemeGraph, SchemeGraphId, SchemeLeft, SchemeRef, SchemeRemapMap, SchemeUse,
-        TVar, Type, node_addr,
+        Bound, DefaultType, FnArgKind, FnArgType, FnType, Mutability, NodeKey,
+        SchemeBind, SchemeGraph, SchemeGraphId, SchemeLeft, SchemeRef, SchemeRemapMap,
+        SchemeUse, TVar, Type,
         setops::strictly_identical,
         tvar::{AtLevel, Level, ShortName},
         variance,
@@ -985,7 +985,7 @@ impl Solving {
         let mut made_schemes: SmallVec<[(Arc<SchemeGraph>, u32, TVar); 4]> =
             SmallVec::new();
         let mut parts = if cur_graph.is_none() { self.copied_parts.take() } else { None };
-        let mut own: LPooled<AHashMap<usize, Option<Type>>>;
+        let mut own: LPooled<AHashMap<NodeKey, Option<Type>>>;
         let mapped = match parts.as_mut() {
             Some(parts) => &mut **parts,
             None => {
@@ -1086,7 +1086,7 @@ impl Solving {
             copied: &'a mut Vec<TVar>,
             copied_schemes: &'a mut Vec<(Arc<SchemeGraph>, u32)>,
             judged: &'a mut Vec<TVar>,
-            mapped: &'a mut AHashMap<usize, Option<Type>>,
+            mapped: &'a mut AHashMap<NodeKey, Option<Type>>,
         }
 
         fn map_copy(t: &Type, w: &mut WalkCtx<'_>) -> Option<Type> {
@@ -1124,12 +1124,12 @@ impl Solving {
                 }
                 Type::TVar(tv) => match tv.binding() {
                     Some(b) => {
-                        let addr = tv.cell_addr();
-                        if let Some(r) = w.mapped.get(&addr) {
+                        let key = (tv.cell_addr(), 0);
+                        if let Some(r) = w.mapped.get(&key) {
                             return r.clone();
                         }
                         let r = Some(map_copy(&b, w).unwrap_or(b));
-                        w.mapped.insert(addr, r.clone());
+                        w.mapped.insert(key, r.clone());
                         r
                     }
                     None => {
@@ -1152,13 +1152,13 @@ impl Solving {
                     }
                 },
                 t => {
-                    let addr = node_addr(t);
-                    if let Some(r) = addr.and_then(|a| w.mapped.get(&a)) {
+                    let key = t.part_key();
+                    if let Some(r) = key.and_then(|k| w.mapped.get(&k)) {
                         return r.clone();
                     }
                     let r = t.cow_children(&mut |c| map_copy(c, w));
-                    if let Some(a) = addr {
-                        w.mapped.insert(a, r.clone());
+                    if let Some(k) = key {
+                        w.mapped.insert(k, r.clone());
                     }
                     r
                 }

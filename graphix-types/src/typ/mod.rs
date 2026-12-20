@@ -94,7 +94,7 @@ pub(crate) mod tval;
 pub mod tvar;
 pub(crate) mod variance;
 mod zonk;
-pub use zonk::ZonkMemo;
+pub use zonk::{RewriteMemo, ZonkMemo};
 
 /// High bit of `Type::Local(u32)` distinguishing `RigidGroup`-internal slot
 /// back-references from `SchemeGraph`-internal slot back-references (`0`).

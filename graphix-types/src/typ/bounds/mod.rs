@@ -10,9 +10,9 @@ use crate::{
     expr::{At, Expr, ModPath, Origin},
     stack::ensure_sufficient,
     typ::{
-        AbstractId, Bound, DefaultType, FnType, Mutability, NodeKey, RigidGroupId,
-        RigidId, RigidRef, SchemeGraph, SchemeRemapMap, TVar, Type, cell_hash, node_addr,
-        node_hash,
+        AbstractId, Bound, DefaultType, FnType, Mutability, NodeKey, RewriteMemo,
+        RigidGroupId, RigidId, RigidRef, SchemeGraph, SchemeGraphId, SchemeRemapMap,
+        TVar, Type, cell_hash, node_addr, node_hash,
         setops::strictly_identical,
         tvar::{
             CellScope, ForeignWrite, InferCell, Level, ShortName,
@@ -904,7 +904,7 @@ pub struct Solving {
     /// The copy each part of the scheme an instantiation is copying has
     /// made, by address: a part its type and a cell's bound share is
     /// copied once.
-    copied_parts: Option<LPooled<AHashMap<usize, Option<Type>>>>,
+    copied_parts: Option<LPooled<AHashMap<NodeKey, Option<Type>>>>,
     /// A held choice is being made: a decided member that does not fit is
     /// out.
     resolving: bool,
@@ -2700,20 +2700,16 @@ impl Solving {
         extra_cells: &[TVar],
         graphs: &mut SchemeRemapMap,
         sealed_map: Option<&AHashMap<usize, Type>>,
-        mut rewrite: impl FnMut(
-            &Type,
-            &mut SchemeRemapMap,
-            &mut AHashMap<usize, Option<Type>>,
-        ) -> Option<Type>,
+        mut rewrite: impl FnMut(&Type, &mut SchemeRemapMap, &mut RewriteMemo) -> Option<Type>,
     ) {
-        let mut memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
+        let mut memo = RewriteMemo::new();
         let rw_ty = |t: &mut Type,
                      graphs: &mut SchemeRemapMap,
-                     memo: &mut AHashMap<usize, Option<Type>>,
+                     memo: &mut RewriteMemo,
                      rewrite: &mut dyn FnMut(
             &Type,
             &mut SchemeRemapMap,
-            &mut AHashMap<usize, Option<Type>>,
+            &mut RewriteMemo,
         ) -> Option<Type>|
          -> bool {
             match rewrite(t, graphs, memo) {
@@ -2726,11 +2722,11 @@ impl Solving {
         };
         let rw_tmpl = |of: &mut Arc<select::Template>,
                        graphs: &mut SchemeRemapMap,
-                       memo: &mut AHashMap<usize, Option<Type>>,
+                       memo: &mut RewriteMemo,
                        rewrite: &mut dyn FnMut(
             &Type,
             &mut SchemeRemapMap,
-            &mut AHashMap<usize, Option<Type>>,
+            &mut RewriteMemo,
         ) -> Option<Type>|
          -> bool {
             match of.map_types(&mut |t| rewrite(t, graphs, memo)) {
@@ -2743,11 +2739,11 @@ impl Solving {
         };
         let rw_use = |u: &mut Use,
                       graphs: &mut SchemeRemapMap,
-                      memo: &mut AHashMap<usize, Option<Type>>,
+                      memo: &mut RewriteMemo,
                       rewrite: &mut dyn FnMut(
             &Type,
             &mut SchemeRemapMap,
-            &mut AHashMap<usize, Option<Type>>,
+            &mut RewriteMemo,
         ) -> Option<Type>|
          -> bool {
             match u {
@@ -2793,11 +2789,11 @@ impl Solving {
         };
         let rw_left = |l: &mut Left,
                        graphs: &mut SchemeRemapMap,
-                       memo: &mut AHashMap<usize, Option<Type>>,
+                       memo: &mut RewriteMemo,
                        rewrite: &mut dyn FnMut(
             &Type,
             &mut SchemeRemapMap,
-            &mut AHashMap<usize, Option<Type>>,
+            &mut RewriteMemo,
         ) -> Option<Type>|
          -> bool {
             match l {
@@ -2861,12 +2857,15 @@ impl Solving {
             }
         };
         let mut seen_cells: LPooled<AHashSet<usize>> = LPooled::take();
-        let mut seen_nodes: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut seen_nodes: LPooled<AHashSet<NodeKey>> = LPooled::take();
+        let mut seen_graphs: LPooled<AHashSet<SchemeGraphId>> = LPooled::take();
         let mut work: LPooled<Vec<TVar>> = LPooled::take();
+        let mut to_rewrite: LPooled<Vec<TVar>> = LPooled::take();
         fn push_cells(
             t: &Type,
             seen_cells: &mut AHashSet<usize>,
-            seen_nodes: &mut AHashSet<usize>,
+            seen_nodes: &mut AHashSet<NodeKey>,
+            seen_graphs: &mut AHashSet<SchemeGraphId>,
             work: &mut Vec<TVar>,
         ) {
             if t.is_tvar_free() {
@@ -2879,47 +2878,291 @@ impl Solving {
                     }
                 }
                 Type::Scheme(sr) => {
-                    if sr.has_external_vars() && seen_nodes.insert(sr.graph.graph_addr())
-                    {
+                    if sr.has_external_vars() && seen_graphs.insert(sr.graph.id()) {
                         sr.graph.for_each_external(&mut |ext| {
-                            push_cells(ext, seen_cells, seen_nodes, work)
+                            push_cells(ext, seen_cells, seen_nodes, seen_graphs, work)
                         });
                     }
                 }
                 Type::Rigid(_) | Type::Param(_) | Type::Local(_) => (),
-                t if node_addr(t).is_some_and(|n| !seen_nodes.insert(n)) => (),
-                t => {
-                    t.for_each_child(&mut |c| push_cells(c, seen_cells, seen_nodes, work))
-                }
+                t if t.part_key().is_some_and(|k| !seen_nodes.insert(k)) => (),
+                t => t.for_each_child(&mut |c| {
+                    push_cells(c, seen_cells, seen_nodes, seen_graphs, work)
+                }),
             })
         }
+        let push_tmpl = |of: &select::Template,
+                         seen_cells: &mut AHashSet<usize>,
+                         work: &mut Vec<TVar>| {
+            let mut pcells = SmallVec::new();
+            of.cells(&mut pcells);
+            for pc in pcells {
+                if seen_cells.insert(pc.cell_addr()) {
+                    work.push(pc);
+                }
+            }
+        };
+        // Collect every reachable cell before mutating any solver field or
+        // cell so no `Arc` drops while `seen_nodes` is populated.
+        for (a, b, _) in self.held.iter() {
+            push_cells(a, &mut seen_cells, &mut seen_nodes, &mut seen_graphs, &mut work);
+            push_cells(b, &mut seen_cells, &mut seen_nodes, &mut seen_graphs, &mut work);
+        }
+        for (op, out, raised, _, _) in self.strips.iter() {
+            push_cells(op, &mut seen_cells, &mut seen_nodes, &mut seen_graphs, &mut work);
+            push_cells(
+                out,
+                &mut seen_cells,
+                &mut seen_nodes,
+                &mut seen_graphs,
+                &mut work,
+            );
+            if let Some(r) = raised {
+                push_cells(
+                    r,
+                    &mut seen_cells,
+                    &mut seen_nodes,
+                    &mut seen_graphs,
+                    &mut work,
+                );
+            }
+        }
+        for c in self.compared.iter().chain(self.compared_kinds.iter()) {
+            push_cells(
+                &c.a,
+                &mut seen_cells,
+                &mut seen_nodes,
+                &mut seen_graphs,
+                &mut work,
+            );
+            push_cells(
+                &c.b,
+                &mut seen_cells,
+                &mut seen_nodes,
+                &mut seen_graphs,
+                &mut work,
+            );
+        }
+        for a in self.asked.iter() {
+            push_cells(
+                &a.0,
+                &mut seen_cells,
+                &mut seen_nodes,
+                &mut seen_graphs,
+                &mut work,
+            );
+            for p in a.1.iter() {
+                push_cells(
+                    p,
+                    &mut seen_cells,
+                    &mut seen_nodes,
+                    &mut seen_graphs,
+                    &mut work,
+                );
+            }
+        }
+        for s in self.selects.iter() {
+            push_tmpl(&s.template, &mut seen_cells, &mut work);
+            for t in s.waiting.iter().chain(s.seen.iter()).chain(s.scrutinees.iter()) {
+                push_cells(
+                    t,
+                    &mut seen_cells,
+                    &mut seen_nodes,
+                    &mut seen_graphs,
+                    &mut work,
+                );
+            }
+        }
+        for (cell, k) in self.kept.iter() {
+            if seen_cells.insert(cell.cell_addr()) {
+                work.push(cell.clone());
+            }
+            match k {
+                Kept::Upper(t) => push_cells(
+                    t,
+                    &mut seen_cells,
+                    &mut seen_nodes,
+                    &mut seen_graphs,
+                    &mut work,
+                ),
+                Kept::Use(u, _, _) => {
+                    u.each(&mut |t| {
+                        push_cells(
+                            t,
+                            &mut seen_cells,
+                            &mut seen_nodes,
+                            &mut seen_graphs,
+                            &mut work,
+                        )
+                    });
+                    if let Use::Routed(_, of) = u {
+                        push_tmpl(of, &mut seen_cells, &mut work);
+                    }
+                }
+                _ => (),
+            }
+        }
+        for r in roots {
+            push_cells(r, &mut seen_cells, &mut seen_nodes, &mut seen_graphs, &mut work);
+        }
+        let start = mark.min(self.cells.len());
+        for tv in self.cells[start..]
+            .iter()
+            .chain(extra_cells.iter())
+            .chain(self.judged.iter())
+            .chain(self.singles.iter())
+        {
+            if seen_cells.insert(tv.cell_addr()) {
+                work.push(tv.clone());
+            }
+        }
+        while let Some(tv) = work.pop() {
+            if sealed_map.is_some_and(|m| m.contains_key(&tv.cell_addr()))
+                && quantified(&tv)
+            {
+                continue;
+            }
+            tv.peek(|c| {
+                if let Some(b) = &c.binding {
+                    push_cells(
+                        b,
+                        &mut seen_cells,
+                        &mut seen_nodes,
+                        &mut seen_graphs,
+                        &mut work,
+                    );
+                }
+                for b in c.above.all().iter() {
+                    push_cells(
+                        b,
+                        &mut seen_cells,
+                        &mut seen_nodes,
+                        &mut seen_graphs,
+                        &mut work,
+                    );
+                }
+                for l in c.lower.iter() {
+                    push_cells(
+                        l,
+                        &mut seen_cells,
+                        &mut seen_nodes,
+                        &mut seen_graphs,
+                        &mut work,
+                    );
+                }
+                if let Some(k) = c.solving.as_ref() {
+                    for f in k.feeders.iter().chain(k.sinks.iter()).chain(k.from.iter()) {
+                        if !sealed_map.is_some_and(|m| m.contains_key(&f.cell_addr()))
+                            && seen_cells.insert(f.cell_addr())
+                        {
+                            work.push(f.clone());
+                        }
+                    }
+                    for (u, _, _) in k.uses.iter() {
+                        u.each(&mut |t| {
+                            push_cells(
+                                t,
+                                &mut seen_cells,
+                                &mut seen_nodes,
+                                &mut seen_graphs,
+                                &mut work,
+                            )
+                        });
+                        if let Use::Routed(_, of) = u {
+                            push_tmpl(of, &mut seen_cells, &mut work);
+                        }
+                    }
+                    for l in k.left.iter() {
+                        match l {
+                            Left::Held(p) => {
+                                push_cells(
+                                    &p.0,
+                                    &mut seen_cells,
+                                    &mut seen_nodes,
+                                    &mut seen_graphs,
+                                    &mut work,
+                                );
+                                push_cells(
+                                    &p.1,
+                                    &mut seen_cells,
+                                    &mut seen_nodes,
+                                    &mut seen_graphs,
+                                    &mut work,
+                                );
+                            }
+                            Left::Compared(p) => {
+                                push_cells(
+                                    &p.0,
+                                    &mut seen_cells,
+                                    &mut seen_nodes,
+                                    &mut seen_graphs,
+                                    &mut work,
+                                );
+                                push_cells(
+                                    &p.1,
+                                    &mut seen_cells,
+                                    &mut seen_nodes,
+                                    &mut seen_graphs,
+                                    &mut work,
+                                );
+                            }
+                            Left::Asked(a) => {
+                                push_cells(
+                                    &a.0,
+                                    &mut seen_cells,
+                                    &mut seen_nodes,
+                                    &mut seen_graphs,
+                                    &mut work,
+                                );
+                                for p in a.1.iter() {
+                                    push_cells(
+                                        p,
+                                        &mut seen_cells,
+                                        &mut seen_nodes,
+                                        &mut seen_graphs,
+                                        &mut work,
+                                    );
+                                }
+                            }
+                            Left::Single(u) => {
+                                if seen_cells.insert(u.cell_addr()) {
+                                    work.push(u.clone());
+                                }
+                            }
+                            Left::Waiting(of, w) => {
+                                push_tmpl(of, &mut seen_cells, &mut work);
+                                push_cells(
+                                    w,
+                                    &mut seen_cells,
+                                    &mut seen_nodes,
+                                    &mut seen_graphs,
+                                    &mut work,
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+            to_rewrite.push(tv);
+        }
+        drop(seen_nodes);
+        drop(seen_graphs);
         for (a, b, _) in self.held.iter_mut() {
-            push_cells(a, &mut seen_cells, &mut seen_nodes, &mut work);
-            push_cells(b, &mut seen_cells, &mut seen_nodes, &mut work);
             rw_ty(a, graphs, &mut memo, &mut rewrite);
             rw_ty(b, graphs, &mut memo, &mut rewrite);
         }
         for (op, out, raised, _, _) in self.strips.iter_mut() {
-            push_cells(op, &mut seen_cells, &mut seen_nodes, &mut work);
-            push_cells(out, &mut seen_cells, &mut seen_nodes, &mut work);
             rw_ty(op, graphs, &mut memo, &mut rewrite);
             rw_ty(out, graphs, &mut memo, &mut rewrite);
             if let Some(r) = raised {
-                push_cells(r, &mut seen_cells, &mut seen_nodes, &mut work);
                 rw_ty(r, graphs, &mut memo, &mut rewrite);
             }
         }
         for c in self.compared.iter_mut().chain(self.compared_kinds.iter_mut()) {
-            push_cells(&c.a, &mut seen_cells, &mut seen_nodes, &mut work);
-            push_cells(&c.b, &mut seen_cells, &mut seen_nodes, &mut work);
             rw_ty(&mut c.a, graphs, &mut memo, &mut rewrite);
             rw_ty(&mut c.b, graphs, &mut memo, &mut rewrite);
         }
         for a in self.asked.iter_mut() {
-            push_cells(&a.0, &mut seen_cells, &mut seen_nodes, &mut work);
-            for p in a.1.iter() {
-                push_cells(p, &mut seen_cells, &mut seen_nodes, &mut work);
-            }
             let t = rewrite(&a.0, graphs, &mut memo);
             let mut p_changed = false;
             let preds: SmallVec<[Type; 1]> =
@@ -2945,60 +3188,24 @@ impl Solving {
                 .chain(s.seen.iter_mut())
                 .chain(s.scrutinees.iter_mut())
             {
-                push_cells(t, &mut seen_cells, &mut seen_nodes, &mut work);
                 rw_ty(t, graphs, &mut memo, &mut rewrite);
             }
         }
-        for (cell, k) in self.kept.iter_mut() {
-            if seen_cells.insert(cell.cell_addr()) {
-                work.push(cell.clone());
-            }
+        for (_, k) in self.kept.iter_mut() {
             match k {
                 Kept::Upper(t) => {
-                    push_cells(t, &mut seen_cells, &mut seen_nodes, &mut work);
                     rw_ty(t, graphs, &mut memo, &mut rewrite);
                 }
                 Kept::Use(u, _, _) => {
-                    u.each(&mut |t| {
-                        push_cells(t, &mut seen_cells, &mut seen_nodes, &mut work)
-                    });
                     rw_use(u, graphs, &mut memo, &mut rewrite);
                 }
                 _ => (),
             }
         }
-        for r in roots {
-            push_cells(r, &mut seen_cells, &mut seen_nodes, &mut work);
-        }
-        let start = mark.min(self.cells.len());
-        for tv in self.cells[start..]
-            .iter()
-            .chain(extra_cells.iter())
-            .chain(self.judged.iter())
-            .chain(self.singles.iter())
-        {
-            if seen_cells.insert(tv.cell_addr()) {
-                work.push(tv.clone());
-            }
-        }
         let mut bumped_ground = false;
-        while let Some(tv) = work.pop() {
-            if sealed_map.is_some_and(|m| m.contains_key(&tv.cell_addr()))
-                && quantified(&tv)
-            {
-                continue;
-            }
+        for tv in to_rewrite.drain(..) {
             let update = tv.peek(|c| {
-                if let Some(b) = &c.binding {
-                    push_cells(b, &mut seen_cells, &mut seen_nodes, &mut work);
-                }
                 let above = c.above.all();
-                for b in above.iter() {
-                    push_cells(b, &mut seen_cells, &mut seen_nodes, &mut work);
-                }
-                for l in c.lower.iter() {
-                    push_cells(l, &mut seen_cells, &mut seen_nodes, &mut work);
-                }
                 let new_binding =
                     c.binding.as_ref().and_then(|b| rewrite(b, graphs, &mut memo));
                 let mut new_above: Option<SmallVec<[Type; 2]>> = None;
@@ -3025,26 +3232,15 @@ impl Solving {
                 let mut new_left: Option<SmallVec<[Left; 0]>> = None;
                 let mut prune_links = false;
                 if let Some(k) = c.solving.as_ref() {
-                    for f in k.feeders.iter().chain(k.sinks.iter()).chain(k.from.iter()) {
-                        if sealed_map.is_some_and(|m| m.contains_key(&f.cell_addr())) {
-                            prune_links = true;
-                        } else if seen_cells.insert(f.cell_addr()) {
-                            work.push(f.clone());
-                        }
+                    if let Some(m) = sealed_map {
+                        prune_links = k
+                            .feeders
+                            .iter()
+                            .chain(k.sinks.iter())
+                            .chain(k.from.iter())
+                            .any(|f| m.contains_key(&f.cell_addr()));
                     }
                     for (i, (u, fl, md)) in k.uses.iter().enumerate() {
-                        u.each(&mut |t| {
-                            push_cells(t, &mut seen_cells, &mut seen_nodes, &mut work)
-                        });
-                        if let Use::Routed(_, of) = u {
-                            let mut pcells = SmallVec::new();
-                            of.cells(&mut pcells);
-                            for pc in pcells {
-                                if seen_cells.insert(pc.cell_addr()) {
-                                    work.push(pc);
-                                }
-                            }
-                        }
                         let mut uc = u.clone();
                         if rw_use(&mut uc, graphs, &mut memo, &mut rewrite) {
                             let v = new_uses
@@ -3055,72 +3251,6 @@ impl Solving {
                         }
                     }
                     for (i, l) in k.left.iter().enumerate() {
-                        match l {
-                            Left::Held(p) => {
-                                push_cells(
-                                    &p.0,
-                                    &mut seen_cells,
-                                    &mut seen_nodes,
-                                    &mut work,
-                                );
-                                push_cells(
-                                    &p.1,
-                                    &mut seen_cells,
-                                    &mut seen_nodes,
-                                    &mut work,
-                                );
-                            }
-                            Left::Compared(p) => {
-                                push_cells(
-                                    &p.0,
-                                    &mut seen_cells,
-                                    &mut seen_nodes,
-                                    &mut work,
-                                );
-                                push_cells(
-                                    &p.1,
-                                    &mut seen_cells,
-                                    &mut seen_nodes,
-                                    &mut work,
-                                );
-                            }
-                            Left::Asked(a) => {
-                                push_cells(
-                                    &a.0,
-                                    &mut seen_cells,
-                                    &mut seen_nodes,
-                                    &mut work,
-                                );
-                                for p in a.1.iter() {
-                                    push_cells(
-                                        p,
-                                        &mut seen_cells,
-                                        &mut seen_nodes,
-                                        &mut work,
-                                    );
-                                }
-                            }
-                            Left::Single(u) => {
-                                if seen_cells.insert(u.cell_addr()) {
-                                    work.push(u.clone());
-                                }
-                            }
-                            Left::Waiting(of, w) => {
-                                let mut pcells = SmallVec::new();
-                                of.cells(&mut pcells);
-                                for pc in pcells {
-                                    if seen_cells.insert(pc.cell_addr()) {
-                                        work.push(pc);
-                                    }
-                                }
-                                push_cells(
-                                    w,
-                                    &mut seen_cells,
-                                    &mut seen_nodes,
-                                    &mut work,
-                                );
-                            }
-                        }
                         let mut lc = l.clone();
                         if rw_left(&mut lc, graphs, &mut memo, &mut rewrite) {
                             let v = new_left

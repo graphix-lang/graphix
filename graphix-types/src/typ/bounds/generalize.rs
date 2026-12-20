@@ -686,7 +686,7 @@ impl Solving {
                             group_id,
                             declared_tvars,
                             gmap,
-                            &mut LPooled::take(),
+                            &mut crate::typ::RewriteMemo::new(),
                         )
                         .unwrap_or_else(|| t.clone()),
                     ),

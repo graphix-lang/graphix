@@ -13,8 +13,8 @@ use crate::{
     node::{error::QopExtends, pattern::StructPatternNode, select::ArmDiscriminants},
     stack::ensure_sufficient,
     typ::{
-        FnType, ResolvedRef, RigidGroupId, SchemeGraphId, SchemeRemapMap, TVar, Type,
-        ZonkMemo, bounds, seal_reachable_cells_memo, tvar::current_level,
+        FnType, ResolvedRef, RewriteMemo, RigidGroupId, SchemeGraphId, SchemeRemapMap,
+        TVar, Type, ZonkMemo, bounds, seal_reachable_cells_memo, tvar::current_level,
         unskolemize_reachable_cells_memo,
     },
 };
@@ -316,7 +316,7 @@ impl Tables {
             self.table = SArc::new(t);
         }
         let Some(outer) = &mut self.outer else { return };
-        let mut memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
+        let mut memo = RewriteMemo::new();
         match outer {
             OuterKnown::Live(known) => {
                 let src = known.lock();
@@ -528,7 +528,7 @@ impl DefTable {
         replacement: &[TVar],
         graphs: &mut SchemeRemapMap,
     ) {
-        let mut memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
+        let mut memo = RewriteMemo::new();
         for t in self.types.values_mut() {
             if let Some(u) = t.unskolemize_memo(group_id, replacement, graphs, &mut memo)
             {
@@ -603,7 +603,7 @@ impl DefTable {
         replacement: &[TVar],
         graphs: &mut SchemeRemapMap,
     ) -> Option<Self> {
-        let mut memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
+        let mut memo = RewriteMemo::new();
         self.unskolemized_memo(group_id, replacement, graphs, &mut memo)
     }
 
@@ -612,7 +612,7 @@ impl DefTable {
         group_id: RigidGroupId,
         replacement: &[TVar],
         graphs: &mut SchemeRemapMap,
-        memo: &mut AHashMap<usize, Option<Type>>,
+        memo: &mut RewriteMemo,
     ) -> Option<Self> {
         let mut extra_cells: LPooled<Vec<TVar>> = LPooled::take();
         for pairs in self.copies.values() {
@@ -751,7 +751,7 @@ impl DefTable {
         map: &AHashMap<usize, Type>,
         graphs: &mut SchemeRemapMap,
     ) {
-        let mut memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
+        let mut memo = RewriteMemo::new();
         {
             let mut extra_cells: LPooled<Vec<TVar>> = LPooled::take();
             for pairs in self.copies.values() {
@@ -928,7 +928,7 @@ impl DefTable {
         map: &AHashMap<usize, Type>,
         graphs: &mut SchemeRemapMap,
     ) -> Option<Self> {
-        let mut memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
+        let mut memo = RewriteMemo::new();
         self.sealed_memo(map, graphs, &mut memo)
     }
 
@@ -936,7 +936,7 @@ impl DefTable {
         &self,
         map: &AHashMap<usize, Type>,
         graphs: &mut SchemeRemapMap,
-        memo: &mut AHashMap<usize, Option<Type>>,
+        memo: &mut RewriteMemo,
     ) -> Option<Self> {
         let mut extra_cells: LPooled<Vec<TVar>> = LPooled::take();
         for pairs in self.copies.values() {
