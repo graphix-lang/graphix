@@ -240,3 +240,35 @@ fn regular_cache_not_persisted_when_expansive_touches_abstract() {
     let wrap = env.lexical.typedefs.get(&ModPath::root()).unwrap().get("Wrap").unwrap();
     assert!(wrap.def.regular.get().is_none());
 }
+
+#[test]
+fn scheme_and_rigid_slot_addrs_are_monotonic_across_drops() {
+    let mut seen_addrs: AHashSet<usize> = AHashSet::new();
+    let mut seen_scheme_ids = AHashSet::new();
+    for _ in 0..256 {
+        let a = TVar::empty_named(literal!("a"));
+        let b = TVar::empty_named(literal!("b"));
+        let pair = Type::Tuple(TypSlice::from_iter([
+            Type::TVar(a.clone()),
+            Type::TVar(b.clone()),
+        ]));
+        let sealed = SchemeGraph::seal_declared(&pair);
+        let Type::Tuple(ref parts) = sealed else { panic!("expected tuple") };
+        let Type::Scheme(sr0) = &parts[0] else { panic!("expected scheme") };
+        let Type::Scheme(sr1) = &parts[1] else { panic!("expected scheme") };
+        assert_eq!(sr0.slot_addr() & 7, 6);
+        assert_eq!(sr1.slot_addr() & 7, 6);
+        assert_eq!(sr0.graph().graph_addr() & 7, 6);
+        assert!(seen_scheme_ids.insert(sr0.graph().id()));
+        assert!(seen_addrs.insert(sr0.slot_addr()));
+        assert!(seen_addrs.insert(sr1.slot_addr()));
+        assert!(seen_addrs.insert(sr0.graph().graph_addr()));
+        drop(sealed);
+
+        let built = RigidGroup::from_tvars(&[a, b], None, true, 0);
+        for r in built.rigids.iter() {
+            assert_eq!(r.slot_addr() & 7, 5);
+            assert!(seen_addrs.insert(r.slot_addr()));
+        }
+    }
+}

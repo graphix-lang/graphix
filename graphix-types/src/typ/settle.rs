@@ -230,9 +230,7 @@ fn walk_reached_inner(
                 for t in sr.bounds().iter().chain(sr.lower().iter()) {
                     walk_reached_inner(t, nodes, include_throws, first)
                 }
-                if sr.has_external_vars()
-                    && nodes.insert(triomphe::Arc::as_ptr(sr.graph()) as usize)
-                {
+                if sr.has_external_vars() && nodes.insert(sr.graph().graph_addr()) {
                     sr.graph().for_each_external(&mut |ext| {
                         walk_reached_inner(ext, nodes, include_throws, first)
                     });
@@ -505,8 +503,7 @@ impl Type {
                             &mut |sub, g| self.go(sub, g),
                             graphs,
                         );
-                        let gptr = triomphe::Arc::as_ptr(&sr.graph) as usize;
-                        if let Some(remap) = graphs.get(&gptr)
+                        if let Some(remap) = graphs.get(&sr.graph.id())
                             && let Some(next) = remap.try_map_ref(sr)
                         {
                             return Some(Type::Scheme(next));

@@ -2852,8 +2852,7 @@ impl Solving {
                     }
                 }
                 Type::Scheme(sr) => {
-                    if sr.has_external_vars()
-                        && seen_nodes.insert(Arc::as_ptr(&sr.graph) as usize)
+                    if sr.has_external_vars() && seen_nodes.insert(sr.graph.graph_addr())
                     {
                         sr.graph.for_each_external(&mut |ext| {
                             push_cells(ext, seen_cells, seen_nodes, work)

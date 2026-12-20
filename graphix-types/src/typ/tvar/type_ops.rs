@@ -937,9 +937,7 @@ impl Type {
                     if count_scheme {
                         return true;
                     }
-                    if sr.has_external_vars()
-                        && seen.insert(Arc::as_ptr(&sr.graph) as usize)
-                    {
+                    if sr.has_external_vars() && seen.insert(sr.graph.graph_addr()) {
                         let mut hit = false;
                         sr.graph.for_each_external(&mut |ext| {
                             hit = hit
@@ -1012,8 +1010,7 @@ impl Type {
                     Some(Type::TVar(tv))
                 }
                 Type::Scheme(sr) => {
-                    let gptr = Arc::as_ptr(&sr.graph) as usize;
-                    if let Some(remap) = graphs.get(&gptr) {
+                    if let Some(remap) = graphs.get(&sr.graph.id()) {
                         return (!remap.is_identity(&sr.graph))
                             .then(|| Type::Scheme(remap.map_ref(sr)));
                     }

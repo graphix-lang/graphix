@@ -27,10 +27,13 @@ use std::{
     cmp::Ordering,
     fmt,
     hash::{Hash, Hasher},
+    sync::atomic::{AtomicU64, Ordering as AtomicOrdering},
 };
 use triomphe::Arc;
 
 netidx_core::atomic_id!(RigidGroupId);
+
+static NEXT_RIGID_SLOT: AtomicU64 = AtomicU64::new(1);
 
 /// Globally unique identity of a rigid variable: `(group, slot)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -54,7 +57,16 @@ const _: () = assert!(std::mem::align_of::<RigidSlot>() >= 8);
 #[derive(Debug)]
 pub struct RigidGroup {
     id: RigidGroupId,
+    slot_base: u64,
     vars: Box<[RigidSlot]>,
+}
+
+impl RigidGroup {
+    fn alloc(id: RigidGroupId, vars: Box<[RigidSlot]>) -> Arc<Self> {
+        let slot_base = NEXT_RIGID_SLOT
+            .fetch_add((vars.len() as u64).max(1), AtomicOrdering::Relaxed);
+        Arc::new(Self { id, slot_base, vars })
+    }
 }
 
 /// Handle to one immutable rigid variable inside an `Arc<RigidGroup>`.
@@ -434,9 +446,9 @@ impl RigidGroup {
                     })
                     .collect();
                 let level = level_override.unwrap_or_else(|| qv.level());
-                let group = Arc::new(RigidGroup {
-                    id: group_id,
-                    vars: Box::new([RigidSlot {
+                let group = RigidGroup::alloc(
+                    group_id,
+                    Box::new([RigidSlot {
                         orig_slot: idx as u32,
                         name: qv.name().clone(),
                         bounds,
@@ -447,7 +459,7 @@ impl RigidGroup {
                         declared_here,
                         skolem_depth,
                     }]),
-                });
+                );
                 let r = RigidRef { group, idx: 0 };
                 out_map.insert(qv.addr(), Type::Rigid(r.clone()));
                 built_rigids[idx] = Some(r);
@@ -512,10 +524,7 @@ impl RigidGroup {
                         skolem_depth,
                     });
                 }
-                let group = Arc::new(RigidGroup {
-                    id: group_id,
-                    vars: slots.drain(..).collect(),
-                });
+                let group = RigidGroup::alloc(group_id, slots.drain(..).collect());
                 for (local_idx, &u) in comp.iter().enumerate() {
                     let r = RigidRef { group: group.clone(), idx: local_idx as u32 };
                     out_map.insert(unique[u as usize].addr(), Type::Rigid(r.clone()));
@@ -542,9 +551,9 @@ impl RigidRef {
         let lower: Box<[Type]> = lower.into_iter().collect();
         let bounds_has_local = bounds.iter().any(has_local);
         let lower_has_local = lower.iter().any(has_local);
-        let group = Arc::new(RigidGroup {
-            id: RigidGroupId::new(),
-            vars: Box::new([RigidSlot {
+        let group = RigidGroup::alloc(
+            RigidGroupId::new(),
+            Box::new([RigidSlot {
                 orig_slot: 0,
                 name,
                 bounds,
@@ -555,7 +564,7 @@ impl RigidRef {
                 declared_here,
                 skolem_depth,
             }]),
-        });
+        );
         RigidRef { group, idx: 0 }
     }
 
@@ -595,12 +604,12 @@ impl RigidRef {
         built.rigids.pop().unwrap()
     }
 
-    /// Address of this rigid variable's slot inside its live `Arc<RigidGroup>`,
-    /// tagged `0b101` so it is disjoint from `node_addr` (`0..=4`) and `TVar`
-    /// `cell_addr` (`0b111`).
+    /// Monotonic tagged identity of this rigid variable (`| 5`, never reused
+    /// after drop), disjoint from `node_addr` (`0..=4`), `SchemeRef::slot_addr`
+    /// (`| 6`), and `TVar::cell_addr` (`| 7`).
     #[inline]
     pub fn slot_addr(&self) -> usize {
-        (self.entry() as *const RigidSlot).addr() | 5
+        (((self.group.slot_base + self.idx as u64) as usize) << 3) | 5
     }
 
     #[inline]
@@ -807,8 +816,7 @@ fn hydrate_local(t: &Type, group: &Arc<RigidGroup>) -> Type {
                 }))
             }
             Type::Scheme(sr) => {
-                let gptr = Arc::as_ptr(&sr.graph) as usize;
-                if let Some(remap) = graphs.get(&gptr) {
+                if let Some(remap) = graphs.get(&sr.graph.id()) {
                     return (!remap.is_identity(&sr.graph))
                         .then(|| Type::Scheme(remap.map_ref(sr)));
                 }
@@ -1048,8 +1056,7 @@ impl Type {
                     if let Some(r) = map.get(&sr.slot_addr()) {
                         return Some(r.clone());
                     }
-                    let gptr = Arc::as_ptr(&sr.graph) as usize;
-                    if let Some(remap) = graphs.get(&gptr) {
+                    if let Some(remap) = graphs.get(&sr.graph.id()) {
                         return (!remap.is_identity(&sr.graph))
                             .then(|| Type::Scheme(remap.map_ref(sr)));
                     }
@@ -1460,8 +1467,7 @@ impl Type {
                     Some(replace(r.slot() as usize))
                 }
                 Type::Scheme(sr) => {
-                    let gptr = Arc::as_ptr(&sr.graph) as usize;
-                    if let Some(remap) = graphs.get(&gptr) {
+                    if let Some(remap) = graphs.get(&sr.graph.id()) {
                         return (!remap.is_identity(&sr.graph))
                             .then(|| Type::Scheme(remap.map_ref(sr)));
                     }

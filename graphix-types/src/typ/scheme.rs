@@ -37,11 +37,14 @@ use std::{
     fmt,
     hash::{Hash, Hasher},
     ops::ControlFlow,
+    sync::atomic::{AtomicU64, Ordering as AtomicOrdering},
 };
 use triomphe::Arc;
 
 netidx_core::atomic_id!(SettledId);
 netidx_core::atomic_id!(SchemeGraphId);
+
+static NEXT_SCHEME_SLOT: AtomicU64 = AtomicU64::new(1);
 
 /// Immutable provenance tombstone for a settled `Bottom` or upper-bound-fixed
 /// (`demanded`) cell.
@@ -134,14 +137,14 @@ impl Settled {
 }
 
 thread_local! {
-    static MAP_TYPES_VISITING: RefCell<SmallVec<[usize; 8]>> =
+    static MAP_TYPES_VISITING: RefCell<SmallVec<[SchemeGraphId; 8]>> =
         const { RefCell::new(SmallVec::new_const()) };
 }
 
 struct MapTypesVisit;
 
 impl MapTypesVisit {
-    fn enter(key: usize) -> Option<Self> {
+    fn enter(key: SchemeGraphId) -> Option<Self> {
         MAP_TYPES_VISITING.with_borrow_mut(|v| {
             if v.contains(&key) {
                 None
@@ -412,6 +415,8 @@ const EXTERNAL_VAR_FLAGS: TypeFlags = TypeFlags::TVAR
 #[derive(Debug)]
 pub struct SchemeGraph {
     pub(crate) id: SchemeGraphId,
+    /// Monotonic base index for [`Self::slot_addr`] (never reused after drop).
+    pub(crate) slot_base: u64,
     pub(crate) slots: Box<[SchemeSlot]>,
     pub(crate) left: Box<[SchemeLeft]>,
     /// Union of [`TypeFlags`] (minus `LOCAL`) over every external type stored
@@ -436,15 +441,15 @@ pub struct SchemeRemap {
     pub graph: Arc<SchemeGraph>,
     pub offset: u32,
     pub slots: Option<Box<[u32]>>,
-    pub(crate) old_slots_base: usize,
-    pub(crate) old_slots_len: usize,
+    pub(crate) old_slot_base: u64,
+    pub(crate) old_slots_len: u32,
 }
 
 impl SchemeRemap {
     pub fn whole(graph: Arc<SchemeGraph>, offset: u32) -> Self {
-        let old_slots_base = graph.slots.as_ptr().addr();
-        let old_slots_len = graph.slots.len();
-        Self { graph, offset, slots: None, old_slots_base, old_slots_len }
+        let old_slot_base = graph.slot_base;
+        let old_slots_len = graph.slots.len() as u32;
+        Self { graph, offset, slots: None, old_slot_base, old_slots_len }
     }
 
     pub fn from_graph(old: &SchemeGraph, graph: Arc<SchemeGraph>, offset: u32) -> Self {
@@ -452,8 +457,8 @@ impl SchemeRemap {
             graph,
             offset,
             slots: None,
-            old_slots_base: old.slots.as_ptr().addr(),
-            old_slots_len: old.slots.len(),
+            old_slot_base: old.slot_base,
+            old_slots_len: old.slots.len() as u32,
         }
     }
 
@@ -466,33 +471,31 @@ impl SchemeRemap {
             graph,
             offset: 0,
             slots: Some(slots),
-            old_slots_base: old.slots.as_ptr().addr(),
-            old_slots_len: old.slots.len(),
+            old_slot_base: old.slot_base,
+            old_slots_len: old.slots.len() as u32,
         }
     }
 
     #[inline]
     pub fn is_identity(&self, g: &Arc<SchemeGraph>) -> bool {
-        self.slots.is_none() && self.offset == 0 && Arc::ptr_eq(&self.graph, g)
+        self.slots.is_none() && self.offset == 0 && self.graph.id == g.id
     }
 
     #[inline]
-    pub fn is_identity_key(&self, key: usize) -> bool {
-        self.slots.is_none()
-            && self.offset == 0
-            && Arc::as_ptr(&self.graph) as usize == key
+    pub fn is_identity_key(&self, key: SchemeGraphId) -> bool {
+        self.slots.is_none() && self.offset == 0 && self.graph.id == key
     }
 
     /// Compose `self` (`A -> B`) with `next` (`B -> C`) into `A -> C`.
     pub fn compose(&self, next: &Self) -> Self {
-        let old_slots_base = self.old_slots_base;
+        let old_slot_base = self.old_slot_base;
         let old_slots_len = self.old_slots_len;
         match (&self.slots, &next.slots) {
             (None, None) => Self {
                 graph: next.graph.clone(),
                 offset: self.offset + next.offset,
                 slots: None,
-                old_slots_base,
+                old_slot_base,
                 old_slots_len,
             },
             (Some(s), None) => Self {
@@ -503,7 +506,7 @@ impl SchemeRemap {
                         .map(|&v| if v == u32::MAX { u32::MAX } else { next.offset + v })
                         .collect(),
                 ),
-                old_slots_base,
+                old_slot_base,
                 old_slots_len,
             },
             (Some(s), Some(ns)) => Self {
@@ -520,7 +523,7 @@ impl SchemeRemap {
                         })
                         .collect(),
                 ),
-                old_slots_base,
+                old_slot_base,
                 old_slots_len,
             },
             (None, Some(ns)) => {
@@ -529,7 +532,7 @@ impl SchemeRemap {
                     graph: next.graph.clone(),
                     offset: 0,
                     slots: Some(ns[start..].iter().copied().collect()),
-                    old_slots_base,
+                    old_slot_base,
                     old_slots_len,
                 }
             }
@@ -542,19 +545,16 @@ impl SchemeRemap {
         if addr & 7 != 6 || self.old_slots_len == 0 {
             return None;
         }
-        let raw = addr & !7;
-        let stride = std::mem::size_of::<SchemeSlot>();
-        let end = self.old_slots_base.checked_add(self.old_slots_len * stride)?;
-        if raw >= self.old_slots_base
-            && raw < end
-            && (raw - self.old_slots_base).is_multiple_of(stride)
-        {
-            let old_slot = ((raw - self.old_slots_base) / stride) as u32;
-            let new_slot = self.try_map_slot(old_slot)?;
-            Some(self.graph.slot_addr(new_slot))
-        } else {
-            None
+        let raw = (addr >> 3) as u64;
+        if raw < self.old_slot_base {
+            return None;
         }
+        let idx = raw - self.old_slot_base;
+        if idx >= self.old_slots_len as u64 {
+            return None;
+        }
+        let new_slot = self.try_map_slot(idx as u32)?;
+        Some(self.graph.slot_addr(new_slot))
     }
 
     pub fn try_map_slot(&self, old_slot: u32) -> Option<u32> {
@@ -577,8 +577,8 @@ impl SchemeRemap {
     }
 }
 
-/// Map from old `SchemeGraph` pointer address to its rewritten/absorbed target.
-pub type SchemeRemapMap = AHashMap<usize, SchemeRemap>;
+/// Map from old `SchemeGraphId` to its rewritten/absorbed target.
+pub type SchemeRemapMap = AHashMap<SchemeGraphId, SchemeRemap>;
 
 /// If `addr` is a `SchemeGraph::slot_addr` belonging to a source graph remapped
 /// in `graphs`, follow remaps and return the final `SchemeGraph::slot_addr`.
@@ -1497,8 +1497,8 @@ fn rewrite_type_with_graphs(
             out
         }
         Type::Scheme(sr) => {
-            let gptr = Arc::as_ptr(&sr.graph) as usize;
-            if let Some(remap) = graphs.get(&gptr) {
+            let gid = sr.graph.id();
+            if let Some(remap) = graphs.get(&gid) {
                 return (!remap.is_identity(&sr.graph))
                     .then(|| Type::Scheme(remap.map_ref(sr)));
             }
@@ -1575,7 +1575,7 @@ fn rewrite_type_with_graphs(
 fn rewrite_to_local(
     t: &Type,
     cell_map: &AHashMap<usize, u32>,
-    absorbed: &AHashMap<usize, u32>,
+    absorbed: &AHashMap<SchemeGraphId, u32>,
     self_offset: Option<u32>,
     memo: &mut AHashMap<NodeKey, Option<Type>>,
     visiting: &mut SmallVec<[usize; 8]>,
@@ -1611,8 +1611,7 @@ fn rewrite_to_local(
             out
         }
         Type::Scheme(sr) => {
-            let gptr = Arc::as_ptr(&sr.graph) as usize;
-            absorbed.get(&gptr).map(|&base| Type::Local(base + sr.slot))
+            absorbed.get(&sr.graph.id()).map(|&base| Type::Local(base + sr.slot))
         }
         Type::Settled(s) => {
             let nt =
@@ -1658,6 +1657,23 @@ fn rewrite_to_local(
 }
 
 impl SchemeGraph {
+    fn alloc(
+        slots: Box<[SchemeSlot]>,
+        left: Box<[SchemeLeft]>,
+        external_flags: TypeFlags,
+    ) -> Arc<Self> {
+        // Reserve one extra tag after the slots for `graph_addr`.
+        let slot_base =
+            NEXT_SCHEME_SLOT.fetch_add(slots.len() as u64 + 1, AtomicOrdering::Relaxed);
+        Arc::new(Self {
+            id: SchemeGraphId::new(),
+            slot_base,
+            slots,
+            left,
+            external_flags,
+        })
+    }
+
     #[inline]
     pub fn id(&self) -> SchemeGraphId {
         self.id
@@ -1683,11 +1699,20 @@ impl SchemeGraph {
         self.external_flags.intersects(EXTERNAL_VAR_FLAGS)
     }
 
-    /// Tagged slot address (`| 6`), disjoint from `node_addr` (`0..=4`),
-    /// `RigidRef::slot_addr` (`| 5`), and `TVar::cell_addr` (`| 7`).
+    /// Monotonic tagged slot identity (`| 6`, never reused after drop), disjoint
+    /// from `node_addr` (`0..=4`), `RigidRef::slot_addr` (`| 5`), and
+    /// `TVar::cell_addr` (`| 7`).
     #[inline]
     pub fn slot_addr(&self, slot: u32) -> usize {
-        (&self.slots[slot as usize] as *const SchemeSlot).addr() | 6
+        debug_assert!((slot as usize) < self.slots.len());
+        (((self.slot_base + slot as u64) as usize) << 3) | 6
+    }
+
+    /// Monotonic tagged graph identity (`| 6`, never reused after drop), disjoint
+    /// from every `slot_addr` as well as `node_addr`, `RigidRef`, and `TVar`.
+    #[inline]
+    pub fn graph_addr(&self) -> usize {
+        (((self.slot_base + self.slots.len() as u64) as usize) << 3) | 6
     }
 
     /// Visit every `Type` stored inside this graph's private tables (excluding
@@ -1786,7 +1811,7 @@ impl SchemeGraph {
         if ordered.is_empty() {
             return t.clone();
         }
-        let empty_abs: AHashMap<usize, u32> = AHashMap::default();
+        let empty_abs: AHashMap<SchemeGraphId, u32> = AHashMap::default();
         let mut slots: LPooled<Vec<SchemeSlot>> = LPooled::take();
         slots.reserve(ordered.len());
         let mut local_memo: LPooled<AHashMap<NodeKey, Option<Type>>> = LPooled::take();
@@ -1831,12 +1856,7 @@ impl SchemeGraph {
             });
         }
         let external_flags = graph_external_flags(&slots, &[]);
-        let graph = Arc::new(SchemeGraph {
-            id: SchemeGraphId::new(),
-            slots: slots.drain(..).collect(),
-            left: Box::new([]),
-            external_flags,
-        });
+        let graph = Self::alloc(slots.drain(..).collect(), Box::new([]), external_flags);
         let mut ext_map: LPooled<AHashMap<usize, Type>> = LPooled::take();
         for (idx, tv) in ordered.iter().enumerate() {
             ext_map.insert(
@@ -1869,14 +1889,14 @@ impl SchemeGraph {
         let mut addr_to_slot: LPooled<AHashMap<usize, u32>> = LPooled::take();
         let mut ordered: LPooled<Vec<TVar>> = LPooled::take();
         let mut absorbed_list: LPooled<Vec<Arc<SchemeGraph>>> = LPooled::take();
-        let mut absorbed_set: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut absorbed_set: LPooled<AHashSet<SchemeGraphId>> = LPooled::take();
         let mut seen_nodes: LPooled<AHashSet<usize>> = LPooled::take();
         fn discover(
             t: &Type,
             addr_to_slot: &mut AHashMap<usize, u32>,
             ordered: &mut Vec<TVar>,
             absorbed_list: &mut Vec<Arc<SchemeGraph>>,
-            absorbed_set: &mut AHashSet<usize>,
+            absorbed_set: &mut AHashSet<SchemeGraphId>,
             seen_nodes: &mut AHashSet<usize>,
         ) {
             if t.is_tvar_free() {
@@ -1910,8 +1930,7 @@ impl SchemeGraph {
                     }
                 }
                 Type::Scheme(sr) => {
-                    if sr.graph.has_external_vars()
-                        && absorbed_set.insert(Arc::as_ptr(&sr.graph) as usize)
+                    if sr.graph.has_external_vars() && absorbed_set.insert(sr.graph.id())
                     {
                         absorbed_list.push(sr.graph.clone());
                         sr.graph.for_each_external(&mut |ext| {
@@ -2155,10 +2174,10 @@ impl SchemeGraph {
         // Assign contiguous slot offsets to absorbed inner `has_external_vars`
         // graphs so every back-reference stays `Type::Local(u32)` inside one
         // acyclic `Arc<SchemeGraph>`.
-        let mut absorbed_offsets: LPooled<AHashMap<usize, u32>> = LPooled::take();
+        let mut absorbed_offsets: LPooled<AHashMap<SchemeGraphId, u32>> = LPooled::take();
         let mut next_slot = ordered.len() as u32;
         for g in absorbed_list.iter() {
-            absorbed_offsets.insert(Arc::as_ptr(g) as usize, next_slot);
+            absorbed_offsets.insert(g.id(), next_slot);
             next_slot += g.slots.len() as u32;
         }
         let mut neg_cells: SmallVec<[TVar; 8]> = SmallVec::new();
@@ -2412,7 +2431,7 @@ impl SchemeGraph {
 
         // Absorb inner `has_external_vars` graphs into the same `SchemeGraph`.
         for g in absorbed_list.iter() {
-            let off = absorbed_offsets[&(Arc::as_ptr(g) as usize)];
+            let off = absorbed_offsets[&g.id()];
             let left_off = left_sealed.len() as u32;
             let mut gmemo: LPooled<AHashMap<NodeKey, Option<Type>>> = LPooled::take();
             let mut gvisit: SmallVec<[usize; 8]> = SmallVec::new();
@@ -2568,12 +2587,11 @@ impl SchemeGraph {
 
         compute_frozen(&mut slots, &left_sealed);
         let external_flags = graph_external_flags(&slots, &left_sealed);
-        let graph = Arc::new(SchemeGraph {
-            id: SchemeGraphId::new(),
-            slots: slots.drain(..).collect(),
-            left: left_sealed.drain(..).collect(),
+        let graph = Self::alloc(
+            slots.drain(..).collect(),
+            left_sealed.drain(..).collect(),
             external_flags,
-        });
+        );
         let mut ext_map: AHashMap<usize, Type> = AHashMap::with_capacity(ordered.len());
         for (idx, tv) in ordered.iter().enumerate() {
             ext_map.insert(
@@ -2586,11 +2604,11 @@ impl SchemeGraph {
             );
         }
         let mut graphs: SchemeRemapMap = AHashMap::default();
-        graphs.insert(Arc::as_ptr(&graph) as usize, SchemeRemap::whole(graph.clone(), 0));
+        graphs.insert(graph.id(), SchemeRemap::whole(graph.clone(), 0));
         for g in absorbed_list.iter() {
-            let ptr = Arc::as_ptr(g) as usize;
-            let off = absorbed_offsets[&ptr];
-            graphs.insert(ptr, SchemeRemap::from_graph(g, graph.clone(), off));
+            let gid = g.id();
+            let off = absorbed_offsets[&gid];
+            graphs.insert(gid, SchemeRemap::from_graph(g, graph.clone(), off));
         }
         let mut memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
         let mut visiting: SmallVec<[usize; 8]> = SmallVec::new();
@@ -2607,13 +2625,13 @@ impl SchemeGraph {
 
     /// Copy-on-write rewrite of external types inside `this`. Returns `None`
     /// when `this` has no external vars or `f` changed nothing; caches the
-    /// result in `graphs` keyed by `Arc::as_ptr(this) as usize`.
+    /// result in `graphs` keyed by `this.id()`.
     pub(crate) fn map_types(
         this: &Arc<Self>,
         f: &mut impl FnMut(&Type, &mut SchemeRemapMap) -> Option<Type>,
         graphs: &mut SchemeRemapMap,
     ) -> Option<Arc<Self>> {
-        let key = Arc::as_ptr(this) as usize;
+        let key = this.id();
         if let Some(existing) = graphs.get(&key) {
             return (!existing.is_identity(this)).then(|| existing.graph.clone());
         }
@@ -2803,12 +2821,11 @@ impl SchemeGraph {
         }
         compute_frozen(&mut new_slots, &new_left);
         let external_flags = graph_external_flags(&new_slots, &new_left);
-        let ng = Arc::new(SchemeGraph {
-            id: SchemeGraphId::new(),
-            slots: new_slots.drain(..).collect(),
-            left: new_left.drain(..).collect(),
+        let ng = Self::alloc(
+            new_slots.drain(..).collect(),
+            new_left.drain(..).collect(),
             external_flags,
-        });
+        );
         graphs.insert(key, SchemeRemap::from_graph(this, ng.clone(), 0));
         Some(ng)
     }
@@ -3007,17 +3024,14 @@ impl SchemeGraph {
         }
         compute_frozen(&mut new_slots, &new_left);
         let external_flags = graph_external_flags(&new_slots, &new_left);
-        let ng = Arc::new(SchemeGraph {
-            id: SchemeGraphId::new(),
-            slots: new_slots.drain(..).collect(),
-            left: new_left.drain(..).collect(),
+        let ng = Self::alloc(
+            new_slots.drain(..).collect(),
+            new_left.drain(..).collect(),
             external_flags,
-        });
+        );
         for (mi, g) in members.iter().enumerate() {
-            graphs.insert(
-                Arc::as_ptr(g) as usize,
-                SchemeRemap::from_graph(g, ng.clone(), slot_offsets[mi]),
-            );
+            graphs
+                .insert(g.id(), SchemeRemap::from_graph(g, ng.clone(), slot_offsets[mi]));
         }
         ng
     }
@@ -3029,7 +3043,7 @@ impl SchemeGraph {
         cells: &AHashMap<usize, TVar>,
         graphs: &mut SchemeRemapMap,
     ) -> Option<Type> {
-        let mut visiting: SmallVec<[usize; 8]> = SmallVec::new();
+        let mut visiting: SmallVec<[SchemeGraphId; 8]> = SmallVec::new();
         Self::resolve_specialize_inner(sr, cells, graphs, &mut visiting)
     }
 
@@ -3037,7 +3051,7 @@ impl SchemeGraph {
         sr: &SchemeRef,
         cells: &AHashMap<usize, TVar>,
         graphs: &mut SchemeRemapMap,
-        visiting: &mut SmallVec<[usize; 8]>,
+        visiting: &mut SmallVec<[SchemeGraphId; 8]>,
     ) -> Option<Type> {
         let mut cur = sr.clone();
         let mut moved = false;
@@ -3048,8 +3062,7 @@ impl SchemeGraph {
             if let Some(val) = cur.frozen_value() {
                 return Some(val.clone());
             }
-            let gptr = Arc::as_ptr(&cur.graph) as usize;
-            if let Some(remap) = graphs.get(&gptr) {
+            if let Some(remap) = graphs.get(&cur.graph.id()) {
                 if remap.is_identity(&cur.graph) {
                     break;
                 }
@@ -3080,9 +3093,9 @@ impl SchemeGraph {
         this: &Arc<Self>,
         cells: &AHashMap<usize, TVar>,
         graphs: &mut SchemeRemapMap,
-        visiting: &mut SmallVec<[usize; 8]>,
+        visiting: &mut SmallVec<[SchemeGraphId; 8]>,
     ) -> Option<SchemeRemap> {
-        let key = Arc::as_ptr(this) as usize;
+        let key = this.id();
         if let Some(existing) = graphs.get(&key) {
             return (!existing.is_identity(this)).then(|| existing.clone());
         }
@@ -3104,11 +3117,11 @@ impl SchemeGraph {
 
     fn specialize_body(
         this: &Arc<Self>,
-        key: usize,
+        key: SchemeGraphId,
         any_own_in_cells: bool,
         cells: &AHashMap<usize, TVar>,
         graphs: &mut SchemeRemapMap,
-        visiting: &mut SmallVec<[usize; 8]>,
+        visiting: &mut SmallVec<[SchemeGraphId; 8]>,
     ) -> Option<SchemeRemap> {
         let n = this.slots.len();
         let mut slot_remap: LPooled<Vec<u32>> = LPooled::take();
@@ -3125,7 +3138,7 @@ impl SchemeGraph {
                            slot_remap: &[u32],
                            cells: &AHashMap<usize, TVar>,
                            graphs: &mut SchemeRemapMap,
-                           visiting: &mut SmallVec<[usize; 8]>,
+                           visiting: &mut SmallVec<[SchemeGraphId; 8]>,
                            memo: &mut AHashMap<usize, Option<Type>>|
          -> Option<Type> {
             fn go(
@@ -3134,7 +3147,7 @@ impl SchemeGraph {
                 slot_remap: &[u32],
                 cells: &AHashMap<usize, TVar>,
                 graphs: &mut SchemeRemapMap,
-                visiting: &mut SmallVec<[usize; 8]>,
+                visiting: &mut SmallVec<[SchemeGraphId; 8]>,
                 memo: &mut AHashMap<usize, Option<Type>>,
             ) -> Option<Type> {
                 if t.is_tvar_free() {
@@ -3204,7 +3217,7 @@ impl SchemeGraph {
                             slot_remap: &[u32],
                             cells: &AHashMap<usize, TVar>,
                             graphs: &mut SchemeRemapMap,
-                            visiting: &mut SmallVec<[usize; 8]>,
+                            visiting: &mut SmallVec<[SchemeGraphId; 8]>,
                             memo: &mut AHashMap<usize, Option<Type>>|
          -> Option<SchemeBind> {
             match b {
@@ -3415,18 +3428,17 @@ impl SchemeGraph {
         }
         compute_frozen(&mut new_slots, &new_left);
         let external_flags = graph_external_flags(&new_slots, &new_left);
-        let ng = Arc::new(SchemeGraph {
-            id: SchemeGraphId::new(),
-            slots: new_slots.drain(..).collect(),
-            left: new_left.drain(..).collect(),
+        let ng = Self::alloc(
+            new_slots.drain(..).collect(),
+            new_left.drain(..).collect(),
             external_flags,
-        });
+        );
         let remap = if any_own_in_cells {
             SchemeRemap::from_slots(this, ng.clone(), slot_remap.drain(..).collect())
         } else {
             SchemeRemap::from_graph(this, ng.clone(), 0)
         };
-        graphs.insert(Arc::as_ptr(&ng) as usize, SchemeRemap::whole(ng, 0));
+        graphs.insert(ng.id(), SchemeRemap::whole(ng, 0));
         graphs.insert(key, remap.clone());
         Some(remap)
     }
@@ -3642,12 +3654,7 @@ impl SchemeGraph {
         let slots = slots.into_boxed_slice();
         let left = left.into_boxed_slice();
         let external_flags = graph_external_flags(&slots, &left);
-        Ok(Arc::new(SchemeGraph {
-            id: SchemeGraphId::new(),
-            slots,
-            left,
-            external_flags,
-        }))
+        Ok(Self::alloc(slots, left, external_flags))
     }
 }
 

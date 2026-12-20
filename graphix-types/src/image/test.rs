@@ -1204,4 +1204,43 @@ mod decode_tests {
         });
         assert!(res.is_err(), "SchemeUse::Method with at >= args.len() must fail");
     }
+
+    #[test]
+    fn settled_with_shared_id_distinct_contents_does_not_alias_in_image() {
+        use crate::typ::{Settled, SettledId, TypeFlags};
+        let id = SettledId::new();
+        let s_i64 = Type::Settled(Settled::with_parts(
+            id,
+            literal!("a"),
+            Type::Primitive(netidx_value::Typ::I64.into()),
+            Box::new([]),
+            true,
+            true,
+        ));
+        let s_str = Type::Settled(Settled::with_parts(
+            id,
+            literal!("a"),
+            Type::Primitive(netidx_value::Typ::String.into()),
+            Box::new([]),
+            true,
+            true,
+        ));
+        let pair = Type::Tuple(crate::TypSlice::from_iter([s_i64, s_str]));
+        let mut enc = ImageEncoder::new();
+        let raw = EncodeImage::with(&mut enc, || {
+            let mut raw = ImageBuf::with_capacity(0);
+            pair.encode(&mut raw).unwrap();
+            raw
+        });
+        let packed = Packed::new(&mut enc, raw);
+        let mut dec = packed.decoder(&enc);
+        let got =
+            DecodeImage::with(&mut dec, || Type::decode(&mut packed.body())).unwrap();
+        let Type::Tuple(ref parts) = got else { panic!("expected tuple, got {got:?}") };
+        let Type::Settled(ref a) = parts[0] else { panic!("expected settled") };
+        let Type::Settled(ref b) = parts[1] else { panic!("expected settled") };
+        assert_eq!(a.typ, Type::Primitive(netidx_value::Typ::I64.into()));
+        assert_eq!(b.typ, Type::Primitive(netidx_value::Typ::String.into()));
+        assert!(!got.type_flags().contains(TypeFlags::LOCAL));
+    }
 }

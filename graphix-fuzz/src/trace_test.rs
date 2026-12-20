@@ -288,3 +288,59 @@ async fn persistent_rt_abstract_params_agree_across_load_generations() {
     assert!(matches!(ob, Outcome::Trace(_)), "expected jit Trace, got {ob:?}");
     assert!(oa.agrees_at(&ob, Strength::Exact), "diverged: interp={oa:?} vs jit={ob:?}");
 }
+
+#[tokio::test]
+async fn persistent_rt_scheme_slot_addrs_do_not_collide_after_drop() {
+    use crate::{Mode, Outcome, PersistentRt, Route, Strength, Subject};
+    use std::time::Duration;
+
+    let cases = [
+        (
+            r#"{ let t = [(1, { let tm_f = |#tm_d = (2), tm_x: i64| tm_d; tm_f(0) })]; t[0]$ }"#,
+            r#"{ let g = |a: ('x, 'y), b: ('x, 'y), c: ('x, 'y)| ({ let tm_f = |tm_x: i64| ({ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| { let tm_f = |tm_x: i64| ((a)); tm_f(0) }; ({ let tm_f = |tm_x| ({ let tm_f = |#tm_d = (tm_g), tm_x: i64| tm_d; tm_f(0) }); tm_f(0) })(0) }; tm_f(0) }); tm_f(0) }, b, c); let i: [i64, f64] = 1; ({ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| ({ let tm_f = |#tm_d = ({ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (g); tm_g(0) }; tm_f({ let tm_f = |#tm_d = (2), tm_x: i64| tm_x; tm_f(0) }) }), tm_x: i64| tm_d; tm_f(0) }); tm_g(0) }; ({ let tm_f = |tm_x: i64| (tm_f); tm_f(0) })(0) })((1, 1), (i, 2), (3, i)) }"#,
+        ),
+        (
+            r#"{ let first = |rows: [null, Array<'a>]| -> [null, 'a] { let tm_f = |tm_x: i64| (select rows { null as _ => null, [a, ..] => { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| ({ let tm_f = |tm_x: i64| ({ let tm_f = |tm_x: i64| (a); { let tm_f = |#tm_d = (tm_f(0)), tm_x| tm_d; tm_f(0) } }); tm_f(0) }); tm_g(0) }; tm_f(0) }, _ => null }); tm_f(0) }; { let tm_f = |tm_x: i64| (select ({ let tm_f = |tm_x| ({ let tm_f = |#tm_d = (first), tm_x: i64| tm_d; tm_f(-9223372036854775808) }); tm_f(0) })([{ let tm_f = { let tm_f = |tm_x: i64| (|tm_a: i64| { let tm_g = |tm_b: i64| (1); tm_g(0) }); tm_f(0) }; tm_f(0) }, { let tm_f = |#tm_d = (datetime:"2024-11-05 00:00:00 UTC"), tm_x: i64| tm_x; tm_f(0) }]) { null as _ => 0, v => { let tm_f = |#tm_d = (v), tm_x: i64| tm_d; tm_f(0) } }); tm_f(0) } }"#,
+            r#"{ let first = |rows: [null, Array<'a>]| -> [null, 'a] { let tm_f = |tm_x: i64| (select { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (rows); tm_g(0) }; tm_f(0) } { null as _ => null, [a, ..] => a, _ => null }); tm_f(-1) }; select ({ let tm_f = |tm_x: i64| { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (({ let tm_f = |#tm_d = (first), tm_x: i64| tm_d; { let tm_f = |tm_x: i64| (tm_f(0)); tm_f(0) } })); tm_g(0) }; tm_f(0) }; tm_f(0) })([{ let tm_f = { let tm_f = |tm_x: i64| (|tm_a: i64| { let tm_g = |tm_b: i64| (1); tm_g(0) }); { let tm_f = |tm_x: i64| (tm_f(0)); tm_f(0) } }; tm_f(0) }, { let tm_f = |#tm_d = (datetime:"2024-11-05 00:00:00 UTC"), tm_x| { let tm_f = |tm_x: i64| (tm_x); tm_f(0) }; tm_f(0) }]) { null as _ => 0, v => v } }"#,
+        ),
+    ];
+    let timeout = Duration::from_secs(10);
+    let mut interp =
+        PersistentRt::start(Mode::Interp, false, None, timeout).await.unwrap();
+    let mut jit = PersistentRt::start(Mode::Jit, false, None, timeout).await.unwrap();
+    let mut jit_par =
+        PersistentRt::start(Mode::JitPar, false, None, timeout).await.unwrap();
+    for (ci, (prior_src, subj_src)) in cases.iter().enumerate() {
+        let prior = Subject::parse(prior_src, "prior").unwrap();
+        let subject = Subject::parse(subj_src, "subject").unwrap();
+        let (expected, _, ok) =
+            interp.run_subject(&subject, Route::InLanguage, timeout).await;
+        assert!(ok, "case {ci} interp failed");
+        assert!(matches!(expected, Outcome::Trace(_)), "case {ci}: {expected:?}");
+        for round in 0..16 {
+            if round % 2 == 0 {
+                let (_, _, ok_j) =
+                    jit.run_subject(&prior, Route::InLanguage, timeout).await;
+                let (_, _, ok_p) =
+                    jit_par.run_subject(&prior, Route::InLanguage, timeout).await;
+                assert!(ok_j && ok_p, "case {ci} round {round} prior failed");
+            }
+            let (oj, _, ok_j) =
+                jit.run_subject(&subject, Route::InLanguage, timeout).await;
+            let (op, _, ok_p) =
+                jit_par.run_subject(&subject, Route::InLanguage, timeout).await;
+            assert!(ok_j && ok_p, "case {ci} round {round} subject failed");
+            assert!(
+                expected.agrees_at(&oj, Strength::Exact),
+                "case {ci} round {round} jit diverged: expected={expected:?} got={oj:?}"
+            );
+            assert!(
+                expected.agrees_at(&op, Strength::Exact),
+                "case {ci} round {round} jit_par diverged: expected={expected:?} got={op:?}"
+            );
+        }
+    }
+    interp.shutdown().await;
+    jit.shutdown().await;
+    jit_par.shutdown().await;
+}

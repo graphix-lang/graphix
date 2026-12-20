@@ -147,6 +147,7 @@ impl Family {
                 "will never match",
                 "refuses",
                 "the same runtime form",
+                "a generic function cannot capture",
             ],
             Family::FunctionBound => &["must be Function here"],
             Family::RefWrite => &["read-only reference", "does not contain &"],

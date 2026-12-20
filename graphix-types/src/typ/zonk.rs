@@ -4,7 +4,7 @@
 
 use super::{
     DefaultType, FnArgKind, FnArgType, FnType, MapType, NodeKey, SchemeGraph,
-    SchemeRemap, SchemeRemapMap, Settled, Type, TypeRef, node_addr,
+    SchemeGraphId, SchemeRemap, SchemeRemapMap, Settled, Type, TypeRef, node_addr,
 };
 use crate::{TypArc, TypSlice, TypeFlags, stack::ensure_sufficient};
 use ahash::{AHashMap, AHashSet};
@@ -96,10 +96,10 @@ impl ZonkMemo {
         if hit_cycle { None } else { Some(z.unwrap_or_else(|| binding.clone())) }
     }
 
-    /// Pointer of the zonked graph if `gptr` was remapped by this memo.
-    pub fn remapped_graph_ptr(&self, gptr: usize) -> Option<usize> {
-        let remap = self.schemes.get(&gptr)?;
-        (!remap.is_identity_key(gptr)).then(|| Arc::as_ptr(&remap.graph) as usize)
+    /// Id of the zonked graph if `gid` was remapped by this memo.
+    pub fn remapped_graph_id(&self, gid: SchemeGraphId) -> Option<SchemeGraphId> {
+        let remap = self.schemes.get(&gid)?;
+        (!remap.is_identity_key(gid)).then(|| remap.graph.id())
     }
 
     /// If `addr` is a `SchemeGraph::slot_addr` from a graph remapped during
@@ -114,8 +114,7 @@ impl ZonkMemo {
     pub fn forward_slot_types(&self, types: &mut AHashMap<usize, Type>) -> bool {
         let mut added = false;
         for old in self.pinned_graphs.iter() {
-            let gptr = Arc::as_ptr(old) as usize;
-            let Some(remap) = self.schemes.get(&gptr) else { continue };
+            let Some(remap) = self.schemes.get(&old.id()) else { continue };
             if remap.is_identity(old) {
                 continue;
             }
@@ -143,11 +142,11 @@ impl ZonkMemo {
         if !graph.external_flags().intersects(wanted) {
             return None;
         }
-        let gptr = Arc::as_ptr(graph) as usize;
-        if let Some(remap) = self.schemes.get(&gptr) {
+        let gid = graph.id();
+        if let Some(remap) = self.schemes.get(&gid) {
             return (!remap.is_identity(graph)).then(|| remap.clone());
         }
-        let frame = gptr | 1;
+        let frame = ((gid.inner() as usize) << 3) | 1;
         if let Some(pos) = self.visiting.iter().position(|&f| f == frame) {
             self.cycle_to = self.cycle_to.min(pos);
             return None;
@@ -178,8 +177,8 @@ impl ZonkMemo {
         self.schemes = schemes;
         let child_cycle = self.cycle_to;
         if child_cycle < my_depth {
-            self.schemes.remove(&gptr);
-            if !self.cyclic_graphs[cyclic_mark..].iter().any(|g| Arc::ptr_eq(g, graph)) {
+            self.schemes.remove(&gid);
+            if !self.cyclic_graphs[cyclic_mark..].iter().any(|g| g.id() == gid) {
                 self.cyclic_graphs.push(graph.clone());
             }
             self.visiting = prev_visiting;
@@ -190,17 +189,17 @@ impl ZonkMemo {
             let mut members: SmallVec<[Arc<SchemeGraph>; 4]> = SmallVec::new();
             members.push(graph.clone());
             for g in self.cyclic_graphs.drain(cyclic_mark..) {
-                if !members.iter().any(|m| Arc::ptr_eq(m, &g)) {
+                if !members.iter().any(|m| m.id() == g.id()) {
                     members.push(g);
                 }
             }
             let combined = loop {
                 for m in members.iter() {
-                    self.schemes.remove(&(Arc::as_ptr(m) as usize));
+                    self.schemes.remove(&m.id());
                 }
                 self.visiting.truncate(my_depth);
                 for m in members.iter() {
-                    self.visiting.push((Arc::as_ptr(m) as usize) | 1);
+                    self.visiting.push(((m.id().inner() as usize) << 3) | 1);
                 }
                 self.cycle_to = usize::MAX;
                 let mut schemes = mem::take(&mut self.schemes);
@@ -218,10 +217,10 @@ impl ZonkMemo {
                 let loop_cycle = self.cycle_to;
                 if loop_cycle < my_depth {
                     for m in members.iter() {
-                        self.schemes.remove(&(Arc::as_ptr(m) as usize));
+                        self.schemes.remove(&m.id());
                         if !self.cyclic_graphs[cyclic_mark..]
                             .iter()
-                            .any(|g| Arc::ptr_eq(g, m))
+                            .any(|g| g.id() == m.id())
                         {
                             self.cyclic_graphs.push(m.clone());
                         }
@@ -232,7 +231,7 @@ impl ZonkMemo {
                 }
                 let mut grew = false;
                 for g in self.cyclic_graphs.drain(cyclic_mark..) {
-                    if !members.iter().any(|m| Arc::ptr_eq(m, &g)) {
+                    if !members.iter().any(|m| m.id() == g.id()) {
                         members.push(g);
                         grew = true;
                     }
@@ -250,7 +249,7 @@ impl ZonkMemo {
             return Some(ret);
         }
         self.visiting = prev_visiting;
-        if self.schemes.contains_key(&gptr) {
+        if self.schemes.contains_key(&gid) {
             self.pinned_graphs.push(graph.clone());
         }
         self.cycle_to = prev;
@@ -408,8 +407,7 @@ impl Type {
                     if !sr.has_external_vars() {
                         return None;
                     }
-                    let gptr = Arc::as_ptr(sr.graph()) as usize;
-                    if !seen.insert(gptr) {
+                    if !seen.insert(sr.graph().graph_addr()) {
                         return None;
                     }
                     let mut found = None;

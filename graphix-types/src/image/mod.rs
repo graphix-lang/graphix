@@ -1540,6 +1540,7 @@ pub(crate) enum KeyedNode {
     Fn(TypArc<FnType>),
     Fields(TypSlice<(ArcStr, Type, WrittenAt)>),
     Map(TypArc<MapType>),
+    Settled(Arc<Settled>),
 }
 
 /// Append the interned key of the shared type node at `ptr`, walking

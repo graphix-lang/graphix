@@ -1883,13 +1883,17 @@ impl Type {
             }
             Type::Scheme(sr) => {
                 out.put_u8(tag::SCHEME);
-                out.put_u64_le(Arc::as_ptr(&sr.graph) as usize as u64);
+                out.put_u64_le(sr.graph.id().inner());
                 out.put_u32_le(sr.slot);
                 key_text(&sr.name, out);
             }
             Type::Settled(s) => {
                 out.put_u8(tag::SETTLED);
-                out.put_u64_le(Arc::as_ptr(s) as usize as u64);
+                let keep = || KeyedNode::Settled(s.clone());
+                image::shared_key(Arc::as_ptr(s) as usize, keep, out, |out| {
+                    out.put_u8(tag::SETTLED);
+                    out.put_u64_le(Arc::as_ptr(s) as usize as u64);
+                });
             }
             Type::Local(slot) => {
                 out.put_u8(tag::LOCAL);

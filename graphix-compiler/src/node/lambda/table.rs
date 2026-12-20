@@ -13,8 +13,9 @@ use crate::{
     node::{error::QopExtends, pattern::StructPatternNode, select::ArmDiscriminants},
     stack::ensure_sufficient,
     typ::{
-        FnType, ResolvedRef, RigidGroupId, SchemeRemapMap, TVar, Type, ZonkMemo, bounds,
-        seal_reachable_cells_memo, tvar::current_level, unskolemize_reachable_cells_memo,
+        FnType, ResolvedRef, RigidGroupId, SchemeGraphId, SchemeRemapMap, TVar, Type,
+        ZonkMemo, bounds, seal_reachable_cells_memo, tvar::current_level,
+        unskolemize_reachable_cells_memo,
     },
 };
 use ahash::{AHashMap, AHashSet};
@@ -174,7 +175,8 @@ impl OuterKnown {
                     changed |= t.zonk(memo);
                 }
                 let mut schemes = zk.schemes.clone();
-                let keys: SmallVec<[usize; 4]> = schemes.keys().copied().collect();
+                let keys: SmallVec<[SchemeGraphId; 4]> =
+                    schemes.keys().copied().collect();
                 for k in keys {
                     let cur = schemes[&k].clone();
                     let nr = match memo.zonk_scheme_remap(&cur.graph) {
@@ -195,12 +197,12 @@ impl OuterKnown {
                     if !nr.is_identity_key(k) {
                         schemes.insert(k, nr.clone());
                     }
-                    if let Some(zk_ptr) = memo.remapped_graph_ptr(k)
-                        && !nr.is_identity_key(zk_ptr)
-                        && !schemes.contains_key(&zk_ptr)
+                    if let Some(zk_id) = memo.remapped_graph_id(k)
+                        && !nr.is_identity_key(zk_id)
+                        && !schemes.contains_key(&zk_id)
                     {
                         changed = true;
-                        schemes.insert(zk_ptr, nr);
+                        schemes.insert(zk_id, nr);
                     }
                 }
                 changed |= memo.forward_slot_types(&mut types);
@@ -223,8 +225,8 @@ impl OuterKnown {
                     let mut cur = remap.clone();
                     let mut hops = 0usize;
                     while hops < known.schemes.len() {
-                        let ptr = Arc::as_ptr(&cur.graph) as usize;
-                        let Some(next) = known.schemes.get(&ptr) else { break };
+                        let gid = cur.graph.id();
+                        let Some(next) = known.schemes.get(&gid) else { break };
                         if next.is_identity(&cur.graph) {
                             break;
                         }
@@ -265,7 +267,7 @@ impl OuterKnown {
                     if !nr.is_identity_key(k) {
                         schemes.insert(k, nr.clone());
                     }
-                    if let Some(zk) = memo.remapped_graph_ptr(k)
+                    if let Some(zk) = memo.remapped_graph_id(k)
                         && !nr.is_identity_key(zk)
                     {
                         schemes.insert(zk, nr);
@@ -333,8 +335,8 @@ impl Tables {
                 }
                 let mut schemes = src.schemes.clone();
                 for remap in schemes.values_mut() {
-                    let ptr = Arc::as_ptr(&remap.graph) as usize;
-                    if let Some(next) = graphs.get(&ptr)
+                    let gid = remap.graph.id();
+                    if let Some(next) = graphs.get(&gid)
                         && !next.is_identity(&remap.graph)
                     {
                         *remap = remap.compose(next);
@@ -359,8 +361,8 @@ impl Tables {
                 }
                 let mut schemes = zk.schemes.clone();
                 for remap in schemes.values_mut() {
-                    let ptr = Arc::as_ptr(&remap.graph) as usize;
-                    if let Some(next) = graphs.get(&ptr)
+                    let gid = remap.graph.id();
+                    if let Some(next) = graphs.get(&gid)
                         && !next.is_identity(&remap.graph)
                     {
                         *remap = remap.compose(next);

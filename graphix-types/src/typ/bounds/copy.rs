@@ -10,8 +10,8 @@ use crate::{
     stack::ensure_sufficient,
     typ::{
         Bound, DefaultType, FnArgKind, FnArgType, FnType, Mutability, SchemeBind,
-        SchemeGraph, SchemeLeft, SchemeRef, SchemeRemapMap, SchemeUse, TVar, Type,
-        node_addr,
+        SchemeGraph, SchemeGraphId, SchemeLeft, SchemeRef, SchemeRemapMap, SchemeUse,
+        TVar, Type, node_addr,
         setops::strictly_identical,
         tvar::{AtLevel, Level, ShortName},
         variance,
@@ -249,8 +249,7 @@ impl Solving {
             let t = shallow(t);
             match &t {
                 Type::Scheme(sr) => {
-                    let gptr = Arc::as_ptr(&sr.graph) as usize;
-                    if let Some(remap) = graphs.get(&gptr) {
+                    if let Some(remap) = graphs.get(&sr.graph.id()) {
                         return Ok(if remap.is_identity(&sr.graph) {
                             Type::Scheme(sr.clone())
                         } else {
@@ -561,7 +560,7 @@ impl Solving {
         let t = self.copy_with(t, None, above, at, copies, schemes);
         // what the definition left to its instances, each once
         let mut done: SmallVec<[Left; 4]> = SmallVec::new();
-        let mut done_schemes: LPooled<AHashSet<(usize, u32)>> = LPooled::take();
+        let mut done_schemes: LPooled<AHashSet<(SchemeGraphId, u32)>> = LPooled::take();
         while !self.copied.is_empty() || !self.copied_schemes.is_empty() {
             while let Some(v) = self.copied.pop() {
                 let left = v.peek(|c| c.solving.as_ref().map(|k| k.left.clone()));
@@ -617,10 +616,10 @@ impl Solving {
                 }
             }
             while let Some((graph, slot_idx)) = self.copied_schemes.pop() {
-                let gptr = Arc::as_ptr(&graph) as usize;
+                let gid = graph.id();
                 let left_indices = graph.slots[slot_idx as usize].left.clone();
                 for li in left_indices {
-                    if !done_schemes.insert((gptr, li)) {
+                    if !done_schemes.insert((gid, li)) {
                         continue;
                     }
                     match &graph.left[li as usize] {
@@ -1019,8 +1018,7 @@ impl Solving {
                         n.renamed(orig_name.clone())
                     };
                 }
-                let gptr = Arc::as_ptr(&cur.graph) as usize;
-                if let Some(remap) = schemes.get(&gptr) {
+                if let Some(remap) = schemes.get(&cur.graph.id()) {
                     if remap.is_identity(&cur.graph) {
                         break;
                     }

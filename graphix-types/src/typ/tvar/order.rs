@@ -379,8 +379,7 @@ impl CycleWalk {
                         }
                     }
                     if matches!(toward, Toward::Any) {
-                        let gptr = triomphe::Arc::as_ptr(&sr.graph) as usize | 6;
-                        if self.visit(gptr, Toward::Any, under) {
+                        if self.visit(sr.graph.graph_addr(), Toward::Any, under) {
                             let mut hit = ControlFlow::Continue(());
                             sr.graph.for_each_external(&mut |ext| {
                                 if hit.is_continue() {
