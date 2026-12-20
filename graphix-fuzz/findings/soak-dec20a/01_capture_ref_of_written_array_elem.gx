@@ -1,0 +1,2 @@
+// dec20a aieka/typeflip_000001.gx: generic capture of ref to written array's element stays unsettled regardless of statement order
+{ let a = [10, 20]; let r = &a[1]; let seen = array::group(*({ let tm_f = |#tm_d = r, tm_x: i64| tm_d; tm_f(0) }), |n, _| n == 2); a <- [0, null]; seen }

@@ -229,6 +229,13 @@ pub(crate) fn walk_node_for_builtin_calls(
         if failure.is_some() {
             return;
         }
+        if fusion::inline_callback(n).is_some_and(|cb| has_written_formal(cb, ctx)) {
+            failure = Some(FusionBlocker {
+                spec: n.spec().clone(),
+                reason: "a written formal keeps its value at a wake".into(),
+            });
+            return;
+        }
         let reason = match n.view() {
             NodeView::CallSite(cs) => {
                 failure = try_register_builtin_call_from_callsite(cs, ctx, out);
@@ -258,6 +265,17 @@ pub(crate) fn walk_node_for_builtin_calls(
 fn binds_written(b: &Bind, ctx: &CompileCtx) -> bool {
     let mut written = false;
     b.pattern.ids(&mut |id| written |= ctx.var_written(id));
+    written
+}
+
+/// Whether any formal parameter of `g` is written (a `<-` target or a
+/// `&mut`'s referent): on a quiet wake its stored value is preserved,
+/// which a stateless kernel parameter cannot hold.
+fn has_written_formal(g: &GXLambda, ctx: &CompileCtx) -> bool {
+    let mut written = false;
+    for pat in g.args() {
+        pat.ids(&mut |id| written |= ctx.var_written(id));
+    }
     written
 }
 
@@ -1803,6 +1821,9 @@ fn formal_slots(
     self_bind: Option<BindId>,
     ec: &CompileCtx,
 ) -> Result<FormalSlots, Refusal> {
+    if has_written_formal(g, ec) {
+        return Err("a written formal keeps its value at a wake".into());
+    }
     let inv = invariant_formals(g, self_bind);
     let mut out = FormalSlots {
         params: Vec::new(),

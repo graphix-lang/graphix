@@ -1593,7 +1593,7 @@ pub(crate) fn for_each_emitted_node_in<'a>(
 /// The collection callback a kernel emitting `node` runs inline: the
 /// loop's at a region rooted at a collection-bodied lambda's body, or the
 /// loop's of the lambda a call resolves to.
-fn inline_callback<'a>(node: &'a Node) -> Option<&'a GXLambda> {
+pub(crate) fn inline_callback<'a>(node: &'a Node) -> Option<&'a GXLambda> {
     match node.view() {
         NodeView::CallSite(callsite) => match callsite.resolved_apply()? {
             ApplyView::Lambda(lambda) => lambda.inline_callback(),

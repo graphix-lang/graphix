@@ -2199,9 +2199,11 @@ impl GX {
             // undelivered update in a watch channel is pending work that
             // `cycle_ready` cannot see until it is drained.
 
-            // A held runtime starts no cycle of the program's: what waits
-            // for one keeps waiting, and only what a debugger asks wakes it.
-            let held = self.debug.held();
+            // A held runtime (debugger pause or tripped trace cap) starts no
+            // cycle of the program's: what waits for one keeps waiting, and
+            // only embedder commands or debugger requests wake it.
+            let trace_capped = self.trace.as_ref().is_some_and(|t| t.capped());
+            let held = self.debug.held() || trace_capped;
             if held {
                 peek!(input);
             } else {
@@ -2328,7 +2330,8 @@ impl GX {
             }
             // a held runtime runs a cycle only for what a session waits on,
             // and an idle wake with nothing ready skips the cycle altogether
-            let quiet = self.debug.held();
+            let trace_capped = self.trace.as_ref().is_some_and(|t| t.capped());
+            let quiet = self.debug.held() || trace_capped;
             if held && !quiet {
                 peek!(watches, tasks, timer_tasks, var_watches, custom_tasks);
             }

@@ -611,3 +611,43 @@ async fn trace_wait_without_start_errors() {
     assert!(r.is_err(), "expected an error, got {r:?}");
     ctx.shutdown().await;
 }
+
+/// Once a trace cap trips, the runtime holds program cycles until `trace_stop`
+/// or a fresh `trace_start`, so a past-cap infinite recursion cannot race ahead
+/// and trip `ActivationBudget` before `trace_wait_idle` is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trace_cap_holds_runtime_past_cap() {
+    let prog = "{ let ep = -100; \
+        ep <- select ep { n if n < 5 => n + 1, _ => never() }; \
+        let in0 = 0; \
+        in0 <- select ep { \
+            3 => 0, \
+            5 => { let rec f = |n, acc| select n { 0 => acc, _ => f(9, acc) }; f(3, 0) }, \
+            _ => never() \
+        }; \
+        select in0 { 0 => 10, _ => -1 } }";
+    let (tx, _rx) = mpsc::channel(64);
+    let ctx = async {
+        TestCtx::start(config(tx, REGISTER, vec![], |_| {})?.flags(Mode::Interp.flags()))
+            .await
+    }
+    .await
+    .expect("runtime init");
+    ctx.rt.trace_start(512, 64).expect("trace_start");
+    let _comp = ctx
+        .rt
+        .compile(ArcStr::from(format!("let result = {prog}")))
+        .await
+        .expect("compile");
+    let seg = ctx.rt.trace_wait_idle().await.expect("trace_wait_idle");
+    assert!(seg.capped_cycles, "expected cycle cap: {seg:?}");
+    let at_cap = ctx.rt.control().cycles();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(!ctx.rt.budget_aborted(), "runtime ran past cap and hit budget");
+    assert_eq!(
+        ctx.rt.control().cycles(),
+        at_cap,
+        "runtime kept executing cycles past the trace cap"
+    );
+    ctx.shutdown().await;
+}

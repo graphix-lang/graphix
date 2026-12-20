@@ -20500,3 +20500,86 @@ run!(
 }"#,
     prints("[i64:1]")
 );
+
+run!(
+    written_formal_byref_in_discarded_stmt_preserves_value_on_wake,
+    r#"{
+    let s = array::iter([0, 1, 4, 2, 3]);
+    let inp = 0;
+    inp <- select s { 1 => s ~ 100, _ => never() };
+    let awake = select s { 1 | 4 => false, _ => true };
+    let g = |a| { let x = a; `U8(&mut a); x };
+    let inner = select awake {
+        true => (g(inp), inp),
+        false => (-1, -1)
+    };
+    select s { 3 => s ~ inner.0 * 1000 + inner.1, _ => never() }
+}"#,
+    is(Value::I64(100))
+);
+
+run!(
+    written_formal_in_collection_callback_preserves_value_on_wake,
+    r#"{
+    let s = array::iter([0, 1, 4, 2, 3]);
+    let inp = 0;
+    inp <- select s { 1 => s ~ 100, _ => never() };
+    let awake = select s { 1 | 4 => false, _ => true };
+    let inner = select awake {
+        true => (array::map([inp], |a| { let x = a; `U8(&mut a); x })[0]$, inp),
+        false => (-1, -1)
+    };
+    select s { 3 => s ~ inner.0 * 1000 + inner.1, _ => never() }
+}"#,
+    is(Value::I64(100))
+);
+
+run!(
+    unannotated_capture_of_ref_to_written_array_element_before_write,
+    r#"{
+    let a = [10, 20];
+    let r = &a[1];
+    let seen = array::group(*({ let tm_f = |#tm_d = r, tm_x: i64| tm_d; tm_f(0) }), |n, _| n == 2);
+    a <- [0, null];
+    seen
+}"#,
+    prints("[i64:20, null]")
+);
+
+run!(
+    unannotated_capture_of_ref_to_written_array_element_after_write,
+    r#"{
+    let a = [10, 20];
+    let r = &a[1];
+    a <- [0, null];
+    let seen = array::group(*({ let tm_f = |#tm_d = r, tm_x: i64| tm_d; tm_f(0) }), |n, _| n == 2);
+    seen
+}"#,
+    prints("[i64:20, null]")
+);
+
+run!(
+    generic_capture_refuses_ref_to_written_array_element_before_write,
+    r#"{
+    let a = [10, 20];
+    let r = &a[1];
+    let f = 'c: Any |#d = r, y: 'c| (*d, y);
+    a <- [0, null];
+    f(1)
+}"#,
+    refused("a generic function cannot capture `r`");
+    FuseExpect::None
+);
+
+run!(
+    generic_capture_refuses_ref_to_written_array_element_after_write,
+    r#"{
+    let a = [10, 20];
+    let r = &a[1];
+    a <- [0, null];
+    let f = 'c: Any |#d = r, y: 'c| (*d, y);
+    f(1)
+}"#,
+    refused("a generic function cannot capture `r`");
+    FuseExpect::None
+);

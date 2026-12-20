@@ -579,7 +579,10 @@ async fn drive_inner(
                 Ok(s) => s,
                 Err(e) => return (Outcome::RuntimeErr(format!("trace_wait_idle: {e}")), None)
             );
-            if tier == OracleTier::FinalValues {
+            if tier == OracleTier::FinalValues
+                && !seg.capped_cycles
+                && !seg.capped_events
+            {
                 let now = tokio::time::Instant::now();
                 let rem = deadline_at.saturating_duration_since(now);
                 let epoch_budget = (rem / (2 * remaining_epochs))

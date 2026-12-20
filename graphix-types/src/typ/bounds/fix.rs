@@ -986,17 +986,20 @@ impl Solving {
     /// Open cells reachable from unmet uses, held unions, pending selects, or
     /// pending `?`/`$` strips starting from `mark`.
     fn waiting_cells(&self, env: &Env, mark: usize) -> Cells {
-        self.waiting_cells_with(env, mark, false)
+        self.waiting_cells_with(env, mark, false, None)
     }
 
     /// [`Self::waiting_cells`]; with `all_open_selects`, also includes selects
     /// that already routed once but still have open scrutinee/residue cells
-    /// that could receive further flows later in the block.
+    /// that could receive further flows later in the block; `extra_seeds`
+    /// seeds additional open cells that may receive further writes later in
+    /// the block (such as `<-` targets or live negative-position cells).
     fn waiting_cells_with(
         &self,
         env: &Env,
         mark: usize,
         all_open_selects: bool,
+        extra_seeds: Option<&AHashSet<usize>>,
     ) -> Cells {
         // A `Singleton` cell bounded within `Primitive` that already has a
         // single primitive lower bound can take no other valid type, so
@@ -1060,6 +1063,18 @@ impl Solving {
             for v in open_cells(out).into_iter().chain(raised.iter().flat_map(open_cells))
             {
                 self.reach_filtered(&Type::TVar(v), &mut waiting, |u| !fixed_singleton(u))
+            }
+        }
+        if let Some(seeds) = extra_seeds
+            && !seeds.is_empty()
+        {
+            for v in self.cells[mark..].iter().filter(|v| {
+                !v.is_bound()
+                    && !quantified(v)
+                    && seeds.contains(&v.cell_addr())
+                    && !fixed_singleton(v)
+            }) {
+                waiting.insert(v);
             }
         }
         if !waiting.is_empty() {
@@ -1169,7 +1184,7 @@ impl Solving {
             (ok, seen)
         };
         loop {
-            let waiting = self.waiting_cells_with(env, 0, true);
+            let waiting = self.waiting_cells_with(env, 0, true, Some(written_cells));
             let (ready, needed) = check_upstream(&roots, &waiting, false);
             if ready {
                 break;
