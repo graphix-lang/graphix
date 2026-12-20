@@ -1492,18 +1492,23 @@ pub fn has_open_cell_at_or_below(t: &Type, max_depth: u32) -> bool {
 }
 
 /// Record every open non-generic cell appearing in a negative (parameter or
-/// `&mut`) position of `t` or its open cells' current lower bounds.
+/// `&mut`) position of `t` or transitively inside its open cells' current
+/// lower bounds.
 pub fn collect_negative_open(t: &Type, out: &mut AHashSet<usize>) {
     if t.is_tvar_free() {
         return;
     }
     let mut neg: SmallVec<[TVar; 8]> = SmallVec::new();
     negative_cells_of(t, true, &mut neg);
-    for c in open_cells(t) {
-        if !quantified(&c) && !c.level().is_generic() {
-            for l in c.cell_lower().iter() {
-                negative_cells_of(l, true, &mut neg);
-            }
+    let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+    let mut work: SmallVec<[TVar; 8]> = open_cells(t).into_iter().collect();
+    while let Some(c) = work.pop() {
+        if quantified(&c) || c.level().is_generic() || !seen.insert(c.cell_addr()) {
+            continue;
+        }
+        for l in c.cell_lower().iter() {
+            negative_cells_of(l, true, &mut neg);
+            work.extend(open_cells(l));
         }
     }
     for v in neg {

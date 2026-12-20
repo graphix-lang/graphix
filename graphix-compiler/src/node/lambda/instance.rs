@@ -969,7 +969,8 @@ impl Apply for BuiltInLambda {
 
 /// Do `a` and `b` list the same parameters, kind for kind?
 pub(crate) fn same_parameters(a: &FnType, b: &FnType) -> bool {
-    a.args.len() == b.args.len()
+    a.vargs.is_some() == b.vargs.is_some()
+        && a.args.len() == b.args.len()
         && a.args.iter().zip(b.args.iter()).all(|(a, b)| a.kind.same_shape(&b.kind))
 }
 

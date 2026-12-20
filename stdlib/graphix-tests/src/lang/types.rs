@@ -20583,3 +20583,16 @@ run!(
     refused("a generic function cannot capture `r`");
     FuseExpect::None
 );
+
+run!(
+    generic_capture_refuses_two_hop_unannotated_inline_lambda_param,
+    r#"{
+    let p = { let q = (|x| select x { i64 as n => true, _ => error(false) }, 1); q };
+    let v6 = select (p.0)(1) { error as _ => false, bool as b => b };
+    let v12 = 'c: Any |y: 'c| (y, v6);
+    let _ = (p.0)("hi");
+    v12(1)
+}"#,
+    refused("a generic function cannot capture `v6`");
+    FuseExpect::None
+);

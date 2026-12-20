@@ -630,6 +630,7 @@
 3	soak-dec20a/00_written_formal_byref_not_fused.gx
 1	soak-dec20a/01_capture_ref_of_written_array_elem.gx
 4	soak-dec20a/02_trace_cap_stops_past_cap_recursion.gx
+0	soak-dec20b/00_indirect_variadic_builtin_zero_vargs_image.gx
 0	soak-jul2026/01_clone_rebind_typedef_panic.gx
 1	soak-jul2026/02_slice_taint_placeholder_error.gx
 1	soak-jul2026/03_dead_dollar_stmt_kernel_abort.gx

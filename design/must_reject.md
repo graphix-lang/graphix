@@ -234,9 +234,11 @@ binds inside its own expression. A data-predicate refusal (`'a: JsonData
 refuses ..`) is the mutation's too, where the retyped value is written
 out, and so is a same-runtime-form refusal (`Discernible`), where
 retyping a binding makes a reference union built from it collide at a
-comparison or match, and an open-capture refusal (`a generic function
+comparison or match, an open-capture refusal (`a generic function
 cannot capture`), where an inserted write leaves a binding captured by
-an explicitly generic function undecided. A `let`
+an explicitly generic function undecided, and a `?`/`$` refusal (`has
+no error and no null`), where retyping an error/optional binding strips
+its error and null members before a `?`/`$` use. A `let`
 over ⊥ is skipped: its type is a cell the first use decides, so an
 inserted writer decides it (`ExprTypeSite::cell` marks it). The
 initializer-replacement mutation is also skipped when the replaced

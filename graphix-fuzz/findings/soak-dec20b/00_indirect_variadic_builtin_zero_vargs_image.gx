@@ -1,0 +1,2 @@
+// dec20b ryouko/divergence_000000.gx: indirect variadic builtin call with 0 variadic args must preserve vargs on BuiltInLambda::typ for warm image decode
+{ let f = { 1; all }; let g = { 1; min }; let h = { 1; array::concat }; (f(0), g(1), h([2])) }

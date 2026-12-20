@@ -1723,6 +1723,15 @@ async fn restored_nested_instances_specialize_enclosing_bounds() -> Result<()> {
             }"#,
             "i64:0",
         ),
+        (
+            r#"{
+                let f = { 1; all };
+                let g = { 1; min };
+                let h = { 1; array::concat };
+                (f(0), g(1), h([2]))
+            }"#,
+            "[i64:0, i64:1, [i64:2]]",
+        ),
     ];
     for (prog, expected) in cases {
         let ((_, cold), (_, warm)) = cold_and_warm(prog).await?;
