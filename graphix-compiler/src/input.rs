@@ -233,6 +233,23 @@ fn assert_node_zonked(node: &Node) {
                 node.spec()
             );
         }
+        if let crate::NodeView::CallSite(cs) = node.view() {
+            for r in cs.arg_refs.iter() {
+                assert_node_zonked(r);
+            }
+            if let Some(apply) = cs.callee.apply()
+                && let crate::ApplyView::Lambda(g) = apply.view()
+            {
+                let sig = Type::Fn(g.typ().clone());
+                if let Some(tv) = sig.first_tvar() {
+                    panic!(
+                        "BUG: Type::TVar survived zonk on lambda instance `{}` sig: tv={tv:?} in {sig:?}",
+                        node.spec()
+                    );
+                }
+                assert_node_zonked(g.body());
+            }
+        }
         node.for_each_child(&mut assert_node_zonked);
     })
 }

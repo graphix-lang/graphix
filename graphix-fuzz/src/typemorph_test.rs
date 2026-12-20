@@ -501,3 +501,42 @@ fn let_inline_skips_declared_generic_lambdas() {
         "let-inline must not inline a lambda with explicit parameter type variable"
     );
 }
+
+#[test]
+fn block_wrap_skips_direct_definition_aliases() {
+    let inv_opt = r#"{
+        type InvOpt<'a> = fn(?#d: 'a, x: i64) -> i64;
+        let v1: InvOpt<i64> = |#d: i64 = 2, x: i64| d + x;
+        let v2: InvOpt<i64> = v1;
+        v2(0)
+    }"#;
+    assert!(
+        bodies(inv_opt, TmKind::BlockWrap)
+            .iter()
+            .all(|b| !b.contains("let v2: InvOpt<i64> = {")),
+        "block-wrap must not wrap direct definition alias RHS `let v2: InvOpt<i64> = v1`"
+    );
+
+    let poly_alias = r#"{
+        let f = |x| x;
+        let g = f;
+        (g(1) + 1, str::len(g("a")))
+    }"#;
+    assert!(
+        bodies(poly_alias, TmKind::BlockWrap).iter().all(|b| !b.contains("let g = {")),
+        "block-wrap must not wrap direct generic alias RHS `let g = f`"
+    );
+
+    let sampled_alias = r#"{
+        let c = 0;
+        let f = |x| x;
+        let g = c ~ f;
+        (g(1) + 1, str::len(g("a")))
+    }"#;
+    assert!(
+        bodies(sampled_alias, TmKind::BlockWrap)
+            .iter()
+            .all(|b| !b.contains("let tm__0 = c ~ f") && !b.contains("c ~ {")),
+        "block-wrap must not wrap direct definition sample spine `let g = c ~ f`"
+    );
+}

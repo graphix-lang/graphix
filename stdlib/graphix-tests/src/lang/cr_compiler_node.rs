@@ -3926,3 +3926,41 @@ run!(
     is(Value::I64(7));
     FuseExpect::None
 );
+
+run!(
+    seqq_capture_in_lambda_default_zonks_cleanly,
+    r#"{
+        let f = |#d = ({
+            let step = 0;
+            let request = select step { 1 | 2 | 3 => step, _ => never() };
+            let capture = never<i64>();
+            capture <- select step { 6 => 22, _ => never() };
+            seqq let value = request {
+                { let g = |a: i64| { let h = |b: i64| ((value, capture)); h(0) }; g(0) }
+            }
+        }), x: i64| x;
+        f(42)
+    }"#,
+    is(Value::I64(42))
+);
+
+run!(
+    seqq_capture_inside_nested_lambda_default_zonks_cleanly,
+    r#"{
+        let f = |#d = ({
+            let c = 0;
+            let n = c;
+            let g = 0;
+            let probe = |t: i64| seq let k = n {
+                {
+                    let v = seqq let j = g { live(c) % 11 == 0; "[t] [k] [j]"; j };
+                    v
+                };
+                k
+            };
+            probe(24)
+        }), x: i64| x;
+        f(7)
+    }"#,
+    is(Value::I64(7))
+);

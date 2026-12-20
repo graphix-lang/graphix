@@ -281,7 +281,7 @@ impl Callee {
         Callee::Static { apply, first_update }
     }
 
-    fn apply(&self) -> Option<&dyn Apply> {
+    pub(crate) fn apply(&self) -> Option<&dyn Apply> {
         match self {
             Callee::DynamicUnbound | Callee::Failed(_) | Callee::Imaged { .. } => None,
             Callee::DynamicBound { apply, .. }
@@ -333,7 +333,7 @@ pub struct CallSite {
     pub(super) rtype: Type,
     pub(crate) fnode: Node,
     pub(crate) args: ArgMap,
-    pub(super) arg_refs: Vec<Node>,
+    pub(crate) arg_refs: Vec<Node>,
     pub(crate) callee: Callee,
     pub(crate) static_target: Option<StaticCallTarget>,
     pub(crate) recursive_edge: AtomicBool,

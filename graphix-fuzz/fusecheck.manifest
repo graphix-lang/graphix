@@ -620,6 +620,8 @@
 3	soak-dec18b/00_select_scrutinee_strip_waits_for_ready_cells.gx
 0	soak-dec18c/00_settle_input_check_build_dyn_module_in_lambda.gx
 2	soak-dec18c/01_instance_select_pending_waits_before_downstream_select.gx
+11	soak-dec19b/00_seqq_capture_in_lambda_default_zonks.gx
+15	soak-dec19b/01_seqq_capture_in_nested_lambda_default_images.gx
 0	soak-jul2026/01_clone_rebind_typedef_panic.gx
 1	soak-jul2026/02_slice_taint_placeholder_error.gx
 1	soak-jul2026/03_dead_dollar_stmt_kernel_abort.gx

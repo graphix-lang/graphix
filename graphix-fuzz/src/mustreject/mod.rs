@@ -257,6 +257,8 @@ struct Entry {
     /// The declared type of the binding a reference here names: a
     /// generic function's signature, where `types` holds the instance.
     declared: Option<Type>,
+    /// Whether a reference here names a generalized binding (`Env::poly_binds`).
+    poly_ref: bool,
 }
 
 impl TypeMap {
@@ -272,6 +274,7 @@ impl TypeMap {
             e.cell |= s.cell;
             let bound = s.bind.and_then(|id| env.by_id.get(&id));
             e.open_return |= bound.is_some_and(|b| open_return(&b.typ));
+            e.poly_ref |= s.bind.is_some_and(|id| env.poly_binds.contains(&id));
             if e.declared.is_none() {
                 e.declared = bound.map(|b| b.typ.clone())
             }
@@ -303,6 +306,10 @@ impl TypeMap {
             Some(Type::Fn(ft)) => Some(ft.clone()),
             _ => None,
         })
+    }
+
+    pub(crate) fn is_poly_ref(&self, e: &Expr) -> bool {
+        self.entry(typemorph::unparen(e)).is_some_and(|x| x.poly_ref)
     }
 
     /// Whether the declared binding `r` names has any named (non-`_`) type

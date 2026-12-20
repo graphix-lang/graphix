@@ -1574,6 +1574,15 @@ impl Ref {
                     .map_err(|e| e.at(&*self.spec))?;
                 return Ok(None);
             }
+            Signature::Binding if !generic => {
+                if self.typ.has_unbound()
+                    && let Some(t) = ctx.env.by_id.get(&self.id).map(|b| b.typ.clone())
+                    && !t.has_unbound()
+                {
+                    self.typ = t;
+                }
+                return Ok(None);
+            }
             _ if !generic => return Ok(None),
             _ => (),
         }
@@ -1638,15 +1647,19 @@ impl Update for Ref {
         types: &mut crate::node::lambda::InstanceTypes,
     ) -> Result<()> {
         if matches!(self.signature, Signature::Binding) {
-            if let Some(t) = ctx.env.by_id.get(&self.id).map(|b| b.typ.clone())
-                && !t.has_tvar()
+            let b_typ = ctx.env.by_id.get(&self.id).map(|b| b.typ.clone());
+            if let Some(t) = &b_typ
+                && !t.has_unbound()
             {
-                self.typ = t;
+                self.typ = t.clone();
                 return Ok(());
             }
             if let Some(row) = types.typ(self.spec.id) {
                 self.typ = row;
                 return Ok(());
+            }
+            if let Some(t) = b_typ {
+                self.typ = t;
             }
         }
         if matches!(self.signature, Signature::Pending)

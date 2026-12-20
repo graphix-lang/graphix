@@ -37,19 +37,18 @@ pub(super) fn desugar_let(seq: &Parts, b: &BindExpr) -> Result<Expr> {
     refuse_rec(seq.spec, b)?;
     let BindExpr { pattern, typ, value, .. } = b;
     let name = ArcStr::from(format_compact!("#seqbind{}", seq.spec.id.inner()).as_str());
-    let destructure = let_pat(pos, pattern.clone(), typ.clone(), r#ref(pos, &name));
+    let destructure = || let_pat(pos, pattern.clone(), typ.clone(), r#ref(pos, &name));
     let mut bound: SmallVec<[ArcStr; 4]> = SmallVec::new();
     pattern.with_names(&mut |n| bound.push(n.clone()));
     let event = |e: &Expr| {
         if bound.iter().any(|n| mentions_name(std::slice::from_ref(e), n)) {
-            Arc::new(block(e.pos, [destructure.clone(), e.clone()]))
+            Arc::new(block(e.pos, [destructure(), e.clone()]))
         } else {
             Arc::new(e.clone())
         }
     };
-    let body = Arc::from_iter(
-        std::iter::once(destructure.clone()).chain(seq.body.iter().cloned()),
-    );
+    let body =
+        Arc::from_iter(std::iter::once(destructure()).chain(seq.body.iter().cloned()));
     let queued = ExprKind::Seq(Arc::new(SeqExpr {
         kind: SeqKind::Queued { flush: seq.flush.map(&event) },
         trigger: Some(SeqTrigger::Expr(Arc::new(r#ref(pos, &name)))),
@@ -131,9 +130,8 @@ pub(super) fn desugar_queued(seq: &Parts, env: &Env, scope: &ModPath) -> Result<
             {
                 let n = captures.len();
                 captures.entry(ArcStr::from(ref_key(name))).or_insert_with(|| {
-                    let mut expr = e.clone();
+                    let mut expr = e.with_kind(ExprKind::Ref { name: name.clone() });
                     expr.pos = at_pos;
-                    expr.kind = ExprKind::Ref { name: name.clone() };
                     (
                         expr,
                         written_cell(
@@ -212,7 +210,7 @@ pub(super) fn desugar_queued(seq: &Parts, env: &Env, scope: &ModPath) -> Result<
     let mut args: LPooled<Vec<Expr>> = LPooled::take();
     for (name, (expr, _, _)) in captures.iter() {
         if !is_trigger(name) {
-            args.push(expr.clone());
+            args.push(expr.with_kind(expr.kind.clone()));
         }
     }
     let payload = if args.is_empty() {

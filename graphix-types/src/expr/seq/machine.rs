@@ -313,6 +313,7 @@ pub(super) fn desugar_plain(
             let flushed = format_compact!("#seqfl{id}");
             let go_ok = format_compact!("#seqgook{id}");
             let cancel = format_compact!("#seqflcancel{id}");
+            let trig = || trig_expr.with_kind(trig_expr.kind.clone());
             exprs.push(let_bind(
                 pos,
                 &go_ok,
@@ -320,7 +321,7 @@ pub(super) fn desugar_plain(
                 ExprKind::Any {
                     args: Arc::from_iter([
                         sample(pos, r#ref(pos, &flushed), boolean(pos, false)),
-                        sample(pos, trig_expr.clone(), r#ref(pos, &idle)),
+                        sample(pos, trig(), r#ref(pos, &idle)),
                     ]),
                 }
                 .to_expr(pos),
@@ -332,13 +333,12 @@ pub(super) fn desugar_plain(
                 ExprKind::Any {
                     args: Arc::from_iter([
                         sample(pos, r#ref(pos, &flushed), r#ref(pos, &idle)),
-                        sample(pos, trig_expr.clone(), boolean(pos, false)),
+                        sample(pos, trig(), boolean(pos, false)),
                     ]),
                 }
                 .to_expr(pos),
             ));
-            let dropped =
-                apply_filter(pos, trig_expr.clone(), lambda_sampling(pos, &cancel));
+            let dropped = apply_filter(pos, trig(), lambda_sampling(pos, &cancel));
             exprs.push(connect(pos, clock, sample(pos, dropped, boolean(pos, true))));
             apply_filter(pos, trig_expr, lambda_sampling(pos, &go_ok))
         }

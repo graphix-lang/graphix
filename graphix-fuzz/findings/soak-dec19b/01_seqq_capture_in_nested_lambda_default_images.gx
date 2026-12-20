@@ -1,0 +1,3 @@
+// Nested `seq`/`seqq` captures inside an instantiated lambda in a lambda default
+// zonk cleanly and round-trip through registration images.
+{ let tm_f = |#tm_d = ({ let c = 0; let n = c; let f = 0; let probe = |t: i64| seq let k = n { { let v = seqq let j = f { live(c) % 11 == 0; "[t] [k] [j]"; j }; v }; k }; probe(24) }), tm_x: i64| 0; tm_f(0) }

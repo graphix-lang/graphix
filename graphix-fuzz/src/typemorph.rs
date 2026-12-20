@@ -189,10 +189,13 @@ pub(crate) fn probes_with_types(
             push(&mut out, &mut noparse, TmKind::ParensWrap, i, &cand);
         }
     }
+    let generic = generic_names(&root);
     // block-wrap: `e` -> `{ let tm__0 = e; tm__0 }`; not on lambda
-    // literals (let-extract's probe) or blocks, nor on `never()`: a `let`
-    // over ⊥ is typed by its writers, an open cell where `never()` is ⊥;
-    // nor under `&`, where `e` may be a place's root; nor a call's
+    // literals (let-extract's probe), blocks, or direct definition aliases
+    // (`let g = f` / `let g: T = f` / `c ~ f`), whose `let` generalizes or
+    // forwards a scheme where a block is a plain value; nor on `never()`:
+    // a `let` over ⊥ is typed by its writers, an open cell where `never()`
+    // is ⊥; nor under `&`, where `e` may be a place's root; nor a call's
     // function, which would dispatch dynamically where it was static
     {
         let under_ref = |i: usize| {
@@ -202,6 +205,45 @@ pub(crate) fn probes_with_types(
             })
         };
         let callee = |i: usize| i > 0 && matches!(pre[i - 1].kind, ExprKind::Apply(_));
+        fn expr_value(mut e: &Expr) -> &Expr {
+            loop {
+                match &e.kind {
+                    ExprKind::ExplicitParens(inner) | ExprKind::Live(inner) => e = inner,
+                    ExprKind::BinOp {
+                        op: BinOp::Sample | BinOp::StrictSample,
+                        rhs,
+                        ..
+                    } => e = rhs,
+                    _ => return e,
+                }
+            }
+        }
+        let on_bind_def_spine = |i: usize| -> bool {
+            let mut cur = i;
+            loop {
+                let Some(parent) = (0..cur).rev().find(|&j| cur < j + sizes[j]) else {
+                    return false;
+                };
+                match &pre[parent].kind {
+                    ExprKind::Bind(_) => return true,
+                    ExprKind::ExplicitParens(_) | ExprKind::Live(_) => cur = parent,
+                    ExprKind::BinOp {
+                        op: BinOp::Sample | BinOp::StrictSample, ..
+                    } if cur != parent + 1 => cur = parent,
+                    _ => return false,
+                }
+            }
+        };
+        let is_direct_def_rhs = |i: usize| -> bool {
+            if !on_bind_def_spine(i) {
+                return false;
+            }
+            let tail = expr_value(&pre[i]);
+            matches!(tail.kind, ExprKind::Lambda(_))
+                || (matches!(tail.kind, ExprKind::Ref { .. })
+                    && (may_be_generic(tail, &generic)
+                        || types.is_some_and(|t| t.is_poly_ref(tail))))
+        };
         let sites: Vec<usize> = (0..pre.len())
             .filter(|&i| {
                 !under_ref(i)
@@ -213,6 +255,7 @@ pub(crate) fn probes_with_types(
                             | ExprKind::Block { .. }
                             | ExprKind::Never { .. }
                     )
+                    && !is_direct_def_rhs(i)
                     && !holds_lambda(&pre[i])
                     && !leaks_binds(&pre[i])
             })
@@ -296,7 +339,6 @@ pub(crate) fn probes_with_types(
     // into a field or tuple read, whose `let` names a generic binding's
     // field but holds one instance of a literal's
     {
-        let generic = generic_names(&root);
         let mut done = 0usize;
         for si in 0..stmts.len() {
             if done >= cap {
@@ -1175,16 +1217,24 @@ pub(crate) fn calls_reached(
 }
 
 /// The names a `let` in `root` binds to what may be a generic function
-/// ([`may_be_generic`]), by name whatever the scope.
+/// ([`may_be_generic`]), or imports via `use`, by name whatever the scope.
 fn generic_names(root: &Expr) -> HashSet<String> {
     let mut names = HashSet::new();
     for e in mutate::preorder(root) {
-        if let ExprKind::Bind(b) = &e.kind
-            && may_be_generic(&b.value, &names)
-        {
-            b.pattern.with_names(&mut |n| {
-                names.insert(n.to_string());
-            })
+        match &e.kind {
+            ExprKind::Bind(b) if may_be_generic(&b.value, &names) => {
+                b.pattern.with_names(&mut |n| {
+                    names.insert(n.to_string());
+                });
+            }
+            ExprKind::Use { names: items, .. } => {
+                for item in items.iter() {
+                    if let Some(n) = item.bound_name() {
+                        names.insert(n.to_string());
+                    }
+                }
+            }
+            _ => (),
         }
     }
     names
@@ -1196,6 +1246,10 @@ fn generic_names(root: &Expr) -> HashSet<String> {
 fn may_be_generic(e: &Expr, generic: &HashSet<String>) -> bool {
     match &unparen(e).kind {
         ExprKind::Lambda(_) => true,
+        ExprKind::Live(inner) => may_be_generic(inner, generic),
+        ExprKind::BinOp { op: BinOp::Sample | BinOp::StrictSample, rhs, .. } => {
+            may_be_generic(rhs, generic)
+        }
         ExprKind::Ref { name } => {
             let name = name.to_string();
             name.contains("::") || generic.contains(&name)

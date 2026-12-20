@@ -1,0 +1,3 @@
+// `seqq` capture refs inside a lambda default keep distinct ExprIds and refresh
+// from bound TVars in `ctx.env.by_id` during `typecheck0_instance`.
+{ let tm_f = |#tm_d = ({ let step = 0; let request = select step { 1 | 2 | 3 => step, _ => never() }; let capture = never<i64>(); capture <- select step { 6 => 22, _ => never() }; seqq let value = request { { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| ((value, capture)); tm_g(0) }; tm_f(0) } } }), tm_x: i64| tm_x; tm_f(0) }

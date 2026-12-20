@@ -646,7 +646,9 @@ fn entry_fire(e: Expr, pc: &str) -> Expr {
     let any =
         |a: Expr, b: Expr| ExprKind::Any { args: Arc::from_iter([a, b]) }.to_expr(pos);
     match &e.kind {
-        ExprKind::Ref { .. } | ExprKind::Constant(_) => any(at_entry(e.clone()), e),
+        ExprKind::Ref { .. } | ExprKind::Constant(_) => {
+            any(at_entry(e.with_kind(e.kind.clone())), e)
+        }
         _ => {
             let v = format_compact!("{STEP_VALUE}{}", e.id.inner());
             block(
