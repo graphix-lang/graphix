@@ -10052,7 +10052,7 @@ run!(
   let f = |s| select s { ([a], [b], c) => 0, ([a, ..], [], c) => 1, ([], [b, ..], c) => 2 };
   f(([1], [2], 3))
 }"#,
-    refused("missing match cases: nothing matches [(Array<i64>, [], i64), ([_, ..], [_, ..], i64), ([_, ..], [_, _, ..], i64)] (2:22)");
+    refused("missing match cases: nothing matches [([], [], i64), ([_], [_, _, ..], i64), ([_, _, ..], [_, ..], i64)] (2:22)");
     FuseExpect::None
 );
 // Over a parameter written with two variables, a slice arm's element cells
@@ -17420,7 +17420,7 @@ run!(
   let h = 'b3: Array<O<'b4>> |y3: 'b3| f(y3);
   h([1])
 }"#,
-    refused("type mismatch Array<O<'a4: _>> does not contain 'b3: unbound within Array<O<'b4: unbound>>");
+    refused("type mismatch Array<O<'a4: unbound within [i64, null]>> does not contain 'b3: unbound within Array<O<'b4: unbound>>");
     FuseExpect::None
 );
 
@@ -17432,7 +17432,7 @@ run!(
   let w = 'c3: Array<O<'c4>>, 'c4: [i64, null, string] |y3: 'c3| f(y3);
   w([1])
 }"#,
-    refused("type mismatch Array<O<'a4: _>> does not contain 'c3: unbound within Array<O<'c4: unbound within [i64, null, string]>>");
+    refused("type mismatch Array<O<'a4: unbound within [i64, null]>> does not contain 'c3: unbound within Array<O<'c4: unbound within [i64, null, string]>>");
     FuseExpect::None
 );
 
@@ -20232,8 +20232,8 @@ run!(
     };
     (a, b)
 }"#,
-    refused("defaults are only allowed on direct calls (wrap the call in a lambda)");
-    FuseExpect::None
+    prints("[i64:6, i64:6]");
+    FuseExpect::Jit
 );
 
 run!(
@@ -20298,7 +20298,7 @@ run!(
     r#"select (1, |#d: i64, x: i64| d + x) {
         (k, g) => g(k) + g(#d: 3, k)
     }"#,
-    refused("#d is required");
+    refused("missing required argument #d");
     FuseExpect::None
 );
 

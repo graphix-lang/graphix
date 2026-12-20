@@ -552,7 +552,7 @@ trace	soak-dec05a-dec2026/07_bound_of_self_cycle_in_select_narrowing.gx
 trace	soak-dec05a-dec2026/08_pure_runner_rejects_var_written_behind_fused_lambda.gx
 reject	N: a generic function cannot capture `y` whose type is not yet decided: annotate `y` where it is bound	soak-dec05b-dec2026/01_late_claim_respects_enclosing_scope_level.gx
 reject	N: a function with defaulted label ?#d cannot be passed through a function type with optional ?#d: defaults are only allowed on direct calls (wrap the call in a lambda)	soak-dec05b-dec2026/02_warm_image_preserves_bind_name_position.gx
-reject	N: type mismatch fn(iN) -> _ does not contain iN	soak-dec05b-dec2026/03_quantify_does_not_orphan_call_use_behind_outer_cell.gx
+reject	N: iN is not a function	soak-dec05b-dec2026/03_quantify_does_not_orphan_call_use_behind_outer_cell.gx
 reject	N: [iN, fn(n: uN) -> uN, Array<iN>, Array<((iN, iN), iN)>] must be Ordered here, but it holds the function fn(n: uN) -> uN: functions have no order, and only == and != compare them, by identity	soak-dec05b-dec2026/04_quantify_does_not_orphan_ordered_behind_outer_cell.gx
 reject	N: cannot order iN against List<iN>: neither type holds the other, so the answer never depends on the values	soak-dec05b-dec2026/05_quantify_does_not_orphan_list_comparison_behind_outer_cell.gx
 trace	soak-dec05b-dec2026/06_quantify_does_not_orphan_find_map_option_behind_outer_cell.gx
@@ -704,7 +704,7 @@ reject	N: type mismatch duration does not contain (iN, _)	soak-nov26a-nov2026/01
 trace	soak-nov26a-nov2026/02_read_of_a_function_over_a_binding_nothing_reaches.gx
 trace	soak-nov26a-nov2026/03_strip_over_a_parameter_of_a_function_written_in_place.gx
 reject	N: the type of the operand of ? or $ is not known here: annotate it	soak-nov26a-nov2026/04_strip_over_a_parameter_of_a_function_a_let_names.gx
-trace	soak-nov26a-nov2026/05_seq_call_with_an_argument_that_is_no_value.gx
+reject	N: the type 'a must be a function here, an operation reads its signature: annotate it (parameter f)	soak-nov26a-nov2026/05_seq_call_with_an_argument_that_is_no_value.gx
 reject	N: type mismatch iN does not contain string	soak-nov26b-nov2026/01_writable_place_through_a_dereference.gx
 trace	soak-nov26b-nov2026/02_seq_triggered_by_a_binding_nothing_reaches.gx
 reject	N: missing match cases: nothing matches { bar: iN, baz: _ } (N:N)	soak-nov26b-nov2026/03_struct_pattern_field_an_argument_lacks.gx

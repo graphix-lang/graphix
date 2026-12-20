@@ -1087,4 +1087,121 @@ mod decode_tests {
         let Type::Scheme(ca) = &**elem else { unreachable!() };
         assert!(ca.same_scheme(ba));
     }
+
+    #[test]
+    fn malformed_scheme_local_and_method_at_rejected_on_decode() {
+        use netidx_core::pack::encode_varint;
+
+        // 1. Raw Type::Local outside SchemeGraph::image_decode must fail.
+        let mut raw = ImageBuf::with_capacity(0);
+        32u8.encode(&mut raw).unwrap(); // tag::LOCAL
+        encode_varint(0, &mut raw);
+        let packed = Packed::new(&mut ImageEncoder::new(), raw);
+        let mut dec = packed.decoder(&ImageEncoder::new());
+        let res = DecodeImage::with(&mut dec, || Type::decode(&mut packed.body()));
+        assert!(res.is_err(), "raw Type::Local outside SchemeGraph must fail decode");
+
+        // 2. SchemeGraph containing out-of-range Type::Local(99) in slot bounds must fail.
+        let mut raw = ImageBuf::with_capacity(0);
+        encode_varint(1, &mut raw); // n_slots = 1
+        literal!("a").encode(&mut raw).unwrap();
+        encode_varint(1, &mut raw); // bounds len = 1
+        32u8.encode(&mut raw).unwrap(); // tag::LOCAL
+        encode_varint(99, &mut raw); // OOB local index
+        encode_varint(0, &mut raw); // declared_len = 0
+        encode_varint(0, &mut raw); // lower len
+        encode_varint(0, &mut raw); // feeders len
+        encode_varint(0, &mut raw); // sinks len
+        encode_varint(0, &mut raw); // from len
+        encode_varint(0, &mut raw); // uses len
+        encode_varint(0, &mut raw); // left idx len
+        0u8.encode(&mut raw).unwrap(); // flags (no frozen_value)
+        encode_varint(0, &mut raw); // n_left = 0
+        let mut enc = ImageEncoder::new();
+        let packed = Packed::new(&mut enc, raw);
+        let mut dec = packed.decoder(&enc);
+        let res = DecodeImage::with(&mut dec, || {
+            crate::typ::SchemeGraph::image_decode(&mut packed.body())
+        });
+        assert!(res.is_err(), "OOB Type::Local in SchemeGraph slot bounds must fail");
+
+        // 3. SchemeGraph with RIGID_LOCAL_BIT set on wire must fail.
+        let mut raw = ImageBuf::with_capacity(0);
+        encode_varint(1, &mut raw); // n_slots = 1
+        literal!("a").encode(&mut raw).unwrap();
+        encode_varint(1, &mut raw); // bounds len = 1
+        32u8.encode(&mut raw).unwrap(); // tag::LOCAL
+        encode_varint((1u32 << 31) as u64, &mut raw); // RIGID_LOCAL_BIT
+        encode_varint(0, &mut raw); // declared_len
+        encode_varint(0, &mut raw); // lower
+        encode_varint(0, &mut raw); // feeders
+        encode_varint(0, &mut raw); // sinks
+        encode_varint(0, &mut raw); // from
+        encode_varint(0, &mut raw); // uses
+        encode_varint(0, &mut raw); // left
+        0u8.encode(&mut raw).unwrap(); // flags
+        encode_varint(0, &mut raw); // n_left
+        let mut enc = ImageEncoder::new();
+        let packed = Packed::new(&mut enc, raw);
+        let mut dec = packed.decoder(&enc);
+        let res = DecodeImage::with(&mut dec, || {
+            crate::typ::SchemeGraph::image_decode(&mut packed.body())
+        });
+        assert!(res.is_err(), "RIGID_LOCAL_BIT on wire must fail SchemeGraph decode");
+
+        // 4. SchemeGraph with Type::Local in frozen_value must fail.
+        let mut raw = ImageBuf::with_capacity(0);
+        encode_varint(1, &mut raw); // n_slots = 1
+        literal!("a").encode(&mut raw).unwrap();
+        encode_varint(0, &mut raw); // bounds
+        encode_varint(0, &mut raw); // declared_len
+        encode_varint(0, &mut raw); // lower
+        encode_varint(0, &mut raw); // feeders
+        encode_varint(0, &mut raw); // sinks
+        encode_varint(0, &mut raw); // from
+        encode_varint(0, &mut raw); // uses
+        encode_varint(0, &mut raw); // left
+        (1u8 << 7).encode(&mut raw).unwrap(); // has frozen_value
+        32u8.encode(&mut raw).unwrap(); // tag::LOCAL
+        encode_varint(0, &mut raw); // local 0
+        encode_varint(0, &mut raw); // n_left
+        let mut enc = ImageEncoder::new();
+        let packed = Packed::new(&mut enc, raw);
+        let mut dec = packed.decoder(&enc);
+        let res = DecodeImage::with(&mut dec, || {
+            crate::typ::SchemeGraph::image_decode(&mut packed.body())
+        });
+        assert!(res.is_err(), "Type::Local in frozen_value must fail SchemeGraph decode");
+
+        // 5. SchemeUse::Method with `at >= args.len()` must fail.
+        let mut raw = ImageBuf::with_capacity(0);
+        encode_varint(1, &mut raw); // n_slots = 1
+        literal!("a").encode(&mut raw).unwrap();
+        encode_varint(0, &mut raw); // bounds
+        encode_varint(0, &mut raw); // declared_len
+        encode_varint(0, &mut raw); // lower
+        encode_varint(0, &mut raw); // feeders
+        encode_varint(0, &mut raw); // sinks
+        encode_varint(0, &mut raw); // from
+        encode_varint(1, &mut raw); // 1 use
+        7u8.encode(&mut raw).unwrap(); // SchemeUse::Method tag
+        literal!("m").encode(&mut raw).unwrap();
+        encode_varint(0, &mut raw); // typings len = 0
+        encode_varint(0, &mut raw); // receiver = 0
+        encode_varint(3, &mut raw); // at = 3 (OOB for 0 args)
+        encode_varint(0, &mut raw); // args len = 0
+        Type::Bottom.encode(&mut raw).unwrap(); // out
+        Type::Bottom.encode(&mut raw).unwrap(); // throws
+        false.encode(&mut raw).unwrap(); // met
+        encode_varint(0, &mut raw); // left
+        0u8.encode(&mut raw).unwrap(); // flags
+        encode_varint(0, &mut raw); // n_left
+        let mut enc = ImageEncoder::new();
+        let packed = Packed::new(&mut enc, raw);
+        let mut dec = packed.decoder(&enc);
+        let res = DecodeImage::with(&mut dec, || {
+            crate::typ::SchemeGraph::image_decode(&mut packed.body())
+        });
+        assert!(res.is_err(), "SchemeUse::Method with at >= args.len() must fail");
+    }
 }

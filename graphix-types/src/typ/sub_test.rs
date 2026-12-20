@@ -517,3 +517,154 @@ fn unified_subtyping_eliminates_mode_divergences() {
     bounds::end(&env).unwrap();
     assert_eq!(x.binding(), Some(Type::Any));
 }
+
+#[test]
+fn rigid_group_and_inner_scheme_graph_locals_do_not_collide() {
+    use crate::{
+        LambdaId,
+        typ::{FnArgKind, FnArgType, RigidGroup, SchemeGraph, TVar},
+    };
+    use arcstr::literal;
+
+    let outer = TVar::empty_named(literal!("a"));
+    outer.set_level(Level::Def { depth: 1, owner: LambdaId::new() });
+    let inner = TVar::empty_generic(literal!("b"));
+    inner.add_cell_constraint(Type::TVar(outer.clone()));
+    inner.generalize();
+
+    let inner_fn = Type::Fn(TypArc::new(FnType {
+        args: TypSlice::from_iter([FnArgType {
+            kind: FnArgKind::Positional { name: None },
+            typ: Type::TVar(inner.clone()),
+        }]),
+        rtype: Type::TVar(inner),
+        ..FnType::default()
+    }));
+    let sealed_inner = SchemeGraph::seal(&inner_fn).typ;
+    outer.add_cell_constraint(sealed_inner);
+
+    let built = RigidGroup::from_tvars(&[outer], None, false, 0);
+    assert_eq!(built.rigids.len(), 1);
+    let bounds = built.rigids[0].bounds();
+    assert_eq!(bounds.len(), 1);
+    let Type::Fn(ft) = &bounds[0] else {
+        panic!("expected hydrated inner FnType, got {}", bounds[0]);
+    };
+    let Type::Scheme(sr) = &ft.rtype else {
+        panic!("expected inner SchemeRef, got {}", ft.rtype);
+    };
+    let inner_bounds = sr.bounds();
+    assert_eq!(inner_bounds.len(), 1);
+    let Type::Rigid(r) = &inner_bounds[0] else {
+        panic!("expected outer Rigid inside inner SchemeRef, got {}", inner_bounds[0]);
+    };
+    assert_eq!(r.group_id(), built.id);
+}
+
+#[test]
+fn mutually_cyclic_scheme_graphs_zonk_without_leaving_tvars() {
+    use crate::typ::{SchemeGraph, TVar, ZonkMemo};
+    use arcstr::literal;
+
+    let a = TVar::empty_generic(literal!("a"));
+    let b = TVar::empty_generic(literal!("b"));
+    let c = TVar::empty_generic(literal!("c"));
+    let d = TVar::empty_generic(literal!("d"));
+
+    a.add_cell_constraint(Type::Array(TypArc::new(Type::TVar(b.clone()))));
+    c.add_cell_constraint(Type::Array(TypArc::new(Type::TVar(d.clone()))));
+    a.generalize();
+    c.generalize();
+
+    let sa = SchemeGraph::seal_declared(&Type::TVar(a));
+    let sc = SchemeGraph::seal_declared(&Type::TVar(c));
+
+    // Close a mutual cycle across the two SchemeGraphs via their external TVars.
+    b.bind(sc.clone());
+    d.bind(sa.clone());
+
+    let mut memo = ZonkMemo::input_end();
+    let mut z = sa;
+    z.zonk(&mut memo);
+
+    assert!(
+        !z.has_tvar(),
+        "zonked mutually cyclic SchemeGraphs must not retain raw TVars: {z}"
+    );
+    let Type::Scheme(sr) = &z else { panic!("expected SchemeRef, got {z}") };
+    assert!(
+        !sr.graph.has_external_vars(),
+        "merged cyclic SchemeGraph must have no external vars"
+    );
+}
+
+#[test]
+fn node_addr_and_same_node_distinguish_empty_variant_and_abstract() {
+    use crate::{
+        expr::{ModPath, WrittenAt},
+        typ::{AbstractId, node_addr},
+    };
+    use arcstr::literal;
+
+    let va = Type::Variant(literal!("A"), TypSlice::default(), WrittenAt::default());
+    let vb = Type::Variant(literal!("B"), TypSlice::default(), WrittenAt::default());
+    assert_eq!(node_addr(&va), None);
+    assert_eq!(node_addr(&vb), None);
+    assert!(!va.same_node(&vb));
+    assert!(!va.same_node(&va));
+
+    let shared = TypSlice::from_iter([Type::Primitive(Typ::I64.into())]);
+    let va1 = Type::Variant(literal!("A"), shared.clone(), WrittenAt::default());
+    let vb1 = Type::Variant(literal!("B"), shared.clone(), WrittenAt::default());
+    assert_eq!(node_addr(&va1), node_addr(&vb1));
+    assert!(node_addr(&va1).is_some());
+    assert!(!va1.same_node(&vb1));
+    assert!(va1.same_node(&va1));
+
+    let id1 = AbstractId::of(&ModPath::root(), "A1");
+    let id2 = AbstractId::of(&ModPath::root(), "A2");
+    let aa = Type::Abstract { id: id1, params: TypSlice::default() };
+    let ab = Type::Abstract { id: id2, params: TypSlice::default() };
+    assert_eq!(node_addr(&aa), None);
+    assert_eq!(node_addr(&ab), None);
+    assert!(!aa.same_node(&ab));
+    assert!(!aa.same_node(&aa));
+
+    let aa1 = Type::Abstract { id: id1, params: shared.clone() };
+    let ab1 = Type::Abstract { id: id2, params: shared };
+    assert_eq!(node_addr(&aa1), node_addr(&ab1));
+    assert!(node_addr(&aa1).is_some());
+    assert!(!aa1.same_node(&ab1));
+    assert!(aa1.same_node(&aa1));
+}
+
+#[test]
+fn decided_negative_cache_not_poisoned_by_through_cycle() {
+    use crate::{
+        LambdaId,
+        typ::{RigidGroup, TVar},
+    };
+    use arcstr::literal;
+
+    let (env, _) = typed(&[], "null");
+    let a = TVar::empty_named(literal!("a"));
+    let b = TVar::empty_named(literal!("b"));
+    a.set_level(Level::Def { depth: 1, owner: LambdaId::new() });
+    b.set_level(Level::Def { depth: 1, owner: LambdaId::new() });
+    a.add_cell_constraint(Type::TVar(b.clone()));
+    a.add_cell_constraint(Type::Primitive(Typ::I64.into()));
+    b.add_cell_constraint(Type::TVar(a.clone()));
+    let built = RigidGroup::from_tvars(&[a, b], None, false, 0);
+    let ra = Type::Rigid(built.rigids[0].clone());
+    let rb = Type::Rigid(built.rigids[1].clone());
+    let i64_t = Type::Primitive(Typ::I64.into());
+    let sub_t = Type::Tuple(TypSlice::from_iter([
+        Type::Array(TypArc::new(rb)),
+        Type::Array(TypArc::new(ra)),
+    ]));
+    let sup_t = Type::Tuple(TypSlice::from_iter([
+        Type::Array(TypArc::new(i64_t.clone())),
+        Type::Array(TypArc::new(i64_t)),
+    ]));
+    assert!(holds(&env, &sup_t, &sub_t).unwrap());
+}

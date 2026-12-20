@@ -6484,7 +6484,7 @@ run!(
         };
         k(false)
     }"#,
-    refused("defaults are only allowed on direct calls (wrap the call in a lambda)");
+    prints("i64:8");
     FuseExpect::None
 );
 

@@ -1275,9 +1275,12 @@ fn compute_frozen(slots: &mut [SchemeSlot], left: &[SchemeLeft]) {
             .bounds
             .iter()
             .any(|c| matches!(c, Type::Bound(Bound::Concrete | Bound::Function)));
+        let has_judged_bound =
+            slot.bounds.iter().any(|c| matches!(c, Type::Bound(_) | Type::Ref(_)));
         let open = !slot.from_solver
             || (!slot.name.starts_with('_') && !slot.copied)
             || barred[i]
+            || has_judged_bound
             || slot.uses.iter().any(|(u, met, _)| !closed_proj(u, *met))
             || slot.made
             || slot.demanded

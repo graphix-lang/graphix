@@ -167,6 +167,9 @@ struct Walk<'a> {
     /// Expanded bodies kept alive for the duration of the walk so addresses
     /// in `walked` are never reused.
     built: LPooled<Vec<Type>>,
+    /// In an unsealed generic body, defer an untagged rigid variable beside
+    /// tagged union members to each call site instead of refusing early.
+    defer_rigid_untagged: bool,
 }
 
 impl<'a> Walk<'a> {
@@ -177,6 +180,7 @@ impl<'a> Walk<'a> {
             seen: LPooled::take(),
             walked: LPooled::take(),
             built: LPooled::take(),
+            defer_rigid_untagged: false,
         }
     }
 
@@ -473,6 +477,9 @@ impl<'a> Walk<'a> {
         let mut tags: SmallVec<[(ArcStr, &Type, &Type); 8]> = SmallVec::new();
         for (head, written) in members.iter() {
             let Some(tag) = self.tag(head) else {
+                if self.defer_rigid_untagged && matches!(head, Type::Rigid(_)) {
+                    continue;
+                }
                 if members.iter().any(|(h, _)| !h.eq_with_defs_in(head, self.env)) {
                     let (member, read_by) = (head.clone(), self.read_by.clone());
                     return Err(TextRefusal::Untagged {
@@ -576,42 +583,32 @@ impl<'a> Walk<'a> {
                 self.built.push(body);
                 r
             }
+            Type::Rigid(r) => {
+                if !self.walked.insert((r.slot_addr(), true)) {
+                    return None;
+                }
+                r.bounds().iter().find_map(|b| self.unsupported_toml_leaf(b))
+            }
             Type::Any
             | Type::Bottom
             | Type::Error(_)
             | Type::Fn(_)
             | Type::ByRef(..)
             | Type::Param(_)
-            | Type::Rigid(_)
             | Type::Scheme(_)
             | Type::Local(_)
             | Type::Hole
             | Type::Bound(_) => None,
         })
     }
-}
 
-impl Type {
-    /// Why JSON or TOML may not read back what they write of this type:
-    /// a union whose members a tag does not tell apart, or a
-    /// `Transparent` over a type that is not abstract; `None` when they
-    /// read back every value of it.
-    pub fn text_refusal(&self, env: &Env) -> Option<TextRefusal> {
-        Walk::new(env).walk(self).err()
-    }
-
-    pub(crate) fn has_unsupported_toml_leaf(&self, env: &Env) -> bool {
-        Walk::new(env).unsupported_toml_leaf(self).is_some()
-    }
-
-    /// Why a TOML writer refuses this type: a root member that cannot be a
-    /// TOML table (anything whose head is known and is not a struct, a
-    /// string-keyed map, an abstract type, `Any`, or an open variable), or a
-    /// `decimal` or `duration` anywhere inside the written value.
-    pub fn toml_write_refusal(&self, env: &Env) -> Option<CompactString> {
-        let mut walk = Walk::new(env);
+    fn toml_root_refusal(
+        &mut self,
+        t: &Type,
+        seen_rigids: &mut SmallVec<[usize; 4]>,
+    ) -> Option<CompactString> {
         let mut members: SmallVec<[(Type, Type); 8]> = SmallVec::new();
-        walk.members(self, &mut members, &mut vec![]);
+        self.members(t, &mut members, &mut vec![]);
         for (head, written) in members {
             match &head {
                 Type::Struct(_)
@@ -619,13 +616,28 @@ impl Type {
                 | Type::Any
                 | Type::Bottom
                 | Type::TVar(_)
-                | Type::Rigid(_)
                 | Type::Scheme(_)
                 | Type::Ref(_)
                 | Type::App(..)
                 | Type::Hole
                 | Type::Bound(_) => (),
-                Type::Map(m) => match walk.head(&m.key) {
+                Type::Rigid(r) => {
+                    let addr = r.slot_addr();
+                    if !seen_rigids.contains(&addr) {
+                        seen_rigids.push(addr);
+                        for b in r.bounds().iter() {
+                            if b.is_predicate() || b.is_trait_ref(self.env) {
+                                continue;
+                            }
+                            if let Some(why) = self.toml_root_refusal(b, seen_rigids) {
+                                seen_rigids.pop();
+                                return Some(why);
+                            }
+                        }
+                        seen_rigids.pop();
+                    }
+                }
+                Type::Map(m) => match self.head(&m.key) {
                     None => (),
                     Some(Type::Primitive(p)) if p == Typ::String => (),
                     Some(_) => return Some(toml_root_refusal(Some(&written))),
@@ -638,6 +650,40 @@ impl Type {
                     ));
                 }
             }
+        }
+        None
+    }
+}
+
+impl Type {
+    /// Why JSON or TOML may not read back what they write of this type:
+    /// a union whose members a tag does not tell apart, or a
+    /// `Transparent` over a type that is not abstract; `None` when they
+    /// read back every value of it.
+    pub fn text_refusal(&self, env: &Env) -> Option<TextRefusal> {
+        Walk::new(env).walk(self).err()
+    }
+
+    /// [`Self::text_refusal`], deferring an untagged rigid variable beside
+    /// tagged union members for unsealed local bodies judged at each call site.
+    pub(crate) fn text_refusal_defer_rigid(&self, env: &Env) -> Option<TextRefusal> {
+        let mut walk = Walk::new(env);
+        walk.defer_rigid_untagged = true;
+        walk.walk(self).err()
+    }
+
+    pub(crate) fn has_unsupported_toml_leaf(&self, env: &Env) -> bool {
+        Walk::new(env).unsupported_toml_leaf(self).is_some()
+    }
+
+    /// Why a TOML writer refuses this type: a root member that cannot be a
+    /// TOML table (anything whose head is known and is not a struct, a
+    /// string-keyed map, an abstract type, `Any`, or an open variable), or a
+    /// `decimal` or `duration` anywhere inside the written value.
+    pub fn toml_write_refusal(&self, env: &Env) -> Option<CompactString> {
+        let mut walk = Walk::new(env);
+        if let Some(why) = walk.toml_root_refusal(self, &mut SmallVec::new()) {
+            return Some(why);
         }
         match walk.unsupported_toml_leaf(self) {
             Some(Typ::Decimal) => Some(CompactString::const_new(

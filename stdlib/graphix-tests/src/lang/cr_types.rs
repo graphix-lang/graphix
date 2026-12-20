@@ -1956,3 +1956,207 @@ run!(
     refused("string does not contain i64");
     FuseExpect::None
 );
+
+run!(
+    two_hop_reads_type_relay_does_not_fix_prematurely_to_bottom,
+    r#"{
+        let f = |v: [i64, error]| 0;
+        let r = str::parse("1");
+        f(r);
+        let x = r$;
+        let g = |z: [(i64, i64), (string, Number)]| 0;
+        g((x, 0));
+        let s: string = x;
+        str::len(s)
+    }"#,
+    refused("a value here is used as i64 and as string");
+    FuseExpect::None
+);
+
+run!(
+    one_hop_reads_type_settled_above_does_not_form_cycle,
+    r#"{
+        let f = |v: [i64, error]| 0;
+        let r = str::parse("1");
+        f(r);
+        let g = |x: [(i64, i64), (string, Number)]| 0;
+        g((r$, 0))
+    }"#,
+    is(Value::I64(0))
+);
+
+run!(
+    settled_from_static_module_refused_in_order_and_map_key,
+    refused("must be Ordered here"),
+    "/test.gx" => "mod m; let result: bool = m::h < m::h",
+    "/test/m.gx" => "let mk = 'f: Function |u: i64| -> ('f, i64) (never(), u); let h = { let a = mk(0); let _: (fn(i64) -> i64, i64) = a; a }"
+);
+
+run!(
+    settled_from_static_module_refused_as_map_key,
+    refused("must be Ordered here"),
+    "/test.gx" => "mod m; let result = { m::h => 1 }",
+    "/test/m.gx" => "let mk = 'f: Function |u: i64| -> ('f, i64) (never(), u); let h = { let a = mk(0); let _: (fn(i64) -> i64, i64) = a; a }"
+);
+
+run!(
+    settled_from_static_module_refused_for_indiscernible_eq,
+    refused("the same runtime form"),
+    "/test.gx" => "mod m; let result: bool = m::h == m::h",
+    "/test/m.gx" => "let mk = 'f: Function |u: i64| -> ('f, i64) (never(), u); let h = { let a = mk(0); let _: (fn(i64) -> i64, i64) = a; let b = mk(0); let _: (fn(string) -> string, i64) = b; select true { true => a, false => b } }"
+);
+
+run!(
+    sealed_module_untagged_rigid_beside_variant_refused_for_json_data,
+    refused("JsonData"),
+    "/test.gx" => "mod m; let result = m::f(42)",
+    "/test/m.gxi" => "val f: fn<'a: Data + JsonData>(['a, `A(i64)]) -> Result<string, json::WriteError>",
+    "/test/m.gx" => "let f = |x| json::write_str(x)"
+);
+
+run!(
+    copy_frozen_preserves_trait_bound_on_union_value,
+    r#"{
+        trait Pair { val same: fn(self, other: self) -> bool };
+        impl Pair for i64 { let same = |a, b| a == b };
+        impl Pair for string { let same = |a, b| a == b };
+        let need = 'a: Pair |x: 'a| { let _ = Pair::same(x, x); x };
+        let f = |b: bool| { let v = select b { true => 1, false => "a" }; need(v) };
+        f(true)
+    }"#,
+    refused("a Pair call over [i64, string] narrows only its self argument");
+    FuseExpect::None
+);
+
+run!(
+    toml_data_bound_check_and_elaboration_agree,
+    r#"{
+        type OnlyToml<'a: TomlData> = 'a;
+        let f = 'a: TomlData |x: 'a| { let y: OnlyToml<'a> = x; y };
+        f(1)
+    }"#,
+    is(Value::I64(1))
+);
+
+run!(
+    defaulted_label_refused_through_typedef_alias_and_union,
+    r#"{
+        type F<'a> = fn(?#k: i64, x: 'a) -> i64;
+        let h: F<i64> = |#k: i64 = 10, x: i64| x + k;
+        let pass = |f: F<i64>| f(3);
+        pass(h)
+    }"#,
+    refused("defaults are only allowed on direct calls");
+    FuseExpect::None
+);
+
+run!(
+    defaulted_label_refused_through_zero_param_typedef_alias,
+    r#"{
+        type F = fn(?#k: i64, x: i64) -> i64;
+        let h: F = |#k: i64 = 10, x: i64| x + k;
+        let pass = |f: F| 0;
+        pass(h)
+    }"#,
+    refused("defaults are only allowed on direct calls");
+    FuseExpect::None
+);
+
+run!(
+    defaulted_label_refused_through_union_param,
+    r#"{
+        let h = |#k: i64 = 10, x: i64| x + k;
+        let pass = |f: [fn(?#k: i64, x: i64) -> i64, null]| 0;
+        pass(h)
+    }"#,
+    refused("defaults are only allowed on direct calls");
+    FuseExpect::None
+);
+
+run!(
+    defaulted_label_refused_through_multi_fn_union_param,
+    r#"{
+        let h = |#k: i64 = 10, x: i64| x + k;
+        let pass = |f: [fn(?#k: i64, x: i64) -> i64, fn(x: string) -> i64]| 0;
+        pass(h)
+    }"#,
+    refused("defaults are only allowed on direct calls");
+    FuseExpect::None
+);
+
+run!(
+    trait_dispatch_accepts_transitive_and_concrete_rigid_bounds,
+    r#"{
+        trait Tr { val m: fn(self) -> i64 };
+        impl Tr for i64 { let m = |x| x + 1 };
+        let f = 'a: 'b, 'b: Tr |x: 'a| Tr::m(x);
+        let g = 'a: i64 |x: 'a| Tr::m(x);
+        f(1) + g(2)
+    }"#,
+    is(Value::I64(5))
+);
+
+run!(
+    trait_impl_heads_overlap_uses_unification_not_subtyping,
+    r#"{
+        trait Tr { val m: fn(self) -> i64 };
+        impl<'x> Tr for ('x, 'x) { let m = |_| 1 };
+        impl Tr for (i64, string) { let m = |_| 2 };
+        Tr::m((1, 2)) + Tr::m((1, "a"))
+    }"#,
+    is(Value::I64(3))
+);
+
+run!(
+    select_binder_missing_required_label_reports_missing_required_argument,
+    r#"{
+        let v: [`Plain(fn(x: i64) -> i64), `WithReq(fn(#d: i64, x: i64) -> i64)] =
+            select true {
+                true => `WithReq(|#d: i64 = 9, x: i64| d + x),
+                false => `Plain(|x: i64| x * 2)
+            };
+        select v {
+            `WithReq(g) => g(#d: 9, 1) + g(1),
+            `Plain(g) => g(1)
+        }
+    }"#,
+    refused("missing required argument #d");
+    FuseExpect::None
+);
+
+run!(
+    dead_arm_refused_on_unannotated_scheme_param_with_upper_bound,
+    r#"{
+        let f = |x| {
+            let _: i64 = x;
+            select x {
+                i64 as n => n,
+                string as _ => 0
+            }
+        };
+        f(1)
+    }"#,
+    refused("will never match");
+    FuseExpect::None
+);
+
+run!(
+    select_byref_compatible_bounds_do_not_drop_coverage,
+    r#"{
+        let f = 'a: &i64 + &mut i64 |x: 'a| select x { &i64 as _ => 1 };
+        let v = 1;
+        f(&mut v)
+    }"#,
+    is(Value::I64(1));
+    FuseExpect::None
+);
+
+run!(
+    select_byref_compatible_bounds_refuses_incomplete_match,
+    r#"{
+        let f = 'a: &i64 + &mut i64 |x: 'a| select x { i64 as _ => 1 };
+        0
+    }"#,
+    refused("missing match cases");
+    FuseExpect::None
+);

@@ -200,3 +200,31 @@ fn a_restored_spec_read_after_its_decoder_dropped_panics() {
     }));
     spec.get_arc();
 }
+
+#[test]
+fn lazy_spec_try_get_arc_and_oob_ordinal_return_pack_error() {
+    use crate::image::{DecodeImage, ImageBuf, ImageEncoder, ImagedSpec, LazySpec};
+    use netidx_core::pack::encode_varint;
+    use std::sync::{OnceLock, Weak};
+
+    let dead = LazySpec::Imaged(Box::new(ImagedSpec {
+        expr: OnceLock::new(),
+        decoder: Weak::new(),
+        ord: 0,
+    }));
+    assert!(dead.try_get_arc().is_err(), "dropped decoder must return PackError");
+
+    // Out-of-bounds object ordinal during LazySpec::decode must return PackError.
+    let mut enc = ImageEncoder::new();
+    let mut heap_buf = ImageBuf::with_capacity(0);
+    let offsets = enc.finish(&mut heap_buf);
+    let mut raw = ImageBuf::with_capacity(0);
+    encode_varint(999, &mut raw); // OOB ordinal
+    let raw_bytes = raw.freeze();
+    let mut dec =
+        crate::image::ImageDecoder::new(enc.counts(), heap_buf.freeze(), offsets)
+            .expect("decoder");
+    let mut slice = &raw_bytes[..];
+    let res = DecodeImage::with(&mut dec, || LazySpec::decode(&mut slice));
+    assert!(res.is_err(), "OOB ordinal must fail LazySpec::decode");
+}

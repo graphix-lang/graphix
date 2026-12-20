@@ -487,3 +487,17 @@ fn await_and_seq_declarations_respected() {
         "let-inline must not inline a declaration into on"
     );
 }
+
+#[test]
+fn let_inline_skips_declared_generic_lambdas() {
+    let explicit_tv = "{ let f = 'a: Any |x: 'a| x; let v = 1; f(v) }";
+    assert!(
+        bodies(explicit_tv, TmKind::LetInline).iter().all(|b| b.contains("let f =")),
+        "let-inline must not inline a lambda with explicit type variable constraints"
+    );
+    let param_tv = "{ let f = |x: 'a| x; let v = 1; f(v) }";
+    assert!(
+        bodies(param_tv, TmKind::LetInline).iter().all(|b| b.contains("let f =")),
+        "let-inline must not inline a lambda with explicit parameter type variable"
+    );
+}

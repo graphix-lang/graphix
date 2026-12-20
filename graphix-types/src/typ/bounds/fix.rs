@@ -1444,12 +1444,21 @@ impl Solving {
                     })),
             };
         }
-        match crate::typ::sub::holds_sealed(env, b, t)? {
-            true => Ok(()),
-            false => bail!(
-                "the body needs {t} to be {b}, which the bounds of the signature's \
-                 variables do not say"
-            ),
+        match self.sealed {
+            true => match crate::typ::sub::holds_sealed(env, b, t)? {
+                true => Ok(()),
+                false => bail!(
+                    "the body needs {t} to be {b}, which the bounds of the signature's \
+                     variables do not say"
+                ),
+            },
+            false => match crate::typ::sub::holds_sealed_defer_rigid(env, b, t)? {
+                true => Ok(()),
+                false => bail!(
+                    "the body needs {t} to be {b}, which the bounds of the signature's \
+                     variables do not say"
+                ),
+            },
         }
     }
 
@@ -1508,6 +1517,16 @@ impl Solving {
                         }
                     }
                 }
+            }
+            if bounds.contains(&Type::Bound(Bound::Data))
+                && bounds.contains(&Type::Bound(Bound::TomlData))
+                && let Some(why) = t.toml_write_refusal(env)
+            {
+                let named = match name.starts_with('_') {
+                    true => format_compact!("TomlData"),
+                    false => format_compact!("'{name}: TomlData"),
+                };
+                bail!("{named} refuses {t}: {why}")
             }
             return Ok(());
         }
@@ -1947,6 +1966,11 @@ impl Solving {
             for l in w.cell_lower().iter() {
                 if let Some(prev) = open(&shallow(l)) {
                     work.push(prev.clone());
+                }
+            }
+            for f in feeders(&w) {
+                if !quantified(&f) {
+                    work.push(f);
                 }
             }
         }

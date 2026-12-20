@@ -704,7 +704,7 @@
 0	soak-nov26a-nov2026/02_read_of_a_function_over_a_binding_nothing_reaches.gx
 1	soak-nov26a-nov2026/03_strip_over_a_parameter_of_a_function_written_in_place.gx
 0	soak-nov26a-nov2026/04_strip_over_a_parameter_of_a_function_a_let_names.gx
-2	soak-nov26a-nov2026/05_seq_call_with_an_argument_that_is_no_value.gx
+0	soak-nov26a-nov2026/05_seq_call_with_an_argument_that_is_no_value.gx
 0	soak-nov26b-nov2026/01_writable_place_through_a_dereference.gx
 4	soak-nov26b-nov2026/02_seq_triggered_by_a_binding_nothing_reaches.gx
 0	soak-nov26b-nov2026/03_struct_pattern_field_an_argument_lacks.gx

@@ -985,6 +985,8 @@ pub struct Solving {
     unifying: bool,
     /// `(cell_addr, use)` currently being watched (cycle guard for [`Self::apply`]).
     watching: SmallVec<[(usize, Use); 4]>,
+    /// Cached whether a typedef's own body contains a defaulted label (`?#`).
+    def_default_label: LPooled<AHashMap<super::TypeDefId, bool>>,
     /// Writes into cells owned by an enclosing arena ([`Kept`]), replayed at [`absorb`].
     kept: Vec<(TVar, Kept)>,
 }
@@ -2303,6 +2305,7 @@ impl Solving {
             asked,
             unifying: _,
             watching: _,
+            def_default_label: _,
             mut kept,
         } = task;
         let select_base = self.selects.len();

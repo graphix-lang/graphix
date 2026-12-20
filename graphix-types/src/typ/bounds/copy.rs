@@ -890,6 +890,9 @@ impl Solving {
             if judged {
                 self.judged.push(n.clone())
             }
+            if !known(&v, |k| k.left.is_empty()) {
+                self.copied.push(v.clone());
+            }
             copies.insert(a, n);
         }
     }
@@ -1053,6 +1056,9 @@ impl Solving {
                 });
                 if is_judged {
                     judged.push(n.clone());
+                }
+                if !slot.left.is_empty() {
+                    copied_schemes.push((cur.graph.clone(), cur.slot));
                 }
                 copies.insert(addr, n.clone());
                 return n;

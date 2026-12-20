@@ -1033,9 +1033,26 @@ impl CompileCtx {
         self.attr_census.lock().extend(attr_census.into_inner());
         self.attr_dispatched.lock().extend(attr_dispatched.into_inner());
         self.attr_absorbed.lock().extend(attr_absorbed.into_inner());
+        self.merge_deferred(pending_refs, discarded, pending_joins);
+        profile.join();
+        self.fusion.join(fusion);
+    }
+
+    /// Take back only the deferred runtime bookkeeping (`pending_refs`,
+    /// `discarded`, `pending_joins`) from a failed compile task so tearing down
+    /// any nodes already attached to the parent unregisters their refs cleanly.
+    pub(crate) fn join_deferred(&mut self, fork: Self) {
+        self.merge_deferred(fork.pending_refs, fork.discarded, fork.pending_joins);
+    }
+
+    fn merge_deferred(
+        &mut self,
+        mut pending_refs: AHashMap<(BindId, prune::Reader), usize>,
+        mut discarded: Vec<(Discarded, Option<prune::BoundaryRef>)>,
+        pending_joins: Vec<(BindId, BindId)>,
+    ) {
         // neither order matters: the larger side is kept and the smaller
         // merged in, so nested forks copy each entry a bounded number of times
-        let (mut pending_refs, mut discarded) = (pending_refs, discarded);
         if pending_refs.len() > self.pending_refs.len() {
             mem::swap(&mut pending_refs, &mut self.pending_refs);
         }
@@ -1047,8 +1064,6 @@ impl CompileCtx {
         }
         self.discarded.extend(discarded);
         self.pending_joins.extend(pending_joins);
-        profile.join();
-        self.fusion.join(fusion);
     }
 
     /// Record that `top_id` reads `id`: the runtime is told at the next

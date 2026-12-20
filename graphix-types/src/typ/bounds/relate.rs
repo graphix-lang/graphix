@@ -359,16 +359,53 @@ pub(super) fn stands_for(env: &Env, t: &Type) -> Result<Type> {
     Ok(t)
 }
 
-/// Whether `t` contains any function type with a defaulted label (`?#`),
-/// expanding typedef references. Keeps decided ground `b.contains(&a)` from
-/// bypassing `fn_below`'s refusal of higher-order defaulted labels.
-fn has_default_label(env: &Env, t: &Type) -> bool {
-    fn walk(
+/// Cached check on [`Solving`] for whether a type contains any function type
+/// with a defaulted label (`?#`), expanding typedef references. Keeps decided
+/// ground fast paths from bypassing `fn_below`'s refusal of higher-order
+/// defaulted labels while amortizing typedef-chain walks to O(1) per def.
+impl Solving {
+    fn has_default_label(&mut self, env: &Env, t: &Type) -> bool {
+        match t {
+            Type::Primitive(_)
+            | Type::Bottom
+            | Type::Any
+            | Type::Bound(_)
+            | Type::Param(_)
+            | Type::Rigid(_)
+            | Type::Local(_)
+            | Type::Hole => return false,
+            Type::TVar(tv) if tv.binding().is_none() => return false,
+            Type::Ref(tr) if tr.params.is_empty() => {
+                if let Some(def) = tr.resolve_peek(env)
+                    && let Some(&cached) = self.def_default_label.get(&def.def_key())
+                {
+                    return cached;
+                }
+            }
+            _ => (),
+        }
+        let mut nodes: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut cells: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut active_refs: SmallVec<[crate::typ::TypeDefId; 4]> = SmallVec::new();
+        let mut cycle = false;
+        self.has_default_label_walk(
+            env,
+            t,
+            &mut nodes,
+            &mut cells,
+            &mut active_refs,
+            &mut cycle,
+        )
+    }
+
+    fn has_default_label_walk(
+        &mut self,
         env: &Env,
         t: &Type,
         nodes: &mut AHashSet<usize>,
         cells: &mut AHashSet<usize>,
-        refs: &mut AHashSet<crate::typ::TypeDefId>,
+        active_refs: &mut SmallVec<[crate::typ::TypeDefId; 4]>,
+        hit_cycle: &mut bool,
     ) -> bool {
         ensure_sufficient(|| {
             if let Some(addr) = node_addr(t)
@@ -377,39 +414,123 @@ fn has_default_label(env: &Env, t: &Type) -> bool {
                 return false;
             }
             match t {
-                Type::Primitive(_) | Type::Bottom | Type::Any | Type::Bound(_) => false,
+                Type::Primitive(_)
+                | Type::Bottom
+                | Type::Any
+                | Type::Bound(_)
+                | Type::Param(_)
+                | Type::Rigid(_)
+                | Type::Local(_)
+                | Type::Hole => false,
                 Type::TVar(tv) => {
                     if !cells.insert(tv.cell_addr()) {
                         return false;
                     }
-                    tv.binding().is_some_and(|b| walk(env, &b, nodes, cells, refs))
+                    tv.binding().is_some_and(|b| {
+                        self.has_default_label_walk(
+                            env,
+                            &b,
+                            nodes,
+                            cells,
+                            active_refs,
+                            hit_cycle,
+                        )
+                    })
                 }
                 Type::Fn(ft) => {
                     ft.args.iter().any(|a| a.has_default())
-                        || ft.args.iter().any(|a| walk(env, &a.typ, nodes, cells, refs))
-                        || ft
-                            .vargs
-                            .as_ref()
-                            .is_some_and(|v| walk(env, v, nodes, cells, refs))
-                        || walk(env, &ft.rtype, nodes, cells, refs)
-                        || walk(env, &ft.throws, nodes, cells, refs)
+                        || ft.args.iter().any(|a| {
+                            self.has_default_label_walk(
+                                env,
+                                &a.typ,
+                                nodes,
+                                cells,
+                                active_refs,
+                                hit_cycle,
+                            )
+                        })
+                        || ft.vargs.as_ref().is_some_and(|v| {
+                            self.has_default_label_walk(
+                                env,
+                                v,
+                                nodes,
+                                cells,
+                                active_refs,
+                                hit_cycle,
+                            )
+                        })
+                        || self.has_default_label_walk(
+                            env,
+                            &ft.rtype,
+                            nodes,
+                            cells,
+                            active_refs,
+                            hit_cycle,
+                        )
+                        || self.has_default_label_walk(
+                            env,
+                            &ft.throws,
+                            nodes,
+                            cells,
+                            active_refs,
+                            hit_cycle,
+                        )
                 }
                 Type::Ref(tr) => {
-                    if tr.params.iter().any(|p| walk(env, p, nodes, cells, refs)) {
+                    if tr.params.iter().any(|p| {
+                        self.has_default_label_walk(
+                            env,
+                            p,
+                            nodes,
+                            cells,
+                            active_refs,
+                            hit_cycle,
+                        )
+                    }) {
                         return true;
                     }
                     let Some(def) = tr.resolve_peek(env) else {
                         return false;
                     };
-                    if !refs.insert(def.def_key()) {
+                    let key = def.def_key();
+                    if let Some(&cached) = self.def_default_label.get(&key) {
+                        return cached;
+                    }
+                    if active_refs.contains(&key) {
+                        *hit_cycle = true;
                         return false;
                     }
-                    walk(env, def.typ(), nodes, cells, refs)
+                    active_refs.push(key);
+                    let mut sub_cycle = false;
+                    let found = self.has_default_label_walk(
+                        env,
+                        def.typ(),
+                        nodes,
+                        cells,
+                        active_refs,
+                        &mut sub_cycle,
+                    );
+                    active_refs.pop();
+                    if found || !sub_cycle {
+                        self.def_default_label.insert(key, found);
+                    } else {
+                        *hit_cycle = true;
+                    }
+                    found
                 }
                 _ => {
                     let mut hit = false;
                     t.for_each_child(&mut |c| {
-                        if !hit && walk(env, c, nodes, cells, refs) {
+                        if !hit
+                            && self.has_default_label_walk(
+                                env,
+                                c,
+                                nodes,
+                                cells,
+                                active_refs,
+                                hit_cycle,
+                            )
+                        {
                             hit = true;
                         }
                     });
@@ -418,13 +539,6 @@ fn has_default_label(env: &Env, t: &Type) -> bool {
             }
         })
     }
-    if matches!(t, Type::Primitive(_) | Type::Bottom | Type::Any | Type::Bound(_)) {
-        return false;
-    }
-    let mut nodes: LPooled<AHashSet<usize>> = LPooled::take();
-    let mut cells: LPooled<AHashSet<usize>> = LPooled::take();
-    let mut refs: LPooled<AHashSet<crate::typ::TypeDefId>> = LPooled::take();
-    walk(env, t, &mut nodes, &mut cells, &mut refs)
 }
 
 /// Hold each open cell `t` passes to a typedef's bounded parameter to the
@@ -1467,7 +1581,7 @@ impl SubMode for Solving {
             && (self.deriving
                 || self.decl_sig
                 || self.unfolding.is_empty()
-                || !has_default_label(env, a))
+                || !self.has_default_label(env, a))
         {
             self.track_open_non_generic(a);
             return Ok(Some(()));
@@ -1520,7 +1634,7 @@ impl SubMode for Solving {
             && !a.has_unbound()
             && !b.has_unbound()
             && (self.deriving
-                || (!has_default_label(env, a) && !has_default_label(env, b)))
+                || (!self.has_default_label(env, a) && !self.has_default_label(env, b)))
         {
             return match sub::holds(env, b, a)? {
                 true => Ok(Some(())),
@@ -1555,7 +1669,9 @@ impl SubMode for Solving {
                 let mut xs_rem: SmallVec<[Type; 4]> = SmallVec::new();
                 for x in xs.iter().map(shallow) {
                     if ys_seen.contains(&x)
-                        && (self.deriving || self.decl_sig || !has_default_label(env, &x))
+                        && (self.deriving
+                            || self.decl_sig
+                            || !self.has_default_label(env, &x))
                     {
                         self.track_open_non_generic(&x);
                     } else {
@@ -1647,7 +1763,7 @@ impl SubMode for Solving {
                             let sx = stood(x);
                             let allow_fast = self.deriving
                                 || self.decl_sig
-                                || !has_default_label(env, x);
+                                || !self.has_default_label(env, x);
                             if allow_fast
                                 && ((is_ref && seen.contains(x))
                                     || shapes.contains(&shallow(&sx)))
@@ -1682,7 +1798,9 @@ impl SubMode for Solving {
             let mut xs_rem: SmallVec<[Type; 4]> = SmallVec::new();
             for x in xs.iter().map(shallow) {
                 if ys_seen.contains(&x)
-                    && (self.deriving || self.decl_sig || !has_default_label(env, &x))
+                    && (self.deriving
+                        || self.decl_sig
+                        || !self.has_default_label(env, &x))
                 {
                     self.track_open_non_generic(&x);
                 } else {
@@ -1725,7 +1843,9 @@ impl SubMode for Solving {
                     other => expanded.contains(other),
                 };
                 if direct
-                    && (self.deriving || self.decl_sig || !has_default_label(env, &x))
+                    && (self.deriving
+                        || self.decl_sig
+                        || !self.has_default_label(env, &x))
                 {
                     self.track_open_non_generic(&x);
                 } else {
@@ -1861,7 +1981,7 @@ impl SubMode for Solving {
         };
         let allow_fast = self.deriving
             || self.decl_sig
-            || (!has_default_label(env, a) && !has_default_label(env, b));
+            || (!self.has_default_label(env, a) && !self.has_default_label(env, b));
         if (allow_fast && members_set.contains(a))
             || members.iter().any(|m| matches!(m, Type::Any))
             || (matches!(a, Type::Error(_)) && primitive(Typ::Error))
@@ -1988,14 +2108,15 @@ impl SubMode for Solving {
     }
 
     fn unfolded(&mut self, env: &Env, a: &Type, b: &Type) -> SubResult {
-        if let (Type::Ref(ra), Type::Ref(rb)) = (a, b)
-            && (self.deriving
+        if let (Type::Ref(ra), Type::Ref(rb)) = (a, b) {
+            let allow_fast = self.deriving
                 || self.decl_sig
-                || (!has_default_label(env, a) && !has_default_label(env, b)))
-        {
+                || (!self.has_default_label(env, a) && !self.has_default_label(env, b));
             let prev_decl = self.decl_sig;
-            if sub::unfolded_variance(self, env, ra, rb, self.deriving, false)?.is_some()
-            {
+            let matched =
+                sub::unfolded_variance(self, env, ra, rb, self.deriving, false)?
+                    .is_some();
+            if matched && allow_fast {
                 self.decl_sig = false;
                 return Ok(());
             }

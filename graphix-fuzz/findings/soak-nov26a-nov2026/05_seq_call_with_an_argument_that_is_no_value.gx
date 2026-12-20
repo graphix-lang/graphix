@@ -1,7 +1,7 @@
-// A must-reject leak that was the family's (soak nov26a, function-bound): a
-// seq gathers a call's arguments into one value and selects over it, and a
-// `never()` among them makes that no value, so nothing reaches the callee
-// and its `Function` bound is asked of nothing. The same call outside a seq
-// is refused "i64 must be Function here".
-// Expected trace (both engines): 0.
+// expect: reject
+// A seq gathers a call's arguments into one value and selects over it; a
+// `never()` among them makes that no value, so nothing reaches `queuefn`'s
+// `Function`-bounded parameter and `qf(7)` does not synthesize a bogus upper
+// bound for a non-parameter callee, refusing it with a `Function` annotation
+// error.
 { let step = seq { 1; { let qf = queuefn(#clock: never(), 1); qf(7) } }; 0 }

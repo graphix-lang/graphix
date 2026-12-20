@@ -1314,3 +1314,42 @@ run!(
     );
     FuseExpect::Jit
 );
+
+run!(
+    stateless_list_fold_does_not_execute_callback_on_tainted_list,
+    r#"{
+        let x: i64 = never();
+        let raised = false;
+        let _ = {
+            catch(e) raised <- e ~ true;
+            #[native] {
+                let l = [<x, 1>];
+                list::fold(l, 0, |acc, _| {
+                    let e: Result<i64, `Boom> = error(`Boom);
+                    acc + e?
+                })
+            }
+        };
+        let t = sys::time::after_idle(duration:10.ms, null);
+        t ~ raised
+    }"#,
+    is(Value::Bool(false));
+    FuseExpect::Jit
+);
+
+run!(
+    bound_key_distinguishes_captured_callees_in_deferred_collections,
+    r#"{
+        let mk = |f: fn(i64) -> i64| |xs: Array<i64>| #[native] array::map(xs, |x| f(x));
+        let add1 = |x: i64| x + 1;
+        let mul10 = |x: i64| x * 10;
+        let g1 = mk(add1);
+        let g2 = mk(mul10);
+        (g1([1, 2, 3]), g2([1, 2, 3]))
+    }"#,
+    |v: Result<&Value>| matches!(
+        v,
+        Ok(v) if v.to_string() == "[[i64:2, i64:3, i64:4], [i64:10, i64:20, i64:30]]"
+    );
+    FuseExpect::None
+);

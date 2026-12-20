@@ -746,7 +746,7 @@ run!(
 // is itself a `Keep`.
 run!(
     filter_map_generic_bare_value_refused,
-    refused("type mismatch [null, `Keep('b: _)] does not contain 'x: unbound"),
+    refused("type mismatch [null, `Keep('b: unbound)] does not contain 'x: unbound"),
     "/test.gx" => r#"
         let f = |a: Array<'x>| -> Array<'x> array::filter_map(a, |x| x);
         let result = f([`Keep(1), `Keep(2)])

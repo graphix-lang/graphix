@@ -1340,3 +1340,217 @@ fn refutable_open_array_select_requires_fallback_and_preserves_type_test_soundne
         "expected missing match cases, got: {err}"
     );
 }
+
+#[test]
+fn narrow_preserves_byref_abstract_and_fn_under_false_test() {
+    use crate::{
+        expr::ModPath,
+        typ::{AbstractId, Mutability},
+    };
+
+    let (env, _) = typed(&[("I", "i64")], "null");
+    let s = Solving::default();
+
+    // &i64 + &mut i64 => &mut i64 (must not collapse to Bottom under test = false)
+    let sh = Type::ByRef(Mutability::Shared, TypArc::new(parsed(&env, "i64")));
+    let mt = Type::ByRef(Mutability::Mut, TypArc::new(parsed(&env, "i64")));
+    let meet_ref = s.both(&env, false, &sh, &mt);
+    assert!(!matches!(meet_ref, Type::Bottom), "got {meet_ref}");
+
+    // W<i64> + W<I> => W<i64> (invariant abstract with compatible arg)
+    let wid = AbstractId::of(&ModPath::root(), "W");
+    let wi64 =
+        Type::Abstract { id: wid, params: TypSlice::from_iter([parsed(&env, "i64")]) };
+    let wi = Type::Abstract { id: wid, params: TypSlice::from_iter([parsed(&env, "I")]) };
+    let meet_abs = s.both(&env, false, &wi64, &wi);
+    assert!(!matches!(meet_abs, Type::Bottom), "got {meet_abs}");
+
+    // fn([i64, string]) -> i64 + fn(i64) -> [i64, string] must not collapse to Bottom
+    let f1 = parsed(&env, "fn([i64, string]) -> i64");
+    let f2 = parsed(&env, "fn(i64) -> [i64, string]");
+    let meet_fn = s.both(&env, false, &f1, &f2);
+    assert!(!matches!(meet_fn, Type::Bottom), "got {meet_fn}");
+}
+
+#[test]
+fn product_preserves_array_lengths_and_abstract_payload_rem() {
+    use crate::{expr::ModPath, typ::AbstractId};
+    use std::sync::OnceLock;
+    use triomphe::Arc;
+
+    let (env, _) = typed(&[], "null");
+    let mut s = Solving::default();
+    let (x, tx) = var("x");
+    s.track(&x);
+    let pair = parsed(&env, "(Array<i64>, bool)");
+    let id = s.select(
+        vec![
+            Arm {
+                pat: Pat::Tuple(
+                    None,
+                    vec![
+                        Pat::Elems { all: None, list: false, elems: vec![], open: None },
+                        Pat::Bool(None, true),
+                    ],
+                ),
+                guarded: false,
+            },
+            Arm {
+                pat: Pat::Tuple(
+                    None,
+                    vec![
+                        Pat::Elems { all: None, list: false, elems: vec![], open: None },
+                        Pat::Bool(None, false),
+                    ],
+                ),
+                guarded: false,
+            },
+            Arm {
+                pat: Pat::Tuple(
+                    None,
+                    vec![
+                        Pat::ElemsPrefix {
+                            all: None,
+                            list: false,
+                            elems: vec![Pat::Any(None)],
+                            tail: None,
+                        },
+                        Pat::Any(None),
+                    ],
+                ),
+                guarded: false,
+            },
+        ],
+        ArcStr::from("product_array_lengths"),
+    );
+    s.watch(&env, &tx, Use::Select(id)).unwrap();
+    s.constrain(&env, &pair, &tx).unwrap();
+    s.finish(&env).unwrap();
+
+    // Abstract payload remainder inside a tuple product
+    let mut env2 = env.clone();
+    let wid = AbstractId::of(&ModPath::root(), "W2");
+    let rep_t = parsed(&env2, "[`A(i64), `B]");
+    env2.abstract_reps.insert(
+        wid,
+        Arc::new(crate::env::AbstractRep {
+            scope: ModPath::root(),
+            name: ArcStr::from("W2"),
+            params: Arc::from_iter([]),
+            rep: rep_t,
+            public: true,
+            named: Arc::new(OnceLock::new()),
+            ephemeral: None,
+        }),
+    );
+    let w = Type::Abstract { id: wid, params: TypSlice::default() };
+    let w_pair = Type::Tuple(TypSlice::from_iter([w.clone(), parsed(&env2, "bool")]));
+    let mut s = Solving::default();
+    let (y, ty) = var("y");
+    s.track(&y);
+    let id = s.select(
+        vec![
+            Arm {
+                pat: Pat::Tuple(
+                    None,
+                    vec![
+                        Pat::Abs(
+                            None,
+                            wid,
+                            Box::new(Pat::Variant(
+                                None,
+                                ArcStr::from("A"),
+                                vec![Pat::Any(None)],
+                            )),
+                        ),
+                        Pat::Bool(None, true),
+                    ],
+                ),
+                guarded: false,
+            },
+            Arm {
+                pat: Pat::Tuple(
+                    None,
+                    vec![
+                        Pat::Abs(
+                            None,
+                            wid,
+                            Box::new(Pat::Variant(
+                                None,
+                                ArcStr::from("A"),
+                                vec![Pat::Any(None)],
+                            )),
+                        ),
+                        Pat::Bool(None, false),
+                    ],
+                ),
+                guarded: false,
+            },
+            Arm {
+                pat: Pat::Tuple(
+                    None,
+                    vec![
+                        Pat::Abs(
+                            None,
+                            wid,
+                            Box::new(Pat::Variant(None, ArcStr::from("B"), vec![])),
+                        ),
+                        Pat::Any(None),
+                    ],
+                ),
+                guarded: false,
+            },
+        ],
+        ArcStr::from("product_abstract_payload"),
+    );
+    s.watch(&env2, &ty, Use::Select(id)).unwrap();
+    s.constrain(&env2, &w_pair, &ty).unwrap();
+    s.finish(&env2).unwrap();
+}
+
+#[test]
+fn array_of_empty_product_is_exhaustive_on_empty_arm() {
+    let (env, _) = typed(&[], "null");
+    let mut s = Solving::default();
+    let (x, tx) = var("x");
+    s.track(&x);
+    let arr_empty_prod = Type::Array(TypArc::new(Type::Tuple(TypSlice::from_iter([
+        parsed(&env, "i64"),
+        Type::Bottom,
+    ]))));
+    let id = s.select(
+        vec![Arm {
+            pat: Pat::Elems { all: None, list: false, elems: vec![], open: None },
+            guarded: false,
+        }],
+        ArcStr::from("array_empty_prod"),
+    );
+    s.watch(&env, &tx, Use::Select(id)).unwrap();
+    s.constrain(&env, &arr_empty_prod, &tx).unwrap();
+    s.finish(&env).unwrap();
+}
+
+#[test]
+fn no_error_bound_strips_errors_on_within_rem() {
+    use crate::typ::Bound;
+
+    let (env, _) = typed(&[], "null");
+    let mut s = Solving::default();
+    let r = Type::Rigid(RigidRef::single(
+        ArcStr::from("a"),
+        [parsed(&env, "[i64, Error<`E>]"), Type::Bound(Bound::NoError)],
+        [],
+        Level::Def { depth: 1, owner: LambdaId::new() },
+        true,
+        0,
+    ));
+    let id = s.select(
+        vec![Arm {
+            pat: Pat::Test(parsed(&env, "i64"), Box::new(Pat::Any(None))),
+            guarded: false,
+        }],
+        ArcStr::from("no_error_within"),
+    );
+    s.watch(&env, &r, Use::Select(id)).unwrap();
+    s.finish(&env).unwrap();
+}

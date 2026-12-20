@@ -3810,7 +3810,7 @@ run!(select_of_optional_defaults_of_two_types, r#"{
     let o2 = select j { 0 => |#d = "q", x: i64| cast<string>(d)$, _ => null };
     let o = select i { 0 => o1, _ => o2 };
     select o { null as _ => "n", f => f(7) }
-}"#, refused("defaults are only allowed on direct calls"); FuseExpect::None);
+}"#, prints("\"1\""); FuseExpect::None);
 
 // A lambda beside a declared variable's optional callback takes the
 // variable; one of a concrete type beside it is no one function.

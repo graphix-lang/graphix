@@ -3893,3 +3893,36 @@ run!(
 }"#,
     prints("[[i64:0, i64:42], [i64:2, i64:42], [i64:3, i64:42]]")
 );
+
+run!(
+    static_module_compile_before_typecheck_does_not_leak_dangling_cells,
+    is(Value::I64(2)),
+    "/test.gx" => "let f = |x: 'a| x; mod m; let result = f(1) + m::v",
+    "/test/m.gxi" => "val v: i64",
+    "/test/m.gx" => "let w = 1; w <- 2; let v = w"
+);
+
+run!(
+    dynamic_collection_on_never_does_not_leak_unzonked_element_types,
+    r#"{
+        let dummy_map = |a, g| [];
+        let fm = select true { true => array::map, false => dummy_map };
+        let rm = fm(never(), |x| 1);
+        let dummy_fold = |a, init, g| init;
+        let ff = select true { true => array::fold, false => dummy_fold };
+        let rf = ff(never(), 0, |acc, x| acc + 1);
+        any(array::len(rm), rf, 42)
+    }"#,
+    is(Value::I64(42));
+    FuseExpect::None
+);
+
+run!(
+    calling_never_directly_compiles_and_runs_without_panic,
+    r#"{
+        let r = never()(1, 2);
+        any(r, 7)
+    }"#,
+    is(Value::I64(7));
+    FuseExpect::None
+);

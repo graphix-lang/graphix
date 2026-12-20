@@ -477,7 +477,7 @@ impl CallSite {
         if res.is_ok() {
             ctx.join(task);
         } else {
-            ctx.discarded.extend(task.discarded);
+            ctx.join_deferred(task);
         }
         res
     }

@@ -639,6 +639,20 @@ impl Solving {
                         self.hold_declared_in(env, &dt, p, Some(&declared))
                             .map_err(|e| self.placed_at(v, e))?;
                     }
+                    if predicates.contains(&Type::Bound(Bound::Data))
+                        && predicates.contains(&Type::Bound(Bound::TomlData))
+                        && let Some(why) = dt.toml_write_refusal(env)
+                    {
+                        let named = match v.name.starts_with('_') {
+                            true => compact_str::format_compact!("TomlData"),
+                            false => {
+                                compact_str::format_compact!("'{}: TomlData", v.name)
+                            }
+                        };
+                        return Err(
+                            self.placed_at(v, anyhow!("{named} refuses {dt}: {why}"))
+                        );
+                    }
                 }
             }
         }

@@ -767,15 +767,7 @@ pub(crate) fn relate_fn_core<M: SubMode>(
                             m.sub(env, &given, &wanted)?;
                         }
                     }
-                    Some((_, ga)) => {
-                        m.sub(env, &ga.typ, &fa.typ)?;
-                        if let (Some(given), Some(wanted)) =
-                            (fa.kind.default(), ga.kind.default())
-                        {
-                            let (given, wanted) =
-                                (given.of(&fa.typ).clone(), wanted.of(&ga.typ).clone());
-                            m.sub(env, &given, &wanted)?;
-                        }
+                    Some(_) => {
                         return Err(anyhow!(
                             "a function with defaulted label ?#{name} cannot be \
                              passed through a function type with optional ?#{name}: \
@@ -833,6 +825,20 @@ pub fn holds_fn(env: &Env, sup: &FnType, sub: &FnType) -> Result<bool> {
 pub fn holds_sealed(env: &Env, sup: &Type, sub: &Type) -> Result<bool> {
     let mut d = Decided::new(env);
     d.sealed = true;
+    d.check(sub, sup)
+}
+
+/// [`holds_sealed`] for an unsealed local lambda body check, where an untagged
+/// rigid variable beside tagged union members under `JsonData`/`TomlData` is
+/// deferred to each call site.
+pub(crate) fn holds_sealed_defer_rigid(
+    env: &Env,
+    sup: &Type,
+    sub: &Type,
+) -> Result<bool> {
+    let mut d = Decided::new(env);
+    d.sealed = true;
+    d.defer_rigid_untagged = true;
     d.check(sub, sup)
 }
 
@@ -990,6 +996,7 @@ struct Decided<'e> {
     relied: usize,
     invariant: bool,
     sealed: bool,
+    defer_rigid_untagged: bool,
     expansions: LPooled<AHashMap<Side, Option<Type>>>,
     steps: LPooled<AHashMap<(Option<TypeDefId>, Option<TypeDefId>), usize>>,
     set_index: Option<(
@@ -1099,6 +1106,7 @@ impl<'e> Decided<'e> {
             relied: NONE,
             invariant: false,
             sealed: false,
+            defer_rigid_untagged: false,
             expansions: LPooled::take(),
             idents: LPooled::take(),
             keep: LPooled::take(),
@@ -1970,7 +1978,11 @@ impl SubMode for Decided<'_> {
                 t.discernible(env, true) && check_fixed_vars(env, p, t, rigid)?
             }
             Bound::JsonData | Bound::TomlData => {
-                t.text_refusal(env).is_none() && check_fixed_vars(env, p, t, rigid)?
+                let refusal = match self.defer_rigid_untagged {
+                    true => t.text_refusal_defer_rigid(env),
+                    false => t.text_refusal(env),
+                };
+                refusal.is_none() && check_fixed_vars(env, p, t, rigid)?
             }
         };
         if ok { Ok(()) } else { Err(SubErr::Mismatch) }
