@@ -470,6 +470,10 @@ impl ImageDecoder {
         self.objects.get(ord as usize)?.as_ref().and_then(T::of).cloned()
     }
 
+    pub fn has_object(&self, ord: u32) -> bool {
+        (ord as usize) < self.offsets.len()
+    }
+
     fn domains()
     -> [(&'static std::sync::atomic::AtomicU64, &'static std::sync::atomic::AtomicU64); 4]
     {

@@ -204,12 +204,12 @@ pub fn scope_decode(buf: &mut impl Buf) -> Result<Scope, PackError> {
 }
 
 /// Run `f` against `decoder` outside any compile task, reusing the active
-/// thread-local decoder when already inside one.
+/// thread-local decoder when already inside one for the same image.
 pub(crate) fn decode_lazy_with<T>(
     decoder: &sync::Weak<Mutex<ImageDecoder>>,
     f: impl FnOnce() -> Result<T, PackError>,
 ) -> Result<Option<T>, PackError> {
-    if decoding(|_| ()).is_some() {
+    if decoding(|d| d.shared().ptr_eq(decoder)).unwrap_or(false) {
         return f().map(Some);
     }
     let Some(decoder) = decoder.upgrade() else {
@@ -227,6 +227,18 @@ pub(crate) struct ImagedSpec {
 }
 
 impl ImagedSpec {
+    fn try_get_arc(&self) -> Result<&Arc<Expr>, PackError> {
+        if let Some(expr) = self.expr.get() {
+            return Ok(expr);
+        }
+        let expr = match decode_lazy_with(&self.decoder, || expr_at(self.ord))? {
+            Some(expr) => Arc::new(expr),
+            None => return Err(PackError::InvalidFormat),
+        };
+        let _ = self.expr.set(expr);
+        Ok(self.expr.get().expect("just initialized"))
+    }
+
     fn get_arc(&self) -> &Arc<Expr> {
         self.expr.get_or_init(|| {
             match decode_lazy_with(&self.decoder, || expr_at(self.ord)) {
@@ -254,8 +266,17 @@ pub(crate) enum LazySpec {
 impl LazySpec {
     pub(crate) fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
         let ord = object_ref(buf)?;
-        let decoder = decoding(|d| d.shared()).ok_or(PackError::InvalidFormat)?;
+        let decoder = decoding(|d| d.has_object(ord).then(|| d.shared()))
+            .flatten()
+            .ok_or(PackError::InvalidFormat)?;
         Ok(Self::Imaged(Box::new(ImagedSpec { expr: OnceLock::new(), decoder, ord })))
+    }
+
+    pub(crate) fn try_get_arc(&self) -> Result<&Arc<Expr>, PackError> {
+        match self {
+            Self::Ready(e) => Ok(e),
+            Self::Imaged(s) => s.try_get_arc(),
+        }
     }
 
     pub(crate) fn get_arc(&self) -> &Arc<Expr> {

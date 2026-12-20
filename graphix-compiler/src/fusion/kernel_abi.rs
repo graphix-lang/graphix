@@ -792,9 +792,8 @@ impl TypeFp {
                     r.id().hash(&mut h);
                     (h.finish(), false)
                 }
-                Type::Scheme(sr) => {
+                Type::Scheme(_) => {
                     22u8.hash(&mut h);
-                    sr.id().hash(&mut h);
                     (h.finish(), false)
                 }
                 Type::Local(slot) => {

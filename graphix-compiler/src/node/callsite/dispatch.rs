@@ -1114,13 +1114,20 @@ impl Update for CallNode {
                     let mut changed = false;
                     let mut out = ahash::AHashMap::with_capacity(copies.len());
                     for (&k, t) in copies.iter() {
+                        let nk = match memo.remap_slot_addr(k) {
+                            Some(na) => {
+                                changed = true;
+                                na
+                            }
+                            None => k,
+                        };
                         match t.zonk_with(memo) {
                             Some(z) => {
                                 changed = true;
-                                out.insert(k, z);
+                                out.insert(nk, z);
                             }
                             None => {
-                                out.insert(k, t.clone());
+                                out.insert(nk, t.clone());
                             }
                         }
                     }

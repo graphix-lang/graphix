@@ -265,7 +265,8 @@ impl FoldSrc {
         let header = cx.b.create_block();
         let body = cx.b.create_block();
         let exit = cx.b.create_block();
-        cx.b.ins().jump(header, &[]);
+        let tainted = is_tainted(cx.b, list.disc);
+        cx.b.ins().brif(tainted, exit, &[], header, &[]);
         cx.b.switch_to_block(header);
         let cur = cx.b.use_var(cell);
         // the cell after this slot's, or 0 past the last

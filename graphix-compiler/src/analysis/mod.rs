@@ -380,6 +380,10 @@ fn is_callback_formal(ft: &FnType, formal: &Type, env: &Env) -> bool {
         match t {
             Type::Fn(_) => true,
             Type::Bound(b) => matches!(b, Bound::Function),
+            Type::Settled(s) => walk(ft, &s.typ, env, seen),
+            Type::App(c, a) => {
+                Type::app_filled(c, a).is_some_and(|f| walk(ft, &f, env, seen))
+            }
             Type::Set(ms) => ms.iter().any(|m| walk(ft, m, env, seen)),
             Type::TVar(tv) => t.with_deref(|inner| match inner {
                 Some(inner) => walk(ft, inner, env, seen),

@@ -767,7 +767,15 @@ pub(crate) fn relate_fn_core<M: SubMode>(
                             m.sub(env, &given, &wanted)?;
                         }
                     }
-                    Some(_) => {
+                    Some((_, ga)) => {
+                        m.sub(env, &ga.typ, &fa.typ)?;
+                        if let (Some(given), Some(wanted)) =
+                            (fa.kind.default(), ga.kind.default())
+                        {
+                            let (given, wanted) =
+                                (given.of(&fa.typ).clone(), wanted.of(&ga.typ).clone());
+                            m.sub(env, &given, &wanted)?;
+                        }
                         return Err(anyhow!(
                             "a function with defaulted label ?#{name} cannot be \
                              passed through a function type with optional ?#{name}: \

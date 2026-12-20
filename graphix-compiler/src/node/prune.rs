@@ -261,6 +261,10 @@ impl Update for Prune {
         self.child.spec()
     }
 
+    fn try_spec(&self) -> std::result::Result<&Expr, netidx_core::pack::PackError> {
+        self.child.try_spec()
+    }
+
     fn spec_id_if_loaded(&self) -> Option<ExprId> {
         self.child.spec_id_if_loaded()
     }

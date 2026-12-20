@@ -2078,6 +2078,30 @@ pub fn reached(t: &Type) -> bool {
     open(&shallow(t)).is_some_and(|v| !flowing(v, &mut SmallVec::new()).is_empty())
 }
 
+/// Whether `t` (an open cell) is, or is fed through lower bounds by, an
+/// open cell whose `cell_addr` satisfies `pred`.
+pub fn fed_by_any(t: &Type, pred: impl Fn(usize) -> bool) -> bool {
+    let s = shallow(t);
+    let Some(v) = open(&s) else { return false };
+    let mut seen: SmallVec<[usize; 8]> = SmallVec::new();
+    let mut work: SmallVec<[TVar; 8]> = SmallVec::from_iter([v.clone()]);
+    seen.push(v.cell_addr());
+    while let Some(cur) = work.pop() {
+        if pred(cur.cell_addr()) {
+            return true;
+        }
+        for l in cur.cell_lower().iter().map(shallow) {
+            if let Some(u) = open(&l)
+                && !seen.contains(&u.cell_addr())
+            {
+                seen.push(u.cell_addr());
+                work.push(u.clone());
+            }
+        }
+    }
+    false
+}
+
 /// `t` as an annotation would write it: a cell nothing has decided as
 /// what has flowed into it so far.
 pub(in crate::typ) fn written_type(t: &Type) -> Type {

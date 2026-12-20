@@ -1044,6 +1044,10 @@ impl Update for Block {
         &self.spec
     }
 
+    fn try_spec(&self) -> std::result::Result<&Expr, netidx_core::pack::PackError> {
+        self.spec.try_get_arc().map(|e| &**e)
+    }
+
     fn spec_id_if_loaded(&self) -> Option<ExprId> {
         self.spec.id_if_loaded()
     }

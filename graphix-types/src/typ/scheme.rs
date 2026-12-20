@@ -436,11 +436,39 @@ pub struct SchemeRemap {
     pub graph: Arc<SchemeGraph>,
     pub offset: u32,
     pub slots: Option<Box<[u32]>>,
+    pub(crate) old_slots_base: usize,
+    pub(crate) old_slots_len: usize,
 }
 
 impl SchemeRemap {
     pub fn whole(graph: Arc<SchemeGraph>, offset: u32) -> Self {
-        Self { graph, offset, slots: None }
+        let old_slots_base = graph.slots.as_ptr().addr();
+        let old_slots_len = graph.slots.len();
+        Self { graph, offset, slots: None, old_slots_base, old_slots_len }
+    }
+
+    pub fn from_graph(old: &SchemeGraph, graph: Arc<SchemeGraph>, offset: u32) -> Self {
+        Self {
+            graph,
+            offset,
+            slots: None,
+            old_slots_base: old.slots.as_ptr().addr(),
+            old_slots_len: old.slots.len(),
+        }
+    }
+
+    pub fn from_slots(
+        old: &SchemeGraph,
+        graph: Arc<SchemeGraph>,
+        slots: Box<[u32]>,
+    ) -> Self {
+        Self {
+            graph,
+            offset: 0,
+            slots: Some(slots),
+            old_slots_base: old.slots.as_ptr().addr(),
+            old_slots_len: old.slots.len(),
+        }
     }
 
     #[inline]
@@ -457,11 +485,15 @@ impl SchemeRemap {
 
     /// Compose `self` (`A -> B`) with `next` (`B -> C`) into `A -> C`.
     pub fn compose(&self, next: &Self) -> Self {
+        let old_slots_base = self.old_slots_base;
+        let old_slots_len = self.old_slots_len;
         match (&self.slots, &next.slots) {
             (None, None) => Self {
                 graph: next.graph.clone(),
                 offset: self.offset + next.offset,
                 slots: None,
+                old_slots_base,
+                old_slots_len,
             },
             (Some(s), None) => Self {
                 graph: next.graph.clone(),
@@ -471,6 +503,8 @@ impl SchemeRemap {
                         .map(|&v| if v == u32::MAX { u32::MAX } else { next.offset + v })
                         .collect(),
                 ),
+                old_slots_base,
+                old_slots_len,
             },
             (Some(s), Some(ns)) => Self {
                 graph: next.graph.clone(),
@@ -486,6 +520,8 @@ impl SchemeRemap {
                         })
                         .collect(),
                 ),
+                old_slots_base,
+                old_slots_len,
             },
             (None, Some(ns)) => {
                 let start = (self.offset as usize).min(ns.len());
@@ -493,8 +529,31 @@ impl SchemeRemap {
                     graph: next.graph.clone(),
                     offset: 0,
                     slots: Some(ns[start..].iter().copied().collect()),
+                    old_slots_base,
+                    old_slots_len,
                 }
             }
+        }
+    }
+
+    /// If `addr` is a `SchemeGraph::slot_addr` from this remap's source graph,
+    /// return the corresponding remapped slot address in `self.graph`.
+    pub fn remap_slot_addr(&self, addr: usize) -> Option<usize> {
+        if addr & 7 != 6 || self.old_slots_len == 0 {
+            return None;
+        }
+        let raw = addr & !7;
+        let stride = std::mem::size_of::<SchemeSlot>();
+        let end = self.old_slots_base.checked_add(self.old_slots_len * stride)?;
+        if raw >= self.old_slots_base
+            && raw < end
+            && (raw - self.old_slots_base).is_multiple_of(stride)
+        {
+            let old_slot = ((raw - self.old_slots_base) / stride) as u32;
+            let new_slot = self.try_map_slot(old_slot)?;
+            Some(self.graph.slot_addr(new_slot))
+        } else {
+            None
         }
     }
 
@@ -520,6 +579,38 @@ impl SchemeRemap {
 
 /// Map from old `SchemeGraph` pointer address to its rewritten/absorbed target.
 pub type SchemeRemapMap = AHashMap<usize, SchemeRemap>;
+
+/// If `addr` is a `SchemeGraph::slot_addr` belonging to a source graph remapped
+/// in `graphs`, follow remaps and return the final `SchemeGraph::slot_addr`.
+pub fn remap_slot_addr(graphs: &SchemeRemapMap, addr: usize) -> Option<usize> {
+    if addr & 7 != 6 || graphs.is_empty() {
+        return None;
+    }
+    let mut cur = addr;
+    let mut changed = false;
+    for _ in 0..graphs.len().min(64) {
+        let mut next_addr = None;
+        for (&k, remap) in graphs.iter() {
+            if remap.is_identity_key(k) {
+                continue;
+            }
+            if let Some(na) = remap.remap_slot_addr(cur)
+                && na != cur
+            {
+                next_addr = Some(na);
+                break;
+            }
+        }
+        match next_addr {
+            Some(na) => {
+                cur = na;
+                changed = true;
+            }
+            None => break,
+        }
+    }
+    changed.then_some(cur)
+}
 
 /// Output of sealing a generic scheme: the rewritten type, the cell-address
 /// substitution map, and any inner `has_external_vars` scheme graphs rewritten
@@ -780,13 +871,19 @@ impl SchemeUse {
                 let method = TraitMethodRef::decode(buf)?;
                 let name = ArcStr::decode(buf)?;
                 let typings: Vec<Type> = Pack::decode(buf)?;
+                let receiver = get_usize(buf)?;
+                let at = get_usize(buf)?;
+                let args = get_args(buf)?;
+                if at >= args.len() {
+                    return Err(PackError::InvalidFormat);
+                }
                 SchemeUse::Method {
                     method,
                     name,
                     typings: typings.into_boxed_slice(),
-                    receiver: get_usize(buf)?,
-                    at: get_usize(buf)?,
-                    args: get_args(buf)?,
+                    receiver,
+                    at,
+                    args,
                     out: Type::decode(buf)?,
                     throws: Type::decode(buf)?,
                 }
@@ -2490,7 +2587,7 @@ impl SchemeGraph {
         for g in absorbed_list.iter() {
             let ptr = Arc::as_ptr(g) as usize;
             let off = absorbed_offsets[&ptr];
-            graphs.insert(ptr, SchemeRemap::whole(graph.clone(), off));
+            graphs.insert(ptr, SchemeRemap::from_graph(g, graph.clone(), off));
         }
         let mut memo: LPooled<AHashMap<usize, Option<Type>>> = LPooled::take();
         let mut visiting: SmallVec<[usize; 8]> = SmallVec::new();
@@ -2709,7 +2806,7 @@ impl SchemeGraph {
             left: new_left.drain(..).collect(),
             external_flags,
         });
-        graphs.insert(key, SchemeRemap::whole(ng.clone(), 0));
+        graphs.insert(key, SchemeRemap::from_graph(this, ng.clone(), 0));
         Some(ng)
     }
 
@@ -2916,7 +3013,7 @@ impl SchemeGraph {
         for (mi, g) in members.iter().enumerate() {
             graphs.insert(
                 Arc::as_ptr(g) as usize,
-                SchemeRemap::whole(ng.clone(), slot_offsets[mi]),
+                SchemeRemap::from_graph(g, ng.clone(), slot_offsets[mi]),
             );
         }
         ng
@@ -3322,13 +3419,9 @@ impl SchemeGraph {
             external_flags,
         });
         let remap = if any_own_in_cells {
-            SchemeRemap {
-                graph: ng.clone(),
-                offset: 0,
-                slots: Some(slot_remap.drain(..).collect()),
-            }
+            SchemeRemap::from_slots(this, ng.clone(), slot_remap.drain(..).collect())
         } else {
-            SchemeRemap::whole(ng.clone(), 0)
+            SchemeRemap::from_graph(this, ng.clone(), 0)
         };
         graphs.insert(Arc::as_ptr(&ng) as usize, SchemeRemap::whole(ng, 0));
         graphs.insert(key, remap.clone());
@@ -3375,6 +3468,7 @@ impl SchemeGraph {
     }
 
     pub(crate) fn image_decode(buf: &mut impl Buf) -> Result<Arc<Self>, PackError> {
+        let _allow_local = AllowSchemeLocal::enter();
         let n_slots = decode_count(buf, 1)?;
         let mut slots = Vec::with_capacity(n_slots.min(PREALLOC_CAP));
         for _ in 0..n_slots {
@@ -3405,13 +3499,15 @@ impl SchemeGraph {
             let flags = u8::decode(buf)?;
             let frozen_value =
                 if flags & (1 << 7) != 0 { Some(Type::decode(buf)?) } else { None };
+            let bounds_has_local = bounds.iter().any(type_has_local);
+            let lower_has_local = lower.iter().any(type_has_local);
             slots.push(SchemeSlot {
                 name,
                 bounds: bounds.into_boxed_slice(),
                 declared_len,
-                bounds_has_local: flags & (1 << 5) != 0,
+                bounds_has_local,
                 lower: lower.into_boxed_slice(),
-                lower_has_local: flags & (1 << 6) != 0,
+                lower_has_local,
                 feeders: feeders.into_iter().collect(),
                 sinks: sinks.into_iter().collect(),
                 from: from.into_iter().collect(),
@@ -3430,8 +3526,112 @@ impl SchemeGraph {
         for _ in 0..n_left {
             left.push(SchemeLeft::image_decode(buf)?);
         }
+        let slot_count = slots.len();
+        fn check_locals(
+            t: &Type,
+            slot_count: usize,
+            allow_local: bool,
+            seen: &mut AHashSet<usize>,
+        ) -> bool {
+            if !t.type_flags().intersects(TypeFlags::LOCAL | TypeFlags::RIGID_LOCAL) {
+                return true;
+            }
+            ensure_sufficient(|| match t {
+                Type::Local(idx) => {
+                    allow_local
+                        && *idx & RIGID_LOCAL_BIT == 0
+                        && (*idx as usize) < slot_count
+                }
+                Type::Scheme(_) | Type::Rigid(_) | Type::Param(_) | Type::TVar(_) => true,
+                Type::Settled(s) => {
+                    if !seen.insert(s.addr()) {
+                        return true;
+                    }
+                    check_locals(&s.typ, slot_count, allow_local, seen)
+                        && s.above
+                            .iter()
+                            .all(|a| check_locals(a, slot_count, allow_local, seen))
+                }
+                t => {
+                    if let Some(addr) = node_addr(t)
+                        && !seen.insert(addr)
+                    {
+                        return true;
+                    }
+                    t.try_for_each_child(&mut |c| {
+                        if check_locals(c, slot_count, allow_local, seen) {
+                            ControlFlow::Continue(())
+                        } else {
+                            ControlFlow::Break(())
+                        }
+                    })
+                    .is_continue()
+                }
+            })
+        }
+        let mut ok = true;
+        let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+        let check_bind = |b: &SchemeBind, ok: &mut bool, seen: &mut AHashSet<usize>| {
+            if !*ok {
+                return;
+            }
+            match b {
+                SchemeBind::Local(idx) => {
+                    if (*idx as usize) >= slot_count {
+                        *ok = false;
+                    }
+                }
+                SchemeBind::External(t) => {
+                    if !check_locals(t, slot_count, true, seen) {
+                        *ok = false;
+                    }
+                }
+            }
+        };
         for slot in slots.iter() {
             if slot.left.iter().any(|&li| li as usize >= left.len()) {
+                return Err(PackError::InvalidFormat);
+            }
+            if let Some(fv) = &slot.frozen_value
+                && !check_locals(fv, slot_count, false, &mut seen)
+            {
+                return Err(PackError::InvalidFormat);
+            }
+            for b in slot.bounds.iter().chain(slot.lower.iter()) {
+                if !check_locals(b, slot_count, true, &mut seen) {
+                    return Err(PackError::InvalidFormat);
+                }
+            }
+            for b in slot.feeders.iter().chain(slot.sinks.iter()).chain(slot.from.iter())
+            {
+                check_bind(b, &mut ok, &mut seen);
+            }
+            for (u, _, _) in slot.uses.iter() {
+                u.for_each_type_and_bind(
+                    &mut (&mut ok, &mut *seen),
+                    &mut |(ok, seen), t| {
+                        if **ok && !check_locals(t, slot_count, true, seen) {
+                            **ok = false;
+                        }
+                    },
+                    &mut |(ok, seen), b| check_bind(b, ok, seen),
+                );
+            }
+            if !ok {
+                return Err(PackError::InvalidFormat);
+            }
+        }
+        for l in left.iter() {
+            l.for_each_type_and_bind(
+                &mut (&mut ok, &mut *seen),
+                &mut |(ok, seen), t| {
+                    if **ok && !check_locals(t, slot_count, true, seen) {
+                        **ok = false;
+                    }
+                },
+                &mut |(ok, seen), b| check_bind(b, ok, seen),
+            );
+            if !ok {
                 return Err(PackError::InvalidFormat);
             }
         }
@@ -3445,6 +3645,29 @@ impl SchemeGraph {
             left,
             external_flags,
         }))
+    }
+}
+
+thread_local! {
+    static ALLOW_SCHEME_LOCAL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn allow_scheme_local() -> bool {
+    ALLOW_SCHEME_LOCAL.with(|c| c.get() > 0)
+}
+
+struct AllowSchemeLocal;
+
+impl AllowSchemeLocal {
+    fn enter() -> Self {
+        ALLOW_SCHEME_LOCAL.with(|c| c.set(c.get() + 1));
+        Self
+    }
+}
+
+impl Drop for AllowSchemeLocal {
+    fn drop(&mut self) {
+        ALLOW_SCHEME_LOCAL.with(|c| c.set(c.get() - 1));
     }
 }
 

@@ -2112,10 +2112,17 @@ impl Type {
             tag::PARAM => Type::Param(PackTrait::decode(buf)?),
             tag::SCHEME => Type::Scheme(image::scheme_ref_decode(buf)?),
             tag::SETTLED => Type::Settled(image::settled_decode(buf)?),
-            tag::LOCAL => Type::Local(
-                u32::try_from(decode_varint(buf)?)
-                    .map_err(|_| PackError::InvalidFormat)?,
-            ),
+            tag::LOCAL => {
+                if !scheme::allow_scheme_local() {
+                    return Err(PackError::InvalidFormat);
+                }
+                let idx = u32::try_from(decode_varint(buf)?)
+                    .map_err(|_| PackError::InvalidFormat)?;
+                if idx & RIGID_LOCAL_BIT != 0 {
+                    return Err(PackError::InvalidFormat);
+                }
+                Type::Local(idx)
+            }
             tag::TVAR => Type::TVar(PackTrait::decode(buf)?),
             tag::SET => Type::Set(PackTrait::decode(buf)?),
             tag::TUPLE => Type::Tuple(PackTrait::decode(buf)?),

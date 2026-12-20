@@ -798,6 +798,10 @@ impl DefTable {
             for (addr, t) in pairs.iter_mut() {
                 if let Some(Type::Scheme(sr)) = map.get(addr) {
                     *addr = sr.slot_addr();
+                } else if let Some(na) =
+                    crate::typ::scheme::remap_slot_addr(graphs, *addr)
+                {
+                    *addr = na;
                 }
                 if let Some(u) = t.seal_with_memo(map, graphs, &mut memo) {
                     *t = u;
@@ -869,12 +873,21 @@ impl DefTable {
             .map(|(k, ps)| {
                 let out: Box<[(usize, Type)]> = ps
                     .iter()
-                    .map(|(addr, t)| match t.zonk_with(memo) {
-                        Some(u) => {
-                            changed = true;
-                            (*addr, u)
+                    .map(|(addr, t)| {
+                        let new_addr = match memo.remap_slot_addr(*addr) {
+                            Some(na) => {
+                                changed = true;
+                                na
+                            }
+                            None => *addr,
+                        };
+                        match t.zonk_with(memo) {
+                            Some(u) => {
+                                changed = true;
+                                (new_addr, u)
+                            }
+                            None => (new_addr, t.clone()),
                         }
-                        None => (*addr, t.clone()),
                     })
                     .collect();
                 (*k, out)
@@ -1008,7 +1021,14 @@ impl DefTable {
                                 changed = true;
                                 sr.slot_addr()
                             }
-                            _ => *addr,
+                            _ => match crate::typ::scheme::remap_slot_addr(graphs, *addr)
+                            {
+                                Some(na) => {
+                                    changed = true;
+                                    na
+                                }
+                                None => *addr,
+                            },
                         };
                         match t.seal_with_memo(map, graphs, memo) {
                             Some(u) => {
@@ -1929,7 +1949,12 @@ impl InstanceTypes {
         for (addr, d) in pairs.iter() {
             let inst = self.instance_of(d);
             let known = self.known.lock();
-            let key = known.cells.get(addr).map(|t| t.cell_addr()).unwrap_or(*addr);
+            let key = known
+                .cells
+                .get(addr)
+                .map(|t| t.cell_addr())
+                .or_else(|| crate::typ::scheme::remap_slot_addr(&known.schemes, *addr))
+                .unwrap_or(*addr);
             let v = match &inst {
                 Type::TVar(tv) => Type::TVar(rename_tvar(&known.cells, tv)),
                 _ => inst,

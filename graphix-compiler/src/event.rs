@@ -277,7 +277,7 @@ impl Event {
             root: self.root,
             late: self.late.clone(),
             learned: false,
-            local_only: false,
+            local_only: self.local_only,
         }
     }
 

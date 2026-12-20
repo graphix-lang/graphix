@@ -2078,10 +2078,7 @@ where
     let live = Live::start(control, 2);
     let (ra, rb) = on_pool(control, |pool| {
         pool.join(
-            || {
-                let _part = live.part();
-                a(&mut shared.ctx(&mut left))
-            },
+            || as_part(control, tokio.as_ref(), &live, || a(&mut shared.ctx(&mut left))),
             // the stolen side runs on a thread of its own
             || as_part(control, tokio.as_ref(), &live, || b(&mut shared.ctx(&mut right))),
         )
@@ -2192,9 +2189,19 @@ pub(crate) fn on_pool<T: Send>(
     let cx = TaskContext::current();
     pool.install(|| {
         maybe_with_control(in_cycle, control, || {
-            let _tokio = tokio.as_ref().map(|h| h.enter());
-            let _cx = cx.enter();
-            f(pool)
+            let _env = crate::Restore::replace(
+                &crate::fusion::emit_helpers::KERNEL_ENV,
+                std::ptr::null(),
+            );
+            let _total = crate::Restore::replace(
+                &crate::fusion::emit_helpers::DEFERRED_TOTAL,
+                std::ptr::null(),
+            );
+            crate::fusion::par_loop::with_par_loan(None, || {
+                let _tokio = tokio.as_ref().map(|h| h.enter());
+                let _cx = cx.enter();
+                f(pool)
+            })
         })
     })
 }

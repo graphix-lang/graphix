@@ -343,6 +343,7 @@ pub(super) fn one_node(a: &Type, b: &Type) -> bool {
         (Type::TVar(x), Type::TVar(y)) => x.same_cell(y),
         (Type::Rigid(x), Type::Rigid(y)) => x.same_rigid(y),
         (Type::Scheme(x), Type::Scheme(y)) => x.same_scheme(y),
+        (Type::Ref(x), Type::Ref(y)) => TypArc::ptr_eq(x, y),
         _ => node_addr(a).is_some_and(|n| node_addr(b) == Some(n)),
     }
 }
@@ -1463,7 +1464,10 @@ impl SubMode for Solving {
         }
         debug(|| format!("relate {a} <= {b}{}", traced_cells(&[a, b])));
         if one_node(a, b)
-            && (self.deriving || self.decl_sig || !has_default_label(env, a))
+            && (self.deriving
+                || self.decl_sig
+                || self.unfolding.is_empty()
+                || !has_default_label(env, a))
         {
             self.track_open_non_generic(a);
             return Ok(Some(()));
@@ -1550,7 +1554,9 @@ impl SubMode for Solving {
                 }
                 let mut xs_rem: SmallVec<[Type; 4]> = SmallVec::new();
                 for x in xs.iter().map(shallow) {
-                    if ys_seen.contains(&x) {
+                    if ys_seen.contains(&x)
+                        && (self.deriving || self.decl_sig || !has_default_label(env, &x))
+                    {
                         self.track_open_non_generic(&x);
                     } else {
                         xs_rem.push(x);
@@ -1718,7 +1724,9 @@ impl SubMode for Solving {
                     }
                     other => expanded.contains(other),
                 };
-                if direct {
+                if direct
+                    && (self.deriving || self.decl_sig || !has_default_label(env, &x))
+                {
                     self.track_open_non_generic(&x);
                 } else {
                     self.relate_sub(env, &x, b)?;
@@ -1959,6 +1967,15 @@ impl SubMode for Solving {
                     })
                 };
                 match (&able[..], &cells[..]) {
+                    ([], []) if !b.has_free() && !allow_fast => {
+                        if let Some(m) =
+                            takers.iter().find(|m| sub::holds(env, m, a).unwrap_or(false))
+                        {
+                            self.relate_sub(env, a, m)
+                        } else {
+                            Err(self.mismatch(a, b))
+                        }
+                    }
                     ([], []) if !b.has_free() && !sub::holds(env, b, a)? => {
                         Err(self.mismatch(a, b))
                     }

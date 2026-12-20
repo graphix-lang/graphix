@@ -1644,7 +1644,9 @@ pub(super) fn mono_reuse(
         let write = ExprKind::Connect {
             name: ModPath::from(["tm__1"]),
             at: Default::default(),
-            value: Arc::new(narrowed),
+            value: Arc::new(
+                ExprKind::Ref { name: ModPath::from(["tm__3"]) }.to_expr_nopos(),
+            ),
             deref: true,
         }
         .to_expr_nopos();
@@ -1653,6 +1655,7 @@ pub(super) fn mono_reuse(
                 bind("tm__0", b.value.clone()),
                 bind("tm__2", inst),
                 bind("tm__1", writer),
+                bind("tm__3", narrowed),
                 write,
                 held,
             ]),

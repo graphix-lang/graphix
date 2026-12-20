@@ -1977,6 +1977,9 @@ fn graphix_cursor_get_value(cursor: *mut Cursor, part: usize) -> TagValue {
 /// loop walks in place. A non-list (the tainted placeholder) yields the
 /// empty array, which is no cell.
 fn graphix_list_cells(tv: TagValue) -> u64 {
+    if tv.is_bottom() {
+        return va_bits(EMPTY_ARR.clone());
+    }
     match tv.value() {
         Value::Array(cell) => va_bits(cell),
         _ => va_bits(EMPTY_ARR.clone()),
@@ -2969,6 +2972,7 @@ pub(crate) fn take_kernel_panic() -> Option<Box<dyn Any + Send>> {
 
 /// Report `p` as the running kernel's panic; the run's first stands.
 pub(crate) fn set_kernel_panic(p: Box<dyn Any + Send>) {
+    KERNEL_ABORT.with(|c| c.set(true));
     KERNEL_PANIC.with(|q| {
         let mut q = q.borrow_mut();
         if q.is_none() {

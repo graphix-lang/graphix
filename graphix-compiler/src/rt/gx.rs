@@ -111,7 +111,11 @@ fn arg_has_undecided_cell(t: &Type) -> bool {
 /// where `x: bool`, or `let f = |x| select x { `A => 1, `B => 2 }`), return `T`
 /// so the callable checks arguments against `T`. Any declared variable,
 /// predicate/trait bound, or cell shared elsewhere in `ftype` returns `None`.
-fn sole_contravariant_bound(ftype: &FnType, arg_idx: usize) -> Option<Type> {
+fn sole_contravariant_bound(
+    env: &crate::env::Env,
+    ftype: &FnType,
+    arg_idx: usize,
+) -> Option<Type> {
     let Type::TVar(root) = &ftype.args[arg_idx].typ else { return None };
     if root.is_bound() {
         return None;
@@ -131,6 +135,7 @@ fn sole_contravariant_bound(ftype: &FnType, arg_idx: usize) -> Option<Type> {
                     Type::Bound(_) | Type::Any | Type::Bottom | Type::Hole => {
                         return None;
                     }
+                    _ if cur.is_trait_ref(env) => return None,
                     Type::TVar(u) => match u.binding() {
                         Some(b) => cur = b,
                         None => {
@@ -176,7 +181,7 @@ fn check_callable_args(
 ) -> Result<()> {
     for (i, arg) in ftype.args.iter().enumerate() {
         if before_end && arg_has_undecided_cell(&arg.typ) {
-            if let Some(bound) = sole_contravariant_bound(ftype, i) {
+            if let Some(bound) = sole_contravariant_bound(env, ftype, i) {
                 arg.typ.check_contains(env, &bound)?;
                 continue;
             }
@@ -797,7 +802,7 @@ impl GX {
             for (r, _) in readers.iter() {
                 let held_program = quiet && !self.debug.owns(&r.root);
                 match self.nodes.seq(&r.root) {
-                    Some(s) if (s < i && r.late) || (s != i && held_program) => {
+                    Some(s) if r.late && (s < i || (s != i && held_program)) => {
                         rt.late.push((id, tv.clone(), r.clone()))
                     }
                     Some(s) if s > i => {

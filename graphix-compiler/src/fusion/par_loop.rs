@@ -165,7 +165,7 @@ pub(crate) unsafe fn run(
             let t0 = cost::ticks();
             unsafe { run_here(chunk, frame, &mut r) };
             let each = cost::ticks_since(t0) / k as u64;
-            let aborted = r.aborted;
+            let aborted = r.aborted || r.panic.is_some();
             runs.push(r);
             if aborted || crate::stack::interrupted() {
                 return unsafe { finish(&mut runs, find, out) };
@@ -266,7 +266,7 @@ unsafe fn in_order(
 /// to the first that aborted deferred, its panic, the activations reached
 /// and made.
 unsafe fn finish(runs: &mut [Run], find: bool, out: *mut u64) -> i8 {
-    let aborted = runs.iter().position(|r| r.aborted);
+    let aborted = runs.iter().position(|r| r.aborted || r.panic.is_some());
     let reached: u64 = runs.iter().map(|r| r.reached).sum();
     SELF_BLOCK_REACHED.with(|c| c.set(c.get() + reached));
     let made: u64 = runs.iter().map(|r| r.made).sum();

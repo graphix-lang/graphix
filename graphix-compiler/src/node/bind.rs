@@ -1037,7 +1037,10 @@ impl Bind {
         let pattern = StructPatternNode::decode(buf)?;
         let node = decode_node(ctx, buf)?;
         let held = Option::<BindId>::decode(buf)?;
-        let static_hold = held.map(|id| ctx.hold_static(id, spec.get_arc()));
+        let static_hold = match held {
+            Some(id) => Some(ctx.hold_static(id, spec.try_get_arc()?)),
+            None => None,
+        };
         let mut bind = Self::with(spec, typ, pattern, node);
         if let Some(b) = bind.downcast_mut::<Self>() {
             b.static_hold = static_hold;
@@ -1187,6 +1190,10 @@ impl Update for Bind {
 
     fn spec(&self) -> &Expr {
         &self.spec
+    }
+
+    fn try_spec(&self) -> std::result::Result<&Expr, PackError> {
+        self.spec.try_get_arc().map(|e| &**e)
     }
 
     fn spec_id_if_loaded(&self) -> Option<ExprId> {

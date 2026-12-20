@@ -698,7 +698,7 @@ impl Type {
     /// A bound constructor's application, filled: the constructor
     /// dereferenced through its cell and its hole replaced by `arg`.
     /// `None` while the constructor is an open variable.
-    pub(crate) fn app_filled(ctor: &Type, arg: &Type) -> Option<Type> {
+    pub fn app_filled(ctor: &Type, arg: &Type) -> Option<Type> {
         ctor.with_deref(|c| match c {
             None | Some(Type::TVar(_)) => None,
             Some(c) => c.fill_hole(arg),
@@ -906,32 +906,9 @@ impl Type {
 
     /// No TVar anywhere beneath (Ref params, not expansions). A
     /// tvar-free type's identity is stable, so it can key a cache.
+    #[inline]
     pub fn tvar_free(&self) -> bool {
-        ensure_sufficient(|| match self {
-            Type::TVar(_)
-            | Type::Param(_)
-            | Type::Rigid(_)
-            | Type::Scheme(_)
-            | Type::Settled(_)
-            | Type::Local(_) => false,
-            Type::Fn(ft) => {
-                ft.try_for_each_type(&mut |c| match c.tvar_free() {
-                    true => ControlFlow::Continue(()),
-                    false => ControlFlow::Break(()),
-                })
-                .is_continue()
-                    && ft.bounds.iter().all(|(_, b)| b.tvar_free())
-            }
-            t => t
-                .try_for_each_child(&mut |c| {
-                    if c.tvar_free() {
-                        ControlFlow::Continue(())
-                    } else {
-                        ControlFlow::Break(())
-                    }
-                })
-                .is_continue(),
-        })
+        self.is_tvar_free()
     }
 
     /// Every name this written type holds that names nothing in `env`

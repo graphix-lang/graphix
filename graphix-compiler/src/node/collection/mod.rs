@@ -242,6 +242,12 @@ fn collect_source_members(
             }
             match t {
                 Type::Bottom => Ok(()),
+                Type::Settled(s) => go(env, &s.typ, seen_nodes, seen_refs, kind, one),
+                Type::App(c, a) => match Type::app_filled(c, a) {
+                    Some(f) => go(env, &f, seen_nodes, seen_refs, kind, one),
+                    None if one(t) => Ok(()),
+                    None => bail!("expected {kind}, got {t}"),
+                },
                 Type::TVar(tv) => match tv.binding() {
                     Some(b) => go(env, &b, seen_nodes, seen_refs, kind, one),
                     None => bail!("expected {kind}, got {t}"),

@@ -468,6 +468,12 @@ pub trait Update: Debug + Send + Sync + Any + 'static {
     /// The expression this node was compiled from.
     fn spec(&self) -> &Expr;
 
+    /// Fallible counterpart to [`Self::spec`] for image decode paths that inspect
+    /// a node's lazy spec and must surface malformed image errors instead of panicking.
+    fn try_spec(&self) -> std::result::Result<&Expr, netidx_core::pack::PackError> {
+        Ok(self.spec())
+    }
+
     /// The expression id of this node's spec without forcing a lazy image
     /// decode on teardown when no failure tracking needs it.
     fn spec_id_if_loaded(&self) -> Option<ExprId> {

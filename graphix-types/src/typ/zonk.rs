@@ -102,6 +102,12 @@ impl ZonkMemo {
         (!remap.is_identity_key(gptr)).then(|| Arc::as_ptr(&remap.graph) as usize)
     }
 
+    /// If `addr` is a `SchemeGraph::slot_addr` from a graph remapped during
+    /// this zonk pass, return its remapped `SchemeGraph::slot_addr`.
+    pub fn remap_slot_addr(&self, addr: usize) -> Option<usize> {
+        super::scheme::remap_slot_addr(&self.schemes, addr)
+    }
+
     /// Forward `types` entries keyed by old `SchemeGraph::slot_addr` to the
     /// corresponding zonked `SchemeGraph::slot_addr` for every graph remapped
     /// during this zonk pass.
@@ -237,17 +243,18 @@ impl ZonkMemo {
             };
             self.visiting = prev_visiting;
             self.cycle_to = prev;
+            let ret = SchemeRemap::from_graph(graph, combined, 0);
             for m in members {
                 self.pinned_graphs.push(m);
             }
-            return Some(SchemeRemap::whole(combined, 0));
+            return Some(ret);
         }
         self.visiting = prev_visiting;
         if self.schemes.contains_key(&gptr) {
             self.pinned_graphs.push(graph.clone());
         }
         self.cycle_to = prev;
-        ng.map(|g| SchemeRemap::whole(g, 0))
+        ng.map(|g| SchemeRemap::from_graph(graph, g, 0))
     }
 
     pub fn zonk_type(&mut self, t: &Type) -> Option<Type> {

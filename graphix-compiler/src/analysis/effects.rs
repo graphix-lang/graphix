@@ -17,10 +17,8 @@ use crate::{
     },
     profile::{self, Phase},
     tracked::TrackedMap,
-    typ::{TVar, Type},
+    typ::Type,
 };
-use ahash::AHashMap;
-use arcstr::ArcStr;
 use nohash::{IntMap, IntSet};
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
@@ -482,12 +480,7 @@ fn trait_call_receiver_type(
     let pos = m.typ.args[..m.self_index?].iter().filter(|a| a.is_positional()).count();
     let arg = cs.args.get(&ArgKey::Positional(pos))?.node.as_ref()?;
     let t = arg.typ().resolve_tvars().normalize();
-    let unknown = {
-        let mut tvs: LPooled<AHashMap<ArcStr, TVar>> = LPooled::take();
-        t.collect_tvars(&mut tvs);
-        tvs.values().any(|tv| Type::TVar(tv.clone()).has_unbound())
-    };
-    (!unknown && !matches!(t, Type::Any | Type::Bottom)).then_some(t)
+    (!t.has_unbound() && !matches!(t, Type::Any | Type::Bottom)).then_some(t)
 }
 
 fn resolve_trait_call_facts(

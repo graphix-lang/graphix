@@ -329,7 +329,8 @@ impl ExecCtx<'_> {
         let saved = Saved::take(self);
         let mark = self.fusion.restored_mark();
         let mut nodes = Vec::new();
-        match self.decode_registration(image, &mut nodes) {
+        let mut decoder_keep: Option<SharedDecoder> = None;
+        match self.decode_registration(image, &mut nodes, &mut decoder_keep) {
             Ok((dec, scope, program)) => {
                 let fresh = self.image_decoder.set(dec).is_ok();
                 debug_assert!(fresh, "a session restores one registration image");
@@ -344,6 +345,7 @@ impl ExecCtx<'_> {
                     ctx.drop_deferred();
                     ctx.fusion.forget_restored_since(mark);
                 });
+                drop(decoder_keep);
                 Err(e)
             }
         }
@@ -353,6 +355,7 @@ impl ExecCtx<'_> {
         &mut self,
         image: Bytes,
         nodes: &mut Vec<(ExprId, Node)>,
+        decoder_keep: &mut Option<SharedDecoder>,
     ) -> Result<(SharedDecoder, Scope, Option<ProgramRoot>), PackError> {
         let mut bytes: &[u8] = &image;
         if bytes.len() < MAGIC.len() + 1 || &bytes[..MAGIC.len()] != MAGIC {
@@ -423,6 +426,7 @@ impl ExecCtx<'_> {
             return Err(PackError::InvalidFormat);
         }
         let shared = ImageDecoder::new(counts, image.clone(), offsets)?.share();
+        *decoder_keep = Some(shared.clone());
         let mut dec = shared.lock();
         {
             let restored = dec.ext::<Restored>();

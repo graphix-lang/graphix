@@ -256,7 +256,8 @@ fn identity(t: &Type) -> Option<(Identity, Type)> {
         Type::Fn(f) => (a(f), 0),
         Type::Set(ts) | Type::Tuple(ts) => (ts.as_ptr() as usize, 0),
         Type::Struct(fs) => (fs.as_ptr() as usize, 0),
-        Type::Error(t) | Type::Array(t) | Type::List(t) | Type::ByRef(_, t) => (a(t), 0),
+        Type::Error(t) | Type::Array(t) | Type::List(t) => (a(t), 0),
+        Type::ByRef(m, t) => (a(t), *m as usize),
         Type::Variant(tag, ts, _) => (tag.as_ptr() as usize, ts.as_ptr() as usize),
         Type::Map(m) => (a(m), 0),
         Type::App(f, x) => (a(f), a(x)),
@@ -399,10 +400,18 @@ static NEXT_REGION_ID: AtomicU64 = AtomicU64::new(1);
 /// definition each instance of an enclosing body makes takes the kernels
 /// the first one's bind built.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum CapturedCallee {
+    Dynamic,
+    Builtin(ArcStr),
+    Lambda(u64, Box<[crate::typ::DefFnType]>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct BoundKey {
     typ: crate::typ::DefFnType,
     enclosing: Box<[crate::typ::DefFnType]>,
     captures: Box<[crate::typ::DefType]>,
+    captured_callees: Box<[CapturedCallee]>,
     coverage: lowering::BoundQopCoverage,
     resolutions: lowering::BoundResolutions,
     ref_slots: Box<[u32]>,
@@ -416,20 +425,76 @@ impl BoundKey {
         ctx: &CompileCtx,
     ) -> (Self, SmallVec<[LambdaId; 2]>, SmallVec<[AbstractId; 2]>) {
         let enclosing = lowering::def_enclosing(def, &ctx.env);
+        let (coverage, resolutions, mut callees) =
+            lowering::body_fingerprint_bound(g.body(), ctx, def.id);
         let mut captures: LPooled<Vec<crate::typ::DefType>> = LPooled::take();
+        let mut captured_callees: LPooled<Vec<CapturedCallee>> = LPooled::take();
+        fn collect_captured_callees(
+            def: &LambdaDef,
+            root_id: LambdaId,
+            ctx: &CompileCtx,
+            seen: &mut SmallVec<[LambdaId; 4]>,
+            callees: &mut SmallVec<[LambdaId; 2]>,
+            out: &mut Vec<CapturedCallee>,
+        ) {
+            def.captured_ids(&mut |id| {
+                let Some(b) = ctx.env.by_id.get(&id) else { return };
+                if !b.typ.is_function(&ctx.env) {
+                    return;
+                }
+                if ctx.rebinds(id) {
+                    out.push(CapturedCallee::Dynamic);
+                    return;
+                }
+                if let Some(lid) = ctx
+                    .bind_to_lambda
+                    .get(&id)
+                    .and_then(|v| v.downcast_ref::<LambdaDef>().map(|d| d.id))
+                    .or_else(|| ctx.fn_forward_resolutions.get(&id).copied())
+                    && let Some(cd) = ctx
+                        .lambda_defs
+                        .get(&lid)
+                        .and_then(|v| v.downcast_ref::<LambdaDef>())
+                {
+                    if lid != root_id && !callees.contains(&lid) {
+                        callees.push(lid);
+                    }
+                    out.push(CapturedCallee::Lambda(
+                        cd.source.inner(),
+                        lowering::def_enclosing(cd, &ctx.env),
+                    ));
+                    if !seen.contains(&lid) {
+                        seen.push(lid);
+                        collect_captured_callees(cd, root_id, ctx, seen, callees, out);
+                    }
+                } else if let Some(bi) = ctx.builtin_bindings.get(&id) {
+                    out.push(CapturedCallee::Builtin(bi.name.clone()));
+                } else {
+                    out.push(CapturedCallee::Dynamic);
+                }
+            });
+        }
         def.captured_ids(&mut |id| {
             if let Some(b) = ctx.env.by_id.get(&id) {
                 captures.push(crate::typ::DefType::resolve(&b.typ, &ctx.env))
             }
         });
-        let (coverage, resolutions, callees) =
-            lowering::body_fingerprint_bound(g.body(), ctx, def.id);
+        let mut seen_caps: SmallVec<[LambdaId; 4]> = smallvec::smallvec![def.id];
+        collect_captured_callees(
+            def,
+            def.id,
+            ctx,
+            &mut seen_caps,
+            &mut callees,
+            &mut captured_callees,
+        );
         let RegionInputs { mut ref_slots, all_mapped, .. } =
             collect_region_inputs(g.body(), ctx);
         let key = Self {
             typ: crate::typ::DefFnType::resolve(g.typ(), &ctx.env),
             enclosing,
             captures: captures.drain(..).collect(),
+            captured_callees: captured_callees.drain(..).collect(),
             coverage,
             resolutions,
             ref_slots: ref_slots.drain(..).collect(),
@@ -456,6 +521,20 @@ impl BoundKey {
                 &mut seen_tvars,
                 &mut abstract_ids,
             );
+        }
+        for c in key.captured_callees.iter() {
+            if let CapturedCallee::Lambda(_, enc) = c {
+                for ft in enc.iter() {
+                    collect_fn_abstract_ids(
+                        ft,
+                        &ctx.env,
+                        &mut seen_refs,
+                        &mut seen_fns,
+                        &mut seen_tvars,
+                        &mut abstract_ids,
+                    );
+                }
+            }
         }
         for t in key.captures.iter() {
             collect_abstract_ids(
@@ -560,6 +639,44 @@ fn collect_abstract_ids(
                     );
                 }
                 for bound in tv.cell_above().iter() {
+                    collect_abstract_ids(
+                        bound, env, seen_refs, seen_fns, seen_tvars, out,
+                    );
+                }
+            }
+        }
+        Type::Scheme(sr) => {
+            if seen_tvars.insert(sr.slot_addr()) {
+                for bound in sr.bounds().iter() {
+                    collect_abstract_ids(
+                        bound, env, seen_refs, seen_fns, seen_tvars, out,
+                    );
+                }
+                for lower in sr.lower().iter() {
+                    collect_abstract_ids(
+                        lower, env, seen_refs, seen_fns, seen_tvars, out,
+                    );
+                }
+            }
+        }
+        Type::Rigid(r) => {
+            if seen_tvars.insert(r.slot_addr()) {
+                for bound in r.bounds().iter() {
+                    collect_abstract_ids(
+                        bound, env, seen_refs, seen_fns, seen_tvars, out,
+                    );
+                }
+                for lower in r.lower().iter() {
+                    collect_abstract_ids(
+                        lower, env, seen_refs, seen_fns, seen_tvars, out,
+                    );
+                }
+            }
+        }
+        Type::Settled(s) => {
+            if seen_tvars.insert(s.addr()) {
+                collect_abstract_ids(&s.typ, env, seen_refs, seen_fns, seen_tvars, out);
+                for bound in s.above.iter() {
                     collect_abstract_ids(
                         bound, env, seen_refs, seen_fns, seen_tvars, out,
                     );

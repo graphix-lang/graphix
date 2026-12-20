@@ -1165,7 +1165,19 @@ impl CallSite {
             // a callee nothing has reached (a parameter) takes its type from
             // the call, where a function type can say it
             None if args.iter().all(|(label, _)| label.is_none())
-                && !bounds::reached(&callee) =>
+                && !bounds::reached(&callee)
+                && !ctx.def_gate_params.is_empty()
+                && (matches!(
+                    self.fnode.view(),
+                    NodeView::Ref(r) if ctx.def_gate_params.contains_key(&r.id)
+                ) || bounds::fed_by_any(&callee, |addr| {
+                    ctx.def_gate_params.keys().any(|id| {
+                        ctx.env.by_id.get(id).is_some_and(|b| match &b.typ {
+                            Type::TVar(v) => v.cell_addr() == addr,
+                            _ => false,
+                        })
+                    })
+                })) =>
             {
                 let used = TypArc::new(used(raised));
                 if self.ftype.is_none() {
@@ -1221,13 +1233,20 @@ impl CallSite {
                         let mut changed = false;
                         let mut out = AHashMap::with_capacity(copies.len());
                         for (&k, t) in copies.iter() {
+                            let nk = match memo.remap_slot_addr(k) {
+                                Some(na) => {
+                                    changed = true;
+                                    na
+                                }
+                                None => k,
+                            };
                             match t.zonk_with(&mut memo) {
                                 Some(z) => {
                                     changed = true;
-                                    out.insert(k, z);
+                                    out.insert(nk, z);
                                 }
                                 None => {
-                                    out.insert(k, t.clone());
+                                    out.insert(nk, t.clone());
                                 }
                             }
                         }

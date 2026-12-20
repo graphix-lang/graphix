@@ -126,7 +126,7 @@ impl Arg {
             _ => return Err(PackError::UnknownTag),
         };
         let spec = match &node {
-            Some(n) => TArc::new(n.spec().clone()),
+            Some(n) => TArc::new(n.try_spec()?.clone()),
             None => NOP.clone(),
         };
         Ok((key, Arg::new(id, node, stage, spec)))

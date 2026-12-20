@@ -1345,12 +1345,17 @@ impl Reading {
                     continue;
                 }
             }
-            if let [ft] = &calls[..] {
-                if consumer_only && !self.upper_reaches_self(*addr, ft) {
-                    subst.insert(*addr, ft.clone());
+            if !calls.is_empty() {
+                if calls.len() == 1
+                    && consumer_only
+                    && !self.upper_reaches_self(*addr, &calls[0])
+                {
+                    subst.insert(*addr, calls[0].clone());
                     self.read.insert(*addr);
                 } else {
-                    self.graph.add_upper(*addr, ft.clone());
+                    for ft in &calls {
+                        self.graph.add_upper(*addr, ft.clone());
+                    }
                 }
                 changed = true;
             }

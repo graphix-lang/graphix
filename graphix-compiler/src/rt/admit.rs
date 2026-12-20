@@ -144,6 +144,7 @@ fn peel_src_members(env: &Env, src: &Type, out: &mut Vec<Type>) -> bool {
             | Type::Local(_)
             | Type::Hole
             | Type::Bound(_) => false,
+            Type::Settled(s) => go(env, &s.typ, seen, out),
             Type::TVar(tv) => tv.binding().is_some_and(|b| go(env, &b, seen, out)),
             Type::App(c, a) => app_filled(c, a).is_some_and(|f| go(env, &f, seen, out)),
             Type::Ref(tr) => {
