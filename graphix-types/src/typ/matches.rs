@@ -573,10 +573,15 @@ impl Type {
         env: &Env,
         mut could: impl FnMut(&Type) -> Result<bool>,
     ) -> Result<bool> {
-        let Type::TVar(cv) = c else { return Ok(true) };
+        let bounds: SmallVec<[Type; 2]> = match c {
+            Type::TVar(cv) => cv.cell_above().into_iter().collect(),
+            Type::Rigid(r) => r.bounds().iter().cloned().collect(),
+            Type::Scheme(sr) => sr.bounds().iter().cloned().collect(),
+            _ => return Ok(true),
+        };
         super::bounds::scoped(|| {
             let mut bounded = false;
-            for b in cv.cell_above().iter() {
+            for b in bounds.iter() {
                 let Type::Ref(tr) = b else { continue };
                 let Some(tid) = env.trait_of_ref(tr) else { continue };
                 let Some(heads) = env.impls_of(tid) else { continue };

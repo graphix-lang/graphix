@@ -1146,7 +1146,7 @@ impl TypeSeen {
                         .iter()
                         .any(|&i| strictly_identical(&self.items[i], t)))
             }
-            None => self.open_refs.iter().any(|&i| strictly_identical(&self.items[i], t)),
+            None => self.items.iter().any(|s| strictly_identical(s, t)),
         }
     }
 }
@@ -2336,7 +2336,9 @@ impl Solving {
         self.has_type_directed |= has_type_directed;
         self.singles.extend(singles);
         self.strips.extend(strips);
-        self.twins.extend(twins);
+        for (k, v) in twins {
+            self.twins.entry(k).or_insert(v);
+        }
         self.rigid_twins.extend(rigid_twins.drain());
         for (id, sinks) in rigid_sinks.drain() {
             self.rigid_sinks.entry(id).or_default().extend(sinks);
@@ -2388,6 +2390,10 @@ impl Solving {
             (self.asked.len(), self.judged.len(), self.strips.len());
         let sunk = self.sunk.clone();
         let has_type_directed = self.has_type_directed;
+        let (decl_sig, signature, closing_touched) =
+            (self.decl_sig, self.signature, self.closing_touched);
+        let unfold_steps =
+            (!self.unfolding.is_empty()).then(|| self.unfold_steps.clone());
         self.attempts += 1;
         let fits = f(self).is_ok();
         self.attempts -= 1;
@@ -2412,6 +2418,12 @@ impl Solving {
             self.strips.truncate(strips_mark);
             self.sunk = sunk;
             self.has_type_directed = has_type_directed;
+            self.decl_sig = decl_sig;
+            self.signature = signature;
+            self.closing_touched = closing_touched;
+            if let Some(steps) = unfold_steps {
+                self.unfold_steps = steps;
+            }
             for key in self.twinned.drain(twinned..) {
                 self.twins.remove(&key);
             }
@@ -3153,6 +3165,9 @@ impl Solving {
                             k.feeders.retain(|f| !m.contains_key(&f.cell_addr()));
                             k.sinks.retain(|f| !m.contains_key(&f.cell_addr()));
                             k.from.retain(|f| !m.contains_key(&f.cell_addr()));
+                            if let Some(set) = &mut k.from_addrs {
+                                set.retain(|addr| !m.contains_key(addr));
+                            }
                         }
                     }
                 });

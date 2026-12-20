@@ -73,10 +73,6 @@ pub struct DefTable {
     pub(super) calls_own: bool,
     pub(super) calls_captured: Box<[(ExprId, u32)]>,
     pub(super) captures: Box<[Captured]>,
-    /// The rows of the labeled defaults' nodes, which `settle_open` leaves
-    /// open: a call's bind narrows them by its own view of the label. Only
-    /// the definition's check reads it.
-    defaults: AHashSet<ExprId>,
     /// Under a check by bounds, the copy of a generic binding's scheme
     /// each call site through a read of it took, by the address of the
     /// scheme's cell each copies: an instance's call is an instance of
@@ -432,7 +428,6 @@ impl DefTable {
             calls_own,
             calls_captured,
             captures,
-            defaults: AHashSet::default(),
             copies: AHashMap::default(),
             written: OnceLock::new(),
             qop_extends: AHashMap::default(),
@@ -741,7 +736,6 @@ impl DefTable {
             self.calls_captured.clone(),
             self.captures.clone(),
         );
-        out.defaults = self.defaults.clone();
         out.copies = copies;
         out.qop_extends = self.qop_extends.clone();
         out.ref_binds = self.ref_binds.clone();
@@ -920,7 +914,6 @@ impl DefTable {
             calls_own: self.calls_own,
             calls_captured: self.calls_captured.clone(),
             captures: self.captures.clone(),
-            defaults: self.defaults.clone(),
             copies,
             written: self.written.clone(),
             qop_extends: self.qop_extends.clone(),
@@ -1068,7 +1061,6 @@ impl DefTable {
             self.calls_captured.clone(),
             self.captures.clone(),
         );
-        out.defaults = self.defaults.clone();
         out.copies = copies;
         out.qop_extends = self.qop_extends.clone();
         out.ref_binds = self.ref_binds.clone();
@@ -1109,7 +1101,6 @@ impl DefTable {
         }
         if !ids.is_empty() {
             self.seed_and_own(def_env, checked, RowsOf::Nodes(&ids));
-            self.defaults.extend(ids.drain());
         }
     }
 

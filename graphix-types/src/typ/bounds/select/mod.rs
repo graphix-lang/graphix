@@ -86,8 +86,8 @@ impl<V> Drop for Pat<V> {
         ) {
             return;
         }
-        let mut stack: Vec<Pat<V>> = Vec::new();
-        let push_children = |p: &mut Pat<V>, stack: &mut Vec<Pat<V>>| match p {
+        let mut stack: SmallVec<[Pat<V>; 8]> = SmallVec::new();
+        let push_children = |p: &mut Pat<V>, stack: &mut SmallVec<[Pat<V>; 8]>| match p {
             Pat::Any(_) | Pat::Bool(_, _) | Pat::Lit(_, _) | Pat::LitVal(_, _) => {}
             Pat::Test(_, sub) | Pat::Abs(_, _, sub) | Pat::Whole(_, sub) => {
                 stack.push(std::mem::replace(&mut **sub, Pat::Any(None)));

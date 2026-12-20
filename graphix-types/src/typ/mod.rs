@@ -1320,6 +1320,11 @@ impl TypeRef {
 
     /// The filled cell's definition, else the name's in its scope now;
     /// fills nothing.
+    /// The canonical [`TypeDefId`] this ref resolves to, without caching.
+    pub fn def_key_peek(&self, env: &Env) -> Option<TypeDefId> {
+        self.resolve_peek(env).map(|d| d.def_key())
+    }
+
     pub(crate) fn resolve_peek(&self, env: &Env) -> Option<sync::Arc<ResolvedRef>> {
         match self.peek_target(env) {
             Peeked::Def(d) => Some(d),
@@ -1780,6 +1785,7 @@ mod tag {
     pub const SETTLED: u8 = 30;
     pub const SCHEME: u8 = 31;
     pub const LOCAL: u8 = 32;
+    pub const RIGID: u8 = 33;
 }
 
 pub(super) fn key_text(s: &str, out: &mut Vec<u8>) {
@@ -1872,7 +1878,7 @@ impl Type {
                 key_text(name, out);
             }
             Type::Rigid(r) => {
-                out.put_u8(tag::TVAR);
+                out.put_u8(tag::RIGID);
                 out.put_u64_le(r.slot_addr() as u64);
             }
             Type::Scheme(sr) => {

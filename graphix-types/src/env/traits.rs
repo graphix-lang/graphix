@@ -902,7 +902,25 @@ impl Env {
         params: &TypSlice<Type>,
     ) -> Option<Arc<ImplDef>> {
         let t = Type::Abstract { id, params: params.clone() };
-        self.find_impl(CoreTrait::Cast.id(), &t).ok().flatten()
+        if let Some(im) = self.find_impl(CoreTrait::Cast.id(), &t).ok().flatten() {
+            return Some(im);
+        }
+        if !t.has_free() {
+            return None;
+        }
+        let list = self.impls_of(CoreTrait::Cast.id())?;
+        let mut found: Option<Arc<ImplDef>> = None;
+        for im in list.iter() {
+            if self.head_abstract(&im.target) == Some(id)
+                && self.heads_overlap(&im.target, &t).unwrap_or(false)
+            {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(im.clone());
+            }
+        }
+        found
     }
 
     /// The abstract type an impl head names, through its typedef chain: two

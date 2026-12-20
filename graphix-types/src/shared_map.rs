@@ -471,7 +471,11 @@ where
     }
 
     fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
-        let n = decode_varint(buf)? as usize;
+        let n =
+            usize::try_from(decode_varint(buf)?).map_err(|_| PackError::InvalidFormat)?;
+        if n > buf.remaining() {
+            return Err(PackError::BufferShort);
+        }
         let mut map = Map::default();
         for _ in 0..n {
             let k = K::decode(buf)?;
@@ -496,7 +500,11 @@ where
     }
 
     fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
-        let n = decode_varint(buf)? as usize;
+        let n =
+            usize::try_from(decode_varint(buf)?).map_err(|_| PackError::InvalidFormat)?;
+        if n > buf.remaining() {
+            return Err(PackError::BufferShort);
+        }
         let mut set = Set::default();
         for _ in 0..n {
             if set.insert_cow(K::decode(buf)?) {

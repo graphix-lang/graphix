@@ -584,7 +584,7 @@ impl Env {
                 bail!("{}", rep_changed(self, name, &old.rep))
             }
         }
-        let mut inserted_rep = None;
+        let mut prev_rep = None;
         if let (Type::Abstract { id, .. }, Some(rep)) = (&typ, &rep) {
             // A re-registration never hides a published definition.
             let old = self.abstract_reps.get(id).cloned();
@@ -625,16 +625,21 @@ impl Env {
                     named: old.as_ref().map(|o| o.named.clone()).unwrap_or_default(),
                     ephemeral,
                 };
-                if old.is_none() {
-                    inserted_rep = Some(*id);
-                }
+                prev_rep = Some((*id, old));
                 self.abstract_reps.insert(*id, Arc::new(r));
             }
         }
         match self.typedef_shape(name, &typ, &td_def) {
             Err(e) => {
-                if let Some(id) = inserted_rep {
-                    self.abstract_reps.remove(&id);
+                if let Some((id, old)) = prev_rep {
+                    match old {
+                        Some(r) => {
+                            self.abstract_reps.insert(id, r);
+                        }
+                        None => {
+                            self.abstract_reps.remove(&id);
+                        }
+                    }
                 }
                 self.undeftype(scope, name);
                 Err(e)

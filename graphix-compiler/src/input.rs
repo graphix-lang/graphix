@@ -507,7 +507,6 @@ pub(crate) enum Pending {
 
 /// Queue a catch handler for the post-solve silent-catch warning check
 /// (`check_pending_names`).
-#[allow(dead_code)]
 pub(crate) fn defer_silent_catch(
     ctx: &mut CompileCtx,
     binder: Type,

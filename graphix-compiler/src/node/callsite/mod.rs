@@ -768,12 +768,7 @@ impl CallSite {
 
     /// Re-point this call's function node at binding `bind`.
     pub(super) fn retarget(&mut self, ctx: &mut CompileCtx, bind: BindId) {
-        let typ = ctx
-            .env
-            .by_id
-            .get(&bind)
-            .map(|b| b.typ.clone())
-            .unwrap_or_else(Type::empty_tvar);
+        let typ = ctx.env.by_id.get(&bind).map(|b| b.typ.clone()).unwrap_or(Type::Bottom);
         let fspec = match &self.spec.kind {
             ExprKind::Apply(a) => (*a.function).clone(),
             _ => (*self.spec).clone(),

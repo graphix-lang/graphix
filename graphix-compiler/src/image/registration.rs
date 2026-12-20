@@ -425,11 +425,18 @@ impl ExecCtx<'_> {
         if table.has_remaining() {
             return Err(PackError::InvalidFormat);
         }
+        let heap_end = offsets
+            .iter()
+            .map(|(at, _)| *at as usize)
+            .min()
+            .unwrap_or(table_at)
+            .min(table_at);
         let shared = ImageDecoder::new(counts, image.clone(), offsets)?.share();
         *decoder_keep = Some(shared.clone());
         let mut dec = shared.lock();
         {
             let restored = dec.ext::<Restored>();
+            restored.heap_end = Some(heap_end);
             restored.fastcalls = self
                 .registry
                 .builtins

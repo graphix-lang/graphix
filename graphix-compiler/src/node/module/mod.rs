@@ -880,24 +880,33 @@ impl Module {
 
     /// Map each signature `BindId` to its impl binding's `LambdaDef`, and
     /// to the builtin it names, so cross-module calls resolve statically.
-    pub(crate) fn proxy_lambda_defs(&self, ctx: &mut CompileCtx) {
+    /// Returns whether any new mapping was inserted.
+    pub(crate) fn proxy_lambda_defs(&self, ctx: &mut CompileCtx) -> bool {
         // a dynamic body's outer bindings are rebound at each load, so a
         // call through one dispatches dynamically
         if let Body::Dynamic { .. } = self.body {
-            return;
+            return false;
         }
+        let mut changed = false;
         for Proxy { inner, outer, .. } in self.loaded.proxy.iter() {
             let hit = ctx.bind_to_lambda.contains_key(inner);
             if crate::dbgenv::gxdbg_resolve() {
                 eprintln!("B2L-PROXY {inner:?} -> {outer:?} hit={hit}");
             }
-            if let Some(fv) = ctx.bind_to_lambda.get(inner).cloned() {
+            if !ctx.bind_to_lambda.contains_key(outer)
+                && let Some(fv) = ctx.bind_to_lambda.get(inner).cloned()
+            {
                 ctx.bind_to_lambda.insert(*outer, fv);
+                changed = true;
             }
-            if let Some(info) = ctx.builtin_bindings.get(inner).cloned() {
+            if !ctx.builtin_bindings.contains_key(outer)
+                && let Some(info) = ctx.builtin_bindings.get(inner).cloned()
+            {
                 ctx.builtin_bindings.insert(*outer, info);
+                changed = true;
             }
         }
+        changed
     }
 
     /// Run the children's `typecheck1` under the module's private env,

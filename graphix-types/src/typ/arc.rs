@@ -12,7 +12,7 @@ use std::{
     hash::{Hash, Hasher},
     ops::{BitOr, BitOrAssign, Deref},
 };
-use triomphe::{Arc, HeaderWithLength, ThinArc};
+use triomphe::{Arc, ThinArc};
 
 /// Bitmask summarizing which non-ground variable / provenance variants appear
 /// anywhere structurally inside a [`crate::typ::Type`] allocation.
@@ -276,24 +276,6 @@ impl<T> TypSlice<T> {
     pub fn is_unique(&self) -> bool {
         Self::strong_count(self) == 1
     }
-
-    #[inline]
-    pub fn from_exact_iter<I>(items: I) -> Self
-    where
-        T: HasTypeFlags,
-        I: ExactSizeIterator<Item = T>,
-    {
-        let mut flags = TypeFlags::EMPTY;
-        let mut arc = Arc::from_header_and_iter(
-            HeaderWithLength::new(TypeFlags::EMPTY, items.len()),
-            items.map(|x| {
-                flags |= x.type_flags();
-                x
-            }),
-        );
-        Arc::get_mut(&mut arc).expect("fresh Arc is unique").header.header = flags;
-        Self(Arc::into_thin(arc))
-    }
 }
 
 impl<T> Clone for TypSlice<T> {
@@ -430,7 +412,11 @@ impl<T: Pack + HasTypeFlags> Pack for TypSlice<T> {
     }
 
     fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
-        let v = <Vec<T> as Pack>::decode(buf)?;
+        let n = crate::image::decode_count(buf, 1)?;
+        let mut v = Vec::with_capacity(n.min(crate::image::PREALLOC_CAP));
+        for _ in 0..n {
+            v.push(<T as Pack>::decode(buf)?);
+        }
         Ok(Self::from(v))
     }
 }

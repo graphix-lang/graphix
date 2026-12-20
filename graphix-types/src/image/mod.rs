@@ -1102,11 +1102,20 @@ fn source_decode(buf: &mut impl Buf) -> Result<Source, PackError> {
     match buf.get_u8() {
         0 => {
             let n = decode_count(buf, 1).map_err(|_| PackError::BufferShort)?;
-            if buf.chunk().len() < n {
+            if buf.remaining() < n {
                 return Err(PackError::BufferShort);
             }
-            let p = path_from_bytes(&buf.chunk()[..n])?;
-            buf.advance(n);
+            let p = if buf.chunk().len() >= n {
+                let p = path_from_bytes(&buf.chunk()[..n])?;
+                buf.advance(n);
+                p
+            } else {
+                let mut tmp: poolshark::local::LPooled<Vec<u8>> =
+                    poolshark::local::LPooled::take();
+                tmp.resize(n, 0);
+                buf.copy_to_slice(&mut tmp);
+                path_from_bytes(&tmp)?
+            };
             Ok(Source::File(p))
         }
         1 => Ok(Source::Netidx(Pack::decode(buf)?)),
@@ -1738,7 +1747,11 @@ pub(crate) fn settled_decode(buf: &mut impl Buf) -> Result<Arc<Settled>, PackErr
         |sub| {
             let name = Pack::decode(sub)?;
             let typ = Pack::decode(sub)?;
-            let above: Vec<Type> = Pack::decode(sub)?;
+            let n = decode_count(sub, 1)?;
+            let mut above = Vec::with_capacity(n.min(PREALLOC_CAP));
+            for _ in 0..n {
+                above.push(Type::decode(sub)?);
+            }
             let demanded = bool::decode(sub)?;
             let at_input_end = bool::decode(sub)?;
             Ok(Settled::with_parts(

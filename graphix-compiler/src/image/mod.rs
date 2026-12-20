@@ -83,6 +83,8 @@ pub(crate) struct Restored {
     pub(crate) io_builtins: ahash::AHashSet<&'static str>,
     /// Where each instance written to the heap starts in the image.
     pub(crate) instances: AHashMap<LambdaInstanceId, u64>,
+    /// Exclusive byte offset where the instance heap ends in the image.
+    pub(crate) heap_end: Option<usize>,
     /// What each instance in the heap reads, its callees by instance.
     pub(crate) instance_refs: triomphe::Arc<InstanceRefsTable>,
     /// An instance is decoding at its site's first dispatch: the imaged

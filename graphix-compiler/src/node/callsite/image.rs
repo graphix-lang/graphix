@@ -231,25 +231,35 @@ impl CallSite {
             })?;
         let mut dec = shared.lock();
         let mark = ctx.fusion.restored_mark();
-        let at = dec
+        let (at, heap_end) = dec
             .ext_ref::<image::Restored>()
-            .and_then(|r| r.instances.get(&instance).copied());
+            .map(|r| (r.instances.get(&instance).copied(), r.heap_end))
+            .unwrap_or((None, None));
         let decoded = match at {
             None => Err(anyhow!("instance {instance:?} is not in the image")),
             Some(at) => {
+                struct ResetMaterializing<'a> {
+                    dec: &'a mut image::ImageDecoder,
+                    outer: bool,
+                }
+                impl Drop for ResetMaterializing<'_> {
+                    fn drop(&mut self) {
+                        self.dec.ext::<image::Restored>().materializing = self.outer;
+                    }
+                }
                 let image = dec.image().clone();
                 let outer =
                     mem::replace(&mut dec.ext::<image::Restored>().materializing, true);
-                let decoded = image::DecodeImage::with(&mut dec, || {
-                    let Some(mut sub) = image.get(at as usize..) else {
-                        bail!("instance {instance:?} at {at} is past the image")
+                let guard = ResetMaterializing { dec: &mut dec, outer };
+                image::DecodeImage::with(guard.dec, || {
+                    let end = heap_end.map_or(image.len(), |e| e.min(image.len()));
+                    let Some(mut sub) = image.get(at as usize..end) else {
+                        bail!("instance {instance:?} at {at} is past the instance heap")
                     };
                     let gxl = GXLambda::image_decode(ctx, &mut sub)
                         .map_err(|e| anyhow!("instance {instance:?} at {at}: {e:?}"))?;
                     Ok(gxl)
-                });
-                dec.ext::<image::Restored>().materializing = outer;
-                decoded
+                })
             }
         };
         drop(dec);

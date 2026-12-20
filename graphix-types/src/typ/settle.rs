@@ -445,7 +445,7 @@ impl Type {
     /// left a parameter undecided carries no cell a later check could
     /// still decide).
     pub fn frozen(&self, env: &Env) -> Type {
-        if self.tvar_free() {
+        if self.is_tvar_free() {
             return self.clone();
         }
         struct State<'e> {
@@ -453,16 +453,20 @@ impl Type {
             /// Each cell's fixed type, by address, with the cell held so a
             /// witness's fresh cell keeps its address for the walk.
             cells: LPooled<AHashMap<usize, (TVar, Type)>>,
-            /// Memoized composite results keyed by `node_addr` when no active
+            /// Memoized composite results keyed by `part_key` when no active
             /// cyclic cell was hit beneath them.
-            nodes: LPooled<AHashMap<usize, (Type, Option<Type>)>>,
+            nodes: LPooled<AHashMap<super::NodeKey, (Type, Option<Type>)>>,
             active_cells: SmallVec<[usize; 4]>,
             hit_active: bool,
         }
         impl State<'_> {
             /// `None` where nothing beneath holds a cell.
-            fn go(&mut self, t: &Type) -> Option<Type> {
-                if t.tvar_free() {
+            fn go(
+                &mut self,
+                t: &Type,
+                graphs: &mut super::SchemeRemapMap,
+            ) -> Option<Type> {
+                if t.is_tvar_free() {
                     return None;
                 }
                 crate::stack::ensure_sufficient(|| match t {
@@ -478,9 +482,9 @@ impl Type {
                         self.active_cells.push(addr);
                         let prev_hit = std::mem::replace(&mut self.hit_active, false);
                         let r = match tv.binding() {
-                            Some(b) => self.go(&b).unwrap_or(b),
+                            Some(b) => self.go(&b, graphs).unwrap_or(b),
                             None => match tv.witness(self.env) {
-                                Ok(Ok(w)) => self.go(&w).unwrap_or(w),
+                                Ok(Ok(w)) => self.go(&w, graphs).unwrap_or(w),
                                 _ => Type::Bottom,
                             },
                         };
@@ -492,15 +496,36 @@ impl Type {
                         }
                         Some(r)
                     }
+                    Type::Scheme(sr) => {
+                        if !sr.graph.has_external_vars() {
+                            return None;
+                        }
+                        let mapped = super::SchemeGraph::map_types(
+                            &sr.graph,
+                            &mut |sub, g| self.go(sub, g),
+                            graphs,
+                        );
+                        let gptr = triomphe::Arc::as_ptr(&sr.graph) as usize;
+                        if let Some(remap) = graphs.get(&gptr)
+                            && let Some(next) = remap.try_map_ref(sr)
+                        {
+                            return Some(Type::Scheme(next));
+                        }
+                        mapped.map(|g| {
+                            let mut next = super::SchemeRef::of(&g, sr.slot);
+                            next.name = sr.name.clone();
+                            Type::Scheme(next)
+                        })
+                    }
                     t => {
-                        let key = super::node_addr(t);
+                        let key = t.part_key();
                         if let Some(k) = key
                             && let Some((_, cached)) = self.nodes.get(&k)
                         {
                             return cached.clone();
                         }
                         let prev_hit = std::mem::replace(&mut self.hit_active, false);
-                        let r = t.cow_children(&mut |c| self.go(c));
+                        let r = t.cow_children(&mut |c| self.go(c, graphs));
                         let inner_hit = self.hit_active;
                         self.hit_active = prev_hit || inner_hit;
                         if !inner_hit && let Some(k) = key {
@@ -518,7 +543,8 @@ impl Type {
             active_cells: SmallVec::new(),
             hit_active: false,
         };
-        st.go(self).unwrap_or_else(|| self.clone())
+        let mut graphs: LPooled<super::SchemeRemapMap> = LPooled::take();
+        st.go(self, &mut graphs).unwrap_or_else(|| self.clone())
     }
 }
 

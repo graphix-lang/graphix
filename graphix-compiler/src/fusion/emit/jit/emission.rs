@@ -876,6 +876,18 @@ fn same_layout(a: &Option<SiteLayout>, b: &Option<SiteLayout>) -> bool {
             a.words == b.words
                 && a.anchors.len() == b.anchors.len()
                 && a.self_blocks.len() == b.self_blocks.len()
+                && a.anchors.iter().zip(b.anchors.iter()).all(|(x, y)| {
+                    x.rel == y.rel
+                        && x.own_levels == y.own_levels
+                        && x.stamp == y.stamp
+                        && x.leaf.is_some() == y.leaf.is_some()
+                })
+                && a.self_blocks.iter().zip(b.self_blocks.iter()).all(|(x, y)| {
+                    x.rel == y.rel
+                        && x.stamp == y.stamp
+                        && x.layout.words == y.layout.words
+                        && x.layout.slots.len() == y.layout.slots.len()
+                })
         }
         (None, None) => true,
         _ => false,

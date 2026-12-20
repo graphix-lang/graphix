@@ -1369,11 +1369,26 @@ impl Update for Select {
             // share) is checked as a program's are, in a check of its own
             None => {
                 let mut check = bounds::Check::begin();
-                self.check_by_bounds(ctx).and_then(|()| check.end(&ctx.env))?;
-                let mut memo = crate::typ::ZonkMemo::input_end();
-                self.zonk_types(&mut memo);
-                self.for_each_child_mut(&mut |c| c.zonk(&mut memo));
-                Ok(())
+                let zmark = check.began().then(|| crate::ZonkMark::begin(ctx));
+                let res = self.check_by_bounds(ctx).and_then(|()| check.end(&ctx.env));
+                match res {
+                    Ok(()) => {
+                        if let Some(zmark) = zmark {
+                            let mut memo = crate::typ::ZonkMemo::input_end();
+                            self.zonk_types(&mut memo);
+                            self.for_each_child_mut(&mut |c| c.zonk(&mut memo));
+                            zmark.zonk(ctx, &mut memo);
+                        }
+                        Ok(())
+                    }
+                    Err(e) => {
+                        bounds::freeze_err(&e);
+                        if let Some(zmark) = zmark {
+                            zmark.discard(ctx);
+                        }
+                        Err(e)
+                    }
+                }
             }
         }
     }

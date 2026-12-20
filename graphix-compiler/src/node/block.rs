@@ -876,10 +876,17 @@ fn typecheck0_modules<'a>(
     }
     check_in_tasks(ctx, work, module, |n, task| n.typecheck0(task))?;
     // an interface binding takes a sibling's definition only once the
-    // run's tasks joined: each task was forked before the others checked
-    for n in run.iter() {
-        if let NodeView::Module(m) = n.view() {
-            m.proxy_lambda_defs(ctx)
+    // run's tasks joined: each task was forked before the others checked.
+    // Loop to fixpoint so chained re-exports across siblings settle in any order.
+    loop {
+        let mut changed = false;
+        for n in run.iter() {
+            if let NodeView::Module(m) = n.view() {
+                changed |= m.proxy_lambda_defs(ctx);
+            }
+        }
+        if !changed {
+            break;
         }
     }
     Ok(())

@@ -53,6 +53,8 @@ pub(super) struct Waiting<T> {
     by_id: IntMap<BindId, Fifo<T>>,
     /// The variables with writes waiting, in the order they began to.
     ids: VecDeque<BindId>,
+    /// Variables currently queued in `ids`, preventing duplicates after `forget`.
+    in_ids: IntSet<BindId>,
     taken: IntSet<BindId>,
     /// Monotonic counter numbering each waiting write; 0 before any write.
     seq: u64,
@@ -111,6 +113,7 @@ impl<T> Default for Waiting<T> {
         Self {
             by_id: IntMap::default(),
             ids: VecDeque::new(),
+            in_ids: IntSet::default(),
             taken: IntSet::default(),
             seq: 0,
         }
@@ -124,7 +127,7 @@ impl<T> Waiting<T> {
 
     fn push_with_seq(&mut self, id: BindId, from: BindId, t: T, via: Via, seq: u64) {
         let q = self.by_id.entry(id).or_default();
-        if q.is_empty() {
+        if q.is_empty() && self.in_ids.insert(id) {
             self.ids.push_back(id);
         }
         q.push((t, via, from, seq));
@@ -237,6 +240,7 @@ impl<T> Waiting<T> {
     pub(super) fn take(&mut self, out: &mut Vec<(BindId, T, Via)>) {
         for _ in 0..self.ids.len() {
             let id = self.ids.pop_front().expect("a waiting variable");
+            self.in_ids.remove(&id);
             let Some((_, via, _, _)) = self.by_id.get(&id).and_then(|q| q.front()) else {
                 continue;
             };
@@ -269,7 +273,7 @@ impl<T> Waiting<T> {
                     }
                 }
             }
-            if self.by_id.contains_key(&id) {
+            if self.by_id.contains_key(&id) && self.in_ids.insert(id) {
                 self.ids.push_back(id);
             }
         }

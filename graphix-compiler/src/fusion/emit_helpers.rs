@@ -1272,8 +1272,10 @@ fn graphix_valarray_empty_borrowed() -> u64 {
 /// Whether `v` is a `*typ`, as a select arm's written type test asks
 /// (`Type::is_a`), under the invoking kernel's env loan. Borrows `v`.
 fn graphix_value_is_a(typ: *const Type, v: ManuallyDrop<TagValue>) -> u8 {
-    let (typ, env) = unsafe { (&*typ, kernel_env()) };
-    v.with_value(|v| typ.is_a(env, v)) as u8
+    guard_panic(0, || {
+        let (typ, env) = unsafe { (&*typ, kernel_env()) };
+        v.with_value(|v| typ.is_a(env, v)) as u8
+    })
 }
 
 /// Start an owned string buffer; pair with `graphix_string_buf_finalize`

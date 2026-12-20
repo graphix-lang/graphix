@@ -1225,17 +1225,17 @@ impl TVar {
         }
     }
 
-    /// What the program wrote of the cell ([`TCell::declared`]).
+    /// What the program wrote of the cell (`declared` bounds).
     pub fn cell_declared(&self) -> SmallVec<[Type; 1]> {
         self.peek(|c| c.above.declared().into())
     }
 
-    /// What the check learned the cell flows to ([`TCell::upper`]).
+    /// What the check learned the cell flows to (`upper` bounds).
     pub fn cell_upper(&self) -> SmallVec<[Type; 1]> {
         self.peek(|c| c.above.upper().into())
     }
 
-    /// Everything the cell's binding must fit ([`TCell::above`]).
+    /// Everything the cell's binding must fit (`declared` + `upper` bounds).
     pub fn cell_above(&self) -> SmallVec<[Type; 1]> {
         self.peek(|c| c.above.all().into())
     }

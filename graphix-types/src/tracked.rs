@@ -4,7 +4,6 @@
 
 use crate::env::{Map, Set};
 use poolshark::local::LPooled;
-use smallvec::SmallVec;
 use std::{fmt::Debug, hash::Hash, ops::Deref};
 
 /// Add a joined fork's touched keys to the parent's, whose order does
@@ -259,17 +258,18 @@ impl<K: Hash + Eq + Clone + Debug, V: Clone + Debug + SameValue> TrackedMap<K, V
             (Some(a), Some(b)) => a.same_value(b),
             _ => false,
         };
-        let mut merged_keys: SmallVec<[&K; 4]> = SmallVec::new();
+        let mut merged_keys: Option<ahash::AHashSet<&K>> = None;
         for k in touched.iter() {
             let theirs = map.get(k);
             let mine = self.map.get(k);
-            if same(theirs, mine) || merged_keys.contains(&k) {
+            if same(theirs, mine) || merged_keys.as_ref().is_some_and(|s| s.contains(&k))
+            {
                 continue;
             }
             let next = if base.as_ref().is_none_or(|base| same(mine, base.get(k))) {
                 theirs.cloned()
             } else {
-                merged_keys.push(k);
+                merged_keys.get_or_insert_default().insert(k);
                 merge(mine, theirs)
             };
             match next {

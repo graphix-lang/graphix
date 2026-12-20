@@ -123,6 +123,7 @@ impl Rem {
         if empty_elem && (from == 0 || taken & 1 == 1) {
             return Rem::empty();
         }
+        let taken = if from < 64 { taken & ((1u64 << from) - 1) } else { taken };
         match (taken, from) {
             (0, usize::MAX) => Rem::Plain(array),
             (taken, from) if from <= 64 && (0..from).all(|n| taken >> n & 1 == 1) => {

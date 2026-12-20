@@ -319,9 +319,11 @@ pub(super) fn join(env: &Env, ts: &[Type]) -> Result<Type> {
         if evicted {
             all_decided.retain(|&i| kept[i].is_some());
             broad.retain(|&i| kept[i].is_some());
-            if head != JoinHead::Broad
-                && let Some(bucket) = by_head.get_mut(&head)
-            {
+            if head == JoinHead::Broad {
+                for bucket in by_head.values_mut() {
+                    bucket.retain(|i| kept[*i].is_some());
+                }
+            } else if let Some(bucket) = by_head.get_mut(&head) {
                 bucket.retain(|i| kept[*i].is_some());
             }
         }

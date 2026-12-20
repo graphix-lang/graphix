@@ -719,7 +719,7 @@ fn pattern_has_literal(pat: &StructPatternNode) -> bool {
 }
 
 fn map_key_holds_abstract(typ: &Type, env: &Env) -> bool {
-    type RefKey = (ModPath, ModPath, SmallVec<[Type; 2]>);
+    type RefKey = (crate::typ::TypeDefId, SmallVec<[Type; 2]>);
     fn walk(
         t: &Type,
         env: &Env,
@@ -737,11 +737,11 @@ fn map_key_holds_abstract(typ: &Type, env: &Env) -> bool {
                     ms.iter().any(|m| walk(m, env, seen_refs, seen_sets))
                 }
                 Some(Type::Ref(tr)) => {
-                    let key: RefKey = (
-                        tr.scope.clone(),
-                        tr.name.clone(),
-                        tr.params.iter().map(Type::resolve_tvars).collect(),
-                    );
+                    let Some(def_key) = tr.def_key_peek(env) else {
+                        return false;
+                    };
+                    let key: RefKey =
+                        (def_key, tr.params.iter().map(Type::resolve_tvars).collect());
                     if !seen_refs.insert(key) {
                         return false;
                     }
@@ -800,6 +800,9 @@ pub(crate) fn unfolds_past(t: &Type, cap: u32) -> bool {
             }
             if let Type::TVar(tv) = t {
                 return tv.binding().map_or(1, |b| size(&b, cap, memo));
+            }
+            if let Type::Settled(s) = t {
+                return size(&s.typ, cap, memo);
             }
             let key = match t {
                 Type::Abstract { params, .. } => {

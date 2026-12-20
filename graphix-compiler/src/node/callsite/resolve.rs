@@ -299,7 +299,10 @@ impl CallSite {
         // definition's own type for it stands, which a collection's
         // callback is built from
         let sig = f.sig();
-        let silent = view.args.iter().any(|a| matches!(a.typ, Type::Bottom));
+        let silent = view
+            .args
+            .iter()
+            .any(|a| matches!(a.typ, Type::Bottom) || a.typ.is_settled_bottom());
         if same_parameters(view, sig) && !silent {
             return Ok(None);
         }

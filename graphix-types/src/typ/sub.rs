@@ -169,6 +169,7 @@ pub(crate) fn step<M: SubMode>(
         (Type::TVar(x), Type::TVar(y)) if x.same_cell(y) => return Ok(()),
         (Type::Rigid(x), Type::Rigid(y)) if x.same_rigid(y) => return Ok(()),
         (Type::Scheme(x), Type::Scheme(y)) if x.same_scheme(y) => return Ok(()),
+        (Type::Param(x), Type::Param(y)) if x == y => return Ok(()),
         (Type::Bottom, _) => {
             m.track(&sup);
             return Ok(());
@@ -335,14 +336,19 @@ pub(crate) fn step<M: SubMode>(
         };
     }
     if let Type::TVar(v) = &sub {
-        if let Type::Set(ms) = &sup
-            && ms
-                .iter()
-                .any(|elem| matches!(&*decided(elem), Type::TVar(w) if w.same_cell(v)))
-        {
-            m.track(&sub);
-            m.track(&sup);
-            return Ok(());
+        if let Type::Set(ms) = &sup {
+            let mut has_same = false;
+            for elem in ms.iter() {
+                if matches!(m.prepare(env, elem)?, Type::TVar(ref w) if w.same_cell(v)) {
+                    has_same = true;
+                    break;
+                }
+            }
+            if has_same {
+                m.track(&sub);
+                m.track(&sup);
+                return Ok(());
+            }
         }
         let addr = v.cell_addr();
         if !m.push_through(addr) {
@@ -957,7 +963,7 @@ fn type_ident(env: &Env, t: &Type, memo: &mut AHashMap<usize, Side>) -> Side {
 
 /// What a failed alternative takes back ([`Decided::try_sub`]).
 enum Undo {
-    Memo((usize, usize, bool, usize)),
+    Memo((super::NodeKey, super::NodeKey, bool, usize)),
     Name((Side, Side, bool, usize)),
     CellPair((usize, usize, bool, usize)),
     Inst(usize),
@@ -984,8 +990,8 @@ struct Decided<'e> {
     skolem_count: u32,
     fn_depth: u32,
     idents: LPooled<AHashMap<(usize, usize), Side>>,
-    /// Memoized `(sub_addr, sup_addr, invariant, inst_ver) -> (holds, relied)`.
-    memo: LPooled<AHashMap<(usize, usize, bool, usize), (bool, usize)>>,
+    /// Memoized `(sub_key, sup_key, invariant, inst_ver) -> (holds, relied)`.
+    memo: LPooled<AHashMap<(super::NodeKey, super::NodeKey, bool, usize), (bool, usize)>>,
     keep: LPooled<Vec<Type>>,
     trail: LPooled<Vec<Undo>>,
     /// Local instantiation of `sub`'s own quantifiers in `relate_fn`.
@@ -1752,8 +1758,9 @@ impl SubMode for Decided<'_> {
             let (sub, sup) = (self.decided_inst(sub), self.decided_inst(sup));
             let (sub, sup) = (&*sub, &*sup);
             let entry_ver = self.inst_ver;
-            let key = node_addr(sub)
-                .zip(node_addr(sup))
+            let key = sub
+                .part_key()
+                .zip(sup.part_key())
                 .map(|(x, y)| (x, y, self.invariant, entry_ver));
             if let Some(k) = key {
                 if k.0 == k.1 && !matches!(sup, Type::Ref(_)) {

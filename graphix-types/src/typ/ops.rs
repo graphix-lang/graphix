@@ -1976,28 +1976,7 @@ impl Type {
                     Some(Type::Ref(TypArc::new(tr.with_scope(scope.clone(), params))))
                 }
                 Type::Fn(ft) => {
-                    let walked = ft.cow_walk(|c| go(c, scope));
-                    let mut bounds_changed = false;
-                    let mut bounds: LPooled<Vec<(ArcStr, Type)>> = ft
-                        .bounds
-                        .iter()
-                        .map(|(n, b)| match go(b, scope) {
-                            Some(nb) => {
-                                bounds_changed = true;
-                                (n.clone(), nb)
-                            }
-                            None => (n.clone(), b.clone()),
-                        })
-                        .collect();
-                    if walked.is_some() || bounds_changed {
-                        let mut f = walked.unwrap_or_else(|| (**ft).clone());
-                        if bounds_changed {
-                            f.bounds = TypSlice::from_iter(bounds.drain(..));
-                        }
-                        Some(Type::Fn(TypArc::new(f)))
-                    } else {
-                        None
-                    }
+                    ft.cow_walk(|c| go(c, scope)).map(|f| Type::Fn(TypArc::new(f)))
                 }
                 t => t.cow_children(&mut |c| go(c, scope)),
             })

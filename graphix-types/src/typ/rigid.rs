@@ -596,8 +596,8 @@ impl RigidRef {
     }
 
     /// Address of this rigid variable's slot inside its live `Arc<RigidGroup>`,
-    /// tagged `0b101` so it is disjoint from `node_addr` (`0..=4`) and `CellLock`
-    /// ids (`0b111`).
+    /// tagged `0b101` so it is disjoint from `node_addr` (`0..=4`) and `TVar`
+    /// `cell_addr` (`0b111`).
     #[inline]
     pub fn slot_addr(&self) -> usize {
         (self.entry() as *const RigidSlot).addr() | 5
