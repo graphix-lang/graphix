@@ -1531,7 +1531,17 @@ pub(super) fn mono_reuse(
         // no more: a body that asks it to be one type with whatever else
         // holds the variable is then refused, at the definition
         let positional = |a: &&Arg| matches!(a.kind, ArgKind::Positional);
-        let first = l.args.iter().find(positional).and_then(|a| a.constraint.as_ref());
+        let Some(first_arg) = l.args.iter().find(positional) else { continue };
+        if let LambdaBody::Expr(body) = &l.body {
+            let mut param_written = false;
+            first_arg.pattern.with_names(&mut |name| {
+                param_written |= writes(std::slice::from_ref(body), name);
+            });
+            if param_written {
+                continue;
+            }
+        }
+        let first = first_arg.constraint.as_ref();
         let shared = l.constraints.iter().any(|(name, _)| {
             let named = |t: &Type| names(t, name);
             first.is_some_and(named)

@@ -561,6 +561,16 @@ async fn must_reject_families_are_refused_where_their_rules_say() {
         "{:?}",
         rep.rejects
     );
+    // a parameter written in the lambda body widens beyond a call's primitive
+    // argument, so narrowing it refuses inside the clone itself
+    let written_param = "{ let h = |x, b: bool| { x <- 1; select b { true => x, false => 1 } }; \
+           let _ = h(\"s\", false); h(-1, true) }";
+    let rep = typemorph_subject(written_param, per, TM_CAP).await.unwrap();
+    assert!(
+        !rep.rejects.iter().any(|p| p.id.starts_with("mono-reuse#")),
+        "{:?}",
+        rep.rejects
+    );
     // a writer's refusal meets what a let's uses decided, and a widening
     // what a connect decides: both are right sites
     for (prog, family) in [

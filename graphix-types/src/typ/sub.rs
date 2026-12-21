@@ -550,7 +550,6 @@ pub(crate) fn unfolded_variance<M: SubMode>(
     env: &Env,
     ra: &TypeRef,
     rb: &TypeRef,
-    deriving: bool,
     check_ref_bounds: bool,
 ) -> SubResult<Option<()>> {
     if ra.params.len() != rb.params.len() {
@@ -585,9 +584,8 @@ pub(crate) fn unfolded_variance<M: SubMode>(
     };
     if let Some(meets) = variance::meets(env, &da) {
         let pairs = || ra.params.iter().zip(rb.params.iter()).zip(meets.iter());
-        let by_argument = |mt: &variance::Meets| !mt.walk() || (deriving && mt.asks());
-        if pairs().all(|((x, y), mt)| by_argument(mt) || strictly_identical(x, y)) {
-            for ((x, y), mt) in pairs().filter(|(_, mt)| by_argument(mt)) {
+        if pairs().all(|((x, y), mt)| !mt.walk() || strictly_identical(x, y)) {
+            for ((x, y), mt) in pairs().filter(|(_, mt)| !mt.walk()) {
                 let co = mt.holds() || mt.holds_swapped();
                 let contra = mt.held() || mt.held_swapped();
                 if check_ref_bounds {
@@ -2092,7 +2090,7 @@ impl SubMode for Decided<'_> {
 
     fn unfolded(&mut self, env: &Env, sub: &Type, sup: &Type) -> SubResult {
         if let (Type::Ref(ra), Type::Ref(rb)) = (sub, sup)
-            && unfolded_variance(self, env, ra, rb, false, true)?.is_some()
+            && unfolded_variance(self, env, ra, rb, true)?.is_some()
         {
             return Ok(());
         }

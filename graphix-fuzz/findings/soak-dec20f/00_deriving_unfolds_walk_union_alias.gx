@@ -1,0 +1,31 @@
+// Instance derivation unfolds WALK union aliases (such as `Opt<'b> = [null, 'b]`)
+// the same way as checking, rather than matching arguments nominally.
+// Found by dec20f (aieka).
+{
+    type Opt<'b> = [null, 'b];
+    type V<'a> = [`C('a, V<'a>), `Nil];
+    type U<'a> = [`C('a, U<Opt<'a>>), `Nil];
+    let f = |x: [null, Opt<'a>]| -> Opt<'a> x;
+    let g = |x: [null, Opt<'a>]| -> [null, 'a] x;
+    let h = |x: Array<[null, Opt<'a>]>| -> Array<Opt<'a>> x;
+    let k = |x: V<[null, Opt<'a>]>| -> V<Opt<'a>> x;
+    let l = |x: U<[null, Opt<'a>]>| -> U<Opt<'a>> x;
+    let m = |x| -> U<Opt<'a>> x;
+    let a = select f(1) { null as _ => 0, i64 as i => i };
+    let b_in: [null, Opt<i64>] = 0;
+    let b = select g(b_in) { null as _ => 10, i64 as i => i };
+    let c = 0;
+    let e = 0;
+    let deep: U<Opt<Opt<i64>>> = `C(null, `Nil);
+    let n = {
+        let tm_f = {
+            let tm_f = |tm_x: i64| |tm_a: i64| {
+                let tm_g = |tm_b: i64| (select m(deep) { `C(v, _) => 3, `Nil => 0 });
+                tm_g(0)
+            };
+            tm_f(0)
+        };
+        tm_f(0)
+    };
+    n
+}

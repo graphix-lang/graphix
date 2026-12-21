@@ -63,12 +63,6 @@ impl Meets {
         self.0 & Self::WALK != 0
     }
 
-    /// Whether a position is known: a walked one keeps what its places
-    /// ask where the scan saw them all.
-    pub(crate) fn asks(self) -> bool {
-        self.0 & Self::OPAQUE == 0 && self.0 & Self::QUESTIONS != 0
-    }
-
     pub(crate) fn holds(self) -> bool {
         self.0 & Self::HOLDS != 0
     }

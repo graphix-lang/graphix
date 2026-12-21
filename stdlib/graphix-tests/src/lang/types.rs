@@ -20627,3 +20627,42 @@ run!(
     |v: Result<&Value>| matches!(v, Ok(Value::I64(3)));
     FuseExpect::None
 );
+
+run!(
+    runtime_bind_unfolds_nested_union_alias,
+    r#"{
+    type Opt<'b> = [null, 'b];
+    let m = |x: Opt<'a>, y: 'a| -> (Opt<'a>, 'a) (x, y);
+    let deep: Opt<Opt<i64>> = 1;
+    let f = { let g = |k: i64| m; g(0) };
+    let r = f(deep, 1);
+    select r.0 { null as _ => 0, i64 as n => n } + r.1
+}"#,
+    is(Value::I64(2))
+);
+
+run!(
+    runtime_bind_unfolds_swapped_union_alias,
+    r#"{
+    type Either<'a, 'b> = ['a, 'b];
+    let m = |x: Either<'a, 'b>, y: 'a, z: 'b| -> (Either<'a, 'b>, 'a, 'b) (x, y, z);
+    let e: Either<i64, string> = 1;
+    let f = { let g = |k: i64| m; g(0) };
+    let r = f(e, "hi", 2);
+    select r.0 { i64 as n => n + r.2, string as _ => 0 }
+}"#,
+    is(Value::I64(3))
+);
+
+run!(
+    runtime_bind_unfolds_null_union_alias,
+    r#"{
+    type Opt<'b> = [null, 'b];
+    let m = |x: Opt<'a>| -> Opt<'a> x;
+    let f = { let g = |k: i64| m; g(0) };
+    let z: Opt<null> = null;
+    f(z)
+}"#,
+    is(Value::Null);
+    FuseExpect::None
+);

@@ -2150,9 +2150,7 @@ impl SubMode for Solving {
                 || self.decl_sig
                 || (!self.has_default_label(env, a) && !self.has_default_label(env, b));
             let prev_decl = self.decl_sig;
-            let matched =
-                sub::unfolded_variance(self, env, ra, rb, self.deriving, false)?
-                    .is_some();
+            let matched = sub::unfolded_variance(self, env, ra, rb, false)?.is_some();
             if matched && allow_fast {
                 self.decl_sig = false;
                 return Ok(());
