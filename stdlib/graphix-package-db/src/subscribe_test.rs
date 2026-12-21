@@ -443,17 +443,17 @@ graphix_package_core::run_with_tempdir!(
     code: r#"{{
         let d = db::open("{}")$;
         let t: db::Tree<i64, i64> = db::tree(d, null)$;
-        let denom = 1;
+        let mut denom = 1;
         let x = 2 / denom;
-        let is_on = true;
+        let mut is_on = true;
         let sub = select is_on {{
             true => db::subscription::new(#prefix: x, t),
             false => never()
         }};
         let ch = db::subscription::on_change(sub)$;
-        let sub_is_null = false;
+        let mut sub_is_null = false;
         sub_is_null <- sub ~ (sub_is_null || "[sub]" == "null");
-        let step = 0;
+        let mut step = 0;
         step <- once(sub ~ 1);
         step <- select step {{ k if k > 0 && k < 8 => k + 1, _ => never() }};
         denom <- select step {{ 1 => 0, 7 => 1, _ => never() }};
@@ -479,7 +479,7 @@ graphix_package_core::run_with_tempdir!(
     code: r#"{{
         let d = db::open("{}")$;
         let t: db::Tree<i64, i64> = db::tree(d, null)$;
-        let prefix: [i64, null] = null;
+        let mut prefix: [i64, null] = null;
         let sub = db::subscription::new(#prefix: prefix, t);
         let ch = db::subscription::on_change(sub)$;
         let rec tally = |xs: Array<[`Insert(i64, i64), `Remove(i64)]>| -> (i64, bool) select xs {{
@@ -494,9 +494,9 @@ graphix_package_core::run_with_tempdir!(
             }}
         }};
         let (batch_n, batch_done) = tally(ch);
-        let seen = 0;
+        let mut seen = 0;
         seen <- ch ~ (seen + batch_n);
-        let i = never();
+        let mut i = never();
         i <- once(sub ~ 0);
         i <- select i {{ k if k < 99 => k + 1, _ => never() }};
         prefix <- i ~ null;
@@ -533,14 +533,14 @@ graphix_package_core::run_with_tempdir!(
             }}
         }};
         let (batch_n, batch_done) = tally(ch);
-        let seen = 0;
+        let mut seen = 0;
         seen <- ch ~ (seen + batch_n);
-        let is_on = true;
+        let mut is_on = true;
         let _ = select is_on {{
             true => db::subscription::on_insert(sub)$,
             false => never()
         }};
-        let i = never();
+        let mut i = never();
         i <- once(sub ~ 0);
         i <- select i {{ k if k < 99 => k + 1, _ => never() }};
         is_on <- i ~ !is_on;

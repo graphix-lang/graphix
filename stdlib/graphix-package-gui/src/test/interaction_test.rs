@@ -90,8 +90,8 @@ async fn toggle_dispatches(widget: &str) -> Result<()> {
     let code = format_compact!(
         r#"
         {IMPORTS};
-        let state = false;
-        let calls = 0;
+        let mut state = false;
+        let mut calls = 0;
         let toggle = |v| {{ state <- v; calls <- v ~ calls + 1; null }};
         let result = {widget}(#label: &"Toggle", #on_toggle: toggle, &state)
     "#
@@ -171,7 +171,7 @@ async fn slider_handlers_produce_calls() -> Result<()> {
         for handler in ["on_change", "on_release"] {
             let code = format_compact!(
                 "{IMPORTS};\n\
-                 let fired = false;\n\
+                 let mut fired = false;\n\
                  let result = {widget}(\
                      #min: &0.0, #max: &100.0, \
                      #{handler}: |v| fired <- v ~ true, &50.0)"
@@ -346,7 +346,7 @@ async fn mouse_area_click_handlers_produce_calls() -> Result<()> {
     for handler in ["on_press", "on_release"] {
         let code = format_compact!(
             "{IMPORTS};\n\
-             let fired = false;\n\
+             let mut fired = false;\n\
              let result = mouse_area(\
                  #{handler}: |click| fired <- click ~ true, \
                  &text(&\"Click zone\"))"
@@ -447,7 +447,7 @@ async fn mouse_area_hover_handlers_produce_calls() -> Result<()> {
     for handler in ["on_enter", "on_move"] {
         let code = format_compact!(
             "{IMPORTS};\n\
-             let fired = false;\n\
+             let mut fired = false;\n\
              let result = mouse_area(\
                  #{handler}: |ev| fired <- ev ~ true, \
                  &text(&\"Zone\"))"
@@ -470,7 +470,7 @@ async fn mouse_area_hover_handlers_produce_calls() -> Result<()> {
 async fn mouse_area_on_exit_produces_call() -> Result<()> {
     let code = format!(
         "{IMPORTS};\n\
-         let exited = false;\n\
+         let mut exited = false;\n\
          let result = mouse_area(\
              #on_exit: |click| exited <- click ~ true, \
              &text(&\"Zone\"))"
@@ -489,7 +489,7 @@ async fn mouse_area_on_exit_produces_call() -> Result<()> {
 async fn keyboard_area_on_key_press_produces_call() -> Result<()> {
     let code = format!(
         "{IMPORTS};\n\
-         let pressed = false;\n\
+         let mut pressed = false;\n\
          let result = keyboard_area(\
              #on_key_press: |ev| pressed <- ev ~ true, \
              &text(&\"Type here\"))"
@@ -530,8 +530,8 @@ fn key_text_is_printable() {
 async fn keyboard_area_passes_keys_it_has_no_handler_for() -> Result<()> {
     let code = format!(
         "{IMPORTS};\n\
-         let outer = \"\";\n\
-         let inner = \"\";\n\
+         let mut outer = \"\";\n\
+         let mut inner = \"\";\n\
          let result = keyboard_area(\
              #on_key_press: |ev| outer <- ev.key, \
              &keyboard_area(#on_key_release: |ev| inner <- ev.key, &text(&\"Type here\")))"
@@ -571,7 +571,7 @@ fn key_names() {
 async fn keyboard_area_on_key_release_produces_call() -> Result<()> {
     let code = format!(
         "{IMPORTS};\n\
-         let released = false;\n\
+         let mut released = false;\n\
          let result = keyboard_area(\
              #on_key_release: |ev| released <- ev ~ true, \
              &text(&\"Type here\"))"
@@ -589,7 +589,7 @@ async fn keyboard_area_on_key_release_produces_call() -> Result<()> {
 async fn button_press_rotates(handler: &str) -> Result<()> {
     let code = format_compact!(
         "{IMPORTS};\n\
-         let charts = [1, 2, 3];\n\
+         let mut charts = [1, 2, 3];\n\
          let result = button(\
              #on_press: {handler}, \
              &text(&\">\"))"
@@ -622,7 +622,7 @@ async fn button_press_rotates_sampled() -> Result<()> {
 async fn stack_children_follow_rotation() -> Result<()> {
     let code = format!(
         "{IMPORTS};\n\
-         let slides = [text(&\"A\"), column(&[text(&\"B\")])];\n\
+         let mut slides = [text(&\"A\"), column(&[text(&\"B\")])];\n\
          let result = column(&[\
              button(#on_press: |e| seq e {{ slides <- array::rotate(slides) }}, &text(&\">\")), \
              stack(&slides)])"
@@ -751,7 +751,7 @@ async fn combo_box_keeps_typing_across_new_options() -> Result<()> {
 async fn text_input_keys_outrun_their_echoes() -> Result<()> {
     let code = format!(
         "{IMPORTS};\n\
-         let v = \"\";\n\
+         let mut v = \"\";\n\
          let result = text_input(#on_input: |s| v <- s, &v)"
     );
     let mut h = GuiTestHarness::new(&code).await?;
@@ -771,7 +771,7 @@ async fn text_input_keys_outrun_their_echoes() -> Result<()> {
 async fn checkbox_clicks_outrun_their_echoes() -> Result<()> {
     let code = format!(
         "{IMPORTS};\n\
-         let c = false;\n\
+         let mut c = false;\n\
          let result = checkbox(#label: &\"c\", #on_toggle: |b| c <- b, &c)"
     );
     let mut h = GuiTestHarness::new(&code).await?;
@@ -792,7 +792,7 @@ async fn checkbox_clicks_outrun_their_echoes() -> Result<()> {
 async fn text_editor_keeps_its_cursor_through_echoes() -> Result<()> {
     let code = format!(
         "{IMPORTS};\n\
-         let doc = {{ text: \"\", n: 0 }};\n\
+         let mut doc = {{ text: \"\", n: 0 }};\n\
          let result = column(&[\
              text_editor(#on_edit: |s| doc <- s ~ {{doc with text: s, n: doc.n + 1}}, &doc.text)\
          ])"
@@ -816,7 +816,7 @@ async fn text_editor_keeps_its_cursor_through_echoes() -> Result<()> {
 async fn a_hover_only_mouse_area_passes_clicks() -> Result<()> {
     let code = format!(
         "{IMPORTS};\n\
-         let pressed = false;\n\
+         let mut pressed = false;\n\
          let result = mouse_area(\
              #on_enter: |_| null, \
              &button(#on_press: |c| pressed <- c ~ true, &text(&\"go\")))"
@@ -873,7 +873,7 @@ async fn sliders_are_f64_and_continuous() -> Result<()> {
 async fn context_menu_items_and_shortcuts() -> Result<()> {
     let code = format!(
         "{IMPORTS};\n\
-         let n = 0;\n\
+         let mut n = 0;\n\
          let copy = menu::action(\
              #on_click: |c| n <- c ~ n + 1, \
              #shortcut: &menu::shortcut(#ctrl: true, \"c\")$, \
@@ -904,7 +904,7 @@ async fn context_menu_items_and_shortcuts() -> Result<()> {
 async fn an_open_menu_takes_presses_over_it() -> Result<()> {
     let code = format!(
         "{IMPORTS};\n\
-         let pressed = false;\n\
+         let mut pressed = false;\n\
          let off = menu::action(#on_click: |_| null, #disabled: &true, &\"Off\");\n\
          let result = menu::context_menu(\
              &[off], \
@@ -1002,9 +1002,9 @@ async fn a_focused_text_widget_owns_its_editing_keys() -> Result<()> {
     for input in ["text_input", "text_editor"] {
         let code = format_compact!(
             "{IMPORTS};\n\
-             let copies = 0;\n\
-             let saves = 0;\n\
-             let undos = 0;\n\
+             let mut copies = 0;\n\
+             let mut saves = 0;\n\
+             let mut undos = 0;\n\
              let item = |k: string, n: &mut i64| menu::action(\
                  #on_click: |c| *n <- c ~ *n + 1, \
                  #shortcut: &menu::shortcut(#ctrl: true, k)$, &k);\n\
@@ -1168,7 +1168,7 @@ async fn context_menu_over_tooltip_can_choose_an_item() -> Result<()> {
         let code = format_compact!(
             r#"
             {IMPORTS};
-            let calls = 0;
+            let mut calls = 0;
             let child = container(#width: &`Fill, #height: &`Fill, &text(&"target"));
             let result = menu::context_menu(
                 &[menu::action(#on_click: |t| calls <- t ~ calls + 1, &"Choose")], &{child}
@@ -1248,7 +1248,7 @@ async fn handler_presence_changes_request_a_frame() -> Result<()> {
         "menu::context_menu(&[menu::action(#on_click: handler, &\"go\")], &text(&\"menu\"))",
     ] {
         let code = format_compact!(
-            "{IMPORTS}; let enabled = false; let handler = select enabled {{ true => |v: Any| null, false => null }}; let change = |v: bool| enabled <- v; let result = {widget}"
+            "{IMPORTS}; let mut enabled = false; let handler = select enabled {{ true => |v: Any| null, false => null }}; let change = |v: bool| enabled <- v; let result = {widget}"
         );
         let mut h = GuiTestHarness::new(&code).await?;
         let change = h.compile_named_callable("test::change").await?;
@@ -1264,7 +1264,7 @@ async fn handler_presence_changes_request_a_frame() -> Result<()> {
 #[tokio::test(flavor = "current_thread")]
 async fn text_editor_can_type_after_a_programmatic_clear() -> Result<()> {
     let code = format_compact!(
-        "{IMPORTS}; let doc = \"abcdef\"; let result = text_editor(#on_edit: |s| doc <- s ~ \"\", &doc)"
+        "{IMPORTS}; let mut doc = \"abcdef\"; let result = text_editor(#on_edit: |s| doc <- s ~ \"\", &doc)"
     );
     let mut h = GuiTestHarness::with_viewport(&code, Size::new(300.0, 100.0)).await?;
     h.watch("test::doc").await?;
@@ -1283,7 +1283,7 @@ async fn text_editor_can_type_after_a_programmatic_clear() -> Result<()> {
 async fn rejected_toggles_return_to_the_program_value() -> Result<()> {
     for kind in ["checkbox", "toggler"] {
         let code = format_compact!(
-            "{IMPORTS}; let seen = false; let result = {kind}(#on_toggle: |v| seen <- v, &false)"
+            "{IMPORTS}; let mut seen = false; let result = {kind}(#on_toggle: |v| seen <- v, &false)"
         );
         let mut h = GuiTestHarness::new(&code).await?;
         h.watch("test::seen").await?;
@@ -1299,7 +1299,7 @@ async fn rejected_toggles_return_to_the_program_value() -> Result<()> {
 
 async fn rejected_text_edit(kind: &str, handler: &str) -> Result<()> {
     let code = format_compact!(
-        "{IMPORTS}; let seen = \"\"; let result = {kind}(#{handler}: |s| seen <- s, &\"\")"
+        "{IMPORTS}; let mut seen = \"\"; let result = {kind}(#{handler}: |s| seen <- s, &\"\")"
     );
     let mut h = GuiTestHarness::with_viewport(&code, Size::new(300.0, 100.0)).await?;
     h.watch("test::seen").await?;
@@ -1317,7 +1317,7 @@ async fn rejected_text_edit(kind: &str, handler: &str) -> Result<()> {
 #[tokio::test(flavor = "current_thread")]
 async fn a_two_hop_echo_keeps_the_edit() -> Result<()> {
     let code = format_compact!(
-        "{IMPORTS}; let doc = \"\"; let edit: string = never(); doc <- edit; \
+        "{IMPORTS}; let mut doc = \"\"; let mut edit: string = never(); doc <- edit; \
          let result = text_editor(#on_edit: |s| edit <- s, &doc)"
     );
     let mut h = GuiTestHarness::with_viewport(&code, Size::new(300.0, 100.0)).await?;
@@ -1475,9 +1475,9 @@ async fn place_redelivery_keeps_pending_text_edit() -> Result<()> {
     for (widget, handler) in [("text_editor", "on_edit"), ("text_input", "on_input")] {
         let code = format_compact!(
             "{IMPORTS};\n\
-             let doc = {{ text: \"\", n: 0 }};\n\
+             let mut doc = {{ text: \"\", n: 0 }};\n\
              let bump = |x: i64| doc <- x ~ {{ text: doc.text, n: x }};\n\
-             let edit: string = never();\n\
+             let mut edit: string = never();\n\
              doc <- edit ~ {{ text: edit, n: doc.n }};\n\
              let result = {widget}(#{handler}: |s| edit <- s, &doc.text)"
         );
@@ -1513,8 +1513,8 @@ async fn a_scrolled_table_column_resize_drag_uses_cursor_coordinates() -> Result
     let code = format_compact!(
         "{IMPORTS};\n\
          use gui::data_table::{{data_table, text_column}};\n\
-         let sx = 0.0;\n\
-         let resized = 0.0;\n\
+         let mut sx = 0.0;\n\
+         let mut resized = 0.0;\n\
          let tbl = {{ rows: [\"r0\"], columns: [\
              text_column(#name: \"c0\", #source: &\"a\", #width: &120.0, #on_resize: |w| resized <- w),\
              text_column(#name: \"c1\", #source: &\"b\", #width: &240.0)\

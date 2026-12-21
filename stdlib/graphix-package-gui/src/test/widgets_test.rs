@@ -398,7 +398,7 @@ async fn markdown_with_params() -> Result<()> {
     use iced_core::{Point, Size};
     let code = format!(
         "{IMPORTS};\n\
-         let opened = \"\";\n\
+         let mut opened = \"\";\n\
          let result = markdown(\
              #on_link: |url| opened <- url,\
              #text_size: &18.0,\

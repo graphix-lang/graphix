@@ -814,7 +814,7 @@ async fn line_edit_clamps_external_cursors() -> Result<()> {
         let code = format_compact!(
             r#"
 use tui::{{line_edit, input_handler::{{Event, input_handler}}, text::text}};
-let ed: line_edit::State = {{value: "é", cursor: {cursor}}};
+let mut ed: line_edit::State = {{value: "é", cursor: {cursor}}};
 let value = ed.value;
 let cursor = ed.cursor;
 let handle = |e: Event| line_edit::handle(&mut ed, e);

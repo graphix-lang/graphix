@@ -349,7 +349,7 @@ async fn size_outputs_require_writable_references() -> Result<()> {
             ("tui::Size = never()", "&n"),
         ] {
             let code = format_compact!(
-                "let n: {n}; let w = tui::text::text(&\"hello\"); let result = {}",
+                "let mut n: {n}; let w = tui::text::text(&\"hello\"); let result = {}",
                 body.replace("OUTPUT", output)
             );
             match TuiTestHarness::new(&code).await {
@@ -360,7 +360,7 @@ async fn size_outputs_require_writable_references() -> Result<()> {
             }
         }
         let code = format_compact!(
-            "let n: tui::Size = never(); let w = tui::text::text(&\"hello\"); let result = {}",
+            "let mut n: tui::Size = never(); let w = tui::text::text(&\"hello\"); let result = {}",
             body.replace("OUTPUT", "&mut n")
         );
         let mut h = TuiTestHarness::new(&code).await?;
@@ -404,9 +404,9 @@ async fn unchanged_widgets_keep_their_size_reports() -> Result<()> {
         let code = format_compact!(
             r#"
 use tui::{{Size, block::block, text::text}};
-let tick = 0;
+let mut tick = 0;
 let pulse = |n: i64| {{ tick <- n; null }};
-let size: Size = never();
+let mut size: Size = never();
 let reports = count(size);
 let stable = block(#size: &mut size, &text(&"body"));
 let refired = tick ~ stable;

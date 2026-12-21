@@ -664,12 +664,12 @@ async fn a_resort_delivers_the_cells_it_shows() -> Result<()> {
 {pubs}
 let tbl = {{ rows: [{rows}], columns: ["cpu"] }};
 let flip = 0;
-let sort: Array<SortBy> = [{{ column: "cpu", direction: `Descending }}];
+let mut sort: Array<SortBy> = [{{ column: "cpu", direction: `Descending }}];
 sort <- select flip {{
     0 => never(),
     _ => [{{ column: "cpu", direction: `Ascending }}]
 }};
-let heard = false;
+let mut heard = false;
 let result = data_table(
     #sort_by: &sort,
     #on_update: |#path: string, #value: Primitive| select path {{
@@ -1968,8 +1968,8 @@ async fn table_update_reconciles() -> Result<()> {
     let code = format!(
         r#"
 
-let got1: Any = null;
-let got2: Any = null;
+let mut got1: Any = null;
+let mut got2: Any = null;
 let e1 = |#path: string, #value: Any| got1 <- value;
 let e2 = |#path: string, #value: Any| got2 <- value;
 let phase = 0;
@@ -2052,7 +2052,7 @@ async fn keyboard_scroll_moves_the_overlay() -> Result<()> {
     let code = format!(
         r#"
 
-let sel: Array<string> = [];
+let mut sel: Array<string> = [];
 let tbl = {{ rows: [{rows}], columns: ["c0"] }};
 let result = data_table(
     #selection: &sel,
@@ -2501,7 +2501,7 @@ async fn changed_stored_sort_sources_reorder_rows() -> Result<()> {
     for source in ["m", "`Netidx(m)"] {
         let code = format_compact!(
             r#"
-            let m = {{"r0" => 3, "r1" => 1, "r2" => 2}};
+            let mut m = {{"r0" => 3, "r1" => 1, "r2" => 2}};
             let change = |t: Any| m <- t ~ {{"r0" => 0, "r1" => 1, "r2" => 2}};
             let tbl = {{ rows: ["r0", "r1", "r2"], columns: [text_column(#name: "score", #source: &{source})] }};
             let result = data_table(#sort_by: &[{{column: "score", direction: `Ascending}}], #table: &tbl)
@@ -2665,7 +2665,7 @@ async fn multiple_selections_use_program_order() -> Result<()> {
     let rows = rows("", 100);
     let code = format_compact!(
         r#"
-let sel: Array<string> = [];
+let mut sel: Array<string> = [];
 let tbl = {{ rows: [{rows}], columns: [text_column(#name: "c", #source: &"x")] }};
 let result = data_table(#table: &tbl, #selection: &sel,
     #on_select: |#path: string| sel <- [path])
@@ -2774,7 +2774,7 @@ async fn unchanged_selection_redelivery_preserves_scroll() -> Result<()> {
     let code = format!(
         r#"
 let tick = 0;
-let app = {{ sel: ["r0/c0"], other: 0 }};
+let mut app = {{ sel: ["r0/c0"], other: 0 }};
 app <- tick ~ {{ sel: app.sel, other: tick }};
 let tbl = {{ rows: [{rows}], columns: ["c0"] }};
 let result = data_table(#selection: &app.sel, #table: &tbl)
