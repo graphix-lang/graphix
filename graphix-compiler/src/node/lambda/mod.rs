@@ -575,7 +575,10 @@ impl Update for Lambda {
                 if let Type::Fn(ref ft) = self.typ {
                     ft.generalize(def.level.depth());
                 }
-                let mut sealed = crate::typ::SchemeGraph::seal(&self.typ);
+                let mut sealed = crate::typ::SchemeGraph::seal_closing(
+                    &self.typ,
+                    Some(def.level.depth().saturating_sub(1)),
+                );
                 if let Type::Fn(ref ft) = sealed.typ
                     && (!sealed.map.is_empty() || !sealed.graphs.is_empty())
                 {

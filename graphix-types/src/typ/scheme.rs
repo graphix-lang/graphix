@@ -621,6 +621,91 @@ pub struct SealedScheme {
     pub graphs: SchemeRemapMap,
 }
 
+impl SealedScheme {
+    /// Verify in debug builds that sealing a definition closing over
+    /// `closing_depth` left no unbound external `TVar` deeper than
+    /// `closing_depth` (or `Level::Generic`) inside the sealed graph(s).
+    #[cfg(debug_assertions)]
+    pub fn assert_closed_over(&self, closing_depth: u32) {
+        fn check_type(
+            t: &Type,
+            closing_depth: u32,
+            graph_id: SchemeGraphId,
+            seen_nodes: &mut PinnedNodeSet,
+            seen_graphs: &mut AHashSet<SchemeGraphId>,
+        ) {
+            if t.is_tvar_free() {
+                return;
+            }
+            ensure_sufficient(|| match t {
+                Type::TVar(tv) => {
+                    if let Some(b) = tv.binding() {
+                        if seen_nodes.insert_id(tv.cell_addr()) {
+                            check_type(
+                                &b,
+                                closing_depth,
+                                graph_id,
+                                seen_nodes,
+                                seen_graphs,
+                            );
+                        }
+                        return;
+                    }
+                    assert!(
+                        !tv.level().is_generic() && tv.level().depth() <= closing_depth,
+                        "BUG: sealed SchemeGraph {graph_id:?} leaked unbound external TVar `{}` ({:?}) when closing over depth {closing_depth}",
+                        tv.name,
+                        tv.level(),
+                    );
+                }
+                Type::Scheme(sr) => {
+                    if sr.has_external_vars() && seen_graphs.insert(sr.graph.id()) {
+                        let gid = sr.graph.id();
+                        sr.graph.for_each_external(&mut |ext| {
+                            check_type(ext, closing_depth, gid, seen_nodes, seen_graphs)
+                        });
+                    }
+                }
+                Type::Settled(s) => {
+                    if seen_nodes.visit_node(t) {
+                        check_type(
+                            &s.typ,
+                            closing_depth,
+                            graph_id,
+                            seen_nodes,
+                            seen_graphs,
+                        );
+                        for a in s.above.iter() {
+                            check_type(
+                                a,
+                                closing_depth,
+                                graph_id,
+                                seen_nodes,
+                                seen_graphs,
+                            );
+                        }
+                    }
+                }
+                Type::Rigid(_) | Type::Param(_) | Type::Local(_) => (),
+                t if !seen_nodes.visit_part(t) => (),
+                t => t.for_each_child(&mut |c| {
+                    check_type(c, closing_depth, graph_id, seen_nodes, seen_graphs)
+                }),
+            })
+        }
+        let mut seen_nodes = PinnedNodeSet::new();
+        let mut seen_graphs: LPooled<AHashSet<SchemeGraphId>> = LPooled::take();
+        for remap in self.graphs.values() {
+            let gid = remap.graph.id();
+            if remap.graph.has_external_vars() && seen_graphs.insert(gid) {
+                remap.graph.for_each_external(&mut |ext| {
+                    check_type(ext, closing_depth, gid, &mut seen_nodes, &mut seen_graphs)
+                });
+            }
+        }
+    }
+}
+
 impl SchemeUse {
     fn for_each_type_and_bind<C: ?Sized>(
         &self,
@@ -1903,6 +1988,15 @@ impl SchemeGraph {
     /// immutable `SchemeGraph`, absorbing any reached inner `has_external_vars`
     /// `SchemeGraph`s so `Arc<SchemeGraph>` stays strictly acyclic.
     pub fn seal(root: &Type) -> SealedScheme {
+        Self::seal_closing(root, None)
+    }
+
+    /// [`Self::seal`] for a definition closing over `closing_depth`: drops
+    /// unquantified local body cells deeper than `closing_depth` from
+    /// `SchemeSlot::from` (which `copy` never instantiates) and verifies in
+    /// debug builds that no unbound external `TVar` deeper than `closing_depth`
+    /// remains inside the sealed graph.
+    pub fn seal_closing(root: &Type, closing_depth: Option<u32>) -> SealedScheme {
         if root.is_tvar_free() {
             return SealedScheme {
                 typ: root.clone(),
@@ -2016,176 +2110,22 @@ impl SchemeGraph {
         let mut i = 0;
         while i < ordered.len() {
             let v = ordered[i].clone();
-            let (lower, declared, upper, feeders, sinks, from, uses, left) =
-                v.peek(|c| {
-                    let lower = c.lower.clone();
-                    let declared: SmallVec<[Type; 1]> = c.above.declared().into();
-                    let upper: SmallVec<[Type; 1]> = c.above.upper().into();
-                    match &c.solving {
-                        Some(k) => (
-                            lower,
-                            declared,
-                            upper,
-                            k.feeders.clone(),
-                            k.sinks.clone(),
-                            k.from.clone(),
-                            k.uses.clone(),
-                            k.left.clone(),
-                        ),
-                        None => (
-                            lower,
-                            declared,
-                            upper,
-                            SmallVec::new(),
-                            SmallVec::new(),
-                            SmallVec::new(),
-                            SmallVec::new(),
-                            SmallVec::new(),
-                        ),
-                    }
-                });
-            for t in lower.iter().chain(declared.iter()).chain(upper.iter()) {
-                discover(
-                    t,
-                    &mut addr_to_slot,
-                    &mut ordered,
-                    &mut absorbed_list,
-                    &mut absorbed_set,
-                    &mut seen_nodes,
-                );
-            }
-            for u in feeders.iter().chain(sinks.iter()).chain(from.iter()) {
-                discover(
-                    &Type::TVar(u.clone()),
-                    &mut addr_to_slot,
-                    &mut ordered,
-                    &mut absorbed_list,
-                    &mut absorbed_set,
-                    &mut seen_nodes,
-                );
-            }
-            for (u, _, _) in uses.iter() {
-                u.each(&mut |t| {
-                    discover(
-                        t,
-                        &mut addr_to_slot,
-                        &mut ordered,
-                        &mut absorbed_list,
-                        &mut absorbed_set,
-                        &mut seen_nodes,
-                    )
-                });
-                if let Use::Routed(_, of) = u {
-                    let mut dcx = (
-                        &mut addr_to_slot,
-                        &mut ordered,
-                        &mut absorbed_list,
-                        &mut absorbed_set,
-                        &mut seen_nodes,
-                    );
-                    of.for_each_type_and_var(
-                        &mut dcx,
-                        &mut |(a, o, al, as_, sn), t| discover(t, a, o, al, as_, sn),
-                        &mut |(a, o, al, as_, sn), c| {
-                            discover(&Type::TVar(c.clone()), a, o, al, as_, sn)
-                        },
-                    );
-                }
-            }
-            for l in left.iter() {
-                match l {
-                    Left::Held(p) => {
-                        discover(
-                            &p.0,
-                            &mut addr_to_slot,
-                            &mut ordered,
-                            &mut absorbed_list,
-                            &mut absorbed_set,
-                            &mut seen_nodes,
-                        );
-                        discover(
-                            &p.1,
-                            &mut addr_to_slot,
-                            &mut ordered,
-                            &mut absorbed_list,
-                            &mut absorbed_set,
-                            &mut seen_nodes,
-                        );
-                    }
-                    Left::Compared(p) => {
-                        discover(
-                            &p.0,
-                            &mut addr_to_slot,
-                            &mut ordered,
-                            &mut absorbed_list,
-                            &mut absorbed_set,
-                            &mut seen_nodes,
-                        );
-                        discover(
-                            &p.1,
-                            &mut addr_to_slot,
-                            &mut ordered,
-                            &mut absorbed_list,
-                            &mut absorbed_set,
-                            &mut seen_nodes,
-                        );
-                    }
-                    Left::Asked(a) => {
-                        discover(
-                            &a.0,
-                            &mut addr_to_slot,
-                            &mut ordered,
-                            &mut absorbed_list,
-                            &mut absorbed_set,
-                            &mut seen_nodes,
-                        );
-                        for p in a.1.iter() {
-                            discover(
-                                p,
-                                &mut addr_to_slot,
-                                &mut ordered,
-                                &mut absorbed_list,
-                                &mut absorbed_set,
-                                &mut seen_nodes,
-                            );
-                        }
-                    }
-                    Left::Single(u) => {
-                        discover(
-                            &Type::TVar(u.clone()),
-                            &mut addr_to_slot,
-                            &mut ordered,
-                            &mut absorbed_list,
-                            &mut absorbed_set,
-                            &mut seen_nodes,
-                        );
-                    }
-                    Left::Waiting(of, w) => {
-                        let mut dcx = (
-                            &mut addr_to_slot,
-                            &mut ordered,
-                            &mut absorbed_list,
-                            &mut absorbed_set,
-                            &mut seen_nodes,
-                        );
-                        of.for_each_type_and_var(
-                            &mut dcx,
-                            &mut |(a, o, al, as_, sn), t| discover(t, a, o, al, as_, sn),
-                            &mut |(a, o, al, as_, sn), c| {
-                                discover(&Type::TVar(c.clone()), a, o, al, as_, sn)
-                            },
-                        );
-                        discover(
-                            w,
-                            &mut addr_to_slot,
-                            &mut ordered,
-                            &mut absorbed_list,
-                            &mut absorbed_set,
-                            &mut seen_nodes,
-                        );
-                    }
-                }
-            }
+            let mut dcx = (
+                &mut addr_to_slot,
+                &mut ordered,
+                &mut absorbed_list,
+                &mut absorbed_set,
+                &mut seen_nodes,
+            );
+            bounds::for_each_seal_edge(
+                &v,
+                true,
+                &mut dcx,
+                |(a, o, al, as_, sn), t| discover(t, a, o, al, as_, sn),
+                |(a, o, al, as_, sn), u| {
+                    discover(&Type::TVar(u.clone()), a, o, al, as_, sn)
+                },
+            );
             i += 1;
         }
         if ordered.is_empty() {
@@ -2230,6 +2170,18 @@ impl SchemeGraph {
                 Type::Local(idx) if idx & RIGID_LOCAL_BIT == 0 => SchemeBind::Local(idx),
                 other => SchemeBind::External(other),
             }
+        };
+
+        let is_unsealed_local_from = |b: &SchemeBind| -> bool {
+            closing_depth.is_some_and(|d| {
+                matches!(
+                    b,
+                    SchemeBind::External(Type::TVar(tv))
+                        if !tv.is_bound()
+                            && !tv.level().is_generic()
+                            && tv.level().depth() > d
+                )
+            })
         };
 
         let mut left_raw: LPooled<Vec<Left>> = LPooled::take();
@@ -2337,6 +2289,7 @@ impl SchemeGraph {
                 .iter()
                 .filter(|u| is_cell_ref(u))
                 .map(|u| map_bind(u, &mut map_ty))
+                .filter(|b| !is_unsealed_local_from(b))
                 .collect();
             let mut sealed_uses = SmallVec::with_capacity(uses.len());
             for (u, met, made_site) in uses.iter() {
@@ -2540,7 +2493,7 @@ impl SchemeGraph {
                     |(gmemo, gvisit), b| map_inner_bind(b, gmemo, gvisit),
                     |(gmemo, gvisit), t| map_inner_ty(t, gmemo, gvisit),
                 );
-                let from = rewrite_slot_binds(
+                let mut from = rewrite_slot_binds(
                     &slot.from,
                     BindRole::From,
                     &mut dummy_changed,
@@ -2552,6 +2505,9 @@ impl SchemeGraph {
                     |(gmemo, gvisit), b| map_inner_bind(b, gmemo, gvisit),
                     |(gmemo, gvisit), t| map_inner_ty(t, gmemo, gvisit),
                 );
+                if closing_depth.is_some() {
+                    from.retain(|b| !is_unsealed_local_from(b));
+                }
                 let uses = slot
                     .uses
                     .iter()
@@ -2637,7 +2593,12 @@ impl SchemeGraph {
         let mut memo = RewriteMemo::new();
         let typ = rewrite_type_with_graphs(root, &ext_map, &mut graphs, &mut memo)
             .unwrap_or_else(|| root.clone());
-        SealedScheme { typ, map: ext_map, graphs }
+        let sealed = SealedScheme { typ, map: ext_map, graphs };
+        #[cfg(debug_assertions)]
+        if let Some(d) = closing_depth {
+            sealed.assert_closed_over(d);
+        }
+        sealed
     }
 
     /// Copy-on-write rewrite of external types inside `this`. Returns `None`

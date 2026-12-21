@@ -1319,3 +1319,83 @@ fn copied_instance_select_stays_pending_while_scrutinee_is_open() {
     assert_eq!(fixed(&h0), "i64");
     assert_eq!(fixed(&r), "i64");
 }
+
+#[test]
+fn quantify_fed_and_seal_closure_leave_no_leaked_def_cells() {
+    use super::known_mut;
+    use crate::typ::SchemeGraph;
+
+    let (env, _) = typed(&[], "null");
+
+    // 1) A cell (`mid`) fed via `lower` by a scheme variable (`a`), whose own
+    //    `feeders` hold another `Def(1)` cell (`src`): `quantify_fed` must
+    //    quantify `src` alongside `mid` so `SchemeGraph::seal` leaves no
+    //    unbound `Def(1)` external TVar for a sibling lambda to hijack.
+    let mut s = Solving::default();
+    let mark = s.mark();
+    let (a, ta) = var_at("a", 1);
+    let (mid, tmid) = var_at("_mid", 1);
+    let (src, tsrc) = var_at("_src", 1);
+    let (ret, tret) = var_at("_ret", 1);
+    s.track(&a);
+    s.track(&mid);
+    s.track(&src);
+    s.track(&ret);
+    s.constrain(&env, &parsed(&env, "i64"), &tsrc).unwrap();
+    s.constrain(&env, &ta, &tret).unwrap();
+    mid.write_cell(|c| c.lower.push(ta.clone()));
+    src.write_cell(|c| c.above.push_upper(tmid.clone()));
+    known_mut(&mid, |k| k.feeders.push(src.clone()));
+    let f = over(&env, "fn(x: i64) -> 'r", &[("r", &tret)]);
+    s.generalize(&env, &f, 0, mark).unwrap();
+    let sealed = SchemeGraph::seal_closing(&f, Some(0));
+    assert!(
+        sealed.map.contains_key(&src.cell_addr()),
+        "feeder cell of a quantified-by-feed cell must be sealed into the scheme"
+    );
+    assert!(
+        !sealed.typ.has_tvar(),
+        "sealed top-level scheme must carry no external TVar: {:?}",
+        sealed.typ
+    );
+
+    // 2) A `Def(2)` callee cell held back by `fix_scope(2)` because its
+    //    `Use::Call` outputs are quantified into the closing scheme: sealing
+    //    over depth 1 must drop the unquantified local `from` link rather than
+    //    leaking `callee` or pulling it out of body-level fixing.
+    let mut s = Solving::default();
+    let mark = s.mark();
+    let (callee, tcallee) = var_at("_callee", 2);
+    let (out, tout) = var_at("_out", 2);
+    let (throws, tthrows) = var_at("_throws", 2);
+    let (arg, targ) = var_at("_arg", 2);
+    s.track(&callee);
+    s.track(&out);
+    s.track(&throws);
+    s.track(&arg);
+    s.constrain(&env, &Type::Bottom, &tcallee).unwrap();
+    s.watch(
+        &env,
+        &tcallee,
+        Use::Call {
+            args: smallvec::smallvec![(None, parsed(&env, "i64"))],
+            out: tout.clone(),
+            throws: tthrows.clone(),
+        },
+    )
+    .unwrap();
+    let g = over(&env, "fn(a: 'a) -> 'r", &[("a", &targ), ("r", &tout)]);
+    s.generalize(&env, &g, 1, mark).unwrap();
+    let sealed = SchemeGraph::seal_closing(&g, Some(1));
+    assert!(
+        !sealed.typ.has_tvar(),
+        "unquantified local Def(2) `from` link must not leak into SchemeGraph: {:?}",
+        sealed.typ
+    );
+    assert!(
+        !sealed.map.contains_key(&callee.cell_addr()),
+        "local body cell referenced only through `from` must remain unquantified for body fixing"
+    );
+    s.finish(&env).unwrap();
+    assert_eq!(fixed(&callee), "_");
+}

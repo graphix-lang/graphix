@@ -363,7 +363,10 @@ impl DefGate {
             && closed.is_ok()
         {
             let unsk_sig = updated_sig.as_ref().unwrap_or(&self.sig);
-            let mut sealed = SchemeGraph::seal(&Type::Fn(unsk_sig.clone()));
+            let mut sealed = SchemeGraph::seal_closing(
+                &Type::Fn(unsk_sig.clone()),
+                Some(self.depth - 1),
+            );
             let sealed_changed = !sealed.map.is_empty() || !sealed.graphs.is_empty();
             if sealed_changed {
                 let sealed_ft = match &sealed.typ {

@@ -22,6 +22,90 @@ use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use triomphe::Arc;
 
+/// Visit every type and referenced cell on `v` that `SchemeGraph::seal` copies
+/// into a `SchemeSlot` (`lower`, `declared`, `upper`, `feeders`, `sinks`,
+/// optionally `from`, `uses`, `left`).
+pub(in crate::typ) fn for_each_seal_edge<C>(
+    v: &TVar,
+    include_from: bool,
+    cx: &mut C,
+    mut f_ty: impl FnMut(&mut C, &Type),
+    mut f_var: impl FnMut(&mut C, &TVar),
+) {
+    let (lower, declared, upper, feeders, sinks, from, uses, left) = v.peek(|c| {
+        let lower = c.lower.clone();
+        let declared: SmallVec<[Type; 1]> = c.above.declared().into();
+        let upper: SmallVec<[Type; 1]> = c.above.upper().into();
+        match &c.solving {
+            Some(k) => (
+                lower,
+                declared,
+                upper,
+                k.feeders.clone(),
+                k.sinks.clone(),
+                if include_from { k.from.clone() } else { SmallVec::new() },
+                k.uses.clone(),
+                k.left.clone(),
+            ),
+            None => (
+                lower,
+                declared,
+                upper,
+                SmallVec::new(),
+                SmallVec::new(),
+                SmallVec::new(),
+                SmallVec::new(),
+                SmallVec::new(),
+            ),
+        }
+    });
+    for t in lower.iter().chain(declared.iter()).chain(upper.iter()) {
+        f_ty(cx, t);
+    }
+    for u in feeders.iter().chain(sinks.iter()).chain(from.iter()) {
+        f_var(cx, u);
+    }
+    for (u, _, _) in uses.iter() {
+        u.each(&mut |t| f_ty(cx, t));
+        if let Use::Routed(_, of) = u {
+            let mut rcx = (&mut *cx, &mut f_ty, &mut f_var);
+            of.for_each_type_and_var(
+                &mut rcx,
+                &mut |(cx, ft, _), t| ft(cx, t),
+                &mut |(cx, _, fv), c| fv(cx, c),
+            );
+        }
+    }
+    for l in left.iter() {
+        match l {
+            Left::Held(p) => {
+                f_ty(cx, &p.0);
+                f_ty(cx, &p.1);
+            }
+            Left::Compared(p) => {
+                f_ty(cx, &p.0);
+                f_ty(cx, &p.1);
+            }
+            Left::Asked(a) => {
+                f_ty(cx, &a.0);
+                for p in a.1.iter() {
+                    f_ty(cx, p);
+                }
+            }
+            Left::Single(u) => f_var(cx, u),
+            Left::Waiting(of, w) => {
+                let mut rcx = (&mut *cx, &mut f_ty, &mut f_var);
+                of.for_each_type_and_var(
+                    &mut rcx,
+                    &mut |(cx, ft, _), t| ft(cx, t),
+                    &mut |(cx, _, fv), c| fv(cx, c),
+                );
+                f_ty(cx, w);
+            }
+        }
+    }
+}
+
 /// The open cells of `t` where it takes a value (a function's argument, a
 /// writable reference, a parameter of an abstract or named type, which are
 /// read both ways), `positive` where `t` itself gives one.
@@ -230,18 +314,20 @@ impl Solving {
     }
 
     /// What the cell `v` reaches in one step: the open cells of its
-    /// bounds, the cells that feed it, and those its uses produce.
+    /// bounds, the cells that feed it, its sinks, and those its uses produce.
     pub(super) fn next(&self, v: &TVar, out: &mut SmallVec<[TVar; 4]>) {
-        let (lower, upper, feeders, uses) = v.peek(|c| {
+        let (lower, upper, feeders, sinks, uses) = v.peek(|c| {
             let lower = c.lower.clone();
             let upper: SmallVec<[Type; 1]> = c.above.all().into();
             match &c.solving {
-                Some(k) => (lower, upper, k.feeders.clone(), k.uses.clone()),
-                None => (lower, upper, SmallVec::new(), SmallVec::new()),
+                Some(k) => {
+                    (lower, upper, k.feeders.clone(), k.sinks.clone(), k.uses.clone())
+                }
+                None => (lower, upper, SmallVec::new(), SmallVec::new(), SmallVec::new()),
             }
         });
         lower.iter().chain(upper.iter()).for_each(|b| cells_of(b, false, out));
-        out.extend(feeders.into_iter().filter(|u| u.is_open()));
+        out.extend(feeders.into_iter().chain(sinks).filter(|u| u.is_open()));
         uses.iter().for_each(|(u, _, _)| out.extend(use_outs(u)))
     }
 
@@ -355,9 +441,10 @@ impl Solving {
         kept: &mut Cells,
         mut newly: Option<&mut AHashSet<usize>>,
     ) -> Cells {
+        let start = kept.met.len();
         self.reach_above(t, depth, None, kept);
         let mut out = Cells::new();
-        for v in kept.iter() {
+        for v in &kept.met[start..] {
             if quantified(v) {
                 out.insert(v);
             } else if v.is_owned() && v.level().depth() > depth {
@@ -703,6 +790,10 @@ impl Solving {
             let predicates: SmallVec<[Type; 1]> =
                 v.cell_above().into_iter().filter(|c| is_predicate(env, c)).collect();
             self.hold_shape(env, &v, &t)?;
+            self.generalize_left_cells(&t, depth);
+            for p in predicates.iter() {
+                self.generalize_left_cells(p, depth);
+            }
             let asked = Arc::new(Asked(t, predicates, v.name.clone()));
             self.leave(&asked.0, |ls| {
                 let same =
@@ -722,22 +813,8 @@ impl Solving {
             };
             if mentions(&a) || mentions(&b) {
                 self.held[i].2 = true;
-                for t in [&a, &b] {
-                    let mut cs = SmallVec::new();
-                    cells_of(t, false, &mut cs);
-                    for c in cs {
-                        if open_own(&c, depth) {
-                            let mut reached = Cells::new();
-                            self.reach(&Type::TVar(c.clone()), &mut reached);
-                            for u in std::iter::once(&c)
-                                .chain(reached.iter().filter(|u| open_own(u, depth)))
-                            {
-                                known_mut(u, |k| k.quantified = true);
-                                u.generalize();
-                            }
-                        }
-                    }
-                }
+                self.generalize_left_cells(&a, depth);
+                self.generalize_left_cells(&b, depth);
                 let pair = Arc::new((a, b));
                 let leave_held = |ls: &[Left]| {
                     let same = |l: &Left| match l {
@@ -818,6 +895,8 @@ impl Solving {
                     self.leave(&Type::TVar(u.clone()), &judges)
                 }
             }
+            self.generalize_left_cells(&pair.0, depth);
+            self.generalize_left_cells(&pair.1, depth);
             for t in [&pair.0, &pair.1] {
                 self.leave(t, &judges)
             }
@@ -887,8 +966,158 @@ impl Solving {
                     }
                 }
             }
+            let of = self.selects[id].template.clone();
+            of.for_each_type_and_var(
+                &mut (),
+                &mut |_, ty| self.generalize_left_cells(ty, depth),
+                &mut |_, c| self.generalize_left_cells(&Type::TVar(c.clone()), depth),
+            );
+            for w in self.selects[id].waiting.clone() {
+                self.generalize_left_cells(&w, depth);
+            }
         }
+        self.close_reachable_above(env, &t_final, depth, &declared)?;
         self.contract_passthrough(&t_final, &own, &newly, depth, mark);
+        Ok(())
+    }
+
+    /// Close any remaining owned cells deeper than `depth` still reachable
+    /// from `root` through the exact edges `SchemeGraph::seal` follows
+    /// (`lower`, `above`, `feeders`, `sinks`, `from`, `uses`, `left`, and
+    /// external-var `SchemeGraph`s), after `fix_scope` has already fixed
+    /// every fixable local cell.
+    fn close_reachable_above(
+        &mut self,
+        env: &Env,
+        root: &Type,
+        depth: u32,
+        declared: &AHashSet<RigidId>,
+    ) -> Result<()> {
+        let mut seen_cells: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut seen_nodes = crate::typ::PinnedNodeSet::new();
+        let mut seen_graphs: LPooled<AHashSet<crate::typ::SchemeGraphId>> =
+            LPooled::take();
+        let mut work: LPooled<Vec<TVar>> = LPooled::take();
+        let mut extra: SmallVec<[TVar; 4]> = SmallVec::new();
+        fn visit(
+            t: &Type,
+            depth: u32,
+            seen_cells: &mut AHashSet<usize>,
+            seen_nodes: &mut crate::typ::PinnedNodeSet,
+            seen_graphs: &mut AHashSet<crate::typ::SchemeGraphId>,
+            work: &mut Vec<TVar>,
+            extra: &mut SmallVec<[TVar; 4]>,
+        ) {
+            if t.is_tvar_free() {
+                return;
+            }
+            ensure_sufficient(|| match t {
+                Type::TVar(tv) => {
+                    if let Some(b) = tv.binding() {
+                        if seen_nodes.insert_id(tv.cell_addr()) {
+                            visit(
+                                &b,
+                                depth,
+                                seen_cells,
+                                seen_nodes,
+                                seen_graphs,
+                                work,
+                                extra,
+                            );
+                        }
+                        return;
+                    }
+                    if tv.level().is_generic() {
+                        if seen_cells.insert(tv.cell_addr()) {
+                            work.push(tv.clone());
+                        }
+                        return;
+                    }
+                    if tv.is_owned() && open_own(tv, depth) {
+                        known_mut(tv, |k| k.quantified = true);
+                        tv.generalize();
+                        extra.push(tv.clone());
+                        if seen_cells.insert(tv.cell_addr()) {
+                            work.push(tv.clone());
+                        }
+                    }
+                }
+                Type::Scheme(sr) => {
+                    if sr.has_external_vars() && seen_graphs.insert(sr.graph().id()) {
+                        sr.graph().for_each_external(&mut |ext| {
+                            visit(
+                                ext,
+                                depth,
+                                seen_cells,
+                                seen_nodes,
+                                seen_graphs,
+                                work,
+                                extra,
+                            )
+                        });
+                    }
+                }
+                Type::Settled(s) => {
+                    if seen_nodes.visit_node(t) {
+                        visit(
+                            &s.typ,
+                            depth,
+                            seen_cells,
+                            seen_nodes,
+                            seen_graphs,
+                            work,
+                            extra,
+                        );
+                        for a in s.above.iter() {
+                            visit(
+                                a,
+                                depth,
+                                seen_cells,
+                                seen_nodes,
+                                seen_graphs,
+                                work,
+                                extra,
+                            );
+                        }
+                    }
+                }
+                Type::Rigid(_) | Type::Param(_) | Type::Local(_) => (),
+                t if !seen_nodes.visit_part(t) => (),
+                t => t.for_each_child(&mut |c| {
+                    visit(c, depth, seen_cells, seen_nodes, seen_graphs, work, extra)
+                }),
+            })
+        }
+        visit(
+            root,
+            depth,
+            &mut seen_cells,
+            &mut seen_nodes,
+            &mut seen_graphs,
+            &mut work,
+            &mut extra,
+        );
+        while let Some(v) = work.pop() {
+            let mut vcx = (
+                &mut seen_cells,
+                &mut seen_nodes,
+                &mut seen_graphs,
+                &mut work,
+                &mut extra,
+            );
+            for_each_seal_edge(
+                &v,
+                false,
+                &mut vcx,
+                |(sc, sn, sg, w, ex), t| visit(t, depth, sc, sn, sg, w, ex),
+                |(sc, sn, sg, w, ex), u| {
+                    visit(&Type::TVar(u.clone()), depth, sc, sn, sg, w, ex)
+                },
+            );
+        }
+        if !extra.is_empty() {
+            self.check_scheme_own(env, &extra, declared)?;
+        }
         Ok(())
     }
 
@@ -1322,33 +1551,62 @@ impl Solving {
             found = false;
             for i in mark..self.cells.len() {
                 let v = self.cells[i].clone();
-                if !open_own(&v, depth) {
+                if !v.is_owned() || !open_own(&v, depth) {
                     continue;
                 }
-                let lower = v.cell_lower();
-                let feeding = |l: &Type| match &shallow(l) {
-                    Type::TVar(w) if scheme.has(w) => Some(w.clone()),
-                    _ => None,
-                };
-                let vars: SmallVec<[TVar; 2]> =
-                    lower.iter().filter_map(feeding).collect();
+                let (lower, feds) = v.peek(|c| {
+                    let feds =
+                        c.solving.as_ref().map(|k| k.feeders.clone()).unwrap_or_default();
+                    (c.lower.clone(), feds)
+                });
+                let mut vars: SmallVec<[TVar; 2]> = SmallVec::new();
+                for l in lower.iter() {
+                    if let Type::TVar(w) = &shallow(l)
+                        && scheme.has(w)
+                        && !vars.iter().any(|x| x.same_cell(w))
+                    {
+                        vars.push(w.clone());
+                    }
+                }
+                for w in feds.iter() {
+                    if !w.is_bound()
+                        && scheme.has(w)
+                        && !vars.iter().any(|x| x.same_cell(w))
+                    {
+                        vars.push(w.clone());
+                    }
+                }
                 if vars.is_empty() {
                     continue;
                 }
-                known_mut(&v, |k| k.quantified = true);
-                v.generalize();
-                if let Some(newly) = &mut newly {
-                    newly.insert(v.cell_addr());
-                } else if let Some(active) = &mut self.closing {
-                    active.insert(v.cell_addr());
-                    self.closing_touched = true;
-                }
-                scheme.insert(&v);
                 for w in vars.iter() {
                     self.write(w, Kept::Upper(Type::TVar(v.clone())));
                 }
-                self.reach_above(&Type::TVar(v), depth, None, kept);
+                let added =
+                    self.quantify_in(&Type::TVar(v), depth, kept, newly.as_deref_mut());
+                for u in added.iter() {
+                    scheme.insert(u);
+                }
                 found = true
+            }
+        }
+    }
+
+    fn generalize_left_cells(&self, t: &Type, depth: u32) {
+        let mut cs = SmallVec::new();
+        cells_of(t, false, &mut cs);
+        for c in cs {
+            if open_own(&c, depth) {
+                let mut reached = Cells::new();
+                self.reach(&Type::TVar(c.clone()), &mut reached);
+                for u in std::iter::once(&c)
+                    .chain(reached.iter().filter(|u| open_own(u, depth)))
+                {
+                    if u.is_owned() {
+                        known_mut(u, |k| k.quantified = true);
+                        u.generalize();
+                    }
+                }
             }
         }
     }

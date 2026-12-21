@@ -1,0 +1,17 @@
+// `Solving::quantify_fed` must quantify cells reached through `feeders` of a
+// fed cell (not just add them to `kept`), so a closing `SchemeGraph` never
+// leaks an ungeneralized `Def(> depth)` external `TVar` for a later sibling
+// lambda to hijack. Found by dec20e (aieka).
+{
+    let f = 'a: [Float, Int] + Singleton |#start: 'a = 0.0, x| -> 'a start * {
+        let tm_f = |#tm_d = { let tm_f = |tm_x: i64| (x); tm_f(0) }, tm_x: i64| tm_d;
+        tm_f(0)
+    };
+    {
+        let tm_f = |#tm_d = ((f((-1.0 / -1.0)), f(#start: 100, 0))), tm_x: i64| tm_d;
+        {
+            let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (tm_f(0)); tm_g(0) };
+            tm_f(0)
+        }
+    }
+}

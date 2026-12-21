@@ -849,7 +849,8 @@ impl Bind {
                                 )
                             })
                         )?;
-                        let mut sealed = crate::typ::SchemeGraph::seal(&self.typ);
+                        let mut sealed =
+                            crate::typ::SchemeGraph::seal_closing(&self.typ, Some(depth));
                         if !sealed.map.is_empty() || !sealed.graphs.is_empty() {
                             solving(|s| {
                                 s.seal_since(mark, &sealed.map, &mut sealed.graphs, &[]);

@@ -53,7 +53,9 @@ pub use copy::{
     instantiate_through_with, specialize, specialize_with, undecided_owned,
 };
 pub use fix::{lookup_key_compared, settle_left};
-pub(in crate::typ) use generalize::negative_cells as negative_cells_of;
+pub(in crate::typ) use generalize::{
+    for_each_seal_edge, negative_cells as negative_cells_of,
+};
 pub(super) use relate::match_head;
 pub use relate::{
     bind_default, bounded_by_names, fits, match_head_concrete, method_typing, unifies,
