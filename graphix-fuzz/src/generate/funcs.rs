@@ -735,6 +735,20 @@ pub(super) fn gen_catch_slot(ctx: &mut GenCtx, rng: &mut Rng) -> Vec<String> {
 /// sleeps and the slot is deleted in the second cycle while the ref
 /// may still hold them. Reads are organic vocabulary from the binding
 /// alone.
+// CR gemini for gemini: [test-gap/high] `gen_ref_stmts`, `places_of`, and
+// must-reject `ref-widen`/`ref-write` are severely starved after requiring
+// `let mut`. `GenCtx::push_mut` has only one call site (`gen_slots`, 1/3
+// chance), and `gen_ref_stmts` draws `inner = types::scalar_type(rng)`
+// uniformly from 19 scalar types before consulting `local_vars_of`/`places_of`
+// (measured over `graphix-fuzz gen 2000 77`: moving `&mut arr[k]` 0.05%,
+// `&mut x.f` 0.25%, bare `&mut x` 1.15%; `typemorph-scan 200 1`: `ref-widen`
+// 0/200, `ref-write` 1/200). `generate/` also emits zero `let mut (a, b)` /
+// `let mut {..}` destructuring, zero `seq`/`seqq`/`on`/`fresh let mut`, and
+// zero mutable lambda rebindings (`Entry::MutVal(GenType::Fn { .. })` in
+// `names_function` is dead). Draw target types from existing `MutVal`s /
+// `places_of` (or emit a `let mut` before `&mut`), and add generator coverage
+// for destructured `let mut`, `seq`/`seqq`/`on`/`fresh let mut`, and mutable
+// lambda rebinding. (lm-07)
 pub(super) fn gen_ref_stmts(
     ctx: &mut GenCtx,
     rng: &mut Rng,

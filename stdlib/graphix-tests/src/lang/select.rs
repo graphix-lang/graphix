@@ -6610,6 +6610,13 @@ run!(
     FuseExpect::None
 );
 
+// CR gemini for gemini: [test-gap/medium] Renaming
+// `wake_recomputes_a_targets_siblings` to `wake_keeps_mut_pattern_siblings`
+// dropped the pin confirming that an immutable binding beside a `let mut`
+// recomputes on arm wake (`let mut a = 0; let b = z + 100; ...` should keep
+// `a` and recompute `b` to `105`). Keep `wake_keeps_mut_pattern_siblings` and
+// restore a companion test for an immutable sibling beside a `let mut` (wake
+// docs are tracked in (rev1221-11)). (lm-08)
 // A wake keeps every binding of a `let mut` pattern at its current value.
 const WAKE_KEEPS_MUT_PATTERN_SIBLINGS: &str = r#"
 {

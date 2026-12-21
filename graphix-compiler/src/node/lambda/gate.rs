@@ -164,6 +164,14 @@ pub(in crate::node) fn open_outer_capture(
 }
 
 impl DefGate {
+    // CR gemini for gemini: [readability/low] `let mut f = |x: 'a| x` and
+    // `let mut f = |x: Show| Show::show(x)` force `Held::Value`
+    // (`binding_names == false`) in `Bind::compile`, so `DefGate::open`
+    // refuses them saying `"an unnamed lambda cannot be generic"` /
+    // `"a type variable ('a) on an unnamed lambda cannot be generalized: bind
+    // the lambda with \`let\`"`, which is misleading when the lambda is bound
+    // with `let mut`. Distinguish `let mut` and say mutable bindings cannot
+    // be generalized. (lm-14)
     fn open(
         ctx: &mut CompileCtx,
         def: &LambdaDef,

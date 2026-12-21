@@ -125,6 +125,19 @@ fn rename_pattern(
 // the lowered cell so `check_mutable_write` decides and this walk can go.
 // probe: design/review-2026-12-21/repro/rev1221-01.gx, `--check` accepts it
 // and both engines print v=5. (rev1221-01)
+// 2026-12-21 gemini: Gemini review found two more bugs in
+// refuse_immutable_writes: (1) ExprKind::Module returns Ok(()), while
+// refuse_in_seq exempts lambdas and rewrite_with_inner rewrites
+// ModuleKind::Dynamic.source, so both x <- 42 and &mut x inside a dynamic
+// module source in a lambda mutate an immutable seq let x (probe:
+// design/review-2026-12-21/repro/rev1221-01-dynmod.gx, prints 42); (2)
+// walk_stmts ignores block-wide use shadowing (e.g. use self::a as x; x <- ...
+// inside a lambda in seq let x) and falsely refuses valid writes to a
+// same-module let mut binding (probe:
+// design/review-2026-12-21/repro/rev1221-01-use-shadow.gx), and walks b.value
+// before shadowing b.pattern on let rec so self-writes are misattributed to seq
+// let mut. Reusing ScopeWalk (plus peeling Live/ExplicitParens) or enforcing
+// immutability on the lowered cell fixes all three.
 /// Refuse direct `<-` writes or `&mut` references targeting any non-`mut`
 /// `seq let` trigger binding in `stmts`, respecting lexical shadowing.
 fn refuse_immutable_writes(stmts: &[Expr], immut: &AHashSet<ArcStr>) -> Result<()> {

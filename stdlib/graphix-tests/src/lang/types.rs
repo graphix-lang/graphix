@@ -8271,6 +8271,17 @@ run!(
     FuseExpect::None
 );
 
+// CR gemini for gemini: [test-gap/medium] Migrating
+// `let f = |x| { x <- t ~ b.0; 2 }` to `let f = |x| { let mut m = x; m <- t ~ b.0; m }`
+// (returning `m` instead of `2`) shifted the infinite-type cycle from a
+// contravariant parameter cycle to a covariant return cycle here, in
+// `lang::functions::nested_lambda_outer_capture_cycle_refused`, and in the
+// three fuzz pins `holder-parens-nov2026/01_a_function_written_from_a_holders_part.gx`,
+// `soak-dec03b-dec2026/12_nested_lambda_outer_capture_cycle_refused.gx`, and
+// `soak-dec04d-dec2026/28_let_bound_abstract_self_connect_refused.gx` (whose
+// header still says "into its own parameter"). Keep or restore contravariant
+// parameter-cycle coverage (e.g., via `|r| { *r <- ...; 2 }` or
+// `|x| { x(b.0); 2 }`). (lm-10)
 // A cycle through a function's type has no finite type either.
 const PAYLOAD_CYCLE_THROUGH_AN_ARGUMENT: &str = r#"
 {

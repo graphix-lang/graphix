@@ -807,6 +807,20 @@ impl ByRef {
                 (Referent::Channel(child), Type::ByRef(mutability, TypArc::new(referent)))
             }
         };
+        // CR gemini for gemini: [bug/medium] `#[serial]`/`#[parallel]`
+        // (`ForkControl`) on a `&mut` target bypasses `check_mutable_write`
+        // and `Use::Write`. `Place::of` delegates to `Expr::place`, which
+        // ignores `Expr::dec`, so `p.root` compiles to `ForkControl(Ref)` or
+        // `ForkControl(Deref)`. The direct downcasts below and in
+        // `ByRef::typecheck0_with` return `None` (skipping mutability and
+        // read-only `&T` checks), `root_place` returns `None` so place writes
+        // silently vanish into `RefPath::Nowhere` (even on valid `let mut`),
+        // and `&mut (#[serial] x)` skips `check_mutable_write` and creates a
+        // detached cell. Unwrap or refuse `ForkControl` on `&mut` place
+        // targets in `Place::of`, `ByRef::compile`, `ByRef::typecheck0_with`,
+        // and `root_place`. probe: design/review-2026-12-21/repro/lm-02.gx
+        // (`graphix --no-cache` accepts immutable `s` and read-only `&s.a`
+        // and prints `s=1 m=10`, dropping the write to `let mut m`). (lm-02)
         // a writable reference may target only a mutable binding in this module
         if let Mutability::Mut = mutability {
             let named = match &referent {

@@ -80,6 +80,16 @@ fn insert_block_probe(
     }));
 }
 
+// CR gemini for gemini: [test-gap/medium] In `escape_mut` branch 0,
+// unannotated `let mut tm__c = x; tm__0 <- &mut tm__c` creates an open cell
+// `'_c >= 'a`, weakening the invariant rigid-`'a` check (`graphix --check`
+// accepts it against `tm__0: &mut Any`, whereas annotating
+// `let mut tm__c: '{tv} = x` refuses with `'a: unbound does not contain Any`).
+// Annotate `tm__c` with `'{tv}`. Also fix pre-existing `mustreject/flow.rs`
+// `writes()` missing `typemorph::unparen` on `ByRef(Mut, x)` (causes a
+// `retype` LEAK on `{ let mut v = 1; let r = &mut (v); *r <- 2; v == 3 }`)
+// and `written_readers` missing place roots (`&mut v.f`/`&mut v[0]`), and
+// consider adding a must-reject family for explicit `let mut` rules. (lm-09)
 /// Family 13. A top-level generic lambda `let f = |.., x: 'a, ..| body`
 /// gets an outer open cell `let tm__0 = never()` before it and a write inside
 /// `f`'s body escaping rigid `'a` in an invariant (`&mut x`) or contravariant

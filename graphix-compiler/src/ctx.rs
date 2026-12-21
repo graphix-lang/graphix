@@ -1100,6 +1100,8 @@ impl CompileCtx {
     // (read by `var_written`), set together only in `Bind::compile`: the
     // referent cell a `&mut <expr>` makes sets the first alone. Keep one.
     // (rev1221-13)
+    // 2026-12-21 gemini: Also update the stale comment in
+    // graphix-compiler/src/effects.rs that still names connect_targets.
     /// Record `id` as a `<-` target, of this batch and for good. A
     /// binding something writes is never generalized: its uses share one
     /// type, which every value written takes (the value restriction): one
@@ -1599,6 +1601,18 @@ impl<'a> ExecCtx<'a> {
         self.sync_var_aliases()
     }
 
+    // CR gemini for gemini: [bug/high] `delete_binding` removes `id` from
+    // `bind_reads` and `mut_binds` unconditionally before checking `pinned`.
+    // When a `let mut` binding is deleted while pinned by an escaping closure,
+    // a `&mut` ref, or a kept interface pair (`Module::delete`), `env.by_id`
+    // keeps `mutable: true` and `rt.store` keeps the cell alive, yet
+    // `var_written(id)` flips to `false` (see also (rev1221-13)). A later
+    // runtime instantiation (`analyze_bound_callee` -> `plan_machines`) then
+    // marks `SeqCapture.is_live = false` and reads a stale snapshot. Move both
+    // removals into the `!pinned` branch and also remove from `mut_binds` and
+    // `bind_reads` in `release_references`'s `release_one`. probe:
+    // design/review-2026-12-21/repro/lm-01.gx (`graphix --no-cache` prints
+    // `v=1` instead of control `v=2` without `mk <- mk2`). (lm-01)
     /// Delete the binding `id`: its name goes, and with it its value,
     /// indexes, and type record, unless a reference or a function value still
     /// names it, when those go with the last of them

@@ -1,0 +1,15 @@
+// `--check` falsely refuses this with "cannot write `x`: it is not declared
+// mutable; write `seq let mut ...`", even though `use self::a as x` shadows the
+// `seq let` trigger block-wide with the same-module `let mut a`.
+let mut a = 0;
+let t = 1;
+let v = seq let x = t {
+    let f = |u| {
+        use self::a as x;
+        x <- u ~ 7;
+        x
+    };
+    f(1)
+};
+println("v=[v]");
+sys::exit(sys::time::after_idle(duration:200.ms, 0))

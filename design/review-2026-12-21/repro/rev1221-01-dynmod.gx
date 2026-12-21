@@ -1,0 +1,18 @@
+// `--check` accepts this and both engines print v=42: `refuse_immutable_writes`
+// skips `ExprKind::Module`, while `rewrite_with_inner` rewrites
+// `ModuleKind::Dynamic.source` inside lambdas so `x <- 42` mutates immutable
+// `seq let x`.
+let t = 1;
+let v = seq let x = t {
+    let f = |u| {
+        mod d dynamic {
+            sig { val y: i64 };
+            source { x <- 42; u ~ "let y = 1" }
+        };
+        d::y
+    };
+    let _ = f(1);
+    x
+};
+println("v=[v]");
+sys::exit(sys::time::after_idle(duration:200.ms, 0))

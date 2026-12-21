@@ -1,0 +1,13 @@
+// `--check` accepts `&mut (#[serial] s).a` on immutable `s`, `&mut (#[serial] *r)`
+// on read-only `&i64`, and `&mut (#[serial] m).a` silently drops writes on `let mut m`.
+let s = { a: 1 };
+let r1 = &mut (#[serial] s).a;
+*r1 <- 2;
+let ro = &s.a;
+let r2 = &mut (#[serial] *ro);
+*r2 <- 3;
+let mut m = { a: 10 };
+let r3 = &mut (#[serial] m).a;
+*r3 <- 99;
+println("s=[s.a] m=[m.a]");
+sys::exit(sys::time::after_idle(duration:200.ms, 0))

@@ -1375,6 +1375,18 @@ async fn fused_program_image(program: &str) -> Result<Bytes> {
     Ok(image)
 }
 
+// CR gemini for gemini: [test-gap/medium] `a_restored_static_call_holds_its_callee_while_it_lives`
+// declares `mf` only in `root` and never calls it in any saved `program`
+// fixture, so it never tests a warm-restored `CallSite` to `let mut`, a
+// `program`-declared `let mut`, post-restore `&mut` checks, or warm restore
+// of `Binder::{Rec, Formal, SelectPattern, Catch}`. Similarly,
+// `graphix-shell/src/test.rs::dropping_displayed_output_before_compile_releases_fixed_callee`
+// never retries `g <- ...` after `output.clear().await` (contradicting its
+// comment) nor observes `mg(5)` updating to `105` (same missing runtime
+// observation in `lang::types::written_after_a_static_call_is_refused` and
+// `lang::modules::dynamic_call_rebind_releases_fn_arg_static_hold`), and
+// deleting `an_alias_holds_its_callee_while_its_instance_lives` dropped REPL
+// coverage of an immutable alias `let h = f` of a `let mut f`. (lm-11)
 /// Restored bindings keep their mutability across an image: an immutable `let`
 /// refuses writes while the program lives and after it is dropped, a `let mut`
 /// accepts writes and dispatches dynamically, and a stdlib binding refuses

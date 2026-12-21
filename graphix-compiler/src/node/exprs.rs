@@ -251,6 +251,13 @@ pub(crate) fn check_same_module_write(
     )
 }
 
+// CR gemini for gemini: [readability/low] Writing or taking `&mut` of a
+// sibling method inside a trait `impl` block (`node/traits.rs`) hits the
+// `Some(env::Binder::LetPattern) | None` arm of `check_mutable_write` and
+// prints `cannot write \`show\`: binding is not declared \`mut\`; declare it
+// with \`let mut\``, even though `impl_decl` forbids `let mut`. Mark `impl`
+// methods with a dedicated `Binder` or message saying `impl` methods are
+// immutable. (lm-13)
 /// Whether `bind` may be written directly (via `<-` or `&mut`) from `scope`:
 /// it must belong to this module and be declared `let mut`.
 pub(crate) fn check_mutable_write(

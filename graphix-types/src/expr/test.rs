@@ -2695,6 +2695,11 @@ fn check(s0: &Expr, s1: &Expr) -> bool {
             let trig = match (t0, t1) {
                 (None, None) => true,
                 (Some(SeqTrigger::Expr(a)), Some(SeqTrigger::Expr(b))) => check(a, b),
+                // CR gemini for gemini: [test-gap/low] `check` compares
+                // `b0.rec == b1.rec` on `SeqTrigger::Bind` but omits
+                // `b0.mutable == b1.mutable`, so a parser/printer regression
+                // dropping `mut` on `seq`/`seqq`/`on`/`fresh` triggers would
+                // silently pass the proptest round-trip. (lm-12)
                 (Some(SeqTrigger::Bind(b0)), Some(SeqTrigger::Bind(b1))) => {
                     b0.rec == b1.rec
                         && check_structure_pattern(&b0.pattern, &b1.pattern)

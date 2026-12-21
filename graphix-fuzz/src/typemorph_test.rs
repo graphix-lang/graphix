@@ -271,6 +271,15 @@ fn defaults_move_only_where_they_mean_the_same() {
     let hidden = "{ let f = |#a: i64 = 3, x: i64| -> i64 a + x; \
                   let g = |f: fn(x: i64) -> i64| f(4); g(|x| x) }";
     assert!(bodies(hidden, TmKind::DefaultMaterialize).is_empty());
+    // CR gemini for gemini: [test-gap/low] Four tests in `typemorph_test.rs`
+    // still emit `<-` on immutable `let` bindings (passing only because
+    // `probes` is syntactic), including this `writes(&stmts, &f.name)` guard
+    // test which should use `let mut f` instead of illegal immutable `let f`,
+    // and there are no unit tests here for `let mut` skipping/preservation.
+    // Also clean up stale comments (`generate/reactive.rs`, `schedule.rs`,
+    // `mustreject/{flow,rules}.rs`, edited `// mutant:` lines in
+    // `findings/refwrite-guard-flip-aug2026/{00,01}`, and stale test names in
+    // `stdlib/graphix-tests/src/lang/cr_select_cast.rs`). (lm-16)
     // something writes `f`: it may hold a function that takes no `#a`
     let written = "{ let f = |#a: i64 = 3, x: i64| -> i64 a + x; f <- once; f(4) }";
     assert!(bodies(written, TmKind::DefaultMaterialize).is_empty());

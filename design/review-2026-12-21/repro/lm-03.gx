@@ -1,0 +1,11 @@
+// `graphix debug --run design/review-2026-12-21/repro/lm-03.gx -c 'print design/review-2026-12-21/repro/lm-03.gx:5'`
+// fails with `no binding is introduced at ...` because `{ let h = helper; h(v) * 2 }`
+// omits `helper` from `FusedKernel.inlined_callees` (direct `helper(v) * 2` works).
+let helper = |x: i64| {
+    let z = x + 1;
+    z
+};
+let mut v = 10;
+let y = { let h = helper; h(v) * 2 };
+println("y=[y]");
+sys::exit(sys::time::after_idle(duration:200.ms, 0))

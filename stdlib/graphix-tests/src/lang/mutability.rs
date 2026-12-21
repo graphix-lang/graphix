@@ -108,6 +108,20 @@ run!(
     FuseExpect::Jit
 );
 
+// CR gemini for gemini: [test-gap/high] `on_and_fresh_let_mut` uses
+// `t = array::iter([1, 2])` and a loose `a.len() == 2` predicate that masks
+// completely unobserved writes: `t = 2` overwrites `x` / resets `fresh` on
+// cycle 1 before `x <- 2` and `y <- 11` are seen, so the program actually
+// produces `([1, 2], [1, 2])`. Switch to `once(1)` and pin the exact value
+// `[[i64:1, i64:2], [i64:1, i64:11]]`. Also expand `lang::mutability` with
+// missing coverage: warm image restore of `Bind.mutable` and `Binder::*`,
+// REPL cross-input `let mut` and immutable alias, `seqq let` refusal and
+// `seqq let mut`, `on`/`fresh let mut (a, b)`, dynamic module `let mut` and
+// reload, `.gxi` `val` backed by `let mut`, multi-level `&mut` place chains,
+// closure-in-closure `let mut`, `let mut` alias of polymorphic fn, `#[pure]`
+// on unwritten `let mut`, destructured/labeled formals, select `@` alias,
+// `impl` `self`/default method formal, `let mut W(x)` abstract destructuring,
+// and `graphix fmt` round-trip. (lm-04)
 run!(
     on_and_fresh_let_mut,
     r#"{

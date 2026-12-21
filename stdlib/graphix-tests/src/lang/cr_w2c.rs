@@ -141,6 +141,12 @@ async fn c_lib_04_saved_def_assertions_rollback_restores_async() -> Result<()> {
 //  nd-07, c-prune-wake-02, c-prune-wake-03, c-prune-wake-04)
 // =========================================================================
 
+// CR gemini for gemini: [test-gap/high] Migrating `&mut x` (formal) to
+// `let mut m = x; ... &mut m` moved the write onto a `Bind`, whose
+// `Bind::update` never calls `ExecCtx::stand`, so this test no longer
+// exercises `ExecCtx::stand`'s `event.variables.get_var(var).is_some()` guard.
+// Restore a pin exercising `ExecCtx::stand` through chainless `&mut expr`
+// (`ByRef::update` -> `ctx.stand`). (lm-05)
 // c-node-mod-03: ExecCtx::stand must not overwrite rt.store behind a live same-cycle write.
 #[tokio::test]
 async fn c_node_mod_03_stand_does_not_clobber_live_write() -> Result<()> {

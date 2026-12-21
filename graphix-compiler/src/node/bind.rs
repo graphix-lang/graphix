@@ -269,6 +269,20 @@ fn walk_unguarded_rec(e: &Expr, scope: &mut SmallVec<[(ArcStr, bool); 8]>) -> Re
 // `generics.md` need the same edit, and so does the doc line below ("that
 // nothing writes"). The CR is here because `hx cr list` does not read
 // CLAUDE.md. (rev1221-11)
+// 2026-12-21 gemini: Gemini review also found stale prose and unmigrated
+// let+write snippets across: design/architecture.md (removed StaticHold and
+// CompileCtx::rebinds), design/program_image.md (static-callee holds),
+// design/seq_blocks.md (removed enter_seq_machine),
+// design/{bind_driven_bodies,sleep_and_wake,strict_fusion}.md (wake/fusion
+// wording for unwritten let mut);
+// ide/skills/graphix-lang/{SKILL,generics,modules,select,seq}.md (generics.md
+// still has the obsolete Writes to a generic binding section;
+// SKILL/modules/select/seq have unmigrated let+write snippets and old wake
+// wording);
+// book/src/{core/{select,seq,on,fresh,let_binds},modules/{interfaces,dynamic},udt/traits,functions/recursion}.md
+// (unmigrated snippets, missing seqq/on/fresh let mut trigger docs, and #[pure]
+// docs saying written binding where #[pure] now refuses capturing any let mut,
+// written or not). Rebuild docs/book/ after updating book/src/.
 /// Whether a `let` of `e` that nothing writes is a direct definition:
 /// a lambda or generic name (through parens, seq wrappers, or `~` / `~!`).
 fn defines(ctx: &CompileCtx, scope: &Scope, e: &Expr) -> bool {
@@ -785,6 +799,15 @@ impl Bind {
                 captures_open_outer = true;
             }
         }
+        // CR gemini for gemini: [dead/low] Dead leftover `var_written` /
+        // `is_written` guards from pre-`let mut`: `is_written` in
+        // `Bind::typecheck0_with`'s `Held::Definition` and `Held::Scheme`
+        // branches (plus `mark_value(false)` on `Held::Value` where `l.named`
+        // is already `false`), `ctx.var_written(id)` on a formal in
+        // `CallSite::register_fn_params`, `ctx.var_written(bind)` on a trait
+        // or impl method in `check_method_assertions`, and `params.held`
+        // populated by `register_fn_params` only to be discarded in
+        // `CallSite::setup_dynamic_bind`. Remove these dead branches. (lm-15)
         let generalize_def = if matches!(self.held, Held::Definition(_)) {
             if is_written || captures_open_outer {
                 self.pattern.ids(&mut |id| {
@@ -1003,6 +1026,15 @@ impl Bind {
         }
     }
 
+    // CR gemini for gemini: [bug/medium] Replacing `Bind::static_hold` with
+    // `CallSite::resolved_callees` and `FusedKernel::inlined_callees` dropped
+    // the alias link (`let h = helper`), so a fused call `h(v)` records only
+    // `[h]` in `inlined_callees` and omits `helper`. Running
+    // `graphix debug --run design/review-2026-12-21/repro/lm-03.gx -c 'print design/review-2026-12-21/repro/lm-03.gx:5'`
+    // fails with `no binding is introduced at ...` on `{ let h = helper; h(v) * 2 }`,
+    // whereas direct `helper(v) * 2` works. Record the resolved alias target
+    // chain on `Bind` / `CallSite::resolved_callees` so
+    // `FusedKernel::inlined_callees` includes `helper`. (lm-03)
     /// The LambdaDef `Value` of the immutable binding this one aliases
     /// (`let h = f`), when `f` resolves statically.
     fn aliased_lambda(&self, ctx: &CompileCtx) -> Option<Value> {
