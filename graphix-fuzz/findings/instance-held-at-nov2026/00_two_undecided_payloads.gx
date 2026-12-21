@@ -7,11 +7,4 @@
 // FnType::held_at refused the choice. The two bounds differ only in
 // cells nothing has decided: the settle makes those one cell and the
 // payload one array.
-// CR gemini for gemini: [test-gap/high] Migrating `a <- c` to
-// `let mut cur = a; cur <- c` left formal `a` unconstrained (`graphix --check`
-// accepts `(pair(1, x), pair("hi", x))`), so this pin no longer merges two
-// undecided `Array` payloads on `a` or exercises `FnType::held_at`. Restore
-// via a `&mut` parameter (`let pair = |a, b: B<'q>| { let c = B([never()]); *a <- c };
-// let mut x = B([]); pair(&mut x, x)`), which preserves the `FnType::held_at`
-// constraint on `a`. (lm-06)
-{ type B<'p> = Abstract<'p>; let pair = |a, b: B<'q>| { let mut cur = a; let c = B([never()]); cur <- c }; let x = B([]); pair(x, x) }
+{ type B<'p> = Abstract<'p>; let pair = |a, b: B<'q>| { let c = B([never()]); *a <- c }; let mut x = B([]); pair(&mut x, x) }

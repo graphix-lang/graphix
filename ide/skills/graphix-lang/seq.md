@@ -4,8 +4,10 @@ Beyond the syntax and the rules in `SKILL.md`.
 
 The trigger is any expression. `seqq sys::time::after_idle(duration:250.ms,
 key) { .. }` runs once per burst of presses, not once per press.
-`seq let c = e { .. }` names the trigger's value for the body and nothing
-after it; `seq let {x, y} = pt { .. }` destructures. Under `seqq` it is
+`seq let c = e { .. }` names the trigger's value for the body (and
+`seq let mut c = e { .. }` / `seqq let mut c = e { .. }` makes the
+trigger binding mutable) and nothing after it; `seq let {x, y} = pt { .. }`
+destructures. Under `seqq` it is
 the value that queued the run, including requests waiting for absent
 (uninitialized or bottom) captures: a `seqq` request waits on a bottom
 capture just as `seq` does. Each request retains its trigger; waiting
@@ -63,7 +65,7 @@ caused it:
 
 ```graphix,fragment
 book <- upsert(book, x); save <- ev;      // never this, at every writer
-let edit = never();  book <- edit;        // this: writers do `edit <- upsert(book, x)`
+let mut edit = never();  book <- edit;    // this: writers do `edit <- upsert(book, x)`
 seqq let b = edit { write(path, b)? }
 ```
 

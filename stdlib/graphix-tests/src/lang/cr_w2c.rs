@@ -141,40 +141,57 @@ async fn c_lib_04_saved_def_assertions_rollback_restores_async() -> Result<()> {
 //  nd-07, c-prune-wake-02, c-prune-wake-03, c-prune-wake-04)
 // =========================================================================
 
-// CR gemini for gemini: [test-gap/high] Migrating `&mut x` (formal) to
-// `let mut m = x; ... &mut m` moved the write onto a `Bind`, whose
-// `Bind::update` never calls `ExecCtx::stand`, so this test no longer
-// exercises `ExecCtx::stand`'s `event.variables.get_var(var).is_some()` guard.
-// Restore a pin exercising `ExecCtx::stand` through chainless `&mut expr`
-// (`ByRef::update` -> `ctx.stand`). (lm-05)
 // c-node-mod-03: ExecCtx::stand must not overwrite rt.store behind a live same-cycle write.
 #[tokio::test]
 async fn c_node_mod_03_stand_does_not_clobber_live_write() -> Result<()> {
-    let src = literal!(
-        r#"{
-        let mut arm = true;
-        let a = 10;
-        let mut rx = never();
-        let mut step = 0;
-        step <- select step {
-            0 => 1, 1 => 2, 2 => 3, 3 => 4, 4 => 5, 5 => 6, 6 => 7, _ => never()
-        };
-        let f2 = |x: i64| {
-            let mut m = x;
-            rx <- once(x) ~ &mut m;
-            m
-        };
-        *rx <- select step { 4 => 99, _ => never() };
-        arm <- select step { 2 => false, 4 => true, _ => never() };
-        (step, select arm { true => f2(a), false => -1 })
-        }"#
-    );
-    for (mode, vals) in run_settled_all_modes(src).await? {
-        assert_eq!(
-            vals.last().map(ToString::to_string).as_deref(),
-            Some("[i64:7, i64:99]"),
-            "{mode:?}: {vals:?}"
-        );
+    for src in [
+        literal!(
+            r#"{
+            let mut arm = true;
+            let a = 10;
+            let mut rx = never();
+            let mut step = 0;
+            step <- select step {
+                0 => 1, 1 => 2, 2 => 3, 3 => 4, 4 => 5, 5 => 6, 6 => 7, _ => never()
+            };
+            let f2 = |x: i64| {
+                let mut m = x;
+                rx <- once(x) ~ &mut m;
+                m
+            };
+            *rx <- select step { 4 => 99, _ => never() };
+            arm <- select step { 2 => false, 4 => true, _ => never() };
+            (step, select arm { true => f2(a), false => -1 })
+            }"#
+        ),
+        // Chainless `&mut expr` exercises `ByRef::publish` -> `ExecCtx::stand` on wake.
+        literal!(
+            r#"{
+            let mut arm = true;
+            let a = 10;
+            let mut rx = never();
+            let mut step = 0;
+            step <- select step {
+                0 => 1, 1 => 2, 2 => 3, 3 => 4, 4 => 5, 5 => 6, 6 => 7, _ => never()
+            };
+            let f2 = |x: i64| {
+                let r = &mut (x + 0);
+                rx <- once(r) ~ r;
+                *r
+            };
+            *rx <- select step { 4 => 99, _ => never() };
+            arm <- select step { 2 => false, 4 => true, _ => never() };
+            (step, select arm { true => f2(a), false => -1 })
+            }"#
+        ),
+    ] {
+        for (mode, vals) in run_settled_all_modes(src).await? {
+            assert_eq!(
+                vals.last().map(ToString::to_string).as_deref(),
+                Some("[i64:7, i64:99]"),
+                "{mode:?}: {vals:?}"
+            );
+        }
     }
     Ok(())
 }

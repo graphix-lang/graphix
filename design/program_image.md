@@ -153,7 +153,7 @@ bodies stay unloaded in both `ImageDefs` and `ImageNodes`. Because the
 image is checksummed on open, `ImagedSpec::get_arc` decodes a spec on
 first use and panics if that decode fails or its decoder has already
 dropped, rather than substituting a `NOP` expression that would corrupt
-load keys, static-callee holds, or instance row lookups. A lambda an instance defined is
+load keys or instance row lookups. A lambda an instance defined is
 written with its rows renamed through the enclosing instance's map.
 
 Expressions and function types are objects too, keyed by content
@@ -467,7 +467,7 @@ and a derived `Pack` may frame a shared map.
 ## Built: explicit `let mut` and interface alias joins
 
 Only bindings declared `let mut` may be written with `<-` or taken by
-`&mut`. `let mut` bindings are recorded in `CompileCtx::mut_binds` at
+`&mut`. `let mut` bindings are marked mutable in `env::Bind.mutable` at
 their declaration and are never generalized and never entered into
 `bind_to_lambda` or `builtin_bindings`, so static resolution never binds
 a mutable binding and later inputs cannot retroactively mutate a

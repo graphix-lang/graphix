@@ -219,8 +219,8 @@ x &lt;- x + 1;
 y &lt;- y + 2;
 (x, y)
 </code></pre>
-<p>Only <code>let mut</code> bindings (including <code>seq let mut</code>, <code>on let mut</code>, and
-<code>fresh let mut</code>) can be written directly with <code>&lt;-</code> or taken with <code>&amp;mut</code>.
+<p>Only <code>let mut</code> bindings (including <code>seq let mut</code>, <code>seqq let mut</code>, <code>on let mut</code>,
+and <code>fresh let mut</code>) can be written directly with <code>&lt;-</code> or taken with <code>&amp;mut</code>.
 Non-<code>mut</code> <code>let</code> bindings, <code>let rec</code> bindings, function parameters, <code>select</code>
 pattern bindings, and <code>catch</code>/<code>with</code> bindings are always immutable — copy one
 into a <code>let mut</code> binding if you need local mutable state.</p>

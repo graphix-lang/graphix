@@ -1375,22 +1375,12 @@ async fn fused_program_image(program: &str) -> Result<Bytes> {
     Ok(image)
 }
 
-// CR gemini for gemini: [test-gap/medium] `a_restored_static_call_holds_its_callee_while_it_lives`
-// declares `mf` only in `root` and never calls it in any saved `program`
-// fixture, so it never tests a warm-restored `CallSite` to `let mut`, a
-// `program`-declared `let mut`, post-restore `&mut` checks, or warm restore
-// of `Binder::{Rec, Formal, SelectPattern, Catch}`. Similarly,
-// `graphix-shell/src/test.rs::dropping_displayed_output_before_compile_releases_fixed_callee`
-// never retries `g <- ...` after `output.clear().await` (contradicting its
-// comment) nor observes `mg(5)` updating to `105` (same missing runtime
-// observation in `lang::types::written_after_a_static_call_is_refused` and
-// `lang::modules::dynamic_call_rebind_releases_fn_arg_static_hold`), and
-// deleting `an_alias_holds_its_callee_while_its_instance_lives` dropped REPL
-// coverage of an immutable alias `let h = f` of a `let mut f`. (lm-11)
-/// Restored bindings keep their mutability across an image: an immutable `let`
-/// refuses writes while the program lives and after it is dropped, a `let mut`
-/// accepts writes and dispatches dynamically, and a stdlib binding refuses
-/// cross-module writes.
+/// Restored bindings keep their mutability and binder kind across an image: an
+/// immutable `let` refuses writes and `&mut` while the program lives and after
+/// it is dropped, a `let mut` (in root or program, including a warm-restored
+/// `CallSite`) accepts writes and `&mut` and updates live callers, a stdlib
+/// binding refuses cross-module writes, and `Binder::{Rec, Formal,
+/// SelectPattern, Catch}` keep their refusal reasons.
 #[tokio::test]
 async fn a_restored_static_call_holds_its_callee_while_it_lives() -> Result<()> {
     let cfg_with_f = |tx| -> Result<GXConfigBuilder> {
@@ -1398,8 +1388,10 @@ async fn a_restored_static_call_holds_its_callee_while_it_lives() -> Result<()> 
         let (modules, root) =
             graphix_package::register_packages(&mut ctx, TEST_REGISTER.iter().copied())?;
         let root: ArcStr = format!(
-            "{root};\nlet f = |s: string| -> i64 str::len(s);\n\
-             let mut mf: fn(s: string) -> i64 = |s: string| -> i64 str::len(s)"
+            "{root};\n\
+             let f = |s: string| -> i64 str::len(s);\n\
+             let mut mf: fn(s: string) -> i64 = |s: string| -> i64 str::len(s);\n\
+             let rec rf = |n: i64| -> i64 select n {{ 0 => 0, n => rf(n - 1) }}"
         )
         .into();
         Ok(graphix_compiler::rt::GXConfig::builder(ctx, tx)
@@ -1418,6 +1410,8 @@ async fn a_restored_static_call_holds_its_callee_while_it_lives() -> Result<()> 
             walked,
         ),
         ("{ let g = |s: string| -> i64 f(s) + 1; g(\"abc\") }", fused),
+        ("mf(\"abc\")", walked),
+        ("let mut pm: i64 = 10; (mf(\"abc\"), pm)", walked),
     ] {
         let (tx, _rx) = mpsc::channel(10);
         let (cold, image) = start_cold_cfg(cfg_with_f(tx)?, program, flags).await?;
@@ -1440,10 +1434,43 @@ async fn a_restored_static_call_holds_its_callee_while_it_lives() -> Result<()> 
             format!("{e:#}").contains("cannot write `f`: binding is not declared `mut`"),
             "{program}: {e:#}"
         );
+        let ref_imm = warm.rt.compile(literal!("let _ = &mut f; 0")).await.unwrap_err();
+        assert!(
+            format!("{ref_imm:#}").contains(
+                "cannot take a writable reference (&mut) to `f`: binding is not declared `mut`"
+            ),
+            "{program}: {ref_imm:#}"
+        );
+        let ref_mut = warm.rt.compile(literal!("let r = &mut mf; (*r)(\"abc\")")).await?;
+        let rv = eval_on(&warm, &mut warm_rx, "mf(\"abc\")").await?;
+        assert_eq!(rv, Value::I64(3), "{program}");
+        drop(ref_mut);
         let _w = warm.rt.compile(literal!("mf <- |s: string| 0")).await?;
         warm.rt.wait_settled().await?;
         let v = eval_on(&warm, &mut warm_rx, "mf(\"abc\")").await?;
         assert_eq!(v, Value::I64(0), "{program}");
+        if program.contains("let mut pm") {
+            let _pmw = warm.rt.compile(literal!("pm <- 42")).await?;
+            warm.rt.wait_settled().await?;
+            let pv = eval_on(&warm, &mut warm_rx, "pm").await?;
+            assert_eq!(pv, Value::I64(42), "{program}");
+        }
+        // Restored Binder::{Rec, Formal, SelectPattern, Catch} keep their refusal reasons.
+        for (src, needle) in [
+            ("rf <- |n: i64| -> i64 n", "recursive bindings are immutable"),
+            (
+                "{ let g = |x: i64| { x <- 1; x }; g(0) }",
+                "function parameters are immutable",
+            ),
+            ("select 1 { n => { n <- 2; n } }", "select pattern bindings are immutable"),
+            (
+                "{ catch(e) { e <- error(2); 0 }; error(1)? }",
+                "catch bindings are immutable",
+            ),
+        ] {
+            let err = warm.rt.compile(ArcStr::from(src)).await.unwrap_err();
+            assert!(format!("{err:#}").contains(needle), "{program} / {src}: {err:#}");
+        }
         drop(root);
         let e2 = write_imm().await.expect_err(program);
         assert!(

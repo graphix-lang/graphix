@@ -1,3 +1,3 @@
-// expect: reject
-// Function parameters are immutable under explicit `let mut`.
-{ let s = array::iter([0, 1, 4, 2, 3]); let mut inp = 0; inp <- select s { 1 => s ~ 100, _ => never() }; let awake = select s { 1 | 4 => false, _ => true }; let g = |a| { let x = a; `U8(&mut a); x }; let inner = select awake { true => (g(inp), inp), false => (-1, -1) }; s ~ inner.0 * 1000 + inner.1 }
+// A function whose body takes `&mut` of a local `let mut` inside a select arm
+// that sleeps and wakes stays in agreement between interp and JIT.
+{ let s = array::iter([0, 1, 4, 2, 3]); let mut inp = 0; inp <- select s { 1 => s ~ 100, _ => never() }; let awake = select s { 1 | 4 => false, _ => true }; let g = |a| { let mut m = a; let x = m; `U8(&mut m); x }; let inner = select awake { true => (g(inp), inp), false => (-1, -1) }; s ~ inner.0 * 1000 + inner.1 }

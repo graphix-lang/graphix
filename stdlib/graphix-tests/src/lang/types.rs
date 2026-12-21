@@ -8172,7 +8172,7 @@ run!(
 run!(
     a_written_definition_with_declared_tvar_refused,
     "{ let mut t = 'a: Number + Singleton |x: 'a, y: 'a| -> 'a x + y; let r = &mut t; t(1, 2) }",
-    refused("a type variable ('a) on an unnamed lambda cannot be generalized");
+    refused("a type variable ('a) on a `let mut` binding cannot be generalized");
     FuseExpect::None
 );
 
@@ -8271,24 +8271,15 @@ run!(
     FuseExpect::None
 );
 
-// CR gemini for gemini: [test-gap/medium] Migrating
-// `let f = |x| { x <- t ~ b.0; 2 }` to `let f = |x| { let mut m = x; m <- t ~ b.0; m }`
-// (returning `m` instead of `2`) shifted the infinite-type cycle from a
-// contravariant parameter cycle to a covariant return cycle here, in
-// `lang::functions::nested_lambda_outer_capture_cycle_refused`, and in the
-// three fuzz pins `holder-parens-nov2026/01_a_function_written_from_a_holders_part.gx`,
-// `soak-dec03b-dec2026/12_nested_lambda_outer_capture_cycle_refused.gx`, and
-// `soak-dec04d-dec2026/28_let_bound_abstract_self_connect_refused.gx` (whose
-// header still says "into its own parameter"). Keep or restore contravariant
-// parameter-cycle coverage (e.g., via `|r| { *r <- ...; 2 }` or
-// `|x| { x(b.0); 2 }`). (lm-10)
-// A cycle through a function's type has no finite type either.
+// A contravariant cycle through a function's parameter has no finite type.
 const PAYLOAD_CYCLE_THROUGH_AN_ARGUMENT: &str = r#"
 {
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
-    let mut b = B(|x| 1);
-    let f = |x| { let mut m = x; m <- t ~ b.0; m };
+    let mut b = B(|r| { let _ = *r; 1 });
+    let f = |r| { *r <- t ~ b.0; 2 };
+    let mut slot = never();
+    f(&mut slot);
     b <- B(f);
     0
 }
@@ -8297,7 +8288,7 @@ const PAYLOAD_CYCLE_THROUGH_AN_ARGUMENT: &str = r#"
 run!(
     payload_cycle_through_an_argument,
     PAYLOAD_CYCLE_THROUGH_AN_ARGUMENT,
-    refused_renumbered("infinite type: a variable holds itself in fn(x: '_0) -> '_1");
+    refused_renumbered("infinite type: a variable holds itself in fn(r: '_0) -> '_1");
     FuseExpect::None
 );
 
@@ -12659,23 +12650,31 @@ async fn written_after_generalized_is_refused() -> Result<()> {
     Ok(())
 }
 
-/// An immutable `let` function refuses writes, while a `let mut` function
-/// accepts a later write even after an earlier call.
+/// An immutable `let` function (and an immutable alias of a `let mut`
+/// function) refuses writes, while a `let mut` function accepts a later write
+/// and updates existing callers.
 #[tokio::test(flavor = "current_thread")]
 async fn written_after_a_static_call_is_refused() -> Result<()> {
     use arcstr::ArcStr;
     use graphix_package_core::testing::init;
-    let (tx, _rx) = tokio::sync::mpsc::channel(1000);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1000);
     let ctx = init(tx, crate::TEST_REGISTER).await?;
     let _f = ctx
         .rt
-        .compile(ArcStr::from("let f = |x: i64| x + 1; let mut g = |x: i64| x + 1"))
+        .compile(ArcStr::from(
+            "let f = |x: i64| x + 1; let mut g = |x: i64| x + 1; let h = g",
+        ))
         .await?;
-    let _r = ctx.rt.compile(ArcStr::from("let r = f(1); let s = g(1)")).await?;
+    let r = ctx.rt.compile(ArcStr::from("let r = f(1); g(1)")).await?;
+    assert_eq!(next_update_raw(&ctx.rt, &mut rx, r.exprs[1].id).await?, Value::I64(2));
     let e = ctx.rt.compile(ArcStr::from("f <- |x| x + 100")).await.unwrap_err();
     let e = format!("{e:#}");
     assert!(e.contains("cannot write `f`: binding is not declared `mut`"), "{e}");
+    let eh = ctx.rt.compile(ArcStr::from("h <- |x| x + 100")).await.unwrap_err();
+    let eh = format!("{eh:#}");
+    assert!(eh.contains("cannot write `h`: binding is not declared `mut`"), "{eh}");
     let _w = ctx.rt.compile(ArcStr::from("g <- |x| x + 2")).await?;
+    assert_eq!(next_update_raw(&ctx.rt, &mut rx, r.exprs[1].id).await?, Value::I64(3));
     ctx.shutdown().await;
     Ok(())
 }
@@ -19396,7 +19395,7 @@ run!(
     y <- 5;
     (f(1), t)
 }"#,
-    refused("a generic function cannot capture `g` whose type is not yet decided: annotate `g` where it is bound");
+    refused("a generic function cannot capture `y` whose type is not yet decided: annotate `y` where it is bound");
     FuseExpect::None
 );
 
@@ -19416,7 +19415,7 @@ run!(
     y <- 5;
     (f(1), t)
 }"#,
-    refused("a generic function cannot capture `g` whose type is not yet decided: annotate `g` where it is bound");
+    refused("a generic function cannot capture `y` whose type is not yet decided: annotate `y` where it is bound");
     FuseExpect::None
 );
 

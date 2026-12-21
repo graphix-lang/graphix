@@ -231,9 +231,9 @@ born at its first selection in each run, so its constants fire then
 <p>A wake fires nothing outside the arm either. A closure or a reference
 that left the arm reads the arm's variables as they stood when it fell
 asleep; when the arm wakes it recomputes them, and the holder reads the
-new values with no event. A variable something writes (a <code>&lt;-</code> target, a
-<code>&amp;mut</code>'s referent) is state: at a wake it keeps the value it holds,
-whatever its initializer would now compute.</p>
+new values with no event. A <code>let mut</code> variable (written or not) is
+state: at a wake it keeps the value it holds, whatever its initializer
+would now compute.</p>
 <p>An event source in the arm (a timer, a subscription, a line reader) keeps
 its place across the sleep, but not its last event. So what the arm
 builds on the event shows nothing at the wake until the event fires
@@ -593,7 +593,7 @@ or guard beside a bind narrows it, so in `` |s| select s { `A(1, a) =&gt; a</p>
 test the bind inside the arm.</li>
 </ul>
 <p>A write made after the select is held to how the arms use what they
-bind. After <code>let v = never(); let z = select v { [</code>J(n), ..] =&gt; n + 1, _
+bind. After <code>let mut v = never(); let z = select v { [</code>J(n), ..] =&gt; n + 1, _
 =&gt; 3 }<code>, ``v &lt;- [</code>J(1), <code>K]`` checks, and ``v &lt;- [</code>J("s"), <code>K]`` is refused, since </code>n + 1<code> takes no string. The same holds through a tuple or a struct: over `` [(</code>A, z), (<code>B, "s")] ``, </code>(_, x) =&gt;
 str::len(x)<code>reads</code>z<code>as a string, so a later</code>z &lt;- 5` is refused.</p>
 <h3 id="variant-patterns"><a class="header" href="#variant-patterns">Variant Patterns</a></h3>
@@ -690,8 +690,8 @@ deeply the <code>never()</code> arms nest.</p>
   _ =&gt; never()
 };
 </code></pre>
-<p>A <code>let</code> whose initializer is a bare <code>never()</code> takes its type from
-whatever writes it, so <code>let res = never(); res &lt;- s</code> types <code>res</code> as
+<p>A <code>let mut</code> whose initializer is a bare <code>never()</code> takes its type from
+whatever writes it, so <code>let mut res = never(); res &lt;- s</code> types <code>res</code> as
 <code>s</code> does. Where nothing fixes the type — a field, an argument, a
 binding nothing writes — spell it: <code>never&lt;T&gt;()</code> types as <code>T</code>.</p>
 <pre><code class="language-graphix">let pick = never&lt;[`Servers, `Clusters]&gt;();

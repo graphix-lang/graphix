@@ -337,8 +337,8 @@ node graph IS the IR — there is no parallel typed IR
   body's sleep; a resumed body recomputes from the world as it stands,
   reading standing values STALE. What it recomputes carries `Tag::MOVED`,
   which tells a consumer to recompute and is an event to no reader, inside
-  the body or outside it; a binding something writes keeps the value it
-  holds. Sleep state is LOCAL: every skip-owning node owns a `slept` bit,
+  the body or outside it; a `let mut` binding keeps the value it holds. Sleep
+  state is LOCAL: every skip-owning node owns a `slept` bit,
   no ExecCtx globals. Sleep aborts an async call in flight (one not cancel-safe
   finishes, unanswered); the wake restarts nothing
   (`design/async_sleep_outputs.md`). A seq machine's run is aborted by its
@@ -371,12 +371,15 @@ a change elsewhere most often breaks.
   by the order arguments, positions or members are met in. A use of a
   definition copies exactly the cells no definition owns and shares every
   other (`bounds::instantiate`).
-- **`let rec` is monomorphic-recursive, and a binding something writes**
-  (a `<-` target, a `&mut`'s referent) **is not generalized** (the value
-  restriction): a write to a generic binding must be as general as its
-  scheme. A `let` is generic only where its value defines (`bind::defines`:
-  a lambda, a read of a generic name or of a part of one, data holding
-  those); any other value is one instance.
+- **Explicit `let mut`**: only bindings declared `let mut` (including
+  `seq let mut`, `on let mut`, `fresh let mut`, and destructured `let mut`)
+  may be written with `<-` or borrowed with `&mut` (`env::Bind.mutable`;
+  same-module only). `let mut` bindings are never generalized and never
+  entered into static callee resolution (`bind_to_lambda` /
+  `builtin_bindings`). **`let rec` is monomorphic-recursive.** An immutable
+  `let` is generic only where its value defines (`bind::defines`: a lambda
+  or a read of a generic name, through parens, seq wrappers, or `~`/`~!`),
+  any other value is one instance.
 - **A def's declared tvars are rigid in its body check**: none binds to a
   concrete type or ⊥, no two unify, none escapes into a cell outside the
   definition. A call instantiates them freely. **A written variable's bound
@@ -388,7 +391,7 @@ a change elsewhere most often breaks.
 - A value that could go to more than one member of a union, with nothing
   to decide which, is refused, naming what to annotate. Two unions are one
   type member for member; a member of one that could pair with two of the
-  other is refused (`contains.rs::AmbiguousMember`).
+  other is refused (`typ/bounds/`).
 - A `val` holds an implementation that fits it (`bounds::fits`): the
   implementation may return or hold less than declared, take more, and
   throw less; every user sees the declared type.

@@ -210,7 +210,7 @@ clicks
 </code></pre>
 <p>The event's own value is the event: inside <code>on k { .. }</code> a read of <code>k</code>
 is the value that fired. <code>on let</code> names it when the event is an
-expression:</p>
+expression, and <code>on let mut</code> makes the bound names mutable:</p>
 <pre><code class="language-graphix fragment">on let (x, y) = mouse::position() { cursor &lt;- (x, y) }
 </code></pre>
 <h2 id="state-inside-the-block"><a class="header" href="#state-inside-the-block">State inside the block</a></h2>

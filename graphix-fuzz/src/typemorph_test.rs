@@ -271,17 +271,8 @@ fn defaults_move_only_where_they_mean_the_same() {
     let hidden = "{ let f = |#a: i64 = 3, x: i64| -> i64 a + x; \
                   let g = |f: fn(x: i64) -> i64| f(4); g(|x| x) }";
     assert!(bodies(hidden, TmKind::DefaultMaterialize).is_empty());
-    // CR gemini for gemini: [test-gap/low] Four tests in `typemorph_test.rs`
-    // still emit `<-` on immutable `let` bindings (passing only because
-    // `probes` is syntactic), including this `writes(&stmts, &f.name)` guard
-    // test which should use `let mut f` instead of illegal immutable `let f`,
-    // and there are no unit tests here for `let mut` skipping/preservation.
-    // Also clean up stale comments (`generate/reactive.rs`, `schedule.rs`,
-    // `mustreject/{flow,rules}.rs`, edited `// mutant:` lines in
-    // `findings/refwrite-guard-flip-aug2026/{00,01}`, and stale test names in
-    // `stdlib/graphix-tests/src/lang/cr_select_cast.rs`). (lm-16)
-    // something writes `f`: it may hold a function that takes no `#a`
-    let written = "{ let f = |#a: i64 = 3, x: i64| -> i64 a + x; f <- once; f(4) }";
+    // `f` is mutable and written: it may hold a function that takes no `#a`
+    let written = "{ let mut f = |#a: i64 = 3, x: i64| -> i64 a + x; f <- once; f(4) }";
     assert!(bodies(written, TmKind::DefaultMaterialize).is_empty());
 }
 
@@ -367,7 +358,7 @@ fn stmt_permute_swaps_open_readers_and_connects_safely() {
         "independent readers of an open let should permute"
     );
 
-    let conn = "{ let z = never(); let r = z; z <- 1; r }";
+    let conn = "{ let mut z = never(); let r = z; z <- 1; r }";
     let (ps, _) = probes(conn, 8);
     assert!(
         ps.iter().any(|p| p.kind == TmKind::StmtPermute && p.site == 1),
@@ -378,7 +369,7 @@ fn stmt_permute_swaps_open_readers_and_connects_safely() {
         "connect must not move above its own let"
     );
 
-    let two_writes = "{ let z = never(); z <- 1; z <- 2; z }";
+    let two_writes = "{ let mut z = never(); z <- 1; z <- 2; z }";
     let (ps, _) = probes(two_writes, 8);
     assert!(
         ps.iter().all(|p| p.kind != TmKind::StmtPermute || p.site != 1),
@@ -432,7 +423,7 @@ fn extract_does_not_cross_scopes() {
 
 #[test]
 fn block_wrap_skips_parenthesized_connect() {
-    let body = "{ let a = 0; ((a <- 1)); a }";
+    let body = "{ let mut a = 0; ((a <- 1)); a }";
     let (probes, noparse) = probes(body, 16);
     assert_eq!(noparse, 0);
     for p in &probes {
@@ -553,4 +544,36 @@ fn block_wrap_skips_direct_definition_aliases() {
             .all(|b| !b.contains("let tm__0 = c ~ f") && !b.contains("c ~ {")),
         "block-wrap must not wrap direct definition sample spine `let g = c ~ f`"
     );
+}
+
+#[test]
+fn let_mut_skipped_by_inline_and_preserved_by_transforms() {
+    let body = "{ let mut a = i64:1; let b = i64:2; a + b }";
+    let (ps, noparse) = probes(body, 16);
+    assert_eq!(noparse, 0);
+    assert!(
+        ps.iter().all(|p| p.kind != TmKind::LetInline || p.body.contains("let mut a")),
+        "let-inline must not inline a `let mut` binding"
+    );
+    assert!(
+        ps.iter().any(|p| p.kind == TmKind::StmtPermute && p.body.contains("let mut a")),
+        "stmt-permute must preserve `let mut`"
+    );
+    assert!(
+        ps.iter().all(|p| p.body.contains("let mut a")),
+        "every transform must keep `let mut a` mutable"
+    );
+    let paren_ref = mutate::parse("{ let mut v = 1; let r = &mut (v); *r <- 2; v == 3 }")
+        .expect("parses");
+    let graphix_compiler::expr::ExprKind::Block { exprs } = &paren_ref.kind else {
+        panic!("block");
+    };
+    assert!(crate::mustreject::writes(exprs, "v"), "writes() must look through parens");
+    let place_ref =
+        mutate::parse("{ let mut s = { f: 1 }; let r = &mut s.f; *r <- 2; s.f }")
+            .expect("parses");
+    let graphix_compiler::expr::ExprKind::Block { exprs } = &place_ref.kind else {
+        panic!("block");
+    };
+    assert!(crate::mustreject::writes(exprs, "s"), "writes() must peel place roots");
 }

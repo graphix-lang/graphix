@@ -295,7 +295,8 @@ checked. Nothing a signature imports is added to the module's interface:
 <code>foo::limit</code> is not defined. Signature imports grant reads only: direct writes
 (<code>&lt;-</code>) and <code>&amp;mut</code> are restricted to bindings declared in the same module, so a
 loaded body cannot write to host bindings or imported package functions. To let
-a dynamic module update host state, pass a writable reference (<code>let r = &amp;mut limit;</code> with <code>use super::r;</code>, written via <code>*r &lt;- ..</code>) or a setter function.
+a dynamic module update host state, pass a writable reference (<code>let mut limit = 10; let r = &amp;mut limit;</code> with <code>use super::r;</code>, written via <code>*r &lt;- ..</code>) or a
+setter function.
 Likewise, a dynamic module is its own trait coherence boundary: it may only
 implement a trait it declares, for a type it declares, or an <code>impl</code> explicitly
 declared in its <code>sig</code>, so it cannot attach global <code>Eq</code>, <code>Ord</code>, or <code>Display</code>
@@ -324,8 +325,8 @@ loading program.</p>
 decided by then: what the program left undecided is <code>_</code>, and a load that would
 decide it otherwise is refused, naming the binding to annotate, and leaves the
 program's types as they were. A loaded body that writes through a granted <code>&amp;mut</code>
-is held to its target's type. With <code>let y = never(); let r = &amp;mut y;</code> in the
-program and <code>use super::r;</code> in the <code>sig</code>, the body <code>let h = |x| { *super::r &lt;- x; x }</code> takes only <code>_</code>, so <code>val h: fn(x: 'a) -&gt; 'a</code> is refused; declare <code>let y: i64 = never()</code> and <code>val h: fn(x: i64) -&gt; i64</code>.</p>
+is held to its target's type. With <code>let mut y = never(); let r = &amp;mut y;</code> in the
+program and <code>use super::r;</code> in the <code>sig</code>, the body <code>let h = |x| { *super::r &lt;- x; x }</code> takes only <code>_</code>, so <code>val h: fn(x: 'a) -&gt; 'a</code> is refused; declare <code>let mut y: i64 = never()</code> and <code>val h: fn(x: i64) -&gt; i64</code>.</p>
 
                     </main>
 

@@ -12,7 +12,7 @@ the check refuses and what to write.
   value reaches is dead, a `_` behind arms that take every written value
   included ("pattern `` `M `` will never match: nothing reaches it"),
   and a written value no arm takes is a missing case. Declare the let
-  at the union its arms cover: ``let v: [`J, `M] = never()``.
+  at the union its arms cover: ``let mut v: [`J, `M] = never()``.
 - An unannotated parameter is what its arms take. With no arm that
   takes everything, a call that passes anything else is refused at the
   call ("missing match cases: nothing matches `` `K ``"); with a
@@ -44,10 +44,10 @@ the check refuses and what to write.
   parameter with the union and test the bind inside the arm (`select a
   { i64 as n => .., string as s => .. }`).
 - A write made after the select is held to how the arms use what they
-  bind. After ``let v = never(); let z = select v { [`J(n), ..] => n +
+  bind. After ``let mut v = never(); let z = select v { [`J(n), ..] => n +
   1, _ => 3 }``, `` v <- [`J(1), `K] `` checks and `` v <- [`J("s"),
   `K] `` is refused ("i64 does not contain string"). Annotate the let
-  with the union, ``let v: Array<[`J(i64), `J(string), `K]> =
+  with the union, ``let mut v: Array<[`J(i64), `J(string), `K]> =
   never()``, and test `n` in the arm.
 - A test asks no type of a value a type-directed operation makes: `let
   u = str::parse(s)$; select u { i64 as n => .. }` is refused,

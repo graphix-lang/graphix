@@ -170,7 +170,7 @@ call, which costs memory and time for every call: one per level for a
 linear recursion, one per call in the whole call tree for a branching
 one like a naive <code>fib</code>. Only pure computation over fast-call builtins
 compiles to native code: reading or writing a reference (<code>*r</code>, <code>&amp;mut</code>),
-a connect (<code>&lt;-</code>) or any binding something writes to, sampling (<code>~</code>,
+a connect (<code>&lt;-</code>) or any <code>let mut</code> binding, sampling (<code>~</code>,
 <code>~!</code>), a <code>catch</code> handler, <code>Any</code>-typed values, and any async, stateful,
 or non-fastcall builtin (transitively through callees) all keep a body
 on the node-walk; move them out of the loop when the loop is deep, and
@@ -239,8 +239,8 @@ rest still fails the compile.</p>
 every output appears on the same cycle as its trigger (the body reaches no
 timer, IO, or other async operation), and <code>#[async]</code> asserts the opposite.
 <code>#[pure]</code> asserts more than <code>#[sync]</code>: the function is a pure function of its
-arguments, with no state, no captured written binding (<code>&lt;-</code> target, directly
-or via a callee), no effect such as <code>println</code>, and no raise to a handler;
+arguments, with no state, no captured <code>let mut</code> binding (written or not,
+directly or via a callee), no effect such as <code>println</code>, and no raise to a handler;
 <code>dbg</code> is allowed, with a warning. Like <code>#[tail_recursive]</code> they never change how the function compiles — they
 only fail the compile when the compiler disagrees with your expectation.</p>
 <p>The check needs a call to look at. A function called only through a

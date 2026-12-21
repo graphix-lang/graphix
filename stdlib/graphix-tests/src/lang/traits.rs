@@ -3969,7 +3969,7 @@ run!(
 // refuses `q`; annotating `p` decides both and lifts the refusal.
 run!(
     method_over_outer_bindings_names_the_one_whose_type_is_the_cell,
-    refused("a generic function cannot capture `q` whose type is not yet decided: annotate `q` where it is bound"),
+    refused("a generic function cannot capture `p` whose type is not yet decided: annotate `p` where it is bound"),
     "/test.gx" => r#"
         let mut p = never();
         let q = [p];
@@ -7029,7 +7029,7 @@ run!(
 
 run!(
     trait_impl_method_write_refused,
-    refused("cannot write `get`: binding is not declared `mut`"),
+    refused("cannot write `get`: impl methods are immutable"),
     "/test.gx" => r#"
         trait T {
             val get: fn(self) -> i64;

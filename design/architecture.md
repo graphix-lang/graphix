@@ -109,19 +109,18 @@ tracker relies on.
 The runtime side (`sleep`, `update`, `Deref`'s addressing) registers
 directly; a builtin needing runtime state `init` cannot reach takes it
 in `EvalCachedAsync::attach`. Static resolution reads only the index
-(`bind_to_lambda`): a binding it lacks dispatches dynamically. A call
-bound statically keeps its definition, so a later compile's `<-` to
-that binding (a REPL input's) is refused, naming the call, while the
-call lives: its holders (the call site, an alias `let`, the kernel that
-replaced them) hold it in `CompileCtx::static_callees` and carry their
-holds through the image; a module's interface binding and its
-implementation's are one variable from the module's check on
-(`CompileCtx::join_interface_pair`): a `<-` marks the binding it names
-(its typing stays that binding's), and a call through either binds
-statically only where no name of the variable is written
-(`CompileCtx::rebinds`; a woken `let` keeps a value written through
-either, `var_written`); a reload's replaced body holds nothing against
-its replacement, and its marks go with its binding
+(`bind_to_lambda`): a binding it lacks dispatches dynamically. Only
+bindings declared `let mut` (`env::Bind.mutable`) may be written with
+`<-` or borrowed with `&mut`, and `let mut` bindings are never entered
+into `bind_to_lambda` or `builtin_bindings`, so a statically resolved
+call can never be retroactively mutated by a later input. A module's
+interface binding and its implementation's are one variable from the
+module's check on (`CompileCtx::join_interface_pair`, tracked in
+`CompileCtx::static_callees`): `CompileCtx::var_written` sees `let mut`
+across either name of the pair (so a woken `let` keeps a value written
+through either and a `#[pure]` function refuses capturing either); a
+reload's replaced body unjoins when retired, and a failed compile rolls
+back any joins it recorded (`CompileCtx::joined_log`)
 (`design/program_image.md`).
 
 **Runtime.** `graphix_compiler::rt::GXRt` is the runtime: variables, timers, spawned

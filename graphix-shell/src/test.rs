@@ -26,7 +26,8 @@ fn reset_message_names_the_exceeded_budget() {
 }
 
 /// An immutable `let` binding refuses `<-` even after displayed output is
-/// cleared; a `let mut` binding accepts `<-` across inputs.
+/// cleared; a `let mut` binding accepts `<-` across inputs and updates live
+/// callers, while an immutable alias of it refuses writes.
 #[tokio::test(flavor = "multi_thread")]
 async fn dropping_displayed_output_before_compile_releases_fixed_callee() {
     let mut shell = ShellBuilder::default()
@@ -35,7 +36,7 @@ async fn dropping_displayed_output_before_compile_releases_fixed_callee() {
         .cache(CacheMode::Off)
         .build()
         .unwrap();
-    let (tx, _rx) = mpsc::channel(100);
+    let (tx, mut rx) = mpsc::channel(100);
     let (gx, _exit) = shell.init(tx).await.unwrap();
     let _def = gx.compile("let g = |x: i64| -> i64 x + 1".into()).await.unwrap();
     let mut display = gx.compile("g(5)".into()).await.unwrap();
@@ -46,12 +47,49 @@ async fn dropping_displayed_output_before_compile_releases_fixed_callee() {
         .expect_err("rebind of immutable binding must be refused");
     assert!(format!("{refused:#}").contains("not declared `mut`"), "{refused:#}");
     output.clear().await;
-    let _mdef = gx.compile("let mut mg = |x: i64| -> i64 x + 1".into()).await.unwrap();
-    let _mdisp = gx.compile("mg(5)".into()).await.unwrap();
+    let still_refused = gx
+        .compile("g <- |x: i64| -> i64 x + 100".into())
+        .await
+        .expect_err("immutable binding stays unwritable after output clears");
+    assert!(
+        format!("{still_refused:#}").contains("not declared `mut`"),
+        "{still_refused:#}"
+    );
+    let _mdef = gx
+        .compile("let mut mg = |x: i64| -> i64 x + 1; let h = mg".into())
+        .await
+        .unwrap();
+    let mdisp = gx.compile("mg(5)".into()).await.unwrap();
+    let mid = mdisp.exprs[0].id;
+    async fn next_for(
+        rx: &mut mpsc::Receiver<GPooled<Vec<GXEvent>>>,
+        target: ExprId,
+    ) -> Value {
+        loop {
+            let batch = rx.recv().await.expect("channel open");
+            for ev in batch.iter() {
+                if let GXEvent::Updated(id, v) = ev
+                    && *id == target
+                {
+                    return v.clone();
+                }
+            }
+        }
+    }
+    assert_eq!(next_for(&mut rx, mid).await, Value::I64(6));
+    let alias_refused = gx
+        .compile("h <- |x: i64| -> i64 x + 100".into())
+        .await
+        .expect_err("immutable alias of let mut binding must refuse write");
+    assert!(
+        format!("{alias_refused:#}").contains("not declared `mut`"),
+        "{alias_refused:#}"
+    );
     let _rebind = gx
         .compile("mg <- |x: i64| -> i64 x + 100".into())
         .await
         .expect("let mut binding accepts rebind across inputs");
+    assert_eq!(next_for(&mut rx, mid).await, Value::I64(105));
 }
 
 /// `--warm` of a program the cache keeps no entry for fails, before

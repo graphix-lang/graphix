@@ -28,9 +28,9 @@ run!(
     FuseExpect::Jit
 );
 
-// Same-arm re-entry on a stale scrutinee does not clobber a written bind.
+// Same-arm re-entry on a stale scrutinee does not clobber an arm-local `let mut`.
 run!(
-    select_same_arm_stale_reentry_preserves_written_bind,
+    select_same_arm_stale_reentry_preserves_arm_local_mut,
     r#"{
     let mut step = 0;
     step <- select step { k if k < 4 => k + 1, _ => never() };
@@ -48,9 +48,9 @@ run!(
     FuseExpect::Jit
 );
 
-// Quiet wake refresh preserves a written bind's stored value.
+// Quiet wake refresh preserves an arm-local `let mut`'s stored value.
 run!(
-    pattern_bind_wake_preserves_written_value,
+    arm_local_mut_wake_preserves_written_value,
     r#"{
     let mut step = 0;
     step <- select step { k if k < 7 => k + 1, _ => never() };

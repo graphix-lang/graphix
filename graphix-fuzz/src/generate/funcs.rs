@@ -103,16 +103,35 @@ pub(super) fn gen_typed_lambda(
     if ctx.names_function(&name) {
         stats.lambda_rebind = true;
     }
+    let is_mut = !ctx.codecs && labels.is_empty() && rng.below(3) == 0;
+    let kw = if is_mut { "let mut" } else { "let" };
     let mut stmts =
-        vec![format!("let {name} = |{}| -> {} {body}", sig.join(", "), ret.render())];
-    let call = !labels.is_empty() && chance(rng, 0.7);
+        vec![format!("{kw} {name} = |{}| -> {} {body}", sig.join(", "), ret.render())];
+    let call = (!labels.is_empty() && chance(rng, 0.7)) || (is_mut && chance(rng, 0.7));
     let fty = GenType::Fn {
         labels: labels.clone(),
         params: params.clone(),
         ret: Box::new(ret.clone()),
     };
     // bound before the call's arguments: they must see `name` as the lambda
-    ctx.push(name.clone(), fty);
+    if is_mut {
+        ctx.push_mut(name.clone(), fty);
+        if rng.below(3) != 0 {
+            let mark = ctx.mark();
+            for (n, t) in names.iter().zip(params.iter()) {
+                ctx.push(n.clone(), t.clone());
+            }
+            let body2 = lambda_body(ctx, rng, cfg, stats, &ret);
+            ctx.truncate(mark);
+            stmts.push(format!(
+                "{name} <- |{}| -> {} {body2}",
+                sig.join(", "),
+                ret.render()
+            ));
+        }
+    } else {
+        ctx.push(name.clone(), fty);
+    }
     if call {
         let args = exprs::call_args(ctx, rng, &labels, &params, 1);
         let c = ctx.fresh();
@@ -735,20 +754,6 @@ pub(super) fn gen_catch_slot(ctx: &mut GenCtx, rng: &mut Rng) -> Vec<String> {
 /// sleeps and the slot is deleted in the second cycle while the ref
 /// may still hold them. Reads are organic vocabulary from the binding
 /// alone.
-// CR gemini for gemini: [test-gap/high] `gen_ref_stmts`, `places_of`, and
-// must-reject `ref-widen`/`ref-write` are severely starved after requiring
-// `let mut`. `GenCtx::push_mut` has only one call site (`gen_slots`, 1/3
-// chance), and `gen_ref_stmts` draws `inner = types::scalar_type(rng)`
-// uniformly from 19 scalar types before consulting `local_vars_of`/`places_of`
-// (measured over `graphix-fuzz gen 2000 77`: moving `&mut arr[k]` 0.05%,
-// `&mut x.f` 0.25%, bare `&mut x` 1.15%; `typemorph-scan 200 1`: `ref-widen`
-// 0/200, `ref-write` 1/200). `generate/` also emits zero `let mut (a, b)` /
-// `let mut {..}` destructuring, zero `seq`/`seqq`/`on`/`fresh let mut`, and
-// zero mutable lambda rebindings (`Entry::MutVal(GenType::Fn { .. })` in
-// `names_function` is dead). Draw target types from existing `MutVal`s /
-// `places_of` (or emit a `let mut` before `&mut`), and add generator coverage
-// for destructured `let mut`, `seq`/`seqq`/`on`/`fresh let mut`, and mutable
-// lambda rebinding. (lm-07)
 pub(super) fn gen_ref_stmts(
     ctx: &mut GenCtx,
     rng: &mut Rng,
@@ -756,46 +761,93 @@ pub(super) fn gen_ref_stmts(
     stats: &mut GenStats,
 ) -> Vec<String> {
     stats.ref_op = true;
-    let inner = types::scalar_type(rng);
     let mut stmts = Vec::new();
-    let tgts = ctx.local_vars_of(&inner);
-    let places = places_of(ctx, &inner);
-    let arrays = ctx.local_vars_of(&GenType::Array(Box::new(inner.clone())));
-    let (val, var_target) = if !arrays.is_empty() && rng.below(4) == 0 {
+    let mut_arrays: Vec<(String, GenType)> = ctx
+        .local_values()
+        .into_iter()
+        .filter_map(|(n, t)| match t {
+            GenType::Array(e) if is_scalar(e) => Some((n.to_string(), (**e).clone())),
+            _ => None,
+        })
+        .collect();
+    let all_places = all_scalar_places(ctx);
+    let mut_scalars: Vec<(String, GenType)> = ctx
+        .local_values()
+        .into_iter()
+        .filter(|(_, t)| is_scalar(t))
+        .map(|(n, t)| (n.to_string(), t.clone()))
+        .collect();
+    let (inner, val, var_target) = if !mut_arrays.is_empty() && rng.below(4) == 0 {
         // a moving reference: its key is a variable written below
-        let (arr, key) = (arrays[rng.below(arrays.len())].to_string(), ctx.fresh());
+        let (arr, elem) = mut_arrays[rng.below(mut_arrays.len())].clone();
+        let key = ctx.fresh();
         stmts.push(format!("let mut {key} = i64:0"));
         stmts.push(format!("{key} <- i64:-1"));
-        (format!("&mut {arr}[{key}]"), true)
-    } else if !places.is_empty() && rng.below(2) == 0 {
-        (format!("&mut {}", places[rng.below(places.len())]), true)
-    } else if !tgts.is_empty() && rng.below(3) != 0 {
-        (format!("&mut {}", tgts[rng.below(tgts.len())]), true)
-    } else if rng.below(3) == 0 {
-        stats.ref_in_arm = true;
-        let tgt = (!tgts.is_empty()).then(|| tgts[rng.below(tgts.len())].to_string());
-        let mut local = || {
-            let y = ctx.fresh();
-            format!("{{ let mut {y} = {}; &mut {y} }}", types::literal(rng, &inner))
-        };
-        let (on, off) = (local(), tgt.map_or_else(&mut local, |t| format!("&mut {t}")));
-        let sel = ctx.fresh();
-        let first = rng.below(2) == 0;
-        stmts.push(format!("let mut {sel} = {first}"));
-        stmts.push(format!("{sel} <- {}", !first));
-        (format!("select {sel} {{ true => {on}, false => {off} }}"), true)
-    } else if rng.below(2) == 0 {
-        stats.ref_in_slot = true;
-        let (src, refs, x) = (ctx.fresh(), ctx.fresh(), ctx.fresh());
-        let mut lit = || types::literal(rng, &inner);
-        stmts.push(format!("let mut {src} = [{}, {}, {}]", lit(), lit(), lit()));
-        stmts.push(format!("{src} <- [{}]", lit()));
-        stmts.push(format!("let {refs} = array::map({src}, |{x}| &{x})"));
-        let rty = GenType::Ref { inner: Box::new(inner.clone()), mutable: false };
-        ctx.push(refs.clone(), GenType::Array(Box::new(rty)));
-        (format!("{refs}[-1]$"), false)
+        (elem, format!("&mut {arr}[{key}]"), true)
+    } else if !all_places.is_empty() && rng.below(3) == 0 {
+        let (place, ty) = all_places[rng.below(all_places.len())].clone();
+        (ty, format!("&mut {place}"), true)
+    } else if !mut_scalars.is_empty() && rng.below(3) != 0 {
+        let (tgt, ty) = mut_scalars[rng.below(mut_scalars.len())].clone();
+        (ty, format!("&mut {tgt}"), true)
     } else {
-        (format!("&{}", types::literal(rng, &inner)), false)
+        let inner = types::scalar_type(rng);
+        match rng.below(5) {
+            0 => {
+                // emit a mutable binding in scope so bare `&mut x` and must-reject
+                // ref-write/ref-widen have a live mutable referent even early in a block
+                let tgt = ctx.fresh();
+                let init = exprs::gen_typed(ctx, rng, &inner, 1);
+                stmts.push(format!("let mut {tgt} = {init}"));
+                ctx.push_mut(tgt.clone(), inner.clone());
+                (inner, format!("&mut {tgt}"), true)
+            }
+            1 => {
+                // a moving reference into a fresh mutable array
+                let (arr, key) = (ctx.fresh(), ctx.fresh());
+                let (a, b) = (types::literal(rng, &inner), types::literal(rng, &inner));
+                stmts.push(format!("let mut {arr} = [{a}, {b}]"));
+                ctx.push_mut(arr.clone(), GenType::Array(Box::new(inner.clone())));
+                stmts.push(format!("let mut {key} = i64:0"));
+                stmts.push(format!("{key} <- i64:-1"));
+                (inner, format!("&mut {arr}[{key}]"), true)
+            }
+            2 => {
+                stats.ref_in_arm = true;
+                let tgts = ctx.local_vars_of(&inner);
+                let tgt =
+                    (!tgts.is_empty()).then(|| tgts[rng.below(tgts.len())].to_string());
+                let mut local = || {
+                    let y = ctx.fresh();
+                    format!(
+                        "{{ let mut {y} = {}; &mut {y} }}",
+                        types::literal(rng, &inner)
+                    )
+                };
+                let (on, off) =
+                    (local(), tgt.map_or_else(&mut local, |t| format!("&mut {t}")));
+                let sel = ctx.fresh();
+                let first = rng.below(2) == 0;
+                stmts.push(format!("let mut {sel} = {first}"));
+                stmts.push(format!("{sel} <- {}", !first));
+                (inner, format!("select {sel} {{ true => {on}, false => {off} }}"), true)
+            }
+            3 => {
+                stats.ref_in_slot = true;
+                let (src, refs, x) = (ctx.fresh(), ctx.fresh(), ctx.fresh());
+                let mut lit = || types::literal(rng, &inner);
+                stmts.push(format!("let mut {src} = [{}, {}, {}]", lit(), lit(), lit()));
+                stmts.push(format!("{src} <- [{}]", lit()));
+                stmts.push(format!("let {refs} = array::map({src}, |{x}| &{x})"));
+                let rty = GenType::Ref { inner: Box::new(inner.clone()), mutable: false };
+                ctx.push(refs.clone(), GenType::Array(Box::new(rty)));
+                (inner, format!("{refs}[-1]$"), false)
+            }
+            _ => {
+                let val = format!("&{}", types::literal(rng, &inner));
+                (inner, val, false)
+            }
+        }
     };
     let rty = GenType::Ref { inner: Box::new(inner.clone()), mutable: var_target };
     let r = ctx.name_for_bind(rng, cfg);
@@ -899,30 +951,42 @@ pub(super) fn gen_ref_stmts(
     stmts
 }
 
-/// Places of type `ty` inside visible composite bindings: a struct field,
-/// a tuple element, an array element or a map entry (a write through the
-/// reference patches the root; a missing element or key addresses
-/// nothing).
-fn places_of(ctx: &GenCtx, ty: &GenType) -> Vec<String> {
+fn is_scalar(ty: &GenType) -> bool {
+    matches!(
+        ty,
+        GenType::Num(_)
+            | GenType::Bool
+            | GenType::Str
+            | GenType::Bytes
+            | GenType::Time
+            | GenType::Dur
+    )
+}
+
+/// Scalar places inside visible mutable composite bindings: a struct field,
+/// a tuple element, an array element or a map entry.
+fn all_scalar_places(ctx: &GenCtx) -> Vec<(String, GenType)> {
     let mut out = Vec::new();
     for (name, t) in ctx.local_values() {
         match t {
             GenType::Struct(fs) => out.extend(
-                fs.iter().filter(|(_, ft)| ft == ty).map(|(f, _)| format!("{name}.{f}")),
+                fs.iter()
+                    .filter(|(_, ft)| is_scalar(ft))
+                    .map(|(f, ft)| (format!("{name}.{f}"), ft.clone())),
             ),
             GenType::Tuple(es) => out.extend(
                 es.iter()
                     .enumerate()
-                    .filter(|(_, e)| *e == ty)
-                    .map(|(i, _)| format!("{name}.{i}")),
+                    .filter(|(_, e)| is_scalar(e))
+                    .map(|(i, e)| (format!("{name}.{i}"), e.clone())),
             ),
-            GenType::Array(e) if **e == *ty => {
-                out.push(format!("{name}[0]"));
-                out.push(format!("{name}[1]"));
+            GenType::Array(e) if is_scalar(e) => {
+                out.push((format!("{name}[0]"), (**e).clone()));
+                out.push((format!("{name}[1]"), (**e).clone()));
             }
-            GenType::Map { key, val } if **val == *ty && **key == GenType::Str => {
-                out.push(format!("{name}{{\"k0\"}}"));
-                out.push(format!("{name}{{\"a\"}}"));
+            GenType::Map { key, val } if is_scalar(val) && **key == GenType::Str => {
+                out.push((format!("{name}{{\"k0\"}}"), (**val).clone()));
+                out.push((format!("{name}{{\"a\"}}"), (**val).clone()));
             }
             _ => (),
         }

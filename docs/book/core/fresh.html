@@ -197,7 +197,8 @@ ticks
 </code></pre>
 <p><code>ticks</code> counts 1, 2 from the fire at 2, then 1, 2 again from the fire at
 4.</p>
-<p><code>fresh let</code> names the event's value:</p>
+<p><code>fresh let</code> names the event's value, and <code>fresh let mut</code> makes the bound
+names mutable:</p>
 <pre><code class="language-graphix fragment">fresh let record = selected { editor(record) }
 </code></pre>
 <p>In a select arm the event is the arm's bind, as in the example above.

@@ -683,7 +683,37 @@ fn gen_slots(
             let name = ctx.name_for_bind(rng, cfg);
             let must =
                 variant || ty.contains_nullable() || matches!(ty, GenType::Union(_));
-            let is_mut = !ctx.codecs && rng.below(3) == 0;
+            let is_mut = !ctx.codecs && rng.below(2) == 0;
+            if is_mut && !must && rng.below(3) == 0 {
+                match &ty {
+                    GenType::Tuple(es) if es.len() >= 2 => {
+                        let pat_names: Vec<String> =
+                            (0..es.len()).map(|_| ctx.fresh()).collect();
+                        stmts.push(format!("let mut ({}) = {val}", pat_names.join(", ")));
+                        for (pn, pt) in pat_names.into_iter().zip(es.iter()) {
+                            ctx.push_mut(pn, pt.clone());
+                        }
+                        continue;
+                    }
+                    GenType::Struct(fs) if !fs.is_empty() => {
+                        let pairs: Vec<(String, String, GenType)> = fs
+                            .iter()
+                            .map(|(f, ft)| (f.clone(), ctx.fresh(), ft.clone()))
+                            .collect();
+                        let pat = pairs
+                            .iter()
+                            .map(|(f, b, _)| format!("{f}: {b}"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        stmts.push(format!("let mut {{ {pat} }} = {val}"));
+                        for (_, b, ft) in pairs {
+                            ctx.push_mut(b, ft);
+                        }
+                        continue;
+                    }
+                    _ => (),
+                }
+            }
             let kw = if is_mut { "let mut" } else { "let" };
             let stmt = if must || chance(rng, cfg.p_annotate) {
                 format!("{kw} {name}: {} = {val}", ty.render())

@@ -3018,7 +3018,7 @@ run!(
 // annotating the underlying binding decides both and lifts the refusal.
 run!(
     val_names_the_holder_written_first_of_one_lambda_s_captures,
-    refused("a generic function cannot capture `r` whose type is not yet decided: annotate `r` where it is bound"),
+    refused("a generic function cannot capture `q` whose type is not yet decided: annotate `q` where it is bound"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let p = never(); let mut q = [p]; let r = [q]; let f = |x| { let n = array::len(r); q <- [x]; x }"

@@ -154,8 +154,9 @@ checked. Nothing a signature imports is added to the module's interface:
 `foo::limit` is not defined. Signature imports grant reads only: direct writes
 (`<-`) and `&mut` are restricted to bindings declared in the same module, so a
 loaded body cannot write to host bindings or imported package functions. To let
-a dynamic module update host state, pass a writable reference (`let r = &mut
-limit;` with `use super::r;`, written via `*r <- ..`) or a setter function.
+a dynamic module update host state, pass a writable reference (`let mut limit =
+10; let r = &mut limit;` with `use super::r;`, written via `*r <- ..`) or a
+setter function.
 Likewise, a dynamic module is its own trait coherence boundary: it may only
 implement a trait it declares, for a type it declares, or an `impl` explicitly
 declared in its `sig`, so it cannot attach global `Eq`, `Ord`, or `Display`
@@ -189,7 +190,7 @@ A load is checked after the program that loads it, so the program's types are
 decided by then: what the program left undecided is `_`, and a load that would
 decide it otherwise is refused, naming the binding to annotate, and leaves the
 program's types as they were. A loaded body that writes through a granted `&mut`
-is held to its target's type. With `let y = never(); let r = &mut y;` in the
+is held to its target's type. With `let mut y = never(); let r = &mut y;` in the
 program and `use super::r;` in the `sig`, the body `let h = |x| { *super::r <-
-x; x }` takes only `_`, so `val h: fn(x: 'a) -> 'a` is refused; declare `let y:
+x; x }` takes only `_`, so `val h: fn(x: 'a) -> 'a` is refused; declare `let mut y:
 i64 = never()` and `val h: fn(x: i64) -> i64`.

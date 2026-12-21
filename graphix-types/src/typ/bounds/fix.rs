@@ -1608,9 +1608,15 @@ impl Solving {
             refuse_bottom_type_directed_with_role(v, made, role.as_ref())?;
         }
         let above = v.cell_above();
-        if self.hold(env, &v.name, &above, &t).is_err() {
+        let check_single_trait = demanded(v)
+            || !v.cell_lower().iter().any(|l| {
+                !matches!(l, Type::TVar(_) | Type::Scheme(_))
+                    && !l.has_free()
+                    && strictly_identical(l, &t)
+            });
+        if self.hold_inner(env, &v.name, &above, &t, check_single_trait).is_err() {
             // a refusal names the type copied out of its cells
-            self.hold(env, &v.name, &above, &deep(&t))?
+            self.hold_inner(env, &v.name, &above, &deep(&t), check_single_trait)?
         }
         Ok(())
     }
@@ -1779,6 +1785,17 @@ impl Solving {
         bounds: &[Type],
         t: &Type,
     ) -> Result<()> {
+        self.hold_inner(env, name, bounds, t, true)
+    }
+
+    fn hold_inner(
+        &self,
+        env: &Env,
+        name: &ArcStr,
+        bounds: &[Type],
+        t: &Type,
+        check_single_trait: bool,
+    ) -> Result<()> {
         let t = match t {
             Type::Settled(s) => &s.typ,
             _ => t,
@@ -1839,7 +1856,7 @@ impl Solving {
         };
         for p in bounds.iter() {
             match p {
-                Type::Ref(_) if p.is_trait_ref(env) => {
+                Type::Ref(_) if p.is_trait_ref(env) && (union || check_single_trait) => {
                     if union
                         && let Some(e) = Type::bound_refusal(env, p, t, &mut Vec::new())
                     {

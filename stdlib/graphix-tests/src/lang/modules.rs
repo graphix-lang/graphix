@@ -4429,6 +4429,9 @@ async fn dynamic_call_rebind_releases_fn_arg_static_hold(mode: Mode) -> Result<(
     let v2 = next_update(&ctx.rt, &mut rx, r1.exprs.last().unwrap().id).await?;
     assert_eq!(v2, Value::I64(0));
     let _r3 = ctx.rt.compile(literal!("h <- |x: i64| x + 10")).await?;
+    let _r4 = ctx.rt.compile(literal!("flag <- true")).await?;
+    let v3 = next_update(&ctx.rt, &mut rx, r1.exprs.last().unwrap().id).await?;
+    assert_eq!(v3, Value::I64(11));
     let err = ctx.rt.compile(literal!("imm <- |x: i64| x + 10")).await.unwrap_err();
     assert!(
         format!("{err:#}").contains("cannot write `imm`: binding is not declared `mut`"),

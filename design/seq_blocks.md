@@ -252,9 +252,9 @@ standing level it does not derive from its argument (`|v| k`, `||
 read_all(path)`) answers at every run, where outside a seq it fires
 nothing when re-called. State inside the callee starts afresh, so a
 callee whose answer starts from a constant completes the step on that
-constant: `let counter = |t| { let n = 0; n <- t ~ n + 1; n }` makes
+constant: `let counter = |t| { let mut n = 0; n <- t ~ n + 1; n }` makes
 `let a = counter(t)` 0 at every run, its count landing a cycle later,
-unseen. A written `let` whose initializer is bottom (such as `never()` or
+unseen. A `let mut` whose initializer is bottom (such as `never()` or
 a nested `seq`'s result cell) resets to bottom at step birth; a `catch`'s
 binder, which has no initializer, keeps its last value. What the callee captures keeps
 its value across runs: a count that must outlive the run lives outside
@@ -336,10 +336,9 @@ it is outside a seq. Only those forms pass a scheme on: what the program wrote i
 them is judged as the same `let` outside a seq, so `let j = (1, s.g).1`,
 `k ~! s.g` or `any(s.g, s.g)` in a step is one instance; what the
 snapshot reads is still read at the step's entry, a holder's part that
-tracks a variable included. A step's `let` a later step writes is known
-written at its binding (`SeqMachine::compile` finds the writes among
-every step's items, once for the machine), so it is one instance, as
-a written `let` is anywhere. A holder with a call part stays generic in
+tracks a variable included. A step's `let mut` is monomorphic at its
+binding, as a `let mut` is anywhere (an immutable `let` cannot be written
+by a later step). A holder with a call part stays generic in
 its step just as outside (`SeqGuard` passes through
 `bind::defines_among`, `outside_among`, and `expr_value`). A `seqq` request's capture
 (`#seqqcap`, the dequeued request's snapshot of a variable, or the
@@ -471,7 +470,7 @@ the step's (`View::Step`), so the callee's body, slept since the last
 run, is born again: constants fire, its builtins are reborn, an async
 one holding no answer (`CachedArgsAsync::reborn`, `RpcCall::reborn`,
 `RpcCallQ::reborn`), so a previous run's answer is never this issue's;
-its `let`s take their initializers again (a written `let` whose
+its `let`s take their initializers again (a `let mut` whose
 initializer is bottom resets to bottom at step birth), its selects forget their
 entry history, and what is bound inside it (a `catch` binder, a nested
 seq's `pc`) reads stale, never re-raising a previous run's event. A fused call is its kernel run
@@ -1109,10 +1108,8 @@ keyword earns its keep as the surface in §2.
   (those forms only, what the program
   wrote inside them judged as outside a seq; a capture is typed by its
   live read, `SeqCapture::scheme`), read at the step's entry or the
-  request's enqueue as ever; a step's
-  `let` a later step writes is written at its binding (the machine walks
-  every step's items for writers); a holder with a call part stays
-  generic in its step just as outside.
+  request's enqueue as ever; a step's `let mut` is monomorphic at its
+  binding; a holder with a call part stays generic in its step just as outside.
   A statement starts in the first cycle its predecessor's effect can
   be seen: the next step enters in the cycle its predecessor completes
   unless it reads or writes a variable a pending write targets, by the
@@ -1130,7 +1127,7 @@ keyword earns its keep as the surface in §2.
   stands, its callee's captures and a callee it binds included, is
   delivered fired, and its callee's body, slept since the last run, is
   born again with the step (builtins reborn, an async one holding no
-  answer; lets take their initializers, with a written binding whose
+  answer; lets take their initializers, with a `let mut` binding whose
   initializer is bottom resetting to bottom at step birth, while a
   catch's binder, which has none, keeps its last value;
   selects forget their entry history); what the callee captures keeps its

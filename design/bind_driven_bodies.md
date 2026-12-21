@@ -63,11 +63,11 @@ What follows:
    does, and its next run is an entry. A guard keeps no memory and consumes
    nothing. A consulted guard whose value is bottom makes the selection
    undecidable.
-8. **A written binding is state.** A binding something writes (a `<-` target, a `&mut`'s referent) is
-   driven by events: its initializer's fires and the writes. A write that landed while its body did not
+8. **A `let mut` binding is state.** A `let mut` binding (written or not) is
+   driven by events: its initializer's fires and any writes to it. A write that landed while its body did not
    run stands, and is not raised again at the wake. A fire of its initializer while the body slept is a
    missed event: at the wake the binding keeps the value it holds, whatever its initializer would now
-   compute, and the initializer writes it again when it next fires. A `let` nothing writes is a value and
+   compute, and the initializer writes it again when it next fires. An immutable `let` is a value and
    recomputes.
 
 ## 2. The tag of every read

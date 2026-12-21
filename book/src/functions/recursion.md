@@ -15,7 +15,7 @@ call, which costs memory and time for every call: one per level for a
 linear recursion, one per call in the whole call tree for a branching
 one like a naive `fib`. Only pure computation over fast-call builtins
 compiles to native code: reading or writing a reference (`*r`, `&mut`),
-a connect (`<-`) or any binding something writes to, sampling (`~`,
+a connect (`<-`) or any `let mut` binding, sampling (`~`,
 `~!`), a `catch` handler, `Any`-typed values, and any async, stateful,
 or non-fastcall builtin (transitively through callees) all keep a body
 on the node-walk; move them out of the loop when the loop is deep, and
@@ -96,8 +96,8 @@ Two related assertions document a function's timing: `#[sync]` asserts that
 every output appears on the same cycle as its trigger (the body reaches no
 timer, IO, or other async operation), and `#[async]` asserts the opposite.
 `#[pure]` asserts more than `#[sync]`: the function is a pure function of its
-arguments, with no state, no captured written binding (`<-` target, directly
-or via a callee), no effect such as `println`, and no raise to a handler;
+arguments, with no state, no captured `let mut` binding (written or not,
+directly or via a callee), no effect such as `println`, and no raise to a handler;
 `dbg` is allowed, with a warning. Like `#[tail_recursive]` they never change how the function compiles — they
 only fail the compile when the compiler disagrees with your expectation.
 

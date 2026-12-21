@@ -6532,13 +6532,14 @@ run!(
     r#"{
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
-    let mut b = B(|x| 1);
-    let f = |x| {
-        let mut m = x;
-        let g = |a: i64| { m <- t ~ b.0; 2 };
+    let mut b = B(|r| { let _ = *r; 1 });
+    let f = |r| {
+        let g = |a: i64| { *r <- t ~ b.0; 2 };
         g(0);
-        m
+        2
     };
+    let mut slot = never();
+    f(&mut slot);
     b <- B(f);
     0
 }"#,

@@ -256,34 +256,7 @@ fn walk_unguarded_rec(e: &Expr, scope: &mut SmallVec<[(ArcStr, bool); 8]>) -> Re
     })
 }
 
-// CR claude for claude: [doc-drift/medium] CLAUDE.md (and so AGENTS.md)
-// never says `let mut` (c0abe554d: a binding is written by `<-` or borrowed
-// by `&mut` only if declared `let mut`, and such a binding is never generic
-// nor a static callee). Its "Typing rules that bite" still describe "a
-// binding something writes" and a `let` that is generic over "a read of ..
-// a part of one, data holding those", citing this function, which admits a
-// lambda or a generic name only since 1ed97a4cd; its "Sleep is pause" uses
-// the old wording too, and its union bullet cites the deleted
-// `contains.rs`. Rewrite them and regenerate AGENTS.md;
-// `ide/skills/graphix-lang/SKILL.md` ("or a binding something writes") and
-// `generics.md` need the same edit, and so does the doc line below ("that
-// nothing writes"). The CR is here because `hx cr list` does not read
-// CLAUDE.md. (rev1221-11)
-// 2026-12-21 gemini: Gemini review also found stale prose and unmigrated
-// let+write snippets across: design/architecture.md (removed StaticHold and
-// CompileCtx::rebinds), design/program_image.md (static-callee holds),
-// design/seq_blocks.md (removed enter_seq_machine),
-// design/{bind_driven_bodies,sleep_and_wake,strict_fusion}.md (wake/fusion
-// wording for unwritten let mut);
-// ide/skills/graphix-lang/{SKILL,generics,modules,select,seq}.md (generics.md
-// still has the obsolete Writes to a generic binding section;
-// SKILL/modules/select/seq have unmigrated let+write snippets and old wake
-// wording);
-// book/src/{core/{select,seq,on,fresh,let_binds},modules/{interfaces,dynamic},udt/traits,functions/recursion}.md
-// (unmigrated snippets, missing seqq/on/fresh let mut trigger docs, and #[pure]
-// docs saying written binding where #[pure] now refuses capturing any let mut,
-// written or not). Rebuild docs/book/ after updating book/src/.
-/// Whether a `let` of `e` that nothing writes is a direct definition:
+/// Whether an immutable `let` of `e` is a direct definition:
 /// a lambda or generic name (through parens, seq wrappers, or `~` / `~!`).
 fn defines(ctx: &CompileCtx, scope: &Scope, e: &Expr) -> bool {
     match &expr_value(e).kind {

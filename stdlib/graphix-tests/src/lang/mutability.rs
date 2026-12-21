@@ -108,24 +108,10 @@ run!(
     FuseExpect::Jit
 );
 
-// CR gemini for gemini: [test-gap/high] `on_and_fresh_let_mut` uses
-// `t = array::iter([1, 2])` and a loose `a.len() == 2` predicate that masks
-// completely unobserved writes: `t = 2` overwrites `x` / resets `fresh` on
-// cycle 1 before `x <- 2` and `y <- 11` are seen, so the program actually
-// produces `([1, 2], [1, 2])`. Switch to `once(1)` and pin the exact value
-// `[[i64:1, i64:2], [i64:1, i64:11]]`. Also expand `lang::mutability` with
-// missing coverage: warm image restore of `Bind.mutable` and `Binder::*`,
-// REPL cross-input `let mut` and immutable alias, `seqq let` refusal and
-// `seqq let mut`, `on`/`fresh let mut (a, b)`, dynamic module `let mut` and
-// reload, `.gxi` `val` backed by `let mut`, multi-level `&mut` place chains,
-// closure-in-closure `let mut`, `let mut` alias of polymorphic fn, `#[pure]`
-// on unwritten `let mut`, destructured/labeled formals, select `@` alias,
-// `impl` `self`/default method formal, `let mut W(x)` abstract destructuring,
-// and `graphix fmt` round-trip. (lm-04)
 run!(
     on_and_fresh_let_mut,
     r#"{
-        let t = array::iter([1, 2]);
+        let t = once(1);
         let r = on let mut x = t {
             x <- x ~ (x + 1);
             x
@@ -136,7 +122,7 @@ run!(
         };
         (array::group(r, |i, _| i == 2), array::group(f, |i, _| i == 2))
     }"#,
-    |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if a.len() == 2);
+    prints("[[i64:1, i64:2], [i64:1, i64:11]]");
     FuseExpect::None
 );
 
@@ -415,3 +401,397 @@ run!(
     is(Value::I64(2));
     FuseExpect::Jit
 );
+
+run!(
+    let_mut_alias_of_polymorphic_fn_is_monomorphic,
+    r#"{ let id = |x| x; let mut f = id; let _ = f("a"); f(1) + 1 }"#,
+    refused("string");
+    FuseExpect::None
+);
+
+run!(
+    let_mut_generic_lambda_error_names_let_mut,
+    r#"{ let mut f = 'a: Any |x: 'a| x; f(1) }"#,
+    refused("a type variable ('a) on a `let mut` binding cannot be generalized");
+    FuseExpect::None
+);
+
+run!(
+    let_mut_trait_bound_lambda_error_names_let_mut,
+    r#"{
+        trait T { val k: fn(self) -> i64 };
+        impl T for i64 { let k = |s| s };
+        let mut f = |x: T| T::k(x);
+        f(1)
+    }"#,
+    refused("a `let mut` binding cannot be generic (trait bound on parameter `x`)");
+    FuseExpect::None
+);
+
+run!(
+    let_mut_missing_pattern_parse_error,
+    r#"{ let mut = 1; 0 }"#,
+    refused("Unexpected `=`");
+    FuseExpect::None
+);
+
+// --- Fork-control wrapper peeling, seqq/on/fresh, places, closures, pure ---
+
+run!(
+    let_mut_parallel_block_wrapper_and_seq_plan,
+    r#"{
+        let mut v = 1;
+        let w = || v <- 2;
+        let _ = seq {
+            w();
+            v
+        };
+        array::group(v, |i, _| i == 2)
+    }"#,
+    prints("[i64:1, i64:2]");
+    FuseExpect::Jit
+);
+
+run!(
+    byref_mut_through_serial_wrapper_on_immutable_refused,
+    r#"{ let s = { x: 1 }; let _ = &mut (#[serial] s).x; s.x }"#,
+    refused("cannot take a writable reference (&mut) to `s`: binding is not declared `mut`");
+    FuseExpect::None
+);
+
+run!(
+    byref_mut_through_serial_wrapper_on_readonly_deref_refused,
+    r#"{ let mut m = 1; let ro: &i64 = &m; let _ = &mut (#[serial] *ro); m }"#,
+    refused("can't write through a read-only reference");
+    FuseExpect::None
+);
+
+run!(
+    byref_mut_through_serial_wrapper_on_mutable_place_works,
+    r#"{
+        let mut m = { x: 10 };
+        let r = &mut (#[serial] m).x;
+        *r <- once(null) ~ 99;
+        array::group(m.x, |i, _| i == 2)
+    }"#,
+    prints("[i64:10, i64:99]");
+    FuseExpect::Jit
+);
+
+run!(
+    seq_let_immutable_destructured_refused,
+    r#"{ let t = (1, 2); seq let (a, b) = t { a <- 3; b } }"#,
+    refused("cannot write `a`: it is not declared mutable; write `seq let mut ...`");
+    FuseExpect::None
+);
+
+run!(
+    seq_let_immutable_shadowed_by_let_mut_allowed,
+    r#"{
+        let t = 1;
+        seq let x = t {
+            let mut x = x;
+            x <- x + 5;
+            x
+        }
+    }"#,
+    is(Value::I64(6));
+    FuseExpect::Jit
+);
+
+run!(
+    seqq_let_immutable_refused,
+    r#"{ let t = 1; seqq let x = t { x <- 2; x } }"#,
+    refused("cannot write `x`: binding is not declared `mut`");
+    FuseExpect::None
+);
+
+run!(
+    seqq_let_mut_works,
+    r#"{
+        let t = once(1);
+        seqq let mut x = t {
+            x <- x + 4;
+            let r = &mut x;
+            *r <- *r + 1;
+            x
+        }
+    }"#,
+    is(Value::I64(6));
+    FuseExpect::Jit
+);
+
+run!(
+    on_and_fresh_let_mut_destructured,
+    r#"{
+        let t = once((1, 10));
+        let r = on let mut (a, b) = t {
+            a <- a ~ (a + 1);
+            b <- b ~ (b + 1);
+            (a, b)
+        };
+        let f = fresh let mut (c, d) = t {
+            c <- c ~ (c + 10);
+            d <- d ~ (d + 10);
+            (c, d)
+        };
+        (array::group(r, |i, _| i == 2), array::group(f, |i, _| i == 2))
+    }"#,
+    prints("[[[i64:1, i64:10], [i64:2, i64:11]], [[i64:1, i64:10], [i64:11, i64:20]]]");
+    FuseExpect::Jit
+);
+
+run!(
+    dynamic_module_let_mut_and_reload,
+    r##"{
+        let mut tick = 0;
+        tick <- select tick < 1 { true => tick + 1, false => never() };
+        let src = select tick {
+            0 => r#"let mut n = 1; n <- once(null) ~ 2; let v = n"#,
+            _ => r#"let mut n = 10; n <- once(null) ~ 20; let v = n"#
+        };
+        let st = mod m dynamic { sig { use core; val v: i64 }; source src };
+        select (tick, st, m::v) {
+            (1, null, 20) => 20,
+            _ => never()
+        }
+    }"##,
+    is(Value::I64(20));
+    FuseExpect::Jit
+);
+
+run!(
+    gxi_val_backed_by_let_mut,
+    prints("[i64:1, i64:7]"),
+    "/test.gx" => r#"
+        mod m;
+        m::set(once(null) ~ 7);
+        let result = array::group(m::v, |i, _| i == 2)
+    "#,
+    "/test/m.gxi" => r#"
+        val v: i64;
+        val set: fn(i64) -> null
+    "#,
+    "/test/m.gx" => r#"
+        let mut v = 1;
+        let set = |x: i64| v <- x
+    "#
+    ; FuseExpect::None
+);
+
+run!(
+    multi_level_mut_place_chain,
+    r#"{
+        let mut s = { a: [{ b: 1 }, { b: 2 }] };
+        let r = &mut s.a[1].b;
+        *r <- once(null) ~ 99;
+        array::group(s.a[1]$.b, |i, _| i == 2)
+    }"#,
+    prints("[i64:2, i64:99]");
+    FuseExpect::Jit
+);
+
+run!(
+    closure_in_closure_let_mut,
+    r#"{
+        let mut x = 1;
+        let outer = || {
+            let inner = |d: i64| x <- x + d;
+            inner
+        };
+        let f = outer();
+        f(once(null) ~ 5);
+        array::group(x, |i, _| i == 2)
+    }"#,
+    prints("[i64:1, i64:6]");
+    FuseExpect::None
+);
+
+run!(
+    pure_refuses_unwritten_let_mut_capture,
+    r#"{
+        let mut x = 1;
+        #[pure]
+        let f = |y: i64| -> i64 x + y;
+        f(2)
+    }"#,
+    refused("is not a pure function");
+    FuseExpect::None;
+    build_only
+);
+
+run!(
+    destructured_and_labeled_formals_immutable,
+    r#"{ let f = |#c: i64 = 1, (a, b)| { a <- 2; b + c }; f((0, 1)) }"#,
+    refused("cannot write `a`: function parameters are immutable");
+    FuseExpect::None
+);
+
+run!(
+    labeled_formal_immutable,
+    r#"{ let f = |#c: i64 = 1, x: i64| { c <- 2; c + x }; f(0) }"#,
+    refused("cannot write `c`: function parameters are immutable");
+    FuseExpect::None
+);
+
+run!(
+    select_at_alias_immutable,
+    r#"select 1 { s@ 1 => { s <- 2; s }, _ => 0 }"#,
+    refused("cannot write `s`: select pattern bindings are immutable");
+    FuseExpect::None
+);
+
+run!(
+    impl_method_self_write_refused,
+    r#"{
+        trait T {
+            val f: fn(self) -> i64;
+            val g: fn(self) -> i64
+        };
+        impl T for i64 {
+            let f = |s| s;
+            let g = |s| { f <- |s| 0; s }
+        };
+        T::g(1)
+    }"#,
+    refused("cannot write `f`: impl methods are immutable");
+    FuseExpect::None
+);
+
+run!(
+    impl_self_param_immutable,
+    r#"{
+        trait T { val f: fn(self) -> i64 };
+        impl T for i64 { let f = |s| { s <- 2; s } };
+        T::f(1)
+    }"#,
+    refused("cannot write `s`: function parameters are immutable");
+    FuseExpect::None
+);
+
+run!(
+    trait_default_method_formal_immutable,
+    r#"{
+        trait T {
+            val f: fn(self, x: i64) -> i64 = |s, x| { x <- 1; x }
+        };
+        impl T for i64 {};
+        T::f(1, 0)
+    }"#,
+    refused("cannot write `x`: function parameters are immutable");
+    FuseExpect::None
+);
+
+run!(
+    let_mut_abstract_destructuring,
+    r#"{
+        type W = Abstract<i64>;
+        let mut W(x) = W(1);
+        x <- once(null) ~ 9;
+        array::group(x, |i, _| i == 2)
+    }"#,
+    prints("[i64:1, i64:9]");
+    FuseExpect::Jit
+);
+
+// --- Trait soundness and monomorphized capture diagnostics ---
+
+run!(
+    rigid_any_does_not_implement_ord,
+    r#"{
+        let g = 'a: Ord |x: 'a, y: 'a| Ord::cmp(x, y) == `Less;
+        let f = 'a: Any |x: 'a, y: 'a| g(x, y);
+        f(1, 2)
+    }"#,
+    refused("'a does not implement Ord");
+    FuseExpect::None
+);
+
+run!(
+    rigid_any_does_not_implement_user_trait,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl Show for i64 { let show = |s| "[s]" };
+        let f = 'a: Any |x: 'a| Show::show(x);
+        f(1)
+    }"#,
+    refused("'a does not implement Show");
+    FuseExpect::None
+);
+
+run!(
+    byref_union_missing_trait_impl_refused,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl Show for &i64 { let show = |s| "i" };
+        impl Show for &string { let show = |s| "s" };
+        let show = |x: Show| Show::show(x);
+        let mut r = &1;
+        r <- &"a";
+        show(r)
+    }"#,
+    refused("&[i64, string] does not implement Show");
+    FuseExpect::None
+);
+
+run!(
+    monomorphized_capture_names_undecided_capture,
+    r#"{
+        let y = max(1, 2);
+        let dbl = |x| { let k = y; x + x };
+        (dbl(1), dbl(1.5))
+    }"#,
+    refused("`dbl` was not generalized because it captures `y` whose type is not yet decided");
+    FuseExpect::None
+);
+
+run!(
+    monomorphized_capture_downstream_names_undecided_capture,
+    r#"{
+        let y = max(1, 2);
+        let id = |x| { let k = y; x };
+        let a = id(1);
+        let b = id("hi");
+        a + 1
+    }"#,
+    refused("`id` was not generalized because it captures `y` whose type is not yet decided");
+    FuseExpect::None
+);
+
+#[test]
+fn fmt_round_trips_let_mut_forms() -> Result<()> {
+    use arcstr::ArcStr;
+    use graphix_compiler::expr::{Origin, Source, format, parser};
+    let src = r#"{
+    let mut x = 1;
+    let mut (a, b) = (1, 2);
+    let _ = seq let mut s = x {
+        s <- s + 1;
+        s
+    };
+    let _ = on let mut o = a {
+        o <- o + 1;
+        o
+    };
+    let _ = fresh let mut f = b {
+        f <- f + 1;
+        f
+    };
+    (x, a, b)
+}
+"#;
+    let cfg = format::FormatConfig::default();
+    let formatted = format::format_source(format::SourceKind::Program, src, &cfg)?;
+    assert_eq!(
+        format::format_source(format::SourceKind::Program, &formatted, &cfg)?.as_str(),
+        formatted.as_str()
+    );
+    let orig = parser::parse(Origin::new(None, Source::Unspecified, ArcStr::from(src)))?;
+    let reparsed = parser::parse(Origin::new(
+        None,
+        Source::Unspecified,
+        ArcStr::from(formatted.as_str()),
+    ))?;
+    assert_eq!(orig.len(), reparsed.len());
+    Ok(())
+}

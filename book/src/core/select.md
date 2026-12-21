@@ -87,9 +87,9 @@ born at its first selection in each run, so its constants fire then
 A wake fires nothing outside the arm either. A closure or a reference
 that left the arm reads the arm's variables as they stood when it fell
 asleep; when the arm wakes it recomputes them, and the holder reads the
-new values with no event. A variable something writes (a `<-` target, a
-`&mut`'s referent) is state: at a wake it keeps the value it holds,
-whatever its initializer would now compute.
+new values with no event. A `let mut` variable (written or not) is
+state: at a wake it keeps the value it holds, whatever its initializer
+would now compute.
 
 An event source in the arm (a timer, a subscription, a line reader) keeps
 its place across the sleep, but not its last event. So what the arm
@@ -540,7 +540,7 @@ uses a `string`. Annotate `s` with the union the payload may be, and
 test the bind inside the arm.
 
 A write made after the select is held to how the arms use what they
-bind. After `let v = never(); let z = select v { [`J(n), ..] => n + 1, _
+bind. After `let mut v = never(); let z = select v { [`J(n), ..] => n + 1, _
 => 3 }`, ``v <- [`J(1), `K]`` checks, and ``v <- [`J("s"), `K]`` is
 refused, since `n + 1` takes no string. The same holds through a
 tuple or a struct: over `` [(`A, z), (`B, "s")] ``, `(_, x) =>
@@ -669,8 +669,8 @@ let admins = select load {
 };
 ```
 
-A `let` whose initializer is a bare `never()` takes its type from
-whatever writes it, so `let res = never(); res <- s` types `res` as
+A `let mut` whose initializer is a bare `never()` takes its type from
+whatever writes it, so `let mut res = never(); res <- s` types `res` as
 `s` does. Where nothing fixes the type — a field, an argument, a
 binding nothing writes — spell it: `never<T>()` types as `T`.
 

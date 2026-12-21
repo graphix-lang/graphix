@@ -230,7 +230,7 @@ event that says the work is done (`sys::exit(written ~ 0)`).
   every tuple, select or call over it: `select (polling, array::len(rows))`
   shows nothing during the first run, the one the "loading…" arm was
   written for. A level the view needs from the first frame is state with
-  an initial value, written in the body: `let rows = []; seqq t { busy <-
+  an initial value, written in the body: `let mut rows = []; seqq t { busy <-
   true; rows <- fetch(..); busy <- false }`.
 - **A seq triggered on a state variable runs at init over the initial
   value.** "Save whenever `book` changes" writes the empty book over the
@@ -249,13 +249,13 @@ event that says the work is done (`sys::exit(written ~ 0)`).
 - **A level selected out of an event dies with the arm.** `let role =
   select run { `Install(r, _) => r, _ => never() }` is bottom again once
   `run` is another variant, and a seq step that reads it then stalls
-  forever. To keep the last one: `let role = never(); role <- select run
+  forever. To keep the last one: `let mut role = never(); role <- select run
   { .. }`. Better, carry it: `seqq let a = select run { `X(a) => a, _ =>
   never() } { let r = call(a)?; toast <- "[a.name] done" }`, and never
   re-read `run` after the call to learn what was asked.
   Everything computed from it is bottom with it, a `count` included:
   `count(ev)` shows nothing while `ev`'s select stands on its `never()`
-  arm. Count in a variable: `let n = 0; n <- ev ~ n + 1`.
+  arm. Count in a variable: `let mut n = 0; n <- ev ~ n + 1`.
 - **A select fires when its scrutinee fires, with what its arm holds.**
   An arm whose value comes from an async call gives the call's LAST
   answer at once and the new one when it arrives: `select go { n =>
@@ -263,10 +263,10 @@ event that says the work is done (`sys::exit(written ~ 0)`).
   arm over at each event, `n => fresh n { read(n ~ s) }`, or select the
   event and make the call outside the arm.
 - **State never holds a value that re-fires.** A `let` keeps tracking its
-  initialiser, and a struct fires when any field does, so `let order =
+  initialiser, and a struct fires when any field does, so `let mut order =
   [`Local(loc), `Remote(rem)]` written by a key snaps back to the initial
   order whenever anything inside `loc` or `rem` changes. Store a tag
-  (`let front: [`Local, `Remote] = `Local`) and select the struct by it.
+  (`let mut front: [`Local, `Remote] = `Local`) and select the struct by it.
 - **Comments** stand on their own line above an expression, a select
   arm, an impl or trait method, a struct-literal field, a lambda formal,
   a use-tree item or an interface item; end a list item's line after its `;` or `,` (a statement, an arm,
@@ -479,7 +479,7 @@ or `let rec` of a lambda (`let f = |..| ..`, `let f = c ~ |..| ..`), a
 `let` alias of a generic name (`let g = f`, `let g = c ~ f`), a `val`, or
 a trait method. Anything else is one monomorphic instance: a lambda inside
 a struct or tuple literal, a block, a function a call returns, an element,
-a reference, or a binding something writes. Unnamed lambdas cannot declare
+a reference, or a `let mut` binding. Unnamed lambdas cannot declare
 type variables (`'a`) or trait bounds; bind them with `let`. A monomorphic
 instance's variables are what all its uses pass between them, so a second
 use at another type widens them, and is refused only where the body takes
@@ -543,9 +543,9 @@ for anyone. State an arm shares outside is hoisted out of the arm, or the
 arm samples its capture on its bind so the change is an event
 (`let y = any(c, t ~ c) + 1`); a sample at the reader alone can read the
 value the arm last stood. A reader placed above the binding in the
-program's text gets the new value a cycle late. A binding something
-writes (a `<-` target, a `&mut`'s referent) is state: at a wake it keeps
-the value it holds, whatever its initializer would now compute.
+program's text gets the new value a cycle late. A `let mut` binding
+(written or not) is state: at a wake it keeps the value it holds,
+whatever its initializer would now compute.
 
 A labeled default may read an enclosing function's parameter, annotated
 or not: `|z| { let g = |#d = z, x| (d, x); g }` checks, and the default
@@ -554,7 +554,7 @@ names that type: `|z: 'a| { let g = |#d: 'a = z, y: i64| d; g(1) }`, and
 a type written inside the default (`= |q: i64| -> 'a z`) names it too.
 
 A function is more than a computation: each call is a live piece of
-graph that stays. It can hold state (`let x = ..; x <- ..`), run seqs
+graph that stays. It can hold state (`let mut x = ..; x <- ..`), run seqs
 and own effects, its arguments are streams and so is its result. What
 another language builds as an object with fields and methods is here one
 function from its input events to its current state: `let known =
@@ -1143,8 +1143,8 @@ away the element it had in hand. Build the final row there:
   declared once in a list: two `use`s of it, or a `use` and a `type`, are
   refused (`modules.md`).
 - Each REPL statement, a script and a dynamic module's load is checked
-  alone, and what it leaves undecided is `_` from its end: after `let e
-  = []`, a later `e <- [1]` is refused (write `let e: Array<i64> = []`),
+  alone, and what it leaves undecided is `_` from its end: after `let mut e
+  = []`, a later `e <- [1]` is refused (write `let mut e: Array<i64> = []`),
   and a later function writing `e` takes only `_`. Lambdas that meet in
   one array or select settle the same way (`let fs = [|x| x, |y| y]`
   takes no later `fs[0]$(1)`: annotate `fs`). A generic function it

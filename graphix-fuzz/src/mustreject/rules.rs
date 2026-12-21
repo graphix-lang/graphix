@@ -80,22 +80,13 @@ fn insert_block_probe(
     }));
 }
 
-// CR gemini for gemini: [test-gap/medium] In `escape_mut` branch 0,
-// unannotated `let mut tm__c = x; tm__0 <- &mut tm__c` creates an open cell
-// `'_c >= 'a`, weakening the invariant rigid-`'a` check (`graphix --check`
-// accepts it against `tm__0: &mut Any`, whereas annotating
-// `let mut tm__c: '{tv} = x` refuses with `'a: unbound does not contain Any`).
-// Annotate `tm__c` with `'{tv}`. Also fix pre-existing `mustreject/flow.rs`
-// `writes()` missing `typemorph::unparen` on `ByRef(Mut, x)` (causes a
-// `retype` LEAK on `{ let mut v = 1; let r = &mut (v); *r <- 2; v == 3 }`)
-// and `written_readers` missing place roots (`&mut v.f`/`&mut v[0]`), and
-// consider adding a must-reject family for explicit `let mut` rules. (lm-09)
 /// Family 13. A top-level generic lambda `let f = |.., x: 'a, ..| body`
-/// gets an outer open cell `let tm__0 = never()` before it and a write inside
-/// `f`'s body escaping rigid `'a` in an invariant (`&mut x`) or contravariant
-/// typedef (`type Tm__0<'p> = fn('p) -> i64`) position: `Solving::extrude`
-/// preserves invariance/contravariance and refuses the escaping declared
-/// variable. Right site: `let tm__0` and the mutated `let f`.
+/// gets an outer open cell `let mut tm__0 = never()` before it and a write
+/// inside `f`'s body escaping rigid `'a` in an invariant (`&mut tm__c` typed
+/// `'{tv}`) or contravariant typedef (`type Tm__0<'p> = fn('p) -> i64`)
+/// position: `Solving::extrude` preserves invariance/contravariance and
+/// refuses the escaping declared variable. Right site: `let mut tm__0` and the
+/// mutated `let f`.
 pub(super) fn escape_mut(root: &Expr, cap: usize, out: &mut Vec<RejectProbe>) {
     let ExprKind::Block { exprs: block } = &root.kind else { return };
     let mut taken = 0usize;
@@ -118,7 +109,7 @@ pub(super) fn escape_mut(root: &Expr, cap: usize, out: &mut Vec<RejectProbe>) {
         let (prefix_src, body_prefix_src) = match taken % 2 {
             0 => (
                 "let mut tm__0 = never()".to_string(),
-                format!("let mut tm__c = {}; tm__0 <- &mut tm__c", x.name),
+                format!("let mut tm__c: '{tv} = {}; tm__0 <- &mut tm__c", x.name),
             ),
             _ => (
                 "type Tm__0<'p> = fn('p) -> i64; let mut tm__0 = never()".to_string(),

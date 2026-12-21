@@ -6610,13 +6610,6 @@ run!(
     FuseExpect::None
 );
 
-// CR gemini for gemini: [test-gap/medium] Renaming
-// `wake_recomputes_a_targets_siblings` to `wake_keeps_mut_pattern_siblings`
-// dropped the pin confirming that an immutable binding beside a `let mut`
-// recomputes on arm wake (`let mut a = 0; let b = z + 100; ...` should keep
-// `a` and recompute `b` to `105`). Keep `wake_keeps_mut_pattern_siblings` and
-// restore a companion test for an immutable sibling beside a `let mut` (wake
-// docs are tracked in (rev1221-11)). (lm-08)
 // A wake keeps every binding of a `let mut` pattern at its current value.
 const WAKE_KEEPS_MUT_PATTERN_SIBLINGS: &str = r#"
 {
@@ -6636,6 +6629,28 @@ run!(
     prints(
         "[[i64:0, i64:100], [i64:-1, i64:5], [i64:1, i64:100], [i64:-1, i64:5], \
             [i64:2, i64:100]]"
+    )
+);
+
+// An immutable sibling beside a `let mut` recomputes on arm wake.
+const WAKE_RECOMPUTES_IMMUTABLE_SIBLING_BESIDE_LET_MUT: &str = r#"
+{
+    let n = array::iter([0, 1, 2, 3, 4]);
+    let z = uniq(select n { 0 => 0, _ => 5 });
+    let r = select n % 2 {
+        0 => { let mut a = 0; let b = z + 100; a <- n ~ a + 1; (a, b) },
+        _ => (-1, z)
+    };
+    array::group(r, |i, _| i == 5)
+}
+"#;
+
+run!(
+    wake_recomputes_immutable_sibling_beside_let_mut,
+    WAKE_RECOMPUTES_IMMUTABLE_SIBLING_BESIDE_LET_MUT,
+    prints(
+        "[[i64:0, i64:100], [i64:-1, i64:5], [i64:1, i64:105], [i64:-1, i64:5], \
+            [i64:2, i64:105]]"
     )
 );
 

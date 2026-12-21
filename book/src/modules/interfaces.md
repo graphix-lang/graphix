@@ -230,21 +230,21 @@ that every use shares, so it is refused: declare the val at one type,
 
 The implementation must be as general as its `val`. Under `val f: fn(x:
 'a) -> 'a`, an implementation that keeps its argument in a binding
-outside it, `let y = never(); let f = |x| { y <- x; x }`, has one type
+outside it, `let mut y = never(); let f = |x| { y <- x; x }`, has one type
 for every call, and is refused: give `y` a type that holds every `'a`
-(`let y: Any = never()`), or declare `f` at one type. So is one that
+(`let mut y: Any = never()`), or declare `f` at one type. So is one that
 calls a function a call returned, `let k = mk(); let f = |x| k(x)`: the
 call's result is one instance, so write a lambda in its place, `let k =
-|x| ..`. So is one that something writes, `let f = |x| x; f <- |x| x`,
-whose writers share one type: declare `f` at one type.
+|x| ..`. So is a `let mut` binding (`let mut f = |x| x`), which is never
+generalized: declare `f` at one type.
 
 A `val` whose type holds a variable is generic wherever its function
 types stand: in a struct (`val c: {f: fn(x: 'a) -> 'a}`), an array or a
 type alias, and with its own quantifiers written (`val f: fn<'a:
 Any>(..)`) or not; each use takes it at its own types. A function type
 with quantifiers of its own stands only as the val's whole type: inside
-its data, `val c: {f: fn<'b: Any>(x: 'b) -> 'b}`, it is refused. A name
-that copies a generic `val` and is written locally, `let g = m::c; g <-
+its data, `val c: {f: fn<'b: Any>(x: 'b) -> 'b}`, it is refused. A
+`let mut` binding that copies a generic `val`, `let mut g = m::c; g <-
 ..`, is one instance of it: what is written decides its type for every
 use of `g`.
 

@@ -871,7 +871,7 @@ run!(
         };
         (T::poison(1), T::p(5))
     }"#,
-    refused("binding is not declared `mut`");
+    refused("cannot write `p`: impl methods are immutable");
     FuseExpect::None
 );
 
@@ -892,7 +892,7 @@ run!(
         };
         (T::poison(1), T::s(5))
     }"#,
-    refused("binding is not declared `mut`");
+    refused("cannot write `s`: impl methods are immutable");
     FuseExpect::None
 );
 
@@ -914,7 +914,7 @@ run!(
         };
         (T::poison(1), T::p(5))
     }"#,
-    refused("binding is not declared `mut`");
+    refused("cannot take a writable reference (&mut) to `p`: impl methods are immutable");
     FuseExpect::None
 );
 

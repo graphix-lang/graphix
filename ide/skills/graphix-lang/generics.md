@@ -175,7 +175,7 @@ ok let f = 'a: Number |x: [['a, null], Array<i64>]| x; let v: [i64, null, Array<
 
 A variable bounded by a union (`'a: [Array<i64>, Array<string>]`, `'a:
 [Array<i64>, 'b]`), or a parameter or a `let` written as one, takes a
-value still undecided (`[z]` over a `let z = never()`, `[]`): the value
+value still undecided (`[z]` over a `let mut z = never()`, `[]`): the value
 waits, goes to the member that holds what it turns out to be, and is
 refused if none does. An untyped lambda at a union
 of function types is refused where no one member takes it as written
@@ -477,16 +477,16 @@ ok type P<'p, 'q> = [Array<'p>, Array<'q>]; let f = |y: 'a, x: P<'a, 'b>| x; let
 ok type P<'p, 'q> = [Array<'p>, Array<'q>]; let f = |y: 'a, x: P<'a, 'b>| x; let f2 = |y: 'a, x: P<'a, 'b>| x; let b = true; let g = select b { true => f, false => f2 }; g(1, ["s"])
 ```
 
-## Writes to a generic binding
+## Mutable bindings and genericity
 
-A write the compiler meets only after the binding was made generic (a
-REPL `let` written by a later input) must be as general as the binding,
-and a `&mut` of it is refused: to write it at one type, write that type
-on its `let`. A sample is no binding: `c <- t ~ {f: |x| x}` holds one
-instance and is refused, where the direct `c <- {f: |x| x}` names its
-lambda. Direct writes (`<-`) and `&mut` are restricted to bindings
-declared in the same module, so another module's `val` cannot be written
-directly at all (export a `&mut` or a setter function instead).
+Only bindings declared `let mut` (including `seq let mut`, `seqq let mut`,
+`on let mut`, and `fresh let mut`) may be written with `<-` or borrowed with
+`&mut`. A `let mut` binding is never generalized — every use shares one
+monomorphic type, decided by its initializer and all writes to it. Generic
+`let` bindings are always immutable, so a later write or `&mut` to one is
+refused. Direct writes (`<-`) and `&mut` are restricted to bindings declared
+in the same module, so another module's `val` cannot be written directly at
+all (export a `&mut` or a setter function instead).
 
 ## A generic function at a written function type
 

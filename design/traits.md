@@ -348,7 +348,8 @@ method and the default are compiled carrying the assertion, which the
 analysis verifies like a written one. `#[pure]` allows diagnostic
 output (`IoCall::diagnostic`, `dbg`; `LambdaFacts::world` is Io
 without it) and warns of it once per definition, and refuses capturing a
-written binding directly or through a callee (`LambdaFacts::reads_written`).
+`let mut` binding (written or not) directly or through a callee
+(`LambdaFacts::reads_written`).
 The core traits require `#[pure]`: how many times a hook runs is the
 consumer's implementation detail, and two engines must agree, so a
 stateful, effectful, or written-state-dependent method has no meaning.

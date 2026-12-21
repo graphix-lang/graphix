@@ -25,6 +25,7 @@ fn let_names(prog: &str) -> Vec<&str> {
     prog.split("let ")
         .skip(1)
         .filter_map(|rest| {
+            let rest = rest.strip_prefix("mut ").unwrap_or(rest);
             let end = rest.find([' ', ':'])?;
             Some(&rest[..end])
         })
@@ -194,6 +195,84 @@ fn audit_bug_shapes_reachable() {
         ("use vocabulary", use_vocab),
     ] {
         assert!(n * 100 >= N, "{what}: only {n}/{N} programs (<1%)");
+    }
+}
+
+/// `let mut` surface shapes (refs, places, moving array refs, destructured
+/// `let mut`, mutable lambda rebinding, and `seq`/`seqq`/`on`/`fresh let mut`)
+/// all generate at healthy rates.
+#[test]
+fn let_mut_shapes_reachable() {
+    let cfg = GenCfg::default();
+    let mut rng = Rng::new(77);
+    let (mut bare_mut_ref, mut place_mut_ref, mut moving_mut_ref) = (0, 0, 0);
+    let (mut destructured_mut, mut mut_lambda_rebind) = (0, 0);
+    const N: usize = 1000;
+    for _ in 0..N {
+        let (prog, _) = gen_program_stats(&cfg, &mut rng);
+        if prog.contains("= &mut v") {
+            bare_mut_ref += 1;
+        }
+        if prog.contains("&mut v")
+            && (prog.contains("].")
+                || prog.contains("[0]")
+                || prog.contains("[1]")
+                || prog.contains("{\"k0\"}")
+                || prog.contains("{\"a\"}")
+                || prog.split("&mut ").skip(1).any(|s| {
+                    let head = s
+                        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '.')
+                        .next()
+                        .unwrap_or("");
+                    head.contains('.')
+                }))
+        {
+            place_mut_ref += 1;
+        }
+        if prog.contains("<- i64:-1") && prog.contains("&mut ") {
+            moving_mut_ref += 1;
+        }
+        if prog.contains("let mut (") || prog.contains("let mut {") {
+            destructured_mut += 1;
+        }
+        if prog.contains(" <- |") {
+            mut_lambda_rebind += 1;
+        }
+    }
+    for (what, n) in [
+        ("bare `&mut x`", bare_mut_ref),
+        ("place `&mut x.f/x[0]`", place_mut_ref),
+        ("moving `&mut arr[k]`", moving_mut_ref),
+        ("destructured `let mut`", destructured_mut),
+        ("mutable lambda rebind", mut_lambda_rebind),
+    ] {
+        assert!(n >= 10, "{what}: only {n}/{N} programs (<1%)");
+    }
+
+    let mut rrng = Rng::new(99);
+    let (mut seq_mut, mut seqq_mut, mut on_mut, mut fresh_mut) = (0, 0, 0, 0);
+    for _ in 0..500 {
+        let (prog, _) = reactive::gen_reactive_stats(&cfg, &mut rrng);
+        if prog.contains("seq let mut ") {
+            seq_mut += 1;
+        }
+        if prog.contains("seqq let mut ") {
+            seqq_mut += 1;
+        }
+        if prog.contains("on let mut ") {
+            on_mut += 1;
+        }
+        if prog.contains("fresh let mut ") {
+            fresh_mut += 1;
+        }
+    }
+    for (what, n) in [
+        ("seq let mut", seq_mut),
+        ("seqq let mut", seqq_mut),
+        ("on let mut", on_mut),
+        ("fresh let mut", fresh_mut),
+    ] {
+        assert!(n >= 10, "{what}: only {n}/500 reactive programs");
     }
 }
 

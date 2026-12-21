@@ -58,7 +58,8 @@ ticks
 `ticks` counts 1, 2 from the fire at 2, then 1, 2 again from the fire at
 4.
 
-`fresh let` names the event's value:
+`fresh let` names the event's value, and `fresh let mut` makes the bound
+names mutable:
 
 ```graphix,fragment
 fresh let record = selected { editor(record) }

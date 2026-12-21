@@ -182,10 +182,12 @@ program starts, a block needs a trigger to run at all (see
 <p>A <code>seq</code> is still a Graphix expression. Its value is the value of its last
 step, produced once per completed run, so you can bind it, connect it
 to a variable, or feed it to another expression.</p>
-<p><code>seq let name = expr { ... }</code> names the trigger's value for the body,
-and nothing outside the block sees the name. Like <code>seq name { ... }</code>
-over a variable, the name is the value the run started with, and the
-pattern may destructure (<code>seq let {x, y} = point { ... }</code>):</p>
+<p><code>seq let name = expr { ... }</code> names the trigger's value for the body (and
+<code>seq let mut name = expr { ... }</code> makes the trigger binding mutable; both
+forms work with <code>seqq</code> too), and nothing outside the block sees the name.
+Like <code>seq name { ... }</code> over a variable, the name is the value the run
+started with, and the pattern may destructure (<code>seq let {x, y} = point { ... }</code>,
+<code>seq let mut (a, b) = pair { ... }</code>):</p>
 <pre><code class="language-graphix fragment">seq let session = (*connected)$ {
     known &lt;- upsert(known, session.domain, session.server, session.fingerprint);
     save &lt;- session
@@ -238,7 +240,8 @@ step. There is no <code>if</code> or looping inside a seq; branch with <code>sel
 inside a step, or call a function. The statement kinds are:</p>
 <p><strong>An expression.</strong> <code>f(x);</code> is a step that completes when the expression
 produces a value. The last expression of the block is its output.</p>
-<p><strong><code>let x = e;</code></strong> is a step like any other, and additionally carries the
+<p><strong><code>let x = e;</code></strong> (or <strong><code>let mut x = e;</code></strong> when a later step writes to <code>x</code>)
+is a step like any other, and additionally carries the
 value it produced into every later step. Once its step has passed, <code>x</code>
 keeps that value: a later change of <code>e</code>'s inputs while a later step
 waits is not seen. A later <code>let x = ...</code> creates a
@@ -378,9 +381,9 @@ never changed, where outside a seq a function that returns a level it
 does not derive from its argument (<code>|v| k</code>) produces nothing new when
 called again. State inside the function starts afresh too, so a
 function whose answer starts from a constant completes the step on that
-constant: <code>let counter = |t| { let n = 0; n &lt;- t ~ n + 1; n }</code> makes
+constant: <code>let counter = |t| { let mut n = 0; n &lt;- t ~ n + 1; n }</code> makes
 <code>let a = counter(t)</code> 0 at every run, its count arriving a cycle later.
-A written <code>let</code> whose initializer is bottom (such as <code>never()</code> or a
+A <code>let mut</code> whose initializer is bottom (such as <code>never()</code> or a
 nested <code>seq</code>) resets to bottom at each run, while a <code>catch</code>'s binder,
 which has no initializer, keeps its last value. What the function captures from
 outside keeps its value: keep a count that must last across runs outside

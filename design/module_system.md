@@ -235,11 +235,11 @@ bindings declared in the same module (`node::check_same_module_write`:
 `mod_root(&bind.scope) == mod_root(&scope.lexical)`), so a module's
 `val` and a dynamic module's `sig` imports are read-only from outside;
 external writes go through an explicitly exported `&mut` (`*r <- v`) or
-a setter function. Whether a variable is written reads every name in its
-join, so a call through either binds statically only where nothing
-writes the implementing binding (`CompileCtx::rebinds`) and a woken
-`let` keeps what was written (`CompileCtx::var_written`); a seq's plan
-counts the pair one variable (`design/dependency_summaries.md` §3).
+a setter function. Mutability (`env::Bind.mutable`) is checked across every name in its
+join (`CompileCtx::var_written`), so a `let mut` implementing a `val`
+stays non-static, keeps its value across wakes, and is treated as
+mutable by `#[pure]`; a seq's plan counts the pair one variable
+(`design/dependency_summaries.md` §3).
 
 The joins are one table (`StaticCallees`), shared by the runtime and
 every branch of a forked cycle, and counted at each change. A cycle

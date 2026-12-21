@@ -73,7 +73,7 @@ clicks
 
 The event's own value is the event: inside `on k { .. }` a read of `k`
 is the value that fired. `on let` names it when the event is an
-expression:
+expression, and `on let mut` makes the bound names mutable:
 
 ```graphix,fragment
 on let (x, y) = mouse::position() { cursor <- (x, y) }

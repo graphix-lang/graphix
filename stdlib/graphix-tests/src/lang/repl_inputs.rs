@@ -483,7 +483,7 @@ async fn write_as_general_of_a_concrete_variable() -> Result<()> {
         Produce("p(#h: null, 3)", Value::I64(3)),
         Refuse(
             "let mut p2 = 'a: Concrete |#h: [fn(v: 'a) -> i64, null], x: i64| x",
-            "a type variable ('a) on an unnamed lambda cannot be generalized",
+            "a type variable ('a) on a `let mut` binding cannot be generalized",
         ),
     ])
     .await

@@ -1,6 +1,4 @@
-// expect: reject
-// The same bug as 01, where it gave a wrong answer: the instance read the
-// lambda's result as `[i64, _]`, so the JIT printed the string's address as
-// an i64 ("139712871119472") where the node-walk printed "abc".
+// Same bug as 01, where a wrong instance type caused the JIT to print a
+// string's pointer as an i64 instead of "abc".
 // Expected trace (both engines): ("abc", "1.5").
-{ let ka = |s| { let r = (|x: [i64, 'a]| -> [i64, 'a] x)(s); "[r]" }; (ka("abc"), ka(1.5)) }
+{ let ka = |s| { let id = |x: [i64, 'a]| -> [i64, 'a] x; let r = id(s); "[r]" }; (ka("abc"), ka(1.5)) }

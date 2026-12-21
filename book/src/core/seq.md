@@ -33,10 +33,12 @@ A `seq` is still a Graphix expression. Its value is the value of its last
 step, produced once per completed run, so you can bind it, connect it
 to a variable, or feed it to another expression.
 
-`seq let name = expr { ... }` names the trigger's value for the body,
-and nothing outside the block sees the name. Like `seq name { ... }`
-over a variable, the name is the value the run started with, and the
-pattern may destructure (`seq let {x, y} = point { ... }`):
+`seq let name = expr { ... }` names the trigger's value for the body (and
+`seq let mut name = expr { ... }` makes the trigger binding mutable; both
+forms work with `seqq` too), and nothing outside the block sees the name.
+Like `seq name { ... }` over a variable, the name is the value the run
+started with, and the pattern may destructure (`seq let {x, y} = point { ... }`,
+`seq let mut (a, b) = pair { ... }`):
 
 ```graphix,fragment
 seq let session = (*connected)$ {
@@ -104,7 +106,8 @@ inside a step, or call a function. The statement kinds are:
 **An expression.** `f(x);` is a step that completes when the expression
 produces a value. The last expression of the block is its output.
 
-**`let x = e;`** is a step like any other, and additionally carries the
+**`let x = e;`** (or **`let mut x = e;`** when a later step writes to `x`)
+is a step like any other, and additionally carries the
 value it produced into every later step. Once its step has passed, `x`
 keeps that value: a later change of `e`'s inputs while a later step
 waits is not seen. A later `let x = ...` creates a
@@ -276,9 +279,9 @@ never changed, where outside a seq a function that returns a level it
 does not derive from its argument (`|v| k`) produces nothing new when
 called again. State inside the function starts afresh too, so a
 function whose answer starts from a constant completes the step on that
-constant: `let counter = |t| { let n = 0; n <- t ~ n + 1; n }` makes
+constant: `let counter = |t| { let mut n = 0; n <- t ~ n + 1; n }` makes
 `let a = counter(t)` 0 at every run, its count arriving a cycle later.
-A written `let` whose initializer is bottom (such as `never()` or a
+A `let mut` whose initializer is bottom (such as `never()` or a
 nested `seq`) resets to bottom at each run, while a `catch`'s binder,
 which has no initializer, keeps its last value. What the function captures from
 outside keeps its value: keep a count that must last across runs outside

@@ -60,7 +60,7 @@ pub struct ReactiveStats {
     pub reliable_ceremonies: usize,
     /// Ceremony steps by kind, in [`STEP_KINDS`] order.
     pub steps: [usize; STEP_KINDS.len()],
-    /// Guarded `select` arms whose pattern bind receives same-cycle `<-` writes.
+    /// Guarded `select` arms whose arm-local `let mut` receives same-cycle `<-` writes.
     pub guarded_writes: usize,
     /// `seq`/`fresh` rebirth around `array::map`/`fold` or `&mut never()`.
     pub rebirth_collections: usize,
@@ -668,19 +668,19 @@ fn on_block(
         format!("{{ catch(e) {errs} <- e ~ ({errs} + i64:1); {expr} }}")
     };
     let reliable = match rng.below(10) {
-        0..=3 => {
+        0..=2 => {
             let stmt = wrap_err(format!("on {input} {{ {body} }}"), ctx, stmts);
             stmts.push(stmt);
             true
         }
-        4 | 5 => {
+        3 | 4 => {
             let (h, c) = (ctx.fresh(), ctx.fresh());
             let inner = wrap_err(format!("on {c} {{ {body} }}"), ctx, stmts);
             stmts.push(format!("let {h} = |{c}: {}| {inner}", ity.render()));
             stmts.push(format!("{h}({input})"));
             true
         }
-        6 | 7 => {
+        5 | 6 => {
             let v = ctx.fresh();
             let inner =
                 wrap_err(format!("on {input} {{ {body}; ({tail}) }}"), ctx, stmts);
@@ -688,9 +688,18 @@ fn on_block(
             ctx.push(v, I64);
             true
         }
-        8 => {
+        7 | 8 => {
             let p = ctx.fresh();
-            let stmt = wrap_err(format!("on let {p} = {input} {{ {body} }}"), ctx, stmts);
+            let stmt = if rng.below(3) != 0 {
+                let lit = types::literal(rng, ity);
+                wrap_err(
+                    format!("on let mut {p} = {input} {{ {p} <- {lit}; {body} }}"),
+                    ctx,
+                    stmts,
+                )
+            } else {
+                wrap_err(format!("on let {p} = {input} {{ {body} }}"), ctx, stmts)
+            };
             stmts.push(stmt);
             true
         }
@@ -723,7 +732,7 @@ fn fresh_block(
     st: &mut ReactiveStats,
     fires_per_injection: &mut Vec<String>,
 ) {
-    let (input, _) = &inputs[rng.below(inputs.len())];
+    let (input, ity) = &inputs[rng.below(inputs.len())];
     let (other, _) = &inputs[rng.below(inputs.len())];
     st.freshes += 1;
     // a catch is legal in a fresh block and refused in an on block
@@ -790,13 +799,20 @@ fn fresh_block(
     };
     let v = ctx.fresh();
     let reliable = match rng.below(12) {
-        0..=5 => {
+        0..=4 => {
             stmts.push(format!("let {v} = fresh {input} {{ {body} }}"));
             !matches!(body.as_str(), b if b.starts_with("uniq") || b.starts_with("let"))
         }
-        6 | 7 => {
+        5 | 6 | 7 => {
             let p = ctx.fresh();
-            stmts.push(format!("let {v} = fresh let {p} = {input} {{ {body} }}"));
+            if rng.below(3) != 0 {
+                let lit = types::literal(rng, ity);
+                stmts.push(format!(
+                    "let {v} = fresh let mut {p} = {input} {{ {p} <- {lit}; {body} }}"
+                ));
+            } else {
+                stmts.push(format!("let {v} = fresh let {p} = {input} {{ {body} }}"));
+            }
             false
         }
         8 | 9 => {
@@ -828,7 +844,7 @@ fn fresh_block(
     ctx.push(v, I64);
 }
 
-/// Guarded `select` arm whose pattern bind receives `<-` writes while the
+/// Guarded `select` arm whose arm-local `let mut` receives `<-` writes while the
 /// scrutinee is quiet (both flag-guard and bind-reading guard shapes).
 fn guarded_bind_write(
     ctx: &mut GenCtx,
@@ -1844,25 +1860,34 @@ fn ceremony(
     let mut body: Vec<String> = Vec::new();
     let mut reliable = true;
     let mark = ctx.mark();
-    // `seq let tv = trigger` or `seq let (tv, tk) = (trigger, k)`: the
-    // steps read the run's own trigger
+    // `seq let [mut] tv = trigger` or `seq let [mut] (tv, tk) = (trigger, k)`:
+    // the steps read (and for `mut`, write) the run's own trigger
     enum Bound {
         Bare,
-        One(String),
-        Pair(String, String, usize),
+        One(String, bool),
+        Pair(String, String, usize, bool),
     }
     let bound = match rng.below(10) {
-        0..3 => Bound::One(ctx.fresh()),
+        0..3 => Bound::One(ctx.fresh(), rng.below(2) == 0),
         3..5 => {
             st.tuple_triggers += 1;
-            Bound::Pair(ctx.fresh(), ctx.fresh(), rng.below(10))
+            Bound::Pair(ctx.fresh(), ctx.fresh(), rng.below(10), rng.below(2) == 0)
         }
         _ => Bound::Bare,
     };
     match &bound {
         Bound::Bare => (),
-        Bound::One(tv) => ctx.push(tv.clone(), trigger_ty.clone()),
-        Bound::Pair(tv, tk, _) => {
+        Bound::One(tv, true) => {
+            ctx.push_mut(tv.clone(), trigger_ty.clone());
+            body.push(format!("{tv} <- {}", types::literal(rng, &trigger_ty)));
+        }
+        Bound::One(tv, false) => ctx.push(tv.clone(), trigger_ty.clone()),
+        Bound::Pair(tv, tk, _, true) => {
+            ctx.push_mut(tv.clone(), trigger_ty.clone());
+            ctx.push_mut(tk.clone(), I64);
+            body.push(format!("{tk} <- {tk} + i64:1"));
+        }
+        Bound::Pair(tv, tk, _, false) => {
             ctx.push(tv.clone(), trigger_ty.clone());
             ctx.push(tk.clone(), I64);
         }
@@ -2044,8 +2069,14 @@ fn ceremony(
     let seq_over = |trig: &str| {
         let head = match &bound {
             Bound::Bare => trig.to_string(),
-            Bound::One(tv) => format!("let {tv} = {trig}"),
-            Bound::Pair(tv, tk, k) => format!("let ({tv}, {tk}) = ({trig}, i64:{k})"),
+            Bound::One(tv, false) => format!("let {tv} = {trig}"),
+            Bound::One(tv, true) => format!("let mut {tv} = {trig}"),
+            Bound::Pair(tv, tk, k, false) => {
+                format!("let ({tv}, {tk}) = ({trig}, i64:{k})")
+            }
+            Bound::Pair(tv, tk, k, true) => {
+                format!("let mut ({tv}, {tk}) = ({trig}, i64:{k})")
+            }
         };
         format!("{kw} {head}{clauses} {{ {} }}", body.join("; "))
     };

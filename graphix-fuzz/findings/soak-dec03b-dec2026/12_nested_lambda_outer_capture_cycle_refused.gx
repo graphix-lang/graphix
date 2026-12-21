@@ -1,5 +1,6 @@
 // expect: reject
-// A let-bound lambda whose nested body captures an outer binding (`b.0`) wires
-// that outer feeder into each instance copy, catching the infinite-type cycle
-// when the lambda is stored back into `b` just as an inlined lambda does.
-{ type B<'p> = Abstract<'p>; let t = sys::time::timer(duration:10.ms, false); let mut b = B(|x| x); let f = |x| { let mut m = x; let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| ({ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| ({ m <- { let tm_f = |tm_x: i64| (t); tm_f(0) } ~ b.0; m }); tm_g(0) }; tm_f(0) }); tm_g(0) }; tm_f(0) }; b <- B(f); 0 }
+// A let-bound lambda whose nested body captures an outer binding (`b.0`) and
+// writes it through its `&mut` parameter wires that outer feeder into each
+// instance copy, catching the contravariant infinite-type cycle when the
+// lambda is stored back into `b` just as an inlined lambda does.
+{ type B<'p> = Abstract<'p>; let t = sys::time::timer(duration:10.ms, false); let mut b = B(|r| { let _ = *r; 1 }); let f = |r| { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| ({ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| ({ *r <- { let tm_f = |tm_x: i64| (t); tm_f(0) } ~ b.0; 2 }); tm_g(0) }; tm_f(0) }); tm_g(0) }; tm_f(0) }; let mut slot = never(); f(&mut slot); b <- B(f); 0 }

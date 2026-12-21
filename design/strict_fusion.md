@@ -19,11 +19,11 @@ callees. The user model is one sentence: *pure code over fastcall
 builtins fuses*; `#[native]` asserts it at a source location and turns
 every cliff into a compile error.
 
-A `let` binding a name something writes (a `<-` target, a `&mut`'s
-referent, `CompileCtx::var_written`) is state, kept at a wake
+A `let mut` binding (`env::Bind.mutable` / `CompileCtx::var_written`,
+whether or not anything writes it) is state, kept at a wake
 (`sleep_and_wake.md`), so it never becomes a kernel local: discovery
 refuses a region holding one (`lowering::walk_node_for_builtin_calls`),
-also where the write is in a lambda or a statement the kernel would not
+also where it lives in a lambda or a statement the kernel would not
 emit, and in a collection callback the loop runs inline, the loop's own
 body's region included (`fusion::for_each_emitted_node`). Pins:
 `findings/wake-mut-referent-nov2026/`.
@@ -277,8 +277,8 @@ engine-independent.
   an instance is built, including a dynamic call or a later REPL input;
   the definition alone does not require fusion to dispatch it.
   `#[sync]`/`#[async]`/`#[pure]` assert analysis facts
-  (`#[pure]`: nothing that makes an arm sleep, no captured written
-  binding (`LambdaFacts::reads_written`), and no world effects except
+  (`#[pure]`: nothing that makes an arm sleep, no captured `let mut`
+  binding, written or not (`LambdaFacts::reads_written`), and no world effects except
   `dbg`, which warns), and
   `#[tail_recursive]` analysis's gate plus, for every instance a compile
   or a run-time bind builds (a later REPL input's included), the loop

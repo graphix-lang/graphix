@@ -1571,8 +1571,8 @@ x &lt;- x + 1;
 y &lt;- y + 2;
 (x, y)
 </code></pre>
-<p>Only <code>let mut</code> bindings (including <code>seq let mut</code>, <code>on let mut</code>, and
-<code>fresh let mut</code>) can be written directly with <code>&lt;-</code> or taken with <code>&amp;mut</code>.
+<p>Only <code>let mut</code> bindings (including <code>seq let mut</code>, <code>seqq let mut</code>, <code>on let mut</code>,
+and <code>fresh let mut</code>) can be written directly with <code>&lt;-</code> or taken with <code>&amp;mut</code>.
 Non-<code>mut</code> <code>let</code> bindings, <code>let rec</code> bindings, function parameters, <code>select</code>
 pattern bindings, and <code>catch</code>/<code>with</code> bindings are always immutable — copy one
 into a <code>let mut</code> binding if you need local mutable state.</p>
@@ -2000,9 +2000,9 @@ born at its first selection in each run, so its constants fire then
 <p>A wake fires nothing outside the arm either. A closure or a reference
 that left the arm reads the arm's variables as they stood when it fell
 asleep; when the arm wakes it recomputes them, and the holder reads the
-new values with no event. A variable something writes (a <code>&lt;-</code> target, a
-<code>&amp;mut</code>'s referent) is state: at a wake it keeps the value it holds,
-whatever its initializer would now compute.</p>
+new values with no event. A <code>let mut</code> variable (written or not) is
+state: at a wake it keeps the value it holds, whatever its initializer
+would now compute.</p>
 <p>An event source in the arm (a timer, a subscription, a line reader) keeps
 its place across the sleep, but not its last event. So what the arm
 builds on the event shows nothing at the wake until the event fires
@@ -2362,7 +2362,7 @@ or guard beside a bind narrows it, so in `` |s| select s { `A(1, a) =&gt; a</p>
 test the bind inside the arm.</li>
 </ul>
 <p>A write made after the select is held to how the arms use what they
-bind. After <code>let v = never(); let z = select v { [</code>J(n), ..] =&gt; n + 1, _
+bind. After <code>let mut v = never(); let z = select v { [</code>J(n), ..] =&gt; n + 1, _
 =&gt; 3 }<code>, ``v &lt;- [</code>J(1), <code>K]`` checks, and ``v &lt;- [</code>J("s"), <code>K]`` is refused, since </code>n + 1<code> takes no string. The same holds through a tuple or a struct: over `` [(</code>A, z), (<code>B, "s")] ``, </code>(_, x) =&gt;
 str::len(x)<code>reads</code>z<code>as a string, so a later</code>z &lt;- 5` is refused.</p>
 <h3 id="variant-patterns"><a class="header" href="#variant-patterns">Variant Patterns</a></h3>
@@ -2459,8 +2459,8 @@ deeply the <code>never()</code> arms nest.</p>
   _ =&gt; never()
 };
 </code></pre>
-<p>A <code>let</code> whose initializer is a bare <code>never()</code> takes its type from
-whatever writes it, so <code>let res = never(); res &lt;- s</code> types <code>res</code> as
+<p>A <code>let mut</code> whose initializer is a bare <code>never()</code> takes its type from
+whatever writes it, so <code>let mut res = never(); res &lt;- s</code> types <code>res</code> as
 <code>s</code> does. Where nothing fixes the type — a field, an argument, a
 binding nothing writes — spell it: <code>never&lt;T&gt;()</code> types as <code>T</code>.</p>
 <pre><code class="language-graphix">let pick = never&lt;[`Servers, `Clusters]&gt;();
@@ -2550,10 +2550,12 @@ program starts, a block needs a trigger to run at all (see
 <p>A <code>seq</code> is still a Graphix expression. Its value is the value of its last
 step, produced once per completed run, so you can bind it, connect it
 to a variable, or feed it to another expression.</p>
-<p><code>seq let name = expr { ... }</code> names the trigger's value for the body,
-and nothing outside the block sees the name. Like <code>seq name { ... }</code>
-over a variable, the name is the value the run started with, and the
-pattern may destructure (<code>seq let {x, y} = point { ... }</code>):</p>
+<p><code>seq let name = expr { ... }</code> names the trigger's value for the body (and
+<code>seq let mut name = expr { ... }</code> makes the trigger binding mutable; both
+forms work with <code>seqq</code> too), and nothing outside the block sees the name.
+Like <code>seq name { ... }</code> over a variable, the name is the value the run
+started with, and the pattern may destructure (<code>seq let {x, y} = point { ... }</code>,
+<code>seq let mut (a, b) = pair { ... }</code>):</p>
 <pre><code class="language-graphix fragment">seq let session = (*connected)$ {
     known &lt;- upsert(known, session.domain, session.server, session.fingerprint);
     save &lt;- session
@@ -2606,7 +2608,8 @@ step. There is no <code>if</code> or looping inside a seq; branch with <code>sel
 inside a step, or call a function. The statement kinds are:</p>
 <p><strong>An expression.</strong> <code>f(x);</code> is a step that completes when the expression
 produces a value. The last expression of the block is its output.</p>
-<p><strong><code>let x = e;</code></strong> is a step like any other, and additionally carries the
+<p><strong><code>let x = e;</code></strong> (or <strong><code>let mut x = e;</code></strong> when a later step writes to <code>x</code>)
+is a step like any other, and additionally carries the
 value it produced into every later step. Once its step has passed, <code>x</code>
 keeps that value: a later change of <code>e</code>'s inputs while a later step
 waits is not seen. A later <code>let x = ...</code> creates a
@@ -2746,9 +2749,9 @@ never changed, where outside a seq a function that returns a level it
 does not derive from its argument (<code>|v| k</code>) produces nothing new when
 called again. State inside the function starts afresh too, so a
 function whose answer starts from a constant completes the step on that
-constant: <code>let counter = |t| { let n = 0; n &lt;- t ~ n + 1; n }</code> makes
+constant: <code>let counter = |t| { let mut n = 0; n &lt;- t ~ n + 1; n }</code> makes
 <code>let a = counter(t)</code> 0 at every run, its count arriving a cycle later.
-A written <code>let</code> whose initializer is bottom (such as <code>never()</code> or a
+A <code>let mut</code> whose initializer is bottom (such as <code>never()</code> or a
 nested <code>seq</code>) resets to bottom at each run, while a <code>catch</code>'s binder,
 which has no initializer, keeps its last value. What the function captures from
 outside keeps its value: keep a count that must last across runs outside
@@ -3021,7 +3024,7 @@ clicks
 </code></pre>
 <p>The event's own value is the event: inside <code>on k { .. }</code> a read of <code>k</code>
 is the value that fired. <code>on let</code> names it when the event is an
-expression:</p>
+expression, and <code>on let mut</code> makes the bound names mutable:</p>
 <pre><code class="language-graphix fragment">on let (x, y) = mouse::position() { cursor &lt;- (x, y) }
 </code></pre>
 <h2 id="state-inside-the-block"><a class="header" href="#state-inside-the-block">State inside the block</a></h2>
@@ -3094,7 +3097,8 @@ ticks
 </code></pre>
 <p><code>ticks</code> counts 1, 2 from the fire at 2, then 1, 2 again from the fire at
 4.</p>
-<p><code>fresh let</code> names the event's value:</p>
+<p><code>fresh let</code> names the event's value, and <code>fresh let mut</code> makes the bound
+names mutable:</p>
 <pre><code class="language-graphix fragment">fresh let record = selected { editor(record) }
 </code></pre>
 <p>In a select arm the event is the arm's bind, as in the example above.
@@ -3735,7 +3739,7 @@ call, which costs memory and time for every call: one per level for a
 linear recursion, one per call in the whole call tree for a branching
 one like a naive <code>fib</code>. Only pure computation over fast-call builtins
 compiles to native code: reading or writing a reference (<code>*r</code>, <code>&amp;mut</code>),
-a connect (<code>&lt;-</code>) or any binding something writes to, sampling (<code>~</code>,
+a connect (<code>&lt;-</code>) or any <code>let mut</code> binding, sampling (<code>~</code>,
 <code>~!</code>), a <code>catch</code> handler, <code>Any</code>-typed values, and any async, stateful,
 or non-fastcall builtin (transitively through callees) all keep a body
 on the node-walk; move them out of the loop when the loop is deep, and
@@ -3804,8 +3808,8 @@ rest still fails the compile.</p>
 every output appears on the same cycle as its trigger (the body reaches no
 timer, IO, or other async operation), and <code>#[async]</code> asserts the opposite.
 <code>#[pure]</code> asserts more than <code>#[sync]</code>: the function is a pure function of its
-arguments, with no state, no captured written binding (<code>&lt;-</code> target, directly
-or via a callee), no effect such as <code>println</code>, and no raise to a handler;
+arguments, with no state, no captured <code>let mut</code> binding (written or not,
+directly or via a callee), no effect such as <code>println</code>, and no raise to a handler;
 <code>dbg</code> is allowed, with a warning. Like <code>#[tail_recursive]</code> they never change how the function compiles — they
 only fail the compile when the compiler disagrees with your expectation.</p>
 <p>The check needs a call to look at. A function called only through a
@@ -4709,8 +4713,8 @@ impl Score for i64 { let score = |x| x * 2 };
 Score::score(21)
 </code></pre>
 <p><code>#[pure]</code> holds a body to a pure function of its arguments: no state
-(<code>count</code>, a <code>&lt;-</code> to its own bindings), no captured written binding (<code>&lt;-</code>
-target), nothing that acts on the world (<code>println</code>), no raise to a
+(<code>count</code>, a <code>let mut</code> binding of its own), no captured <code>let mut</code> binding
+(written or not), nothing that acts on the world (<code>println</code>), no raise to a
 handler, nothing async, and no callee that does any of these. <code>dbg</code> is allowed, for debugging, with a warning: a
 pure function may run more often than the program reads its result,
 so the lines it prints say how often it ran, not how often it was
@@ -4744,15 +4748,11 @@ cast or type test inside it. In <code>impl Show for i64</code>, <code>|x: self| 
 as general as its declaration, a default included. Under <code>val put: fn(self, x: 'a) -&gt; 'a</code>, a method that keeps its argument in a binding
 outside it, <code>let mut y = never(); impl Put for C { let put = |s, x| { y &lt;- x; x } }</code>, would have one type for every call, and is refused: give <code>y</code>
 a type that holds every <code>'a</code> (<code>let mut y: Any = never()</code>). A method whose
-value reads a generic binding, or a field or tuple of one (<code>let put = id</code>, <code>let put = s.g</code> over <code>let s = {g: |s, x| x}</code>), is as generic as
-that binding, as a <code>let</code> of it is. Such a method has exactly the type
-of the binding it reads: where the trait declares a wider one (<code>fn(self) -&gt; [i64, null]</code> over <code>let m = f</code> with <code>f: fn(s: i64) -&gt; i64</code>), write the
-method as a lambda, <code>let m = |s| f(s)</code>, or annotate its <code>let</code>. Any other
-value that is not a lambda (<code>(f, 1).0</code>, a call's result, a read under an
-annotation on the method's <code>let</code>) keeps the types its value has, and no
-call copies one its value fixed (a type an outer binding shares, the
-type a call made): under such a variable it is refused, and the way out
-is to write the method as a lambda.</p>
+value is a lambda or reads a generic binding (<code>let put = id</code>) is as generic as
+that binding, as an immutable <code>let</code> of it is. Any other value (a struct field
+<code>s.g</code>, a tuple element <code>(f, 1).0</code>, a call's result, a <code>let mut</code> binding) is one
+monomorphic instance, whose types all uses share: under a polymorphic method
+signature it is refused, and the way out is to write the method as a lambda.</p>
 <p><code>impl Trait for Target;</code> (no body) implements a trait whose methods
 all have defaults, and is the form an interface file uses to declare
 that the implementation provides the impl (see below).</p>
@@ -4964,8 +4964,8 @@ println({fg: red, n: 3})
 rule of the previous section). A core trait's method runs inside the
 comparison or the print, as many times as the comparison needs, a sort
 or a map lookup included, so core declares it <code>#[pure]</code>: a body that
-counts, prints, waits on a timer, or captures a written binding is a
-compile error. Direct self-dispatch inside an <code>Eq</code>, <code>Ord</code>, or <code>Display</code>
+counts, prints, waits on a timer, or captures a <code>let mut</code> binding (written
+or not) is a compile error. Direct self-dispatch inside an <code>Eq</code>, <code>Ord</code>, or <code>Display</code>
 implementation (<code>a == b</code>, <code>a &lt; b</code>, <code>"[w]"</code>) is also refused at compile
 time — compare or format the payload (<code>a.0</code>) instead (structural
 recursion on pattern-bound sub-values in <code>select</code> arms stays allowed),
@@ -5626,18 +5626,18 @@ outside every function type, as in <code>val v: Array&lt;'a&gt;</code>, would be
 that every use shares, so it is refused: declare the val at one type,
 <code>val v: Array&lt;i64&gt;</code>.</p>
 <p>The implementation must be as general as its <code>val</code>. Under <code>val f: fn(x: 'a) -&gt; 'a</code>, an implementation that keeps its argument in a binding
-outside it, <code>let y = never(); let f = |x| { y &lt;- x; x }</code>, has one type
+outside it, <code>let mut y = never(); let f = |x| { y &lt;- x; x }</code>, has one type
 for every call, and is refused: give <code>y</code> a type that holds every <code>'a</code>
-(<code>let y: Any = never()</code>), or declare <code>f</code> at one type. So is one that
+(<code>let mut y: Any = never()</code>), or declare <code>f</code> at one type. So is one that
 calls a function a call returned, <code>let k = mk(); let f = |x| k(x)</code>: the
-call's result is one instance, so write a lambda in its place, <code>let k = |x| ..</code>. So is one that something writes, <code>let f = |x| x; f &lt;- |x| x</code>,
-whose writers share one type: declare <code>f</code> at one type.</p>
+call's result is one instance, so write a lambda in its place, <code>let k = |x| ..</code>. So is a <code>let mut</code> binding (<code>let mut f = |x| x</code>), which is never
+generalized: declare <code>f</code> at one type.</p>
 <p>A <code>val</code> whose type holds a variable is generic wherever its function
 types stand: in a struct (<code>val c: {f: fn(x: 'a) -&gt; 'a}</code>), an array or a
 type alias, and with its own quantifiers written (<code>val f: fn&lt;'a: Any&gt;(..)</code>) or not; each use takes it at its own types. A function type
 with quantifiers of its own stands only as the val's whole type: inside
-its data, <code>val c: {f: fn&lt;'b: Any&gt;(x: 'b) -&gt; 'b}</code>, it is refused. A name
-that copies a generic <code>val</code> and is written locally, <code>let g = m::c; g &lt;- ..</code>, is one instance of it: what is written decides its type for every
+its data, <code>val c: {f: fn&lt;'b: Any&gt;(x: 'b) -&gt; 'b}</code>, it is refused. A
+<code>let mut</code> binding that copies a generic <code>val</code>, <code>let mut g = m::c; g &lt;- ..</code>, is one instance of it: what is written decides its type for every
 use of <code>g</code>.</p>
 <p>Direct writes (<code>&lt;-</code>) and writable references (<code>&amp;mut</code>) are restricted to
 bindings declared in the same module. A <code>val</code> exported by another module
@@ -6055,7 +6055,8 @@ checked. Nothing a signature imports is added to the module's interface:
 <code>foo::limit</code> is not defined. Signature imports grant reads only: direct writes
 (<code>&lt;-</code>) and <code>&amp;mut</code> are restricted to bindings declared in the same module, so a
 loaded body cannot write to host bindings or imported package functions. To let
-a dynamic module update host state, pass a writable reference (<code>let r = &amp;mut limit;</code> with <code>use super::r;</code>, written via <code>*r &lt;- ..</code>) or a setter function.
+a dynamic module update host state, pass a writable reference (<code>let mut limit = 10; let r = &amp;mut limit;</code> with <code>use super::r;</code>, written via <code>*r &lt;- ..</code>) or a
+setter function.
 Likewise, a dynamic module is its own trait coherence boundary: it may only
 implement a trait it declares, for a type it declares, or an <code>impl</code> explicitly
 declared in its <code>sig</code>, so it cannot attach global <code>Eq</code>, <code>Ord</code>, or <code>Display</code>
@@ -6084,8 +6085,8 @@ loading program.</p>
 decided by then: what the program left undecided is <code>_</code>, and a load that would
 decide it otherwise is refused, naming the binding to annotate, and leaves the
 program's types as they were. A loaded body that writes through a granted <code>&amp;mut</code>
-is held to its target's type. With <code>let y = never(); let r = &amp;mut y;</code> in the
-program and <code>use super::r;</code> in the <code>sig</code>, the body <code>let h = |x| { *super::r &lt;- x; x }</code> takes only <code>_</code>, so <code>val h: fn(x: 'a) -&gt; 'a</code> is refused; declare <code>let y: i64 = never()</code> and <code>val h: fn(x: i64) -&gt; i64</code>.</p>
+is held to its target's type. With <code>let mut y = never(); let r = &amp;mut y;</code> in the
+program and <code>use super::r;</code> in the <code>sig</code>, the body <code>let h = |x| { *super::r &lt;- x; x }</code> takes only <code>_</code>, so <code>val h: fn(x: 'a) -&gt; 'a</code> is refused; declare <code>let mut y: i64 = never()</code> and <code>val h: fn(x: i64) -&gt; i64</code>.</p>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="the-graphix-shell"><a class="header" href="#the-graphix-shell">The Graphix Shell</a></h1>
 <p>The Graphix shell (<code>graphix</code>) is the primary way to interact with Graphix programs. It provides both an interactive REPL for experimentation and a runtime for executing Graphix scripts. This chapter explores the shell's behavior in depth, covering topics like output handling, module resolution, and project structure.</p>
 <h2 id="running-modes"><a class="header" href="#running-modes">Running Modes</a></h2>

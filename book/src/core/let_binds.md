@@ -89,8 +89,8 @@ y <- y + 2;
 (x, y)
 ```
 
-Only `let mut` bindings (including `seq let mut`, `on let mut`, and
-`fresh let mut`) can be written directly with `<-` or taken with `&mut`.
+Only `let mut` bindings (including `seq let mut`, `seqq let mut`, `on let mut`,
+and `fresh let mut`) can be written directly with `<-` or taken with `&mut`.
 Non-`mut` `let` bindings, `let rec` bindings, function parameters, `select`
 pattern bindings, and `catch`/`with` bindings are always immutable — copy one
 into a `let mut` binding if you need local mutable state.

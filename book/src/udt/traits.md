@@ -54,8 +54,8 @@ Score::score(21)
 ```
 
 `#[pure]` holds a body to a pure function of its arguments: no state
-(`count`, a `<-` to its own bindings), no captured written binding (`<-`
-target), nothing that acts on the world (`println`), no raise to a
+(`count`, a `let mut` binding of its own), no captured `let mut` binding
+(written or not), nothing that acts on the world (`println`), no raise to a
 handler, nothing async, and no callee that does any of these. `dbg` is allowed, for debugging, with a warning: a
 pure function may run more often than the program reads its result,
 so the lines it prints say how often it ran, not how often it was
@@ -99,17 +99,11 @@ fn(self, x: 'a) -> 'a`, a method that keeps its argument in a binding
 outside it, `let mut y = never(); impl Put for C { let put = |s, x| { y <-
 x; x } }`, would have one type for every call, and is refused: give `y`
 a type that holds every `'a` (`let mut y: Any = never()`). A method whose
-value reads a generic binding, or a field or tuple of one (`let put =
-id`, `let put = s.g` over `let s = {g: |s, x| x}`), is as generic as
-that binding, as a `let` of it is. Such a method has exactly the type
-of the binding it reads: where the trait declares a wider one (`fn(self)
--> [i64, null]` over `let m = f` with `f: fn(s: i64) -> i64`), write the
-method as a lambda, `let m = |s| f(s)`, or annotate its `let`. Any other
-value that is not a lambda (`(f, 1).0`, a call's result, a read under an
-annotation on the method's `let`) keeps the types its value has, and no
-call copies one its value fixed (a type an outer binding shares, the
-type a call made): under such a variable it is refused, and the way out
-is to write the method as a lambda.
+value is a lambda or reads a generic binding (`let put = id`) is as generic as
+that binding, as an immutable `let` of it is. Any other value (a struct field
+`s.g`, a tuple element `(f, 1).0`, a call's result, a `let mut` binding) is one
+monomorphic instance, whose types all uses share: under a polymorphic method
+signature it is refused, and the way out is to write the method as a lambda.
 
 `impl Trait for Target;` (no body) implements a trait whose methods
 all have defaults, and is the form an interface file uses to declare
@@ -386,8 +380,8 @@ Outside core only an abstract type may implement a core trait (the
 rule of the previous section). A core trait's method runs inside the
 comparison or the print, as many times as the comparison needs, a sort
 or a map lookup included, so core declares it `#[pure]`: a body that
-counts, prints, waits on a timer, or captures a written binding is a
-compile error. Direct self-dispatch inside an `Eq`, `Ord`, or `Display`
+counts, prints, waits on a timer, or captures a `let mut` binding (written
+or not) is a compile error. Direct self-dispatch inside an `Eq`, `Ord`, or `Display`
 implementation (`a == b`, `a < b`, `"[w]"`) is also refused at compile
 time — compare or format the payload (`a.0`) instead (structural
 recursion on pattern-bound sub-values in `select` arms stays allowed),

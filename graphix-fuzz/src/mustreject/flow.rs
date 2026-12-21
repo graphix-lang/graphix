@@ -1260,18 +1260,34 @@ pub(super) fn retype(
     }
 }
 
+/// Root binding name of a place or parenthesized reference expression
+/// (`v`, `(v)`, `v.f`, `v[0]`, `v{"k"}`, `v.0`).
+fn place_root_name(mut e: &Expr) -> Option<String> {
+    loop {
+        e = typemorph::unparen(e);
+        match &e.kind {
+            ExprKind::Ref { name } => return Some(name.to_string()),
+            ExprKind::StructRef { source, .. }
+            | ExprKind::TupleRef { source, .. }
+            | ExprKind::ArrayRef { source, .. }
+            | ExprKind::MapRef { source, .. } => e = source,
+            _ => return None,
+        }
+    }
+}
+
 /// Whether a statement of `stmts` writes `v`: a connect to it, or a `&mut`
-/// of it.
+/// of it (through grouping parens or place projections).
 pub(crate) fn writes(stmts: &[Expr], v: &str) -> bool {
-    let is_v =
-        |e: &Expr| matches!(&e.kind, ExprKind::Ref { name } if name.to_string() == v);
     stmts.iter().any(|s| {
         s.fold(false, &mut |m, n| {
             m || match &n.kind {
                 ExprKind::Connect { name, kind: ConnectKind::Direct, .. } => {
                     name.to_string() == v
                 }
-                ExprKind::ByRef(Mutability::Mut, x) => is_v(x),
+                ExprKind::ByRef(Mutability::Mut, x) => {
+                    place_root_name(x).as_deref() == Some(v)
+                }
                 _ => false,
             }
         })
@@ -1417,7 +1433,7 @@ fn written_readers(block: &[Expr], e: &Expr) -> Vec<usize> {
     for s in block {
         s.fold((), &mut |(), n| match &n.kind {
             ExprKind::Connect { name, .. } => written.push(name.to_string()),
-            ExprKind::ByRef(Mutability::Mut, x) => written.extend(read(x)),
+            ExprKind::ByRef(Mutability::Mut, x) => written.extend(place_root_name(x)),
             _ => (),
         })
     }
@@ -1505,10 +1521,10 @@ pub(super) fn widen_through_let(
 
 /// Family 1. A generalized lambda (`let f = |..| ..`) used at two uses
 /// whose instances take different primitive first parameters is routed
-/// through a binding something writes, `let f = { let tm__0 = |..| ..; let
-/// tm__1 = &mut tm__0; tm__0 }`: a written binding is one instance, which
-/// `f` forwards, so the two uses meet in it and cannot both hold; an alias
-/// `let g = f` forwards the binding, and its value uses are among them.
+/// through a `let mut` binding written with a narrower lambda: a mutable
+/// binding is one instance, which `f` forwards, so the two uses meet in it
+/// and cannot both hold; an alias `let g = f` forwards the binding, and its
+/// value uses are among them.
 pub(super) fn mono_reuse(
     root: &Expr,
     pre: &[Expr],

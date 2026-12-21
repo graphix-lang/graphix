@@ -67,10 +67,11 @@ wake, and the seam stands a stale bottom in the store, or its readers would see 
 the sleep. For the same reason a node whose input is bottom sets its resident (`TagValue::set_bottom`)
 and never rides it. Pins: `findings/wake-stale-bottom-sep2026/`.
 
-A binding something writes keeps the value it holds at a wake (`Bind::update` holds a `<-` target back
-from a production that did not fire), and so does a target born `never()`, whose initializer's standing
-bottom is no write. At a seq step's birth (`View::Birth` / `View::Step`), by contrast, a written
-binding whose initializer is bottom resets to bottom. A kernel holds no such binding (`strict_fusion.md`). Pins:
+A `let mut` binding keeps the value it holds at a wake (`Bind::update` holds a `let mut` back
+from a production that did not fire, whether or not anything writes it), and so does a `let mut` born
+`never()`, whose initializer's standing bottom is no write. At a seq step's birth
+(`View::Birth` / `View::Step`), by contrast, a `let mut` binding whose initializer is bottom resets to
+bottom. A kernel holds no such binding (`strict_fusion.md`). Pins:
 `findings/wake-connect-target-sep2026/`, `findings/wake-mut-referent-nov2026/`.
 
 ## Builtins

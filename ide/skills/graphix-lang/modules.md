@@ -235,8 +235,8 @@ A method whose value reads a generic binding (`let put = g`) is held to
 the declaration by one instance of the binding fitting it, annotated or
 not: the binding may be more general, take more or return less (`let m =
 f` over `f: fn(s: i64) -> i64` under `-> [i64, null]`). A function a call
-returns (`mk(0)`), a struct field holding a lambda (`s.g`), and a binding
-something writes are one monomorphic instance, whose types all uses share:
+returns (`mk(0)`), a struct field holding a lambda (`s.g`), and a `let mut`
+binding are one monomorphic instance, whose types all uses share:
 one fits a declaration at one type and is refused under a variable each
 call picks, as the method's value or called by the method's lambda. So is
 a method that writes an outer binding. The refusal says "a generic function
@@ -245,8 +245,8 @@ it is bound", "a declared type variable meets a value from outside the
 definition that declares it", or, for `let put = mk(0)`, "the implementation
 writes it to a binding outside its let, which has one type all uses share".
 Write the call inside the lambda (`|s, x| mk(0)(s, x)`), a direct `let` binding
-in the function's place, a type on the written binding that holds every `'a`
-(`let y: Any`), or the declaration at one type.
+in the function's place, a type on the mutable binding that holds every `'a`
+(`let mut y: Any`), or the declaration at one type.
 
 ```graphix,cases
 ok let g = |s, x| x; trait Put { val put: fn(self, x: 'a) -> 'a = g }; impl Put for i64 {}; (Put::put(1, 1), Put::put(1, "s"))
@@ -339,10 +339,10 @@ ok trait T { val m: fn<'a: [i64, string], 'c: [i64, string], 'b: (i64, 'a), 'd: 
 
 The implementation must be as general as the val, as a method must
 (above): under `val f: fn(x: 'a) -> 'a`, `let f = |x| { y <- x; x }` over
-an outer `let y = never()` is refused (`let y: Any`, or the val at one
-type), and so is a `let f` something writes (`f <- |x| x`), a call's
-result (`let f = mk(0)`), and `let f = |x| k(x)` over a `k` something
-writes, whose type every read of `k` shares (the val at one type).
+an outer `let mut y = never()` is refused (`let mut y: Any`, or the val at one
+type), and so is a `let mut f` (`let mut f = |x| x`), a call's
+result (`let f = mk(0)`), and `let f = |x| k(x)` over a `let mut k`, whose
+type every read of `k` shares (the val at one type).
 
 A `val`'s type variable stands only inside a function type, where each
 use picks it: `val v: Array<'a>` is refused (declare it at one type,
@@ -354,16 +354,10 @@ are restricted to bindings declared in the same module: a `val` exported
 by another module is read-only unless it exports a `&mut T` (written via
 `*m::v <- ..`) or a setter function. The same rule governs a dynamic
 module's `sig` imports (`use super::x`, `use str::trim`): imports grant
-reads only; pass a `&mut` or a setter to grant writes. `let g = m::c; g
-<- ..` copies `m::c` into a local binding of the current module, making
-`g` one instance of the val, which the write decides for every use of
+reads only; pass a `&mut` or a setter to grant writes. `let mut g = m::c; g
+<- ..` copies `m::c` into a local mutable binding of the current module,
+making `g` one instance of the val, which the write decides for every use of
 `g`. A dynamic module's `sig` is an interface, so one line shows these:
-
-<!-- CR claude for claude: [doc-drift/low] The `ok` case below whose source
-is "let x = 1; let v = &mut x" passes only because the check does not
-compile a dynamic body: run, the load fails ("binding is not declared
-`mut`") and `*m::v <- 2` never lands. Write `let mut x` in the source.
-probe: design/review-2026-12-21/repro/rev1221-12.gx (rev1221-12) -->
 
 ```graphix,cases
 ok let st = mod m dynamic { sig { val x: [i64, null] }; source "let x = 3" }; m::x$ + 1
@@ -372,7 +366,7 @@ no "declare the val at one type" let st = mod m dynamic { sig { val c: {f: fn(x:
 ok let st = mod m dynamic { sig { val c: {f: fn(x: 'a) -> 'a} }; source "let c = {f: |x| x}" }; (m::c.f(1), m::c.f("s"))
 no "belongs to module m, not this module" let st = mod m dynamic { sig { val f: fn(x: 'a) -> 'a }; source "let f = |x| x" }; m::f <- |x| x; st
 no "belongs to module m, not this module" let st = mod m dynamic { sig { val c: {f: fn(x: 'a) -> 'a, n: i64} }; source "let c = {f: |x| x, n: 1}" }; let r = &mut m::c.n; st
-ok let st = mod m dynamic { sig { val v: &mut i64 }; source "let x = 1; let v = &mut x" }; *m::v <- 2; st
+ok let st = mod m dynamic { sig { val v: &mut i64 }; source "let mut x = 1; let v = &mut x" }; *m::v <- 2; st
 no "belongs to module str, not this module" str::trim <- |s: string| s; 0
 no "i64 does not contain string" let st = mod m dynamic { sig { val c: {f: fn(x: 'a) -> 'a} }; source "let c = {f: |x| x}" }; let mut g = m::c; g <- {f: |x: i64| x}; g.f("s")
 ```

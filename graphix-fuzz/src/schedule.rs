@@ -3,14 +3,14 @@
 //!
 //! ```text
 //! // schedule-v1: cap=64 events=512; in0=i64:3 in1=f64:1.5; in0=i64:4
-//! { let acc = 0; acc <- in0 ~ (acc + in0); acc }
+//! { let mut acc = 0; acc <- in0 ~ (acc + in0); acc }
 //! ```
 //!
 //! Sections are `;`-separated: the trace caps first (schedule data, so
 //! every mode runs under identical budgets), then one section per epoch
 //! of simultaneous `name=type:literal` injections. No header means a
 //! single-burst program with default caps. The driver declares each
-//! input in the `inputs` module as `let in0: i64 = i64:0; in0 <-
+//! input in the `inputs` module as `let mut in0: i64 = i64:0; in0 <-
 //! never(i64:0);` (the `<-` keeps the binding unstable so fusion binds a
 //! kernel input); epoch 0 observes the canonical default.
 

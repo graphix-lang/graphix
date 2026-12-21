@@ -199,8 +199,8 @@ impl Score for i64 { let score = |x| x * 2 };
 Score::score(21)
 </code></pre>
 <p><code>#[pure]</code> holds a body to a pure function of its arguments: no state
-(<code>count</code>, a <code>&lt;-</code> to its own bindings), no captured written binding (<code>&lt;-</code>
-target), nothing that acts on the world (<code>println</code>), no raise to a
+(<code>count</code>, a <code>let mut</code> binding of its own), no captured <code>let mut</code> binding
+(written or not), nothing that acts on the world (<code>println</code>), no raise to a
 handler, nothing async, and no callee that does any of these. <code>dbg</code> is allowed, for debugging, with a warning: a
 pure function may run more often than the program reads its result,
 so the lines it prints say how often it ran, not how often it was
@@ -234,15 +234,11 @@ cast or type test inside it. In <code>impl Show for i64</code>, <code>|x: self| 
 as general as its declaration, a default included. Under <code>val put: fn(self, x: 'a) -&gt; 'a</code>, a method that keeps its argument in a binding
 outside it, <code>let mut y = never(); impl Put for C { let put = |s, x| { y &lt;- x; x } }</code>, would have one type for every call, and is refused: give <code>y</code>
 a type that holds every <code>'a</code> (<code>let mut y: Any = never()</code>). A method whose
-value reads a generic binding, or a field or tuple of one (<code>let put = id</code>, <code>let put = s.g</code> over <code>let s = {g: |s, x| x}</code>), is as generic as
-that binding, as a <code>let</code> of it is. Such a method has exactly the type
-of the binding it reads: where the trait declares a wider one (<code>fn(self) -&gt; [i64, null]</code> over <code>let m = f</code> with <code>f: fn(s: i64) -&gt; i64</code>), write the
-method as a lambda, <code>let m = |s| f(s)</code>, or annotate its <code>let</code>. Any other
-value that is not a lambda (<code>(f, 1).0</code>, a call's result, a read under an
-annotation on the method's <code>let</code>) keeps the types its value has, and no
-call copies one its value fixed (a type an outer binding shares, the
-type a call made): under such a variable it is refused, and the way out
-is to write the method as a lambda.</p>
+value is a lambda or reads a generic binding (<code>let put = id</code>) is as generic as
+that binding, as an immutable <code>let</code> of it is. Any other value (a struct field
+<code>s.g</code>, a tuple element <code>(f, 1).0</code>, a call's result, a <code>let mut</code> binding) is one
+monomorphic instance, whose types all uses share: under a polymorphic method
+signature it is refused, and the way out is to write the method as a lambda.</p>
 <p><code>impl Trait for Target;</code> (no body) implements a trait whose methods
 all have defaults, and is the form an interface file uses to declare
 that the implementation provides the impl (see below).</p>
@@ -454,8 +450,8 @@ println({fg: red, n: 3})
 rule of the previous section). A core trait's method runs inside the
 comparison or the print, as many times as the comparison needs, a sort
 or a map lookup included, so core declares it <code>#[pure]</code>: a body that
-counts, prints, waits on a timer, or captures a written binding is a
-compile error. Direct self-dispatch inside an <code>Eq</code>, <code>Ord</code>, or <code>Display</code>
+counts, prints, waits on a timer, or captures a <code>let mut</code> binding (written
+or not) is a compile error. Direct self-dispatch inside an <code>Eq</code>, <code>Ord</code>, or <code>Display</code>
 implementation (<code>a == b</code>, <code>a &lt; b</code>, <code>"[w]"</code>) is also refused at compile
 time — compare or format the payload (<code>a.0</code>) instead (structural
 recursion on pattern-bound sub-values in <code>select</code> arms stays allowed),

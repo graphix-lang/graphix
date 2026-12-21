@@ -410,8 +410,8 @@ compiles — is the test for that, pinned in the gate by
 ## Units of work
 
 A unit (a module body, a statement, an instance) compiles in a fork of
-the `CompileCtx`: the `Env`, the registries, `bind_to_lambda` and
-`mut_binds` are tracked maps/sets a join merges; the deferred
+the `CompileCtx`: the `Env`, the registries, and `bind_to_lambda` are
+tracked maps/sets a join merges; the deferred
 outputs (`pending_imports`, `pending_names`,
 `attr_*`, `def_assertions`, the recorded refs and discards) start empty
 in the fork and the join appends them; the resolution scratch
