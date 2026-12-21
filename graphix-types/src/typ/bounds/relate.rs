@@ -365,6 +365,16 @@ pub(super) fn stands_for(env: &Env, t: &Type) -> Result<Type> {
 /// ground fast paths from bypassing `fn_below`'s refusal of higher-order
 /// defaulted labels while amortizing typedef-chain walks to O(1) per def.
 impl Solving {
+    fn allow_fast(&mut self, env: &Env, t: &Type) -> bool {
+        self.deriving || self.decl_sig || !self.has_default_label(env, t)
+    }
+
+    fn allow_fast_pair(&mut self, env: &Env, a: &Type, b: &Type) -> bool {
+        self.deriving
+            || self.decl_sig
+            || (!self.has_default_label(env, a) && !self.has_default_label(env, b))
+    }
+
     fn has_default_label(&mut self, env: &Env, t: &Type) -> bool {
         match t {
             Type::Primitive(_)
@@ -1614,12 +1624,7 @@ impl SubMode for Solving {
             }
         }
         debug(|| format!("relate {a} <= {b}{}", traced_cells(&[a, b])));
-        if one_node(a, b)
-            && (self.deriving
-                || self.decl_sig
-                || self.unfolding.is_empty()
-                || !self.has_default_label(env, a))
-        {
+        if one_node(a, b) && (self.unfolding.is_empty() || self.allow_fast(env, a)) {
             self.track_open_non_generic(a);
             return Ok(Some(()));
         }
@@ -1670,8 +1675,7 @@ impl SubMode for Solving {
             && !self.decl_sig
             && !a.has_unbound()
             && !b.has_unbound()
-            && (self.deriving
-                || (!self.has_default_label(env, a) && !self.has_default_label(env, b)))
+            && self.allow_fast_pair(env, a, b)
         {
             return match sub::holds(env, b, a)? {
                 true => Ok(Some(())),
@@ -1705,11 +1709,7 @@ impl SubMode for Solving {
                 }
                 let mut xs_rem: SmallVec<[Type; 4]> = SmallVec::new();
                 for x in xs.iter().map(shallow) {
-                    if ys_seen.contains(&x)
-                        && (self.deriving
-                            || self.decl_sig
-                            || !self.has_default_label(env, &x))
-                    {
+                    if ys_seen.contains(&x) && self.allow_fast(env, &x) {
                         self.track_open_non_generic(&x);
                     } else {
                         xs_rem.push(x);
@@ -1798,9 +1798,7 @@ impl SubMode for Solving {
                         x => {
                             let is_ref = matches!(x, Type::Ref(_));
                             let sx = stood(x);
-                            let allow_fast = self.deriving
-                                || self.decl_sig
-                                || !self.has_default_label(env, x);
+                            let allow_fast = self.allow_fast(env, x);
                             if allow_fast
                                 && ((is_ref && seen.contains(x))
                                     || shapes.contains(&shallow(&sx)))
@@ -1834,11 +1832,7 @@ impl SubMode for Solving {
             }
             let mut xs_rem: SmallVec<[Type; 4]> = SmallVec::new();
             for x in xs.iter().map(shallow) {
-                if ys_seen.contains(&x)
-                    && (self.deriving
-                        || self.decl_sig
-                        || !self.has_default_label(env, &x))
-                {
+                if ys_seen.contains(&x) && self.allow_fast(env, &x) {
                     self.track_open_non_generic(&x);
                 } else {
                     xs_rem.push(x);
@@ -1879,11 +1873,7 @@ impl SubMode for Solving {
                     }
                     other => expanded.contains(other),
                 };
-                if direct
-                    && (self.deriving
-                        || self.decl_sig
-                        || !self.has_default_label(env, &x))
-                {
+                if direct && self.allow_fast(env, &x) {
                     self.track_open_non_generic(&x);
                 } else {
                     self.relate_sub(env, &x, b)?;
@@ -2016,9 +2006,7 @@ impl SubMode for Solving {
         let primitive = |bit: Typ| {
             members.iter().any(|m| matches!(m, Type::Primitive(p) if p.contains(bit)))
         };
-        let allow_fast = self.deriving
-            || self.decl_sig
-            || (!self.has_default_label(env, a) && !self.has_default_label(env, b));
+        let allow_fast = self.allow_fast_pair(env, a, b);
         if (allow_fast && members_set.contains(a))
             || members.iter().any(|m| matches!(m, Type::Any))
             || (matches!(a, Type::Error(_)) && primitive(Typ::Error))
@@ -2146,9 +2134,7 @@ impl SubMode for Solving {
 
     fn unfolded(&mut self, env: &Env, a: &Type, b: &Type) -> SubResult {
         if let (Type::Ref(ra), Type::Ref(rb)) = (a, b) {
-            let allow_fast = self.deriving
-                || self.decl_sig
-                || (!self.has_default_label(env, a) && !self.has_default_label(env, b));
+            let allow_fast = self.allow_fast_pair(env, a, b);
             let prev_decl = self.decl_sig;
             let matched = sub::unfolded_variance(self, env, ra, rb, false)?.is_some();
             if matched && allow_fast {

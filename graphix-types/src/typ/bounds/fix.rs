@@ -2,9 +2,9 @@ use super::generalize::negative_cells;
 use super::uses::{shaped, strippable};
 use super::{
     Asked, CallRole, Cells, Comparison, HeldBack, Kept, Left, Pending, Polarity, Solving,
-    Use, cells_of, copied_formal, debug, decided, deep, demanded, feeders, fixes,
-    flowing, is_predicate, known, made_by_type, open, open_cells, placed, quantified,
-    reads_type,
+    Use, cells_of, collect_negative_open, copied_formal, debug, decided, deep, demanded,
+    feeders, fixes, flowing, inflow_cells, is_predicate, known, made_by_type, open,
+    open_cells, outflow_cells, placed, quantified, reads_type,
     relate::{join_flows, stands_for, within_no_error},
     shallow, singleton, takes, traced_cells, use_outs, uses, with,
 };
@@ -617,13 +617,7 @@ impl Solving {
                     continue;
                 }
                 fed.entry(v.cell_addr()).or_default().push(key);
-                for u in v.cell_upper().iter() {
-                    negative_cells(u, false, &mut work);
-                }
-                work.extend(known(&v, |k| k.sinks.clone()));
-                if let Some(targets) = lower_into.get(&v.cell_addr()) {
-                    work.extend(targets.iter().cloned());
-                }
+                outflow_cells(&v, Some(&lower_into), false, &mut work);
                 for (u, _, _) in uses(&v).iter() {
                     match u {
                         Use::Field { out, write: true, .. }
@@ -1056,11 +1050,7 @@ impl Solving {
                     continue;
                 }
                 next.clear();
-                for u in v.cell_upper().iter() {
-                    negative_cells(u, false, &mut next);
-                }
-                next.extend(known(&v, |k| k.sinks.clone()));
-                uses(&v).iter().for_each(|(u, _, _)| next.extend(use_outs(u)));
+                outflow_cells(&v, None, true, &mut next);
                 for u in next.drain(..) {
                     if u.is_open() && !fixed_singleton(&u) && waiting.insert(&u) {
                         work.push(u);
@@ -1078,13 +1068,7 @@ impl Solving {
                     continue;
                 }
                 next.clear();
-                for u in v.cell_upper().iter() {
-                    negative_cells(u, false, &mut next);
-                }
-                next.extend(known(&v, |k| k.sinks.clone()));
-                if let Some(targets) = lower_into.get(&v.cell_addr()) {
-                    next.extend(targets.iter().cloned());
-                }
+                outflow_cells(&v, Some(&lower_into), false, &mut next);
                 for u in next.drain(..) {
                     if u.is_open() && !fixed_singleton(&u) && waiting.insert(&u) {
                         work.push(u);
@@ -1095,11 +1079,31 @@ impl Solving {
         waiting
     }
 
-    /// Settle already-decided, non-written, positive open cells of a captured
-    /// outer binding `t` (such as `let n = 1 + 2` or `let xs = [1, 2]`) so a
-    /// closure capturing `t` stays polymorphic when `t`'s type is already
-    /// determined. Returns `true` if `t` now has no open non-generic cells at
-    /// `max_depth` or shallower.
+    /// Record every open non-generic cell appearing in a negative (parameter or
+    /// `&mut`) position inside the lower bounds of any live open cell at
+    /// `max_depth` or shallower, catching even shadowed bindings whose cells
+    /// remain live in the solver.
+    pub fn collect_open_negative_cells(&self, max_depth: u32, out: &mut AHashSet<usize>) {
+        for c in self.cells.iter() {
+            if !c.is_open()
+                || quantified(c)
+                || c.level().is_generic()
+                || c.level().depth() > max_depth
+            {
+                continue;
+            }
+            for l in c.cell_lower().iter() {
+                collect_negative_open(l, out);
+            }
+        }
+    }
+
+    /// Settle already-decided, non-written, zero-pending positive open cells
+    /// of a captured outer binding `t` (such as `let n = 1 + 2` or
+    /// `let xs = [1, 2]`) so a closure capturing `t` stays polymorphic when
+    /// `t`'s type is already determined. Captures still fed by pending selects,
+    /// strips, written bindings, or open negative cells stay unsettled so the
+    /// capture gate asks for an explicit annotation.
     pub fn try_settle_captured(
         &mut self,
         env: &Env,
@@ -1118,112 +1122,26 @@ impl Solving {
         if !neg.is_empty() {
             return Ok(false);
         }
-        let check_upstream = |starts: &[TVar],
-                              waiting: &Cells,
-                              allow_routed: bool|
-         -> (bool, LPooled<AHashSet<usize>>) {
-            let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
-            let mut work: SmallVec<[TVar; 8]> = starts.iter().cloned().collect();
-            let mut ok = true;
-            while let Some(u) = work.pop() {
-                if !u.is_open()
-                    || quantified(&u)
-                    || u.level().is_generic()
-                    || !seen.insert(u.cell_addr())
-                {
-                    continue;
-                }
-                if u.level().depth() > max_depth
-                    || written_cells.contains(&u.cell_addr())
-                    || !decided(&u)
-                    || waiting.has(&u)
-                    || uses(&u).iter().any(|(us, met, _)| {
-                        !met && !(allow_routed && matches!(us, Use::Routed(..)))
-                    })
-                {
-                    ok = false;
-                }
-                let mut below: SmallVec<[TVar; 4]> = SmallVec::new();
-                u.cell_lower().iter().for_each(|l| cells_of(l, false, &mut below));
-                work.extend(below);
-                work.extend(feeders(&u));
-                work.extend(known(&u, |k| k.from.clone()));
-            }
-            (ok, seen)
-        };
-        loop {
-            let waiting = self.waiting_cells_with(env, 0, true, Some(written_cells));
-            let (ready, needed) = check_upstream(&roots, &waiting, false);
-            if ready {
-                break;
-            }
-            let mut progress = false;
-            for id in 0..self.selects.len() {
-                if self.selects[id].waiting.is_empty() && self.select_ins(id).is_empty() {
-                    continue;
-                }
-                if !self.select_cells(id).iter().any(|v| needed.contains(&v.cell_addr()))
-                {
-                    continue;
-                }
-                let ins = self.select_ins(id);
-                if ins.is_empty() {
-                    continue;
-                }
-                let (ins_ok, _) = check_upstream(&ins, &waiting, true);
-                if !ins_ok {
-                    continue;
-                }
-                let mut moved = false;
-                for v in ins.iter() {
-                    if v.is_open() {
-                        self.fix(env, v)?;
-                        moved |= v.is_bound();
-                    }
-                }
-                let sid = id;
-                moved |=
-                    self.select_waiting(env, &|_, cur, _| cur == sid, &|_, _| false)?;
-                if moved {
-                    progress = true;
-                    break;
-                }
-            }
-            if progress {
+        let waiting = self.waiting_cells_with(env, 0, true, Some(written_cells));
+        let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut work: SmallVec<[TVar; 4]> = roots.iter().cloned().collect();
+        while let Some(u) = work.pop() {
+            if !u.is_open()
+                || quantified(&u)
+                || u.level().is_generic()
+                || !seen.insert(u.cell_addr())
+            {
                 continue;
             }
-            for i in (0..self.strips.len()).rev() {
-                let (operand, out, raised, extends, made) = self.strips[i].clone();
-                if operand.has_scheme() {
-                    continue;
-                }
-                let blocks = open_cells(&out)
-                    .into_iter()
-                    .chain(raised.iter().flat_map(open_cells))
-                    .any(|v| needed.contains(&v.cell_addr()));
-                if !blocks {
-                    continue;
-                }
-                let ins = open_cells(&operand);
-                if ins.is_empty() {
-                    continue;
-                }
-                let (ins_ok, _) = check_upstream(&ins, &waiting, false);
-                if !ins_ok {
-                    continue;
-                }
-                self.strips.swap_remove(i);
-                for v in ins.iter() {
-                    self.fix(env, v)?;
-                }
-                self.stripped(env, &deep(&operand), &out, &raised, &extends, 0)
-                    .map_err(|e| placed(&made, e))?;
-                progress = true;
-                break;
-            }
-            if !progress {
+            if u.level().depth() > max_depth
+                || written_cells.contains(&u.cell_addr())
+                || !decided(&u)
+                || waiting.has(&u)
+                || uses(&u).iter().any(|(_, met, _)| !met)
+            {
                 return Ok(false);
             }
+            inflow_cells(&u, true, true, &mut work);
         }
         for v in roots {
             if v.is_open()
@@ -2183,10 +2101,10 @@ impl Solving {
     }
 
     /// Whether `u` is a `reads_type` cell or transitively fed by one through
-    /// open, unfixed lower-bound relays at `min` or deeper.
+    /// open, unfixed head-level inflows at `min` or deeper.
     fn reaches_reads_type(&self, u: &TVar, min: u32) -> bool {
         let mut seen: SmallVec<[usize; 8]> = SmallVec::new();
-        let mut work: SmallVec<[TVar; 8]> = SmallVec::from_iter([u.clone()]);
+        let mut work: SmallVec<[TVar; 4]> = SmallVec::from_iter([u.clone()]);
         while let Some(w) = work.pop() {
             if !w.is_open()
                 || quantified(&w)
@@ -2200,16 +2118,7 @@ impl Solving {
             if reads_type(&w) {
                 return true;
             }
-            for l in w.cell_lower().iter() {
-                if let Some(prev) = open(&shallow(l)) {
-                    work.push(prev.clone());
-                }
-            }
-            for f in feeders(&w) {
-                if !quantified(&f) {
-                    work.push(f);
-                }
-            }
+            inflow_cells(&w, false, false, &mut work);
         }
         false
     }

@@ -1620,6 +1620,23 @@ fn instance_cells(
         .ok()
 }
 
+/// Debug audit verifying that `bounds::instance` derives the same static
+/// call signature `InstanceTypes::copied` accepted from live `typecheck0`
+/// copies, without building a `GroundInstance` cache entry.
+#[cfg(debug_assertions)]
+pub(super) fn audit_derive(
+    ctx: &CompileCtx,
+    def: &TypArc<FnType>,
+    instance: &TypArc<FnType>,
+) -> Result<()> {
+    match instance_cells(ctx, def, instance, &[]) {
+        Some(_) => Ok(()),
+        None => crate::format_with_flags(crate::PrintFlag::DerefTVars, || {
+            bail!("an instance at {instance} of a definition typed {def}")
+        }),
+    }
+}
+
 /// Resolve `v` through `known`, following `TVar` binding chains (e.g.
 /// contracted pass-through cells) so each hop checks `known`.
 fn rename_tvar(known: &AHashMap<usize, TVar>, v: &TVar) -> TVar {

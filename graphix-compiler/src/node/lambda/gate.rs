@@ -110,16 +110,21 @@ pub(in crate::node) fn open_outer_capture(
     }
     let mut written_cells: LPooled<AHashSet<usize>> = LPooled::take();
     for id in ctx.connect_targets.iter() {
-        if let Some(b) = ctx.env.by_id.get(id)
-            && !b.typ.is_tvar_free()
+        for alias in
+            std::iter::once(*id).chain(ctx.static_callees.variable(*id).iter().copied())
         {
-            for c in bounds::cells_in(&b.typ) {
-                if !c.level().is_generic() {
-                    written_cells.insert(c.cell_addr());
+            if let Some(b) = ctx.env.by_id.get(&alias)
+                && !b.typ.is_tvar_free()
+            {
+                for c in bounds::cells_in(&b.typ) {
+                    if !c.level().is_generic() {
+                        written_cells.insert(c.cell_addr());
+                    }
                 }
             }
         }
     }
+    solving(|s| s.collect_open_negative_cells(depth, &mut written_cells));
     for dir in Path::dirnames(&def.scope.lexical.0) {
         if let Some(binds) = def.env.binds.get(dir) {
             for (_, id) in binds.into_iter() {

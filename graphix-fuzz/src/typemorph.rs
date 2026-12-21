@@ -350,7 +350,7 @@ pub(crate) fn probes_with_types(
             if b.rec || b.typ.is_some() || open_value(&b.value) || leaks_binds(&b.value) {
                 continue;
             }
-            if judged_at_calls(&b.value) || named_generic_lambda(&b.value) {
+            if judged_at_calls(&b.value) || direct_lambda(&b.value).is_some() {
                 continue;
             }
             let StructurePattern::Bind(name) = &b.pattern else { continue };
@@ -400,11 +400,6 @@ pub(crate) fn probes_with_types(
             ) else {
                 continue;
             };
-            if matches!(direct_lambda(&b.value), Some(_))
-                && types.is_some_and(|t| t.declared_has_named_var(&pre[gi]))
-            {
-                continue;
-            }
             let under = |k: fn(&ExprKind) -> bool| {
                 (0..gi).any(|j| k(&pre[j].kind) && gi < j + sizes[j])
             };
@@ -831,30 +826,6 @@ fn direct_lambda(mut e: &Expr) -> Option<&LambdaExpr> {
             _ => return None,
         }
     }
-}
-
-/// Whether `e` is a direct lambda declaring explicit type variables or
-/// constraints, which cannot be generalized once inlined into an unnamed
-/// position.
-fn named_generic_lambda(e: &Expr) -> bool {
-    let Some(l) = direct_lambda(e) else { return false };
-    if !l.constraints.is_empty() {
-        return true;
-    }
-    fn has_param(t: &Type) -> bool {
-        match t {
-            Type::Param(_) => true,
-            _ => {
-                let mut hit = false;
-                t.for_each_child(&mut |c| hit = hit || has_param(c));
-                hit
-            }
-        }
-    }
-    l.args.iter().any(|a| a.constraint.as_ref().is_some_and(has_param))
-        || l.vargs.as_ref().is_some_and(|v| v.as_ref().is_some_and(has_param))
-        || l.rtype.as_ref().is_some_and(has_param)
-        || l.throws.as_ref().is_some_and(has_param)
 }
 
 /// `e` under any parentheses.

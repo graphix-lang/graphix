@@ -489,7 +489,7 @@ fn await_and_seq_declarations_respected() {
 }
 
 #[test]
-fn let_inline_skips_declared_generic_lambdas() {
+fn let_inline_skips_direct_lambdas() {
     let explicit_tv = "{ let f = 'a: Any |x: 'a| x; let v = 1; f(v) }";
     assert!(
         bodies(explicit_tv, TmKind::LetInline).iter().all(|b| b.contains("let f =")),
@@ -499,6 +499,11 @@ fn let_inline_skips_declared_generic_lambdas() {
     assert!(
         bodies(param_tv, TmKind::LetInline).iter().all(|b| b.contains("let f =")),
         "let-inline must not inline a lambda with explicit parameter type variable"
+    );
+    let concrete_lam = "{ let f = |v5: i64| select v5 { 0 => true, _ => false }; let v6 = select f(1) { bool as n => n }; let v12 = 'c: Any |g: fn(x: 'c) -> 'c| select v6 { true => g, false => null }; v12 }";
+    assert!(
+        bodies(concrete_lam, TmKind::LetInline).iter().all(|b| b.contains("let f =")),
+        "let-inline must not turn a closed named let lambda into an unclosed inline lambda"
     );
 }
 

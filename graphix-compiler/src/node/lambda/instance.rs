@@ -550,6 +550,15 @@ impl GXLambda {
         let (typing, types) = match typing {
             Typing::Prepared(b) => {
                 let (table, def, types) = *b;
+                #[cfg(debug_assertions)]
+                if !typ.has_unbound() {
+                    if let Err(e) = super::table::audit_derive(ctx, &def, &typ) {
+                        panic!(
+                            "BUG: InstanceTypes::copied succeeded but bounds::instance \
+                             failed for {id:?}: {e:#}"
+                        );
+                    }
+                }
                 (Typing::Substituted(table, def), Some(types))
             }
             typing => {

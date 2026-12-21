@@ -1399,3 +1399,32 @@ fn quantify_fed_and_seal_closure_leave_no_leaked_def_cells() {
     s.finish(&env).unwrap();
     assert_eq!(fixed(&callee), "_");
 }
+
+#[test]
+fn inflow_walks_follow_feeders_for_negative_open_and_fed_by_any() {
+    use super::{collect_negative_open, fed_by_any, known_mut};
+    use ahash::AHashSet;
+
+    let (env, _) = typed(&[], "null");
+    let (param, tparam) = var_at("p", 0);
+    let (src, tsrc) = var_at("src", 0);
+    let (dst, tdst) = var_at("dst", 0);
+    let fn_ty = over(&env, "fn(x: 'p) -> i64", &[("p", &tparam)]);
+    src.write_cell(|c| c.lower.push(fn_ty));
+    known_mut(&dst, |k| k.feeders.push(src.clone()));
+
+    let mut neg = AHashSet::default();
+    collect_negative_open(&tdst, &mut neg);
+    assert!(
+        neg.contains(&param.cell_addr()),
+        "collect_negative_open must follow cross-depth feeders to find negative open cells"
+    );
+    assert!(
+        fed_by_any(&tdst, |addr| addr == src.cell_addr()),
+        "fed_by_any must follow cross-depth feeders"
+    );
+    assert!(
+        !fed_by_any(&tsrc, |addr| addr == dst.cell_addr()),
+        "fed_by_any must remain directed (upstream only)"
+    );
+}

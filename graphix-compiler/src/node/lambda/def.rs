@@ -1175,12 +1175,16 @@ impl LambdaDef {
                 })
             }
             DefBody::BuiltIn(name) => {
-                let init = match ctx.registry.builtins.get(&**name).map(|b| b.init) {
-                    Some(init) => init,
-                    None if ctx.env.ide.is_lsp() => UnknownBuiltIn::init as _,
+                let (init, arity) = match ctx.registry.builtins.get(&**name) {
+                    Some(b) => (b.init, b.arity),
+                    None if ctx.env.ide.is_lsp() => (UnknownBuiltIn::init as _, None),
                     None => bail!("unknown builtin function {name}"),
                 };
                 let typ = instance_type(ctx, mode, &def_typ)?;
+                debug_assert!(
+                    arity.is_none_or(|a| a.matches_fn(&typ)),
+                    "builtin {name} instantiated with mismatched arity: typ={typ}, arity={arity:?}"
+                );
                 let resolved = match mode {
                     BindMode::Definition => None,
                     BindMode::Static { .. } | BindMode::Dynamic(..) => Some(&*typ),

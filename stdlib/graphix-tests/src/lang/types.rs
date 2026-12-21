@@ -20449,7 +20449,7 @@ run!(
 );
 
 run!(
-    generic_capture_settles_inline_lambda_select,
+    generic_capture_refuses_pending_inline_lambda_select,
     r#"{
     let v6 = select (|v5: i64| select v5 { 0 => true, _ => error(false) })(1) {
         error as _ => (!false),
@@ -20458,13 +20458,28 @@ run!(
     let v12 = 'c: Any |f: fn(x: 'c) -> 'c| select (false || v6) { true => f, false => null };
     select v12(|x: i64| x + 1) { null as _ => 0, g => g(41) }
 }"#,
-    prints("i64:42")
+    refused("a generic function cannot capture `v6`");
+    FuseExpect::None
 );
 
 run!(
-    generic_capture_settles_nested_select,
+    generic_capture_refuses_pending_nested_select,
     r#"{
     let v6 = select (select 1 { 0 => true, _ => error(false) }) {
+        error as _ => (!false),
+        bool as n => n
+    };
+    let v12 = 'c: Any |f: fn(x: 'c) -> 'c| select (false || v6) { true => f, false => null };
+    select v12(|x: i64| x + 1) { null as _ => 0, g => g(41) }
+}"#,
+    refused("a generic function cannot capture `v6`");
+    FuseExpect::None
+);
+
+run!(
+    generic_capture_accepts_annotated_nested_select,
+    r#"{
+    let v6: bool = select (|v5: i64| select v5 { 0 => true, _ => error(false) })(1) {
         error as _ => (!false),
         bool as n => n
     };

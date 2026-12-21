@@ -569,7 +569,7 @@ trace	soak-dec06a-dec2026/05_collection_app_upper_bounds_meetable.gx
 trace	soak-dec06c-dec2026/01_closing_scheme_cell_through_strip_mut_ref.gx
 trace	soak-dec06c-dec2026/02_instance_above_primitive_supertype.gx
 reject	N: an unnamed lambda cannot be generic (trait bound on parameter `c`): bind the lambda with `let`, or write a concrete type	soak-dec06c-dec2026/03_take_row_through_collection_app.gx
-reject	N: cannot compare iN with fn(n: '_N) -> '_N: neither type holds the other, so the two are never equal	soak-dec06c-dec2026/04_deferred_kinds_apart_comparison.gx
+reject	N: cannot compare iN with fn(n: iN) -> iN: neither type holds the other, so the two are never equal	soak-dec06c-dec2026/04_deferred_kinds_apart_comparison.gx
 trace	soak-dec06c-dec2026/05_collection_async_does_not_taint_sync.gx
 trace	soak-dec07a-dec2026/01_escaped_closure_arena_dep.gx
 trace	soak-dec07a-dec2026/02_failed_dynamic_module_earlier_epoch_write.gx
@@ -626,7 +626,7 @@ trace	soak-dec19c/00_scheme_slot_addr_aba_dynamic_bind.gx
 trace	soak-dec19c/01_scheme_slot_addr_aba_jit_return_tag.gx
 trace	soak-dec19d/00_vacuous_union_bottom_array_instance.gx
 trace	soak-dec19d/01_waiting_list_elem_lower_into.gx
-trace	soak-dec19d/02_capture_inline_lambda_select_pending.gx
+reject	N: a generic function cannot capture `vN` whose type is not yet decided: annotate `vN` where it is bound	soak-dec19d/02_capture_inline_lambda_select_pending.gx
 trace	soak-dec20a/00_written_formal_byref_not_fused.gx
 trace	soak-dec20a/01_capture_ref_of_written_array_elem.gx
 trace	soak-dec20a/02_trace_cap_stops_past_cap_recursion.gx

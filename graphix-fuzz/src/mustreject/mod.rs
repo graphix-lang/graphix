@@ -313,35 +313,6 @@ impl TypeMap {
     pub(crate) fn is_poly_ref(&self, e: &Expr) -> bool {
         self.entry(typemorph::unparen(e)).is_some_and(|x| x.poly_ref)
     }
-
-    /// Whether the declared binding `r` names has any named (non-`_`) type
-    /// variable, rigid variable, or scheme slot (explicit `'a` or trait-bound
-    /// `#param` that cannot be generalized on an unnamed lambda).
-    pub(crate) fn declared_has_named_var(&self, r: &Expr) -> bool {
-        let Some(ft) = self.declared(r) else { return false };
-        fn walk(t: &Type, seen: &mut ahash::AHashSet<usize>) -> bool {
-            match t {
-                Type::Param(_) => true,
-                Type::TVar(tv) => {
-                    !tv.name.starts_with('_')
-                        || (seen.insert(tv.cell_addr())
-                            && tv.binding().is_some_and(|b| walk(&b, seen)))
-                }
-                Type::Rigid(r) => !r.name().starts_with('_'),
-                Type::Scheme(sr) => !sr.name().starts_with('_'),
-                _ => {
-                    let mut hit = false;
-                    t.for_each_child(&mut |c| hit = hit || walk(c, seen));
-                    hit
-                }
-            }
-        }
-        let mut seen = ahash::AHashSet::default();
-        ft.args.iter().any(|a| walk(&a.typ, &mut seen))
-            || ft.vargs.as_ref().is_some_and(|v| walk(v, &mut seen))
-            || walk(&ft.rtype, &mut seen)
-            || walk(&ft.throws, &mut seen)
-    }
 }
 
 /// Whether `t` is a function type whose return holds an open cell that no

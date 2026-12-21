@@ -953,8 +953,8 @@ pub struct Solving {
     /// variable is to fit: one met again among its own bounds adds none.
     through: SmallVec<[usize; 4]>,
     /// An instance's signature is met with its definition's ([`instance`]):
-    /// a typedef application in it is the definition's with each argument
-    /// what the instance made of it.
+    /// skips `made`/unused-type refusals and relaxes already-checked higher-order
+    /// default-label guards, resolving any ambiguous union witness left in `held`.
     deriving: bool,
     /// The labels the derived instance's call leaves out, whose defaults it
     /// passes.
@@ -1494,8 +1494,8 @@ pub fn has_open_cell_at_or_below(t: &Type, max_depth: u32) -> bool {
 }
 
 /// Record every open non-generic cell appearing in a negative (parameter or
-/// `&mut`) position of `t` or transitively inside its open cells' current
-/// lower bounds.
+/// `&mut`) position of `t` or transitively inside its open cells' inflows
+/// (lower bounds and cross-depth feeders).
 pub fn collect_negative_open(t: &Type, out: &mut AHashSet<usize>) {
     if t.is_tvar_free() {
         return;
@@ -1503,15 +1503,15 @@ pub fn collect_negative_open(t: &Type, out: &mut AHashSet<usize>) {
     let mut neg: SmallVec<[TVar; 8]> = SmallVec::new();
     negative_cells_of(t, true, &mut neg);
     let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
-    let mut work: SmallVec<[TVar; 8]> = open_cells(t).into_iter().collect();
+    let mut work: SmallVec<[TVar; 4]> = open_cells(t).into_iter().collect();
     while let Some(c) = work.pop() {
         if quantified(&c) || c.level().is_generic() || !seen.insert(c.cell_addr()) {
             continue;
         }
         for l in c.cell_lower().iter() {
             negative_cells_of(l, true, &mut neg);
-            work.extend(open_cells(l));
         }
+        inflow_cells(&c, true, false, &mut work);
     }
     for v in neg {
         if !quantified(&v) && !v.level().is_generic() {
@@ -1838,11 +1838,80 @@ fn takes(t: &Type, v: &TVar) -> bool {
             return true;
         }
         if seen.insert(u.cell_addr()) {
-            u.cell_lower().iter().for_each(|l| cells_of(l, false, &mut work));
-            work.extend(feeders(&u).into_iter().filter(|w| w.is_open()))
+            inflow_cells(&u, true, false, &mut work);
         }
     }
     false
+}
+
+/// Push every open cell that flows into `v` (its `lower` bounds and cross-depth
+/// `feeders`, plus `from` provenance when `include_from`). With `interior`,
+/// collects open cells nested inside constructors in `lower`; otherwise only
+/// direct head-level open cells.
+pub(super) fn inflow_cells(
+    v: &TVar,
+    interior: bool,
+    include_from: bool,
+    out: &mut SmallVec<[TVar; 4]>,
+) {
+    let (lower, feeders, from) = v.peek(|c| match &c.solving {
+        Some(k) => (
+            c.lower.clone(),
+            k.feeders.clone(),
+            if include_from { k.from.clone() } else { SmallVec::new() },
+        ),
+        None => (c.lower.clone(), SmallVec::new(), SmallVec::new()),
+    });
+    if interior {
+        for l in lower.iter() {
+            cells_of(l, false, out);
+        }
+    } else {
+        for l in lower.iter() {
+            if let Some(u) = open(&shallow(l)) {
+                out.push(u.clone());
+            }
+        }
+    }
+    for f in feeders.into_iter().chain(from) {
+        if f.is_open() {
+            out.push(f);
+        }
+    }
+}
+
+/// Push every open cell that `v` flows into directly: covariant `upper`
+/// targets, `sinks`, optionally `uses` outputs (`include_uses`), and optionally
+/// interior `lower_into` containers.
+pub(super) fn outflow_cells(
+    v: &TVar,
+    lower_into: Option<&AHashMap<usize, SmallVec<[TVar; 2]>>>,
+    include_uses: bool,
+    out: &mut SmallVec<[TVar; 8]>,
+) {
+    let (upper, sinks, uses) = v.peek(|c| {
+        let upper: SmallVec<[Type; 1]> = c.above.upper().into();
+        match &c.solving {
+            Some(k) => (
+                upper,
+                k.sinks.clone(),
+                if include_uses { k.uses.clone() } else { SmallVec::new() },
+            ),
+            None => (upper, SmallVec::new(), SmallVec::new()),
+        }
+    });
+    for u in upper.iter() {
+        negative_cells_of(u, false, out);
+    }
+    out.extend(sinks);
+    if include_uses {
+        for (u, _, _) in uses.iter() {
+            out.extend(use_outs(u));
+        }
+    }
+    if let Some(targets) = lower_into.and_then(|li| li.get(&v.cell_addr())) {
+        out.extend(targets.iter().cloned());
+    }
 }
 
 fn feeders(v: &TVar) -> SmallVec<[TVar; 1]> {
@@ -2094,24 +2163,25 @@ pub fn reached(t: &Type) -> bool {
     open(&shallow(t)).is_some_and(|v| !flowing(v, &mut SmallVec::new()).is_empty())
 }
 
-/// Whether `t` (an open cell) is, or is fed through lower bounds by, an
-/// open cell whose `cell_addr` satisfies `pred`.
+/// Whether `t` (an open cell) is, or is fed through head-level lower bounds
+/// or feeders by, an open cell whose `cell_addr` satisfies `pred`.
 pub fn fed_by_any(t: &Type, pred: impl Fn(usize) -> bool) -> bool {
     let s = shallow(t);
     let Some(v) = open(&s) else { return false };
     let mut seen: SmallVec<[usize; 8]> = SmallVec::new();
-    let mut work: SmallVec<[TVar; 8]> = SmallVec::from_iter([v.clone()]);
+    let mut work: SmallVec<[TVar; 4]> = SmallVec::from_iter([v.clone()]);
+    let mut next: SmallVec<[TVar; 4]> = SmallVec::new();
     seen.push(v.cell_addr());
     while let Some(cur) = work.pop() {
         if pred(cur.cell_addr()) {
             return true;
         }
-        for l in cur.cell_lower().iter().map(shallow) {
-            if let Some(u) = open(&l)
-                && !seen.contains(&u.cell_addr())
-            {
+        next.clear();
+        inflow_cells(&cur, false, false, &mut next);
+        for u in next.drain(..) {
+            if !seen.contains(&u.cell_addr()) {
                 seen.push(u.cell_addr());
-                work.push(u.clone());
+                work.push(u);
             }
         }
     }
