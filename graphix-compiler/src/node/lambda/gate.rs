@@ -1,5 +1,5 @@
 use super::{
-    Lambda,
+    Lambda, LambdaBinding,
     def::{DefOrigin, LambdaDef},
     table::{Captured, DefTable, Tables},
 };
@@ -122,21 +122,6 @@ pub(in crate::node) fn open_outer_capture(
         return Ok(None);
     }
     let mut written_cells: LPooled<AHashSet<usize>> = LPooled::take();
-    for id in ctx.mut_binds.iter() {
-        for alias in
-            std::iter::once(*id).chain(ctx.static_callees.variable(*id).iter().copied())
-        {
-            if let Some(b) = ctx.env.by_id.get(&alias)
-                && !b.typ.is_tvar_free()
-            {
-                for c in bounds::cells_in(&b.typ) {
-                    if !c.level().is_generic() {
-                        written_cells.insert(c.cell_addr());
-                    }
-                }
-            }
-        }
-    }
     solving(|s| s.collect_open_negative_cells(depth, &mut written_cells));
     for dir in Path::dirnames(&def.scope.lexical.0) {
         if let Some(binds) = def.env.binds.get(dir) {
@@ -164,18 +149,10 @@ pub(in crate::node) fn open_outer_capture(
 }
 
 impl DefGate {
-    // CR gemini for gemini: [readability/low] `let mut f = |x: 'a| x` and
-    // `let mut f = |x: Show| Show::show(x)` force `Held::Value`
-    // (`binding_names == false`) in `Bind::compile`, so `DefGate::open`
-    // refuses them saying `"an unnamed lambda cannot be generic"` /
-    // `"a type variable ('a) on an unnamed lambda cannot be generalized: bind
-    // the lambda with \`let\`"`, which is misleading when the lambda is bound
-    // with `let mut`. Distinguish `let mut` and say mutable bindings cannot
-    // be generalized. (lm-14)
     fn open(
         ctx: &mut CompileCtx,
         def: &LambdaDef,
-        binding_names: bool,
+        binding: LambdaBinding,
         eta: bool,
         around: Level,
         spec: &Expr,
@@ -186,21 +163,28 @@ impl DefGate {
         named.retain(|name, _| !name.starts_with('_'));
         let declared: LPooled<Vec<TVar>> =
             named.values().filter(|tv| tv.level() == def.level).cloned().collect();
-        if !binding_names && !eta && !declared.is_empty() {
+        if binding != LambdaBinding::Named && !eta && !declared.is_empty() {
             let first = declared.iter().map(|tv| tv.name.as_str()).min().unwrap();
+            let (kind_an, kind_on) = match binding {
+                LambdaBinding::Mutable => ("a `let mut` binding", "a `let mut` binding"),
+                LambdaBinding::Unnamed | LambdaBinding::Named => {
+                    ("an unnamed lambda", "an unnamed lambda")
+                }
+            };
             if let Some(param) = first.strip_prefix('#') {
                 bailat!(
                     spec,
-                    "an unnamed lambda cannot be generic (trait bound on parameter \
+                    "{kind_an} cannot be generic (trait bound on parameter \
                      `{param}`): bind the lambda with `let`, or write a concrete type"
                 );
             }
             bailat!(
                 spec,
-                "a type variable ('{first}) on an unnamed lambda cannot be generalized: \
+                "a type variable ('{first}) on {kind_on} cannot be generalized: \
                  bind the lambda with `let`, or drop the type variable"
             );
         }
+        let binding_names = binding == LambdaBinding::Named;
         if binding_names
             && !eta
             && let Some(cap) = open_outer_capture(ctx, def, &[], around)?
@@ -743,7 +727,8 @@ impl Lambda {
         // its declared type. The defaults are checked first: a call in the
         // body that leaves a label out takes the default its parameter
         // records.
-        let mut gate = DefGate::open(ctx, def, self.named, self.eta, self.around, spec)?;
+        let mut gate =
+            DefGate::open(ctx, def, self.binding, self.eta, self.around, spec)?;
         let mut table = None;
         let mut captures: LPooled<AHashSet<(ModPath, CompactString)>> = LPooled::take();
         let mut defaults: LPooled<Vec<Node>> = LPooled::take();

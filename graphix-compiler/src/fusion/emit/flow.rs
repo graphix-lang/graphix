@@ -145,7 +145,7 @@ fn emit_block_stmt(cx: &mut BodyCx, child: &Node) -> Result<()> {
             };
             // A rec fn binding is a function-valued let (`emit_let_node`
             // reports it); a rec non-fn let depends on its own previous cycle.
-            if bspec.rec && !matches!(bind.node.typ(), Type::Fn(_)) {
+            if bspec.kind.is_rec() && !matches!(bind.node.typ(), Type::Fn(_)) {
                 return Err(anyhow!(
                     "emit_clif: recursive non-function let not supported"
                 ));

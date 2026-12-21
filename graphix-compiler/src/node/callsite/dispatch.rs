@@ -93,7 +93,7 @@ impl CallSite {
         let mut apply = f
             .instantiate(scope, ctx, &mut self.arg_refs, mode, self.top_id)
             .with_context(|| context(&self.spec))?;
-        let params = self.register_fn_params(ctx, &*apply, &apply.typ(), f.source);
+        let params = self.register_fn_params(ctx, &*apply, &apply.typ(), f.source, false);
         if let Err(e) = apply.typecheck0(ctx, &mut self.arg_refs) {
             Self::unregister_fn_params(ctx, params, false);
             ctx.discard_apply(apply);

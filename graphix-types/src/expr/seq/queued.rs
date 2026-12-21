@@ -14,8 +14,8 @@ use crate::{
     BindId,
     env::Env,
     expr::{
-        BinOp, BindExpr, Expr, ExprKind, ModPath, SeqCaptureExpr, SeqExpr, SeqKind,
-        SeqTrigger,
+        BinOp, BindExpr, ConnectKind, Expr, ExprKind, ModPath, SeqCaptureExpr, SeqExpr,
+        SeqKind, SeqTrigger,
     },
 };
 use ahash::AHashSet;
@@ -35,10 +35,10 @@ use triomphe::Arc;
 pub(super) fn desugar_let(seq: &Parts, b: &BindExpr) -> Result<Expr> {
     let pos = seq.spec.pos;
     refuse_rec(seq.spec, b)?;
-    let BindExpr { mutable, pattern, typ, value, .. } = b;
+    let BindExpr { kind, pattern, typ, value, .. } = b;
     let name = ArcStr::from(format_compact!("#seqbind{}", seq.spec.id.inner()).as_str());
     let destructure =
-        || let_pat(pos, *mutable, pattern.clone(), typ.clone(), r#ref(pos, &name));
+        || let_pat(pos, *kind, pattern.clone(), typ.clone(), r#ref(pos, &name));
     let mut bound: SmallVec<[ArcStr; 4]> = SmallVec::new();
     pattern.with_names(&mut |n| bound.push(n.clone()));
     let event = |e: &Expr| {
@@ -97,7 +97,9 @@ pub(super) fn desugar_queued(seq: &Parts, env: &Env, scope: &ModPath) -> Result<
     let mut live_ids: LPooled<AHashSet<BindId>> = LPooled::take();
     walk_scoped_stmts(body, &[], res, |w, e| match &e.kind {
         ExprKind::Apply(a) => fn_position_args(a, w, env, scope, &mut fn_args),
-        ExprKind::Connect { name, deref: false, .. } if !w.is_shadowed(name) => {
+        ExprKind::Connect { name, kind: ConnectKind::Direct, .. }
+            if !w.is_shadowed(name) =>
+        {
             if let Ok(Some((_, b))) = env.lookup_bind(scope, name)
                 && Some(b.id) != trigger_id
             {
@@ -120,7 +122,7 @@ pub(super) fn desugar_queued(seq: &Parts, env: &Env, scope: &ModPath) -> Result<
         captured(stmt, true, &mut |e| {
             let (name, at_pos) = match &e.kind {
                 ExprKind::Ref { name } => (name, e.pos),
-                ExprKind::Connect { name, at, deref: true, .. } => {
+                ExprKind::Connect { name, at, kind: ConnectKind::Deref, .. } => {
                     (name, at.get().unwrap_or(e.pos))
                 }
                 _ => return,
@@ -159,8 +161,8 @@ pub(super) fn desugar_queued(seq: &Parts, env: &Env, scope: &ModPath) -> Result<
     let body = rewrite_stmts(body, &snapshots, Rewrite::Bindings, res);
     let used = body.iter().fold(LPooled::<AHashSet<ArcStr>>::take(), |u, stmt| {
         stmt.fold(u, &mut |mut u, e| {
-            if let ExprKind::Ref { name } | ExprKind::Connect { name, deref: true, .. } =
-                &e.kind
+            if let ExprKind::Ref { name }
+            | ExprKind::Connect { name, kind: ConnectKind::Deref, .. } = &e.kind
                 && let Some(n) = simple_name(name)
             {
                 u.insert(ArcStr::from(n));

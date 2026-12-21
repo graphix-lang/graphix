@@ -1,11 +1,11 @@
 use crate::{
     SourcePosition,
     expr::{
-        Attr, BindExpr, CatchExpr, CatchRole, Comment, Comments, Decorations, Doc, Eol,
-        Expr, ExprKind, IntRadix, ModPath, Name, Origin, OriginScope, ParserContext,
-        Pattern, SelectExpr, SeqExpr, SeqKind, SeqTrigger, Sig, SigItem, StrForm,
-        StructExpr, StructWithExpr, TraitMethod, TryWithExpr, WrittenAt, is_int_value,
-        ornament::holds_comment,
+        Attr, BindExpr, BindKind, CatchExpr, CatchRole, Comment, Comments, ConnectKind,
+        Decorations, Doc, Eol, Expr, ExprKind, IntRadix, ModPath, Name, Origin,
+        OriginScope, ParserContext, Pattern, SelectExpr, SeqExpr, SeqKind, SeqTrigger,
+        Sig, SigItem, StrForm, StructExpr, StructWithExpr, TraitMethod, TryWithExpr,
+        WrittenAt, is_int_value, ornament::holds_comment,
     },
     profile::{self, Phase},
     typ::{FnType, Type},
@@ -692,18 +692,22 @@ fn letbind_with(i: &mut Input, value: impl FnOnce(&mut Input) -> R<Expr>) -> R<B
             })
         })
     };
-    // CR claude for claude: [readability/low] `rec` is tried again after
-    // `mut` only to refuse it, so "rec" is offered in the expected list
-    // (`let mut = 1` reports "Expected rec, a name, ..") and `let rec mut f`
-    // reports "Unexpected `f` / Expected rec / a recursive binding cannot be
-    // mutable" with the caret on `f`. Refuse at the second keyword.
-    // (rev1221-15)
-    let mut rec = kw(i, "rec")?.is_some();
-    let mutable = kw(i, "mut")?.is_some();
-    if mutable && kw(i, "rec")?.is_some() {
-        rec = true;
-    }
-    if rec && mutable {
+    let kind = if kw(i, "rec")?.is_some() {
+        BindKind::Rec
+    } else if kw(i, "mut")?.is_some() {
+        BindKind::Mut
+    } else {
+        BindKind::Plain
+    };
+    let forbidden = match kind {
+        BindKind::Rec => Some("mut"),
+        BindKind::Mut => Some("rec"),
+        BindKind::Plain => None,
+    };
+    if let Some(w) = forbidden
+        && let Some(rest) = i.rest().strip_prefix(w)
+        && rest.chars().next().is_some_and(char::is_whitespace)
+    {
         return Err(i.because("a recursive binding cannot be mutable"));
     }
     let pattern = patternexp::structure_pattern(i)?;
@@ -717,7 +721,7 @@ fn letbind_with(i: &mut Input, value: impl FnOnce(&mut Input) -> R<Expr>) -> R<B
     })?;
     i.sptoken('=')?;
     let value = value(i)?;
-    Ok(BindExpr { rec, mutable, pattern, typ, value })
+    Ok(BindExpr { kind, pattern, typ, value })
 }
 
 fn letbind(i: &mut Input) -> R<Expr> {
@@ -727,16 +731,19 @@ fn letbind(i: &mut Input) -> R<Expr> {
 }
 
 fn connect(i: &mut Input) -> R<Expr> {
-    let (pos, deref, at, name) = i.attempt(|i| {
+    let (pos, kind, at, name) = i.attempt(|i| {
         let pos = i.pos();
-        let deref = i.optional(|i| i.token('*'))?.is_some();
+        let kind = match i.optional(|i| i.token('*'))?.is_some() {
+            true => ConnectKind::Deref,
+            false => ConnectKind::Direct,
+        };
         i.spaces();
         let at = i.pos();
         let name = connect_target(i)?;
-        Ok((pos, deref, at, name))
+        Ok((pos, kind, at, name))
     })?;
     let e = expr(i)?;
-    Ok(ExprKind::Connect { name, at: WrittenAt(at), value: Arc::new(e), deref }
+    Ok(ExprKind::Connect { name, at: WrittenAt(at), value: Arc::new(e), kind }
         .to_expr(pos))
 }
 
@@ -1159,7 +1166,7 @@ fn seq_trigger(i: &mut Input) -> R<SeqTrigger> {
         |i| {
             let b = letbind_with(i, |i| arithexp::arith(i, false))?;
             let pos = i.pos();
-            match b.rec {
+            match b.kind.is_rec() {
                 true => Err(i.refuse(
                     pos,
                     "a seq trigger cannot be rec: it has no self to recurse on",

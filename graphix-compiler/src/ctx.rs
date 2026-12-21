@@ -565,12 +565,6 @@ pub struct CompileCtx {
     /// in `typecheck0` so `typecheck1`'s static resolution sees it complete.
     /// Persistent across batches (`Bind::delete` removes its ids).
     pub bind_to_lambda: TrackedMap<BindId, Value>,
-    /// Every binding declared `let mut` for the program's lifetime: never
-    /// generalized or statically resolved, and `Bind::update` preserves its
-    /// last value across wakes. Both bindings of an interface pair are
-    /// mutable when either is ([`Self::join_interface_pair`]). `Bind::delete`
-    /// removes its ids.
-    pub mut_binds: TrackedSet<BindId>,
     /// Interface variable pairs joined across `val` declarations and their
     /// implementing `let` bindings. `Bind::delete` forgets its ids.
     pub(crate) static_callees: Arc<StaticCallees>,
@@ -896,7 +890,6 @@ impl CompileCtx {
             env: self.env.fork(),
             lambda_defs: self.lambda_defs.fork(),
             bind_to_lambda: self.bind_to_lambda.fork(),
-            mut_binds: self.mut_binds.fork(),
             static_callees: self.static_callees.clone(),
             bind_reads: Mutex::new(self.bind_reads.lock().fork()),
             unresolved_trait_calls: Mutex::new(self.unresolved_trait_calls.lock().fork()),
@@ -961,7 +954,6 @@ impl CompileCtx {
             env,
             lambda_defs,
             bind_to_lambda,
-            mut_binds,
             static_callees: _,
             bind_reads,
             unresolved_trait_calls,
@@ -996,7 +988,6 @@ impl CompileCtx {
         self.env.join(env);
         self.lambda_defs.join(lambda_defs);
         self.bind_to_lambda.join(bind_to_lambda);
-        self.mut_binds.join(mut_binds);
         self.bind_reads.lock().join_with(bind_reads.into_inner(), |mine, theirs| match (
             mine, theirs,
         ) {
@@ -1093,35 +1084,21 @@ impl CompileCtx {
 
     env_restore_methods!();
 
-    // CR claude for claude: [structure/low] The first four doc lines below
-    // are the deleted connect-target function's; `var_written` now answers
-    // "declared `let mut`", not "written"; and the fact is kept twice,
-    // `env::Bind.mutable` (read by `check_mutable_write`) and `mut_binds`
-    // (read by `var_written`), set together only in `Bind::compile`: the
-    // referent cell a `&mut <expr>` makes sets the first alone. Keep one.
-    // (rev1221-13)
-    // 2026-12-21 gemini: Also update the stale comment in
-    // graphix-compiler/src/effects.rs that still names connect_targets.
-    /// Record `id` as a `<-` target, of this batch and for good. A
-    /// binding something writes is never generalized: its uses share one
-    /// type, which every value written takes (the value restriction): one
-    /// not yet checked takes one instance at its check (`Bind::typecheck0`).
-    /// Record that `id` was declared `let mut`.
-    pub(crate) fn mark_mut(&mut self, id: BindId) {
-        self.mut_binds.insert(id);
-    }
-
     /// What the builtin binding `id` names is, where a call through it
     /// runs that builtin: immutable bindings only.
     pub(crate) fn builtin_binding(&self, id: BindId) -> Option<&BuiltinBindInfo> {
         self.builtin_bindings.get(&id).filter(|_| !self.var_written(id))
     }
 
-    /// Whether the variable `id` names is mutable (`let mut`), directly or
+    fn bind_is_mut(&self, id: BindId) -> bool {
+        self.env.by_id.get(&id).is_some_and(|b| b.mutable)
+    }
+
+    /// Whether the variable `id` names is declared `let mut`, directly or
     /// through an interface pair joined with it.
     pub(crate) fn var_written(&self, id: BindId) -> bool {
-        self.mut_binds.contains(&id)
-            || self.static_callees.variable(id).iter().any(|n| self.mut_binds.contains(n))
+        self.bind_is_mut(id)
+            || self.static_callees.variable(id).iter().any(|&n| self.bind_is_mut(n))
     }
 
     /// Join `inner`, a body's binding implementing an interface `val`, with
@@ -1285,7 +1262,6 @@ impl ExecState {
                 env: Env::default(),
                 lambda_defs: TrackedMap::default(),
                 bind_to_lambda: TrackedMap::default(),
-                mut_binds: TrackedSet::default(),
                 static_callees: Arc::new(StaticCallees::default()),
                 bind_reads: Mutex::new(TrackedMap::default()),
                 unresolved_trait_calls: Mutex::new(TrackedMap::default()),
@@ -1601,18 +1577,6 @@ impl<'a> ExecCtx<'a> {
         self.sync_var_aliases()
     }
 
-    // CR gemini for gemini: [bug/high] `delete_binding` removes `id` from
-    // `bind_reads` and `mut_binds` unconditionally before checking `pinned`.
-    // When a `let mut` binding is deleted while pinned by an escaping closure,
-    // a `&mut` ref, or a kept interface pair (`Module::delete`), `env.by_id`
-    // keeps `mutable: true` and `rt.store` keeps the cell alive, yet
-    // `var_written(id)` flips to `false` (see also (rev1221-13)). A later
-    // runtime instantiation (`analyze_bound_callee` -> `plan_machines`) then
-    // marks `SeqCapture.is_live = false` and reads a stale snapshot. Move both
-    // removals into the `!pinned` branch and also remove from `mut_binds` and
-    // `bind_reads` in `release_references`'s `release_one`. probe:
-    // design/review-2026-12-21/repro/lm-01.gx (`graphix --no-cache` prints
-    // `v=1` instead of control `v=2` without `mk <- mk2`). (lm-01)
     /// Delete the binding `id`: its name goes, and with it its value,
     /// indexes, and type record, unless a reference or a function value still
     /// names it, when those go with the last of them
@@ -1623,11 +1587,10 @@ impl<'a> ExecCtx<'a> {
             self.rt.store_own(id)
         }
         self.static_callees.forget(id);
-        self.bind_reads.lock().remove(&id);
-        self.mut_binds.remove(&id);
         if pinned {
             self.env.unbind_name(id)
         } else {
+            self.bind_reads.lock().remove(&id);
             self.forget_function_records(id);
             self.rt.store_release(&id);
             self.env.unbind_variable(id)
@@ -1695,6 +1658,7 @@ impl<'a> ExecCtx<'a> {
             this.cx.env.byref_chain.remove(&id);
             this.cx.env.by_id.remove(&id);
             this.cx.env.poly_binds.remove(&id);
+            this.cx.bind_reads.lock().remove(&id);
             this.cx.env.release_dispatcher(id);
             this.rt.clear_ref_path(&id);
             this.release_kept(id);

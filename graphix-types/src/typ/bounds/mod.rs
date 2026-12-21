@@ -989,6 +989,8 @@ pub struct Solving {
     watching: SmallVec<[(usize, Use); 4]>,
     /// Cached whether a typedef's own body contains a defaulted label (`?#`).
     def_default_label: LPooled<AHashMap<super::TypeDefId, bool>>,
+    /// Open non-generic cells owned by `let mut` bindings declared in this check.
+    mutable_cells: AHashSet<usize>,
     /// Writes into cells owned by an enclosing arena ([`Kept`]), replayed at [`absorb`].
     kept: Vec<(TVar, Kept)>,
 }
@@ -2387,6 +2389,7 @@ impl Solving {
             unifying: _,
             watching: _,
             def_default_label: _,
+            mutable_cells,
             mut kept,
         } = task;
         let select_base = self.selects.len();
@@ -2430,6 +2433,7 @@ impl Solving {
         self.cycles.extend(cycles);
         self.after.extend(after);
         self.asked.extend(asked);
+        self.mutable_cells.extend(mutable_cells);
         for (v, k) in kept {
             match k {
                 Kept::Upper(t) => drop(self.record(&v, &t, false)),

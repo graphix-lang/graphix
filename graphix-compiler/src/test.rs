@@ -150,15 +150,53 @@ mod late_fires_tests {
     #[test]
     fn delete_binding_cleans_analysis_maps() {
         let mut state = rt::GXRt::new_state().expect("new_state");
-        let id = BindId::new();
+        let scope = Scope::root();
+        let id = state
+            .cx
+            .env
+            .bind_variable(
+                &scope.lexical,
+                "x",
+                typ::Type::Bottom,
+                Default::default(),
+                node::genn::SYNTHETIC.clone(),
+            )
+            .id;
+        state.cx.env.mark_mutable(id);
         let target = BindId::new();
         state.cx.bind_reads.lock().insert(id, analysis::BindReads::default());
-        state.cx.mut_binds.insert(id);
         state.cx.static_callees.join(id, target);
         state.view().delete_binding(id);
         assert!(!state.cx.bind_reads.lock().contains_key(&id));
-        assert!(!state.cx.mut_binds.contains(&id));
+        assert!(!state.cx.var_written(id));
         assert_eq!(state.cx.static_callees.aliases_after(0).unwrap().var(id), id);
+        // A pinned mutable binding keeps `var_written` and `bind_reads` until
+        // its last pin releases it.
+        let pinned_id = state
+            .cx
+            .env
+            .bind_variable(
+                &scope.lexical,
+                "p",
+                typ::Type::Bottom,
+                Default::default(),
+                node::genn::SYNTHETIC.clone(),
+            )
+            .id;
+        state.cx.env.mark_mutable(pinned_id);
+        state.cx.bind_reads.lock().insert(pinned_id, analysis::BindReads::default());
+        let pin = reference::Lives::keep(
+            state.cx.control.lives(),
+            BindId::new(),
+            Some(pinned_id),
+        );
+        state.view().delete_binding(pinned_id);
+        assert!(state.cx.var_written(pinned_id));
+        assert!(state.cx.bind_reads.lock().contains_key(&pinned_id));
+        drop(pin);
+        state.view().release_references();
+        assert!(!state.cx.var_written(pinned_id));
+        assert!(!state.cx.bind_reads.lock().contains_key(&pinned_id));
         let lid = LambdaId::new();
         state.cx.unresolved_trait_calls.lock().insert(lid, Default::default());
         {

@@ -375,10 +375,18 @@ pub struct LambdaDef {
     /// The definition's level: the cells it owns are its signature's
     /// and its body's.
     pub level: Level,
+    /// The `BindId` of the immutable `let` binding that directly binds this
+    /// definition, so fused calls through aliases (`let h = helper; h(v)`)
+    /// still record the definition's binding for debugger lookups.
+    pub(crate) bind_id: OnceLock<BindId>,
     pub captures: OnceLock<Captures>,
 }
 
 impl LambdaDef {
+    /// The `BindId` of the `let` binding that directly defines this lambda, if any.
+    pub(crate) fn bind_id(&self) -> Option<BindId> {
+        self.bind_id.get().copied()
+    }
     /// Keep registered each definition of a literal in this body that
     /// `rtype`, the type of what the body returns, names.
     pub(super) fn hold_returned(&self, ctx: &CompileCtx, rtype: &Type) {
@@ -470,10 +478,11 @@ impl LambdaDef {
         kind: DefKind,
         flags: BitFlags<CFlag>,
         data: DefSource,
+        bind_id: Option<BindId>,
     ) -> Self {
         let origin =
             DefOrigin::Source { kind, flags, data, body_lexical: OnceLock::new() };
-        Self::with(
+        let def = Self::with(
             id,
             env,
             scope,
@@ -487,7 +496,11 @@ impl LambdaDef {
             source,
             origin,
             level,
-        )
+        );
+        if let Some(bid) = bind_id {
+            let _ = def.bind_id.set(bid);
+        }
+        def
     }
 
     /// The definition an `Apply` built by Rust at run time stands for:
@@ -551,6 +564,7 @@ impl LambdaDef {
             source,
             origin,
             level,
+            bind_id: OnceLock::new(),
             captures: OnceLock::new(),
         }
     }

@@ -1173,8 +1173,7 @@ macro_rules! impl_decl {
                     .filter(|(n, _, _, _)| seen.insert(n.clone()))
                     .map(|(name, typ, value, dec)| {
                         let mut m = ExprKind::Bind(Arc::new(BindExpr {
-                            rec: false,
-                            mutable: false,
+                            kind: BindKind::Plain,
                             pattern: StructurePattern::Bind(name.into()),
                             typ,
                             value,
@@ -1226,19 +1225,13 @@ macro_rules! bind {
     ($inner:expr) => {
         (
             decorated($inner),
-            prop_oneof![Just((false, false)), Just((true, false)), Just((false, true))],
+            prop_oneof![Just(BindKind::Plain), Just(BindKind::Rec), Just(BindKind::Mut)],
             structure_pattern_no_or(),
             option::of(typexp()),
         )
-            .prop_map(|(value, (rec, mutable), p, typ)| {
-                ExprKind::Bind(Arc::new(BindExpr {
-                    rec,
-                    mutable,
-                    pattern: p,
-                    value,
-                    typ,
-                }))
-                .to_expr_nopos()
+            .prop_map(|(value, kind, p, typ)| {
+                ExprKind::Bind(Arc::new(BindExpr { kind, pattern: p, value, typ }))
+                    .to_expr_nopos()
             })
     };
 }
@@ -1530,7 +1523,7 @@ macro_rules! connect {
                 name: n,
                 at: WrittenAt::NOWHERE,
                 value: Arc::new(e),
-                deref,
+                kind: if deref { ConnectKind::Deref } else { ConnectKind::Direct },
             }
             .to_expr_nopos()
         })
@@ -2091,8 +2084,11 @@ fn undecorated_expr() -> impl Strategy<Value = Expr> {
                         .prop_map(
                             |(value, mutable, pattern, typ)| {
                                 SeqTrigger::Bind(Arc::new(BindExpr {
-                                    rec: false,
-                                    mutable,
+                                    kind: if mutable {
+                                        BindKind::Mut
+                                    } else {
+                                        BindKind::Plain
+                                    },
                                     pattern,
                                     typ,
                                     value,
@@ -2127,8 +2123,11 @@ fn undecorated_expr() -> impl Strategy<Value = Expr> {
                         .prop_map(
                             |(value, mutable, pattern, typ)| {
                                 SeqTrigger::Bind(Arc::new(BindExpr {
-                                    rec: false,
-                                    mutable,
+                                    kind: if mutable {
+                                        BindKind::Mut
+                                    } else {
+                                        BindKind::Plain
+                                    },
                                     pattern,
                                     typ,
                                     value,
@@ -2562,21 +2561,18 @@ fn check(s0: &Expr, s1: &Expr) -> bool {
             ExprKind::Use { reexport: r1, names: names1 },
         ) => r0 == r1 && names0 == names1,
         (ExprKind::Bind(b0), ExprKind::Bind(b1)) => {
-            let BindExpr { rec: r0, mutable: m0, pattern: p0, value: value0, typ: typ0 } =
-                &**b0;
-            let BindExpr { rec: r1, mutable: m1, pattern: p1, value: value1, typ: typ1 } =
-                &**b1;
+            let BindExpr { kind: k0, pattern: p0, value: value0, typ: typ0 } = &**b0;
+            let BindExpr { kind: k1, pattern: p1, value: value1, typ: typ1 } = &**b1;
 
-            (r0 == r1)
-                && (m0 == m1)
+            (k0 == k1)
                 && (check_structure_pattern(p0, p1))
                 && (check_type_opt(typ0, typ1))
                 && (check(value0, value1))
         }
         (
-            ExprKind::Connect { name: name0, value: value0, deref: d0, .. },
-            ExprKind::Connect { name: name1, value: value1, deref: d1, .. },
-        ) => (d0 == d1) && (name0 == name1) && (check(value0, value1)),
+            ExprKind::Connect { name: name0, value: value0, kind: k0, .. },
+            ExprKind::Connect { name: name1, value: value1, kind: k1, .. },
+        ) => (k0 == k1) && (name0 == name1) && (check(value0, value1)),
         (ExprKind::Qop { arg: e0, .. }, ExprKind::Qop { arg: e1, .. }) => check(e0, e1),
         (ExprKind::OrNever(e0), ExprKind::OrNever(e1)) => check(e0, e1),
         (ExprKind::Catch(c0), ExprKind::Catch(c1)) => {
@@ -2695,13 +2691,8 @@ fn check(s0: &Expr, s1: &Expr) -> bool {
             let trig = match (t0, t1) {
                 (None, None) => true,
                 (Some(SeqTrigger::Expr(a)), Some(SeqTrigger::Expr(b))) => check(a, b),
-                // CR gemini for gemini: [test-gap/low] `check` compares
-                // `b0.rec == b1.rec` on `SeqTrigger::Bind` but omits
-                // `b0.mutable == b1.mutable`, so a parser/printer regression
-                // dropping `mut` on `seq`/`seqq`/`on`/`fresh` triggers would
-                // silently pass the proptest round-trip. (lm-12)
                 (Some(SeqTrigger::Bind(b0)), Some(SeqTrigger::Bind(b1))) => {
-                    b0.rec == b1.rec
+                    b0.kind == b1.kind
                         && check_structure_pattern(&b0.pattern, &b1.pattern)
                         && check_type_opt(&b0.typ, &b1.typ)
                         && check(&b0.value, &b1.value)

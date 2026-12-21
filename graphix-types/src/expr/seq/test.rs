@@ -140,6 +140,9 @@ fn names(entries: &[(&str, Redirect)]) -> Names {
 fn cells_name_what_was_written() {
     let w = |c: &str| written_name(c).map(|n| n.to_string());
     assert_eq!(w(&written_cell("#seqt12", "y")).as_deref(), Some("y"));
+    assert_eq!(w(&written_cell("#seqti12", "y")).as_deref(), Some("y"));
+    assert!(is_immut_trigger(&written_cell("#seqti12", "y")));
+    assert!(!is_immut_trigger(&written_cell("#seqt12", "y")));
     assert_eq!(w(&written_cell("#seqt12", "/m/t")).as_deref(), Some("m::t"));
     assert_eq!(w(&written_cell("#seqs12_0_3", "a_1")).as_deref(), Some("a_1"));
     assert_eq!(w(&written_cell("#seqs12_0_3", "/m/t")).as_deref(), Some("m::t"));
@@ -292,7 +295,7 @@ fn deref_connect_preserves_target_position() {
 
     let connect_at = lowered.fold(None, &mut |found, e| {
         found.or_else(|| match &e.kind {
-            ExprKind::Connect { deref: true, at, .. } => at.get(),
+            ExprKind::Connect { kind: ConnectKind::Deref, at, .. } => at.get(),
             _ => None,
         })
     });

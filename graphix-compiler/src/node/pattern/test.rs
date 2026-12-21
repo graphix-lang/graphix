@@ -424,7 +424,7 @@ fn struct_pattern_delete_forgets_binding_metadata() -> Result<()> {
             crate::node::genn::SYNTHETIC.clone(),
         )
         .id;
-    state.cx.mark_mut(id);
+    state.cx.env.mark_mutable(id);
     assert!(state.cx.var_written(id));
     let pat = StructPatternNode::Bind(id);
     let mut ctx = state.view();

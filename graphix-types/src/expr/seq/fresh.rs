@@ -31,7 +31,7 @@ pub(super) fn desugar(seq: &Parts) -> Result<Expr> {
         refuse_rec(seq.spec, b)?;
         body.push(let_pat(
             pos,
-            b.mutable,
+            b.kind,
             b.pattern.clone(),
             b.typ.clone(),
             r#ref(pos, &event),

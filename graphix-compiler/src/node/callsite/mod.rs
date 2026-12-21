@@ -504,6 +504,22 @@ impl CallSite {
         }
     }
 
+    /// Record `id` (if any) and the definition's own `BindId` (if any) so
+    /// fused calls through aliases (`let h = helper`) carry `helper` in
+    /// `FusedKernel::inlined_callees`.
+    pub(super) fn record_resolved_def(
+        &mut self,
+        id: Option<BindId>,
+        def: &super::lambda::LambdaDef,
+    ) {
+        if let Some(id) = id {
+            self.record_resolved_callee(id);
+        }
+        if let Some(def_id) = def.bind_id() {
+            self.record_resolved_callee(def_id);
+        }
+    }
+
     /// The function type at this call site with the site's tvars unified
     /// in. `None` before typecheck, or if this site errored first.
     pub fn ftype(&self) -> Option<&FnType> {

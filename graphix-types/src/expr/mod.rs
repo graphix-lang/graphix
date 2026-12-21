@@ -591,19 +591,62 @@ pub struct SeqExpr {
     pub body: Arc<[Expr]>,
 }
 
-// CR claude for claude: [structure/low] `rec` and `mutable` are two bools
-// though the parser refuses both together, so each consumer picks an order
-// for a state that cannot be written: the printers drop `mut` when both are
-// set, `Bind::compile` takes the `mutable` branch first. One enum (plain,
-// rec, mut) removes the state, and its `Display` replaces the keyword match
-// written three times (`Display for BindExpr`, `PrettyDisplay for
-// BindExpr`, `write_seq_let`). It is a `Pack` type: the image and ast-pack
-// formats change with it. (rev1221-14)
+/// How a `let` binding was declared: plain, recursive (`let rec`), or
+/// mutable (`let mut`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Pack)]
+#[pack(unwrapped)]
+pub enum BindKind {
+    Plain,
+    Rec,
+    Mut,
+}
+
+impl BindKind {
+    pub fn is_rec(self) -> bool {
+        matches!(self, Self::Rec)
+    }
+
+    pub fn is_mut(self) -> bool {
+        matches!(self, Self::Mut)
+    }
+}
+
+impl fmt::Display for BindKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Plain => Ok(()),
+            Self::Rec => f.write_str(" rec"),
+            Self::Mut => f.write_str(" mut"),
+        }
+    }
+}
+
+/// How a `<-` connect targets its binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Pack)]
+#[pack(unwrapped)]
+pub enum ConnectKind {
+    /// `name <- value`: direct write to a `let mut` binding.
+    Direct,
+    /// `*name <- value`: write through a `&mut` reference.
+    Deref,
+    /// Lowering-generated internal write to a seq machine cell.
+    Internal,
+}
+
+impl ConnectKind {
+    pub fn is_deref(self) -> bool {
+        matches!(self, Self::Deref)
+    }
+
+    pub fn is_internal(self) -> bool {
+        matches!(self, Self::Internal)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, PartialOrd, Pack)]
 #[pack(unwrapped)]
 pub struct BindExpr {
-    pub rec: bool,
-    pub mutable: bool,
+    pub kind: BindKind,
     pub pattern: StructurePattern,
     pub typ: Option<Type>,
     pub value: Expr,
@@ -632,8 +675,7 @@ impl SeqTrigger {
         match self {
             SeqTrigger::Expr(e) => SeqTrigger::Expr(Arc::new(f(e))),
             SeqTrigger::Bind(b) => SeqTrigger::Bind(Arc::new(BindExpr {
-                rec: b.rec,
-                mutable: b.mutable,
+                kind: b.kind,
                 pattern: b.pattern.clone(),
                 typ: b.typ.clone(),
                 value: f(&b.value),
@@ -862,7 +904,7 @@ pub enum ExprKind {
         /// Where the target's name is written, past a `*`.
         at: WrittenAt,
         value: Arc<Expr>,
-        deref: bool,
+        kind: ConnectKind,
     },
     StringInterpolate {
         args: Arc<[Expr]>,
@@ -2095,8 +2137,8 @@ impl Expr {
             Not { expr } => Not { expr: a(f, expr) },
             Construct { name, arg } => Construct { name: name.clone(), arg: a(f, arg) },
             TypeCast { expr, typ } => TypeCast { expr: a(f, expr), typ: typ.clone() },
-            Connect { name, at, value, deref } => {
-                Connect { name: name.clone(), at: *at, value: a(f, value), deref: *deref }
+            Connect { name, at, value, kind } => {
+                Connect { name: name.clone(), at: *at, value: a(f, value), kind: *kind }
             }
             StructRef { source, field } => {
                 StructRef { source: a(f, source), field: field.clone() }
@@ -2113,8 +2155,7 @@ impl Expr {
             Tuple { args } => Tuple { args: xs(f, args) },
             Variant { tag, args } => Variant { tag: tag.clone(), args: xs(f, args) },
             Bind(b) => Bind(Arc::new(BindExpr {
-                rec: b.rec,
-                mutable: b.mutable,
+                kind: b.kind,
                 pattern: b.pattern.clone(),
                 typ: b.typ.clone(),
                 value: f(&b.value),

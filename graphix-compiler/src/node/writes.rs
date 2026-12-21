@@ -95,7 +95,7 @@ impl FreeRefs {
                 self.note_ref(name);
                 self.expr(value)
             }
-            ExprKind::Bind(b) if b.rec => self.scoped(|w| {
+            ExprKind::Bind(b) if b.kind.is_rec() => self.scoped(|w| {
                 w.bound(&b.pattern);
                 w.expr(&b.value)
             }),

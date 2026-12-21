@@ -22,8 +22,8 @@ pub struct LambdaFacts {
     /// holding it delivers once, so the arm sleeps rather than re-run it
     /// fresh at each selection.
     pub event: bool,
-    /// It captures a binding something writes (`connect_targets`), or reaches
-    /// a callee that does: its output is not a pure function of its arguments.
+    /// It captures a mutable (`let mut`) binding, or reaches a callee that
+    /// does: its output is not a pure function of its arguments.
     pub reads_written: bool,
 }
 

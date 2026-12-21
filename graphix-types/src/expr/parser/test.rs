@@ -2,9 +2,9 @@ use super::*;
 use crate::{
     TypArc, TypSlice,
     expr::{
-        ApplyExpr, Arg, ArgKind, BinOp, BindExpr, Doc, ExprKind, LambdaBody, LambdaExpr,
-        ModuleKind, SelectExpr, SigKind, StructExpr, StructurePattern, TypeDefBody,
-        UseItem, WrittenAt, print::PrettyDisplay,
+        ApplyExpr, Arg, ArgKind, BinOp, BindExpr, BindKind, ConnectKind, Doc, ExprKind,
+        LambdaBody, LambdaExpr, ModuleKind, SelectExpr, SigKind, StructExpr,
+        StructurePattern, TypeDefBody, UseItem, WrittenAt, print::PrettyDisplay,
     },
     typ::{DefaultType, FnArgKind, FnArgType, Mutability, Type, TypeRef},
 };
@@ -835,8 +835,7 @@ fn var_ref() {
 fn letbind() {
     assert_eq!(
         ExprKind::Bind(Arc::new(BindExpr {
-            rec: false,
-            mutable: false,
+            kind: BindKind::Plain,
             typ: None,
             pattern: StructurePattern::Bind(literal!("foo").into()),
             value: int(42)
@@ -850,8 +849,7 @@ fn letbind() {
 fn letmutbind() {
     assert_eq!(
         ExprKind::Bind(Arc::new(BindExpr {
-            rec: false,
-            mutable: true,
+            kind: BindKind::Mut,
             typ: None,
             pattern: StructurePattern::Bind(literal!("foo").into()),
             value: int(42)
@@ -860,8 +858,16 @@ fn letmutbind() {
         parse_one("let mut foo = 42").unwrap()
     );
     assert!(parse_one("let mut (a, b) = (1, 2)").is_ok());
-    assert!(parse_one("let rec mut f = |x| x").is_err());
-    assert!(parse_one("let mut rec f = |x| x").is_err());
+    let err_rm = format!("{:#}", parse_one("let rec mut f = |x| x").unwrap_err());
+    assert!(err_rm.contains("a recursive binding cannot be mutable"), "{err_rm}");
+    assert!(!err_rm.contains("Expected rec"), "{err_rm}");
+    assert!(err_rm.contains("line: 1, column: 9"), "{err_rm}");
+    let err_mr = format!("{:#}", parse_one("let mut rec f = |x| x").unwrap_err());
+    assert!(err_mr.contains("a recursive binding cannot be mutable"), "{err_mr}");
+    assert!(!err_mr.contains("Expected rec"), "{err_mr}");
+    assert!(err_mr.contains("line: 1, column: 9"), "{err_mr}");
+    let err_eq = format!("{:#}", parse_one("let mut = 1").unwrap_err());
+    assert!(!err_eq.contains("Expected rec"), "{err_eq}");
     assert!(parse_one("impl T for i64 { let mut f = |self| self }").is_err());
 }
 
@@ -869,8 +875,7 @@ fn letmutbind() {
 fn letrecbind() {
     assert_eq!(
         ExprKind::Bind(Arc::new(BindExpr {
-            rec: true,
-            mutable: false,
+            kind: BindKind::Rec,
             typ: None,
             pattern: StructurePattern::Bind(literal!("foo").into()),
             value: int(42)
@@ -901,8 +906,7 @@ fn doc() {
 fn typed_letbind() {
     assert_eq!(
         ExprKind::Bind(Arc::new(BindExpr {
-            rec: false,
-            mutable: false,
+            kind: BindKind::Plain,
             typ: Some(Type::Primitive(Typ::I64.into())),
             pattern: StructurePattern::Bind(literal!("foo").into()),
             value: int(42)
@@ -1263,7 +1267,7 @@ fn connect() {
             }
             .to_expr_nopos(),
         ),
-        deref: false,
+        kind: ConnectKind::Direct,
     }
     .to_expr_nopos();
     let s = r#"m::foo <- a + 1"#;
@@ -1323,8 +1327,7 @@ fn doexpr() {
     let exp = ExprKind::Block {
         exprs: Arc::from_iter([
             ExprKind::Bind(Arc::new(BindExpr {
-                rec: false,
-                mutable: false,
+                kind: BindKind::Plain,
                 typ: None,
                 pattern: StructurePattern::Bind(literal!("baz").into()),
                 value: int(42),
@@ -1507,8 +1510,7 @@ fn apply_typed_lambda() {
 #[test]
 fn typed_array() {
     let e = ExprKind::Bind(Arc::new(BindExpr {
-        rec: false,
-        mutable: false,
+        kind: BindKind::Plain,
         pattern: StructurePattern::Bind(literal!("f").into()),
         typ: None,
         value: ExprKind::Lambda(Arc::new(LambdaExpr {
@@ -1538,8 +1540,7 @@ fn typed_array() {
 #[test]
 fn labeled_argument_lambda() {
     let e = ExprKind::Bind(Arc::new(BindExpr {
-        rec: false,
-        mutable: false,
+        kind: BindKind::Plain,
         pattern: StructurePattern::Bind(literal!("a").into()),
         typ: Some(Type::Fn(TypArc::new(FnType {
             args: TypSlice::from_iter([
@@ -1666,8 +1667,7 @@ fn tuple0() {
 #[test]
 fn tuple1() {
     let e = ExprKind::Bind(Arc::new(BindExpr {
-        rec: false,
-        mutable: false,
+        kind: BindKind::Plain,
         pattern: StructurePattern::Tuple {
             all: None,
             binds: Arc::from_iter([
@@ -1691,8 +1691,7 @@ fn tuple1() {
 #[test]
 fn struct0() {
     let e = ExprKind::Bind(Arc::new(BindExpr {
-        rec: false,
-        mutable: false,
+        kind: BindKind::Plain,
         pattern: StructurePattern::Bind(literal!("a").into()),
         typ: None,
         value: ExprKind::Struct(StructExpr {
@@ -1714,8 +1713,7 @@ fn struct0() {
 #[test]
 fn bindstruct() {
     let e = ExprKind::Bind(Arc::new(BindExpr {
-        rec: false,
-        mutable: false,
+        kind: BindKind::Plain,
         pattern: StructurePattern::Struct {
             all: None,
             exhaustive: true,

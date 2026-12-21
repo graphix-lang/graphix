@@ -10,8 +10,9 @@ use compact_str::CompactString;
 use graphix_compiler::{
     TypArc,
     expr::{
-        ApplyExpr, Arg, ArgKind, BinOp, BindExpr, Expr, ExprKind, LambdaBody, LambdaExpr,
-        ModPath, Name, Pattern, SelectExpr, StructurePattern, WrittenAt, parser,
+        ApplyExpr, Arg, ArgKind, BinOp, BindExpr, BindKind, ConnectKind, Expr, ExprKind,
+        LambdaBody, LambdaExpr, ModPath, Name, Pattern, SelectExpr, StructurePattern,
+        WrittenAt, parser,
     },
     typ::{Bound, FnArgType, FnType, Mutability, Type},
 };
@@ -120,7 +121,7 @@ pub(super) fn references(
         };
         let later = &stmts[si + 1..];
         let writer = later.iter().position(|s| {
-            matches!(&s.kind, ExprKind::Connect { name, deref: true, .. }
+            matches!(&s.kind, ExprKind::Connect { name, kind: ConnectKind::Deref, .. }
                 if name.to_string() == *r.name)
         });
         if let Some(w) = writer
@@ -431,7 +432,7 @@ fn open_init_in<'a>(
 fn open_body(types: &TypeMap, d: &BindExpr, b: &Expr) -> bool {
     let StructurePattern::Bind(n) = &d.pattern else { return false };
     let recurses = |e: &Expr| {
-        d.rec
+        d.kind.is_rec()
             && matches!(&typemorph::unparen(e).kind, ExprKind::Apply(ap)
                 if matches!(&typemorph::unparen(&ap.function).kind,
                     ExprKind::Ref { name } if name.to_string() == *n.name))
@@ -571,7 +572,7 @@ fn forwarded_uses<'a>(
             let st: &'a Expr = stmts[k].2;
             if let ExprKind::Bind(b) = &st.kind
                 && let (StructurePattern::Bind(g), None, false) =
-                    (&b.pattern, &b.typ, b.rec)
+                    (&b.pattern, &b.typ, b.kind.is_rec())
                 && matches!(&typemorph::unparen(&b.value).kind,
                     ExprKind::Ref { name } if name.to_string() == f)
             {
@@ -732,8 +733,7 @@ fn with_first_statement(
         let body = ExprKind::Block {
             exprs: Arc::from_iter([
                 ExprKind::Bind(Arc::new(BindExpr {
-                    rec: false,
-                    mutable: false,
+                    kind: BindKind::Plain,
                     pattern: StructurePattern::Bind(Name::from("tm__0")),
                     typ,
                     value: test,
@@ -801,7 +801,7 @@ pub(super) fn shared_var(
                 let cname = name.to_string();
                 (0..i).any(|j| {
                     i < j + sizes[j]
-                        && matches!(&pre[j].kind, ExprKind::Bind(b) if b.rec)
+                        && matches!(&pre[j].kind, ExprKind::Bind(b) if b.kind.is_rec())
                         && typemorph::binds(&pre[j], &cname)
                 })
             }
@@ -1175,7 +1175,9 @@ pub(super) fn retype(
             break;
         }
         let ExprKind::Bind(b) = &stmt.kind else { continue };
-        let (StructurePattern::Bind(v), None, false) = (&b.pattern, &b.typ, b.rec) else {
+        let (StructurePattern::Bind(v), None, false) =
+            (&b.pattern, &b.typ, b.kind.is_rec())
+        else {
             continue;
         };
         // a let over ⊥ (its type a cell the first use decides) takes a
@@ -1217,13 +1219,15 @@ pub(super) fn retype(
                 name: ModPath::from([v.name.as_str()]),
                 at: WrittenAt::NOWHERE,
                 value: Arc::new(u.clone()),
-                deref: false,
+                kind: ConnectKind::Direct,
             }
             .to_expr_nopos();
             let mut with_writer: Vec<Expr> = block.to_vec();
-            with_writer[si] =
-                ExprKind::Bind(Arc::new(BindExpr { mutable: true, ..(**b).clone() }))
-                    .to_expr(block[si].pos);
+            with_writer[si] = ExprKind::Bind(Arc::new(BindExpr {
+                kind: BindKind::Mut,
+                ..(**b).clone()
+            }))
+            .to_expr(block[si].pos);
             with_writer.insert(si + 1, write);
             let sites = affected_stmts(&with_writer, si, v);
             let cand =
@@ -1264,7 +1268,9 @@ pub(crate) fn writes(stmts: &[Expr], v: &str) -> bool {
     stmts.iter().any(|s| {
         s.fold(false, &mut |m, n| {
             m || match &n.kind {
-                ExprKind::Connect { name, deref: false, .. } => name.to_string() == v,
+                ExprKind::Connect { name, kind: ConnectKind::Direct, .. } => {
+                    name.to_string() == v
+                }
                 ExprKind::ByRef(Mutability::Mut, x) => is_v(x),
                 _ => false,
             }
@@ -1452,7 +1458,9 @@ pub(super) fn widen_through_let(
             break;
         }
         let ExprKind::Bind(b) = &stmt.kind else { continue };
-        let (StructurePattern::Bind(w), None, false) = (&b.pattern, &b.typ, b.rec) else {
+        let (StructurePattern::Bind(w), None, false) =
+            (&b.pattern, &b.typ, b.kind.is_rec())
+        else {
             continue;
         };
         if matches!(b.value.kind, ExprKind::Lambda(_))
@@ -1518,8 +1526,8 @@ pub(super) fn mono_reuse(
             break;
         }
         let ExprKind::Bind(b) = &stmt.kind else { continue };
-        let (StructurePattern::Bind(f), ExprKind::Lambda(l), false, false) =
-            (&b.pattern, &b.value.kind, b.rec, b.mutable)
+        let (StructurePattern::Bind(f), ExprKind::Lambda(l), BindKind::Plain) =
+            (&b.pattern, &b.value.kind, b.kind)
         else {
             continue;
         };
@@ -1615,8 +1623,7 @@ pub(super) fn mono_reuse(
         };
         let bind = |name: &str, mutable: bool, value: Expr| {
             ExprKind::Bind(Arc::new(BindExpr {
-                rec: false,
-                mutable,
+                kind: if mutable { BindKind::Mut } else { BindKind::Plain },
                 pattern: StructurePattern::Bind(Name::from(name)),
                 typ: None,
                 value,
@@ -1653,7 +1660,7 @@ pub(super) fn mono_reuse(
             value: Arc::new(
                 ExprKind::Ref { name: ModPath::from(["tm__3"]) }.to_expr_nopos(),
             ),
-            deref: true,
+            kind: ConnectKind::Deref,
         }
         .to_expr_nopos();
         let wrapped = ExprKind::Block {

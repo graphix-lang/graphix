@@ -371,7 +371,7 @@ where
             }
             for s in stmts {
                 match &s.kind {
-                    ExprKind::Bind(b) if b.rec => {
+                    ExprKind::Bind(b) if b.kind.is_rec() => {
                         w.bind_pat(&b.pattern);
                         w.walk_expr(&b.value);
                     }
@@ -398,7 +398,7 @@ where
             }
             match &e.kind {
                 ExprKind::Block { exprs } => self.walk_stmts(exprs),
-                ExprKind::Bind(b) if b.rec => self.scoped(|w| {
+                ExprKind::Bind(b) if b.kind.is_rec() => self.scoped(|w| {
                     w.bind_pat(&b.pattern);
                     w.walk_expr(&b.value);
                 }),
@@ -785,7 +785,7 @@ fn rewrite_step<'a>(
     local: &mut LocalScope<'a>,
     mode: Rewrite<'_>,
 ) -> Expr {
-    let rec = matches!(&x.kind, ExprKind::Bind(b) if b.rec);
+    let rec = matches!(&x.kind, ExprKind::Bind(b) if b.kind.is_rec());
     if rec {
         local.shadow(x, inner);
     }
@@ -903,11 +903,11 @@ fn rewrite_with_inner(
             }));
             ExprKind::Trait(Arc::new(TraitExpr { methods, ..(**t).clone() }))
         }
-        ExprKind::Connect { name, at, value, deref } => ExprKind::Connect {
-            name: rewrite_target(name, at.get().unwrap_or(e.pos), *deref, map),
+        ExprKind::Connect { name, at, value, kind } => ExprKind::Connect {
+            name: rewrite_target(name, at.get().unwrap_or(e.pos), kind.is_deref(), map),
             at: *at,
             value: Arc::new(rewrite(value, map)),
-            deref: *deref,
+            kind: *kind,
         },
         ExprKind::Until(x) => {
             ExprKind::Until(Arc::new(rewrite_with(x, map, mode.deferred(), res)))

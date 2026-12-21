@@ -236,6 +236,7 @@ pub(crate) fn def_encode(
         source,
         origin,
         level,
+        bind_id,
         captures: _,
         ..
     } = def;
@@ -264,6 +265,7 @@ pub(crate) fn def_encode(
     kind_encode(kind, buf)?;
     flags_encode(*flags, buf)?;
     source_data_encode(data, buf)?;
+    bind_id.get().copied().encode(buf)?;
     tables_encode(imaged_table.as_ref().map(|(t, i)| (*t, i)), buf)?;
     body_share_encode(shared.get(), buf)
 }
@@ -286,6 +288,7 @@ pub(crate) fn def_decode(
     let kind = kind_decode(buf)?;
     let flags = flags_decode(buf)?;
     let data = source_decode(buf)?;
+    let bind_id = Pack::decode(buf)?;
     let table = std::sync::Arc::new(tables_decode(buf)?);
     let shared = share_decode(buf)?;
     ctx.wrap_lambda(LambdaDef::from_image(
@@ -304,6 +307,7 @@ pub(crate) fn def_decode(
         kind,
         flags,
         data,
+        bind_id,
     ));
     Ok(id)
 }

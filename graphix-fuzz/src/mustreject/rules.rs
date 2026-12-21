@@ -104,11 +104,12 @@ pub(super) fn escape_mut(root: &Expr, cap: usize, out: &mut Vec<RejectProbe>) {
             break;
         }
         let ExprKind::Bind(b) = &block[si].kind else { continue };
-        let (StructurePattern::Bind(fname), None, false) = (&b.pattern, &b.typ, b.rec)
+        let (StructurePattern::Bind(fname), None, false) =
+            (&b.pattern, &b.typ, b.kind.is_rec())
         else {
             continue;
         };
-        if b.mutable || writes(block, &fname.name) {
+        if b.kind.is_mut() || writes(block, &fname.name) {
             continue;
         }
         let ExprKind::Lambda(l) = &b.value.kind else { continue };
@@ -311,11 +312,12 @@ pub(super) fn qop_no_error(
             break;
         }
         let ExprKind::Bind(b) = &block[si].kind else { continue };
-        let (StructurePattern::Bind(fname), None, false) = (&b.pattern, &b.typ, b.rec)
+        let (StructurePattern::Bind(fname), None, false) =
+            (&b.pattern, &b.typ, b.kind.is_rec())
         else {
             continue;
         };
-        if b.mutable || writes(block, &fname.name) {
+        if b.kind.is_mut() || writes(block, &fname.name) {
             continue;
         }
         let ExprKind::Lambda(l) = &b.value.kind else { continue };
@@ -587,7 +589,9 @@ pub(super) fn trait_bound_args(
         }
         let (si, at, stmt) = stmts[k];
         let ExprKind::Bind(b) = &stmt.kind else { continue };
-        let (StructurePattern::Bind(_), None, false) = (&b.pattern, &b.typ, b.rec) else {
+        let (StructurePattern::Bind(_), None, false) =
+            (&b.pattern, &b.typ, b.kind.is_rec())
+        else {
             continue;
         };
         let ExprKind::Lambda(l) = &b.value.kind else { continue };
@@ -959,7 +963,9 @@ pub(super) fn abstract_cast(
             continue;
         }
         let ExprKind::Bind(b) = &block[si].kind else { continue };
-        let (StructurePattern::Bind(v), None, false) = (&b.pattern, &b.typ, b.rec) else {
+        let (StructurePattern::Bind(v), None, false) =
+            (&b.pattern, &b.typ, b.kind.is_rec())
+        else {
             continue;
         };
         if open_init(types, block, si, &b.value) || writes(&block[si + 1..], &v.name) {

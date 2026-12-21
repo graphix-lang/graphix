@@ -47,15 +47,26 @@ use smallvec::SmallVec;
 use std::sync::Arc as SArc;
 use triomphe::Arc;
 
+/// How a lambda literal is bound at its definition site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum LambdaBinding {
+    #[default]
+    Unnamed,
+    /// Bound by an immutable `let`: its gate generalizes its signature.
+    Named,
+    /// Bound by `let mut`: cannot be generalized.
+    Mutable,
+}
+
 #[derive(Debug)]
 pub struct Lambda {
     spec: image::LazySpec,
     def: Value,
     typ: Type,
-    /// A binding names it (a direct `let` of it): its gate generalizes its
-    /// signature. Anywhere else its signature is one instance, its enclosing
+    /// How this lambda literal is bound: an immutable `let` generalizes its
+    /// signature; anywhere else its signature is one instance, its enclosing
     /// level's.
-    pub(crate) named: bool,
+    pub(crate) binding: LambdaBinding,
     /// Compiler-synthesized eta wrapper for a trait method used as a value
     /// (`compiler::eta_dispatcher`): allowed to hold its own trait quantifier
     /// when unnamed, checked inline at `around`.
@@ -410,7 +421,7 @@ impl Lambda {
             spec: spec.into(),
             def: def.clone(),
             typ,
-            named: false,
+            binding: LambdaBinding::Unnamed,
             eta: false,
             around,
             resident: TagValue::stale(def),
@@ -571,7 +582,7 @@ impl Update for Lambda {
                 bailat!(self.spec, "BUG: a lambda's signature took no row")
             };
             self.typ = applied;
-            if self.named {
+            if self.binding == LambdaBinding::Named {
                 if let Type::Fn(ref ft) = self.typ {
                     ft.generalize(def.level.depth());
                 }

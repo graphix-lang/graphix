@@ -426,9 +426,9 @@ fn walk_lambda_writes(
 ) {
     use ExprKind::*;
     crate::stack::ensure_sufficient(|| match &e.kind {
-        Connect { name, value, deref, .. } => {
+        Connect { name, value, kind, .. } => {
             walk_lambda_writes(value, def_env, scope, locals, out, unresolved);
-            if !*deref && !is_local_name(name, locals) {
+            if !kind.is_deref() && !is_local_name(name, locals) {
                 match def_env.lookup_bind(scope, name) {
                     Ok(Some((_, bind))) => {
                         out.insert(bind.id);
@@ -438,7 +438,7 @@ fn walk_lambda_writes(
             }
         }
         Bind(b) => {
-            if b.rec {
+            if b.kind.is_rec() {
                 b.pattern.with_names(&mut |n| locals.push(n.clone()));
                 walk_lambda_writes(&b.value, def_env, scope, locals, out, unresolved);
             } else {
@@ -647,10 +647,8 @@ fn collect_lambda_writes(
         }
     }
     if !fallbacks.is_empty() {
-        for &id in ctx.mut_binds.iter() {
-            if let Some(b) = ctx.env.by_id.get(&id)
-                && fallbacks.contains(crate::mod_root(&b.scope))
-            {
+        for (&id, b) in ctx.env.by_id.iter() {
+            if b.mutable && fallbacks.contains(crate::mod_root(&b.scope)) {
                 out.insert(id);
             }
         }
@@ -740,8 +738,8 @@ pub(super) fn plan_machines(graph: &StaticCallGraph<'_>, ctx: &CompileCtx) {
                     let mut scopes: LPooled<AHashSet<&str>> = LPooled::take();
                     let any_unknown = closures.iter().any(|cl| cl.all || cl.refs);
                     if any_unknown {
-                        for &id in ctx.mut_binds.iter() {
-                            if let Some(b) = ctx.env.by_id.get(&id) {
+                        for (_, b) in ctx.env.by_id.iter() {
+                            if b.mutable {
                                 scopes.insert(crate::mod_root(&b.scope));
                             }
                         }

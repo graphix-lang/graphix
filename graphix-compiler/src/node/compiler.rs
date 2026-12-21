@@ -17,9 +17,9 @@ use crate::{
     BindId, CFlag, CompileCtx, DefAssertion, DefAssertionKind, Node, NodeView, PrintFlag,
     Scope, bailat,
     expr::{
-        ApplyExpr, Arg, ArgKind, At, Attr, BinOp, Decorations, Expr, ExprId, ExprKind,
-        LambdaBody, LambdaExpr, ModPath, ModuleKind, Name, SelectExpr, StructExpr,
-        StructWithExpr, StructurePattern, print::PrettyDisplay,
+        ApplyExpr, Arg, ArgKind, At, Attr, BinOp, ConnectKind, Decorations, Expr, ExprId,
+        ExprKind, LambdaBody, LambdaExpr, ModPath, ModuleKind, Name, SelectExpr,
+        StructExpr, StructWithExpr, StructurePattern, print::PrettyDisplay,
     },
     format_with_flags,
     ide::{ModuleRefSite, ScopeMapEntry},
@@ -511,25 +511,34 @@ fn compile_kind(
             _ => not_an_expression(spec, "a module definition"),
         },
         ExprKind::Use { .. } => not_an_expression(spec, "a use declaration"),
-        ExprKind::Connect { deref, .. } if !pos.allows_connect() => match deref {
-            false => bailat!(
-                spec,
-                "a connect (`<-`) produces no value — it may only appear as a statement, \
+        ExprKind::Connect { kind, .. } if !pos.allows_connect() => {
+            match kind.is_deref() {
+                false => bailat!(
+                    spec,
+                    "a connect (`<-`) produces no value — it may only appear as a statement, \
                  select arm body, lambda body, or block's last expression (for less-than \
                  a negative number, add a space: `< -`)"
-            ),
-            true => bailat!(
-                spec,
-                "a connect (`<-`) produces no value — it may only appear as a statement, \
+                ),
+                true => bailat!(
+                    spec,
+                    "a connect (`<-`) produces no value — it may only appear as a statement, \
                  select arm body, lambda body, or block's last expression"
-            ),
-        },
-        ExprKind::Connect { name, value, deref: true, .. } => {
+                ),
+            }
+        }
+        ExprKind::Connect { name, value, kind: ConnectKind::Deref, .. } => {
             ConnectDeref::compile(ctx, flags, spec.clone(), scope, top_id, name, value)
         }
-        ExprKind::Connect { name, value, deref: false, .. } => {
-            Connect::compile(ctx, flags, spec.clone(), scope, top_id, name, value)
-        }
+        ExprKind::Connect { name, value, kind, .. } => Connect::compile(
+            ctx,
+            flags,
+            spec.clone(),
+            scope,
+            top_id,
+            name,
+            value,
+            kind.is_internal(),
+        ),
         ExprKind::Lambda(l) => {
             super::select::warn_undriven_writes(ctx, flags, spec, l)?;
             Lambda::compile(ctx, flags, spec.clone(), scope, l, top_id)

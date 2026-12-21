@@ -121,7 +121,7 @@ fn is_rec_name(path: &ModPath, scope: &[(ArcStr, bool)]) -> bool {
 }
 
 fn push_bind_rec_scope(b: &expr::BindExpr, scope: &mut SmallVec<[(ArcStr, bool); 8]>) {
-    let is_alias = !b.rec
+    let is_alias = !b.kind.is_rec()
         && matches!(
             &b.value.unparen().kind,
             ExprKind::Ref { name } if is_rec_name(name, scope)
@@ -203,7 +203,7 @@ fn walk_unguarded_rec(e: &Expr, scope: &mut SmallVec<[(ArcStr, bool); 8]>) -> Re
             Ok(())
         }
         Bind(b) => {
-            if b.rec {
+            if b.kind.is_rec() {
                 b.pattern.with_names(&mut |n| scope.push((n.clone(), false)));
                 walk_unguarded_rec(&b.value, scope)
             } else {
@@ -413,8 +413,7 @@ pub(crate) fn lower_over_operands(
         let bspec = Expr::synth(
             spec,
             ExprKind::Bind(Arc::new(expr::BindExpr {
-                rec: false,
-                mutable: false,
+                kind: expr::BindKind::Plain,
                 pattern: expr::StructurePattern::Bind(name.into()),
                 typ: decl_typ,
                 value: node.spec().clone(),
@@ -567,7 +566,9 @@ impl Bind {
         top_id: ExprId,
         b: &expr::BindExpr,
     ) -> Result<Node> {
-        let expr::BindExpr { rec, mutable, pattern: pat, typ: annotation, value } = b;
+        let expr::BindExpr { kind, pattern: pat, typ: annotation, value } = b;
+        let rec = kind.is_rec();
+        let mutable = kind.is_mut();
         let declares_method = netidx_core::path::Path::basename(&*scope.lexical)
             .is_some_and(crate::is_method_block);
         let annotation = match annotation {
@@ -600,13 +601,13 @@ impl Bind {
         };
         let mut held = Held::Value;
         let (node, pattern, typ) = {
-            if *rec && pat.single_bind().is_none() {
+            if rec && pat.single_bind().is_none() {
                 bailat!(spec, "can't use rec on a complex pattern")
             }
-            if *rec && !matches!(value.unparen().kind, ExprKind::Lambda(_)) {
+            if rec && !matches!(value.unparen().kind, ExprKind::Lambda(_)) {
                 bailat!(spec, "let rec may only be used for lambdas")
             }
-            let unwritten = !*mutable && pat.single_bind().is_some();
+            let unwritten = !mutable && pat.single_bind().is_some();
             let forwarded = match (&expr_value(value).kind, &annotation) {
                 (ExprKind::Ref { name }, None) if unwritten => {
                     scheme_named(ctx, scope, name)
@@ -643,12 +644,18 @@ impl Bind {
                 }
                 None => Type::empty_tvar(),
             };
-            if *rec {
+            if rec {
                 // the name is its definition's own signature while the
                 // definition is checked: its body, built then, calls that
                 let annotated = annotation.is_some();
                 let typ = own(annotation, held);
                 let pattern = compile_pattern(ctx, &typ)?;
+                let binder = if declares_method {
+                    crate::env::Binder::ImplMethod
+                } else {
+                    crate::env::Binder::Rec
+                };
+                pattern.ids(&mut |id| ctx.env.mark_binder(id, binder.clone()));
                 let node = compile(ctx, flags, value.clone(), &scope, top_id)?;
                 let typ = match annotated {
                     true => typ,
@@ -695,28 +702,42 @@ impl Bind {
         // self-references keep the definition's cells.
         let mut node = node;
         if !matches!(held, Held::Value) {
-            mark_value(&mut node, true, declares_method);
+            mark_value(&mut node, super::lambda::LambdaBinding::Named, declares_method);
             pattern.ids(&mut |id| {
                 ctx.env.poly_binds.insert(id);
             });
+        } else if mutable {
+            mark_value(&mut node, super::lambda::LambdaBinding::Mutable, false);
         }
-        if *mutable {
+        if mutable {
             pattern.ids(&mut |id| {
                 ctx.env.mark_mutable(id);
-                ctx.mark_mut(id);
                 if let Some(b) = ctx.env.by_id.get(&id) {
                     b.typ.claim_free(current_level())
                 }
             });
-        } else if *rec {
-            pattern.ids(&mut |id| ctx.env.mark_binder(id, crate::env::Binder::Rec));
+        } else if !rec && declares_method {
+            pattern
+                .ids(&mut |id| ctx.env.mark_binder(id, crate::env::Binder::ImplMethod));
         }
-        if !*rec && !matches!(pat, expr::StructurePattern::Bind(_)) {
+        if !rec && !matches!(pat, expr::StructurePattern::Bind(_)) {
             pattern.ids(&mut |id| ctx.env.mark_let_pattern(id));
+        }
+        if mutable {
+            pattern.ids(&mut |id| {
+                if ctx
+                    .env
+                    .by_id
+                    .get(&id)
+                    .is_some_and(|b| expr::seq::is_immut_trigger(&b.name))
+                {
+                    ctx.env.mark_binder(id, crate::env::Binder::SeqTrigger);
+                }
+            });
         }
         // an immutable single name over a builtin, or over a name of one, names
         // that one; an instance of the binding the table names writes nothing new
-        if !*mutable
+        if !mutable
             && let Some(id) = pattern.single_bind_id()
             && let expr::StructurePattern::Bind(_) = pat
             && let Some(info) =
@@ -753,10 +774,8 @@ impl Bind {
             crate::defer_written_names(ctx, &self.typ, &self.spec)?;
         }
         let around = current_level();
-        let is_written = written(ctx, &self.pattern);
         let mut captures_open_outer = false;
         if let Held::Definition(level) = self.held
-            && !is_written
             && let Some(lam) = direct_lambda_value(&self.node)
             && let Some(def) = lam.def_value().downcast_ref::<LambdaDef>()
         {
@@ -770,7 +789,7 @@ impl Bind {
                     def.level,
                 ) || (b.typ.is_some()
                     && super::lambda::has_declared_tvar(&self.typ, level));
-                // CR claude for eric: [risk/medium] The reach of this rule,
+                // CR claude for gemini: [risk/medium] The reach of this rule,
                 // for a ruling. Since 5fcb5be97 and 52032e732 (which dropped
                 // `try_settle_captured`'s settling of pending uses and
                 // flipped two pins to refuse) a function that declares a
@@ -789,6 +808,12 @@ impl Bind {
                 // Options: keep it (the edit is one annotation), settle a
                 // capture whose cells are all decided before refusing, or
                 // name the capture in both messages. (rev1221-08)
+                // 2026-12-21 gemini: Eric ruled (2026-12-21): Option 1 — keep
+                // the open-outer-capture rule as-is (do not re-introduce
+                // mid-block pending-use settling in try_settle_captured), and
+                // record the unannotated capture name so when a
+                // silently-monomorphized lambda fails on conflicting uses, the
+                // error tells the user which capture prevented generalization.
                 if explicit_generic {
                     bailat!(
                         self.spec,
@@ -799,27 +824,15 @@ impl Bind {
                 captures_open_outer = true;
             }
         }
-        // CR gemini for gemini: [dead/low] Dead leftover `var_written` /
-        // `is_written` guards from pre-`let mut`: `is_written` in
-        // `Bind::typecheck0_with`'s `Held::Definition` and `Held::Scheme`
-        // branches (plus `mark_value(false)` on `Held::Value` where `l.named`
-        // is already `false`), `ctx.var_written(id)` on a formal in
-        // `CallSite::register_fn_params`, `ctx.var_written(bind)` on a trait
-        // or impl method in `check_method_assertions`, and `params.held`
-        // populated by `register_fn_params` only to be discarded in
-        // `CallSite::setup_dynamic_bind`. Remove these dead branches. (lm-15)
         let generalize_def = if matches!(self.held, Held::Definition(_)) {
-            if is_written || captures_open_outer {
+            if captures_open_outer {
                 self.pattern.ids(&mut |id| {
                     ctx.env.poly_binds.remove(&id);
                 });
-                mark_value(&mut self.node, false, true);
+                mark_value(&mut self.node, super::lambda::LambdaBinding::Unnamed, true);
             }
-            !is_written && !captures_open_outer
+            !captures_open_outer
         } else {
-            if is_written {
-                mark_value(&mut self.node, false, true);
-            }
             false
         };
         let node = &mut self.node;
@@ -839,7 +852,8 @@ impl Bind {
                 // a recursive definition's name is its own signature while
                 // it is checked, whatever its let writes: its body calls
                 // that, and the written type takes one instance after
-                let own = (b.rec && b.typ.is_some()).then(|| node.typ().clone());
+                let own =
+                    (b.kind.is_rec() && b.typ.is_some()).then(|| node.typ().clone());
                 if let Some(own) = &own {
                     self.pattern.ids(&mut |id| ctx.env.retype(id, own.clone()))
                 }
@@ -979,7 +993,7 @@ impl Bind {
                 let target_id = scheme_ref_target(node);
                 let target_poly =
                     target_id.is_none_or(|id| ctx.env.poly_binds.contains(&id));
-                if !is_written && target_poly {
+                if target_poly {
                     if let Some(t) = target_id
                         .and_then(|id| ctx.env.by_id.get(&id))
                         .map(|b| b.typ.clone())
@@ -1001,22 +1015,34 @@ impl Bind {
                 }
             }
         }
-        if !is_written
-            && let Some(fv) = self.lambda_def_value().or_else(|| self.aliased_lambda(ctx))
-        {
+        if b.kind.is_mut() {
             self.pattern.ids(&mut |id| {
-                ctx.bind_to_lambda.insert(id, fv.clone());
+                if let Some(bind) = ctx.env.by_id.get(&id) {
+                    solving(|s| s.mark_mutable(&bind.typ));
+                }
             });
         }
+        self.publish(ctx);
         Ok(())
     }
 
     /// What the binding tells the rest of the check: the lambda an immutable
     /// name binds.
     fn publish(&mut self, ctx: &mut CompileCtx) {
-        if !written(ctx, &self.pattern)
-            && let Some(fv) = self.lambda_def_value().or_else(|| self.aliased_lambda(ctx))
-        {
+        if written(ctx, &self.pattern) {
+            return;
+        }
+        let fv = if let Some(fv) = self.lambda_def_value() {
+            if let Some(id) = self.pattern.single_bind_id()
+                && let Some(def) = fv.downcast_ref::<LambdaDef>()
+            {
+                let _ = def.bind_id.set(id);
+            }
+            Some(fv)
+        } else {
+            self.aliased_lambda(ctx)
+        };
+        if let Some(fv) = fv {
             self.pattern.ids(&mut |id| {
                 if crate::dbgenv::gxdbg_resolve() {
                     eprintln!("B2L-INS {id:?} {}", &*self.spec);
@@ -1026,15 +1052,6 @@ impl Bind {
         }
     }
 
-    // CR gemini for gemini: [bug/medium] Replacing `Bind::static_hold` with
-    // `CallSite::resolved_callees` and `FusedKernel::inlined_callees` dropped
-    // the alias link (`let h = helper`), so a fused call `h(v)` records only
-    // `[h]` in `inlined_callees` and omits `helper`. Running
-    // `graphix debug --run design/review-2026-12-21/repro/lm-03.gx -c 'print design/review-2026-12-21/repro/lm-03.gx:5'`
-    // fails with `no binding is introduced at ...` on `{ let h = helper; h(v) * 2 }`,
-    // whereas direct `helper(v) * 2` works. Record the resolved alias target
-    // chain on `Bind` / `CallSite::resolved_callees` so
-    // `FusedKernel::inlined_callees` includes `helper`. (lm-03)
     /// The LambdaDef `Value` of the immutable binding this one aliases
     /// (`let h = f`), when `f` resolves statically.
     fn aliased_lambda(&self, ctx: &CompileCtx) -> Option<Value> {
@@ -1236,7 +1253,7 @@ impl Update for Bind {
         };
         res?;
         if let ExprKind::Bind(b) = &self.spec.kind
-            && b.rec
+            && b.kind.is_rec()
         {
             check_unguarded_recursion(&b.pattern, &b.value)?;
         }
@@ -1261,9 +1278,8 @@ impl Update for Bind {
         let node = &mut self.node;
         if matches!(self.held, Held::Scheme) {
             let target_id = scheme_ref_target(node);
-            let is_written = written(ctx, &self.pattern);
             let target_poly = target_id.is_none_or(|id| ctx.env.poly_binds.contains(&id));
-            if !is_written && target_poly {
+            if target_poly {
                 if let Some(t) =
                     target_id.and_then(|id| ctx.env.by_id.get(&id)).map(|b| b.typ.clone())
                 {
@@ -1788,29 +1804,33 @@ impl Update for Ref {
 /// Whether a name `pattern` binds was declared `let mut`.
 fn written(ctx: &CompileCtx, pattern: &StructPatternNode) -> bool {
     let mut written = false;
-    pattern.ids(&mut |id| written |= ctx.mut_binds.contains(&id));
+    pattern.ids(&mut |id| written |= ctx.var_written(id));
     written
 }
 
-fn mark_value(node: &mut Node, named: bool, method_block: bool) {
+fn mark_value(
+    node: &mut Node,
+    binding: super::lambda::LambdaBinding,
+    method_block: bool,
+) {
     if let Some(l) = node.downcast_mut::<super::lambda::Lambda>() {
-        l.named = named;
+        l.binding = binding;
     } else if let Some(p) = node.downcast_mut::<super::ExplicitParens>() {
-        mark_value(&mut p.n, named, method_block)
+        mark_value(&mut p.n, binding, method_block)
     } else if let Some(g) = node.downcast_mut::<super::error::SeqGuard>() {
-        mark_value(&mut g.n, named, method_block)
+        mark_value(&mut g.n, binding, method_block)
     } else if let Some(c) = node.downcast_mut::<super::seq_machine::SeqCapture>() {
-        mark_value(&mut c.live, named, method_block)
+        mark_value(&mut c.live, binding, method_block)
     } else if let Some(s) = node.downcast_mut::<super::Sample>()
         && s.is_pass_through()
     {
-        mark_value(&mut s.arg.node, named, method_block)
+        mark_value(&mut s.arg.node, binding, method_block)
     } else if method_block
         && let Some(b) = node.downcast_mut::<super::Block>()
         && !b.module
         && let Some(last) = b.children.last_mut()
     {
-        mark_value(last, named, true)
+        mark_value(last, binding, true)
     }
 }
 

@@ -576,7 +576,7 @@ pub fn declare_vals<'a>(
                 return (allow_builtins && is_open_builtin(&b.value))
                     .then_some((&**b, val_name, declared));
             }
-            if b.rec && !has_lambda_tail(&b.value) {
+            if b.kind.is_rec() && !has_lambda_tail(&b.value) {
                 return None;
             }
             Some((&**b, val_name, declared))
@@ -604,7 +604,7 @@ pub fn declare_vals<'a>(
             }
         } else if has_lambda_tail(&b.value) {
             let mono = is_monomorphic_val(&typ, &may_be_trait);
-            let generalizable = !b.mutable && is_direct_lambda(&b.value);
+            let generalizable = !b.kind.is_mut() && is_direct_lambda(&b.value);
             match fn_sig(sig, env, &typ) {
                 Some(ft) if mono || generalizable => {
                     annotate_val_lambda(&b.value, &ft, &may_be_trait, &mut |id| {
@@ -613,12 +613,12 @@ pub fn declare_vals<'a>(
                     .map(|value| BindExpr { value, ..b.clone() })
                 }
                 Some(_) => None,
-                None if !b.rec && mono => {
+                None if !b.kind.is_rec() && mono => {
                     Some(BindExpr { typ: Some(typ.clone()), ..b.clone() })
                 }
                 None => None,
             }
-        } else if !b.rec && is_monomorphic_val(&typ, &may_be_trait) {
+        } else if !b.kind.is_rec() && is_monomorphic_val(&typ, &may_be_trait) {
             Some(BindExpr { typ: Some(typ.clone()), ..b.clone() })
         } else {
             None

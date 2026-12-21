@@ -548,7 +548,7 @@ impl CallSite {
             let param_binds = {
                 let apply =
                     self.callee.apply().expect("static callee must have an apply");
-                self.register_fn_params(ctx, apply, &instance_ftype, def.source)
+                self.register_fn_params(ctx, apply, &instance_ftype, def.source, true)
             };
             param_binds.held.iter().for_each(|id| self.record_resolved_callee(*id));
             if let Some(instance) = instance {
@@ -698,9 +698,7 @@ impl CallSite {
         {
             return Ok(None);
         }
-        if let Some(id) = static_ref_id {
-            self.record_resolved_callee(id);
-        }
+        self.record_resolved_def(static_ref_id, def);
         self.resolve_static(ctx, def).map(|()| None)
     }
 
@@ -821,10 +819,11 @@ impl CallSite {
         let Some(def) = fv.downcast_ref::<LambdaDef>() else {
             return Ok(());
         };
-        if let NodeView::Ref(r) = self.fnode.view() {
-            let id = r.id;
-            self.record_resolved_callee(id);
-        }
+        let static_id = match self.fnode.view() {
+            NodeView::Ref(r) => Some(r.id),
+            _ => None,
+        };
+        self.record_resolved_def(static_id, def);
         let names = ctx.pending_names.len();
         let _level = AtLevel::enter(Level::TOP);
         let res = self.resolve_static(ctx, def);
@@ -890,6 +889,7 @@ impl CallSite {
         apply: &dyn Apply,
         ftype: &FnType,
         source: ExprId,
+        collect_held: bool,
     ) -> FnParams {
         let mut params = FnParams::default();
         let ApplyView::Lambda(g) = apply.view() else {
@@ -902,9 +902,6 @@ impl CallSite {
             let k = (source, i as u32);
             params.formals.push((k, ctx.instance_fn_params.insert(k, id)));
             if !farg.typ.is_function(&ctx.env) {
-                continue;
-            }
-            if ctx.var_written(id) {
                 continue;
             }
             let param_binds = &mut params.binds;
@@ -926,7 +923,14 @@ impl CallSite {
                         continue;
                     }
                     if let Some(fv) = ctx.bind_to_lambda.get(&r.id).cloned() {
-                        params.held.push(r.id);
+                        if collect_held {
+                            params.held.push(r.id);
+                            if let Some(def) = fv.downcast_ref::<LambdaDef>()
+                                && let Some(def_id) = def.bind_id()
+                            {
+                                params.held.push(def_id);
+                            }
+                        }
                         if let Some(def) = fv.downcast_ref::<LambdaDef>() {
                             ctx.fn_forward_resolutions.insert(id, def.id);
                         }

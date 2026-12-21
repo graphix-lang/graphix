@@ -118,14 +118,9 @@ fn pretty_seq_head(buf: &mut PrettyBuf, s: &SeqExpr) -> fmt::Result {
 /// The `let [mut] pattern[: type] = ` of a bound seq trigger; the value
 /// follows under the trigger's own parenthesization.
 fn write_seq_let(f: &mut impl Write, b: &BindExpr) -> fmt::Result {
-    let kw = match (b.rec, b.mutable) {
-        (true, _) => " rec",
-        (false, true) => " mut",
-        (false, false) => "",
-    };
     match &b.typ {
-        None => write!(f, "let{kw} {} = ", b.pattern),
-        Some(typ) => write!(f, "let{kw} {}: {typ} = ", b.pattern),
+        None => write!(f, "let{} {} = ", b.kind, b.pattern),
+        Some(typ) => write!(f, "let{} {}: {typ} = ", b.kind, b.pattern),
     }
 }
 
@@ -1137,8 +1132,8 @@ impl PrettyDisplay for ExprKind {
                 })?;
                 writeln!(buf, "}}")
             }
-            Connect { name, value, deref, .. } => {
-                let deref = if *deref { "*" } else { "" };
+            Connect { name, value, kind, .. } => {
+                let deref = if kind.is_deref() { "*" } else { "" };
                 write!(buf, "{deref}{} <-", Written(name))?;
                 pretty_tail(buf, value)
             }
@@ -1548,8 +1543,8 @@ impl ExprKind {
             ExprKind::Constant(v) => write!(f, "{}", Literal(v)),
             ExprKind::Bind(b) => write!(f, "{b}"),
             ExprKind::StructWith(sw) => write!(f, "{sw}"),
-            ExprKind::Connect { name, value, deref, .. } => {
-                let deref = if *deref { "*" } else { "" };
+            ExprKind::Connect { name, value, kind, .. } => {
+                let deref = if kind.is_deref() { "*" } else { "" };
                 write!(f, "{deref}{} <- {value}", Written(name))
             }
             ExprKind::Use { reexport, names } => {

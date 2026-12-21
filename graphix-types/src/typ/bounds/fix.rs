@@ -1099,11 +1099,25 @@ impl Solving {
         waiting
     }
 
-    /// Record every open non-generic cell appearing in a negative (parameter or
-    /// `&mut`) position inside the lower bounds of any live open cell at
-    /// `max_depth` or shallower, catching even shadowed bindings whose cells
-    /// remain live in the solver.
+    /// Record open non-generic cells belonging to a `let mut` binding so the
+    /// capture gate treats them as mutable without scanning the environment.
+    pub fn mark_mutable(&mut self, t: &Type) {
+        if t.is_tvar_free() {
+            return;
+        }
+        for c in super::cells_in(t) {
+            if !c.level().is_generic() && c.is_open() {
+                self.mutable_cells.insert(c.cell_addr());
+            }
+        }
+    }
+
+    /// Record every open non-generic cell belonging to a `let mut` binding or
+    /// appearing in a negative (parameter or `&mut`) position inside the lower
+    /// bounds of any live open cell at `max_depth` or shallower, catching even
+    /// shadowed bindings whose cells remain live in the solver.
     pub fn collect_open_negative_cells(&self, max_depth: u32, out: &mut AHashSet<usize>) {
+        out.extend(self.mutable_cells.iter().copied());
         for c in self.cells.iter() {
             if !c.is_open()
                 || quantified(c)

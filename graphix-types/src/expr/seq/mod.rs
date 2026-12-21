@@ -9,9 +9,9 @@
 //! consumes one argument snapshot per entry.
 
 use super::{
-    ApplyExpr, Arg, ArgKind, BinOp, BindExpr, Decorations, Expr, ExprId, ExprKind,
-    LambdaBody, LambdaExpr, ModPath, ModuleKind, Pattern, SelectExpr, SeqExpr, SeqKind,
-    SeqTrigger, StructurePattern, TryWithExpr, WrittenAt,
+    ApplyExpr, Arg, ArgKind, BinOp, BindExpr, BindKind, ConnectKind, Decorations, Expr,
+    ExprId, ExprKind, LambdaBody, LambdaExpr, ModPath, ModuleKind, Pattern, SelectExpr,
+    SeqExpr, SeqKind, SeqTrigger, StructurePattern, TryWithExpr, WrittenAt,
 };
 use crate::{
     SourcePosition,
@@ -47,9 +47,14 @@ pub(crate) const CORE_ROOT: &str = "#core";
 /// The label of a machine with no run in progress.
 pub const IDLE: i64 = -1;
 
-/// The prefix of a run's snapshot of its trigger, or of a name a `seq
-/// let` binds: `#seqt<id>_<written>`.
+/// The prefix of a run's snapshot of its trigger, or of a mutable name a
+/// `seq let mut` binds: `#seqt<id>_<written>`.
 const TRIGGER: &str = "#seqt";
+
+/// The prefix of an immutable `seq let` trigger cell: `#seqti<id>_<written>`.
+/// Declared `let mut` so the machine may write it each run, while marked
+/// [`crate::env::Binder::SeqTrigger`] so user writes and `&mut` are refused.
+const IMMUT_TRIGGER: &str = "#seqti";
 
 /// Separates a cell's numbers from each other and from the written name
 /// it holds.
@@ -64,7 +69,8 @@ const CAUGHT: &str = "#seqe";
 
 /// The cells named for what the program wrote, and how many numbers
 /// precede the written name in each.
-const WRITTEN_CELLS: [(&str, usize); 6] = [
+const WRITTEN_CELLS: [(&str, usize); 7] = [
+    (IMMUT_TRIGGER, 1),
     (TRIGGER, 1),
     (ENTRY_SNAPSHOT, 3),
     (CAPTURE, 2),
@@ -72,6 +78,11 @@ const WRITTEN_CELLS: [(&str, usize); 6] = [
     (on::SAMPLE, 2),
     (on::TARGET, 2),
 ];
+
+/// Whether `cell` is an immutable `seq let` trigger cell (`#seqti<id>_<name>`).
+pub fn is_immut_trigger(cell: &str) -> bool {
+    written_part(cell, IMMUT_TRIGGER, 1).is_some()
+}
 
 /// The cell `<numbered>_<written>`, which [`written_name`] reads back.
 fn written_cell(numbered: &str, written: &str) -> ArcStr {
@@ -266,14 +277,14 @@ fn lower_awaits(stmts: &[Expr]) -> Result<Arc<[Expr]>> {
                 }
                 None => s.clone(),
             },
-            ExprKind::Connect { name, at, value, deref } => match step(value)? {
+            ExprKind::Connect { name, at, value, kind } => match step(value)? {
                 Some(value) => renewed(
                     s,
                     ExprKind::Connect {
                         name: name.clone(),
                         at: *at,
                         value: Arc::new(value),
-                        deref: *deref,
+                        kind: *kind,
                     },
                 ),
                 None => s.clone(),
@@ -364,7 +375,7 @@ fn lower(spec: &Expr, env: &Env, scope: &ModPath) -> Result<Expr> {
 }
 
 fn refuse_rec(spec: &Expr, b: &BindExpr) -> Result<()> {
-    if b.rec {
+    if b.kind.is_rec() {
         return Err(
             anyhow!("a seq trigger cannot be rec: it has no self to recurse on").at(spec)
         );
@@ -385,7 +396,7 @@ fn trigger_aliases(seq: &Parts, env: &Env, scope: &ModPath) -> SmallVec<[ArcStr;
     for s in stmts {
         s.fold((), &mut |(), e| {
             if let ExprKind::Ref { name: n }
-            | ExprKind::Connect { name: n, deref: true, .. } = &e.kind
+            | ExprKind::Connect { name: n, kind: ConnectKind::Deref, .. } = &e.kind
                 && ref_key(n) != key
                 && !out.iter().any(|o| o.as_str() == ref_key(n))
                 && let Ok(Some((_, other))) = env.lookup_bind(scope, n)
@@ -417,7 +428,7 @@ fn reads_name(stmts: &[Expr], n: &str) -> bool {
                 || matches!(
                     &e.kind,
                     ExprKind::Ref { name }
-                        | ExprKind::Connect { name, deref: true, .. }
+                        | ExprKind::Connect { name, kind: ConnectKind::Deref, .. }
                         if ref_key(name) == n
                 )
         })
@@ -510,11 +521,20 @@ fn find_outside_lambdas(e: &Expr, pred: impl Fn(&Expr) -> bool) -> Option<Expr> 
     })
 }
 
-/// The variable a place expression is rooted at, if it names one.
-fn place_root(e: &Expr) -> Option<&ModPath> {
-    match &e.place()?.0.kind {
-        ExprKind::Ref { name } => Some(name),
-        _ => None,
+/// The variable a place expression is rooted at, if it names one,
+/// looking through parentheses and `live(..)`.
+fn place_root(mut e: &Expr) -> Option<&ModPath> {
+    loop {
+        e = match &e.kind {
+            ExprKind::ExplicitParens(inner)
+            | ExprKind::Live(inner)
+            | ExprKind::ArrayRef { source: inner, .. }
+            | ExprKind::TupleRef { source: inner, .. }
+            | ExprKind::StructRef { source: inner, .. }
+            | ExprKind::MapRef { source: inner, .. } => inner,
+            ExprKind::Ref { name } => return Some(name),
+            _ => return None,
+        }
     }
 }
 
@@ -819,36 +839,41 @@ fn entry_snapshot(pos: SourcePosition, pc: &str, input: &str) -> Expr {
 }
 
 fn let_bind(pos: SourcePosition, name: &str, typ: Option<Type>, value: Expr) -> Expr {
-    let_pat(pos, false, StructurePattern::Bind(Name::from(name)), typ, value)
+    let_pat(pos, BindKind::Plain, StructurePattern::Bind(Name::from(name)), typ, value)
 }
 
 fn let_mut_bind(pos: SourcePosition, name: &str, typ: Option<Type>, value: Expr) -> Expr {
-    let_pat(pos, true, StructurePattern::Bind(Name::from(name)), typ, value)
+    let_pat(pos, BindKind::Mut, StructurePattern::Bind(Name::from(name)), typ, value)
 }
 
 fn let_pat(
     pos: SourcePosition,
-    mutable: bool,
+    kind: BindKind,
     pattern: StructurePattern,
     typ: Option<Type>,
     value: Expr,
 ) -> Expr {
-    ExprKind::Bind(Arc::new(BindExpr { rec: false, mutable, pattern, typ, value }))
-        .to_expr(pos)
+    ExprKind::Bind(Arc::new(BindExpr { kind, pattern, typ, value })).to_expr(pos)
 }
 
 fn connect(pos: SourcePosition, name: &str, value: Expr) -> Expr {
-    connect_path(pos, ModPath::from([name]), WrittenAt::NOWHERE, false, value)
+    connect_path(
+        pos,
+        ModPath::from([name]),
+        WrittenAt::NOWHERE,
+        ConnectKind::Internal,
+        value,
+    )
 }
 
 fn connect_path(
     pos: SourcePosition,
     name: ModPath,
     at: WrittenAt,
-    deref: bool,
+    kind: ConnectKind,
     value: Expr,
 ) -> Expr {
-    ExprKind::Connect { name, at, value: Arc::new(value), deref }.to_expr(pos)
+    ExprKind::Connect { name, at, value: Arc::new(value), kind }.to_expr(pos)
 }
 
 fn r#ref(pos: SourcePosition, name: &str) -> Expr {

@@ -208,9 +208,9 @@ impl DefWalker<'_> {
             | SeqMachine(_)
             | SeqCapture(_) => s.dynamic_call(),
             Ref { name } => self.read_name(name, locals, s, true),
-            Connect { name, value, deref, .. } => {
+            Connect { name, value, kind, .. } => {
                 self.walk(value, locals, s);
-                if *deref {
+                if kind.is_deref() {
                     s.reads.refs = true;
                     s.writes.refs = true;
                     self.read_name(name, locals, s, false);
@@ -235,7 +235,7 @@ impl DefWalker<'_> {
                 self.walk(inner, locals, s);
             }
             Bind(b) => {
-                if b.rec {
+                if b.kind.is_rec() {
                     b.pattern.with_names(&mut |n| locals.push(n.clone()));
                     self.walk(&b.value, locals, s);
                 } else {

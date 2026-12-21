@@ -202,7 +202,9 @@ fn writes(e: &Expr, out: &mut HashSet<ArcStr>) {
         _ => None,
     };
     match &e.kind {
-        ExprKind::Connect { name: n, deref: false, .. } => out.extend(name(n)),
+        ExprKind::Connect { name: n, kind, .. } if !kind.is_deref() => {
+            out.extend(name(n))
+        }
         ExprKind::ByRef(Mutability::Mut, r) => {
             if let ExprKind::Ref { name: n } = &value_of(r).kind {
                 out.extend(name(n))
@@ -1111,7 +1113,7 @@ impl Checker {
                 if !written && self.holds_generic(&b.value) {
                     let mark = self.s.vars.len();
                     let me = self.s.fresh_ty(lvl + 1, Kind::Single);
-                    if b.rec {
+                    if b.kind.is_rec() {
                         self.bind(name, Binding::Mono(me.clone()))
                     }
                     let t = self.definition(&b.value, lvl + 1)?;
@@ -1950,7 +1952,7 @@ impl Checker {
                 self.s.constrain(&t, &Ty::Ref(false, Rc::new(out.clone())))?;
                 out
             }
-            ExprKind::Connect { name, value, deref: true, .. } => {
+            ExprKind::Connect { name, value, kind, .. } if kind.is_deref() => {
                 let (target, v) = (self.lookup(name, lvl)?, self.infer(value, lvl)?);
                 let held = self.s.fresh_ty(lvl, Kind::Single);
                 self.s.constrain(&target, &Ty::Ref(true, Rc::new(held.clone())))?;
@@ -1969,7 +1971,7 @@ impl Checker {
             }
             ExprKind::Lambda(l) => self.lambda(l, lvl, false)?,
             ExprKind::Apply(a) => self.apply(a, lvl)?,
-            ExprKind::Connect { name, value, deref: false, .. } => {
+            ExprKind::Connect { name, value, kind, .. } if !kind.is_deref() => {
                 let target = self.lookup(name, lvl)?;
                 let v = self.infer(value, lvl)?;
                 self.s.constrain(&v, &target)?;

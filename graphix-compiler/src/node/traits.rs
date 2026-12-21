@@ -23,10 +23,10 @@ use crate::{
         TraitMethodSig, scope_is_under,
     },
     expr::{
-        ApplyExpr, At, Attr, BinOp, BindExpr, Decorations, ErrorSite, Expr, ExprId,
-        ExprKind, ImplExpr, ImplHead, LambdaBody, ModPath, ModuleKind, Name, Origin,
-        Pattern, SelectExpr, SigKind, StructurePattern, Told, TraitExpr, TraitMethod,
-        WrittenAt,
+        ApplyExpr, At, Attr, BinOp, BindExpr, BindKind, Decorations, ErrorSite, Expr,
+        ExprId, ExprKind, ImplExpr, ImplHead, LambdaBody, ModPath, ModuleKind, Name,
+        Origin, Pattern, SelectExpr, SigKind, StructurePattern, Told, TraitExpr,
+        TraitMethod, WrittenAt,
         declared::{annotate_lambda, has_lambda_tail, method_sig_at},
     },
     ide::ModuleRefSite,
@@ -250,21 +250,6 @@ fn check_method_assertions<'a>(
 ) -> Result<()> {
     for method in methods.iter().filter(|m| !m.requires.is_empty()) {
         let Some((bind, site)) = lookup(method) else { continue };
-        if ctx.var_written(bind) {
-            let mut reqs = CompactString::const_new("");
-            for (i, r) in method.requires.iter().enumerate() {
-                if i > 0 {
-                    reqs.push(' ');
-                }
-                let _ = write!(reqs, "#[{r}]");
-            }
-            bailat!(
-                site,
-                "method {} of trait {trait_name} requires {reqs} and cannot be rebound \
-                 or mutated via `<-` or `&mut`",
-                method.name
-            );
-        }
         let Some(def) =
             ctx.bind_to_lambda.get(&bind).and_then(|v| v.downcast_ref::<LambdaDef>())
         else {
@@ -791,8 +776,7 @@ impl Trait {
                 let name =
                     Name { name: ArcStr::from(private.as_str()), ..m.name.clone() };
                 let b = BindExpr {
-                    rec: false,
-                    mutable: false,
+                    kind: BindKind::Plain,
                     pattern: StructurePattern::Bind(name),
                     typ: signature_of(body, sig),
                     value: annotate_lambda(body, sig, &[literal!("self")]),
@@ -1845,8 +1829,7 @@ impl Impl {
                 signature_of(&b.value, &sig)
             };
             let b = BindExpr {
-                rec: b.rec,
-                mutable: b.mutable,
+                kind: b.kind,
                 pattern: b.pattern.clone(),
                 typ: b.typ.clone().or(declared),
                 value: annotate_lambda(&b.value, &sig, &head_vars),
@@ -2515,7 +2498,7 @@ impl CallSite {
             && let Some(fv) = ctx.bind_to_lambda.get(&bind).cloned()
             && let Some(ldef) = fv.downcast_ref::<LambdaDef>()
         {
-            self.record_resolved_callee(bind);
+            self.record_resolved_def(Some(bind), ldef);
             self.resolve_static(ctx, ldef)?;
         }
         Ok(None)
@@ -2697,8 +2680,7 @@ impl CallSite {
                 false => call,
                 true => {
                     let own = mk(ExprKind::Bind(Arc::new(BindExpr {
-                        rec: false,
-                        mutable: false,
+                        kind: BindKind::Plain,
                         pattern: StructurePattern::Bind(literal!("#t").into()),
                         typ: Some(mem.clone()),
                         value: mk(ExprKind::Ref {

@@ -4,8 +4,8 @@
 //! rebuilds the root's value along it.
 
 use super::{
-    VarRead, audit_quiet, bind::Ref, coretraits::with_value_hooks, delivered_view,
-    read_var_by, solving,
+    VarRead, audit_quiet, coretraits::with_value_hooks, delivered_view, read_var_by,
+    solving,
 };
 use crate::{
     BindId, CFlag, CompileCtx, ExecCtx, Node, NodeView, Notify, Refs, Scope, Tag,
@@ -36,7 +36,6 @@ use netidx_core::pack::{Pack, PackError, encode_varint, varint_len};
 use netidx_value::{ValError, Value};
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
-use std::any::Any;
 use triomphe::Arc;
 
 /// One accessor of a path: an array or tuple index (negative from the
@@ -448,17 +447,40 @@ struct Resolved<'a> {
     moved: bool,
 }
 
+/// Unwrap `#[serial]` / `#[parallel]` (`ForkControl`) wrappers around a place
+/// or reference target so mutability checks, `Use::Write`, and runtime
+/// `root_place` resolution see the underlying `Ref` or `Deref`.
+fn peel_fork_control(mut n: &Node) -> &Node {
+    while let NodeView::ForkControl(f) = n.view() {
+        n = &f.n;
+    }
+    n
+}
+
+fn peel_fork_control_mut(mut n: &mut Node) -> &mut Node {
+    loop {
+        if matches!(n.view(), NodeView::ForkControl(_)) {
+            n = &mut n
+                .downcast_mut::<super::fork_control::ForkControl>()
+                .expect("ForkControl view")
+                .n;
+        } else {
+            return n;
+        }
+    }
+}
+
 /// The binding a place's root stands for and the path already under
 /// it (a dereferenced place reference composes); `None` while a
 /// dereferenced reference is bottom.
 fn root_place(root: &Node) -> Option<(BindId, &Path)> {
-    let any = &**root as &dyn Any;
-    match any.downcast_ref::<Ref>() {
-        Some(r) => Some((r.id, Path::empty())),
-        None => {
-            let a = any.downcast_ref::<Deref>()?.addr.as_ref()?;
+    match peel_fork_control(root).view() {
+        NodeView::Ref(r) => Some((r.id, Path::empty())),
+        NodeView::Deref(d) => {
+            let a = d.addr.as_ref()?;
             Some((a.id, &a.path))
         }
+        _ => None,
     }
 }
 
@@ -609,7 +631,7 @@ impl Place {
     /// The keys fuse as parts; the root only descends, so it stays the
     /// variable or dereference `root_place` reads.
     fn fuse(&mut self, ctx: &mut CompileCtx) -> Result<()> {
-        descend(&mut self.root, ctx)?;
+        descend(peel_fork_control_mut(&mut self.root), ctx)?;
         let keys = self.steps.iter_mut().filter_map(|s| match s {
             PlaceStep::Index(n) | PlaceStep::Key(n, _) => Some(n),
             PlaceStep::Tuple(_) | PlaceStep::Field(_) => None,
@@ -777,12 +799,12 @@ impl ByRef {
             }
             None => {
                 let child = compile(ctx, flags, expr.unparen().clone(), scope, top_id)?;
-                let named = match (&*child as &dyn Any).downcast_ref::<Ref>() {
-                    Some(c) => {
+                let named = match peel_fork_control(&child).view() {
+                    NodeView::Ref(c) => {
                         ctx.env.byref_chain.insert(id, c.id);
                         true
                     }
-                    None => false,
+                    _ => false,
                 };
                 let referent = match mutability {
                     Mutability::Mut if !named => Type::empty_tvar(),
@@ -807,30 +829,17 @@ impl ByRef {
                 (Referent::Channel(child), Type::ByRef(mutability, TypArc::new(referent)))
             }
         };
-        // CR gemini for gemini: [bug/medium] `#[serial]`/`#[parallel]`
-        // (`ForkControl`) on a `&mut` target bypasses `check_mutable_write`
-        // and `Use::Write`. `Place::of` delegates to `Expr::place`, which
-        // ignores `Expr::dec`, so `p.root` compiles to `ForkControl(Ref)` or
-        // `ForkControl(Deref)`. The direct downcasts below and in
-        // `ByRef::typecheck0_with` return `None` (skipping mutability and
-        // read-only `&T` checks), `root_place` returns `None` so place writes
-        // silently vanish into `RefPath::Nowhere` (even on valid `let mut`),
-        // and `&mut (#[serial] x)` skips `check_mutable_write` and creates a
-        // detached cell. Unwrap or refuse `ForkControl` on `&mut` place
-        // targets in `Place::of`, `ByRef::compile`, `ByRef::typecheck0_with`,
-        // and `root_place`. probe: design/review-2026-12-21/repro/lm-02.gx
-        // (`graphix --no-cache` accepts immutable `s` and read-only `&s.a`
-        // and prints `s=1 m=10`, dropping the write to `let mut m`). (lm-02)
         // a writable reference may target only a mutable binding in this module
         if let Mutability::Mut = mutability {
-            let named = match &referent {
-                Referent::Place(p) => (&*p.root as &dyn Any).downcast_ref::<Ref>(),
-                Referent::Channel(c) => (&**c as &dyn Any).downcast_ref::<Ref>(),
+            let target = match &referent {
+                Referent::Place(p) => peel_fork_control(&p.root),
+                Referent::Channel(c) => peel_fork_control(c),
             };
-            if let Some(r) = named
+            if let NodeView::Ref(r) = target.view()
                 && let Some(bind) = ctx.env.by_id.get(&r.id)
             {
-                super::check_mutable_write(bind, scope, true).map_err(|e| e.at(&spec))?;
+                super::check_mutable_write(bind, scope, true, false)
+                    .map_err(|e| e.at(&spec))?;
             }
         }
         Ok(Self::with(spec, typ, referent, id))
@@ -1459,7 +1468,8 @@ impl ByRef {
         // the expression's values flow into and its uses decide
         let t = match &self.referent {
             Referent::Channel(n)
-                if *mutability == Mutability::Mut && !(&**n as &dyn Any).is::<Ref>() =>
+                if *mutability == Mutability::Mut
+                    && !matches!(peel_fork_control(n).view(), NodeView::Ref(_)) =>
             {
                 return wrap!(self, cell.check_contains(&ctx.env, n.typ()));
             }
@@ -1468,8 +1478,7 @@ impl ByRef {
                 let writable = *mutability == Mutability::Mut;
                 // a writable place through `*r` writes through `r`: what
                 // `*r` reads is written back whole
-                if writable
-                    && let Some(d) = (&*p.root as &dyn Any).downcast_ref::<Deref>()
+                if writable && let NodeView::Deref(d) = peel_fork_control(&p.root).view()
                 {
                     let write = Use::Write { value: d.typ.clone() };
                     wrap!(self, solving(|s| s.watch(&ctx.env, d.child.typ(), write)))?;

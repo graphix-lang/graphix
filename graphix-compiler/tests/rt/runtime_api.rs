@@ -834,8 +834,7 @@ async fn rearmed_or_cancelled_timer_ignores_stale_completion_and_keeps_handle()
 
 /// Failing `compile_script_root` (on `CFlag::WarningsAreErrors`) and failing
 /// `compile_callable` (in `check_and_fuse_with` after elaborating an instance)
-/// both roll back `env`, `lambda_defs`, `mut_binds`, `tags`, and
-/// `bind_reads`.
+/// both roll back `env`, `lambda_defs`, `tags`, and `bind_reads`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_script_warning_and_callable_compile_roll_back_state() -> Result<()> {
     // Part 1: compile_script_root failing on unused import under WarningsAreErrors.
@@ -894,7 +893,7 @@ async fn failed_script_warning_and_callable_compile_roll_back_state() -> Result<
             (
                 ctx.env.by_id.len(),
                 ctx.cx.lambda_defs.len(),
-                ctx.cx.mut_binds.len(),
+                ctx.env.by_id.iter().filter(|(_, b)| b.mutable).count(),
                 ctx.cx.bind_to_lambda.len(),
             )
         })
@@ -911,7 +910,7 @@ async fn failed_script_warning_and_callable_compile_roll_back_state() -> Result<
             (
                 ctx.env.by_id.len(),
                 ctx.cx.lambda_defs.len(),
-                ctx.cx.mut_binds.len(),
+                ctx.env.by_id.iter().filter(|(_, b)| b.mutable).count(),
                 ctx.cx.bind_to_lambda.len(),
             )
         })

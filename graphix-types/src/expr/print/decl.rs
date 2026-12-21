@@ -377,28 +377,18 @@ impl PrettyDisplay for Sig {
 
 impl fmt::Display for BindExpr {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let BindExpr { rec, mutable, pattern, typ, value } = self;
-        let kw = match (*rec, *mutable) {
-            (true, _) => " rec",
-            (false, true) => " mut",
-            (false, false) => "",
-        };
+        let BindExpr { kind, pattern, typ, value } = self;
         match typ {
-            None => write!(f, "let{kw} {pattern} = {value}"),
-            Some(typ) => write!(f, "let{kw} {pattern}: {typ} = {value}"),
+            None => write!(f, "let{kind} {pattern} = {value}"),
+            Some(typ) => write!(f, "let{kind} {pattern}: {typ} = {value}"),
         }
     }
 }
 
 impl PrettyDisplay for BindExpr {
     fn fmt_pretty_inner(&self, buf: &mut PrettyBuf) -> fmt::Result {
-        let BindExpr { rec, mutable, pattern, typ, value } = self;
-        let kw = match (*rec, *mutable) {
-            (true, _) => " rec",
-            (false, true) => " mut",
-            (false, false) => "",
-        };
-        write!(buf, "let{kw} ")?;
+        let BindExpr { kind, pattern, typ, value } = self;
+        write!(buf, "let{kind} ")?;
         pretty_pattern_then(buf, pattern, if typ.is_some() { ":" } else { " =" })?;
         if let Some(typ) = typ {
             write!(buf, ": ")?;

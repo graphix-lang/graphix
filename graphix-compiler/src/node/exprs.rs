@@ -251,28 +251,33 @@ pub(crate) fn check_same_module_write(
     )
 }
 
-// CR gemini for gemini: [readability/low] Writing or taking `&mut` of a
-// sibling method inside a trait `impl` block (`node/traits.rs`) hits the
-// `Some(env::Binder::LetPattern) | None` arm of `check_mutable_write` and
-// prints `cannot write \`show\`: binding is not declared \`mut\`; declare it
-// with \`let mut\``, even though `impl_decl` forbids `let mut`. Mark `impl`
-// methods with a dedicated `Binder` or message saying `impl` methods are
-// immutable. (lm-13)
 /// Whether `bind` may be written directly (via `<-` or `&mut`) from `scope`:
-/// it must belong to this module and be declared `let mut`.
+/// it must belong to this module and be declared `let mut` (with `internal`
+/// allowing seq-machine writes to immutable `seq let` trigger cells).
 pub(crate) fn check_mutable_write(
     bind: &env::Bind,
     scope: &Scope,
     by_ref: bool,
+    internal: bool,
 ) -> Result<()> {
     check_same_module_write(bind, scope, by_ref)?;
-    if bind.mutable {
-        return Ok(());
-    }
     let what = match by_ref {
         true => "take a writable reference (&mut) to",
         false => "write",
     };
+    if matches!(bind.binder, Some(env::Binder::SeqTrigger)) {
+        if internal && !by_ref {
+            return Ok(());
+        }
+        let name = bind_display_name(bind);
+        bail!(
+            "cannot {what} `{name}`: it is not declared mutable; write \
+             `seq let mut ...`"
+        );
+    }
+    if bind.mutable {
+        return Ok(());
+    }
     let name = bind_display_name(bind);
     match &bind.binder {
         Some(env::Binder::Formal) => bail!(
@@ -289,6 +294,9 @@ pub(crate) fn check_mutable_write(
         Some(env::Binder::Rec) => {
             bail!("cannot {what} `{name}`: recursive bindings are immutable")
         }
+        Some(env::Binder::ImplMethod) => {
+            bail!("cannot {what} `{name}`: impl methods are immutable")
+        }
         Some(env::Binder::Referent) => {
             bail!("cannot {what} `{name}`: binding is not declared `mut`")
         }
@@ -296,6 +304,7 @@ pub(crate) fn check_mutable_write(
             "cannot {what} `{name}`: binding is not declared `mut`; \
              declare it with `let mut`"
         ),
+        Some(env::Binder::SeqTrigger) => unreachable!(),
     }
 }
 
@@ -322,6 +331,7 @@ impl Connect {
         top_id: ExprId,
         name: &ModPath,
         value: &Expr,
+        internal: bool,
     ) -> Result<Node> {
         let id =
             match ctx.env.lookup_bind(&scope.lexical, name).map_err(|e| e.at(&spec))? {
@@ -338,7 +348,7 @@ impl Connect {
             });
         }
         if let Some(bind) = ctx.env.by_id.get(&id) {
-            check_mutable_write(bind, scope, false).map_err(|e| e.at(&spec))?;
+            check_mutable_write(bind, scope, false, internal).map_err(|e| e.at(&spec))?;
         }
         let node = compile(ctx, flags, value.clone(), scope, top_id)?;
         Ok(Self::with(spec, node, id))

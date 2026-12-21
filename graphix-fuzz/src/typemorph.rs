@@ -17,9 +17,9 @@ use arcstr::ArcStr;
 use compact_str::format_compact;
 use graphix_compiler::{
     expr::{
-        ApplyExpr, Arg, ArgKind, BinOp, BindExpr, Expr, ExprKind, LambdaBody, LambdaExpr,
-        ModPath, ModuleKind, Name, SeqExpr, SeqTrigger, SigKind, StructurePattern,
-        TypeDefBody, TypeDefExpr, UseItem,
+        ApplyExpr, Arg, ArgKind, BinOp, BindExpr, BindKind, Expr, ExprKind, LambdaBody,
+        LambdaExpr, ModPath, ModuleKind, Name, SeqExpr, SeqTrigger, SigKind,
+        StructurePattern, TypeDefBody, TypeDefExpr, UseItem,
     },
     typ::{Type, TypeRef},
 };
@@ -262,8 +262,7 @@ pub(crate) fn probes_with_types(
             .collect();
         for i in sample(&sites, cap) {
             let bind = ExprKind::Bind(Arc::new(BindExpr {
-                rec: false,
-                mutable: false,
+                kind: BindKind::Plain,
                 pattern: StructurePattern::Bind(Name::from(VAL)),
                 typ: None,
                 value: pre[i].clone(),
@@ -348,8 +347,7 @@ pub(crate) fn probes_with_types(
             let ExprKind::Bind(b) = &stmts[si].kind else { continue };
             // a `let` over `never()` is an open cell, the value inlined ⊥;
             // a value that binds names binds them for the statements between
-            if b.rec
-                || b.mutable
+            if b.kind != BindKind::Plain
                 || b.typ.is_some()
                 || open_value(&b.value)
                 || leaks_binds(&b.value)
@@ -523,7 +521,7 @@ pub(crate) fn probes_with_types(
             else {
                 continue;
             };
-            if b.mutable || crate::mustreject::writes(&stmts, &f.name) {
+            if b.kind.is_mut() || crate::mustreject::writes(&stmts, &f.name) {
                 continue;
             }
             for a in l.args.iter() {
@@ -603,8 +601,7 @@ pub(crate) fn probes_with_types(
             }))
             .to_expr_nopos();
             let nb = ExprKind::Bind(Arc::new(BindExpr {
-                rec: b.rec,
-                mutable: b.mutable,
+                kind: b.kind,
                 pattern: b.pattern.clone(),
                 typ: Some(Type::Ref(graphix_compiler::TypArc::new(TypeRef::synthetic(
                     ModPath::root(),
@@ -686,8 +683,7 @@ fn extracted(root: &Expr, si: usize, gi: usize, lambda: Expr) -> Option<Expr> {
     let replaced = mutate::replace(root, gi, &r);
     let ExprKind::Block { exprs } = &replaced.kind else { return None };
     let bind = ExprKind::Bind(Arc::new(BindExpr {
-        rec: false,
-        mutable: false,
+        kind: BindKind::Plain,
         pattern: StructurePattern::Bind(Name::from(VAL)),
         typ: None,
         value: lambda,
@@ -1159,7 +1155,7 @@ pub(crate) fn for_each_reached(
                 child(body, arm, idx);
             }
         }
-        ExprKind::Bind(b) if !b.rec => child(&b.value, reached, idx),
+        ExprKind::Bind(b) if !b.kind.is_rec() => child(&b.value, reached, idx),
         // a labeled default compiles in the definition's scope, which no
         // parameter is in
         ExprKind::Lambda(l) => {
@@ -1201,7 +1197,7 @@ fn generic_names(root: &Expr) -> HashSet<String> {
     let mut names = HashSet::new();
     for e in mutate::preorder(root) {
         match &e.kind {
-            ExprKind::Bind(b) if !b.mutable && may_be_generic(&b.value, &names) => {
+            ExprKind::Bind(b) if !b.kind.is_mut() && may_be_generic(&b.value, &names) => {
                 b.pattern.with_names(&mut |n| {
                     names.insert(n.to_string());
                 });

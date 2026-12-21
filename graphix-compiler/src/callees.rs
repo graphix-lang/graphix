@@ -335,7 +335,6 @@ pub struct Saved {
     bind_to_lambda: TrackedMap<BindId, Value>,
     builtin_bindings: TrackedMap<BindId, BuiltinBindInfo>,
     fn_forward_resolutions: TrackedMap<BindId, LambdaId>,
-    mut_binds: TrackedSet<BindId>,
     bind_reads: TrackedMap<BindId, analysis::BindReads>,
     unresolved_trait_calls: TrackedMap<LambdaId, UnresolvedTraitCalls>,
     tags: TrackedSet<ArcStr>,
@@ -365,7 +364,6 @@ impl Saved {
             env,
             lambda_defs,
             bind_to_lambda,
-            mut_binds,
             static_callees,
             bind_reads,
             unresolved_trait_calls,
@@ -402,7 +400,6 @@ impl Saved {
             bind_to_lambda: bind_to_lambda.clone(),
             builtin_bindings: builtin_bindings.clone(),
             fn_forward_resolutions: fn_forward_resolutions.clone(),
-            mut_binds: mut_binds.clone(),
             bind_reads: bind_reads.lock().clone(),
             unresolved_trait_calls: unresolved_trait_calls.lock().clone(),
             tags: tags.clone(),
@@ -434,7 +431,6 @@ impl Saved {
             bind_to_lambda,
             builtin_bindings,
             fn_forward_resolutions,
-            mut_binds,
             bind_reads,
             unresolved_trait_calls,
             tags,
@@ -447,7 +443,6 @@ impl Saved {
         ctx.bind_to_lambda = bind_to_lambda;
         ctx.builtin_bindings = builtin_bindings;
         ctx.fn_forward_resolutions = fn_forward_resolutions;
-        ctx.mut_binds = mut_binds;
         *ctx.bind_reads.lock() = bind_reads;
         *ctx.unresolved_trait_calls.lock() = unresolved_trait_calls;
         ctx.tags = tags;

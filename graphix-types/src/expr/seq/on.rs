@@ -16,8 +16,8 @@ use super::{
 use crate::{
     env::Env,
     expr::{
-        ApplyExpr, Arg, ArgKind, At, BinOp, BindExpr, CatchExpr, CatchRole, Expr,
-        ExprKind, LambdaBody, LambdaExpr, ModPath, ModuleKind, Pattern, SelectExpr,
+        ApplyExpr, Arg, ArgKind, At, BinOp, BindExpr, CatchExpr, CatchRole, ConnectKind,
+        Expr, ExprKind, LambdaBody, LambdaExpr, ModPath, ModuleKind, Pattern, SelectExpr,
         SeqTrigger, TryWithExpr,
     },
     stack::ensure_sufficient,
@@ -462,7 +462,7 @@ fn expr_reads_outside(e: &Expr, locals: &mut LPooled<Vec<ArcStr>>) -> bool {
             let mut outside = false;
             for stmt in exprs.iter() {
                 match &stmt.kind {
-                    ExprKind::Bind(b) if b.rec => {
+                    ExprKind::Bind(b) if b.kind.is_rec() => {
                         b.pattern.with_names(&mut |n| locals.push(n.clone()));
                         if expr_reads_outside(&b.value, locals) {
                             outside = true;
@@ -563,7 +563,7 @@ fn clocked_derefs_stmts(
     let out: Arc<[Expr]> = exprs
         .iter()
         .map(|stmt| match &stmt.kind {
-            ExprKind::Bind(b) if b.rec => {
+            ExprKind::Bind(b) if b.kind.is_rec() => {
                 b.pattern.with_names(&mut |n| locals.push(n.clone()));
                 let value = clocked_derefs(&b.value, clock, locals);
                 renewed(
@@ -764,14 +764,14 @@ fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
             let bind = BindExpr { value, ..(**b).clone() };
             renewed(e, ExprKind::Bind(Arc::new(bind)))
         }
-        ExprKind::Connect { name, at: written, value, deref } => {
+        ExprKind::Connect { name, at: written, value, kind } => {
             let value = clocked(value, clock);
             let value = Arc::new(root(value, clock));
             let kind = ExprKind::Connect {
                 name: name.clone(),
                 at: *written,
                 value,
-                deref: *deref,
+                kind: *kind,
             };
             renewed(e, kind)
         }
@@ -854,8 +854,8 @@ fn bound_in(body: &[Expr]) -> LPooled<AHashSet<ArcStr>> {
 /// Every name `e` reads as a variable or writes through, by its key.
 fn names_read(e: &Expr, out: &mut AHashSet<ArcStr>) {
     e.fold((), &mut |(), x| {
-        if let ExprKind::Ref { name } | ExprKind::Connect { name, deref: true, .. } =
-            &x.kind
+        if let ExprKind::Ref { name }
+        | ExprKind::Connect { name, kind: ConnectKind::Deref, .. } = &x.kind
         {
             out.insert(ArcStr::from(ref_key(name)));
         }
@@ -889,7 +889,7 @@ pub(super) fn desugar(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
         captured(stmt, false, &mut |r| {
             let (name, at_pos) = match &r.kind {
                 ExprKind::Ref { name } => (name, r.pos),
-                ExprKind::Connect { name, at, deref: true, .. } => {
+                ExprKind::Connect { name, at, kind: ConnectKind::Deref, .. } => {
                     (name, at.get().unwrap_or(r.pos))
                 }
                 _ => return,
@@ -952,7 +952,7 @@ pub(super) fn desugar(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
     if let SeqTrigger::Bind(b) = trigger {
         out.push(let_pat(
             pos,
-            b.mutable,
+            b.kind,
             b.pattern.clone(),
             b.typ.clone(),
             r#ref(pos, &clock),

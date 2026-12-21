@@ -85,6 +85,11 @@ pub enum Binder {
     Catch,
     /// A `let rec` binding.
     Rec,
+    /// An immutable `seq let` trigger cell, which the seq machine writes on
+    /// each run while user code may not write or take `&mut` of it.
+    SeqTrigger,
+    /// A method bound inside a trait `impl` block.
+    ImplMethod,
 }
 
 impl fmt::Debug for Bind {
