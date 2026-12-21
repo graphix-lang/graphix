@@ -115,7 +115,7 @@ impl CallSite {
         // recorded, and its deletes cancel only its own pending refs
         self.clear_prepared_bind(ctx);
         ctx.apply_deferred();
-        let saved = crate::Saved::take_runtime(ctx);
+        let saved = crate::Saved::take(ctx);
         match self.build_bound(ctx, fv, f) {
             Ok(()) => {
                 ctx.control.rebuilt();
@@ -154,7 +154,7 @@ impl CallSite {
         if !ctx.lambda_defs.contains_key(&f.id) {
             return;
         }
-        let saved = crate::Saved::take_runtime(ctx);
+        let saved = crate::Saved::take(ctx);
         let prev_refs = mem::take(&mut ctx.pending_refs);
         let prev_discarded = mem::take(&mut ctx.discarded);
         match self.build_bound(ctx, fv.clone(), f) {

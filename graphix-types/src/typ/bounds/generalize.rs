@@ -1,5 +1,5 @@
 use super::{
-    Asked, Cells, Comparison, HeldBack, Kept, Left, Solving, Use, cells_of,
+    Asked, Cells, Comparison, HeldBack, Kept, Left, ScopeMark, Solving, Use, cells_of,
     copy::holds_unowned,
     debug, deep, feeders,
     fix::{finite_all, incomparable, kinds_apart, not_one, one_type},
@@ -114,6 +114,15 @@ pub(in crate::typ) fn negative_cells(
     positive: bool,
     out: &mut SmallVec<[TVar; 8]>,
 ) {
+    negative_cells_seen(t, positive, out, &mut PinnedKeySet::new())
+}
+
+pub(in crate::typ) fn negative_cells_seen(
+    t: &Type,
+    positive: bool,
+    out: &mut SmallVec<[TVar; 8]>,
+    seen: &mut PinnedKeySet<bool>,
+) {
     // a part many places share is walked once each way: a type is a
     // graph, and its paths are exponentially many
     fn go(
@@ -167,7 +176,7 @@ pub(in crate::typ) fn negative_cells(
             t => t.for_each_child(&mut |c| go(c, positive, out, seen)),
         })
     }
-    go(t, positive, out, &mut PinnedKeySet::new())
+    go(t, positive, out, seen)
 }
 
 /// For [`Solving::copy_frozen`]: the value of the scheme's variable `v`,
@@ -535,7 +544,7 @@ impl Solving {
         env: &Env,
         t: &Type,
         depth: u32,
-        mark: usize,
+        mark: ScopeMark,
     ) -> Result<()> {
         self.generalize_closing(env, t, depth, mark, None)
     }
@@ -548,7 +557,7 @@ impl Solving {
         env: &Env,
         t: &Type,
         depth: u32,
-        mark: usize,
+        mark: ScopeMark,
         unskolem: Option<(RigidGroupId, &[TVar], Option<&Type>)>,
     ) -> Result<()> {
         self.generalize_closing_with_graphs(env, t, depth, mark, unskolem, None)
@@ -559,7 +568,7 @@ impl Solving {
         env: &Env,
         t: &Type,
         depth: u32,
-        mark: usize,
+        mark: ScopeMark,
         unskolem: Option<(RigidGroupId, &[TVar], Option<&Type>)>,
         graphs: Option<&mut crate::typ::SchemeRemapMap>,
     ) -> Result<()> {
@@ -607,7 +616,13 @@ impl Solving {
             }
         }
         if !scheme_vars.is_empty() {
-            self.quantify_fed(depth, mark, &mut scheme_vars, &mut kept, Some(&mut newly));
+            self.quantify_fed(
+                depth,
+                mark.cells,
+                &mut scheme_vars,
+                &mut kept,
+                Some(&mut newly),
+            );
         }
         let mut own: SmallVec<[TVar; 8]> = kept
             .iter()
@@ -636,7 +651,7 @@ impl Solving {
             if !scheme_vars.is_empty() {
                 self.quantify_fed(
                     depth,
-                    mark,
+                    mark.cells,
                     &mut scheme_vars,
                     &mut after_kept,
                     Some(&mut after_newly),
@@ -659,10 +674,11 @@ impl Solving {
         }
         // Cells bound by waiting selects whose waiting values depend on the
         // scheme are also each instance's to decide.
+        let select_ids = self.selects_since(mark);
         if !scheme_vars.is_empty() {
             loop {
                 let before = scheme_vars.met.len();
-                for id in 0..self.selects.len() {
+                for &id in select_ids.iter() {
                     if self.selects[id].waiting.is_empty() {
                         continue;
                     }
@@ -688,7 +704,8 @@ impl Solving {
                 }
             }
         }
-        for v in self.cells[mark..].iter() {
+        let cells_start = mark.cells.min(self.cells.len());
+        for v in self.cells[cells_start..].iter() {
             let pending = open_own(v, depth)
                 && v.cell_above()
                     .iter()
@@ -713,8 +730,9 @@ impl Solving {
         }
         // a predicate on a fixed cell that holds a declared variable of this
         // definition must already be declared by the signature
+        let judged_start = mark.judged.min(self.judged.len());
         if !declared.is_empty() && !self.sealed {
-            for v in self.judged.iter() {
+            for v in self.judged[judged_start..].iter() {
                 let Some(t) = v.binding() else { continue };
                 let predicates: SmallVec<[Type; 1]> =
                     v.cell_above().into_iter().filter(|c| is_predicate(env, c)).collect();
@@ -744,7 +762,7 @@ impl Solving {
                 }
             }
         }
-        self.judge_declared(env)?;
+        self.judge_declared(env, mark)?;
         let t_final: std::borrow::Cow<'_, Type> = match unskolem {
             Some((group_id, declared_tvars, orig)) => {
                 self.flush_rigid_sinks(group_id, declared_tvars);
@@ -781,11 +799,16 @@ impl Solving {
         // each instance's to judge
         let sealed = self.sealed;
         let own_declared = |t: &Type| !sealed && has_declared(t, &declared);
-        let (left, mine): (Vec<_>, Vec<_>) = std::mem::take(&mut self.judged)
-            .into_iter()
-            .partition(|v| v.binding().is_some_and(|t| scheme(&t) || own_declared(&t)));
-        self.judged = mine;
-        for v in left {
+        let judged_tail = self.judged.split_off(mark.judged.min(self.judged.len()));
+        let mut left_judged: LPooled<Vec<TVar>> = LPooled::take();
+        for v in judged_tail {
+            if v.binding().is_some_and(|t| scheme(&t) || own_declared(&t)) {
+                left_judged.push(v);
+            } else {
+                self.judged.push(v);
+            }
+        }
+        for v in left_judged.drain(..) {
             let Some(t) = v.binding() else { continue };
             let predicates: SmallVec<[Type; 1]> =
                 v.cell_above().into_iter().filter(|c| is_predicate(env, c)).collect();
@@ -801,7 +824,8 @@ impl Solving {
                 (!ls.iter().any(same)).then(|| Left::Asked(asked.clone()))
             })
         }
-        for i in 0..self.held.len() {
+        let held_start = mark.held.min(self.held.len());
+        for i in held_start..self.held.len() {
             if self.held[i].2 {
                 continue;
             }
@@ -833,7 +857,7 @@ impl Solving {
         // a comparison whose operands a variable of the scheme decides is
         // each instance's to judge: an operand that holds a cell each
         // instance copies, or a cell of the definition that waits on one
-        let compared = std::mem::take(&mut self.compared);
+        let compared = self.compared.split_off(mark.compared.min(self.compared.len()));
         let waits = |s: &Self, operand: &Type| -> SmallVec<[TVar; 4]> {
             let mut cells = SmallVec::new();
             cells_of(operand, true, &mut cells);
@@ -859,7 +883,10 @@ impl Solving {
         let outer = |t: &Type| {
             open(t).is_some_and(|v| !quantified(v) && v.level().depth() <= depth)
         };
-        for c in std::mem::take(&mut self.compared_kinds) {
+        let compared_kinds_tail = self
+            .compared_kinds
+            .split_off(mark.compared_kinds.min(self.compared_kinds.len()));
+        for c in compared_kinds_tail {
             let (da, db) = (deep(&c.a), deep(&c.b));
             if kinds_apart(env, &da, &db)? {
                 return Err(placed(&c.made, incomparable(&da, &db, c.ordered)));
@@ -903,7 +930,7 @@ impl Solving {
         }
         // a select still waiting waits for an instance's types
         let mut left_selects: SmallVec<[usize; 4]> = SmallVec::new();
-        for id in 0..self.selects.len() {
+        for &id in select_ids.iter() {
             let of = self.selects[id].template.clone();
             let mut left_here = false;
             for w in self.selects[id].waiting.clone() {
@@ -1121,7 +1148,7 @@ impl Solving {
         Ok(())
     }
 
-    fn collect_pending_cells(&self, pending: &mut AHashSet<usize>) {
+    fn collect_pending_cells(&self, mark: ScopeMark, pending: &mut AHashSet<usize>) {
         let add_cells = |ty: &Type, pending: &mut AHashSet<usize>| {
             let mut cs: SmallVec<[TVar; 4]> = SmallVec::new();
             cells_of(ty, true, &mut cs);
@@ -1129,29 +1156,41 @@ impl Solving {
                 pending.insert(v.cell_addr());
             }
         };
-        for v in self.judged.iter().chain(self.singles.iter()) {
+        let judged_start = mark.judged.min(self.judged.len());
+        let singles_start = mark.singles.min(self.singles.len());
+        let compared_start = mark.compared.min(self.compared.len());
+        let compared_kinds_start = mark.compared_kinds.min(self.compared_kinds.len());
+        let asked_start = mark.asked.min(self.asked.len());
+        let held_start = mark.held.min(self.held.len());
+        let strip_start = mark.strips.min(self.strips.len());
+        for v in
+            self.judged[judged_start..].iter().chain(self.singles[singles_start..].iter())
+        {
             pending.insert(v.cell_addr());
         }
-        for c in self.compared.iter().chain(self.compared_kinds.iter()) {
+        for c in self.compared[compared_start..]
+            .iter()
+            .chain(self.compared_kinds[compared_kinds_start..].iter())
+        {
             add_cells(&c.a, pending);
             add_cells(&c.b, pending);
         }
-        for a in self.asked.iter() {
+        for a in self.asked[asked_start..].iter() {
             add_cells(&a.0, pending);
         }
-        for (a, b, _) in self.held.iter() {
+        for (a, b, _) in self.held[held_start..].iter() {
             add_cells(a, pending);
             add_cells(b, pending);
         }
-        for (op, out, raised, _, _) in self.strips.iter() {
+        for (op, out, raised, _, _) in self.strips[strip_start..].iter() {
             add_cells(op, pending);
             add_cells(out, pending);
             if let Some(r) = raised {
                 add_cells(r, pending);
             }
         }
-        for s in self.selects.iter() {
-            for w in s.waiting.iter() {
+        for &id in self.selects_since(mark).iter() {
+            for w in self.selects[id].waiting.iter() {
                 add_cells(w, pending);
             }
         }
@@ -1166,7 +1205,7 @@ impl Solving {
         own: &[TVar],
         newly: &AHashSet<usize>,
         depth: u32,
-        mark: usize,
+        mark: ScopeMark,
     ) {
         if self.attempts > 0 || newly.len() < 2 {
             return;
@@ -1259,7 +1298,7 @@ impl Solving {
             return;
         }
         let mut pinned: LPooled<AHashSet<usize>> = LPooled::take();
-        self.collect_pending_cells(&mut pinned);
+        self.collect_pending_cells(mark, &mut pinned);
         let add_cells = |ty: &Type, pinned: &mut AHashSet<usize>| {
             let mut cs: SmallVec<[TVar; 4]> = SmallVec::new();
             cells_of(ty, true, &mut cs);
@@ -1267,7 +1306,7 @@ impl Solving {
                 pinned.insert(v.cell_addr());
             }
         };
-        for id in 0..self.selects.len() {
+        for &id in self.selects_since(mark).iter() {
             for v in self.select_ins(id) {
                 pinned.insert(v.cell_addr());
             }
@@ -1347,7 +1386,7 @@ impl Solving {
         // lefts, or was claimed to `<= depth` pins the cells it mentions; a pure
         // dead-end observer cell (only `lower`, no upper/uses/lefts, deeper than
         // `depth`) safely follows `m := a`.
-        for v in self.cells[mark..].iter() {
+        for v in self.cells[mark.cells.min(self.cells.len())..].iter() {
             let va = v.cell_addr();
             if own_set.contains(&va) || v.is_bound() {
                 continue;

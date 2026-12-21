@@ -568,6 +568,10 @@ pub struct CompileCtx {
     /// Interface variable pairs joined across `val` declarations and their
     /// implementing `let` bindings. `Bind::delete` forgets its ids.
     pub(crate) static_callees: Arc<StaticCallees>,
+    /// Interface pairs joined into `static_callees` while a [`Saved`] window
+    /// is open, unjoined on [`Saved::restore`] without touching concurrent
+    /// threads' joins.
+    pub(crate) joined_log: Vec<(BindId, BindId)>,
     /// Direct reads of immutable `let` initializers (static callees included),
     /// recorded by analysis so `seq`/`seqq` planning closes reads transitively
     /// across compile batches and dynamic closures. `delete_binding` removes
@@ -891,6 +895,7 @@ impl CompileCtx {
             lambda_defs: self.lambda_defs.fork(),
             bind_to_lambda: self.bind_to_lambda.fork(),
             static_callees: self.static_callees.clone(),
+            joined_log: Vec::new(),
             bind_reads: Mutex::new(self.bind_reads.lock().fork()),
             unresolved_trait_calls: Mutex::new(self.unresolved_trait_calls.lock().fork()),
             block_typedefs: self.block_typedefs.clone(),
@@ -955,6 +960,7 @@ impl CompileCtx {
             lambda_defs,
             bind_to_lambda,
             static_callees: _,
+            joined_log,
             bind_reads,
             unresolved_trait_calls,
             block_typedefs: _,
@@ -1010,6 +1016,7 @@ impl CompileCtx {
         self.attr_dispatched.lock().extend(attr_dispatched.into_inner());
         self.attr_absorbed.lock().extend(attr_absorbed.into_inner());
         self.merge_deferred(pending_refs, discarded, pending_joins);
+        self.joined_log.extend(joined_log);
         profile.join();
         self.fusion.join(fusion);
     }
@@ -1019,6 +1026,7 @@ impl CompileCtx {
     /// any nodes already attached to the parent unregisters their refs cleanly.
     pub(crate) fn join_deferred(&mut self, fork: Self) {
         self.merge_deferred(fork.pending_refs, fork.discarded, fork.pending_joins);
+        self.joined_log.extend(fork.joined_log);
     }
 
     fn merge_deferred(
@@ -1105,7 +1113,10 @@ impl CompileCtx {
     /// `outer`, the `val`'s ([`StaticCallees::join`]): from here on they
     /// are one variable, the val's at run time.
     pub(crate) fn join_interface_pair(&mut self, inner: BindId, outer: BindId) {
-        self.static_callees.join(inner, outer)
+        self.static_callees.join(inner, outer);
+        if self.control.in_saved() {
+            self.joined_log.push((inner, outer));
+        }
     }
 
     pub fn register_builtin<T: BuiltIn>(&mut self) -> Result<()> {
@@ -1263,6 +1274,7 @@ impl ExecState {
                 lambda_defs: TrackedMap::default(),
                 bind_to_lambda: TrackedMap::default(),
                 static_callees: Arc::new(StaticCallees::default()),
+                joined_log: Vec::new(),
                 bind_reads: Mutex::new(TrackedMap::default()),
                 unresolved_trait_calls: Mutex::new(TrackedMap::default()),
                 block_typedefs: Vec::new(),
@@ -2042,6 +2054,9 @@ impl<'a> ExecCtx<'a> {
         *self.resolving_lambdas.lock() = Resolving::default();
         self.defaults_in_check.clear();
         self.body = None;
+        if !self.control.in_saved() {
+            self.joined_log.clear();
+        }
     }
     env_restore_methods!();
 }

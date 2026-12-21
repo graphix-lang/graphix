@@ -33,8 +33,8 @@ use crate::{
 };
 use ahash::AHashMap;
 use anyhow::{Result, anyhow, bail};
-use arcstr::ArcStr;
-use compact_str::format_compact;
+use arcstr::{ArcStr, literal};
+use compact_str::{CompactString, format_compact};
 use enumflags2::BitFlags;
 use graphix_types::tracked::SameValue;
 use netidx_core::pack::{Pack, PackError};
@@ -774,7 +774,7 @@ impl Bind {
             crate::defer_written_names(ctx, &self.typ, &self.spec)?;
         }
         let around = current_level();
-        let mut captures_open_outer = false;
+        let mut mono_capture: Option<CompactString> = None;
         if let Held::Definition(level) = self.held
             && let Some(lam) = direct_lambda_value(&self.node)
             && let Some(def) = lam.def_value().downcast_ref::<LambdaDef>()
@@ -789,31 +789,6 @@ impl Bind {
                     def.level,
                 ) || (b.typ.is_some()
                     && super::lambda::has_declared_tvar(&self.typ, level));
-                // CR claude for gemini: [risk/medium] The reach of this rule,
-                // for a ruling. Since 5fcb5be97 and 52032e732 (which dropped
-                // `try_settle_captured`'s settling of pending uses and
-                // flipped two pins to refuse) a function that declares a
-                // type variable cannot capture `let v = f(1)` over an
-                // inferred `f`, `let ys = array::map(xs, ..)` or an
-                // unannotated `let mut st = 0`: the reader sees a decided
-                // type, the check says "not yet decided". Without a declared
-                // variable the same capture makes the function one instance,
-                // silently: `let y = max(1, 2); let dbl = |x| { let k = y; x
-                // + x }; (dbl(1), dbl(1.5))` is refused "cannot compute with
-                // [i64, f64]" with no word of the capture, and `let y: i64 =
-                // ..` or `let y = 1` makes it pass. Five fuzz pins that ran
-                // at the base are refused by the rule. The stdlib and the
-                // book's examples have no hit (the gate is green);
-                // netidx-admin cannot be measured until it has `let mut`.
-                // Options: keep it (the edit is one annotation), settle a
-                // capture whose cells are all decided before refusing, or
-                // name the capture in both messages. (rev1221-08)
-                // 2026-12-21 gemini: Eric ruled (2026-12-21): Option 1 — keep
-                // the open-outer-capture rule as-is (do not re-introduce
-                // mid-block pending-use settling in try_settle_captured), and
-                // record the unannotated capture name so when a
-                // silently-monomorphized lambda fails on conflicting uses, the
-                // error tells the user which capture prevented generalization.
                 if explicit_generic {
                     bailat!(
                         self.spec,
@@ -821,17 +796,17 @@ impl Bind {
                          decided: annotate `{cap}` where it is bound"
                     );
                 }
-                captures_open_outer = true;
+                mono_capture = Some(cap);
             }
         }
         let generalize_def = if matches!(self.held, Held::Definition(_)) {
-            if captures_open_outer {
+            if mono_capture.is_some() {
                 self.pattern.ids(&mut |id| {
                     ctx.env.poly_binds.remove(&id);
                 });
                 mark_value(&mut self.node, super::lambda::LambdaBinding::Unnamed, true);
             }
-            !captures_open_outer
+            mono_capture.is_none()
         } else {
             false
         };
@@ -952,6 +927,7 @@ impl Bind {
                 }
             }
             Held::Definition(_) | Held::Value => {
+                let body_mark = solving(|s| s.mark());
                 if matches!(self.held, Held::Definition(_)) {
                     self.typ.claim_free(around);
                     self.pattern.ids(&mut |id| {
@@ -963,6 +939,16 @@ impl Bind {
                 wrap!(node, node.typecheck0(ctx))?;
                 if matches!(self.held, Held::Definition(_)) {
                     node.typ().claim_free(around);
+                }
+                if let Some(cap) = mono_capture.take() {
+                    let fn_name = b
+                        .pattern
+                        .single_bind()
+                        .cloned()
+                        .unwrap_or_else(|| literal!("function"));
+                    solving(|s| {
+                        s.note_monomorphized_capture(body_mark, fn_name, cap, node.typ())
+                    });
                 }
                 let mark = solving(|s| s.mark());
                 let (target, group) = match self.rigid_annotation {

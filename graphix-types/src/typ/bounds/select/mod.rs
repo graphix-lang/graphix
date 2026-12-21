@@ -1542,6 +1542,7 @@ impl Solving {
     /// so non-exhaustive refusals name `let` and the written pattern.
     pub fn destructure_written(&mut self, id: usize, written: ArcStr) {
         Arc::make_mut(&mut self.selects[id].template).let_pattern = Some(written);
+        self.touch_select(id);
     }
 
     /// Name the arms of the select `id` as they are written.
@@ -1835,6 +1836,7 @@ impl Solving {
     /// Have the select `id` know its scrutinee `t`.
     pub(super) fn select_scrutinee(&mut self, id: usize, t: Type) {
         self.selects[id].scrutinees.push(t);
+        self.touch_select(id);
         if self.attempts > 0 {
             self.select_undo.push(SelectUndo::Scrutinee(id));
         }
@@ -1843,6 +1845,7 @@ impl Solving {
     /// Have the select `id` wait on `t`.
     pub(super) fn select_wait(&mut self, id: usize, t: Type) {
         self.selects[id].waiting.push(t);
+        self.touch_select(id);
         if self.attempts > 0 {
             self.select_undo.push(SelectUndo::Waiting(id));
         }

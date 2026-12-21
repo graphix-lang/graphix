@@ -10,9 +10,9 @@ use crate::{
     expr::{At, Expr, ModPath, Origin},
     stack::ensure_sufficient,
     typ::{
-        AbstractId, Bound, DefaultType, FnType, Mutability, NodeKey, PinnedNodeMap,
-        PinnedNodeSet, RewriteMemo, RigidGroupId, RigidId, RigidRef, SchemeGraph,
-        SchemeGraphId, SchemeRemapMap, TVar, Type, cell_hash, node_hash,
+        AbstractId, Bound, DefaultType, FnType, Mutability, NodeKey, PinnedKeySet,
+        PinnedNodeMap, PinnedNodeSet, RewriteMemo, RigidGroupId, RigidId, RigidRef,
+        SchemeGraph, SchemeGraphId, SchemeRemapMap, TVar, Type, cell_hash, node_hash,
         setops::strictly_identical,
         tvar::{
             CellScope, ForeignWrite, InferCell, Level, ShortName,
@@ -54,7 +54,7 @@ pub use copy::{
 };
 pub use fix::{lookup_key_compared, settle_left};
 pub(in crate::typ) use generalize::{
-    for_each_seal_edge, negative_cells as negative_cells_of,
+    for_each_seal_edge, negative_cells as negative_cells_of, negative_cells_seen,
 };
 pub(super) use relate::match_head;
 pub use relate::{
@@ -843,6 +843,24 @@ enum CallRole {
     Param(CompactString),
 }
 
+/// Snapshot of solver table lengths at the start of a lexical scope or
+/// definition check, so closing passes inspect only what was created or
+/// touched inside the scope.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScopeMark {
+    pub(super) cells: usize,
+    pub(super) held: usize,
+    pub(super) strips: usize,
+    pub(super) selects: usize,
+    pub(super) selects_touched: usize,
+    pub(super) compared: usize,
+    pub(super) compared_kinds: usize,
+    pub(super) asked: usize,
+    pub(super) kept: usize,
+    pub(super) judged: usize,
+    pub(super) singles: usize,
+}
+
 /// The relation's own state for one check.
 #[derive(Default)]
 pub struct Solving {
@@ -889,6 +907,9 @@ pub struct Solving {
     /// copy.
     singles: Vec<TVar>,
     selects: Vec<select::Select>,
+    /// Existing select ids mutated since check start, so scoped passes see
+    /// outer selects touched inside an inner scope without scanning all selects.
+    selects_touched: Vec<usize>,
     /// Undo log for mutations to existing `selects` entries during speculative `trying`.
     select_undo: Vec<select::SelectUndo>,
     /// Minimum cell depth owned by the currently executing `fix_scope`.
@@ -991,6 +1012,14 @@ pub struct Solving {
     def_default_label: LPooled<AHashMap<super::TypeDefId, bool>>,
     /// Open non-generic cells owned by `let mut` bindings declared in this check.
     mutable_cells: AHashSet<usize>,
+    /// For each open non-generic cell recorded in negative position inside a
+    /// cell's lower bound, the live owner cells whose `lower` hold it.
+    neg_owners: AHashMap<usize, SmallVec<[TVar; 2]>>,
+    neg_owners_log: Vec<usize>,
+    /// Cells belonging to a lambda silently kept monomorphic because it
+    /// captured an outer binding whose type was not yet decided: maps
+    /// `cell_addr -> (fn_name, capture_name)` for refusal notes.
+    mono_captures: AHashMap<usize, (ArcStr, CompactString)>,
     /// Writes into cells owned by an enclosing arena ([`Kept`]), replayed at [`absorb`].
     kept: Vec<(TVar, Kept)>,
 }
@@ -1502,16 +1531,29 @@ pub fn collect_negative_open(t: &Type, out: &mut AHashSet<usize>) {
     if t.is_tvar_free() {
         return;
     }
+    let mut seen_cells: LPooled<AHashSet<usize>> = LPooled::take();
+    let mut seen_neg = PinnedKeySet::new();
+    collect_negative_open_in(t, out, &mut seen_cells, &mut seen_neg);
+}
+
+pub(super) fn collect_negative_open_in(
+    t: &Type,
+    out: &mut AHashSet<usize>,
+    seen_cells: &mut AHashSet<usize>,
+    seen_neg: &mut PinnedKeySet<bool>,
+) {
+    if t.is_tvar_free() {
+        return;
+    }
     let mut neg: SmallVec<[TVar; 8]> = SmallVec::new();
-    negative_cells_of(t, true, &mut neg);
-    let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+    negative_cells_seen(t, true, &mut neg, seen_neg);
     let mut work: SmallVec<[TVar; 4]> = open_cells(t).into_iter().collect();
     while let Some(c) = work.pop() {
-        if quantified(&c) || c.level().is_generic() || !seen.insert(c.cell_addr()) {
+        if quantified(&c) || c.level().is_generic() || !seen_cells.insert(c.cell_addr()) {
             continue;
         }
         for l in c.cell_lower().iter() {
-            negative_cells_of(l, true, &mut neg);
+            negative_cells_seen(l, true, &mut neg, seen_neg);
         }
         inflow_cells(&c, true, false, &mut work);
     }
@@ -2301,10 +2343,14 @@ impl Solving {
                     v.decide(|| Some(t.clone()));
                     return None;
                 }
-                v.try_write(|c| {
+                let above = v.try_write(|c| {
                     c.lower.push(t.clone());
                     SmallVec::<[Type; 1]>::from(c.above.all())
-                })
+                });
+                if above.is_some() {
+                    self.note_lower_negatives(v, t);
+                }
+                above
             }
             false => {
                 if matches!(t, Type::Bound(Bound::Concrete | Bound::Function)) {
@@ -2355,6 +2401,7 @@ impl Solving {
             fixing: _,
             singles,
             selects,
+            selects_touched,
             select_undo: _,
             fixing_min: _,
             closing: _,
@@ -2390,10 +2437,15 @@ impl Solving {
             watching: _,
             def_default_label: _,
             mutable_cells,
+            neg_owners,
+            neg_owners_log: _,
+            mono_captures,
             mut kept,
         } = task;
         let select_base = self.selects.len();
         self.selects.extend(selects);
+        self.selects_touched
+            .extend(selects_touched.into_iter().map(|id| id + select_base));
         if select_base > 0 {
             let mut shifted: LPooled<AHashSet<usize>> = LPooled::take();
             for v in &cells {
@@ -2434,6 +2486,15 @@ impl Solving {
         self.after.extend(after);
         self.asked.extend(asked);
         self.mutable_cells.extend(mutable_cells);
+        for (addr, owners) in neg_owners {
+            let entry = self.neg_owners.entry(addr).or_default();
+            for o in owners {
+                if !entry.iter().any(|e| e.same_cell(&o)) {
+                    entry.push(o);
+                }
+            }
+        }
+        self.mono_captures.extend(mono_captures);
         for (v, k) in kept {
             match k {
                 Kept::Upper(t) => drop(self.record(&v, &t, false)),
@@ -2468,7 +2529,9 @@ impl Solving {
         let (cells_mark, made_at_mark) = (self.cells.len(), self.made_at.len());
         let (called_mark, singles_mark) = (self.called.len(), self.singles.len());
         let selects_mark = self.selects.len();
+        let selects_touched_mark = self.selects_touched.len();
         let select_undo_mark = self.select_undo.len();
+        let neg_owners_log_mark = self.neg_owners_log.len();
         let (compared_mark, compared_kinds_mark) =
             (self.compared.len(), self.compared_kinds.len());
         let (asked_mark, judged_mark, strips_mark) =
@@ -2491,10 +2554,19 @@ impl Solving {
             self.called.truncate(called_mark);
             self.singles.truncate(singles_mark);
             self.selects.truncate(selects_mark);
+            self.selects_touched.truncate(selects_touched_mark);
             let undone: SmallVec<[select::SelectUndo; 4]> =
                 self.select_undo.drain(select_undo_mark..).rev().collect();
             for u in undone {
                 self.rollback_select_undo(u);
+            }
+            for addr in self.neg_owners_log.drain(neg_owners_log_mark..).rev() {
+                if let Some(owners) = self.neg_owners.get_mut(&addr) {
+                    owners.pop();
+                    if owners.is_empty() {
+                        self.neg_owners.remove(&addr);
+                    }
+                }
             }
             self.compared.truncate(compared_mark);
             self.compared_kinds.truncate(compared_kinds_mark);
@@ -2549,6 +2621,7 @@ impl Solving {
             self.rigid_twinned.clear();
             self.rigid_sinks_log.clear();
             self.select_undo.clear();
+            self.neg_owners_log.clear();
         }
         fits
     }
@@ -2642,19 +2715,194 @@ impl Solving {
         }
     }
 
+    /// Record that `fn_name` was kept monomorphic because it captured `cap`,
+    /// tagging every open non-generic cell created since `mark` or held by `t`.
+    pub fn note_monomorphized_capture(
+        &mut self,
+        mark: ScopeMark,
+        fn_name: ArcStr,
+        cap: CompactString,
+        t: &Type,
+    ) {
+        let start = mark.cells.min(self.cells.len());
+        for c in &self.cells[start..] {
+            if !c.level().is_generic() {
+                self.mono_captures
+                    .entry(c.cell_addr())
+                    .or_insert_with(|| (fn_name.clone(), cap.clone()));
+            }
+        }
+        if !t.is_tvar_free() {
+            for c in cells_in(t) {
+                if !c.level().is_generic() {
+                    self.mono_captures
+                        .entry(c.cell_addr())
+                        .or_insert_with(|| (fn_name.clone(), cap.clone()));
+                }
+            }
+        }
+    }
+
+    pub(super) fn mono_capture_for(&self, t: &Type) -> Option<TVar> {
+        if self.mono_captures.is_empty() {
+            return None;
+        }
+        let Type::TVar(root) = t else { return None };
+        if self.mono_captures.contains_key(&root.cell_addr()) {
+            return Some(root.clone());
+        }
+        let mut seen: SmallVec<[usize; 8]> = SmallVec::new();
+        let mut work: SmallVec<[TVar; 4]> = SmallVec::from_iter([root.clone()]);
+        while let Some(v) = work.pop() {
+            if seen.len() >= 32 || seen.contains(&v.cell_addr()) {
+                continue;
+            }
+            seen.push(v.cell_addr());
+            if self.mono_captures.contains_key(&v.cell_addr()) {
+                return Some(v);
+            }
+            inflow_cells(&v, true, true, &mut work);
+        }
+        None
+    }
+
+    pub(super) fn mono_capture_told(&self, v: &TVar, e: anyhow::Error) -> anyhow::Error {
+        let Some((fn_name, cap)) = self.mono_captures.get(&v.cell_addr()) else {
+            return e;
+        };
+        if e.chain().any(|c| {
+            c.downcast_ref::<crate::expr::Told>().is_some_and(|t| {
+                t.lines().any(|l| l.contains("was not generalized because it captures"))
+            })
+        }) {
+            return e;
+        }
+        crate::expr::Told::over(
+            e,
+            &format_compact!(
+                "`{fn_name}` was not generalized because it captures `{cap}` whose type \
+                 is not yet decided: annotate `{cap}` where it is bound"
+            ),
+        )
+    }
+
     /// `e`, a refusal found fixing or judging the cell `v`, placed where
     /// `v` was first bounded unless it says where it arose.
     fn placed_at(&self, v: &TVar, e: anyhow::Error) -> anyhow::Error {
-        match self.cells.iter().position(|c| c.same_cell(v)) {
+        let e = match self.cells.iter().position(|c| c.same_cell(v)) {
             Some(i) => placed(&self.made_at[i], e),
+            None => e,
+        };
+        match self.mono_capture_for(&Type::TVar(v.clone())) {
+            Some(u) => self.mono_capture_told(&u, e),
             None => e,
         }
     }
 
-    /// How many cells the check has met: a definition's own are those met
-    /// after its mark.
-    pub fn mark(&self) -> usize {
-        self.cells.len()
+    /// Snapshot of solver table lengths: a definition's closing passes inspect
+    /// only what was created or touched after its mark.
+    pub fn mark(&self) -> ScopeMark {
+        ScopeMark {
+            cells: self.cells.len(),
+            held: self.held.len(),
+            strips: self.strips.len(),
+            selects: self.selects.len(),
+            selects_touched: self.selects_touched.len(),
+            compared: self.compared.len(),
+            compared_kinds: self.compared_kinds.len(),
+            asked: self.asked.len(),
+            kept: self.kept.len(),
+            judged: self.judged.len(),
+            singles: self.singles.len(),
+        }
+    }
+
+    pub(super) fn touch_select(&mut self, id: usize) {
+        if self.selects_touched.last() != Some(&id) {
+            self.selects_touched.push(id);
+        }
+    }
+
+    /// Unique select ids created or mutated since `mark`.
+    pub(super) fn selects_since(&self, mark: ScopeMark) -> LPooled<Vec<usize>> {
+        let sel_start = mark.selects.min(self.selects.len());
+        let touch_start = mark.selects_touched.min(self.selects_touched.len());
+        let mut out: LPooled<Vec<usize>> = LPooled::take();
+        if sel_start == 0 {
+            out.extend(0..self.selects.len());
+            return out;
+        }
+        let mut seen: Option<LPooled<AHashSet<usize>>> = None;
+        for &id in &self.selects_touched[touch_start..] {
+            if id < sel_start {
+                let s = seen.get_or_insert_with(LPooled::take);
+                if s.insert(id) {
+                    out.push(id);
+                }
+            }
+        }
+        out.extend(sel_start..self.selects.len());
+        out
+    }
+
+    pub(super) fn any_select_since(
+        &self,
+        mark: ScopeMark,
+        mut pred: impl FnMut(usize) -> bool,
+    ) -> bool {
+        let sel_start = mark.selects.min(self.selects.len());
+        if (sel_start..self.selects.len()).any(&mut pred) {
+            return true;
+        }
+        let touch_start = mark.selects_touched.min(self.selects_touched.len());
+        self.selects_touched[touch_start..]
+            .iter()
+            .copied()
+            .filter(|&id| id < sel_start)
+            .any(pred)
+    }
+
+    pub(super) fn note_lower_negatives(&mut self, owner: &TVar, t: &Type) {
+        if t.is_tvar_free() {
+            return;
+        }
+        match t {
+            Type::Primitive(_)
+            | Type::Bottom
+            | Type::Any
+            | Type::Hole
+            | Type::Bound(_)
+            | Type::Rigid(_)
+            | Type::Param(_)
+            | Type::Local(_) => return,
+            Type::TVar(w) if !w.is_bound() => return,
+            _ => (),
+        }
+        let mut neg: SmallVec<[TVar; 8]> = SmallVec::new();
+        negative_cells_of(t, true, &mut neg);
+        for u in neg {
+            if !quantified(&u) && !u.level().is_generic() {
+                let addr = u.cell_addr();
+                let entry = self.neg_owners.entry(addr).or_default();
+                if !entry.iter().any(|o| o.same_cell(owner)) {
+                    entry.push(owner.clone());
+                    if self.attempts > 0 {
+                        self.neg_owners_log.push(addr);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn has_live_neg_owner(&self, addr: usize, max_depth: u32) -> bool {
+        self.neg_owners.get(&addr).is_some_and(|owners| {
+            owners.iter().any(|o| {
+                o.is_open()
+                    && !quantified(o)
+                    && !o.level().is_generic()
+                    && o.level().depth() <= max_depth
+            })
+        })
     }
 
     /// The declared variable `v` is its scheme's from here on: its
@@ -2710,7 +2958,7 @@ impl Solving {
     /// cells created since `mark` (plus `roots`) with `Type::TVar(replacement[r.slot()])`.
     pub fn unskolemize_since(
         &mut self,
-        mark: usize,
+        mark: ScopeMark,
         group_id: RigidGroupId,
         replacement: &[TVar],
         roots: &[&Type],
@@ -2726,7 +2974,7 @@ impl Solving {
 
     pub fn unskolemize_since_with_graphs(
         &mut self,
-        mark: usize,
+        mark: ScopeMark,
         group_id: RigidGroupId,
         replacement: &[TVar],
         roots: &[&Type],
@@ -2741,7 +2989,7 @@ impl Solving {
     /// unsealed cells created since `mark` (plus `roots`) with its `Type::Scheme`.
     pub fn seal_since(
         &mut self,
-        mark: usize,
+        mark: ScopeMark,
         map: &AHashMap<usize, Type>,
         graphs: &mut SchemeRemapMap,
         roots: &[&Type],
@@ -2751,19 +2999,9 @@ impl Solving {
         });
     }
 
-    // CR claude for claude: [perf/high] Despite `mark`, this visits every
-    // select the solver ever made and all of `held`, `strips`, `compared`,
-    // `asked` and `kept`, and rewrites them; only `self.cells` is cut at the
-    // mark. Each definition that seals a scheme runs it, so a check costs
-    // definitions x selects. probe:
-    // `design/review-2026-12-21/repro/cost.py selects N`, `--check` takes
-    // 0.9 s at 1000, 2.7 s at 2000 and 10.6 s at 4000 (dev build; the 12-16
-    // release takes 1.1 s at 4000); the same selects with no definitions
-    // around them are linear. Keep the pass to what was made or touched
-    // since `mark`. (rev1221-04)
     fn rewrite_since(
         &mut self,
-        mark: usize,
+        mark: ScopeMark,
         roots: &[&Type],
         extra_cells: &[TVar],
         graphs: &mut SchemeRemapMap,
@@ -2970,13 +3208,23 @@ impl Solving {
                 }
             }
         };
+        let held_start = mark.held.min(self.held.len());
+        let strips_start = mark.strips.min(self.strips.len());
+        let compared_start = mark.compared.min(self.compared.len());
+        let compared_kinds_start = mark.compared_kinds.min(self.compared_kinds.len());
+        let asked_start = mark.asked.min(self.asked.len());
+        let kept_start = mark.kept.min(self.kept.len());
+        let cells_start = mark.cells.min(self.cells.len());
+        let judged_start = mark.judged.min(self.judged.len());
+        let singles_start = mark.singles.min(self.singles.len());
+        let select_ids = self.selects_since(mark);
         // Collect every reachable cell before mutating any solver field or
         // cell so no `Arc` drops while `seen_nodes` is populated.
-        for (a, b, _) in self.held.iter() {
+        for (a, b, _) in self.held[held_start..].iter() {
             push_cells(a, &mut seen_cells, &mut seen_nodes, &mut seen_graphs, &mut work);
             push_cells(b, &mut seen_cells, &mut seen_nodes, &mut seen_graphs, &mut work);
         }
-        for (op, out, raised, _, _) in self.strips.iter() {
+        for (op, out, raised, _, _) in self.strips[strips_start..].iter() {
             push_cells(op, &mut seen_cells, &mut seen_nodes, &mut seen_graphs, &mut work);
             push_cells(
                 out,
@@ -2995,7 +3243,10 @@ impl Solving {
                 );
             }
         }
-        for c in self.compared.iter().chain(self.compared_kinds.iter()) {
+        for c in self.compared[compared_start..]
+            .iter()
+            .chain(self.compared_kinds[compared_kinds_start..].iter())
+        {
             push_cells(
                 &c.a,
                 &mut seen_cells,
@@ -3011,7 +3262,7 @@ impl Solving {
                 &mut work,
             );
         }
-        for a in self.asked.iter() {
+        for a in self.asked[asked_start..].iter() {
             push_cells(
                 &a.0,
                 &mut seen_cells,
@@ -3029,7 +3280,8 @@ impl Solving {
                 );
             }
         }
-        for s in self.selects.iter() {
+        for &id in select_ids.iter() {
+            let s = &self.selects[id];
             push_tmpl(&s.template, &mut seen_cells, &mut work);
             for t in s.waiting.iter().chain(s.seen.iter()).chain(s.scrutinees.iter()) {
                 push_cells(
@@ -3041,7 +3293,7 @@ impl Solving {
                 );
             }
         }
-        for (cell, k) in self.kept.iter() {
+        for (cell, k) in self.kept[kept_start..].iter() {
             if seen_cells.insert(cell.cell_addr()) {
                 work.push(cell.clone());
             }
@@ -3073,12 +3325,11 @@ impl Solving {
         for r in roots {
             push_cells(r, &mut seen_cells, &mut seen_nodes, &mut seen_graphs, &mut work);
         }
-        let start = mark.min(self.cells.len());
-        for tv in self.cells[start..]
+        for tv in self.cells[cells_start..]
             .iter()
             .chain(extra_cells.iter())
-            .chain(self.judged.iter())
-            .chain(self.singles.iter())
+            .chain(self.judged[judged_start..].iter())
+            .chain(self.singles[singles_start..].iter())
         {
             if seen_cells.insert(tv.cell_addr()) {
                 work.push(tv.clone());
@@ -3215,22 +3466,25 @@ impl Solving {
         }
         drop(seen_nodes);
         drop(seen_graphs);
-        for (a, b, _) in self.held.iter_mut() {
+        for (a, b, _) in self.held[held_start..].iter_mut() {
             rw_ty(a, graphs, &mut memo, &mut rewrite);
             rw_ty(b, graphs, &mut memo, &mut rewrite);
         }
-        for (op, out, raised, _, _) in self.strips.iter_mut() {
+        for (op, out, raised, _, _) in self.strips[strips_start..].iter_mut() {
             rw_ty(op, graphs, &mut memo, &mut rewrite);
             rw_ty(out, graphs, &mut memo, &mut rewrite);
             if let Some(r) = raised {
                 rw_ty(r, graphs, &mut memo, &mut rewrite);
             }
         }
-        for c in self.compared.iter_mut().chain(self.compared_kinds.iter_mut()) {
+        for c in self.compared[compared_start..]
+            .iter_mut()
+            .chain(self.compared_kinds[compared_kinds_start..].iter_mut())
+        {
             rw_ty(&mut c.a, graphs, &mut memo, &mut rewrite);
             rw_ty(&mut c.b, graphs, &mut memo, &mut rewrite);
         }
-        for a in self.asked.iter_mut() {
+        for a in self.asked[asked_start..].iter_mut() {
             let t = rewrite(&a.0, graphs, &mut memo);
             let mut p_changed = false;
             let preds: SmallVec<[Type; 1]> =
@@ -3248,7 +3502,8 @@ impl Solving {
                     Arc::new(Asked(t.unwrap_or_else(|| a.0.clone()), preds, a.2.clone()));
             }
         }
-        for s in self.selects.iter_mut() {
+        for &id in select_ids.iter() {
+            let s = &mut self.selects[id];
             rw_tmpl(&mut s.template, graphs, &mut memo, &mut rewrite);
             for t in s
                 .waiting
@@ -3259,7 +3514,7 @@ impl Solving {
                 rw_ty(t, graphs, &mut memo, &mut rewrite);
             }
         }
-        for (_, k) in self.kept.iter_mut() {
+        for (_, k) in self.kept[kept_start..].iter_mut() {
             match k {
                 Kept::Upper(t) => {
                     rw_ty(t, graphs, &mut memo, &mut rewrite);
@@ -3367,6 +3622,11 @@ impl Solving {
                 {
                     crate::typ::tvar::bump_ground_epoch();
                     bumped_ground = true;
+                }
+                if let Some(ref ls) = new_lower {
+                    for l in ls.iter() {
+                        self.note_lower_negatives(&tv, l);
+                    }
                 }
                 tv.try_write(|c| {
                     if let Some(b) = new_binding {

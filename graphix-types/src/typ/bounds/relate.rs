@@ -580,8 +580,6 @@ pub fn fits(env: &Env, made: &Type, declared: &Type, outer: Level) -> Result<()>
     let _asked = Site::nowhere();
     let fits = |s: &mut Solving, is_isolated: bool| -> Result<()> {
         let mark = s.mark();
-        let (asked_m, judged_m, compared_m, compared_kinds_m) =
-            (s.asked.len(), s.judged.len(), s.compared.len(), s.compared_kinds.len());
         s.quantify(made, outer.depth());
         let level = Level::Def { depth: outer.depth() + 1, owner: LambdaId::new() };
         let _at = AtLevel::enter(level);
@@ -649,7 +647,7 @@ pub fn fits(env: &Env, made: &Type, declared: &Type, outer: Level) -> Result<()>
                     s.hold(env, name, preds, dt)
                 }
             };
-            let tail = s.judged.split_off(judged_m);
+            let tail = s.judged.split_off(mark.judged.min(s.judged.len()));
             for v in tail {
                 let Some(t) = v.binding() else {
                     if !is_isolated {
@@ -679,7 +677,7 @@ pub fn fits(env: &Env, made: &Type, declared: &Type, outer: Level) -> Result<()>
                     s.judged.push(v);
                 }
             }
-            let tail = s.asked.split_off(asked_m);
+            let tail = s.asked.split_off(mark.asked.min(s.asked.len()));
             for asked in tail {
                 let Asked(t, predicates, name) = &*asked;
                 let dt = deep(t);
@@ -692,7 +690,7 @@ pub fn fits(env: &Env, made: &Type, declared: &Type, outer: Level) -> Result<()>
                 }
             }
             let number = Type::Primitive(Typ::number());
-            let tail = s.compared.split_off(compared_m);
+            let tail = s.compared.split_off(mark.compared.min(s.compared.len()));
             for c in tail {
                 let (da, db) = (deep(&c.a), deep(&c.b));
                 let hit = mentions(&da) || mentions(&db);
@@ -707,7 +705,9 @@ pub fn fits(env: &Env, made: &Type, declared: &Type, outer: Level) -> Result<()>
                     s.compared.push(c);
                 }
             }
-            let tail = s.compared_kinds.split_off(compared_kinds_m);
+            let tail = s
+                .compared_kinds
+                .split_off(mark.compared_kinds.min(s.compared_kinds.len()));
             for c in tail {
                 let (da, db) = (deep(&c.a), deep(&c.b));
                 let hit = mentions(&da) || mentions(&db);
@@ -728,7 +728,7 @@ pub fn fits(env: &Env, made: &Type, declared: &Type, outer: Level) -> Result<()>
         if is_isolated {
             s.release();
         } else if res.is_ok() {
-            s.unskolemize_since(mark, group_id, &built.vars, &[]);
+            s.unskolemize_since(mark, group_id, &built.vars, &[made]);
         }
         res
     };
@@ -1068,9 +1068,20 @@ impl Solving {
         let r = ensure_sufficient(|| sub::step(self, env, a, b));
         match r {
             Ok(()) => Ok(()),
-            Err(e) if self.attempts == 0 && b.is_settled_bottom() => {
-                let ae = self.into_error(env, a, b, e);
-                Err(SubErr::Error(settled_told(env, b, ae)))
+            Err(e) if self.attempts == 0 => {
+                let hit = [a, b].into_iter().find_map(|t| self.mono_capture_for(t));
+                if b.is_settled_bottom() || hit.is_some() {
+                    let mut ae = self.into_error(env, a, b, e);
+                    if b.is_settled_bottom() {
+                        ae = settled_told(env, b, ae);
+                    }
+                    if let Some(ref v) = hit {
+                        ae = self.mono_capture_told(v, ae);
+                    }
+                    Err(SubErr::Error(ae))
+                } else {
+                    Err(e)
+                }
             }
             Err(e) => Err(e),
         }

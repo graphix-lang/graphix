@@ -532,21 +532,155 @@ impl Type {
         ensure_sufficient(|| Self::trait_holds_inner(tid, env, t))
     }
 
-    // CR claude for claude: [bug/high] A declared variable passes a trait
-    // bound because one of its typed bounds does: the `Rigid` arms here and
-    // in `trait_holds_inner` (both added by 6f4fd554d) ask the question of
-    // each bound, and `Any` answers yes to a core comparison trait. But the
-    // variable stands for every type within its bound and impls match exact
-    // types, so `'a: Any` passes a callee's `'c: Ord` (a bare `'a` is
-    // refused, "write 'a: Ord") and `'a: Array<[i64, null]>` passes `'c:
-    // Show` when only that exact type has an impl. Through a `.gxi` `val`
-    // the caller sees the signature alone: `--check` accepts, a direct call
-    // is refused at build with no reason given, and a call through a struct
-    // field starts and fails at run time ("a run-time bind .. did not
-    // type"). Take a typed bound as proof only where the trait holds for
-    // every type within it, else require the declared trait bound. probes:
-    // design/review-2026-12-21/repro/rev1221-02.gx (single file, accepted)
-    // and rev1221-02/{main,field}.gx. (rev1221-02)
+    /// Whether `t` contains `Any`, an open cell, or a non-atomic primitive
+    /// (`Array`/`Map`/`Error`/`Abstract`) whose subtypes can hold unordered or
+    /// indiscernible values.
+    fn holds_unbounded_subtype(
+        env: &Env,
+        t: &Self,
+        ordered: bool,
+        seen: &mut SmallVec<[TypeDefId; 4]>,
+    ) -> bool {
+        let mut t = t;
+        while let Self::Settled(s) = t {
+            t = &s.typ;
+        }
+        ensure_sufficient(|| match t {
+            Self::Any | Self::Scheme(_) => true,
+            Self::TVar(tv) => match tv.binding() {
+                Some(b) => Self::holds_unbounded_subtype(env, &b, ordered, seen),
+                None => true,
+            },
+            Self::Primitive(p) => {
+                p.intersects(Typ::Array | Typ::Map | Typ::Error | Typ::Abstract)
+            }
+            Self::Rigid(_) | Self::Bottom | Self::Bound(_) => false,
+            Self::Ref(tr) => {
+                if env.trait_of_ref(tr).is_some() {
+                    return false;
+                }
+                let key = tr.resolve_in(env).map(|r| r.def_key());
+                if let Some(k) = key
+                    && seen.contains(&k)
+                {
+                    return false;
+                }
+                let Ok(body) = t.lookup_ref(env) else { return true };
+                if body == *t {
+                    return false;
+                }
+                if let Some(k) = key {
+                    seen.push(k);
+                }
+                let res = Self::holds_unbounded_subtype(env, &body, ordered, seen);
+                if key.is_some() {
+                    seen.pop();
+                }
+                res
+            }
+            Self::Abstract { id, params } => {
+                if params
+                    .iter()
+                    .any(|p| Self::holds_unbounded_subtype(env, p, ordered, seen))
+                {
+                    return true;
+                }
+                let kind = if ordered { CoreTrait::Ord } else { CoreTrait::Eq };
+                if env.implements_type(kind, *id, params) {
+                    return false;
+                }
+                env.abstract_reps.get(id).is_some_and(|rep| {
+                    let inst = rep.instantiate_with(params);
+                    Self::holds_unbounded_subtype(env, &inst, ordered, seen)
+                })
+            }
+            _ => t
+                .try_for_each_child(&mut |c| match Self::holds_unbounded_subtype(
+                    env, c, ordered, seen,
+                ) {
+                    true => std::ops::ControlFlow::Break(()),
+                    false => std::ops::ControlFlow::Continue(()),
+                })
+                .is_break(),
+        })
+    }
+
+    /// Whether every subtype of `c` (an upper bound on a declared variable)
+    /// implements non-comparison trait `tid`: either a trait bound extending
+    /// `tid`, a transitive rigid bound that does, an atomic type implementing
+    /// `tid` (scalar primitive, 0-param abstract, bare variant), or a union of
+    /// such types when `tid` dispatches cleanly by member.
+    fn rigid_bound_implements(tid: TraitId, env: &Env, c: &Self) -> Result<bool> {
+        let mut c = c;
+        while let Self::Settled(s) = c {
+            c = &s.typ;
+        }
+        let is_hole = env.trait_def(tid).is_some_and(|d| d.hole);
+        let beyond =
+            || env.trait_def(tid).is_some_and(|d| d.self_beyond_receiver(env).is_some());
+        ensure_sufficient(|| match c {
+            Self::Bottom => Ok(true),
+            Self::Rigid(_) => Self::trait_holds(tid, env, c),
+            Self::Ref(tr) => match env.trait_of_ref(tr) {
+                Some(o) => Ok(env.trait_extends(o, tid)),
+                None if is_hole => Ok(false),
+                None => {
+                    let key = (tid, sub::identity(env, c));
+                    if ASKED.with_borrow(|a| a.contains(&key)) {
+                        return Ok(true);
+                    }
+                    let _asking = Asking::push(&ASKED, key);
+                    let e = c.lookup_ref(env)?;
+                    if e == *c {
+                        return Ok(false);
+                    }
+                    Self::rigid_bound_implements(tid, env, &e)
+                }
+            },
+            Self::Primitive(p) => {
+                if p.intersects(Typ::Array | Typ::Map | Typ::Error | Typ::Abstract) {
+                    return Ok(false);
+                }
+                if p.len() == 1 {
+                    return Self::trait_holds(tid, env, c);
+                }
+                if is_hole || beyond() {
+                    return Ok(false);
+                }
+                for m in p.iter() {
+                    if env.find_impl(tid, &Self::Primitive(m.into()))?.is_none() {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            Self::Abstract { params, .. } if params.is_empty() => {
+                Self::trait_holds(tid, env, c)
+            }
+            Self::Variant(_, args, _) if args.is_empty() => {
+                Self::trait_holds(tid, env, c)
+            }
+            Self::Set(ts) => {
+                if is_hole || beyond() {
+                    return Ok(false);
+                }
+                let members = Self::dispatch_members_of(env, tid, c)?;
+                if Self::dispatch_collision(env, &members).is_some()
+                    || Self::dispatch_crossing(env, &members)?.is_some()
+                {
+                    return Ok(false);
+                }
+                for m in ts.iter() {
+                    if !Self::rigid_bound_implements(tid, env, m)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        })
+    }
+
     fn core_cmp_trait_holds(
         tid: TraitId,
         env: &Env,
@@ -580,7 +714,10 @@ impl Type {
                         }
                         Self::Bound(_) => (),
                         _ => {
-                            if Self::core_cmp_trait_holds(tid, env, c, ordered)? {
+                            let mut seen = SmallVec::new();
+                            if !Self::holds_unbounded_subtype(env, c, ordered, &mut seen)
+                                && Self::core_cmp_trait_holds(tid, env, c, ordered)?
+                            {
                                 return Ok(true);
                             }
                         }
@@ -669,7 +806,7 @@ impl Type {
                         }
                         Self::Bound(_) => (),
                         _ => {
-                            if Self::trait_holds(tid, env, c)? {
+                            if Self::rigid_bound_implements(tid, env, c)? {
                                 return Ok(true);
                             }
                         }

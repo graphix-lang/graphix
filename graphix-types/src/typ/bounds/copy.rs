@@ -344,6 +344,9 @@ impl Solving {
                             s.escapes(&el, at)?;
                             extruded.push(el);
                         }
+                        for el in extruded.iter() {
+                            s.note_lower_negatives(&n, el);
+                        }
                         n.write_cell(|c| c.lower = extruded);
                         Ok(())
                     };
@@ -1252,6 +1255,9 @@ impl Solving {
             {
                 self.has_type_directed = true;
             }
+            for l in lower.iter() {
+                self.note_lower_negatives(&n, l);
+            }
             n.write_cell(|c| {
                 c.lower = lower;
                 c.above.set(declared, upper);
@@ -1505,6 +1511,9 @@ impl Solving {
                     .any(|b| matches!(b, Type::Bound(Bound::Concrete | Bound::Function)))
             {
                 self.has_type_directed = true;
+            }
+            for l in lower.iter() {
+                self.note_lower_negatives(&n, l);
             }
             n.write_cell(|c| {
                 c.lower = lower;

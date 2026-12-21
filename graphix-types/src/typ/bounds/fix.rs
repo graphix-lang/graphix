@@ -1,10 +1,10 @@
 use super::generalize::negative_cells;
 use super::uses::{shaped, strippable};
 use super::{
-    Asked, CallRole, Cells, Comparison, HeldBack, Kept, Left, Pending, Polarity, Solving,
-    Use, cells_of, collect_negative_open, copied_formal, debug, decided, deep, demanded,
-    feeders, fixes, flowing, inflow_cells, is_predicate, known, made_by_type, open,
-    open_cells, outflow_cells, placed, quantified, reads_type,
+    Asked, CallRole, Cells, Comparison, HeldBack, Kept, Left, Pending, Polarity,
+    ScopeMark, Solving, Use, cells_of, collect_negative_open_in, copied_formal, debug,
+    decided, deep, demanded, feeders, fixes, flowing, inflow_cells, is_predicate, known,
+    made_by_type, open, open_cells, outflow_cells, placed, quantified, reads_type,
     relate::{join_flows, stands_for, within_no_error},
     shallow, singleton, takes, traced_cells, use_outs, uses, with,
 };
@@ -14,8 +14,8 @@ use crate::{
     expr::Told,
     stack::ensure_sufficient,
     typ::{
-        Bound, CoreTrait, Open, PinnedNodeSet, RigidGroup, RigidId, RigidRef, TVar, Type,
-        TypeDefId,
+        Bound, CoreTrait, Open, PinnedKeySet, PinnedNodeSet, RigidGroup, RigidId,
+        RigidRef, TVar, Type, TypeDefId,
         setops::strictly_identical,
         tvar::{Level, ShortName},
     },
@@ -482,7 +482,7 @@ fn decided_before(
 impl Solving {
     /// Fix every cell an input left open.
     pub fn finish(&mut self, env: &Env) -> Result<()> {
-        self.fix_scope(env, 0, true, 0)?;
+        self.fix_scope(env, 0, true, ScopeMark::default())?;
         // a cell only what the check decided holds (an empty literal's
         // element) is one it left open too
         loop {
@@ -498,7 +498,7 @@ impl Solving {
             if self.cells.len() == before {
                 break;
             }
-            self.fix_scope(env, 0, true, 0)?
+            self.fix_scope(env, 0, true, ScopeMark::default())?
         }
         for v in self.cells.iter() {
             if v.is_owned()
@@ -524,7 +524,7 @@ impl Solving {
         env: &Env,
         min: u32,
         last: bool,
-        mark: usize,
+        mark: ScopeMark,
     ) -> Result<()> {
         let prev_min = std::mem::replace(&mut self.fixing_min, min);
         let res = (|| {
@@ -547,11 +547,14 @@ impl Solving {
                     break;
                 }
             }
-            if last && !self.strips.is_empty() {
+            let strip_start = mark.strips.min(self.strips.len());
+            if last && strip_start < self.strips.len() {
                 let held = self.pending_held_back(min, mark);
-                if let Some((_, _, _, _, made)) = self.strips.iter().find(|(op, ..)| {
-                    open_cells(op).iter().all(|v| self.fixable(&held, v, min))
-                }) {
+                if let Some((_, _, _, _, made)) =
+                    self.strips[strip_start..].iter().find(|(op, ..)| {
+                        open_cells(op).iter().all(|v| self.fixable(&held, v, min))
+                    })
+                {
                     return Err(placed(
                         made,
                         anyhow!(
@@ -566,34 +569,39 @@ impl Solving {
         res
     }
 
-    // CR claude for claude: [perf/medium] This is asked of the whole solver,
-    // not of the scope being closed, so one `$` left pending at the top
-    // level makes every later definition's close run `pending_reaches` and
-    // `waiting_cells_with`, and each builds `lower_into` over every cell
-    // there is. probe: `design/review-2026-12-21/repro/cost.py pending N`
-    // against `nopending N`, `--check` takes 11.8 s against 0.9 s at 4000
-    // (dev build; the 12-16 release takes 0.75 s against 0.67 s). Count only
-    // the uses of the closing scope, and build `lower_into` over
-    // `cells[mark..]`. (rev1221-06)
-    fn has_pending(&self) -> bool {
-        !(self.held.is_empty() && self.strips.is_empty())
-            || self.selects.iter().any(|x| !x.waiting.is_empty())
+    fn has_pending(&self, mark: ScopeMark) -> bool {
+        let held_start = mark.held.min(self.held.len());
+        let strip_start = mark.strips.min(self.strips.len());
+        held_start < self.held.len()
+            || strip_start < self.strips.len()
+            || self.any_select_since(mark, |id| !self.selects[id].waiting.is_empty())
     }
 
-    fn pending_held_back(&self, min: u32, mark: usize) -> HeldBack {
-        let own = self.cells[mark..].iter().filter(|v| fixes(v, min)).cloned();
-        let pending = self.held.iter().flat_map(|(a, b, _)| [a, b]);
-        let pending = pending.chain(self.selects.iter().flat_map(|s| s.waiting.iter()));
-        let pending = pending.chain(self.strips.iter().map(|(operand, ..)| operand));
+    fn pending_held_back(&self, min: u32, mark: ScopeMark) -> HeldBack {
+        let cells_start = mark.cells.min(self.cells.len());
+        let held_start = mark.held.min(self.held.len());
+        let strip_start = mark.strips.min(self.strips.len());
+        let select_ids = self.selects_since(mark);
+        let own = self.cells[cells_start..].iter().filter(|v| fixes(v, min)).cloned();
+        let pending = self.held[held_start..].iter().flat_map(|(a, b, _)| [a, b]);
+        let pending = pending
+            .chain(select_ids.iter().flat_map(|&id| self.selects[id].waiting.iter()));
+        let pending =
+            pending.chain(self.strips[strip_start..].iter().map(|(operand, ..)| operand));
         let pending: SmallVec<[TVar; 4]> = pending.flat_map(open_cells).collect();
         self.held_back(own.chain(pending), min)
     }
 
-    /// Reverse index from an open cell `c` to every open cell `u` whose lower
-    /// bounds contain `c` (including inside constructors such as `List<c>`).
-    fn lower_into(&self) -> LPooled<AHashMap<usize, SmallVec<[TVar; 2]>>> {
+    /// Reverse index from an open cell `c` to every open cell `u` (from
+    /// `cells_mark` onward) whose lower bounds contain `c` (including inside
+    /// constructors such as `List<c>`).
+    fn lower_into(
+        &self,
+        cells_mark: usize,
+    ) -> LPooled<AHashMap<usize, SmallVec<[TVar; 2]>>> {
+        let start = cells_mark.min(self.cells.len());
         let mut out: LPooled<AHashMap<usize, SmallVec<[TVar; 2]>>> = LPooled::take();
-        for u in self.cells.iter() {
+        for u in self.cells[start..].iter() {
             if !u.is_open() {
                 continue;
             }
@@ -611,15 +619,16 @@ impl Solving {
         out
     }
 
-    /// Directed forward reach from each pending use's output cells across
-    /// covariant upper bounds, sinks, cross-depth flows, and use outputs.
+    /// Directed forward reach from each pending use's output cells since `mark`
+    /// across covariant upper bounds, sinks, cross-depth flows, and use outputs.
     fn pending_reaches(
         &self,
+        mark: ScopeMark,
     ) -> LPooled<AHashMap<usize, SmallVec<[(Pending, usize); 1]>>> {
-        let lower_into = self.lower_into();
+        let lower_into = self.lower_into(mark.cells);
         let mut fed: LPooled<AHashMap<usize, SmallVec<[(Pending, usize); 1]>>> =
             LPooled::take();
-        let mut mark = |key: (Pending, usize), mut work: SmallVec<[TVar; 8]>| {
+        let mut reach_from = |key: (Pending, usize), mut work: SmallVec<[TVar; 8]>| {
             let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
             while let Some(v) = work.pop() {
                 if !v.is_open() || !seen.insert(v.cell_addr()) {
@@ -660,33 +669,45 @@ impl Solving {
                 }
             }
         };
-        for (i, (_, b, _)) in self.held.iter().enumerate() {
-            mark((Pending::Held, i), open_cells(b).into_iter().collect());
+        let held_start = mark.held.min(self.held.len());
+        for i in held_start..self.held.len() {
+            reach_from(
+                (Pending::Held, i),
+                open_cells(&self.held[i].1).into_iter().collect(),
+            );
         }
-        for id in 0..self.selects.len() {
+        let select_ids = self.selects_since(mark);
+        for &id in select_ids.iter() {
             if self.select_pending(id) {
-                mark((Pending::Select, id), self.select_cells(id).into_iter().collect());
+                reach_from(
+                    (Pending::Select, id),
+                    self.select_cells(id).into_iter().collect(),
+                );
             }
         }
-        for (i, (_, out, raised, _, _)) in self.strips.iter().enumerate() {
+        let strip_start = mark.strips.min(self.strips.len());
+        for i in strip_start..self.strips.len() {
+            let (_, out, raised, _, _) = &self.strips[i];
             let starts = open_cells(out)
                 .into_iter()
                 .chain(raised.iter().flat_map(open_cells))
                 .collect();
-            mark((Pending::Strip, i), starts);
+            reach_from((Pending::Strip, i), starts);
         }
         fed
     }
 
     /// At `last`, refuse any unblocked ambiguous union choice, or any directed
     /// cycle of pending `held`/`select`/`strip` uses blocked by `fed_by`.
-    fn refuse_pending_cycle(&self, min: u32, mark: usize) -> Result<()> {
-        if !self.has_pending() {
+    fn refuse_pending_cycle(&self, min: u32, mark: ScopeMark) -> Result<()> {
+        if !self.has_pending(mark) {
             return Ok(());
         }
         let held = self.pending_held_back(min, mark);
-        let fed = self.pending_reaches();
-        for (i, (a, b, scheme)) in self.held.iter().enumerate() {
+        let fed = self.pending_reaches(mark);
+        let held_start = mark.held.min(self.held.len());
+        for i in held_start..self.held.len() {
+            let (a, b, scheme) = &self.held[i];
             if *scheme {
                 continue;
             }
@@ -708,7 +729,9 @@ impl Solving {
                  this cycle"
             )
         };
-        for (i, (operand, _, _, _, made)) in self.strips.iter().enumerate() {
+        let strip_start = mark.strips.min(self.strips.len());
+        for i in strip_start..self.strips.len() {
+            let (operand, _, _, _, made) = &self.strips[i];
             if operand.has_scheme() {
                 continue;
             }
@@ -719,7 +742,9 @@ impl Solving {
                 return Err(placed(made, cycle_msg()));
             }
         }
-        for (id, s) in self.selects.iter().enumerate() {
+        let select_ids = self.selects_since(mark);
+        for &id in select_ids.iter() {
+            let s = &self.selects[id];
             for t in &s.waiting {
                 if t.has_scheme() {
                     continue;
@@ -732,7 +757,8 @@ impl Solving {
                 }
             }
         }
-        for (i, (a, b, scheme)) in self.held.iter().enumerate() {
+        for i in held_start..self.held.len() {
+            let (a, b, scheme) = &self.held[i];
             if *scheme || a.has_scheme() || b.has_scheme() {
                 continue;
             }
@@ -754,14 +780,16 @@ impl Solving {
         &mut self,
         env: &Env,
         min: u32,
-        mark: usize,
+        mark: ScopeMark,
     ) -> Result<bool> {
-        if !self.deriving || self.held.is_empty() {
+        let held_start = mark.held.min(self.held.len());
+        if !self.deriving || held_start >= self.held.len() {
             return Ok(false);
         }
         let held = self.pending_held_back(min, mark);
-        let fed = self.pending_reaches();
-        let Some(idx) = self.held.iter().enumerate().find_map(|(i, (a, b, scheme))| {
+        let fed = self.pending_reaches(mark);
+        let Some(idx) = (held_start..self.held.len()).find_map(|i| {
+            let (a, b, scheme) = &self.held[i];
             if *scheme || a.has_scheme() || b.has_scheme() {
                 return None;
             }
@@ -811,30 +839,22 @@ impl Solving {
         Ok(false)
     }
 
-    // CR claude for claude: [perf/medium] A round pays one strip or one held
-    // group and breaks (the `swap_remove` invalidates `fed`'s indices), then
-    // rebuilds `pending_held_back` and `pending_reaches` over the whole
-    // solver. In a script every `$` or `?` over an open cell waits for the
-    // input's end, so N of them cost N whole-solver walks. probe:
-    // `design/review-2026-12-21/repro/cost.py strips N`, `--check` takes
-    // 1.6 s at 500 and 30 s at 2000 (dev build; the 12-16 release takes
-    // 0.9 s at 2000); `cost.py held N` takes 1.8 s at 500 and 9.2 s at 1000
-    // (0.2 s). Pay every ready use in one pass, keyed by something a removal
-    // does not move, and build the reach maps once a round over the closing
-    // scope's cells. (rev1221-05)
     /// Pay every pending use ready in directed dataflow (`!fed_by`) order.
-    fn fix_pending(&mut self, env: &Env, min: u32, mark: usize) -> Result<bool> {
+    fn fix_pending(&mut self, env: &Env, min: u32, mark: ScopeMark) -> Result<bool> {
         let mut any = false;
         let mut progress = true;
-        while progress && self.has_pending() {
+        while progress && self.has_pending(mark) {
             progress = false;
             let held = self.pending_held_back(min, mark);
-            let fed = self.pending_reaches();
+            let fed = self.pending_reaches(mark);
             let free = |key: (Pending, usize), ins: &[TVar]| !fed_by(&fed, key, ins);
+            let held_start = mark.held.min(self.held.len());
+            let held_len = self.held.len() - held_start;
             let mut ready_held: SmallVec<[bool; 8]> =
-                SmallVec::from_elem(false, self.held.len());
+                SmallVec::from_elem(false, held_len);
             let mut any_ready_held = false;
-            for i in 0..self.held.len() {
+            for offset in 0..held_len {
+                let i = held_start + offset;
                 let (a, b, scheme) = self.held[i].clone();
                 if scheme || a.has_scheme() || b.has_scheme() {
                     continue;
@@ -843,7 +863,7 @@ impl Solving {
                 let ready =
                     avs.iter().chain(bvs.iter()).all(|v| self.fixable(&held, v, min));
                 if ready && free((Pending::Held, i), &avs) {
-                    ready_held[i] = true;
+                    ready_held[offset] = true;
                     any_ready_held = true;
                 } else if avs.iter().chain(bvs.iter()).any(quantified) {
                     self.held[i].2 = true;
@@ -862,9 +882,9 @@ impl Solving {
                 }
             }
             if any_ready_held {
-                let mut groups: SmallVec<[(Type, SmallVec<[Type; 2]>); 2]> =
-                    SmallVec::new();
-                let prev = std::mem::take(&mut self.held);
+                let mut groups: LPooled<Vec<(Type, SmallVec<[Type; 2]>)>> =
+                    LPooled::take();
+                let prev = self.held.split_off(held_start);
                 for (entry, is_ready) in prev.into_iter().zip(ready_held) {
                     if !is_ready {
                         self.held.push(entry);
@@ -881,26 +901,15 @@ impl Solving {
                         groups.push((b, values));
                     }
                 }
-                let mut iter = groups.into_iter();
-                while let Some((b, values)) = iter.next() {
+                for (b, values) in groups.drain(..) {
                     let bvs = open_cells(&b);
                     let mut fixed: SmallVec<[TVar; 2]> = SmallVec::new();
                     for v in bvs.iter().filter(|v| decided(v)) {
                         self.fix(env, v)?;
                         fixed.push(v.clone())
                     }
-                    let mut group_progress = false;
                     for a in values {
-                        group_progress |= self.place_held(env, &a, &b, &fixed)?
-                    }
-                    if group_progress {
-                        progress = true;
-                        for (rb, rvalues) in iter {
-                            for ra in rvalues {
-                                self.held.push((ra, rb.clone(), false));
-                            }
-                        }
-                        break;
+                        progress |= self.place_held(env, &a, &b, &fixed)?;
                     }
                 }
             }
@@ -915,49 +924,93 @@ impl Solving {
             let awaited = |id: usize, v: &TVar| {
                 !free((Pending::Select, id), std::slice::from_ref(v))
             };
-            progress |= self.select_waiting(env, &ready, &awaited)?;
-            for i in (0..self.strips.len()).rev() {
-                let (operand, out, raised, extends, made) = self.strips[i].clone();
-                if operand.has_scheme() {
-                    continue;
+            progress |= self.select_waiting(env, mark, &ready, &awaited)?;
+            let strip_start = mark.strips.min(self.strips.len());
+            if strip_start < self.strips.len() {
+                enum StripAction {
+                    Keep,
+                    Ready,
+                    Shaped(Type),
                 }
-                let ins = open_cells(&operand);
-                let unfed = free((Pending::Strip, i), &ins);
-                if ins.iter().all(|v| self.fixable(&held, v, min)) && unfed {
-                    self.strips.swap_remove(i);
-                    ins.iter().try_for_each(|v| self.fix(env, v))?;
-                    let raises = raised.is_some();
-                    if !strippable(env, &deep(&operand), raises)? {
-                        self.fix_in(env, &operand)?;
-                        if !strippable(env, &deep(&operand), raises)?
-                            && (operand.has_scheme()
-                                || open_cells(&operand).iter().any(quantified))
-                        {
-                            let unknown = anyhow!(
-                                "the type of the operand of ? or $ is not known here: annotate it"
-                            );
-                            return Err(placed(&made, unknown));
+                let strip_len = self.strips.len() - strip_start;
+                let mut actions: LPooled<Vec<StripAction>> = LPooled::take();
+                actions.reserve(strip_len);
+                let mut any_strip_ready = false;
+                for i in strip_start..self.strips.len() {
+                    let (operand, _, raised, _, made) = &self.strips[i];
+                    if operand.has_scheme() {
+                        actions.push(StripAction::Keep);
+                        continue;
+                    }
+                    let ins = open_cells(operand);
+                    let unfed = free((Pending::Strip, i), &ins);
+                    if ins.iter().all(|v| self.fixable(&held, v, min)) && unfed {
+                        actions.push(StripAction::Ready);
+                        any_strip_ready = true;
+                    } else if ins.iter().any(quantified) {
+                        let unknown = anyhow!(
+                            "the type of the operand of ? or $ is not known here: \
+                             annotate it"
+                        );
+                        return Err(placed(made, unknown));
+                    } else if unfed
+                        && self.reaches_scheme(operand)
+                        && let Some(shape) = shaped(env, operand, raised.is_some())?
+                    {
+                        actions.push(StripAction::Shaped(shape));
+                        any_strip_ready = true;
+                    } else {
+                        actions.push(StripAction::Keep);
+                    }
+                }
+                if any_strip_ready {
+                    let prev = self.strips.split_off(strip_start);
+                    let mut work: LPooled<Vec<_>> = LPooled::take();
+                    for (entry, action) in prev.into_iter().zip(actions.drain(..)) {
+                        match action {
+                            StripAction::Keep => self.strips.push(entry),
+                            StripAction::Ready => work.push((entry, None)),
+                            StripAction::Shaped(shape) => work.push((entry, Some(shape))),
                         }
                     }
-                    self.stripped(env, &deep(&operand), &out, &raised, &extends, min)
-                        .map_err(|e| placed(&made, e))?;
-                    progress = true;
-                    // `swap_remove` invalidated remaining `Pending::Strip` indices in `fed`.
-                    break;
-                } else if ins.iter().any(quantified) {
-                    let unknown = anyhow!(
-                        "the type of the operand of ? or $ is not known here: annotate it"
-                    );
-                    return Err(placed(&made, unknown));
-                } else if unfed
-                    && self.reaches_scheme(&operand)
-                    && let Some(shape) = shaped(env, &operand, raised.is_some())?
-                {
-                    self.strips.swap_remove(i);
-                    self.stripped(env, &shape, &out, &raised, &extends, min)
-                        .map_err(|e| placed(&made, e))?;
-                    progress = true;
-                    break;
+                    for ((operand, out, raised, extends, made), shape) in work.drain(..) {
+                        match shape {
+                            Some(shape) => {
+                                self.stripped(env, &shape, &out, &raised, &extends, min)
+                                    .map_err(|e| placed(&made, e))?;
+                            }
+                            None => {
+                                let ins = open_cells(&operand);
+                                ins.iter().try_for_each(|v| self.fix(env, v))?;
+                                let raises = raised.is_some();
+                                if !strippable(env, &deep(&operand), raises)? {
+                                    self.fix_in(env, &operand)?;
+                                    if !strippable(env, &deep(&operand), raises)?
+                                        && (operand.has_scheme()
+                                            || open_cells(&operand)
+                                                .iter()
+                                                .any(quantified))
+                                    {
+                                        let unknown = anyhow!(
+                                            "the type of the operand of ? or $ is not \
+                                             known here: annotate it"
+                                        );
+                                        return Err(placed(&made, unknown));
+                                    }
+                                }
+                                self.stripped(
+                                    env,
+                                    &deep(&operand),
+                                    &out,
+                                    &raised,
+                                    &extends,
+                                    min,
+                                )
+                                .map_err(|e| placed(&made, e))?;
+                            }
+                        }
+                        progress = true;
+                    }
                 }
             }
             any |= progress;
@@ -967,7 +1020,7 @@ impl Solving {
 
     /// Open cells reachable from unmet uses, held unions, pending selects, or
     /// pending `?`/`$` strips starting from `mark`.
-    fn waiting_cells(&self, env: &Env, mark: usize) -> Cells {
+    fn waiting_cells(&self, env: &Env, mark: ScopeMark) -> Cells {
         self.waiting_cells_with(env, mark, false, None)
     }
 
@@ -979,7 +1032,7 @@ impl Solving {
     fn waiting_cells_with(
         &self,
         env: &Env,
-        mark: usize,
+        mark: ScopeMark,
         all_open_selects: bool,
         extra_seeds: Option<&AHashSet<usize>>,
     ) -> Cells {
@@ -1010,8 +1063,14 @@ impl Solving {
                     .iter()
                     .any(|l| matches!(shallow(l), Type::Primitive(p) if p.len() == 1))
         };
+        let cells_start = mark.cells.min(self.cells.len());
+        let held_start = mark.held.min(self.held.len());
+        let strip_start = mark.strips.min(self.strips.len());
+        let select_ids = self.selects_since(mark);
         let mut waiting = Cells::new();
-        for v in self.cells[mark..].iter().filter(|v| !v.is_bound() && !quantified(v)) {
+        for v in
+            self.cells[cells_start..].iter().filter(|v| !v.is_bound() && !quantified(v))
+        {
             for (u, _, _) in uses(v).iter().filter(|(_, met, _)| !met) {
                 for o in use_outs(u).iter() {
                     self.reach_filtered(&Type::TVar(o.clone()), &mut waiting, |u| {
@@ -1020,12 +1079,12 @@ impl Solving {
                 }
             }
         }
-        for (_, b, _) in self.held.iter() {
+        for (_, b, _) in self.held[held_start..].iter() {
             for v in open_cells(b) {
                 self.reach_filtered(&Type::TVar(v), &mut waiting, |u| !fixed_singleton(u))
             }
         }
-        for id in 0..self.selects.len() {
+        for &id in select_ids.iter() {
             let active = match all_open_selects {
                 false => self.select_pending(id),
                 true => {
@@ -1041,7 +1100,7 @@ impl Solving {
                 }
             }
         }
-        for (_, out, raised, _, _) in self.strips.iter() {
+        for (_, out, raised, _, _) in self.strips[strip_start..].iter() {
             for v in open_cells(out).into_iter().chain(raised.iter().flat_map(open_cells))
             {
                 self.reach_filtered(&Type::TVar(v), &mut waiting, |u| !fixed_singleton(u))
@@ -1050,7 +1109,7 @@ impl Solving {
         if let Some(seeds) = extra_seeds
             && !seeds.is_empty()
         {
-            for v in self.cells[mark..].iter().filter(|v| {
+            for v in self.cells[cells_start..].iter().filter(|v| {
                 !v.is_bound()
                     && !quantified(v)
                     && seeds.contains(&v.cell_addr())
@@ -1081,7 +1140,7 @@ impl Solving {
             // lower bounds (e.g. `List<v>`). `u` must wait so fixing `u` does
             // not prematurely fix `v`, but interior changes cannot re-trigger
             // `u`'s already-met uses.
-            let lower_into = self.lower_into();
+            let lower_into = self.lower_into(mark.cells);
             work.extend(waiting.iter().cloned());
             while let Some(v) = work.pop() {
                 if !v.is_open() {
@@ -1114,10 +1173,17 @@ impl Solving {
 
     /// Record every open non-generic cell belonging to a `let mut` binding or
     /// appearing in a negative (parameter or `&mut`) position inside the lower
-    /// bounds of any live open cell at `max_depth` or shallower, catching even
-    /// shadowed bindings whose cells remain live in the solver.
-    pub fn collect_open_negative_cells(&self, max_depth: u32, out: &mut AHashSet<usize>) {
+    /// bounds of any live open cell at `max_depth` or shallower, or inside
+    /// `extra`, in one walk over a single shared visited set.
+    pub fn collect_open_negative_cells_with<'a>(
+        &self,
+        max_depth: u32,
+        extra: impl IntoIterator<Item = &'a Type>,
+        out: &mut AHashSet<usize>,
+    ) {
         out.extend(self.mutable_cells.iter().copied());
+        let mut seen_cells: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut seen_neg = PinnedKeySet::new();
         for c in self.cells.iter() {
             if !c.is_open()
                 || quantified(c)
@@ -1127,9 +1193,54 @@ impl Solving {
                 continue;
             }
             for l in c.cell_lower().iter() {
-                collect_negative_open(l, out);
+                collect_negative_open_in(l, out, &mut seen_cells, &mut seen_neg);
             }
         }
+        for t in extra {
+            collect_negative_open_in(t, out, &mut seen_cells, &mut seen_neg);
+        }
+    }
+
+    /// Cheap local pre-check for [`Self::try_settle_captured`] walking only
+    /// `t`'s own inflow subgraph: `Some(true)` if `t` already holds no open
+    /// cells at `<= max_depth`, `Some(false)` if `t` is definitely blocked by
+    /// a local cell depth, `let mut` cell, live negative-position owner,
+    /// undecided inflow, or unmet use, and `None` when a full `written_cells`
+    /// and pending-use check is needed.
+    pub fn can_settle_captured_fast(&self, t: &Type, max_depth: u32) -> Option<bool> {
+        let roots = open_cells(t);
+        if !roots.iter().any(|v| {
+            !quantified(v) && !v.level().is_generic() && v.level().depth() <= max_depth
+        }) {
+            return Some(true);
+        }
+        let mut neg: SmallVec<[TVar; 8]> = SmallVec::new();
+        negative_cells(t, true, &mut neg);
+        if !neg.is_empty() {
+            return Some(false);
+        }
+        let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut work: SmallVec<[TVar; 4]> = roots.iter().cloned().collect();
+        while let Some(u) = work.pop() {
+            if !u.is_open()
+                || quantified(&u)
+                || u.level().is_generic()
+                || !seen.insert(u.cell_addr())
+            {
+                continue;
+            }
+            let addr = u.cell_addr();
+            if u.level().depth() > max_depth
+                || self.mutable_cells.contains(&addr)
+                || self.has_live_neg_owner(addr, max_depth)
+                || !decided(&u)
+                || uses(&u).iter().any(|(_, met, _)| !met)
+            {
+                return Some(false);
+            }
+            inflow_cells(&u, true, true, &mut work);
+        }
+        None
     }
 
     /// Settle already-decided, non-written, zero-pending positive open cells
@@ -1156,8 +1267,8 @@ impl Solving {
         if !neg.is_empty() {
             return Ok(false);
         }
-        let waiting = self.waiting_cells_with(env, 0, true, Some(written_cells));
         let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut inflow: SmallVec<[TVar; 8]> = SmallVec::new();
         let mut work: SmallVec<[TVar; 4]> = roots.iter().cloned().collect();
         while let Some(u) = work.pop() {
             if !u.is_open()
@@ -1167,15 +1278,21 @@ impl Solving {
             {
                 continue;
             }
+            let addr = u.cell_addr();
             if u.level().depth() > max_depth
-                || written_cells.contains(&u.cell_addr())
+                || written_cells.contains(&addr)
                 || !decided(&u)
-                || waiting.has(&u)
                 || uses(&u).iter().any(|(_, met, _)| !met)
             {
                 return Ok(false);
             }
+            inflow.push(u.clone());
             inflow_cells(&u, true, true, &mut work);
+        }
+        let waiting =
+            self.waiting_cells_with(env, ScopeMark::default(), true, Some(written_cells));
+        if inflow.iter().any(|u| waiting.has(u)) {
+            return Ok(false);
         }
         for v in roots {
             if v.is_open()
@@ -1196,11 +1313,12 @@ impl Solving {
         env: &Env,
         min: u32,
         _last: bool,
-        mark: usize,
+        mark: ScopeMark,
         force: bool,
     ) -> Result<bool> {
+        let cells_start = mark.cells.min(self.cells.len());
         let mine: Vec<TVar> =
-            self.cells[mark..].iter().filter(|v| fixes(v, min)).cloned().collect();
+            self.cells[cells_start..].iter().filter(|v| fixes(v, min)).cloned().collect();
         let held = self.held_back(mine.iter().cloned(), min);
         let (flowing, empty): (Vec<TVar>, Vec<TVar>) =
             mine.into_iter().partition(|v| decided(v));
@@ -1215,7 +1333,7 @@ impl Solving {
                 !t.has_scheme()
                     && s.looked(env, id, &deep(t)).iter().all(|v| fixes(v, min))
             };
-            fixed |= self.select_waiting(env, &mine, &|_, _| false)?;
+            fixed |= self.select_waiting(env, mark, &mine, &|_, _| false)?;
         }
         let fix_pass = |s: &mut Self, cells: Vec<TVar>| -> Result<bool> {
             let mut any = false;
@@ -1237,7 +1355,8 @@ impl Solving {
         fixed |= fix_pass(self, rest_flowing)?;
         fixed |= fix_pass(self, rest_empty)?;
         if force {
-            for (a, b, scheme) in &self.held {
+            let held_start = mark.held.min(self.held.len());
+            for (a, b, scheme) in &self.held[held_start..] {
                 if !scheme
                     && open_cells(a)
                         .into_iter()
@@ -1489,24 +1608,9 @@ impl Solving {
             refuse_bottom_type_directed_with_role(v, made, role.as_ref())?;
         }
         let above = v.cell_above();
-        // CR claude for claude: [bug/medium] A trait bound is judged again
-        // at the fixed type only where the cell is demanded or has no
-        // concrete lower bound, but fixing can merge lower bounds into a
-        // type none of them is: `&i64` and `&string` each implement `Show`
-        // and fix to `&[i64, string]`, which does not. `--check` accepts and
-        // the build refuses "no implementation of Show for &[i64, string]".
-        // The condition is the base's: this is not from the range
-        // 389a2cff9..fef82609b. Judge the bound again whenever the fixed
-        // type is not one of the lower bounds. probe:
-        // design/review-2026-12-21/repro/rev1221-09.gx (rev1221-09)
-        let check_single_trait = demanded(v)
-            || !v
-                .cell_lower()
-                .iter()
-                .any(|l| !matches!(l, Type::TVar(_) | Type::Scheme(_)) && !l.has_free());
-        if self.hold_inner(env, &v.name, &above, &t, check_single_trait).is_err() {
+        if self.hold(env, &v.name, &above, &t).is_err() {
             // a refusal names the type copied out of its cells
-            self.hold_inner(env, &v.name, &above, &deep(&t), check_single_trait)?
+            self.hold(env, &v.name, &above, &deep(&t))?
         }
         Ok(())
     }
@@ -1551,9 +1655,11 @@ impl Solving {
     /// Judge the comparisons whose operands are made of a definition's
     /// declared variables and nothing undecided, while its body is
     /// checked: what its signature says of them holds at every instance.
-    pub(super) fn judge_declared(&mut self, env: &Env) -> Result<()> {
+    pub(super) fn judge_declared(&mut self, env: &Env, mark: ScopeMark) -> Result<()> {
         let number = Type::Primitive(Typ::number());
-        for c in std::mem::take(&mut self.compared) {
+        let start = mark.compared.min(self.compared.len());
+        let tail = self.compared.split_off(start);
+        for c in tail {
             let (a, b) = (deep(&c.a), deep(&c.b));
             if !(a.has_rigid() || b.has_rigid()) || a.has_free() || b.has_free() {
                 self.compared.push(c);
@@ -1673,17 +1779,6 @@ impl Solving {
         bounds: &[Type],
         t: &Type,
     ) -> Result<()> {
-        self.hold_inner(env, name, bounds, t, true)
-    }
-
-    fn hold_inner(
-        &self,
-        env: &Env,
-        name: &ArcStr,
-        bounds: &[Type],
-        t: &Type,
-        check_single_trait: bool,
-    ) -> Result<()> {
         let t = match t {
             Type::Settled(s) => &s.typ,
             _ => t,
@@ -1744,7 +1839,7 @@ impl Solving {
         };
         for p in bounds.iter() {
             match p {
-                Type::Ref(_) if p.is_trait_ref(env) && (union || check_single_trait) => {
+                Type::Ref(_) if p.is_trait_ref(env) => {
                     if union
                         && let Some(e) = Type::bound_refusal(env, p, t, &mut Vec::new())
                     {

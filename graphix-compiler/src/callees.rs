@@ -58,39 +58,6 @@ impl Side {
 }
 
 impl StaticCallees {
-    // CR claude for claude: [perf/medium] Every run-time bind
-    // (`CallSite::bind`, `prebind_value`, the core-trait bind, through
-    // `Saved::take_runtime`) copies the whole interface-pair table under its
-    // lock, where `Saved` held only persistent clones before d530015fd.
-    // `restore_joined` then puts the copy back over a table every forked
-    // context shares, so a `join` or `forget` another thread made between
-    // the take and the restore would be undone (reasoned, not reproduced).
-    // Journal the pairs this compile joined and roll those back.
-    // `Saved::take` and `take_runtime` are also one function now.
-    // (rev1221-10)
-    /// Snapshot the `joined` map so a rolled-back check or panic restores it.
-    fn snapshot_joined(&self) -> AHashMap<BindId, Side> {
-        self.0.lock().joined.clone()
-    }
-
-    /// Restore `joined` to a previously snapshotted state.
-    fn restore_joined(&self, joined: AHashMap<BindId, Side>) {
-        let mut held = self.0.lock();
-        if held.joined.len() == joined.len()
-            && held.joined.keys().all(|k| joined.contains_key(k))
-        {
-            held.joined = joined;
-            return;
-        }
-        let old = std::mem::replace(&mut held.joined, joined);
-        for k in old.into_keys() {
-            held.touched.push(k);
-        }
-        let new_keys: SmallVec<[BindId; 8]> = held.joined.keys().copied().collect();
-        held.touched.extend(new_keys);
-        self.1.fetch_add(1, Ordering::Relaxed);
-    }
-
     /// Leave `vars`, a replaced body's bindings, out of the variables they
     /// are one with until the guard drops: the body goes when its
     /// replacement compiles.
@@ -339,7 +306,7 @@ pub struct Saved {
     unresolved_trait_calls: TrackedMap<LambdaId, UnresolvedTraitCalls>,
     tags: TrackedSet<ArcStr>,
     def_assertions: DefAssertions,
-    static_callees_joined: AHashMap<BindId, Side>,
+    joined_log_mark: usize,
     _guard: SavedGuard,
 }
 
@@ -347,14 +314,6 @@ impl Saved {
     /// Takes the mutable view: a branch's snapshot must be its own, the
     /// one [`Self::restore`] writes, never the parent's it reads through.
     pub fn take(ctx: &mut CompileCtx) -> Self {
-        Self::take_with(ctx)
-    }
-
-    pub(crate) fn take_runtime(ctx: &mut CompileCtx) -> Self {
-        Self::take_with(ctx)
-    }
-
-    fn take_with(ctx: &mut CompileCtx) -> Self {
         // every field is named, so a new one is decided here: program
         // state a failed compile rolls back, or scratch
         let CompileCtx {
@@ -364,7 +323,8 @@ impl Saved {
             env,
             lambda_defs,
             bind_to_lambda,
-            static_callees,
+            static_callees: _,
+            joined_log,
             bind_reads,
             unresolved_trait_calls,
             block_typedefs: _,
@@ -394,6 +354,10 @@ impl Saved {
             partial_env: _,
             fusion: _,
         } = ctx;
+        if !control.in_saved() {
+            joined_log.clear();
+        }
+        let joined_log_mark = joined_log.len();
         Saved {
             env: env.clone(),
             lambda_defs: lambda_defs.clone(),
@@ -404,7 +368,7 @@ impl Saved {
             unresolved_trait_calls: unresolved_trait_calls.lock().clone(),
             tags: tags.clone(),
             def_assertions: def_assertions.lock().clone(),
-            static_callees_joined: static_callees.snapshot_joined(),
+            joined_log_mark,
             _guard: SavedGuard::enter(control),
         }
     }
@@ -435,7 +399,7 @@ impl Saved {
             unresolved_trait_calls,
             tags,
             def_assertions,
-            static_callees_joined,
+            joined_log_mark,
             _guard: _,
         } = self;
         ctx.env = env;
@@ -447,6 +411,9 @@ impl Saved {
         *ctx.unresolved_trait_calls.lock() = unresolved_trait_calls;
         ctx.tags = tags;
         *ctx.def_assertions.lock() = def_assertions;
-        ctx.static_callees.restore_joined(static_callees_joined);
+        let mark = joined_log_mark.min(ctx.joined_log.len());
+        for (inner, outer) in ctx.joined_log.drain(mark..).rev() {
+            ctx.static_callees.unjoin(inner, outer);
+        }
     }
 }

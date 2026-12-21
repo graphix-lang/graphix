@@ -1,4 +1,4 @@
-use super::super::{Solving, alike, deep, map_cells, rep, union_of};
+use super::super::{ScopeMark, Solving, alike, deep, map_cells, rep, union_of};
 use super::{Pat, SelectUndo, admitted, blind, empty, normalize_sets, nothing, rem::Rem};
 use crate::{
     TypArc, TypSlice,
@@ -1005,19 +1005,6 @@ impl Solving {
                     }
                 })
             }
-            // CR claude for eric: [perf/low] One or-pattern arm can take
-            // exponential time: each alternative is routed over the rest the
-            // one before left, with the arm's own `coarsen_split`, and the
-            // 64-part budget that stops this across arms is counted per arm,
-            // so it never sees the growth inside one. probe:
-            // `design/review-2026-12-21/repro/cost.py orpat N` (N
-            // alternatives, each fixing 4 of 4N bools), `--check` takes 0.6 s
-            // at 6 and 7.7 s at 7; the same alternatives as separate arms
-            // take 0.15 s. Not from the range 389a2cff9..fef82609b: the
-            // 12-16 release binary takes 26 s at 7. A shape nobody writes by
-            // hand, so yours to weigh: applying the budget to the running
-            // rest inside the loop only widens the rest, which is
-            // conservative. (rev1221-16)
             (Pat::Or(ps), _) => {
                 let mut local = (memo.is_none() && ps.len() > 1).then(RouteMemo::new);
                 let mut active = match memo {
@@ -1028,10 +1015,14 @@ impl Solving {
                 let mut parts: LPooled<Vec<Rem>> = LPooled::take();
                 let mut binds = vec![];
                 for (idx, p) in ps.iter().enumerate() {
+                    if reach.is_empty() {
+                        break;
+                    }
+                    let coarsen_split = opts.coarsen_split || reach.top_len() >= 64;
                     let alt_opts = if idx + 1 < ps.len() {
-                        RouteOpts { need_rest: true, ..opts }
+                        RouteOpts { need_rest: true, coarsen_split, ..opts }
                     } else {
-                        opts
+                        RouteOpts { coarsen_split, ..opts }
                     };
                     let r =
                         self.route_memo(env, p, &reach, alt_opts, active.as_deref_mut())?;
@@ -1430,6 +1421,7 @@ impl Solving {
         if !self.looked(env, id, &whole).is_empty() {
             self.track_open_non_generic(t);
             self.selects[id].waiting.push(t.clone());
+            self.touch_select(id);
             if self.attempts > 0 {
                 self.select_undo.push(SelectUndo::Waiting(id));
             }
@@ -1554,6 +1546,7 @@ impl Solving {
                     }
                 }
                 s.waiting.push(t.clone());
+                self.touch_select(id);
                 if record {
                     for _ in 0..added_residue {
                         self.select_undo.push(SelectUndo::Residue(id));
@@ -1567,6 +1560,7 @@ impl Solving {
         let record = self.attempts > 0;
         let was_routed = std::mem::replace(&mut self.selects[id].routed, true);
         self.selects[id].seen.push(reached.clone());
+        self.touch_select(id);
         if record {
             if !was_routed {
                 self.select_undo.push(SelectUndo::Routed(id));
@@ -1754,11 +1748,13 @@ impl Solving {
     pub(in crate::typ::bounds) fn select_waiting(
         &mut self,
         env: &Env,
+        mark: ScopeMark,
         ready: &dyn Fn(&Self, usize, &Type) -> bool,
         awaited: &dyn Fn(usize, &TVar) -> bool,
     ) -> Result<bool> {
         let mut progress = false;
-        for id in 0..self.selects.len() {
+        let ids = self.selects_since(mark);
+        for &id in ids.iter() {
             for t in std::mem::take(&mut self.selects[id].waiting) {
                 if !ready(self, id, &t) {
                     self.selects[id].waiting.push(t);

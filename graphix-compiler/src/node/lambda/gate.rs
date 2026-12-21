@@ -57,10 +57,10 @@ struct DefGate {
 enum Closing {
     /// An unnamed lambda: checked at the level around it, as any expression
     /// there.
-    Inline { mark: usize },
+    Inline { mark: bounds::ScopeMark },
     /// A named definition: the cells the check met since `mark` are fixed,
     /// all but its signature's, which are the scheme's.
-    Scheme { mark: usize },
+    Scheme { mark: bounds::ScopeMark },
 }
 
 /// Whether `t` declares any non-generated type variable owned by `level`.
@@ -74,19 +74,6 @@ pub(in crate::node) fn has_declared_tvar(t: &Type, level: Level) -> bool {
     named.values().any(|tv| tv.level() == level)
 }
 
-// CR claude for claude: [perf/high] The capture gate is cubic in the number
-// of functions that capture one undecided binding. Each call rebuilds
-// `written_cells` from nothing: `collect_negative_open` runs once per lower
-// bound of every open cell (`collect_open_negative_cells`) and once per
-// binding of every enclosing scope, each a transitive `inflow_cells` walk
-// with a `seen` of its own, and `var_written`, which alone decides a `let
-// mut` capture, is asked only after the scans; `try_settle_captured` then
-// starts `waiting_cells_with` at cell 0. probe:
-// `design/review-2026-12-21/repro/cost.py capture N`, `--check` takes 0.7 s
-// at 100, 3.6 s at 200 and 29 s at 400 (dev build; the 12-16 release takes
-// 1.1 s at 400), and with `let cfg: i64 = ..` it is linear. Ask
-// `var_written` first, build the set in one walk over one `seen`, and give
-// `try_settle_captured` a mark. (rev1221-03)
 /// If `def` (a source expression lambda) captures an outer binding (excluding
 /// `own_ids`) whose type holds an open non-generic cell at `around` or
 /// shallower that cannot be settled immediately, return that binding's name.
@@ -102,43 +89,58 @@ pub(in crate::node) fn open_outer_capture(
         return Ok(None);
     }
     let depth = around.depth();
-    let mut candidates: SmallVec<[(BindId, CompactString, Type); 4]> = SmallVec::new();
+    let mut candidates: SmallVec<[(CompactString, Type); 4]> = SmallVec::new();
     let mut seen: LPooled<AHashSet<BindId>> = LPooled::take();
+    let mut written_hit: Option<CompactString> = None;
     ctx.with_restored(def.env.clone(), |ctx| {
         for name in refs.iter() {
             if let Ok(Some((_, bind))) = ctx.env.lookup_bind(&def.scope.lexical, name)
                 && !own_ids.contains(&bind.id)
                 && seen.insert(bind.id)
             {
+                let id = bind.id;
+                let bind_name = bind.name.clone();
                 let typ = crate::node::bind::active_rec_sig(ctx, &bind.typ)
                     .unwrap_or_else(|| bind.typ.clone());
                 if bounds::has_open_cell_at_or_below(&typ, depth) {
-                    candidates.push((bind.id, bind.name.clone(), typ));
+                    if ctx.var_written(id) {
+                        written_hit = Some(bind_name);
+                        return;
+                    }
+                    candidates.push((bind_name, typ));
                 }
             }
         }
     });
+    if let Some(name) = written_hit {
+        return Ok(Some(name));
+    }
     if candidates.is_empty() {
         return Ok(None);
     }
-    let mut written_cells: LPooled<AHashSet<usize>> = LPooled::take();
-    solving(|s| s.collect_open_negative_cells(depth, &mut written_cells));
-    for dir in Path::dirnames(&def.scope.lexical.0) {
-        if let Some(binds) = def.env.binds.get(dir) {
-            for (_, id) in binds.into_iter() {
-                if !own_ids.contains(id)
-                    && let Some(b) = ctx.env.by_id.get(id)
-                    && !b.typ.is_tvar_free()
-                {
-                    bounds::collect_negative_open(&b.typ, &mut written_cells);
-                }
-            }
+    let mut need_full: SmallVec<[(CompactString, Type); 4]> = SmallVec::new();
+    for (name, typ) in candidates {
+        match solving(|s| s.can_settle_captured_fast(&typ, depth)) {
+            Some(true) => (),
+            Some(false) => return Ok(Some(name)),
+            None => need_full.push((name, typ)),
         }
     }
-    for (id, name, typ) in candidates {
-        if ctx.var_written(id) {
-            return Ok(Some(name));
-        }
+    if need_full.is_empty() {
+        return Ok(None);
+    }
+    let mut written_cells: LPooled<AHashSet<usize>> = LPooled::take();
+    let extra_types = Path::dirnames(&def.scope.lexical.0)
+        .filter_map(|dir| def.env.binds.get(dir))
+        .flat_map(|binds| binds.into_iter())
+        .filter(|(_, id)| !own_ids.contains(id))
+        .filter_map(|(_, id)| ctx.env.by_id.get(id))
+        .map(|b| &b.typ)
+        .filter(|t| !t.is_tvar_free());
+    solving(|s| {
+        s.collect_open_negative_cells_with(depth, extra_types, &mut written_cells)
+    });
+    for (name, typ) in need_full {
         let settled =
             solving(|s| s.try_settle_captured(&ctx.env, &typ, depth, &written_cells))?;
         if !settled {

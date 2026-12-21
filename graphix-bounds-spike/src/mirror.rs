@@ -33,9 +33,8 @@ pub struct Mirror {
     rigids: HashMap<Var, RigidRef>,
     /// A definition per depth, to own the cells at that depth.
     owners: Vec<LambdaId>,
-    /// How many cells the port had met when the prototype had so many
-    /// variables.
-    marks: Vec<(usize, usize)>,
+    /// Solver marks recorded alongside the prototype's variable counts.
+    marks: Vec<(usize, bounds::ScopeMark)>,
     /// The prototype's recursive typedefs the mirror's environment has.
     defs: Vec<u32>,
     /// The prototype's abstract types it has, each as `A<its place here>`.
@@ -600,7 +599,7 @@ impl Mirror {
         let t = self.typ(s, t);
         if self.live() {
             let known = self.marks.iter().rev().find(|(vars, _)| *vars <= mark);
-            let mark = known.map(|(_, cells)| *cells).unwrap_or(0);
+            let mark = known.map(|(_, m)| *m).unwrap_or_default();
             let started = std::time::Instant::now();
             let r = self.port.generalize(&self.env, &t, depth, mark);
             self.spent += started.elapsed();

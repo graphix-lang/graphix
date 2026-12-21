@@ -113,6 +113,15 @@ impl Rem {
         }
     }
 
+    pub(super) fn top_len(&self) -> usize {
+        match self {
+            Rem::Plain(Type::Set(ms)) => ms.len(),
+            Rem::Plain(t) if nothing(t) => 0,
+            Rem::Set(ms) => ms.iter().map(Rem::top_len).sum(),
+            _ => 1,
+        }
+    }
+
     pub(super) fn lengths(env: &Env, array: Type, taken: u64, from: usize) -> Self {
         let empty_elem = match &array {
             Type::Array(e) | Type::List(e) => empty(env, e),
