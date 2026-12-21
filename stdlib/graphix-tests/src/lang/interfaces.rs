@@ -231,7 +231,7 @@ run!(
     prints("[i64:42, i64:43]"),
     "/test.gx" => r#"
         mod inner;
-        let counter = inner::make(42);
+        let mut counter = inner::make(42);
         inner::increment(&mut counter);
         let result = array::group(inner::get(counter), |n, _| n == 2)
     "#,
@@ -794,7 +794,7 @@ run!(
     is(Value::I64(-1)),
     "/test.gx" => r#"
         mod inner;
-        let caught = 0;
+        let mut caught = 0;
         let r = {
             catch(e) caught <- select e.0.error { `ArrayIndexError(_) => -1 };
             inner::get_value(inner::make(1))
@@ -1054,7 +1054,7 @@ run!(
     |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if s == "bottom"),
     "/test.gx" => r#"
         mod inner;
-        let step = 0;
+        let mut step = 0;
         select step { n if n < 5 => step <- n + 1, _ => never() };
         *inner::rk <- step ~ step;
         let seen = select step { 3 => inner::x, _ => never() };
@@ -1065,7 +1065,7 @@ run!(
         val x: i64
     "#,
     "/test/inner.gx" => r#"
-        let k = 0;
+        let mut k = 0;
         let rk = &mut k;
         let x = select k { 0 => 1, _ => never() }
     "#
@@ -1372,7 +1372,7 @@ run!(
     is(Value::I64(1)),
     "/test.gx" => r#"
         let b = false;
-        let y = never();
+        let mut y = never();
         let x = select b { true => y, false => 1 };
         y <- 2;
         mod m;
@@ -2725,7 +2725,7 @@ run!(
         let result = rd(w)
     "#,
     "/test/m.gxi" => "val v: Array<i64>; val rv: &mut Array<i64>",
-    "/test/m.gx" => "let v = never(); let rv = &mut v"
+    "/test/m.gx" => "let mut v = never(); let rv = &mut v"
 ; FuseExpect::None);
 
 run!(
@@ -2758,7 +2758,7 @@ run!(
         val set: fn(x: Array<'a>) -> Array<'a>;
         val k: fn(u: Any) -> Array<'a>
     "#,
-    "/test/m.gx" => "let v = never(); let set = |x| { v <- x; x }; let k = |u| u ~ v"
+    "/test/m.gx" => "let mut v = never(); let set = |x| { v <- x; x }; let k = |u| u ~ v"
 );
 
 // One standing both in a function type and beside it is outside one.
@@ -2921,7 +2921,7 @@ run!(
             };
             select st { error as e => 0, null as _ => foo::f({a: 4}) }
         };
-        let t = 0;
+        let mut t = 0;
         t <- 1;
         let g = select t { 1 => mk, _ => never() };
         let a = g(t ~ "use super::Foo as Bar; let f = |x: Bar| x.a");
@@ -2971,7 +2971,7 @@ run!(
     refused_renumbered("val f is declared fn(x: 'a) -> 'a but implemented [fn(x: '_0: unbound within '_1: unbound) -> '_1: unbound, fn(x: '_2: unbound within '_3: unbound) -> '_3: unbound]: a declared type variable meets a value from outside the definition that declares it (fn(x: 'a) -> 'a)"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
-    "/test/m.gx" => "let f = |x| x; f <- |x| x"
+    "/test/m.gx" => "let mut f = |x| x; f <- |x| x"
 );
 
 run!(
@@ -2979,7 +2979,7 @@ run!(
     is(Value::I64(1)),
     "/test.gx" => "mod m; let result = m::f(1)",
     "/test/m.gxi" => "val f: fn(x: i64) -> i64",
-    "/test/m.gx" => "let f = |x| x; f <- |x| x"
+    "/test/m.gx" => "let mut f = |x| x; f <- |x| x"
 ; FuseExpect::None);
 
 run!(
@@ -2987,7 +2987,7 @@ run!(
     refused("a generic function cannot capture `f` whose type is not yet decided: annotate `f` where it is bound"),
     "/test.gx" => "mod m; let result = m::set(|x: i64| -> i64 x + 100)",
     "/test/m.gxi" => "val set: fn(g: fn(x: 'a) -> 'a) -> null",
-    "/test/m.gx" => "let f = |x| x; let set = |g| { f <- g; null }"
+    "/test/m.gx" => "let mut f = |x| x; let set = |g| { f <- g; null }"
 );
 
 run!(
@@ -2995,7 +2995,7 @@ run!(
     refused("a generic function cannot capture `y` whose type is not yet decided: annotate `y` where it is bound"),
     "/test.gx" => "mod m; let result = (m::h(1), m::h(\"s\"))",
     "/test/m.gxi" => "val h: fn<'a: Any>(x: 'a) -> 'a",
-    "/test/m.gx" => "let y = never(); let h = |x| { y <- x; x }"
+    "/test/m.gx" => "let mut y = never(); let h = |x| { y <- x; x }"
 );
 
 run!(
@@ -3003,7 +3003,7 @@ run!(
     refused("a generic function cannot capture `y` whose type is not yet decided: annotate `y` where it is bound"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "type F<'a> = fn(x: 'a) -> 'a; val f: F<'a>",
-    "/test/m.gx" => "let y = never(); let f = |x| { y <- x; x }"
+    "/test/m.gx" => "let mut y = never(); let f = |x| { y <- x; x }"
 );
 
 run!(
@@ -3011,7 +3011,7 @@ run!(
     refused("a generic function cannot capture `y` whose type is not yet decided: annotate `y` where it is bound"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
-    "/test/m.gx" => "let y = never(); let f = |x| { y <- x; x }"
+    "/test/m.gx" => "let mut y = never(); let f = |x| { y <- x; x }"
 );
 
 // A generic val capturing an undecided outer binding names the open capture;
@@ -3021,7 +3021,7 @@ run!(
     refused("a generic function cannot capture `r` whose type is not yet decided: annotate `r` where it is bound"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
-    "/test/m.gx" => "let p = never(); let q = [p]; let r = [q]; let f = |x| { let n = array::len(r); q <- [x]; x }"
+    "/test/m.gx" => "let p = never(); let mut q = [p]; let r = [q]; let f = |x| { let n = array::len(r); q <- [x]; x }"
 );
 
 run!(
@@ -3029,7 +3029,7 @@ run!(
     prints(r#"[i64:1, "s"]"#),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
-    "/test/m.gx" => "let p = never(); let q: Array<Any> = [p]; let r = [q]; let f = |x| { let n = array::len(r); q <- [x]; x }"
+    "/test/m.gx" => "let p = never(); let mut q: Array<Any> = [p]; let r = [q]; let f = |x| { let n = array::len(r); q <- [x]; x }"
     ; FuseExpect::None
 );
 
@@ -3040,7 +3040,7 @@ run!(
     refused("a generic function cannot capture `st2` whose type is not yet decided: annotate `st2` where it is bound"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
-    "/test/m.gx" => "let st = {f: |x| x}; st <- {f: |x| x}; let st2 = {f: |x| x}; st2 <- {f: |x| x}; let f = |x| { st2.f(x); st.f(x); x }"
+    "/test/m.gx" => "let mut st = {f: |x| x}; st <- {f: |x| x}; let mut st2 = {f: |x| x}; st2 <- {f: |x| x}; let f = |x| { st2.f(x); st.f(x); x }"
 );
 
 run!(
@@ -3048,7 +3048,7 @@ run!(
     refused("a generic function cannot capture `st2` whose type is not yet decided: annotate `st2` where it is bound"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
-    "/test/m.gx" => "let st: {f: fn(x: Any) -> Any} = {f: |x| x}; st <- {f: |x| x}; let st2 = {f: |x| x}; st2 <- {f: |x| x}; let f = |x| { st2.f(x); st.f(x); x }"
+    "/test/m.gx" => "let mut st: {f: fn(x: Any) -> Any} = {f: |x| x}; st <- {f: |x| x}; let mut st2 = {f: |x| x}; st2 <- {f: |x| x}; let f = |x| { st2.f(x); st.f(x); x }"
 );
 
 run!(
@@ -3056,7 +3056,7 @@ run!(
     prints(r#"[i64:1, "s"]"#),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
-    "/test/m.gx" => "let st: {f: fn(x: Any) -> Any} = {f: |x| x}; st <- {f: |x| x}; let st2: {f: fn(x: Any) -> Any} = {f: |x| x}; st2 <- {f: |x| x}; let f = |x| { st2.f(x); st.f(x); x }"
+    "/test/m.gx" => "let mut st: {f: fn(x: Any) -> Any} = {f: |x| x}; st <- {f: |x| x}; let mut st2: {f: fn(x: Any) -> Any} = {f: |x| x}; st2 <- {f: |x| x}; let f = |x| { st2.f(x); st.f(x); x }"
     ; FuseExpect::None
 );
 
@@ -3065,7 +3065,7 @@ run!(
     refused("a generic function cannot capture `k` whose type is not yet decided: annotate `k` where it is bound"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
-    "/test/m.gx" => "let k = |x| x; k <- |x| x; let f = |x| k(x)"
+    "/test/m.gx" => "let mut k = |x| x; k <- |x| x; let f = |x| k(x)"
 );
 
 run!(
@@ -3073,7 +3073,7 @@ run!(
     refused("a generic function cannot capture `k` whose type is not yet decided: annotate `k` where it is bound"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
-    "/test/m.gx" => "let k = |x| x; k <- |x| x; let f = |x| { k(x); x }"
+    "/test/m.gx" => "let mut k = |x| x; k <- |x| x; let f = |x| { k(x); x }"
 );
 
 run!(
@@ -3081,7 +3081,7 @@ run!(
     prints(r#"[i64:1, "s"]"#),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
-    "/test/m.gx" => "let k: fn(x: Any) -> Any = |x| x; k <- |x| x; let f = |x| { k(x); x }"
+    "/test/m.gx" => "let mut k: fn(x: Any) -> Any = |x| x; k <- |x| x; let f = |x| { k(x); x }"
     ; FuseExpect::None
 );
 
@@ -3100,7 +3100,7 @@ run!(
     refused("a generic function cannot capture `g` whose type is not yet decided: annotate `g` where it is bound"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
-    "/test/m.gx" => "let k = |x| x; k <- |x| x; let g = |x| k(x); let f = |x| g(x)"
+    "/test/m.gx" => "let mut k = |x| x; k <- |x| x; let g = |x| k(x); let f = |x| g(x)"
 );
 
 // A written binding's lambdas are not followed: what they capture is no
@@ -3110,7 +3110,7 @@ run!(
     refused("a generic function cannot capture `k` whose type is not yet decided: annotate `k` where it is bound"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
-    "/test/m.gx" => "let d: Any = never(); let k = |x| { d <- x; x }; k <- |x| x; let f = |x| k(x)"
+    "/test/m.gx" => "let mut d: Any = never(); let mut k = |x| { d <- x; x }; k <- |x| x; let f = |x| k(x)"
 );
 
 run!(
@@ -3118,7 +3118,7 @@ run!(
     refused("a generic function cannot capture `k` whose type is not yet decided: annotate `k` where it is bound"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
-    "/test/m.gx" => "let d = never(); let k = |x| { d <- x; x }; k <- |x| x; let f = |x| k(x)"
+    "/test/m.gx" => "let mut d = never(); let mut k = |x| { d <- x; x }; k <- |x| x; let f = |x| k(x)"
 );
 
 run!(
@@ -3126,7 +3126,7 @@ run!(
     refused("a generic function cannot capture `st` whose type is not yet decided: annotate `st` where it is bound"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
-    "/test/m.gx" => "let d = never(); let st = {h: |x| { d <- x; x }}; st <- {h: |x| x}; let f = |x| st.h(x)"
+    "/test/m.gx" => "let mut d = never(); let mut st = {h: |x| { d <- x; x }}; st <- {h: |x| x}; let f = |x| st.h(x)"
 );
 
 // An implementation something writes is one type itself: the val at one
@@ -3136,7 +3136,7 @@ run!(
     refused("a declared type variable meets a value from outside the definition that declares it (fn(x: 'a) -> 'a)"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
-    "/test/m.gx" => "let k = |x| x; k <- |x| x; let f = |x| k(x); f <- |x| k(x)"
+    "/test/m.gx" => "let mut k = |x| x; k <- |x| x; let mut f = |x| k(x); f <- |x| k(x)"
 );
 
 // A function binding written through a reference, a written read of a
@@ -3147,7 +3147,7 @@ run!(
     refused("a generic function cannot capture `k` whose type is not yet decided: annotate `k` where it is bound"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
-    "/test/m.gx" => "let k = |x| x; let r = &mut k; *r <- |x| x; let f = |x| k(x)"
+    "/test/m.gx" => "let mut k = |x| x; let r = &mut k; *r <- |x| x; let f = |x| k(x)"
 );
 
 run!(
@@ -3155,7 +3155,7 @@ run!(
     refused("a generic function cannot capture `j` whose type is not yet decided: annotate `j` where it is bound"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
-    "/test/m.gx" => "let s0 = {g: |x| x}; let j = s0.g; j <- |x| x; let f = |x| j(x)"
+    "/test/m.gx" => "let s0 = {g: |x| x}; let mut j = s0.g; j <- |x| x; let f = |x| j(x)"
 );
 
 run!(
@@ -3163,7 +3163,7 @@ run!(
     prints(r#"[i64:1, "s"]"#),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
-    "/test/m.gx" => "let s0 = {g: |x| x}; let j: fn(x: Any) -> Any = s0.g; j <- |x| x; let f = |x| { j(x); x }"
+    "/test/m.gx" => "let s0 = {g: |x| x}; let mut j: fn(x: Any) -> Any = s0.g; j <- |x| x; let f = |x| { j(x); x }"
     ; FuseExpect::None
 );
 
@@ -3172,7 +3172,7 @@ run!(
     refused("a generic function cannot capture `k` whose type is not yet decided: annotate `k` where it is bound"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
-    "/test/m.gx" => "let mk = || |x| x; let k = mk(); k <- |x| x; let f = |x| k(x)"
+    "/test/m.gx" => "let mk = || |x| x; let mut k = mk(); k <- |x| x; let f = |x| k(x)"
 );
 
 // Capturing an open holder `q` whose element cell comes from `p` is refused;
@@ -3182,7 +3182,7 @@ run!(
     refused("a generic function cannot capture `q` whose type is not yet decided: annotate `q` where it is bound"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
-    "/test/m.gx" => "let p = never(); let q = [p]; let g = |y| { p <- y; y }; let f = |x| { let n = array::len(q); g(x) }"
+    "/test/m.gx" => "let mut p = never(); let q = [p]; let g = |y| { p <- y; y }; let f = |x| { let n = array::len(q); g(x) }"
 );
 
 run!(
@@ -3190,7 +3190,7 @@ run!(
     prints(r#"[i64:1, "s"]"#),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
-    "/test/m.gx" => "let p: Any = never(); let q = [p]; let g = |y| { p <- y; y }; let f = |x| { let n = array::len(q); g(x) }"
+    "/test/m.gx" => "let mut p: Any = never(); let q = [p]; let g = |y| { p <- y; y }; let f = |x| { let n = array::len(q); g(x) }"
     ; FuseExpect::None
 );
 
@@ -3266,7 +3266,7 @@ run!(
     refused("a declared type variable meets a value from outside the definition that declares it (fn(x: 'a) -> 'a)"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
-    "/test/m.gx" => "let mk = || |x| x; let s0 = {g: |x| x, h: mk()}; let f = |x| s0.h(x); f <- |x| s0.h(x)"
+    "/test/m.gx" => "let mk = || |x| x; let s0 = {g: |x| x, h: mk()}; let mut f = |x| s0.h(x); f <- |x| s0.h(x)"
 );
 
 // Capturing an unannotated struct holding an open ref beside lambdas names it,
@@ -3276,7 +3276,7 @@ run!(
     refused("a generic function cannot capture `s0` whose type is not yet decided: annotate `s0` where it is bound"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
-    "/test/m.gx" => "let y = never(); let s0 = {g: |x| x, r: &mut y}; let f = |x| { let r = s0.r; *r <- x; x }"
+    "/test/m.gx" => "let mut y = never(); let s0 = {g: |x| x, r: &mut y}; let f = |x| { let r = s0.r; *r <- x; x }"
 );
 
 run!(
@@ -3284,7 +3284,7 @@ run!(
     prints("[i64:1, \"s\"]"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
-    "/test/m.gx" => "let y = never(); let s0: {g: fn(x: Any) -> Any, r: &mut Any} = {g: |x| x, r: &mut y}; let f = |x| { let r = s0.r; *r <- x; x }"
+    "/test/m.gx" => "let mut y = never(); let s0: {g: fn(x: Any) -> Any, r: &mut Any} = {g: |x| x, r: &mut y}; let f = |x| { let r = s0.r; *r <- x; x }"
 ; FuseExpect::None);
 
 run!(
@@ -3292,7 +3292,7 @@ run!(
     prints("[i64:1, \"s\"]"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
-    "/test/m.gx" => "let y: Any = never(); let f = |x| { y <- x; x }"
+    "/test/m.gx" => "let mut y: Any = never(); let f = |x| { y <- x; x }"
 ; FuseExpect::None);
 
 run!(
@@ -3300,7 +3300,7 @@ run!(
     refused_renumbered("val f is declared fn(x: 'a) -> 'a but implemented [fn(x: '_0: unbound within '_1: unbound & '_2: unbound) -> '_2: unbound, fn(x: '_3: unbound within '_1: unbound & '_4: unbound) -> '_4: unbound]: a declared type variable meets a value from outside the definition that declares it (fn(x: 'a) -> 'a)"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
-    "/test/m.gx" => "let y = never(); let f = |x| { y <- x; x }; f <- |x| { y <- x; x }"
+    "/test/m.gx" => "let mut y = never(); let mut f = |x| { y <- x; x }; f <- |x| { y <- x; x }"
 );
 
 // An implementation that is no lambda (a call's result) has the types its
@@ -3347,7 +3347,7 @@ run!(
     refused_renumbered("val h is declared fn<'a: Any>(x: 'a) -> 'a but implemented [fn(x: '_0: unbound within '_1: unbound) -> '_1: unbound, fn(x: '_2: unbound within '_3: unbound) -> '_3: unbound]: a declared type variable meets a value from outside the definition that declares it (fn(x: 'a) -> 'a)"),
     "/test.gx" => "mod m; let result = (m::h(1), m::h(\"s\"))",
     "/test/m.gxi" => "val h: fn<'a: Any>(x: 'a) -> 'a",
-    "/test/m.gx" => "let h = |x| x; h <- |x| x"
+    "/test/m.gx" => "let mut h = |x| x; h <- |x| x"
 );
 
 // The refusal names the variable first by name, whichever the walk met.
@@ -3424,7 +3424,7 @@ run!(
 run!(
     val_over_an_outer_open_cell_refused,
     refused("type mismatch i64 does not contain string"),
-    "/test.gx" => "let z = never(); mod m; z <- \"s\"; let result = m::e",
+    "/test.gx" => "let mut z = never(); mod m; z <- \"s\"; let result = m::e",
     "/test/m.gxi" => "val e: i64",
     "/test/m.gx" => "let e = super::z"
 );
@@ -3432,7 +3432,7 @@ run!(
 run!(
     val_over_an_annotated_outer_cell,
     is(Value::I64(3)),
-    "/test.gx" => "let z: i64 = never(); mod m; z <- 3; let result = m::e",
+    "/test.gx" => "let mut z: i64 = never(); mod m; z <- 3; let result = m::e",
     "/test/m.gxi" => "val e: i64",
     "/test/m.gx" => "let e = super::z"
 ; FuseExpect::None);
@@ -3564,7 +3564,7 @@ run!(
         let result = select a::f(1) { n if n > 2 => n, _ => never() }
     "#,
     "/test/a.gxi" => "val f: fn(x: i64) -> i64; val rf: &mut fn(x: i64) -> i64",
-    "/test/a.gx" => "let f = |x: i64| -> i64 x + 1; let rf = &mut f"
+    "/test/a.gx" => "let mut f = |x: i64| -> i64 x + 1; let rf = &mut f"
 );
 
 run!(
@@ -3592,7 +3592,7 @@ run!(
     refused("type mismatch"),
     "/test.gx" => r#"
         mod m;
-        let g = m::f;
+        let mut g = m::f;
         let h = |v| { g <- v; v };
         let w = h(|x: i64| -> i64 x + 100);
         let result: string = g("s")
@@ -3971,7 +3971,7 @@ run!(
     refused("x is i64 and cannot hold string"),
     "/test.gx" => "mod m; let result = m::x",
     "/test/m.gxi" => "val x: i64;",
-    "/test/m.gx" => "let x = 3;\nx <- \"hi\"";
+    "/test/m.gx" => "let mut x = 3;\nx <- \"hi\"";
     FuseExpect::None
 );
 

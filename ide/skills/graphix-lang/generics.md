@@ -27,10 +27,10 @@ no "bound names" 'a: [i64, Array<'a>] |x: 'a| x
 no "bound reaches" 'a: 'b, 'b: 'a |x: 'a, y: 'b| x
 ok let f = 'x: Array<['a, null]> |y: 'x| y; f([1])
 ok let g = 'b: ['c, null] |s: 'c, x: 'b| -> 'b x; let f = |v: 'a, w: ['a, null]| g(v, w); f(1, 2)
-no "a generic function cannot capture `y` whose type is not yet decided" let y = never(); let f = 'a: Number |x: 'a| -> 'a { y <- x; x }; (f(1), f(1.5))
-ok let y: Number = never(); let f = 'a: Number |x: 'a| -> 'a { y <- x; x }; (f(1), f(1.5))
-no "y is i64 and cannot hold 'a" let y: i64 = never(); let f = 'a: Number |x: 'a| -> 'a { y <- x; x }; f(1)
-ok let y: Number = never(); let f = 'a: Number |x: 'a| -> 'a { y <- x; x }; f(1)
+no "a generic function cannot capture `y` whose type is not yet decided" let mut y = never(); let f = 'a: Number |x: 'a| -> 'a { y <- x; x }; (f(1), f(1.5))
+ok let mut y: Number = never(); let f = 'a: Number |x: 'a| -> 'a { y <- x; x }; (f(1), f(1.5))
+no "y is i64 and cannot hold 'a" let mut y: i64 = never(); let f = 'a: Number |x: 'a| -> 'a { y <- x; x }; f(1)
+ok let mut y: Number = never(); let f = 'a: Number |x: 'a| -> 'a { y <- x; x }; f(1)
 ```
 
 A function written inside another names the outer one's variables, in its
@@ -183,14 +183,14 @@ of function types is refused where no one member takes it as written
 parameter's type.
 
 ```graphix,cases
-ok let f = 'a: [Array<i64>, Array<string>] |v: 'a| v; let z = never(); let r = f([z]); z <- 1; r
-no "does not contain Array<bool>" let f = 'a: [Array<i64>, Array<string>] |v: 'a| v; let z = never(); let r = f([z]); z <- true; r
+ok let f = 'a: [Array<i64>, Array<string>] |v: 'a| v; let mut z = never(); let r = f([z]); z <- 1; r
+no "does not contain Array<bool>" let f = 'a: [Array<i64>, Array<string>] |v: 'a| v; let mut z = never(); let r = f([z]); z <- true; r
 ok let f = 'a: [Array<i64>, Array<string>] |v: 'a| v; f([])
 ok let f = 'a: [Array<i64>, Array<string>] |v: 'a| v; let e: Array<string> = []; f(e)
-no "i64 does not contain f64" let f = 'a: [(i64, i64), (string, string)] |v: 'a| v; let z = never(); let r = f((z, 1)); z <- 2.5; r
-ok let f = 'a: [Array<i64>, 'b] |v: 'a, w: 'b| v; let z = never(); let r = f([z], ["s"]); z <- "s"; r
+no "i64 does not contain f64" let f = 'a: [(i64, i64), (string, string)] |v: 'a| v; let mut z = never(); let r = f((z, 1)); z <- 2.5; r
+ok let f = 'a: [Array<i64>, 'b] |v: 'a, w: 'b| v; let mut z = never(); let r = f([z], ["s"]); z <- "s"; r
 ok let f = 'a: [Array<i64>, 'b] |w: 'b, v: 'a| v; f(["s"], ["x"])
-ok let f = |x: [Array<i64>, Array<string>]| x; let z = never(); let r = f([z]); z <- "t"; r
+ok let f = |x: [Array<i64>, Array<string>]| x; let mut z = never(); let r = f([z]); z <- "t"; r
 ok let x: [Array<i64>, Array<string>] = []; x
 no "does not contain fn(x: _) -> i64" let f = |k: [fn(x: i64) -> i64, fn(x: string) -> i64]| 0; f(|x| 0)
 no "does not contain fn(x: _) -> _" let f = |k: [fn(x: i64) -> i64, fn(x: string) -> string]| k; f(|x| x)
@@ -395,8 +395,8 @@ ok let mk = |z| |x| x + x; let a = mk(0); let b = mk(0); (a(1), b(1.5))
 no "cannot compute with [i64, f64]" let mk = |z| {f: |x| x + x}; let j = mk(0).f; (j(1), j(1.5))
 ok let f = |x| x; let r = &f; ((*r)(1), (*r)("s"))
 no "cannot compute with [i64, f64]" let f = |x| x + x; let r = &f; ((*r)(1), (*r)(1.5))
-no "cannot compute with [i64, f64]" let f = |x| x + x; let r = &mut f; (f(1), f(1.5))
-no "i64 does not contain string" let f = |x| x; f <- |y: i64| y; f("s")
+no "cannot compute with [i64, f64]" let mut f = |x| x + x; let r = &mut f; (f(1), f(1.5))
+no "i64 does not contain string" let mut f = |x| x; f <- |y: i64| y; f("s")
 ok let f = sys::net::publish; f(never(), 10)
 ok let k = |v| { let t = select v > 0 { true => ({f: |x| x}, 1), false => ({f: |y| y}, "s") }; select t { (r, n) => r.f(v) } }; (k(2), k(-2))
 ok let pick = |c, a, b| select c { true => a, false => b }; let f = |x: i64| x; let g = |x: i64| x + 1; pick(false, f, g)(1)
@@ -447,7 +447,7 @@ no "i64 does not contain string" let s = {f: |x| x}; let t: {f: fn(x: i64) -> i6
 ok let t = 1; let s = {f: |x| x}; seq t { (s.f(1), s.f("s")) }
 ok let t = 1; let s = {f: |x| x}; seqq t { (s.f(1), s.f("s")) }
 ok let s = {f: |x| x}; let h = {g: |k| seqq k { (s.f(1), s.f("s")) }}; h.g(1)
-no "cannot compute with [i64, f64]" let t = 1; let s = {f: |x| x + x}; seq t { s <- {f: |x| x + x}; (s.f(1), s.f(1.5)) }
+no "cannot compute with [i64, f64]" let t = 1; let mut s = {f: |x| x + x}; seq t { s <- {f: |x| x + x}; (s.f(1), s.f(1.5)) }
 no "i64 does not contain string" let k = |p: {f: fn(x: i64) -> i64}| 0; let s = {f: |x| x}; let t = {a: s, b: k(s)}; t.a.f("x")
 no "i64 does not contain string" let k = |p: {f: fn(x: i64) -> i64}| 0; let s = {f: |x| x}; let t = ({a: s, b: k(s)}); t.a.f("x")
 ```
@@ -504,7 +504,7 @@ ok let f = |k: 'y, b: 'y| 0; let app = |h: fn(k: Any, b: i64) -> i64| h(2, 1); a
 no "i64 does not contain [i64, null]" let f = |b: 'y, k: 'y| -> 'y k; let g: fn(b: i64, k: [i64, null]) -> i64 = f; g(1, null)
 ok let f = |b: 'y, k: 'y| -> 'y k; let g: fn(b: i64, k: string) -> [i64, string] = f; g(1, "s")
 ok let f = |b: 'y, k: 'y| -> 'y k; let s: {g: fn(b: i64, k: string) -> [i64, string]} = {g: f}; s.g(1, "s")
-no "string does not contain i64" let f = |b: 'y, k: 'y| -> 'y k; let g: fn(b: i64, k: string) -> string = never(); g <- f; g(1, "s")
+no "string does not contain i64" let f = |b: 'y, k: 'y| -> 'y k; let mut g: fn(b: i64, k: string) -> string = never(); g <- f; g(1, "s")
 no "i64 does not contain string" let f = |b: 'y, k: 'y, c: fn(v: 'y) -> i64| c(k); let g: fn(b: i64, k: string, c: fn(v: i64) -> i64) -> i64 = f; g(1, "s", |v| 7)
 ok let f = |b: 'y, k: 'y, c: fn(v: 'y) -> i64| c(k); let g: fn(b: Any, k: i64, c: fn(v: Any) -> i64) -> i64 = f; g(1, 2, |v| 7)
 ok type L<'a> = [`Nil, `Cons('a, L<'a>)]; let f = |k: 'y, l: L<'y>| -> 'y k; let g: fn(k: [i64, null], l: L<i64>) -> [i64, null] = f; g(null, `Nil)

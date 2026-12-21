@@ -4,8 +4,8 @@ mod icon;
 let clock = sys::time::timer(duration:1.s, true);
 let x = cast<f64>(count(clock))$;
 
-let avg_data = [];
-let err_data = [];
+let mut avg_data = [];
+let mut err_data = [];
 
 let avg = rand::rand(#start: 20., #end: 80., #clock);
 let noise = rand::rand(#start: 3., #end: 15., #clock);

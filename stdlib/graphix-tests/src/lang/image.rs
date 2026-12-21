@@ -256,7 +256,7 @@ let d = *r;
 let q = select m{"b"} { i64 as n => n, _ => 0 - 1 };
 let checked = select 7 +? 1 { i64 as n => n, _ => 0 };
 let tup = (1, "two");
-let caught_v = 0;
+let mut caught_v = 0;
 let caught = { catch(e) caught_v <- e ~ 0 - 1; g(error(`Bad)?) };
 let s = base ~ text;
 let a = any(base, sum);
@@ -266,10 +266,10 @@ let shape: Shape = `Rect(2.0, 3.0);
 let area = select shape { `Circle(r) => r * r, `Rect(w, h) => w * h, `Dot => 0.0 };
 let l = [<1, 2, 3>];
 let lsum = select l { [<h, t..>] => h + list::len(t), [<>] => 0 };
-let cells = [10, 20, 30];
+let mut cells = [10, 20, 30];
 let cell = &mut cells[1];
 *cell <- 99;
-let named = {name: "n"};
+let mut named = {name: "n"};
 let nf = &mut named.name;
 *nf <- "m";
 (f(#scale: 3, 4), g(0 - 5), sum, text, with.x, slice, d, q, checked, tup.1, caught_v, s, a, sq, cast<string>(base)$,
@@ -707,12 +707,12 @@ async fn a_restored_block_type_outlives_its_activation() -> Result<()> {
         type L = i64;
         f
     };
-    let xs = [10, 20];
+    let mut xs = [10, 20];
     let fs = array::map(xs, |i| mk(i));
     let saved = once(fs);
     xs <- saved ~ [];
     let gone = select array::len(xs) { 0 => xs ~ saved, _ => never() };
-    let h = never();
+    let mut h = never();
     h <- gone;
     let g = h[1]$;
     g(2)
@@ -736,12 +736,12 @@ async fn a_restored_block_trait_dispatches() -> Result<()> {
             let f = |x: Tr| Tr::m(x) + z;
             f
         };
-        let xs = [10, 20];
+        let mut xs = [10, 20];
         let fs = array::map(xs, |i| mk(i));
         let saved = once(fs);
         xs <- saved ~ [];
         let gone = select array::len(xs) { 0 => xs ~ saved, _ => never() };
-        let h = never();
+        let mut h = never();
         h <- gone;
         let g = h[1]$;
         g(2)
@@ -759,7 +759,7 @@ async fn a_restored_block_trait_dispatches() -> Result<()> {
 /// module's later raise of another error is refused warm as cold.
 #[tokio::test]
 async fn a_restored_catch_stays_sealed() -> Result<()> {
-    let program = r#"{ let caught = "none"; catch(e) caught <- select e.0.error { `A => "a" }; let a = select caught { "none" => error(`A)?, _ => 0 }; let status = mod foo dynamic { sig { use core; val y: i64 }; source r"let x = error(`B)?; let y = 1" }; status }"#;
+    let program = r#"{ let mut caught = "none"; catch(e) caught <- select e.0.error { `A => "a" }; let a = select caught { "none" => error(`A)?, _ => 0 }; let status = mod foo dynamic { sig { use core; val y: i64 }; source r"let x = error(`B)?; let y = 1" }; status }"#;
     let ((_, cold), (_, warm)) = cold_and_warm(program).await?;
     let refused = cold.last().expect("the module refused its body");
     assert!(format!("{refused}").contains("`A does not contain `B"), "{refused}");
@@ -836,7 +836,7 @@ async fn program_image_restores_serial() -> Result<()> {
 #[tokio::test]
 async fn program_image_restores_nested_fork_control() -> Result<()> {
     let program = r#"
-        let n = 0;
+        let mut n = 0;
         n <- select n { k if k < 6 => k + 1, _ => never() };
         let f = |xs: Array<i64>| {
             #[parallel]
@@ -865,7 +865,7 @@ async fn warm_fork_point_keeps_its_verdict() -> Result<()> {
     let program = r#"
         let f = |n: i64| n * 2;
         let g = |n: i64| n + 1;
-        let k = 0;
+        let mut k = 0;
         let r = (f(k), g(k));
         k <- r ~ select k { k if k < 6 => k + 1, _ => never() };
         r
@@ -891,7 +891,7 @@ async fn warm_start_charges_the_budget_as_cold() -> Result<()> {
     let sum: Vec<String> = (0..40).map(|i| format!("g{i}(depth)")).collect();
     let program = format!(
         "let rec f = |n: i64| -> i64 select n {{ 0 => 0, k => k + f(k - 1) }};\n{gs}\
-         let depth = 0;\n\
+         let mut depth = 0;\n\
          depth <- select depth {{ d if d < 30 => d + 10, _ => never() }};\n\
          (f(depth), {})\n",
         sum.join(" + ")
@@ -1170,13 +1170,13 @@ async fn a_restored_module_hears_its_interface() -> Result<()> {
             (
                 netidx_core::path::Path::from("/m.gx"),
                 VfsEntry::from(literal!(
-                    "let cell = 0; let x = &mut cell; let y = cell + 1"
+                    "let mut cell = 0; let x = &mut cell; let y = cell + 1"
                 )),
             ),
         ]))]
     };
     let program = literal!(
-        "mod m; let n = 0; select n { k if k < 3 => n <- k + 1, _ => never() }; \
+        "mod m; let mut n = 0; select n { k if k < 3 => n <- k + 1, _ => never() }; \
          *m::x <- n ~ n * 10; m::y"
     );
     let flags: BitFlags<CFlag> = CFlag::FusionDisabled.into();
@@ -1323,13 +1323,13 @@ async fn a_restored_env_keeps_the_runtimes_lsp_mode() -> Result<()> {
 #[tokio::test]
 async fn imaged_body_reads_are_registered() -> Result<()> {
     let program = r#"
-        let tick = 0;
+        let mut tick = 0;
         tick <- select tick { 0 => 1, _ => never() };
-        let g: i64 = never();
+        let mut g: i64 = never();
         g <- select tick { 1 => 42, _ => never() };
-        let sel = 0;
+        let mut sel = 0;
         sel <- g ~ 1;
-        let late: i64 = never();
+        let mut late: i64 = never();
         late <- select sel { 1 => 7, _ => never() };
         let f = |x: i64| -> string "[x] [g] [count(late)]";
         select sel { 0 => "A", _ => f(sel) }
@@ -1348,13 +1348,13 @@ async fn imaged_body_reads_are_registered() -> Result<()> {
 #[tokio::test]
 async fn nested_imaged_body_reads_are_registered() -> Result<()> {
     let program = r#"
-        let tick = 0;
+        let mut tick = 0;
         tick <- select tick { 0 => 1, _ => never() };
-        let g: i64 = never();
+        let mut g: i64 = never();
         g <- select tick { 1 => 42, _ => never() };
-        let sel = 0;
+        let mut sel = 0;
         sel <- g ~ 1;
-        let late: i64 = never();
+        let mut late: i64 = never();
         late <- select sel { 1 => 7, _ => never() };
         let f = |x: i64| -> string "[x] [g] [count(late)]";
         let h = |s: i64| -> string select s { 0 => "A", _ => f(s) };
@@ -1375,19 +1375,21 @@ async fn fused_program_image(program: &str) -> Result<Bytes> {
     Ok(image)
 }
 
-/// A restored call holds the binding it calls statically, as the cold
-/// one did, until it is deleted: a call the image restores eagerly, an
-/// alias, a call in an instance body decoded at its first dispatch or not
-/// yet decoded (an arm never taken), and the kernel that replaced a call
-/// each carry their holds.
+/// Restored bindings keep their mutability across an image: an immutable `let`
+/// refuses writes while the program lives and after it is dropped, a `let mut`
+/// accepts writes and dispatches dynamically, and a stdlib binding refuses
+/// cross-module writes.
 #[tokio::test]
 async fn a_restored_static_call_holds_its_callee_while_it_lives() -> Result<()> {
     let cfg_with_f = |tx| -> Result<GXConfigBuilder> {
         let mut ctx = graphix_compiler::rt::GXRt::new_state()?;
         let (modules, root) =
             graphix_package::register_packages(&mut ctx, TEST_REGISTER.iter().copied())?;
-        let root: ArcStr =
-            format!("{root};\nlet f = |s: string| -> i64 str::len(s)").into();
+        let root: ArcStr = format!(
+            "{root};\nlet f = |s: string| -> i64 str::len(s);\n\
+             let mut mf: fn(s: string) -> i64 = |s: string| -> i64 str::len(s)"
+        )
+        .into();
         Ok(graphix_compiler::rt::GXConfig::builder(ctx, tx)
             .root(root)
             .resolvers(vec![modules]))
@@ -1413,18 +1415,29 @@ async fn a_restored_static_call_holds_its_callee_while_it_lives() -> Result<()> 
             "{program}"
         );
         cold.shutdown().await;
-        let (tx, _rx) = mpsc::channel(10);
+        let (tx, mut warm_rx) = mpsc::channel(10);
         let warm = start_warm_cfg(cfg_with_f(tx)?, image, flags, None).await?;
         assert!(
             warm.rt.env_stats().await?.restored,
             "{program}: the warm runtime compiled cold"
         );
         let root = warm.rt.program().await?.expect("the program restored");
-        let write = || warm.rt.compile(literal!("f <- |s: string| 0"));
-        let e = write().await.expect_err(program);
-        assert!(format!("{e:#}").contains("f cannot be written"), "{program}: {e:#}");
+        let write_imm = || warm.rt.compile(literal!("f <- |s: string| 0"));
+        let e = write_imm().await.expect_err(program);
+        assert!(
+            format!("{e:#}").contains("cannot write `f`: binding is not declared `mut`"),
+            "{program}: {e:#}"
+        );
+        let _w = warm.rt.compile(literal!("mf <- |s: string| 0")).await?;
+        warm.rt.wait_settled().await?;
+        let v = eval_on(&warm, &mut warm_rx, "mf(\"abc\")").await?;
+        assert_eq!(v, Value::I64(0), "{program}");
         drop(root);
-        write().await?;
+        let e2 = write_imm().await.expect_err(program);
+        assert!(
+            format!("{e2:#}").contains("cannot write `f`: binding is not declared `mut`"),
+            "{program}: {e2:#}"
+        );
         let stdlib_e =
             warm.rt.compile(literal!("str::len <- |s: string| 0")).await.unwrap_err();
         assert!(
@@ -1469,7 +1482,7 @@ async fn a_recursive_kernel_chain_images_its_layouts_once() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_block_function_keeps_its_lowering_warm() -> Result<()> {
     const PROGRAM: &str = "{ let g = |x: i64| -> i64 seq x { let a = x + 1; a * 2 }; \
-                           let n = 1; select n { k if k < 4 => n <- k + 1, _ => never() }; \
+                           let mut n = 1; select n { k if k < 4 => n <- k + 1, _ => never() }; \
                            array::map(array::init(n, |i| i), |x| g(x)) }";
     let Session { values: cold_values, image, lowerings: cold, .. } =
         session(PROGRAM, None, ParMode::from_env()).await?;
@@ -1611,7 +1624,7 @@ let used = |x: i64| {
     let b = a * 2;
     h(x, b)
 };
-let k = 0;
+let mut k = 0;
 k <- select k { 0 => 1, 1 => 2, _ => never() };
 select k {
     0 => 0,
@@ -1654,7 +1667,7 @@ async fn restored_nested_instances_specialize_enclosing_bounds() -> Result<()> {
                     let g = |#d = k?, x: i64| d - x;
                     (|a: i64| (|b: i64| g(1))(0))(0)
                 };
-                let r: [null, string] = null;
+                let mut r: [null, string] = null;
                 {
                     catch(e) r <- e ~ "caught";
                     ((|a: i64| (|b: i64| mk)(0))(0))(error(0))
@@ -1665,9 +1678,9 @@ async fn restored_nested_instances_specialize_enclosing_bounds() -> Result<()> {
         ),
         (
             r#"{
-                let x = 0;
+                let mut x = 0;
                 x <- select x { 0 => 1, _ => never() };
-                let out = 0;
+                let mut out = 0;
                 let v = fresh let p = x {
                     out <- p;
                     let r = fresh x {
@@ -1748,7 +1761,7 @@ async fn restored_nested_instances_specialize_enclosing_bounds() -> Result<()> {
 async fn program_image_preserves_bind_name_position() -> Result<()> {
     let prog = r#"{
         let mk = |k: i64| |#d = {
-            let y = never();
+            let mut y = never();
             let r = &mut y;
             let status = mod d dynamic {
                 sig { use super::y; use super::r; val h: fn(x: i64) -> i64; val g: fn(u: i64) -> i64 };
@@ -1762,7 +1775,7 @@ async fn program_image_preserves_bind_name_position() -> Result<()> {
     assert_eq!(cold, warm);
     let last = format!("{}", cold.last().expect("program produced error string"));
     assert!(last.contains("type of `y`"), "{last}");
-    assert!(last.contains("column 17"), "expected `y` column 17, got: {last}");
+    assert!(last.contains("column 21"), "expected `y` column 21, got: {last}");
     Ok(())
 }
 
@@ -1824,7 +1837,7 @@ let ys = array::map(xs, |x| x + base);
 let total = array::fold(ys, 0, |a, b| a + b);
 let evens = filter(array::iter(xs), |x| x % 2 == 0);
 let grouped = array::group(evens, |n, _| n == 2);
-let caught_v = 0;
+let mut caught_v = 0;
 let caught = { catch(e) caught_v <- e ~ 0 - 1; m::bump(error(`Bad)?) };
 let stepped = seq total {
     let a = total + m::bump(1);
@@ -2105,18 +2118,18 @@ async fn warm_image_static_module_delete_preserves_scope_names() -> Result<()> {
         ]))]
     };
     let program = r#"
-        let xs = [1, 2];
-        let trigger = 0;
+        let mut xs = [1, 2];
+        let mut trigger = 0;
         let out = array::map(xs, |e| {
             mod m;
-            let f: [fn(x: Array<i64>) -> i64, null] = null;
+            let mut f: [fn(x: Array<i64>) -> i64, null] = null;
             f <- e ~ m::f;
             select trigger {
                 t@ 2 => (t ~ f)$([1, 2, e]),
                 _ => 0
             }
         });
-        let step = 0;
+        let mut step = 0;
         step <- select step { 0 => 1, 1 => 2, _ => never() };
         xs <- select step { 1 => [1], _ => never() };
         trigger <- select step { 2 => 2, _ => never() };

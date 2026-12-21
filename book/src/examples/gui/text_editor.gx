@@ -1,7 +1,7 @@
 use gui::{window, column::column, text::text, text_editor::text_editor};
 mod icon;
 
-let content = "";
+let mut content = "";
 
 let col = column(
     #spacing: &15.0,

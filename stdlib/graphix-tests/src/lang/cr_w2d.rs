@@ -49,7 +49,7 @@ async fn x_engine_firing_01_fastcall_preserves_stale_bottom() -> Result<()> {
             let b = fresh trig { str::len(x) };
             any(old, b)
         };
-        let n = 0;
+        let mut n = 0;
         n <- select n {
             k if k < 4 => k + 1,
             _ => never()
@@ -90,7 +90,7 @@ async fn x_sleep_wake_06_jit_dbg_dest_bottom_transitions() -> Result<()> {
     let src = literal!(
         r#"
         let clk = array::iter(array::init(10, |i| i));
-        let phase = 0;
+        let mut phase = 0;
         phase <- filter(clk, |c| c == 2) ~ 1;
         phase <- filter(clk, |c| c == 6) ~ 2;
 
@@ -103,9 +103,9 @@ async fn x_sleep_wake_06_jit_dbg_dest_bottom_transitions() -> Result<()> {
         let f = |dst: `Stderr| #[native] dbg(#dest: dst, 42);
         let y_jit = f(d);
 
-        let s_dir = 0;
+        let mut s_dir = 0;
         s_dir <- clk ~ (dbg(#dest: d, 42) * 0 + s_dir + 1);
-        let s_jit = 0;
+        let mut s_jit = 0;
         s_jit <- clk ~ (y_jit * 0 + s_jit + 1);
 
         clk ~ (clk, phase, s_dir, s_jit)
@@ -136,7 +136,7 @@ async fn t_typ_mod_09_qop_huge_dag_type_compiles_bounded() -> Result<()> {
         "{\n\
          type P<'a, 'b> = Array<['a, 'b]>;\n\
          let mk = |x: 'a| -> P<'a, 'a> [x];\n\
-         let h = |u: i64, v: Error<'v>| { let res = never(); catch(e) res <- e ~ u; any(res, { let r = (select u > 0 { true => v, false => u + 1 })?; r + 2 }) };\n\
+         let h = |u: i64, v: Error<'v>| { let mut res = never(); catch(e) res <- e ~ u; any(res, { let r = (select u > 0 { true => v, false => u + 1 })?; r + 2 }) };\n\
          let f = |a: i64| {\n\
          let x0 = a + 1;\n",
     );
@@ -219,7 +219,7 @@ async fn f_helpers_02_cmap_hof_tainted_skips_ord() -> Result<()> {
 async fn f_call_flow_03_array_flat_map_value_union() -> Result<()> {
     let src = literal!(
         r#"
-        let step = 0;
+        let mut step = 0;
         step <- select step { x if x < 1 => x + 1, _ => never() };
         let f = |a: Array<i64>| array::flat_map(a, |x| select x > 1 {
             true => [x, x + 1],
@@ -250,7 +250,7 @@ async fn f_call_flow_03_array_flat_map_value_union() -> Result<()> {
 async fn f_call_flow_02_unpackable_acc_callee_capture() -> Result<()> {
     let src = literal!(
         r#"
-        let step = 0;
+        let mut step = 0;
         step <- select step { x if x < 1 => x + 1, _ => never() };
         let f = |a: Array<i64>| array::fold(a, (10, 20), |acc, x| (
             { let g = |z: i64| acc.0 + z; g(x) },
@@ -277,7 +277,7 @@ async fn f_call_flow_02_unpackable_acc_callee_capture() -> Result<()> {
 async fn fe_02_fold_value_shaped_init_union() -> Result<()> {
     let tainted_src = literal!(
         r#"
-        let step = 0;
+        let mut step = 0;
         step <- select step { x if x < 2 => x + 1, _ => never() };
         let b1 = (never(), 20);
         let b2 = (10, never());
@@ -416,8 +416,8 @@ async fn f_select_03_nested_or_bind_propagates_moved_bottom() -> Result<()> {
         trait T { val m: fn(self) -> ([`A(i64), `B(i64)], i64) };
         impl T for i64 { let m = |s| (`A(10), 0) };
         impl T for string { let m = |s| never() };
-        let r: [i64, string] = 1;
-        let step = 0;
+        let mut r: [i64, string] = 1;
+        let mut step = 0;
         step <- select step { 0 => 1, 1 => 2, _ => never() };
         r <- select step { 1 => "switch", _ => never() };
         let extract = |s: ([`A(i64), `B(i64)], i64)| #[native] {
@@ -448,9 +448,9 @@ async fn f_helpers_01_sleep_preserves_recursive_self_blocks() -> Result<()> {
     let select_src = literal!(
         r#"
         let k: [i64, Error<`E>] = error(`E);
-        let step = 0;
-        let xs = [1, 2];
-        let raised = 0;
+        let mut step = 0;
+        let mut xs = [1, 2];
+        let mut raised = 0;
         let rec g = |d: i64, a: Array<i64>| -> i64 select d {
             0 => {
                 let m = array::map(a, |_| k);
@@ -498,9 +498,9 @@ async fn f_helpers_01_sleep_preserves_recursive_self_blocks() -> Result<()> {
     let loop_src = literal!(
         r#"
         let k: [i64, Error<`E>] = error(`E);
-        let step = 0;
-        let xs = [1, 2];
-        let raised = 0;
+        let mut step = 0;
+        let mut xs = [1, 2];
+        let mut raised = 0;
         let rec g = |d: i64, a: Array<i64>| -> i64 select d {
             0 => {
                 let m = array::map(a, |_| k);
@@ -569,8 +569,8 @@ async fn f_jit_02_qop_own_top_redirect() -> Result<()> {
             .rt
             .compile(literal!("let w = |x: [i64, Error<`E>]| #[native] f(x)"))
             .await?;
-        let _d2 = ctx.rt.compile(literal!("let log1 = 0")).await?;
-        let _d3 = ctx.rt.compile(literal!("let log2 = 0")).await?;
+        let _d2 = ctx.rt.compile(literal!("let mut log1 = 0")).await?;
+        let _d3 = ctx.rt.compile(literal!("let mut log2 = 0")).await?;
         let _d4 = ctx
             .rt
             .compile(literal!("catch(e: Error<ErrChain<`E>>) log1 <- e ~ log1 + 1"))
@@ -579,11 +579,12 @@ async fn f_jit_02_qop_own_top_redirect() -> Result<()> {
         let _d6 =
             ctx.rt.compile(literal!("let errv: [i64, Error<`E>] = error(`E)")).await?;
         let _d7 = ctx.rt.compile(literal!("let s2 = #[native] f(okv)")).await?;
-        let _d8 = ctx.rt.compile(literal!("{ let g1 = w; g1 <- w; g1(okv) }")).await?;
+        let _d8 =
+            ctx.rt.compile(literal!("{ let mut g1 = w; g1 <- w; g1(okv) }")).await?;
         let _d9 = ctx
             .rt
             .compile(literal!(
-                "{ catch(e: Error<ErrChain<`E>>) log2 <- e ~ log2 + 10; let g2 = w; g2 <- w; g2(errv) }"
+                "{ catch(e: Error<ErrChain<`E>>) log2 <- e ~ log2 + 10; let mut g2 = w; g2 <- w; g2(errv) }"
             ))
             .await?;
         let out = ctx.rt.compile(literal!("(log1, log2)")).await?;
@@ -610,7 +611,7 @@ async fn f_kernel_02_rt_tail_deferred_collection() -> Result<()> {
             }
         };
         let f: fn(i64, Array<i64>, i64) -> i64 = select 1 { 1 => t, _ => t };
-        let step = 0;
+        let mut step = 0;
         step <- select step { 0 => 1, _ => never() };
         let xs = select step { 0 => [1, 2, 3], _ => [4, 5, 6] };
         f(2, xs, 0)
@@ -664,17 +665,17 @@ async fn f_mod_lowering_05_boundkey_deferred_qop_native() -> Result<()> {
     let src = literal!(
         r#"{
             let f = |a: Array<[i64, Error<string>]>| #[native] array::map(a, |x| x?);
-            let tick = 0;
+            let mut tick = 0;
             tick <- select tick { 0 => 1, 1 => 2, _ => never() };
-            let a: Array<[i64, Error<string>]> = [1];
+            let mut a: Array<[i64, Error<string>]> = [1];
             a <- select tick { 1 => [error("boom")], 2 => [2], _ => never() };
-            let seen2 = 0;
-            let h1 = never();
+            let mut seen2 = 0;
+            let mut h1 = never();
             h1 <- select tick { 0 => f, _ => never() };
             let r1 = h1(a);
             let r2 = {
                 catch(e2) seen2 <- e2 ~ (seen2 + 1);
-                let h2 = never();
+                let mut h2 = never();
                 h2 <- select tick { 1 => f, _ => never() };
                 h2(a)
             };
@@ -843,7 +844,7 @@ async fn f_jit_03_x_leaks_05_06_dynamic_reload_and_failed_attempts_bounded() -> 
         format!(
             r#"
             let f = |x: [i64, Error<`E>]| x? + 1;
-            let tick = 0;
+            let mut tick = 0;
             tick <- select tick < {reloads} {{ true => tick + 1, false => never() }};
             let src = tick ~ r"let e: [i64, Error<`E>] = 1; let v = {{ catch(err) {{ let _ = err; 0 }}; #[native] super::f(e) }}";
             let st = mod m dynamic {{ sig {{ use super::f; val v: i64 }}; source src }};
@@ -858,7 +859,7 @@ async fn f_jit_03_x_leaks_05_06_dynamic_reload_and_failed_attempts_bounded() -> 
         format!(
             r#"
             let wrap = |x| (x, x);
-            let tick = 0;
+            let mut tick = 0;
             tick <- select tick < {reloads} {{ true => tick + 1, false => never() }};
             let src = tick ~ r"type T = Abstract<i64>; let v = #[native] super::wrap(T(1)).0.0";
             let st = mod m dynamic {{ sig {{ use super::wrap; val v: i64 }}; source src }};
@@ -881,7 +882,7 @@ async fn f_jit_03_x_leaks_05_06_dynamic_reload_and_failed_attempts_bounded() -> 
         writeln!(
             s,
             ";\n\
-             let tick = 0;\n\
+             let mut tick = 0;\n\
              tick <- select tick < {reloads} {{ true => tick + 1, false => never() }};\n\
              let src = tick ~ r\"let v = #[native] super::f(1)\";\n\
              let st = mod m dynamic {{ sig {{ use super::f; val v: i64 }}; source src }};\n\
@@ -896,7 +897,7 @@ async fn f_jit_03_x_leaks_05_06_dynamic_reload_and_failed_attempts_bounded() -> 
     run_reload_case("declined_reload", |reloads| {
         format!(
             r#"
-            let n = 0;
+            let mut n = 0;
             n <- select n < {reloads} {{ true => n + 1, false => never() }};
             let src = "let v = [n]; let get = |x| count(x) + v";
             let st = mod m dynamic {{

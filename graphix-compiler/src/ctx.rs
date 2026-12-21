@@ -3,10 +3,10 @@ use crate::{
     BitFlags, BuiltIn, BuiltInCheckFn, BuiltInDecodeFn, BuiltInInitFn, BuiltInPerformFn,
     BuiltinBindInfo, CFlag, Control, Effect, Event, LambdaId, LambdaInstanceId, LibState,
     Native, Node, Notify, ParMode, Pending, PendingImport, PruneMode, StaticCallees,
-    StaticHold, TagValue, View, WriteTarget, abstract_value, analysis, arg, branch,
+    TagValue, View, WriteTarget, abstract_value, analysis, arg, branch,
     env::{Env, ImplDef, Lexical, TraitDef},
-    expr::{self, Expr, ExprId, ModPath},
-    fusion, holds_generic, image,
+    expr::{Expr, ExprId, ModPath},
+    fusion, image,
     node::{self, lambda::LambdaDef},
     profile, prune, reference, rt,
     tracked::{TrackedMap, TrackedSet},
@@ -561,28 +561,20 @@ pub struct CompileCtx {
     pub env: Env,
     /// LambdaDefs by LambdaId.
     pub lambda_defs: TrackedMap<LambdaId, Value>,
-    /// `BindId → LambdaDef Value` for every lambda binding, filled in
-    /// `typecheck0` so `typecheck1`'s static resolution sees it
-    /// complete. Persistent across batches (`Bind::delete` removes
-    /// its ids); the `batch_connect_targets` guard excludes `<-` targets
-    /// at read time.
+    /// `BindId → LambdaDef Value` for every immutable lambda binding, filled
+    /// in `typecheck0` so `typecheck1`'s static resolution sees it complete.
+    /// Persistent across batches (`Bind::delete` removes its ids).
     pub bind_to_lambda: TrackedMap<BindId, Value>,
-    /// The `<-` targets of the current compile batch, recorded by
-    /// [`node::Connect::compile`]; a `<-` target rebinds at runtime and
-    /// must not be statically resolved.
-    pub batch_connect_targets: TrackedSet<BindId>,
-    /// Every `<-` target for the program's lifetime (`batch_connect_targets`
-    /// is per batch): `Bind::update` must not reseed a woken target that
-    /// holds a value. Both bindings of an interface pair are one where
-    /// either is ([`Self::join_interface_pair`]). `Bind::delete` removes
-    /// its ids.
-    pub connect_targets: TrackedSet<BindId>,
-    /// The bindings a live call bound statically: that call keeps the
-    /// definition it bound, so a later compile's `<-` to the binding is
-    /// refused ([`Self::mark_connect_target`]). Its holders keep their
-    /// holds ([`StaticHold`]); `Bind::delete` forgets its ids.
+    /// Every binding declared `let mut` for the program's lifetime: never
+    /// generalized or statically resolved, and `Bind::update` preserves its
+    /// last value across wakes. Both bindings of an interface pair are
+    /// mutable when either is ([`Self::join_interface_pair`]). `Bind::delete`
+    /// removes its ids.
+    pub mut_binds: TrackedSet<BindId>,
+    /// Interface variable pairs joined across `val` declarations and their
+    /// implementing `let` bindings. `Bind::delete` forgets its ids.
     pub(crate) static_callees: Arc<StaticCallees>,
-    /// Direct reads of unwritten `let` initializers (static callees included),
+    /// Direct reads of immutable `let` initializers (static callees included),
     /// recorded by analysis so `seq`/`seqq` planning closes reads transitively
     /// across compile batches and dynamic closures. `delete_binding` removes
     /// deleted ids.
@@ -591,8 +583,6 @@ pub struct CompileCtx {
     /// so `callback_facts` and uncalled `assertion_failure` resolve them once
     /// impls are registered instead of treating them as `PURE`.
     pub(crate) unresolved_trait_calls: Mutex<TrackedMap<LambdaId, UnresolvedTraitCalls>>,
-    /// The lets each block being compiled writes, by statement and name.
-    pub(crate) written: node::BlockWrites,
     /// Per block being compiled that declares types, innermost last: its
     /// scope and the names its type definitions declare
     /// ([`node::later_typedef`]).
@@ -906,12 +896,10 @@ impl CompileCtx {
             env: self.env.fork(),
             lambda_defs: self.lambda_defs.fork(),
             bind_to_lambda: self.bind_to_lambda.fork(),
-            batch_connect_targets: self.batch_connect_targets.fork(),
-            connect_targets: self.connect_targets.fork(),
+            mut_binds: self.mut_binds.fork(),
             static_callees: self.static_callees.clone(),
             bind_reads: Mutex::new(self.bind_reads.lock().fork()),
             unresolved_trait_calls: Mutex::new(self.unresolved_trait_calls.lock().fork()),
-            written: self.written.fork(),
             block_typedefs: self.block_typedefs.clone(),
             declared_returns: AHashSet::new(),
             declared_vals: AHashMap::new(),
@@ -973,12 +961,10 @@ impl CompileCtx {
             env,
             lambda_defs,
             bind_to_lambda,
-            batch_connect_targets,
-            connect_targets,
+            mut_binds,
             static_callees: _,
             bind_reads,
             unresolved_trait_calls,
-            written: _,
             block_typedefs: _,
             declared_returns: _,
             declared_vals: _,
@@ -1010,8 +996,7 @@ impl CompileCtx {
         self.env.join(env);
         self.lambda_defs.join(lambda_defs);
         self.bind_to_lambda.join(bind_to_lambda);
-        self.batch_connect_targets.join(batch_connect_targets);
-        self.connect_targets.join(connect_targets);
+        self.mut_binds.join(mut_binds);
         self.bind_reads.lock().join_with(bind_reads.into_inner(), |mine, theirs| match (
             mine, theirs,
         ) {
@@ -1112,84 +1097,29 @@ impl CompileCtx {
     /// binding something writes is never generalized: its uses share one
     /// type, which every value written takes (the value restriction): one
     /// not yet checked takes one instance at its check (`Bind::typecheck0`).
-    /// One already generalized stays so, its uses having relied on it, and
-    /// a write is held to its type (`Connect::typecheck0_with`).
-    /// The bindings `id` is one variable with ([`StaticCallees::join`]),
-    /// each a target with it.
-    pub(crate) fn mark_connect_target(&mut self, id: BindId) -> Result<()> {
-        let ids = self.static_callees.variable(id);
-        if let Some(call) = ids.iter().find_map(|id| self.static_callees.held(*id)) {
-            let name =
-                self.env.by_id.get(&id).map(|b| b.name.clone()).unwrap_or_default();
-            bail!(
-                "{name} cannot be written: an earlier compile calls it as a fixed \
-                 function at {}: {call}",
-                call.pos
-            )
-        }
-        for written in ids.iter() {
-            self.builtin_bindings.remove(written);
-        }
-        self.batch_connect_targets.insert(id);
-        self.connect_targets.insert(id);
-        if self.env.poly_binds.contains(&id) && !self.generalized_earlier(id) {
-            self.env.poly_binds.remove(&id);
-        }
-        Ok(())
-    }
-
-    /// Whether a call through `id` dispatches at run time: this batch
-    /// writes it, or it is one variable with another binding and this
-    /// batch or an earlier one writes any of them. A mark stays with the
-    /// binding its write names, so it goes when that binding does.
-    pub(crate) fn rebinds(&self, id: BindId) -> bool {
-        if self.batch_connect_targets.contains(&id) {
-            return true;
-        }
-        let names = self.static_callees.variable(id);
-        names.len() > 1
-            && names.iter().any(|n| {
-                self.batch_connect_targets.contains(n) || self.connect_targets.contains(n)
-            })
+    /// Record that `id` was declared `let mut`.
+    pub(crate) fn mark_mut(&mut self, id: BindId) {
+        self.mut_binds.insert(id);
     }
 
     /// What the builtin binding `id` names is, where a call through it
-    /// runs that builtin: nothing writes it ([`Self::rebinds`]).
+    /// runs that builtin: immutable bindings only.
     pub(crate) fn builtin_binding(&self, id: BindId) -> Option<&BuiltinBindInfo> {
-        self.builtin_bindings.get(&id).filter(|_| !self.rebinds(id))
+        self.builtin_bindings.get(&id).filter(|_| !self.var_written(id))
     }
 
-    /// Whether anything writes the variable `id` names: a `<-` to it or
-    /// to a binding it is one variable with.
+    /// Whether the variable `id` names is mutable (`let mut`), directly or
+    /// through an interface pair joined with it.
     pub(crate) fn var_written(&self, id: BindId) -> bool {
-        self.connect_targets.contains(&id)
-            || self
-                .static_callees
-                .variable(id)
-                .iter()
-                .any(|n| self.connect_targets.contains(n))
+        self.mut_binds.contains(&id)
+            || self.static_callees.variable(id).iter().any(|n| self.mut_binds.contains(n))
     }
 
     /// Join `inner`, a body's binding implementing an interface `val`, with
     /// `outer`, the `val`'s ([`StaticCallees::join`]): from here on they
-    /// are one variable, the val's at run time. A `<-` marks the binding
-    /// it names; whether the variable is written reads every name
-    /// ([`Self::rebinds`], [`Self::var_written`]). The typing stays the
-    /// written binding's.
+    /// are one variable, the val's at run time.
     pub(crate) fn join_interface_pair(&mut self, inner: BindId, outer: BindId) {
         self.static_callees.join(inner, outer)
-    }
-
-    /// Hold `id`, a binding the call `call` binds statically.
-    pub(crate) fn hold_static(&self, id: BindId, call: &Arc<expr::Expr>) -> StaticHold {
-        StaticCallees::hold(&self.static_callees, id, call)
-    }
-
-    /// Whether `id` is a binding generalized before the write being
-    /// compiled: its check already made variables of a function it holds
-    /// generic.
-    pub(crate) fn generalized_earlier(&self, id: BindId) -> bool {
-        self.env.by_id.get(&id).is_some_and(|b| holds_generic(&b.typ))
     }
 
     pub fn register_builtin<T: BuiltIn>(&mut self) -> Result<()> {
@@ -1346,12 +1276,10 @@ impl ExecState {
                 env: Env::default(),
                 lambda_defs: TrackedMap::default(),
                 bind_to_lambda: TrackedMap::default(),
-                batch_connect_targets: TrackedSet::default(),
-                connect_targets: TrackedSet::default(),
+                mut_binds: TrackedSet::default(),
                 static_callees: Arc::new(StaticCallees::default()),
                 bind_reads: Mutex::new(TrackedMap::default()),
                 unresolved_trait_calls: Mutex::new(TrackedMap::default()),
-                written: node::BlockWrites::default(),
                 block_typedefs: Vec::new(),
                 declared_returns: AHashSet::new(),
                 declared_vals: AHashMap::new(),
@@ -1675,8 +1603,7 @@ impl<'a> ExecCtx<'a> {
         }
         self.static_callees.forget(id);
         self.bind_reads.lock().remove(&id);
-        self.connect_targets.remove(&id);
-        self.batch_connect_targets.remove(&id);
+        self.mut_binds.remove(&id);
         if pinned {
             self.env.unbind_name(id)
         } else {
@@ -2109,7 +2036,6 @@ impl<'a> ExecCtx<'a> {
             && self.def_gate_params.is_empty()
             && self.instance_fn_params.is_empty()
             && self.fn_param_args.is_empty()
-            && self.written.is_empty()
             && self.block_typedefs.is_empty()
             && self.resolving_lambdas.lock().0.is_none()
             && self.defaults_in_check.is_empty()
@@ -2124,7 +2050,6 @@ impl<'a> ExecCtx<'a> {
         self.def_gate_params.clear();
         self.instance_fn_params.clear();
         self.fn_param_args.clear();
-        self.written.clear();
         self.block_typedefs.clear();
         self.declared_returns.clear();
         self.declared_vals.clear();

@@ -267,7 +267,7 @@ async fn persistent_rt_abstract_params_agree_across_load_generations() {
 
     let prior = Subject::parse("1", "prior").unwrap();
     let subject = Subject::parse(
-        r#"{ type B<'p> = Abstract<'p>; type Q<'b> = Array<'b>; type P<'a> = [Q<i64>, Q<'a>]; let mk = |x: 'a| -> [null, P<'a>] [{ let tm_f = |#tm_d = (x), tm_x: i64| tm_d; tm_f(0) }]; let t = false; let b = B(1); b <- B({ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (mk(math::e)); tm_g(0) }; tm_f(0) }); b }"#,
+        r#"{ type B<'p> = Abstract<'p>; type Q<'b> = Array<'b>; type P<'a> = [Q<i64>, Q<'a>]; let mk = |x: 'a| -> [null, P<'a>] [{ let tm_f = |#tm_d = (x), tm_x: i64| tm_d; tm_f(0) }]; let t = false; let mut b = B(1); b <- B({ let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (mk(math::e)); tm_g(0) }; tm_f(0) }); b }"#,
         "subject",
     )
     .unwrap();

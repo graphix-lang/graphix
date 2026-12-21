@@ -24,4 +24,4 @@
 // OR'd by tail-spine selects in select.rs, applied as a FIRED upgrade
 // in the dispatch's result-tag derivation). This pin: cycle 0 LOOPS
 // (prev_looped set) so cycle 1's first pass runs FRAMED.
-{let rec f = |n: i64| -> f64 select n {i64:0 => f64:0., _ => f(i64:0)}; let s = i64:6; s <- once(s ~ i64:3); f(s)}
+{let rec f = |n: i64| -> f64 select n {i64:0 => f64:0., _ => f(i64:0)}; let mut s = i64:6; s <- once(s ~ i64:3); f(s)}

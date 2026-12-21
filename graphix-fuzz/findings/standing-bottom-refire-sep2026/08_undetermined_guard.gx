@@ -22,7 +22,7 @@
         m if (m / 0) > 0 => m,
         m => m + 1
     };
-    let v = g(1);
+    let mut v = g(1);
     v <- 1;
     v
 }

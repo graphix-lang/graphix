@@ -189,7 +189,7 @@ and a call over constants all act at each start.</p>
 the world as it stands, so <code>uniq(data)</code> gives the current <code>data</code> at once.</p>
 <p><strong>Between two fires it is ordinary live code.</strong> It follows what it reads
 as any expression does.</p>
-<pre><code class="language-graphix">let n = 0;
+<pre><code class="language-graphix">let mut n = 0;
 n &lt;- select n { i if i &lt; 5 =&gt; i + 1, _ =&gt; never() };
 let k = select n { 2 =&gt; null, 4 =&gt; null, _ =&gt; never() };
 let ticks = fresh k { count(n) };
@@ -211,7 +211,7 @@ delivered again at every start. Let an event reach the block as the
 parameter of a function the block makes, which is how widgets deliver
 them:</p>
 <pre><code class="language-graphix fragment">fresh opened {
-    let text = "";
+    let mut text = "";
     let keys = |k| on k { text &lt;- "[text][k]" };
     input(#on_key: keys, text)
 }

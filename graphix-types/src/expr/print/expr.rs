@@ -115,13 +115,17 @@ fn pretty_seq_head(buf: &mut PrettyBuf, s: &SeqExpr) -> fmt::Result {
     )
 }
 
-/// The `let pattern[: type] = ` of a bound seq trigger; the value
+/// The `let [mut] pattern[: type] = ` of a bound seq trigger; the value
 /// follows under the trigger's own parenthesization.
 fn write_seq_let(f: &mut impl Write, b: &BindExpr) -> fmt::Result {
-    let rec = if b.rec { " rec" } else { "" };
+    let kw = match (b.rec, b.mutable) {
+        (true, _) => " rec",
+        (false, true) => " mut",
+        (false, false) => "",
+    };
     match &b.typ {
-        None => write!(f, "let{rec} {} = ", b.pattern),
-        Some(typ) => write!(f, "let{rec} {}: {typ} = ", b.pattern),
+        None => write!(f, "let{kw} {} = ", b.pattern),
+        Some(typ) => write!(f, "let{kw} {}: {typ} = ", b.pattern),
     }
 }
 

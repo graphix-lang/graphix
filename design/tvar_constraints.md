@@ -121,9 +121,9 @@ Each line is `ok PROGRAM` or `no "text" PROGRAM`, as `--check` judges it.
 | a value a type-directed operation makes takes its type from what is asked of it | `Solving::fixed` (`made_by_type`) |
 
 ```graphix,cases
-ok let x = never(); x <- 1; x <- "s"; x
-no "i64 does not contain string" let x = never(); x <- 1; x <- "s"; let y: i64 = x; y
-no "declare x: [i64, string]" let x: i64 = 0; x <- "s"; x
+ok let mut x = never(); x <- 1; x <- "s"; x
+no "i64 does not contain string" let mut x = never(); x <- 1; x <- "s"; let y: i64 = x; y
+no "declare x: [i64, string]" let mut x: i64 = 0; x <- "s"; x
 ok let v: i64 = str::parse("1")$; v
 no "must be known here" let f = |x: 'a, y: 'a| -> 'a y; f(str::parse("1"), 1)
 ```
@@ -201,13 +201,13 @@ ok 1 < 2.5
 no "add Discernible to the bound of 'a" let f = 'a: Any |x: 'a, y: 'a| x == y; f(1, 2)
 ok let f = |g: fn(x: 'a) -> i64, h: fn(x: 'a) -> i64| 0; f(|x: i64| 0, |x: null| 0)
 no "it has a defaulted label" queuefn(#clock: never(), |#scale: i64 = 10, x: i64| -> i64 x * scale)(5)
-no "u64 does not contain string" let f = { let tm = |x| x; let r = &mut tm; *r <- |x: u64| x + u64:1; tm }; f("s")
-ok let f = { let acc = []; |x| { acc <- array::push(acc, x); acc } }; (f(1), f("s"))
+no "u64 does not contain string" let f = { let mut tm = |x| x; let r = &mut tm; *r <- |x: u64| x + u64:1; tm }; f("s")
+ok let f = { let mut acc = []; |x| { acc <- array::push(acc, x); acc } }; (f(1), f("s"))
 no "a variadic function where one of 1 arguments is wanted" let f: fn(x: i64) -> i64 = all; f(1)
 ok let s = {f: all}; s.f(2, 2)
 no "it has no error and no null" let x = 1; x$
 ok let x: Any = 1; x$
-no "i64 does not contain string" let v = {a: 0}; let f = |x: i64| v.a; let t: i64 = f(1); v <- {a: "s"}; t
+no "i64 does not contain string" let mut v = {a: 0}; let f = |x: i64| v.a; let t: i64 = f(1); v <- {a: "s"}; t
 no "null does not contain i64" let v = 0; let f = |x: i64| (v +? x)$; let t: null = f(1); t
 ok let v = {a: 0}; let f = |x| (x, v.a); (f(1), f("s"))
 no "functions have no order" let ge = |p| p >= |n| n; 1
@@ -247,12 +247,12 @@ no "must be known here" let r = { 0; (1, |k: i64| str::parse("[k]")) }; r
 ok let f = 'a: Concrete |g: fn(v: 'a) -> i64| 0; let h = [list::nil, &[f]]; 0
 no "must be known here" let f = 'a: Concrete |g: fn(v: 'a) -> i64| 0; let h = (list::nil, &[f]); (*(h.1))[0]$(|v| 0)
 ok let f = |v| { let r = cast<{ x: i64 }>({ x: 1 }); r$.x }; f(0)
-ok let got = never(); catch(e) got <- select e.0.error { `E(n) => n }; (|x| error(`E(x))?)(7); got
+ok let mut got = never(); catch(e) got <- select e.0.error { `E(n) => n }; (|x| error(`E(x))?)(7); got
 no "cannot compute with [i64, f64]" let f = |a| { let g = |x| { let rec s = |n| select n { 0 => 0, _ => s(n - a) }; s(3) }; g(0) }; f(1.0)
 ok let f = |a| { let g = |x| { let rec s = |n| select n { 0 => 0, _ => s(n - a) }; s(3) }; g(0) }; f(1)
 ok |x| [x, cast<string>(x), |acc, (k, v)| map::insert(acc, k, x)]; 100
 ok let v0 = (cast<i64>(1)$, 1); let v1 = select v0 { (2, 1) => 1.0, (_, v3) => 2.5 }; let tm = |v2| v0.0; tm(0)
-ok let err0: Error<ErrChain<`A(string)>> = never(); catch(e) err0 <- e; catch(e) e?; 10
+ok let mut err0: Error<ErrChain<`A(string)>> = never(); catch(e) err0 <- e; catch(e) e?; 10
 ok let ka = |s| { let f = |x: [i64, 'a]| -> [i64, 'a] x; let r = f(s); "[r]" }; (ka("abc"), ka(1.5))
 ok let v1 = [&"a"]; let v4 = |v5: i64| { let t = v1[-1]; *(t$) }; let s: string = v4(1); s
 no "i64 does not contain string" let v1 = [&"a"]; let v4 = |v5: i64| { let t = v1[-1]; *(t$) }; let s: i64 = v4(1); s
@@ -278,7 +278,7 @@ ok let y = never(); let t = |x| x + y; let m = t; 42
 ok let y = array::iter(never()); let t = |x| x + y; let m = { let z = 1; { let q = t; q } }; 42
 no "f64 does not contain i64" let y = never(); let t = |x| x + y; let m = t; (m(1), y + 2.0)
 no "cannot compute with [i64, f64]" let y = never(); let t = |x| x + y; let m = t; (m(1), m(2.0))
-no "cannot compute with [i64, f64]" let y = never(); let t = |x| x + y; y <- 1; y <- 2.5; 0
+no "cannot compute with [i64, f64]" let mut y = never(); let t = |x| x + y; y <- 1; y <- 2.5; 0
 ok let y = array::iter(never()); let t = |x| x + y; let m = array::map([1], y); 42
 ok let y = array::iter(never()); let m = array::map([1], y); let t = |x| x + y; 42
 no "does not contain i64" let y = array::iter(never()); let m = array::map([1], y); let t = |x| x + y; t(1)
@@ -286,11 +286,11 @@ ok let t = |x| { let g = |z| z + x; x(1) }; 42
 no "does not contain i64" let t = |x| { let g = |z| z + x; x(1) }; t(1)
 ok let f = |acc, v| select { let t = v; t } % 2 { 0 => v, _ => acc }; let m = { let z = 1; { let q = f; q } }; 7
 ok let rec f = |x: i64| select x > 5 { true => (|v| f(v))(x - 1), false => x }; f(8)
-no "i64 does not contain string" let a: Array<i64> = [10, 20]; let r = &mut a; let s = &mut (*r)[0]; *s <- "kiwi"; a
+no "i64 does not contain string" let mut a: Array<i64> = [10, 20]; let r = &mut a; let s = &mut (*r)[0]; *s <- "kiwi"; a
 no "can't write through a read-only reference" let a: i64 = 1; let r = &a; let s = &mut *r; *s <- 2; a
-ok let a = 1; let f = |r| { *r <- 5; *r }; f(&mut a)
+ok let mut a = 1; let f = |r| { *r <- 5; *r }; f(&mut a)
 no "can't write through a read-only reference" let a: Array<i64> = [1]; let f = |r| { let s = &mut (*r)[0]; *s <- 5 }; f(&a); a
-ok let inner = |x: i64| -> i64 seq let a = x { a + 1 }; let relay = |x: i64| { let r = 0; catch(e) r <- e; inner(x) }; relay(1)
+ok let inner = |x: i64| -> i64 seq let a = x { a + 1 }; let relay = |x: i64| { let mut r = 0; catch(e) r <- e; inner(x) }; relay(1)
 no "a constructor trait requires one type constructor" let y: [Array<i64>, Array<Array<i64>>] = [[1], [2, 3]]; Collection::fold(y, 0, |acc, x| acc + 1)
 no "is in a labeled argument's default" let f = |#foo: i64 = { type Tag = Abstract<string>; impl Cast for Tag; 1 }, x| foo; (f(1), f(2))
 ```
@@ -312,7 +312,7 @@ ok let f = |x| select (x, 0) { (`J, _) => 1, (`M, _) => 2 }; f(`M)
 no "missing match cases: nothing matches (`K, i64)" let f = |x| select (x, 0) { (`J, _) => 1, (`M, _) => 2 }; f(`K)
 ok let a: [{a: i64, x: i64}, {x: i64, z: i64}] = {a: 1, x: 2}; select a { {x, ..} => x + 1 }
 no "pattern 5 will never match" let f = |x| select x { _ => 3, 5 => 1 }; f(5)
-no "will never match" let x = never(); let y = select x { null as _ => 0, i64 as i => i }; x <- 1; y
+no "will never match" let mut x = never(); let y = select x { null as _ => 0, i64 as i => i }; x <- 1; y
 no "Number does not contain Any" |x: Any| select x { (a, b) => a + b + 1, _ => 0 }
 ```
 

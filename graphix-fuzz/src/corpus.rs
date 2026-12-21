@@ -72,13 +72,13 @@ pub const SEEDS: &[&str] = &[
     "{ let f = |x: i64| -> i64 x + i64:1; let f = |n: i64| -> i64 f(n) * i64:2; f(i64:3) }",
     // scheduled reactive seeds: a `// schedule-v1:` header plus a body
     // over the driver-declared inputs
-    "// schedule-v1: cap=64 events=512; in0=i64:21; in0=i64:5\n{ let acc = i64:0; acc <- in0 ~ (acc + in0); acc }",
+    "// schedule-v1: cap=64 events=512; in0=i64:21; in0=i64:5\n{ let mut acc = i64:0; acc <- in0 ~ (acc + in0); acc }",
     // array accumulator
-    "// schedule-v1: cap=64 events=512; in0=i64:1; in0=i64:2; in0=i64:3\n{ let data: Array<i64> = []; data <- in0 ~ array::push(data, in0); data }",
+    "// schedule-v1: cap=64 events=512; in0=i64:1; in0=i64:2; in0=i64:3\n{ let mut data: Array<i64> = []; data <- in0 ~ array::push(data, in0); data }",
     // string accumulator
-    "// schedule-v1: cap=64 events=512; in0=i64:7; in0=i64:8\n{ let s = \"\"; s <- in0 ~ \"[s][in0]\"; s }",
+    "// schedule-v1: cap=64 events=512; in0=i64:7; in0=i64:8\n{ let mut s = \"\"; s <- in0 ~ \"[s][in0]\"; s }",
     // struct accumulator
-    "// schedule-v1: cap=64 events=512; in0=i64:10; in0=i64:20\n{ let st = { n: i64:0, last: i64:0 }; st <- in0 ~ { st with n: st.n + i64:1, last: in0 }; st.n * i64:100 + st.last }",
+    "// schedule-v1: cap=64 events=512; in0=i64:10; in0=i64:20\n{ let mut st = { n: i64:0, last: i64:0 }; st <- in0 ~ { st with n: st.n + i64:1, last: in0 }; st.n * i64:100 + st.last }",
     // cross-cycle builtins over an injected source
     "// schedule-v1: cap=64 events=512; in0=i64:4; in0=i64:4; in0=i64:9\ncount(in0)",
     "// schedule-v1: cap=64 events=512; in0=i64:4; in0=i64:4; in0=i64:9\nmax(in0, i64:5)",
@@ -95,31 +95,31 @@ pub const SEEDS: &[&str] = &[
     // two inputs, mixed types, simultaneous and separate epochs
     "// schedule-v1: cap=64 events=512; in0=i64:2 in1=f64:1.5; in1=f64:2.5; in0=i64:3\ncast<f64>(in0)$ * in1",
     // bounded self-clocked counter
-    "// schedule-v1: cap=64 events=512; in0=i64:1\n{ let c = i64:0; select c { n if n < i64:5 => c <- (n ~ c) + i64:1, _ => never() }; c + (in0 * i64:0) }",
+    "// schedule-v1: cap=64 events=512; in0=i64:1\n{ let mut c = i64:0; select c { n if n < i64:5 => c <- (n ~ c) + i64:1, _ => never() }; c + (in0 * i64:0) }",
     // runaway cut by a small cycle budget
-    "// schedule-v1: cap=16 events=128; in0=i64:1\n{ let x = i64:0; x <- x + i64:1; x + (in0 * i64:0) }",
+    "// schedule-v1: cap=16 events=128; in0=i64:1\n{ let mut x = i64:0; x <- x + i64:1; x + (in0 * i64:0) }",
     // on blocks: a counter, a handler with constants in its arms, a read
     // with no value yet, a reference, a lambda and a nested block
-    "// schedule-v1: cap=64 events=512; in0=i64:1; in0=i64:2; in0=i64:3\n{ let n = i64:0; on in0 { n <- n + in0 }; n }",
-    "// schedule-v1: cap=64 events=512; in0=i64:1; in0=i64:2; in0=i64:4; in0=i64:3\n{ let sel = i64:0; let menu = i64:9; let keys = |k: i64| on k { select k % i64:2 { i64:0 => { sel <- sel + i64:1; menu <- i64:0; `Stop }, _ => `Continue } }; let ans = keys(in0); (in0 ~ ans, sel, menu) }",
-    "// schedule-v1: cap=64 events=512; in0=i64:1; in0=i64:2; in0=i64:3\n{ let late = select count(in0) >= i64:2 { true => in0, false => never() }; let a = i64:0; let b = i64:0; on in0 { a <- a + late; b <- b + i64:1 }; (a, b) }",
-    "// schedule-v1: cap=64 events=512; in0=i64:5; in0=i64:6; in0=i64:7\n{ let v = i64:0; let r = &mut v; let seen = i64:0; on in0 { *r <- *r + in0; seen <- *r }; (v, seen) }",
-    "// schedule-v1: cap=64 events=512; in0=i64:2 in1=i64:10; in1=i64:20; in0=i64:3\n{ let out = i64:0; let n = i64:0; on in0 { let g = |q: i64| q + in1; out <- g(out); on in1 { n <- n + in0 } }; (out, n) }",
-    "// schedule-v1: cap=64 events=512; in0=i64:1; in0=i64:2; in0=i64:3\n{ let acc = i64:0; let v = on let p = in0 * i64:2 { acc <- acc + p; live(acc) + p }; (acc, v) }",
+    "// schedule-v1: cap=64 events=512; in0=i64:1; in0=i64:2; in0=i64:3\n{ let mut n = i64:0; on in0 { n <- n + in0 }; n }",
+    "// schedule-v1: cap=64 events=512; in0=i64:1; in0=i64:2; in0=i64:4; in0=i64:3\n{ let mut sel = i64:0; let mut menu = i64:9; let keys = |k: i64| on k { select k % i64:2 { i64:0 => { sel <- sel + i64:1; menu <- i64:0; `Stop }, _ => `Continue } }; let ans = keys(in0); (in0 ~ ans, sel, menu) }",
+    "// schedule-v1: cap=64 events=512; in0=i64:1; in0=i64:2; in0=i64:3\n{ let late = select count(in0) >= i64:2 { true => in0, false => never() }; let mut a = i64:0; let mut b = i64:0; on in0 { a <- a + late; b <- b + i64:1 }; (a, b) }",
+    "// schedule-v1: cap=64 events=512; in0=i64:5; in0=i64:6; in0=i64:7\n{ let mut v = i64:0; let r = &mut v; let mut seen = i64:0; on in0 { *r <- *r + in0; seen <- *r }; (v, seen) }",
+    "// schedule-v1: cap=64 events=512; in0=i64:2 in1=i64:10; in1=i64:20; in0=i64:3\n{ let mut out = i64:0; let mut n = i64:0; on in0 { let g = |q: i64| q + in1; out <- g(out); on in1 { n <- n + in0 } }; (out, n) }",
+    "// schedule-v1: cap=64 events=512; in0=i64:1; in0=i64:2; in0=i64:3\n{ let mut acc = i64:0; let v = on let p = in0 * i64:2 { acc <- acc + p; live(acc) + p }; (acc, v) }",
     // fresh blocks: state that starts over, a level read at the start, an
     // on block inside, an arm that starts over at each visit, a nested one
     "// schedule-v1: cap=64 events=512; in0=i64:1; in0=i64:2; in0=i64:3\n{ let a = fresh in0 { count(in0) }; let b = on in0 { count(in0) }; (a, b) }",
     "// schedule-v1: cap=64 events=512; in0=i64:2 in1=i64:10; in1=i64:20; in0=i64:3; in1=i64:30\n{ let v = fresh in0 { (uniq(in1), count(in1)) }; v }",
-    "// schedule-v1: cap=64 events=512; in0=i64:2 in1=i64:10; in1=i64:20; in0=i64:3; in1=i64:30\n{ let v = fresh in0 { let n = i64:0; on in1 { n <- n + i64:1 }; n }; v }",
-    "// schedule-v1: cap=64 events=512; in0=i64:1; in0=i64:2; in0=i64:4; in0=i64:3; in0=i64:6\n{ let data = i64:0; data <- in0 * i64:10; select uniq(in0 % i64:2) { t if t == i64:0 => fresh t { (uniq(data), count(in0)) }, _ => never() } }",
-    "// schedule-v1: cap=64 events=512; in0=i64:2 in1=i64:10; in1=i64:20; in0=i64:3\n{ let out = i64:0; let v = fresh let p = in0 { out <- p; let r = fresh in1 { count(in1) + p }; r }; (out, v) }",
+    "// schedule-v1: cap=64 events=512; in0=i64:2 in1=i64:10; in1=i64:20; in0=i64:3; in1=i64:30\n{ let v = fresh in0 { let mut n = i64:0; on in1 { n <- n + i64:1 }; n }; v }",
+    "// schedule-v1: cap=64 events=512; in0=i64:1; in0=i64:2; in0=i64:4; in0=i64:3; in0=i64:6\n{ let mut data = i64:0; data <- in0 * i64:10; select uniq(in0 % i64:2) { t if t == i64:0 => fresh t { (uniq(data), count(in0)) }, _ => never() } }",
+    "// schedule-v1: cap=64 events=512; in0=i64:2 in1=i64:10; in1=i64:20; in0=i64:3\n{ let mut out = i64:0; let v = fresh let p = in0 { out <- p; let r = fresh in1 { count(in1) + p }; r }; (out, v) }",
     // await: the next event of a stream in a seq, two in a row, one from
     // before the run, a queued run's own
     "// schedule-v1: cap=64 events=512; in0=i64:1; in1=i64:10; in1=i64:20; in0=i64:2; in1=i64:30\n{ let v = seq in0 { let a = await(in1); let b = await(in1); (in0, a, b) }; v }",
     "// schedule-v1: cap=64 events=512; in1=i64:5; in0=i64:1; in1=i64:10; in0=i64:2; in1=i64:20\n{ let a = seq in0 { let r = await(in1); (in0, r) }; let b = seq in0 { let r = live(once(in1)); (in0, r) }; (a, b) }",
-    "// schedule-v1: cap=64 events=512; in0=i64:1; in0=i64:2; in1=i64:10; in1=i64:20; in1=i64:30\n{ let n = i64:0; let v = seqq in0 { n <- n + i64:1; let r = await(in1); (in0, r) }; (v, n) }",
+    "// schedule-v1: cap=64 events=512; in0=i64:1; in0=i64:2; in1=i64:10; in1=i64:20; in1=i64:30\n{ let mut n = i64:0; let v = seqq in0 { n <- n + i64:1; let r = await(in1); (in0, r) }; (v, n) }",
     // a capture over a literal: the arm's event, alone, in an or-pattern
     // and inside a tuple
-    "// schedule-v1: cap=64 events=512; in0=i64:1; in0=i64:2; in0=i64:3; in0=i64:2\n{ let hits = i64:0; select in0 { t@ i64:2 => hits <- t ~ hits + i64:1, _ => never() }; hits }",
+    "// schedule-v1: cap=64 events=512; in0=i64:1; in0=i64:2; in0=i64:3; in0=i64:2\n{ let mut hits = i64:0; select in0 { t@ i64:2 => hits <- t ~ hits + i64:1, _ => never() }; hits }",
     "// schedule-v1: cap=64 events=512; in0=i64:1 in1=i64:5; in0=i64:2; in1=i64:6; in0=i64:7\n{ let p = (in0, in1); select p { (a@ i64:2, b@ i64:5) => a + b, (a@ i64:1 | a@ i64:7, b) => a * b, (a, _) => a * i64:10 } }",
 ];

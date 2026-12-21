@@ -5,4 +5,4 @@
 // rethrow the instance then judged as a `?` over an i64. A handler that holds
 // no error has none to pass on.
 // Expected trace (both engines): 0, then 41.
-{ let inner = |x: i64| -> i64 { let f = |x| (x, x + 1); seq let (a, b) = f(20) { a + b } }; let relay = |x: i64| -> [i64, Error<ErrChain<`Zero>>] { let r = 0; catch(e) r <- e; r <- inner(x); r }; relay(0) }
+{ let inner = |x: i64| -> i64 { let f = |x| (x, x + 1); seq let (a, b) = f(20) { a + b } }; let relay = |x: i64| -> [i64, Error<ErrChain<`Zero>>] { let mut r = 0; catch(e) r <- e; r <- inner(x); r }; relay(0) }

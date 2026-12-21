@@ -14,7 +14,7 @@
 // agreed, which is what made it look string-specific; it is not, the
 // string is just what made the resurrected value observable.
 // schedule-v1: cap=144 events=1152; in1=i64:1; in0=i64:1
-{let v0: string = {let cerr0: Error<Any> = never(); catch(e) cerr0 <- e; select in1 {i64:0 => "graphix", v0 => str::concat(str::sprintf("%d")$, "[false]-xyz")}};
+{let v0: string = {let mut cerr0: Error<Any> = never(); catch(e) cerr0 <- e; select in1 {i64:0 => "graphix", v0 => str::concat(str::sprintf("%d")$, "[false]-xyz")}};
  let v1 = once(in0);
  let v6: i64 = {let v5 = |v2: string, v3: u8, v4: string| -> u8 v3; select in0 {v6 if str::contains(#part: "a", v0) => str::len(v0), i64:-1 => str::len(v0), v6 => i64:0}};
- let v7: Array<i64> = []; v7 <- in1 ~ array::push(v7, in1); let v8 = array::len(v7); (v8 + v6)}
+ let mut v7: Array<i64> = []; v7 <- in1 ~ array::push(v7, in1); let v8 = array::len(v7); (v8 + v6)}

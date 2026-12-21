@@ -563,7 +563,7 @@ trace	soak-dec05b-dec2026/10_deriving_keeps_comparisons_for_constrains_by_siblin
 unsure	soak-dec05b-dec2026/11_seq_tail_loop_linear_catch_up_budget.gx
 trace	soak-dec06a-dec2026/01_unread_element_use_behind_fixing_cell.gx
 trace	soak-dec06a-dec2026/02_place_held_waits_for_open_select_and_dedups_union.gx
-trace	soak-dec06a-dec2026/03_written_formal_param_in_nested_lambda.gx
+reject	N: cannot write `f`: function parameters are immutable; copy it into a `let mut` binding first	soak-dec06a-dec2026/03_written_formal_param_in_nested_lambda.gx
 trace	soak-dec06a-dec2026/04_block_wrap_unread_select_behind_fixing_cell.gx
 trace	soak-dec06a-dec2026/05_collection_app_upper_bounds_meetable.gx
 trace	soak-dec06c-dec2026/01_closing_scheme_cell_through_strip_mut_ref.gx
@@ -627,7 +627,7 @@ trace	soak-dec19c/01_scheme_slot_addr_aba_jit_return_tag.gx
 trace	soak-dec19d/00_vacuous_union_bottom_array_instance.gx
 trace	soak-dec19d/01_waiting_list_elem_lower_into.gx
 reject	N: a generic function cannot capture `vN` whose type is not yet decided: annotate `vN` where it is bound	soak-dec19d/02_capture_inline_lambda_select_pending.gx
-trace	soak-dec20a/00_written_formal_byref_not_fused.gx
+reject	N: cannot take a writable reference (&mut) to `a`: function parameters are immutable; copy it into a `let mut` binding first	soak-dec20a/00_written_formal_byref_not_fused.gx
 trace	soak-dec20a/01_capture_ref_of_written_array_elem.gx
 trace	soak-dec20a/02_trace_cap_stops_past_cap_recursion.gx
 trace	soak-dec20b/00_indirect_variadic_builtin_zero_vargs_image.gx
@@ -872,8 +872,8 @@ trace	wake-stale-bottom-sep2026/02_let.gx
 trace	wake-stale-bottom-sep2026/03_call.gx
 trace	wake-stale-bottom-sep2026/04_map_source.gx
 trace	wake-stale-bottom-sep2026/05_fold_init.gx
-trace	written-formal-nov2026/01_a_callback_writes_its_parameter_past_its_site.gx
-trace	written-formal-nov2026/02_a_callback_writes_its_parameter_through_a_reference.gx
+reject	N: cannot write `x`: function parameters are immutable; copy it into a `let mut` binding first	written-formal-nov2026/01_a_callback_writes_its_parameter_past_its_site.gx
+reject	N: cannot take a writable reference (&mut) to `x`: function parameters are immutable; copy it into a `let mut` binding first	written-formal-nov2026/02_a_callback_writes_its_parameter_through_a_reference.gx
 reject	N: type mismatch uN does not contain string	written-local-generic-nov2026/00_a_block_gives_its_written_local.gx
 trace	written-local-generic-nov2026/01_a_pattern_over_a_literal_with_a_block.gx
 trace	xkernel-gate-jul2026/01_two_monos_nested_select_gate.gx

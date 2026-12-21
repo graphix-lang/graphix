@@ -7,8 +7,8 @@ use gui::{
 };
 mod icon;
 
-let last_key = "None";
-let mod_name = "None";
+let mut last_key = "None";
+let mut mod_name = "None";
 
 [&window(
     #icon: &icon::icon,

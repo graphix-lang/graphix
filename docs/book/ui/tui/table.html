@@ -295,7 +295,7 @@ let rows = array::map(users, |u| &amp;row([
     cell(line(u.city))
 ]));
 
-let selected = 0;
+let mut selected = 0;
 
 let handle_event = |e: Event| on_press(e, |k| on k {
     select k.code {
@@ -375,7 +375,7 @@ table(
 
 let clock = sys::time::timer(duration:1.s, true);
 
-let cpu_val = 5;
+let mut cpu_val = 5;
 cpu_val &lt;- {
     let v = clock ~ cpu_val;
     max(0, min(100, v + rand::rand(#clock, #start: -5, #end: 6)))

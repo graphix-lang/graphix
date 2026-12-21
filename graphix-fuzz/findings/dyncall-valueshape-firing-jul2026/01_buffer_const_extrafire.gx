@@ -18,4 +18,4 @@
 // call's arg STALE bits into the in-band disc, same as the scalar
 // synthesis.
 // minimized:
-{let a = [i64:0, i64:0, i64:0]; let s = i64:0; s <- array::fold(a, i64:0, |acc, e| acc + e); buffer::len(buffer::from_string("hello"))}
+{let a = [i64:0, i64:0, i64:0]; let mut s = i64:0; s <- array::fold(a, i64:0, |acc, e| acc + e); buffer::len(buffer::from_string("hello"))}

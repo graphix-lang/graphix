@@ -190,7 +190,7 @@ val combo_box: fn(
 <pre><code class="language-graphix">use gui::{window, column::column, combo_box::combo_box, text::text};
 mod icon;
 
-let selected: [string, null] = null;
+let mut selected: [string, null] = null;
 
 let col = column(
     #spacing: &amp;15.0,

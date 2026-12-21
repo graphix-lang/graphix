@@ -9,7 +9,7 @@
 // widget's #on_press: fn(e: null) -> Any does; `graphix --check` accepts both shapes.
 { let o = m0::observe; o }
 // file-v1: m0.gx
-let seen = 0;
+let mut seen = 0;
 let f = |#k = 100, x: i64| -> null { seen <- x + k; null };
 let pass = |#on_press: fn(x: i64) -> null = |_| null| on_press;
 let handler = pass(#on_press: f);

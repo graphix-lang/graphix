@@ -20,7 +20,7 @@ async fn a_list_selects_items_that_arrive_late() -> Result<()> {
         r#"
 use tui::*;
 use tui::list::list;
-let items: Array<Line> = [];
+let mut items: Array<Line> = [];
 let fill = |x: Any| { items <- x ~ [line("A"), line("B"), line("C")]; null };
 let shrink = |x: Any| { items <- x ~ [line("A")]; null };
 let result = list(#highlight_symbol: &">>", #selected: &1, &items)
@@ -44,7 +44,7 @@ async fn a_table_selection_set_to_null_deselects() -> Result<()> {
         r#"
 use tui::*;
 use tui::table::{self, *};
-let sel: [i64, null] = 0;
+let mut sel: [i64, null] = 0;
 let clear = |x: Any| { sel <- x ~ null; null };
 let r1 = row([cell(line("a"))]);
 let r2 = row([cell(line("b"))]);
@@ -66,7 +66,7 @@ async fn a_table_keeps_the_slot_of_a_row_that_arrives_late() -> Result<()> {
         r#"
 use tui::*;
 use tui::table::{self, *};
-let r0 = never();
+let mut r0 = never();
 let fill = |x: Any| { r0 <- x ~ row([cell(line("zero"))]); null };
 let r1 = row([cell(line("one"))]);
 let r2 = row([cell(line("two"))]);
@@ -287,7 +287,7 @@ async fn a_new_root_rebuilds_the_tree() -> Result<()> {
     let mut h = TuiTestHarness::new(
         r#"
 use tui::text::text;
-let screen = 0;
+let mut screen = 0;
 let next = |x: Any| { screen <- x ~ 1; null };
 let result = select screen { 0 => text(&"zero"), _ => text(&"one") }
 "#,
@@ -310,7 +310,7 @@ async fn the_program_sees_size_and_events() -> Result<()> {
         let mut h = TuiTestHarness::with_viewport(
             r#"
 use tui::text::text;
-let n = 0;
+let mut n = 0;
 n <- tui::event ~ n + 1;
 let result = text(&"[tui::size.width]x[tui::size.height] [n]")
 "#,
@@ -377,7 +377,7 @@ async fn a_zero_area_is_reported_on_the_first_draw() -> Result<()> {
     let mut h = TuiTestHarness::with_viewport(
         r#"
 use tui::{Size, block::block, text::text};
-let size: Size = never();
+let mut size: Size = never();
 let result = block(#border: &`All, #size: &mut size, &text(&"body"))
 "#,
         2,

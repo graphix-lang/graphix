@@ -9,7 +9,7 @@ use crate::TEST_REGISTER;
 #[tokio::test]
 async fn idle_slots_do_not_enter_their_call_sites() -> Result<()> {
     const PROGRAM: &str = r#"{
-        let i = 0;
+        let mut i = 0;
         i <- select i { x if x < 100 => x + 1, _ => never() };
         let z = 0;
         let rs = array::concat([&i], array::init(200, |_| &z));
@@ -19,7 +19,7 @@ async fn idle_slots_do_not_enter_their_call_sites() -> Result<()> {
     for defaults in [false, true] {
         let program = if defaults {
             r#"{
-            let i = 0;
+            let mut i = 0;
             i <- select i { x if x < 100 => x + 1, _ => never() };
             let z = 0;
             let rs = array::concat([&i], array::init(200, |_| &z));

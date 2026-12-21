@@ -99,7 +99,7 @@ async fn work(lets: usize, cycles: usize) -> u64 {
     let program = format!(
         "mod a;
 mod b;
-let n = go ~ 0;
+let mut n = go ~ 0;
 n <- select n {{ k if k < {cycles} => k + 1, _ => never() }};
 let s = a::r + b::r + n;
 select n {{ {cycles} => s ~ 0, _ => never() }}
@@ -126,7 +126,7 @@ async fn idle_module_statements_cost_a_cycle_nothing() {
 /// of `stmts`, with an interface or without one.
 async fn walked(stmts: &str, interface: bool, cycles: usize) -> u64 {
     let body = format!(
-        "{stmts}let n = super::go ~ 0;\nn <- select n {{ k if k < {cycles} => k + 1, _ => never() }}\n"
+        "{stmts}let mut n = super::go ~ 0;\nn <- select n {{ k if k < {cycles} => k + 1, _ => never() }}\n"
     );
     let mut files = vec![("/a.gx", body)];
     if interface {

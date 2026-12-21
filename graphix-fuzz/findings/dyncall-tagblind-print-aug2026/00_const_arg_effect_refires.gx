@@ -83,7 +83,7 @@
 // That the first class is invisible to a value-trace oracle is why this
 // survived the soak, and it argues for an effect-aware oracle.
 {
-  let n = 0;
+  let mut n = 0;
   select n { x if x < 5 => n <- (x ~ n) + 1, _ => never() };
   let r = { println("A"); n };
   r

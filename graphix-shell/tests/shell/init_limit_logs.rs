@@ -8,7 +8,7 @@ use common::graphix;
 /// A fixed oversize count beside a clock that keeps the graph cycling.
 const PROGRAM: &str = r#"
 let clock = sys::time::timer(duration:10.ms, true);
-let n = 0;
+let mut n = 0;
 n <- clock ~ n + 1;
 let a = array::init(20000000, |i| i);
 sys::exit(select n { 5 => 0, _ => never() })

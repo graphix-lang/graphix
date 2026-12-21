@@ -35,7 +35,7 @@ use netidx_core::pack::{Pack, PackError, decode_varint, encode_varint};
 const MAGIC: &[u8; 4] = b"GXIM";
 
 /// The registration image's format; a cache key includes it.
-pub const REGISTRATION_FORMAT: u8 = 131;
+pub const REGISTRATION_FORMAT: u8 = 132;
 
 /// `PackError::Application` payload: the session holds state the
 /// image cannot carry (a pending settle, an open gate or resolving
@@ -98,8 +98,7 @@ struct Tables<'a> {
     bind_to_lambda: Vec<(BindId, LambdaId)>,
     builtin_bindings: Vec<(BindId, BuiltinBindInfo)>,
     fn_forward_resolutions: Vec<(BindId, LambdaId)>,
-    connect_targets: Vec<BindId>,
-    batch_connect_targets: Vec<BindId>,
+    mut_binds: Vec<BindId>,
     bind_reads: Vec<(BindId, BindReads)>,
     unresolved_trait_calls: Vec<(LambdaId, crate::UnresolvedTraitCalls)>,
     tags: Vec<ArcStr>,
@@ -131,11 +130,8 @@ impl<'a> Tables<'a> {
         let mut fn_forward_resolutions: Vec<_> =
             ctx.fn_forward_resolutions.iter().map(|(b, l)| (*b, *l)).collect();
         fn_forward_resolutions.sort();
-        let mut connect_targets: Vec<_> = ctx.connect_targets.iter().copied().collect();
-        connect_targets.sort();
-        let mut batch_connect_targets: Vec<_> =
-            ctx.batch_connect_targets.iter().copied().collect();
-        batch_connect_targets.sort();
+        let mut mut_binds: Vec<_> = ctx.mut_binds.iter().copied().collect();
+        mut_binds.sort();
         let mut bind_reads: Vec<_> =
             ctx.bind_reads.lock().iter().map(|(b, r)| (*b, r.clone())).collect();
         bind_reads.sort_by_key(|(b, _)| *b);
@@ -154,8 +150,7 @@ impl<'a> Tables<'a> {
             bind_to_lambda,
             builtin_bindings,
             fn_forward_resolutions,
-            connect_targets,
-            batch_connect_targets,
+            mut_binds,
             bind_reads,
             unresolved_trait_calls,
             tags,
@@ -171,8 +166,7 @@ impl<'a> Tables<'a> {
         self.bind_to_lambda.encode(buf)?;
         self.builtin_bindings.encode(buf)?;
         self.fn_forward_resolutions.encode(buf)?;
-        self.connect_targets.encode(buf)?;
-        self.batch_connect_targets.encode(buf)?;
+        self.mut_binds.encode(buf)?;
         self.bind_reads.encode(buf)?;
         self.unresolved_trait_calls.encode(buf)?;
         self.tags.encode(buf)?;
@@ -195,8 +189,7 @@ fn restore_tables(ctx: &mut ExecCtx<'_>, buf: &mut impl Buf) -> Result<(), PackE
         ctx.builtin_bindings.insert(b, i);
     }
     ctx.fn_forward_resolutions.extend(<Vec<(BindId, LambdaId)> as Pack>::decode(buf)?);
-    ctx.connect_targets.extend(<Vec<BindId> as Pack>::decode(buf)?);
-    ctx.batch_connect_targets.extend(<Vec<BindId> as Pack>::decode(buf)?);
+    ctx.mut_binds.extend(<Vec<BindId> as Pack>::decode(buf)?);
     ctx.bind_reads.lock().extend(<Vec<(BindId, BindReads)> as Pack>::decode(buf)?);
     ctx.unresolved_trait_calls
         .lock()

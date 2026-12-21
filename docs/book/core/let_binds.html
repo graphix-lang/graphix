@@ -204,6 +204,26 @@ y == "hello"
 <p>You can mix type annotations with pattern matches</p>
 <pre><code class="language-graphix">let (x, y): (i64, string) = (3, "hello")
 </code></pre>
+<h2 id="mutable-bindings"><a class="header" href="#mutable-bindings">Mutable Bindings</a></h2>
+<p>Bindings are immutable by default. To update a binding later with
+<a href="./connect.html">connect</a> (<code>&lt;-</code>) or take a writable reference to it (<code>&amp;mut</code>),
+declare it with <code>let mut</code>:</p>
+<pre><code class="language-graphix">let mut count = 0;
+count &lt;- count + 1;
+count
+</code></pre>
+<p><code>let mut</code> works with destructuring patterns too, making every name bound by the
+pattern mutable:</p>
+<pre><code class="language-graphix">let mut (x, y) = (0, 1);
+x &lt;- x + 1;
+y &lt;- y + 2;
+(x, y)
+</code></pre>
+<p>Only <code>let mut</code> bindings (including <code>seq let mut</code>, <code>on let mut</code>, and
+<code>fresh let mut</code>) can be written directly with <code>&lt;-</code> or taken with <code>&amp;mut</code>.
+Non-<code>mut</code> <code>let</code> bindings, <code>let rec</code> bindings, function parameters, <code>select</code>
+pattern bindings, and <code>catch</code>/<code>with</code> bindings are always immutable — copy one
+into a <code>let mut</code> binding if you need local mutable state.</p>
 <p>To document the public API of a module, use <code>///</code> documentation comments in
 <a href="../modules/interfaces.html">interface files</a>. Documentation is displayed in the
 shell during tab completion and made available by the LSP server.</p>
@@ -213,7 +233,7 @@ next: write it on its own line directly above an expression, a <code>select</cod
 arm, a method inside an <code>impl</code> block, a field of a struct literal, a
 lambda parameter, or an item inside a <code>use</code> tree.</p>
 <pre><code class="language-graphix">// a counter, one step per cycle
-let n = 0;
+let mut n = 0;
 n &lt;- n + 1;
 select n {
   // nothing has happened yet

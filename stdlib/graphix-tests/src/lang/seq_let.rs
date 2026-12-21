@@ -62,7 +62,7 @@ async fn destructured_snapshot(mode: Mode) -> Result<()> {
     for (trigger, body) in [("let (a, b) = t", "a + b"), ("let p = t", "p.0 + p.1")] {
         let code = format!(
             r#"{{
-                let t = (0, 0);
+                let mut t = (0, 0);
                 t <- sys::time::after_idle(duration:50.ms, (1, 1));
                 seq {trigger} {{
                     sys::time::after_idle(duration:120.ms, 0);
@@ -86,7 +86,7 @@ async fn trigger_writes_reach_the_variable(mode: Mode) -> Result<()> {
     {
         let code = format!(
             r#"{{
-                let t = 0;
+                let mut t = 0;
                 let r = seq t {{ {body} }};
                 select t {{ 0 => never(), n => n }}
             }}"#
@@ -95,7 +95,7 @@ async fn trigger_writes_reach_the_variable(mode: Mode) -> Result<()> {
         assert_eq!(as_i64s(&values), [10], "{body}");
     }
     let code = r#"{
-        let t = 0;
+        let mut t = 0;
         seq t { t <- 10; sys::time::after_idle(duration:20.ms, 1); t + 1 }
     }"#;
     let (values, _) = run_delta(code, mode).await?;

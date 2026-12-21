@@ -1,6 +1,6 @@
 use super::{
     CAPTURE, Parts, apply_core, block, boolean, captured, connect, is_function, let_bind,
-    let_pat,
+    let_mut_bind, let_pat,
     machine::{Queue, desugar_plain},
     mentions_name, never, place_root, reads_name, r#ref, ref_key, refuse_in_seq,
     refuse_rec,
@@ -35,9 +35,10 @@ use triomphe::Arc;
 pub(super) fn desugar_let(seq: &Parts, b: &BindExpr) -> Result<Expr> {
     let pos = seq.spec.pos;
     refuse_rec(seq.spec, b)?;
-    let BindExpr { pattern, typ, value, .. } = b;
+    let BindExpr { mutable, pattern, typ, value, .. } = b;
     let name = ArcStr::from(format_compact!("#seqbind{}", seq.spec.id.inner()).as_str());
-    let destructure = || let_pat(pos, pattern.clone(), typ.clone(), r#ref(pos, &name));
+    let destructure =
+        || let_pat(pos, *mutable, pattern.clone(), typ.clone(), r#ref(pos, &name));
     let mut bound: SmallVec<[ArcStr; 4]> = SmallVec::new();
     pattern.with_names(&mut |n| bound.push(n.clone()));
     let event = |e: &Expr| {
@@ -171,7 +172,7 @@ pub(super) fn desugar_queued(seq: &Parts, env: &Env, scope: &ModPath) -> Result<
         captures.drain(..).filter(|(_, (_, c, _))| used.contains(c)).collect();
     let mut prelude: LPooled<Vec<Expr>> = LPooled::take();
     prelude.extend([
-        let_bind(pos, &clock, None, never(pos)),
+        let_mut_bind(pos, &clock, None, never(pos)),
         let_bind(pos, &activation, None, boolean(pos, true)),
         let_bind(
             pos,
@@ -186,13 +187,13 @@ pub(super) fn desugar_queued(seq: &Parts, env: &Env, scope: &ModPath) -> Result<
         trigger_names.iter().any(|n| reads_name(std::slice::from_ref(f), n))
     });
     if flush_reads_request {
-        prelude.push(let_bind(pos, &flushed, None, never(pos)));
+        prelude.push(let_mut_bind(pos, &flushed, None, never(pos)));
     }
     if flush.is_some() {
         // the requests arrived so far; read in a cycle, those before it. A
         // flush drops every one before it, queued or still waiting for a
         // capture, which reaches the queue numbered below the flush
-        prelude.push(let_bind(
+        prelude.push(let_mut_bind(
             pos,
             &requests,
             None,

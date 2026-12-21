@@ -7,7 +7,7 @@ use graphix_package_core::testing::{Mode, TestCtx, as_i64s, config};
 use tokio::sync::mpsc;
 
 const STEPS: &str = r#"
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 60 => n + 1, _ => never() };
     let go = select step { 1 | 30 => step, _ => never() };
 "#;
@@ -33,7 +33,7 @@ async fn idle_fire_is_dropped(mode: Mode) -> Result<()> {
     for kw in ["seq", "seqq"] {
         let body = format!(
             r#"
-            let cancel = never();
+            let mut cancel = never();
             cancel <- select step {{ 20 => step, _ => never() }};
             {kw} go; abort(cancel) {{ until live(step) > go + 5; go }}
         "#
@@ -49,7 +49,7 @@ async fn entry_fire_is_not_an_abort(mode: Mode) -> Result<()> {
     for kw in ["seq", "seqq"] {
         let code = format!(
             r#"{{
-            let step = 0;
+            let mut step = 0;
             step <- select step {{ n if n < 60 => n + 1, _ => never() }};
             let go = select step {{ 1 | 10 => step, _ => never() }};
             {kw} let c = go; abort(c) {{ until live(step) > c + 3; c }}
@@ -67,7 +67,7 @@ async fn abort_beats_completion(mode: Mode) -> Result<()> {
         let body = format!(
             r#"
             let cancel = select step {{ {cancel_at} => step, _ => never() }};
-            let ran = 0;
+            let mut ran = 0;
             let r = seq go; abort(cancel) {{ until live(step) > go + 6; ran <- ran + 1; go }};
             select step {{ 60 => ran, _ => never() }}
         "#
@@ -84,7 +84,7 @@ async fn abort_bypasses_try(mode: Mode) -> Result<()> {
         let body = format!(
             r#"
             let cancel = select step {{ {cancel_at} => step, _ => never() }};
-            let handled = 0;
+            let mut handled = 0;
             let r = seq go; abort(cancel) {{
                 let v = try {{ until live(step) > go + 6; go }} with(_) {{ handled <- handled + 1; -1 }};
                 v
@@ -113,7 +113,7 @@ async fn abort_bypasses_try(mode: Mode) -> Result<()> {
 // init would leave run 2 stalled and give nothing.
 async fn abort_timer_starts_with_the_run(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 4 => n + 1, _ => never() };
         let req = select step { 1 | 2 | 3 => step, _ => never() };
         seqq req; abort(sys::time::timer(duration:30.ms, false)) {
@@ -178,7 +178,7 @@ async fn seqq_flush_keeps_a_request_arriving_with_it(mode: Mode) -> Result<()> {
     for flush in ["req", "true"] {
         let code = format!(
             r#"{{
-            let step = 0;
+            let mut step = 0;
             step <- select step {{ s if s < 30 => s + 1, _ => never() }};
             let req = select step {{ 1 => 1, 2 => 2, 5 => 5, 8 => 8, _ => never() }};
             seqq req; flush(select step {{ 5 => {flush}, _ => never() }}) {{
@@ -198,10 +198,10 @@ async fn seqq_flush_keeps_a_request_arriving_with_it(mode: Mode) -> Result<()> {
 // them, and 8, requested after it, runs once `ready` arrives.
 async fn seqq_flush_drops_a_request_waiting_for_a_capture(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { s if s < 20 => s + 1, _ => never() };
         let req = select step { 1 => 1, 2 => 2, 8 => 8, _ => never() };
-        let ready = never<i64>();
+        let mut ready = never<i64>();
         ready <- select step { 6 => 7, _ => never() };
         seqq req; flush(select step { 4 => true, _ => never() }) {
             req * 10 + ready
@@ -217,12 +217,12 @@ async fn seqq_flush_drops_a_request_waiting_for_a_capture(mode: Mode) -> Result<
 // request 2, made after that flush, runs.
 async fn seqq_flush_in_a_step_drops_nothing_of_the_next_run(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { s if s < 30 => s + 1, _ => never() };
         let go = select step { 1 => 1, 10 => 2, _ => never() };
         let cancel = select step { 6 => true, _ => never() };
         let req = select step { 2 => 1, 12 => 2, _ => never() };
-        let ready = never<i64>();
+        let mut ready = never<i64>();
         ready <- select step { 8 => 7, _ => never() };
         let fl = select step { 4 => true, _ => never() };
         seq go; abort(cancel) {
@@ -240,7 +240,7 @@ async fn seqq_flush_in_a_step_drops_a_waiting_request_of_its_run(
     mode: Mode,
 ) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { s if s < 30 => s + 1, _ => never() };
         let go = select step { 1 => 1, 8 => 2, _ => never() };
         let req = select step { 2 => 1, 9 => 2, 20 => 3, _ => never() };
@@ -260,7 +260,7 @@ async fn sleep_resets_the_machine(mode: Mode) -> Result<()> {
     for kw in ["seq", "seqq"] {
         let code = format!(
             r#"{{
-            let step = 0;
+            let mut step = 0;
             step <- select step {{ n if n < 60 => n + 1, _ => never() }};
             let is_on = uniq(select step {{ s if s < 8 => true, s if s < 20 => false, _ => true }});
             select is_on {{
@@ -312,7 +312,7 @@ async fn flush_needs_a_queue() -> Result<()> {
 async fn nested_abort_reads_live(mode: Mode) -> Result<()> {
     let body = r#"
         let stop = |c: bool| select c { true => c, false => never() };
-        let ran = 0;
+        let mut ran = 0;
         let r = seq go { seq abort(stop(step > 8)) { until live(step) > go + 15; ran <- ran + 1; go } };
         select step { 60 => ran, _ => never() }
     "#;
@@ -327,7 +327,7 @@ async fn nested_abort_reads_live(mode: Mode) -> Result<()> {
 // leaves the machine busy: a later trigger starts a run.
 async fn abort_after_given_up_errors(mode: Mode) -> Result<()> {
     let code = r#"{
-  let n = 0;
+  let mut n = 0;
   n <- select n { x if x < 60 => x + 1, _ => never() };
   let xs = array::init(30, |i| i);
   let trig = filter(n, |x| (x == 3) || (x == 14) || (x == 40));
@@ -360,7 +360,7 @@ async fn abort_after_given_up_errors(mode: Mode) -> Result<()> {
 // run 4 answers immediately.
 async fn abort_timer_budgets_every_run(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 5 => n + 1, _ => never() };
         let req = select step { 1 | 2 | 3 | 4 => step, _ => never() };
         seqq req; abort(sys::time::timer(duration:30.ms, false)) {
@@ -395,7 +395,7 @@ modes!(nested_abort_reads_live);
 // the busy-dropped fires that follow do not move it.
 async fn abort_reads_trigger_snapshot(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 40 => n + 1, _ => never() };
         let go = select step { n if n < 20 && n % 2 == 1 => n, _ => never() };
         seq go; abort(select step - go { 6 => step, _ => never() }) {

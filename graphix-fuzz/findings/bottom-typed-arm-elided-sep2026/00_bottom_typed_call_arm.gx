@@ -8,4 +8,4 @@
 // bottom-typed body is emitted, its fire governs the placeholder, and
 // an effect inside it de-fuses at its own emission.
 // Expected trace (both engines): 0; 5.
-{let z = i64:0; let g = |y| z <- y; let w = i64:5; select w {i64:0 => i64:1, _ => g(w)}; z}
+{let mut z = i64:0; let g = |y| z <- y; let w = i64:5; select w {i64:0 => i64:1, _ => g(w)}; z}

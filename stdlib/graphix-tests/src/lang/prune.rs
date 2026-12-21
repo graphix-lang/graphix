@@ -21,7 +21,7 @@ async fn walks(code: &str, mode: Mode) -> Result<(Vec<Value>, (u64, u64))> {
 fn idle_map(size: usize) -> String {
     format!(
         "{{
-  let n = 0;
+  let mut n = 0;
   select n {{ x if x < 100 => n <- (x ~ n) + 1, _ => never() }};
   let m = array::map(array::init({size}, |i| i), |x| once(x) * 2);
   (n, array::len(m))
@@ -34,7 +34,7 @@ fn idle_map(size: usize) -> String {
 fn idle_map_in_an_arm(size: usize) -> String {
     format!(
         "{{
-  let n = 0;
+  let mut n = 0;
   select n {{ x if x < 100 => n <- (x ~ n) + 1, _ => never() }};
   let m = select n >= 0 {{
     true => array::map(array::init({size}, |i| i), |x| once(x) * 2),
@@ -49,7 +49,7 @@ fn idle_map_in_an_arm(size: usize) -> String {
 fn idle_map_in_an_instance(size: usize) -> String {
     format!(
         "{{
-  let n = 0;
+  let mut n = 0;
   select n {{ x if x < 100 => n <- (x ~ n) + 1, _ => never() }};
   let g = |k: i64| {{
     let m = array::map(array::init({size}, |i| i), |x| once(x) * 2);
@@ -90,9 +90,9 @@ async fn ticks_skip_the_idle_map(program: fn(usize) -> String) -> Result<()> {
 async fn standing_reference_refresh_marks_its_readers() -> Result<()> {
     let code = "{
   let clk = array::iter(array::init(10, |i| i));
-  let n = 0;
+  let mut n = 0;
   n <- filter(clk, |c| c % 2 == 0) ~ (n + 1);
-  let sel = 0;
+  let mut sel = 0;
   sel <- filter(clk, |c| c % 4 == 1) ~ (1 - sel);
   let r = select sel { 0 => &(n + 1), _ => &(n + 100) };
   let holder = once(r);
@@ -125,13 +125,13 @@ async fn standing_reference_refresh_marks_its_readers() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn write_landing_at_the_deselect_stands() -> Result<()> {
     let code = "{
-  let n = 0;
+  let mut n = 0;
   n <- select n { x if x < 6 => (x ~ n) + 1, _ => never() };
-  let m = 0;
+  let mut m = 0;
   m <- n;
   let sel = select m { 2 => false, 3 => false, _ => true };
   select sel {
-    true => { let x = 0; x <- n ~ x + 10; (x, count(x)) },
+    true => { let mut x = 0; x <- n ~ x + 10; (x, count(x)) },
     false => (-1, -1)
   }
 }";
@@ -150,14 +150,14 @@ async fn write_landing_at_the_deselect_stands() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn write_between_two_sleeps_stands() -> Result<()> {
     let code = "{
-  let n = 0;
+  let mut n = 0;
   n <- select n { x if x < 8 => (x ~ n) + 1, _ => never() };
   let si = select n { 0 => true, 1 => true, k if k >= 6 => true, _ => false };
   let so = select n { 4 => false, 5 => false, _ => true };
-  let holder: [&mut i64, null] = null;
+  let mut holder: [&mut i64, null] = null;
   let inner = select so {
     true => select si {
-      true => { let x = 0; holder <- &mut x; (x, count(x)) },
+      true => { let mut x = 0; holder <- &mut x; (x, count(x)) },
       false => (-1, -1)
     },
     false => (-2, -2)
@@ -174,14 +174,14 @@ async fn write_between_two_sleeps_stands() -> Result<()> {
 /// selected and its walk is skipped (n = 11), and once while it sleeps
 /// (n = 17).
 const FRESH_CALLEE_AT_A_WAKE: &str = "{
-  let n = 0;
+  let mut n = 0;
   n <- select n < 30 { true => n + 1, false => never() };
-  let v = 0;
+  let mut v = 0;
   v <- select n { 10 => 7, 16 => 8, _ => never() };
   let g = |x: i64| count(v) * 100 + x;
   let k = |x: i64| x;
   let f = select uniq(n >= 15) { true => g, false => k };
-  let sc = 0;
+  let mut sc = 0;
   sc <- select n { 5 => 1, 12 => 2, 20 => 1, _ => never() };
   select sc { 1 => CALL, _ => 0 }
 }";
@@ -226,15 +226,15 @@ async fn fresh_callee_in_a_guard_at_an_enclosing_wake_counts_nothing() -> Result
 #[tokio::test(flavor = "multi_thread")]
 async fn fresh_closure_at_a_wake_counts_nothing() -> Result<()> {
     let code = "{
-  let n = 0;
+  let mut n = 0;
   n <- select n { k if k < 7 => (k ~ n) + 1, _ => never() };
-  let in1 = 0;
+  let mut in1 = 0;
   in1 <- select n { 1 => 5, 3 => 6, _ => never() };
-  let in2 = 1;
+  let mut in2 = 1;
   in2 <- select n { 2 => 0, 4 => 0, 5 => 1, _ => never() };
-  let in3 = 0;
+  let mut in3 = 0;
   in3 <- select n { 3 => 1, _ => never() };
-  let g: fn(v: i64) -> i64 = |v| v + 100;
+  let mut g: fn(v: i64) -> i64 = |v| v + 100;
   let a = {
     let x = in1 + 0;
     g <- select in3 { 0 => never(), _ => |v| count(x) };
@@ -310,7 +310,7 @@ async fn a_guard_statement_reading_its_bind_is_not_passed_by_its_arm() -> Result
 async fn a_guard_statement_counts_each_fire_of_its_bind_once() -> Result<()> {
     let code = "{
   let t = array::iter([1, 2, 3, 4]);
-  let seen = 0;
+  let mut seen = 0;
   let r = select t { x if { seen <- count(x); x > 0 } => x, _ => 0 };
   (r, seen)
 }";
@@ -395,7 +395,7 @@ async fn a_guard_holding_its_bind_skips_as_its_scrutinee_twin() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn pure_runner_select_wakes_on_earlier_elements_arm_capture() -> Result<()> {
     let code = r#"{
-  let v0 = 0;
+  let mut v0 = 0;
   v0 <- select v0 { n if n < 3 => n + 1, _ => never() };
   let m = map::filter_map_kv({2 => true, 7 => false}, |_, b| select b {
     true => `Keep((v0, true)),
@@ -422,11 +422,11 @@ async fn pure_runner_select_wakes_on_earlier_elements_arm_capture() -> Result<()
 #[tokio::test(flavor = "multi_thread")]
 async fn catch_overlay_marks_handler_statement_readers() -> Result<()> {
     let suppress_code = r#"{
-  let step = 0;
+  let mut step = 0;
   step <- select step { k if k < 8 => k + 1, _ => never() };
   let go = filter(step, |k| k == 1 || k == 4);
   let ab = filter(step, |k| k == 3);
-  let seen = 0;
+  let mut seen = 0;
   let r = seq go; abort(ab) {
     try {
       select live(step) { 2 => error(`Bad(20))?, 5 => error(`Bad(50))?, _ => never() }
@@ -440,10 +440,10 @@ async fn catch_overlay_marks_handler_statement_readers() -> Result<()> {
   (step, seen)
 }"#;
     let passed_code = r#"{
-  let step = 0;
+  let mut step = 0;
   step <- select step { k if k < 6 => k + 1, _ => never() };
   let awake = select step { 2 => false, _ => true };
-  let seen = 0;
+  let mut seen = 0;
   let r = select awake {
     true => {
       catch(e) {
@@ -486,13 +486,13 @@ async fn catch_overlay_marks_handler_statement_readers() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn seq_step_block_statement_receives_injected_catch_up_fire() -> Result<()> {
     let code = r#"{
-  let step = 0;
+  let mut step = 0;
   step <- select step { k if k < 8 => k + 1, _ => never() };
-  let x = never();
+  let mut x = never();
   x <- select step { 1 => 10, 4 => 20, _ => never() };
   let go = select step { 1 | 4 => step, _ => never() };
   let gate = select step { 3 => 1, 6 => 2, _ => never() };
-  let out = 0;
+  let mut out = 0;
   let r = seq go {
     gate;
     {

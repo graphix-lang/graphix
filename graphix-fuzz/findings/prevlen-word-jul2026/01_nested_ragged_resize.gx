@@ -9,4 +9,4 @@
 // slot-table chain (slot_state_sites keys nested collection callsites
 // alongside guarded selects; the chain anchors in the state buffer at
 // root or the site block in callees).
-{let x = array::iter([i64:0, i64:0, i64:3, i64:4]); let m = x / i64:3; let src = [[m]]; src <- select count(x) {i64:2 => [[i64:10], [i64:20, i64:30]], _ => never()}; let a = array::map(src, |ys| array::map(ys, |y| select i64:0 {i64:0 if m == i64:0 => i64:1, _ => i64:2})); let c = count(a); select count(x) {i64:4 => c, _ => never()}}
+{let x = array::iter([i64:0, i64:0, i64:3, i64:4]); let m = x / i64:3; let mut src = [[m]]; src <- select count(x) {i64:2 => [[i64:10], [i64:20, i64:30]], _ => never()}; let a = array::map(src, |ys| array::map(ys, |y| select i64:0 {i64:0 if m == i64:0 => i64:1, _ => i64:2})); let c = count(a); select count(x) {i64:4 => c, _ => never()}}

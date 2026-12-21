@@ -66,7 +66,8 @@ run!(
         let apply = |h: fn(x: i64) -> bool| h(1);
         array::group(apply(f), |n, _| n == 2)
     }"#,
-    prints("[true, false]")
+    refused("function parameters are immutable");
+    FuseExpect::None
 );
 
 run!(
@@ -84,7 +85,8 @@ run!(
         let apply = |h: fn(x: i64) -> bool| h(1);
         array::group(apply(f), |n, _| n == 2)
     }"#,
-    prints("[true, false]")
+    refused("function parameters are immutable");
+    FuseExpect::None
 );
 
 // =========================================================================
@@ -96,7 +98,7 @@ run!(
     c_bind_03_destructuring_newly_written_sibling_checks_singleton_refused,
     refused("cannot compute with"),
     "/test.gx" => r#"
-        let (f, k) = (|x, y| x + y, |z| z);
+        let mut (f, k) = (|x, y| x + y, |z| z);
         use self::f as g;
         let r = &mut g;
         let result = (f(1, 1.5), k(1), k("s"))
@@ -162,7 +164,7 @@ run!(
     x_typecheck_bounds_02_catch_resolves_block_local_typedef,
     r#"{
         type E = Error<ErrChain<`Boom>>;
-        let out = "none";
+        let mut out = "none";
         catch(e: E) out <- e ~ "[e.0.error]";
         let r: Result<i64, `Boom> = error(`Boom);
         let _ = r?;
@@ -197,7 +199,7 @@ run!(
 run!(
     c_error_op_07_union_annotated_catch_two_qop_sites,
     r#"{
-        let out = never();
+        let mut out = never();
         {
             catch(e: [Error<ErrChain<`A>>, Error<ErrChain<`B>>]) out <- e.0.error;
             let a: Result<i64, `A> = error(`A);
@@ -214,13 +216,13 @@ run!(
     c_error_op_06_seq_abort_suppresses_draining_try_jump,
     r#"{
         let trig = 1;
-        let c = 0;
+        let mut c = 0;
         c <- select c { n if n < 10 => n + 1, _ => never() };
         let ab = select c { 3 => true, _ => never() };
         let e1: [i64, Error<`E1>] = select c { 2 => error(`E1), _ => never() };
         let e2: [i64, Error<`E2>] = select c { 2 => error(`E2), _ => never() };
-        let with_ran = 0;
-        let out = 0;
+        let mut with_ran = 0;
+        let mut out = 0;
         let helper = |a: [i64, Error<`E1>], b: [i64, Error<`E2>]| {
             catch(e) select e.0.error { `E2 => e?, _ => never() };
             let _ = a?;
@@ -252,7 +254,7 @@ run!(
         impl Id for ErrBox<'_> {
             let id = |x: ErrBox<'a>| x
         };
-        let got = "none";
+        let mut got = "none";
         {
             catch(e) got <- e ~ "[e.0.error]";
             let f = |n: i64| #[native] (n + 1);
@@ -270,9 +272,9 @@ run!(
 run!(
     x_leaks_01_escaped_closure_capturing_catch_binder_survives_delete,
     r#"{
-        let n = 0;
+        let mut n = 0;
         n <- select n < 6 { true => n + 1, false => never() };
-        let saved: fn(i64) -> string = |_| "init";
+        let mut saved: fn(i64) -> string = |_| "init";
         let xs = array::init(n % 2, |i| i + n);
         let ys = array::map(xs, |x| {
             catch(e) saved <- e ~ |_| "[e.0.error]";
@@ -292,7 +294,7 @@ async fn x_leaks_04_escaped_closure_fused_after_delete_reclaims_jit_defs() -> Re
         let (ctx, mut rx) =
             fixture_runtime([], crate::TEST_REGISTER, Mode::Jit, |_| {}).await?;
         let _saved =
-            ctx.rt.compile(ArcStr::from("let saved: fn(i64) -> i64 = |x| x")).await?;
+            ctx.rt.compile(ArcStr::from("let mut saved: fn(i64) -> i64 = |x| x")).await?;
         for i in 0..rounds {
             let producer = ctx
                 .rt
@@ -335,11 +337,11 @@ async fn x_leaks_04_escaped_closure_fused_after_delete_reclaims_jit_defs() -> Re
 run!(
     c_callsite_02_default_select_inside_seq_step_keeps_lexical_semantics,
     r#"{
-        let flag = false;
-        let tick = 0;
+        let mut flag = false;
+        let mut tick = 0;
         tick <- select tick { k if k < 4 => k + 1, _ => never() };
         flag <- select tick { 2 => true, _ => never() };
-        let caught = 0;
+        let mut caught = 0;
         let f = |#d: i64 = select flag { false => 0, true => error(`E)? }, y: i64| d + y;
         let _ = {
             catch(e) caught <- e ~ (caught + 1);
@@ -386,10 +388,10 @@ run!(
     c_callsite_08_dyn_mod_omitted_default_closure_retires_on_reload,
     r#"{
         let mk_default = |#f: fn(x: i64) -> i64 = |x| x + 1, y: i64| -> fn(x: i64) -> i64 f;
-        let saved_def: [fn(x: i64) -> i64, null] = null;
-        let step = 0;
+        let mut saved_def: [fn(x: i64) -> i64, null] = null;
+        let mut step = 0;
         step <- select step < 6 { true => step + 1, false => never() };
-        let src = "let cb_def = mk_default(1)";
+        let mut src = "let cb_def = mk_default(1)";
         src <- select step { 2 => "let cb_def = mk_default(2)", _ => never() };
         let _ = mod d dynamic {
             sig {
@@ -400,7 +402,7 @@ run!(
         };
         saved_def <- once(d::cb_def);
         let tick = select step { 1 => 1, 5 => 2, _ => never() };
-        let seen = 0;
+        let mut seen = 0;
         let r_def = saved_def$(tick);
         seen <- r_def ~ seen + 1;
         select step { 6 => seen, _ => never() }
@@ -474,20 +476,20 @@ run!(
 run!(
     x_on_fresh_01_sampled_lambda_argument_respects_clock,
     r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 10 => n + 1, _ => never() };
-        let k = never<i64>();
+        let mut k = never<i64>();
         k <- select step { 2 | 5 | 8 => step, _ => never() };
         let reg = |f: fn(x: i64) -> i64| f(1);
         let direct = reg(k ~! |x: i64| x + 1);
         let g = k ~! |x: i64| x + 1;
         let named = reg(g);
         let block = on k { reg(|x: i64| x + 1) };
-        let nd = 0;
+        let mut nd = 0;
         nd <- direct ~ nd + 1;
-        let nn = 0;
+        let mut nn = 0;
         nn <- named ~ nn + 1;
-        let nb = 0;
+        let mut nb = 0;
         nb <- block ~ nb + 1;
         select step { 10 => (nd, nn, nb), _ => never() }
     }"#,
@@ -540,7 +542,7 @@ run!(
 run!(
     c_lambda_02_fn_arg_identity_distinguishes_captured_callbacks,
     r#"{
-        let x = 0;
+        let mut x = 0;
         let h = |n: i64, cb: fn(k: i64) -> i64| cb(n);
         let mk = |n: i64, f: fn(k: i64) -> i64| {
             let g = |k: i64| f(k);
@@ -582,9 +584,9 @@ run!(
 run!(
     c_lambda_03_three_level_nested_closure_captured_fn_param_sleeps_arm,
     r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step < 6 { true => step + 1, false => never() };
-        let out = 0;
+        let mut out = 0;
         let outer = || {
             let mid = |g: fn(x: i64) -> i64| {
                 let inner = |x: i64| g(x);
@@ -615,11 +617,11 @@ run!(
     c_bind_05_quiet_non_bottom_bind_resets_on_seq_rebirth,
     r#"{
         let x = 10;
-        let go = 0;
+        let mut go = 0;
         let res = seq go {
             select true {
                 true => {
-                    let y = live(x);
+                    let mut y = live(x);
                     let first = true ~ y;
                     y <- 99;
                     select y { 99 => (first, y), _ => never() }
@@ -636,14 +638,14 @@ run!(
 run!(
     nd_07_bind_birth_reset_notifies_awake_escaped_ref,
     r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step < 8 { true => step + 1, false => never() };
         let trig = select step { 0 => 0, 4 => 1, _ => never() };
-        let held: [&i64, null] = null;
+        let mut held: [&i64, null] = null;
         let _ = seq trig {
             select true {
                 true => {
-                    let s: i64 = never();
+                    let mut s: i64 = never();
                     held <- &s;
                     s <- select live(step) { 1 => 42, _ => never() };
                     select live(step) { 2 | 7 => 0, _ => never() }
@@ -664,7 +666,7 @@ run!(
         let clk = array::iter(array::init(12, |i| i));
         let trig = filter(clk, |c| c == 1 || c == 6);
         let ev = filter(clk, |c| c == 3);
-        let log: Array<(i64, i64)> = [];
+        let mut log: Array<(i64, i64)> = [];
         let r = seq trig {
             let res = fresh let x = ev {
                 let c = 10;
@@ -682,16 +684,16 @@ run!(
 run!(
     x_on_fresh_09_fresh_let_latches_across_bottom_and_arm_wake,
     r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 12 => n + 1, _ => never() };
         let ev = select step { 2 => 20, 6 => 60, _ => never() };
-        let reply = never<i64>();
+        let mut reply = never<i64>();
         reply <- select step { 3 => 40, 7 => 80, _ => never() };
         let a = fresh let x = ev { (x, count(step)) };
         let a_seq = fresh let run = ev {
             seq { let r = await(reply); (run, r) }
         };
-        let k = 1;
+        let mut k = 1;
         k <- select step { 4 => 99, _ => never() };
         let mode = select step { 3 | 4 | 5 | 6 => `B, _ => `A };
         let c = select mode {
@@ -713,7 +715,7 @@ run!(
             let b = fresh trig { array::map(xs, |k| k) };
             any(old, b)
         };
-        let n = 0;
+        let mut n = 0;
         n <- select n { k if k < 4 => k + 1, _ => never() };
         let trig = select n { 2 => 1, _ => never() };
         let xs: Array<i64> = never();
@@ -726,12 +728,12 @@ run!(
 run!(
     x_engine_firing_06_dynamic_callee_quiet_bottom_and_quiet_return,
     r#"{
-        let n = 0;
+        let mut n = 0;
         select n { k if k < 14 => n <- k + 1, _ => never() };
         let m = select n / 3 { 1 => `B, 3 => `B, _ => `A };
-        let dd = 1;
+        let mut dd = 1;
         dd <- select n { 3 => 0, 9 => 1, _ => never() };
-        let hfn: fn(x: i64) -> fn(y: i64) -> i64 = never();
+        let mut hfn: fn(x: i64) -> fn(y: i64) -> i64 = never();
         select uniq(m) {
             t@ `A => {
                 let g = select dd { 0 => never(), _ => |z: i64| z + 1 };
@@ -740,10 +742,10 @@ run!(
             `B => never()
         };
         let dc = (hfn(1))(5);
-        let cdc = 0;
+        let mut cdc = 0;
         cdc <- dc ~ cdc + 1;
         let raw = hfn(1);
-        let craw = 0;
+        let mut craw = 0;
         craw <- raw ~ craw + 1;
         let mid_bottom = once(select n { 8 => any(n ~! dc, n ~ -1), _ => never() });
         select n { 14 => (mid_bottom, cdc, craw), _ => never() }
@@ -754,12 +756,12 @@ run!(
 run!(
     c_callsite_01_fresh_renew_stale_bottom_clears_let_store,
     r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { s if s < 4 => s + 1, _ => never() };
         let tick = select step { 0 => 0, 3 => 1, _ => never() };
         let ev = select step { 1 => 10, 2 => never(), _ => never() };
         let r = fresh let t = tick {
-            let acc = never();
+            let mut acc = never();
             acc <- ev;
             acc
         };
@@ -773,7 +775,7 @@ run!(
 run!(
     nc_06_unrun_mutually_recursive_static_callee_survives_sleep,
     r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { s if s < 4 => s + 1, _ => never() };
         let outer = select step { 0 => 1, 1 => 0, 2 => 1, _ => 1 };
         let inner = select step { 0 => 0, 1 => 0, 2 => 1, _ => 1 };
@@ -802,7 +804,7 @@ run!(
 run!(
     c_node_mod_04_written_lambda_formal_preserved_across_arm_wake,
     r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step < 6 { true => step + 1, false => never() };
         let arm = select step { 2 | 3 => `B, _ => `A };
         let f = |x: i64| {
@@ -815,7 +817,8 @@ run!(
         };
         select step { 5 => v, _ => never() }
     }"#,
-    prints("i64:99")
+    refused("function parameters are immutable");
+    FuseExpect::None
 );
 
 // =========================================================================
@@ -868,10 +871,10 @@ run!(
 run!(
     audit_on_lambda_deref_of_param_and_exported_cb_unclocked,
     r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 6 => n + 1, _ => never() };
         let k = select step { 1 => 1, _ => never() };
-        let cb: fn(p: &i64) -> i64 = |p| 0;
+        let mut cb: fn(p: &i64) -> i64 = |p| 0;
         on k {
             cb <- |p: &i64| *p + 1;
             let f = |p: &i64| *p;
@@ -890,11 +893,11 @@ run!(
     r#"{
         trait T { val x: fn(self) -> i64 = |self| 1 };
         impl T for i64 {};
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 4 => n + 1, _ => never() };
-        let len = 10;
+        let mut len = 10;
         len <- select step { 2 => 99, _ => never() };
-        let x = 20;
+        let mut x = 20;
         x <- select step { 2 => 88, _ => never() };
         let r = seq step == 0 {
             let f = || {
@@ -918,10 +921,10 @@ run!(
 run!(
     audit_dynamic_module_delete_keeps_sig_trait_default,
     r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 4 => n + 1, _ => never() };
         let alive = select step { 0 | 1 => true, _ => false };
-        let keep: fn(x: i64) -> i64 = |x| x;
+        let mut keep: fn(x: i64) -> i64 = |x| x;
         let _ = select alive {
             true => {
                 mod d dynamic {

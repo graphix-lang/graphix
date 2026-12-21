@@ -89,7 +89,7 @@ impl Lit {
 /// binding unstable so fusion binds a kernel input.
 pub(crate) fn decl(name: &str, kind: Lit) -> String {
     let (t, d) = (kind.type_name(), kind.default_src());
-    format!("let {name}: {t} = {d};\n{name} <- never({d});\n")
+    format!("let mut {name}: {t} = {d};\n{name} <- never({d});\n")
 }
 
 /// One `; name=lit ..` section per epoch.

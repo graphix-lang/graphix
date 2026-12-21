@@ -256,7 +256,7 @@ let v = *r;
 </code></pre>
 <p><code>&amp;T</code> is read-only. A function that writes through a reference (<code>*r &lt;- v</code>) takes <code>&amp;mut T</code>, and you pass it <code>&amp;mut x</code>:</p>
 <pre><code class="language-graphix">let set = |r: &amp;mut i64, v: i64| *r &lt;- v;
-let x = 0;
+let mut x = 0;
 // x becomes 1
 set(&amp;mut x, 1)
 </code></pre>

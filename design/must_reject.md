@@ -85,9 +85,9 @@ Mutation: instantiate the lambda once through a block into a written binding,
 and write it the lambda with its first parameter annotated at the first use's
 type and without the declared variables that leaves its signature not holding
 (one declared and held nowhere is refused first, for itself),
-`let f = { let tm__0 = |..| ..; let tm__2 = { 0; tm__0 }; let tm__1 = &mut tm__2;
-*tm__1 <- |x: T, ..| ..; tm__2 }`. Rule: only a direct `let` of a lambda or a
-generic alias generalizes (`bind::defines`), and a binding something writes is
+`let f = { let tm__0 = |..| ..; let mut tm__2 = { 0; tm__0 }; let tm__1 = &mut tm__2;
+*tm__1 <- |x: T, ..| ..; tm__2 }`. Rule: only a direct immutable `let` of a lambda or a
+generic alias generalizes (`bind::defines`), and a `let mut` binding is
 not generalized, so `tm__2` (and `f`, a `let` of a block) holds one monomorphic
 instance whose cells every use shares. The instance's type is the union of what
 flows into it (R1 is dropped), so the two uses alone meet as the union and

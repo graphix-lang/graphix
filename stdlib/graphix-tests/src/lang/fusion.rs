@@ -57,7 +57,7 @@ run!(
     r#"
 {
     let r = array::map(array::init(8, |i| i), |k| {
-        let res = -1;
+        let mut res = -1;
         let h = select k % 2 {
             0 => |x: i64| -> i64 #[native] select x % 4 { 0 => error(`Bad(x))?, _ => x },
             _ => |x: i64| -> i64 #[native] (x * 10)
@@ -80,7 +80,7 @@ run!(
     let r = array::map(array::init(8, |i| i), |k| {
         let h = select k % 2 {
             0 => |x: i64| -> i64 {
-                let got = -1;
+                let mut got = -1;
                 let v = {
                     catch(e) got <- select e.0.error { `Bad(b) => b + 100 };
                     select x % 4 { 0 => error(`Bad(x))?, _ => x }
@@ -633,14 +633,14 @@ run!(
 // while the connect node-walks.
 run!(
     impure_hof_callback_splits,
-    "{ let counter = 0; array::map([1, 2, 3], |x| { let v = #[native] (x * 2 + 1); counter <- v; v }) }",
+    "{ let mut counter = 0; array::map([1, 2, 3], |x| { let v = #[native] (x * 2 + 1); counter <- v; v }) }",
     i64s(&[3, 5, 7]);
     FuseExpect::Jit
 );
 
 run!(
     impure_hof_callback_split_captures,
-    "{ let k = 10; let counter = 0; array::map([1, 2, 3], |x| { let v = #[native] (x * k); counter <- v; v }) }",
+    "{ let k = 10; let mut counter = 0; array::map([1, 2, 3], |x| { let v = #[native] (x * k); counter <- v; v }) }",
     i64s(&[10, 20, 30]);
     FuseExpect::Jit
 );
@@ -658,7 +658,7 @@ run!(
 
 fn impure_program(body: &str) -> String {
     format!(
-        "{{ let counter = 0; let k = 3; \
+        "{{ let mut counter = 0; let k = 3; \
          array::map([1, 2, 3, 4], |x: i64| {{ counter <- x; {body} }}) }}"
     )
 }
@@ -666,7 +666,7 @@ fn impure_program(body: &str) -> String {
 /// [`impure_program`] run through `run_code` (used by `impure_matches_pure`).
 async fn impure_run(body: &str) -> Result<Run> {
     let prog = format!(
-        "let counter = 0; let k = 3; \
+        "let mut counter = 0; let k = 3; \
          array::map([1, 2, 3, 4], |x: i64| {{ counter <- x; {body} }})"
     );
     run_code(BitFlags::empty(), &[], &prog, true).await
@@ -914,7 +914,7 @@ async fn failed_statement_releases_refs() -> Result<()> {
 #[tokio::test(flavor = "current_thread")]
 async fn deleted_sample_releases_store() -> Result<()> {
     let (bottoms, peak) = churn(
-        "array::map(arr, |x| { let v = never(); v <- x; let t = never(); \
+        "array::map(arr, |x| { let mut v = never(); v <- x; let mut t = never(); \
          t <- x; seqq any(x, t) { v } })",
         4,
         3,
@@ -937,7 +937,7 @@ async fn deleted_sample_releases_store() -> Result<()> {
 run!(
     impure_trycatch_catch_capture,
     impure_program(
-        "let res = never(); \
+        "let mut res = never(); \
          catch(e) res <- e ~ (x + k); \
          res <- (k /? (x % 2))? ~ x; \
          res"
@@ -1255,15 +1255,15 @@ run!(
 // fuses, fires only with the scrutinee, and never writes a connect.
 const NEVER_ARM_FUSES: &str = r#"
 {
-  let x = 0;
+  let mut x = 0;
   x <- select x { n if n < 4 => n + 1, _ => never() };
   let s = #[native] select x { 1 | 3 => x * 10, _ => never() };
-  let n = 0;
+  let mut n = 0;
   n <- s ~ (n + 1);
-  let last = 0;
+  let mut last = 0;
   last <- s;
   let t = #[native] select x { 2 => "two", _ => never<string>(x) };
-  let k = 0;
+  let mut k = 0;
   k <- t ~ (k + 1);
   select x { 4 => n * 1000 + k * 100 + last, _ => never() }
 }
@@ -1277,7 +1277,7 @@ run!(never_arm_fuses, NEVER_ARM_FUSES, is(Value::I64(2130)); FuseExpect::Jit);
 // select node-walks (the callee has no kernel); the guard below fuses.
 const BOTTOM_TYPED_ARM_RUNS: &str = r#"
 {
-  let z = 0;
+  let mut z = 0;
   let g = |y| z <- y;
   let w = 5;
   select w { i64:0 => 1, _ => g(w) };
@@ -1293,7 +1293,7 @@ run!(bottom_typed_arm_runs, BOTTOM_TYPED_ARM_RUNS, is(Value::I64(5)); FuseExpect
 const NEVER_ARM_ARGS_RAISE: &str = r#"
 {
   let x = array::iter([1, 2, 3]);
-  let n = 0;
+  let mut n = 0;
   let v = { catch(e) n <- e ~ n + 1; select x { 2 => never(error(`E(x))?), _ => x } };
   select count(x) { 3 => n, _ => never() }
 }
@@ -1306,7 +1306,7 @@ run!(never_arm_args_raise, NEVER_ARM_ARGS_RAISE, is(Value::I64(1)); FuseExpect::
 const ARM_RAISE_STANDING_INPUT: &str = r#"
 {
   let x = array::iter([1, 2, 3]);
-  let n = 0;
+  let mut n = 0;
   { catch(e) n <- e ~ n + 1; select x { 2 => never(error(`E(n))?), _ => x } };
   select count(x) { 3 => n, _ => never() }
 }
@@ -1321,7 +1321,7 @@ run!(
     arm_raise_fuses,
     r#"{
   let x = array::iter([1, 2, 3]);
-  let n = 0;
+  let mut n = 0;
   let v = { catch(e) n <- e ~ n + 1; let w: i64 = #[native] select x { 2 => error(`E(x))?, _ => x }; w };
   select count(x) { 3 => n, _ => never() }
 }"#,
@@ -1333,7 +1333,7 @@ run!(
     arm_raise_standing_input_fuses,
     r#"{
   let x = array::iter([1, 2, 3]);
-  let n = 0;
+  let mut n = 0;
   let v = { catch(e) n <- e ~ n + 1; let w: i64 = #[native] select x { 2 => error(`E(n))?, _ => x }; w };
   select count(x) { 3 => n, _ => never() }
 }"#,
@@ -1346,7 +1346,7 @@ run!(
 // the map region node-walks (the callee has no kernel), the guard fuses.
 const NEVER_ARM_ARGS_EFFECT: &str = r#"
 {
-  let z = 0;
+  let mut z = 0;
   let g = |y| z <- y;
   array::map([1, null], |v| select v { i64 as n => never(g(n)), null as _ => true });
   select z { 0 => never(), n => n }
@@ -1568,7 +1568,7 @@ const LOOP_BESIDE_NODE_WALKED_SIBLINGS: &str = r#"
 {
   let m = 10;
   let rec f = |n: i64, acc: i64| -> i64 select n { 0 => acc, _ => f(n - 1, acc + n) };
-  let y = never();
+  let mut y = never();
   y <- #[native] f(m, 0);
   let a = [#[native] f(m, 0), count(m)];
   let b = (#[native] f(m, 0)) + count(m);
@@ -1626,7 +1626,7 @@ run!(local_lambda_in_a_loop_body, LOCAL_LAMBDA_IN_A_LOOP_BODY, is(Value::I64(1))
 const CALL_FED_BY_NODE_WALKED_ARGS: &str = r#"
 {
   let rec f = |n: i64, acc: i64| -> i64 select n { 0 => acc, _ => f(n - 1, acc + n) };
-  let a = f(10, { let s = 0; s <- 1; s });
+  let a = f(10, { let mut s = 0; s <- 1; s });
   let b = f(10, count(a));
   select count(a) { 2 => (a, b), _ => never() }
 }
@@ -1960,7 +1960,7 @@ run!(nested_callback_regions_fuse_in_slots, NESTED_CALLBACK_REGIONS_FUSE_IN_SLOT
 // only the third element overflows, and only its slot's `r` moves.
 const SHARED_REGION_RAISES_TO_ITS_SLOT: &str = r#"
 skip(#n: 1, array::map([1, 2, 3], |x| {
-  let r = 0;
+  let mut r = 0;
   catch(e) r <- e ~ 1;
   let rec lp = |n: i64, a: i64| -> i64 select n { 0 => a, _ => lp(n - 1, a + n) };
   let v = #[native] (lp(200, x) +? (9223372036854775807 - 20100 - 2))?;
@@ -2023,7 +2023,7 @@ run!(tail_scalar_to_nullable, TAIL_SCALAR_TO_NULLABLE, is(Value::F64(3.0)); Fuse
 async fn always_raising_operand(mode: graphix_package_core::testing::Mode) -> Result<()> {
     let (values, _) = super::dense_deltas::run_delta_fused(
         r#"{
-            let got = 0;
+            let mut got = 0;
             let f = |v: f64| v * 2.0 + error(`Boom)?;
             let r = { catch(e) got <- e ~ 1; f(1.5) };
             got
@@ -2061,7 +2061,7 @@ async fn tail_body_with_collection(
 ) -> Result<()> {
     let (values, _) = super::dense_deltas::run_delta_fused(
         r#"{
-            let z = 0;
+            let mut z = 0;
             z <- 1;
             let rec f = |a: Array<i64>, acc: i64, z: i64| -> i64 select a {
                 [] => acc,
@@ -2088,8 +2088,8 @@ async fn fresh_depth_is_entered_not_born(
 ) -> Result<()> {
     let (values, _) = super::dense_deltas::run_delta_fused(
         r#"{
-            let errors = 0;
-            let depth = 2;
+            let mut errors = 0;
+            let mut depth = 2;
             depth <- 4;
             let rec f = |n: i64| -> i64 {
                 cast<i64>("x")?;
@@ -2115,8 +2115,8 @@ async fn fresh_tail_depth_is_entered_not_born(
 ) -> Result<()> {
     let (values, _) = super::dense_deltas::run_delta_fused(
         r#"{
-            let errors = 0;
-            let depth = 2;
+            let mut errors = 0;
+            let mut depth = 2;
             depth <- 4;
             let rec f = |n: i64, acc: i64| -> i64 {
                 let bad = cast<i64>("x")?;
@@ -2155,7 +2155,7 @@ run!(kernel_built_abstract_eq, KERNEL_BUILT_ABSTRACT_EQ, |v: Result<&Value>| {
 // bottom source's placeholder is an empty array, never a null.
 run!(abstract_payload_select_over_bottom, r#"{
   type B<'p> = Abstract<'p>;
-  let x: i64 = never();
+  let mut x: i64 = never();
   let b = B([x]);
   let v = select b.0 { [1, ..] => 0, [h, ..] => 1, _ => 2 };
   x <- 1;
@@ -2164,7 +2164,7 @@ run!(abstract_payload_select_over_bottom, r#"{
 
 run!(abstract_payload_rest_over_bottom, r#"{
   type B<'p> = Abstract<'p>;
-  let x: i64 = never();
+  let mut x: i64 = never();
   let b = B([x, 5]);
   let v = select b.0 { [1, rest..] => array::len(rest) + 10, [h, rest..] => h, _ => 2 };
   x <- 1;
@@ -2173,7 +2173,7 @@ run!(abstract_payload_rest_over_bottom, r#"{
 
 run!(abstract_payload_decided_before_select, r#"{
   type B<'p> = Abstract<'p>;
-  let x = never();
+  let mut x = never();
   x <- 1;
   let b = B([x]);
   select b.0 { [1, ..] => 0, [h, ..] => 1, _ => 2 }
@@ -2181,7 +2181,7 @@ run!(abstract_payload_decided_before_select, r#"{
 
 run!(abstract_payload_select_in_a_loop, r#"{
   type B<'p> = Abstract<'p>;
-  let x: i64 = never();
+  let mut x: i64 = never();
   let f = |i: i64| { let b = B([x, i]); select b.0 { [1, ..] => i, [h, ..] => h, _ => 2 } };
   let v = array::map([1, 2, 3], |i| f(i));
   x <- 1;
@@ -2189,7 +2189,7 @@ run!(abstract_payload_select_in_a_loop, r#"{
 }"#, prints("[i64:1, i64:2, i64:3]"); FuseExpect::Jit);
 
 run!(tuple_field_select_over_bottom, r#"{
-  let y = never();
+  let mut y = never();
   let p = (y, 2);
   let v = select p.0 { [1, ..] => 0, [h, ..] => h + 10, _ => 2 };
   y <- [3];
@@ -2197,7 +2197,7 @@ run!(tuple_field_select_over_bottom, r#"{
 }"#, is(Value::I64(13)); FuseExpect::Jit);
 
 run!(struct_field_select_over_bottom, r#"{
-  let y = never();
+  let mut y = never();
   let s = {a: y, b: 2};
   let v = select s.a { [1, ..] => 0, [h, ..] => h + 10, _ => 2 };
   y <- [4];
@@ -2425,7 +2425,7 @@ run!(native_names_the_blocker_over_a_fused_argument, r#"{
 // A call whose function is a run-time value is refused as one, printed
 // without its attributes.
 run!(native_names_a_call_with_no_static_callee, r#"{
-    let f: fn(x: i64) -> i64 = |x| x + 1;
+    let mut f: fn(x: i64) -> i64 = |x| x + 1;
     f <- |x| x * 2;
     #[native] f(2)
 }"#, refused("call `f(2)` has no static callee"); FuseExpect::None; jit_only);
@@ -2434,9 +2434,9 @@ run!(native_names_a_call_with_no_static_callee, r#"{
 // let initializer, whatever it calls.
 run!(native_on_a_connect_right_side, r#"{
     let t = array::iter([1, 2, 3]);
-    let x = 0;
+    let mut x = 0;
     x <- #[native] (t * 2);
-    let y = 0;
+    let mut y = 0;
     y <- #[native] array::len([x, t]);
     array::group((x, y), |n, _| n == 3)
 }"#, prints("[[i64:0, i64:0], [i64:2, i64:2], [i64:4, i64:2]]"); FuseExpect::Jit);
@@ -2635,7 +2635,7 @@ run!(native_destructuring_let, r#"{
 // (the failed cast) must bind as an empty array placeholder, not as the
 // value's null payload.
 run!(composite_let_over_value_select, r#"{
-    let b = v64:1000000;
+    let mut b = v64:1000000;
     b <- v64:3;
     {
         let x: Array<[i64, null]> = select (u8:255, cast<u8>(b)$) {
@@ -2672,7 +2672,7 @@ run!(struct_pattern_over_placeholder, r#"{
 run!(callback_instances_call_their_own_kernels, r#"{
   let h = |a, b| a < b;
   let g = |x| h(x, x - x);
-  let n = 0;
+  let mut n = 0;
   n <- select n { k if k < 2 => k + 1, _ => never() };
   let xs: Array<i64> = [0 - 1, n];
   let ys: Array<u64> = [u64:18446744073709551615, cast<u64>(n)$];
@@ -2684,7 +2684,7 @@ run!(callback_instances_call_their_own_kernels, r#"{
 run!(callback_instances_at_float_and_int, r#"{
   let h = |x| x + x;
   let g = |x| h(x) * x;
-  let n = 0;
+  let mut n = 0;
   n <- select n { k if k < 2 => k + 1, _ => never() };
   let xs: Array<i64> = [1, 2, n];
   let ys: Array<f64> = [1.5, 2.5, cast<f64>(n)$];
@@ -2859,12 +2859,12 @@ run!(
     region_input_captures_across_layouts_loops_and_recursion,
     prints(r#"[[i64:0, i64:111, i64:1111, i64:140, [i64:11, i64:12, i64:13], [i64:11, i64:12, i64:13], i64:136], [i64:1, i64:111, i64:1111, i64:140, [i64:11, i64:12, i64:13], [i64:11, i64:12, i64:13], i64:136], [i64:2, i64:111, i64:1111, i64:140, [i64:11, i64:12, i64:13], [i64:11, i64:12, i64:13], i64:136], [i64:3, i64:211, i64:1211, i64:240, [i64:21, i64:22, i64:23], [i64:21, i64:22, i64:23], i64:236], [i64:4, i64:211, i64:1211, i64:240, [i64:21, i64:22, i64:23], [i64:21, i64:22, i64:23], i64:236]]"#),
     "/test.gx" => r#"
-        let k = 0;
+        let mut k = 0;
         k <- select k { n if n < 4 => n + 1, _ => never() };
         let z = 1000;
-        let a = 100;
+        let mut a = 100;
         a <- select k { 2 => 200, _ => never() };
-        let step = 10;
+        let mut step = 10;
         step <- select k { 2 => 20, _ => never() };
         let xs = [1, 2, 3];
 
@@ -2950,9 +2950,9 @@ run!(
     parent_block_let_captures_scalar_string_nested_and_cached_loop,
     prints(r#"[[i64:0, "lo-0", "lo-0:10", "inner-0#10", "none", [i64:11, i64:12, i64:13]], [i64:1, "lo-1", "lo-1:10", "inner-1#10", "none", [i64:11, i64:12, i64:13]], [i64:2, "hi-2", "hi-2:100", "inner-2#100", "arm-2!100", [i64:101, i64:102, i64:103]], [i64:3, "hi-3", "hi-3:100", "inner-3#100", "arm-3!100", [i64:101, i64:102, i64:103]]]"#),
     "/test.gx" => r#"
-        let k = 0;
+        let mut k = 0;
         k <- select k { n if n < 3 => n + 1, _ => never() };
-        let a = 10;
+        let mut a = 10;
         a <- select k { 1 => 100, _ => never() };
         let xs = [1, 2, 3];
         let out = #[native] {
@@ -3014,7 +3014,7 @@ run!(
     r#"{
         let opt = |#d = 10, x: i64| d;
         let wrap = |a| { let inner = |b: i64| 10; inner(0) };
-        let log = [];
+        let mut log = [];
         catch(e) log <- e ~ array::push(log, select e.0.error { `Bad(n) => n });
         let mapped = #[native] array::map([1, 2, 3, 4], |x| {
             let r: [i64, Error<`Bad(i64)>] = select x % 2 { 0 => error(`Bad(x)), _ => x };

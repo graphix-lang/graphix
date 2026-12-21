@@ -7,7 +7,7 @@ use gui::{
 };
 mod icon;
 
-let url = "https://graphix-lang.github.io/graphix";
+let mut url = "https://graphix-lang.github.io/graphix";
 
 let col = column(
     #spacing: &20.0,

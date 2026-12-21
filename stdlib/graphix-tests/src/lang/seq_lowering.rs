@@ -30,7 +30,7 @@ async fn typed_destructuring_trigger(mode: Mode) -> Result<()> {
 // An error the trigger raises is the enclosing handler's, not the run's.
 async fn trigger_error_leaves_the_run(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 40 => n + 1, _ => never() };
         let e: [i64, Error<`T>] = select step { 5 => error(`T), n => n };
         let go = select step { 1 | 5 => step, _ => never() };
@@ -147,11 +147,11 @@ async fn use_shadows(mode: Mode) -> Result<()> {
 // keeps the variable live under seqq.
 async fn place_through_parens(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 12 => n + 1, _ => never() };
         let request = select step { 1 | 2 | 3 => step, _ => never() };
-        let b = 0;
-        let s = {f: 0, g: 0};
+        let mut b = 0;
+        let mut s = {f: 0, g: 0};
         let paren = seqq request { let r = &mut (b); *r <- b + 1; b };
         let field = seqq request { let r = &mut (s.f); *r <- s.f + 1; s.f };
         (paren, field)
@@ -166,7 +166,7 @@ async fn place_through_parens(mode: Mode) -> Result<()> {
 // included.
 async fn destructured_trigger_reads_its_request(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 30 => n + 1, _ => never() };
         let request = select step { 1 | 2 | 3 => step, _ => never() };
         seqq let (a, b) = (request, request * 10) { until live(step) > a + 5; a + b }
@@ -181,10 +181,10 @@ async fn named_callback(mode: Mode) -> Result<()> {
     let code = r#"{
         let inc = |x| x + 1;
         let xs = [1, 2, 3];
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 20 => n + 1, _ => never() };
         let go = select step { 1 => step, _ => never() };
-        let k = 0;
+        let mut k = 0;
         k <- select step { 3 => 100, _ => never() };
         let named = seqq go { let a = array::map(xs, inc); until live(step) > 6; (a, k) };
         named.1
@@ -196,10 +196,10 @@ async fn named_callback(mode: Mode) -> Result<()> {
 // A request that arrives with the flush is kept.
 async fn flush_keeps_a_request_with_it(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { s if s < 20 => s + 1, _ => never() };
         let cancel = select step { 6 => true, _ => never() };
-        let ready = false;
+        let mut ready = false;
         ready <- select step { 10 => true, _ => never() };
         let a = select step { 1 | 6 => step, _ => never() };
         seqq a; flush(cancel) { until live(ready); a }
@@ -212,13 +212,13 @@ async fn flush_keeps_a_request_with_it(mode: Mode) -> Result<()> {
 // or `abort` keeps the trigger snapshot live.
 async fn deref_connect_keeps_trigger_snapshot_live(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { s if s < 15 => s + 1, _ => never() };
-        let ready = false;
+        let mut ready = false;
         ready <- select step { 6 => true, _ => never() };
-        let a = 0;
-        let b = 0;
-        let c = 0;
+        let mut a = 0;
+        let mut b = 0;
+        let mut c = 0;
         let r_a = &mut a;
         let r_b = &mut b;
         let r_c = &mut c;
@@ -244,16 +244,16 @@ run!(
     seq_qualified_self_deref_and_seqq_write_liveness,
     |v: Result<&Value>| matches!(v, Ok(Value::Array(a)) if a[..] == [Value::I64(11), Value::I64(2), Value::I64(20)]),
     "/test.gx" => r#"
-        let step = 0;
+        let mut step = 0;
         step <- select step { s if s < 15 => s + 1, _ => never() };
-        let ready = false;
+        let mut ready = false;
         ready <- select step { 6 => true, _ => never() };
-        let d = 0;
+        let mut d = 0;
         let r_d = &mut d;
         let _ = seq r_d { until live(ready); *self::r_d <- 11; 0 };
         let go = select step { 1 | 2 => step, _ => never() };
-        let y = 0;
-        let z = 0;
+        let mut y = 0;
+        let mut z = 0;
         let a = seqq go { self::y <- y + 1; y };
         let b = seqq go { let r = &mut self::z; *r <- z + 10; z };
         let result = select step { 14 => step ~ (d, a, b), _ => never() }
@@ -279,7 +279,7 @@ run!(
     seq_let_annotation_seals_trigger_cell,
     r#"{
         let t = 1;
-        seq let x: i64 = t { x <- "bad"; x }
+        seq let mut x: i64 = t { x <- "bad"; x }
     }"#,
     refused("i64 does not contain string");
     FuseExpect::None

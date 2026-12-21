@@ -634,8 +634,8 @@ let raw_tbl = net::list_table("/local/graphix/data_table_filter")$;
 
 // Filter controls: a regex pattern and whether it includes or excludes.
 // The caller reshapes the Table in graphix before passing it in.
-let pattern = "";
-let mode: [`Include, `Exclude] = `Include;
+let mut pattern = "";
+let mut mode: [`Include, `Exclude] = `Include;
 
 let tbl: Table = select str::len(pattern) {
     0 =&gt; raw_tbl,
@@ -662,7 +662,7 @@ let tbl: Table = select str::len(pattern) {
 // so sort_by grows as the user clicks new columns — that's how multi-
 // column sort is demonstrated. The first click on a column that is
 // already sorted flips its direction; a second click removes it.
-let sort_by: Array&lt;SortBy&gt; = [];
+let mut sort_by: Array&lt;SortBy&gt; = [];
 
 let cycle_sort = |#column: string| on column {
     sort_by &lt;- select array::find(sort_by, |s| s.column == column) {
@@ -745,9 +745,13 @@ mod icon;
 // user input: Text, Toggle, Combo, Spin. Each cell is published with
 // an #on_write handler so edits round-trip through netidx.
 
-// One host's four cells. A parameter is the cell's state: its
+// One host's four cells. Each mutable local holds the cell's state: its
 // #on_write writes it, and the publish republishes the new value.
 let publish_host = |#name: string, #enabled: bool, #zone: string, #cpu: f64, host: string| {
+    let mut name = name;
+    let mut enabled = enabled;
+    let mut zone = zone;
+    let mut cpu = cpu;
     let base = "/local/graphix/data_table_editable/[host]";
     net::publish(#on_write: |v: string| name &lt;- v, "[base]/name", name);
     net::publish(#on_write: |v: bool| enabled &lt;- v, "[base]/enabled", enabled);
@@ -800,7 +804,7 @@ let make_columns = |raw: Array&lt;string&gt;| array::map(raw, |name| select name
 let raw_tbl = net::list_table("/local/graphix/data_table_editable")$;
 let tbl = { rows: raw_tbl.rows, columns: make_columns(raw_tbl.columns) };
 
-let selection: Array&lt;string&gt; = [];
+let mut selection: Array&lt;string&gt; = [];
 
 let layout = column(
     #spacing: &amp;12.0,
@@ -858,7 +862,7 @@ net::publish("/local/graphix/data_table_calculated/r2/B", rv());
 
 let raw_tbl = net::list_table("/local/graphix/data_table_calculated")$;
 
-let data: Map&lt;string, Map&lt;string, i64&gt;&gt; = {};
+let mut data: Map&lt;string, Map&lt;string, i64&gt;&gt; = {};
 
 // Append a virtual `sum` column to the resolver-derived table. The
 // bare strings from `sys::net::list_table` continue to mean "Netidx-
@@ -923,7 +927,7 @@ mod icon;
 // on a sine-wave pattern staggered per row. The Sparkline column
 // accumulates the history and draws a rolling chart.
 let tick = time::timer(duration:1.s, true);
-let t = 0.;
+let mut t = 0.;
 t &lt;- tick ~ t + 1.;
 
 let cpu_1 = 50.0 + 40.0 * math::sin(t / 4.0);
@@ -992,7 +996,7 @@ net::publish("/local/graphix/data_table_virtual/nr0/score", rv());
 net::publish("/local/graphix/data_table_virtual/nr1/score", rv());
 net::publish("/local/graphix/data_table_virtual/nr2/score", rv());
 
-let score: Map&lt;string, f64&gt; = {};
+let mut score: Map&lt;string, f64&gt; = {};
 
 let tbl = {
     let raw = net::list_table("/local/graphix/data_table_virtual")$;
@@ -1083,13 +1087,14 @@ mod icon;
 // * Selection echoed in the footer
 
 let tick = time::timer(duration:1.s, true);
-let t = 0.;
+let mut t = 0.;
 t &lt;- tick ~ t + 1.;
 
 type State = [`Healthy, `Degraded, `Down];
 
 // Publish a fleet of 1024 services. state is writable (Combo).
 let svc = |#state:State, #cpu:f64, #uptime:f64, #name:string| {
+    let mut state = state;
     net::publish(
         #on_write: |v: State| state &lt;- v,
         "/local/graphix/data_table_dashboard/[name]/state",
@@ -1114,7 +1119,7 @@ array::init(1024, |i| svc(
     #cpu:rn(0., 30.) + rn(1., 5.) * math::sin((t + rn(0., 5.)) / rn(1., 5.))
 ));
 
-let last_action = "";
+let mut last_action = "";
 
 // Map the resolver-derived columns array. Bare-string entries
 // (anything we don't recognize) pass through as default Text columns;
@@ -1156,7 +1161,7 @@ let make_columns = |raw: Array&lt;string&gt;| array::map(raw, |name| select name
 
 // Caller-side filter: apply the regex to the Table's rows, then
 // rewrap with the column specs.
-let pattern = "";
+let mut pattern = "";
 let tbl: Table = {
     let raw = net::list_table("/local/graphix/data_table_dashboard")$;
     let rows = select str::len(pattern) {
@@ -1172,12 +1177,12 @@ let tbl: Table = {
     { rows, columns: make_columns(raw.columns) }
 };
 
-let sort_col = "state";
-let sort_dir: SortDirection = `Ascending;
+let mut sort_col = "state";
+let mut sort_dir: SortDirection = `Ascending;
 let sort_by: Array&lt;SortBy&gt; = [{ column: sort_col, direction: sort_dir }];
 
 // Selection + footer
-let selection: Array&lt;string&gt; = [];
+let mut selection: Array&lt;string&gt; = [];
 
 let controls = row(
     #spacing: &amp;10.0,

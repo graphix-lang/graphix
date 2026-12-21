@@ -361,11 +361,10 @@ impl Select {
                 top_id,
                 body.pos,
                 body.ori.clone(),
+                &inputs,
             )
             .at(&pattern_site(pat, body))
             .at(&spec)?;
-            pat.structure_predicate
-                .ids(&mut |id| ctx.env.mark_pattern_bind(id, inputs.clone()));
             let n = super::prune::Prune::compile(ctx, |ctx| {
                 compile_sink(ctx, flags | CFlag::InArm, body.clone(), &scope, top_id)
             })

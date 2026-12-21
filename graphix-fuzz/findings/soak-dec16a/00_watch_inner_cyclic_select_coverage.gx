@@ -1,2 +1,2 @@
 // watch_inner registers a select use before applying it to existing lower bounds so re-entrant writes to the scrutinee are routed and covered.
-{ let a = { let f = |#d = [1, 2], z: i64| d; f(0) }; select a { [x, y, tl..] => { a <- x; [x, y] }, _ => never() } }
+{ let mut a = { let f = |#d = [1, 2], z: i64| d; f(0) }; select a { [x, y, tl..] => { a <- x; [x, y] }, _ => never() } }

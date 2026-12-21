@@ -68,7 +68,7 @@
 // anything useful about it (it also names `sys::time`, which
 // `oracle_tier` excludes — correctly, here).
 let clk = sys::time::timer(duration:0.001s, true);
-let x = i64:0;
+let mut x = i64:0;
 x <- clk ~ (x + i64:1);
 let d = (i64:10 /? (x - x))$;
 let s = d + i64:1;

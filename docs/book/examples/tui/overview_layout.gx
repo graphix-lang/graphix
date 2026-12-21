@@ -5,7 +5,7 @@ use tui::{
   text::text
 };
 
-let selected_pane = 0;
+let mut selected_pane = 0;
 
 let handle_event = |e: Event| on_press(e, |k| on k {
     select k.code {

@@ -28,7 +28,7 @@ run!(
     shared_cell_declared_tvar_outer_write_refused,
     r#"{
     let n: [i64, null] = null;
-    let st = never();
+    let mut st = never();
     let h = |x: 'a, y: 'a| -> 'a { st <- y; st };
     let g = |v: i64| v + 1;
     h(g(h(1, 1)), n)
@@ -41,7 +41,7 @@ run!(
     shared_cell_unannotated_outer_write_refused,
     r#"{
     let n: [i64, null] = null;
-    let st = never();
+    let mut st = never();
     let h = |x, y| { st <- y; st };
     let g = |v: i64| v + 1;
     h(g(h(1, 1)), n)
@@ -72,7 +72,7 @@ run!(
     let n: [i64, null] = null;
     let g: fn(q: i64) -> i64 = |q: i64| q;
     let f = |x: 'a, y: 'a| -> 'a x;
-    let st = never();
+    let mut st = never();
     let h = |q| { st <- q; st };
     let r = f((1, h), (n, g));
     st <- "s";
@@ -88,7 +88,7 @@ run!(
     let n: [i64, null] = null;
     let g: fn(q: i64) -> i64 = |q: i64| q;
     let f = |x: 'a, y: 'a| -> 'a x;
-    let st = never();
+    let mut st = never();
     let h = |q| { st <- q; st };
     let r = f((h, 1), (g, n));
     st <- "s";
@@ -173,7 +173,7 @@ run!(
     any_arm_written_tvar_deciding_ref_refused,
     r#"{
     let f = |x: Any| select x { ('a, i64) as (r, n) => { *r <- n + 1; 0 }, _ => 0 };
-    let s = "str";
+    let mut s = "str";
     let v: Any = (&mut s, 1);
     f(v)
 }"#,
@@ -272,7 +272,7 @@ run!(
     let ev = select c { 2 => 10, _ => never() };
     let go = select c { 1 => null, 5 => null, _ => never() };
     let r = seq go { let s = live(ev) ~ 7; s };
-    let runs = 0;
+    let mut runs = 0;
     runs <- r ~ runs + 1;
     let out = select c { 9 => runs, _ => never() };
     out
@@ -288,7 +288,7 @@ run!(
     let go = select c { 1 => null, 5 => null, _ => never() };
     let w = |e: i64| (e ~! 7) + 1;
     let r = seq go { w(live(ev)) };
-    let runs = 0;
+    let mut runs = 0;
     runs <- r ~ runs + 1;
     select c { 9 => runs, _ => never() }
 }"#,
@@ -302,9 +302,9 @@ run!(
     any_outside_arm_stands_bottom_on_moved_bottom,
     r#"{
     let clk = array::iter([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
-    let opt: [i64, null] = 5;
+    let mut opt: [i64, null] = 5;
     opt <- select clk { 3 => null, _ => never() };
-    let sel = 0;
+    let mut sel = 0;
     sel <- filter(clk, |c| c % 4 == 1) ~ (1 - sel);
     let r = select sel { 0 => &(opt$ + 1), _ => &(opt$ + 100) };
     let holder = once(r);
@@ -590,15 +590,15 @@ run!(
 run!(
     place_ref_is_quiet_on_first_entry_and_quiet_wake_retarget,
     r#"{
-    let n = 0;
+    let mut n = 0;
     n <- select n { k if k < 6 => k + 1, _ => never() };
-    let b = 1;
+    let mut b = 1;
     b <- select n { 2 => 3, _ => never() };
     let src = [10, 20, 30];
     let st = {p: 1, q: 2};
     let x = 7;
-    let e1 = 0; let e2 = 0; let e3 = 0; let e4 = 0; let w = -1;
-    let k1 = 0; let k2 = 0; let v = -1;
+    let mut e1 = 0; let mut e2 = 0; let mut e3 = 0; let mut e4 = 0; let mut w = -1;
+    let mut k1 = 0; let mut k2 = 0; let mut v = -1;
     select 5 {
         kk if n > 2 => {
             let r1 = &src[0];
@@ -632,14 +632,14 @@ run!(
     moving_place_ref_updates_value_quietly_at_wake,
     r#"{
     let clk = array::iter([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
-    let n = 0;
+    let mut n = 0;
     n <- filter(clk, |c| c % 2 == 0) ~ (n + 1);
-    let sel = 0;
+    let mut sel = 0;
     sel <- filter(clk, |c| c % 4 == 1) ~ (1 - sel);
     let arr = [10, 20, 30];
-    let w = 0;
+    let mut w = 0;
     let a = select sel { 0 => { let r = &arr[n % 3]; w <- *r; *r }, _ => -1 };
-    let a6 = -1;
+    let mut a6 = -1;
     a6 <- select clk { 6 => a, _ => never() };
     select clk { 7 => (a6, w), _ => never() }
 }"#,
@@ -654,9 +654,9 @@ run!(
     let c = array::iter([0, 1, 2, 3, 4, 5]);
     let x = 10;
     let y = 20;
-    let which = 0;
+    let mut which = 0;
     which <- select c { 0 => 1, _ => never() };
-    let h = never();
+    let mut h = never();
     h <- once(select c % 2 == 0 {
         true => { let t = select which { 0 => &x, _ => &y }; &t },
         false => never()
@@ -676,10 +676,10 @@ run!(
     r#"{
     let c = array::iter([0, 1, 2, 3, 4, 5]);
     let a = [10, 20, 30];
-    let i = 0;
+    let mut i = 0;
     i <- select c { 0 => 1, 2 => 9, _ => never() };
     let r = &a[i];
-    let h = never();
+    let mut h = never();
     h <- once(r);
     let v = *h;
     let w = *r;
@@ -727,7 +727,7 @@ run!(
 run!(
     written_sibling_in_literal_destructure_keeps_unwritten_lambda_generic,
     r#"{
-    let (f, n) = (|x| x + x, 1);
+    let mut (f, n) = (|x| x + x, 1);
     n <- 2;
     (f(1), f(1.5))
 }"#,
@@ -738,7 +738,7 @@ run!(
 run!(
     glob_written_sibling_does_not_generalize_through_closure,
     r#"{
-    let (f, g) = (|x| x + x, |y| y);
+    let mut (f, g) = (|x| x + x, |y| y);
     let h = || g;
     { use str; g <- |x: i64| x + 1 };
     (f(1), f(1.5), h()("s"))
@@ -750,7 +750,7 @@ run!(
 run!(
     glob_written_single_lambda_does_not_generalize_through_closure,
     r#"{
-    let g = |y| y;
+    let mut g = |y| y;
     let h = || g;
     { use str; g <- |x: i64| x + 1 };
     h()("s")
@@ -779,7 +779,7 @@ run!(
     r#"{
     let n = array::iter([0, 1, 2, 3, 4]);
     let b = n * 2;
-    let p: &i64 = never();
+    let mut p: &i64 = never();
     let ys = array::map([1], |x| select x { v => v + *p });
     p <- once(&b);
     select n { 4 => ys, _ => never() }
@@ -792,7 +792,7 @@ run!(
 run!(
     moved_callback_rebinds_pure_map_under_prune,
     r#"{
-    let n = 0;
+    let mut n = 0;
     n <- select n { k if k < 4 => k + 1, _ => never() };
     let sel = uniq(select n { 0 => 0, 1 => 1, 2 => 1, _ => 0 });
     let k = uniq(select n < 2 { true => 0, false => 1 });
@@ -814,7 +814,7 @@ run!(
 run!(
     moved_callback_rebinds_stateful_map_under_prune,
     r#"{
-    let n = 0;
+    let mut n = 0;
     n <- select n { k if k < 4 => k + 1, _ => never() };
     let sel = uniq(select n { 0 => 0, 1 => 1, 2 => 1, _ => 0 });
     let k = uniq(select n < 2 { true => 0, false => 1 });
@@ -837,9 +837,9 @@ run!(
 run!(
     callback_rebound_while_source_bottom_redecides_order,
     r#"{
-    let n = 0;
+    let mut n = 0;
     n <- select n { k if k < 36 => k + 1, _ => never() };
-    let got: Array<i64> = [];
+    let mut got: Array<i64> = [];
     let pop = select n { k if k >= 6 && (k % 2 == 0) => k ~ true, _ => never() };
     let q = queuefn(#clock: pop, |x: i64| -> i64 { got <- x ~ array::push(got, x); x });
     let g1 = |x: i64| -> i64 x + count(x);
@@ -1312,12 +1312,12 @@ async fn redeclared_constructor_trait_impl_with_kept_impl_succeeds() -> Result<(
 run!(
     tentative_guard_bind_does_not_leak_late_above_select,
     r#"{
-    let i = 0;
+    let mut i = 0;
     i <- filter(i + 1, |v| v < 7);
     let x = select i { 1 => 10, 2 => 3, 3 => 4, 4 => 20, _ => 0 };
-    let f: fn(a: i64) -> i64 = |a: i64| -> i64 a;
+    let mut f: fn(a: i64) -> i64 = |a: i64| -> i64 a;
     let out = f(0);
-    let log: Array<i64> = [];
+    let mut log: Array<i64> = [];
     log <- out ~ array::push(log, out);
     let s = select x {
         n if n > 5 => {
@@ -1336,7 +1336,7 @@ run!(
     r#"{
     let step = array::iter([0, 1, 2, 3, 4]);
     let v = select step { 0 => 20, 1 => 5, 2 => 6, 3 => 30, _ => 7 };
-    let f: fn() -> i64 = never();
+    let mut f: fn() -> i64 = never();
     let r = f();
     let c = count(r);
     let s = select v {
@@ -1359,7 +1359,7 @@ async fn tentative_guard_bind_does_not_fire_earlier_root() -> Result<()> {
         let r1 = ctx
             .rt
             .compile(literal!(
-                "let f: fn() -> i64 = never(); let r = f(); let c = count(r); let done = false; select done { true => (r, c), false => never() }"
+                "let mut f: fn() -> i64 = never(); let r = f(); let c = count(r); let mut done = false; select done { true => (r, c), false => never() }"
             ))
             .await?;
         let out_id = r1.exprs.last().unwrap().id;
@@ -1462,7 +1462,7 @@ run!(
     default_with_generic_writer_to_never_builds,
     r#"{
     let w = |#d = {
-        let last = never();
+        let mut last = never();
         let note = |z| { last <- z; z };
         (note(3), last)
     }, x: i64| (x, d);
@@ -1592,13 +1592,13 @@ run!(
     guarded_select_over_standing_array_tracks_guard_and_scrutinee_changes,
     r#"{
     let c = array::iter([0, 1, 2, 3, 4, 5]);
-    let big: Array<[i64, string]> = [10, 20, 30];
+    let mut big: Array<[i64, string]> = [10, 20, 30];
     big <- select c {
         2 => ["a", "b"],
         4 => [40, 50],
         _ => never()
     };
-    let ok = true;
+    let mut ok = true;
     ok <- select c { 0 => false, 2 => true, _ => never() };
     let r = select big {
         Array<i64> as [h, ..] if ok => h + c,
@@ -1622,7 +1622,7 @@ async fn constant_arm_deref_write_and_birth_wording_warnings() -> Result<()> {
     for (src, warning) in [
         (
             literal!(
-                "{ let r = 0; let mr = &mut r; let x = 0; select x { 0 => *mr <- 6, _ => never() } }"
+                "{ let mut r = 0; let mr = &mut r; let x = 0; select x { 0 => *mr <- 6, _ => never() } }"
             ),
             "this write reads no variable",
         ),
@@ -1681,12 +1681,12 @@ run!(
 run!(
     seq_step_learns_new_external_ref_when_callee_rebinds,
     r#"{
-    let c = 0;
+    let mut c = 0;
     c <- select c { n if n < 10 => n + 1, _ => never() };
-    let z = 10;
+    let mut z = 10;
     let k = |x: i64| x + 1;
     let h = |x: i64| x + z;
-    let f = k;
+    let mut f = k;
     let wrap = |v: i64| f(v);
     f <- select c { 2 => h, _ => never() };
     z <- select c { 5 => 100, _ => never() };
@@ -1704,7 +1704,7 @@ run!(
 run!(
     chained_same_cycle_seq_runs_repeatedly_with_carried_lets,
     r#"{
-    let i = 0;
+    let mut i = 0;
     let r = seq let t = i {
         let a0 = t + 1;
         let a1 = a0 + 1;
@@ -1726,7 +1726,7 @@ run!(
     same_cycle_seq_handoff_before_await_does_not_double_fire,
     r#"{
     let trig = array::iter([1, 2, 3]);
-    let ticks = 10;
+    let mut ticks = 10;
     ticks <- select ticks { n if n < 200 => n + 10, _ => never() };
     let r = seqq trig {
         let a = trig + 1;
@@ -1746,7 +1746,7 @@ run!(
     raise_arm_leaves_select_decided,
     r#"{
     let x = array::iter([1, 2, 3, 4]);
-    let seen: Array<i64> = [];
+    let mut seen: Array<i64> = [];
     let v = {
         catch(e) seen <- e ~ array::push(seen, 1);
         select x { 2 => error(`E(x))?, _ => x }
@@ -1836,7 +1836,7 @@ async fn interrupted_cycle_performs_no_later_writes() -> Result<()> {
             let rec f = |n: i64| -> i64 select n { 0 => 0, _ => 1 + f(n - 1) };
             let i = array::iter([1, 2, 3]);
             let d = select i { 3 => 100000, _ => 5 };
-            let last = 0;
+            let mut last = 0;
             let big = f(d);
             last <- i;
             (i, big, last)
@@ -1874,7 +1874,7 @@ async fn interrupted_cycle_performs_no_later_writes() -> Result<()> {
 run!(
     rigid_write_mismatch_suggests_any_not_quantifier,
     r#"{
-    let y: i64 = 0;
+    let mut y: i64 = 0;
     let f = 'a: Any |x: 'a| -> 'a { y <- x; x };
     f(1)
 }"#,
@@ -1885,7 +1885,7 @@ run!(
 run!(
     rigid_write_mismatch_any_twin_runs,
     r#"{
-    let y: Any = 0;
+    let mut y: Any = 0;
     let f = 'a: Any |x: 'a| -> 'a { y <- x; x };
     let r = f(1);
     select y { 0 => never(), v => (r, v) }
@@ -1897,7 +1897,7 @@ run!(
 run!(
     rigid_write_mismatch_bounded_suggests_writable_bound,
     r#"{
-    let y: i64 = 0;
+    let mut y: i64 = 0;
     let f = 'a: [i64, string] |x: 'a| -> 'a { y <- x; x };
     f(1)
 }"#,
@@ -1908,7 +1908,7 @@ run!(
 run!(
     rigid_write_mismatch_bounded_twin_runs,
     r#"{
-    let y: [i64, string] = 0;
+    let mut y: [i64, string] = 0;
     let f = 'a: [i64, string] |x: 'a| -> 'a { y <- x; x };
     let r = f("ok");
     select y { 0 => never(), v => (r, v) }
@@ -1923,7 +1923,7 @@ run!(
     decided_abstract_write_mismatch_suggests_union_of_apps,
     r#"{
     type B<'p> = Abstract<'p>;
-    let b: B<i64> = B(1);
+    let mut b: B<i64> = B(1);
     let c: B<string> = B("s");
     b <- c;
     0
@@ -1936,7 +1936,7 @@ run!(
     decided_abstract_write_mismatch_declared_union_runs,
     r#"{
     type B<'p> = Abstract<'p>;
-    let b: [B<i64>, B<string>] = B(1);
+    let mut b: [B<i64>, B<string>] = B(1);
     let c: B<string> = B("s");
     b <- c;
     select b { B<string> as B(s) => s, B<i64> as _ => never() }
@@ -1952,12 +1952,12 @@ async fn consumer_decided_write_refusal_offers_no_broken_declaration() -> Result
     let ctx = TestCtx::start(config(tx, &TEST_REGISTER, vec![], |_| ())?).await?;
     for src in [
         literal!(
-            "{ let f = 'a: &mut [i64, null] |v: 'a| v; let z = never(); let r = f(&mut z); z <- \"hello\"; *r }"
+            "{ let f = 'a: &mut [i64, null] |v: 'a| v; let mut z = never(); let r = f(&mut z); z <- \"hello\"; *r }"
         ),
         literal!(
-            "{ let f = 'a: [(i64, i64), (string, string)] |v: 'a| v; let z = never(); let r = f((z, 1)); z <- 2.5; r }"
+            "{ let f = 'a: [(i64, i64), (string, string)] |v: 'a| v; let mut z = never(); let r = f((z, 1)); z <- 2.5; r }"
         ),
-        literal!("{ let x = never(); let y = x + 1; x <- \"s\"; y }"),
+        literal!("{ let mut x = never(); let y = x + 1; x <- \"s\"; y }"),
     ] {
         let err = format!("{:#}", ctx.rt.compile(src).await.unwrap_err());
         assert!(
@@ -2104,7 +2104,7 @@ val same: fn(a: &i64) -> bool;
 val set_x: fn(v: i64) -> null;
 "#,
     "/test/m.gx" => r#"
-let x = 5;
+let mut x = 5;
 let r = &x;
 let same = |a: &i64| a == &x;
 let set_x = |v: i64| { x <- v; null }
@@ -2177,7 +2177,7 @@ run!(
     never_arm_with_always_raised_error_fuses,
     r#"{
     let x = array::iter([1, 2, 3]);
-    let n = 0;
+    let mut n = 0;
     let w = {
         catch(e) n <- e ~ n + 1;
         #[native] select x { 2 => never(error(`E(x))?), _ => x }
@@ -2192,7 +2192,7 @@ run!(
     never_arm_with_deferred_always_error_fuses,
     r#"{
     let x = array::iter([1, 2, 3]);
-    let n = 0;
+    let mut n = 0;
     let w = {
         catch(e) n <- e ~ n + 1;
         #[native] select x {
@@ -2412,10 +2412,10 @@ run!(
 run!(
     seq_derived_read_sees_own_write,
     r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 12 => n + 1, _ => never() };
     let go = select step { 2 => step, _ => never() };
-    let a = 0;
+    let mut a = 0;
     let f = || a * 2;
     let b = f();
     let c = b + 1;
@@ -2427,16 +2427,16 @@ run!(
 run!(
     seq_until_derived_binding_completes,
     r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 12 => n + 1, _ => never() };
     let go = select step { 2 => step, _ => never() };
-    let busy = true;
+    let mut busy = true;
     let idle = !busy;
     let a = seq go { busy <- false; until !busy; 1 };
     let b = seq go { busy <- false; until idle; 2 };
-    let av = 0;
+    let mut av = 0;
     av <- a;
-    let bv = 0;
+    let mut bv = 0;
     bv <- b;
     select step { 12 => (av, bv), _ => never() }
 }"#,
@@ -2446,11 +2446,11 @@ run!(
 run!(
     seqq_derived_capture_live_on_write,
     r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 12 => n + 1, _ => never() };
     let go = select step { 1 => step, _ => never() };
     let nxt = step >= 5;
-    let a = 0;
+    let mut a = 0;
     let b = a * 2;
     seqq go { a <- 5; until live(nxt); let d = b; let g = a; [d, g] }
 }"#,
@@ -2463,7 +2463,7 @@ run!(
 run!(
     seqq_dynamic_struct_call_keeps_captures,
     r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 16 => n + 1, _ => never() };
     let go = select step { 1 | 2 => step, _ => never() };
     let x = step * 10;
@@ -2484,10 +2484,10 @@ run!(
     r#"{
     let b = true;
     let g = select b { true => |x: i64| x + 1, false => |x: i64| x + 2 };
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 16 => n + 1, _ => never() };
     let go = select step { 1 | 2 | 3 => step, _ => never() };
-    let k = 0;
+    let mut k = 0;
     k <- go ~ k + 10;
     let ready = step >= 8;
     let out = seqq go {
@@ -2505,10 +2505,10 @@ run!(
     r#"{
     type W = Abstract<i64>;
     impl Display for W { let fmt = |w| "W" };
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 16 => n + 1, _ => never() };
     let go = select step { 1 | 2 => step, _ => never() };
-    let x = 0;
+    let mut x = 0;
     x <- go ~ x + 10;
     let unused_writer = |v: i64| { x <- v; 0 };
     let ready = step >= 8;
@@ -2526,12 +2526,12 @@ run!(
 run!(
     seqq_dynamic_call_taints_only_lambda_written_captures,
     r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 16 => n + 1, _ => never() };
     let go = select step { 1 | 2 => step, _ => never() };
-    let a = 0;
+    let mut a = 0;
     let derived = a * 2;
-    let z = 0;
+    let mut z = 0;
     z <- go ~ z + 10;
     let writer = |v: i64| { a <- v; v };
     let h = {f: writer};
@@ -2549,12 +2549,12 @@ run!(
 run!(
     seq_step_local_bind_not_expanded_after_sleep,
     r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 12 => n + 1, _ => never() };
     let go = select step { 1 => step, _ => never() };
-    let a = 1;
+    let mut a = 1;
     let r_snap = seq go { let snap = a * 2; a <- 5; (snap, step) };
-    let a2 = 1;
+    let mut a2 = 1;
     let r_lit = seq go { let snap = 2; a2 <- 5; (snap, step) };
     (r_snap, r_lit)
 }"#,
@@ -2564,11 +2564,11 @@ run!(
 run!(
     seqq_dynamic_call_does_not_leak_seq_local_into_outer_write,
     r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 16 => n + 1, _ => never() };
     let go = select step { 1 | 2 => step, _ => never() };
-    let a = 0;
-    let z = 0;
+    let mut a = 0;
+    let mut z = 0;
     z <- go ~ z + 10;
     let writer = |v: i64| {
         let _ = seq v { let a = 1; a };
@@ -2590,12 +2590,12 @@ run!(
 #[tokio::test]
 async fn bind_reads_survives_warm_image_round_trip() -> Result<()> {
     let prog = r#"
-let step = 0;
+let mut step = 0;
 step <- select step { n if n < 12 => n + 1, _ => never() };
-let a = 0;
+let mut a = 0;
 let b = a * 2;
 let run_seq = |g: i64| seq g { a <- 5; let d = b; [d, a] };
-let fv: fn(g: i64) -> Array<i64> = never();
+let mut fv: fn(g: i64) -> Array<i64> = never();
 fv <- select step { 2 => step ~ run_seq, _ => never() };
 let go = select step { 3 => step, _ => never() };
 fv(go)
@@ -2677,11 +2677,11 @@ fv(go)
 run!(
     seq_step_fn_write_while_pending_reissues_on_replacement,
     r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 24 => n + 1, _ => never() };
     let slow1 = |x: i64| seq x { until live(step) >= x + 4; x };
     let slow2 = |x: i64| seq x { until live(step) >= x + 6; x + 1000 };
-    let fv = slow1;
+    let mut fv = slow1;
     fv <- select step { 2 => step ~ slow2, _ => never() };
     let go = select step { 1 => step, 12 => step, _ => never() };
     let r = seq go { let a = fv(go); a + 1 };
@@ -2693,7 +2693,7 @@ run!(
 run!(
     seq_step_dynamic_module_reload_while_pending_reissues,
     r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 30 => n + 1, _ => never() };
     let ver = select step { 0 | 1 => 0, _ => 1 };
     let st = mod foo dynamic {
@@ -2711,11 +2711,11 @@ run!(
 run!(
     seq_step_fn_write_sync_replacement_while_pending_answers,
     r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 20 => n + 1, _ => never() };
     let slow1 = |x: i64| seq x { until live(step) >= x + 5; x };
     let fast2 = |x: i64| x + 500;
-    let fv = slow1;
+    let mut fv = slow1;
     fv <- select step { 2 => step ~ fast2, _ => never() };
     let go = select step { 1 => step, 10 => step, _ => never() };
     let r = seq go { let a = fv(go); a + 1 };
@@ -2727,12 +2727,12 @@ run!(
 run!(
     seq_step_fn_repeated_overwrite_while_pending_reissues,
     r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 24 => n + 1, _ => never() };
     let slow1 = |x: i64| seq x { until live(step) >= x + 5; x };
     let slow2 = |x: i64| seq x { until live(step) >= x + 6; x + 1000 };
     let slow3 = |x: i64| seq x { until live(step) >= x + 7; x + 2000 };
-    let fv = slow1;
+    let mut fv = slow1;
     fv <- select step { 2 => step ~ slow2, 3 => step ~ slow3, _ => never() };
     let go = select step { 1 => step, 12 => step, _ => never() };
     let r = seq go { let a = fv(go); a + 1 };
@@ -2744,7 +2744,7 @@ run!(
 run!(
     seq_step_fn_bottom_then_same_fn_returns_while_pending_reissues,
     r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 24 => n + 1, _ => never() };
     let slow1 = |x: i64| seq x { until live(step) >= x + 5; x + 100 };
     let fv = select step { 2 => never(), _ => slow1 };
@@ -2762,9 +2762,9 @@ run!(
 run!(
     seq_step_callee_pair_of_seqs_resets_slow_result_on_birth,
     r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 40 => n + 1, _ => never() };
-    let go = 0;
+    let mut go = 0;
     go <- select step { 1 | 10 | 20 => step, _ => never() };
     let pair = |x: i64| (seq x { until live(step) > x + 4; x * 2 }, seq x { x * 3 });
     let r = seq go { let p = pair(go); p };
@@ -2776,9 +2776,9 @@ run!(
 run!(
     seq_step_collection_callback_seq_resets_result_on_birth,
     r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 40 => n + 1, _ => never() };
-    let go = 0;
+    let mut go = 0;
     go <- select step { 10 | 20 => step, _ => never() };
     let r = seq go {
         let xs = array::map([go, go + 1], |x| seq x { until live(step) > x + 2; x * 2 });
@@ -2797,14 +2797,14 @@ run!(
     banked_sample_drops_debt_on_sleep_and_does_not_pay_at_wake,
     r#"{
     let clk = array::iter([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
-    let late_asleep = never<i64>();
+    let mut late_asleep = never<i64>();
     late_asleep <- select clk { 3 => 42, _ => never() };
-    let late_after = never<i64>();
+    let mut late_after = never<i64>();
     late_after <- select clk { 7 => 99, _ => never() };
-    let is_on = true;
+    let mut is_on = true;
     is_on <- select clk { 1 => false, 5 => true, _ => never() };
-    let w1 = 0;
-    let w2 = 0;
+    let mut w1 = 0;
+    let mut w2 = 0;
     let cw1 = count(w1);
     let cw2 = count(w2);
     let _ = select is_on {
@@ -2824,14 +2824,14 @@ run!(
     banked_sample_does_not_pay_on_moved_arrival_outside_arm,
     r#"{
     let clk = array::iter(array::init(12, |i| i));
-    let late = never<i64>();
+    let mut late = never<i64>();
     late <- select clk { 3 => 42, 9 => 100, _ => never() };
-    let sel = 0;
+    let mut sel = 0;
     sel <- select clk { 1 => 1, 5 => 0, _ => never() };
     let r = select sel { 0 => &(late + 1), _ => &(late + 100) };
     let holder = once(r);
     let s = once(clk) ~ *holder;
-    let w = 0;
+    let mut w = 0;
     w <- s;
     let cw = count(w);
     let snap = select clk { 7 | 11 => (w, cw), _ => never() };
@@ -2843,12 +2843,12 @@ run!(
 run!(
     banked_sample_outside_arm_via_closure_not_paid_by_wake,
     r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 10 => n + 1, _ => never() };
     let is_on = select step { 0 | 1 | 7 | 8 | 9 => true, _ => false };
-    let src: i64 = never();
+    let mut src: i64 = never();
     src <- select step { 4 => 100, _ => never() };
-    let h: fn(a: i64) -> i64 = never();
+    let mut h: fn(a: i64) -> i64 = never();
     let _ = select is_on {
         true => { let y = src + 1; h <- once(is_on) ~ (|a: i64| a + y); count(is_on) },
         false => 0
@@ -2856,9 +2856,9 @@ run!(
     let e = select step { 3 => step, _ => never() };
     let s = e ~ h(1);
     let plain = h(1);
-    let writes = 0;
+    let mut writes = 0;
     writes <- s ~ writes + 1;
-    let pw = 0;
+    let mut pw = 0;
     pw <- plain ~ pw + 1;
     select step { 10 => (writes, pw), _ => never() }
 }"#,
@@ -2869,15 +2869,15 @@ run!(
     connect_deref_drops_pending_write_on_sleep,
     r#"{
     let clk = array::iter([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
-    let x = 0;
-    let y = 0;
+    let mut x = 0;
+    let mut y = 0;
     let cx = count(x);
     let cy = count(y);
-    let rx: &mut i64 = never();
+    let mut rx: &mut i64 = never();
     rx <- select clk { 3 => &mut x, _ => never() };
-    let ry: &mut i64 = never();
+    let mut ry: &mut i64 = never();
     ry <- select clk { 7 => &mut y, _ => never() };
-    let is_on = true;
+    let mut is_on = true;
     is_on <- select clk { 1 => false, 5 => true, _ => never() };
     let _ = select is_on {
         true => {
@@ -2899,14 +2899,14 @@ run!(
 run!(
     connect_deref_prearrival_write_unified_across_let_formal_and_select_never,
     r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { s if s < 8 => s + 1, _ => never() };
-    let a = 0;
-    let b = 0;
-    let c = 0;
-    let d = 0;
-    let ra = never<&mut i64>();
-    let rb = never<&mut i64>();
+    let mut a = 0;
+    let mut b = 0;
+    let mut c = 0;
+    let mut d = 0;
+    let mut ra = never<&mut i64>();
+    let mut rb = never<&mut i64>();
     ra <- select step { 3 => step ~ &mut a, _ => never() };
     rb <- select step { 3 => step ~ &mut b, _ => never() };
     let rc = select step { k if k >= 4 => k ~ &mut c, _ => never() };
@@ -2926,11 +2926,11 @@ run!(
 run!(
     connect_deref_post_arrival_bottom_still_drops_writes,
     r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { s if s < 10 => s + 1, _ => never() };
-    let x = 1;
-    let y = 1;
-    let k: [&mut i64, null] = &mut x;
+    let mut x = 1;
+    let mut y = 1;
+    let mut k: [&mut i64, null] = &mut x;
     k <- select step { 2 => null, 6 => &mut y, _ => never() };
     let wk = k$;
     *wk <- select step { 4 => 99, _ => never() };
@@ -2945,12 +2945,12 @@ run!(
 run!(
     ref_eq_and_ne_over_held_copy_tracks_moving_place,
     r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { s if s < 8 => s + 1, _ => never() };
     let a = [10, 20, 30];
-    let i = 0;
+    let mut i = 0;
     let r = &a[i];
-    let held: &i64 = never();
+    let mut held: &i64 = never();
     held <- once(r);
     i <- (select step { 3 => null, _ => never() }) ~ 2;
     let eq_copy = held == &a[0];
@@ -2965,17 +2965,17 @@ run!(
 run!(
     ref_eq_over_held_copy_recomputes_quietly_on_arm_wake,
     r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { s if s < 10 => s + 1, _ => never() };
     let a = [10, 20, 30];
-    let i = 0;
+    let mut i = 0;
     let r = &a[i];
-    let held: &i64 = never();
+    let mut held: &i64 = never();
     held <- once(r);
-    let is_on = true;
+    let mut is_on = true;
     is_on <- select step { 2 => false, 6 => true, _ => never() };
     i <- select step { 4 => 2, _ => never() };
-    let hits = 0;
+    let mut hits = 0;
     let res = select is_on {
         true => {
             let eq = held == &a[0];
@@ -2992,12 +2992,12 @@ run!(
 run!(
     ref_eq_does_not_fire_on_in_place_referent_write,
     r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { s if s < 8 => s + 1, _ => never() };
-    let a = [10, 20, 30];
+    let mut a = [10, 20, 30];
     let i = 0;
     let r = &a[i];
-    let held: &i64 = never();
+    let mut held: &i64 = never();
     held <- once(r);
     a <- select step { 3 => [99, 20, 30], _ => never() };
     let eq_live = r == &a[0];
@@ -3014,11 +3014,11 @@ run!(
 run!(
     ref_eq_before_byref_in_same_block_tracks_move,
     r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { s if s < 10 => s + 1, _ => never() };
     let a = [10, 20, 30];
-    let i = 0;
-    let held: &i64 = never();
+    let mut i = 0;
+    let mut held: &i64 = never();
     let eq_copy = held == &a[0];
     let hits = count(eq_copy);
     let r = &a[i];
@@ -3125,7 +3125,7 @@ run!(
     pure_core_ord_impl_reading_written_binding_refused,
     r#"{
     type K = Abstract<i64>;
-    let flip = false;
+    let mut flip = false;
     impl Ord for K {
         let cmp = |a, b| select (flip, a.0 < b.0, a.0 > b.0) {
             (false, true, _) => `Less,
@@ -3147,7 +3147,7 @@ run!(
     pure_core_eq_via_helper_reading_written_binding_refused,
     r#"{
     type K = Abstract<i64>;
-    let flip = false;
+    let mut flip = false;
     let norm = |x: i64| select flip { true => -x, false => x };
     impl Eq for K { let eq = |a, b| norm(a.0) == norm(b.0) };
     flip <- true;
@@ -3161,7 +3161,7 @@ run!(
 run!(
     pure_function_reading_written_binding_refused,
     r#"{
-    let bias = 0;
+    let mut bias = 0;
     #[pure]
     let f = |x: i64| x + bias;
     bias <- 1;
@@ -3176,7 +3176,7 @@ run!(
     pure_core_ord_impl_reading_binding_written_inside_later_lambda_refused,
     r#"{
     type C = Abstract<i64>;
-    let r = 1;
+    let mut r = 1;
     impl Ord for C {
         let cmp = |a, b| select (a.0 * r < b.0 * r, a.0 * r > b.0 * r) {
             (true, _) => `Less,
@@ -3195,7 +3195,7 @@ run!(
 run!(
     pure_fn_reading_binding_written_only_inside_another_lambda_refused,
     r#"{
-    let r = 1;
+    let mut r = 1;
     #[pure]
     let f = |x: i64| x + r;
     let w = |v: i64| { r <- v; v };
@@ -3221,7 +3221,7 @@ run!(
     pure_core_eq_impl_reading_derived_written_binding_refused,
     r#"{
     type C = Abstract<i64>;
-    let a = 0;
+    let mut a = 0;
     let b = a % 2;
     impl Eq for C { let eq = |x, y| (x.0 * b) == (y.0 * b) };
     a <- 1;
@@ -3236,7 +3236,7 @@ run!(
     pure_core_eq_impl_reading_deref_of_ref_refused,
     r#"{
     type C = Abstract<i64>;
-    let seed = 0;
+    let mut seed = 0;
     let r = &mut seed;
     impl Eq for C { let eq = |x, y| (x.0 * *r) == (y.0 * *r) };
     *r <- 1;
@@ -3253,7 +3253,7 @@ run!(
     type C = Abstract<i64>;
     let a = 0;
     let seed = 0;
-    let r_slot: &i64 = &seed;
+    let mut r_slot: &i64 = &seed;
     let r = r_slot;
     impl Ord for C {
         let cmp = |x, y| select (x.0 * *r, y.0 * *r) {
@@ -3317,7 +3317,7 @@ run!(
 run!(
     pure_fn_reading_select_bind_of_written_refused,
     r#"{
-    let a = 0;
+    let mut a = 0;
     let res = select a {
         n => {
             #[pure]
@@ -3336,7 +3336,7 @@ run!(
 run!(
     pure_fn_reading_catch_binder_refused,
     r#"{
-    let out: Any = null;
+    let mut out: Any = null;
     catch(e) {
         #[pure]
         let f = |x: i64| (x, e);
@@ -3368,7 +3368,7 @@ run!(
     r#"{
     type K = Abstract<i64>;
     impl Eq for K { let eq = |a, b| a.0 == b.0 };
-    let a = 0;
+    let mut a = 0;
     let eq = K(a) == K(2);
     #[pure]
     let f = |x: i64| (x == 1) == eq;
@@ -3505,7 +3505,7 @@ run!(
 run!(
     dynamic_sig_trait_default_uses_host_scope_and_survives_reload,
     r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { s if s < 6 => s + 1, _ => never() };
     let src = select step {
         0 => "type C = Abstract<i64>; impl Sh for C { let sh = |c| c.0 }; let mk = |x| C(x)",
@@ -3622,7 +3622,7 @@ async fn non_constant_collection_slot_constant_action_and_triggerless_seq_warnin
         ),
         (
             literal!(
-                "{ let out = 0; let xs = [1, 2]; array::map(xs, |x| { out <- 1; x }) }"
+                "{ let mut out = 0; let xs = [1, 2]; array::map(xs, |x| { out <- 1; x }) }"
             ),
             "this write reads no variable",
         ),
@@ -3779,7 +3779,7 @@ run!(
     ),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
-    "/test/m.gx" => "let k = |x| x; k <- |x| x; let g = |x| { k(x); x }; let f = |x| { g(x); x }"
+    "/test/m.gx" => "let mut k = |x| x; k <- |x| x; let g = |x| { k(x); x }; let f = |x| { g(x); x }"
 );
 
 run!(
@@ -3811,7 +3811,8 @@ run!(
     };
     array::group(out, |n, _| n == 3)
 }"#,
-    prints("[i64:11, i64:100, i64:51]")
+    refused("select pattern bindings are immutable");
+    FuseExpect::None
 );
 
 run!(
@@ -3828,13 +3829,14 @@ run!(
     };
     array::group(out, |n, _| n == 3)
 }"#,
-    prints("[i64:11, i64:-4, i64:51]")
+    refused("select pattern bindings are immutable");
+    FuseExpect::None
 );
 
 run!(
     lambda_default_writing_shadowed_outer_fn_compiles,
     r#"{
-    let f = |x| x;
+    let mut f = |x| x;
     let a = f(1);
     let g = |#f = { f <- |y: i64| y + 10; 0 }, z: i64| f + z;
     let b = g(5);
@@ -3878,7 +3880,7 @@ run!(
         sys::time::add_dur(duration:0.s, duration:30.m)$
     ];
     let h = |#d = array::map(a, |x| select x { i64 as n => n > 3, _ => x }), x: i64| d;
-    let hh = h;
+    let mut hh = h;
     hh <- h;
     hh(0)
 }"#,
@@ -3899,7 +3901,7 @@ run!(
     is(Value::I64(2)),
     "/test.gx" => "let f = |x: 'a| x; mod m; let result = f(1) + m::v",
     "/test/m.gxi" => "val v: i64",
-    "/test/m.gx" => "let w = 1; w <- 2; let v = w"
+    "/test/m.gx" => "let mut w = 1; w <- 2; let v = w"
 );
 
 run!(
@@ -3933,7 +3935,7 @@ run!(
         let f = |#d = ({
             let step = 0;
             let request = select step { 1 | 2 | 3 => step, _ => never() };
-            let capture = never<i64>();
+            let mut capture = never<i64>();
             capture <- select step { 6 => 22, _ => never() };
             seqq let value = request {
                 { let g = |a: i64| { let h = |b: i64| ((value, capture)); h(0) }; g(0) }

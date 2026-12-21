@@ -734,29 +734,29 @@ pub(crate) fn gen_on_twin_faulty(rng: &mut Rng, fault: Fault) -> String {
     let hand = hand_block(&block, fault, &mut 0);
     let mut code = format!(
         "{{
-  let c = 0;
+  let mut c = 0;
   c <- select c < {end} {{ true => c + 1, false => never() }};
   let k = {k};
   let j = {j};
   let x = c * 3 - 1;
-  let y = 0;
+  let mut y = 0;
   y <- select c % 4 {{ 0 => c, _ => never() }};
   let late = select c >= {late} {{ true => c - {late}, false => never() }};
   let r = &x;
   let h = |q: i64| q * 2 + y;
   let h2 = |p: i64, q: i64| p + count(q);
   let flg = false;
-  let ha = 0;
-  let hb = 0;
-  let ea = 0;
-  let eb = 0;
+  let mut ha = 0;
+  let mut hb = 0;
+  let mut ea = 0;
+  let mut eb = 0;
   let booma = || {{ ha <- 1; 99 }};
   let boomb = || {{ hb <- 1; 99 }};
 "
     );
     for side in ["a", "b"] {
         for i in 0..STATES {
-            let _ = writeln!(code, "  let {side}{i} = 0;");
+            let _ = writeln!(code, "  let mut {side}{i} = 0;");
         }
     }
     let _ = writeln!(
@@ -776,7 +776,7 @@ pub(crate) fn gen_on_twin_faulty(rng: &mut Rng, fault: Fault) -> String {
             );
             let _ = writeln!(
                 code,
-                "  let {t} = 0;\n  {t} <- {s} ~ ({t} * 31 + c * 7 + {s});"
+                "  let mut {t} = 0;\n  {t} <- {s} ~ ({t} * 31 + c * 7 + {s});"
             );
         }
         held.push(format!("ta{v} == tb{v}"));

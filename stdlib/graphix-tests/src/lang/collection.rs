@@ -464,7 +464,7 @@ run!(collection_returned_function_is_one_instance, r#"{
 async fn collection_is_quiet_on_a_stale_resize(mode: Mode) -> Result<()> {
     let (values, _) = run_delta(
         r#"{
-            let n = 0;
+            let mut n = 0;
             n <- select n { 8 => never(), v => v + 1 };
             let k = uniq(select n { 0 => 0, 1 => 0, 2 => 0, 3 => 2, _ => 2 });
             let s = uniq(select n { 0 => 1, 1 => 1, 2 => 0, 3 => 0, _ => 1 });
@@ -487,7 +487,7 @@ async fn collection_is_quiet_on_a_stale_resize(mode: Mode) -> Result<()> {
 async fn shrinking_slots_over_an_absent_callback(mode: Mode) -> Result<()> {
     let (values, _) = run_delta(
         r#"{
-            let n = 0;
+            let mut n = 0;
             n <- select n { 4 => never(), v => v + 1 };
             let xs = uniq(select n { 0 => [1, 2, 3], 1 => [1, 2, 3], _ => [1] });
             let f: fn(x: i64) -> [`Keep(i64), null] = never();
@@ -511,11 +511,11 @@ async fn shrinking_slots_over_an_absent_callback(mode: Mode) -> Result<()> {
 async fn slot_callback_capture_fires_only_when_delivered(mode: Mode) -> Result<()> {
     let (values, _) = run_delta(
         r#"{
-            let a = 0;
+            let mut a = 0;
             let mode = 0;
             let g = select mode { 0 => |x| a ~ x, _ => |x| x };
-            let n = 0;
-            let dummy = 0;
+            let mut n = 0;
+            let mut dummy = 0;
             n <- select n { k if k < 12 => k + 1, _ => never() };
             a <- select n { 2 => 5, 6 => 7, _ => never() };
             select n { 2 | 3 | 9 => { dummy <- n; array::map([n], g) }, _ => never() }
@@ -537,8 +537,8 @@ async fn bottom_source_runs_no_slot(mode: Mode) -> Result<()> {
     let (values, _) = run_delta(
         r#"{
             let t = array::iter([0, 1, 2]);
-            let phantom = 0;
-            let retained = 0;
+            let mut phantom = 0;
+            let mut retained = 0;
             let a = {
                 catch(e) phantom <- e ~ phantom + 1;
                 #[native] array::map(array::map([1, 2], |z| z + t), |x| {
@@ -571,8 +571,8 @@ async fn bottom_source_runs_no_slot(mode: Mode) -> Result<()> {
 async fn bottom_source_slots_are_owed_nothing_at_the_return(mode: Mode) -> Result<()> {
     let (values, _) = run_delta(
         r#"{
-            let a = 0;
-            let n = 0;
+            let mut a = 0;
+            let mut n = 0;
             n <- select n { k if k < 12 => k + 1, _ => never() };
             a <- select n { 1 => 5, 6 => 7, _ => never() };
             let xs = select n { 2 => [n], 9 => [n, n], _ => never() };
@@ -596,10 +596,10 @@ async fn bottom_source_slots_are_owed_nothing_at_the_return(mode: Mode) -> Resul
 async fn bottom_source_fresh_callee_is_owed_nothing(mode: Mode) -> Result<()> {
     let (values, _) = run_delta(
         r#"{
-            let a = 0;
-            let which = 0;
+            let mut a = 0;
+            let mut which = 0;
             let gd = select which { 0 => |x| x - 100, _ => |x| a ~ x };
-            let n = 0;
+            let mut n = 0;
             n <- select n { k if k < 8 => k + 1, _ => never() };
             a <- select n { 4 => 7, _ => never() };
             which <- select n { 4 => 1, _ => never() };
@@ -619,9 +619,9 @@ async fn bottom_source_fresh_callee_is_owed_nothing(mode: Mode) -> Result<()> {
 async fn bottom_source_fold_init_is_not_kept(mode: Mode) -> Result<()> {
     let (values, _) = run_delta(
         r#"{
-            let n = 0;
+            let mut n = 0;
             n <- select n { k if k < 6 => k + 1, _ => never() };
-            let i = 0;
+            let mut i = 0;
             i <- select n { 2 => 100, _ => never() };
             let xs = select n { 3 => never(), _ => [1] };
             array::fold(xs, i, |acc, x| acc ~ (acc + x))
@@ -984,8 +984,8 @@ run!(
     prints(r#"["a,b,c,d,e,f,g", "xyz!", true, f64:2.5, "ab", true, true, [u8:1, u16:2, u64:0]]"#),
     "/test.gx" => r#"
         let spec = [`U8(u8:1), `U16(u16:2)];
-        let x: u8 = never();
-        let y: u16 = never();
+        let mut x: u8 = never();
+        let mut y: u16 = never();
         let rest = buffer::decode(buffer::encode(spec), [<`U8(&mut x), `U16(&mut y)>])$;
         let result = (
             str::join(#sep: ",", "a", ["b", "c"], [<"d", "e">], {2 => "g", 1 => "f"}),
@@ -1070,7 +1070,7 @@ run!(
     a_walked_list_fold_follows_its_list,
     prints("[[[i64:0, i64:6, i64:6, i64:0], [i64:1, i64:6, i64:7, i64:6], [i64:2, i64:15, i64:17, i64:12], [i64:3, i64:0, i64:3, i64:18], [i64:4, i64:3, i64:7, i64:24], [i64:5, i64:3, i64:8, i64:30], [i64:6, i64:10, i64:16, i64:36], [i64:7, i64:10, i64:17, i64:42], [i64:8, i64:1, i64:9, i64:48], [i64:9, i64:1, i64:10, i64:54]], [[i64:0, i64:106], [i64:1, i64:106], [i64:2, i64:115], [i64:3, i64:100], [i64:6, i64:110], [i64:7, i64:110], [i64:8, i64:101], [i64:9, i64:101]]]"),
     "/test.gx" => r#"
-        let n = 0;
+        let mut n = 0;
         n <- select n { k if k < 9 => k + 1, _ => never() };
         let size = select n { 0 => 3, 1 => 3, 2 => 5, 3 => 0, 4 => 2, 5 => 2, 6 => 4, 7 => 4, _ => 1 };
         let l = list::init(size, |i| i + 1);
@@ -1140,12 +1140,12 @@ run!(
     pure_non_fusing_callback_reacts_to_rebind_and_captures,
     prints("[[[i64:0, i64:2, i64:6, i64:6], [i64:1, i64:1, i64:6, i64:7], [i64:2, i64:2, i64:0, i64:2], [i64:3, i64:2, i64:30, i64:33], [i64:4, i64:2, i64:9, i64:13], [i64:5, i64:2, i64:9, i64:14]], [[i64:0, i64:2], [i64:2, i64:1], [i64:3, i64:2], [i64:4, i64:2], [i64:5, i64:2]], i64:3]"),
     "/test.gx" => r#"
-        let n = 0;
+        let mut n = 0;
         n <- select n { k if k < 5 => k + 1, _ => never() };
         let words = ["a1", "b2", "a3", "c4"];
         let pat = select n { 0 => r"^a", 1 => r"^b", _ => r"[13]$" };
         let by_cap = array::filter(words, |s| re::is_match(#pat: pat, s)$);
-        let p = 0;
+        let mut p = 0;
         p <- select n { 0 => 1, 2 => 2, _ => never() };
         let pred: fn(s: string) -> bool = select p {
             0 => |s| re::is_match(#pat: r"^a", s)$,
@@ -1186,18 +1186,18 @@ run!(
     fold_fresh_slot_acc_stays_quiet_at_entry_and_wake,
     prints("[i64:1, i64:1, i64:3, i64:0, i64:0, i64:-1, i64:0, i64:0, i64:0, i64:0, i64:1, i64:0, i64:1, i64:4, i64:6]"),
     "/test.gx" => r#"
-        let n = 0;
+        let mut n = 0;
         n <- select n { k if k < 6 => k + 1, _ => never() };
-        let src = [1, 2];
+        let mut src = [1, 2];
         src <- select n { 2 => [1, 2, 3], _ => never() };
         let fixed = [1, 2];
-        let msrc = { "a" => 1, "c" => 3 };
+        let mut msrc = { "a" => 1, "c" => 3 };
         msrc <- select n { 2 => { "a" => 1, "b" => 2, "c" => 3 }, _ => never() };
         let mfixed = { "a" => 1, "b" => 2 };
-        let cf = 0; let cm = 0; let w = -1;
-        let gf = 0; let gm = 0; let v = -1;
-        let arm_pure = 0; let arm_state = 0; let arm_const = 0; let callee_c = 0;
-        let m_arm = 0; let m_wake = 0; let m_val = -1; let m_read = -1;
+        let mut cf = 0; let mut cm = 0; let mut w = -1;
+        let mut gf = 0; let mut gm = 0; let mut v = -1;
+        let mut arm_pure = 0; let mut arm_state = 0; let mut arm_const = 0; let mut callee_c = 0;
+        let mut m_arm = 0; let mut m_wake = 0; let mut m_val = -1; let mut m_read = -1;
         let sum = |a: Array<i64>| array::fold(a, 0, |acc: i64, x: i64| acc + x);
         let inc = |a: Array<i64>| array::map(a, |x: i64| x + 1);
         let msum = |m: Map<string, i64>| map::fold(m, 0, |acc: i64, x: i64| acc + x);
@@ -1245,7 +1245,7 @@ run!(
                 run_callee(fixed)
             }
         };
-        let raised = 0;
+        let mut raised = 0;
         let grew = {
             catch(e) raised <- e ~ raised + 1;
             let e0: [i64, Error<`E>] = error(`E);
@@ -1269,7 +1269,7 @@ run!(
     deferred_nested_collections_dispatch_and_fuse,
     prints("[[i64:0, i64:69, [i64:11, i64:12, i64:13], [i64:2, i64:3, i64:4]], [i64:1, i64:66, [i64:11, i64:12, i64:13], [i64:2, i64:4, i64:6]], [i64:2, i64:64, [i64:11, i64:14, i64:13], [i64:2, i64:4, i64:6]], [i64:3, i64:63, [i64:11, i64:12, i64:14], [i64:2, i64:4, i64:6]]]"),
     "/test.gx" => r#"
-        let k = 0;
+        let mut k = 0;
         k <- select k { n if n < 3 => n + 1, _ => never() };
         let fixed = [10, 20, 30];
         let rec countdown = |n: i64| -> i64 select n {
@@ -1305,14 +1305,14 @@ run!(
     fused_loop_result_cache_tracks_arms_captures_and_shapes,
     prints(r#"[[i64:0, [i64:101, i64:102, i64:103], [i64:2, i64:4], {"a" => i64:2, "b" => i64:3}, [i64:11, [i64:11, i64:6], "s:1,2,3,", i64:13], [[i64:2, i64:3], [i64:20, i64:30], [i64:1, i64:-1, i64:2, i64:-2, i64:3, i64:-3], i64:2, i64:200, [i64:1, i64:2, i64:3]], [i64:3, i64:3], i64:9, i64:1], [i64:1, [i64:101, i64:102, i64:103], [i64:2, i64:4], {"a" => i64:2, "b" => i64:3}, [i64:11, [i64:11, i64:6], "s:1,2,3,", i64:13], [[i64:2, i64:3], [i64:20, i64:30], [i64:1, i64:-1, i64:2, i64:-2, i64:3, i64:-3], i64:2, i64:200, [i64:1, i64:2, i64:3]], [i64:4, i64:4], i64:9, i64:2], [i64:2, [i64:101, i64:102, i64:103], [i64:2, i64:4], {"a" => i64:2, "b" => i64:3}, [i64:11, [i64:11, i64:6], "s:1,2,3,", i64:13], [[i64:2, i64:3], [i64:20, i64:30], [i64:1, i64:-1, i64:2, i64:-2, i64:3, i64:-3], i64:2, i64:200, [i64:1, i64:2, i64:3]], [i64:5, i64:5], i64:9, i64:3], [i64:3, [], [], {}, [i64:0, [i64:0, i64:0], "", null], [[], [], [], null, null, []], [i64:6, i64:6], i64:0, i64:4], [i64:4, [], [], {}, [i64:0, [i64:0, i64:0], "", null], [[], [], [], null, null, []], [i64:7, i64:7], i64:0, i64:5], [i64:5, [i64:210, i64:220], [i64:2, i64:4], {"a" => i64:2, "b" => i64:3}, [i64:35, [i64:35, i64:200], "s:10,20,", i64:70], [[i64:10, i64:20], [i64:100, i64:200], [i64:10, i64:-10, i64:20, i64:-20], i64:10, i64:1000, [i64:1, i64:2]], [i64:7, i64:7], i64:32, i64:6], [i64:6, [i64:210, i64:220], [i64:2, i64:4], {"a" => i64:2, "b" => i64:3}, [i64:35, [i64:35, i64:200], "s:10,20,", i64:30], [[i64:10, i64:20], [i64:100, i64:200], [i64:10, i64:-10, i64:20, i64:-20], i64:10, i64:1000, [i64:1, i64:2]], [i64:8, i64:8], i64:32, i64:7], [i64:7, [i64:210, i64:220], [i64:2, i64:4], {"a" => i64:2, "b" => i64:3}, [i64:80, [i64:80, i64:200], "s:10,20,", i64:30], [[i64:10, i64:20], [i64:100, i64:200], [i64:10, i64:-10, i64:20, i64:-20], i64:10, i64:1000, [i64:1, i64:2]], [i64:9, i64:9], i64:32, i64:8]]"#),
     "/test.gx" => r#"
-        let k = 0;
+        let mut k = 0;
         k <- select k { n if n < 7 => n + 1, _ => never() };
-        let xs = [1, 2, 3];
+        let mut xs = [1, 2, 3];
         xs <- select k { 4 => [10, 20], _ => never() };
-        let cap = 100;
+        let mut cap = 100;
         cap <- select k { 2 => 200, _ => never() };
         let opt_cap: i64 = select k { 3 => never(), 4 => never(), 5 => 50, _ => 10 };
-        let init_v = 5;
+        let mut init_v = 5;
         init_v <- select k { 6 => 50, _ => never() };
         let gated_xs: Array<i64> = select k { 3 => never(), _ => xs };
         let mode = select k { 3 => `B, 4 => `B, _ => `A };
@@ -1376,7 +1376,7 @@ run!(
     fused_loop_result_cache_handles_bottoms_keyed_maps_and_rebirth,
     prints(r#"[[[i64:0, [i64:11, i64:12, i64:13]], [i64:1, [i64:11, i64:12, i64:13]], [i64:4, [i64:11, i64:12, i64:13]], [i64:5, [i64:11, i64:12, i64:13]], [i64:6, [i64:11, i64:12, i64:13]]], [[i64:0, [i64:10, i64:20, i64:30]], [i64:1, [i64:10, i64:20, i64:30]], [i64:4, [i64:10, i64:20, i64:30]], [i64:5, [i64:10, i64:20, i64:30]], [i64:6, [i64:10, i64:20, i64:30]]], [[i64:0, {"a" => i64:3, "b" => i64:3}], [i64:1, {"a" => i64:4, "b" => i64:4}], [i64:2, {"a" => i64:5, "c" => i64:5}], [i64:3, {"c" => i64:6}], [i64:4, {"a" => i64:7, "c" => i64:7}], [i64:5, {"a" => i64:8, "c" => i64:8}], [i64:6, {"a" => i64:9, "c" => i64:9}]], [[i64:0, [i64:10, i64:20, i64:30]], [i64:2, [i64:10, i64:20, i64:30]], [i64:4, [i64:10, i64:20, i64:30]], [i64:6, [i64:10, i64:20, i64:30]]]]"#),
     "/test.gx" => r#"
-        let k = 0;
+        let mut k = 0;
         k <- select k { n if n < 6 => n + 1, _ => never() };
         let xs = [1, 2, 3];
         let opt_cap: i64 = select k { 2 => never(), 3 => never(), 4 => 10, _ => 10 };
@@ -1414,7 +1414,7 @@ run!(
     fused_loop_result_cache_disabled_under_tail_loop_caller,
     prints(r#"[[i64:0, i64:36, i64:36, i64:36], [i64:1, i64:36, i64:36, i64:36], [i64:2, i64:0, i64:0, i64:0], [i64:3, i64:36, i64:36, i64:36], [i64:4, i64:36, i64:36, i64:36]]"#),
     "/test.gx" => r#"
-        let k = 0;
+        let mut k = 0;
         k <- select k { n if n < 4 => n + 1, _ => never() };
         let xs = [1, 2, 3];
         let mode = select k { 2 => `B, _ => `A };
@@ -1476,7 +1476,7 @@ run!(
     is(Value::I64(0)),
     "/test.gx" => r#"
         let xs = [1];
-        let err: Error<Any> = never();
+        let mut err: Error<Any> = never();
         catch(e) err <- e;
         let f = |#a: string, #b: i64| -> i64 Collection::fold(xs, 0, |x, y| x);
         let _ = f(#a: "", #b: 0);
@@ -1507,7 +1507,7 @@ run!(
 run!(
     seq_step_reentry_constant_map_and_fold_complete,
     r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 24 => n + 1, _ => never() };
     let trig = select step { 1 => 1, 8 => 2, 16 => 3, _ => never() };
     let xs = [10, 20];
@@ -1515,7 +1515,7 @@ run!(
     let m = seq trig {
         let a = (array::map(live(xs), |_| 42), array::fold(live(xs), live(init0), |_, _| 99));
         let b = (array::map(live(xs), |_| {
-            let s = 0;
+            let mut s = 0;
             s <- select live(step) { 999 => 1, _ => never() };
             42
         }), live(init0));
@@ -1530,14 +1530,14 @@ run!(
 run!(
     seq_per_element_slot_resets_written_bottom_bind,
     r#"{
-    let clk = 0;
+    let mut clk = 0;
     clk <- select clk { n if n < 20 => n + 1, _ => never() };
     let trig = select clk { 0 => 1, 10 => 2, _ => never() };
     let xs = [10, 20];
     let out = seq trig {
         any(
             select live(clk) { 5 | 15 => 1, _ => never() } ~ array::map(live(xs), |x| {
-                let s = never();
+                let mut s = never();
                 s <- select live(clk) { 3 => x + 1, _ => never() };
                 s
             }),
@@ -1553,7 +1553,7 @@ run!(
     select_arm_wake_map_updates_moved_outer_capture,
     r#"{
     let clk = array::iter([0, 1, 2, 3, 4, 5, 6]);
-    let k = 10;
+    let mut k = 10;
     k <- select clk { 2 => 100, _ => never() };
     let on_arm = select clk { 0 | 1 | 4 | 5 | 6 => true, _ => false };
     let r_pure = select on_arm {
@@ -1562,7 +1562,7 @@ run!(
     };
     let r_elem = select on_arm {
         true => array::map([1, 2], |x| {
-            let s = 0;
+            let mut s = 0;
             s <- select clk { 1 => 0, _ => never() };
             select k { n => x + n + s }
         }),
@@ -1611,7 +1611,7 @@ run!(
     omitted_default_capturing_fnode_local_delivers_updates,
     r#"{
         let mk = |k: i64| |#d = k, x: i64| d + x;
-        let a = 0;
+        let mut a = 0;
         a <- select a { n if n < 3 => n + 1, _ => never() };
         array::group(mk({ let y = a; y * 10 })(1), |n, _| n == 4)
     }"#,

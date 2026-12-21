@@ -31,7 +31,7 @@
 // types, so `from[i].typ()` answers correctly once 00's spec fix or even
 // just the existing Refs are in place.
 {
-  let n = 0;
+  let mut n = 0;
   select n { x if x < 2 => n <- (x ~ n) + 1, _ => never() };
   let r = { dbg((n, "a")); n };
   r

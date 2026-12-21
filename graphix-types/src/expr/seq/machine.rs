@@ -3,8 +3,8 @@ use super::{
     STATEMENT_VALUE, STEP_VALUE, TRIGGER, apply_core, apply_filter, block, boolean,
     captured, connect, connect_path, declaration_refused, decorated, entry_fire,
     entry_snapshot, guard, idle_of, inline_lambda, integer, is_declaration, is_function,
-    lambda_sampling, let_bind, let_pat, never, note_lowered, pat_lit, reads_name, r#ref,
-    ref_key, refuse_in_seq, refuse_rec,
+    lambda_sampling, let_bind, let_mut_bind, let_pat, never, note_lowered, pat_lit,
+    place_root, reads_name, r#ref, ref_key, refuse_in_seq, refuse_rec,
     rewrite::{
         Issue, LocalScope, Names, Redirect, Resolve, Rewrite, fn_names, issue_expr,
         redirect, rewrite, rewrite_target, rewrite_with, scope,
@@ -15,12 +15,12 @@ use crate::{
     SourcePosition,
     env::Env,
     expr::{
-        At, Attr, BindExpr, CatchExpr, CatchRole, Decorations, Expr, ExprKind, ModPath,
-        Name, SeqMachineExpr, SeqStep, SeqTrigger, StructurePattern, TryWithExpr,
-        WrittenAt,
+        At, Attr, BindExpr, CatchExpr, CatchRole, Decorations, Expr, ExprKind,
+        LambdaBody, ModPath, Name, SeqMachineExpr, SeqStep, SeqTrigger, StructurePattern,
+        TryWithExpr, WrittenAt,
     },
     stack::ensure_sufficient,
-    typ::Type,
+    typ::{Mutability, Type},
 };
 use ahash::AHashSet;
 use anyhow::{Result, anyhow};
@@ -115,6 +115,144 @@ fn rename_pattern(
     })
 }
 
+/// Refuse direct `<-` writes or `&mut` references targeting any non-`mut`
+/// `seq let` trigger binding in `stmts`, respecting lexical shadowing.
+fn refuse_immutable_writes(stmts: &[Expr], immut: &AHashSet<ArcStr>) -> Result<()> {
+    fn walk_stmts(
+        stmts: &[Expr],
+        immut: &AHashSet<ArcStr>,
+        shadowed: &mut AHashSet<ArcStr>,
+    ) -> Result<()> {
+        for s in stmts {
+            walk_expr(s, immut, shadowed)?;
+            if let ExprKind::Bind(b) = &s.kind {
+                b.pattern.with_names(&mut |n| {
+                    shadowed.insert(n.clone());
+                });
+            }
+        }
+        Ok(())
+    }
+    fn walk_expr(
+        e: &Expr,
+        immut: &AHashSet<ArcStr>,
+        shadowed: &AHashSet<ArcStr>,
+    ) -> Result<()> {
+        ensure_sufficient(|| match &e.kind {
+            ExprKind::Connect { name, deref: false, value, .. } => {
+                walk_expr(value, immut, shadowed)?;
+                if let Some(n) = simple_name(name)
+                    && immut.contains(n)
+                    && !shadowed.contains(n)
+                {
+                    return Err(anyhow!(
+                        "cannot write `{n}`: it is not declared mutable; write \
+                         `seq let mut ...`"
+                    )
+                    .at(e));
+                }
+                Ok(())
+            }
+            ExprKind::ByRef(Mutability::Mut, inner) => {
+                if let Some(root) = place_root(inner)
+                    && let Some(n) = simple_name(root)
+                    && immut.contains(n)
+                    && !shadowed.contains(n)
+                {
+                    return Err(anyhow!(
+                        "cannot take a writable reference (&mut) to `{n}`: it is not \
+                         declared mutable; write `seq let mut ...`"
+                    )
+                    .at(e));
+                }
+                walk_expr(inner, immut, shadowed)
+            }
+            ExprKind::Block { exprs } => {
+                let mut inner = shadowed.clone();
+                walk_stmts(exprs, immut, &mut inner)
+            }
+            ExprKind::Lambda(l) => {
+                for a in l.args.iter() {
+                    if let crate::expr::ArgKind::Defaulted(d) = &a.kind {
+                        walk_expr(d, immut, shadowed)?;
+                    }
+                }
+                if let LambdaBody::Expr(body) = &l.body {
+                    let mut inner = shadowed.clone();
+                    for a in l.args.iter() {
+                        a.pattern.with_names(&mut |n| {
+                            inner.insert(n.clone());
+                        });
+                    }
+                    walk_expr(body, immut, &mut inner)?;
+                }
+                Ok(())
+            }
+            ExprKind::Select(s) => {
+                walk_expr(&s.arg, immut, shadowed)?;
+                for (p, arm) in s.arms.iter() {
+                    let mut inner = shadowed.clone();
+                    p.structure_predicate.with_names(&mut |n| {
+                        inner.insert(n.clone());
+                    });
+                    if let Some(g) = &p.guard {
+                        walk_expr(g, immut, &inner)?;
+                    }
+                    walk_expr(arm, immut, &inner)?;
+                }
+                Ok(())
+            }
+            ExprKind::Catch(c) => {
+                let mut inner = shadowed.clone();
+                inner.insert(c.bind.name.clone());
+                walk_expr(&c.handler, immut, &inner)
+            }
+            ExprKind::TryWith(t) => {
+                let mut b_sh = shadowed.clone();
+                walk_stmts(&t.body, immut, &mut b_sh)?;
+                let mut h_sh = shadowed.clone();
+                h_sh.insert(t.bind.name.clone());
+                walk_stmts(&t.handler, immut, &mut h_sh)
+            }
+            ExprKind::Seq(s) => {
+                let mut inner = shadowed.clone();
+                if let Some(trig) = &s.trigger {
+                    walk_expr(trig.expr(), immut, shadowed)?;
+                    if let SeqTrigger::Bind(b) = trig {
+                        b.pattern.with_names(&mut |n| {
+                            inner.insert(n.clone());
+                        });
+                    }
+                }
+                if let Some(a) = &s.abort {
+                    walk_expr(a, immut, &inner)?;
+                }
+                if let crate::expr::SeqKind::Queued { flush: Some(fl) } = &s.kind {
+                    walk_expr(fl, immut, &inner)?;
+                }
+                walk_stmts(&s.body, immut, &mut inner)
+            }
+            ExprKind::Module { .. } => Ok(()),
+            _ => {
+                let mut err = None;
+                e.for_each_child(&mut |c| {
+                    if err.is_none() {
+                        if let Err(e) = walk_expr(c, immut, shadowed) {
+                            err = Some(e);
+                        }
+                    }
+                });
+                match err {
+                    Some(e) => Err(e),
+                    None => Ok(()),
+                }
+            }
+        })
+    }
+    let mut shadowed = AHashSet::default();
+    walk_stmts(stmts, immut, &mut shadowed)
+}
+
 /// The trigger a machine filters, and the run's snapshot of it: the cell
 /// declarations, the writes the start event makes into them, and the
 /// body's names for them. A bare variable's reads see the value the run
@@ -144,7 +282,7 @@ fn trigger_snapshot(
                 && (reads(&n) || aliases.iter().any(|a| reads(a)))
             {
                 let c = cell(&n);
-                decls.push(let_bind(inner.pos, &c, None, never(inner.pos)));
+                decls.push(let_mut_bind(inner.pos, &c, None, never(inner.pos)));
                 writes.push(connect(pos, &c, r#ref(pos, go)));
                 for a in aliases {
                     visible.insert(a.clone(), Redirect::Snapshot(c.clone()));
@@ -155,11 +293,32 @@ fn trigger_snapshot(
         }
         Some(SeqTrigger::Bind(b)) => {
             refuse_rec(spec, b)?;
+            if !b.mutable {
+                let mut immut = AHashSet::default();
+                b.pattern.with_names(&mut |n| {
+                    immut.insert(n.clone());
+                });
+                if !immut.is_empty() {
+                    if let Some(a) = seq.abort {
+                        refuse_immutable_writes(std::slice::from_ref(a), &immut)?;
+                    }
+                    if let Some(fl) = seq.flush {
+                        refuse_immutable_writes(std::slice::from_ref(fl), &immut)?;
+                    }
+                    refuse_immutable_writes(body, &immut)?;
+                }
+            }
             let vpos = b.value.pos;
             let single = matches!(b.pattern, StructurePattern::Bind(_));
             let mut body: LPooled<Vec<Expr>> = LPooled::take();
             if !single {
-                body.push(let_pat(pos, b.pattern.clone(), b.typ.clone(), r#ref(pos, go)));
+                body.push(let_pat(
+                    pos,
+                    false,
+                    b.pattern.clone(),
+                    b.typ.clone(),
+                    r#ref(pos, go),
+                ));
             }
             let mut has_names = false;
             b.pattern.with_bound_names(&mut |n| {
@@ -168,7 +327,7 @@ fn trigger_snapshot(
                 note_lowered(&c, n, None, Some((n.pos_or(pos), &spec.ori)));
                 if single || b.typ.is_none() {
                     let typ = if single { b.typ.clone() } else { None };
-                    decls.push(let_bind(n.pos_or(vpos), &c, typ, never(vpos)));
+                    decls.push(let_mut_bind(n.pos_or(vpos), &c, typ, never(vpos)));
                 }
                 let v = if single { r#ref(pos, go) } else { r#ref(pos, n) };
                 body.push(connect(pos, &c, v));
@@ -177,6 +336,7 @@ fn trigger_snapshot(
             if !single && b.typ.is_some() && has_names {
                 decls.push(let_pat(
                     vpos,
+                    true,
                     rename_pattern(&b.pattern, &cell),
                     b.typ.clone(),
                     never(vpos),
@@ -290,14 +450,14 @@ pub(super) fn desugar_plain(
     let labels: SmallVec<[ArcStr; 8]> = (0..built.len()).map(label).collect();
 
     let mut exprs: LPooled<Vec<Expr>> = LPooled::take();
-    exprs.push(let_bind(
+    exprs.push(let_mut_bind(
         pos,
         &pc,
         Some(Type::Primitive(Typ::I64.into())),
         integer(pos, IDLE),
     ));
     exprs.push(let_bind(pos, &idle, None, idle_of(pos, &pc)));
-    exprs.push(let_bind(pos, &result, None, never(pos)));
+    exprs.push(let_mut_bind(pos, &result, None, never(pos)));
     exprs.extend(snapshot_decls);
     exprs.extend(join_cells.drain(..));
     let res = Resolve { env, scope: scope_path };
@@ -399,7 +559,7 @@ fn run_events(
             None,
             apply_core(pos, "uniq", [(None, r#ref(pos, idle))]),
         ));
-        out.push(let_bind(pos, &armed, None, boolean(pos, false)));
+        out.push(let_mut_bind(pos, &armed, None, boolean(pos, false)));
         out.push(connect(
             pos,
             &armed,
@@ -503,6 +663,7 @@ fn try_of(e: &Expr) -> Option<(&Expr, &TryWithExpr)> {
 #[derive(Clone)]
 enum Write {
     Let {
+        mutable: bool,
         pattern: StructurePattern,
         typ: Option<Type>,
     },
@@ -807,7 +968,11 @@ impl<'a> Machine<'a> {
             match &stmt.kind {
                 ExprKind::Bind(b) => sink.insert(
                     0,
-                    Write::Let { pattern: b.pattern.clone(), typ: b.typ.clone() },
+                    Write::Let {
+                        mutable: b.mutable,
+                        pattern: b.pattern.clone(),
+                        typ: b.typ.clone(),
+                    },
                 ),
                 ExprKind::Connect { name, at, deref, .. } => sink.insert(
                     0,
@@ -844,6 +1009,7 @@ impl<'a> Machine<'a> {
                                 0,
                                 let_pat(
                                     pos,
+                                    b.mutable,
                                     b.pattern.clone(),
                                     b.typ.clone(),
                                     r#ref(pos, v),
@@ -926,7 +1092,7 @@ impl<'a> Machine<'a> {
                 Some(Write::Let { typ, .. } | Write::Join(_, typ)) => typ.clone(),
                 _ => None,
             };
-            self.decls.push(let_bind(pos, &cell, typ.clone(), never(pos)));
+            self.decls.push(let_mut_bind(pos, &cell, typ.clone(), never(pos)));
             (cell, typ)
         });
         let mut branch = Sink::new();
@@ -994,7 +1160,8 @@ impl<'a> Machine<'a> {
             return None;
         }
         let lambda = rewrite_with(value, visible, Rewrite::Issue(self.issue), self.res());
-        let bind = let_pat(value.pos, b.pattern.clone(), b.typ.clone(), lambda);
+        let bind =
+            let_pat(value.pos, b.mutable, b.pattern.clone(), b.typ.clone(), lambda);
         Some((name.clone(), bind))
     }
 
@@ -1056,6 +1223,7 @@ impl<'a> Machine<'a> {
                     let value = rewrite(&b.value, &vis, res);
                     let mut bind = ExprKind::Bind(Arc::new(BindExpr {
                         rec: true,
+                        mutable: false,
                         pattern: b.pattern.clone(),
                         typ: b.typ.clone(),
                         value,
@@ -1080,6 +1248,7 @@ impl<'a> Machine<'a> {
                             body.push(let_bind(s.pos, &v, None, value));
                             body.push(let_pat(
                                 s.pos,
+                                b.mutable,
                                 b.pattern.clone(),
                                 b.typ.clone(),
                                 r#ref(s.pos, &v),
@@ -1153,8 +1322,8 @@ fn writes(
     let mut out: LPooled<Vec<Expr>> = LPooled::take();
     for w in sink.iter() {
         out.push(match w {
-            Write::Let { pattern, typ } => {
-                let_pat(pos, pattern.clone(), typ.clone(), r#ref(pos, v))
+            Write::Let { mutable, pattern, typ } => {
+                let_pat(pos, *mutable, pattern.clone(), typ.clone(), r#ref(pos, v))
             }
             Write::Connect { name, at, deref } => connect_path(
                 pos,

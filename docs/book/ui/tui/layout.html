@@ -240,7 +240,7 @@ layout(
   text::text
 };
 
-let focused = 0;
+let mut focused = 0;
 
 let handle_event = |e: Event| on_press(e, |k| on k {
     select k.code {
@@ -330,7 +330,7 @@ key's bound both read.</p>
 let lines = array::init(50, |i| line("[i + 1] I've got a lovely bunch of coconuts"));
 let max_position = array::len(lines) - 1;
 
-let focused = 0;
+let mut focused = 0;
 
 let block1 = block(
   #border:&amp;`All,
@@ -358,7 +358,7 @@ let block2rem = block(
   #border_style: &amp;style(#fg: `Yellow),
   #title: &amp;line("Content!"),
   &amp;{
-     let position = 0;
+     let mut position = 0;
      let handle_event = |e: Event| on_press(e, |k| on k {
          select k.code {
              `Up if position &gt; 0 =&gt; {

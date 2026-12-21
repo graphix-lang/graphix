@@ -519,7 +519,7 @@ fn resolve_trait_call_facts(
         let Some(bind) = im.methods.get(m.name.as_str()).copied().or(m.default) else {
             return floor;
         };
-        if ctx.rebinds(bind) || ctx.var_written(bind) {
+        if ctx.var_written(bind) {
             return floor;
         }
         let md = ctx

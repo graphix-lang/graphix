@@ -230,8 +230,8 @@ window(#theme: &amp;theme, &amp;content)
 };
 mod icon;
 
-let enabled = true;
-let br = 0.0;
+let mut enabled = true;
+let mut br = 0.0;
 let cv = |base| min(1.0, base + br);
 
 let my_palette = {
@@ -368,9 +368,9 @@ let theme = `Custom(stylesheet(
   )
 ));
 
-let name = "";
-let volume = 50.0;
-let dark_mode = true;
+let mut name = "";
+let mut volume = 50.0;
+let mut dark_mode = true;
 
 [&amp;window(
   #icon: &amp;icon::icon,

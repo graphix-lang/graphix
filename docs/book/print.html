@@ -676,7 +676,7 @@ text(&amp;"Count: [counter]")
 <h2 id="connect-the-heart-of-reactivity"><a class="header" href="#connect-the-heart-of-reactivity">Connect: The Heart of Reactivity</a></h2>
 <p>This is where Graphix becomes special. The <code>&lt;-</code> operator (connect) is the only way to create cycles in your dataflow graph, and it's the key to writing reactive programs and loops.</p>
 <p><strong><a href="core/./connect.html">Connect</a></strong> is the most important section in this chapter. When you write:</p>
-<pre><code class="language-graphix fragment">let count = 0;
+<pre><code class="language-graphix fragment">let mut count = 0;
 count &lt;- timer ~ (count + 1)
 </code></pre>
 <p>You're telling Graphix: "When <code>timer</code> updates, increment <code>count</code> for the next cycle." Connect schedules updates for the future, which is how you build everything from simple counters to complex state machines. There's no <code>for</code> or <code>while</code>: a loop over time is connect and select working together, and iteration over a collection is the collection functions (<code>array::map</code>, <code>array::fold</code>, ...) or recursion.</p>
@@ -1289,7 +1289,7 @@ let v = *r;
 </code></pre>
 <p><code>&amp;T</code> is read-only. A function that writes through a reference (<code>*r &lt;- v</code>) takes <code>&amp;mut T</code>, and you pass it <code>&amp;mut x</code>:</p>
 <pre><code class="language-graphix">let set = |r: &amp;mut i64, v: i64| *r &lt;- v;
-let x = 0;
+let mut x = 0;
 // x becomes 1
 set(&amp;mut x, 1)
 </code></pre>
@@ -1556,6 +1556,26 @@ y == "hello"
 <p>You can mix type annotations with pattern matches</p>
 <pre><code class="language-graphix">let (x, y): (i64, string) = (3, "hello")
 </code></pre>
+<h2 id="mutable-bindings"><a class="header" href="#mutable-bindings">Mutable Bindings</a></h2>
+<p>Bindings are immutable by default. To update a binding later with
+<a href="core/./connect.html">connect</a> (<code>&lt;-</code>) or take a writable reference to it (<code>&amp;mut</code>),
+declare it with <code>let mut</code>:</p>
+<pre><code class="language-graphix">let mut count = 0;
+count &lt;- count + 1;
+count
+</code></pre>
+<p><code>let mut</code> works with destructuring patterns too, making every name bound by the
+pattern mutable:</p>
+<pre><code class="language-graphix">let mut (x, y) = (0, 1);
+x &lt;- x + 1;
+y &lt;- y + 2;
+(x, y)
+</code></pre>
+<p>Only <code>let mut</code> bindings (including <code>seq let mut</code>, <code>on let mut</code>, and
+<code>fresh let mut</code>) can be written directly with <code>&lt;-</code> or taken with <code>&amp;mut</code>.
+Non-<code>mut</code> <code>let</code> bindings, <code>let rec</code> bindings, function parameters, <code>select</code>
+pattern bindings, and <code>catch</code>/<code>with</code> bindings are always immutable — copy one
+into a <code>let mut</code> binding if you need local mutable state.</p>
 <p>To document the public API of a module, use <code>///</code> documentation comments in
 <a href="core/../modules/interfaces.html">interface files</a>. Documentation is displayed in the
 shell during tab completion and made available by the LSP server.</p>
@@ -1565,7 +1585,7 @@ next: write it on its own line directly above an expression, a <code>select</cod
 arm, a method inside an <code>impl</code> block, a field of a struct literal, a
 lambda parameter, or an item inside a <code>use</code> tree.</p>
 <pre><code class="language-graphix">// a counter, one step per cycle
-let n = 0;
+let mut n = 0;
 n &lt;- n + 1;
 select n {
   // nothing has happened yet
@@ -1626,8 +1646,9 @@ rewrite a program (the formatter, the REPL echo) never lose one.</p>
 sharp eyed may have noticed that up until now there was no way to introduce a
 cycle in the graph. Connect is the only graph operator in Graphix, it allows you
 to connect one part of the graph to another by name, causing the output of the
-right side to flow to the name on the left side. Consider,</p>
-<pre><code class="language-graphix">let x = "off";
+right side to flow to the name on the left side. The target binding must be
+declared with <code>let mut</code> (see <a href="core/./let_binds.html">Let Binds</a>). Consider,</p>
+<pre><code class="language-graphix">let mut x = "off";
 x &lt;- sys::time::timer(duration:1.0s, false) ~ "on";
 x
 </code></pre>
@@ -1647,7 +1668,7 @@ graph we created looks like,</p>
 </code></pre>
 <p>We can also build an infinite loop with connect. This won't crash the program,
 and it won't stop other parts of the program from being evaluated,</p>
-<pre><code class="language-graphix">let x = 0;
+<pre><code class="language-graphix">let mut x = 0;
 x &lt;- x + 1;
 x
 </code></pre>
@@ -1684,7 +1705,7 @@ functions (<code>array::map</code>, <code>array::fold</code>, ...) or recursion
 cycle; a connect loop takes a cycle per step and starts over when its input
 moves mid-loop. A quick example,</p>
 <pre><code class="language-graphix">let count = {
-  let x = 0;
+  let mut x = 0;
   select x {
     n if n &lt; 10 =&gt; x &lt;- x + 1,
     // never() never updates
@@ -1711,15 +1732,15 @@ print 0 to 10 and then wait.</p>
 10
 </code></pre>
 <h3 id="is-connect-mutation"><a class="header" href="#is-connect-mutation">Is Connect Mutation?</a></h3>
-<p>Connect causes let bound names to update, so it's kind of mutation. Kind of. A
-better way to think about it is that every let bound value is a pipe with
-multiple producers and multiple consumers. Connect adds a new producer to the
-pipe. The values being produced are immutable, an array <code>[1, 2, 3]</code> will always
-and forever be <code>[1, 2, 3]</code>, but a new array <code>[1, 2, 3, 4]</code> might be pushed into
-the same pipe <code>[1, 2, 3]</code> came from, and that might make it appear that the
-array changed. The difference is, if you captured the original <code>[1, 2, 3]</code> and
-put it somewhere, a new <code>[1, 2, 3, 4]</code> arriving on the pipe can't change the
-original array.</p>
+<p>Connect causes <code>let mut</code> bound names to update, so it's kind of mutation. Kind
+of. A better way to think about it is that every <code>let mut</code> binding is a pipe
+with multiple producers and multiple consumers. Connect adds a new producer to
+the pipe. The values being produced are immutable, an array <code>[1, 2, 3]</code> will
+always and forever be <code>[1, 2, 3]</code>, but a new array <code>[1, 2, 3, 4]</code> might be
+pushed into the same pipe <code>[1, 2, 3]</code> came from, and that might make it appear
+that the array changed. The difference is, if you captured the original
+<code>[1, 2, 3]</code> and put it somewhere, a new <code>[1, 2, 3, 4]</code> arriving on the pipe
+can't change the original array.</p>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="blocks"><a class="header" href="#blocks">Blocks</a></h1>
 <p>A block is a group of code between <code>{</code> and <code>}</code> that has it's own scope, and
 evaluates to the last value in the block. Expressions in a block are <code>;</code>
@@ -2018,7 +2039,7 @@ binds <code>n</code> as <code>i64</code>, so <code>n + 1</code> is valid. The sa
 collections and structures: testing <code>Array&lt;[i64, string]&gt;</code> as
 <code>Array&lt;Number&gt;</code> binds an <code>Array&lt;i64&gt;</code>.</p>
 <p>Consider we want to select from a value of type <code>[Array&lt;i64&gt;, i64, null]</code>,</p>
-<pre><code class="language-graphix">let x: [Array&lt;i64&gt;, i64, null] = null;
+<pre><code class="language-graphix">let mut x: [Array&lt;i64&gt;, i64, null] = null;
 x &lt;- sys::time::timer(duration:1.s, false) ~ [1, 2, 3, 4, 5];
 x &lt;- sys::time::timer(duration:2.s, false) ~ 7;
 select x {
@@ -2041,7 +2062,7 @@ Caused by:
 names what is left when the arms run out: here <code>null</code>, which no arm matches
 (<code>4:8</code> is where the select's argument is, line and column).
 This goes both ways, a match case that could never match is also an error.</p>
-<pre><code class="language-graphix refused">let x: [Array&lt;i64&gt;, i64, null] = null;
+<pre><code class="language-graphix refused">let mut x: [Array&lt;i64&gt;, i64, null] = null;
 x &lt;- sys::time::timer(duration:1.s, false) ~ [1, 2, 3, 4, 5];
 x &lt;- sys::time::timer(duration:2.s, false) ~ 7;
 select x {
@@ -2068,7 +2089,7 @@ reaches the arm and it can never match.</p>
 subtract from the argument type set. You are required to match without a guard
 at some point. No analysis is done to determine if your guard covers the entire
 range of a type.</p>
-<pre><code class="language-graphix refused">let x: [Array&lt;i64&gt;, i64, null] = null;
+<pre><code class="language-graphix refused">let mut x: [Array&lt;i64&gt;, i64, null] = null;
 x &lt;- sys::time::timer(duration:1.s, false) ~ [1, 2, 3, 4, 5];
 x &lt;- sys::time::timer(duration:2.s, false) ~ 7;
 select x {
@@ -2115,7 +2136,7 @@ alternative captures the same name, it is the union of what they match.</p>
 the literal's type, and it fires each time the arm takes a value, which
 makes it the event a literal arm acts on:</p>
 <pre><code class="language-graphix">let n = array::iter([1, 2, 3, 2]);
-let twos = 0;
+let mut twos = 0;
 select n {
   t@ 2 =&gt; twos &lt;- t ~ twos + 1,
   _ =&gt; never()
@@ -2127,7 +2148,7 @@ refused: write the name alone.</p>
 <p>Suppose we want to classify arrays that have at least two elements vs arrays
 that don't, and we want to return a variant with a triple of the first two
 elements and the rest of the array or `Short with the whole array.</p>
-<pre><code class="language-graphix">let a = [1, 2, 3, 4];
+<pre><code class="language-graphix">let mut a = [1, 2, 3, 4];
 a &lt;- [1];
 a &lt;- [5, 6];
 select a {
@@ -2248,7 +2269,7 @@ it, or ignore it with <code>_</code>. e.g.</p>
 <li><code>{ x, .. }</code> you don't have to write every field</li>
 </ul>
 <p>Consider</p>
-<pre><code class="language-graphix">let a = {x: 54, y: 23};
+<pre><code class="language-graphix">let mut a = {x: 54, y: 23};
 a &lt;- {x: 21, y: 88};
 a &lt;- {x: 5, y: 42};
 a &lt;- {x: 23, y: 32};
@@ -2268,7 +2289,7 @@ select a {
 <p>You can replace <code>y: _</code> with <code>..</code> — a partial pattern names only the
 fields it needs, and the type checker completes the rest from the
 scrutinee's type:</p>
-<pre><code class="language-graphix">let a = {x: 54, y: 23};
+<pre><code class="language-graphix">let mut a = {x: 54, y: 23};
 a &lt;- {x: 21, y: 88};
 a &lt;- {x: 5, y: 42};
 a &lt;- {x: 23, y: 32};
@@ -2302,7 +2323,7 @@ that is. The select waits for it, and its arms are judged against what
 the value turns out to be. Here <code>v</code> is one of two structs, the second
 written after the select, and the partial pattern takes <code>a</code> from each:</p>
 <pre><code class="language-graphix">let b = true;
-let z = never();
+let mut z = never();
 let v = select b { true =&gt; {a: [1], c: 1}, false =&gt; z };
 let r = select v { {a, ..} =&gt; "[a]" };
 // z is decided here, after the select
@@ -2346,7 +2367,7 @@ bind. After <code>let v = never(); let z = select v { [</code>J(n), ..] =&gt; n 
 str::len(x)<code>reads</code>z<code>as a string, so a later</code>z &lt;- 5` is refused.</p>
 <h3 id="variant-patterns"><a class="header" href="#variant-patterns">Variant Patterns</a></h3>
 <p>Variant patterns match variants. Consider,</p>
-<pre><code class="language-graphix">let v: [`Bare, `Arg(i64), `MoreArg(string, i64)] = `Bare;
+<pre><code class="language-graphix">let mut v: [`Bare, `Arg(i64), `MoreArg(string, i64)] = `Bare;
 v &lt;- `Arg(42);
 v &lt;- `MoreArg("hello world", 42);
 select v {
@@ -2362,7 +2383,7 @@ select v {
 "it's big `MoreArg(\"hello world\", 42) with args \"hello world\" and 42"
 </code></pre>
 <p>Variant patterns enforce the same kinds of match case checking as all the other pattern types</p>
-<pre><code class="language-graphix refused">let v: [`Bare, `Arg(i64), `MoreArg(string, i64)] = `Bare;
+<pre><code class="language-graphix refused">let mut v: [`Bare, `Arg(i64), `MoreArg(string, i64)] = `Bare;
 v &lt;- `Arg(42);
 v &lt;- `MoreArg("hello world", 42);
 select v {
@@ -2449,8 +2470,8 @@ materializes, since a struct fires once every field has arrived; that
 is the right behaviour for a placeholder something else must write.</p>
 <h2 id="select-and-connect"><a class="header" href="#select-and-connect">Select and Connect</a></h2>
 <p>Using select and connect together is one way to iterate in Graphix. Consider,</p>
-<pre><code class="language-graphix">let a = [1, 2, 3, 4, 5];
-let len = 0;
+<pre><code class="language-graphix">let mut a = [1, 2, 3, 4, 5];
+let mut len = 0;
 select a {
   [x, tl..] =&gt; {
     len &lt;- len + 1;
@@ -2993,7 +3014,7 @@ one more latch, which the event fills.</p>
 <p><strong>A write lands after the event.</strong> <code>&lt;-</code> takes effect in the next cycle
 as always, so every read in the block sees the value from before the
 event. That is what makes a counter work:</p>
-<pre><code class="language-graphix">let clicks = 0;
+<pre><code class="language-graphix">let mut clicks = 0;
 let press = |c| on c { clicks &lt;- clicks + 1 };
 press(1);
 clicks
@@ -3065,7 +3086,7 @@ and a call over constants all act at each start.</p>
 the world as it stands, so <code>uniq(data)</code> gives the current <code>data</code> at once.</p>
 <p><strong>Between two fires it is ordinary live code.</strong> It follows what it reads
 as any expression does.</p>
-<pre><code class="language-graphix">let n = 0;
+<pre><code class="language-graphix">let mut n = 0;
 n &lt;- select n { i if i &lt; 5 =&gt; i + 1, _ =&gt; never() };
 let k = select n { 2 =&gt; null, 4 =&gt; null, _ =&gt; never() };
 let ticks = fresh k { count(n) };
@@ -3087,7 +3108,7 @@ delivered again at every start. Let an event reach the block as the
 parameter of a function the block makes, which is how widgets deliver
 them:</p>
 <pre><code class="language-graphix fragment">fresh opened {
-    let text = "";
+    let mut text = "";
     let keys = |k| on k { text &lt;- "[text][k]" };
     input(#on_key: keys, text)
 }
@@ -3142,7 +3163,7 @@ its type is bottom (it never produces a value), and an error being raised
 does not stop the execution of any node. The handler is an ordinary reactive
 expression. Read its binder to react to arriving errors, and connect
 the result to state your program reads:</p>
-<pre><code class="language-graphix fragment">let error_display: [null, string] = null;
+<pre><code class="language-graphix fragment">let mut error_display: [null, string] = null;
 let x = {
     catch(e) error_display &lt;- "[e]";
     calc(in0)
@@ -3587,7 +3608,7 @@ or <code>let rec</code> of a lambda (<code>let f = |..| ..</code>, <code>let f =
 <code>let</code> alias of a generic name (<code>let g = f</code>, <code>let g = c ~ f</code>), a <code>val</code>, or
 a trait method. Anywhere else — a lambda inside a struct or tuple literal,
 an element of a collection, a callback's result, a field of a call's
-result, an argument, a reference (<code>&amp;f</code>), or a written binding (<code>f &lt;- ..</code>)
+result, an argument, a reference (<code>&amp;f</code>), or a mutable binding (<code>let mut f = ..</code>)
 — it is one monomorphic instance, which its uses decide between them. An
 unnamed lambda cannot declare type variables (<code>'a</code>) or trait parameter
 bounds; bind it with <code>let</code> first. Here <code>g</code> is one instance of <code>f</code> returned
@@ -3849,11 +3870,12 @@ has a value again, because <code>y</code> did.</p>
 <p>Lets revisit an earlier example where we used select and connect to find the
 length of an array. Suppose we want to generalize that into a function,</p>
 <pre><code class="language-graphix">let len = |a: Array&lt;'a&gt;| {
-  let sum = 0;
-  select a {
+  let mut cur = a;
+  let mut sum = 0;
+  select cur {
     [x, tl..] =&gt; {
       sum &lt;- sum + 1;
-      a &lt;- tl
+      cur &lt;- tl
     },
     _ =&gt; sum
   }
@@ -3871,7 +3893,7 @@ len(a)
 5
 </code></pre>
 <p>However if we do,</p>
-<pre><code class="language-graphix fragment">let a = [1, 2, 3, 4, 5];
+<pre><code class="language-graphix fragment">let mut a = [1, 2, 3, 4, 5];
 a &lt;- [1, 2, 3];
 a &lt;- [1, 2];
 len(a)
@@ -3888,14 +3910,13 @@ for the next two cycles, this results in an iteration that is
 interrupted with a new <code>a</code> argument before it can complete. A detailed
 breakdown of what happens is as follows,</p>
 <ul>
-<li>the first cycle we add 1 to <code>sum</code> and set the inner <code>a</code> to <code>tl</code> (it's not the
-same variable as the outer <code>a</code>, which is why the chaos isn't even greater). But
-the outer <code>a</code> also gets set to <code>[1, 2, 3]</code> and that overwrites the inner set
-because it happens after it (because that's just the way the runtime works).</li>
-<li>the second cycle we add 1 to <code>sum</code> and set the inner <code>a</code> to <code>[2, 3]</code> and the
-outer <code>a</code> to <code>[1, 2]</code></li>
-<li>the third cycle we add 1 to <code>sum</code> and set the inner <code>a</code> to <code>[2]</code></li>
-<li>the 4th cycle we add 1 to <code>sum</code> and set <code>a</code> to <code>[]</code></li>
+<li>the first cycle we add 1 to <code>sum</code> and set <code>cur</code> to <code>tl</code>. Meanwhile the outer
+<code>a</code> also gets set to <code>[1, 2, 3]</code>, which arrives on <code>cur</code> and overwrites <code>tl</code>
+because it happens after it.</li>
+<li>the second cycle we add 1 to <code>sum</code> and set <code>cur</code> to <code>[2, 3]</code> while the outer
+<code>a</code> becomes <code>[1, 2]</code></li>
+<li>the third cycle we add 1 to <code>sum</code> and set <code>cur</code> to <code>[2]</code></li>
+<li>the 4th cycle we add 1 to <code>sum</code> and set <code>cur</code> to <code>[]</code></li>
 <li>the 5th cycle we update our return value with <code>sum</code>, which is now 4</li>
 </ul>
 <h2 id="synchronous-iterators-the-right-way"><a class="header" href="#synchronous-iterators-the-right-way">Synchronous Iterators, the Right Way</a></h2>
@@ -3906,7 +3927,7 @@ a synchronous iterator such as <code>array::fold</code> (or write a built-in in
 rust if you require high performance). Synchronous iterators compute
 the entire result in one cycle.</p>
 <pre><code class="language-graphix">let len = |a: Array&lt;'a&gt;| array::fold(a, 0, |acc, x| x ~ acc + 1);
-let a = [1, 2, 3, 4, 5];
+let mut a = [1, 2, 3, 4, 5];
 a &lt;- [1, 2, 3];
 a &lt;- [1, 2];
 len(a)
@@ -3939,7 +3960,7 @@ reports the number of queued invocations.</p>
 <p>Lets use it to write two different subscription functions with
 different but equally valid and useful semantics.</p>
 <pre><code class="language-graphix">let f = |path| -&gt; string sys::net::subscribe(path)$;
-let path = "/local/baz0";
+let mut path = "/local/baz0";
 path &lt;- "/local/baz1";
 path &lt;- "/local/baz2";
 f(path)
@@ -3966,13 +3987,13 @@ the next one.</p>
 order, and you want to wait for each one to return a value before
 moving on to the next one. We can use queue to achieve this.</p>
 <pre><code class="language-graphix">let f = |path| {
-  let clock = "";
+  let mut clock = "";
   let path = queue(#clock, path);
   let res: string = sys::net::subscribe(path)$;
   clock &lt;- uniq(res ~ path);
   res
 };
-let path = "/local/baz0";
+let mut path = "/local/baz0";
 path &lt;- "/local/baz1";
 path &lt;- "/local/baz2";
 f(path)
@@ -3989,9 +4010,9 @@ then you can do it if you wish, and maybe in advanced examples there
 is even a reason to. Lets fix our <code>len</code> function to be cycle aware and
 work in any situation using <code>queue</code>.</p>
 <pre><code class="language-graphix">let len = |a: Array&lt;'a&gt;| {
-  let clock = once(null);
-  let q = queue(#clock, a);
-  let sum = 0;
+  let mut clock = once(null);
+  let mut q = queue(#clock, a);
+  let mut sum = 0;
   select q {
     [x, tl..] =&gt; {
       sum &lt;- x ~ sum + 1;
@@ -4532,9 +4553,10 @@ can do that with,</p>
 <pre><code class="language-graphix fragment">*r &lt;- "new value"
 </code></pre>
 <p>A reference made with <code>&amp;</code> is read-only; writing through one needs a writable
-reference, made with <code>&amp;mut</code> and typed <code>&amp;mut T</code>. Consider,</p>
+reference, made with <code>&amp;mut</code> and typed <code>&amp;mut T</code>. Taking <code>&amp;mut</code> of a binding or a
+place inside one requires that binding to be declared <code>let mut</code>. Consider,</p>
 <pre><code class="language-graphix">let f = |x: &amp;mut i64| *x &lt;- once(*x) + 1;
-let v = 0;
+let mut v = 0;
 f(&amp;mut v);
 v
 </code></pre>
@@ -4586,7 +4608,7 @@ abstract value's own <code>Ord</code> controls its ordering.
 <p><code>&amp;v</code>, where <code>v</code> is a binding, is a reference to that binding. Dereferencing it
 reads the binding, so <code>*r</code> and <code>v</code> always agree — on the same cycle, in the same
 update round.</p>
-<pre><code class="language-graphix">let v = 0;
+<pre><code class="language-graphix">let mut v = 0;
 let r = &amp;v;
 v &lt;- 7;
 // (0, 0) then (7, 7)
@@ -4599,8 +4621,8 @@ a path into it. It is typed as a reference to the element (<code>&amp;a[1]</code
 <code>&amp;i64</code> for <code>a: Array&lt;i64&gt;</code>). Reading it reads the root along the path,
 and a write through a <code>&amp;mut</code> place patches the root: the root is
 rebuilt along the path and the new value delivered to the binding.</p>
-<pre><code class="language-graphix">let a = [1, 2, 3];
-let s = {x: 1, y: 2};
+<pre><code class="language-graphix">let mut a = [1, 2, 3];
+let mut s = {x: 1, y: 2};
 let r = &amp;mut a[1];
 let q = &amp;mut s.y;
 *r &lt;- 20;
@@ -4612,7 +4634,7 @@ let q = &amp;mut s.y;
 key names now, reads and writes there, and fires its readers when it
 moves.</p>
 <pre><code class="language-graphix">let a = [10, 20, 30];
-let i = 0;
+let mut i = 0;
 let r = &amp;a[i];
 i &lt;- 2;
 // 10 then 30
@@ -4631,7 +4653,7 @@ fine for a form's state, O(n) per write for an array.</p>
 <p><code>&amp;(a + b)</code> has no binding to name, so it makes a fresh cell that holds the
 expression's value. The cell is updated in the same cycle as the expression, as
 a <code>let</code> would be, so a deref sees each new value right away:</p>
-<pre><code class="language-graphix">let a = 2;
+<pre><code class="language-graphix">let mut a = 2;
 let b = 3;
 let r = &amp;(a + b);
 a &lt;- 10;
@@ -4720,8 +4742,8 @@ writes a type: a method's own annotations, its <code>let</code>'s, and any lambd
 cast or type test inside it. In <code>impl Show for i64</code>, <code>|x: self| "int [x + 1]"</code> reads <code>x: i64</code>.</p>
 <p>A method's type variables are each call's to pick, so a method must be
 as general as its declaration, a default included. Under <code>val put: fn(self, x: 'a) -&gt; 'a</code>, a method that keeps its argument in a binding
-outside it, <code>let y = never(); impl Put for C { let put = |s, x| { y &lt;- x; x } }</code>, would have one type for every call, and is refused: give <code>y</code>
-a type that holds every <code>'a</code> (<code>let y: Any = never()</code>). A method whose
+outside it, <code>let mut y = never(); impl Put for C { let put = |s, x| { y &lt;- x; x } }</code>, would have one type for every call, and is refused: give <code>y</code>
+a type that holds every <code>'a</code> (<code>let mut y: Any = never()</code>). A method whose
 value reads a generic binding, or a field or tuple of one (<code>let put = id</code>, <code>let put = s.g</code> over <code>let s = {g: |s, x| x}</code>), is as generic as
 that binding, as a <code>let</code> of it is. Such a method has exactly the type
 of the binding it reads: where the trait declares a wider one (<code>fn(self) -&gt; [i64, null]</code> over <code>let m = f</code> with <code>f: fn(s: i64) -&gt; i64</code>), write the
@@ -5705,7 +5727,8 @@ siblings, so its check may not decide a type the code around it left
 open. Here the parent leaves the type of <code>cell</code> open and the child,
 which has a <code>p/c.gxi</code> interface, would decide it by writing to it:</p>
 <pre><code class="language-graphix fragment">// p.gx
-let cell = never();
+let mut cell = never();
+let cell_ref = &amp;mut cell;
 let v = 1;
 mod c;
 </code></pre>
@@ -5713,13 +5736,13 @@ mod c;
 val w: i64;
 </code></pre>
 <pre><code class="language-graphix fragment">// p/c.gx
-use super::cell;
+use super::cell_ref;
 let w = 2;
-cell &lt;- w
+*cell_ref &lt;- w
 </code></pre>
 <p>The check refuses it: "the check decides a type the code around the
 module left open: annotate <code>cell</code>". Annotate the binding where it is
-declared, <code>let cell: i64 = never();</code>, and the child's write is checked
+declared, <code>let mut cell: i64 = never();</code>, and the child's write is checked
 against that type.</p>
 <h2 id="interfaces-with-netidx-modules"><a class="header" href="#interfaces-with-netidx-modules">Interfaces with Netidx Modules</a></h2>
 <p>Interface files also work with modules stored in netidx. The naming convention
@@ -5816,7 +5839,7 @@ let increment = |#trig: Any, c: &amp;mut Counter| -&gt; null {
 <p><strong>main.gx</strong>:</p>
 <pre><code class="language-graphix fragment">mod counter;
 
-let c = counter::make(0);
+let mut c = counter::make(0);
 counter::increment(#trig:null, &amp;mut c);
 // 1
 let value = counter::get(c)
@@ -6079,8 +6102,8 @@ program and <code>use super::r;</code> in the <code>sig</code>, the body <code>l
 so a type a statement leaves undecided is decided when it ends: <code>_</code>
 where nothing says otherwise (<code>let e = []</code> is <code>Array&lt;_&gt;</code>, <code>let y = never()</code> is <code>_</code>). A later statement, on the same line or a later one,
 that would decide it otherwise is refused, naming the binding to
-annotate: after <code>let e = []</code>, <code>e &lt;- [1]</code> asks for <code>let e: Array&lt;i64&gt; = []</code>. A function a later statement writes such a binding from is held to
-its type: after <code>let y = never()</code>, <code>let p = |x| { y &lt;- x; x }</code> takes
+annotate: after <code>let mut e = []</code>, <code>e &lt;- [1]</code> asks for <code>let mut e: Array&lt;i64&gt; = []</code>. A function a later statement writes such a binding from is held to
+its type: after <code>let mut y = never()</code>, <code>let p = |x| { y &lt;- x; x }</code> takes
 only <code>_</code>, so <code>p(1)</code> is refused. Lambdas that meet as one type, in an
 array or a select's arms, are one function type whose parameters were
 decided by nothing, so they settle too: after <code>let fs = [|x| x, |y| y]</code>, <code>fs[0]$(1)</code> is refused; write <code>let fs: Array&lt;fn(x: i64) -&gt; i64&gt; = ..</code>. A generic function a statement leaves in a binding (<code>let j = s.g</code>, <code>s</code> a struct of functions) stays generic: every later statement's
@@ -6197,7 +6220,7 @@ packages compiled in. See <a href="./packages/overview.html">Packages</a> for fu
 <h3 id="why-programs-keep-running"><a class="header" href="#why-programs-keep-running">Why Programs Keep Running</a></h3>
 <p>Graphix programs are reactive dataflow graphs. When you run an expression that produces output, that output can update over time as upstream values change. The shell keeps the program running to display these updates.</p>
 <p>For example:</p>
-<pre><code class="language-graphix">let count = 0;
+<pre><code class="language-graphix">let mut count = 0;
 let timer = sys::time::timer(duration:1.s, true);
 count &lt;- timer ~ (count + 1);
 count
@@ -6241,7 +6264,7 @@ TUI mode and renders the widget in the terminal (see
 GUI windows (see <a href="./ui/gui/overview.html">GUI Overview</a>).</li>
 </ul>
 <p>Anything else prints to stdout. For example, in the REPL:</p>
-<pre><code class="language-graphix">〉let count = 0
+<pre><code class="language-graphix">〉let mut count = 0
 〉count &lt;- sys::time::timer(duration:1.s, true) ~ count + 1
 〉tui::text::text(&amp;"count is [count]")
 </code></pre>
@@ -8158,7 +8181,7 @@ a read of no bytes (<code>read(s, u64:0)</code>) is never mistaken for it.</p>
 
 let f = sys::fs::open("/etc/hosts", `Read)?;
 let line = Lines::lines(f)?;
-let n = 0;
+let mut n = 0;
 n &lt;- select line { `Eof =&gt; never(), string as _ =&gt; line ~ n + 1 };
 select line { e@ `Eof =&gt; println(e ~ "[n] lines"), string as _ =&gt; never() }
 </code></pre>
@@ -8270,12 +8293,12 @@ trait Read {
     /// where it had ended already.
     val read_exact: fn(self, n: u64) -&gt; Result&lt;[bytes, `Eof], IOError&gt; = |s, n| {
         // a new request, a new stream or a new n, starts over
-        let want: u64 = (s, n) ~ n;
+        let mut want: u64 = (s, n) ~ n;
         // the chunks keyed by arrival, joined once at the end: appending
         // each to a buffer would copy everything read so far
-        let chunks: Map&lt;u64, bytes&gt; = (s, n) ~ {};
-        let count: u64 = (s, n) ~ u64:0;
-        let got: u64 = (s, n) ~ u64:0;
+        let mut chunks: Map&lt;u64, bytes&gt; = (s, n) ~ {};
+        let mut count: u64 = (s, n) ~ u64:0;
+        let mut got: u64 = (s, n) ~ u64:0;
         let slot = &amp;mut chunks{count};
         let chunk = read(s, want);
         let r = select chunk {
@@ -8309,10 +8332,10 @@ trait Read {
     /// stream that never ends (a socket the peer holds open) never
     /// produces.
     val read_all: fn(self) -&gt; Result&lt;bytes, IOError&gt; = |s| {
-        let want: u64 = u64:65536;
+        let mut want: u64 = u64:65536;
         // keyed by arrival and joined once: see `read_exact`
-        let chunks: Map&lt;u64, bytes&gt; = s ~ {};
-        let count: u64 = s ~ u64:0;
+        let mut chunks: Map&lt;u64, bytes&gt; = s ~ {};
+        let mut count: u64 = s ~ u64:0;
         let slot = &amp;mut chunks{count};
         let chunk = read(s, want);
         let r = select chunk {
@@ -8419,7 +8442,7 @@ trait Write {
 
     /// Write all the bytes, looping until complete.
     val write_exact: fn(self, data: bytes) -&gt; Result&lt;null, IOError&gt; = |s, data| {
-        let rest: bytes = (s, data) ~ data;
+        let mut rest: bytes = (s, data) ~ data;
         let written = write(s, rest);
         let r = select written {
             error as e =&gt; e,
@@ -9054,7 +9077,7 @@ status source. To track running state, give it an initial value:</p>
     #kill_on_drop: true,
     "/bin/sh"
 ))$;
-let status: [`Running, `Exited(sys::process::ExitStatus)] = `Running;
+let mut status: [`Running, `Exited(sys::process::ExitStatus)] = `Running;
 status &lt;- `Exited(sys::process::wait(child.proc)$);
 println("[status]")
 </code></pre>
@@ -9151,7 +9174,7 @@ lines.</p>
 use sys::tcp::TcpStream;
 
 let handler = |c: TcpStream| {
-    let n = 0;
+    let mut n = 0;
     seqq let line = Lines::lines(c)$ {
         n &lt;- n + 1;
         select line {
@@ -9950,7 +9973,7 @@ dealt with the batch before holds one batch at a time however slow it is.
 A <code>`Next</code> that arrives while a batch is being read is counted, never
 lost. <code>`Stop</code> ends the reading with no event, the stream left right
 after the last value delivered.</p>
-<pre><code class="language-graphix fragment">let clock: sys::io::Clock = never();
+<pre><code class="language-graphix fragment">let mut clock: sys::io::Clock = never();
 let batch: Result&lt;[`Eof, Array&lt;Rec&gt;], json::ReadError&gt; = json::read_many(#clock: clock, f);
 let recs = select batch { error as _ =&gt; never(), `Eof =&gt; never(), recs =&gt; recs };
 let stored = store(recs)?;
@@ -10977,7 +11000,7 @@ block(
   paragraph::paragraph
 };
 
-let is_selected = true;
+let mut is_selected = true;
 
 let handle_event = |e: Event| on_press(e, |k| on k {
     select k.code {
@@ -11016,7 +11039,7 @@ input_handler(
   text::text
 };
 
-let selected_pane = 0;
+let mut selected_pane = 0;
 
 let handle_event = |e: Event| on_press(e, |k| on k {
     select k.code {
@@ -11055,7 +11078,7 @@ input_handler(
 <p>State changes automatically trigger UI updates:</p>
 <pre><code class="language-graphix">use tui::{line, input_handler::{Event, input_handler, on_press}, list::list};
 
-let selected_item = 0;
+let mut selected_item = 0;
 let items = [line("Item 1"), line("Item 2"), line("Item 3")];
 
 let handle = |e: Event| on_press(e, |k| on k {
@@ -11089,7 +11112,7 @@ use sys::{net, time};
 // anything outside [0, 1] and warns).
 let tick = time::timer(duration:1.s, true);
 let t = cast&lt;f64&gt;(count(tick))$;
-let temp_source = 50.0;
+let mut temp_source = 50.0;
 temp_source &lt;- tick ~ 50.0 + 25.0 * math::sin(t / 5.0);
 net::publish("/local/graphix/overview_realtime/temperature", temp_source);
 
@@ -11530,7 +11553,7 @@ block(
   paragraph::paragraph
 };
 
-let focused = 0;
+let mut focused = 0;
 
 let handle_event = |e: Event| on_press(e, |k| on k {
     select k.code {
@@ -11634,8 +11657,8 @@ val browser: fn(
 <h3 id="basic-usage-2"><a class="header" href="#basic-usage-2">Basic Usage</a></h3>
 <pre><code class="language-graphix">use tui::{Size, block::block, browser::browser};
 
-let selected_path: [string, null] = never();
-let size: Size = never();
+let mut selected_path: [string, null] = never();
+let mut size: Size = never();
 
 block(
     #border: &amp;`None,
@@ -11657,11 +11680,11 @@ block(
   input_handler::{Event, input_handler, on_press}
 };
 
-let path = "/";
-let selected_path: [string, null] = never();
-let selected_row: [string, null] = never();
-let cursor: MoveCursor = never();
-let size: Size = never();
+let mut path = "/";
+let mut selected_path: [string, null] = never();
+let mut selected_row: [string, null] = never();
+let mut cursor: MoveCursor = never();
+let mut size: Size = never();
 
 let handle_event = |e: Event| on_press(e, |k| on k {
     select k.code {
@@ -11701,13 +11724,13 @@ title.</p>
   input_handler::{Event, KeyCode, input_handler, on_press}
 };
 
-let path = "/";
-let command_error = "";
-let selected_path: [string, null] = never();
-let selected_row: [string, null] = never();
-let cursor: MoveCursor = never();
-let command_mode = false;
-let command = "";
+let mut path = "/";
+let mut command_error = "";
+let mut selected_path: [string, null] = never();
+let mut selected_row: [string, null] = never();
+let mut cursor: MoveCursor = never();
+let mut command_mode = false;
+let mut command = "";
 
 let run_command = |c: string, path: string| {
     catch(e) command_error &lt;- "[(e.0).error]";
@@ -11782,7 +11805,7 @@ let handle_event = |e: Event| on_press(e, |k| on k {
     }
 });
 
-let size: Size = never();
+let mut size: Size = never();
 
 let browser = browser(
     #cursor,
@@ -12222,7 +12245,7 @@ let data: Array&lt;(f64, f64)&gt; = {
     let clock = sys::time::timer(duration:0.5s, true);
     let x = cast&lt;f64&gt;(count(clock))$ * 0.5;
     let y = rand::rand(#clock, #start: f64:0., #end: f64:100.);
-    let a = [];
+    let mut a = [];
     a &lt;- array::window(#n: 32, clock ~ a, (x, y));
     a
 };
@@ -12452,7 +12475,7 @@ paragraph(&amp;"This is a simple paragraph. It will automatically wrap to fit th
 };
 
 let lines = array::init(60, |i| line("[i + 1]: I have got a lovely bunch of coconuts"));
-let scroll_y = 0;
+let mut scroll_y = 0;
 
 let handle_event = |e: Event| on_press(e, |k| on k {
     select k.code {
@@ -12498,11 +12521,11 @@ let messages = [
     "background job complete",
     "config reloaded",
 ];
-let log_source: string = never();
+let mut log_source: string = never();
 on tick { log_source &lt;- "[n] [rand::pick(messages)]" };
 net::publish("/local/graphix/paragraph_log_viewer/log", log_source);
 
-let log_entries = [];
+let mut log_entries = [];
 let new_entry: string = net::subscribe("/local/graphix/paragraph_log_viewer/log")$;
 
 log_entries &lt;- array::window(
@@ -12512,7 +12535,7 @@ log_entries &lt;- array::window(
 );
 
 // follow the tail: scroll so the newest entry is on the bottom line
-let size: Size = never();
+let mut size: Size = never();
 block(
     #border: &amp;`None,
     #size: &amp;mut size,
@@ -12927,7 +12950,7 @@ raw mode, and dropping its input reader), and when the input goes
 false the display takes it back with a full repaint. Its result is the
 display's actual state, so start the program on the release and clear
 the level with the program's exit:</p>
-<pre><code class="language-graphix fragment">let suspended = false;
+<pre><code class="language-graphix fragment">let mut suspended = false;
 {
   catch(e) { println("could not run: [e]"); suspended &lt;- e ~ false };
   suspended &lt;- kk ~ true;
@@ -13006,7 +13029,7 @@ callback throws.</p>
   paragraph::paragraph
 };
 
-let count = 0;
+let mut count = 0;
 
 let handle = |e: Event| on_press(e, |k| on k {
   select k.code {
@@ -13048,8 +13071,8 @@ present only while editing:</p>
   paragraph::paragraph
 };
 
-let editing = false;
-let typed = "";
+let mut editing = false;
+let mut typed = "";
 
 // always enabled: 'e' starts editing
 let start = |e: Event| on_press(e, |k| on k {
@@ -13094,7 +13117,7 @@ input_handler(
   paragraph::paragraph
 };
 
-let last = "nothing yet";
+let mut last = "nothing yet";
 
 // the outer handler sees each event first and takes only 'a'
 let outer = |e: Event| on_press(e, |k| on k {
@@ -13135,7 +13158,7 @@ selected, sees no event at all.</p>
 <code>tui::event</code>:</p>
 <pre><code class="language-graphix">use tui::paragraph::paragraph;
 
-let last = "no key yet";
+let mut last = "no key yet";
 
 last &lt;- select tui::event {
   `Key(k) =&gt; "[k.code]",
@@ -13161,8 +13184,8 @@ paste, Backspace, Delete, Left, Right, Home, End) and answers <code>Stop</code> 
   text::text
 };
 
-let ed = line_edit::state("");
-let saved = "";
+let mut ed = line_edit::state("");
+let mut saved = "";
 
 // Enter saves the text and clears the editor; a paste and every other
 // key edit it
@@ -13212,8 +13235,8 @@ the form, as here, and it opens blank with the first field focused:</p>
   paragraph::paragraph
 };
 
-let filling = false;
-let greeting = "press f to fill in the form";
+let mut filling = false;
+let mut greeting = "press f to fill in the form";
 
 let name_form = form(
   #title: "Your name",
@@ -13265,8 +13288,8 @@ overlay(#layers: &amp;layers, base)
 };
 
 type Mode = [`Normal, `Insert];
-let mode: Mode = `Normal;
-let text = "";
+let mut mode: Mode = `Normal;
+let mut text = "";
 
 let handle = |e: Event| on_press(e, |k| on k {
   select (mode, k.code) {
@@ -13296,7 +13319,7 @@ input_handler(#handle: &amp;handle, &amp;paragraph(&amp;"[mode]: [text]"))
   paragraph::paragraph
 };
 
-let focused = 0;
+let mut focused = 0;
 let num_widgets = 3;
 
 let handle = |e: Event| on_press(e, |k| on k {
@@ -13421,7 +13444,7 @@ layout(
   text::text
 };
 
-let focused = 0;
+let mut focused = 0;
 
 let handle_event = |e: Event| on_press(e, |k| on k {
     select k.code {
@@ -13511,7 +13534,7 @@ key's bound both read.</p>
 let lines = array::init(50, |i| line("[i + 1] I've got a lovely bunch of coconuts"));
 let max_position = array::len(lines) - 1;
 
-let focused = 0;
+let mut focused = 0;
 
 let block1 = block(
   #border:&amp;`All,
@@ -13539,7 +13562,7 @@ let block2rem = block(
   #border_style: &amp;style(#fg: `Yellow),
   #title: &amp;line("Content!"),
   &amp;{
-     let position = 0;
+     let mut position = 0;
      let handle_event = |e: Event| on_press(e, |k| on k {
          select k.code {
              `Up if position &gt; 0 =&gt; {
@@ -13668,7 +13691,7 @@ let items = [
 ];
 
 let last = array::len(items) - 1;
-let selected = 0;
+let mut selected = 0;
 
 let handle_event = |e: Event| on_press(e, |k| on k {
     select k.code {
@@ -13795,7 +13818,7 @@ input handler sees every key; the base handler sees none.</p>
   paragraph::paragraph
 };
 
-let open = false;
+let mut open = false;
 
 let handle_base = |e: Event| on_press(e, |k| on k {
   select k.code {
@@ -13857,7 +13880,7 @@ counts the seconds it has been open, from zero at every opening:</p>
   paragraph::paragraph
 };
 
-let open = false;
+let mut open = false;
 
 let handle_base = |e: Event| on_press(e, |k| on k {
   select k.code {
@@ -14012,7 +14035,7 @@ recapture of the 6 TUI screenshots/GIFs. -->
 };
 
 let lines = array::init(100, |i| line("Line [i + 1]"));
-let position = 0;
+let mut position = 0;
 let max_position = array::len(lines) - 1;
 
 let handle_event = |e: Event| on_press(e, |k| on k {
@@ -14063,9 +14086,9 @@ input_handler(
 
 let items = array::init(30, |i| line("Item [i + 1]"));
 let last = array::len(items) - 1;
-let selected = 0;
-let scroll_pos = 0;
-let size: Size = never();
+let mut selected = 0;
+let mut scroll_pos = 0;
+let mut size: Size = never();
 let visible = size.height;
 
 // Auto-scroll to keep selection visible
@@ -14176,7 +14199,7 @@ sparkline(#max: &amp;100.0, &amp;data)
 let data = {
     let clock = sys::time::timer(duration:0.3s, true);
     let v = rand::rand(#clock, #start:0., #end:100.);
-    let d = [];
+    let mut d = [];
     let color = select v {
         v if v &lt;= 25. =&gt; `Green,
         v if v &lt;= 50. =&gt; `Yellow,
@@ -14243,11 +14266,11 @@ use sys::{net, time};
 // publish to point the chart at any other publisher.
 let tick = time::timer(duration:1.s, true);
 let t = cast&lt;f64&gt;(count(tick))$;
-let cpu_source = 50.0;
+let mut cpu_source = 50.0;
 cpu_source &lt;- tick ~ 50.0 + 40.0 * math::sin(t / 7.0);
 net::publish("/local/graphix/sparkline_rolling/cpu", cpu_source);
 
-let data: Array&lt;f64&gt; = [];
+let mut data: Array&lt;f64&gt; = [];
 let new_value: f64 = net::subscribe("/local/graphix/sparkline_rolling/cpu")$;
 
 data &lt;- array::window(
@@ -14413,7 +14436,7 @@ let rows = array::map(users, |u| &amp;row([
     cell(line(u.city))
 ]));
 
-let selected = 0;
+let mut selected = 0;
 
 let handle_event = |e: Event| on_press(e, |k| on k {
     select k.code {
@@ -14493,7 +14516,7 @@ table(
 
 let clock = sys::time::timer(duration:1.s, true);
 
-let cpu_val = 5;
+let mut cpu_val = 5;
 cpu_val &lt;- {
     let v = clock ~ cpu_val;
     max(0, min(100, v + rand::rand(#clock, #start: -5, #end: 6)))
@@ -14581,7 +14604,7 @@ tabs(
   text::text
 };
 
-let selected_tab = 0;
+let mut selected_tab = 0;
 
 let handle_event = |e: Event| on_press(e, |k| on k {
     select k.code {
@@ -14727,7 +14750,7 @@ val window: fn(
 <p>Here is a minimal GUI program that creates a window with text and a button:</p>
 <pre><code class="language-graphix">use gui::{window, button::button, column::column, text::text};
 
-let clicks = 0;
+let mut clicks = 0;
 
 [&amp;window(
   #title: &amp;"Graphix Demo",
@@ -14767,7 +14790,7 @@ text(&amp;"Hello, [name]!")
 </code></pre>
 <p>The <code>text</code> widget holds a reference to the string expression <code>"Hello, [name]!"</code>. When <code>name</code> changes, only the computations that depend on it run and only this widget's value changes; the window is then redrawn from the current widget values.</p>
 <p>This is especially important for interactive widgets. A text input, for example, takes a <code>&amp;string</code> for its current value and provides a callback to update it:</p>
-<pre><code class="language-graphix fragment">let name = "";
+<pre><code class="language-graphix fragment">let mut name = "";
 text_input(#on_input: |v| name &lt;- v, #placeholder: &amp;"Type here...", &amp;name)
 </code></pre>
 <p>The <code>&lt;-</code> connect operator schedules <code>name</code> to update on the next cycle, and because the text input holds a reference to <code>name</code>, it automatically reflects the new value.</p>
@@ -15042,8 +15065,8 @@ window(#theme: &amp;theme, &amp;content)
 };
 mod icon;
 
-let enabled = true;
-let br = 0.0;
+let mut enabled = true;
+let mut br = 0.0;
 let cv = |base| min(1.0, base + br);
 
 let my_palette = {
@@ -15180,9 +15203,9 @@ let theme = `Custom(stylesheet(
   )
 ));
 
-let name = "";
-let volume = 50.0;
-let dark_mode = true;
+let mut name = "";
+let mut volume = 50.0;
+let mut dark_mode = true;
 
 [&amp;window(
   #icon: &amp;icon::icon,
@@ -15502,7 +15525,7 @@ val text_input: fn(
 <pre><code class="language-graphix">use gui::{window, column::column, text::text, text_input::text_input};
 mod icon;
 
-let name = "";
+let mut name = "";
 
 let col = column(
     #spacing: &amp;15.0,
@@ -15570,7 +15593,7 @@ val text_editor: fn(
 <pre><code class="language-graphix">use gui::{window, column::column, text::text, text_editor::text_editor};
 mod icon;
 
-let content = "";
+let mut content = "";
 
 let col = column(
     #spacing: &amp;15.0,
@@ -15637,9 +15660,9 @@ val checkbox: fn(
 <pre><code class="language-graphix">use gui::{window, checkbox::checkbox, column::column, text::text};
 mod icon;
 
-let dark_mode = true;
-let notifications = false;
-let auto_save = true;
+let mut dark_mode = true;
+let mut notifications = false;
+let mut auto_save = true;
 
 let col = column(
     #spacing: &amp;15.0,
@@ -15701,8 +15724,8 @@ val toggler: fn(
 <pre><code class="language-graphix">use gui::{window, column::column, text::text, toggler::toggler};
 mod icon;
 
-let wifi = true;
-let bluetooth = false;
+let mut wifi = true;
+let mut bluetooth = false;
 
 let col = column(
     #spacing: &amp;15.0,
@@ -15767,8 +15790,8 @@ val radio: fn(
 <pre><code class="language-graphix">use gui::{window, column::column, radio::radio, text::text};
 mod icon;
 
-let size: [`Small, `Medium, `Large] = `Medium;
-let dir: [`Vertical, `Horizontal] = `Vertical;
+let mut size: [`Small, `Medium, `Large] = `Medium;
+let mut dir: [`Vertical, `Horizontal] = `Vertical;
 
 let col = column(
     #spacing: &amp;15.0,
@@ -15912,7 +15935,7 @@ val progress_bar: fn(
 };
 mod icon;
 
-let volume = 50.0;
+let mut volume = 50.0;
 
 let col = column(
     #spacing: &amp;15.0,
@@ -15940,7 +15963,7 @@ let col = column(
 };
 mod icon;
 
-let value = 50.0;
+let mut value = 50.0;
 
 [&amp;window(
     #icon: &amp;icon::icon,
@@ -16013,7 +16036,7 @@ val pick_list: fn(
 <pre><code class="language-graphix">use gui::{window, column::column, pick_list::pick_list, text::text};
 mod icon;
 
-let language: [string, null] = null;
+let mut language: [string, null] = null;
 
 let col = column(
     #spacing: &amp;15.0,
@@ -16074,7 +16097,7 @@ val combo_box: fn(
 <pre><code class="language-graphix">use gui::{window, column::column, combo_box::combo_box, text::text};
 mod icon;
 
-let selected: [string, null] = null;
+let mut selected: [string, null] = null;
 
 let col = column(
     #spacing: &amp;15.0,
@@ -17275,12 +17298,12 @@ charts).</li>
 <pre><code class="language-graphix">use gui::{window, chart, column::column, row::row, slider::slider, text::text};
 mod icon;
 
-let rate = 0.;
+let mut rate = 0.;
 let clock = sys::time::timer(cast&lt;duration&gt;(1. - rate)$, true);
 let x = cast&lt;f64&gt;(count(clock))$;
 
 let series = |start, end| {
-    let d = [];
+    let mut d = [];
     let y = rand::rand(#start, #end, #clock);
     on clock { d &lt;- array::window(#n:20, d, (x, y)) };
     d
@@ -17443,8 +17466,8 @@ mod icon;
 let clock = sys::time::timer(duration:1.s, true);
 let x = cast&lt;f64&gt;(count(clock))$;
 
-let avg_data = [];
-let err_data = [];
+let mut avg_data = [];
+let mut err_data = [];
 
 let avg = rand::rand(#start: 20., #end: 80., #clock);
 let noise = rand::rand(#start: 3., #end: 15., #clock);
@@ -17569,7 +17592,7 @@ let clock = sys::time::timer(duration:0.5s, true);
 let x = cast&lt;f64&gt;(count(clock))$;
 
 let series = |offset, scale| {
-    let d = [];
+    let mut d = [];
     let y = rand::rand(#start: 0., #end: scale, #clock) + offset;
     on clock { d &lt;- array::window(#n: 30, d, (x, y)) };
     d
@@ -17864,8 +17887,8 @@ val mouse_area: fn(
 };
 mod icon;
 
-let status = "Move the mouse over the box";
-let position = "---";
+let mut status = "Move the mouse over the box";
+let mut position = "---";
 
 [&amp;window(
     #icon: &amp;icon::icon,
@@ -17961,8 +17984,8 @@ a click outside takes focus away. Until the first click it hears no keys.</p>
 };
 mod icon;
 
-let last_key = "None";
-let mod_name = "None";
+let mut last_key = "None";
+let mut mod_name = "None";
 
 [&amp;window(
     #icon: &amp;icon::icon,
@@ -18064,8 +18087,8 @@ val clear: fn(trigger: Any) -&gt; Result&lt;null, `ClipboardError(string)&gt;
 };
 mod icon;
 
-let content = "Hello, clipboard!";
-let pasted = "";
+let mut content = "Hello, clipboard!";
+let mut pasted = "";
 
 let col = column(
     #spacing: &amp;15.0,
@@ -18203,7 +18226,7 @@ val qr_code: fn(
 };
 mod icon;
 
-let url = "https://graphix-lang.github.io/graphix";
+let mut url = "https://graphix-lang.github.io/graphix";
 
 let col = column(
     #spacing: &amp;20.0,
@@ -18269,7 +18292,7 @@ val markdown: fn(
 };
 mod icon;
 
-let content = r"# Markdown Demo
+let mut content = r"# Markdown Demo
 
 This is **bold** and this is *italic*.
 
@@ -18871,8 +18894,8 @@ let raw_tbl = net::list_table("/local/graphix/data_table_filter")$;
 
 // Filter controls: a regex pattern and whether it includes or excludes.
 // The caller reshapes the Table in graphix before passing it in.
-let pattern = "";
-let mode: [`Include, `Exclude] = `Include;
+let mut pattern = "";
+let mut mode: [`Include, `Exclude] = `Include;
 
 let tbl: Table = select str::len(pattern) {
     0 =&gt; raw_tbl,
@@ -18899,7 +18922,7 @@ let tbl: Table = select str::len(pattern) {
 // so sort_by grows as the user clicks new columns — that's how multi-
 // column sort is demonstrated. The first click on a column that is
 // already sorted flips its direction; a second click removes it.
-let sort_by: Array&lt;SortBy&gt; = [];
+let mut sort_by: Array&lt;SortBy&gt; = [];
 
 let cycle_sort = |#column: string| on column {
     sort_by &lt;- select array::find(sort_by, |s| s.column == column) {
@@ -18982,9 +19005,13 @@ mod icon;
 // user input: Text, Toggle, Combo, Spin. Each cell is published with
 // an #on_write handler so edits round-trip through netidx.
 
-// One host's four cells. A parameter is the cell's state: its
+// One host's four cells. Each mutable local holds the cell's state: its
 // #on_write writes it, and the publish republishes the new value.
 let publish_host = |#name: string, #enabled: bool, #zone: string, #cpu: f64, host: string| {
+    let mut name = name;
+    let mut enabled = enabled;
+    let mut zone = zone;
+    let mut cpu = cpu;
     let base = "/local/graphix/data_table_editable/[host]";
     net::publish(#on_write: |v: string| name &lt;- v, "[base]/name", name);
     net::publish(#on_write: |v: bool| enabled &lt;- v, "[base]/enabled", enabled);
@@ -19037,7 +19064,7 @@ let make_columns = |raw: Array&lt;string&gt;| array::map(raw, |name| select name
 let raw_tbl = net::list_table("/local/graphix/data_table_editable")$;
 let tbl = { rows: raw_tbl.rows, columns: make_columns(raw_tbl.columns) };
 
-let selection: Array&lt;string&gt; = [];
+let mut selection: Array&lt;string&gt; = [];
 
 let layout = column(
     #spacing: &amp;12.0,
@@ -19095,7 +19122,7 @@ net::publish("/local/graphix/data_table_calculated/r2/B", rv());
 
 let raw_tbl = net::list_table("/local/graphix/data_table_calculated")$;
 
-let data: Map&lt;string, Map&lt;string, i64&gt;&gt; = {};
+let mut data: Map&lt;string, Map&lt;string, i64&gt;&gt; = {};
 
 // Append a virtual `sum` column to the resolver-derived table. The
 // bare strings from `sys::net::list_table` continue to mean "Netidx-
@@ -19160,7 +19187,7 @@ mod icon;
 // on a sine-wave pattern staggered per row. The Sparkline column
 // accumulates the history and draws a rolling chart.
 let tick = time::timer(duration:1.s, true);
-let t = 0.;
+let mut t = 0.;
 t &lt;- tick ~ t + 1.;
 
 let cpu_1 = 50.0 + 40.0 * math::sin(t / 4.0);
@@ -19229,7 +19256,7 @@ net::publish("/local/graphix/data_table_virtual/nr0/score", rv());
 net::publish("/local/graphix/data_table_virtual/nr1/score", rv());
 net::publish("/local/graphix/data_table_virtual/nr2/score", rv());
 
-let score: Map&lt;string, f64&gt; = {};
+let mut score: Map&lt;string, f64&gt; = {};
 
 let tbl = {
     let raw = net::list_table("/local/graphix/data_table_virtual")$;
@@ -19320,13 +19347,14 @@ mod icon;
 // * Selection echoed in the footer
 
 let tick = time::timer(duration:1.s, true);
-let t = 0.;
+let mut t = 0.;
 t &lt;- tick ~ t + 1.;
 
 type State = [`Healthy, `Degraded, `Down];
 
 // Publish a fleet of 1024 services. state is writable (Combo).
 let svc = |#state:State, #cpu:f64, #uptime:f64, #name:string| {
+    let mut state = state;
     net::publish(
         #on_write: |v: State| state &lt;- v,
         "/local/graphix/data_table_dashboard/[name]/state",
@@ -19351,7 +19379,7 @@ array::init(1024, |i| svc(
     #cpu:rn(0., 30.) + rn(1., 5.) * math::sin((t + rn(0., 5.)) / rn(1., 5.))
 ));
 
-let last_action = "";
+let mut last_action = "";
 
 // Map the resolver-derived columns array. Bare-string entries
 // (anything we don't recognize) pass through as default Text columns;
@@ -19393,7 +19421,7 @@ let make_columns = |raw: Array&lt;string&gt;| array::map(raw, |name| select name
 
 // Caller-side filter: apply the regex to the Table's rows, then
 // rewrap with the column specs.
-let pattern = "";
+let mut pattern = "";
 let tbl: Table = {
     let raw = net::list_table("/local/graphix/data_table_dashboard")$;
     let rows = select str::len(pattern) {
@@ -19409,12 +19437,12 @@ let tbl: Table = {
     { rows, columns: make_columns(raw.columns) }
 };
 
-let sort_col = "state";
-let sort_dir: SortDirection = `Ascending;
+let mut sort_col = "state";
+let mut sort_dir: SortDirection = `Ascending;
 let sort_by: Array&lt;SortBy&gt; = [{ column: sort_col, direction: sort_dir }];
 
 // Selection + footer
-let selection: Array&lt;string&gt; = [];
+let mut selection: Array&lt;string&gt; = [];
 
 let controls = row(
     #spacing: &amp;10.0,
@@ -19740,7 +19768,7 @@ let layout = column(
 <pre><code class="language-graphix">use gui::{window, column::column, container::container, menu, text::text};
 mod icon;
 
-let status = "Right-click anywhere";
+let mut status = "Right-click anywhere";
 
 let items = [
     menu::action(

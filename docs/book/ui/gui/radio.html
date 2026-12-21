@@ -199,8 +199,8 @@ val radio: fn(
 <pre><code class="language-graphix">use gui::{window, column::column, radio::radio, text::text};
 mod icon;
 
-let size: [`Small, `Medium, `Large] = `Medium;
-let dir: [`Vertical, `Horizontal] = `Vertical;
+let mut size: [`Small, `Medium, `Large] = `Medium;
+let mut dir: [`Vertical, `Horizontal] = `Vertical;
 
 let col = column(
     #spacing: &amp;15.0,

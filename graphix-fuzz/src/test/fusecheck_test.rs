@@ -48,7 +48,7 @@ fn mismatches_name_every_way_the_manifest_can_be_wrong() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_budget_abort_leaves_the_count() {
     let at_birth = "{let rec f = |n: i64| -> i64 select n { i64:-1 => i64:0, \
-                        _ => n + f(n + {let s = i64:0; s <- i64:0}) }; f(i64:0)}";
+                        _ => n + f(n + {let mut s = i64:0; s <- i64:0}) }; f(i64:0)}";
     let at_first_input = "{let x = array::iter([i64:0, i64:2, i64:0, i64:4]); \
                               let rec f = |n: i64| -> i64 select n {i64:0 => i64:0, \
                               _ => i64:4 - f(n - i64:1)}; f(x - i64:1)}";

@@ -203,7 +203,7 @@ one more latch, which the event fills.</p>
 <p><strong>A write lands after the event.</strong> <code>&lt;-</code> takes effect in the next cycle
 as always, so every read in the block sees the value from before the
 event. That is what makes a counter work:</p>
-<pre><code class="language-graphix">let clicks = 0;
+<pre><code class="language-graphix">let mut clicks = 0;
 let press = |c| on c { clicks &lt;- clicks + 1 };
 press(1);
 clicks

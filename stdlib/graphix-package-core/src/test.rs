@@ -241,10 +241,10 @@ mod order_check_test {
     crate::run!(
         range_error_queues_behind_in_flight_elements,
         r#"{
-            let j = 5;
+            let mut j = 5;
             let r = range(0, j);
             j <- select r { 2 => -1, _ => never() };
-            let log = "";
+            let mut log = "";
             log <- select r {
                 i64 as n => n ~ "[log][n],",
                 error as _ => never()

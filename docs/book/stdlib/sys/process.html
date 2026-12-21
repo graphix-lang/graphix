@@ -277,7 +277,7 @@ status source. To track running state, give it an initial value:</p>
     #kill_on_drop: true,
     "/bin/sh"
 ))$;
-let status: [`Running, `Exited(sys::process::ExitStatus)] = `Running;
+let mut status: [`Running, `Exited(sys::process::ExitStatus)] = `Running;
 status &lt;- `Exited(sys::process::wait(child.proc)$);
 println("[status]")
 </code></pre>

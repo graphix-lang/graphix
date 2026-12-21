@@ -19,7 +19,7 @@
 // The sibling pins in `init-over-limit-aug2026/` cover the clamp's
 // other two effects (retained slots, the clobbered length memory).
 {
-    let v = array::init(16777217, |i: i64| i);
+    let mut v = array::init(16777217, |i: i64| i);
     v <- [1];
     v
 }

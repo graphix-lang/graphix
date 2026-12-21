@@ -14,8 +14,8 @@ use graphix_package_core::{
 macro_rules! clocked {
     ($body:literal) => {
         concat!(
-            "{ let step = 0; step <- select step { n if n < 12 => n + 1, _ => never() }; ",
-            "let ev = never<i64>(); ",
+            "{ let mut step = 0; step <- select step { n if n < 12 => n + 1, _ => never() }; ",
+            "let mut ev = never<i64>(); ",
             $body,
             " }"
         )
@@ -250,7 +250,7 @@ run!(
     clocked!(
         "ev <- select step { 4 => 40, 8 => 80, _ => never() }; \
          let t = select step { 2 => null, _ => never() }; \
-         let out = 0; \
+         let mut out = 0; \
          seq t { \
              out <- try { let a = await(ev); a } with(_) { -1 }; \
              let first = out; \
@@ -266,9 +266,9 @@ run!(
 run!(
     await_nested_isolation_and_quiet_moved_wake,
     r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 18 => n + 1, _ => never() };
-    let ev2 = never<i64>();
+    let mut ev2 = never<i64>();
     let inner_go = never<i64>();
     ev2 <- select step { 1 => 10, _ => never() };
     let go2 = select step { 4 => 1, _ => never() };
@@ -280,14 +280,14 @@ run!(
         };
         a
     };
-    let l_nested = [];
+    let mut l_nested = [];
     l_nested <- s_nested ~ array::push(l_nested, s_nested);
 
-    let outer = true;
+    let mut outer = true;
     outer <- select step { 3 => false, 5 => true, _ => never() };
-    let src = 0;
+    let mut src = 0;
     src <- select step { 1 => 10, _ => never() };
-    let h = never();
+    let mut h = never();
     let _ = select outer {
         true => {
             let inner = src + 1;
@@ -299,7 +299,7 @@ run!(
     let ev3 = h(0);
     let go3 = select step { 6 => 1, _ => never() };
     let s_moved = seq go3 { await(ev3) };
-    let l_moved = [];
+    let mut l_moved = [];
     l_moved <- s_moved ~ array::push(l_moved, s_moved);
     select step { 17 => (l_nested, l_moved), _ => never() }
 }"#,
@@ -310,15 +310,15 @@ run!(
 run!(
     seq_machine_preserves_late_fires_across_steps,
     r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 25 => n + 1, _ => never() };
     let go = select step { 2 => 1, 10 => 2, _ => never() };
     let ready = select step { 4 => true, 16 => true, _ => false };
-    let tick_above = never<i64>();
+    let mut tick_above = never<i64>();
     tick_above <- select step { 5 => 100, 12 => 200, _ => never() };
     let y_above = tick_above + 1;
-    let f_above = never();
-    let f_below = never();
+    let mut f_above = never();
+    let mut f_below = never();
     let res_above = seq go {
         until live(ready);
         let v = live(once(f_above(0)));
@@ -329,14 +329,14 @@ run!(
         let v = live(once(f_below(0)));
         (go, v)
     };
-    let tick_below = never<i64>();
+    let mut tick_below = never<i64>();
     tick_below <- select step { 5 => 100, 12 => 200, _ => never() };
     let y_below = tick_below + 1;
     f_above <- select step { 1 => |_| y_above, _ => never() };
     f_below <- select step { 1 => |_| y_below, _ => never() };
-    let log_above = [];
+    let mut log_above = [];
     log_above <- res_above ~ array::push(log_above, res_above);
-    let log_below = [];
+    let mut log_below = [];
     log_below <- res_below ~ array::push(log_below, res_below);
     select step { 24 => (log_above, log_below), _ => never() }
 }"#,

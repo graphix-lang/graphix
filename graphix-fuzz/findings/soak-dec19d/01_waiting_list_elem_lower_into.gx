@@ -1,2 +1,2 @@
 // Unannotated binding wrapping a list literal whose element waits on a pending select.
-{ let mt: List<[i64, null]> = { let tm__0 = [<null, { let y = never(); let x = str::parse("52")$; let a: i64 = x; y <- x; select y { i64 as v => v } }, null>]; tm__0 }; mt }
+{ let mt: List<[i64, null]> = { let tm__0 = [<null, { let mut y = never(); let x = str::parse("52")$; let a: i64 = x; y <- x; select y { i64 as v => v } }, null>]; tm__0 }; mt }

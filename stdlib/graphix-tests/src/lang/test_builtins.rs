@@ -237,7 +237,7 @@ async fn rust_panics_in_a_kernel(mode: Mode) -> Result<()> {
             let cmp = |a, b| select boom(a.0) < boom(b.0) { true => `Less, false => `Greater }
         };
         impl Display for K { let fmt = |k| "[boom(k.0)]" };
-        let n = 10;
+        let mut n = 10;
         n <- select n { k if k < 20 => k + 1, _ => never() };"#;
     for body in [
         "#[native] (boom(n) + 1)",
@@ -388,18 +388,18 @@ async fn unread_quantifier_settles_through_a_written_alias(mode: Mode) -> Result
         )
     };
     for body in [
-        "let t = f; t <- f; t(3)",
-        "let t = f; t <- f; let g = t; g(3)",
-        "let t = f; let g = t; t <- f; g(3)",
-        "{ let t = f; t <- f; t }(3)",
+        "let mut t = f; t <- f; t(3)",
+        "let mut t = f; t <- f; let g = t; g(3)",
+        "let mut t = f; let g = t; t <- f; g(3)",
+        "{ let mut t = f; t <- f; t }(3)",
         "let t = f; let g = t; g(3)",
-        "let t = f; t <- f; let h: [fn(v: i64) -> i64, null] = null; t(#h: h, 3)",
-        "let t = f; t <- f; let g = t; let h: [fn(v: i64) -> i64, null] = null; g(#h: h, 3)",
+        "let mut t = f; t <- f; let h: [fn(v: i64) -> i64, null] = null; t(#h: h, 3)",
+        "let mut t = f; t <- f; let g = t; let h: [fn(v: i64) -> i64, null] = null; g(#h: h, 3)",
     ] {
         let out = run(&code(body), mode).await?;
         assert_eq!(out.first(), Some(&Value::I64(3)), "{body}: {out:?}");
     }
-    let body = "let t = f; t <- f; t(#h: |v| 0, 3)";
+    let body = "let mut t = f; t <- f; t(#h: |v| 0, 3)";
     let e = run(&code(body), mode).await.unwrap_err();
     let message = format_compact!("{e:#}");
     assert!(message.contains("must be known here"), "{body}: {message}");
@@ -476,7 +476,7 @@ async fn read_quantifier_keeps_type_directed_message(mode: Mode) -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn prune_audit_refuses_a_queued_effect() -> Result<()> {
     let code = "{
-  let n = 0;
+  let mut n = 0;
   select n { x if x < 3 => n <- (x ~ n) + 1, _ => never() };
   let leak = |x: i64| -> i64 'test_unmarked_effect;
   leak(1);
@@ -534,7 +534,7 @@ async fn calls_in_order_across_a_sleep(mode: Mode) -> Result<()> {
     let key = SLOW_KEYS.fetch_add(1, Ordering::Relaxed);
     let code = format!(
         "{{
-  let step = 0;
+  let mut step = 0;
   step <- select step {{ s if s < 3 => s + 1, _ => never() }};
   let ev = select step {{ 0 => `Call(1), 3 => `Call(2), _ => `Idle }};
   let slow = |key: i64, k: i64, ms: i64| -> i64 'test_slow_log;

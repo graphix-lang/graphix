@@ -171,8 +171,8 @@
 so a type a statement leaves undecided is decided when it ends: <code>_</code>
 where nothing says otherwise (<code>let e = []</code> is <code>Array&lt;_&gt;</code>, <code>let y = never()</code> is <code>_</code>). A later statement, on the same line or a later one,
 that would decide it otherwise is refused, naming the binding to
-annotate: after <code>let e = []</code>, <code>e &lt;- [1]</code> asks for <code>let e: Array&lt;i64&gt; = []</code>. A function a later statement writes such a binding from is held to
-its type: after <code>let y = never()</code>, <code>let p = |x| { y &lt;- x; x }</code> takes
+annotate: after <code>let mut e = []</code>, <code>e &lt;- [1]</code> asks for <code>let mut e: Array&lt;i64&gt; = []</code>. A function a later statement writes such a binding from is held to
+its type: after <code>let mut y = never()</code>, <code>let p = |x| { y &lt;- x; x }</code> takes
 only <code>_</code>, so <code>p(1)</code> is refused. Lambdas that meet as one type, in an
 array or a select's arms, are one function type whose parameters were
 decided by nothing, so they settle too: after <code>let fs = [|x| x, |y| y]</code>, <code>fs[0]$(1)</code> is refused; write <code>let fs: Array&lt;fn(x: i64) -&gt; i64&gt; = ..</code>. A generic function a statement leaves in a binding (<code>let j = s.g</code>, <code>s</code> a struct of functions) stays generic: every later statement's
@@ -289,7 +289,7 @@ packages compiled in. See <a href="./packages/overview.html">Packages</a> for fu
 <h3 id="why-programs-keep-running"><a class="header" href="#why-programs-keep-running">Why Programs Keep Running</a></h3>
 <p>Graphix programs are reactive dataflow graphs. When you run an expression that produces output, that output can update over time as upstream values change. The shell keeps the program running to display these updates.</p>
 <p>For example:</p>
-<pre><code class="language-graphix">let count = 0;
+<pre><code class="language-graphix">let mut count = 0;
 let timer = sys::time::timer(duration:1.s, true);
 count &lt;- timer ~ (count + 1);
 count
@@ -333,7 +333,7 @@ TUI mode and renders the widget in the terminal (see
 GUI windows (see <a href="./ui/gui/overview.html">GUI Overview</a>).</li>
 </ul>
 <p>Anything else prints to stdout. For example, in the REPL:</p>
-<pre><code class="language-graphix">〉let count = 0
+<pre><code class="language-graphix">〉let mut count = 0
 〉count &lt;- sys::time::timer(duration:1.s, true) ~ count + 1
 〉tui::text::text(&amp;"count is [count]")
 </code></pre>

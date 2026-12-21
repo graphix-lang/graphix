@@ -12,7 +12,7 @@ use graphix_package_core::{
 macro_rules! clocked {
     ($body:literal) => {
         concat!(
-            "{ let step = 0; step <- select step { n if n < 8 => n + 1, _ => never() }; ",
+            "{ let mut step = 0; step <- select step { n if n < 8 => n + 1, _ => never() }; ",
             "let k = select step { 2 => null, 5 => null, 7 => null, _ => never() }; ",
             $body,
             " }"
@@ -43,7 +43,7 @@ run!(
 run!(
     a_constant_acts_at_each_start_and_not_before,
     clocked!(
-        "let out = 0; fresh k { out <- 7 }; \
+        "let mut out = 0; fresh k { out <- 7 }; \
          array::group((step ~ out, count(out)), |i, _| i == 9)"
     ),
     prints(
@@ -57,7 +57,7 @@ run!(
 run!(
     what_it_reads_fires_with_the_value_that_stands,
     clocked!(
-        "let lvl = 0; lvl <- select step { 1 => 5, _ => never() }; \
+        "let mut lvl = 0; lvl <- select step { 1 => 5, _ => never() }; \
          let v = fresh k { uniq(lvl) }; array::group(v, |i, _| i == 3)"
     ),
     prints("[i64:5, i64:5, i64:5]")
@@ -91,7 +91,7 @@ run!(
     an_on_block_inside_counts_within_one_life,
     clocked!(
         "let key = select step { 3 => null, 8 => null, _ => never() }; \
-         let v = fresh k { let n = 0; on key { n <- n + 1 }; n }; \
+         let v = fresh k { let mut n = 0; on key { n <- n + 1 }; n }; \
          array::group(v, |i, _| i == 5)"
     ),
     prints("[i64:0, i64:1, i64:0, i64:0, i64:1]")
@@ -103,8 +103,8 @@ run!(
 run!(
     a_capture_that_stands_fires_at_the_start,
     clocked!(
-        "let key = 0; key <- select step { 1 => 10, _ => never() }; \
-         let v = fresh k { let n = 0; on key { n <- n + 1 }; n }; \
+        "let mut key = 0; key <- select step { 1 => 10, _ => never() }; \
+         let v = fresh k { let mut n = 0; on key { n <- n + 1 }; n }; \
          array::group(v, |i, _| i == 6)"
     ),
     prints("[i64:0, i64:1, i64:0, i64:1, i64:0, i64:1]")
@@ -130,7 +130,7 @@ run!(
 run!(
     a_later_start_takes_the_kernels_of_the_first,
     clocked!(
-        "let v = fresh k { let n = 0; \
+        "let v = fresh k { let mut n = 0; \
          on k { n <- n + map::fold_kv({\"a\" => 1, \"b\" => 2}, 0, |acc, _, x| acc + x) }; n }; \
          array::group(v, |i, _| i == 6)"
     ),
@@ -142,7 +142,7 @@ run!(
 run!(
     a_fresh_block_in_an_on_block_runs_live,
     clocked!(
-        "let j = select step { 3 => null, 6 => null, _ => never() }; let n = 0; \
+        "let j = select step { 3 => null, 6 => null, _ => never() }; let mut n = 0; \
          on j { fresh k { n <- step } }; array::group(n, |i, _| i == 8)"
     ),
     prints("[i64:0, i64:2, i64:3, i64:4, i64:5, i64:6, i64:7, i64:8]")
@@ -164,10 +164,10 @@ run!(
 // 2 while the arm slept, and the second visit shows it at once.
 run!(
     an_arm_starts_over_at_each_visit,
-    "{ let step = 0; step <- select step { n if n < 8 => n + 1, _ => never() }; \
-       let tab: [`A, `B] = `A; \
+    "{ let mut step = 0; step <- select step { n if n < 8 => n + 1, _ => never() }; \
+       let mut tab: [`A, `B] = `A; \
        tab <- select step { 1 => `B, 3 => `A, 5 => `B, 7 => `A, _ => never() }; \
-       let data = 1; data <- select step { 2 => 2, 4 => 3, 6 => 4, _ => never() }; \
+       let mut data = 1; data <- select step { 2 => 2, 4 => 3, 6 => 4, _ => never() }; \
        let view = select uniq(tab) { \
          t@ `A => fresh t { (uniq(data), count(step)) }, \
          `B => never() }; \
@@ -181,7 +181,7 @@ run!(
 run!(
     a_raise_in_the_block_reaches_the_catch_around_it,
     clocked!(
-        "let hits = 0; catch(e) hits <- e ~ hits + 1; fresh k { error(`Bad)? }; \
+        "let mut hits = 0; catch(e) hits <- e ~ hits + 1; fresh k { error(`Bad)? }; \
          array::group(hits, |i, _| i == 4)"
     ),
     prints("[i64:0, i64:1, i64:2, i64:3]")
@@ -216,7 +216,7 @@ run!(
 // build fuses nothing: every kernel here is a start's.
 run!(
     a_later_start_raises_from_the_kernel_an_earlier_one_built,
-    "{ let ev = array::iter([0, -1, 2]); let hits = 0; \
+    "{ let ev = array::iter([0, -1, 2]); let mut hits = 0; \
      fresh ev { array::fold([1, 2], ev, |a, _| { \
      catch(e) hits <- e ~ hits + 1; #[native] (a %? a)? }) }; \
      array::group(hits, |n, _| n == 4) }",
@@ -227,16 +227,16 @@ run!(
 run!(
     fresh_standing_bottom_through_lambda_default_stays_stale,
     r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { k if k < 6 => k + 1, _ => never() };
     let ev = select step { 0 => 2, 4 => 3, _ => never() };
-    let out = 42;
+    let mut out = 42;
     let v = fresh let p = ev {
         out <- p;
-        let d1 = 0;
+        let mut d1 = 0;
         let t1 = select d1 { 1 => 1, _ => never() };
         d1 <- 1;
-        let d2 = 0;
+        let mut d2 = 0;
         let t2 = select d2 { 1 => 1, _ => never() };
         d2 <- t1;
         let r = t2 ~ 0;

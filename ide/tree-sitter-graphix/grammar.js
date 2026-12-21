@@ -509,7 +509,7 @@ module.exports = grammar({
     // Let binding - low precedence so RHS captures full expression
     let_binding: $ => prec.right(-1, seq(
       'let',
-      optional('rec'),
+      optional(choice('rec', 'mut')),
       field('pattern', $.structure_pattern),
       optional(seq(':', field('type', $._type))),
       '=',
@@ -851,6 +851,7 @@ module.exports = grammar({
       optional(choice(
         seq(
           'let',
+          optional('mut'),
           field('pattern', $.structure_pattern),
           optional(seq(':', field('type', $._type))),
           '=',
@@ -874,6 +875,7 @@ module.exports = grammar({
       choice(
         seq(
           'let',
+          optional('mut'),
           field('pattern', $.structure_pattern),
           optional(seq(':', field('type', $._type))),
           '=',
@@ -894,6 +896,7 @@ module.exports = grammar({
       choice(
         seq(
           'let',
+          optional('mut'),
           field('pattern', $.structure_pattern),
           optional(seq(':', field('type', $._type))),
           '=',

@@ -10,7 +10,7 @@ use graphix_package_core::{
 use netidx_value::Value;
 
 const CLOCK: &str = r#"
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 60 => n + 1, _ => never() };
 "#;
 
@@ -190,7 +190,10 @@ async fn value_forms(mode: Mode) -> Result<()> {
             "let before = request * 2; let x = try { bad(request)? } with(e) { before }; x",
             vec![2, 2, 3],
         ),
-        ("let out = 0; out <- try { bad(request)? } with(_) { -1 }; out", vec![-1, 2, 3]),
+        (
+            "let mut out = 0; out <- try { bad(request)? } with(_) { -1 }; out",
+            vec![-1, 2, 3],
+        ),
         (
             "println(\"start [request]\"); try { bad(request)? } with(e) { println(\"toast\") }; request * 3",
             vec![3, 6, 9],
@@ -360,7 +363,7 @@ modes!(seq_in_try_lowers_once);
 async fn abort_while_errors_drain(mode: Mode) -> Result<()> {
     let (values, _) = run_delta(
         r#"{
-            let step = 0;
+            let mut step = 0;
             step <- select step { n if n < 30 => n + 1, _ => never() };
             let go = select step { 1 | 5 => step, _ => never() };
             seq let c = go; abort(select step { 3 => true, _ => never() }) {
@@ -409,7 +412,7 @@ run!(
     r#"{
   let t = 1;
   let bad = |x: i64| -> [i64, Error<`E>] error(`E);
-  let x: [i64, string] = 0;
+  let mut x: [i64, string] = 0;
   seq t {
     x <- try { bad(1)? } with(e) { "fallback" };
     x
@@ -425,8 +428,8 @@ run!(
     connected_try_writes_past_a_shadowing_name,
     r#"{
   let t = 1;
-  let x = 0;
-  let e = 0;
+  let mut x = 0;
+  let mut e = 0;
   seq t {
     x <- try { let x = 1; x + 4 } with(e) { 0 };
     e <- try { error(`Boom)?; 5 } with(e) { 7 };
@@ -447,16 +450,26 @@ run!(
     |v: Result<&Value>| matches!(v, Ok(Value::I64(7)))
 );
 
-// An annotated `with(e: T)` seals `e` at `T` (so writing another type is
-// refused), while an unannotated or generic-lambda-hosted `try ... with`
-// instantiates cleanly.
+// An annotated `with(e: T)` seals `e` at `T` (so a wider error raised in
+// `try` is refused), while an unannotated or generic-lambda-hosted
+// `try ... with` instantiates cleanly.
 run!(
     typed_with_binder_seals_error_cell,
+    r#"seq {
+  try { error(`A)?; error(`B)?; 1 }
+  with(e: Error<ErrChain<`A>>) { 2 }
+}"#,
+    refused("`A does not contain `B");
+    FuseExpect::None
+);
+
+run!(
+    with_binder_is_immutable,
     r#"seq {
   try { error(`A)?; 1 }
   with(e: Error<ErrChain<`A>>) { e <- "bad"; 2 }
 }"#,
-    refused("does not contain string");
+    refused("catch bindings are immutable");
     FuseExpect::None
 );
 
@@ -478,10 +491,10 @@ run!(
 run!(
     try_shadowing_let_does_not_mask_outer_mut_write,
     r#"{
-  let ptr = never();
+  let mut ptr = never();
   *ptr <- { g: |x: i64| x + 1 };
   seq {
-    let f = { g: |x| x };
+    let mut f = { g: |x| x };
     let a = str::len(f.g("hello"));
     let _ = try { let f = 1; f } with(_) { 0 };
     ptr <- &mut f;
@@ -495,7 +508,7 @@ run!(
 run!(
     outer_write_does_not_taint_inner_try_polymorphic_let,
     r#"{
-  let f = 1;
+  let mut f = 1;
   let res = seq {
     try {
       let f = |x| x;

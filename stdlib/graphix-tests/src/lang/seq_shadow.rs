@@ -9,7 +9,7 @@ async fn check(body: &str, expected: &[i64], mode: Mode) -> Result<()> {
             if form == "seq" { "1 => 1, 25 => 2, 50 => 3" } else { "1 | 2 | 3 => step" };
         let code = format!(
             r#"{{
-                let step = 0;
+                let mut step = 0;
                 step <- select step {{ n if n < 75 => n + 1, _ => never() }};
                 let request = select step {{ {requests}, _ => never() }};
                 {form} request {{ {body} }}
@@ -67,7 +67,7 @@ async fn initializers_and_patterns(mode: Mode) -> Result<()> {
 }
 
 async fn writes(mode: Mode) -> Result<()> {
-    for body in ["let x = request; let a = &mut x; let x = 99; \
+    for body in ["let mut x = request; let a = &mut x; let mut x = 99; \
          *a <- *a + 10; x <- x + 1; *a"]
     {
         check(body, &[11, 12, 13], mode).await?;

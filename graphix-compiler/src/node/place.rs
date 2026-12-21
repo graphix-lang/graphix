@@ -617,39 +617,6 @@ impl Place {
         fuse_parts(keys, ctx).map(|_| ())
     }
 
-    /// Whether the part the steps reach in the type of the binding `r`
-    /// names holds a variable a read of the binding copies; where a step
-    /// does not resolve, whether what it stands on does.
-    fn part_holds_generic(&self, ctx: &CompileCtx, r: &Ref) -> bool {
-        let Some(bind) = ctx.env.by_id.get(&r.id) else { return true };
-        let mut t = bind.typ.clone();
-        for step in &self.steps {
-            let Some(mut whole) = t.with_deref(|b| b.cloned()) else {
-                return crate::holds_generic(&t);
-            };
-            if let Type::Ref(_) = &whole {
-                match whole.lookup_ref(&ctx.env) {
-                    Ok(named) => whole = named,
-                    Err(_) => return crate::holds_generic(&whole),
-                }
-            }
-            let part = match (step, &whole) {
-                (PlaceStep::Field(n), Type::Struct(fs)) => {
-                    fs.iter().find(|(f, ..)| *f == n.name).map(|(_, t, _)| t.clone())
-                }
-                (PlaceStep::Tuple(i), Type::Tuple(ts)) => ts.get(*i).cloned(),
-                (PlaceStep::Index(_), Type::Array(e)) => Some(Type::clone(e)),
-                (PlaceStep::Key(..), Type::Map(m)) => Some(m.value.clone()),
-                _ => None,
-            };
-            match part {
-                Some(part) => t = part,
-                None => return crate::holds_generic(&whole),
-            }
-        }
-        crate::holds_generic(&t)
-    }
-
     /// The element type: each step's accessor rule over the root's type,
     /// without the access's failure (a place handles that at runtime). A
     /// writable field step over a union needs every member's field to be
@@ -833,32 +800,23 @@ impl ByRef {
                         pos: spec.pos,
                         ori: spec.ori.clone(),
                         binder: Some(env::Binder::Referent),
+                        mutable: matches!(mutability, Mutability::Mut),
                     };
                     ctx.env.by_id.insert(id, Arc::new(cell));
                 }
                 (Referent::Channel(child), Type::ByRef(mutability, TypArc::new(referent)))
             }
         };
-        // a binding a writable reference names is written as a `<-` target
-        // is: a wake keeps its last write, and a call through it dispatches
+        // a writable reference may target only a mutable binding in this module
         if let Mutability::Mut = mutability {
-            let (named, place) = match &referent {
-                Referent::Place(p) => {
-                    ((&*p.root as &dyn Any).downcast_ref::<Ref>(), Some(p))
-                }
-                Referent::Channel(c) => ((&**c as &dyn Any).downcast_ref::<Ref>(), None),
+            let named = match &referent {
+                Referent::Place(p) => (&*p.root as &dyn Any).downcast_ref::<Ref>(),
+                Referent::Channel(c) => (&**c as &dyn Any).downcast_ref::<Ref>(),
             };
-            if let Some(r) = named {
-                if let Some(bind) = ctx.env.by_id.get(&r.id) {
-                    super::check_same_module_write(bind, scope, true)
-                        .map_err(|e| e.at(&spec))?;
-                }
-                if narrows_generic(ctx, r)
-                    && place.is_none_or(|p| p.part_holds_generic(ctx, r))
-                {
-                    return Err(narrowing_refusal(ctx, r).at(&spec));
-                }
-                ctx.mark_connect_target(r.id).map_err(|e| e.at(&spec))?;
+            if let Some(r) = named
+                && let Some(bind) = ctx.env.by_id.get(&r.id)
+            {
+                super::check_mutable_write(bind, scope, true).map_err(|e| e.at(&spec))?;
             }
         }
         Ok(Self::with(spec, typ, referent, id))
@@ -1454,23 +1412,6 @@ impl Update for Deref {
     fn view(&self) -> NodeView<'_> {
         NodeView::Deref(self)
     }
-}
-
-/// Whether a writable reference to `r` could narrow a binding generalized
-/// before the reference compiled.
-fn narrows_generic(ctx: &CompileCtx, r: &Ref) -> bool {
-    ctx.env.poly_binds.contains(&r.id) && ctx.generalized_earlier(r.id)
-}
-
-fn narrowing_refusal(ctx: &CompileCtx, r: &Ref) -> anyhow::Error {
-    let (name, hint) = match ctx.env.by_id.get(&r.id) {
-        Some(bind) => super::generic_target(&ctx.env, bind),
-        None => (format_compact!("{}", r.spec), ""),
-    };
-    anyhow::anyhow!(
-        "{name} is generic, and a writable reference to it would let a write narrow it: \
-         write it with <- a value as general{hint}"
-    )
 }
 
 impl ByRef {

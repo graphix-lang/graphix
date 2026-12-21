@@ -68,7 +68,7 @@ async fn timer_fires_leave_no_store_entries() -> Result<()> {
     let (eid, _expr) = compile_one(
         &ctx,
         "{
-          let k = 0;
+          let mut k = 0;
           k <- sys::time::timer(duration:0.005s, true) ~ k + 1;
           k
         }",
@@ -94,8 +94,8 @@ async fn rebind_defaults_leave_no_store_entries() -> Result<()> {
         "{
           let f = |#a: i64 = 1, x: i64| x + a;
           let g = |#b: i64 = 2, x: i64| x * b;
-          let h = f;
-          let k = 0;
+          let mut h = f;
+          let mut k = 0;
           k <- sys::time::timer(duration:0.005s, true) ~ k + 1;
           h <- select k % 2 { 0 => f, _ => g };
           (k, h(k))
@@ -166,7 +166,7 @@ async fn core_hook_sites_leave_no_bindings() -> Result<()> {
         "{
           type T = Abstract<i64>;
           impl Eq for T { let eq = |a, b| true };
-          let n = 0;
+          let mut n = 0;
           n <- sys::time::timer(duration:0.01s, true) ~ n + 1;
           (n, T(n) == T(2))
         }",
@@ -411,7 +411,7 @@ async fn saved_across_reloads(
         outside,
         sig,
         body,
-        "let saved: fn(x: i64) -> i64 = never(); saved <- d::get; (d::v, saved(d::v))",
+        "let mut saved: fn(x: i64) -> i64 = never(); saved <- d::get; (d::v, saved(d::v))",
     )
     .await
 }
@@ -530,7 +530,7 @@ async fn types(ctx: &TestCtx) -> Result<Vec<AbstractId>> {
 async fn a_retired_loads_type_goes_immediately_on_reload(mode: Mode) -> Result<()> {
     let (ctx, mut rx) = fixture_runtime([], crate::TEST_REGISTER, mode, |_| {}).await?;
     let roots = literal!(
-        "let tick: i64 = 0; let probe: i64 = 0; let held: fn(x: i64) -> i64 = never();"
+        "let tick: i64 = 0; let probe: i64 = 0; let mut held: fn(x: i64) -> i64 = never();"
     );
     let _roots = ctx.rt.compile(roots).await?;
     let before = impls_and_types(&ctx).await?;
@@ -594,7 +594,7 @@ async fn a_retired_loads_type_goes_immediately_on_reload(mode: Mode) -> Result<(
 /// from it is still held.
 async fn a_deleted_modules_type_goes_immediately(mode: Mode) -> Result<()> {
     let (ctx, mut rx) = fixture_runtime([], crate::TEST_REGISTER, mode, |_| {}).await?;
-    let roots = literal!("let tick: i64 = 0; let held: fn(x: i64) -> i64 = never();");
+    let roots = literal!("let tick: i64 = 0; let mut held: fn(x: i64) -> i64 = never();");
     let _roots = ctx.rt.compile(roots).await?;
     let before = impls_and_types(&ctx).await?;
     let declared = types(&ctx).await?;
@@ -737,7 +737,7 @@ async fn a_function_escaping_deleted_interface_modules_keeps_nothing_once_droppe
         (
             "/m.gx",
             VfsEntry::from(literal!(
-                "let v = 1; let set = |x: i64| -> null { v <- x; null }; \
+                "let mut v = 1; let set = |x: i64| -> null { v <- x; null }; \
                  let get = |x: i64| x + v"
             )),
         ),
@@ -751,7 +751,7 @@ async fn a_function_escaping_deleted_interface_modules_keeps_nothing_once_droppe
           let f = |k: i64| { mod m; m::set(once(k) ~ k * 100); m::get };
           let xs = select tick % 2 { 0 => [tick], _ => [] };
           let fs = array::map(xs, |x| f(x));
-          let saved: fn(x: i64) -> i64 = never();
+          let mut saved: fn(x: i64) -> i64 = never();
           saved <- fs[0]$;
           (tick, saved(tick))
         }"#,
@@ -798,7 +798,7 @@ async fn both_sides_of_deleted_interface_modules_keep_nothing_once_dropped(
         (
             "/m.gx",
             VfsEntry::from(literal!(
-                "let v = 1; let rv = &mut v; let get = |x: i64| x + v; \
+                "let mut v = 1; let rv = &mut v; let get = |x: i64| x + v; \
                  let set = |x: i64| -> null { v <- x; null }"
             )),
         ),
@@ -1088,7 +1088,8 @@ async fn a_function_escaping_a_dropped_block_keeps_its_imports_while_held() -> R
     const ROUNDS: i64 = 50;
     let (ctx, mut rx) =
         fixture_runtime([], crate::TEST_REGISTER, Mode::Interp, |_| {}).await?;
-    let _g = ctx.rt.compile(literal!("let g: fn(s: string) -> i64 = never();")).await?;
+    let _g =
+        ctx.rt.compile(literal!("let mut g: fn(s: string) -> i64 = never();")).await?;
     let is = |n: i64| move |v: &Value| *v == Value::I64(n);
     let mut early = None;
     for k in 0..5 + ROUNDS {
@@ -1175,7 +1176,7 @@ async fn a_live_blocks_callback_builds_new_slots_against_its_imports() -> Result
     let array = |ns: &[i64]| -> Value {
         ns.iter().copied().map(Value::I64).collect::<Vec<_>>().into()
     };
-    let _a = ctx.rt.compile(literal!("let a = [1, 2]")).await?;
+    let _a = ctx.rt.compile(literal!("let mut a = [1, 2]")).await?;
     let (mapped, _live) =
         compile_one(&ctx, r#"{ use str::len; array::map(a, |x| len("ab") + x) }"#)
             .await?;
@@ -1342,7 +1343,8 @@ async fn escape_and_sweep(
     rx: &mut Events,
     module_decl: &str,
 ) -> Result<graphix_compiler::rt::CompRes> {
-    let g = ctx.rt.compile(literal!("let g: fn(s: string) -> i64 = never();")).await?;
+    let g =
+        ctx.rt.compile(literal!("let mut g: fn(s: string) -> i64 = never();")).await?;
     let a = ctx
         .rt
         .compile(ArcStr::from(format!("{module_decl}; g <- m::make; null")))
@@ -1504,7 +1506,7 @@ async fn escaped_and_called_over<const N: usize>(
     let (ctx, mut rx) =
         fixture_runtime(files, crate::TEST_REGISTER, mode, |_| {}).await?;
     let _saved =
-        ctx.rt.compile(literal!("let saved: fn(x: i64) -> i64 = never();")).await?;
+        ctx.rt.compile(literal!("let mut saved: fn(x: i64) -> i64 = never();")).await?;
     let _prelude = ctx.rt.compile(ArcStr::from(prelude)).await?;
     let mut early = None;
     for i in 0..5 + ROUNDS {
@@ -1607,7 +1609,7 @@ async fn escaped_and_retired(mode: Mode, code: &'static str) -> Result<()> {
     const ROUNDS: usize = 30;
     let (ctx, mut rx) = fixture_runtime([], crate::TEST_REGISTER, mode, |_| {}).await?;
     let _saved =
-        ctx.rt.compile(literal!("let saved: fn(x: i64) -> i64 = never();")).await?;
+        ctx.rt.compile(literal!("let mut saved: fn(x: i64) -> i64 = never();")).await?;
     let mut early = None;
     for i in 0..5 + ROUNDS {
         if i == 5 {
@@ -1763,8 +1765,8 @@ where
     let _roots = ctx
         .rt
         .compile(ArcStr::from(format!(
-            "{roots_prefix}let old: fn(x: i64) -> i64 = never(); \
-             let new: fn(x: i64) -> i64 = never();"
+            "{roots_prefix}let mut old: fn(x: i64) -> i64 = never(); \
+             let mut new: fn(x: i64) -> i64 = never();"
         )))
         .await?;
     let is = |n: i64| move |v: &Value| *v == Value::I64(n);
@@ -1846,7 +1848,7 @@ async fn a_function_outliving_another_inputs_trait_dispatches_to_its_impl(
 ) -> Result<()> {
     let (ctx, mut rx) = fixture_runtime([], crate::TEST_REGISTER, mode, |_| {}).await?;
     let _saved =
-        ctx.rt.compile(literal!("let saved: fn(x: i64) -> i64 = never();")).await?;
+        ctx.rt.compile(literal!("let mut saved: fn(x: i64) -> i64 = never();")).await?;
     let before = held(&ctx).await?;
     let declared = ctx
         .rt
@@ -1932,7 +1934,7 @@ async fn inputs_dropped_in_order_with_files(
     let (ctx, mut rx) =
         fixture_runtime(files, crate::TEST_REGISTER, mode, |_| {}).await?;
     let _saved =
-        ctx.rt.compile(literal!("let saved: fn(x: i64) -> i64 = never();")).await?;
+        ctx.rt.compile(literal!("let mut saved: fn(x: i64) -> i64 = never();")).await?;
     let is = |n: i64| move |v: &Value| *v == Value::I64(n);
     let mut early = None;
     for i in 0..5 + ROUNDS {
@@ -2001,8 +2003,10 @@ async fn a_function_outliving_its_impl_beside_a_standing_trait_dispatches_to_it(
         const ROUNDS: usize = 30;
         let (ctx, mut rx) =
             fixture_runtime([], crate::TEST_REGISTER, mode, |_| {}).await?;
-        let _saved =
-            ctx.rt.compile(literal!("let saved: fn(x: i64) -> i64 = never();")).await?;
+        let _saved = ctx
+            .rt
+            .compile(literal!("let mut saved: fn(x: i64) -> i64 = never();"))
+            .await?;
         let is = |n: i64| move |v: &Value| *v == Value::I64(n);
         let mut early = None;
         for i in 0..5 + ROUNDS {
@@ -2350,7 +2354,7 @@ async fn a_failed_dynamic_reload_keeps_no_orphaned_core_hook_bindings(
     ctx.rt.wait_idle().await?;
     let base = held(&ctx).await?;
     let prog = r#"{
-        let c = i64:0;
+        let mut c = i64:0;
         c <- select c < i64:4 { true => c + i64:1, false => never() };
         let src: string = select c {
             i64:1 => "type PrivC = Abstract<i64>; impl Eq for PrivC { let eq = |a, b| a.0 == b.0 }; let v = select PrivC(1) == PrivC(1) { true => 10, false => 0 }",
@@ -2361,7 +2365,7 @@ async fn a_failed_dynamic_reload_keeps_no_orphaned_core_hook_bindings(
             sig { use core; val v: i64 };
             source src
         };
-        let failed = false;
+        let mut failed = false;
         failed <- select st { error as e => e ~ true, null as _ => false };
         select c { i64:4 => c ~ (d::v, failed), _ => never() }
     }"#;
@@ -2439,7 +2443,7 @@ async fn dynamic_module_trait_reload_keeps_no_orphaned_names(mode: Mode) -> Resu
     ctx.rt.wait_idle().await?;
     let base = held(&ctx).await?;
     let prog = r#"{
-        let c = i64:0;
+        let mut c = i64:0;
         c <- select c < i64:2 { true => c + i64:1, false => never() };
         let src: string = select c {
             i64:0 => "impl Show for i64 { let show = |x| \"a\" }; let v = Show::show(1)",

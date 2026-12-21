@@ -15,7 +15,7 @@ use sys::io::{Lines, Write, Close};
 use sys::tcp::TcpStream;
 
 let handler = |c: TcpStream| {
-    let n = 0;
+    let mut n = 0;
     seqq let line = Lines::lines(c)$ {
         n <- n + 1;
         select line {

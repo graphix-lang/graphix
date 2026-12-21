@@ -84,11 +84,12 @@ can do that with,
 ```
 
 A reference made with `&` is read-only; writing through one needs a writable
-reference, made with `&mut` and typed `&mut T`. Consider,
+reference, made with `&mut` and typed `&mut T`. Taking `&mut` of a binding or a
+place inside one requires that binding to be declared `let mut`. Consider,
 
 ```graphix
 let f = |x: &mut i64| *x <- once(*x) + 1;
-let v = 0;
+let mut v = 0;
 f(&mut v);
 v
 ```
@@ -162,7 +163,7 @@ reads the binding, so `*r` and `v` always agree — on the same cycle, in the sa
 update round.
 
 ```graphix
-let v = 0;
+let mut v = 0;
 let r = &v;
 v <- 7;
 // (0, 0) then (7, 7)
@@ -179,8 +180,8 @@ and a write through a `&mut` place patches the root: the root is
 rebuilt along the path and the new value delivered to the binding.
 
 ```graphix
-let a = [1, 2, 3];
-let s = {x: 1, y: 2};
+let mut a = [1, 2, 3];
+let mut s = {x: 1, y: 2};
 let r = &mut a[1];
 let q = &mut s.y;
 *r <- 20;
@@ -195,7 +196,7 @@ moves.
 
 ```graphix
 let a = [10, 20, 30];
-let i = 0;
+let mut i = 0;
 let r = &a[i];
 i <- 2;
 // 10 then 30
@@ -219,7 +220,7 @@ expression's value. The cell is updated in the same cycle as the expression, as
 a `let` would be, so a deref sees each new value right away:
 
 ```graphix
-let a = 2;
+let mut a = 2;
 let b = 3;
 let r = &(a + b);
 a <- 10;

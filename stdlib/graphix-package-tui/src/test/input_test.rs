@@ -21,8 +21,8 @@ async fn a_guard_refire_answers_nothing() -> Result<()> {
         r#"
 use tui::input_handler::{self, *};
 use tui::text::text;
-let sel = 1;
-let inner_hits = 0;
+let mut sel = 1;
+let mut inner_hits = 0;
 let inner = |e: Event| -> [`Stop, `Continue] on_press(e, |k| {
   inner_hits <- (k ~ inner_hits) + 1;
   `Stop
@@ -55,8 +55,8 @@ async fn a_layout_child_keeps_its_handlers_when_its_constraint_changes() -> Resu
 use tui::input_handler::{self, *};
 use tui::layout::{child, layout};
 use tui::text::text;
-let n = 0;
-let seen = 0;
+let mut n = 0;
+let mut seen = 0;
 let outer = |e: Event| -> [`Stop, `Continue] on_press(e, |k| select k.code {
   c@ `Char("w") => { n <- (c ~ n) + 1; `Continue },
   _ => `Continue
@@ -90,9 +90,9 @@ async fn a_disabled_handler_steps_aside() -> Result<()> {
         r#"
 use tui::input_handler::{self, *};
 use tui::text::text;
-let is_on = true;
-let outer_hits = 0;
-let inner_hits = 0;
+let mut is_on = true;
+let mut outer_hits = 0;
+let mut inner_hits = 0;
 let outer = |e: Event| -> [`Stop, `Continue] on_press(e, |k| select k.code {
   kk@ `Char("d") => { is_on <- kk ~ false; `Stop },
   kk => { outer_hits <- (kk ~ outer_hits) + 1; `Stop }
@@ -134,8 +134,8 @@ async fn a_handler_swapped_mid_call_keeps_working() -> Result<()> {
         r#"
 use tui::input_handler::{self, *};
 use tui::text::text;
-let mode: [`A, `B] = `A;
-let count = 0;
+let mut mode: [`A, `B] = `A;
+let mut count = 0;
 let fa = |e: Event| -> [`Stop, `Continue] on_press(e, |k| select k.code {
   kk@ `Char("m") => { mode <- kk ~ `B; `Stop },
   kk => { count <- (kk ~ count) + 1; `Stop }
@@ -165,7 +165,7 @@ async fn an_unanswered_event_costs_one_event() -> Result<()> {
         r#"
 use tui::input_handler::{self, *};
 use tui::text::text;
-let count = 0;
+let mut count = 0;
 let handle = |e: Event| -> [`Stop, `Continue] on_press(e, |k| select k.code {
   `Char("x") => never(),
   kk => { count <- (kk ~ count) + 1; `Stop }
@@ -186,8 +186,8 @@ async fn typeahead_survives_root_widget_tree_rebuild() -> Result<()> {
     let mut h = TuiTestHarness::new(
         r#"
 use tui::{input_handler::{Event, input_handler, on_press}, text::text};
-let mode: [`A, `B] = `A;
-let n = 0;
+let mut mode: [`A, `B] = `A;
+let mut n = 0;
 let ha = |e: Event| on_press(e, |k| { n <- k ~ n + 1; mode <- k ~ `B; `Stop });
 let hb = |e: Event| on_press(e, |k| { n <- k ~ n + 1; mode <- k ~ `A; `Stop });
 let result = select mode {
@@ -210,8 +210,8 @@ async fn typeahead_survives_subtree_rebuild() -> Result<()> {
     let mut h = TuiTestHarness::new(
         r#"
 use tui::{block::block, input_handler::{Event, input_handler, on_press}, text::text};
-let mode: [`A, `B] = `A;
-let n = 0;
+let mut mode: [`A, `B] = `A;
+let mut n = 0;
 let ha = |e: Event| on_press(e, |k| { n <- k ~ n + 1; mode <- k ~ `B; `Stop });
 let hb = |e: Event| on_press(e, |k| { n <- k ~ n + 1; mode <- k ~ `A; `Stop });
 let body = select mode {
@@ -231,12 +231,12 @@ let result = block(&body)
 const FORM: &str = r#"
 use tui::input_handler::{self, *};
 use tui::form::{self, *};
-let fields: Array<form::Field> = [
+let mut fields: Array<form::Field> = [
   { label: "one", value: "" },
   { label: "two", value: "" }
 ];
-let submitted: Array<string> = [];
-let cancelled = false;
+let mut submitted: Array<string> = [];
+let mut cancelled = false;
 let f = form(
   #title: "f",
   #on_submit: |vs| { submitted <- vs; null },
@@ -293,14 +293,14 @@ async fn an_empty_form_answers_keys() -> Result<()> {
 use tui::input_handler::{self, *};
 use tui::form::{self, *};
 let fields: Array<form::Field> = [];
-let cancelled = false;
+let mut cancelled = false;
 let f = form(
   #title: "f",
   #on_submit: |vs| null,
   #on_cancel: |e| { cancelled <- e ~ true; null },
   fields
 );
-let continued = 0;
+let mut continued = 0;
 let handle = |e: Event| select f.handle(e) {
     r@ `Continue => { continued <- (r ~ continued) + 1; r },
     r => r
@@ -322,10 +322,10 @@ const EDITOR: &str = r#"
 use tui::input_handler::{self, *};
 use tui::line_edit::{self, *};
 use tui::text::text;
-let ed = line_edit::state("héé");
+let mut ed = line_edit::state("héé");
 let v = ed.value;
 let cur = ed.cursor;
-let continued = 0;
+let mut continued = 0;
 let handle = |e: Event| -> [`Stop, `Continue] select line_edit::handle(&mut ed, e) {
   r@ `Continue => { continued <- (r ~ continued) + 1; r },
   r => r
@@ -407,7 +407,7 @@ use tui::browser::browser;
 let p0 = sys::net::publish("/local/browse/r0", 0);
 let p1 = sys::net::publish("/local/browse/r1", 1);
 let path = sys::time::after_idle(duration:200.ms, "/local/browse");
-let selected_path: [string, null] = never();
+let mut selected_path: [string, null] = never();
 let result = browser(
   #size: {width: 40, height: 10},
   #selected_path: &mut selected_path,
@@ -440,16 +440,16 @@ let pa = array::map([0, 1, 2, 3], |i| sys::net::publish("/local/nav/a/a[i]", i))
 let pb = array::map([0, 1], |i| sys::net::publish("/local/nav/b/b[i]", i));
 let la = sys::net::list("/local/nav/a")$;
 let lb = sys::net::list("/local/nav/b")$;
-let path: string = never();
+let mut path: string = never();
 path <- select (array::len(la), array::len(lb)) { l@ (4, 2) => l ~ "/local/nav/a", _ => never() };
-let sel: [string, null] = never();
+let mut sel: [string, null] = never();
 let want: Array<[string, null]> = ["/local/nav/a/a0", "/local/nav/a/a2", "/local/nav/b/b0"];
-let step = 0;
+let mut step = 0;
 step <- select (step, sel) { (s, r) if s < 3 && r == want[s]$ => s + 1, _ => never() };
-let cursor: MoveCursor = never();
+let mut cursor: MoveCursor = never();
 cursor <- select step { 1 => step ~ `Down(2), _ => never() };
 path <- select step { 2 => step ~ "/local/nav/b", 3 => step ~ "/local/nav/a/a3", _ => never() };
-let seen: Array<[string, null]> = [];
+let mut seen: Array<[string, null]> = [];
 seen <- sel ~ array::push(seen, sel);
 let result = browser(#cursor, #selected_row: &mut sel, #size: {width: 40, height: 8}, path)
 "#,
@@ -488,10 +488,10 @@ use tui::{Tui, browser::{MoveCursor, browser}};
 // names of one width list in the order of their numbers
 let pubs = array::init(12, |k| sys::net::publish("/local/ring/r[k + 10]", k));
 let listed = sys::net::list("/local/ring")$;
-let path: string = never();
+let mut path: string = never();
 path <- select array::len(listed) { l if l == 12 => l ~ "/local/ring", _ => never() };
-let cur: MoveCursor = never();
-let sel: [string, null] = never();
+let mut cur: MoveCursor = never();
+let mut sel: [string, null] = never();
 let b: Tui = browser(
   #rate: duration:10.ms,
   #size: {width: 40, height: 4},
@@ -506,13 +506,13 @@ let pending = select b {
   },
   _ => never()
 };
-let step = 0;
+let mut step = 0;
 step <- select (step, sel$, pending) {
   (s, r, 0) if s < 6 && r == "/local/ring/r[s + 10]" => s + 1,
   _ => never()
 };
 cur <- select step { 0 => never(), _ => step ~ `Down(1) };
-let worst = 0;
+let mut worst = 0;
 worst <- select step { 0 => never(), _ => pending ~ max(worst, pending) };
 let answer = select (step, sel$, pending) {
   (6, "/local/ring/r16", 0) => worst,
@@ -552,10 +552,10 @@ async fn a_browser_scrolls_back_down_then_up() -> Result<()> {
 use tui::{Tui, browser::{MoveCursor, browser}};
 let pubs = array::init(12, |k| sys::net::publish("/local/back/r[k]", k));
 let listed = sys::net::list("/local/back")$;
-let path: string = never();
+let mut path: string = never();
 path <- select array::len(listed) { l if l == 12 => l ~ "/local/back", _ => never() };
-let cur: MoveCursor = never();
-let sel: [string, null] = never();
+let mut cur: MoveCursor = never();
+let mut sel: [string, null] = never();
 let b: Tui = browser(
   #rate: duration:10.ms,
   #size: {width: 40, height: 4},
@@ -574,10 +574,10 @@ let script: Array<MoveCursor> = [`Up(1), `Down(1), `Down(1), `Down(1), `Up(1), `
 // the row selected before each move and after the last: an Up at the top
 // selects what it did, so the move after it follows at once
 let want = array::map([0, 0, 1, 10, 11, 10, 1, 0, 1], |k| "/local/back/r[k]");
-let step = 0;
+let mut step = 0;
 step <- select (step, sel$) { (s, r) if s < 9 && r == want[s]$ => s + 1, _ => never() };
 cur <- select step { 0 => never(), s => (s ~ script[s - 1])$ };
-let seen: Array<string> = [];
+let mut seen: Array<string> = [];
 seen <- first ~ array::push(seen, first);
 let done = select step { 9 => step ~ seen, _ => never() };
 let result = b
@@ -600,18 +600,18 @@ async fn a_browser_selection_stays_in_a_shrunk_window() -> Result<()> {
 use tui::{Tui, browser::{MoveCursor, browser}};
 let pubs = array::init(12, |k| sys::net::publish("/local/shrink/r[k]", k));
 let listed = sys::net::list("/local/shrink")$;
-let path: string = never();
+let mut path: string = never();
 path <- select array::len(listed) { l if l == 12 => l ~ "/local/shrink", _ => never() };
-let cur: MoveCursor = never();
-let size = {width: 40, height: 8};
-let sel: [string, null] = never();
+let mut cur: MoveCursor = never();
+let mut size = {width: 40, height: 8};
+let mut sel: [string, null] = never();
 let b: Tui = browser(#size: size, #cursor: cur, #selected_row: &mut sel, path);
 let want = array::map([0, 1, 10, 11, 2, 3, 4, 10, 1], |k| "/local/shrink/r[k]");
-let step = 0;
+let mut step = 0;
 step <- select (step, sel$) { (s, r) if s < 9 && r == want[s]$ => s + 1, _ => never() };
 cur <- select step { 0 => never(), x if x <= 6 => step ~ `Down(1), 8 => step ~ `Up(1), _ => never() };
 size <- select step { 7 => step ~ {width: 40, height: 4}, _ => never() };
-let seen: Array<[string, null]> = [];
+let mut seen: Array<[string, null]> = [];
 seen <- sel ~ array::push(seen, sel);
 let done = select step { 9 => step ~ seen, _ => never() };
 let result = b
@@ -650,13 +650,13 @@ async fn a_browser_window_fills_from_a_shrunk_listing() -> Result<()> {
     let mut h = TuiTestHarness::with_viewport(
         r##"
 use tui::{Tui, browser::{MoveCursor, browser}};
-let n = 12;
+let mut n = 12;
 let pubs = array::init(n, |k| sys::net::publish("/local/refill/r[k]", k));
 let listed = sys::net::list("/local/refill")$;
-let path: string = never();
+let mut path: string = never();
 path <- select array::len(listed) { l if l == 12 => l ~ "/local/refill", _ => never() };
-let cur: MoveCursor = never();
-let sel: [string, null] = never();
+let mut cur: MoveCursor = never();
+let mut sel: [string, null] = never();
 let b: Tui = browser(#size: {width: 40, height: 6}, #cursor: cur, #selected_row: &mut sel, path);
 let shown = select b {
   `Table(t) => array::len(*t.rows),
@@ -664,7 +664,7 @@ let shown = select b {
 };
 // the rows shown and the row selected before each step and after the last
 let want = array::map([(5, 0), (5, 2), (5, 9), (3, 2), (3, 1), (3, 0)], |(m, k)| (m, "/local/refill/r[k]"));
-let step = 0;
+let mut step = 0;
 step <- select (step, shown, sel$) {
   (s, m, r) if s < 6 && (m, r) == want[s]$ => s + 1,
   _ => never()
@@ -688,25 +688,25 @@ async fn a_browser_window_fills_from_shrunk_columns() -> Result<()> {
     let mut h = TuiTestHarness::with_viewport(
         r##"
 use tui::{Tui, browser::{MoveCursor, browser}};
-let n = 8;
+let mut n = 8;
 let pubs = array::init(n, |k| [
   sys::net::publish("/local/refill_cols/row0/col[k]", k),
   sys::net::publish("/local/refill_cols/row1/col[k]", k)
 ]);
 let listed = sys::net::list_table("/local/refill_cols")$;
-let path: string = never();
+let mut path: string = never();
 path <- select (array::len(listed.rows), array::len(listed.columns)) {
   l@ (2, 8) => l ~ "/local/refill_cols",
   _ => never()
 };
-let cur: MoveCursor = never();
-let sel: [string, null] = never();
+let mut cur: MoveCursor = never();
+let mut sel: [string, null] = never();
 let b: Tui = browser(#size: {width: 24, height: 6}, #cursor: cur, #selected_path: &mut sel, path);
 let shown = select b {
   `Table(t) => array::len((*t.widths)$) - 1,
   _ => never()
 };
-let step = 0;
+let mut step = 0;
 step <- select (step, sel$) {
   (s, r) if s < 8 && r == "/local/refill_cols/row0/col[s]" => s + 1,
   _ => never()
@@ -730,21 +730,21 @@ async fn a_browser_selection_survives_shrunk_columns() -> Result<()> {
     let mut h = TuiTestHarness::with_viewport(
         r##"
 use tui::{Tui, browser::{MoveCursor, browser}};
-let n = 8;
+let mut n = 8;
 let pubs = array::init(n, |k| [
   sys::net::publish("/local/fewer/row0/col[k]", k),
   sys::net::publish("/local/fewer/row1/col[k]", k)
 ]);
 let listed = sys::net::list_table("/local/fewer")$;
-let path: string = never();
+let mut path: string = never();
 path <- select (array::len(listed.rows), array::len(listed.columns)) {
   l@ (2, 8) => l ~ "/local/fewer",
   _ => never()
 };
-let cur: MoveCursor = never();
-let sel: [string, null] = never();
+let mut cur: MoveCursor = never();
+let mut sel: [string, null] = never();
 let b: Tui = browser(#size: {width: 24, height: 6}, #cursor: cur, #selected_path: &mut sel, path);
-let step = 0;
+let mut step = 0;
 step <- select (step, sel$) {
   (s, r) if s < 8 && r == "/local/fewer/row0/col[s]" => s + 1,
   _ => never()
@@ -766,7 +766,7 @@ async fn a_form_without_cancel_continues_escape() -> Result<()> {
     let mut h = TuiTestHarness::new(
         r#"
 use tui::{form::form, input_handler::{Event, input_handler}};
-let continued = 0;
+let mut continued = 0;
 let f = form(#title: "form", #on_submit: |_| null, []);
 let handle = |e: Event| select f.handle(e) {
     r@ `Continue => { continued <- (r ~ continued) + 1; r },
@@ -787,7 +787,7 @@ async fn a_form_takes_a_paste_into_the_focused_field() -> Result<()> {
     let mut h = TuiTestHarness::new(
         r#"
 use tui::{form::form, input_handler::input_handler};
-let out: Array<string> = [];
+let mut out: Array<string> = [];
 let f = form(#title: "t", #on_submit: |v| { out <- v; null }, [{label: "url", value: ""}]);
 let result = input_handler(#handle: &f.handle, &f.view)
 "#,
@@ -891,13 +891,13 @@ let pubs = array::map(names, |c| {
   [sys::net::publish("/local/osc/row0/[c]", v), sys::net::publish("/local/osc/row1/[c]", v)]
 });
 let listed = sys::net::list_table("/local/osc")$;
-let path: string = never();
+let mut path: string = never();
 path <- select (array::len(listed.rows), array::len(listed.columns)) {
   l@ (2, 8) => l ~ "/local/osc",
   _ => never()
 };
-let cur: MoveCursor = never();
-let sel: [string, null] = never();
+let mut cur: MoveCursor = never();
+let mut sel: [string, null] = never();
 let b: Tui = browser(
   #rate: duration:10.ms,
   #size: {width: 40, height: 6},
@@ -907,7 +907,7 @@ let b: Tui = browser(
 );
 let shown = select b { `Table(t) => array::len((*t.widths)$) - 1, _ => never() };
 let want = array::map(["a", "b", "c", "d", "e"], |c| "/local/osc/row0/[c]");
-let step = 0;
+let mut step = 0;
 step <- select (step, shown, sel$) {
   (0, 4, "/local/osc/row0/a") => 1,
   (s, _, r) if s >= 1 && s < 5 && r == want[s]$ => s + 1,
@@ -917,9 +917,9 @@ cur <- select step { s if s >= 1 && s <= 4 => s ~ `Right(1), _ => never() };
 let settled = select step { s@ 5 => s ~ true, _ => never() };
 let settle_wait = sys::time::timer(settled ~ duration:1300.ms, false)$;
 let check_wait = sys::time::timer(settle_wait ~ duration:2300.ms, false)$;
-let monitoring = false;
+let mut monitoring = false;
 monitoring <- settle_wait ~ true;
-let changes = 0;
+let mut changes = 0;
 changes <- select (sel, shown) {
   ev if monitoring => (ev ~ changes) + 1,
   _ => never()
@@ -948,15 +948,15 @@ use tui::{Tui, browser::{MoveCursor, browser}};
 let rows = ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1"];
 let pubs = array::map(rows, |r| sys::net::publish("/local/nocol/[r]/x", 1));
 let listed = sys::net::list_table("/local/nocol")$;
-let path: string = never();
+let mut path: string = never();
 path <- select (array::len(listed.rows), array::len(listed.columns)) {
   l@ (2, 1) => l ~ "/local/nocol",
   _ => never()
 };
-let cur: MoveCursor = never();
-let srow: [string, null] = never();
-let spath: [string, null] = never();
-let size = {width: 60, height: 6};
+let mut cur: MoveCursor = never();
+let mut srow: [string, null] = never();
+let mut spath: [string, null] = never();
+let mut size = {width: 60, height: 6};
 let b: Tui = browser(
   #rate: duration:10.ms,
   #size: size,
@@ -965,7 +965,7 @@ let b: Tui = browser(
   #selected_path: &mut spath,
   path
 );
-let step = 0;
+let mut step = 0;
 step <- select (step, srow, spath) {
   (0, _, p) if p == "/local/nocol/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0/x" => 1,
   (1, _, null) => 2,
@@ -992,20 +992,20 @@ async fn a_browser_does_not_leak_throttled_value_across_scroll() -> Result<()> {
         r##"
 use tui::{Tui, browser::{MoveCursor, browser}};
 let clock = sys::time::timer(duration:20.ms, true)$;
-let step = 0;
-let n = 0;
+let mut step = 0;
+let mut n = 0;
 n <- select step { 0 => clock ~ n + 1, _ => never() };
 let pa = sys::net::publish("/local/thr/a/x", n);
 let pb = sys::net::publish("/local/thr/b/x", 7);
 let pc = sys::net::publish("/local/thr/c/y", 1);
 let listed = sys::net::list_table("/local/thr")$;
-let path: string = never();
+let mut path: string = never();
 path <- select (array::len(listed.rows), array::len(listed.columns)) {
   l@ (3, 2) => l ~ "/local/thr",
   _ => never()
 };
-let cur: MoveCursor = never();
-let sel: [string, null] = never();
+let mut cur: MoveCursor = never();
+let mut sel: [string, null] = never();
 let b: Tui = browser(
   #rate: duration:250.ms,
   #size: {width: 40, height: 3},
@@ -1066,13 +1066,13 @@ let pubs = array::map(names, |c| [
   sys::net::publish("/local/idle/row1/[c]", 2)
 ]);
 let listed = sys::net::list_table("/local/idle")$;
-let path: string = never();
+let mut path: string = never();
 path <- select (array::len(listed.rows), array::len(listed.columns)) {
   l@ (2, 3) => l ~ "/local/idle",
   _ => never()
 };
 let b: Tui = browser(#rate: duration:10.ms, #size: {width: 60, height: 6}, path);
-let wf = 0;
+let mut wf = 0;
 wf <- select b { `Table(t) => (*t.widths) ~ wf + 1, _ => never() };
 let t1 = sys::time::timer(path ~ duration:1300.ms, false)$;
 let t2 = sys::time::timer(t1 ~ duration:2300.ms, false)$;
@@ -1094,8 +1094,8 @@ async fn a_form_handle_answers_once_per_edited_key() -> Result<()> {
     let mut h = TuiTestHarness::new(
         r#"
 use tui::{form::form, input_handler::{Event, input_handler}};
-let out: Array<string> = [];
-let answers = 0;
+let mut out: Array<string> = [];
+let mut answers = 0;
 let f = form(#title: "t", #on_submit: |v| { out <- v; null }, [{label: "a", value: ""}]);
 let handle = |e: Event| {
     let r = f.handle(e);

@@ -61,9 +61,11 @@ pub struct Bind {
     pub ori: Arc<Origin>,
     /// What bound it, where that matters past its compile.
     pub binder: Option<Binder>,
+    /// Whether this binding was declared mutable (`let mut`).
+    pub mutable: bool,
 }
 
-/// What bound a binding, when it is not a plain name.
+/// What bound a binding, when it is not a plain `let` name.
 #[derive(Debug, Clone, Pack)]
 pub enum Binder {
     /// A select arm's pattern, with the inputs whose fires reach that
@@ -77,6 +79,12 @@ pub enum Binder {
     /// A reference to an expression no binding names: its referent's
     /// cell, whose type no source can write.
     Referent,
+    /// A lambda formal parameter.
+    Formal,
+    /// A `catch` or `with` error binding.
+    Catch,
+    /// A `let rec` binding.
+    Rec,
 }
 
 impl fmt::Debug for Bind {
@@ -585,6 +593,7 @@ impl Env {
             pos,
             ori,
             binder: None,
+            mutable: false,
         };
         self.mirror_bind(&bind);
         self.by_id.insert(id, Arc::new(bind));
@@ -611,6 +620,7 @@ impl Env {
             pos,
             ori,
             binder: None,
+            mutable: false,
         };
         self.by_id.insert(id, Arc::new(bind));
         id
@@ -691,14 +701,26 @@ impl Env {
     pub fn pattern_inputs(&self, id: BindId) -> Option<&[BindId]> {
         match self.by_id.get(&id).and_then(|b| b.binder.as_ref()) {
             Some(Binder::SelectPattern(inputs)) => Some(inputs),
-            Some(Binder::LetPattern | Binder::Referent) | None => None,
+            _ => None,
+        }
+    }
+
+    /// Record `binder` on `id`.
+    pub fn mark_binder(&mut self, id: BindId, binder: Binder) {
+        if let Some(b) = self.by_id.get_mut(&id) {
+            Arc::make_mut(b).binder = Some(binder);
         }
     }
 
     /// Record that `id` is bound by a destructuring `let`'s pattern.
     pub fn mark_let_pattern(&mut self, id: BindId) {
+        self.mark_binder(id, Binder::LetPattern);
+    }
+
+    /// Mark `id` as declared mutable (`let mut`).
+    pub fn mark_mutable(&mut self, id: BindId) {
         if let Some(b) = self.by_id.get_mut(&id) {
-            Arc::make_mut(b).binder = Some(Binder::LetPattern);
+            Arc::make_mut(b).mutable = true;
         }
     }
 

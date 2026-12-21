@@ -1,6 +1,6 @@
 use tui::{line, input_handler::{Event, input_handler, on_press}, list::list};
 
-let selected_item = 0;
+let mut selected_item = 0;
 let items = [line("Item 1"), line("Item 2"), line("Item 3")];
 
 let handle = |e: Event| on_press(e, |k| on k {

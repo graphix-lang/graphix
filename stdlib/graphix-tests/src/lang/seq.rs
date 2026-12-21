@@ -14,14 +14,14 @@ use netidx::publisher::Value;
 // kept for an arm that did not run, so `pc ~ v` issues nothing.
 const BY_HAND_NESTED_ARM_IS_OWED_NO_PC_FIRE: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 8 => s + 1, _ => never() };
   type Pc = [`Idle, `Wait];
-  let pc: Pc = `Idle;
+  let mut pc: Pc = `Idle;
   pc <- select step { 1 => `Wait, _ => never() };
-  let delayed = never<i64>();
+  let mut delayed = never<i64>();
   delayed <- select step { 4 => 42, _ => never() };
-  let issued = 0;
+  let mut issued = 0;
   select pc {
     `Idle => never(),
     `Wait => select delayed {
@@ -38,12 +38,12 @@ run!(by_hand_nested_arm_is_owed_no_pc_fire, BY_HAND_NESTED_ARM_IS_OWED_NO_PC_FIR
 // and issues it.
 const SEQ_STEP_WAITS_FOR_AN_ABSENT_VALUE: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 8 => s + 1, _ => never() };
   let go = select step { 1 => step, _ => never() };
-  let delayed = never<i64>();
+  let mut delayed = never<i64>();
   delayed <- select step { 4 => 42, _ => never() };
-  let issued = 0;
+  let mut issued = 0;
   seq go { let v = delayed; issued <- v };
   select step { 8 => issued, _ => never() }
 }
@@ -55,14 +55,14 @@ run!(seq_step_waits_for_an_absent_value, SEQ_STEP_WAITS_FOR_AN_ABSENT_VALUE, is(
 // is not re-raised into the nested watch.
 const SEQ_PC_PATTERN_BIND_NOT_RERAISED: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 8 => s + 1, _ => never() };
   type Pc = [`Idle, `Wait];
-  let pc: Pc = `Idle;
+  let mut pc: Pc = `Idle;
   pc <- select step { 1 => `Wait, _ => never() };
-  let delayed = never<i64>();
+  let mut delayed = never<i64>();
   delayed <- select step { 4 => 42, _ => never() };
-  let issued = 0;
+  let mut issued = 0;
   select pc {
     `Idle => never(),
     p@ `Wait => select delayed {
@@ -80,10 +80,10 @@ run!(seq_pc_pattern_bind_not_reraised, SEQ_PC_PATTERN_BIND_NOT_RERAISED, is(Valu
 // arrival of `x`. Neither run issues.
 const BY_HAND_NESTED_ARM_IS_OWED_NO_PC_FIRE_IN_EITHER_RUN: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 16 => s + 1, _ => never() };
   type Pc = [`Idle, `Wait];
-  let pc: Pc = `Idle;
+  let mut pc: Pc = `Idle;
   pc <- select step { 1 => `Wait, 7 => `Idle, 8 => `Wait, _ => never() };
   let x = select step {
     s if s < 4 => never(),
@@ -91,7 +91,7 @@ const BY_HAND_NESTED_ARM_IS_OWED_NO_PC_FIRE_IN_EITHER_RUN: &str = r#"
     s if s < 12 => never(),
     _ => 2
   };
-  let n = 0;
+  let mut n = 0;
   select pc {
     `Idle => never(),
     `Wait => select x {
@@ -116,7 +116,7 @@ run!(
 // that finds `x` bottom after it had been a value.
 const SEQ_STEP_WAITS_FOR_AN_ABSENT_VALUE_IN_EACH_RUN: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 16 => s + 1, _ => never() };
   let go = select step { 1 | 8 => step, _ => never() };
   let x = select step {
@@ -125,7 +125,7 @@ const SEQ_STEP_WAITS_FOR_AN_ABSENT_VALUE_IN_EACH_RUN: &str = r#"
     s if s < 12 => never(),
     _ => 2
   };
-  let n = 0;
+  let mut n = 0;
   seq go { let v = x; n <- n + 1 };
   select step { 16 => n, _ => never() }
 }
@@ -143,9 +143,9 @@ run!(
 // after the arm wakes again, neither `~` nor `~!` pays it (both give 0).
 const SEQ_BARE_SAMPLE_DROPS_BANK_ACROSS_SLEEP: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 16 => s + 1, _ => never() };
-  let awake = true;
+  let mut awake = true;
   awake <- select step { 3 => false, 9 => true, _ => never() };
   let trig = select step { 1 => step, _ => never() };
   let x = select step {
@@ -154,7 +154,7 @@ const SEQ_BARE_SAMPLE_DROPS_BANK_ACROSS_SLEEP: &str = r#"
     s if s < 12 => never(),
     _ => 2
   };
-  let n = 0;
+  let mut n = 0;
   select awake {
     false => never(),
     true => n <- (trig ~ x) ~ (n + 1)
@@ -180,14 +180,14 @@ run!(
 // Busy-drop: the first trigger runs; two arriving mid-run are dropped.
 const SEQ_BUSY_DROPS_RETRIGGER: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 8 => s + 1, _ => never() };
   type Pc = [`Idle, `A];
-  let pc: Pc = `Idle;
+  let mut pc: Pc = `Idle;
   let idle = select pc { `Idle => true, `A => false };
   let trig = select step { 1 | 2 | 3 => step, _ => never() };
   let t = filter(trig, |x| x ~ idle);
-  let starts = 0;
+  let mut starts = 0;
   starts <- t ~ (starts + 1);
   pc <- t ~ `A;
   select pc {
@@ -203,12 +203,12 @@ run!(seq_busy_drops_retrigger, SEQ_BUSY_DROPS_RETRIGGER, is(Value::I64(1)); Fuse
 // Same-arm re-entry sampled on the trigger: three entries, three issues.
 const SEQ_SAME_ARM_REENTRY: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 8 => s + 1, _ => never() };
   type Pc = [`Idle, `A];
-  let pc: Pc = `Idle;
+  let mut pc: Pc = `Idle;
   pc <- select step { 1 | 3 | 5 => step ~ `A, _ => never() };
-  let n = 0;
+  let mut n = 0;
   select pc {
     `Idle => never(),
     `A => n <- pc ~ (n + 1)
@@ -224,12 +224,12 @@ run!(seq_same_arm_reentry, SEQ_SAME_ARM_REENTRY, is(Value::I64(3)); FuseExpect::
 // `pc ~ `Done` writes nothing: the machine stays in `Until`.
 const BY_HAND_UNTIL_ARM_IS_OWED_NO_PC_FIRE: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 8 => s + 1, _ => never() };
   type Pc = [`Idle, `Until, `Done];
-  let pc: Pc = `Idle;
+  let mut pc: Pc = `Idle;
   pc <- select step { 1 => `Until, _ => never() };
-  let released = false;
+  let mut released = false;
   released <- select step { 4 => true, _ => never() };
   select pc {
     `Idle => never(),
@@ -248,12 +248,12 @@ run!(by_hand_until_arm_is_owed_no_pc_fire, BY_HAND_UNTIL_ARM_IS_OWED_NO_PC_FIRE,
 // until: enter while the level is false, then it flips.
 const SEQ_UNTIL_LEVEL_FLIPS: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 8 => s + 1, _ => never() };
   let go = select step { 1 => step, _ => never() };
-  let released = false;
+  let mut released = false;
   released <- select step { 4 => true, _ => never() };
-  let pc = "Idle";
+  let mut pc = "Idle";
   seq go { pc <- "Until"; until live(released); pc <- "Done" };
   select step { 3 => pc, 8 => pc, _ => never() }
 }
@@ -270,7 +270,7 @@ modes!(seq_until_level_flips);
 
 const SEQ_VALUE: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 4 => s + 1, _ => never() };
   let y = seq { 7 };
   select step { 4 => y, _ => never() }
@@ -281,7 +281,7 @@ run!(seq_value, SEQ_VALUE, is(Value::I64(7)); FuseExpect::Jit);
 
 const SEQ_LET_THEN_USE: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 6 => s + 1, _ => never() };
   let y = seq {
     let x = 3;
@@ -295,10 +295,10 @@ run!(seq_let_then_use, SEQ_LET_THEN_USE, is(Value::I64(4)); FuseExpect::Jit);
 
 const SEQ_TRIGGER_AND_UNTIL: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 10 => s + 1, _ => never() };
   let go = select step { 2 => true, _ => never() };
-  let ready = false;
+  let mut ready = false;
   ready <- select step { 5 => true, _ => never() };
   let y = seq go {
     until live(ready);
@@ -312,12 +312,12 @@ run!(seq_trigger_and_until, SEQ_TRIGGER_AND_UNTIL, is(Value::I64(9)); FuseExpect
 
 const SEQ_BUSY_DROPS: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 12 => s + 1, _ => never() };
   let trig = select step { 1 | 2 | 3 => step, _ => never() };
-  let go = false;
+  let mut go = false;
   go <- select step { 8 => true, _ => never() };
-  let n = 0;
+  let mut n = 0;
   n <- seq trig {
     until live(go);
     n + 1
@@ -330,10 +330,10 @@ run!(seq_busy_drops, SEQ_BUSY_DROPS, is(Value::I64(1)); FuseExpect::Jit);
 
 const SEQ_BLOCK_RERUNS: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 10 => s + 1, _ => never() };
   let trig = select step { 1 | 5 => step, _ => never() };
-  let n = 0;
+  let mut n = 0;
   seq trig {
     {
       n <- n + 1;
@@ -349,10 +349,10 @@ run!(seq_block_reruns, SEQ_BLOCK_RERUNS, is(Value::I64(2)); FuseExpect::Jit);
 #[tokio::test]
 async fn seq_nested_connect_completion() -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { s if s < 20 => s + 1, _ => never() };
         let go = select step { 1 | 10 => step, _ => never() };
-        let refresh = never<i64>();
+        let mut refresh = never<i64>();
         seq go {
             {
                 let r = go;
@@ -370,12 +370,12 @@ async fn seq_nested_connect_completion() -> Result<()> {
 
 const SEQ_BLOCK_LET_INSIDE: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 8 => s + 1, _ => never() };
   let go = select step { 1 => true, _ => never() };
-  let delayed = never<i64>();
+  let mut delayed = never<i64>();
   delayed <- select step { 4 => 42, _ => never() };
-  let y = 0;
+  let mut y = 0;
   seq go {
     {
       let x = delayed;
@@ -390,11 +390,11 @@ run!(seq_block_let_inside, SEQ_BLOCK_LET_INSIDE, is(Value::I64(42)); FuseExpect:
 
 const SEQ_BLOCK_TWO_WRITES: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 6 => s + 1, _ => never() };
   let go = select step { 1 => true, _ => never() };
-  let a = 0;
-  let b = 0;
+  let mut a = 0;
+  let mut b = 0;
   seq go {
     {
       let x = 3;
@@ -410,7 +410,7 @@ run!(seq_block_two_writes, SEQ_BLOCK_TWO_WRITES, is(Value::I64(34)); FuseExpect:
 
 const SEQ_BLOCK_VALUE: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 6 => s + 1, _ => never() };
   let y = seq {
     {
@@ -426,10 +426,10 @@ run!(seq_block_value, SEQ_BLOCK_VALUE, is(Value::I64(4)); FuseExpect::Jit);
 
 const SEQ_BLOCK_VALUE_AFTER_WAIT: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 8 => s + 1, _ => never() };
   let go = select step { 1 => true, _ => never() };
-  let delayed = never<i64>();
+  let mut delayed = never<i64>();
   delayed <- select step { 4 => 42, _ => never() };
   let y = seq go {
     {
@@ -445,7 +445,7 @@ run!(seq_block_value_after_wait, SEQ_BLOCK_VALUE_AFTER_WAIT, is(Value::I64(43));
 
 const SEQ_BLOCK_VALUE_NOT_LAST: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 6 => s + 1, _ => never() };
   let y = seq {
     {
@@ -464,12 +464,12 @@ run!(seq_block_value_not_last, SEQ_BLOCK_VALUE_NOT_LAST, is(Value::I64(99)); Fus
 // cycle; the statement that reads them is the next arm, the next cycle.
 const SEQ_ARM_WRITES_LAND_TOGETHER: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 8 => s + 1, _ => never() };
   let go = select step { 1 => true, _ => never() };
-  let a = 0;
-  let b = 0;
-  let s = 0;
+  let mut a = 0;
+  let mut b = 0;
+  let mut s = 0;
   seq go {
     a <- 10;
     b <- 20;
@@ -491,11 +491,11 @@ run!(seq_arm_writes_land_together, SEQ_ARM_WRITES_LAND_TOGETHER, |v: Result<&Val
 // and sees the write.
 const SEQ_ARM_READ_AFTER_WRITE: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 8 => s + 1, _ => never() };
   let go = select step { 1 => true, _ => never() };
-  let n = 0;
-  let m = 0;
+  let mut n = 0;
+  let mut m = 0;
   seq go {
     n <- n + 1;
     n <- n + 1;
@@ -513,11 +513,11 @@ run!(seq_arm_read_after_write, SEQ_ARM_READ_AFTER_WRITE, |v: Result<&Value>| {
 // would see the first write while the second is still queued.
 const SEQ_ARM_WRITE_AFTER_WRITE: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 8 => s + 1, _ => never() };
   let go = select step { 1 => true, _ => never() };
-  let a = 0;
-  let r = 0;
+  let mut a = 0;
+  let mut r = 0;
   seq go {
     a <- 1;
     a <- 2;
@@ -535,7 +535,7 @@ run!(seq_arm_write_after_write, SEQ_ARM_WRITE_AFTER_WRITE, |v: Result<&Value>| {
 // the step waits for that run's result, never the previous run's.
 const SEQ_NESTED_REENTRY: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 30 => s + 1, _ => never() };
   let go = select step { 1 | 12 => step, _ => never() };
   let out = seq go {
@@ -554,7 +554,7 @@ run!(seq_nested_reentry, SEQ_NESTED_REENTRY, |v: Result<&Value>| {
 // call argument of its step: each waits for its run's result.
 const SEQ_NESTED_REENTRY_IN_EXPR: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 30 => s + 1, _ => never() };
   let go = select step { 1 | 12 => step, _ => never() };
   let id = |x: i64| x;
@@ -575,7 +575,7 @@ run!(seq_nested_reentry_in_expr, SEQ_NESTED_REENTRY_IN_EXPR, |v: Result<&Value>|
 // A block's lets are its own; the statement after it reads the outer x.
 const SEQ_BLOCK_LET_LOCAL: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 6 => s + 1, _ => never() };
   let x = 100;
   let y = seq {
@@ -598,13 +598,13 @@ async fn block_issues_together(mode: Mode) -> Result<()> {
     for (body, first) in [("{ a <- f(1); b <- f(2) }", 2), ("a <- f(1); b <- f(2)", 1)] {
         let code = format!(
             r#"{{
-                let started = 0;
+                let mut started = 0;
                 let f = |v| {{
                     started <- v;
                     sys::time::after_idle(duration:20.ms, v) ~ started
                 }};
-                let a = never<i64>();
-                let b = never<i64>();
+                let mut a = never<i64>();
+                let mut b = never<i64>();
                 seq {{ {body} }};
                 b ~ a
             }}"#
@@ -622,11 +622,11 @@ modes!(block_issues_together);
 async fn block_connect_every_run(mode: Mode) -> Result<()> {
     let code = r#"{
         let t = sys::time::timer(duration:300.ms, 3) ~ 1;
-        let n = 0;
+        let mut n = 0;
         n <- t ~ n + 1;
-        let a = 0;
-        let l = 0;
-        let lw = 0;
+        let mut a = 0;
+        let mut l = 0;
+        let mut lw = 0;
         lw <- l ~ lw + 1;
         let r = seq t {
             { a <- sys::time::after_idle(duration:30.ms, n); l <- n; 0 };
@@ -660,10 +660,10 @@ async fn block_trailing_semicolon(mode: Mode) -> Result<()> {
             ] {
                 let code = format!(
                     r#"{{
-                        let step = 0;
+                        let mut step = 0;
                         step <- select step {{ n if n < 40 => n + 1, _ => never() }};
                         let request = select step {{ {requests}, _ => never() }};
-                        let n = 0;
+                        let mut n = 0;
                         {form} request {{ {{ {body}{semi} }}{tail} }}
                     }}"#
                 );
@@ -689,7 +689,7 @@ async fn reentry_fired_only(mode: Mode) -> Result<()> {
     use arcstr::format;
 
     const CLOCK: &str = r#"
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 60 => n + 1, _ => never() };
         let request = select step { 1 | 2 | 3 => step, _ => never() };
     "#;
@@ -705,13 +705,13 @@ async fn reentry_fired_only(mode: Mode) -> Result<()> {
         // the instance's `r` is standing at re-dispatch; its write is the answer
         (
             "lambda_state",
-            "let f = |v| { let r = never(); catch(e) r <- e ~ -2; r <- bad(v)?; r }; f(request)",
+            "let f = |v| { let mut r = never(); catch(e) r <- e ~ -2; r <- bad(v)?; r }; f(request)",
             vec![-2, 2, 3],
         ),
         // an async writer inside the lambda: bottom at dispatch, fired a cycle later
         (
             "lambda_writer",
-            "let g = |v| { let r = never(); r <- v * 2; r }; g(request)",
+            "let g = |v| { let mut r = never(); r <- v * 2; r }; g(request)",
             vec![2, 4, 6],
         ),
         // a step's own level, a timer born at each run's entry, is waited for
@@ -732,13 +732,13 @@ async fn reentry_fired_only(mode: Mode) -> Result<()> {
         // the write, it reads `flag` true in every run
         (
             "until_present",
-            "let flag = false; flag <- sys::time::timer(duration:20.ms, false) ~ true; until live(flag); request",
+            "let mut flag = false; flag <- sys::time::timer(duration:20.ms, false) ~ true; until live(flag); request",
             vec![1, 2, 3],
         ),
         // the effect helper: its `null` is born at each dispatch
         (
             "effect_null",
-            "let w = 0; let e = |v| { w <- v; null }; e(request); request",
+            "let mut w = 0; let e = |v| { w <- v; null }; e(request); request",
             vec![1, 2, 3],
         ),
     ];
@@ -777,7 +777,7 @@ const SEQ_SHADOWED_CORE_NAMES: &str = r#"
 {
   let filter = 42;
   let once = 1;
-  let out = 0;
+  let mut out = 0;
   seq { out <- once + filter };
   select out { 0 => never(), n => n }
 }
@@ -826,20 +826,20 @@ run!(
 // arrival when absent then. Only `live(x)?` sees an error `x` takes after
 // the entry while a sibling holds the step (the next fixture).
 run!(seq_qop_level_waits, r#"{
-    let n = 0;
+    let mut n = 0;
     n <- select n { s if s < 10 => s + 1, _ => never() };
     let trig = select n { 1 => n, _ => never() };
-    let x: [i64, Error<`E>] = never();
+    let mut x: [i64, Error<`E>] = never();
     x <- select n { 3 => 42, _ => never() };
     seq let t = trig { let v = x?; (t, v) }
 }"#, |v: Result<&Value>| matches!(v, Ok(v) if v.to_string() == "[i64:1, i64:42]"); FuseExpect::Jit);
 
 run!(seq_qop_level_raises_after_entry, r#"{
-    let n = 0;
+    let mut n = 0;
     n <- select n { s if s < 10 => s + 1, _ => never() };
     let trig = select n { 1 => n, _ => never() };
     let late: [i64, Error<`Late>] = select n { 5 => error(`Late), s => s };
-    let caught = never();
+    let mut caught = never();
     catch(e) caught <- select (e.0).error { `Late => "late" };
     let r = seq let t = trig {
         let w = select live(n) > 6 { true => live(n), false => never() } + live(late)?;
@@ -857,7 +857,7 @@ async fn select_level_arm_every_run(mode: Mode) -> Result<()> {
         let cached = 7;
         let hit = true;
         let t = sys::time::timer(duration:20.ms, 4) ~ 3;
-        let runs = 0;
+        let mut runs = 0;
         let r = seq let k = t {
             let v = select hit { true => cached, false => fetch(k) };
             v
@@ -878,8 +878,8 @@ run!(
     seqq_let_name_write_stays_in_run,
     r#"{
     let t = sys::time::timer(duration:10.ms, false) ~ 1;
-    let n = 0;
-    let r = seqq let x = t { x <- x + 1; n <- n + 1; x };
+    let mut n = 0;
+    let r = seqq let mut x = t { x <- x + 1; n <- n + 1; x };
     sys::time::after_idle(duration:100.ms, (r, n))
 }"#,
     |v: Result<&Value>| matches!(v, Ok(v) if v.to_string() == "[i64:2, i64:1]")
@@ -891,13 +891,13 @@ run!(
 run!(
     seqq_ref_write_reads_live_only_through_the_ref,
     r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 60 => n + 1, _ => never() };
     let request = select step { 1 | 2 | 3 => step, _ => never() };
     let open = step > 10;
-    let a = 0;
+    let mut a = 0;
     let r = &mut a;
-    let b = 0;
+    let mut b = 0;
     let s = &mut b;
     let done = seqq request { until live(open); *r <- *r + 1; *s <- b + 1; request };
     sys::time::after_idle(duration:100.ms, (a, b))
@@ -933,7 +933,7 @@ run!(
     seq_arm_bind_shadowing_function_is_snapshot,
     r#"{
     let g = |x| x;
-    let v = 0;
+    let mut v = 0;
     v <- sys::time::timer(duration:20.ms, 5)$ ~ v + 1;
     let t = 1;
     let r = seq t { select v { g => sys::time::after_idle(duration:150.ms, g) } };
@@ -955,7 +955,7 @@ run!(
         }
     "#,
     "/test/m.gx" => r#"
-        let t = 0;
+        let mut t = 0;
         t <- select t { k if k < 4 => (k ~ t) + 1, _ => never() }
     "#; FuseExpect::Jit);
 
@@ -973,7 +973,7 @@ run!(seqq_abort_reads_the_request_by_any_spelling,
         }
     "#,
     "/test/m.gx" => r#"
-        let t = 0;
+        let mut t = 0;
         t <- select t { k if k < 4 => (k ~ t) + 1, _ => never() }
     "#);
 
@@ -990,29 +990,29 @@ run!(trigger_read_by_another_spelling_is_snapshotted,
         }
     "#,
     "/test/m.gx" => r#"
-        let t = 0;
+        let mut t = 0;
         t <- select t { k if k < 4 => (k ~ t) + 1, _ => never() }
     "#; FuseExpect::Jit);
 
 run!(sample_bank_cleared_at_seq_rebirth, r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { s if s < 16 => s + 1, _ => never() };
     let go = select step { 1 | 8 => step, _ => never() };
     let ev = select step { 3 => step, _ => never() };
     let cancel = select step { 5 => null, _ => never() };
-    let v = never();
+    let mut v = never();
     v <- select step { 10 => 100, _ => never() };
     let result = seq go; abort(cancel) { let r = live(ev ~ v); r };
-    let completed = 0;
+    let mut completed = 0;
     completed <- result ~ completed + 1;
     select step { 16 => completed, _ => never() }
 }"#, is(Value::I64(0)); FuseExpect::Jit);
 
 run!(nested_seq_in_seqq_takes_own_entry, r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 12 => n + 1, _ => never() };
-    let x = 1;
-    let ready = false;
+    let mut x = 1;
+    let mut ready = false;
     x <- select step { 4 => 2, _ => never() };
     ready <- select step { 5 => true, _ => never() };
     let go = 0;
@@ -1025,12 +1025,12 @@ run!(nested_seq_in_seqq_takes_own_entry, r#"{
 }"#, prints("[i64:1, i64:2]"); FuseExpect::Jit);
 
 run!(step_waits_for_untaken_arm, r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 8 => n + 1, _ => never() };
     let mode: [`A, `B] = `A;
     let present = 1;
     let absent = never<i64>();
-    let completed = 0;
+    let mut completed = 0;
     let go = 0;
     let result = seq go { select mode { `A => present, `B => absent } };
     completed <- result ~ completed + 1;
@@ -1038,11 +1038,11 @@ run!(step_waits_for_untaken_arm, r#"{
 }"#, is(Value::I64(0)); FuseExpect::Jit);
 
 run!(step_reads_present_values_when_untaken_arm_arrives, r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 8 => n + 1, _ => never() };
     let mode: [`A, `B] = `A;
     let present = step;
-    let absent = never<i64>();
+    let mut absent = never<i64>();
     absent <- select step { 4 => 100, _ => never() };
     let go = 0;
     seq go { select mode { `A => present, `B => absent } }
@@ -1059,13 +1059,13 @@ run!(seq_function_prints_written_names, r#"{
 // A step's entry snapshot of a variable, a seqq's capture, a with's error
 // and a connect's target print as the names the program wrote.
 run!(seq_step_function_prints_written_names, r#"{
-    let y = 2;
+    let mut y = 2;
     let r = &mut y;
     let go = 1;
     let f = seq go { |x| x + y };
     let g = seq go { |x| *r <- x };
     let pt = {a: 1};
-    let h = seq let {a} = pt { |x| a <- x };
+    let h = seq let mut {a} = pt { |x| a <- x };
     let q = seqq go { |x| x + y + go };
     let w = seq go { let v = try { error(`E)? } with(e) { |x| e }; v };
     "[f] [g] [h] [q] [w]"

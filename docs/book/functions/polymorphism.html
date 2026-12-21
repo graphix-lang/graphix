@@ -304,7 +304,7 @@ or <code>let rec</code> of a lambda (<code>let f = |..| ..</code>, <code>let f =
 <code>let</code> alias of a generic name (<code>let g = f</code>, <code>let g = c ~ f</code>), a <code>val</code>, or
 a trait method. Anywhere else — a lambda inside a struct or tuple literal,
 an element of a collection, a callback's result, a field of a call's
-result, an argument, a reference (<code>&amp;f</code>), or a written binding (<code>f &lt;- ..</code>)
+result, an argument, a reference (<code>&amp;f</code>), or a mutable binding (<code>let mut f = ..</code>)
 — it is one monomorphic instance, which its uses decide between them. An
 unnamed lambda cannot declare type variables (<code>'a</code>) or trait parameter
 bounds; bind it with <code>let</code> first. Here <code>g</code> is one instance of <code>f</code> returned

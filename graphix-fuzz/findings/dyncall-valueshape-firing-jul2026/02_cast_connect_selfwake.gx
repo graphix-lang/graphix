@@ -15,4 +15,4 @@
 // 01: this wedges any fused `x <- cast<T>(v)$` over quiet inputs
 // permanently, not just double-fires a value.
 // minimized:
-{f64:0.; let s = i64:0; s <- cast<i64>(true)$; f64:0.}
+{f64:0.; let mut s = i64:0; s <- cast<i64>(true)$; f64:0.}

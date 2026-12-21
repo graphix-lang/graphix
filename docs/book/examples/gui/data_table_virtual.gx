@@ -17,7 +17,7 @@ net::publish("/local/graphix/data_table_virtual/nr0/score", rv());
 net::publish("/local/graphix/data_table_virtual/nr1/score", rv());
 net::publish("/local/graphix/data_table_virtual/nr2/score", rv());
 
-let score: Map<string, f64> = {};
+let mut score: Map<string, f64> = {};
 
 let tbl = {
     let raw = net::list_table("/local/graphix/data_table_virtual")$;

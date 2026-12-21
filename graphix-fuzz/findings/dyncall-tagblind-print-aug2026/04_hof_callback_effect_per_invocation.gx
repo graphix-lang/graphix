@@ -30,7 +30,7 @@
 // documented approximation there — a stale mask has to be computed per
 // dispatch, from the per-iteration arg discs, not once per loop.
 {
-  let n = 0;
+  let mut n = 0;
   select n { x if x < 3 => n <- (x ~ n) + 1, _ => never() };
   let a = [i64:1, i64:2];
   let r =

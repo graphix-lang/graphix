@@ -270,7 +270,7 @@ run!(structwith3, STRUCTWITH3, |v: Result<&Value>| match v {
 
 const STRUCTWITH4: &str = r#"
 {
-    let selected = { x: 0, y: 0 };
+    let mut selected = { x: 0, y: 0 };
     let handle = |e: [`Up, `Down, `Left, `Right]| -> `Stop select e {
         e@ `Left => {
             selected <- e ~ { selected with x: selected.x - 1 };
@@ -314,7 +314,7 @@ run!(structwith4, STRUCTWITH4, |v: Result<&Value>| match v {
 
 const STRUCTWITH5: &str = r#"
 {
-    let selected = { x: 0, y: 0 };
+    let mut selected = { x: 0, y: 0 };
     let handle = |e: [`Up]| -> `Stop select e {
         e@ `Up => {
             selected <- e ~ { selected with y: selected.y - 1 };
@@ -541,8 +541,8 @@ run!(
     let_partial_struct_over_undecided_members_holds,
     r#"{
     let t = true;
-    let x = never();
-    let y = never();
+    let mut x = never();
+    let mut y = never();
     let v = select t { true => {a: [1], c: x}, false => {a: ["s"], c: y} };
     let {a, ..} = v;
     x <- 1;
@@ -557,8 +557,8 @@ run!(
     let_partial_struct_over_an_annotated_value_of_undecided_members_holds,
     r#"{
     let t = true;
-    let x = never();
-    let y = never();
+    let mut x = never();
+    let mut y = never();
     let v: [{a: Array<i64>, c: 'p}, {a: Array<i64>, c: 'q}] =
         select t { true => {a: [1], c: x}, false => {a: [2], c: y} };
     let {a, ..} = v;
@@ -574,8 +574,8 @@ run!(
     let_partial_struct_under_an_annotation_of_undecided_members_holds,
     r#"{
     let t = true;
-    let x = never();
-    let y = never();
+    let mut x = never();
+    let mut y = never();
     let v = select t { true => {a: [1], c: x}, false => {a: [2], c: y} };
     let {a, ..}: [{a: Array<i64>, c: 'p}, {a: Array<i64>, c: 'q}] = v;
     x <- 1;
@@ -603,8 +603,8 @@ run!(
     nested_let_partial_struct_over_undecided_members_holds,
     r#"{
     let t = true;
-    let x = never();
-    let y = never();
+    let mut x = never();
+    let mut y = never();
     let v = select t { true => {a: [1], c: x}, false => {a: ["s"], c: y} };
     let ({a, ..}, n) = (v, 1);
     x <- 1;
@@ -619,7 +619,7 @@ run!(
     nested_let_partial_struct_annotated_over_undecided_members,
     r#"{
     let t = true;
-    let x = never();
+    let mut x = never();
     let y = never();
     let v = select t { true => {a: [1], c: x}, false => {a: [2], c: y} };
     let ({a, ..}, n): ({a: Array<i64>, c: i64}, i64) = (v, 1);
@@ -649,7 +649,7 @@ run!(
     r#"{
     let t = true;
     let x: string = never();
-    let y = never();
+    let mut y = never();
     let v = select t { true => {a: [1], c: x}, false => {a: ["s"], c: y} };
     let {a, ..} = v;
     y <- "w";
@@ -664,7 +664,7 @@ run!(
     r#"{
     let t = true;
     let x: string = "q";
-    let y = never();
+    let mut y = never();
     let v = select t { true => {a: [1], c: x}, false => {a: ["s"], c: y} };
     let {a, c} = v;
     y <- "w";
@@ -712,7 +712,7 @@ run!(
     r#"{
     let t = true;
     let x: string = never();
-    let y = never();
+    let mut y = never();
     let v = select t { true => {a: [1], c: x}, false => {a: ["s"], c: y} };
     let r = select v { {a, ..} => a };
     y <- "w";
@@ -728,7 +728,7 @@ run!(
     let_partial_struct_over_annotated_members,
     r#"{
     let t = true;
-    let x: i64 = never();
+    let mut x: i64 = never();
     let y: i64 = never();
     let v = select t { true => {a: [1], c: x}, false => {a: [2], c: y} };
     let {a, ..} = v;
@@ -742,7 +742,7 @@ run!(
     let_partial_struct_annotated_over_undecided_members,
     r#"{
     let t = true;
-    let x = never();
+    let mut x = never();
     let y = never();
     let v = select t { true => {a: [1], c: x}, false => {a: [2], c: y} };
     let {a, ..}: {a: Array<i64>, c: i64} = v;
@@ -756,8 +756,8 @@ run!(
     let_struct_naming_every_field_over_undecided_members,
     r#"{
     let t = true;
-    let x = never();
-    let y = never();
+    let mut x = never();
+    let mut y = never();
     let v = select t { true => {a: [1], c: x}, false => {a: ["s"], c: y} };
     let {a, c: _} = v;
     x <- 1;
@@ -1024,10 +1024,10 @@ run!(let_over_a_later_typed_union_refuses_a_member_it_misses, r#"{
 // destructured union's binds are the same.
 run!(let_over_a_union_takes_a_writable_reference, r#"{
   type Q = [`A(i64), `B(string)];
-  let q = never<Q>();
+  let mut q = never<Q>();
   let set = |r: &mut Q| *r <- `A(1);
   let v: [(i64, string), (string, i64)] = (1, "s");
-  let (x, y) = v;
+  let mut (x, y) = v;
   let rx = &mut x;
   *rx <- 2;
   set(&mut q);

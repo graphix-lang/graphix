@@ -1174,6 +1174,7 @@ macro_rules! impl_decl {
                     .map(|(name, typ, value, dec)| {
                         let mut m = ExprKind::Bind(Arc::new(BindExpr {
                             rec: false,
+                            mutable: false,
                             pattern: StructurePattern::Bind(name.into()),
                             typ,
                             value,
@@ -1225,13 +1226,19 @@ macro_rules! bind {
     ($inner:expr) => {
         (
             decorated($inner),
-            any::<bool>(),
+            prop_oneof![Just((false, false)), Just((true, false)), Just((false, true))],
             structure_pattern_no_or(),
             option::of(typexp()),
         )
-            .prop_map(|(value, rec, p, typ)| {
-                ExprKind::Bind(Arc::new(BindExpr { rec, pattern: p, value, typ }))
-                    .to_expr_nopos()
+            .prop_map(|(value, (rec, mutable), p, typ)| {
+                ExprKind::Bind(Arc::new(BindExpr {
+                    rec,
+                    mutable,
+                    pattern: p,
+                    value,
+                    typ,
+                }))
+                .to_expr_nopos()
             })
     };
 }
@@ -2075,15 +2082,23 @@ fn undecorated_expr() -> impl Strategy<Value = Expr> {
             (
                 prop_oneof![
                     bare_trigger().prop_map(|e| SeqTrigger::Expr(Arc::new(e))),
-                    (bound_trigger(), structure_pattern_no_or(), option::of(typexp()))
-                        .prop_map(|(value, pattern, typ)| {
-                            SeqTrigger::Bind(Arc::new(BindExpr {
-                                rec: false,
-                                pattern,
-                                typ,
-                                value,
-                            }))
-                        }),
+                    (
+                        bound_trigger(),
+                        any::<bool>(),
+                        structure_pattern_no_or(),
+                        option::of(typexp()),
+                    )
+                        .prop_map(
+                            |(value, mutable, pattern, typ)| {
+                                SeqTrigger::Bind(Arc::new(BindExpr {
+                                    rec: false,
+                                    mutable,
+                                    pattern,
+                                    typ,
+                                    value,
+                                }))
+                            }
+                        ),
                 ],
                 collection::vec(decorated(seq_item!(inner.clone())), 1..5),
                 trailers(),
@@ -2103,15 +2118,23 @@ fn undecorated_expr() -> impl Strategy<Value = Expr> {
                 any::<bool>(),
                 option::of(prop_oneof![
                     bare_trigger().prop_map(|e| SeqTrigger::Expr(Arc::new(e))),
-                    (bound_trigger(), structure_pattern_no_or(), option::of(typexp()))
-                        .prop_map(|(value, pattern, typ)| {
-                            SeqTrigger::Bind(Arc::new(BindExpr {
-                                rec: false,
-                                pattern,
-                                typ,
-                                value,
-                            }))
-                        }),
+                    (
+                        bound_trigger(),
+                        any::<bool>(),
+                        structure_pattern_no_or(),
+                        option::of(typexp()),
+                    )
+                        .prop_map(
+                            |(value, mutable, pattern, typ)| {
+                                SeqTrigger::Bind(Arc::new(BindExpr {
+                                    rec: false,
+                                    mutable,
+                                    pattern,
+                                    typ,
+                                    value,
+                                }))
+                            }
+                        ),
                 ]),
                 option::of(decorated(inner.clone())),
                 option::of(decorated(inner.clone())),
@@ -2539,10 +2562,13 @@ fn check(s0: &Expr, s1: &Expr) -> bool {
             ExprKind::Use { reexport: r1, names: names1 },
         ) => r0 == r1 && names0 == names1,
         (ExprKind::Bind(b0), ExprKind::Bind(b1)) => {
-            let BindExpr { rec: r0, pattern: p0, value: value0, typ: typ0 } = &**b0;
-            let BindExpr { rec: r1, pattern: p1, value: value1, typ: typ1 } = &**b1;
+            let BindExpr { rec: r0, mutable: m0, pattern: p0, value: value0, typ: typ0 } =
+                &**b0;
+            let BindExpr { rec: r1, mutable: m1, pattern: p1, value: value1, typ: typ1 } =
+                &**b1;
 
             (r0 == r1)
+                && (m0 == m1)
                 && (check_structure_pattern(p0, p1))
                 && (check_type_opt(typ0, typ1))
                 && (check(value0, value1))
@@ -3181,6 +3207,11 @@ mod tree_sitter_compat {
             ("bytes:AQID", "(type_ascription (primitive_type))"),
             // an annotation keeps the binding; a primitive is a primitive
             ("let x: Foo = 1", "(let_binding pattern: (structure_pattern (pattern_bind"),
+            ("let mut x = 1", "(let_binding pattern: (structure_pattern (pattern_bind"),
+            (
+                "let mut (a, b) = (1, 2)",
+                "(let_binding pattern: (structure_pattern (tuple_pattern",
+            ),
             ("|e: Event| e", "(lambda_param (structure_pattern (pattern_bind"),
             ("let a: Array<i64> = []", "(array_type (primitive_type))"),
             ("select x { i64 as n => n }", "(primitive_type)"),

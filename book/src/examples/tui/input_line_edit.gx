@@ -7,8 +7,8 @@ use tui::{
   text::text
 };
 
-let ed = line_edit::state("");
-let saved = "";
+let mut ed = line_edit::state("");
+let mut saved = "";
 
 // Enter saves the text and clears the editor; a paste and every other
 // key edit it

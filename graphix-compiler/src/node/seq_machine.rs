@@ -304,14 +304,7 @@ impl SeqMachine {
             };
             scopes.push(s);
         }
-        // a step's lets are visible to the steps after it, whose writes
-        // write them
-
-        let top = super::block_top(ctx, scope);
-        ctx.written.enter_seq_machine(m, top);
-        let steps = Self::compile_steps(ctx, flags, top_id, m, &scopes);
-        ctx.written.exit();
-        let steps = steps?;
+        let steps = Self::compile_steps(ctx, flags, top_id, m, &scopes)?;
         Ok(Self::with(
             spec,
             m.id,
@@ -339,7 +332,6 @@ impl SeqMachine {
                 top_id,
                 false,
                 s.items.iter(),
-                false,
             )?;
             let next = s.next.map(|n| n as usize);
             // the value's let, by the name the lowering gave it

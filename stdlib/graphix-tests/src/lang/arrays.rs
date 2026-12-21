@@ -257,7 +257,7 @@ run!(array_match0, ARRAY_MATCH0, is(Value::I64(6)); FuseExpect::Jit);
 
 const ARRAY_MATCH1: &str = r#"
 {
-  let a = [0, 1, 2, 3, 4, 5, 6, 7];
+  let mut a = [0, 1, 2, 3, 4, 5, 6, 7];
   let out = select a {
     [x, y, tl..] => {
       a <- tl;

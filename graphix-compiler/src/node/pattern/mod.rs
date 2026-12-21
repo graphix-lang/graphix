@@ -669,6 +669,7 @@ impl PatternNode {
         top_id: ExprId,
         pos: SourcePosition,
         ori: Arc<Origin>,
+        inputs: &Arc<[BindId]>,
     ) -> Result<Self> {
         let (explicit, type_predicate, head_for_check) = match &spec.type_predicate {
             Some(t) => {
@@ -744,7 +745,10 @@ impl PatternNode {
             whole: sp,
         };
         let structure_predicate = StructPatternNode::compile_with(ctx, cx, &shape, sp)?;
-        structure_predicate.ids(&mut |id| ctx.env.retype(id, Type::empty_tvar()));
+        structure_predicate.ids(&mut |id| {
+            ctx.env.retype(id, Type::empty_tvar());
+            ctx.env.mark_pattern_bind(id, inputs.clone());
+        });
         let guard = spec
             .guard
             .as_ref()
@@ -765,15 +769,7 @@ impl PatternNode {
     /// [`Self::bind_tentative`], whenever it runs.
     pub(super) fn bind_event(&self, ctx: &mut ExecCtx<'_>, v: &Value, tag: Tag) {
         let took = self.guard_boundary();
-        let hold_written = !tag.triggers() && !ctx.event.born();
         self.structure_predicate.bind(v, &mut |id, v| {
-            if hold_written
-                && ctx.var_written(id)
-                && (ctx.event.variables.contains_key(&id)
-                    || ctx.rt.store_get(&id).is_some_and(|(tv, _)| !tv.tag().is_bottom()))
-            {
-                return;
-            }
             ctx.deliver_took(id, TagValue::tagged(v, tag), Notify::Walk, took)
         })
     }

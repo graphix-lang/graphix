@@ -97,7 +97,7 @@ d
 #[test]
 fn a_dropped_write_names_its_writer() {
     const PROGRAM: &str = r#"
-let a = [1, 2, 3];
+let mut a = [1, 2, 3];
 let r = &mut a[7];
 *r <- 5;
 sys::exit(sys::time::after_idle(duration:200.ms, 0))
@@ -167,19 +167,19 @@ sys::exit(sys::time::after_idle(duration:200.ms, 0))
 #[test]
 fn a_connect_that_feeds_itself_is_reported_once() {
     const SPINS: &str = r#"
-let n = 0;
+let mut n = 0;
 n <- n + 1;
 sys::exit(select n { 2500000 => 0, _ => never() })
 "#;
     const ENDS: &str = r#"
-let n = 0;
+let mut n = 0;
 n <- select n { k if k < 300000 => k + 1, _ => never() };
 sys::exit(select n { 300000 => 0, _ => never() })
 "#;
     let said = "cycles in a row were started by writes alone";
     let (_, log) = run(SPINS, false, "spins");
     assert_eq!(log.matches(said).count(), 1, "{log}");
-    assert!(log.contains("this one writes `n` (at line: 2, column: 5)"), "{log}");
+    assert!(log.contains("this one writes `n` (at line: 2, column: 9)"), "{log}");
     let (_, log) = run(ENDS, false, "ends");
     assert!(!log.contains(said), "{log}");
 }

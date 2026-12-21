@@ -8,4 +8,4 @@
 // made where the write is, and the check refused "infinite type: a variable holds
 // itself in fn(x: ..) -> ..": typemorph's parens-wrap flipped.
 // Expected: accepted, and no probe flips.
-({ let b = [|x| 1]; let f = |x| { x <- b[0]$; 2 }; b <- [f]; 0 }, buffer::from_string)
+({ let mut b = [|x| x]; let f = |x| { let mut m = x; m <- b[0]$; m }; b <- [f]; 0 }, buffer::from_string)

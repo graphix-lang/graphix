@@ -8,8 +8,8 @@ use gui::{
 };
 mod icon;
 
-let enabled = true;
-let br = 0.0;
+let mut enabled = true;
+let mut br = 0.0;
 let cv = |base| min(1.0, base + br);
 
 let my_palette = {

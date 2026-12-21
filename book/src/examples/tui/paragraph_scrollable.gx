@@ -6,7 +6,7 @@ use tui::{
 };
 
 let lines = array::init(60, |i| line("[i + 1]: I have got a lovely bunch of coconuts"));
-let scroll_y = 0;
+let mut scroll_y = 0;
 
 let handle_event = |e: Event| on_press(e, |k| on k {
     select k.code {

@@ -4,7 +4,7 @@ use tui::{
   paragraph::paragraph
 };
 
-let is_selected = true;
+let mut is_selected = true;
 
 let handle_event = |e: Event| on_press(e, |k| on k {
     select k.code {

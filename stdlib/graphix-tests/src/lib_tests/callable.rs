@@ -87,7 +87,7 @@ impl Fixture {
 
 const PROG: &str = r#"
 type St = { value: string, cursor: i64 };
-let ed: St = { value: "", cursor: 0 };
+let mut ed: St = { value: "", cursor: 0 };
 let poke = |st: &mut St, tag: string| -> null select tag {
   "" => null,
   t => {
@@ -116,8 +116,8 @@ async fn handler_writes_through_ref_param(mode: Mode) -> Result<()> {
 /// either the handler's standing params deliver stale, never re-firing a
 /// consumed event.
 const PHANTOM: &str = r#"
-let active: [`A, `B, null] = null;
-let submitted = 0;
+let mut active: [`A, `B, null] = null;
+let mut submitted = 0;
 let fire = |t: Any| -> null {
   submitted <- t ~ (submitted + 1);
   null
@@ -167,9 +167,9 @@ async fn arm_entry_and_wake_deliver_standing_args_stale(mode: Mode) -> Result<()
 const FLIP: &str = r#"
 type Key = { code: [`Enter, `Other], kind: [`Press, `Release] };
 type Event = [`Key(Key), `Mouse];
-let screen = 0;
-let fired = 0;
-let req: [i64, null] = null;
+let mut screen = 0;
+let mut fired = 0;
+let mut req: [i64, null] = null;
 let land = {
   handle: |e: Event| -> [`Stop, `Continue] select e {
     `Key(k) => select k.code {
@@ -223,8 +223,8 @@ async fn callable_body_flip_reads_standing_key_stale(mode: Mode) -> Result<()> {
 /// that binds that formal binds the standing key stale, and `kk ~ ..`
 /// stays quiet.
 const DISPATCH: &str = r#"
-let screen: [`Landing, `Panels] = `Landing;
-let opened = 0;
+let mut screen: [`Landing, `Panels] = `Landing;
+let mut opened = 0;
 let pan_handle = |e: string| -> i64 select e {
   kk if kk == "enter" => { opened <- kk ~ opened + 1; 1 },
   _ => 0
@@ -275,8 +275,8 @@ async fn arm_wake_does_not_redeliver_the_key_to_the_woken_callee(
 /// the pattern bind `ev`; the callee entered by the screen change still
 /// reads its formal stale.
 const ALIAS: &str = r#"
-let screen: [`Landing, `Panels] = `Landing;
-let opened = 0;
+let mut screen: [`Landing, `Panels] = `Landing;
+let mut opened = 0;
 let pan_handle = |e: string| -> i64 select e {
   "enter" => { opened <- e ~ opened + 1; 1 },
   _ => 0
@@ -304,9 +304,9 @@ async fn alias_read_consumes_the_formals_fire(mode: Mode) -> Result<()> {
 /// entered reading the toast as it stands, so its sample stays quiet. A
 /// toast that fires while the arm runs ticks it.
 const BANKED: &str = r#"
-let toast: string = "";
-let mode = false;
-let ticks = 0;
+let mut toast: string = "";
+let mut mode = false;
+let mut ticks = 0;
 let set_toast = |s: string| -> null { toast <- s; null };
 let set_mode = |b: bool| -> null { mode <- b; null };
 let handle = |k: string| -> i64 select k {
@@ -357,8 +357,8 @@ async fn update_callable_keeps_the_site_for_the_same_lambda() -> Result<()> {
 /// key is a past event: the arm's bind is stale and `kk ~ ..` stays quiet.
 const WAKE_SWITCH: &str = r#"
 type Key = [`Enter, `Esc, `Other];
-let screen: [`Landing, `Panels] = `Panels;
-let closed = 0;
+let mut screen: [`Landing, `Panels] = `Panels;
+let mut closed = 0;
 let pan_handle = |e: Key| -> i64 select e {
   kk@ `Enter => { screen <- kk ~ `Landing; 1 },
   kk@ `Esc => { closed <- kk ~ closed + 1; 2 },

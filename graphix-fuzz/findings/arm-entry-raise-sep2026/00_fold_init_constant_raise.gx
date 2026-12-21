@@ -5,7 +5,7 @@
 // it; the emitter also skipped a bottom-typed arm's body outright as a
 // `never()` arm. Found by sep12c (katana, ryouko) as the fold's initial
 // accumulator. Such a raise now node-walks (`entry_raise_blocker`).
-{let step = i64:0; step <- select step {s if true => s + i64:1, _ => never()};
- let err: [`Bad, `None] = `None;
+{let mut step = i64:0; step <- select step {s if true => s + i64:1, _ => never()};
+ let mut err: [`Bad, `None] = `None;
  let x = {catch(e) err <- e ~ `Bad; select step {i64:2 => error(`E)?, _ => i64:0}};
  (err, array::fold([i64:1], x, |acc, v| acc))}

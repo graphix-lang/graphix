@@ -50,7 +50,7 @@ fn bound_callee_assertion_survives_the_image() {
 const CAPTURED: &str = r#"
 #[sync]
 let d = |f: fn(v: i64) -> bool, v: i64| filter(v, |x| f(x));
-let e: fn(f: fn(v: i64) -> bool, v: i64) -> i64 = d;
+let mut e: fn(f: fn(v: i64) -> bool, v: i64) -> i64 = d;
 e <- never();
 println(e(|x| CALLBACK, 3));
 sys::exit(sys::time::after_idle(duration:100.ms, 0))

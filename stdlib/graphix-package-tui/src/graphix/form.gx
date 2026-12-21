@@ -19,8 +19,8 @@ let form = |
   fields
 | fresh fields {
   let n = array::len(fields);
-  let vals: Array<line_edit::State> = array::map(fields, |f: Field| line_edit::state(f.value));
-  let focus = 0;
+  let mut vals: Array<line_edit::State> = array::map(fields, |f: Field| line_edit::state(f.value));
+  let mut focus = 0;
   let edit = |e: input_handler::Event| {
     let i = e ~ focus;
     select e ~ vals[i] {

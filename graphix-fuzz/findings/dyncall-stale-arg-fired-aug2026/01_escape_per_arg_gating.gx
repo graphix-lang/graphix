@@ -39,9 +39,9 @@
 // mention alone would exclude this pin from the oracle. See
 // oracle-tier-comment-scan-aug2026.)
 {
-  let t = i64:0;
+  let mut t = i64:0;
   t <- select t { n if n < 2 => t ~ n + 1, _ => never() };
-  let e: str::Escape = { escape: "/\\", escape_char: "\\", tr: [] };
+  let mut e: str::Escape = { escape: "/\\", escape_char: "\\", tr: [] };
   e <- t ~ { escape: "b\\", escape_char: "\\", tr: [] };
   let f = |esc: str::Escape, x: string| str::escape(#esc: esc, x);
   f(e, "a/b")

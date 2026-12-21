@@ -40,7 +40,7 @@ async fn batch_verdict_matches_individual() {
         ("plain", "i64:1 + i64:2", true),
         (
             "injected inputs",
-            "// schedule-v1: cap=8 events=64; in0=i64:5; in0=i64:7\n                 { let acc = i64:0; acc <- in0; acc }",
+            "// schedule-v1: cap=8 events=64; in0=i64:5; in0=i64:7\n                 { let mut acc = i64:0; acc <- in0; acc }",
             true,
         ),
         (
@@ -53,7 +53,7 @@ async fn batch_verdict_matches_individual() {
             "// callable-v1: handler=m0::handler; cx0=i64:7; cx0=i64:9\n\
                  { let o = m0::observe; o }\n\
                  // file-v1: m0.gx\n\
-                 let state = { v: 0 };\n\
+                 let mut state = { v: 0 };\n\
                  let put = |st: &mut { v: i64 }, x: i64| -> null { *st <- x ~ { v: x }; null };\n\
                  let handler = |x: i64| -> null put(&mut state, x);\n\
                  let observe = state",

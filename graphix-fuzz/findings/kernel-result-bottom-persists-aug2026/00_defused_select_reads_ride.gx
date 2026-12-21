@@ -17,4 +17,4 @@
 // the kernel face of the standing-bottoms genus, sibling of
 // formal-bottom-persists-aug2026.
 // schedule-v1: cap=112 events=896; in0=i64:1; in0=i64:0
-{let v0 = i64:0; v0 <- in0; let v1: i64 = select v0 {i64:-1 => cast<i64>(null)$, _ => i64:-100 % (in0 + i64:0)}; v0 * v1}
+{let mut v0 = i64:0; v0 <- in0; let v1: i64 = select v0 {i64:-1 => cast<i64>(null)$, _ => i64:-100 % (in0 + i64:0)}; v0 * v1}

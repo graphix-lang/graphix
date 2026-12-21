@@ -464,80 +464,28 @@ resolves into nodes decoded earlier. `encoded_len` is exact: `tree_len` goes
 through `image::object_len`, so every occurrence costs its reference,
 and a derived `Pack` may frame a shared map.
 
-## Built: static-callee holds
+## Built: explicit `let mut` and interface alias joins
 
-A call bound statically keeps the definition it bound, so a later
-compile's `<-` to the binding is refused, naming the call
-(`CompileCtx::mark_connect_target`). The record of that belongs to what
-keeps the static binding alive, and goes with it.
+Only bindings declared `let mut` may be written with `<-` or taken by
+`&mut`. `let mut` bindings are recorded in `CompileCtx::mut_binds` at
+their declaration and are never generalized and never entered into
+`bind_to_lambda` or `builtin_bindings`, so static resolution never binds
+a mutable binding and later inputs cannot retroactively mutate a
+statically resolved callee.
 
-`CompileCtx::static_callees` is one `StaticCallees` index a context and
-every compile task it forks share: per binding, each holding call (by
-its expression) and how many holders hold it. It is not compile state:
-no `Saved` entry, no `TrackedMap` join. A holder keeps a `StaticHold`,
-whose drop releases its count, so a failed compile, a deleted input, a
-dynamic module's replaced body or a shrunk activation lets go by being
-dropped. `Bind::delete` of the callee forgets its entry.
+`CompileCtx::static_callees` joins each module's interface binding with
+the private binding implementing it (`StaticCallees::join` at
+`check_sig` and at a module's decode; `unjoin` when its body retires),
+so `CompileCtx::var_written` sees `let mut` across either binding of an
+interface pair. The image carries no join: a module's decode joins its
+pairs again. `CallSite::resolved_callees` and
+`FusedKernel::inlined_callees` carry the `BindId`s of statically
+resolved callees so the debugger's `why` reaches through inlined fused
+calls.
 
-The holders:
-
-- a `CallSite`, for the function it resolved statically
-  (`try_static_resolve`) and for each fn-typed argument whose definition
-  its instance bound (`register_fn_params`'s `held`, taken once the
-  instance checks);
-- an alias `Bind` (`let h = f`, `aliased_lambda`);
-- a `FusedKernel`, which takes the holds of the region it replaced,
-  its callees' instances included (`kernel_node`, a `Refs::holding`
-  walk): the kernel calls those definitions.
-
-A definition holds nothing. Its check does not resolve calls
-statically (that is `typecheck1`'s), and an alias its check published is
-discarded with the check. An instance built later resolves against
-`bind_to_lambda`, which the runtime prunes of every `<-` target before
-the next compile (`GX::prune_static_resolution`), so after a write the
-definition's instances call through the binding.
-
-A module's interface binding and the binding implementing it (a
-`Proxy` with a private inner binding) are one variable
-(`design/module_system.md`). The index joins them
-(`StaticCallees::join`, at `check_sig` and at a module's decode;
-`unjoin` when its body retires), so `mark_connect_target` refuses a
-write to either while a call holds either. A write marks only the
-binding it names, whenever it compiles, and takes that binding's
-typing (the value restriction, a generic binding holding the write to
-its generality). Static resolution reads the variable when it binds a
-call (`CompileCtx::rebinds`): a call through either binding of a pair
-dispatches at run time where this batch writes either or any compile
-has, so a sibling module's write, which its own compile task marks,
-reaches the implementation's calls whichever check ran first. The
-image carries no join: a module's decode joins its pairs again.
-
-A dynamic module's reload compiles while the body it replaces is set
-aside: that body goes with a load that compiles, so its holds are left
-out of the refusal while the new source compiles
-(`StaticCallees::set_aside`, the holds a `Refs::holders` walk finds, each
-counted once), and count again when the guard drops, which a load that
-fails leaves running.
-
-The image carries holds, never the index.
-A `CallSite` writes the bindings it holds, an alias `Bind` its one, a
-`FusedKernel` its `(binding, call)` pairs; each holds them again at
-decode. An instance body the image decodes lazily is held for by the
-imaged site in front of it: the instance table's row carries the body's
-own holds (`InstanceRefs::holds`, from the `Refs::stopping_at_callees`
-walk that collects its reads), and an imaged site decoded outside every
-decoding instance holds its whole tree's (`ImagedRefs::reach`) for as
-long as it lives. A site decoded inside a decoding instance holds
-nothing for its tree: the site that decoded it already does.
-
-Pins: `lang::types::{a_deleted_static_call_releases_its_callee,
-a_reloaded_module_releases_its_static_callee,
-a_reload_may_write_what_the_replaced_body_calls,
-a_write_through_an_interface_reaches_a_later_static_call,
-an_alias_holds_its_callee_while_its_instance_lives}`,
-`lang::modules::{a_write_through_an_interface_is_refused_while_its_body_calls_it,
-a_write_inside_a_module_is_refused_while_its_interface_is_called,
-a_body_write_reaches_a_call_through_its_interface,
+Pins: `lang::mutability::*`,
+`lang::types::a_write_through_an_interface_reaches_a_later_static_call`,
+`lang::modules::{a_body_write_reaches_a_call_through_its_interface,
 a_write_through_an_interface_reaches_the_bodys_call,
 a_write_through_an_interface_reaches_the_bodys_alias,
 a_body_write_reaches_a_later_load_through_its_interface,

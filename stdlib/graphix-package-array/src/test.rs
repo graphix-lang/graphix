@@ -23,10 +23,10 @@ run!(
     group_sleep_keeps_in_flight_element,
     r#"{
         let ev = array::iter([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
-        let g = never();
+        let mut g = never();
         g <- select ev { 4 => true, _ => never() };
         let x = select ev { 1 => 1, 2 => 2, 3 => 3, _ => never() };
-        let is_on = true;
+        let mut is_on = true;
         is_on <- select ev { 5 => false, 7 => true, _ => never() };
         let r = select is_on {
             true => array::group(x, |n, v| v ~ g),
@@ -43,11 +43,11 @@ run!(
 run!(
     group_sleep_draining_backlog,
     r#"{
-        let n = 0;
+        let mut n = 0;
         n <- select n { x if x < 14 => x + 1, _ => never() };
-        let gate: bool = never();
+        let mut gate: bool = never();
         gate <- select n { 3 => true, _ => never() };
-        let awake = true;
+        let mut awake = true;
         awake <- select n { 6 => false, _ => never() };
         awake <- select n { 8 => true, _ => never() };
         let r = select awake {
@@ -74,12 +74,12 @@ run!(
     group_sleep_no_double_feed_already_delivered,
     r#"{
         let ev = array::iter([1, 2, 3, 4, 5, 6, 7, 8]);
-        let g = never();
+        let mut g = never();
         g <- select ev { 5 => true, _ => never() };
         let x = select ev { 1 => 10, _ => never() };
-        let is_on = true;
+        let mut is_on = true;
         is_on <- select ev { 2 => false, 4 => true, _ => never() };
-        let seen = 0;
+        let mut seen = 0;
         let r = select is_on {
             true => array::group(x, |n, v| {
                 seen <- v ~ seen + 1;

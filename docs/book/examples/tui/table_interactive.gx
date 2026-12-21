@@ -24,7 +24,7 @@ let rows = array::map(users, |u| &row([
     cell(line(u.city))
 ]));
 
-let selected = 0;
+let mut selected = 0;
 
 let handle_event = |e: Event| on_press(e, |k| on k {
     select k.code {

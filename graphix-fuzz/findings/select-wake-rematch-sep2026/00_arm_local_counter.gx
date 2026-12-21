@@ -16,7 +16,7 @@
   let sel = select m {
     i64:0 => i64:0,
     _ => {
-      let ep = i64:0;
+      let mut ep = i64:0;
       ep <- select ep {n if n < i64:2 => n + i64:1, _ => never()};
       let in1 = select ep {i64:1 => true, _ => false};
       in1

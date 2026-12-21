@@ -18,7 +18,7 @@ let h2 = |v10: u8| -> u8 (u8:100 % u8:0);
 let f0 = |v11: u16| (m0::un(m0::mk(m1::k1)) + (i64:2));
 // file-v1: m3.gx
 use super::{m0};
-let k3: f64 = f64:1.0;
+let mut k3: f64 = f64:1.0;
 let rk3: &mut f64 = &mut k3;
 let h3 = |v20: i64| -> i64 (m0::un(m0::mk(i64:7)) %? v20)$;
 let f0 = |v21: bool, v22: (i64, i64, [f64, null])| v21;

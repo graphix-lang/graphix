@@ -521,9 +521,9 @@ use tui::*;
 use tui::input_handler::{self, *};
 use tui::overlay::{self, *};
 use tui::paragraph::{self, *};
-let base_hit = 0;
-let lower_hit = 0;
-let top_hit = 0;
+let mut base_hit = 0;
+let mut lower_hit = 0;
+let mut top_hit = 0;
 let on_base = |e: Event| -> [`Stop, `Continue] select e {
   k@ `Key(_) => { base_hit <- (k ~ base_hit) + 1; `Stop },
   _ => `Continue
@@ -572,8 +572,8 @@ use tui::{
   layout::{child, layout},
   paragraph::paragraph
 };
-let hit0 = 0;
-let hit1 = 0;
+let mut hit0 = 0;
+let mut hit1 = 0;
 let focused = 0;
 let on0 = |e: Event| select e { k@ `Key(_) => { hit0 <- (k ~ hit0) + 1; `Stop }, _ => `Continue };
 let on1 = |e: Event| select e { k@ `Key(_) => { hit1 <- (k ~ hit1) + 1; `Stop }, _ => `Continue };
@@ -603,8 +603,8 @@ use tui::{
   paragraph::paragraph,
   tabs::tabs
 };
-let hit0 = 0;
-let hit1 = 0;
+let mut hit0 = 0;
+let mut hit1 = 0;
 let selected = 0;
 let on0 = |e: Event| select e { k@ `Key(_) => { hit0 <- (k ~ hit0) + 1; `Stop }, _ => `Continue };
 let on1 = |e: Event| select e { k@ `Key(_) => { hit1 <- (k ~ hit1) + 1; `Stop }, _ => `Continue };
@@ -636,7 +636,7 @@ use tui::*;
 use tui::input_handler::{self, *};
 use tui::overlay::{self, *};
 use tui::paragraph::{self, *};
-let base_hit = 0;
+let mut base_hit = 0;
 let on_base = |e: Event| -> [`Stop, `Continue] select e {
   k@ `Key(_) => { base_hit <- (k ~ base_hit) + 1; `Stop },
   _ => `Continue
@@ -666,8 +666,8 @@ async fn on_press_runs_the_callback_on_presses_only() -> Result<()> {
 use tui::*;
 use tui::input_handler::{self, *};
 use tui::paragraph::{self, *};
-let downs = 0;
-let calls = 0;
+let mut downs = 0;
+let mut calls = 0;
 let handle = |e: Event| on_press(e, |k| {
   calls <- (k ~ calls) + 1;
   select k.code {
@@ -706,8 +706,8 @@ async fn a_modal_handler_over_on_press_lets_nothing_through() -> Result<()> {
 use tui::*;
 use tui::input_handler::{self, *};
 use tui::paragraph::{self, *};
-let leaked = 0;
-let closed = 0;
+let mut leaked = 0;
+let mut closed = 0;
 let inner = |e: Event| { leaked <- (e ~ leaked) + 1; e ~ `Stop };
 let modal = |e: Event| {
   on_press(e, |k| select k.code {

@@ -220,7 +220,7 @@ let items = [
 ];
 
 let last = array::len(items) - 1;
-let selected = 0;
+let mut selected = 0;
 
 let handle_event = |e: Event| on_press(e, |k| on k {
     select k.code {

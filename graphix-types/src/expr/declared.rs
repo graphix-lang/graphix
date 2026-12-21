@@ -540,7 +540,6 @@ pub fn declare_vals<'a>(
     exprs: &'a [Expr],
     env: Option<&Env>,
     allow_builtins: bool,
-    is_written: impl Fn(ExprId, &str) -> bool,
     may_be_trait: impl Fn(&Type) -> bool,
     prepare: impl Fn(&str, &Type) -> Result<Type>,
     mut on_declared: impl FnMut(ExprId, &ArcStr, &Type, Option<ExprId>),
@@ -605,8 +604,7 @@ pub fn declare_vals<'a>(
             }
         } else if has_lambda_tail(&b.value) {
             let mono = is_monomorphic_val(&typ, &may_be_trait);
-            let generalizable =
-                !is_written(e.id, name.as_str()) && is_direct_lambda(&b.value);
+            let generalizable = !b.mutable && is_direct_lambda(&b.value);
             match fn_sig(sig, env, &typ) {
                 Some(ft) if mono || generalizable => {
                     annotate_val_lambda(&b.value, &ft, &may_be_trait, &mut |id| {

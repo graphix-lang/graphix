@@ -302,7 +302,7 @@ dealt with the batch before holds one batch at a time however slow it is.
 A <code>`Next</code> that arrives while a batch is being read is counted, never
 lost. <code>`Stop</code> ends the reading with no event, the stream left right
 after the last value delivered.</p>
-<pre><code class="language-graphix fragment">let clock: sys::io::Clock = never();
+<pre><code class="language-graphix fragment">let mut clock: sys::io::Clock = never();
 let batch: Result&lt;[`Eof, Array&lt;Rec&gt;], json::ReadError&gt; = json::read_many(#clock: clock, f);
 let recs = select batch { error as _ =&gt; never(), `Eof =&gt; never(), recs =&gt; recs };
 let stored = store(recs)?;

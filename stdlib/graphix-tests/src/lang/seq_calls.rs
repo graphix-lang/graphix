@@ -30,7 +30,7 @@ async fn carried_arguments(mode: Mode) -> Result<()> {
         ] {
             let code = format!(
                 r#"{{
-                    let step = 0;
+                    let mut step = 0;
                     step <- select step {{ n if n < 90 => n + 1, _ => never() }};
                     let request = select step {{ 1 => 1, 30 => 2, 60 => 3, _ => never() }};
                     {form} request {{ {body} }}
@@ -45,12 +45,12 @@ async fn carried_arguments(mode: Mode) -> Result<()> {
 
 async fn inputs_ready_together(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 30 => n + 1, _ => never() };
         let request = select step { 1 => step, _ => never() };
         let a = select step { n if n < 5 => 10, _ => 20 };
         let b = select step { n if n < 10 => never(), _ => 30 };
-        let calls = 0;
+        let mut calls = 0;
         let f = |a, b| {
             calls <- a ~ calls + 1;
             sys::time::after_idle(duration:10.ms, a ~ (a + b))
@@ -65,7 +65,7 @@ async fn inputs_ready_together(mode: Mode) -> Result<()> {
 
 async fn bottom_at_reentry(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 50 => n + 1, _ => never() };
         let request = select step { 1 | 15 | 35 => step, _ => never() };
         let input = select step {
@@ -85,7 +85,7 @@ async fn bottom_at_reentry(mode: Mode) -> Result<()> {
 
 async fn until_stays_live(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 20 => n + 1, _ => never() };
         let ready = |n| n >= 10;
         seq { until live(ready(step)); step }
@@ -97,7 +97,7 @@ async fn until_stays_live(mode: Mode) -> Result<()> {
 
 async fn pending_call_keeps_inputs(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 30 => n + 1, _ => never() };
         let request = select step { 1 => step, _ => never() };
         let input = select step { n if n < 5 => 7, _ => never() };
@@ -111,7 +111,7 @@ async fn pending_call_keeps_inputs(mode: Mode) -> Result<()> {
 
 async fn native_call(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 90 => n + 1, _ => never() };
         let request = select step { 1 => 1, 30 => 2, 60 => 3, _ => never() };
         let f = |v| v + 0;
@@ -130,7 +130,7 @@ async fn reference_argument_writes(mode: Mode) -> Result<()> {
             let code = format!(
                 r#"{{
                     let set = |r: &mut i64, v: i64| {{ *r <- v; null }};
-                    let b = 0;
+                    let mut b = 0;
                     {form} {{ {body} }}
                 }}"#
             );
@@ -156,7 +156,7 @@ modes!(
 async fn builtin_writes_through_nested_references(mode: Mode) -> Result<()> {
     let (values, _) = run_delta(
         r#"{
-            let x: u8 = u8:0;
+            let mut x: u8 = u8:0;
             let b = buffer::encode([`U8(u8:7)]);
             seq { buffer::decode(b, [`U8(&mut x)])$; cast<i64>(x)$ }
         }"#,
@@ -173,7 +173,7 @@ async fn seqq_captures_per_instance(mode: Mode) -> Result<()> {
     let (values, _) = run_delta(
         r#"{
             let mk = |go: i64| {
-                let n = 0;
+                let mut n = 0;
                 let put = |v| { n <- v; v };
                 seqq go { put(5); n }
             };
@@ -196,7 +196,7 @@ async fn seqq_verdict_per_instance(mode: Mode) -> Result<()> {
         let [first, second] = lets;
         let code = format!(
             r#"{{
-            let x = 0;
+            let mut x = 0;
             let run = |go: i64, f: fn(v: i64) -> i64| seqq go {{ f(1); x }};
             {first}
             {second}
@@ -249,7 +249,7 @@ run!(
 run!(
     a_call_over_a_live_argument_is_issued_at_each_fire,
     r#"{
-  let x = 0;
+  let mut x = 0;
   select x { k if k < 5 => x <- x + 1, _ => never() };
   let big = |v| v > 2;
   let guarded = seq { let v = select live(x) { v if big(v) => v, _ => never() }; v };
@@ -267,9 +267,9 @@ run!(
 run!(
     a_nullary_call_answers_each_run,
     r#"{
-  let next = never<i64>();
+  let mut next = never<i64>();
   let t = any(0, next);
-  let runs = 0;
+  let mut runs = 0;
   let f = || sys::time::timer(duration:5.ms, false) ~ runs;
   let r = seq t { runs <- runs + 1; let a = f(); a };
   next <- select r { n if n < 3 => n, _ => never() };
@@ -299,8 +299,8 @@ async fn a_callee_reads_its_world_fresh_each_run(mode: Mode) -> Result<()> {
     ] {
         let code = r#"{
             let path = "PATH";
-            let next = never<i64>();
-            let runs = 0;
+            let mut next = never<i64>();
+            let mut runs = 0;
             let t = select (any(0, next) ~ runs) { k if k < 3 => k, _ => never() };
             let load = || sys::fs::read_all(path);
             let load1 = |u| sys::fs::read_all(path);
@@ -355,8 +355,8 @@ async fn steps_rpc_answer_their_own_runs(
     ] {
         let code = r#"{
             let p = "/local/seq/NAME";
-            let next = never<i64>();
-            let runs = 0;
+            let mut next = never<i64>();
+            let mut runs = 0;
             sys::net::rpc(#path: p, #doc: "runs", #spec: null, #f: |a: null| a ~ runs);
             let t = select (any(0, next) ~ runs) { k if k < 3 => k, _ => never() };
             let load = || RPC(p, null);
@@ -407,12 +407,12 @@ async fn a_steps_callq_answers_its_own_run(mode: Mode) -> Result<()> {
 // value across runs.
 async fn a_callees_own_state_starts_fresh_each_run(mode: Mode) -> Result<()> {
     let code = r#"{
-        let next = never<i64>();
-        let runs = 0;
+        let mut next = never<i64>();
+        let mut runs = 0;
         let t = select (any(0, next) ~ runs) { k if k < 3 => k, _ => never() };
         let base = 0;
-        let bump = |u| { let n = base; n <- u ~ n + 1; u ~ n * 10 + count(u) };
-        let total = 0;
+        let bump = |u| { let mut n = base; n <- u ~ n + 1; u ~ n * 10 + count(u) };
+        let mut total = 0;
         let add = |u| { total <- u ~ total + 1; u ~ total };
         let r = seq t {
             let n = runs + 1;
@@ -433,7 +433,7 @@ async fn a_callees_own_state_starts_fresh_each_run(mode: Mode) -> Result<()> {
 // the state its callee keeps goes on from where it paused.
 async fn a_call_outside_a_seq_resumes(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 40 => n + 1, _ => never() };
         let phase = select step {
             k if k < 10 => `A,
@@ -442,7 +442,7 @@ async fn a_call_outside_a_seq_resumes(mode: Mode) -> Result<()> {
             _ => `B
         };
         let base = 0;
-        let bump = |u| { let n = base; n <- u ~ n + 1; n };
+        let bump = |u| { let mut n = base; n <- u ~ n + 1; n };
         select phase { `A => bump(step), `B => never() }
     }"#;
     let (values, _) = run_delta(code, mode).await?;
@@ -464,10 +464,10 @@ async fn a_callee_bottom_at_the_issue_is_born_when_it_returns(mode: Mode) -> Res
     ] {
         let code = r#"{
             let path = "PATH";
-            let next = never<i64>();
-            let runs = 0;
+            let mut next = never<i64>();
+            let mut runs = 0;
             let t = select (any(0, next) ~ runs) { k if k < 3 => k, _ => never() };
-            let is_on = true;
+            let mut is_on = true;
             is_on <- select is_on { false => true, true => never() };
             let g = select is_on { true => |u: i64| u ~ count(u), false => never() };
             let h = |u: i64| g(u);
@@ -497,9 +497,9 @@ async fn a_callee_bottom_at_the_issue_is_born_when_it_returns(mode: Mode) -> Res
 // wait for the next fire.
 async fn a_callee_answers_a_captured_event_as_it_stands(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 40 => n + 1, _ => never() };
-        let ev = never<i64>();
+        let mut ev = never<i64>();
         ev <- select step { 5 => 50, 15 => 150, _ => never() };
         let go = select step { 10 => 1, 20 => 2, 30 => 3, _ => never() };
         let wait = |u| ev;

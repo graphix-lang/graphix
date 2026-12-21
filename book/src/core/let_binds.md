@@ -67,6 +67,34 @@ You can mix type annotations with pattern matches
 let (x, y): (i64, string) = (3, "hello")
 ```
 
+## Mutable Bindings
+
+Bindings are immutable by default. To update a binding later with
+[connect](./connect.md) (`<-`) or take a writable reference to it (`&mut`),
+declare it with `let mut`:
+
+```graphix
+let mut count = 0;
+count <- count + 1;
+count
+```
+
+`let mut` works with destructuring patterns too, making every name bound by the
+pattern mutable:
+
+```graphix
+let mut (x, y) = (0, 1);
+x <- x + 1;
+y <- y + 2;
+(x, y)
+```
+
+Only `let mut` bindings (including `seq let mut`, `on let mut`, and
+`fresh let mut`) can be written directly with `<-` or taken with `&mut`.
+Non-`mut` `let` bindings, `let rec` bindings, function parameters, `select`
+pattern bindings, and `catch`/`with` bindings are always immutable — copy one
+into a `let mut` binding if you need local mutable state.
+
 To document the public API of a module, use `///` documentation comments in
 [interface files](../modules/interfaces.md). Documentation is displayed in the
 shell during tab completion and made available by the LSP server.
@@ -80,7 +108,7 @@ lambda parameter, or an item inside a `use` tree.
 
 ```graphix
 // a counter, one step per cycle
-let n = 0;
+let mut n = 0;
 n <- n + 1;
 select n {
   // nothing has happened yet

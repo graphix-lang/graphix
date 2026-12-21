@@ -8,4 +8,4 @@
 // quiet). The remaining extra-stale-fire witnesses (hz0 aug14f
 // reactive 000000/000001) are a DIFFERENT mechanism and stay parked.
 // schedule-v1: cap=64 events=512; in0=i64:1; in0=i64:1
-select i64:0 {i64:0 if in0 % i64:2 == i64:0 => i64:-9223372036854775808, _ => {let ep = i64:0; ep <- select ep {n if n < i64:2 => n + i64:1, _ => never()}; let in0 = ep; let in1 = select ep {i64:1 => true, _ => false}; let v0 = i64:0; select in1 {true => i64:9, _ => i64:1 / v0}}}
+select i64:0 {i64:0 if in0 % i64:2 == i64:0 => i64:-9223372036854775808, _ => {let mut ep = i64:0; ep <- select ep {n if n < i64:2 => n + i64:1, _ => never()}; let in0 = ep; let in1 = select ep {i64:1 => true, _ => false}; let v0 = i64:0; select in1 {true => i64:9, _ => i64:1 / v0}}}

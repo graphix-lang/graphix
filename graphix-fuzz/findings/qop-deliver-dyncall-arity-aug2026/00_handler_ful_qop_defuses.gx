@@ -28,7 +28,7 @@
 // (stdlib/graphix-tests/src/lang/errors.rs), which asserts
 // FuseExpect::Jit and therefore fails outright in the broken state.
 {
-  let caught = i64:0;
+  let mut caught = i64:0;
   catch(e) caught <- e ~ i64:1;
   let a = [i64:10, i64:20];
   a[i64:0]? + i64:100

@@ -58,7 +58,7 @@ async fn typedef_holding_a_call_result_names_a_lambda() -> Result<()> {
 async fn typedef_holding_the_cell_in_data_names_its_type() -> Result<()> {
     let m = |at: &str| {
         format!(
-            "type R<'b> = {{g: fn(x: i64) -> i64, r: &mut 'b}};\nlet y = never();\n\
+            "type R<'b> = {{g: fn(x: i64) -> i64, r: &mut 'b}};\nlet mut y = never();\n\
              let s0: R<{at}> = {{g: |x| x, r: &mut y}};\n\
              let f = |x| {{ let r = s0.r; *r <- x; x }}\n"
         )

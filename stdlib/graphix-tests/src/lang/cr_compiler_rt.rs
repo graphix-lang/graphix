@@ -29,11 +29,11 @@ use tokio::{
 // A builtin handed a callback that calls a pure function or writes an
 // unrelated variable keeps `seqq` captures of other variables as snapshots.
 const SEQQ_BUILTIN_CALLBACK_SNAPSHOTS: &str = r#"{
-  let step = 0;
+  let mut step = 0;
   step <- select step { n if n < 12 => n + 1, _ => never() };
-  let x = 0;
+  let mut x = 0;
   x <- step ~ step;
-  let z = 0;
+  let mut z = 0;
   let t = select step { 1 => 1, _ => never() };
   let b = seqq t { until live(step) > 5; x };
   let c = seqq t { until live(step) > 5; let y = filter(t, |v| str::len("[v]") > 0); x };
@@ -67,8 +67,8 @@ async fn seqq_builtin_callback_snapshots() -> Result<()> {
 // A builtin callback that writes a captured variable (directly or via a
 // helper) turns that capture live and orders subsequent reads.
 const SEQQ_BUILTIN_CALLBACK_WRITES_CAPTURE: &str = r#"{
-  let x1 = 0;
-  let x2 = 0;
+  let mut x1 = 0;
+  let mut x2 = 0;
   let put = |v: i64| -> bool { x2 <- v; v > 0 };
   let go = 1;
   let a = seqq go { filter(42, |v| { x1 <- v; v > 0 }); let s = x1; s };
@@ -85,10 +85,10 @@ run!(
 // A builtin handed a function variable that a `<-` writes is opaque, so
 // the following seq step sees its write.
 const SEQ_BUILTIN_WRITTEN_CALLBACK: &str = r#"{
-  let b = 0;
-  let cb = |x: i64| -> bool true;
+  let mut b = 0;
+  let mut cb = |x: i64| -> bool true;
   cb <- once(b) ~ |x: i64| -> bool { b <- x; true };
-  let step = 0;
+  let mut step = 0;
   step <- select step { n if n < 4 => n + 1, _ => never() };
   let go = select step { 3 => 1, _ => never() };
   seq go { filter(5, cb); let s = b; s }
@@ -110,7 +110,7 @@ async fn seq_builtin_written_callback() -> Result<()> {
 // `#[sync]` and `#[pure]` refuse a function calling a binding that a `<-`
 // writes, rather than trusting its initial lambda.
 const SYNC_WRITTEN_CALLEE: &str = r#"{
-  let f = |n: i64| -> i64 n * 2;
+  let mut f = |n: i64| -> i64 n * 2;
   #[sync]
   let g = |n: i64| f(n);
   f <- once(g(1)) ~ |n: i64| -> i64 throttle(#rate: duration:0.001s, n);
@@ -126,7 +126,7 @@ run!(
 );
 
 const PURE_WRITTEN_CALLEE: &str = r#"{
-  let f = |n: i64| -> i64 n * 2;
+  let mut f = |n: i64| -> i64 n * 2;
   #[pure]
   let g = |n: i64| f(n);
   f <- once(g(1)) ~ |n: i64| -> i64 count(n);
@@ -145,9 +145,9 @@ run!(
 // must not fork beside a later dynamic call reading that binding, across
 // tuple, block, and call-argument fork points.
 const FORK_CALLEE_CLOSURE_TUPLE: &str = r#"{
-  let a = 0;
+  let mut a = 0;
   let mk = || { let y = a + 1; |z: i64| y + z };
-  let h = |z: i64| z;
+  let mut h = |z: i64| z;
   let t = (mk(), h(5));
   h <- once(t.0);
   select a { n if n < 3 => a <- a + 1, _ => never() };
@@ -155,8 +155,8 @@ const FORK_CALLEE_CLOSURE_TUPLE: &str = r#"{
 }"#;
 
 const FORK_CALLEE_CLOSURE_BLOCK: &str = r#"{
-  let a = 0;
-  let h = |z: i64| z;
+  let mut a = 0;
+  let mut h = |z: i64| z;
   let mk = || { let y = a + 1; h <- once(|z: i64| y + z); a };
   let out = { mk(); h(5) };
   select a { n if n < 3 => a <- a + 1, _ => never() };
@@ -164,8 +164,8 @@ const FORK_CALLEE_CLOSURE_BLOCK: &str = r#"{
 }"#;
 
 const FORK_CALLEE_CLOSURE_CALL: &str = r#"{
-  let a = 0;
-  let h = |z: i64| z;
+  let mut a = 0;
+  let mut h = |z: i64| z;
   let mk = || { let y = a + 1; h <- once(|z: i64| y + z); (a + 1) * 100 };
   let add = |p: i64, q: i64| p + q;
   let out = add(mk(), h(5));
@@ -196,18 +196,18 @@ async fn fork_callee_closure_is_dependent() -> Result<()> {
 // must not fork beside a dereference sibling in either order or through a
 // wrapper function.
 const FORK_BUILTIN_CALLBACK_REF: &str = r#"{
-  let a = 0;
+  let mut a = 0;
   let seed = 0;
-  let r: &i64 = &seed;
+  let mut r: &i64 = &seed;
   let t = (*r, filter(a, |x: i64| { let y = x + 1; r <- once(&y); true }));
   select a { n if n < 5 => a <- a + 1, _ => never() };
   t
 }"#;
 
 const FORK_BUILTIN_CALLBACK_REF_WRAPPED: &str = r#"{
-  let a = 0;
+  let mut a = 0;
   let seed = 0;
-  let r: &i64 = &seed;
+  let mut r: &i64 = &seed;
   let run = |v: i64| filter(v, |x: i64| { let y = x + 1; r <- once(&y); true });
   let t = (*r, run(a));
   select a { n if n < 5 => a <- a + 1, _ => never() };
@@ -215,9 +215,9 @@ const FORK_BUILTIN_CALLBACK_REF_WRAPPED: &str = r#"{
 }"#;
 
 const FORK_BUILTIN_CALLBACK_REF_FIRST: &str = r#"{
-  let a = 0;
+  let mut a = 0;
   let seed = 0;
-  let r: &i64 = &seed;
+  let mut r: &i64 = &seed;
   let t = (filter(a, |x: i64| { let y = x + 1; r <- once(&y); true }), *r);
   select a { n if n < 5 => a <- a + 1, _ => never() };
   t
@@ -247,12 +247,12 @@ async fn fork_builtin_callback_ref_is_dependent() -> Result<()> {
 const DEF_ASSERTION_REPEATED_LOAD: &str = r#"{
   #[tail_recursive]
   let rec g = |x: i64| -> i64 select x { 0 => 0, n => g(n - 1) + 1 };
-  let ep = 0;
+  let mut ep = 0;
   ep <- select ep { n if n < 8 => n + 1, _ => never() };
-  let src: string = never();
+  let mut src: string = never();
   src <- select ep { 2 => "let v = g(3)", 5 => "let v = g(4)", _ => never() };
   let st = mod m dynamic { sig { use super::g; val v: i64 }; source src };
-  let seen = "";
+  let mut seen = "";
   seen <- st ~ "[seen]|[select st { error as e => "refused", null as _ => "loaded" }]";
   let v = any(-1, m::v);
   select ep { 8 => ep ~ "[seen]|v=[v]", _ => never() }
@@ -328,9 +328,9 @@ run!(
 // without a conflicting publication they run in parallel cleanly.
 const FORK_SORT_HOOK_WRITES_SERIAL: &str = r#"{
   type C = Abstract<i64>;
-  let a = 0;
+  let mut a = 0;
   let seed = 0;
-  let r_slot: &i64 = &seed;
+  let mut r_slot: &i64 = &seed;
   impl Eq for C { let eq = |x, y| x.0 == y.0 };
   impl Ord for C {
     let cmp = |x, y|
@@ -349,9 +349,9 @@ const FORK_SORT_HOOK_WRITES_SERIAL: &str = r#"{
 
 const FORK_MAP_HOOK_WRITES_SERIAL: &str = r#"{
   type C = Abstract<i64>;
-  let a = 0;
+  let mut a = 0;
   let seed = 0;
-  let r_slot: &i64 = &seed;
+  let mut r_slot: &i64 = &seed;
   impl Eq for C { let eq = |x, y| x.0 == y.0 };
   impl Ord for C {
     let cmp = |x, y|
@@ -372,7 +372,7 @@ const FORK_MAP_HOOK_WRITES_SERIAL: &str = r#"{
 
 const FORK_SORT_AND_MAP_HOOK_PURE_OK: &str = r#"{
   type C = Abstract<i64>;
-  let a = 0;
+  let mut a = 0;
   impl Eq for C { let eq = |x, y| x.0 == y.0 };
   impl Ord for C {
     let cmp = |x, y|
@@ -429,7 +429,7 @@ async fn fork_builtin_and_map_hook_reads_stay_ordered() -> Result<()> {
 // A collection callback calling a function forwarded through an enclosing
 // function's formal parameter resolves via `fn_forward_resolutions` and forks.
 const PARALLEL_SLOT_THROUGH_FORMAL: &str = r#"{
-  let n = 0;
+  let mut n = 0;
   n <- select n { k if k < 6 => k + 1, _ => never() };
   let work = |x: i64, t: i64| -> i64 x * 2 + t;
   let apply = |xs: Array<i64>, t: i64, f: fn(x: i64, t: i64) -> i64| -> Array<i64>
@@ -554,10 +554,10 @@ async fn held_returned_default_survives_warm_image() -> Result<()> {
 // later-bound closure promote LateFires to its map representation and
 // deliver every late update cleanly across cycles.
 const MANY_LATE_MAP_READERS_PROG: &str = r#"{
-  let n = 0;
+  let mut n = 0;
   n <- select n { x if x < 3 => x + 1, _ => never() };
   let xs = array::init(32, |i| i);
-  let f: fn(x: i64) -> i64 = never();
+  let mut f: fn(x: i64) -> i64 = never();
   let ys = array::map(xs, |x| f(x));
   let k = n * 10;
   f <- once(|x: i64| x + k);
@@ -568,7 +568,7 @@ const MANY_LATE_MAP_READERS_PROG: &str = r#"{
 // then waits across a cycle that delivers no pc queues many duplicate
 // late pc fires across its readers.
 const MANY_LATE_SEQ_WAIT_PROG: &str = r#"{
-  let tick = 0;
+  let mut tick = 0;
   tick <- select tick { x if x < 2 => x + 1, _ => never() };
   let r = seq let t = 0 {
     let a0 = t + 1;
@@ -631,7 +631,7 @@ impl Ord for K {
     }
   }
 };
-let m = {K(1) => 10, K(2) => 20};
+let mut m = {K(1) => 10, K(2) => 20};
 let r = &mut m{K(1)};
 let go: [i64, null] = null;
 select go { i64 as v => *r <- v, null => never() };

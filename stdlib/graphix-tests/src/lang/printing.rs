@@ -10,9 +10,9 @@ async fn acknowledgements(mode: Mode) -> Result<()> {
     for builtin in ["print", "println", "log"] {
         let code = format!(
             r#"{{
-                let step = 0;
+                let mut step = 0;
                 step <- select step {{ s if s < 10 => s + 1, _ => never() }};
-                let msg = never<string>();
+                let mut msg = never<string>();
                 msg <- select step {{ 2 | 5 => step ~ "message", _ => never() }};
                 let dest = select step {{ s if s < 4 => `Stdout, _ => `Stderr }};
                 let done: null = {builtin}(#dest: dest, msg);
@@ -46,7 +46,7 @@ async fn seq_printing(mode: Mode) -> Result<()> {
     ] {
         let code = format!(
             r#"{{
-                let step = 0;
+                let mut step = 0;
                 step <- select step {{ s if s < 20 => s + 1, _ => never() }};
                 let go = select step {{ 1 | 10 => step, _ => never() }};
                 seq go {{ {body} }}
@@ -77,9 +77,9 @@ modes!(seq_printing);
 
 async fn seq_printing_waits_for_message(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { s if s < 12 => s + 1, _ => never() };
-        let msg = never<string>();
+        let mut msg = never<string>();
         msg <- select step { 5 => "ready", _ => never() };
         let say = |s: string| -> null println(s);
         seq {
@@ -110,12 +110,12 @@ fn sorted_lines(out: &str) -> Vec<&str> {
 /// nothing.
 async fn printers_act_once_per_fire(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { s if s < 8 => s + 1, _ => never() };
         let c = select step { 1 | 3 | 5 => true, _ => false };
-        let x = 5;
+        let mut x = 5;
         x <- select step { 2 => 5, _ => never() };
-        let y = "P5";
+        let mut y = "P5";
         y <- select step { 2 => "P5", _ => never() };
         let a = select c { true => dbg(#dest: `Stdout, x), false => 0 };
         let b = select c { true => { log(#dest: `Stdout, x); 1 }, false => 0 };
@@ -143,10 +143,10 @@ modes!(printers_act_once_per_fire);
 /// is bottom; its re-entry (step 5) answers the sample of step 3.
 async fn now_samples_once_per_trigger(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { s if s < 8 => s + 1, _ => never() };
         let c = select step { 1 | 3 | 5 => true, _ => false };
-        let x = 5;
+        let mut x = 5;
         x <- select step { 2 => 5, _ => never() };
         select c {
             true => sys::time::now(x),
@@ -255,7 +255,7 @@ modes!(dbg_as_a_callback_reports_its_argument);
 /// A change of `#dest` alone neither prints nor fires, fused or not.
 async fn dest_alone_neither_prints_nor_fires(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { s if s < 6 => s + 1, _ => never() };
         let d = select step { s if s < 3 => `Stdout, _ => `Stderr };
         let m = 7;
@@ -277,7 +277,7 @@ async fn arm_entered_later_prints_no_constant(mode: Mode) -> Result<()> {
     for (message, expect) in [(r#""E""#, ""), (r#"c ~ "E""#, "E\nE\nE\n")] {
         let code = format!(
             r#"{{
-            let step = 0;
+            let mut step = 0;
             step <- select step {{ s if s < 8 => s + 1, _ => never() }};
             let c = select step {{ 1 | 3 | 5 => true, _ => false }};
             let r = select c {{ true => {{ println({message}); 1 }}, false => 0 }};
@@ -301,7 +301,7 @@ async fn arm_prints_a_constant_in_the_first_cycle_only(mode: Mode) -> Result<()>
     for (code, prints) in [
         (
             r#"{
-                let step = 0;
+                let mut step = 0;
                 step <- select step { s if s < 8 => s + 1, _ => never() };
                 let f = |x: i64, y: i64| select x {
                     0 => dbg(#dest: `Stdout, select y { 0 => "zero", _ => "[x]" }),
@@ -314,7 +314,7 @@ async fn arm_prints_a_constant_in_the_first_cycle_only(mode: Mode) -> Result<()>
         ),
         (
             r#"{
-                let step = 0;
+                let mut step = 0;
                 step <- select step { s if s < 8 => s + 1, _ => never() };
                 let p = |x: i64| { println("hi"); x + 1 };
                 let f = |s: i64| select s { 0 => p(s), _ => -1 };

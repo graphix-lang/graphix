@@ -8,29 +8,29 @@
 // the form the rule gives. Found by the nov30a soak (six findings, both boxes).
 // schedule-v1: cap=88 events=4096
 {
-  let c = 0;
+  let mut c = 0;
   c <- select c < 24 { true => c + 1, false => never() };
   let k = select c % 5 { 1 => c, _ => never() };
-  let y = 0;
+  let mut y = 0;
   y <- select c % 4 { 0 => c, _ => never() };
   let h2 = |p: i64, q: i64| p + count(q);
-  let a0 = 0;
-  let a1 = 0;
-  let b0 = 0;
-  let b1 = 0;
+  let mut a0 = 0;
+  let mut a1 = 0;
+  let mut b0 = 0;
+  let mut b1 = 0;
   let va = on k { select (live(y) % 3) { 1 => a0 <- h2(7, live(y)), 2 => { let s = 5; a1 <- h2(s, live(y)) }, _ => never() }; 3 };
   let vb = { let ev1 = k; let lit0_at1 = ev1 ~! 7; let lit1_at1 = ev1 ~! 5; let lit2_at1 = ev1 ~! 3; select (y % 3) { 1 => b0 <- h2(lit0_at1, y), 2 => { let s = lit1_at1; b1 <- h2(s, y) }, _ => never() }; lit2_at1 };
-  let ta0 = 0;
+  let mut ta0 = 0;
   ta0 <- a0 ~ (ta0 * 31 + c * 7 + a0);
-  let tb0 = 0;
+  let mut tb0 = 0;
   tb0 <- b0 ~ (tb0 * 31 + c * 7 + b0);
-  let ta1 = 0;
+  let mut ta1 = 0;
   ta1 <- a1 ~ (ta1 * 31 + c * 7 + a1);
-  let tb1 = 0;
+  let mut tb1 = 0;
   tb1 <- b1 ~ (tb1 * 31 + c * 7 + b1);
-  let tav = 0;
+  let mut tav = 0;
   tav <- va ~ (tav * 31 + c * 7 + va);
-  let tbv = 0;
+  let mut tbv = 0;
   tbv <- vb ~ (tbv * 31 + c * 7 + vb);
   let held = ta0 == tb0 && ta1 == tb1 && tav == tbv;
   select c {

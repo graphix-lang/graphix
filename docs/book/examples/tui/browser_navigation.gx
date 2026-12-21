@@ -5,11 +5,11 @@ use tui::{
   input_handler::{Event, input_handler, on_press}
 };
 
-let path = "/";
-let selected_path: [string, null] = never();
-let selected_row: [string, null] = never();
-let cursor: MoveCursor = never();
-let size: Size = never();
+let mut path = "/";
+let mut selected_path: [string, null] = never();
+let mut selected_row: [string, null] = never();
+let mut cursor: MoveCursor = never();
+let mut size: Size = never();
 
 let handle_event = |e: Event| on_press(e, |k| on k {
     select k.code {

@@ -22,7 +22,7 @@
         let a = [[n], [n]];
         a[100]$
     };
-    let v = g(1);
+    let mut v = g(1);
     v <- [1];
     v
 }

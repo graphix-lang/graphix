@@ -10,7 +10,7 @@ use netidx::publisher::Value;
 
 const APP: &str = r#"
 use gui::{window, text::text};
-let app = {size: {width: 800.0, height: 600.0}, theme: `Dark, icon: "", title: "t", ticks: 0};
+let mut app = {size: {width: 800.0, height: 600.0}, theme: `Dark, icon: "", title: "t", ticks: 0};
 let tick: i64 = never();
 let grow: i64 = never();
 app <- tick ~ {app with ticks: tick};

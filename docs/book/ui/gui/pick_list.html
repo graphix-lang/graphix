@@ -193,7 +193,7 @@ val pick_list: fn(
 <pre><code class="language-graphix">use gui::{window, column::column, pick_list::pick_list, text::text};
 mod icon;
 
-let language: [string, null] = null;
+let mut language: [string, null] = null;
 
 let col = column(
     #spacing: &amp;15.0,

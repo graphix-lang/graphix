@@ -7,7 +7,7 @@ use netidx_value::{ValArray, Value};
 use tokio::sync::mpsc;
 
 const BURST: &str = r#"
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 12 => n + 1, _ => never() };
     let request = select step { 1 | 2 | 3 => step, _ => never() };
 "#;
@@ -79,7 +79,7 @@ async fn bottom_capture_waits(mode: Mode) -> Result<()> {
 // queued request keeps waiting until both are present together.
 async fn two_captures_wait_when_second_goes_bottom(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 16 => n + 1, _ => never() };
         let go = select step { 3 => step, _ => never() };
         let x = select step { 0 => 1, n if n <= 5 => never(), _ => 10 };
@@ -98,7 +98,7 @@ async fn call_trigger_debounces(mode: Mode) -> Result<()> {
     let code = format!(
         r#"{{
         {BURST}
-        let last = 0;
+        let mut last = 0;
         last <- request;
         seqq sys::time::after_idle(duration:20.ms, request) {{ last }}
     }}"#
@@ -123,7 +123,7 @@ async fn let_binds_each_request(mode: Mode) -> Result<()> {
 
 async fn live_until(mode: Mode) -> Result<()> {
     let code = r#"{
-        let ready = false;
+        let mut ready = false;
         ready <- sys::time::after_idle(duration:30.ms, true);
         seqq { until live(ready); 42 }
     }"#;
@@ -138,7 +138,7 @@ async fn until_waits_on_its_own_request(mode: Mode) -> Result<()> {
     for kw in ["seq", "seqq"] {
         let code = format!(
             r#"{{
-            let step = 0;
+            let mut step = 0;
             step <- select step {{ n if n < 60 => n + 1, _ => never() }};
             let request = select step {{ 1 | 30 => step, _ => never() }};
             let done = {kw} request {{ until live(step) > request + 10; request }};
@@ -156,7 +156,7 @@ async fn until_waits_on_its_own_request(mode: Mode) -> Result<()> {
 async fn live_writes(mode: Mode) -> Result<()> {
     for body in ["n <- n + 1; n", "let target = &mut n; *target <- *target + 1; *target"]
     {
-        let code = format!(r#"{{ {BURST} let n = 0; seqq request {{ {body} }} }}"#);
+        let code = format!(r#"{{ {BURST} let mut n = 0; seqq request {{ {body} }} }}"#);
         let (values, _) = run_delta(&code, mode).await?;
         assert_eq!(as_i64s(&values), [1, 2, 3], "{body}");
     }
@@ -233,8 +233,8 @@ async fn sleep_restarts(mode: Mode) -> Result<()> {
     ] {
         let code = format!(
             r#"{{
-        let tick = 1;
-        let issued = never<i64>();
+        let mut tick = 1;
+        let mut issued = never<i64>();
         select tick {{
             1 | 3 => seqq {trigger} {{ let value = {expr}; issued <- value; value }},
             _ => never()
@@ -253,8 +253,8 @@ async fn reference_inputs(mode: Mode) -> Result<()> {
     let code = format!(
         r#"{{
         {BURST}
-        let a = 0;
-        let b = 0;
+        let mut a = 0;
+        let mut b = 0;
         let target = select step {{ 1 => &mut a, _ => &mut b }};
         let done = seqq request {{ *target <- request; request }};
         done ~ (a, b)
@@ -322,7 +322,7 @@ async fn unhandled_warnings(mode: Mode) -> Result<()> {
 async fn aborted_run_returns_its_credit(mode: Mode) -> Result<()> {
     let code = r#"{
         let tick = count(sys::time::timer(duration:100.ms, 6)?);
-        let issued = never<i64>();
+        let mut issued = never<i64>();
         select tick {
             2 => never(),
             _ => seqq tick {
@@ -342,12 +342,12 @@ async fn aborted_run_returns_its_credit(mode: Mode) -> Result<()> {
 // arrives; payments in flight when the arm sleeps are paid at the wake.
 async fn banked_requests_survive_a_sleep(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 20 => n + 1, _ => never() };
         let request = select step { 1 | 2 | 3 | 4 => step, _ => never() };
-        let late: i64 = never();
+        let mut late: i64 = never();
         late <- select step { 6 => 100, _ => never() };
-        let is_on = true;
+        let mut is_on = true;
         is_on <- late ~ false;
         is_on <- select step { 10 => true, _ => never() };
         select is_on { true => seqq request { late }, false => never() }
@@ -379,7 +379,7 @@ modes!(function_captures_stay_static);
 
 async fn flush_between_short_runs(mode: Mode) -> Result<()> {
     let code = r#"{
-        let k = 0;
+        let mut k = 0;
         k <- select k { s if s < 60 => s + 1, _ => never() };
         let go = select k < 10 { true => k, false => never() };
         let fl = filter(k, |x| (x > 12) && (x < 30));
@@ -407,7 +407,7 @@ async fn flush_cancels_handoff_window(mode: Mode) -> Result<()> {
         ] {
             let code = format!(
                 r#"{{
-                let k = 0;
+                let mut k = 0;
                 k <- select k {{ s if s < 60 => s + 1, _ => never() }};
                 let go = select k {{ s if s < 10 => s, {at} => 99, 30 => 100, _ => never() }};
                 seqq let c = go; flush({flush_expr}) {{
@@ -425,10 +425,10 @@ async fn flush_cancels_handoff_window(mode: Mode) -> Result<()> {
 
 modes!(flush_cancels_handoff_window);
 pub(super) const DELAYED_CAPTURE_REQUESTS: &str = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 15 => n + 1, _ => never() };
         let request = select step { 1 | 2 | 3 => step, _ => never() };
-        let capture = never<i64>();
+        let mut capture = never<i64>();
         capture <- select step { 6 => 22, _ => never() };
         seqq let value = request { (value, capture) }
     }"#;
@@ -451,10 +451,10 @@ modes!(delayed_capture_keeps_each_request);
 async fn delayed_capture_shares_first_complete_snapshot(mode: Mode) -> Result<()> {
     use poolshark::local::LPooled;
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 15 => n + 1, _ => never() };
         let request = select step { 1 | 2 | 3 | 10 => step, _ => never() };
-        let capture = never<i64>();
+        let mut capture = never<i64>();
         capture <- select step { 6 => 22, 8 => 33, _ => never() };
         seqq let value = request {
             until live(step) >= 12;
@@ -475,10 +475,10 @@ modes!(delayed_capture_shares_first_complete_snapshot);
 /// The body's period is 11 cycles, so one of these `t` ends a request in the
 /// cycle its step completes, wherever the lowering moves that cycle.
 const NESTED_RERUN: &str = r#"{
-        let c = 0;
+        let mut c = 0;
         c <- select c < 180 { true => c + 1, false => never() };
         let n = select c { 0 => 0, 80 => 1, _ => never() };
-        let f = 0;
+        let mut f = 0;
         f <- select c % 7 { 0 => c ~ f + 1, _ => never() };
         let probe = |t: i64| seq let k = n {
             {
@@ -528,12 +528,12 @@ modes!(a_rerun_keeps_every_request);
 
 async fn a_write_a_run_left_does_not_fire_in_the_next(mode: Mode) -> Result<()> {
     let code = r#"{
-        let c = 0;
+        let mut c = 0;
         c <- select c < 40 { true => c + 1, false => never() };
         let n = select c { 0 => 0, 20 => 1, _ => never() };
-        let fires = 0;
+        let mut fires = 0;
         let body = |k: i64| {
-            let x = never<i64>();
+            let mut x = never<i64>();
             x <- select c { 6 => 7, _ => never() };
             fires <- x ~ fires + 1;
             select c >= 6 + k * 20 { true => k, false => never() }

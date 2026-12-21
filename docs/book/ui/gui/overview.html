@@ -197,7 +197,7 @@ val window: fn(
 <p>Here is a minimal GUI program that creates a window with text and a button:</p>
 <pre><code class="language-graphix">use gui::{window, button::button, column::column, text::text};
 
-let clicks = 0;
+let mut clicks = 0;
 
 [&amp;window(
   #title: &amp;"Graphix Demo",
@@ -237,7 +237,7 @@ text(&amp;"Hello, [name]!")
 </code></pre>
 <p>The <code>text</code> widget holds a reference to the string expression <code>"Hello, [name]!"</code>. When <code>name</code> changes, only the computations that depend on it run and only this widget's value changes; the window is then redrawn from the current widget values.</p>
 <p>This is especially important for interactive widgets. A text input, for example, takes a <code>&amp;string</code> for its current value and provides a callback to update it:</p>
-<pre><code class="language-graphix fragment">let name = "";
+<pre><code class="language-graphix fragment">let mut name = "";
 text_input(#on_input: |v| name &lt;- v, #placeholder: &amp;"Type here...", &amp;name)
 </code></pre>
 <p>The <code>&lt;-</code> connect operator schedules <code>name</code> to update on the next cycle, and because the text input holds a reference to <code>name</code>, it automatically reflects the new value.</p>

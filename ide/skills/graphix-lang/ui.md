@@ -61,10 +61,10 @@ takes `&Array<CanvasShape>` (`` `Line ``, `` `Circle ``, `` `Rect ``,
 `array::flat_map` and `array::concat`.
 
 ```graphix,cases
-ok let c = gui::color(#r: 1.0, #g: 0.0, #b: 0.0)$; let sz = {width: 400.0, height: 300.0}; [&gui::window(#size: &mut sz, &gui::text::text(#color: &c, &"hi"))]
+ok let c = gui::color(#r: 1.0, #g: 0.0, #b: 0.0)$; let mut sz = {width: 400.0, height: 300.0}; [&gui::window(#size: &mut sz, &gui::text::text(#color: &c, &"hi"))]
 no "does not contain [Color, Error<`InvalidColor(string)>]" let c = gui::color(#r: 1.0, #g: 0.0, #b: 0.0); gui::text::text(#color: &c, &"hi")
 no "&mut Size does not contain" let sz = {width: 400.0, height: 300.0}; [&gui::window(#size: &sz, &gui::text::text(&"hi"))]
-ok let n = 0; gui::button::button(#on_press: |c| on c { n <- n + 1 }, &gui::text::text(&"+"))
+ok let mut n = 0; gui::button::button(#on_press: |c| on c { n <- n + 1 }, &gui::text::text(&"+"))
 ```
 
 Widget modules (each module's function has its name unless noted): gui —

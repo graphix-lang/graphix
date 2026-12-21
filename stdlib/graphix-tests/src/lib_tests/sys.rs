@@ -115,7 +115,7 @@ const WRITE_EXACT_ZERO: &str = r#"
     let sink = Sink(null);
     let empty = Write::write_exact(sink, buffer::from_string(""));
     let full = Write::write_exact(sink, buffer::from_string("hello"));
-    let result = never();
+    let mut result = never();
     catch(e) select (e.0).error {
         `IOError(_, message) => result <- empty ~ (message == "write returned 0 bytes")
     };
@@ -371,7 +371,7 @@ async fn exit_without_a_request_ends_the_process_after_its_cycle() -> Result<()>
     if std::env::var_os(CHILD).is_some() {
         let _ctx = testing::eval(
             r#"{
-                let n = 0;
+                let mut n = 0;
                 n <- n + 1;
                 sys::exit(select n { m if m == 20 => 7, _ => never() });
                 println("n=[n]");
@@ -406,7 +406,7 @@ async fn exit_without_a_request_ends_the_process_after_its_cycle() -> Result<()>
 async fn exit_is_the_programs_last_cycle() -> Result<()> {
     const LAST: i64 = 20;
     const CODE: &str = r#"{
-        let n = 0;
+        let mut n = 0;
         n <- n + 1;
         sys::exit(select n { m if m == 20 => m - 20, _ => never() });
         let twice = array::map([n, n], |x| x * 2);

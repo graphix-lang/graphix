@@ -132,7 +132,7 @@ fn clipboard_op_does_not_hold_keep_alive_lock() {
 async fn clipboard_text_round_trips() -> anyhow::Result<()> {
     let code = "\
         use gui::text::text;\n\
-        let got = \"\";\n\
+        let mut got = \"\";\n\
         got <- gui::clipboard::read_text(gui::clipboard::write_text(\"graphix_clip\")$)$;\n\
         let result = text(&got)";
     let mut h = super::GuiTestHarness::new(code).await?;

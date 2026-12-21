@@ -53,7 +53,7 @@ run!(byref_pattern, BYREF_PATTERN, is(Value::I64(42)); FuseExpect::None);
 
 const CONNECT_DEREF0: &str = r#"
 {
-  let v = 41;
+  let mut v = 41;
   let r = &mut v;
   *r <- *r + 1;
   array::group(v, |n, _| n == 2)
@@ -65,7 +65,7 @@ run!(connect_deref0, CONNECT_DEREF0, prints("[i64:41, i64:42]"); FuseExpect::Non
 const CONNECT_DEREF1: &str = r#"
 {
   let f = |x: &mut i64| *x <- *x + 1;
-  let v = 41;
+  let mut v = 41;
   f(&mut v);
   array::group(v, |n, _| n == 2)
 }
@@ -102,12 +102,12 @@ run!(deref_from_tuple_field, DEREF_FROM_TUPLE_FIELD, is(Value::I64(14)); FuseExp
 // rebuilt along the path.
 const PLACE_READ_WRITE: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 20 => s + 1, _ => never() };
-  let a = [10, 20, 30];
-  let s = { x: 5, tags: ["p", "q"] };
-  let t = (7, 8);
-  let m = {"k" => 9};
+  let mut a = [10, 20, 30];
+  let mut s = { x: 5, tags: ["p", "q"] };
+  let mut t = (7, 8);
+  let mut m = {"k" => 9};
   let ra = &mut a[1];
   let rs = &mut s.x;
   let rn = &mut s.tags[0];
@@ -132,10 +132,10 @@ run!(place_read_write, PLACE_READ_WRITE, prints(r#"[[i64:20, i64:5, "p", i64:8, 
 // end is dropped and the root is untouched.
 const PLACE_MOVE_SIBLINGS_BAD: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 20 => s + 1, _ => never() };
-  let a = [1, 2, 3];
-  let i = 0;
+  let mut a = [1, 2, 3];
+  let mut i = 0;
   let r = &mut a[i];
   let r0 = &mut a[0];
   let r2 = &mut a[2];
@@ -162,9 +162,9 @@ run!(place_move_siblings_bad, PLACE_MOVE_SIBLINGS_BAD, prints("[i64:1, [i64:1, i
 // below a missing key has no entry to patch and is dropped.
 const PLACE_MISSING_KEY: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 20 => s + 1, _ => never() };
-  let m = {"a" => {x: 1, y: 2}};
+  let mut m = {"a" => {x: 1, y: 2}};
   let ins = &mut m{"b"};
   let below = &mut m{"c"}.x;
   let t1 = select step { 2 => null, _ => never() };
@@ -181,10 +181,10 @@ run!(place_missing_key, PLACE_MISSING_KEY, prints(r#"{"a" => [["x", i64:1], ["y"
 // place reference passed as its argument.
 const PLACE_THROUGH_PARAM: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 20 => s + 1, _ => never() };
   type State = { value: string, cursor: i64 };
-  let vals: Array<State> = [{ value: "a", cursor: 1 }, { value: "b", cursor: 1 }];
+  let mut vals: Array<State> = [{ value: "a", cursor: 1 }, { value: "b", cursor: 1 }];
   let bump = |st: &mut State, t: Any| -> null {
     let s = t ~ *st;
     *st <- { value: "[s.value]!", cursor: s.cursor + 1 };
@@ -204,10 +204,10 @@ run!(place_through_param, PLACE_THROUGH_PARAM, prints(r#"[[["cursor", i64:1], ["
 // old target: the late read finds nothing and the deadline wins.
 const DEREF_NULL_REF_IS_BOTTOM: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 10 => s + 1, _ => never() };
   let x = 10;
-  let r: [&i64, null] = &x;
+  let mut r: [&i64, null] = &x;
   r <- null;
   let t1 = select step { 3 => null, _ => never() };
   let late = t1 ~ *(r$);
@@ -226,7 +226,7 @@ const DEREF_FIRES_ON_ADDRESS: &str = r#"
 {
   let x = 10;
   let y = 20;
-  let choose = false;
+  let mut choose = false;
   choose <- true;
   let r = select choose { false => &x, true => &y };
   array::group(*r, |n, _| n == 2)
@@ -242,15 +242,15 @@ run!(deref_fires_on_address, DEREF_FIRES_ON_ADDRESS, prints("[i64:10, i64:20]");
 async fn woken_deref_reads_a_move_with_no_fire(mode: Mode) -> Result<()> {
     let (values, _) = super::dense_deltas::run_delta(
         r#"{
-    let n = 0;
+    let mut n = 0;
     n <- select n { k if k < 8 => k + 1, _ => never() };
     let a = [10, 20];
-    let i = 0;
+    let mut i = 0;
     i <- select n { 4 => 1, _ => never() };
     let r = &a[i];
     let c = ((n >= 2) && (n < 4)) || (n >= 6);
     select c {
-      true => { let cnt = 0; cnt <- (*r) ~ cnt + 1; (cnt, *r) },
+      true => { let mut cnt = 0; cnt <- (*r) ~ cnt + 1; (cnt, *r) },
       false => (-1, -1)
     }
 }"#,
@@ -272,12 +272,12 @@ modes!(woken_deref_reads_a_move_with_no_fire);
 // count ticks for neither. The -1 is the other arm's sample of the move.
 async fn woken_deref_of_a_target_written_asleep_does_not_fire(mode: Mode) -> Result<()> {
     const PROG: &str = r#"{
-    let n = 0;
+    let mut n = 0;
     n <- select n { k if k < 8 => k + 1, _ => never() };
     let x = 1;
-    let y = 2;
+    let mut y = 2;
     y <- select n { WRITE => 20, _ => never() };
-    let which = 0;
+    let mut which = 0;
     which <- select n { 4 => 1, _ => never() };
     let r = select which { 0 => &x, _ => &y };
     let c = (n < 2) || (n >= 6);
@@ -305,10 +305,10 @@ modes!(woken_deref_of_a_target_written_asleep_does_not_fire);
 // more), and the read sees that one evaluation.
 const PLACE_KEY_EVALUATED_ONCE: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 5 => s + 1, _ => never() };
   let a = [10, 20];
-  let n = 0;
+  let mut n = 0;
   let r = &a[{ n <- a ~ n + 1; 0 }];
   let t = select step { 3 => null, _ => never() };
   (t ~ count(n), t ~ *r)
@@ -322,10 +322,10 @@ run!(place_key_evaluated_once, PLACE_KEY_EVALUATED_ONCE, prints("[i64:2, i64:10]
 // the reference retargets, and nothing written meanwhile lands there.
 const PLACE_BOTTOM_KEY: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 20 => s + 1, _ => never() };
-  let a = [10, 20];
-  let k: [i64, null] = 0;
+  let mut a = [10, 20];
+  let mut k: [i64, null] = 0;
   let r = &mut a[k$];
   let t1 = select step { 2 => null, _ => never() };
   k <- t1 ~ null;
@@ -347,11 +347,11 @@ run!(place_bottom_key, PLACE_BOTTOM_KEY, prints("[[i64:10, i64:20], [i64:10, i64
 // or held an initial delivered bottom (`y`).
 const WRITE_BEFORE_REFERENCE_ARRIVES: &str = r#"
 {
-  let x = 1;
-  let y = 1;
+  let mut x = 1;
+  let mut y = 1;
   let w = sys::time::after_idle(duration:50.ms, &mut x);
   *w <- 42;
-  let k: [&mut i64, null] = null;
+  let mut k: [&mut i64, null] = null;
   k <- &mut y;
   let wk = k$;
   *wk <- 42;
@@ -366,10 +366,10 @@ run!(write_before_reference_arrives, WRITE_BEFORE_REFERENCE_ARRIVES, prints("[i6
 // bottom again when the reference arrives, still lands then.
 const EVENT_WRITE_BEFORE_REFERENCE_ARRIVES: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 8 => s + 1, _ => never() };
-  let z = 0;
-  let rr = never<&mut i64>();
+  let mut z = 0;
+  let mut rr = never<&mut i64>();
   rr <- select step { s if s == 3 => s ~ &mut z, _ => never() };
   *rr <- select step { s if s == 1 => s * 10, _ => never() };
   select z { 10 => step, _ => never() }
@@ -385,8 +385,8 @@ const NATIVE_UNDER_REFERENCES: &str = r#"
 {
   let f = |x| array::map(x, |e| e * 2 + 1);
   let g = |i| i * 3 - 2;
-  let v = [0];
-  let a = [10, 20, 30];
+  let mut v = [0];
+  let mut a = [10, 20, 30];
   let t = array::iter([[1, 2], [3, 4]]);
   let r = &mut v;
   *r <- #[native] f(t);
@@ -406,14 +406,14 @@ run!(native_under_references, NATIVE_UNDER_REFERENCES, prints("[[i64:7, i64:9], 
 // value, never its last.
 const PLACE_REMOVED_ELEMENT: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 20 => s + 1, _ => never() };
-  let a = [10, 20];
+  let mut a = [10, 20];
   let r = &a[1];
   let t1 = select step { 2 => null, _ => never() };
   a <- t1 ~ [5];
   let t2 = select step { 5 => null, _ => never() };
-  let obs: [i64, null] = null;
+  let mut obs: [i64, null] = null;
   obs <- t2 ~ *r;
   let t3 = select step { 8 => null, _ => never() };
   a <- t3 ~ [6, 7];
@@ -443,9 +443,9 @@ run!(place_error_field, PLACE_ERROR_FIELD, prints("\"Caught\""); FuseExpect::Jit
 // the root.
 const PLACE_THROUGH_DEREF: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 20 => s + 1, _ => never() };
-  let a = {p: {x: 10, y: 1}};
+  let mut a = {p: {x: 10, y: 1}};
   let r: &mut {x: i64, y: i64} = &mut a.p;
   let s = &mut (*r).x;
   let t1 = select step { 2 => null, _ => never() };
@@ -463,17 +463,17 @@ run!(place_through_deref, PLACE_THROUGH_DEREF, prints("[i64:20, i64:20]"); FuseE
 // returns the place does, and a later write lands there.
 const PLACE_THROUGH_BOTTOM_DEREF: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 20 => s + 1, _ => never() };
-  let a = [10, 20];
-  let r: [&mut Array<i64>, null] = &mut a;
+  let mut a = [10, 20];
+  let mut r: [&mut Array<i64>, null] = &mut a;
   let s = &mut (*r$)[0];
   let t1 = select step { 2 => null, _ => never() };
   r <- t1 ~ null;
   let t2 = select step { 5 => null, _ => never() };
   *s <- t2 ~ 99;
   let read = t2 ~ *s;
-  let obs: [(i64, i64), null] = null;
+  let mut obs: [(i64, i64), null] = null;
   obs <- read ~ (step, read);
   let t3 = select step { 8 => null, _ => never() };
   r <- t3 ~ &mut a;
@@ -491,12 +491,12 @@ run!(place_through_bottom_deref, PLACE_THROUGH_BOTTOM_DEREF, prints("[[i64:10, i
 // its read is bottom and the sample banks.
 const PLACE_INDEX_U64_ABOVE_I64_MAX: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 20 => s + 1, _ => never() };
   let a = [10, 20, 30];
   let r = &a[u64:18446744073709551615];
   let t1 = select step { 2 => null, _ => never() };
-  let obs: [i64, null] = null;
+  let mut obs: [i64, null] = null;
   obs <- t1 ~ *r;
   let t2 = select step { 5 => null, _ => never() };
   t2 ~ obs
@@ -576,11 +576,11 @@ modes!(byref_expr_same_cycle);
 // delivered is bottom, not the previous referent's value.
 const DEREF_MOVED_TO_UNDELIVERED: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 20 => s + 1, _ => never() };
   let x = 1;
   let y = sys::time::after_idle(duration:10.s, 2);
-  let sel = false;
+  let mut sel = false;
   sel <- select step { 2 => null, _ => never() } ~ true;
   let r = select sel { false => &x, true => &y };
   let late = select step { 6 => null, _ => never() } ~ *r;
@@ -596,11 +596,11 @@ run!(deref_moved_to_undelivered, DEREF_MOVED_TO_UNDELIVERED, |v: Result<&Value>|
 // visible, and an error's; writes rebuild them.
 const PLACE_PAYLOAD: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 20 => s + 1, _ => never() };
   type C = Abstract<i64>;
-  let c = C(5);
-  let e: Error<i64> = error(1);
+  let mut c = C(5);
+  let mut e: Error<i64> = error(1);
   let rc = &mut c.0;
   let re = &mut e.0;
   let before = once((*rc, *re));
@@ -624,9 +624,9 @@ async fn place_root_bottom_mirror() -> Result<()> {
     let compiled = ctx
         .rt
         .compile(arcstr::literal!(
-            "{ let step = 0; \
+            "{ let mut step = 0; \
              step <- select step { s if s < 3 => s + 1, _ => never() }; \
-             let b = 1; b <- select step { 2 => 0, _ => never() }; \
+             let mut b = 1; b <- select step { 2 => 0, _ => never() }; \
              let a = [10 / b]; &a[0] }"
         ))
         .await?;
@@ -701,10 +701,10 @@ run!(byref_eq_compares_targets, BYREF_EQ_COMPARES_TARGETS, |v: Result<&Value>| {
 async fn byref_eq_follows_a_moving_place(mode: Mode) -> Result<()> {
     use super::dense_deltas::run_delta;
     let code = r#"{
-  let n = 0;
+  let mut n = 0;
   n <- select n { k if k < 4 => k + 1, _ => never() };
   let a = [1, 2];
-  let i = 0;
+  let mut i = 0;
   i <- select n { 2 => 1, _ => never() };
   n ~ (&a[i] == &a[0])
 }"#;
@@ -775,8 +775,8 @@ run!(byref_uniq_compares_targets, BYREF_UNIQ_COMPARES_TARGETS, |v: Result<&Value
 async fn held_moving_place_writes_where_its_key_names(mode: Mode) -> Result<()> {
     use super::dense_deltas::run_delta;
     let code = r#"{
-  let a = [10, 20, 30, 40];
-  let i = 0;
+  let mut a = [10, 20, 30, 40];
+  let mut i = 0;
   let step = array::iter([1, 2, 3, 4]);
   i <- select step { 2 => 2, _ => never() };
   let held = once(&mut a[i]);
@@ -805,7 +805,7 @@ const WRITE_THROUGH_A_VALUE_REFERENCE: &str = r#"
         *path <- "[*row]/leaf";
         x
     };
-    let p: string = never();
+    let mut p: string = never();
     f(#path: &mut p, "a");
     (*r0, p)
 }
@@ -819,7 +819,7 @@ run!(write_through_a_value_reference, WRITE_THROUGH_A_VALUE_REFERENCE, |v: Resul
 // still re-fires its readers when its key moves, with the new element.
 const MOVING_REFERENCE_HELD: &str = r#"{
     let a = [1, 2, 3];
-    let i = 0;
+    let mut i = 0;
     let r = once(&a[i]);
     i <- once(r) ~ 2;
     *r * 10 + *r
@@ -841,10 +841,10 @@ const WRITTEN_THROUGH_A_REFERENCE: &str = r#"{
     let n = array::iter([0, 1, 2, 3, 4]);
     let bump = |c: &mut i64, ev: i64| -> i64 { *c <- ev ~ *c + 1; 0 };
     let viaref = select n % 2 {
-        0 => { let x = 10; let ignored = bump(&mut x, n); x },
+        0 => { let mut x = 10; let ignored = bump(&mut x, n); x },
         _ => -1
     };
-    let f = |x: i64| -> i64 x + 1;
+    let mut f = |x: i64| -> i64 x + 1;
     let fr = &mut f;
     *fr <- |x: i64| -> i64 x + 100;
     (array::group(viaref, |i, _| i == 5), f(1))
@@ -869,7 +869,7 @@ run!(written_through_a_reference, WRITTEN_THROUGH_A_REFERENCE, |v: Result<&Value
 run!(
     reborrow_writes_the_referent,
     r#"{
-    let s = 1;
+    let mut s = 1;
     let r = &mut s;
     let p = &mut *r;
     *p <- 5;
@@ -885,13 +885,13 @@ run!(
 async fn place_reference_fires_on_a_move(mode: Mode) -> Result<()> {
     let (values, _) = super::dense_deltas::run_delta(
         r#"{
-    let n = 0;
+    let mut n = 0;
     n <- select n { k if k < 4 => k + 1, _ => never() };
-    let a = [1, 2, 3];
+    let mut a = [1, 2, 3];
     a <- n ~ [n, 2, 3];
-    let s = {a: 1, b: 2};
+    let mut s = {a: 1, b: 2};
     s <- n ~ {a: n, b: 2};
-    let i = 0;
+    let mut i = 0;
     i <- select n { 3 => 2, _ => never() };
     (count(&a[1]), count(&s.b), count(&a[i]))
 }"#,
@@ -907,10 +907,10 @@ modes!(place_reference_fires_on_a_move);
 
 // A typedef naming a reference is that reference as a union member too.
 run!(write_through_aliased_reference_union, r#"{
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 5 => s + 1, _ => never() };
   type Cell = &mut i64;
-  let a = 1;
+  let mut a = 1;
   let r: [Cell, &mut i64] = &mut a;
   *r <- 10;
   let t = select step { 3 => null, _ => never() };
@@ -956,12 +956,12 @@ modes!(reference_never_equals_an_array);
 run!(
     write_landing_asleep_reaches_the_reader_outside_once,
     r#"{
-  let n = 0;
+  let mut n = 0;
   n <- select n { k if k < 6 => k + 1, _ => never() };
   let sel = select n { 2 => false, 3 => false, 4 => false, _ => true };
-  let holder: [&mut i64, null] = null;
+  let mut holder: [&mut i64, null] = null;
   let inner = select sel {
-    true => { let x = 0; holder <- &mut x; (x, count(x)) },
+    true => { let mut x = 0; holder <- &mut x; (x, count(x)) },
     false => (-1, -1)
   };
   let h = holder$;
@@ -978,10 +978,10 @@ run!(
 run!(
     reference_outlives_its_site,
     r#"{
-  let c = 0;
+  let mut c = 0;
   c <- select c { k if k < 6 => k + 1, _ => never() };
-  let x = 7;
-  let keep: [&mut i64, null] = null;
+  let mut x = 7;
+  let mut keep: [&mut i64, null] = null;
   let rs = array::map(select c { k if k < 3 => [0], _ => [] }, |_| &mut x);
   keep <- select rs { [r] => r, _ => never() };
   let w = keep$;
@@ -998,11 +998,11 @@ run!(
 run!(
     reference_keeps_its_binding,
     r#"{
-  let c = 0;
+  let mut c = 0;
   c <- select c { k if k < 6 => k + 1, _ => never() };
-  let keep: [&mut i64, null] = null;
+  let mut keep: [&mut i64, null] = null;
   let rs = array::map(select c { k if k < 3 => [0], _ => [] }, |_| {
-    let y = 5;
+    let mut y = 5;
     keep <- &mut y;
     y
   });
@@ -1022,15 +1022,15 @@ run!(
     mut_reference_to_an_inferred_local_at_a_run_time_bind,
     r#"{
   let f = |i: i64| {
-    let y = i + 1;
+    let mut y = i + 1;
     let r = &mut y;
     *r <- i ~ 100 + i;
     y
   };
-  let g = never();
+  let mut g = never();
   g <- f;
   let rs = array::map([0, 1], |i: i64| {
-    let y = [i + 1];
+    let mut y = [i + 1];
     let r = &mut y;
     *r <- i ~ [100 + i];
     y
@@ -1047,11 +1047,11 @@ run!(
 run!(
     a_write_through_a_moving_reference_follows_its_move,
     r#"{
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 20 => s + 1, _ => never() };
   let x = array::iter([0, 1, 2]);
-  let a = [10, 20, 30];
-  let holder: [&mut i64, null] = null;
+  let mut a = [10, 20, 30];
+  let mut holder: [&mut i64, null] = null;
   let r = &mut a[x];
   select holder { null => null, p => { *p <- x ~ 100 + x; null } };
   holder <- r;
@@ -1065,12 +1065,12 @@ run!(
 run!(
     a_comparison_of_a_moving_reference_follows_its_move,
     r#"{
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 20 => s + 1, _ => never() };
   let x = array::iter([0, 1, 2]);
   let a = [10, 20, 30];
-  let holder: [&i64, null] = null;
-  let out: Array<bool> = [];
+  let mut holder: [&i64, null] = null;
+  let mut out: Array<bool> = [];
   let r = &a[x];
   out <- select holder { null => never(), p => x ~ array::push(out, p == &a[1]) };
   holder <- r;
@@ -1086,16 +1086,16 @@ run!(
 run!(
     a_write_through_an_addressless_place_does_not_happen,
     r#"{
-  let c = 0;
+  let mut c = 0;
   c <- select c { k if k < 6 => k + 1, _ => never() };
-  let a = [10, 20, 30];
+  let mut a = [10, 20, 30];
   let k = select c { 2 => never(), 3 => never(), _ => 0 };
-  let holder: [&mut i64, null] = null;
+  let mut holder: [&mut i64, null] = null;
   holder <- &mut a[k];
   let w = holder$;
   *w <- select c { 2 => c ~ 99, _ => never() };
   let rd = *w;
-  let seen: Array<(i64, i64)> = [];
+  let mut seen: Array<(i64, i64)> = [];
   seen <- rd ~ array::push(seen, (c, rd));
   let t = select c { 6 => null, _ => never() };
   t ~ (seen, a)
@@ -1109,18 +1109,18 @@ run!(
 run!(
     a_held_place_reads_its_new_root_at_once,
     r#"{
-  let c = 0;
+  let mut c = 0;
   c <- select c { k if k < 6 => k + 1, _ => never() };
   let a = [10, 20];
   let b = [30, 40];
   let r = select c { 2 => &b, 3 => &b, _ => &a };
   let p = &(*r)[0];
-  let holder: [&i64, null] = null;
+  let mut holder: [&i64, null] = null;
   holder <- p;
   let w = holder$;
   let rd = *w;
   let rp = *p;
-  let seen: Array<(i64, i64, i64)> = [];
+  let mut seen: Array<(i64, i64, i64)> = [];
   seen <- c ~ array::push(seen, (c, rd, rp));
   let t = select c { 6 => null, _ => never() };
   t ~ seen
@@ -1138,19 +1138,19 @@ run!(
 run!(
     a_kept_place_pins_the_root_it_moved_to,
     r#"{
-  let c = 0;
+  let mut c = 0;
   c <- select c { k if k < 6 => k + 1, _ => never() };
-  let keep: [&mut i64, null] = null;
+  let mut keep: [&mut i64, null] = null;
   let rs = array::map(select c { k if k < 3 => [0], _ => [] }, |_| {
-    let y1: Array<i64> = [5, 6];
-    let y2: Array<i64> = [7, 8];
+    let mut y1: Array<i64> = [5, 6];
+    let mut y2: Array<i64> = [7, 8];
     let r = select c { 0 => &mut y1, _ => &mut y2 };
     keep <- &mut (*r)[1];
     y2
   });
   let w = keep$;
   *w <- c ~ c * 10;
-  let seen: Array<i64> = [];
+  let mut seen: Array<i64> = [];
   seen <- c ~ array::push(seen, *w);
   let t = select c { 6 => null, _ => never() };
   t ~ (seen, array::len(rs))
@@ -1160,8 +1160,8 @@ run!(
 );
 
 run!(deref_union_reads_every_referent, r#"{
-    let x = 1;
-    let y = 2.5;
+    let mut x = 1;
+    let mut y = 2.5;
     let read = |b: bool| {
         let r = select b { true => &mut x, false => &mut y };
         select *r { i64 as i => "int [i]", f64 as f => "float [f]" }
@@ -1174,13 +1174,13 @@ run!(deref_union_alias_members, r#"{
     type FloatRef = &mut f64;
     type Both = [IntRef, FloatRef];
     let read = |r: Both| -> [i64, f64] *r;
-    let x = 3;
-    let y = 4.5;
+    let mut x = 3;
+    let mut y = 4.5;
     (read(&mut x), read(&mut y))
 }"#, prints("[i64:3, f64:4.5]"); FuseExpect::None);
 
 run!(deref_union_fresh_cell, r#"{
-    let x = 1;
+    let mut x = 1;
     let read = |b: bool| {
         let r = select b { true => &mut x, false => &mut (i64:2) };
         *r
@@ -1416,20 +1416,20 @@ run!(mut_of_value_in_definitions, r#"{
 // inferred one, whose readers then see the wider type.
 run!(
     writable_index_place_is_held_to_a_declared_element_type,
-    "{ let a: Array<i64> = [1, 2]; let r = &mut a[0]; *r <- \"s\"; a }",
+    "{ let mut a: Array<i64> = [1, 2]; let r = &mut a[0]; *r <- \"s\"; a }",
     refused("i64 does not contain string");
     FuseExpect::None
 );
 run!(
     writable_index_place_widens_an_inferred_array,
-    "{ let a = [1, 2]; let r = &mut a[0]; *r <- \"s\"; a[0]$ + 1 }",
+    "{ let mut a = [1, 2]; let r = &mut a[0]; *r <- \"s\"; a[0]$ + 1 }",
     refused("i64 does not contain string");
     FuseExpect::None
 );
 run!(
     writable_key_place_widens_an_inferred_maps_key,
     r#"{
-  let m = {1 => "1", 2 => "2"};
+  let mut m = {1 => "1", 2 => "2"};
   let k = &mut m{"a"};
   *k <- "z";
   map::fold_kv(m, 0, |acc, k, v| acc + k * 10)
@@ -1443,27 +1443,27 @@ run!(
 // type and the reference must be writable.
 run!(
     writable_index_place_through_a_dereference_is_held_to_the_referent,
-    "{ let a: Array<i64> = [10, 20]; let r = &mut a; let s = &mut (*r)[0]; *s <- \"kiwi\"; \
+    "{ let mut a: Array<i64> = [10, 20]; let r = &mut a; let s = &mut (*r)[0]; *s <- \"kiwi\"; \
        a }",
     refused("i64 does not contain string");
     FuseExpect::None
 );
 run!(
     writable_index_place_through_an_optional_reference_is_held_to_the_referent,
-    "{ let a: Array<i64> = [10, 20]; let r: [null, &mut Array<i64>] = &mut a; \
+    "{ let mut a: Array<i64> = [10, 20]; let r: [null, &mut Array<i64>] = &mut a; \
        let s = &mut (*r$)[0]; *s <- \"kiwi\"; a }",
     refused("i64 does not contain string");
     FuseExpect::None
 );
 run!(
     writable_reborrow_is_held_to_the_referent,
-    "{ let a: i64 = 1; let r = &mut a; let s = &mut *r; *s <- \"k\"; a }",
+    "{ let mut a: i64 = 1; let r = &mut a; let s = &mut *r; *s <- \"k\"; a }",
     refused("i64 does not contain string");
     FuseExpect::None
 );
 run!(
     writable_key_place_through_a_dereference_is_held_to_the_referent,
-    r#"{ let m: Map<string, i64> = {"a" => 1}; let r = &mut m; let s = &mut (*r){"a"}; *s <- "k"; m }"#,
+    r#"{ let mut m: Map<string, i64> = {"a" => 1}; let r = &mut m; let s = &mut (*r){"a"}; *s <- "k"; m }"#,
     refused("i64 does not contain string");
     FuseExpect::None
 );
@@ -1493,7 +1493,7 @@ run!(
 );
 run!(
     writable_index_place_through_an_optional_reference_writes_the_referent,
-    "{ let a: Array<i64> = [10, 20]; let r: [null, &mut Array<i64>] = &mut a; \
+    "{ let mut a: Array<i64> = [10, 20]; let r: [null, &mut Array<i64>] = &mut a; \
        let s = &mut (*r$)[0]; *s <- 7; array::group(a, |i, _| i == 2) }",
     prints("[[i64:10, i64:20], [i64:7, i64:20]]")
 );
@@ -1503,19 +1503,19 @@ run!(
 // referent; a read-only one is refused at the call.
 run!(
     untyped_reference_parameter_read_and_written_takes_a_writable_reference,
-    "{ let a = 1; let f = |r| { *r <- 5; *r }; array::group(f(&mut a), |i, _| i == 2) }",
+    "{ let mut a = 1; let f = |r| { *r <- 5; *r }; array::group(f(&mut a), |i, _| i == 2) }",
     prints("[i64:1, i64:5]");
     FuseExpect::None
 );
 run!(
     untyped_reference_parameter_written_through_a_place_takes_a_writable_reference,
-    "{ let a = [1, 2]; let f = |r| { let s = &mut (*r)[0]; *s <- 5 }; f(&mut a); \
+    "{ let mut a = [1, 2]; let f = |r| { let s = &mut (*r)[0]; *s <- 5 }; f(&mut a); \
        array::group(a, |i, _| i == 2) }",
     prints("[[i64:1, i64:2], [i64:5, i64:2]]")
 );
 run!(
     untyped_reference_parameter_written_through_a_place_is_held_to_the_referent,
-    "{ let a: Array<i64> = [1]; let f = |r| { let s = &mut (*r)[0]; *s <- \"k\" }; \
+    "{ let mut a: Array<i64> = [1]; let f = |r| { let s = &mut (*r)[0]; *s <- \"k\" }; \
        f(&mut a); a }",
     refused("i64 does not contain string");
     FuseExpect::None
@@ -1531,13 +1531,13 @@ run!(
 // payload type, matching tuple places.
 run!(
     writable_abstract_payload_is_held_to_the_declared_rep,
-    "{ type Box = Abstract<i64>; let b: Box = Box(1); let r = &mut b.0; *r <- \"s\"; b.0 + 1 }",
+    "{ type Box = Abstract<i64>; let mut b: Box = Box(1); let r = &mut b.0; *r <- \"s\"; b.0 + 1 }",
     refused("i64 does not contain string");
     FuseExpect::None
 );
 run!(
     writable_error_payload_is_held_to_the_declared_payload,
-    "{ let e: Error<i64> = error(1); let r = &mut e.0; *r <- \"s\"; e.0 + 1 }",
+    "{ let mut e: Error<i64> = error(1); let r = &mut e.0; *r <- \"s\"; e.0 + 1 }",
     refused("i64 does not contain string");
     FuseExpect::None
 );
@@ -1562,7 +1562,7 @@ run!(
     r#"{
     let clk = array::iter([0, 1, 2, 3, 4]);
     let a = [10, 20];
-    let i = 0;
+    let mut i = 0;
     i <- select clk { 1 => 1, _ => never() };
     let p0 = &a[0];
     let pi = &a[i];
@@ -1593,7 +1593,7 @@ run!(
 run!(
     chainless_mut_never_resets_across_fresh_and_seq_rebirth,
     r#"{
-    let clk = 0;
+    let mut clk = 0;
     clk <- select clk { n if n < 20 => n + 1, _ => never() };
     let trig = select clk { 0 => 1, 10 => 2, _ => never() };
     let fresh_val = fresh trig {
@@ -1629,9 +1629,9 @@ run!(
 run!(
     escaped_subplace_of_deleted_chainless_mut_cell_stays_live,
     r#"{
-    let trig = 0;
+    let mut trig = 0;
     trig <- select trig { n if n < 4 => n + 1, _ => never() };
-    let escaped: [null, &mut i64] = null;
+    let mut escaped: [null, &mut i64] = null;
     let _ = fresh trig {
         let r = &mut { x: 1, y: 2 };
         let p = &mut (*r).x;

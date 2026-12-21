@@ -4,16 +4,16 @@
 // Both engines agree on it: only the program's own check sees it (a queue twin).
 // schedule-v1: cap=193 events=4096
 {
-  let c = 0;
+  let mut c = 0;
   c <- select c < 129 { true => c + 1, false => never() };
   let n = select c { 0 => 0, 43 => 1, 86 => 2, _ => never() };
-  let f = 0;
+  let mut f = 0;
   f <- select c % 5 { 0 => c ~ f + 1, _ => never() };
   let probe = |t: i64| {
-    let seen = (-1, -1, -1);
-    let prev = (-2, -1, -1);
+    let mut seen = (-1, -1, -1);
+    let mut prev = (-2, -1, -1);
     prev <- seen ~ seen;
-    let bad = false;
+    let mut bad = false;
     bad <- seen ~ (bad
       || (seen.0 == prev.0 && seen.1 != prev.1 + 1)
       || (seen.0 != prev.0 && seen.1 != seen.2));

@@ -199,11 +199,12 @@ has a value again, because <code>y</code> did.</p>
 <p>Lets revisit an earlier example where we used select and connect to find the
 length of an array. Suppose we want to generalize that into a function,</p>
 <pre><code class="language-graphix">let len = |a: Array&lt;'a&gt;| {
-  let sum = 0;
-  select a {
+  let mut cur = a;
+  let mut sum = 0;
+  select cur {
     [x, tl..] =&gt; {
       sum &lt;- sum + 1;
-      a &lt;- tl
+      cur &lt;- tl
     },
     _ =&gt; sum
   }
@@ -221,7 +222,7 @@ len(a)
 5
 </code></pre>
 <p>However if we do,</p>
-<pre><code class="language-graphix fragment">let a = [1, 2, 3, 4, 5];
+<pre><code class="language-graphix fragment">let mut a = [1, 2, 3, 4, 5];
 a &lt;- [1, 2, 3];
 a &lt;- [1, 2];
 len(a)
@@ -238,14 +239,13 @@ for the next two cycles, this results in an iteration that is
 interrupted with a new <code>a</code> argument before it can complete. A detailed
 breakdown of what happens is as follows,</p>
 <ul>
-<li>the first cycle we add 1 to <code>sum</code> and set the inner <code>a</code> to <code>tl</code> (it's not the
-same variable as the outer <code>a</code>, which is why the chaos isn't even greater). But
-the outer <code>a</code> also gets set to <code>[1, 2, 3]</code> and that overwrites the inner set
-because it happens after it (because that's just the way the runtime works).</li>
-<li>the second cycle we add 1 to <code>sum</code> and set the inner <code>a</code> to <code>[2, 3]</code> and the
-outer <code>a</code> to <code>[1, 2]</code></li>
-<li>the third cycle we add 1 to <code>sum</code> and set the inner <code>a</code> to <code>[2]</code></li>
-<li>the 4th cycle we add 1 to <code>sum</code> and set <code>a</code> to <code>[]</code></li>
+<li>the first cycle we add 1 to <code>sum</code> and set <code>cur</code> to <code>tl</code>. Meanwhile the outer
+<code>a</code> also gets set to <code>[1, 2, 3]</code>, which arrives on <code>cur</code> and overwrites <code>tl</code>
+because it happens after it.</li>
+<li>the second cycle we add 1 to <code>sum</code> and set <code>cur</code> to <code>[2, 3]</code> while the outer
+<code>a</code> becomes <code>[1, 2]</code></li>
+<li>the third cycle we add 1 to <code>sum</code> and set <code>cur</code> to <code>[2]</code></li>
+<li>the 4th cycle we add 1 to <code>sum</code> and set <code>cur</code> to <code>[]</code></li>
 <li>the 5th cycle we update our return value with <code>sum</code>, which is now 4</li>
 </ul>
 <h2 id="synchronous-iterators-the-right-way"><a class="header" href="#synchronous-iterators-the-right-way">Synchronous Iterators, the Right Way</a></h2>
@@ -256,7 +256,7 @@ a synchronous iterator such as <code>array::fold</code> (or write a built-in in
 rust if you require high performance). Synchronous iterators compute
 the entire result in one cycle.</p>
 <pre><code class="language-graphix">let len = |a: Array&lt;'a&gt;| array::fold(a, 0, |acc, x| x ~ acc + 1);
-let a = [1, 2, 3, 4, 5];
+let mut a = [1, 2, 3, 4, 5];
 a &lt;- [1, 2, 3];
 a &lt;- [1, 2];
 len(a)
@@ -289,7 +289,7 @@ reports the number of queued invocations.</p>
 <p>Lets use it to write two different subscription functions with
 different but equally valid and useful semantics.</p>
 <pre><code class="language-graphix">let f = |path| -&gt; string sys::net::subscribe(path)$;
-let path = "/local/baz0";
+let mut path = "/local/baz0";
 path &lt;- "/local/baz1";
 path &lt;- "/local/baz2";
 f(path)
@@ -316,13 +316,13 @@ the next one.</p>
 order, and you want to wait for each one to return a value before
 moving on to the next one. We can use queue to achieve this.</p>
 <pre><code class="language-graphix">let f = |path| {
-  let clock = "";
+  let mut clock = "";
   let path = queue(#clock, path);
   let res: string = sys::net::subscribe(path)$;
   clock &lt;- uniq(res ~ path);
   res
 };
-let path = "/local/baz0";
+let mut path = "/local/baz0";
 path &lt;- "/local/baz1";
 path &lt;- "/local/baz2";
 f(path)
@@ -339,9 +339,9 @@ then you can do it if you wish, and maybe in advanced examples there
 is even a reason to. Lets fix our <code>len</code> function to be cycle aware and
 work in any situation using <code>queue</code>.</p>
 <pre><code class="language-graphix">let len = |a: Array&lt;'a&gt;| {
-  let clock = once(null);
-  let q = queue(#clock, a);
-  let sum = 0;
+  let mut clock = once(null);
+  let mut q = queue(#clock, a);
+  let mut sum = 0;
   select q {
     [x, tl..] =&gt; {
       sum &lt;- x ~ sum + 1;

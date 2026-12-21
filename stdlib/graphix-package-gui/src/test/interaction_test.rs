@@ -15,7 +15,7 @@ const WIDGET_HIT: Point = Point::new(10.0, 10.0);
 async fn button_click_produces_call() -> Result<()> {
     let code = r#"
         use gui::{button::button, text::text};
-        let calls = 0;
+        let mut calls = 0;
         let result = button(#on_press: |t| calls <- t ~ calls + 1, &text(&"Click"))
     "#;
     let mut h = GuiTestHarness::new(code).await?;
@@ -238,8 +238,8 @@ async fn text_input_submit_produces_call() -> Result<()> {
 async fn text_input_on_input_produces_call() -> Result<()> {
     let code = r#"
         use gui::text_input::text_input;
-        let value = "";
-        let calls = 0;
+        let mut value = "";
+        let mut calls = 0;
         let input = |s| { value <- s; calls <- s ~ calls + 1; null };
         let result = text_input(#on_input: input, &value)
     "#;
@@ -274,8 +274,8 @@ async fn radio_click_no_panic() -> Result<()> {
 async fn radio_dispatches_every_click_without_initial_selection() -> Result<()> {
     let code = r#"
         use gui::{column::column, radio::radio};
-        let selected = "none";
-        let calls = 0;
+        let mut selected = "none";
+        let mut calls = 0;
         let pick = |v| { selected <- v; calls <- v ~ calls + 1; null };
         let result = column(#spacing: &20.0, &[
             radio(#label: &"A", #size: &20.0, #selected: &selected, #on_select: pick, &"a"),
@@ -322,8 +322,8 @@ async fn pick_list_basic() -> Result<()> {
 async fn pick_list_on_select_produces_call() -> Result<()> {
     let code = r#"
         use gui::pick_list::pick_list;
-        let selected = "Red";
-        let calls = 0;
+        let mut selected = "Red";
+        let mut calls = 0;
         let pick = |s| { selected <- s; calls <- s ~ calls + 1; null };
         let result = pick_list(#selected: &selected, #on_select: pick,
                                &["Red", "Green", "Blue"])
@@ -397,8 +397,8 @@ async fn text_editor_on_edit_produces_callback() -> Result<()> {
 async fn combo_box_on_select_produces_call() -> Result<()> {
     let code = r#"
         use gui::combo_box::combo_box;
-        let selected = "Alpha";
-        let calls = 0;
+        let mut selected = "Alpha";
+        let mut calls = 0;
         let choose = |s| { selected <- s; calls <- s ~ calls + 1; null };
         let result = combo_box(#selected: &selected, #on_select: choose,
                                &["Alpha", "Beta", "Gamma"])
@@ -977,7 +977,7 @@ async fn text_input_keeps_focus_across_resize() -> Result<()> {
     let mut h = GuiTestHarness::new(
         r#"
         use gui::text_input::text_input;
-        let value = "";
+        let mut value = "";
         let result = text_input(#on_input: |v| value <- v, &value)
     "#,
     )
@@ -1057,7 +1057,7 @@ async fn menu_shortcuts_match_modified_characters() -> Result<()> {
             let code = format_compact!(
                 r#"
                 use gui::{{menu, text::text}};
-                let calls = 0;
+                let mut calls = 0;
                 let action = menu::action(
                     #shortcut: &menu::shortcut(#ctrl: true, #shift: {shift}, "{shortcut}")$,
                     #on_click: |t| calls <- t ~ calls + 1,
@@ -1092,10 +1092,10 @@ async fn menu_shortcuts_match_modified_characters() -> Result<()> {
 async fn two_context_menus() -> Result<GuiTestHarness> {
     let code = r#"
         use gui::{column::column, menu, text::text, container::container};
-        let del_a = 0;
-        let copy_a = 0;
-        let del_b = 0;
-        let copy_b = 0;
+        let mut del_a = 0;
+        let mut copy_a = 0;
+        let mut del_b = 0;
+        let mut copy_b = 0;
         let row = |label, on_del, on_copy| menu::context_menu(
             &[menu::action(#shortcut: &menu::shortcut(#ctrl: true, "d")$, #on_click: on_del, &"Delete"),
               menu::action(#on_click: on_copy, &"Copy")],
@@ -1138,7 +1138,7 @@ async fn a_menu_bar_heading_toggles_its_menu_closed() -> Result<()> {
     let mut h = GuiTestHarness::with_viewport(
         r#"
         use gui::menu;
-        let calls = 0;
+        let mut calls = 0;
         let result = menu::bar(&[menu::menu(&"File", &[
             menu::action(#on_click: |t| calls <- t ~ calls + 1, &"Action")
         ])])

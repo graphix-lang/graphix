@@ -16,4 +16,4 @@
 // out (`Refs::with_refs`, `inputs_triggered`) — used at all five of its
 // sites, so the re-derivation is FRAMED like any other triggered one.
 // Depth 1 is enough; the campaign witness recursed to 10.
-{let rec f = |x: i64| select x {x if x < i64:1 => f(x + i64:1), x => {let s = i64:0; s <- i64:0; s}}; f(i64:0)}
+{let rec f = |x: i64| select x {x if x < i64:1 => f(x + i64:1), x => {let mut s = i64:0; s <- i64:0; s}}; f(i64:0)}

@@ -5,14 +5,14 @@
 // Found by dec18c (ryouko, typemorph let-extract).
 {
   let tm__0 = |v7| {
-    let y = never();
+    let mut y = never();
     let x = str::parse("98")$;
     let a: i64 = x;
     y <- x;
     select y { i64 as v => v }
   };
   let v7 = list::map([<false, false, false>], tm__0);
-  let r = select v7 { [<h0, ..>] => h0, [<>] => 1 };
+  let mut r = select v7 { [<h0, ..>] => h0, [<>] => 1 };
   let p: &mut i64 = &mut r;
   r
 }

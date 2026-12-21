@@ -56,7 +56,7 @@
 // argument at kernel BUILD time, nothing per dispatch, and a strictly
 // better default for any future builtin that reports source context.
 {
-  let n = 0;
+  let mut n = 0;
   select n { x if x < 2 => n <- (x ~ n) + 1, _ => never() };
   let r = { dbg(n * 10); n };
   r

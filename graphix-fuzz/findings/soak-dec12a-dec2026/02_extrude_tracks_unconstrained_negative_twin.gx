@@ -2,4 +2,4 @@
 // tracked so the enclosing lambda's `fix_scope` fixes it instead of leaving
 // two distinct unbound negative twins in a `Discernible` union.
 // Expected trace (both engines): false.
-{ let g = |b: i64| { let x = 1; let h = |_: i64| { x <- array::group; x <- array::group; 0 }; x == 2 }; g(0) }
+{ let g = |b: i64| { let mut x = 1; let h = |_: i64| { x <- array::group; x <- array::group; 0 }; x == 2 }; g(0) }

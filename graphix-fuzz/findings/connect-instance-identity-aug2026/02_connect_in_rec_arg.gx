@@ -9,4 +9,4 @@
 // one write per cycle forever. Same fix as 01; the recursive-body
 // and collection-loop lift gates in emit_connect_node stand behind
 // it for the shapes where the let survives.
-{let rec f = |n: i64| -> i64 n + f(n + {let s = i64:0; s <- i64:0}); f(i64:0)}
+{let rec f = |n: i64| -> i64 n + f(n + {let mut s = i64:0; s <- i64:0}); f(i64:0)}

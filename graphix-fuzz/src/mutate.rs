@@ -203,6 +203,7 @@ fn try_shadow_rename(e: &Expr, rng: &mut Rng) -> Option<ExprKind> {
             ExprKind::Bind(b) if k == binds[j] => Expr::new(
                 ExprKind::Bind(Arc::new(BindExpr {
                     rec: b.rec,
+                    mutable: b.mutable,
                     pattern: StructurePattern::Bind(name.clone()),
                     typ: b.typ.clone(),
                     value: b.value.clone(),
@@ -223,6 +224,7 @@ fn try_strip_annotation(e: &Expr, rng: &mut Rng) -> Option<ExprKind> {
         ExprKind::Bind(b) if b.typ.is_some() && rng.below(2) == 0 => {
             Some(ExprKind::Bind(Arc::new(BindExpr {
                 rec: b.rec,
+                mutable: b.mutable,
                 pattern: b.pattern.clone(),
                 typ: None,
                 value: b.value.clone(),

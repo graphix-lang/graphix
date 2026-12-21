@@ -339,7 +339,7 @@ async fn spec_refusals() -> Result<()> {
 /// after the first answered, names a flag the first does not have.
 const PARSE_EACH_SPEC: &str = r#"
 {
-    let name = "a";
+    let mut name = "a";
     let r = args::parse(args::command(#name: "test", [args::flag(#name: name)]));
     name <- uniq(r ~ "b");
     select map::get((r$).values, "b") { null => never(), s => s }

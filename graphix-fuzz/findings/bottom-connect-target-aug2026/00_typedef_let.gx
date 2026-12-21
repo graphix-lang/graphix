@@ -24,4 +24,4 @@
 // The arm now derefs a bound cell (⊥ ⊇ Array refuses, matching the
 // literal-RHS refusal); an open cell still commits 'r := ⊥, the one
 // solution.
-{let outer = never(); catch(e) outer <- i64:1; let g = || {type M = [`M(Map<string, i64>), `N]; let inner = never(); catch(e) inner <- array::filter(["a", "b"], |s| str::len(s) > i64:5); error(`A)?; inner}; let v = g(); error(`B)?; v - outer}
+{let mut outer = never(); catch(e) outer <- i64:1; let g = || {type M = [`M(Map<string, i64>), `N]; let mut inner = never(); catch(e) inner <- array::filter(["a", "b"], |s| str::len(s) > i64:5); error(`A)?; inner}; let v = g(); error(`B)?; v - outer}

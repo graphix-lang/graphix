@@ -29,7 +29,7 @@ run!(select0, SELECT0, prints(r#""first 1""#); FuseExpect::Jit);
 
 const LOOPING_SELECT: &str = r#"
 {
-  let v: [i64, string, error] = "1";
+  let mut v: [i64, string, error] = "1";
   let v = select v {
     i64 as i => i,
     string as s => v <- cast<i64>(s),
@@ -1310,7 +1310,7 @@ run!(select_ignore_before_nested, SELECT_IGNORE_BEFORE_NESTED, |v: Result<&Value
 const GATED_WINDOW_FOLD: &str = r#"
 {
   let tick = array::iter([1.0, 2.0, 3.0, 4.0]);
-  let win: Array<f64> = [];
+  let mut win: Array<f64> = [];
   win <- array::window(#n: 3, tick ~ win, tick);
   let w = select array::len(win) {
     0 => never(),
@@ -1330,7 +1330,7 @@ run!(gated_window_fold, GATED_WINDOW_FOLD, is(Value::F64(9.0)); FuseExpect::Jit)
 const GATED_STRING_BUILTIN: &str = r#"
 {
   let tick = array::iter([1, 2, 3, 4]);
-  let acc = "";
+  let mut acc = "";
   acc <- tick ~ "[acc]x";
   let s = select str::len(acc) {
     0 => never(),
@@ -1594,7 +1594,7 @@ const GUARDED_SELECT_SLOT_TABLE_RESIZE: &str = r#"
 {
   let x = array::iter([1, 2, 3, 4]);
   let m = x / 3;
-  let src = [0];
+  let mut src = [0];
   src <- select count(x) { 2 => [0, 1], _ => never() };
   let a = array::map(src, |i| select 0 { 0 if m == 0 => 1, _ => 2 });
   let c = count(a);
@@ -1649,7 +1649,7 @@ const GUARDED_SELECT_NESTED_RAGGED_RESIZE: &str = r#"
 {
   let x = array::iter([1, 2, 3, 4]);
   let m = x / 3;
-  let src = [[10]];
+  let mut src = [[10]];
   src <- select count(x) { 2 => [[10], [20, 30]], _ => never() };
   let a = array::map(src, |ys| array::map(ys, |y| select 0 { 0 if m == 0 => 1, _ => 2 }));
   let c = count(a);
@@ -1800,18 +1800,18 @@ async fn wake_over_a_let_that_fired_asleep_keeps_the_write(mode: Mode) -> Result
     use super::dense_deltas::run_delta;
     let (values, _) = run_delta(
         r#"{
-  let ep = 0;
+  let mut ep = 0;
   ep <- select ep { n if n < 5 => n + 1, _ => never() };
-  let in0 = 0;
+  let mut in0 = 0;
   in0 <- select ep { 3 => 1, 4 => 0, _ => never() };
-  let in1 = 0;
+  let mut in1 = 0;
   in1 <- select ep { 2 => 7, _ => never() };
-  let in3 = 1;
+  let mut in3 = 1;
   in3 <- select ep { 1 => 0, 4 => 1, _ => never() };
   let f = |c, a, d, e| select c {
     0 => {
       let v = a * 1;
-      select d { 0 => -5, _ => { let t = v + 0; t <- e ~ 99; t } }
+      select d { 0 => -5, _ => { let mut t = v + 0; t <- e ~ 99; t } }
     },
     _ => -1
   };
@@ -1834,16 +1834,16 @@ async fn quiet_republish_is_owed_no_fire(mode: Mode) -> Result<()> {
     use graphix_package_core::testing::data;
     let (values, _) = run_delta(
         r#"{
-  let n = 0;
+  let mut n = 0;
   n <- select n { k if k < 7 => (k ~ n) + 1, _ => never() };
-  let in0 = 0;
+  let mut in0 = 0;
   in0 <- select n { 3 => 1, 4 => 0, _ => never() };
   let in1 = 0;
-  let in2 = 1;
+  let mut in2 = 1;
   in2 <- select n { 1 => 0, 5 => 1, _ => never() };
-  let in3 = 0;
+  let mut in3 = 0;
   in3 <- select n { 2 => 1, _ => never() };
-  let g: fn(v: i64) -> i64 = |v| v + 100;
+  let mut g: fn(v: i64) -> i64 = |v| v + 100;
   let a = select in0 {
     0 => {
       let x = in1 + 0;
@@ -2417,7 +2417,7 @@ run!(
     abstract_payload_under_a_writable_reference_over_any_reads,
     r#"{
     type W<'a> = Abstract<&mut 'a>;
-    let (i, j) = (1, "s");
+    let mut (i, j) = (1, "s");
     let f = |x: Any| select x { W<i64> as W(r) => { *r <- 5; "wrote" }, W(r) => "[*r]", _ => "o" };
     (f(W(&mut i)), f(W(&mut j)), f(3))
 }"#,
@@ -2429,7 +2429,7 @@ run!(
     abstract_payload_under_a_writable_reference_over_any_refused,
     r#"{
     type W<'a> = Abstract<&mut 'a>;
-    let i = 1;
+    let mut i = 1;
     let f = |x: Any| select x { W(r) => *r <- "s", _ => never() };
     f(W(&mut i));
     i + 1
@@ -2454,7 +2454,7 @@ run!(
     abstract_payload_in_an_any_part_under_a_writable_reference_refused,
     r#"{
     type W<'a> = Abstract<&mut 'a>;
-    let i = 1;
+    let mut i = 1;
     let f = |x: Array<Any>| select x { [W(r), ..] => *r <- "s", _ => never() };
     f([W(&mut i)]);
     i + 1
@@ -2467,7 +2467,7 @@ run!(
     abstract_capture_over_any_under_a_writable_reference_refused,
     r#"{
     type W<'a> = Abstract<&mut 'a>;
-    let i = 1;
+    let mut i = 1;
     let f = |x: Any| select x { t@ (W(_), _) => { let r = t.0.0; *r <- "s" }, _ => never() };
     f((W(&mut i), 1));
     i + 1
@@ -2482,7 +2482,7 @@ run!(
     type W<'a> = Abstract<&mut 'a>;
     type G<'t> = fn(x: i64) -> 't;
     type V<'a> = Abstract<(G<'a>, &'a)>;
-    let i = 1;
+    let mut i = 1;
     let f = |x: Any| select x { (W<i64>, i64) as (W(r), b) => *r <- b ~ 5, _ => never() };
     let tag = |x: Any| select x { W(_) => "w", _ => "o" };
     let co = |x: Any| select x { V((g, r)) => "[g(1)] [*r]", _ => "o" };
@@ -2644,10 +2644,10 @@ async fn wake_bottom_initializers_keep_the_written_value(mode: Mode) -> Result<(
     let run = |init: &str| {
         format!(
             "{{
-  let sw = 0;
+  let mut sw = 0;
   sw <- select sw {{ n if n < 8 => n + 1, _ => never() }};
   let r = select sw % 3 {{
-     0 => {{ let t: i64 = {init}; t <- sw ~ (100 + sw); t }},
+     0 => {{ let mut t: i64 = {init}; t <- sw ~ (100 + sw); t }},
      _ => -1
   }};
   (sw, r)
@@ -2669,15 +2669,15 @@ modes!(wake_bottom_initializers_keep_the_written_value);
 // `any(p, w)` has no fire to pass and `q` keeps its write, 7.
 run!(banked_sample_payment_asleep_is_owed_nothing, r#"{
   let k = array::iter([0, 1, 2, 3, 4, 5, 6]);
-  let v = never<i64>();
+  let mut v = never<i64>();
   v <- select k { 3 => 42, _ => never() };
   let t = once(k);
   let p = t ~ v;
   let w = 0;
-  let is_on = true;
+  let mut is_on = true;
   is_on <- select k { 2 => false, 4 => true, _ => never() };
   let r = select is_on {
-    true => { let q = any(p, w); q <- select k { 1 => 7, _ => never() }; q },
+    true => { let mut q = any(p, w); q <- select k { 1 => 7, _ => never() }; q },
     false => -1
   };
   select k { 6 => r, _ => never() }
@@ -2690,12 +2690,12 @@ run!(banked_sample_payment_asleep_is_owed_nothing, r#"{
 const FIRE_ASLEEP_IS_NOT_COUNTED: &str = r#"
 {
   let n = array::iter([0, 1, 2, 3, 4, 5, 6]);
-  let b = 10;
+  let mut b = 10;
   b <- select n { 2 => 20, _ => never() };
   let r = &b;
   let c = (n < 2) || (n >= 4);
   let out = select c {
-    true => { let cnt = 0; cnt <- (*r) ~ cnt + 1; cnt },
+    true => { let mut cnt = 0; cnt <- (*r) ~ cnt + 1; cnt },
     false => READ + 100
   };
   array::group(out, |k, _| k == 7)
@@ -2724,11 +2724,11 @@ async fn silent(code: &str, mode: Mode) -> Result<()> {
 // and at no other time, so the select produces nothing.
 const FIRST_ENTRY_CALLEE: &str = r#"
 {
-  let a = 0;
+  let mut a = 0;
   let mode = 0;
   let gs = |x| a ~ x;
   let gd = select mode { 0 => |x| a ~ x, _ => |x| x };
-  let n = 0;
+  let mut n = 0;
   n <- select n { k if k < 8 => k + 1, _ => never() };
   a <- select n { 3 => 7, _ => never() };
   select n { 6 => CALL(n), _ => never() }
@@ -2737,11 +2737,11 @@ const FIRST_ENTRY_CALLEE: &str = r#"
 
 const FIRST_ENTRY_CALLEE_LIVE: &str = r#"
 {
-  let a = 0;
+  let mut a = 0;
   let mode = 0;
   let gs = |x| a ~ x;
   let gd = select mode { 0 => |x| a ~ x, _ => |x| x };
-  let n = 0;
+  let mut n = 0;
   n <- select n { k if k < 8 => k + 1, _ => never() };
   a <- select n { 3 => 7, 7 => 8, _ => never() };
   select n >= 6 { true => CALL(n), false => never() }
@@ -2795,7 +2795,7 @@ const FIRST_ENTRY_CALLEE_BUILD_CYCLE: &str = r#"
   let mode = 0;
   let gs = |x| a ~ x;
   let gd = select mode { 0 => |x| a ~ x, _ => |x| x };
-  let n = 0;
+  let mut n = 0;
   n <- select n { k if k < 3 => k + 1, _ => never() };
   select n { 1 => CALL(n), _ => never() }
 }
@@ -2820,11 +2820,11 @@ modes!(
 // select produces nothing at n = 5 and at n = 7.
 const MISSED_FIRE_IS_COUNTED_BY_NO_LATER_BODY: &str = r#"
 {
-  let n = 0;
+  let mut n = 0;
   n <- select n { k if k < 8 => k + 1, _ => never() };
-  let x = 0;
+  let mut x = 0;
   x <- select n { 2 => 5, _ => never() };
-  let g: fn(v: i64) -> i64 = |v| v + 100;
+  let mut g: fn(v: i64) -> i64 = |v| v + 100;
   g <- select n { 3 => |v| count(x), _ => never() };
   let s = select n { 0 | 5 => g(5), 7 => count(x), _ => 0 - n };
   array::group(s, |_, v| v == -8)
@@ -2845,7 +2845,7 @@ const SELECT_ARM_LOCAL_PERSISTS: &str = r#"
   let m = x % 2;
   let sel = select m {
     0 => (0, 0),
-    _ => { let s = 10; s <- (x ~ s) + 1; (s, count(x ~ s)) }
+    _ => { let mut s = 10; s <- (x ~ s) + 1; (s, count(x ~ s)) }
   };
   array::group(sel, |n, _| n == 4)
 }
@@ -2863,7 +2863,7 @@ const SELECT_ARM_LOCAL_PERSISTS_FOLD: &str = r#"
   let m = x % 2;
   let sel = select m {
     0 => 100,
-    _ => { let s = 0; s <- x ~ array::fold([1, 2, 3], 0, |acc, e| acc + e); s }
+    _ => { let mut s = 0; s <- x ~ array::fold([1, 2, 3], 0, |acc, e| acc + e); s }
   };
   array::group(sel, |n, _| n == 4)
 }
@@ -2903,7 +2903,7 @@ run!(
 // captured scrutinee bind: the select fires with its guard and emits 1.
 const ARM_WAKE_CAPTURE_ONLY_CALLBACK: &str = r#"
 {
-  let k = true;
+  let mut k = true;
   k <- false;
   let r = select 1 {
     _ if k => 42,
@@ -2933,7 +2933,7 @@ const SELECT_GUARD_AFTER_TAINTED_INIT: &str = r#"
     m if m <= i64:0 => (m / m),
     m => f(m - i64:1)
   };
-  let v = f(i64:1);
+  let mut v = f(i64:1);
   let r = &mut v;
   *r <- i64:1;
   select v {
@@ -3275,7 +3275,7 @@ const OR_REACTIVE: &str = r#"
 {
   let x = array::iter([(0, 1), (2, 0), (0, 3)]);
   let y = select x { (0, y) | (y, 0) => y, _ => 0 - 1 };
-  let s = 0;
+  let mut s = 0;
   s <- y ~ (s + y);
   filter(s, |v| v == 6)
 }
@@ -3513,7 +3513,7 @@ run!(select_tuple_union_member_native, SELECT_TUPLE_UNION_MEMBER_NATIVE,
 // narrowed types.
 const OR_CAPTURE_UNION: &str = r#"
 {
-  let sel = 0;
+  let mut sel = 0;
   let go = |c: [`Up, `Down, `Char(string), `Enter]| -> string select c {
     kk@ `Up | kk@ `Char("k") => {
       sel <- (kk ~ sel) - 1;
@@ -3540,9 +3540,9 @@ run!(or_capture_union, OR_CAPTURE_UNION, |v: Result<&Value>| {
 const FLIP_ENTERS_AN_ARM_OVER_A_STANDING_OUTER_BIND: &str = r#"
 {
   type Ev = [`Key([`Enter, `Other]), `Mouse];
-  let screen = 0;
-  let fired = 0;
-  let seen = 0;
+  let mut screen = 0;
+  let mut fired = 0;
+  let mut seen = 0;
   let keys = |k: [`Enter, `Other]| -> null select k {
     kk@ `Enter => { fired <- (kk ~ fired) + 1; null },
     `Other => null
@@ -3561,9 +3561,9 @@ const FLIP_ENTERS_AN_ARM_OVER_A_STANDING_OUTER_BIND: &str = r#"
     },
     `Mouse => null
   };
-  let e: Ev = never();
+  let mut e: Ev = never();
   let out = handle(e);
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 8 => s + 1, _ => never() };
   e <- select step { 1 => `Key(`Enter), _ => never() };
   screen <- select step { 4 => 1, _ => never() };
@@ -3651,13 +3651,13 @@ async fn written_let_sibling_fires_alone(mode: Mode) -> Result<()> {
     let program = |lets: &str, written: &str| {
         format!(
             "{{
-  let n = 0;
+  let mut n = 0;
   n <- select n {{ k if k < 7 => k + 1, _ => never() }};
   {lets}
   {written} <- select n {{ 5 => 7, _ => never() }};
   let c = ((n < 2) || (n >= 4)) && ({written} >= 0);
   select c {{
-    true => {{ let cnt = 0; cnt <- b ~ cnt + 1; cnt }},
+    true => {{ let mut cnt = 0; cnt <- b ~ cnt + 1; cnt }},
     false => n
   }}
 }}"
@@ -3665,9 +3665,9 @@ async fn written_let_sibling_fires_alone(mode: Mode) -> Result<()> {
     };
     for (written, counted) in [("a", 1), ("b", 2)] {
         let (pair, _) =
-            run_delta(&program("let (a, b) = (0, 0);", written), mode).await?;
+            run_delta(&program("let mut (a, b) = (0, 0);", written), mode).await?;
         let (apart, _) =
-            run_delta(&program("let a = 0; let b = 0;", written), mode).await?;
+            run_delta(&program("let mut a = 0; let mut b = 0;", written), mode).await?;
         assert_eq!(pair, apart, "writing {written}");
         assert_eq!(
             as_i64s(&pair),
@@ -3685,16 +3685,16 @@ modes!(written_let_sibling_fires_alone);
 // fired, is owed nothing.
 const LET_SIBLING_FIRED_BEFORE_ENTRY_IS_NOT_OWED: &str = r#"
 {
-  let screen = 0;
-  let seen = 0;
-  let fired = 0;
-  let pair: (i64, i64) = never();
+  let mut screen = 0;
+  let mut seen = 0;
+  let mut fired = 0;
+  let mut pair: (i64, i64) = never();
   let (a, b) = pair;
   select screen {
     0 => seen <- a ~ (seen + 1),
     _ => fired <- b ~ (fired + 1)
   };
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 8 => s + 1, _ => never() };
   pair <- select step { 1 => (1, 2), _ => never() };
   screen <- select step { 4 => 1, _ => never() };
@@ -3742,9 +3742,9 @@ run!(never_typed, NEVER_TYPED, is(Value::I64(6)); FuseExpect::Jit);
 // never's arguments stay live: a connect inside them keeps writing.
 const NEVER_ARGS_LIVE: &str = r#"
 {
-  let x = 0;
+  let mut x = 0;
   x <- select x { n if n < 3 => n + 1, _ => never() };
-  let seen = 0;
+  let mut seen = 0;
   never(seen <- x);
   select seen { 3 => seen, _ => never() }
 }
@@ -3756,11 +3756,11 @@ run!(never_args_live, NEVER_ARGS_LIVE, is(Value::I64(3)); FuseExpect::Jit);
 // at step 6.
 const ARM_SAMPLED_WRITE_KEEPS_TRIGGER: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 6 => s + 1, _ => never() };
-  let mode: [`On, `Off] = `On;
+  let mut mode: [`On, `Off] = `On;
   mode <- select step { 3 => `Off, _ => never() };
-  let x = 0;
+  let mut x = 0;
   select mode { `On => x <- step ~ (step * 10), `Off => never() };
   select step { 6 => x, _ => never() }
 }
@@ -3773,11 +3773,11 @@ run!(arm_sampled_write_keeps_trigger, ARM_SAMPLED_WRITE_KEEPS_TRIGGER, is(Value:
 // never, its arm being entered after the root's first cycle.
 const ARM_UNGATED_CONST_NEVER_WRITES: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 6 => s + 1, _ => never() };
   let k = select step { 1 | 2 | 3 => `Go, _ => never() };
-  let sampled = 0;
-  let once = 0;
+  let mut sampled = 0;
+  let mut once = 0;
   select k {
     `Go => {
       sampled <- k ~ (sampled + 1);
@@ -3797,10 +3797,10 @@ run!(arm_ungated_const_never_writes, ARM_UNGATED_CONST_NEVER_WRITES, prints("[i6
 // `once` fires at init alone.
 const ARM_CONST_ENTERED_LATER_NEVER_WRITES: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 9 => s + 1, _ => never() };
   let k = select step { 1 | 2 | 3 | 6 | 7 => `Go, _ => `Stop };
-  let once = 0;
+  let mut once = 0;
   select k {
     `Go => { once <- 1; null },
     `Stop => null
@@ -3816,9 +3816,9 @@ run!(arm_const_entered_later_never_writes, ARM_CONST_ENTERED_LATER_NEVER_WRITES,
 
 const HANDLER_WRITE_ON_ERROR_ONLY: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 3 => s + 1, _ => never() };
-  let err: [`None, `Bad] = `None;
+  let mut err: [`None, `Bad] = `None;
   let x = { catch(e) err <- e ~ `Bad; select step { 2 => error(step ~ `E)?, _ => 0 } };
   array::group((step, err), |n, _| n == 4)
 }
@@ -3833,14 +3833,14 @@ run!(handler_write_on_error_only, HANDLER_WRITE_ON_ERROR_ONLY, prints(r#"[[i64:0
 // `~!` drops the banked ones and writes only at step 6.
 const STRICT_SAMPLE_NO_BANK: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 12 => s + 1, _ => never() };
   let t = select step { 1 | 2 | 3 | 6 => step, _ => never() };
-  let v = never<string>();
+  let mut v = never<string>();
   v <- select step { 4 => "v", _ => never() };
-  let banked = 0;
+  let mut banked = 0;
   banked <- (t ~ v) ~ (banked + 1);
-  let strict = 0;
+  let mut strict = 0;
   strict <- (t ~! v) ~ (strict + 1);
   select step { 12 => (banked, strict), _ => never() }
 }
@@ -3853,14 +3853,14 @@ run!(strict_sample_no_bank, STRICT_SAMPLE_NO_BANK, prints("[i64:2, i64:1]"); Fus
 // returns at step 6; `~!` drops it.
 const SAMPLE_BANKS_A_RETURNING_BOTTOM: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 12 => s + 1, _ => never() };
   let v = select step { s if s >= 3 && s <= 5 => never(), s => s * 10 };
   let t = select step { 1 | 4 | 8 => step, _ => never() };
   let a = t ~ v;
-  let banked = [];
+  let mut banked = [];
   banked <- a ~ array::push(banked, (step, a));
-  let strict = 0;
+  let mut strict = 0;
   strict <- (t ~! v) ~ (strict + 1);
   select step { 12 => (banked, strict), _ => never() }
 }
@@ -3877,12 +3877,12 @@ run!(
 // the first delivery, and the nested write, which reads its binds, fires.
 const ARM_WRITE_FROM_NEVER: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 4 => s + 1, _ => never() };
   type Act = [`Go, `Skip];
-  let chosen = never<Act>();
+  let mut chosen = never<Act>();
   chosen <- select step { 2 => `Go, _ => never() };
-  let confirm: [{message: string, action: Act}, null] = null;
+  let mut confirm: [{message: string, action: Act}, null] = null;
   let text = |a: Act| -> [string, null] select a {
     `Go => "Remove this install?",
     _ => null
@@ -3906,9 +3906,9 @@ run!(arm_write_from_never, ARM_WRITE_FROM_NEVER, prints(r#""Remove this install?
 // take.
 const SKIP_SLEEP_ARM_COMPUTES_ON_FIRST_TAKE: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 4 => s + 1, _ => never() };
-  let detected: [string, null] = null;
+  let mut detected: [string, null] = null;
   detected <- select step { 2 => "CA", _ => never() };
   let title = select detected {
     null as _ => "",
@@ -4048,7 +4048,7 @@ const WAKE_KEEPS_A_CONNECT_TARGET_OVER_NEVER: &str = r#"
   let x = array::iter([1, 3, 1, 2, 1]);
   let r = select x {
     1 | 3 => {
-      let y = never();
+      let mut y = never();
       y <- select x { 3 => 42, _ => never() };
       select x { 1 => y, _ => never() }
     },
@@ -4078,11 +4078,11 @@ run!(
 const WAKE_KEEPS_A_MUT_REFERENT: &str = r#"
 {
   let s = array::iter([0, 1, 4, 2, 3]);
-  let inp = 0;
+  let mut inp = 0;
   inp <- select s { 1 => s ~ 100, _ => never() };
   let awake = select s { 1 | 4 => false, _ => true };
   let inner = select awake {
-    true => { let x = inp; let y = inp; `U8(&mut x); (x, y) },
+    true => { let mut x = inp; let y = inp; `U8(&mut x); (x, y) },
     false => (-1, -1)
   };
   select s { 3 => s ~ inner.0 * 1000 + inner.1, _ => never() }
@@ -4098,10 +4098,10 @@ run!(wake_keeps_a_mut_referent, WAKE_KEEPS_A_MUT_REFERENT, |v: Result<&Value>| {
 const WAKE_KEEPS_A_MUT_REFERENT_IN_A_FUNCTION: &str = r#"
 {
   let s = array::iter([0, 1, 4, 2, 3]);
-  let inp = 0;
+  let mut inp = 0;
   inp <- select s { 1 => s ~ 100, _ => never() };
   let awake = select s { 1 | 4 => false, _ => true };
-  let g = |a| { let x = a; `U8(&mut x); x };
+  let g = |a| { let mut x = a; `U8(&mut x); x };
   let inner = select awake { true => (g(inp), inp), false => (-1, -1) };
   select s { 3 => s ~ inner.0 * 1000 + inner.1, _ => never() }
 }
@@ -4119,11 +4119,11 @@ run!(
 const WAKE_KEEPS_A_MUT_REFERENT_IN_A_CALLBACK: &str = r#"
 {
   let s = array::iter([0, 1, 4, 2, 3]);
-  let inp = 0;
+  let mut inp = 0;
   inp <- select s { 1 => s ~ 100, _ => never() };
   let awake = select s { 1 | 4 => false, _ => true };
   let inner = select awake {
-    true => (array::map([1, 2], |e| { let x = inp + e; `U8(&mut x); x }), inp),
+    true => (array::map([1, 2], |e| { let mut x = inp + e; `U8(&mut x); x }), inp),
     false => ([-1, -1], -1)
   };
   select s { 3 => s ~ inner.0[0]$ * 10000 + inner.0[1]$ * 1000 + inner.1, _ => never() }
@@ -4143,13 +4143,13 @@ run!(
 const WAKE_KEEPS_A_MUT_REFERENT_IN_A_FUSED_CALLBACK: &str = r#"
 {
   let s = array::iter([0, 1, 4, 2, 3]);
-  let inp = 0;
+  let mut inp = 0;
   inp <- select s { 1 => s ~ 100, _ => never() };
   let awake = select s { 1 | 4 => false, _ => true };
   let inner = select awake {
     true => (
       array::map([1, 2], |e| {
-        let x = inp + e;
+        let mut x = inp + e;
         { let f = |_: i64| { let g = |_: i64| `U8(&mut x); 0 }; f(0) };
         x
       }),
@@ -4174,7 +4174,7 @@ run!(
 const BYREF_BORN_IN_SLEEPABLE_ARM: &str = r#"
 select 1 {
   0 => 0,
-  _ => { let x = 0; x <- 1; dbg({ let r = &(1, 2); let t = *r; t.0 }) }
+  _ => { let mut x = 0; x <- 1; dbg({ let r = &(1, 2); let t = *r; t.0 }) }
 }
 "#;
 
@@ -4326,16 +4326,16 @@ run!(guard_beyond_sixty_four_arms, guard_beyond_sixty_four_arms(), |v: Result<
 const SELECT_ARM_STALE_BOTTOM_AT_WAKE: &str = r#"
 {
   let clock = sys::time::timer(duration:0.01s, true);
-  let n = 0;
+  let mut n = 0;
   n <- clock ~ n + 1;
   let x = select uniq(n < 2) { true => 7, false => never() };
   let m = 1;
-  let d = 0;
+  let mut d = 0;
   let outer = select n {
     k if (k < 1) || (k > 3) => { let r = select m { _ => x }; d <- r; r },
     _ => 0
   };
-  let seen = [];
+  let mut seen = [];
   seen <- outer ~ array::push(seen, outer);
   select n { 7 => seen, _ => never() }
 }
@@ -4356,7 +4356,7 @@ const WAKE_INPUT_FIRE_REACHES_TARGET: &str = r#"
   let n = array::iter([0, 1, 2, 3, 4, 5, 6]);
   let y = n * 100;
   let r = select n % 2 {
-    0 => { let x = y; x <- select n { 0 => 5, _ => never() }; x },
+    0 => { let mut x = y; x <- select n { 0 => 5, _ => never() }; x },
     _ => -1
   };
   array::group(r, |i, _| i == 7)
@@ -4373,11 +4373,11 @@ const WAKE_CONSTANT_KEEPS_TARGET: &str = r#"
 {
   let n = array::iter([0, 1, 2, 3, 4, 5, 6]);
   let r = select n % 2 {
-    0 => { let a = 10; let x = a; x <- n ~ x + 1; x },
+    0 => { let a = 10; let mut x = a; x <- n ~ x + 1; x },
     _ => -1
   };
   let q = select n % 2 {
-    0 => { let x = 10; x <- n ~ x + 1; x },
+    0 => { let mut x = 10; x <- n ~ x + 1; x },
     _ => -1
   };
   array::group((r, q), |i, _| i == 7)
@@ -4400,14 +4400,14 @@ async fn wake_keeps_target_of_unpublished_let(mode: Mode) -> Result<()> {
     use super::dense_deltas::run_delta;
     let (values, _) = run_delta(
         r#"{
-  let n = 0;
+  let mut n = 0;
   n <- select n { k if k < 6 => k + 1, _ => never() };
-  let y: i64 = never();
+  let mut y: i64 = never();
   y <- select n { 2 => 1, _ => never() };
   let c = (n < 2) || (n >= 4);
   select c {
     true => {
-      let x = y;
+      let mut x = y;
       x <- select n { 1 => 5, _ => never() };
       x
     },
@@ -4434,20 +4434,20 @@ modes!(wake_keeps_target_of_unpublished_let);
 // wakes at 6.
 const WAKE_ORDER: &str = r#"
 {
-  let c = 0;
+  let mut c = 0;
   c <- select c { k if k < 9 => k + 1, _ => never() };
   let sel = select c { 3 => false, 4 => false, 5 => false, _ => true };
-  let inp = 0;
+  let mut inp = 0;
   inp <- select c { INPUT => c ~ 100, _ => never() };
-  let holder: [&mut i64, null] = null;
+  let mut holder: [&mut i64, null] = null;
   let inner = select sel {
-    true => { let x = inp; holder <- &mut x; x },
+    true => { let mut x = inp; holder <- &mut x; x },
     false => -1
   };
   let h = holder$;
   *h <- select c { WRITE => c ~ 555, _ => never() };
   let hv = *h;
-  let seen = [];
+  let mut seen = [];
   seen <- c ~ array::push(seen, [c, inner, hv]);
   select c { 9 => c ~ seen, _ => never() }
 }
@@ -4496,14 +4496,14 @@ run!(
 // the arm sleeps for c = 3..5.
 const WOKEN_WRITTEN_LET_KEEPS_WHAT_AN_UNWRITTEN_ONE_RECOMPUTES: &str = r#"
 {
-  let c = 0;
+  let mut c = 0;
   c <- select c { k if k < 8 => k + 1, _ => never() };
   let sel = select c { 3 => false, 4 => false, 5 => false, _ => true };
-  let inp = 0;
+  let mut inp = 0;
   inp <- select c { 3 => c ~ 100, _ => never() };
-  let holder: [&mut i64, null] = null;
+  let mut holder: [&mut i64, null] = null;
   let inner = select sel {
-    true => { let x = inp; let y = inp; holder <- &mut x; (x, y) },
+    true => { let mut x = inp; let y = inp; holder <- &mut x; (x, y) },
     false => (-1, -1)
   };
   array::group(inner, |n, _| n == 9)
@@ -4536,15 +4536,15 @@ run!(
 // read.
 const WAKE_KEEPS_A_WRITE_OVER_AN_ALIAS_THAT_FIRED_ASLEEP: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 8 => s + 1, _ => never() };
-  let input = 0;
+  let mut input = 0;
   input <- select step { 3 => 100, _ => never() };
-  let holder: [&mut i64, null] = null;
+  let mut holder: [&mut i64, null] = null;
   let result = select step < 3 || step > 5 {
     true => {
       let alias = input + 0;
-      let target = alias;
+      let mut target = alias;
       holder <- &mut target;
       target
     },
@@ -4566,16 +4566,16 @@ run!(
 // at the wake, and the write stands.
 const WAKE_KEEPS_A_WRITE_OVER_A_SAMPLE_TRIGGERED_ASLEEP: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 10 => s + 1, _ => never() };
-  let trigger = 0;
+  let mut trigger = 0;
   trigger <- select step { 3 => 1, _ => never() };
-  let argument = 100;
+  let mut argument = 100;
   argument <- select step { 5 => 200, _ => never() };
-  let holder: [&mut i64, null] = null;
+  let mut holder: [&mut i64, null] = null;
   let result = select step < 3 || step > 7 {
     true => {
-      let target = trigger ~ argument;
+      let mut target = trigger ~ argument;
       holder <- &mut target;
       target
     },
@@ -4597,16 +4597,16 @@ run!(
 // initializer does not fire at the wake, and the write stands.
 const WAKE_SAMPLE_ARGUMENT_ALONE_LEAVES_A_WRITE: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 10 => s + 1, _ => never() };
-  let trigger = 0;
+  let mut trigger = 0;
   trigger <- select step { 1 => 1, _ => never() };
-  let argument = 100;
+  let mut argument = 100;
   argument <- select step { 5 => 200, _ => never() };
-  let holder: [&mut i64, null] = null;
+  let mut holder: [&mut i64, null] = null;
   let result = select step < 3 || step > 7 {
     true => {
-      let target = trigger ~ argument;
+      let mut target = trigger ~ argument;
       holder <- &mut target;
       target
     },
@@ -4629,22 +4629,22 @@ run!(
 // standing, the value an arm that never slept ends on.
 const WAKE_KEEPS_QUEUED_WRITES_THAT_LANDED_ASLEEP: &str = r#"
 {
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 16 => s + 1, _ => never() };
-  let x = 100;
+  let mut x = 100;
   x <- select step { s if s == 10 => 200, _ => never() };
   let is_on = uniq(step < 11 || step > 13);
   let no = 0 - 1;
   let out = select is_on {
     true => {
-      let z = x;
+      let mut z = x;
       z <- select step { 10 => 1, _ => never() };
       z <- select step { 10 => 2, _ => never() };
       [step, z]
     },
     false => [no, no]
   };
-  let seen = [];
+  let mut seen = [];
   seen <- out ~ array::push(seen, out);
   select step { 16 => step ~ seen, _ => never() }
 }
@@ -4667,28 +4667,28 @@ run!(
 // the wake as one a constant initialises does (`base`).
 const WAKE_RESTART_BUILTINS_KEEP_TARGET: &str = r#"
 {
-  let ep = 0;
+  let mut ep = 0;
   ep <- select ep { n if n < 8 => n + 1, _ => never() };
   let mode = select ep { 3 => 1, 4 => 1, _ => 0 };
   let r = select mode {
     0 => {
-      let base = 100;
+      let mut base = 100;
       base <- ep ~ base + 1;
-      let a = once(100);
+      let mut a = once(100);
       a <- ep ~ a + 1;
-      let b = take(#n: 1, 100);
+      let mut b = take(#n: 1, 100);
       b <- ep ~ b + 1;
-      let c = skip(#n: 0, 100);
+      let mut c = skip(#n: 0, 100);
       c <- ep ~ c + 1;
-      let d = uniq(100);
+      let mut d = uniq(100);
       d <- ep ~ d + 1;
-      let e = hold(#clock: 1, 100);
+      let mut e = hold(#clock: 1, 100);
       e <- ep ~ e + 1;
-      let f = count(100) + 99;
+      let mut f = count(100) + 99;
       f <- ep ~ f + 1;
-      let g = filter(100, |x| x > 0);
+      let mut g = filter(100, |x| x > 0);
       g <- ep ~ g + 1;
-      let h = throttle(100);
+      let mut h = throttle(100);
       h <- ep ~ h + 1;
       [base, a, b, c, d, e, f, g, h]
     },
@@ -4711,10 +4711,10 @@ run!(
 const SELECT_UNDECIDABLE_QUIET: &str = r#"
 {
   let clock = sys::time::timer(duration:0.01s, true);
-  let n = 0;
+  let mut n = 0;
   n <- clock ~ n + 1;
   let g = select uniq((n >= 3) && (n <= 5)) { true => never(), false => false };
-  let seen = [];
+  let mut seen = [];
   let s = 1;
   select s { _ if g => null, _ => seen <- n ~ array::push(seen, n) };
   select n { 8 => seen, _ => never() }
@@ -5094,7 +5094,7 @@ run!(
     names_arm_bind_holds_a_member_an_undecided_part_admits,
     r#"{
         let k = |v: i64| {
-            let e = never();
+            let mut e = never();
             let t = select v > 0 { true => (|x: i64| x + 10, 1), false => (|y: string| str::len(y), e) };
             let z = select t { (r, 1) => r(v), (r, n) => 0 };
             e <- v ~ 1;
@@ -5558,8 +5558,8 @@ run!(
     r#"{
         type R = [&mut i64, &mut string, null];
         let k = |v: i64| {
-            let a = 1;
-            let b = "s";
+            let mut a = 1;
+            let mut b = "s";
             let u = select v { 0 => (&mut a, 1), 1 => (&mut b, 2), _ => (null, 3) };
             select u {
                 (R, i64) as (r, n) => select r {
@@ -5578,9 +5578,9 @@ run!(
     written_union_is_tested_beside_a_reference_it_does_not_hold,
     r#"{
         let k = |v: i64| {
-            let a = 1;
-            let b = "s";
-            let c = 2.5;
+            let mut a = 1;
+            let mut b = "s";
+            let mut c = 2.5;
             let u = select v { 0 => (&mut a, 1), 1 => (&mut b, 2), _ => (&mut c, 3) };
             select u { ([&mut i64, &mut string], i64) as (r, n) => n, _ => 0 }
         };
@@ -6610,14 +6610,13 @@ run!(
     FuseExpect::None
 );
 
-// A wake keeps a `<-` target's last write but recomputes the target's
-// destructured siblings.
-const WAKE_RECOMPUTES_A_TARGETS_SIBLINGS: &str = r#"
+// A wake keeps every binding of a `let mut` pattern at its current value.
+const WAKE_KEEPS_MUT_PATTERN_SIBLINGS: &str = r#"
 {
     let n = array::iter([0, 1, 2, 3, 4]);
     let z = uniq(select n { 0 => 0, _ => 5 });
     let r = select n % 2 {
-        0 => { let (a, b) = (0, z + 100); a <- n ~ a + 1; (a, b) },
+        0 => { let mut (a, b) = (0, z + 100); a <- n ~ a + 1; (a, b) },
         _ => (-1, z)
     };
     array::group(r, |i, _| i == 5)
@@ -6625,11 +6624,11 @@ const WAKE_RECOMPUTES_A_TARGETS_SIBLINGS: &str = r#"
 "#;
 
 run!(
-    wake_recomputes_a_targets_siblings,
-    WAKE_RECOMPUTES_A_TARGETS_SIBLINGS,
+    wake_keeps_mut_pattern_siblings,
+    WAKE_KEEPS_MUT_PATTERN_SIBLINGS,
     prints(
-        "[[i64:0, i64:100], [i64:-1, i64:5], [i64:1, i64:105], [i64:-1, i64:5], \
-            [i64:2, i64:105]]"
+        "[[i64:0, i64:100], [i64:-1, i64:5], [i64:1, i64:100], [i64:-1, i64:5], \
+            [i64:2, i64:100]]"
     )
 );
 
@@ -6738,8 +6737,8 @@ run!(arm_bind_over_members_decides_their_lambdas_for_a_later_read, r#"{
 }"#, prints("[i64:2, \"s\"]"); FuseExpect::Jit);
 
 run!(arm_bind_over_members_decides_their_open_parts, r#"{
-    let e1 = [];
-    let e2 = [];
+    let mut e1 = [];
+    let mut e2 = [];
     let b = true;
     let t = select b { true => (e1, 1), false => (e2, "s") };
     let z = select t { (a, n) => a[0]$ + 1 };
@@ -6749,8 +6748,8 @@ run!(arm_bind_over_members_decides_their_open_parts, r#"{
 }"#, refused("type mismatch i64 does not contain string"); FuseExpect::None);
 
 run!(arm_bind_over_members_decides_their_open_parts_alike, r#"{
-    let e1 = [];
-    let e2 = [];
+    let mut e1 = [];
+    let mut e2 = [];
     let b = true;
     let t = select b { true => (e1, 1), false => (e2, "s") };
     let z = select t { (a, n) => a[0]$ + 1 };
@@ -6772,7 +6771,7 @@ run!(or_arm_bind_over_members_calls_their_lambdas, r#"{
 // One instance whose scrutinee goes from one member to the other calls
 // the lambda of the member that arrived.
 run!(arm_bind_over_members_calls_the_member_that_arrives, r#"{
-    let b = true;
+    let mut b = true;
     let t = select b { true => ({f: |x| x}, 1, 1), false => ({f: |y| y + 1}, "s", "s") };
     let u = select b { true => (|x| x, 1), false => (null, "s") };
     let z = select t { (r, n, m) => r.f(2) };
@@ -6847,8 +6846,8 @@ run!(partial_struct_ambiguous_at_its_arm, r#"{
 // and wherever the select stands.
 run!(partial_struct_cells_decided_apart_are_two_members, r#"{
     let b = true;
-    let x = never();
-    let y = never();
+    let mut x = never();
+    let mut y = never();
     let v = select b { true => {a: [1], c: x}, false => {a: ["s"], c: y} };
     let r = select v { {a, ..} => "[a]" };
     x <- 1;
@@ -6858,8 +6857,8 @@ run!(partial_struct_cells_decided_apart_are_two_members, r#"{
 
 run!(partial_struct_cells_decided_apart_in_either_order, r#"{
     let b = true;
-    let x = never();
-    let y = never();
+    let mut x = never();
+    let mut y = never();
     let v = select b { true => {a: ["s"], c: y}, false => {a: [1], c: x} };
     let r = select v { {a, ..} => "[a]" };
     y <- "w";
@@ -6869,8 +6868,8 @@ run!(partial_struct_cells_decided_apart_in_either_order, r#"{
 
 run!(partial_struct_cells_decided_apart_in_a_lambda, r#"{
     let f = |b: bool| {
-        let x = never();
-        let y = never();
+        let mut x = never();
+        let mut y = never();
         let v = select b { true => {a: [1], c: x}, false => {a: ["s"], c: y} };
         let r = select v { {a, ..} => "[a]" };
         x <- 1;
@@ -6881,8 +6880,8 @@ run!(partial_struct_cells_decided_apart_in_a_lambda, r#"{
 }"#, prints("\"[1]\""); FuseExpect::Jit);
 
 run!(partial_struct_cells_decided_apart_after_a_lambda, r#"{
-    let x = never();
-    let y = never();
+    let mut x = never();
+    let mut y = never();
     let f = |b: bool| {
         let v = select b { true => {a: [1], c: x}, false => {a: ["s"], c: y} };
         select v { {a, ..} => "[a]" }
@@ -6895,8 +6894,8 @@ run!(partial_struct_cells_decided_apart_after_a_lambda, r#"{
 
 run!(partial_struct_cells_decided_apart_in_an_arm, r#"{
     let b = true;
-    let x = never();
-    let y = never();
+    let mut x = never();
+    let mut y = never();
     let r = select b {
         true => {
             let v = select b { true => {a: [1], c: x}, false => {a: ["s"], c: y} };
@@ -6911,8 +6910,8 @@ run!(partial_struct_cells_decided_apart_in_an_arm, r#"{
 
 run!(partial_struct_cells_decided_apart_under_a_tuple, r#"{
     let b = true;
-    let x = never();
-    let y = never();
+    let mut x = never();
+    let mut y = never();
     let v = select b { true => (1, {a: [1], c: x}), false => ("s", {a: ["s"], c: y}) };
     let r = select v { (_, {a, ..}) => "[a]" };
     x <- 1;
@@ -6922,8 +6921,8 @@ run!(partial_struct_cells_decided_apart_under_a_tuple, r#"{
 
 run!(partial_struct_cells_decided_apart_nested, r#"{
     let b = true;
-    let x = never();
-    let y = never();
+    let mut x = never();
+    let mut y = never();
     let v = select b { true => {a: [1], c: {d: 1, e: x}}, false => {a: ["s"], c: {d: 2, e: y}} };
     let r = select v { {a, c: {d, ..}} => "[a] [d]" };
     x <- 1;
@@ -6965,8 +6964,8 @@ run!(partial_struct_unnamed_read_cells_annotated_where_built, r#"{
 // written by their names.
 run!(partial_struct_under_a_test_of_undecided_members, r#"{
     let t = true;
-    let x = never();
-    let y = never();
+    let mut x = never();
+    let mut y = never();
     let v = select t { true => {a: [1], c: x}, false => {a: [2], c: y} };
     let r = select v { [{a: Array<i64>, c: 'p}, {a: Array<i64>, c: 'q}] as {a, ..} => a };
     x <- 1;
@@ -6976,7 +6975,7 @@ run!(partial_struct_under_a_test_of_undecided_members, r#"{
 
 run!(partial_struct_under_a_test_of_decided_members, r#"{
     let t = true;
-    let x: i64 = never();
+    let mut x: i64 = never();
     let y: string = never();
     let v = select t { true => {a: [1], c: x}, false => {a: [2], c: y} };
     let r = select v { [{a: Array<i64>, c: i64}, {a: Array<i64>, c: string}] as {a, ..} => a };
@@ -6988,8 +6987,8 @@ run!(partial_struct_under_a_test_of_decided_members, r#"{
 // over the whole pattern, inferred or under a written test.
 run!(nested_partial_struct_over_undecided_members_takes_both, r#"{
     let t = true;
-    let x = never();
-    let y = never();
+    let mut x = never();
+    let mut y = never();
     let v = select t { true => {a: [1], c: x}, false => {a: ["s"], c: y} };
     let r = select (v, 1) { ({a, ..}, n) => n };
     x <- 1;
@@ -6999,8 +6998,8 @@ run!(nested_partial_struct_over_undecided_members_takes_both, r#"{
 
 run!(nested_partial_struct_under_a_test_of_undecided_members, r#"{
     let t = true;
-    let x = never();
-    let y = never();
+    let mut x = never();
+    let mut y = never();
     let v = select t { true => {a: [1], c: x}, false => {a: [2], c: y} };
     let r = select (v, 1) { ([{a: Array<i64>, c: 'p}, {a: Array<i64>, c: 'q}], i64) as ({a, ..}, n) => n };
     x <- 1;
@@ -7140,8 +7139,8 @@ run!(partial_struct_empty_cells_a_definition_returns_named_fields, r#"{
 // returned function's parameter, so two calls may decide them apart.
 run!(partial_struct_empty_cells_a_definition_hands_out_writable_are_two_members, r#"{
     let f = |b: bool| {
-        let e1 = [];
-        let e2 = [];
+        let mut e1 = [];
+        let mut e2 = [];
         let v = select b { true => {a: [1], c: e1}, false => {a: ["s"], c: e2} };
         (select v { {a, ..} => "[a]" }, &mut e1, &mut e2)
     };
@@ -7153,8 +7152,8 @@ run!(partial_struct_empty_cells_a_definition_hands_out_writable_are_two_members,
 
 run!(partial_struct_empty_cells_a_definition_hands_to_a_caller_function_are_two_members, r#"{
     let f = |b: bool| {
-        let e1 = [];
-        let e2 = [];
+        let mut e1 = [];
+        let mut e2 = [];
         let v = select b { true => {a: [1], c: e1}, false => {a: ["s"], c: e2} };
         (select v { {a, ..} => "[a]" }, |x| { e1 <- x; 0 }, |y| { e2 <- y; 0 })
     };
@@ -7179,8 +7178,8 @@ run!(partial_struct_empty_test_cell_a_definition_returns_beside_a_parameter_is_t
 // writes come before the select.
 run!(partial_struct_function_cells_decided_apart_are_two_members, r#"{
     let b = true;
-    let f = never();
-    let g = never();
+    let mut f = never();
+    let mut g = never();
     let v = select b { true => {a: [1], c: f}, false => {a: ["s"], c: g} };
     let r = select v { {a, ..} => "[a]" };
     f <- |x: i64| x;
@@ -7189,7 +7188,7 @@ run!(partial_struct_function_cells_decided_apart_are_two_members, r#"{
 }"#, prints(r#""[1]""#); FuseExpect::Jit);
 
 run!(partial_struct_empty_beside_a_decided_cell_is_two_members, r#"{
-    let y = never();
+    let mut y = never();
     let t = true;
     let v = select t { true => {a: [1], c: []}, false => {a: ["s"], c: [y]} };
     let r = select v { {a, ..} => "[a]" };
@@ -7198,7 +7197,7 @@ run!(partial_struct_empty_beside_a_decided_cell_is_two_members, r#"{
 }"#, prints(r#""[1]""#); FuseExpect::Jit);
 
 run!(partial_struct_empty_beside_a_decided_cell_named_fields, r#"{
-    let y = never();
+    let mut y = never();
     let t = true;
     let v = select t { true => {a: [1], c: []}, false => {a: ["s"], c: [y]} };
     let w = select t { true => {a: ["s"], c: [y]}, false => {a: [1], c: []} };
@@ -7211,8 +7210,8 @@ run!(partial_struct_empty_beside_a_decided_cell_named_fields, r#"{
 // A partial pattern after a written test of a member whose cells are not
 // decided reaches both members, told apart by those cells alone.
 run!(partial_struct_after_a_type_test_taking_a_decided_member, r#"{
-    let x = never();
-    let y = never();
+    let mut x = never();
+    let mut y = never();
     let t = true;
     let v = select t { true => {a: [1], c: x}, false => {a: ["s"], c: y} };
     let w = select t { true => {a: ["s"], c: y}, false => {a: [1], c: x} };
@@ -7252,8 +7251,8 @@ run!(partial_struct_over_members_told_apart_by_annotated_referents, r#"{
 // pattern.
 run!(partial_struct_after_a_type_test_of_the_first_member_takes_it, r#"{
     let b = true;
-    let x = never();
-    let y = never();
+    let mut x = never();
+    let mut y = never();
     let v = select b { true => {a: [1], c: x}, false => {a: ["s"], c: y} };
     let r = select v { {a: Array<i64>, c: i64} as s => "first [s.c]", {a, ..} => "[a]" };
     x <- 1;
@@ -7263,8 +7262,8 @@ run!(partial_struct_after_a_type_test_of_the_first_member_takes_it, r#"{
 
 run!(partial_struct_after_a_type_test_taking_the_first_member, r#"{
     let b = true;
-    let x: i64 = never();
-    let y = never();
+    let mut x: i64 = never();
+    let mut y = never();
     let v = select b { true => {a: [1], c: x}, false => {a: ["s"], c: y} };
     let r = select v { {a: Array<i64>, c: i64} as s => "first [s.c]", {a, ..} => "[a]" };
     x <- 1;
@@ -7273,8 +7272,8 @@ run!(partial_struct_after_a_type_test_taking_the_first_member, r#"{
 }"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "first 1"); FuseExpect::Jit);
 
 run!(partial_struct_cells_decided_alike_are_two_members, r#"{
-    let x = never();
-    let y = never();
+    let mut x = never();
+    let mut y = never();
     let t = true;
     let v = select t { true => {a: [1], c: x}, false => {a: ["s"], c: y} };
     let r = select v { {a, ..} => "[a]" };
@@ -7284,8 +7283,8 @@ run!(partial_struct_cells_decided_alike_are_two_members, r#"{
 }"#, prints("\"[1]\""); FuseExpect::Jit);
 
 run!(partial_struct_cells_annotated_alike_are_one_member, r#"{
-    let x: i64 = never();
-    let y: i64 = never();
+    let mut x: i64 = never();
+    let mut y: i64 = never();
     let t = true;
     let v = select t { true => {a: [1], c: x}, false => {a: ["s"], c: y} };
     let w = select t { true => {a: ["s"], c: y}, false => {a: [1], c: x} };
@@ -7296,8 +7295,8 @@ run!(partial_struct_cells_annotated_alike_are_one_member, r#"{
         select u { {a, ..} => "[a]" }
     };
     let h = |b: bool| {
-        let p: i64 = never();
-        let q: i64 = never();
+        let mut p: i64 = never();
+        let mut q: i64 = never();
         let u = select b { true => {a: [1], c: p}, false => {a: ["s"], c: q} };
         let o = select u { {a, ..} => "[a]" };
         p <- 1;
@@ -7317,7 +7316,7 @@ run!(partial_struct_cells_nothing_decides_are_two_members, r#"{
 
 run!(partial_struct_cells_nothing_decides_named_fields, r#"{
     let t = true;
-    let x = never();
+    let mut x = never();
     let y = never();
     let v = select t { true => {a: [1], c: []}, false => {a: ["s"], c: []} };
     let w = select !t { true => {a: [1], c: []}, false => {a: ["s"], c: []} };
@@ -7354,8 +7353,8 @@ run!(literal_arms_over_members_told_apart_by_an_empty_array, r#"{
 // members, as they are when decided before it.
 run!(partial_struct_slice_elements_decided_apart_are_two_members, r#"{
     let b = true;
-    let x = never();
-    let y = never();
+    let mut x = never();
+    let mut y = never();
     let v = select b { true => [{a: [1], c: x}], false => [{a: [2], c: y}] };
     let r = select v { [{a, ..}, ..] => "[a]", _ => "other" };
     x <- 1;
@@ -8505,10 +8504,10 @@ run!(
 run!(
     name_inside_an_any_part_of_one_instance_nothing_decides_is_any,
     r#"{
-    let f = |x: Any| select x { (c, _) => c, _ => 0 };
+    let mut f = |x: Any| select x { (c, _) => c, _ => 0 };
     f <- never();
     let o = |x: Any| {
-        let g = |y: i64| select x { (c, _) => c, _ => y };
+        let mut g = |y: i64| select x { (c, _) => c, _ => y };
         g <- never();
         g(0)
     };
@@ -8524,7 +8523,7 @@ run!(
 run!(
     name_inside_an_any_part_of_one_instance_is_not_decided_by_its_uses_refused,
     r#"{
-    let f = |x: Any| select x { (c, _) => c, _ => 0 };
+    let mut f = |x: Any| select x { (c, _) => c, _ => 0 };
     f <- never();
     f((5, 2)) + 1
 }"#,
@@ -9231,32 +9230,32 @@ const WOKEN_CONSTANTS_KEEP_TARGETS: &str = r#"
     let tab = uniq(select n { 3 => `B, _ => `A });
     let click = select n { 1 => null, 2 => null, _ => never() };
     let f = |x: i64| x * 2;
-    let g = |#start: i64 = 2, ev: Any| -> i64 { let c = start; c <- ev ~ c + 10; c };
+    let g = |#start: i64 = 2, ev: Any| -> i64 { let mut c = start; c <- ev ~ c + 10; c };
     let h = |ev: Any| -> i64 {
-        let c = array::fold([1, 1], 0, |a, x| a + x);
+        let mut c = array::fold([1, 1], 0, |a, x| a + x);
         c <- ev ~ c + 10;
         c
     };
     let r = select tab {
         `A => [
-            { let c = array::len(array::map([1, 2], |x| x)); c <- click ~ c + 10; c },
-            { let c = array::fold([1, 1], 0, |a, x| a + x); c <- click ~ c + 10; c },
-            { let c = array::len(array::filter([1, 2, 3], |x| x > 1)); c <- click ~ c + 10; c },
-            { let c = array::find([2, 3], |x| x > 1)$; c <- click ~ c + 10; c },
+            { let mut c = array::len(array::map([1, 2], |x| x)); c <- click ~ c + 10; c },
+            { let mut c = array::fold([1, 1], 0, |a, x| a + x); c <- click ~ c + 10; c },
+            { let mut c = array::len(array::filter([1, 2, 3], |x| x > 1)); c <- click ~ c + 10; c },
+            { let mut c = array::find([2, 3], |x| x > 1)$; c <- click ~ c + 10; c },
             {
-                let c = array::fold(array::map([[1], [1]], |a| array::len(a)), 0, |a, x| a + x);
+                let mut c = array::fold(array::map([[1], [1]], |a| array::len(a)), 0, |a, x| a + x);
                 c <- click ~ c + 10;
                 c
             },
             h(click),
-            { let c = 1 + 1; c <- click ~ c + 10; c },
-            { let c = f(1); c <- click ~ c + 10; c },
-            { let c = str::len("ab"); c <- click ~ c + 10; c },
-            { let c = {a: 2, b: 3}.a; c <- click ~ c + 10; c },
-            { let c = select 0 { 0 => 2, _ => 3 }; c <- click ~ c + 10; c },
-            { let c = array::len([1, 2]); c <- click ~ c + 10; c },
+            { let mut c = 1 + 1; c <- click ~ c + 10; c },
+            { let mut c = f(1); c <- click ~ c + 10; c },
+            { let mut c = str::len("ab"); c <- click ~ c + 10; c },
+            { let mut c = {a: 2, b: 3}.a; c <- click ~ c + 10; c },
+            { let mut c = select 0 { 0 => 2, _ => 3 }; c <- click ~ c + 10; c },
+            { let mut c = array::len([1, 2]); c <- click ~ c + 10; c },
             g(click),
-            select 2 { s => { let c = s; c <- click ~ c + 10; c } }
+            select 2 { s => { let mut c = s; c <- click ~ c + 10; c } }
         ],
         `B => []
     };
@@ -9282,9 +9281,9 @@ const WAKE_UNREACHED_INPUT_KEEPS_TARGET: &str = r#"
     let ev = select n { 1 => 50, _ => never() };
     let w = select n { 9 => 7, _ => never() };
     let v = select n { 4 => 7, _ => never() };
-    let bot = select o { true => { let y = select c { true => 5, false => w }; y <- ev; y }, false => -1 };
-    let woke = select o { true => { let y = select c { true => 5, false => v }; y <- ev; y }, false => -1 };
-    let ctl = select o { true => { let y = select c { true => 5, false => 6 }; y <- ev; y }, false => -1 };
+    let bot = select o { true => { let mut y = select c { true => 5, false => w }; y <- ev; y }, false => -1 };
+    let woke = select o { true => { let mut y = select c { true => 5, false => v }; y <- ev; y }, false => -1 };
+    let ctl = select o { true => { let mut y = select c { true => 5, false => 6 }; y <- ev; y }, false => -1 };
     select n { 5 => (bot, woke, ctl), _ => never() }
 }
 "#;
@@ -9308,14 +9307,14 @@ const INNER_WAKE_KEEPS_A_WRITE_OVER_A_STANDING_CONSTANT: &str = r#"
     let r_late = select o {
         true => {
             let y = 5;
-            select late { true => { let x = y; x <- select n { 1 => 50, _ => never() }; x + y }, false => 0 }
+            select late { true => { let mut x = y; x <- select n { 1 => 50, _ => never() }; x + y }, false => 0 }
         },
         false => -1
     };
     let r_same = select o {
         true => {
             let y = 5;
-            select same { true => { let x = y; x <- select n { 1 => 50, _ => never() }; x + y }, false => 0 }
+            select same { true => { let mut x = y; x <- select n { 1 => 50, _ => never() }; x + y }, false => 0 }
         },
         false => -1
     };
@@ -9334,13 +9333,13 @@ run!(
 // through a `let` of the woken arm, a `let` outside it or a formal.
 const INNER_ARM_ENTERED_AT_A_WAKE_IS_OWED_NOTHING: &str = r#"
 {
-    let n = 0;
+    let mut n = 0;
     n <- select n { k if k < 12 => k + 1, _ => never() };
-    let x = 0;
+    let mut x = 0;
     x <- select n { 2 => 100, _ => never() };
     let phase = select n { k if k < 5 => `X, k if k < 8 => `Y, _ => `X };
     let t = select n { k if k < 7 => `A, _ => `B };
-    let inside = 0;
+    let mut inside = 0;
     let a = select phase {
         `X => {
             let v = x * x;
@@ -9348,13 +9347,13 @@ const INNER_ARM_ENTERED_AT_A_WAKE_IS_OWED_NOTHING: &str = r#"
         },
         `Y => never()
     };
-    let outside = 0;
+    let mut outside = 0;
     let w = x * x;
     let b = select phase {
         `X => select t { `A => 0, `B => outside <- w ~ (outside + 1) },
         `Y => never()
     };
-    let formal = 0;
+    let mut formal = 0;
     let f = |v| select t { `A => 0, `B => formal <- v ~ (formal + 1) };
     let c = select phase { `X => f(x * x), `Y => never() };
     select n { 12 => (inside, outside, formal), _ => never() }
@@ -9422,7 +9421,7 @@ run!(
     abstract_ref_params_test_invariantly,
     r#"{
     type Cell<'a> = Abstract<&mut 'a>;
-    let x: i64 = 41;
+    let mut x: i64 = 41;
     let ci: Cell<i64> = Cell(&mut x);
     let u: [Cell<[i64, null]>, Cell<i64>] = ci;
     let r = select u {
@@ -9438,7 +9437,7 @@ run!(
     abstract_any_test_is_invariant,
     r#"{
     type C<'a> = Abstract<&mut 'a>;
-    let y: i64 = 1;
+    let mut y: i64 = 1;
     let p: Any = C(&mut y);
     let r = select p {
         C<[i64, string]> as q => { let rr = q.0; *rr <- "hello"; 0 },
@@ -9727,10 +9726,10 @@ run!(
 // Guards run sequentially: an earlier arm that claims -1 stops the chain,
 // so a guard below it does not run and `check(-1)?` never raises.
 run!(guard_below_the_claim_sees_the_value, r#"{
-  let step = 0;
+  let mut step = 0;
   step <- select step { n if n < 6 => n + 1, _ => never() };
   let x = step % 3 - 1;
-  let caught = 0;
+  let mut caught = 0;
   let check = |n: i64| select n { k if k < 0 => error(`Neg(k)), k => k > 0 };
   let r = {
     catch(e) caught <- e ~ caught + 1;
@@ -9743,10 +9742,10 @@ run!(guard_below_the_claim_sees_the_value, r#"{
 
 // The same for a guard whose arithmetic would fail on the claimed value.
 run!(guard_below_the_claim_divides_by_it, r#"{
-  let step = 0;
+  let mut step = 0;
   step <- select step { n if n < 4 => n + 1, _ => never() };
   let x = step % 2;
-  let caught = 0;
+  let mut caught = 0;
   let r = {
     catch(e) caught <- e ~ caught + 1;
     select x { 0 => "zero", n if (10 /? n)? > 5 => "big", _ => "small" }
@@ -9757,10 +9756,10 @@ run!(guard_below_the_claim_divides_by_it, r#"{
 }; FuseExpect::Jit);
 
 run!(guard_below_the_claim_reads_the_variable, r#"{
-  let step = 0;
+  let mut step = 0;
   step <- select step { n if n < 6 => n + 1, _ => never() };
   let x = step % 3 - 1;
-  let caught = 0;
+  let mut caught = 0;
   let check = |n: i64| select n { k if k < 0 => error(`Neg(k)), k => k > 0 };
   let r = {
     catch(e) caught <- e ~ caught + 1;
@@ -9774,7 +9773,7 @@ run!(guard_below_the_claim_reads_the_variable, r#"{
 // A guard below a claiming arm sleeps while that arm matches: `count` sees
 // only the fire when its arm is finally reached at t = 4, so the guard passes.
 run!(guard_below_the_claim_runs, r#"{
-  let t = 0;
+  let mut t = 0;
   t <- select t { n if n < 4 => n + 1, _ => never() };
   let x = select t { 4 => 2, _ => 1 };
   let r = select x { 1 => "one", n if count(t) == 1 => "counted once [n]", _ => "other" };
@@ -9787,7 +9786,7 @@ run!(guard_below_the_claim_runs, r#"{
 // unselected arm does: `count` sees none of `t`'s fires while the
 // scrutinee is 1, only the live one at the guard's first run.
 run!(guard_sleeps_where_its_pattern_refuses_the_value, r#"{
-  let t = 0;
+  let mut t = 0;
   t <- select t { n if n < 4 => n + 1, _ => never() };
   let x = select t { 4 => 2, _ => 1 };
   let r = select x { 1 => "one", 2 if count(t) == 1 => "counted once", _ => "other" };
@@ -9799,8 +9798,8 @@ run!(guard_sleeps_where_its_pattern_refuses_the_value, r#"{
 // A guard sleeps while an arm above takes the value: `b` fires at t = 3
 // with the scrutinee at 1, so the guard's `count` misses it.
 run!(guard_below_the_claim_counts_a_direct_input, r#"{
-  let b = 0;
-  let t = 0;
+  let mut b = 0;
+  let mut t = 0;
   t <- select t { n if n < 6 => n + 1, _ => never() };
   b <- select t { 2 => 7, _ => never() };
   let x = select t { 0 => 2, 5 => 2, _ => 1 };
@@ -9812,9 +9811,9 @@ run!(guard_below_the_claim_counts_a_direct_input, r#"{
 
 // The same with the guard reading its input through a reference.
 run!(guard_below_the_claim_counts_through_a_reference, r#"{
-  let b = 0;
+  let mut b = 0;
   let r = &b;
-  let t = 0;
+  let mut t = 0;
   t <- select t { n if n < 6 => n + 1, _ => never() };
   b <- select t { 2 => 7, _ => never() };
   let x = select t { 0 => 2, 5 => 2, _ => 1 };
@@ -9826,10 +9825,10 @@ run!(guard_below_the_claim_counts_through_a_reference, r#"{
 
 // The same through a callee a function value binds.
 run!(guard_below_the_claim_counts_through_a_dynamic_callee, r#"{
-  let b = 0;
+  let mut b = 0;
   let mode = 0;
   let gd = select mode { 0 => |x| count(b) > 1, _ => |x| x > 0 };
-  let t = 0;
+  let mut t = 0;
   t <- select t { n if n < 6 => n + 1, _ => never() };
   b <- select t { 2 => 7, _ => never() };
   let x = select t { 0 => 2, 5 => 2, _ => 1 };
@@ -9842,9 +9841,9 @@ run!(guard_below_the_claim_counts_through_a_dynamic_callee, r#"{
 // The same with the reference's target firing in the first cycle the arm
 // above takes the value.
 run!(guard_below_the_claim_counts_a_fire_in_the_claims_first_cycle, r#"{
-  let b = 0;
+  let mut b = 0;
   let r = &b;
-  let t = 0;
+  let mut t = 0;
   t <- select t { n if n < 6 => n + 1, _ => never() };
   b <- select t { 0 => 7, _ => never() };
   let x = select t { 0 => 2, 5 => 2, _ => 1 };
@@ -9860,9 +9859,9 @@ run!(guard_below_the_claim_counts_a_fire_in_the_claims_first_cycle, r#"{
 async fn guard_callee_bound_later_is_owed_nothing(mode: Mode) -> Result<()> {
     silent(
         r#"{
-  let b = 0;
-  let mode = 0;
-  let t = 0;
+  let mut b = 0;
+  let mut mode = 0;
+  let mut t = 0;
   t <- select t { n if n < 6 => n + 1, _ => never() };
   b <- select t { 2 => 7, _ => never() };
   mode <- select t { 3 => 1, _ => never() };
@@ -9884,7 +9883,7 @@ modes!(guard_callee_bound_later_is_owed_nothing);
 async fn guard_below_the_claim_is_born_with_its_root(mode: Mode) -> Result<()> {
     silent(
         r#"{
-  let t = 0;
+  let mut t = 0;
   t <- select t { n if n < 5 => n + 1, _ => never() };
   let x = select t { 3 => 2, _ => 1 };
   let g = select x { 1 => "one", n if count(5) == 1 => "guard [n]", _ => "other" };
@@ -9904,7 +9903,7 @@ modes!(guard_below_the_claim_is_born_with_its_root);
 async fn guard_first_reach_after_a_bottom_birth_is_an_entry(mode: Mode) -> Result<()> {
     silent(
         r#"{
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 3 => s + 1, _ => never() };
   let data = select step { 0 => never(), s => s };
   let r = select data { s if once(true) => "once [s]", s => "other [s]" };
@@ -9936,9 +9935,9 @@ run!(native_guard_prologue_follows_the_chain, r#"{
 // tuple, fuses. Guards run sequentially, so `(_, 0) => 0` stops the chain
 // and the guard below never runs or raises on `0`.
 run!(native_guard_below_a_claim_narrows_inside_a_tuple, r#"{
-  let step = 0;
+  let mut step = 0;
   step <- select step { n if n < 3 => n + 1, _ => never() };
-  let caught = 0;
+  let mut caught = 0;
   let f = |v: ([`A(i64), `B(i64), `C], i64)| -> i64 #[native] select v {
     (_, 0) => 0,
     (`A(x) | `B(x), n) if (10 /? n)? > 1 => x,
@@ -9957,9 +9956,9 @@ run!(native_guard_below_a_claim_narrows_inside_a_tuple, r#"{
 // option's composite, and a scrutinee whose union of two tuples keeps the
 // node-walk's full test.
 run!(native_guard_below_a_claim_narrows_inside_a_composite, r#"{
-  let step = 0;
+  let mut step = 0;
   step <- select step { n if n < 12 => n + 1, _ => never() };
-  let caught = 0;
+  let mut caught = 0;
   let lit = |v: ([i64, string], i64)| -> i64 #[native] select v {
     (_, 0) => 0,
     (0, n) if (10 /? n)? > 1 => n,
@@ -10018,7 +10017,7 @@ run!(native_guard_below_a_claim_narrows_inside_a_composite, r#"{
 // guard's pattern reads the bottom's words as an empty composite, never as
 // the member.
 run!(native_guard_over_a_bottom_union_of_composites, r#"{
-  let k = 0;
+  let mut k = 0;
   k <- select k { n if n < 1 => n + 1, _ => never() };
   let t: [(i64, i64), (string, string)] = (1, 2);
   let a: [Array<i64>, Array<string>] = [1, 2];
@@ -10332,9 +10331,9 @@ run!(slice_pattern_under_written_union, r#"{
 // guard flips over a standing scrutinee the chain finds it holding its
 // answer for that value: `x > 5` is false for 0, not its answer for 10.
 run!(guard_below_the_claim_answers_for_the_claimed_value, r#"{
-  let in0 = 10;
-  let in1 = true;
-  let step = 0;
+  let mut in0 = 10;
+  let mut in1 = true;
+  let mut step = 0;
   step <- select step { k if k < 3 => (k ~ step) + 1, _ => never() };
   in0 <- select step { 1 => step ~ 0, _ => never() };
   in1 <- select step { 2 => step ~ false, _ => never() };
@@ -10346,13 +10345,13 @@ run!(guard_below_the_claim_answers_for_the_claimed_value, r#"{
 // stale, a bind being a facet of its scrutinee's delivery: `x ~ 100` does
 // not fire when only the limit changed.
 run!(a_guard_flip_binds_stale, r#"{
-  let step = 0;
+  let mut step = 0;
   step <- select step { k if k < 4 => (k ~ step) + 1, _ => never() };
-  let n: i64 = never();
+  let mut n: i64 = never();
   n <- select step { 1 => step ~ 1, _ => never() };
-  let limit = 10;
+  let mut limit = 10;
   limit <- select step { 2 => step ~ 2, _ => never() };
-  let out = 0;
+  let mut out = 0;
   select n ~ 5 { x if x >= limit => out <- x ~ 100, e => out <- e ~ 1 };
   select step { 4 => out, _ => never() }
 }"#, is(Value::I64(1)); FuseExpect::Jit);
@@ -10701,13 +10700,13 @@ async fn constant_arm_action_warnings(mode: Mode) -> Result<()> {
         .await?;
     ctx.rt
         .compile(literal!(
-            "{ let screen: [`Menu, `Game] = `Menu; let x = 0; select x { 0 => screen <- x ~ `Game, _ => never() } }"
+            "{ let mut screen: [`Menu, `Game] = `Menu; let x = 0; select x { 0 => screen <- x ~ `Game, _ => never() } }"
         ))
         .await?;
     for (src, warning) in [
         (
             literal!(
-                "{ let screen: [`Menu, `Game] = `Menu; let x = 0; select x { 0 => screen <- `Game, _ => never() } }"
+                "{ let mut screen: [`Menu, `Game] = `Menu; let x = 0; select x { 0 => screen <- `Game, _ => never() } }"
             ),
             "this write reads no variable",
         ),
@@ -10723,7 +10722,7 @@ async fn constant_arm_action_warnings(mode: Mode) -> Result<()> {
         ),
         (
             literal!(
-                "{ let m = never<i64>(); let set = |v: i64| { m <- v; v }; \
+                "{ let mut m = never<i64>(); let set = |v: i64| { m <- v; v }; \
                  let x = 0; select x { 0 => set(5), _ => never() } }"
             ),
             "this call reads no variable",
@@ -10776,22 +10775,22 @@ async fn undriven_write_warning(mode: Mode) -> Result<()> {
     )
     .await?;
     for src in [
-        literal!("{ let n = 0; let h = |c| on c { n <- n + 1 }; h(1) }"),
-        literal!("{ let n = 0; let h = |c| n <- c ~ n + 1; h(1) }"),
-        literal!("{ let n = 0; let h = |_| n <- n ~ 1; h(1) }"),
+        literal!("{ let mut n = 0; let h = |c| on c { n <- n + 1 }; h(1) }"),
+        literal!("{ let mut n = 0; let h = |c| n <- c ~ n + 1; h(1) }"),
+        literal!("{ let mut n = 0; let h = |_| n <- n ~ 1; h(1) }"),
         literal!("{ let n = 0; let h = |c| n + 1; h(1) }"),
-        literal!("{ let n = 0; let h = |r: &mut i64| *r <- n ~ 2; h(&mut n) }"),
+        literal!("{ let mut n = 0; let h = |r: &mut i64| *r <- n ~ 2; h(&mut n) }"),
     ] {
         ctx.rt.compile(src).await?;
     }
     for src in [
-        literal!("{ let n = 0; let h = |c| n <- n ~ 1; h(1) }"),
+        literal!("{ let mut n = 0; let h = |c| n <- n ~ 1; h(1) }"),
         literal!(
-            "{ let n = 0; let ok = true; \
+            "{ let mut n = 0; let ok = true; \
                let h = |c| select ok { true => n <- ok ~ 1, false => never() }; h(1) }"
         ),
         literal!(
-            "{ let n = 0; let h = |#a: i64, b: i64| { n <- n ~ 1; 0 }; h(#a: 1, 2) }"
+            "{ let mut n = 0; let h = |#a: i64, b: i64| { n <- n ~ 1; 0 }; h(#a: 1, 2) }"
         ),
     ] {
         let error = ctx.rt.compile(src).await.unwrap_err();
@@ -10836,7 +10835,7 @@ async fn undriven_effect_warning(mode: Mode) -> Result<()> {
         literal!(r#"{ let p = "/nowhere"; let h = |c| sys::fs::read_all(p); h(1) }"#),
         literal!(r#"{ let say = |s: string| println(s); let h = |c| say("x"); h(1) }"#),
         literal!(
-            "{ let n = 0; let bump = |x: i64| n <- x ~ n + 1; let h = |c| bump(1); h(1) }"
+            "{ let mut n = 0; let bump = |x: i64| n <- x ~ n + 1; let h = |c| bump(1); h(1) }"
         ),
     ] {
         let error = ctx.rt.compile(src).await.unwrap_err();
@@ -10867,7 +10866,8 @@ async fn stale_consumer_warning(mode: Mode) -> Result<()> {
         .flags(flags),
     )
     .await?;
-    const HEAD: &str = "let tab: [`A, `B] = `A; let other = 1; let data = 1; data <- 2;";
+    const HEAD: &str =
+        "let tab: [`A, `B] = `A; let other = 1; let mut data = 1; data <- 2;";
     for body in [
         "select tab { t@ `A => uniq(any(data, t ~ data)), `B => 0 }",
         "select uniq(tab) { t@ `A => fresh t { uniq(data) }, `B => 0 }",
@@ -10966,7 +10966,7 @@ run!(
 );
 
 run!(sample_bottom_trigger_retains_value, r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { s if s < 3 => s + 1, _ => never() };
     let trigger = select step { 0 => 7, _ => never() };
     let banked = trigger ~ 5;
@@ -10982,8 +10982,8 @@ run!(sample_bottom_trigger_retains_value, r#"{
 // A guard sleeps while an earlier arm takes the value, just like an arm body,
 // so both miss `input`'s fire at step 3 and resume with count 1 at step 5.
 run!(guard_below_the_claim_counts_what_a_sleeping_arm_misses, r#"{
-    let input = 0;
-    let step = 0;
+    let mut input = 0;
+    let mut step = 0;
     step <- select step { s if s < 7 => s + 1, _ => never() };
     input <- select step { 2 => 7, _ => never() };
     let chosen = select step { 0 | 5 => 2, _ => 1 };
@@ -10996,7 +10996,7 @@ run!(guard_below_the_claim_counts_what_a_sleeping_arm_misses, r#"{
         1 => "one [count(input)]",
         n => "arm [count(input)]"
     };
-    let seen = [];
+    let mut seen = [];
     seen <- select step {
         3 | 5 => array::push(seen, (guarded, bodies)),
         _ => never()
@@ -11008,16 +11008,16 @@ run!(guard_below_the_claim_counts_what_a_sleeping_arm_misses, r#"{
 // `input` stands in its body and in the arm it enters, and neither write
 // lands.
 run!(arm_in_a_later_instance_reads_standing_values_stale, r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { s if s < 6 => s + 1, _ => never() };
     let input = 5;
-    let outside = 0;
-    let inside = 0;
+    let mut outside = 0;
+    let mut inside = 0;
     let f = |t| {
         outside <- input;
         select t { _ => { inside <- input; t } }
     };
-    let function = never();
+    let mut function = never();
     function <- select step { 2 => f, _ => never() };
     let result = function(1);
     select step { 6 => (outside, inside), _ => never() }
@@ -11026,11 +11026,11 @@ run!(arm_in_a_later_instance_reads_standing_values_stale, r#"{
 // Slot 0 is born with its root and samples `input` there, in its body and
 // in its arm; the slots made later are entered and sample nothing.
 run!(arm_in_a_later_slot_reads_standing_values_stale, r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { s if s < 6 => s + 1, _ => never() };
     let input = 7;
-    let outside = 0;
-    let inside = 0;
+    let mut outside = 0;
+    let mut inside = 0;
     let values = select step {
         s if s < 2 => [1],
         s if s < 4 => [1, 2],
@@ -11047,8 +11047,8 @@ run!(arm_in_a_later_slot_reads_standing_values_stale, r#"{
 // arm missed asleep: the body's `count` stands at 1 at the wake, as the
 // unguarded twin's does.
 run!(guard_and_own_body_are_owed_no_missed_fire, r#"{
-    let input = 1;
-    let step = 0;
+    let mut input = 1;
+    let mut step = 0;
     step <- select step { s if s < 7 => s + 1, _ => never() };
     input <- select step { 2 => 7, _ => never() };
     let chosen = select step { 0 | 5 => 2, _ => 1 };
@@ -11061,7 +11061,7 @@ run!(guard_and_own_body_are_owed_no_missed_fire, r#"{
         1 => "one",
         n => "arm [count(input)]"
     };
-    let seen = [];
+    let mut seen = [];
     seen <- select step {
         0 | 5 => array::push(seen, (guarded, bodies)),
         _ => never()
@@ -11388,8 +11388,8 @@ run!(
 run!(
     settle_types_a_name_from_every_member,
     r#"{
-        let b = true;
-        let z = never();
+        let mut b = true;
+        let mut z = never();
         let v = select b { true => (`A, true, 5, z), false => (`B, true, "s", z) };
         let r = select v {
             (`A, false, _, _) => "f",
@@ -11398,7 +11398,7 @@ run!(
         };
         z <- 0;
         b <- once(r) ~ false;
-        let out: Array<string> = [];
+        let mut out: Array<string> = [];
         out <- array::window(#n: 2, r ~ out, r);
         select array::len(out) { 2 => out, _ => never() }
     }"#,
@@ -11409,8 +11409,8 @@ run!(
 run!(
     settle_types_a_struct_field_name_from_every_member,
     r#"{
-        let b = true;
-        let z = never();
+        let mut b = true;
+        let mut z = never();
         let v = select b { true => (`A, true, {k: 5}, z), false => (`B, true, {k: "s"}, z) };
         let r = select v {
             (_, true, {k}, _) => "k[k]",
@@ -11419,7 +11419,7 @@ run!(
         };
         z <- 0;
         b <- once(r) ~ false;
-        let out: Array<string> = [];
+        let mut out: Array<string> = [];
         out <- array::window(#n: 2, r ~ out, r);
         select array::len(out) { 2 => out, _ => never() }
     }"#,
@@ -11430,7 +11430,7 @@ run!(
 run!(
     settle_types_a_name_from_every_member_over_a_parameter,
     r#"{
-        let b = true;
+        let mut b = true;
         let f = |w| {
             let v = select b { true => (`A, true, 5, w), false => (`B, true, "s", w) };
             select v {
@@ -11440,7 +11440,7 @@ run!(
         };
         let r = f(0);
         b <- once(r) ~ false;
-        let out: Array<string> = [];
+        let mut out: Array<string> = [];
         out <- array::window(#n: 2, r ~ out, r);
         select array::len(out) { 2 => out, _ => never() }
     }"#,
@@ -11472,7 +11472,7 @@ run!(
 run!(
     settle_shapes_a_later_written_part_with_the_arms_cells,
     r#"{
-        let z = never();
+        let mut z = never();
         let r = select (z, 0) { ([x, ..], _) => str::len(x), (_, _) => 0 };
         z <- [1];
         r
@@ -11623,7 +11623,7 @@ run!(
 run!(
     pool_composite_beside_an_undecided_cell_takes_the_payload_wildcard,
     r#"{
-        let z = never();
+        let mut z = never();
         let b = 0;
         let v = select b { 0 => `B(z), 1 => `B((true, false)), 2 => `B(`A), _ => `C };
         let r = select v {
@@ -11639,7 +11639,7 @@ run!(
 run!(
     pool_composite_beside_an_annotated_cell_takes_a_catch_all,
     r#"{
-        let z: i64 = never();
+        let mut z: i64 = never();
         let b = 0;
         let v = select b { 0 => `B(z), 1 => `B((true, false)), 2 => `B(`A), _ => `C };
         let r = select v {
@@ -12925,7 +12925,7 @@ run!(variable_met_through_a_callee_declaring_another_tested_at_run_time, r#"{
 }"#, prints("[i64:3, i64:1]"); FuseExpect::Jit);
 
 run!(variable_alone_below_a_reference_tested_at_run_time, r#"{
-    let f = |x: 'a| { let r = &mut x; select *r { `J => 1, _ => 3 } };
+    let f = |x: 'a| { let mut m: 'a = x; let r = &mut m; select *r { `J => 1, _ => 3 } };
     [f(`M), f(`J)]
 }"#, prints("[i64:3, i64:1]"); FuseExpect::None);
 
@@ -13675,7 +13675,7 @@ run!(
 // A write of what the arms leave widens the binding it writes to hold both.
 run!(
     shared_residual_connect_widens_its_target,
-    shared_residual("`A => 1, e => { let q = 1; q <- e; q }"),
+    shared_residual("`A => 1, e => { let mut q = 1; q <- e; q }"),
     prints("i64:1");
     FuseExpect::Jit
 );
@@ -13702,7 +13702,7 @@ run!(
 
 run!(
     shared_residual_declared_target_is_brief,
-    shared_residual("`A => 1, e => { let q: i64 = 1; q <- e; q }"),
+    shared_residual("`A => 1, e => { let mut q: i64 = 1; q <- e; q }"),
     refused("type mismatch i64 does not contain [Error<[Error<[Error<[Error<[Error<[Error<[Error<[Error<[Error<[Error<[Error<[Error<[Error<[Error<[Error<T>, Error<U>]>, Error<[Error<T>, Error<U>, `B]>, `A]>, Error<[Error<[Error<T>, Error<U>]>, Error<[Error<T>, Error<U>, `B]>, `B]>, `A]>, Error<[Error<[Error<[Error<T>, Error<U>]>, Error<[Error<T>, Error<U>, `B]>, `A]>, Error<[Error<[Error<T>, Error<U>]>, Error<[Error<T>, Error<U>, `B]>, `B]>, `B]>, `A]>, Error<[Error<[Error<[Error<[Error<T>, Error<U>]>, Error<[Error<T>, Error<U>, `B]>, `A]>, Error<[Error<…");
     FuseExpect::None
 );
@@ -13719,7 +13719,7 @@ run!(
 
 run!(
     shared_residual_struct_write_widens_its_target,
-    shared_residual("`A => 1, e => { let s = {a: 1, b: 2}; s <- {a: e, b: 2}; 2 }"),
+    shared_residual("`A => 1, e => { let mut s = {a: 1, b: 2}; s <- {a: e, b: 2}; 2 }"),
     prints("i64:1");
     FuseExpect::Jit
 );
@@ -14098,7 +14098,7 @@ run!(
     arm_behind_a_pool_of_two_overlapping_members_is_dead,
     r#"{
         let b = true;
-        let z = never();
+        let mut z = never();
         let v = select b { true => (`A, true, 5, z), false => (`B, true, "s", z) };
         let r = select v {
             (`A, false, _, _) => "f",
@@ -14117,7 +14117,7 @@ run!(
     pool_of_two_overlapping_members_covers_both,
     r#"{
         let b = true;
-        let z = never();
+        let mut z = never();
         let v = select b { true => (`A, true, 5, z), false => (`B, true, "s", z) };
         let r = select v {
             (`A, false, _, _) => "f",
@@ -14164,7 +14164,7 @@ run!(
     arm_over_any_deciding_a_reference_is_refused,
     r#"{
     let f = |x: Any| select x { (r, n) => { *r <- n + 1; 0 }, _ => 0 };
-    let s = "str";
+    let mut s = "str";
     let v: Any = (&mut s, 1);
     f(v)
 }"#,
@@ -14249,7 +14249,7 @@ run!(
     literal_capture_fires_at_each_event_the_literal_takes,
     r#"{
     let n = array::iter([1, 2, 3, 2]);
-    let hits = 0;
+    let mut hits = 0;
     select n {
       t@ 2 => hits <- t ~ hits + 1,
       _ => never()
@@ -14376,7 +14376,7 @@ run!(
     select_over_undecided_collection_app_waits_for_type,
     r#"{
     let id_col = 'c: Collection |x: 'c<'a>| -> 'c<'a> x;
-    let a = never();
+    let mut a = never();
     let m = id_col(a);
     let r = select m { [h, ..] => h, [] => 0 };
     a <- [1, 2];

@@ -6,7 +6,7 @@ use crate::{
     BindId, CompileCtx, Node, NodeView, TypArc,
     effects::LambdaFacts,
     env::{Env, Lexical},
-    expr::{Arg, At, Expr, ExprId, ExprKind, LambdaBody, ModPath},
+    expr::{At, Expr, ExprId, ExprKind, LambdaBody, ModPath},
     fusion,
     ide::ExprTypeSite,
     image::{self, ImageDecoder},
@@ -80,9 +80,6 @@ pub struct DefTable {
     /// that copy as the instance has it. Not imaged: a restored
     /// definition's calls find their instances' types again.
     pub(super) copies: AHashMap<ExprId, Box<[(usize, Type)]>>,
-    /// Which parameters the body's text writes, by position
-    /// ([`Self::written`]): read off the body by its first instance.
-    written: OnceLock<Box<[bool]>>,
     /// Whether each `?` node in the body extends a visibly typed `ErrChain`.
     qop_extends: AHashMap<ExprId, QopExtends>,
     /// The binding each `Ref` in the definition's check names, recorded
@@ -431,25 +428,9 @@ impl DefTable {
             calls_captured,
             captures,
             copies: AHashMap::default(),
-            written: OnceLock::new(),
             qop_extends: AHashMap::default(),
             ref_binds: AHashMap::default(),
         }
-    }
-
-    /// Which of `argspec`'s parameters `body` writes via `<-` or `&mut`.
-    pub(super) fn written(&self, argspec: &[Arg], body: &Expr) -> &[bool] {
-        self.written.get_or_init(|| {
-            let written = crate::node::writes::written_formal_names(argspec, body);
-            argspec
-                .iter()
-                .map(|a| {
-                    let mut hit = false;
-                    a.pattern.with_names(&mut |n| hit |= written.contains(n.as_str()));
-                    hit
-                })
-                .collect()
-        })
     }
 
     /// Every type the table's rows hold but the signatures'.
@@ -917,7 +898,6 @@ impl DefTable {
             calls_captured: self.calls_captured.clone(),
             captures: self.captures.clone(),
             copies,
-            written: self.written.clone(),
             qop_extends: self.qop_extends.clone(),
             ref_binds: self.ref_binds.clone(),
         })

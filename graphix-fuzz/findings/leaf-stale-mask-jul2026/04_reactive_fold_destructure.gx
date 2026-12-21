@@ -5,4 +5,4 @@
 // constant and its init arg only seeds the acc. All four reactive
 // findings in the soak were this shape.
 // schedule-v1: cap=64 events=512; in0=i64:1
-{let v0: i64 = array::fold([(i64:42, false)], in0, |v0, (v1, v2)| v1); let v1 = { last: i64:0, n: i64:0 }; v1 <- in0 ~ { v1 with last: in0, n: v1.n + i64:1 }; let v2 = v1.n * i64:100 + v1.last; (v2 - v0)}
+{let v0: i64 = array::fold([(i64:42, false)], in0, |v0, (v1, v2)| v1); let mut v1 = { last: i64:0, n: i64:0 }; v1 <- in0 ~ { v1 with last: in0, n: v1.n + i64:1 }; let v2 = v1.n * i64:100 + v1.last; (v2 - v0)}

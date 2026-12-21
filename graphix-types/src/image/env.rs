@@ -27,7 +27,7 @@ use triomphe::Arc;
 
 impl Pack for Bind {
     fn encoded_len(&self) -> usize {
-        let Bind { id, typ, doc, scope, name, pos, ori, binder } = self;
+        let Bind { id, typ, doc, scope, name, pos, ori, binder, mutable } = self;
         id.encoded_len()
             + typ.encoded_len()
             + doc.encoded_len()
@@ -36,10 +36,11 @@ impl Pack for Bind {
             + pos_len(pos)
             + origin_len(ori)
             + binder.encoded_len()
+            + mutable.encoded_len()
     }
 
     fn encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
-        let Bind { id, typ, doc, scope, name, pos, ori, binder } = self;
+        let Bind { id, typ, doc, scope, name, pos, ori, binder, mutable } = self;
         id.encode(buf)?;
         typ.encode(buf)?;
         doc.encode(buf)?;
@@ -47,7 +48,8 @@ impl Pack for Bind {
         name.encode(buf)?;
         pos_encode(pos, buf)?;
         origin_encode(ori, buf)?;
-        binder.encode(buf)
+        binder.encode(buf)?;
+        mutable.encode(buf)
     }
 
     fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
@@ -60,6 +62,7 @@ impl Pack for Bind {
             pos: pos_decode(buf)?,
             ori: origin_decode(buf)?,
             binder: Pack::decode(buf)?,
+            mutable: Pack::decode(buf)?,
         })
     }
 }

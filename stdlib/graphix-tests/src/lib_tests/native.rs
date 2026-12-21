@@ -161,7 +161,7 @@ run!(native_structwith_string_field, "#[native]\n{ let s = { name: \"x\", n: i64
 // A connect inside a map callback.
 #[tokio::test]
 async fn native_connect_in_callback_is_error() {
-    let prog = "{ let last = { v: i64:0 }; \
+    let prog = "{ let mut last = { v: i64:0 }; \
                 array::map([1, 2, 3], |x| #[native] { last <- { v: x }; x }); \
                 last.v }";
     // A connect is an effect and refuses emission, so `#[native]` on

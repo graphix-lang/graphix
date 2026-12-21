@@ -15,4 +15,4 @@
 // The alternative was making `&(expr)` illegal, which costs too much
 // concision for a construct UI code reaches for constantly.
 // Documented in book/src/udt/references.md.
-{let a = i64:2; let b = i64:3; let r = &(a + b); a <- i64:10; (a + b, *r)}
+{let mut a = i64:2; let b = i64:3; let r = &(a + b); a <- i64:10; (a + b, *r)}

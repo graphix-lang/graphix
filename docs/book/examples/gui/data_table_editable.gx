@@ -11,9 +11,13 @@ mod icon;
 // user input: Text, Toggle, Combo, Spin. Each cell is published with
 // an #on_write handler so edits round-trip through netidx.
 
-// One host's four cells. A parameter is the cell's state: its
+// One host's four cells. Each mutable local holds the cell's state: its
 // #on_write writes it, and the publish republishes the new value.
 let publish_host = |#name: string, #enabled: bool, #zone: string, #cpu: f64, host: string| {
+    let mut name = name;
+    let mut enabled = enabled;
+    let mut zone = zone;
+    let mut cpu = cpu;
     let base = "/local/graphix/data_table_editable/[host]";
     net::publish(#on_write: |v: string| name <- v, "[base]/name", name);
     net::publish(#on_write: |v: bool| enabled <- v, "[base]/enabled", enabled);
@@ -66,7 +70,7 @@ let make_columns = |raw: Array<string>| array::map(raw, |name| select name {
 let raw_tbl = net::list_table("/local/graphix/data_table_editable")$;
 let tbl = { rows: raw_tbl.rows, columns: make_columns(raw_tbl.columns) };
 
-let selection: Array<string> = [];
+let mut selection: Array<string> = [];
 
 let layout = column(
     #spacing: &12.0,

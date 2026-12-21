@@ -13,9 +13,9 @@ use netidx::{path::Path, publisher::Value};
 use tokio::sync::mpsc;
 
 const TABLE: &str = r#"
-let cond: bool = false;
+let mut cond: bool = false;
 cond <- never(false);
-let n: i64 = 1;
+let mut n: i64 = 1;
 n <- never(1);
 let result = select cond { true => n + i64:1, false => n + i64:42 }
 "#;

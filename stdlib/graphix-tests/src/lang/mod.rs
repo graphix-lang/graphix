@@ -34,6 +34,7 @@ mod interfaces;
 mod lists;
 mod maps;
 mod modules;
+mod mutability;
 mod on_blocks;
 mod organic_deltas;
 mod orphans;

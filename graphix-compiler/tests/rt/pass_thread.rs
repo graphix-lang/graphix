@@ -73,7 +73,7 @@ async fn every_pass_runs_on_one_thread() -> Result<()> {
     gx.with_ctx(|ctx| ctx.register_builtin::<PassThread>()).await??;
     let c = gx
         .compile(literal!(
-            "let n = 0;\n\
+            "let mut n = 0;\n\
              n <- select n { k if k < 2000 => k + 1, _ => never() };\n\
              let f = |x: i64| -> i64 'test_pass_thread;\n\
              f(n)"

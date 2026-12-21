@@ -10,6 +10,6 @@
 let f2 = |v12: bool| -> i64 cast<i64>(z32:-1000)$
 // file-v1: m2.gx
 use super::{m1};
-let k2: bool = true;
+let mut k2: bool = true;
 let rk2: &mut bool = &mut k2;
 let f0 = |v14: u8| -> i64 m1::f2(k2)

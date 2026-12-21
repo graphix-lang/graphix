@@ -207,8 +207,8 @@ val browser: fn(
 <h3 id="basic-usage"><a class="header" href="#basic-usage">Basic Usage</a></h3>
 <pre><code class="language-graphix">use tui::{Size, block::block, browser::browser};
 
-let selected_path: [string, null] = never();
-let size: Size = never();
+let mut selected_path: [string, null] = never();
+let mut size: Size = never();
 
 block(
     #border: &amp;`None,
@@ -230,11 +230,11 @@ block(
   input_handler::{Event, input_handler, on_press}
 };
 
-let path = "/";
-let selected_path: [string, null] = never();
-let selected_row: [string, null] = never();
-let cursor: MoveCursor = never();
-let size: Size = never();
+let mut path = "/";
+let mut selected_path: [string, null] = never();
+let mut selected_row: [string, null] = never();
+let mut cursor: MoveCursor = never();
+let mut size: Size = never();
 
 let handle_event = |e: Event| on_press(e, |k| on k {
     select k.code {
@@ -274,13 +274,13 @@ title.</p>
   input_handler::{Event, KeyCode, input_handler, on_press}
 };
 
-let path = "/";
-let command_error = "";
-let selected_path: [string, null] = never();
-let selected_row: [string, null] = never();
-let cursor: MoveCursor = never();
-let command_mode = false;
-let command = "";
+let mut path = "/";
+let mut command_error = "";
+let mut selected_path: [string, null] = never();
+let mut selected_row: [string, null] = never();
+let mut cursor: MoveCursor = never();
+let mut command_mode = false;
+let mut command = "";
 
 let run_command = |c: string, path: string| {
     catch(e) command_error &lt;- "[(e.0).error]";
@@ -355,7 +355,7 @@ let handle_event = |e: Event| on_press(e, |k| on k {
     }
 });
 
-let size: Size = never();
+let mut size: Size = never();
 
 let browser = browser(
     #cursor,

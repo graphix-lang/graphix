@@ -74,7 +74,7 @@ run!(pack_stream_tcp, r#"{
     use sys::io::{Read, Write};
     use sys::tcp::Socket;
     type Msg = {age: i64, name: string};
-    let server: sys::tcp::TcpStream = never();
+    let mut server: sys::tcp::TcpStream = never();
     let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| server <- c)?;
     let addr = sys::tcp::server_addr(srv);
     let client = sys::tcp::connect(addr)?;
@@ -100,7 +100,7 @@ macro_rules! reader_error {
         run!(
             $name,
             concat!(
-                "{\n  let errors: Error<Any> = never();\n  catch(e) errors <- e;\n  ",
+                "{\n  let mut errors: Error<Any> = never();\n  catch(e) errors <- e;\n  ",
                 $read,
                 ";\n  \"[errors]\"\n}"
             ),

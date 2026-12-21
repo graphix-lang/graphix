@@ -191,7 +191,7 @@ or `let rec` of a lambda (`let f = |..| ..`, `let f = c ~ |..| ..`), a
 `let` alias of a generic name (`let g = f`, `let g = c ~ f`), a `val`, or
 a trait method. Anywhere else — a lambda inside a struct or tuple literal,
 an element of a collection, a callback's result, a field of a call's
-result, an argument, a reference (`&f`), or a written binding (`f <- ..`)
+result, an argument, a reference (`&f`), or a mutable binding (`let mut f = ..`)
 — it is one monomorphic instance, which its uses decide between them. An
 unnamed lambda cannot declare type variables (`'a`) or trait parameter
 bounds; bind it with `let` first. Here `g` is one instance of `f` returned

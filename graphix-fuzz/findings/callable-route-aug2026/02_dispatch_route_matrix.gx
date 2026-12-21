@@ -9,7 +9,7 @@
 { let o = m0::observe; o }
 // file-v1: m0.gx
 type St = { value: i64, cursor: i64 };
-let state: St = { value: 0, cursor: 0 };
+let mut state: St = { value: 0, cursor: 0 };
 let inner = |st: &mut St, x: i64| -> null select x {
   0 => null,
   n => { let s = n ~ *st; *st <- { value: s.value + n, cursor: s.cursor + 1 }; null }

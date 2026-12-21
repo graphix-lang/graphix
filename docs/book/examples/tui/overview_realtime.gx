@@ -11,7 +11,7 @@ use sys::{net, time};
 // anything outside [0, 1] and warns).
 let tick = time::timer(duration:1.s, true);
 let t = cast<f64>(count(tick))$;
-let temp_source = 50.0;
+let mut temp_source = 50.0;
 temp_source <- tick ~ 50.0 + 25.0 * math::sin(t / 5.0);
 net::publish("/local/graphix/overview_realtime/temperature", temp_source);
 

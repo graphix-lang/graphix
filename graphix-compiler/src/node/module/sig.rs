@@ -1850,6 +1850,7 @@ pub fn check_script_sig(
                         pos: name.pos_or(si.pos),
                         ori: si.ori.clone(),
                         binder: None,
+                        mutable: false,
                     };
                     let link = SigImplLink {
                         scope: scope.clone(),

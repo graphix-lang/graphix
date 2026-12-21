@@ -12,14 +12,14 @@ use common::repl;
 /// select's and `late` in one after it. The clock starts once every input
 /// is in.
 const INPUT: &str = "\
-let go: i64 = never();
+let mut go: i64 = never();
 let clk = array::iter(go ~ array::init(10, |i| i));
-let n = 0;
+let mut n = 0;
 n <- filter(clk, |c| c % 2 == 0) ~ (n + 1);
-let sel = 0;
+let mut sel = 0;
 sel <- filter(clk, |c| c % 4 == 1) ~ (1 - sel);
 let k = 0;
-let hh: fn(y: i64) -> i64 = never();
+let mut hh: fn(y: i64) -> i64 = never();
 let d = select k { 0 => hh(1), _ => -1 };
 let f = count(d);
 let mk = |x: i64| |y: i64| { let z = y; x };

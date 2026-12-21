@@ -73,7 +73,7 @@
 // covers the `?`, so it should receive the error), so this likely wants
 // a fix on the canonical side — worth Eric's confirmation.
 {
-  let n = i64:0;
+  let mut n = i64:0;
   catch(e) n <- count(e);
   let rec go = |i: i64, acc: i64| -> i64 select i {
     i64:0 => acc,

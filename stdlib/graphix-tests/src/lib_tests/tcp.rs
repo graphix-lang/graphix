@@ -13,7 +13,7 @@ use netidx::subscriber::Value;
 // A server hands its handler the stream of a connection made to it.
 const TCP_CONNECT_ACCEPT: &str = r#"
 {
-  let server: sys::tcp::TcpStream = never();
+  let mut server: sys::tcp::TcpStream = never();
   let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| server <- c)?;
   let addr = sys::tcp::server_addr(srv);
   let client = sys::tcp::connect(addr)?;
@@ -54,12 +54,12 @@ run!(tcp_serve_bound_address, TCP_SERVE_BOUND_ADDRESS, |v: Result<&Value>| {
 const TCP_READ_ACROSS_SLEEP: &str = r#"
 {
   use sys::io::{Read, Write};
-  let server: sys::tcp::TcpStream = never();
+  let mut server: sys::tcp::TcpStream = never();
   let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| server <- c)?;
   let addr = sys::tcp::server_addr(srv);
   let client = sys::tcp::connect(addr)?;
   let w1 = Write::write_exact(server, buffer::from_string("hello"))?;
-  let is_on = true;
+  let mut is_on = true;
   is_on <- w1 ~ false;
   let later = select is_on { false => is_on ~ server, true => never() };
   let w2 = Write::write_exact(later, buffer::from_string("0123456789"))?;
@@ -77,7 +77,7 @@ run!(tcp_read_across_sleep, TCP_READ_ACROSS_SLEEP, |v: Result<&Value>| {
 const TCP_WRITE_READ: &str = r#"
 {
   use sys::io::{Read, Write};
-  let server: sys::tcp::TcpStream = never();
+  let mut server: sys::tcp::TcpStream = never();
   let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| server <- c)?;
   let addr = sys::tcp::server_addr(srv);
   let client = sys::tcp::connect(addr)?;
@@ -94,7 +94,7 @@ run!(tcp_write_read, TCP_WRITE_READ, |v: Result<&Value>| {
 const TCP_WRITE_EXACT: &str = r#"
 {
   use sys::io::{Read, Write};
-  let server: sys::tcp::TcpStream = never();
+  let mut server: sys::tcp::TcpStream = never();
   let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| server <- c)?;
   let addr = sys::tcp::server_addr(srv);
   let client = sys::tcp::connect(addr)?;
@@ -111,7 +111,7 @@ run!(tcp_write_exact, TCP_WRITE_EXACT, |v: Result<&Value>| {
 const TCP_READ_EXACT: &str = r#"
 {
   use sys::io::{Read, Write};
-  let server: sys::tcp::TcpStream = never();
+  let mut server: sys::tcp::TcpStream = never();
   let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| server <- c)?;
   let addr = sys::tcp::server_addr(srv);
   let client = sys::tcp::connect(addr)?;
@@ -128,7 +128,7 @@ run!(tcp_read_exact, TCP_READ_EXACT, |v: Result<&Value>| {
 const TCP_SHUTDOWN: &str = r#"
 {
   use sys::tcp::Socket;
-  let server: sys::tcp::TcpStream = never();
+  let mut server: sys::tcp::TcpStream = never();
   let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| server <- c)?;
   let addr = sys::tcp::server_addr(srv);
   let client = sys::tcp::connect(addr)?;
@@ -144,7 +144,7 @@ run!(tcp_shutdown, TCP_SHUTDOWN, |v: Result<&Value>| {
 const TCP_PEER_ADDR: &str = r#"
 {
   use sys::tcp::Socket;
-  let server: sys::tcp::TcpStream = never();
+  let mut server: sys::tcp::TcpStream = never();
   let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| server <- c)?;
   let addr = sys::tcp::server_addr(srv);
   let client = sys::tcp::connect(addr)?;
@@ -160,7 +160,7 @@ run!(tcp_peer_addr, TCP_PEER_ADDR, |v: Result<&Value>| {
 const TCP_LOCAL_ADDR: &str = r#"
 {
   use sys::tcp::Socket;
-  let server: sys::tcp::TcpStream = never();
+  let mut server: sys::tcp::TcpStream = never();
   let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| server <- c)?;
   let addr = sys::tcp::server_addr(srv);
   let client = sys::tcp::connect(addr)?;
@@ -176,7 +176,7 @@ run!(tcp_local_addr, TCP_LOCAL_ADDR, |v: Result<&Value>| {
 const TCP_WRITE_RETURNS_LEN: &str = r#"
 {
   use sys::io::Write;
-  let server: sys::tcp::TcpStream = never();
+  let mut server: sys::tcp::TcpStream = never();
   let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| server <- c)?;
   let addr = sys::tcp::server_addr(srv);
   let client = sys::tcp::connect(addr)?;
@@ -193,16 +193,16 @@ run!(tcp_write_returns_len, TCP_WRITE_RETURNS_LEN, |v: Result<&Value>| {
 // is refused.
 const TCP_SERVE_DELETED: &str = r#"
 {
-  let addrs = ["127.0.0.1:0"];
+  let mut addrs = ["127.0.0.1:0"];
   let las = array::map(addrs, |a| {
     let srv = sys::tcp::serve(#addr: a, #handler: |c: sys::tcp::TcpStream| c ~ never())?;
     sys::tcp::server_addr(srv)
   });
-  let first = never();
+  let mut first = never();
   first <- once(las[0]$);
   addrs <- first ~ [];
   let settled = sys::time::after_idle(duration:300.ms, array::len(las));
-  let attempt = never();
+  let mut attempt = never();
   attempt <- settled ~ 0;
   let refused = is_err(sys::tcp::connect(attempt ~ first));
   let missed = filter(refused, |r| !r);
@@ -222,7 +222,7 @@ const TCP_CONNECT_RETRY: &str = r#"
 {
   let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| c ~ never())?;
   let first = once(sys::tcp::server_addr(srv));
-  let attempt = never();
+  let mut attempt = never();
   attempt <- sys::time::after_idle(duration:50.ms, first ~ 0);
   let refused = is_err(sys::tcp::connect(attempt ~ first));
   let missed = filter(refused, |r| !r);
@@ -245,7 +245,7 @@ const TCP_SERVE_AN_INSTANCE_A_CONNECTION: &str = r#"
 {
   use sys::io::{Read, Write, Lines, Close};
   let counting = |c: sys::tcp::TcpStream| {
-    let n = 0;
+    let mut n = 0;
     seqq let line = Lines::lines(c)$ {
       n <- n + 1;
       select line {
@@ -325,7 +325,7 @@ run!(tcp_serve_raising_handler, TCP_SERVE_RAISING_HANDLER,
 const TCP_SERVE_CLOSED_STREAM_ENDS_ITS_INSTANCE: &str = r#"
 {
   use sys::io::{Read, Write, Close};
-  let ticks = 0;
+  let mut ticks = 0;
   let handler = |c: sys::tcp::TcpStream| {
     let t = sys::time::timer(c ~ duration:20.ms, true);
     ticks <- t ~ ticks + 1;
@@ -350,8 +350,8 @@ run!(tcp_serve_closed_stream_ends_its_instance, TCP_SERVE_CLOSED_STREAM_ENDS_ITS
 const TCP_SERVE_HANDED_ON_STREAM: &str = r#"
 {
   use sys::io::{Read, Write, Close};
-  let ticks = 0;
-  let handed: sys::tcp::TcpStream = never();
+  let mut ticks = 0;
+  let mut handed: sys::tcp::TcpStream = never();
   let handler = |c: sys::tcp::TcpStream| {
     let t = sys::time::timer(c ~ duration:20.ms, true);
     ticks <- t ~ ticks + 1;
@@ -374,7 +374,7 @@ run!(tcp_serve_handed_on_stream, TCP_SERVE_HANDED_ON_STREAM,
 const TCP_SERVE_MAX_CONNECTIONS: &str = r#"
 {
   use sys::io::{Read, Write, Close};
-  let order: Array<string> = [];
+  let mut order: Array<string> = [];
   let handler = |c: sys::tcp::TcpStream| {
     let asked = select Read::read(c, u64:16)$ { `Eof => "<eof>", b => buffer::to_string_lossy(b) };
     order <- asked ~ array::push(order, asked);
@@ -400,11 +400,11 @@ const TCP_CONNECT_IS_NOT_ANSWERED_AFTER_A_SLEEP: &str = r#"
 {
   let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| sys::io::Close::close(c)$)?;
   let addr = sys::tcp::server_addr(srv);
-  let is_on = true;
+  let mut is_on = true;
   is_on <- addr ~ false;
   is_on <- is_on ~ select is_on { false => true, true => never() };
   let client = select is_on { true => sys::tcp::connect(addr)?, false => never() };
-  let answered = false;
+  let mut answered = false;
   answered <- client ~ true;
   let settled = sys::time::after_idle(duration: 80.ms, filter(is_on, |o| o));
   settled ~ answered
@@ -423,8 +423,8 @@ run!(
 const TCP_SERVE_WAKE_EMITS_MOVED_NOT_FIRED: &str = r#"
 {
   use sys::io::{Read, Write, Close};
-  let phase = 0;
-  let hits = 0;
+  let mut phase = 0;
+  let mut hits = 0;
   let srv = select phase != 1 {
     true => {
       let s = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| {
@@ -466,7 +466,7 @@ const READ_SITE_DOES_NOT_BLOCK_OTHER_STREAM: &str = r#"
   })$;
   let a = sys::tcp::connect(sys::tcp::server_addr(quiet_srv))$;
   let b = sys::tcp::connect(a ~ sys::tcp::server_addr(ready_srv))$;
-  let step = 0;
+  let mut step = 0;
   step <- a ~ 1;
   step <- b ~ 2;
   let s: sys::tcp::TcpStream = select step { 1 => a, 2 => b, _ => never() };
@@ -493,7 +493,7 @@ run!(
 const SAME_CYCLE_WRITES_BEFORE_CLOSE_DELIVER_ALL_BYTES: &str = r#"
 {
   use sys::io::{Read, Write, Close};
-  let received: Array<string> = [];
+  let mut received: Array<string> = [];
   let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| {
     let body = Read::read_all_str(c)$;
     received <- body ~ array::push(received, body);

@@ -136,14 +136,14 @@ let y = a + 1;
 let arr = [];
 let arr_b = any(arr, [1]);
 let arr_y = #[native] array::map(arr_b, |n| n + 1);
-let s = "hello";
+let mut s = "hello";
 let rs = &mut s;
-let n = 1;
+let mut n = 1;
 let rn = &n;
 let rn_narrow: &i64 = &mut n;
-let mut_n = 2;
+let mut mut_n = 2;
 let p = &mut mut_n;
-let u: [i64, string] = 1;
+let mut u: [i64, string] = 1;
 let p_union_mut: &mut [i64, string] = &mut u;
 let p_union_shared: &[i64, string] = &u;
 let trigger = 0;
@@ -309,11 +309,11 @@ async fn admits_rejects_write_violating_narrower_joined_module_binding() -> Resu
 #[tokio::test(flavor = "multi_thread")]
 async fn set_deref_place_patch_validated_at_delivery_against_queued_root() -> Result<()> {
     const PROG: &str = r#"
-let st: { x: i64 } = never();
+let mut st: { x: i64 } = never();
 let rst = &mut st.x;
-let arr: Array<i64> = [];
+let mut arr: Array<i64> = [];
 let rarr = &mut arr[0];
-let u: [{ a: i64 }, { a: string }] = { a: "init" };
+let mut u: [{ a: i64 }, { a: string }] = { a: "init" };
 let ru = &mut u.a;
 let sum = #[native] (st.x + array::fold(arr, 0, |acc, v| acc + v));
 (st, arr, u, sum)
@@ -719,7 +719,7 @@ async fn debugger_rejects_oversized_line_and_bounds_stalled_client_queue() -> Re
 
     // Subcase 2: stalled non-reading peer watching a tight counter is bounded and evicted
     const COUNTER: &str =
-        "let n = 0;\nn <- select n { k if k < 5000 => k + 1, _ => never() };\nn";
+        "let mut n = 0;\nn <- select n { k if k < 5000 => k + 1, _ => never() };\nn";
     let rt2 = start_with([], COUNTER, Mode::Interp, |_| {}).await?;
     let (mut stalled_io, server_stalled) = tokio::io::duplex(256);
     let dbg2 = rt2.debugger.clone();
@@ -754,13 +754,13 @@ async fn debugger_why_diamond_dag_is_linear() -> Result<()> {
     for k in 1..=20 {
         let p = k - 1;
         prog.push_str(&format!(
-            "let a{k} = a{p} + b{p}; a{k} <- never(); let b{k} = a{p} - b{p}; b{k} <- never();\n"
+            "let mut a{k} = a{p} + b{p}; a{k} <- never(); let mut b{k} = a{p} - b{p}; b{k} <- never();\n"
         ));
     }
     prog.push_str(
         "let cyc_out = {\n\
            let cu: i64 = never();\n\
-           let cf: fn() -> i64 = || cu;\n\
+           let mut cf: fn() -> i64 = || cu;\n\
            let cyc_a = cf();\n\
            let cyc_b = cyc_a ~ 1;\n\
            cf <- || cyc_b;\n\

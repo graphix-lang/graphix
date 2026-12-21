@@ -52,14 +52,14 @@ const FOLD_INIT_ANNOTATED: &str = r#"{
 // says the same.
 const WRITER_WIDER_THAN_FIRST: &str = r#"{
   let n: [i64, null] = null;
-  let x = never();
+  let mut x = never();
   x <- 1;
   x <- n;
   select x { null as _ => 0, v => v }
 }"#;
 const WRITER_TARGET_DECLARED: &str = r#"{
   let n: [i64, null] = null;
-  let x: [i64, null] = never();
+  let mut x: [i64, null] = never();
   x <- 1;
   x <- n;
   select x { null as _ => 0, v => v }
@@ -145,7 +145,7 @@ const RAISE_OVER_AN_OPEN_OPERAND: &str = r#"{
 /// A writer wider than a `let`'s initializer widens the let: it holds both.
 const WRITER_WIDER_THAN_INITIALIZER: &str = r#"{
     let y = 1;
-    let x = y + 1;
+    let mut x = y + 1;
     x <- "s";
     x
 }"#;
@@ -153,21 +153,21 @@ const WRITER_WIDER_THAN_INITIALIZER: &str = r#"{
 /// A writer wider than a declared type variable: no declaration widens
 /// it, so none is offered.
 const WRITER_WIDER_THAN_TVAR: &str = r#"{
-    let f = 'a: Number |x: 'a| -> 'a { x <- "s"; x };
+    let f = 'a: Number |x: 'a| -> 'a { let mut x: 'a = x; x <- "s"; x };
     f(1)
 }"#;
 
 /// A name a destructuring let binds takes every write: arithmetic over the
 /// widened name is refused.
 const WRITER_WIDER_THAN_A_PATTERN_NAME: &str = r#"{
-    let (a, b) = (1, 2);
+    let mut (a, b) = (1, 2);
     a <- "s";
     a + b
 }"#;
 
 /// A pattern type that holds the write checks.
 const WRITER_PATTERN_DECLARED: &str = r#"{
-    let (a, b): ([i64, string], i64) = (1, 2);
+    let mut (a, b): ([i64, string], i64) = (1, 2);
     a <- "s";
     b
 }"#;
@@ -323,7 +323,7 @@ async fn unread_select_and_bottom_default_inference() -> Result<()> {
         // Block-wrapping an unread select scrutinee stays bottom rather than
         // feeding a propagated arm demand back into the select.
         r#"{
-            let n = 0;
+            let mut n = 0;
             let _ = {
                 catch(e) n <- e ~ 1;
                 let x = { let tmp = error(`Oops)?; tmp };
@@ -333,7 +333,7 @@ async fn unread_select_and_bottom_default_inference() -> Result<()> {
         }"#,
         // Same unread scrutinee without block-wrapping agrees.
         r#"{
-            let n = 0;
+            let mut n = 0;
             let _ = {
                 catch(e) n <- e ~ 1;
                 let x = error(`Oops)?;
@@ -387,7 +387,7 @@ async fn cyclic_select_shared_ref_union_place_held_and_source_reentry_cap() -> R
 {
     // Uncovered re-entrant lower bound into a select scrutinee must be refused.
     let uncovered = r#"{
-        let a = { let f = |#d = [1, 2], z: i64| d; f(0) };
+        let mut a = { let f = |#d = [1, 2], z: i64| d; f(0) };
         select a { [x, ..] => { a <- x; x }, [] => 0 }
     }"#;
     let err = eval_modes(uncovered, crate::TEST_REGISTER)
@@ -399,7 +399,7 @@ async fn cyclic_select_shared_ref_union_place_held_and_source_reentry_cap() -> R
         // Covered re-entrant lower bound into a select scrutinee runs cleanly.
         (
             r#"{
-                let a = { let f = |#d = [1, 2], z: i64| d; f(0) };
+                let mut a = { let f = |#d = [1, 2], z: i64| d; f(0) };
                 select a { [x, y, tl..] => { a <- x; x + y }, _ => never() }
             }"#,
             Value::I64(3),
@@ -457,7 +457,7 @@ async fn cyclic_select_shared_ref_union_place_held_and_source_reentry_cap() -> R
                     } + zam;
                     let fs = [f, g, h];
                     let w = |_: i64| fs;
-                    let cur = never();
+                    let mut cur = never();
                     cur <- array::iter(w(0));
                     array::group(cur(1), |n, _| n == 3)
                 };
@@ -519,8 +519,8 @@ async fn statement_order_and_monotonicity_pins() -> Result<()> {
 
     // Union choice over an open element refuses in both connect/call orders.
     for src in [
-        r#"{ let f = 'a: [Array<i64>, 'b] |v: 'a, w: 'b| v; let z = never(); let r = f([z], ["s"]); z <- true; r }"#,
-        r#"{ let f = 'a: [Array<i64>, 'b] |v: 'a, w: 'b| v; let z = never(); z <- true; let r = f([z], ["s"]); r }"#,
+        r#"{ let f = 'a: [Array<i64>, 'b] |v: 'a, w: 'b| v; let mut z = never(); let r = f([z], ["s"]); z <- true; r }"#,
+        r#"{ let f = 'a: [Array<i64>, 'b] |v: 'a, w: 'b| v; let mut z = never(); z <- true; let r = f([z], ["s"]); r }"#,
     ] {
         let err = eval_modes(src, crate::TEST_REGISTER)
             .await?
@@ -534,8 +534,8 @@ async fn statement_order_and_monotonicity_pins() -> Result<()> {
 
     // Type-directed feeder fixes before its consumer in both let orders.
     for src in [
-        r#"{ let y = never(); let x = json::read("1")$; let r = select y { i64 as n => 0, string as s => 1 }; let a: i64 = x; y <- x; r }"#,
-        r#"{ let x = json::read("1")$; let y = never(); let r = select y { i64 as n => 0, string as s => 1 }; let a: i64 = x; y <- x; r }"#,
+        r#"{ let mut y = never(); let x = json::read("1")$; let r = select y { i64 as n => 0, string as s => 1 }; let a: i64 = x; y <- x; r }"#,
+        r#"{ let x = json::read("1")$; let mut y = never(); let r = select y { i64 as n => 0, string as s => 1 }; let a: i64 = x; y <- x; r }"#,
     ] {
         let err = eval_modes(src, crate::TEST_REGISTER)
             .await?
@@ -545,9 +545,9 @@ async fn statement_order_and_monotonicity_pins() -> Result<()> {
 
     // Unannotated empty cells are bottom regardless of sibling writes.
     for src in [
-        r#"{ let v = never(); let c = never(); c <- v; let p: i64 = c; let q: string = v; 0 }"#,
-        r#"{ let v = never(); let c = never(); c <- v; c <- 1; let p: i64 = c; let q: string = v; 0 }"#,
-        r#"{ let v = never(); let c = never(); c <- v; c <- 1; c <- json::read("1")$; let p: i64 = c; let q: string = v; 0 }"#,
+        r#"{ let v = never(); let mut c = never(); c <- v; let p: i64 = c; let q: string = v; 0 }"#,
+        r#"{ let v = never(); let mut c = never(); c <- v; c <- 1; let p: i64 = c; let q: string = v; 0 }"#,
+        r#"{ let v = never(); let mut c = never(); c <- v; c <- 1; c <- json::read("1")$; let p: i64 = c; let q: string = v; 0 }"#,
     ] {
         let v =
             eval_modes(src, crate::TEST_REGISTER).await?.map_err(anyhow::Error::msg)?;

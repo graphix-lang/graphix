@@ -1,6 +1,5 @@
 mod defaults;
 mod dispatch;
-mod escape;
 mod feeds;
 mod image;
 mod resolve;
@@ -8,7 +7,6 @@ mod resolve;
 mod test;
 
 pub(crate) use dispatch::CallNode;
-pub(crate) use escape::carried_out;
 pub(crate) use feeds::{Feeds, QuietAtRoot, publish_production};
 pub(crate) use image::{ImagedRefs, InstanceRefs, InstanceRefsTable};
 
@@ -21,7 +19,7 @@ use super::{
 };
 use crate::{
     Apply, ApplyView, BindId, CFlag, CompileCtx, ExecCtx, LambdaId, LambdaInstanceId,
-    Node, NodeView, Refs, Scope, StaticHold, TagValue, TypArc, bailat,
+    Node, NodeView, Refs, Scope, TagValue, TypArc, bailat,
     cost::ForkSite,
     env::{KeptView, LoadToken},
     explain::{self, Because, Explain, Note, Reached},
@@ -356,12 +354,9 @@ pub struct CallSite {
     /// its first update leaves imaged are held after it.
     decoded: bool,
     pub(crate) fork: ForkSite,
-    /// The bindings this call bound statically, its function's and its
-    /// fn-typed arguments', and, for an imaged callee, its whole tree's.
-    static_holds: SmallVec<[StaticHold; 1]>,
-    /// Fn-typed argument bindings held by the current dynamic bind, released
-    /// when the bind is cleared or replaced.
-    bind_holds: SmallVec<[StaticHold; 1]>,
+    /// The bindings this call resolved statically, carried into fused
+    /// kernels so the debugger's `why` reaches through inlined calls.
+    resolved_callees: SmallVec<[BindId; 1]>,
     /// The dynamic module loads the bound callee depends on and the
     /// readers registered on their retirement variables, if any.
     load_watch: Option<Box<SmallVec<[LoadWatch; 1]>>>,
@@ -420,7 +415,7 @@ pub(crate) fn static_builtin<'a>(
     cs: &CallSite,
 ) -> Option<&'a ArcStr> {
     let NodeView::Ref(r) = cs.fnode().view() else { return None };
-    if ctx.rebinds(r.id) {
+    if ctx.var_written(r.id) {
         return None;
     }
     if let Some(d) = ctx
@@ -471,8 +466,7 @@ impl CallSite {
             copies: None,
             decoded: false,
             fork: ForkSite::default(),
-            static_holds: SmallVec::new(),
-            bind_holds: SmallVec::new(),
+            resolved_callees: SmallVec::new(),
             callee_refs: OnceLock::new(),
         }
     }
@@ -503,17 +497,10 @@ impl CallSite {
         }
     }
 
-    /// Hold `id`, a binding this call binds statically.
-    pub(super) fn hold_static(&mut self, ctx: &CompileCtx, id: BindId) {
-        if !self.static_holds.iter().any(|h| h.id == id) {
-            self.static_holds.push(ctx.hold_static(id, &self.spec))
-        }
-    }
-
-    /// Hold `id`, a fn-typed argument binding held by the active dynamic bind.
-    fn hold_bind(&mut self, ctx: &CompileCtx, id: BindId) {
-        if !self.bind_holds.iter().any(|h| h.id == id) {
-            self.bind_holds.push(ctx.hold_static(id, &self.spec))
+    /// Record `id`, a binding this call resolved statically.
+    pub(super) fn record_resolved_callee(&mut self, id: BindId) {
+        if !self.resolved_callees.contains(&id) {
+            self.resolved_callees.push(id)
         }
     }
 
@@ -853,8 +840,7 @@ impl CallSite {
                     (ApplyView::Lambda(_), None)
                         if super::wake::external_refs()
                             && refs.seek.is_none()
-                            && refs.static_holds.is_none()
-                            && refs.holders.is_none() =>
+                            && refs.inlined_callees.is_none() =>
                     {
                         let free =
                             self.callee_refs.get_or_init(|| collect_callee_refs(fun));
@@ -871,8 +857,7 @@ impl CallSite {
                 imaged.flat(*instance).add_to(refs);
             }
         }
-        refs.static_holds(&self.static_holds);
-        refs.static_holds(&self.bind_holds);
+        refs.inlined_callees(&self.resolved_callees);
         self.fnode.refs(refs);
         for arg in self.args.values() {
             refs.bound.insert(arg.id);

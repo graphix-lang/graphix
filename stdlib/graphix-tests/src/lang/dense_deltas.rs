@@ -212,7 +212,7 @@ pub(super) async fn run_delta_fused_with(
 
 // A constant print message fires once in both engines.
 const PRINT_CONST_ONCE: &str = r#"{
-  let n = 0;
+  let mut n = 0;
   select n { x if x < 5 => n <- (x ~ n) + 1, _ => never() };
   let r = { println("A"); n };
   r
@@ -230,7 +230,7 @@ modes!(print_const_once);
 // A callback's print fires once per element, not per kernel invocation.
 // The slots print unordered.
 const PRINT_HOF_ONCE: &str = r#"{
-  let n = 0;
+  let mut n = 0;
   select n { x if x < 3 => n <- (x ~ n) + 1, _ => never() };
   let a = [i64:1, i64:2];
   let r = { let m = array::map(a, |x| { println("@P[x]"); x * i64:2 }); (n, array::len(m)) };
@@ -256,7 +256,7 @@ modes!(print_hof_once);
 // A bottomed builtin arg bottoms the invocation: epochs give
 // [1, 9] and the bottoming third epoch emits nothing.
 const BOTTOM_PROPAGATES: &str = r#"{
-  let ep = 0;
+  let mut ep = 0;
   ep <- select ep { n if n < 2 => n + 1, _ => never() };
   let in0 = select ep { 2 => i64:1, _ => i64:0 };
   let in1 = select ep { 1 => true, _ => false };
@@ -277,11 +277,11 @@ modes!(builtin_bottom_propagates);
 // returns, which fires the call. Each delivery of the function fires the
 // call too, the select's re-emission of `g` at ep 1 included: [0, 0, 14].
 const CALLEE_BACK_FROM_BOTTOM: &str = r#"{
-  let ep = 0;
+  let mut ep = 0;
   ep <- select ep { n if n < 4 => n + 1, _ => never() };
   let g = |n: i64| n * 2;
   let cb: [fn(n: i64) -> i64, null] = select ep { 2 | 3 => null, _ => g };
-  let x = 0;
+  let mut x = 0;
   x <- select ep { 2 => 7, _ => never() };
   let f = |cb: [fn(n: i64) -> i64, null], x| cb$(x);
   f(cb, x)
@@ -300,7 +300,7 @@ modes!(callee_back_from_bottom);
 // when the function returns: the call stays bottom, never `[null]`.
 const CALLEE_BACK_ARG_STILL_BOTTOM: &str = r#"{
   let c = array::iter([0, 1, 2, 3]);
-  let k = 5;
+  let mut k = 5;
   k <- select c { 0 => 0, _ => never() };
   let y = select k { 0 => never(), k => k };
   let f = |b: i64| [b];
@@ -321,10 +321,10 @@ modes!(callee_back_arg_still_bottom);
 // `a` fired meanwhile, so the new callee's sample on it has nothing to
 // take and the call stays bottom after the return.
 const CALLEE_BACK_FRESH_INNER_CALLEE: &str = r#"{
-  let a = 0;
-  let which = 0;
+  let mut a = 0;
+  let mut which = 0;
   let gd = select which { 0 => |x| x - 100, _ => |x| a ~ x };
-  let n = 0;
+  let mut n = 0;
   n <- select n { k if k < 8 => k + 1, _ => never() };
   a <- select n { 4 => 7, _ => never() };
   which <- select n { 4 => 1, _ => never() };
@@ -349,13 +349,13 @@ modes!(callee_back_fresh_inner_callee_is_owed_nothing);
 fn callee_pauses_program(call: &str) -> String {
     format!(
         r#"{{
-  let ep = 0;
+  let mut ep = 0;
   ep <- select ep {{ n if n < 6 => n + 1, _ => never() }};
-  let in0 = 1;
+  let mut in0 = 1;
   in0 <- select ep {{ 2 => 2, 4 => 3, _ => never() }};
-  let in1 = 0;
+  let mut in1 = 0;
   in1 <- select ep {{ 1 => 1, 3 => 0, _ => never() }};
-  let f = |x: i64| -> i64 {{ let c = 0; c <- x ~ c + 1; x + c * 1000 }};
+  let f = |x: i64| -> i64 {{ let mut c = 0; c <- x ~ c + 1; x + c * 1000 }};
   {call}
 }}"#
     )
@@ -382,27 +382,27 @@ modes!(callee_back_from_bottom_resumes_quietly);
 // written, and a write after its arm wakes goes where the reference
 // points now.
 const MOVING_REFERENCE_WRITES_ONCE: &str = r#"{
-  let ep = 0;
+  let mut ep = 0;
   ep <- select ep { n if n < 6 => n + 1, _ => never() };
-  let a = [1, 2, 3];
-  let i = 0;
+  let mut a = [1, 2, 3];
+  let mut i = 0;
   let ra = &mut a[i];
-  let x = 1;
-  let y = 2;
-  let c = false;
+  let mut x = 1;
+  let mut y = 2;
+  let mut c = false;
   let rx = select c { false => &mut x, true => &mut y };
-  let v = never();
+  let mut v = never();
   v <- select ep { 1 => 99, _ => never() };
   *ra <- v;
   *rx <- v;
   i <- select ep { 3 => 2, _ => never() };
   c <- select ep { 3 => true, _ => never() };
-  let rows = [1, 2, 3];
-  let in0 = 0;
+  let mut rows = [1, 2, 3];
+  let mut in0 = 0;
   in0 <- select ep { 1 => 1, 2 => 0, 4 => 1, _ => never() };
-  let in1 = 0;
+  let mut in1 = 0;
   in1 <- select ep { 3 => 2, _ => never() };
-  let in2 = 0;
+  let mut in2 = 0;
   in2 <- select ep { 5 => 7, _ => never() };
   let r = &mut rows[in1];
   let o = select in0 { 1 => { *r <- in2; -1 }, _ => *r + in2 };
@@ -425,11 +425,11 @@ modes!(moving_reference_writes_once);
 // An any whose source went bottom while its arm slept is bottom at the
 // wake: [10, 5, -1] and nothing at the wake.
 const ANY_WAKES_BOTTOM: &str = r#"{
-  let ep = 0;
+  let mut ep = 0;
   ep <- select ep { n if n < 5 => n + 1, _ => never() };
-  let in0 = 0;
+  let mut in0 = 0;
   in0 <- select ep { 3 => 1, 5 => 0, _ => never() };
-  let in1 = 1;
+  let mut in1 = 1;
   in1 <- select ep { 2 => 2, 4 => 0, _ => never() };
   let v0 = 10 / in1;
   select in0 { 0 => any(v0, never<i64>()), _ => -1 }
@@ -446,9 +446,9 @@ modes!(any_wakes_bottom);
 // A uniq holds nothing across a bottom: the value it emitted before the
 // bottom is emitted again after it.
 const UNIQ_ACROSS_BOTTOM: &str = r#"{
-  let ep = 0;
+  let mut ep = 0;
   ep <- select ep { n if n < 4 => n + 1, _ => never() };
-  let in1 = 1;
+  let mut in1 = 1;
   in1 <- select ep { 2 => 2, 3 => 0, 4 => 2, _ => never() };
   uniq(10 / in1)
 }"#;
@@ -466,17 +466,17 @@ modes!(uniq_across_bottom);
 // stood and entries, sampled on the scrutinee's delivery, counts the
 // re-entry.
 const NO_ARM_WINDOW_PAUSES: &str = r#"{
-  let ev = 0;
+  let mut ev = 0;
   ev <- select ev { k if k < 8 => k + 1, _ => never() };
-  let mode: [`Detail, `List] = `List;
-  let sel: [i64, null] = 1;
+  let mut mode: [`Detail, `List] = `List;
+  let mut sel: [i64, null] = 1;
   mode <- select ev { 2 => `Detail, 5 => `List, _ => never() };
   sel <- select ev { 5 => null, 6 => 1, _ => never() };
-  let entries = 0;
+  let mut entries = 0;
   select mode {
     `List => select sel$ {
       i => {
-        let presses = 0;
+        let mut presses = 0;
         presses <- ev ~ presses + 1;
         entries <- (i ~ entries) + 1;
         (i, entries, presses)
@@ -509,9 +509,9 @@ modes!(no_arm_window_pauses);
 // An untaken guarded arm's binds leave no value behind: a closure made
 // in the arm reads only what the arm matched, and fires once.
 const UNTAKEN_GUARD_BINDS_NOTHING: &str = r#"{
-  let n = 0;
+  let mut n = 0;
   n <- select n { k if k < 6 => k + 1, _ => never() };
-  let f: fn(u: i64) -> i64 = never();
+  let mut f: fn(u: i64) -> i64 = never();
   f <- select (n, n == 2) { (k, b) if b => |u: i64| k * 100 + u, _ => never() };
   (f(n), f(0), count(f(0)))
 }"#;

@@ -61,21 +61,18 @@ mod writes;
 
 pub use block::Block;
 pub(crate) use block::{
-    Lets, Runs, StmtAt, block_top, compile_block_children, compile_statement,
-    decode_catches, defer_typedef_names, evaluation_order, later_typedef,
-    take_back_reraised, typecheck_in_order, typecheck0_statements, typecheck1_statements,
+    Lets, Runs, StmtAt, compile_block_children, compile_statement, decode_catches,
+    defer_typedef_names, evaluation_order, later_typedef, take_back_reraised,
+    typecheck_in_order, typecheck0_statements, typecheck1_statements,
 };
 pub use collection::MAX_ARRAY_INIT_LEN;
 pub use error::ErrorRelay;
 pub use exprs::{
     Any, Connect, ConnectDeref, Never, Sample, StringInterpolate, TypeCast, WriteTarget,
 };
-pub(crate) use exprs::{Owed, check_same_module_write};
+pub(crate) use exprs::{Owed, check_mutable_write};
 pub use graphix_types::list;
-pub(crate) use {
-    write_mismatch::{Holders, generic_target},
-    writes::{BlockWrites, written_lets},
-};
+pub(crate) use write_mismatch::Holders;
 
 /// A variable read's provenance under dense delivery — see [`read_var`].
 pub(crate) enum VarRead<'a> {

@@ -238,6 +238,7 @@ fn tentative_bind_masks_and_restores_event_variables() -> Result<()> {
             e.id,
             e.pos,
             e.ori.clone(),
+            &Arc::from_iter([]),
         )
     })?;
     let mut id = None;
@@ -423,7 +424,7 @@ fn struct_pattern_delete_forgets_binding_metadata() -> Result<()> {
             crate::node::genn::SYNTHETIC.clone(),
         )
         .id;
-    state.cx.mark_connect_target(id)?;
+    state.cx.mark_mut(id);
     assert!(state.cx.var_written(id));
     let pat = StructPatternNode::Bind(id);
     let mut ctx = state.view();

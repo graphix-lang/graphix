@@ -284,7 +284,7 @@ let data: Array&lt;(f64, f64)&gt; = {
     let clock = sys::time::timer(duration:0.5s, true);
     let x = cast&lt;f64&gt;(count(clock))$ * 0.5;
     let y = rand::rand(#clock, #start: f64:0., #end: f64:100.);
-    let a = [];
+    let mut a = [];
     a &lt;- array::window(#n: 32, clock ~ a, (x, y));
     a
 };

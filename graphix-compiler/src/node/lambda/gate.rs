@@ -109,7 +109,7 @@ pub(in crate::node) fn open_outer_capture(
         return Ok(None);
     }
     let mut written_cells: LPooled<AHashSet<usize>> = LPooled::take();
-    for id in ctx.connect_targets.iter() {
+    for id in ctx.mut_binds.iter() {
         for alias in
             std::iter::once(*id).chain(ctx.static_callees.variable(*id).iter().copied())
         {

@@ -411,7 +411,7 @@ compiles — is the test for that, pinned in the gate by
 
 A unit (a module body, a statement, an instance) compiles in a fork of
 the `CompileCtx`: the `Env`, the registries, `bind_to_lambda` and
-`batch_connect_targets` are tracked maps a join merges; the deferred
+`mut_binds` are tracked maps/sets a join merges; the deferred
 outputs (`pending_imports`, `pending_names`,
 `attr_*`, `def_assertions`, the recorded refs and discards) start empty
 in the fork and the join appends them; the resolution scratch
@@ -501,20 +501,13 @@ they are disjoint the instance is refused
 `node/lambda/test.rs::a_closed_born_type_disjoint_from_a_closed_row_is_refused`):
 the kernel would read the value at the wrong representation.
 
-**A parameter knows more than its definition only while nothing writes
-it.** An instance is built at its site's signature, and a site may pass
-less than the parameter takes (a collection's slot passes the element to a
-callback declared to take more; a function value is called where its
-parameter's type is one member of what it takes). A parameter the body
-only reads holds only what the site passes, so it is typed by the site
-and the body fuses over that. A parameter the body writes (a connect to
-it, a `&mut` of it or of a part of it) holds what is written too: the
-instance types it as the definition's check settled it, as it types the
-names a parameter's pattern binds (`node::lambda::written_formals`,
-`DefTable::formals`). Typed by its site such a binding was a slot of the
-site's type holding a value of another, and a kernel reading it ended the
-run on its guard (`lang::functions::
-a_callback_writes_its_parameter_a_type_its_site_never_passes`).
+**A parameter is immutable and typed by its site.** An instance is built
+at its site's signature, and a site may pass less than the parameter
+takes (a collection's slot passes the element to a callback declared to
+take more; a function value is called where its parameter's type is one
+member of what it takes). Function parameters are immutable (cannot be
+written by `<-` or taken by `&mut`), so every parameter holds only what
+its site passes, is typed by the site, and the body fuses over that.
 
 An instance judges nothing: what its definition's check accepted, it
 accepts (a refusal there is a check gap; the operators' mixed-numeric

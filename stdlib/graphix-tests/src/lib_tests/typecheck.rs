@@ -255,7 +255,7 @@ run!(
     publish_typed_onwrite,
     r#"{
     let p = "/local/typed_pub";
-    let x = 0;
+    let mut x = 0;
     sys::net::publish(#on_write: |v: i64| x <- v, p, x);
     let s: i64 = sys::net::subscribe(p)?;
     sys::net::write(p, once(s + 1));

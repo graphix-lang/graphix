@@ -65,7 +65,7 @@ as always, so every read in the block sees the value from before the
 event. That is what makes a counter work:
 
 ```graphix
-let clicks = 0;
+let mut clicks = 0;
 let press = |c| on c { clicks <- clicks + 1 };
 press(1);
 clicks

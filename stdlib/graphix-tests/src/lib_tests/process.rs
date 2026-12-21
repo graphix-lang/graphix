@@ -131,7 +131,7 @@ run!(process_concurrent_wait, PROCESS_CONCURRENT_WAIT, |v: Result<&Value>| {
 #[cfg(unix)]
 const PROCESS_WAIT_REPLACED: &str = r#"
 {
-  let cmd = sys::process::options(
+  let mut cmd = sys::process::options(
     #args: ["-c", "sleep 2; exit 3"],
     #kill_on_drop: true,
     "/bin/sh"
@@ -275,7 +275,7 @@ const IO_LINES: &str = r#"
   ))?;
   let out = opt::ok_or(child.stdout, `Null("stdout"))?;
   let line = select Lines::lines(out)? { `Eof => never(), l => l };
-  let seen = [];
+  let mut seen = [];
   seen <- array::push(line ~ seen, line);
   // Produce once, after the stream ended: a line delivered at EOF
   // lands in seen first.
@@ -315,7 +315,7 @@ const IO_LINES_BATCHED: &str = r#"
   ))?;
   let out = opt::ok_or(child.stdout, `Null("stdout"))?;
   let batch = select Lines::lines_batched(out)? { `Eof => never(), l => l };
-  let seen = [];
+  let mut seen = [];
   // Assert the CONTRACT (every line, in order, never split across
   // events), not the read boundaries: a pipe may split one write across
   // reads, so how many lines ride in a given batch is not ours to pin.
@@ -345,11 +345,11 @@ run!(io_lines_batched_keeps_lines_across_a_sleep, r#"
     "/bin/sh"
   ))?;
   let out = opt::ok_or(child.stdout, `Null("stdout"))?;
-  let is_on = true;
+  let mut is_on = true;
   is_on <- sys::time::timer(duration:150.ms, false) ~ false;
   is_on <- sys::time::timer(duration:550.ms, false) ~ true;
   let batch = select is_on { true => select Lines::lines_batched(out)? { `Eof => never(), l => l }, false => never() };
-  let seen = [];
+  let mut seen = [];
   seen <- array::concat(batch ~ seen, batch);
   select array::len(seen) {
     i64:4 => str::join(#sep: ",", seen),
@@ -426,14 +426,14 @@ run!(
     r#"{
   let temp = sys::fs::tempdir::create(null)?;
   let path = sys::join_path(sys::fs::tempdir::path(temp), "ran");
-  let is_on = true;
+  let mut is_on = true;
   is_on <- path ~ false;
   is_on <- is_on ~ select is_on { false => true, true => never() };
   let c = select is_on {
     true => sys::process::spawn(sys::process::options(#args: ["-c", "touch '[path]'"], "/bin/sh"))$,
     false => never()
   };
-  let answered = false;
+  let mut answered = false;
   answered <- c ~ true;
   let ran = sys::fs::is_file(sys::time::timer(duration: 10.ms, true) ~ path);
   let there = select ran { error as _ => never(), p => p };

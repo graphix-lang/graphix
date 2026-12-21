@@ -17,4 +17,4 @@
 // Fixed by exempting init views from the fd0 filter (callsite.rs +
 // the FusedKernel twin in fusion/builder.rs): the jul10h class runs
 // on QUIET cycles (init=false) and stays filtered.
-{let k = true; k <- false; select i64:1 {_ if k => i64:42, v3 => array::fold([i64:1], i64:-100, |v4, v5| v3)}}
+{let mut k = true; k <- false; select i64:1 {_ if k => i64:42, v3 => array::fold([i64:1], i64:-100, |v4, v5| v3)}}

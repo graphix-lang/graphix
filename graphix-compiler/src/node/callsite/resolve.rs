@@ -60,8 +60,7 @@ pub(super) struct FnParams {
     binds: LPooled<Vec<BindId>>,
     formals: SmallVec<[((ExprId, u32), Option<BindId>); 4]>,
     args: SmallVec<[BindId; 4]>,
-    /// The arguments' bindings the instance binds statically, which the
-    /// site holds ([`CallSite::hold_static`]).
+    /// The arguments' bindings the instance binds statically.
     pub(super) held: SmallVec<[BindId; 2]>,
 }
 
@@ -122,7 +121,7 @@ fn fn_def_fingerprint(
                     sub.hash(&mut h);
                 }
             };
-            if !ctx.rebinds(id)
+            if !ctx.var_written(id)
                 && let Some(cap_def) = ctx
                     .bind_to_lambda
                     .get(&id)
@@ -551,7 +550,7 @@ impl CallSite {
                     self.callee.apply().expect("static callee must have an apply");
                 self.register_fn_params(ctx, apply, &instance_ftype, def.source)
             };
-            param_binds.held.iter().for_each(|id| self.hold_static(ctx, *id));
+            param_binds.held.iter().for_each(|id| self.record_resolved_callee(*id));
             if let Some(instance) = instance {
                 ctx.push_resolving(
                     def.id,
@@ -663,11 +662,11 @@ impl CallSite {
                             "RESOLVE {} id={:?} unstable={} b2l={}",
                             self.spec,
                             r.id,
-                            ctx.rebinds(r.id),
+                            ctx.var_written(r.id),
                             ctx.bind_to_lambda.contains_key(&r.id),
                         );
                     }
-                    if ctx.rebinds(r.id) {
+                    if ctx.var_written(r.id) {
                         (None, None)
                     } else {
                         let id = r.id;
@@ -700,7 +699,7 @@ impl CallSite {
             return Ok(None);
         }
         if let Some(id) = static_ref_id {
-            self.hold_static(ctx, id);
+            self.record_resolved_callee(id);
         }
         self.resolve_static(ctx, def).map(|()| None)
     }
@@ -738,7 +737,7 @@ impl CallSite {
                     }
                     if transient_bind(id) {
                         *depends = true;
-                    } else if !ctx.rebinds(id)
+                    } else if !ctx.var_written(id)
                         && let Some(cap_def) = ctx
                             .bind_to_lambda
                             .get(&id)
@@ -760,7 +759,7 @@ impl CallSite {
                     NodeView::Ref(r) => {
                         if transient_bind(r.id) {
                             *depends = true;
-                        } else if !ctx.rebinds(r.id)
+                        } else if !ctx.var_written(r.id)
                             && let Some(d) = ctx
                                 .bind_to_lambda
                                 .get(&r.id)
@@ -800,7 +799,7 @@ impl CallSite {
             return None;
         }
         let fv = match self.fnode.view() {
-            NodeView::Ref(r) if !ctx.rebinds(r.id) => {
+            NodeView::Ref(r) if !ctx.var_written(r.id) => {
                 ctx.bind_to_lambda.get(&r.id)?.clone()
             }
             NodeView::Lambda(l) => l.def_value().clone(),
@@ -824,7 +823,7 @@ impl CallSite {
         };
         if let NodeView::Ref(r) = self.fnode.view() {
             let id = r.id;
-            self.hold_static(ctx, id);
+            self.record_resolved_callee(id);
         }
         let names = ctx.pending_names.len();
         let _level = AtLevel::enter(Level::TOP);
@@ -863,7 +862,7 @@ impl CallSite {
                     _ if let Some(l) = lambda_literal(node) => {
                         l.def_value().downcast_ref::<LambdaDef>().map(def_id)
                     }
-                    NodeView::Ref(r) if !ctx.rebinds(r.id) => ctx
+                    NodeView::Ref(r) if !ctx.var_written(r.id) => ctx
                         .bind_to_lambda
                         .get(&r.id)
                         .and_then(|fv| fv.downcast_ref::<LambdaDef>())
@@ -905,7 +904,7 @@ impl CallSite {
             if !farg.typ.is_function(&ctx.env) {
                 continue;
             }
-            if ctx.rebinds(id) {
+            if ctx.var_written(id) {
                 continue;
             }
             let param_binds = &mut params.binds;
@@ -923,7 +922,7 @@ impl CallSite {
                     param_binds.push(id);
                 }
                 NodeView::Ref(r) => {
-                    if ctx.rebinds(r.id) {
+                    if ctx.var_written(r.id) {
                         continue;
                     }
                     if let Some(fv) = ctx.bind_to_lambda.get(&r.id).cloned() {

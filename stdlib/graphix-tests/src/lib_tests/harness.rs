@@ -102,7 +102,7 @@ async fn next_update_fails_when_the_runtime_settles_without_a_later_value() -> R
 /// every value until the settle.
 #[tokio::test(flavor = "current_thread")]
 async fn a_late_later_value_is_awaited() -> Result<()> {
-    let code = "{ let x = 0; x <- sys::time::after_idle(duration:11.s, 1); x }";
+    let code = "{ let mut x = 0; x <- sys::time::after_idle(duration:11.s, 1); x }";
     let (first, settled) = tokio::join!(
         collect(code, crate::TEST_REGISTER, Mode::Jit, Collect::First(2)),
         collect(code, crate::TEST_REGISTER, Mode::Jit, Collect::Settled),

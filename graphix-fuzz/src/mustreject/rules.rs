@@ -98,16 +98,19 @@ pub(super) fn escape_mut(root: &Expr, cap: usize, out: &mut Vec<RejectProbe>) {
         else {
             continue;
         };
-        if writes(block, &fname.name) {
+        if b.mutable || writes(block, &fname.name) {
             continue;
         }
         let ExprKind::Lambda(l) = &b.value.kind else { continue };
         let LambdaBody::Expr(body) = &l.body else { continue };
         let Some((x, tv)) = top_tvar_param(l) else { continue };
         let (prefix_src, body_prefix_src) = match taken % 2 {
-            0 => ("let tm__0 = never()".to_string(), format!("tm__0 <- &mut {}", x.name)),
+            0 => (
+                "let mut tm__0 = never()".to_string(),
+                format!("let mut tm__c = {}; tm__0 <- &mut tm__c", x.name),
+            ),
             _ => (
-                "type Tm__0<'p> = fn('p) -> i64; let tm__0 = never()".to_string(),
+                "type Tm__0<'p> = fn('p) -> i64; let mut tm__0 = never()".to_string(),
                 format!("let tm__1: Tm__0<'{}> = |tm__2| 0; tm__0 <- tm__1", tv),
             ),
         };
@@ -302,7 +305,7 @@ pub(super) fn qop_no_error(
         else {
             continue;
         };
-        if writes(block, &fname.name) {
+        if b.mutable || writes(block, &fname.name) {
             continue;
         }
         let ExprKind::Lambda(l) = &b.value.kind else { continue };
@@ -327,7 +330,7 @@ pub(super) fn qop_no_error(
             0 => (
                 None,
                 format!(
-                    "let tm__0 = {{ catch(tm__e) 0; let tm__1 = never(); \
+                    "let tm__0 = {{ catch(tm__e) 0; let mut tm__1 = never(); \
                      tm__1 <- error(`Tm__0); tm__1 <- {}; tm__1? }}",
                     x.name
                 ),
@@ -344,7 +347,7 @@ pub(super) fn qop_no_error(
                 Some("type Tm__0<'p> = 'p"),
                 format!(
                     "let tm__0 = {{ catch(tm__e) 0; let tm__1: Tm__0<'{}> = {}; \
-                     let tm__2 = never(); tm__2 <- error(`Tm__0); tm__2 <- tm__1; \
+                     let mut tm__2 = never(); tm__2 <- error(`Tm__0); tm__2 <- tm__1; \
                      tm__2? }}",
                     tv, x.name
                 ),
@@ -390,7 +393,7 @@ pub(super) fn qop_no_error(
             }
             let (src, expect_offset) = match taken % 3 {
                 0 => (
-                    "let tm__0 = |tm__x: 'a| { catch(tm__e) 0; let tm__1 = never(); \
+                    "let tm__0 = |tm__x: 'a| { catch(tm__e) 0; let mut tm__1 = never(); \
                      tm__1 <- error(`Tm__0); tm__1 <- tm__x; tm__1? }",
                     0,
                 ),
@@ -400,7 +403,7 @@ pub(super) fn qop_no_error(
                 ),
                 _ => (
                     "type Tm__0<'p> = 'p; \
-                     let tm__0 = |tm__x: Tm__0<'a>| { catch(tm__e) 0; let tm__1 = never(); \
+                     let tm__0 = |tm__x: Tm__0<'a>| { catch(tm__e) 0; let mut tm__1 = never(); \
                      tm__1 <- error(`Tm__0); tm__1 <- tm__x; tm__1? }",
                     1,
                 ),

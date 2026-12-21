@@ -232,8 +232,8 @@ writes a type: a method's own annotations, its <code>let</code>'s, and any lambd
 cast or type test inside it. In <code>impl Show for i64</code>, <code>|x: self| "int [x + 1]"</code> reads <code>x: i64</code>.</p>
 <p>A method's type variables are each call's to pick, so a method must be
 as general as its declaration, a default included. Under <code>val put: fn(self, x: 'a) -&gt; 'a</code>, a method that keeps its argument in a binding
-outside it, <code>let y = never(); impl Put for C { let put = |s, x| { y &lt;- x; x } }</code>, would have one type for every call, and is refused: give <code>y</code>
-a type that holds every <code>'a</code> (<code>let y: Any = never()</code>). A method whose
+outside it, <code>let mut y = never(); impl Put for C { let put = |s, x| { y &lt;- x; x } }</code>, would have one type for every call, and is refused: give <code>y</code>
+a type that holds every <code>'a</code> (<code>let mut y: Any = never()</code>). A method whose
 value reads a generic binding, or a field or tuple of one (<code>let put = id</code>, <code>let put = s.g</code> over <code>let s = {g: |s, x| x}</code>), is as generic as
 that binding, as a <code>let</code> of it is. Such a method has exactly the type
 of the binding it reads: where the trait declares a wider one (<code>fn(self) -&gt; [i64, null]</code> over <code>let m = f</code> with <code>f: fn(s: i64) -&gt; i64</code>), write the

@@ -184,7 +184,7 @@ its type is bottom (it never produces a value), and an error being raised
 does not stop the execution of any node. The handler is an ordinary reactive
 expression. Read its binder to react to arriving errors, and connect
 the result to state your program reads:</p>
-<pre><code class="language-graphix fragment">let error_display: [null, string] = null;
+<pre><code class="language-graphix fragment">let mut error_display: [null, string] = null;
 let x = {
     catch(e) error_display &lt;- "[e]";
     calc(in0)

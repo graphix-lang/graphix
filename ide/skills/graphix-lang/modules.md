@@ -257,11 +257,11 @@ no "does not contain fn(s: i64) -> [i64, null]" let f = |s: i64| -> [i64, null] 
 no "the implementation writes it to a binding outside its let, which has one type all uses share" let mk = |z| |s, x| x; trait Put { val put: fn(self, x: 'a) -> 'a }; impl Put for i64 { let put = mk(0) }; (Put::put(1, 1), Put::put(1, "s"))
 ok let mk = |z| |s, x| x; trait Put { val put: fn(self, x: 'a) -> 'a }; impl Put for i64 { let put = |s, x| mk(0)(s, x) }; (Put::put(1, 1), Put::put(1, "s"))
 ok let mk = |z| |s, x| x + z; trait Put { val put: fn(self, x: i64) -> i64 }; impl Put for i64 { let put = mk(1) }; Put::put(1, 2)
-no "a declared type variable meets a value from outside the definition that declares it" let g = |s, x| x; g <- |s, x| x; trait Put { val put: fn(self, x: 'a) -> 'a }; impl Put for i64 { let put = g }; (Put::put(1, 1), Put::put(1, "s"))
+no "a declared type variable meets a value from outside the definition that declares it" let mut g = |s, x| x; g <- |s, x| x; trait Put { val put: fn(self, x: 'a) -> 'a }; impl Put for i64 { let put = g }; (Put::put(1, 1), Put::put(1, "s"))
 no "a generic function cannot capture `s0` whose type is not yet decided" let mk = || |s, x| x; let s0 = {g: |s, x| x, h: mk()}; trait Put { val put: fn(self, x: 'a) -> 'a }; impl Put for i64 { let put = |s, x| s0.h(s, x) }; (Put::put(1, 1), Put::put(1, "s"))
 no "a generic function cannot capture `s0` whose type is not yet decided" let s0 = {g: |s, x| x, h: |s, x| x}; trait Put { val put: fn(self, x: 'a) -> 'a }; impl Put for i64 { let put = |s, x| s0.h(s, x) }; (Put::put(1, 1), Put::put(1, "s"))
-no "a generic function cannot capture `y` whose type is not yet decided" let y = never(); trait T { val m: fn(self, x: 'a) -> 'a }; impl T for i64 { let m = |s, x| { y <- x; x } }; T::m(1, 1)
-ok let y: Any = never(); trait T { val m: fn(self, x: 'a) -> 'a }; impl T for i64 { let m = |s, x| { y <- x; x } }; T::m(1, 1)
+no "a generic function cannot capture `y` whose type is not yet decided" let mut y = never(); trait T { val m: fn(self, x: 'a) -> 'a }; impl T for i64 { let m = |s, x| { y <- x; x } }; T::m(1, 1)
+ok let mut y: Any = never(); trait T { val m: fn(self, x: 'a) -> 'a }; impl T for i64 { let m = |s, x| { y <- x; x } }; T::m(1, 1)
 ```
 
 Trait methods do not support defaulted labels (`?#`): use a required label
@@ -368,7 +368,7 @@ no "belongs to module m, not this module" let st = mod m dynamic { sig { val f: 
 no "belongs to module m, not this module" let st = mod m dynamic { sig { val c: {f: fn(x: 'a) -> 'a, n: i64} }; source "let c = {f: |x| x, n: 1}" }; let r = &mut m::c.n; st
 ok let st = mod m dynamic { sig { val v: &mut i64 }; source "let x = 1; let v = &mut x" }; *m::v <- 2; st
 no "belongs to module str, not this module" str::trim <- |s: string| s; 0
-no "i64 does not contain string" let st = mod m dynamic { sig { val c: {f: fn(x: 'a) -> 'a} }; source "let c = {f: |x| x}" }; let g = m::c; g <- {f: |x: i64| x}; g.f("s")
+no "i64 does not contain string" let st = mod m dynamic { sig { val c: {f: fn(x: 'a) -> 'a} }; source "let c = {f: |x| x}" }; let mut g = m::c; g <- {f: |x: i64| x}; g.f("s")
 ```
 
 ## Packages on disk (`--package`)

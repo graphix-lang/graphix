@@ -6,10 +6,10 @@ use super::common;
 use common::graphix;
 
 const PROGRAM: &str = r#"
-let n = 0;
+let mut n = 0;
 let oclock = sys::time::timer(duration:400.ms, 1);
 n <- oclock ~ n + 1;
-let f = 0;
+let mut f = 0;
 let fclock = sys::time::timer(duration:20.ms, 30);
 f <- fclock ~ f + 1;
 let res = seq let k = n {

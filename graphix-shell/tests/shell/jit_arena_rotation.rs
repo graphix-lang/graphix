@@ -126,7 +126,7 @@ fn unbuildable_jit_runs_unfused() {
 fn kernels_moved_every_cycle_compute_the_same() {
     let dir = tempfile::tempdir().expect("tempdir");
     let program = "let clock = sys::time::timer(duration:1.ms, true);\n\
-         let n = 0;\n\
+         let mut n = 0;\n\
          n <- clock ~ n + 1;\n\
          let f = |a: i64, i: i64| a * i + 1;\n\
          let r = #[native] f(n, 7);\n\
@@ -152,7 +152,7 @@ fn kernels_moved_every_cycle_compute_the_same() {
 fn tree_recursion_moved_every_cycle_computes_the_same() {
     let dir = tempfile::tempdir().expect("tempdir");
     let program = "let clock = sys::time::timer(duration:1.ms, true);\n\
-         let n = 0;\n\
+         let mut n = 0;\n\
          n <- clock ~ n + 1;\n\
          let rec f = |d: i64| -> i64 select d {\n\
            0 => 1,\n\

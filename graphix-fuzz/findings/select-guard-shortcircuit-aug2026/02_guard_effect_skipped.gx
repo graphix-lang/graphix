@@ -19,7 +19,7 @@
 // containing an effect must be emitted unconditionally or de-fuse the
 // whole select.
 {
-  let n = 0;
+  let mut n = 0;
   select n { x if x < 5 => n <- (x ~ n) + 1, _ => never() };
   select n {
     x if x % 2 == 0 => 1,

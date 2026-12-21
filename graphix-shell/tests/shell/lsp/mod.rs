@@ -778,7 +778,7 @@ fn completion_offers_only_what_is_in_scope() {
 fn deref_connect_references_its_name() {
     let mut c = Client::start(&[(
         "main.gx",
-        "let cell = 0;\n\
+        "let mut cell = 0;\n\
          let rr = &mut cell;\n\
          *rr <- 5;\n\
          cell\n",
@@ -799,7 +799,7 @@ fn completion_keeps_block_locals_above_a_later_seq() {
          \x20   let inner_local = q + 1;\n\
          \x20   inner_local\n\
          \x20 };\n\
-         \x20 let n = 0;\n\
+         \x20 let mut n = 0;\n\
          \x20 seq q { n <- q + 1 };\n\
          \x20 r + n\n\
          };\n\
@@ -956,7 +956,7 @@ fn a_malformed_request_is_refused_and_the_server_lives() {
 fn seq_names_are_sites() {
     let src = "\
 let clk = sys::time::timer(duration:10.ms, true);
-let n = 0;
+let mut n = 0;
 n <- clk ~ n + 1;
 let f = |x: i64| -> Result<i64, `E> select x { 0 => error(`E), x => x };
 let a = seq clk {
@@ -979,7 +979,7 @@ let d = seq let (u, v) = (clk ~ n, clk ~ 2) { let s = u + v; s };
             assert_eq!(c.definition("a.gx", u), Some(c.site("a.gx", decl)), "{u}");
         }
     };
-    outer("let |n = 0", &["let p = |n * n", "let p = n * |n"]);
+    outer("let mut |n = 0", &["let p = |n * n", "let p = n * |n"]);
     outer("let |clk =", &["let k = |clk"]);
     // a name the seq declares: its declaration and its uses, nothing else
     let mut declared = |decl: &str, sig: &str, uses: &[&str]| {
@@ -1525,7 +1525,7 @@ fn a_lone_module_is_checked_against_its_interface() {
 /// which is born at every run, are not.
 #[test]
 fn constant_arm_actions_are_warnings() {
-    let src = "let k = 0;\nlet x = 0;\nselect k {\n    \
+    let src = "let k = 0;\nlet mut x = 0;\nselect k {\n    \
                0 => { x <- 1; println(\"entered\"); seq { 1 } },\n    \
                _ => { x <- k ~ 2; println(k ~ \"again\"); seq k { k } }\n};\n\
                seq k { select k { 0 => x <- 3, _ => x <- 4 } }\n";

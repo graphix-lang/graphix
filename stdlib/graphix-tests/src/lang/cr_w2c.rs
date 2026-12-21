@@ -69,7 +69,7 @@ async fn c_branch_01_fork_saved_bind_reads_preserved() -> Result<()> {
                 fail_rec(1 + (z - z), a.0) == fail_rec(1, b.0)
             }
         };
-        let tick = 0;
+        let mut tick = 0;
         let step = select tick {
             t@ 0 => {
                 tick <- t ~ 1;
@@ -85,7 +85,7 @@ async fn c_branch_01_fork_saved_bind_reads_preserved() -> Result<()> {
                     use core;
                     val f: fn(t: i64) -> i64
                 };
-                source "let x = 0; let y = x + 1; let f = |t: i64| seqq t { x <- 10; y }"
+                source "let mut x = 0; let y = x + 1; let f = |t: i64| seqq t { x <- 10; y }"
             }
         );
         let out = select tick {
@@ -106,7 +106,7 @@ async fn c_branch_01_fork_saved_bind_reads_preserved() -> Result<()> {
 async fn c_lib_04_saved_def_assertions_rollback_restores_async() -> Result<()> {
     let src = literal!(
         r##"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 4 => n + 1, _ => never() };
         #[async] let f = |cb: fn(i64) -> i64, x: i64| cb(x);
         let src = select step {
@@ -146,16 +146,17 @@ async fn c_lib_04_saved_def_assertions_rollback_restores_async() -> Result<()> {
 async fn c_node_mod_03_stand_does_not_clobber_live_write() -> Result<()> {
     let src = literal!(
         r#"{
-        let arm = true;
+        let mut arm = true;
         let a = 10;
-        let rx = never();
-        let step = 0;
+        let mut rx = never();
+        let mut step = 0;
         step <- select step {
             0 => 1, 1 => 2, 2 => 3, 3 => 4, 4 => 5, 5 => 6, 6 => 7, _ => never()
         };
         let f2 = |x: i64| {
-            rx <- once(x) ~ &mut x;
-            x
+            let mut m = x;
+            rx <- once(x) ~ &mut m;
+            m
         };
         *rx <- select step { 4 => 99, _ => never() };
         arm <- select step { 2 => false, 4 => true, _ => never() };
@@ -177,12 +178,12 @@ async fn c_node_mod_03_stand_does_not_clobber_live_write() -> Result<()> {
 async fn c_node_mod_05_connect_deref_tracks_stand_move() -> Result<()> {
     let src = literal!(
         r#"{
-        let x = 1;
-        let y = 2;
-        let arm = true;
-        let pick = true;
-        let go = never();
-        let ref_fn = never();
+        let mut x = 1;
+        let mut y = 2;
+        let mut arm = true;
+        let mut pick = true;
+        let mut go = never();
+        let mut ref_fn = never();
 
         let _ = select arm {
             true => {
@@ -200,7 +201,7 @@ async fn c_node_mod_05_connect_deref_tracks_stand_move() -> Result<()> {
 
         let cur = writer(ref_fn(), go);
 
-        let step = 0;
+        let mut step = 0;
         step <- select step {
             0 => 1, 1 => 2, 2 => 3, 3 => 4, 4 => 5, 5 => 6, 6 => 7, _ => never()
         };
@@ -228,12 +229,12 @@ async fn x_sleep_wake_03_fresh_promotes_stale_arm_let() -> Result<()> {
     let src = literal!(
         r#"
         let clk = array::iter(array::init(8, |i| i));
-        let sel = 1;
+        let mut sel = 1;
         sel <- filter(clk, |c| c == 2) ~ 0;
 
         let outer = 10;
-        let out_o = -9;
-        let out_l = -9;
+        let mut out_o = -9;
+        let mut out_l = -9;
 
         let arm = select sel {
             k@ 0 => {
@@ -266,11 +267,11 @@ async fn x_sleep_wake_03_fresh_promotes_stale_arm_let() -> Result<()> {
 async fn x_engine_firing_05_any_resets_on_seq_rebirth() -> Result<()> {
     let src = literal!(
         r#"
-        let n = 0;
+        let mut n = 0;
         select n { k if k < 12 => n <- k + 1, _ => never() };
-        let ev: i64 = never();
+        let mut ev: i64 = never();
         ev <- select n { 2 => 10, 9 => 20, _ => never() };
-        let trig: i64 = never();
+        let mut trig: i64 = never();
         trig <- select n { 0 => 1, 5 => 2, _ => never() };
         let r_any = seq trig {
             any(live(ev), never())
@@ -298,7 +299,7 @@ async fn nd_07_byref_birth_reset_emits_moved() -> Result<()> {
         r#"
         let clk = array::iter([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
         let trig = select clk { 0 => 1, 5 => 2, _ => never() };
-        let h: &mut i64 = &mut 0;
+        let mut h: &mut i64 = &mut 0;
         let inner = seq trig {
             let r: &mut i64 = &mut never();
             let _ = select live(clk) {
@@ -333,10 +334,10 @@ async fn nd_07_byref_birth_reset_emits_moved() -> Result<()> {
 async fn c_prune_wake_03_step_view_preserves_moved() -> Result<()> {
     let src = literal!(
         r#"
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 10 => n + 1, _ => never() };
         let trig = select step { 1 => 1, 5 => 2, _ => never() };
-        let a = 0;
+        let mut a = 0;
         a <- select step { 3 => 10, _ => never() };
         let b = 100;
         let tab = 0;
@@ -371,13 +372,13 @@ async fn c_prune_wake_03_step_view_preserves_moved() -> Result<()> {
 async fn c_prune_wake_02_stands_since_nested_wake_preserves_moved() -> Result<()> {
     let src = literal!(
         r#"
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 8 => n + 1, _ => never() };
-        let outer_tab = 0;
+        let mut outer_tab = 0;
         outer_tab <- select step { 3 => 1, 5 => 0, _ => never() };
-        let inner_tab = 0;
+        let mut inner_tab = 0;
         inner_tab <- select step { 1 => 1, 4 => 0, _ => never() };
-        let ev = 0;
+        let mut ev = 0;
         ev <- select step { 2 => 10, _ => never() };
         let getter = select outer_tab {
             0 => {
@@ -418,14 +419,14 @@ async fn c_prune_wake_04_tracked_fires_canonicalizes_dynmod_aliases() -> Result<
                 val bump: fn(v: i64) -> null;
                 val read_inner: fn(k: i64) -> i64
             };
-            source "let x = 0; let bump = |v: i64| -> null { x <- v; null }; let read_inner = |k: i64| -> i64 x"
+            source "let mut x = 0; let bump = |v: i64| -> null { x <- v; null }; let read_inner = |k: i64| -> i64 x"
         };
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 12 => n + 1, _ => never() };
         let _ = m::bump(select step { 6 => 10, _ => never() });
-        let arm = 0;
+        let mut arm = 0;
         arm <- select step { 2 => 1, 4 => 0, 9 => 1, _ => never() };
-        let hits = 0;
+        let mut hits = 0;
         let _ = seq {
             select live(arm) {
                 0 => { let _ = m::read_inner(0); never() },
@@ -530,9 +531,9 @@ async fn c_lambda_04_typedef_callback_sleeps_on_deselect() -> Result<()> {
     let src = literal!(
         r#"
         type Cb = fn(i64) -> i64;
-        let step = 0;
+        let mut step = 0;
         step <- select step < 6 { true => step + 1, false => never() };
-        let out = 0;
+        let mut out = 0;
         let cb: Cb = |_| seq step == 0 {
             until live(step) == 4;
             out <- 777;
@@ -577,8 +578,8 @@ run!(
 async fn c_analysis_02_dynmod_escaping_serializes_under_par() -> Result<()> {
     let src = literal!(
         r#"
-        let x = 0;
-        let slot: [&i64, null] = null;
+        let mut x = 0;
+        let mut slot: [&i64, null] = null;
         let read_r = select slot { null as _ => -1, r => *r };
         let z = x + 1;
         let st = mod d dynamic {
@@ -605,7 +606,7 @@ async fn c_analysis_02_dynmod_escaping_serializes_under_par() -> Result<()> {
 run!(
     c_analysis_05_formal_bind_reads_in_seq,
     r#"{
-        let x = 0;
+        let mut x = 0;
         let go = 1;
         let run = |a: i64| seq go {
             x <- 42;
@@ -622,7 +623,7 @@ async fn x_xcr_data_nodes_06_lambda_default_outer_write_visible_to_seqq() -> Res
     let src = literal!(
         r#"
         let clk = array::iter([0, 1, 2, 3, 4, 5, 6, 7]);
-        let a = 0;
+        let mut a = 0;
         let w1 = |#a = 1, #b = { a <- 99; 0 }, z: i64| z + a + b;
         let w2 = |#a = 1, #b = 0, z: i64| z + a + b;
         let fn_var = select clk { n if n < 4 => w1, _ => w2 };
@@ -652,7 +653,7 @@ run!(
                 val x: i64;
                 val set: fn(v: i64) -> i64
             };
-            source "let x = 0; let set = |v| { x <- v; v }"
+            source "let mut x = 0; let set = |v| { x <- v; v }"
         };
         let go = select st { null as _ => 1, error as _ => never() };
         seqq go {
@@ -687,12 +688,12 @@ run!(
 async fn c_branch_04_fork_alias_departure_no_bogus_late() -> Result<()> {
     let src = literal!(
         r#"
-        let tick = 0;
-        let wake_arm = true;
-        let flag = 0;
-        let p_inner: [&i64, null] = null;
-        let p_outer: [&i64, null] = null;
-        let r_outer: [&&i64, null] = null;
+        let mut tick = 0;
+        let mut wake_arm = true;
+        let mut flag = 0;
+        let mut p_inner: [&i64, null] = null;
+        let mut p_outer: [&i64, null] = null;
+        let mut r_outer: [&&i64, null] = null;
 
         let step = select tick {
             t@ 0 => { tick <- t ~ 1; t },
@@ -756,13 +757,13 @@ async fn c_branch_04_fork_alias_departure_no_bogus_late() -> Result<()> {
 async fn c_branch_03_fork_unref_masks_parent_readers() -> Result<()> {
     let src = literal!(
         r#"
-        let tick = 0;
+        let mut tick = 0;
         let other = 1;
-        let wake_arm = true;
-        let flag = 0;
-        let p_late: [&i64, null] = null;
-        let p_y: [&&i64, null] = null;
-        let r_outer: [&&i64, null] = null;
+        let mut wake_arm = true;
+        let mut flag = 0;
+        let mut p_late: [&i64, null] = null;
+        let mut p_y: [&&i64, null] = null;
+        let mut r_outer: [&&i64, null] = null;
 
         let step = select tick {
             t@ 0 => { tick <- t ~ 1; wake_arm <- t ~ false; t },
@@ -919,7 +920,7 @@ run!(
 run!(
     c_bind_06_bare_deref_write_over_never,
     r#"{
-        let b: i64 = never();
+        let mut b: i64 = never();
         let r = &mut b;
         let s = &mut *r;
         *s <- 99;
@@ -933,7 +934,7 @@ run!(
 run!(
     c_bind_04_mut_map_place_refuses_unorderable_key,
     r#"{
-        let m = { 1 => "a" };
+        let mut m = { 1 => "a" };
         let f = |x: i64| x;
         let r = &mut m{f};
         *r <- "b";
@@ -1014,9 +1015,9 @@ async fn x_sleep_wake_07_purerunner_dormant_arm_clean() -> Result<()> {
     let src = literal!(
         r#"
         let clk = array::iter(array::init(14, |i| i));
-        let n = 0;
+        let mut n = 0;
         n <- filter(clk, |c| c % 2 == 0) ~ (n + 1);
-        let sel = 0;
+        let mut sel = 0;
         sel <- filter(clk, |c| c % 4 == 1) ~ (1 - sel);
 
         let z = 0;
@@ -1053,7 +1054,7 @@ async fn x_prune_02_puremap_abstract_eq_no_livelock() -> Result<()> {
         let k1 = once(K(1));
         let xs = once([k1, K(2)]);
         let f = once(|x: K| x == k1);
-        let cb: fn() -> Array<bool> = || [];
+        let mut cb: fn() -> Array<bool> = || [];
         let obs = cb();
         let eqs = array::map(xs, f);
         cb <- once(xs) ~ || eqs;
@@ -1075,7 +1076,7 @@ async fn x_prune_02_puremap_abstract_eq_no_livelock() -> Result<()> {
 async fn x_prune_01_puremap_ref_eq_tracks_moving_places() -> Result<()> {
     let src = literal!(
         r#"
-        let n = 0;
+        let mut n = 0;
         n <- select n { k if k < 6 => k + 1, _ => never() };
         let xs = [10, 20, 30];
         let i0 = uniq(select n { k if k < 3 => 0, _ => 2 });
@@ -1128,17 +1129,17 @@ async fn x_stack_04_deep_pure_collection_walk_no_overflow() -> Result<()> {
 async fn c_collection_03_map_same_len_key_swap_rebuilds_residents() -> Result<()> {
     let src = literal!(
         r#"
-        let clk = 0;
+        let mut clk = 0;
         clk <- select clk { n if n < 5 => n + 1, _ => never() };
-        let m = {"a" => 1};
+        let mut m = {"a" => 1};
         m <- select clk { 2 => {"b" => 2}, _ => never() };
         let r = map::map_kv(m, |_, _| {
-            let s = 10;
+            let mut s = 10;
             s <- select clk { 1 => 100, _ => never() };
             ("x", s)
         });
         let f = map::fold_kv(m, 0, |_, _, _| {
-            let s = 10;
+            let mut s = 10;
             s <- select clk { 1 => 100, _ => never() };
             s
         });
@@ -1160,10 +1161,10 @@ async fn c_collection_03_map_same_len_key_swap_rebuilds_residents() -> Result<()
 async fn c_collection_02_fold_empty_bottom_preserves_moved() -> Result<()> {
     let src = literal!(
         r#"
-        let clk = 0;
+        let mut clk = 0;
         clk <- select clk { n if n < 8 => n + 1, _ => never() };
         let on_arm = select clk { 0 | 1 | 4 | 5 | 6 => true, _ => false };
-        let xs = [10];
+        let mut xs = [10];
         xs <- select clk { 2 => [], _ => never() };
         let get_xs = once(select on_arm {
             true => {
@@ -1213,11 +1214,11 @@ async fn x_sleep_wake_08_core_bottom_helpers_preserve_moved() -> Result<()> {
     let src = literal!(
         r#"
         let clk = array::iter(array::init(12, |i| i));
-        let sel = 0;
+        let mut sel = 0;
         sel <- filter(clk, |c| c == 2) ~ 1;
         sel <- filter(clk, |c| c == 6) ~ 0;
 
-        let flag = 0;
+        let mut flag = 0;
         flag <- filter(clk, |c| c == 4) ~ 1;
 
         let z = 0;
@@ -1233,13 +1234,13 @@ async fn x_sleep_wake_08_core_bottom_helpers_preserve_moved() -> Result<()> {
         let qf = queuefn(#clock: clk, |x: i64| x + 1);
         let q = qf(mv);
 
-        let s_mv = 0; s_mv <- clk ~ (mv * 0 + s_mv + 1);
-        let s_dir = 0; s_dir <- clk ~ (uniq(mv) * 0 + s_dir + 1);
-        let s_u = 0; s_u <- clk ~ (u * 0 + s_u + 1);
-        let s_c = 0; s_c <- clk ~ (c * 0 + s_c + 1);
-        let s_t = 0; s_t <- clk ~ (t * 0 + s_t + 1);
-        let s_f = 0; s_f <- clk ~ (f * 0 + s_f + 1);
-        let s_q = 0; s_q <- clk ~ (q * 0 + s_q + 1);
+        let mut s_mv = 0; s_mv <- clk ~ (mv * 0 + s_mv + 1);
+        let mut s_dir = 0; s_dir <- clk ~ (uniq(mv) * 0 + s_dir + 1);
+        let mut s_u = 0; s_u <- clk ~ (u * 0 + s_u + 1);
+        let mut s_c = 0; s_c <- clk ~ (c * 0 + s_c + 1);
+        let mut s_t = 0; s_t <- clk ~ (t * 0 + s_t + 1);
+        let mut s_f = 0; s_f <- clk ~ (f * 0 + s_f + 1);
+        let mut s_q = 0; s_q <- clk ~ (q * 0 + s_q + 1);
 
         clk ~ [s_mv, s_dir, s_u, s_c, s_t, s_f, s_q]
         "#
@@ -1260,7 +1261,7 @@ async fn x_sleep_wake_06_printcall_dbg_dest_bottom_all_modes() -> Result<()> {
     let src = literal!(
         r#"
         let clk = array::iter(array::init(10, |i| i));
-        let phase = 0;
+        let mut phase = 0;
         phase <- filter(clk, |c| c == 2) ~ 1;
         phase <- filter(clk, |c| c == 6) ~ 2;
 
@@ -1274,11 +1275,11 @@ async fn x_sleep_wake_06_printcall_dbg_dest_bottom_all_modes() -> Result<()> {
         let f = |dst: `Stderr| #[native] dbg(#dest: dst, 42);
         let y_jit = f(d);
 
-        let s_dir = 0;
+        let mut s_dir = 0;
         s_dir <- clk ~ (dbg(#dest: d, 42) * 0 + s_dir + 1);
-        let s_let = 0;
+        let mut s_let = 0;
         s_let <- clk ~ (y * 0 + s_let + 1);
-        let s_jit = 0;
+        let mut s_jit = 0;
         s_jit <- clk ~ (y_jit * 0 + s_jit + 1);
 
         clk ~ (clk, phase, s_dir, s_let, s_jit)
@@ -1300,13 +1301,13 @@ async fn x_node_contract_01_fresh_delete_reclaims_read_exact_bytes() -> Result<(
     let src = literal!(
         r#"
         use sys::io::{Read, Write};
-        let server: sys::tcp::TcpStream = never();
+        let mut server: sys::tcp::TcpStream = never();
         let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| server <- c)?;
         let addr = sys::tcp::server_addr(srv);
         let client = sys::tcp::connect(addr)?;
         let w1 = Write::write_exact(server, buffer::from_string("hello"))?;
         let again = sys::time::timer(w1 ~ duration:80.ms, false)?;
-        let k = 0;
+        let mut k = 0;
         k <- again ~ 1;
         let later = sys::time::timer(again ~ duration:80.ms, false)?;
         let w2 = Write::write_exact(later ~ server, buffer::from_string("0123456789"))?;
@@ -1351,7 +1352,7 @@ async fn x_sleep_wake_11_filter_and_group_predicate_bottom() -> Result<()> {
             _ => never()
         };
         let flt = filter(clk, f);
-        let out_log: Array<i64> = [];
+        let mut out_log: Array<i64> = [];
         out_log <- flt ~ array::push(out_log, flt);
 
         let g_ok: fn(i64, i64) -> bool = |n, _| n == 2;
@@ -1360,7 +1361,7 @@ async fn x_sleep_wake_11_filter_and_group_predicate_bottom() -> Result<()> {
             _ => never()
         };
         let grp = array::group(clk, g);
-        let grp_log: Array<Array<i64>> = [];
+        let mut grp_log: Array<Array<i64>> = [];
         grp_log <- grp ~ array::push(grp_log, grp);
 
         clk ~ (out_log, grp_log)
@@ -1383,22 +1384,22 @@ async fn x_sleep_wake_10_throttle_and_after_idle_preserve_held_on_wake() -> Resu
     let src = literal!(
         r#"
         let t = sys::time::timer(duration:30.ms, true);
-        let tick = 0;
+        let mut tick = 0;
         tick <- t ~ (tick + 1);
 
-        let sel = 0;
+        let mut sel = 0;
         sel <- filter(tick, |k| k == 2) ~ 1;
         sel <- filter(tick, |k| k == 7) ~ 0;
 
-        let x = 1;
+        let mut x = 1;
         x <- filter(tick, |k| k == 1) ~ 2;
         x <- filter(tick, |k| k == 3) ~ 99;
 
-        let th_fires = 0;
-        let th_val = -1;
-        let th_at_wake = -1;
-        let ai_fires = 0;
-        let ai_val = -1;
+        let mut th_fires = 0;
+        let mut th_val = -1;
+        let mut th_at_wake = -1;
+        let mut ai_fires = 0;
+        let mut ai_val = -1;
         let wake_edge = filter(sel, |s| s == 0 && tick == 7);
 
         let arm = select sel {
@@ -1439,10 +1440,10 @@ async fn x_sleep_wake_10_throttle_and_after_idle_preserve_held_on_wake() -> Resu
 async fn x_prune_03_queuefn_tracks_moving_count_ref() -> Result<()> {
     let src = literal!(
         r#"
-        let n = 0;
+        let mut n = 0;
         n <- select n { k if k < 6 => k + 1, _ => never() };
-        let counts = [99, 99];
-        let idx = 0;
+        let mut counts = [99, 99];
+        let mut idx = 0;
         idx <- select n { 2 => 1, _ => never() };
         let c = &mut counts[idx];
         let r = once(c);
@@ -1469,13 +1470,13 @@ async fn x_sleep_wake_09_queuefn_late_arm_quiet() -> Result<()> {
     let src = literal!(
         r#"
         let clk = array::iter(array::init(8, |i| i));
-        let sel = 1;
+        let mut sel = 1;
         sel <- filter(clk, |c| c == 2) ~ 0;
 
         let never_clk: i64 = never();
         let x = 100;
-        let qf_fires = 0;
-        let res_fires = 0;
+        let mut qf_fires = 0;
+        let mut res_fires = 0;
 
         let arm = select sel {
             0 => {
@@ -1509,8 +1510,8 @@ async fn c_cost_misc_02_handler_set_fn_standing_and_wake() -> Result<()> {
         use sys::tcp;
         use sys::time;
 
-        let got_a: Array<string> = [];
-        let got_b: Array<string> = [];
+        let mut got_a: Array<string> = [];
+        let mut got_b: Array<string> = [];
 
         let f_a = |conn: tcp::TcpStream| -> i64 {
             got_a <- conn ~ array::push(got_a, "A");
@@ -1525,7 +1526,7 @@ async fn c_cost_misc_02_handler_set_fn_standing_and_wake() -> Result<()> {
             never()
         };
 
-        let start_a = false;
+        let mut start_a = false;
         start_a <- time::after_idle(duration:15.ms, true);
         let srv_a = select start_a {
             k@ true => tcp::serve(#addr: k ~ "127.0.0.1:0", #handler: f_a)$,
@@ -1534,8 +1535,8 @@ async fn c_cost_misc_02_handler_set_fn_standing_and_wake() -> Result<()> {
         let addr_a = tcp::server_addr(srv_a);
         let c_a = tcp::connect(addr_a)$;
 
-        let on_off = true;
-        let h: fn(conn: tcp::TcpStream) -> i64 = f1;
+        let mut on_off = true;
+        let mut h: fn(conn: tcp::TcpStream) -> i64 = f1;
         let srv_b = select on_off {
             k@ true => tcp::serve(#addr: k ~ "127.0.0.1:0", #handler: h)$,
             false => never()
@@ -1575,9 +1576,9 @@ async fn c_cost_misc_01_handler_mixed_gen_no_stale_fork_verdict() -> Result<()> 
         use sys::tcp;
         use sys::time;
 
-        let shared_ref: [&i64, null] = null;
-        let tick = 0;
-        let mismatches = 0;
+        let mut shared_ref: [&i64, null] = null;
+        let mut tick = 0;
+        let mut mismatches = 0;
 
         let rec burn = |n: i64, acc: i64| -> i64
             #[serial]
@@ -1613,7 +1614,7 @@ async fn c_cost_misc_01_handler_mixed_gen_no_stale_fork_verdict() -> Result<()> 
             never()
         };
 
-        let h: fn(conn: tcp::TcpStream) -> i64 = f1;
+        let mut h: fn(conn: tcp::TcpStream) -> i64 = f1;
         let srv = tcp::serve(#addr: "127.0.0.1:0", #handler: h)$;
         let addr = tcp::server_addr(srv);
 
@@ -1647,7 +1648,7 @@ run!(
     c_lib_03_same_boundary_seqguard_poller,
     r#"{
       use array;
-      let tick = 0;
+      let mut tick = 0;
       tick <- select tick { n if n < 8 => n + 1, _ => never() };
       let trig = select tick { 1 => 1, _ => never() };
       let f = |_: i64| {

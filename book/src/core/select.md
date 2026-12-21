@@ -136,7 +136,7 @@ collections and structures: testing `Array<[i64, string]>` as
 Consider we want to select from a value of type `[Array<i64>, i64, null]`,
 
 ```graphix
-let x: [Array<i64>, i64, null] = null;
+let mut x: [Array<i64>, i64, null] = null;
 x <- sys::time::timer(duration:1.s, false) ~ [1, 2, 3, 4, 5];
 x <- sys::time::timer(duration:2.s, false) ~ 7;
 select x {
@@ -165,7 +165,7 @@ names what is left when the arms run out: here `null`, which no arm matches
 This goes both ways, a match case that could never match is also an error.
 
 ```graphix,refused
-let x: [Array<i64>, i64, null] = null;
+let mut x: [Array<i64>, i64, null] = null;
 x <- sys::time::timer(duration:1.s, false) ~ [1, 2, 3, 4, 5];
 x <- sys::time::timer(duration:2.s, false) ~ 7;
 select x {
@@ -199,7 +199,7 @@ at some point. No analysis is done to determine if your guard covers the entire
 range of a type.
 
 ```graphix,refused
-let x: [Array<i64>, i64, null] = null;
+let mut x: [Array<i64>, i64, null] = null;
 x <- sys::time::timer(duration:1.s, false) ~ [1, 2, 3, 4, 5];
 x <- sys::time::timer(duration:2.s, false) ~ 7;
 select x {
@@ -259,7 +259,7 @@ makes it the event a literal arm acts on:
 
 ```graphix
 let n = array::iter([1, 2, 3, 2]);
-let twos = 0;
+let mut twos = 0;
 select n {
   t@ 2 => twos <- t ~ twos + 1,
   _ => never()
@@ -276,7 +276,7 @@ that don't, and we want to return a variant with a triple of the first two
 elements and the rest of the array or `Short with the whole array.
 
 ```graphix
-let a = [1, 2, 3, 4];
+let mut a = [1, 2, 3, 4];
 a <- [1];
 a <- [5, 6];
 select a {
@@ -418,7 +418,7 @@ Struct patterns, like tuple patterns, are pretty simple.
 Consider
 
 ```graphix
-let a = {x: 54, y: 23};
+let mut a = {x: 54, y: 23};
 a <- {x: 21, y: 88};
 a <- {x: 5, y: 42};
 a <- {x: 23, y: 32};
@@ -444,7 +444,7 @@ fields it needs, and the type checker completes the rest from the
 scrutinee's type:
 
 ```graphix
-let a = {x: 54, y: 23};
+let mut a = {x: 54, y: 23};
 a <- {x: 21, y: 88};
 a <- {x: 5, y: 42};
 a <- {x: 23, y: 32};
@@ -487,7 +487,7 @@ written after the select, and the partial pattern takes `a` from each:
 
 ```graphix
 let b = true;
-let z = never();
+let mut z = never();
 let v = select b { true => {a: [1], c: 1}, false => z };
 let r = select v { {a, ..} => "[a]" };
 // z is decided here, after the select
@@ -551,7 +551,7 @@ str::len(x)` reads `z` as a string, so a later `z <- 5` is refused.
 Variant patterns match variants. Consider,
 
 ```graphix
-let v: [`Bare, `Arg(i64), `MoreArg(string, i64)] = `Bare;
+let mut v: [`Bare, `Arg(i64), `MoreArg(string, i64)] = `Bare;
 v <- `Arg(42);
 v <- `MoreArg("hello world", 42);
 select v {
@@ -573,7 +573,7 @@ $ graphix test.gx
 Variant patterns enforce the same kinds of match case checking as all the other pattern types
 
 ```graphix,refused
-let v: [`Bare, `Arg(i64), `MoreArg(string, i64)] = `Bare;
+let mut v: [`Bare, `Arg(i64), `MoreArg(string, i64)] = `Bare;
 v <- `Arg(42);
 v <- `MoreArg("hello world", 42);
 select v {
@@ -687,8 +687,8 @@ is the right behaviour for a placeholder something else must write.
 Using select and connect together is one way to iterate in Graphix. Consider,
 
 ```graphix
-let a = [1, 2, 3, 4, 5];
-let len = 0;
+let mut a = [1, 2, 3, 4, 5];
+let mut len = 0;
 select a {
   [x, tl..] => {
     len <- len + 1;

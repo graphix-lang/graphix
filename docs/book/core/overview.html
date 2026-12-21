@@ -169,7 +169,7 @@
 <h2 id="connect-the-heart-of-reactivity"><a class="header" href="#connect-the-heart-of-reactivity">Connect: The Heart of Reactivity</a></h2>
 <p>This is where Graphix becomes special. The <code>&lt;-</code> operator (connect) is the only way to create cycles in your dataflow graph, and it's the key to writing reactive programs and loops.</p>
 <p><strong><a href="./connect.html">Connect</a></strong> is the most important section in this chapter. When you write:</p>
-<pre><code class="language-graphix fragment">let count = 0;
+<pre><code class="language-graphix fragment">let mut count = 0;
 count &lt;- timer ~ (count + 1)
 </code></pre>
 <p>You're telling Graphix: "When <code>timer</code> updates, increment <code>count</code> for the next cycle." Connect schedules updates for the future, which is how you build everything from simple counters to complex state machines. There's no <code>for</code> or <code>while</code>: a loop over time is connect and select working together, and iteration over a collection is the collection functions (<code>array::map</code>, <code>array::fold</code>, ...) or recursion.</p>

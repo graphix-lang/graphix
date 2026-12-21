@@ -7,7 +7,7 @@ use gui::{
 };
 mod icon;
 
-let value = 50.0;
+let mut value = 50.0;
 
 [&window(
     #icon: &icon::icon,

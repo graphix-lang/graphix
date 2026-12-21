@@ -14,4 +14,4 @@
 // all acc arms). The interpreted per-slot fold handles the
 // never-producing body correctly (fold never fires; both modes
 // agree on silence).
-{let a = [array::find, i64:0, i64:3]; array::fold([i64:4, i64:5], (i64:1, i64:2), |acc, x| a <- [i64:5, i64:6, i64:7, i64:8])}
+{let mut a = [array::find, i64:0, i64:3]; array::fold([i64:4, i64:5], (i64:1, i64:2), |acc, x| a <- [i64:5, i64:6, i64:7, i64:8])}

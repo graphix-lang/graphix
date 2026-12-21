@@ -109,7 +109,7 @@ display's actual state, so start the program on the release and clear
 the level with the program's exit:
 
 ```graphix,fragment
-let suspended = false;
+let mut suspended = false;
 {
   catch(e) { println("could not run: [e]"); suspended <- e ~ false };
   suspended <- kk ~ true;

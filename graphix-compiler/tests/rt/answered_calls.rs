@@ -46,7 +46,7 @@ async fn heard(code: &'static str) -> Result<Vec<CompactString>> {
 
 #[tokio::test]
 async fn a_handlers_write_comes_before_its_answer() -> Result<()> {
-    let order = heard("let v = \"\"; let h = |s: string| v <- s; v").await?;
+    let order = heard("let mut v = \"\"; let h = |s: string| v <- s; v").await?;
     assert_eq!(order, ["write \"a\"", "answer null"]);
     Ok(())
 }
@@ -55,7 +55,7 @@ async fn a_handlers_write_comes_before_its_answer() -> Result<()> {
 async fn a_handlers_multiple_writes_to_one_variable_come_before_its_answer() -> Result<()>
 {
     let order =
-        heard("let v = \"\"; let h = |s: string| { v <- s; v <- \"[s]!\"; s }; v")
+        heard("let mut v = \"\"; let h = |s: string| { v <- s; v <- \"[s]!\"; s }; v")
             .await?;
     assert_eq!(order, ["write \"a\"", "write \"a!\"", "answer \"a\""]);
     Ok(())

@@ -250,7 +250,7 @@ fn check_method_assertions<'a>(
 ) -> Result<()> {
     for method in methods.iter().filter(|m| !m.requires.is_empty()) {
         let Some((bind, site)) = lookup(method) else { continue };
-        if ctx.rebinds(bind) || ctx.var_written(bind) {
+        if ctx.var_written(bind) {
             let mut reqs = CompactString::const_new("");
             for (i, r) in method.requires.iter().enumerate() {
                 if i > 0 {
@@ -792,6 +792,7 @@ impl Trait {
                     Name { name: ArcStr::from(private.as_str()), ..m.name.clone() };
                 let b = BindExpr {
                     rec: false,
+                    mutable: false,
                     pattern: StructurePattern::Bind(name),
                     typ: signature_of(body, sig),
                     value: annotate_lambda(body, sig, &[literal!("self")]),
@@ -1845,6 +1846,7 @@ impl Impl {
             };
             let b = BindExpr {
                 rec: b.rec,
+                mutable: b.mutable,
                 pattern: b.pattern.clone(),
                 typ: b.typ.clone().or(declared),
                 value: annotate_lambda(&b.value, &sig, &head_vars),
@@ -2509,11 +2511,11 @@ impl CallSite {
         };
         let bind = method_bind(&def, m, &im, &self_t).at(&self.spec)?;
         self.retarget(ctx, bind);
-        if !ctx.rebinds(bind)
+        if !ctx.var_written(bind)
             && let Some(fv) = ctx.bind_to_lambda.get(&bind).cloned()
             && let Some(ldef) = fv.downcast_ref::<LambdaDef>()
         {
-            self.hold_static(ctx, bind);
+            self.record_resolved_callee(bind);
             self.resolve_static(ctx, ldef)?;
         }
         Ok(None)
@@ -2696,6 +2698,7 @@ impl CallSite {
                 true => {
                     let own = mk(ExprKind::Bind(Arc::new(BindExpr {
                         rec: false,
+                        mutable: false,
                         pattern: StructurePattern::Bind(literal!("#t").into()),
                         typ: Some(mem.clone()),
                         value: mk(ExprKind::Ref {

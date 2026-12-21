@@ -37,7 +37,7 @@ run!(dynamic_module0, DYNAMIC_MODULE0, is(Value::I64(2)); FuseExpect::None);
 // good load runs on: a write through its exported `&mut` still reaches it.
 const DYNAMIC_MODULE_SOURCE_ERROR: &str = r#"
 {
-    let src: [string, Error<`E>] = "let x = 0; let rx = &mut x; let y = x * 10";
+    let mut src: [string, Error<`E>] = "let mut x = 0; let rx = &mut x; let y = x * 10";
     let status = mod foo dynamic {
         sig { use core; val rx: &mut i64; val y: i64 };
         source src
@@ -55,7 +55,7 @@ run!(dynamic_module_source_error_keeps_the_load, DYNAMIC_MODULE_SOURCE_ERROR, is
 // the status and the last good load still computes.
 const DYNAMIC_MODULE_BAD_SOURCE_KEEPS_THE_LOAD: &str = r#"
 {
-    let src: [string, Error<`E>] = "let x = 0; let rx = &mut x; let y = x * 10";
+    let mut src: [string, Error<`E>] = "let mut x = 0; let rx = &mut x; let y = x * 10";
     let status = mod foo dynamic {
         sig { use core; val rx: &mut i64; val y: i64 };
         source src
@@ -72,16 +72,16 @@ run!(dynamic_module_bad_source_keeps_the_load, DYNAMIC_MODULE_BAD_SOURCE_KEEPS_T
 // follows it loads and runs.
 const DYNAMIC_MODULE_GOOD_SOURCE_AFTER_A_BAD_ONE: &str = r#"
 {
-    let step = 0;
+    let mut step = 0;
     step <- select step { k if k < 6 => (k ~ step) + 1, _ => never() };
-    let src: [string, Error<`E>] = "let x = 0; let rx = &mut x; let y = x * 10";
+    let mut src: [string, Error<`E>] = "let mut x = 0; let rx = &mut x; let y = x * 10";
     let status = mod foo dynamic {
         sig { use core; val rx: &mut i64; val y: i64 };
         source src
     };
     src <- select step {
         1 => step ~ "let x = ;",
-        3 => step ~ "let x = 0; let rx = &mut x; let y = x * 100",
+        3 => step ~ "let mut x = 0; let rx = &mut x; let y = x * 100",
         _ => never()
     };
     *foo::rx <- select step { 5 => step ~ 5, _ => never() };
@@ -166,12 +166,12 @@ run!(
 run!(
     dynamic_module_bad_source_then_a_cast_reload_narrows,
     r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { k if k < 7 => (k ~ step) + 1, _ => never() };
     let first = "type C = Abstract<i64>; impl Cast for C {}; let make = |x: i64| C(x)";
     let typo = "type C = Abstract<i64>; impl Cast for C { let to_value = |c: C| ; }; let make = |x: i64| C(x)";
     let good = "type C = Abstract<i64>; impl Cast for C { let to_value = |c: C| c.0 * 10 }; let make = |x: i64| C(x)";
-    let source: [string, Error<`E>] = first;
+    let mut source: [string, Error<`E>] = first;
     let status = mod foo dynamic {
         sig { use core; type C; impl Cast for C; val make: fn(x: i64) -> C };
         source source
@@ -195,11 +195,11 @@ run!(
 run!(
     dynamic_module_a_trait_reloads_with_the_source,
     r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { k if k < 7 => (k ~ step) + 1, _ => never() };
     let first = "trait T { val d: fn(self) -> i64 }; type C = Abstract<i64>; impl T for C { let d = |c: C| c.0 + 1 }; let make = |x: i64| T::d(C(x))";
     let good = "trait T { val d: fn(self) -> i64 }; type C = Abstract<i64>; impl T for C { let d = |c: C| c.0 + 2 }; let make = |x: i64| T::d(C(x))";
-    let source: [string, Error<`E>] = first;
+    let mut source: [string, Error<`E>] = first;
     let status = mod foo dynamic {
         sig { use core; val make: fn(x: i64) -> i64 };
         source source
@@ -209,7 +209,7 @@ run!(
         3 => step ~ good,
         _ => never()
     };
-    let seen: Array<i64> = [];
+    let mut seen: Array<i64> = [];
     seen <- select step {
         2 => step ~ array::push(seen, foo::make(5)),
         5 => step ~ array::push(seen, foo::make(5)),
@@ -227,7 +227,7 @@ run!(
 run!(
     dynamic_cast_reload_gains_a_method,
     r#"{
-    let source = "type C = Abstract<i64>; impl Cast for C {}; let make = |x: i64| C(x)";
+    let mut source = "type C = Abstract<i64>; impl Cast for C {}; let make = |x: i64| C(x)";
     let status = mod foo dynamic {
         sig { use core; type C; impl Cast for C; val make: fn(x: i64) -> C };
         source source
@@ -245,16 +245,16 @@ run!(
 run!(
     a_dynamic_module_publishes_before_its_readers,
     r#"{
-  let n = 0;
+  let mut n = 0;
   n <- select n < 12 { true => n + 1, false => never() };
-  let src = "let v = 5";
+  let mut src = "let v = 5";
   src <- select n { 2 => "let v = 7", _ => never() };
   let status = mod foo dynamic {
     sig { use core; val v: i64 };
     source src
   };
   let a = foo::v;
-  let seen: Array<i64> = [];
+  let mut seen: Array<i64> = [];
   seen <- a ~ array::push(seen, a);
   select n { 12 => (status, seen), _ => never() }
 }"#,
@@ -362,9 +362,9 @@ fn relay(imports: &str, sig: &str, body: &str) -> String {
     format!(
         r#"{{
     let source = "
-        let foo = never();
+        let mut foo = never();
         let rfoo = &mut foo;
-        let bar = never();
+        let mut bar = never();
         select foo {{ x => bar <- dbg(x) }}{body}
     ";
     sys::net::publish("/local/test", source)?;
@@ -754,9 +754,9 @@ let y = super::x + 2
 run!(
     module_check_refusal_names_no_sibling_local,
     |v: Result<&Value>| matches!(v, Err(e) if format!("{e:#}").contains("::n")
-        && format!("{e:#}").ends_with("left open: annotate `x` (line 2, column 5 in module /test)")),
+        && format!("{e:#}").ends_with("left open: annotate `x` (line 2, column 9 in module /test)")),
     "/test.gx" => r#"
-let x = never();
+let mut x = never();
 mod m;
 mod n;
 x <- 1;
@@ -806,7 +806,7 @@ run!(
     module_check_reads_an_annotated_outer_type,
     is(Value::I64(2)),
     "/test.gx" => r#"
-let x: i64 = never();
+let mut x: i64 = never();
 x <- 1;
 mod m;
 let result = m::y
@@ -933,7 +933,7 @@ async fn use_in_value_position_is_compile_error() {
 
 #[tokio::test]
 async fn use_value_soundness_witness_rejected() {
-    let src = r#"{let a = {let a = [true]; let tag = use array::*; {catch(e) tag <- e.0; any(a[i64:5]?, i64:0)}; select tag {"" => never(""), t => t}}; select a {[init.., x] => x * i64:100, _ => i64:0}}"#;
+    let src = r#"{let a = {let a = [true]; let mut tag = use array::*; {catch(e) tag <- e.0; any(a[i64:5]?, i64:0)}; select tag {"" => never(""), t => t}}; select a {[init.., x] => x * i64:100, _ => i64:0}}"#;
     let e = refusal(src, crate::TEST_REGISTER).await.unwrap();
     assert!(e.contains("a use declaration is not an expression"), "{e}");
 }
@@ -966,15 +966,15 @@ async fn bottom_connect_target_witness_rejected() {
     // ⊥-initialized binding written through `catch` cannot widen past its uses.
     for (src, refused) in [
         (
-            r#"{let outer = never(); catch(e) outer <- i64:1; let g = || {let inner = type M = [`M(Map<string, i64>), `N]; catch(e) inner <- array::filter(["a", "b"], |s| str::len(s) > i64:5); error(`A)?; inner}; let v = g(); error(`B)?; v - outer}"#,
+            r#"{let mut outer = never(); catch(e) outer <- i64:1; let g = || {let mut inner = type M = [`M(Map<string, i64>), `N]; catch(e) inner <- array::filter(["a", "b"], |s| str::len(s) > i64:5); error(`A)?; inner}; let v = g(); error(`B)?; v - outer}"#,
             "a type definition is not an expression",
         ),
         (
-            r#"{let dummy = i64:0; let g = || {let inner = dummy <- i64:1; catch(e) inner <- array::filter(["a", "b"], |s| str::len(s) > i64:5); error(`A)?; inner}; let v = g(); v - i64:1}"#,
+            r#"{let mut dummy = i64:0; let g = || {let mut inner = dummy <- i64:1; catch(e) inner <- array::filter(["a", "b"], |s| str::len(s) > i64:5); error(`A)?; inner}; let v = g(); v - i64:1}"#,
             "a connect (`<-`) produces no value",
         ),
         (
-            r#"{let g = || {let inner = never(); catch(e) inner <- array::filter(["a", "b"], |s| str::len(s) > i64:5); error(`A)?; inner}; let v = g(); v - i64:1}"#,
+            r#"{let g = || {let mut inner = never(); catch(e) inner <- array::filter(["a", "b"], |s| str::len(s) > i64:5); error(`A)?; inner}; let v = g(); v - i64:1}"#,
             "cannot compute",
         ),
     ] {
@@ -989,24 +989,24 @@ async fn connect_refused_in_value_positions() {
         // guard (`n<-1` parses as connect, not `n < -1`)
         r#"{ let x = -5; select x { n if n<-1 => "below", _ => "other" } }"#,
         // annotated and unannotated bindings
-        r#"{ let x = 0; let b: bool = x<-1; b }"#,
-        r#"{ let x = 0; let b = x<-1; b }"#,
+        r#"{ let mut x = 0; let b: bool = x<-1; b }"#,
+        r#"{ let mut x = 0; let b = x<-1; b }"#,
         // operands (binary, unary, deref, parenthesized)
-        r#"{ let x = 0; (x <- 1) + 1 }"#,
-        r#"{ let x = 0; !(x <- 1) }"#,
-        r#"{ let x = 0; *(x <- 1) }"#,
+        r#"{ let mut x = 0; (x <- 1) + 1 }"#,
+        r#"{ let mut x = 0; !(x <- 1) }"#,
+        r#"{ let mut x = 0; *(x <- 1) }"#,
         // call arguments
-        r#"{ let x = 0; let f = |v| v; f(x <- 1) }"#,
+        r#"{ let mut x = 0; let f = |v| v; f(x <- 1) }"#,
         // collection elements and struct/map fields
-        r#"{ let x = 0; [x <- 1, true] }"#,
-        r#"{ let x = 0; (x <- 1, 1) }"#,
-        r#"{ let x = 0; { a: x <- 1 } }"#,
-        r#"{ let x = 0; {"k" => x <- 1} }"#,
+        r#"{ let mut x = 0; [x <- 1, true] }"#,
+        r#"{ let mut x = 0; (x <- 1, 1) }"#,
+        r#"{ let mut x = 0; { a: x <- 1 } }"#,
+        r#"{ let mut x = 0; {"k" => x <- 1} }"#,
         // select scrutinee and connect rhs
-        r#"{ let x = 0; select (x <- 1) { _ => 0 } }"#,
-        r#"{ let x = 0; let y = 0; y <- (x <- 1); y }"#,
+        r#"{ let mut x = 0; select (x <- 1) { _ => 0 } }"#,
+        r#"{ let mut x = 0; let mut y = 0; y <- (x <- 1); y }"#,
         // deref connect in value position
-        r#"{ let x = 0; let r = &mut x; let b = *r <- 1; b }"#,
+        r#"{ let mut x = 0; let r = &mut x; let b = *r <- 1; b }"#,
     ] {
         let e = refusal(src, crate::TEST_REGISTER).await.unwrap();
         assert!(e.contains("a connect (`<-`) produces no value"), "{src}: {e}");
@@ -1018,15 +1018,15 @@ run!(
     r#"{
         let x = -5;
         let a = select x { n if n < -1 => "below", _ => "other" };
-        let b = 0;
-        let c = 0;
-        let d = 0;
+        let mut b = 0;
+        let mut c = 0;
+        let mut d = 0;
         let f = |v| b <- v;
         let g = || { let k = 2; c <- k };
         select true { true => (d <- x ~ 3), false => never() };
         f(5);
         g();
-        let seen = 0;
+        let mut seen = 0;
         never(seen <- x);
         select (b, c, d, seen) { (5, 2, 3, -5) => (a, b, c, d, seen), _ => never() }
     }"#,
@@ -1049,7 +1049,7 @@ val f: fn(x: i64) -> i64;
     "/test/m.gx" => r#"
 type P = { title: string, ok: bool };
 let f = |x: i64| -> i64 {
-    let toast: [P, null] = null;
+    let mut toast: [P, null] = null;
     let fail = |t: string| -> null {
         toast <- { title: t, ok: false };
         null
@@ -1128,8 +1128,8 @@ run!(dynamic_module_missing_import, DYNAMIC_MODULE_MISSING_IMPORT, load_refused(
 // and fires nothing at the wake.
 const DYNAMIC_MODULE_SLEEP: &str = r#"
 {
-    let src = "let x = 0; x <- select x { v if v < 100 => v + 1, _ => never() }";
-    let step = 0;
+    let src = "let mut x = 0; x <- select x { v if v < 100 => v + 1, _ => never() }";
+    let mut step = 0;
     step <- select step { s if s < 30 => s + 1, _ => never() };
     let x = select step < 10 || step >= 20 {
         true => {
@@ -1176,7 +1176,7 @@ async fn module_errors_are_framed_by_the_module() -> Result<()> {
 // defines the same hidden type with another representation.
 const DYNAMIC_MODULE_AFTER_A_FAILURE: &str = r#"
 {
-    let source = """type C = Abstract<string>; let make = |x: i64| C("v"); let h = missing""";
+    let mut source = """type C = Abstract<string>; let make = |x: i64| C("v"); let h = missing""";
     source <- sys::time::after_idle(
         duration:10.ms,
         "type C = Abstract<i64>; let make = |x: i64| C(x); let h = make(41).0 + 1"
@@ -1200,8 +1200,8 @@ run!(
     module_check_unifies_outer_cells_refused,
     graphix_package_core::testing::refused("the check decides a type the code around the module left open"),
     "/test.gx" => r#"
-        let x = [];
-        let y = [];
+        let mut x = [];
+        let mut y = [];
         let rx = &mut x;
         mod m;
         y <- ["s"];
@@ -1218,7 +1218,7 @@ run!(
     module_feeding_an_open_outer_binding_leaves_it_open,
     prints(r#""s""#),
     "/test.gx" => r#"
-        let x = never();
+        let mut x = never();
         mod m;
         x <- "s";
         let result = x
@@ -1314,7 +1314,7 @@ run!(
     "#,
     "/test/m.gx" => r#"
         use super::*;
-        let s = 0;
+        let mut s = 0;
         s <- 1;
         let n = s
     "#
@@ -1333,7 +1333,7 @@ run!(
     "/test/m.gx" => r#"
         use super::s;
         let k = s(2);
-        let s = 0;
+        let mut s = 0;
         s <- 1;
         let n = s + k
     "#
@@ -1401,7 +1401,7 @@ run!(
     module_reads_an_outer_binding,
     is(Value::I64(5)),
     "/test.gx" => r#"
-        let v = never();
+        let mut v = never();
         v <- [`A, `B][0];
         mod inner;
         let result = inner::f(5)
@@ -1484,7 +1484,7 @@ const LOADED_BODY_IS_TOP_LEVEL: &str = r#"
     let status = mod foo dynamic {
         sig { use core; val w: i64 };
         source """
-            let z: Any = never();
+            let mut z: Any = never();
             let f = |x| { z <- x; x };
             let a = f("s");
             let w = f(1)
@@ -1561,7 +1561,7 @@ run!(impl_narrower_than_declared, IMPL_NARROWER_THAN_DECLARED,
 // the old one may still be held.
 const RELOAD_CHANGES_A_REPRESENTATION: &str = r#"
 {
-    let source = """type C = Abstract<string>; let make = |x: i64| C("v")""";
+    let mut source = """type C = Abstract<string>; let make = |x: i64| C("v")""";
     sys::net::publish("/local/reprchange", source)?;
     let status = mod foo dynamic {
         sig { use core; type C; val make: fn(x: i64) -> C };
@@ -1579,7 +1579,7 @@ run!(reload_changes_a_representation, RELOAD_CHANGES_A_REPRESENTATION,
 // write to a val in that cycle reaches it.
 const SOURCE_ERROR_KEEPS_THE_BODY_RUNNING: &str = r#"
 {
-    let src: [string, Error<`E>] = "let x = 0; let rx = &mut x; let y = x * 10";
+    let mut src: [string, Error<`E>] = "let mut x = 0; let rx = &mut x; let y = x * 10";
     let status = mod foo dynamic {
         sig { use core; val x: i64; val rx: &mut i64; val y: i64 };
         source src
@@ -1838,7 +1838,7 @@ run!(
     a_dynamic_guest_can_write_through_granted_mut_ref,
     is(Value::I64(99)),
     "/test.gx" => r#"
-        let limit = 10;
+        let mut limit = 10;
         let rlimit = &mut limit;
         let s = mod guest dynamic {
             sig { use super::rlimit; val v: i64 };
@@ -1872,21 +1872,21 @@ impl WithInterface {
 pub(crate) const BODY_WRITES_ITS_VAL: WithInterface = WithInterface {
     root: "mod a; let result = skip(#n: 1, a::f(a::f ~ 1))",
     gxi: "val f: fn(x: i64) -> i64",
-    gx: "let f = |x: i64| -> i64 x + 1; f <- |x: i64| -> i64 x + 100",
+    gx: "let mut f = |x: i64| -> i64 x + 1; f <- |x: i64| -> i64 x + 100",
 };
 
 /// The root writes `*a::rf`; the body calls its own `f`.
 pub(crate) const ROOT_WRITES_A_VAL: WithInterface = WithInterface {
     root: "mod a; *a::rf <- |x: i64| -> i64 x + 100; let result = skip(#n: 1, a::r)",
     gxi: "val f: fn(x: i64) -> i64; val rf: &mut fn(x: i64) -> i64; val r: i64",
-    gx: "let f = |x: i64| -> i64 x + 1; let rf = &mut f; let r = f(f ~ 1)",
+    gx: "let mut f = |x: i64| -> i64 x + 1; let rf = &mut f; let r = f(f ~ 1)",
 };
 
 /// The root writes `*a::rf`; the body calls an alias of its own `f`.
 pub(crate) const ROOT_WRITES_AN_ALIASED_VAL: WithInterface = WithInterface {
     root: "mod a; *a::rf <- |x: i64| -> i64 x + 100; let result = skip(#n: 1, a::r)",
     gxi: "val f: fn(x: i64) -> i64; val rf: &mut fn(x: i64) -> i64; val r: i64",
-    gx: "let f = |x: i64| -> i64 x + 1; let rf = &mut f; let h = f; let r = h(h ~ 1)",
+    gx: "let mut f = |x: i64| -> i64 x + 1; let rf = &mut f; let h = f; let r = h(h ~ 1)",
 };
 
 /// The body writes its own `f`; a module loaded after the write calls
@@ -1899,13 +1899,13 @@ pub(crate) const BODY_WRITE_BEFORE_A_LOAD: WithInterface = WithInterface {
         let result = d::v
     "#,
     gxi: "val f: fn(x: i64) -> i64",
-    gx: "let f = |x: i64| -> i64 x + 1; f <- |x: i64| -> i64 x + 100",
+    gx: "let mut f = |x: i64| -> i64 x + 1; f <- |x: i64| -> i64 x + 100",
 };
 
 /// The root writes a dynamic module's exported `*d::rf`, compiled before
 /// the load; the loaded body calls its own `f`.
 pub(crate) const ROOT_WRITE_BEFORE_A_LOAD: &str = r#"
-    let src = "let f = |x: i64| -> i64 x + 1; let rf = &mut f; let v = f(f ~ 1)";
+    let src = "let mut f = |x: i64| -> i64 x + 1; let rf = &mut f; let v = f(f ~ 1)";
     let s = mod d dynamic {
         sig { val f: fn(x: i64) -> i64; val rf: &mut fn(x: i64) -> i64; val v: i64 };
         source src
@@ -1958,13 +1958,13 @@ run!(
     a_reload_may_write_what_an_old_instance_calls,
     r#"
     {
-        let src = "let f = |x: i64| -> i64 x + 1; let g = |x: i64| -> i64 f(x)";
+        let mut src = "let f = |x: i64| -> i64 x + 1; let g = |x: i64| -> i64 f(x)";
         let s = mod d dynamic {
             sig { val f: fn(x: i64) -> i64; val g: fn(x: i64) -> i64 };
             source src
         };
         let r = d::g(d::g ~ 1);
-        src <- once(r) ~ "let f = |x: i64| -> i64 x + 1; f <- |x: i64| -> i64 x + 100; let g = |x: i64| -> i64 f(x)";
+        src <- once(r) ~ "let mut f = |x: i64| -> i64 x + 1; f <- |x: i64| -> i64 x + 100; let g = |x: i64| -> i64 f(x)";
         skip(#n: 1, select s { error as e => e, null as _ => "loaded" })
     }
     "#,
@@ -1974,14 +1974,14 @@ run!(
 /// `f` and `g` over it, the implementation written through exported `rf`.
 const F_AND_G: (&str, &str) = (
     "val f: fn(x: i64) -> i64; val rf: &mut fn(x: i64) -> i64; val g: fn(x: i64) -> i64",
-    "let f = |x: i64| -> i64 x + 1; let rf = &mut f; let g = |x: i64| -> i64 f(x)",
+    "let mut f = |x: i64| -> i64 x + 1; let rf = &mut f; let g = |x: i64| -> i64 f(x)",
 );
 
 /// The root writes `*a::rf` from inside the arm holding the module, which
 /// sleeps for two cycles and wakes.
 pub(crate) const A_WRITE_IN_A_SLEEPING_ARM: WithInterface = WithInterface {
     root: r#"
-        let ep = 0;
+        let mut ep = 0;
         ep <- select ep { n if n < 8 => n + 1, _ => never() };
         let is_on = select ep { 3 => false, 4 => false, _ => true };
         let r = select is_on {
@@ -2012,7 +2012,7 @@ run!(
     a_write_through_an_interface_outlasts_a_sleep_in_an_instance,
     is(Value::String("101 101".into())),
     "/test.gx" => r#"
-        let ep = 0;
+        let mut ep = 0;
         ep <- select ep { n if n < 8 => n + 1, _ => never() };
         let is_on = select ep { 3 => false, 4 => false, _ => true };
         let mk = |t: i64| -> (i64, i64) {
@@ -2032,7 +2032,7 @@ run!(
     a_body_write_reaches_a_call_through_its_interface_in_an_instance,
     is(Value::I64(101)),
     "/test.gx" => r#"
-        let ep = 0;
+        let mut ep = 0;
         ep <- select ep { n if n < 3 => n + 1, _ => never() };
         let k = |t: i64| -> i64 { mod a; a::f(t) };
         let r = k(ep ~ 1);
@@ -2049,7 +2049,7 @@ run!(
     is(Value::I64(5)),
     "/test.gx" => "mod a; let result = seq { a::set(5); a::v }",
     "/test/a.gxi" => "val v: i64; val set: fn(x: i64) -> i64",
-    "/test/a.gx" => "let v = 0; let set = |x: i64| -> i64 { v <- x; x }"; FuseExpect::Jit
+    "/test/a.gx" => "let mut v = 0; let set = |x: i64| -> i64 { v <- x; x }"; FuseExpect::Jit
 );
 
 run!(
@@ -2057,7 +2057,7 @@ run!(
     is(Value::I64(7)),
     "/test.gx" => "mod a; let result = seq { *a::rv <- 7; a::get(null) }",
     "/test/a.gxi" => "val rv: &mut i64; val get: fn(u: null) -> i64",
-    "/test/a.gx" => "let v = 0; let rv = &mut v; let get = |u: null| -> i64 u ~ v"; FuseExpect::Jit
+    "/test/a.gx" => "let mut v = 0; let rv = &mut v; let get = |u: null| -> i64 u ~ v"; FuseExpect::Jit
 );
 
 // A write to a module's binding lands on both sides of the interface pair
@@ -2067,9 +2067,9 @@ run!(
     a_write_through_an_interface_reaches_an_earlier_reader_of_the_body,
     is(Value::I64(11)),
     "/test.gx" => r#"
-        let ep = 0;
+        let mut ep = 0;
         ep <- select ep { n if n < 4 => n + 1, _ => never() };
-        let h: fn(k: i64) -> i64 = never();
+        let mut h: fn(k: i64) -> i64 = never();
         let r = h(1);
         mod a;
         h <- a::g;
@@ -2077,16 +2077,16 @@ run!(
         let result = select ep { 3 => r, _ => never() }
     "#,
     "/test/a.gxi" => "val rx: &mut i64; val g: fn(k: i64) -> i64",
-    "/test/a.gx" => "let x = 0; let rx = &mut x; let g = |k: i64| -> i64 x + k"; FuseExpect::Jit
+    "/test/a.gx" => "let mut x = 0; let rx = &mut x; let g = |k: i64| -> i64 x + k"; FuseExpect::Jit
 );
 
 run!(
     a_body_write_reaches_an_earlier_reader_through_its_interface,
     is(Value::I64(11)),
     "/test.gx" => r#"
-        let ep = 0;
+        let mut ep = 0;
         ep <- select ep { n if n < 4 => n + 1, _ => never() };
-        let h: fn(k: i64) -> i64 = never();
+        let mut h: fn(k: i64) -> i64 = never();
         let r = h(1);
         mod a;
         h <- |k: i64| -> i64 a::x + k;
@@ -2094,7 +2094,7 @@ run!(
         let result = select ep { 3 => r, _ => never() }
     "#,
     "/test/a.gxi" => "val x: i64; val set: fn(v: i64) -> i64",
-    "/test/a.gx" => "let x = 0; let set = |v: i64| -> i64 { x <- v; v }"; FuseExpect::Jit
+    "/test/a.gx" => "let mut x = 0; let set = |v: i64| -> i64 { x <- v; v }"; FuseExpect::Jit
 );
 
 // A val and the binding implementing it are one variable: writes through
@@ -2105,7 +2105,7 @@ run!(
     is(Value::String("7 9".into())),
     "/test.gx" => r#"
         mod a;
-        let ep = 0;
+        let mut ep = 0;
         ep <- select ep { n if n < 3 => n + 1, _ => never() };
         let go = select ep { 1 => null, _ => never() };
         *a::ry <- go ~ 9;
@@ -2114,7 +2114,7 @@ run!(
     "#,
     "/test/a.gxi" => "val s: {x: i64, y: i64}; val ry: &mut i64; val bump: fn(t: null) -> null",
     "/test/a.gx" => r#"
-        let s = {x: 0, y: 0};
+        let mut s = {x: 0, y: 0};
         let ry = &mut s.y;
         let bump = |t: null| -> null { let rx = &mut s.x; *rx <- t ~ 7; t }
     "#; FuseExpect::Jit
@@ -2125,7 +2125,7 @@ run!(
     is(Value::I64(20)),
     "/test.gx" => r#"
         mod a;
-        let ep = 0;
+        let mut ep = 0;
         ep <- select ep { n if n < 4 => n + 1, _ => never() };
         let t = select ep { 1 => 0, _ => never() };
         *a::rv <- t ~ 10;
@@ -2133,7 +2133,7 @@ run!(
         let result = select ep { 4 => a::v, _ => never() }
     "#,
     "/test/a.gxi" => "val v: i64; val rv: &mut i64; val set: fn(x: i64) -> i64",
-    "/test/a.gx" => "let v = 1; let rv = &mut v; let set = |x: i64| -> i64 { v <- x; x }"; FuseExpect::Jit
+    "/test/a.gx" => "let mut v = 1; let rv = &mut v; let set = |x: i64| -> i64 { v <- x; x }"; FuseExpect::Jit
 );
 
 // A level written through an exported `&mut` and from inside the body is
@@ -2143,7 +2143,7 @@ run!(
     is(Value::String("0 4".into())),
     "/test.gx" => r#"
         mod a;
-        let ep = 0;
+        let mut ep = 0;
         ep <- select ep { n if n < 5 => n + 1, _ => never() };
         let q1 = queuefn(#count: a::rd, #clock: null, |x: i64| -> i64 x);
         let s = a::set(100);
@@ -2152,7 +2152,7 @@ run!(
         let result = select ep { 5 => "[a::d] [n]", _ => never() }
     "#,
     "/test/a.gxi" => "val d: i64; val rd: &mut i64; val set: fn(x: i64) -> i64",
-    "/test/a.gx" => "let d = 5; let rd = &mut d; let set = |x: i64| -> i64 { d <- x; x }"; FuseExpect::Jit
+    "/test/a.gx" => "let mut d = 5; let rd = &mut d; let set = |x: i64| -> i64 { d <- x; x }"; FuseExpect::Jit
 );
 
 // What a write through an exported `&mut` lands while the module's arm
@@ -2161,10 +2161,10 @@ run!(
     a_write_through_an_interface_while_its_arm_sleeps_fires_once,
     is(Value::I64(2)),
     "/test.gx" => r#"
-        let ep = 0;
+        let mut ep = 0;
         ep <- select ep { n if n < 12 => n + 1, _ => never() };
         let is_on = select ep { k if k > 5 && k < 9 => false, _ => true };
-        let rv: [&mut i64, null] = null;
+        let mut rv: [&mut i64, null] = null;
         let r = select is_on {
             true => { mod a; rv <- once(ep) ~ a::rv; a::g(ep ~ 1) },
             false => never()
@@ -2176,7 +2176,7 @@ run!(
         let result = select ep { 12 => fires, _ => never() }
     "#,
     "/test/a.gxi" => "val v: i64; val rv: &mut i64; val g: fn(x: i64) -> i64",
-    "/test/a.gx" => "let v = 0; let rv = &mut v; let g = |x: i64| -> i64 x + v"; FuseExpect::Jit
+    "/test/a.gx" => "let mut v = 0; let rv = &mut v; let g = |x: i64| -> i64 x + v"; FuseExpect::Jit
 );
 
 // A reload drops what the body it replaces wrote and had not landed, a
@@ -2185,15 +2185,15 @@ run!(
     a_reload_drops_the_replaced_bodys_pending_writes,
     r#"
     {
-        let ep = 0;
+        let mut ep = 0;
         ep <- select ep { n if n < 9 => n + 1, _ => never() };
-        let src = r"let go = never(); let rgo = &mut go; let f = |x: i64| -> i64 x + 1; f <- go ~ |x: i64| -> i64 x + 10; let rf = &mut f; *rf <- go ~ |x: i64| -> i64 x + 20; let r = 0";
+        let mut src = r"let mut go = never(); let rgo = &mut go; let mut f = |x: i64| -> i64 x + 1; f <- go ~ |x: i64| -> i64 x + 10; let rf = &mut f; *rf <- go ~ |x: i64| -> i64 x + 20; let r = 0";
         let s = mod d dynamic {
             sig { val rgo: &mut i64; val f: fn(x: i64) -> i64; val r: i64 };
             source src
         };
         *d::rgo <- select ep { 3 => 1, _ => never() };
-        src <- select ep { 4 => r"let go = 0; let rgo = &mut go; let f = |x: i64| -> i64 x + 2; let r = f(1)", _ => never() };
+        src <- select ep { 4 => r"let mut go = 0; let rgo = &mut go; let f = |x: i64| -> i64 x + 2; let r = f(1)", _ => never() };
         select ep { 9 => "[d::r] [d::f(ep ~ 1)]", _ => never() }
     }
     "#,
@@ -2206,9 +2206,9 @@ run!(
     a_reload_is_not_held_to_the_replaced_bodys_write,
     r#"
     {
-        let ep = 0;
+        let mut ep = 0;
         ep <- select ep { n if n < 4 => n + 1, _ => never() };
-        let src = "let f = |x: i64| -> i64 x; f <- |x: i64| -> i64 x + 1; let n = 0";
+        let mut src = "let mut f = |x: i64| -> i64 x; f <- |x: i64| -> i64 x + 1; let n = 0";
         src <- select ep { 2 => "let f = |x: 'a| -> 'a x; let g = |u| f(u ~ \"s\"); let n = 1", _ => never() };
         let s = mod d dynamic {
             sig { val f: fn(x: i64) -> i64; val n: i64 };
@@ -2232,7 +2232,7 @@ fn load_beside_growing_collections(result: &str) -> String {
     let body = |v: i64, extra: &str| {
         let lets: Vec<String> = (0..60).map(|i| format!("let a{i} = {i} + v")).collect();
         format!(
-            "let v = {v}; let set = |x: i64| -> null {{ v <- x; null }}; {extra}{}",
+            "let mut v = {v}; let set = |x: i64| -> null {{ v <- x; null }}; {extra}{}",
             lets.join("; ")
         )
     };
@@ -2240,11 +2240,11 @@ fn load_beside_growing_collections(result: &str) -> String {
         (0..60).map(|i| format!("array::map(xs, |x| uniq(x) + {i})")).collect();
     format!(
         r#"{{
-    let ep = 0;
+    let mut ep = 0;
     ep <- select ep {{ n if n < 9 => n + 1, _ => never() }};
-    let xs: Array<i64> = never();
+    let mut xs: Array<i64> = never();
     xs <- select ep {{ 2 => [0, 1], 4 => [0, 1, 2, 3], 6 => [0, 1, 2, 3, 4, 5], _ => never() }};
-    let src: string = never();
+    let mut src: string = never();
     src <- select ep {{ 2 => "{first}", 4 => "{second}", 6 => "{third}", _ => never() }};
     let r = (
         {{
@@ -2254,7 +2254,7 @@ fn load_beside_growing_collections(result: &str) -> String {
         }},
         [{maps}]
     );
-    let seen = "";
+    let mut seen = "";
     seen <- r.0 ~ "[seen] [r.0]";
     {result}
 }}"#,
@@ -2291,14 +2291,14 @@ run!(
 run!(
     a_deleted_slots_closure_first_called_after_it_binds_a_sibling_function_statically,
     r#"{
-    let ep = 0;
+    let mut ep = 0;
     ep <- select ep { n if n < 14 => n + 1, _ => never() };
-    let ys: Array<i64> = [1];
+    let mut ys: Array<i64> = [1];
     ys <- select ep { 5 => [], _ => never() };
     let fs = array::map(ys, |y| { let h = |z: i64| z + 6; |x: i64| #[native] h(x) + y });
-    let saved: fn(x: i64) -> i64 = never();
+    let mut saved: fn(x: i64) -> i64 = never();
     saved <- select ep { 3 => ep ~ fs[0]$, _ => never() };
-    let xs: Array<i64> = never();
+    let mut xs: Array<i64> = never();
     xs <- select ep { 10 => [0, 1], _ => never() };
     let late = array::map(xs, |x| saved(x + ep));
     select ep { 14 => late, _ => never() }
@@ -2315,9 +2315,9 @@ run!(
 run!(
     a_function_saved_across_a_reload_retires_and_bottoms,
     r#"{
-    let ep = 0;
+    let mut ep = 0;
     ep <- select ep { n if n < 14 => n + 1, _ => never() };
-    let src: string = never();
+    let mut src: string = never();
     src <- select ep {
         2 => "let v = 1; let get = |x: i64| x + v",
         6 => "let v = 20; let get = |x: i64| x * 1000 + v",
@@ -2327,19 +2327,19 @@ run!(
         sig { val v: i64; val get: fn(x: i64) -> i64 };
         source src
     };
-    let saved: fn(x: i64) -> i64 = never();
+    let mut saved: fn(x: i64) -> i64 = never();
     saved <- select ep {
         4 => ep ~ d::get,
         11 => ep ~ d::get,
         _ => never()
     };
     let held = saved(ep);
-    let xs: Array<i64> = never();
+    let mut xs: Array<i64> = never();
     xs <- select ep { 8 => [0, 1], _ => never() };
     let late = array::map(xs, |x| saved(x + ep));
-    let seen_held = "";
+    let mut seen_held = "";
     seen_held <- held ~ "[seen_held] [ep]:[held]";
-    let seen_late = "";
+    let mut seen_late = "";
     seen_late <- late ~ "[seen_late] [ep]:[late]";
     let cur = d::get(ep);
     select ep { 14 => ep ~ "[cur] |[seen_held] |[seen_late]", _ => never() }
@@ -2357,19 +2357,19 @@ run!(
 run!(
     a_retired_saved_function_with_constant_arg_tears_down_under_pruning,
     r#"{
-    let ep = 0;
+    let mut ep = 0;
     ep <- select ep { n if n < 12 => n + 1, _ => never() };
-    let ticks_before = 0;
-    let ticks_after = 0;
-    let ticks_map0 = 0;
-    let ticks_map1 = 0;
+    let mut ticks_before = 0;
+    let mut ticks_after = 0;
+    let mut ticks_map0 = 0;
+    let mut ticks_map1 = 0;
     let rb = &mut ticks_before;
     let ra = &mut ticks_after;
     let rm0 = &mut ticks_map0;
     let rm1 = &mut ticks_map1;
-    let saved: fn(x: i64, r: &mut i64) -> i64 = never();
+    let mut saved: fn(x: i64, r: &mut i64) -> i64 = never();
     let before = saved(5, rb);
-    let src: string = never();
+    let mut src: string = never();
     src <- select ep {
         2 => "use super::ep; let f = |x: i64, r: &mut i64| -> i64 { *r <- ep ~ (*r + 1); x + ep }",
         6 => "let f = |x: i64, r: &mut i64| -> i64 x * 10",
@@ -2398,9 +2398,9 @@ run!(
     r#"{
     trait Sh { val sh: fn(self) -> i64 };
     let mk = |x: Sh| |u: i64| Sh::sh(x) + u + 5;
-    let ep = 0;
+    let mut ep = 0;
     ep <- select ep { n if n < 12 => n + 1, _ => never() };
-    let src: string = never();
+    let mut src: string = never();
     src <- select ep {
         2 => "use super::{Sh, mk}; type C = Abstract<i64>; impl Sh for C { let sh = |c: C| c.0 + 1 }; let make = mk(C(0))",
         6 => "use super::{Sh, mk}; type C = Abstract<i64>; impl Sh for C { let sh = |c: C| c.0 + 2000 }; let make = mk(C(0))",
@@ -2410,10 +2410,10 @@ run!(
         sig { use super::{Sh, mk}; val make: fn(x: i64) -> i64 };
         source src
     };
-    let saved: fn(x: i64) -> i64 = never();
+    let mut saved: fn(x: i64) -> i64 = never();
     saved <- select ep { 4 => ep ~ d::make, _ => never() };
     let held = saved(ep);
-    let seen = "";
+    let mut seen = "";
     seen <- held ~ "[seen] [ep]:[held]";
     select ep { 12 => ep ~ "[d::make(ep)] |[seen]", _ => never() }
 }"#,
@@ -2426,9 +2426,9 @@ run!(
 run!(
     a_failed_reload_keeps_the_live_load_and_saved_functions_running,
     r#"{
-    let ep = 0;
+    let mut ep = 0;
     ep <- select ep { n if n < 10 => n + 1, _ => never() };
-    let src: string = never();
+    let mut src: string = never();
     src <- select ep {
         2 => "let v = 10; let get = |x: i64| x + v",
         6 => "let v = 99; let get = |x: i64| nope(x)",
@@ -2438,9 +2438,9 @@ run!(
         sig { val v: i64; val get: fn(x: i64) -> i64 };
         source src
     };
-    let saved: fn(x: i64) -> i64 = never();
+    let mut saved: fn(x: i64) -> i64 = never();
     saved <- select ep { 4 => ep ~ d::get, _ => never() };
-    let errs = 0;
+    let mut errs = 0;
     errs <- select s { error as e => e ~ (errs + 1), null as _ => never() };
     select ep { 10 => ep ~ "[errs] [d::get(ep)] [saved(ep)]", _ => never() }
 }"#,
@@ -2459,9 +2459,9 @@ run!(
     let inner = |x: Sh| Sh::sh(x);
     let app = |x: Sh| inner(x) + 5;
     let wrap = |x: Sh| app(x);
-    let ep = 0;
+    let mut ep = 0;
     ep <- select ep { n if n < 12 => n + 1, _ => never() };
-    let src: string = never();
+    let mut src: string = never();
     src <- select ep {
         2 => "use super::{Sh, wrap}; impl Sh for i64 { let sh = |c: i64| c + 1 }; let make = wrap",
         7 => "use super::{Sh, wrap}; impl Sh for i64 { let sh = |c: i64| c + 2000 }; let make = wrap",
@@ -2475,12 +2475,12 @@ run!(
         sig { use super::{Sh, app}; val g: fn(x: i64) -> i64 };
         source "use super::{Sh, app}; let g = |x: i64| Sh::sh(x) + app(x)"
     };
-    let saved: fn(x: i64) -> i64 = never();
+    let mut saved: fn(x: i64) -> i64 = never();
     saved <- select ep { 4 => ep ~ d::make, _ => never() };
     let const_saved = saved(5);
     let const_wrap = wrap(5);
     let const_other = b::g(5);
-    let log = "";
+    let mut log = "";
     log <- select ep {
         5 => ep ~ "[const_saved],[const_wrap],[const_other]",
         11 => ep ~ "[log] | [const_saved],[const_wrap],[const_other]",
@@ -2500,7 +2500,7 @@ run!(
     r#"{
     trait H { val h: fn(self) -> i64 };
     let app = |x: H| H::h(x);
-    let ep = 0;
+    let mut ep = 0;
     ep <- select ep { n if n < 8 => n + 1, _ => never() };
     let s = mod d dynamic {
         sig {
@@ -2514,7 +2514,7 @@ run!(
         sig { use super::d; val f: fn(x: i64) -> i64 };
         source select ep { 4 => ep ~ "let f = |x: i64| d::T::m(x)", _ => never() }
     };
-    let err = "";
+    let mut err = "";
     err <- select s2 { error as e => e ~ "refused", null as _ => "accepted" };
     select ep { 8 => ep ~ "[d::inside(5)] [err]", _ => never() }
 }"#,
@@ -2527,9 +2527,9 @@ run!(
 run!(
     a_reload_declares_a_new_private_abstract_type_with_a_new_representation,
     r##"{
-    let ep = 0;
+    let mut ep = 0;
     ep <- select ep { n if n < 10 => n + 1, _ => never() };
-    let src: string = never();
+    let mut src: string = never();
     src <- select ep {
       2 => """type C = Abstract<i64>;
         impl Eq for C { let eq = |a, b| true };
@@ -2546,7 +2546,7 @@ run!(
       _ => never()
     };
     let s = mod d dynamic { sig { use core; use array; use json; val make: fn(x: i64) -> string }; source src };
-    let log = "";
+    let mut log = "";
     log <- select ep {
         4 => ep ~ d::make(4),
         9 => ep ~ "[log] | [d::make(9)]",
@@ -2565,9 +2565,9 @@ run!(
 run!(
     a_sig_declared_abstract_type_and_core_impl_follow_reloads,
     r##"{
-    let ep = 0;
+    let mut ep = 0;
     ep <- select ep { n if n < 10 => n + 1, _ => never() };
-    let src: string = never();
+    let mut src: string = never();
     src <- select ep {
         2 => """type C = Abstract<i64>;
             impl Eq for C { let eq = |a, b| true };
@@ -2585,9 +2585,9 @@ run!(
         sig { use core; type C; impl Eq for C; impl Display for C; val mk: fn(x: i64) -> C };
         source src
     };
-    let held: d::C = never();
+    let mut held: d::C = never();
     held <- select ep { 3 => ep ~ d::mk(1), _ => never() };
-    let log = "";
+    let mut log = "";
     log <- select ep {
         4 => ep ~ "[held == d::mk(2)] [held]",
         8 => ep ~ "[log] | [held == d::mk(2)] [held]",
@@ -2609,9 +2609,9 @@ run!(
     r#"{
     trait Sh { val sh: fn(self) -> i64 };
     let app = |x: Sh| Sh::sh(x) + 5;
-    let ep = 0;
+    let mut ep = 0;
     ep <- select ep { n if n < 14 => n + 1, _ => never() };
-    let src: string = never();
+    let mut src: string = never();
     src <- select ep {
         2 => "use super::{Sh, app}; impl Sh for i64 { let sh = |c: i64| c + 1 }; let make = app",
         6 => "use super::{Sh, app}; impl Sh for i64 { let sh = |c: i64| c + 2000 }; let make = app",
@@ -2621,13 +2621,13 @@ run!(
         sig { use super::{Sh, app}; impl Sh for i64; val make: fn(x: i64) -> i64 };
         source src
     };
-    let saved: fn(x: i64) -> i64 = never();
+    let mut saved: fn(x: i64) -> i64 = never();
     saved <- select ep { 4 => ep ~ d::make, _ => never() };
     let held = saved(ep);
-    let xs: Array<i64> = never();
+    let mut xs: Array<i64> = never();
     xs <- select ep { 8 => [0, 1], _ => never() };
     let late = array::map(xs, |x| saved(x + ep));
-    let seen = "";
+    let mut seen = "";
     seen <- late ~ "[seen] [d::make(ep)] [held] [late]";
     select ep { 14 => ep ~ seen, _ => never() }
 }"#,
@@ -2647,22 +2647,22 @@ run!(
     trait Sh { val sh: fn(self) -> i64 };
     impl Sh for i64 { let sh = |c: i64| c + 1 };
     let tick = |x: i64| Sh::sh(x) + count(x) * 1000;
-    let ep = 0;
+    let mut ep = 0;
     ep <- select ep { n if n < 14 => n + 1, _ => never() };
-    let src: string = never();
+    let mut src: string = never();
     src <- select ep {
         2 => "use super::tick; let make = tick",
         6 => "use super::tick; let make = tick",
         _ => never()
     };
     let s = mod d dynamic { sig { use super::tick; val make: fn(x: i64) -> i64 }; source src };
-    let saved: fn(x: i64) -> i64 = never();
+    let mut saved: fn(x: i64) -> i64 = never();
     saved <- select ep { 4 => ep ~ d::make, _ => never() };
     let held = saved(ep);
-    let xs: Array<i64> = never();
+    let mut xs: Array<i64> = never();
     xs <- select ep { 8 => [0, 1], _ => never() };
     let late = array::map(xs, |x| saved(x + ep));
-    let seen = "";
+    let mut seen = "";
     seen <- late ~ "[seen] [d::make(ep)] [held] [late]";
     select ep { 14 => ep ~ seen, _ => never() }
 }"#,
@@ -2679,10 +2679,10 @@ run!(
 fn a_function_saved_past_another_instances_load(first: &str, second: &str) -> String {
     format!(
         r#"
-let ep = 0;
+let mut ep = 0;
 ep <- select ep {{ n if n < 14 => n + 1, _ => never() }};
 let srcs = ["{first}", "{second}"];
-let xs0: Array<i64> = never();
+let mut xs0: Array<i64> = never();
 xs0 <- select ep {{ 2 => [0], 6 => [0, 1], _ => never() }};
 let f = |i: i64| {{
     let s = mod d dynamic {{
@@ -2692,10 +2692,10 @@ let f = |i: i64| {{
     d::make
 }};
 let slots = array::map(xs0, |i| f(i));
-let saved: fn(x: i64) -> i64 = never();
+let mut saved: fn(x: i64) -> i64 = never();
 saved <- select ep {{ 4 => ep ~ slots[0]$, _ => never() }};
 let other = slots[1]$;
-let xs: Array<i64> = never();
+let mut xs: Array<i64> = never();
 xs <- select ep {{ 10 => [0, 1], _ => never() }};
 let late = array::map(xs, |x| saved(x + ep));
 let result = select ep {{ 14 => ep ~ "[late] [other(ep)]", _ => never() }}
@@ -2743,13 +2743,13 @@ run!(
 run!(
     a_function_made_before_another_instances_load_keeps_a_blocks_imports,
     r##"{
-    let ep = 0;
+    let mut ep = 0;
     ep <- select ep { n if n < 14 => n + 1, _ => never() };
     let srcs = [
         r#"let mk = |k: i64| { use str::len; |x: i64| len("ab") + x + k }"#,
         "let mk = |k: i64| |x: i64| x * 1000 + k"
     ];
-    let xs0: Array<i64> = never();
+    let mut xs0: Array<i64> = never();
     xs0 <- select ep { 2 => [0], 6 => [0, 1], _ => never() };
     let f = |i: i64| {
         let s = mod d dynamic {
@@ -2759,11 +2759,11 @@ run!(
         d::mk
     };
     let slots = array::map(xs0, |i| f(i));
-    let saved: fn(k: i64) -> fn(x: i64) -> i64 = never();
+    let mut saved: fn(k: i64) -> fn(x: i64) -> i64 = never();
     saved <- select ep { 4 => ep ~ slots[0]$, _ => never() };
-    let g: fn(x: i64) -> i64 = never();
+    let mut g: fn(x: i64) -> i64 = never();
     g <- select ep { 5 => ep ~ saved(100), _ => never() };
-    let xs: Array<i64> = never();
+    let mut xs: Array<i64> = never();
     xs <- select ep { 10 => [0, 1], _ => never() };
     let late = array::map(xs, |x| g(x + ep));
     select ep { 14 => ep ~ late, _ => never() }
@@ -2781,15 +2781,15 @@ run!(
 run!(
     a_function_saved_past_another_instances_load_keeps_its_imports_past_a_failed_reload,
     r##"{
-    let ep = 0;
+    let mut ep = 0;
     ep <- select ep { n if n < 14 => n + 1, _ => never() };
-    let src0: string = never();
+    let mut src0: string = never();
     src0 <- select ep {
         2 => ep ~ r#"use str::len; let make = |x: i64| len("ab") + x"#,
         8 => ep ~ "use array::len; let make = |x: i64| nope(x)",
         _ => never()
     };
-    let xs0: Array<i64> = never();
+    let mut xs0: Array<i64> = never();
     xs0 <- select ep { 1 => [0], 6 => [0, 1], _ => never() };
     let f = |i: i64| {
         let s = mod d dynamic {
@@ -2802,11 +2802,11 @@ run!(
         d::make
     };
     let slots = array::map(xs0, |i| f(i));
-    let saved: fn(x: i64) -> i64 = never();
+    let mut saved: fn(x: i64) -> i64 = never();
     saved <- select ep { 4 => ep ~ slots[0]$, _ => never() };
     let own = slots[0]$;
     let other = slots[1]$;
-    let xs: Array<i64> = never();
+    let mut xs: Array<i64> = never();
     xs <- select ep { 11 => [0, 1], _ => never() };
     let late = array::map(xs, |x| saved(x + ep));
     let late_own = array::map(xs, |x| own(x + ep));
@@ -2821,7 +2821,7 @@ run!(
 run!(
     a_function_saved_past_another_instances_load_keeps_a_nested_modules_imports,
     r###"{
-    let ep = 0;
+    let mut ep = 0;
     ep <- select ep { n if n < 14 => n + 1, _ => never() };
     let srcs = [
         r##"let isrc = r#"use str::len; let f = |x: i64| len("ab") + x"#;
@@ -2837,7 +2837,7 @@ let r = mod inner dynamic {
 };
 let make = |x: i64| inner::f(x)"##
     ];
-    let xs0: Array<i64> = never();
+    let mut xs0: Array<i64> = never();
     xs0 <- select ep { 2 => [0], 6 => [0, 1], _ => never() };
     let f = |i: i64| {
         let s = mod d dynamic {
@@ -2847,10 +2847,10 @@ let make = |x: i64| inner::f(x)"##
         d::make
     };
     let slots = array::map(xs0, |i| f(i));
-    let saved: fn(x: i64) -> i64 = never();
+    let mut saved: fn(x: i64) -> i64 = never();
     saved <- select ep { 4 => ep ~ slots[0]$, _ => never() };
     let other = slots[1]$;
-    let xs: Array<i64> = never();
+    let mut xs: Array<i64> = never();
     xs <- select ep { 10 => [0, 1], _ => never() };
     let late = array::map(xs, |x| saved(x + ep));
     select ep { 14 => ep ~ "[late] [other(ep)]", _ => never() }
@@ -2864,9 +2864,9 @@ let make = |x: i64| inner::f(x)"##
 run!(
     a_dynamic_module_in_a_loaded_body_reads_its_own_imports,
     r##"{
-    let ep = 0;
+    let mut ep = 0;
     ep <- select ep { n if n < 8 => n + 1, _ => never() };
-    let src: string = never();
+    let mut src: string = never();
     src <- select ep {
         2 => """let isrc = r"use array::len; let f = |x: i64| len([1, 2]) + x";
 let r = mod inner dynamic {
@@ -2894,7 +2894,7 @@ let make = |x: i64| inner::f(x) + 100""",
 run!(
     a_reload_around_an_interface_module_declares_its_impl_again,
     r##"{
-    let ep = 0;
+    let mut ep = 0;
     ep <- select ep { n if n < 12 => n + 1, _ => never() };
     let body = |make: string| """let isrc = r"type C = Abstract<i64>; impl Sh for C { let sh = |c: C| c.0 * 10 }; let mk = |x: i64| C(x)";
 let r = mod inner dynamic {
@@ -2902,7 +2902,7 @@ let r = mod inner dynamic {
     source isrc
 };
 let make = |x: i64| \[make]""";
-    let src: string = never();
+    let mut src: string = never();
     src <- select ep {
         2 => ep ~ body("inner::Sh::sh(inner::mk(x)) + 1"),
         5 => ep ~ body("missing(x)"),
@@ -2914,7 +2914,7 @@ let make = |x: i64| \[make]""";
         source src
     };
     let m = d::make(ep);
-    let log = "";
+    let mut log = "";
     log <- select ep { 4 => ep ~ "[log] [m]", 7 => ep ~ "[log] [m]", _ => never() };
     select ep { 12 => ep ~ "[log] [m]", _ => never() }
 }"##,
@@ -2928,7 +2928,7 @@ let make = |x: i64| \[make]""";
 run!(
     a_reload_around_a_declared_core_impl_declares_it_again,
     r##"{
-    let ep = 0;
+    let mut ep = 0;
     ep <- select ep { n if n < 14 => n + 1, _ => never() };
     let body = |k: i64, decl: string, written: string| """let isrc = r#"type C = Abstract<i64>; \[written] let mk = |x: i64| C(x)"#;
 let r = mod inner dynamic {
@@ -2936,7 +2936,7 @@ let r = mod inner dynamic {
     source isrc
 };
 let make = |x: i64| "[json::write_str(inner::mk(x))$] \[k]" """;
-    let src: string = never();
+    let mut src: string = never();
     src <- select ep {
         2 => ep ~ body(1, "impl Cast for C;", "impl Cast for C { let to_value = |c: C| c.0 * 10 };"),
         6 => ep ~ body(
@@ -2952,7 +2952,7 @@ let make = |x: i64| "[json::write_str(inner::mk(x))$] \[k]" """;
         source src
     };
     let m = d::make(ep);
-    let log = "";
+    let mut log = "";
     log <- select ep { 5 => ep ~ "[log] [m]", 9 => ep ~ "[log] [m]", _ => never() };
     select ep { 14 => ep ~ "[log] [m]", _ => never() }
 }"##,
@@ -2965,7 +2965,7 @@ let make = |x: i64| "[json::write_str(inner::mk(x))$] \[k]" """;
 run!(
     a_reload_of_an_outer_dynamic_module_retires_saved_functions,
     r##"{
-    let ep = 0;
+    let mut ep = 0;
     ep <- select ep { n if n < 14 => n + 1, _ => never() };
     let body = |make: string| """let isrc = r"type C = Abstract<i64>; impl Sh for C { let sh = |c: C| c.0 * 10 }; let mk = |x: i64| C(x)";
 let r = mod inner dynamic {
@@ -2973,7 +2973,7 @@ let r = mod inner dynamic {
     source isrc
 };
 let make = |x: i64| \[make]""";
-    let src: string = never();
+    let mut src: string = never();
     src <- select ep {
         2 => ep ~ body("inner::Sh::tw(inner::mk(x)) + 1"),
         5 => ep ~ body("missing(x)"),
@@ -2984,10 +2984,10 @@ let make = |x: i64| \[make]""";
         sig { val make: fn(x: i64) -> i64 };
         source src
     };
-    let saved: fn(x: i64) -> i64 = never();
+    let mut saved: fn(x: i64) -> i64 = never();
     saved <- select ep { 4 => ep ~ d::make, _ => never() };
     let held = saved(ep);
-    let seen = "";
+    let mut seen = "";
     seen <- held ~ "[seen] [ep]:[held]";
     select ep { 14 => ep ~ "[d::make(ep)] |[seen]", _ => never() }
 }"##,
@@ -3002,9 +3002,9 @@ let make = |x: i64| \[make]""";
 run!(
     a_failed_reload_around_an_interface_module_leaves_its_interface_registered,
     r##"{
-    let ep = 0;
+    let mut ep = 0;
     ep <- select ep { n if n < 18 => n + 1, _ => never() };
-    let body = |make: string| """let c = 0;
+    let body = |make: string| """let mut c = 0;
 c <- select c { n if n < 30 => n + 1, _ => never() };
 let isrc = uniq(select c {
     n if n < 6 => r"type C = Abstract<i64>; impl Sh for C { let sh = |c: C| c.0 * 10 }; let mk = |x: i64| C(x)",
@@ -3016,7 +3016,7 @@ let r = mod inner dynamic {
 };
 let make = |x: i64| \[make];
 let make2 = |x: i64| \[make] + 1000""";
-    let src: string = never();
+    let mut src: string = never();
     src <- select ep {
         2 => ep ~ body("inner::Sh::tw(inner::mk(x)) + 1"),
         5 => ep ~ body("missing(x)"),
@@ -3026,7 +3026,7 @@ let make2 = |x: i64| \[make] + 1000""";
         sig { use core; val make: fn(x: i64) -> i64; val make2: fn(x: i64) -> i64 };
         source src
     };
-    let ys: Array<i64> = never();
+    let mut ys: Array<i64> = never();
     ys <- select ep { 13 => ep ~ [0, 1], _ => never() };
     let b = array::map(ys, |x| d::make2(x + ep));
     select ep { 18 => ep ~ "[b] [d::make(ep)]", _ => never() }
@@ -3041,15 +3041,15 @@ let make2 = |x: i64| \[make] + 1000""";
 run!(
     a_nested_dynamic_module_reload_retires_saved_functions_and_follows_through_module,
     r##"{
-    let ep = 0;
+    let mut ep = 0;
     ep <- select ep { n if n < 16 => n + 1, _ => never() };
-    let src: string = never();
+    let mut src: string = never();
     src <- select ep {
         2 => """trait Sh { val sh: fn(self) -> i64 };
 let app = |x: Sh| Sh::sh(x) + 5;
-let n = 0;
+let mut n = 0;
 n <- select n { k if k < 6 => k + 1, _ => never() };
-let isrc: string = never();
+let mut isrc: string = never();
 isrc <- select n {
     0 => r"use super::{Sh, app}; type C = Abstract<i64>;
         impl Sh for C { let sh = |c: C| c.0 + 1 };
@@ -3070,10 +3070,10 @@ let make = inner::f""",
         sig { val make: fn(x: i64) -> i64 };
         source src
     };
-    let saved: fn(x: i64) -> i64 = never();
+    let mut saved: fn(x: i64) -> i64 = never();
     saved <- select ep { 6 => ep ~ d::make, _ => never() };
     let held = saved(ep);
-    let seen = "";
+    let mut seen = "";
     seen <- held ~ "[seen] [ep]:[held]";
     select ep { 16 => ep ~ "[d::make(ep)] |[seen]", _ => never() }
 }"##,
@@ -3089,18 +3089,18 @@ let make = inner::f""",
 fn a_function_escaping_deleted_slots(body: &str) -> String {
     format!(
         r#"
-let ep = 0;
+let mut ep = 0;
 ep <- select ep {{ n if n < 12 => n + 1, _ => never() }};
-let xs: Array<i64> = never();
+let mut xs: Array<i64> = never();
 xs <- select ep {{ 2 => [1, 2], 6 => [], _ => never() }};
-let ys: Array<i64> = never();
+let mut ys: Array<i64> = never();
 ys <- select ep {{ 9 => [0, 1, 2], _ => never() }};
 let f = |k: i64| {{ {body} }};
-let saved: fn(x: i64) -> i64 = never();
+let mut saved: fn(x: i64) -> i64 = never();
 let fs = array::map(xs, |x| f(x));
 saved <- select ep {{ 4 => ep ~ fs[1]$, _ => never() }};
 let escaped = array::map(ys, |y| saved(y + ep));
-let seen = "";
+let mut seen = "";
 seen <- escaped ~ "[seen] [escaped]";
 let result = select ep {{ 12 => ep ~ seen, _ => never() }}
 "#
@@ -3119,7 +3119,7 @@ run!(
         "mod m; m::set(once(k) ~ k * 100); m::get"
     ),
     "/test/m.gxi" => "val v: i64; val set: fn(x: i64) -> null; val get: fn(x: i64) -> i64",
-    "/test/m.gx" => "let v = 1; let set = |x: i64| -> null { v <- x; null }; let get = |x: i64| x + v";
+    "/test/m.gx" => "let mut v = 1; let set = |x: i64| -> null { v <- x; null }; let get = |x: i64| x + v";
     FuseExpect::Jit
 );
 
@@ -3127,7 +3127,7 @@ run!(
     a_function_escaping_a_deleted_body_keeps_its_binding,
     is(Value::String(ESCAPED_FROM_DELETED_SLOTS.into())),
     "/test.gx" => a_function_escaping_deleted_slots(
-        "let v = 1; v <- once(k) ~ k * 100; let get = |x: i64| x + v; get"
+        "let mut v = 1; v <- once(k) ~ k * 100; let get = |x: i64| x + v; get"
     );
     FuseExpect::Jit
 );
@@ -3140,21 +3140,21 @@ fn both_sides_escaping_a_deleted_slot(body: &str, rest: &str) -> String {
     format!(
         r#"
 let f = |k: i64| {{ {body} }};
-let ep = 0;
+let mut ep = 0;
 ep <- select ep {{ n if n < 12 => n + 1, _ => never() }};
-let xs: Array<i64> = never();
+let mut xs: Array<i64> = never();
 xs <- select ep {{ 2 => [1], 5 => [], _ => never() }};
 let fs = array::map(xs, |x| f(x));
-let get0: fn(x: i64) -> i64 = never();
-let set0: fn(x: i64) -> null = never();
-let out0: fn(x: i64) -> i64 = never();
-let wr0: fn(x: i64) -> null = never();
+let mut get0: fn(x: i64) -> i64 = never();
+let mut set0: fn(x: i64) -> null = never();
+let mut out0: fn(x: i64) -> i64 = never();
+let mut wr0: fn(x: i64) -> null = never();
 get0 <- select ep {{ 4 => ep ~ (fs[0]$).0, _ => never() }};
 set0 <- select ep {{ 4 => ep ~ (fs[0]$).1, _ => never() }};
 out0 <- select ep {{ 4 => ep ~ (fs[0]$).2, _ => never() }};
 wr0 <- select ep {{ 4 => ep ~ (fs[0]$).3, _ => never() }};
 {rest};
-let seen = "";
+let mut seen = "";
 seen <- both ~ "[seen] [both]";
 let result = select ep {{ 12 => ep ~ seen, _ => never() }}
 "#
@@ -3163,11 +3163,11 @@ let result = select ep {{ 12 => ep ~ seen, _ => never() }}
 
 const BOTH_SIDES_MODULE: &str =
     "mod m; (m::get, m::set, |x: i64| x + m::v, |x: i64| -> null { *m::rv <- x; null })";
-const BOTH_SIDES_LETS: &str = "let v = 1; let get = |x: i64| x + v; \
+const BOTH_SIDES_LETS: &str = "let mut v = 1; let get = |x: i64| x + v; \
     let set = |x: i64| -> null { v <- x; null }; \
     (get, set, |x: i64| x + v, |x: i64| -> null { v <- x; null })";
 const BOTH_SIDES_GXI: &str = "val v: i64; val rv: &mut i64; val get: fn(x: i64) -> i64; val set: fn(x: i64) -> null";
-const BOTH_SIDES_GX: &str = "let v = 1; let rv = &mut v; let get = |x: i64| x + v; let set = |x: i64| -> null { v <- x; null }";
+const BOTH_SIDES_GX: &str = "let mut v = 1; let rv = &mut v; let get = |x: i64| x + v; let set = |x: i64| -> null { v <- x; null }";
 
 /// Both sides go on: a write through the binding (`ep` 7) and one
 /// through the val (`ep` 9) reach the readers of each, alive and first
@@ -3175,7 +3175,7 @@ const BOTH_SIDES_GX: &str = "let v = 1; let rv = &mut v; let get = |x: i64| x + 
 const BOTH_SIDES_NAMED: &str = r#"
 set0(select ep { 7 => 70, _ => never() });
 wr0(select ep { 9 => 900, _ => never() });
-let ys: Array<i64> = never();
+let mut ys: Array<i64> = never();
 ys <- select ep { 7 => [0], _ => never() };
 let late = array::map(ys, |y| (get0(y), out0(y)));
 let both = (get0(0), out0(0), late)"#;
@@ -3227,7 +3227,7 @@ run!(
     a_write_waiting_at_a_bodys_deletion_lands,
     is(Value::String(" 6 56 67 68 69 70 71".into())),
     "/test.gx" => both_sides_escaping_a_deleted_slot(
-        "let v = 1; let get = |x: i64| x + v; let set = |x: i64| -> null { v <- x; null }; \
+        "let mut v = 1; let get = |x: i64| x + v; let set = |x: i64| -> null { v <- x; null }; \
          (get, set, |x: i64| x, |x: i64| -> null null)",
         A_WRITE_WAITING_AT_THE_DELETION
     );
@@ -3260,16 +3260,16 @@ fn reload_beside_slower_and_faster_siblings() -> String {
         .collect();
     format!(
         r#"{{
-    let ep = 0;
+    let mut ep = 0;
     ep <- select ep {{ n if n < 19 => n + 1, _ => never() }};
-    let xs: Array<i64> = [];
+    let mut xs: Array<i64> = [];
     xs <- select ep {{ n if n % 3 == 2 => array::push(xs, n), _ => never() }};
-    let src: string = never();
+    let mut src: string = never();
     src <- select ep {{
-        n if n % 3 == 2 => "let v = [n]; let set = |x: i64| -> null {{ v <- x; null }}; {lets}",
+        n if n % 3 == 2 => "let mut v = [n]; let set = |x: i64| -> null {{ v <- x; null }}; {lets}",
         _ => never()
     }};
-    let saved: fn(x: i64) -> null = never();
+    let mut saved: fn(x: i64) -> null = never();
     let r = (
         {{
             let s = mod d dynamic {{ sig {{ val v: i64; val set: fn(x: i64) -> null }}; source src }};
@@ -3279,7 +3279,7 @@ fn reload_beside_slower_and_faster_siblings() -> String {
         [{maps}]
     );
     saved(select ep {{ n if n % 3 == 0 => 1000 + n, _ => never() }});
-    let seen = "";
+    let mut seen = "";
     seen <- r.0 ~ "[seen] [r.0]";
     select ep {{ 19 => seen, _ => never() }}
 }}"#,
@@ -3310,9 +3310,9 @@ fn sibling_collections_instantiating_an_interface() -> String {
     let maps = vec!["array::map(xs, |x| f(uniq(x)))"; SIBLING_JOINS].join(", ");
     format!(
         r#"
-let ep = 0;
+let mut ep = 0;
 ep <- select ep {{ n if n < 12 => n + 1, _ => never() }};
-let xs: Array<i64> = never();
+let mut xs: Array<i64> = never();
 xs <- select ep {{
     2 => [0, 1, 2, 3],
     4 => [0, 1, 2, 3, 4, 5, 6, 7],
@@ -3334,7 +3334,7 @@ let result = select ep {{ 12 => ep ~ "[r]", _ => never() }}
 fn interface_body() -> String {
     let lets: Vec<String> = (0..60).map(|i| format!("let a{i} = {i} + v")).collect();
     format!(
-        "let v = 1; let set = |x: i64| -> null {{ v <- x; null }}; let w = v * 2; {}",
+        "let mut v = 1; let set = |x: i64| -> null {{ v <- x; null }}; let w = v * 2; {}",
         lets.join("; ")
     )
 }
@@ -3363,7 +3363,7 @@ run!(
     a_siblings_write_through_an_interface_reaches_the_bodys_call,
     is(Value::I64(101)),
     "/test.gx" => r#"
-        let ep = 0;
+        let mut ep = 0;
         ep <- select ep { n if n < 4 => n + 1, _ => never() };
         let t = select ep { 1 => 1, 2 => 2, _ => never() };
         mod a;
@@ -3372,7 +3372,7 @@ run!(
         let result = select ep { 4 => r, _ => never() }
     "#,
     "/test/a.gxi" => "val f: fn(x: i64) -> i64; val rf: &mut fn(x: i64) -> i64; val g: fn(t: Any) -> i64",
-    "/test/a.gx" => "let f: fn(x: i64) -> i64 = |x| x; let rf = &mut f; let g = |t| f(t ~ 1)",
+    "/test/a.gx" => "let mut f: fn(x: i64) -> i64 = |x| x; let rf = &mut f; let g = |t| f(t ~ 1)",
     "/test/w.gxi" => "val z: null",
     "/test/w.gx" => r#"
         use super::t;
@@ -3543,15 +3543,15 @@ async fn loads_leave_no_primes(mode: Mode) -> Result<()> {
     let (values, _) = run_delta(
         r#"{
             let y = 1;
-            let k = 0;
+            let mut k = 0;
             k <- select k { x if x < 3 => x + 1, _ => never() };
-            let src = never();
+            let mut src = never();
             src <- select k { 2 => "let v = super::y + 1", _ => never() };
             let r = (
                 mod a dynamic { sig { use super::y; val v: i64 }; source src },
                 mod b dynamic { sig { use super::y; val v: i64 }; source src }
             );
-            let n = 0;
+            let mut n = 0;
             n <- y ~ n + 1;
             any(n, select r { (null, null) => -1, _ => -2 })
         }"#,
@@ -3641,7 +3641,7 @@ run!(
         let result = array::group(m::x, |n, _| n == 3)
     "#,
     "/test/m.gxi" => "val x: i64; val rx: &mut i64; val t: i64; val rt: &mut i64;",
-    "/test/m.gx" => "let t = never(); let rt = &mut t; let x = 0; let rx = &mut x; x <- t ~ 1"
+    "/test/m.gx" => "let mut t = never(); let rt = &mut t; let mut x = 0; let rx = &mut x; x <- t ~ 1"
 ; FuseExpect::None);
 
 // A catch that saw no raise at its check takes none later: the refusal
@@ -3706,7 +3706,7 @@ async fn reloads_keep_no_old_lowerings() -> Result<()> {
     async fn kept(reloads: i64) -> Result<usize> {
         let code = format!(
             r#"{{
-                let k = 0;
+                let mut k = 0;
                 k <- select k {{ x if x < {reloads} => x + 1, _ => never() }};
                 let status = mod foo dynamic {{
                     sig {{ use core; val v: i64 }};
@@ -3768,7 +3768,7 @@ async fn instances_share_their_lowerings() -> Result<()> {
 // typedef either: the old and the new `R` are compared by what they mean.
 const RELOAD_CHANGES_A_REPRESENTATION_THROUGH_A_TYPEDEF: &str = r#"
 {
-    let source = """type R = {x: string}; type C = Abstract<R>; let make = |x: i64| C({x: "v"})""";
+    let mut source = """type R = {x: string}; type C = Abstract<R>; let make = |x: i64| C({x: "v"})""";
     sys::net::publish("/local/reprchange_td", source)?;
     let status = mod foo dynamic {
         sig { use core; type C; val make: fn(x: i64) -> C };
@@ -3787,7 +3787,7 @@ run!(reload_changes_a_representation_through_a_typedef,
 // representation is compared once it is.
 const RELOAD_CHANGES_A_REPRESENTATION_THROUGH_A_LATER_TYPEDEF: &str = r#"
 {
-    let source = """type C = Abstract<R>; type R = {x: string}; let make = |x: i64| C({x: "v"})""";
+    let mut source = """type C = Abstract<R>; type R = {x: string}; let make = |x: i64| C({x: "v"})""";
     sys::net::publish("/local/reprchange_later", source)?;
     let status = mod foo dynamic {
         sig { use core; type C; val make: fn(x: i64) -> C };
@@ -3806,7 +3806,7 @@ run!(reload_changes_a_representation_through_a_later_typedef,
 run!(
     reload_keeps_a_representation_through_a_later_typedef,
     r#"{
-    let source = "type C = Abstract<R>; type R = {x: string}; let make = |x: i64| C({x: \"v\"}); let n = 1";
+    let mut source = "type C = Abstract<R>; type R = {x: string}; let make = |x: i64| C({x: \"v\"}); let n = 1";
     let status = mod foo dynamic {
         sig { use core; type C; val make: fn(x: i64) -> C; val n: i64 };
         source source
@@ -3848,7 +3848,7 @@ run!(
     prints("[i64:61, i64:1]"),
     "/test.gx" => r#"
         mod m;
-        let n = 0;
+        let mut n = 0;
         n <- select n { k if k < 6 => (k ~ n) + 1, _ => never() };
         *m::ra <- n ~ m::a + 10;
         let sel = select n { 2 => false, 3 => false, _ => true };
@@ -3856,7 +3856,7 @@ run!(
         let result = select n { 6 => out, _ => never() }
     "#,
     "/test/m.gx" => r#"
-        let (a, b) = (1, 2);
+        let mut (a, b) = (1, 2);
         let ra = &mut a
     "#; FuseExpect::Jit);
 
@@ -3873,7 +3873,7 @@ async fn sibling_first_written_by_a_later_input_fires_alone() -> Result<()> {
     let probe = ctx
         .rt
         .compile(ArcStr::from(
-            "let (a, b) = (1, 2);
+            "let mut (a, b) = (1, 2);
              let gate = true;
              select gate { true => (a, count(b)), false => (-1, -1) }",
         ))
@@ -3896,7 +3896,7 @@ run!(
     module_raises_to_an_ascribed_outer_catch,
     |v: Result<&Value>| matches!(v, Ok(v) if v.to_string() == "[i64:2, i64:0]"),
     "/test.gx" => r#"
-        let n = 0;
+        let mut n = 0;
         catch(e: Error<ErrChain<`E>>) n <- e ~ n + 1;
         mod m;
         let result = (m::y, n)
@@ -3945,9 +3945,9 @@ run!(
 // A dynamic module whose source goes bottom keeps its loaded body
 // running: a write through its exported `&mut` reaches the body that cycle.
 run!(dynamic_module_runs_on_under_a_bottom_source, r#"{
-  let step = 0;
+  let mut step = 0;
   step <- select step { k if k < 3 => (k ~ step) + 1, _ => never() };
-  let src0: [string, Error<`E>] = "let x = 0; let rx = &mut x; let y = x * 10";
+  let mut src0: [string, Error<`E>] = "let mut x = 0; let rx = &mut x; let y = x * 10";
   let status = mod foo dynamic {
     sig { use core; val rx: &mut i64; val y: i64 };
     source src0$
@@ -4017,10 +4017,10 @@ run!(glob_in_forked_slots, GLOB_IN_FORKED_SLOTS, |v: Result<&Value>| matches!(
 /// which it saw live. The result is `ARM`'s value and the outside
 /// reader's count.
 const ARM_WAKE: &str = "{
-  let ep = 0;
+  let mut ep = 0;
   ep <- select ep { n if n < 12 => n + 1, _ => never() };
   let is_on = select ep { n if n > 4 && n < 9 => false, _ => true };
-  let rv: [&mut i64, null] = null;
+  let mut rv: [&mut i64, null] = null;
   let r = select is_on {
     true => { mod a; rv <- once(ep) ~ REF; ARM },
     false => never()
@@ -4046,7 +4046,7 @@ async fn arm_wake(
 async fn module_let_written_asleep_stands_for_the_arm_around_it(
     mode: Mode,
 ) -> Result<()> {
-    let files = [("/test/a.gx", "let v = 1; let c = count(v); let r = &mut v")];
+    let files = [("/test/a.gx", "let mut v = 1; let c = count(v); let r = &mut v")];
     let got = arm_wake("a::r", "(count(a::v), a::c, a::v)", &files, mode).await?;
     assert_eq!(got, ["[[1, 1, 70], 3]"], "{mode:?}");
     Ok(())
@@ -4064,7 +4064,7 @@ async fn exposed_submodule_let_written_asleep_stands_for_the_arm_around_it(
     let files = [
         ("/test/a/mod.gx", "mod b; let r = count(b::v)"),
         ("/test/a/mod.gxi", "mod b; val r: i64"),
-        ("/test/a/b.gx", "let v = 1; let rv = &mut v"),
+        ("/test/a/b.gx", "let mut v = 1; let rv = &mut v"),
     ];
     let arm = "(count(a::b::v), a::r, a::b::v)";
     let got = arm_wake("a::b::rv", arm, &files, mode).await?;
@@ -4080,7 +4080,7 @@ modes!(exposed_submodule_let_written_asleep_stands_for_the_arm_around_it);
 // arm reads the value written.
 async fn interface_module_private_let_written_asleep_stands(mode: Mode) -> Result<()> {
     let files = [
-        ("/test/a.gx", "let w = 1; let c = count(w); let r = &mut w"),
+        ("/test/a.gx", "let mut w = 1; let c = count(w); let r = &mut w"),
         ("/test/a.gxi", "val c: i64; val r: &mut i64"),
     ];
     let got = arm_wake("a::r", "(count(*a::r), a::c, *a::r)", &files, mode).await?;
@@ -4166,9 +4166,9 @@ async fn failed_dynamic_reload_preserves_live_core_hook_bindings(
 
     let code = ArcStr::from(
         r##"{
-            let ep = 0;
+            let mut ep = 0;
             ep <- select ep { n if n < 8 => n + 1, _ => never() };
-            let src: string = never();
+            let mut src: string = never();
             src <- select ep {
                 1 => r#"type C = Abstract<i64>; impl Display for C { let fmt = |c| "A<[c.0]>" }; let f = |x: i64| str::len("[C(x)]")"#,
                 3 => r#"type C = Abstract<string>; impl Display for C { let fmt = |c| "B<[c.0]>" }; let other = 1"#,
@@ -4228,7 +4228,7 @@ run!(
     r#"{
         let g = |b: bool| {
             let f = |#d = ({
-                let y = never();
+                let mut y = never();
                 let r = &mut y;
                 let status = mod d dynamic {
                     sig {
@@ -4285,13 +4285,13 @@ run!(
             };
             source r#"let f = |x: [i64, Error<MyChain<`E>>]| x?"#
         };
-        let raised: [i64, Error<ErrChain<`E>>] = never();
+        let mut raised: [i64, Error<ErrChain<`E>>] = never();
         let _ = {
             catch(e: Error<ErrChain<`E>>) raised <- e;
             let g = |v: [i64, Error<`E>]| v?;
             g(select st { null as n => n ~ error(`E), error as _ => never() })
         };
-        let ok: bool = never();
+        let mut ok: bool = never();
         catch(e: Error<ErrChain<`E>>) ok <- e.0.error == `E;
         let _ = m::f(raised);
         let result = select st { error as _ => false, null as _ => ok }
@@ -4396,9 +4396,9 @@ async fn replace_imports_parallel_lambda_instances_do_not_panic(
 
 modes!(replace_imports_parallel_lambda_instances_do_not_panic);
 
-// nc-07: Rebinding a dynamic call site away from a callee that called a
-// fn-typed argument releases its StaticHold so later inputs can connect to
-// that fn binding.
+// Rebinding a dynamic call site away from a callee that called a fn-typed
+// argument: a `let mut` fn binding accepts writes, while an immutable `let` fn
+// binding refuses writes even after the call site rebinds away.
 async fn dynamic_call_rebind_releases_fn_arg_static_hold(mode: Mode) -> Result<()> {
     use arcstr::literal;
     use graphix_package_core::testing::{TestCtx, config, next_update};
@@ -4413,22 +4413,27 @@ async fn dynamic_call_rebind_releases_fn_arg_static_hold(mode: Mode) -> Result<(
     let r1 = ctx
         .rt
         .compile(literal!(
-            r#"let h = |x: i64| x + 1;
+            r#"let mut h = |x: i64| x + 1;
+               let imm = |x: i64| x + 1;
                let call_g = |g: fn(i64) -> i64| g(1);
                let ignore_g = |_: fn(i64) -> i64| 0;
-               let flag = true;
+               let mut flag = true;
                let d = select flag { true => call_g, false => ignore_g };
+               let imm_call = d(imm);
                d(h)"#
         ))
         .await?;
     let v1 = next_update(&ctx.rt, &mut rx, r1.exprs.last().unwrap().id).await?;
     assert_eq!(v1, Value::I64(2));
-    // Rebind `d` to `ignore_g`, which does not call `h`.
     let _r2 = ctx.rt.compile(literal!("flag <- false")).await?;
     let v2 = next_update(&ctx.rt, &mut rx, r1.exprs.last().unwrap().id).await?;
     assert_eq!(v2, Value::I64(0));
-    // Now `h` is no longer held by `d(h)`, so connecting to `h` must succeed.
     let _r3 = ctx.rt.compile(literal!("h <- |x: i64| x + 10")).await?;
+    let err = ctx.rt.compile(literal!("imm <- |x: i64| x + 10")).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("cannot write `imm`: binding is not declared `mut`"),
+        "{err:#}"
+    );
     ctx.shutdown().await;
     Ok(())
 }
@@ -4439,7 +4444,7 @@ run!(
     dynamic_reload_redefining_type_does_not_collide_in_jit_kernel_cache,
     r##"{
         let wrap = |x| (x, x);
-        let tick = 0;
+        let mut tick = 0;
         tick <- select tick < 1 { true => tick + 1, false => never() };
         let src = select tick {
             0 => r#"type T = string; let t: T = "hello"; let w = super::wrap(t); let v: Any = w.0"#,
@@ -4463,7 +4468,7 @@ run!(
         };
         impl Cast for B<i64> {};
         let mk = |x: 'a| B(x);
-        let src = r"type Int = i64; let v: Int = 1; let x: B<Int> = mk(v); let out: Any = x";
+        let mut src = r"type Int = i64; let v: Int = 1; let x: B<Int> = mk(v); let out: Any = x";
         let st = mod d dynamic {
             sig {
                 use super::B;
@@ -4472,9 +4477,9 @@ run!(
             };
             source src
         };
-        let saved: B<i64> = never();
+        let mut saved: B<i64> = never();
         saved <- select once(d::out) { B<i64> as b => b, _ => never() };
-        let phase = 0;
+        let mut phase = 0;
         phase <- select once(saved) { B(_) => 1 };
         src <- select phase { 1 => r"let out: Any = 0", _ => never() };
         let reloaded = select st { null => count(st), _ => never() };
@@ -4495,7 +4500,7 @@ run!(
     abstract_widest_forbids_mut_ref_write_through_any,
     r#"{
         type W<'a, 'b: &mut 'a> = Abstract<'b>;
-        let x: i64 = 1;
+        let mut x: i64 = 1;
         let w: W<i64, &mut i64> = W(&mut x);
         let a: Any = w;
         select a {
@@ -4514,7 +4519,7 @@ run!(
         impl T for i64 { let m = |self| { error(|x: i64| x + 1)?; self } };
         impl T for string { let m = |self| { error(|x: string| str::len(x))?; 0 } };
         let f = |u: [i64, string]| {
-            let out = 0;
+            let mut out = 0;
             catch(e) out <- (e.0.error)("boom");
             out + T::m(u)
         };

@@ -115,7 +115,8 @@ async fn interrupt_stops_an_idle_runtime() -> Result<()> {
     let (tx, mut rx) = mpsc::channel(1000);
     let ctx = init_flags(tx, BitFlags::empty()).await?;
     let mut held = Vec::new();
-    for stmt in ["let cnt = 0", "cnt <- sys::time::timer(duration:50.ms, true) ~ cnt + 1"]
+    for stmt in
+        ["let mut cnt = 0", "cnt <- sys::time::timer(duration:50.ms, true) ~ cnt + 1"]
     {
         held.push(ctx.rt.compile(ArcStr::from(stmt)).await?);
     }

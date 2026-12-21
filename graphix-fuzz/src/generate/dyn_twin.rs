@@ -318,7 +318,7 @@ pub(crate) fn gen_reload_retire_twin(rng: &mut Rng, fault: Fault) -> String {
 
     let code = format!(
         "{{
-  let c = i64:0;
+  let mut c = i64:0;
   c <- select c < i64:{end} {{ true => c + i64:1, false => never() }};
   trait Sh {{ val sh: fn(self) -> i64 }};
   let inner = |x: Sh| Sh::sh(x);
@@ -326,13 +326,13 @@ pub(crate) fn gen_reload_retire_twin(rng: &mut Rng, fault: Fault) -> String {
   let wrap = |x: Sh| app(x);
   trait PrivH {{ val ph: fn(self) -> i64 }};
   let call_ph = |x: PrivH| PrivH::ph(x);
-  let ticks_before = i64:0;
-  let ticks_after = i64:0;
-  let ticks_map0 = i64:0;
-  let ticks_map1 = i64:0;
-  let ticks_live = i64:0;
-  let ticks_cur = i64:0;
-  let ticks_late = i64:0;
+  let mut ticks_before = i64:0;
+  let mut ticks_after = i64:0;
+  let mut ticks_map0 = i64:0;
+  let mut ticks_map1 = i64:0;
+  let mut ticks_live = i64:0;
+  let mut ticks_cur = i64:0;
+  let mut ticks_late = i64:0;
   let rb = &mut ticks_before;
   let ra = &mut ticks_after;
   let rm0 = &mut ticks_map0;
@@ -340,7 +340,7 @@ pub(crate) fn gen_reload_retire_twin(rng: &mut Rng, fault: Fault) -> String {
   let rl = &mut ticks_live;
   let rc = &mut ticks_cur;
   let rlate = &mut ticks_late;
-  let saved: fn(x: i64, r: &mut i64) -> i64 = never();
+  let mut saved: fn(x: i64, r: &mut i64) -> i64 = never();
   let before_out = saved(i64:5, rb);
   let src: string = select c {{ {src_arms}_ => never() }};
   let st = mod d dynamic {{
@@ -364,21 +364,21 @@ pub(crate) fn gen_reload_retire_twin(rng: &mut Rng, fault: Fault) -> String {
   let after_out = saved(i64:5, ra);
   let mapped_out = array::map([rm0, rm1], |r| saved(i64:5, r));
   let live_saved = saved(c, rl);
-  let saved_acc = i64:0;
+  let mut saved_acc = i64:0;
   saved_acc <- live_saved ~ (saved_acc * i64:31 + live_saved);
   let live_cur = d::f(c, rc);
-  let live_acc = i64:0;
+  let mut live_acc = i64:0;
   live_acc <- live_cur ~ (live_acc * i64:31 + live_cur);
-  let late_xs: Array<i64> = never();
+  let mut late_xs: Array<i64> = never();
   late_xs <- select c {{ i64:{late_c} => [i64:1, i64:2], i64:{rebind_cycle} => [], _ => never() }};
   let late_out = array::map(late_xs, |e| saved(e, rlate));
-  let late_fires = i64:0;
+  let mut late_fires = i64:0;
   late_fires <- late_out ~ (late_fires + array::len(late_out));
   let s1 = d::mk_s(i64:1);
-  let held_s: d::Shared = never();
+  let mut held_s: d::Shared = never();
   held_s <- select c {{ i64:3 => c ~ s1, _ => never() }};
   let sig_val = wrap(i64:5);
-  let sig_chk = i64:0;
+  let mut sig_chk = i64:0;
   sig_chk <- select c {{ {check_arms_sig}_ => never() }};
   let sh_eq = (c ~ held_s) == d::mk_s(c ~ i64:2);
   let sh_pair = d::mk_pair(c ~ i64:1);
@@ -387,13 +387,13 @@ pub(crate) fn gen_reload_retire_twin(rng: &mut Rng, fault: Fault) -> String {
   let sh_val = (select sh_eq {{ true => i64:100, false => i64:0 }})
     + (select sh_str {{ \"v1:1\" => i64:14, \"v2:1\" => i64:24, \"v3:1\" => i64:34, _ => i64:0 }})
     + sh_p;
-  let sh_chk = i64:0;
+  let mut sh_chk = i64:0;
   sh_chk <- select c {{ {check_arms_sh}_ => never() }};
   let probe_st = mod probe dynamic {{
     sig {{ use super::d; val p: fn(x: i64) -> i64 }};
     source select c {{ i64:{probe_c} => \"let p = |x: i64| d::Secret::sec(x)\", _ => never() }}
   }};
-  let probe_refused = false;
+  let mut probe_refused = false;
   probe_refused <- select probe_st {{ error as e => e ~ true, null as _ => false }};
   let ok = ticks_before == i64:{ticks_before}
     && ticks_after == i64:{ticks_after}
@@ -493,21 +493,21 @@ pub(crate) fn gen_slot_delete_twin(rng: &mut Rng, fault: Fault) -> String {
 
     let code = format!(
         "{{
-  let c = i64:0;
+  let mut c = i64:0;
   c <- select c < i64:{end} {{ true => c + i64:1, false => never() }};
-  let ticks_before = i64:0;
-  let ticks_after = i64:0;
-  let ticks_live = i64:0;
-  let ticks_late = i64:0;
-  let ticks_other = i64:0;
+  let mut ticks_before = i64:0;
+  let mut ticks_after = i64:0;
+  let mut ticks_live = i64:0;
+  let mut ticks_late = i64:0;
+  let mut ticks_other = i64:0;
   let rb = &mut ticks_before;
   let ra = &mut ticks_after;
   let rl = &mut ticks_live;
   let rlate = &mut ticks_late;
   let rother = &mut ticks_other;
-  let saved: fn(x: i64, r: &mut i64) -> i64 = never();
+  let mut saved: fn(x: i64, r: &mut i64) -> i64 = never();
   let before_out = saved(i64:5, rb);
-  let xs: Array<i64> = [i64:0];
+  let mut xs: Array<i64> = [i64:0];
   xs <- select c {{
     i64:{grow_c} => [i64:0, i64:1],
     i64:{del_c} => {shrink_to},
@@ -537,16 +537,16 @@ pub(crate) fn gen_slot_delete_twin(rng: &mut Rng, fault: Fault) -> String {
   saved <- select c {{ i64:{save_c} => c ~ slots[i64:{save_idx}]$, _ => never() }};
   let after_out = saved(i64:5, ra);
   let live_saved = saved(c, rl);
-  let saved_acc = i64:0;
+  let mut saved_acc = i64:0;
   saved_acc <- live_saved ~ (saved_acc * i64:31 + live_saved);
   let other_fn = select slots {{ {other_pat} => f_other, _ => never() }};
   let other_cur = other_fn(c, rother);
-  let other_val = i64:0;
+  let mut other_val = i64:0;
   other_val <- select c {{ i64:{del_c} => c ~ other_cur, _ => never() }};
-  let late_xs: Array<i64> = never();
+  let mut late_xs: Array<i64> = never();
   late_xs <- select c {{ i64:{late_c} => [i64:1], _ => never() }};
   let late_out = array::map(late_xs, |e| saved(e, rlate));
-  let late_fires = i64:0;
+  let mut late_fires = i64:0;
   late_fires <- late_out ~ (late_fires + array::len(late_out));
   let ok = ticks_before == i64:{ticks_before}
     && ticks_after == i64:{ticks_after}
@@ -663,7 +663,7 @@ pub(crate) fn gen_nested_reload_twin(rng: &mut Rng, fault: Fault) -> String {
 
     let code = format!(
         "{{
-  let c = i64:0;
+  let mut c = i64:0;
   c <- select c < i64:{end} {{ true => c + i64:1, false => never() }};
   let osrc: string = select c {{
     i64:2 => {o0},
@@ -681,18 +681,18 @@ pub(crate) fn gen_nested_reload_twin(rng: &mut Rng, fault: Fault) -> String {
     }};
     source osrc
   }};
-  let saved_out: fn(x: i64) -> i64 = never();
-  let saved_in: fn(x: i64) -> i64 = never();
+  let mut saved_out: fn(x: i64) -> i64 = never();
+  let mut saved_in: fn(x: i64) -> i64 = never();
   saved_out <- select c {{ i64:3 => c ~ outer::ofn, _ => never() }};
   saved_in <- select c {{ i64:3 => c ~ outer::ifn, _ => never() }};
   let sin = saved_in(c);
-  let sin_acc = i64:0;
+  let mut sin_acc = i64:0;
   sin_acc <- sin ~ (sin_acc * i64:31 + sin);
   let sout = saved_out(c);
-  let sout_acc = i64:0;
+  let mut sout_acc = i64:0;
   sout_acc <- sout ~ (sout_acc * i64:31 + sout);
   let callv = outer::call_in(c);
-  let call_acc = i64:0;
+  let mut call_acc = i64:0;
   call_acc <- callv ~ (call_acc * i64:31 + callv);
   let ok = sin_acc == i64:{want_sin_acc}
     && sout_acc == i64:{want_sout_acc}

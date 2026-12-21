@@ -326,20 +326,20 @@ run!(parametric_abstract_cast_checks_source_impl_and_runs_to_value, r#"{
 }; FuseExpect::Jit);
 
 run!(guarded_select_narrowed_composite_predicate_does_not_blank, r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 4 => n + 1, _ => never() };
     let inp: `Wrap([i64, string]) = select step {
         0 => `Wrap("hello"),
         1 => `Wrap(1),
         _ => never()
     };
-    let log: Array<i64> = [];
+    let mut log: Array<i64> = [];
     let r = select inp {
         `Wrap(string) as _ => 0,
         `Wrap(n) if { log <- n ~ array::push(log, n); n + 1 > 0 } => n,
         _ => 1
     };
-    let out: Array<i64> = [];
+    let mut out: Array<i64> = [];
     out <- r ~ array::push(out, r);
     select step { 4 => (out, log), _ => never() }
 }"#, is(Value::Array(

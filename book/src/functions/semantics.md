@@ -58,11 +58,12 @@ length of an array. Suppose we want to generalize that into a function,
 
 ```graphix
 let len = |a: Array<'a>| {
-  let sum = 0;
-  select a {
+  let mut cur = a;
+  let mut sum = 0;
+  select cur {
     [x, tl..] => {
       sum <- sum + 1;
-      a <- tl
+      cur <- tl
     },
     _ => sum
   }
@@ -89,7 +90,7 @@ $ graphix test.gx
 However if we do,
 
 ```graphix,fragment
-let a = [1, 2, 3, 4, 5];
+let mut a = [1, 2, 3, 4, 5];
 a <- [1, 2, 3];
 a <- [1, 2];
 len(a)
@@ -110,14 +111,13 @@ for the next two cycles, this results in an iteration that is
 interrupted with a new `a` argument before it can complete. A detailed
 breakdown of what happens is as follows,
 
-- the first cycle we add 1 to `sum` and set the inner `a` to `tl` (it's not the
-  same variable as the outer `a`, which is why the chaos isn't even greater). But
-  the outer `a` also gets set to `[1, 2, 3]` and that overwrites the inner set
-  because it happens after it (because that's just the way the runtime works).
-- the second cycle we add 1 to `sum` and set the inner `a` to `[2, 3]` and the
-  outer `a` to `[1, 2]`
-- the third cycle we add 1 to `sum` and set the inner `a` to `[2]`
-- the 4th cycle we add 1 to `sum` and set `a` to `[]`
+- the first cycle we add 1 to `sum` and set `cur` to `tl`. Meanwhile the outer
+  `a` also gets set to `[1, 2, 3]`, which arrives on `cur` and overwrites `tl`
+  because it happens after it.
+- the second cycle we add 1 to `sum` and set `cur` to `[2, 3]` while the outer
+  `a` becomes `[1, 2]`
+- the third cycle we add 1 to `sum` and set `cur` to `[2]`
+- the 4th cycle we add 1 to `sum` and set `cur` to `[]`
 - the 5th cycle we update our return value with `sum`, which is now 4
 
 ## Synchronous Iterators, the Right Way
@@ -131,7 +131,7 @@ the entire result in one cycle.
 
 ```graphix
 let len = |a: Array<'a>| array::fold(a, 0, |acc, x| x ~ acc + 1);
-let a = [1, 2, 3, 4, 5];
+let mut a = [1, 2, 3, 4, 5];
 a <- [1, 2, 3];
 a <- [1, 2];
 len(a)
@@ -176,7 +176,7 @@ different but equally valid and useful semantics.
 
 ```graphix
 let f = |path| -> string sys::net::subscribe(path)$;
-let path = "/local/baz0";
+let mut path = "/local/baz0";
 path <- "/local/baz1";
 path <- "/local/baz2";
 f(path)
@@ -212,13 +212,13 @@ moving on to the next one. We can use queue to achieve this.
 
 ```graphix
 let f = |path| {
-  let clock = "";
+  let mut clock = "";
   let path = queue(#clock, path);
   let res: string = sys::net::subscribe(path)$;
   clock <- uniq(res ~ path);
   res
 };
-let path = "/local/baz0";
+let mut path = "/local/baz0";
 path <- "/local/baz1";
 path <- "/local/baz2";
 f(path)
@@ -242,9 +242,9 @@ work in any situation using `queue`.
 
 ```graphix
 let len = |a: Array<'a>| {
-  let clock = once(null);
-  let q = queue(#clock, a);
-  let sum = 0;
+  let mut clock = once(null);
+  let mut q = queue(#clock, a);
+  let mut sum = 0;
   select q {
     [x, tl..] => {
       sum <- x ~ sum + 1;

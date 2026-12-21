@@ -251,11 +251,11 @@ modes!(strict_bottom, strict_sample, bottom_scrutinee_consults_no_guard);
 /// cycle after, from `t`: two timers' fires reach the runtime in no set
 /// order under load.
 const GOES_AT_20MS: &str = r#"
-  let t = 0;
+  let mut t = 0;
   t <- sys::time::timer(duration:20.ms, false) ~ 1;
   let x = select t { 0 => 7, _ => never() };
   let xs: Array<i64> = select t { 0 => [7], _ => never() };
-  let y = 0;
+  let mut y = 0;
   y <- select t { 0 => never(), n => n };
 "#;
 
@@ -342,11 +342,11 @@ async fn spent_once_and_take_latch_through_input_bottom() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn owed_elements_deliver_through_a_bottom_source() -> Result<()> {
     const CODE: &str = r#"{
-  let t = 0;
+  let mut t = 0;
   let xs = select t { 0 => [1, 2, 3], _ => never() };
   t <- xs ~ 1;
   let e = array::iter(xs);
-  let log: Array<i64> = [];
+  let mut log: Array<i64> = [];
   log <- e ~ array::push(log, e);
   log
 }"#;

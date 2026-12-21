@@ -143,58 +143,58 @@ async fn assert_settles(code: &str, expected: &[i64]) -> Result<()> {
 
 run!(
     counter_target_is_a_kernel_input,
-    "{ let x = 0; let next = #[native] (x + 1); x <- next; x }",
+    "{ let mut x = 0; let next = #[native] (x + 1); x <- next; x }",
     |v: ::anyhow::Result<&Value>| matches!(v, Ok(Value::I64(0)));
     FuseExpect::Jit
 );
 
 run!(
     connect_const_first_value,
-    "{ let x = 0; x <- 5; x }",
+    "{ let mut x = 0; x <- 5; x }",
     |v: ::anyhow::Result<&Value>| matches!(v, Ok(Value::I64(0)));
     FuseExpect::None
 );
 
 run!(
     counter_with_extra_input,
-    "{ let x = 0; x <- x + 1; #[native] (x * 2) }",
+    "{ let mut x = 0; x <- x + 1; #[native] (x * 2) }",
     |v: ::anyhow::Result<&Value>| matches!(v, Ok(Value::I64(0)));
     FuseExpect::Jit
 );
 
 run!(
     two_independent_counters,
-    "{ let a = 0; let b = 0; a <- a + 1; b <- b + 2; #[native] (a + b) }",
+    "{ let mut a = 0; let mut b = 0; a <- a + 1; b <- b + 2; #[native] (a + b) }",
     |v: ::anyhow::Result<&Value>| matches!(v, Ok(Value::I64(0)));
     FuseExpect::Jit
 );
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn counter_counts_up() -> Result<()> {
-    assert_stream("{ let x = 0; x <- x + 1; x }", &[0, 1, 2, 3, 4, 5, 6]).await
+    assert_stream("{ let mut x = 0; x <- x + 1; x }", &[0, 1, 2, 3, 4, 5, 6]).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn counter_step_two() -> Result<()> {
-    assert_stream("{ let x = 0; x <- x + 2; x }", &[0, 2, 4, 6, 8]).await
+    assert_stream("{ let mut x = 0; x <- x + 2; x }", &[0, 2, 4, 6, 8]).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn counter_times_two_return() -> Result<()> {
-    assert_stream("{ let x = 0; x <- x + 1; x * 2 }", &[0, 2, 4, 6, 8]).await
+    assert_stream("{ let mut x = 0; x <- x + 1; x * 2 }", &[0, 2, 4, 6, 8]).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connect_const_then_quiesces() -> Result<()> {
     // A constant RHS fires only at init, so the stream is exactly [0, 5].
-    assert_settles("{ let x = 0; x <- 5; x }", &[0, 5]).await
+    assert_settles("{ let mut x = 0; x <- 5; x }", &[0, 5]).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mutually_referencing_counters() -> Result<()> {
     // Both self-feed every cycle: b sums a's past values.
     assert_stream(
-        "{ let a = 0; let b = 0; a <- a + 1; b <- b + a; b }",
+        "{ let mut a = 0; let mut b = 0; a <- a + 1; b <- b + a; b }",
         &[0, 0, 1, 3, 6, 10, 15, 21],
     )
     .await
@@ -203,7 +203,7 @@ async fn mutually_referencing_counters() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_counters_summed() -> Result<()> {
     assert_stream(
-        "{ let a = 0; let b = 0; a <- a + 1; b <- b + 2; a + b }",
+        "{ let mut a = 0; let mut b = 0; a <- a + 1; b <- b + 2; a + b }",
         &[0, 3, 6, 9, 12],
     )
     .await
@@ -212,12 +212,12 @@ async fn two_counters_summed() -> Result<()> {
 // Each counter is a kernel input; a region with more than 64 inputs
 // fuses.
 
-/// `{ let a0=0; …; let a{n-1}=0; a0<-a0+1; …; #[native] (a0 + … + a{n-1}) }`.
+/// `{ let mut a0=0; …; let mut a{n-1}=0; a0<-a0+1; …; #[native] (a0 + … + a{n-1}) }`.
 /// First published value is the sum of the `n` seeds = 0.
 fn many_counters(n: usize) -> String {
     let mut s = String::from("{ ");
     for i in 0..n {
-        s.push_str(&format!("let a{i} = 0; "));
+        s.push_str(&format!("let mut a{i} = 0; "));
     }
     for i in 0..n {
         s.push_str(&format!("a{i} <- a{i} + 1; "));
@@ -245,7 +245,7 @@ async fn fold_into_connect_quiesces() -> Result<()> {
     // A fold result wired into a self-connect over a constant source
     // fires once: 0 -> 6, then quiesces.
     assert_settles(
-        "{ let a = [1, 2, 3]; let s = 0; s <- array::fold(a, 0, |acc, e| acc + e); s }",
+        "{ let a = [1, 2, 3]; let mut s = 0; s <- array::fold(a, 0, |acc, e| acc + e); s }",
         &[0, 6],
     )
     .await
@@ -256,7 +256,7 @@ async fn fold_captured_init_fires_then_quiesces() -> Result<()> {
     // The fold's init is a feeder, so the fold re-fires when s lands:
     // [6, 11].
     assert_settles(
-        "{ let a = [1, 2, 3]; let s = 0; s <- 5; array::fold(a, s, |acc, e| acc + e) }",
+        "{ let a = [1, 2, 3]; let mut s = 0; s <- 5; array::fold(a, s, |acc, e| acc + e) }",
         &[6, 11],
     )
     .await
@@ -266,7 +266,7 @@ async fn fold_captured_init_fires_then_quiesces() -> Result<()> {
 async fn fold_captured_body_fires_then_quiesces() -> Result<()> {
     // The feeder `k` is captured in the body: [6, 21].
     assert_settles(
-        "{ let a = [1, 2, 3]; let k = 0; k <- 5; array::fold(a, 0, |acc, e| acc + e + k) }",
+        "{ let a = [1, 2, 3]; let mut k = 0; k <- 5; array::fold(a, 0, |acc, e| acc + e + k) }",
         &[6, 21],
     )
     .await
@@ -279,7 +279,7 @@ async fn tail_fold_retrigger_reads_rebound_formal() -> Result<()> {
     assert_stream(
         "{ let rec fold_go = |f: fn(acc: i64, x: i64) -> i64, i: i64, acc: i64| -> i64 \
            select i { 0 => acc, _ => fold_go(f, i - 1, f(acc, i)) }; \
-           fold_go(|a, x| a + x, 10, { let s = 0; s <- array::fold([1, 2, 3], 0, |acc, e| acc + e); s }) }",
+           fold_go(|a, x| a + x, 10, { let mut s = 0; s <- array::fold([1, 2, 3], 0, |acc, e| acc + e); s }) }",
         &[55, 61],
     )
     .await
@@ -289,7 +289,7 @@ async fn tail_fold_retrigger_reads_rebound_formal() -> Result<()> {
 async fn connect_in_discarded_fn_arg_still_runs() -> Result<()> {
     // A `<-` spinner inside a discarded fn-typed argument still runs.
     assert_stream(
-        "{ let z = 0; let f = |a, b| z; f({ z <- z + 1; str::len }, true) }",
+        "{ let mut z = 0; let f = |a, b| z; f({ z <- z + 1; str::len }, true) }",
         &[0, 1, 2, 3, 4],
     )
     .await
@@ -300,11 +300,11 @@ async fn recursion_shrink_deletes_unreached_activations() -> Result<()> {
     // A depth not reached this cycle is deleted; re-reaching it is a
     // fresh activation whose `hits` counts from zero again.
     assert_stream(
-        "{ let step = 0; \
+        "{ let mut step = 0; \
            step <- select step { s if s < 5 => s + 1, _ => never() }; \
            let n = select step { 0 => 3, 1 => 1, _ => 3 }; \
            let rec f = |k: i64| -> i64 { \
-             let hits = 0; hits <- k ~ hits + 1; \
+             let mut hits = 0; hits <- k ~ hits + 1; \
              select k { 0 => hits, _ => hits + f(k - 1) } }; \
            f(n) }",
         &[0, 2, 4, 8, 12, 16],
@@ -322,7 +322,7 @@ async fn region_over_64_inputs_agrees() -> Result<()> {
 
 run!(
     array_accumulator_is_a_kernel_input,
-    "{ let data: Array<i64> = []; \
+    "{ let mut data: Array<i64> = []; \
        let next = #[native] array::push(data, array::len(data)); \
        data <- next; array::len(data) }",
     |v: ::anyhow::Result<&Value>| matches!(v, Ok(Value::I64(0)));
@@ -333,7 +333,7 @@ run!(
 async fn array_accumulator_grows() -> Result<()> {
     // Each cycle pushes the current length.
     assert_stream(
-        "{ let data: Array<i64> = []; \
+        "{ let mut data: Array<i64> = []; \
            data <- array::push(data, array::len(data)); array::len(data) }",
         &[0, 1, 2, 3, 4],
     )
@@ -344,7 +344,7 @@ async fn array_accumulator_grows() -> Result<()> {
 async fn array_connect_const_quiesces() -> Result<()> {
     // A constant composite RHS fires only at init: [0, 2].
     assert_settles(
-        "{ let data: Array<i64> = []; data <- [1, 2]; array::len(data) }",
+        "{ let mut data: Array<i64> = []; data <- [1, 2]; array::len(data) }",
         &[0, 2],
     )
     .await
@@ -353,14 +353,15 @@ async fn array_connect_const_quiesces() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn string_accumulator_grows() -> Result<()> {
     // A string accumulator via interpolation; the stream is its length.
-    assert_stream("{ let s = \"\"; s <- \"[s]x\"; str::len(s) }", &[0, 1, 2, 3, 4]).await
+    assert_stream("{ let mut s = \"\"; s <- \"[s]x\"; str::len(s) }", &[0, 1, 2, 3, 4])
+        .await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn struct_accumulator_grows() -> Result<()> {
     // A struct accumulator: `st <- { st with n: st.n + 1 }`.
     assert_stream(
-        "{ let st = { n: 0 }; st <- { st with n: st.n + 1 }; st.n }",
+        "{ let mut st = { n: 0 }; st <- { st with n: st.n + 1 }; st.n }",
         &[0, 1, 2, 3, 4],
     )
     .await
@@ -372,7 +373,7 @@ async fn array_window_accumulator_slides() -> Result<()> {
     // push and drop the head (`[1..]` is only taken once the array is
     // full, so the slice is in bounds).
     assert_values(
-        "{ let i = 0; i <- i + 1; let data: Array<i64> = []; \
+        "{ let mut i = 0; i <- i + 1; let mut data: Array<i64> = []; \
            data <- select array::len(data) { \
              3 => (array::push(data, i))[1..]$, \
              _ => array::push(data, i) \

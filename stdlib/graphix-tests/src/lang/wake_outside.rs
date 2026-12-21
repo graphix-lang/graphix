@@ -34,9 +34,9 @@ async fn fused_agrees(code: &str, expected: &[&str]) -> Result<()> {
 /// clk 1 and 5 (landing at 2 and 6): arm 0 of a select over `sel` sleeps
 /// from clk 2 while `n` goes 1, 2, 3, and wakes at clk 6.
 const CLOCK: &str = "let clk = array::iter(array::init(10, |i| i));
-  let n = 0;
+  let mut n = 0;
   n <- filter(clk, |c| c % 2 == 0) ~ (n + 1);
-  let sel = 0;
+  let mut sel = 0;
   sel <- filter(clk, |c| c % 4 == 1) ~ (1 - sel);";
 
 /// The closure `mk(n)` returns in the arm that sleeps, held by a reader
@@ -219,16 +219,16 @@ async fn an_operator_over_a_moved_reference_stands() -> Result<()> {
 async fn a_moved_capture_routes_a_kernel_quietly() -> Result<()> {
     let code = "{
   let clk = array::iter(array::init(10, |i| i));
-  let n = 0;
+  let mut n = 0;
   let e = filter(clk, |c| c % 2 == 0);
   n <- select e { c if c >= 6 => never(), c => c ~ (n + 1) };
-  let sel = 0;
+  let mut sel = 0;
   sel <- filter(clk, |c| c % 4 == 1) ~ (1 - sel);
   let mk = |x: i64| |y: i64| #[native] select x { 3 => 30 + y, v => v * 1000 + y };
   let g = select sel { 0 => mk(n), _ => mk(n + 100) };
   let h = once(g);
   let k = 0;
-  let yy = 0;
+  let mut yy = 0;
   yy <- filter(clk, |c| c == 8);
   let v = select k { 0 => h(yy), _ => -1 };
   clk ~ (clk, v, count(v))
@@ -258,17 +258,17 @@ async fn a_moved_capture_routes_a_kernel_quietly() -> Result<()> {
 async fn a_moved_capture_routes_a_select_and_writes_nothing() -> Result<()> {
     let code = "{
   let clk = array::iter(array::init(10, |i| i));
-  let n = 0;
+  let mut n = 0;
   let e = filter(clk, |c| c % 2 == 0);
   n <- select e { c if c >= 6 => never(), c => c ~ (n + 1) };
-  let sel = 0;
+  let mut sel = 0;
   sel <- filter(clk, |c| c % 4 == 1) ~ (1 - sel);
   let mk = |x: i64| |y: i64| { let z = y; select x { 3 => 30, v => v } };
   let g = select sel { 0 => mk(n), _ => mk(n + 100) };
   let h = once(g);
   let k = 0;
   let v = select k { 0 => h(1), _ => -1 };
-  let w = 0;
+  let mut w = 0;
   w <- v;
   clk ~ (clk, v, count(v), w)
 }";
@@ -372,7 +372,7 @@ async fn readers_the_walk_passed_take_the_value_a_cycle_late() -> Result<()> {
         "{{
   {CLOCK}
   let k = 0;
-  let hh: fn(y: i64) -> i64 = never();
+  let mut hh: fn(y: i64) -> i64 = never();
   let d = clk ~ select k {{ 0 => hh(1), _ => -1 }};
   let o = clk ~ select k {{ 0 => hh(1) + 0, _ => -1 }};
   let f = clk ~ count(select k {{ 0 => hh(1), _ => -1 }});
@@ -440,9 +440,9 @@ async fn a_count_that_missed_its_events_stands_silent() -> Result<()> {
 async fn a_write_of_an_equal_value_asleep_is_no_fire_at_the_wake() -> Result<()> {
     let code = "{
   let clk = array::iter(array::init(10, |i| i));
-  let n = 0;
+  let mut n = 0;
   n <- filter(clk, |c| c % 2 == 0) ~ (select clk { c if c < 6 => 1, _ => n + 1 });
-  let sel = 0;
+  let mut sel = 0;
   sel <- filter(clk, |c| c % 4 == 1) ~ (1 - sel);
   let mk = |x: i64| |y: i64| { let z = y; x };
   let g = select sel { 0 => mk(n), _ => mk(n + 100) };
@@ -477,17 +477,17 @@ async fn a_write_of_an_equal_value_asleep_is_no_fire_at_the_wake() -> Result<()>
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reader_inside_the_woken_arm_is_owed_nothing() -> Result<()> {
     let code = "{
-  let n = 0;
+  let mut n = 0;
   n <- select n { k if k < 9 => (k ~ n) + 1, _ => never() };
-  let in0 = 0;
+  let mut in0 = 0;
   in0 <- select n { 3 => 1, 4 => 0, _ => never() };
-  let in1 = 0;
+  let mut in1 = 0;
   in1 <- select n { 3 => 1, _ => never() };
-  let in2 = 1;
+  let mut in2 = 1;
   in2 <- select n { 1 => 0, 6 => 1, _ => never() };
-  let in3 = 0;
+  let mut in3 = 0;
   in3 <- select n { 2 => 1, _ => never() };
-  let g: fn(v: i64) -> i64 = |v| v + 100;
+  let mut g: fn(v: i64) -> i64 = |v| v + 100;
   let a = select in0 {
     0 => {
       let x = in1 + 0;
@@ -508,17 +508,17 @@ async fn a_reader_inside_the_woken_arm_is_owed_nothing() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reader_asleep_outside_is_owed_nothing() -> Result<()> {
     let code = "{
-  let n = 0;
+  let mut n = 0;
   n <- select n { k if k < 9 => (k ~ n) + 1, _ => never() };
-  let in0 = 0;
+  let mut in0 = 0;
   in0 <- select n { 3 => 1, 4 => 0, _ => never() };
-  let in1 = 0;
+  let mut in1 = 0;
   in1 <- select n { 3 => 1, _ => never() };
-  let in2 = 1;
+  let mut in2 = 1;
   in2 <- select n { 1 => 0, 6 => 1, _ => never() };
-  let in3 = 0;
+  let mut in3 = 0;
   in3 <- select n { 2 => 1, _ => never() };
-  let g: fn(v: i64) -> i64 = |v| v + 100;
+  let mut g: fn(v: i64) -> i64 = |v| v + 100;
   let a = select in0 {
     0 => {
       let x = in1 + 0;
@@ -540,26 +540,26 @@ async fn a_reader_asleep_outside_is_owed_nothing() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_written_let_keeps_its_write_over_a_moved_initializer() -> Result<()> {
     let code = "{
-  let ep = 0;
+  let mut ep = 0;
   ep <- select ep { n if n < 7 => n + 1, _ => never() };
-  let in0 = 0;
+  let mut in0 = 0;
   in0 <- select ep { 3 => 1, 4 => 0, _ => never() };
-  let in1 = 0;
+  let mut in1 = 0;
   in1 <- select ep { 2 => 7, 3 => 8, _ => never() };
-  let in3 = 1;
+  let mut in3 = 1;
   in3 <- select ep { 1 => 0, 4 => 1, _ => never() };
   let f = |c, a, d, e| select c {
     0 => {
       let v = a * 1;
-      select d { 0 => -5, _ => { let t = v + 0; WRITE t } }
+      select d { 0 => -5, _ => { BIND t } }
     },
     _ => a * 0 - 1
   };
   f(in0, in1, in3, 0)
 }";
-    let written = code.replace("WRITE", "t <- e ~ 99;");
+    let written = code.replace("BIND", "let mut t = v + 0; t <- e ~ 99;");
     agrees(written, &["0", "99", "-5", "-1", "99"]).await?;
-    agrees(code.replace("WRITE", ""), &["0", "-5", "-1", "8"]).await
+    agrees(code.replace("BIND", "let t = v + 0;"), &["0", "-5", "-1", "8"]).await
 }
 
 // `*r` sits above `z` in the woken arm: it takes 7 a cycle late as a
@@ -570,13 +570,13 @@ async fn a_written_let_keeps_its_write_over_a_moved_initializer() -> Result<()> 
 async fn a_passed_reader_inside_the_woken_arm_takes_it_standing() -> Result<()> {
     let code = "{
   let clk = array::iter(array::init(12, |i| i));
-  let n = 0;
+  let mut n = 0;
   n <- select clk { 3 => 7, _ => never() };
-  let sel = 0;
+  let mut sel = 0;
   sel <- select clk { 1 => 1, 5 => 0, _ => never() };
   let o = select sel {
     0 => {
-      let r: &i64 = never();
+      let mut r: &i64 = never();
       let cnt = count(*r);
       let d = *r;
       let e = count(d);
@@ -609,7 +609,7 @@ async fn a_rebound_callee_is_entered_over_its_standing_argument() -> Result<()> 
     let code = "{
   let clk = array::iter(array::init(6, |i| i));
   let x = 5;
-  let f: fn(x: i64) -> i64 = |x: i64| count(x);
+  let mut f: fn(x: i64) -> i64 = |x: i64| count(x);
   f <- filter(clk, |c| c == 2) ~ |x: i64| count(x) * 1000 + x;
   let r = f(x);
   let c = count(r);
@@ -625,9 +625,9 @@ async fn a_rebound_callee_is_entered_over_its_standing_argument() -> Result<()> 
 async fn an_escaped_handler_does_not_act_at_the_wake() -> Result<()> {
     let code = "{
   let clk = array::iter(array::init(10, |i| i));
-  let key = 0;
+  let mut key = 0;
   key <- select clk { 1 => 1, 3 => 2, 6 => 2, _ => never() };
-  let screen = 1;
+  let mut screen = 1;
   screen <- select key { 2 => key ~ 1, 1 => key ~ 0, _ => never() };
   let mk = |k: i64| |u: i64| k;
   let g = select screen { 0 => mk(key ~ 9), _ => mk(key) };
@@ -786,7 +786,7 @@ fn escaped(publish: &str, read: &str) -> String {
 // A closure the arm writes to a variable outside it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_closure_connected_out_of_the_arm_stands() -> Result<()> {
-    let publish = "let out: fn(y: i64) -> i64 = never();
+    let publish = "let mut out: fn(y: i64) -> i64 = never();
   let s = select sel {
     0 => { let x = n * 1; out <- filter(clk, |c| c == 0) ~ |y: i64| x; 0 },
     _ => n * 0 + 1
@@ -797,7 +797,7 @@ async fn a_closure_connected_out_of_the_arm_stands() -> Result<()> {
 // A reference the arm writes to a variable outside it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reference_connected_out_of_the_arm_stands() -> Result<()> {
-    let publish = "let out: &i64 = never();
+    let publish = "let mut out: &i64 = never();
   let s = select sel {
     0 => { let x = n * 1; out <- filter(clk, |c| c == 0) ~ &x; 0 },
     _ => n * 0 + 1
@@ -808,7 +808,7 @@ async fn a_reference_connected_out_of_the_arm_stands() -> Result<()> {
 // A closure a helper the arm calls writes out.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_closure_a_helper_connects_out_stands() -> Result<()> {
-    let publish = "let out: fn(y: i64) -> i64 = never();
+    let publish = "let mut out: fn(y: i64) -> i64 = never();
   let publish = |t: i64, f: fn(y: i64) -> i64| { out <- t ~ f; t };
   let s = select sel {
     0 => { let x = n * 1; publish(filter(clk, |c| c == 0), |y: i64| x) },
@@ -857,17 +857,17 @@ async fn a_generic_callee_passes_the_move() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reader_inside_an_arm_that_resumed_twice_is_owed_nothing() -> Result<()> {
     let code = "{
-  let n = 0;
+  let mut n = 0;
   n <- select n { k if k < 12 => (k ~ n) + 1, _ => never() };
-  let in0 = 0;
+  let mut in0 = 0;
   in0 <- select n { 3 => 1, 4 => 0, 5 => 1, 6 => 0, _ => never() };
-  let in1 = 0;
+  let mut in1 = 0;
   in1 <- select n { 3 => 1, _ => never() };
-  let in2 = 1;
+  let mut in2 = 1;
   in2 <- select n { 1 => 0, 8 => 1, _ => never() };
-  let in3 = 0;
+  let mut in3 = 0;
   in3 <- select n { 2 => 1, _ => never() };
-  let g: fn(v: i64) -> i64 = |v| v + 100;
+  let mut g: fn(v: i64) -> i64 = |v| v + 100;
   let a = select in0 {
     0 => {
       let x = in1 + 0;
@@ -886,9 +886,9 @@ async fn a_reader_inside_an_arm_that_resumed_twice_is_owed_nothing() -> Result<(
 /// A clock of fourteen ticks: `n` goes 0 to 7 at clk 4, and arm 0 of a
 /// select over `sel` sleeps from clk 2 and wakes at clk 6.
 const LATE_CLOCK: &str = "let clk = array::iter(array::init(14, |i| i));
-  let n = 0;
+  let mut n = 0;
   n <- select clk { 3 => 7, _ => never() };
-  let sel = 0;
+  let mut sel = 0;
   sel <- select clk { 1 => 1, 5 => 0, _ => never() };";
 
 /// `[clk, v(clk)]` for each of [`LATE_CLOCK`]'s ticks.
@@ -903,7 +903,7 @@ fn two_selects(other: &str) -> String {
     format!(
         "{{
   {LATE_CLOCK}
-  let y = 0;
+  let mut y = 0;
   y <- select clk {{ 3 => 1, 7 => 0, _ => never() }};
   let g = select sel {{
     0 => {{ let z = n + 0; |q: i64| select q {{ 0 => count(z), _ => {other} }} }},
@@ -946,9 +946,9 @@ fn two_wakes(writes: &str) -> String {
     format!(
         "{{
   let clk = array::iter(array::init(14, |i| i));
-  let n = 0;
+  let mut n = 0;
   n <- select clk {{ {writes}, _ => never() }};
-  let sel = 0;
+  let mut sel = 0;
   sel <- select clk {{ 1 => 1, 5 => 0, 7 => 1, 9 => 0, _ => never() }};
   let g = select sel {{ 0 => {{ let z = n + 0; &z }}, _ => {{ let z = n + 100; &z }} }};
   let h = once(g);
@@ -989,9 +989,9 @@ async fn each_wake_stands_what_it_slept_through() -> Result<()> {
 async fn a_pattern_bind_of_a_guard_woken_arm_stands() -> Result<()> {
     let code = "{
   let clk = array::iter(array::init(14, |i| i));
-  let n = 0;
+  let mut n = 0;
   n <- select clk { 3 => 7, _ => never() };
-  let flag = true;
+  let mut flag = true;
   flag <- select clk { 1 => false, 5 => true, _ => never() };
   let g = select n { x if flag => |q: i64| x + q, w => { let u = w * 0; |q: i64| u + q - 1 } };
   let h = once(g);
@@ -1013,10 +1013,10 @@ async fn a_let_over_a_passed_reader_stands_outside_a_cycle_late() -> Result<()> 
     let code = format!(
         "{{
   {LATE_CLOCK}
-  let hd: &i64 = never();
+  let mut hd: &i64 = never();
   let o = select sel {{
     0 => {{
-      let r: &i64 = never();
+      let mut r: &i64 = never();
       let cnt = count(*r);
       let d = *r;
       hd <- once(&d);
@@ -1234,7 +1234,7 @@ async fn an_unwrap_a_wake_leaves_bottom_raises_nothing() -> Result<()> {
             let code = format!(
                 "{{
   {CLOCK}
-  let errs = 0;
+  let mut errs = 0;
   let g = select sel {{
     0 => {{ let w = {{ catch(e) errs <- e ~ errs + 1; {o} {read} }}; &w }},
     _ => {{ let w = n + 100; &w }}
@@ -1308,7 +1308,7 @@ fn nested(writes: &str, arm: &str) -> String {
     format!(
         "{{
   let clk = array::iter(array::init(13, |i| i));
-  let (a, s0, s1, s2) = (0, 0, 0, 0);
+  let mut (a, s0, s1, s2) = (0, 0, 0, 0);
   {writes}
   let g = select s0 {{ 0 => {arm}, _ => {{ let w = a + 100; &w }} }};
   let h = once(g);
@@ -1380,7 +1380,7 @@ fn stood_again(again: bool, away: i64, rest: &str) -> String {
     format!(
         "{{
   let clk = array::iter(array::init(9, |i| i));
-  let (a, s0, s1) = (0, 0, 0);
+  let mut (a, s0, s1) = (0, 0, 0);
   a <- select clk {{ 0 => 1, _ => never() }};
   s0 <- select clk {{ 0 => 1, 2 => 0, {again} _ => never() }};
   s1 <- select clk {{ {} => 1, 4 => 0, _ => never() }};
@@ -1427,7 +1427,7 @@ async fn a_let_stood_again_keeps_the_stamp_of_its_fire() -> Result<()> {
         format!(
             "{{
   let clk = array::iter(array::init(9, |i| i));
-  let (a, s0, s1) = (0, 0, 0);
+  let mut (a, s0, s1) = (0, 0, 0);
   a <- select clk {{ 0 => 1, _ => never() }};
   s0 <- select clk {{ {region} _ => never() }};
   s1 <- select clk {{ 0 => 1, 3 => 0, _ => never() }};
@@ -1469,7 +1469,7 @@ async fn a_let_stood_again_moved_for_another_selects_arm() -> Result<()> {
 // whether or not `w` stands again in that cycle.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_target_learned_at_a_wake_is_no_fire() -> Result<()> {
-    let rest = "let k = 0;
+    let rest = "let mut k = 0;
   k <- select clk { 2 => 1, _ => never() };
   let g0 = select s0 { 0 => { let w = a + 0; &w }, _ => { let w = a + 500; &w } };
   let x = 7;
@@ -1493,7 +1493,7 @@ async fn a_let_stood_again_is_owed_to_a_steps_call() -> Result<()> {
   };
   let h0 = once(g0);
   let r = seq filter(clk, |c| c == 4) { let x = h0(10); x };
-  let got = 0;
+  let mut got = 0;
   got <- r;
   clk ~ (clk, got)";
     let owed = ticks(9, |c| if c < 8 { "0" } else { "11" });
@@ -1565,14 +1565,14 @@ async fn a_stateless_builtin_a_wake_takes_out_of_bottom_moves() -> Result<()> {
 /// A clock of twelve ticks, `n` going to 7 at clk 4 and `m` to 5 at clk
 /// 2 and to 9 at clk 6.
 const PASSED: &str = "let clk = array::iter(array::init(12, |i| i));
-  let n = 0;
+  let mut n = 0;
   n <- select clk { 3 => 7, _ => never() };
-  let m = 0;
+  let mut m = 0;
   m <- select clk { 1 => 5, 5 => 9, _ => never() };";
 /// A body over `x`, 1, whose reader `*r` sits above the `z` it reads:
 /// where it does not run at clk 4, it resumes with `z` moved from 1 to 8.
 const BODY: &str = "{
-    let r: &i64 = never();
+    let mut r: &i64 = never();
     let cnt = count(*r);
     let d = *r;
     let z = n + x;
@@ -1589,7 +1589,7 @@ async fn a_passed_reader_in_a_resumed_slot_or_instance_takes_it_standing() -> Re
     let slot = format!(
         "{{
   {PASSED}
-  let sel = 0;
+  let mut sel = 0;
   sel <- select clk {{ 3 => 1, 7 => 0, _ => never() }};
   let o = select sel {{
     0 => {{
@@ -1641,7 +1641,7 @@ async fn an_io_builtin_over_a_moved_argument_recomputes() -> Result<()> {
     let read = format!("cast<i64>(buffer::len(buffer::decode({buf}, [])$))$");
     agrees(closure("", &read), &formal(|x| x)).await?;
     let wrote = "{
-      let o = u8:0;
+      let mut o = u8:0;
       let b = buffer::from_array(array::init(x + 1, |i| u8:7));
       let rest = buffer::decode(b, [`U8(&mut o)])$;
       cast<i64>(buffer::len(rest))$ * 100 + count(o)

@@ -38,7 +38,7 @@ fn interface_defaults_check_warm() {
     assert!(refusal(&cold).is_some(), "{}", cold.stderr);
     assert_eq!(refusal(&cold), refusal(&warm), "{}", warm.stderr);
     let [cold, warm] =
-        check_twice("let x = never();\nx <- rand::rand(#clock: null);\nx\n");
+        check_twice("let mut x = never();\nx <- rand::rand(#clock: null);\nx\n");
     assert!(
         cold.status.success() && warm.status.success(),
         "{}\n{}",

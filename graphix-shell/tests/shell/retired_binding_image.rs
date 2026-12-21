@@ -8,24 +8,24 @@ use std::fs;
 /// deleted module's binding, `d::get` follows the reload, and `get0` retires
 /// cleanly (bottoming and logging once), both cold and from a program image.
 const SOURCE: &str = r#"
-let ep = 0;
+let mut ep = 0;
 ep <- select ep { n if n < 12 => n + 1, _ => never() };
-let xs: Array<i64> = never();
+let mut xs: Array<i64> = never();
 xs <- select ep { 2 => [1, 2], 6 => [], _ => never() };
-let ys: Array<i64> = never();
+let mut ys: Array<i64> = never();
 ys <- select ep { 9 => [0, 1, 2], _ => never() };
 let f = |k: i64| { mod m; m::set(once(k) ~ k * 100); m::get };
-let saved: fn(x: i64) -> i64 = never();
+let mut saved: fn(x: i64) -> i64 = never();
 let fs = array::map(xs, |x| f(x));
 saved <- select ep { 4 => ep ~ fs[1]$, _ => never() };
-let src: string = never();
+let mut src: string = never();
 src <- select ep {
     2 => "let v = 1; let get = |x: i64| x + v",
     6 => "let v = 20; let get = |x: i64| x * 1000 + v",
     _ => never()
 };
 let s = mod d dynamic { sig { val v: i64; val get: fn(x: i64) -> i64 }; source src };
-let get0: fn(x: i64) -> i64 = never();
+let mut get0: fn(x: i64) -> i64 = never();
 get0 <- select ep { 4 => ep ~ d::get, _ => never() };
 let escaped = array::map(ys, |y| (saved(y + ep), d::get(y + ep)));
 let retired = get0(select ep { 10 => ep, _ => never() });
@@ -51,7 +51,7 @@ fn a_function_reads_the_binding_of_a_body_that_went_cold_and_warm() {
         .unwrap();
         fs::write(
             dir.path().join("m.gx"),
-            "let v = 1; let set = |x: i64| -> null { v <- x; null }; let get = |x: i64| x + v",
+            "let mut v = 1; let set = |x: i64| -> null { v <- x; null }; let get = |x: i64| x + v",
         )
         .unwrap();
         let cold = graphix(dir.path(), SOURCE, args, &[CACHE_LOG]);

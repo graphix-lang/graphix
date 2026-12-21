@@ -72,13 +72,11 @@ impl ImagedRefs {
     }
 }
 
-/// What a heap instance's own nodes read and bind statically, and its
-/// callees by instance.
+/// What a heap instance's own nodes read, and its callees by instance.
 #[derive(Debug, Clone, netidx_derive::Pack)]
 pub(crate) struct InstanceRefs {
     own: RefsSummary,
     callees: Vec<LambdaInstanceId>,
-    holds: Vec<(BindId, TArc<Expr>)>,
 }
 
 pub(crate) type InstanceRefsTable = AHashMap<LambdaInstanceId, InstanceRefs>;
@@ -180,12 +178,11 @@ impl CallSite {
             let mut refs = Refs::stopping_at_callees();
             apply.refs(&mut refs);
             let callees = refs.take_callees();
-            let holds = refs.take_static_holds();
             let own = RefsSummary::of_sets(&refs.refed, &refs.bound);
             image::encoding(|e| {
                 e.ext::<image::Compiled>()
                     .instance_refs
-                    .insert(instance, InstanceRefs { own, callees, holds })
+                    .insert(instance, InstanceRefs { own, callees })
             });
         }
         Ok(())
@@ -381,7 +378,7 @@ impl CallSite {
             Self::unbound(spec, ftype, rtype, fnode, args, scope, flags, top_id);
         site.fork = fork;
         site.kind = kind;
-        held.into_iter().for_each(|id| site.hold_static(ctx, id));
+        held.into_iter().for_each(|id| site.record_resolved_callee(id));
         site.arg_refs = arg_refs;
         site.callee = match imaged {
             None => callee,
@@ -401,16 +398,10 @@ impl CallSite {
         // body decodes, as a cold compile's registrations do; the site holds
         // them until the body decodes and registers its own (recorded, so a
         // failed read unwinds them)
-        // and holds what its tree binds statically for as long as it lives:
-        // an imaged site inside a decoding instance is under one that does
         if let Callee::Imaged { instance, refs, reader, held: true, .. } = &site.callee {
             for id in refs.flat(*instance).refed.iter() {
                 ctx.record_reader(*id, reader.clone())
             }
-            refs.reach(*instance, &mut |r| {
-                site.static_holds
-                    .extend(r.holds.iter().map(|(id, call)| ctx.hold_static(*id, call)))
-            });
         }
         Ok(Node::new(CallNode::Call(site)))
     }
@@ -476,7 +467,7 @@ impl CallSite {
         image::scope_encode(&self.scope, buf)?;
         self.top_id.encode(buf)?;
         self.fork.image_encode(buf)?;
-        encode_varint(self.static_holds.len() as u64, buf);
-        self.static_holds.iter().try_for_each(|h| h.id.encode(buf))
+        encode_varint(self.resolved_callees.len() as u64, buf);
+        self.resolved_callees.iter().try_for_each(|id| id.encode(buf))
     }
 }

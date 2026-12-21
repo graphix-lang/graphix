@@ -117,14 +117,14 @@ run!(
 // A seqq capture reads quiet changes across sleep and wake.
 const SEQQ_CAPTURE_AFTER_WAKE: &str = r#"
 {
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 14 => n + 1, _ => never() };
     let is_on = select step { 4 | 5 | 6 => false, _ => true };
     let go = select step { 2 | 9 => step, _ => never() };
-    let x = 0;
+    let mut x = 0;
     x <- select step { 1 => 10, 5 => 50, _ => never() };
-    let qv: Array<i64> = [];
-    let pv: Array<i64> = [];
+    let mut qv: Array<i64> = [];
+    let mut pv: Array<i64> = [];
     select is_on {
         true => {
             let q = seqq go { [go, x] };
@@ -157,14 +157,14 @@ run!(
 // while the arm slept rather than holding the pre-sleep value.
 const SEQQ_CAPTURE_COMPONENT_AFTER_WAKE: &str = r#"
 {
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 14 => n + 1, _ => never() };
     let is_on = select step { 4 | 5 | 6 => false, _ => true };
     let go = select step { 2 | 9 => step, _ => never() };
-    let x = 0;
+    let mut x = 0;
     x <- select step { 1 => 10, 5 => 50, _ => never() };
-    let qv: Array<i64> = [];
-    let pv: Array<i64> = [];
+    let mut qv: Array<i64> = [];
+    let mut pv: Array<i64> = [];
     let editor = |save: i64, known: i64| {
         let q = seqq save { [save, known] };
         let p = seq save { [save, known] };
@@ -198,13 +198,13 @@ run!(
 // and captures while the place root reaches the variable.
 const SEQ_REF_INDEX_SEQQ: &str = r#"
 {
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 30 => n + 1, _ => never() };
-    let rows = [0, 0, 0];
-    let sel = 0;
+    let mut rows = [0, 0, 0];
+    let mut sel = 0;
     sel <- select step { 3 => 1, 5 => 2, _ => never() };
     let go = select step { 2 | 4 => step, _ => never() };
-    let ready = false;
+    let mut ready = false;
     ready <- select step { 10 => true, _ => never() };
     let _ = seqq go {
         until live(ready);
@@ -227,16 +227,16 @@ run!(
 
 const SEQ_REF_INDEX_TRIGGER: &str = r#"
 {
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 20 => n + 1, _ => never() };
     let vals = [10, 20, 30, 40];
     let i = select step { 2 => 0, 8 => 2, _ => never() };
     let a = seq i { let r = &vals[i]; *r };
     let aq = seqq i { let r = &vals[i]; *r };
     let b = seq i { vals[i]$ };
-    let log_a: Array<i64> = [];
-    let log_aq: Array<i64> = [];
-    let log_b: Array<i64> = [];
+    let mut log_a: Array<i64> = [];
+    let mut log_aq: Array<i64> = [];
+    let mut log_b: Array<i64> = [];
     log_a <- a ~ array::push(log_a, a);
     log_aq <- aq ~ array::push(log_aq, aq);
     log_b <- b ~ array::push(log_b, b);
@@ -261,15 +261,15 @@ run!(
 
 const SEQ_REF_MAP_KEY_AND_NON_PLACE: &str = r#"
 {
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 30 => n + 1, _ => never() };
-    let m = {"a" => 0, "b" => 0, "c" => 0};
-    let k = "a";
+    let mut m = {"a" => 0, "b" => 0, "c" => 0};
+    let mut k = "a";
     k <- select step { 3 => "b", 5 => "c", _ => never() };
-    let x = 10;
+    let mut x = 10;
     x <- select step { 3 => 20, 5 => 99, _ => never() };
     let go = select step { 2 | 4 => step, _ => never() };
-    let ready = false;
+    let mut ready = false;
     ready <- select step { 10 => true, _ => never() };
     let _ = seqq go {
         until live(ready);
@@ -539,7 +539,7 @@ run!(
     chain_error_over_union_with_concrete_non_chain_accepted,
     r#"{
         let f = |x: ['a, `Bar]| -> ['a, `Bar] {
-            let r: ['a, `Bar] = never();
+            let mut r: ['a, `Bar] = never();
             catch(e) r <- e ~ e.0.error;
             error(x)?;
             r
@@ -555,7 +555,7 @@ run!(
     r#"{
         let must = |r: Result<i64, 'e>| -> i64 r?;
         let relay = |x: {cause: 'c, error: 'a, ori: 'o, pos: 'p}| -> ['c, null] {
-            let r: ['c, null] = never();
+            let mut r: ['c, null] = never();
             catch(e) r <- e ~ e.0.error.cause;
             must(error(x));
             r
@@ -571,12 +571,12 @@ run!(
         let must = |r: Result<i64, ErrChain<'e>>| -> i64 r?;
         let inner = |x: i64| -> i64 select x { 0 => error(`Zero)?, x => x };
         let relay = |x: i64| -> [i64, Error<ErrChain<`Zero>>] {
-            let r: [i64, Error<ErrChain<`Zero>>] = never();
+            let mut r: [i64, Error<ErrChain<`Zero>>] = never();
             catch(e) r <- e;
             r <- inner(x);
             r
         };
-        let out = never();
+        let mut out = never();
         catch(e) out <- select e.0 { { error: `Zero, .. } => "zero" };
         must(relay(0));
         out
@@ -630,7 +630,7 @@ async fn concrete_parse_in_array_of_lambdas_repl() -> Result<()> {
         (r#"let e: Error<`ParseError(string)> = f()"#, "must be NoError here"),
         (r#"f()"#, "the type 'b must be known here"),
         (
-            r#"let (m, set) = { let a = [str::parse]; (a, |f| { a <- f; null }) }"#,
+            r#"let (m, set) = { let mut a = [str::parse]; (a, |f| { a <- f; null }) }"#,
             "the type 'b must be known here",
         ),
     ] {
@@ -810,7 +810,7 @@ run!(
     refused("[i64, f64] must be OneNumber here"),
     "/test.gx" => r#"
         let f = 'a: [Number, null] + OneNumber |x: 'a| x;
-        let e = never();
+        let mut e = never();
         let i: i64 = 1;
         let u = select 0 { 0 => i, _ => e };
         let r = f(u);
@@ -824,7 +824,7 @@ run!(
     one_number_open_member_decided_later_refused_body_local,
     r#"{
         let f = 'a: [Number, null] + OneNumber |x: 'a| x;
-        let e = never();
+        let mut e = never();
         let i: i64 = 1;
         let u = select 0 { 0 => i, _ => e };
         let r = f(u);
@@ -1054,7 +1054,7 @@ async fn repl_written_instance_settled_at_bound_names_binding() -> Result<()> {
     let h2 = ctx
         .rt
         .compile(ArcStr::from(
-            "let (k, w) = { let a = [g, g]; (a, |f| { a <- f; null }) }",
+            "let (k, w) = { let mut a = [g, g]; (a, |f| { a <- f; null }) }",
         ))
         .await?;
     let bad_narrow = "let z: fn(x: i64) -> i64 = k[0]$";
@@ -1066,7 +1066,7 @@ async fn repl_written_instance_settled_at_bound_names_binding() -> Result<()> {
         format!("{:#}", ctx.rt.compile(ArcStr::from(bad_narrow)).await.unwrap_err()),
     ] {
         assert!(
-            msg.contains("it holds the type of `a` (line 1, column 20")
+            msg.contains("it holds the type of `a` (line 1, column 24")
                 && msg.contains(
                     "settled when its input ended; declare a's type where it is bound"
                 ),
@@ -1483,7 +1483,7 @@ run!(
 run!(
     bounds_trying_rolls_back_met_field_use_refused,
     r##"{
-        let w = json::read(r#"{"foo": "WRONG"}"#)$;
+        let mut w = json::read(r#"{"foo": "WRONG"}"#)$;
         let r = w.foo;
         let f = |y: &mut 'a, x: [('a, i64), ('b, string)]| 0;
         let _ = f(&mut w, ({foo: 1}, "bad"));
@@ -1524,10 +1524,10 @@ run!(
 run!(
     bounds_extrude_twin_blocks_rigid_escape_refused,
     r#"{
-        let outer = never();
+        let mut outer = never();
         let f = |z: 'a| {
-            let y: 'a = z;
-            let x = never();
+            let mut y: 'a = z;
+            let mut x = never();
             x <- &mut y;
             outer <- [x];
             y
@@ -1554,7 +1554,7 @@ run!(
 run!(
     bounds_strip_mixed_chain_and_non_chain_qop,
     r#"{
-        let out = never();
+        let mut out = never();
         {
             catch(outer) {
                 let r = select true {
@@ -1588,7 +1588,7 @@ run!(
         };
         let f = |n: i64| #[native] n + 1;
         let run = 'c: Id |x: 'c<`A>| Id::id(x);
-        let out = never();
+        let mut out = never();
         {
             catch(e) out <- e.0.error;
             let b: ErrBox<`A> = error(`A);
@@ -1640,7 +1640,7 @@ run!(
 run!(
     bounds_strip_members_primitive_error_yields_any_payload_refused,
     r#"{
-        let out = never();
+        let mut out = never();
         let x: [i64, error] = error("boom");
         let f = |n: i64| #[native] n + 1;
         {
@@ -1658,7 +1658,7 @@ run!(
     r#"{
         type FakeChain = { cause: null, error: string, ori: Ori, pos: Pos };
         let f = 'a: FakeChain |x: 'a| {
-            let out: 'a = never();
+            let mut out: 'a = never();
             catch(e) out <- e.0.error;
             let r = error(x)?;
             out
@@ -1706,7 +1706,7 @@ run!(
 run!(
     bounds_outlived_rejects_rigid_in_lower_via_outer_feeder_refused,
     r#"{
-        let outer = never();
+        let mut outer = never();
         let f = |x: 'a| {
             let y = outer.a;
             let z = select false { true => y, false => x };
@@ -1749,7 +1749,7 @@ run!(
 run!(
     bounds_specialize_preserves_outer_cell_replay_into_select,
     r#"{
-        let x = never();
+        let mut x = never();
         let a = [0, "hi", x];
         let outer = |k| {
             let h = |y| (k, y, array::map(a, |v| select v { i64 as n => n > 3, _ => v }));
@@ -1801,7 +1801,7 @@ run!(
     bounds_fixed_propagates_conflicting_held_meet_error_refused,
     r#"{
         let first = |x: 'a, y: 'a| -> 'a x;
-        let v = never();
+        let mut v = never();
         let a: i64 = v;
         let p = str::parse("1")$;
         v <- p;
@@ -1840,10 +1840,10 @@ run!(
 run!(
     bounds_watch_rejects_rigid_escape_through_outer_ref_write_refused,
     r#"{
-        let outer_ref = never();
+        let mut outer_ref = never();
         let f = |x: 'a| *outer_ref <- x;
         let _ = f("NOT_AN_I64");
-        let n = 1;
+        let mut n = 1;
         outer_ref <- &mut n;
         n + 1
     }"#,
@@ -1868,7 +1868,7 @@ run!(
 run!(
     bounds_demanded_rechecks_writable_place_at_final_meet_refused,
     r#"{
-        let s = str::parse("(1, 2)")$;
+        let mut s = str::parse("(1, 2)")$;
         let r = &mut s.0;
         let sink: ([i64, string], i64) = s;
         *r <- "oops";
@@ -1916,9 +1916,10 @@ run!(
     bounds_apply_refuses_writable_place_on_rigid_tvar,
     r#"{
         let f = 'a: {x: [i64, string]} |s: 'a| -> 'a {
-            let r = &mut s.x;
+            let mut c = s;
+            let r = &mut c.x;
             *r <- "oops";
-            s
+            c
         };
         let rec2: {x: i64} = f({x: 1});
         rec2.x + 1
@@ -1947,7 +1948,7 @@ run!(
     bounds_apply_watches_open_tvar_inside_set_refused,
     r#"{
         let mk: fn('a) -> ['a, &mut i64] = |x| x;
-        let s = "hello";
+        let mut s = "hello";
         let r = mk(&mut s);
         *r <- 42;
         let f = |x: string| str::len(x);
@@ -2144,7 +2145,7 @@ run!(
     select_byref_compatible_bounds_do_not_drop_coverage,
     r#"{
         let f = 'a: &i64 + &mut i64 |x: 'a| select x { &i64 as _ => 1 };
-        let v = 1;
+        let mut v = 1;
         f(&mut v)
     }"#,
     is(Value::I64(1));

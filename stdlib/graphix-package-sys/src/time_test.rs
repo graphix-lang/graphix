@@ -28,10 +28,10 @@ run!(
 run!(
     now_bottoms_when_trigger_is_bottom,
     r#"{
-            let n = 1;
+            let mut n = 1;
             n <- select n { k if k < 4 => k + 1, _ => never() };
             let t = sys::time::now(10 / (n % 2));
-            let seen: Array<i64> = [];
+            let mut seen: Array<i64> = [];
             seen <- (n, t) ~ array::push(seen, n);
             select n { 4 => seen, _ => never() }
         }"#,

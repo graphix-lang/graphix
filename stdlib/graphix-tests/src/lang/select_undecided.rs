@@ -10,7 +10,7 @@ use netidx::publisher::Value;
 
 run!(undecided_member_tested, r#"{
     let b = true;
-    let z = never();
+    let mut z = never();
     let v = select b { true => {a: [1], c: 1}, false => z };
     let r = select v { {a, ..} => "[a]" };
     z <- {a: ["s"], c: "w"};
@@ -19,7 +19,7 @@ run!(undecided_member_tested, r#"{
 
 run!(undecided_member_tested_whole, r#"{
     let b = true;
-    let z = never();
+    let mut z = never();
     let v = select b { true => {a: [1], c: 1}, false => z };
     let r = select v { {a, c} => "[a]" };
     z <- {a: ["s"], c: "w"};
@@ -28,7 +28,7 @@ run!(undecided_member_tested_whole, r#"{
 
 run!(undecided_member_annotated, r#"{
     let b = false;
-    let z: {a: Array<string>, c: string} = never();
+    let mut z: {a: Array<string>, c: string} = never();
     let v = select b { true => {a: [1], c: 1}, false => z };
     let r = select v { {a, c} => "[a] [c]" };
     z <- {a: ["s"], c: "w"};
@@ -37,7 +37,7 @@ run!(undecided_member_annotated, r#"{
 
 run!(undecided_member_beside_a_literal, r#"{
     let b = true;
-    let z = never();
+    let mut z = never();
     let v = select b { true => 1, false => z };
     let r = select v { 1 => "one", _ => "other" };
     z <- 2;
@@ -64,7 +64,7 @@ run!(undecided_parameter_annotated, r#"{
 // meets no later arm.
 run!(undecided_member_taken_by_an_earlier_tag, r#"{
     let b = false;
-    let z = never();
+    let mut z = never();
     let v = select b { true => (`K, 1), false => (`J, z) };
     let r = select v { (`J, _) => "j", (_, 1) => "one", _ => "o" };
     z <- "q";
@@ -73,7 +73,7 @@ run!(undecided_member_taken_by_an_earlier_tag, r#"{
 
 run!(undecided_member_taken_by_an_earlier_field_tag, r#"{
     let b = false;
-    let z = never();
+    let mut z = never();
     let v = select b { true => {k: `K, p: 1}, false => {k: `J, p: z} };
     let r = select v { {k: `J, ..} => "j", {p: 1, ..} => "one", _ => "o" };
     z <- "q";
@@ -93,7 +93,7 @@ run!(undecided_parameter_taken_by_an_earlier_tag, r#"{
 run!(undecided_member_beside_a_guarded_tag, r#"{
     let b = false;
     let g = true;
-    let z = never();
+    let mut z = never();
     let v = select b { true => (`K, {a: 1, c: 1}), false => (`J, z) };
     let r = select v { (`J, _) if g => "j", (_, {a, ..}) => "[a]" };
     z <- {a: "s", c: "w"};
@@ -108,8 +108,8 @@ run!(arm_cells_are_decided, r#"{
 
 run!(undecided_payload_members_reach_the_arm, r#"{
     let b = true;
-    let x = never();
-    let y = never();
+    let mut x = never();
+    let mut y = never();
     let v = select b { true => `P({a: [1], c: x}), false => `P({a: ["s"], c: y}) };
     let r = select v { `P({a, ..}) => "[a]" };
     x <- 1;
@@ -119,8 +119,8 @@ run!(undecided_payload_members_reach_the_arm, r#"{
 
 run!(annotated_payload_members_reach_the_arm, r#"{
     let b = false;
-    let x: i64 = never();
-    let y: i64 = never();
+    let mut x: i64 = never();
+    let mut y: i64 = never();
     let v = select b { true => `P({a: [1], c: x}), false => `P({a: ["s"], c: y}) };
     let r = select v { `P({a, ..}) => "[a]" };
     x <- 1;
@@ -130,8 +130,8 @@ run!(annotated_payload_members_reach_the_arm, r#"{
 
 run!(annotated_payload_members_leave_no_other_arm, r#"{
     let b = false;
-    let x: i64 = never();
-    let y: i64 = never();
+    let mut x: i64 = never();
+    let mut y: i64 = never();
     let v = select b { true => `P({a: [1], c: x}), false => `P({a: ["s"], c: y}) };
     let r = select v { `P({a, ..}) => "[a]", _ => "other" };
     x <- 1;
@@ -143,7 +143,7 @@ run!(annotated_payload_members_leave_no_other_arm, r#"{
 // the others, so what its body decides of it decides that part.
 run!(name_over_an_undecided_part_decides_it, r#"{
     let b = true;
-    let z = never();
+    let mut z = never();
     let v = select b { true => (`A, z), false => (`B, "s") };
     let r = select v { (_, x) => str::len(x) };
     z <- "ab";
@@ -152,7 +152,7 @@ run!(name_over_an_undecided_part_decides_it, r#"{
 
 run!(name_over_an_undecided_part_written_apart_refused, r#"{
     let b = true;
-    let z = never();
+    let mut z = never();
     let v = select b { true => (`A, z), false => (`B, "s") };
     let r = select v { (_, x) => str::len(x) };
     z <- 5;
@@ -161,7 +161,7 @@ run!(name_over_an_undecided_part_written_apart_refused, r#"{
 
 run!(name_over_an_undecided_field_written_apart_refused, r#"{
     let b = true;
-    let z = never();
+    let mut z = never();
     let v = select b { true => {a: z, k: 1}, false => {a: "s", k: 2} };
     let r = select v { {a: x, ..} => str::len(x) };
     z <- 5;
@@ -170,7 +170,7 @@ run!(name_over_an_undecided_field_written_apart_refused, r#"{
 
 run!(name_over_an_undecided_guarded_part_written_apart_refused, r#"{
     let b = true;
-    let z = never();
+    let mut z = never();
     let v = select b { true => (`A, z), false => (`B, "s") };
     let r = select v { (_, x) if true => str::len(x), _ => 0 };
     z <- 5;
@@ -181,7 +181,7 @@ run!(name_over_an_undecided_guarded_part_written_apart_refused, r#"{
 // over, as an annotation would.
 run!(slice_over_an_undecided_part_decides_its_shape, r#"{
     let b = true;
-    let z = never();
+    let mut z = never();
     let v = select b { true => (`A, [1]), false => (`B, z) };
     let r = select v { (_, [x, ..]) => x + 1, (_, _) => 0 };
     z <- ["s"];
@@ -351,7 +351,7 @@ run!(written_test_destructuring_an_open_variable, r#"{
 // that takes a member only through an undecided part is refused.
 run!(written_union_test_of_an_undecided_part_refused, r#"{
     let b = false;
-    let z = never();
+    let mut z = never();
     let v = select b { true => (`K, 1), false => (`J, z) };
     let r = select v { (`J, [i64, string]) as (`J, s) => "js", (_, n) => "n" };
     z <- true;
@@ -360,7 +360,7 @@ run!(written_union_test_of_an_undecided_part_refused, r#"{
 
 run!(written_union_test_of_an_undecided_part_before_a_literal_refused, r#"{
     let b = false;
-    let z = never();
+    let mut z = never();
     let v = select b { true => (`K, 1), false => (`J, z) };
     let r = select v { (`J, [i64, string]) as (`J, s) => "js", (_, 1) => "one", (_, n) => "n" };
     z <- true;
@@ -379,8 +379,8 @@ run!(written_union_test_of_an_undecided_parameter, r#"{
 // held alone, the other free to become what the test needs.
 run!(written_union_test_of_two_undecided_parts_refused, r#"{
     let b = false;
-    let w = never();
-    let z = never();
+    let mut w = never();
+    let mut z = never();
     let v = select b { true => (`K, 1, 1), false => (`J, w, z) };
     let r = select v { [(`J, Any, i64), (`J, i64, Any)] as (`J, x, y) => "j", (_, a, c) => "n" };
     w <- "s";
@@ -400,8 +400,8 @@ run!(
     written_union_test_of_two_annotated_parts,
     r#"{
     let b = false;
-    let w: [i64, string] = never();
-    let z: [i64, string] = never();
+    let mut w: [i64, string] = never();
+    let mut z: [i64, string] = never();
     let v = select b { true => (`K, 1, 1), false => (`J, w, z) };
     let r = select v { [(`J, Any, i64), (`J, i64, Any)] as (`J, x, y) => "j", (_, a, c) => "n" };
     w <- "s";
@@ -413,7 +413,7 @@ run!(
 
 run!(written_union_test_of_an_annotated_part, r#"{
     let b = false;
-    let z: [i64, string, bool] = never();
+    let mut z: [i64, string, bool] = never();
     let v = select b { true => (`K, 1), false => (`J, z) };
     let r = select v { (`J, [i64, string]) as (`J, s) => "js", (_, n) => "n" };
     z <- true;
@@ -423,7 +423,7 @@ run!(written_union_test_of_an_annotated_part, r#"{
 // A written test over an undecided part it does not test (Any there) passes.
 run!(written_test_any_over_an_undecided_part, r#"{
     let b = false;
-    let z = never();
+    let mut z = never();
     let v = select b { true => (`K, 1), false => (`J, z) };
     let r = select v { (`J, Any) as (`J, _) => "j", (_, n) => "n" };
     z <- true;
@@ -434,7 +434,7 @@ run!(written_test_any_over_an_undecided_part, r#"{
 // whatever it becomes: the product distributes over it.
 run!(undecided_part_only_wildcards_meet_distributes, r#"{
     let b = true;
-    let z = never();
+    let mut z = never();
     let v = select b { true => (`A, 5, z), false => (`B, "s", z) };
     let w = (1, v);
     let r = select w { (_, (`A, _, _)) => "a", (_, (`B, _, _)) => "b" };
@@ -444,7 +444,7 @@ run!(undecided_part_only_wildcards_meet_distributes, r#"{
 
 run!(undecided_part_beside_a_bool_head_distributes, r#"{
     let b = false;
-    let z = never();
+    let mut z = never();
     let v = select b { true => (`A, true, 5, z), false => (`B, true, "s", z) };
     let w = (1, v);
     let r = select w {
@@ -802,56 +802,56 @@ run!(tag_over_an_annotated_part, r#"{
 }"#, i64s(&[2, 1]); FuseExpect::Jit);
 
 run!(tag_deciding_a_later_written_part_refused, r#"{
-    let w = never();
+    let mut w = never();
     let r = select (w, 0) { (`J, _) => 1, (`M, _) => 2, _ => 3 };
     w <- `M;
     r
 }"#, refused("pattern (`J, _) will never match: nothing reaches it (3:20; the value is (`M, i64))"); FuseExpect::None);
 
 run!(tag_over_a_later_written_annotated_part, r#"{
-    let w: [`J, `M, `L] = never();
+    let mut w: [`J, `M, `L] = never();
     let r = select (w, 0) { (`J, _) => 1, (`M, _) => 2, _ => 3 };
     w <- `M;
     r
 }"#, is(Value::I64(2)); FuseExpect::Jit);
 
 run!(element_tag_deciding_an_undecided_part_refused, r#"{
-    let w = never();
+    let mut w = never();
     let r = select [w] { [`J] => 1, _ => 2 };
     w <- `M;
     r
 }"#, refused("pattern [`J] will never match: nothing reaches it (3:20; the value is Array<`M>)"); FuseExpect::None);
 
 run!(element_tag_over_an_annotated_part, r#"{
-    let w: [`J, `M] = never();
+    let mut w: [`J, `M] = never();
     let r = select [w] { [`J] => 1, _ => 2 };
     w <- `M;
     r
 }"#, is(Value::I64(2)); FuseExpect::Jit);
 
 run!(payload_tag_deciding_an_undecided_part_refused, r#"{
-    let w = never();
+    let mut w = never();
     let r = select `A(w) { `A(`J) => 1, _ => 2 };
     w <- `M;
     r
 }"#, refused("pattern `A(`J) will never match: nothing reaches it (3:20; the value is `A(`M))"); FuseExpect::None);
 
 run!(payload_tag_over_an_annotated_part, r#"{
-    let w: [`J, `M] = never();
+    let mut w: [`J, `M] = never();
     let r = select `A(w) { `A(`J) => 1, _ => 2 };
     w <- `M;
     r
 }"#, is(Value::I64(2)); FuseExpect::Jit);
 
 run!(written_test_deciding_an_undecided_part_refused, r#"{
-    let w = never();
+    let mut w = never();
     let r = select (w, 0) { (`J, i64) as (j, _) => 1, _ => 2 };
     w <- `M;
     r
 }"#, refused("pattern (`J, i64) will never match: nothing reaches it (3:20; the value is (`M, i64))"); FuseExpect::None);
 
 run!(written_test_over_an_annotated_part, r#"{
-    let w: [`J, `M] = never();
+    let mut w: [`J, `M] = never();
     let r = select (w, 0) { (`J, i64) as (j, _) => 1, _ => 2 };
     w <- `M;
     r
@@ -859,7 +859,7 @@ run!(written_test_over_an_annotated_part, r#"{
 
 run!(partial_struct_completing_an_undecided_member, r#"{
     let b = false;
-    let z = never();
+    let mut z = never();
     let v = select b { true => (`K, {a: 1, c: 1}), false => (`J, z) };
     let r = select v { (`K, _) => "k", (_, {a, ..}) => "[a]" };
     z <- {a: "s", c: "w"};
@@ -868,7 +868,7 @@ run!(partial_struct_completing_an_undecided_member, r#"{
 
 run!(partial_struct_over_an_annotated_member, r#"{
     let b = false;
-    let z: {a: string, c: string} = never();
+    let mut z: {a: string, c: string} = never();
     let v = select b { true => (`K, {a: 1, c: 1}), false => (`J, z) };
     let r = select v { (`K, _) => "k", (_, {a, ..}) => "[a]" };
     z <- {a: "s", c: "w"};
@@ -876,7 +876,7 @@ run!(partial_struct_over_an_annotated_member, r#"{
 }"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "s"); FuseExpect::Jit);
 
 run!(partial_struct_over_a_lone_undecided_cell, r#"{
-    let z = never();
+    let mut z = never();
     let r = select z { {a, ..} => "[a]" };
     z <- {a: ["s"], c: "w"};
     r
@@ -894,7 +894,7 @@ run!(partial_struct_over_an_annotated_parameter, r#"{
 
 run!(or_alternative_testing_an_undecided_part, r#"{
     let b = false;
-    let z = never();
+    let mut z = never();
     let v = select b { true => (`K, 1), false => (`J, z) };
     let r = select v { (`J, _) | (_, 1) => "j1", _ => "o" };
     z <- "q";
@@ -903,7 +903,7 @@ run!(or_alternative_testing_an_undecided_part, r#"{
 
 run!(or_alternative_over_an_annotated_part, r#"{
     let b = false;
-    let z: [i64, string] = never();
+    let mut z: [i64, string] = never();
     let v = select b { true => (`K, 1), false => (`J, z) };
     let r = select v { (`J, _) | (_, 1) => "j1", _ => "o" };
     z <- "q";
@@ -914,7 +914,7 @@ run!(or_alternative_over_an_annotated_part, r#"{
 // union's holder standing for the bind's cell, which is still judged as
 // the union it was.
 run!(tag_over_an_unannotated_part_beside_a_bind, r#"{
-    let z = never();
+    let mut z = never();
     let k: [i64, null] = 1;
     let u = select k { null as _ => z, n => n };
     let r = select (u, 0) { (42, v) => v, (a, b) => a };
@@ -923,7 +923,7 @@ run!(tag_over_an_unannotated_part_beside_a_bind, r#"{
 }"#, prints("i64:1"); FuseExpect::Jit);
 
 run!(tag_over_an_annotated_part_beside_a_bind, r#"{
-    let z: i64 = never();
+    let mut z: i64 = never();
     let k: [i64, null] = 1;
     let u = select k { null as _ => z, n => n };
     let r = select (u, 0) { (42, v) => v, (a, b) => a };
@@ -932,7 +932,7 @@ run!(tag_over_an_annotated_part_beside_a_bind, r#"{
 }"#, is(Value::I64(1)); FuseExpect::Jit);
 
 run!(written_test_over_an_unannotated_part_beside_a_bind, r#"{
-    let z = never();
+    let mut z = never();
     let k: [i64, null] = 1;
     let u = select k { null as _ => z, i64 as n => n };
     let r = select (u, 0) { (i64, i64) as (a, b) => a };
@@ -941,7 +941,7 @@ run!(written_test_over_an_unannotated_part_beside_a_bind, r#"{
 }"#, prints("i64:1"); FuseExpect::Jit);
 
 run!(written_test_over_an_annotated_part_beside_a_bind, r#"{
-    let z: i64 = never();
+    let mut z: i64 = never();
     let k: [i64, null] = 1;
     let u = select k { null as _ => z, i64 as n => n };
     let r = select (u, 0) { (i64, i64) as (a, b) => a };
@@ -960,7 +960,7 @@ run!(tag_over_an_unannotated_parameter_beside_a_bind, r#"{
 // A written test over the whole union decides the undecided member beside
 // the bind, as it decides one beside a plain type.
 run!(written_test_over_a_whole_union_beside_a_bind_decides_the_member, r#"{
-    let z = never();
+    let mut z = never();
     let k: [i64, null] = null;
     let u = select k { null as _ => z, i64 as n => n };
     let r = select u { i64 as a => a };
@@ -969,7 +969,7 @@ run!(written_test_over_a_whole_union_beside_a_bind_decides_the_member, r#"{
 }"#, is(Value::I64(2)); FuseExpect::Jit);
 
 run!(written_test_over_a_whole_union_beside_a_bind_then_written_apart_refused, r#"{
-    let z = never();
+    let mut z = never();
     let k: [i64, null] = null;
     let u = select k { null as _ => z, i64 as n => n };
     let r = select u { i64 as a => a };
@@ -1005,8 +1005,8 @@ run!(payload_pattern_over_two_undecided_constructions, r#"{
 // decides of its bind decides the cell for a later write.
 run!(payload_part_bound_by_literal_arms_over_two_shapes_builds_at_a_call, r#"{
     type B<'p> = Abstract<'p>;
-    let x = never();
-    let b = B((1, [x]));
+    let mut x = never();
+    let mut b = B((1, [x]));
     b <- B((2, x));
     let v = select b.0 { (1, h) => h, (2, h) => h, (3, h) => h, (_, h) => h };
     x <- 1;
@@ -1016,8 +1016,8 @@ run!(payload_part_bound_by_literal_arms_over_two_shapes_builds_at_a_call, r#"{
 
 run!(payload_part_an_arm_decides_over_two_shapes_then_written_apart_refused, r#"{
     type B<'p> = Abstract<'p>;
-    let x = never();
-    let b = B((3, [x]));
+    let mut x = never();
+    let mut b = B((3, [x]));
     b <- B((2, x));
     let v = select b.0 {
         (1, h) => 0,
@@ -1076,14 +1076,14 @@ run!(later_arm_over_an_annotated_part_an_earlier_body_tests, r#"{
 // A whole scrutinee open before the arms is theirs to decide together, and
 // a name or `_` over an undecided part decides nothing.
 run!(whole_open_scrutinee_tag_no_write_brings_is_dead, r#"{
-    let w = never();
+    let mut w = never();
     let r = select w { `J => 1, `M => 2 };
     w <- `M;
     r
 }"#, refused("pattern `J will never match: nothing reaches it"); FuseExpect::Jit);
 
 run!(wildcard_and_name_over_an_undecided_part, r#"{
-    let w = never();
+    let mut w = never();
     let r = select (w, 0) { (_, 1) => `Q, (x, 0) => x, _ => `Q };
     w <- `M;
     r
@@ -1198,7 +1198,7 @@ run!(tag_over_an_unannotated_open_part_the_referent_keeps, r#"{
 
 run!(tag_over_an_unannotated_open_part_below_two_references, r#"{
     let f = |x| {
-        let r = &mut [x, 0];
+        let mut r = &mut [x, 0];
         let s = &mut r;
         select **s { [`J, _] => 1, _ => 3 }
     };
@@ -1218,7 +1218,7 @@ run!(tag_over_an_annotated_open_part_below_an_abstract_parameter, r#"{
 }"#, i64s(&[3, 1]); FuseExpect::Jit);
 
 run!(tag_over_an_unannotated_never_let_below_a_reference, r#"{
-    let z = never();
+    let mut z = never();
     let r = &mut [z, 0];
     let o = select *r { [`J, _] => 1, _ => 3 };
     z <- `J;
@@ -1226,7 +1226,7 @@ run!(tag_over_an_unannotated_never_let_below_a_reference, r#"{
 }"#, prints("i64:1"); FuseExpect::None);
 
 run!(tag_over_an_annotated_never_let_below_a_reference, r#"{
-    let z: [`J, `M] = never();
+    let mut z: [`J, `M] = never();
     let r = &mut [z, 0];
     let o = select *r { [`J, _] => 1, _ => 3 };
     z <- `J;
@@ -1744,7 +1744,7 @@ run!(arm_behind_a_pool_that_binds_the_open_part, r#"{
 }"#, i64s(&[1, 3, 20, 30]); FuseExpect::Jit);
 
 run!(later_use_decides_a_cell_of_a_pooled_member_below_a_reference, r#"{
-    let x = never();
+    let mut x = never();
     let b = false;
     let c = true;
     let r = &mut (select c { true => (b, x), false => (`L, 0) });
@@ -1989,7 +1989,7 @@ run!(covering_arm_testing_its_member_below_a_reference, r#"{
 // A later use decides the covered member's cell apart from what the arm
 // behind the cover tests: that arm meets none of its values.
 run!(later_use_decides_a_cell_of_a_covered_member_below_a_reference, r#"{
-    let x = never();
+    let mut x = never();
     let b = false;
     let r = &mut (select b { true => (x, `K), false => (0, `L) });
     let s = select *r { (_, `K) => 1, (0, _) => 2, _ => 3 };
@@ -1998,7 +1998,7 @@ run!(later_use_decides_a_cell_of_a_covered_member_below_a_reference, r#"{
 }"#, is(Value::I64(2)); FuseExpect::Jit);
 
 run!(later_use_decides_a_cell_of_a_covered_member_tag_first, r#"{
-    let x = never();
+    let mut x = never();
     let b = true;
     let r = &mut (select b { true => (`K, x), false => (`L, 0) });
     let s = select *r { (`K, _) => 1, (_, 0) => 2, _ => 3 };
@@ -2083,7 +2083,7 @@ run!(written_test_over_a_bounded_variable_below_an_abstract_parameter, r#"{
 }"#, i64s(&[3, 1]); FuseExpect::Jit);
 
 run!(tag_testing_a_declared_variable_a_write_brings, r#"{
-    let f = |x: 'a| { let v = never(); v <- [x, 0]; select v { [`J, _] => 1, _ => 3 } };
+    let f = |x: 'a| { let mut v = never(); v <- [x, 0]; select v { [`J, _] => 1, _ => 3 } };
     [f(`M), f(`J)]
 }"#, prints("[i64:3, i64:1]"); FuseExpect::Jit);
 
@@ -2598,21 +2598,21 @@ run!(undecided_part_through_an_intermediate_binding, r#"{
 }"#, prints("i64:6"); FuseExpect::Jit);
 
 run!(slice_element_binds_a_member_written_later_refused, r#"{
-    let v = never();
+    let mut v = never();
     let z = select v { [`J(n), ..] => n + 1, _ => 3 };
     v <- [`J("s"), `K];
     z
 }"#, refused("type mismatch i64 does not contain string"); FuseExpect::None);
 
 run!(slice_element_beside_a_member_written_later_it_does_not_take, r#"{
-    let v = never();
+    let mut v = never();
     let z = select v { [`J(n), ..] => n + 1, _ => 3 };
     v <- [`J(1), `K];
     z
 }"#, is(Value::I64(2)); FuseExpect::Jit);
 
 run!(slice_element_binds_a_member_of_an_annotated_scrutinee, r#"{
-    let v: Array<[`J(i64), `J(string), `K]> = never();
+    let mut v: Array<[`J(i64), `J(string), `K]> = never();
     let z = select v {
         [`J(n), ..] => select n { i64 as i => i + 1, string as s => str::len(s) },
         _ => 3
@@ -2622,56 +2622,56 @@ run!(slice_element_binds_a_member_of_an_annotated_scrutinee, r#"{
 }"#, is(Value::I64(3)); FuseExpect::Jit);
 
 run!(slice_element_binds_a_member_written_later_inside_a_union_refused, r#"{
-    let v = never();
+    let mut v = never();
     let z = select v { [`J(n), ..] => n + 1, _ => 3 };
     v <- [`J(1), `J("s")];
     z
 }"#, refused("type mismatch i64 does not contain [i64, string]"); FuseExpect::None);
 
 run!(slice_element_binds_a_tuple_written_later_refused, r#"{
-    let v = never();
+    let mut v = never();
     let z = select v { [(n, m), ..] => n + 1, _ => 3 };
     v <- [("s", 1), (1, 1)];
     z
 }"#, refused("type mismatch i64 does not contain [i64, string]"); FuseExpect::None);
 
 run!(slice_element_binds_a_struct_written_later_refused, r#"{
-    let v = never();
+    let mut v = never();
     let z = select v { [{a}, ..] => a + 1, _ => 3 };
     v <- [{a: "s"}, {a: 1}];
     z
 }"#, refused("type mismatch i64 does not contain [i64, string]"); FuseExpect::None);
 
 run!(list_element_binds_a_member_written_later_refused, r#"{
-    let v = never();
+    let mut v = never();
     let z = select v { [<`J(n), ..>] => n + 1, _ => 3 };
     v <- [<`J("s"), 0>];
     z
 }"#, refused("type mismatch i64 does not contain string"); FuseExpect::None);
 
 run!(slice_suffix_element_binds_a_member_written_later_refused, r#"{
-    let v = never();
+    let mut v = never();
     let z = select v { [.., `J(n)] => n + 1, _ => 3 };
     v <- [`K, `J("s")];
     z
 }"#, refused("type mismatch i64 does not contain string"); FuseExpect::None);
 
 run!(slice_element_beside_a_named_rest_binds_a_member_written_later_refused, r#"{
-    let v = never();
+    let mut v = never();
     let z = select v { [`J(n), t..] => n + 1, _ => 3 };
     v <- [`J("s"), `K];
     z
 }"#, refused("type mismatch i64 does not contain string"); FuseExpect::None);
 
 run!(slice_element_capture_binds_a_member_written_later_refused, r#"{
-    let v = never();
+    let mut v = never();
     let z = select v { [x@ `J(n), ..] => n + 1, _ => 3 };
     v <- [`J("s"), `K];
     z
 }"#, refused("type mismatch i64 does not contain string"); FuseExpect::None);
 
 run!(slice_element_under_a_tuple_binds_a_member_written_later_refused, r#"{
-    let v = never();
+    let mut v = never();
     let z = select v { (1, [`J(n), ..]) => n + 1, _ => 3 };
     v <- (1, [`J("s"), `K]);
     z
@@ -2679,21 +2679,21 @@ run!(slice_element_under_a_tuple_binds_a_member_written_later_refused, r#"{
 
 // A literal the element tests takes only the members that may hold it.
 run!(slice_element_beside_a_literal_binds_a_member_written_later_refused, r#"{
-    let v = never();
+    let mut v = never();
     let z = select v { [(n, 1), ..] => n + 1, _ => 3 };
     v <- [("s", 1), (1, 1)];
     z
 }"#, refused("type mismatch i64 does not contain [i64, string]"); FuseExpect::None);
 
 run!(slice_element_beside_a_literal_a_member_written_later_cannot_hold, r#"{
-    let v = never();
+    let mut v = never();
     let z = select v { [(n, 1), ..] => n + 1, _ => 3 };
     v <- [(1, 1), ("s", `K)];
     z
 }"#, is(Value::I64(2)); FuseExpect::Jit);
 
 run!(slice_element_binds_what_an_any_written_later_holds_refused, r#"{
-    let v = never();
+    let mut v = never();
     let z = select v { [`J(n), ..] => n + 1, _ => 3 };
     let a: Array<Any> = [`J("s")];
     v <- a;
@@ -2704,7 +2704,7 @@ run!(slice_element_binds_what_an_any_written_later_holds_refused, r#"{
 // type test reads the parameters.
 run!(slice_element_binds_an_abstract_instance_written_later_refused, r#"{
     type W<'a> = Abstract<'a>;
-    let v = never();
+    let mut v = never();
     let z = select v { [W(p), ..] => p + 1, _ => 3 };
     v <- [W("s"), W(1)];
     z
@@ -2712,7 +2712,7 @@ run!(slice_element_binds_an_abstract_instance_written_later_refused, r#"{
 
 run!(slice_element_binds_the_abstract_instance_it_typed, r#"{
     type W<'a> = Abstract<'a>;
-    let v = never();
+    let mut v = never();
     let z = select v { [W(p), ..] => p + 1, _ => 3 };
     v <- [W(1), `K];
     z
@@ -2720,7 +2720,7 @@ run!(slice_element_binds_the_abstract_instance_it_typed, r#"{
 
 run!(slice_element_binds_a_member_written_later_in_a_function_refused, r#"{
     let f = |u: i64| {
-        let v = never();
+        let mut v = never();
         let z = select v { [`J(n), ..] => n + u, _ => 3 };
         v <- [`J("s"), `K];
         z
@@ -2730,7 +2730,7 @@ run!(slice_element_binds_a_member_written_later_in_a_function_refused, r#"{
 
 // A bind the arm's body leaves undecided takes the later member's part.
 run!(slice_element_bind_undecided_at_the_write_takes_its_part, r#"{
-    let v = never();
+    let mut v = never();
     let z = select v { [`J(n), ..] => "[n]", _ => "" };
     v <- [`J("s"), `J(1), `K];
     z
@@ -2738,7 +2738,7 @@ run!(slice_element_bind_undecided_at_the_write_takes_its_part, r#"{
 
 run!(slice_element_binds_a_declared_variable_written_later_refused, r#"{
     let f = |x: 'a| {
-        let v = never();
+        let mut v = never();
         let z = select v { [`J(n), ..] => n + 1, _ => 3 };
         v <- [`J(x), `K];
         z
@@ -2749,7 +2749,7 @@ run!(slice_element_binds_a_declared_variable_written_later_refused, r#"{
 // An element that only takes apart a type written later is typed by its
 // body, and judged the same way.
 run!(slice_element_takes_apart_an_element_written_later_refused, r#"{
-    let e = never();
+    let mut e = never();
     let v = [e];
     let z = select v { [(a, b), ..] => a + 1, _ => 0 };
     e <- ("s", 1);
@@ -2760,7 +2760,7 @@ run!(slice_element_takes_apart_an_element_written_later_refused, r#"{
 // is a type: a declared variable's bound holds what a call may bring.
 run!(slice_element_binds_a_bounded_variable_written_later_refused, r#"{
     let f = 'a: [`J(string), `K] |x: Array<'a>| {
-        let v = never();
+        let mut v = never();
         let z = select v { [`J(n), ..] => n + 1, _ => 3 };
         v <- x;
         z
@@ -2770,7 +2770,7 @@ run!(slice_element_binds_a_bounded_variable_written_later_refused, r#"{
 
 run!(slice_element_binds_a_bounded_variable_beside_a_member_refused, r#"{
     let f = 'a: [(string, i64), `K] |x: 'a| {
-        let v = never();
+        let mut v = never();
         let z = select v { [(n, m), ..] => n + 1, _ => 3 };
         v <- [x, (1, 1)];
         z
@@ -2780,7 +2780,7 @@ run!(slice_element_binds_a_bounded_variable_beside_a_member_refused, r#"{
 
 run!(slice_element_testing_a_tag_its_bounded_variable_lacks_is_dead, r#"{
     let f = 'a: [`L(string), `K] |x: Array<'a>| {
-        let v = never();
+        let mut v = never();
         let z = select v { [`J(n), ..] => n + 1, _ => 3 };
         v <- x;
         z
@@ -2790,7 +2790,7 @@ run!(slice_element_testing_a_tag_its_bounded_variable_lacks_is_dead, r#"{
 
 run!(slice_element_binds_the_bounded_variable_it_typed, r#"{
     let f = 'a: [`J(i64), `K] |x: Array<'a>| {
-        let v = never();
+        let mut v = never();
         let z = select v { [`J(n), ..] => n + 1, _ => 3 };
         v <- x;
         z
@@ -2802,7 +2802,7 @@ run!(slice_element_binds_the_bounded_variable_it_typed, r#"{
 // a call decides apart from the value the element takes.
 run!(slice_element_bind_left_open_beside_a_bounded_variable_refused, r#"{
     let f = 'a: [`J(string), `K] |x: Array<'a>| {
-        let v = never();
+        let mut v = never();
         let z = select v { [`J(n), ..] => n, _ => never() };
         v <- x;
         z
@@ -2817,7 +2817,7 @@ run!(slice_element_bind_left_open_beside_a_bounded_variable_refused, r#"{
 run!(slice_element_binds_an_abstract_beside_an_open_member_refused, r#"{
     type W<'a> = Abstract<'a>;
     let f = |x| {
-        let v = never();
+        let mut v = never();
         let z = select v { [W(p), ..] => p + 1, _ => 3 };
         v <- [x, W(1)];
         z
@@ -2828,7 +2828,7 @@ run!(slice_element_binds_an_abstract_beside_an_open_member_refused, r#"{
 run!(slice_element_binds_an_abstract_of_one_instance_beside_an_open_member, r#"{
     type W = Abstract<i64>;
     let f = |x| {
-        let v = never();
+        let mut v = never();
         let z = select v { [W(p), ..] => p + 1, _ => 3 };
         v <- [x, W(1)];
         z
@@ -2874,7 +2874,7 @@ run!(abstract_list_element_beside_a_rest_over_a_parameter_refused, r#"{
 
 run!(abstract_element_beside_a_rest_of_a_let_written_later_refused, r#"{
     type W<'a> = Abstract<'a>;
-    let x = never();
+    let mut x = never();
     let r = select x { [W(p), ..] => p + 100, _ => 0 };
     x <- [W("s")];
     r
@@ -2895,7 +2895,7 @@ run!(abstract_of_one_instance_beside_a_rest_over_a_parameter, r#"{
 // With a `_` among its elements the slice tests none of them: the bind
 // is `Any` where it is typed, whatever is written later.
 run!(slice_element_beside_a_wildcard_over_a_let_the_arms_decide_refused, r#"{
-    let v = never();
+    let mut v = never();
     let z = select v { [`J(n), _] => n + 1, _ => 3 };
     v <- [`J("s"), 0];
     z
@@ -2941,7 +2941,7 @@ run!(wildcard_part_of_one_instance_called_at_two_types, r#"{
 }"#, i64s(&[0, 1]); FuseExpect::None);
 
 run!(wildcard_part_of_a_let_written_at_two_types, r#"{
-    let s = never();
+    let mut s = never();
     let v = select s { (1, _) => 0, (_, _) => 1 };
     s <- (1, "a");
     s <- (2, 3);
@@ -3011,7 +3011,7 @@ run!(bind_beside_arms_that_take_the_part_apart_in_one_instance_at_two_types, r#"
 }"#, prints(r#"[i64:10, "s"]"#); FuseExpect::None);
 
 run!(bind_beside_arms_over_a_let_written_later_leaves_an_unwritten_tag_dead, r#"{
-    let v = never();
+    let mut v = never();
     let r = select v { (1, b) => 10, (2, `A(x)) => x, (3, `B(y)) => str::len(y), (_, b) => 99 };
     v <- (1, `A(5));
     r
@@ -3241,7 +3241,7 @@ run!(test_deciding_a_member_an_arm_body_drops_before_a_dead_arm_refused, r#"{
 // What an arm's body decides is no pattern's decision: the union it drops
 // a member from is judged as before.
 run!(body_deciding_a_member_a_later_union_drops, r#"{
-    let z = never();
+    let mut z = never();
     let k: [i64, null] = 1;
     let u = select k { i64 as n => (n, 0), _ => (z, 0) };
     select u {
@@ -3317,8 +3317,8 @@ run!(take_apart_deciding_a_part_a_body_union_drops, r#"{
 // take goes to neither: which took it would follow their order in the
 // union.
 run!(written_test_two_undecided_members_could_take, r#"{
-    let x = never();
-    let y = never();
+    let mut x = never();
+    let mut y = never();
     let u = select true { true => x, false => y };
     let r = select u { i64 as n => n, _ => 0 };
     x <- 1;
@@ -3327,8 +3327,8 @@ run!(written_test_two_undecided_members_could_take, r#"{
 }"#, prints("i64:1"); FuseExpect::Jit);
 
 run!(written_test_two_undecided_members_written_the_other_way, r#"{
-    let x = never();
-    let y = never();
+    let mut x = never();
+    let mut y = never();
     let u = select true { true => x, false => y };
     let r = select u { i64 as n => n, _ => 0 };
     x <- "s";
@@ -3338,8 +3338,8 @@ run!(written_test_two_undecided_members_written_the_other_way, r#"{
 
 run!(written_test_two_undecided_members_a_call_returns, r#"{
     let mk = |c, a, b| select c { true => a, false => b };
-    let x = never();
-    let y = never();
+    let mut x = never();
+    let mut y = never();
     let u = mk(true, x, y);
     let r = select u { i64 as n => n, _ => 0 };
     x <- 1;
@@ -3356,9 +3356,9 @@ run!(written_test_two_undecided_parameters_could_take, r#"{
 }"#, prints("i64:0"); FuseExpect::Jit);
 
 run!(written_test_three_undecided_members_could_take, r#"{
-    let x = never();
-    let y = never();
-    let z = never();
+    let mut x = never();
+    let mut y = never();
+    let mut z = never();
     let u = select 1 { 1 => x, 2 => y, _ => z };
     let r = select u { i64 as n => n, string as s => 1, _ => 0 };
     x <- 1;
@@ -3368,8 +3368,8 @@ run!(written_test_three_undecided_members_could_take, r#"{
 }"#, prints("i64:1"); FuseExpect::Jit);
 
 run!(written_tuple_test_two_undecided_members_could_take, r#"{
-    let x = never();
-    let y = never();
+    let mut x = never();
+    let mut y = never();
     let u = select true { true => x, false => y };
     let r = select u { (i64, string) as (a, b) => a, _ => 0 };
     x <- (1, "t");
@@ -3378,8 +3378,8 @@ run!(written_tuple_test_two_undecided_members_could_take, r#"{
 }"#, prints("i64:1"); FuseExpect::Jit);
 
 run!(guarded_written_test_over_two_members_written_later, r#"{
-    let x = never();
-    let y = never();
+    let mut x = never();
+    let mut y = never();
     let u = select true { true => x, false => y };
     let r = select u { i64 as n if n > 0 => n, _ => 0 };
     x <- 1;
@@ -3390,8 +3390,8 @@ run!(guarded_written_test_over_two_members_written_later, r#"{
 // One annotation leaves one member to take the test, or a decided member
 // that holds it.
 run!(written_test_beside_one_annotated_member_decides_the_other, r#"{
-    let x: string = never();
-    let y = never();
+    let mut x: string = never();
+    let mut y = never();
     let u = select false { true => x, false => y };
     let r = select u { i64 as n => n, _ => 0 };
     x <- "s";
@@ -3400,8 +3400,8 @@ run!(written_test_beside_one_annotated_member_decides_the_other, r#"{
 }"#, is(Value::I64(7)); FuseExpect::Jit);
 
 run!(written_test_a_decided_member_holds_leaves_the_other_open, r#"{
-    let x = never();
-    let y: i64 = never();
+    let mut x = never();
+    let mut y: i64 = never();
     let u = select true { true => x, false => y };
     let r = select u { i64 as n => n, _ => 0 };
     x <- "s";
@@ -3410,8 +3410,8 @@ run!(written_test_a_decided_member_holds_leaves_the_other_open, r#"{
 }"#, is(Value::I64(0)); FuseExpect::Jit);
 
 run!(written_test_two_annotated_members, r#"{
-    let x: [i64, string] = never();
-    let y: [i64, string] = never();
+    let mut x: [i64, string] = never();
+    let mut y: [i64, string] = never();
     let u = select false { true => x, false => y };
     let r = select u { i64 as n => n, _ => 0 };
     x <- "s";
@@ -3422,8 +3422,8 @@ run!(written_test_two_annotated_members, r#"{
 // A decided member that holds the test takes it, however many undecided
 // members stand beside it.
 run!(written_test_a_decided_member_holds_beside_two_undecided, r#"{
-    let x = never();
-    let y = never();
+    let mut x = never();
+    let mut y = never();
     let u = select 3 { 1 => x, 2 => y, _ => 5 };
     let r = select u { i64 as n => n, _ => 0 };
     x <- "s";
@@ -3434,8 +3434,8 @@ run!(written_test_a_decided_member_holds_beside_two_undecided, r#"{
 // Arms that cover the scrutinee between them decide every undecided
 // member together, as the union of what they test.
 run!(written_tests_covering_two_undecided_members_decide_both, r#"{
-    let x = never();
-    let y = never();
+    let mut x = never();
+    let mut y = never();
     let u = select false { true => x, false => y };
     let r = select u { i64 as n => n + 1, string as s => 0 };
     x <- "s";
@@ -3445,8 +3445,8 @@ run!(written_tests_covering_two_undecided_members_decide_both, r#"{
 
 // A member something already decided is no taker.
 run!(written_test_one_undecided_member_beside_one_a_use_decided, r#"{
-    let x = never();
-    let y = never();
+    let mut x = never();
+    let mut y = never();
     let k = x + 1;
     let u = select false { true => x, false => y };
     let r = select u { string as s => 1, _ => 0 };
@@ -3511,8 +3511,8 @@ run!(written_test_a_callback_element_annotated, r#"{
 }; FuseExpect::Jit);
 
 run!(written_test_two_undecided_members_a_field_holds, r#"{
-    let x = never();
-    let y = never();
+    let mut x = never();
+    let mut y = never();
     let t = {f: select true { true => x, false => y }};
     let r = select t.f { i64 as n => n, _ => 0 };
     x <- 1;
@@ -3521,8 +3521,8 @@ run!(written_test_two_undecided_members_a_field_holds, r#"{
 }"#, prints("i64:1"); FuseExpect::Jit);
 
 run!(written_error_test_two_undecided_members_could_take, r#"{
-    let x = never();
-    let y = never();
+    let mut x = never();
+    let mut y = never();
     let u = select true { true => x, false => y };
     let r = select u { error as e => 1, v => 0 };
     x <- error(`E);
@@ -3729,7 +3729,7 @@ run!(wildcard_inside_a_part_a_bind_sits_beside, r#"{
 }"#, i64s(&[2, 2, 3, 7]); FuseExpect::Jit);
 
 run!(wildcard_beside_a_bind_over_a_let_written_later, r#"{
-    let s = never();
+    let mut s = never();
     let v = select s { (1, _) => 0, (_, b) => b + 1 };
     s <- (2, 5);
     v
@@ -3822,7 +3822,7 @@ run!(waiting_value_inside_a_definitions_cell_is_routed_by_each_call, r#"{
 
 run!(waiting_value_inside_a_definitions_cell_written_later, r#"{
     let f = |x| {
-        let b = [x];
+        let mut b = [x];
         b <- [[x]];
         select b { [h, ..] => h, _ => never() }
     };
@@ -3877,7 +3877,7 @@ run!(
     "/test/a.gx" => "let v = select (1, 2) { (x, _) => x }",
     "/test/b.gxi" => "val y: i64",
     "/test/b.gx" => r#"
-        let a = never();
+        let mut a = never();
         let b = select (a, 0) { (`Wrap(v), _) => v, _ => `Foo(1) };
         let y = select b { `Foo(n) => n + 1 };
         a <- `Wrap(`Foo("BOOM"))
@@ -3888,8 +3888,8 @@ run!(
 run!(
     extrude_mut_ref_out_of_polymorphic_lambda_refused,
     r#"{
-    let outer = never();
-    let f = |z: 'a| { let x = z; outer <- &mut x; x };
+    let mut outer = never();
+    let f = |z: 'a| { let mut x = z; outer <- &mut x; x };
     let got = f(10);
     *outer <- "WRONG";
     got + 1
@@ -3901,7 +3901,7 @@ run!(
 run!(
     extrude_direct_rigid_mut_ref_out_of_lambda_refused,
     r#"{
-    let outer = never();
+    let mut outer = never();
     let f = |z: 'a| { outer <- &mut z; z };
     f(10)
 }"#,
@@ -3913,7 +3913,7 @@ run!(
     extrude_contravariant_typedef_out_of_lambda_refused,
     r#"{
     type Consumer<'a> = fn('a) -> i64;
-    let outer = never();
+    let mut outer = never();
     let f = |z: 'a| {
         let g: Consumer<'a> = |u| 0;
         outer <- g;
@@ -3929,8 +3929,8 @@ run!(
     extrude_abstract_mut_ref_out_of_lambda_refused,
     r#"{
     type Box<'t> = Abstract<'t>;
-    let outer = never();
-    let f = |z: 'a| { let x = z; outer <- Box(&mut x); x };
+    let mut outer = never();
+    let f = |z: 'a| { let mut x = z; outer <- Box(&mut x); x };
     let got = f(10);
     let r = outer.0;
     *r <- "WRONG";

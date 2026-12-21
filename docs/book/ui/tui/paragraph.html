@@ -204,7 +204,7 @@ paragraph(&amp;"This is a simple paragraph. It will automatically wrap to fit th
 };
 
 let lines = array::init(60, |i| line("[i + 1]: I have got a lovely bunch of coconuts"));
-let scroll_y = 0;
+let mut scroll_y = 0;
 
 let handle_event = |e: Event| on_press(e, |k| on k {
     select k.code {
@@ -250,11 +250,11 @@ let messages = [
     "background job complete",
     "config reloaded",
 ];
-let log_source: string = never();
+let mut log_source: string = never();
 on tick { log_source &lt;- "[n] [rand::pick(messages)]" };
 net::publish("/local/graphix/paragraph_log_viewer/log", log_source);
 
-let log_entries = [];
+let mut log_entries = [];
 let new_entry: string = net::subscribe("/local/graphix/paragraph_log_viewer/log")$;
 
 log_entries &lt;- array::window(
@@ -264,7 +264,7 @@ log_entries &lt;- array::window(
 );
 
 // follow the tail: scroll so the newest entry is on the bottom line
-let size: Size = never();
+let mut size: Size = never();
 block(
     #border: &amp;`None,
     #size: &amp;mut size,

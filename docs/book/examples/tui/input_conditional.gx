@@ -3,8 +3,8 @@ use tui::{
   paragraph::paragraph
 };
 
-let editing = false;
-let typed = "";
+let mut editing = false;
+let mut typed = "";
 
 // always enabled: 'e' starts editing
 let start = |e: Event| on_press(e, |k| on k {

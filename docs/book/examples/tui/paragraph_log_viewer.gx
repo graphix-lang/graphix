@@ -13,11 +13,11 @@ let messages = [
     "background job complete",
     "config reloaded",
 ];
-let log_source: string = never();
+let mut log_source: string = never();
 on tick { log_source <- "[n] [rand::pick(messages)]" };
 net::publish("/local/graphix/paragraph_log_viewer/log", log_source);
 
-let log_entries = [];
+let mut log_entries = [];
 let new_entry: string = net::subscribe("/local/graphix/paragraph_log_viewer/log")$;
 
 log_entries <- array::window(
@@ -27,7 +27,7 @@ log_entries <- array::window(
 );
 
 // follow the tail: scroll so the newest entry is on the bottom line
-let size: Size = never();
+let mut size: Size = never();
 block(
     #border: &`None,
     #size: &mut size,

@@ -58,7 +58,7 @@ A value may reach a select while part of it is still an open cell.
   literal of a `` `L `` arm does not wait on what a `` `K `` member holds.
 
 ```graphix,cases
-no "will never match" let x = never(); let y = select x { null as _ => 0, i64 as i => i }; x <- 1; y
+no "will never match" let mut x = never(); let y = select x { null as _ => 0, i64 as i => i }; x <- 1; y
 ok |x, b: bool| select (select b { true => (`K, x), false => (`L, 0) }) { (`K, _) => 1, (`L, 0) => 2, _ => 3 }
 ```
 

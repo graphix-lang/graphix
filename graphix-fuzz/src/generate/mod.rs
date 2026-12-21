@@ -311,8 +311,10 @@ pub(crate) fn chance(rng: &mut Rng, p: f64) -> bool {
 /// What a name in scope is bound to.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Entry {
-    /// A value of the typed vocabulary declared in the current module.
+    /// An immutable value of the typed vocabulary declared in the current module.
     Val(GenType),
+    /// A `let mut` value declared in the current module (writable via `<-` or `&mut`).
+    MutVal(GenType),
     /// A value imported from another module (readable, not writable).
     Foreign(GenType),
     /// An explicitly-polymorphic numeric lambda, callable with all args
@@ -365,7 +367,11 @@ impl GenCtx {
     fn names_function(&self, name: &str) -> bool {
         matches!(
             self.visible_entry(name),
-            Some(Entry::Val(GenType::Fn { .. }) | Entry::Poly { .. })
+            Some(
+                Entry::Val(GenType::Fn { .. })
+                    | Entry::MutVal(GenType::Fn { .. })
+                    | Entry::Poly { .. }
+            )
         )
     }
 
@@ -416,6 +422,10 @@ impl GenCtx {
 
     fn push(&mut self, name: String, ty: GenType) {
         self.push_entry(name, Entry::Val(ty))
+    }
+
+    fn push_mut(&mut self, name: String, ty: GenType) {
+        self.push_entry(name, Entry::MutVal(ty))
     }
 
     fn push_foreign(&mut self, name: String, ty: GenType) {
@@ -485,19 +495,19 @@ impl GenCtx {
         self.visible_entries()
             .into_iter()
             .filter_map(|(n, e)| match e {
-                Entry::Val(t) | Entry::Foreign(t) => Some((n, t)),
+                Entry::Val(t) | Entry::MutVal(t) | Entry::Foreign(t) => Some((n, t)),
                 Entry::Poly { .. } | Entry::Opaque => None,
             })
             .collect()
     }
 
-    /// The visible values declared in the current module (writable via
+    /// The visible `let mut` values declared in the current module (writable via
     /// `<-` or `&mut`).
     fn local_values(&self) -> Vec<(&str, &GenType)> {
         self.visible_entries()
             .into_iter()
             .filter_map(|(n, e)| match e {
-                Entry::Val(t) if !n.contains("::") => Some((n, t)),
+                Entry::MutVal(t) if !n.contains("::") => Some((n, t)),
                 _ => None,
             })
             .collect()
@@ -673,13 +683,19 @@ fn gen_slots(
             let name = ctx.name_for_bind(rng, cfg);
             let must =
                 variant || ty.contains_nullable() || matches!(ty, GenType::Union(_));
+            let is_mut = !ctx.codecs && rng.below(3) == 0;
+            let kw = if is_mut { "let mut" } else { "let" };
             let stmt = if must || chance(rng, cfg.p_annotate) {
-                format!("let {name}: {} = {val}", ty.render())
+                format!("{kw} {name}: {} = {val}", ty.render())
             } else {
-                format!("let {name} = {val}")
+                format!("{kw} {name} = {val}")
             };
             stmts.push(stmt);
-            ctx.push(name.clone(), ty.clone());
+            if is_mut {
+                ctx.push_mut(name.clone(), ty.clone());
+            } else {
+                ctx.push(name.clone(), ty.clone());
+            }
             // a variant value is usually read by a select that covers
             // its tags exactly, no wildcard (must-reject family 5 widens it)
             if let GenType::Variant(tags) = &ty
@@ -749,7 +765,7 @@ fn observe(ctx: &GenCtx, mark: usize) -> Vec<String> {
             continue;
         }
         seen.push(n);
-        if let Entry::Val(t) = e
+        if let Entry::Val(t) | Entry::MutVal(t) = e
             && t.printable()
         {
             // a reference prints as `&ref` whatever it names: print its target

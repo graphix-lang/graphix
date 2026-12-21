@@ -6,9 +6,9 @@
 // Found by the dec11b soak (`ryouko/divergence_000000.gx`).
 {
   type C = Abstract<i64>;
-  let a = 0;
+  let mut a = 0;
   let seed = 0;
-  let r_slot: &i64 = &seed;
+  let mut r_slot: &i64 = &seed;
   let r = r_slot;
   impl Ord for C {
     let cmp = |x, y| select { let tm_f = |tm_x: i64| ((x.0 * *r, y.0 * *r)); tm_f(0) } {

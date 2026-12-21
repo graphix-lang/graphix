@@ -111,7 +111,7 @@ pub(super) fn gen_module(
             if sibling_qualified(n) {
                 *n = format!("{prefix}::{n}");
             }
-            if let super::Entry::Val(t) = t {
+            if let super::Entry::Val(t) | super::Entry::MutVal(t) = t {
                 map_abstract(t, &|module| {
                     if !module.contains("::") {
                         *module = format!("{prefix}::{module}");
@@ -279,7 +279,7 @@ pub(super) fn gen_module(
         stats.cross_module_select = true;
         let deferred = if !ctx.codecs {
             "let dsel = |k: i64| -> i64 { \
-               let a = never(); \
+               let mut a = never(); \
                let b = select (a, i64:0) { (`Wrap(v), _) => v, _ => `Foo(i64:1) }; \
                let y = select b { `Foo(n) => n + k }; \
                a <- select (k % i64:2) { i64:0 => `Wrap(`Foo(i64:3)), _ => `Other }; \
@@ -448,7 +448,7 @@ pub(super) fn gen_dynamic_module(
                 continue;
             }
             seen.push(n.clone());
-            if matches!(e, super::Entry::Val(t) if *t == I64) {
+            if matches!(e, super::Entry::Val(t) | super::Entry::MutVal(t) if *t == I64) {
                 found = Some(n.clone());
                 break;
             }

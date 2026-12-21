@@ -7,4 +7,4 @@
 // by design (`let x = y <- e` — connects are select-arm and callback
 // bodies), its node is ⊥-typed, and pre-fix this diverged identically
 // to 00 with no typedef anywhere.
-{let dummy = i64:0; let g = || {let inner = dummy <- i64:1; catch(e) inner <- array::filter(["a", "b"], |s| str::len(s) > i64:5); error(`A)?; inner}; let v = g(); v - i64:1}
+{let mut dummy = i64:0; let g = || {let mut inner = dummy <- i64:1; catch(e) inner <- array::filter(["a", "b"], |s| str::len(s) > i64:5); error(`A)?; inner}; let v = g(); v - i64:1}

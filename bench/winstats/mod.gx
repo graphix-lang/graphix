@@ -4,7 +4,7 @@
 // statistic so it depends on each; it fires at birth and then once per
 // tick.
 let stats = |wsize: i64, tick: f64| -> f64 {
-  let win: Array<f64> = [];
+  let mut win: Array<f64> = [];
   win <- array::window(#n: wsize, tick ~ win, tick);
   let w = select array::len(win) {
     0 => never(),
@@ -15,9 +15,9 @@ let stats = |wsize: i64, tick: f64| -> f64 {
   let mean = sum / len;
   let variance = array::fold(w, 0.0, |a, x| a + (x - mean) * (x - mean)) / len;
   let lo = array::fold(w, 1.0e9, |a, x| select x < a { true => x, false => a });
-  let ema = 100.0;
+  let mut ema = 100.0;
   ema <- tick ~ (ema * 0.9 + tick * 0.1);
-  let chk = 0.0;
+  let mut chk = 0.0;
   chk <- variance ~ (chk + mean + variance + ema + lo);
   chk
 }

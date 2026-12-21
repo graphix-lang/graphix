@@ -442,7 +442,7 @@ impl BoundKey {
                 if !b.typ.is_function(&ctx.env) {
                     return;
                 }
-                if ctx.rebinds(id) {
+                if ctx.var_written(id) {
                     out.push(CapturedCallee::Dynamic);
                     return;
                 }
@@ -2626,13 +2626,11 @@ pub(crate) fn kernel_node(
         .iter()
         .map(|fv| genn::reference(ctx, fv.bind_id, fv.typ.clone(), top))
         .collect();
-    let mut region = Refs::holding();
+    let mut region = Refs::collecting_callees();
     node.refs(&mut region);
-    let static_holds = region
-        .take_static_holds()
-        .iter()
-        .map(|(id, call)| ctx.hold_static(*id, call))
-        .collect();
+    let mut callees = region.take_inlined_callees();
+    callees.sort_unstable();
+    callees.dedup();
     FusedKernel::new(
         node.spec().clone(),
         node.typ().clone(),
@@ -2640,7 +2638,7 @@ pub(crate) fn kernel_node(
         kernel,
         jit,
         feeders,
-        static_holds,
+        callees.into_boxed_slice(),
     )
 }
 

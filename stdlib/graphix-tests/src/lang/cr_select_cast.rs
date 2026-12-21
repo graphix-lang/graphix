@@ -28,17 +28,18 @@ run!(
     FuseExpect::Jit
 );
 
-// Same-arm re-entry on a stale scrutinee does not clobber a written pattern bind.
+// Same-arm re-entry on a stale scrutinee does not clobber a written bind.
 run!(
     select_same_arm_stale_reentry_preserves_written_bind,
     r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { k if k < 4 => k + 1, _ => never() };
     let trig = select step { 2 => 99, _ => never() };
     let r = select 10 {
         x => {
-            x <- trig;
-            x
+            let mut w = x;
+            w <- trig;
+            w
         }
     };
     select step { 4 => r, _ => never() }
@@ -47,19 +48,20 @@ run!(
     FuseExpect::Jit
 );
 
-// Quiet wake refresh preserves a written select pattern bind's stored value.
+// Quiet wake refresh preserves a written bind's stored value.
 run!(
     pattern_bind_wake_preserves_written_value,
     r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { k if k < 7 => k + 1, _ => never() };
     let mode = select step { 3 | 4 => 0, _ => 1 };
     let out = select mode {
         0 => -1,
         _ => select 10 {
             x => {
-                x <- select step { 5 => 99, _ => never() };
-                x
+                let mut w = x;
+                w <- select step { 5 => 99, _ => never() };
+                w
             }
         }
     };
@@ -416,13 +418,13 @@ run!(
     let unpack = |e: Error<'x>| -> 'x e.0;
     let g = 'a: i64, 'b: Any |a: 'a, y: 'b| -> 'b {
         let ea = {
-            let got = never();
+            let mut got = never();
             catch(e) got <- unpack(e);
             let _ = error(a)?;
             got
         };
         let eb = {
-            let got = never();
+            let mut got = never();
             catch(e) got <- unpack(e);
             let _ = error(y)?;
             got
@@ -552,7 +554,7 @@ run!(
         v@ W(_) => { let p = v.0; *p <- 999; 1 },
         _ => 0
     };
-    let s = "ok";
+    let mut s = "ok";
     f(W(&mut s))
 }"#,
     refused("a name over the whole of a W needs its instance");

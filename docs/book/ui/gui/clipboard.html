@@ -216,8 +216,8 @@ val clear: fn(trigger: Any) -&gt; Result&lt;null, `ClipboardError(string)&gt;
 };
 mod icon;
 
-let content = "Hello, clipboard!";
-let pasted = "";
+let mut content = "Hello, clipboard!";
+let mut pasted = "";
 
 let col = column(
     #spacing: &amp;15.0,

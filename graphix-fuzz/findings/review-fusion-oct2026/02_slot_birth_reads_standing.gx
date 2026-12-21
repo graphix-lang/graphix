@@ -3,10 +3,10 @@
   // captures and a standing fold accumulator stay stale in new slots; since
   // `array::iter` fires after cycle 0, all four counts are 0 in both engines.
   let n = array::iter([1, 2, 3, 4]);
-  let by_capture = 0;
-  let by_acc = 0;
-  let by_inner = 0;
-  let by_callee = 0;
+  let mut by_capture = 0;
+  let mut by_acc = 0;
+  let mut by_inner = 0;
+  let mut by_callee = 0;
   let m = {
     catch(e) by_capture <- e ~ by_capture + 1;
     let err: [i64, Error<`E>] = error(`E);

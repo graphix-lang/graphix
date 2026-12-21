@@ -214,14 +214,20 @@ pub fn curated_sessions() -> Vec<ReplSession> {
         // Cross-input settling of open bindings and open lambdas
         ReplSession::new(
             "settled-open-binding-refuses-write",
-            &["let x = never()", "x <- 1", "let y: i64 = never()", "y <- 42", "y + 1"],
+            &[
+                "let mut x = never()",
+                "x <- 1",
+                "let mut y: i64 = never()",
+                "y <- 42",
+                "y + 1",
+            ],
         ),
         ReplSession::new(
             "settled-empty-array-refuses-write",
             &[
-                "let e = []",
+                "let mut e = []",
                 "e <- [1]",
-                "let a: Array<i64> = []",
+                "let mut a: Array<i64> = []",
                 "a <- [1, 2]",
                 "array::len(a)",
             ],
@@ -237,7 +243,7 @@ pub fn curated_sessions() -> Vec<ReplSession> {
         // Cross-input reactive state + fusion + rollback
         ReplSession::new(
             "cross-input-reactive-write-fusion",
-            &["let x: i64 = 1; let f = |n: i64| -> i64 n * 3 + x", "f(4)", "x <- 10"],
+            &["let mut x: i64 = 1; let f = |n: i64| -> i64 n * 3 + x", "f(4)", "x <- 10"],
         ),
         ReplSession::new(
             "cross-input-failed-rollback",
@@ -264,8 +270,8 @@ pub fn curated_sessions() -> Vec<ReplSession> {
         ReplSession::new(
             "cross-input-capped-loop-stdout",
             &[
-                "let e: Error<Any> = never(); catch(x) e <- x; \
-                 let n = 0; n <- e ~ (n + 1); \
+                "let mut e: Error<Any> = never(); catch(x) e <- x; \
+                 let mut n = 0; n <- e ~ (n + 1); \
                  let _ = (n %? 0)?; \
                  println(\"[n]\")",
                 "n + 1",
@@ -275,7 +281,7 @@ pub fn curated_sessions() -> Vec<ReplSession> {
         ReplSession::new(
             "dynamic-module-reload-rollback-and-trait",
             &[
-                r#"let src: string = "let k = 10";
+                r#"let mut src: string = "let k = 10";
                    let st = mod d dynamic { sig { trait T { val m: fn(self) -> i64 }; val k: i64 }; source src }"#,
                 "impl d::T for i64 { let m = |s| s + 100 }; let host_fn = |x| d::T::m(x); (d::k, host_fn(42))",
                 r#"src <- "let k = \"bad\"""#,
@@ -382,10 +388,10 @@ fn gen_settling_session(rng: &mut mutate::Rng, tag: u64) -> ReplSession {
         // Open binding `never()` / `[]` / annotated union + later write & select
         2 => {
             let (decl, write, read) = match rng.below(3) {
-                0 => ("let v = never()", format_compact!("v <- {k}"), "v + 1"),
-                1 => ("let v = []", format_compact!("v <- [{k}]"), "array::len(v)"),
+                0 => ("let mut v = never()", format_compact!("v <- {k}"), "v + 1"),
+                1 => ("let mut v = []", format_compact!("v <- [{k}]"), "array::len(v)"),
                 _ => (
-                    "let v: [i64, string] = never()",
+                    "let mut v: [i64, string] = never()",
                     if rng.below(2) == 0 {
                         format_compact!("v <- {k}")
                     } else {
@@ -521,7 +527,7 @@ fn gen_reactive_repl_session(rng: &mut mutate::Rng, tag: u64) -> ReplSession {
             name,
             inputs: vec![
                 format_compact!(
-                    "let x: i64 = {a}; let xs = [{a}, {b}]; \
+                    "let mut x: i64 = {a}; let xs = [{a}, {b}]; \
                      let f = |n: i64| -> i64 array::fold(xs, n, |acc, v| acc + v * x)"
                 )
                 .as_str()
@@ -534,7 +540,7 @@ fn gen_reactive_repl_session(rng: &mut mutate::Rng, tag: u64) -> ReplSession {
             name,
             inputs: vec![
                 format_compact!(
-                    "let s: [`A(i64), `B(string)] = `A({a}); \
+                    "let mut s: [`A(i64), `B(string)] = `A({a}); \
                      let view = select s {{ `A(n) => n * 2, `B(t) => str::len(t) }}"
                 )
                 .as_str()
@@ -546,7 +552,7 @@ fn gen_reactive_repl_session(rng: &mut mutate::Rng, tag: u64) -> ReplSession {
         _ => ReplSession {
             name,
             inputs: vec![
-                format_compact!("let acc: i64 = {a}; let r = &mut acc; *r")
+                format_compact!("let mut acc: i64 = {a}; let r = &mut acc; *r")
                     .as_str()
                     .into(),
                 format_compact!("let doubled = acc * 2 + {b}; doubled").as_str().into(),
@@ -614,7 +620,7 @@ fn gen_dyn_mod_repl_session(rng: &mut mutate::Rng, tag: u64) -> ReplSession {
             name,
             inputs: vec![
                 format_compact!(
-                    r#"let src: string = "let v = {k}"; let st = mod d dynamic {{ sig {{ val v: i64 }}; source src }}"#
+                    r#"let mut src: string = "let v = {k}"; let st = mod d dynamic {{ sig {{ val v: i64 }}; source src }}"#
                 )
                 .as_str()
                 .into(),
@@ -648,7 +654,7 @@ fn gen_dyn_mod_repl_session(rng: &mut mutate::Rng, tag: u64) -> ReplSession {
             name,
             inputs: vec![
                 format_compact!(
-                    r#"let src: string = "let v = {k}"; let st = mod d dynamic {{ sig {{ trait T {{ val m: fn(self) -> i64 }}; val v: i64 }}; source src }}"#
+                    r#"let mut src: string = "let v = {k}"; let st = mod d dynamic {{ sig {{ trait T {{ val m: fn(self) -> i64 }}; val v: i64 }}; source src }}"#
                 )
                 .as_str()
                 .into(),

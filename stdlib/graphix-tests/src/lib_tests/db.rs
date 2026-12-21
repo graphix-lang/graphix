@@ -715,7 +715,7 @@ run_with_tempdir!(
         let db = db::open("{}")$;
         let t: db::Tree<string, i64> = db::tree(db, null)?;
         let sub = db::subscription::new(t);
-        let key = never();
+        let mut key = never();
         key <- sub ~ "mykey";
         let ins = db::insert(t, key, 99)$;
         db::subscription::on_insert(sub)?
@@ -736,7 +736,7 @@ run_with_tempdir!(
         let db = db::open("{}")$;
         let t: db::Tree<string, i64> = db::tree(db, null)?;
         let sub = db::subscription::new(t);
-        let key = never();
+        let mut key = never();
         key <- sub ~ "delme";
         let ins = db::insert(t, key, 7)$;
         let del = db::remove(t, ins ~ "delme")?;
@@ -759,7 +759,7 @@ run_with_tempdir!(
         let db = db::open("{}")$;
         let t: db::Tree<string, i64> = db::tree(db, null)?;
         let sub = db::subscription::new(t);
-        let key = never();
+        let mut key = never();
         key <- sub ~ "shared";
         let ins = db::insert(t, key, 42)$;
         let on_ins = db::subscription::on_insert(sub)?;
@@ -1002,7 +1002,7 @@ run_with_tempdir!(
         let txn = db::txn::begin(pre ~ dba)$;
         let tt: db::txn::TxnTree<string, i64> = db::txn::tree(txn, txn ~ "a")$;
         let ins = db::txn::insert(tt, "k", 7)$;
-        let pb = "{0}/b1.db";
+        let mut pb = "{0}/b1.db";
         pb <- ins ~ "{0}/b2.db";
         let opened = count(db::open(pb)$);
         let c = db::txn::commit(select opened {{ 2 => txn, _ => never() }})$;
@@ -1065,7 +1065,7 @@ run_with_tempdir!(
         let db = db::open("{0}/db")$;
         let t: db::Tree<string, i64> = db::tree(db, "a")?;
         let sub = db::subscription::new(t);
-        let is_on = true;
+        let mut is_on = true;
         is_on <- sys::time::timer(duration:200.ms, false) ~ false;
         is_on <- sys::time::timer(duration:400.ms, false) ~ true;
         let i1 = db::insert(t, sys::time::timer(duration:100.ms, false) ~ "a", 1)$;
@@ -1087,7 +1087,7 @@ run_with_tempdir!(
         let db = db::open("{0}/db")$;
         let t: db::Tree<string, i64> = db::tree(db, "a")?;
         let pre: [string, null] = null;
-        let is_on = true;
+        let mut is_on = true;
         is_on <- sys::time::timer(duration:200.ms, false) ~ false;
         is_on <- sys::time::timer(duration:400.ms, false) ~ true;
         let i1 = db::insert(t, sys::time::timer(duration:100.ms, false) ~ "a", 1)$;
@@ -1192,7 +1192,7 @@ run_with_tempdir!(
         let t: db::Tree<string, i64> = db::tree(db, null)$;
         let sub = db::subscription::new(t);
         let changes = db::subscription::on_change(sub)$;
-        let log = [];
+        let mut log = [];
         log <- changes ~ array::concat(log, changes);
         let a = db::insert(t, sub ~ "a", 1)$;
         let r = db::remove(t, a ~ "a")$;
@@ -1260,7 +1260,7 @@ run_with_tempdir!(
     code: r#"{{
         let d = db::open("{}")?;
         let t: db::Tree<string, i64> = db::tree(d, null)?;
-        let prefix: [string, null] = null;
+        let mut prefix: [string, null] = null;
         let sub = db::subscription::new(#prefix: prefix, t);
         let first = once(sub);
         prefix <- first ~ null;
@@ -1282,7 +1282,7 @@ run_with_tempdir!(
         let d = db::open("{}")?;
         let t: db::Tree<i64, i64> = db::tree(d, null)?;
         let b = db::batch(t, [`Insert(1, 1), `Insert(2, 2), `Insert(3, 3)])?;
-        let is_on = true;
+        let mut is_on = true;
         is_on <- sys::time::after_idle(duration:100.ms, b) ~ false;
         is_on <- sys::time::after_idle(duration:200.ms, b) ~ true;
         let popped = select is_on {{ true => db::pop_min(b ~ t)?, false => never() }};
@@ -1301,12 +1301,12 @@ run_with_tempdir!(
         let d = db::open("{}")?;
         let t: db::Tree<string, i64> = db::tree(d, null)?;
         let sub = db::subscription::new(t);
-        let is_on = true;
-        let inserts = 0;
+        let mut is_on = true;
+        let mut inserts = 0;
         inserts <- count(select is_on {{ true => db::subscription::on_insert(sub)?, false => never() }});
-        let removes = 0;
+        let mut removes = 0;
         removes <- count(select is_on {{ true => db::subscription::on_remove(sub)?, false => never() }});
-        let changes = 0;
+        let mut changes = 0;
         changes <- count(select is_on {{ true => db::subscription::on_change(sub)?, false => never() }});
         seq {{
             sub;
@@ -1490,15 +1490,15 @@ run_with_tempdir!(
         }};
         let d = db::open("{}")?;
         let t: db::Tree<string, V> = db::tree(d, null)?;
-        let v = V(1);
-        let is_on = true;
+        let mut v = V(1);
+        let mut is_on = true;
         let r = select is_on {{ true => db::insert(t, "k", v), false => never() }};
         let off = t ~ false;
         is_on <- off;
         let landed = db::get(t, sys::time::timer(duration: 10.ms, true) ~ "k")?;
         is_on <- once(select landed {{ null as _ => never(), _ => true }});
         v <- skip(#n: 2, is_on) ~ V(0);
-        let log: Array<string> = [];
+        let mut log: Array<string> = [];
         log <- r ~ array::push(log, "[r]");
         select r {{ error as e => e ~ log, _ => never() }}
     }}"#,
@@ -1518,11 +1518,11 @@ run_with_tempdir!(
         let d = db::open("{}")?;
         let t: db::Tree<i64, string> = db::tree(d, null)?;
         let ins = db::insert(t, 1, "one")$;
-        let is_on = true;
+        let mut is_on = true;
         let popped = select is_on {{ true => db::pop_min(ins ~ t)?, false => never() }};
         is_on <- ins ~ false;
         is_on <- is_on ~ select is_on {{ false => true, true => never() }};
-        let answered = false;
+        let mut answered = false;
         answered <- popped ~ true;
         let n = db::len(sys::time::timer(duration: 10.ms, true) ~ t)?;
         let gone = select n {{ u64:0 => n, _ => never() }};
@@ -1543,11 +1543,11 @@ run_with_tempdir!(
         let txn = db::txn::begin(t ~ d)?;
         let tt = db::txn::tree(txn, txn ~ "txn")?;
         let ins = db::txn::insert(tt, "k1", 42)?;
-        let is_on = true;
+        let mut is_on = true;
         let committed = select is_on {{ true => db::txn::commit(ins ~ txn), false => never() }};
         is_on <- ins ~ false;
         is_on <- is_on ~ select is_on {{ false => true, true => never() }};
-        let answered = false;
+        let mut answered = false;
         answered <- committed ~ true;
         let v = db::get(t, sys::time::timer(duration: 10.ms, true) ~ "k1")?;
         let landed = select v {{ null as _ => never(), v => v }};
@@ -1709,11 +1709,11 @@ run_with_tempdir!(
         let t: db::Tree<string, i64> = db::tree(d, "t")$;
         let sub = db::subscription::new(t);
         let ch = db::subscription::on_change(sub)$;
-        let split = 0;
+        let mut split = 0;
         split <- ch ~ select array::len(ch) % 50 {{ 0 => split, _ => split + 1 }};
-        let seen = 0;
+        let mut seen = 0;
         seen <- ch ~ seen + array::len(ch);
-        let go = sub ~ 0;
+        let mut go = sub ~ 0;
         let n = seqq let i = go {{
             let txn = db::txn::begin(d)$;
             let tt: db::txn::TxnTree<string, i64> = db::txn::tree(txn, "t")$;

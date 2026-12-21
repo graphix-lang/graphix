@@ -19,7 +19,7 @@
 // removed, so this green is evidence and not absence.
 {
     let g = |n: i64| -> i64 str::len(select n / 0 { m => "[m]" });
-    let v = g(1);
+    let mut v = g(1);
     v <- 1;
     v
 }

@@ -1,2 +1,2 @@
 // dec20a aieka/divergence_000000.gx: trace cap halts cycles before past-cap infinite recursion blows ActivationBudget
-{ let ep = -100; ep <- select ep { n if n < 5 => n + 1, _ => never() }; let in0 = 0; in0 <- select ep { 3 => 0, 5 => { let rec f = |n, acc| select n { 0 => acc, _ => f(9, acc) }; f(3, 0) }, _ => never() }; select in0 { 0 => 10, _ => -1 } }
+{ let mut ep = -100; ep <- select ep { n if n < 5 => n + 1, _ => never() }; let mut in0 = 0; in0 <- select ep { 3 => 0, 5 => { let rec f = |n, acc| select n { 0 => acc, _ => f(9, acc) }; f(3, 0) }, _ => never() }; select in0 { 0 => 10, _ => -1 } }

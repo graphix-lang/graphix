@@ -270,7 +270,7 @@ binds <code>n</code> as <code>i64</code>, so <code>n + 1</code> is valid. The sa
 collections and structures: testing <code>Array&lt;[i64, string]&gt;</code> as
 <code>Array&lt;Number&gt;</code> binds an <code>Array&lt;i64&gt;</code>.</p>
 <p>Consider we want to select from a value of type <code>[Array&lt;i64&gt;, i64, null]</code>,</p>
-<pre><code class="language-graphix">let x: [Array&lt;i64&gt;, i64, null] = null;
+<pre><code class="language-graphix">let mut x: [Array&lt;i64&gt;, i64, null] = null;
 x &lt;- sys::time::timer(duration:1.s, false) ~ [1, 2, 3, 4, 5];
 x &lt;- sys::time::timer(duration:2.s, false) ~ 7;
 select x {
@@ -293,7 +293,7 @@ Caused by:
 names what is left when the arms run out: here <code>null</code>, which no arm matches
 (<code>4:8</code> is where the select's argument is, line and column).
 This goes both ways, a match case that could never match is also an error.</p>
-<pre><code class="language-graphix refused">let x: [Array&lt;i64&gt;, i64, null] = null;
+<pre><code class="language-graphix refused">let mut x: [Array&lt;i64&gt;, i64, null] = null;
 x &lt;- sys::time::timer(duration:1.s, false) ~ [1, 2, 3, 4, 5];
 x &lt;- sys::time::timer(duration:2.s, false) ~ 7;
 select x {
@@ -320,7 +320,7 @@ reaches the arm and it can never match.</p>
 subtract from the argument type set. You are required to match without a guard
 at some point. No analysis is done to determine if your guard covers the entire
 range of a type.</p>
-<pre><code class="language-graphix refused">let x: [Array&lt;i64&gt;, i64, null] = null;
+<pre><code class="language-graphix refused">let mut x: [Array&lt;i64&gt;, i64, null] = null;
 x &lt;- sys::time::timer(duration:1.s, false) ~ [1, 2, 3, 4, 5];
 x &lt;- sys::time::timer(duration:2.s, false) ~ 7;
 select x {
@@ -367,7 +367,7 @@ alternative captures the same name, it is the union of what they match.</p>
 the literal's type, and it fires each time the arm takes a value, which
 makes it the event a literal arm acts on:</p>
 <pre><code class="language-graphix">let n = array::iter([1, 2, 3, 2]);
-let twos = 0;
+let mut twos = 0;
 select n {
   t@ 2 =&gt; twos &lt;- t ~ twos + 1,
   _ =&gt; never()
@@ -379,7 +379,7 @@ refused: write the name alone.</p>
 <p>Suppose we want to classify arrays that have at least two elements vs arrays
 that don't, and we want to return a variant with a triple of the first two
 elements and the rest of the array or `Short with the whole array.</p>
-<pre><code class="language-graphix">let a = [1, 2, 3, 4];
+<pre><code class="language-graphix">let mut a = [1, 2, 3, 4];
 a &lt;- [1];
 a &lt;- [5, 6];
 select a {
@@ -500,7 +500,7 @@ it, or ignore it with <code>_</code>. e.g.</p>
 <li><code>{ x, .. }</code> you don't have to write every field</li>
 </ul>
 <p>Consider</p>
-<pre><code class="language-graphix">let a = {x: 54, y: 23};
+<pre><code class="language-graphix">let mut a = {x: 54, y: 23};
 a &lt;- {x: 21, y: 88};
 a &lt;- {x: 5, y: 42};
 a &lt;- {x: 23, y: 32};
@@ -520,7 +520,7 @@ select a {
 <p>You can replace <code>y: _</code> with <code>..</code> — a partial pattern names only the
 fields it needs, and the type checker completes the rest from the
 scrutinee's type:</p>
-<pre><code class="language-graphix">let a = {x: 54, y: 23};
+<pre><code class="language-graphix">let mut a = {x: 54, y: 23};
 a &lt;- {x: 21, y: 88};
 a &lt;- {x: 5, y: 42};
 a &lt;- {x: 23, y: 32};
@@ -554,7 +554,7 @@ that is. The select waits for it, and its arms are judged against what
 the value turns out to be. Here <code>v</code> is one of two structs, the second
 written after the select, and the partial pattern takes <code>a</code> from each:</p>
 <pre><code class="language-graphix">let b = true;
-let z = never();
+let mut z = never();
 let v = select b { true =&gt; {a: [1], c: 1}, false =&gt; z };
 let r = select v { {a, ..} =&gt; "[a]" };
 // z is decided here, after the select
@@ -598,7 +598,7 @@ bind. After <code>let v = never(); let z = select v { [</code>J(n), ..] =&gt; n 
 str::len(x)<code>reads</code>z<code>as a string, so a later</code>z &lt;- 5` is refused.</p>
 <h3 id="variant-patterns"><a class="header" href="#variant-patterns">Variant Patterns</a></h3>
 <p>Variant patterns match variants. Consider,</p>
-<pre><code class="language-graphix">let v: [`Bare, `Arg(i64), `MoreArg(string, i64)] = `Bare;
+<pre><code class="language-graphix">let mut v: [`Bare, `Arg(i64), `MoreArg(string, i64)] = `Bare;
 v &lt;- `Arg(42);
 v &lt;- `MoreArg("hello world", 42);
 select v {
@@ -614,7 +614,7 @@ select v {
 "it's big `MoreArg(\"hello world\", 42) with args \"hello world\" and 42"
 </code></pre>
 <p>Variant patterns enforce the same kinds of match case checking as all the other pattern types</p>
-<pre><code class="language-graphix refused">let v: [`Bare, `Arg(i64), `MoreArg(string, i64)] = `Bare;
+<pre><code class="language-graphix refused">let mut v: [`Bare, `Arg(i64), `MoreArg(string, i64)] = `Bare;
 v &lt;- `Arg(42);
 v &lt;- `MoreArg("hello world", 42);
 select v {
@@ -701,8 +701,8 @@ materializes, since a struct fires once every field has arrived; that
 is the right behaviour for a placeholder something else must write.</p>
 <h2 id="select-and-connect"><a class="header" href="#select-and-connect">Select and Connect</a></h2>
 <p>Using select and connect together is one way to iterate in Graphix. Consider,</p>
-<pre><code class="language-graphix">let a = [1, 2, 3, 4, 5];
-let len = 0;
+<pre><code class="language-graphix">let mut a = [1, 2, 3, 4, 5];
+let mut len = 0;
 select a {
   [x, tl..] =&gt; {
     len &lt;- len + 1;

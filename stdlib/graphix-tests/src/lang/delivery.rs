@@ -83,9 +83,13 @@ const DRIVER: &str = "n <- select n { k if k < 3 => k + 1, _ => never() }";
 
 // A let's fire schedules a root that reads it and nothing else.
 async fn let_fire_schedules_its_readers(mode: Mode) -> Result<()> {
-    let got =
-        input_updates(&[], &["let n = 0", "let m = n + 0", "m * 10", DRIVER], 2, mode)
-            .await?;
+    let got = input_updates(
+        &[],
+        &["let mut n = 0", "let m = n + 0", "m * 10", DRIVER],
+        2,
+        mode,
+    )
+    .await?;
     assert_eq!(got, ["0", "10", "20", "30"], "{mode:?}");
     Ok(())
 }
@@ -95,7 +99,7 @@ modes!(let_fire_schedules_its_readers);
 // A reference cell's fire schedules a root that dereferences it, and the
 // cell stands from its birth for a reader born later.
 async fn reference_cell_fire_schedules_its_readers(mode: Mode) -> Result<()> {
-    let inputs = ["let n = 0", "let r = &(n + 0)", "*r * 10", DRIVER];
+    let inputs = ["let mut n = 0", "let r = &(n + 0)", "*r * 10", DRIVER];
     let got = input_updates(&[], &inputs, 2, mode).await?;
     assert_eq!(got, ["0", "10", "20", "30"], "{mode:?}");
     Ok(())
@@ -109,9 +113,13 @@ const MODULE_V: &[(&str, &str)] =
 // The val of a module with an interface fires with its body's binding,
 // and schedules a root that reads it.
 async fn module_val_fire_schedules_its_readers(mode: Mode) -> Result<()> {
-    let got =
-        input_updates(MODULE_V, &["let n = 0", "mod a", "a::v * 10", DRIVER], 2, mode)
-            .await?;
+    let got = input_updates(
+        MODULE_V,
+        &["let mut n = 0", "mod a", "a::v * 10", DRIVER],
+        2,
+        mode,
+    )
+    .await?;
     assert_eq!(got, ["0", "10", "20", "30"], "{mode:?}");
     Ok(())
 }
@@ -126,7 +134,7 @@ async fn seq_steps_enter_in_the_cycle_their_predecessor_completed(
     let code = |body: &str| {
         format!(
             "{{
-  let n = 0;
+  let mut n = 0;
   n <- select n {{ k if k < 4 => k + 1, _ => never() }};
   let t = select n {{ 1 => 1, _ => never() }};
   seq let k = t {{ {body} }}
@@ -147,9 +155,9 @@ modes!(seq_steps_enter_in_the_cycle_their_predecessor_completed);
 async fn guard_rematch_binds_stale(mode: Mode) -> Result<()> {
     let got = result_updates(
         "{
-  let n = 0;
+  let mut n = 0;
   n <- select n { k if k < 3 => k + 1, _ => never() };
-  let in1 = 0;
+  let mut in1 = 0;
   in1 <- select n { 1 => 1, _ => never() };
   let s: [`A(i64), `B] = `A(0);
   select s { `A(x) if in1 >= 0 => count(x) + in1 * 10, _ => -1 }
@@ -168,17 +176,17 @@ modes!(guard_rematch_binds_stale);
 /// (n = 2 to 5); the arm wakes at n = 6 and binds that callee fresh, into
 /// an `X` that stands. `A` is the select making `X`.
 const BOUND_AT_A_WAKE: &str = "{
-  let n = 0;
+  let mut n = 0;
   n <- select n { k if k < 7 => (k ~ n) + 1, _ => never() };
-  let in0 = 0;
+  let mut in0 = 0;
   in0 <- select n { 3 => 1, 4 => 0, _ => never() };
-  let in1 = 0;
+  let mut in1 = 0;
   in1 <- select n { 3 => 1, _ => never() };
-  let in2 = 1;
+  let mut in2 = 1;
   in2 <- select n { 1 => 0, 5 => 1, _ => never() };
-  let in3 = 0;
+  let mut in3 = 0;
   in3 <- select n { 2 => 1, _ => never() };
-  let g: fn(v: i64) -> i64 = |v| v + 100;
+  let mut g: fn(v: i64) -> i64 = |v| v + 100;
   let a = A;
   let b = select in2 { 0 => -7, _ => g(5) };
   (a, b)
@@ -212,9 +220,9 @@ modes!(module_quiet_republish_is_no_fire);
 /// `w` is made after `r`'s statement ran, and `r` reads it through the
 /// function `h` holds: BEFORE or AFTER places `r`.
 const PASSED: &str = "{
-  let n = 0;
+  let mut n = 0;
   n <- select n { k if k < 3 => k + 1, _ => never() };
-  let h: fn(x: i64) -> i64 = never();
+  let mut h: fn(x: i64) -> i64 = never();
   BEFORE
   let w = n * 10;
   AFTER
@@ -241,10 +249,10 @@ modes!(a_fire_reaches_a_passed_reader_next_cycle);
 /// statement ran, once, at `n == FIRES`; at `n == ASLEEP` the arm sleeps.
 /// The result is the log and `r` as they stand at `n == 5`.
 const PASSED_ASLEEP: &str = "{
-  let n = 0;
+  let mut n = 0;
   n <- select n { k if k < 5 => k + 1, _ => never() };
-  let h: fn(x: i64) -> i64 = never();
-  let log: Array<(i64, i64)> = [];
+  let mut h: fn(x: i64) -> i64 = never();
+  let mut log: Array<(i64, i64)> = [];
   let r = select n {
     ASLEEP => -1,
     _ => { let v = h(1); log <- v ~ array::push(log, (n, v)); v }
@@ -300,10 +308,10 @@ modes!(a_late_fire_to_a_val_is_not_kept_for_a_sleeping_arm);
 /// is entered when `h` arrives, at `n == 1`, into a `w` that stands: its
 /// `count` has no value, and the instance none, until `w` fires in it.
 const LATE_HELD: &str = "{
-  let n = 0;
+  let mut n = 0;
   n <- select n { k if k < 5 => k + 1, _ => never() };
-  let h: fn(x: i64) -> i64 = never();
-  let log = [];
+  let mut h: fn(x: i64) -> i64 = never();
+  let mut log = [];
   HOLDER;
   let w = uniq(select n { k if k < FIRES => 0, _ => 10 });
   h <- |x: i64| -> i64 x + w + 100 * count(w);
@@ -382,13 +390,13 @@ modes!(a_late_fire_to_a_collection_over_a_bottom_source_is_not_kept);
 // is: `r` reads `w` through `h` a cycle late, and each new `r` makes a new
 // `w`, one step a cycle, never settling. `c` counts the cycles.
 const LATE_LOOP: &str = "{
-  let c = 0;
+  let mut c = 0;
   c <- select c { k if k < 8 => k + 1, _ => never() };
-  let h: fn(x: i64) -> i64 = |x: i64| -> i64 x;
+  let mut h: fn(x: i64) -> i64 = |x: i64| -> i64 x;
   let r = h(1);
   let w = r + 1;
   h <- |x: i64| -> i64 x + w;
-  let seen = [];
+  let mut seen = [];
   seen <- r ~ array::push(seen, [c, r, w]);
   select c { 8 => c ~ seen, _ => never() }
 }";
@@ -411,8 +419,8 @@ modes!(a_late_value_closing_a_loop_steps_a_cycle_at_a_time);
 // each fire of `w` reaches it in the next cycle.
 async fn a_fire_reaches_an_earlier_input_next_cycle(mode: Mode) -> Result<()> {
     let inputs = [
-        "let n = 0",
-        "let hs: Array<fn(x: i64) -> i64> = []",
+        "let mut n = 0",
+        "let mut hs: Array<fn(x: i64) -> i64> = []",
         "select hs { [f, ..] => f(1), _ => 0 }",
         "let w = n * 10",
         "hs <- [|x: i64| -> i64 x + w]",
@@ -428,9 +436,9 @@ modes!(a_fire_reaches_an_earlier_input_next_cycle);
 /// `r` reads, through the function `g` holds, a binding `BIND` makes after
 /// `r`'s statement ran: a formal or a pattern bind, delivered in the walk.
 const PASSED_WALK: &str = "{
-  let n = 0;
+  let mut n = 0;
   n <- select n { k if k < 3 => k + 1, _ => never() };
-  let g: fn(y: i64) -> i64 = never();
+  let mut g: fn(y: i64) -> i64 = never();
   let r = g(0);
   BIND;
   r
@@ -456,7 +464,7 @@ modes!(a_walk_fire_reaches_a_passed_reader_next_cycle);
 // cycle, as one delivered to its roots does.
 async fn a_walk_fire_reaches_a_later_input(mode: Mode) -> Result<()> {
     let inputs = [
-        "let n = 0",
+        "let mut n = 0",
         "let mk = |x: i64| |y: i64| -> i64 y + x",
         "let g = mk(n * 10)",
         "g(1)",
@@ -473,10 +481,10 @@ modes!(a_walk_fire_reaches_a_later_input);
 /// call fires after `a`'s statement ran, in the same run of the block:
 /// forked or not, it reads the fire next cycle.
 const PASSED_CALLEE: &str = "{
-  let n = 0;
+  let mut n = 0;
   n <- select n { k if k < 3 => k + 1, _ => never() };
   let mk = MK;
-  let h: fn(y: i64) -> i64 = |y: i64| -> i64 y;
+  let mut h: fn(y: i64) -> i64 = |y: i64| -> i64 y;
   let a = h(1);
   let g = mk(n * 10);
   h <- g;
@@ -501,9 +509,9 @@ modes!(a_callee_fire_reaches_a_passed_reader_forked_or_not);
 /// `MAKE` makes `rr`'s target and fires it in the walk; `READ` reads it
 /// through `rr` before and after `MAKE`, in one statement or in three.
 const PASSED_DEREF: &str = "{
-  let n = 0;
+  let mut n = 0;
   n <- select n { k if k < 3 => k + 1, _ => never() };
-  let rr: [&i64, null] = null;
+  let mut rr: [&i64, null] = null;
   let mk = |u: i64| -> i64 { let v = u * 10; rr <- &v; v };
   READ
 }";
@@ -535,11 +543,11 @@ modes!(a_fire_reaches_a_passed_dereference_in_its_statement);
 // A write through a reference that moves after the walk passed the write
 // lands at the new target from the next cycle on.
 const PASSED_REFERENCE: &str = "{
-  let a = 0;
-  let b = 0;
-  let n = 0;
+  let mut a = 0;
+  let mut b = 0;
+  let mut n = 0;
   n <- select n { k if k < 5 => k + 1, _ => never() };
-  let f: fn(x: i64) -> i64 = never();
+  let mut f: fn(x: i64) -> i64 = never();
   let r = f(n);
   let p = select n { k if k < 3 => &mut a, _ => &mut b };
   f <- |x: i64| -> i64 { *p <- x * 10; x };
@@ -558,11 +566,11 @@ modes!(a_moved_reference_reaches_a_passed_write_next_cycle);
 // function `h` takes from it, the module's `d`, made in the walk, a cycle
 // late.
 const LATER_MODULE: &str = r#"{
-  let h: fn(x: i64) -> i64 = |x: i64| -> i64 x;
+  let mut h: fn(x: i64) -> i64 = |x: i64| -> i64 x;
   let a = h(1);
   let status = mod foo dynamic {
     sig { use core; val g: fn(x: i64) -> i64 };
-    source "let c = 0; c <- select c { k if k < 3 => k + 1, _ => never() };
+    source "let mut c = 0; c <- select c { k if k < 3 => k + 1, _ => never() };
             let d = c * 10; let g = |x: i64| -> i64 x + d"
   };
   h <- select status { error as e => never(dbg(e)), null as _ => foo::g };
@@ -584,7 +592,7 @@ modes!(a_fire_in_a_later_module_reaches_a_passed_reader_next_cycle);
 // sorts 100000 values, far longer than the 100ms window that was already
 // running when it began, and its update is collected.
 const LONG_TIMER_CYCLE: &str = r#"{
-  let x = 0;
+  let mut x = 0;
   let t = sys::time::timer(duration:1.ms, false) ~ 1;
   x <- array::len(array::sort(array::init(100000, |i| (i * 7919) % 100003 + t)));
   x

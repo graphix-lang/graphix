@@ -219,7 +219,7 @@ block(
   paragraph::paragraph
 };
 
-let is_selected = true;
+let mut is_selected = true;
 
 let handle_event = |e: Event| on_press(e, |k| on k {
     select k.code {
@@ -258,7 +258,7 @@ input_handler(
   text::text
 };
 
-let selected_pane = 0;
+let mut selected_pane = 0;
 
 let handle_event = |e: Event| on_press(e, |k| on k {
     select k.code {
@@ -297,7 +297,7 @@ input_handler(
 <p>State changes automatically trigger UI updates:</p>
 <pre><code class="language-graphix">use tui::{line, input_handler::{Event, input_handler, on_press}, list::list};
 
-let selected_item = 0;
+let mut selected_item = 0;
 let items = [line("Item 1"), line("Item 2"), line("Item 3")];
 
 let handle = |e: Event| on_press(e, |k| on k {
@@ -331,7 +331,7 @@ use sys::{net, time};
 // anything outside [0, 1] and warns).
 let tick = time::timer(duration:1.s, true);
 let t = cast&lt;f64&gt;(count(tick))$;
-let temp_source = 50.0;
+let mut temp_source = 50.0;
 temp_source &lt;- tick ~ 50.0 + 25.0 * math::sin(t / 5.0);
 net::publish("/local/graphix/overview_realtime/temperature", temp_source);
 

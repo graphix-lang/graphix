@@ -147,7 +147,7 @@ fn gen_callable_ceremony(rng: &mut Rng) -> String {
     let mut ctx = GenCtx::new();
     let flag = chance(rng, 0.5);
     let (x, h, y) = ("x", "h", "y");
-    let mut m = String::from("let acc = i64:0;\nlet runs = i64:0;\n");
+    let mut m = String::from("let mut acc = i64:0;\nlet mut runs = i64:0;\n");
     let hbody = {
         let mark = ctx.mark();
         ctx.push(y.into(), I64);
@@ -410,7 +410,7 @@ fn counter(
     let c = ctx.fresh();
     let x = ctx.fresh();
     let k = 1 + rng.below(6);
-    stmts.push(format!("let {c} = i64:0"));
+    stmts.push(format!("let mut {c} = i64:0"));
     stmts.push(format!(
         "select {c} {{ {x} if {x} < i64:{k} => {c} <- ({x} ~ {c}) + i64:1, _ => never() }}"
     ));
@@ -436,7 +436,7 @@ fn nested_connect(
     let (input, _) = i64s[rng.below(i64s.len())];
     st.nested_connects += 1;
     let t = ctx.fresh();
-    stmts.push(format!("let {t} = i64:0"));
+    stmts.push(format!("let mut {t} = i64:0"));
     ctx.push(t.clone(), I64);
     let b = ctx.fresh();
     let inner = ctx.fresh();
@@ -462,7 +462,7 @@ fn accumulator(
         GenType::Num(NumTy::I64) => match rng.below(4) {
             0 => {
                 let a = ctx.fresh();
-                stmts.push(format!("let {a} = i64:0"));
+                stmts.push(format!("let mut {a} = i64:0"));
                 stmts.push(format!("{a} <- {input} ~ ({a} + {input})"));
                 fires_per_injection.push(a.clone());
                 ctx.push(a, I64);
@@ -470,7 +470,7 @@ fn accumulator(
             1 => {
                 let d = ctx.fresh();
                 let l = ctx.fresh();
-                stmts.push(format!("let {d}: Array<i64> = []"));
+                stmts.push(format!("let mut {d}: Array<i64> = []"));
                 stmts.push(format!("{d} <- {input} ~ array::push({d}, {input})"));
                 stmts.push(format!("let {l} = array::len({d})"));
                 fires_per_injection.push(l.clone());
@@ -480,7 +480,7 @@ fn accumulator(
             2 => {
                 let s = ctx.fresh();
                 let l = ctx.fresh();
-                stmts.push(format!("let {s} = \"\""));
+                stmts.push(format!("let mut {s} = \"\""));
                 stmts.push(format!("{s} <- {input} ~ \"[{s}]x[{input}]\""));
                 stmts.push(format!("let {l} = str::len({s})"));
                 fires_per_injection.push(l.clone());
@@ -490,7 +490,7 @@ fn accumulator(
             _ => {
                 let t = ctx.fresh();
                 let m = ctx.fresh();
-                stmts.push(format!("let {t} = {{ n: i64:0, last: i64:0 }}"));
+                stmts.push(format!("let mut {t} = {{ n: i64:0, last: i64:0 }}"));
                 stmts.push(format!(
                     "{t} <- {input} ~ {{ {t} with n: {t}.n + i64:1, last: {input} }}"
                 ));
@@ -504,7 +504,7 @@ fn accumulator(
             // the same input carries the observable pulse
             let a = ctx.fresh();
             let m = ctx.fresh();
-            stmts.push(format!("let {a} = f64:0.0"));
+            stmts.push(format!("let mut {a} = f64:0.0"));
             stmts.push(format!("{a} <- {input} ~ ({a} + {input})"));
             stmts.push(format!("let {m} = count({input})"));
             fires_per_injection.push(m.clone());
@@ -514,7 +514,7 @@ fn accumulator(
         GenType::Bool => {
             // count the true injections
             let a = ctx.fresh();
-            stmts.push(format!("let {a} = i64:0"));
+            stmts.push(format!("let mut {a} = i64:0"));
             stmts.push(format!(
                 "{a} <- {input} ~ (select {input} {{ true => {a} + i64:1, false => {a} }})"
             ));
@@ -604,8 +604,8 @@ fn on_block(
     let (input, ity) = &inputs[rng.below(inputs.len())];
     st.ons += 1;
     let (n, acc) = (ctx.fresh(), ctx.fresh());
-    stmts.push(format!("let {n} = i64:0"));
-    stmts.push(format!("let {acc} = i64:0"));
+    stmts.push(format!("let mut {n} = i64:0"));
+    stmts.push(format!("let mut {acc} = i64:0"));
     let catches = std::mem::replace(&mut ctx.no_catch, true);
     let val = exprs::gen_typed(ctx, rng, &I64, 2);
     let tail = exprs::gen_typed(ctx, rng, &I64, 2);
@@ -640,7 +640,7 @@ fn on_block(
             untaken_catch = true;
             let (flg, hits, boom) = (ctx.fresh(), ctx.fresh(), ctx.fresh());
             stmts.push(format!("let {flg} = false"));
-            stmts.push(format!("let {hits} = i64:0"));
+            stmts.push(format!("let mut {hits} = i64:0"));
             stmts.push(format!("let {boom} = || {{ {hits} <- i64:1; i64:99 }}"));
             ctx.push(hits, I64);
             format!(
@@ -663,7 +663,7 @@ fn on_block(
             return expr;
         }
         let errs = ctx.fresh();
-        stmts.push(format!("let {errs} = i64:0"));
+        stmts.push(format!("let mut {errs} = i64:0"));
         ctx.push(errs.clone(), I64);
         format!("{{ catch(e) {errs} <- e ~ ({errs} + i64:1); {expr} }}")
     };
@@ -743,10 +743,12 @@ fn fresh_block(
         1 => format!("count({other}) * i64:10 + count({input})"),
         2 => format!("uniq({level}) + count({input})"),
         3 => {
-            format!("let {n} = i64:0; {n} <- {other} ~ {n} + i64:1; {n} + count({input})")
+            format!(
+                "let mut {n} = i64:0; {n} <- {other} ~ {n} + i64:1; {n} + count({input})"
+            )
         }
         4 => format!(
-            "let {n} = i64:0; on {other} {{ {n} <- {n} + ({clocked}) }}; {n} + \
+            "let mut {n} = i64:0; on {other} {{ {n} <- {n} + ({clocked}) }}; {n} + \
              count({input})"
         ),
         5 => format!(
@@ -770,7 +772,7 @@ fn fresh_block(
             st.rebirth_collections += 1;
             format!(
                 "let {n} = array::map([i64:1, i64:2], |e| {{ \
-                   let s: i64 = never(); \
+                   let mut s: i64 = never(); \
                    s <- select count({other}) {{ i64:1 => e + i64:7, _ => never() }}; \
                    any({input} ~ s, {input} ~ e) \
                  }}); \
@@ -843,7 +845,7 @@ fn guarded_bind_write(
         _ => format!("(count({input}) - i64:2) * i64:3"),
     };
     stmts.push(format!("let {flag} = true"));
-    stmts.push(format!("let {s} = i64:10"));
+    stmts.push(format!("let mut {s} = i64:10"));
     if rng.below(3) == 0 {
         stmts.push(format!(
             "{s} <- select (count({input}) % i64:3) {{ i64:0 => i64:20, _ => never() }}"
@@ -854,23 +856,23 @@ fn guarded_bind_write(
         // Sequential guard writes: multiple guarded arms writing to a shared target
         // in guard blocks before matching.
         let glog = ctx.fresh();
-        stmts.push(format!("let {glog} = i64:0"));
+        stmts.push(format!("let mut {glog} = i64:0"));
         stmts.push(format!(
             "let {out} = select {s} {{ \
-               x if {{ {glog} <- x + i64:1; x > i64:15 }} => {{ x <- {src}; x + {glog} }}, \
-               x if {{ {glog} <- x + i64:2; {guard} }} => {{ x <- {src}; x + {glog} + i64:1 }}, \
+               x if {{ {glog} <- x + i64:1; x > i64:15 }} => {{ let mut w = x; w <- {src}; w + {glog} }}, \
+               x if {{ {glog} <- x + i64:2; {guard} }} => {{ let mut w = x; w <- {src}; w + {glog} + i64:1 }}, \
                _ => i64:-999 \
              }}"
         ));
     } else {
         stmts.push(format!(
             "let {out} = select {s} {{ \
-               x if {guard} => {{ x <- {src}; x + i64:1 }}, \
+               x if {guard} => {{ let mut w = x; w <- {src}; w + i64:1 }}, \
                _ => i64:-999 \
              }}"
         ));
     }
-    stmts.push(format!("let {acc} = i64:0"));
+    stmts.push(format!("let mut {acc} = i64:0"));
     stmts.push(format!("{acc} <- {out} ~ ({acc} * i64:31 + {out})"));
     ctx.push(acc, I64);
 }
@@ -898,7 +900,7 @@ fn rebirth_seq(
                 "let {m} = {kw} {input} {{ \
                    let a = (array::map(live({xs}), |_| i64:42), array::fold(live({xs}), live({init0}), |_, _| i64:99)); \
                    let b = array::map(live({xs}), |_| {{ \
-                     let s = i64:0; \
+                     let mut s = i64:0; \
                      s <- select live({ep}) {{ i64:999 => i64:1, _ => never() }}; \
                      i64:42 \
                    }}); \
@@ -931,10 +933,10 @@ fn rebirth_seq(
             // `Bind` rebirth with quiet `live(x)` and escaped `&s` reader (exercises
             // `GRAPHIX_QUIET=audit` across `seq`/`seqq` rebirth).
             let held = ctx.fresh();
-            stmts.push(format!("let {held}: [&i64, null] = null"));
+            stmts.push(format!("let mut {held}: [&i64, null] = null"));
             stmts.push(format!(
                 "let {m} = {kw} {input} {{ \
-                   let s: i64 = never(); \
+                   let mut s: i64 = never(); \
                    {held} <- &s; \
                    select live({ep}) {{ i64:1 => {{ s <- i64:77; i64:1 }}, _ => i64:0 }}; \
                    any(live({ep}) ~ live(s), live({ep}) ~ i64:-2) \
@@ -948,7 +950,7 @@ fn rebirth_seq(
         }
     }
     stmts.push(format!("let {cnt} = count({m})"));
-    stmts.push(format!("let {last} = i64:0"));
+    stmts.push(format!("let mut {last} = i64:0"));
     stmts.push(format!("{last} <- {m}"));
     ctx.push(cnt, I64);
     ctx.push(last, I64);
@@ -992,7 +994,7 @@ fn reactive_stress(
                  false => select a.0 == b.0 {{ true => `Equal, false => `Greater }} }} }}"
             ));
             stmts.push(format!(
-                "let {m}: Map<{bx}<i64>, i64> = {{{bx}(i64:1) => i64:10, {bx}(i64:2) => i64:20}}"
+                "let mut {m}: Map<{bx}<i64>, i64> = {{{bx}(i64:1) => i64:10, {bx}(i64:2) => i64:20}}"
             ));
             stmts.push(format!("let {rm} = &mut {m}"));
             stmts.push(format!(
@@ -1030,16 +1032,16 @@ fn reactive_stress(
             stmts.push(format!(
                 "let {bd} = select {chk}({ep})$ {{ true => i64:1, false => i64:0 }}"
             ));
-            stmts.push(format!("let {caught} = i64:0"));
+            stmts.push(format!("let mut {caught} = i64:0"));
             stmts.push(format!(
                 "let {bq} = {{ \
                    catch(e) {caught} <- e ~ ({caught} + i64:1); \
                    select {chk}({ep})? {{ true => i64:10, false => i64:20 }} \
                  }}"
             ));
-            stmts.push(format!("let {acc} = i64:0"));
+            stmts.push(format!("let mut {acc} = i64:0"));
             stmts.push(format!("{acc} <- {bd} ~ ({acc} + {bd})"));
-            stmts.push(format!("let {acc2} = i64:0"));
+            stmts.push(format!("let mut {acc2} = i64:0"));
             stmts.push(format!("{acc2} <- {bq} ~ ({acc2} + {bq})"));
             stmts.push(format!("let {res} = {acc} + {acc2} + {caught}"));
             ctx.push(res, I64);
@@ -1056,7 +1058,7 @@ fn reactive_stress(
                  }}"
             ));
             stmts.push(format!(
-                "let {tree}: {mt} = `Node({{\"a\" => `Leaf(i64:1), \"b\" => `Leaf(i64:2)}})"
+                "let mut {tree}: {mt} = `Node({{\"a\" => `Leaf(i64:1), \"b\" => `Leaf(i64:2)}})"
             ));
             stmts.push(format!(
                 "{tree} <- select ({ep} % i64:3) {{ \
@@ -1157,7 +1159,7 @@ fn escaped_arm(
     st.escaped_arms += 1;
     let (d, g, h, s, c) =
         (ctx.fresh(), ctx.fresh(), ctx.fresh(), ctx.fresh(), ctx.fresh());
-    stmts.push(format!("let {d} = i64:0"));
+    stmts.push(format!("let mut {d} = i64:0"));
     let shape = rng.below(6);
     if shape < 4 {
         stmts.push(format!(
@@ -1245,7 +1247,7 @@ fn fires_counted(
     stmts: &mut Vec<String>,
 ) -> String {
     let k = ctx.fresh();
-    stmts.push(format!("let {k} = i64:0"));
+    stmts.push(format!("let mut {k} = i64:0"));
     stmts.push(format!("{k} <- {input} ~ {k} + i64:1"));
     stmts.push(format!("{d} <- select ({k} % i64:4) {{ i64:1 => {k}, _ => never() }}"));
     k
@@ -1324,7 +1326,7 @@ fn moved_in_a_kernel(ctx: &mut GenCtx, rng: &mut Rng, d: &str) -> String {
 /// to `n`, a cycle a step.
 fn burst_clock(k: &str, input: &str, n: i64) -> [String; 2] {
     [
-        format!("let {k} = {input} ~ i64:0"),
+        format!("let mut {k} = {input} ~ i64:0"),
         format!("{k} <- select {k} {{ s if s < i64:{n} => s + i64:1, _ => never() }}"),
     ]
 }
@@ -1365,7 +1367,7 @@ fn fold_opt_i64(ctx: &mut GenCtx, stmts: &mut Vec<String>, expr: &str) {
     let v = ctx.fresh();
     let acc = ctx.fresh();
     stmts.push(format!("let {v} = {expr}"));
-    stmts.push(format!("let {acc} = i64:0"));
+    stmts.push(format!("let mut {acc} = i64:0"));
     stmts.push(format!("{acc} <- {v} ~ ({acc} * i64:31 + {v})"));
     ctx.push(acc, I64);
 }
@@ -1408,7 +1410,7 @@ fn dyn_reload_module(
     }
 
     let saved = ctx.fresh();
-    stmts.push(format!("let {saved}: fn(x: i64) -> i64 = never()"));
+    stmts.push(format!("let mut {saved}: fn(x: i64) -> i64 = never()"));
     if with_before_call {
         let c = 3 + rng.below(7) as i64;
         fold_opt_i64(ctx, stmts, &format!("{saved}(i64:{c})"));
@@ -1581,7 +1583,7 @@ fn dyn_reload_module(
     fold_opt_i64(ctx, stmts, &format!("array::fold({map_w}, i64:0, |a, e| a + e)"));
 
     let late_xs = ctx.fresh();
-    stmts.push(format!("let {late_xs}: Array<i64> = never()"));
+    stmts.push(format!("let mut {late_xs}: Array<i64> = never()"));
     stmts.push(format!(
         "{late_xs} <- select ({ep} % i64:2) {{ i64:0 => [i64:3], _ => [] }}"
     ));
@@ -1597,7 +1599,7 @@ fn dyn_reload_module(
         // Hold load 1's `Shared` value across reloads and compare/display it
         // with the current load's `sig`-declared `Eq` and `Display` impls.
         let held_s = ctx.fresh();
-        stmts.push(format!("let {held_s}: {dname}::Shared = never()"));
+        stmts.push(format!("let mut {held_s}: {dname}::Shared = never()"));
         stmts.push(format!(
             "{held_s} <- select {ep} {{ i64:1 => {ep} ~ {dname}::mk_s(i64:1), _ => never() }}"
         ));
@@ -1627,7 +1629,7 @@ fn dyn_slot_delete(
     let ep = ctx.fresh();
     stmts.push(format!("let {ep} = count({iname})"));
     let xs = ctx.fresh();
-    stmts.push(format!("let {xs}: Array<i64> = [i64:0]"));
+    stmts.push(format!("let mut {xs}: Array<i64> = [i64:0]"));
     stmts.push(format!(
         "{xs} <- select ({ep} % i64:4) {{ \
          i64:1 => [i64:0, i64:1], \
@@ -1659,7 +1661,7 @@ fn dyn_slot_delete(
     let slots = ctx.fresh();
     stmts.push(format!("let {slots} = array::map({xs}, |i| {mk}(i))"));
     let saved = ctx.fresh();
-    stmts.push(format!("let {saved}: fn(x: i64) -> i64 = never()"));
+    stmts.push(format!("let mut {saved}: fn(x: i64) -> i64 = never()"));
     stmts.push(format!(
         "{saved} <- select ({ep} % i64:4) {{ \
          i64:1 => {ep} ~ select {slots} {{ [f0, ..] => f0, [] => never() }}, \
@@ -1730,8 +1732,8 @@ fn dyn_nested_reload(
     ));
     let saved_out = ctx.fresh();
     let saved_in = ctx.fresh();
-    stmts.push(format!("let {saved_out}: fn(x: i64) -> i64 = never()"));
-    stmts.push(format!("let {saved_in}: fn(x: i64) -> i64 = never()"));
+    stmts.push(format!("let mut {saved_out}: fn(x: i64) -> i64 = never()"));
+    stmts.push(format!("let mut {saved_in}: fn(x: i64) -> i64 = never()"));
     stmts.push(format!(
         "{saved_out} <- select ({ep} % i64:4) {{ i64:1 => {ep} ~ {dname}::f, _ => never() }}"
     ));
@@ -1829,7 +1831,7 @@ fn ceremony(
     ));
     stmts.extend(funcs::catch_counter(ctx, rng));
     let acc = ctx.fresh();
-    stmts.push(format!("let {acc} = i64:0"));
+    stmts.push(format!("let mut {acc} = i64:0"));
     ctx.push(acc.clone(), I64);
     let wr = ctx.fresh();
     stmts.push(format!("let {wr} = |{x}: i64| -> i64 {{ {acc} <- {x}; {x} }}"));
@@ -2069,9 +2071,9 @@ fn ceremony(
     let runs = ctx.fresh();
     let last = ctx.fresh();
     stmts.push(format!("println(\"run [{done}]\")"));
-    stmts.push(format!("let {runs} = i64:0"));
+    stmts.push(format!("let mut {runs} = i64:0"));
     stmts.push(format!("{runs} <- {done} ~ ({runs} + i64:1)"));
-    stmts.push(format!("let {last} = i64:0"));
+    stmts.push(format!("let mut {last} = i64:0"));
     stmts.push(format!("{last} <- {done}"));
     if reliable {
         st.reliable_ceremonies += 1;
@@ -2088,7 +2090,7 @@ fn gen_runaway_burst(rng: &mut Rng) -> (String, ReactiveStats) {
     let mut stats = ReactiveStats::default();
     let mut stmts: Vec<String> = Vec::new();
     let r = ctx.fresh();
-    stmts.push(format!("let {r} = i64:0"));
+    stmts.push(format!("let mut {r} = i64:0"));
     stmts.push(format!("{r} <- {r} + i64:1"));
     ctx.push(r.clone(), I64);
     stats.runaway = true;

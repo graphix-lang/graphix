@@ -5,4 +5,4 @@
 // emitted an extra trailing [1:-1] on an epoch the interp ends
 // quiet. Agrees once the bottom persists on the value channel.
 // schedule-v1: cap=176 events=1408; in0=i64:3; in0=i64:0; in0=i64:0
-{let v3 = i64:0; {let v5: i64 = select (i64:100 * i64:1) %? in0 {error as _ => i64:-1 / v3, i64 as n => n}; v3 <- in0 ~ v3 + v5}; (v3 + in0)}
+{let mut v3 = i64:0; {let v5: i64 = select (i64:100 * i64:1) %? in0 {error as _ => i64:-1 / v3, i64 as n => n}; v3 <- in0 ~ v3 + v5}; (v3 + in0)}

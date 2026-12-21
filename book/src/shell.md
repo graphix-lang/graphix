@@ -22,9 +22,9 @@ In REPL mode:
   where nothing says otherwise (`let e = []` is `Array<_>`, `let y =
   never()` is `_`). A later statement, on the same line or a later one,
   that would decide it otherwise is refused, naming the binding to
-  annotate: after `let e = []`, `e <- [1]` asks for `let e: Array<i64> =
+  annotate: after `let mut e = []`, `e <- [1]` asks for `let mut e: Array<i64> =
   []`. A function a later statement writes such a binding from is held to
-  its type: after `let y = never()`, `let p = |x| { y <- x; x }` takes
+  its type: after `let mut y = never()`, `let p = |x| { y <- x; x }` takes
   only `_`, so `p(1)` is refused. Lambdas that meet as one type, in an
   array or a select's arms, are one function type whose parameters were
   decided by nothing, so they settle too: after `let fs = [|x| x, |y|
@@ -162,7 +162,7 @@ Graphix programs are reactive dataflow graphs. When you run an expression that p
 For example:
 
 ```graphix
-let count = 0;
+let mut count = 0;
 let timer = sys::time::timer(duration:1.s, true);
 count <- timer ~ (count + 1);
 count
@@ -222,7 +222,7 @@ Any package may claim a type for a custom display
 Anything else prints to stdout. For example, in the REPL:
 
 ```graphix
-〉let count = 0
+〉let mut count = 0
 〉count <- sys::time::timer(duration:1.s, true) ~ count + 1
 〉tui::text::text(&"count is [count]")
 ```

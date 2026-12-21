@@ -352,7 +352,7 @@ async fn settle_rounds_capture_late_prints() {
 /// and holds the code. A counter that ran on would fill the trace.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exit_ends_the_trace_in_its_cycle() {
-    let prog = "{ let n = 0; n <- n + 1; \
+    let prog = "{ let mut n = 0; n <- n + 1; \
                     sys::exit(select n { m if m == 20 => m - 17, _ => never() }); n }";
     let counted: Vec<Value> = (0..=20).map(Value::I64).collect();
     for mode in [Mode::Interp, Mode::Jit] {
@@ -431,7 +431,7 @@ async fn trace_bottom_is_instant_and_empty() {
 /// segments drain.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn trace_d4_injection_contract() {
-    let prelude = "let in0: i64 = 0;\nin0 <- never(0);";
+    let prelude = "let mut in0: i64 = 0;\nin0 <- never(0);";
     let prog = "let result = in0 * i64:2";
     let epochs: &[&[(&str, i64)]] = &[&[("in0", 21)], &[("in0", 5)]];
     let (i, _) = drive_traced(Mode::Interp, prelude, prog, 512, 64, epochs).await;
@@ -461,7 +461,7 @@ async fn trace_d4_injection_contract() {
 /// a pure function of the program's own event stream, in both modes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn trace_runaway_cap_determinism() {
-    let prog = "let x = i64:0;\nx <- x + i64:1;\nlet result = x";
+    let prog = "let mut x = i64:0;\nx <- x + i64:1;\nlet result = x";
     let (i1, _) = drive_traced(Mode::Interp, "", prog, 512, 24, &[]).await;
     let (i2, _) = drive_traced(Mode::Interp, "", prog, 512, 24, &[]).await;
     let (j1, _) = drive_traced(Mode::Jit, "", prog, 512, 24, &[]).await;
@@ -482,7 +482,7 @@ async fn trace_runaway_cap_determinism() {
 /// modes with identical traces.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn trace_eventless_spinner_caps() {
-    let prog = "let x = i64:0;\nx <- x + i64:1;\nlet result = x + (x % i64:0)";
+    let prog = "let mut x = i64:0;\nx <- x + i64:1;\nlet result = x + (x % i64:0)";
     let (i1, _) = drive_traced(Mode::Interp, "", prog, 512, 24, &[]).await;
     let (i2, _) = drive_traced(Mode::Interp, "", prog, 512, 24, &[]).await;
     let (j1, _) = drive_traced(Mode::Jit, "", prog, 512, 24, &[]).await;
@@ -617,9 +617,9 @@ async fn trace_wait_without_start_errors() {
 /// and trip `ActivationBudget` before `trace_wait_idle` is read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn trace_cap_holds_runtime_past_cap() {
-    let prog = "{ let ep = -100; \
+    let prog = "{ let mut ep = -100; \
         ep <- select ep { n if n < 5 => n + 1, _ => never() }; \
-        let in0 = 0; \
+        let mut in0 = 0; \
         in0 <- select ep { \
             3 => 0, \
             5 => { let rec f = |n, acc| select n { 0 => acc, _ => f(9, acc) }; f(3, 0) }, \

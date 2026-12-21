@@ -115,7 +115,7 @@ async fn forked_bind_emission_ids_do_not_collide() -> Result<()> {
 #[tokio::test]
 async fn warm_image_par_dynamic_module_in_collection() -> Result<()> {
     let program = r#"
-        let n = 0;
+        let mut n = 0;
         select n { k if k < 12 => n <- k + 1, _ => never() };
         let app = |x: i64| x + 8;
         let xs = select n % 4 { 0 => [1, 2, 3], 1 => [], 2 => [4, 5], _ => [4, 5, 6] };
@@ -235,12 +235,12 @@ async fn fed_builtin_callback_raise_order_matches_node_walk() -> Result<()> {
             .rt
             .compile(literal!(
                 r#"{
-                    let x = 0;
+                    let mut x = 0;
                     select x { n if n < 4 => x <- x + 1, _ => never() };
                     let f = |a: i64, b: i64| a * 100 + b;
                     let chk = |tag: i64, v: i64| -> Result<i64, `Bad(i64)>
                         select v { 2 => error(`Bad(tag)), v => v };
-                    let seen: Array<i64> = [];
+                    let mut seen: Array<i64> = [];
                     let _ = {
                         catch(e) {
                             let tag = select e.0.error { `Bad(t) => t };
@@ -379,7 +379,7 @@ async fn dropped_failing_inputs_release_fusion_failures() -> Result<()> {
     for i in 0..40 {
         let src = ArcStr::from(
             format_compact!(
-                "{{ let f = |k: i64| {{ let s = 0; s <- k; s + 1 }}; f({i}) }}"
+                "{{ let f = |k: i64| {{ let mut s = 0; s <- k; s + 1 }}; f({i}) }}"
             )
             .as_str(),
         );
@@ -402,7 +402,7 @@ async fn dynamic_module_reload_does_not_grow_bound_kernels() -> Result<()> {
         .rt
         .compile(literal!(
             r#"{
-                let n = 0;
+                let mut n = 0;
                 let st = mod foo dynamic {
                     sig { use opt; val f: fn(x: i64) -> i64 };
                     source "let f = |x: i64| { let y: \[i64, null\] = x; opt::or_default(opt::map(y, |v| v + 7), 0) + [n] }"
@@ -421,7 +421,7 @@ async fn dynamic_module_reload_does_not_grow_bound_kernels() -> Result<()> {
         .rt
         .compile(literal!(
             r#"{
-                let n = 0;
+                let mut n = 0;
                 let st = mod foo2 dynamic {
                     sig { use opt; val f: fn(x: i64) -> i64 };
                     source "let f = |x: i64| { let y: \[i64, null\] = x; opt::or_default(opt::map(y, |v| v + 7), 0) + [n] }"
@@ -561,7 +561,7 @@ async fn standing_bottom_input_does_not_rerun_kernel() -> Result<()> {
                         let s = array::fold(arr, 0, |acc, x| acc + x);
                         select s > 0 {{ true => s, false => k }}
                     }};
-                    let n = 0;
+                    let mut n = 0;
                     select n {{ x if x < 20 => n <- x + 1, _ => never() }};
                     let k: i64 = {k_init};
                     let arr = array::init(64, |i| i);
@@ -739,9 +739,9 @@ async fn bound_callback_collection_reuses_prototype_kernels() -> Result<()> {
             .compile(literal!(
                 r#"
                 let sq = |v: i64| v * v + 1;
-                let k: fn(xs: Array<i64>) -> Array<i64> = |xs: Array<i64>| [0];
-                let xs = [1, 2, 3, 4];
-                let trigger = never<i64>();
+                let mut k: fn(xs: Array<i64>) -> Array<i64> = |xs: Array<i64>| [0];
+                let mut xs = [1, 2, 3, 4];
+                let mut trigger = never<i64>();
                 k <- trigger ~ (|xs: Array<i64>| array::map(xs, |v| (sq(v) + 1) + count(v)));
                 k(xs)
                 "#
@@ -802,7 +802,7 @@ async fn serial_and_task_fusion_stats_match() -> Result<()> {
             r#"{
                 let f = |x: i64| x + 1;
                 let g = |x: i64| { let c = count(x); f(x) + c };
-                let h = |x: i64| { let y = x; y <- x + 1; f(y) };
+                let h = |x: i64| { let mut y = x; y <- x + 1; f(y) };
                 (g(1), g(2), h(3), f(4) + f(5))
             }"#
         ),
@@ -865,7 +865,7 @@ async fn native_refusal_formats_clean_deduped_reasons() -> Result<()> {
         ctx.rt
             .compile(literal!(
                 r#"{
-                    let g = |x: i64| { let y = 0; y <- x; y };
+                    let g = |x: i64| { let mut y = 0; y <- x; y };
                     let f = |x: i64| #[native] (g(x) + 1);
                     f(1)
                 }"#
@@ -913,9 +913,9 @@ async fn native_refusal_formats_clean_deduped_reasons() -> Result<()> {
 async fn mut_ref_chain_compiles_cleanly() -> Result<()> {
     let depth = 400usize;
     let mut src: LPooled<String> = LPooled::take();
-    src.push_str("{\n  let x0 = 0;\n");
+    src.push_str("{\n  let mut x0 = 0;\n");
     for i in 1..=depth {
-        let _ = writeln!(src, "  let x{i} = &mut x{};", i - 1);
+        let _ = writeln!(src, "  let mut x{i} = &mut x{};", i - 1);
     }
     let _ = writeln!(src, "  let _ = x{depth};\n  x0\n}}");
     let (tx, mut rx) = mpsc::channel(16);
@@ -1018,7 +1018,7 @@ run!(
             let g = |y: i64| x + y;
             h(g)
         };
-        let h_dyn: fn(fn(i64) -> i64) -> i64 = never();
+        let mut h_dyn: fn(fn(i64) -> i64) -> i64 = never();
         let r1 = mk(1000, h_dyn);
         let hof = {
             let x = 500;
@@ -1039,7 +1039,7 @@ run!(
             let f = |y: i64| x + y;
             k(f)
         };
-        let h_dyn: fn(fn(i64) -> i64, fn(i64) -> i64, fn(i64) -> i64) -> i64 = never();
+        let mut h_dyn: fn(fn(i64) -> i64, fn(i64) -> i64, fn(i64) -> i64) -> i64 = never();
         let hof = |f: fn(i64) -> i64, g: fn(i64) -> i64, k: fn(i64) -> i64|
             #[native] (f(1) * 100 + g(1) * 10 + k(1));
         let r1 = mk(10, |a| { let a1 = a; mk(100, |b| { let b1 = b; h_dyn(a1, a1, b1) }) });
@@ -1064,7 +1064,7 @@ async fn reused_kernel_shadowed_captures_reuses_and_wires_correctly() -> Result<
         .await?;
     let _d1 = ctx
         .rt
-        .compile(literal!("let h_dyn: fn(fn(i64) -> i64) -> i64 = never()"))
+        .compile(literal!("let mut h_dyn: fn(fn(i64) -> i64) -> i64 = never()"))
         .await?;
     let _r1 = ctx.rt.compile(literal!("let r1 = mk(1000, h_dyn)")).await?;
     let _hof = ctx
@@ -1108,7 +1108,7 @@ run!(
             };
             h(g)
         };
-        let h_dyn: fn(fn(i64) -> bool) -> bool = never();
+        let mut h_dyn: fn(fn(i64) -> bool) -> bool = never();
         let hof = |p: fn(i64) -> bool| #[native] p(42);
         let r1 = mk(0, h_dyn);
         let r2 = mk("hi", h_dyn);
@@ -1130,7 +1130,7 @@ run!(
                 false => select a.0 == b.0 { true => `Equal, false => `Greater }
             }
         };
-        let step = 0;
+        let mut step = 0;
         step <- select step { 0 => 1, _ => never() };
         let xs = array::init(80, |i| (RevKey(i + step), i + step));
         let m = array::fold(xs, {}, |acc, kv| map::insert(acc, kv.0, kv.1));
@@ -1189,7 +1189,7 @@ async fn share_reuse_with_attr_census_does_not_strand_bodyless_kernels() -> Resu
             let h = |y: i64| k + y;
             run(h)
         };
-        let xs = [1];
+        let mut xs = [1];
         let ys = mk(10, |h| {
             let h1 = h;
             array::map(xs, |x| {
@@ -1307,7 +1307,7 @@ async fn warm_fused_kernel_forks_on_cycle_zero_and_materialize_bumps_rebuilds()
         let g1 = |x: i64| { let c = count(x); x + c };
         let g2 = |x: i64| { let c = count(x); x * 2 + c };
         let add = |a: i64, b: i64| a + b;
-        let k = 0;
+        let mut k = 0;
         let r = add(g1(k), g2(k));
         k <- r ~ select k { n if n < 4 => n + 1, _ => never() };
         r
@@ -1334,7 +1334,7 @@ async fn warm_fused_kernel_forks_on_cycle_zero_and_materialize_bumps_rebuilds()
     let program2 = r#"
         let c1 = || { let _ = count(0); 10 };
         let id = |x: i64| x;
-        let tick = 0;
+        let mut tick = 0;
         let dyn_f = select tick { 0 => never(), _ => id };
         let r = (
             select tick { 0 => 0, 1 => 0, _ => c1() },

@@ -647,7 +647,7 @@ fn collect_lambda_writes(
         }
     }
     if !fallbacks.is_empty() {
-        for &id in ctx.connect_targets.iter() {
+        for &id in ctx.mut_binds.iter() {
             if let Some(b) = ctx.env.by_id.get(&id)
                 && fallbacks.contains(crate::mod_root(&b.scope))
             {
@@ -740,7 +740,7 @@ pub(super) fn plan_machines(graph: &StaticCallGraph<'_>, ctx: &CompileCtx) {
                     let mut scopes: LPooled<AHashSet<&str>> = LPooled::take();
                     let any_unknown = closures.iter().any(|cl| cl.all || cl.refs);
                     if any_unknown {
-                        for &id in ctx.connect_targets.iter() {
+                        for &id in ctx.mut_binds.iter() {
                             if let Some(b) = ctx.env.by_id.get(&id) {
                                 scopes.insert(crate::mod_root(&b.scope));
                             }

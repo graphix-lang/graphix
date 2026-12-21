@@ -21,7 +21,7 @@ run!(checked0, CHECKED0, is(Value::I64(4)); FuseExpect::Jit);
 
 const CHECKED_DIV0: &str = r#"
 {
-    let res = never();
+    let mut res = never();
     catch(e) select (e.0).error {
         `ArithError(s) => res <- s
     };
@@ -120,7 +120,7 @@ run!(
 // invocation's queue and the handler counts it.
 const CATCH_ARRAY_INDEX_FUSED: &str = r#"
 {
-    let caught = never();
+    let mut caught = never();
     catch(e) caught <- e ~ 1;
     let a = [10, 20, 30];
     let v = #[native] (a[5]? * 2);
@@ -149,8 +149,8 @@ run!(catch1, CATCH1, is(Value::I64(3)); FuseExpect::Jit);
 const CATCH4: &str = r#"
 {
     let a = [0, 1, 2, 3, 4, 5];
-    let err0: Error<ErrChain<[`ArithError(string), `ArrayIndexError(string)]>> = never();
-    let err1: Error<ErrChain<[`ArithError(string), `ArrayIndexError(string)]>> = never();
+    let mut err0: Error<ErrChain<[`ArithError(string), `ArrayIndexError(string)]>> = never();
+    let mut err1: Error<ErrChain<[`ArithError(string), `ArrayIndexError(string)]>> = never();
     catch(e) err0 <- e;
     catch(e) select (e.0).error {
        `ArithError(_) => err1 <- e,
@@ -295,7 +295,7 @@ run!(dyncall_pending_hof_slot, DYNCALL_PENDING_HOF_SLOT, |v: Result<&Value>| {
 // A handler-ful `?` that succeeds inside a fusable region fuses.
 const QOP_HANDLER_DELIVER: &str = r#"
 {
-  let caught = i64:0;
+  let mut caught = i64:0;
   catch(e) caught <- e ~ i64:1;
   let a = [i64:10, i64:20];
   #[native] (a[i64:0]? + i64:100)
@@ -324,7 +324,7 @@ run!(error_arm_lambda_return, ERROR_ARM_LAMBDA_RETURN, |v: Result<&Value>| {
 const CATCH_POSITIONAL: &str = r#"
 {
     let a = [1, 2, 3];
-    let tag = "";
+    let mut tag = "";
     let above = (i64:0 /? i64:0)?;
     catch(e) tag <- select (e.0).error { `ArrayIndexError(_) => "index" };
     let below = a[10]?;
@@ -341,7 +341,7 @@ run!(catch_positional, CATCH_POSITIONAL, |v: Result<&Value>| matches!(
 const CATCH_BLOCK_SCOPE: &str = r#"
 {
     let a = [1];
-    let tag = "";
+    let mut tag = "";
     let inner = {
         catch(e) tag <- select (e.0).error { `ArrayIndexError(_) => "index" };
         any(a[5]?, 0)
@@ -360,7 +360,7 @@ run!(catch_block_scope, CATCH_BLOCK_SCOPE, |v: Result<&Value>| matches!(
 // lambda's inferred throws.
 const CATCH_IN_LAMBDA_THROWS: &str = r#"
 {
-    let err0: Error<Any> = never();
+    let mut err0: Error<Any> = never();
     let f = |i: i64| {
         catch(e) err0 <- e;
         let a = [1, 2, 3];
@@ -398,7 +398,7 @@ async fn catch_repl_cross_input(mode: Mode) -> Result<()> {
     let got = super::delivery::input_updates(
         &[],
         &[
-            "let tag = \"\"",
+            "let mut tag = \"\"",
             "catch(e: Error<ErrChain<`ArrayIndexError(string)>>) tag <- e ~ \"caught\"",
             "let a = [1]",
             "a[9]?",
@@ -417,8 +417,8 @@ modes!(catch_repl_cross_input);
 /// A raise is stored, in its handler's root or another's: a reader
 /// the handler enters after the raise reads it.
 const CATCH_READER_ENTERED_AFTER_THE_RAISE: &str = r#"{
-    let seen = false;
-    let out = "";
+    let mut seen = false;
+    let mut out = "";
     let r = {
         catch(e) {
             seen <- e ~ true;
@@ -440,8 +440,8 @@ async fn catch_repl_reader_entered_after_the_raise(mode: Mode) -> Result<()> {
     let got = super::delivery::input_updates(
         &[],
         &[
-            "let seen = false",
-            "let out = \"\"",
+            "let mut seen = false",
+            "let mut out = \"\"",
             "catch(e: Error<ErrChain<`Boom>>) { \
                seen <- e ~ true; \
                out <- select seen { true => seen ~ \"[e.0.error]\", false => never() } \
@@ -463,7 +463,7 @@ modes!(catch_repl_reader_entered_after_the_raise);
 // none: nothing raised leaves the binder bottom, and its reads stand.
 run!(
     catch_annotated_binder_read_with_nothing_raised,
-    "{ let out = \"\"; catch(e: Error<ErrChain<`Boom>>) out <- \"[e.0.error]\"; 1 }",
+    "{ let mut out = \"\"; catch(e: Error<ErrChain<`Boom>>) out <- \"[e.0.error]\"; 1 }",
     is(Value::I64(1));
     FuseExpect::None
 );
@@ -475,7 +475,7 @@ async fn catch_repl_reader_through_a_typedef(mode: Mode) -> Result<()> {
         &[],
         &[
             "type E = Error<ErrChain<`Boom>>",
-            "let out = \"\"",
+            "let mut out = \"\"",
             "catch(e: E) out <- e ~ \"[e.0.error]\"",
             "error(`Boom)?",
             "select out { \"\" => never(\"\"), s => s }",
@@ -497,7 +497,7 @@ const CATCH_PER_ACTIVATION: &str = r#"
     let rec f = |n: i64| -> i64 select n {
         0 => 0,
         _ => {
-            let hit = never();
+            let mut hit = never();
             catch(e) hit <- e ~ n;
             error(`Boom)?;
             hit + f(n - 1)
@@ -512,10 +512,10 @@ run!(catch_per_activation, CATCH_PER_ACTIVATION, is(Value::I64(6)); FuseExpect::
 // A callee's handler covers the callee's body only.
 const CATCH_IN_CALLEE_STAYS_IN_CALLEE: &str = r#"
 {
-    let outer = never();
+    let mut outer = never();
     catch(e) outer <- e ~ 1;
     let g = || {
-        let inner = never();
+        let mut inner = never();
         catch(e) inner <- e ~ 10;
         error(`A)?;
         inner
@@ -531,7 +531,7 @@ run!(catch_in_callee_stays_in_callee, CATCH_IN_CALLEE_STAYS_IN_CALLEE, is(Value:
 // A `?` in a body that installs no handler reaches the caller's.
 const CATCH_THROUGH_CALL: &str = r#"
 {
-    let caught = never();
+    let mut caught = never();
     catch(e) caught <- e ~ 1;
     let f = |x: i64| -> i64 {
         error(`A)?;
@@ -552,8 +552,8 @@ const CATCH_IN_INLINE_CALLBACK_PER_INSTANCE: &str = r#"
     let g = |a: Array<[i64, Error<`E(string)>]>| -> Array<i64> #[native] array::map(a, h);
     let a1: Array<[i64, Error<`E(string)>]> = [1, error(`E("one"))];
     let a2: Array<[i64, Error<`E(string)>]> = [2, error(`E("two"))];
-    let got1 = never();
-    let got2 = never();
+    let mut got1 = never();
+    let mut got2 = never();
     { catch(e) got1 <- e ~ "h1"; g(a1) };
     { catch(e) got2 <- e ~ "h2"; g(a2) };
     (got1, got2)
@@ -571,7 +571,7 @@ run!(
 // failure.
 #[tokio::test]
 async fn catch_connect_union_mismatch_is_an_error() -> Result<()> {
-    let src = "{let err1: Error<ErrChain<[`ArithError(string)]>> = never(); \
+    let src = "{let mut err1: Error<ErrChain<[`ArithError(string)]>> = never(); \
                catch(e) err1 <- e; error(`B)?; 1}";
     let r = tokio::time::timeout(
         graphix_package_core::testing::HANG_GUARD,
@@ -593,7 +593,7 @@ run!(
     annotated_catch_binder_is_the_type_written,
     r#"{
   let a = [1, 2, 3];
-  let out = "";
+  let mut out = "";
   catch(e: Error<ErrChain<[`ArrayIndexError(string), `Other]>>)
     out <- select e.0.error { `Other => "other", `ArrayIndexError(s) => s };
   a[15]?;
@@ -618,7 +618,7 @@ run!(catch_ascription_rethrow_no_throw, CATCH_ASCRIPTION_RETHROW_NO_THROW, |v: R
 // An ascribed rethrow still delivers to the enclosing catch.
 const CATCH_ASCRIPTION_RETHROW: &str = r#"
 {
-  let caught = never();
+  let mut caught = never();
   catch(e) caught <- e ~ 1;
   {
     catch(e: Error<Any>) e?;
@@ -655,7 +655,7 @@ async fn catch_ascription_too_narrow_is_an_error() -> Result<()> {
 const ARM_INPUT_RAISE_DELIVERS: &str = r#"
 {
   let x = array::iter([1, 2, 3, 4]);
-  let n = 0;
+  let mut n = 0;
   let v = { catch(e) n <- e ~ n + 1; select x { 2 => error(`E(x))?, _ => x } };
   select count(x) { 4 => n, _ => never() }
 }
@@ -666,7 +666,7 @@ run!(arm_input_raise_delivers, ARM_INPUT_RAISE_DELIVERS, is(Value::I64(1)); Fuse
 const ARM_INPUT_RAISE_NATIVE: &str = r#"
 {
   let x = array::iter([1, 2, 3, 4]);
-  let n = 0;
+  let mut n = 0;
   let v: i64 = { catch(e) n <- e ~ n + 1; #[native] select x { 2 => error(`E(x))?, _ => x } };
   select count(x) { 4 => n, _ => never() }
 }
@@ -677,7 +677,7 @@ run!(arm_input_raise_fuses, ARM_INPUT_RAISE_NATIVE, is(Value::I64(1)); FuseExpec
 // The same select in a function body fuses in the instance.
 const ARM_INPUT_RAISE_IN_A_BODY: &str = r#"
 {
-  let n = 0;
+  let mut n = 0;
   let f = |x: i64| { catch(e) n <- e ~ n + 1; #[native] select x { 2 => error(`E(x))?, _ => x } };
   let x = array::iter([1, 2, 3, 4]);
   let v = f(x);
@@ -703,7 +703,7 @@ run!(or_never_null, OR_NEVER_NULL, |v: Result<&Value>| {
 // handler's one arm select proves that is the whole error type.
 const QOP_NULL_RAISES: &str = r#"
 {
-    let res = never();
+    let mut res = never();
     catch(e) select (e.0).error {
         `NullError(s) => res <- s
     };
@@ -720,7 +720,7 @@ run!(qop_null_raises, QOP_NULL_RAISES, |v: Result<&Value>| {
 
 const QOP_NULL_PASSES: &str = r#"
 {
-    let caught = never();
+    let mut caught = never();
     catch(e) caught <- e ~ 1;
     let x: [i64, null] = 41;
     x? + 1
@@ -776,7 +776,7 @@ run!(qop_in_postfix_chain, QOP_IN_POSTFIX_CHAIN, |v: Result<&Value>| {
 const BUILTIN_CALLBACK_RAISES_TO_CALLER: &str = r#"
 {
   let c = array::iter([1, 2, 3]);
-  let r: [`Caught, null] = null;
+  let mut r: [`Caught, null] = null;
   { catch(e) r <- e ~ `Caught; filter(c, |v| select v { 2 => error(v ~ `Boom)?, _ => true }) };
   any(r$, sys::time::timer(duration:0.2s, false) ~ `Timeout)
 }
@@ -788,7 +788,7 @@ run!(builtin_callback_raises_to_caller, BUILTIN_CALLBACK_RAISES_TO_CALLER, print
 // cycle, the second the next, from forked siblings as from serial ones.
 const TWO_RAISES_ONE_HANDLER: &str = r#"
 {
-  let n = 0;
+  let mut n = 0;
   let r = { catch(e) n <- e ~ n + 1; (error(`A)?, error(`B)?) };
   select n { 2 => true, _ => never() }
 }
@@ -805,7 +805,7 @@ run!(two_raises_one_handler, TWO_RAISES_ONE_HANDLER, |v: Result<&Value>| {
 run!(raise_wraps_a_chain_lookalike, r#"
 {
     let f = |x: i64| x * 2 + 1;
-    let r = never();
+    let mut r = never();
     {
         catch(e) r <- (f((e.0).error.cause) + f((e.0).error.pos), (e.0).cause);
         error({cause: 1, error: 20, ori: 3, pos: 4})?
@@ -820,7 +820,7 @@ run!(
     raise_wraps_a_struct_that_fits_a_chain,
     r#"
 {
-    let o = never();
+    let mut o = never();
     let ori = {parent: null, source: `Vfs("x"), text: "t"};
     let pos = {line: i32:7, column: i32:9};
     {
@@ -843,7 +843,7 @@ run!(
     raise_extends_an_annotated_errchain,
     r#"
 {
-    let o = never();
+    let mut o = never();
     let ori = {parent: null, source: `Vfs("x"), text: "t"};
     let pos = {line: i32:7, column: i32:9};
     let c: ErrChain<i64> = {cause: null, error: 20, ori, pos};
@@ -868,7 +868,7 @@ run!(
     r#"
 {
     let h = |r: Result<i64, 'e>| r?;
-    let g = never();
+    let mut g = never();
     let x: Result<i64, {cause: i64, error: string, ori: bool, pos: null}> =
         error({cause: 5, error: "e", ori: true, pos: null});
     {
@@ -885,12 +885,12 @@ run!(
     raise_extends_a_union_of_chains,
     r#"
 {
-    let m = never();
-    let a: [ErrChain<`A>, null] = never();
-    let b: [ErrChain<`B>, null] = never();
+    let mut m = never();
+    let mut a: [ErrChain<`A>, null] = never();
+    let mut b: [ErrChain<`B>, null] = never();
     { catch(e) a <- e.0; error(`A)? };
     { catch(e) b <- e.0; error(`B)? };
-    let n = 0;
+    let mut n = 0;
     n <- a ~ 1;
     {
         catch(e) m <- select (e.0).error { `A => "a", `B => "b" };
@@ -906,7 +906,7 @@ run!(
     raise_wraps_an_array_of_a_chains_form,
     r#"
 {
-    let out = never();
+    let mut out = never();
     {
         catch(e) out <- select (e.0).error {
             [] => "empty",
@@ -935,7 +935,7 @@ const CALLBACK_THROWS_REACH_THE_CALLERS_CATCH: &str = r#"
 {
     let h = |f: fn(x: i64) -> i64 throws 'e, x: i64| f(x);
     let g = |x: i64| -> i64 select x { 0 => error(`Boom)?, x => x };
-    let c: i64 = never();
+    let mut c: i64 = never();
     catch(e) c <- e;
     h(g, 0);
     c
@@ -953,7 +953,7 @@ run!(
 const CALLBACK_THROWS_REACH_AN_INNER_CATCH: &str = r#"
 {
     let h = |f: fn(x: i64) -> i64 throws 'e, x: i64| {
-        let caught: bool = never();
+        let mut caught: bool = never();
         catch(e) caught <- e;
         f(x);
         caught
@@ -973,7 +973,7 @@ run!(
 const GENERIC_ERROR_RAISES: &str = r#"
 {
     let must = |r: Result<i64, 'e>| -> i64 r?;
-    let caught: Error<ErrChain<`Neg>> = never();
+    let mut caught: Error<ErrChain<`Neg>> = never();
     catch(e) caught <- e;
     must(error(`Neg));
     caught
@@ -991,12 +991,12 @@ const GENERIC_RERAISE_KEEPS_THE_CHAIN: &str = r#"
     let must = |r: Result<i64, ErrChain<'e>>| -> i64 r?;
     let inner = |x: i64| -> i64 select x { 0 => error(`Zero)?, x => x };
     let relay = |x: i64| -> [i64, Error<ErrChain<`Zero>>] {
-        let r: [i64, Error<ErrChain<`Zero>>] = never();
+        let mut r: [i64, Error<ErrChain<`Zero>>] = never();
         catch(e) r <- e;
         r <- inner(x);
         r
     };
-    let caught: Error<ErrChain<`Zero>> = never();
+    let mut caught: Error<ErrChain<`Zero>> = never();
     catch(e) caught <- e;
     must(relay(0));
     caught
@@ -1018,12 +1018,12 @@ run!(
     let must = |r: Result<i64, ErrChain<'e>>| -> i64 r?;
     let inner = |x: i64| -> i64 select x { 0 => error(`Zero)?, x => x };
     let relay = |x: i64| -> [i64, Error<ErrChain<`Zero>>] {
-        let r: [i64, Error<ErrChain<`Zero>>] = never();
+        let mut r: [i64, Error<ErrChain<`Zero>>] = never();
         catch(e) r <- e;
         r <- inner(x);
         r
     };
-    let out = never();
+    let mut out = never();
     catch(e) out <- select e.0.error { `Zero => "zero" };
     must(relay(0));
     out
@@ -1039,12 +1039,12 @@ run!(
     let must = |r: Result<i64, 'e>| -> i64 r?;
     let inner = |x: i64| -> i64 select x { 0 => error(`Zero)?, x => x };
     let relay = |x: i64| -> [i64, Error<ErrChain<`Zero>>] {
-        let r: [i64, Error<ErrChain<`Zero>>] = never();
+        let mut r: [i64, Error<ErrChain<`Zero>>] = never();
         catch(e) r <- e;
         r <- inner(x);
         r
     };
-    let out: ErrChain<`Zero> = never();
+    let mut out: ErrChain<`Zero> = never();
     catch(e) out <- e.0.error;
     must(relay(0));
     select out.error { `Zero => "zero" }
@@ -1057,7 +1057,7 @@ run!(
 run!(
     chain_error_over_a_declared_variable_is_parametric,
     r#"{
-    let f = |x: 'a| -> 'a { let r: 'a = never(); catch(e) r <- e ~ e.0.error; error(x)?; r };
+    let f = |x: 'a| -> 'a { let mut r: 'a = never(); catch(e) r <- e ~ e.0.error; error(x)?; r };
     f(1)
 }"#,
     prints("i64:1");
@@ -1066,7 +1066,7 @@ run!(
 run!(
     chain_error_over_a_variable_no_chain_meets,
     r#"{
-    let f = 'a: Number |x: 'a| -> 'a { let r: 'a = never(); catch(e) r <- e ~ e.0.error; error(x)?; r };
+    let f = 'a: Number |x: 'a| -> 'a { let mut r: 'a = never(); catch(e) r <- e ~ e.0.error; error(x)?; r };
     f(1)
 }"#,
     prints("i64:1");
@@ -1078,7 +1078,7 @@ run!(
     raise_of_a_chain_shaped_struct_over_variables_wraps,
     r#"{
     let relay = |x: {cause: 'c, error: 'a, ori: 'o, pos: 'p}| -> ['c, null] {
-        let r: ['c, null] = never();
+        let mut r: ['c, null] = never();
         catch(e) r <- e ~ e.0.error.cause;
         error(x)?;
         r
@@ -1096,7 +1096,7 @@ run!(
     |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if s == "B"),
     "/test.gx" => r#"
         let result = {
-          let out = never();
+          let mut out = never();
           let saved: Error<ErrChain<`A>> = never();
           let r = { catch(e) out <- select (e.0).error { `A => "A", `B => "B" }; saved?; error(`B)? };
           out
@@ -1110,7 +1110,7 @@ run!(
     "/test.gx" => r#"
         mod m;
         let result = {
-          let out = never();
+          let mut out = never();
           let saved = m::g(1);
           let r = { catch(e) out <- select (e.0).error { `A => "A", `B => "B" }; saved?; error(`B)? };
           out
@@ -1128,7 +1128,7 @@ run!(
     "/test.gx" => r#"
         let f = |x: ['a, null]| x$;
         let g = |x: ['a, null]| x?;
-        let out = never();
+        let mut out = never();
         let r = { catch(e) out <- e ~ ((f(3), f(error(`E)), g(4)), (e.0).error); g(null) };
         let result = out
     "#
@@ -1141,10 +1141,10 @@ run!(
     |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if s == "`A null"),
     "/test.gx" => r#"
         type MyChain = ErrChain<`A>;
-        let saved: Error<MyChain> = never();
+        let mut saved: Error<MyChain> = never();
         let r = { catch(e) saved <- e; error(`A)? };
         let p: [`B, MyChain] = saved.0;
-        let out = never();
+        let mut out = never();
         let u = { catch(e) out <- e.0; error(p)? };
         let result = select out.error {
             `B => "B",
@@ -1161,7 +1161,7 @@ run!(
     "/test.gx" => r#"
         let x: [i64, null] = null;
         let s = { a: 1, b: x };
-        let out = never();
+        let mut out = never();
         let r = {
           catch(e) out <- (e.0).error == `NullError("(s.b)");
           let v = (
@@ -1177,7 +1177,7 @@ run!(
 // The name of core's error chain is core's alone.
 run!(a_shadowing_type_named_errchain_is_refused, r#"{
   type ErrChain<'a> = {cause: i64, error: 'a, ori: i64, pos: string};
-  let r = never();
+  let mut r = never();
   { catch(e) r <- e.0; error(`A(1))? };
   r.ori + 1
 }"#, refused("ErrChain is the name of core's error chain: no other type may take it"); FuseExpect::None);
@@ -1220,9 +1220,9 @@ async fn catch_without_binder_warns(mode: Mode) -> Result<()> {
     .await?;
     let mut message: LPooled<String> = LPooled::take();
     for source in [
-        literal!("{ let failed = false; catch(e) failed <- true; 1 }"),
+        literal!("{ let mut failed = false; catch(e) failed <- true; 1 }"),
         literal!(
-            "{ let failed = false; catch(e) { let f = |e| e; failed <- f(true) }; 1 }"
+            "{ let mut failed = false; catch(e) { let f = |e| e; failed <- f(true) }; 1 }"
         ),
     ] {
         for result in [
@@ -1239,9 +1239,9 @@ async fn catch_without_binder_warns(mode: Mode) -> Result<()> {
         }
     }
     for source in [
-        literal!("{ let failed = false; catch(e) failed <- e ~ true; 1 }"),
+        literal!("{ let mut failed = false; catch(e) failed <- e ~ true; 1 }"),
         literal!(
-            "{ let failed = false; catch(e) { let f = |v| e ~ v; failed <- f(true) }; 1 }"
+            "{ let mut failed = false; catch(e) { let f = |v| e ~ v; failed <- f(true) }; 1 }"
         ),
     ] {
         ctx.rt.check(Load::Text(source.clone()), None).await?;
@@ -1326,8 +1326,8 @@ run!(
 run!(
     a_catch_asleep_with_raises_in_flight_lets_its_step_pass,
     r#"{
-        let t = 0;
-        let n = 0;
+        let mut t = 0;
+        let mut n = 0;
         t <- select t { t if t < 14 => t + 1, _ => never() };
         let g = |k: i64| -> i64 select t {
             t if (t % 3 == 1) || (t >= 7) => {
@@ -1338,7 +1338,7 @@ run!(
             },
             _ => never()
         };
-        let done = 0;
+        let mut done = 0;
         let s = seq { let v = g(0); done <- v };
         select done { 12 => n, _ => never() }
     }"#,
@@ -1353,8 +1353,8 @@ run!(
 run!(
     a_handler_never_hears_a_raise_given_up,
     r#"{
-        let t = 0;
-        let heard = 0;
+        let mut t = 0;
+        let mut heard = 0;
         t <- select t { t if t < 14 => t + 1, _ => never() };
         let g = |k: i64| -> i64 select t {
             t if t != 2 => {
@@ -1368,7 +1368,7 @@ run!(
             },
             _ => never()
         };
-        let done = 0;
+        let mut done = 0;
         let s = seq { let v = g(0); done <- v };
         select done { 12 => heard, _ => never() }
     }"#,
@@ -1384,10 +1384,10 @@ run!(
 run!(
     a_raise_given_up_stands_in_the_binder,
     r#"{
-        let t = 0;
+        let mut t = 0;
         t <- select t { t if t < 8 => t + 1, _ => never() };
-        let heard = 0;
-        let seen = 0;
+        let mut heard = 0;
+        let mut seen = 0;
         select t {
             t if t != 2 => {
                 catch(e) {
@@ -1414,10 +1414,10 @@ run!(
 run!(
     a_raise_given_up_is_an_event_to_no_reader,
     r#"{
-        let t = 0;
+        let mut t = 0;
         t <- select t { t if t < 8 => t + 1, _ => never() };
-        let seen = 0;
-        let events = 0;
+        let mut seen = 0;
+        let mut events = 0;
         select t {
             t if t != 2 => {
                 catch(e) {
@@ -1445,9 +1445,9 @@ run!(
 run!(
     a_raise_given_up_reads_alike_fused,
     r#"{
-        let t = 0;
+        let mut t = 0;
         t <- select t { t if t < 8 => t + 1, _ => never() };
-        let seen = 0;
+        let mut seen = 0;
         select t {
             t if t != 2 => {
                 catch(e) {
@@ -1474,16 +1474,16 @@ run!(
 run!(
     a_raise_given_up_rethrows_and_writes_nothing,
     r#"{
-        let t = 0;
+        let mut t = 0;
         t <- select t { t if t < 8 => t + 1, _ => never() };
-        let outer = 0;
-        let last = 0;
+        let mut outer = 0;
+        let mut last = 0;
         catch(o) outer <- o ~ outer * 10 + select o.0.error { `R(k) => k };
         select t {
             t if t != 2 => {
                 catch(e) {
                     let n = select e.0.error { `R(k) => k };
-                    let w = 0;
+                    let mut w = 0;
                     w <- n;
                     last <- t ~ w * 10 + n;
                     e?
@@ -1508,7 +1508,7 @@ run!(
     a_write_hint_names_a_writable_type,
     r#"{
     type Box<'a> = Abstract<'a>;
-    let b: Box<i64> = Box(1);
+    let mut b: Box<i64> = Box(1);
     b <- Box("s");
     0
 }"#,
@@ -1520,7 +1520,7 @@ run!(
     r#"{
     type Box<'a> = Abstract<'a>;
     let t = sys::time::timer(duration:10.ms, false);
-    let b: Box<[i64, string]> = Box(1);
+    let mut b: Box<[i64, string]> = Box(1);
     b <- t ~ Box("s");
     select b.0 { string as s => s, _ => never() }
 }"#,
@@ -1736,7 +1736,7 @@ fn two_raised_cells_beside_named_tags(n: usize, arms: &str) -> String {
         &format!(
             "let f = 'a: Any, 'b: Any |p: Q<'a, 'b>| p?;\n\
              let s: Q<`A, `B> = error(`R(`B));\n\
-             let caught = never();\n\
+             let mut caught = never();\n\
              let r = {{ catch(e) caught <- select e.0.error {{ {arms} }}; f(s) }};\n\
              caught"
         ),
@@ -1791,7 +1791,7 @@ run!(
   let f = |rows: Array<Row>, sel: i64, run: [`A, `B]| {
     let current = opt::map(selected(rows, sel), |r| r.install);
     let lca = select current { null as _ => null, d => d.local_ca };
-    let req = never();
+    let mut req = never();
     req <- select run { x@ `A => { cfg: (x ~ lca)$.cfg$, k: 1 }, _ => never() };
     req
   };
@@ -1877,7 +1877,7 @@ run!(
 // stands between its binder and the `?`.
 run!(
     a_rethrow_in_a_handler_nothing_raises_to_raises_nothing,
-    "{ let err0: Error<ErrChain<`A(string)>> = never(); \
+    "{ let mut err0: Error<ErrChain<`A(string)>> = never(); \
        catch(e) err0 <- e; catch(e) e?; 10 }",
     is(Value::I64(10));
     FuseExpect::None
@@ -1885,8 +1885,8 @@ run!(
 
 run!(
     a_rethrow_in_a_handler_nothing_raises_to_read_through_a_block_raises_nothing,
-    "{ let err0: Error<ErrChain<[`ArithError(string), `ArrayIndexError(string)]>> = never(); \
-       let err1: Error<ErrChain<[`ArithError(string), `ArrayIndexError(string)]>> = never(); \
+    "{ let mut err0: Error<ErrChain<[`ArithError(string), `ArrayIndexError(string)]>> = never(); \
+       let mut err1: Error<ErrChain<[`ArithError(string), `ArrayIndexError(string)]>> = never(); \
        catch(e) err0 <- e; \
        catch(e) select ({ let t = e; t }).0.error { `ArithError(_) => err1 <- e, _ => e? }; \
        10 }",
@@ -1898,7 +1898,7 @@ run!(
     labeled_call_through_a_field_raises_to_its_catch,
     r#"{
     let s = {f: |#a = 1, x: Result<i64, `E>| x? + a};
-    let seen = never();
+    let mut seen = never();
     catch(e) seen <- e.0.error;
     s.f(#a: 2, error(`E));
     seen
@@ -1913,7 +1913,7 @@ run!(
 run!(
     a_seq_in_a_function_called_under_a_handler_nothing_raises_to_builds,
     "{ let inner = |x: i64| -> i64 seq let a = x { a + 1 }; \
-       let relay = |x: i64| { let r = 0; catch(e) r <- e; inner(x) }; relay(1) }",
+       let relay = |x: i64| { let mut r = 0; catch(e) r <- e; inner(x) }; relay(1) }",
     is(Value::I64(2))
 );
 
@@ -1936,7 +1936,7 @@ run!(
     a_raise_of_a_generic_parameter_is_in_the_scheme_a_use_copies,
     "{ let h = |f: fn(x: i64) -> i64 throws 'e, x: i64| f(x); \
        let g = |x| -> i64 select x { 0 => error(x)?, x => x }; \
-       let n = 0; catch(e) n <- e ~ n + 1; \
+       let mut n = 0; catch(e) n <- e ~ n + 1; \
        let a = h(g, 5); h(g, 0); select n { 1 => (a, n), _ => never() } }",
     prints("[i64:5, i64:1]")
 );
@@ -1946,7 +1946,7 @@ run!(
     r#"{
     let a = [0, 1, 2, 3, 4, 5];
     let r1 = {
-        let err0: Error<ErrChain<[`ArithError(string), `ArrayIndexError(string)]>> = never();
+        let mut err0: Error<ErrChain<[`ArithError(string), `ArrayIndexError(string)]>> = never();
         catch(e) err0 <- e;
         catch(e) select (|p: i64| (|q: i64| e.0.error)(0))(0) {
             `ArithError(_) => 1,
@@ -1957,7 +1957,7 @@ run!(
         count(err0)
     };
     let r2 = {
-        let err0: Error<ErrChain<[`ArithError(string), `ArrayIndexError(string)]>> = never();
+        let mut err0: Error<ErrChain<[`ArithError(string), `ArrayIndexError(string)]>> = never();
         catch(e) err0 <- e;
         catch(e) select (|p: i64| (|q: i64| e.0.error)(0))(0) {
             `ArithError(_) => 1,
@@ -1977,7 +1977,7 @@ run!(
     qop_open_tvar_callback_in_error_union_joins_later_error_payload,
     r#"{
         let mk = |y: 'a, f: fn(v: ['a, Error<`A>]) -> i64 throws 'e| f(y);
-        let x = never();
+        let mut x = never();
         let r = {
             catch(e) select e.0.error { `A => 0 };
             mk(x, |v| { v?; 1 })
@@ -1993,7 +1993,7 @@ run!(
     qop_open_tvar_in_error_union_joins_later_error_payload,
     r#"{
         let mk = |y: 'a| -> ['a, Error<`A>] y;
-        let x = never();
+        let mut x = never();
         let v = mk(x);
         let r = {
             catch(e) select e.0.error { `A => 0 };
@@ -2010,7 +2010,7 @@ run!(
     qop_deferred_strip_on_rigid_tvar_in_error_union_needs_no_error,
     r#"{
         let f = |x: 'a| {
-            let v = never();
+            let mut v = never();
             v <- error(`A);
             v <- x;
             v?
@@ -2030,7 +2030,7 @@ run!(
     r#"{
         type Id<'a> = 'a;
         let f = |x: Id<'a>| {
-            let v = never();
+            let mut v = never();
             v <- error(`A);
             v <- x;
             v?
@@ -2049,9 +2049,9 @@ run!(
     qop_open_tvar_in_error_union_catches_later_error_when_handled,
     r#"{
         let mk = |y: 'a| -> ['a, Error<`A>] y;
-        let x = never();
+        let mut x = never();
         let v = mk(x);
-        let out = never();
+        let mut out = never();
         let r = {
             catch(e) out <- select e.0.error { `A => 1, `B => 2 };
             v?
@@ -2066,12 +2066,12 @@ run!(
     qop_deferred_strip_on_no_error_rigid_tvar_passes,
     r#"{
         let f = 'a: NoError |x: 'a| {
-            let v = never();
+            let mut v = never();
             v <- error(`A);
             v <- x;
             v?
         };
-        let seen = 0;
+        let mut seen = 0;
         catch(e) seen <- select e.0.error { `A => 1 };
         let r = f(42);
         select seen { 1 => r, _ => never() }
@@ -2091,7 +2091,7 @@ run!(
         };
         let f_def = |#d = ({ let g = |_: i64| error; g(0) })(|(k, v)| select true { true => `Keep(v), false => null })?, x| d + x;
         let app = |g: fn(x: i64) -> i64 throws 'e, y: i64| g(y);
-        let hits = 0;
+        let mut hits = 0;
         {
             catch(e) hits <- e ~ (hits + 1);
             let a = app(f_body, 3);

@@ -10,9 +10,9 @@
 // becoming-selected fire of 100. Trace: [-1]; []; [] in both modes.
 // schedule-v1: cap=96 events=768; in0=i64:0; in0=i64:7
 {
-	let g = false;
+	let mut g = false;
 	g <- in0 ~ (in0 > 5);
-	let v0: Array<i64> = [];
+	let mut v0: Array<i64> = [];
 	v0 <- in0 ~ array::push(v0, i64:0);
 	let v3: i64 = {
 		let v2: u8 = array::fold(v0, u8:0, |a, x| (a / a));

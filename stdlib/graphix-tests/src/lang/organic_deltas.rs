@@ -148,9 +148,9 @@ modes!(chain_matches_rec);
 // A top-level constant and a constant write act once, at the start: x
 // is [0, 1] and the print happens once over four cycles.
 const CONSTANT_ACTS_ONCE: &str = r#"{
-  let ep = 0;
+  let mut ep = 0;
   ep <- select ep { n if n < 3 => n + 1, _ => never() };
-  let x = 0;
+  let mut x = 0;
   x <- 1;
   #[native] println("hello");
   x
@@ -169,9 +169,9 @@ modes!(constant_acts_once);
 // `10 / y` is bottom while y is 0 and fires each time y leaves it, its
 // consumer with it: y runs 0, 1, 0, 2 and then stands for three cycles.
 const LEAVING_BOTTOM_FIRES: &str = r#"{
-  let ep = 0;
+  let mut ep = 0;
   ep <- select ep { n if n < 6 => n + 1, _ => never() };
-  let y = 0;
+  let mut y = 0;
   y <- select ep { 1 => 1, 2 => 0, 3 => 2, _ => never() };
   #[native] { let q = 10 / y; println("q=[q]"); q + 1 }
 }"#;
@@ -189,7 +189,7 @@ modes!(leaving_bottom_fires);
 // An arm selected in the program's first cycle fires its constants and
 // its calls, once.
 const FIRST_CYCLE_ARM_FIRES: &str = r#"{
-  let ep = 0;
+  let mut ep = 0;
   ep <- select ep { n if n < 3 => n + 1, _ => never() };
   let s: [`A, `B] = `A;
   #[native] select s {
@@ -212,10 +212,10 @@ modes!(first_cycle_arm_fires);
 // never fires and its twin sampled on the bind does; the arm reads x
 // where it stands, so the select gives [0, 5].
 const LATE_ARM_CALL_IS_QUIET: &str = r#"{
-  let ep = 0;
+  let mut ep = 0;
   ep <- select ep { n if n < 3 => n + 1, _ => never() };
   let x = 5;
-  let s: [`A, `B] = `A;
+  let mut s: [`A, `B] = `A;
   s <- `B;
   select s {
     `A => 0,
@@ -236,12 +236,12 @@ modes!(late_arm_call_is_quiet);
 // A function called from an arm entered in the second cycle starts
 // nothing over no argument or a standing one, and runs over the bind.
 const LATE_CALLEE_IS_QUIET: &str = r#"{
-  let ep = 0;
+  let mut ep = 0;
   ep <- select ep { n if n < 3 => n + 1, _ => never() };
   let x = 5;
   let f = || println("callee ran");
   let g = |v| println("callee got [v]");
-  let s: [`A, `B] = `A;
+  let mut s: [`A, `B] = `A;
   s <- `B;
   select s {
     `A => 0,
@@ -262,12 +262,12 @@ modes!(late_callee_is_quiet);
 // The late arm as one kernel: its print and its callees over what
 // stands are quiet, and the callee over the bind runs.
 const LATE_ARM_KERNEL_IS_QUIET: &str = r#"{
-  let ep = 0;
+  let mut ep = 0;
   ep <- select ep { n if n < 3 => n + 1, _ => never() };
   let x = 5;
   let f = || println("callee ran");
   let g = |v| println("callee got [v]");
-  let s: [`A, `B(i64)] = `A;
+  let mut s: [`A, `B(i64)] = `A;
   s <- `B(1);
   #[native] select s {
     `A => 0,
@@ -289,11 +289,11 @@ modes!(late_arm_kernel_is_quiet);
 // is quiet and the one sampled on the bind reads 7. The 8 that arrives
 // while the arm runs fires the unsampled call.
 const WAKE_AFTER_ARRIVAL_IS_QUIET: &str = r#"{
-  let ep = 0;
+  let mut ep = 0;
   ep <- select ep { n if n < 7 => n + 1, _ => never() };
-  let x: i64 = never();
+  let mut x: i64 = never();
   x <- select ep { 2 => 7, 5 => 8, _ => never() };
-  let s: [`A, `B] = `A;
+  let mut s: [`A, `B] = `A;
   s <- select ep { 0 => `B, 3 => `A, _ => never() };
   select s {
     k@ `A => { println("unsampled [x]"); println(k ~ "sampled [x]"); null },
@@ -316,11 +316,11 @@ modes!(wake_after_arrival_is_quiet);
 // quiet at the wake, where the bind alone prints, and the 8 that
 // arrives while it runs fires.
 const WAKE_KERNEL_IS_QUIET: &str = r#"{
-  let ep = 0;
+  let mut ep = 0;
   ep <- select ep { n if n < 7 => n + 1, _ => never() };
-  let x: i64 = never();
+  let mut x: i64 = never();
   x <- select ep { 2 => 7, 5 => 8, _ => never() };
-  let s: [`A(i64), `B] = `A(0);
+  let mut s: [`A(i64), `B] = `A(0);
   s <- select ep { 0 => `B, 3 => `A(1), _ => never() };
   #[native] select s {
     `A(v) => { println("standing [x]"); println("bind [v]"); null },
@@ -342,8 +342,8 @@ modes!(wake_kernel_is_quiet);
 // A constant write in a seq step writes at each run: three runs, each
 // started by the one before it.
 const SEQ_STEP_CONSTANT_WRITES: &str = r#"{
-  let busy = false;
-  let go = 0;
+  let mut busy = false;
+  let mut go = 0;
   let done = seq let n = go { busy <- true; busy <- false; n };
   go <- select done { n if n < 2 => n + 1, _ => never() };
   busy
@@ -363,11 +363,11 @@ modes!(seq_step_constant_writes);
 // write of n are no event to the sample, so three ticks in nine cycles
 // give [0, 1, 2, 3].
 const SAMPLED_COUNTER_STEPS_ON_TICK: &str = r#"{
-  let ep = 0;
+  let mut ep = 0;
   ep <- select ep { n if n < 8 => n + 1, _ => never() };
-  let clock: i64 = never();
+  let mut clock: i64 = never();
   clock <- select ep { 1 | 4 | 7 => ep, _ => never() };
-  let n = 0;
+  let mut n = 0;
   n <- clock ~ n + 1;
   n
 }"#;

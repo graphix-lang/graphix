@@ -595,6 +595,7 @@ pub struct SeqExpr {
 #[pack(unwrapped)]
 pub struct BindExpr {
     pub rec: bool,
+    pub mutable: bool,
     pub pattern: StructurePattern,
     pub typ: Option<Type>,
     pub value: Expr,
@@ -624,6 +625,7 @@ impl SeqTrigger {
             SeqTrigger::Expr(e) => SeqTrigger::Expr(Arc::new(f(e))),
             SeqTrigger::Bind(b) => SeqTrigger::Bind(Arc::new(BindExpr {
                 rec: b.rec,
+                mutable: b.mutable,
                 pattern: b.pattern.clone(),
                 typ: b.typ.clone(),
                 value: f(&b.value),
@@ -2104,6 +2106,7 @@ impl Expr {
             Variant { tag, args } => Variant { tag: tag.clone(), args: xs(f, args) },
             Bind(b) => Bind(Arc::new(BindExpr {
                 rec: b.rec,
+                mutable: b.mutable,
                 pattern: b.pattern.clone(),
                 typ: b.typ.clone(),
                 value: f(&b.value),

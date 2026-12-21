@@ -1,2 +1,2 @@
 // A routed select with an open scrutinee reaching an outer binding propagates late outer arrivals to its pattern binders.
-{ let e = { let tm_f = |tm_x: i64| (never()); tm_f(0) }; let z = [e, ("a", sys::tcp::serve)]; let m = { let tm_f = |tm_x: i64| array::map(z, |(k, v)| v); tm_f(0) }; e <- ("b", 2); { let tm_f = |tm_x: i64| (m); tm_f(0) } }
+{ let mut e = { let tm_f = |tm_x: i64| (never()); tm_f(0) }; let z = [e, ("a", sys::tcp::serve)]; let m = { let tm_f = |tm_x: i64| array::map(z, |(k, v)| v); tm_f(0) }; e <- ("b", 2); { let tm_f = |tm_x: i64| (m); tm_f(0) } }

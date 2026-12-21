@@ -71,7 +71,7 @@ async fn refusal(code: &str) -> String {
 fn ticking_map(attr: &str) -> String {
     format!(
         r#"{{
-            let n = 0;
+            let mut n = 0;
             n <- select sys::time::timer(duration:5.ms, 30) ~ n {{
                 k if k < 30 => k + 1,
                 _ => never()
@@ -106,7 +106,7 @@ async fn parallel_forks_a_fused_map() -> Result<()> {
 #[tokio::test(flavor = "current_thread")]
 async fn parallel_on_a_definition_forks_its_instances() -> Result<()> {
     let code = r#"{
-        let n = 0;
+        let mut n = 0;
         n <- select sys::time::timer(duration:5.ms, 30) ~ n {
             k if k < 30 => k + 1,
             _ => never()
@@ -142,7 +142,7 @@ async fn serial_reaches_callees() -> Result<()> {
     let code = |attr: &str| {
         format!(
             r#"{{
-                let n = 0;
+                let mut n = 0;
                 n <- select sys::time::timer(duration:5.ms, 30) ~ n {{
                     k if k < 30 => k + 1,
                     _ => never()
@@ -190,7 +190,7 @@ async fn first_cycle_growth_agrees() -> Result<()> {
 #[tokio::test(flavor = "current_thread")]
 async fn a_closure_handed_down_a_recursion_reads_the_callers_let() -> Result<()> {
     let code = r#"{
-        let x = 0;
+        let mut x = 0;
         x <- select x { k if k < 4 => k + 1, _ => never() };
         let rec f = |n: i64, g: fn(u: i64) -> i64| -> i64 {
             let y = x * 100 + n;
@@ -214,7 +214,7 @@ async fn a_closure_handed_down_a_recursion_reads_the_callers_let() -> Result<()>
 #[tokio::test(flavor = "current_thread")]
 async fn a_closure_handed_down_through_a_helper_reads_its_let() -> Result<()> {
     let code = r#"{
-        let x = 0;
+        let mut x = 0;
         x <- select x { k if k < 4 => k + 1, _ => never() };
         let h = |
             n: i64,
@@ -329,7 +329,7 @@ async fn parallel_block_needs_two_that_work() {
 async fn parallel_names_an_earlier_reader() {
     for tail in ["(r, &w)", "let k = |x: i64| x + w; (r, k(1))"] {
         let e = refusal(&format!(
-            "{{ let g = |x: i64| x * 2; let h: fn(x: i64) -> i64 = g; \
+            "{{ let g = |x: i64| x * 2; let mut h: fn(x: i64) -> i64 = g; \
              h <- |x: i64| -> i64 x + 1; let n = 3; \
              #[parallel] {{ let r = h(n); let w = g(n); {tail} }} }}"
         ))
@@ -349,7 +349,7 @@ async fn parallel_names_an_earlier_reader() {
 async fn parallel_names_an_earlier_reader_of_a_callee_binding() {
     for mk in ["|x: i64| |y: i64| -> i64 y + x", "|x: i64| &x"] {
         let e = refusal(&format!(
-            "{{ let g = |x: i64| x * 2; let h: fn(x: i64) -> i64 = g; \
+            "{{ let g = |x: i64| x * 2; let mut h: fn(x: i64) -> i64 = g; \
              h <- |x: i64| -> i64 x + 1; let n = 3; let mk = {mk}; \
              #[parallel] {{ let r = h(n); let k = mk(n); (r, k) }} }}"
         ))
@@ -368,7 +368,7 @@ async fn parallel_beside_an_earlier_reader_of_nothing_it_publishes() -> Result<(
     for code in [
         "{ let a = 1; let r = &a; let g = |x: i64| x * 2; let n = 3; \
          #[parallel] { let x = *r + n; let w = g(n); x + w } }",
-        "{ let g = |x: i64| x * 2; let h: fn(x: i64) -> i64 = g; h <- |x: i64| -> i64 x + 1; \
+        "{ let g = |x: i64| x * 2; let mut h: fn(x: i64) -> i64 = g; h <- |x: i64| -> i64 x + 1; \
          let n = 3; #[parallel] { let r = h(n); let w = g(n); r + w } }",
     ] {
         let ran = run_par(code, ParMode::Force).await?;
@@ -382,7 +382,7 @@ async fn parallel_beside_an_earlier_reader_of_nothing_it_publishes() -> Result<(
 #[tokio::test(flavor = "current_thread")]
 async fn parallel_reference_publishes() {
     let e = refusal(
-        "{ let n = 1; let holder = 0; let r = &holder; #[parallel] { r <- &(n * 10); let v = *r; v } }",
+        "{ let n = 1; let holder = 0; let mut r = &holder; #[parallel] { r <- &(n * 10); let v = *r; v } }",
     )
     .await;
     assert!(e.contains("reads through a reference"), "{e}");
@@ -443,7 +443,7 @@ async fn activations_decide_their_fork_points_at_bind() -> Result<()> {
             0 => 0,
             n => select str::contains(#part: "b[n]", s) { true => 2, false => 1 } + f(n - 1, s)
         };
-        let s = "aaaa";
+        let mut s = "aaaa";
         s <- sys::time::timer(duration:5.ms, false) ~ str::concat(s, "b7");
         f(300, s)
     }"#;
@@ -458,7 +458,7 @@ async fn activations_decide_their_fork_points_at_bind() -> Result<()> {
 #[tokio::test(flavor = "current_thread")]
 async fn an_open_verdict_waits_for_a_bind() -> Result<()> {
     let code = r#"{
-        let n = 0;
+        let mut n = 0;
         n <- select sys::time::timer(duration:1.ms, 40) ~ n {
             k if k < 40 => k + 1,
             _ => never()
@@ -481,7 +481,7 @@ async fn an_unbound_dynamic_call_leaves_no_verdict_open() -> Result<()> {
     let code = r#"{
         let f = |x: i64| x + 1;
         let cb: [fn(x: i64) -> i64, null] = null;
-        let n = 0;
+        let mut n = 0;
         n <- select sys::time::timer(duration:1.ms, 40) ~ n {
             k if k < 40 => k + 1,
             _ => never()
@@ -567,9 +567,9 @@ async fn a_core_trait_site_a_branch_built_stays_in_it() -> Result<()> {
 #[tokio::test(flavor = "current_thread")]
 async fn bound_queuefn_calls_stay_ordered() -> Result<()> {
     let code = r#"{
-        let n = 0;
+        let mut n = 0;
         n <- select n { x if x < 12 => x + 1, _ => never() };
-        let args: Array<i64> = [];
+        let mut args: Array<i64> = [];
         let q = queuefn(#clock: n, |x: i64| -> i64 { args <- x ~ array::push(args, x); x });
         let f = |#d: i64 = q(1000 + n), a: i64, b: i64| -> i64 a + b + d;
         let g = select n { x if x < 0 => f, _ => f };
@@ -592,7 +592,7 @@ async fn a_reference_and_its_reader_stay_ordered() -> Result<()> {
     for code in [
         r#"{
             let i = array::iter([1, 2, 3, 4, 5, 6]);
-            let held: [&i64, null] = null;
+            let mut held: [&i64, null] = null;
             let pair = |r: &i64, v: i64| (r, v);
             let t = pair(&(i * 10), select held { null as _ => -1, r => *r });
             held <- once(t.0);
@@ -600,9 +600,9 @@ async fn a_reference_and_its_reader_stay_ordered() -> Result<()> {
         }"#,
         r#"{
             let a = [10, 20, 30, 40];
-            let i = 0;
+            let mut i = 0;
             i <- select i { 6 => never(), _ => i + 1 };
-            let r = &a[0];
+            let mut r = &a[0];
             let t = ({ r <- &a[i % 4]; i }, *r);
             t.1
         }"#,
@@ -621,7 +621,7 @@ async fn a_reference_and_its_reader_stay_ordered() -> Result<()> {
         r#"{
             let a = [10, 20, 30, 40];
             let i = array::iter([0, 1, 2, 3]);
-            let held: [&i64, null] = null;
+            let mut held: [&i64, null] = null;
             let t = #[parallel] (&a[i], select held { null as _ => -1, r => *r });
             held <- t.0;
             t.1
@@ -690,10 +690,10 @@ async fn module_runs_fork() -> Result<()> {
 // fires, so a later sibling that reads through a reference to it is not
 // independent of the call.
 const CALLEE_REF: &str = r#"{
-    let n = 0;
+    let mut n = 0;
     n <- select n { k if k < 4 => k + 1, _ => never() };
     let mk = || -> &i64 &(n * 10);
-    let saved: [&i64, null] = null;
+    let mut saved: [&i64, null] = null;
     let pair = (mk(), select saved { null as _ => -1, r => *r });
     saved <- once(pair.0);
     pair.1
@@ -733,9 +733,9 @@ async fn forks_as_serial(code: &str) -> Result<()> {
 // `mk` hands its reference out through `saved`; `{body}` is the rest of
 // the block, which calls it and reads through what it saved.
 const SAVING_CALLEE: &str = r#"{
-    let n = 0;
+    let mut n = 0;
     n <- select n { k if k < 4 => k + 1, _ => never() };
-    let saved: [&i64, null] = null;
+    let mut saved: [&i64, null] = null;
     let mk = || { let r = &(n * 10); saved <- once(r); 0 };
     {body}
 }"#;
@@ -770,9 +770,9 @@ async fn rebound_dynamic_calls_stay_ordered() -> Result<()> {
     for g1 in ["|x: i64| -> i64 x", "once"] {
         let code = format!(
             r#"{{
-        let n = 0;
+        let mut n = 0;
         n <- select n {{ k if k < 8 => k + 1, _ => never() }};
-        let got: Array<i64> = [];
+        let mut got: Array<i64> = [];
         let q = queuefn(#clock: n, |x: i64| -> i64 {{ got <- x ~ array::push(got, x); x }});
         let g1 = {g1};
         let g2 = |x: i64| -> i64 q(x);
@@ -794,7 +794,7 @@ async fn rebound_dynamic_calls_stay_ordered() -> Result<()> {
 // per update: under Auto they run in order once their cost says a fork
 // does not pay, where Force forks at every update.
 const WAITING_REQUESTS: &str = r#"{
-    let tick = 0;
+    let mut tick = 0;
     tick <- sys::time::timer(duration:2.ms, 1500) ~ tick + 1;
     let handler = |req: http::Request| {
         let start = req ~ tick;
@@ -830,7 +830,7 @@ async fn waiting_server_instances_fork_only_where_it_pays() -> Result<()> {
 // no less than both in order, and the cycles between ticks cost too
 // little to fork. Auto learns the losses and runs them in order.
 const LOPSIDED_REQUESTS: &str = r#"{
-    let tick = 0;
+    let mut tick = 0;
     tick <- sys::time::timer(duration:2.ms, 200) ~ tick + 1;
     let a0 = [9, 2, 7, 4, 1, 8, 3, 6, 5, 0, 15, 12, 11, 14, 13, 10];
     let a1 = array::concat(a0, a0, a0, a0);

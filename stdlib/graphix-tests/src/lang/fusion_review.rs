@@ -74,7 +74,7 @@ async fn late_callee_dispatch_prints_no_constant() -> Result<()> {
             .rt
             .compile(literal!(
                 r#"{
-                    let k = 0;
+                    let mut k = 0;
                     k <- select k < 6 { true => k + 1, false => never() };
                     let g = |n: i64| -> i64 { println("first"); n };
                     let f = |s: i64| -> i64 select s { 0 => 0, n => g(n) };
@@ -151,7 +151,7 @@ run!(outlined_loop_stack_space, {
 
 run!(inferred_guard_masks_unmatched_bind, r#"
 {
-    let errors = 0;
+    let mut errors = 0;
     catch(e) errors <- e ~ errors + 1;
     let f = |v: [i64, null]| select v {
         null as _ => 0,
@@ -291,7 +291,7 @@ run!(value_into_composite_slot, r#"
 run!(labeled_args_raise_in_written_order, r#"
 {
     let f = |#a: i64, #b: i64, c: i64| a + b + c;
-    let log: Array<string> = [];
+    let mut log: Array<string> = [];
     let n = 1;
     let r = {
         catch(e) log <- e ~ array::push(log, select "[e]" {
@@ -314,7 +314,7 @@ run!(fed_arg_raising_through_a_dynamic_call, r#"
         0 => |x: i64| -> i64 (x %? 0)?,
         _ => |x: i64| -> i64 (x %? 0)?
     };
-    let log: Array<string> = [];
+    let mut log: Array<string> = [];
     let r = {
         catch(e) log <- e ~ array::push(log, select "[e]" {
             s if str::contains(#part: "remainder", s) => "fed",
@@ -530,13 +530,13 @@ run!(callee_raise_reaches_its_own_chains_handler, r#"
   let g = |v: i64| h(v) * 2;
   let x = 500;
   let one = {
-    let n = 0;
+    let mut n = 0;
     catch(e) n <- e ~ 1;
     let r = g(x);
     n
   };
   let two = {
-    let n = 0;
+    let mut n = 0;
     catch(e) n <- e ~ 2;
     let r = g(x + 1);
     n
@@ -562,7 +562,7 @@ run!(callee_banked_sample_is_no_capture, r#"
 // tuple below is bottom, and logs nothing, at every even step.
 run!(let_destructure_over_fresh_bottom, r#"
 {
-    let step = 0;
+    let mut step = 0;
     step <- select step { s if s < 6 => s + 1, _ => never() };
     let f = |n: i64, d: i64| {
         let (a, b) = select n { k if (10 / d) > 0 => (k, k), k => (k, 0) };
@@ -573,7 +573,7 @@ run!(let_destructure_over_fresh_bottom, r#"
         a + b
     };
     let t = (step, count(f(step, step % 2)), count(g(step, step % 2)));
-    let log = [];
+    let mut log = [];
     log <- t ~ array::push(log, t);
     sys::time::after_idle(duration:10.ms, log)
 }
@@ -1152,7 +1152,7 @@ run!(
       0 => array::fold(xs, 0, |a, _| a + 1),
       _ => map::fold_kv(m, 0, |acc, _, v| acc + eval(0, empty, v))
     };
-  let step = 0;
+  let mut step = 0;
   step <- select step < 1 { true => step + 1, false => never() };
   let m: Map<string, Array<i64>> = select step {
     0 => {"a" => [1, 2], "b" => [1, 2, 3]},
@@ -1198,13 +1198,13 @@ run!(
     1 => true,
     _ => false
   };
-  let step = 0;
+  let mut step = 0;
   step <- select step < 2 { true => step + 1, false => never() };
   let dropped = #[native] {
     let b = check(step)$;
     select b { true => 1, false => 0 }
   };
-  let caught = 0;
+  let mut caught = 0;
   let raised = {
     catch(e) caught <- e ~ (caught + 1);
     #[native] {
@@ -1212,9 +1212,9 @@ run!(
       select b { true => 10, false => 20 }
     }
   };
-  let out_d: Array<i64> = [];
+  let mut out_d: Array<i64> = [];
   out_d <- dropped ~ array::push(out_d, dropped);
-  let out_r: Array<i64> = [];
+  let mut out_r: Array<i64> = [];
   out_r <- raised ~ array::push(out_r, raised);
   select array::len(out_d) == 2 && array::len(out_r) == 2 && caught == 1 {
     true => [out_d[0]$, out_d[1]$, out_r[0]$, out_r[1]$, caught],
@@ -1246,7 +1246,7 @@ run!(
     map_literal_and_ref_unorderable_key_clears_binding_to_bottom,
     r#"{
   let x = 1;
-  let step = 0;
+  let mut step = 0;
   step <- select step < 2 { true => step + 1, false => never() };
   let k: Error<Any> = select step {
     0 => error(1),
@@ -1258,7 +1258,7 @@ run!(
   let r = #[native] base{k};
   let obs_m = any(step ~! map::len(m), step ~ -1);
   let obs_r = any(step ~! r$, step ~ -1);
-  let out: Array<i64> = [];
+  let mut out: Array<i64> = [];
   out <- step ~ array::push(out, obs_m * 1000 + obs_r);
   select array::len(out) { 3 => out, _ => never() }
 }"#,
@@ -1288,23 +1288,23 @@ run!(
 run!(
     fold_over_stale_bottom_source_with_firing_init_stays_stale_bottom,
     r#"{
-  let x = "a";
+  let mut x = "a";
   x <- "b";
   let xs: Array<i64> = never();
   let ls: List<i64> = never();
   let ms: Map<string, i64> = never();
-  let a: string = #[native] array::fold(xs, x, |acc, _| acc);
-  let l: string = #[native] list::fold(ls, x, |acc, _| acc);
-  let m: string = #[native] map::fold(ms, x, |acc, _| acc);
+  let mut a: string = #[native] array::fold(xs, x, |acc, _| acc);
+  let mut l: string = #[native] list::fold(ls, x, |acc, _| acc);
+  let mut m: string = #[native] map::fold(ms, x, |acc, _| acc);
   a <- "ok_a";
   l <- "ok_l";
   m <- "ok_m";
-  let step = 0;
+  let mut step = 0;
   step <- select step < 2 { true => step + 1, false => never() };
   let dyn_xs: Array<i64> = select step { 0 => [1], 1 => never([step]), _ => [2] };
   let f = #[native] array::fold(dyn_xs, 10, |acc, v| acc + v);
   let obs = any(step ~! f, step ~ -1);
-  let log: Array<i64> = [];
+  let mut log: Array<i64> = [];
   log <- step ~ array::push(log, obs);
   select array::len(log) { 3 => (a, l, m, log), _ => never() }
 }"#,
@@ -1319,7 +1319,7 @@ run!(
     stateless_list_fold_does_not_execute_callback_on_tainted_list,
     r#"{
         let x: i64 = never();
-        let raised = false;
+        let mut raised = false;
         let _ = {
             catch(e) raised <- e ~ true;
             #[native] {

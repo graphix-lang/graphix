@@ -1,8 +1,8 @@
 use gui::{window, column::column, text::text, toggler::toggler};
 mod icon;
 
-let wifi = true;
-let bluetooth = false;
+let mut wifi = true;
+let mut bluetooth = false;
 
 let col = column(
     #spacing: &15.0,

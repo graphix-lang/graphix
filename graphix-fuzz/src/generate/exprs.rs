@@ -865,7 +865,7 @@ pub(super) fn gen_typed(
             }
             let init = gen_typed(ctx, rng, inner, d.min(1));
             if *mutable {
-                format!("{{ let r = {init}; &mut r }}")
+                format!("{{ let mut r = {init}; &mut r }}")
             } else {
                 format!("&({init})")
             }
@@ -1140,7 +1140,7 @@ fn try_str_builtin(
             if !ctx.codecs && rng.below(5) == 0 {
                 let n = rng.below(100);
                 return Some(format!(
-                    "{{ let y = never(); let x = str::parse(\"{n}\")$; let a: i64 = x; y <- x; select y {{ i64 as v => v }} }}"
+                    "{{ let mut y = never(); let x = str::parse(\"{n}\")$; let a: i64 = x; y <- x; select y {{ i64 as v => v }} }}"
                 ));
             }
             Some(format!("str::len({})", gen_typed(ctx, rng, &GenType::Str, d)))

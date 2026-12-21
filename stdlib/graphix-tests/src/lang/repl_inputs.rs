@@ -108,11 +108,11 @@ async fn session_over(files: &[(&'static str, &str)], steps: &[Step]) -> Result<
 #[tokio::test(flavor = "current_thread")]
 async fn empty_literal_settles_at_its_input() -> Result<()> {
     session(&[
-        Accept("let e = []"),
+        Accept("let mut e = []"),
         Refuse(
             "e <- [1]",
             "e is Array<_>, settled when its input ended, and cannot hold Array<i64>; \
-             declare e: Array<i64> where it is bound (line 1, column 5 in `let e = []`)",
+             declare e: Array<i64> where it is bound (line 1, column 9 in `let mut e = []`)",
         ),
     ])
     .await
@@ -121,7 +121,7 @@ async fn empty_literal_settles_at_its_input() -> Result<()> {
 #[tokio::test(flavor = "current_thread")]
 async fn annotated_empty_literal_takes_a_later_write() -> Result<()> {
     session(&[
-        Accept("let e: Array<i64> = []"),
+        Accept("let mut e: Array<i64> = []"),
         Accept("e <- [1]"),
         Produce("e", Value::Array([Value::I64(1)].into())),
     ])
@@ -145,7 +145,7 @@ async fn catch_entered_alone_takes_a_later_raise_by_its_annotation() -> Result<(
     .await?;
     session(&[
         Accept("let a = [1, 2, 3]"),
-        Accept("let seen = \"\""),
+        Accept("let mut seen = \"\""),
         Accept(
             "catch(e: Error<ErrChain<`ArrayIndexError(string)>>) \
              seen <- select e.0.error { `ArrayIndexError(s) => s }",
@@ -156,17 +156,14 @@ async fn catch_entered_alone_takes_a_later_raise_by_its_annotation() -> Result<(
     .await
 }
 
-/// A later input's write of a less general function to an earlier input's
-/// generic binding is refused, where the binding's body computes too: its
-/// variables bound each other, and trying a variable's bounds ends where
-/// it meets the variable again.
+/// A generic binding is immutable, so a later input cannot write to it.
 #[tokio::test(flavor = "current_thread")]
 async fn generic_binding_that_computes_refuses_a_narrower_write() -> Result<()> {
     session(&[
         Accept("let j = |x| x + x"),
         Refuse(
             "j <- |x: i64| x",
-            "a generic binding, so what is written to it must be as general",
+            "cannot write `j`: binding is not declared `mut`; declare it with `let mut`",
         ),
     ])
     .await
@@ -214,7 +211,7 @@ async fn loop_over_an_earlier_bottom_union_of_arrays() -> Result<()> {
 #[tokio::test(flavor = "current_thread")]
 async fn bottom_let_settles_at_its_input() -> Result<()> {
     session(&[
-        Accept("let y = never()"),
+        Accept("let mut y = never()"),
         Refuse(
             "y <- 1",
             "y is _, settled when its input ended, and cannot hold i64; \
@@ -230,12 +227,12 @@ async fn bottom_let_settles_at_its_input() -> Result<()> {
 #[tokio::test(flavor = "current_thread")]
 async fn function_write_is_held_to_an_earlier_binding() -> Result<()> {
     session(&[
-        Accept("let y = never()"),
+        Accept("let mut y = never()"),
         Accept("let p = |x| { y <- x; x }"),
         Refuse(
             "p(1)",
             "type mismatch _ does not contain i64: it holds the type of `y` (line 1, \
-             column 5 in `let y = never()`), settled when its input ended; declare y's \
+             column 9 in `let mut y = never()`), settled when its input ended; declare y's \
              type where it is bound",
         ),
         Refuse("p(\"s\")", "type mismatch _ does not contain string"),
@@ -246,7 +243,7 @@ async fn function_write_is_held_to_an_earlier_binding() -> Result<()> {
 #[tokio::test(flavor = "current_thread")]
 async fn annotated_binding_takes_a_function_write() -> Result<()> {
     session(&[
-        Accept("let y: i64 = never()"),
+        Accept("let mut y: i64 = never()"),
         Accept("let p = |x| { y <- x; x }"),
         Accept("p(1)"),
         Refuse("p(\"s\")", "type mismatch i64 does not contain string"),
@@ -255,12 +252,15 @@ async fn annotated_binding_takes_a_function_write() -> Result<()> {
     .await
 }
 
-/// A call through a builtin binding a later input wrote is made at run
-/// time, where its unread quantifier settles to ⊥ as at a direct call.
+/// A call through a mutable builtin binding a later input wrote is made at run
+/// time, while an immutable alias of a builtin refuses writes.
 #[tokio::test(flavor = "current_thread")]
 async fn builtin_alias_written_by_an_earlier_input() -> Result<()> {
     session(&[
-        Accept("let t = sys::net::write"),
+        Accept(
+            "let mut t: fn(path: string, value: i64) -> Result<_, `WriteError(string)> = \
+             sys::net::write",
+        ),
         Accept("t <- sys::net::write"),
         Accept("t(never(), 10)"),
     ])
@@ -268,7 +268,10 @@ async fn builtin_alias_written_by_an_earlier_input() -> Result<()> {
     session(&[
         Accept("let t = sys::net::write"),
         Accept("let f = t"),
-        Refuse("t <- sys::net::write", "t cannot be written"),
+        Refuse(
+            "t <- sys::net::write",
+            "cannot write `t`: binding is not declared `mut`; declare it with `let mut`",
+        ),
     ])
     .await
 }
@@ -285,7 +288,7 @@ async fn abstract_parameter_settles_at_its_input() -> Result<()> {
         Produce("select t { B<i64> as _ => 1 }", Value::I64(1)),
         Accept("let f = |x: B<i64>| 1"),
         Produce("f(t)", Value::I64(1)),
-        Accept("let v = B(1)"),
+        Accept("let mut v = B(1)"),
         Refuse(
             "v <- never<B<i64>>()",
             "v is B<_>, settled when its input ended, and cannot hold B<i64>; \
@@ -313,7 +316,7 @@ async fn annotated_abstract_parameter_is_tested() -> Result<()> {
 #[tokio::test(flavor = "current_thread")]
 async fn refused_input_leaves_earlier_types() -> Result<()> {
     session(&[
-        Accept("let y = []"),
+        Accept("let mut y = []"),
         Refuse(
             "let p = 'b: Any |x: 'b| -> 'b { y <- [x]; x }",
             "y is Array<_>, settled when its input ended, and cannot hold",
@@ -326,7 +329,7 @@ async fn refused_input_leaves_earlier_types() -> Result<()> {
 #[tokio::test(flavor = "current_thread")]
 async fn refused_input_leaves_an_annotated_binding() -> Result<()> {
     session(&[
-        Accept("let y: Array<i64> = []"),
+        Accept("let mut y: Array<i64> = []"),
         Refuse(
             "let p = 'b: Any |x: 'b| -> 'b { y <- [x]; x }",
             "type mismatch i64 does not contain 'b",
@@ -341,8 +344,8 @@ const SETF: &str =
     "let setf = |p: &mut fn(x: i64) -> i64| { *p <- |x: i64| -> i64 x + 100; null }";
 
 /// A generic alias stays generic to the inputs after its own: each later use
-/// copies it and decides nothing of it, and a writable reference to it, which
-/// would let a write narrow it, is refused. What an earlier input left open is
+/// copies it and decides nothing of it, and taking a writable reference to it
+/// is refused because it is immutable. What an earlier input left open is
 /// one type to a later input, whose decision about it is refused: a select's
 /// one instance of `j`, or an unannotated array of functions.
 #[tokio::test(flavor = "current_thread")]
@@ -361,8 +364,8 @@ async fn earlier_value_is_decided_by_no_later_use() -> Result<()> {
         Accept(SETF),
         Refuse(
             "setf(&mut j)",
-            "j is generic, and a writable reference to it \
-             would let a write narrow it",
+            "cannot take a writable reference (&mut) to `j`: binding is not declared \
+             `mut`; declare it with `let mut`",
         ),
         Produce("j(2.5)", Value::F64(5.0)),
         Accept("let g = 'q: Number + Singleton |x, y: 'q| -> 'q x + y"),
@@ -381,7 +384,7 @@ async fn written_instance_is_left_at_its_bound() -> Result<()> {
         Accept("let g = 'q: Number |x: 'q| -> 'q x"),
         Accept("let j = [g, g]"),
         Accept("let r = &j"),
-        Accept("let (k, w) = { let a = [g, g]; (a, |f| { a <- f; null }) }"),
+        Accept("let (k, w) = { let mut a = [g, g]; (a, |f| { a <- f; null }) }"),
         Refuse(
             "array::map([1.5], j[0]$)",
             "type mismatch _ does not contain f64: it holds the type of `j`",
@@ -389,8 +392,8 @@ async fn written_instance_is_left_at_its_bound() -> Result<()> {
         RefuseEnding(
             "let z: fn(x: i64) -> i64 = k[0]$",
             "type mismatch fn(x: i64) -> i64 does not contain fn(x: 'q: _) -> 'q: _: \
-             it holds the type of `a` (line 1, column 20 in \
-             `let (k, w) = { let a = [g, g]; (a, |f| {..`), \
+             it holds the type of `a` (line 1, column 24 in \
+             `let (k, w) = { let mut a = [g, g]; (a, |..`), \
              settled when its input ended; declare a's type where it is bound",
         ),
         RefuseEnding(
@@ -403,7 +406,7 @@ async fn written_instance_is_left_at_its_bound() -> Result<()> {
     session(&[
         Accept("let g = 'q: Number |x: 'q| -> 'q x"),
         Accept(
-            "let (k, w) = { let a: Array<fn(x: i64) -> i64> = [g, g]; \
+            "let (k, w) = { let mut a: Array<fn(x: i64) -> i64> = [g, g]; \
              (a, |f| { a <- f; null }) }",
         ),
         Accept("let z: fn(x: i64) -> i64 = k[0]$"),
@@ -449,7 +452,7 @@ async fn annotated_earlier_value_takes_a_later_use() -> Result<()> {
     session(&[
         Accept("let f = 'a: Number + Singleton |x: 'a| -> 'a x + x"),
         Accept("let s: {g: fn(x: i64) -> i64} = {g: f}"),
-        Accept("let j: fn(x: i64) -> i64 = s.g"),
+        Accept("let mut j: fn(x: i64) -> i64 = s.g"),
         Accept("let app = |f: fn(x: i64) -> i64| f(1)"),
         Produce("app(j)", Value::I64(2)),
         Accept("let arr = [j, |x: i64| -> i64 x]"),
@@ -467,34 +470,43 @@ async fn annotated_earlier_value_takes_a_later_use() -> Result<()> {
     .await
 }
 
-/// The comparison of a write with a generic binding leaves nothing for the
-/// input's end to decide: a `Concrete` variable no value reaches stands.
+/// A generic binding with a `Concrete` variable is immutable and refuses writes,
+/// and a `let mut` lambda cannot declare generic type variables.
 #[tokio::test(flavor = "current_thread")]
 async fn write_as_general_of_a_concrete_variable() -> Result<()> {
     session(&[
         Accept("let p = 'a: Concrete |#h: [fn(v: 'a) -> i64, null], x: i64| x"),
-        Accept("p <- 'a: Concrete |#h: [fn(v: 'a) -> i64, null], x: i64| x + 1"),
-        Produce("p(#h: null, 3)", Value::I64(4)),
+        Refuse(
+            "p <- 'a: Concrete |#h: [fn(v: 'a) -> i64, null], x: i64| x + 1",
+            "cannot write `p`: binding is not declared `mut`; declare it with `let mut`",
+        ),
+        Produce("p(#h: null, 3)", Value::I64(3)),
+        Refuse(
+            "let mut p2 = 'a: Concrete |#h: [fn(v: 'a) -> i64, null], x: i64| x",
+            "a type variable ('a) on an unnamed lambda cannot be generalized",
+        ),
     ])
     .await
 }
 
-/// A write as general as an earlier binding's function holds it rigid for
-/// the comparison and decides nothing of it; one narrower is refused.
+/// A generic alias is immutable and refuses writes, leaving its scheme intact
+/// for later calls.
 #[tokio::test(flavor = "current_thread")]
 async fn write_as_general_decides_nothing() -> Result<()> {
     session(&[
         Accept("let f = 'a: Number + Singleton |x: 'a| -> 'a x + x"),
         Accept("let j = f"),
-        Accept("j <- f"),
+        Refuse(
+            "j <- f",
+            "cannot write `j`: binding is not declared `mut`; declare it with `let mut`",
+        ),
         Produce("j(1.5)", Value::F64(3.0)),
         Produce("j(1)", Value::I64(2)),
         Accept("let f2 = |x| x"),
         Accept("let j2 = f2"),
         Refuse(
             "j2 <- |x: i64| -> i64 x",
-            "a generic binding, so what is written to it must be as \
-             general",
+            "cannot write `j2`: binding is not declared `mut`; declare it with `let mut`",
         ),
         Produce("j2(\"s\")", Value::String(arcstr::literal!("s"))),
     ])
@@ -507,11 +519,11 @@ async fn write_as_general_decides_nothing() -> Result<()> {
 /// its input ended.
 #[tokio::test(flavor = "current_thread")]
 async fn write_through_a_reference_decides_no_earlier_type() -> Result<()> {
-    const J0: &str = "it holds the type of `j0` (line 1, column 20 in `let (j, r) = { let \
-                      j0 = g; (j0, &mut j0)..`), settled when its input ended";
+    const J0: &str = "it holds the type of `j0` (line 1, column 24 in `let (j, r) = { let \
+                      mut j0 = g; (j0, &mut..`), settled when its input ended";
     session(&[
         Accept("let g = |x| x"),
-        Accept("let (j, r) = { let j0 = g; (j0, &mut j0) }"),
+        Accept("let (j, r) = { let mut j0 = g; (j0, &mut j0) }"),
         Accept(SETF),
         Refuse("setf(r)", J0),
         Refuse("{ let r2 = r; *r2 <- |x: i64| -> i64 x + 1; null }", J0),
@@ -537,7 +549,7 @@ async fn write_through_a_reference_decides_no_earlier_type() -> Result<()> {
 async fn annotated_written_value_takes_a_write() -> Result<()> {
     session(&[
         Accept("let g = |x| x"),
-        Accept("let (j, r) = { let j0: fn(x: i64) -> i64 = g; (j0, &mut j0) }"),
+        Accept("let (j, r) = { let mut j0: fn(x: i64) -> i64 = g; (j0, &mut j0) }"),
         Accept(SETF),
         Accept("setf(r)"),
         Produce("j(1)", Value::I64(101)),
@@ -553,14 +565,14 @@ async fn annotated_written_value_takes_a_write() -> Result<()> {
 }
 
 const WRITTEN_MODULE: &str =
-    "let k = super::g;\nlet j = k;\nlet w = |v| { k <- v; null }";
+    "let mut k = super::g;\nlet j = k;\nlet w = |v| { k <- v; null }";
 
 /// A function a module reads into a `<-` target is one instance, settled when
 /// the module's input ended: a later input that would decide it is refused,
 /// naming the binding that holds it, and a refused input decides nothing of it.
 #[tokio::test(flavor = "current_thread")]
 async fn refused_input_decides_no_earlier_open_cell() -> Result<()> {
-    const K: &str = "it holds the type of `k` (line 1, column 5 in module /m), settled \
+    const K: &str = "it holds the type of `k` (line 1, column 9 in module /m), settled \
                      when its input ended";
     session_over(
         &[("/m.gx", WRITTEN_MODULE)],
@@ -581,7 +593,7 @@ async fn annotated_module_binding_takes_a_later_use() -> Result<()> {
     session_over(
         &[(
             "/m.gx",
-            "let k: fn(x: i64) -> i64 = super::g;\nlet j = k;\n\
+            "let mut k: fn(x: i64) -> i64 = super::g;\nlet j = k;\n\
              let w = |v| { k <- v; null }",
         )],
         &[
@@ -602,7 +614,7 @@ async fn leaked_callback_cell_reads_at_any_type_and_takes_no_call() -> Result<()
     session(&[
         Accept("type W<'t> = Abstract<'t>"),
         Accept(
-            "let h = { let y0 = []; let g0 = |x| { y0 <- array::map([x], |e| W(e)); \
+            "let h = { let mut y0 = []; let g0 = |x| { y0 <- array::map([x], |e| W(e)); \
              x }; |u: i64| (u, y0, g0) }",
         ),
         Accept("let w: (i64, Array<W<string>>, i64) = (0, h(0).1, 1)"),
@@ -618,7 +630,7 @@ async fn annotated_callback_result_takes_a_later_use() -> Result<()> {
     session(&[
         Accept("type W<'t> = Abstract<'t>"),
         Accept(
-            "let y0: Array<W<i64>> = []; let g0 = |x| { y0 <- \
+            "let mut y0: Array<W<i64>> = []; let g0 = |x| { y0 <- \
              array::map([x], |e| W(e)); x }; let h = |u| (u, y0, g0)",
         ),
         Refuse("let w: (i64, Array<W<string>>, i64) = (0, h(0).1, 1)", "type mismatch"),
@@ -629,14 +641,14 @@ async fn annotated_callback_result_takes_a_later_use() -> Result<()> {
     .await
 }
 
-/// A function that writes its own parameter beside an argument whose
-/// payload an earlier input settled takes both: nothing reaches the
+/// A function that writes a mutable copy of its parameter beside an argument
+/// whose payload an earlier input settled takes both: nothing reaches the
 /// argument's binding.
 #[tokio::test(flavor = "current_thread")]
 async fn parameter_write_beside_a_settled_payload_takes_both() -> Result<()> {
     session(&[
         Accept("type B<'p> = Abstract<'p>"),
-        Accept("let f = |a, z| { a <- B([z]); a.0 }"),
+        Accept("let f = |a, z| { let mut m = a; m <- B([z]); m.0 }"),
         Accept("let x = B([])"),
         ProduceSeq(
             "f(x, 1)",
@@ -650,7 +662,7 @@ async fn parameter_write_beside_a_settled_payload_takes_both() -> Result<()> {
 async fn declared_payload_takes_what_a_function_builds_into_it() -> Result<()> {
     session(&[
         Accept("type B<'p> = Abstract<'p>"),
-        Accept("let f = |a, z| { a <- B([z]); a.0 }"),
+        Accept("let f = |a, z| { let mut m = a; m <- B([z]); m.0 }"),
         Accept("let x: B<Array<i64>> = B([])"),
         Produce("f(x, 1)", Value::Array([].into())),
     ])
@@ -662,7 +674,7 @@ async fn declared_payload_takes_what_a_function_builds_into_it() -> Result<()> {
 #[tokio::test(flavor = "current_thread")]
 async fn write_as_general_into_a_settled_binding() -> Result<()> {
     session(&[
-        Accept("let g = select true { true => |x| x, false => |x| x }"),
+        Accept("let mut g = select true { true => |x| x, false => |x| x }"),
         Accept("g <- |x| x"),
         Refuse("g(1)", "type mismatch _ does not contain i64: it holds the type of `g`"),
         Refuse(
@@ -678,7 +690,7 @@ async fn write_as_general_into_a_settled_binding() -> Result<()> {
 async fn annotated_settled_binding_takes_a_write() -> Result<()> {
     session(&[
         Accept(
-            "let g: fn(x: i64) -> i64 = select true { true => |x| x, false => |x| x }",
+            "let mut g: fn(x: i64) -> i64 = select true { true => |x| x, false => |x| x }",
         ),
         Accept("g <- |x| x + 1"),
         Produce("g(1)", Value::I64(2)),
@@ -694,7 +706,7 @@ async fn refusals_over_a_settled_value_name_the_binding() -> Result<()> {
     session(&[
         Accept("let a = []"),
         Produce("a == [1]", Value::Bool(false)),
-        Accept("let e = []"),
+        Accept("let mut e = []"),
         Accept("let f = |x: &mut Array<i64>| { *x <- [1]; null }"),
         Refuse(
             "f(&mut e)",
@@ -724,7 +736,7 @@ async fn annotated_values_pass_where_a_settled_one_is_named() -> Result<()> {
     session(&[
         Accept("let a: Array<i64> = []"),
         Produce("a == [1]", Value::Bool(false)),
-        Accept("let e: Array<i64> = []"),
+        Accept("let mut e: Array<i64> = []"),
         Accept("let f = |x: &mut Array<i64>| { *x <- [1]; null }"),
         Accept("f(&mut e)"),
         Produce("e", Value::Array([Value::I64(1)].into())),
@@ -744,7 +756,7 @@ async fn annotated_values_pass_where_a_settled_one_is_named() -> Result<()> {
 #[tokio::test(flavor = "current_thread")]
 async fn settled_note_goes_where_the_settled_part_refuses() -> Result<()> {
     session(&[
-        Accept("let t = (1, [])"),
+        Accept("let mut t = (1, [])"),
         RefuseEnding(
             "let u: (string, Array<i64>) = t",
             "type mismatch (string, Array<i64>) does not contain (i64, Array<_>)",
@@ -753,7 +765,7 @@ async fn settled_note_goes_where_the_settled_part_refuses() -> Result<()> {
         Refuse(
             "f(&mut t)",
             "does not contain &mut (i64, Array<_>): it holds the type of `t` (line 1, \
-             column 5 in `let t = (1, [])`), settled",
+             column 9 in `let mut t = (1, [])`), settled",
         ),
     ])
     .await
@@ -765,7 +777,7 @@ async fn settled_note_goes_where_the_settled_part_refuses() -> Result<()> {
 async fn select_judgment_holds_across_inputs() -> Result<()> {
     session(&[
         Accept("let b = true"),
-        Accept("let e1 = []"),
+        Accept("let mut e1 = []"),
         Accept("let e2 = []"),
         Accept(
             "let v = select b { true => {a: [1], c: e1}, false => {a: [\"s\"], c: e2} }",
@@ -780,7 +792,7 @@ async fn select_judgment_holds_across_inputs() -> Result<()> {
     .await?;
     session(&[
         Accept("let b = true"),
-        Accept("let e1: Array<i64> = []"),
+        Accept("let mut e1: Array<i64> = []"),
         Accept("let e2 = []"),
         Accept(
             "let v = select b { true => {a: [1], c: e1}, false => {a: [\"s\"], c: e2} }",
@@ -1094,7 +1106,7 @@ async fn returned_default_of_a_returned_function_is_judged_in_a_later_input() ->
 // program left at ⊥ holds what the loaded body writes to ⊥, so a generic
 // val over such a write is refused.
 const LOAD_WRITE_HELD: &str = r#"{
-    let y = never();
+    let mut y = never();
     let r = &mut y;
     let status = mod d dynamic {
         sig { use super::r; val h: fn(x: 'a) -> 'a };
@@ -1111,7 +1123,7 @@ run!(
 );
 
 const LOAD_WRITE_ANNOTATED: &str = r#"{
-    let y: i64 = never();
+    let mut y: i64 = never();
     let r = &mut y;
     let status = mod d dynamic {
         sig { use super::y; use super::r; val h: fn(x: i64) -> i64; val g: fn(u: i64) -> i64 };
@@ -1135,7 +1147,7 @@ const STATUS: &str = r#"select st { error as e => "[e]", null as _ => "loaded" }
 /// as any type.
 #[tokio::test(flavor = "current_thread")]
 async fn load_decides_no_earlier_open_cell() -> Result<()> {
-    const K: &str = "it holds the type of `k` (line 1, column 5 in module /m), settled \
+    const K: &str = "it holds the type of `k` (line 1, column 9 in module /m), settled \
                      when its input ended";
     session_over(
         &[("/m.gx", WRITTEN_MODULE)],
@@ -1143,7 +1155,7 @@ async fn load_decides_no_earlier_open_cell() -> Result<()> {
             Accept("type W<'t> = Abstract<'t>"),
             Accept("let unw = |w: W<'a>| -> 'a w.0"),
             Accept(
-                "let p = { let y = never(); let g = |x| { y <- array::map([x], |e| \
+                "let p = { let mut y = never(); let g = |x| { y <- array::map([x], |e| \
                  W(e)); x }; y }",
             ),
             Accept(
@@ -1202,14 +1214,14 @@ async fn load_takes_an_annotated_earlier_binding() -> Result<()> {
     session_over(
         &[(
             "/m.gx",
-            "let k: fn(x: i64) -> i64 = super::g;\nlet j = k;\n\
+            "let mut k: fn(x: i64) -> i64 = super::g;\nlet j = k;\n\
              let w = |v| { k <- v; null }",
         )],
         &[
             Accept("type W<'t> = Abstract<'t>"),
             Accept("let unw = |w: W<'a>| -> 'a w.0"),
             Accept(
-                "let p = { let y: Array<W<i64>> = never(); let g = |x| { y <- \
+                "let p = { let mut y: Array<W<i64>> = never(); let g = |x| { y <- \
                  array::map([x], |e| W(e)); x }; let a = g(41); y }",
             ),
             Accept(
@@ -1241,7 +1253,7 @@ async fn load_takes_an_annotated_earlier_binding() -> Result<()> {
 const LOAD_DECIDES_PROGRAM_TYPE: &str = r##"{
     type W<'t> = Abstract<'t>;
     let unw = |w: W<'a>| -> 'a w.0;
-    let p = { let y = never(); let g = |x| { y <- array::map([x], |e| W(e)); x }; y };
+    let p = { let mut y = never(); let g = |x| { y <- array::map([x], |e| W(e)); x }; y };
     let status = mod d dynamic {
         sig { use super::{p, unw}; val s: fn(u: i64) -> string };
         source r#"let s = |u: i64| -> string super::unw(super::p[0]$)"#
@@ -1260,7 +1272,7 @@ const LOAD_READS_ANNOTATED_PROGRAM: &str = r##"{
     type W<'t> = Abstract<'t>;
     let unw = |w: W<'a>| -> 'a w.0;
     let p = {
-        let y: Array<W<i64>> = never();
+        let mut y: Array<W<i64>> = never();
         let g = |x| { y <- array::map([x], |e| W(e)); x };
         let a = g(41);
         y

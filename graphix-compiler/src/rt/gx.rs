@@ -553,16 +553,6 @@ pub(super) struct GX {
 }
 
 impl GX {
-    /// Start a compile batch: drop the outgoing batch's `<-` targets from
-    /// the static-resolution index so a later batch's call through one
-    /// dispatches dynamically, and clear the batch target set.
-    fn prune_static_resolution(&mut self) {
-        for id in self.ctx.cx.batch_connect_targets.iter() {
-            self.ctx.cx.bind_to_lambda.remove(id);
-        }
-        self.ctx.cx.batch_connect_targets.clear();
-    }
-
     /// The construction-time program's compile error, if it had one.
     pub(super) fn program_compiled(&self) -> Result<()> {
         match &self.program {
@@ -1545,7 +1535,6 @@ impl GX {
             exprs.iter().map(|e| e.resolve_modules(&self.resolvers, probes)),
         )
         .await?;
-        self.prune_static_resolution();
         let mut nodes: LPooled<Vec<_>> = LPooled::take();
         for e in exprs.iter() {
             let (n, advanced) =
@@ -1582,7 +1571,6 @@ impl GX {
                 .map(|e| e.resolve_modules(&self.resolvers, None)),
         )
         .await?;
-        self.prune_static_resolution();
         self.ctx.view().release_references();
         self.ctx.env.sweep_names();
         let scope = self.scope.clone();
@@ -1721,7 +1709,6 @@ impl GX {
             }))
             .await?;
             info!("parse and resolve time: {:?}", st.elapsed());
-            self.prune_static_resolution();
             // the check alone: definitions and call sites, no elaboration;
             // `--expand` prints each instance's step boundaries, so it builds
             let flags = if self.flags.contains(CFlag::ExpandSeq) {
@@ -1900,7 +1887,6 @@ impl GX {
         info!("resolve time: {:?}", st.elapsed());
         let output = exprs.last().map(|e| is_output_kind(&e.kind)).unwrap_or(false);
         let stmts = Arc::from_iter(exprs.into_iter());
-        self.prune_static_resolution();
         self.ctx.view().release_references();
         self.ctx.env.sweep_names();
         let before = self.ctx.env.clone();

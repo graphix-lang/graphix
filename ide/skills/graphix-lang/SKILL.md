@@ -101,6 +101,14 @@ event that says the work is done (`sys::exit(written ~ 0)`).
 
 ## The rules that bite (read these first)
 
+- **Bindings are immutable by default — declare `let mut` to write with
+  `<-` or take `&mut`**: `let mut n = 0; n <- n + 1`, `let mut (a, b) =
+  (0, 1)` (makes every leaf mutable), `seq let mut x = trig { .. }` (and
+  `on let mut`, `fresh let mut`). Function parameters, `select` pattern
+  bindings, `catch`/`with` bindings, `let rec` bindings, and trait `impl`
+  methods are always immutable; copy into a `let mut` local if needed. A
+  `let mut` binding is never generalized and never statically resolved as
+  a callee.
 - **Clock a handler with `on`**: `#on_press: |c| on c { n <- n + 1 }`.
   Every read in the block is its value when `c` fires, and a constant in
   it acts once an event (see "A block on one clock" below). By hand it is
@@ -491,7 +499,7 @@ no "cannot compute with [i64, f64]" let s = {f: |x| x + x}; (s.f(1), s.f(1.5))
 ok let mk = |z| |x| x; let h = mk(0); (h(1), h("s"))
 no "cannot compute with [i64, f64]" let mk = |z| |x| x + x; let h = mk(0); (h(1), h(1.5))
 ok let mk = |z| |x| x + x; let a = mk(0); let b = mk(0); (a(1), b(1.5))
-no "u64 does not contain string" let f = { let tm = |x| x; let r = &mut tm; *r <- |x: u64| x + u64:1; tm }; f("s")
+no "u64 does not contain string" let f = { let mut tm = |x| x; let r = &mut tm; *r <- |x: u64| x + u64:1; tm }; f("s")
 ok let s = {f: all}; s.f(2, 2)
 no "a variadic function where one of 1 arguments is wanted" let f: fn(x: i64) -> i64 = all; f(1)
 ```
@@ -601,12 +609,12 @@ function's result (`h(1).v` over `|x: 'a| {v: x}`) with no `-> T`. To
 find the set: strip, `--check`, restore what it names.
 
 ```graphix,cases
-ok let notice = null; notice <- "s"; notice
-no "declare n: [null, string]" let n: null = null; n <- "s"; n
+ok let mut notice = null; notice <- "s"; notice
+no "declare n: [null, string]" let mut n: null = null; n <- "s"; n
 ok array::fold([1], null, |acc, x| x)
 ok let h = |x: 'a| {v: x}; h(1).v
-no "will never match" let x = never(); let y = select x { null as _ => 0, i64 as i => i }; x <- 1; y
-ok let x: [i64, null] = never(); let y = select x { null as _ => 0, i64 as i => i }; x <- 1; y
+no "will never match" let mut x = never(); let y = select x { null as _ => 0, i64 as i => i }; x <- 1; y
+ok let mut x: [i64, null] = never(); let y = select x { null as _ => 0, i64 as i => i }; x <- 1; y
 ```
 
 A value a type-directed operation makes takes its type from what is
@@ -700,7 +708,7 @@ select x {
 ```graphix,cases
 ok let x: [i64, string] = 1; select x { Number as n => n + 1, s => 0 }
 ok let x: [i64, null] = 3; select x { t@ 3 => t + 1, _ => 0 }
-ok let n = 0; let hits = 0; select n { t@ 2 => hits <- t ~ hits + 1, _ => never() }
+ok let n = 0; let mut hits = 0; select n { t@ 2 => hits <- t ~ hits + 1, _ => never() }
 no "takes a pattern that tests the value" let x = 1; select x { t@ _ => t }
 no "a `,` separates" let x = (1.0, 2.0); select x { (f64 as n, f64 as a) => 1 }
 ok let v: [`A(i64), `B(i64), `C] = `C; select v { `A(m) | `B(m) => m, _ => 0 }
@@ -799,11 +807,11 @@ on let (x, y) = click { cursor <- (x, y) }
   plain block needs two.
 
 ```graphix,cases
-ok let n = 0; let h = |c| on c { n <- n + 1; null }; h(1)
-ok let n = 0; let ev = (1, 2); on let (a, b) = ev { n <- a + b }
-ok let v = 1; let r = &mut v; let k = 1; on k { *r <- *r + 1 }
-no "catch is not allowed inside an on block" let k = 1; let x = 0; on k { catch(e) x <- 0; x <- 1 }
-no "only legal in a seq block" let k = 1; let x = 0; on k { until x > 0; x <- 1 }
+ok let mut n = 0; let h = |c| on c { n <- n + 1; null }; h(1)
+ok let mut n = 0; let ev = (1, 2); on let (a, b) = ev { n <- a + b }
+ok let mut v = 1; let r = &mut v; let k = 1; on k { *r <- *r + 1 }
+no "catch is not allowed inside an on block" let k = 1; let mut x = 0; on k { catch(e) x <- 0; x <- 1 }
+no "only legal in a seq block" let k = 1; let mut x = 0; on k { until x > 0; x <- 1 }
 no "an on block names the event" let x = 0; on { x <- 1 }
 no "keyword" let on = 1; on
 ```
@@ -853,7 +861,7 @@ fresh let rec_ = selected { form(rec_) }
   (`any(data, k ~ data)`), move it out of the arm, or start the arm over.
 
 ```graphix,cases
-ok let k = 1; let n = 0; fresh k { on k { n <- n + 1 } }
+ok let k = 1; let mut n = 0; fresh k { on k { n <- n + 1 } }
 ok let k = 1; let v = fresh let x = k { x + 1 }; v
 ok let tab: [`A, `B] = `A; let d = 1; select uniq(tab) { t@ `A => fresh t { uniq(d) }, `B => 0 }
 no "it means nothing outside a seq block" let k = 1; let x = 0; fresh k { live(x) }
@@ -1043,7 +1051,7 @@ no "sync variadic" str::concat()
 
 ```graphix,fragment
 let clock = sys::time::timer(duration:1.s, true);
-let count = 0;
+let mut count = 0;
 count <- clock ~ count + 1;                       // driven counter
 data <- array::window(#n: 60, v ~ data, cast<f64>(v)?);  // sliding window
 select x { n if n < limit => x <- x + 1, _ => never() };  // state that stops
@@ -1150,6 +1158,6 @@ ok { let a = W(1); type W = Abstract<i64>; a.0 }
 ok let f = |a: M| a; type M = i64; f(1)
 ok type M = i64; let f = |a: M| a; f(1)
 ok let x: M = 1; type M = i64; x
-ok let e = []; e <- [1]; e
+ok let mut e = []; e <- [1]; e
 ok let f = |x: i64| #[native] x + 1; 1
 ```

@@ -167,7 +167,7 @@ pub(crate) fn analyze_bound_callee(
     let _profile = profile::phase(Phase::Analysis);
     let mut graph = collect_static_graph(g.body(), Some(g));
     if let Some(sb) = self_bind
-        && !ctx.rebinds(sb)
+        && !ctx.var_written(sb)
     {
         graph.add_self_bind(sb, g.instance_id());
     }
@@ -458,7 +458,7 @@ pub(crate) fn lambda_def<'a>(
 /// nor its return type can carry a function, reference, or abstract type
 /// whose specialization could differ from another instance of `bind`.
 fn can_use_self_bind(cs: &CallSite, bind: BindId, ctx: &CompileCtx) -> bool {
-    if ctx.rebinds(bind) {
+    if ctx.var_written(bind) {
         return false;
     }
     let Some(def) =

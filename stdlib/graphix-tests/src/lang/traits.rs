@@ -1969,7 +1969,7 @@ run!(
                 select take { u64:0 => `Eof, k => k ~ b[..k]$ }
             }
         };
-        let src = buffer::from_string("hello world");
+        let mut src = buffer::from_string("hello world");
         let m = Mem(&mut src);
         let result = buffer::to_string(Read::read_all(m)?)?
     "#
@@ -1996,7 +1996,7 @@ run!(
                 select take { u64:0 => `Eof, k => k ~ b[..k]$ }
             }
         };
-        let src = buffer::from_string("hello world");
+        let mut src = buffer::from_string("hello world");
         let m = Mem(&mut src);
         let result = select Read::read_exact(m, u64:5)? { `Eof => "<eof>", b => buffer::to_string(b)? }
     "#
@@ -2022,8 +2022,8 @@ run!(
                 select take { u64:0 => `Eof, k => k ~ b[..k]$ }
             }
         };
-        let a = buffer::from_string("abcdefghijklmnopqrstuvwxyz");
-        let b = buffer::from_string("pqrstuvwxyz");
+        let mut a = buffer::from_string("abcdefghijklmnopqrstuvwxyz");
+        let mut b = buffer::from_string("pqrstuvwxyz");
         let first = select Read::read_exact(Mem(&mut a), u64:15)? { `Eof => "<eof>", b => buffer::to_string(b)? };
         let rest = buffer::to_string(Read::read_all(Mem(&mut b))?)?;
         let result = [first, rest]
@@ -2051,7 +2051,7 @@ run!(
                 select take { u64:0 => `Eof, k => k ~ b[..k]$ }
             }
         };
-        let src = buffer::from_string("hello world");
+        let mut src = buffer::from_string("hello world");
         let m = Mem(&mut src);
         let text = |b: [bytes, `Eof]| select b { `Eof => "<eof>", b => buffer::to_string(b)$ };
         let result = seq {
@@ -2174,7 +2174,7 @@ const DYNAMIC_IMPL_RELOAD: &str = r#"
         impl Show for Counter { let show = |c| "two" };
         let make = |x| Counter(x)
     """;
-    let source = one;
+    let mut source = one;
     sys::net::publish("/local/dimpl3", source)?;
     let status = mod foo dynamic {
         sig { use core;
@@ -2841,7 +2841,7 @@ async fn trait_call_over_bottom_self(mode: Mode) -> Result<()> {
         let csize = 'c: Collection |c: 'c| Collection::fold(c, 0, |acc, x| acc + 1);
         let never_sized = csize(never());
         let sized = csize(["a", "b"]);
-        let seen = false;
+        let mut seen = false;
         seen <- never_sized ~ true;
         (sized, seen)
     }"#;
@@ -2859,7 +2859,7 @@ run!(
     trait_call_over_late_self,
     r#"{
     let csize = 'c: Collection |c: 'c| Collection::fold(c, 0, |acc, x| acc + 1);
-    let x = never();
+    let mut x = never();
     let s = csize(x);
     x <- ["a", "b"];
     s
@@ -3190,7 +3190,7 @@ run!(
         impl Store for Cell<'_> { let put = |c, v| { let r = c.0; *r <- v; 0 } };
         impl Store for Other<'_> { let put = |c, v| 1 };
         let widen = 'c: Store |c: 'c<[i64, string]>| -> i64 Store::put(c, "oops");
-        let x: i64 = 1;
+        let mut x: i64 = 1;
         let c: Cell<i64> = Cell(&mut x);
         let result = widen(c)
     "#
@@ -3346,7 +3346,7 @@ run!(
             impl Display for Counter { let fmt = |c| "two[c.0]" };
             let make = |x| Counter(x)
         """;
-        let source = one;
+        let mut source = one;
         sys::net::publish("/local/dimpl_core_reload", source)?;
         let status = mod foo dynamic {
             sig { use core;
@@ -3373,12 +3373,12 @@ run!(
     "/test.gx" => r#"
         let one = "let f = |x: i64| x + 100";
         let two = "let f = |x: i64| x + 200";
-        let source = one;
+        let mut source = one;
         let status = mod foo dynamic {
             sig { use core; val f: fn(x: i64) -> i64 };
             source source
         };
-        let n = 1;
+        let mut n = 1;
         let xs = select status {
             error as e => never(dbg(e)),
             null as _ => array::map(array::init(n, |i| i), |i| foo::f(i))
@@ -3413,7 +3413,7 @@ run!(
         type T = Abstract<i64>;
         let un = |t: T| -> i64 t.0;
         impl Display for T { let fmt = |t| "T[un(t)]" };
-        let step = 0;
+        let mut step = 0;
         step <- select step { k if k < 3 => (k ~ step) + 1, _ => never() };
         let a = "[T(0)]";
         let src = select step { 1 => "let x = 1", _ => never() };
@@ -3446,9 +3446,9 @@ run!(
         type Slow = Abstract<sys::io::Cursor>;
         impl Read for Slow { let read = |s, n| Read::read(s.0, n) };
         let two: [sys::io::Cursor, Slow] = Slow(sys::io::cursor("abcdefgh"));
-        let n = 0;
+        let mut n = 0;
         let y = select Read::read(n ~ two, n ~ u64:2)$ { `Eof => "<eof>", b => buffer::to_string(b)$ };
-        let got: Array<string> = [];
+        let mut got: Array<string> = [];
         got <- y ~ array::push(got, y);
         n <- y ~ n + 1;
         let result = select array::len(got) { 3 => got, _ => never() }
@@ -3465,14 +3465,14 @@ run!(
         trait Named { val name: fn(self) -> string };
         impl Named for i64 { let name = |s| "int" };
         impl Named for string { let name = |s| "text" };
-        let x: [i64, string] = 1;
-        let i: i64 = 1;
-        let step = 0;
+        let mut x: [i64, string] = 1;
+        let mut i: i64 = 1;
+        let mut step = 0;
         let of_union = #[native] Named::name(x);
         let of_one = Named::name(i);
-        let union_fires = 0;
+        let mut union_fires = 0;
         union_fires <- of_union ~ union_fires + 1;
-        let one_fires = 0;
+        let mut one_fires = 0;
         one_fires <- of_one ~ one_fires + 1;
         x <- select step { 1 => step ~ 2, 2 => step ~ "s", _ => never() };
         i <- select step { 1 => step ~ 2, 2 => step ~ 3, _ => never() };
@@ -3492,10 +3492,10 @@ run!(
         trait Show { val show: fn(self) -> string };
         impl Show for i64 { let show = |a| "i[a]" };
         impl Show for string { let show = |b| "s[b]" };
-        let x: [i64, string] = 1;
-        let step = 0;
+        let mut x: [i64, string] = 1;
+        let mut step = 0;
         let shown = #[native] Show::show(x);
-        let seen: Array<string> = [];
+        let mut seen: Array<string> = [];
         seen <- shown ~ array::push(seen, shown);
         x <- select step { 1 => step ~ 2, 2 => step ~ "q", 3 => step ~ "q", _ => never() };
         step <- select step { k if k < 6 => k + 1, _ => never() };
@@ -3855,7 +3855,7 @@ run!(
     r#"{
     type C = Abstract<i64>;
     trait Put { val put: fn(self, x: 'a) -> 'a };
-    let y = never();
+    let mut y = never();
     impl Put for C { let put = |s, x| { y <- x; x } };
     let c = C(1);
     (Put::put(c, 1), Put::put(c, "s"))
@@ -3871,7 +3871,7 @@ run!(
     r#"{
     type C = Abstract<i64>;
     trait Put { val put: fn(self, x: 'a) -> 'a };
-    let y = never();
+    let mut y = never();
     let keep = |x| { y <- x; x };
     impl Put for C { let put = |s, x| keep(x) };
     let c = C(1);
@@ -3888,7 +3888,7 @@ run!(
     r#"{
     type C = Abstract<i64>;
     trait Put { val put: fn(self, x: 'a) -> 'a };
-    let y = never();
+    let mut y = never();
     let st = {k: |x| { y <- x; y }};
     impl Put for C { let put = |s, x| st.k(x) };
     let c = C(1);
@@ -3904,7 +3904,7 @@ run!(
     r#"{
     type C = Abstract<i64>;
     trait Put { val put: fn(self, x: 'a) -> 'a };
-    let y = never();
+    let mut y = never();
     let k = |x| { y <- x; y };
     let st = {k};
     impl Put for C { let put = |s, x| st.k(x) };
@@ -3938,7 +3938,7 @@ run!(
     method_over_a_written_lambda_names_it,
     r#"{
     type C = Abstract<i64>;
-    let k = |s, x| x;
+    let mut k = |s, x| x;
     k <- |s, x| x;
     trait Put { val put: fn(self, x: 'a) -> 'a };
     impl Put for C { let put = |s, x| k(s, x) };
@@ -3954,7 +3954,7 @@ run!(
     method_handing_a_written_lambda_its_argument_annotated,
     r#"{
     type C = Abstract<i64>;
-    let k: fn(s: C, x: Any) -> Any = |s, x| x;
+    let mut k: fn(s: C, x: Any) -> Any = |s, x| x;
     k <- |s, x| x;
     trait Put { val put: fn(self, x: 'a) -> 'a };
     impl Put for C { let put = |s, x| { k(s, x); x } };
@@ -3971,7 +3971,7 @@ run!(
     method_over_outer_bindings_names_the_one_whose_type_is_the_cell,
     refused("a generic function cannot capture `q` whose type is not yet decided: annotate `q` where it is bound"),
     "/test.gx" => r#"
-        let p = never();
+        let mut p = never();
         let q = [p];
         trait T { val m: fn(self, x: 'a) -> 'a };
         impl T for i64 { let m = |s, x| { let n = array::len(q); p <- x; x } };
@@ -3983,7 +3983,7 @@ run!(
     method_over_outer_bindings_with_the_named_one_annotated,
     prints(r#"[i64:2, "s"]"#),
     "/test.gx" => r#"
-        let p: Any = never();
+        let mut p: Any = never();
         let q = [p];
         trait T { val m: fn(self, x: 'a) -> 'a };
         impl T for i64 { let m = |s, x| { let n = array::len(q); p <- x; x } };
@@ -4000,7 +4000,7 @@ run!(
     r#"{
     type C = Abstract<i64>;
     trait Put { val put: fn(self, x: 'a) -> 'a };
-    let y = never();
+    let mut y = never();
     let store = |s, x| { y <- x; y };
     impl Put for C { let put = (store, 1).0 };
     let c = C(1);
@@ -4016,7 +4016,7 @@ run!(
     default_method_value_no_lambda_over_an_outer_binding_refused,
     r#"{
     type C = Abstract<i64>;
-    let y = never();
+    let mut y = never();
     let store = |s, x| { y <- x; y };
     trait Put { val put: fn(self, x: 'a) -> 'a = select 1 { _ => store } };
     impl Put for C {};
@@ -4186,7 +4186,7 @@ run!(
 run!(
     method_value_read_of_a_binding_written_later_fits,
     r#"{
-    let h = never();
+    let mut h = never();
     trait T { val m: fn(self) -> i64 };
     impl T for i64 { let m = h };
     h <- once(|s: i64| s + 1);
@@ -4202,7 +4202,7 @@ run!(
     let g = |s: [i64, string]| -> string "<[s]>";
     let h = |s: string| -> i64 0;
     let c = |s| -> i64 7;
-    let u = never();
+    let mut u = never();
     let id = |s, x| x;
     trait T {
       val m: fn(self) -> [i64, null];
@@ -4238,7 +4238,7 @@ run!(
     r#"{
     type C = Abstract<i64>;
     trait Put { val put: fn(self, x: 'a) -> 'a };
-    let y: Any = never();
+    let mut y: Any = never();
     impl Put for C { let put = |s, x| { y <- x; x } };
     let c = C(1);
     (Put::put(c, 1), Put::put(c, "s"))
@@ -4250,7 +4250,7 @@ run!(
     default_method_over_an_outer_binding_refused,
     r#"{
     type C = Abstract<i64>;
-    let y = never();
+    let mut y = never();
     trait Put { val put: fn(self, x: 'a) -> 'a = |s, x| { y <- x; x } };
     impl Put for C {};
     let c = C(1);
@@ -4278,7 +4278,7 @@ run!(
     "#,
     "/test/m.gx" => r#"
         type C = Abstract<i64>;
-        let y = never();
+        let mut y = never();
         impl Put for C { let put = |s, x| { y <- x; x } };
         let c = C(1);
         let n = |u| u + y
@@ -4899,8 +4899,8 @@ run!(
     refused("type mismatch T does not contain [i64, string]"),
     "/test.gx" => r#"
         trait T { val mk: fn(self) -> {r: &mut self, n: i64} };
-        impl T for i64 { let mk = |s| {r: &mut s, n: 1} };
-        impl T for string { let mk = |s| {r: &mut s, n: 2} };
+        impl T for i64 { let mk = |s| { let mut m = s; {r: &mut m, n: 1} } };
+        impl T for string { let mk = |s| { let mut m = s; {r: &mut m, n: 2} } };
         let v: [i64, string] = "u";
         let result = T::mk(v).n
     "#
@@ -6201,7 +6201,7 @@ run!(
 run!(
     method_value_read_of_a_binding_written_at_another_result_refused,
     r#"{
-    let h = never();
+    let mut h = never();
     trait T { val m: fn(self) -> i64 };
     impl T for i64 { let m = h };
     h <- once(|s: i64| "x");
@@ -7027,10 +7027,9 @@ run!(
     FuseExpect::None
 );
 
-// nc-05: Trait impl methods rebound via `<-` are not statically frozen.
 run!(
-    trait_impl_rebound_method_follows_connect_at_runtime,
-    is(Value::I64(104)),
+    trait_impl_method_write_refused,
+    refused("cannot write `get`: binding is not declared `mut`"),
     "/test.gx" => r#"
         trait T {
             val get: fn(self) -> i64;
@@ -7040,14 +7039,14 @@ run!(
             let get = |x| x + 1;
             let swap = |x, trig| { get <- trig ~ (|y| y + 100); null }
         };
-        let n = 0;
+        let mut n = 0;
         n <- select n { k if k < 4 => k + 1, _ => never() };
         let trig = select n { 2 => 1, _ => never() };
         let _ = T::swap(0, trig);
         let v = T::get(n);
         let result = select n { 4 => v, _ => never() }
     "#
-);
+; FuseExpect::None);
 
 // Bonus parser bug: `type K<'a, 'b> = fn(?#x: 'a = 'b) -> i64` preserves `'b`.
 run!(
@@ -7137,7 +7136,7 @@ run!(
         impl Inc for &mut i64 {
             let inc = |self, n| { *self <- n ~ (*self + n); null }
         };
-        let x = 10;
+        let mut x = 10;
         let _ = Inc::inc(&mut x, 5);
         let result = select x { 15 => x, _ => never() }
     "#

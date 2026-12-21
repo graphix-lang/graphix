@@ -41,7 +41,7 @@ mod traits;
 pub mod tval;
 
 pub use callees::Saved;
-pub(crate) use callees::{StaticCallees, StaticHold};
+pub(crate) use callees::StaticCallees;
 // Packages implementing `Apply::emit_clif` take cranelift through the
 // compiler, so they stay in version lockstep with the JIT.
 pub use cranelift_codegen;
@@ -63,9 +63,9 @@ pub(crate) use input::{
     Completed, Input, Pending, Undecided, ZonkMark, check_and_fuse_with,
     check_attribute_census, check_attribute_targets, check_pending_imports,
     check_pending_names, defer_silent_catch, defer_unresolved_names,
-    defer_unresolved_names_seen, defer_written_names, holds_generic,
-    recheck_pending_typedefs, resite_pending_name, seed_node_types,
-    warn_later_block_names, with_attribute_frame, zonk_ctx,
+    defer_unresolved_names_seen, defer_written_names, recheck_pending_typedefs,
+    resite_pending_name, seed_node_types, warn_later_block_names, with_attribute_frame,
+    zonk_ctx,
 };
 pub use input::{
     check_and_fuse, compile, compile_script, compile_stmt, fusion_on, record_expr_types,

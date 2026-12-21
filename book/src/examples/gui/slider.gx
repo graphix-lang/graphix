@@ -7,7 +7,7 @@ use gui::{
 };
 mod icon;
 
-let volume = 50.0;
+let mut volume = 50.0;
 
 let col = column(
     #spacing: &15.0,

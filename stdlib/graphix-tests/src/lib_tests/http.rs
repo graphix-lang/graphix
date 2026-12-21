@@ -133,13 +133,13 @@ run!(http_invalid_header_is_500, r#"{
 // A request the server holds when it sleeps is answered 500.
 run!(http_request_held_at_the_sleep_is_500, r#"{
     let text = |b: http::Body| buffer::to_string_lossy(sys::io::Read::read_all(b)$);
-    let up = true;
+    let mut up = true;
     let handler = |req: http::Request| {
         up <- req ~ false;
         let t = sys::time::timer(duration:10.s, false);
         t ~ {body: "late [req.path]", headers: [], status: u16:200}
     };
-    let addr: string = never();
+    let mut addr: string = never();
     addr <- select up {
         true => http::server_addr(http::serve(#addr: "127.0.0.1:0", #handler: handler)$),
         false => never()
@@ -242,7 +242,7 @@ run!(http_abandoned_request_dropped_when_its_client_leaves, r#"{
 // ticks forever and the program never answers.
 run!(http_abandoned_request_instance_stops, r#"{
     let text = |b: http::Body| buffer::to_string_lossy(sys::io::Read::read_all(b)$);
-    let ticks = 0;
+    let mut ticks = 0;
     let silent = never<null>();
     let handler = |req: http::Request| {
         let t = sys::time::timer(req ~ duration:20.ms, true);
@@ -301,7 +301,7 @@ run!(http_concurrent_requests_pair, r#"{
 // nothing: each sequential request gets its own page.
 run!(http_sequential_requests_pair, r#"{
     let text = |b: http::Body| buffer::to_string_lossy(sys::io::Read::read_all(b)$);
-    let hits = 0;
+    let mut hits = 0;
     let handler = |req: http::Request| {
         hits <- req ~ hits + 1;
         let page = sys::time::after_idle(duration:50.ms, "page [req.path]");
@@ -343,7 +343,7 @@ run!(http_restart_same_address, r#"{
         headers: [],
         status: u16:200
     };
-    let mc = 10;
+    let mut mc = 10;
     let server = http::serve(#addr: "127.0.0.1:0", #max_connections: mc, #handler: handler)$;
     let addr = http::server_addr(server);
     let client = http::default_client(once(server))$;
@@ -430,7 +430,7 @@ run!(http_serve_waits_for_its_cert, r#"{
 async fn http_serve_forgets_its_server_asleep() -> Result<()> {
     const CODE: &str = r#"{
     let text = |b: http::Body| buffer::to_string_lossy(sys::io::Read::read_all(b)$);
-    let n = 0;
+    let mut n = 0;
     let addr = select n { 0 => "127.0.0.1:0", _ => never() };
     let handler = |req: http::Request| req ~ {body: "hello", headers: [], status: u16:200};
     let v = select n % 2 == 0 {
@@ -547,7 +547,7 @@ run!(http_a_reply_streams_a_reader, r#"{
     let r = http::request(client, "http://[addr]/")$;
     let framing = array::filter(r.headers, |(k, _)| k == "transfer-encoding" || k == "content-length");
     let line = select sys::io::Lines::lines(r.body)$ { `Eof => never(), l => l };
-    let lines: Array<string> = [];
+    let mut lines: Array<string> = [];
     lines <- line ~ array::push(lines, line);
     select array::len(lines) { 3 => "[framing] [lines]", _ => never() }
 }"#, |v: Result<&Value>| {
@@ -578,7 +578,7 @@ run!(http_a_reply_streams_a_reader_of_its_own, r#"{
 // its timer stops ticking, so the program goes idle and answers. One left
 // running ticks forever and the program never answers.
 run!(http_a_streamed_reply_lets_its_instance_go, r#"{
-    let ticks = 0;
+    let mut ticks = 0;
     let handler = |req: http::Request| {
         let t = sys::time::timer(req ~ duration:20.ms, true);
         ticks <- t ~ ticks + 1;
@@ -777,8 +777,8 @@ run!(http_rest_accepts_bytes_and_streams, r##"{
 // the handle inside the arm does not fire at wake, while a request after wake
 // reaches the restarted server.
 run!(http_serve_wake_emits_moved_not_fired, r#"{
-    let phase = 0;
-    let hits = 0;
+    let mut phase = 0;
+    let mut hits = 0;
     let srv = select phase != 1 {
         true => {
             let s = http::serve(

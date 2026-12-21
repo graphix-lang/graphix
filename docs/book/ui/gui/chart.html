@@ -608,12 +608,12 @@ charts).</li>
 <pre><code class="language-graphix">use gui::{window, chart, column::column, row::row, slider::slider, text::text};
 mod icon;
 
-let rate = 0.;
+let mut rate = 0.;
 let clock = sys::time::timer(cast&lt;duration&gt;(1. - rate)$, true);
 let x = cast&lt;f64&gt;(count(clock))$;
 
 let series = |start, end| {
-    let d = [];
+    let mut d = [];
     let y = rand::rand(#start, #end, #clock);
     on clock { d &lt;- array::window(#n:20, d, (x, y)) };
     d
@@ -776,8 +776,8 @@ mod icon;
 let clock = sys::time::timer(duration:1.s, true);
 let x = cast&lt;f64&gt;(count(clock))$;
 
-let avg_data = [];
-let err_data = [];
+let mut avg_data = [];
+let mut err_data = [];
 
 let avg = rand::rand(#start: 20., #end: 80., #clock);
 let noise = rand::rand(#start: 3., #end: 15., #clock);
@@ -902,7 +902,7 @@ let clock = sys::time::timer(duration:0.5s, true);
 let x = cast&lt;f64&gt;(count(clock))$;
 
 let series = |offset, scale| {
-    let d = [];
+    let mut d = [];
     let y = rand::rand(#start: 0., #end: scale, #clock) + offset;
     on clock { d &lt;- array::window(#n: 30, d, (x, y)) };
     d

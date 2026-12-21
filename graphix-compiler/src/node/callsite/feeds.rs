@@ -262,30 +262,10 @@ pub(crate) fn publish_production(
     if !fired && matches!(root, QuietAtRoot::Skip) {
         return false;
     }
-    let born = ctx.event.born();
-    let mut delivered = fired;
     let mut put = |id: BindId, v: Value| match (fired, root) {
         (true, _) => ctx.deliver(id, TagValue::tagged(v, tag), Notify::Walk),
         (false, QuietAtRoot::Skip) => (),
-        (false, QuietAtRoot::Stand) => {
-            if !born
-                && ctx.var_written(id)
-                && (ctx.event.variables.contains_key(&id)
-                    || bottom
-                    || ctx
-                        .rt
-                        .store_get(&id)
-                        .is_some_and(|(old, _)| !old.tag().is_bottom()))
-            {
-                return;
-            }
-            if born && ctx.var_written(id) && ctx.rt.store_get(&id).is_some() {
-                delivered = true;
-                ctx.deliver(id, TagValue::tagged(v, tag.moved_if(true)), Notify::Walk);
-                return;
-            }
-            ctx.stand(id, TagValue::tagged(v, tag));
-        }
+        (false, QuietAtRoot::Stand) => ctx.stand(id, TagValue::tagged(v, tag)),
     };
     match (feeds, bottom) {
         (Feeds::Id(id), true) => put(id, Value::Null),
@@ -296,5 +276,5 @@ pub(crate) fn publish_production(
             pat.bind(&v, &mut |id, v| put(id, v))
         }
     }
-    delivered
+    fired
 }

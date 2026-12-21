@@ -677,21 +677,29 @@ fn any(i: &mut Input) -> R<Expr> {
     Ok(ExprKind::Any { args: Arc::from_iter(args.drain(..)) }.to_expr(pos))
 }
 
-/// `let [rec] pattern[: type] = value`, with the value read by `value`:
+/// `let [rec | mut] pattern[: type] = value`, with the value read by `value`:
 /// the full `expr()` for a binding, the head form for a seq trigger.
 fn letbind_with(i: &mut Input, value: impl FnOnce(&mut Input) -> R<Expr>) -> R<BindExpr> {
     i.attempt(|i| {
         i.word_space("let")?;
         Ok(i.spaces())
     })?;
-    let rec = i
-        .optional(|i| {
+    let kw = |i: &mut Input, w: &'static str| {
+        i.optional(|i| {
             i.attempt(|i| {
-                i.word_space("rec")?;
+                i.word_space(w)?;
                 Ok(i.spaces())
             })
-        })?
-        .is_some();
+        })
+    };
+    let mut rec = kw(i, "rec")?.is_some();
+    let mutable = kw(i, "mut")?.is_some();
+    if mutable && kw(i, "rec")?.is_some() {
+        rec = true;
+    }
+    if rec && mutable {
+        return Err(i.because("a recursive binding cannot be mutable"));
+    }
     let pattern = patternexp::structure_pattern(i)?;
     if i.optional(|i| i.attempt(|i| i.sptoken('|')))?.is_some() {
         return Err(i.because("or-patterns are only legal in select arms"));
@@ -703,7 +711,7 @@ fn letbind_with(i: &mut Input, value: impl FnOnce(&mut Input) -> R<Expr>) -> R<B
     })?;
     i.sptoken('=')?;
     let value = value(i)?;
-    Ok(BindExpr { rec, pattern, typ, value })
+    Ok(BindExpr { rec, mutable, pattern, typ, value })
 }
 
 fn letbind(i: &mut Input) -> R<Expr> {

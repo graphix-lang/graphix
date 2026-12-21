@@ -338,34 +338,6 @@ fn params_union(env: &env::Env, held: &Type, written: &Type) -> Option<Type> {
     }
 }
 
-/// What a refusal of a write to `bind`, a generic binding, calls it (its
-/// module path, where a module holds it) and the hint that ends the
-/// refusal: the annotation that lets the write pass, none for a package's
-/// binding, which the program cannot annotate.
-pub(crate) fn generic_target(
-    env: &env::Env,
-    bind: &env::Bind,
-) -> (CompactString, &'static str) {
-    let mut parts = netidx_core::path::Path::parts(&bind.scope.0)
-        .filter(|p| !graphix_types::is_block_component(p))
-        .peekable();
-    let package = parts.peek().is_some_and(|p| env.package_roots.contains(*p));
-    let mut name = CompactString::new("");
-    for p in parts {
-        name.push_str(p);
-        name.push_str("::");
-    }
-    name.push_str(&bind.name);
-    let hint = match package {
-        true => "",
-        false => {
-            "; to write it at one type, write that type on its let (on its val, where an \
-             interface declares it)"
-        }
-    };
-    (name, hint)
-}
-
 /// A written `<-` whose value `bind` cannot hold: the target, its type,
 /// and the declaration that would hold both. `reads_target`: what is
 /// written reads `bind`.

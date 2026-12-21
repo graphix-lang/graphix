@@ -24,7 +24,7 @@
 // only the tail-position return path mints the placeholder.
 {
     let rec f = |n: i64| -> i64 select 1 / 0 { m => f(m) };
-    let v = f(1);
+    let mut v = f(1);
     v <- 1;
     v
 }

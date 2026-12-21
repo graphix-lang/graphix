@@ -1,2 +1,2 @@
 // Empty array element cell flowing into `seq` (`core::filter`) in a lambda default is tracked and fixed when the lambda closes.
-{ let a = 0; let r = 0; { let tm_f = |#tm_d = seq [] { a <- 1; a <- 2; r <- a }, tm_x: i64| 0; tm_f(0) } }
+{ let mut a = 0; let mut r = 0; { let tm_f = |#tm_d = seq [] { a <- 1; a <- 2; r <- a }, tm_x: i64| 0; tm_f(0) } }

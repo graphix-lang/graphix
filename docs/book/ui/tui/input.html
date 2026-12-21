@@ -324,7 +324,7 @@ raw mode, and dropping its input reader), and when the input goes
 false the display takes it back with a full repaint. Its result is the
 display's actual state, so start the program on the release and clear
 the level with the program's exit:</p>
-<pre><code class="language-graphix fragment">let suspended = false;
+<pre><code class="language-graphix fragment">let mut suspended = false;
 {
   catch(e) { println("could not run: [e]"); suspended &lt;- e ~ false };
   suspended &lt;- kk ~ true;
@@ -403,7 +403,7 @@ callback throws.</p>
   paragraph::paragraph
 };
 
-let count = 0;
+let mut count = 0;
 
 let handle = |e: Event| on_press(e, |k| on k {
   select k.code {
@@ -445,8 +445,8 @@ present only while editing:</p>
   paragraph::paragraph
 };
 
-let editing = false;
-let typed = "";
+let mut editing = false;
+let mut typed = "";
 
 // always enabled: 'e' starts editing
 let start = |e: Event| on_press(e, |k| on k {
@@ -491,7 +491,7 @@ input_handler(
   paragraph::paragraph
 };
 
-let last = "nothing yet";
+let mut last = "nothing yet";
 
 // the outer handler sees each event first and takes only 'a'
 let outer = |e: Event| on_press(e, |k| on k {
@@ -532,7 +532,7 @@ selected, sees no event at all.</p>
 <code>tui::event</code>:</p>
 <pre><code class="language-graphix">use tui::paragraph::paragraph;
 
-let last = "no key yet";
+let mut last = "no key yet";
 
 last &lt;- select tui::event {
   `Key(k) =&gt; "[k.code]",
@@ -558,8 +558,8 @@ paste, Backspace, Delete, Left, Right, Home, End) and answers <code>Stop</code> 
   text::text
 };
 
-let ed = line_edit::state("");
-let saved = "";
+let mut ed = line_edit::state("");
+let mut saved = "";
 
 // Enter saves the text and clears the editor; a paste and every other
 // key edit it
@@ -609,8 +609,8 @@ the form, as here, and it opens blank with the first field focused:</p>
   paragraph::paragraph
 };
 
-let filling = false;
-let greeting = "press f to fill in the form";
+let mut filling = false;
+let mut greeting = "press f to fill in the form";
 
 let name_form = form(
   #title: "Your name",
@@ -662,8 +662,8 @@ overlay(#layers: &amp;layers, base)
 };
 
 type Mode = [`Normal, `Insert];
-let mode: Mode = `Normal;
-let text = "";
+let mut mode: Mode = `Normal;
+let mut text = "";
 
 let handle = |e: Event| on_press(e, |k| on k {
   select (mode, k.code) {
@@ -693,7 +693,7 @@ input_handler(#handle: &amp;handle, &amp;paragraph(&amp;"[mode]: [text]"))
   paragraph::paragraph
 };
 
-let focused = 0;
+let mut focused = 0;
 let num_widgets = 3;
 
 let handle = |e: Event| on_press(e, |k| on k {

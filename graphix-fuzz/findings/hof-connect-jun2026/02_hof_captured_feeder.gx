@@ -8,4 +8,4 @@
 // external ref the callback body (and fold's init) reads that resolves to a
 // kernel local. This settling variant (`k <- 5`, fires once then quiesces)
 // both modes AGREE on.
-{ let a = [i64:1, i64:2, i64:3]; let k = i64:0; k <- i64:5; array::map(a, |e| e + k) }
+{ let a = [i64:1, i64:2, i64:3]; let mut k = i64:0; k <- i64:5; array::map(a, |e| e + k) }

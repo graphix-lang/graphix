@@ -1,4 +1,4 @@
-//! Finding the lets a block writes costs what the block holds, however
+//! Checking writes past many bindings costs what the block holds, however
 //! many bindings stand between a write and the let it names.
 
 #![cfg(target_os = "linux")]
@@ -10,7 +10,11 @@ use common::{Instructions, graphix};
 fn writes(n: usize, target: usize) -> String {
     let mut body = String::new();
     for i in 0..n {
-        body.push_str(&format!("let x{i} = {i}; "));
+        if i == target {
+            body.push_str(&format!("let mut x{i} = {i}; "));
+        } else {
+            body.push_str(&format!("let x{i} = {i}; "));
+        }
     }
     for _ in 0..n {
         body.push_str(&format!("x{target} <- v; "));

@@ -40,7 +40,7 @@ val rk1: &mut bool;
 val f0: fn(a0: string) -> List<Array<i64>>;
 val f1: fn(a0: bool, a1: string) -> Array<List<bool>>;
 // file-v1: m1.gx
-let k1: bool = super::m0::teq(super::m0::mk(i64:9223372036854775807), super::m0::mk(i64:7));
+let mut k1: bool = super::m0::teq(super::m0::mk(i64:9223372036854775807), super::m0::mk(i64:7));
 let rk1: &mut bool = &mut k1;
 let f0 = |v1: string| -> List<Array<i64>> super::m0::f0(&(f64:1.0));
 let f1 = |v2: bool, v3: string| -> Array<List<bool>> [[<v2>], [<k1>], [<true, true, false>]];

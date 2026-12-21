@@ -3,7 +3,7 @@ use tui::{
   paragraph::paragraph
 };
 
-let last = "nothing yet";
+let mut last = "nothing yet";
 
 // the outer handler sees each event first and takes only 'a'
 let outer = |e: Event| on_press(e, |k| on k {

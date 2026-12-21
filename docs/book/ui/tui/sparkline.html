@@ -218,7 +218,7 @@ sparkline(#max: &amp;100.0, &amp;data)
 let data = {
     let clock = sys::time::timer(duration:0.3s, true);
     let v = rand::rand(#clock, #start:0., #end:100.);
-    let d = [];
+    let mut d = [];
     let color = select v {
         v if v &lt;= 25. =&gt; `Green,
         v if v &lt;= 50. =&gt; `Yellow,
@@ -285,11 +285,11 @@ use sys::{net, time};
 // publish to point the chart at any other publisher.
 let tick = time::timer(duration:1.s, true);
 let t = cast&lt;f64&gt;(count(tick))$;
-let cpu_source = 50.0;
+let mut cpu_source = 50.0;
 cpu_source &lt;- tick ~ 50.0 + 40.0 * math::sin(t / 7.0);
 net::publish("/local/graphix/sparkline_rolling/cpu", cpu_source);
 
-let data: Array&lt;f64&gt; = [];
+let mut data: Array&lt;f64&gt; = [];
 let new_value: f64 = net::subscribe("/local/graphix/sparkline_rolling/cpu")$;
 
 data &lt;- array::window(

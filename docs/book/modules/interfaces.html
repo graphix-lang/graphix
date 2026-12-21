@@ -435,7 +435,8 @@ siblings, so its check may not decide a type the code around it left
 open. Here the parent leaves the type of <code>cell</code> open and the child,
 which has a <code>p/c.gxi</code> interface, would decide it by writing to it:</p>
 <pre><code class="language-graphix fragment">// p.gx
-let cell = never();
+let mut cell = never();
+let cell_ref = &amp;mut cell;
 let v = 1;
 mod c;
 </code></pre>
@@ -443,13 +444,13 @@ mod c;
 val w: i64;
 </code></pre>
 <pre><code class="language-graphix fragment">// p/c.gx
-use super::cell;
+use super::cell_ref;
 let w = 2;
-cell &lt;- w
+*cell_ref &lt;- w
 </code></pre>
 <p>The check refuses it: "the check decides a type the code around the
 module left open: annotate <code>cell</code>". Annotate the binding where it is
-declared, <code>let cell: i64 = never();</code>, and the child's write is checked
+declared, <code>let mut cell: i64 = never();</code>, and the child's write is checked
 against that type.</p>
 <h2 id="interfaces-with-netidx-modules"><a class="header" href="#interfaces-with-netidx-modules">Interfaces with Netidx Modules</a></h2>
 <p>Interface files also work with modules stored in netidx. The naming convention
@@ -546,7 +547,7 @@ let increment = |#trig: Any, c: &amp;mut Counter| -&gt; null {
 <p><strong>main.gx</strong>:</p>
 <pre><code class="language-graphix fragment">mod counter;
 
-let c = counter::make(0);
+let mut c = counter::make(0);
 counter::increment(#trig:null, &amp;mut c);
 // 1
 let value = counter::get(c)

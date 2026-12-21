@@ -22,7 +22,7 @@
         let a = select n / 0 { m => m };
         a + 0
     };
-    let v = g(1);
+    let mut v = g(1);
     v <- 1;
     v
 }

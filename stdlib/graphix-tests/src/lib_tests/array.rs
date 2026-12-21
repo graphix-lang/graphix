@@ -319,9 +319,9 @@ run!(array_iter, ARRAY_ITER, |v: Result<&Value>| {
 
 const ARRAY_ITERQ: &str = r#"
 {
-   let a = [1, 2, 3, 4];
+   let mut a = [1, 2, 3, 4];
    a <- [5, 6, 7, 8];
-   let clock: Any = once(null);
+   let mut clock: Any = once(null);
    let v = array::iterq(#clock, a);
    clock <- v;
    array::group(v, |n, _| n == 8)
@@ -380,7 +380,7 @@ const ARRAY_FOLD_MIDCHAIN_FIRE: &str = r#"
     0 => [0],
     _ => acc
   });
-  let c = 0;
+  let mut c = 0;
   c <- evens ~ c + 1;
   sys::time::after_idle(duration: 50.ms, c) ~ c
 }
@@ -459,7 +459,7 @@ run!(
 // A scalar `array::fold` result flowing into a `connect` sets `s`
 // (lift.rs fold_into_connect_quiesces pins that it then quiesces).
 const FOLD_INTO_CONNECT: &str = r#"
-{ let a = [1, 2, 3]; let s = 0; s <- array::fold(a, 0, |acc, e| acc + e); filter(s, |v| v == 6) }
+{ let a = [1, 2, 3]; let mut s = 0; s <- array::fold(a, 0, |acc, e| acc + e); filter(s, |v| v == 6) }
 "#;
 
 run!(fold_into_connect, FOLD_INTO_CONNECT, |v: Result<&Value>| {
@@ -650,7 +650,7 @@ run!(array_group2, ARRAY_GROUP2,
 // elements that arrive meanwhile are judged once th has a value.
 run!(array_group_waits_for_an_answer, r#"
 {
-    let th: [i64, null] = null;
+    let mut th: [i64, null] = null;
     th <- sys::time::timer(duration:50.ms, false) ~ 2;
     let a = array::iter([1, 2, 3, 4, 5, 6]);
     array::group(a, |n, _| n >= th$)
@@ -1209,7 +1209,7 @@ run!(find_map_tuple_arm, FIND_MAP_TUPLE_ARM, |v: Result<&Value>| {
 #[tokio::test(flavor = "multi_thread")]
 async fn group_takes_what_queued_while_it_waited() -> Result<()> {
     const CODE: &str = r#"{
-  let x = never();
+  let mut x = never();
   x <- array::iter([1, 2, 3, 4, 5, 6]);
   array::group(x, |n, x| sys::time::after_idle(duration:20.ms, n == 2))
 }"#;
@@ -1224,13 +1224,13 @@ async fn group_takes_what_queued_while_it_waited() -> Result<()> {
 // A predicate re-fired by what else it reads, with no element waiting,
 // answers nothing: no empty group.
 run!(group_answers_only_a_waiting_element, r#"{
-    let c = 0;
+    let mut c = 0;
     c <- select c { n if n < 8 => n + 1, _ => never() };
-    let limit = 3;
+    let mut limit = 3;
     let x = array::iter([1, 2, 3]);
     let g = array::group(x, |n, x| n >= limit);
     limit <- select c { 5 => 1, _ => never() };
-    let log: Array<Array<i64>> = [];
+    let mut log: Array<Array<i64>> = [];
     log <- g ~ array::push(log, g);
     select c { 8 => log, _ => never() }
 }"#, |v: Result<&Value>| {
@@ -1241,11 +1241,11 @@ run!(group_answers_only_a_waiting_element, r#"{
 // each answer is the element's in flight, so every group ends at an even
 // element.
 run!(group_late_answer_belongs_to_its_element, r#"{
-    let c = 0;
+    let mut c = 0;
     c <- select c < 8 { true => c + 1, false => never() };
-    let pred = |n: i64, x: i64| { let r = never(); r <- x; r % 2 == 0 };
+    let pred = |n: i64, x: i64| { let mut r = never(); r <- x; r % 2 == 0 };
     let g = array::group(c, pred);
-    let log: Array<Array<i64>> = [];
+    let mut log: Array<Array<i64>> = [];
     log <- g ~ array::push(log, g);
     sys::time::after_idle(duration: 200.ms, log) ~ log
 }"#, |v: Result<&Value>| {
@@ -1261,7 +1261,7 @@ run!(group_is_reborn_with_a_seq_run, r#"{
         let g = array::group(k, |n, v| n == 2);
         g
     };
-    let log: Array<Array<i64>> = [];
+    let mut log: Array<Array<i64>> = [];
     log <- r ~ array::push(log, r);
     sys::time::after_idle(duration: 300.ms, t) ~ log
 }"#, |v: Result<&Value>| {
@@ -1331,7 +1331,7 @@ run!(
     array_sort_by_follows_its_key,
     r#"{
     let rows = [("b", 1), ("a", 2)];
-    let by_name = false;
+    let mut by_name = false;
     by_name <- true;
     let sorted = array::sort_by(rows, |(n, k)| select by_name { true => n, false => "[k]" });
     array::group(array::map(sorted, |(n, _)| n), |len, _| len == 2)

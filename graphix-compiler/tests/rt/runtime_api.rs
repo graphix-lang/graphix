@@ -277,7 +277,7 @@ async fn a_wrong_typed_set_is_refused_interp() -> Result<()> {
 #[tokio::test]
 async fn a_wrong_typed_set_deref_is_refused() -> Result<()> {
     let (gx, mut rx) = start(BitFlags::empty()).await?;
-    let m = gx.compile(literal!("let s = {a: 1, b: 2}; let r = &mut s.a; s")).await?;
+    let m = gx.compile(literal!("let mut s = {a: 1, b: 2}; let r = &mut s.a; s")).await?;
     let sid = m.exprs[2].id;
     produced(&gx, &mut rx, sid).await;
     let env = gx.get_env().await?;
@@ -527,7 +527,7 @@ async fn debugger_why_marks_again_on_cycle_and_depth_limit() -> Result<()> {
         literal!(
             "{\n\
                let u: i64 = cast<i64>(\"x\")$;\n\
-               let f: fn() -> i64 = || u;\n\
+               let mut f: fn() -> i64 = || u;\n\
                let a = f();\n\
                let b = a ~ 1;\n\
                f <- || b;\n\
@@ -573,7 +573,7 @@ async fn debugger_why_marks_again_on_cycle_and_depth_limit() -> Result<()> {
 #[tokio::test(flavor = "current_thread")]
 async fn empty_batch_write_loop_does_not_starve_current_thread() -> Result<()> {
     let (gx, _rx) = start(BitFlags::empty()).await?;
-    let _loop = gx.compile(literal!("let n = 0; n <- n + 1")).await?;
+    let _loop = gx.compile(literal!("let mut n = 0; n <- n + 1")).await?;
     let env = timeout(Duration::from_secs(3), async {
         for _ in 0..5 {
             tokio::task::yield_now().await;
@@ -664,7 +664,9 @@ async fn embedder_writes_to_deleted_bindings_do_not_leak_store() -> Result<()> {
     let path_r = ModPath::from(["r"]);
     for _ in 0..3 {
         let m = gx
-            .compile(literal!("let x: i64 = 0; let s = {a: 1, b: 2}; let r = &mut s.a"))
+            .compile(literal!(
+                "let x: i64 = 0; let mut s = {a: 1, b: 2}; let r = &mut s.a"
+            ))
             .await?;
         gx.wait_idle().await?;
         let env = gx.get_env().await?;
@@ -832,7 +834,7 @@ async fn rearmed_or_cancelled_timer_ignores_stale_completion_and_keeps_handle()
 
 /// Failing `compile_script_root` (on `CFlag::WarningsAreErrors`) and failing
 /// `compile_callable` (in `check_and_fuse_with` after elaborating an instance)
-/// both roll back `env`, `lambda_defs`, `connect_targets`, `tags`, and
+/// both roll back `env`, `lambda_defs`, `mut_binds`, `tags`, and
 /// `bind_reads`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_script_warning_and_callable_compile_roll_back_state() -> Result<()> {
@@ -875,7 +877,7 @@ async fn failed_script_warning_and_callable_compile_roll_back_state() -> Result<
             "#[tail_recursive]\n\
              let rec bad = |x: i64| -> i64 {\n\
                let inner = |y: i64| y + 1;\n\
-               let v = 0;\n\
+               let mut v = 0;\n\
                v <- x;\n\
                let tag = `CallableLeakedTag;\n\
                select x { 0 => inner(0), n => bad(n - 1) + 1 }\n\
@@ -892,7 +894,7 @@ async fn failed_script_warning_and_callable_compile_roll_back_state() -> Result<
             (
                 ctx.env.by_id.len(),
                 ctx.cx.lambda_defs.len(),
-                ctx.cx.connect_targets.len(),
+                ctx.cx.mut_binds.len(),
                 ctx.cx.bind_to_lambda.len(),
             )
         })
@@ -909,7 +911,7 @@ async fn failed_script_warning_and_callable_compile_roll_back_state() -> Result<
             (
                 ctx.env.by_id.len(),
                 ctx.cx.lambda_defs.len(),
-                ctx.cx.connect_targets.len(),
+                ctx.cx.mut_binds.len(),
                 ctx.cx.bind_to_lambda.len(),
             )
         })
@@ -1327,7 +1329,7 @@ async fn release_references_runs_before_saved_snapshot_in_compile_and_check() ->
     let _rx_drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
 
     let _saved =
-        gx.compile(literal!("let saved: fn(x: i64) -> i64 = |x: i64| x")).await?;
+        gx.compile(literal!("let mut saved: fn(x: i64) -> i64 = |x: i64| x")).await?;
     gx.wait_idle().await?;
 
     let trait_src = literal!(

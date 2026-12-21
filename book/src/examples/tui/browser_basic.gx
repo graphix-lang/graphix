@@ -1,7 +1,7 @@
 use tui::{Size, block::block, browser::browser};
 
-let selected_path: [string, null] = never();
-let size: Size = never();
+let mut selected_path: [string, null] = never();
+let mut size: Size = never();
 
 block(
     #border: &`None,

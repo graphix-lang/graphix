@@ -18,7 +18,7 @@ async fn run(code: &str, mode: Mode) -> Result<Vec<i64>> {
 // A closure's write to a variable it captured is seen by the next step.
 async fn closure_write_is_seen(mode: Mode) -> Result<()> {
     let code = r#"{
-        let b = 0;
+        let mut b = 0;
         let put = |v| { b <- v; v };
         let go = 1;
         seq go { put(5); let s = b; s }
@@ -31,7 +31,7 @@ async fn closure_write_is_seen(mode: Mode) -> Result<()> {
 // variable, not a `&` written in the seq.
 async fn ref_write_through_a_variable_is_seen(mode: Mode) -> Result<()> {
     let code = r#"{
-        let c = 0;
+        let mut c = 0;
         let r = &mut c;
         let set = |p: &mut i64, v| { *p <- v; v };
         let go = 1;
@@ -44,7 +44,7 @@ async fn ref_write_through_a_variable_is_seen(mode: Mode) -> Result<()> {
 // A variable only a callee writes is live under `seqq`, not captured.
 async fn seqq_callee_write_is_live(mode: Mode) -> Result<()> {
     let code = r#"{
-        let b = 0;
+        let mut b = 0;
         let put = |v| { b <- v; v };
         let go = 1;
         seqq go { put(5); until true; let s = b; s }
@@ -57,12 +57,12 @@ async fn seqq_callee_write_is_live(mode: Mode) -> Result<()> {
 // capture live: each queued run reads `e` as it was enqueued.
 async fn seqq_ref_argument_keeps_captures(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 4 => n + 1, _ => never() };
         let request = select step { 1 | 2 | 3 => step, _ => never() };
-        let e = 0;
+        let mut e = 0;
         e <- request ~ e + 10;
-        let d = 0;
+        let mut d = 0;
         let q = &mut d;
         let look = |p: &mut i64| *p;
         seqq request { look(q); e }
@@ -75,8 +75,8 @@ async fn seqq_ref_argument_keeps_captures(mode: Mode) -> Result<()> {
 // change of its source while a later step waits is not seen.
 async fn passed_let_does_not_track(mode: Mode) -> Result<()> {
     let code = r#"{
-        let v = 0;
-        let w = never();
+        let mut v = 0;
+        let mut w = never();
         v <- sys::time::after_idle(duration:50.ms, 7);
         w <- sys::time::after_idle(duration:100.ms, 1);
         let go = 1;
@@ -103,7 +103,7 @@ async fn until_true_at_entry(mode: Mode) -> Result<()> {
 // `a`'s one fire at the last step's entry.
 async fn let_fire_reaches_a_later_cycle(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 8 => n + 1, _ => never() };
         let go = select step { 1 => step, _ => never() };
         let ready = select step { n if n >= 4 => true, _ => false };
@@ -118,14 +118,14 @@ async fn let_fire_reaches_a_later_cycle(mode: Mode) -> Result<()> {
 // 1 (completing with 2) and never reaches 2 (stalling).
 async fn let_fire_read_live_is_not_raised_again(mode: Mode) -> Result<()> {
     let stall = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 8 => n + 1, _ => never() };
         let go = select step { 2 => step, _ => never() };
         seq go { let a = go; until live(count(a)) >= 2; a }
     }"#;
     assert_eq!(run(stall, mode).await?, Vec::<i64>::new());
     let control = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 8 => n + 1, _ => never() };
         let go = select step { 2 => step, _ => never() };
         seq go { let a = go; until live(count(a)) >= 1; a }
@@ -138,7 +138,7 @@ async fn let_fire_read_live_is_not_raised_again(mode: Mode) -> Result<()> {
 // the run waits.
 async fn until_sees_the_write_before_it(mode: Mode) -> Result<()> {
     let code = r#"{
-        let flag = true;
+        let mut flag = true;
         seq { flag <- false; until flag; 42 }
     }"#;
     assert_eq!(run(code, mode).await?, [] as [i64; 0]);
@@ -149,7 +149,7 @@ async fn until_sees_the_write_before_it(mode: Mode) -> Result<()> {
 async fn try_sees_the_write_before_it(mode: Mode) -> Result<()> {
     let code = r#"{
         let f = |x: i64| -> Result<i64, `E> select x { 0 => error(`E), n => n };
-        let x = 0;
+        let mut x = 0;
         seq { x <- 7; let v = try { f(x)? } with(_) { -1 }; v }
     }"#;
     assert_eq!(run(code, mode).await?, [7]);
@@ -162,7 +162,7 @@ async fn dynamic_callee_write_is_seen(mode: Mode) -> Result<()> {
     for form in ["seq", "seqq"] {
         let code = format!(
             r#"{{
-                let b = 0;
+                let mut b = 0;
                 let k = 1;
                 let f = select k {{ 1 => |v| {{ b <- v; v }}, _ => |v| v }};
                 let go = 1;
@@ -178,7 +178,7 @@ async fn dynamic_callee_write_is_seen(mode: Mode) -> Result<()> {
 // lands, so the write starts the next run.
 async fn own_trigger_write_starts_the_next_run(mode: Mode) -> Result<()> {
     let code = r#"{
-        let t = 0;
+        let mut t = 0;
         seq t { t <- select t { n if n < 5 => n + 1, _ => never() } };
         t
     }"#;
@@ -188,11 +188,11 @@ async fn own_trigger_write_starts_the_next_run(mode: Mode) -> Result<()> {
 
 async fn kernels_are_reborn_at_each_run(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 30 => n + 1, _ => never() };
         let x = select step { 1 | 10 | 20 => step, _ => never() };
-        let acc = 0;
-        let runs = 0;
+        let mut acc = 0;
+        let mut runs = 0;
         seq x {
             acc <- acc + x;
             acc + array::fold([1], 42, |v0, kv| x);
@@ -208,7 +208,7 @@ async fn kernels_are_reborn_at_each_run(mode: Mode) -> Result<()> {
 
 async fn restart_builtins_are_reborn_at_each_run(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 30 => n + 1, _ => never() };
         let request = select step { 1 | 20 => step, _ => never() };
         let k = 5;
@@ -282,7 +282,7 @@ run!(
 async fn arm_born_at_each_run(mode: Mode) -> Result<()> {
     let code = r#"{
         let request = array::iter([1, 2, 3, 4]);
-        let status = -1;
+        let mut status = -1;
         seqq let n = request {
             status <- -1;
             let chosen = select sys::time::after_idle(duration:1.ms, n % 2) {
@@ -300,10 +300,10 @@ modes!(arm_born_at_each_run);
 
 async fn local_let_is_sampled_at_each_later_step(mode: Mode) -> Result<()> {
     let code = r#"{
-        let note = 0;
+        let mut note = 0;
         let r = &mut note;
-        let a = 0;
-        let b = 0;
+        let mut a = 0;
+        let mut b = 0;
         let go = 1;
         seq go {
             let v = go + 1;
@@ -325,10 +325,10 @@ modes!(local_let_is_sampled_at_each_later_step);
 // builtin under `live`, which counts `ev`'s one fire.
 async fn a_fire_while_a_step_waits_reaches_live(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 8 => n + 1, _ => never() };
         let go = select step { 1 => step, _ => never() };
-        let ev = never();
+        let mut ev = never();
         ev <- select step { 2 => step, _ => never() };
         let ready = select step { n if n >= 4 => true, _ => false };
         seq go { until live(ready); live(count(ev)) }
@@ -343,10 +343,10 @@ async fn a_trigger_fired_while_its_step_waited_starts_a_nested_seq(
     mode: Mode,
 ) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 8 => n + 1, _ => never() };
         let go = select step { 1 => step, _ => never() };
-        let t = never();
+        let mut t = never();
         t <- select step { 2 => step, _ => never() };
         let ready = select step { n if n >= 4 => true, _ => false };
         seq go { until live(ready); seq let k = t { k * 10 } }
@@ -360,10 +360,10 @@ async fn a_trigger_fired_while_its_step_waited_starts_a_nested_seq(
 // reference's own fire, so the target's is the one left to owe.
 async fn a_target_written_while_a_step_waited_is_caught_up(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 8 => n + 1, _ => never() };
         let go = select step { 1 => step, _ => never() };
-        let x = never();
+        let mut x = never();
         x <- select step { 2 => step, _ => never() };
         let p = &x;
         let ready = select step { n if n >= 4 => true, _ => false };
@@ -376,10 +376,10 @@ async fn a_target_written_while_a_step_waited_is_caught_up(mode: Mode) -> Result
 // So is what a callee bound at its dispatch captures.
 async fn a_callee_bound_at_a_step_entry_is_caught_up(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 8 => n + 1, _ => never() };
         let go = select step { 1 => step, _ => never() };
-        let ev = never();
+        let mut ev = never();
         ev <- select step { 2 => step, _ => never() };
         let k = 1;
         let f = select k { 1 => |u: i64| count(ev), _ => |u: i64| 0 };
@@ -395,10 +395,10 @@ async fn a_callee_bound_at_a_step_entry_is_caught_up(mode: Mode) -> Result<()> {
 // reads the input.
 async fn a_fire_no_step_read_is_owed_to_the_next_run(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 14 => n + 1, _ => never() };
         let go = select step { 3 | 10 => step, _ => never() };
-        let ev = never();
+        let mut ev = never();
         ev <- select step { 1 | 7 => step, _ => never() };
         seq go { live(count(ev)) }
     }"#;
@@ -410,10 +410,10 @@ async fn a_fire_no_step_read_is_owed_to_the_next_run(mode: Mode) -> Result<()> {
 // next run is owed nothing and waits.
 async fn a_fire_an_awake_step_read_is_not_owed_again(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 14 => n + 1, _ => never() };
         let go = select step { 1 | 8 => step, _ => never() };
-        let ev = never();
+        let mut ev = never();
         ev <- select step { 3 => step, _ => never() };
         seq go { live(count(ev)) }
     }"#;
@@ -425,10 +425,10 @@ async fn a_fire_an_awake_step_read_is_not_owed_again(mode: Mode) -> Result<()> {
 // second run waits for the next fire and the third is dropped.
 async fn a_nested_seq_waits_for_its_trigger_in_every_run(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 24 => n + 1, _ => never() };
         let go = select step { 1 | 9 | 17 => step, _ => never() };
-        let t = never();
+        let mut t = never();
         t <- select step { TS => step, _ => never() };
         seq go { seq let k = t { k * 10 } }
     }"#;
@@ -443,10 +443,10 @@ async fn a_nested_seq_waits_for_its_trigger_in_every_run(mode: Mode) -> Result<(
 // on its trigger alone, as it does in a function the step names.
 async fn a_callback_born_with_its_step_fires_nothing(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 24 => n + 1, _ => never() };
         let go = select step { 1 | 9 | 17 => step, _ => never() };
-        let t = never();
+        let mut t = never();
         t <- select step { 3 => step, _ => never() };
         let p = |x| x ~ true;
         seq go { live(count(CALL)) }
@@ -472,12 +472,12 @@ async fn a_callback_born_with_its_step_fires_nothing(mode: Mode) -> Result<()> {
 // from a variable answers what its body computes in this run.
 async fn a_call_born_with_its_step_answers_this_run(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 24 => n + 1, _ => never() };
         let go = select step { 1 | 9 | 17 => step, _ => never() };
         let k = 1;
         let f = select k {
-            1 => |u: i64| { let s = never(); s <- u + 100; s },
+            1 => |u: i64| { let mut s = never(); s <- u + 100; s },
             _ => |u: i64| 0
         };
         seq go { f(go) }
@@ -491,10 +491,10 @@ async fn a_call_born_with_its_step_answers_this_run(mode: Mode) -> Result<()> {
 // last, which names `x`, waits for the 9.
 async fn a_fire_read_through_a_reference_is_spent(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 14 => n + 1, _ => never() };
         let go = select step { 1 => step, _ => never() };
-        let x = never();
+        let mut x = never();
         x <- select step { 3 | 9 => step, _ => never() };
         let p = &x;
         seq go { let a = live(count(*p)); until live(step) >= 6; live(uniq(x)) }
@@ -507,10 +507,10 @@ async fn a_fire_read_through_a_reference_is_spent(mode: Mode) -> Result<()> {
 // fire of what it captures between two runs is owed to the next entry.
 async fn a_callee_bound_in_an_earlier_run_is_caught_up(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 20 => n + 1, _ => never() };
         let go = select step { 1 | 10 => step, _ => never() };
-        let ev = never();
+        let mut ev = never();
         ev <- select step { 2 | 7 => step, _ => never() };
         let k = 1;
         let f = select k { 1 => |u: i64| count(ev), _ => |u: i64| 0 };
@@ -529,14 +529,14 @@ async fn a_callee_bound_in_an_earlier_run_is_caught_up(mode: Mode) -> Result<()>
 // nothing of the 5 `ev` took meanwhile, and answers the 22.
 async fn a_step_asleep_with_its_machine_saw_what_came_before(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 30 => n + 1, _ => never() };
         let go = select step { 1 | 14 => step, _ => never() };
-        let is_on = true;
+        let mut is_on = true;
         is_on <- select step { 9 => false, 11 => true, _ => never() };
-        let ev = never();
+        let mut ev = never();
         ev <- select step { 5 | 22 => step, _ => never() };
-        let k = 1;
+        let mut k = 1;
         k <- select step { 12 => 2, _ => never() };
         let f = select k { 1 => |u: i64| -> i64 never(), _ => |u: i64| uniq(ev) };
         select is_on { true => seq go { live(f(0)) }, false => never() }
@@ -551,10 +551,10 @@ async fn a_step_asleep_with_its_machine_saw_what_came_before(mode: Mode) -> Resu
 // fire or in a later one.
 async fn a_fire_read_through_a_bound_callee_is_spent(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 16 => n + 1, _ => never() };
         let go = select step { 1 => step, _ => never() };
-        let ev = never();
+        let mut ev = never();
         ev <- select step { EV => step, _ => never() };
         let k = 1;
         let f = select k { 1 => |u: i64| count(ev), _ => |u: i64| 0 };
@@ -575,12 +575,12 @@ async fn a_fire_read_through_a_bound_callee_is_spent(mode: Mode) -> Result<()> {
 // holds `ev` after its own entry, and the last step is still owed it.
 async fn a_fire_before_a_steps_entry_is_not_its_callees(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 16 => n + 1, _ => never() };
         let go = select step { 1 => step, _ => never() };
-        let ev = never();
+        let mut ev = never();
         ev <- select step { 2 | 13 => step, _ => never() };
-        let k = 1;
+        let mut k = 1;
         k <- select step { 6 => 2, _ => never() };
         let f = select k { 1 => |u: i64| -> i64 u, _ => |u: i64| { ev; u } };
         seq go { until live(step) >= 4; until live(f(0) + step) >= 9; live(uniq(ev)) }
@@ -596,12 +596,12 @@ async fn a_fire_before_a_steps_entry_is_not_its_callees(mode: Mode) -> Result<()
 // last step waiting for the 13.
 async fn a_fire_before_a_callee_was_bound_is_not_its_own(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 16 => n + 1, _ => never() };
         let go = select step { 1 => step, _ => never() };
-        let ev = never();
+        let mut ev = never();
         ev <- select step { EV => step, _ => never() };
-        let k = 1;
+        let mut k = 1;
         k <- select step { 6 => 2, _ => never() };
         let f = select k { 1 => |u: i64| -> i64 u, _ => |u: i64| { ev; u } };
         seq go { until live(step) >= 4; until live(f(0) + step) >= 11; live(uniq(ev)) }
@@ -618,13 +618,13 @@ async fn a_fire_before_a_reference_took_its_target_is_not_its_own(
     mode: Mode,
 ) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 16 => n + 1, _ => never() };
         let go = select step { 1 => step, _ => never() };
-        let ev = never();
+        let mut ev = never();
         ev <- select step { EV => step, _ => never() };
         let y = 0;
-        let p = &y;
+        let mut p = &y;
         p <- select step { 6 => &ev, _ => never() };
         seq go { until live(step) >= 4; until live(*p + step) >= SUM; live(uniq(ev)) }
     }"#;
@@ -641,12 +641,12 @@ async fn a_fire_before_a_reference_took_its_target_is_not_its_own(
 // holds `ev` after the 5.
 async fn a_fire_before_an_arms_callee_was_bound_is_not_its_own(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 16 => n + 1, _ => never() };
         let go = select step { 1 => step, _ => never() };
-        let ev = never();
+        let mut ev = never();
         ev <- select step { EV => step, _ => never() };
-        let k = 1;
+        let mut k = 1;
         k <- select step { 6 => 2, _ => never() };
         let f = select k { 1 => |u: i64| -> i64 u, _ => |u: i64| { ev; u } };
         seq go {
@@ -667,12 +667,12 @@ async fn a_fire_before_an_arms_callee_was_bound_is_not_its_own(mode: Mode) -> Re
 // owed: the 8.
 async fn a_fire_a_replaced_callee_read_is_spent(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 16 => n + 1, _ => never() };
         let go = select step { 1 => step, _ => never() };
-        let ev = never();
+        let mut ev = never();
         ev <- select step { EV => step, _ => never() };
-        let k = 1;
+        let mut k = 1;
         k <- select step { AT => 2, _ => never() };
         let f = select k { 1 => |u: i64| { ev; u }, _ => |u: i64| u };
         seq go { until live(step) >= 3; until live(f(0) + step) >= 11; live(uniq(ev)) }
@@ -691,12 +691,12 @@ async fn a_fire_a_replaced_callee_read_is_spent(mode: Mode) -> Result<()> {
 // went is spent: the 5 leaves the last step waiting for the 13.
 async fn a_fire_after_a_slots_callee_went_is_owed(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 16 => n + 1, _ => never() };
         let go = select step { 1 => step, _ => never() };
-        let ev = never();
+        let mut ev = never();
         ev <- select step { EV => step, _ => never() };
-        let xs = [1];
+        let mut xs = [1];
         xs <- select step { 6 => [], _ => never() };
         let k = 1;
         let h = select k { 1 => |x: i64| { ev; x }, _ => |x: i64| x };
@@ -717,13 +717,13 @@ async fn a_fire_after_a_slots_callee_went_is_owed(mode: Mode) -> Result<()> {
 // missed stays owed.
 async fn a_fire_after_a_reference_left_its_target_is_owed(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 16 => n + 1, _ => never() };
         let go = select step { 1 => step, _ => never() };
-        let ev = never();
+        let mut ev = never();
         ev <- select step { EV => step, _ => never() };
         let y = 0;
-        let p = &ev;
+        let mut p = &ev;
         p <- select step { MOVES, _ => never() };
         seq go {
             until live(step) >= 4;
@@ -747,13 +747,13 @@ async fn a_fire_after_an_arms_reference_left_its_target_is_owed(
     mode: Mode,
 ) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 16 => n + 1, _ => never() };
         let go = select step { 1 => step, _ => never() };
-        let ev = never();
+        let mut ev = never();
         ev <- select step { EV => step, _ => never() };
         let y = 0;
-        let p = &ev;
+        let mut p = &ev;
         p <- select step { 6 => &y, _ => never() };
         seq go {
             live(select live(step) < 10 {
@@ -772,12 +772,12 @@ async fn a_fire_after_an_arms_reference_left_its_target_is_owed(
 // callee before the 28, which its last step is owed.
 async fn a_fire_after_a_later_runs_callee_was_replaced_is_owed(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 40 => n + 1, _ => never() };
         let go = select step { 1 | 21 => step, _ => never() };
-        let ev = never();
+        let mut ev = never();
         ev <- select step { 8 | 12 | 28 | 37 => step, _ => never() };
-        let k = 1;
+        let mut k = 1;
         k <- select step { 26 => 2, _ => never() };
         let f = select k { 1 => |u: i64| { ev; u }, _ => |u: i64| u };
         seq go {
@@ -795,10 +795,10 @@ async fn a_fire_after_a_later_runs_callee_was_replaced_is_owed(mode: Mode) -> Re
 // the 9.
 async fn a_fire_an_arms_bound_callee_read_is_spent(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 14 => n + 1, _ => never() };
         let go = select step { 1 => step, _ => never() };
-        let ev = never();
+        let mut ev = never();
         ev <- select step { 3 | 9 => step, _ => never() };
         let k = 1;
         let f = select k { 1 => |u: i64| count(ev), _ => |u: i64| 0 };
@@ -818,10 +818,10 @@ async fn a_fire_an_arms_bound_callee_read_is_spent(mode: Mode) -> Result<()> {
 // in that cycle, and the last arm is owed it.
 async fn a_fire_as_an_arm_falls_asleep_stays_owed(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 14 => n + 1, _ => never() };
         let go = select step { 1 => step, _ => never() };
-        let ev = never();
+        let mut ev = never();
         ev <- select step { 3 | 6 | 11 => step, _ => never() };
         let k = 1;
         let f = select k { 1 => |u: i64| count(ev), _ => |u: i64| 0 };
@@ -843,14 +843,14 @@ async fn a_fire_as_an_arm_falls_asleep_stays_owed(mode: Mode) -> Result<()> {
 // in between.
 async fn a_passed_step_is_asleep_before_its_machine_sleeps(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 30 => n + 1, _ => never() };
         let go = select step { 1 | 14 => step, _ => never() };
-        let is_on = true;
+        let mut is_on = true;
         is_on <- select step { 9 => false, 11 => true, _ => never() };
-        let ev = never();
+        let mut ev = never();
         ev <- select step { 5 | 22 => step, _ => never() };
-        let k = 1;
+        let mut k = 1;
         k <- select step { 12 => 2, _ => never() };
         let f = select k { 1 => |u: i64| -> i64 u, _ => |u: i64| uniq(ev) };
         filter(
@@ -869,10 +869,10 @@ async fn a_passed_step_is_asleep_before_its_machine_sleeps(mode: Mode) -> Result
 // its count reaches 2 at the 12 and its last step waits for the 14.
 async fn a_fire_as_a_step_is_aborted_stays_owed(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 30 => n + 1, _ => never() };
         let go = select step { 1 | 10 => step, _ => never() };
-        let ev = never();
+        let mut ev = never();
         ev <- select step { EV | 12 | 14 | 17 => step, _ => never() };
         let cancel = select step { 6 => step, _ => never() };
         let k = 1;
@@ -889,10 +889,10 @@ async fn a_fire_as_a_step_is_aborted_stays_owed(mode: Mode) -> Result<()> {
 // the cycle the 9 ends the `until`, and it answers the 9.
 async fn a_step_entered_in_the_cycle_of_a_fire_reads_it_live(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 16 => n + 1, _ => never() };
         let go = select step { 1 => step, _ => never() };
-        let ev = never();
+        let mut ev = never();
         ev <- select step { 3 | 9 | 12 => step, _ => never() };
         let f = |u: i64| count(ev);
         seq go { until live(f(0)) >= 2; live(uniq(ev)) }

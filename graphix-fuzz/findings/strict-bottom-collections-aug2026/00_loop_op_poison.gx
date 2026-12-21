@@ -21,4 +21,4 @@
 // poisoned per dense — first exposed by the aug13f first-hour
 // generate lanes (the aug05i lesson, again).
 // schedule-v1: cap=160 events=1280; in0=i64:-1; in0=i64:0; in0=i64:1; in0=i64:12; in0=i64:5; in0=i64:3
-{let v0: i64 = array::fold([i64:7], (i64:-1 / in0), |v0, in0| (v0 / in0)); let v1: Array<i64> = []; v1 <- in0 ~ array::push(v1, in0); let v2 = array::len(v1); ((v2 - v0) + v2)}
+{let v0: i64 = array::fold([i64:7], (i64:-1 / in0), |v0, in0| (v0 / in0)); let mut v1: Array<i64> = []; v1 <- in0 ~ array::push(v1, in0); let v2 = array::len(v1); ((v2 - v0) + v2)}

@@ -454,17 +454,20 @@ async fn must_reject_families_are_refused_where_their_rules_say() {
             "label-default#",
         ),
         // the retyped `m` reaches the writer of `src` through `src`'s let
-        ("{ let m = 1; let src = [m]; src <- [2]; let w = m + 1; (src, w) }", "retype#"),
+        (
+            "{ let m = 1; let mut src = [m]; src <- [2]; let w = m + 1; (src, w) }",
+            "retype#",
+        ),
         // retyping `y` makes the reference union collide on runtime form at `==`
         ("{ let x = 1; let y = 2; [&x, y < 5] == [&x, &y] }", "retype#"),
-        ("{ let x = 1; let r = &mut x; let y = 2; *r <- 5; x + y }", "ref-write#"),
+        ("{ let mut x = 1; let r = &mut x; let y = 2; *r <- 5; x + y }", "ref-write#"),
         // a use before the write that needs `r` writable refuses first
         (
-            "{ let x = 1; let f = |p: &mut i64| -> i64 *p; let r = &mut x; \
+            "{ let mut x = 1; let f = |p: &mut i64| -> i64 *p; let r = &mut x; \
                  let y = f(r); *r <- 5; x + y }",
             "ref-write#",
         ),
-        ("{ let x = 1; let r = &mut x; let y = 2; *r <- 5; x + y }", "ref-widen#"),
+        ("{ let mut x = 1; let r = &mut x; let y = 2; *r <- 5; x + y }", "ref-widen#"),
         (
             "{ let s: [string, null] = \"a\"; select s { null as _ => 0, string as v => 1 } }",
             "same-form#",
@@ -561,16 +564,6 @@ async fn must_reject_families_are_refused_where_their_rules_say() {
         "{:?}",
         rep.rejects
     );
-    // a parameter written in the lambda body widens beyond a call's primitive
-    // argument, so narrowing it refuses inside the clone itself
-    let written_param = "{ let h = |x, b: bool| { x <- 1; select b { true => x, false => 1 } }; \
-           let _ = h(\"s\", false); h(-1, true) }";
-    let rep = typemorph_subject(written_param, per, TM_CAP).await.unwrap();
-    assert!(
-        !rep.rejects.iter().any(|p| p.id.starts_with("mono-reuse#")),
-        "{:?}",
-        rep.rejects
-    );
     // a writer's refusal meets what a let's uses decided, and a widening
     // what a connect decides: both are right sites
     for (prog, family) in [
@@ -584,7 +577,7 @@ async fn must_reject_families_are_refused_where_their_rules_say() {
             "retype#",
         ),
         (
-            "{ let s = never(); let n = 0; n <- s ~ s; let last = 0; last <- s; \
+            "{ let s = never(); let mut n = 0; n <- s ~ s; let mut last = 0; last <- s; \
                  n * 1000 + last }",
             "widen-hop#",
         ),
@@ -635,8 +628,8 @@ async fn must_reject_families_are_refused_where_their_rules_say() {
     // mutant is refused in place
     for prog in [
         "{ let f = |a: [string, null]| -> i64 1; f(null) }",
-        "{ let a = 0; let s = 0; seq true { let a = 7; s <- a + 1 }; (a, s) }",
-        "{ let a = 1; let w = a; let s = select 1 == 1 { true => {c: w, d: 1}, \
+        "{ let a = 0; let mut s = 0; seq true { let a = 7; s <- a + 1 }; (a, s) }",
+        "{ let a = 1; let w = a; let mut s = select 1 == 1 { true => {c: w, d: 1}, \
              false => {c: 2, d: w} }; let r = &mut s.c; let z = w + 2; (z, *r) }",
     ] {
         let rep = typemorph_subject(prog, per, TM_CAP).await.unwrap();
@@ -680,7 +673,7 @@ async fn typemorph_keeps_the_first_reader_of_an_open_cell() {
 async fn must_reject_alias_and_shadowing_sites_stay_placed() {
     let per = Duration::from_secs(60);
     for prog in [
-        "{ let x = i64:1; let r = &mut x; let p = r; let f = |u: &mut i64| *u; let y = f(p); *r <- i64:2; y }",
+        "{ let mut x = i64:1; let r = &mut x; let p = r; let f = |u: &mut i64| *u; let y = f(p); *r <- i64:2; y }",
         "{ let x = i64:1; let n = never(); let v = select n { x => x }; let r = n + i64:1; (v, r) }",
         "{ let f = |#a = i64:1, x: i64| a + x; let g = f; let p = g(i64:2); f(i64:2) + p }",
         "{ let f = |x| x; let n = never(); let a = f(n); let b = f(\"s\"); let c = n + i64:1; (a, b, c) }",
@@ -803,38 +796,38 @@ async fn must_reject_families_skip_what_their_rules_allow() {
         // a callee with an unannotated parameter widens the cell it
         // shares with the environment, however the call reaches it
         (
-            "{ let z = never(); let f = |y| z <- y; let r = f(1); (r, z) }",
+            "{ let mut z = never(); let f = |y| z <- y; let r = f(1); (r, z) }",
             "widen-consumer#",
         ),
         (
-            "{ let z = never(); let s = {f: |y| z <- y}; let r = s.f(1); (r, z) }",
+            "{ let mut z = never(); let s = {f: |y| z <- y}; let r = s.f(1); (r, z) }",
             "widen-consumer#",
         ),
-        ("{ let z = never(); let r = (|y| z <- y)(1); (r, z) }", "widen-consumer#"),
+        ("{ let mut z = never(); let r = (|y| z <- y)(1); (r, z) }", "widen-consumer#"),
         // nor through the subject's own module
         (
-            "{ let r = m0::f(1); r }\n// file-v1: m0.gx\nlet z = never();\nlet f = |y| z <- y;\n",
+            "{ let r = m0::f(1); r }\n// file-v1: m0.gx\nlet mut z = never();\nlet f = |y| z <- y;\n",
             "widen-consumer#",
         ),
         (
-            "{ let z = never(); let f = |y| z <- y; let g = f; let r = g(1); (r, z) }",
+            "{ let mut z = never(); let f = |y| z <- y; let g = f; let r = g(1); (r, z) }",
             "widen-consumer#",
         ),
         (
-            "{ let z = never(); let f = { let k = 0; |y| z <- y }; let r = f(1); (r, z) }",
+            "{ let mut z = never(); let f = { let k = 0; |y| z <- y }; let r = f(1); (r, z) }",
             "widen-consumer#",
         ),
         // a callee a destructuring let or a `use` binds
         (
-            "{ let z = never(); let (f, k) = (|y| z <- y, 0); let r = f(1); (r, z, k) }",
+            "{ let mut z = never(); let (f, k) = (|y| z <- y, 0); let r = f(1); (r, z, k) }",
             "widen-consumer#",
         ),
         (
-            "{ use m0::f; let r = f(1); r }\n// file-v1: m0.gx\nlet z = never();\nlet f = |y| z <- y;\n",
+            "{ use m0::f; let r = f(1); r }\n// file-v1: m0.gx\nlet mut z = never();\nlet f = |y| z <- y;\n",
             "widen-consumer#",
         ),
         (
-            "{ use m0::f as g; let r = g(1); r }\n// file-v1: m0.gx\nlet z = never();\nlet f = |y| z <- y;\n",
+            "{ use m0::f as g; let r = g(1); r }\n// file-v1: m0.gx\nlet mut z = never();\nlet f = |y| z <- y;\n",
             "widen-consumer#",
         ),
         // a call's result is the open cell its callee's body captures
@@ -863,9 +856,9 @@ async fn must_reject_families_skip_what_their_rules_allow() {
             "function-bound#",
         ),
         // the annotation would decide the open referent
-        ("{ let x = never(); let r = &mut x; *r <- 2; x }", "ref-widen#"),
+        ("{ let mut x = never(); let r = &mut x; *r <- 2; x }", "ref-widen#"),
         (
-            "{ let x = str::parse(\"1\")$; let r = &mut x; let y = x + 1; y }",
+            "{ let mut x = str::parse(\"1\")$; let r = &mut x; let y = x + 1; y }",
             "ref-widen#",
         ),
         // the call decides the open first argument's type
@@ -887,12 +880,12 @@ async fn must_reject_families_skip_what_their_rules_allow() {
         ),
         // the only arithmetic over the referent's name is a parameter's
         (
-            "{ let x = 1; let r = &mut x; let f = |x: i64| -> i64 x + 1; *r <- 2; \
+            "{ let mut x = 1; let r = &mut x; let f = |x: i64| -> i64 x + 1; *r <- 2; \
                  println(\"[x]\"); f(3) }",
             "ref-widen#",
         ),
         // a write widens the binding, and a comparison takes it wider
-        ("{ let step = 0; step <- step ~ 2; step == 3 }", "retype#"),
+        ("{ let mut step = 0; step <- step ~ 2; step == 3 }", "retype#"),
         // a select over the operand's binding places the refusal the
         // consumer's check finds
         (

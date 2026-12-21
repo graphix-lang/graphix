@@ -56,7 +56,7 @@ run!(net_strict_servers_refuse_a_field, r#"{
     #strict: true);
   let bad: Result<i64, [`RpcError(string), `InvalidCast(string), `Aborted]> =
     sys::net::call("/local/strict2/f", {v: {id: 7, more: "y"}}).1;
-  let x = 0;
+  let mut x = 0;
   sys::net::publish(#on_write: |v: Small| x <- v.id, #strict: true, "/local/strict2/w", x);
   let s: i64 = sys::net::subscribe("/local/strict2/w")?;
   sys::net::write("/local/strict2/w", once(s ~ {id: 5, more: "z"}));
@@ -96,7 +96,7 @@ run!(net_abstract_through_cast, NET_ABSTRACT_THROUGH_CAST, |v: Result<&Value>| {
 const NET_WRITE0: &str = r#"
 {
   let p = "/local/foo";
-  let x = 42;
+  let mut x = 42;
   sys::net::publish(#on_write:|v: i64| x <- v, p, x);
   let s: i64 = sys::net::subscribe(p)?;
   sys::net::write(p, once(s + 1));
@@ -110,10 +110,10 @@ run!(net_write0, NET_WRITE0, prints("[i64:42, i64:43]"); FuseExpect::None);
 // it arrives.
 const NET_WRITE_QUEUED: &str = r#"
 {
-  let got: Array<i64> = [];
+  let mut got: Array<i64> = [];
   sys::net::publish(#on_write: |v: i64| got <- v ~ array::push(got, v), "/local/wq", 0);
   let v = array::iter([1, 2, 3]);
-  let p: string = never();
+  let mut p: string = never();
   p <- select v { 3 => "/local/wq", _ => never() };
   sys::net::write(p, v);
   select array::len(got) { 3 => got, _ => never() }
@@ -128,11 +128,11 @@ run!(net_write_queued, NET_WRITE_QUEUED, prints("[i64:1, i64:2, i64:3]"); FuseEx
 // The path fires three times and the value twice, and two values arrive.
 const NET_WRITE_PATH_IS_AN_ADDRESS: &str = r#"
 {
-  let got: Array<i64> = [];
+  let mut got: Array<i64> = [];
   let p = "/local/wpa";
   sys::net::publish(#on_write: |v: i64| got <- v ~ array::push(got, v), p, 0);
   let tick = array::iter([1, 2, 3]);
-  let v = 7;
+  let mut v = 7;
   v <- select tick { n@ 3 => n ~ 9, _ => never() };
   sys::net::write(tick ~ p, v);
   select array::len(got) { 2 => got, _ => never() }
@@ -146,7 +146,7 @@ run!(net_write_path_is_an_address, NET_WRITE_PATH_IS_AN_ADDRESS,
 // value is the event's as the path is.
 const NET_WRITE_IN_A_CLOCKED_HANDLER: &str = r#"
 {
-  let got: Array<i64> = [];
+  let mut got: Array<i64> = [];
   let p = "/local/wch";
   sys::net::publish(#on_write: |v: i64| got <- v ~ array::push(got, v), p, 0);
   let press = |c: i64| on c { sys::net::write(p, 1)$ };
@@ -161,7 +161,7 @@ run!(net_write_in_a_clocked_handler, NET_WRITE_IN_A_CLOCKED_HANDLER,
 const NET_WRITE1: &str = r#"
 {
   let p = "/local/foo";
-  let x = 42;
+  let mut x = 42;
   sys::net::publish(#on_write:|v: string| x <- str::len(v), p, x);
   let s: i64 = sys::net::subscribe(p)?;
   sys::net::write(p, once(s + 1));
@@ -227,7 +227,7 @@ const NET_LIST_REPLACED: &str = r#"
 {
   let moved = array::init(16, |k| {
     let dir = "/local/swap/[k]";
-    let path = "[dir]/a";
+    let mut path = "[dir]/a";
     sys::net::publish(path, k);
     let l = sys::net::list(#trigger: sys::time::timer(duration:100.ms, true), dir)$;
     path <- select l { [p] if p == "[dir]/a" => l ~ "[dir]/b", _ => never() };
@@ -264,7 +264,7 @@ const NET_RPC0: &str = r#"
 {
   let get_val = "/local/get_val";
   let set_val = "/local/set_val";
-  let v: Any = never();
+  let mut v: Any = never();
   sys::net::rpc(
     #path:get_val,
     #doc:"get the value",
@@ -328,11 +328,11 @@ run!(net_rpc_refused_cast_answered, r#"{
 run!(net_rpc_republish_answers, r#"{
   let p = "/local/rpc_republish";
   let t = sys::time::timer(duration:60.ms, true);
-  let k = 0;
+  let mut k = 0;
   k <- t ~ k + 1;
   let r = sys::net::rpc(#path: p, #doc: "doc [k]", #spec: {x: {default: 0, doc: "x"}},
     #f: |a: {x: i64}| a.x + k);
-  let fails = 0;
+  let mut fails = 0;
   fails <- r ~ fails + 1;
   let res: i64 = sys::net::call(p, sys::time::after_idle(duration:25.ms, t) ~ {x: 100}).1$;
   let answers = array::group(res, |n, _| n >= 6);
@@ -345,12 +345,12 @@ run!(net_rpc_republish_answers, r#"{
 // each with its id: the slow call's handler answers only once the fast
 // call's answer is in.
 run!(net_rpc_calls_answer_as_they_complete, r#"{
-  let release = never<null>();
-  let slow_seen = never<null>();
+  let mut release = never<null>();
+  let mut slow_seen = never<null>();
   sys::net::rpc(#path: "/local/ids/slow", #doc: "slow", #spec: null,
     #f: |a: null| { slow_seen <- a; release ~ 1 });
   sys::net::rpc(#path: "/local/ids/fast", #doc: "fast", #spec: null, #f: |a: null| a ~ 2);
-  let path = "/local/ids/slow";
+  let mut path = "/local/ids/slow";
   path <- slow_seen ~ "/local/ids/fast";
   let id = sys::net::call_id(path);
   let slow = once(id);
@@ -363,12 +363,12 @@ run!(net_rpc_calls_answer_as_they_complete, r#"{
 // A call under an id still in flight replaces it: the old call answers
 // `Aborted, the new one answers under the same id.
 run!(net_rpc_reused_id_replaces, r#"{
-  let held_seen = never<null>();
+  let mut held_seen = never<null>();
   sys::net::rpc(#path: "/local/ids/held", #doc: "held", #spec: null,
     #f: |a: null| { held_seen <- a; never<i64>() });
   sys::net::rpc(#path: "/local/ids/two", #doc: "two", #spec: null, #f: |a: null| a ~ 2);
   let id = sys::net::call_id(null);
-  let path = "/local/ids/held";
+  let mut path = "/local/ids/held";
   path <- held_seen ~ "/local/ids/two";
   let (got, r) = sys::net::call(#id: id, path, null);
   let v: Result<i64, [`RpcError(string), `InvalidCast(string), `Aborted]> = r;
@@ -379,13 +379,13 @@ run!(net_rpc_reused_id_replaces, r#"{
 // is ignored: the next call is made once the server has replied, and its
 // answer is the next one.
 run!(net_rpc_abort_call, r#"{
-  let release = never<null>();
-  let late_seen = never<null>();
-  let replied = never<i64>();
+  let mut release = never<null>();
+  let mut late_seen = never<null>();
+  let mut replied = never<i64>();
   sys::net::rpc(#path: "/local/ids/late", #doc: "late", #spec: null,
     #f: |a: null| { late_seen <- a; let v = release ~ 1; replied <- v; v });
   sys::net::rpc(#path: "/local/ids/next", #doc: "next", #spec: null, #f: |a: null| a ~ 2);
-  let path = "/local/ids/late";
+  let mut path = "/local/ids/late";
   path <- replied ~ "/local/ids/next";
   let id = sys::net::call_id(path);
   let first = once(id);
@@ -400,14 +400,14 @@ run!(net_rpc_abort_call, r#"{
 // answers, not at the wake and not when the server replies. The arm wakes
 // once the server has replied, with a new call, whose answer is the first.
 run!(net_rpc_sleep_abandons_silently, r#"{
-  let release = never<null>();
-  let asleep_seen = never<null>();
-  let replied = never<i64>();
+  let mut release = never<null>();
+  let mut asleep_seen = never<null>();
+  let mut replied = never<i64>();
   sys::net::rpc(#path: "/local/ids/asleep", #doc: "asleep", #spec: null,
     #f: |a: null| { asleep_seen <- a; let v = release ~ 1; replied <- v; v });
   sys::net::rpc(#path: "/local/ids/awake", #doc: "awake", #spec: null, #f: |a: null| a ~ 2);
-  let path = "/local/ids/asleep";
-  let is_on = true;
+  let mut path = "/local/ids/asleep";
+  let mut is_on = true;
   is_on <- asleep_seen ~ false;
   release <- select is_on { false => is_on ~ null, true => never() };
   is_on <- replied ~ true;
@@ -422,7 +422,7 @@ run!(net_rpc_sleep_abandons_silently, r#"{
 run!(net_rpc_default_ids_are_fresh, r#"{
   sys::net::rpc(#path: "/local/ids/echo", #doc: "echo", #spec: {x: {default: 0, doc: "x"}},
     #f: |a: {x: i64}| a.x);
-  let args = {x: 1};
+  let mut args = {x: 1};
   let (got, r) = sys::net::call("/local/ids/echo", args);
   let v: i64 = r$;
   args <- once(v) ~ {x: 2};
@@ -435,15 +435,15 @@ run!(net_rpc_default_ids_are_fresh, r#"{
 // server has seen the second (both are in flight at once), and idle a
 // while after, so the second's answer arrives first and waits for it.
 run!(net_callq_answers_in_call_order, r#"{
-  let second_seen = never<null>();
-  let release = never<null>();
+  let mut second_seen = never<null>();
+  let mut release = never<null>();
   sys::net::rpc(#path: "/local/q/order", #doc: "order", #spec: {n: {default: 0, doc: "n"}},
     #f: |a: {n: i64}| select a.n {
       1 => release ~ 1,
       n => { second_seen <- a ~ null; n }
     });
   release <- sys::time::after_idle(duration:50.ms, second_seen);
-  let args = {n: 1};
+  let mut args = {n: 1};
   args <- once(args) ~ {n: 2};
   let r: i64 = sys::net::callq("/local/q/order", args)$;
   array::group(r, |n, _| n == 2)
@@ -456,8 +456,8 @@ run!(net_callq_answers_in_call_order, r#"{
 // handler samples the release on its request: it answers whichever of the
 // two comes first.
 run!(net_callq_errors_keep_their_place, r#"{
-  let str_seen = never<null>();
-  let release = never<null>();
+  let mut str_seen = never<null>();
+  let mut release = never<null>();
   sys::net::rpc(#path: "/local/q/slow", #doc: "slow", #spec: null, #f: |a: null| (a ~ release) ~ 1);
   sys::net::rpc(#path: "/local/q/str", #doc: "str", #spec: null,
     #f: |a: null| { str_seen <- a; a ~ "x" });
@@ -473,18 +473,18 @@ run!(net_callq_errors_keep_their_place, r#"{
 // the first value it answers is the new call's: neither abandoned call
 // answered at the reply or at the wake.
 run!(net_callq_sleep_drops_its_calls, r#"{
-  let release = never<null>();
-  let second_seen = never<null>();
-  let replied = never<i64>();
+  let mut release = never<null>();
+  let mut second_seen = never<null>();
+  let mut replied = never<i64>();
   sys::net::rpc(#path: "/local/q/asleep", #doc: "asleep", #spec: {n: {default: 0, doc: "n"}},
     #f: |a: {n: i64}| select a.n {
       1 => { let v = release ~ 1; replied <- v; v },
       n if n == 2 => { second_seen <- a ~ null; n },
       n => n
     });
-  let args = {n: 1};
+  let mut args = {n: 1};
   args <- once(args) ~ {n: 2};
-  let is_on = true;
+  let mut is_on = true;
   is_on <- sys::time::after_idle(duration:100.ms, second_seen) ~ false;
   release <- select is_on { false => is_on ~ null, true => never() };
   is_on <- replied ~ true;
@@ -511,7 +511,7 @@ run!(net_callq_fans_out_in_parallel, r#"{
 // value published while the arm slept).
 const NET_SUB_REWAKE: &str = r#"
 {
-  let x = i64:0;
+  let mut x = i64:0;
   let p = "/local/wakesub";
   sys::net::publish(p, x);
   let t = sys::time::timer(duration:0.15s, true);
@@ -551,8 +551,8 @@ run!(net_subscribe_arm_rewake_moved_path, r#"
 {
   sys::net::publish("/local/wakepath/a", "a");
   sys::net::publish("/local/wakepath/b", "b");
-  let x = 0;
-  let p = "/local/wakepath/a";
+  let mut x = 0;
+  let mut p = "/local/wakepath/a";
   p <- select x { 1 => x ~ "/local/wakepath/b", _ => never() };
   let flip = uniq(select x { 1 => `Off, _ => `On });
   let got = select flip {
@@ -570,7 +570,7 @@ run!(net_subscribe_arm_rewake_moved_path, r#"
 // Its resubscribe backs off at random, so it may miss a window.
 const NET_PUB_REWAKE: &str = r#"
 {
-  let x = i64:0;
+  let mut x = i64:0;
   let p = "/local/wakepub";
   let t = sys::time::timer(duration:0.15s, true);
   x <- t ~ x + i64:1;
@@ -600,7 +600,7 @@ run!(net_publish_arm_rewake, NET_PUB_REWAKE, |v: Result<&Value>| {
 run!(net_write_refused_cast, r#"
 {
   let p = "/local/pin/refuse";
-  let x = 0;
+  let mut x = 0;
   sys::net::publish(#on_write: |v: i64| x <- v, p, x);
   let s: i64 = sys::net::subscribe(p)?;
   sys::net::write(p, once(s ~ "abc"));
@@ -615,7 +615,7 @@ run!(net_write_refused_cast, r#"
 // for the answer with the cast's message.
 run!(net_write_refusal_answers_the_writer, r#"
 {
-  let x = 0;
+  let mut x = 0;
   sys::net::publish(#on_write: |v: i64| x <- v, "/local/pin/wrefuse", x);
   let s: i64 = sys::net::subscribe("/local/pin/wrefuse")$;
   let r: Result<i64, [`RpcError(string), `InvalidCast(string), `Aborted]> =
@@ -631,8 +631,8 @@ run!(net_write_refusal_answers_the_writer, r#"
 // refused for one whose type does not.
 run!(net_write_of_an_error, r#"
 {
-  let refused: Array<string> = [];
-  let taken: Array<string> = [];
+  let mut refused: Array<string> = [];
+  let mut taken: Array<string> = [];
   sys::net::publish(
     #on_write: |v: [i64, string]| refused <- v ~ array::push(refused, "[v]"),
     "/local/pin/werr/refused",
@@ -660,9 +660,9 @@ run!(net_write_of_an_error, r#"
 // issued it sleeps the next cycle.
 run!(net_write_survives_a_sleep_before_connect, r#"
 {
-  let got = never();
+  let mut got = never();
   sys::net::publish(#on_write: |x: i64| got <- x, "/local/pin/writesleep", 0);
-  let ev: [`Go(i64), `Stop] = `Go(42);
+  let mut ev: [`Go(i64), `Stop] = `Go(42);
   ev <- once(ev ~ `Stop);
   select ev { `Go(v) => sys::net::write("/local/pin/writesleep", v), `Stop => never() };
   got
@@ -676,7 +676,7 @@ run!(net_write_survives_a_sleep_before_connect, r#"
 run!(net_noncanonical_path_refires, r#"
 {
   sys::net::publish("/local/pin/canon/s", 7);
-  let writes = 0;
+  let mut writes = 0;
   sys::net::publish(#on_write: |v: i64| writes <- v ~ writes + 1, "/local/pin/canon/w", 0);
   let t = sys::time::timer(duration:20.ms, true);
   let v: i64 = sys::net::subscribe(t ~ "/local/pin/canon/s/")$;
@@ -701,8 +701,8 @@ run!(net_noncanonical_path_refires, r#"
 // as it stands. Each x follows the write before it landing, or the sleep.
 run!(net_write_after_wake, r#"
 {
-  let x = 1;
-  let log: Array<i64> = [];
+  let mut x = 1;
+  let mut log: Array<i64> = [];
   let p = "/local/pin/wakewrite";
   sys::net::publish(#on_write: |v: i64| log <- v ~ array::push(log, v), p, 0);
   let flip = select x % 3 { 0 => `Off, _ => `On };
@@ -739,7 +739,7 @@ run!(net_rewoken_reader_of_a_held_path, r#"
 {
   sys::net::rpc(#path: "/local/pin/held", #doc: "d", #spec: {x: {default: 0, doc: "x"}}, #f: |a: {x: i64}| a.x)$;
   let c: i64 = sys::net::call("/local/pin/held", {x: 5}).1$;
-  let is_on = true;
+  let mut is_on = true;
   let b = select is_on {
     true => { let x: Array<string> = sys::net::subscribe(c ~ "/local/pin/held")$; x },
     false => ["off"]
@@ -758,17 +758,17 @@ run!(net_rewoken_reader_of_a_held_path, r#"
 // has follows.
 run!(net_late_reader_of_a_busy_path, r#"
 {
-  let x = 0;
+  let mut x = 0;
   sys::net::publish("/local/pin/late", x);
   let a: i64 = sys::net::subscribe("/local/pin/late")$;
-  let go = false;
+  let mut go = false;
   go <- once(a) ~ true;
   x <- select (go, x) { (true, n) if n < 30000 => n + 1, _ => never() };
   let late = select a { n if n >= 500 => a ~ "/local/pin/late", _ => never() };
   let b: i64 = sys::net::subscribe(late)$;
-  let prev = -1;
+  let mut prev = -1;
   prev <- b;
-  let rising = true;
+  let mut rising = true;
   rising <- b ~ (rising && b > prev);
   let nb = count(b);
   select b { 30000 => (rising && b > prev, nb > 1), _ => never() }
@@ -780,10 +780,10 @@ run!(net_late_reader_of_a_busy_path, r#"
 // Every update of a burst reaches the subscriber, in order.
 run!(net_burst_in_order, r#"
 {
-  let x = 0;
+  let mut x = 0;
   sys::net::publish("/local/pin/burst", x);
   let s: i64 = sys::net::subscribe("/local/pin/burst")$;
-  let go = false;
+  let mut go = false;
   go <- once(s) ~ true;
   x <- select (go, x) { (true, n) if n < 200 => n + 1, _ => never() };
   let c = count(s);
@@ -797,8 +797,8 @@ run!(net_burst_in_order, r#"
 // value.
 run!(net_publish_path_moves_while_bottom, r#"
 {
-  let p = "/local/pin/pa";
-  let src: [i64, null] = 1;
+  let mut p = "/local/pin/pa";
+  let mut src: [i64, null] = 1;
   src <- sys::time::timer(duration:30.ms, false) ~ null;
   p <- sys::time::timer(duration:60.ms, false) ~ "/local/pin/pb";
   src <- sys::time::timer(duration:90.ms, false) ~ 2;
@@ -815,7 +815,7 @@ run!(net_publish_path_moves_while_bottom, r#"
 // back once its loss is.
 run!(net_publisher_gone_and_back, r#"
 {
-  let paths = ["/local/pin/gone"];
+  let mut paths = ["/local/pin/gone"];
   array::map(paths, |p| sys::net::publish(p, 1));
   let v: Result<i64, [`SubscribeError(string), `InvalidCast(string)]> =
     sys::net::subscribe("/local/pin/gone");
@@ -845,7 +845,7 @@ run!(net_rpc_handler_raises, r#"{
 // Past #max_inflight unanswered calls, a call is refused: the second is
 // made once the handler holds the first.
 run!(net_rpc_max_inflight, r#"{
-  let holding = never<null>();
+  let mut holding = never<null>();
   sys::net::rpc(#path: "/local/pin/inflight", #doc: "hold", #spec: null, #max_inflight: 1,
     #f: |a: null| { holding <- a; never<i64>() });
   let held: Result<i64, [`RpcError(string), `InvalidCast(string), `Aborted]> =
@@ -887,9 +887,9 @@ const NET_RESUBSCRIBE: &str = r#"
 {
   sys::net::publish("/local/resub/a", "a");
   sys::net::publish("/local/resub/b", "b");
-  let path = "/local/resub/a";
+  let mut path = "/local/resub/a";
   let v: string = sys::net::subscribe(path)?;
-  let n = 0;
+  let mut n = 0;
   n <- v ~ n + 1;
   path <- select n { 1 => n ~ "/local/resub/b", 2 => n ~ "/local/resub/a", _ => never() };
   array::group(v, |n, _| n == 3)
@@ -905,18 +905,18 @@ run!(net_resubscribe, NET_RESUBSCRIBE, |v: Result<&Value>| {
 const NET_NO_STALE_VALUE: &str = r#"
 {
   type R = Result<string, [`InvalidCast(string), `SubscribeError(string)]>;
-  let tick = 0;
+  let mut tick = 0;
   tick <- sys::time::timer(duration:2.ms, true) ~ tick + 1;
   let pubs = array::init(4, |k| sys::net::publish("/local/stale/k[k]", "k[k]:[tick]"));
   let held: Array<R> = array::init(4, |k| sys::net::subscribe("/local/stale/k[k]"));
-  let j = 0;
+  let mut j = 0;
   j <- sys::time::timer(duration:10.ms, 100) ~ j + 1;
-  let path = "/local/stale/k0";
+  let mut path = "/local/stale/k0";
   path <- j ~ "/local/stale/k[j % 4]";
   let r: R = sys::net::subscribe(path);
   let got = r$ ~ (str::basename(path)$, r$);
-  let wrong = 0;
-  let good = 0;
+  let mut wrong = 0;
+  let mut good = 0;
   select got {
     (k, s) if str::starts_with(#pfx: "[k]:", s) => good <- got ~ good + 1,
     _ => wrong <- got ~ wrong + 1
@@ -952,7 +952,7 @@ fn write_error_program(path: &str) -> LPooled<String> {
         code,
         r#"
     {{
-        let result = never();
+        let mut result = never();
         catch(e) result <- select (e.0).error {{ `WriteError(message) => message }};
         sys::net::write("{path}", 1)?;
         result
@@ -999,9 +999,9 @@ async fn net_lists_reject_relative_paths() -> Result<()> {
             code,
             r#"
         {{
-            let trigger = 0;
+            let mut trigger = 0;
             trigger <- sys::time::after_idle(duration:10.ms, 1);
-            let message = never();
+            let mut message = never();
             catch(e) message <- select (e.0).error {{ `ListError(text) => text }};
             sys::net::{operation}(#trigger: trigger, "relative/path")?;
             array::group(message, |n, _| n == 2)
@@ -1047,8 +1047,8 @@ async fn request_after_wake(call: &str, issues: i64) -> Result<()> {
         let path = "/local/restart";
         let args = null;
         let trigger = null;
-        let is_on = true;
-        let errors = 0;
+        let mut is_on = true;
+        let mut errors = 0;
         catch(e) errors <- e ~ errors + 1;
         let response: Any = select is_on {{
             true => {call},
@@ -1108,10 +1108,10 @@ async fn net_list_table_restarts_after_wake() -> Result<()> {
 run!(net_write_not_repeated_after_wake, r#"{
     let path = "/local/standing_write";
     let value = 42;
-    let writes = 0;
+    let mut writes = 0;
     sys::net::publish(#on_write: |v: i64| writes <- v ~ writes + 1, path, 0);
     let ready: i64 = once(sys::net::subscribe(path)?);
-    let is_on = ready ~ true;
+    let mut is_on = ready ~ true;
     is_on <- select writes { 1 => false, _ => never() };
     is_on <- filter(is_on, |o| !o) ~ true;
     let woke = skip(#n: 1, filter(is_on, |o| o));
@@ -1126,14 +1126,14 @@ run!(net_write_not_repeated_after_wake, r#"{
 // refuses a function, a reference and a type it cannot settle, so every
 // write reaches the handler cast.
 run!(net_on_write_open_type_refused, r#"{
-    let n: i64 = -1;
+    let mut n: i64 = -1;
     let h = |v: Array<'b>| n <- v ~ array::len(v);
     sys::net::publish(#on_write: h, "/local/ow_open", 0);
     n
 }"#, testing::refused("must be fully known"); FuseExpect::None);
 
 run!(net_on_write_inferred_part_refused, r#"{
-    let n: i64 = -1;
+    let mut n: i64 = -1;
     sys::net::publish(#on_write: |v| { let (a, b) = v; n <- a }, "/local/ow_part", 0);
     n
 }"#, testing::refused("i64 does not contain Any"); FuseExpect::None);
@@ -1141,9 +1141,9 @@ run!(net_on_write_inferred_part_refused, r#"{
 // A write while the handler is null reaches nothing; one after it arrives
 // is taken.
 run!(net_on_write_null_handler, r#"{
-    let got: Array<i64> = [];
+    let mut got: Array<i64> = [];
     let p = "/local/ow_null";
-    let armed = false;
+    let mut armed = false;
     let h = select armed { false => null, true => |v: i64| got <- v ~ array::push(got, v) };
     sys::net::publish(#on_write: h, p, 0);
     let s: i64 = sys::net::subscribe(p)$;
@@ -1157,7 +1157,7 @@ run!(net_on_write_null_handler, r#"{
 }; FuseExpect::Jit);
 
 run!(net_on_write_function_refused, r#"{
-    let got = 0;
+    let mut got = 0;
     sys::net::publish(#on_write: |f: fn(x: i64) -> i64| got <- f(41), "/local/ow_fn", 0);
     got
 }"#, testing::refused("is not data"); FuseExpect::None);
@@ -1171,7 +1171,7 @@ run!(net_on_write_handler_result_is_a_mismatch, r#"{
 
 // A refusal names the part a Data cell meets, here the handler's argument.
 run!(net_on_write_reference_argument_named, r#"{
-    let seen = 0;
+    let mut seen = 0;
     sys::net::publish(#on_write: |v: &i64| seen <- v ~ seen + 1, "/local/ow_ref", 0);
     seen
 }"#, testing::refused("&i64 is not data: data holds no function and no reference"); FuseExpect::None);

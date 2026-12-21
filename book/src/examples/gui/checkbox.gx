@@ -1,9 +1,9 @@
 use gui::{window, checkbox::checkbox, column::column, text::text};
 mod icon;
 
-let dark_mode = true;
-let notifications = false;
-let auto_save = true;
+let mut dark_mode = true;
+let mut notifications = false;
+let mut auto_save = true;
 
 let col = column(
     #spacing: &15.0,

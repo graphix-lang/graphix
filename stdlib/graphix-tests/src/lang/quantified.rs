@@ -64,7 +64,7 @@ refused_positions! {
     quantified_type_test_is_refused =>
         "{ let v: [i64, string] = 1; select v { Array<fn<'a: Any>(x: 'a) -> 'a> as a => 0, _ => 1 } }",
     quantified_catch_annotation_is_refused =>
-        "{ let r = never(); catch(e: Error<ErrChain<`F(fn<'a: Any>(x: 'a) -> 'a)>>) r <- e; 0 }",
+        "{ let mut r = never(); catch(e: Error<ErrChain<`F(fn<'a: Any>(x: 'a) -> 'a)>>) r <- e; 0 }",
     quantified_function_type_is_refused_before_its_bound =>
         "{ let g: fn<'b: Array<'_>>(x: 'b) -> i64 = |x| 0; g([1]) }",
     quantified_function_type_is_refused_before_a_bound_holding_a_trait =>
@@ -223,7 +223,7 @@ run!(
 // function's parameter type, so that function is one type in it.
 run!(
     a_callbacks_result_in_an_outer_binding_is_the_callers_type,
-    "{ type W<'t> = Abstract<'t>; let y = never(); \
+    "{ type W<'t> = Abstract<'t>; let mut y = never(); \
      let g = |x| { y <- array::map([x], |e| W(e)); x }; \
      let b = g(\"s\"); select y { [w, ..] => w.0 + 1, _ => 0 } }",
     refused("type mismatch i64 does not contain string");
@@ -232,7 +232,7 @@ run!(
 
 run!(
     a_named_callbacks_result_in_an_outer_binding_is_the_callers_type,
-    "{ type W<'t> = Abstract<'t>; let y = never(); let mkw = |e| W(e); \
+    "{ type W<'t> = Abstract<'t>; let mut y = never(); let mkw = |e| W(e); \
      let g = |x| { y <- array::map([x], mkw); x }; \
      let b = g(\"s\"); select y { [w, ..] => w.0 + 1, _ => 0 } }",
     refused("type mismatch i64 does not contain string");
@@ -241,7 +241,7 @@ run!(
 
 run!(
     a_callbacks_result_in_an_outer_binding_takes_its_one_type,
-    "{ type W<'t> = Abstract<'t>; let y = never(); \
+    "{ type W<'t> = Abstract<'t>; let mut y = never(); \
      let g = |x| { y <- array::map([x], |e| W(e)); x }; \
      let b = g(1); select y { [w, ..] => w.0 + 1, _ => 0 } }",
     is(Value::I64(2));
@@ -250,7 +250,7 @@ run!(
 
 run!(
     a_function_writing_a_callbacks_result_out_stays_generic,
-    "{ type W<'t> = Abstract<'t>; let y = never(); \
+    "{ type W<'t> = Abstract<'t>; let mut y = never(); \
      let g = |x| { y <- array::map([x], |e| W(e)); x }; (g(1), g(\"s\")) }",
     prints("[i64:1, \"s\"]");
     FuseExpect::Jit
@@ -351,14 +351,14 @@ run!(
 
 run!(
     a_written_field_alias_is_one_instance,
-    "{ let s = {g: |x| x}; let j = s.g; j <- |x| x; (j(1), j(\"s\")) }",
+    "{ let s = {g: |x| x}; let mut j = s.g; j <- |x| x; (j(1), j(\"s\")) }",
     prints("[i64:1, \"s\"]");
     FuseExpect::None
 );
 
 run!(
     a_written_field_alias_takes_its_one_type,
-    "{ let s = {g: |x| x}; let j = s.g; j <- |x| x; (j(1), j(2)) }",
+    "{ let s = {g: |x| x}; let mut j = s.g; j <- |x| x; (j(1), j(2)) }",
     prints("[i64:1, i64:2]");
     FuseExpect::None
 );
@@ -412,7 +412,7 @@ cross_module_write_refused! {
         "cannot take a writable reference (&mut) to `j`: it belongs to module test::m",
     a_module_s_binding_cannot_be_written_through_glob =>
         "let s = {g: |x| x}; let j = s.g",
-        "mod m; let j = |x: i64| x; \
+        "mod m; let mut j = |x: i64| x; \
          let z = { use m::*; let r = &mut j; *r <- |x: i64| x + 1; 0 }; \
          let result = m::j(1)",
         "cannot take a writable reference (&mut) to `j`: it belongs to module test::m",
@@ -429,37 +429,37 @@ macro_rules! destructured_and_written {
 
 destructured_and_written! {
     a_struct_name_taken_from_a_holder_and_written_is_one_instance =>
-        "{ let s = {f: |x| x, n: 1}; let {f, n} = s; let a = f(\"a\"); \
+        "{ let s = {f: |x| x, n: 1}; let mut {f, n} = s; let a = f(\"a\"); \
            f <- |x: i64| x + 1; a }",
         "i64 does not contain string",
     a_name_taken_from_a_holder_s_field_and_written_is_one_instance =>
-        "{ let s = {a: {f: |x| x, n: 1}}; let {f, n} = s.a; let a = f(\"a\"); \
+        "{ let s = {a: {f: |x| x, n: 1}}; let mut {f, n} = s.a; let a = f(\"a\"); \
            f <- |x: i64| x + 1; a }",
         "i64 does not contain string",
     a_name_taken_from_a_holder_s_element_and_written_is_one_instance =>
-        "{ let s = ((|x| x, 1), 2); let (f, n) = s.0; let a = f(\"a\"); \
+        "{ let s = ((|x| x, 1), 2); let mut (f, n) = s.0; let a = f(\"a\"); \
            f <- |x: i64| x + 1; a }",
         "i64 does not contain string",
     a_capture_of_a_holder_written_is_one_instance =>
-        "{ let s = {f: |x| x, n: 1}; let u@ {f, n} = s; let a = u.f(\"a\"); \
+        "{ let s = {f: |x| x, n: 1}; let mut u@ {f, n} = s; let a = u.f(\"a\"); \
            u <- {f: |x: i64| x + 1, n: 2}; a }",
         "i64 does not contain string",
     a_seq_step_s_name_taken_from_a_literal_and_written_is_one_instance =>
-        "seq { let (g, k) = (|x| x, |y| y); let h = |z| g(z); let a = h(\"s\"); \
+        "seq { let mut (g, k) = (|x| x, |y| y); let h = |z| g(z); let a = h(\"s\"); \
            let rg = &mut g; *rg <- |x: i64| x + 100; let b = 1; let c = 2; (a, h(\"t\")) }",
         "i64 does not contain string",
 }
 
 run!(
     a_literal_s_name_beside_a_written_one_is_generic,
-    r#"{ let (f, n) = (|x| x, 1); n <- 2; (f(1), f("s")) }"#,
+    r#"{ let mut (f, n) = (|x| x, 1); n <- 2; (f(1), f("s")) }"#,
     prints(r#"[i64:1, "s"]"#);
     FuseExpect::None
 );
 
 run!(
     a_name_taken_from_a_holder_beside_a_written_one_is_generic,
-    "{ let s = {f: |x| x, g: |y| y}; let {f, g} = s; f <- |x: i64| x + 1; \
+    "{ let s = {f: |x| x, g: |y| y}; let mut {f, g} = s; f <- |x: i64| x + 1; \
        (f(1), g(\"s\"), g(2)) }",
     prints(r#"[i64:1, "s", i64:2]"#);
     FuseExpect::None
@@ -467,7 +467,7 @@ run!(
 
 run!(
     a_struct_name_taken_from_a_holder_and_written_takes_its_one_type,
-    "{ let s = {f: |x| x, n: 1}; let {f, n} = s; f <- |x: i64| x + 1; (f(1), n) }",
+    "{ let s = {f: |x| x, n: 1}; let mut {f, n} = s; f <- |x: i64| x + 1; (f(1), n) }",
     prints("[i64:1, i64:1]");
     FuseExpect::None
 );
@@ -478,7 +478,7 @@ run!(
     a_write_a_glob_sends_to_a_package_s_binding_names_it,
     r#"{
         let s = {f: |x| x};
-        let len = s.f;
+        let mut len = s.f;
         let r = { use array::*; let g = |v: i64| { len <- |x: i64| x + 1; v }; g(1) };
         (len("a"), r)
     }"#,
@@ -510,11 +510,11 @@ macro_rules! written_through_self {
 
 written_through_self! {
     a_let_a_nested_block_imports_through_self_and_writes_is_one_instance =>
-        "let s = {g: |x| x}; let j = s.g; \
+        "let s = {g: |x| x}; let mut j = s.g; \
          let z = { use self::j as k; let r = &mut k; *r <- |x: i64| x + 1; 0 }; \
          let result = (j(1), j(\"s\"), z)",
     a_let_a_nested_block_globs_through_self_and_writes_is_one_instance =>
-        "let s = {g: |x| x}; let j = s.g; \
+        "let s = {g: |x| x}; let mut j = s.g; \
          let z = { let j = 2; { use self::*; let r = &mut j; *r <- |x: i64| x + 1; 0 } }; \
          let result = (j(1), j(\"s\"), z)",
 }
@@ -522,7 +522,7 @@ written_through_self! {
 // A write in a `seqq`'s flush is a writer as any other.
 run!(
     a_holder_a_seqq_flush_writes_is_one_instance,
-    "{ let s = {g: |x| x}; let j = s.g; \
+    "{ let s = {g: |x| x}; let mut j = s.g; \
        let v = seqq 1; flush({ let r = &mut j; *r <- |x: i64| x + 1; never<bool>() }) { 1 }; \
        (j(1), j(\"s\"), v) }",
     refused("does not contain string");
@@ -531,7 +531,7 @@ run!(
 
 run!(
     a_holder_a_seqq_flush_writes_takes_its_one_type,
-    "{ let s = {g: |x| x}; let j = s.g; \
+    "{ let s = {g: |x| x}; let mut j = s.g; \
        let v = seqq 1; flush({ let r = &mut j; *r <- |x: i64| x; never<bool>() }) { 1 }; \
        (j(1), j(2), v) }",
     prints("[i64:1, i64:2, i64:1]");
@@ -641,7 +641,7 @@ run!(
 // entry: `k` counts on to 3 while the step waits, and `s.n` is what it was.
 run!(
     a_holder_part_a_seq_step_reads_is_its_entry_value,
-    "{ let k = 0; k <- select k { 8 => never(), _ => k + 1 }; let s = {g: |x| x, n: k}; \
+    "{ let mut k = 0; k <- select k { 8 => never(), _ => k + 1 }; let s = {g: |x| x, n: k}; \
      seq { select live(k) { 3 => (s.g(1), s.g(\"s\"), s.n), _ => never() } } }",
     prints(r#"[i64:1, "s", i64:1]"#);
     FuseExpect::Jit
@@ -649,14 +649,14 @@ run!(
 
 run!(
     a_holder_a_later_step_writes_is_one_instance,
-    "{ let s = {g: |x| x}; seq { let u = s; let w = &mut u; *w <- {g: |x: i64| x + 1}; (u.g(1), u.g(\"s\")) } }",
+    "{ let s = {g: |x| x}; seq { let mut u = s; let w = &mut u; *w <- {g: |x: i64| x + 1}; (u.g(1), u.g(\"s\")) } }",
     refused("does not contain string");
     FuseExpect::None
 );
 
 run!(
     a_holder_a_later_step_writes_takes_its_one_type,
-    "{ let s = {g: |x| x}; seq { let u = s; let w = &mut u; *w <- {g: |x: i64| x + 1}; (u.g(1), u.g(2)) } }",
+    "{ let s = {g: |x| x}; seq { let mut u = s; let w = &mut u; *w <- {g: |x: i64| x + 1}; (u.g(1), u.g(2)) } }",
     prints("[i64:2, i64:3]");
     FuseExpect::Jit
 );
@@ -665,7 +665,7 @@ run!(
 // bound before the write, calls the holder as it stood at `h`'s step.
 run!(
     a_lambda_over_a_step_s_holder_reads_it_at_its_step_s_entry,
-    "seq { let u = (|x| x + 1, 0); let h = |z| u.0(z); let ru = &mut u; \
+    "seq { let mut u = (|x| x + 1, 0); let h = |z| u.0(z); let ru = &mut u; \
      *ru <- (|x| x + 100, 0); let b = 1; h(1) }",
     is(Value::I64(2));
     FuseExpect::Jit
@@ -675,7 +675,7 @@ run!(
 // a lambda's read through its step's entry snapshot included.
 run!(
     a_lambda_over_a_step_s_written_capture_is_its_one_instance,
-    "seq { let u@ (g, k) = (|x| x, |y| y); let h = |z| u.0(z); let ru = &mut u; \
+    "seq { let mut u@ (g, k) = (|x| x, |y| y); let h = |z| u.0(z); let ru = &mut u; \
      *ru <- (|x: i64| x + 100, |y: i64| y); let b = 1; let c = 2; h(\"t\") }",
     refused("does not contain");
     FuseExpect::None
@@ -683,7 +683,7 @@ run!(
 
 run!(
     a_lambda_over_a_step_s_written_capture_reads_it_at_its_step_s_entry,
-    "seq { let u@ (g, k) = (|x| x, |y| y); let h = |z| u.0(z); let ru = &mut u; \
+    "seq { let mut u@ (g, k) = (|x| x, |y| y); let h = |z| u.0(z); let ru = &mut u; \
      *ru <- (|x: i64| x + 100, |y: i64| y); let b = 1; let c = 2; h(7) }",
     is(Value::I64(7));
     FuseExpect::Jit
@@ -691,7 +691,7 @@ run!(
 
 run!(
     a_step_s_written_capture_is_one_instance,
-    "seq { let u@ (g, k) = (|x| x, |y| y); let h = |z| u.0(z); let a = h(\"s\"); \
+    "seq { let mut u@ (g, k) = (|x| x, |y| y); let h = |z| u.0(z); let a = h(\"s\"); \
      let ru = &mut u; *ru <- (|x: i64| x + 100, |y: i64| y); let b = 1; let c = 2; \
      (a, h(\"t\"), u.0(1)) }",
     refused("does not contain");
@@ -700,7 +700,7 @@ run!(
 
 run!(
     a_step_s_written_capture_is_its_write_after_it,
-    "seq { let u@ (g, k) = (|x| x, |y| y); let h = |z| u.0(z); let a = h(5); \
+    "seq { let mut u@ (g, k) = (|x| x, |y| y); let h = |z| u.0(z); let a = h(5); \
      let ru = &mut u; *ru <- (|x: i64| x + 100, |y: i64| y); let b = 1; let c = 2; \
      (a, h(6), u.0(1)) }",
     prints("[i64:5, i64:6, i64:101]");
@@ -727,7 +727,7 @@ run!(
     each_queued_seqq_request_reads_an_outer_function_generically,
     "{ let g = |x| x; \
        let r = seqq let n = array::iter([1, 2]) { let a = g(n); let b = g(\"s\"); (a, b, g(n * 10)) }; \
-       let acc: Array<(i64, string, i64)> = []; acc <- r ~ array::push(acc, r); \
+       let mut acc: Array<(i64, string, i64)> = []; acc <- r ~ array::push(acc, r); \
        select array::len(acc) { 2 => acc, _ => never() } }",
     prints(r#"[[i64:1, "s", i64:10], [i64:2, "s", i64:20]]"#);
     FuseExpect::Jit
@@ -744,7 +744,7 @@ run!(
 // is written, so one instance.
 run!(
     a_holder_a_seqq_step_writes_is_one_instance,
-    "{ let s = {g: |x| x}; let put = |v| { s <- v; 0 }; \
+    "{ let mut s = {g: |x| x}; let put = |v| { s <- v; 0 }; \
        seqq 1 { put({g: |x| x}); (s.g(1), s.g(\"s\")) } }",
     prints("[i64:1, \"s\"]");
     FuseExpect::Jit
@@ -752,7 +752,7 @@ run!(
 
 run!(
     a_holder_a_seqq_step_writes_takes_its_one_type,
-    "{ let s: {g: fn(x: i64) -> i64} = {g: |x| x}; let put = |v| { s <- v; 0 }; \
+    "{ let mut s: {g: fn(x: i64) -> i64} = {g: |x| x}; let put = |v| { s <- v; 0 }; \
        seqq 1 { put({g: |x| x + 1}); (s.g(1), s.g(2)) } }",
     prints("[i64:2, i64:3]");
     FuseExpect::Jit
@@ -868,28 +868,28 @@ run!(
 
 run!(
     a_written_function_alias_in_a_seq_step_is_one_instance,
-    "{ let f = |x| x; seq { let g = f; g <- |x: i64| x + 1; (g(1), g(\"s\")) } }",
+    "{ let f = |x| x; seq { let mut g = f; g <- |x: i64| x + 1; (g(1), g(\"s\")) } }",
     refused("does not contain string");
     FuseExpect::None
 );
 
 run!(
     a_written_function_alias_in_a_seq_step_takes_its_one_type,
-    "{ let f = |x| x; seq { let g = f; g <- |x: i64| x + 1; (g(1), g(2)) } }",
+    "{ let f = |x| x; seq { let mut g = f; g <- |x: i64| x + 1; (g(1), g(2)) } }",
     prints("[i64:2, i64:3]");
     FuseExpect::Jit
 );
 
 run!(
     a_written_name_a_seq_statement_block_ends_in_is_one_instance,
-    "{ let s = {g: |x| x}; seq { let v = { let w = s; w <- {g: |x: i64| x + 1}; w }; (v.g(1), v.g(\"s\")) } }",
+    "{ let s = {g: |x| x}; seq { let v = { let mut w = s; w <- {g: |x: i64| x + 1}; w }; (v.g(1), v.g(\"s\")) } }",
     refused("does not contain string");
     FuseExpect::None
 );
 
 run!(
     a_written_name_a_seq_statement_block_ends_in_takes_its_one_type,
-    "{ let s = {g: |x| x}; seq { let v = { let w = s; w <- {g: |x: i64| x + 1}; w }; (v.g(1), v.g(2)) } }",
+    "{ let s = {g: |x| x}; seq { let v = { let mut w = s; w <- {g: |x: i64| x + 1}; w }; (v.g(1), v.g(2)) } }",
     prints("[i64:1, i64:2]");
     FuseExpect::Jit
 );
@@ -965,14 +965,14 @@ run!(
 
 run!(
     a_destructured_holder_in_a_seq_step_written_by_a_later_step_is_one_instance,
-    "seq { let (g, k) = (|x| x, |y| y); let rk = &mut k; *rk <- |y: i64| y + 1; let a = 0; (k(\"a\"), g(1)) }",
+    "seq { let mut (g, k) = (|x| x, |y| y); let rk = &mut k; *rk <- |y: i64| y + 1; let a = 0; (k(\"a\"), g(1)) }",
     refused("type mismatch i64 does not contain string");
     FuseExpect::None
 );
 
 run!(
     a_destructured_holder_in_a_seq_step_written_by_a_later_step_at_its_type,
-    "seq { let (g, k) = (|x| x, |y| y); let rk = &mut k; *rk <- |y: i64| y + 1; let a = 0; (k(2), g(\"s\")) }",
+    "seq { let mut (g, k) = (|x| x, |y| y); let rk = &mut k; *rk <- |y: i64| y + 1; let a = 0; (k(2), g(\"s\")) }",
     prints(r#"[i64:3, "s"]"#);
     FuseExpect::Jit
 );
@@ -982,10 +982,10 @@ run!(
 run!(
     a_destructured_holder_in_a_seq_step_raises_once,
     r#"{
-        let n = 0;
+        let mut n = 0;
         let r: Result<i64, `E> = error(`E);
         let out = { catch(e) n <- e ~ n + 1; seq { let (g, m) = (|x| x, r?); g(m) } };
-        let k = 0;
+        let mut k = 0;
         k <- select k { 8 => never(), _ => k + 1 };
         select k { 8 => n, _ => never() }
     }"#,
@@ -996,11 +996,11 @@ run!(
 run!(
     a_destructured_holder_in_a_seq_step_connects_once,
     r#"{
-        let c = 0;
-        let fires = 0;
+        let mut c = 0;
+        let mut fires = 0;
         fires <- c ~ fires + 1;
         let out = seq { let (g, m) = (|x| x, { c <- 10 + c; 2 }); g(m) };
-        let k = 0;
+        let mut k = 0;
         k <- select k { 8 => never(), _ => k + 1 };
         select k { 8 => (out, c, fires), _ => never() }
     }"#,
@@ -1011,10 +1011,10 @@ run!(
 run!(
     a_destructured_holder_in_a_seq_statement_block_raises_once,
     r#"{
-        let n = 0;
+        let mut n = 0;
         let r: Result<i64, `E> = error(`E);
         let out = { catch(e) n <- e ~ n + 1; seq { { let (g, m) = (|x| x, r?); g(m) }; 1 } };
-        let k = 0;
+        let mut k = 0;
         k <- select k { 8 => never(), _ => k + 1 };
         select k { 8 => n, _ => never() }
     }"#,
@@ -1026,7 +1026,7 @@ run!(
     a_quantified_trait_default_writing_an_outer_binding_is_refused,
     refused("a generic function cannot capture `v` whose type is not yet decided: annotate `v` where it is bound"),
     "/test.gx" => r#"
-        let v = never();
+        let mut v = never();
         trait T { val m: fn<'a: Any>(self, x: 'a) -> 'a = |s, x| { v <- x; x } };
         impl T for i64 {};
         let a: i64 = v;
@@ -1038,7 +1038,7 @@ run!(
     a_quantified_trait_default_writing_a_binding_of_any_type,
     prints(r#"["s", i64:2]"#),
     "/test.gx" => r#"
-        let v: Any = never();
+        let mut v: Any = never();
         trait T { val m: fn<'a: Any>(self, x: 'a) -> 'a = |s, x| { v <- x; x } };
         impl T for i64 {};
         let result = (T::m(1, "s"), T::m(1, 2))
@@ -1061,7 +1061,7 @@ run!(
     refused("a generic function cannot capture `v` whose type is not yet decided: annotate `v` where it is bound"),
     "/test.gx" => r#"
         trait T { val m: fn(self, x: 'a) -> 'a };
-        let v = never();
+        let mut v = never();
         impl T for i64 { let m: fn<'a: Any>(s: i64, x: 'a) -> 'a = |s, x| { v <- x; x } };
         let a: i64 = v;
         let result = T::m(1, "s")
@@ -1093,7 +1093,7 @@ run!(
     refused("where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
     "/test.gx" => r#"
         trait T { val m: fn(self, x: 'a) -> 'a };
-        let mk = |z| { let v = never(); |s: i64, x| { v <- x; v } };
+        let mk = |z| { let mut v = never(); |s: i64, x| { v <- x; v } };
         impl T for i64 { let m: fn<'a: Any>(s: i64, x: 'a) -> 'a = mk(0) };
         let result = (T::m(1, 2), T::m(1, "s"))
     "#
@@ -1113,7 +1113,7 @@ run!(
     an_unannotated_impl_method_under_a_quantified_val_writing_an_outer_binding_is_refused,
     refused("a generic function cannot capture `v` whose type is not yet decided: annotate `v` where it is bound"),
     "/test.gx" => r#"
-        let v = never();
+        let mut v = never();
         trait T { val m: fn<'a: Any>(self, x: 'a) -> 'a };
         impl T for i64 { let m = |s, x| { v <- x; x } };
         let result = (T::m(1, "s"), T::m(1, 2))
@@ -1124,7 +1124,7 @@ run!(
     an_unannotated_impl_method_under_a_quantified_val_writing_a_binding_of_any_type,
     prints(r#"["s", i64:2]"#),
     "/test.gx" => r#"
-        let v: Any = never();
+        let mut v: Any = never();
         trait T { val m: fn<'a: Any>(self, x: 'a) -> 'a };
         impl T for i64 { let m = |s, x| { v <- x; x } };
         let result = (T::m(1, "s"), T::m(1, 2))
@@ -1136,7 +1136,7 @@ run!(
     a_makers_result_as_an_impl_method_under_a_quantified_val_is_refused,
     refused("where the signature declares 'a, a type each use picks, the implementation writes it to a binding outside its let, which has one type all uses share: give that binding a type that holds every 'a, or declare the signature at one type"),
     "/test.gx" => r#"
-        let mk = |z| |s: i64, x| { z <- x; z };
+        let mk = |z| { let mut v = z; |s: i64, x| { v <- x; v } };
         trait T { val m: fn<'a: Any>(self, x: 'a) -> 'a };
         impl T for i64 { let m = mk(never()) };
         let result = (T::m(1, "s"), T::m(1, 2))
@@ -1344,21 +1344,21 @@ run!(
 // decided or not.
 run!(
     two_instances_in_one_printed_type_name_their_variables_apart,
-    "{ let id = 'a: Number |x: 'a| -> 'a x; let mk = |z: i64| id; let h = mk(0); let k = mk(1); let y = never(); y <- (h, k); let r = y.0(1); let s = y.1(1.5); y <- 1; y }",
+    "{ let id = 'a: Number |x: 'a| -> 'a x; let mk = |z: i64| id; let h = mk(0); let k = mk(1); let mut y = never(); y <- (h, k); let r = y.0(1); let s = y.1(1.5); y <- 1; y }",
     refused("i64 has no element 0");
     FuseExpect::None
 );
 
 run!(
     two_instances_one_decided_and_an_i64_written_to_one_binding_widen_it,
-    "{ let id = 'a: Number |x: 'a| -> 'a x; let mk = |z: i64| id; let h = mk(0); let k = mk(1); let r = h(1); let y = never(); y <- (h, k); y <- 1; y }",
+    "{ let id = 'a: Number |x: 'a| -> 'a x; let mk = |z: i64| id; let h = mk(0); let k = mk(1); let r = h(1); let mut y = never(); y <- (h, k); y <- 1; y }",
     prints("[abstract:, abstract:]");
     FuseExpect::None
 );
 
 run!(
     two_instances_in_one_printed_type_stay_apart_while_one_is_open,
-    "{ let id = 'a: Number |x: 'a| -> 'a x; let mk = |z: i64| id; let h = mk(0); let k = mk(1); let r = h(1); let y: i64 = never(); y <- (h, k); y }",
+    "{ let id = 'a: Number |x: 'a| -> 'a x; let mk = |z: i64| id; let h = mk(0); let k = mk(1); let r = h(1); let mut y: i64 = never(); y <- (h, k); y }",
     refused("y is i64 and cannot hold (fn(x: 'a: unbound within Number & i64 above i64) -> 'a: unbound within Number & i64 above i64, fn(x: 'a1: unbound within Number) -> 'a1: unbound within Number)");
     FuseExpect::None
 );
@@ -1366,14 +1366,14 @@ run!(
 // One message prints a cell under one name in each type it shows.
 run!(
     two_instances_and_one_of_them_written_to_one_binding_widen_it,
-    "{ let id = 'a: Number |x: 'a| -> 'a x; let mk = |z: i64| id; let h = mk(0); let k = mk(1); let r = k(1.5); let y = never(); y <- (h, k); y <- k; y }",
+    "{ let id = 'a: Number |x: 'a| -> 'a x; let mk = |z: i64| id; let h = mk(0); let k = mk(1); let r = k(1.5); let mut y = never(); y <- (h, k); y <- k; y }",
     prints("[abstract:, abstract:]");
     FuseExpect::None
 );
 
 run!(
     one_message_names_a_cell_alike_in_each_type_it_prints,
-    "{ let id = 'a: Number |x: 'a| -> 'a x; let mk = |z: i64| id; let h = mk(0); let k = mk(1); let r = k(1.5); let y: i64 = never(); y <- (h, k); y }",
+    "{ let id = 'a: Number |x: 'a| -> 'a x; let mk = |z: i64| id; let h = mk(0); let k = mk(1); let r = k(1.5); let mut y: i64 = never(); y <- (h, k); y }",
     refused("y is i64 and cannot hold (fn(x: 'a: unbound within Number) -> 'a: unbound within Number, fn(x: 'a1: unbound within Number & f64 above f64) -> 'a1: unbound within Number & f64 above f64); declare y: [i64, (fn(x: 'a) -> 'a, fn(x: f64) -> f64)]");
     FuseExpect::None
 );
@@ -1391,14 +1391,14 @@ run!(
 // stays its own.
 run!(
     three_instances_and_an_i64_written_to_one_binding_widen_it,
-    "{ let id = 'a: Number |x: 'a| -> 'a x; let mk = |z: i64| id; let h = mk(0); let k = mk(1); let id1 = 'a1: Number |x: 'a1| -> 'a1 x; let mk1 = |z: i64| id1; let m = mk1(0); let y = never(); y <- (h, k, m); y <- 1; y }",
+    "{ let id = 'a: Number |x: 'a| -> 'a x; let mk = |z: i64| id; let h = mk(0); let k = mk(1); let id1 = 'a1: Number |x: 'a1| -> 'a1 x; let mk1 = |z: i64| id1; let m = mk1(0); let mut y = never(); y <- (h, k, m); y <- 1; y }",
     prints("[abstract:, abstract:, abstract:]");
     FuseExpect::None
 );
 
 run!(
     a_name_numbered_apart_takes_no_name_the_type_declares,
-    "{ let id = 'a: Number |x: 'a| -> 'a x; let mk = |z: i64| id; let h = mk(0); let k = mk(1); let id1 = 'a1: Number |x: 'a1| -> 'a1 x; let mk1 = |z: i64| id1; let m = mk1(0); let y: i64 = never(); y <- (h, k, m); y }",
+    "{ let id = 'a: Number |x: 'a| -> 'a x; let mk = |z: i64| id; let h = mk(0); let k = mk(1); let id1 = 'a1: Number |x: 'a1| -> 'a1 x; let mk1 = |z: i64| id1; let m = mk1(0); let mut y: i64 = never(); y <- (h, k, m); y }",
     refused("y is i64 and cannot hold (fn(x: 'a: unbound within Number) -> 'a: unbound within Number, fn(x: 'a2: unbound within Number) -> 'a2: unbound within Number, fn(x: 'a1: unbound within Number) -> 'a1: unbound within Number)");
     FuseExpect::None
 );
@@ -1406,14 +1406,14 @@ run!(
 // One instance held twice is one cell, under one name.
 run!(
     one_instance_twice_and_an_i64_written_to_one_binding_widen_it,
-    "{ let id = 'a: Number |x: 'a| -> 'a x; let mk = |z: i64| id; let h = mk(0); let y = never(); y <- (h, h); y <- 1; y }",
+    "{ let id = 'a: Number |x: 'a| -> 'a x; let mk = |z: i64| id; let h = mk(0); let mut y = never(); y <- (h, h); y <- 1; y }",
     prints("[abstract:, abstract:]");
     FuseExpect::None
 );
 
 run!(
     one_instance_twice_in_one_printed_type_keeps_one_name,
-    "{ let id = 'a: Number |x: 'a| -> 'a x; let mk = |z: i64| id; let h = mk(0); let y: i64 = never(); y <- (h, h); y }",
+    "{ let id = 'a: Number |x: 'a| -> 'a x; let mk = |z: i64| id; let h = mk(0); let mut y: i64 = never(); y <- (h, h); y }",
     refused("y is i64 and cannot hold (fn(x: 'a: unbound within Number) -> 'a: unbound within Number, fn(x: 'a: unbound within Number) -> 'a: unbound within Number)");
     FuseExpect::None
 );
@@ -1494,63 +1494,62 @@ run!(
 
 run!(
     a_generic_name_a_callback_returns_and_an_i64_written_to_one_binding_widen_it,
-    "{ let h = 'a: Number |x: 'a| -> 'a x; let fs = array::map([1], |r| h); let y = never(); y <- fs; y <- 1; 0 }",
+    "{ let h = 'a: Number |x: 'a| -> 'a x; let fs = array::map([1], |r| h); let mut y = never(); y <- fs; y <- 1; 0 }",
     prints("i64:0");
     FuseExpect::None
 );
 
 run!(
     a_generic_name_a_callback_returns_prints_no_header,
-    "{ let h = 'a: Number |x: 'a| -> 'a x; let fs = array::map([1], |r| h); let y: i64 = never(); y <- fs; 0 }",
+    "{ let h = 'a: Number |x: 'a| -> 'a x; let fs = array::map([1], |r| h); let mut y: i64 = never(); y <- fs; 0 }",
     refused("i64 does not contain Array<'b: unbound above fn(x: 'a: unbound within Number) -> 'a: unbound within Number>");
     FuseExpect::None
 );
 
 run!(
     a_function_a_call_returns_and_an_i64_written_to_one_binding_widen_it,
-    "{ let id = 'a: Number |x: 'a| -> 'a x; let mk = |z| id; let h = mk(0); let y = never(); y <- h; y <- 1; 0 }",
+    "{ let id = 'a: Number |x: 'a| -> 'a x; let mk = |z| id; let h = mk(0); let mut y = never(); y <- h; y <- 1; 0 }",
     prints("i64:0");
     FuseExpect::None
 );
 
 run!(
     a_function_a_call_returns_prints_no_header,
-    "{ let id = 'a: Number |x: 'a| -> 'a x; let mk = |z| id; let h = mk(0); let y: i64 = never(); y <- h; 0 }",
+    "{ let id = 'a: Number |x: 'a| -> 'a x; let mk = |z| id; let h = mk(0); let mut y: i64 = never(); y <- h; 0 }",
     refused("i64 does not contain fn(x: 'a: unbound within Number) -> 'a: unbound within Number");
     FuseExpect::None
 );
 
 run!(
     a_generic_name_and_an_i64_written_to_one_binding_widen_it,
-    "{ let f = 'a: Number |x: 'a| -> 'a x; let y = never(); y <- f; y <- 1; 0 }",
+    "{ let f = 'a: Number |x: 'a| -> 'a x; let mut y = never(); y <- f; y <- 1; 0 }",
     prints("i64:0");
     FuseExpect::None
 );
 
 run!(
     a_generic_name_written_to_a_binding_prints_no_header,
-    "{ let f = 'a: Number |x: 'a| -> 'a x; let y: i64 = never(); y <- f; 0 }",
+    "{ let f = 'a: Number |x: 'a| -> 'a x; let mut y: i64 = never(); y <- f; 0 }",
     refused("y is i64 and cannot hold fn(x: 'a: unbound within Number) -> 'a: unbound within Number");
     FuseExpect::None
 );
 
 run!(
     a_picked_variable_and_an_i64_written_to_one_binding_widen_it,
-    "{ let id = 'a: Number |x: 'a| -> 'a x; let fs = array::map([1], |r| id); let z = fs[0]$(1); let y = never(); y <- fs; y <- 1; 0 }",
+    "{ let id = 'a: Number |x: 'a| -> 'a x; let fs = array::map([1], |r| id); let z = fs[0]$(1); let mut y = never(); y <- fs; y <- 1; 0 }",
     prints("i64:0");
     FuseExpect::None
 );
 
 run!(
     a_picked_variable_prints_no_header,
-    "{ let id = 'a: Number |x: 'a| -> 'a x; let fs = array::map([1], |r| id); let z = fs[0]$(1); let y: i64 = never(); y <- fs; 0 }",
+    "{ let id = 'a: Number |x: 'a| -> 'a x; let fs = array::map([1], |r| id); let z = fs[0]$(1); let mut y: i64 = never(); y <- fs; 0 }",
     refused("fn(x: 'a: unbound within Number & i64 above i64) -> 'a: unbound within Number & i64 above i64");
     FuseExpect::None
 );
 
-// A refused write names the generic binding by its scheme, header and all.
 #[tokio::test(flavor = "current_thread")]
-async fn a_refused_write_to_a_generic_binding_prints_its_header() -> Result<()> {
+async fn a_write_to_a_generic_binding_is_refused() -> Result<()> {
     use arcstr::ArcStr;
     use graphix_package_core::testing::init;
     let (tx, _rx) = tokio::sync::mpsc::channel(10);
@@ -1558,12 +1557,7 @@ async fn a_refused_write_to_a_generic_binding_prints_its_header() -> Result<()> 
     let _f = ctx.rt.compile(ArcStr::from("let f = 'a: Number |x: 'a| -> 'a x")).await?;
     let e = ctx.rt.compile(ArcStr::from("f <- |x: i64| -> i64 x")).await.unwrap_err();
     let msg = format!("{e:#}");
-    assert!(
-        msg.contains(
-            "f is fn<'a: Number>(x: 'a: unbound within Number) -> 'a: unbound within Number, a generic binding"
-        ),
-        "{msg}"
-    );
+    assert!(msg.contains("cannot write `f`: binding is not declared `mut`"), "{msg}");
     ctx.shutdown().await;
     Ok(())
 }
@@ -1671,7 +1665,7 @@ run!(
 
 run!(
     a_function_writing_a_callbacks_result_out_is_checked_where_it_lands,
-    "{ type W<'t> = Abstract<'t>; let y = never(); \
+    "{ type W<'t> = Abstract<'t>; let mut y = never(); \
      let g = |x| { y <- array::map([x], |e| W(e)); x }; \
      let k: Array<W<i64>> = y; (g(1), g(\"s\")) }",
     refused("i64 does not contain string");
@@ -1708,7 +1702,7 @@ run!(
 
 run!(
     a_written_field_alias_returns_the_union_of_its_calls,
-    "{ let s = {g: |x| x}; let j = s.g; j <- |x| x; (j(1) + 1, j(\"s\")) }",
+    "{ let s = {g: |x| x}; let mut j = s.g; j <- |x| x; (j(1) + 1, j(\"s\")) }",
     refused("i64 does not contain string");
     FuseExpect::None
 );
@@ -1722,7 +1716,7 @@ run!(
 
 run!(
     a_holder_a_seqq_step_writes_returns_the_union_of_its_calls,
-    "{ let s = {g: |x| x}; let put = |v| { s <- v; 0 }; \
+    "{ let mut s = {g: |x| x}; let put = |v| { s <- v; 0 }; \
        seqq 1 { put({g: |x| x}); (s.g(1) + 1, s.g(\"s\")) } }",
     refused("i64 does not contain string");
     FuseExpect::None
@@ -1781,18 +1775,18 @@ run!(
 // defines shares: the block's own let over it is no definition.
 destructured_and_written! {
     a_written_local_a_block_gives_is_one_instance =>
-        "{ let f = { let tm = |x| x; let r = &mut tm; *r <- |x: u64| x + u64:1; tm }; \
+        "{ let f = { let mut tm = |x| x; let r = &mut tm; *r <- |x: u64| x + u64:1; tm }; \
            f(\"s\") }",
         "u64 does not contain string",
     a_written_local_a_block_s_function_calls_is_one_instance =>
-        "{ let f = { let tm = |x| x; let r = &mut tm; \
+        "{ let f = { let mut tm = |x| x; let r = &mut tm; \
            |y| { *r <- |x: u64| x + u64:1; tm(y) } }; f(\"s\") }",
         "u64 does not contain string",
 }
 
 run!(
     a_local_beside_a_written_one_is_generic,
-    r#"{ let f = { let h = |x| x; let c = 0; c <- 1; h }; (f(1), f("s")) }"#,
+    r#"{ let f = { let h = |x| x; let mut c = 0; c <- 1; h }; (f(1), f("s")) }"#,
     prints(r#"[i64:1, "s"]"#)
 );
 
@@ -1807,25 +1801,25 @@ macro_rules! read_from_outside {
 
 read_from_outside! {
     a_field_a_function_reads_outside_meets_a_later_write =>
-        "{ let v = {a: 0}; let f = |x: i64| v.a; let t: i64 = f(1); v <- {a: \"s\"}; t }",
+        "{ let mut v = {a: 0}; let f = |x: i64| v.a; let t: i64 = f(1); v <- {a: \"s\"}; t }",
         "i64 does not contain string",
     a_field_read_bound_in_the_body_meets_a_later_write =>
-        "{ let v = {a: 0}; let f = |x: i64| { let y = v.a; y }; let t: i64 = f(1); \
+        "{ let mut v = {a: 0}; let f = |x: i64| { let y = v.a; y }; let t: i64 = f(1); \
            v <- {a: \"s\"}; t }",
         "i64 does not contain string",
     an_element_a_function_reads_outside_meets_a_later_write =>
-        "{ let v = (0, 1); let f = |x: i64| v.0; let t: i64 = f(1); v <- (\"s\", 1); t }",
+        "{ let mut v = (0, 1); let f = |x: i64| v.0; let t: i64 = f(1); v <- (\"s\", 1); t }",
         "i64 does not contain string",
     a_call_of_a_function_outside_meets_a_later_write =>
-        "{ let v = |a: i64| a; let f = |x: i64| v(x); let t: i64 = f(1); \
+        "{ let mut v = |a: i64| a; let f = |x: i64| v(x); let t: i64 = f(1); \
            v <- |a: i64| \"s\"; t }",
         "i64 does not contain string",
     a_pattern_s_name_over_a_binding_outside_meets_a_later_write =>
-        "{ let v = [1]; let f = |x: i64| select v { [a, ..] => a, _ => x }; \
+        "{ let mut v = [1]; let f = |x: i64| select v { [a, ..] => a, _ => x }; \
            let t: i64 = f(1); v <- [\"s\"]; t }",
         "i64 does not contain string",
     a_read_outside_through_a_second_function_meets_a_later_write =>
-        "{ let v = {a: 0}; let f = |x| (x, v.a); let g = |y| f(y); \
+        "{ let mut v = {a: 0}; let f = |x| (x, v.a); let g = |y| f(y); \
            let t: (i64, i64) = g(1); v <- {a: \"s\"}; t }",
         "i64 does not contain string",
     a_held_or_never_over_a_binding_outside_types_each_call =>
@@ -1839,7 +1833,7 @@ read_from_outside! {
            let t: null = f(0)$; t }",
         "null does not contain i64",
     an_error_read_from_a_held_raise_types_each_call =>
-        "{ let v = 0; let f = |x: i64| { let r = never(); catch(e) r <- e.0.error; \
+        "{ let v = 0; let f = |x: i64| { let mut r = never(); catch(e) r <- e.0.error; \
            (v +? x)?; r }; let t: null = f(1); t }",
         "null does not contain `ArithError(string)",
 }
@@ -2072,7 +2066,7 @@ run!(
     extruded_unconstrained_negative_twin_fixes_at_enclosing_lambda,
     r#"{
     let g = |b: i64| {
-        let x = 1;
+        let mut x = 1;
         let h = |_: i64| {
             x <- array::group;
             x <- array::group;

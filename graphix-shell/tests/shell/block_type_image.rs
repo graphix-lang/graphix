@@ -16,12 +16,12 @@ let mk = |z: i64| {{
     {body}
     f
 }};
-let xs = [10, 20];
+let mut xs = [10, 20];
 let fs = array::map(xs, |i| mk(i));
 let saved = once(fs);
 xs <- saved ~ [];
 let gone = select array::len(xs) {{ 0 => xs ~ saved, _ => never() }};
-let h = never();
+let mut h = never();
 h <- gone;
 let g = h[1]$;
 println(g({arg}));

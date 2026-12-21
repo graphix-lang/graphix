@@ -8,4 +8,4 @@
 // ANY frame depth — the depth-0 entry delivery is the kernel loop's
 // iteration-1 disc, and gating the fold on frame_depth > 0 would have
 // fixed 01 while leaving this leg diverging.
-{let rec f = |n: i64| -> f64 select n {i64:0 => f64:0., _ => f(i64:0)}; let s = i64:0; s <- once(s ~ i64:6); f(s)}
+{let rec f = |n: i64| -> f64 select n {i64:0 => f64:0., _ => f(i64:0)}; let mut s = i64:0; s <- once(s ~ i64:6); f(s)}

@@ -30,8 +30,8 @@ let raw_tbl = net::list_table("/local/graphix/data_table_filter")$;
 
 // Filter controls: a regex pattern and whether it includes or excludes.
 // The caller reshapes the Table in graphix before passing it in.
-let pattern = "";
-let mode: [`Include, `Exclude] = `Include;
+let mut pattern = "";
+let mut mode: [`Include, `Exclude] = `Include;
 
 let tbl: Table = select str::len(pattern) {
     0 => raw_tbl,
@@ -58,7 +58,7 @@ let tbl: Table = select str::len(pattern) {
 // so sort_by grows as the user clicks new columns — that's how multi-
 // column sort is demonstrated. The first click on a column that is
 // already sorted flips its direction; a second click removes it.
-let sort_by: Array<SortBy> = [];
+let mut sort_by: Array<SortBy> = [];
 
 let cycle_sort = |#column: string| on column {
     sort_by <- select array::find(sort_by, |s| s.column == column) {

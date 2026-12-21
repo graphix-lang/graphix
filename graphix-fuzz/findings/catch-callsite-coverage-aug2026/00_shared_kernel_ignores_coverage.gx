@@ -38,7 +38,7 @@
 // the smaller change and matches how per-callsite elaboration already
 // works elsewhere; (b) avoids duplicating kernels.
 {
-  let n = i64:0;
+  let mut n = i64:0;
   let f = |i: i64| -> i64 (i64:1 /? i)?;
   let z = f(i64:0);
   catch(e) n <- count(e);

@@ -115,7 +115,7 @@ run!(
   let wrote = write_all(#path: path, body)?;
   let f = open(wrote ~ path, `Read)?;
   let ls = select Lines::lines_batched(f)? { `Eof => never(), l => l };
-  let n = 0;
+  let mut n = 0;
   n <- ls ~ n + array::len(ls);
   let st = fstat(ls ~ f)?;
   select n { 20000 => n, _ => never() }
@@ -129,11 +129,11 @@ const OPEN_IS_NOT_ANSWERED_AFTER_A_SLEEP: &str = r#"{
   use sys::fs::open;
   let temp = sys::fs::tempdir::create(null)?;
   let path = sys::join_path(sys::fs::tempdir::path(temp), "new.txt");
-  let is_on = true;
+  let mut is_on = true;
   let f = select is_on { true => open(path, `CreateNew)?, false => never() };
   is_on <- path ~ false;
   is_on <- is_on ~ select is_on { false => true, true => never() };
-  let answered = false;
+  let mut answered = false;
   answered <- f ~ true;
   let made = sys::fs::is_file(sys::time::timer(duration: 10.ms, true) ~ path);
   let there = select made { error as _ => never(), p => p };
@@ -151,12 +151,12 @@ const LINES_RESTART_AFTER_SEEK: &str = r#"{
   let path = sys::join_path(sys::fs::tempdir::path(temp), "lines.txt");
   let wrote = write_all(#path: path, "a\nb\n")?;
   let f = open(wrote ~ path, `Read)?;
-  let src = f;
+  let mut src = f;
   let batch = select batched {
     true => select Lines::lines_batched(src)? { `Eof => never(), l => l },
     false => [select Lines::lines(src)? { `Eof => never(), l => l }]
   };
-  let all = [];
+  let mut all = [];
   all <- batch ~ array::concat(all, batch);
   let first = select all { ["a", "b"] => null, _ => never() };
   let rewind = Seek::seek(sys::time::after_idle(duration:20.ms, first) ~ f, `Start(u64:0))?;
@@ -185,9 +185,9 @@ run!(
   let path = sys::join_path(sys::fs::tempdir::path(temp), "lines.txt");
   let wrote = write_all(#path: path, "a\nb\n")?;
   let f = open(wrote ~ path, `Read)?;
-  let src = f;
+  let mut src = f;
   let line = select Lines::lines(src)? { `Eof => never(), l => l };
-  let all = [];
+  let mut all = [];
   all <- line ~ array::push(all, line);
   let first = select all { ["a", "b"] => null, _ => never() };
   let append = open(sys::time::after_idle(duration:20.ms, first) ~ path, `Append)?;
@@ -207,9 +207,9 @@ run!(
   let temp = sys::fs::tempdir::create(null)?;
   let path = sys::join_path(sys::fs::tempdir::path(temp), "lines.txt");
   let f = open(path, `Write)?;
-  let src = f;
+  let mut src = f;
   let line = Lines::lines(src);
-  let n = 0;
+  let mut n = 0;
   n <- line ~ select line { error as _ => n + 1, _ => never() };
   let first = select n { 1 => f, _ => never() };
   src <- sys::time::after_idle(duration:20.ms, first);
@@ -227,9 +227,9 @@ run!(
   let path = sys::join_path(sys::fs::tempdir::path(temp), "lines.txt");
   let wrote = write_all(#path: path, "a\nb\n")?;
   let f = open(wrote ~ path, `Read)?;
-  let src = f;
+  let mut src = f;
   let line = select Lines::lines(src)? { `Eof => never(), l => l };
-  let all = [];
+  let mut all = [];
   all <- line ~ array::push(all, line);
   let first = select all { ["a", "b"] => f, _ => never() };
   let retry = once(sys::time::after_idle(duration:20.ms, first));

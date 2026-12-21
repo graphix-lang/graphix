@@ -456,7 +456,7 @@ graphix_package_core::run!(
             type Src = Abstract<bytes>;
             impl Read for Src {
                 let read = |s, n| -> Result<[bytes, `Eof], sys::io::IOError> {
-                    let pos: u64 = u64:0;
+                    let mut pos: u64 = u64:0;
                     let data = s.0;
                     let avail = buffer::len(data) - pos;
                     let k = min(n, avail, u64:3);
@@ -466,16 +466,16 @@ graphix_package_core::run!(
                 }
             };
             let src = Src(buffer::from_string("abcdefghij"));
-            let x = 0;
+            let mut x = 0;
             x <- select x < 12 { true => x + 1, false => never() };
-            let n = u64:4;
+            let mut n = u64:4;
             n <- select x { 6 => u64:4, _ => never() };
             let a = Read::read_exact(src, n);
             let s = select a$ {
                 bytes as b => buffer::to_string(b)$,
                 `Eof => "eof"
             };
-            let seen: Array<(i64, string)> = [];
+            let mut seen: Array<(i64, string)> = [];
             seen <- x ~ array::push(seen, (x, s));
             select x { 12 => array::len(seen), _ => never() }
         }"#,
@@ -486,18 +486,18 @@ graphix_package_core::run!(
     lines_wake_does_not_fire_on_wake_cycle,
     r#"{
             let cur = sys::io::cursor(buffer::from_string("one\ntwo\nthree\n"));
-            let mode: [`On, `Off] = `On;
+            let mut mode: [`On, `Off] = `On;
             let out = select mode {
                 `On => sys::io::Lines::lines(cur)$,
                 `Off => never()
             };
             mode <- select out { "one" => `Off, _ => never() };
             mode <- select mode { `Off => `On, _ => never() };
-            let wake_tag = 0;
+            let mut wake_tag = 0;
             wake_tag <- select mode { m@ `On => m ~ (wake_tag + 1), _ => never() };
-            let two_tag = -1;
+            let mut two_tag = -1;
             two_tag <- select out { s@ "two" => s ~ wake_tag, _ => never() };
-            let log = "";
+            let mut log = "";
             log <- select out {
                 string as s => s ~ "[log][s],",
                 `Eof => never()

@@ -15,8 +15,8 @@ fn round_trip() {
     assert_eq!(c2.as_ref(), Some(&c));
     assert_eq!(body2.trim(), body);
     let d = c.decls();
-    assert!(d.contains("let cx0: i64 = i64:0;"));
-    assert!(d.contains("let cx1: bool = false;"));
+    assert!(d.contains("let mut cx0: i64 = i64:0;"));
+    assert!(d.contains("let mut cx1: bool = false;"));
     assert!(d.contains("let cdrv = m0::handler(skip(#n: 1, cx0), skip(#n: 1, cx1));"));
 }
 

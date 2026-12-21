@@ -153,11 +153,11 @@ mod late_fires_tests {
         let id = BindId::new();
         let target = BindId::new();
         state.cx.bind_reads.lock().insert(id, analysis::BindReads::default());
-        state.cx.connect_targets.insert(id);
+        state.cx.mut_binds.insert(id);
         state.cx.static_callees.join(id, target);
         state.view().delete_binding(id);
         assert!(!state.cx.bind_reads.lock().contains_key(&id));
-        assert!(!state.cx.connect_targets.contains(&id));
+        assert!(!state.cx.mut_binds.contains(&id));
         assert_eq!(state.cx.static_callees.aliases_after(0).unwrap().var(id), id);
         let lid = LambdaId::new();
         state.cx.unresolved_trait_calls.lock().insert(lid, Default::default());

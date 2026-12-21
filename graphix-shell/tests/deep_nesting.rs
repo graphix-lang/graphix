@@ -1257,7 +1257,10 @@ fn a_let_chain_read_after_a_call_checks_in_linear_time() {
 fn a_long_seq_of_calls_checks_in_time() {
     const STEPS: usize = 4000;
     let body = vec!["a <- str::len(\"x\")"; STEPS].join("; ");
-    checks_within(&format!("let a = 0;\nlet r = seq {{ {body}; a }};\nr"), 15 * BILLION)
+    checks_within(
+        &format!("let mut a = 0;\nlet r = seq {{ {body}; a }};\nr"),
+        15 * BILLION,
+    )
 }
 
 /// A chain of typedefs each naming the next, written before it is
@@ -1312,7 +1315,7 @@ fn shared_type_dags_check_in_linear_time() {
         s
     };
     let mut written = chain("x") + &chain("z");
-    written.push_str(&format!("let y = x{DEPTH};\ny <- z{DEPTH};\ny"));
+    written.push_str(&format!("let mut y = x{DEPTH};\ny <- z{DEPTH};\ny"));
     let mut typedef = String::from("type T0 = i64;\n");
     for i in 1..=DEPTH {
         typedef.push_str(&format!("type T{i} = (T{}, T{});\n", i - 1, i - 1));
@@ -1544,7 +1547,7 @@ fn written_holder_chains_check_in_linear_time() {
     let connected = chain(
         head,
         LINKS,
-        &|i| format!("let x{i} = (x{p}, x{p}); x{i} <- (x{p}, x{p});\n", p = i - 1),
+        &|i| format!("let mut x{i} = (x{p}, x{p}); x{i} <- (x{p}, x{p});\n", p = i - 1),
         "0\n",
     );
     let apart = chain(
@@ -1552,7 +1555,7 @@ fn written_holder_chains_check_in_linear_time() {
         LINKS,
         &|i| {
             format!(
-                "let (a{i}, w{i}) = (x{p}, x{p}); w{i} <- never(); let x{i} = (a{i}, a{i});\n",
+                "let mut (a{i}, w{i}) = (x{p}, x{p}); w{i} <- never(); let x{i} = (a{i}, a{i});\n",
                 p = i - 1
             )
         },
@@ -1575,7 +1578,7 @@ fn generic_pair_call_chains_build_in_time() {
     let head = |pair: &str, x0: &str| format!("let mk = |f| {pair};\nlet x0 = {x0};\n");
     let called = |i: usize| format!("let x{i} = mk(x{p});\n", p = i - 1);
     let written =
-        |i: usize| format!("let x{i} = mk(x{p}); x{i} <- mk(x{p});\n", p = i - 1);
+        |i: usize| format!("let mut x{i} = mk(x{p}); x{i} <- mk(x{p});\n", p = i - 1);
     let links: [(&str, &str, &dyn Fn(usize) -> String); 5] = [
         ("(f, f)", "(|x| x, 1)", &called),
         ("(f, f)", "1", &called),
@@ -1632,7 +1635,7 @@ fn generic_pair_call_chains_share_their_resolutions() {
     let written = chain(
         "let mk = |f| (f, f);\nlet x0 = (1, 1);\n",
         LINKS,
-        &|i| format!("let x{i} = mk(x{p}); x{i} <- mk(x{p});\n", p = i - 1),
+        &|i| format!("let mut x{i} = mk(x{p}); x{i} <- mk(x{p});\n", p = i - 1),
         "0\n",
     );
     completes_within(&["--expand", "--no-fusion", "--no-cache"], &called, 8 * BILLION);

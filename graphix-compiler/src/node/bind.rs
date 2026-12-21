@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     BindId, BuiltinBindInfo, CFlag, CompileCtx, ExecCtx, LambdaId, Node, NodeView,
-    Notify, Refs, Scope, StaticHold, TagValue, Update, bailat,
+    Notify, Refs, Scope, TagValue, Update, bailat,
     compiler::compile,
     dbgenv,
     env::Env,
@@ -34,7 +34,7 @@ use crate::{
 use ahash::AHashMap;
 use anyhow::{Result, anyhow, bail};
 use arcstr::ArcStr;
-use compact_str::{CompactString, format_compact};
+use compact_str::format_compact;
 use enumflags2::BitFlags;
 use graphix_types::tracked::SameValue;
 use netidx_core::pack::{Pack, PackError};
@@ -280,11 +280,10 @@ fn expr_value(e: &Expr) -> &Expr {
     }
 }
 
-/// The scheme of the generic binding `name` names, which nothing writes.
+/// The scheme of the immutable generic binding `name` names.
 fn scheme_named(ctx: &CompileCtx, scope: &Scope, name: &ModPath) -> Option<Type> {
     let (_, bind) = ctx.env.lookup_bind(&scope.lexical, name).ok()??;
-    let generic =
-        ctx.env.poly_binds.contains(&bind.id) && !ctx.connect_targets.contains(&bind.id);
+    let generic = ctx.env.poly_binds.contains(&bind.id) && !ctx.var_written(bind.id);
     generic.then(|| bind.typ.clone())
 }
 
@@ -347,8 +346,6 @@ pub struct Bind {
     /// The lets of the block around it, which it marks when a wake
     /// re-raises to it.
     pub(crate) around: Option<super::Lets>,
-    /// The binding an alias (`let h = f`) binds statically.
-    static_hold: Option<StaticHold>,
     /// What the name holds, where the check is by bounds.
     held: Held,
     /// Set by `Trait`/`Impl` when this binding took its declared method
@@ -390,6 +387,7 @@ pub(crate) fn lower_over_operands(
             spec,
             ExprKind::Bind(Arc::new(expr::BindExpr {
                 rec: false,
+                mutable: false,
                 pattern: expr::StructurePattern::Bind(name.into()),
                 typ: decl_typ,
                 value: node.spec().clone(),
@@ -477,7 +475,6 @@ impl Bind {
             ever_published: false,
             reraised: SmallVec::new(),
             around: None,
-            static_hold: None,
             held: Held::Value,
             rigid_annotation: false,
         })
@@ -543,7 +540,7 @@ impl Bind {
         top_id: ExprId,
         b: &expr::BindExpr,
     ) -> Result<Node> {
-        let expr::BindExpr { rec, pattern: pat, typ: annotation, value } = b;
+        let expr::BindExpr { rec, mutable, pattern: pat, typ: annotation, value } = b;
         let declares_method = netidx_core::path::Path::basename(&*scope.lexical)
             .is_some_and(crate::is_method_block);
         let annotation = match annotation {
@@ -582,11 +579,7 @@ impl Bind {
             if *rec && !matches!(value.unparen().kind, ExprKind::Lambda(_)) {
                 bailat!(spec, "let rec may only be used for lambdas")
             }
-            let unwritten = pat.single_bind().is_some_and(|n| {
-                !ctx.written.innermost().is_some_and(|w| {
-                    w.contains(&(spec.id, CompactString::from(n.as_str())))
-                })
-            });
+            let unwritten = !*mutable && pat.single_bind().is_some();
             let forwarded = match (&expr_value(value).kind, &annotation) {
                 (ExprKind::Ref { name }, None) if unwritten => {
                     scheme_named(ctx, scope, name)
@@ -680,31 +673,24 @@ impl Bind {
                 ctx.env.poly_binds.insert(id);
             });
         }
-        // a name its block writes, wherever the writer stands, is a `<-`
-        // target from its binding on
-        if let Some(written) = ctx.written.innermost()
-            && !written.is_empty()
-        {
-            let mut targets: SmallVec<[BindId; 4]> = SmallVec::new();
+        if *mutable {
             pattern.ids(&mut |id| {
-                let name = ctx.env.by_id.get(&id).map(|b| b.name.clone());
-                if name.is_some_and(|n| written.contains(&(spec.id, n))) {
-                    targets.push(id)
-                }
-            });
-            for id in targets {
-                ctx.mark_connect_target(id).map_err(|e| e.at(&spec))?;
+                ctx.env.mark_mutable(id);
+                ctx.mark_mut(id);
                 if let Some(b) = ctx.env.by_id.get(&id) {
                     b.typ.claim_free(current_level())
                 }
-            }
+            });
+        } else if *rec {
+            pattern.ids(&mut |id| ctx.env.mark_binder(id, crate::env::Binder::Rec));
         }
-        if !matches!(pat, expr::StructurePattern::Bind(_)) {
+        if !*rec && !matches!(pat, expr::StructurePattern::Bind(_)) {
             pattern.ids(&mut |id| ctx.env.mark_let_pattern(id));
         }
-        // a single name over a builtin, or over a name of one, names that
-        // one; an instance of the binding the table names writes nothing new
-        if let Some(id) = pattern.single_bind_id()
+        // an immutable single name over a builtin, or over a name of one, names
+        // that one; an instance of the binding the table names writes nothing new
+        if !*mutable
+            && let Some(id) = pattern.single_bind_id()
             && let expr::StructurePattern::Bind(_) = pat
             && let Some(info) =
                 builtin_binding(&node, value).or_else(|| aliased_builtin(ctx, &node))
@@ -960,8 +946,9 @@ impl Bind {
                 }
             }
         }
-        self.settle_builtin_alias(ctx);
-        if let Some(fv) = self.lambda_def_value().or_else(|| self.aliased_lambda(ctx)) {
+        if !is_written
+            && let Some(fv) = self.lambda_def_value().or_else(|| self.aliased_lambda(ctx))
+        {
             self.pattern.ids(&mut |id| {
                 ctx.bind_to_lambda.insert(id, fv.clone());
             });
@@ -969,11 +956,12 @@ impl Bind {
         Ok(())
     }
 
-    /// What the binding tells the rest of the check: the lambda a name
-    /// binds.
+    /// What the binding tells the rest of the check: the lambda an immutable
+    /// name binds.
     fn publish(&mut self, ctx: &mut CompileCtx) {
-        self.settle_builtin_alias(ctx);
-        if let Some(fv) = self.lambda_def_value().or_else(|| self.aliased_lambda(ctx)) {
+        if !written(ctx, &self.pattern)
+            && let Some(fv) = self.lambda_def_value().or_else(|| self.aliased_lambda(ctx))
+        {
             self.pattern.ids(&mut |id| {
                 if crate::dbgenv::gxdbg_resolve() {
                     eprintln!("B2L-INS {id:?} {}", &*self.spec);
@@ -983,39 +971,14 @@ impl Bind {
         }
     }
 
-    /// Whether the builtin this binding names stands: a write to the
-    /// binding it aliases, which compile had not seen, retracts it, and
-    /// while it stands that binding is held static.
-    fn settle_builtin_alias(&mut self, ctx: &mut CompileCtx) {
-        let Some(id) = self.pattern.single_bind_id() else { return };
-        let NodeView::Ref(r) = value_of(&self.node).view() else { return };
-        if !ctx.builtin_bindings.contains_key(&id) {
-            return;
-        }
-        match ctx.builtin_binding(r.id).is_some() {
-            false => {
-                ctx.builtin_bindings.remove(&id);
-            }
-            true if self.static_hold.is_none() => {
-                self.static_hold = Some(ctx.hold_static(r.id, self.spec.get_arc()))
-            }
-            true => (),
-        }
-    }
-
-    /// The LambdaDef `Value` of the binding this one aliases (`let h =
-    /// f`), when `f` resolves statically and no `<-` writes it, which this
-    /// one then holds.
-    fn aliased_lambda(&mut self, ctx: &mut CompileCtx) -> Option<Value> {
+    /// The LambdaDef `Value` of the immutable binding this one aliases
+    /// (`let h = f`), when `f` resolves statically.
+    fn aliased_lambda(&self, ctx: &CompileCtx) -> Option<Value> {
         let id = match value_of(&self.node).view() {
-            NodeView::Ref(r) if !ctx.rebinds(r.id) => r.id,
+            NodeView::Ref(r) if !ctx.var_written(r.id) => r.id,
             _ => return None,
         };
-        let fv = ctx.bind_to_lambda.get(&id).cloned()?;
-        if self.static_hold.is_none() {
-            self.static_hold = Some(ctx.hold_static(id, self.spec.get_arc()));
-        }
-        Some(fv)
+        ctx.bind_to_lambda.get(&id).cloned()
     }
 
     /// The LambdaDef `Value` this binding holds when its value node is
@@ -1035,16 +998,7 @@ impl Bind {
         let typ = Type::decode(buf)?;
         let pattern = StructPatternNode::decode(buf)?;
         let node = decode_node(ctx, buf)?;
-        let held = Option::<BindId>::decode(buf)?;
-        let static_hold = match held {
-            Some(id) => Some(ctx.hold_static(id, spec.try_get_arc()?)),
-            None => None,
-        };
-        let mut bind = Self::with(spec, typ, pattern, node);
-        if let Some(b) = bind.downcast_mut::<Self>() {
-            b.static_hold = static_hold;
-        }
-        Ok(bind)
+        Ok(Self::with(spec, typ, pattern, node))
     }
 }
 
@@ -1062,8 +1016,7 @@ impl Update for Bind {
         self.spec.encode(buf)?;
         self.typ.encode(buf)?;
         self.pattern.encode(buf)?;
-        self.node.image_encode(buf)?;
-        self.static_hold.as_ref().map(|h| h.id).encode(buf)
+        self.node.image_encode(buf)
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
@@ -1159,7 +1112,6 @@ impl Update for Bind {
         if refs.seeks_inside(&self.spec) {
             self.pattern.ids(&mut |id| refs.defines(id))
         }
-        refs.static_holds(&self.static_hold);
         self.node.refs(refs);
     }
 
@@ -1363,16 +1315,6 @@ pub(super) fn reads_generic(env: &Env, node: &Node) -> bool {
     match value_of(node).view() {
         NodeView::Ref(r) => env.poly_binds.contains(&r.id),
         _ => false,
-    }
-}
-
-/// The scheme [`reads_generic`]'s read names: the generalized binding's type.
-pub(super) fn read_scheme(env: &Env, node: &Node) -> Option<Type> {
-    match value_of(node).view() {
-        NodeView::Ref(r) if env.poly_binds.contains(&r.id) => {
-            env.by_id.get(&r.id).map(|b| b.typ.clone())
-        }
-        _ => None,
     }
 }
 
@@ -1779,17 +1721,11 @@ impl Update for Ref {
     }
 }
 
-/// Whether something writes a name `pattern` binds.
+/// Whether a name `pattern` binds was declared `let mut`.
 fn written(ctx: &CompileCtx, pattern: &StructPatternNode) -> bool {
     let mut written = false;
-    pattern.ids(&mut |id| written |= ctx.connect_targets.contains(&id));
+    pattern.ids(&mut |id| written |= ctx.mut_binds.contains(&id));
     written
-}
-
-/// Mark a direct lambda named by a `let` (through parens, seq wrappers,
-/// or pass-through samples).
-pub(crate) fn name_value(node: &mut Node) {
-    mark_value(node, true, false)
 }
 
 fn mark_value(node: &mut Node, named: bool, method_block: bool) {

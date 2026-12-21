@@ -33,7 +33,7 @@ fn a_restored_pure_assertion_warns_as_cold() {
             "#[pure]\n\
              let f = |x: i64| dbg(x) + 1;\n\
              let g = |x: i64| x + 2;\n\
-             let h = g;\n\
+             let mut h = g;\n\
              h <- sys::time::after_idle(duration:10.ms, f);\n\
              sys::exit(sys::time::after_idle(duration:200.ms, 0));\n\
              {root}\n"

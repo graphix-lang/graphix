@@ -20,4 +20,4 @@
 // line 1 (file-based check works today). The regress gate exercises
 // this pin only once the build.rs strip_header fix lands (today it
 // strips the schedule with the header — soak_triage item 10).
-{let v1: Array<i64> = []; v1 <- in0 ~ array::push(v1, in0); let v3: i64 = array::fold(v1, i64:42, |a, b| i64:100); v3}
+{let mut v1: Array<i64> = []; v1 <- in0 ~ array::push(v1, in0); let v3: i64 = array::fold(v1, i64:42, |a, b| i64:100); v3}

@@ -224,7 +224,7 @@ input handler sees every key; the base handler sees none.</p>
   paragraph::paragraph
 };
 
-let open = false;
+let mut open = false;
 
 let handle_base = |e: Event| on_press(e, |k| on k {
   select k.code {
@@ -286,7 +286,7 @@ counts the seconds it has been open, from zero at every opening:</p>
   paragraph::paragraph
 };
 
-let open = false;
+let mut open = false;
 
 let handle_base = |e: Event| on_press(e, |k| on k {
   select k.code {

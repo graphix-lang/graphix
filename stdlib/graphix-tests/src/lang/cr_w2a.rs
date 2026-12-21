@@ -649,7 +649,7 @@ async fn warm_image_dyn_mod_reconstructs_sig_names() -> Result<()> {
 run!(
     dyn_mod_sig_trait_default_block_use_survives_load_and_reload,
     r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { 0 => 1, _ => never() };
         let src = select step {
             0 => "impl Show for i64 {}; let x = Show::show(1)",
@@ -681,7 +681,7 @@ run!(
 run!(
     dyn_mod_concurrent_fn_instances_do_not_poison_scope_names,
     r#"{
-        let xs = [1];
+        let mut xs = [1];
         let out = array::map(xs, |e| {
             let st = mod d dynamic {
                 sig { val v: i64 };
@@ -689,7 +689,7 @@ run!(
             };
             (st, d::v + e)
         });
-        let step = 0;
+        let mut step = 0;
         step <- select step { 0 => 1, _ => never() };
         xs <- select step { 1 => [1, 2], _ => never() };
         select out {
@@ -712,7 +712,7 @@ run!(
 trait Show {
     val show: fn(self) -> string = f
 };
-let step = 0;
+let mut step = 0;
 step <- select step { 0 => 1, _ => never() };
 let result = select step {
     0 => never(),
@@ -856,7 +856,7 @@ async fn coretraits_hash_hook_respects_interrupt() -> Result<()> {
 run!(
     pure_trait_method_rebind_refused,
     r#"{
-        let hits = 0;
+        let mut hits = 0;
         trait T {
             #[pure]
             val p: fn(self) -> i64;
@@ -871,9 +871,8 @@ run!(
         };
         (T::poison(1), T::p(5))
     }"#,
-    refused("cannot be rebound or mutated");
-    FuseExpect::None;
-    build_only
+    refused("binding is not declared `mut`");
+    FuseExpect::None
 );
 
 run!(
@@ -893,9 +892,8 @@ run!(
         };
         (T::poison(1), T::s(5))
     }"#,
-    refused("cannot be rebound or mutated");
-    FuseExpect::None;
-    build_only
+    refused("binding is not declared `mut`");
+    FuseExpect::None
 );
 
 run!(
@@ -916,9 +914,8 @@ run!(
         };
         (T::poison(1), T::p(5))
     }"#,
-    refused("cannot be rebound or mutated");
-    FuseExpect::None;
-    build_only
+    refused("binding is not declared `mut`");
+    FuseExpect::None
 );
 
 run!(

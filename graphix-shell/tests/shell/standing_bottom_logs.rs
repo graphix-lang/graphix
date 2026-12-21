@@ -9,7 +9,7 @@ use common::graphix;
 /// counter that keeps its statement updating.
 const PROGRAM: &str = r#"
 let pad = u64:100000000000;
-let ep = 0;
+let mut ep = 0;
 ep <- select ep { n if n < 20 => n + 1, _ => never() };
 let t = (ep, buffer::encode([`Pad(pad)]));
 sys::exit(select ep { 20 => 0, _ => never() })

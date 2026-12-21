@@ -4,10 +4,11 @@ Connect, written `x <- expr` is where things get interesting in Graphix. The
 sharp eyed may have noticed that up until now there was no way to introduce a
 cycle in the graph. Connect is the only graph operator in Graphix, it allows you
 to connect one part of the graph to another by name, causing the output of the
-right side to flow to the name on the left side. Consider,
+right side to flow to the name on the left side. The target binding must be
+declared with `let mut` (see [Let Binds](./let_binds.md)). Consider,
 
 ```graphix
-let x = "off";
+let mut x = "off";
 x <- sys::time::timer(duration:1.0s, false) ~ "on";
 x
 ```
@@ -33,7 +34,7 @@ We can also build an infinite loop with connect. This won't crash the program,
 and it won't stop other parts of the program from being evaluated,
 
 ```graphix
-let x = 0;
+let mut x = 0;
 x <- x + 1;
 x
 ```
@@ -77,7 +78,7 @@ moves mid-loop. A quick example,
 
 ```graphix
 let count = {
-  let x = 0;
+  let mut x = 0;
   select x {
     n if n < 10 => x <- x + 1,
     // never() never updates
@@ -109,12 +110,12 @@ $ graphix test.gx
 
 ### Is Connect Mutation?
 
-Connect causes let bound names to update, so it's kind of mutation. Kind of. A
-better way to think about it is that every let bound value is a pipe with
-multiple producers and multiple consumers. Connect adds a new producer to the
-pipe. The values being produced are immutable, an array `[1, 2, 3]` will always
-and forever be `[1, 2, 3]`, but a new array `[1, 2, 3, 4]` might be pushed into
-the same pipe `[1, 2, 3]` came from, and that might make it appear that the
-array changed. The difference is, if you captured the original `[1, 2, 3]` and
-put it somewhere, a new `[1, 2, 3, 4]` arriving on the pipe can't change the
-original array.
+Connect causes `let mut` bound names to update, so it's kind of mutation. Kind
+of. A better way to think about it is that every `let mut` binding is a pipe
+with multiple producers and multiple consumers. Connect adds a new producer to
+the pipe. The values being produced are immutable, an array `[1, 2, 3]` will
+always and forever be `[1, 2, 3]`, but a new array `[1, 2, 3, 4]` might be
+pushed into the same pipe `[1, 2, 3]` came from, and that might make it appear
+that the array changed. The difference is, if you captured the original
+`[1, 2, 3]` and put it somewhere, a new `[1, 2, 3, 4]` arriving on the pipe
+can't change the original array.

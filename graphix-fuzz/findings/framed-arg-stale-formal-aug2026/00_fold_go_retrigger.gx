@@ -12,4 +12,4 @@
 // aug13i stale-entry-formal shape, surfacing through an fn-formal call.
 // aug28b aieka divergence_000002 / ryouko divergence_000000. Both epochs
 // are now 55 on both engines.
-{let rec fold_go = |f: fn(acc: i64, x: i64) -> i64, i: i64, acc: i64| -> i64 select i {i64:0 => acc, _ => fold_go(f, i - i64:1, f(acc, i))}; fold_go(|a, x| a + x, i64:10, {let s = i64:0; s <- i64:0; s})}
+{let rec fold_go = |f: fn(acc: i64, x: i64) -> i64, i: i64, acc: i64| -> i64 select i {i64:0 => acc, _ => fold_go(f, i - i64:1, f(acc, i))}; fold_go(|a, x| a + x, i64:10, {let mut s = i64:0; s <- i64:0; s})}

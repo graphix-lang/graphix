@@ -733,6 +733,7 @@ fn with_first_statement(
             exprs: Arc::from_iter([
                 ExprKind::Bind(Arc::new(BindExpr {
                     rec: false,
+                    mutable: false,
                     pattern: StructurePattern::Bind(Name::from("tm__0")),
                     typ,
                     value: test,
@@ -1220,6 +1221,9 @@ pub(super) fn retype(
             }
             .to_expr_nopos();
             let mut with_writer: Vec<Expr> = block.to_vec();
+            with_writer[si] =
+                ExprKind::Bind(Arc::new(BindExpr { mutable: true, ..(**b).clone() }))
+                    .to_expr(block[si].pos);
             with_writer.insert(si + 1, write);
             let sites = affected_stmts(&with_writer, si, v);
             let cand =
@@ -1514,8 +1518,8 @@ pub(super) fn mono_reuse(
             break;
         }
         let ExprKind::Bind(b) = &stmt.kind else { continue };
-        let (StructurePattern::Bind(f), ExprKind::Lambda(l), false) =
-            (&b.pattern, &b.value.kind, b.rec)
+        let (StructurePattern::Bind(f), ExprKind::Lambda(l), false, false) =
+            (&b.pattern, &b.value.kind, b.rec, b.mutable)
         else {
             continue;
         };
@@ -1532,15 +1536,6 @@ pub(super) fn mono_reuse(
         // holds the variable is then refused, at the definition
         let positional = |a: &&Arg| matches!(a.kind, ArgKind::Positional);
         let Some(first_arg) = l.args.iter().find(positional) else { continue };
-        if let LambdaBody::Expr(body) = &l.body {
-            let mut param_written = false;
-            first_arg.pattern.with_names(&mut |name| {
-                param_written |= writes(std::slice::from_ref(body), name);
-            });
-            if param_written {
-                continue;
-            }
-        }
         let first = first_arg.constraint.as_ref();
         let shared = l.constraints.iter().any(|(name, _)| {
             let named = |t: &Type| names(t, name);
@@ -1618,9 +1613,10 @@ pub(super) fn mono_reuse(
         else {
             continue;
         };
-        let bind = |name: &str, value: Expr| {
+        let bind = |name: &str, mutable: bool, value: Expr| {
             ExprKind::Bind(Arc::new(BindExpr {
                 rec: false,
+                mutable,
                 pattern: StructurePattern::Bind(Name::from(name)),
                 typ: None,
                 value,
@@ -1662,10 +1658,10 @@ pub(super) fn mono_reuse(
         .to_expr_nopos();
         let wrapped = ExprKind::Block {
             exprs: Arc::from_iter([
-                bind("tm__0", b.value.clone()),
-                bind("tm__2", inst),
-                bind("tm__1", writer),
-                bind("tm__3", narrowed),
+                bind("tm__0", false, b.value.clone()),
+                bind("tm__2", true, inst),
+                bind("tm__1", false, writer),
+                bind("tm__3", false, narrowed),
                 write,
                 held,
             ]),

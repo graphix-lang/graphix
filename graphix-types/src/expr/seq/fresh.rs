@@ -29,7 +29,13 @@ pub(super) fn desugar(seq: &Parts) -> Result<Expr> {
     let mut body: LPooled<Vec<Expr>> = LPooled::take();
     if let SeqTrigger::Bind(b) = trigger {
         refuse_rec(seq.spec, b)?;
-        body.push(let_pat(pos, b.pattern.clone(), b.typ.clone(), r#ref(pos, &event)))
+        body.push(let_pat(
+            pos,
+            b.mutable,
+            b.pattern.clone(),
+            b.typ.clone(),
+            r#ref(pos, &event),
+        ))
     }
     body.extend(seq.body.iter().cloned());
     let block = ExprKind::Block { exprs: Arc::from_iter(body.drain(..)) }.to_expr(pos);

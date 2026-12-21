@@ -1237,7 +1237,7 @@ const LEAK_WITNESSES: &[(&str, &str)] = &[
         // tick, the value an adopted block local
         "let-destructure",
         "let clk = sys::time::timer(duration:0.001s, true);\n\
-         let x = i64:0;\n\
+         let mut x = i64:0;\n\
          x <- clk ~ (x + i64:1);\n\
          let f = |n: i64| {\n\
            let (a, s) = (n, \"s[n]\");\n\
@@ -1250,7 +1250,7 @@ const LEAK_WITNESSES: &[(&str, &str)] = &[
         // fused handler-less `$` minting an owned error every tick
         "qop-scalar-error",
         "let clk = sys::time::timer(duration:0.001s, true);\n\
-         let x = i64:0;\n\
+         let mut x = i64:0;\n\
          x <- clk ~ (x + i64:1);\n\
          let d = (i64:10 /? (x - x))$;\n\
          let s = d + i64:1;\n\
@@ -1260,7 +1260,7 @@ const LEAK_WITNESSES: &[(&str, &str)] = &[
         // control: same shape, divisor never 0
         "qop-scalar-control",
         "let clk = sys::time::timer(duration:0.001s, true);\n\
-         let x = i64:0;\n\
+         let mut x = i64:0;\n\
          x <- clk ~ (x + i64:1);\n\
          let d = (i64:10 /? (x - x + i64:1))$;\n\
          let s = d + i64:1;\n\
@@ -1270,7 +1270,7 @@ const LEAK_WITNESSES: &[(&str, &str)] = &[
         // a fresh owned string per tick through a fused result
         "string-churn",
         "let clk = sys::time::timer(duration:0.001s, true);\n\
-         let x = i64:0;\n\
+         let mut x = i64:0;\n\
          x <- clk ~ (x + i64:1);\n\
          str::to_upper(\"[x]abc\")\n",
     ),
@@ -1278,7 +1278,7 @@ const LEAK_WITNESSES: &[(&str, &str)] = &[
         // a fused select arm's owned variant-payload bind
         "select-payload-bind",
         "let clk = sys::time::timer(duration:0.001s, true);\n\
-         let x = i64:0;\n\
+         let mut x = i64:0;\n\
          x <- clk ~ (x + i64:1);\n\
          select `A([x, i64:2, i64:3]) { `A(xs) => array::len(xs) }\n",
     ),
@@ -1287,7 +1287,7 @@ const LEAK_WITNESSES: &[(&str, &str)] = &[
         // guard that goes bottom (div0) with them in scope
         "select-or-arm-bottom-guard",
         "let clk = sys::time::timer(duration:0.001s, true);\n\
-         let x = i64:0;\n\
+         let mut x = i64:0;\n\
          x <- clk ~ (x + i64:1);\n\
          let d = x % i64:5;\n\
          let v: [`A(string, Array<i64>), `B(string, Array<i64>)] = select x % i64:2 {\n\
@@ -1304,7 +1304,7 @@ const LEAK_WITNESSES: &[(&str, &str)] = &[
         // guard that goes bottom, a payload's struct and a list head's tuple
         "select-leaf-binds",
         "let clk = sys::time::timer(duration:0.001s, true);\n\
-         let x = i64:0;\n\
+         let mut x = i64:0;\n\
          x <- clk ~ (x + i64:1);\n\
          let d = x % i64:5;\n\
          let v: [`A(string, Array<i64>), `B(string, Array<i64>)] = select x % i64:2 {\n\
@@ -1326,7 +1326,7 @@ const LEAK_WITNESSES: &[(&str, &str)] = &[
         // the list face: `ListHead`/`ListTail` clones in a list-pattern arm
         "select-list-binds",
         "let clk = sys::time::timer(duration:0.001s, true);\n\
-         let x = i64:0;\n\
+         let mut x = i64:0;\n\
          x <- clk ~ (x + i64:1);\n\
          select [<[x, i64:2], [i64:3, i64:4]>] {\n\
              [<h, t..>] => array::len(h),\n\
@@ -1337,7 +1337,7 @@ const LEAK_WITNESSES: &[(&str, &str)] = &[
         // a tail loop's body let shadowing a formal, dropped per pass
         "tail-rebind-shadowed-formal",
         "let clk = sys::time::timer(duration:0.001s, true);\n\
-         let x = i64:0;\n\
+         let mut x = i64:0;\n\
          x <- clk ~ (x + i64:1);\n\
          let rec f = |n: i64, a: Array<i64>| -> Array<i64> {\n\
              let a = [n, n, n, n, n, n, n, n];\n\
@@ -1350,7 +1350,7 @@ const LEAK_WITNESSES: &[(&str, &str)] = &[
         // in tail position: every arm's exit drops it once
         "nested-tail-select-payload",
         "let clk = sys::time::timer(duration:0.001s, true);\n\
-         let x = i64:0;\n\
+         let mut x = i64:0;\n\
          x <- clk ~ (x + i64:1);\n\
          type L = [`C(Array<i64>, L), `N];\n\
          let rec f = |l: L, k: i64, acc: i64| -> i64 select l {\n\
@@ -1367,7 +1367,7 @@ const LEAK_WITNESSES: &[(&str, &str)] = &[
         // taken and masked by a guard every tick
         "select-nullable-bind",
         "let clk = sys::time::timer(duration:0.001s, true);\n\
-         let x = i64:0;\n\
+         let mut x = i64:0;\n\
          x <- clk ~ (x + i64:1);\n\
          let s: [null, string] = select x % i64:3 { i64:0 => null, _ => \"abc[x]\" };\n\
          let a: [null, Array<i64>] = select x % i64:2 { i64:0 => null, _ => [x, x] };\n\
@@ -1380,7 +1380,7 @@ const LEAK_WITNESSES: &[(&str, &str)] = &[
         // loop over a fresh array every tick
         "select-slice-binds",
         "let clk = sys::time::timer(duration:0.001s, true);\n\
-         let x = i64:0;\n\
+         let mut x = i64:0;\n\
          x <- clk ~ (x + i64:1);\n\
          let rec g = |a: Array<string>, acc: i64| -> i64 select a {\n\
              [] => acc,\n\
@@ -1394,7 +1394,7 @@ const LEAK_WITNESSES: &[(&str, &str)] = &[
         // taken and masked by a guard every tick
         "select-nested-variant-binds",
         "let clk = sys::time::timer(duration:0.001s, true);\n\
-         let x = i64:0;\n\
+         let mut x = i64:0;\n\
          x <- clk ~ (x + i64:1);\n\
          type T = [`A(`B(i64, string)), `C];\n\
          let t: T = select x % i64:3 { i64:0 => `C, _ => `A(`B(x, \"s[x]\")) };\n\
@@ -1405,7 +1405,7 @@ const LEAK_WITNESSES: &[(&str, &str)] = &[
         // activation dynamically binds and drops a new recursive instance
         "regrown-recursion",
         "let clk = sys::time::timer(duration:0.001s, true);\n\
-         let x = i64:0;\n\
+         let mut x = i64:0;\n\
          x <- clk ~ (x + i64:1);\n\
          let rec f = |k: i64| -> i64 select k { i64:0 => i64:0, _ => i64:1 + f(k - i64:1) };\n\
          f(select x % i64:2 { i64:0 => i64:50, _ => i64:1 })\n",
@@ -1414,7 +1414,7 @@ const LEAK_WITNESSES: &[(&str, &str)] = &[
         // the same as a tail recursion: activations in the node-walk
         "regrown-tail-recursion",
         "let clk = sys::time::timer(duration:0.001s, true);\n\
-         let x = i64:0;\n\
+         let mut x = i64:0;\n\
          x <- clk ~ (x + i64:1);\n\
          let rec f = |k: i64, a: i64| -> i64 select k { i64:0 => a, _ => f(k - i64:1, a + i64:1) };\n\
          f(select x % i64:2 { i64:0 => i64:50, _ => i64:1 }, i64:0)\n",
@@ -1423,7 +1423,7 @@ const LEAK_WITNESSES: &[(&str, &str)] = &[
         // a string read into a value-shaped formal, owned by the call
         "string-into-value-formal",
         "let clk = sys::time::timer(duration:0.001s, true);\n\
-         let x = i64:0;\n\
+         let mut x = i64:0;\n\
          x <- clk ~ (x + i64:1);\n\
          let g = |v: [string, null]| -> i64 select v { null as _ => i64:0, _ => i64:1 };\n\
          let rec f = |n: i64, acc: i64| -> i64 {\n\
@@ -1436,7 +1436,7 @@ const LEAK_WITNESSES: &[(&str, &str)] = &[
         // shed activations of a recursion owning a nested loop's chain
         "shed-activation-chains",
         "let clk = sys::time::timer(duration:0.001s, true);\n\
-         let x = i64:0;\n\
+         let mut x = i64:0;\n\
          x <- clk ~ (x + i64:1);\n\
          let rec f = |k: i64, a: Array<Array<i64>>| -> i64 select k {\n\
              i64:0 => i64:0,\n\
@@ -1448,7 +1448,7 @@ const LEAK_WITNESSES: &[(&str, &str)] = &[
         // dropped loop slots owning a recursive callee's activation trees
         "dropped-slot-trees",
         "let clk = sys::time::timer(duration:0.001s, true);\n\
-         let x = i64:0;\n\
+         let mut x = i64:0;\n\
          x <- clk ~ (x + i64:1);\n\
          let rec f = |k: i64| -> i64 select k { i64:0 => i64:0, _ => k + f(k - i64:1) };\n\
          let src = select x % i64:2 { i64:0 => array::init(i64:50, |i| i), _ => [i64:1] };\n\
@@ -1458,7 +1458,7 @@ const LEAK_WITNESSES: &[(&str, &str)] = &[
         // slots taking the prototype's kernels, grown and shrunk
         "shared-slot-kernels",
         "let clk = sys::time::timer(duration:0.001s, true);\n\
-         let x = i64:0;\n\
+         let mut x = i64:0;\n\
          x <- clk ~ (x + i64:1);\n\
          let src = select x % i64:2 { i64:0 => array::init(i64:50, |i| i), _ => [i64:1] };\n\
          array::len(array::map(src, |y| {\n\
@@ -1470,7 +1470,7 @@ const LEAK_WITNESSES: &[(&str, &str)] = &[
         // whole-value binds, @ captures and a string scrutinee
         "select-whole-binds",
         "let clk = sys::time::timer(duration:0.001s, true);\n\
-         let x = i64:0;\n\
+         let mut x = i64:0;\n\
          x <- clk ~ (x + i64:1);\n\
          let s = \"s[x % i64:4]\";\n\
          let a = array::init(x % i64:5, |i| i);\n\
@@ -1484,7 +1484,7 @@ const LEAK_WITNESSES: &[(&str, &str)] = &[
         // borrowing helpers over borrowed and owned operands in a loop
         "borrowed-operand-helpers",
         "let clk = sys::time::timer(duration:0.001s, true);\n\
-         let x = i64:0;\n\
+         let mut x = i64:0;\n\
          x <- clk ~ (x + i64:1);\n\
          let k = \"k[x % i64:3]\";\n\
          let names = array::init(i64:20, |i| \"k[i % i64:3]\");\n\
@@ -1498,7 +1498,7 @@ const LEAK_WITNESSES: &[(&str, &str)] = &[
         // a string local as a value, a value local as a string
         "select-written-test-binds",
         "let clk = sys::time::timer(duration:0.001s, true);\n\
-         let x = i64:0;\n\
+         let mut x = i64:0;\n\
          x <- clk ~ (x + i64:1);\n\
          let pad = \"pppppppppppppppppppppppppppppppppppppppppppppppppp\";\n\
          let big = \"[pad][pad][pad][pad][pad][pad][pad][pad]\";\n\
@@ -1519,7 +1519,7 @@ const LEAK_WITNESSES: &[(&str, &str)] = &[
         // slots whose callback call feeds an argument, grown and shrunk
         "fed-arg-slots",
         "let clk = sys::time::timer(duration:0.001s, true);\n\
-         let x = i64:0;\n\
+         let mut x = i64:0;\n\
          x <- clk ~ (x + i64:1);\n\
          let len = select x % i64:2 { i64:0 => i64:50, _ => i64:0 };\n\
          let g = |v: i64| v * i64:2 + i64:1;\n\
@@ -1530,7 +1530,7 @@ const LEAK_WITNESSES: &[(&str, &str)] = &[
         // sig-declared impl, saved function retired each reload, and deleted slots
         "dyn-reload-retire",
         "let clk = sys::time::timer(duration:0.005s, true);\n\
-         let x = i64:0;\n\
+         let mut x = i64:0;\n\
          x <- clk ~ (x + i64:1);\n\
          trait Sh { val sh: fn(self) -> i64 };\n\
          let app = |v: Sh| Sh::sh(v);\n\
@@ -1547,7 +1547,7 @@ const LEAK_WITNESSES: &[(&str, &str)] = &[
            sig { use core; use str; use super::Sh; impl Sh for i64; val f: fn(n: i64) -> i64 };\n\
            source srcs[x % i64:2]$\n\
          };\n\
-         let saved: fn(n: i64) -> i64 = never();\n\
+         let mut saved: fn(n: i64) -> i64 = never();\n\
          saved <- d::f;\n\
          let w = saved(i64:5);\n\
          let xs = select x % i64:2 { i64:0 => [i64:0], _ => [] };\n\

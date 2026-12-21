@@ -14,14 +14,14 @@ fn list_error_preserves_remote_message() {
 graphix_package_core::run!(
     write_reborn_drops_queued_values_between_seq_runs,
     r#"{
-            let got: Array<i64> = [];
+            let mut got: Array<i64> = [];
             let _ = sys::net::publish(
                 #on_write: |x: i64| got <- x ~ array::push(got, x),
                 "/local/write_reborn",
                 0
             );
             let sub: i64 = sys::net::subscribe("/local/write_reborn")$;
-            let r = sub ~ 1;
+            let mut r = sub ~ 1;
             let put = |n: i64| {
                 let path = select n { 4 => "/local/write_reborn", _ => never() };
                 let _ = sys::net::write(path, n);
@@ -40,7 +40,7 @@ graphix_package_core::run!(
 graphix_package_core::run!(
     write_invalid_path_queues_value_in_same_cycle,
     r#"{
-            let got: Array<i64> = [];
+            let mut got: Array<i64> = [];
             let _ = sys::net::publish(
                 #on_write: |x: i64| got <- x ~ array::push(got, x),
                 "/local/write_inv",
@@ -48,7 +48,7 @@ graphix_package_core::run!(
             );
             let sub: i64 = sys::net::subscribe("/local/write_inv")$;
             let v = array::iter(sub ~ [1, 2, 3]);
-            let p: string = never();
+            let mut p: string = never();
             p <- select v { 1 => "relative", 3 => "/local/write_inv", _ => never() };
             let _ = sys::net::write(p, v);
             select got { xs if array::len(xs) >= 3 => xs, _ => never() }
@@ -59,10 +59,10 @@ graphix_package_core::run!(
 graphix_package_core::run!(
     publish_error_cycle_still_runs_on_write_handler,
     r#"{
-            let seen: Array<i64> = [];
-            let started = false;
-            let tick = 0;
-            let path = "/local/pub_err_handler";
+            let mut seen: Array<i64> = [];
+            let mut started = false;
+            let mut tick = 0;
+            let mut path = "/local/pub_err_handler";
             let _ = sys::net::publish(
                 #on_write: |w: i64| {
                     started <- w ~ true;
@@ -85,15 +85,15 @@ graphix_package_core::run!(
     write_late_entry_connects_standing_path_and_does_not_repeat_after_wake,
     r#"{
             let path = "/local/write_late_standing";
-            let log: Array<i64> = [];
+            let mut log: Array<i64> = [];
             let _ = sys::net::publish(
                 #on_write: |v: i64| log <- v ~ array::push(log, v),
                 path,
                 0
             );
             let ready: i64 = once(sys::net::subscribe(path)$);
-            let is_on = ready ~ true;
-            let phase = 0;
+            let mut is_on = ready ~ true;
+            let mut phase = 0;
             phase <- select array::len(log) { 1 => 1, _ => never() };
             is_on <- select phase { 1 => false, 2 => true, _ => never() };
             phase <- select is_on { false => 2, _ => never() };
@@ -112,9 +112,9 @@ graphix_package_core::run!(
     publish_late_entry_uses_standing_on_write_handler,
     r#"{
             let path = "/local/pub_late_handler";
-            let got = 0;
+            let mut got = 0;
             let h = |v: i64| got <- v;
-            let go = false;
+            let mut go = false;
             let _ = select go {
                 true => sys::net::publish(#on_write: h, path, go ~ 0),
                 false => never()

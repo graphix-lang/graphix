@@ -14,7 +14,7 @@ let rec iterate = |zr: f64, zi: f64, cr: f64, ci: f64, i: i64| -> i64
     _ if zr * zr + zi * zi > 4.0 => i,
     _ => iterate(zr * zr - zi * zi + cr, 2.0 * zr * zi + ci, cr, ci, i - 1)
   };
-let k = 0;
+let mut k = 0;
 let shift = cast<f64>(k)$ * 0.001;
 let xmin = -2.5 + shift;
 let dx = 3.5 / cast<f64>(w)$;

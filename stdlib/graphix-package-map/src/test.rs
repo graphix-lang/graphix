@@ -14,8 +14,8 @@ graphix_package_core::run!(
             }
         };
         let i = range(0, 200)$;
-        let m = { Bad(100000) => 0 };
-        let n = { Bad(100000) => 0 };
+        let mut m = { Bad(100000) => 0 };
+        let mut n = { Bad(100000) => 0 };
         m <- i ~ map::insert(m, Bad(i), i);
         n <- i ~ map::insert(n, Bad(i * 31 + 7), i);
         let done = select i { 199 => true, _ => never() };
@@ -28,21 +28,21 @@ graphix_package_core::run!(
 graphix_package_core::run!(
     iter_queues_back_to_back_collections_and_clears_on_sleep,
     r#"{
-        let m: Map<i64, i64> = { 1 => 10, 2 => 20 };
+        let mut m: Map<i64, i64> = { 1 => 10, 2 => 20 };
         m <- once(m) ~ { 3 => 30, 4 => 40, 5 => 50 };
-        let active = true;
+        let mut active = true;
         let e = select active {
             k@ true => map::iter(any(m, once(k) ~ m)),
             false => never()
         };
-        let sum = 0;
-        let seen = 0;
+        let mut sum = 0;
+        let mut seen = 0;
         sum <- e ~ sum + e.1;
         seen <- e ~ seen + 1;
         active <- select e { (3, _) => false, _ => never() };
         let resumed = select active { false => true, _ => never() };
         active <- resumed ~ true;
-        let tick = resumed ~ 1;
+        let mut tick = resumed ~ 1;
         tick <- select tick { n if n < 4 => n + 1, _ => never() };
         select tick { 4 => (seen, sum), _ => never() }
     }"#,

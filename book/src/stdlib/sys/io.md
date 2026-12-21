@@ -38,7 +38,7 @@ use sys::io::Lines;
 
 let f = sys::fs::open("/etc/hosts", `Read)?;
 let line = Lines::lines(f)?;
-let n = 0;
+let mut n = 0;
 n <- select line { `Eof => never(), string as _ => line ~ n + 1 };
 select line { e@ `Eof => println(e ~ "[n] lines"), string as _ => never() }
 ```

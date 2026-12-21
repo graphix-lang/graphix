@@ -170,7 +170,7 @@ run!(encode_endianness, ENCODE_ENDIANNESS, |v: Result<&Value>| match v {
 }; FuseExpect::Jit);
 
 const DECODE_I64_ROUND_TRIP: &str = r#"{
-  let x: i64 = never();
+  let mut x: i64 = never();
   let encoded = buffer::encode([`I64(i64:42)]);
   buffer::decode(encoded, [`I64(&mut x)])?;
   x
@@ -181,7 +181,7 @@ run!(decode_i64_round_trip, DECODE_I64_ROUND_TRIP, |v: Result<&Value>| {
 }; FuseExpect::Jit);
 
 const DECODE_U32_ROUND_TRIP: &str = r#"{
-  let x: u32 = never();
+  let mut x: u32 = never();
   let encoded = buffer::encode([`U32(u32:12345)]);
   buffer::decode(encoded, [`U32(&mut x)])?;
   x
@@ -199,8 +199,8 @@ const DECODE_LENGTH_PREFIXED: &str = r#"{
     `U64(buffer::len(name_bytes)),
     `Bytes(name_bytes)
   ]);
-  let name_len: u64 = never();
-  let decoded_name: string = never();
+  let mut name_len: u64 = never();
+  let mut decoded_name: string = never();
   buffer::decode(encoded, [`U64(&mut name_len), `UTF8(&name_len, &mut decoded_name)])?;
   decoded_name
 }"#;
@@ -215,8 +215,8 @@ const DECODE_BYTES_ROUND_TRIP: &str = r#"{
     `U64(buffer::len(data)),
     `Bytes(data)
   ]);
-  let data_len: u64 = never();
-  let decoded_data: bytes = never();
+  let mut data_len: u64 = never();
+  let mut decoded_data: bytes = never();
   buffer::decode(encoded, [`U64(&mut data_len), `Bytes(&data_len, &mut decoded_data)])?;
   buffer::to_string(decoded_data)?
 }"#;
@@ -226,7 +226,7 @@ run!(decode_bytes_round_trip, DECODE_BYTES_ROUND_TRIP, |v: Result<&Value>| {
 }; FuseExpect::Jit);
 
 const DECODE_INSUFFICIENT: &str = r#"{
-  let x: i64 = never();
+  let mut x: i64 = never();
   let short = buffer::encode([`U8(u8:1)]);
   is_err(buffer::decode(short, [`I64(&mut x)]))
 }"#;
@@ -238,8 +238,8 @@ run!(decode_insufficient, DECODE_INSUFFICIENT, |v: Result<&Value>| {
 const DECODE_INVALID_UTF8: &str = r#"{
   let bad_bytes = buffer::from_array([u8:0, u8:159, u8:146, u8:150]);
   let bad = buffer::encode([`U64(buffer::len(bad_bytes)), `Bytes(bad_bytes)]);
-  let slen: u64 = never();
-  let s: string = never();
+  let mut slen: u64 = never();
+  let mut s: string = never();
   is_err(buffer::decode(bad, [`U64(&mut slen), `UTF8(&slen, &mut s)]))
 }"#;
 
@@ -250,7 +250,7 @@ run!(decode_invalid_utf8, DECODE_INVALID_UTF8, |v: Result<&Value>| {
 const DECODE_SKIP: &str = r#"{
   let encoded = buffer::encode([`U8(u8:1), `U8(u8:2), `U8(u8:3)]);
   let skip_len = u64:1;
-  let x: u8 = never();
+  let mut x: u8 = never();
   buffer::decode(encoded, [`Skip(&skip_len), `U8(&mut x)])?;
   x
 }"#;
@@ -261,7 +261,7 @@ run!(decode_skip, DECODE_SKIP, |v: Result<&Value>| {
 
 const DECODE_REMAINING: &str = r#"{
   let encoded = buffer::encode([`U8(u8:1), `U8(u8:2), `U8(u8:3)]);
-  let x: u8 = never();
+  let mut x: u8 = never();
   let rest = buffer::decode(encoded, [`U8(&mut x)])?;
   buffer::len(rest)
 }"#;
@@ -271,7 +271,7 @@ run!(decode_remaining, DECODE_REMAINING, |v: Result<&Value>| {
 }; FuseExpect::Jit);
 
 const VARINT_ROUND_TRIP: &str = r#"{
-  let x: u64 = never();
+  let mut x: u64 = never();
   let encoded = buffer::encode([`Varint(u64:300)]);
   buffer::decode(encoded, [`Varint(&mut x)])?;
   x
@@ -300,7 +300,7 @@ run!(varint_large, VARINT_LARGE, |v: Result<&Value>| {
 }; FuseExpect::Jit);
 
 const ZIGZAG_NEGATIVE: &str = r#"{
-  let x: i64 = never();
+  let mut x: i64 = never();
   let encoded = buffer::encode([`Zigzag(i64:-42)]);
   buffer::decode(encoded, [`Zigzag(&mut x)])?;
   x
@@ -311,7 +311,7 @@ run!(zigzag_negative, ZIGZAG_NEGATIVE, |v: Result<&Value>| {
 }; FuseExpect::Jit);
 
 const ZIGZAG_POSITIVE: &str = r#"{
-  let x: i64 = never();
+  let mut x: i64 = never();
   let encoded = buffer::encode([`Zigzag(i64:42)]);
   buffer::decode(encoded, [`Zigzag(&mut x)])?;
   x
@@ -334,8 +334,8 @@ run!(zigzag_small, ZIGZAG_SMALL, |v: Result<&Value>| {
 const VARINT_LENGTH_PREFIXED: &str = r#"{
   let data = buffer::from_string("hello");
   let encoded = buffer::encode([`Varint(buffer::len(data)), `Bytes(data)]);
-  let data_len: u64 = never();
-  let decoded: bytes = never();
+  let mut data_len: u64 = never();
+  let mut decoded: bytes = never();
   buffer::decode(encoded, [`Varint(&mut data_len), `Bytes(&data_len, &mut decoded)])?;
   buffer::to_string(decoded)?
 }"#;
@@ -350,7 +350,7 @@ const DECODE_REF_TO_LITERAL: &str = r#"{
   let encoded = buffer::encode([`U8(u8:7), `U64(u64:2), `Bytes(bytes:AQI=)]);
   let r = &mut u8:0;
   let n = &mut u64:0;
-  let d: bytes = never();
+  let mut d: bytes = never();
   buffer::decode(encoded, [`U8(r), `U64(n), `Bytes(n, &mut d)])?;
   (*r, *n, d)
 }"#;
@@ -363,8 +363,8 @@ run!(decode_ref_to_literal, DECODE_REF_TO_LITERAL, |v: Result<&Value>| {
 // place, the length-prefixed header shape.
 const DECODE_PLACE_LENGTH: &str = r#"{
   let encoded = buffer::encode([`U64(u64:3), `Bytes(bytes:YWJj)]);
-  let hdr = {n: u64:0, tag: u8:0};
-  let s: string = never();
+  let mut hdr = {n: u64:0, tag: u8:0};
+  let mut s: string = never();
   buffer::decode(encoded, [`U64(&mut hdr.n), `UTF8(&hdr.n, &mut s)])?;
   (hdr.n, s)
 }"#;
@@ -376,8 +376,8 @@ run!(decode_place_length, DECODE_PLACE_LENGTH, |v: Result<&Value>| {
 // A decoded field is discarded by writing to an unused let binding.
 const DECODE_SKIP_UNRESOLVED: &str = r#"{
   let encoded = buffer::encode([`U8(u8:1), `U8(u8:2), `U8(u8:3)]);
-  let discard: u8 = never();
-  let x: u8 = never();
+  let mut discard: u8 = never();
+  let mut x: u8 = never();
   buffer::decode(encoded, [`U8(&mut discard), `U8(&mut x)])?;
   x
 }"#;
@@ -390,11 +390,11 @@ run!(decode_skip_unresolved, DECODE_SKIP_UNRESOLVED, |v: Result<&Value>| {
 // first entry fires the buffer once, and the two entries after it find
 // the arguments standing and write nothing. One write in three entries.
 const DECODE_WRITES_ONCE_PER_FIRE: &str = r#"{
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 8 => s + 1, _ => never() };
   let c = select step { 1 | 3 | 5 => true, _ => false };
   let b = buffer::encode([`U8(u8:7)]);
-  let x: u8 = u8:0;
+  let mut x: u8 = u8:0;
   let spec_x = [`U8(&mut x)];
   let r1 = select c { true => buffer::decode(once(c) ~ b, spec_x), false => b };
   let n = count(x);
@@ -407,16 +407,16 @@ run!(decode_writes_once_per_fire, DECODE_WRITES_ONCE_PER_FIRE, prints("[i64:2, u
 // arriving later does not run it again: x keeps its initial 0, d stays
 // unwritten.
 const DECODE_UNFINISHED_WRITES_NOTHING: &str = r#"{
-  let step = 0;
+  let mut step = 0;
   step <- select step { s if s < 6 => s + 1, _ => never() };
-  let x: u8 = u8:0;
-  let len: u64 = never();
+  let mut x: u8 = u8:0;
+  let mut len: u64 = never();
   len <- select step { 3 => u64:1, _ => never() };
-  let d: bytes = never();
+  let mut d: bytes = never();
   let spec = [`U8(&mut x), `Bytes(&len, &mut d)];
   let r = buffer::decode(buffer::encode([`U8(u8:7), `U8(u8:1)]), spec);
   let c = count(x);
-  let got_d = false;
+  let mut got_d = false;
   got_d <- d ~ true;
   select step { 5 => (c, x, got_d), _ => never() }
 }"#;
@@ -430,14 +430,14 @@ run!(
 // A decode writes a place as it writes a binding: every packet fires
 // both, the same value or not.
 run!(decode_writes_a_place_every_packet, r#"{
-    let c = 0;
+    let mut c = 0;
     c <- select c < 6 { true => c + 1, false => never() };
-    let s = { a: u8:0 };
-    let x = u8:0;
+    let mut s = { a: u8:0 };
+    let mut x = u8:0;
     let pkt = select c { k if k >= 1 && k <= 3 => buffer::encode([`U8(u8:7), `U8(u8:7)]), _ => never() };
     let rest = buffer::decode(pkt, [`U8(&mut s.a), `U8(&mut x)]);
-    let place_fires = 0;
-    let bind_fires = 0;
+    let mut place_fires = 0;
+    let mut bind_fires = 0;
     place_fires <- s.a ~ place_fires + 1;
     bind_fires <- x ~ bind_fires + 1;
     select c { 6 => (place_fires, bind_fires), _ => never() }

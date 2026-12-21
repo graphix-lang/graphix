@@ -45,7 +45,6 @@ impl CallSite {
             }
         }
         self.callee_refs.take();
-        self.bind_holds.clear();
         self.runtime_recursive.store(false, Relaxed);
         if let Some(apply) = self.callee.take_apply() {
             ctx.discard_apply(apply);
@@ -100,7 +99,6 @@ impl CallSite {
             ctx.discard_apply(apply);
             return Err(e.context(context(&self.spec)));
         }
-        params.held.iter().for_each(|id| self.hold_bind(ctx, *id));
         Ok((apply, params))
     }
 
@@ -528,7 +526,7 @@ impl CallSite {
             ctx.apply_deferred();
             self.absent = None;
             self.static_target = None;
-            self.static_holds.clear();
+            self.resolved_callees.clear();
             self.set_callee(Callee::DynamicUnbound);
         } else if !matches!(
             self.callee,

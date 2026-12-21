@@ -19,7 +19,7 @@ async fn run(set_first: bool) -> Result<Vec<Value>> {
     let ctx = GXRt::new_state()?;
     let (tx, mut rx) = mpsc::channel::<Batch>(100);
     let gx: GXHandle = GXConfig::builder(ctx, tx).build()?.start().await?;
-    let m = gx.compile(literal!("let s = {a: 1, b: 2}; let r = &mut s.a; s")).await?;
+    let m = gx.compile(literal!("let mut s = {a: 1, b: 2}; let r = &mut s.a; s")).await?;
     let sid = m.exprs[2].id;
     gx.wait_idle().await?;
     let env = gx.get_env().await?;

@@ -7,7 +7,7 @@
 #[cfg(debug_assertions)]
 use crate::fusion::emit_helpers::record_fusion_invocation;
 use crate::{
-    BindId, CompileCtx, ExecCtx, Node, NodeView, Refs, StaticHold, Update,
+    BindId, CompileCtx, ExecCtx, Node, NodeView, Refs, Update,
     analysis::RegionFacts,
     cost::ForkSite,
     explain::{self, Because, Explain, Note},
@@ -87,9 +87,9 @@ pub struct FusedKernel {
     /// A slot's kernel shared with its prototype delivers these raises
     /// to the slot's handlers (`fusion::share`).
     redirects: Redirects,
-    /// What the region it replaced bound statically, its callees'
-    /// instances' included: the kernel calls those definitions.
-    static_holds: Box<[StaticHold]>,
+    /// What the region it replaced resolved statically, its callees'
+    /// instances' included, so the debugger's `why` reaches through it.
+    inlined_callees: Box<[BindId]>,
 }
 
 impl Drop for FusedKernel {
@@ -130,7 +130,7 @@ impl FusedKernel {
         kernel: Arc<KernelSig>,
         jit: WrappedKernel,
         feeders: Box<[Node]>,
-        static_holds: Box<[StaticHold]>,
+        inlined_callees: Box<[BindId]>,
     ) -> Node {
         Self::with_fork(
             spec,
@@ -140,7 +140,7 @@ impl FusedKernel {
             jit,
             feeders,
             ForkSite::default(),
-            static_holds,
+            inlined_callees,
         )
     }
 
@@ -153,7 +153,7 @@ impl FusedKernel {
         jit: WrappedKernel,
         feeders: Box<[Node]>,
         fork: ForkSite,
-        static_holds: Box<[StaticHold]>,
+        inlined_callees: Box<[BindId]>,
     ) -> Node {
         debug_assert_eq!(feeders.len(), kernel.params.len(), "one feeder per param");
         let state = vec![0u64; jit.state_words].into_boxed_slice();
@@ -175,7 +175,7 @@ impl FusedKernel {
             tree_size: 0,
             run_gen: 0,
             redirects: Box::default(),
-            static_holds,
+            inlined_callees,
         })
     }
 
@@ -254,22 +254,8 @@ impl FusedKernel {
         if feeders.len() != kernel.params.len() {
             return Err(PackError::InvalidFormat);
         }
-        let n = image::decode_count(buf, 2)?;
-        let mut static_holds = Vec::with_capacity(n.min(image::PREALLOC_CAP));
-        for _ in 0..n {
-            let (id, call) = <(BindId, Arc<Expr>) as Pack>::decode(buf)?;
-            static_holds.push(ctx.hold_static(id, &call));
-        }
-        Ok(Self::with_fork(
-            spec,
-            typ,
-            facts,
-            kernel,
-            jit,
-            feeders,
-            fork,
-            static_holds.into_boxed_slice(),
-        ))
+        let inlined_callees = Vec::<BindId>::decode(buf)?.into_boxed_slice();
+        Ok(Self::with_fork(spec, typ, facts, kernel, jit, feeders, fork, inlined_callees))
     }
 
     /// Nothing ran yet: every word the image does not carry is initial.
@@ -377,7 +363,7 @@ impl Update for FusedKernel {
 
     fn refs(&self, refs: &mut Refs) {
         if refs.seeks_inside(&self.spec)
-            || self.static_holds.iter().any(|h| refs.seeks_callee(h.id))
+            || self.inlined_callees.iter().any(|&id| refs.seeks_callee(id))
         {
             let valued = !self.resident.tag().is_bottom() && !self.resident.is_sentinel();
             let produced = valued.then(|| self.resident.value_cloned());
@@ -387,7 +373,7 @@ impl Update for FusedKernel {
                 self.feeders.iter().for_each(|n| n.refs(r))
             })
         }
-        refs.static_holds(&self.static_holds);
+        refs.inlined_callees(&self.inlined_callees);
         self.feeders.iter().for_each(|n| n.refs(refs))
     }
 
@@ -408,9 +394,7 @@ impl Update for FusedKernel {
         encode_nodes(&self.feeders, buf)?;
         self.fork.image_encode(buf)?;
         w.image_encode(buf)?;
-        let held: Vec<(BindId, Arc<Expr>)> =
-            self.static_holds.iter().map(|h| (h.id, h.call.clone())).collect();
-        held.encode(buf)
+        image::slice_encode(&self.inlined_callees, buf)
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {

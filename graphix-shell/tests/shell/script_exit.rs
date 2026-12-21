@@ -38,7 +38,7 @@ fn exit_prints_its_own_cycle() {
 fn exit_is_the_programs_last_cycle() {
     const LAST: i64 = 300;
     let program = format!(
-        "let n = 0;\n\
+        "let mut n = 0;\n\
          n <- n + 1;\n\
          sys::exit(select n {{ m if m == {LAST} => m - {LAST}, _ => never() }});\n\
          let twice = array::map([n, n], |x| x * 2);\n\
@@ -64,7 +64,7 @@ fn exit_is_the_programs_last_cycle() {
 #[test]
 fn a_stopped_runtime_says_why() {
     let program = "let rec f = |n: i64| -> i64 select n { 0 => 0, k => k + f(k - 1) };\n\
-                   let depth = 0;\n\
+                   let mut depth = 0;\n\
                    depth <- select depth { d if d < 100 => d + 10, _ => never() };\n\
                    sys::exit(sys::time::after_idle(duration:300.ms, depth ~ 0));\n\
                    f(depth)\n";

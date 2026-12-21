@@ -40,7 +40,7 @@ crate::run!(
             }
         };
         let m = { K(1) => u64:3 };
-        let out = "";
+        let mut out = "";
         let rest = buffer::decode(
             buffer::from_string("abcdef"),
             [`UTF8(&m{K(11)}, &mut out)]
@@ -57,7 +57,7 @@ crate::run!(
     decode_missing_length_place_returns_decode_error,
     r#"{
         let m = { 1 => u64:3 };
-        let out = "";
+        let mut out = "";
         let res = buffer::decode(
             buffer::from_string("abcdef"),
             [`UTF8(&m{99}, &mut out)]

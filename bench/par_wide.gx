@@ -11,7 +11,7 @@ let rec f = |d: i64, v: i64| -> i64 select d {
     0 => v,
     d => (f(d - 1, v + 1) + f(d - 1, v * 3)) % 1000003
 };
-let k = 0;
+let mut k = 0;
 let xs = array::init(16, |i| k + seed + i);
 let r = array::fold(array::map(xs, |x| f(11, x)), 0, |a, b| a + b);
 k <- r ~ select k { k if k < 60 => k + 1, _ => never() };

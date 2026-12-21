@@ -459,7 +459,7 @@ run!(set_residue_tvar_bind, SET_RESIDUE_TVAR_BIND, |v: Result<&Value>| match v {
 const CONNECT_SAMPLE_SELECT_SHAPE_ERR: &str = r#"
 {
   let trig = 1;
-  let st = { last: 0, n: 0 };
+  let mut st = { last: 0, n: 0 };
   st <- trig ~ select 100 {
     42 => { b: 1.0, y: 2 },
     _ => { b: 0.0, y: 42 }
@@ -1394,7 +1394,7 @@ run!(
 // something reads its type before the block ends, a cast here.
 run!(
     cast_of_a_binding_that_holds_itself_is_refused,
-    "{ let x = 0; x <- [1, x]; cast<[u8, f32]>(x) }",
+    "{ let mut x = 0; x <- [1, x]; cast<[u8, f32]>(x) }",
     refused("infinite type: a variable holds itself in Array<");
     FuseExpect::None
 );
@@ -1721,7 +1721,8 @@ run!(
 
 // A written binding is not generalized: the call's formal is `f`'s own
 // cell, which the literal's element would hold.
-const WRITTEN_SELF_IN_ARRAY_ARG_REJECTS: &str = "{ let f = |x| 0; f <- |x| 0; f([f]) }";
+const WRITTEN_SELF_IN_ARRAY_ARG_REJECTS: &str =
+    "{ let mut f = |x| 0; f <- |x| 0; f([f]) }";
 
 run!(
     written_self_in_array_arg_rejects,
@@ -1731,7 +1732,7 @@ run!(
 );
 
 const WRITTEN_SELF_NESTED_BESIDE_LET_REJECTS: &str =
-    "{ let a = [1]; let f = |x| 0; f <- |x| 0; f([a, [f]]) }";
+    "{ let a = [1]; let mut f = |x| 0; f <- |x| 0; f([a, [f]]) }";
 
 run!(
     written_self_nested_beside_let_rejects,
@@ -1787,7 +1788,7 @@ run!(
 // annotated twin.
 const CONNECT_SELF_NESTING_REJECTED: &str = r#"
 {
-  let src = [[i64:10]];
+  let mut src = [[i64:10]];
   src <- [i64:2, src];
   array::map(src, |ys| array::map(ys, |y| y))
 }
@@ -1802,7 +1803,7 @@ run!(
 
 const CONNECT_SELF_NESTING_ANNOTATED_REJECTED: &str = r#"
 {
-  let src: Array<Array<i64>> = [[i64:10]];
+  let mut src: Array<Array<i64>> = [[i64:10]];
   src <- [i64:2, src];
   src
 }
@@ -1821,7 +1822,7 @@ const CONNECT_PUSH_NESTING_TYPES: &str = r#"
 {
   let x = array::iter([i64:1, i64:2, i64:3, i64:-1]);
   let m = x / i64:3;
-  let src = [[i64:10]];
+  let mut src = [[i64:10]];
   src <- select count(x % i64:2) { i64:2 => array::push(src, [i64:2]), _ => never() };
   let a = array::map(src, |ys| array::map(ys, |y| select i64:0 { i64:0 if m == i64:0 => i64:42, _ => i64:2 }));
   let c = count(a);
@@ -2142,7 +2143,7 @@ run!(
 const ANY_BINDS_ONLY_CONTRAVARIANTLY: &str = r#"
 {
   let f = 'a: Concrete |g: fn(v: 'a) -> i64| 1;
-  let q = never();
+  let mut q = never();
   let w: Any = q;
   q <- 2;
   let h = |z: i64| z + 1;
@@ -2274,7 +2275,7 @@ run!(
 run!(
     a_declared_variable_in_a_callbacks_throws_is_each_calls,
     "{ let m = 'e: Error<ErrChain<[`A, `B]>> |f: fn() -> i64 throws 'e| -> i64 throws 'e f(); \
-     let c: Error<ErrChain<`A>> = never(); catch(e) c <- e; m(|| error(`A)?); c.0.error }",
+     let mut c: Error<ErrChain<`A>> = never(); catch(e) c <- e; m(|| error(`A)?); c.0.error }",
     prints(r#""A""#)
 );
 run!(
@@ -2528,20 +2529,20 @@ run!(
 run!(
     union_field_place_needs_one_field_type,
     "{ type S = [{a: i64, b: string}, {a: string, b: i64}]; \
-       let s: S = {a: \"y\", b: 9}; let r = &mut s.a; 0 }",
+       let mut s: S = {a: \"y\", b: 9}; let r = &mut s.a; 0 }",
     refused("type mismatch i64 does not contain string");
     FuseExpect::None
 );
 run!(
     union_tuple_place_needs_one_field_type,
-    "{ let t: [(i64, string), (string, i64)] = (\"y\", 9); let r = &mut t.0; 0 }",
+    "{ let mut t: [(i64, string), (string, i64)] = (\"y\", 9); let r = &mut t.0; 0 }",
     refused("type mismatch i64 does not contain string");
     FuseExpect::None
 );
 run!(
     union_field_write_where_members_agree,
     "{ type S = [{a: i64, b: string}, {a: i64, b: i64}]; \
-       let s: S = {a: 1, b: 9}; let r = &mut s.a; *r <- 5; \
+       let mut s: S = {a: 1, b: 9}; let r = &mut s.a; *r <- 5; \
        let u = {s with a: 7}; \
        skip(#n: 1, select (s, u) { ({a, ..}, {a: b, ..}) => (s, a + b) }) }",
     prints(r#"[[["a", i64:5], ["b", i64:9]], i64:12]"#)
@@ -2665,7 +2666,7 @@ run!(
 
 const OPERAND_WITH_TWO_NUMERIC_MEMBERS: &str = r#"
 {
-  let x = never();
+  let mut x = never();
   x <- 1.5;
   let f = |i| array::map([0, x], |j| i + j);
   let r = array::map([2], f);
@@ -3126,7 +3127,7 @@ const NEVER_OF_AN_UNBOUNDED_APPLICATION: &str = r#"{
 // A generic function cannot capture an outer binding whose type is not yet
 // decided: capturing it is refused, naming the binding to annotate.
 const DECLARED_CONSTRAINS_OUTER: &str = r#"{
-    let y = never();
+    let mut y = never();
     let g = 'b: 'c, 'c: Any |p: 'b, q: 'c| q;
     let f = 'a: Any |x: 'a| -> 'a { let r = g(y, x); x };
     let t = f("s");
@@ -3134,14 +3135,14 @@ const DECLARED_CONSTRAINS_OUTER: &str = r#"{
     (f(1), t, y + 1)
 }"#;
 const DECLARED_BESIDE_AN_OUTER_ELEMENT: &str = r#"{
-    let y = never();
+    let mut y = never();
     let f = 'a: Any |x: 'a| -> 'a { let r = [y, x]; x };
     let t = f("s");
     y <- 5;
     (t, y + 1)
 }"#;
 const DECLARED_CONSTRAINS_A_DECLARED_OUTER: &str = r#"{
-    let y: i64 = never();
+    let mut y: i64 = never();
     let g = 'b: 'c, 'c: Any |p: 'b, q: 'c| q;
     let f = 'a: Any |x: 'a| -> 'a { let r = g(y, x); x };
     let t = f("s");
@@ -3258,7 +3259,7 @@ const NO_ERROR_OPEN_MEMBER_TOLD: &str = r#"{
 // A read-only reference test takes a writable reference to its type: the
 // arm leaves nothing of it behind.
 const SHARED_REF_TEST_OVER_MUT: &str = r#"{
-  let x = 1;
+  let mut x = 1;
   let o: [&mut i64, null] = &mut x;
   select o { &i64 as r => *r, null => 0 }
 }"#;
@@ -3410,14 +3411,6 @@ async fn a_declared_result_a_typed_read_makes_must_be_decided() -> Result<()> {
         assert_eq!(v, Value::I64(expected), "{src}");
     }
     Ok(())
-}
-
-/// Every cell `msg` names prints by its short name, `'_` and at most nine
-/// digits, never the cell's full generated id.
-fn cells_print_short(msg: &str) -> bool {
-    msg.split("'_").skip(1).all(|named| {
-        (1..10).contains(&named.chars().take_while(char::is_ascii_digit).count())
-    })
 }
 
 // A generic function's declared bounds print once in its header, by
@@ -4085,7 +4078,7 @@ const BOTTOM_FED_OPERANDS: &str = r#"{
   let b = g(true) + { let v = g(false); v };
   let c = { let v = g(false); let w = g(true); v * w };
   let d = t < u;
-  let w = never();
+  let mut w = never();
   let e = w + w;
   w <- 2.5;
   e
@@ -4115,7 +4108,7 @@ mod discernible_refuses_one_runtime_form {
         open_member_written_distinct_fn_refused,
         r#"{
           let f = |x, y| x == y;
-          let x = never();
+          let mut x = never();
           let r = f([x, |s: string| s], [x, |s: string| s]);
           x <- |n: i64| n;
           r
@@ -4240,8 +4233,8 @@ mod singleton_open_members_are_one_type_at_each_call {
         two_never_bindings_written_distinct_numbers_refused,
         r#"{
           let f = |s| s + s;
-          let p = never();
-          let q = never();
+          let mut p = never();
+          let mut q = never();
           let r = f(select true { true => p, false => q });
           p <- 1;
           q <- 2.0;
@@ -4342,7 +4335,7 @@ run!(rigid_constructor_is_not_array, RIGID_CONSTRUCTOR_IS_NOT_ARRAY, refused("do
 const RIGID_SURVIVES_ALIAS: &str = r#"
 {
     let id = |a: 'x| a;
-    let st: i64 = 0;
+    let mut st: i64 = 0;
     trait Probe { val p: fn(self, x: 'a) -> bool };
     impl Probe for i64 { let p = |s, x| { st <- id(x); true } };
     Probe::p(1, f64:2.5)
@@ -4357,7 +4350,7 @@ run!(rigid_survives_alias, RIGID_SURVIVES_ALIAS, refused("type mismatch i64 does
 run!(
     declared_variable_escapes_by_a_write,
     r#"{
-    let y = never();
+    let mut y = never();
     let f = 'a: Concrete |x: 'a| -> 'a { y <- x; x };
     let s = f("hello");
     let k: i64 = y;
@@ -4369,7 +4362,7 @@ run!(
 run!(
     declared_variable_escapes_through_a_collection,
     r#"{
-    let y = never();
+    let mut y = never();
     let f = 'a: Concrete |x: 'a| -> 'a { y <- x; x };
     let r = array::map([f], |g| g("hello"));
     let k: i64 = y;
@@ -4381,7 +4374,7 @@ run!(
 run!(
     declared_variable_escapes_through_a_reference,
     r#"{
-    let y = never();
+    let mut y = never();
     let r = &mut y;
     let f = 'a: Concrete |x: 'a| -> 'a { *r <- x; x };
     f(1)
@@ -4392,7 +4385,7 @@ run!(
 run!(
     declared_variable_escapes_through_a_call,
     r#"{
-    let y = never();
+    let mut y = never();
     let put = |v| { y <- v; v };
     let f = 'a: Concrete |x: 'a| -> 'a put(x);
     f(1)
@@ -4405,8 +4398,8 @@ run!(
 run!(
     written_variable_written_outside_is_monomorphic,
     r#"{
-    let y = never();
-    let last = never();
+    let mut y = never();
+    let mut last = never();
     let h = |x: 'a| -> 'a { y <- x; x };
     let note = |x: 'b, z: 'b| -> 'b { last <- z; x };
     let v = h(1);
@@ -4419,7 +4412,7 @@ run!(
 run!(
     written_variable_written_outside_takes_both_types,
     r#"{
-    let y = never();
+    let mut y = never();
     let h = |x: 'a| -> 'a { y <- x; x };
     (h(1), h("s"), y)
 }"#,
@@ -4430,7 +4423,7 @@ run!(
 run!(
     written_variable_written_outside_read_as_one_number_refused,
     r#"{
-    let y = never();
+    let mut y = never();
     let h = |x: 'a| -> 'a { y <- x; x };
     (h(1), h("s"), y + 1)
 }"#,
@@ -4440,9 +4433,9 @@ run!(
 run!(
     declared_variable_stays_inside,
     r#"{
-    let y = never();
+    let mut y = never();
     let f = 'a: Concrete |x: 'a| -> 'a {
-      let z = never();
+      let mut z = never();
       let g = |u: i64| { z <- x; u };
       g(1);
       x
@@ -6075,7 +6068,7 @@ const CONTEXT_DECIDES_CONSTRUCTED_PARAMETERS: &str = r#"
     let s: {a: Box<[i64, string]>} = {a: Box(3)};
     let a: Array<Box<[i64, string]>> = [Box(4)];
     let sel: Box<[i64, string]> = select t.1 { 0 => Box(5), _ => Box("s") };
-    let c: Box<[i64, string]> = never();
+    let mut c: Box<[i64, string]> = never();
     c <- Box(6);
     n(ret()) + n(t.0) + n(s.a) + n(a[0]$) + n(sel) + n(c)
 }
@@ -6301,14 +6294,14 @@ fn select_over_two_payload_bounds(first: &str, then: &str, arm: &str) -> String 
     type B<'p> = Abstract<'p>;
     let mk = |a| B(a);
     let t = sys::time::timer(duration:10.ms, false);
-    let x = never();
-    let b = {first};
+    let mut x = never();
+    let mut b = {first};
     b <- {then};
     let v = select b.0 {{ {arm}, _ => never() }};
     x <- t ~ 1;
-    let vs = [];
+    let mut vs = [];
     vs <- array::window(#n: 2, v ~ vs, v);
-    let bs = [];
+    let mut bs = [];
     bs <- array::window(#n: 2, b ~ bs, b.0);
     select array::len(bs) {{ 2 => (bs, vs), _ => never() }}
 }}"#
@@ -6372,8 +6365,8 @@ run!(
     r#"{
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
-    let x = never();
-    let b = B([[x]]);
+    let mut x = never();
+    let mut b = B([[x]]);
     b <- B([x]);
     let v = select b.0 { [h, ..] => h, _ => never() };
     x <- t ~ 1;
@@ -6390,8 +6383,8 @@ run!(
     undecided_payloads_met_at_a_call_build,
     r#"{
     type B<'p> = Abstract<'p>;
-    let f = |a| { a <- B([never()]); 1 };
-    let g = |a| { let c = B([never()]); a <- c; a.0 };
+    let f = |a| { let mut m = a; m <- B([never()]); 1 };
+    let g = |a| { let mut m = a; let c = B([never()]); m <- c; m.0 };
     let x = B([]);
     (f(B([])), g(x))
 }"#,
@@ -6405,8 +6398,8 @@ run!(
     payload_bounds_apart_by_undecided_cells_are_one,
     r#"{
     type B<'p> = Abstract<'p>;
-    let f = |a| { a <- B([never()]); a.0 };
-    let r = f(B([]));
+    let f = |a| { let mut m = a; m <- B([never()]); m.0 };
+    let mut r = f(B([]));
     r <- [1];
     select r { [x] => x, _ => never() }
 }"#,
@@ -6437,9 +6430,9 @@ run!(
     payload_cells_a_settle_meets_take_each_writers_type,
     r#"{
     type B<'p> = Abstract<'p>;
-    let e = never();
-    let g = never();
-    let x = B([e]);
+    let mut e = never();
+    let mut g = never();
+    let mut x = B([e]);
     x <- B([g]);
     let h = |u| u ~ x.0;
     let r = h(1);
@@ -6457,9 +6450,9 @@ run!(
     declared_payload_cell_stays_apart,
     r#"{
     type B<'p> = Abstract<'p>;
-    let e = never();
-    let g: [i64, string] = never();
-    let x = B([e]);
+    let mut e = never();
+    let mut g: [i64, string] = never();
+    let mut x = B([e]);
     x <- B([g]);
     let h = |u| u ~ x.0;
     let r = h(1);
@@ -6476,7 +6469,7 @@ run!(
     parameters_written_into_one_payload_take_two_types,
     r#"{
     type B<'p> = Abstract<'p>;
-    let f = |a, b| { let x = B([a]); x <- B([b]); let h = |u| u ~ x.0; h(1) };
+    let f = |a, b| { let mut x = B([a]); x <- B([b]); let h = |u| u ~ x.0; h(1) };
     f(1, "s")
 }"#,
     prints("[i64:1]");
@@ -6487,7 +6480,7 @@ run!(
     declared_parameters_keep_two_payloads,
     r#"{
     type B<'p> = Abstract<'p>;
-    let f = |a: 'a, b: 'b| { let x = B([a]); x <- B([b]); let h = |u| u ~ x.0; h(1) };
+    let f = |a: 'a, b: 'b| { let mut x = B([a]); x <- B([b]); let h = |u| u ~ x.0; h(1) };
     f(1, "s")
 }"#,
     prints("[i64:1]")
@@ -6501,8 +6494,8 @@ run!(
     undecided_payload_met_by_a_decided_one_at_a_call_builds,
     r#"{
     type B<'p> = Abstract<'p>;
-    let f = |a, z| a <- B([z]);
-    let g = |z, a| a <- B((z, [z]));
+    let f = |a, z| { let mut m = a; m <- B([z]) };
+    let g = |z, a| { let mut m = a; m <- B((z, [z])) };
     let x = B([]);
     f(x, 1);
     g("s", B((never(), [])));
@@ -6521,8 +6514,8 @@ run!(
     r#"{
     type B<'p> = Abstract<'p>;
     let n: [i64, null] = null;
-    let f = |a, z| { a <- B([z]); a.0 };
-    let g = |z, a| { a <- B([z]); a.0 };
+    let f = |a, z| { let mut m = a; m <- B([z]); m.0 };
+    let g = |z, a| { let mut m = a; m <- B([z]); m.0 };
     let h = |u| { let x = B([]); f(x, u); x.0 };
     (f(B([1]), "s"), g(n, B([2])), f(B([]), 3), h(4))
 }"#,
@@ -6538,7 +6531,7 @@ run!(
     r#"{
     type B<'p> = Abstract<'p>;
     let n: [i64, null] = null;
-    let f = |a, z| { a <- B([z]); a.0 };
+    let f = |a, z| { let mut m = a; m <- B([z]); m.0 };
     let x: B<[Array<i64>, Array<[i64, null]>]> = B([5]);
     f(x, n)
 }"#,
@@ -6550,7 +6543,7 @@ run!(
     declared_union_payload_after_its_decider,
     r#"{
     type B<'p> = Abstract<'p>;
-    let g = |z, a| { a <- B([z]); a.0 };
+    let g = |z, a| { let mut m = a; m <- B([z]); m.0 };
     let x: B<[Array<i64>, Array<string>]> = B([5]);
     g(2, x)
 }"#,
@@ -6566,7 +6559,7 @@ run!(
     r#"{
     type B<'p> = Abstract<'p>;
     let n: [i64, null] = null;
-    let f = |a, z| { a <- B([z]); a.0 };
+    let f = |a, z| { let mut m = a; m <- B([z]); m.0 };
     let x: B<Array<i64>> = B([1]);
     f(x, n)
 }"#,
@@ -6581,7 +6574,7 @@ run!(
     r#"{
     type B<'p> = Abstract<'p>;
     let n: [i64, null] = null;
-    let f = |z, a| { a <- B([z]); a.0 };
+    let f = |z, a| { let mut m = a; m <- B([z]); m.0 };
     let x: B<Array<i64>> = B([1]);
     f(n, x)
 }"#,
@@ -6594,7 +6587,7 @@ run!(
     r#"{
     type B<'p> = Abstract<'p>;
     let n: [i64, null] = null;
-    let f = |z, a| { a <- B([z]); a.0 };
+    let f = |z, a| { let mut m = a; m <- B([z]); m.0 };
     let x: B<Array<[i64, null]>> = B([1]);
     f(n, x)
 }"#,
@@ -6606,7 +6599,7 @@ run!(
     r#"{
     type B<'p> = Abstract<'p>;
     let n: [i64, null] = null;
-    let f = |a, z| { a <- B([z]); a.0 };
+    let f = |a, z| { let mut m = a; m <- B([z]); m.0 };
     let x: B<Array<[i64, null]>> = B([1]);
     f(x, n)
 }"#,
@@ -6619,7 +6612,7 @@ run!(
     empty_declared_payload_takes_the_argument,
     r#"{
     type B<'p> = Abstract<'p>;
-    let f = |a, z| { a <- B([z]); a.0 };
+    let f = |a, z| { let mut m = a; m <- B([z]); m.0 };
     let x: B<Array<_>> = B([]);
     f(x, 1)
 }"#,
@@ -6632,7 +6625,7 @@ run!(
     r#"{
     type B<'p> = Abstract<'p>;
     let n: [i64, null] = null;
-    let f = |a, z| { let b = B(z); a <- b.0; a };
+    let f = |a, z| { let mut m = a; let b = B(z); m <- b.0; m };
     let x: i64 = 1;
     f(x, n)
 }"#,
@@ -6645,7 +6638,7 @@ run!(
     r#"{
     type B<'p> = Abstract<'p>;
     let n: [i64, null] = null;
-    let f = |a, z| { let b = B(z); a <- b.0; a };
+    let f = |a, z| { let mut m = a; let b = B(z); m <- b.0; m };
     let x: [i64, null] = 1;
     f(x, n)
 }"#,
@@ -6660,7 +6653,7 @@ run!(
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
     let f = |b: B<Array<[i64, 'a]>>, y: 'a| b;
-    let x = never();
+    let mut x = never();
     let c = f(B([x]), "s");
     x <- t ~ 1;
     c.0
@@ -6675,7 +6668,7 @@ run!(
     r#"{
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
-    let x = never();
+    let mut x = never();
     let b = B((x, x));
     let v = select b.0 { (1, "a") => 0, _ => 1 };
     x <- t ~ "s";
@@ -6691,7 +6684,7 @@ run!(
     r#"{
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
-    let x = never();
+    let mut x = never();
     let b: B<([i64, string], [i64, string])> = B((x, x));
     let v = select b.0 { (1, "a") => 0, _ => 1 };
     x <- t ~ "s";
@@ -6724,7 +6717,7 @@ run!(
 run!(
     select_type_test_over_two_annotated_payload_bounds,
     select_over_two_payload_bounds("B([[x]])", "B([x])", TYPE_TEST_OVER_THE_ELEMENT)
-        .replace("let x = never();", "let x: i64 = never();"),
+        .replace("let mut x = never();", "let mut x: i64 = never();"),
     prints("[[[[i64:1]], [i64:1]], [i64:1, i64:101]]")
 );
 
@@ -6735,10 +6728,10 @@ fn arms_at_two_depths(first: &str, then: &str) -> String {
         r#"{{
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
-    let b = {first};
+    let mut b = {first};
     b <- t ~ {then};
     let v = select b.0 {{ [[h, ..], ..] => `A(h), [h, ..] => `B(h), _ => `C }};
-    let vs = [];
+    let mut vs = [];
     vs <- array::window(#n: 2, v ~ vs, v);
     select array::len(vs) {{ 2 => vs, _ => never() }}
 }}"#
@@ -6785,8 +6778,8 @@ run!(
     r#"{
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
-    let x = never();
-    let b = B([[x]]);
+    let mut x = never();
+    let mut b = B([[x]]);
     b <- B([x]);
     let v = select b.0 { [[h, ..], ..] => `A(h), [h, ..] => `B(h), _ => `C };
     x <- t ~ 1;
@@ -6804,7 +6797,7 @@ run!(
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
     let rx = &mut never();
-    let b = B([[*rx]]);
+    let mut b = B([[*rx]]);
     b <- B([*rx]);
     let v = select b.0 { [[h, ..], ..] => `A(h), [h, ..] => `B(h), _ => `C };
     *rx <- t ~ 1;
@@ -6820,11 +6813,11 @@ run!(
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
     let rx = &mut never();
-    let b: B<[Array<i64>, Array<Array<i64>>]> = B([[*rx]]);
+    let mut b: B<[Array<i64>, Array<Array<i64>>]> = B([[*rx]]);
     b <- B([*rx]);
     let v = select b.0 { [[h, ..], ..] => `A(h), [h, ..] => `B(h), _ => `C };
     *rx <- t ~ 1;
-    let vs = [];
+    let mut vs = [];
     vs <- array::window(#n: 2, v ~ vs, v);
     select array::len(vs) { 2 => vs, _ => never() }
 }"#,
@@ -6879,7 +6872,7 @@ run!(
     write_wider_than_a_binding_holding_a_referent,
     r#"{
     let rx = &mut never();
-    let v = {a: 1, c: *rx};
+    let mut v = {a: 1, c: *rx};
     v <- {a: "s", c: *rx};
     v
 }"#,
@@ -6892,10 +6885,10 @@ run!(
     r#"{
     let t = sys::time::timer(duration:10.ms, false);
     let rx = &mut never();
-    let v: {a: [i64, string], c: i64} = {a: 1, c: *rx};
+    let mut v: {a: [i64, string], c: i64} = {a: 1, c: *rx};
     v <- {a: "s", c: *rx};
     *rx <- t ~ 1;
-    let vs = [];
+    let mut vs = [];
     vs <- array::window(#n: 2, v ~ vs, v);
     select array::len(vs) { 2 => vs, _ => never() }
 }"#,
@@ -6909,12 +6902,12 @@ fn select_before_a_deeper_write(x: &str, decl: &str) -> String {
         r#"{{
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
-    let x{x} = never();
-    let b{decl} = B([x]);
+    let mut x{x} = never();
+    let mut b{decl} = B([x]);
     let v = select b.0 {{ [h, ..] => h, _ => never() }};
     b <- B([[x]]);
     x <- t ~ 1;
-    let vs = [];
+    let mut vs = [];
     vs <- array::window(#n: 2, v ~ vs, v);
     select array::len(vs) {{ 2 => vs, _ => never() }}
 }}"#
@@ -6952,7 +6945,7 @@ run!(
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
     let f = |x| {
-        let b = B([x]);
+        let mut b = B([x]);
         let v = select b.0 { [h, ..] => h, _ => never() };
         b <- t ~ B([[x]]);
         v
@@ -6970,8 +6963,8 @@ run!(
     r#"{
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
-    let x = never();
-    let b = B([x]);
+    let mut x = never();
+    let mut b = B([x]);
     let v = select b.0 { [h, ..] => h, _ => never() };
     b <- B([t ~ b.0]);
     x <- t ~ 1;
@@ -6986,7 +6979,7 @@ run!(
     r#"{
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
-    let b = B([]);
+    let mut b = B([]);
     let v = select b.0 { [h, ..] => h, _ => never() };
     let c = B([t ~ b.0]);
     b <- c;
@@ -7003,8 +6996,8 @@ fn select_before_a_write_reading_its_payload(between: &str, write: &str) -> Stri
         r#"{{
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
-    let x = never();
-    let b = B([x]);
+    let mut x = never();
+    let mut b = B([x]);
     let v = select b.0 {{ [h, ..] => h, _ => never() }};
     {between}
     b <- {write};
@@ -7037,7 +7030,7 @@ run!(
 
 run!(
     select_before_a_write_reading_its_payload_through_a_write,
-    select_before_a_write_reading_its_payload("let c = never(); c <- b.0;", "B([t ~ c])"),
+    select_before_a_write_reading_its_payload("let mut c = never(); c <- b.0;", "B([t ~ c])"),
     refused_renumbered("infinite type: a variable holds itself in Array<'_0>");
     FuseExpect::None
 );
@@ -7056,7 +7049,7 @@ run!(
     r#"{
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
-    let b = B([1]);
+    let mut b = B([1]);
     let v = select b.0 { [h, ..] => h, _ => never() };
     b <- B([[t ~ v]]);
     v
@@ -7072,10 +7065,10 @@ run!(
     type B<'p> = Abstract<'p>;
     type P = [i64, Array<P>];
     let t = sys::time::timer(duration:10.ms, false);
-    let b: B<Array<P>> = B([1]);
+    let mut b: B<Array<P>> = B([1]);
     let v = select b.0 { [h, ..] => h, _ => never() };
     b <- B([[t ~ v]]);
-    let vs = [];
+    let mut vs = [];
     vs <- array::window(#n: 2, v ~ vs, v);
     select array::len(vs) { 2 => vs, _ => never() }
 }"#,
@@ -7088,8 +7081,8 @@ run!(
     r#"{
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
-    let x = never();
-    let b = B([x]);
+    let mut x = never();
+    let mut b = B([x]);
     let v = select b.0 { [h, ..] => h, _ => never() };
     b <- B([[x]]);
     x <- t ~ v;
@@ -7104,7 +7097,7 @@ run!(
 run!(
     write_nesting_its_target,
     r#"{
-    let src = [[i64:0]];
+    let mut src = [[i64:0]];
     src <- [i64:0, src];
     src
 }"#,
@@ -7116,7 +7109,7 @@ run!(
     write_nesting_another_binding,
     r#"{
     let a = [[i64:0]];
-    let src = [[i64:0]];
+    let mut src = [[i64:0]];
     src <- [i64:0, a];
     src
 }"#,
@@ -7131,8 +7124,8 @@ run!(
     r#"{
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
-    let x = never();
-    let b = B([[x]]);
+    let mut x = never();
+    let mut b = B([[x]]);
     let c = B([x]);
     let w = select c.0 { [h, ..] => h + 1, _ => never() };
     b <- t ~ c;
@@ -7151,8 +7144,8 @@ run!(
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
     let f = 'a: [i64, Array<'b>] |x: B<'a>, y: B<'b>| -> B<'a> x;
-    let g = B(never());
-    let h = B(never());
+    let mut g = B(never());
+    let mut h = B(never());
     let r = f(g, h);
     g <- h;
     h <- B(t ~ 1);
@@ -7168,8 +7161,8 @@ run!(
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
     let f = 'a: [i64, Array<'b>] |x: B<'a>, y: B<'b>| -> B<'a> x;
-    let g = B(never());
-    let h = B(never());
+    let mut g = B(never());
+    let mut h = B(never());
     let r = f(g, h);
     g <- h;
     h <- B(t ~ "s");
@@ -7188,9 +7181,9 @@ run!(
     r#"{
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
-    let x = never();
-    let y = never();
-    let b = B([[x]]);
+    let mut x = never();
+    let mut y = never();
+    let mut b = B([[x]]);
     b <- B([y]);
     let v = select b.0 { [h, ..] => h, _ => never() };
     x <- t ~ 1;
@@ -7206,9 +7199,9 @@ run!(
     r#"{
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
-    let x = never();
-    let y = never();
-    let b = B([x]);
+    let mut x = never();
+    let mut y = never();
+    let mut b = B([x]);
     b <- B([y]);
     let v = select b.0 { [h, ..] => h, _ => never() };
     x <- t ~ 1;
@@ -7224,9 +7217,9 @@ run!(
     r#"{
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
-    let x = never();
+    let mut x = never();
     let y: [i64, string] = never();
-    let b = B([x]);
+    let mut b = B([x]);
     b <- B([y]);
     let v = select b.0 { [h, ..] => h, _ => never() };
     x <- t ~ 1;
@@ -7280,8 +7273,8 @@ run!(
 run!(
     strip_over_two_cells_later_writes_decide_takes_the_null_form,
     r#"{
-    let x = never();
-    let y = never();
+    let mut x = never();
+    let mut y = never();
     let u = select true { true => x, false => y };
     let r = u$;
     x <- null;
@@ -7295,8 +7288,8 @@ run!(
 run!(
     strip_over_two_open_cells_annotated,
     r#"{
-    let x: null = never();
-    let y: i64 = never();
+    let mut x: null = never();
+    let mut y: i64 = never();
     let u = select true { true => x, false => y };
     let r = u$;
     x <- null;
@@ -7455,7 +7448,7 @@ const PAYLOAD_CYCLE_UNDER_A_CONSTRUCTOR: &str = r#"
 {
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
-    let b = B([]);
+    let mut b = B([]);
     b <- B([t ~ b.0]);
     select b.0 { [x, ..] => x + 1, _ => 0 }
 }
@@ -7472,7 +7465,7 @@ const PAYLOAD_CYCLE_UNDER_A_CONSTRUCTOR_KNOWN: &str = r#"
 {
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
-    let b = B([1]);
+    let mut b = B([1]);
     b <- B([t ~ b.0]);
     select b.0 { [x, ..] => x + 1, _ => 0 }
 }
@@ -7489,7 +7482,7 @@ const PAYLOAD_CYCLE_WRITE_ALONE: &str = r#"
 {
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
-    let b = B([]);
+    let mut b = B([]);
     b <- B([t ~ b.0]);
     b
 }
@@ -7506,7 +7499,7 @@ const PAYLOAD_CYCLE_WRITE_ALONE_KNOWN: &str = r#"
 {
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
-    let b = B([1]);
+    let mut b = B([1]);
     b <- B([t ~ b.0]);
     b
 }
@@ -7527,7 +7520,7 @@ const PAYLOAD_CYCLE_THROUGH_A_TYPEDEF: &str = r#"
     type Bx<'a> = {v: 'a};
     let mk = |x: 'a| -> Bx<'a> {v: x};
     let t = sys::time::timer(duration:10.ms, false);
-    let b = B(1);
+    let mut b = B(1);
     b <- B(mk(t ~ b.0));
     b
 }
@@ -7544,7 +7537,7 @@ run!(
 const ARRAY_CYCLE_KNOWN: &str = r#"
 {
     let t = sys::time::timer(duration:10.ms, false);
-    let b = [1];
+    let mut b = [1];
     b <- [t ~ b];
     select b { [x, ..] => x + 1, _ => 0 }
 }
@@ -7560,7 +7553,7 @@ run!(
 const ARRAY_CYCLE: &str = r#"
 {
     let t = sys::time::timer(duration:10.ms, false);
-    let b = [];
+    let mut b = [];
     b <- [t ~ b];
     select b { [x, ..] => x + 1, _ => 0 }
 }
@@ -7576,7 +7569,7 @@ run!(
 const ARRAY_CYCLE_THROUGH_A_LET: &str = r#"
 {
     let t = sys::time::timer(duration:10.ms, false);
-    let b = [];
+    let mut b = [];
     let c = [t ~ b];
     b <- c;
     select b { [x, ..] => x + 1, _ => 0 }
@@ -7595,7 +7588,7 @@ const PAYLOAD_CYCLE_OF_CELLS: &str = r#"
 {
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
-    let x = B(1);
+    let mut x = B(1);
     let y = B(t ~ x.0);
     x <- y;
     x.0 + 1
@@ -7610,8 +7603,8 @@ const BARE_CYCLE_WRITTEN: &str = r#"
 {
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
-    let x = B(1);
-    let y = B(t ~ x.0);
+    let mut x = B(1);
+    let mut y = B(t ~ x.0);
     x <- y;
     y <- B(t ~ "a");
     x.0 + 1
@@ -7629,12 +7622,12 @@ const BARE_CYCLE_HOLDS_EVERY_WRITE: &str = r#"
 {
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
-    let x = B(1);
-    let y = B(t ~ x.0);
+    let mut x = B(1);
+    let mut y = B(t ~ x.0);
     x <- y;
     y <- B(t ~ "a");
     let v = x.0;
-    let seen = [];
+    let mut seen = [];
     seen <- array::window(#n: 3, v ~ seen, v);
     select array::len(seen) { 3 => seen, _ => never() }
 }
@@ -7650,8 +7643,8 @@ const BARE_CYCLE_WRITTEN_BEFORE_IT_CLOSES: &str = r#"
 {
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
-    let x = B(1);
-    let y = B(t ~ x.0);
+    let mut x = B(1);
+    let mut y = B(t ~ x.0);
     y <- B(t ~ "a");
     x <- y;
     x.0 + 1
@@ -7669,8 +7662,8 @@ const BARE_CYCLE_OF_THREE_CELLS: &str = r#"
 {
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
-    let x = B(1);
-    let y = B(t ~ x.0);
+    let mut x = B(1);
+    let mut y = B(t ~ x.0);
     let z = B(t ~ y.0);
     x <- z;
     y <- B(t ~ "a");
@@ -7689,9 +7682,9 @@ const BARE_CYCLE_OF_THREE_CELLS_WRITTEN_LAST: &str = r#"
 {
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
-    let x = B(1);
+    let mut x = B(1);
     let y = B(t ~ x.0);
-    let z = B(t ~ y.0);
+    let mut z = B(t ~ y.0);
     x <- z;
     z <- B(t ~ "a");
     x.0 + 1
@@ -7710,8 +7703,8 @@ const BARE_CYCLE_THROUGH_TWO_ABSTRACTS: &str = r#"
     type B<'p> = Abstract<'p>;
     type C<'q> = Abstract<'q>;
     let t = sys::time::timer(duration:10.ms, false);
-    let x = B(1);
-    let z = C(t ~ x.0);
+    let mut x = B(1);
+    let mut z = C(t ~ x.0);
     let y = B(t ~ z.0);
     x <- y;
     z <- C(t ~ "a");
@@ -7731,8 +7724,8 @@ const BARE_CYCLE_THROUGH_A_FUNCTION: &str = r#"
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
     let f = |v| B(t ~ v);
-    let x = B(1);
-    let y = f(x.0);
+    let mut x = B(1);
+    let mut y = f(x.0);
     x <- y;
     y <- B(t ~ "a");
     x.0 + 1
@@ -7751,8 +7744,8 @@ const BARE_CYCLE_THROUGH_AN_IDENTITY: &str = r#"
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
     let id = |v| v;
-    let x = B(1);
-    let y = B(id(t ~ x.0));
+    let mut x = B(1);
+    let mut y = B(id(t ~ x.0));
     x <- y;
     y <- B(t ~ "a");
     x.0 + 1
@@ -7771,8 +7764,8 @@ const BARE_CYCLE_IN_A_DEFINITION: &str = r#"
     type B<'p> = Abstract<'p>;
     let g = |a, s| {
         let t = sys::time::timer(duration:10.ms, false);
-        let x = B(a);
-        let y = B(t ~ x.0);
+        let mut x = B(a);
+        let mut y = B(t ~ x.0);
         x <- y;
         y <- B(t ~ s);
         x.0
@@ -7793,7 +7786,7 @@ const BARE_CYCLE_THROUGH_A_UNION: &str = r#"
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
     let c = false;
-    let x = B(1);
+    let mut x = B(1);
     let u = select c { true => t ~ x.0, false => t ~ null };
     let y = B(u);
     x <- y;
@@ -7814,7 +7807,7 @@ const BARE_CYCLE_THROUGH_A_TYPEDEF_PARAMETER: &str = r#"
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
     let f = |v: 'a, n: bool| -> Opt<'a> select n { true => v, false => null };
-    let x = B(1);
+    let mut x = B(1);
     let y = B(f(t ~ x.0, false));
     x <- y;
     x.0 + 1
@@ -7871,7 +7864,7 @@ run!(
     r#"{
   type O<'t> = ['t, null];
   let f = 'a: O<'b>, 'b: Number |t: ('b, 'a)| t.1;
-  let v = never();
+  let mut v = never();
   let r: null = f((v, v));
   v <- 2;
   select r { null as _ => 0 }
@@ -7884,7 +7877,7 @@ run!(
     r#"{
   type O<'t> = ['t, null];
   let f = 'a: O<'b>, 'b: Number |t: ('b, 'a)| t.1;
-  let v = never();
+  let mut v = never();
   let r: i64 = f((v, v));
   v <- 2;
   r
@@ -7935,7 +7928,7 @@ run!(
     r#"{
   type N<'t: Number> = ['t, null];
   let f = 'a: N<'b> |t: ('b, 'a)| t.1;
-  let v = never();
+  let mut v = never();
   let r = f((v, v));
   v <- "s";
   r
@@ -7960,7 +7953,7 @@ run!(
   type I<'t> = 't;
   type E<'p, 'q> = ['p, 'q];
   let f = 'a: N<I<'b>>, 'b: E<'c, 'c>, 'c: [Number, null] |x0: 'c, x1: 'a, x2: 'b| (x0, x1, x2);
-  let w = never();
+  let mut w = never();
   let r = f(w, w, 1);
   w <- 2;
   r.1
@@ -7972,8 +7965,8 @@ const BARE_CYCLE_WRITTEN_THROUGH_A_REFERENCE: &str = r#"
 {
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
-    let x = B(1);
-    let y = B(t ~ x.0);
+    let mut x = B(1);
+    let mut y = B(t ~ x.0);
     let r = &mut y;
     x <- y;
     *r <- B(t ~ "a");
@@ -7994,8 +7987,8 @@ run!(
 const LIST_CYCLE_WRITTEN: &str = r#"
 {
     let t = sys::time::timer(duration:10.ms, false);
-    let x = [<1>];
-    let y = [<t ~ list::head(x)$>];
+    let mut x = [<1>];
+    let mut y = [<t ~ list::head(x)$>];
     x <- y;
     y <- [<t ~ "a">];
     list::head(x)$ + 1
@@ -8012,8 +8005,8 @@ run!(
 const TUPLE_CYCLE_WRITTEN: &str = r#"
 {
     let t = sys::time::timer(duration:10.ms, false);
-    let x = (1, 0);
-    let y = (t ~ x.0, 0);
+    let mut x = (1, 0);
+    let mut y = (t ~ x.0, 0);
     x <- y;
     y <- (t ~ "a", 0);
     x.0 + 1
@@ -8036,7 +8029,7 @@ const PAYLOAD_CYCLE_THROUGH_A_TYPEDEF_NAMED_TWICE: &str = r#"
     type P<'a> = [Q<i64>, Q<'a>];
     let mk = |x: 'a| -> [P<'a>, null] [x];
     let t = sys::time::timer(duration:10.ms, false);
-    let b = B(1);
+    let mut b = B(1);
     b <- B(mk(t ~ b.0));
     b
 }
@@ -8057,15 +8050,15 @@ const LOWER_BOUNDS_BESIDE_AN_ARRAY_OF_THEMSELVES: &str = r#"
 {
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
-    let x = never();
-    let b = B([x]);
+    let mut x = never();
+    let mut b = B([x]);
     b <- B([[x]]);
     let v = array::map(b.0, |e| select e {
         i64 as n => n + 1,
         Array<i64> as a => array::len(a) * 100
     });
     x <- t ~ 1;
-    let seen = [];
+    let mut seen = [];
     seen <- array::window(#n: 2, v ~ seen, v);
     select array::len(seen) { 2 => seen, _ => never() }
 }
@@ -8178,7 +8171,7 @@ run!(
 // type variables.
 run!(
     a_written_definition_with_declared_tvar_refused,
-    "{ let t = 'a: Number + Singleton |x: 'a, y: 'a| -> 'a x + y; let r = &mut t; t(1, 2) }",
+    "{ let mut t = 'a: Number + Singleton |x: 'a, y: 'a| -> 'a x + y; let r = &mut t; t(1, 2) }",
     refused("a type variable ('a) on an unnamed lambda cannot be generalized");
     FuseExpect::None
 );
@@ -8186,7 +8179,7 @@ run!(
 // A generic definition capturing an undecided outer binding is refused.
 run!(
     a_named_definition_writing_outside_hands_its_value_out,
-    "{ let y = never(); let t = 'a: Concrete |x: 'a| { y <- x; x }; t(1) }",
+    "{ let mut y = never(); let t = 'a: Concrete |x: 'a| { y <- x; x }; t(1) }",
     refused("a generic function cannot capture `y` whose type is not yet decided: annotate `y` where it is bound");
     FuseExpect::None
 );
@@ -8198,7 +8191,7 @@ const MERGE_UNDER_A_CONSTRUCTOR: &str = r#"
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
     let c = true;
-    let y = never();
+    let mut y = never();
     let b = B([y]);
     let u = select c { true => b.0, false => y };
     let r = u + u;
@@ -8219,7 +8212,7 @@ const MERGE_UNDER_A_CONSTRUCTOR_IN_A_CALL: &str = r#"
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
     let c = true;
-    let y = never();
+    let mut y = never();
     let b = B([y]);
     let g = |a, z| { let u = select c { true => a, false => z }; u + u };
     let r = g(y, b.0);
@@ -8242,7 +8235,7 @@ const MERGE_UNDER_A_CONSTRUCTOR_IN_A_CALL_ARRAY_FIRST: &str = r#"
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
     let c = true;
-    let y = never();
+    let mut y = never();
     let b = B([y]);
     let g = |a, z| { let u = select c { true => a, false => z }; u + u };
     let r = g(b.0, y);
@@ -8264,7 +8257,7 @@ const PAYLOAD_CYCLE_AN_INSTANCE_CLOSES: &str = r#"
 {
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
-    let pair = |a, b: B<'q>| { let c = B([t ~ b.0]); a <- c; a };
+    let pair = |a, b: B<'q>| { let mut m = a; let c = B([t ~ b.0]); m <- c; m };
     let x = B([]);
     let r = pair(x, x);
     select r.0 { [h, ..] => h + 1, _ => 0 }
@@ -8278,13 +8271,13 @@ run!(
     FuseExpect::None
 );
 
-// A cycle through a function's argument has no finite type either.
+// A cycle through a function's type has no finite type either.
 const PAYLOAD_CYCLE_THROUGH_AN_ARGUMENT: &str = r#"
 {
     type B<'p> = Abstract<'p>;
     let t = sys::time::timer(duration:10.ms, false);
-    let b = B(|x| 1);
-    let f = |x| { x <- t ~ b.0; 2 };
+    let mut b = B(|x| 1);
+    let f = |x| { let mut m = x; m <- t ~ b.0; m };
     b <- B(f);
     0
 }
@@ -8311,7 +8304,7 @@ async fn repl_payload_cycle_meets_the_settled_element() -> anyhow::Result<()> {
     for input in [
         "type B<'p> = Abstract<'p>",
         "let t = sys::time::timer(duration:10.ms, false)",
-        "let b = B([])",
+        "let mut b = B([])",
     ] {
         inputs.push(ctx.rt.compile(ArcStr::from(input)).await?);
     }
@@ -8322,7 +8315,7 @@ async fn repl_payload_cycle_meets_the_settled_element() -> anyhow::Result<()> {
             assert!(
                 e.contains(
                     "type mismatch _ does not contain Array<_>: it holds the type of \
-                     `b` (line 1, column 5 in `let b = B([])`), settled when its input \
+                     `b` (line 1, column 9 in `let mut b = B([])`), settled when its input \
                      ended; declare b's type where it is bound"
                 ),
                 "{e}"
@@ -8349,7 +8342,7 @@ run!(union_places_every_member, UNION_PLACES_EVERY_MEMBER, prints("[[i64:1]]"));
 /// writers share one type, whatever the statement order.
 const WRITTEN_BINDING_IS_MONOMORPHIC: &str = r#"
 {
-    let f = |x| x;
+    let mut f = |x| x;
     let n = f(41);
     f <- |x| "oops";
     n + 1
@@ -8369,42 +8362,42 @@ run!(
 // generalized over it.
 run!(
     written_annotation_variable_is_monomorphic,
-    r#"{ let r: ['a, null] = null; let f = |x| { r <- x; x }; (f(1), f("a")) }"#,
+    r#"{ let mut r: ['a, null] = null; let f = |x| { r <- x; x }; (f(1), f("a")) }"#,
     prints(r#"[i64:1, "a"]"#);
     FuseExpect::None
 );
 
 run!(
     written_annotation_without_a_variable_refuses_a_second_type,
-    r#"{ let r: [i64, null] = null; let f = |x| { r <- x; x }; (f(1), f("a")) }"#,
+    r#"{ let mut r: [i64, null] = null; let f = |x| { r <- x; x }; (f(1), f("a")) }"#,
     refused("type mismatch [i64, null] does not contain string");
     FuseExpect::None
 );
 
 run!(
     written_never_annotation_is_monomorphic,
-    r#"{ let r = never<['a, null]>(); let f = |x| { r <- x; x }; (f(1), f("a")) }"#,
+    r#"{ let mut r = never<['a, null]>(); let f = |x| { r <- x; x }; (f(1), f("a")) }"#,
     prints(r#"[i64:1, "a"]"#);
     FuseExpect::None
 );
 
 run!(
     written_never_annotation_variable_read_as_one_number_refused,
-    r#"{ let r = never<['a, null]>(); let f = |x| { r <- x; x }; (f(1), f("a"), r$ + 1) }"#,
+    r#"{ let mut r = never<['a, null]>(); let f = |x| { r <- x; x }; (f(1), f("a"), r$ + 1) }"#,
     refused("type mismatch i64 does not contain [i64, string]");
     FuseExpect::None
 );
 
 run!(
     written_bottom_pattern_is_monomorphic,
-    r#"{ let (a, b) = never(); let f = |x| { a <- x; x }; let p = (f(1), f("s")); (a, b) }"#,
+    r#"{ let mut (a, b) = never(); let f = |x| { a <- x; x }; let p = (f(1), f("s")); (a, b) }"#,
     settles();
     FuseExpect::None
 );
 
 run!(
     written_body_annotation_variable_is_monomorphic,
-    r#"{ let f = |x| { let r: 'a = never(); let g = |y| { r <- y; y }; (g(1), g("a"), r) };
+    r#"{ let f = |x| { let mut r: 'a = never(); let g = |y| { r <- y; y }; (g(1), g("a"), r) };
          f(1) }"#,
     prints(r#"[i64:1, "a", i64:1]"#);
     FuseExpect::None
@@ -8413,7 +8406,7 @@ run!(
 run!(
     unwritten_annotated_lambda_stays_generic,
     r#"{ let id: fn(x: 'a) -> 'a = |x| x;
-         let f = |x| { let r: ['a, null] = null; r <- x; x };
+         let f = |x| { let mut r: ['a, null] = null; r <- x; x };
          (id(1), id("s"), f(2), f("t")) }"#,
     prints(r#"[i64:1, "s", i64:2, "t"]"#);
     FuseExpect::Jit
@@ -8465,7 +8458,7 @@ run!(
     holder_value_of_a_written_binding_shares_its_instance_refused,
     r#"{
   let k = |p: {f: fn(x: i64) -> i64}| 0;
-  let s = {f: |x| x};
+  let mut s = {f: |x| x};
   s <- never();
   let t = {a: s, b: k(s)};
   (t.a.f("x"), s.f(true))
@@ -8482,20 +8475,20 @@ run!(
     r#"{
   let s = {f: |x| x};
   let h = (s, s);
-  let (a, b) = h;
+  let mut (a, b) = h;
   a <- never<{f: fn(x: i64) -> i64}>();
   let w = b.f("w");
-  let (c, d) = h;
+  let mut (c, d) = h;
   let u = d.f("u");
   c <- never<{f: fn(x: i64) -> i64}>();
   let k = {p: s, q: s, n: 0};
-  let {p, q, ..} = k;
+  let mut {p, q, ..} = k;
   p <- never<{f: fn(x: i64) -> i64}>();
   let r = q.f("r");
-  let {p: e, q: g, ..} = k;
+  let mut {p: e, q: g, ..} = k;
   let v = g.f("v");
   e <- never<{f: fn(x: i64) -> i64}>();
-  let all@ {p: m, ..} = k;
+  let mut all@ {p: m, ..} = k;
   m <- never<{f: fn(x: i64) -> i64}>();
   (w, u, r, v, a.f(1), c.f(2), p.f(3), e.f(4), m.f(5))
 }"#,
@@ -8508,7 +8501,7 @@ run!(
   let s = {f: |x| x};
   let k = {p: s, q: s, n: 0};
   let all@ {p: m, ..} = k;
-  let al2@ {p: m2, ..} = k;
+  let mut al2@ {p: m2, ..} = k;
   m2 <- never<{f: fn(x: i64) -> i64}>();
   (all.p.f(5), all.q.f("a"), all.n, m.f(true), m2.f(7), al2.p.f("x"), al2.n)
 }"#,
@@ -8521,10 +8514,10 @@ run!(
   let g = |z| {
     let s = {f: |x| x};
     let h = (s, s);
-    let (a, b) = h;
+    let mut (a, b) = h;
     a <- never<{f: fn(x: i64) -> i64}>();
     let w = b.f(z);
-    let (c, d) = h;
+    let mut (c, d) = h;
     let u = d.f(z);
     c <- never<{f: fn(x: i64) -> i64}>();
     (w, u, a.f(1), c.f(2))
@@ -8539,7 +8532,7 @@ run!(
     r#"{
   let g = |z| {
     let s = {f: |x| x == x};
-    let (a, b) = (s, s);
+    let mut (a, b) = (s, s);
     b <- never();
     (b.f(2), s.f(z), a.f("a"))
   };
@@ -8556,7 +8549,7 @@ run!(
     r#"{
   let g = |z| {
     let s = {f: |x| x == x};
-    let (a, b) = (s, s);
+    let mut (a, b) = (s, s);
     b <- never();
     (b.f(b), s.f(z), a.f("a"))
   };
@@ -8686,7 +8679,7 @@ run!(
     variable_union_in_a_parameter,
     r#"{
   let f = |x: ['a, 'b], y: 'a, z: 'b| -> (Array<'a>, Array<'b>) ([y], [z]);
-  let u = never();
+  let mut u = never();
   let r = f(u, 1, "s");
   u <- "t";
   r
@@ -8706,7 +8699,7 @@ run!(
     variable_union_written_as_types,
     r#"{
   let f = |x: [i64, string], y: i64, z: string| -> (Array<i64>, Array<string>) ([y], [z]);
-  let u = never();
+  let mut u = never();
   let r = f(u, 1, "s");
   u <- "t";
   r
@@ -8775,7 +8768,7 @@ run!(
     annotated_function_at_written_types,
     r#"{
   let f: fn(x: [i64, string]) -> (Array<i64>, Array<string>) = |x| ([], []);
-  let g = |p, q| { let u = never(); let r = f(u); u <- p; u <- q; r };
+  let g = |p, q| { let mut u = never(); let r = f(u); u <- p; u <- q; r };
   g(1, "s")
 }"#,
     prints("[[], []]")
@@ -8803,7 +8796,7 @@ run!(
     r#"{
   let f = |x: E<i64, 'b>| -> Array<'b> [];
   type E<'p, 'q> = ['p, 'q];
-  let g = |p| { let u = never(); let r = f(u); u <- p; r };
+  let g = |p| { let mut u = never(); let r = f(u); u <- p; r };
   g(1)
 }"#,
     prints("[]")
@@ -9069,7 +9062,7 @@ run!(
     undecided_element_into_a_union_of_two_decided_arrays_is_decided_by_a_later_write,
     r#"{
   let f = |x: [Array<string>, Array<i64>]| x;
-  let v = never();
+  let mut v = never();
   let r = f([v]);
   v <- 2;
   r
@@ -9081,7 +9074,7 @@ run!(
     typed_element_into_a_union_of_two_decided_arrays,
     r#"{
   let f = |x: [Array<string>, Array<i64>]| x;
-  let v: string = never();
+  let mut v: string = never();
   let r = f([v]);
   v <- "t";
   r
@@ -9093,7 +9086,7 @@ run!(
     r#"{
   type P<'p, 'q> = [Array<'p>, Array<'q>];
   let f = |y: 'a, z: 'b, x: P<'a, 'b>| x;
-  let v = never();
+  let mut v = never();
   let r = f(1, "s", [v]);
   v <- "t";
   r
@@ -9134,8 +9127,8 @@ run!(
 run!(
     undecided_element_written_into_a_union_of_two_decided_arrays_is_decided_by_a_later_write,
     r#"{
-  let x: [Array<i64>, Array<string>] = [1];
-  let v = never();
+  let mut x: [Array<i64>, Array<string>] = [1];
+  let mut v = never();
   x <- [v];
   v <- "s";
   x
@@ -9217,7 +9210,7 @@ run!(
   type Q = [A, `Y];
   let f = |r: [P, Q]| select r { [] => 0, [_, ..] => 1, `X => 2, `Y => 3 };
   let g = |k: [fn(x: i64) -> i64, fn(x: string) -> i64]| 4;
-  let v = never();
+  let mut v = never();
   let r = f([v]);
   v <- true;
   (f([]), r, g(|x: [i64, string]| 0))
@@ -9238,10 +9231,10 @@ run!(
     write_into_a_union_of_two_undecided_holds_both,
     r#"{
   let mk = |c, a, b| (select c { true => a, false => b }, [a], [b]);
-  let x = never();
-  let y = never();
+  let mut x = never();
+  let mut y = never();
   let t = mk(false, x, y);
-  let u = never();
+  let mut u = never();
   u <- t.0;
   u <- 1;
   u <- "s";
@@ -9257,10 +9250,10 @@ run!(
     write_of_two_types_into_a_declared_binding_refused,
     r#"{
   let mk = |c, a, b| (select c { true => a, false => b }, [a], [b]);
-  let x = never();
-  let y = never();
+  let mut x = never();
+  let mut y = never();
   let t = mk(false, x, y);
-  let u: i64 = never();
+  let mut u: i64 = never();
   u <- t.0;
   u <- 1;
   u <- "s";
@@ -9275,10 +9268,10 @@ run!(
     write_into_a_union_of_two_undecided_holds_both_in_the_other_order,
     r#"{
   let mk = |c, a, b| (select c { true => a, false => b }, [a], [b]);
-  let x = never();
-  let y = never();
+  let mut x = never();
+  let mut y = never();
   let t = mk(false, x, y);
-  let u = never();
+  let mut u = never();
   u <- t.0;
   u <- "s";
   u <- 1;
@@ -9294,10 +9287,10 @@ run!(
     write_of_two_types_into_a_declared_binding_the_other_order_refused,
     r#"{
   let mk = |c, a, b| (select c { true => a, false => b }, [a], [b]);
-  let x = never();
-  let y = never();
+  let mut x = never();
+  let mut y = never();
   let t = mk(false, x, y);
-  let u: i64 = never();
+  let mut u: i64 = never();
   u <- t.0;
   u <- "s";
   u <- 1;
@@ -9312,10 +9305,10 @@ run!(
     write_into_a_declared_union,
     r#"{
   let mk = |c, a, b| (select c { true => a, false => b }, [a], [b]);
-  let x = never();
-  let y = never();
+  let mut x = never();
+  let mut y = never();
   let t = mk(false, x, y);
-  let u: [i64, string] = never();
+  let mut u: [i64, string] = never();
   u <- t.0;
   u <- 1;
   u <- "s";
@@ -9329,10 +9322,10 @@ run!(
     write_into_a_union_of_two_decided,
     r#"{
   let mk = |c, a, b| (select c { true => a, false => b }, [a], [b]);
-  let x: i64 = never();
-  let y: string = never();
+  let mut x: i64 = never();
+  let mut y: string = never();
   let t = mk(false, x, y);
-  let u = never();
+  let mut u = never();
   u <- t.0;
   u <- 1;
   u <- "s";
@@ -9347,7 +9340,7 @@ run!(
     r#"{
   let f = |x: E<'a, 'b>| -> (Array<'a>, Array<'b>) ([], []);
   type E<'p, 'q> = ['p, 'q];
-  let g = |p, q| { let u = never(); let r = f(u); u <- p; u <- q; r };
+  let g = |p, q| { let mut u = never(); let r = f(u); u <- p; u <- q; r };
   g(1, "s")
 }"#,
     refused("could go to more than one member");
@@ -9359,7 +9352,7 @@ run!(
   type E<'p, 'q> = ['p, 'q];
   type Id<'x> = 'x;
   let f = |x: E<'a, Id<'b>>| -> (Array<'a>, Array<'b>) ([], []);
-  let g = |p, q| { let u = never(); let r = f(u); u <- p; u <- q; r };
+  let g = |p, q| { let mut u = never(); let r = f(u); u <- p; u <- q; r };
   g(1, "s")
 }"#,
     refused("could go to more than one member");
@@ -9371,7 +9364,7 @@ run!(
   type Id<'x> = 'x;
   type E<'p, 'q> = ['p, Id<'q>];
   let f = |x: E<'a, 'b>| -> (Array<'a>, Array<'b>) ([], []);
-  let g = |p, q| { let u = never(); let r = f(u); u <- p; u <- q; r };
+  let g = |p, q| { let mut u = never(); let r = f(u); u <- p; u <- q; r };
   g(1, "s")
 }"#,
     refused("could go to more than one member");
@@ -9382,7 +9375,7 @@ run!(
     r#"{
   let f = |x: E<'a, 'a>| -> (Array<'a>, Array<'a>) ([], []);
   type E<'p, 'q> = ['p, 'q];
-  let g = |p, q| { let u = never(); let r = f(u); u <- p; u <- q; r };
+  let g = |p, q| { let mut u = never(); let r = f(u); u <- p; u <- q; r };
   g(1, 2)
 }"#,
     prints("[[], []]")
@@ -9710,7 +9703,7 @@ run!(
 run!(
     slice_in_each_alternative_of_an_or_arm_over_a_binding_written_later,
     r#"{
-  let v = never();
+  let mut v = never();
   let r = select v { `A([h, ..]) | `B([h, ..]) => h, _ => 0 };
   v <- `A([1, 2]);
   r
@@ -9720,7 +9713,7 @@ run!(
 run!(
     slice_in_each_alternative_of_an_or_arm_used_as_a_number_then_written_a_string_refused,
     r#"{
-  let v = never();
+  let mut v = never();
   let r = select v { `A([h, ..]) | `B([h, ..]) => h + 1, _ => 0 };
   v <- `B(["a"]);
   r
@@ -9907,7 +9900,7 @@ run!(
     payload_bound_in_two_literal_arms_over_a_let_written_later_refused,
     r#"{
   let t = sys::time::timer(duration:10.ms, false);
-  let v = never();
+  let mut v = never();
   let z = select v { `A(1, a) => a + 1, `A(2, a) => str::len(a), _ => 0 };
   v <- t ~ `A(1, "q");
   z
@@ -9921,8 +9914,8 @@ run!(
     payload_bound_in_two_literal_arms_holds_an_undecided_payload,
     r#"{
   let t = sys::time::timer(duration:10.ms, false);
-  let x = never();
-  let v = never();
+  let mut x = never();
+  let mut v = never();
   v <- t ~ `A(2, x);
   let z = select v { `A(1, a) => 0, `A(2, a) => a + 1, _ => 0 };
   x <- t ~ "q";
@@ -10020,7 +10013,7 @@ run!(
     r#"{
   type B<'p> = Abstract<'p>;
   let t = sys::time::timer(duration:10.ms, false);
-  let x = never();
+  let mut x = never();
   let b = B((2, x));
   let v = select b.0 { (1, h) => 0, (2, h) => h + 1, (3, h) => h, (4, h) => h, (_, h) => h };
   x <- t ~ 7;
@@ -10033,7 +10026,7 @@ run!(
     r#"{
   type B<'p> = Abstract<'p>;
   let t = sys::time::timer(duration:10.ms, false);
-  let x = never();
+  let mut x = never();
   let b = B((2, x));
   let v = select b.0 {
     (1, h) => 0, (2, h) => h + 1, (3, h) => str::len(h), (4, h) => h, (_, h) => h
@@ -10158,7 +10151,7 @@ run!(
     r#"{
   let f = |x: 'e, c: bool, a| {
     let o = never();
-    let u = select c { true => [x], false => o };
+    let mut u = select c { true => [x], false => o };
     u <- [a];
     u
   };
@@ -10172,7 +10165,7 @@ run!(
     r#"{
   let f = |x: 'e, c: bool, a, b| {
     let o = never();
-    let u = select c { true => [x], false => o };
+    let mut u = select c { true => [x], false => o };
     u <- [a, b];
     u
   };
@@ -10186,7 +10179,7 @@ run!(
     r#"{
   let f = |x: 'e, c: bool, a: string, b: f64| {
     let o = never();
-    let u = select c { true => [x], false => o };
+    let mut u = select c { true => [x], false => o };
     u <- [a, b];
     u
   };
@@ -12191,7 +12184,7 @@ run!(
   type Opt<'a> = ['a, null];
   let nest = |w: &mut Opt<'a>| -> &mut 'a never();
   let put = |w: &mut Opt<'a>, v: 'a| -> 'a { *w <- v; v };
-  let n0: Opt<Opt<i64>> = null;
+  let mut n0: Opt<Opt<i64>> = null;
   let x: &mut Opt<i64> = nest(&mut n0);
   let d: Opt<i64> = 5;
   let p: Opt<i64> = put(&mut n0, d);
@@ -12206,7 +12199,7 @@ run!(
     r#"{
   type Opt<'a> = ['a, null];
   let nest = |w: &mut Opt<'a>| -> &mut 'a never();
-  let n0: Opt<i64> = null;
+  let mut n0: Opt<i64> = null;
   let x: &mut Opt<i64> = nest(&mut n0);
   0
 }"#,
@@ -12219,7 +12212,7 @@ run!(
     r#"{
   type Opt<'a> = ['a, null];
   let nest = |w: &mut Opt<'a>| -> &mut 'a never();
-  let n0: Opt<i64> = null;
+  let mut n0: Opt<i64> = null;
   let x: &mut Opt<string> = nest(&mut n0);
   0
 }"#,
@@ -12231,7 +12224,7 @@ run!(
     r#"{
   type Opt<'a> = ['a, null];
   let nest = |w: &mut Opt<'a>| -> &mut 'a never();
-  let n0: Opt<i64> = null;
+  let mut n0: Opt<i64> = null;
   let x: &mut i64 = nest(&mut n0);
   0
 }"#,
@@ -12243,8 +12236,8 @@ run!(
     r#"{
   type Opt<'a> = ['a, null];
   let nest = |w: &mut Opt<'a>, k: &mut 'a| -> i64 0;
-  let n0: Opt<i64> = null;
-  let d: Opt<i64> = 1;
+  let mut n0: Opt<i64> = null;
+  let mut d: Opt<i64> = 1;
   nest(&mut n0, &mut d)
 }"#,
     prints("i64:0");
@@ -12256,8 +12249,8 @@ run!(
     r#"{
   type Opt<'a> = ['a, null];
   let nest = |w: &mut Opt<'a>, k: &mut 'a| -> i64 0;
-  let n0: Opt<i64> = null;
-  let d: Opt<string> = "s";
+  let mut n0: Opt<i64> = null;
+  let mut d: Opt<string> = "s";
   nest(&mut n0, &mut d)
 }"#,
     refused("[i64, null] does not contain Opt<string>");
@@ -12268,8 +12261,8 @@ run!(
     r#"{
   type Opt<'a> = ['a, null];
   let nest = |k: &mut 'a, w: &mut Opt<'a>| -> i64 0;
-  let n0: Opt<i64> = null;
-  let d: Opt<i64> = 1;
+  let mut n0: Opt<i64> = null;
+  let mut d: Opt<i64> = 1;
   nest(&mut d, &mut n0)
 }"#,
     is(Value::I64(0));
@@ -12383,7 +12376,7 @@ run!(
 run!(
     a_variable_held_by_a_bound_under_a_mutable_reference_widens_the_referent,
     r#"{
-  let f = 'a: &mut 'c |v: 'a, c: 'c| c; let n: [i64, string] = 1; let s = "s"; f(&mut s, n)
+  let f = 'a: &mut 'c |v: 'a, c: 'c| c; let n: [i64, string] = 1; let mut s = "s"; f(&mut s, n)
 }"#,
     prints("i64:1");
     FuseExpect::None
@@ -12391,7 +12384,7 @@ run!(
 run!(
     a_variable_held_by_a_bound_under_a_mutable_reference_does_not_widen_annotated,
     r#"{
-  let f = 'a: &mut 'c |v: 'a, c: 'c| c; let n: [i64, string] = 1; let s: [i64, string] = 2; f(&mut s, n)
+  let f = 'a: &mut 'c |v: 'a, c: 'c| c; let n: [i64, string] = 1; let mut s: [i64, string] = 2; f(&mut s, n)
 }"#,
     prints("i64:1");
     FuseExpect::None
@@ -12563,7 +12556,7 @@ run!(
 // use comes before its writer.
 run!(
     written_struct_holder_is_monomorphic,
-    r#"{ let s = {f: |x| x}; let n = s.f(41); let k = s.f("a");
+    r#"{ let mut s = {f: |x| x}; let n = s.f(41); let k = s.f("a");
          s <- k ~ {f: |x| x + 1}; n }"#,
     refused("i64 does not contain string");
     FuseExpect::None
@@ -12571,7 +12564,7 @@ run!(
 
 run!(
     written_through_a_place_is_monomorphic,
-    r#"{ let t = (|x| x, 1); let r = &mut t.0; let n = t.0(41);
+    r#"{ let mut t = (|x| x, 1); let r = &mut t.0; let n = t.0(41);
          *r <- |x| "oops"; n + 1 }"#,
     refused("type mismatch i64 does not contain string");
     FuseExpect::None
@@ -12579,7 +12572,7 @@ run!(
 
 run!(
     written_in_a_lambda_is_monomorphic,
-    r#"{ let f = |x| x; let a = f("s"); let set = |g| f <- g;
+    r#"{ let mut f = |x| x; let a = f("s"); let set = |g| f <- g;
          set(|x: i64| x + 1); a }"#,
     refused("type mismatch i64 does not contain string");
     FuseExpect::None
@@ -12589,14 +12582,14 @@ run!(
 // earlier let of the same name stays generic.
 run!(
     write_to_a_later_let_leaves_the_earlier_generic,
-    r#"{ let f = |x| x; let a = f(1); let b = f("s"); let f = 0; f <- 1; (a, b) }"#,
+    r#"{ let f = |x| x; let a = f(1); let b = f("s"); let mut f = 0; f <- 1; (a, b) }"#,
     prints(r#"[i64:1, "s"]"#)
 );
 
 // A write to a name a nearer binding shadows leaves the outer let generic.
 run!(
     shadowed_write_leaves_the_let_generic,
-    r#"{ let f = |x| x; let a = { let f = 0; f <- 1; f }; (f(1), f("s"), a) }"#,
+    r#"{ let f = |x| x; let a = { let mut f = 0; f <- 1; f }; (f(1), f("s"), a) }"#,
     prints(r#"[i64:1, "s", i64:0]"#)
 );
 
@@ -12615,7 +12608,7 @@ run!(
 run!(
     a_blocks_binding_a_returned_closure_writes_is_one_binding,
     r#"{
-    let h = { let y0 = []; let g0 = |x| { y0 <- [x]; x }; |u| (u, y0, g0) };
+    let h = { let mut y0 = []; let g0 = |x| { y0 <- [x]; x }; |u| (u, y0, g0) };
     let w: (i64, Array<string>, i64) = (0, h(0).1, 1);
     let a = h(0).2(5);
     0
@@ -12630,17 +12623,15 @@ run!(
 run!(
     mut_ref_in_a_lambda_to_a_written_function,
     prints("[i64:3, i64:1]"),
-    "/test.gx" => "let f = |x| x;
+    "/test.gx" => "let mut f = |x| x;
 let h = |t: i64| { let r = &mut f; *r <- t ~ |x| x; t };
 let result = (h(3), f(1))";
     FuseExpect::None
 );
 
-/// A binding an earlier input generalized stays generic, its uses having
-/// relied on it: a later write is held to its every instance, and a later
-/// `&mut` of it is refused.
+/// A generic `let` binding is immutable: later writes and `&mut` are refused.
 #[tokio::test(flavor = "current_thread")]
-async fn written_after_generalized_is_held_to_it() -> Result<()> {
+async fn written_after_generalized_is_refused() -> Result<()> {
     use arcstr::ArcStr;
     use graphix_package_core::testing::init;
     let (tx, _rx) = tokio::sync::mpsc::channel(1000);
@@ -12648,68 +12639,17 @@ async fn written_after_generalized_is_held_to_it() -> Result<()> {
     let _f = ctx.rt.compile(ArcStr::from("let f = |x| x")).await?;
     let g = "let s = { let g = select true { true => f, false => f }; g(\"s\") }";
     let _s = ctx.rt.compile(ArcStr::from(g)).await?;
-    let narrow = ctx.rt.compile(ArcStr::from("f <- |x: i64| x + 1")).await.unwrap_err();
-    let narrow = format!("{narrow:#}");
-    assert!(narrow.contains("what is written to it must be as general"), "{narrow}");
-    assert!(cells_print_short(&narrow), "{narrow}");
-    let _w = ctx.rt.compile(ArcStr::from("f <- |x| x")).await?;
-    let r = ctx.rt.compile(ArcStr::from("let r = &mut f")).await.unwrap_err();
-    assert!(format!("{r:#}").contains("f is generic, and a writable reference to it"));
-    ctx.shutdown().await;
-    Ok(())
-}
-
-/// A variable standing only in a quantifier's bound is held rigid
-/// against a later write as the others are.
-#[tokio::test(flavor = "current_thread")]
-async fn written_after_generalized_holds_a_bound_variable() -> Result<()> {
-    use arcstr::ArcStr;
-    use graphix_package_core::testing::init;
-    let (tx, _rx) = tokio::sync::mpsc::channel(1000);
-    let ctx = init(tx, crate::TEST_REGISTER).await?;
-    let f = "let f = 'b: ['a, null] |x: 'b| -> i64 0";
-    let _f = ctx.rt.compile(ArcStr::from(f)).await?;
-    let w = "f <- |x: [i64, null]| -> i64 x$ + 1";
-    let narrow = ctx.rt.compile(ArcStr::from(w)).await.unwrap_err();
-    let narrow = format!("{narrow:#}");
-    assert!(narrow.contains("what is written to it must be as general"), "{narrow}");
-    let _w = ctx.rt.compile(ArcStr::from("f <- |x| 0")).await?;
-    let _b = ctx.rt.compile(ArcStr::from("let b = (f(1), f(\"s\"))")).await?;
-    ctx.shutdown().await;
-    Ok(())
-}
-
-/// A held variable bounded from below (an abstract type's parameter its
-/// constructor's payload bounds) holds what its lower bounds hold: a write
-/// of the binding's own shape compiles, a narrower one is refused.
-#[tokio::test(flavor = "current_thread")]
-async fn written_after_generalized_holds_a_lower_bound() -> Result<()> {
-    use arcstr::ArcStr;
-    use graphix_package_core::testing::init;
-    let (tx, _rx) = tokio::sync::mpsc::channel(1000);
-    let ctx = init(tx, crate::TEST_REGISTER).await?;
-    let mut held = Vec::new();
-    for i in [
-        "type B<'p> = Abstract<'p>",
-        "let f = |x| B(x)",
-        "let g = |x| (x, B(3))",
-        "f <- |x| B(x)",
-        "g <- |x| (x, B(4))",
-    ] {
-        held.push(ctx.rt.compile(ArcStr::from(i)).await?);
-    }
-    for w in ["f <- |x: i64| B(x)", "g <- |x| (x, B(\"s\"))"] {
-        let e = ctx.rt.compile(ArcStr::from(w)).await.unwrap_err();
+    for bad in ["f <- |x: i64| x + 1", "f <- |x| x", "let r = &mut f"] {
+        let e = ctx.rt.compile(ArcStr::from(bad)).await.unwrap_err();
         let e = format!("{e:#}");
-        assert!(e.contains("what is written to it must be as general"), "{w}: {e}");
+        assert!(e.contains("not declared `mut`"), "{bad}: {e}");
     }
     ctx.shutdown().await;
     Ok(())
 }
 
-/// A later input's `<-` to a function an earlier input calls statically
-/// is refused, naming the call, which keeps the definition it bound; one
-/// no call fixed takes the write.
+/// An immutable `let` function refuses writes, while a `let mut` function
+/// accepts a later write even after an earlier call.
 #[tokio::test(flavor = "current_thread")]
 async fn written_after_a_static_call_is_refused() -> Result<()> {
     use arcstr::ArcStr;
@@ -12718,111 +12658,13 @@ async fn written_after_a_static_call_is_refused() -> Result<()> {
     let ctx = init(tx, crate::TEST_REGISTER).await?;
     let _f = ctx
         .rt
-        .compile(ArcStr::from("let f = |x: i64| x + 1; let g = |x: i64| x + 1"))
+        .compile(ArcStr::from("let f = |x: i64| x + 1; let mut g = |x: i64| x + 1"))
         .await?;
-    let _r = ctx.rt.compile(ArcStr::from("let r = f(1)")).await?;
+    let _r = ctx.rt.compile(ArcStr::from("let r = f(1); let s = g(1)")).await?;
     let e = ctx.rt.compile(ArcStr::from("f <- |x| x + 100")).await.unwrap_err();
     let e = format!("{e:#}");
-    assert!(e.contains("f cannot be written") && e.contains("f(1)"), "{e}");
+    assert!(e.contains("cannot write `f`: binding is not declared `mut`"), "{e}");
     let _w = ctx.rt.compile(ArcStr::from("g <- |x| x + 2")).await?;
-    ctx.shutdown().await;
-    Ok(())
-}
-
-/// A static call holds its callee only while it lives: once the input
-/// that made it is deleted, a `<-` to the callee compiles. Fused, the
-/// kernel that replaced the call holds it in the call's place.
-#[tokio::test(flavor = "current_thread")]
-async fn a_deleted_static_call_releases_its_callee() -> Result<()> {
-    use arcstr::ArcStr;
-    use graphix_compiler::CFlag;
-    use graphix_package_core::testing::{TestCtx, config};
-    for flags in [CFlag::FusionDisabled.into(), Default::default()] {
-        let (tx, _rx) = tokio::sync::mpsc::channel(1000);
-        let ctx = TestCtx::start(
-            config(tx, crate::TEST_REGISTER, vec![], |_| {})?.flags(flags),
-        )
-        .await?;
-        let _f = ctx.rt.compile(ArcStr::from("let f = |x: i64| -> i64 x + 1")).await?;
-        let fused = ctx.rt.fusion_stats().await?.fused;
-        let r = ctx.rt.compile(ArcStr::from("let r = f(1)")).await?;
-        let fused = ctx.rt.fusion_stats().await?.fused > fused;
-        assert_eq!(fused, flags.is_empty(), "{flags:?}");
-        let e = ctx.rt.compile(ArcStr::from("f <- |x| x + 100")).await.unwrap_err();
-        let e = format!("{e:#}");
-        assert!(e.contains("f cannot be written") && e.contains("f(1)"), "{e}");
-        drop(r);
-        let _w = ctx.rt.compile(ArcStr::from("f <- |x| x + 100")).await?;
-        ctx.shutdown().await;
-    }
-    Ok(())
-}
-
-/// A dynamic module's body that called `f` statically holds it until a
-/// reload replaces the body: then nothing calls `f` and a `<-` to it
-/// compiles.
-#[tokio::test(flavor = "current_thread")]
-async fn a_reloaded_module_releases_its_static_callee() -> Result<()> {
-    use arcstr::ArcStr;
-    use graphix_package_core::testing::init;
-    let (tx, mut rx) = tokio::sync::mpsc::channel(1000);
-    let ctx = init(tx, crate::TEST_REGISTER).await?;
-    let mut held = Vec::new();
-    for i in [
-        "let f = |x: i64| x + 1",
-        "let src = \"let v = super::f(1)\"",
-        "let s = mod d dynamic { sig { use super::f; val v: i64 }; source src }",
-    ] {
-        held.push(ctx.rt.compile(ArcStr::from(i)).await?);
-    }
-    let v = ctx.rt.compile(ArcStr::from("d::v")).await?;
-    assert_eq!(next_update_raw(&ctx.rt, &mut rx, v.exprs[0].id).await?, Value::I64(2));
-    let e = ctx.rt.compile(ArcStr::from("f <- |x: i64| x + 100")).await.unwrap_err();
-    assert!(format!("{e:#}").contains("super::f(1)"), "{e:#}");
-    let _w = ctx.rt.compile(ArcStr::from("src <- \"let v = 5\"")).await?;
-    ctx.rt.wait_settled().await?;
-    let v = ctx.rt.compile(ArcStr::from("d::v")).await?;
-    assert_eq!(next_update_raw(&ctx.rt, &mut rx, v.exprs[0].id).await?, Value::I64(5));
-    let _w = ctx.rt.compile(ArcStr::from("f <- |x: i64| x + 100")).await?;
-    ctx.shutdown().await;
-    Ok(())
-}
-
-/// After a reload replaces a body that called a host function statically,
-/// the host may write that function; a reload that fails to compile keeps
-/// the old body and its static hold.
-#[tokio::test(flavor = "current_thread")]
-async fn a_reload_may_write_what_the_replaced_body_calls() -> Result<()> {
-    use arcstr::ArcStr;
-    use graphix_package_core::testing::init;
-    let (tx, mut rx) = tokio::sync::mpsc::channel(1000);
-    let ctx = init(tx, crate::TEST_REGISTER).await?;
-    let mut held = Vec::new();
-    for i in [
-        "let f = |x: i64| x + 1",
-        "let src = \"let v = super::f(1)\"",
-        "let s = mod d dynamic { sig { use super::f; val v: i64 }; source src }",
-    ] {
-        held.push(ctx.rt.compile(ArcStr::from(i)).await?);
-    }
-    let v = ctx.rt.compile(ArcStr::from("d::v")).await?;
-    assert_eq!(next_update_raw(&ctx.rt, &mut rx, v.exprs[0].id).await?, Value::I64(2));
-    let bad = "src <- \"let v = nope\"";
-    let _w = ctx.rt.compile(ArcStr::from(bad)).await?;
-    ctx.rt.wait_settled().await?;
-    let e = ctx.rt.compile(ArcStr::from("f <- |x: i64| x + 100")).await.unwrap_err();
-    assert!(format!("{e:#}").contains("super::f(1)"), "{e:#}");
-    let good = "src <- \"let v = 7\"";
-    let _w = ctx.rt.compile(ArcStr::from(good)).await?;
-    ctx.rt.wait_settled().await?;
-    let st = ctx.rt.compile(ArcStr::from("s")).await?;
-    assert_eq!(next_update_raw(&ctx.rt, &mut rx, st.exprs[0].id).await?, Value::Null);
-    let v = ctx.rt.compile(ArcStr::from("d::v")).await?;
-    assert_eq!(next_update_raw(&ctx.rt, &mut rx, v.exprs[0].id).await?, Value::I64(7));
-    let _wf = ctx.rt.compile(ArcStr::from("f <- |x: i64| x + 100")).await?;
-    ctx.rt.wait_settled().await?;
-    let r = ctx.rt.compile(ArcStr::from("f(1)")).await?;
-    assert_eq!(next_update_raw(&ctx.rt, &mut rx, r.exprs[0].id).await?, Value::I64(101));
     ctx.shutdown().await;
     Ok(())
 }
@@ -12846,7 +12688,7 @@ async fn a_write_through_an_interface_reaches_a_later_static_call() -> Result<()
         (
             netidx_core::path::Path::from("/a.gx"),
             VfsEntry::from(literal!(
-                "let f = |x: i64| -> i64 x + 1; let rf = &mut f; \
+                "let mut f = |x: i64| -> i64 x + 1; let rf = &mut f; \
                  let g = |x: i64| -> i64 f(x)"
             )),
         ),
@@ -12871,7 +12713,7 @@ async fn a_reload_reaches_a_reader_in_an_earlier_input() -> Result<()> {
     let ctx = init(tx, crate::TEST_REGISTER).await?;
     let mut held = Vec::new();
     for i in [
-        "let src = \"let v = 1\"",
+        "let mut src = \"let v = 1\"",
         "let s = mod d dynamic { sig { val v: i64 }; source src }",
         "let w = d::v",
     ] {
@@ -12913,7 +12755,7 @@ async fn a_module_reaches_its_readers_in_other_inputs() -> Result<()> {
         (
             netidx_core::path::Path::from("/a.gx"),
             VfsEntry::from(literal!(
-                "let x = 0; let rx = &mut x; let y = x + 1; let g = |k: i64| -> i64 x + k"
+                "let mut x = 0; let rx = &mut x; let y = x + 1; let g = |k: i64| -> i64 x + k"
             )),
         ),
     ]))];
@@ -12963,7 +12805,7 @@ async fn a_write_through_an_interface_reaches_an_earlier_input() -> Result<()> {
         (
             netidx_core::path::Path::from("/a.gx"),
             VfsEntry::from(literal!(
-                "let x = 0; let rx = &mut x; let set = |v: i64| -> i64 { x <- v; v }; \
+                "let mut x = 0; let rx = &mut x; let set = |v: i64| -> i64 { x <- v; v }; \
                  let g = |k: i64| -> i64 x + k"
             )),
         ),
@@ -12971,9 +12813,9 @@ async fn a_write_through_an_interface_reaches_an_earlier_input() -> Result<()> {
     let ctx = TestCtx::start(config(tx, crate::TEST_REGISTER, files, |_| {})?).await?;
     let mut held = Vec::new();
     for i in [
-        "let h: fn(k: i64) -> i64 = never()",
+        "let mut h: fn(k: i64) -> i64 = never()",
         "let r = h(1)",
-        "let h2: fn(k: i64) -> i64 = never()",
+        "let mut h2: fn(k: i64) -> i64 = never()",
         "let r2 = h2(1)",
         "mod a",
         "h <- a::g",
@@ -12998,36 +12840,9 @@ async fn a_write_through_an_interface_reaches_an_earlier_input() -> Result<()> {
     Ok(())
 }
 
-/// An alias `let h = f` in a function's body holds `f` while an instance
-/// of the function lives. The definition holds nothing: an instance a
-/// later input builds after a `<-` to `f` calls what was written.
-#[tokio::test(flavor = "current_thread")]
-async fn an_alias_holds_its_callee_while_its_instance_lives() -> Result<()> {
-    use arcstr::ArcStr;
-    use graphix_package_core::testing::init;
-    let (tx, mut rx) = tokio::sync::mpsc::channel(1000);
-    let ctx = init(tx, crate::TEST_REGISTER).await?;
-    let _f = ctx
-        .rt
-        .compile(ArcStr::from(
-            "let f = |x: i64| -> i64 x + 1; \
-             let g = |x: i64| -> i64 { let h = f; h(x) }",
-        ))
-        .await?;
-    let r = ctx.rt.compile(ArcStr::from("let r = g(1)")).await?;
-    let e = ctx.rt.compile(ArcStr::from("f <- |x: i64| x + 100")).await.unwrap_err();
-    assert!(format!("{e:#}").contains("let h = f"), "{e:#}");
-    drop(r);
-    let _w = ctx.rt.compile(ArcStr::from("f <- |x: i64| x + 100")).await?;
-    let v = ctx.rt.compile(ArcStr::from("g(1)")).await?;
-    assert_eq!(next_update_raw(&ctx.rt, &mut rx, v.exprs[0].id).await?, Value::I64(101));
-    ctx.shutdown().await;
-    Ok(())
-}
-
 const WRITTEN_BINDING_WRITER_FIRST: &str = r#"
 {
-    let f = |x| x;
+    let mut f = |x| x;
     f <- |x| "oops";
     let n = f(41);
     n + 1
@@ -13043,7 +12858,7 @@ run!(
 
 const WRITTEN_THROUGH_A_REFERENCE: &str = r#"
 {
-    let f = |x| x;
+    let mut f = |x| x;
     let r = &mut f;
     *r <- |x| "oops";
     let n = f(41);
@@ -13061,7 +12876,7 @@ run!(
 /// A write of the binding's one type is fine.
 const WRITTEN_BINDING_TAKES_ITS_TYPE: &str = r#"
 {
-    let f = |x| x;
+    let mut f = |x| x;
     let t = sys::time::timer(duration:50.ms, false);
     f <- t ~ (|x: i64| x + 1);
     skip(#n: 1, f(41))
@@ -13425,7 +13240,7 @@ run!(
 // where it is the one member that takes it.
 run!(union_bound_read_only_member_decides_writable_reference, r#"{
     let f = 'a: [&i64, null] |v: 'a| v;
-    let g = |z| f(&mut z);
+    let g = |z| { let mut m = z; f(&mut m) };
     *g("hello")
 }"#, refused("i64 does not contain string"); FuseExpect::None);
 
@@ -13433,7 +13248,7 @@ run!(
     union_bound_read_only_member_takes_writable_reference,
     r#"{
     let f = 'a: [&i64, null] |v: 'a| v;
-    let g = |z| f(&mut z);
+    let g = |z| { let mut m = z; f(&mut m) };
     *g(i64:5)
 }"#,
     is(Value::I64(5));
@@ -13446,7 +13261,7 @@ run!(
 // one goes to the member that holds it.
 run!(union_bound_writable_reference_goes_to_the_member_the_call_decides, r#"{
     let f = 'a: [&[i64, null], &mut string] |v: 'a| v;
-    let g = |z| f(&mut z);
+    let g = |z| { let mut m = z; f(&mut m) };
     *g("hello")
 }"#, prints(r#""hello""#); FuseExpect::None);
 
@@ -13454,7 +13269,7 @@ run!(
     union_bound_decided_writable_reference_takes_writable_member,
     r#"{
     let f = 'a: [&[i64, null], &mut string] |v: 'a| v;
-    let g = |z: string| f(&mut z);
+    let g = |z: string| { let mut m: string = z; f(&mut m) };
     *g("hello")
 }"#,
     is(Value::String("hello".into()));
@@ -13465,7 +13280,7 @@ run!(
     union_bound_decided_writable_reference_takes_read_only_member,
     r#"{
     let f = 'a: [&[i64, null], &mut string] |v: 'a| v;
-    let g = |z: i64| f(&mut z);
+    let g = |z: i64| { let mut m: i64 = z; f(&mut m) };
     *g(5)
 }"#,
     is(Value::I64(5));
@@ -13474,7 +13289,7 @@ run!(
 
 run!(union_bound_two_array_members_refuse_an_undecided_element, r#"{
     let f = 'a: [Array<i64>, Array<string>] |v: 'a| v;
-    let z = never();
+    let mut z = never();
     let r = f([z]);
     z <- 2.5;
     r
@@ -13484,7 +13299,7 @@ run!(
     union_bound_two_array_members_take_a_decided_element,
     r#"{
     let f = 'a: [Array<i64>, Array<string>] |v: 'a| v;
-    let z: i64 = never();
+    let mut z: i64 = never();
     let r = f([z]);
     z <- 7;
     r[0]$
@@ -13516,7 +13331,7 @@ run!(
 
 run!(union_bound_two_writable_members_refuse_an_undecided_referent, r#"{
     let f = 'a: [&mut [i64, null], &mut string] |v: 'a| v;
-    let z = never();
+    let mut z = never();
     let r = f(&mut z);
     z <- 2.5;
     *r
@@ -13526,7 +13341,7 @@ run!(
     union_bound_two_writable_members_take_a_decided_referent,
     r#"{
     let f = 'a: [&mut [i64, null], &mut string] |v: 'a| v;
-    let z: [i64, null] = never();
+    let mut z: [i64, null] = never();
     let r = f(&mut z);
     z <- 5;
     *r
@@ -13555,7 +13370,7 @@ run!(
 run!(union_bound_through_a_typedef_refuses_an_undecided_array, r#"{
     type P<'x, 'y> = [Array<'x>, Array<'y>, null];
     let f = 'a0: P<'a2, 'a1>, 'a1: P<'a3, 'a2>, 'a2: P<'a3, 'a3>, 'a3: [i64, string] |x0: 'a0, x1: 'a1, x2: 'a2| x0;
-    let v = never();
+    let mut v = never();
     let s = array::len(v);
     let r = f(v, null, [1]);
     v <- [7];
@@ -13567,7 +13382,7 @@ run!(
     r#"{
     type P<'x, 'y> = [Array<'x>, Array<'y>, null];
     let f = 'a0: P<'a2, 'a1>, 'a1: P<'a3, 'a2>, 'a2: P<'a3, 'a3>, 'a3: [i64, string] |x2: 'a2, x1: 'a1, x0: 'a0| x0;
-    let v: Array<null> = never();
+    let mut v: Array<null> = never();
     let s = array::len(v);
     let r = f([1], null, v);
     v <- [null];
@@ -13580,7 +13395,7 @@ run!(
 // admits it into has the parts, and so does one that holds the other.
 run!(union_bound_one_admitting_member_decides_the_cell, r#"{
     let f = 'a: [(i64, i64), (string, string)] |v: 'a| v;
-    let z = never();
+    let mut z = never();
     let r = f((z, 1));
     z <- "s";
     r
@@ -13590,7 +13405,7 @@ run!(
     union_bound_one_admitting_member_accepts,
     r#"{
     let f = 'a: [(i64, i64), (string, string)] |v: 'a| v;
-    let z = never();
+    let mut z = never();
     let r = f((z, 1));
     z <- 3;
     r.0
@@ -13673,7 +13488,7 @@ run!(
 // bound passes its key down as it does its value.
 run!(reference_bound_reaches_a_writable_referent, r#"{
     let f = 'a: &[i64, null] |v: 'a| v;
-    let z = never();
+    let mut z = never();
     let r = f(&mut z);
     z <- "hello";
     *r
@@ -13683,7 +13498,7 @@ run!(
     reference_bound_writable_referent_accepts,
     r#"{
     let f = 'a: &[i64, null] |v: 'a| v;
-    let z = never();
+    let mut z = never();
     let r = f(&mut z);
     z <- 5;
     *r
@@ -13694,7 +13509,7 @@ run!(
 
 run!(writable_reference_bound_decides_the_referent, r#"{
     let f = 'a: &mut [i64, null] |v: 'a| v;
-    let z = never();
+    let mut z = never();
     let r = f(&mut z);
     z <- "hello";
     *r
@@ -13704,7 +13519,7 @@ run!(
     writable_reference_bound_referent_accepts,
     r#"{
     let f = 'a: &mut [i64, null] |v: 'a| v;
-    let z = never();
+    let mut z = never();
     let r = f(&mut z);
     z <- 5;
     *r
@@ -13715,7 +13530,7 @@ run!(
 
 run!(map_bound_reaches_an_open_key, r#"{
     let f = 'a: Map<[string, i64], [i64, null]> |v: 'a| v;
-    let z = never();
+    let mut z = never();
     let r = f({z => 1});
     z <- 2.5;
     r
@@ -13725,7 +13540,7 @@ run!(
     map_bound_open_key_accepts,
     r#"{
     let f = 'a: Map<[string, i64], [i64, null]> |v: 'a| v;
-    let z = never();
+    let mut z = never();
     let r = f({z => 1});
     z <- "k";
     r{"k"}$
@@ -13739,7 +13554,7 @@ run!(union_bound_two_named_members_refuse_an_undecided_element, r#"{
     type A = Array<i64>;
     type B = Array<string>;
     let f = 'a: [A, B] |v: 'a| v;
-    let z = never();
+    let mut z = never();
     let r = f([z]);
     z <- 2.5;
     r
@@ -13751,7 +13566,7 @@ run!(
     type A = Array<i64>;
     type B = Array<string>;
     let f = 'a: [A, B] |v: 'a| v;
-    let z: i64 = never();
+    let mut z: i64 = never();
     let r = f([z]);
     z <- 7;
     r[0]$
@@ -13762,7 +13577,7 @@ run!(
 run!(union_bound_one_named_member_decides_the_cell, r#"{
     type A = Array<[i64, null]>;
     let f = 'a: [A, null] |v: 'a| v;
-    let z = never();
+    let mut z = never();
     let r = f([z]);
     z <- "s";
     r
@@ -13773,7 +13588,7 @@ run!(
     r#"{
     type A = Array<[i64, null]>;
     let f = 'a: [A, null] |v: 'a| v;
-    let z = never();
+    let mut z = never();
     let r = f([z]);
     z <- 5;
     r[0]$
@@ -13784,7 +13599,7 @@ run!(
 run!(union_bound_a_recursive_name_decides_the_cell, r#"{
     type T = [Array<T>, i64];
     let f = 'a: [T, null] |v: 'a| v;
-    let z = never();
+    let mut z = never();
     let r = f([z]);
     z <- "s";
     r
@@ -13792,7 +13607,7 @@ run!(union_bound_a_recursive_name_decides_the_cell, r#"{
 
 run!(union_bound_two_decided_variable_members_refuse_an_undecided_element, r#"{
     let f = 'a: [Array<i64>, 'b] |w: 'b, v: 'a| v;
-    let z = never();
+    let mut z = never();
     let r = f(["s"], [z]);
     z <- 2.5;
     r
@@ -13800,7 +13615,7 @@ run!(union_bound_two_decided_variable_members_refuse_an_undecided_element, r#"{
 
 run!(union_bound_a_decided_variable_member_leaves_one_taker, r#"{
     let f = 'a: [Array<i64>, 'b] |w: 'b, v: 'a| v;
-    let z = never();
+    let mut z = never();
     let r = f("s", [z]);
     z <- 2.5;
     r
@@ -13810,7 +13625,7 @@ run!(
     union_bound_a_decided_variable_member_accepts,
     r#"{
     let f = 'a: [Array<i64>, 'b] |w: 'b, v: 'a| v;
-    let z = never();
+    let mut z = never();
     let r = f("s", [z]);
     z <- 3;
     r[0]$
@@ -13822,7 +13637,7 @@ run!(
 // after the structural member: the element is the structural member's.
 run!(union_bound_a_variable_member_takes_what_the_structural_member_cannot, r#"{
     let f = 'a: [Array<i64>, 'b] |v: 'a, w: 'b| v;
-    let z = never();
+    let mut z = never();
     let r = f([z], ["s"]);
     z <- "s";
     r
@@ -13832,7 +13647,7 @@ run!(
     union_bound_a_decided_variable_member_takes_no_other_type_refused,
     r#"{
     let f = 'a: [Array<i64>, 'b] |v: 'a, w: 'b| v;
-    let z = never();
+    let mut z = never();
     let r = f([z], ["s"]);
     z <- true;
     r
@@ -13845,7 +13660,7 @@ run!(
     union_bound_an_open_variable_member_structural_taker_accepts,
     r#"{
     let f = 'a: [Array<i64>, 'b] |v: 'a, w: 'b| v;
-    let z = never();
+    let mut z = never();
     let r = f([z], ["s"]);
     z <- 3;
     r[0]$
@@ -13857,7 +13672,7 @@ run!(
     union_bound_an_open_variable_member_takes_a_decided_array,
     r#"{
     let f = 'a: [Array<i64>, 'b] |v: 'a, w: 'b| v;
-    let z: string = never();
+    let mut z: string = never();
     let x = [z];
     let r = f(x, ["s"]);
     z <- "s";
@@ -13881,7 +13696,7 @@ run!(
 // takes it: it widens, unless its own bound holds it to less.
 run!(union_bound_an_open_variable_member_holds_a_bare_undecided_value, r#"{
     let f = 'a: [Array<i64>, 'b], 'b: Array<string> |v: 'a, w: 'b| v;
-    let z = never();
+    let mut z = never();
     let r = f(z, ["s"]);
     z <- [1.5];
     r
@@ -13889,7 +13704,7 @@ run!(union_bound_an_open_variable_member_holds_a_bare_undecided_value, r#"{
 
 run!(union_bound_an_open_variable_member_widens_to_a_bare_undecided_value, r#"{
     let f = 'a: [Array<i64>, 'b] |v: 'a, w: 'b| v;
-    let z = never();
+    let mut z = never();
     let r = f(z, ["s"]);
     z <- [1.5];
     r
@@ -13899,7 +13714,7 @@ run!(
     union_bound_an_open_variable_member_bare_undecided_value_accepts,
     r#"{
     let f = 'a: [Array<i64>, 'b] |v: 'a, w: 'b| v;
-    let z = never();
+    let mut z = never();
     let r = f(z, ["s"]);
     z <- ["x"];
     r[0]$
@@ -13910,7 +13725,7 @@ run!(
 run!(union_bound_an_abstract_member_takes_no_array, r#"{
     type C = Abstract<i64>;
     let f = 'a: [Array<[i64, null]>, C] |v: 'a| v;
-    let z = never();
+    let mut z = never();
     let r = f([z]);
     z <- "s";
     r
@@ -13921,7 +13736,7 @@ run!(union_bound_an_abstract_member_takes_no_array, r#"{
 run!(union_bound_two_abstract_members_refuse_an_undecided_parameter, r#"{
     type B<'p> = Abstract<'p>;
     let f = 'a: [B<i64>, B<string>] |v: 'a| v;
-    let z = never();
+    let mut z = never();
     let r = f(B(z));
     z <- 2.5;
     r.0
@@ -13930,7 +13745,7 @@ run!(union_bound_two_abstract_members_refuse_an_undecided_parameter, r#"{
 run!(abstract_bound_decides_the_parameter, r#"{
     type B<'p> = Abstract<'p>;
     let f = 'a: B<[i64, null]> |v: 'a| v;
-    let z = never();
+    let mut z = never();
     let r = f(B(z));
     z <- "s";
     r.0
@@ -13941,7 +13756,7 @@ run!(
     r#"{
     type B<'p> = Abstract<'p>;
     let f = 'a: B<[i64, null]> |v: 'a| v;
-    let z = never();
+    let mut z = never();
     let r = f(B(z));
     z <- 5;
     r.0
@@ -13952,7 +13767,7 @@ run!(
 // The choice met inside the argument's own check names the binding too.
 run!(union_bound_under_a_constructor_names_the_binding, r#"{
     let f = 'a: Array<[Array<i64>, Array<string>]> |v: 'a| v;
-    let z = never();
+    let mut z = never();
     let r = f([[z]]);
     z <- 2.5;
     r
@@ -13964,9 +13779,9 @@ run!(
     primitive_union_holds_bounded_cell,
     r#"{
     let f = 'a: Number + Singleton |x: 'a| -> 'a x + x;
-    let y = never();
+    let mut y = never();
     let r: [i64, null] = f(y);
-    let z = never();
+    let mut z = never();
     let s: [i64, null, Array<i64>] = f(z);
     y <- 3;
     z <- 4;
@@ -13977,7 +13792,7 @@ run!(
 
 run!(primitive_union_no_bit_holds_bound, r#"{
     let f = 'a: Number + Singleton |x: 'a| -> 'a x + x;
-    let y = never();
+    let mut y = never();
     let r: [string, null] = f(y);
     y <- 3;
     r
@@ -15633,7 +15448,7 @@ run!(
     r#"{
   let g = |x| x;
   let mk = |f| (f, f);
-  let p = (|x: i64| x, |x: string| x);
+  let mut p = (|x: i64| x, |x: string| x);
   p <- mk(g);
   (p.0(1), p.1("s"))
 }"#,
@@ -15646,7 +15461,7 @@ run!(
     r#"{
   let h = {f: |x| x};
   let hh = (h, h);
-  let q: ({f: fn(x: i64) -> i64}, {f: fn(x: string) -> string}) = hh;
+  let mut q: ({f: fn(x: i64) -> i64}, {f: fn(x: string) -> string}) = hh;
   q <- never();
   (q.0.f(1), q.1.f("a"))
 }"#,
@@ -15660,7 +15475,7 @@ run!(
   let h = {f: |x| x};
   let dup = |p| (p, p);
   let hh = dup(h);
-  let q: ({f: fn(x: i64) -> i64}, {f: fn(x: string) -> string}) = hh;
+  let mut q: ({f: fn(x: i64) -> i64}, {f: fn(x: string) -> string}) = hh;
   q <- never();
   (q.0.f(1), q.1.f("a"))
 }"#,
@@ -15672,9 +15487,9 @@ run!(
     written_value_of_two_reads_holds_two_instances,
     r#"{
   let g = |x| x;
-  let p = (|x: i64| x, |x: string| x);
+  let mut p = (|x: i64| x, |x: string| x);
   p <- (g, g);
-  let q: (fn(x: i64) -> i64, fn(x: string) -> string) = (g, g);
+  let mut q: (fn(x: i64) -> i64, fn(x: string) -> string) = (g, g);
   q <- never();
   (p.0(1), p.1("s"), q.0(2), q.1("a"))
 }"#,
@@ -15693,7 +15508,7 @@ run!(
     struct_update_holding_a_written_name_shares_its_type,
     r#"{
   let s = {f: |x| x};
-  let j = s.f;
+  let mut j = s.f;
   let t = {s with f: j};
   let r = (t.f("s"), j(1));
   j <- |x: i64| x + 1;
@@ -15719,7 +15534,7 @@ run!(
     struct_update_over_a_name_written_later_shares_its_type,
     r#"{
   let s = {f: |x| x};
-  let j = never();
+  let mut j = never();
   let t = {s with f: j};
   let r = t.f("s");
   j <- |x: i64| x + 1;
@@ -15733,7 +15548,7 @@ run!(
     chained_struct_update_over_a_name_written_later_shares_its_type,
     r#"{
   let s = {f: |x| x, n: 1};
-  let j = never();
+  let mut j = never();
   let t = {s with n: 2};
   let u = {t with f: j};
   let r = (u.f("s"), u.f(1));
@@ -15748,7 +15563,7 @@ run!(
     seqq_struct_update_over_a_name_written_later_shares_its_type,
     r#"{
   let s = {f: |x| x};
-  let j = never();
+  let mut j = never();
   let t = sys::time::timer(duration:1.ms, false);
   let r = seqq t { let u = {s with f: j}; (u.f("s"), u.f(1)) };
   j <- |x: i64| x + 1;
@@ -15762,7 +15577,7 @@ run!(
     struct_update_over_a_name_written_first_takes_its_type,
     r#"{
   let s = {f: |x| x};
-  let j = never();
+  let mut j = never();
   j <- |x: i64| x + 1;
   let t = {s with f: j};
   t.f("s")
@@ -15775,7 +15590,7 @@ run!(
     struct_update_over_a_declared_name_written_later_runs,
     r#"{
   let s = {f: |x| x};
-  let j: fn(x: i64) -> i64 = never();
+  let mut j: fn(x: i64) -> i64 = never();
   let t = {s with f: j};
   let r = (t.f(2), s.f("s"));
   j <- |x: i64| x + 1;
@@ -15789,7 +15604,7 @@ run!(
     array_of_composites_holding_a_written_name_shares_its_type,
     r#"{
   let s = {f: |x| x};
-  let j = s.f;
+  let mut j = s.f;
   let t = [s, {f: j}];
   j <- |x: i64| x + 1;
   (t[1]$.f("s"), j(1))
@@ -15802,7 +15617,7 @@ run!(
     array_of_composites_holding_a_written_name_runs_at_its_type,
     r#"{
   let s = {f: |x| x};
-  let j = s.f;
+  let mut j = s.f;
   let t = [s, {f: j}];
   j <- never<fn(x: i64) -> i64>();
   (t[1]$.f(2), j(1))
@@ -15815,7 +15630,7 @@ run!(
     list_of_composites_holding_a_written_name_shares_its_type,
     r#"{
   let s = {f: |x| x};
-  let j = s.f;
+  let mut j = s.f;
   let t = [<s, {f: j}>];
   j <- |x: i64| x + 1;
   (list::nth(t, 1)$.f("s"), j(1))
@@ -15828,7 +15643,7 @@ run!(
     map_of_composites_holding_a_written_name_shares_its_type,
     r#"{
   let s = {f: |x| x};
-  let j = s.f;
+  let mut j = s.f;
   let t = {"a" => s, "b" => {f: j}};
   j <- |x: i64| x + 1;
   (t{"b"}$.f("s"), j(1))
@@ -15841,7 +15656,7 @@ run!(
     array_of_tuples_holding_a_written_name_shares_its_type,
     r#"{
   let s = {f: |x| x};
-  let j = s.f;
+  let mut j = s.f;
   let t = [(s.f, 0), (j, 1)];
   j <- |x: i64| x + 1;
   (t[1]$.0("s"), j(1))
@@ -15853,7 +15668,7 @@ run!(
 run!(
     struct_update_holding_a_call_result_shares_its_type,
     r#"{
-  let mk = || { let v = never(); |x| { v <- x; v } };
+  let mk = || { let mut v = never(); |x| { v <- x; v } };
   let s = {f: |x| x, g: |y| y};
   let t = {s with g: mk()};
   (t.g(1), t.g("s"))
@@ -15865,7 +15680,7 @@ run!(
 run!(
     struct_update_over_a_name_of_a_call_result_shares_its_type,
     r#"{
-  let mk = || { let v = never(); |x| { v <- x; x } };
+  let mk = || { let mut v = never(); |x| { v <- x; x } };
   let g0 = mk();
   let s = {f: |x| x, g: |y| y};
   let t = {s with g: g0};
@@ -15878,7 +15693,7 @@ run!(
 run!(
     struct_update_holding_a_call_result_runs_at_its_type,
     r#"{
-  let mk = || { let v = never(); |x| { v <- x; x } };
+  let mk = || { let mut v = never(); |x| { v <- x; x } };
   let s = {f: |x| x, g: |y| y};
   let t = {s with g: mk()};
   let u = {s with g: mk()};
@@ -15891,7 +15706,7 @@ run!(
 run!(
     array_of_composites_holding_a_call_result_shares_its_type,
     r#"{
-  let mk = || { let v = never(); |x| { v <- x; x } };
+  let mk = || { let mut v = never(); |x| { v <- x; x } };
   let s = {f: |x| x};
   let t = [s, {f: mk()}];
   (t[1]$.f(1), t[1]$.f("s"))
@@ -15903,7 +15718,7 @@ run!(
 run!(
     holder_of_an_array_holding_a_call_result_shares_its_type,
     r#"{
-  let mk = || { let v = never(); |x| { v <- x; x } };
+  let mk = || { let mut v = never(); |x| { v <- x; x } };
   let s = {f: |x| x};
   let t = {a: [s, {f: mk()}]};
   (t.a[1]$.f(1), t.a[1]$.f("s"))
@@ -15915,7 +15730,7 @@ run!(
 run!(
     composites_holding_a_call_result_run_at_its_type,
     r#"{
-  let mk = || { let v = never(); |x| { v <- x; x } };
+  let mk = || { let mut v = never(); |x| { v <- x; x } };
   let s = {f: |x| x};
   let t = [s, {f: mk()}];
   let u = {a: [s, {f: mk()}]};
@@ -16385,7 +16200,7 @@ run!(
     a_select_of_a_written_binding_and_a_generic_holder_is_one_type,
     r#"{
   let s = {f: |x| x};
-  let j = s.f;
+  let mut j = s.f;
   let pick = |b| select b { true => s, false => {f: j} };
   j <- |x: i64| x + 1;
   (pick(true).f("s"), pick(false).f(1))
@@ -16779,7 +16594,7 @@ run!(
   let f = 'x: Array<['a, null]> |y: 'x| y;
   let g = 'x: Array<['a, string]> |y: 'x| y;
   let h = 'x: Array<['a, Array<'a>]> |y: 'x| y;
-  let u = never();
+  let mut u = never();
   let r = f([u]);
   u <- 1;
   let n = select f([1])[0]$ { null as _ => 0, i64 as i => i };
@@ -16791,8 +16606,8 @@ run!(
     undecided_elements_under_two_bounds_that_name_each_others_variable,
     r#"{
   let g = 'x: Array<['a, null]>, 'y: Array<['b, string]> |p: 'a, q: 'b, x: 'x, y: 'y| (x, y);
-  let u = never();
-  let v = never();
+  let mut u = never();
+  let mut v = never();
   let r = g(u, v, [v], [u]);
   u <- 1;
   v <- 2;
@@ -16983,8 +16798,8 @@ run!(
     r#"{
   let f = 'x: Array<['a, null]> |y: 'x| y;
   let g = |u, v| f([u, v]);
-  let u = never();
-  let v = never();
+  let mut u = never();
+  let mut v = never();
   let r = f([u, v]);
   u <- 1;
   v <- "s";
@@ -16996,8 +16811,8 @@ run!(
     two_undecided_elements_of_a_bound_widen_its_variable,
     r#"{
   let f = 'x: Array<['a, null]> |y: 'x| y;
-  let u = never();
-  let v = never();
+  let mut u = never();
+  let mut v = never();
   let r = f([u, v]);
   u <- 1;
   v <- "s";
@@ -17010,8 +16825,8 @@ run!(
     two_undecided_elements_under_a_bound_fit_what_decides_its_variable,
     r#"{
   let f = 'x: Array<['a, null]> |y: 'x, z: fn(q: 'a) -> i64| z(y[1]$$);
-  let u = never();
-  let v = never();
+  let mut u = never();
+  let mut v = never();
   let r = f([u, v], |q: i64| q + 1);
   u <- 1;
   v <- 2;
@@ -17023,8 +16838,8 @@ run!(
     two_undecided_elements_under_a_bound_keep_what_decides_its_variable,
     r#"{
   let f = 'x: Array<['a, null]> |y: 'x, z: fn(q: 'a) -> i64| z(y[1]$$);
-  let u = never();
-  let v = never();
+  let mut u = never();
+  let mut v = never();
   let r = f([u, v], |q: i64| q + 1);
   u <- 1;
   v <- "s";
@@ -17514,7 +17329,7 @@ run!(
     r#"{
   type O<'t> = ['t, null];
   let f = 'a3: O<'a4>, 'a4: Array<'a5>, 'a5: [string, i64] |x5: 'a5, x3: 'a3| (x3, x5);
-  let n = never();
+  let mut n = never();
   let r = f(n, ["s"]);
   n <- 1;
   r
@@ -17528,7 +17343,7 @@ run!(
     r#"{
   type O<'t> = ['t, null];
   let f = 'a3: O<'a4>, 'a4: Array<'a5>, 'a5: [string, i64] |x5: 'a5, x3: 'a3| (x3, x5);
-  let n = never();
+  let mut n = never();
   let r = f(n, ["s"]);
   n <- "t";
   r
@@ -17610,7 +17425,7 @@ run!(
   type O<'t> = ['t, null];
   let f = 'a3: O<'a4>, 'a4: [Array<'a5>, Array<O<'a5>>], 'a5: string
     |x3: 'a3, x5: 'a5| x3;
-  let v = never();
+  let mut v = never();
   let r = f(["s"], v);
   v <- 1;
   r
@@ -17660,7 +17475,7 @@ run!(
     undecided_binding_bare_and_in_a_tuple_under_a_union_bound,
     r#"{
   let f = 'x: Array<['a, null]> |y: 'x| y;
-  let u = never();
+  let mut u = never();
   let r = f([u, (u, 1)]);
   u <- 1;
   r
@@ -17915,8 +17730,8 @@ run!(
   type N<'t: Number> = ['t, null];
   type I<'t> = 't;
   let f = 'a: N<I<'b>>, 'b: Number |x0: 'a, x1: 'b, x2: 'b| (x0, x1, x2);
-  let v = never();
-  let w = never();
+  let mut v = never();
+  let mut w = never();
   let r = f(w, w, v);
   let z: i64 = r.0;
   v <- 2;
@@ -18438,7 +18253,7 @@ run!(
     two_array_members_one_cell_under_a_writable_reference_are_told_apart_by_the_other_argument,
     r#"{
   let f = |w: &mut ['a, Array<'b>], y: Array<'b>| { *w <- y; 0 };
-  let n: [Array<i64>, Array<string>] = [1];
+  let mut n: [Array<i64>, Array<string>] = [1];
   let y: Array<i64> = [1];
   f(&mut n, y);
   0
@@ -18451,7 +18266,7 @@ run!(
     two_array_members_one_cell_under_a_writable_reference_refuse_an_element_neither_holds,
     r#"{
   let f = |w: &mut ['a, Array<'b>], y: Array<'b>| { *w <- y; 0 };
-  let n: [Array<i64>, Array<string>] = [1];
+  let mut n: [Array<i64>, Array<string>] = [1];
   let y: Array<bool> = [true];
   f(&mut n, y);
   0
@@ -18521,7 +18336,7 @@ run!(
     a_union_through_a_cell_that_holds_it_is_an_infinite_type,
     r#"{
   let c = true;
-  let b = never();
+  let mut b = never();
   let a = [b];
   b <- select c { true => a, false => null };
   a
@@ -18577,7 +18392,7 @@ run!(
 run!(
     a_function_bound_bounds_a_callback_whatever_its_parameter_is_named,
     r#"{
-  let e = never();
+  let mut e = never();
   let f = 'a: fn(x: i64) -> [i64, null] |g: 'a| g(1)$ + 1;
   let r = f(|y| e);
   e <- "s";
@@ -18591,7 +18406,7 @@ run!(
     a_bound_holding_another_variable_leaves_an_undecided_argument_open,
     r#"{
   let f = 'a: ['b, Array<[i64, null]>] |x: 'a, y: 'b| x;
-  let z = never();
+  let mut z = never();
   let r = f([z], "q");
   z <- 1;
   z + 1
@@ -18770,7 +18585,7 @@ run!(
 // leaves is paid after that `$`.
 run!(
     a_select_waits_for_the_strip_it_looks_into_among_uses_that_reach_each_other,
-    "{ let v1 = 1; let v4 = &mut v1; let v5 = [v4, v4]; \
+    "{ let mut v1 = 1; let v4 = &mut v1; let v5 = [v4, v4]; \
        let v7: [`B(bool), `C, `Nil] = \
          select ((v1 %? select (v1 *? 1) { i64 as n => n, _ => 0 })$, 2) { \
            (100, a) => `B(true), (a, b) => `Nil }; \
@@ -18927,12 +18742,12 @@ run!(
     dynamic_module_private_abstract_sort_order_stable_across_reloads,
     r##"{
     let src = r#"type C = Abstract<i64>; type D = Abstract<i64>; type E = Abstract<i64>; type F = Abstract<i64>; let xs: Array<[C, D, E, F]> = [C(1), D(1), E(1), F(1)]; let v = "[array::sort(xs)]""#;
-    let step = 0;
+    let mut step = 0;
     let st = mod foo dynamic {
         sig { use core; use array; val v: string };
         source step ~ src
     };
-    let seen = [];
+    let mut seen = [];
     seen <- st ~ array::push(seen, foo::v);
     step <- select array::len(seen) { n if n < 4 => n, _ => never() };
     select array::len(seen) {
@@ -18948,7 +18763,7 @@ run!(
     dynamic_module_sig_type_private_rep_reload_names_remedy,
     r#"{
     let src = "type C = Abstract<i64>; type T = Abstract<C>; let mk = |x| T(C(x)); let show = |t: T| t.0.0 + 1";
-    let step = 0;
+    let mut step = 0;
     let st = mod foo dynamic {
         sig { type T; val mk: fn(x: i64) -> T; val show: fn(t: T) -> i64 };
         source step ~ src
@@ -19314,7 +19129,7 @@ run!(
 run!(
     undecided_binding_select_result_through_block,
     r#"{
-    let step = never();
+    let mut step = never();
     step <- select step { s if s < -1 => s, _ => never() };
     let t = select step { 1 => { let tm = step; tm }, _ => false };
     t
@@ -19326,7 +19141,7 @@ run!(
 run!(
     undecided_binding_select_result_direct,
     r#"{
-    let step = never();
+    let mut step = never();
     step <- select step { s if s < -1 => s, _ => never() };
     let t = select step { 1 => step, _ => false };
     t
@@ -19338,7 +19153,7 @@ run!(
 run!(
     undecided_binding_map_key_join_through_block,
     r#"{
-    let step = never();
+    let mut step = never();
     step <- select step { s if s < -1 => s, _ => never() };
     let m = { { let tm = step; tm } => 1, "a" => 2 };
     m
@@ -19350,7 +19165,7 @@ run!(
 run!(
     undecided_binding_map_key_join_direct,
     r#"{
-    let step = never();
+    let mut step = never();
     step <- select step { s if s < -1 => s, _ => never() };
     let m = { step => 1, "a" => 2 };
     m
@@ -19370,7 +19185,7 @@ async fn undecided_binding_join_inferred_types() -> Result<()> {
     let cases = [
         (
             r#"{
-                let step = never();
+                let mut step = never();
                 step <- select step { s if s < -1 => s, _ => never() };
                 let t = select step { 1 => { let tm = step; tm }, _ => false };
                 t
@@ -19379,7 +19194,7 @@ async fn undecided_binding_join_inferred_types() -> Result<()> {
         ),
         (
             r#"{
-                let step = never();
+                let mut step = never();
                 step <- select step { s if s < -1 => s, _ => never() };
                 let t = select step { 1 => step, _ => false };
                 t
@@ -19388,7 +19203,7 @@ async fn undecided_binding_join_inferred_types() -> Result<()> {
         ),
         (
             r#"{
-                let step = never();
+                let mut step = never();
                 step <- select step { s if s < -1 => s, _ => never() };
                 let m = { { let tm = step; tm } => 1, "a" => 2 };
                 m
@@ -19397,7 +19212,7 @@ async fn undecided_binding_join_inferred_types() -> Result<()> {
         ),
         (
             r#"{
-                let step = never();
+                let mut step = never();
                 step <- select step { s if s < -1 => s, _ => never() };
                 let m = { step => 1, "a" => 2 };
                 m
@@ -19406,7 +19221,7 @@ async fn undecided_binding_join_inferred_types() -> Result<()> {
         ),
         (
             r#"{
-                let step: i64 = never();
+                let mut step: i64 = never();
                 step <- select step { s if s < -1 => s, _ => never() };
                 let t = select step { 1 => { let tm = step; tm }, _ => false };
                 t
@@ -19415,7 +19230,7 @@ async fn undecided_binding_join_inferred_types() -> Result<()> {
         ),
         (
             r#"{
-                let step: i64 = never();
+                let mut step: i64 = never();
                 step <- select step { s if s < -1 => s, _ => never() };
                 let m = { { let tm = step; tm } => 1, "a" => 2 };
                 m
@@ -19542,7 +19357,7 @@ run!(
 run!(
     cyclic_struct_with_polymorphic_lambda_terminates,
     r#"{
-    let selected = { x: 0, y: 0 };
+    let mut selected = { x: 0, y: 0 };
     let f = |x: [`A('a, i64), `A(Array<i64>, string)], d: 'a| -> 'a d;
     let handle = |e: `Up| -> `Stop select e {
         e@ `Up => {
@@ -19562,7 +19377,7 @@ run!(
 run!(
     rigid_quantifier_escape_through_helper_refused,
     r#"{
-    let y = never();
+    let mut y = never();
     let k = 'b: 'c, 'c: Any |p: 'b, q: 'c| q;
     let g = (|#d = k, _: i64| d)(0);
     let f = 'a: Any |x| -> 'a (|_: i64| g(y, x))(0);
@@ -19579,7 +19394,7 @@ run!(
 run!(
     covariant_outer_call_discard_keeps_polymorphic_return,
     r#"{
-    let y = never();
+    let mut y = never();
     let k = 'b: 'c, 'c: Any |p: 'b, q: 'c| q;
     let g = (|#d = k, _: i64| d)(0);
     let f = 'a: Any |x| -> 'a {
@@ -19652,7 +19467,7 @@ run!(
     let run = |_: i64| {
         let step = 0;
         let a = never();
-        let n = 0;
+        let mut n = 0;
         let _ = (|_: i64| (|_| &a[{ n <- (|#d = a, _: i64| 0)(0) ~ (|#d = n, _| d)(0) + step; 0 }])(0))(0);
         step ~ count(n)
     };
@@ -19715,8 +19530,8 @@ run!(
 run!(
     late_write_to_outer_array_reaches_copied_lambda_param,
     r#"{
-    let b = [1];
-    let f = |x| { x <- b[0]$; x };
+    let mut b = [1];
+    let f = |x| { let mut m = x; m <- b[0]$; m };
     let r = f(1);
     b <- ["hello"];
     r + 1
@@ -19748,7 +19563,7 @@ run!(
     let t1 = f1("s");
     let f2 = 'a: Any |x| -> 'a { let _ = [y, [x]]; x };
     let t2 = f2("s");
-    let z = never();
+    let mut z = never();
     let f3 = 'a: Any |b: bool, x| -> 'a select b { true => z.a, false => x };
     let t3 = f3(false, "s");
     z <- { a: 42 };
@@ -19762,7 +19577,7 @@ run!(
 run!(
     outer_feeder_replay_refuses_narrower_return_annotation,
     r#"{
-    let y = never();
+    let mut y = never();
     let f = 'a: Any |b: bool, x| -> 'a select b { true => y.a, false => x };
     let _ = f(false, "s");
     y <- { a: 0 };
@@ -19778,7 +19593,7 @@ run!(
 run!(
     late_outer_field_into_declared_rigid_refused,
     r#"{
-    let y = never();
+    let mut y = never();
     let f = 'a: Any || -> 'a throws i64 y.a;
     let t: string = f();
     y <- { a: 0 };
@@ -19814,7 +19629,7 @@ run!(
 run!(
     late_claim_respects_enclosing_scope_level,
     r#"{
-    let y = never();
+    let mut y = never();
     let f = 'a: Any |x| -> 'a {
         let g = |_: i64| {
             let _ = [y, x];
@@ -19870,13 +19685,13 @@ run!(
     fn_union_keeps_distinct_enclosing_scheme_return_cells,
     r#"{
     let g = |x, y| {
-        let f = |_: i64| x;
+        let mut f = |_: i64| x;
         f <- |_: i64| y;
         let h = |_: i64| f;
         h(0)(0)
     };
     let a = (|_: i64| (|_: i64| {
-        let f = |_: i64| 0;
+        let mut f = |_: i64| 0;
         f <- |_: i64| [1, 2, 3];
         (|_: i64| (|_: i64| f)(0))(0)(0)
     })(0))(0);
@@ -19891,7 +19706,7 @@ run!(
 run!(
     negative_extruded_twin_follows_unread_target,
     r#"{
-    let t = |x| [x, x];
+    let mut t = |x| [x, x];
     t <- never();
     (|_: i64| (
         array::flat_map((|_: i64| [1])(0), t),
@@ -19988,8 +19803,8 @@ run!(
     r#"{
     let f = |_: i64| {
         let step = 0;
-        let holder = null;
-        let target = 0;
+        let mut holder = null;
+        let mut target = 0;
         holder <- &mut target;
         let h = holder$;
         *h <- "updated";
@@ -20005,7 +19820,7 @@ run!(
     closing_scheme_param_through_strip_soundness_refused,
     r#"{
     let f = |p| {
-        let x = null;
+        let mut x = null;
         x <- [p];
         let y = x$;
         let _ = y[0]$ + 1;
@@ -20021,7 +19836,7 @@ run!(
     closing_scheme_param_through_strip_valid_accepted,
     r#"{
     let f = |p| {
-        let x = null;
+        let mut x = null;
         x <- [p];
         let y = x$;
         let _ = y[0]$ + 1;
@@ -20094,7 +19909,7 @@ run!(
 run!(
     uncalled_scheme_singleton_with_outer_cell_and_concrete_refused,
     r#"{
-    let x = never();
+    let mut x = never();
     let f = |y: i64| { let z = x; z + { let k = u64:3; k } };
     x <- 1;
     0
@@ -20106,7 +19921,7 @@ run!(
 run!(
     uncalled_polymorphic_scheme_singleton_with_outer_cell_refused,
     r#"{
-    let x = never();
+    let mut x = never();
     let f = |y| { let z = x; z + { let k = u64:3; k } + y };
     x <- 1;
     0
@@ -20118,8 +19933,8 @@ run!(
 run!(
     uncalled_scheme_singleton_with_two_outer_cells_refused,
     r#"{
-    let x = never();
-    let y = never();
+    let mut x = never();
+    let mut y = never();
     let f = |p: i64| { let a = x; let b = y; a + b };
     x <- i64:1;
     y <- u64:2;
@@ -20146,7 +19961,7 @@ run!(
 run!(
     top_level_fn_vars_do_not_collapse_in_union,
     r#"{
-    let h = never();
+    let mut h = never();
     let g = select false { true => |x| x, false => |x| { h <- x; x } };
     let s: string = h;
     let _ = g(1);
@@ -20438,7 +20253,7 @@ run!(
 run!(
     unannotated_list_binding_waits_for_pending_select_element,
     r#"{
-    let y = never();
+    let mut y = never();
     let x = str::parse("52")$;
     let a: i64 = x;
     y <- x;
@@ -20507,7 +20322,7 @@ run!(
     r#"{
     let f = 'a: Singleton |x: 'a, y: 'a| x;
     let a: Array<i64> = [1];
-    let y = never();
+    let mut y = never();
     let x = str::parse("""[1, "a"]""")$;
     let n: Array<[i64, string]> = x;
     y <- x;
@@ -20517,10 +20332,10 @@ run!(
 );
 
 run!(
-    written_formal_byref_in_discarded_stmt_preserves_value_on_wake,
+    written_formal_byref_in_discarded_stmt_refused,
     r#"{
     let s = array::iter([0, 1, 4, 2, 3]);
-    let inp = 0;
+    let mut inp = 0;
     inp <- select s { 1 => s ~ 100, _ => never() };
     let awake = select s { 1 | 4 => false, _ => true };
     let g = |a| { let x = a; `U8(&mut a); x };
@@ -20530,14 +20345,15 @@ run!(
     };
     select s { 3 => s ~ inner.0 * 1000 + inner.1, _ => never() }
 }"#,
-    is(Value::I64(100))
+    refused("function parameters are immutable");
+    FuseExpect::None
 );
 
 run!(
-    written_formal_in_collection_callback_preserves_value_on_wake,
+    written_formal_in_collection_callback_refused,
     r#"{
     let s = array::iter([0, 1, 4, 2, 3]);
-    let inp = 0;
+    let mut inp = 0;
     inp <- select s { 1 => s ~ 100, _ => never() };
     let awake = select s { 1 | 4 => false, _ => true };
     let inner = select awake {
@@ -20546,13 +20362,14 @@ run!(
     };
     select s { 3 => s ~ inner.0 * 1000 + inner.1, _ => never() }
 }"#,
-    is(Value::I64(100))
+    refused("function parameters are immutable");
+    FuseExpect::None
 );
 
 run!(
     unannotated_capture_of_ref_to_written_array_element_before_write,
     r#"{
-    let a = [10, 20];
+    let mut a = [10, 20];
     let r = &a[1];
     let seen = array::group(*({ let tm_f = |#tm_d = r, tm_x: i64| tm_d; tm_f(0) }), |n, _| n == 2);
     a <- [0, null];
@@ -20564,7 +20381,7 @@ run!(
 run!(
     unannotated_capture_of_ref_to_written_array_element_after_write,
     r#"{
-    let a = [10, 20];
+    let mut a = [10, 20];
     let r = &a[1];
     a <- [0, null];
     let seen = array::group(*({ let tm_f = |#tm_d = r, tm_x: i64| tm_d; tm_f(0) }), |n, _| n == 2);
@@ -20576,7 +20393,7 @@ run!(
 run!(
     generic_capture_refuses_ref_to_written_array_element_before_write,
     r#"{
-    let a = [10, 20];
+    let mut a = [10, 20];
     let r = &a[1];
     let f = 'c: Any |#d = r, y: 'c| (*d, y);
     a <- [0, null];
@@ -20589,7 +20406,7 @@ run!(
 run!(
     generic_capture_refuses_ref_to_written_array_element_after_write,
     r#"{
-    let a = [10, 20];
+    let mut a = [10, 20];
     let r = &a[1];
     a <- [0, null];
     let f = 'c: Any |#d = r, y: 'c| (*d, y);

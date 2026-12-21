@@ -7,4 +7,4 @@
 // FnType::held_at refused the choice. The two bounds differ only in
 // cells nothing has decided: the settle makes those one cell and the
 // payload one array.
-{ type B<'p> = Abstract<'p>; let pair = |a, b: B<'q>| { let c = B([never()]); a <- c }; let x = B([]); pair(x, x) }
+{ type B<'p> = Abstract<'p>; let pair = |a, b: B<'q>| { let mut cur = a; let c = B([never()]); cur <- c }; let x = B([]); pair(x, x) }

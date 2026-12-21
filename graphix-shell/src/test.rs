@@ -25,8 +25,8 @@ fn reset_message_names_the_exceeded_budget() {
     assert!(reset_message(StopCause::Activations).contains("GRAPHIX_ACTIVATION_BUDGET"));
 }
 
-/// Clearing the displayed output before compiling the next line releases
-/// static calls held by that output so its callee can be rebound.
+/// An immutable `let` binding refuses `<-` even after displayed output is
+/// cleared; a `let mut` binding accepts `<-` across inputs.
 #[tokio::test(flavor = "multi_thread")]
 async fn dropping_displayed_output_before_compile_releases_fixed_callee() {
     let mut shell = ShellBuilder::default()
@@ -43,13 +43,15 @@ async fn dropping_displayed_output_before_compile_releases_fixed_callee() {
     let refused = gx
         .compile("g <- |x: i64| -> i64 x + 100".into())
         .await
-        .expect_err("rebind must be refused while static call display is live");
-    assert!(format!("{refused:#}").contains("fixed function"), "{refused:#}");
+        .expect_err("rebind of immutable binding must be refused");
+    assert!(format!("{refused:#}").contains("not declared `mut`"), "{refused:#}");
     output.clear().await;
+    let _mdef = gx.compile("let mut mg = |x: i64| -> i64 x + 1".into()).await.unwrap();
+    let _mdisp = gx.compile("mg(5)".into()).await.unwrap();
     let _rebind = gx
-        .compile("g <- |x: i64| -> i64 x + 100".into())
+        .compile("mg <- |x: i64| -> i64 x + 100".into())
         .await
-        .expect("clearing displayed output must release its fixed callee");
+        .expect("let mut binding accepts rebind across inputs");
 }
 
 /// `--warm` of a program the cache keeps no entry for fails, before

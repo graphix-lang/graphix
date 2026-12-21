@@ -6,10 +6,10 @@ use super::{
 };
 use crate::{
     Apply, ApplyView, BindId, BindMode, CFlag, CompileCtx, ExecCtx, LambdaId,
-    LambdaInstanceId, Node, NodeView, Refs, Scope, TagValue, TypArc, TypSlice, dbgenv,
+    LambdaInstanceId, Node, NodeView, Refs, Scope, TagValue, TypArc, dbgenv,
     env::Lexical,
     explain::{Because, Explain},
-    expr::{self, Arg, At, Expr, ExprId, Origin},
+    expr::{self, Arg, Expr, ExprId, Origin},
     fusion::{
         self,
         emit::{BodyCx, CompiledExpr, adapt_call_result},
@@ -33,7 +33,6 @@ use enumflags2::BitFlags;
 use netidx_core::pack::{Pack, PackError};
 use parking_lot::Mutex;
 use poolshark::local::LPooled;
-use smallvec::SmallVec;
 use std::{mem, sync::Arc as SArc};
 use triomphe::Arc;
 
@@ -120,42 +119,6 @@ impl GXLambda {
             pat.ids(&mut |id| cx.param(id))
         }
         cx.explain(&self.body, out)
-    }
-}
-
-/// `site`, the signature an instance is built at, with each parameter its
-/// body writes at the type its definition's check settled, as the names a
-/// parameter's pattern binds are. A site may pass less than the parameter
-/// takes, and a parameter nothing writes holds only what its site passes;
-/// one the body writes holds what is written too.
-fn written_formals(
-    ctx: &CompileCtx,
-    site: TypArc<FnType>,
-    def: &FnType,
-    types: &InstanceTypes,
-    argspec: &[Arg],
-    body: &Expr,
-) -> TypArc<FnType> {
-    if site.args.len() != def.args.len() || site.args.len() != argspec.len() {
-        return site;
-    }
-    let mut args: Option<LPooled<Vec<FnArgType>>> = None;
-    let written = types.tables.table.written(argspec, body);
-    for (i, _) in written.iter().enumerate().filter(|(_, written)| **written) {
-        let settled = types.instance_of(&def.args[i].typ);
-        // a site whose type holds the definition's passes all of it
-        if site.args[i].typ.contains(&ctx.env, &settled).unwrap_or(false) {
-            continue;
-        }
-        let args = args.get_or_insert_with(|| site.args.iter().cloned().collect());
-        args[i].typ = settled
-    }
-    match args {
-        None => site,
-        Some(mut args) => TypArc::new(FnType {
-            args: TypSlice::from_iter(args.drain(..)),
-            ..(*site).clone()
-        }),
     }
 }
 
@@ -570,12 +533,6 @@ impl GXLambda {
                 (typing, res?)
             }
         };
-        let typ = match (&types, &typing) {
-            (Some(types), Typing::Substituted(_, def)) => {
-                written_formals(ctx, typ, def, types, &argspec, &body)
-            }
-            (_, _) => typ,
-        };
         // what a type the body writes names: the instance's variables,
         // under the definition's names
         let written = match (&types, &typing) {
@@ -585,26 +542,7 @@ impl GXLambda {
             _ => written_tvars(&typ, None),
         };
         let own = typ.clone();
-        let written_params = crate::node::writes::written_formal_names(&argspec, &body);
-        let build = |ctx: &mut CompileCtx, argpats: &[StructPatternNode]| {
-            if !written_params.is_empty() {
-                for pat in argpats {
-                    let mut targets: SmallVec<[BindId; 4]> = SmallVec::new();
-                    pat.ids(&mut |id| {
-                        if ctx
-                            .env
-                            .by_id
-                            .get(&id)
-                            .is_some_and(|b| written_params.contains(&b.name))
-                        {
-                            targets.push(id);
-                        }
-                    });
-                    for id in targets {
-                        ctx.mark_connect_target(id).at(&body)?;
-                    }
-                }
-            }
+        let build = |ctx: &mut CompileCtx, _argpats: &[StructPatternNode]| {
             let outer = ctx.body.as_mut().map(|b| {
                 let around = &b.around;
                 let declared = match written.is_empty() {
@@ -743,6 +681,8 @@ impl GXLambda {
                     let parts = pattern.by_bounds(ctx)?;
                     crate::node::pattern::destructure(ctx, parts, &atyp.typ, a.pos.0)?;
                 }
+                pattern
+                    .ids(&mut |id| ctx.env.mark_binder(id, crate::env::Binder::Formal));
                 argpats.push(pattern);
                 continue;
             }
@@ -755,6 +695,7 @@ impl GXLambda {
                 a.pos.0,
                 origin.clone(),
             )?;
+            pattern.ids(&mut |id| ctx.env.mark_binder(id, crate::env::Binder::Formal));
             argpats.push(pattern);
         }
         let mut p = profile::phase(Phase::InstanceGraph);

@@ -26,7 +26,7 @@ net::publish("/local/graphix/data_table_calculated/r2/B", rv());
 
 let raw_tbl = net::list_table("/local/graphix/data_table_calculated")$;
 
-let data: Map<string, Map<string, i64>> = {};
+let mut data: Map<string, Map<string, i64>> = {};
 
 // Append a virtual `sum` column to the resolver-derived table. The
 // bare strings from `sys::net::list_table` continue to mean "Netidx-

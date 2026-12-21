@@ -12,7 +12,7 @@ let wsize = 64;
 let path = "/local/bench/stream/price";
 let t0 = sys::time::now(0);
 let seed = cast<i64>(t0)$;
-let idx = 0;
+let mut idx = 0;
 let tick_out = {
   let x = (seed + idx * 1103515245 + 12345) % 1000;
   100.0 + cast<f64>(x)$ / 10.0

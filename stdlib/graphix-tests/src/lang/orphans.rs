@@ -33,7 +33,7 @@ async fn slot_bindings_settle(mode: Mode, decls: &str, body: &str) -> Result<()>
         "{{
             {decls}
             let live_bindings = |n: i64| -> i64 'test_live_bindings;
-            let n = 0;
+            let mut n = 0;
             n <- select n {{ k if k < 1200 => k + 1, _ => never() }};
             let src = select (n / 3) % 2 {{ 0 => [1, 2, 3, 4, 5, 6, 7, 8], _ => [] }};
             let out = array::map(src, |k| {{ {body} }});
@@ -73,8 +73,8 @@ async fn mirror_cell_cycles_over_live_binding_are_collected(mode: Mode) -> Resul
     let code = r#"{
         type Node = {me: [&Node, null], data: Array<i64>};
         let live_bindings = |n: i64| -> i64 'test_live_bindings;
-        let x: Node = {me: null, data: []};
-        let n = 0;
+        let mut x: Node = {me: null, data: []};
+        let mut n = 0;
         n <- select n { k if k < 1200 => k + 1, _ => never() };
         let phase = uniq((n / 3) % 2);
         let src = select phase { 0 => [1, 2], _ => [] };
@@ -130,7 +130,7 @@ async fn self_referencing_values_in_deleted_slots_are_collected(
     slot_bindings_settle(
         mode,
         "type Node = {me: [&Node, null], data: Array<i64>};",
-        "let x: Node = {me: null, data: []};
+        "let mut x: Node = {me: null, data: []};
          x <- {me: &x, data: [k, k]};
          k",
     )
@@ -148,14 +148,14 @@ modes!(
 run!(
     a_saved_recursive_closure_outlives_its_slot,
     r#"{
-        let n = 0;
+        let mut n = 0;
         n <- select n { k if k < 8 => k + 1, _ => never() };
         let src = select n { k if k < 2 => [10], _ => [] };
         let gs = array::map(
             src,
             |k| { let rec f = |i: i64| -> i64 select i { 0 => 0, i => k + f(i - 1) }; f }
         );
-        let saved: fn(x: i64) -> i64 = never();
+        let mut saved: fn(x: i64) -> i64 = never();
         saved <- gs[0]$;
         select n { k if k >= 6 => saved(k), _ => never() }
     }"#,
@@ -166,15 +166,15 @@ run!(
     a_saved_reference_into_a_self_referencing_value_outlives_its_slot,
     r#"{
         type Node = {me: [&Node, null], data: i64};
-        let n = 0;
+        let mut n = 0;
         n <- select n { k if k < 8 => k + 1, _ => never() };
         let src = select n { k if k < 2 => [10], _ => [] };
         let rs = array::map(src, |k| {
-            let x: Node = {me: null, data: 0};
+            let mut x: Node = {me: null, data: 0};
             x <- {me: &x, data: k};
             &x
         });
-        let saved: [&Node, null] = null;
+        let mut saved: [&Node, null] = null;
         saved <- rs[0]$;
         select n { k if k >= 6 => select saved { null => -1, r => (*r).data + k }, _ => never() }
     }"#,
@@ -184,15 +184,15 @@ run!(
 run!(
     a_saved_closure_writing_through_a_captured_reference_outlives_its_slot,
     r#"{
-        let n = 0;
+        let mut n = 0;
         n <- select n { k if k < 8 => k + 1, _ => never() };
         let src = select n { k if k < 2 => [10], _ => [] };
         let gs = array::map(src, |k| {
-            let v = k;
+            let mut v = k;
             let p = &mut v;
             |x: i64| -> i64 { *p <- x; *p + k }
         });
-        let saved: fn(x: i64) -> i64 = never();
+        let mut saved: fn(x: i64) -> i64 = never();
         saved <- gs[0]$;
         let r = select n { k if k >= 4 => saved(k), _ => never() };
         select n { 6 => r, _ => never() }
@@ -204,7 +204,7 @@ async fn self_referencing_maps_in_deleted_slots_are_collected(mode: Mode) -> Res
     slot_bindings_settle(
         mode,
         "type Node = {me: Map<string, &Node>, data: Array<i64>};",
-        "let x: Node = {me: {}, data: []};
+        "let mut x: Node = {me: {}, data: []};
          x <- {me: {\"self\" => &x}, data: [k, k]};
          k",
     )
@@ -218,7 +218,7 @@ modes!(self_referencing_maps_in_deleted_slots_are_collected);
 run!(
     deselected_mutual_recursion_with_default_reenters_cleanly,
     r#"{
-        let n = 0;
+        let mut n = 0;
         n <- select n { k if k < 6 => k + 1, _ => never() };
         let depth = select n { 0 => 3, 1 => 0, 2 => 3, 3 => 0, 4 => 3, _ => 0 };
         let rec f = |k: i64| -> i64 {
@@ -226,7 +226,7 @@ run!(
             select k { 0 => 0, m => g(m - 1) }
         };
         let v = f(depth);
-        let acc = 0;
+        let mut acc = 0;
         acc <- v ~ acc + v;
         select n { 5 => acc, _ => never() }
     }"#,

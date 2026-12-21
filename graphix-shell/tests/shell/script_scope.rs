@@ -114,7 +114,7 @@ fn a_root_duplicate_names_the_top_level() {
 /// other name agree whether they stand before or after `mod m`.
 #[test]
 fn a_module_writes_a_holder_through_package() {
-    let holder = "let s = {f: |x| x};\nlet (a, b) = (s, s);\nlet w = b.f(\"w\");\n";
+    let holder = "let s = {f: |x| x};\nlet mut (a, b) = (s, s);\nlet w = b.f(\"w\");\n";
     let reads = "let z = b.f(\"z\");\n";
     let write = "never<{f: fn(x: i64) -> i64}>();\n";
     for after in [false, true] {
@@ -147,7 +147,7 @@ fn a_module_writes_a_holder_through_package() {
 /// is refused.
 #[test]
 fn a_holder_written_through_self_or_its_package_path() {
-    let holder = "let s = {f: |x| x};\nlet (a, b) = (s, s);\nlet w = b.f(\"w\");\n";
+    let holder = "let s = {f: |x| x};\nlet mut (a, b) = (s, s);\nlet w = b.f(\"w\");\n";
     let reads = "let z = b.f(\"z\");\n";
     let write = "never<{f: fn(x: i64) -> i64}>();\n";
     let main = format!("mod p;\n{EXIT}println(p::out)\n");
@@ -220,7 +220,7 @@ fn a_write_through_a_package_alias_names_the_modules_let() {
 /// at one type runs. Cross-module writes through `super::` are refused.
 #[test]
 fn a_function_body_s_write_makes_its_let_one_instance() {
-    let holder = "let s = {f: |x| x};\nlet j = s.f;\n";
+    let holder = "let s = {f: |x| x};\nlet mut j = s.f;\n";
     let shows = format!("{EXIT}println((j(1), g(1)))\n");
     for (case, write) in [("self", "self::j"), ("package", "package::j")] {
         let main = format!(
@@ -234,7 +234,7 @@ fn a_function_body_s_write_makes_its_let_one_instance() {
     );
     accepted("nested glob", &main, &[], "(2, 1)");
     let main = format!(
-        "let f = |x| x;\n{{ use array::*; let g = |v: i64| {{ f <- |x: i64| x + 1; v }}; \
+        "let mut f = |x| x;\n{{ use array::*; let g = |v: i64| {{ f <- |x: i64| x + 1; v }}; \
          println(g(1)) }};\n{EXIT}println(f(1))\n"
     );
     accepted("nested glob over a lambda", &main, &[], "2");

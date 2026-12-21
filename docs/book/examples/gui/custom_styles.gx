@@ -57,9 +57,9 @@ let theme = `Custom(stylesheet(
   )
 ));
 
-let name = "";
-let volume = 50.0;
-let dark_mode = true;
+let mut name = "";
+let mut volume = 50.0;
+let mut dark_mode = true;
 
 [&window(
   #icon: &icon::icon,

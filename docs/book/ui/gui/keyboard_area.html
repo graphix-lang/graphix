@@ -205,8 +205,8 @@ a click outside takes focus away. Until the first click it hears no keys.</p>
 };
 mod icon;
 
-let last_key = "None";
-let mod_name = "None";
+let mut last_key = "None";
+let mut mod_name = "None";
 
 [&amp;window(
     #icon: &amp;icon::icon,

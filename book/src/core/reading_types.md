@@ -162,7 +162,7 @@ let v = *r;
 
 ```graphix
 let set = |r: &mut i64, v: i64| *r <- v;
-let x = 0;
+let mut x = 0;
 // x becomes 1
 set(&mut x, 1)
 ```

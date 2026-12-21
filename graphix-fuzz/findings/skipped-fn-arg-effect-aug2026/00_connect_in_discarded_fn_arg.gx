@@ -9,4 +9,4 @@
 // so the node-walk runs it. Both engines now spin (capped) — a `<-`
 // spinner is a live reactive effect, value discarded or not.
 // aug28b aieka divergence_000000.
-{let f = |a, b| true; f({let x = i64:0; x <- x; str::len}, true)}
+{let f = |a, b| true; f({let mut x = i64:0; x <- x; str::len}, true)}

@@ -26,7 +26,7 @@ let arr = |xs: Array<'a>| array::len(xs);
 let def_concrete = |#d = 1, x: i64| d + x;
 let add1 = |x| x + 1;
 let sel = |x| select x { `A => 1, `B => 2 };
-let sink_val: bool = false;
+let mut sink_val: bool = false;
 let sink = |v| { sink_val <- v; null };
 let any_arg = |x: Any| x;
 let i = |x: i64| -> i64 x;
@@ -251,7 +251,7 @@ async fn a_deleted_writer_leaves_no_store_entry() -> Result<()> {
     gx.wait_idle().await?;
     let s0 = gx.env_stats().await?.store_len;
     for _ in 0..5 {
-        let e = gx.compile(literal!("{ let x = 0; x <- x + 1; x }")).await?;
+        let e = gx.compile(literal!("{ let mut x = 0; x <- x + 1; x }")).await?;
         tokio::time::sleep(Duration::from_millis(20)).await;
         drop(e);
     }

@@ -198,8 +198,8 @@ val mouse_area: fn(
 };
 mod icon;
 
-let status = "Move the mouse over the box";
-let position = "---";
+let mut status = "Move the mouse over the box";
+let mut position = "---";
 
 [&amp;window(
     #icon: &amp;icon::icon,

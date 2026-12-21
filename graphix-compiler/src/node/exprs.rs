@@ -1,8 +1,7 @@
 use super::{
-    Child, Held, VarRead, WakeBit, bind, callsite,
+    Child, Held, VarRead, WakeBit, bind,
     compiler::{self, compile},
-    coretraits, dense_gate, gather, generic_target, lambda, place, read_var_by, solving,
-    typed_by_row,
+    coretraits, dense_gate, gather, lambda, place, read_var_by, solving, typed_by_row,
     write_mismatch::write_mismatch,
 };
 use crate::{
@@ -26,14 +25,13 @@ use crate::{
         nodes::{NodeTag, decode_node, decode_nodes, encode_nodes, put_tag},
     },
     typ::{
-        AmbiguousMember, CastInput, TVal, TVar, Type, TypeMismatch, Unnamed, bounds,
+        AmbiguousMember, CastInput, TVal, Type, TypeMismatch, Unnamed, bounds,
         tvar::{BoundAt, current_level},
     },
     wrap,
 };
-use ahash::AHashMap;
 use anyhow::{Result, anyhow, bail};
-use compact_str::CompactString;
+use compact_str::{CompactString, format_compact};
 use enumflags2::BitFlags;
 use netidx_core::pack::{Pack, PackError};
 use netidx_value::{Typ, Value};
@@ -209,6 +207,13 @@ fn target_pos(spec: &Expr) -> crate::SourcePosition {
     }
 }
 
+fn bind_display_name(bind: &env::Bind) -> CompactString {
+    match graphix_types::expr::seq::written_name(&bind.name) {
+        Some(p) => format_compact!("{p}"),
+        None => CompactString::from(bind.name.as_str()),
+    }
+}
+
 /// Whether a binding declared in `bind.scope` may be written directly
 /// (via `<-` or `&mut`) from `scope`: only within the same module.
 pub(crate) fn check_same_module_write(
@@ -239,11 +244,52 @@ pub(crate) fn check_same_module_write(
             s
         }
     };
+    let name = bind_display_name(bind);
     bail!(
-        "cannot {what} `{}`: it belongs to {owner_desc}, not this module; \
-         export a `&mut` reference or a setter function to allow writes from outside",
-        bind.name
+        "cannot {what} `{name}`: it belongs to {owner_desc}, not this module; \
+         export a `&mut` reference or a setter function to allow writes from outside"
     )
+}
+
+/// Whether `bind` may be written directly (via `<-` or `&mut`) from `scope`:
+/// it must belong to this module and be declared `let mut`.
+pub(crate) fn check_mutable_write(
+    bind: &env::Bind,
+    scope: &Scope,
+    by_ref: bool,
+) -> Result<()> {
+    check_same_module_write(bind, scope, by_ref)?;
+    if bind.mutable {
+        return Ok(());
+    }
+    let what = match by_ref {
+        true => "take a writable reference (&mut) to",
+        false => "write",
+    };
+    let name = bind_display_name(bind);
+    match &bind.binder {
+        Some(env::Binder::Formal) => bail!(
+            "cannot {what} `{name}`: function parameters are immutable; \
+             copy it into a `let mut` binding first"
+        ),
+        Some(env::Binder::SelectPattern(_)) => bail!(
+            "cannot {what} `{name}`: select pattern bindings are immutable; \
+             copy it into a `let mut` binding first"
+        ),
+        Some(env::Binder::Catch) => {
+            bail!("cannot {what} `{name}`: catch bindings are immutable")
+        }
+        Some(env::Binder::Rec) => {
+            bail!("cannot {what} `{name}`: recursive bindings are immutable")
+        }
+        Some(env::Binder::Referent) => {
+            bail!("cannot {what} `{name}`: binding is not declared `mut`")
+        }
+        Some(env::Binder::LetPattern) | None => bail!(
+            "cannot {what} `{name}`: binding is not declared `mut`; \
+             declare it with `let mut`"
+        ),
+    }
 }
 
 impl Connect {
@@ -285,15 +331,9 @@ impl Connect {
             });
         }
         if let Some(bind) = ctx.env.by_id.get(&id) {
-            check_same_module_write(bind, scope, false).map_err(|e| e.at(&spec))?;
+            check_mutable_write(bind, scope, false).map_err(|e| e.at(&spec))?;
         }
-        // a `<-` target is never a static call target
-        ctx.mark_connect_target(id).map_err(|e| e.at(&spec))?;
-        let mut node = compile(ctx, flags, value.clone(), scope, top_id)?;
-        // a generalized binding names what is written to it
-        if ctx.env.poly_binds.contains(&id) {
-            bind::name_value(&mut node);
-        }
+        let node = compile(ctx, flags, value.clone(), scope, top_id)?;
         Ok(Self::with(spec, node, id))
     }
 }
@@ -1395,112 +1435,44 @@ impl Connect {
             None => bail!("BUG missing bind {:?}", self.id),
             Some(bind) => bind,
         };
-        // a binding generalized before the write holds what is written
-        // as its every instance: a copy of its type, the variables rigid
-        let generic = ctx.env.poly_binds.contains(&self.id);
-        // a read of a generic name writes the scheme it names: a copy of
-        // the scheme is held to the binding, as a lambda's is, never the
-        // read's own instance
-        let scheme = generic.then(|| bind::read_scheme(&ctx.env, &self.node)).flatten();
-        let mut copies: LPooled<AHashMap<usize, TVar>> = LPooled::take();
-        let written = &bounds::instantiate_through(
-            scheme.as_ref().unwrap_or(self.node.typ()),
-            current_level(),
-            &mut copies,
-        );
-        let held = match generic {
-            true => {
-                let mut own: LPooled<AHashMap<usize, TVar>> = LPooled::take();
-                let held =
-                    bounds::instantiate_through(&bind.typ, current_level(), &mut own);
-                copies.extend(own.drain());
-                held
-            }
-            false => bind.typ.clone(),
-        };
-        let mark = solving(|s| s.mark());
-        let (held_check, rigid_group) = match generic {
-            true => held.skolemize_open(current_level()),
-            false => (held.clone(), None),
-        };
-        let contain = |t: &Type| {
-            t.check_contains(&ctx.env, written).map_err(|e| {
-                match e.downcast_ref::<TypeMismatch>() {
-                    Some(_) if generic => format_with_flags(
+        let written = &bounds::instantiate(self.node.typ(), current_level());
+        let held = &bind.typ;
+        let checked = held.check_contains(&ctx.env, written).map_err(|e| {
+            match e.downcast_ref::<TypeMismatch>() {
+                None => match e.downcast_ref::<AmbiguousMember>() {
+                    Some(a) if !crate::is_lowered(&bind.name) => format_with_flags(
                         PrintFlag::DerefTVars | PrintFlag::ReplacePrims,
                         || {
-                            let (name, hint) = generic_target(&ctx.env, bind);
                             anyhow!(
-                                "{name} is {}, a generic binding, so what is written to \
-                                 it must be as general, and {written} is not{hint}",
-                                bind.typ
+                                "{} is {held}: {}; declare {}'s type where it \
+                                     is bound ({})",
+                                bind.name,
+                                a.fact(),
+                                bind.name,
+                                BoundAt(bind, Some(&self.spec.ori))
                             )
                         },
                     ),
-                    None => match e.downcast_ref::<AmbiguousMember>() {
-                        Some(a) if !crate::is_lowered(&bind.name) => format_with_flags(
-                            PrintFlag::DerefTVars | PrintFlag::ReplacePrims,
-                            || {
-                                anyhow!(
-                                    "{} is {held}: {}; declare {}'s type where it \
-                                         is bound ({})",
-                                    bind.name,
-                                    a.fact(),
-                                    bind.name,
-                                    BoundAt(bind, Some(&self.spec.ori))
-                                )
-                            },
-                        ),
-                        _ => e,
-                    },
-                    // a write a lowering built has no declaration to point
-                    // at, and a refusal of parts of the two is told as it is,
-                    // unless it is of what an earlier input settled
-                    Some(m)
-                        if !crate::is_lowered(&bind.name)
-                            && (m.refuses(t, written)
-                                || bind.typ.fill_settled(written).is_some()) =>
-                    {
-                        let mut refs = Refs::without_callees();
-                        self.node.refs(&mut refs);
-                        let mut reads = false;
-                        refs.with_refs(|id| reads |= id == self.id);
-                        write_mismatch(&ctx.env, bind, written, reads, &self.spec.ori)
-                    }
                     _ => e,
+                },
+                // a write a lowering built has no declaration to point
+                // at, and a refusal of parts of the two is told as it is,
+                // unless it is of what an earlier input settled
+                Some(m)
+                    if !crate::is_lowered(&bind.name)
+                        && (m.refuses(held, written)
+                            || bind.typ.fill_settled(written).is_some()) =>
+                {
+                    let mut refs = Refs::without_callees();
+                    self.node.refs(&mut refs);
+                    let mut reads = false;
+                    refs.with_refs(|id| reads |= id == self.id);
+                    write_mismatch(&ctx.env, bind, written, reads, &self.spec.ori)
                 }
-            })
-        };
-        let checked = wrap!(self, contain(&held_check));
-        let carried_out = rigid_group.as_ref().is_some_and(|(gid, _)| {
-            callsite::carried_out(*gid, self.node.typ()).is_some()
+                _ => e,
+            }
         });
-        if let Some((gid, vars)) = rigid_group {
-            solving(|s| {
-                s.flush_rigid_sinks(gid, &vars);
-                s.unskolemize_since(mark, gid, &vars, &[self.node.typ()]);
-            });
-        }
-        checked?;
-        // as general as the binding: the written value may not carry one of
-        // its variables into the environment, as a function's parameter would
-        if generic && carried_out {
-            return format_with_flags(PrintFlag::DerefTVars | PrintFlag::ReplacePrims, || {
-                let (name, hint) = generic_target(&ctx.env, bind);
-                Err(anyhow!(
-                    "{name} is {}, a generic binding, so what is written to it must be as \
-                     general, and {written} is not: it holds a type variable of the code \
-                     around the write{hint}",
-                    bind.typ,
-                ))
-            })
-            .map_err(|e| e.at(&self.spec));
-        }
-        // the two copies of a generic comparison are its own, and nothing
-        // outside reaches them once it holds: no value is of their types
-        if generic {
-            solving(|s| copies.values().for_each(|v| s.own(v)))
-        }
+        wrap!(self, checked)?;
         Ok(())
     }
 }

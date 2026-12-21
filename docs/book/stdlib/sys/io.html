@@ -187,7 +187,7 @@ a read of no bytes (<code>read(s, u64:0)</code>) is never mistaken for it.</p>
 
 let f = sys::fs::open("/etc/hosts", `Read)?;
 let line = Lines::lines(f)?;
-let n = 0;
+let mut n = 0;
 n &lt;- select line { `Eof =&gt; never(), string as _ =&gt; line ~ n + 1 };
 select line { e@ `Eof =&gt; println(e ~ "[n] lines"), string as _ =&gt; never() }
 </code></pre>
@@ -299,12 +299,12 @@ trait Read {
     /// where it had ended already.
     val read_exact: fn(self, n: u64) -&gt; Result&lt;[bytes, `Eof], IOError&gt; = |s, n| {
         // a new request, a new stream or a new n, starts over
-        let want: u64 = (s, n) ~ n;
+        let mut want: u64 = (s, n) ~ n;
         // the chunks keyed by arrival, joined once at the end: appending
         // each to a buffer would copy everything read so far
-        let chunks: Map&lt;u64, bytes&gt; = (s, n) ~ {};
-        let count: u64 = (s, n) ~ u64:0;
-        let got: u64 = (s, n) ~ u64:0;
+        let mut chunks: Map&lt;u64, bytes&gt; = (s, n) ~ {};
+        let mut count: u64 = (s, n) ~ u64:0;
+        let mut got: u64 = (s, n) ~ u64:0;
         let slot = &amp;mut chunks{count};
         let chunk = read(s, want);
         let r = select chunk {
@@ -338,10 +338,10 @@ trait Read {
     /// stream that never ends (a socket the peer holds open) never
     /// produces.
     val read_all: fn(self) -&gt; Result&lt;bytes, IOError&gt; = |s| {
-        let want: u64 = u64:65536;
+        let mut want: u64 = u64:65536;
         // keyed by arrival and joined once: see `read_exact`
-        let chunks: Map&lt;u64, bytes&gt; = s ~ {};
-        let count: u64 = s ~ u64:0;
+        let mut chunks: Map&lt;u64, bytes&gt; = s ~ {};
+        let mut count: u64 = s ~ u64:0;
         let slot = &amp;mut chunks{count};
         let chunk = read(s, want);
         let r = select chunk {
@@ -448,7 +448,7 @@ trait Write {
 
     /// Write all the bytes, looping until complete.
     val write_exact: fn(self, data: bytes) -&gt; Result&lt;null, IOError&gt; = |s, data| {
-        let rest: bytes = (s, data) ~ data;
+        let mut rest: bytes = (s, data) ~ data;
         let written = write(s, rest);
         let r = select written {
             error as e =&gt; e,

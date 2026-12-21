@@ -315,7 +315,7 @@ let layout = column(
 <pre><code class="language-graphix">use gui::{window, column::column, container::container, menu, text::text};
 mod icon;
 
-let status = "Right-click anywhere";
+let mut status = "Right-click anywhere";
 
 let items = [
     menu::action(

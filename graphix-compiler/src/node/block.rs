@@ -325,35 +325,16 @@ impl Block {
         declared: Option<ModPath>,
         exprs: &Arc<[Expr]>,
     ) -> Result<Node> {
-        let (children, catches) = compile_block_children(
-            ctx,
-            flags,
-            scope,
-            top_id,
-            module,
-            exprs.iter(),
-            true,
-        )?;
+        let (children, catches) =
+            compile_block_children(ctx, flags, scope, top_id, module, exprs.iter())?;
         Ok(Self::with(module, declared, spec, children, catches, Runs::default()))
     }
-}
-
-/// A module's top block's path below its package root, which its
-/// statements' `self::` writes name; `None` for any other block.
-pub(crate) fn block_top(ctx: &CompileCtx, scope: &Scope) -> Option<CompactString> {
-    let lexical: &str = &scope.lexical;
-    (crate::mod_root(lexical) == lexical).then(|| {
-        let below = &lexical[ctx.env.package_root(lexical).len()..];
-        CompactString::from(below.trim_start_matches('/'))
-    })
 }
 
 /// Compile a statement list: each `catch(e) expr` child compiles
 /// through [`error::Catch::compile`], which advances the dynamic scope
 /// for all subsequent siblings. Returns the children in syntactic order
-/// plus the catch indices. The lets something writes are found among the
-/// list's own statements where `own_writers`, else the caller entered the
-/// statements its lets are visible to ([`BlockWrites::enter`]).
+/// plus the catch indices.
 pub(crate) fn compile_block_children<'a>(
     ctx: &mut CompileCtx,
     flags: BitFlags<CFlag>,
@@ -361,7 +342,6 @@ pub(crate) fn compile_block_children<'a>(
     top_id: ExprId,
     module: bool,
     exprs: impl Iterator<Item = &'a Expr>,
-    own_writers: bool,
 ) -> Result<(Box<[Node]>, Box<[usize]>)> {
     let exprs: SmallVec<[&'a Expr; 32]> = exprs.collect();
     // pre-register the block's `mod` names so resolution is independent
@@ -426,10 +406,6 @@ pub(crate) fn compile_block_children<'a>(
     let mut scope = scope.clone();
     let mut children: LPooled<Vec<Node>> = LPooled::take();
     let mut catches: LPooled<Vec<usize>> = LPooled::take();
-    if own_writers {
-        let top = block_top(ctx, &scope);
-        ctx.written.enter(&exprs, top);
-    }
     let statement = |ctx: &mut CompileCtx, scope: &Scope, i: usize, e: &Expr| {
         let at = StmtAt::Block { value: !module && i + 1 == n, last: i + 1 == n };
         let boundary = prune::Prune::boundary(ctx);
@@ -499,9 +475,6 @@ pub(crate) fn compile_block_children<'a>(
             Ok::<_, anyhow::Error>(())
         })
     });
-    if own_writers {
-        ctx.written.exit();
-    }
     if declares_types {
         ctx.block_typedefs.pop();
     }

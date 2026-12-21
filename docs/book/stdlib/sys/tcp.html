@@ -225,7 +225,7 @@ lines.</p>
 use sys::tcp::TcpStream;
 
 let handler = |c: TcpStream| {
-    let n = 0;
+    let mut n = 0;
     seqq let line = Lines::lines(c)$ {
         n &lt;- n + 1;
         select line {

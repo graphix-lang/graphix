@@ -7,8 +7,8 @@ use gui::{
 };
 mod icon;
 
-let status = "Move the mouse over the box";
-let position = "---";
+let mut status = "Move the mouse over the box";
+let mut position = "---";
 
 [&window(
     #icon: &icon::icon,

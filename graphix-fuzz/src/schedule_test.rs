@@ -62,8 +62,8 @@ fn decls_follow_first_appearance() {
     let d = s.decls();
     assert_eq!(
         d,
-        "let b: f64 = f64:0.0;\nb <- never(f64:0.0);\n\
-         let a: i64 = i64:0;\na <- never(i64:0);\n"
+        "let mut b: f64 = f64:0.0;\nb <- never(f64:0.0);\n\
+         let mut a: i64 = i64:0;\na <- never(i64:0);\n"
     );
 }
 

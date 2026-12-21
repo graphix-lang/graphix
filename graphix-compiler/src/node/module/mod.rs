@@ -502,13 +502,8 @@ impl Module {
         ctx.with_restored_mut(env, |ctx| {
             nodes.iter_mut().for_each(|n| n.unregister(ctx))
         });
-        // what the replaced body binds statically, and what it writes,
-        // go with it
-        let mut holders = Refs::holders();
-        nodes.iter().for_each(|n| n.refs(&mut holders));
         let vars = proxy.iter().filter(|p| p.private_inner).map(|p| p.inner).collect();
-        let _aside =
-            StaticCallees::set_aside(&ctx.static_callees, holders.take_holders(), vars);
+        let _aside = StaticCallees::set_aside(&ctx.static_callees, vars);
         // `names` is a global registry: a recompile must scrub the
         // previous source's imports or they accumulate
 
@@ -626,15 +621,11 @@ impl Module {
         let allow_builtins = matches!(self.body, Body::Static { .. });
         let mut filled: LPooled<Vec<ExprId>> = LPooled::take();
         let mut vals: LPooled<Vec<(ExprId, ArcStr, Type)>> = LPooled::take();
-        let refs: LPooled<Vec<&Expr>> = exprs.iter().collect();
-        let top = crate::node::block_top(ctx, &self.scope);
-        let written = crate::node::written_lets(&refs, top);
         let declared = declare_vals(
             &self.sig,
             exprs,
             Some(&ctx.env),
             allow_builtins,
-            |id, name| written.contains(&(id, CompactString::new(name))),
             |t| matches!(t, Type::Ref(tr) if ctx.env.trait_of_ref(tr).is_some()),
             |name, parsed| {
                 let t = match self
@@ -689,7 +680,6 @@ impl Module {
                 self.top_id,
                 true,
                 exprs.iter(),
-                true,
             )
         });
         let (nodes, catches) = match compiled {

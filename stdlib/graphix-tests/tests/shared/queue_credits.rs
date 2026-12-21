@@ -3,15 +3,15 @@ use graphix_package_core::{run, testing::FuseExpect};
 use netidx_value::Value;
 
 run!(queuefn_banks_idle_permits, r#"{
-    let phase = 0;
+    let mut phase = 0;
     phase <- select phase { n if n < 6 => n + 1, _ => never() };
     let trigger = select phase { n if n < 6 => n, _ => never() };
-    let depth = 0;
+    let mut depth = 0;
     let q = queuefn(#clock: trigger, #count: &mut depth, |x: i64| -> i64 x);
-    let call = 0;
+    let mut call = 0;
     call <- select (phase, call) { (6, n) if n < 7 => n + 1, _ => never() };
     let r = q(select call { 0 => never(), n => n });
-    let answers: Array<i64> = [];
+    let mut answers: Array<i64> = [];
     answers <- r ~ array::push(answers, r);
     sys::time::after_idle(duration:10.ms, (answers, depth, phase))
 }"#, |v: Result<&Value>| match v {

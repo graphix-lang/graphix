@@ -819,22 +819,22 @@ fn entry_snapshot(pos: SourcePosition, pc: &str, input: &str) -> Expr {
 }
 
 fn let_bind(pos: SourcePosition, name: &str, typ: Option<Type>, value: Expr) -> Expr {
-    ExprKind::Bind(Arc::new(BindExpr {
-        rec: false,
-        pattern: StructurePattern::Bind(Name::from(name)),
-        typ,
-        value,
-    }))
-    .to_expr(pos)
+    let_pat(pos, false, StructurePattern::Bind(Name::from(name)), typ, value)
+}
+
+fn let_mut_bind(pos: SourcePosition, name: &str, typ: Option<Type>, value: Expr) -> Expr {
+    let_pat(pos, true, StructurePattern::Bind(Name::from(name)), typ, value)
 }
 
 fn let_pat(
     pos: SourcePosition,
+    mutable: bool,
     pattern: StructurePattern,
     typ: Option<Type>,
     value: Expr,
 ) -> Expr {
-    ExprKind::Bind(Arc::new(BindExpr { rec: false, pattern, typ, value })).to_expr(pos)
+    ExprKind::Bind(Arc::new(BindExpr { rec: false, mutable, pattern, typ, value }))
+        .to_expr(pos)
 }
 
 fn connect(pos: SourcePosition, name: &str, value: Expr) -> Expr {

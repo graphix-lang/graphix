@@ -242,7 +242,7 @@ run!(
     json_read_typed_by_another_writer_of_its_variable_is_refused,
     r##"{
     type L = [`X(i64)];
-    let out = never();
+    let mut out = never();
     let g = |z: i64| {
         type L = [`Nil, `Cons(i64, L)];
         let f = |#d = { let b: [`Y, `Z(L)] = never(); out <- b; 0 }, x: i64| d + x;
@@ -306,9 +306,9 @@ run!(
     let c: B<R<i64>> = B(1);
     let t = B(1);
     let q = { let w: B<[`Nil, `Cons(i64, R<i64>)]> = t; 1 };
-    let v = B(1);
+    let mut v = B(1);
     v <- never<B<[`Nil, `Cons(i64, R<i64>)]>>();
-    let a: B<[`Nil, `Cons(i64, R<i64>)]> = B(1);
+    let mut a: B<[`Nil, `Cons(i64, R<i64>)]> = B(1);
     a <- never<B<[`Nil, `Cons(i64, R<i64>)]>>();
     let o = {
         type R<'a> = [`X('a)];
@@ -399,7 +399,7 @@ run!(
 run!(
     a_reload_declares_its_own_block_type,
     r#"{
-    let k = 0;
+    let mut k = 0;
     k <- select k { 0 => 1, _ => never() };
     let status = mod foo dynamic {
         sig { use core; val y: string };

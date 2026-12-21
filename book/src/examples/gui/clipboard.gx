@@ -7,8 +7,8 @@ use gui::{
 };
 mod icon;
 
-let content = "Hello, clipboard!";
-let pasted = "";
+let mut content = "Hello, clipboard!";
+let mut pasted = "";
 
 let col = column(
     #spacing: &15.0,

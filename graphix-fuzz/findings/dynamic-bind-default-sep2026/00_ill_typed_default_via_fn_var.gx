@@ -4,4 +4,4 @@
 // runtime bind, and that bind failing panicked the runtime. The bind
 // now logs and bottoms the site, and the definition checks its
 // defaults: both engines refuse at compile.
-{let h = |#bar: i64 = |i| i, baz| bar + baz; let f: fn(x: i64) -> i64 = never(); f <- h; f(i64:1)}
+{let h = |#bar: i64 = |i| i, baz| bar + baz; let mut f: fn(x: i64) -> i64 = never(); f <- h; f(i64:1)}

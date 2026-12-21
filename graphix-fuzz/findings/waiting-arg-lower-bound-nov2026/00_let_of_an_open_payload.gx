@@ -10,4 +10,4 @@
 // refused. A copy above a lower bound is now left to the relation that
 // follows the wait (TVar::rejoin), which refuses it: "'a: i64 does not
 // contain [string, i64]: `v` is undecided at this call; annotate `v`".
-{ type B<'p> = Abstract<'p>; let t = sys::time::timer(duration:10.ms, false); let x = B(1); let y = B(t ~ x.0); x <- y; y <- B(t ~ "a"); let v = x.0; let seen = []; seen <- array::window(#n: 3, [10, 20, 30], v); select array::len(seen) { 3 => seen, _ => never() } }
+{ type B<'p> = Abstract<'p>; let t = sys::time::timer(duration:10.ms, false); let mut x = B(1); let mut y = B(t ~ x.0); x <- y; y <- B(t ~ "a"); let v = x.0; let mut seen = []; seen <- array::window(#n: 3, [10, 20, 30], v); select array::len(seen) { 3 => seen, _ => never() } }

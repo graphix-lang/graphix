@@ -152,13 +152,13 @@ pub(crate) fn gen_await_twin_faulty(rng: &mut Rng, fault: Fault) -> String {
         .join(", ");
     let code = format!(
         "{{
-  let c = 0;
+  let mut c = 0;
   c <- select c < {end} {{ true => c + 1, false => never() }};
-  let ev = never<i64>();
+  let mut ev = never<i64>();
   ev <- select c {{ {stream}_ => never() }};
   let t = select c {{ {triggers}_ => never() }};
   let got = seq t {{ {body}[{vals}] }};
-  let runs: Array<Array<i64>> = [];
+  let mut runs: Array<Array<i64>> = [];
   runs <- got ~ array::push(runs, got);
   let said: Array<Array<i64>> = [{said}];
   select c {{

@@ -5,7 +5,7 @@ use tui::{
   paragraph::paragraph
 };
 
-let focused = 0;
+let mut focused = 0;
 let num_widgets = 3;
 
 let handle = |e: Event| on_press(e, |k| on k {

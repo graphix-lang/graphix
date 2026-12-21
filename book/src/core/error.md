@@ -38,7 +38,7 @@ expression. Read its binder to react to arriving errors, and connect
 the result to state your program reads:
 
 ```graphix,fragment
-let error_display: [null, string] = null;
+let mut error_display: [null, string] = null;
 let x = {
     catch(e) error_display <- "[e]";
     calc(in0)

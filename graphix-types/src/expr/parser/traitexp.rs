@@ -221,7 +221,7 @@ pub(super) fn impl_decl(i: &mut Input) -> R<ImplExpr> {
             None => alone = Comments::of(below.iter().cloned()),
         }
     }
-    let simple = |m: &Expr| matches!(&m.kind, ExprKind::Bind(b) if matches!(b.pattern, StructurePattern::Bind(_)));
+    let simple = |m: &Expr| matches!(&m.kind, ExprKind::Bind(b) if !b.mutable && matches!(b.pattern, StructurePattern::Bind(_)));
     if !ms.iter().all(simple) {
         return Err(i.refuse(end, "an impl body holds only `let name = ..` methods"));
     }

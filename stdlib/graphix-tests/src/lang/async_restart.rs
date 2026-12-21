@@ -22,7 +22,7 @@ async fn seq_timers(mode: Mode) -> Result<()> {
         // machine
         let code = format!(
             r#"{{
-                let go = sys::time::timer(duration:150.ms, false)?;
+                let mut go = sys::time::timer(duration:150.ms, false)?;
                 let out = seq go {{
                     let reply = {expr};
                     {check}
@@ -50,7 +50,7 @@ async fn seq_iterators(mode: Mode) -> Result<()> {
     ] {
         let code = format!(
             r#"{{
-                let step = 0;
+                let mut step = 0;
                 step <- select step {{ s if s < 20 => s + 1, _ => never() }};
                 let go = select step {{ 1 | 10 => step, _ => never() }};
                 seq go {{ let reply = {expr}; {result} }}
@@ -76,7 +76,7 @@ async fn seq_composed_iterators(mode: Mode) -> Result<()> {
     ] {
         let code = format!(
             r#"{{
-                let step = 0;
+                let mut step = 0;
                 step <- select step {{ s if s < 35 => s + 1, _ => never() }};
                 let go = select step {{ 1 | 15 | 30 => step, _ => never() }};
                 seq go {{ let reply = {expr}; reply }}
@@ -99,7 +99,7 @@ async fn seq_io(mode: Mode) -> Result<()> {
     // machine, and the program ends by itself, so a slow read loses nothing
     let code = format!(
         r#"{{
-            let go = count(sys::time::timer(duration:10.ms, false)?);
+            let mut go = count(sys::time::timer(duration:10.ms, false)?);
             let out = seq go {{
                 let reply = sys::fs::read_all("{path}/[go]")?;
                 reply
@@ -119,8 +119,8 @@ async fn seq_io(mode: Mode) -> Result<()> {
 // it, so no timer races another.
 async fn select_restarts_timer(mode: Mode) -> Result<()> {
     let code = r#"{
-        let tick = 1;
-        let issued = never<i64>();
+        let mut tick = 1;
+        let mut issued = never<i64>();
         tick <- select tick {
             1 => issued ~ 2,
             2 => sys::time::after_idle(duration:30.ms, tick ~ 3),
@@ -145,7 +145,7 @@ async fn select_restarts_timer(mode: Mode) -> Result<()> {
 async fn select_aborts_slept_call(mode: Mode) -> Result<()> {
     let code = r#"{
         let tick = count(sys::time::timer(duration:100.ms, 4)?);
-        let issued = never<i64>();
+        let mut issued = never<i64>();
         select tick {
             1 | 4 => select sys::time::after_idle(duration:250.ms, tick) {
                 reply => issued <- reply
@@ -168,7 +168,7 @@ async fn wake_resumes_an_idle_wait(mode: Mode) -> Result<()> {
         let tick = count(sys::time::timer(duration:100.ms, 4)?);
         let v = 7;
         let is_on = select tick { 1 | 4 => true, _ => false };
-        let issued = never<i64>();
+        let mut issued = never<i64>();
         select is_on {
             true => select sys::time::after_idle(duration:250.ms, once(is_on) ~ v) {
                 reply => issued <- reply
@@ -198,8 +198,8 @@ async fn sleep_aborts_a_call_in_flight(mode: Mode) -> Result<()> {
                     #kill_on_drop: true,
                     "/bin/sh"
                 ))$;
-                let is_on = true;
-                let issued = never<bool>();
+                let mut is_on = true;
+                let mut issued = never<bool>();
                 select is_on {{
                     true => select sys::process::wait(child.proc) {{
                         error as _ => never(),
@@ -234,7 +234,7 @@ async fn seq_network(mode: Mode) -> Result<()> {
                     #spec: {{n: {{default: 0, doc: "value"}}}},
                     #f: |args: {{n: i64}}| args.n
                 );
-                let go = 1;
+                let mut go = 1;
                 let out = seq go {{ let reply: i64 = {expr}; reply }};
                 go <- select out {{ 1 => out ~ 2, _ => never() }};
                 out
@@ -251,12 +251,12 @@ async fn seq_network(mode: Mode) -> Result<()> {
 // before it ends the wait.
 async fn live_timer_keeps_value(mode: Mode) -> Result<()> {
     let code = r#"{
-        let tick = 1;
-        let wait = duration:30.ms;
+        let mut tick = 1;
+        let mut wait = duration:30.ms;
         let ready = sys::time::after_idle(wait, tick);
         tick <- select ready { 1 => ready + 1, _ => never() };
         wait <- select ready { 1 => ready ~ duration:1.h, _ => never() };
-        let probe = never();
+        let mut probe = never();
         probe <- select tick { 2 => tick, _ => never() };
         wait <- probe ~ duration:10.ms;
         probe ~ ready
@@ -280,7 +280,7 @@ async fn line_reader_rewake(mode: Mode) -> Result<()> {
         ))?;
         let stream = opt::ok_or(child.stdout, `NoStdout)?;
         let tick = count(sys::time::timer(child ~ duration:200.ms, 3)?);
-        let active = true;
+        let mut active = true;
         active <- select tick { 1 => false, 2 => true, _ => never() };
         select active {
             true => select Lines::lines(stream)? { `Eof => never(), l => l },
@@ -318,11 +318,11 @@ async fn wake_keeps_a_calls_result(mode: Mode) -> Result<()> {
     let code = format!(
         r#"{{
             let path = "{path}";
-            let is_on = true;
+            let mut is_on = true;
             let r = select is_on {{ true => count(sys::fs::is_file(path)$), false => never() }};
-            let n = 0;
+            let mut n = 0;
             n <- r ~ n + 1;
-            let t = 0;
+            let mut t = 0;
             t <- select is_on {{
                 false => select t {{ x if x < 3 => x + 1, _ => never() }},
                 true => never()
@@ -341,7 +341,7 @@ async fn wake_keeps_a_calls_result(mode: Mode) -> Result<()> {
 // take keeps its count across the sleep: it took its one value before.
 async fn wake_keeps_a_standing_count(mode: Mode) -> Result<()> {
     let code = r#"{
-        let n = 0;
+        let mut n = 0;
         n <- select n { k if k < 7 => k + 1, _ => never() };
         let in0 = select n { 3 | 4 => true, _ => false };
         let k = 1;
@@ -355,7 +355,7 @@ async fn wake_keeps_a_standing_count(mode: Mode) -> Result<()> {
 // A woken count resumes: it counts on from its pre-sleep total.
 async fn wake_resumes_a_count(mode: Mode) -> Result<()> {
     let code = r#"{
-        let n = 0;
+        let mut n = 0;
         n <- select n { k if k < 5 => k + 1, _ => never() };
         let in0 = select n { 2 | 3 => 0, _ => 1 };
         select in0 { 0 => -1, _ => count(n) }
@@ -371,10 +371,10 @@ async fn wake_resumes_a_count(mode: Mode) -> Result<()> {
 async fn woken_event_state_blanks_until_the_next_event(mode: Mode) -> Result<()> {
     let code = r#"{
         let interval = duration:10.ms;
-        let is_on = true;
+        let mut is_on = true;
         let c = select is_on { true => count(sys::time::timer(interval, 4)?), false => never() };
         is_on <- select c { 2 => false, _ => never() };
-        let t = 0;
+        let mut t = 0;
         t <- select is_on {
             false => select t { x if x < 3 => x + 1, _ => never() },
             true => never()
@@ -401,11 +401,11 @@ async fn wake_resumes_standing_timers(mode: Mode) -> Result<()> {
                 let interval = duration:10.ms;
                 let once = false;
                 let seven = 7;
-                let is_on = true;
+                let mut is_on = true;
                 let r = select is_on {{ true => {expr}, false => never() }};
-                let n = 0;
+                let mut n = 0;
                 n <- r ~ n + 1;
-                let t = 0;
+                let mut t = 0;
                 t <- select is_on {{
                     false => select t {{ x if x < 3 => x + 1, _ => never() }},
                     true => never()
@@ -434,9 +434,9 @@ async fn wake_resumes_quietly(mode: Mode) -> Result<()> {
     ] {
         let code = format!(
             r#"{{
-                let n = 0;
+                let mut n = 0;
                 n <- select n {{ k if k < 6 => k + 1, _ => never() }};
-                let x = 5;
+                let mut x = 5;
                 x <- select n {{ 0 => 6, 4 => 7, _ => never() }};
                 let in0 = select n {{ 2 | 3 => 0, _ => 1 }};
                 select in0 {{ 0 => -1, _ => {expr} }}
@@ -455,7 +455,7 @@ async fn entry_over_a_standing_error_raises_nothing(mode: Mode) -> Result<()> {
     let code = r#"{
         let s = array::iter([1, 2, 1, 2]);
         let t = "x";
-        let raised = 0;
+        let mut raised = 0;
         let out = {
             catch(x) raised <- x ~ raised + 1;
             select s { 1 => cast<i64>(t)? + 1, _ => 0 }
@@ -475,8 +475,8 @@ async fn entry_through_a_callee_raises_and_writes_nothing(mode: Mode) -> Result<
         let s = array::iter([1, 2, 1, 2]);
         let t = "x";
         let n = 7;
-        let raised = 0;
-        let log: Array<i64> = [];
+        let mut raised = 0;
+        let mut log: Array<i64> = [];
         let g = |v: string| cast<i64>(v)? + 1;
         let bump = |e: i64| { log <- [e]; 1 };
         let out = {
@@ -494,7 +494,7 @@ async fn entry_through_a_callee_raises_and_writes_nothing(mode: Mode) -> Result<
 // A range waits for a late bound instead of refusing it.
 async fn range_over_a_late_bound(mode: Mode) -> Result<()> {
     let code = r#"{
-        let late = never();
+        let mut late = never();
         late <- 3;
         range(0, late)
     }"#;
@@ -507,7 +507,7 @@ async fn range_over_a_late_bound(mode: Mode) -> Result<()> {
 // sleep: the re-entry emits nothing it delivered before.
 async fn iter_reentry_emits_no_old_element(mode: Mode) -> Result<()> {
     let code = r#"{
-        let is_on = true;
+        let mut is_on = true;
         let out = select is_on { true => array::iter([10, 11, 12, 13]), false => -1 };
         is_on <- select out { 11 => false, -1 => true, _ => never() };
         out
@@ -522,10 +522,10 @@ async fn iter_reentry_emits_no_old_element(mode: Mode) -> Result<()> {
 // consecutive cycles, and the window is far wider than any stall between them.
 async fn throttle_holds_across_a_sleep(mode: Mode) -> Result<()> {
     let code = r#"{
-        let n = 0;
+        let mut n = 0;
         n <- select n { k if k < 3 => k + 1, _ => never() };
         let off = select n { 3 => true, _ => never() };
-        let is_on = true;
+        let mut is_on = true;
         is_on <- off ~ false;
         is_on <- sys::time::after_idle(duration:4.s, off) ~ true;
         select is_on { true => throttle(#rate: duration:3.s, n), false => never() }

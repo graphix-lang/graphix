@@ -20,7 +20,7 @@
 {
     type C = Abstract<i64>;
     let g = |n: i64| -> i64 (select n / 0 { m => C(m) }).0;
-    let v = g(1);
+    let mut v = g(1);
     v <- 1;
     v
 }

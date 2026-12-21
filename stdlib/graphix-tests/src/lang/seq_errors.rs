@@ -4,7 +4,7 @@ use graphix_package_core::testing::{Mode, as_i64s};
 use netidx_value::{ValArray, Value};
 
 const CLOCK: &str = r#"
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 60 => n + 1, _ => never() };
 "#;
 
@@ -29,8 +29,8 @@ async fn continuations(mode: Mode) -> Result<()> {
             // later write or error moves it again
             let code = format!(
                 r#"{{
-                    let n = 0;
-                    let errors = 0;
+                    let mut n = 0;
+                    let mut errors = 0;
                     let bad = |v| {{ error(`Oops)?; v }};
                     let delayed = |v| {{
                         let t = sys::time::after_idle(duration:5.ms, v);
@@ -39,7 +39,7 @@ async fn continuations(mode: Mode) -> Result<()> {
                     }};
                     catch(e) errors <- e ~ errors + 1;
                     {form} {{ {body} }};
-                    let after = 0;
+                    let mut after = 0;
                     after <- select (errors, after) {{
                         (0, _) => never(),
                         (_, a) if a < 30 => a + 1,
@@ -70,7 +70,7 @@ async fn final_output(mode: Mode) -> Result<()> {
         ] {
             let code = format!(
                 r#"{{
-                    let n = 0;
+                    let mut n = 0;
                     let bad = |v| {{ error(`Oops)?; v }};
                     catch(e) println(e ~ "caught");
                     {form} {{ {body} }}
@@ -190,7 +190,7 @@ async fn nested_sequence_in_try(mode: Mode) -> Result<()> {
     for inner in ["seq", "seqq"] {
         let code = format!(
             r#"{{
-                let step = 0;
+                let mut step = 0;
                 step <- select step {{ s if s < 20 => s + 1, _ => never() }};
                 let go = select step {{ 1 | 10 => step, _ => never() }};
                 seq go {{
@@ -340,7 +340,7 @@ async fn multiple_errors_after_sleep(mode: Mode) -> Result<()> {
         let code = format!(
             r#"{{
                 let request = count(sys::time::timer(duration:80.ms, 5)?);
-                let done = never<i64>();
+                let mut done = never<i64>();
                 catch(e) println("caught [(e.0).error]");
                 select request {{
                     1 | 3 | 5 => {{
@@ -480,7 +480,7 @@ async fn slept_catch_in_flight(mode: Mode) -> Result<()> {
     for form in ["seq", "seqq"] {
         let code = format!(
             r#"{{
-                let x = 0;
+                let mut x = 0;
                 let f = |k: i64| select x {{
                     0 => {{
                         catch(e) println("caught [(e.0).error]");
@@ -505,16 +505,16 @@ async fn slept_catch_in_flight(mode: Mode) -> Result<()> {
 // FRESH_BOTTOM) while a later sibling's nested catch drains across cycles.
 async fn passed_sibling_survives_nested_catch_drain(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { n if n < 12 => n + 1, _ => never() };
         let t = select step { 1 => 1, _ => never() };
-        let x = 0;
+        let mut x = 0;
         x <- select step { 3 => 10, _ => never() };
         seqq t {
             until live(step) > 5;
             {
                 let f = |_: i64| {
-                    let log: Array<i64> = [];
+                    let mut log: Array<i64> = [];
                     let out = {
                         catch(err) log <- err ~ array::push(log, select (err.0).error { `Bad(n) => n });
                         array::map([1, 2, 3, 4, 5, 6, 7, 8, 9], |v| {
@@ -538,7 +538,7 @@ async fn passed_sibling_survives_nested_catch_drain(mode: Mode) -> Result<()> {
 // catch drained wakes via late_pollers once the last nested error is handled.
 async fn owed_earlier_sibling_wakes_when_nested_catch_drains(mode: Mode) -> Result<()> {
     let code = r#"{
-        let step = 0;
+        let mut step = 0;
         step <- select step { 0 => 1, _ => never() };
         let go = select step { 0 => 1, _ => never() };
         seq go {

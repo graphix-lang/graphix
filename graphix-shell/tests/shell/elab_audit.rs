@@ -51,8 +51,8 @@ fn an_instance_returning_the_sites_union_narrows_nothing() {
     let program = "type B<'p> = Abstract<'p>;\n\
                    let t = sys::time::timer(duration:10.ms, false);\n\
                    let go = |t| {\n\
-                     let x = never();\n\
-                     let b = B([x]);\n\
+                     let mut x = never();\n\
+                     let mut b = B([x]);\n\
                      b <- B(x);\n\
                      let v = b.0;\n\
                      x <- t ~ 1;\n\

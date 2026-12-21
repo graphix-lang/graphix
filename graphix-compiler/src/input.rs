@@ -9,10 +9,9 @@ use crate::{
     stack,
     typ::{self, Type},
 };
-use ahash::AHashMap;
 use anyhow::{Result, bail};
 use arcstr::ArcStr;
-use compact_str::{CompactString, format_compact};
+use compact_str::format_compact;
 use log::info;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
@@ -946,14 +945,11 @@ pub fn compile_script(
                 let scratch = script_scratch_env(&ctx.env, scope, sig);
                 let mut filled: LPooled<Vec<ExprId>> = LPooled::take();
                 let mut vals: LPooled<Vec<(ExprId, ArcStr, Type)>> = LPooled::take();
-                let refs: LPooled<Vec<&Expr>> = exprs.iter().collect();
-                let written = node::written_lets(&refs, node::block_top(ctx, scope));
                 let res = expr::declared::declare_vals(
                     sig,
                     exprs,
                     Some(&scratch),
                     !flags.contains(CFlag::NoBuiltins),
-                    |id, name| written.contains(&(id, CompactString::new(name))),
                     |t| script_may_be_trait(&scratch, sig, t),
                     |_, parsed| {
                         Ok(parsed.scope_refs_named(&scope.lexical, &mut LPooled::take()))
@@ -1245,15 +1241,4 @@ fn abandon_stmt(
         ctx.drop_deferred();
     });
     e
-}
-
-/// Whether `t` holds a generic cell, a variable of a function it holds that
-/// a read copies.
-pub(crate) fn holds_generic(t: &Type) -> bool {
-    if t.has_scheme() {
-        return true;
-    }
-    let mut cells: LPooled<AHashMap<usize, typ::TVar>> = LPooled::take();
-    t.reached_cells(&mut cells);
-    cells.values().any(|tv| tv.level().is_generic())
 }

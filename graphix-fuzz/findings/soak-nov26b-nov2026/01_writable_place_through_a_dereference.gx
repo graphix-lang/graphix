@@ -4,4 +4,4 @@
 // dereference writes through the reference: what `*r` reads is written back
 // whole, so the place is held to the referent's type. "type mismatch i64
 // does not contain string".
-{ let a = [10, 20]; let r: [null, &mut Array<i64>] = &mut a; let s = &mut (*r$)[0]; *s <- "kiwi"; a }
+{ let mut a = [10, 20]; let r: [null, &mut Array<i64>] = &mut a; let s = &mut (*r$)[0]; *s <- "kiwi"; a }

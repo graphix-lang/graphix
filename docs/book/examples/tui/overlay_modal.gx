@@ -6,7 +6,7 @@ use tui::{
   paragraph::paragraph
 };
 
-let open = false;
+let mut open = false;
 
 let handle_base = |e: Event| on_press(e, |k| on k {
   select k.code {

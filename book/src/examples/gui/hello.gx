@@ -1,6 +1,6 @@
 use gui::{window, button::button, column::column, text::text};
 
-let clicks = 0;
+let mut clicks = 0;
 
 [&window(
   #title: &"Graphix Demo",

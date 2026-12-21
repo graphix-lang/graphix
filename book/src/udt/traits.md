@@ -96,9 +96,9 @@ cast or type test inside it. In `impl Show for i64`, `|x: self| "int
 A method's type variables are each call's to pick, so a method must be
 as general as its declaration, a default included. Under `val put:
 fn(self, x: 'a) -> 'a`, a method that keeps its argument in a binding
-outside it, `let y = never(); impl Put for C { let put = |s, x| { y <-
+outside it, `let mut y = never(); impl Put for C { let put = |s, x| { y <-
 x; x } }`, would have one type for every call, and is refused: give `y`
-a type that holds every `'a` (`let y: Any = never()`). A method whose
+a type that holds every `'a` (`let mut y: Any = never()`). A method whose
 value reads a generic binding, or a field or tuple of one (`let put =
 id`, `let put = s.g` over `let s = {g: |s, x| x}`), is as generic as
 that binding, as a `let` of it is. Such a method has exactly the type

@@ -9,7 +9,7 @@ use graphix_package_core::testing::{Mode, TestCtx, as_i64s, config};
 use tokio::sync::mpsc;
 
 const CLOCK: &str =
-    "let step = 0; step <- select step { n if n < 12 => n + 1, _ => never() };";
+    "let mut step = 0; step <- select step { n if n < 12 => n + 1, _ => never() };";
 
 async fn values(body: &str, mode: Mode) -> Result<Vec<i64>> {
     let code = format!("{{ {CLOCK} {body} }}");
@@ -37,7 +37,7 @@ async fn entry_snapshot_and_live(mode: Mode) -> Result<()> {
 // A variable absent at the step's entry is read at its first arrival, as a
 // call's missing argument is.
 async fn absent_at_entry_is_read_at_arrival(mode: Mode) -> Result<()> {
-    let body = "let x = never(); x <- select step { 3 => 42, _ => never() }; \
+    let body = "let mut x = never(); x <- select step { 3 => 42, _ => never() }; \
                 seq { let v = x + 1; v }";
     assert_eq!(values(body, mode).await?, [43]);
     Ok(())
@@ -48,7 +48,7 @@ async fn absent_at_entry_is_read_at_arrival(mode: Mode) -> Result<()> {
 async fn a_run_reads_its_own_writes(mode: Mode) -> Result<()> {
     for kw in ["seq", "seqq"] {
         let body = format!(
-            "let n = 0; let t = select step {{ 1 => 1, _ => never() }}; \
+            "let mut n = 0; let t = select step {{ 1 => 1, _ => never() }}; \
              {kw} t {{ n <- 5; let m = n; m }}"
         );
         assert_eq!(values(&body, mode).await?, [5], "{kw}");
@@ -59,7 +59,7 @@ async fn a_run_reads_its_own_writes(mode: Mode) -> Result<()> {
 // The snapshot is lexical: what the seq's text reads is the request's, what
 // a function it calls reads is live.
 async fn a_callee_reads_live(mode: Mode) -> Result<()> {
-    let body = "let x = 0; x <- select step { 3 => 200, _ => never() }; \
+    let body = "let mut x = 0; x <- select step { 3 => 200, _ => never() }; \
                 let g = |k: i64| k + x; \
                 let t = select step { 1 => 1, _ => never() }; \
                 seqq t { until live(step) > 5; let a = x; let c = g(0); a * 1000 + c }";
@@ -70,7 +70,7 @@ async fn a_callee_reads_live(mode: Mode) -> Result<()> {
 // Entering a step is a birth for the functions it calls too, so a callee
 // whose answer starts from a constant completes the step on it, every run.
 async fn a_callee_born_with_a_constant_answers_it(mode: Mode) -> Result<()> {
-    let body = "let counter = |t| { let n = 0; n <- t ~ n + 1; n }; \
+    let body = "let counter = |t| { let mut n = 0; n <- t ~ n + 1; n }; \
                 let t = select step { 1 | 4 | 8 => step, _ => never() }; \
                 seq t { let a = counter(t); a }";
     assert_eq!(values(body, mode).await?, [0, 0, 0]);
@@ -81,7 +81,7 @@ async fn a_callee_born_with_a_constant_answers_it(mode: Mode) -> Result<()> {
 // writing step's entry, a statement's and a try's alike: both land in `a`
 // though `target` moves to `b` before their values fire.
 async fn a_write_through_a_reference_reads_it_at_entry(mode: Mode) -> Result<()> {
-    let body = "let a = 0; let b = 0; \
+    let body = "let mut a = 0; let mut b = 0; \
                 let target = select step { n if n < 4 => &mut a, _ => &mut b }; \
                 let t = select step { 1 => 1, _ => never() }; \
                 seq t { *target <- live(select step { 5 => 42, _ => never() }); 1 }; \
@@ -100,7 +100,7 @@ async fn a_write_through_a_reference_reads_it_at_entry(mode: Mode) -> Result<()>
 async fn a_capture_a_callee_writes_is_read_at_entry(mode: Mode) -> Result<()> {
     for write in ["put(1)", "x <- 1"] {
         let body = format!(
-            "let x = 0; x <- select step {{ 6 => 10, _ => never() }}; \
+            "let mut x = 0; x <- select step {{ 6 => 10, _ => never() }}; \
              let put = |v| {{ x <- v; v }}; \
              let t = select step {{ 1 => 1, _ => never() }}; \
              seqq t {{ {write}; select x > 2 {{ true => x, false => never() }} }}"
@@ -114,7 +114,7 @@ async fn a_capture_a_callee_writes_is_read_at_entry(mode: Mode) -> Result<()> {
 // check: a call through an alias resolves statically, so it writes nothing
 // and the capture keeps the request's value.
 async fn a_callee_is_never_captured(mode: Mode) -> Result<()> {
-    let body = "let x = 0; x <- select step { 3 => 200, _ => never() }; \
+    let body = "let mut x = 0; x <- select step { 3 => 200, _ => never() }; \
                 let g0 = |k: i64| k + 1; let g = g0; \
                 let t = select step { 1 => 1, _ => never() }; \
                 seqq t { until live(step) > 5; let c = g(0); x * 1000 + c }";
@@ -132,7 +132,7 @@ async fn a_callback_that_writes_nothing_keeps_the_captures(mode: Mode) -> Result
         ("let y = filter(t, |v| { x <- v + 100; v > 0 })", 6),
     ] {
         let body = format!(
-            "let x = 0; x <- step ~ step; \
+            "let mut x = 0; x <- step ~ step; \
              let t = select step {{ 1 => 1, _ => never() }}; \
              seqq t {{ until live(step) > 5; {stmt}; x }}"
         );

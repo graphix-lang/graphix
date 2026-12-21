@@ -6,4 +6,4 @@
 // own `x` in it. What a `?` raises to a variable of the closing scheme is the
 // scheme's too.
 // Expected trace (both engines): 7.
-{ let got = never(); catch(e) got <- select e.0.error { `E(n) => n }; (|x| error(`E(x))?)(7); got }
+{ let mut got = never(); catch(e) got <- select e.0.error { `E(n) => n }; (|x| error(`E(x))?)(7); got }

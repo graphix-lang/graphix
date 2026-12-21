@@ -109,7 +109,7 @@ modes!(tail_recursive_io);
 const TAIL_RECURSIVE_RAISE: &str = r#"
 {
   let e: Result<i64, `E> = error(`E);
-  let caught = 0;
+  let mut caught = 0;
   catch(x) caught <- x ~ caught + 1;
   #[tail_recursive]
   let rec f = |n: i64, acc: i64| -> i64 {
@@ -117,7 +117,7 @@ const TAIL_RECURSIVE_RAISE: &str = r#"
     select n { 0 => acc + k, _ => f(n - 1, acc + n) }
   };
   let r = f(3, 0);
-  let k = 0;
+  let mut k = 0;
   k <- select k { 8 => never(), _ => k + 1 };
   select k { 8 => caught, _ => never() }
 }
@@ -747,14 +747,14 @@ async fn check_dynamic_native(case: bool) -> Result<()> {
             (
                 r#"{
                 let f = |x: i64| { let y = #[native] (x * 2); y + 1 };
-                let h = never(); h <- f; h(5)
+                let mut h = never(); h <- f; h(5)
             }"#,
                 true,
             ),
             (
                 r#"{
                 let f = |x: i64| { let y = #[native] count(x); y + 1 };
-                let h = never(); h <- f; h(5)
+                let mut h = never(); h <- f; h(5)
             }"#,
                 false,
             ),
@@ -935,7 +935,7 @@ async fn dynamic_native_kernels_are_shared() -> Result<()> {
                 result_source(
                     r#"{
                 let g = |x: i64| { let y = #[native] (x * 2 + 1); y + 1 };
-                let h = never(); h <- g;
+                let mut h = never(); h <- g;
                 array::map(array::init(3000, |i| i), |x| h(x))
             }"#,
                 ),

@@ -314,7 +314,7 @@ async fn what_a_session_binds_the_next_reads() -> Result<()> {
 async fn a_watched_program_computes_the_same() -> Result<()> {
     const PROGRAM: &str = r#"
 let input: i64 = never();
-let acc = 0;
+let mut acc = 0;
 acc <- input ~ acc + input;
 acc * 2
 "#;
@@ -365,9 +365,9 @@ acc * 2
 async fn a_deleted_instances_binding_is_survived() -> Result<()> {
     const PROGRAM: &str = r#"
 let go: i64 = never();
-let a = [1, 2];
+let mut a = [1, 2];
 let out = array::map(a, |x| {
-    let v = 0;
+    let mut v = 0;
     let r = &mut v;
     *r <- go ~ x;
     v
@@ -423,7 +423,7 @@ out
 async fn a_held_program_waits_and_steps() -> Result<()> {
     const PROGRAM: &str = r#"
 let input: i64 = never();
-let acc = 0;
+let mut acc = 0;
 acc <- input ~ acc + input;
 acc * 2
 "#;
@@ -651,7 +651,7 @@ let seen = select opt { null => 0, n => n + 1 }
 async fn a_wait_and_a_step_can_be_ended() -> Result<()> {
     const PROGRAM: &str = r#"
 let input: i64 = never();
-let acc = 0;
+let mut acc = 0;
 acc <- input ~ acc + input;
 acc * 2
 "#;

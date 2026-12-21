@@ -154,12 +154,12 @@ the check refuses and what to write.
   or list, `[]` from `[<>]`.
 
 ```graphix,cases
-no "pattern `M will never match: nothing reaches it" let v = never(); let z = select v { `J => 1, `M => 2 }; v <- `J; z
-no "pattern _ will never match" let v = never(); let z = select v { `J => 1, _ => 2 }; v <- `J; z
-no "missing match cases: nothing matches `K" let v = never(); let z = select v { `J => 1, `M => 2 }; v <- `K; z
-ok let v: [`J, `M] = never(); let z = select v { `J => 1, `M => 2 }; v <- `J; z
-ok let b = true; let z = never(); let v = select b { true => {a: [1], c: 1}, false => z }; let r = select v { {a, ..} => "[a]" }; z <- {a: ["s"], c: "w"}; r
-no "missing match cases: nothing matches i64" let b = true; let z = never(); let v = select b { true => {a: [1], c: 1}, false => z }; let r = select v { {a, ..} => "[a]" }; z <- 5; r
+no "pattern `M will never match: nothing reaches it" let mut v = never(); let z = select v { `J => 1, `M => 2 }; v <- `J; z
+no "pattern _ will never match" let mut v = never(); let z = select v { `J => 1, _ => 2 }; v <- `J; z
+no "missing match cases: nothing matches `K" let mut v = never(); let z = select v { `J => 1, `M => 2 }; v <- `K; z
+ok let mut v: [`J, `M] = never(); let z = select v { `J => 1, `M => 2 }; v <- `J; z
+ok let b = true; let mut z = never(); let v = select b { true => {a: [1], c: 1}, false => z }; let r = select v { {a, ..} => "[a]" }; z <- {a: ["s"], c: "w"}; r
+no "missing match cases: nothing matches i64" let b = true; let mut z = never(); let v = select b { true => {a: [1], c: 1}, false => z }; let r = select v { {a, ..} => "[a]" }; z <- 5; r
 ok let f = |x| select (x, 0) { (`J, _) => 1, (`M, _) => 2 }; f(`M)
 no "missing match cases: nothing matches (`K, i64)" let f = |x| select (x, 0) { (`J, _) => 1, (`M, _) => 2 }; f(`K)
 no "missing match cases: nothing matches `K" let f = |x| select x { `J => 1, `M => 2 }; f(`K)
@@ -183,8 +183,8 @@ ok let f = |s| select s { `A(null) => 0, `A(a) => a + 1 }; (f(`A(null)), f(`A(3)
 ok let f = |s| select s { `Ok(null) => "none", `Ok(v) => v, `Err(e) => e }; f(`Ok("x"))
 no "i64 does not contain null" let f = |s| select s { `A(1, null) => 0, `A(1, a) => a + 1, _ => 5 }; f(`A(1, null))
 no "i64 does not contain string" let f = |s| select s { (1, a) if a > 0 => a + 1, (_, a) => 0 }; f((2, "s"))
-no "string does not contain i64" let b = true; let z = never(); let t = select b { true => (`A, z), false => (`B, "s") }; let r = select t { (_, x) => str::len(x) }; z <- 5; r
-ok let b = true; let z = never(); let t = select b { true => (`A, z), false => (`B, "s") }; let r = select t { (`A, x) => x + 1, (`B, s) => str::len(s) }; z <- 5; r
+no "string does not contain i64" let b = true; let mut z = never(); let t = select b { true => (`A, z), false => (`B, "s") }; let r = select t { (_, x) => str::len(x) }; z <- 5; r
+ok let b = true; let mut z = never(); let t = select b { true => (`A, z), false => (`B, "s") }; let r = select t { (`A, x) => x + 1, (`B, s) => str::len(s) }; z <- 5; r
 ok |s| select s { (1, a) => a + 1, (2, a) => str::len(a) }
 no "missing match cases" let f = |s| select s { (1, a) => a + 1, (2, a) => str::len(a) }; f((1, 1))
 no "i64 does not contain string" let f = |s| select s { `A(1, a) => a + 1, `A(2, a) => str::len(a), _ => 0 }; f(`A(1, "q"))
@@ -195,11 +195,11 @@ no "i64 does not contain string" let f = |s| select s { (1, 1) => 0, (3, "x") =>
 ok let f = |s| select s { `A(1, a) => a, `A(2, a) => a, _ => never() }; (f(`A(1, "q")), f(`A(2, 5)))
 ok let f = |s: `A(i64, [i64, string])| select s { `A(_, a) => select a { i64 as n => n + 1, string as t => str::len(t) } }; (f(`A(1, 5)), f(`A(2, "q")))
 ok let f = |s| select s { (1, 1) => 0, (3, "x") => 2, (4, v) => select v { i64 as n => n + 1, s => str::len(s) }, (_, _) => 9 }; f((4, "yy"))
-no "i64 does not contain string" let v = never(); let z = select v { [`J(n), ..] => n + 1, _ => 3 }; v <- [`J("s"), `K]; z
-ok let v = never(); let z = select v { [`J(n), ..] => n + 1, _ => 3 }; v <- [`J(1), `K]; z
-ok let v: Array<[`J(i64), `J(string), `K]> = never(); let z = select v { [`J(n), ..] => select n { i64 as i => i + 1, string as s => str::len(s) }, _ => 3 }; v <- [`J("abc"), `K]; z
-no "i64 does not contain string" let e1 = []; let e2 = []; let b = true; let t = select b { true => (e1, 1), false => (e2, "s") }; let z = select t { (a, n) => a[0]$ + 1 }; e1 <- [1]; e2 <- ["s"]; z
-ok let e1 = []; let e2 = []; let b = true; let t = select b { true => (e1, 1), false => (e2, "s") }; let z = select t { (a, n) => a[0]$ + 1 }; e1 <- [1]; e2 <- [2]; z
+no "i64 does not contain string" let mut v = never(); let z = select v { [`J(n), ..] => n + 1, _ => 3 }; v <- [`J("s"), `K]; z
+ok let mut v = never(); let z = select v { [`J(n), ..] => n + 1, _ => 3 }; v <- [`J(1), `K]; z
+ok let mut v: Array<[`J(i64), `J(string), `K]> = never(); let z = select v { [`J(n), ..] => select n { i64 as i => i + 1, string as s => str::len(s) }, _ => 3 }; v <- [`J("abc"), `K]; z
+no "i64 does not contain string" let mut e1 = []; let mut e2 = []; let b = true; let t = select b { true => (e1, 1), false => (e2, "s") }; let z = select t { (a, n) => a[0]$ + 1 }; e1 <- [1]; e2 <- ["s"]; z
+ok let mut e1 = []; let mut e2 = []; let b = true; let t = select b { true => (e1, 1), false => (e2, "s") }; let z = select t { (a, n) => a[0]$ + 1 }; e1 <- [1]; e2 <- [2]; z
 no "annotate where its result goes" let u = str::parse("1")$; select u { i64 as n => n, _ => 0 }
 ok let u: [i64, string] = str::parse("1")$; select u { i64 as n => n, _ => 0 }
 ok let f = 'a: [{a: i64, b: string}, i64] |x: 'a| -> i64 select x { {a, ..} => a, i64 as n => n }; f
@@ -292,14 +292,14 @@ ok |x: [{a: i64, b: string}, {a: string, c: f64}]| select x { {a: i64, b: string
 no "it has no one layout to read: bind the value whole and take it apart in a select" let v: [{a: i64, b: string}, {a: i64, c: f64}] = {a: 1, b: "s"}; let {a, ..} = v; a
 no "it has no one layout to read" |{a, ..}: [{a: i64, b: string}, {a: i64, c: f64}]| a
 ok let v: [{a: i64, b: string}, {a: string, b: string}] = {a: 1, b: "s"}; let {a, ..} = v; a
-ok let b = true; let x = never(); let y = never(); let v = select b { true => {a: [1], c: x}, false => {a: [2], c: y} }; let {a, ..} = v; x <- 1; y <- "w"; a
+ok let b = true; let mut x = never(); let mut y = never(); let v = select b { true => {a: [1], c: x}, false => {a: [2], c: y} }; let {a, ..} = v; x <- 1; y <- "w"; a
 no "same runtime form" let a: [&i64, &string] = &1; select a { &i64 as x => 1, &string as y => 2 }
 no "can't tell &i64 from &string: both have the same runtime form; wrap them in distinct variants" let a = 1; let b = "s"; let v = true; let r = select v { true => &a, false => &b }; select r { &i64 as x => 1, _ => 2 }
 ok let b = true; let t = select b { true => (|x: i64| x, 1), false => (|y: string| y, "s") }; select t { (r, n) => 0 }
 no "string does not contain i64" let b = true; let t = select b { true => (|x: i64| x, 1), false => (|y: string| y, 2) }; select t { (r, n) => r(n) }
 ok let b = true; let t = select b { true => (`A, |x: i64| x), false => (`B, |y: string| y) }; select t { (`A, f) => "[f(1)]", (`B, g) => g("s") }
 ok let b = true; let t = select b { true => (|x: i64| x, 1), false => (|y: string| y, 2) }; select t { ('q, i64) as (r, n) => n }
-ok let a = 1; let b = "s"; let v = 0; let t = select v { 0 => (&mut a, 1), _ => (&mut b, 2) }; select t { ([&mut i64, &mut string], i64) as (r, n) => n }
+ok let mut a = 1; let mut b = "s"; let v = 0; let t = select v { 0 => (&mut a, 1), _ => (&mut b, 2) }; select t { ([&mut i64, &mut string], i64) as (r, n) => n }
 ok let a = 1; let b = "s"; let v = true; let t = select v { true => (&a, 1), false => (&b, "s") }; select t { (&i64, i64) as (r, n) => *r + n, _ => 0 }
 no "same runtime form" let a = 1; let b = "s"; let v = true; let t = select v { true => (&a, 1), false => (&b, 2) }; select t { (&i64, i64) as (r, n) => *r + n, _ => 0 }
 no "same runtime form" let a = 1; let b = "s"; let v = true; let e: Array<string> = []; let t = select v { true => ([1], &a), false => (e, &b) }; select t { (Array<i64>, &i64) as (x, r) => *r + 1, _ => 0 }

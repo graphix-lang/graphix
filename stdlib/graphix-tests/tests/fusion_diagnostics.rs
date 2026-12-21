@@ -71,7 +71,7 @@ async fn swallowed_failure_diagnostics() -> Result<()> {
     let cases: [(&str, &[i64], (usize, usize), (usize, usize)); 4] = [
         (
             r#"{
-            let step = 0;
+            let mut step = 0;
             step <- select step { s if s < 3 => s + 1, _ => never() };
             let f = |x: i64, d: i64| select x {
                 0 => 0,
@@ -86,7 +86,7 @@ async fn swallowed_failure_diagnostics() -> Result<()> {
         ),
         (
             r#"{
-            let step = 0;
+            let mut step = 0;
             step <- select step { s if s < 3 => s + 1, _ => never() };
             let f = |x: i64, d: i64| select x {
                 0 => 0,
@@ -101,7 +101,7 @@ async fn swallowed_failure_diagnostics() -> Result<()> {
         ),
         (
             r#"{
-            let k = 0;
+            let mut k = 0;
             k <- select k < 3 { true => k + 1, false => never() };
             let h = |x: i64| -> i64 select x {
                 0 => 1, 1 => 5,
@@ -115,7 +115,7 @@ async fn swallowed_failure_diagnostics() -> Result<()> {
         ),
         (
             r#"{
-            let k = 0;
+            let mut k = 0;
             k <- select k < 5 { true => k + 1, false => never() };
             let g = |m: i64| -> i64 { let e: Result<i64, `E> = error(`E); e?; m };
             let rec f = |n: i64, acc: i64| -> i64 select (n, acc) {

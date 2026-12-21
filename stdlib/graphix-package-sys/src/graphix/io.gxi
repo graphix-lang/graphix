@@ -57,12 +57,12 @@ trait Read {
     /// where it had ended already.
     val read_exact: fn(self, n: u64) -> Result<[bytes, `Eof], IOError> = |s, n| {
         // a new request, a new stream or a new n, starts over
-        let want: u64 = (s, n) ~ n;
+        let mut want: u64 = (s, n) ~ n;
         // the chunks keyed by arrival, joined once at the end: appending
         // each to a buffer would copy everything read so far
-        let chunks: Map<u64, bytes> = (s, n) ~ {};
-        let count: u64 = (s, n) ~ u64:0;
-        let got: u64 = (s, n) ~ u64:0;
+        let mut chunks: Map<u64, bytes> = (s, n) ~ {};
+        let mut count: u64 = (s, n) ~ u64:0;
+        let mut got: u64 = (s, n) ~ u64:0;
         let slot = &mut chunks{count};
         let chunk = read(s, want);
         let r = select chunk {
@@ -96,10 +96,10 @@ trait Read {
     /// stream that never ends (a socket the peer holds open) never
     /// produces.
     val read_all: fn(self) -> Result<bytes, IOError> = |s| {
-        let want: u64 = u64:65536;
+        let mut want: u64 = u64:65536;
         // keyed by arrival and joined once: see `read_exact`
-        let chunks: Map<u64, bytes> = s ~ {};
-        let count: u64 = s ~ u64:0;
+        let mut chunks: Map<u64, bytes> = s ~ {};
+        let mut count: u64 = s ~ u64:0;
         let slot = &mut chunks{count};
         let chunk = read(s, want);
         let r = select chunk {
@@ -206,7 +206,7 @@ trait Write {
 
     /// Write all the bytes, looping until complete.
     val write_exact: fn(self, data: bytes) -> Result<null, IOError> = |s, data| {
-        let rest: bytes = (s, data) ~ data;
+        let mut rest: bytes = (s, data) ~ data;
         let written = write(s, rest);
         let r = select written {
             error as e => e,

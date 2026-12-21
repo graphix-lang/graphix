@@ -12,7 +12,7 @@ run!(tls_round_trip, { let cd = crate::lib_tests::cert_dir(); format!(r#"{{
     let cert = sys::fs::read_all_bin("{cd}/server.pem")$;
     let key = sys::fs::read_all_bin("{cd}/server.key")$;
     let ca = sys::fs::read_all_bin("{cd}/ca.pem")$;
-    let server_tcp: sys::tcp::TcpStream = never();
+    let mut server_tcp: sys::tcp::TcpStream = never();
     let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| server_tcp <- c)?;
     let addr = sys::tcp::server_addr(srv);
     let client_tcp = sys::tcp::connect(addr)?;
@@ -32,7 +32,7 @@ run!(socket_union_dispatch, { let cd = crate::lib_tests::cert_dir(); format!(r#"
     let cert = sys::fs::read_all_bin("{cd}/server.pem")$;
     let key = sys::fs::read_all_bin("{cd}/server.key")$;
     let ca = sys::fs::read_all_bin("{cd}/ca.pem")$;
-    let server_tcp: sys::tcp::TcpStream = never();
+    let mut server_tcp: sys::tcp::TcpStream = never();
     let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| server_tcp <- c)?;
     let addr = sys::tcp::server_addr(srv);
     let client_tcp = sys::tcp::connect(addr)?;
@@ -66,10 +66,10 @@ run!(tls_accept_silent_client, { let cd = crate::lib_tests::cert_dir(); format!(
 // A new certificate, key or CA applies to later streams: it starts no
 // handshake on a stream already upgraded, so each side answers once.
 run!(tls_config_update_no_rehandshake, { let cd = crate::lib_tests::cert_dir(); format!(r#"{{
-    let cert = sys::fs::read_all_bin("{cd}/server.pem")$;
+    let mut cert = sys::fs::read_all_bin("{cd}/server.pem")$;
     let key = sys::fs::read_all_bin("{cd}/server.key")$;
-    let ca = sys::fs::read_all_bin("{cd}/ca.pem")$;
-    let server_tcp: sys::tcp::TcpStream = never();
+    let mut ca = sys::fs::read_all_bin("{cd}/ca.pem")$;
+    let mut server_tcp: sys::tcp::TcpStream = never();
     let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| server_tcp <- c)?;
     let addr = sys::tcp::server_addr(srv);
     let client_tcp = sys::tcp::connect(addr)?;
@@ -86,11 +86,11 @@ run!(tls_config_update_no_rehandshake, { let cd = crate::lib_tests::cert_dir(); 
 // The streams arrive before the certificates: each handshake starts when
 // its site first holds everything, not only at the stream's own fire.
 run!(tls_stream_before_cert, { let cd = crate::lib_tests::cert_dir(); format!(r#"{{
-    let go = never();
+    let mut go = never();
     let cert = go ~ sys::fs::read_all_bin("{cd}/server.pem")$;
     let key = sys::fs::read_all_bin("{cd}/server.key")$;
     let ca = go ~ sys::fs::read_all_bin("{cd}/ca.pem")$;
-    let server_tcp: sys::tcp::TcpStream = never();
+    let mut server_tcp: sys::tcp::TcpStream = never();
     let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| server_tcp <- c)?;
     let addr = sys::tcp::server_addr(srv);
     let client_tcp = sys::tcp::connect(addr)?;
@@ -126,7 +126,7 @@ async fn tls_accept_times_out() -> Result<()> {
         r#"{{
     let cert = sys::fs::read_all_bin("{cd}/server.pem")$;
     let key = sys::fs::read_all_bin("{cd}/server.key")$;
-    let shaken = never();
+    let mut shaken = never();
     let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| {{
         shaken <- sys::tls::accept(#cert: cert, #key: key, c);
         never()
@@ -154,7 +154,7 @@ async fn tls_accept_times_out() -> Result<()> {
 
 run!(tls_upgrade_after_lines, r#"{
     use sys::io::{Read, Write, Lines, Close};
-    let server: sys::tcp::TcpStream = never();
+    let mut server: sys::tcp::TcpStream = never();
     let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| server <- c)?;
     let address = sys::tcp::server_addr(srv);
     let client = sys::tcp::connect(address)?;

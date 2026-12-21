@@ -554,7 +554,7 @@ fn gen_shadowed_dyn_hof(
                 "let {mk} = |x: i64, h: fn(g: fn(y: i64) -> i64) -> i64| -> i64 \
                  {{ let g = |y: i64| -> i64 x + y; h(g) }}"
             ),
-            format!("let {hdyn}: fn(g: fn(y: i64) -> i64) -> i64 = never()"),
+            format!("let mut {hdyn}: fn(g: fn(y: i64) -> i64) -> i64 = never()"),
             format!("let {r1} = {mk}({a}, {hdyn})"),
             format!(
                 "let {hof} = {{ let x = {b}; |g: fn(y: i64) -> i64| -> i64 g(i64:1) * i64:10 + x }}"
@@ -576,7 +576,7 @@ fn gen_shadowed_dyn_hof(
                  {{ let chk = |t: {tag}<'a>| t == t; \
                  let g = |x: i64| {{ let t: {tag}<'a> = {tag}(x); chk(t) }}; h(g) }}"
             ),
-            format!("let {hdyn}: fn(p: fn(x: i64) -> bool) -> bool = never()"),
+            format!("let mut {hdyn}: fn(p: fn(x: i64) -> bool) -> bool = never()"),
             format!("let {hof} = |p: fn(x: i64) -> bool| -> bool p({a})"),
             format!("let {r1} = {mk}(i64:0, {hdyn})"),
             format!("let {r2} = {mk}(\"hi\", {hdyn})"),
@@ -697,9 +697,9 @@ pub(super) fn catch_counter(ctx: &mut GenCtx, rng: &mut Rng) -> [String; 4] {
         format!("{{ let m = e; {sink} <- m }}")
     };
     let stmts = [
-        format!("let {sink}: Error<Any> = never()"),
+        format!("let mut {sink}: Error<Any> = never()"),
         format!("catch(e) {handler}"),
-        format!("let {count} = i64:0"),
+        format!("let mut {count} = i64:0"),
         format!("{count} <- {sink} ~ ({count} + i64:1)"),
     ];
     ctx.push(count, I64);
@@ -750,7 +750,7 @@ pub(super) fn gen_ref_stmts(
     let (val, var_target) = if !arrays.is_empty() && rng.below(4) == 0 {
         // a moving reference: its key is a variable written below
         let (arr, key) = (arrays[rng.below(arrays.len())].to_string(), ctx.fresh());
-        stmts.push(format!("let {key} = i64:0"));
+        stmts.push(format!("let mut {key} = i64:0"));
         stmts.push(format!("{key} <- i64:-1"));
         (format!("&mut {arr}[{key}]"), true)
     } else if !places.is_empty() && rng.below(2) == 0 {
@@ -762,19 +762,19 @@ pub(super) fn gen_ref_stmts(
         let tgt = (!tgts.is_empty()).then(|| tgts[rng.below(tgts.len())].to_string());
         let mut local = || {
             let y = ctx.fresh();
-            format!("{{ let {y} = {}; &mut {y} }}", types::literal(rng, &inner))
+            format!("{{ let mut {y} = {}; &mut {y} }}", types::literal(rng, &inner))
         };
         let (on, off) = (local(), tgt.map_or_else(&mut local, |t| format!("&mut {t}")));
         let sel = ctx.fresh();
         let first = rng.below(2) == 0;
-        stmts.push(format!("let {sel} = {first}"));
+        stmts.push(format!("let mut {sel} = {first}"));
         stmts.push(format!("{sel} <- {}", !first));
         (format!("select {sel} {{ true => {on}, false => {off} }}"), true)
     } else if rng.below(2) == 0 {
         stats.ref_in_slot = true;
         let (src, refs, x) = (ctx.fresh(), ctx.fresh(), ctx.fresh());
         let mut lit = || types::literal(rng, &inner);
-        stmts.push(format!("let {src} = [{}, {}, {}]", lit(), lit(), lit()));
+        stmts.push(format!("let mut {src} = [{}, {}, {}]", lit(), lit(), lit()));
         stmts.push(format!("{src} <- [{}]", lit()));
         stmts.push(format!("let {refs} = array::map({src}, |{x}| &{x})"));
         let rty = GenType::Ref { inner: Box::new(inner.clone()), mutable: false };
@@ -840,7 +840,7 @@ pub(super) fn gen_ref_stmts(
                     (ctx.fresh(), ctx.fresh(), ctx.fresh(), ctx.fresh(), ctx.fresh());
                 let init = exprs::gen_typed(ctx, rng, &inner, 1);
                 stmts.push(format!(
-                    "let {mk} = |{p}: {t}| {{ let {loc} = {p}; ({{ box_r: &mut {loc} }}, {loc}) }}"
+                    "let {mk} = |{p}: {t}| {{ let mut {loc} = {p}; ({{ box_r: &mut {loc} }}, {loc}) }}"
                 ));
                 stmts.push(format!("let {bx} = {mk}({init})"));
                 stmts.push(format!("let {tmp} = {bx}.0.box_r"));
@@ -1154,7 +1154,7 @@ fn gen_variance_typedefs(
         format!("let {invf}: {invopt}<i64> = |#d: i64 = i64:2, x: i64| d + x"),
         format!("let {invg}: {invopt}<i64> = {invf}"),
         format!("type {mbox}<'a> = &mut 'a"),
-        format!("let {cell} = {n}"),
+        format!("let mut {cell} = {n}"),
         format!("let {mb}: {mbox}<i64> = &mut {cell}"),
         format!("let {pass} = |b: {mbox}<'a>| -> {mbox}<'a> b"),
     ];
@@ -1562,7 +1562,7 @@ pub(super) fn gen_queuefn_siblings(ctx: &mut GenCtx, rng: &mut Rng) -> Vec<Strin
     let credits = 1 + rng.below(n - 1);
     let body = exprs::gen_typed(ctx, rng, &I64, 1);
     let mut stmts = vec![
-        format!("let {t} = i64:0"),
+        format!("let mut {t} = i64:0"),
         format!(
             "{t} <- select {t} {{ s if s < i64:{} => s + i64:1, _ => never() }}",
             credits - 1

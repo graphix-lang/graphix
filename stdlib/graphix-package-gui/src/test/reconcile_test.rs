@@ -9,7 +9,7 @@ async fn fixture() -> Result<GuiTestHarness> {
     GuiTestHarness::new(
         r#"
         use gui::text::text;
-        let size = 0.0;
+        let mut size = 0.0;
         let good = text(#size: &16.0, &"good");
         let bad = text(#size: &size, &"bad");
         let source = [good];

@@ -92,7 +92,7 @@ pub fn gen_twin_shape(rng: &mut Rng) -> TwinShape {
         states.push("sd");
     }
     for st in &states {
-        m.push_str(&format!("let {st}: St = {{ {init} }};\n"));
+        m.push_str(&format!("let mut {st}: St = {{ {init} }};\n"));
     }
     let quiet = chance(rng, 0.7);
     // route 1: write through a &mut parameter
@@ -283,16 +283,16 @@ pub fn gen_queue_twin(rng: &mut Rng) -> String {
         .join(", ");
     let code = format!(
         "{{
-  let c = 0;
+  let mut c = 0;
   c <- select c < {end} {{ true => c + 1, false => never() }};
   let n = select c {{ 0 => 0, {triggers}_ => never() }};
-  let f = 0;
+  let mut f = 0;
   f <- select c % {every} {{ 0 => c ~ f + 1, _ => never() }};
   let probe = |t: i64| {{
-    let seen = (-1, -1, -1);
-    let prev = (-2, -1, -1);
+    let mut seen = (-1, -1, -1);
+    let mut prev = (-2, -1, -1);
     prev <- seen ~ seen;
-    let bad = false;
+    let mut bad = false;
     bad <- seen ~ (bad
       || (seen.0 == prev.0 && seen.1 != prev.1 + 1)
       || (seen.0 != prev.0 && seen.1 != seen.2));

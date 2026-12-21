@@ -257,7 +257,7 @@ recapture of the 6 TUI screenshots/GIFs. -->
 };
 
 let lines = array::init(100, |i| line("Line [i + 1]"));
-let position = 0;
+let mut position = 0;
 let max_position = array::len(lines) - 1;
 
 let handle_event = |e: Event| on_press(e, |k| on k {
@@ -308,9 +308,9 @@ input_handler(
 
 let items = array::init(30, |i| line("Item [i + 1]"));
 let last = array::len(items) - 1;
-let selected = 0;
-let scroll_pos = 0;
-let size: Size = never();
+let mut selected = 0;
+let mut scroll_pos = 0;
+let mut size: Size = never();
 let visible = size.height;
 
 // Auto-scroll to keep selection visible

@@ -60,7 +60,7 @@ lost. `` `Stop `` ends the reading with no event, the stream left right
 after the last value delivered.
 
 ```graphix,fragment
-let clock: sys::io::Clock = never();
+let mut clock: sys::io::Clock = never();
 let batch: Result<[`Eof, Array<Rec>], json::ReadError> = json::read_many(#clock: clock, f);
 let recs = select batch { error as _ => never(), `Eof => never(), recs => recs };
 let stored = store(recs)?;

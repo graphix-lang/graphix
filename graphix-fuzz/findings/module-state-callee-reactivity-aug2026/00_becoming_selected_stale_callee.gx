@@ -98,6 +98,6 @@ val k0: bool;
 val rk0: &mut bool;
 val f1: fn(a0: u8) -> bool;
 // file-v1: m0.gx
-let k0: bool = false;
+let mut k0: bool = false;
 let rk0: &mut bool = &mut k0;
 let f1 = |v3: u8| -> bool k0

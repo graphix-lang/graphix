@@ -365,7 +365,8 @@ which has a `p/c.gxi` interface, would decide it by writing to it:
 
 ```graphix,fragment
 // p.gx
-let cell = never();
+let mut cell = never();
+let cell_ref = &mut cell;
 let v = 1;
 mod c;
 ```
@@ -377,14 +378,14 @@ val w: i64;
 
 ```graphix,fragment
 // p/c.gx
-use super::cell;
+use super::cell_ref;
 let w = 2;
-cell <- w
+*cell_ref <- w
 ```
 
 The check refuses it: "the check decides a type the code around the
 module left open: annotate `cell`". Annotate the binding where it is
-declared, `let cell: i64 = never();`, and the child's write is checked
+declared, `let mut cell: i64 = never();`, and the child's write is checked
 against that type.
 
 ## Interfaces with Netidx Modules
@@ -510,7 +511,7 @@ let increment = |#trig: Any, c: &mut Counter| -> null {
 ```graphix,fragment
 mod counter;
 
-let c = counter::make(0);
+let mut c = counter::make(0);
 counter::increment(#trig:null, &mut c);
 // 1
 let value = counter::get(c)

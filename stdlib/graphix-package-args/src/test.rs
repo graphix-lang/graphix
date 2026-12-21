@@ -30,11 +30,11 @@ fn subcommand_depth_bound() {
 run!(
     parse_bottoms_when_spec_goes_bottom,
     r#"{
-        let n = 0;
+        let mut n = 0;
         n <- select n { 0 => 1, 1 => 2, _ => never() };
         let c = select n { 0 => args::command(#name: "t", []), _ => never() };
         let r = args::parse(c);
-        let hits = 0;
+        let mut hits = 0;
         hits <- (n, is_err(r)) ~ hits + 1;
         select n { 2 => hits, _ => never() }
     }"#,

@@ -9,7 +9,7 @@ const FLOOD: u32 = 5000;
 fn a_flood_is_shown_whole_at_the_end_of_input() {
     let dir = tempfile::tempdir().expect("tempdir");
     let input = format!(
-        "{{ let n = 0; n <- select n {{ m if m < {FLOOD} => m + 1, _ => never() }}; n }}\n"
+        "{{ let mut n = 0; n <- select n {{ m if m < {FLOOD} => m + 1, _ => never() }}; n }}\n"
     );
     for args in [&["--no-cache"][..], &["--no-cache", "--no-fusion"]] {
         let ran = repl(dir.path(), args, &input);
@@ -22,7 +22,7 @@ fn a_flood_is_shown_whole_at_the_end_of_input() {
 #[test]
 fn a_flood_that_exits_ends_the_shell_with_its_status() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let input = "{ let n = 0; n <- n + 1; \
+    let input = "{ let mut n = 0; n <- n + 1; \
                  sys::exit(select n { m if m == 500 => 9, _ => never() }); n }\n";
     for args in [&["--no-cache"][..], &["--no-cache", "--no-fusion"]] {
         let ran = repl(dir.path(), args, input);

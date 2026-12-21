@@ -669,7 +669,7 @@ async fn watch_hears_after_a_wake() -> Result<()> {
             use sys::fs::watch::{{self, *}};
             let w = create(null)?;
             let wd = watch(#interest: [`Established, `Create], w, "{d}")?;
-            let is_on = true;
+            let mut is_on = true;
             let out = select is_on {{ true => path(wd)?, false => "off" }};
             is_on <- once(out) ~ false;
             is_on <- filter(is_on, |o| !o) ~ true;
@@ -704,7 +704,7 @@ run!(watch_rebuilds_after_wake, r#"{
     let path = sys::fs::tempdir::path(dir);
     let watcher = watch::create(null)?;
     let interest = [`Established];
-    let is_on = true;
+    let mut is_on = true;
     let event = select is_on {
         true => watch::events(watch::watch(#interest:interest, watcher, path)?)?,
         false => never()
@@ -734,7 +734,7 @@ run!(watch_sibling_sleep_keeps_the_burst, r#"{
     let wa = watch::watch(#interest: [`Established, `Create], w, d)?;
     let ev = watch::events(wa)?;
     let est = select ev.event { `Established => true, _ => false };
-    let mode = 0;
+    let mut mode = 0;
     let side = select mode { 0 => watch::path(wa), _ => never() };
     mode <- filter(est, |e| !e) ~ 1;
     let c = process::spawn(process::options(
@@ -759,8 +759,8 @@ run!(watch_wake_emits_moved_and_stream_reextracts, r#"{
     let dir = sys::fs::tempdir::create(null)?;
     let path = sys::fs::tempdir::path(dir);
     let watcher = watch::create(null)?;
-    let is_on = true;
-    let handle_fires = 0;
+    let mut is_on = true;
+    let mut handle_fires = 0;
     let hr = select is_on {
         true => {
             let h = watch::watch(#interest: [`Established, `Create], watcher, path)?;
@@ -771,7 +771,7 @@ run!(watch_wake_emits_moved_and_stream_reextracts, r#"{
     };
     let r = once(hr);
     let ev = watch::events(*r)?;
-    let est = 0;
+    let mut est = 0;
     est <- select ev.event { e@ `Established => e ~ est + 1, _ => never() };
     is_on <- select est { 1 => false, _ => never() };
     is_on <- filter(is_on, |o| !o) ~ true;

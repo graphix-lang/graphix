@@ -10,7 +10,7 @@ use netidx::publisher::Value;
 // order, as the serial loop raises them.
 const CHUNK_RAISES_IN_SLOT_ORDER: &str = r#"
 {
-  let log: Array<i64> = [];
+  let mut log: Array<i64> = [];
   let out = {
     catch(e) log <- e ~ array::push(log, select (e.0).error { `Bad(n) => n });
     array::map([1, 2, 3, 4, 5, 6, 7, 8, 9], |x| {

@@ -1,9 +1,6 @@
-use super::{
-    ArgMap, CallSite, Callee, Feeds, ImagedRefs, QuietAtRoot, carried_out,
-    escape::WALK_STEPS, publish_production,
-};
+use super::{ArgMap, CallSite, Callee, ImagedRefs};
 use crate::{
-    ApplyView, CFlag, LambdaId, LambdaInstanceId, Node, NodeView, Notify, Scope, Tag,
+    ApplyView, CFlag, LambdaId, LambdaInstanceId, Node, NodeView, Notify, Scope,
     TagValue, TypArc, TypSlice, View,
     expr::{Expr, ExprId},
     image,
@@ -11,99 +8,12 @@ use crate::{
     typ::{FnArgKind, FnArgType, FnType, Type},
 };
 use anyhow::Result;
-use arcstr::{ArcStr, literal};
+use arcstr::literal;
 use enumflags2::BitFlags;
 use netidx_core::pack::PackError;
 use netidx_value::{Typ, Value};
 use std::sync::OnceLock;
 use triomphe::Arc as TArc;
-
-// A call's escape checks walk the argument's shared nodes once:
-// `carried_out` over a 24-deep shared tuple holding a cell.
-#[test]
-fn carried_out_walks_a_shared_node_once() {
-    crate::typ::bounds::scoped(|| {
-        let mut t = Type::Tuple(TypSlice::from_iter([
-            Type::empty_tvar(),
-            Type::Primitive(Typ::I64.into()),
-        ]));
-        for _ in 0..24 {
-            t = Type::Tuple(TypSlice::from_iter([t.clone(), t.clone()]));
-        }
-        WALK_STEPS.with(|n| n.set(0));
-        assert!(carried_out(crate::typ::RigidGroupId::new(), &t).is_none());
-        assert!(WALK_STEPS.with(|n| n.get()) <= 2 * (2 * 25 + 2));
-    });
-}
-
-#[test]
-fn clear_prepared_bind_releases_dynamic_bind_holds() -> Result<()> {
-    let mut state = crate::rt::GXRt::new_state()?;
-    let scope = Scope::root();
-    let flag = state
-        .cx
-        .env
-        .bind_variable(
-            &scope.lexical,
-            "flag",
-            Type::Primitive(Typ::Bool.into()),
-            Default::default(),
-            crate::node::genn::SYNTHETIC.clone(),
-        )
-        .id;
-    let compile_stmts = |state: &mut crate::ExecState,
-                         src: ArcStr|
-     -> Result<Vec<Node>> {
-        let ori = crate::expr::Origin::new(None, crate::expr::Source::Unspecified, src);
-        let exprs = crate::expr::parser::parse(ori)?;
-        let mut out = Vec::new();
-        for e in exprs.iter() {
-            out.push(crate::compile(
-                &mut state.view(),
-                CFlag::FusionDisabled.into(),
-                &Scope::root(),
-                e.clone(),
-            )?);
-        }
-        Ok(out)
-    };
-    let mut nodes = compile_stmts(
-        &mut state,
-        literal!(
-            "let h = |x: i64| x + 1; \
-             let call_g = |g: fn(i64) -> i64| g(1); \
-             let ignore_g = |_: fn(i64) -> i64| 0; \
-             let d = select flag { true => call_g, false => ignore_g }; \
-             d(h)"
-        ),
-    )?;
-    // Cycle 0: `flag = true`, `d(h)` binds `call_g`, placing a dynamic bind hold on `h`.
-    {
-        let mut ctx = state.view();
-        ctx.deliver(flag, TagValue::fired(Value::Bool(true)), Notify::Walk);
-        ctx.under(View::Birth, |ctx| {
-            let mut last = Value::Null;
-            for n in &mut nodes {
-                last = n.update(ctx).value_cloned();
-            }
-            assert_eq!(last, Value::I64(2));
-        });
-    }
-    // Cycle 1: `flag = false`, `d(h)` rebinds to `ignore_g`, releasing `h`'s bind hold.
-    {
-        let mut ctx = state.view();
-        ctx.event.variables.clear();
-        ctx.deliver(flag, TagValue::fired(Value::Bool(false)), Notify::Walk);
-        let mut last = Value::Null;
-        for n in &mut nodes {
-            last = n.update(&mut ctx).value_cloned();
-        }
-        assert_eq!(last, Value::I64(0));
-    }
-    // A later input writing `h <- ...` must succeed now that `d(h)` no longer calls `h`.
-    let _rebind = compile_stmts(&mut state, literal!("h <- |x: i64| x + 2"))?;
-    Ok(())
-}
 
 #[test]
 fn deselected_recursive_edge_sleep_clears_bound_state() -> Result<()> {
@@ -183,8 +93,8 @@ fn deselected_recursive_edge_sleep_clears_bound_state() -> Result<()> {
                     "static_target left behind making shares_instance() true"
                 );
                 assert!(
-                    site.static_holds.is_empty(),
-                    "static_holds not cleared on deselected recursive sleep"
+                    site.resolved_callees.is_empty(),
+                    "resolved_callees not cleared on deselected recursive sleep"
                 );
                 found += 1;
             }
@@ -204,7 +114,7 @@ fn deselected_recursive_edge_sleep_clears_bound_state() -> Result<()> {
 }
 
 #[test]
-fn resolve_trait_call_records_static_hold_on_impl_method() -> Result<()> {
+fn resolve_trait_call_records_resolved_callee_on_impl_method() -> Result<()> {
     let mut state = crate::rt::GXRt::new_state()?;
     let scope = Scope::root();
     let src = literal!(
@@ -234,25 +144,20 @@ fn resolve_trait_call_records_static_hold_on_impl_method() -> Result<()> {
         .find_impl(trait_id, &Type::Primitive(Typ::I64.into()))?
         .expect("impl T for i64 registered");
     let method_bind = *im.methods.get("get").expect("method get registered");
-    assert!(
-        state.cx.static_callees.held(method_bind).is_some(),
-        "expected resolve_trait_call to record a static hold on impl method bind"
-    );
-    assert!(
-        state.cx.mark_connect_target(method_bind).is_err(),
-        "expected static hold on impl method bind to refuse a later connect target"
-    );
-    fn has_hold(node: &Node) -> bool {
+    fn has_callee(node: &Node, id: crate::BindId) -> bool {
         let mut found = matches!(
             node.view(),
-            NodeView::CallSite(site) if !site.static_holds.is_empty()
+            NodeView::CallSite(site) if site.resolved_callees.contains(&id)
         );
         node.for_each_child(&mut |c| {
-            found |= has_hold(c);
+            found |= has_callee(c, id);
         });
         found
     }
-    assert!(nodes.iter().any(has_hold), "expected trait CallSite to own its static hold");
+    assert!(
+        nodes.iter().any(|n| has_callee(n, method_bind)),
+        "expected trait CallSite to record its resolved impl method callee"
+    );
     Ok(())
 }
 
@@ -411,56 +316,5 @@ fn deselected_sleep_preserves_unrun_static_recursive_edge() -> Result<()> {
         find_unrun_rec_static(&root),
         "unrun static recursive edge must survive deselected arm sleep"
     );
-    Ok(())
-}
-
-#[test]
-fn publish_production_preserves_written_formal_on_wake() -> Result<()> {
-    let mut state = crate::rt::GXRt::new_state()?;
-    let scope = Scope::root();
-    let id = state
-        .cx
-        .env
-        .bind_variable(
-            &scope.lexical,
-            "p",
-            Type::Primitive(Typ::I64.into()),
-            Default::default(),
-            crate::node::genn::SYNTHETIC.clone(),
-        )
-        .id;
-    state.cx.mark_connect_target(id)?;
-    let pat = StructPatternNode::Bind(id);
-    {
-        let mut ctx = state.view();
-        ctx.deliver(id, TagValue::fired(Value::from(99i64)), Notify::Walk);
-        ctx.event.variables.remove(&id);
-        ctx.event.view = View::Wake;
-        publish_production(
-            &mut ctx,
-            Feeds::Pattern(&pat),
-            &TagValue::tagged(Value::from(1i64), Tag::STALE),
-            QuietAtRoot::Stand,
-        );
-        let stored = ctx.rt.store_get(&id).map(|(tv, _)| tv.value_cloned());
-        assert_eq!(
-            stored,
-            Some(Value::from(99i64)),
-            "quiet wake refresh must not overwrite written formal's stored value"
-        );
-        ctx.event.view = View::Step;
-        publish_production(
-            &mut ctx,
-            Feeds::Pattern(&pat),
-            &TagValue::tagged(Value::from(1i64), Tag::STALE),
-            QuietAtRoot::Stand,
-        );
-        let reset = ctx.rt.store_get(&id).map(|(tv, _)| tv.value_cloned());
-        assert_eq!(
-            reset,
-            Some(Value::from(1i64)),
-            "step rebirth must reset written formal to initializer value"
-        );
-    }
     Ok(())
 }

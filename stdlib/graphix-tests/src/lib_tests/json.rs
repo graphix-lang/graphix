@@ -66,7 +66,7 @@ run!(json_reads_a_stream_one_value_a_call, r##"{
     type Rec = {id: i64, name: string};
     let c = sys::io::cursor(r#"{"id": 1, "name": "a", "x": 0}
 {"id": 2, "name": "b"} 4 {"id": 3, "name": "c"}"#);
-    let go = 0;
+    let mut go = 0;
     let r: Result<Rec, json::ReadError> = json::read(go ~ c);
     go <- select count(r) { n if n < 5 => n, _ => never() };
     array::group(r, |i, _| i == 5)
@@ -76,7 +76,7 @@ run!(json_reads_a_stream_one_value_a_call, r##"{
 // after the one before.
 run!(json_stream_reads_of_one_site_queue, r##"{
     let c = sys::io::cursor("1 2 3 4");
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 3 => n + 1, _ => never() };
     let r: Result<i64, json::ReadError> = json::read(step ~ c);
     array::group(r, |i, _| i == 4)
@@ -107,12 +107,12 @@ run!(json_read_many_reads_all_and_an_empty_stream, r##"{
 // last value delivered.
 run!(json_read_many_reads_a_batch_a_next, r##"{
     let c = sys::io::cursor("1 2 3 4 5 6");
-    let clock: sys::io::Clock = never();
+    let mut clock: sys::io::Clock = never();
     let r: Result<[`Eof, Array<i64>], json::ReadError> = json::read_many(#batch: 2, #clock: clock, c);
     clock <- select count(r) { n@ 1 => n ~ `Next, n@ 2 => n ~ `Stop, _ => never() };
-    let stopping = never();
+    let mut stopping = never();
     stopping <- select count(r) { n@ 2 => n ~ null, _ => never() };
-    let stopped = never();
+    let mut stopped = never();
     stopped <- stopping;
     let rest: Result<i64, json::ReadError> = json::read(stopped ~ c);
     array::group(any(r, rest), |n, _| n == 3)
@@ -122,7 +122,7 @@ run!(json_read_many_reads_a_batch_a_next, r##"{
 // lost: three asked at once are three batches.
 run!(json_read_many_counts_the_nexts_of_a_burst, r##"{
     let c = sys::io::cursor("1 2 3 4 5");
-    let clock: sys::io::Clock = never();
+    let mut clock: sys::io::Clock = never();
     let r: Result<[`Eof, Array<i64>], json::ReadError> = json::read_many(#batch: 2, #clock: clock, c);
     let first = select count(r) { n@ 1 => n ~ `Next, _ => never() };
     clock <- first;
@@ -136,9 +136,9 @@ run!(json_read_many_counts_the_nexts_of_a_burst, r##"{
 // ends the reading, and the stream delivered again reads on past it.
 run!(json_read_many_ends_at_an_error, r##"{
     let c = sys::io::cursor(r#"1 2 "x" 4 5"#);
-    let s = c;
+    let mut s = c;
     let r: Result<[`Eof, Array<i64>], json::ReadError> = json::read_many(#batch: 4, s);
-    let failed = never();
+    let mut failed = never();
     failed <- select r { error as e => e ~ null, _ => never() };
     s <- failed ~ c;
     array::group(r, |_, v| select v { `Eof => true, _ => false })
@@ -152,10 +152,10 @@ run!(stream_reads_refuse_a_value_over_the_limit, r##"{
     let one: Result<Array<i64>, json::ReadError> =
         json::read(#limit: u64:8, sys::io::cursor(r#"[1, 2, 3, 4, 5, 6, 7, 8]"#));
     let c = sys::io::cursor(r#"[1] [2] [3, 4, 5, 6, 7, 8, 9] [10] [11]"#);
-    let s = c;
+    let mut s = c;
     let r: Result<[`Eof, Array<Array<i64>>], json::ReadError> =
         json::read_many(#limit: u64:8, s);
-    let failed = never();
+    let mut failed = never();
     failed <- select r { error as e => e ~ null, _ => never() };
     s <- failed ~ c;
     let fits: Result<Array<i64>, json::ReadError> =
@@ -193,7 +193,7 @@ run!(pack_reads_refuse_a_value_over_the_limit, r##"{
 // open, and the value it wrote arrives all the same.
 run!(json_read_many_does_not_wait_for_a_batch, r##"{
     use sys::io::Write;
-    let server: sys::tcp::TcpStream = never();
+    let mut server: sys::tcp::TcpStream = never();
     let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| server <- c)?;
     let addr = sys::tcp::server_addr(srv);
     let client = sys::tcp::connect(addr)?;
@@ -258,7 +258,7 @@ run!(stream_writers_write_what_the_readers_read, r##"{
 // `str::parse` does: each text is beside its own reading, never the one
 // before.
 run!(text_reads_answer_in_the_cycle_of_their_text, r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 3 => n + 1, _ => never() };
     let j: i64 = json::read("[step]")$;
     let t: {v: i64} = toml::read("v = [step]")$;
@@ -329,7 +329,7 @@ run!(json_stream_tcp, r#"{
     use sys::io::{Read, Write};
     use sys::tcp::Socket;
     type Msg = {age: i64, name: string};
-    let server: sys::tcp::TcpStream = never();
+    let mut server: sys::tcp::TcpStream = never();
     let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| server <- c)?;
     let addr = sys::tcp::server_addr(srv);
     let client = sys::tcp::connect(addr)?;
@@ -347,7 +347,7 @@ run!(json_stream_nested, r#"{
     use sys::tcp::Socket;
     type Inner = {label: string, value: i64};
     type Outer = {items: Array<Inner>, count: i64};
-    let server: sys::tcp::TcpStream = never();
+    let mut server: sys::tcp::TcpStream = never();
     let srv = sys::tcp::serve(#addr: "127.0.0.1:0", #handler: |c: sys::tcp::TcpStream| server <- c)?;
     let addr = sys::tcp::server_addr(srv);
     let client = sys::tcp::connect(addr)?;

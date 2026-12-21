@@ -235,8 +235,8 @@ let result = data_table(#selection: &sel, #table: &tbl)
 async fn on_select_fires_on_click() -> Result<()> {
     let code = r#"
 
-let sel = [];
-let last_clicked = "";
+let mut sel = [];
+let mut last_clicked = "";
 let tbl = { rows: ["r0", "r1"], columns: ["c0"] };
 let result = data_table(
     #selection: &sel,
@@ -267,7 +267,7 @@ let result = data_table(
 async fn on_header_click_fires() -> Result<()> {
     let code = r#"
 
-let clicked_col = "";
+let mut clicked_col = "";
 let tbl = { rows: ["r0"], columns: ["c0", "c1"] };
 let result = data_table(
     #on_header_click: |#column: string| clicked_col <- column,
@@ -303,7 +303,7 @@ async fn header_click_cycles_sort_state() -> Result<()> {
     let code = r#"
 
 let tbl = { rows: ["r0"], columns: ["c0", "c1"] };
-let sort_by: Array<SortBy> = [];
+let mut sort_by: Array<SortBy> = [];
 let result = data_table(
     #sort_by: &sort_by,
     #on_header_click: |#column: string|
@@ -816,7 +816,7 @@ fn sparkline_decimation() {
 async fn on_edit_text_column() -> Result<()> {
     let code = r#"
 
-let log = "";
+let mut log = "";
 let edit = |#path: string, #value: Any| log <- "[path]=[value]";
 let tbl = { rows: ["r0"], columns: [
         text_column(#name: "c0", #source: &"old", #on_edit: edit)
@@ -846,7 +846,7 @@ let result = data_table(
 async fn on_edit_text_column_parses_number() -> Result<()> {
     let code = r#"
 
-let got: Any = null;
+let mut got: Any = null;
 let edit = |#path: string, #value: Any| got <- value;
 let tbl = { rows: ["r0"], columns: [
         text_column(#name: "c0", #source: &"1", #on_edit: edit)
@@ -871,7 +871,7 @@ let result = data_table(
 async fn on_edit_text_cancel() -> Result<()> {
     let code = r#"
 
-let log = "";
+let mut log = "";
 let edit = |#path: string, #value: Any| log <- "[path]=[value]";
 let tbl = { rows: ["r0"], columns: [
         text_column(#name: "c0", #source: &"x", #on_edit: edit)
@@ -901,7 +901,7 @@ let result = data_table(
 async fn on_edit_toggle_column() -> Result<()> {
     let code = r#"
 
-let log = "";
+let mut log = "";
 let toggled = |#path: string, #value: bool| log <- "[path]=[value]";
 let tbl = { rows: ["r0"], columns: [
         { name: "c0", typ: `Toggle({ on_edit: toggled }),
@@ -944,7 +944,7 @@ let result = data_table(
 async fn on_edit_combo_column() -> Result<()> {
     let code = r#"
 
-let log = "";
+let mut log = "";
 let pick = |#path: string, #value: string| log <- "[path]=[value]";
 let tbl = { rows: ["r0"], columns: [
         { name: "c0", typ: `Combo({
@@ -1000,7 +1000,7 @@ let result = data_table(
 async fn on_edit_spin_column() -> Result<()> {
     let code = r#"
 
-let log = "";
+let mut log = "";
 let bumped = |#path: string, #value: f64| log <- "[path]=[value]";
 let tbl = { rows: ["r0"], columns: [
         { name: "c0", typ: `Spin({ min: 0.0, max: 10.0, increment: 1.0, on_edit: bumped }),
@@ -1099,7 +1099,7 @@ let result = data_table(#table: &tbl)
 async fn on_click_button_column() -> Result<()> {
     let code = r#"
 
-let log = "";
+let mut log = "";
 let pressed = |#path: string, #value: Any| log <- "[path]=[value]";
 let tbl = { rows: ["r0"], columns: [
         { name: "c0", typ: `Button({ on_click: pressed }),
@@ -1141,7 +1141,7 @@ let result = data_table(
 async fn on_update_fires_for_subscribed_cell() -> Result<()> {
     let code = r#"
 
-let log = "";
+let mut log = "";
 sys::net::publish("/local/dt7/r0/c0", v64:42);
 let tbl = { rows: ["/local/dt7/r0"], columns: ["c0"] };
 let result = data_table(
@@ -1171,7 +1171,7 @@ let result = data_table(
 async fn on_update_skips_a_map() -> Result<()> {
     let code = r#"
 
-let log: Array<string> = [];
+let mut log: Array<string> = [];
 sys::net::publish("/local/dt_map/r0/c0", {"a" => 1});
 sys::net::publish("/local/dt_map/r0/c1", v64:42);
 let tbl = { rows: ["/local/dt_map/r0"], columns: ["c0", "c1"] };
@@ -1244,7 +1244,7 @@ async fn a_connected_map_source_shows_every_update() -> Result<()> {
 
 sys::net::publish("/local/dt8b/r0/c0", v64:0);
 sys::net::publish("/local/dt8b/r1/c0", v64:0);
-let data: Map<string, Map<string, i64>> = {};
+let mut data: Map<string, Map<string, i64>> = {};
 let push = |row: string, sum: i64| {
     let sums = opt::or_default(map::get(data, "sum"), {});
     data <- sum ~ map::insert(data, "sum", map::insert(sums, row, sum))
@@ -1326,7 +1326,7 @@ let result = data_table(
 async fn on_resize_fires_on_drag() -> Result<()> {
     let code = r#"
 
-let log = 0.0;
+let mut log = 0.0;
 let on_w = |new_w: f64| log <- new_w;
 let w = 100.0;
 let tbl = { rows: ["r0"], columns: [
@@ -1416,7 +1416,7 @@ async fn sparkline_defaults_ignore_other_columns() -> Result<()> {
     let code = r#"
 
 let other = "a";
-let sort: Array<SortBy> = [];
+let mut sort: Array<SortBy> = [];
 let resort = |t: Any| sort <- t ~ [{ column: "other", direction: `Descending }];
 let tbl = { rows: ["r0"], columns: [
         text_column(#name: "other", #source: &other),
@@ -1444,9 +1444,9 @@ let result = data_table(#sort_by: &sort, #table: &tbl)
 async fn keyboard_nav_arrows_and_enter() -> Result<()> {
     let code = r#"
 
-let sel = [];
-let selected = "";
-let activated = "";
+let mut sel = [];
+let mut selected = "";
+let mut activated = "";
 let tbl = { rows: ["r0", "r1"], columns: ["c0", "c1"] };
 let result = data_table(
     #selection: &sel,
@@ -1499,8 +1499,8 @@ let result = data_table(
 async fn name_click_activate_only() -> Result<()> {
     let code = r#"
 
-let sel_log = "";
-let act_log = "";
+let mut sel_log = "";
+let mut act_log = "";
 let tbl = { rows: ["r0"], columns: ["c0"] };
 let result = data_table(
     #on_select: |#path: string| sel_log <- path,
@@ -1556,7 +1556,7 @@ let result = data_table(
 async fn auto_fit_asks_on_resize_without_a_width_ref() -> Result<()> {
     let code = r#"
 
-let log = 0.0;
+let mut log = 0.0;
 let long = "wider than MIN_COL_WIDTH default";
 let tbl = { rows: ["r0"], columns: [
         text_column(#name: "c0", #source: &long, #on_resize: |w: f64| log <- w)
@@ -1662,7 +1662,7 @@ let result = data_table(
 async fn sparkline_negative_history_accepts_updates() -> Result<()> {
     let code = r#"
 
-let c = 0;
+let mut c = 0;
 c <- sys::time::timer(duration:100.ms, false) ~ 5;
 sys::net::publish("/local/dt_hs/r0/load", c);
 let tbl = { rows: ["/local/dt_hs/r0"], columns: [
@@ -1693,7 +1693,7 @@ let result = data_table(
 async fn button_column_passes_typed_raw_value() -> Result<()> {
     let code = r#"
 
-let pressed_val: Any = null;
+let mut pressed_val: Any = null;
 let pressed = |#path: string, #value: Any| {
     pressed_val <- value;
     null
@@ -1785,7 +1785,7 @@ async fn pending_source_stays_blank_with_no_subscription_until_value_arrives()
 sys::net::publish("/local/dt_pend/r0/real", "real-val");
 sys::net::publish("/local/dt_pend/r0/late", "from-publisher");
 let src: gui::data_table::Source = never();
-let seen: Array<string> = [];
+let mut seen: Array<string> = [];
 let on_update = |#path: string, #value: Primitive| on path {
     seen <- array::push(seen, path)
 };
@@ -2159,8 +2159,8 @@ let result = data_table(#table: &tbl)
 async fn a_column_named_name_is_not_the_row_name() -> Result<()> {
     let code = r#"
 
-let sel = "";
-let act = "";
+let mut sel = "";
+let mut act = "";
 let tbl = { rows: ["r0"], columns: ["name"] };
 let result = data_table(
     #show_row_name: &false,
@@ -2251,9 +2251,9 @@ async fn table_keys_and_the_cell_editor() -> Result<()> {
     use iced_core::keyboard::key::Named;
     let code = r#"
   use gui::keyboard_area::{KeyEvent, keyboard_area};
-let key = "";
-let got: Any = null;
-let sel: Array<string> = [];
+let mut key = "";
+let mut got: Any = null;
+let mut sel: Array<string> = [];
 let edit = |#path: string, #value: Any| got <- value;
 let tbl = { rows: ["r0"], columns: [
         text_column(#name: "c0", #source: &`Netidx(null), #on_edit: edit)
@@ -2351,7 +2351,7 @@ let result = data_table(#table: &tbl)
 async fn a_width_ref_wins_over_a_drag() -> Result<()> {
     let code = r#"
 
-let w = 100.0;
+let mut w = 100.0;
 let clamp = |x: f64| w <- select x > 150.0 { true => 150.0, false => x };
 let tbl = { rows: ["r0"], columns: [
         text_column(#name: "c0", #source: &"x", #width: &w, #on_resize: clamp)
@@ -2420,7 +2420,7 @@ fn truncation_respects_characters() {
 async fn a_value_cell_selects_its_row_path() -> Result<()> {
     let code = r#"
 
-let sel = "";
+let mut sel = "";
 let tbl = { rows: ["r0"], columns: [] };
 let result = data_table(#on_select: |#path: string| sel <- path, #table: &tbl)
 "#;
@@ -2481,7 +2481,7 @@ let result = table(&[table_column(&text(&"t"))], &[[dt]])
 #[tokio::test(flavor = "current_thread")]
 async fn table_updates_preserve_surviving_column_widths() -> Result<()> {
     let mut h = dt(r#"
-        let tbl = { rows: ["r0"], columns: ["a", "b", "c", "d", "e", "f", "gone"] };
+        let mut tbl = { rows: ["r0"], columns: ["a", "b", "c", "d", "e", "f", "gone"] };
         let change = |t: Any| tbl <- t ~ { rows: ["r1"], columns: ["a", "b", "c", "d", "e", "f"] };
         let result = data_table(#show_row_name: &false, #table: &tbl)
     "#).await?;
@@ -2522,7 +2522,7 @@ async fn changed_stored_sort_sources_reorder_rows() -> Result<()> {
 async fn switching_a_live_column_to_sparkline_records_updates() -> Result<()> {
     let mut h = dt(r#"
         use gui::data_table::ColumnType;
-        let typ: ColumnType = `Text({on_edit: null});
+        let mut typ: ColumnType = `Text({on_edit: null});
         let change = |t: Any| typ <- t ~ `Sparkline({history_seconds: 60.0, min: null, max: null});
         let c = 0;
         sys::net::publish("/local/dt_review06/r0/load", c);
@@ -2556,7 +2556,7 @@ async fn switching_a_live_column_to_sparkline_records_updates() -> Result<()> {
 async fn a_live_column_flipping_types_keeps_its_subscription() -> Result<()> {
     let mut h = dt(r#"
         use gui::data_table::ColumnType;
-        let typ: ColumnType = `Text({on_edit: null});
+        let mut typ: ColumnType = `Text({on_edit: null});
         let spark = |t: Any| typ <- t ~ `Sparkline({history_seconds: 60.0, min: null, max: null});
         let text = |t: Any| typ <- t ~ `Text({on_edit: null});
         let c = 0;
@@ -2620,7 +2620,7 @@ async fn space_on_toggle_keeps_table_navigation() -> Result<()> {
     let code = table_code(
         r#"
         use gui::data_table::toggle_column;
-        let sel = ["r0/on"];
+        let mut sel = ["r0/on"];
         let tbl = {rows: ["r0", "r1"], columns: [toggle_column(#name: "on", #source: &"false", #on_edit: |#path: string, #value: bool| null)]};
         let result = data_table(#show_row_name: &false, #selection: &sel, #on_select: |#path: string| sel <- [path], #table: &tbl)
     "#,
@@ -2640,7 +2640,7 @@ async fn clicking_another_cell_cancels_text_edit() -> Result<()> {
     use iced_core::keyboard::key::Named;
     let code = table_code(
         r#"
-        let sel = ["r0/a"];
+        let mut sel = ["r0/a"];
         let edit = |#path: string, #value: Any| null;
         let tbl = {rows: ["r0", "r1"], columns: [text_column(#name: "a", #source: &"a", #on_edit: edit), text_column(#name: "b", #source: &"b", #on_edit: edit)]};
         let result = data_table(#show_row_name: &false, #selection: &sel, #on_select: |#path: string| sel <- [path], #table: &tbl)
@@ -2737,7 +2737,7 @@ async fn horizontal_subscription_window_follows_scroll_and_resize() -> Result<()
 #[tokio::test(flavor = "current_thread")]
 async fn arrow_right_from_row_name_lands_on_first_data_column() -> Result<()> {
     let code_two = r#"
-let sel = ["r0"];
+let mut sel = ["r0"];
 let tbl = { rows: ["r0", "r1"], columns: ["c0", "c1"] };
 let result = data_table(
     #selection: &sel,
@@ -2751,7 +2751,7 @@ let result = data_table(
     assert_eq!(h.dt_snapshot().selection, ["r0/c0"]);
 
     let code_one = r#"
-let sel = ["r0"];
+let mut sel = ["r0"];
 let tbl = { rows: ["r0", "r1"], columns: ["c0"] };
 let result = data_table(
     #selection: &sel,
@@ -2866,8 +2866,8 @@ async fn unhandled_table_keys_reach_enclosing_keyboard_area() -> Result<()> {
     use iced_core::keyboard::key::Named;
     let code = r#"
 use gui::keyboard_area::{KeyEvent, keyboard_area};
-let keys: Array<string> = [];
-let sel: Array<string> = [];
+let mut keys: Array<string> = [];
+let mut sel: Array<string> = [];
 let tbl = { rows: ["r0"], columns: [text_column(#name: "c0", #source: &"x")] };
 let result = keyboard_area(
     #on_key_press: |e: KeyEvent| keys <- e ~ array::push(keys, e.key),

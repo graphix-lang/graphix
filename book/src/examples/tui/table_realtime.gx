@@ -2,7 +2,7 @@ use tui::{line, table::{cell, row, table}};
 
 let clock = sys::time::timer(duration:1.s, true);
 
-let cpu_val = 5;
+let mut cpu_val = 5;
 cpu_val <- {
     let v = clock ~ cpu_val;
     max(0, min(100, v + rand::rand(#clock, #start: -5, #end: 6)))

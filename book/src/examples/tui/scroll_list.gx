@@ -7,9 +7,9 @@ use tui::{
 
 let items = array::init(30, |i| line("Item [i + 1]"));
 let last = array::len(items) - 1;
-let selected = 0;
-let scroll_pos = 0;
-let size: Size = never();
+let mut selected = 0;
+let mut scroll_pos = 0;
+let mut size: Size = never();
 let visible = size.height;
 
 // Auto-scroll to keep selection visible

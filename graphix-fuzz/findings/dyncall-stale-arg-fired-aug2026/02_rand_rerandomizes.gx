@@ -32,7 +32,7 @@
 // 2026-10-12: neither builtin has a fast-call entry now (strict fusion),
 // so the region never fuses; the pin keeps the program without #[native].
 {
-  let n = 0;
+  let mut n = 0;
   select n { x if x < 2 => n <- (x ~ n) + 1, _ => never() };
   let clock = i64:1;
   let r =

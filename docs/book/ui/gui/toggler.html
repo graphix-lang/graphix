@@ -195,8 +195,8 @@ val toggler: fn(
 <pre><code class="language-graphix">use gui::{window, column::column, text::text, toggler::toggler};
 mod icon;
 
-let wifi = true;
-let bluetooth = false;
+let mut wifi = true;
+let mut bluetooth = false;
 
 let col = column(
     #spacing: &amp;15.0,

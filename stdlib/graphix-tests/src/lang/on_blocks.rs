@@ -12,7 +12,7 @@ use graphix_package_core::{
 macro_rules! clocked {
     ($body:literal) => {
         concat!(
-            "{ let step = 0; step <- select step { n if n < 8 => n + 1, _ => never() }; ",
+            "{ let mut step = 0; step <- select step { n if n < 8 => n + 1, _ => never() }; ",
             "let k = select step { 2 => null, 5 => null, 7 => null, _ => never() }; ",
             $body,
             " }"
@@ -24,7 +24,7 @@ macro_rules! clocked {
 run!(
     a_connect_is_sampled_on_the_event,
     clocked!(
-        "let z = step * 10; let y = -1; on k { y <- z }; array::group(y, |i, _| i == 4)"
+        "let z = step * 10; let mut y = -1; on k { y <- z }; array::group(y, |i, _| i == 4)"
     ),
     prints("[i64:-1, i64:20, i64:50, i64:70]")
 );
@@ -32,7 +32,7 @@ run!(
 // A read of a binding the block also writes is its value before the event.
 run!(
     a_binding_read_and_written_counts_the_events,
-    clocked!("let n = 0; on k { n <- n + 1 }; array::group(n, |i, _| i == 4)"),
+    clocked!("let mut n = 0; on k { n <- n + 1 }; array::group(n, |i, _| i == 4)"),
     prints("[i64:0, i64:1, i64:2, i64:3]")
 );
 
@@ -40,7 +40,7 @@ run!(
 // constant in an arm, the block's own value.
 run!(
     a_constant_acts_once_an_event,
-    clocked!("let n = 5; on k { n <- 0 }; array::group(n, |i, _| i == 4)"),
+    clocked!("let mut n = 5; on k { n <- 0 }; array::group(n, |i, _| i == 4)"),
     prints("[i64:5, i64:0, i64:0, i64:0]")
 );
 
@@ -55,8 +55,8 @@ run!(
 run!(
     a_read_with_no_value_stops_only_what_reads_it,
     clocked!(
-        "let late = never(); late <- select step { 6 => 100, _ => never() }; \
-         let a = 0; let b = 0; on k { a <- a + 1; b <- late }; \
+        "let mut late = never(); late <- select step { 6 => 100, _ => never() }; \
+         let mut a = 0; let mut b = 0; on k { a <- a + 1; b <- late }; \
          array::group((a, b), |i, _| i == 4)"
     ),
     prints("[[i64:0, i64:0], [i64:1, i64:0], [i64:2, i64:0], [i64:3, i64:100]]")
@@ -67,7 +67,7 @@ run!(
     the_events_value_is_named,
     clocked!(
         "let ev = select step { 3 => (1, \"a\"), 6 => (2, \"b\"), _ => never() }; \
-         let got = (0, \"\"); on let (n, s) = ev { got <- (n * 10, s) }; \
+         let mut got = (0, \"\"); on let (n, s) = ev { got <- (n * 10, s) }; \
          array::group(got, |i, _| i == 3)"
     ),
     prints(r#"[[i64:0, ""], [i64:10, "a"], [i64:20, "b"]]"#)
@@ -93,7 +93,7 @@ run!(
 run!(
     a_callee_driven_by_a_constant_argument_runs_at_each_event,
     clocked!(
-        "let total = 0; let bump = |label: string, by: i64| total <- by ~ total + by; \
+        "let mut total = 0; let bump = |label: string, by: i64| total <- by ~ total + by; \
          let name = \"hits\"; on k { bump(name, 1) }; array::group(total, |i, _| i == 4)"
     ),
     prints("[i64:0, i64:1, i64:2, i64:3]")
@@ -119,9 +119,9 @@ run!(
 run!(
     a_constant_stands_between_events_as_a_read_does,
     clocked!(
-        "let h2 = |p: i64, q: i64| p + count(q); let y = 0; \
+        "let h2 = |p: i64, q: i64| p + count(q); let mut y = 0; \
          y <- select step { 3 => 4, _ => never() }; \
-         let a = 0; let b = 0; let c = 0; let seven = 7; \
+         let mut a = 0; let mut b = 0; let mut c = 0; let seven = 7; \
          on k { select live(y) { 4 => a <- h2(7, live(y)), _ => never() } }; \
          on k { select live(y) { 4 => { let s = 7; b <- h2(s, live(y)) }, _ => never() } }; \
          on k { select live(y) { 4 => c <- h2(seven, live(y)), _ => never() } }; \
@@ -135,7 +135,7 @@ run!(
 run!(
     an_argument_that_calls_a_function_of_the_block_is_fired_in_place,
     clocked!(
-        "let h2 = |p: i64, q| p + count(q); let a = 0; \
+        "let h2 = |p: i64, q| p + count(q); let mut a = 0; \
          on k { let z = || 5; a <- h2(z(), k) }; array::group(a, |i, _| i == 4)"
     ),
     prints("[i64:0, i64:6, i64:7, i64:8]")
@@ -145,7 +145,7 @@ run!(
 run!(
     a_call_over_constants_is_issued_at_each_event,
     clocked!(
-        "let n = 0; let bump = |x| n <- x ~ n + x; on k { bump(10) }; \
+        "let mut n = 0; let bump = |x| n <- x ~ n + x; on k { bump(10) }; \
          array::group(n, |i, _| i == 4)"
     ),
     prints("[i64:0, i64:10, i64:20, i64:30]")
@@ -178,7 +178,7 @@ run!(
 run!(
     a_read_through_a_reference_is_taken_at_the_event,
     clocked!(
-        "let v = 1; let r = &mut v; on k { *r <- *r + 10 }; array::group(v, |i, _| i == 4)"
+        "let mut v = 1; let r = &mut v; on k { *r <- *r + 10 }; array::group(v, |i, _| i == 4)"
     ),
     prints("[i64:1, i64:11, i64:21, i64:31]")
 );
@@ -195,7 +195,7 @@ run!(
 run!(
     a_handler_answers_and_writes_in_the_events_cycle,
     clocked!(
-        "let m = 0; let s = 0; \
+        "let mut m = 0; let mut s = 0; \
          let h = |c| on c { select c { \
            2 => { m <- m + 1; `Stop }, \
            5 => { s <- 9; m <- 0; `Stop }, \
@@ -214,7 +214,7 @@ run!(
 run!(
     a_reference_read_in_a_lambda_is_taken_at_the_event,
     clocked!(
-        "let r = &step; let out = -1; on k { let g = |q: i64| q + *r; out <- g(0) }; \
+        "let r = &step; let mut out = -1; on k { let g = |q: i64| q + *r; out <- g(0) }; \
          array::group(out, |i, _| i == 4)"
     ),
     prints("[i64:-1, i64:2, i64:5, i64:7]")
@@ -225,7 +225,7 @@ run!(
 run!(
     a_reference_read_in_an_arm_that_wakes_late_is_the_last_events,
     clocked!(
-        "let r = &step; let out = -1; \
+        "let r = &step; let mut out = -1; \
          on k { out <- select live(step) % 2 { 0 => *r, _ => -5 } }; \
          array::group(out, |i, _| i == 9)"
     ),
@@ -236,7 +236,7 @@ run!(
 run!(
     a_nested_block_takes_its_own_clock,
     clocked!(
-        "let j = select step { 3 => null, _ => never() }; let n = 0; \
+        "let j = select step { 3 => null, _ => never() }; let mut n = 0; \
          on k { on j { n <- step } }; array::group(n, |i, _| i == 2)"
     ),
     prints("[i64:0, i64:3]")
@@ -244,13 +244,13 @@ run!(
 
 run!(
     a_catch_in_the_block_is_refused,
-    "{ let k = 1; let x = 0; on k { catch(e) x <- 0; x <- 1 } }",
+    "{ let k = 1; let mut x = 0; on k { catch(e) x <- 0; x <- 1 } }",
     refused("catch is not allowed inside an on block")
 );
 
 run!(
     an_until_in_the_block_is_refused,
-    "{ let k = 1; let x = 0; on k { until x > 0; x <- 1 } }",
+    "{ let k = 1; let mut x = 0; on k { until x > 0; x <- 1 } }",
     refused("`until` is only legal in a seq block")
 );
 
@@ -303,14 +303,14 @@ run!(
 run!(
     untaken_arm_calls_raises_ops_and_mut_refs_are_not_hoisted,
     r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 6 => n + 1, _ => never() };
     let tick = select step { 2 => null, 4 => null, _ => never() };
-    let hits = 0;
+    let mut hits = 0;
     let boom = || { hits <- 1; 99 };
     let flag = false;
-    let out = -1;
-    let errs = 0;
+    let mut out = -1;
+    let mut errs = 0;
     catch(e) errs <- e ~ errs + 1;
     on tick {
         select flag {
@@ -334,14 +334,14 @@ run!(
 run!(
     unfired_on_block_does_not_run_arm_calls_or_raises,
     r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 4 => n + 1, _ => never() };
     let tick: null = never();
-    let hits = 0;
+    let mut hits = 0;
     let boom = || { hits <- 1; 99 };
     let flag = true;
-    let out = -1;
-    let errs = 0;
+    let mut out = -1;
+    let mut errs = 0;
     catch(e) errs <- e ~ errs + 1;
     on tick {
         select flag {
@@ -374,9 +374,9 @@ run!(
 run!(
     on_place_through_deref_mutates_real_referent,
     r#"{
-    let a = [10, 20];
-    let s = { f: 1 };
-    let x = 7;
+    let mut a = [10, 20];
+    let mut s = { f: 1 };
+    let mut x = 7;
     let k = 1;
     let go = |ra: &mut Array<i64>, rs: &mut { f: i64 }, rx: &mut i64, k| on k {
         let pa = &mut (*ra)[0];
@@ -388,7 +388,7 @@ run!(
         0
     };
     let _ = go(&mut a, &mut s, &mut x, k);
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 4 => n + 1, _ => never() };
     select step { 3 => (a, s.f, x), _ => never() }
 }"#,
@@ -398,7 +398,7 @@ run!(
 run!(
     on_place_through_deref_refuses_ill_typed_write,
     r#"{
-    let a = [10, 20];
+    let mut a = [10, 20];
     let k = 1;
     let go = |ra: &mut Array<i64>, k| on k { let p = &mut (*ra)[0]; *p <- "kiwi"; 0 };
     go(&mut a, k)
@@ -421,17 +421,17 @@ run!(
 run!(
     on_any_constant_arms_are_clocked,
     r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 10 => n + 1, _ => never() };
-    let k = never<i64>();
+    let mut k = never<i64>();
     k <- select step { 2 | 6 => step, _ => never() };
     let v = step * 10;
-    let late = never<i64>();
+    let mut late = never<i64>();
     late <- select step { 5 => 555, _ => never() };
-    let out_any = -1;
+    let mut out_any = -1;
     on k { out_any <- any(late, 0) };
     let val_any = on k { any(v, 999) };
-    let log = [];
+    let mut log = [];
     log <- select step { 2 | 4 | 7 | 8 => array::push(log, (step, out_any, val_any)), _ => never() };
     select step { 9 => log, _ => never() }
 }"#,
@@ -443,9 +443,9 @@ run!(
 run!(
     on_compound_and_lambda_derefs_are_clocked,
     r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 10 => n + 1, _ => never() };
-    let k = never<i64>();
+    let mut k = never<i64>();
     k <- select step { 2 | 6 => step, _ => never() };
     let v = step * 10;
     let r = &v;
@@ -460,13 +460,13 @@ run!(
     let wake_paren = on k { select live(step) { 4 => *(r), _ => -1 } };
     let wake_dbl = on k { select live(step) { 4 => **rr, _ => -1 } };
     let wake_field = on k { select live(step) { 4 => *(s.r), _ => -1 } };
-    let hoisted_lam_cap: fn(q: i64) -> i64 = |q: i64| q;
+    let mut hoisted_lam_cap: fn(q: i64) -> i64 = |q: i64| q;
     on k { hoisted_lam_cap <- |q: i64| q + v };
     let snap4 = (step ~ lam_plain, step ~ lam_paren, step ~ lam_dbl, step ~ lam_field, step ~ lam_local, step ~ wake_plain, step ~ wake_paren, step ~ wake_dbl, step ~ wake_field, step ~ hoisted_lam_cap(1));
     let snap8 = (step ~ lam_plain, step ~ lam_paren, step ~ lam_dbl, step ~ lam_field, step ~ lam_local, step ~ hoisted_lam_cap(1));
-    let at4 = never();
+    let mut at4 = never();
     at4 <- select step { 4 => snap4, _ => never() };
-    let at8 = never();
+    let mut at8 = never();
     at8 <- select step { 8 => snap8, _ => never() };
     (at4, at8)
 }"#,
@@ -480,24 +480,24 @@ run!(
 run!(
     on_clocks_function_and_ref_values,
     r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 12 => n + 1, _ => never() };
-    let key = never<i64>();
+    let mut key = never<i64>();
     key <- select step { 2 | 5 | 8 => step, _ => never() };
     let menu = |x: i64| "menu [x]";
     let settings = |x: i64| "settings [x]";
     let a = 10;
     let b = 20;
-    let cb: fn(x: i64) -> string = menu;
-    let cur = &a;
-    let lit: fn(x: i64) -> i64 = |x: i64| x;
+    let mut cb: fn(x: i64) -> string = menu;
+    let mut cur = &a;
+    let mut lit: fn(x: i64) -> i64 = |x: i64| x;
     on key { cb <- settings; cur <- &b; lit <- |x: i64| x + 100 };
     let apply = |f: fn(x: i64) -> string| f(1);
     let answer = on key { apply(settings) };
-    let calls = 0;
+    let mut calls = 0;
     calls <- answer ~ calls + 1;
-    let screen: fn(x: i64) -> string = menu;
-    let cur2 = &a;
+    let mut screen: fn(x: i64) -> string = menu;
+    let mut cur2 = &a;
     let h = |e: i64| on e {
         select e {
             5 => { screen <- settings; cur2 <- &b; `Stop },
@@ -507,20 +507,20 @@ run!(
     h(key);
     let inc = |x: i64| x + 1;
     let dbl = |x: i64| x * 2;
-    let strategy: fn(x: i64) -> i64 = inc;
+    let mut strategy: fn(x: i64) -> i64 = inc;
     strategy <- select step { 6 => dbl, _ => never() };
-    let saved: fn(x: i64) -> i64 = |x: i64| x;
+    let mut saved: fn(x: i64) -> i64 = |x: i64| x;
     on key { saved <- strategy };
-    let loc_calls = 0;
+    let mut loc_calls = 0;
     let bump = |f: fn(x: i64) -> i64| loc_calls <- f ~ loc_calls + f(1);
-    let loc_cb: fn(x: i64) -> i64 = |x: i64| x;
+    let mut loc_cb: fn(x: i64) -> i64 = |x: i64| x;
     on key {
         let local_inc = |x: i64| x + 10;
         bump(local_inc);
         loc_cb <- local_inc
     };
     let snap = (step ~ cb(1), step ~ *cur, step ~ lit(1), step ~ calls, step ~ screen(1), step ~ *cur2, step ~ saved(10), step ~ loc_calls, step ~ loc_cb(1));
-    let log = [];
+    let mut log = [];
     log <- select step { 2 | 4 | 8 | 10 => array::push(log, snap), _ => never() };
     select step { 11 => log, _ => never() }
 }"#,
@@ -534,26 +534,26 @@ run!(
 run!(
     on_shadowed_fn_name_still_samples_outer,
     r#"{
-    let step = 0;
+    let mut step = 0;
     step <- select step { n if n < 10 => n + 1, _ => never() };
-    let k = never<i64>();
+    let mut k = never<i64>();
     k <- select step { 3 | 7 => step, _ => never() };
     let x = step * 10;
     let apply = |f: fn(i64) -> i64| f(1);
-    let out_a = -1;
+    let mut out_a = -1;
     on k {
         out_a <- x;
         let g = |x: fn(i64) -> i64| apply(x);
         g(|a| a + 1)
     };
-    let out_b = -1;
+    let mut out_b = -1;
     on k {
         out_b <- x;
         let x = |a: i64| a + 1;
         apply(x)
     };
     let snap = (step ~ out_a, step ~ out_b);
-    let log = [];
+    let mut log = [];
     log <- select step { 3 | 5 | 9 => array::push(log, snap), _ => never() };
     select step { 10 => log, _ => never() }
 }"#,

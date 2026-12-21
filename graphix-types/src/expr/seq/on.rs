@@ -950,7 +950,13 @@ pub(super) fn desugar(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
     let mut out: LPooled<Vec<Expr>> = LPooled::take();
     out.push(let_bind(pos, &clock, None, trigger.expr().clone()));
     if let SeqTrigger::Bind(b) = trigger {
-        out.push(let_pat(pos, b.pattern.clone(), b.typ.clone(), r#ref(pos, &clock)))
+        out.push(let_pat(
+            pos,
+            b.mutable,
+            b.pattern.clone(),
+            b.typ.clone(),
+            r#ref(pos, &clock),
+        ))
     }
     for (cell, read) in samples.drain(..) {
         if used.contains(&cell) {

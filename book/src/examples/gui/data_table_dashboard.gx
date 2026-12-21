@@ -24,13 +24,14 @@ mod icon;
 // * Selection echoed in the footer
 
 let tick = time::timer(duration:1.s, true);
-let t = 0.;
+let mut t = 0.;
 t <- tick ~ t + 1.;
 
 type State = [`Healthy, `Degraded, `Down];
 
 // Publish a fleet of 1024 services. state is writable (Combo).
 let svc = |#state:State, #cpu:f64, #uptime:f64, #name:string| {
+    let mut state = state;
     net::publish(
         #on_write: |v: State| state <- v,
         "/local/graphix/data_table_dashboard/[name]/state",
@@ -55,7 +56,7 @@ array::init(1024, |i| svc(
     #cpu:rn(0., 30.) + rn(1., 5.) * math::sin((t + rn(0., 5.)) / rn(1., 5.))
 ));
 
-let last_action = "";
+let mut last_action = "";
 
 // Map the resolver-derived columns array. Bare-string entries
 // (anything we don't recognize) pass through as default Text columns;
@@ -97,7 +98,7 @@ let make_columns = |raw: Array<string>| array::map(raw, |name| select name {
 
 // Caller-side filter: apply the regex to the Table's rows, then
 // rewrap with the column specs.
-let pattern = "";
+let mut pattern = "";
 let tbl: Table = {
     let raw = net::list_table("/local/graphix/data_table_dashboard")$;
     let rows = select str::len(pattern) {
@@ -113,12 +114,12 @@ let tbl: Table = {
     { rows, columns: make_columns(raw.columns) }
 };
 
-let sort_col = "state";
-let sort_dir: SortDirection = `Ascending;
+let mut sort_col = "state";
+let mut sort_dir: SortDirection = `Ascending;
 let sort_by: Array<SortBy> = [{ column: sort_col, direction: sort_dir }];
 
 // Selection + footer
-let selection: Array<string> = [];
+let mut selection: Array<string> = [];
 
 let controls = row(
     #spacing: &10.0,

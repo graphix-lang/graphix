@@ -288,6 +288,7 @@ impl RaiseProbe {
                 pos: SourcePosition::default(),
                 ori: Arc::new(Origin::default()),
                 binder: None,
+                mutable: false,
             }),
         );
         (Self(id), scope.with_catch((id, ExprId::new()), HandlerKind::Catch))
@@ -475,6 +476,7 @@ impl Catch {
                 spec.ori.clone(),
             )
             .id;
+        ctx.env.mark_binder(bind_id, crate::env::Binder::Catch);
         // the handler compiles before this catch registers, so a
         // rethrowing `?` inside it never resolves to itself
         let handler =
@@ -510,7 +512,9 @@ impl Catch {
             CatchRole::Try { action, capture } => {
                 let node =
                     compile_sink(ctx, flags, (**action).clone(), &catch_scope, top_id)?;
-                let role = AbortRole::try_role(lookup(ctx, capture)?);
+                let capture_id = lookup(ctx, capture)?;
+                ctx.env.mark_binder(capture_id, crate::env::Binder::Catch);
+                let role = AbortRole::try_role(capture_id);
                 Some(CatchAction::with(node, role))
             }
         };
@@ -2223,6 +2227,7 @@ impl ErrorRelay {
                 crate::node::genn::SYNTHETIC.clone(),
             )
             .id;
+        ctx.env.mark_binder(bind_id, crate::env::Binder::Catch);
         ctx.record_ref(bind_id, top_id);
         let covered = scope.with_catch((bind_id, top_id), HandlerKind::Catch);
         let handler = covered.dynamic.handler().unwrap();

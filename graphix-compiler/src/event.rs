@@ -1,6 +1,6 @@
 use crate::{
-    BindId, CustomBuiltinType, LambdaInstanceId, StaticHold, TagValue, TypArc, branch,
-    expr, expr::ExprId, prune, seek, typ,
+    BindId, CustomBuiltinType, LambdaInstanceId, TagValue, TypArc, branch, expr,
+    expr::ExprId, prune, seek, typ,
 };
 use ahash::AHashMap;
 use arcstr::ArcStr;
@@ -322,11 +322,9 @@ pub struct Refs {
     /// Stop at each lambda callee, recording its instance, instead of
     /// walking its body.
     pub(crate) callees: Option<Vec<LambdaInstanceId>>,
-    /// Collect the static holds of the nodes walked ([`StaticHold`]).
-    pub(crate) static_holds: Option<Vec<(BindId, Arc<expr::Expr>)>>,
-    /// Collect each static hold of the nodes walked once, by its address
-    /// ([`Refs::holders`]).
-    pub(crate) holders: Option<AHashMap<usize, (BindId, ExprId)>>,
+    /// Collect the statically-resolved callee bindings walked (for debugger
+    /// `why` through fused kernels).
+    pub(crate) inlined_callees: Option<Vec<BindId>>,
     /// What a debugger's walk looks for (`seek.rs`).
     pub(crate) seek: Option<Box<seek::Seek>>,
 }
@@ -338,56 +336,29 @@ impl Refs {
     }
 
     /// A walk of one body that stops at its lambda callees
-    /// ([`Refs::take_callees`]), collecting its static holds
-    /// ([`Refs::take_static_holds`]).
+    /// ([`Refs::take_callees`]).
     pub(crate) fn stopping_at_callees() -> Self {
-        Self {
-            callees: Some(Vec::new()),
-            static_holds: Some(Vec::new()),
-            ..Self::default()
-        }
+        Self { callees: Some(Vec::new()), ..Self::default() }
     }
 
-    /// A walk of a whole tree, callee bodies included, that collects its
-    /// static holds ([`Refs::take_static_holds`]).
-    pub(crate) fn holding() -> Self {
-        Self { static_holds: Some(Vec::new()), ..Self::default() }
+    /// A walk of a whole tree, callee bodies included, that collects the
+    /// statically-resolved callee bindings inlined into it.
+    pub(crate) fn collecting_callees() -> Self {
+        Self { inlined_callees: Some(Vec::new()), ..Self::default() }
     }
 
     pub(crate) fn take_callees(&mut self) -> Vec<LambdaInstanceId> {
         self.callees.take().unwrap_or_default()
     }
 
-    pub(crate) fn take_static_holds(&mut self) -> Vec<(BindId, Arc<expr::Expr>)> {
-        self.static_holds.take().unwrap_or_default()
+    pub(crate) fn take_inlined_callees(&mut self) -> Vec<BindId> {
+        self.inlined_callees.take().unwrap_or_default()
     }
 
-    /// A walk of a whole tree, callee bodies included, that collects each
-    /// static hold it holds once ([`Refs::take_holders`]).
-    pub(crate) fn holders() -> Self {
-        Self { holders: Some(AHashMap::default()), ..Self::default() }
-    }
-
-    /// The binding and the call of each hold [`Refs::holders`] collected.
-    pub(crate) fn take_holders(&mut self) -> Vec<(BindId, ExprId)> {
-        self.holders.take().map(|h| h.into_values().collect()).unwrap_or_default()
-    }
-
-    /// Record the static holds of a walked node.
-    pub(crate) fn static_holds<'a>(
-        &mut self,
-        holds: impl IntoIterator<Item = &'a StaticHold>,
-    ) {
-        match (&mut self.static_holds, &mut self.holders) {
-            (Some(out), _) => {
-                out.extend(holds.into_iter().map(|h| (h.id, h.call.clone())))
-            }
-            (None, Some(out)) => out.extend(
-                holds
-                    .into_iter()
-                    .map(|h| (h as *const StaticHold as usize, (h.id, h.call.id))),
-            ),
-            (None, None) => (),
+    /// Record statically-resolved callee bindings of a walked node.
+    pub(crate) fn inlined_callees(&mut self, ids: &[BindId]) {
+        if let Some(out) = &mut self.inlined_callees {
+            out.extend_from_slice(ids);
         }
     }
 

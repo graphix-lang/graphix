@@ -522,9 +522,9 @@ run!(list_iter, LIST_ITER, |v: Result<&Value>| {
 
 const LIST_ITERQ: &str = r#"
 {
-   let l = list::from_array([1, 2, 3, 4]);
+   let mut l = list::from_array([1, 2, 3, 4]);
    l <- list::from_array([5, 6, 7, 8]);
-   let clock: Any = once(null);
+   let mut clock: Any = once(null);
    let v = list::iterq(#clock, l);
    clock <- v;
    array::group(v, |n, _| n == 8)
@@ -539,7 +539,7 @@ run!(list_iterq, LIST_ITERQ, |v: Result<&Value>| {
 // recomputes (106); the settled value is read in every mode.
 async fn list_fold_dynamic_init_converges(mode: Mode) -> Result<()> {
     let prog = "{ \
-        let init = 0; \
+        let mut init = 0; \
         init <- select init { 0 => init ~ 100, _ => never() }; \
         list::fold(list::from_array([1, 2, 3]), init, |acc, x| x + acc) \
     }";
@@ -653,7 +653,7 @@ run!(list_fold_map_acc, LIST_FOLD_MAP_ACC, |v: Result<&Value>| {
 // The list grows a cycle in; the fold re-fires with the new length.
 async fn list_fold_resize_converges(mode: Mode) -> Result<()> {
     let prog = "{ \
-        let l = list::from_array([1, 2, 3]); \
+        let mut l = list::from_array([1, 2, 3]); \
         l <- select list::len(l) { 3 => l ~ list::from_array([1, 2, 3, 4]), _ => never() }; \
         list::fold(l, 0, |acc, x| acc + x) \
     }";

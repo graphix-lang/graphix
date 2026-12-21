@@ -38,14 +38,14 @@ const FIRST_CYCLE_WEDGE: &str = "{ let rec f = |v: i64| -> i64 \
 
 /// Prints one value, then a timer moves `x` and the recursion spins
 /// inside a later cycle, while the input loop is live.
-const LATER_CYCLE_WEDGE: &str = "{ let x = i64:0; \
+const LATER_CYCLE_WEDGE: &str = "{ let mut x = i64:0; \
      x <- sys::time::timer(duration:1.s, false) ~ i64:1; \
      let rec f = |n: i64| -> i64 select n { i64:0 => i64:0, _ => f(n + i64:1) }; \
      f(x) }";
 
 /// [`LATER_CYCLE_WEDGE`] with a `sys::exit` in the cycle that spins: the
 /// program has asked to end, and its last cycle never does.
-const EXIT_CYCLE_WEDGE: &str = "{ let x = i64:0; \
+const EXIT_CYCLE_WEDGE: &str = "{ let mut x = i64:0; \
      x <- sys::time::timer(duration:1.s, false) ~ i64:1; \
      sys::exit(select x { i64:0 => never(), _ => 0 }); \
      let rec f = |n: i64| -> i64 select n { i64:0 => i64:0, _ => f(n + i64:1) }; \

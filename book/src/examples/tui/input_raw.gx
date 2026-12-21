@@ -1,6 +1,6 @@
 use tui::paragraph::paragraph;
 
-let last = "no key yet";
+let mut last = "no key yet";
 
 last <- select tui::event {
   `Key(k) => "[k.code]",

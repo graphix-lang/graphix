@@ -6,8 +6,8 @@ use tui::{
   paragraph::paragraph
 };
 
-let filling = false;
-let greeting = "press f to fill in the form";
+let mut filling = false;
+let mut greeting = "press f to fill in the form";
 
 let name_form = form(
   #title: "Your name",

@@ -6,7 +6,7 @@ use graphix_compiler::expr::Load;
 use graphix_shell::{CacheMode, Mode, ShellBuilder};
 
 const WRITERS_BELOW: &str = r#"
-let x = never();
+let mut x = never();
 x <- u64:0;
 let y: u64 = x;
 y

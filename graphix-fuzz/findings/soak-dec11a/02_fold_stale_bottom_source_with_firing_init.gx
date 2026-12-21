@@ -4,8 +4,8 @@
 // overwrote a `<-` write on the fold's binding in cycle 0+1). Found by the
 // dec11a soak (`hz0/divergence_000000.gx`).
 {
-  let v119: string = {
-    let x = "a";
+  let mut v119: string = {
+    let mut x = "a";
     let rx = &mut x;
     *rx <- "b";
     let xs: Array<i64> = never();

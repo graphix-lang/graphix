@@ -6,8 +6,8 @@
 // through both handlers at cycle 2 (err0).
 {
     let a = [i64:0, i64:1];
-    let err0: Error<Any> = never();
-    let err1: Error<Any> = never();
+    let mut err0: Error<Any> = never();
+    let mut err1: Error<Any> = never();
     catch(e) err0 <- e;
     catch(e) select (e.0).error {
         `ArithError(_) => err1 <- e,

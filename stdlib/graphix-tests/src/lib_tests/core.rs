@@ -7,7 +7,7 @@ use netidx::subscriber::Value;
 
 const IS_ERR: &str = r#"
 {
-  let errors: Error<Any> = never();
+  let mut errors: Error<Any> = never();
   catch(e) errors <- e;
   let a = [42, 43, 44];
   let y = a[0]? + a[3]?;
@@ -252,7 +252,7 @@ const QUEUE: &str = r#"
   let a = [1, 2, 3, 4, 5, 6, 7, 8];
   array::map(a, |v| sys::net::publish("/local/[v]", v));
   let v = array::iter(a);
-  let clock: Any = once(v);
+  let mut clock: Any = once(v);
   let q = queue(#clock, v);
   let out: Primitive = sys::net::subscribe("/local/[q]")?;
   clock <- out;
@@ -318,7 +318,7 @@ run!(
 
 const QUEUEFN_QUEUE_POP: &str = r#"
 {
-  let feedback: Any = never();
+  let mut feedback: Any = never();
   let qf = queuefn(#clock: feedback, |x: i64| -> i64 x * 10);
   let out = qf(array::iter([1, 2, 3, 4]));
   feedback <- out;
@@ -330,7 +330,7 @@ run!(queuefn_queue_pop, QUEUEFN_QUEUE_POP, prints("[i64:10, i64:20, i64:30, i64:
 
 const QUEUEFN_MULTI_ARG: &str = r#"
 {
-  let feedback: Any = never();
+  let mut feedback: Any = never();
   let qf = queuefn(#clock: feedback, |x: i64, y: i64| -> i64 x + y * 100);
   let xs = array::iter([1, 3, 5]);
   let ys = array::iter([2, 4, 6]);
@@ -345,7 +345,7 @@ run!(queuefn_multi_arg, QUEUEFN_MULTI_ARG, prints("[i64:201, i64:403, i64:605]")
 const QUEUEFN_CLOSURE_CAPTURE: &str = r#"
 {
   let multiplier = 100;
-  let feedback: Any = never();
+  let mut feedback: Any = never();
   let qf = queuefn(#clock: feedback, |x: i64| -> i64 x * multiplier);
   let out = qf(array::iter([1, 2, 3]));
   feedback <- out;
@@ -359,7 +359,7 @@ run!(queuefn_closure_capture, QUEUEFN_CLOSURE_CAPTURE, prints("[i64:100, i64:200
 // nothing pops, so depth ramps up.
 const QUEUEFN_COUNT_REF: &str = r#"
 {
-  let depth = -1;
+  let mut depth = -1;
   let qf = queuefn(#count: &mut depth, #clock: never(), |x: i64| -> i64 x * 10);
   // immediate (pop_count=1), no push
   qf(1);
@@ -379,7 +379,7 @@ run!(queuefn_count_ref, QUEUEFN_COUNT_REF, prints("[i64:-1, i64:2]"); FuseExpect
 // changes land as one write, as they do for a binding.
 run!(queuefn_count_place, r#"
 {
-  let s = { depth: -1, other: 0 };
+  let mut s = { depth: -1, other: 0 };
   let qf = queuefn(#count: &mut s.depth, #clock: never(), |x: i64| -> i64 x * 10);
   qf(1);
   qf(2);
@@ -394,7 +394,7 @@ run!(queuefn_count_place, r#"
 // (that would bypass the queue): the callback stays dynamic, `qf(7) -> 70`.
 const QUEUEFN_HOF_CALLBACK: &str = r#"
 {
-  let depth = 0;
+  let mut depth = 0;
   let qf = queuefn(#count: &mut depth, #clock: never(), |x: i64| -> i64 x * 10);
   let r = array::map([i64:7, i64:8], qf);
   filter(depth, |d| d == 1)
@@ -407,7 +407,7 @@ run!(queuefn_hof_callback, QUEUEFN_HOF_CALLBACK, is(Value::I64(1)); FuseExpect::
 // invocation.
 const QUEUEFN_FEEDBACK_DRAIN: &str = r#"
 {
-  let feedback: Any = never();
+  let mut feedback: Any = never();
   let qf = queuefn(#clock: feedback, |x: i64| -> i64 x + 1);
   let out = qf(array::iter([10, 20, 30, 40, 50]));
   feedback <- out;
@@ -450,7 +450,7 @@ run!(
 // per tick/x pair and never when one fires alone.
 const QUEUEFN_TRIGGER_ARG: &str = r#"
 {
-  let feedback: Any = never();
+  let mut feedback: Any = never();
   let qf = queuefn(
     #clock: feedback,
     |#tick: Any, x: i64| -> i64 tick ~ x + 1000
@@ -475,7 +475,7 @@ const QUEUEFN_NET_SUBSCRIBE: &str = r#"
   sys::net::publish("/local/q_async/a", 100);
   sys::net::publish("/local/q_async/b", 200);
   sys::net::publish("/local/q_async/c", 300);
-  let feedback: Any = never();
+  let mut feedback: Any = never();
   let qf = queuefn(
     #clock: feedback,
     |path: string| -> i64 sys::net::subscribe(path)?
@@ -500,7 +500,7 @@ run!(
 // queued without a tick emits nothing. Total emits: 2.
 const QUEUEFN_DELTA_PER_CYCLE: &str = r#"
 {
-  let feedback: Any = never();
+  let mut feedback: Any = never();
   let qf = queuefn(
     #clock: feedback,
     |#tick: Any, x: i64| -> i64 tick ~ x + 1000
@@ -509,7 +509,7 @@ const QUEUEFN_DELTA_PER_CYCLE: &str = r#"
   let xs = array::iter([10, 20, 30]);
   let out = qf(#tick: ticks, xs);
   feedback <- out;
-  let count = 0;
+  let mut count = 0;
   count <- out ~ count + 1;
   sys::time::after_idle(duration: 50.ms, out) ~ count
 }
@@ -709,7 +709,7 @@ const ONCE_TAINTED_NOT_COUNTED: &str = r#"
       m if m <= i64:0 => (m / m),
       m => f(m - i64:1)
     };
-    let v = f(i64:1);
+    let mut v = f(i64:1);
     let r = &mut v;
     *r <- i64:1;
     select v {
@@ -794,16 +794,16 @@ run!(opt_contains_refuses_the_indiscernible, r#"{
 // A release delivering one of a site's args and a new call of the other
 // in the same cycle are two invocations, as the unqueued call makes.
 run!(queuefn_release_beside_a_new_call, r#"{
-    let c = 0;
+    let mut c = 0;
     c <- select c { n if n < 8 => n + 1, _ => never() };
     let trig: Any = select c { 3 => null, 4 => null, 5 => null, _ => never() };
-    let a = 0;
+    let mut a = 0;
     a <- select c { 0 => 1, 1 => 2, _ => never() };
-    let b = 0;
+    let mut b = 0;
     b <- select c { 0 => 1, 4 => 4, _ => never() };
     let q = queuefn(#clock: trig, |x: i64, y: i64| -> (i64, i64) (x, y));
     let out = q(a, b);
-    let log: Array<(i64, i64)> = [];
+    let mut log: Array<(i64, i64)> = [];
     log <- out ~ array::push(log, out);
     select c { 8 => log, _ => never() }
 }"#, |v: Result<&Value>| {
@@ -813,12 +813,12 @@ run!(queuefn_release_beside_a_new_call, r#"{
 // A bottom argument bottoms the queued call as it does the direct one:
 // nothing runs over the other argument and a stale one.
 run!(queuefn_bottom_argument, r#"{
-    let c = 0;
+    let mut c = 0;
     c <- select c { n if n < 3 => n + 1, _ => never() };
     let s: [i64, null] = select c { 2 => null, n => n };
     let q = queuefn(#clock: c, |x: i64, y: i64| -> i64 x * 100 + y);
     let out = q(c, s$);
-    let log: Array<i64> = [];
+    let mut log: Array<i64> = [];
     log <- out ~ array::push(log, out);
     select c { 3 => log, _ => never() }
 }"#, |v: Result<&Value>| {
@@ -829,7 +829,7 @@ run!(queuefn_bottom_argument, r#"{
 // while the site sleeps, and the credits banked meanwhile release them at
 // its wake.
 run!(queuefn_sleeping_site_keeps_its_calls, r#"{
-    let c = 0;
+    let mut c = 0;
     c <- select c { n if n < 12 => n + 1, _ => never() };
     let trig: Any = select c { 4 => null, 5 => null, 6 => null, _ => never() };
     let q = queuefn(#clock: trig, |x: i64| -> i64 x);
@@ -837,7 +837,7 @@ run!(queuefn_sleeping_site_keeps_its_calls, r#"{
     let xa = select c { 0 => 1, 1 => 2, 2 => 3, _ => never() };
     let xb = select c { 3 => 10, _ => never() };
     let r = select mode { `A => q(xa), `B => q(xb) };
-    let log: Array<i64> = [];
+    let mut log: Array<i64> = [];
     log <- r ~ array::push(log, r);
     select c { 12 => log, _ => never() }
 }"#, prints("[i64:1, i64:10, i64:2, i64:3]"); FuseExpect::Jit);
@@ -845,9 +845,9 @@ run!(queuefn_sleeping_site_keeps_its_calls, r#"{
 // A trigger's fire born with the queuefn is no credit: one call is
 // released per later tick, each seeing the write the one before made.
 run!(queuefn_birth_fire_is_no_credit, r#"{
-    let clk = 0;
+    let mut clk = 0;
     clk <- select clk { k if k < 6 => (k ~ clk) + 1, _ => never() };
-    let got: Array<i64> = [];
+    let mut got: Array<i64> = [];
     let q = queuefn(#clock: clk, |x: i64| -> i64 { got <- x ~ array::push(got, x); x });
     let a = q(1);
     let b = q(2);
@@ -859,15 +859,15 @@ run!(queuefn_birth_fire_is_no_credit, r#"{
 // each call's fired arguments reach f alone, and a call it makes in the
 // wake cycle lands after them.
 run!(queuefn_wake_releases_one_call_a_cycle, r#"{
-    let c = 0;
+    let mut c = 0;
     c <- select c { n if n < 12 => n + 1, _ => never() };
     let trig: Any = select c { 4 => null, 5 => null, 6 => null, _ => never() };
-    let a = 0;
+    let mut a = 0;
     a <- select c { 0 => 1, 1 => 2, _ => never() };
-    let b = 100;
+    let mut b = 100;
     b <- select c { 1 => 200, 6 => 300, _ => never() };
     let mode = uniq(select c { n if n < 3 => `On, n if n < 7 => `Off, _ => `On });
-    let calls: Array<(i64, i64)> = [];
+    let mut calls: Array<(i64, i64)> = [];
     let q = queuefn(#clock: trig, |x: i64, y: i64| -> (i64, i64) {
         calls <- (x, y) ~ array::push(calls, (x, y));
         (x, y)
@@ -878,10 +878,10 @@ run!(queuefn_wake_releases_one_call_a_cycle, r#"{
 
 // A #count place whose key moves is told the depth at the move.
 run!(queuefn_count_follows_a_moving_place, r#"{
-    let c = 0;
+    let mut c = 0;
     c <- select c { n if n < 6 => n + 1, _ => never() };
-    let arr = [-1, -1];
-    let i = 0;
+    let mut arr = [-1, -1];
+    let mut i = 0;
     i <- select c { 3 => 1, _ => never() };
     let q = queuefn(#count: &mut arr[i], #clock: never(), |x: i64| -> i64 x * 10);
     let r = q(select c { 0 => 1, 1 => 2, 2 => 3, _ => never() });
@@ -892,7 +892,7 @@ run!(queuefn_count_follows_a_moving_place, r#"{
 // spellings do, even when the callback ignores its argument: after a
 // null they take the new value.
 run!(opt_hofs_answer_every_input, r#"{
-    let c = 0;
+    let mut c = 0;
     c <- select c { n if n < 4 => n + 1, _ => never() };
     let v: [i64, null] = select c { 2 => null, n => n };
     let k = 100;
@@ -911,17 +911,17 @@ run!(opt_hofs_answer_every_input, r#"{
 // made after the first wait for a trigger that never fires, before the
 // sleep and after the wake.
 run!(queuefn_sleep_is_a_pause, r#"{
-    let c = 0;
+    let mut c = 0;
     c <- select c { n if n < 8 => n + 1, _ => never() };
     let sel = select c { 3 => 1, _ => 0 };
-    let qf = never();
+    let mut qf = never();
     let r = select sel {
         0 => qf <- queuefn(#clock: never(), |x: i64| -> i64 x * 10),
         _ => null
     };
     let x = select c { 1 => 10, 2 => 20, 5 => 50, _ => never() };
     let out = qf(x);
-    let log: Array<i64> = [];
+    let mut log: Array<i64> = [];
     log <- out ~ array::push(log, out);
     select c { 8 => log, _ => never() }
 }"#, |v: Result<&Value>| {
@@ -931,9 +931,9 @@ run!(queuefn_sleep_is_a_pause, r#"{
 // A throttle whose arm sleeps keeps the window its last emission opened:
 // the first fire after the wake waits out the rest of it.
 run!(throttle_sleep_keeps_the_window, r#"{
-    let c = 0;
+    let mut c = 0;
     c <- select c { n if n < 6 => n + 1, _ => never() };
-    let log: Array<i64> = [];
+    let mut log: Array<i64> = [];
     let is_on = select c { 2 => false, 3 => false, _ => true };
     select uniq(is_on) {
         true => {
@@ -950,11 +950,11 @@ run!(throttle_sleep_keeps_the_window, r#"{
 
 // The elements a range owes deliver though its arguments go bottom.
 run!(range_delivers_past_a_bottom_argument, r#"{
-    let go = 0;
+    let mut go = 0;
     let j = select go { 0 => 5, _ => never() };
     let v = range(0, j)$;
     go <- v ~ 1;
-    let log: Array<i64> = [];
+    let mut log: Array<i64> = [];
     log <- v ~ array::push(log, v);
     select array::len(log) { 5 => log, _ => never() }
 }"#, |v: Result<&Value>| {

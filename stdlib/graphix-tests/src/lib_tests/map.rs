@@ -158,9 +158,9 @@ run!(map_iter, MAP_ITER, prints("[i64:1, i64:2]"); FuseExpect::Jit);
 
 const MAP_ITERQ: &str = r#"
 {
-  let m = {"a" => 1, "b" => 2, "c" => 3};
+  let mut m = {"a" => 1, "b" => 2, "c" => 3};
   m <- {"d" => 4, "e" => 5};
-  let clock = 1;
+  let mut clock = 1;
   let (_, v) = map::iterq(#clock, m);
   array::group(v, |n, _| {
     clock <- n;
@@ -448,7 +448,7 @@ run!(
 run!(
     map_keyed_fold_follows_its_map,
     r#"{
-  let n = 0;
+  let mut n = 0;
   n <- select n { k if k < 6 => k + 1, _ => never() };
   let none: Map<i64, i64> = {};
   let grow = select n {
@@ -542,7 +542,7 @@ run!(
 run!(
     map_keyed_loops_follow_their_map,
     r#"{
-  let n = 0;
+  let mut n = 0;
   n <- select n { k if k < 6 => k + 1, _ => never() };
   let none: Map<i64, i64> = {};
   let grow = select n {
@@ -642,7 +642,7 @@ run!(
 run!(
     map_finds_follow_their_map,
     r#"{
-  let n = 0;
+  let mut n = 0;
   n <- select n { k if k < 6 => k + 1, _ => never() };
   let none: Map<i64, i64> = {};
   let grow = select n {
@@ -673,7 +673,7 @@ run!(
 run!(
     a_find_is_bottom_while_a_slot_is_in_every_collection,
     r#"{
-  let n = 0;
+  let mut n = 0;
   n <- select n { k if k < 2 => k + 1, _ => never() };
   let ask = |x: i64| -> bool select (n, x) { (1, 3) => never(), (_, k) => k == 1 };
   let a = array::find([1, 2, 3], |x| ask(x));
@@ -700,7 +700,7 @@ run!(
 run!(
     a_map_slot_keeps_its_state_with_its_key,
     r#"{
-  let n = 0;
+  let mut n = 0;
   n <- select n { k if k < 7 => k + 1, _ => never() };
   let conns = select n {
     0 => {"a" => 0},
@@ -728,7 +728,7 @@ run!(
 run!(
     an_array_slot_keeps_its_state_with_its_position,
     r#"{
-  let n = 0;
+  let mut n = 0;
   n <- select n { k if k < 3 => k + 1, _ => never() };
   let conns = select n { 0 => ["a"], 1 => ["a", "b"], 2 => ["a", "b", "c"], _ => ["b", "c"] };
   let ticks = array::map(conns, |id| (id, count(n ~ id)));
@@ -749,7 +749,7 @@ run!(
 run!(
     a_fused_map_loop_fires_as_its_keys_change,
     r#"{
-  let n = 0;
+  let mut n = 0;
   n <- select n { k if k < 5 => k + 1, _ => never() };
   let m = select n {
     0 => {"a" => [1], "b" => [2]},
@@ -777,7 +777,7 @@ run!(
 run!(
     nested_fused_map_loops_fire_as_their_keys_change,
     r#"{
-  let n = 0;
+  let mut n = 0;
   n <- select n { k if k < 11 => k + 1, _ => never() };
   let pick = |seed: i64, width: i64| -> Map<i64, Array<i64>> cast<Map<i64, Array<i64>>>(
     array::filter_map(array::init(width, |i| i), |i| select (i * 7 + seed * 5 + i * seed) % 4 {
@@ -812,7 +812,7 @@ run!(
 run!(
     a_fused_map_loop_keeps_its_rows_while_its_map_stands,
     r#"{
-  let n = 0;
+  let mut n = 0;
   n <- select n { k if k < 9 => k + 1, _ => never() };
   let m = select n {
     0 => {"a" => [1], "c" => [3]},
@@ -840,7 +840,7 @@ run!(
 run!(
     map_traversal_fires_only_on_key_change_or_slot_fire,
     r#"{
-  let i = 0;
+  let mut i = 0;
   i <- select i { k if k < 5 => k + 1, _ => never() };
   let m = select i {
     2 => {"a" => 1, "c" => 2},
@@ -868,9 +868,9 @@ run!(
 run!(
     map_insert_same_key_does_not_refire_constant_map,
     r#"{
-  let i = 0;
+  let mut i = 0;
   i <- select i { k if k < 4 => k + 1, _ => never() };
-  let m = {"a" => 0, "b" => 0};
+  let mut m = {"a" => 0, "b" => 0};
   m <- select i {
     1 => map::insert(m, "a", 10),
     2 => map::insert(m, "b", 20),

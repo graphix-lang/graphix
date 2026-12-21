@@ -1,6 +1,6 @@
 let s = "x";
 let t = "y";
-let last: string = never();
+let mut last: string = never();
 {
   catch(e) last <- "[(e.0).error]";
   // f-mod-lowering-02: a fed argument raising after a fused one that

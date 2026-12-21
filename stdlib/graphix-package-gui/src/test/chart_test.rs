@@ -673,7 +673,7 @@ async fn a_view_belongs_to_its_chart_mode() -> Result<()> {
     use iced_core::{event::Event, mouse::Event as ME};
     let mut h = GuiTestHarness::new(r#"
         use gui::chart::{chart, line};
-        let data: [Array<(f64, f64)>, Array<(datetime, f64)>] = [(0.0, 0.0), (10.0, 10.0)];
+        let mut data: [Array<(f64, f64)>, Array<(datetime, f64)>] = [(0.0, 0.0), (10.0, 10.0)];
         let change = |t: Any| data <- t ~ [(datetime:"2024-01-01T00:00:00Z", 1.0),
                                           (datetime:"2024-01-02T00:00:00Z", 2.0)];
         let result = chart(&[line(&data)])
@@ -829,7 +829,7 @@ async fn bar_slots_sum_duplicates_and_follow_data_changes() -> Result<()> {
     let mut h = GuiTestHarness::new(
         r#"
         use gui::chart::{bar, chart};
-        let data = [("a", 1.0), ("a", 2.0), ("b", 4.0)];
+        let mut data = [("a", 1.0), ("a", 2.0), ("b", 4.0)];
         let change = |t: Any| data <- t ~ [("c", 7.0), ("c", 8.0)];
         let result = chart(&[bar(&data), bar(&[("b", 10.0), ("c", 20.0)])])
     "#,

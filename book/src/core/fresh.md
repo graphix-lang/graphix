@@ -48,7 +48,7 @@ the world as it stands, so `uniq(data)` gives the current `data` at once.
 as any expression does.
 
 ```graphix
-let n = 0;
+let mut n = 0;
 n <- select n { i if i < 5 => i + 1, _ => never() };
 let k = select n { 2 => null, 4 => null, _ => never() };
 let ticks = fresh k { count(n) };
@@ -79,7 +79,7 @@ them:
 
 ```graphix,fragment
 fresh opened {
-    let text = "";
+    let mut text = "";
     let keys = |k| on k { text <- "[text][k]" };
     input(#on_key: keys, text)
 }

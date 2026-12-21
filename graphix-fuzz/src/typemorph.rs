@@ -263,6 +263,7 @@ pub(crate) fn probes_with_types(
         for i in sample(&sites, cap) {
             let bind = ExprKind::Bind(Arc::new(BindExpr {
                 rec: false,
+                mutable: false,
                 pattern: StructurePattern::Bind(Name::from(VAL)),
                 typ: None,
                 value: pre[i].clone(),
@@ -347,7 +348,12 @@ pub(crate) fn probes_with_types(
             let ExprKind::Bind(b) = &stmts[si].kind else { continue };
             // a `let` over `never()` is an open cell, the value inlined ⊥;
             // a value that binds names binds them for the statements between
-            if b.rec || b.typ.is_some() || open_value(&b.value) || leaks_binds(&b.value) {
+            if b.rec
+                || b.mutable
+                || b.typ.is_some()
+                || open_value(&b.value)
+                || leaks_binds(&b.value)
+            {
                 continue;
             }
             if judged_at_calls(&b.value) || direct_lambda(&b.value).is_some() {
@@ -517,7 +523,7 @@ pub(crate) fn probes_with_types(
             else {
                 continue;
             };
-            if crate::mustreject::writes(&stmts, &f.name) {
+            if b.mutable || crate::mustreject::writes(&stmts, &f.name) {
                 continue;
             }
             for a in l.args.iter() {
@@ -598,6 +604,7 @@ pub(crate) fn probes_with_types(
             .to_expr_nopos();
             let nb = ExprKind::Bind(Arc::new(BindExpr {
                 rec: b.rec,
+                mutable: b.mutable,
                 pattern: b.pattern.clone(),
                 typ: Some(Type::Ref(graphix_compiler::TypArc::new(TypeRef::synthetic(
                     ModPath::root(),
@@ -680,6 +687,7 @@ fn extracted(root: &Expr, si: usize, gi: usize, lambda: Expr) -> Option<Expr> {
     let ExprKind::Block { exprs } = &replaced.kind else { return None };
     let bind = ExprKind::Bind(Arc::new(BindExpr {
         rec: false,
+        mutable: false,
         pattern: StructurePattern::Bind(Name::from(VAL)),
         typ: None,
         value: lambda,
@@ -1193,7 +1201,7 @@ fn generic_names(root: &Expr) -> HashSet<String> {
     let mut names = HashSet::new();
     for e in mutate::preorder(root) {
         match &e.kind {
-            ExprKind::Bind(b) if may_be_generic(&b.value, &names) => {
+            ExprKind::Bind(b) if !b.mutable && may_be_generic(&b.value, &names) => {
                 b.pattern.with_names(&mut |n| {
                     names.insert(n.to_string());
                 });
