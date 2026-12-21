@@ -742,14 +742,14 @@ fn map_key_holds_abstract(typ: &Type, env: &Env) -> bool {
         t: &Type,
         env: &Env,
         seen_refs: &mut ahash::AHashSet<RefKey>,
-        seen_sets: &mut crate::AddrSet,
+        seen_sets: &mut crate::typ::PinnedNodeSet,
     ) -> bool {
         crate::stack::ensure_sufficient(|| {
             t.with_deref(|r| match r {
                 Some(Type::Map(m)) => m.key.holds_abstract(env),
                 Some(Type::Any) => true,
-                Some(Type::Set(ms)) => {
-                    if !seen_sets.insert(ms.as_ptr() as usize) {
+                Some(set @ Type::Set(ms)) => {
+                    if !seen_sets.visit_part(set) {
                         return false;
                     }
                     ms.iter().any(|m| walk(m, env, seen_refs, seen_sets))
@@ -770,7 +770,7 @@ fn map_key_holds_abstract(typ: &Type, env: &Env) -> bool {
             })
         })
     }
-    walk(typ, env, &mut LPooled::take(), &mut LPooled::take())
+    walk(typ, env, &mut LPooled::take(), &mut crate::typ::PinnedNodeSet::new())
 }
 
 /// Expand named types to their definitions through composites so
@@ -811,7 +811,7 @@ pub(crate) const FUSION_SIZE_CAP: u32 = 4_096;
 /// counts at every place it unfolds but is walked once, so the check is
 /// linear in the type's allocations however much it shares.
 pub(crate) fn unfolds_past(t: &Type, cap: u32) -> bool {
-    fn size(t: &Type, cap: u64, memo: &mut ahash::AHashMap<super::Identity, u64>) -> u64 {
+    fn size(t: &Type, cap: u64, memo: &mut crate::typ::PinnedNodeMap<u64>) -> u64 {
         crate::stack::ensure_sufficient(|| {
             if cap == 0 {
                 return 1;
@@ -822,14 +822,8 @@ pub(crate) fn unfolds_past(t: &Type, cap: u32) -> bool {
             if let Type::Settled(s) = t {
                 return size(&s.typ, cap, memo);
             }
-            let key = match t {
-                Type::Abstract { params, .. } => {
-                    Some((std::mem::discriminant(t), params.as_ptr() as usize, 0))
-                }
-                _ => super::identity(t).map(|(key, _)| key),
-            };
-            if let Some(n) = key.as_ref().and_then(|k| memo.get(k)) {
-                return *n;
+            if let Some(&n) = memo.get_part(t) {
+                return n;
             }
             let mut n = 1;
             let mut visit = |c: &Type| {
@@ -841,15 +835,13 @@ pub(crate) fn unfolds_past(t: &Type, cap: u32) -> bool {
                 Type::Fn(ft) => ft.for_each_part(&mut |c, _| visit(c)),
                 t => t.for_each_child(&mut visit),
             }
-            if n <= cap
-                && let Some(k) = key
-            {
-                memo.insert(k, n);
+            if n <= cap {
+                memo.insert_part(t, n);
             }
             n
         })
     }
-    let mut memo = LPooled::take();
+    let mut memo = crate::typ::PinnedNodeMap::new();
     size(t, cap as u64, &mut memo) > cap as u64
 }
 

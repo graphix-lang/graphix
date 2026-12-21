@@ -835,9 +835,8 @@ pub(in crate::typ) fn shares_form(env: &Env, t: &Type) -> bool {
         ensure_sufficient(|| {
             walk(seen, ref_at(t), false, |seen| {
                 let head = rep_head(env, t);
-                let node = head.as_deref().and_then(crate::typ::node_addr);
                 let found = seen
-                    .once(node, |seen| {
+                    .once_node(head.as_deref(), |seen| {
                         let r = match head.as_deref() {
                             Some(Type::Abstract { id, params }) => {
                                 !params.is_empty() && !env.abstract_reps.contains_key(id)
@@ -1004,7 +1003,7 @@ fn rep_prims(t: &Type) -> BitFlags<Typ> {
 /// The applications a walk has expanded, each once.
 pub(super) struct Expanded<
     K: std::hash::Hash + Eq + 'static,
-    N: std::hash::Hash + Eq + 'static = usize,
+    N: std::hash::Hash + Eq + 'static = crate::typ::NodeKey,
 > {
     seen: RefHist<AHashSet<K>>,
     /// The shared nodes (or pairs of them) the walk found nothing under,
@@ -1046,32 +1045,34 @@ impl<K: std::hash::Hash + Eq + 'static, N: std::hash::Hash + Eq + 'static> Defau
 impl<K: std::hash::Hash + Eq + 'static, N: std::hash::Hash + Eq + 'static>
     Expanded<K, N>
 {
-    /// `body` over the node `node`, unless the walk found nothing under
-    /// it already. Whatever a node first found nothing under, it finds
-    /// nothing under again: every application in it was expanded then,
-    /// and is not again.
-    pub(super) fn once<R>(
-        &mut self,
-        node: Option<N>,
-        body: impl FnOnce(&mut Self) -> Option<R>,
-    ) -> Option<R> {
-        if node.as_ref().is_some_and(|n| self.clear.contains(n)) {
-            return None;
-        }
-        let r = body(self);
-        if r.is_none()
-            && let Some(n) = node
-        {
-            self.clear.insert(n);
-        }
-        r
-    }
-
     /// Keep a head the walk built alive until it ends.
     pub(super) fn keep(&mut self, head: Option<Cow<'_, Type>>) {
         if let Some(Cow::Owned(t)) = head {
             self.built.push(t)
         }
+    }
+}
+
+impl<K: std::hash::Hash + Eq + 'static> Expanded<K, crate::typ::NodeKey> {
+    /// `body` over the node `t`, unless the walk found nothing under it
+    /// already; pins `t` in `built` when recording it as clear.
+    pub(super) fn once_node<R>(
+        &mut self,
+        t: Option<&Type>,
+        body: impl FnOnce(&mut Self) -> Option<R>,
+    ) -> Option<R> {
+        let key = t.and_then(Type::part_key);
+        if key.as_ref().is_some_and(|n| self.clear.contains(n)) {
+            return None;
+        }
+        let r = body(self);
+        if r.is_none()
+            && let (Some(n), Some(t)) = (key, t)
+            && self.clear.insert(n)
+        {
+            self.built.push(t.clone());
+        }
+        r
     }
 }
 
@@ -1101,9 +1102,32 @@ pub(super) fn walk<
 
 /// Pairs already on the walk, each side by the id of its structure
 /// ([`RefHist::param_id`]); a finite witness never revisits one.
-pub(super) type RepSeen = Expanded<(usize, usize), (usize, usize)>;
+pub(super) type RepSeen =
+    Expanded<(usize, usize), (crate::typ::NodeKey, crate::typ::NodeKey)>;
 
 impl RepSeen {
+    /// `body` over the node pair `(a, b)`, unless the walk found nothing
+    /// under it already; pins both nodes in `built` when recording clear.
+    pub(super) fn once_pair<R>(
+        &mut self,
+        a: Option<&Type>,
+        b: Option<&Type>,
+        body: impl FnOnce(&mut Self) -> Option<R>,
+    ) -> Option<R> {
+        let key = a.and_then(Type::part_key).zip(b.and_then(Type::part_key));
+        if key.as_ref().is_some_and(|n| self.clear.contains(n)) {
+            return None;
+        }
+        let r = body(self);
+        if r.is_none()
+            && let (Some(n), Some(a), Some(b)) = (key, a, b)
+            && self.clear.insert(n)
+        {
+            self.built.push(a.clone());
+            self.built.push(b.clone());
+        }
+        r
+    }
     /// The pair a walk is at where a side names a type. An id reads each
     /// shared node of its side once, so a side that shares its parts (a
     /// difference of two recursive unions) costs its nodes, not its
@@ -1434,9 +1458,8 @@ fn strictly_identical_in(env: &Env, a: &Type, b: &Type) -> bool {
                     let b2 = eb.as_ref().unwrap_or(b);
                     return go(env, seen, a2, b2);
                 }
-                let node = (seen.depth == 0)
-                    .then(|| crate::typ::node_addr(a).zip(crate::typ::node_addr(b)))
-                    .flatten();
+                let node =
+                    (seen.depth == 0).then(|| a.part_key().zip(b.part_key())).flatten();
                 if node.as_ref().is_some_and(|n| seen.clear.contains(n)) {
                     return true;
                 }
@@ -1535,8 +1558,12 @@ fn strictly_identical_in(env: &Env, a: &Type, b: &Type) -> bool {
                     }
                     _ => false,
                 };
-                if ok && let Some(n) = node {
-                    seen.clear.insert(n);
+                if ok
+                    && let Some(n) = node
+                    && seen.clear.insert(n)
+                {
+                    seen.built.push(a.clone());
+                    seen.built.push(b.clone());
                 }
                 ok
             })
@@ -1570,11 +1597,7 @@ fn rep_collision(
                 };
             let (ha, hb) = (rep_head(env, a), rep_head(env, b));
             seen.env_read |= ha.is_none() || hb.is_none();
-            let node = ha
-                .as_deref()
-                .and_then(crate::typ::node_addr)
-                .zip(hb.as_deref().and_then(crate::typ::node_addr));
-            let r = seen.once(node, |seen| {
+            let r = seen.once_pair(ha.as_deref(), hb.as_deref(), |seen| {
                 let (Some(ha), Some(hb)) = (ha.as_deref(), hb.as_deref()) else {
                     // an open side meets each member of a union on the other
                     return match (open, ha.as_deref(), hb.as_deref()) {
@@ -1833,7 +1856,7 @@ fn rep_ambiguity(
                 seen.env_read = true;
                 return None;
             };
-            let r = seen.once(crate::typ::node_addr(&head), |seen| {
+            let r = seen.once_node(Some(&head), |seen| {
                 let t = &*head;
                 let mut parts = |ts: &mut dyn Iterator<Item = &Type>| {
                     ts.map(|t| rep_ambiguity(env, seen, open, keys_only, refs, t))
@@ -2024,9 +2047,8 @@ pub(super) fn compared_ref(
     ensure_sufficient(|| {
         walk(seen, ref_at(t), false, |seen| {
             let head = resolved_head(env, t);
-            let node = head.as_deref().and_then(crate::typ::node_addr);
             let found = seen
-                .once(node, |seen| {
+                .once_node(head.as_deref(), |seen| {
                     let Some(t) = head.as_deref() else { return None };
                     let mut any = |ts: &mut dyn Iterator<Item = &Type>| {
                         Iterator::any(&mut &mut *ts, |t| compared_ref(env, seen, t, kind))

@@ -4,8 +4,8 @@ use super::{
     table::{Captured, DefTable, Tables},
 };
 use crate::{
-    AddrSet, ApplyView, BindId, BindMode, CFlag, CompileCtx, LambdaId, Node, NodeView,
-    Scope, SourcePosition, TypArc, bailat,
+    ApplyView, BindId, BindMode, CFlag, CompileCtx, LambdaId, Node, NodeView, Scope,
+    SourcePosition, TypArc, bailat,
     env::{Env, Lexical},
     expr::{At, Expr, ExprId, ModPath, WrittenPath},
     fusion,
@@ -198,7 +198,7 @@ impl DefGate {
             Closing::Scheme { .. } => AtLevel::enter(def.level),
         };
         let (faux, scope) = RaiseProbe::open(ctx, &def.scope);
-        let mut seen: LPooled<AddrSet> = LPooled::take();
+        let mut seen = crate::typ::PinnedNodeSet::new();
         for tv in named.values() {
             Type::TVar(tv.clone()).seed_names_seen(&ctx.env, &mut seen);
         }
@@ -556,7 +556,7 @@ fn capture_impls(
     captures: &mut AHashSet<(ModPath, CompactString)>,
 ) {
     let mut traits: LPooled<AHashSet<TraitId>> = LPooled::take();
-    let mut cells: LPooled<AddrSet> = LPooled::take();
+    let mut cells = crate::typ::PinnedNodeSet::new();
     let mut bounds: SmallVec<[TraitId; 2]> = SmallVec::new();
     for (scope, name) in captures.iter() {
         let id = def.env.binds.get(scope).and_then(|bs| bs.get(name));

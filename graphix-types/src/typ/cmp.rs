@@ -1,5 +1,5 @@
 use super::{
-    Bound, FnType, Lazy, Mutability, RefTarget, Resolution, Type, TypeRef, node_addr,
+    Bound, FnType, Lazy, Mutability, PinnedNodeMap, RefTarget, Resolution, Type, TypeRef,
 };
 use crate::{TypArc, TypSlice, env::Env, stack::ensure_sufficient};
 use ahash::{AHashMap, AHashSet};
@@ -92,13 +92,14 @@ impl HashMemo {
 pub(crate) struct CmpMemo {
     steps: u32,
     seen: Option<LPooled<AHashSet<(usize, usize)>>>,
+    pinned: Lazy<Vec<Type>>,
 }
 
 impl CmpMemo {
     const EAGER: u32 = 32;
 
     pub(crate) fn new() -> Self {
-        Self { steps: 0, seen: None }
+        Self { steps: 0, seen: None, pinned: Lazy::new() }
     }
 
     pub(crate) fn hit(&mut self, a: usize, b: usize) -> bool {
@@ -112,6 +113,16 @@ impl CmpMemo {
     pub(crate) fn mark(&mut self, a: usize, b: usize) {
         if self.steps >= Self::EAGER {
             self.seen.get_or_insert_with(LPooled::take).insert((a, b));
+        }
+    }
+
+    pub(crate) fn keep_constraints(&mut self, mut c: LPooled<Vec<(Type, Type)>>) {
+        if self.seen.is_some() {
+            let pinned = self.pinned.get_mut();
+            for (tv, t) in c.drain(..) {
+                pinned.push(tv);
+                pinned.push(t);
+            }
         }
     }
 }
@@ -944,14 +955,14 @@ impl Type {
             Type::TVar(tv) => {
                 let Some(b) = tv.binding() else { return None };
                 let addr = tv.cell_addr();
-                if let Some(cached) = memo.types.get(&addr) {
+                if let Some(cached) = memo.types.get_id(addr) {
                     return cached.clone();
                 }
-                memo.types.insert(addr, Some(b.clone()));
+                memo.types.insert_id(addr, Some(b.clone()));
                 let detached =
                     ensure_sufficient(|| b.detach_open_refs_memo(env, memo).unwrap_or(b));
                 let res = Some(detached);
-                memo.types.insert(addr, res.clone());
+                memo.types.insert_id(addr, res.clone());
                 res
             }
             Type::Tuple(ts) => memo.detach_slice(ts, env).map(Type::Tuple),
@@ -966,8 +977,7 @@ impl Type {
                 self.cow_children(&mut |c| c.detach_open_refs_memo(env, memo))
             }),
             Type::Ref(tr) => {
-                let addr = TypArc::as_ptr(tr).addr();
-                if let Some(cached) = memo.types.get(&addr) {
+                if let Some(cached) = memo.types.get_node(self) {
                     return cached.clone();
                 }
                 let res = ensure_sufficient(|| {
@@ -999,7 +1009,7 @@ impl Type {
                             .map(|params| Type::Ref(TypArc::new(tr.with_params(params))))
                     }
                 });
-                memo.types.insert(addr, res.clone());
+                memo.types.insert_node(self, res.clone());
                 res
             }
             Type::Struct(_)
@@ -1009,14 +1019,13 @@ impl Type {
             | Type::Error(_)
             | Type::ByRef(..)
             | Type::Map(_) => {
-                let addr = node_addr(self).expect("heap-backed type has node_addr");
-                if let Some(cached) = memo.types.get(&addr) {
+                if let Some(cached) = memo.types.get_part(self) {
                     return cached.clone();
                 }
                 let res = ensure_sufficient(|| {
                     self.cow_children(&mut |c| c.detach_open_refs_memo(env, memo))
                 });
-                memo.types.insert(addr, res.clone());
+                memo.types.insert_part(self, res.clone());
                 res
             }
         }
@@ -1024,13 +1033,13 @@ impl Type {
 }
 
 struct DetachMemo {
-    types: LPooled<AHashMap<usize, Option<Type>>>,
+    types: PinnedNodeMap<Option<Type>>,
     slices: LPooled<AHashMap<usize, Option<TypSlice<Type>>>>,
 }
 
 impl DetachMemo {
     fn new() -> Self {
-        Self { types: LPooled::take(), slices: LPooled::take() }
+        Self { types: PinnedNodeMap::new(), slices: LPooled::take() }
     }
 
     fn detach_slice(

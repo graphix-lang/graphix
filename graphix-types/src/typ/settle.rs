@@ -5,7 +5,7 @@ use crate::{
     AddrSet, TypSlice,
     env::Env,
     typ::{
-        Bound, FnType, TVar, Type,
+        Bound, FnType, PinnedNodeSet, TVar, Type,
         setops::strictly_identical,
         tvar::{Fresh, Level, would_cycle_open_tv},
     },
@@ -136,7 +136,7 @@ impl FnType {
         if self.is_tvar_free() {
             return;
         }
-        let mut nodes: LPooled<AddrSet> = LPooled::take();
+        let mut nodes = PinnedNodeSet::new();
         self.for_each_type(&mut |t| reached(t, out, &mut nodes))
     }
 }
@@ -153,16 +153,18 @@ pub fn settle_input(
     types: &[&Type],
 ) -> std::result::Result<(), (usize, anyhow::Error)> {
     let mut seen: LPooled<AddrSet> = LPooled::take();
-    let mut nodes: LPooled<AddrSet> = LPooled::take();
+    let mut nodes = PinnedNodeSet::new();
     let mut reached: LPooled<Vec<(usize, TVar)>> = LPooled::take();
-    let mut walked: LPooled<AHashSet<usize>> = LPooled::take();
+    let mut walked = PinnedNodeSet::new();
+    let mut conjuncts: LPooled<AddrSet> = LPooled::take();
     let mut quantifiers: LPooled<AHashMap<usize, TVar>> = LPooled::take();
     let collect_quantifiers =
         |t: &Type,
-         walked: &mut AHashSet<usize>,
+         walked: &mut PinnedNodeSet,
+         conjuncts: &mut AddrSet,
          quantifiers: &mut AHashMap<usize, TVar>| {
             let mut added: LPooled<Vec<TVar>> = LPooled::take();
-            t.quantifiers_seen(true, walked, &mut |_, tv| {
+            t.quantifiers_seen(true, walked, conjuncts, &mut |_, tv| {
                 if let Some(open) = tv.open_cell()
                     && quantifiers.insert(open.cell_addr(), open.clone()).is_none()
                 {
@@ -177,7 +179,7 @@ pub fn settle_input(
         };
     for (i, t) in types.iter().enumerate() {
         reach_new(t, i, &mut seen, &mut nodes, &mut reached);
-        collect_quantifiers(t, &mut walked, &mut quantifiers);
+        collect_quantifiers(t, &mut walked, &mut conjuncts, &mut quantifiers);
     }
     let mut k = 0;
     while k < reached.len() {
@@ -193,7 +195,7 @@ pub fn settle_input(
             super::bounds::settle_left(env, &tv).map_err(|e| (i, e))?
         }
         if let Some(b) = tv.binding() {
-            collect_quantifiers(&b, &mut walked, &mut quantifiers);
+            collect_quantifiers(&b, &mut walked, &mut conjuncts, &mut quantifiers);
             reach_new(&b, i, &mut seen, &mut nodes, &mut reached);
         }
     }
@@ -211,13 +213,17 @@ pub fn settle_input(
 /// Visits every cell `t` reaches, through bindings, conjuncts and lower
 /// bounds, entering a cell only when `first` says it is met for the first
 /// time; `nodes` holds the shared nodes already walked.
-fn walk_reached(t: &Type, nodes: &mut AddrSet, first: &mut dyn FnMut(&TVar) -> bool) {
+fn walk_reached(
+    t: &Type,
+    nodes: &mut PinnedNodeSet,
+    first: &mut dyn FnMut(&TVar) -> bool,
+) {
     walk_reached_inner(t, nodes, true, first)
 }
 
 fn walk_reached_inner(
     t: &Type,
-    nodes: &mut AddrSet,
+    nodes: &mut PinnedNodeSet,
     include_throws: bool,
     first: &mut dyn FnMut(&TVar) -> bool,
 ) {
@@ -226,11 +232,11 @@ fn walk_reached_inner(
     }
     crate::stack::ensure_sufficient(|| match t {
         Type::Scheme(sr) => {
-            if nodes.insert(sr.slot_addr()) {
+            if nodes.insert_id(sr.slot_addr()) {
                 for t in sr.bounds().iter().chain(sr.lower().iter()) {
                     walk_reached_inner(t, nodes, include_throws, first)
                 }
-                if sr.has_external_vars() && nodes.insert(sr.graph().graph_addr()) {
+                if sr.has_external_vars() && nodes.insert_id(sr.graph().graph_addr()) {
                     sr.graph().for_each_external(&mut |ext| {
                         walk_reached_inner(ext, nodes, include_throws, first)
                     });
@@ -251,7 +257,7 @@ fn walk_reached_inner(
                 }
             }
         }
-        t if t.shared_identity().is_some_and(|n| !nodes.insert(n)) => (),
+        t if !nodes.visit_node(t) => (),
         Type::Fn(ft) if include_throws => {
             ft.for_each_type(&mut |t| walk_reached_inner(t, nodes, true, first))
         }
@@ -278,7 +284,7 @@ fn reach_new(
     t: &Type,
     owner: usize,
     seen: &mut AddrSet,
-    nodes: &mut AddrSet,
+    nodes: &mut PinnedNodeSet,
     out: &mut Vec<(usize, TVar)>,
 ) {
     walk_reached(t, nodes, &mut |tv| {
@@ -309,8 +315,13 @@ impl Type {
     /// function type.
     pub fn variable_outside_functions(&self, env: &Env) -> Option<ArcStr> {
         let mut out: LPooled<AHashSet<ArcStr>> = LPooled::take();
-        OutsideFunctions { env, expanding: Expanding::default(), nodes: LPooled::take() }
-            .walk(self, &mut out);
+        OutsideFunctions {
+            env,
+            expanding: Expanding::default(),
+            seen_refs: LPooled::take(),
+            nodes: PinnedNodeSet::new(),
+        }
+        .walk(self, &mut out);
         out.drain().min()
     }
 }
@@ -346,11 +357,13 @@ impl Expanding {
     }
 }
 
-/// [`Type::variable_outside_functions`]' walk: each shared composite once.
+/// [`Type::variable_outside_functions`]' walk: each shared composite and each
+/// applied typedef expanded once.
 struct OutsideFunctions<'a> {
     env: &'a Env,
     expanding: Expanding,
-    nodes: LPooled<AddrSet>,
+    seen_refs: LPooled<super::trait_dispatch::Expanded>,
+    nodes: PinnedNodeSet,
 }
 
 impl OutsideFunctions<'_> {
@@ -365,16 +378,27 @@ impl OutsideFunctions<'_> {
             Type::Param(name) => {
                 out.insert(name.clone());
             }
-            t if t.shared_identity().is_some_and(|n| !self.nodes.insert(n)) => (),
+            t if !self.nodes.visit_node(t) => (),
             Type::Fn(_) => (),
-            Type::Ref(tr) => match t.lookup_ref_probe(self.env) {
-                Some((key, whole)) => match self.expanding.meets(key, &tr.params) {
+            Type::Ref(tr) => match tr.resolve_peek(self.env).map(|d| d.def_key()) {
+                Some(key) => match self.expanding.meets(key, &tr.params) {
                     Meeting::Again => (),
                     Meeting::Grown => tr.params.iter().for_each(|p| self.walk(p, out)),
                     Meeting::Fresh => {
-                        self.expanding.0.push((key, tr.params.clone()));
-                        self.walk(&whole, out);
-                        self.expanding.0.pop();
+                        if !super::trait_dispatch::first_expansion(
+                            &mut self.seen_refs,
+                            key,
+                            &tr.params,
+                        ) {
+                            return;
+                        }
+                        if let Some((_, whole)) = t.lookup_ref_probe(self.env) {
+                            self.expanding.0.push((key, tr.params.clone()));
+                            self.walk(&whole, out);
+                            self.expanding.0.pop();
+                        } else {
+                            tr.params.iter().for_each(|p| self.walk(p, out));
+                        }
                     }
                 },
                 None => tr.params.iter().for_each(|p| self.walk(p, out)),
@@ -388,11 +412,11 @@ fn reached_cells(t: &Type, out: &mut AHashMap<usize, TVar>) {
     if t.is_tvar_free() {
         return;
     }
-    reached(t, out, &mut LPooled::take())
+    reached(t, out, &mut PinnedNodeSet::new())
 }
 
 /// `reached_cells`, each shared composite walked once (`nodes`).
-fn reached(t: &Type, out: &mut AHashMap<usize, TVar>, nodes: &mut AddrSet) {
+fn reached(t: &Type, out: &mut AHashMap<usize, TVar>, nodes: &mut PinnedNodeSet) {
     walk_reached(t, nodes, &mut |tv| out.insert(tv.cell_addr(), tv.clone()).is_none())
 }
 
@@ -403,7 +427,7 @@ pub fn position_cells(t: &Type, out: &mut AHashMap<usize, TVar>) {
     if t.is_tvar_free() {
         return;
     }
-    walk_positions(t, &mut LPooled::take(), &mut |tv| {
+    walk_positions(t, &mut PinnedNodeSet::new(), &mut |tv| {
         out.insert(tv.cell_addr(), tv.clone()).is_none()
     })
 }
@@ -413,7 +437,7 @@ pub fn position_cells(t: &Type, out: &mut AHashMap<usize, TVar>) {
 /// holds the shared nodes already walked.
 fn walk_positions(
     t: &Type,
-    nodes: &mut AHashSet<usize>,
+    nodes: &mut PinnedNodeSet,
     first: &mut dyn FnMut(&TVar) -> bool,
 ) {
     if t.is_tvar_free() {
@@ -427,12 +451,8 @@ fn walk_positions(
                 walk_positions(&b, nodes, first)
             }
         }
-        t if t.shared_identity().is_some_and(|n| !nodes.insert(n)) => (),
-        Type::Fn(ft) => ft.for_each_part(&mut |t, constraint| {
-            if !constraint {
-                walk_positions(t, nodes, first)
-            }
-        }),
+        t if !nodes.visit_node(t) => (),
+        Type::Fn(ft) => ft.for_each_type(&mut |t| walk_positions(t, nodes, first)),
         t => t.for_each_child(&mut |c| walk_positions(c, nodes, first)),
     })
 }

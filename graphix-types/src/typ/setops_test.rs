@@ -4,10 +4,9 @@ use crate::{
     expr::{ModPath, parser::parse_type},
     format_with_flags,
     typ::{
-        TVar, Type,
+        PinnedNodeMap, TVar, Type,
         cast::tests::{parsed, typed, union_dag},
         matches::MATCH_PAIRS,
-        node_addr,
         setops::{Alternatives, ERRORS_OVER_CUT, WALK_PAIRS, union_identical},
         tvar::{CHAIN_STEPS, Level, StandingEnds},
     },
@@ -665,20 +664,17 @@ fn diff_over_names_recurring_through_errors_ends() {
 
 /// How deep `t` nests Errors, each shared node walked once.
 fn errors_nested(t: &Type) -> usize {
-    fn go(t: &Type, seen: &mut AHashMap<usize, usize>) -> usize {
-        let node = node_addr(t);
-        if let Some(d) = node.and_then(|n| seen.get(&n)) {
-            return *d;
+    fn go(t: &Type, seen: &mut PinnedNodeMap<usize>) -> usize {
+        if let Some(&d) = seen.get_part(t) {
+            return d;
         }
         let mut below = 0;
         t.for_each_child(&mut |c| below = below.max(go(c, seen)));
         let d = below + matches!(t, Type::Error(_)) as usize;
-        if let Some(n) = node {
-            seen.insert(n, d);
-        }
+        seen.insert_part(t, d);
         d
     }
-    go(t, &mut AHashMap::default())
+    go(t, &mut PinnedNodeMap::new())
 }
 
 /// The pairs each of `arms` unfolds, taken in turn off `x`, and how

@@ -1,7 +1,7 @@
 use super::{
     AbstractId, CORE_SCOPE, Copies, DefaultType, ERRCHAIN_NAME, FnArgKind, FnArgType,
-    FnType, MapType, Mutability, NameMeans, QUANTIFIED_FN, ResolvedRef, RigidRef,
-    SchemeRef, TVar, TraitId, Type, TypeDefId, TypeRef, Unguarded, node_addr,
+    FnType, Lazy, MapType, Mutability, NameMeans, NodeKey, PinnedNodeSet, QUANTIFIED_FN,
+    ResolvedRef, RigidRef, SchemeRef, TVar, TraitId, Type, TypeDefId, TypeRef, Unguarded,
 };
 
 pub(crate) enum OpenVarOwned {
@@ -10,7 +10,7 @@ pub(crate) enum OpenVarOwned {
     Scheme(SchemeRef),
 }
 use crate::{
-    AddrMap, AddrSet, SourcePosition, TypArc, TypSlice,
+    AddrSet, SourcePosition, TypArc, TypSlice,
     dbgenv::gxdbg_typeref,
     env::Env,
     expr::{ModPath, Origin, Source},
@@ -77,9 +77,11 @@ impl std::fmt::Display for UnresolvableRef {
 /// Tarjan SCC memo for [`Type::seed_refs_memo`]: caches exact reach
 /// completeness across definitions, composite nodes, and cells in one pass.
 pub(crate) struct SeedMemo {
-    index: LPooled<AddrMap<u32>>,
-    done: LPooled<AddrMap<bool>>,
-    stack: LPooled<Vec<(usize, bool)>>,
+    index: LPooled<AHashMap<NodeKey, u32>>,
+    done: LPooled<AHashMap<NodeKey, bool>>,
+    stack: LPooled<Vec<(NodeKey, bool)>>,
+    pinned: Lazy<Vec<Type>>,
+    defs: Lazy<Vec<sync::Arc<ResolvedRef>>>,
     next_index: u32,
 }
 
@@ -89,6 +91,8 @@ impl SeedMemo {
             index: LPooled::take(),
             done: LPooled::take(),
             stack: LPooled::take(),
+            pinned: Lazy::new(),
+            defs: Lazy::new(),
             next_index: 0,
         }
     }
@@ -98,7 +102,7 @@ impl SeedMemo {
     }
 
     fn visit_def_inner(&mut self, r: &ResolvedRef, env: &Env) -> (bool, u32) {
-        self.visit_node((r as *const ResolvedRef).addr(), |memo| {
+        self.visit_key(((r as *const ResolvedRef).addr(), 0), None, |memo| {
             let (mut ok, mut low) = (true, u32::MAX);
             for (_, c) in r.params.iter() {
                 if let Some(c) = c {
@@ -112,9 +116,10 @@ impl SeedMemo {
         })
     }
 
-    fn visit_node(
+    fn visit_key(
         &mut self,
-        key: usize,
+        key: NodeKey,
+        pin: Option<&Type>,
         body: impl FnOnce(&mut Self) -> (bool, u32),
     ) -> (bool, u32) {
         if let Some(&ok) = self.done.get(&key) {
@@ -122,6 +127,9 @@ impl SeedMemo {
         }
         if let Some(&idx) = self.index.get(&key) {
             return (true, idx);
+        }
+        if let Some(t) = pin {
+            self.pinned.get_mut().push(t.clone());
         }
         let idx = self.next_index;
         self.next_index += 1;
@@ -151,7 +159,7 @@ impl SeedMemo {
             | Type::Local(_)
             | Type::Hole
             | Type::Bound(_) => (true, u32::MAX),
-            Type::Rigid(r) => self.visit_node(r.slot_addr(), |memo| {
+            Type::Rigid(r) => self.visit_key((r.slot_addr(), 0), None, |memo| {
                 let (mut ok, mut low) = (true, u32::MAX);
                 for c in r.bounds().iter().chain(r.lower().iter()) {
                     let (co, cl) = memo.visit_type(c, env);
@@ -160,7 +168,7 @@ impl SeedMemo {
                 }
                 (ok, low)
             }),
-            Type::Scheme(sr) => self.visit_node(sr.slot_addr(), |memo| {
+            Type::Scheme(sr) => self.visit_key((sr.slot_addr(), 0), None, |memo| {
                 let (mut ok, mut low) = (true, u32::MAX);
                 for c in sr.bounds().iter().chain(sr.lower().iter()) {
                     let (co, cl) = memo.visit_type(c, env);
@@ -169,7 +177,7 @@ impl SeedMemo {
                 }
                 (ok, low)
             }),
-            Type::TVar(tv) => self.visit_node(tv.cell_addr(), |memo| {
+            Type::TVar(tv) => self.visit_key((tv.cell_addr(), 0), None, |memo| {
                 let (mut ok, mut low) = (true, u32::MAX);
                 let (binding, cons, lower) = tv.peek(|cell| {
                     (
@@ -190,7 +198,10 @@ impl SeedMemo {
                     let (mut ok, mut low) = match tr.resolve_in(env) {
                         None if tr.resolve_trait_in(env).is_some() => (true, u32::MAX),
                         None => (false, u32::MAX),
-                        Some(r) => memo.visit_def_inner(&r, env),
+                        Some(r) => {
+                            memo.defs.get_mut().push(r.clone());
+                            memo.visit_def_inner(&r, env)
+                        }
                     };
                     for p in tr.params.iter() {
                         let (co, cl) = memo.visit_type(p, env);
@@ -199,8 +210,8 @@ impl SeedMemo {
                     }
                     (ok, low)
                 };
-                match node_addr(t) {
-                    Some(node) => self.visit_node(node, step),
+                match t.part_key() {
+                    Some(k) => self.visit_key(k, Some(t), step),
                     None => step(self),
                 }
             }
@@ -219,8 +230,8 @@ impl SeedMemo {
                     }
                     (ok, low)
                 };
-                match node_addr(t) {
-                    Some(node) => self.visit_node(node, children),
+                match t.part_key() {
+                    Some(k) => self.visit_key(k, Some(t), children),
                     None => children(self),
                 }
             }
@@ -234,8 +245,8 @@ impl SeedMemo {
                     });
                     (ok, low)
                 };
-                match node_addr(t) {
-                    Some(node) => self.visit_node(node, children),
+                match t.part_key() {
+                    Some(k) => self.visit_key(k, Some(t), children),
                     None => children(self),
                 }
             }
@@ -308,26 +319,26 @@ impl Type {
     #[doc(hidden)]
     pub fn named_defs(
         &self,
-        cells: &mut AHashSet<usize>,
+        cells: &mut PinnedNodeSet,
         out: &mut AHashMap<usize, sync::Arc<ResolvedRef>>,
     ) {
         ensure_sufficient(|| match self {
             Type::Rigid(r) => {
-                if cells.insert(r.slot_addr()) {
+                if cells.insert_id(r.slot_addr()) {
                     for c in r.bounds().iter() {
                         c.named_defs(cells, out)
                     }
                 }
             }
             Type::Scheme(sr) => {
-                if cells.insert(sr.slot_addr()) {
+                if cells.insert_id(sr.slot_addr()) {
                     for c in sr.bounds().iter() {
                         c.named_defs(cells, out)
                     }
                 }
             }
             Type::TVar(tv) => {
-                if cells.insert(tv.cell_addr()) {
+                if cells.insert_id(tv.cell_addr()) {
                     if let Some(b) = tv.binding() {
                         b.named_defs(cells, out)
                     }
@@ -336,8 +347,7 @@ impl Type {
                     }
                 }
             }
-            // a shared node's address is another allocation than any cell's
-            t if node_addr(t).is_some_and(|n| !cells.insert(n)) => (),
+            t if !cells.visit_part(t) => (),
             Type::Ref(tr) => {
                 if let Some(r) = tr.resolved()
                     && !out.contains_key(&(sync::Arc::as_ptr(&r) as usize))
@@ -350,7 +360,12 @@ impl Type {
                 }
                 self.for_each_child(&mut |c| c.named_defs(cells, out))
             }
-            Type::Fn(ft) => ft.for_each_part(&mut |t, _| t.named_defs(cells, out)),
+            Type::Fn(ft) => {
+                ft.for_each_type(&mut |t| t.named_defs(cells, out));
+                for (_, tc) in ft.bounds.iter() {
+                    tc.named_defs(cells, out);
+                }
+            }
             t => t.for_each_child(&mut |c| c.named_defs(cells, out)),
         })
     }
@@ -363,24 +378,28 @@ impl Type {
     /// [`Self::rewrite_trait_args`]), so only a typedef's arguments are
     /// walked.
     #[doc(hidden)]
-    pub fn named_traits(&self, cells: &mut AddrSet, out: &mut SmallVec<[TraitId; 2]>) {
+    pub fn named_traits(
+        &self,
+        cells: &mut PinnedNodeSet,
+        out: &mut SmallVec<[TraitId; 2]>,
+    ) {
         ensure_sufficient(|| match self {
             Type::Rigid(r) => {
-                if cells.insert(r.slot_addr()) {
+                if cells.insert_id(r.slot_addr()) {
                     for c in r.bounds().iter() {
                         c.named_traits(cells, out)
                     }
                 }
             }
             Type::Scheme(sr) => {
-                if cells.insert(sr.slot_addr()) {
+                if cells.insert_id(sr.slot_addr()) {
                     for c in sr.bounds().iter() {
                         c.named_traits(cells, out)
                     }
                 }
             }
             Type::TVar(tv) => {
-                if cells.insert(tv.cell_addr()) {
+                if cells.insert_id(tv.cell_addr()) {
                     if let Some(b) = tv.binding() {
                         b.named_traits(cells, out)
                     }
@@ -389,7 +408,7 @@ impl Type {
                     }
                 }
             }
-            t if node_addr(t).is_some_and(|n| !cells.insert(n)) => (),
+            t if !cells.visit_part(t) => (),
             Type::Ref(tr) => {
                 if let Some(id) = tr.trait_id()
                     && !out.contains(&id)
@@ -527,7 +546,12 @@ impl Type {
     /// Each own quantifier ([`FnType::each_quantifier`]) of every function
     /// type under this one, itself included, bindings followed.
     pub fn each_quantifier(&self, f: &mut impl FnMut(&ArcStr, &TVar)) {
-        self.quantifiers_seen(false, &mut LPooled::take(), f)
+        self.quantifiers_seen(
+            false,
+            &mut super::PinnedNodeSet::new(),
+            &mut LPooled::take(),
+            f,
+        )
     }
 
     /// [`Self::each_quantifier`]; with `open_only`, a cell proved ground
@@ -535,25 +559,34 @@ impl Type {
     pub(crate) fn quantifiers_seen(
         &self,
         open_only: bool,
-        seen: &mut AHashSet<usize>,
+        seen: &mut super::PinnedNodeSet,
+        conjuncts: &mut AddrSet,
         f: &mut impl FnMut(&ArcStr, &TVar),
     ) {
         ensure_sufficient(|| match self {
             Type::Rigid(_) | Type::Scheme(_) | Type::Param(_) | Type::Local(_) => (),
             Type::TVar(tv) => {
-                if seen.insert(tv.cell_addr())
+                if seen.insert_id(tv.cell_addr())
                     && !(open_only && tv.ground_now())
                     && let Some(b) = tv.binding()
                 {
-                    b.quantifiers_seen(open_only, seen, f)
+                    b.quantifiers_seen(open_only, seen, conjuncts, f)
                 }
             }
-            t if node_addr(t).is_some_and(|n| !seen.insert(n)) => (),
+            t if !seen.visit_part(t) => (),
             Type::Fn(ft) => {
                 ft.each_quantifier(|name, tv| f(name, tv));
-                ft.for_each_part(&mut |t, _| t.quantifiers_seen(open_only, seen, f))
+                ft.for_each_part_passing(
+                    &mut (seen, conjuncts),
+                    |(_, conjuncts), _, addr| conjuncts.insert(addr),
+                    &mut |(seen, conjuncts), t, _| {
+                        t.quantifiers_seen(open_only, seen, conjuncts, f)
+                    },
+                )
             }
-            t => t.for_each_child(&mut |c| c.quantifiers_seen(open_only, seen, f)),
+            t => t.for_each_child(&mut |c| {
+                c.quantifiers_seen(open_only, seen, conjuncts, f)
+            }),
         })
     }
 
@@ -561,27 +594,27 @@ impl Type {
     /// bindings followed, and what flows into a cell still open: the
     /// function values a holder of this type may carry.
     pub fn each_held_fn(&self, f: &mut impl FnMut(&FnType)) {
-        self.held_fns_seen(&mut LPooled::take(), f)
+        self.held_fns_seen(&mut PinnedNodeSet::new(), f)
     }
 
-    fn held_fns_seen(&self, seen: &mut AHashSet<usize>, f: &mut impl FnMut(&FnType)) {
+    fn held_fns_seen(&self, seen: &mut PinnedNodeSet, f: &mut impl FnMut(&FnType)) {
         ensure_sufficient(|| match self {
             Type::Rigid(r) => {
-                if seen.insert(r.slot_addr()) {
+                if seen.insert_id(r.slot_addr()) {
                     for t in r.lower().iter() {
                         t.held_fns_seen(seen, f)
                     }
                 }
             }
             Type::Scheme(sr) => {
-                if seen.insert(sr.slot_addr()) {
+                if seen.insert_id(sr.slot_addr()) {
                     for t in sr.lower().iter() {
                         t.held_fns_seen(seen, f)
                     }
                 }
             }
             Type::TVar(tv) => {
-                if seen.insert(tv.cell_addr()) {
+                if seen.insert_id(tv.cell_addr()) {
                     match tv.binding() {
                         Some(b) => b.held_fns_seen(seen, f),
                         None => {
@@ -590,7 +623,7 @@ impl Type {
                     }
                 }
             }
-            t if node_addr(t).is_some_and(|n| !seen.insert(n)) => (),
+            t if !seen.visit_part(t) => (),
             Type::Fn(ft) => f(ft),
             t => t.for_each_child(&mut |c| c.held_fns_seen(seen, f)),
         })
@@ -1014,14 +1047,14 @@ impl Type {
     /// [`Self::seed_refs`] over types that share `seen`, the cells and
     /// nodes already walked.
     #[doc(hidden)]
-    pub fn seed_refs_seen(&self, env: &Env, seen: &mut AddrSet) {
+    pub fn seed_refs_seen(&self, env: &Env, seen: &mut PinnedNodeSet) {
         self.seed_walk(env, seen, true)
     }
 
     /// [`Self::seed_refs_seen`] but for the bodies of the definitions
     /// the names fill to, which [`Env::seed_typedef_refs`] seeds.
     #[doc(hidden)]
-    pub fn seed_names_seen(&self, env: &Env, seen: &mut AddrSet) {
+    pub fn seed_names_seen(&self, env: &Env, seen: &mut PinnedNodeSet) {
         self.seed_walk(env, seen, false)
     }
 
@@ -1029,41 +1062,41 @@ impl Type {
     /// type variable alone: such a name means the same wherever it is
     /// read, so filling it here changes nothing a later reader sees.
     #[doc(hidden)]
-    pub fn seed_closed_names_seen(&self, env: &Env, seen: &mut AddrSet) {
+    pub fn seed_closed_names_seen(&self, env: &Env, seen: &mut PinnedNodeSet) {
         self.seed_walk_where(env, seen, false, &|tr| {
             tr.params.iter().all(|p| p.tvar_free())
         });
     }
 
-    fn seed_walk(&self, env: &Env, seen: &mut AddrSet, bodies: bool) {
+    fn seed_walk(&self, env: &Env, seen: &mut PinnedNodeSet, bodies: bool) {
         self.seed_walk_where(env, seen, bodies, &|_| true)
     }
 
     fn seed_walk_where(
         &self,
         env: &Env,
-        seen: &mut AddrSet,
+        seen: &mut PinnedNodeSet,
         bodies: bool,
         fills: &dyn Fn(&TypeRef) -> bool,
     ) {
         fn go(
             t: &Type,
             env: &Env,
-            seen: &mut AddrSet,
+            seen: &mut PinnedNodeSet,
             bodies: bool,
             fills: &dyn Fn(&TypeRef) -> bool,
         ) {
             ensure_sufficient(|| {
-                if let Some(node) = node_addr(t)
-                    && !seen.insert(node)
-                {
+                if !seen.visit_part(t) {
                     return;
                 }
                 match t {
                     // Keyed on the cell: with_params clones share it.
                     Type::Ref(tr)
-                        if fills(tr) && seen.insert(Arc::as_ptr(&tr.resolved).addr()) =>
+                        if fills(tr)
+                            && seen.insert_id(Arc::as_ptr(&tr.resolved).addr()) =>
                     {
+                        seen.pin(t);
                         match tr.resolve_in(env) {
                             None => {
                                 let _ = tr.resolve_trait_in(env);
@@ -1080,7 +1113,7 @@ impl Type {
                         }
                     }
                     Type::Scheme(sr) => {
-                        if !seen.insert(sr.slot_addr()) {
+                        if !seen.insert_id(sr.slot_addr()) {
                             return;
                         }
                         for t in sr.bounds().iter().chain(sr.lower().iter()) {
@@ -1088,7 +1121,7 @@ impl Type {
                         }
                     }
                     Type::TVar(tv) => {
-                        if !seen.insert(tv.cell_addr()) {
+                        if !seen.insert_id(tv.cell_addr()) {
                             return;
                         }
                         let (binding, cons, lower) = tv.peek(|cell| {

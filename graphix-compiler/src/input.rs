@@ -461,7 +461,7 @@ fn check_and_fuse_inner(
     info!("typecheck time {:?}", st.elapsed());
     let tail_loops = analysis::analyze(node, ctx)?;
     ctx.env.seed_typedef_refs();
-    seed_node_types(&ctx.env, node, &mut LPooled::take());
+    seed_node_types(&ctx.env, node, &mut typ::PinnedNodeSet::new());
     if fusion_on(flags) && ctx.fusion.available() {
         let st = Instant::now();
         let p = profile::phase(Phase::Fusion);
@@ -480,7 +480,7 @@ fn check_and_fuse_inner(
 /// seeds its body's rows (`DefTable::record`): a value carries the types
 /// it was built at (`typ::regular`). A module's statements are seeded
 /// under the module's own env (`Module::typecheck1_nodes`).
-pub(crate) fn seed_node_types(env: &Env, node: &Node, seen: &mut AddrSet) {
+pub(crate) fn seed_node_types(env: &Env, node: &Node, seen: &mut typ::PinnedNodeSet) {
     stack::ensure_sufficient(|| {
         if let NodeView::Module(_) = node.view() {
             return;

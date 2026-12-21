@@ -34,17 +34,17 @@ use netidx_core::pack::{Pack, PackError};
 use parking_lot::Mutex;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
-use std::{mem, num::NonZeroUsize, sync::Arc as SArc};
+use std::{mem, sync::Arc as SArc};
 use triomphe::Arc;
 
 /// One runtime activation-budget charge (`stack::activation_born`), released
 /// on `delete` or if dropped while that runtime's cycle is still active.
 #[derive(Debug)]
-pub(super) struct ActivationCharge(Option<NonZeroUsize>);
+pub(super) struct ActivationCharge(Option<crate::stack::ControlId>);
 
 impl ActivationCharge {
     pub(super) fn born() -> Self {
-        Self(crate::stack::activation_born().and_then(NonZeroUsize::new))
+        Self(crate::stack::activation_born())
     }
 
     pub(super) fn none() -> Self {
@@ -52,7 +52,7 @@ impl ActivationCharge {
     }
 
     pub(super) fn release(&mut self, control: &Arc<crate::Control>) {
-        if self.0.take().map(NonZeroUsize::get) == Some(Arc::as_ptr(control) as usize) {
+        if self.0.take() == Some(control.id()) {
             control.activation_died();
         }
     }
@@ -60,10 +60,10 @@ impl ActivationCharge {
 
 impl Drop for ActivationCharge {
     fn drop(&mut self) {
-        if let Some(p) = self.0.take() {
+        if let Some(id) = self.0.take() {
             crate::stack::with_current_control(|c| {
                 if let Some(c) = c
-                    && (c as *const crate::Control as usize) == p.get()
+                    && c.id() == id
                 {
                     c.activation_died();
                 }

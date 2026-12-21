@@ -14,11 +14,11 @@
 
 use super::{
     AbstractId, Bound, CoreTrait, DefSlice, DefaultType, FnArgKind, FnArgType, FnType,
-    Mutability, RigidGroup, TraitId, Type, TypeDefId, TypeRef, node_addr,
-    setops::strictly_identical, tvar::RigidCheck, variance,
+    Mutability, PinnedKeySet, PinnedNodeMap, PinnedNodeSet, RigidGroup, TraitId, Type,
+    TypeDefId, TypeRef, setops::strictly_identical, tvar::RigidCheck, variance,
 };
 use crate::{
-    AddrSet, TypArc, TypSlice, dbgenv::graphix_dbg_bind, env::Env, expr::Told,
+    TypArc, TypSlice, dbgenv::graphix_dbg_bind, env::Env, expr::Told,
     stack::ensure_sufficient,
 };
 use ahash::{AHashMap, AHashSet};
@@ -852,7 +852,7 @@ pub(crate) fn holds_sealed_defer_rigid(
 /// identity are one type. Uses a single local memo map without allocating a
 /// full [`Decided`] state.
 pub(crate) fn identity(env: &Env, t: &Type) -> u128 {
-    let mut memo: LPooled<AHashMap<usize, Side>> = LPooled::take();
+    let mut memo = PinnedNodeMap::new();
     type_ident(env, t, &mut memo)
 }
 
@@ -901,7 +901,7 @@ fn hash_type_node(env: &Env, t: &Type, parts: &[Side]) -> Side {
                 }
                 f.vargs.is_some().hash(&mut h);
                 if !f.quantifiers.is_empty() || !f.constraint_view().is_empty() {
-                    node_addr(t).hash(&mut h);
+                    TypArc::as_ptr(f).addr().hash(&mut h);
                 }
             }
             _ => (),
@@ -945,19 +945,16 @@ fn collect_ident_parts(
     parts
 }
 
-fn type_ident(env: &Env, t: &Type, memo: &mut AHashMap<usize, Side>) -> Side {
+fn type_ident(env: &Env, t: &Type, memo: &mut PinnedNodeMap<Side>) -> Side {
     let t = decided(t);
     let t = &*t;
-    let addr = node_addr(t);
-    if let Some(&id) = addr.and_then(|a| memo.get(&a)) {
+    if let Some(&id) = memo.get_part(t) {
         return id;
     }
     let parts =
         ensure_sufficient(|| collect_ident_parts(t, |c| type_ident(env, c, memo)));
     let id = hash_type_node(env, t, &parts);
-    if let Some(a) = addr {
-        memo.insert(a, id);
-    }
+    memo.insert_part(t, id);
     id
 }
 
@@ -989,7 +986,7 @@ struct Decided<'e> {
     /// Number of active `sup` skolem quantifiers in `relate_fn`.
     skolem_count: u32,
     fn_depth: u32,
-    idents: LPooled<AHashMap<(usize, usize), Side>>,
+    idents: LPooled<AHashMap<(super::NodeKey, usize), Side>>,
     /// Memoized `(sub_key, sup_key, invariant, inst_ver) -> (holds, relied)`.
     memo: LPooled<AHashMap<(super::NodeKey, super::NodeKey, bool, usize), (bool, usize)>>,
     keep: LPooled<Vec<Type>>,
@@ -1187,7 +1184,7 @@ impl<'e> Decided<'e> {
             addr: usize,
             quant_depth: u32,
             t: &Type,
-            seen: &mut AddrSet,
+            seen: &mut PinnedNodeSet,
         ) -> ControlFlow<()> {
             ensure_sufficient(|| {
                 let t = d.decided_inst(t);
@@ -1213,14 +1210,12 @@ impl<'e> Decided<'e> {
                             ControlFlow::Continue(())
                         }
                     }
-                    t if node_addr(t).is_some_and(|n| !seen.insert(n)) => {
-                        ControlFlow::Continue(())
-                    }
+                    t if !seen.visit_part(t) => ControlFlow::Continue(()),
                     t => t.try_for_each_child(&mut |c| go(d, addr, quant_depth, c, seen)),
                 }
             })
         }
-        go(self, addr, quant_depth, t, &mut LPooled::take()).is_break()
+        go(self, addr, quant_depth, t, &mut PinnedNodeSet::new()).is_break()
     }
 
     fn bind_quantifier(&mut self, addr: usize, target: &Type) -> SubResult {
@@ -1282,14 +1277,16 @@ impl<'e> Decided<'e> {
     fn ident(&mut self, t: &Type) -> Side {
         let t = self.decided_inst(t);
         let t = &*t;
-        let addr = node_addr(t);
-        if let Some(&id) = addr.and_then(|a| self.idents.get(&(a, self.inst_ver))) {
+        let key = t.part_key();
+        if let Some(&id) = key.and_then(|k| self.idents.get(&(k, self.inst_ver))) {
             return id;
         }
         let parts = ensure_sufficient(|| collect_ident_parts(t, |c| self.ident(c)));
         let id = hash_type_node(self.env, t, &parts);
-        if let Some(a) = addr {
-            self.idents.insert((a, self.inst_ver), id);
+        if let Some(k) = key
+            && self.idents.insert((k, self.inst_ver), id).is_none()
+        {
+            self.keep.push(t.clone());
         }
         id
     }
@@ -1791,10 +1788,16 @@ impl SubMode for Decided<'_> {
                     Err(
                         SubErr::Mismatch | SubErr::MismatchAt(_) | SubErr::Message(_),
                     ) if self.through.is_empty() => {
-                        self.memo.insert(k, (false, NONE));
+                        if self.memo.insert(k, (false, NONE)).is_none() {
+                            self.keep.push(sub.clone());
+                            self.keep.push(sup.clone());
+                        }
                     }
                     Ok(()) => {
-                        self.memo.insert(k, (true, relied));
+                        if self.memo.insert(k, (true, relied)).is_none() {
+                            self.keep.push(sub.clone());
+                            self.keep.push(sup.clone());
+                        }
                         if relied != NONE {
                             self.trail.push(Undo::Memo(k));
                         }
@@ -2258,8 +2261,7 @@ fn check_fixed_vars(env: &Env, p: Bound, t: &Type, rigid: RigidCheck) -> Result<
         p: Bound,
         bound: Type,
         rigid: RigidCheck,
-        walked: LPooled<AHashSet<(usize, bool)>>,
-        keep: LPooled<Vec<Type>>,
+        walked: PinnedKeySet<bool>,
         seen_refs: LPooled<AHashSet<(TypeDefId, DefSlice, bool)>>,
         seen_abs: LPooled<AHashSet<(AbstractId, DefSlice, bool)>>,
         active_rigids: SmallVec<[usize; 4]>,
@@ -2313,24 +2315,16 @@ fn check_fixed_vars(env: &Env, p: Bound, t: &Type, rigid: RigidCheck) -> Result<
                         }
                     }
                     match t.lookup_ref_with(self.env, false)? {
-                        Some(body) => {
-                            self.keep.push(body.clone());
-                            self.go(&body, nested)
-                        }
+                        Some(body) => self.go(&body, nested),
                         None => Ok(true),
                     }
                 }
                 Type::App(c, x) => match Type::app_filled(c, x) {
-                    Some(filled) => {
-                        self.keep.push(filled.clone());
-                        self.go(&filled, nested)
-                    }
+                    Some(filled) => self.go(&filled, nested),
                     None => Ok(true),
                 },
                 t => {
-                    if let Some(addr) = node_addr(t)
-                        && !self.walked.insert((addr, nested))
-                    {
+                    if !self.walked.visit_part(t, nested) {
                         return Ok(true);
                     }
                     match t {
@@ -2393,7 +2387,6 @@ fn check_fixed_vars(env: &Env, p: Bound, t: &Type, rigid: RigidCheck) -> Result<
                                     return Ok(true);
                                 }
                                 let rep = made.instantiate_with(params);
-                                self.keep.push(rep.clone());
                                 self.go(&rep, true)
                             }
                             Bound::JsonData | Bound::TomlData => {
@@ -2414,7 +2407,6 @@ fn check_fixed_vars(env: &Env, p: Bound, t: &Type, rigid: RigidCheck) -> Result<
                                     return Ok(true);
                                 }
                                 let rep = made.instantiate_with(params);
-                                self.keep.push(rep.clone());
                                 self.go(&rep, true)
                             }
                             _ => Ok(true),
@@ -2430,8 +2422,7 @@ fn check_fixed_vars(env: &Env, p: Bound, t: &Type, rigid: RigidCheck) -> Result<
         p,
         bound: Type::Bound(p),
         rigid,
-        walked: LPooled::take(),
-        keep: LPooled::take(),
+        walked: PinnedKeySet::new(),
         seen_refs: LPooled::take(),
         seen_abs: LPooled::take(),
         active_rigids: SmallVec::new(),

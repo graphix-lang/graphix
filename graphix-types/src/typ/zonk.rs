@@ -3,11 +3,12 @@
 //! `typecheck0_instance`.
 
 use super::{
-    DefaultType, FnArgKind, FnArgType, FnType, MapType, NodeKey, SchemeGraph,
-    SchemeGraphId, SchemeRemap, SchemeRemapMap, Settled, Type, TypeRef, node_addr,
+    DefaultType, FnArgKind, FnArgType, FnType, MapType, NodeKey, PinnedNodeSet,
+    PinnedPairMap, SchemeGraph, SchemeGraphId, SchemeRemap, SchemeRemapMap, Settled,
+    Type, TypeRef,
 };
 use crate::{TypArc, TypSlice, TypeFlags, stack::ensure_sufficient};
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::{mem, ops::ControlFlow};
@@ -477,7 +478,7 @@ impl Type {
         if !self.type_flags().contains(TypeFlags::TVAR) {
             return None;
         }
-        fn go(t: &Type, seen: &mut AHashSet<usize>) -> Option<Type> {
+        fn go(t: &Type, seen: &mut PinnedNodeSet) -> Option<Type> {
             if !t.type_flags().contains(TypeFlags::TVAR) {
                 return None;
             }
@@ -487,7 +488,7 @@ impl Type {
                     if !sr.has_external_vars() {
                         return None;
                     }
-                    if !seen.insert(sr.graph().graph_addr()) {
+                    if !seen.insert_id(sr.graph().graph_addr()) {
                         return None;
                     }
                     let mut found = None;
@@ -499,16 +500,14 @@ impl Type {
                     found
                 }
                 Type::Settled(s) => {
-                    if !seen.insert(s.addr()) {
+                    if !seen.visit_node(t) {
                         return None;
                     }
                     go(&s.typ, seen).or_else(|| s.above.iter().find_map(|a| go(a, seen)))
                 }
                 Type::Rigid(_) | Type::Param(_) | Type::Local(_) => None,
                 t => {
-                    if let Some(addr) = node_addr(t)
-                        && !seen.insert(addr)
-                    {
+                    if !seen.visit_part(t) {
                         return None;
                     }
                     match t.try_for_each_child(&mut |c| match go(c, seen) {
@@ -521,7 +520,7 @@ impl Type {
                 }
             })
         }
-        go(self, &mut LPooled::take())
+        go(self, &mut PinnedNodeSet::new())
     }
 
     /// Non-mutating counterpart to `take_row`: fill every unbound `Type::TVar`
@@ -531,7 +530,7 @@ impl Type {
     /// Returns `None` when an unbound slot in `self` found no matching subtree
     /// in `row`.
     pub fn apply_row(&self, row: &Type) -> Option<Type> {
-        let mut seen: LPooled<AHashMap<(NodeKey, NodeKey), ApplyRow>> = LPooled::take();
+        let mut seen = PinnedPairMap::new();
         match apply_row_at(self, row, &mut seen) {
             ApplyRow::Fail => None,
             ApplyRow::Same => Some(self.clone()),
@@ -554,11 +553,7 @@ enum ApplyRow {
     Changed(Type),
 }
 
-fn apply_row_at(
-    this: &Type,
-    row: &Type,
-    seen: &mut AHashMap<(NodeKey, NodeKey), ApplyRow>,
-) -> ApplyRow {
+fn apply_row_at(this: &Type, row: &Type, seen: &mut PinnedPairMap<ApplyRow>) -> ApplyRow {
     match this {
         Type::Bottom
         | Type::Any
@@ -575,14 +570,11 @@ fn apply_row_at(
         _ => (),
     }
     ensure_sufficient(|| {
-        let key = this.part_key().zip(row.part_key());
-        if let Some(cached) = key.and_then(|k| seen.get(&k)) {
+        if let Some(cached) = seen.get_parts(this, row) {
             return cached.clone();
         }
         let res = apply_row_inner(this, row, seen);
-        if let Some(k) = key {
-            seen.insert(k, res.clone());
-        }
+        seen.insert_parts(this, row, res.clone());
         res
     })
 }
@@ -596,7 +588,7 @@ enum SliceRow {
 fn apply_row_slice(
     a: &[Type],
     b: &[Type],
-    seen: &mut AHashMap<(NodeKey, NodeKey), ApplyRow>,
+    seen: &mut PinnedPairMap<ApplyRow>,
 ) -> SliceRow {
     if a.len() != b.len() {
         return match a.iter().all(|t| !t.has_unbound()) {
@@ -633,7 +625,7 @@ fn apply_row_slice(
 fn apply_row_inner(
     this: &Type,
     row: &Type,
-    seen: &mut AHashMap<(NodeKey, NodeKey), ApplyRow>,
+    seen: &mut PinnedPairMap<ApplyRow>,
 ) -> ApplyRow {
     let fallback = |t: &Type| match t.has_unbound() {
         true => ApplyRow::Fail,

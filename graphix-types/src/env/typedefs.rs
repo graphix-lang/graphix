@@ -3,7 +3,7 @@ use super::{
     crosses_body, in_scope, scope_is_under,
 };
 use crate::{
-    AddrSet, SourcePosition, TypSlice,
+    SourcePosition, TypSlice,
     expr::{ModPath, Origin, TypeDefBody},
     profile::{self, Phase},
     typ::{
@@ -263,14 +263,12 @@ struct TypeDefSite {
 fn collect_prev_load_privates(
     env: &Env,
     t: &Type,
-    seen: &mut AddrSet,
+    seen: &mut crate::typ::PinnedNodeSet,
     seen_defs: &mut AHashSet<crate::typ::TypeDefId>,
     out: &mut Vec<ArcStr>,
 ) {
     crate::stack::ensure_sufficient(|| {
-        if let Some(id) = t.shared_identity()
-            && !seen.insert(id)
-        {
+        if !seen.visit_node(t) {
             return;
         }
         match t {
@@ -334,7 +332,7 @@ fn rep_changed(env: &Env, name: &str, old: &Type) -> CompactString {
     collect_prev_load_privates(
         env,
         old,
-        &mut LPooled::take(),
+        &mut crate::typ::PinnedNodeSet::new(),
         &mut LPooled::take(),
         &mut privs,
     );
@@ -767,11 +765,11 @@ impl Env {
         }
         let bounds = r.params.iter().filter_map(|(_, b)| b.as_ref());
         let written = || iter::once(&r.rep).chain(bounds.clone());
-        let mut seen: LPooled<AddrSet> = LPooled::take();
+        let mut seen = crate::typ::PinnedNodeSet::new();
         for t in written() {
             t.seed_refs_seen(self, &mut seen);
         }
-        let mut cells: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut cells = crate::typ::PinnedNodeSet::new();
         let mut defs: LPooled<AHashMap<usize, std::sync::Arc<ResolvedRef>>> =
             LPooled::take();
         for t in written() {

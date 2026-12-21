@@ -22,7 +22,7 @@ use crate::{
     errf, list, rep,
     stack::ensure_sufficient,
     typ::{
-        AbstractId, MapType, RefKey, Type, TypeRef,
+        AbstractId, MapType, NodeKey, PinnedNodeSet, RefKey, Type, TypeRef,
         tval::{NakedPrefix, has_form},
     },
 };
@@ -223,7 +223,7 @@ struct CastCx {
     /// one value, so without it a failing read is exponential in the
     /// data's depth.
     read: LPooled<AHashMap<(usize, usize, Holds, u8), (Type, Cast, NumReads)>>,
-    own_class: LPooled<AHashMap<(usize, usize), (Type, bool)>>,
+    own_class: LPooled<AHashMap<(NodeKey, usize), (Type, bool)>>,
     own_class_active: LPooled<AHashSet<(RefKey, usize)>>,
     /// Whether the walk is inside a union's reading.
     in_union: bool,
@@ -1221,17 +1221,17 @@ impl Type {
                 },
             };
             let stripped;
-            let v = if cx.input == CastInput::Marked
+            let (v, is_stripped) = if cx.input == CastInput::Marked
                 && !env.read_as_representation_type(*id, params)
             {
                 if let Some(s) = strip_abstract_markers(v) {
                     stripped = s;
-                    &stripped
+                    (&stripped, true)
                 } else {
-                    v
+                    (v, false)
                 }
             } else {
-                v
+                (v, false)
             };
             let depth = CAST_ABSTRACT_DEPTH.with(|c| c.get());
             if depth >= abstract_value::MAX_DEPTH {
@@ -1255,7 +1255,12 @@ impl Type {
                 }
                 Some(CastHook::Ran(Some(r))) => Ok(Some(r)),
                 Some(CastHook::Representation) => {
-                    wrap(inner().cast_int(env, cx, None, v)?, v)
+                    let cast_res = if is_stripped {
+                        cx.over_built(|cx| inner().cast_int(env, cx, None, v))
+                    } else {
+                        inner().cast_int(env, cx, None, v)
+                    };
+                    wrap(cast_res?, v)
                 }
             }
         })
@@ -1753,7 +1758,7 @@ impl Type {
         /// The shared nodes holding nothing to change, those of 16 nodes
         /// or more: a small test takes no table.
         struct Clean {
-            nodes: super::Lazy<AHashSet<usize>>,
+            nodes: PinnedNodeSet,
             steps: u32,
         }
         fn go(t: &Type, clean: &mut Clean) -> Option<Type> {
@@ -1767,25 +1772,19 @@ impl Type {
                 Type::TVar(tv) => go(&tv.binding()?, clean),
                 Type::Fn(_) => None,
                 t => {
-                    let node = super::node_addr(t);
-                    if let Some(n) = &node
-                        && clean.nodes.get().is_some_and(|c| c.contains(n))
-                    {
+                    if clean.nodes.contains_part(t) {
                         return None;
                     }
                     let from = clean.steps;
                     let blind = t.cow_children(&mut |c| go(c, clean));
-                    if blind.is_none()
-                        && clean.steps - from >= 16
-                        && let Some(n) = node
-                    {
-                        clean.nodes.get_mut().insert(n);
+                    if blind.is_none() && clean.steps - from >= 16 {
+                        clean.nodes.visit_part(t);
                     }
                     blind
                 }
             })
         }
-        go(self, &mut Clean { nodes: super::Lazy::new(), steps: 0 })
+        go(self, &mut Clean { nodes: PinnedNodeSet::new(), steps: 0 })
     }
 
     /// True if v is structurally compatible with the type.

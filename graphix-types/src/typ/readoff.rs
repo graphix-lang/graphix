@@ -26,7 +26,8 @@ use crate::{
     expr::WrittenAt,
     stack::ensure_sufficient,
     typ::{
-        Bound, FnArgKind, FnArgType, FnType, Mutability, TVar, Type,
+        Bound, FnArgKind, FnArgType, FnType, Mutability, PinnedKeySet, PinnedNodeMap,
+        PinnedNodeSet, TVar, Type,
         bounds::{self, Pat, Template, Use},
         tvar::Level,
     },
@@ -129,10 +130,10 @@ fn peel(t: &Type) -> Peeled {
 }
 
 fn open_cells(t: &Type, f: &mut impl FnMut(&TVar)) {
-    fn go(t: &Type, f: &mut impl FnMut(&TVar), seen: &mut AHashSet<usize>) {
+    fn go(t: &Type, f: &mut impl FnMut(&TVar), seen: &mut PinnedNodeSet) {
         ensure_sufficient(|| match t {
             Type::TVar(tv) => {
-                if !seen.insert(tv.cell_addr()) {
+                if !seen.insert_id(tv.cell_addr()) {
                     return;
                 }
                 match tv.binding() {
@@ -141,14 +142,14 @@ fn open_cells(t: &Type, f: &mut impl FnMut(&TVar)) {
                 }
             }
             t => {
-                if super::node_addr(t).is_some_and(|n| !seen.insert(n)) {
+                if !seen.visit_part(t) {
                     return;
                 }
                 t.for_each_child(&mut |c| go(c, f, seen))
             }
         })
     }
-    go(t, f, &mut LPooled::take())
+    go(t, f, &mut PinnedNodeSet::new())
 }
 
 /// The cells the type reaches through their bounds, with how they flow.
@@ -438,13 +439,13 @@ fn stands(
     pol: Pol,
     out: &mut AHashMap<usize, (TVar, Stands)>,
     declared: &mut AHashSet<usize>,
-    seen: &mut AHashSet<(usize, u8)>,
+    seen: &mut PinnedKeySet<u8>,
 ) {
     let tag = pol as u8;
     ensure_sufficient(|| match t {
         Type::TVar(tv) => {
             let addr = tv.cell_addr();
-            if !seen.insert((addr, tag)) {
+            if !seen.insert_id(addr, tag) {
                 return;
             }
             match tv.binding() {
@@ -459,9 +460,7 @@ fn stands(
             }
         }
         t => {
-            if let Some(n) = super::node_addr(t)
-                && !seen.insert((n, tag))
-            {
+            if !seen.visit_part(t, tag) {
                 return;
             }
             match t {
@@ -528,13 +527,13 @@ fn substitute(t: &Type, subst: &AHashMap<usize, Type>) -> Type {
         t: &Type,
         subst: &AHashMap<usize, Type>,
         active: &mut AHashSet<usize>,
-        memo: &mut AHashMap<usize, (Type, Option<Type>)>,
+        memo: &mut PinnedNodeMap<Option<Type>>,
     ) -> Option<Type> {
         ensure_sufficient(|| match t {
             Type::TVar(tv) => {
                 let addr = tv.cell_addr();
                 if active.is_empty()
-                    && let Some((_, cached)) = memo.get(&addr)
+                    && let Some(cached) = memo.get_id(addr)
                 {
                     return cached.clone();
                 }
@@ -551,15 +550,13 @@ fn substitute(t: &Type, subst: &AHashMap<usize, Type>) -> Type {
                     }
                 };
                 if active.is_empty() {
-                    memo.insert(addr, (t.clone(), res.clone()));
+                    memo.insert_id(addr, res.clone());
                 }
                 res
             }
             t => {
-                let key = super::node_addr(t);
                 if active.is_empty()
-                    && let Some(k) = key
-                    && let Some((_, cached)) = memo.get(&k)
+                    && let Some(cached) = memo.get_part(t)
                 {
                     return cached.clone();
                 }
@@ -571,16 +568,15 @@ fn substitute(t: &Type, subst: &AHashMap<usize, Type>) -> Type {
                     }
                     t => t.cow_children(&mut |c| go(c, subst, active, memo)),
                 };
-                if active.is_empty()
-                    && let Some(k) = key
-                {
-                    memo.insert(k, (t.clone(), res.clone()));
+                if active.is_empty() {
+                    memo.insert_part(t, res.clone());
                 }
                 res
             }
         })
     }
-    go(t, subst, &mut LPooled::take(), &mut LPooled::take()).unwrap_or_else(|| t.clone())
+    go(t, subst, &mut LPooled::take(), &mut PinnedNodeMap::new())
+        .unwrap_or_else(|| t.clone())
 }
 
 /// Translate a kept upper bound `u` for a standing variable: cells in
@@ -756,7 +752,7 @@ impl Reading {
             Pol::Produces,
             &mut self.standing,
             &mut self.declared,
-            &mut LPooled::take(),
+            &mut PinnedKeySet::new(),
         );
         self.refresh_bound_consumes();
     }
@@ -785,7 +781,7 @@ impl Reading {
                     Pol::Consumes,
                     &mut bound_stands,
                     &mut dummy_decl,
-                    &mut LPooled::take(),
+                    &mut PinnedKeySet::new(),
                 );
                 for (b, (_, bs)) in bound_stands.iter() {
                     if bs.consumes && *b != *addr {

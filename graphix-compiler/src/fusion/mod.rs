@@ -502,14 +502,12 @@ impl BoundKey {
         };
         let mut abstract_ids = SmallVec::new();
         let mut seen_refs: LPooled<AHashSet<crate::typ::TypeDefId>> = LPooled::take();
-        let mut seen_fns: LPooled<AddrSet> = LPooled::take();
-        let mut seen_tvars: LPooled<AddrSet> = LPooled::take();
+        let mut seen = crate::typ::PinnedNodeSet::new();
         collect_fn_abstract_ids(
             &key.typ,
             &ctx.env,
             &mut seen_refs,
-            &mut seen_fns,
-            &mut seen_tvars,
+            &mut seen,
             &mut abstract_ids,
         );
         for ft in key.enclosing.iter() {
@@ -517,8 +515,7 @@ impl BoundKey {
                 ft,
                 &ctx.env,
                 &mut seen_refs,
-                &mut seen_fns,
-                &mut seen_tvars,
+                &mut seen,
                 &mut abstract_ids,
             );
         }
@@ -529,8 +526,7 @@ impl BoundKey {
                         ft,
                         &ctx.env,
                         &mut seen_refs,
-                        &mut seen_fns,
-                        &mut seen_tvars,
+                        &mut seen,
                         &mut abstract_ids,
                     );
                 }
@@ -541,8 +537,7 @@ impl BoundKey {
                 t,
                 &ctx.env,
                 &mut seen_refs,
-                &mut seen_fns,
-                &mut seen_tvars,
+                &mut seen,
                 &mut abstract_ids,
             );
         }
@@ -552,8 +547,7 @@ impl BoundKey {
                     ft,
                     &ctx.env,
                     &mut seen_refs,
-                    &mut seen_fns,
-                    &mut seen_tvars,
+                    &mut seen,
                     &mut abstract_ids,
                 );
             }
@@ -562,16 +556,14 @@ impl BoundKey {
                     typ,
                     &ctx.env,
                     &mut seen_refs,
-                    &mut seen_fns,
-                    &mut seen_tvars,
+                    &mut seen,
                     &mut abstract_ids,
                 ),
                 lowering::BoundResolution::Arg { typ, .. } => collect_abstract_ids(
                     typ,
                     &ctx.env,
                     &mut seen_refs,
-                    &mut seen_fns,
-                    &mut seen_tvars,
+                    &mut seen,
                     &mut abstract_ids,
                 ),
             }
@@ -583,16 +575,8 @@ impl BoundKey {
 pub(crate) fn fn_abstract_ids(ft: &FnType, env: &Env) -> SmallVec<[AbstractId; 2]> {
     let mut out = SmallVec::new();
     let mut seen_refs: LPooled<AHashSet<crate::typ::TypeDefId>> = LPooled::take();
-    let mut seen_fns: LPooled<AddrSet> = LPooled::take();
-    let mut seen_tvars: LPooled<AddrSet> = LPooled::take();
-    collect_fn_abstract_ids(
-        ft,
-        env,
-        &mut seen_refs,
-        &mut seen_fns,
-        &mut seen_tvars,
-        &mut out,
-    );
+    let mut seen = crate::typ::PinnedNodeSet::new();
+    collect_fn_abstract_ids(ft, env, &mut seen_refs, &mut seen, &mut out);
     out
 }
 
@@ -600,26 +584,24 @@ fn collect_fn_abstract_ids(
     ft: &FnType,
     env: &Env,
     seen_refs: &mut AHashSet<crate::typ::TypeDefId>,
-    seen_fns: &mut AddrSet,
-    seen_tvars: &mut AddrSet,
+    seen: &mut crate::typ::PinnedNodeSet,
     out: &mut SmallVec<[AbstractId; 2]>,
 ) {
     for a in ft.args.iter() {
-        collect_abstract_ids(&a.typ, env, seen_refs, seen_fns, seen_tvars, out);
+        collect_abstract_ids(&a.typ, env, seen_refs, seen, out);
     }
     if let Some(v) = &ft.vargs {
-        collect_abstract_ids(v, env, seen_refs, seen_fns, seen_tvars, out);
+        collect_abstract_ids(v, env, seen_refs, seen, out);
     }
-    collect_abstract_ids(&ft.rtype, env, seen_refs, seen_fns, seen_tvars, out);
-    collect_abstract_ids(&ft.throws, env, seen_refs, seen_fns, seen_tvars, out);
+    collect_abstract_ids(&ft.rtype, env, seen_refs, seen, out);
+    collect_abstract_ids(&ft.throws, env, seen_refs, seen, out);
 }
 
 fn collect_abstract_ids(
     t: &Type,
     env: &Env,
     seen_refs: &mut AHashSet<crate::typ::TypeDefId>,
-    seen_fns: &mut AddrSet,
-    seen_tvars: &mut AddrSet,
+    seen: &mut crate::typ::PinnedNodeSet,
     out: &mut SmallVec<[AbstractId; 2]>,
 ) {
     crate::stack::ensure_sufficient(|| match t {
@@ -628,81 +610,70 @@ fn collect_abstract_ids(
                 out.push(*id);
             }
             for p in params.iter() {
-                collect_abstract_ids(p, env, seen_refs, seen_fns, seen_tvars, out);
+                collect_abstract_ids(p, env, seen_refs, seen, out);
             }
         }
         Type::TVar(tv) => {
-            if seen_tvars.insert(tv.cell_addr()) {
+            if seen.insert_id(tv.cell_addr()) {
                 if let Some(inner) = tv.binding() {
-                    collect_abstract_ids(
-                        &inner, env, seen_refs, seen_fns, seen_tvars, out,
-                    );
+                    collect_abstract_ids(&inner, env, seen_refs, seen, out);
                 }
                 for bound in tv.cell_above().iter() {
-                    collect_abstract_ids(
-                        bound, env, seen_refs, seen_fns, seen_tvars, out,
-                    );
+                    collect_abstract_ids(bound, env, seen_refs, seen, out);
                 }
             }
         }
         Type::Scheme(sr) => {
-            if seen_tvars.insert(sr.slot_addr()) {
+            if seen.insert_id(sr.slot_addr()) {
                 for bound in sr.bounds().iter() {
-                    collect_abstract_ids(
-                        bound, env, seen_refs, seen_fns, seen_tvars, out,
-                    );
+                    collect_abstract_ids(bound, env, seen_refs, seen, out);
                 }
                 for lower in sr.lower().iter() {
-                    collect_abstract_ids(
-                        lower, env, seen_refs, seen_fns, seen_tvars, out,
-                    );
+                    collect_abstract_ids(lower, env, seen_refs, seen, out);
                 }
             }
         }
         Type::Rigid(r) => {
-            if seen_tvars.insert(r.slot_addr()) {
+            if seen.insert_id(r.slot_addr()) {
                 for bound in r.bounds().iter() {
-                    collect_abstract_ids(
-                        bound, env, seen_refs, seen_fns, seen_tvars, out,
-                    );
+                    collect_abstract_ids(bound, env, seen_refs, seen, out);
                 }
                 for lower in r.lower().iter() {
-                    collect_abstract_ids(
-                        lower, env, seen_refs, seen_fns, seen_tvars, out,
-                    );
+                    collect_abstract_ids(lower, env, seen_refs, seen, out);
                 }
             }
         }
         Type::Settled(s) => {
-            if seen_tvars.insert(s.addr()) {
-                collect_abstract_ids(&s.typ, env, seen_refs, seen_fns, seen_tvars, out);
+            if seen.visit_node(t) {
+                collect_abstract_ids(&s.typ, env, seen_refs, seen, out);
                 for bound in s.above.iter() {
-                    collect_abstract_ids(
-                        bound, env, seen_refs, seen_fns, seen_tvars, out,
-                    );
+                    collect_abstract_ids(bound, env, seen_refs, seen, out);
                 }
             }
         }
         Type::Ref(tr) => {
             for p in tr.params.iter() {
-                collect_abstract_ids(p, env, seen_refs, seen_fns, seen_tvars, out);
+                collect_abstract_ids(p, env, seen_refs, seen, out);
             }
             if let Some((def, resolved)) = t.lookup_ref_probe(env)
                 && seen_refs.insert(def)
             {
-                collect_abstract_ids(
-                    &resolved, env, seen_refs, seen_fns, seen_tvars, out,
-                );
+                collect_abstract_ids(&resolved, env, seen_refs, seen, out);
             }
         }
         Type::Fn(ft) => {
-            if seen_fns.insert(TypArc::as_ptr(ft) as usize) {
-                collect_fn_abstract_ids(ft, env, seen_refs, seen_fns, seen_tvars, out);
+            if seen.visit_part(t) {
+                collect_fn_abstract_ids(ft, env, seen_refs, seen, out);
             }
         }
-        other => other.for_each_child(&mut |c| {
-            collect_abstract_ids(c, env, seen_refs, seen_fns, seen_tvars, out)
-        }),
+        other => {
+            if !seen.visit_part(other) {
+                return;
+            }
+            other.for_each_child(&mut |c| {
+                collect_abstract_ids(c, env, seen_refs, seen, out)
+            })
+        }
     })
 }
 

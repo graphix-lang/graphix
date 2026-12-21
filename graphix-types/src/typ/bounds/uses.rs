@@ -8,8 +8,8 @@ use crate::{
     env::Env,
     stack::ensure_sufficient,
     typ::{
-        FnArgKind, FnArgType, FnType, Mutability, PrintFlag, TVar, Type, TypeDefId,
-        node_addr,
+        FnArgKind, FnArgType, FnType, Mutability, PinnedNodeSet, PrintFlag, TVar, Type,
+        TypeDefId,
         setops::strictly_identical,
         tvar::{AtLevel, Level, ShortName},
     },
@@ -994,7 +994,7 @@ impl Solving {
         let addr = target.cell_addr();
         let reaches = |start: &Type, upward: bool| -> bool {
             let mut seen_cells: LPooled<AHashSet<usize>> = LPooled::take();
-            let mut seen_nodes: LPooled<AHashSet<usize>> = LPooled::take();
+            let mut seen_nodes = PinnedNodeSet::new();
             let mut work: LPooled<Vec<Type>> = LPooled::take();
             work.push(start.clone());
             while let Some(t) = work.pop() {
@@ -1020,7 +1020,7 @@ impl Solving {
                         }
                     }
                     other => {
-                        if node_addr(other).is_some_and(|a| !seen_nodes.insert(a)) {
+                        if !seen_nodes.visit_part(other) {
                             continue;
                         }
                         let _ = other.try_for_each_child::<()>(&mut |c| {

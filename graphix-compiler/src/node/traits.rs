@@ -1793,18 +1793,18 @@ impl Impl {
         }
         let (target, params) =
             impl_head(&ctx.env, &scope.lexical, &trait_def, &im.head, false).at(&spec)?;
-        let mut seen: LPooled<AddrSet> = LPooled::take();
+        let mut seen = crate::typ::PinnedNodeSet::new();
         target.seed_refs_seen(&ctx.env, &mut seen);
         for sr in params.iter() {
             Type::Scheme(sr.clone()).seed_refs_seen(&ctx.env, &mut seen);
         }
-        seen.clear();
+        let mut seen_names: LPooled<AddrSet> = LPooled::take();
         crate::defer_written_names(ctx, &target, &spec)?;
         for sr in params.iter() {
             crate::defer_unresolved_names_seen(
                 ctx,
                 &Type::Scheme(sr.clone()),
-                &mut seen,
+                &mut seen_names,
                 &spec,
             )?;
         }
@@ -2276,7 +2276,7 @@ impl Update for Impl {
     }
 
     fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
-        let mut seen: LPooled<AddrSet> = LPooled::take();
+        let mut seen = crate::typ::PinnedNodeSet::new();
         self.def.target.seed_refs_seen(&ctx.env, &mut seen);
         for sr in self.def.params.iter() {
             Type::Scheme(sr.clone()).seed_refs_seen(&ctx.env, &mut seen);

@@ -3,7 +3,7 @@
 //! equi-recursive containment (`type R = [i64, Array<R>]` and `type S =
 //! [i64, Array<R>]`) have one key, whatever form each was written in.
 
-use crate::typ::{DefSlice, FnArgKind, FnArgType, Type, TypeDefId};
+use crate::typ::{DefSlice, FnArgKind, FnArgType, PinnedNodeMap, Type, TypeDefId};
 use ahash::AHashMap;
 use compact_str::format_compact;
 use netidx_core::pack::encode_varint;
@@ -26,9 +26,7 @@ struct Graph {
     /// Each reference by its definition and its arguments.
     refs: LPooled<AHashMap<(TypeDefId, DefSlice), usize>>,
     /// Memoized graph node ids for shared composite nodes and `TVar` cells.
-    nodes_memo: LPooled<AHashMap<usize, usize>>,
-    /// Expanded bodies kept alive for the walk so node addresses stay unique.
-    keep: LPooled<Vec<Type>>,
+    nodes_memo: PinnedNodeMap<usize>,
 }
 
 impl Graph {
@@ -36,8 +34,7 @@ impl Graph {
         Self {
             nodes: LPooled::take(),
             refs: LPooled::take(),
-            nodes_memo: LPooled::take(),
-            keep: LPooled::take(),
+            nodes_memo: PinnedNodeMap::new(),
         }
     }
 }
@@ -74,38 +71,29 @@ impl Graph {
         crate::stack::ensure_sufficient(|| match t {
             Type::TVar(tv) => {
                 let addr = tv.cell_addr();
-                if let Some(&id) = self.nodes_memo.get(&addr) {
+                if let Some(&id) = self.nodes_memo.get_id(addr) {
                     return id;
                 }
                 let id = self.push(Node::Forward(None));
-                self.nodes_memo.insert(addr, id);
+                self.nodes_memo.insert_id(addr, id);
                 let target = match tv.binding() {
-                    Some(b) => {
-                        self.keep.push(b.clone());
-                        self.node(&b)
-                    }
+                    Some(b) => self.node(&b),
                     None => self.leaf(b'v', &[]),
                 };
                 self.nodes[id] = Node::Forward(Some(target));
                 id
             }
             Type::App(c, a) if let Some(filled) = Type::app_filled(c, a) => {
-                self.keep.push(filled.clone());
                 self.node(&filled)
             }
             Type::Ref(tr) => match Self::expand(t) {
                 None => {
-                    let key = super::node_addr(t);
-                    if let Some(k) = key
-                        && let Some(&id) = self.nodes_memo.get(&k)
-                    {
+                    if let Some(&id) = self.nodes_memo.get_part(t) {
                         return id;
                     }
                     let name = format_compact!("{}", tr.name);
                     let id = self.ordered(b'r', name.as_bytes(), &tr.params);
-                    if let Some(k) = key {
-                        self.nodes_memo.insert(k, id);
-                    }
+                    self.nodes_memo.insert_part(t, id);
                     id
                 }
                 Some((def, body)) => {
@@ -115,21 +103,13 @@ impl Graph {
                     }
                     let id = self.push(Node::Forward(None));
                     self.refs.insert(key, id);
-                    self.keep.push(body.clone());
                     let body = self.node(&body);
                     self.nodes[id] = Node::Forward(Some(body));
                     id
                 }
             },
             t => {
-                let memo_key = match t {
-                    Type::Variant(_, ts, _) if ts.is_empty() => None,
-                    Type::Abstract { params, .. } if params.is_empty() => None,
-                    _ => super::node_addr(t),
-                };
-                if let Some(k) = memo_key
-                    && let Some(&id) = self.nodes_memo.get(&k)
-                {
+                if let Some(&id) = self.nodes_memo.get_part(t) {
                     return id;
                 }
                 let id = match t {
@@ -233,9 +213,7 @@ impl Graph {
                     Type::Settled(s) => return self.node(&s.typ),
                     Type::TVar(_) | Type::Ref(_) => unreachable!(),
                 };
-                if let Some(k) = memo_key {
-                    self.nodes_memo.insert(k, id);
-                }
+                self.nodes_memo.insert_part(t, id);
                 id
             }
         })
@@ -260,17 +238,13 @@ impl Graph {
             }
             Type::Set(ts) => ts.iter().any(|m| self.members(m, prims, out, active)),
             Type::TVar(tv) => match tv.binding() {
-                Some(b) => {
-                    self.keep.push(b.clone());
-                    self.members(&b, prims, out, active)
-                }
+                Some(b) => self.members(&b, prims, out, active),
                 None => {
                     out.push(self.node(t));
                     false
                 }
             },
             Type::App(c, a) if let Some(filled) = Type::app_filled(c, a) => {
-                self.keep.push(filled.clone());
                 self.members(&filled, prims, out, active)
             }
             Type::Ref(_) => match Self::expand(t) {
@@ -288,7 +262,6 @@ impl Graph {
                         ) =>
                 {
                     active.push(def);
-                    self.keep.push(body.clone());
                     let is_any = self.members(&body, prims, out, active);
                     active.pop();
                     is_any

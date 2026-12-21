@@ -12,8 +12,8 @@
 //! lower bounds. `Type::Local` never escapes `RigidGroup`'s private tables.
 
 use super::{
-    Bound, FnType, NodeKey, RIGID_LOCAL_BIT, RewriteMemo, SchemeGraph, SchemeGraphId,
-    SchemeRef, SchemeRemapMap, TVar, Type, node_addr, tvar::Level,
+    Bound, FnType, PinnedNodeMap, PinnedNodeSet, RIGID_LOCAL_BIT, RewriteMemo,
+    SchemeGraph, SchemeGraphId, SchemeRef, SchemeRemapMap, TVar, Type, tvar::Level,
 };
 use crate::{TypArc, TypeFlags, env::Env, stack::ensure_sufficient};
 use ahash::{AHashMap, AHashSet};
@@ -271,12 +271,12 @@ impl RigidGroup {
         let mut adj_edges: LPooled<Vec<u32>> = LPooled::take();
         adj_start.reserve(n);
         adj_end.reserve(n);
-        let mut dep_seen: LPooled<AHashMap<usize, u32>> = LPooled::take();
+        let mut dep_seen: PinnedNodeMap<u32> = PinnedNodeMap::new();
         fn collect_deps(
             t: &Type,
             stamp: u32,
             addr_to_idx: &AHashMap<usize, u32>,
-            seen: &mut AHashMap<usize, u32>,
+            seen: &mut PinnedNodeMap<u32>,
             edges: &mut Vec<u32>,
         ) {
             if t.is_tvar_free() {
@@ -295,7 +295,7 @@ impl RigidGroup {
                         }
                         return;
                     }
-                    if seen.insert(addr, stamp) == Some(stamp) {
+                    if seen.insert_id(addr, stamp) == Some(stamp) {
                         return;
                     }
                     if let Some(b) = tv.binding() {
@@ -308,8 +308,8 @@ impl RigidGroup {
                         return;
                     }
                     if sr.has_external_vars() {
-                        let gptr = Arc::as_ptr(&sr.graph) as usize;
-                        if seen.insert(gptr, stamp) != Some(stamp) {
+                        let gaddr = sr.graph.graph_addr();
+                        if seen.insert_id(gaddr, stamp) != Some(stamp) {
                             sr.graph.for_each_external(&mut |ext| {
                                 collect_deps(ext, stamp, addr_to_idx, seen, edges)
                             });
@@ -318,9 +318,7 @@ impl RigidGroup {
                 }
                 Type::Rigid(_) | Type::Param(_) | Type::Local(_) => (),
                 t => {
-                    if let Some(addr) = node_addr(t)
-                        && seen.insert(addr, stamp) == Some(stamp)
-                    {
+                    if seen.insert_part(t, stamp) == Some(stamp) {
                         return;
                     }
                     t.for_each_child(&mut |c| {
@@ -409,7 +407,7 @@ impl RigidGroup {
         let mut out_map: LPooled<AHashMap<usize, Type>> = LPooled::take();
         let mut built_rigids: LPooled<Vec<Option<RigidRef>>> = LPooled::take();
         built_rigids.resize(n, None);
-        let mut acyclic_memo: LPooled<AHashMap<NodeKey, Option<Type>>> = LPooled::take();
+        let mut acyclic_memo = PinnedNodeMap::new();
         let mut acyclic_graphs: LPooled<SchemeRemapMap> = LPooled::take();
         let mut visiting: SmallVec<[usize; 8]> = SmallVec::new();
         for &(s, e) in scc_ranges.iter() {
@@ -470,8 +468,7 @@ impl RigidGroup {
                         Type::Local(RIGID_LOCAL_BIT | local_idx as u32),
                     );
                 }
-                let mut scc_memo: LPooled<AHashMap<NodeKey, Option<Type>>> =
-                    LPooled::take();
+                let mut scc_memo = PinnedNodeMap::new();
                 let mut scc_graphs: LPooled<SchemeRemapMap> = LPooled::take();
                 let mut slots: LPooled<Vec<RigidSlot>> = LPooled::take();
                 slots.reserve(comp.len());
@@ -803,7 +800,7 @@ fn hydrate_local(t: &Type, group: &Arc<RigidGroup>) -> Type {
         t: &Type,
         group: &Arc<RigidGroup>,
         graphs: &mut SchemeRemapMap,
-        memo: &mut AHashMap<NodeKey, Option<Type>>,
+        memo: &mut PinnedNodeMap<Option<Type>>,
     ) -> Option<Type> {
         if !t.type_flags().contains(TypeFlags::RIGID_LOCAL) {
             return None;
@@ -823,8 +820,7 @@ fn hydrate_local(t: &Type, group: &Arc<RigidGroup>) -> Type {
                 if !sr.graph.external_flags().contains(TypeFlags::RIGID_LOCAL) {
                     return None;
                 }
-                let mut inner_memo: LPooled<AHashMap<NodeKey, Option<Type>>> =
-                    LPooled::take();
+                let mut inner_memo = PinnedNodeMap::new();
                 let ng = SchemeGraph::map_types(
                     &sr.graph,
                     &mut |sub, gmap| go(sub, group, gmap, &mut inner_memo),
@@ -838,20 +834,17 @@ fn hydrate_local(t: &Type, group: &Arc<RigidGroup>) -> Type {
             }
             Type::TVar(_) | Type::Rigid(_) | Type::Param(_) | Type::Local(_) => None,
             t => {
-                if let Some(key) = t.part_key()
-                    && let Some(cached) = memo.get(&key)
-                {
+                if let Some(cached) = memo.get_part(t) {
                     return cached.clone();
                 }
                 let out = t.cow_children(&mut |c| go(c, group, graphs, memo));
-                if let Some(key) = t.part_key() {
-                    memo.insert(key, out.clone());
-                }
+                memo.insert_part(t, out.clone());
                 out
             }
         })
     }
-    go(t, group, &mut LPooled::take(), &mut LPooled::take()).unwrap_or_else(|| t.clone())
+    go(t, group, &mut LPooled::take(), &mut PinnedNodeMap::new())
+        .unwrap_or_else(|| t.clone())
 }
 
 /// Collect every open `TVar` cell reachable from `roots` and transitively
@@ -862,11 +855,11 @@ pub fn collect_open_through_bounds(
     out: &mut Vec<TVar>,
 ) {
     let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
-    let mut visited_nodes: LPooled<AHashSet<usize>> = LPooled::take();
+    let mut visited_nodes = PinnedNodeSet::new();
     fn visit(
         t: &Type,
         seen: &mut AHashSet<usize>,
-        visited_nodes: &mut AHashSet<usize>,
+        visited_nodes: &mut PinnedNodeSet,
         out: &mut Vec<TVar>,
     ) {
         if t.is_tvar_free() {
@@ -894,7 +887,7 @@ pub fn collect_open_through_bounds(
             }
             Type::Scheme(sr) => {
                 if sr.has_external_vars()
-                    && visited_nodes.insert(Arc::as_ptr(&sr.graph) as usize)
+                    && visited_nodes.insert_id(sr.graph.graph_addr())
                 {
                     sr.graph.for_each_external(&mut |ext| {
                         visit(ext, seen, visited_nodes, out)
@@ -902,7 +895,7 @@ pub fn collect_open_through_bounds(
                 }
             }
             Type::Rigid(_) | Type::Param(_) | Type::Local(_) => (),
-            t if node_addr(t).is_some_and(|n| !visited_nodes.insert(n)) => (),
+            t if !visited_nodes.visit_part(t) => (),
             t => t.for_each_child(&mut |c| visit(c, seen, visited_nodes, out)),
         })
     }
@@ -932,11 +925,11 @@ pub(crate) fn collect_quant_through_bounds(
     out: &mut Vec<QuantVar>,
 ) {
     let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
-    let mut visited_nodes: LPooled<AHashSet<usize>> = LPooled::take();
+    let mut visited_nodes = PinnedNodeSet::new();
     fn visit(
         t: &Type,
         seen: &mut AHashSet<usize>,
-        visited_nodes: &mut AHashSet<usize>,
+        visited_nodes: &mut PinnedNodeSet,
         out: &mut Vec<QuantVar>,
     ) {
         if t.is_tvar_free() {
@@ -968,7 +961,7 @@ pub(crate) fn collect_quant_through_bounds(
                 }
             }
             Type::Rigid(_) | Type::Param(_) | Type::Local(_) => (),
-            t if node_addr(t).is_some_and(|n| !visited_nodes.insert(n)) => (),
+            t if !visited_nodes.visit_part(t) => (),
             t => t.for_each_child(&mut |c| visit(c, seen, visited_nodes, out)),
         })
     }
@@ -1001,7 +994,7 @@ impl Type {
         self.replace_cells_memo(
             map,
             &mut LPooled::take(),
-            &mut LPooled::take(),
+            &mut PinnedNodeMap::new(),
             &mut SmallVec::new(),
         )
     }
@@ -1010,7 +1003,7 @@ impl Type {
         &self,
         map: &AHashMap<usize, Type>,
         graphs: &mut SchemeRemapMap,
-        memo: &mut AHashMap<NodeKey, Option<Type>>,
+        memo: &mut PinnedNodeMap<Option<Type>>,
         visiting: &mut SmallVec<[usize; 8]>,
     ) -> Option<Type> {
         if map.is_empty() || self.is_tvar_free() {
@@ -1020,7 +1013,7 @@ impl Type {
             t: &Type,
             map: &AHashMap<usize, Type>,
             graphs: &mut SchemeRemapMap,
-            memo: &mut AHashMap<NodeKey, Option<Type>>,
+            memo: &mut PinnedNodeMap<Option<Type>>,
             visiting: &mut SmallVec<[usize; 8]>,
         ) -> Option<Type> {
             if t.is_tvar_free() {
@@ -1041,15 +1034,14 @@ impl Type {
                     if visiting.contains(&addr) {
                         return None;
                     }
-                    let key = (addr, 0);
-                    if let Some(cached) = memo.get(&key) {
+                    if let Some(cached) = memo.get_id(addr) {
                         return cached.clone();
                     }
                     let b = tv.binding()?;
                     visiting.push(addr);
                     let out = go(&b, map, graphs, memo, visiting);
                     visiting.pop();
-                    memo.insert(key, out.clone());
+                    memo.insert_id(addr, out.clone());
                     out
                 }
                 Type::Scheme(sr) => {
@@ -1063,8 +1055,7 @@ impl Type {
                     if !sr.has_external_vars() {
                         return None;
                     }
-                    let mut inner_memo: LPooled<AHashMap<NodeKey, Option<Type>>> =
-                        LPooled::take();
+                    let mut inner_memo = PinnedNodeMap::new();
                     let mut inner_visiting: SmallVec<[usize; 8]> = SmallVec::new();
                     let ng = SchemeGraph::map_types(
                         &sr.graph,
@@ -1081,26 +1072,21 @@ impl Type {
                 }
                 Type::Rigid(_) | Type::Param(_) | Type::Local(_) => None,
                 Type::Fn(ft) => {
-                    let key = (TypArc::as_ptr(ft) as usize, 0);
-                    if let Some(cached) = memo.get(&key) {
+                    if let Some(cached) = memo.get_part(t) {
                         return cached.clone();
                     }
                     let out = ft
                         .cow_walk(|c| go(c, map, graphs, memo, visiting))
                         .map(|f| Type::Fn(TypArc::new(f)));
-                    memo.insert(key, out.clone());
+                    memo.insert_part(t, out.clone());
                     out
                 }
                 t => {
-                    if let Some(key) = t.part_key()
-                        && let Some(cached) = memo.get(&key)
-                    {
+                    if let Some(cached) = memo.get_part(t) {
                         return cached.clone();
                     }
                     let out = t.cow_children(&mut |c| go(c, map, graphs, memo, visiting));
-                    if let Some(key) = t.part_key() {
-                        memo.insert(key, out.clone());
-                    }
+                    memo.insert_part(t, out.clone());
                     out
                 }
             })
@@ -1119,10 +1105,10 @@ impl Type {
         }
         let mut quant_addrs: LPooled<AHashSet<usize>> = LPooled::take();
         let mut quants: LPooled<Vec<QuantVar>> = LPooled::take();
-        let mut seen_nodes: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut seen_nodes = PinnedNodeSet::new();
         fn collect_quants(
             t: &Type,
-            seen_nodes: &mut AHashSet<usize>,
+            seen_nodes: &mut PinnedNodeSet,
             quant_addrs: &mut AHashSet<usize>,
             quants: &mut Vec<QuantVar>,
         ) {
@@ -1132,15 +1118,14 @@ impl Type {
             ensure_sufficient(|| match t {
                 Type::TVar(tv) => {
                     if let Some(b) = tv.binding()
-                        && seen_nodes.insert(tv.cell_addr())
+                        && seen_nodes.insert_id(tv.cell_addr())
                     {
                         collect_quants(&b, seen_nodes, quant_addrs, quants);
                     }
                 }
                 Type::Rigid(_) | Type::Scheme(_) | Type::Param(_) | Type::Local(_) => (),
                 Type::Fn(ft) => {
-                    let addr = TypArc::as_ptr(ft) as usize;
-                    if !seen_nodes.insert(addr) {
+                    if !seen_nodes.visit_part(t) {
                         return;
                     }
                     if !ft.quantifiers.is_empty() {
@@ -1162,7 +1147,7 @@ impl Type {
                         collect_quants(c, seen_nodes, quant_addrs, quants)
                     });
                 }
-                t if node_addr(t).is_some_and(|n| !seen_nodes.insert(n)) => (),
+                t if !seen_nodes.visit_part(t) => (),
                 t => t.for_each_child(&mut |c| {
                     collect_quants(c, seen_nodes, quant_addrs, quants)
                 }),
@@ -1236,7 +1221,7 @@ impl Type {
         }
         let built = RigidGroup::from_tvars(&vars, Some(level), false, 0);
         let mut graphs: LPooled<SchemeRemapMap> = LPooled::take();
-        let mut memo: LPooled<AHashMap<NodeKey, Option<Type>>> = LPooled::take();
+        let mut memo = PinnedNodeMap::new();
         let mut visiting: SmallVec<[usize; 8]> = SmallVec::new();
         let out: SmallVec<[Type; 2]> = roots
             .iter()
@@ -1271,7 +1256,7 @@ impl Type {
         }
         let built = RigidGroup::from_quant_vars(&vars, Some(level), false, 0);
         let mut graphs: LPooled<SchemeRemapMap> = LPooled::take();
-        let mut memo: LPooled<AHashMap<NodeKey, Option<Type>>> = LPooled::take();
+        let mut memo = PinnedNodeMap::new();
         let mut visiting: SmallVec<[usize; 8]> = SmallVec::new();
         let out: SmallVec<[Type; 2]> = roots
             .iter()
@@ -1290,20 +1275,20 @@ impl Type {
 
     /// Collect every `RigidRef` reachable from `self` (following bound `TVar`s).
     pub fn collect_rigids(&self, out: &mut Vec<RigidRef>) {
-        self.collect_rigids_seen(&mut LPooled::take(), &mut LPooled::take(), out);
+        self.collect_rigids_seen(&mut PinnedNodeSet::new(), &mut LPooled::take(), out);
     }
 
     /// Collect every `RigidRef` reachable from `self` (following bound `TVar`s),
     /// reusing caller-owned `seen` and `seen_rigids` across multiple roots.
     pub fn collect_rigids_seen(
         &self,
-        seen: &mut AHashSet<usize>,
+        seen: &mut PinnedNodeSet,
         seen_rigids: &mut AHashSet<RigidId>,
         out: &mut Vec<RigidRef>,
     ) {
         fn go(
             t: &Type,
-            seen: &mut AHashSet<usize>,
+            seen: &mut PinnedNodeSet,
             seen_rigids: &mut AHashSet<RigidId>,
             out: &mut Vec<RigidRef>,
         ) {
@@ -1317,23 +1302,21 @@ impl Type {
                     }
                 }
                 Type::TVar(tv) => {
-                    if seen.insert(tv.cell_addr())
+                    if seen.insert_id(tv.cell_addr())
                         && let Some(b) = tv.binding()
                     {
                         go(&b, seen, seen_rigids, out);
                     }
                 }
                 Type::Scheme(sr) => {
-                    if sr.has_external_vars()
-                        && seen.insert(Arc::as_ptr(&sr.graph) as usize)
-                    {
+                    if sr.has_external_vars() && seen.insert_id(sr.graph.graph_addr()) {
                         sr.graph.for_each_external(&mut |ext| {
                             go(ext, seen, seen_rigids, out)
                         });
                     }
                 }
                 Type::Param(_) | Type::Local(_) => (),
-                t if node_addr(t).is_some_and(|n| !seen.insert(n)) => (),
+                t if !seen.visit_part(t) => (),
                 t => t.for_each_child(&mut |c| go(c, seen, seen_rigids, out)),
             })
         }
@@ -1345,7 +1328,7 @@ impl Type {
         fn go(
             t: &Type,
             pred: &dyn Fn(&RigidRef) -> bool,
-            seen: &mut AHashSet<usize>,
+            seen: &mut PinnedNodeSet,
         ) -> Option<RigidRef> {
             if t.is_tvar_free() {
                 return None;
@@ -1353,7 +1336,7 @@ impl Type {
             ensure_sufficient(|| match t {
                 Type::Rigid(r) => pred(r).then(|| r.clone()),
                 Type::TVar(tv) => {
-                    if seen.insert(tv.cell_addr())
+                    if seen.insert_id(tv.cell_addr())
                         && let Some(b) = tv.binding()
                     {
                         return go(&b, pred, seen);
@@ -1361,9 +1344,7 @@ impl Type {
                     None
                 }
                 Type::Scheme(sr) => {
-                    if sr.has_external_vars()
-                        && seen.insert(Arc::as_ptr(&sr.graph) as usize)
-                    {
+                    if sr.has_external_vars() && seen.insert_id(sr.graph.graph_addr()) {
                         let mut found = None;
                         sr.graph.for_each_external(&mut |ext| {
                             if found.is_none() {
@@ -1375,7 +1356,7 @@ impl Type {
                     None
                 }
                 Type::Param(_) | Type::Local(_) => None,
-                t if node_addr(t).is_some_and(|n| !seen.insert(n)) => None,
+                t if !seen.visit_part(t) => None,
                 t => {
                     let mut found = None;
                     let _ = t.try_for_each_child(&mut |c| match go(c, pred, seen) {
@@ -1389,7 +1370,7 @@ impl Type {
                 }
             })
         }
-        go(self, pred, &mut LPooled::take())
+        go(self, pred, &mut PinnedNodeSet::new())
     }
 
     /// Replace every `Type::Rigid(r)` belonging to `group_id` with
@@ -1515,7 +1496,7 @@ impl FnType {
             return None;
         }
         let mut graphs: LPooled<SchemeRemapMap> = LPooled::take();
-        let mut memo: LPooled<AHashMap<NodeKey, Option<Type>>> = LPooled::take();
+        let mut memo = PinnedNodeMap::new();
         let mut visiting: SmallVec<[usize; 8]> = SmallVec::new();
         self.cow_walk(|c| {
             c.replace_cells_memo(map, &mut graphs, &mut memo, &mut visiting)
@@ -1604,14 +1585,14 @@ fn rewrite_reachable_cells(
     mut rewrite: impl FnMut(&Type) -> Option<Type>,
 ) {
     let mut seen_cells: LPooled<AHashSet<usize>> = LPooled::take();
-    let mut seen_nodes: LPooled<AHashSet<NodeKey>> = LPooled::take();
+    let mut seen_nodes = PinnedNodeSet::new();
     let mut seen_graphs: LPooled<AHashSet<SchemeGraphId>> = LPooled::take();
     let mut work: LPooled<Vec<TVar>> = LPooled::take();
     let mut to_rewrite: LPooled<Vec<TVar>> = LPooled::take();
     fn collect(
         t: &Type,
         seen_cells: &mut AHashSet<usize>,
-        seen_nodes: &mut AHashSet<NodeKey>,
+        seen_nodes: &mut PinnedNodeSet,
         seen_graphs: &mut AHashSet<SchemeGraphId>,
         work: &mut Vec<TVar>,
     ) {
@@ -1632,7 +1613,7 @@ fn rewrite_reachable_cells(
                 }
             }
             Type::Rigid(_) | Type::Param(_) | Type::Local(_) => (),
-            t if t.part_key().is_some_and(|k| !seen_nodes.insert(k)) => (),
+            t if !seen_nodes.visit_part(t) => (),
             t => t.for_each_child(&mut |c| {
                 collect(c, seen_cells, seen_nodes, seen_graphs, work)
             }),

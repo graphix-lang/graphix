@@ -17,7 +17,7 @@ use crate::{
     node::error::QopSite,
     typ::{ResolvedRef, Type},
 };
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
 use arcstr::ArcStr;
 use bytes::{Buf, BufMut};
 use compact_str::CompactString;
@@ -55,7 +55,7 @@ impl fmt::Debug for KernelType {
 impl KernelType {
     pub fn new(typ: &Type) -> Self {
         let typ = typ.detached();
-        let mut cells: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut cells = crate::typ::PinnedNodeSet::new();
         let mut defs: LPooled<AHashMap<usize, std::sync::Arc<ResolvedRef>>> =
             LPooled::take();
         typ.named_defs(&mut cells, &mut defs);

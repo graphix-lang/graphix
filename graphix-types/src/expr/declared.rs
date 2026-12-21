@@ -195,7 +195,7 @@ pub fn annotate_lambda(value: &Expr, sig: &FnType, head_vars: &[ArcStr]) -> Expr
 /// them as quantifiers ([`Type::replace_tvars`]).
 pub fn method_sig_at(sig: &FnType, target: &Type) -> FnType {
     let mut param_names: LPooled<AHashSet<ArcStr>> = LPooled::take();
-    let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+    let mut seen = crate::typ::PinnedNodeSet::new();
     sig.for_each_type(&mut |t| t.names_held(&mut param_names, &mut seen));
     for (q, b) in sig.bounds.iter() {
         param_names.insert(q.clone());

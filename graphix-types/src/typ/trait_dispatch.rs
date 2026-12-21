@@ -4,11 +4,11 @@ use crate::{
     env::{Env, ImplDef},
     stack::ensure_sufficient,
     typ::{
-        Bound, CoreTrait, Indiscernible, NodeKey, Open, TraitId, Type, TypeDefId,
-        setops::strictly_identical, sub,
+        Bound, CoreTrait, Indiscernible, Open, PinnedKeySet, PinnedNodeMap, TraitId,
+        Type, TypeDefId, setops::strictly_identical, sub,
     },
 };
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
 use anyhow::Result;
 use netidx_value::Typ;
 use poolshark::local::LPooled;
@@ -85,13 +85,13 @@ const UNFOLDED: usize = 64;
 /// (`` [`L(i64), `L(string)] `` is `` `L([i64, string]) ``). Empty where
 /// `t` has no such position, or more than [`UNFOLDED`] members.
 fn unfold(t: &Type) -> SmallVec<[Type; 8]> {
-    let mut memo: LPooled<AHashMap<NodeKey, SmallVec<[Type; 8]>>> = LPooled::take();
+    let mut memo = PinnedNodeMap::new();
     unfold_in(t, &mut memo)
 }
 
 fn unfold_in(
     t: &Type,
-    memo: &mut AHashMap<NodeKey, SmallVec<[Type; 8]>>,
+    memo: &mut PinnedNodeMap<SmallVec<[Type; 8]>>,
 ) -> SmallVec<[Type; 8]> {
     let mut t = t;
     while let Type::Settled(s) = t {
@@ -99,14 +99,14 @@ fn unfold_in(
     }
     fn position(
         t: &Type,
-        memo: &mut AHashMap<NodeKey, SmallVec<[Type; 8]>>,
+        memo: &mut PinnedNodeMap<SmallVec<[Type; 8]>>,
         out: &mut SmallVec<[Type; 8]>,
     ) {
         match t {
             Type::Settled(s) => position(&s.typ, memo, out),
             Type::TVar(tv) => {
-                let key = (tv.cell_addr(), 0);
-                if let Some(cached) = memo.get(&key) {
+                let addr = tv.cell_addr();
+                if let Some(cached) = memo.get_id(addr) {
                     match &cached[..] {
                         [] => out.push(t.clone()),
                         ms => out.extend(ms.iter().cloned()),
@@ -119,7 +119,7 @@ fn unfold_in(
                         position(&b, memo, out);
                         let got: SmallVec<[Type; 8]> =
                             out[start..].iter().cloned().collect();
-                        memo.insert(key, got);
+                        memo.insert_id(addr, got);
                     }
                     None => out.push(t.clone()),
                 }
@@ -137,10 +137,7 @@ fn unfold_in(
             t => out.push(t.clone()),
         }
     }
-    let key = t.part_key();
-    if let Some(k) = key
-        && let Some(cached) = memo.get(&k)
-    {
+    if let Some(cached) = memo.get_part(t) {
         return cached.clone();
     }
     let parts: SmallVec<[&Type; 4]> = match t {
@@ -190,9 +187,7 @@ fn unfold_in(
             false => SmallVec::new(),
         }
     });
-    if let Some(k) = key {
-        memo.insert(k, res.clone());
-    }
+    memo.insert_part(t, res.clone());
     res
 }
 
@@ -348,13 +343,14 @@ impl Type {
             env: &Env,
             t: &Type,
             nested: bool,
-            seen: &mut AHashSet<(NodeKey, bool)>,
+            seen: &mut PinnedKeySet<bool>,
+            seen_refs: &mut [LPooled<Expanded>; 2],
             active_refs: &mut SmallVec<[TypeDefId; 4]>,
         ) -> bool {
             ensure_sufficient(|| match t {
                 Type::Bottom => false,
                 Type::Any => nested,
-                Type::Settled(s) => go(env, &s.typ, nested, seen, active_refs),
+                Type::Settled(s) => go(env, &s.typ, nested, seen, seen_refs, active_refs),
                 Type::Primitive(p) => {
                     p.len() > 1
                         || p.contains(Typ::Map)
@@ -362,24 +358,34 @@ impl Type {
                         || p.contains(Typ::Array)
                 }
                 Type::TVar(tv) => match tv.binding() {
-                    Some(b) => go(env, &b, nested, seen, active_refs),
+                    Some(b) => go(env, &b, nested, seen, seen_refs, active_refs),
                     None => true,
                 },
                 Type::Rigid(_) | Type::Scheme(_) => true,
                 Type::App(c, a) => match Type::app_filled(c, a) {
-                    Some(filled) => go(env, &filled, nested, seen, active_refs),
+                    Some(filled) => {
+                        go(env, &filled, nested, seen, seen_refs, active_refs)
+                    }
                     None => true,
                 },
                 Type::Ref(tr) => {
                     let def = tr.resolve_peek(env).map(|r| r.def_key());
                     if let Some(d) = def {
-                        if active_refs.contains(&d) {
+                        if active_refs.contains(&d)
+                            || !first_expansion(
+                                &mut seen_refs[nested as usize],
+                                d,
+                                &tr.params,
+                            )
+                        {
                             return false;
                         }
                         active_refs.push(d);
                     }
                     let res = match t.lookup_ref_with(env, false) {
-                        Ok(Some(body)) => go(env, &body, nested, seen, active_refs),
+                        Ok(Some(body)) => {
+                            go(env, &body, nested, seen, seen_refs, active_refs)
+                        }
                         _ => false,
                     };
                     if def.is_some() {
@@ -397,9 +403,7 @@ impl Type {
                     !params.is_empty() && !env.abstract_reps.contains_key(id)
                 }
                 t => {
-                    if let Some(key) = t.part_key()
-                        && !seen.insert((key, nested))
-                    {
+                    if !seen.visit_part(t, nested) {
                         return false;
                     }
                     match t {
@@ -411,22 +415,23 @@ impl Type {
                                 })
                                 .count();
                             non_bot > 1
-                                || ms
-                                    .iter()
-                                    .any(|m| go(env, m, nested, seen, active_refs))
+                                || ms.iter().any(|m| {
+                                    go(env, m, nested, seen, seen_refs, active_refs)
+                                })
                         }
-                        Type::Tuple(ps) | Type::Variant(_, ps, _) => {
-                            ps.iter().any(|p| go(env, p, true, seen, active_refs))
-                        }
-                        Type::Struct(fs) => {
-                            fs.iter().any(|(_, p, _)| go(env, p, true, seen, active_refs))
-                        }
+                        Type::Tuple(ps) | Type::Variant(_, ps, _) => ps
+                            .iter()
+                            .any(|p| go(env, p, true, seen, seen_refs, active_refs)),
+                        Type::Struct(fs) => fs.iter().any(|(_, p, _)| {
+                            go(env, p, true, seen, seen_refs, active_refs)
+                        }),
                         _ => false,
                     }
                 }
             })
         }
-        go(env, t, false, &mut LPooled::take(), &mut SmallVec::new())
+        let mut seen_refs = [LPooled::take(), LPooled::take()];
+        go(env, t, false, &mut PinnedKeySet::new(), &mut seen_refs, &mut SmallVec::new())
     }
 
     /// Whether `self` and `t`, two members of a dispatch, cross: one value

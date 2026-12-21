@@ -1,10 +1,10 @@
 use super::{Env, InputTables};
 use crate::{
-    AddrSet, TypSlice,
+    TypSlice,
     expr::ModPath,
     typ::{AbstractId, ResolvedRef, Type, variance},
 };
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use arcstr::ArcStr;
 use nohash::IntSet;
 use parking_lot::{Mutex, RwLock};
@@ -250,7 +250,8 @@ pub(super) fn collect_candidate_abstracts(
     t: &Type,
     candidates: &IntSet<AbstractId>,
     pinned: &mut IntSet<AbstractId>,
-    seen: &mut AddrSet,
+    seen: &mut crate::typ::PinnedNodeSet,
+    seen_defs: &mut AHashSet<crate::typ::TypeDefId>,
 ) {
     if pinned.len() == candidates.len() {
         return;
@@ -261,39 +262,39 @@ pub(super) fn collect_candidate_abstracts(
                 pinned.insert(*id);
             }
             for p in params.iter() {
-                collect_candidate_abstracts(p, candidates, pinned, seen);
+                collect_candidate_abstracts(p, candidates, pinned, seen, seen_defs);
             }
         }
         Type::Rigid(r) => {
-            if seen.insert(r.slot_addr()) {
+            if seen.insert_id(r.slot_addr()) {
                 for c in r.bounds().iter() {
-                    collect_candidate_abstracts(c, candidates, pinned, seen);
+                    collect_candidate_abstracts(c, candidates, pinned, seen, seen_defs);
                 }
                 for l in r.lower().iter() {
-                    collect_candidate_abstracts(l, candidates, pinned, seen);
+                    collect_candidate_abstracts(l, candidates, pinned, seen, seen_defs);
                 }
             }
         }
         Type::Settled(s) => {
-            if seen.insert(s.addr()) {
-                collect_candidate_abstracts(&s.typ, candidates, pinned, seen);
+            if seen.visit_node(t) {
+                collect_candidate_abstracts(&s.typ, candidates, pinned, seen, seen_defs);
                 for a in s.above.iter() {
-                    collect_candidate_abstracts(a, candidates, pinned, seen);
+                    collect_candidate_abstracts(a, candidates, pinned, seen, seen_defs);
                 }
             }
         }
         Type::Scheme(sr) => {
-            if seen.insert(sr.slot_addr()) {
+            if seen.insert_id(sr.slot_addr()) {
                 for c in sr.bounds().iter() {
-                    collect_candidate_abstracts(c, candidates, pinned, seen);
+                    collect_candidate_abstracts(c, candidates, pinned, seen, seen_defs);
                 }
                 for l in sr.lower().iter() {
-                    collect_candidate_abstracts(l, candidates, pinned, seen);
+                    collect_candidate_abstracts(l, candidates, pinned, seen, seen_defs);
                 }
             }
         }
         Type::TVar(tv) => {
-            let parts = seen.insert(tv.cell_addr()).then(|| {
+            let parts = seen.insert_id(tv.cell_addr()).then(|| {
                 tv.peek(|c| {
                     (
                         c.binding.clone(),
@@ -304,39 +305,39 @@ pub(super) fn collect_candidate_abstracts(
             });
             if let Some((binding, above, lower)) = parts {
                 if let Some(b) = binding {
-                    collect_candidate_abstracts(&b, candidates, pinned, seen);
+                    collect_candidate_abstracts(&b, candidates, pinned, seen, seen_defs);
                 }
                 for c in above.iter() {
-                    collect_candidate_abstracts(c, candidates, pinned, seen);
+                    collect_candidate_abstracts(c, candidates, pinned, seen, seen_defs);
                 }
                 for l in lower.iter() {
-                    collect_candidate_abstracts(l, candidates, pinned, seen);
+                    collect_candidate_abstracts(l, candidates, pinned, seen, seen_defs);
                 }
             }
         }
         Type::Ref(tr) => {
             if let Some(r) = tr.resolved()
-                && seen.insert((&*r as *const ResolvedRef).addr())
+                && seen_defs.insert(r.def_key())
             {
-                collect_candidate_abstracts(r.typ(), candidates, pinned, seen);
+                collect_candidate_abstracts(r.typ(), candidates, pinned, seen, seen_defs);
                 for (_, c) in r.params().iter() {
                     if let Some(c) = c {
-                        collect_candidate_abstracts(c, candidates, pinned, seen);
+                        collect_candidate_abstracts(
+                            c, candidates, pinned, seen, seen_defs,
+                        );
                     }
                 }
             }
             for p in tr.params.iter() {
-                collect_candidate_abstracts(p, candidates, pinned, seen);
+                collect_candidate_abstracts(p, candidates, pinned, seen, seen_defs);
             }
         }
         other => {
-            if let Some(n) = other.shared_identity()
-                && !seen.insert(n)
-            {
+            if !seen.visit_node(other) {
                 return;
             }
             other.for_each_child(&mut |c| {
-                collect_candidate_abstracts(c, candidates, pinned, seen)
+                collect_candidate_abstracts(c, candidates, pinned, seen, seen_defs)
             });
         }
     })

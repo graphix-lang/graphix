@@ -6,8 +6,8 @@ use crate::{
     format_with_flags,
     stack::ensure_sufficient,
     typ::{
-        AbstractId, Bound, Brief, CoreTrait, Indiscernible, Open, RigidRef, TVar,
-        TraitId, Type, node_addr,
+        AbstractId, Bound, Brief, CoreTrait, Indiscernible, Open, PinnedNodeSet,
+        PinnedPairSet, RigidRef, TVar, TraitId, Type,
         setops::{strictly_identical, union_identical},
         sub,
         trait_dispatch::{Expanded, first_expansion},
@@ -378,12 +378,11 @@ fn used_beyond_its_bound(env: &Env, s: &Type, t: &Type) -> Option<UndeclaredBoun
 /// checked meets an open cell whose bound the variable's own does not imply:
 /// the body needs more of it than its signature declares.
 fn undeclared_bound_note(env: &Env, s: &Type, t: &Type) -> Option<UndeclaredBound> {
-    type Seen = AHashSet<(usize, usize)>;
     fn unmet(
         env: &Env,
         declared: &RigidRef,
         open: &TVar,
-        seen: &mut Seen,
+        seen: &mut PinnedPairSet,
     ) -> Option<UndeclaredBound> {
         open.cell_above()
             .iter()
@@ -412,13 +411,11 @@ fn undeclared_bound_note(env: &Env, s: &Type, t: &Type) -> Option<UndeclaredBoun
         env: &Env,
         s: &Type,
         t: &Type,
-        seen: &mut Seen,
+        seen: &mut PinnedPairSet,
         found: &mut Option<UndeclaredBound>,
     ) -> bool {
         ensure_sufficient(|| {
-            if let (Some(a), Some(b)) = (node_addr(s), node_addr(t))
-                && !seen.insert((a, b))
-            {
+            if !seen.visit_parts(s, t) {
                 return false;
             }
             match (s, t) {
@@ -454,7 +451,7 @@ fn undeclared_bound_note(env: &Env, s: &Type, t: &Type) -> Option<UndeclaredBoun
     }
     let mut found = None;
     if TVar::checking_a_body() {
-        go(env, s, t, &mut LPooled::take(), &mut found);
+        go(env, s, t, &mut PinnedPairSet::new(), &mut found);
     }
     found
 }
@@ -530,11 +527,11 @@ fn write_members(f: &mut impl std::fmt::Write, members: &[&Type]) -> std::fmt::R
 }
 
 /// Whether `self` is a `Type::Rigid` or `Type::TVar` holding a `Data` bound.
-fn has_open_data_cell(t: &Type, seen: &mut AddrSet) -> bool {
+fn has_open_data_cell(t: &Type, seen: &mut PinnedNodeSet) -> bool {
     ensure_sufficient(|| match t {
         Type::Rigid(r) => r.requires_data(),
         Type::TVar(tv) => {
-            if !seen.insert(tv.cell_addr()) {
+            if !seen.insert_id(tv.cell_addr()) {
                 return false;
             }
             match tv.binding() {
@@ -543,9 +540,7 @@ fn has_open_data_cell(t: &Type, seen: &mut AddrSet) -> bool {
             }
         }
         t => {
-            if let Some(n) = node_addr(t)
-                && !seen.insert(n)
-            {
+            if !seen.visit_part(t) {
                 return false;
             }
             let mut found = false;
@@ -570,7 +565,7 @@ struct DataMeet<'a> {
     /// `lookup_ref_probe` without retaining expanded nodes).
     seen: LPooled<AHashSet<(u128, u128)>>,
     /// Fast pointer-pair dedup before any `Type::Ref` expansion allocates fresh nodes.
-    seen_addrs: LPooled<AHashSet<(usize, usize)>>,
+    seen_addrs: PinnedPairSet,
     expanded: usize,
 }
 
@@ -580,7 +575,7 @@ impl<'a> DataMeet<'a> {
             env,
             own: Default::default(),
             seen: LPooled::take(),
-            seen_addrs: LPooled::take(),
+            seen_addrs: PinnedPairSet::new(),
             expanded: 0,
         }
     }
@@ -618,9 +613,7 @@ impl<'a> DataMeet<'a> {
             }
         }
         if self.expanded == 0 {
-            if let (Some(a), Some(b)) = (node_addr(t[0]), node_addr(t[1]))
-                && !self.seen_addrs.insert((a, b))
-            {
+            if !self.seen_addrs.visit_parts(t[0], t[1]) {
                 return None;
             }
         } else {
@@ -687,7 +680,7 @@ fn same_name_apart(
     fn walk(
         t0: &Type,
         t1: &Type,
-        seen: &mut AHashSet<(usize, usize)>,
+        seen: &mut PinnedPairSet,
     ) -> Option<(ModPath, SourcePosition, SourcePosition)> {
         ensure_sufficient(|| match (t0, t1) {
             (Type::TVar(tv), _) | (_, Type::TVar(tv)) => {
@@ -710,9 +703,7 @@ fn same_name_apart(
                 }
             }
             _ => {
-                if let (Some(a), Some(b)) = (node_addr(t0), node_addr(t1))
-                    && !seen.insert((a, b))
-                {
+                if !seen.visit_parts(t0, t1) {
                     return None;
                 }
                 let mut found = None;
@@ -724,7 +715,7 @@ fn same_name_apart(
             }
         })
     }
-    walk(t0, t1, &mut LPooled::take())
+    walk(t0, t1, &mut PinnedPairSet::new())
 }
 
 impl TypeMismatch {
@@ -824,7 +815,7 @@ pub(super) fn find_open_cell(
         t: &Type,
         into_fns: bool,
         pick: &mut dyn FnMut(&TVar) -> bool,
-        seen: &mut AddrSet,
+        seen: &mut PinnedNodeSet,
     ) -> Option<TVar> {
         ensure_sufficient(|| match t {
             Type::TVar(tv) => match tv.binding() {
@@ -833,9 +824,7 @@ pub(super) fn find_open_cell(
             },
             Type::Fn(_) if !into_fns => None,
             t => {
-                if let Some(a) = node_addr(t)
-                    && !seen.insert(a)
-                {
+                if !seen.visit_part(t) {
                     return None;
                 }
                 let mut found = None;
@@ -848,7 +837,7 @@ pub(super) fn find_open_cell(
             }
         })
     }
-    walk(t, into_fns, pick, &mut LPooled::take())
+    walk(t, into_fns, pick, &mut PinnedNodeSet::new())
 }
 
 /// An open cell in `t` with the `Discernible` or `Ordered` conjunct, and
@@ -909,11 +898,9 @@ impl Type {
     /// holding the cell under a constructor: `self` cannot hold `t` as no
     /// finite type holds itself, and no union of the two would.
     pub fn meets_itself(&self, t: &Self) -> bool {
-        fn go(s: &Type, t: &Type, seen: &mut AHashSet<(usize, usize)>) -> bool {
+        fn go(s: &Type, t: &Type, seen: &mut PinnedPairSet) -> bool {
             ensure_sufficient(|| {
-                if let (Some(a), Some(b)) = (node_addr(s), node_addr(t))
-                    && !seen.insert((a, b))
-                {
+                if !seen.visit_parts(s, t) {
                     return false;
                 }
                 // an open cell stands for its lower bounds too
@@ -935,28 +922,22 @@ impl Type {
                 }
             })
         }
-        go(self, t, &mut LPooled::take())
+        go(self, t, &mut PinnedPairSet::new())
     }
 
     /// Whether a part of `self` under a constructor is `t`, or holds `t`'s
     /// part at its place in `t`: a value of `t`, or of its part, written
     /// inside one of `self`. An open cell stands for its lower bounds.
     pub fn nests(&self, t: &Self) -> bool {
-        fn addr(t: &Type) -> Option<usize> {
-            match t {
-                Type::TVar(tv) => Some(tv.cell_addr()),
-                t => node_addr(t),
-            }
-        }
         fn each(tv: &TVar, f: &mut impl FnMut(&Type) -> bool) -> bool {
             match tv.binding() {
                 Some(b) => f(&b),
                 None => tv.cell_lower().iter().any(f),
             }
         }
-        fn under(s: &Type, t: &Type, inside: bool, seen: &mut AHashSet<usize>) -> bool {
+        fn under(s: &Type, t: &Type, inside: bool, seen: &mut PinnedNodeSet) -> bool {
             ensure_sufficient(|| {
-                if addr(s).is_some_and(|a| !seen.insert(a)) {
+                if !seen.visit_node(s) {
                     return false;
                 }
                 match s {
@@ -977,24 +958,22 @@ impl Type {
                 }
             })
         }
-        fn paired(w: &Type, h: &Type, seen: &mut AHashSet<(usize, usize)>) -> bool {
+        fn paired(w: &Type, h: &Type, seen: &mut PinnedPairSet) -> bool {
             ensure_sufficient(|| {
-                if let (Some(a), Some(b)) = (addr(w), addr(h))
-                    && !seen.insert((a, b))
-                {
+                if !seen.visit_nodes(w, h) {
                     return false;
                 }
                 match (w, h) {
                     (Type::TVar(tv), h) => each(tv, &mut |w| paired(w, h, seen)),
                     (w, Type::TVar(tv)) => each(tv, &mut |h| paired(w, h, seen)),
                     (w, h) => {
-                        under(w, h, false, &mut LPooled::take())
+                        under(w, h, false, &mut PinnedNodeSet::new())
                             || any_part_pair(h, w, &mut |h, w| paired(w, h, seen))
                     }
                 }
             })
         }
-        paired(self, t, &mut LPooled::take())
+        paired(self, t, &mut PinnedPairSet::new())
     }
 
     /// A bound cell of `self` that holds lower bounds, a type a use
@@ -1005,13 +984,11 @@ impl Type {
         fn go(
             s: &Type,
             t: &Type,
-            seen: &mut AHashSet<(usize, usize)>,
+            seen: &mut PinnedPairSet,
             found: &mut Option<(TVar, Type)>,
         ) -> bool {
             ensure_sufficient(|| {
-                if let (Some(a), Some(b)) = (node_addr(s), node_addr(t))
-                    && !seen.insert((a, b))
-                {
+                if !seen.visit_parts(s, t) {
                     return false;
                 }
                 match (s, t) {
@@ -1032,7 +1009,7 @@ impl Type {
             })
         }
         let mut found = None;
-        go(self, t, &mut LPooled::take(), &mut found);
+        go(self, t, &mut PinnedPairSet::new(), &mut found);
         found
     }
 
@@ -1126,7 +1103,7 @@ impl Type {
                  it: {advice}"
             ));
         }
-        let mut data_seen: LPooled<AddrSet> = LPooled::take();
+        let mut data_seen = PinnedNodeSet::new();
         if !has_open_data_cell(meet[0], &mut data_seen)
             && !has_open_data_cell(meet[1], &mut data_seen)
         {

@@ -11,8 +11,9 @@ use crate::{
     expr::TypeDefBody,
     stack::ensure_sufficient,
     typ::{
-        Bound, NodeKey, RefKey, RigidGroupId, RigidId, RigidRef, SchemeGraph, SchemeRef,
-        SchemeRemapMap, TVarsSeen, Type, TypeDefId, node_addr, setops::union_identical,
+        Bound, PinnedNodeMap, PinnedNodeSet, RefKey, RigidGroupId, RigidId, RigidRef,
+        SchemeGraph, SchemeRef, SchemeRemapMap, TVarsSeen, Type, TypeDefId,
+        setops::union_identical,
     },
 };
 use ahash::{AHashMap, AHashSet};
@@ -436,21 +437,21 @@ impl Type {
             t: &Type,
             level: Level,
             quantified: &mut SmallVec<[ArcStr; 4]>,
-            seen: &mut AHashSet<usize>,
+            seen: &mut PinnedNodeSet,
         ) {
             if t.is_tvar_free() {
                 return;
             }
             ensure_sufficient(|| match t {
                 Type::TVar(tv) => {
-                    if !quantified.contains(&tv.name) && seen.insert(tv.cell_addr()) {
+                    if !quantified.contains(&tv.name) && seen.insert_id(tv.cell_addr()) {
                         tv.claim(level);
                         if let Some(b) = tv.binding() {
                             go(&b, level, quantified, seen)
                         }
                     }
                 }
-                t if node_addr(t).is_some_and(|n| !seen.insert(n)) => (),
+                t if !seen.visit_part(t) => (),
                 Type::Fn(ft) => {
                     let outer = quantified.len();
                     quantified.extend(ft.quantifiers.iter().cloned());
@@ -460,7 +461,7 @@ impl Type {
                 t => t.for_each_child(&mut |c| go(c, level, quantified, seen)),
             })
         }
-        go(self, level, &mut SmallVec::new(), &mut LPooled::take())
+        go(self, level, &mut SmallVec::new(), &mut PinnedNodeSet::new())
     }
 
     /// Whether the cell at `addr` ([`ForeignWrite`]) is one of this type's,
@@ -469,7 +470,7 @@ impl Type {
         if self.is_tvar_free() {
             return false;
         }
-        fn go(t: &Type, addr: usize, seen: &mut AHashSet<usize>) -> bool {
+        fn go(t: &Type, addr: usize, seen: &mut PinnedNodeSet) -> bool {
             if t.is_tvar_free() {
                 return false;
             }
@@ -478,20 +479,20 @@ impl Type {
                 Type::Scheme(sr) => {
                     let cell = sr.slot_addr();
                     cell == addr
-                        || (seen.insert(cell)
+                        || (seen.insert_id(cell)
                             && sr.lower().iter().any(|l| go(l, addr, seen)))
                 }
                 // an open cell reaches what flows into it
                 Type::TVar(tv) => {
                     let cell = tv.cell_addr();
                     cell == addr
-                        || (seen.insert(cell)
+                        || (seen.insert_id(cell)
                             && match tv.binding() {
                                 Some(b) => go(&b, addr, seen),
                                 None => tv.cell_lower().iter().any(|l| go(l, addr, seen)),
                             })
                 }
-                t if node_addr(t).is_some_and(|n| !seen.insert(n)) => false,
+                t if !seen.visit_part(t) => false,
                 t => t
                     .try_for_each_child(&mut |c| match go(c, addr, seen) {
                         true => ControlFlow::Break(()),
@@ -500,7 +501,7 @@ impl Type {
                     .is_break(),
             })
         }
-        go(self, addr, &mut LPooled::take())
+        go(self, addr, &mut PinnedNodeSet::new())
     }
 
     /// Every free syntactic parameter or type variable name occurring in `self`
@@ -510,7 +511,7 @@ impl Type {
             t: &Type,
             hidden: &mut SmallVec<[ArcStr; 4]>,
             out: &mut AHashSet<ArcStr>,
-            seen: &mut AHashSet<usize>,
+            seen: &mut PinnedNodeSet,
         ) {
             if t.is_tvar_free() {
                 return;
@@ -540,15 +541,11 @@ impl Type {
                     }
                     hidden.truncate(depth);
                 }
-                t if hidden.is_empty()
-                    && node_addr(t).is_some_and(|n| !seen.insert(n)) =>
-                {
-                    ()
-                }
+                t if hidden.is_empty() && !seen.visit_part(t) => (),
                 t => t.for_each_child(&mut |c| go(c, hidden, out, seen)),
             })
         }
-        go(self, &mut SmallVec::new(), out, &mut LPooled::take());
+        go(self, &mut SmallVec::new(), out, &mut PinnedNodeSet::new());
     }
 
     pub fn collect_tvars(&self, known: &mut AHashMap<ArcStr, TVar>) {
@@ -569,9 +566,7 @@ impl Type {
         }
         #[cfg(test)]
         crate::typ::fntyp::TVAR_WALK_STEPS.with(|c| c.set(c.get() + 1));
-        if let Some(n) = node_addr(self)
-            && seen.nodes.insert(n, self.clone()).is_some()
-        {
+        if !seen.nodes.visit_part(self) {
             return;
         }
         ensure_sufficient(|| match self {
@@ -601,9 +596,7 @@ impl Type {
         }
         #[cfg(test)]
         crate::typ::fntyp::TVAR_WALK_STEPS.with(|c| c.set(c.get() + 1));
-        if let Some(n) = node_addr(self)
-            && seen.nodes.insert(n, self.clone()).is_some()
-        {
+        if !seen.nodes.visit_part(self) {
             return;
         }
         ensure_sufficient(|| match self {
@@ -631,7 +624,7 @@ impl Type {
     pub(crate) fn names_held(
         &self,
         out: &mut AHashSet<ArcStr>,
-        seen: &mut AHashSet<usize>,
+        seen: &mut PinnedNodeSet,
     ) {
         ensure_sufficient(|| match self {
             Type::Param(name) => {
@@ -639,7 +632,7 @@ impl Type {
             }
             Type::Rigid(r) => {
                 out.insert(r.name().clone());
-                if seen.insert(r.slot_addr()) {
+                if seen.insert_id(r.slot_addr()) {
                     for t in r.bounds().iter().chain(r.lower().iter()) {
                         t.names_held(out, seen)
                     }
@@ -647,7 +640,7 @@ impl Type {
             }
             Type::Scheme(sr) => {
                 out.insert(sr.name.clone());
-                if seen.insert(sr.slot_addr()) {
+                if seen.insert_id(sr.slot_addr()) {
                     for t in sr.bounds().iter().chain(sr.lower().iter()) {
                         t.names_held(out, seen)
                     }
@@ -655,7 +648,7 @@ impl Type {
             }
             Type::TVar(tv) => {
                 out.insert(tv.name.clone());
-                if seen.insert(tv.cell_addr()) {
+                if seen.insert_id(tv.cell_addr()) {
                     for t in tv.cell_above().iter().chain(tv.cell_lower().iter()) {
                         t.names_held(out, seen)
                     }
@@ -664,7 +657,7 @@ impl Type {
                     }
                 }
             }
-            t if node_addr(t).is_some_and(|n| !seen.insert(n)) => (),
+            t if !seen.visit_part(t) => (),
             Type::Fn(ft) => {
                 out.extend(ft.quantifiers.iter().cloned());
                 ft.for_each_type(&mut |t| t.names_held(out, seen));
@@ -682,7 +675,7 @@ impl Type {
         &self,
         q: &ArcStr,
         addr: usize,
-        seen: &mut AHashSet<usize>,
+        seen: &mut PinnedNodeSet,
     ) -> ControlFlow<()> {
         if self.is_tvar_free() {
             return ControlFlow::Continue(());
@@ -692,7 +685,7 @@ impl Type {
                 if r.name() == q && r.slot_addr() != addr {
                     return ControlFlow::Break(());
                 }
-                if seen.insert(r.slot_addr()) {
+                if seen.insert_id(r.slot_addr()) {
                     for t in r.bounds().iter().chain(r.lower().iter()) {
                         t.holds_other_cell(q, addr, seen)?
                     }
@@ -703,7 +696,7 @@ impl Type {
                 if sr.name == *q && sr.slot_addr() != addr {
                     return ControlFlow::Break(());
                 }
-                if seen.insert(sr.slot_addr()) {
+                if seen.insert_id(sr.slot_addr()) {
                     for t in sr.bounds().iter().chain(sr.lower().iter()) {
                         t.holds_other_cell(q, addr, seen)?
                     }
@@ -714,7 +707,7 @@ impl Type {
                 if tv.name == *q && tv.cell_addr() != addr {
                     return ControlFlow::Break(());
                 }
-                if seen.insert(tv.cell_addr()) {
+                if seen.insert_id(tv.cell_addr()) {
                     for t in tv.cell_above().iter().chain(tv.cell_lower().iter()) {
                         t.holds_other_cell(q, addr, seen)?
                     }
@@ -724,9 +717,7 @@ impl Type {
                 }
                 ControlFlow::Continue(())
             }
-            t if node_addr(t).is_some_and(|n| !seen.insert(n)) => {
-                ControlFlow::Continue(())
-            }
+            t if !seen.visit_part(t) => ControlFlow::Continue(()),
             Type::Fn(ft) if ft.quantifiers.contains(q) => ControlFlow::Continue(()),
             t => t.try_for_each_child(&mut |c| c.holds_other_cell(q, addr, seen)),
         })
@@ -762,16 +753,14 @@ impl Type {
     pub(in crate::typ) fn collect_position_quant_vars(
         &self,
         known: &mut AHashMap<ArcStr, crate::typ::rigid::QuantVar>,
-        seen: &mut AHashSet<usize>,
+        seen: &mut PinnedNodeSet,
     ) {
         if self.is_tvar_free() {
             return;
         }
         #[cfg(test)]
         crate::typ::fntyp::TVAR_WALK_STEPS.with(|c| c.set(c.get() + 1));
-        if let Some(n) = node_addr(self)
-            && !seen.insert(n)
-        {
+        if !seen.visit_part(self) {
             return;
         }
         ensure_sufficient(|| match self {
@@ -926,7 +915,7 @@ impl Type {
             count_rigid: bool,
             count_scheme: bool,
             counts: &dyn Fn(&TVar) -> bool,
-            seen: &mut AHashSet<usize>,
+            seen: &mut PinnedNodeSet,
         ) -> bool {
             if t.is_tvar_free() {
                 return false;
@@ -937,7 +926,7 @@ impl Type {
                     if count_scheme {
                         return true;
                     }
-                    if sr.has_external_vars() && seen.insert(sr.graph.graph_addr()) {
+                    if sr.has_external_vars() && seen.insert_id(sr.graph.graph_addr()) {
                         let mut hit = false;
                         sr.graph.for_each_external(&mut |ext| {
                             hit = hit
@@ -948,7 +937,7 @@ impl Type {
                     false
                 }
                 Type::TVar(tv) => {
-                    seen.insert(tv.cell_addr())
+                    seen.insert_id(tv.cell_addr())
                         && !tv.ground_now()
                         && match tv.binding() {
                             Some(b) => {
@@ -958,7 +947,7 @@ impl Type {
                         }
                 }
                 Type::Fn(_) if data => false,
-                t if node_addr(t).is_some_and(|n| !seen.insert(n)) => false,
+                t if !seen.visit_part(t) => false,
                 t => t
                     .try_for_each_child(&mut |c| {
                         if go(c, data, count_rigid, count_scheme, counts, seen) {
@@ -970,7 +959,7 @@ impl Type {
                     .is_break(),
             })
         }
-        go(self, data, count_rigid, count_scheme, counts, &mut LPooled::take())
+        go(self, data, count_rigid, count_scheme, counts, &mut PinnedNodeSet::new())
     }
 
     /// Replace every `Type::Rigid(r)` (or only those in `only_group` when `Some`)
@@ -984,7 +973,7 @@ impl Type {
             only_group: Option<RigidGroupId>,
             opened: &mut AHashMap<RigidId, TVar>,
             graphs: &mut SchemeRemapMap,
-            memo: &mut AHashMap<NodeKey, Option<Type>>,
+            memo: &mut PinnedNodeMap<Option<Type>>,
             visiting: &mut SmallVec<[usize; 8]>,
         ) -> Option<Type> {
             if t.is_tvar_free() {
@@ -1017,8 +1006,7 @@ impl Type {
                     if !sr.has_external_vars() {
                         return None;
                     }
-                    let mut inner_memo: LPooled<AHashMap<NodeKey, Option<Type>>> =
-                        LPooled::take();
+                    let mut inner_memo = PinnedNodeMap::new();
                     let mut inner_visiting: SmallVec<[usize; 8]> = SmallVec::new();
                     let ng = SchemeGraph::map_types(
                         &sr.graph,
@@ -1046,28 +1034,23 @@ impl Type {
                     if visiting.contains(&addr) {
                         return None;
                     }
-                    let key = (addr, 0);
-                    if let Some(cached) = memo.get(&key) {
+                    if let Some(cached) = memo.get_id(addr) {
                         return cached.clone();
                     }
                     visiting.push(addr);
                     let out = go(&b, only_group, opened, graphs, memo, visiting);
                     visiting.pop();
-                    memo.insert(key, out.clone());
+                    memo.insert_id(addr, out.clone());
                     out
                 }
                 t => {
-                    if let Some(key) = t.part_key()
-                        && let Some(cached) = memo.get(&key)
-                    {
+                    if let Some(cached) = memo.get_part(t) {
                         return cached.clone();
                     }
                     let out = t.cow_children(&mut |c| {
                         go(c, only_group, opened, graphs, memo, visiting)
                     });
-                    if let Some(key) = t.part_key() {
-                        memo.insert(key, out.clone());
-                    }
+                    memo.insert_part(t, out.clone());
                     out
                 }
             })
@@ -1077,7 +1060,7 @@ impl Type {
             only_group,
             &mut LPooled::take(),
             &mut LPooled::take(),
-            &mut LPooled::take(),
+            &mut PinnedNodeMap::new(),
             &mut SmallVec::new(),
         )
         .unwrap_or_else(|| self.clone())
@@ -1191,14 +1174,16 @@ impl Type {
         }
         ensure_sufficient(|| match self {
             Type::TVar(tv) => match tv.binding() {
-                Some(t) => Some(tv.forwarded_as(match memo.built.get(&tv.cell_addr()) {
-                    Some(r) => r.clone().unwrap_or(t),
-                    None => {
-                        let r = t.rename_memo(known, memo).unwrap_or(t);
-                        memo.built.insert(tv.cell_addr(), Some(r.clone()));
-                        r
-                    }
-                })),
+                Some(t) => {
+                    Some(tv.forwarded_as(match memo.built.get_id(tv.cell_addr()) {
+                        Some(r) => r.clone().unwrap_or(t),
+                        None => {
+                            let r = t.rename_memo(known, memo).unwrap_or(t);
+                            memo.built.insert_id(tv.cell_addr(), Some(r.clone()));
+                            r
+                        }
+                    }))
+                }
                 None => known.get(&tv.cell_addr()).map(|f| Type::TVar(f.named_as(tv))),
             },
             Type::Scheme(sr) => known.get(&sr.slot_addr()).map(|f| {
@@ -1239,11 +1224,11 @@ impl Type {
         ensure_sufficient(|| match self {
             Type::TVar(tv) => {
                 Some(match tv.binding() {
-                    Some(t) => tv.forwarded_as(match memo.built.get(&tv.cell_addr()) {
+                    Some(t) => tv.forwarded_as(match memo.built.get_id(tv.cell_addr()) {
                         Some(r) => r.clone().unwrap_or(t),
                         None => {
                             let r = t.instantiate_memo(known, memo, how).unwrap_or(t);
-                            memo.built.insert(tv.cell_addr(), Some(r.clone()));
+                            memo.built.insert_id(tv.cell_addr(), Some(r.clone()));
                             r
                         }
                     }),
@@ -1282,7 +1267,7 @@ impl Type {
     ) -> Option<Type> {
         struct Walk {
             walking: LPooled<AHashSet<usize>>,
-            written: LPooled<AHashMap<NodeKey, Option<Type>>>,
+            written: PinnedNodeMap<Option<Type>>,
             unwritable: bool,
         }
         fn go(
@@ -1294,8 +1279,7 @@ impl Type {
             if t.is_tvar_free() {
                 return None;
             }
-            let key = t.node_key();
-            if let Some(r) = key.and_then(|k| w.written.get(&k)) {
+            if let Some(r) = w.written.get_node(t) {
                 return r.clone();
             }
             let r = ensure_sufficient(|| match t {
@@ -1369,14 +1353,12 @@ impl Type {
                 }),
                 t => t.cow_children(&mut |c| go(c, name, rigid_name, w)),
             });
-            if let Some(k) = key {
-                w.written.insert(k, r.clone());
-            }
+            w.written.insert_node(t, r.clone());
             r
         }
         let mut w = Walk {
             walking: LPooled::take(),
-            written: LPooled::take(),
+            written: PinnedNodeMap::new(),
             unwritable: false,
         };
         let t = go(self, name, rigid_name, &mut w).unwrap_or_else(|| self.clone());
@@ -1459,8 +1441,8 @@ impl Type {
             // a union substituted into a union is one union: unflattened, a
             // non-regular typedef's unfoldings nest without end
             t => {
-                let node = node_addr(t).filter(|_| s.bindings > 0);
-                if let Some(r) = node.and_then(|n| s.built.as_ref()?.get(&n)) {
+                let cache = s.bindings > 0;
+                if cache && let Some(r) = s.built.get_part(t) {
                     return r.clone();
                 }
                 let r = match t {
@@ -1470,8 +1452,8 @@ impl Type {
                     .map(|mut set| Type::flatten_set(set.drain(..))),
                     t => t.cow_children(&mut |c| c.replace_tvars_int(s, fresh)),
                 };
-                if let Some(n) = node.filter(|_| r.is_some()) {
-                    s.built.get_or_insert_with(LPooled::take).insert(n, r.clone());
+                if cache && r.is_some() {
+                    s.built.insert_part(t, r.clone());
                 }
                 r
             }

@@ -6,11 +6,11 @@ use crate::{
     expr::WrittenAt,
     stack::ensure_sufficient,
     typ::{
-        AbstractId, Mutability, NodeKey, TVar, TraitId, Type, cast::Indiscernible,
-        node_addr, setops::strictly_identical,
+        AbstractId, Mutability, NodeKey, PinnedNodeSet, TVar, TraitId, Type,
+        cast::Indiscernible, setops::strictly_identical,
     },
 };
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
 use anyhow::{Result, anyhow, bail};
 use arcstr::ArcStr;
 use netidx_value::{Typ, Value};
@@ -384,21 +384,22 @@ impl Reach {
 /// of a function's type, which no pattern looks into.
 pub(super) fn undecided_in(
     t: &Type,
-    seen: &mut AHashSet<usize>,
+    seen: &mut PinnedNodeSet,
     out: &mut SmallVec<[TVar; 4]>,
 ) {
     ensure_sufficient(|| match t {
         Type::TVar(tv) => {
             if let Some(b) = tv.binding() {
-                if seen.insert(tv.cell_addr()) {
+                if seen.insert_id(tv.cell_addr()) {
                     undecided_in(&b, seen, out);
                 }
-            } else if seen.insert(tv.cell_addr()) && !out.iter().any(|u| u.same_cell(tv))
+            } else if seen.insert_id(tv.cell_addr())
+                && !out.iter().any(|u| u.same_cell(tv))
             {
                 out.push(tv.clone())
             }
         }
-        t if node_addr(t).is_some_and(|n| !seen.insert(n)) => (),
+        t if !seen.visit_part(t) => (),
         Type::Array(t) | Type::List(t) | Type::Error(t) | Type::ByRef(_, t) => {
             undecided_in(t, seen, out)
         }
@@ -423,7 +424,7 @@ pub(super) fn undecided_in(
 }
 
 fn undecided(t: &Type, out: &mut SmallVec<[TVar; 4]>) {
-    let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+    let mut seen = PinnedNodeSet::new();
     undecided_in(t, &mut seen, out);
 }
 
@@ -1610,12 +1611,10 @@ impl Solving {
         if t.has_free() {
             return t.clone();
         }
-        let mut seen_addrs: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut seen_addrs = PinnedNodeSet::new();
         let mut deduped: LPooled<Vec<Type>> = LPooled::take();
         for m in ms.iter() {
-            if let Some(a) = node_addr(m)
-                && !seen_addrs.insert(a)
-            {
+            if !seen_addrs.visit_part(m) {
                 continue;
             }
             deduped.push(m.clone());

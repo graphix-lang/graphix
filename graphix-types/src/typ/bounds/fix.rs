@@ -14,8 +14,8 @@ use crate::{
     expr::Told,
     stack::ensure_sufficient,
     typ::{
-        Bound, CoreTrait, Open, RigidGroup, RigidId, RigidRef, TVar, Type, TypeDefId,
-        node_addr,
+        Bound, CoreTrait, Open, PinnedNodeSet, RigidGroup, RigidId, RigidRef, TVar, Type,
+        TypeDefId,
         setops::strictly_identical,
         tvar::{Level, ShortName},
     },
@@ -61,16 +61,12 @@ pub(super) fn compared_vars(
         follow_lowers: bool,
         out: &mut SmallVec<[RigidRef; 4]>,
         seen: &mut SmallVec<[Type; 4]>,
-        seen_addrs: &mut AHashSet<usize>,
-        keep: &mut Vec<Type>,
+        seen_addrs: &mut PinnedNodeSet,
     ) {
         ensure_sufficient(|| {
             let s = shallow(t);
-            if let Some(addr) = node_addr(&s) {
-                if !seen_addrs.insert(addr) {
-                    return;
-                }
-                keep.push(s.clone());
+            if !seen_addrs.visit_part(&s) {
+                return;
             }
             match &s {
                 Type::Rigid(v) => {
@@ -79,16 +75,16 @@ pub(super) fn compared_vars(
                     }
                 }
                 Type::TVar(v) if follow_lowers => {
-                    if seen_addrs.insert(v.cell_addr()) {
+                    if seen_addrs.insert_id(v.cell_addr()) {
                         for l in v.cell_lower().iter() {
-                            go(env, l, bound, follow_lowers, out, seen, seen_addrs, keep)
+                            go(env, l, bound, follow_lowers, out, seen, seen_addrs)
                         }
                     }
                 }
                 Type::Scheme(sr) if follow_lowers => {
-                    if seen_addrs.insert(sr.slot_addr()) {
+                    if seen_addrs.insert_id(sr.slot_addr()) {
                         for l in sr.lower().iter() {
-                            go(env, l, bound, follow_lowers, out, seen, seen_addrs, keep)
+                            go(env, l, bound, follow_lowers, out, seen, seen_addrs)
                         }
                     }
                 }
@@ -100,16 +96,7 @@ pub(super) fn compared_vars(
                 | Type::ByRef(..) => (),
                 Type::App(c, x) => {
                     if let Some(filled) = Type::app_filled(c, x) {
-                        go(
-                            env,
-                            &filled,
-                            bound,
-                            follow_lowers,
-                            out,
-                            seen,
-                            seen_addrs,
-                            keep,
-                        )
+                        go(env, &filled, bound, follow_lowers, out, seen, seen_addrs)
                     }
                 }
                 Type::Abstract { id, params } => match bound {
@@ -124,21 +111,12 @@ pub(super) fn compared_vars(
                         {
                             seen.push(s.clone());
                             let rep = made.instantiate_with(params);
-                            go(
-                                env,
-                                &rep,
-                                bound,
-                                follow_lowers,
-                                out,
-                                seen,
-                                seen_addrs,
-                                keep,
-                            );
+                            go(env, &rep, bound, follow_lowers, out, seen, seen_addrs);
                         }
                     }
                     Bound::Data | Bound::Concrete => {
                         for p in params.iter() {
-                            go(env, p, bound, follow_lowers, out, seen, seen_addrs, keep);
+                            go(env, p, bound, follow_lowers, out, seen, seen_addrs);
                         }
                     }
                     _ => (),
@@ -147,22 +125,13 @@ pub(super) fn compared_vars(
                     if !seen.iter().any(|x| strictly_identical(x, named)) {
                         seen.push(named.clone());
                         if let Ok(body) = named.lookup_ref(env) {
-                            go(
-                                env,
-                                &body,
-                                bound,
-                                follow_lowers,
-                                out,
-                                seen,
-                                seen_addrs,
-                                keep,
-                            )
+                            go(env, &body, bound, follow_lowers, out, seen, seen_addrs)
                         }
                     }
                 }
                 t => {
                     let _ = t.try_for_each_child::<()>(&mut |c| {
-                        go(env, c, bound, follow_lowers, out, seen, seen_addrs, keep);
+                        go(env, c, bound, follow_lowers, out, seen, seen_addrs);
                         ControlFlow::Continue(())
                     });
                 }
@@ -170,9 +139,8 @@ pub(super) fn compared_vars(
         })
     }
     let mut seen = SmallVec::new();
-    let mut seen_addrs: LPooled<AHashSet<usize>> = LPooled::take();
-    let mut keep: LPooled<Vec<Type>> = LPooled::take();
-    go(env, t, bound, follow_lowers, out, &mut seen, &mut seen_addrs, &mut keep);
+    let mut seen_addrs = PinnedNodeSet::new();
+    go(env, t, bound, follow_lowers, out, &mut seen, &mut seen_addrs);
 }
 
 /// Refuse a `Concrete` or `Function` cell decided as ⊥ where an operation
@@ -2058,8 +2026,7 @@ impl Solving {
                     let built =
                         RigidGroup::from_tvars(&q_vars, Some(v.level()), false, 0);
                     let mut graphs: LPooled<crate::typ::SchemeRemapMap> = LPooled::take();
-                    let mut memo: LPooled<AHashMap<crate::typ::NodeKey, Option<Type>>> =
-                        LPooled::take();
+                    let mut memo = crate::typ::PinnedNodeMap::new();
                     let mut visiting: SmallVec<[usize; 8]> = SmallVec::new();
                     for d in &mut demands {
                         if let Some(r) = d.replace_cells_memo(

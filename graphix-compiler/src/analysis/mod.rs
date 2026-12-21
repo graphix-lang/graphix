@@ -23,7 +23,7 @@ pub(crate) use tail_loops::{
 };
 
 use crate::{
-    AddrSet, ApplyView, BindId, CompileCtx, LambdaId, Node, NodeView, Update,
+    ApplyView, BindId, CompileCtx, LambdaId, Node, NodeView, Update,
     effects::RecursionKind,
     env::Env,
     expr::{ExprKind, ModPath, ModuleKind},
@@ -475,7 +475,7 @@ fn can_use_self_bind(cs: &CallSite, bind: BindId, ctx: &CompileCtx) -> bool {
     {
         return false;
     }
-    let mut cells: LPooled<AddrSet> = LPooled::take();
+    let mut cells = crate::typ::PinnedNodeSet::new();
     let mut traits: SmallVec<[crate::typ::TraitId; 2]> = SmallVec::new();
     Type::Fn(sig.clone()).named_traits(&mut cells, &mut traits);
     if !traits.is_empty() {

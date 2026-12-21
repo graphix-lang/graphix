@@ -9,7 +9,7 @@ use crate::{
     env::Env,
     stack::ensure_sufficient,
     typ::{
-        Bound, DefaultType, FnArgKind, FnArgType, FnType, Mutability, NodeKey,
+        Bound, DefaultType, FnArgKind, FnArgType, FnType, Mutability, PinnedNodeMap,
         SchemeBind, SchemeGraph, SchemeGraphId, SchemeLeft, SchemeRef, SchemeRemapMap,
         SchemeUse, TVar, Type,
         setops::strictly_identical,
@@ -555,7 +555,7 @@ impl Solving {
     ) -> Type {
         let outer = std::mem::take(&mut self.copied);
         let outer_schemes = std::mem::take(&mut self.copied_schemes);
-        let outer_parts = self.copied_parts.replace(LPooled::take());
+        let outer_parts = self.copied_parts.replace(PinnedNodeMap::new());
         self.copy_frozen(t, at, copies);
         let t = self.copy_with(t, None, above, at, copies, schemes);
         // what the definition left to its instances, each once
@@ -985,12 +985,12 @@ impl Solving {
         let mut made_schemes: SmallVec<[(Arc<SchemeGraph>, u32, TVar); 4]> =
             SmallVec::new();
         let mut parts = if cur_graph.is_none() { self.copied_parts.take() } else { None };
-        let mut own: LPooled<AHashMap<NodeKey, Option<Type>>>;
+        let mut own;
         let mapped = match parts.as_mut() {
-            Some(parts) => &mut **parts,
+            Some(parts) => parts,
             None => {
-                own = LPooled::take();
-                &mut *own
+                own = PinnedNodeMap::new();
+                &mut own
             }
         };
         let closing = self.closing.as_deref();
@@ -1086,7 +1086,7 @@ impl Solving {
             copied: &'a mut Vec<TVar>,
             copied_schemes: &'a mut Vec<(Arc<SchemeGraph>, u32)>,
             judged: &'a mut Vec<TVar>,
-            mapped: &'a mut AHashMap<NodeKey, Option<Type>>,
+            mapped: &'a mut PinnedNodeMap<Option<Type>>,
         }
 
         fn map_copy(t: &Type, w: &mut WalkCtx<'_>) -> Option<Type> {
@@ -1124,12 +1124,12 @@ impl Solving {
                 }
                 Type::TVar(tv) => match tv.binding() {
                     Some(b) => {
-                        let key = (tv.cell_addr(), 0);
-                        if let Some(r) = w.mapped.get(&key) {
+                        let addr = tv.cell_addr();
+                        if let Some(r) = w.mapped.get_id(addr) {
                             return r.clone();
                         }
                         let r = Some(map_copy(&b, w).unwrap_or(b));
-                        w.mapped.insert(key, r.clone());
+                        w.mapped.insert_id(addr, r.clone());
                         r
                     }
                     None => {
@@ -1153,12 +1153,12 @@ impl Solving {
                 },
                 t => {
                     let key = t.part_key();
-                    if let Some(r) = key.and_then(|k| w.mapped.get(&k)) {
+                    if let Some(r) = key.and_then(|k| w.mapped.get_key(k)) {
                         return r.clone();
                     }
                     let r = t.cow_children(&mut |c| map_copy(c, w));
                     if let Some(k) = key {
-                        w.mapped.insert(k, r.clone());
+                        w.mapped.insert_part_key(k, t, r.clone());
                     }
                     r
                 }

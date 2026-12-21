@@ -18,7 +18,7 @@ use crate::{
     env::Env,
     expr::{At, Expr, WrittenAt},
     stack::ensure_sufficient,
-    typ::{AbstractId, NodeKey, TVar, Type, setops::strictly_identical},
+    typ::{AbstractId, PinnedNodeMap, TVar, Type, setops::strictly_identical},
 };
 use ahash::AHashMap;
 use anyhow::{Result, anyhow, bail};
@@ -910,11 +910,10 @@ fn map_parts(t: &Type, f: &mut impl FnMut(&Type) -> Option<Type>) -> Type {
     fn go(
         t: &Type,
         f: &mut impl FnMut(&Type) -> Option<Type>,
-        done: &mut AHashMap<NodeKey, Option<Type>>,
+        done: &mut PinnedNodeMap<Option<Type>>,
     ) -> Option<Type> {
         ensure_sufficient(|| {
-            let key = t.part_key();
-            if let Some(mapped) = key.and_then(|k| done.get(&k)) {
+            if let Some(mapped) = done.get_part(t) {
                 return mapped.clone();
             }
             let mapped = match f(t) {
@@ -942,13 +941,11 @@ fn map_parts(t: &Type, f: &mut impl FnMut(&Type) -> Option<Type>) -> Type {
                     t => t.cow_children(&mut |c| go(c, f, done)),
                 },
             };
-            if let Some(k) = key {
-                done.insert(k, mapped.clone());
-            }
+            done.insert_part(t, mapped.clone());
             mapped
         })
     }
-    go(t, f, &mut LPooled::take()).unwrap_or_else(|| t.clone())
+    go(t, f, &mut PinnedNodeMap::new()).unwrap_or_else(|| t.clone())
 }
 
 fn normalize_sets(t: &Type) -> Type {
@@ -968,7 +965,7 @@ fn nothing(t: &Type) -> bool {
 /// No value has the type: a product with such a part, at any depth. A
 /// named type is taken to have values.
 fn empty(env: &Env, t: &Type) -> bool {
-    type Judged = Option<LPooled<AHashMap<NodeKey, bool>>>;
+    type Judged = PinnedNodeMap<bool>;
     fn parts(
         env: &Env,
         t: &Type,
@@ -1014,15 +1011,12 @@ fn empty(env: &Env, t: &Type) -> bool {
             | Type::Struct(_)
             | Type::Set(_)
             | Type::Abstract { .. } => {
-                let Some(node) = t.part_key() else {
-                    return parts(env, t, judged, seen_abs);
-                };
-                if let Some(e) = judged.as_ref().and_then(|j| j.get(&node)) {
+                if let Some(e) = judged.get_part(t) {
                     return *e;
                 }
                 let e = ensure_sufficient(|| parts(env, t, judged, seen_abs));
                 if seen_abs.is_empty() {
-                    judged.get_or_insert_with(LPooled::take).insert(node, e);
+                    judged.insert_part(t, e);
                 }
                 e
             }
@@ -1031,7 +1025,7 @@ fn empty(env: &Env, t: &Type) -> bool {
     }
     match t {
         Type::TVar(tv) => tv.binding().is_some_and(|b| empty(env, &b)),
-        t => parts(env, t, &mut None, &mut SmallVec::new()),
+        t => parts(env, t, &mut PinnedNodeMap::new(), &mut SmallVec::new()),
     }
 }
 

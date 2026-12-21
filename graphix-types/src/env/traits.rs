@@ -1,13 +1,13 @@
 use super::{Env, Lexical, LoadToken, Map, in_scope, same_origin, scope_is_under};
 use crate::{
-    AddrSet, BindId, SourcePosition, TypArc, TypSlice,
+    BindId, SourcePosition, TypArc, TypSlice,
     expr::{ModPath, Origin},
     reference::Lives,
     typ::{
         AbstractId, CoreTrait, FnType, ResolvedRef, SchemeRef, TraitId, Type, TypeDefId,
     },
 };
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
 use anyhow::{Result, bail};
 use arcstr::ArcStr;
 use compact_str::{CompactString, format_compact};
@@ -203,7 +203,7 @@ pub struct KeptTrait {
 
 impl KeptTrait {
     fn new(def: Arc<TraitDef>, impls: SmallVec<[Arc<ImplDef>; 2]>) -> Self {
-        let mut cells: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut cells = crate::typ::PinnedNodeSet::new();
         let mut defs: LPooled<AHashMap<usize, std::sync::Arc<ResolvedRef>>> =
             LPooled::take();
         for m in def.methods.iter() {
@@ -241,7 +241,7 @@ pub struct KeptImpl {
 
 impl KeptImpl {
     fn new(im: Arc<ImplDef>) -> Self {
-        let mut cells: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut cells = crate::typ::PinnedNodeSet::new();
         let mut defs: LPooled<AHashMap<usize, std::sync::Arc<ResolvedRef>>> =
             LPooled::take();
         im.target.named_defs(&mut cells, &mut defs);
@@ -558,7 +558,7 @@ impl Env {
     /// trait names them, and a declaration deleted while one does is kept
     /// for it ([`Self::keep_trait`]).
     pub fn bound_dispatchers(&self, ft: &FnType, f: &mut impl FnMut(BindId)) {
-        let mut cells: LPooled<AddrSet> = LPooled::take();
+        let mut cells = crate::typ::PinnedNodeSet::new();
         let mut ids: SmallVec<[TraitId; 2]> = SmallVec::new();
         ft.for_each_type(&mut |t| t.named_traits(&mut cells, &mut ids));
         for id in ids {

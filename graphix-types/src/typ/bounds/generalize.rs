@@ -12,8 +12,8 @@ use crate::{
     expr::Told,
     stack::ensure_sufficient,
     typ::{
-        Bound, DefaultType, Mutability, RigidGroupId, RigidId, RigidRef, TVar, Type,
-        node_addr, setops::strictly_identical, tvar::ShortName,
+        Bound, DefaultType, Mutability, PinnedKeySet, RigidGroupId, RigidId, RigidRef,
+        TVar, Type, setops::strictly_identical, tvar::ShortName,
     },
 };
 use ahash::{AHashMap, AHashSet};
@@ -36,13 +36,9 @@ pub(in crate::typ) fn negative_cells(
         t: &Type,
         positive: bool,
         out: &mut SmallVec<[TVar; 8]>,
-        seen: &mut AHashSet<(usize, bool)>,
+        seen: &mut PinnedKeySet<bool>,
     ) {
-        let node = match t {
-            Type::TVar(v) => Some(v.cell_addr()),
-            t => node_addr(t),
-        };
-        if node.is_some_and(|n| !seen.insert((n, positive))) {
+        if !seen.visit_node(t, positive) {
             return;
         }
         ensure_sufficient(|| match t {
@@ -87,7 +83,7 @@ pub(in crate::typ) fn negative_cells(
             t => t.for_each_child(&mut |c| go(c, positive, out, seen)),
         })
     }
-    go(t, positive, out, &mut LPooled::take())
+    go(t, positive, out, &mut PinnedKeySet::new())
 }
 
 /// For [`Solving::copy_frozen`]: the value of the scheme's variable `v`,
@@ -483,7 +479,7 @@ impl Solving {
         let mut declared: LPooled<AHashSet<RigidId>> = LPooled::take();
         let mut declared_work: LPooled<Vec<RigidRef>> = LPooled::take();
         let mut extra: LPooled<Vec<RigidRef>> = LPooled::take();
-        let mut seen_nodes: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut seen_nodes = crate::typ::PinnedNodeSet::new();
         let mut seen_rigids: LPooled<AHashSet<RigidId>> = LPooled::take();
         t.collect_rigids_seen(&mut seen_nodes, &mut seen_rigids, &mut extra);
         for r in extra.drain(..) {

@@ -5,13 +5,11 @@ use crate::{
     env::Env,
     expr::WrittenAt,
     stack::ensure_sufficient,
-    typ::{Bound, TVar, Type, setops::strictly_identical},
+    typ::{Bound, PinnedNodeSet, TVar, Type, setops::strictly_identical},
 };
-use ahash::AHashSet;
 use arcstr::ArcStr;
 use compact_str::{CompactString, format_compact};
 use netidx_value::Typ;
-use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::{cmp::Ordering, fmt::Write};
 use triomphe::Arc;
@@ -411,7 +409,7 @@ impl Rem {
     }
 
     pub(super) fn undecided(&self, out: &mut SmallVec<[TVar; 4]>) {
-        fn go(r: &Rem, seen: &mut AHashSet<usize>, out: &mut SmallVec<[TVar; 4]>) {
+        fn go(r: &Rem, seen: &mut PinnedNodeSet, out: &mut SmallVec<[TVar; 4]>) {
             ensure_sufficient(|| match r {
                 Rem::Plain(t) => super::route::undecided_in(t, seen, out),
                 Rem::Bool(_) => (),
@@ -430,7 +428,7 @@ impl Rem {
                 Rem::Struct(fs) => fs.iter().for_each(|(_, x, _)| go(x, seen, out)),
             })
         }
-        let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut seen = PinnedNodeSet::new();
         go(self, &mut seen, out);
     }
 

@@ -1064,8 +1064,10 @@ impl TVar {
         let (r, keep) = resolve(&binding);
         if keep && ground_epoch() == epoch {
             let same = self.peek(|c| {
-                c.binding.as_ref().map(Type::shared_identity)
-                    == Some(binding.shared_identity())
+                c.binding.as_ref().is_some_and(|cur| {
+                    cur.node_key().is_some_and(|k| binding.node_key() == Some(k))
+                        || cur == &binding
+                })
             });
             if same {
                 arena::cache_of_binding(
@@ -1145,7 +1147,7 @@ impl TVar {
     /// Bind the cell; `reaching` when `t` may reach an open cell a
     /// binding it replaces did not.
     fn write_binding(&self, t: Type, reaching: bool) {
-        self.write_binding_in(t, reaching, &mut LPooled::take())
+        self.write_binding_in(t, reaching, &mut Lowered::new())
     }
 
     /// [`Self::write_binding`], lowering through `seen` ([`lower_in`]).

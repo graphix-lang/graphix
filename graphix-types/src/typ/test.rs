@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    AddrSet, SourcePosition,
+    SourcePosition,
     env::Env,
     expr::{ModPath, Origin, TypeDefBody, parser::parse_type},
 };
@@ -63,11 +63,11 @@ fn type_hash_eq_ord_and_named_defs_scale_linearly_on_shared_dags() {
         assert_eq!(h0.finish(), h1.finish());
         assert_eq!(t0, t1);
         assert_eq!(t0.cmp(&t1), Ordering::Equal);
-        let mut cells = AHashSet::default();
+        let mut cells = crate::typ::PinnedNodeSet::new();
         let mut defs = AHashMap::default();
         t0.named_defs(&mut cells, &mut defs);
         assert_eq!(defs.is_empty(), !wrap_ref);
-        let mut tcells = AddrSet::default();
+        let mut tcells = crate::typ::PinnedNodeSet::new();
         let mut traits = SmallVec::new();
         t0.named_traits(&mut tcells, &mut traits);
         assert!(traits.is_empty());

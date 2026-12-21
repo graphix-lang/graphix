@@ -1,12 +1,11 @@
 use crate::{
-    AddrSet, TypArc, TypSlice,
+    TypArc, TypSlice,
     env::Env,
     stack::ensure_sufficient,
     typ::{
-        Bound, Kept, Lazy, NodeKey, NodePairs, RefHist, RefPair, SchemeRef, TVar, Type,
-        TypeRef,
+        Bound, Kept, Lazy, NodeKey, NodePairs, PinnedKeySet, PinnedNodeSet, RefHist,
+        RefPair, SchemeRef, TVar, Type, TypeRef,
         mismatch::AmbiguousMember,
-        node_addr,
         rigid::QuantVar,
         tvar::{Level, StandingEnds, cell_writes},
     },
@@ -254,7 +253,7 @@ fn def_is_recursive(env: &Env, def: &super::ResolvedRef) -> bool {
         target: super::TypeDefId,
         t: &Type,
         seen_defs: &mut AHashSet<super::TypeDefId>,
-        seen_nodes: &mut crate::AddrSet,
+        seen_nodes: &mut PinnedNodeSet,
     ) -> bool {
         ensure_sufficient(|| match t {
             Type::TVar(tv) => match tv.binding() {
@@ -276,9 +275,7 @@ fn def_is_recursive(env: &Env, def: &super::ResolvedRef) -> bool {
                 go(env, target, d.typ(), seen_defs, seen_nodes)
             }
             t => {
-                if let Some(n) = super::node_addr(t)
-                    && !seen_nodes.insert(n)
-                {
+                if !seen_nodes.visit_part(t) {
                     return false;
                 }
                 let mut found = false;
@@ -291,7 +288,7 @@ fn def_is_recursive(env: &Env, def: &super::ResolvedRef) -> bool {
             }
         })
     }
-    go(env, def.def_key(), def.typ(), &mut LPooled::take(), &mut LPooled::take())
+    go(env, def.def_key(), def.typ(), &mut LPooled::take(), &mut PinnedNodeSet::new())
 }
 
 /// How many unfoldings of one pair of definitions a walk's path may
@@ -387,19 +384,17 @@ fn cell_beneath(t: &Type, pick: impl Fn(&TVar, bool) -> bool) -> bool {
         t: &Type,
         in_fn: bool,
         pick: &impl Fn(&TVar, bool) -> bool,
-        seen: &mut AHashSet<(usize, bool)>,
+        seen: &mut PinnedKeySet<bool>,
     ) -> ControlFlow<()> {
         ensure_sufficient(|| match t {
             Type::TVar(tv) if pick(tv, in_fn) => ControlFlow::Break(()),
             Type::TVar(_) => ControlFlow::Continue(()),
-            t if node_addr(t).is_some_and(|n| !seen.insert((n, in_fn))) => {
-                ControlFlow::Continue(())
-            }
+            t if !seen.visit_part(t, in_fn) => ControlFlow::Continue(()),
             Type::Fn(_) => t.try_for_each_child(&mut |c| go(c, true, pick, seen)),
             t => t.try_for_each_child(&mut |c| go(c, in_fn, pick, seen)),
         })
     }
-    go(t, false, &pick, &mut LPooled::take()).is_break()
+    go(t, false, &pick, &mut PinnedKeySet::new()).is_break()
 }
 
 fn is_empty_ty(t: &Type) -> bool {
@@ -649,7 +644,7 @@ impl Alternatives {
             HELD_READS.with(|n| n.set(n.get() + 1));
             let mut index: LPooled<AHashMap<NodeKey, SmallVec<[u32; 2]>>> =
                 LPooled::take();
-            let mut seen: LPooled<AddrSet> = LPooled::take();
+            let mut seen = PinnedNodeSet::new();
             for (i, a) in self.alts.iter().enumerate() {
                 seen.clear();
                 index_held_nodes(a, i as u32, &mut index, &mut seen);
@@ -1709,7 +1704,7 @@ fn index_held_nodes(
     t: &Type,
     alt: u32,
     index: &mut AHashMap<NodeKey, SmallVec<[u32; 2]>>,
-    seen: &mut AddrSet,
+    seen: &mut PinnedNodeSet,
 ) {
     ensure_sufficient(|| match t {
         Type::TVar(tv) => {
@@ -1718,9 +1713,7 @@ fn index_held_nodes(
             }
         }
         t => {
-            if let Some(a) = node_addr(t)
-                && !seen.insert(a)
-            {
+            if !seen.visit_part(t) {
                 return;
             }
             if let Some(k) = t.node_key() {

@@ -1,9 +1,9 @@
 use crate::{
     LambdaId,
     stack::ensure_sufficient,
-    typ::{RigidGroupId, TVar, Type, tvar::Level},
+    typ::{PinnedNodeMap, PinnedNodeSet, RigidGroupId, TVar, Type, tvar::Level},
 };
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
 use nohash::IntMap;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
@@ -25,7 +25,7 @@ fn walk_step() {
 /// one and is held by the other), each cell and shared node once.
 #[derive(Default)]
 struct Reach {
-    seen: LPooled<AHashSet<usize>>,
+    seen: PinnedNodeSet,
 }
 
 impl Reach {
@@ -40,7 +40,7 @@ impl Reach {
         walk_step();
         ensure_sufficient(|| match t {
             Type::TVar(tv) => {
-                if !self.seen.insert(tv.cell_addr()) {
+                if !self.seen.insert_id(tv.cell_addr()) {
                     return false;
                 }
                 if f(tv) {
@@ -54,7 +54,7 @@ impl Reach {
                     }
                 }
             }
-            t if t.shared_identity().is_some_and(|n| !self.seen.insert(n)) => false,
+            t if !self.seen.visit_node(t) => false,
             Type::Fn(_) if cut(t) => false,
             t => {
                 let mut stop = false;
@@ -73,7 +73,7 @@ impl Reach {
                 if r.group_id() == group_id {
                     return true;
                 }
-                if !self.seen.insert(r.slot_addr()) {
+                if !self.seen.insert_id(r.slot_addr()) {
                     return false;
                 }
                 r.bounds()
@@ -82,7 +82,7 @@ impl Reach {
                     .any(|t| self.reaches_rigid(t, group_id))
             }
             Type::Scheme(sr) => {
-                if !self.seen.insert(sr.slot_addr()) {
+                if !self.seen.insert_id(sr.slot_addr()) {
                     return false;
                 }
                 sr.bounds()
@@ -90,7 +90,7 @@ impl Reach {
                     .chain(sr.lower().iter())
                     .any(|t| self.reaches_rigid(t, group_id))
                     || (sr.has_external_vars()
-                        && self.seen.insert(triomphe::Arc::as_ptr(sr.graph()) as usize)
+                        && self.seen.insert_id(sr.graph().graph_addr())
                         && {
                             let mut found = false;
                             sr.graph().for_each_external(&mut |ext| {
@@ -100,7 +100,7 @@ impl Reach {
                         })
             }
             Type::TVar(tv) => {
-                if !self.seen.insert(tv.cell_addr()) {
+                if !self.seen.insert_id(tv.cell_addr()) {
                     return false;
                 }
                 match tv.binding() {
@@ -114,7 +114,7 @@ impl Reach {
                     }
                 }
             }
-            t if t.shared_identity().is_some_and(|n| !self.seen.insert(n)) => false,
+            t if !self.seen.visit_node(t) => false,
             t => {
                 let mut stop = false;
                 t.for_each_child(&mut |c| stop = stop || self.reaches_rigid(c, group_id));
@@ -195,7 +195,7 @@ impl<T: Copy + Eq + std::hash::Hash> Interned<T> {
 /// and a join of the same answers is made once.
 struct Free<'a> {
     asked: &'a AHashMap<usize, u32>,
-    nodes: LPooled<AHashMap<usize, Met>>,
+    nodes: PinnedNodeMap<Met>,
     /// The answers of two or more cells: their numbers, sorted.
     sets: Interned<u32>,
     /// Every join of answers made by a node that binds no asked cell: the
@@ -212,7 +212,7 @@ impl<'a> Free<'a> {
     fn new(asked: &'a AHashMap<usize, u32>) -> Self {
         Self {
             asked,
-            nodes: LPooled::take(),
+            nodes: PinnedNodeMap::new(),
             sets: Interned::new(),
             joins: Interned::new(),
             joined: LPooled::take(),
@@ -239,13 +239,13 @@ impl<'a> Free<'a> {
     fn go(&mut self, t: &Type, met: &mut impl FnMut(u32, &TVar)) -> (usize, Option<Ans>) {
         walk_step();
         ensure_sufficient(|| {
-            let key = t.shared_identity();
-            if let Some(k) = key {
-                match self.nodes.get(&k) {
+            let keyed = t.node_key().is_some();
+            if keyed {
+                match self.nodes.get_node(t) {
                     Some(Met::Answered(a)) => return (usize::MAX, *a),
                     Some(Met::OnPath(d)) => return (*d, None),
                     None => {
-                        self.nodes.insert(k, Met::OnPath(self.depth));
+                        self.nodes.insert_node(t, Met::OnPath(self.depth));
                     }
                 }
             }
@@ -299,14 +299,14 @@ impl<'a> Free<'a> {
                 1 if own.is_empty() => self.stack.pop(),
                 _ => self.join(start, &own),
             };
-            if let Some(k) = key {
+            if keyed {
                 match back >= depth {
                     true => {
-                        self.nodes.insert(k, Met::Answered(held));
+                        self.nodes.insert_node(t, Met::Answered(held));
                         back = usize::MAX;
                     }
                     false => {
-                        self.nodes.remove(&k);
+                        self.nodes.remove_node(t);
                     }
                 }
             }

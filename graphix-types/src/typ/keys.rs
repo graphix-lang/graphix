@@ -2,7 +2,7 @@ use super::{
     DefaultType, FnArgKind, FnType, MapType, Mutability, NormKey, ResolvedRef, TVar,
     Type, TypeDefId, TypeRef,
 };
-use crate::{AddrMap, TypArc, TypSlice, env::Env, stack::ensure_sufficient};
+use crate::{TypArc, TypSlice, env::Env, stack::ensure_sufficient};
 use ahash::{AHashMap, AHashSet};
 use arcstr::ArcStr;
 use nohash::IntMap;
@@ -27,50 +27,54 @@ impl FromIterator<bool> for AndAc {
 }
 
 impl Type {
-    /// What a walk that visits each shared node once keys it by: a
-    /// composite's content allocation, a reference's, a var's cell;
-    /// `None` for a leaf and for `App`, whose content is two allocations.
-    pub fn shared_identity(&self) -> Option<usize> {
-        match self {
-            Type::TVar(tv) => Some(tv.cell_addr()),
-            Type::Rigid(r) => Some(r.slot_addr()),
-            Type::Scheme(sr) => Some(sr.slot_addr()),
-            Type::Ref(r) => Some(TypArc::as_ptr(r).addr()),
-            t => node_addr(t),
-        }
-    }
-
-    /// What a rewrite keys the nodes it rebuilds by: [`Self::node_key`]
-    /// of a node with parts ([`node_addr`]), so `None` for a var, which
-    /// it takes by its cell, and for a tag or an abstract type with no
-    /// parameter.
+    /// What a rewrite keys the nodes it rebuilds by: a composite's content
+    /// allocation (its low bits telling apart the kinds and reference
+    /// mutability that can wrap one allocation) paired with the extra word
+    /// that distinguishes nodes over one slice (a variant's tag, an abstract
+    /// type's id); `None` for leaves, vars, tags/abstracts with no parameters,
+    /// and `App`.
+    #[inline]
     pub(crate) fn part_key(&self) -> Option<NodeKey> {
+        const _: () = assert!(align_of::<Type>() >= 8);
         match self {
-            Type::Variant(_, ts, _) | Type::Abstract { params: ts, .. }
-                if ts.is_empty() =>
-            {
-                None
+            Type::Set(a) => Some(((**a).as_ptr().addr(), 0)),
+            Type::Tuple(a) => Some(((**a).as_ptr().addr() | 1, 0)),
+            Type::Variant(tag, a, _) if !a.is_empty() => {
+                Some(((**a).as_ptr().addr() | 2, tag.as_ptr().addr()))
             }
-            t => node_addr(t).map(|a| (a, t.name_word())),
-        }
-    }
-
-    /// What two nodes over one content allocation may differ by: a
-    /// variant's tag, an abstract type's id.
-    fn name_word(&self) -> usize {
-        match self {
-            Type::Variant(tag, _, _) => tag.as_ptr().addr(),
-            Type::Abstract { id, .. } => id.0 as usize,
-            _ => 0,
+            Type::Abstract { id, params: a } if !a.is_empty() => {
+                Some(((**a).as_ptr().addr() | 3, id.0 as usize))
+            }
+            Type::Struct(a) => Some(((**a).as_ptr().addr(), 0)),
+            Type::Fn(f) => Some(((&**f as *const FnType).addr(), 0)),
+            Type::Array(a) => Some(((&**a as *const Type).addr(), 0)),
+            Type::List(a) => Some(((&**a as *const Type).addr() | 1, 0)),
+            Type::Error(a) => Some(((&**a as *const Type).addr() | 2, 0)),
+            Type::ByRef(Mutability::Shared, a) => {
+                Some(((&**a as *const Type).addr() | 3, 0))
+            }
+            Type::ByRef(Mutability::Mut, a) => {
+                Some(((&**a as *const Type).addr() | 4, 0))
+            }
+            Type::Map(m) => Some(((&**m as *const MapType).addr(), 0)),
+            Type::Ref(r) if !r.params.is_empty() => Some((TypArc::as_ptr(r).addr(), 0)),
+            _ => None,
         }
     }
 
     /// What a walk that remembers answers about shared nodes keys one by:
-    /// its [`Type::shared_identity`] and what that leaves out, which two
-    /// nodes over one content allocation may differ by (a variant's tag,
-    /// an abstract type's id).
+    /// a var's monotonic id, a settled node's or reference's allocation, or
+    /// [`Self::part_key`] for composites.
+    #[inline]
     pub fn node_key(&self) -> Option<NodeKey> {
-        Some((self.shared_identity()?, self.name_word()))
+        match self {
+            Type::TVar(tv) => Some((tv.cell_addr(), 0)),
+            Type::Rigid(r) => Some((r.slot_addr(), 0)),
+            Type::Scheme(sr) => Some((sr.slot_addr(), 0)),
+            Type::Settled(s) => Some((s.addr(), 0)),
+            Type::Ref(r) => Some((TypArc::as_ptr(r).addr(), 0)),
+            t => t.part_key(),
+        }
     }
 
     /// [`Self::param_key`], each named type applied to parameters under
@@ -371,45 +375,401 @@ impl Type {
     }
 }
 
-/// The address of a composite's content allocation, its low bits telling
-/// apart the kinds (and a reference's mutability) that can wrap one
-/// allocation, and of a named type applied to parameters, for walks that
-/// visit each shared node once; `None` for leaves, a name, variant or
-/// abstract type with no parameter among them, and for `App`, whose content
-/// is two allocations.
-pub(crate) fn node_addr(t: &Type) -> Option<usize> {
-    const _: () = assert!(align_of::<Type>() >= 8);
-    let slice = |a: &TypSlice<Type>, kind: usize| (**a).as_ptr().addr() | kind;
-    let boxed = |a: &TypArc<Type>, kind: usize| (&**a as *const Type).addr() | kind;
-    match t {
-        Type::Set(a) => Some(slice(a, 0)),
-        Type::Tuple(a) => Some(slice(a, 1)),
-        Type::Variant(_, a, _) if !a.is_empty() => Some(slice(a, 2)),
-        Type::Abstract { params: a, .. } if !a.is_empty() => Some(slice(a, 3)),
-        Type::Struct(a) => Some((**a).as_ptr().addr()),
-        Type::Fn(f) => Some((&**f as *const FnType).addr()),
-        Type::Array(a) => Some(boxed(a, 0)),
-        Type::List(a) => Some(boxed(a, 1)),
-        Type::Error(a) => Some(boxed(a, 2)),
-        Type::ByRef(Mutability::Shared, a) => Some(boxed(a, 3)),
-        Type::ByRef(Mutability::Mut, a) => Some(boxed(a, 4)),
-        Type::Map(m) => Some((&**m as *const MapType).addr()),
-        Type::Ref(r) if !r.params.is_empty() => Some(TypArc::as_ptr(r).addr()),
-        Type::Ref(_)
-        | Type::Variant(..)
-        | Type::Abstract { .. }
-        | Type::App(..)
-        | Type::Hole
-        | Type::Bound(_)
-        | Type::Primitive(_)
-        | Type::Any
-        | Type::Bottom
-        | Type::Param(_)
-        | Type::Rigid(_)
-        | Type::Scheme(_)
-        | Type::Settled(_)
-        | Type::Local(_)
-        | Type::TVar(_) => None,
+/// Whether a node's [`NodeKey`] reads a heap allocation address that can be
+/// recycled after drop (monotonic variable ids never reuse).
+#[inline]
+fn needs_pin(t: &Type) -> bool {
+    !matches!(t, Type::TVar(_) | Type::Rigid(_) | Type::Scheme(_))
+}
+
+/// Visit set over shared [`Type`] nodes keyed by [`NodeKey`], holding each
+/// heap-backed node alive until drop so no freed allocation can lend its
+/// address to a later node. Monotonic ids (`TVar::cell_addr`,
+/// `RigidRef::slot_addr`, `SchemeRef::slot_addr`, `SchemeGraph::graph_addr`)
+/// share the key space via [`Self::insert_id`] without pinning.
+#[derive(Default)]
+pub struct PinnedNodeSet {
+    seen: Lazy<AHashSet<NodeKey>>,
+    pinned: Lazy<Vec<Type>>,
+}
+
+impl PinnedNodeSet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record `t` by [`Type::node_key`]; returns `true` if `t` should be
+    /// visited (first visit or unkeyed leaf), `false` if already seen.
+    #[inline]
+    pub fn visit_node(&mut self, t: &Type) -> bool {
+        let Some(k) = t.node_key() else { return true };
+        if !self.seen.get_mut().insert(k) {
+            return false;
+        }
+        if needs_pin(t) {
+            self.pinned.get_mut().push(t.clone());
+        }
+        true
+    }
+
+    /// Record `t` by [`Type::part_key`]; returns `true` if `t` should be
+    /// visited (first visit or non-composite), `false` if already seen.
+    #[inline]
+    pub fn visit_part(&mut self, t: &Type) -> bool {
+        let Some(k) = t.part_key() else { return true };
+        if !self.seen.get_mut().insert(k) {
+            return false;
+        }
+        self.pinned.get_mut().push(t.clone());
+        true
+    }
+
+    /// Record a monotonic id (`cell_addr`, `slot_addr`, `graph_addr`).
+    #[inline]
+    pub fn insert_id(&mut self, id: usize) -> bool {
+        self.seen.get_mut().insert((id, 0))
+    }
+
+    #[inline]
+    pub fn contains_id(&self, id: usize) -> bool {
+        self.seen.get().is_some_and(|s| s.contains(&(id, 0)))
+    }
+
+    #[inline]
+    pub fn contains_node(&self, t: &Type) -> bool {
+        t.node_key().is_some_and(|k| self.seen.get().is_some_and(|s| s.contains(&k)))
+    }
+
+    #[inline]
+    pub fn contains_part(&self, t: &Type) -> bool {
+        t.part_key().is_some_and(|k| self.seen.get().is_some_and(|s| s.contains(&k)))
+    }
+
+    #[inline]
+    pub fn pin(&mut self, t: &Type) {
+        if needs_pin(t) {
+            self.pinned.get_mut().push(t.clone());
+        }
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        if let Some(s) = self.seen.0.as_mut() {
+            s.clear();
+        }
+        if let Some(p) = self.pinned.0.as_mut() {
+            p.clear();
+        }
+    }
+}
+
+/// Memo map over shared [`Type`] nodes keyed by [`NodeKey`], holding each
+/// heap-backed key node alive until drop.
+pub struct PinnedNodeMap<V: 'static> {
+    map: Lazy<AHashMap<NodeKey, V>>,
+    pinned: Lazy<Vec<Type>>,
+}
+
+impl<V: 'static> Default for PinnedNodeMap<V> {
+    fn default() -> Self {
+        Self { map: Lazy::new(), pinned: Lazy::new() }
+    }
+}
+
+impl<V: 'static> PinnedNodeMap<V> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn get_node(&self, t: &Type) -> Option<&V> {
+        let k = t.node_key()?;
+        self.map.get()?.get(&k)
+    }
+
+    #[inline]
+    pub fn get_part(&self, t: &Type) -> Option<&V> {
+        let k = t.part_key()?;
+        self.map.get()?.get(&k)
+    }
+
+    #[inline]
+    pub fn get_key(&self, k: NodeKey) -> Option<&V> {
+        self.map.get()?.get(&k)
+    }
+
+    #[inline]
+    pub fn get_id(&self, id: usize) -> Option<&V> {
+        self.map.get()?.get(&(id, 0))
+    }
+
+    /// Insert `(id, 0) -> v` if absent, returning `None`; if already present,
+    /// returns `Some(&existing)` without overwriting.
+    #[inline]
+    pub fn try_insert_id(&mut self, id: usize, v: V) -> Option<&V> {
+        match self.map.get_mut().entry((id, 0)) {
+            Entry::Vacant(e) => {
+                e.insert(v);
+                None
+            }
+            Entry::Occupied(e) => Some(e.into_mut()),
+        }
+    }
+
+    /// Insert precomputed part key `k -> v` if absent (pinning `t`), returning
+    /// `None`; if already present, returns `Some(&existing)` without overwriting.
+    #[inline]
+    pub fn try_insert_part_key(&mut self, k: NodeKey, t: &Type, v: V) -> Option<&V> {
+        match self.map.get_mut().entry(k) {
+            Entry::Vacant(e) => {
+                self.pinned.get_mut().push(t.clone());
+                e.insert(v);
+                None
+            }
+            Entry::Occupied(e) => Some(e.into_mut()),
+        }
+    }
+
+    #[inline]
+    pub fn insert_part_key(&mut self, k: NodeKey, t: &Type, v: V) -> Option<V> {
+        match self.map.get_mut().entry(k) {
+            Entry::Occupied(mut e) => Some(e.insert(v)),
+            Entry::Vacant(e) => {
+                self.pinned.get_mut().push(t.clone());
+                e.insert(v);
+                None
+            }
+        }
+    }
+
+    #[inline]
+    pub fn insert_node(&mut self, t: &Type, v: V) -> Option<V> {
+        let k = t.node_key()?;
+        match self.map.get_mut().entry(k) {
+            Entry::Occupied(mut e) => Some(e.insert(v)),
+            Entry::Vacant(e) => {
+                if needs_pin(t) {
+                    self.pinned.get_mut().push(t.clone());
+                }
+                e.insert(v);
+                None
+            }
+        }
+    }
+
+    #[inline]
+    pub fn insert_part(&mut self, t: &Type, v: V) -> Option<V> {
+        let k = t.part_key()?;
+        self.insert_part_key(k, t, v)
+    }
+
+    #[inline]
+    pub fn insert_id(&mut self, id: usize, v: V) -> Option<V> {
+        self.map.get_mut().insert((id, 0), v)
+    }
+
+    #[inline]
+    pub fn remove_node(&mut self, t: &Type) -> Option<V> {
+        let k = t.node_key()?;
+        self.map.0.as_mut()?.remove(&k)
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        if let Some(m) = self.map.0.as_mut() {
+            m.clear();
+        }
+        if let Some(p) = self.pinned.0.as_mut() {
+            p.clear();
+        }
+    }
+}
+
+/// Pairwise visit set over shared [`Type`] nodes keyed by `(NodeKey, NodeKey)`,
+/// holding each heap-backed node alive until drop.
+#[derive(Default)]
+pub struct PinnedPairSet {
+    seen: Lazy<AHashSet<(NodeKey, NodeKey)>>,
+    pinned: Lazy<Vec<Type>>,
+}
+
+impl PinnedPairSet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn visit_nodes(&mut self, a: &Type, b: &Type) -> bool {
+        let (Some(ka), Some(kb)) = (a.node_key(), b.node_key()) else {
+            return true;
+        };
+        if !self.seen.get_mut().insert((ka, kb)) {
+            return false;
+        }
+        if needs_pin(a) {
+            self.pinned.get_mut().push(a.clone());
+        }
+        if needs_pin(b) {
+            self.pinned.get_mut().push(b.clone());
+        }
+        true
+    }
+
+    #[inline]
+    pub fn visit_parts(&mut self, a: &Type, b: &Type) -> bool {
+        let (Some(ka), Some(kb)) = (a.part_key(), b.part_key()) else {
+            return true;
+        };
+        if !self.seen.get_mut().insert((ka, kb)) {
+            return false;
+        }
+        self.pinned.get_mut().push(a.clone());
+        self.pinned.get_mut().push(b.clone());
+        true
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        if let Some(s) = self.seen.0.as_mut() {
+            s.clear();
+        }
+        if let Some(p) = self.pinned.0.as_mut() {
+            p.clear();
+        }
+    }
+}
+
+/// Pairwise memo map over shared [`Type`] nodes keyed by `(NodeKey, NodeKey)`,
+/// holding each heap-backed key node alive until drop.
+pub struct PinnedPairMap<V: 'static> {
+    map: Lazy<AHashMap<(NodeKey, NodeKey), V>>,
+    pinned: Lazy<Vec<Type>>,
+}
+
+impl<V: 'static> Default for PinnedPairMap<V> {
+    fn default() -> Self {
+        Self { map: Lazy::new(), pinned: Lazy::new() }
+    }
+}
+
+impl<V: 'static> PinnedPairMap<V> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn get_nodes(&self, a: &Type, b: &Type) -> Option<&V> {
+        let (ka, kb) = (a.node_key()?, b.node_key()?);
+        self.map.get()?.get(&(ka, kb))
+    }
+
+    #[inline]
+    pub fn get_parts(&self, a: &Type, b: &Type) -> Option<&V> {
+        let (ka, kb) = (a.part_key()?, b.part_key()?);
+        self.map.get()?.get(&(ka, kb))
+    }
+
+    #[inline]
+    pub fn insert_nodes(&mut self, a: &Type, b: &Type, v: V) -> Option<V> {
+        let (ka, kb) = (a.node_key()?, b.node_key()?);
+        match self.map.get_mut().entry((ka, kb)) {
+            Entry::Occupied(mut e) => Some(e.insert(v)),
+            Entry::Vacant(e) => {
+                if needs_pin(a) {
+                    self.pinned.get_mut().push(a.clone());
+                }
+                if needs_pin(b) {
+                    self.pinned.get_mut().push(b.clone());
+                }
+                e.insert(v);
+                None
+            }
+        }
+    }
+
+    #[inline]
+    pub fn insert_parts(&mut self, a: &Type, b: &Type, v: V) -> Option<V> {
+        let (ka, kb) = (a.part_key()?, b.part_key()?);
+        match self.map.get_mut().entry((ka, kb)) {
+            Entry::Occupied(mut e) => Some(e.insert(v)),
+            Entry::Vacant(e) => {
+                self.pinned.get_mut().push(a.clone());
+                self.pinned.get_mut().push(b.clone());
+                e.insert(v);
+                None
+            }
+        }
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        if let Some(m) = self.map.0.as_mut() {
+            m.clear();
+        }
+        if let Some(p) = self.pinned.0.as_mut() {
+            p.clear();
+        }
+    }
+}
+
+/// Visit set keyed by `(NodeKey, E)`, holding each heap-backed node alive until
+/// drop.
+pub struct PinnedKeySet<E: Eq + Hash + 'static> {
+    seen: Lazy<AHashSet<(NodeKey, E)>>,
+    pinned: Lazy<Vec<Type>>,
+}
+
+impl<E: Eq + Hash + 'static> Default for PinnedKeySet<E> {
+    fn default() -> Self {
+        Self { seen: Lazy::new(), pinned: Lazy::new() }
+    }
+}
+
+impl<E: Eq + Hash + 'static> PinnedKeySet<E> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn visit_node(&mut self, t: &Type, extra: E) -> bool {
+        let Some(k) = t.node_key() else { return true };
+        if !self.seen.get_mut().insert((k, extra)) {
+            return false;
+        }
+        if needs_pin(t) {
+            self.pinned.get_mut().push(t.clone());
+        }
+        true
+    }
+
+    #[inline]
+    pub fn visit_part(&mut self, t: &Type, extra: E) -> bool {
+        let Some(k) = t.part_key() else { return true };
+        self.visit_part_key(k, t, extra)
+    }
+
+    #[inline]
+    pub fn visit_part_key(&mut self, k: NodeKey, t: &Type, extra: E) -> bool {
+        if !self.seen.get_mut().insert((k, extra)) {
+            return false;
+        }
+        self.pinned.get_mut().push(t.clone());
+        true
+    }
+
+    #[inline]
+    pub fn insert_id(&mut self, id: usize, extra: E) -> bool {
+        self.seen.get_mut().insert(((id, 0), extra))
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        if let Some(s) = self.seen.0.as_mut() {
+            s.clear();
+        }
+        if let Some(p) = self.pinned.0.as_mut() {
+            p.clear();
+        }
     }
 }
 
@@ -419,7 +779,7 @@ pub(crate) fn node_addr(t: &Type) -> Option<usize> {
 /// conjunct met again is the node walked before, and the quantifiers of
 /// the signature it is in (`scope`, [`FnType::in_name_scope`]).
 pub(crate) struct TVarsSeen {
-    pub(crate) nodes: LPooled<AHashMap<usize, Type>>,
+    pub(crate) nodes: PinnedNodeSet,
     pub(super) norm: super::normalize::NormCx,
     pub(crate) scope: Option<LPooled<AHashSet<ArcStr>>>,
     pub(crate) conjuncts: LPooled<AHashSet<usize>>,
@@ -428,7 +788,7 @@ pub(crate) struct TVarsSeen {
 impl TVarsSeen {
     pub(crate) fn take() -> Self {
         Self {
-            nodes: LPooled::take(),
+            nodes: PinnedNodeSet::new(),
             norm: super::normalize::NormCx::take(),
             scope: None,
             conjuncts: LPooled::take(),
@@ -532,48 +892,49 @@ pub(crate) struct RefHist<H: IsoPoolable> {
     shape_ids: Lazy<IntMap<u64, SmallVec<[(Type, usize); 1]>>>,
     /// The hashes `shape_ids` takes that read no cell, kept for every
     /// later one.
-    fixed_hashes: Lazy<FixedHashes>,
+    fixed_hashes: FixedHashes,
     next_id: usize,
 }
 
 /// The shape hashes a [`RefHist`] keeps for all its walks: those of the
 /// shared nodes whose hash reads no cell, each node held.
-pub(super) type FixedHashes = AddrMap<(Type, u64)>;
+pub(super) type FixedHashes = PinnedNodeMap<u64>;
 
 /// A hash of `t`'s structure consistent with `union_identical`: a bound
 /// cell is its binding, an open cell its cell (inside a function type,
 /// whose identity pairs its cells, any open cell alike), a union's members
 /// in any order.
 pub(super) fn shape_hash(t: &Type, fixed: &mut FixedHashes) -> u64 {
-    let mut memo = ShapeMemo { outside: LPooled::take(), in_fn: Lazy::new() };
+    let mut memo =
+        ShapeMemo { outside: PinnedNodeMap::new(), in_fn: PinnedNodeMap::new() };
     shape_hash_memo(t, false, &mut memo, fixed).0
 }
 
 /// The hashes one [`shape_hash`] took of shared nodes that read a cell,
-/// by identity, those taken inside a function type apart.
+/// by [`NodeKey`], those taken inside a function type apart.
 struct ShapeMemo {
-    outside: LPooled<AddrMap<u64>>,
-    in_fn: Lazy<AddrMap<u64>>,
+    outside: PinnedNodeMap<u64>,
+    in_fn: PinnedNodeMap<u64>,
 }
 
 impl ShapeMemo {
-    fn get(&self, in_fn: bool, k: usize) -> Option<u64> {
+    fn get(&self, in_fn: bool, t: &Type) -> Option<u64> {
         match in_fn {
-            false => self.outside.get(&k).copied(),
-            true => self.in_fn.get().and_then(|m| m.get(&k)).copied(),
+            false => self.outside.get_node(t).copied(),
+            true => self.in_fn.get_node(t).copied(),
         }
     }
 
-    fn insert(&mut self, in_fn: bool, k: usize, h: u64) {
+    fn insert(&mut self, in_fn: bool, t: &Type, h: u64) {
         match in_fn {
-            false => self.outside.insert(k, h),
-            true => self.in_fn.get_mut().insert(k, h),
+            false => self.outside.insert_node(t, h),
+            true => self.in_fn.insert_node(t, h),
         };
     }
 }
 
 /// [`shape_hash`], and whether it read no cell: each shared node hashed
-/// once (`memo`, by identity), and one that read no cell once for all
+/// once (`memo`, by [`NodeKey`]), and one that read no cell once for all
 /// (`fixed`). `in_fn`: `t` is inside a function type.
 fn shape_hash_memo(
     t: &Type,
@@ -581,22 +942,17 @@ fn shape_hash_memo(
     memo: &mut ShapeMemo,
     fixed: &mut FixedHashes,
 ) -> (u64, bool) {
-    let key = t.shared_identity();
-    if let Some(k) = key {
-        if let Some((_, h)) = fixed.get(&k) {
-            return (*h, true);
-        }
-        if let Some(h) = memo.get(in_fn, k) {
-            return (h, false);
-        }
+    if let Some(&h) = fixed.get_node(t) {
+        return (h, true);
+    }
+    if let Some(h) = memo.get(in_fn, t) {
+        return (h, false);
     }
     let (h, cell_free) = shape_hash_node(t, in_fn, memo, fixed);
-    match key {
-        Some(k) if cell_free => {
-            fixed.insert(k, (t.clone(), h));
-        }
-        Some(k) => memo.insert(in_fn, k, h),
-        None => (),
+    if cell_free {
+        fixed.insert_node(t, h);
+    } else {
+        memo.insert(in_fn, t, h);
     }
     (h, cell_free)
 }
@@ -845,7 +1201,7 @@ impl<H: IsoPoolable> RefHist<H> {
             ref_apps: Lazy::new(),
             content_ids: Lazy::new(),
             shape_ids: Lazy::new(),
-            fixed_hashes: Lazy::new(),
+            fixed_hashes: FixedHashes::new(),
             next_id: 0,
         }
     }
@@ -922,7 +1278,7 @@ impl<H: IsoPoolable> RefHist<H> {
     /// The id of `t` by its structure, open cells by their cell, names by
     /// the definition they mean in `env`.
     pub(crate) fn shape_id(&mut self, t: &Type, env: &Env) -> usize {
-        let h = shape_hash(t, self.fixed_hashes.get_mut());
+        let h = shape_hash(t, &mut self.fixed_hashes);
         let found = self.shape_ids.get().and_then(|m| m.get(&h)).and_then(|b| {
             b.iter()
                 .find(|(s, _)| super::setops::union_identical_in(env, s, t))

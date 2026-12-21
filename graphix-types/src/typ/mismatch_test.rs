@@ -79,7 +79,7 @@ fn nests_shared(levels: &[Type]) -> bool {
 fn a_walk_visits_an_application_once() {
     let (_env, t) = applicable();
     let (_bare_env, bare) = Env::typed_at_root(&[("N", "i64")], "N").unwrap();
-    assert!(node_addr(&t).is_some() && node_addr(&bare).is_none());
+    assert!(t.part_key().is_some() && bare.part_key().is_none());
     let steps = |n: usize| {
         let levels = applied(&t, n, Type::TVar(var("a")));
         let all = Type::Tuple(TypSlice::from_iter(levels));

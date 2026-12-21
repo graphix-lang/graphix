@@ -4,7 +4,7 @@ use super::{
     scope_is_under,
 };
 use crate::{
-    AddrSet, BindId, SourcePosition,
+    BindId, SourcePosition,
     expr::{ModPath, Origin},
     mod_root,
     tracked::TrackedMap,
@@ -1070,7 +1070,8 @@ impl Env {
         }
         if !candidates.is_empty() {
             let mut pinned: LPooled<IntSet<AbstractId>> = LPooled::take();
-            let mut seen: LPooled<AddrSet> = LPooled::take();
+            let mut seen = crate::typ::PinnedNodeSet::new();
+            let mut seen_defs: LPooled<AHashSet<crate::typ::TypeDefId>> = LPooled::take();
             for (_, bind) in self.by_id.iter() {
                 if pinned.len() == candidates.len() {
                     break;
@@ -1080,6 +1081,7 @@ impl Env {
                     &candidates,
                     &mut pinned,
                     &mut seen,
+                    &mut seen_defs,
                 );
             }
             if pinned.len() < candidates.len() {
@@ -1090,6 +1092,7 @@ impl Env {
                             &candidates,
                             &mut pinned,
                             &mut seen,
+                            &mut seen_defs,
                         );
                         if let Some(rep) = &td.rep {
                             collect_candidate_abstracts(
@@ -1097,6 +1100,7 @@ impl Env {
                                 &candidates,
                                 &mut pinned,
                                 &mut seen,
+                                &mut seen_defs,
                             );
                         }
                     }
@@ -1110,6 +1114,7 @@ impl Env {
                             &candidates,
                             &mut pinned,
                             &mut seen,
+                            &mut seen_defs,
                         );
                     }
                 }

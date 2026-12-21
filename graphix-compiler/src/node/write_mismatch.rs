@@ -5,7 +5,7 @@ use crate::{
     BindId, PrintFlag, TypSlice, env,
     expr::Origin,
     format_with_flags,
-    typ::{Brief, NodeKey, TVar, Type, tvar::BoundAt},
+    typ::{Brief, PinnedNodeSet, TVar, Type, tvar::BoundAt},
 };
 use ahash::{AHashMap, AHashSet};
 use anyhow::anyhow;
@@ -394,9 +394,9 @@ pub(super) fn write_mismatch(
     // a type variable is declared, and no declaration widens it; nor does
     // one widen what holds a function, as two function types share a
     // runtime form; what was settled is declared as what is written
-    fn holds_fn(t: &Type, seen: &mut AHashSet<NodeKey>) -> bool {
+    fn holds_fn(t: &Type, seen: &mut PinnedNodeSet) -> bool {
         crate::stack::ensure_sufficient(|| {
-            if t.node_key().is_some_and(|k| !seen.insert(k)) {
+            if !seen.visit_node(t) {
                 return false;
             }
             match t {
@@ -410,7 +410,7 @@ pub(super) fn write_mismatch(
             }
         })
     }
-    let holds_fn = |t: &Type| holds_fn(t, &mut LPooled::take());
+    let holds_fn = |t: &Type| holds_fn(t, &mut PinnedNodeSet::new());
     if !infinite
         && settled.is_none()
         && (matches!(held, Type::TVar(_) | Type::Rigid(_) | Type::Scheme(_))

@@ -7,8 +7,8 @@ use crate::{
     env::Env,
     stack::ensure_sufficient,
     typ::{
-        FnType, PRINT_FLAGS, PrintFlag, RigidRef, SchemeRef, Type, node_addr,
-        rigid::QuantVar, setops::written_identical,
+        FnType, PRINT_FLAGS, PinnedNodeMap, PinnedNodeSet, PrintFlag, RigidRef,
+        SchemeRef, Type, rigid::QuantVar, setops::written_identical,
     },
 };
 use ahash::{AHashMap, AHashSet};
@@ -30,7 +30,7 @@ pub(in crate::typ) struct Subst<'a> {
     pub(super) known: &'a AHashMap<ArcStr, Type>,
     held: Option<LPooled<AHashSet<ArcStr>>>,
     ends: ChainEnds,
-    pub(super) built: Option<LPooled<AHashMap<usize, Option<Type>>>>,
+    pub(super) built: PinnedNodeMap<Option<Type>>,
     pub(super) bindings: u32,
     lowered: Option<Lowered>,
 }
@@ -41,7 +41,7 @@ impl Forwards for Subst<'_> {
     }
 
     fn lowered(&mut self) -> &mut Lowered {
-        self.lowered.get_or_insert_with(LPooled::take)
+        self.lowered.get_or_insert_with(Lowered::new)
     }
 
     fn in_binding(&mut self, entered: bool) {
@@ -58,7 +58,7 @@ impl<'a> Subst<'a> {
             known,
             held: None,
             ends: ChainEnds::default(),
-            built: None,
+            built: PinnedNodeMap::new(),
             bindings: 0,
             lowered: None,
         }
@@ -68,7 +68,7 @@ impl<'a> Subst<'a> {
         let known = self.known;
         self.held.get_or_insert_with(|| {
             let mut held: LPooled<AHashSet<ArcStr>> = LPooled::take();
-            let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+            let mut seen = PinnedNodeSet::new();
             for t in known.values() {
                 t.names_held(&mut held, &mut seen)
             }
@@ -86,7 +86,7 @@ fn quantifier_vars(ft: &FnType, names: &[ArcStr], out: &mut AHashMap<ArcStr, Qua
         names: &[ArcStr],
         hidden: &mut SmallVec<[ArcStr; 4]>,
         out: &mut AHashMap<ArcStr, QuantVar>,
-        seen: &mut AHashSet<usize>,
+        seen: &mut PinnedNodeSet,
     ) -> ControlFlow<()> {
         ensure_sufficient(|| match t {
             Type::TVar(tv) => {
@@ -109,9 +109,7 @@ fn quantifier_vars(ft: &FnType, names: &[ArcStr], out: &mut AHashMap<ArcStr, Qua
                     false => ControlFlow::Continue(()),
                 }
             }
-            t if node_addr(t).is_some_and(|n| !seen.insert(n)) => {
-                ControlFlow::Continue(())
-            }
+            t if !seen.visit_part(t) => ControlFlow::Continue(()),
             Type::Fn(ft) => {
                 let depth = hidden.len();
                 hidden.extend(ft.quantifiers.iter().cloned());
@@ -125,7 +123,7 @@ fn quantifier_vars(ft: &FnType, names: &[ArcStr], out: &mut AHashMap<ArcStr, Qua
     if names.is_empty() {
         return;
     }
-    let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+    let mut seen = PinnedNodeSet::new();
     let _ =
         ft.try_for_each_type(&mut |t| go(t, names, &mut SmallVec::new(), out, &mut seen));
     if out.len() < names.len() {
@@ -158,7 +156,7 @@ pub(super) fn under_quantifiers(
     }
     let mut avoid: LPooled<AHashSet<ArcStr>> = LPooled::take();
     avoid.extend(ft.quantifiers.iter().cloned());
-    let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+    let mut seen = PinnedNodeSet::new();
     ft.for_each_type(&mut |t| t.names_held(&mut avoid, &mut seen));
     for (_, b) in ft.bounds.iter() {
         b.names_held(&mut avoid, &mut seen);
@@ -298,7 +296,7 @@ pub(in crate::typ) fn keep_quantifiers(
             continue;
         }
         let mut avoid: LPooled<AHashSet<ArcStr>> = LPooled::take();
-        let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut seen = PinnedNodeSet::new();
         copy.for_each_type(&mut |t| t.names_held(&mut avoid, &mut seen));
         avoid.extend(copy.quantifiers.iter().cloned());
         let name = name_apart(&q, |n| avoid.contains(n));
@@ -668,7 +666,7 @@ impl Shown {
     /// generated name as its short form, `_` and a number, which no
     /// generated name prints as.
     fn numbered_apart(&mut self, name: &ArcStr) -> ArcStr {
-        let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut seen = PinnedNodeSet::new();
         for t in self.unwalked.drain(..) {
             t.names_held(&mut self.used, &mut seen)
         }
@@ -835,7 +833,7 @@ impl fmt::Display for UndeclaredBound {
                         }
                     })
                 });
-                let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+                let mut seen = PinnedNodeSet::new();
                 for t in own_written.iter().chain(&needs_written).flatten() {
                     t.names_held(&mut avoid, &mut seen);
                 }
@@ -1114,7 +1112,7 @@ pub(in crate::typ) fn quantifiers_apart<R>(ft: &FnType, f: impl FnOnce() -> R) -
     }
     let mut listed = Listed(LPooled::take());
     for (q, addr) in own {
-        let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut seen = PinnedNodeSet::new();
         let alone = ft
             .try_for_each_type(&mut |t| t.holds_other_cell(&q, addr, &mut seen))
             .is_continue();

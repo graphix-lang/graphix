@@ -15,7 +15,7 @@ use super::{
     lambda::GXLambda, list, pattern::StructPatternNode,
 };
 use crate::{
-    AddrSet, ApplyView, BindId, CompileCtx, ExecCtx, Node, NodeView, Notify, Scope,
+    ApplyView, BindId, CompileCtx, ExecCtx, Node, NodeView, Notify, Scope,
     SourcePosition, Tag, TagValue, TypArc, TypSlice, View,
     cost::ProbeSite,
     env::Env,
@@ -226,7 +226,7 @@ fn collect_source_members(
     fn go(
         env: &Env,
         t: &Type,
-        seen_nodes: &mut AddrSet,
+        seen_nodes: &mut crate::typ::PinnedNodeSet,
         seen_refs: &mut ahash::AHashMap<
             crate::typ::TypeDefId,
             SmallVec<[TypSlice<Type>; 1]>,
@@ -235,9 +235,7 @@ fn collect_source_members(
         one: &mut impl FnMut(&Type) -> bool,
     ) -> Result<()> {
         crate::stack::ensure_sufficient(|| {
-            if let Some(id) = t.shared_identity()
-                && !seen_nodes.insert(id)
-            {
+            if !seen_nodes.visit_node(t) {
                 return Ok(());
             }
             match t {
@@ -280,7 +278,7 @@ fn collect_source_members(
             }
         })
     }
-    let mut seen_nodes: LPooled<AddrSet> = LPooled::take();
+    let mut seen_nodes = crate::typ::PinnedNodeSet::new();
     let mut seen_refs: LPooled<
         ahash::AHashMap<crate::typ::TypeDefId, SmallVec<[TypSlice<Type>; 1]>>,
     > = LPooled::take();
@@ -1198,7 +1196,7 @@ fn fit_slots<C: MapCollection, S: Send>(
 /// Activation-budget charge for a collection slot whose call does not hold its
 /// own lambda activation (an unbound shell or a builtin callee).
 #[derive(Debug, Default)]
-struct SlotCharge(Option<usize>);
+struct SlotCharge(Option<crate::stack::ControlId>);
 
 impl SlotCharge {
     fn for_kind(kind: &CallKind) -> Self {
@@ -1221,7 +1219,7 @@ impl SlotCharge {
     }
 
     fn release(&mut self, control: &Arc<crate::Control>) {
-        if self.0.take() == Some(Arc::as_ptr(control) as usize) {
+        if self.0.take() == Some(control.id()) {
             control.activation_died();
         }
     }

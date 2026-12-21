@@ -919,7 +919,7 @@ impl Module {
             ctx.env.seed_typedef_refs_under(&scope.lexical);
             let r = super::typecheck1_statements(ctx, nodes, catches, false);
             ctx.env.seed_typedef_refs_under(&scope.lexical);
-            let seen = &mut LPooled::take();
+            let seen = &mut crate::typ::PinnedNodeSet::new();
             nodes.iter().for_each(|n| crate::seed_node_types(&ctx.env, n, seen));
             r
         })

@@ -8,7 +8,8 @@ use crate::{
     },
     image,
     typ::{
-        Mutability, NodeKey, TVar, TVarsSeen, Type, bounds, key_text,
+        Mutability, NodeKey, PinnedNodeSet, PinnedPairSet, TVar, TVarsSeen, Type, bounds,
+        key_text,
         matches::MatchHist,
         normalize::NormCx,
         rigid::QuantVar,
@@ -634,7 +635,7 @@ pub(super) fn position_quant_vars(
         return;
     }
     let mut inner: LPooled<AHashMap<ArcStr, QuantVar>> = LPooled::take();
-    let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+    let mut seen = PinnedNodeSet::new();
     ft.for_each_type(&mut |t| t.collect_position_quant_vars(&mut inner, &mut seen));
     if PARTS_DEPTH.with(|d| d.get()) > 0 {
         let vars = inner.iter().map(|(n, qv)| (n.clone(), qv.clone())).collect();
@@ -1020,13 +1021,13 @@ impl FnType {
     /// `Type::TVar` or `Type::Rigid` in the signature (and through bounds).
     pub fn written_vars(&self) -> LPooled<Vec<(ArcStr, Type)>> {
         let mut known: LPooled<AHashMap<ArcStr, Type>> = LPooled::take();
-        let mut seen_nodes: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut seen_nodes = PinnedNodeSet::new();
         let mut hidden: LPooled<AHashMap<ArcStr, u32>> = LPooled::take();
         fn go(
             t: &Type,
             hidden: &mut AHashMap<ArcStr, u32>,
             known: &mut AHashMap<ArcStr, Type>,
-            seen_nodes: &mut AHashSet<usize>,
+            seen_nodes: &mut PinnedNodeSet,
             added: &mut Vec<(ArcStr, Type)>,
         ) {
             if t.is_tvar_free() {
@@ -1061,11 +1062,7 @@ impl FnType {
                         }
                     }
                 }
-                t if hidden.is_empty()
-                    && super::node_addr(t).is_some_and(|n| !seen_nodes.insert(n)) =>
-                {
-                    ()
-                }
+                t if hidden.is_empty() && !seen_nodes.visit_part(t) => (),
                 Type::Fn(ft) => {
                     for q in ft.quantifiers.iter() {
                         *hidden.entry(q.clone()).or_insert(0) += 1;
@@ -1327,10 +1324,13 @@ impl FnType {
             } else {
                 let c0 = self.constraint_view();
                 let c1 = other.constraint_view();
-                c0.len() == c1.len()
+                let eq = c0.len() == c1.len()
                     && c0.iter().zip(c1.iter()).all(|((tv0, t0), (tv1, t1))| {
                         tv0.eq_with_memo(tv1, rc, memo) && t0.eq_with_memo(t1, rc, memo)
-                    })
+                    });
+                memo.keep_constraints(c0);
+                memo.keep_constraints(c1);
+                eq
             }
     }
 
@@ -1375,15 +1375,21 @@ impl FnType {
                 } else {
                     let c0 = self.constraint_view();
                     let c1 = other.constraint_view();
+                    let mut ord = Ordering::Equal;
                     for ((tv0, t0), (tv1, t1)) in c0.iter().zip(c1.iter()) {
-                        let ord = tv0
+                        ord = tv0
                             .cmp_with_memo(tv1, rc, memo)
                             .then_with(|| t0.cmp_with_memo(t1, rc, memo));
                         if ord != Ordering::Equal {
-                            return ord;
+                            break;
                         }
                     }
-                    c0.len().cmp(&c1.len())
+                    if ord == Ordering::Equal {
+                        ord = c0.len().cmp(&c1.len());
+                    }
+                    memo.keep_constraints(c0);
+                    memo.keep_constraints(c1);
+                    ord
                 }
             })
             .then_with(|| self.throws.cmp_with_memo(&other.throws, rc, memo))
@@ -1636,7 +1642,7 @@ impl FnType {
 
     /// [`Self::for_each_part`] over the walk state `cx`, passing the
     /// conjuncts only of the cells `pass` admits.
-    fn for_each_part_passing<C>(
+    pub(super) fn for_each_part_passing<C>(
         &self,
         cx: &mut C,
         mut pass: impl FnMut(&mut C, &ArcStr, usize) -> bool,
@@ -1673,7 +1679,7 @@ impl FnType {
             // the variables the positions name, each nested signature's own
             // conjunct pass left to that signature's walk
             let mut vars: LPooled<AHashMap<ArcStr, QuantVar>> = LPooled::take();
-            let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+            let mut seen = PinnedNodeSet::new();
             self.for_each_type(&mut |t| {
                 t.collect_position_quant_vars(&mut vars, &mut seen)
             });
@@ -1788,7 +1794,7 @@ impl FnType {
         standing_cells(
             &Type::Fn(TypArc::new(self.clone())),
             &mut standing,
-            &mut LPooled::take(),
+            &mut PinnedNodeSet::new(),
         );
         let mut autos: LPooled<Vec<(ArcStr, usize)>> = LPooled::take();
         for (name, tv) in all.iter() {
@@ -1803,7 +1809,7 @@ impl FnType {
             return None;
         }
         let mut order: LPooled<Vec<usize>> = LPooled::take();
-        let mut seen: LPooled<crate::AddrSet> = LPooled::take();
+        let mut seen = PinnedNodeSet::new();
         self.for_each_type(&mut |t| occurrences(t, &mut order, &mut seen));
         autos.sort_unstable_by_key(|(name, addr)| {
             (order.iter().position(|o| o == addr), name.clone())
@@ -2434,18 +2440,18 @@ impl Type {
 }
 
 /// The open cells `t` holds, in the order it prints them (first occurrence per cell/node).
-fn occurrences(t: &Type, cells: &mut Vec<usize>, seen: &mut crate::AddrSet) {
+fn occurrences(t: &Type, cells: &mut Vec<usize>, seen: &mut PinnedNodeSet) {
     crate::stack::ensure_sufficient(|| match t {
         Type::TVar(tv) => {
             if let Some(open) = tv.open_cell() {
                 let addr = open.cell_addr();
-                if seen.insert(addr) {
+                if seen.insert_id(addr) {
                     cells.push(addr);
                 }
             }
         }
         t => {
-            if super::node_addr(t).is_some_and(|n| !seen.insert(n)) {
+            if !seen.visit_part(t) {
                 return;
             }
             t.for_each_child(&mut |c| occurrences(c, cells, seen))
@@ -2456,10 +2462,10 @@ fn occurrences(t: &Type, cells: &mut Vec<usize>, seen: &mut crate::AddrSet) {
 /// The cells of `t` that a name or a header already stands for: those of
 /// the implicit `throws` slots, which print as nothing, and of the
 /// quantifiers its function types declare.
-fn standing_cells(t: &Type, cells: &mut AHashSet<usize>, seen: &mut crate::AddrSet) {
+fn standing_cells(t: &Type, cells: &mut AHashSet<usize>, seen: &mut PinnedNodeSet) {
     crate::stack::ensure_sufficient(|| {
         if let Type::TVar(tv) = t {
-            if !seen.insert(tv.cell_addr()) {
+            if !seen.insert_id(tv.cell_addr()) {
                 return;
             }
             if let Some(b) = tv.binding() {
@@ -2467,7 +2473,7 @@ fn standing_cells(t: &Type, cells: &mut AHashSet<usize>, seen: &mut crate::AddrS
             }
             return;
         }
-        if super::node_addr(t).is_some_and(|n| !seen.insert(n)) {
+        if !seen.visit_part(t) {
             return;
         }
         if let Type::Fn(ft) = t {
@@ -2545,14 +2551,10 @@ fn printed_quantifiers(ft: &FnType) -> LPooled<Vec<(QuantVar, Type)>> {
 /// Structural equality of written types that distinguishes distinct named (or
 /// distinct generated) unbound type variables, unlike `Type::PartialEq`.
 pub(crate) fn same_written(a: &Type, b: &Type) -> bool {
-    fn slice(
-        xs: &[Type],
-        ys: &[Type],
-        seen: &mut ahash::AHashSet<(usize, usize)>,
-    ) -> bool {
+    fn slice(xs: &[Type], ys: &[Type], seen: &mut PinnedPairSet) -> bool {
         xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| go(x, y, seen))
     }
-    fn go(a: &Type, b: &Type, seen: &mut ahash::AHashSet<(usize, usize)>) -> bool {
+    fn go(a: &Type, b: &Type, seen: &mut PinnedPairSet) -> bool {
         crate::stack::ensure_sufficient(|| match (a, b) {
             (Type::Scheme(x), Type::Scheme(y)) => {
                 x.same_scheme(y) || (!x.generated() && !y.generated() && x.name == y.name)
@@ -2570,10 +2572,7 @@ pub(crate) fn same_written(a: &Type, b: &Type) -> bool {
             (Type::TVar(x), _) => x.binding().is_some_and(|bx| go(&bx, b, seen)),
             (_, Type::TVar(y)) => y.binding().is_some_and(|by| go(a, &by, seen)),
             _ => {
-                if let (Some(na), Some(nb)) =
-                    (crate::typ::node_addr(a), crate::typ::node_addr(b))
-                    && !seen.insert((na, nb))
-                {
+                if !seen.visit_parts(a, b) {
                     return true;
                 }
                 match (a, b) {
@@ -2675,7 +2674,7 @@ pub(crate) fn same_written(a: &Type, b: &Type) -> bool {
             }
         })
     }
-    let mut seen: LPooled<ahash::AHashSet<(usize, usize)>> = LPooled::take();
+    let mut seen = PinnedPairSet::new();
     go(a, b, &mut seen)
 }
 

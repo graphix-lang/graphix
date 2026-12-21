@@ -6,7 +6,7 @@ use crate::{
     image::{self, KeyedNode},
     stack::ensure_sufficient,
 };
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
 use anyhow::{Result, bail};
 use arcstr::ArcStr;
 use bytes::{Buf, BufMut};
@@ -57,9 +57,12 @@ pub(crate) use trait_dispatch::find_impl;
 mod keys;
 #[cfg(test)]
 pub(super) use keys::SHAPE_HASH_STEPS;
-pub(crate) use keys::{AndAc, Held, Kept, Lazy, RefHist, RefPair, TVarsSeen, Unfolded};
-pub use keys::{AppKey, NodeKey, ParamKey};
-pub(super) use keys::{Copies, NodePairs, cell_hash, node_addr, node_hash};
+pub(crate) use keys::{AndAc, Kept, Lazy, RefHist, RefPair, TVarsSeen, Unfolded};
+pub use keys::{
+    AppKey, NodeKey, ParamKey, PinnedKeySet, PinnedNodeMap, PinnedNodeSet, PinnedPairMap,
+    PinnedPairSet,
+};
+pub(super) use keys::{Copies, NodePairs, cell_hash, node_hash};
 use keys::{FixedHashes, shape_hash};
 mod matches;
 mod normalize;
@@ -1416,7 +1419,7 @@ struct ActiveBound;
 impl ActiveBound {
     fn enter(def: TypeDefId, params: &[Type]) -> Option<Self> {
         let mut h = HashMemo::hasher();
-        let mut fixed: LPooled<FixedHashes> = LPooled::take();
+        let mut fixed = FixedHashes::new();
         for p in params {
             shape_hash(p, &mut fixed).hash(&mut h);
         }
@@ -1643,10 +1646,10 @@ impl Type {
     }
 
     pub(crate) fn contains_fn_structural(&self) -> bool {
-        fn go(t: &Type, seen: &mut AHashSet<usize>) -> bool {
+        fn go(t: &Type, seen: &mut PinnedNodeSet) -> bool {
             ensure_sufficient(|| match t {
                 Type::Fn(_) => true,
-                t if node_addr(t).is_some_and(|n| !seen.insert(n)) => false,
+                t if !seen.visit_part(t) => false,
                 t => t
                     .try_for_each_child(&mut |c| match go(c, seen) {
                         true => ControlFlow::Break(()),
@@ -1655,7 +1658,7 @@ impl Type {
                     .is_break(),
             })
         }
-        go(self, &mut LPooled::take())
+        go(self, &mut PinnedNodeSet::new())
     }
 }
 

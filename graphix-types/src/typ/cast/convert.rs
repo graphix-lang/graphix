@@ -194,7 +194,7 @@ pub(super) fn in_own_class(env: &Env, cx: &mut CastCx, t: &Type, v: &Value) -> b
             _ => (),
         }
         let key = (cx.built == 0)
-            .then(|| crate::typ::node_addr(t).map(|ta| (ta, (v as *const Value).addr())))
+            .then(|| t.part_key().map(|ta| (ta, (v as *const Value).addr())))
             .flatten();
         if let Some(k) = key
             && let Some((_, r)) = cx.own_class.get(&k)

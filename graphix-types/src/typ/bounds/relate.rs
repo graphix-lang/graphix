@@ -16,10 +16,9 @@ use crate::{
     expr::Told,
     stack::ensure_sufficient,
     typ::{
-        AbstractId, Bound, FnArgType, FnType, PrintFlag, RigidGroup, RigidId, TVar,
-        TraitId, Type,
+        AbstractId, Bound, FnArgType, FnType, PinnedKeySet, PinnedNodeSet, PrintFlag,
+        RigidGroup, RigidId, TVar, TraitId, Type,
         mismatch::TypeMismatch,
-        node_addr,
         setops::{WALK_PAIRS, strictly_identical, union_identical},
         sub::{self, FnPolicy, SubErr, SubMode, SubResult},
         tvar::{AtLevel, Fresh, Level, ShortName},
@@ -346,7 +345,7 @@ pub(super) fn one_node(a: &Type, b: &Type) -> bool {
         (Type::Rigid(x), Type::Rigid(y)) => x.same_rigid(y),
         (Type::Scheme(x), Type::Scheme(y)) => x.same_scheme(y),
         (Type::Ref(x), Type::Ref(y)) => TypArc::ptr_eq(x, y),
-        _ => node_addr(a).is_some_and(|n| node_addr(b) == Some(n)),
+        _ => a.same_node(b),
     }
 }
 
@@ -386,7 +385,7 @@ impl Solving {
             }
             _ => (),
         }
-        let mut nodes: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut nodes = PinnedNodeSet::new();
         let mut cells: LPooled<AHashSet<usize>> = LPooled::take();
         let mut active_refs: SmallVec<[crate::typ::TypeDefId; 4]> = SmallVec::new();
         let mut cycle = false;
@@ -404,15 +403,13 @@ impl Solving {
         &mut self,
         env: &Env,
         t: &Type,
-        nodes: &mut AHashSet<usize>,
+        nodes: &mut PinnedNodeSet,
         cells: &mut AHashSet<usize>,
         active_refs: &mut SmallVec<[crate::typ::TypeDefId; 4]>,
         hit_cycle: &mut bool,
     ) -> bool {
         ensure_sufficient(|| {
-            if let Some(addr) = node_addr(t)
-                && !nodes.insert(addr)
-            {
+            if !nodes.visit_part(t) {
                 return false;
             }
             match t {
@@ -1093,7 +1090,7 @@ impl Solving {
             t: &Type,
             deepest: &mut u32,
             hit: &mut bool,
-            seen: &mut AHashSet<usize>,
+            seen: &mut PinnedNodeSet,
         ) {
             ensure_sufficient(|| match t {
                 Type::TVar(tv) => match tv.binding() {
@@ -1111,7 +1108,7 @@ impl Solving {
                 },
                 Type::Rigid(r) => *deepest = (*deepest).max(r.level().depth()),
                 Type::Scheme(_) => *deepest = (*deepest).max(Level::GENERIC.depth()),
-                t if node_addr(t).is_some_and(|n| !seen.insert(n)) => (),
+                t if !seen.visit_part(t) => (),
                 t => {
                     let _ = t.try_for_each_child::<()>(&mut |c| {
                         go(closing, min, c, deepest, hit, seen);
@@ -1122,7 +1119,14 @@ impl Solving {
         }
         let mut deepest = 0;
         let mut hit = false;
-        go(closing, self.fixing_min, t, &mut deepest, &mut hit, &mut LPooled::take());
+        go(
+            closing,
+            self.fixing_min,
+            t,
+            &mut deepest,
+            &mut hit,
+            &mut PinnedNodeSet::new(),
+        );
         (deepest, hit)
     }
 
@@ -1457,8 +1461,14 @@ impl Solving {
         if self.deriving || t.is_tvar_free() {
             return;
         }
-        fn go(s: &mut Solving, t: &Type, in_fn_return: bool, seen: &mut AHashSet<usize>) {
-            ensure_sufficient(|| match &shallow(t) {
+        fn go(
+            s: &mut Solving,
+            t: &Type,
+            in_fn_return: bool,
+            seen: &mut PinnedKeySet<bool>,
+        ) {
+            let cur = shallow(t);
+            ensure_sufficient(|| match &cur {
                 Type::TVar(v) => {
                     if in_fn_return && reads_type(v) {
                         s.has_type_directed = true;
@@ -1466,24 +1476,20 @@ impl Solving {
                     }
                 }
                 Type::Fn(ft) => {
-                    if let Some(a) = node_addr(t)
-                        && !seen.insert(a)
-                    {
+                    if !seen.visit_part(&cur, true) {
                         return;
                     }
                     go(s, &ft.rtype, true, seen);
                 }
                 other => {
-                    if let Some(a) = node_addr(other)
-                        && !seen.insert(a)
-                    {
+                    if !seen.visit_part(other, in_fn_return) {
                         return;
                     }
                     other.for_each_child(&mut |c| go(s, c, in_fn_return, seen));
                 }
             })
         }
-        go(self, t, false, &mut LPooled::take());
+        go(self, t, false, &mut PinnedKeySet::new());
     }
 
     /// What the result of `ft` is read to make is made by its calls. An

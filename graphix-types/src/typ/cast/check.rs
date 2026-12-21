@@ -10,7 +10,8 @@ use crate::{
     format_with_flags, list, rep,
     stack::ensure_sufficient,
     typ::{
-        AbstractId, Bound, CoreTrait, Mutability, Type, tval::member_of, tvar::Judgment,
+        AbstractId, Bound, CoreTrait, Mutability, NodeKey, PinnedNodeMap, Type,
+        tval::member_of, tvar::Judgment,
     },
 };
 use ahash::{AHashMap, AHashSet};
@@ -49,7 +50,7 @@ pub(super) struct Verdicts<T> {
     /// it looked a type reference up there, so a type that shares them (a
     /// DAG) is searched once: each node is held, so its address stays its
     /// own while the walk lasts.
-    walked: LPooled<AHashMap<usize, (Type, bool, bool)>>,
+    walked: PinnedNodeMap<(bool, bool)>,
     /// The judgment a ground cell keeps of this walk's finding beneath it.
     judgment: Option<Judgment>,
     /// Whether the walk looked a type reference up, whose expansion the
@@ -67,7 +68,7 @@ impl<T> Verdicts<T> {
             pending: LPooled::take(),
             depth: 0,
             read: usize::MAX,
-            walked: LPooled::take(),
+            walked: PinnedNodeMap::new(),
             judgment: None,
             looked_up: false,
             beneath: SmallVec::new(),
@@ -86,10 +87,12 @@ impl<T> Verdicts<T> {
     /// application is kept: its parameters are all searched at every
     /// meeting, and the composites there are the definition's own.
     fn search_once(&mut self, t: &Type, search: impl FnOnce(&mut Self) -> bool) -> bool {
-        let Some(node) = crate::typ::node_addr(t) else { return search(self) };
-        if let Some((_, found, looked_up)) = self.walked.get(&node) {
-            self.looked_up |= *looked_up;
-            return *found;
+        let Some(k) = t.part_key() else {
+            return search(self);
+        };
+        if let Some(&(found, looked_up)) = self.walked.get_key(k) {
+            self.looked_up |= looked_up;
+            return found;
         }
         let outer = mem::replace(&mut self.read, usize::MAX);
         let looked_outer = mem::replace(&mut self.looked_up, false);
@@ -98,7 +101,7 @@ impl<T> Verdicts<T> {
         self.looked_up |= looked_outer;
         let kept = self.depth == 0 || matches!(t, Type::Ref(_));
         if kept && (found || self.read >= self.depth) {
-            self.walked.insert(node, (t.clone(), found, looked_up));
+            self.walked.insert_part_key(k, t, (found, looked_up));
         }
         self.read = self.read.min(outer);
         found
@@ -325,7 +328,7 @@ impl Type {
         fn go(
             env: &Env,
             seen: &mut RepSeen,
-            seen_tvars: &mut AHashSet<(Option<usize>, usize)>,
+            seen_tvars: &mut AHashSet<(Option<NodeKey>, usize)>,
             p: &Type,
             r: &Type,
         ) -> bool {
@@ -340,7 +343,7 @@ impl Type {
                     let p_ref = &*p_head;
                     let r_ref = &*r_head;
                     if let Type::Rigid(r) = r_ref {
-                        let key = (crate::typ::node_addr(p_ref), r.slot_addr());
+                        let key = (p_ref.part_key(), r.slot_addr());
                         if !seen_tvars.insert(key) {
                             return false;
                         }
@@ -358,7 +361,7 @@ impl Type {
                         return res;
                     }
                     if let Type::Scheme(sr) = r_ref {
-                        let key = (crate::typ::node_addr(p_ref), sr.slot_addr());
+                        let key = (p_ref.part_key(), sr.slot_addr());
                         if !seen_tvars.insert(key) {
                             return false;
                         }
@@ -376,7 +379,7 @@ impl Type {
                         return res;
                     }
                     if let Type::TVar(tv) = r_ref {
-                        let key = (crate::typ::node_addr(p_ref), tv.cell_addr());
+                        let key = (p_ref.part_key(), tv.cell_addr());
                         if !seen_tvars.insert(key) {
                             return false;
                         }
@@ -440,10 +443,8 @@ impl Type {
                         seen.keep(Some(r_head));
                         return res;
                     }
-                    let node =
-                        crate::typ::node_addr(p_ref).zip(crate::typ::node_addr(r_ref));
                     let found = seen
-                        .once(node, |seen| {
+                        .once_pair(Some(p_ref), Some(r_ref), |seen| {
                             let hit = match (p_ref, r_ref) {
                                 (_, Type::Any) => p_ref.holds_untestable_test_form(env),
                                 (Type::Set(ps), _) => {

@@ -16,7 +16,8 @@ use crate::{
     profile::{self, Phase},
     stack::ensure_sufficient,
     typ::{
-        Brief, FnArgKind, FnArgType, FnType, ResolvedRef, TVar, Type, UnresolvableRef,
+        Brief, FnArgKind, FnArgType, FnType, NodeKey, PinnedNodeSet, PinnedPairSet,
+        ResolvedRef, TVar, Type, UnresolvableRef,
         bounds::{self, SealedSink},
         tvar::{Level, settled_note},
     },
@@ -452,34 +453,6 @@ fn impl_sig(target: &Type, params: &[crate::typ::SchemeRef]) -> FnType {
     }
 }
 
-fn type_addr(t: &Type) -> Option<usize> {
-    match t {
-        Type::Ref(a) => Some(TypArc::as_ptr(a) as usize),
-        Type::Fn(a) => Some(TypArc::as_ptr(a) as usize),
-        Type::Set(a) | Type::Tuple(a) | Type::Variant(_, a, _) => {
-            Some(a.as_ptr() as usize)
-        }
-        Type::Struct(a) => Some(a.as_ptr() as usize),
-        Type::Array(a) | Type::List(a) | Type::Error(a) | Type::ByRef(_, a) => {
-            Some(TypArc::as_ptr(a) as usize)
-        }
-        Type::Map(a) => Some(TypArc::as_ptr(a) as usize),
-        Type::App(a, _) => Some(TypArc::as_ptr(a) as usize),
-        Type::Abstract { params, .. } => Some(params.as_ptr() as usize),
-        Type::TVar(tv) => Some(tv.cell_addr()),
-        Type::Rigid(r) => Some(r.slot_addr()),
-        Type::Scheme(sr) => Some(sr.slot_addr()),
-        Type::Settled(s) => Some(s.addr()),
-        Type::Bottom
-        | Type::Any
-        | Type::Primitive(_)
-        | Type::Param(_)
-        | Type::Local(_)
-        | Type::Hole
-        | Type::Bound(_) => None,
-    }
-}
-
 fn find_typedef<'a>(
     env: &'a Env,
     r: &std::sync::Arc<ResolvedRef>,
@@ -538,29 +511,31 @@ fn describe_def(env: &Env, name: &ModPath, scope: &ModPath) -> CompactString {
 /// Note telling apart two same-named definitions at the same position in `t0`
 /// and `t1`, when both sides would otherwise print alike.
 fn same_name_apart_note(env: &Env, t0: &Type, t1: &Type) -> Option<CompactString> {
-    fn walk(
-        env: &Env,
-        t0: &Type,
-        t1: &Type,
-        seen: &mut AHashSet<(usize, usize)>,
-    ) -> Option<CompactString> {
+    struct Seen {
+        pairs: PinnedPairSet,
+        tvars: LPooled<AHashSet<(usize, Option<NodeKey>, bool)>>,
+        pinned: PinnedNodeSet,
+    }
+    fn walk(env: &Env, t0: &Type, t1: &Type, seen: &mut Seen) -> Option<CompactString> {
         ensure_sufficient(|| match (t0, t1) {
             (Type::TVar(tv), _) => {
                 if let Some(b) = tv.binding() {
                     return walk(env, &b, t1, seen);
                 }
-                if !seen.insert((tv.cell_addr(), type_addr(t1).unwrap_or(0))) {
+                if !seen.tvars.insert((tv.cell_addr(), t1.node_key(), false)) {
                     return None;
                 }
+                seen.pinned.pin(t1);
                 tv.cell_lower().iter().find_map(|l| walk(env, l, t1, seen))
             }
             (_, Type::TVar(tv)) => {
                 if let Some(b) = tv.binding() {
                     return walk(env, t0, &b, seen);
                 }
-                if !seen.insert((type_addr(t0).unwrap_or(0), tv.cell_addr())) {
+                if !seen.tvars.insert((tv.cell_addr(), t0.node_key(), true)) {
                     return None;
                 }
+                seen.pinned.pin(t0);
                 tv.cell_lower().iter().find_map(|l| walk(env, t0, l, seen))
             }
             (Type::Ref(r0), Type::Ref(r1)) if r0.name == r1.name => {
@@ -625,9 +600,7 @@ fn same_name_apart_note(env: &Env, t0: &Type, t1: &Type) -> Option<CompactString
                 None
             }
             _ => {
-                if let (Some(a), Some(b)) = (type_addr(t0), type_addr(t1))
-                    && !seen.insert((a, b))
-                {
+                if !seen.pairs.visit_nodes(t0, t1) {
                     return None;
                 }
                 let mut c0: LPooled<Vec<Type>> = LPooled::take();
@@ -638,7 +611,12 @@ fn same_name_apart_note(env: &Env, t0: &Type, t1: &Type) -> Option<CompactString
             }
         })
     }
-    walk(env, t0, t1, &mut LPooled::take())
+    let mut seen = Seen {
+        pairs: PinnedPairSet::new(),
+        tvars: LPooled::take(),
+        pinned: PinnedNodeSet::new(),
+    };
+    walk(env, t0, t1, &mut seen)
 }
 
 /// Format a [`SealedSink`] refusal naming the nearest captured binding holding
@@ -800,7 +778,11 @@ fn reaches_in_data(env: &Env, t: &Type, targets: &AHashSet<usize>) -> bool {
         t: &Type,
         targets: &AHashSet<usize>,
         seen_cells: &mut AHashSet<usize>,
-        seen_nodes: &mut AHashSet<usize>,
+        seen_nodes: &mut PinnedNodeSet,
+        seen_refs: &mut AHashMap<
+            crate::typ::TypeDefId,
+            SmallVec<[crate::TypSlice<Type>; 1]>,
+        >,
         expanding: &mut SmallVec<[crate::typ::TypeDefId; 4]>,
     ) -> bool {
         ensure_sufficient(|| match t {
@@ -815,28 +797,55 @@ fn reaches_in_data(env: &Env, t: &Type, targets: &AHashSet<usize>) -> bool {
                 let above = tv.cell_above();
                 let lower = tv.cell_lower();
                 bound.iter().chain(above.iter()).chain(lower.iter()).any(|inner| {
-                    walk(env, inner, targets, seen_cells, seen_nodes, expanding)
+                    walk(
+                        env, inner, targets, seen_cells, seen_nodes, seen_refs, expanding,
+                    )
                 })
             }
             Type::Fn(_) => false,
-            t if t.shared_identity().is_some_and(|n| !seen_nodes.insert(n)) => false,
-            Type::Ref(tr) => match t.lookup_ref_probe(env) {
-                Some((key, whole)) if !expanding.contains(&key) => {
-                    expanding.push(key);
-                    let hit =
-                        walk(env, &whole, targets, seen_cells, seen_nodes, expanding);
-                    expanding.pop();
-                    hit
+            t if !seen_nodes.visit_node(t) => false,
+            Type::Ref(tr) => match tr.def_key_peek(env) {
+                Some(key) if !expanding.contains(&key) => {
+                    let applied = seen_refs.entry(key).or_default();
+                    let seen = applied.iter().any(|ps| {
+                        ps.len() == tr.params.len()
+                            && ps
+                                .iter()
+                                .zip(tr.params.iter())
+                                .all(|(a, b)| crate::typ::strictly_identical(a, b))
+                    });
+                    if seen {
+                        return false;
+                    }
+                    applied.push(tr.params.clone());
+                    match t.lookup_ref_probe(env) {
+                        Some((_, whole)) => {
+                            expanding.push(key);
+                            let hit = walk(
+                                env, &whole, targets, seen_cells, seen_nodes, seen_refs,
+                                expanding,
+                            );
+                            expanding.pop();
+                            hit
+                        }
+                        None => tr.params.iter().any(|p| {
+                            walk(
+                                env, p, targets, seen_cells, seen_nodes, seen_refs,
+                                expanding,
+                            )
+                        }),
+                    }
                 }
-                _ => tr
-                    .params
-                    .iter()
-                    .any(|p| walk(env, p, targets, seen_cells, seen_nodes, expanding)),
+                _ => tr.params.iter().any(|p| {
+                    walk(env, p, targets, seen_cells, seen_nodes, seen_refs, expanding)
+                }),
             },
             t => {
                 let mut hit = false;
                 t.for_each_child(&mut |c| {
-                    hit |= walk(env, c, targets, seen_cells, seen_nodes, expanding);
+                    hit |= walk(
+                        env, c, targets, seen_cells, seen_nodes, seen_refs, expanding,
+                    );
                 });
                 hit
             }
@@ -847,6 +856,7 @@ fn reaches_in_data(env: &Env, t: &Type, targets: &AHashSet<usize>) -> bool {
         t,
         targets,
         &mut LPooled::take(),
+        &mut PinnedNodeSet::new(),
         &mut LPooled::take(),
         &mut SmallVec::new(),
     )
@@ -1224,18 +1234,18 @@ fn check_interface_names(
                 }
             }
             if t.has_scheme() {
-                let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+                let mut seen = PinnedNodeSet::new();
                 fn check_scheme_bounds(
                     view: &Env,
                     t: &Type,
-                    seen: &mut AHashSet<usize>,
+                    seen: &mut PinnedNodeSet,
                 ) -> Result<()> {
                     if t.is_tvar_free() {
                         return Ok(());
                     }
                     match t {
                         Type::Scheme(sr) => {
-                            if seen.insert(sr.slot_addr()) {
+                            if seen.insert_id(sr.slot_addr()) {
                                 for c in sr.bounds().iter() {
                                     c.check_bound(view)?;
                                     check_scheme_bounds(view, c, seen)?;
@@ -1243,7 +1253,7 @@ fn check_interface_names(
                             }
                             Ok(())
                         }
-                        t if type_addr(t).is_some_and(|a| !seen.insert(a)) => Ok(()),
+                        t if !seen.visit_node(t) => Ok(()),
                         t => {
                             let mut err = Ok(());
                             t.for_each_child(&mut |c| {
@@ -1906,12 +1916,10 @@ pub(super) fn shadowed_declared_val_note(
         t: &Type,
         lhs: &str,
         rhs: &str,
-        seen: &mut AHashSet<usize>,
+        seen: &mut PinnedNodeSet,
     ) -> Option<CompactString> {
         ensure_sufficient(|| {
-            if let Some(addr) = type_addr(t)
-                && !seen.insert(addr)
-            {
+            if !seen.visit_node(t) {
                 return None;
             }
             if let Type::Ref(r) = t {
@@ -1940,7 +1948,7 @@ pub(super) fn shadowed_declared_val_note(
             found
         })
     }
-    let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+    let mut seen = PinnedNodeSet::new();
     for (name, decl_typ) in declared_vals.values() {
         if full.contains(&*format_compact!("val {name} is declared"))
             && let Some(note) = walk(body_env, decl_typ, lhs, rhs, &mut seen)
@@ -1960,13 +1968,11 @@ fn seed_body_refs(
     body_env: &Env,
     check_env: &Env,
     t: &Type,
-    seen_nodes: &mut AHashSet<usize>,
+    seen_nodes: &mut PinnedNodeSet,
     seen_cells: &mut AHashSet<usize>,
 ) {
     ensure_sufficient(|| {
-        if let Some(addr) = type_addr(t)
-            && !seen_nodes.insert(addr)
-        {
+        if !seen_nodes.visit_node(t) {
             return;
         }
         match t {
@@ -2037,7 +2043,7 @@ pub(super) fn seed_module_body_refs(
     sig_binds: &Map<CompactString, BindId>,
     nodes: &[Node],
 ) {
-    let mut seen_nodes: LPooled<AHashSet<usize>> = LPooled::take();
+    let mut seen_nodes = PinnedNodeSet::new();
     let mut seen_cells: LPooled<AHashSet<usize>> = LPooled::take();
     for n in nodes.iter() {
         seed_body_refs(body_env, check_env, n.typ(), &mut seen_nodes, &mut seen_cells);

@@ -5,13 +5,12 @@ use super::{
     task::{Fresh, StandingEnds},
 };
 use crate::{
-    AddrMap, AddrSet,
+    AddrSet,
     env::Env,
     stack::ensure_sufficient,
     typ::{
-        NodeKey, NodePairs, RigidRef, Type,
+        NodeKey, NodePairs, PinnedNodeMap, PinnedNodeSet, PinnedPairSet, RigidRef, Type,
         mismatch::{find_open_cell, rigid_admits},
-        node_addr,
     },
 };
 use ahash::{AHashMap, AHashSet};
@@ -633,17 +632,17 @@ impl Type {
         members: &[Type],
         walk: &mut Narrowing,
     ) -> Result<()> {
-        fn open(t: &Type, seen: &mut AddrSet, out: &mut SmallVec<[TVar; 8]>) {
+        fn open(t: &Type, seen: &mut PinnedNodeSet, out: &mut SmallVec<[TVar; 8]>) {
             ensure_sufficient(|| match t {
                 Type::TVar(tv) => {
-                    if seen.insert(tv.cell_addr()) {
+                    if seen.insert_id(tv.cell_addr()) {
                         match tv.binding() {
                             Some(b) => open(&b, seen, out),
                             None => out.push(tv.clone()),
                         }
                     }
                 }
-                t if node_addr(t).is_some_and(|n| !seen.insert(n)) => (),
+                t if !seen.visit_part(t) => (),
                 t => t.for_each_child(&mut |c| open(c, seen, out)),
             })
         }
@@ -706,7 +705,7 @@ impl Type {
             env: &Env,
             m: &Type,
             alt: &Type,
-            seen: &mut AddrSet,
+            seen: &mut PinnedNodeSet,
             known: &mut AHashMap<usize, TVar>,
         ) -> Result<()> {
             ensure_sufficient(|| {
@@ -723,7 +722,7 @@ impl Type {
                     return Ok(());
                 }
                 let Some(p) = alt.deref_cloned() else { return Ok(()) };
-                if node_addr(&p).is_some_and(|n| !seen.insert(n)) {
+                if !seen.visit_part(&p) {
                     return Ok(());
                 }
                 let Some(shape) = m.shape_under(env, &p)? else { return Ok(()) };
@@ -740,7 +739,7 @@ impl Type {
             })
         }
         let mut cells: SmallVec<[TVar; 8]> = SmallVec::new();
-        open(self, &mut LPooled::take(), &mut cells);
+        open(self, &mut PinnedNodeSet::new(), &mut cells);
         let mut parts: SmallVec<[Option<SmallVec<[(usize, Type); 4]>>; 8]> =
             cells.iter().map(|_| Some(SmallVec::new())).collect();
         let mut ends: SmallVec<[TVar; 8]> = SmallVec::new();
@@ -772,10 +771,10 @@ impl Type {
                 let orig_alt =
                     if orig_alts.len() == alts.len() { &orig_alts[alt_at] } else { alt };
                 let mut known: LPooled<AHashMap<usize, TVar>> = LPooled::take();
-                own_parts(env, m, alt, &mut LPooled::take(), &mut known)?;
+                own_parts(env, m, alt, &mut PinnedNodeSet::new(), &mut known)?;
                 // an open cell is copied before the vars that forward to it,
                 // which then name its copy: no chain of links is copied
-                open(alt, &mut LPooled::take(), &mut ends);
+                open(alt, &mut PinnedNodeSet::new(), &mut ends);
                 for e in ends.drain(..) {
                     let _ = Type::TVar(e).reset_tvars_int(&mut known, Fresh::Copy);
                 }
@@ -905,7 +904,7 @@ pub(super) fn fresh_image(
         walk: &'a mut Narrowing,
         cell_map: LPooled<AHashMap<usize, usize>>,
         pred_seen: LPooled<AddrSet>,
-        visited: LPooled<AHashSet<(NodeKey, NodeKey)>>,
+        visited: PinnedPairSet,
         orig_cells: &'a mut SmallVec<[usize; 4]>,
         pred_cells: &'a mut SmallVec<[TVar; 4]>,
     }
@@ -915,7 +914,7 @@ pub(super) fn fresh_image(
                 if ok == pk && !m.walk.open(o) {
                     return true;
                 }
-                if !m.visited.insert((ok, pk)) {
+                if !m.visited.visit_nodes(o, p) {
                     return true;
                 }
             }
@@ -1009,7 +1008,7 @@ pub(super) fn fresh_image(
         walk,
         cell_map: LPooled::take(),
         pred_seen: LPooled::take(),
-        visited: LPooled::take(),
+        visited: PinnedPairSet::new(),
         orig_cells,
         pred_cells,
     };
@@ -1025,8 +1024,7 @@ pub(super) struct Narrowing {
     refs: crate::typ::RefHist<AHashMap<crate::typ::RefPair, usize>>,
     /// Whether each shared node reaches an open cell ([`Self::open`]), the
     /// node held so its address is not recycled under its key.
-    open_nodes: crate::typ::Lazy<AddrMap<bool>>,
-    open_pins: crate::typ::Lazy<Vec<crate::typ::Held>>,
+    open_nodes: PinnedNodeMap<bool>,
     held: NodePairs,
     failed: NodePairs,
     /// Outcomes of closed scrutinees narrowed against copies of an original
@@ -1047,8 +1045,7 @@ impl Narrowing {
     pub(super) fn new() -> Self {
         Narrowing {
             refs: crate::typ::RefHist::new(),
-            open_nodes: crate::typ::Lazy::new(),
-            open_pins: crate::typ::Lazy::new(),
+            open_nodes: PinnedNodeMap::new(),
             held: NodePairs::default(),
             failed: NodePairs::default(),
             outcomes: crate::typ::Lazy::new(),
@@ -1074,15 +1071,11 @@ impl Narrowing {
     /// narrowing a node that reaches none stays so (cells only bind).
     fn open(&mut self, t: &Type) -> bool {
         ensure_sufficient(|| {
-            let key = t.shared_identity();
-            if let Some(k) = key {
-                if let Some(o) = self.open_nodes.get().and_then(|m| m.get(&k)) {
-                    return *o;
-                }
-                self.open_pins.get_mut().push(crate::typ::Held::of(t));
-                // a binding that reaches its own cell is open
-                self.open_nodes.get_mut().insert(k, true);
+            if let Some(&o) = self.open_nodes.get_node(t) {
+                return o;
             }
+            // a binding that reaches its own cell is open
+            self.open_nodes.insert_node(t, true);
             let open = match t {
                 Type::TVar(tv) if tv.ground_now() => false,
                 Type::TVar(tv) => match tv.binding() {
@@ -1096,9 +1089,7 @@ impl Narrowing {
                     }) == ControlFlow::Break(())
                 }
             };
-            if let Some(k) = key {
-                self.open_nodes.get_mut().insert(k, open);
-            }
+            self.open_nodes.insert_node(t, open);
             open
         })
     }

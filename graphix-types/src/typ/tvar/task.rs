@@ -7,9 +7,9 @@ use super::{
 };
 use crate::{
     stack::ensure_sufficient,
-    typ::{Type, node_addr, setops::union_identical},
+    typ::{PinnedKeySet, PinnedNodeMap, Type, setops::union_identical},
 };
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::mem;
@@ -237,14 +237,13 @@ pub(in crate::typ) trait Forwards {
 
 /// The composites of a type already lowered ([`lower_in`]), each with the
 /// depth it was lowered to.
-pub(in crate::typ) type Lowered = LPooled<AHashSet<(usize, u32)>>;
+pub(in crate::typ) type Lowered = PinnedKeySet<u32>;
 
-/// What a walk rebuilds once, by address: each shared composite and each
-/// bound cell's binding (a cell's address is another allocation, so the
-/// two share the map); and the chain ends of its forwarding cells.
+/// What a walk rebuilds once, by [`NodeKey`]: each shared composite and each
+/// bound cell's binding, and the chain ends of its forwarding cells.
 #[derive(Default)]
 pub(in crate::typ) struct CopyMemo {
-    pub(super) built: LPooled<AHashMap<usize, Option<Type>>>,
+    pub(super) built: PinnedNodeMap<Option<Type>>,
     ends: ChainEnds,
     lowered: Option<Lowered>,
 }
@@ -255,7 +254,7 @@ impl Forwards for CopyMemo {
     }
 
     fn lowered(&mut self) -> &mut Lowered {
-        self.lowered.get_or_insert_with(LPooled::take)
+        self.lowered.get_or_insert_with(Lowered::new)
     }
 }
 
@@ -265,12 +264,14 @@ pub(super) fn once(
     memo: &mut CopyMemo,
     rebuild: impl FnOnce(&mut CopyMemo) -> Option<Type>,
 ) -> Option<Type> {
-    let Some(n) = node_addr(t) else { return rebuild(memo) };
-    if let Some(r) = memo.built.get(&n) {
+    let Some(k) = t.part_key() else {
+        return rebuild(memo);
+    };
+    if let Some(r) = memo.built.get_key(k) {
         return r.clone();
     }
     let r = rebuild(memo);
-    memo.built.insert(n, r.clone());
+    memo.built.insert_part_key(k, t, r.clone());
     r
 }
 
@@ -283,7 +284,7 @@ pub(in crate::typ) fn lower(t: &Type, level: Level) {
     if t.is_tvar_free() || level.is_generic() {
         return;
     }
-    lower_in(t, level, &mut LPooled::take())
+    lower_in(t, level, &mut Lowered::new())
 }
 
 /// [`lower`], skipping the composites `seen` holds lowered to `level`'s
@@ -297,7 +298,7 @@ pub(super) fn lower_in(t: &Type, level: Level, seen: &mut Lowered) {
         ensure_sufficient(|| match t {
             Type::TVar(tv) if tv.level() != Level::Generic => tv.claim(level),
             Type::TVar(_) => (),
-            t if node_addr(t).is_some_and(|n| !seen.insert((n, level.depth()))) => (),
+            t if !seen.visit_part(t, level.depth()) => (),
             t => t.for_each_child(&mut |c| go(c, level, seen)),
         })
     }

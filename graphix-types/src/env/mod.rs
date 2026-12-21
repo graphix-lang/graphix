@@ -23,14 +23,14 @@ pub use typedefs::{AppliedLate, BlockType, BlockTypes, TypeDef, scope_params};
 pub(crate) use typedefs::{BlockHit, is_block_scope};
 
 use crate::{
-    AddrSet, BindId, SourcePosition,
+    BindId, SourcePosition,
     expr::{ModPath, Origin, Source},
     ide::{IdeMode, WarningRecord},
     mod_root,
     tracked::{TrackedMap, TrackedSet},
     typ::{AbstractId, ResolvedRef, TraitId, Type},
 };
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
 use arcstr::ArcStr;
 use compact_str::{CompactString, format_compact};
 use netidx_core::path::Path;
@@ -356,9 +356,9 @@ impl Env {
         static CORE: std::sync::LazyLock<ModPath> =
             std::sync::LazyLock::new(|| ModPath::from(["core"]));
         let td = self.lexical.typedefs.get(&*CORE)?.get("ErrChain")?;
-        let mut seen: LPooled<AddrSet> = LPooled::take();
+        let mut seen = crate::typ::PinnedNodeSet::new();
         td.def.typ().seed_refs_seen(self, &mut seen);
-        let mut cells: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut cells = crate::typ::PinnedNodeSet::new();
         let mut defs: LPooled<AHashMap<usize, std::sync::Arc<ResolvedRef>>> =
             LPooled::take();
         td.def.typ().named_defs(&mut cells, &mut defs);

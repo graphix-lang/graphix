@@ -134,7 +134,7 @@ pub fn params_key_for(params: &[Type]) -> ParamsKey {
         return EMPTY_PARAMS_KEY.clone();
     }
     let key = crate::typ::regular::key(params);
-    let mut cells: LPooled<ahash::AHashSet<usize>> = LPooled::take();
+    let mut cells = crate::typ::PinnedNodeSet::new();
     let mut defs: LPooled<ahash::AHashMap<usize, sync::Arc<ResolvedRef>>> =
         LPooled::take();
     for p in params {

@@ -3,7 +3,8 @@ use crate::{
     expr::WrittenAt,
     stack::ensure_sufficient,
     typ::{
-        AbstractId, Mutability, NodeKey, SchemeGraph, SchemeRemapMap, TVar, Type,
+        AbstractId, Mutability, NodeKey, PinnedNodeMap, SchemeGraph, SchemeRemapMap,
+        TVar, Type,
         setops::{
             Alternatives, Collapsing, strictly_identical, union_collapses,
             written_identical,
@@ -139,7 +140,7 @@ pub(super) struct ResolveTvarsCx {
     done: LPooled<AddrMap<Type>>,
     fresh: LPooled<AddrMap<TVar>>,
     in_progress: LPooled<AddrSet>,
-    memo: LPooled<AHashMap<NodeKey, Option<Type>>>,
+    memo: PinnedNodeMap<Option<Type>>,
     /// An open cell's copy keeps its predicate conjuncts (`Concrete`,
     /// `Function`), which name no cell.
     predicates: bool,
@@ -164,7 +165,7 @@ impl ResolveTvarsCx {
             done: LPooled::take(),
             fresh: LPooled::take(),
             in_progress: LPooled::take(),
-            memo: LPooled::take(),
+            memo: PinnedNodeMap::new(),
             predicates: false,
             bounded: false,
             demanded_bottom: false,
@@ -577,10 +578,7 @@ impl Type {
     }
 
     fn resolve_tvars_seen(&self, cx: &mut ResolveTvarsCx) -> Option<Self> {
-        let key = self.part_key();
-        if let Some(k) = key
-            && let Some(r) = cx.memo.get(&k)
-        {
+        if let Some(r) = cx.memo.get_part(self) {
             return r.clone();
         }
         #[cfg(test)]
@@ -676,9 +674,7 @@ impl Type {
             }
             t => t.cow_children(&mut |c| c.resolve_tvars_seen_int(cx)),
         };
-        if let Some(k) = key {
-            cx.memo.insert(k, r.clone());
-        }
+        cx.memo.insert_part(self, r.clone());
         r
     }
 

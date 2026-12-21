@@ -5,14 +5,15 @@ use super::{
     arena::{self, CellId, InferCell},
 };
 use crate::{
-    AddrMap, AddrSet,
     stack::ensure_sufficient,
-    typ::{DefaultType, FnArgKind, Mutability, Type, node_addr},
+    typ::{
+        DefaultType, FnArgKind, Mutability, NodeKey, PinnedKeySet, PinnedNodeMap,
+        PinnedNodeSet, Type,
+    },
 };
-use ahash::AHashSet;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
-use std::{collections::hash_map::Entry, ops::ControlFlow};
+use std::ops::ControlFlow;
 
 /// Whether no open cell is reachable from `t` through the bindings,
 /// constraints and lower bounds [`would_cycle_tv`] walks: then `t`
@@ -22,16 +23,14 @@ use std::{collections::hash_map::Entry, ops::ControlFlow};
 fn reaches_no_open_cell(
     t: &Type,
     epoch: u64,
-    seen: &mut AddrSet,
+    seen: &mut PinnedNodeSet,
     walked: &mut Vec<CellId>,
 ) -> bool {
     if t.is_tvar_free() {
         return true;
     }
     ensure_sufficient(|| {
-        if let Some(node) = node_addr(t)
-            && !seen.insert(node)
-        {
+        if !seen.visit_part(t) {
             return true;
         }
         match t {
@@ -47,7 +46,7 @@ fn reaches_no_open_cell(
             }
             Type::TVar(tv) => {
                 let addr = tv.cell_addr();
-                if !seen.insert(addr) {
+                if !seen.insert_id(addr) {
                     return true;
                 }
                 let (binding, cons, below) = match tv.peek(|c| match &c.binding {
@@ -107,13 +106,11 @@ pub(in crate::typ) fn would_cycle_tv(tv: &TVar, t: &Type) -> bool {
 /// Whether every cell `t` holds, read through its structure but not into
 /// a cell, is bound and proved ground at `epoch`; a node in `seen` was
 /// read already.
-fn parts_ground(t: &Type, epoch: u64, seen: &mut AddrSet) -> bool {
+fn parts_ground(t: &Type, epoch: u64, seen: &mut PinnedNodeSet) -> bool {
     if t.is_tvar_free() {
         return true;
     }
-    if let Some(node) = node_addr(t)
-        && !seen.insert(node)
-    {
+    if !seen.visit_part(t) {
         return true;
     }
     ensure_sufficient(|| match t {
@@ -147,7 +144,7 @@ pub(crate) fn prove_ground_by_parts(v: &TVar) {
     }) else {
         return;
     };
-    let mut seen = LPooled::take();
+    let mut seen = PinnedNodeSet::new();
     let ground = parts_ground(&binding, epoch, &mut seen)
         && cons.iter().chain(below.iter()).all(|t| parts_ground(t, epoch, &mut seen));
     if ground {
@@ -161,7 +158,7 @@ pub(in crate::typ) fn would_cycle_open_tv(tv: &TVar, t: &Type) -> bool {
     }
     let epoch = arena::ground_epoch();
     let mut walked: LPooled<Vec<CellId>> = LPooled::take();
-    if reaches_no_open_cell(t, epoch, &mut LPooled::take(), &mut walked) {
+    if reaches_no_open_cell(t, epoch, &mut PinnedNodeSet::new(), &mut walked) {
         arena::mark_ground(&walked, epoch);
         return false;
     }
@@ -239,17 +236,17 @@ pub(in crate::typ) fn cycle_toward_tv(
 enum Visits {
     /// Each node and cell once, by its place on the walk's path, numbering
     /// the cells the walk leaves.
-    Once(LPooled<AddrMap<u32>>, Numbering),
+    Once(PinnedNodeMap<u32>, Numbering),
     /// Each node and cell once per direction and per being under a
     /// constructor: a visit in one state may reach the cell only in
     /// another.
-    PerState(LPooled<AHashSet<(usize, u8)>>),
+    PerState(PinnedKeySet<u8>),
 }
 
 /// Single-threaded reachability numbering state for one untracked cycle walk.
 struct Numbering {
     target_n: Option<u64>,
-    path: SmallVec<[usize; 16]>,
+    path: SmallVec<[NodeKey; 16]>,
     walked: SmallVec<[CellId; 8]>,
     met_standing: bool,
     ordered: bool,
@@ -286,8 +283,8 @@ struct CycleWalk {
 impl CycleWalk {
     fn new(target: &CellId, track: bool) -> Self {
         let visits = match track {
-            false => Visits::Once(LPooled::take(), Numbering::toward(target)),
-            true => Visits::PerState(LPooled::take()),
+            false => Visits::Once(PinnedNodeMap::new(), Numbering::toward(target)),
+            true => Visits::PerState(PinnedKeySet::new()),
         };
         Self { addr: target.addr(), visits, bare: false }
     }
@@ -296,22 +293,51 @@ impl CycleWalk {
         matches!(self.visits, Visits::PerState(_))
     }
 
-    fn visit(&mut self, key: usize, toward: Toward, under: bool) -> bool {
+    fn visit_id(&mut self, key: usize, toward: Toward, under: bool) -> bool {
         match &mut self.visits {
-            Visits::Once(seen, numbering) => match seen.entry(key) {
-                Entry::Vacant(e) => {
-                    e.insert(numbering.path.len() as u32);
-                    numbering.path.push(key);
-                    true
-                }
-                Entry::Occupied(e) => {
-                    if numbering.path.get(*e.get() as usize) == Some(&key) {
-                        numbering.ordered = false
+            Visits::Once(seen, numbering) => {
+                match seen.try_insert_id(key, numbering.path.len() as u32) {
+                    None => {
+                        numbering.path.push((key, 0));
+                        true
                     }
-                    false
+                    Some(&idx) => {
+                        if numbering.path.get(idx as usize) == Some(&(key, 0)) {
+                            numbering.ordered = false
+                        }
+                        false
+                    }
                 }
-            },
-            Visits::PerState(seen) => seen.insert((key, toward as u8 * 2 + under as u8)),
+            }
+            Visits::PerState(seen) => seen.insert_id(key, toward as u8 * 2 + under as u8),
+        }
+    }
+
+    fn visit_part_key(
+        &mut self,
+        k: NodeKey,
+        t: &Type,
+        toward: Toward,
+        under: bool,
+    ) -> bool {
+        match &mut self.visits {
+            Visits::Once(seen, numbering) => {
+                match seen.try_insert_part_key(k, t, numbering.path.len() as u32) {
+                    None => {
+                        numbering.path.push(k);
+                        true
+                    }
+                    Some(&idx) => {
+                        if numbering.path.get(idx as usize) == Some(&k) {
+                            numbering.ordered = false
+                        }
+                        false
+                    }
+                }
+            }
+            Visits::PerState(seen) => {
+                seen.visit_part_key(k, t, toward as u8 * 2 + under as u8)
+            }
         }
     }
 
@@ -326,14 +352,14 @@ impl CycleWalk {
             return ControlFlow::Continue(());
         }
         ensure_sufficient(|| {
-            let node = node_addr(t);
-            if let Some(node) = node
-                && !self.visit(node, toward, under)
+            let key = t.part_key();
+            if let Some(k) = key
+                && !self.visit_part_key(k, t, toward, under)
             {
                 return ControlFlow::Continue(());
             }
             self.parts(t, toward, under)?;
-            if node.is_some() {
+            if key.is_some() {
                 self.leave()
             }
             ControlFlow::Continue(())
@@ -364,7 +390,7 @@ impl CycleWalk {
             }
             Type::Scheme(sr) => {
                 let addr = sr.slot_addr();
-                if !self.visit(addr, toward, under) {
+                if !self.visit_id(addr, toward, under) {
                     return ControlFlow::Continue(());
                 }
                 if sr.has_external_vars() {
@@ -379,7 +405,7 @@ impl CycleWalk {
                         }
                     }
                     if matches!(toward, Toward::Any) {
-                        if self.visit(sr.graph.graph_addr(), Toward::Any, under) {
+                        if self.visit_id(sr.graph.graph_addr(), Toward::Any, under) {
                             let mut hit = ControlFlow::Continue(());
                             sr.graph.for_each_external(&mut |ext| {
                                 if hit.is_continue() {
@@ -429,7 +455,7 @@ impl CycleWalk {
             self.bare = true;
             return ControlFlow::Continue(());
         }
-        if !self.visit(cell_addr, toward, under) {
+        if !self.visit_id(cell_addr, toward, under) {
             return ControlFlow::Continue(());
         }
         #[cfg(test)]

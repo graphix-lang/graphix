@@ -15,11 +15,13 @@
 //! is applied stays as written and counts as a constructor.
 
 use crate::{
-    AddrSet, TypArc,
+    TypArc,
     env::Env,
     expr::ModPath,
     stack::ensure_sufficient,
-    typ::{AbstractId, AppKey, Peeked, ResolvedRef, Type, TypeDefId, TypeRef, node_addr},
+    typ::{
+        AbstractId, AppKey, Peeked, PinnedNodeSet, ResolvedRef, Type, TypeDefId, TypeRef,
+    },
 };
 use ahash::{AHashMap, AHashSet};
 use arcstr::ArcStr;
@@ -542,7 +544,7 @@ fn cyclic_param_bound(env: &Env, def: &DefRef) -> Option<Result<ArcStr, ()>> {
         target_def: TypeDefId,
         target_abs: Option<AbstractId>,
         seen_defs: LPooled<AHashSet<Key>>,
-        seen_nodes: LPooled<AddrSet>,
+        seen_nodes: PinnedNodeSet,
         unknown: bool,
     }
     impl Walk<'_> {
@@ -603,9 +605,7 @@ fn cyclic_param_bound(env: &Env, def: &DefRef) -> Option<Result<ArcStr, ()>> {
                     false
                 }
                 t => {
-                    if let Some(n) = node_addr(t)
-                        && !self.seen_nodes.insert(n)
-                    {
+                    if !self.seen_nodes.visit_part(t) {
                         return false;
                     }
                     let mut found = false;
@@ -631,7 +631,7 @@ fn cyclic_param_bound(env: &Env, def: &DefRef) -> Option<Result<ArcStr, ()>> {
             target_def: def.def_key(),
             target_abs,
             seen_defs: LPooled::take(),
-            seen_nodes: LPooled::take(),
+            seen_nodes: PinnedNodeSet::new(),
             unknown: false,
         };
         if walk.reaches(bound) {

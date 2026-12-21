@@ -14,7 +14,7 @@
 use crate::{
     TypSlice,
     env::Env,
-    typ::{AbstractId, Typ, Type, TypeDefId},
+    typ::{AbstractId, PinnedKeySet, Typ, Type, TypeDefId},
 };
 use ahash::{AHashMap, AHashSet};
 use arcstr::ArcStr;
@@ -162,11 +162,8 @@ struct Walk<'a> {
     /// a `from_value` reads, and its arguments.
     seen: LPooled<AHashSet<(Named, bool, super::DefSlice)>>,
     /// Structural nodes already walked cleanly under the current `read_by`
-    /// mode, keyed by node address so shared DAGs are walked once.
-    walked: LPooled<AHashSet<(usize, bool)>>,
-    /// Expanded bodies kept alive for the duration of the walk so addresses
-    /// in `walked` are never reused.
-    built: LPooled<Vec<Type>>,
+    /// mode, keyed by [`NodeKey`] and pinning each visited node.
+    walked: PinnedKeySet<bool>,
     /// In an unsealed generic body, defer an untagged rigid variable beside
     /// tagged union members to each call site instead of refusing early.
     defer_rigid_untagged: bool,
@@ -178,8 +175,7 @@ impl<'a> Walk<'a> {
             env,
             read_by: None,
             seen: LPooled::take(),
-            walked: LPooled::take(),
-            built: LPooled::take(),
+            walked: PinnedKeySet::new(),
             defer_rigid_untagged: false,
         }
     }
@@ -205,7 +201,6 @@ impl<'a> Walk<'a> {
         }
         let outer = std::mem::replace(&mut self.read_by, read_by);
         let r = self.walk(&body);
-        self.built.push(body);
         self.read_by = outer;
         r
     }
@@ -245,18 +240,20 @@ impl<'a> Walk<'a> {
     fn walk(&mut self, t: &Type) -> Result<(), TextRefusal> {
         #[cfg(test)]
         WALK_STEPS.with(|n| n.set(n.get() + 1));
-        if let Some(addr) = match t {
-            Type::TVar(tv) => Some(tv.cell_addr()),
+        let fresh = match t {
+            Type::TVar(tv) => {
+                self.walked.insert_id(tv.cell_addr(), self.read_by.is_some())
+            }
             Type::Tuple(_)
             | Type::Struct(_)
             | Type::Array(_)
             | Type::List(_)
             | Type::Map(_)
-            | Type::Set(_) => super::node_addr(t),
-            Type::Variant(_, ts, _) if !ts.is_empty() => super::node_addr(t),
-            _ => None,
-        } && !self.walked.insert((addr, self.read_by.is_some()))
-        {
+            | Type::Set(_)
+            | Type::Variant(..) => self.walked.visit_part(t, self.read_by.is_some()),
+            _ => true,
+        };
+        if !fresh {
             return Ok(());
         }
         crate::stack::ensure_sufficient(|| match t {
@@ -505,18 +502,18 @@ impl<'a> Walk<'a> {
     /// The first `decimal` or `duration` reachable in values written from `t`
     /// (skipping abstract representations with a custom `Cast::to_value`).
     fn unsupported_toml_leaf(&mut self, t: &Type) -> Option<Typ> {
-        if let Some(addr) = match t {
-            Type::TVar(tv) => Some(tv.cell_addr()),
+        let fresh = match t {
+            Type::TVar(tv) => self.walked.insert_id(tv.cell_addr(), false),
             Type::Tuple(_)
             | Type::Struct(_)
             | Type::Array(_)
             | Type::List(_)
             | Type::Map(_)
-            | Type::Set(_) => super::node_addr(t),
-            Type::Variant(_, ts, _) if !ts.is_empty() => super::node_addr(t),
-            _ => None,
-        } && !self.walked.insert((addr, false))
-        {
+            | Type::Set(_)
+            | Type::Variant(..) => self.walked.visit_part(t, false),
+            _ => true,
+        };
+        if !fresh {
             return None;
         }
         crate::stack::ensure_sufficient(|| match t {
@@ -537,9 +534,7 @@ impl<'a> Walk<'a> {
                 )) {
                     return None;
                 }
-                let r = self.unsupported_toml_leaf(&body);
-                self.built.push(body);
-                r
+                self.unsupported_toml_leaf(&body)
             }
             Type::Primitive(p) => {
                 if p.contains(Typ::Decimal) {
@@ -579,12 +574,10 @@ impl<'a> Walk<'a> {
                     return None;
                 }
                 let body = rep.instantiate_with(params);
-                let r = self.unsupported_toml_leaf(&body);
-                self.built.push(body);
-                r
+                self.unsupported_toml_leaf(&body)
             }
             Type::Rigid(r) => {
-                if !self.walked.insert((r.slot_addr(), true)) {
+                if !self.walked.insert_id(r.slot_addr(), true) {
                     return None;
                 }
                 r.bounds().iter().find_map(|b| self.unsupported_toml_leaf(b))

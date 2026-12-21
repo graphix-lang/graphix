@@ -3,7 +3,7 @@ use super::{
     gate::capture_names,
 };
 use crate::{
-    AddrSet, BindId, CompileCtx, Node, NodeView, TypArc,
+    BindId, CompileCtx, Node, NodeView, TypArc,
     effects::LambdaFacts,
     env::{Env, Lexical},
     expr::{Arg, At, Expr, ExprId, ExprKind, LambdaBody, ModPath},
@@ -507,8 +507,8 @@ impl DefTable {
     fn seed_and_own(&mut self, def_env: &Lexical, checked: &Env, of: RowsOf) {
         let mut env = checked.clone();
         env.lexical = def_env.clone();
-        let mut seen: LPooled<AddrSet> = LPooled::take();
-        let mut cells: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut seen = crate::typ::PinnedNodeSet::new();
+        let mut cells = crate::typ::PinnedNodeSet::new();
         let mut defs: LPooled<AHashMap<usize, SArc<ResolvedRef>>> = LPooled::take();
         for r in self.typedefs.drain(..) {
             defs.insert(SArc::as_ptr(&r) as usize, r);
@@ -1169,7 +1169,7 @@ impl DefTable {
     }
 
     fn own_typedefs(&mut self) {
-        let mut cells: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut cells = crate::typ::PinnedNodeSet::new();
         let mut defs: LPooled<AHashMap<usize, SArc<ResolvedRef>>> = LPooled::take();
         for r in self.typedefs.drain(..) {
             defs.insert(SArc::as_ptr(&r) as usize, r);
@@ -1781,7 +1781,7 @@ impl InstanceTypes {
             let ground = (!own.is_empty()
                 && own.values().all(|v| !Type::TVar(v.clone()).has_unbound())
                 && {
-                    let mut cells: LPooled<AddrSet> = LPooled::take();
+                    let mut cells = crate::typ::PinnedNodeSet::new();
                     let mut traits = SmallVec::new();
                     Type::Fn(def.clone()).named_traits(&mut cells, &mut traits);
                     traits.is_empty()

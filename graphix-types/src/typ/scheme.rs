@@ -10,10 +10,9 @@
 //!   the enclosing `SchemeGraph` so `Arc<SchemeGraph>` is always a strict DAG).
 
 use super::{
-    Bound, DefaultType, FnType, Mutability, NodeKey, RIGID_LOCAL_BIT, RewriteMemo, TVar,
-    Type,
+    Bound, DefaultType, FnType, Mutability, NodeKey, PinnedKeySet, PinnedNodeSet,
+    RIGID_LOCAL_BIT, RewriteMemo, TVar, Type,
     bounds::{self, Arm, Left, Made, Template, Use},
-    node_addr,
     setops::strictly_identical,
     tvar::{AtLevel, Level},
 };
@@ -1085,18 +1084,11 @@ fn graph_external_flags(slots: &[SchemeSlot], left: &[SchemeLeft]) -> TypeFlags 
 
 /// Collect `Type::Local(idx)` indices in negative (input/invariant) positions of `t`.
 fn negative_locals(t: &Type, positive: bool, out: &mut Vec<u32>) {
-    fn go(
-        t: &Type,
-        positive: bool,
-        out: &mut Vec<u32>,
-        seen: &mut AHashSet<(usize, bool)>,
-    ) {
+    fn go(t: &Type, positive: bool, out: &mut Vec<u32>, seen: &mut PinnedKeySet<bool>) {
         if t.is_tvar_free() {
             return;
         }
-        if let Some(n) = node_addr(t)
-            && !seen.insert((n, positive))
-        {
+        if !seen.visit_part(t, positive) {
             return;
         }
         ensure_sufficient(|| match t {
@@ -1140,7 +1132,7 @@ fn negative_locals(t: &Type, positive: bool, out: &mut Vec<u32>) {
             t => t.for_each_child(&mut |c| go(c, positive, out, seen)),
         })
     }
-    go(t, positive, out, &mut LPooled::take())
+    go(t, positive, out, &mut PinnedKeySet::new())
 }
 
 /// Collect all `Type::Local(idx)` indices inside `t` and whether `t` also
@@ -1149,7 +1141,7 @@ fn locals_and_external(t: &Type, out: &mut Vec<u32>) -> bool {
     if t.is_tvar_free() {
         return false;
     }
-    fn go(t: &Type, out: &mut Vec<u32>, seen: &mut AHashSet<usize>, ext: &mut bool) {
+    fn go(t: &Type, out: &mut Vec<u32>, seen: &mut PinnedNodeSet, ext: &mut bool) {
         if t.is_tvar_free() {
             return;
         }
@@ -1157,7 +1149,7 @@ fn locals_and_external(t: &Type, out: &mut Vec<u32>) -> bool {
             Type::Local(idx) if *idx & RIGID_LOCAL_BIT == 0 => out.push(*idx),
             Type::Local(_) => *ext = true,
             Type::TVar(tv) => {
-                if !seen.insert(tv.cell_addr()) {
+                if !seen.insert_id(tv.cell_addr()) {
                     return;
                 }
                 match tv.binding() {
@@ -1168,23 +1160,23 @@ fn locals_and_external(t: &Type, out: &mut Vec<u32>) -> bool {
             Type::Rigid(_) | Type::Scheme(_) => *ext = true,
             Type::Param(_) => (),
             Type::Settled(s) => {
-                if seen.insert(s.addr()) {
+                if seen.visit_node(t) {
                     go(&s.typ, out, seen, ext);
                 }
             }
-            t if node_addr(t).is_some_and(|n| !seen.insert(n)) => (),
+            t if !seen.visit_part(t) => (),
             t => t.for_each_child(&mut |c| go(c, out, seen, ext)),
         })
     }
     let mut ext = false;
-    go(t, out, &mut LPooled::take(), &mut ext);
+    go(t, out, &mut PinnedNodeSet::new(), &mut ext);
     ext
 }
 
 /// Precompute `frozen_value` for each slot of a `SchemeGraph` (the exact same
 /// fixed-point decision as `Solving::copy_frozen`, computed once at seal/specialize
 /// time instead of on every instantiation).
-fn compute_frozen(slots: &mut [SchemeSlot], left: &[SchemeLeft]) {
+fn compute_frozen(slots: &mut [SchemeSlot], left: &mut Vec<SchemeLeft>) {
     let n = slots.len();
     if n == 0 {
         return;
@@ -1248,23 +1240,30 @@ fn compute_frozen(slots: &mut [SchemeSlot], left: &[SchemeLeft]) {
         }
         for &li in slot.left.iter() {
             let l = &left[li as usize];
-            if !matches!(l, SchemeLeft::Single(_)) {
-                barred[i] = true;
-                tmp.clear();
-                l.for_each_type_and_bind(
-                    &mut *tmp,
-                    &mut |tmp, t| {
-                        locals_and_external(t, tmp);
-                    },
-                    &mut |tmp, b| {
-                        if let SchemeBind::Local(k) = b {
-                            tmp.push(*k);
-                        }
-                    },
-                );
-                for &k in tmp.iter() {
-                    barred[k as usize] = true;
-                }
+            if matches!(l, SchemeLeft::Single(_)) {
+                continue;
+            }
+            if let SchemeLeft::Asked(t, preds, _) = l
+                && t.is_tvar_free()
+                && preds.iter().all(Type::is_tvar_free)
+            {
+                continue;
+            }
+            barred[i] = true;
+            tmp.clear();
+            l.for_each_type_and_bind(
+                &mut *tmp,
+                &mut |tmp, t| {
+                    locals_and_external(t, tmp);
+                },
+                &mut |tmp, b| {
+                    if let SchemeBind::Local(k) = b {
+                        tmp.push(*k);
+                    }
+                },
+            );
+            for &k in tmp.iter() {
+                barred[k as usize] = true;
             }
         }
     }
@@ -1276,12 +1275,9 @@ fn compute_frozen(slots: &mut [SchemeSlot], left: &[SchemeLeft]) {
             .bounds
             .iter()
             .any(|c| matches!(c, Type::Bound(Bound::Concrete | Bound::Function)));
-        let has_judged_bound =
-            slot.bounds.iter().any(|c| matches!(c, Type::Bound(_) | Type::Ref(_)));
         let open = !slot.from_solver
             || (!slot.name.starts_with('_') && !slot.copied)
             || barred[i]
-            || has_judged_bound
             || slot.uses.iter().any(|(u, met, _)| !closed_proj(u, *met))
             || slot.made
             || slot.demanded
@@ -1455,9 +1451,92 @@ fn compute_frozen(slots: &mut [SchemeSlot], left: &[SchemeLeft]) {
     }
     let mut memo: LPooled<Vec<Option<Option<Type>>>> = LPooled::take();
     memo.resize(n, None);
+    let mut checks: SmallVec<[(usize, Type, SmallVec<[Type; 1]>, ArcStr); 4]> =
+        SmallVec::new();
     for i in 0..n {
-        slots[i].frozen_value =
-            if in_set[i] { frozen_slot(i, slots, &in_set, &mut memo) } else { None };
+        if !in_set[i] {
+            continue;
+        }
+        let Some(fv) = frozen_slot(i, slots, &in_set, &mut memo) else {
+            continue;
+        };
+        if slots[i].bounds.iter().any(|c| matches!(c, Type::Bound(_) | Type::Ref(_))) {
+            let mut settled = true;
+            let mut preds: SmallVec<[Type; 1]> = SmallVec::new();
+            for c in slots[i].bounds.iter() {
+                if matches!(c, Type::Bound(_) | Type::Ref(_)) {
+                    let c =
+                        replace_locals_frozen(c, slots, &in_set, &mut memo, &mut settled)
+                            .unwrap_or_else(|| c.clone());
+                    let c = bounds::deep(&c);
+                    if !c.is_tvar_free() {
+                        settled = false;
+                        break;
+                    }
+                    preds.push(c);
+                }
+            }
+            if settled && !preds.is_empty() && fv.is_tvar_free() {
+                checks.push((i, fv.clone(), preds, slots[i].name.clone()));
+            } else if !settled {
+                let mut clear_stack: SmallVec<[usize; 8]> = SmallVec::from_iter([i]);
+                in_set[i] = false;
+                while let Some(u) = clear_stack.pop() {
+                    slots[u].frozen_value = None;
+                    for &v in adj[u].iter() {
+                        let vu = v as usize;
+                        if std::mem::replace(&mut in_set[vu], false) {
+                            clear_stack.push(vu);
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+        slots[i].frozen_value = Some(fv);
+    }
+    // Attach each frozen slot's predicate/trait check to every frozen slot in
+    // its connected component so instantiating any entry point judges it once.
+    if !checks.is_empty() {
+        let mut comp_seen: LPooled<Vec<u32>> = LPooled::take();
+        comp_seen.resize(n, 0);
+        let mut stack: SmallVec<[usize; 8]> = SmallVec::new();
+        for (gen_idx, (src, fv, preds, name)) in checks.into_iter().enumerate() {
+            let mark = (gen_idx + 1) as u32;
+            let li = left
+                .iter()
+                .position(|l| {
+                    matches!(
+                        l,
+                        SchemeLeft::Asked(lt, lpreds, _)
+                            if strictly_identical(lt, &fv)
+                                && lpreds.len() == preds.len()
+                                && lpreds
+                                    .iter()
+                                    .zip(preds.iter())
+                                    .all(|(a, b)| strictly_identical(a, b))
+                    )
+                })
+                .unwrap_or_else(|| {
+                    let idx = left.len();
+                    left.push(SchemeLeft::Asked(fv, preds, name));
+                    idx
+                }) as u32;
+            comp_seen[src] = mark;
+            stack.push(src);
+            while let Some(u) = stack.pop() {
+                if slots[u].frozen_value.is_some() && !slots[u].left.contains(&li) {
+                    slots[u].left.push(li);
+                }
+                for &v in adj[u].iter() {
+                    let vu = v as usize;
+                    if in_set[vu] && comp_seen[vu] != mark {
+                        comp_seen[vu] = mark;
+                        stack.push(vu);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1681,28 +1760,24 @@ impl Type {
         if self.is_tvar_free() {
             return;
         }
-        fn go(
-            t: &Type,
-            out: &mut AHashMap<ArcStr, SchemeRef>,
-            seen: &mut AHashSet<usize>,
-        ) {
+        fn go(t: &Type, out: &mut AHashMap<ArcStr, SchemeRef>, seen: &mut PinnedNodeSet) {
             if t.is_tvar_free() {
                 return;
             }
             ensure_sufficient(|| match t {
                 Type::Scheme(sr) => {
                     out.entry(sr.name.clone()).or_insert_with(|| sr.clone());
-                    if seen.insert(sr.slot_addr()) {
+                    if seen.insert_id(sr.slot_addr()) {
                         for b in sr.bounds().iter() {
                             go(b, out, seen);
                         }
                     }
                 }
-                t if node_addr(t).is_some_and(|n| !seen.insert(n)) => (),
+                t if !seen.visit_part(t) => (),
                 t => t.for_each_child(&mut |c| go(c, out, seen)),
             })
         }
-        go(self, out, &mut LPooled::take());
+        go(self, out, &mut PinnedNodeSet::new());
     }
 }
 
@@ -1715,12 +1790,12 @@ impl SchemeGraph {
         }
         let mut addr_to_slot: LPooled<AHashMap<usize, u32>> = LPooled::take();
         let mut ordered: LPooled<Vec<TVar>> = LPooled::take();
-        let mut seen_nodes: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut seen_nodes = PinnedNodeSet::new();
         fn collect(
             t: &Type,
             addr_to_slot: &mut AHashMap<usize, u32>,
             ordered: &mut Vec<TVar>,
-            seen_nodes: &mut AHashSet<usize>,
+            seen_nodes: &mut PinnedNodeSet,
         ) {
             if t.is_tvar_free() {
                 return;
@@ -1728,7 +1803,7 @@ impl SchemeGraph {
             ensure_sufficient(|| match t {
                 Type::TVar(tv) => {
                     if let Some(b) = tv.binding() {
-                        if seen_nodes.insert(tv.cell_addr()) {
+                        if seen_nodes.insert_id(tv.cell_addr()) {
                             collect(&b, addr_to_slot, ordered, seen_nodes);
                         }
                         return;
@@ -1743,7 +1818,7 @@ impl SchemeGraph {
                     }
                 }
                 Type::Rigid(_) | Type::Scheme(_) | Type::Param(_) | Type::Local(_) => (),
-                t if node_addr(t).is_some_and(|n| !seen_nodes.insert(n)) => (),
+                t if !seen_nodes.visit_part(t) => (),
                 t => t.for_each_child(&mut |c| {
                     collect(c, addr_to_slot, ordered, seen_nodes)
                 }),
@@ -1839,14 +1914,14 @@ impl SchemeGraph {
         let mut ordered: LPooled<Vec<TVar>> = LPooled::take();
         let mut absorbed_list: LPooled<Vec<Arc<SchemeGraph>>> = LPooled::take();
         let mut absorbed_set: LPooled<AHashSet<SchemeGraphId>> = LPooled::take();
-        let mut seen_nodes: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut seen_nodes = PinnedNodeSet::new();
         fn discover(
             t: &Type,
             addr_to_slot: &mut AHashMap<usize, u32>,
             ordered: &mut Vec<TVar>,
             absorbed_list: &mut Vec<Arc<SchemeGraph>>,
             absorbed_set: &mut AHashSet<SchemeGraphId>,
-            seen_nodes: &mut AHashSet<usize>,
+            seen_nodes: &mut PinnedNodeSet,
         ) {
             if t.is_tvar_free() {
                 return;
@@ -1854,7 +1929,7 @@ impl SchemeGraph {
             ensure_sufficient(|| match t {
                 Type::TVar(tv) => {
                     if let Some(b) = tv.binding() {
-                        if seen_nodes.insert(tv.cell_addr()) {
+                        if seen_nodes.insert_id(tv.cell_addr()) {
                             discover(
                                 &b,
                                 addr_to_slot,
@@ -1895,7 +1970,7 @@ impl SchemeGraph {
                     }
                 }
                 Type::Settled(s) => {
-                    if seen_nodes.insert(s.addr()) {
+                    if seen_nodes.visit_node(t) {
                         discover(
                             &s.typ,
                             addr_to_slot,
@@ -1917,7 +1992,7 @@ impl SchemeGraph {
                     }
                 }
                 Type::Rigid(_) | Type::Param(_) | Type::Local(_) => (),
-                t if node_addr(t).is_some_and(|n| !seen_nodes.insert(n)) => (),
+                t if !seen_nodes.visit_part(t) => (),
                 t => t.for_each_child(&mut |c| {
                     discover(
                         c,
@@ -2534,7 +2609,7 @@ impl SchemeGraph {
             }
         }
 
-        compute_frozen(&mut slots, &left_sealed);
+        compute_frozen(&mut slots, &mut left_sealed);
         let external_flags = graph_external_flags(&slots, &left_sealed);
         let graph = Self::alloc(
             slots.drain(..).collect(),
@@ -2761,7 +2836,7 @@ impl SchemeGraph {
             graphs.insert(key, SchemeRemap::whole(this.clone(), 0));
             return None;
         }
-        compute_frozen(&mut new_slots, &new_left);
+        compute_frozen(&mut new_slots, &mut new_left);
         let external_flags = graph_external_flags(&new_slots, &new_left);
         let ng = Self::alloc(
             new_slots.drain(..).collect(),
@@ -2964,7 +3039,7 @@ impl SchemeGraph {
                 new_left.push(nl);
             }
         }
-        compute_frozen(&mut new_slots, &new_left);
+        compute_frozen(&mut new_slots, &mut new_left);
         let external_flags = graph_external_flags(&new_slots, &new_left);
         let ng = Self::alloc(
             new_slots.drain(..).collect(),
@@ -3368,7 +3443,7 @@ impl SchemeGraph {
             graphs.insert(key, SchemeRemap::whole(this.clone(), 0));
             return None;
         }
-        compute_frozen(&mut new_slots, &new_left);
+        compute_frozen(&mut new_slots, &mut new_left);
         let external_flags = graph_external_flags(&new_slots, &new_left);
         let ng = Self::alloc(
             new_slots.drain(..).collect(),
@@ -3488,7 +3563,7 @@ impl SchemeGraph {
             t: &Type,
             slot_count: usize,
             allow_local: bool,
-            seen: &mut AHashSet<usize>,
+            seen: &mut PinnedNodeSet,
         ) -> bool {
             if !t.type_flags().intersects(TypeFlags::LOCAL | TypeFlags::RIGID_LOCAL) {
                 return true;
@@ -3501,7 +3576,7 @@ impl SchemeGraph {
                 }
                 Type::Scheme(_) | Type::Rigid(_) | Type::Param(_) | Type::TVar(_) => true,
                 Type::Settled(s) => {
-                    if !seen.insert(s.addr()) {
+                    if !seen.visit_node(t) {
                         return true;
                     }
                     check_locals(&s.typ, slot_count, allow_local, seen)
@@ -3510,9 +3585,7 @@ impl SchemeGraph {
                             .all(|a| check_locals(a, slot_count, allow_local, seen))
                 }
                 t => {
-                    if let Some(addr) = node_addr(t)
-                        && !seen.insert(addr)
-                    {
+                    if !seen.visit_part(t) {
                         return true;
                     }
                     t.try_for_each_child(&mut |c| {
@@ -3527,8 +3600,8 @@ impl SchemeGraph {
             })
         }
         let mut ok = true;
-        let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
-        let check_bind = |b: &SchemeBind, ok: &mut bool, seen: &mut AHashSet<usize>| {
+        let mut seen = PinnedNodeSet::new();
+        let check_bind = |b: &SchemeBind, ok: &mut bool, seen: &mut PinnedNodeSet| {
             if !*ok {
                 return;
             }
@@ -3565,7 +3638,7 @@ impl SchemeGraph {
             }
             for (u, _, _) in slot.uses.iter() {
                 u.for_each_type_and_bind(
-                    &mut (&mut ok, &mut *seen),
+                    &mut (&mut ok, &mut seen),
                     &mut |(ok, seen), t| {
                         if **ok && !check_locals(t, slot_count, true, seen) {
                             **ok = false;
@@ -3580,7 +3653,7 @@ impl SchemeGraph {
         }
         for l in left.iter() {
             l.for_each_type_and_bind(
-                &mut (&mut ok, &mut *seen),
+                &mut (&mut ok, &mut seen),
                 &mut |(ok, seen), t| {
                     if **ok && !check_locals(t, slot_count, true, seen) {
                         **ok = false;
@@ -4120,19 +4193,19 @@ impl Type {
         if !f.intersects(TypeFlags::TVAR | TypeFlags::SETTLED) {
             return true;
         }
-        fn go(t: &Type, seen: &mut AHashSet<usize>) -> bool {
+        fn go(t: &Type, seen: &mut PinnedNodeSet) -> bool {
             if t.is_tvar_free() {
                 return false;
             }
             ensure_sufficient(|| match t {
                 Type::Scheme(_) => true,
                 Type::TVar(tv) => {
-                    seen.insert(tv.cell_addr())
+                    seen.insert_id(tv.cell_addr())
                         && tv.binding().is_some_and(|b| go(&b, seen))
                 }
-                Type::Settled(s) => seen.insert(s.addr()) && go(&s.typ, seen),
+                Type::Settled(s) => seen.visit_node(t) && go(&s.typ, seen),
                 Type::Rigid(_) | Type::Param(_) | Type::Local(_) => false,
-                t if node_addr(t).is_some_and(|n| !seen.insert(n)) => false,
+                t if !seen.visit_part(t) => false,
                 t => t
                     .try_for_each_child(&mut |c| {
                         if go(c, seen) {
@@ -4144,7 +4217,7 @@ impl Type {
                     .is_break(),
             })
         }
-        go(self, &mut LPooled::take())
+        go(self, &mut PinnedNodeSet::new())
     }
 
     /// Open `Type::Scheme` variables in `self` and `held` into shared scratch
@@ -4233,7 +4306,7 @@ impl Type {
         if self.is_tvar_free() {
             return false;
         }
-        fn go(t: &Type, id: SettledId, seen: &mut AHashSet<usize>) -> bool {
+        fn go(t: &Type, id: SettledId, seen: &mut PinnedNodeSet) -> bool {
             if t.is_tvar_free() {
                 return false;
             }
@@ -4242,13 +4315,13 @@ impl Type {
                     if s.id == id {
                         return true;
                     }
-                    if !seen.insert(s.addr()) {
+                    if !seen.visit_node(t) {
                         return false;
                     }
                     go(&s.typ, id, seen)
                 }
                 Type::TVar(tv) => {
-                    if !seen.insert(tv.cell_addr()) {
+                    if !seen.insert_id(tv.cell_addr()) {
                         return false;
                     }
                     if let Some(b) = tv.binding()
@@ -4269,7 +4342,7 @@ impl Type {
                     false
                 }
                 Type::Scheme(sr) => {
-                    if !seen.insert(sr.slot_addr()) {
+                    if !seen.insert_id(sr.slot_addr()) {
                         return false;
                     }
                     for c in sr.bounds().iter() {
@@ -4285,7 +4358,7 @@ impl Type {
                     false
                 }
                 Type::Rigid(_) | Type::Param(_) | Type::Local(_) => false,
-                t if node_addr(t).is_some_and(|n| !seen.insert(n)) => false,
+                t if !seen.visit_part(t) => false,
                 t => {
                     let mut found = false;
                     let _ = t.try_for_each_child(&mut |c| {
@@ -4300,7 +4373,7 @@ impl Type {
                 }
             })
         }
-        go(self, id, &mut LPooled::take())
+        go(self, id, &mut PinnedNodeSet::new())
     }
 
     /// Collect every unique `Arc<Settled>` reachable from `self` (through
@@ -4311,7 +4384,7 @@ impl Type {
         }
         fn go(
             t: &Type,
-            seen: &mut AHashSet<usize>,
+            seen: &mut PinnedNodeSet,
             seen_ids: &mut AHashSet<SettledId>,
             out: &mut Vec<Arc<Settled>>,
         ) {
@@ -4323,12 +4396,12 @@ impl Type {
                     if seen_ids.insert(s.id) {
                         out.push(s.clone());
                     }
-                    if seen.insert(s.addr()) {
+                    if seen.visit_node(t) {
                         go(&s.typ, seen, seen_ids, out);
                     }
                 }
                 Type::TVar(tv) => {
-                    if !seen.insert(tv.cell_addr()) {
+                    if !seen.insert_id(tv.cell_addr()) {
                         return;
                     }
                     let (b, above, lower) = tv.peek(|c| {
@@ -4349,7 +4422,7 @@ impl Type {
                     }
                 }
                 Type::Scheme(sr) => {
-                    if !seen.insert(sr.slot_addr()) {
+                    if !seen.insert_id(sr.slot_addr()) {
                         return;
                     }
                     for c in sr.bounds().iter() {
@@ -4360,7 +4433,7 @@ impl Type {
                     }
                 }
                 Type::Rigid(_) | Type::Param(_) | Type::Local(_) => (),
-                t if node_addr(t).is_some_and(|n| !seen.insert(n)) => (),
+                t if !seen.visit_part(t) => (),
                 t => t.for_each_child(&mut |c| go(c, seen, seen_ids, out)),
             })
         }
@@ -4368,7 +4441,7 @@ impl Type {
         for s in out.iter() {
             seen_ids.insert(s.id);
         }
-        go(self, &mut LPooled::take(), &mut seen_ids, out);
+        go(self, &mut PinnedNodeSet::new(), &mut seen_ids, out);
     }
 
     /// Replace every `Type::Settled(s)` whose `s.id` is in `opened` with

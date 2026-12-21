@@ -146,12 +146,12 @@ pub fn set_activation_budget(activations: u64) {
 /// The address of the runtime charged, which [`Control::activation_died`]
 /// releases; `None` outside a cycle, charging nothing.
 #[doc(hidden)]
-pub fn activation_born() -> Option<usize> {
+pub fn activation_born() -> Option<ControlId> {
     let p = current_control()?;
     // SAFETY: see `current_control`.
     let c = unsafe { &*p };
     c.holds(c.activations.fetch_add(1, Ordering::Relaxed) + 1);
-    Some(p as usize)
+    Some(c.id)
 }
 
 /// Count the `queued` effects a kernel's run holds for its wrapper beside
@@ -402,11 +402,14 @@ impl StopCause {
     }
 }
 
+netidx_core::atomic_id!(ControlId);
+
 /// Lock-free [`CtlFlag`] set, polled by loops and the run loop through
 /// [`Control::interrupted`]. Also this runtime's stack budget: the grown
 /// stack a recursion may hold before [`Control::stop`].
 #[derive(Debug)]
 pub struct Control {
+    id: ControlId,
     flags: AtomicU32,
     exit_code: AtomicI32,
     stack_budget: AtomicUsize,
@@ -523,6 +526,7 @@ impl Default for Control {
 impl Control {
     pub fn new() -> Self {
         Control {
+            id: ControlId::new(),
             flags: AtomicU32::new(0),
             exit_code: AtomicI32::new(0),
             stack_budget: AtomicUsize::new(default_budget()),
@@ -550,6 +554,12 @@ impl Control {
             lives: triomphe::Arc::default(),
             saved_snapshots: AtomicUsize::new(0),
         }
+    }
+
+    /// Monotonic identity of this runtime's control handle.
+    #[inline]
+    pub fn id(&self) -> ControlId {
+        self.id
     }
 
     /// The references alive in this runtime's values.

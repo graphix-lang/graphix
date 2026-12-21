@@ -599,25 +599,25 @@ fn mutually_cyclic_scheme_graphs_zonk_without_leaving_tvars() {
 }
 
 #[test]
-fn node_addr_and_same_node_distinguish_empty_variant_and_abstract() {
+fn part_key_and_same_node_distinguish_variant_and_abstract() {
     use crate::{
         expr::{ModPath, WrittenAt},
-        typ::{AbstractId, node_addr},
+        typ::AbstractId,
     };
     use arcstr::literal;
 
     let va = Type::Variant(literal!("A"), TypSlice::default(), WrittenAt::default());
     let vb = Type::Variant(literal!("B"), TypSlice::default(), WrittenAt::default());
-    assert_eq!(node_addr(&va), None);
-    assert_eq!(node_addr(&vb), None);
+    assert_eq!(va.part_key(), None);
+    assert_eq!(vb.part_key(), None);
     assert!(!va.same_node(&vb));
     assert!(!va.same_node(&va));
 
     let shared = TypSlice::from_iter([Type::Primitive(Typ::I64.into())]);
     let va1 = Type::Variant(literal!("A"), shared.clone(), WrittenAt::default());
     let vb1 = Type::Variant(literal!("B"), shared.clone(), WrittenAt::default());
-    assert_eq!(node_addr(&va1), node_addr(&vb1));
-    assert!(node_addr(&va1).is_some());
+    assert!(va1.part_key().is_some());
+    assert_ne!(va1.part_key(), vb1.part_key());
     assert!(!va1.same_node(&vb1));
     assert!(va1.same_node(&va1));
 
@@ -625,15 +625,15 @@ fn node_addr_and_same_node_distinguish_empty_variant_and_abstract() {
     let id2 = AbstractId::of(&ModPath::root(), "A2");
     let aa = Type::Abstract { id: id1, params: TypSlice::default() };
     let ab = Type::Abstract { id: id2, params: TypSlice::default() };
-    assert_eq!(node_addr(&aa), None);
-    assert_eq!(node_addr(&ab), None);
+    assert_eq!(aa.part_key(), None);
+    assert_eq!(ab.part_key(), None);
     assert!(!aa.same_node(&ab));
     assert!(!aa.same_node(&aa));
 
     let aa1 = Type::Abstract { id: id1, params: shared.clone() };
     let ab1 = Type::Abstract { id: id2, params: shared };
-    assert_eq!(node_addr(&aa1), node_addr(&ab1));
-    assert!(node_addr(&aa1).is_some());
+    assert!(aa1.part_key().is_some());
+    assert_ne!(aa1.part_key(), ab1.part_key());
     assert!(!aa1.same_node(&ab1));
     assert!(aa1.same_node(&aa1));
 }
@@ -785,4 +785,145 @@ fn seal_reachable_cells_memo_pins_dropped_fntypes_against_aba() {
             Type::TVar(outer.clone()).resolve_tvars(),
         );
     }
+}
+
+#[test]
+fn shared_slice_variants_and_abstracts_do_not_collide() {
+    use crate::{
+        expr::{ModPath, WrittenAt},
+        typ::{AbstractId, PinnedNodeMap, PinnedNodeSet, bounds},
+    };
+    use arcstr::literal;
+
+    let env = Env::default();
+    let shared = TypSlice::from_iter([Type::Primitive(Typ::I64.into())]);
+    let va = Type::Variant(literal!("A"), shared.clone(), WrittenAt::default());
+    let vb = Type::Variant(literal!("B"), shared.clone(), WrittenAt::default());
+    let id1 = AbstractId::of(&ModPath::root(), "SharedA1");
+    let id2 = AbstractId::of(&ModPath::root(), "SharedA2");
+    let aa = Type::Abstract { id: id1, params: shared.clone() };
+    let ab = Type::Abstract { id: id2, params: shared.clone() };
+
+    assert_ne!(va.node_key(), vb.node_key());
+    assert_ne!(aa.node_key(), ab.node_key());
+    assert_ne!(va.node_key(), aa.node_key());
+    assert!(!va.same_node(&vb));
+    assert!(!aa.same_node(&ab));
+    assert!(!va.same_node(&aa));
+
+    // Decided subtyping (exercises Decided::idents with shared slices)
+    assert!(!holds(&env, &va, &vb).unwrap());
+    assert!(!holds(&env, &vb, &va).unwrap());
+    assert!(!holds(&env, &aa, &ab).unwrap());
+    assert!(!holds(&env, &ab, &aa).unwrap());
+    let t_ab = Type::Tuple(TypSlice::from_iter([va.clone(), vb.clone()]));
+    let t_aa = Type::Tuple(TypSlice::from_iter([va.clone(), va.clone()]));
+    assert!(!holds(&env, &t_ab, &t_aa).unwrap());
+    assert!(!holds(&env, &t_aa, &t_ab).unwrap());
+    let a_ab = Type::Tuple(TypSlice::from_iter([aa.clone(), ab.clone()]));
+    let a_aa = Type::Tuple(TypSlice::from_iter([aa.clone(), aa.clone()]));
+    assert!(!holds(&env, &a_ab, &a_aa).unwrap());
+    assert!(!holds(&env, &a_aa, &a_ab).unwrap());
+
+    // Bounds relate (exercises one_node fast path)
+    let mut check = bounds::Check::begin();
+    assert!(va.check_contains(&env, &vb).and_then(|()| check.end(&env)).is_err());
+    let mut check = bounds::Check::begin();
+    assert!(aa.check_contains(&env, &ab).and_then(|()| check.end(&env)).is_err());
+    let mut check = bounds::Check::begin();
+    assert!(va.check_contains(&env, &va).and_then(|()| check.end(&env)).is_ok());
+    let mut check = bounds::Check::begin();
+    assert!(aa.check_contains(&env, &aa).and_then(|()| check.end(&env)).is_ok());
+
+    // Structural equality and PinnedNodeSet / PinnedNodeMap pinning + separation
+    assert!(!crate::typ::strictly_identical(&va, &vb));
+    assert!(!crate::typ::strictly_identical(&aa, &ab));
+
+    let base_rc = TypSlice::strong_count(&shared);
+    {
+        let mut set = PinnedNodeSet::new();
+        assert!(set.visit_node(&va));
+        assert!(!set.visit_node(&va));
+        assert!(set.visit_node(&vb));
+        assert!(set.visit_node(&aa));
+        assert!(set.visit_node(&ab));
+        assert!(TypSlice::strong_count(&shared) > base_rc);
+
+        let mut map = PinnedNodeMap::new();
+        map.insert_node(&va, 1u32);
+        map.insert_node(&vb, 2u32);
+        map.insert_node(&aa, 3u32);
+        map.insert_node(&ab, 4u32);
+        assert_eq!(map.get_node(&va), Some(&1));
+        assert_eq!(map.get_node(&vb), Some(&2));
+        assert_eq!(map.get_node(&aa), Some(&3));
+        assert_eq!(map.get_node(&ab), Some(&4));
+    }
+    assert_eq!(TypSlice::strong_count(&shared), base_rc);
+}
+
+#[test]
+fn cmp_memo_pins_fn_constraints_against_aba() {
+    use std::cmp::Ordering;
+
+    let (env, _) = typed(&[], "null");
+    let f_i64 = parsed(&env, "fn<'a: i64>(x: 'a) -> 'a");
+    let f_str = parsed(&env, "fn<'a: string>(x: 'a) -> 'a");
+    let f_any = parsed(&env, "fn<'a: Any>(x: 'a) -> 'a");
+
+    // Repeatedly build fresh compound types holding distinct constrained FnTypes
+    // so constraint_view() allocations churn during a single recursive eq/cmp.
+    let left = Type::Tuple(TypSlice::from_iter(
+        (0..32).map(|i| if i % 2 == 0 { f_i64.clone() } else { f_str.clone() }),
+    ));
+    let right = Type::Tuple(TypSlice::from_iter(
+        (0..32).map(|i| if i % 2 == 0 { f_i64.clone() } else { f_any.clone() }),
+    ));
+    assert_ne!(left, right);
+    assert_eq!(left, left.clone());
+    assert_eq!(right, right.clone());
+    let ord = left.cmp(&right);
+    assert_ne!(ord, Ordering::Equal);
+    assert_eq!(right.cmp(&left), ord.reverse());
+}
+
+#[test]
+fn variable_outside_functions_distinguishes_typedef_instantiations_and_memoizes_dags() {
+    let (env, _) = typed(
+        &[
+            ("Wrap<'x>", "{v: 'x}"),
+            ("Pair<'x>", "{a: Wrap<i64>, b: Wrap<'x>}"),
+            ("Fn0<'x>", "fn(x: 'x) -> 'x"),
+            ("D1<'x>", "{f: Fn0<'x>, g: Fn0<'x>}"),
+            ("D2<'x>", "{f: D1<'x>, g: D1<'x>}"),
+            ("D3<'x>", "{f: D2<'x>, g: D2<'x>}"),
+            ("D4<'x>", "{f: D3<'x>, g: D3<'x>}"),
+            ("D5<'x>", "{f: D4<'x>, g: D4<'x>}"),
+            ("D6<'x>", "{f: D5<'x>, g: D5<'x>}"),
+            ("D7<'x>", "{f: D6<'x>, g: D6<'x>}"),
+            ("D8<'x>", "{f: D7<'x>, g: D7<'x>}"),
+            ("D9<'x>", "{f: D8<'x>, g: D8<'x>}"),
+            ("D10<'x>", "{f: D9<'x>, g: D9<'x>}"),
+            ("D11<'x>", "{f: D10<'x>, g: D10<'x>}"),
+            ("D12<'x>", "{f: D11<'x>, g: D11<'x>}"),
+            ("D13<'x>", "{f: D12<'x>, g: D12<'x>}"),
+            ("D14<'x>", "{f: D13<'x>, g: D13<'x>}"),
+            ("D15<'x>", "{f: D14<'x>, g: D14<'x>}"),
+            ("D16<'x>", "{f: D15<'x>, g: D15<'x>}"),
+            ("D17<'x>", "{f: D16<'x>, g: D16<'x>}"),
+            ("D18<'x>", "{f: D17<'x>, g: D17<'x>}"),
+            ("D19<'x>", "{f: D18<'x>, g: D18<'x>}"),
+            ("D20<'x>", "{f: D19<'x>, g: D19<'x>}"),
+        ],
+        "null",
+    );
+    // Distinct instantiations of Wrap (Wrap<i64> then Wrap<'a>) must not
+    // ABA-collide after Wrap<i64>'s transient expansion drops.
+    for _ in 0..32 {
+        let p = parsed(&env, "Pair<'a>");
+        assert_eq!(p.variable_outside_functions(&env).as_deref(), Some("a"));
+    }
+    // Deep binary typedef DAG where 'a only appears inside Fn0 terminates in O(depth).
+    let d20 = parsed(&env, "D20<'a>");
+    assert_eq!(d20.variable_outside_functions(&env), None);
 }
