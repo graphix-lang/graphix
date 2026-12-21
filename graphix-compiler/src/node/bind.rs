@@ -256,6 +256,19 @@ fn walk_unguarded_rec(e: &Expr, scope: &mut SmallVec<[(ArcStr, bool); 8]>) -> Re
     })
 }
 
+// CR claude for claude: [doc-drift/medium] CLAUDE.md (and so AGENTS.md)
+// never says `let mut` (c0abe554d: a binding is written by `<-` or borrowed
+// by `&mut` only if declared `let mut`, and such a binding is never generic
+// nor a static callee). Its "Typing rules that bite" still describe "a
+// binding something writes" and a `let` that is generic over "a read of ..
+// a part of one, data holding those", citing this function, which admits a
+// lambda or a generic name only since 1ed97a4cd; its "Sleep is pause" uses
+// the old wording too, and its union bullet cites the deleted
+// `contains.rs`. Rewrite them and regenerate AGENTS.md;
+// `ide/skills/graphix-lang/SKILL.md` ("or a binding something writes") and
+// `generics.md` need the same edit, and so does the doc line below ("that
+// nothing writes"). The CR is here because `hx cr list` does not read
+// CLAUDE.md. (rev1221-11)
 /// Whether a `let` of `e` that nothing writes is a direct definition:
 /// a lambda or generic name (through parens, seq wrappers, or `~` / `~!`).
 fn defines(ctx: &CompileCtx, scope: &Scope, e: &Expr) -> bool {
@@ -743,6 +756,25 @@ impl Bind {
                     def.level,
                 ) || (b.typ.is_some()
                     && super::lambda::has_declared_tvar(&self.typ, level));
+                // CR claude for eric: [risk/medium] The reach of this rule,
+                // for a ruling. Since 5fcb5be97 and 52032e732 (which dropped
+                // `try_settle_captured`'s settling of pending uses and
+                // flipped two pins to refuse) a function that declares a
+                // type variable cannot capture `let v = f(1)` over an
+                // inferred `f`, `let ys = array::map(xs, ..)` or an
+                // unannotated `let mut st = 0`: the reader sees a decided
+                // type, the check says "not yet decided". Without a declared
+                // variable the same capture makes the function one instance,
+                // silently: `let y = max(1, 2); let dbl = |x| { let k = y; x
+                // + x }; (dbl(1), dbl(1.5))` is refused "cannot compute with
+                // [i64, f64]" with no word of the capture, and `let y: i64 =
+                // ..` or `let y = 1` makes it pass. Five fuzz pins that ran
+                // at the base are refused by the rule. The stdlib and the
+                // book's examples have no hit (the gate is green);
+                // netidx-admin cannot be measured until it has `let mut`.
+                // Options: keep it (the edit is one annotation), settle a
+                // capture whose cells are all decided before refusing, or
+                // name the capture in both messages. (rev1221-08)
                 if explicit_generic {
                     bailat!(
                         self.spec,

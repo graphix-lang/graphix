@@ -1005,6 +1005,19 @@ impl Solving {
                     }
                 })
             }
+            // CR claude for eric: [perf/low] One or-pattern arm can take
+            // exponential time: each alternative is routed over the rest the
+            // one before left, with the arm's own `coarsen_split`, and the
+            // 64-part budget that stops this across arms is counted per arm,
+            // so it never sees the growth inside one. probe:
+            // `design/review-2026-12-21/repro/cost.py orpat N` (N
+            // alternatives, each fixing 4 of 4N bools), `--check` takes 0.6 s
+            // at 6 and 7.7 s at 7; the same alternatives as separate arms
+            // take 0.15 s. Not from the range 389a2cff9..fef82609b: the
+            // 12-16 release binary takes 26 s at 7. A shape nobody writes by
+            // hand, so yours to weigh: applying the budget to the running
+            // rest inside the loop only widens the rest, which is
+            // conservative. (rev1221-16)
             (Pat::Or(ps), _) => {
                 let mut local = (memo.is_none() && ps.len() > 1).then(RouteMemo::new);
                 let mut active = match memo {

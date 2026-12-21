@@ -1,0 +1,12 @@
+// `--check` accepts; the build refuses "no implementation of Show for
+// &[i64, string]". Each lower bound of `r` has an impl, the type they fix to
+// has none.
+trait Show { val show: fn(self) -> string };
+impl Show for &i64 { let show = |s| "ref-i64" };
+impl Show for &string { let show = |s| "ref-string" };
+let v = 1;
+let w = "hello";
+let t = true;
+let r = select t { true => &v, false => &w };
+println(Show::show(r));
+sys::exit(sys::time::after_idle(duration:200.ms, 0))

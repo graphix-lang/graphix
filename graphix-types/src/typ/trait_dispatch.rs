@@ -532,6 +532,21 @@ impl Type {
         ensure_sufficient(|| Self::trait_holds_inner(tid, env, t))
     }
 
+    // CR claude for claude: [bug/high] A declared variable passes a trait
+    // bound because one of its typed bounds does: the `Rigid` arms here and
+    // in `trait_holds_inner` (both added by 6f4fd554d) ask the question of
+    // each bound, and `Any` answers yes to a core comparison trait. But the
+    // variable stands for every type within its bound and impls match exact
+    // types, so `'a: Any` passes a callee's `'c: Ord` (a bare `'a` is
+    // refused, "write 'a: Ord") and `'a: Array<[i64, null]>` passes `'c:
+    // Show` when only that exact type has an impl. Through a `.gxi` `val`
+    // the caller sees the signature alone: `--check` accepts, a direct call
+    // is refused at build with no reason given, and a call through a struct
+    // field starts and fails at run time ("a run-time bind .. did not
+    // type"). Take a typed bound as proof only where the trait holds for
+    // every type within it, else require the declared trait bound. probes:
+    // design/review-2026-12-21/repro/rev1221-02.gx (single file, accepted)
+    // and rev1221-02/{main,field}.gx. (rev1221-02)
     fn core_cmp_trait_holds(
         tid: TraitId,
         env: &Env,

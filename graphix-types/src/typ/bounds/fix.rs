@@ -566,6 +566,15 @@ impl Solving {
         res
     }
 
+    // CR claude for claude: [perf/medium] This is asked of the whole solver,
+    // not of the scope being closed, so one `$` left pending at the top
+    // level makes every later definition's close run `pending_reaches` and
+    // `waiting_cells_with`, and each builds `lower_into` over every cell
+    // there is. probe: `design/review-2026-12-21/repro/cost.py pending N`
+    // against `nopending N`, `--check` takes 11.8 s against 0.9 s at 4000
+    // (dev build; the 12-16 release takes 0.75 s against 0.67 s). Count only
+    // the uses of the closing scope, and build `lower_into` over
+    // `cells[mark..]`. (rev1221-06)
     fn has_pending(&self) -> bool {
         !(self.held.is_empty() && self.strips.is_empty())
             || self.selects.iter().any(|x| !x.waiting.is_empty())
@@ -802,6 +811,17 @@ impl Solving {
         Ok(false)
     }
 
+    // CR claude for claude: [perf/medium] A round pays one strip or one held
+    // group and breaks (the `swap_remove` invalidates `fed`'s indices), then
+    // rebuilds `pending_held_back` and `pending_reaches` over the whole
+    // solver. In a script every `$` or `?` over an open cell waits for the
+    // input's end, so N of them cost N whole-solver walks. probe:
+    // `design/review-2026-12-21/repro/cost.py strips N`, `--check` takes
+    // 1.6 s at 500 and 30 s at 2000 (dev build; the 12-16 release takes
+    // 0.9 s at 2000); `cost.py held N` takes 1.8 s at 500 and 9.2 s at 1000
+    // (0.2 s). Pay every ready use in one pass, keyed by something a removal
+    // does not move, and build the reach maps once a round over the closing
+    // scope's cells. (rev1221-05)
     /// Pay every pending use ready in directed dataflow (`!fed_by`) order.
     fn fix_pending(&mut self, env: &Env, min: u32, mark: usize) -> Result<bool> {
         let mut any = false;
@@ -1455,6 +1475,16 @@ impl Solving {
             refuse_bottom_type_directed_with_role(v, made, role.as_ref())?;
         }
         let above = v.cell_above();
+        // CR claude for claude: [bug/medium] A trait bound is judged again
+        // at the fixed type only where the cell is demanded or has no
+        // concrete lower bound, but fixing can merge lower bounds into a
+        // type none of them is: `&i64` and `&string` each implement `Show`
+        // and fix to `&[i64, string]`, which does not. `--check` accepts and
+        // the build refuses "no implementation of Show for &[i64, string]".
+        // The condition is the base's: this is not from the range
+        // 389a2cff9..fef82609b. Judge the bound again whenever the fixed
+        // type is not one of the lower bounds. probe:
+        // design/review-2026-12-21/repro/rev1221-09.gx (rev1221-09)
         let check_single_trait = demanded(v)
             || !v
                 .cell_lower()

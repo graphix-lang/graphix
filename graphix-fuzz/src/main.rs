@@ -142,6 +142,24 @@ async fn print_regression() -> usize {
     r.regressions.len() + bad.len()
 }
 
+// CR claude for claude: [test-gap/medium] 41 pins under `findings/` went
+// from `trace` to `reject` in the range 389a2cff9..fef82609b (711 to 683
+// traced, 130 to 172 rejected, 14 pins added): 14 for a type variable on an
+// unnamed lambda (B1), 12 for a defaulted label passed as a value (B2), 5
+// for the capture rule (rev1221-08), 3 for a write to a parameter, 7 for
+// other Phase B rules. A rejected pin runs in neither engine, so a pin
+// promoted for an engine or image bug guards nothing now, among them
+// `hof-composite-return-jul2026/04_findmap_captured_array_slot.gx` (the
+// per-slot callback kernel's composite return) and
+// `soak-dec05b-dec2026/02_warm_image_preserves_bind_name_position.gx` (an
+// image round trip). Some still say "Expected trace" or "Expected:
+// accepted" under `// expect: reject` (`soak-nov24f-nov2026/11_..`,
+// `holder-parens-nov2026/01_..`). Rewrite each engine pin in the new
+// surface (bind the lambda with `let`, wrap the defaulted call in a lambda,
+// `let mut`, annotate the capture) so it traces again, and delete or
+// re-head the ones that pinned a typing behaviour the rules replaced. The
+// list: `git diff 389a2cff9..fef82609b -- graphix-fuzz/outcome.manifest`.
+// (rev1221-07)
 async fn regress(bless: bool) -> Regression {
     let r = on_all_cores(run_regression(regress_timeout(), bless)).await;
     println!(

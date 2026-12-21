@@ -115,6 +115,16 @@ fn rename_pattern(
     })
 }
 
+// CR claude for claude: [bug/high] `&mut live(n)` writes an immutable
+// `seq let n`: the `ByRef(Mut, ..)` arm finds the root with `place_root`,
+// which does not look through `live(..)` or parentheses around it, and the
+// lowered trigger cell is itself `let mut`, so `check_mutable_write` passes
+// too. `&mut (live(n))`, `&mut live(n).a` and a destructured `seq let (a, b)`
+// get through the same way; `&mut n` is refused. Peel `Live` and
+// `ExplicitParens` before `place_root`, or carry the declared mutability on
+// the lowered cell so `check_mutable_write` decides and this walk can go.
+// probe: design/review-2026-12-21/repro/rev1221-01.gx, `--check` accepts it
+// and both engines print v=5. (rev1221-01)
 /// Refuse direct `<-` writes or `&mut` references targeting any non-`mut`
 /// `seq let` trigger binding in `stmts`, respecting lexical shadowing.
 fn refuse_immutable_writes(stmts: &[Expr], immut: &AHashSet<ArcStr>) -> Result<()> {

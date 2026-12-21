@@ -1,0 +1,9 @@
+// `--check` accepts and the program starts; the call never answers, and
+// stderr has "binding the callee failed: a run-time bind at s.f(h, k) did
+// not type".
+mod m;
+let h = |n: i64| n;
+let k = |n: i64| n + 1;
+let s = {f: m::f};
+println("struct: [s.f(h, k)] [s.f(k, h)]");
+sys::exit(sys::time::after_idle(duration:300.ms, 0))

@@ -2747,6 +2747,16 @@ impl Solving {
         });
     }
 
+    // CR claude for claude: [perf/high] Despite `mark`, this visits every
+    // select the solver ever made and all of `held`, `strips`, `compared`,
+    // `asked` and `kept`, and rewrites them; only `self.cells` is cut at the
+    // mark. Each definition that seals a scheme runs it, so a check costs
+    // definitions x selects. probe:
+    // `design/review-2026-12-21/repro/cost.py selects N`, `--check` takes
+    // 0.9 s at 1000, 2.7 s at 2000 and 10.6 s at 4000 (dev build; the 12-16
+    // release takes 1.1 s at 4000); the same selects with no definitions
+    // around them are linear. Keep the pass to what was made or touched
+    // since `mark`. (rev1221-04)
     fn rewrite_since(
         &mut self,
         mark: usize,

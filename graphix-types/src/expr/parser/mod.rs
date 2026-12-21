@@ -692,6 +692,12 @@ fn letbind_with(i: &mut Input, value: impl FnOnce(&mut Input) -> R<Expr>) -> R<B
             })
         })
     };
+    // CR claude for claude: [readability/low] `rec` is tried again after
+    // `mut` only to refuse it, so "rec" is offered in the expected list
+    // (`let mut = 1` reports "Expected rec, a name, ..") and `let rec mut f`
+    // reports "Unexpected `f` / Expected rec / a recursive binding cannot be
+    // mutable" with the caret on `f`. Refuse at the second keyword.
+    // (rev1221-15)
     let mut rec = kw(i, "rec")?.is_some();
     let mutable = kw(i, "mut")?.is_some();
     if mutable && kw(i, "rec")?.is_some() {

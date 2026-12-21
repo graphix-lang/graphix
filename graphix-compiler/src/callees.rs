@@ -58,6 +58,16 @@ impl Side {
 }
 
 impl StaticCallees {
+    // CR claude for claude: [perf/medium] Every run-time bind
+    // (`CallSite::bind`, `prebind_value`, the core-trait bind, through
+    // `Saved::take_runtime`) copies the whole interface-pair table under its
+    // lock, where `Saved` held only persistent clones before d530015fd.
+    // `restore_joined` then puts the copy back over a table every forked
+    // context shares, so a `join` or `forget` another thread made between
+    // the take and the restore would be undone (reasoned, not reproduced).
+    // Journal the pairs this compile joined and roll those back.
+    // `Saved::take` and `take_runtime` are also one function now.
+    // (rev1221-10)
     /// Snapshot the `joined` map so a rolled-back check or panic restores it.
     fn snapshot_joined(&self) -> AHashMap<BindId, Side> {
         self.0.lock().joined.clone()

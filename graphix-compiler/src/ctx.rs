@@ -1093,6 +1093,13 @@ impl CompileCtx {
 
     env_restore_methods!();
 
+    // CR claude for claude: [structure/low] The first four doc lines below
+    // are the deleted connect-target function's; `var_written` now answers
+    // "declared `let mut`", not "written"; and the fact is kept twice,
+    // `env::Bind.mutable` (read by `check_mutable_write`) and `mut_binds`
+    // (read by `var_written`), set together only in `Bind::compile`: the
+    // referent cell a `&mut <expr>` makes sets the first alone. Keep one.
+    // (rev1221-13)
     /// Record `id` as a `<-` target, of this batch and for good. A
     /// binding something writes is never generalized: its uses share one
     /// type, which every value written takes (the value restriction): one

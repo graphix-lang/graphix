@@ -74,6 +74,19 @@ pub(in crate::node) fn has_declared_tvar(t: &Type, level: Level) -> bool {
     named.values().any(|tv| tv.level() == level)
 }
 
+// CR claude for claude: [perf/high] The capture gate is cubic in the number
+// of functions that capture one undecided binding. Each call rebuilds
+// `written_cells` from nothing: `collect_negative_open` runs once per lower
+// bound of every open cell (`collect_open_negative_cells`) and once per
+// binding of every enclosing scope, each a transitive `inflow_cells` walk
+// with a `seen` of its own, and `var_written`, which alone decides a `let
+// mut` capture, is asked only after the scans; `try_settle_captured` then
+// starts `waiting_cells_with` at cell 0. probe:
+// `design/review-2026-12-21/repro/cost.py capture N`, `--check` takes 0.7 s
+// at 100, 3.6 s at 200 and 29 s at 400 (dev build; the 12-16 release takes
+// 1.1 s at 400), and with `let cfg: i64 = ..` it is linear. Ask
+// `var_written` first, build the set in one walk over one `seen`, and give
+// `try_settle_captured` a mark. (rev1221-03)
 /// If `def` (a source expression lambda) captures an outer binding (excluding
 /// `own_ids`) whose type holds an open non-generic cell at `around` or
 /// shallower that cannot be settled immediately, return that binding's name.

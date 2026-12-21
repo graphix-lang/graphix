@@ -1,0 +1,5 @@
+// `--check` accepts this: `'a: Any` passes `g`'s `'c: Ord`. With a bare `'a`
+// (`let f = |x: 'a, y: 'a| g(x, y)`) it is refused, "write 'a: Ord".
+let g = 'c: Ord |x: 'c, y: 'c| x < y;
+let f = 'a: Any |x: 'a, y: 'a| g(x, y);
+0

@@ -1,0 +1,7 @@
+// `--check` accepts; the build refuses "an instance at fn(x: fn(n: i64) ->
+// i64, ..) -> bool of a definition typed fn<'a: Any>(..) -> bool".
+mod m;
+let h = |n: i64| n;
+let k = |n: i64| n + 1;
+println("fns=[m::f(h, k)] [m::f(k, h)]");
+sys::exit(sys::time::after_idle(duration:300.ms, 0))

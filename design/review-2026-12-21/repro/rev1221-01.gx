@@ -1,0 +1,6 @@
+// `--check` accepts this and both engines print v=5: the immutable `seq let n`
+// is written through `&mut live(n)`. `&mut n` in the same place is refused.
+let t = 1;
+let v = seq let n = t { let r = &mut live(n); *r <- 5; let w = n; w };
+println("v=[v]");
+sys::exit(sys::time::after_idle(duration:200.ms, 0))

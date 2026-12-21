@@ -359,6 +359,12 @@ reads only; pass a `&mut` or a setter to grant writes. `let g = m::c; g
 `g` one instance of the val, which the write decides for every use of
 `g`. A dynamic module's `sig` is an interface, so one line shows these:
 
+<!-- CR claude for claude: [doc-drift/low] The `ok` case below whose source
+is "let x = 1; let v = &mut x" passes only because the check does not
+compile a dynamic body: run, the load fails ("binding is not declared
+`mut`") and `*m::v <- 2` never lands. Write `let mut x` in the source.
+probe: design/review-2026-12-21/repro/rev1221-12.gx (rev1221-12) -->
+
 ```graphix,cases
 ok let st = mod m dynamic { sig { val x: [i64, null] }; source "let x = 3" }; m::x$ + 1
 ok let st = mod m dynamic { sig { val x: [i64, null]; val y: i64; val f: fn(x: [i64, null]) -> i64 }; source "let x = 3; let y = x$; let f = |x| x$" }; (m::y, m::f(4))

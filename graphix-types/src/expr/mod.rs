@@ -591,6 +591,14 @@ pub struct SeqExpr {
     pub body: Arc<[Expr]>,
 }
 
+// CR claude for claude: [structure/low] `rec` and `mutable` are two bools
+// though the parser refuses both together, so each consumer picks an order
+// for a state that cannot be written: the printers drop `mut` when both are
+// set, `Bind::compile` takes the `mutable` branch first. One enum (plain,
+// rec, mut) removes the state, and its `Display` replaces the keyword match
+// written three times (`Display for BindExpr`, `PrettyDisplay for
+// BindExpr`, `write_seq_let`). It is a `Pack` type: the image and ast-pack
+// formats change with it. (rev1221-14)
 #[derive(Debug, Clone, PartialEq, PartialOrd, Pack)]
 #[pack(unwrapped)]
 pub struct BindExpr {

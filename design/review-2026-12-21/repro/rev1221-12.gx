@@ -1,0 +1,7 @@
+// The skill's `ok` case (modules.md, dynamic modules), run: `--check` accepts
+// it because the check does not compile a dynamic body; the load fails, and
+// `st` is a DynamicLoadError, "binding is not declared `mut`".
+let st = mod m dynamic { sig { val v: &mut i64 }; source "let x = 1; let v = &mut x" };
+*m::v <- 2;
+println("st=[st]");
+sys::exit(sys::time::after_idle(duration:300.ms, 0))
