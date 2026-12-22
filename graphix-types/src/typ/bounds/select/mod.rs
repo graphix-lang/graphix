@@ -1721,7 +1721,7 @@ impl Solving {
                     if reach.is_empty() {
                         break;
                     }
-                    let (part, _) = self
+                    let (part, _, _) = self
                         .route_reach(env, &arm.pat, arm.guarded, &mut reach)
                         .map_err(|e| s.at_arm(Some(i), e))?;
                     hit[i] |= !part.is_empty();

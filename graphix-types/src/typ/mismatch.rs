@@ -135,6 +135,12 @@ impl Type {
                     }
                 }
             }
+            if let Type::Ref(rc) = c
+                && let Some(tid) = env.trait_of_ref(rc)
+            {
+                let rigid_self = self.skolemize_free(Level::TOP);
+                return rigid_self.bound_implies_trait(env, tid);
+            }
             if self.is_predicate()
                 || matches!(c, Type::Bound(Bound::Concrete | Bound::Function))
                 || (c.is_predicate() && self.holds_unknown(env))

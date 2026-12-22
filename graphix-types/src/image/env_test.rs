@@ -169,3 +169,96 @@ fn env_decode_attaches_shared_input_hold_for_displace_and_root() {
     let _ = bind_a;
     restored.leave_input(outer2);
 }
+
+#[test]
+fn env_decode_preserves_all_binder_variants_and_mutability() {
+    use crate::env::Binder;
+    let mut env = Env::default();
+    let root = ModPath::root();
+    let pos = SourcePosition::default();
+    let ori = Arc::new(Origin::default());
+    let i64_ty = Type::Primitive(Typ::I64.into());
+
+    let plain_imm =
+        env.bind_variable(&root, "plain_imm", i64_ty.clone(), pos, ori.clone()).id;
+    let plain_mut =
+        env.bind_variable(&root, "plain_mut", i64_ty.clone(), pos, ori.clone()).id;
+    env.mark_mutable(plain_mut);
+
+    let cases: [(&str, Binder, bool); 8] = [
+        ("sel", Binder::SelectPattern(Arc::from_iter([plain_imm, plain_mut])), false),
+        ("letp", Binder::LetPattern, true),
+        ("refn", Binder::Referent, true),
+        ("arg", Binder::Formal, false),
+        ("err", Binder::Catch, false),
+        ("recf", Binder::Rec, false),
+        ("trig", Binder::SeqTrigger, false),
+        ("meth", Binder::ImplMethod, false),
+    ];
+    for (name, binder, is_mut) in &cases {
+        let id = env.bind_variable(&root, name, i64_ty.clone(), pos, ori.clone()).id;
+        env.mark_binder(id, binder.clone());
+        if *is_mut {
+            env.mark_mutable(id);
+        }
+    }
+
+    let mut enc = ImageEncoder::new();
+    let measured = EncodeImage::with(&mut enc, || env.encoded_len());
+    let mut buf = EncodeImage::with(&mut enc, || {
+        let mut buf = ImageBuf::with_capacity(measured);
+        env.encode(&mut buf).unwrap();
+        buf
+    });
+    assert_eq!(buf.len(), measured);
+    let offsets = enc.finish(&mut buf);
+    let image = buf.freeze();
+
+    let mut dec = ImageDecoder::new(enc.counts(), image.clone(), offsets).unwrap();
+    let restored = DecodeImage::with(&mut dec, || {
+        let mut slice = &image[..measured];
+        let e = Env::decode(&mut slice).unwrap();
+        assert!(!slice.has_remaining());
+        e
+    });
+
+    let lookup = |name: &str| {
+        restored.lookup_bind(&root, &ModPath::from([name])).unwrap().unwrap().1.clone()
+    };
+    let r_imm = lookup("plain_imm");
+    let r_mut = lookup("plain_mut");
+    assert!(r_imm.binder.is_none() && !r_imm.mutable);
+    assert!(r_mut.binder.is_none() && r_mut.mutable);
+    assert_ne!(r_imm.id, plain_imm);
+
+    let sel = lookup("sel");
+    assert!(!sel.mutable);
+    match &sel.binder {
+        Some(Binder::SelectPattern(ids)) => assert_eq!(&ids[..], &[r_imm.id, r_mut.id]),
+        other => panic!("expected SelectPattern, got {other:?}"),
+    }
+    assert!(
+        matches!(lookup("letp").binder, Some(Binder::LetPattern))
+            && lookup("letp").mutable
+    );
+    assert!(
+        matches!(lookup("refn").binder, Some(Binder::Referent)) && lookup("refn").mutable
+    );
+    assert!(
+        matches!(lookup("arg").binder, Some(Binder::Formal)) && !lookup("arg").mutable
+    );
+    assert!(
+        matches!(lookup("err").binder, Some(Binder::Catch)) && !lookup("err").mutable
+    );
+    assert!(
+        matches!(lookup("recf").binder, Some(Binder::Rec)) && !lookup("recf").mutable
+    );
+    assert!(
+        matches!(lookup("trig").binder, Some(Binder::SeqTrigger))
+            && !lookup("trig").mutable
+    );
+    assert!(
+        matches!(lookup("meth").binder, Some(Binder::ImplMethod))
+            && !lookup("meth").mutable
+    );
+}

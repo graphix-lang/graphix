@@ -703,7 +703,7 @@ run!(
         let f = 'a: Any |x: 'a, y: 'a| g(x, y);
         f(1, 2)
     }"#,
-    refused("'a does not implement Ord");
+    refused("write 'a: Ord");
     FuseExpect::None
 );
 
@@ -715,7 +715,88 @@ run!(
         let f = 'a: Any |x: 'a| Show::show(x);
         f(1)
     }"#,
-    refused("'a does not implement Show");
+    refused("write 'a: Show");
+    FuseExpect::None
+);
+
+run!(
+    rigid_recursive_alias_with_any_does_not_implement_ord,
+    r#"{
+        type R<'p> = [`N, `C('p, R<Any>)];
+        let g = 'c: Ord |x: 'c, y: 'c| x < y;
+        let f = 'a: R<i64> |x: 'a, y: 'a| g(x, y);
+        f(`N, `N)
+    }"#,
+    refused("write 'a: R<i64> + Ord");
+    FuseExpect::None
+);
+
+run!(
+    rigid_array_bound_implies_parameterized_trait_impl,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl<'e: Any> Show for Array<'e> { let show = |self| "arr" };
+        let g = 'c: Show |x: 'c| Show::show(x);
+        let f = 'a: Array<i64> |x: 'a| g(x);
+        f([1])
+    }"#,
+    is(Value::String(arcstr::literal!("arr")));
+    FuseExpect::Jit
+);
+
+run!(
+    rigid_array_bound_does_not_imply_concrete_elem_impl,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl Show for Array<i64> { let show = |self| "arr" };
+        let g = 'c: Show |x: 'c| Show::show(x);
+        let f = 'a: Array<i64> |x: 'a| g(x);
+        f([1])
+    }"#,
+    refused("write 'a: Array<i64> + Show");
+    FuseExpect::None
+);
+
+run!(
+    select_or_pattern_15_alt_8_field_cover_accepted,
+    r#"{
+        let f = |x: ([`A, `B, `C], [`A, `B, `C], [`A, `B, `C], [`A, `B, `C], [`A, `B, `C], [`A, `B, `C], [`A, `B, `C], [`A, `B, `C])| select x {
+            (_, _, `A, _, `C, `A, _, `A)
+            | (_, _, _, `A, _, _, _, `B)
+            | (_, _, `B, _, _, `A, _, `A)
+            | (_, _, `A, _, `A, `A, _, `A)
+            | (_, `C, _, _, _, _, _, `C)
+            | (_, `A, _, _, _, _, _, `C)
+            | (_, _, _, `C, _, _, _, `B)
+            | (_, _, _, _, _, `C, _, `A)
+            | (_, _, _, _, _, `B, `C, `A)
+            | (_, _, `A, _, `B, `A, _, `A)
+            | (_, _, _, _, _, `B, `A, `A)
+            | (_, _, _, `B, _, _, _, `B)
+            | (_, _, _, _, _, `B, `B, `A)
+            | (_, _, `C, _, _, `A, _, `A)
+            | (_, `B, _, _, _, _, _, `C) => 0
+        };
+        f((`A, `A, `A, `A, `A, `A, `A, `A))
+    }"#,
+    is(Value::I64(0));
+    FuseExpect::Jit
+);
+
+run!(
+    select_over_split_budget_refused_with_budget_error,
+    r#"{
+        let f = |x: (bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool)| select x {
+            (true, true, true, true, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _)
+            | (_, _, _, _, true, true, true, true, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _)
+            | (_, _, _, _, _, _, _, _, true, true, true, true, _, _, _, _, _, _, _, _, _, _, _, _)
+            | (_, _, _, _, _, _, _, _, _, _, _, _, true, true, true, true, _, _, _, _, _, _, _, _)
+            | (_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, true, true, true, true, _, _, _, _)
+            | (_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, true, true, true, true) => 1
+        };
+        f((true, true, true, true, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false))
+    }"#,
+    refused("select is too large to check exhaustiveness exactly (exceeded 1024-part split budget)");
     FuseExpect::None
 );
 
@@ -755,6 +836,100 @@ run!(
         a + 1
     }"#,
     refused("`id` was not generalized because it captures `y` whose type is not yet decided");
+    FuseExpect::None
+);
+
+run!(
+    monomorphized_capture_annotated_conflict_names_capture,
+    r#"{
+        let y = max(1, 2);
+        let id = |x| { let k = y; x };
+        let a: i64 = id(1);
+        let b: string = id("hi");
+        (a, b)
+    }"#,
+    refused("`id` was not generalized because it captures `y` whose type is not yet decided");
+    FuseExpect::None
+);
+
+#[tokio::test]
+async fn monomorphized_capture_note_omitted_on_single_use_or_monomorphic_errors()
+-> Result<()> {
+    for (name, src, must_contain) in [
+        (
+            "monomorphic fn return mismatch",
+            "{ let y = max(1, 2); let f = |x: i64| x + y; let r: string = f(1); r }",
+            "string does not contain i64",
+        ),
+        (
+            "single call conflicts with body",
+            "{ let y = max(1, 2); let f = |x| { let k = y; x + 1 }; f(\"s\") }",
+            "i64 does not contain string",
+        ),
+        (
+            "single use in array::map",
+            "{ let n = max(1, 2); let f = |x| x + n; array::map([\"a\"], f) }",
+            "Number does not contain string",
+        ),
+        (
+            "single use polymorphic return mismatch",
+            "{ let y = max(1, 2); let id = |x| { let k = y; x }; let r: string = id(1); r }",
+            "string does not contain i64",
+        ),
+    ] {
+        let msg =
+            graphix_package_core::testing::refusal(src, crate::TEST_REGISTER).await?;
+        assert!(
+            msg.contains(must_contain),
+            "{name}: expected `{must_contain}` in `{msg}`"
+        );
+        assert!(
+            !msg.contains("was not generalized because it captures"),
+            "{name}: unexpected capture note in `{msg}`"
+        );
+    }
+    Ok(())
+}
+
+// --- Solving::extrude whole-program pins (bypassing B9 via higher-order factory) ---
+
+run!(
+    extrude_impl_factory_sunk_refused,
+    r#"{
+        let mut tm__0 = never();
+        let mk = |p| |s, x| { let mut tm__c = x; *p <- s ~ &mut tm__c; x };
+        trait Tm__T { val m: fn(self, x: 'a) -> 'a };
+        impl Tm__T for i64 { let m = mk(&mut tm__0) };
+        0
+    }"#,
+    refused("writes it to a binding outside its let");
+    FuseExpect::None
+);
+
+run!(
+    extrude_impl_factory_mut_return_escapes_refused,
+    r#"{
+        let mut tm__0 = never();
+        let mk = |p| |s| { let mut tm__c = never(); *p <- s ~ &mut tm__c; &mut tm__c };
+        trait Tm__T { val m: fn(self) -> &mut 'a };
+        impl Tm__T for i64 { let m = mk(&mut tm__0) };
+        0
+    }"#,
+    refused("declared type variable meets a value from outside");
+    FuseExpect::None
+);
+
+run!(
+    extrude_impl_factory_contravariant_escapes_refused,
+    r#"{
+        type Tm__0<'p> = fn('p) -> i64;
+        let mut tm__0 = never();
+        let mk = |p| |s, f| { *p <- s ~ f; 0 };
+        trait Tm__T { val m: fn(self, f: Tm__0<'a>) -> i64 };
+        impl Tm__T for i64 { let m = mk(&mut tm__0) };
+        0
+    }"#,
+    refused("declared type variable meets a value from outside");
     FuseExpect::None
 );
 

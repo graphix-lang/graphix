@@ -66,7 +66,7 @@ out.**
   deps deliver after init) is the same knowledge state as a bottomed
   guard — unknown, not false. The select bottoms until the guard first
   becomes evaluable; the tool for a startup default is initialising the
-  guard's source (`let enabled = false; enabled <- …`), not an invented
+  guard's source (`let mut enabled = false; enabled <- …`), not an invented
   false.
 - **Nesting composes through arm productions**: an inner select whose
   only fires were bottoms emits FreshBottom, which the outer consumes as

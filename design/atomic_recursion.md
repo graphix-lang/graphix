@@ -39,7 +39,7 @@ advancing one step per cycle.
 
 A consequence worth naming: a `<-` target inside a recursive call's
 ARGUMENT is not reseeded per call (seed-applies-once,
-`findings/arm-local-bind-aug2026`), so `f({let s = 0; s <- 6; s})`
+`findings/arm-local-bind-aug2026`), so `f({let mut s = 0; s <- 6; s})`
 advances `s` once and then tail-calls `f(6)` forever. That program is
 well-typed, fully determined, legally non-terminating, and both engines
 spin on it; the oracle scores the pair of timeouts as agreement.

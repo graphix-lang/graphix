@@ -80,24 +80,14 @@ fn insert_block_probe(
     }));
 }
 
-// CR claude for claude: [test-gap/medium] Nothing tests `Solving::extrude` on
-// whole programs any more. Every probe of this family is refused by the capture
-// rule first ("a generic function cannot capture `tm__0`"), which
-// `Family::refuses_with` accepts, and the pins restored for it (dec04d/07 and
-// 08, dec05a/04 and 05, dec05b/01, bottom-feeder-decided/01) trace because
-// their outer `let mut` is now annotated, so the open outer cell they were
-// about is gone. With a print in `extrude`, 1 of the 879 pins reaches it
-// (seq-refusal-names-oct2026/00, a refusal), and none of 4,000 generated
-// programs or the 130 book examples. Either find a program that still needs it
-// and pin that, or show it unreachable. (rev1221b-06)
-
-/// Family 13. A top-level generic lambda `let f = |.., x: 'a, ..| body`
-/// gets an outer open cell `let mut tm__0 = never()` before it and a write
-/// inside `f`'s body escaping rigid `'a` in an invariant (`&mut tm__c` typed
-/// `'{tv}`) or contravariant typedef (`type Tm__0<'p> = fn('p) -> i64`)
-/// position: `Solving::extrude` preserves invariance/contravariance and
-/// refuses the escaping declared variable. Right site: `let mut tm__0` and the
-/// mutated `let f`.
+/// Family 13. A top-level generic lambda site gets a higher-order factory
+/// `tm__mk` fed an outer open `let mut tm__0 = never()` and used to implement
+/// a polymorphic trait method (`impl Tm__T for i64 { let m = tm__mk(&mut tm__0) }`).
+/// Because `tm__mk` captures nothing and `let m = tm__mk(..)` is a call rather
+/// than a lambda literal, B9 does not fire and `Solving::extrude` (through
+/// `fits`) must catch the escaping rigid `'a` in invariant (`&mut`), positive
+/// (`sunk`), and contravariant typedef (`type Tm__0<'p> = fn('p) -> i64`)
+/// positions. Right site: the inserted outer binding(s), trait, and impl.
 pub(super) fn escape_mut(root: &Expr, cap: usize, out: &mut Vec<RejectProbe>) {
     let ExprKind::Block { exprs: block } = &root.kind else { return };
     let mut taken = 0usize;
@@ -115,41 +105,38 @@ pub(super) fn escape_mut(root: &Expr, cap: usize, out: &mut Vec<RejectProbe>) {
             continue;
         }
         let ExprKind::Lambda(l) = &b.value.kind else { continue };
-        let LambdaBody::Expr(body) = &l.body else { continue };
-        let Some((x, tv)) = top_tvar_param(l) else { continue };
-        let (prefix_src, body_prefix_src) = match taken % 2 {
-            0 => (
-                "let mut tm__0 = never()".to_string(),
-                format!("let mut tm__c: '{tv} = {}; tm__0 <- &mut tm__c", x.name),
-            ),
-            _ => (
-                "type Tm__0<'p> = fn('p) -> i64; let mut tm__0 = never()".to_string(),
-                format!("let tm__1: Tm__0<'{}> = |tm__2| 0; tm__0 <- tm__1", tv),
-            ),
+        let LambdaBody::Expr(_) = &l.body else { continue };
+        if top_tvar_param(l).is_none() {
+            continue;
+        }
+        let probe_src = match taken % 3 {
+            0 => {
+                "let mut tm__0 = never(); \
+                 let tm__mk = |tm__p| |tm__s, tm__x| { \
+                   let mut tm__c = tm__x; *tm__p <- tm__s ~ &mut tm__c; tm__x \
+                 }; \
+                 trait Tm__T { val m: fn(self, x: 'a) -> 'a }; \
+                 impl Tm__T for i64 { let m = tm__mk(&mut tm__0) }"
+            }
+            1 => {
+                "let mut tm__0 = never(); \
+                 let tm__mk = |tm__p| |tm__s| { \
+                   let mut tm__c = never(); *tm__p <- tm__s ~ &mut tm__c; &mut tm__c \
+                 }; \
+                 trait Tm__T { val m: fn(self) -> &mut 'a }; \
+                 impl Tm__T for i64 { let m = tm__mk(&mut tm__0) }"
+            }
+            _ => {
+                "type Tm__0<'p> = fn('p) -> i64; \
+                 let mut tm__0 = never(); \
+                 let tm__mk = |tm__p| |tm__s, tm__f| { *tm__p <- tm__s ~ tm__f; 0 }; \
+                 trait Tm__T { val m: fn(self, f: Tm__0<'a>) -> i64 }; \
+                 impl Tm__T for i64 { let m = tm__mk(&mut tm__0) }"
+            }
         };
-        let Some(prefix) = parse_stmts(&prefix_src) else { continue };
-        let Some(mut inner) = parse_stmts(&body_prefix_src) else { continue };
-        inner.push(body.clone());
-        let new_body = ExprKind::Block { exprs: Arc::from_iter(inner) }.to_expr_nopos();
-        let lambda = ExprKind::Lambda(Arc::new(LambdaExpr {
-            body: LambdaBody::Expr(new_body),
-            ..(**l).clone()
-        }))
-        .to_expr_nopos();
-        let new_bind =
-            ExprKind::Bind(Arc::new(BindExpr { value: lambda, ..(**b).clone() }))
-                .to_expr(block[si].pos);
-        let shift = prefix.len();
-        let mut v: LPooled<Vec<Expr>> = LPooled::take();
-        v.extend_from_slice(&block[..si]);
-        v.extend(prefix);
-        v.push(new_bind);
-        v.extend_from_slice(&block[si + 1..]);
-        let cand = ExprKind::Block { exprs: Arc::from_iter(v.drain(..)) }.to_expr_nopos();
-        let sites: Vec<usize> = (si..=si + shift).collect();
-        out.extend(finish(Family::EscapeMut, si, &cand, |back, _| {
-            sites.iter().map(|k| nth_stmt(back, *k).and_then(span)).collect()
-        }));
+        let Some(stmts) = parse_stmts(probe_src) else { continue };
+        let sites: Vec<usize> = (si..si + stmts.len()).collect();
+        insert_block_probe(block, si, stmts, Family::EscapeMut, si, &sites, out);
         taken += 1;
     }
 }

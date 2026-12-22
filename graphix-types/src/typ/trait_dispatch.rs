@@ -4,11 +4,11 @@ use crate::{
     env::{Env, ImplDef},
     stack::ensure_sufficient,
     typ::{
-        Bound, CoreTrait, Indiscernible, Open, PinnedKeySet, PinnedNodeMap, TraitId,
-        Type, TypeDefId, setops::strictly_identical, sub,
+        Bound, CoreTrait, Indiscernible, Mutability, Open, PinnedKeySet, PinnedNodeMap,
+        SchemeRef, TraitId, Type, TypeDefId, setops::strictly_identical, sub,
     },
 };
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use anyhow::Result;
 use netidx_value::Typ;
 use poolshark::local::LPooled;
@@ -532,36 +532,15 @@ impl Type {
         ensure_sufficient(|| Self::trait_holds_inner(tid, env, t))
     }
 
-    // CR claude for claude: [bug/medium] What is left of rev1221-02. `seen`
-    // holds a typedef's `def_key`, which leaves out its arguments, so `R<Any>`
-    // met inside `R<i64>` is taken for the type already being walked and
-    // answered false. With ``type R<'p> = [`N, `C('p, R<Any>)]``, `'a: R<i64>`
-    // passes a callee's `'c: Ord`: `--check` accepts an order over functions
-    // and the build refuses it ("an instance at fn(x: `C(i64, `C(fn(n: i64) ->
-    // i64, `N)), .."). Keying by `sub::identity(env, t)` refuses it; I built
-    // that and ran the repro. probe: `graphix --expand
-    // design/review-2026-12-21/repro/rev1221b-01/main.gx` (rev1221b-01)
-
-    // CR claude for claude: [perf/medium] The walk is exponential in a type
-    // that names its parts twice, since `seen` is popped on the way out and
-    // nothing remembers an answer. `design/review-2026-12-21/repro/cost.py
-    // ordalias 21` checks in 3.7 s and took 0.15 s at 87f6cb213; each level
-    // doubles it. Leaving a visited type in `seen` (keyed as in rev1221b-01)
-    // gives 0.15 s again: the walk stops at the first true, so a finished type
-    // was false. `cost.py showunion 18` is the same growth outside this
-    // function, 0.13 s to 8.1 s, and that change does not touch it:
-    // `rigid_bound_implements` asks each member again with only an in-progress
-    // guard (`RIGID_ASKED`), and needs a memo for the length of one question.
-    // (rev1221b-02)
-
     /// Whether `t` contains `Any`, an open cell, or a non-atomic primitive
     /// (`Array`/`Map`/`Error`/`Abstract`) whose subtypes can hold unordered or
-    /// indiscernible values.
+    /// indiscernible values. Completed `false` identities stay in `seen` so
+    /// DAG aliases walk in linear time.
     fn holds_unbounded_subtype(
         env: &Env,
         t: &Self,
         ordered: bool,
-        seen: &mut SmallVec<[TypeDefId; 4]>,
+        seen: &mut AHashSet<u128>,
     ) -> bool {
         let mut t = t;
         while let Self::Settled(s) = t {
@@ -581,26 +560,21 @@ impl Type {
                 if env.trait_of_ref(tr).is_some() {
                     return false;
                 }
-                let key = tr.resolve_in(env).map(|r| r.def_key());
-                if let Some(k) = key
-                    && seen.contains(&k)
-                {
+                let key = sub::identity(env, t);
+                if !seen.insert(key) {
                     return false;
                 }
                 let Ok(body) = t.lookup_ref(env) else { return true };
                 if body == *t {
                     return false;
                 }
-                if let Some(k) = key {
-                    seen.push(k);
-                }
-                let res = Self::holds_unbounded_subtype(env, &body, ordered, seen);
-                if key.is_some() {
-                    seen.pop();
-                }
-                res
+                Self::holds_unbounded_subtype(env, &body, ordered, seen)
             }
             Self::Abstract { id, params } => {
+                let key = sub::identity(env, t);
+                if !seen.insert(key) {
+                    return false;
+                }
                 if params
                     .iter()
                     .any(|p| Self::holds_unbounded_subtype(env, p, ordered, seen))
@@ -627,12 +601,260 @@ impl Type {
         })
     }
 
+    /// Whether every subtype of `self` (an upper bound on a declared type
+    /// variable) satisfies trait `tid`. Shared by [`Self::trait_holds`] and
+    /// [`Self::implies`] so checking and "write `'a: ...`" diagnostics agree.
+    pub(crate) fn bound_implies_trait(&self, env: &Env, tid: TraitId) -> Result<bool> {
+        let mut memo: LPooled<AHashMap<(TraitId, u128), bool>> = LPooled::take();
+        let mut hit_cycle = false;
+        self.bound_implies_trait_in(env, tid, &mut memo, &mut hit_cycle)
+    }
+
+    fn bound_implies_trait_in(
+        &self,
+        env: &Env,
+        tid: TraitId,
+        memo: &mut AHashMap<(TraitId, u128), bool>,
+        hit_cycle: &mut bool,
+    ) -> Result<bool> {
+        let mut c = self;
+        while let Self::Settled(s) = c {
+            c = &s.typ;
+        }
+        match CoreTrait::of_id(tid) {
+            Some(CoreTrait::Display) => Ok(true),
+            Some(kind @ (CoreTrait::Ord | CoreTrait::Eq)) => {
+                let ordered = matches!(kind, CoreTrait::Ord);
+                match c {
+                    Self::Bottom => Ok(true),
+                    Self::Ref(tr) if let Some(o) = env.trait_of_ref(tr) => Ok(env
+                        .trait_extends(o, tid)
+                        || (!ordered && env.trait_extends(o, CoreTrait::Ord.id()))),
+                    Self::Bound(b) => Ok(matches!(b, Bound::Ordered)
+                        || (!ordered && matches!(b, Bound::Discernible))),
+                    Self::Rigid(r) => {
+                        let rkey = (tid, r.slot_addr());
+                        if RIGID_ASKED.with_borrow(|a| a.contains(&rkey)) {
+                            *hit_cycle = true;
+                            return Ok(false);
+                        }
+                        let _asking = Asking::push(&RIGID_ASKED, rkey);
+                        let bound = Type::Bound(if ordered {
+                            Bound::Ordered
+                        } else {
+                            Bound::Discernible
+                        });
+                        if r.conjunct_implies(env, &bound)? {
+                            return Ok(true);
+                        }
+                        for b in r.bounds().iter() {
+                            if b.bound_implies_trait_in(env, tid, memo, hit_cycle)? {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    }
+                    _ => {
+                        let mut seen: LPooled<AHashSet<u128>> = LPooled::take();
+                        if Self::holds_unbounded_subtype(env, c, ordered, &mut seen) {
+                            return Ok(false);
+                        }
+                        Self::core_cmp_trait_holds(tid, env, c, ordered)
+                    }
+                }
+            }
+            _ => Self::rigid_bound_implements_in(tid, env, c, memo, hit_cycle),
+        }
+    }
+
+    /// Whether a single visible impl of `tid` covers every non-bottom subtype
+    /// of composite bound `c`: an invariant `&mut` match, or a matching outer
+    /// constructor whose every covariant child is a distinct impl parameter
+    /// whose bounds hold for every subtype of the corresponding child of `c`.
+    fn composite_impl_covers_subtypes(
+        tid: TraitId,
+        env: &Env,
+        c: &Self,
+        memo: &mut AHashMap<(TraitId, u128), bool>,
+        hit_cycle: &mut bool,
+    ) -> Result<bool> {
+        let Some(list) = env.impls_all(tid) else { return Ok(false) };
+        let wanted_abs = match c {
+            Self::Abstract { id, .. } => Some(*id),
+            _ => None,
+        };
+        let is_param = |im: &ImplDef, sr: &SchemeRef| {
+            im.params.iter().any(|p| p.slot_addr() == sr.slot_addr())
+        };
+        let check_param_bounds = |sr: &SchemeRef,
+                                  arg: &Type,
+                                  invariant: bool,
+                                  memo: &mut AHashMap<(TraitId, u128), bool>,
+                                  hit_cycle: &mut bool|
+         -> Result<bool> {
+            for b in sr.bounds().iter() {
+                if b.has_scheme() {
+                    return Ok(false);
+                }
+                match b {
+                    Self::Any => (),
+                    Self::Ref(tr) if let Some(req_tid) = env.trait_of_ref(tr) => {
+                        let ok = match invariant {
+                            true => Self::trait_holds(req_tid, env, arg)?,
+                            false => {
+                                arg.bound_implies_trait_in(env, req_tid, memo, hit_cycle)?
+                            }
+                        };
+                        if !ok {
+                            return Ok(false);
+                        }
+                    }
+                    Self::Bound(_) => {
+                        if !arg.implies(env, b)? {
+                            return Ok(false);
+                        }
+                    }
+                    _ => {
+                        if !b.decided_holds(env, arg)? {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+            Ok(true)
+        };
+        for im in list.iter().filter(|im| !env.impl_hidden(im)) {
+            if let (Some(a), Some(b)) = (im.target.resolved_abstract(), wanted_abs)
+                && a != b
+            {
+                continue;
+            }
+            let head_owned;
+            let mut head = &im.target;
+            while let Self::Settled(s) = head {
+                head = &s.typ;
+            }
+            if let Self::Ref(tr) = head
+                && env.trait_of_ref(tr).is_none()
+                && let Ok(expanded) = head.lookup_ref(env)
+                && expanded != *head
+            {
+                head_owned = expanded;
+                head = &head_owned;
+            }
+            if let (Self::ByRef(Mutability::Mut, he), Self::ByRef(Mutability::Mut, ce)) =
+                (head, c)
+            {
+                if im.params.is_empty() && strictly_identical(he, ce) {
+                    return Ok(true);
+                }
+                if let Self::Scheme(sr) = he.as_ref()
+                    && is_param(im, sr)
+                    && check_param_bounds(sr, ce, true, memo, hit_cycle)?
+                {
+                    return Ok(true);
+                }
+                continue;
+            }
+            if im.params.is_empty() {
+                continue;
+            }
+            let mut pairs: SmallVec<[(&Type, &Type); 4]> = SmallVec::new();
+            let same_head = match (head, c) {
+                (Self::Array(he), Self::Array(ce))
+                | (Self::List(he), Self::List(ce))
+                | (Self::Error(he), Self::Error(ce))
+                | (
+                    Self::ByRef(Mutability::Shared, he),
+                    Self::ByRef(Mutability::Shared, ce),
+                ) => {
+                    pairs.push((he, ce));
+                    true
+                }
+                (Self::Map(hm), Self::Map(cm)) => {
+                    pairs.push((&hm.key, &cm.key));
+                    pairs.push((&hm.value, &cm.value));
+                    true
+                }
+                (Self::Tuple(hs), Self::Tuple(cs)) if hs.len() == cs.len() => {
+                    pairs.extend(hs.iter().zip(cs.iter()));
+                    true
+                }
+                (Self::Struct(hs), Self::Struct(cs))
+                    if hs.len() == cs.len()
+                        && hs.iter().zip(cs.iter()).all(|((a, ..), (b, ..))| a == b) =>
+                {
+                    pairs.extend(
+                        hs.iter().zip(cs.iter()).map(|((_, ht, _), (_, ct, _))| (ht, ct)),
+                    );
+                    true
+                }
+                (Self::Variant(ht, hs, _), Self::Variant(ct, cs, _))
+                    if ht == ct && hs.len() == cs.len() =>
+                {
+                    pairs.extend(hs.iter().zip(cs.iter()));
+                    true
+                }
+                (
+                    Self::Abstract { id: hi, params: hp },
+                    Self::Abstract { id: ci, params: cp },
+                ) if hi == ci && hp.len() == cp.len() => {
+                    pairs.extend(hp.iter().zip(cp.iter()));
+                    true
+                }
+                _ => false,
+            };
+            if !same_head || pairs.is_empty() {
+                continue;
+            }
+            let mut seen_params: SmallVec<[usize; 4]> = SmallVec::new();
+            let mut matched: SmallVec<[(&SchemeRef, &Type); 4]> = SmallVec::new();
+            let mut linear = true;
+            for (hp, cp) in pairs {
+                let mut hp = hp;
+                while let Self::Settled(s) = hp {
+                    hp = &s.typ;
+                }
+                let Self::Scheme(sr) = hp else {
+                    linear = false;
+                    break;
+                };
+                if !is_param(im, sr) || seen_params.contains(&sr.slot_addr()) {
+                    linear = false;
+                    break;
+                }
+                seen_params.push(sr.slot_addr());
+                matched.push((sr, cp));
+            }
+            if !linear {
+                continue;
+            }
+            let mut all_ok = true;
+            for (sr, arg) in matched {
+                if !check_param_bounds(sr, arg, false, memo, hit_cycle)? {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether every subtype of `c` (an upper bound on a declared variable)
-    /// implements non-comparison trait `tid`: either a trait bound extending
-    /// `tid`, a transitive rigid bound that does, an atomic type implementing
-    /// `tid` (scalar primitive, 0-param abstract, bare variant), or a union of
-    /// such types when `tid` dispatches cleanly by member.
-    fn rigid_bound_implements(tid: TraitId, env: &Env, c: &Self) -> Result<bool> {
+    /// implements non-comparison trait `tid`: a trait bound extending `tid`, a
+    /// transitive rigid bound that does, an atomic type implementing `tid`, a
+    /// composite covered for all subtypes by a single impl, or a union of such
+    /// types when `tid` dispatches cleanly by member.
+    fn rigid_bound_implements_in(
+        tid: TraitId,
+        env: &Env,
+        c: &Self,
+        memo: &mut AHashMap<(TraitId, u128), bool>,
+        hit_cycle: &mut bool,
+    ) -> Result<bool> {
         let mut c = c;
         while let Self::Settled(s) = c {
             c = &s.typ;
@@ -642,13 +864,30 @@ impl Type {
             || env.trait_def(tid).is_some_and(|d| d.self_beyond_receiver(env).is_some());
         ensure_sufficient(|| match c {
             Self::Bottom => Ok(true),
-            Self::Rigid(_) => Self::trait_holds(tid, env, c),
+            Self::Rigid(r) => {
+                let rkey = (tid, r.slot_addr());
+                if RIGID_ASKED.with_borrow(|a| a.contains(&rkey)) {
+                    *hit_cycle = true;
+                    return Ok(false);
+                }
+                let _asking = Asking::push(&RIGID_ASKED, rkey);
+                for b in r.bounds().iter() {
+                    if b.bound_implies_trait_in(env, tid, memo, hit_cycle)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
             Self::Ref(tr) => match env.trait_of_ref(tr) {
                 Some(o) => Ok(env.trait_extends(o, tid)),
-                None if is_hole => Ok(false),
+                None if is_hole => Ok(env.find_impl(tid, c)?.is_some()),
                 None => {
                     let key = (tid, sub::identity(env, c));
+                    if let Some(&ans) = memo.get(&key) {
+                        return Ok(ans);
+                    }
                     if ASKED.with_borrow(|a| a.contains(&key)) {
+                        *hit_cycle = true;
                         return Ok(true);
                     }
                     let _asking = Asking::push(&ASKED, key);
@@ -656,7 +895,20 @@ impl Type {
                     if e == *c {
                         return Ok(false);
                     }
-                    Self::rigid_bound_implements(tid, env, &e)
+                    let mut sub_cycle = false;
+                    let ans = Self::rigid_bound_implements_in(
+                        tid,
+                        env,
+                        &e,
+                        memo,
+                        &mut sub_cycle,
+                    )?;
+                    if sub_cycle {
+                        *hit_cycle = true;
+                    } else {
+                        memo.insert(key, ans);
+                    }
+                    Ok(ans)
                 }
             },
             Self::Primitive(p) => {
@@ -682,7 +934,7 @@ impl Type {
             Self::Variant(_, args, _) if args.is_empty() => {
                 Self::trait_holds(tid, env, c)
             }
-            Self::Set(ts) => {
+            Self::Set(_) => {
                 if is_hole || beyond() {
                     return Ok(false);
                 }
@@ -692,12 +944,47 @@ impl Type {
                 {
                     return Ok(false);
                 }
-                for m in ts.iter() {
-                    if !Self::rigid_bound_implements(tid, env, m)? {
+                for m in members.iter() {
+                    if !Self::rigid_bound_implements_in(tid, env, m, memo, hit_cycle)? {
                         return Ok(false);
                     }
                 }
                 Ok(true)
+            }
+            _ if is_hole => {
+                if c.holes() > 0 {
+                    Self::trait_holds(tid, env, c)
+                } else {
+                    Ok(false)
+                }
+            }
+            Self::Array(_)
+            | Self::List(_)
+            | Self::Error(_)
+            | Self::Map(_)
+            | Self::Tuple(_)
+            | Self::Struct(_)
+            | Self::Variant(..)
+            | Self::ByRef(..)
+            | Self::Abstract { .. } => {
+                let key = (tid, sub::identity(env, c));
+                if let Some(&ans) = memo.get(&key) {
+                    return Ok(ans);
+                }
+                let mut sub_cycle = false;
+                let ans = Self::composite_impl_covers_subtypes(
+                    tid,
+                    env,
+                    c,
+                    memo,
+                    &mut sub_cycle,
+                )?;
+                if sub_cycle {
+                    *hit_cycle = true;
+                } else {
+                    memo.insert(key, ans);
+                }
+                Ok(ans)
             }
             _ => Ok(false),
         })
@@ -723,26 +1010,11 @@ impl Type {
                 if r.conjunct_implies(env, &bound)? {
                     return Ok(true);
                 }
+                let mut memo: LPooled<AHashMap<(TraitId, u128), bool>> = LPooled::take();
+                let mut hit_cycle = false;
                 for c in r.bounds().iter() {
-                    match c {
-                        Self::Ref(tr)
-                            if env.trait_of_ref(tr).is_some_and(|o| {
-                                env.trait_extends(o, tid)
-                                    || (!ordered
-                                        && env.trait_extends(o, CoreTrait::Ord.id()))
-                            }) =>
-                        {
-                            return Ok(true);
-                        }
-                        Self::Bound(_) => (),
-                        _ => {
-                            let mut seen = SmallVec::new();
-                            if !Self::holds_unbounded_subtype(env, c, ordered, &mut seen)
-                                && Self::core_cmp_trait_holds(tid, env, c, ordered)?
-                            {
-                                return Ok(true);
-                            }
-                        }
+                    if c.bound_implies_trait_in(env, tid, &mut memo, &mut hit_cycle)? {
+                        return Ok(true);
                     }
                 }
                 Ok(false)
@@ -819,19 +1091,11 @@ impl Type {
                     return Ok(false);
                 }
                 let _asking = Asking::push(&RIGID_ASKED, key);
+                let mut memo: LPooled<AHashMap<(TraitId, u128), bool>> = LPooled::take();
+                let mut hit_cycle = false;
                 for c in r.bounds().iter() {
-                    match c {
-                        Self::Ref(tr) if let Some(o) = env.trait_of_ref(tr) => {
-                            if env.trait_extends(o, tid) {
-                                return Ok(true);
-                            }
-                        }
-                        Self::Bound(_) => (),
-                        _ => {
-                            if Self::rigid_bound_implements(tid, env, c)? {
-                                return Ok(true);
-                            }
-                        }
+                    if c.bound_implies_trait_in(env, tid, &mut memo, &mut hit_cycle)? {
+                        return Ok(true);
                     }
                 }
                 Ok(false)

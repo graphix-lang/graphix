@@ -1016,12 +1016,22 @@ pub struct Solving {
     /// cell's lower bound, the live owner cells whose `lower` hold it.
     neg_owners: AHashMap<usize, SmallVec<[TVar; 2]>>,
     neg_owners_log: Vec<usize>,
-    /// Cells belonging to a lambda silently kept monomorphic because it
-    /// captured an outer binding whose type was not yet decided: maps
-    /// `cell_addr -> (fn_name, capture_name)` for refusal notes.
-    mono_captures: AHashMap<usize, (ArcStr, CompactString)>,
+    /// Signature cells belonging to a lambda silently kept monomorphic because
+    /// it captured an outer binding whose type was not yet decided.
+    mono_captures: AHashMap<usize, MonoCapture>,
     /// Writes into cells owned by an enclosing arena ([`Kept`]), replayed at [`absorb`].
     kept: Vec<(TVar, Kept)>,
+}
+
+/// Record for an open signature cell of a function kept monomorphic because
+/// it captured an outer binding whose type was not yet decided.
+struct MonoCapture {
+    fn_name: ArcStr,
+    cap: CompactString,
+    /// Number of lower and upper bounds already on the cell when the function's
+    /// body finished checking, before any use of the function.
+    lower_at_def: usize,
+    upper_at_def: usize,
 }
 
 /// A write into a cell that says nothing of what the cell holds: a bound
@@ -2715,19 +2725,10 @@ impl Solving {
         }
     }
 
-    // CR claude for claude: [readability/medium] The note lands on errors the
-    // capture did not cause. `let y = max(1, 2); let f = |x: i64| x + y; let r:
-    // string = f(1)` now begins "`f` was not generalized because it captures
-    // `y` .. annotate `y`", though `f` has no type variable and annotating `y`
-    // leaves the same error. So do `let f = |x| { let k = y; x + 1 }; f("s")`
-    // and an `|x| x + n` handed to `array::map` over strings. Every open cell
-    // made since `mark` is tagged, whatever the refusal is about. Say it only
-    // where the refusal is between two uses of the function, in a cell that
-    // would have been generalized. probe:
-    // design/review-2026-12-21/repro/rev1221b-05.gx (rev1221b-05)
-
     /// Record that `fn_name` was kept monomorphic because it captured `cap`,
-    /// tagging every open non-generic cell created since `mark` or held by `t`.
+    /// tagging only the open non-generic cells created inside `fn_name` that
+    /// appear in its signature `t` and would have been generalized (negative
+    /// or invariant signature cells, or unconstrained return cells).
     pub fn note_monomorphized_capture(
         &mut self,
         mark: ScopeMark,
@@ -2735,31 +2736,98 @@ impl Solving {
         cap: CompactString,
         t: &Type,
     ) {
+        if t.is_tvar_free() {
+            return;
+        }
         let start = mark.cells.min(self.cells.len());
-        for c in &self.cells[start..] {
-            if !c.level().is_generic() {
-                self.mono_captures
-                    .entry(c.cell_addr())
-                    .or_insert_with(|| (fn_name.clone(), cap.clone()));
+        let owned: LPooled<AHashSet<usize>> = self.cells[start..]
+            .iter()
+            .filter(|c| !c.level().is_generic())
+            .map(TVar::cell_addr)
+            .collect();
+        if owned.is_empty() {
+            return;
+        }
+        let mut candidates: SmallVec<[TVar; 8]> = SmallVec::new();
+        generalize::negative_cells(t, true, &mut candidates);
+        for c in cells_in(t) {
+            if owned.contains(&c.cell_addr())
+                && c.peek(|cell| {
+                    cell.lower.is_empty()
+                        && cell
+                            .solving
+                            .as_ref()
+                            .is_none_or(|k| k.feeders.is_empty() && k.from.is_empty())
+                })
+            {
+                candidates.push(c);
             }
         }
-        if !t.is_tvar_free() {
-            for c in cells_in(t) {
-                if !c.level().is_generic() {
-                    self.mono_captures
-                        .entry(c.cell_addr())
-                        .or_insert_with(|| (fn_name.clone(), cap.clone()));
-                }
+        for c in candidates {
+            if !c.level().is_generic() && owned.contains(&c.cell_addr()) {
+                let (lower_at_def, upper_at_def) =
+                    c.peek(|cell| (cell.lower.len(), cell.above.upper().len()));
+                self.mono_captures.entry(c.cell_addr()).or_insert_with(|| MonoCapture {
+                    fn_name: fn_name.clone(),
+                    cap: cap.clone(),
+                    lower_at_def,
+                    upper_at_def,
+                });
             }
         }
     }
 
-    pub(super) fn mono_capture_for(&self, t: &Type) -> Option<TVar> {
+    fn has_two_distinct(bounds: &[Type], extra: Option<&Type>) -> bool {
+        let mut first: Option<Type> = None;
+        for t in bounds.iter().chain(extra) {
+            let d = deep(t);
+            if matches!(d, Type::Bottom | Type::TVar(_)) {
+                continue;
+            }
+            match &first {
+                None => first = Some(d),
+                Some(f) if !strictly_identical(f, &d) => return true,
+                Some(_) => (),
+            }
+        }
+        false
+    }
+
+    fn mono_capture_conflicted(
+        &self,
+        v: &TVar,
+        incoming_lower: Option<&Type>,
+        incoming_upper: Option<&Type>,
+    ) -> bool {
+        let Some(info) = self.mono_captures.get(&v.cell_addr()) else {
+            return false;
+        };
+        v.peek(|cell| {
+            let lowers = &cell.lower[info.lower_at_def.min(cell.lower.len())..];
+            let upper = cell.above.upper();
+            let uppers = &upper[info.upper_at_def.min(upper.len())..];
+            Self::has_two_distinct(lowers, incoming_lower)
+                || Self::has_two_distinct(uppers, incoming_upper)
+        })
+    }
+
+    pub(super) fn mono_capture_for(
+        &self,
+        t: &Type,
+        incoming_lower: Option<&Type>,
+        incoming_upper: Option<&Type>,
+    ) -> Option<TVar> {
+        fn push_raw_tvars(t: &Type, out: &mut SmallVec<[TVar; 4]>) {
+            match t {
+                Type::TVar(u) => out.push(u.clone()),
+                _ => t.for_each_child(&mut |c| push_raw_tvars(c, out)),
+            }
+        }
         if self.mono_captures.is_empty() {
             return None;
         }
         let Type::TVar(root) = t else { return None };
-        if self.mono_captures.contains_key(&root.cell_addr()) {
+        if self.mono_capture_conflicted(root, incoming_lower, incoming_upper) {
             return Some(root.clone());
         }
         let mut seen: SmallVec<[usize; 8]> = SmallVec::new();
@@ -2769,16 +2837,29 @@ impl Solving {
                 continue;
             }
             seen.push(v.cell_addr());
-            if self.mono_captures.contains_key(&v.cell_addr()) {
+            if !v.same_cell(root) && self.mono_capture_conflicted(&v, None, None) {
                 return Some(v);
             }
-            inflow_cells(&v, true, true, &mut work);
+            // Walk provenance without skipping cells already bound during
+            // `fix()`: `release()` has not run yet, so their bounds stay intact.
+            v.peek(|c| {
+                for l in c.lower.iter() {
+                    push_raw_tvars(l, &mut work);
+                }
+                if let Some(k) = &c.solving {
+                    for f in k.feeders.iter().chain(k.from.iter()) {
+                        work.push(f.clone());
+                    }
+                }
+            });
         }
         None
     }
 
     pub(super) fn mono_capture_told(&self, v: &TVar, e: anyhow::Error) -> anyhow::Error {
-        let Some((fn_name, cap)) = self.mono_captures.get(&v.cell_addr()) else {
+        let Some(MonoCapture { fn_name, cap, .. }) =
+            self.mono_captures.get(&v.cell_addr())
+        else {
             return e;
         };
         if e.chain().any(|c| {
@@ -2804,7 +2885,7 @@ impl Solving {
             Some(i) => placed(&self.made_at[i], e),
             None => e,
         };
-        match self.mono_capture_for(&Type::TVar(v.clone())) {
+        match self.mono_capture_for(&Type::TVar(v.clone()), None, None) {
             Some(u) => self.mono_capture_told(&u, e),
             None => e,
         }

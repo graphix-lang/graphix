@@ -44,7 +44,7 @@ with its history. Pins: `generic_error_raises`,
 `raise_wraps_an_array_of_a_chains_form`.
 
 ```graphix
-let error_display: [null, string] = null;
+let mut error_display: [null, string] = null;
 let x = {
   catch(e) error_display <- "[e]";
   calc(in0)

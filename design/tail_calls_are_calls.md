@@ -39,7 +39,7 @@ node-walked their loop with fusion on, for these reasons:
 |---|---|---|
 | G1 position | the call is an argument of a node fusion does not descend into: a builtin with no fast call (`count(f(m))`, `uniq`, `once`, `array::group`), `~`, a literal with a non-fusing sibling | 7 |
 | G2 local `let rec` | defined in a nested block: an operand, an array element, a HOF callback body ("function-valued let") | 8 |
-| G3 argument | an argument that does not fuse fails the whole call instead of entering as an input: `f(10, { let s = 0; s <- 1; s })` | 2 |
+| G3 argument | an argument that does not fuse fails the whole call instead of entering as an input: `f(10, { let mut s = 0; s <- 1; s })` | 2 |
 | G4 body shape | a primitive-union result (`i64`/`f64`, `i64`/`bool`), a slice rest bind `[_, tail..]`, a nullable scrutinee bind, a function-valued `let` in the body, a tail and a non-tail self call together, a shadowed `let` with a cast | 10 |
 | rule | a reference read, a `?` under a handler, a `<-` to an outer variable, a stateless builtin with no fast call (`is_err`, `opt::*`, `product`) | 2 |
 

@@ -156,7 +156,7 @@ impl Family {
             Family::SameForm => &["the same runtime form"],
             Family::EscapeMut => &[
                 "declared type variable meets a value from outside",
-                "a generic function cannot capture",
+                "writes it to a binding outside its let",
             ],
             Family::VarianceCoerce => &["does not contain"],
             Family::QopNoError => &["NoError"],

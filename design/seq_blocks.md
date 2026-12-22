@@ -387,10 +387,10 @@ lowered where it stands.
 
 ```graphix
 {
-  let pc: i64 = -1;
+  let mut pc: i64 = -1;
   let idle = select pc { -1 => true, _ => false };
-  let r = never();                          // the block's value
-  let t_c = never();                        // the trigger snapshot, each try's `e` and join cell
+  let mut r = never();                      // the block's value
+  let mut t_c = never();                    // the trigger snapshot, each try's `e` and join cell
   catch(#seqcatch) { pc <- -1; #seqcatch? }; // the machine's handler + abort action
   <abort event>;                            // §9, when the seq has one
   let go = filter(<trigger>, |#seqarg| #seqarg ~ idle); // busy-drop
@@ -1051,7 +1051,7 @@ numbers its arrivals and drops only those below it.
 
 ```graphix
 let edge = uniq(idle);
-let armed = false;
+let mut armed = false;
 armed <- !edge;                             // true from the cycle after entry
 let ab = filter(select edge { true => never(), false => <expr> }, |x| x ~ armed);
 catch(e) ..;

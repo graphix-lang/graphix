@@ -131,7 +131,7 @@ exactly what is written for it, `Any` where nothing is
 (`tvar_constraints.md`, "A declared variable"): it refuses "the body
 needs 'a within Number + Singleton, which the signature does not declare"
 (`Family::refuses_with`). Open: equating two declared variables;
-writing a parameter `x: 'a` to an outer `let y = never()` (`y <- x`).
+writing a parameter `x: 'a` to an outer `let mut y = never()` (`y <- x`).
 
 **3. Call conflicts.** Site: a call argument. (a) The callee's resolved
 parameter type is concrete: substitute a literal of a disjoint type.
@@ -163,7 +163,7 @@ whose parent is one of:
 - a struct field read (a union with a non-struct member is refused);
 - a call argument with a concrete parameter type, the callee no lambda
   with an unannotated parameter (which may be a cell shared with the
-  environment, `|y| z <- y` over `let z = never()`, that the call widens)
+  environment, `|y| z <- y` over `let mut z = never()`, that the call widens)
   and no function of the subject's own modules (whose state is such a
   cell as well): a bare callee is rigid only as a builtin or a `let` of
   a lambda literal with every parameter annotated, since any other name
@@ -371,16 +371,17 @@ is family 1's, whose call sites it made.
 **13. Escaping `&mut` and contravariant params.** Site: an unwritten,
 unannotated, non-recursive top-level `let f = |.., x: 'a, ..| body` with a
 positional parameter typed directly by a declared type variable `'a`.
-Mutation: bind an outer open cell `let tm__0 = never()` before `f`, and
-prepend inside `f`'s body either `tm__0 <- &mut x` (escaping an invariant
-writable reference) or `let tm__1: Tm__0<'a> = |tm__2| 0; tm__0 <- tm__1`
-over `type Tm__0<'p> = fn('p) -> i64` (escaping a contravariant typedef
-application). Rule: an explicitly generic function cannot capture an outer
-binding whose type is still open (`node/bind.rs` / `open_outer_capture`,
-"a generic function cannot capture"), and `Solving::extrude` rejects any
-remaining rigid escape ("declared type variable meets a value from outside").
-Right site: the inserted outer binding(s) and the mutated `let f`. Built
-(`escape-mut`).
+Mutation: insert a higher-order factory `tm__mk` fed an outer open cell
+`let mut tm__0 = never()` and used to implement a polymorphic trait method
+(`impl Tm__T for i64 { let m = tm__mk(&mut tm__0) }`), cycling across
+invariant `&mut` escape (`val m: fn(self, x: 'a) -> 'a` and `val m: fn(self) -> &mut 'a`)
+and contravariant typedef escape (`type Tm__0<'p> = fn('p) -> i64`,
+`val m: fn(self, f: Tm__0<'a>) -> i64`). Because `tm__mk` captures nothing and
+`let m = tm__mk(..)` is a call rather than a lambda literal, B9 does not fire
+and `Solving::extrude` (through `fits`) must refuse the escaping rigid `'a`
+("writes it to a binding outside its let" / "declared type variable meets a
+value from outside"). Right site: the inserted outer binding(s), trait, and
+impl. Built (`escape-mut`).
 
 **14. Contravariant and invariant typedef subtyping.** Site: (a) an
 existing single-parameter unconstrained alias `type Foo<'a> = ...` whose
@@ -406,7 +407,7 @@ body` with a positional parameter `x: 'a` whose variable `'a` is unguarded
 (every constraint on `'a` is `Any` or absent, and no signature position
 applies a typedef to `'a` that could supply a bound). Mutation: prepend a
 block `{ catch(tm__e) 0; ... ? }` stripping an error union that holds `'a`
-via (0) a deferred open cell (`let tm__1 = never(); tm__1 <- error(`Tm__0);
+via (0) a deferred open cell (`let mut tm__1 = never(); tm__1 <- error(`Tm__0);
 tm__1 <- x; tm__1?`), (1) a direct union (`let tm__1: ['a, Error<`Tm__0>] =
 x; tm__1?`), or (2) a deferred alias (`type Tm__0<'p> = 'p`). Rule:
 `bounds::strippable` and `bounds::strip` (`typ/bounds/mod.rs`,

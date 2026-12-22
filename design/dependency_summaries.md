@@ -26,15 +26,15 @@ to decide this from the seq's own text, before compilation: it saw
 pending writes. Four programs showed where that fell short:
 
 ```graphix
-let b = 0; let put = |v| { b <- v; v };
+let mut b = 0; let put = |v| { b <- v; v };
 seq go { put(5); let s = b; s }                      // was 0, is 5
 
-let c = 0; let r = &c; let set = |p: &i64, v| { *p <- v; v };
+let mut c = 0; let r = &mut c; let set = |p: &mut i64, v| { *p <- v; v };
 seq go { set(r, 5); let s = c; s }                   // was 0, is 5
 
 seqq go { put2(5); until true; let s = b2; s }       // was 0 for good, is 5
 
-let v = 0; let w = never();                          // v <- 7 at 50ms, w <- 1 at 100ms
+let mut v = 0; let mut w = never();                  // v <- 7 at 50ms, w <- 1 at 100ms
 seq go { let a = v; let b = w; a + b }               // was 8, is 1
 ```
 

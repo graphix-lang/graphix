@@ -1379,8 +1379,8 @@ async fn fused_program_image(program: &str) -> Result<Bytes> {
 /// immutable `let` refuses writes and `&mut` while the program lives and after
 /// it is dropped, a `let mut` (in root or program, including a warm-restored
 /// `CallSite`) accepts writes and `&mut` and updates live callers, a stdlib
-/// binding refuses cross-module writes, and `Binder::{Rec, Formal,
-/// SelectPattern, Catch}` keep their refusal reasons.
+/// binding refuses cross-module writes, and a restored `let rec` (`Binder::Rec`)
+/// keeps its refusal reason.
 #[tokio::test]
 async fn a_restored_static_call_holds_its_callee_while_it_lives() -> Result<()> {
     let cfg_with_f = |tx| -> Result<GXConfigBuilder> {
@@ -1455,28 +1455,12 @@ async fn a_restored_static_call_holds_its_callee_while_it_lives() -> Result<()> 
             let pv = eval_on(&warm, &mut warm_rx, "pm").await?;
             assert_eq!(pv, Value::I64(42), "{program}");
         }
-        // CR claude for claude: [test-gap/low] Only `rf` (`Binder::Rec`) is a
-        // restored binding here. The formal, select pattern and catch cases are
-        // source compiled after the restore, so they pass whatever the image
-        // does with those three. Bind them in the imaged program, or claim only
-        // `Rec`. (rev1221b-08)
-
-        // Restored Binder::{Rec, Formal, SelectPattern, Catch} keep their refusal reasons.
-        for (src, needle) in [
-            ("rf <- |n: i64| -> i64 n", "recursive bindings are immutable"),
-            (
-                "{ let g = |x: i64| { x <- 1; x }; g(0) }",
-                "function parameters are immutable",
-            ),
-            ("select 1 { n => { n <- 2; n } }", "select pattern bindings are immutable"),
-            (
-                "{ catch(e) { e <- error(2); 0 }; error(1)? }",
-                "catch bindings are immutable",
-            ),
-        ] {
-            let err = warm.rt.compile(ArcStr::from(src)).await.unwrap_err();
-            assert!(format!("{err:#}").contains(needle), "{program} / {src}: {err:#}");
-        }
+        let rec_err =
+            warm.rt.compile(literal!("rf <- |n: i64| -> i64 n")).await.unwrap_err();
+        assert!(
+            format!("{rec_err:#}").contains("recursive bindings are immutable"),
+            "{program}: {rec_err:#}"
+        );
         drop(root);
         let e2 = write_imm().await.expect_err(program);
         assert!(

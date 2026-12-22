@@ -18,6 +18,10 @@ use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::ops::ControlFlow;
 
+/// Maximum number of remaining disjuncts before product splitting coarsens to
+/// avoid exponential blowup.
+const SPLIT_BUDGET: usize = 1024;
+
 /// What one pattern makes of one type: the part it admits, what it
 /// leaves, and what its names are bound to.
 #[derive(Clone)]
@@ -25,6 +29,7 @@ pub(super) struct Routed {
     pub(super) part: Rem,
     pub(super) rest: Rem,
     pub(super) binds: Vec<(TVar, Type)>,
+    pub(super) coarsened: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -512,18 +517,28 @@ impl Solving {
                                 part: Rem::empty(),
                                 rest: Rem::Plain(t),
                                 binds: vec![],
+                                coarsened: false,
                             },
                             false => Routed {
                                 part: Rem::Plain(t),
                                 rest: Rem::empty(),
                                 binds: vec![],
+                                coarsened: false,
                             },
                         }
                     }
-                    r if r.is_empty() => {
-                        Routed { part: Rem::empty(), rest: r.clone(), binds: vec![] }
-                    }
-                    r => Routed { part: r.clone(), rest: Rem::empty(), binds: vec![] },
+                    r if r.is_empty() => Routed {
+                        part: Rem::empty(),
+                        rest: r.clone(),
+                        binds: vec![],
+                        coarsened: false,
+                    },
+                    r => Routed {
+                        part: r.clone(),
+                        rest: Rem::empty(),
+                        binds: vec![],
+                        coarsened: false,
+                    },
                 });
             }
             let captured = pat.captures() as u32;
@@ -631,12 +646,18 @@ impl Solving {
                             .map(|r| Rem::Plain(r.clone()))
                             .unwrap_or_else(Rem::empty),
                         binds: vec![],
+                        coarsened: false,
                     });
                 }
                 (orig, Rem::Plain(exp))
             }
             r if r.is_empty() => {
-                return Ok(Routed { part: Rem::empty(), rest: r.clone(), binds: vec![] });
+                return Ok(Routed {
+                    part: Rem::empty(),
+                    rest: r.clone(),
+                    binds: vec![],
+                    coarsened: false,
+                });
             }
             r => (None, r.clone()),
         };
@@ -671,7 +692,12 @@ impl Solving {
             if no_error {
                 r.part = self.less_rem(env, false, &r.part, &errors);
                 if r.part.is_empty() {
-                    return Ok(Routed { part: Rem::empty(), rest: cur, binds: vec![] });
+                    return Ok(Routed {
+                        part: Rem::empty(),
+                        rest: cur,
+                        binds: vec![],
+                        coarsened: false,
+                    });
                 }
             }
             let rest = Rem::within(var, r.rest);
@@ -708,7 +734,7 @@ impl Solving {
             if sealed_traits.is_empty() {
                 let r =
                     self.route_memo(env, pat, &Rem::Plain(Type::Any), sub_opts, memo)?;
-                return Ok(Routed { rest: cur, ..r });
+                return Ok(Routed { rest: cur, coarsened: false, ..r });
             }
             let mut narrowed: Option<Type> = None;
             for id in sealed_traits {
@@ -733,7 +759,7 @@ impl Solving {
             }
             let target = Rem::Plain(narrowed.unwrap_or(Type::Bottom));
             let r = self.route_memo(env, pat, &target, sub_opts, memo)?;
-            return Ok(Routed { rest: cur, ..r });
+            return Ok(Routed { rest: cur, coarsened: false, ..r });
         }
         if let Rem::Plain(Type::Set(ms)) = &cur {
             let mut local = (memo.is_none() && ms.len() > 1).then(RouteMemo::new);
@@ -746,11 +772,13 @@ impl Solving {
             let mut binds = vec![];
             let mut all_whole = orig_ref.is_some() && !ms.is_empty();
             let mut all_rest = orig_ref.is_some() && !ms.is_empty();
+            let mut coarsened = false;
             for m in ms.iter() {
                 let mr = Rem::Plain(m.clone());
                 let r = self.route_memo(env, pat, &mr, opts, active.as_deref_mut())?;
                 all_whole &= !empty(env, m) && !r.part.is_empty() && r.rest.is_empty();
                 all_rest &= !r.rest.is_empty() && r.rest.same_as(&mr);
+                coarsened |= r.coarsened;
                 parts.push(r.part);
                 rests.push(r.rest);
                 binds.extend(r.binds);
@@ -763,7 +791,8 @@ impl Solving {
                 (true, Some(orig)) => Rem::Plain(orig.clone()),
                 _ => Rem::union(rests.drain(..)),
             };
-            return Ok(Routed { part, rest, binds: merge_binds(binds) });
+            let coarsened = coarsened && !rest.is_empty();
+            return Ok(Routed { part, rest, binds: merge_binds(binds), coarsened });
         }
         if let Rem::Set(ms) = &cur {
             let mut local = (memo.is_none() && ms.len() > 1).then(RouteMemo::new);
@@ -774,16 +803,21 @@ impl Solving {
             let mut parts: LPooled<Vec<Rem>> = LPooled::take();
             let mut rests: LPooled<Vec<Rem>> = LPooled::take();
             let mut binds = vec![];
+            let mut coarsened = false;
             for m in ms.iter() {
                 let r = self.route_memo(env, pat, m, opts, active.as_deref_mut())?;
+                coarsened |= r.coarsened;
                 parts.push(r.part);
                 rests.push(r.rest);
                 binds.extend(r.binds);
             }
+            let rest = Rem::union(rests.drain(..));
+            let coarsened = coarsened && !rest.is_empty();
             return Ok(Routed {
                 part: Rem::union(parts.drain(..)),
-                rest: Rem::union(rests.drain(..)),
+                rest,
                 binds: merge_binds(binds),
+                coarsened,
             });
         }
         let named = |v: &Option<TVar>, part: &Rem, mut binds: Vec<(TVar, Type)>| {
@@ -794,21 +828,31 @@ impl Solving {
         };
         let orig_rem =
             || orig_ref.map(|r| Rem::Plain(r.clone())).unwrap_or_else(|| cur.clone());
-        let none = || Routed { part: Rem::empty(), rest: orig_rem(), binds: vec![] };
+        let none = || Routed {
+            part: Rem::empty(),
+            rest: orig_rem(),
+            binds: vec![],
+            coarsened: false,
+        };
         // the products that fail in a first component
         let product_rests =
-            |rs: &[Routed], xs: &[Rem], wrap: &dyn Fn(Vec<Rem>) -> Rem| {
+            |rs: &[Routed], xs: &[Rem], wrap: &dyn Fn(Vec<Rem>) -> Rem| -> (Rem, bool) {
+                let child_coarsened = rs.iter().any(|r| r.coarsened);
                 if !opts.need_rest {
-                    return match rs.iter().all(|r| r.rest.is_empty()) {
+                    let rest = match rs.iter().all(|r| r.rest.is_empty()) {
                         true => Rem::empty(),
                         false => wrap(xs.to_vec()),
                     };
+                    return (rest, child_coarsened);
                 }
                 for (r, x) in rs.iter().zip(xs.iter()) {
                     if !r.rest.is_empty() && r.rest.same_as(x) {
-                        return orig_ref
-                            .map(|r| Rem::Plain(r.clone()))
-                            .unwrap_or_else(|| wrap(xs.to_vec()));
+                        return (
+                            orig_ref
+                                .map(|r| Rem::Plain(r.clone()))
+                                .unwrap_or_else(|| wrap(xs.to_vec())),
+                            child_coarsened,
+                        );
                     }
                 }
                 let mut rests: LPooled<Vec<Rem>> = LPooled::take();
@@ -824,16 +868,19 @@ impl Solving {
                             if (opts.coarsen_split || large_branch || is_large)
                                 && !rests.is_empty()
                             {
-                                return orig_ref
-                                    .map(|r| Rem::Plain(r.clone()))
-                                    .unwrap_or_else(|| wrap(xs.to_vec()));
+                                return (
+                                    orig_ref
+                                        .map(|r| Rem::Plain(r.clone()))
+                                        .unwrap_or_else(|| wrap(xs.to_vec())),
+                                    child_coarsened || opts.coarsen_split,
+                                );
                             }
                             large_branch |= is_large;
                             rests.push(wrap(ts));
                         }
                     }
                 }
-                Rem::union(rests.drain(..))
+                (Rem::union(rests.drain(..)), child_coarsened)
             };
         // each sub-pattern over its component; the part is a product, the
         // rest the products that fail in a first component
@@ -855,13 +902,15 @@ impl Solving {
                         .map(|r| Rem::Plain(r.clone()))
                         .unwrap_or_else(|| wrap(xs.to_vec())),
                     binds: vec![],
+                    coarsened: false,
                 });
             }
             let rs: SmallVec<[Routed; 4]> = rs.into_iter().collect::<Result<_>>()?;
-            let rest = product_rests(&rs, xs, wrap);
+            let (rest, coarsened) = product_rests(&rs, xs, wrap);
+            let coarsened = coarsened && !rest.is_empty();
             let part = wrap(rs.iter().map(|r| r.part.clone()).collect());
             let binds = rs.into_iter().flat_map(|r| r.binds).collect();
-            Ok(Routed { binds: named(all, &part, binds), part, rest })
+            Ok(Routed { binds: named(all, &part, binds), part, rest, coarsened })
         };
         let any = |n: usize| vec![Rem::Plain(Type::Any); n];
         match (pat, &cur) {
@@ -869,6 +918,7 @@ impl Solving {
                 binds: named(v, &cur, vec![]),
                 part: cur,
                 rest: Rem::empty(),
+                coarsened: false,
             }),
             (Pat::Bool(all, want), Rem::Bool(have)) => match want == have {
                 true => {
@@ -877,6 +927,7 @@ impl Solving {
                         binds: named(all, &part, vec![]),
                         part,
                         rest: Rem::empty(),
+                        coarsened: false,
                     })
                 }
                 false => Ok(none()),
@@ -893,7 +944,12 @@ impl Solving {
                         Rem::Plain(Type::Primitive(other)),
                     ]),
                 };
-                Ok(Routed { binds: named(all, &part, vec![]), part, rest })
+                Ok(Routed {
+                    binds: named(all, &part, vec![]),
+                    part,
+                    rest,
+                    coarsened: false,
+                })
             }
             (Pat::Bool(all, want), Rem::Plain(Type::Any)) => {
                 let part = Rem::Bool(*want);
@@ -901,6 +957,7 @@ impl Solving {
                     binds: named(all, &part, vec![]),
                     part,
                     rest: Rem::Plain(Type::Any),
+                    coarsened: false,
                 })
             }
             (Pat::Test(test, p), _) => {
@@ -918,6 +975,7 @@ impl Solving {
                     part: self.by_test_rem(env, &cur, lit, true),
                     rest,
                     binds: vec![],
+                    coarsened: false,
                 })
             }
             (Pat::LitVal(lit, v), _) => {
@@ -929,6 +987,7 @@ impl Solving {
                     part: self.by_test_rem(env, &cur, lit, true),
                     rest,
                     binds: vec![],
+                    coarsened: false,
                 })
             }
             // which instance it is is not known: the payload is read as
@@ -966,6 +1025,7 @@ impl Solving {
                                 binds: named(all, &whole, r.binds),
                                 part: whole,
                                 rest: Rem::Plain(Type::Any),
+                                coarsened: false,
                             })
                         } else {
                             let any_rem = Rem::Plain(Type::Any);
@@ -973,6 +1033,7 @@ impl Solving {
                                 binds: named(all, &any_rem, r.binds),
                                 part: any_rem.clone(),
                                 rest: any_rem,
+                                coarsened: false,
                             })
                         }
                     }
@@ -997,26 +1058,17 @@ impl Solving {
                     true => none(),
                     false => {
                         let part = Rem::payload(whole.clone(), r.part);
+                        let rest = Rem::payload(whole, r.rest);
+                        let coarsened = r.coarsened && !rest.is_empty();
                         Routed {
                             binds: named(all, &part, r.binds),
                             part,
-                            rest: Rem::payload(whole, r.rest),
+                            rest,
+                            coarsened,
                         }
                     }
                 })
             }
-            // CR claude for claude: [bug/medium] The budget added for
-            // rev1221-16 refuses selects that are exhaustive. Past 64 parts the
-            // rest is widened, and the select is told "missing match cases" for
-            // values its alternatives cover. That was my recommendation (D92),
-            // and I called the widening harmless; it is not. Of 2,400 generated
-            // covers in one arm, 23 are refused here and 87f6cb213 accepts all
-            // 2,400; the smallest is 15 alternatives over 8 fields. With 1024
-            // in place of 64 all 2,400 pass, the slowest in 0.7 s, and `cost.py
-            // orpat 8` checks in 0.4 s (4096: 3.4 s). A cover past any budget
-            // should be told the select is too large to check exactly, not that
-            // a case is missing. probe:
-            // design/review-2026-12-21/repro/rev1221b-04.gx (rev1221b-04)
             (Pat::Or(ps), _) => {
                 let mut local = (memo.is_none() && ps.len() > 1).then(RouteMemo::new);
                 let mut active = match memo {
@@ -1026,11 +1078,13 @@ impl Solving {
                 let mut reach = cur;
                 let mut parts: LPooled<Vec<Rem>> = LPooled::take();
                 let mut binds = vec![];
+                let mut coarsened = false;
                 for (idx, p) in ps.iter().enumerate() {
                     if reach.is_empty() {
                         break;
                     }
-                    let coarsen_split = opts.coarsen_split || reach.top_len() >= 64;
+                    let coarsen_split =
+                        opts.coarsen_split || reach.top_len() >= SPLIT_BUDGET;
                     let alt_opts = if idx + 1 < ps.len() {
                         RouteOpts { need_rest: true, coarsen_split, ..opts }
                     } else {
@@ -1038,14 +1092,17 @@ impl Solving {
                     };
                     let r =
                         self.route_memo(env, p, &reach, alt_opts, active.as_deref_mut())?;
+                    coarsened |= r.coarsened;
                     parts.push(r.part);
                     binds.extend(r.binds);
                     reach = r.rest;
                 }
+                let coarsened = coarsened && !reach.is_empty();
                 Ok(Routed {
                     part: Rem::union(parts.drain(..)),
                     rest: reach,
                     binds: merge_binds(binds),
+                    coarsened,
                 })
             }
             (pat, _)
@@ -1088,6 +1145,7 @@ impl Solving {
                 }
                 let rs: SmallVec<[Routed; 4]> = rs.into_iter().collect::<Result<_>>()?;
                 let whole = rs.iter().all(|r| r.rest.is_empty());
+                let elem_coarsened = rs.iter().any(|r| r.coarsened);
                 // an array of nothing is the empty array alone
                 let empty_elem = empty(env, &e);
                 let rest = match (whole, run) {
@@ -1114,7 +1172,8 @@ impl Solving {
                         Rem::lengths(env, array, taken | below, from)
                     }
                 };
-                Ok(Routed { binds: named(all, &part, binds), part, rest })
+                let coarsened = elem_coarsened && !rest.is_empty();
+                Ok(Routed { binds: named(all, &part, binds), part, rest, coarsened })
             }
             (pat, Rem::Plain(Type::Primitive(p)))
                 if let Some((_, false, ..)) = pat.elems_parts()
@@ -1148,7 +1207,7 @@ impl Solving {
                     opts,
                     memo,
                 )?;
-                Ok(Routed { rest: Rem::Plain(Type::Any), ..r })
+                Ok(Routed { rest: Rem::Plain(Type::Any), coarsened: false, ..r })
             }
             (Pat::Tuple(all, ps), Rem::Plain(Type::Tuple(xs)))
                 if ps.len() == xs.len() =>
@@ -1178,7 +1237,7 @@ impl Solving {
                     memo,
                     &Rem::tuple,
                 )?;
-                Ok(Routed { rest: Rem::Plain(Type::Any), ..r })
+                Ok(Routed { rest: Rem::Plain(Type::Any), coarsened: false, ..r })
             }
             (Pat::Variant(all, name, ps), Rem::Plain(Type::Variant(have, xs, at)))
                 if name == have && ps.len() == xs.len() =>
@@ -1204,7 +1263,7 @@ impl Solving {
                     memo,
                     &|ts| Rem::variant(name.clone(), WrittenAt::default(), ts),
                 )?;
-                Ok(Routed { rest: Rem::Plain(Type::Any), ..r })
+                Ok(Routed { rest: Rem::Plain(Type::Any), coarsened: false, ..r })
             }
             (Pat::Struct(all, fs, exhaustive), Rem::Plain(Type::Struct(xs)))
                 if fs.iter().all(|(n, _)| xs.iter().any(|(m, ..)| m == n))
@@ -1256,7 +1315,7 @@ impl Solving {
                             .map(|((n, _), t)| (n.clone(), t, WrittenAt::default())),
                     )
                 })?;
-                Ok(Routed { rest: Rem::Plain(Type::Any), ..r })
+                Ok(Routed { rest: Rem::Plain(Type::Any), coarsened: false, ..r })
             }
             _ => Ok(none()),
         }
@@ -1341,17 +1400,18 @@ impl Solving {
     }
 
     /// Route one arm's pattern `pat` against the matching buckets of `reach`,
-    /// returning the admitted part and bindings, and updating `reach` when
-    /// `!guarded`.
+    /// returning the admitted part, bindings, and whether product splitting
+    /// hit `SPLIT_BUDGET` while leaving a non-empty rest, and updating `reach`
+    /// when `!guarded`.
     pub(super) fn route_reach(
         &self,
         env: &Env,
         pat: &Pat,
         guarded: bool,
         reach: &mut Reach,
-    ) -> Result<(Rem, Vec<(TVar, Type)>)> {
+    ) -> Result<(Rem, Vec<(TVar, Type)>, bool)> {
         if reach.is_empty() {
-            return Ok((Rem::empty(), vec![]));
+            return Ok((Rem::empty(), vec![], false));
         }
         let initial_count = reach.count;
         let target = pat_target(pat);
@@ -1362,7 +1422,7 @@ impl Solving {
             reach.take_target(&target, &mut touched);
         }
         if touched.is_empty() {
-            return Ok((Rem::empty(), vec![]));
+            return Ok((Rem::empty(), vec![], false));
         }
         if matches!(target, PatTarget::Any) {
             let mut wholes: SmallVec<[TVar; 2]> = SmallVec::new();
@@ -1395,17 +1455,19 @@ impl Solving {
                     binds.push((v, erased.clone()));
                 }
             }
-            return Ok((part, binds));
+            return Ok((part, binds, false));
         }
         let mut local = (touched.len() > 1).then(RouteMemo::new);
         let mut parts: LPooled<Vec<Rem>> = LPooled::take();
         let mut binds = vec![];
+        let mut coarsened = false;
         let total = touched.len();
         for (idx, m) in touched.drain(..).enumerate() {
             let remaining = total - idx;
             let opts = RouteOpts {
                 need_rest: !guarded,
-                coarsen_split: initial_count >= 64 || reach.count + remaining >= 64,
+                coarsen_split: initial_count >= SPLIT_BUDGET
+                    || reach.count + remaining >= SPLIT_BUDGET,
                 under_open_cell: false,
             };
             let r = self.route_memo(env, pat, &m, opts, local.as_mut())?;
@@ -1413,11 +1475,12 @@ impl Solving {
                 parts.push(r.part);
             }
             if !guarded {
+                coarsened |= r.coarsened && !r.rest.is_empty();
                 reach.push(env, r.rest);
             }
             binds.extend(r.binds);
         }
-        Ok((Rem::union(parts.drain(..)), merge_binds(binds)))
+        Ok((Rem::union(parts.drain(..)), merge_binds(binds), coarsened))
     }
 
     /// [`Self::select_route`], with `arm` the arm being routed when it
@@ -1448,6 +1511,7 @@ impl Solving {
         let mut reach = Reach::from_rem(env, Rem::Plain(initial));
         let mut binds: LPooled<Vec<(TVar, Type, usize)>> = LPooled::take();
         let mut hits: LPooled<Vec<usize>> = LPooled::take();
+        let mut coarsened = false;
         let template = self.selects[id].template.clone();
         for (i, arm) in template.arms.iter().enumerate() {
             if reach.is_empty() {
@@ -1527,8 +1591,9 @@ impl Solving {
                     }
                 }
             }
-            let (part, arm_binds) =
+            let (part, arm_binds, arm_coarsened) =
                 self.route_reach(env, &arm.pat, arm.guarded, &mut reach)?;
+            coarsened |= arm_coarsened;
             if let Pat::Struct(_, _, false) = &arm.pat {
                 self.one_layout(env, id, i, &part)?
             }
@@ -1566,6 +1631,14 @@ impl Solving {
                     self.select_undo.push(SelectUndo::Waiting(id));
                 }
                 return Ok(());
+            }
+            if coarsened {
+                bail!(
+                    "select is too large to check exhaustiveness exactly (exceeded \
+                     {SPLIT_BUDGET}-part split budget): add a catch-all `_` arm or split \
+                     the pattern ({})",
+                    template.at
+                );
             }
             return Err(template.missing_case(&rem.format_missing(env)));
         }

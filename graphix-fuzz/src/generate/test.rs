@@ -198,17 +198,28 @@ fn audit_bug_shapes_reachable() {
     }
 }
 
-// CR claude for claude: [test-gap/low] The place counter passes without places.
-// On the generator at 87f6cb213, the one this test was written to catch, it
-// counts 43 in 1,000 programs (10 are needed) while 6 hold a real `&mut x.f` or
-// `&mut x[0]`. Count `ByRef` nodes over a field or an index in the AST, not
-// text. (rev1221b-07)
-
 /// `let mut` surface shapes (refs, places, moving array refs, destructured
 /// `let mut`, mutable lambda rebinding, and `seq`/`seqq`/`on`/`fresh let mut`)
 /// all generate at healthy rates.
 #[test]
 fn let_mut_shapes_reachable() {
+    use graphix_compiler::{
+        expr::{Expr, ExprKind, Origin, parser},
+        typ::Mutability,
+    };
+    fn walk_byref(e: &Expr, bare: &mut bool, place: &mut bool) {
+        if let ExprKind::ByRef(Mutability::Mut, inner) = &e.kind {
+            match &inner.unparen().kind {
+                ExprKind::Ref { .. } => *bare = true,
+                ExprKind::StructRef { .. }
+                | ExprKind::TupleRef { .. }
+                | ExprKind::ArrayRef { .. }
+                | ExprKind::MapRef { .. } => *place = true,
+                _ => (),
+            }
+        }
+        e.for_each_child(&mut |c| walk_byref(c, bare, place));
+    }
     let cfg = GenCfg::default();
     let mut rng = Rng::new(77);
     let (mut bare_mut_ref, mut place_mut_ref, mut moving_mut_ref) = (0, 0, 0);
@@ -216,26 +227,28 @@ fn let_mut_shapes_reachable() {
     const N: usize = 1000;
     for _ in 0..N {
         let (prog, _) = gen_program_stats(&cfg, &mut rng);
-        if prog.contains("= &mut v") {
+        let (main, extras) =
+            crate::files::split(&prog).expect("generated program splits");
+        let (mut has_bare, mut has_place) = (false, false);
+        for src in std::iter::once(main).chain(
+            extras
+                .iter()
+                .filter(|(name, _)| name.ends_with(".gx"))
+                .map(|(_, s)| s.as_str()),
+        ) {
+            let exprs = parser::parse(Origin::unspecified(src))
+                .expect("generated program parses");
+            for e in exprs.iter() {
+                walk_byref(e, &mut has_bare, &mut has_place);
+            }
+        }
+        if has_bare {
             bare_mut_ref += 1;
         }
-        if prog.contains("&mut v")
-            && (prog.contains("].")
-                || prog.contains("[0]")
-                || prog.contains("[1]")
-                || prog.contains("{\"k0\"}")
-                || prog.contains("{\"a\"}")
-                || prog.split("&mut ").skip(1).any(|s| {
-                    let head = s
-                        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '.')
-                        .next()
-                        .unwrap_or("");
-                    head.contains('.')
-                }))
-        {
+        if has_place {
             place_mut_ref += 1;
         }
-        if prog.contains("<- i64:-1") && prog.contains("&mut ") {
+        if prog.contains("<- i64:-1") && has_place {
             moving_mut_ref += 1;
         }
         if prog.contains("let mut (") || prog.contains("let mut {") {

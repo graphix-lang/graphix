@@ -713,18 +713,6 @@ impl RigidRef {
         format_compact!("{}", super::tvar::UndeclaredBound::new(self, env, needs))
     }
 
-    // CR claude for claude: [bug/medium] The refusals rev1221-02 added do not
-    // say what to write. `'a: Any` or `'a: Array<Any>` passed to `'c: Ord` says
-    // only "'a does not implement Ord", where a bare `'a` still gets "write 'a:
-    // Ord"; `'a: Any + Ord` is what passes. The advice is dropped here because
-    // `conjunct_implies` goes by `Type::implies`, which still holds that `Any`
-    // implies `Ord`, the rule the trait check gave up. A user trait has it too,
-    // and there it refuses more than it must: `'a: Array<i64>` passed to `'c:
-    // Show` is refused although `impl<'e: Any> Show for Array<'e>` covers every
-    // array (87f6cb213 ran it, and `'a: Array<i64> + Show` runs now).
-    // `rigid_any_does_not_implement_ord` and `_user_trait` pin only the short
-    // text. probe: design/review-2026-12-21/repro/rev1221b-03.gx (rev1221b-03)
-
     /// The refusal naming every bound of `needs` the signature of a definition
     /// being checked does not declare for this rigid variable.
     pub fn undeclared_needs(

@@ -43,7 +43,7 @@ val queuefn: fn<'a: Function>(?#count: [&mut i64, null], #clock: Any, f: 'a) -> 
 
 ```graphix
 let trig = sys::time::timer(duration:1.s, true);
-let depth = 0;
+let mut depth = 0;
 let slow = queuefn(#clock: trig, #count: &mut depth, real_slow_fn);
 let result = slow(x, y);   // spends a permit, or waits for one
 ```

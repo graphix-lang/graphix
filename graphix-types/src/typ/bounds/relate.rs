@@ -1069,7 +1069,9 @@ impl Solving {
         match r {
             Ok(()) => Ok(()),
             Err(e) if self.attempts == 0 => {
-                let hit = [a, b].into_iter().find_map(|t| self.mono_capture_for(t));
+                let hit = self
+                    .mono_capture_for(a, None, Some(b))
+                    .or_else(|| self.mono_capture_for(b, Some(a), None));
                 if b.is_settled_bottom() || hit.is_some() {
                     let mut ae = self.into_error(env, a, b, e);
                     if b.is_settled_bottom() {

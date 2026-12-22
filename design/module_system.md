@@ -655,7 +655,7 @@ quantifiers (`fn<'a: ..>`) or not, is read as a copy
 (`Type::scheme_read`, which copies a typedef application whose arguments
 hold a cell a copy takes, `Type::copied_outside_functions`, as it copies
 a function type). A name that aliases a generalized binding and is
-written locally (`let g = m::c; g <- ..`) holds an instance of its own,
+written locally (`let mut g = m::c; g <- ..`) holds an instance of its own,
 the value restriction (`Bind::forwards`).
 
 ## Resolution
