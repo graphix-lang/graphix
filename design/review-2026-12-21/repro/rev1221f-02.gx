@@ -1,0 +1,36 @@
+// `graphix --check` takes seconds on types that name each other in a cycle,
+// and more than twice as long for each type added.
+trait Show { val show: fn(self) -> string };
+
+impl Show for i64 { let show = |self| "i" };
+impl<'e: Show, 'f: Show> Show for ('e, 'f) { let show = |self| "p" };
+impl Show for `K0 { let show = |self| "k" };
+impl Show for `K1 { let show = |self| "k" };
+impl Show for `K2 { let show = |self| "k" };
+impl Show for `K3 { let show = |self| "k" };
+impl Show for `K4 { let show = |self| "k" };
+impl Show for `K5 { let show = |self| "k" };
+impl Show for `K6 { let show = |self| "k" };
+impl Show for `K7 { let show = |self| "k" };
+impl Show for `K8 { let show = |self| "k" };
+impl Show for `K9 { let show = |self| "k" };
+impl Show for `K10 { let show = |self| "k" };
+impl Show for `K11 { let show = |self| "k" };
+impl Show for `K12 { let show = |self| "k" };
+impl Show for `K13 { let show = |self| "k" };
+type T0 = [((T1, T2), (T3, T1)), `K0];
+type T1 = [((T2, T3), (T4, T2)), `K1];
+type T2 = [((T3, T4), (T5, T3)), `K2];
+type T3 = [((T4, T5), (T6, T4)), `K3];
+type T4 = [((T5, T6), (T7, T5)), `K4];
+type T5 = [((T6, T7), (T8, T6)), `K5];
+type T6 = [((T7, T8), (T9, T7)), `K6];
+type T7 = [((T8, T9), (T10, T8)), `K7];
+type T8 = [((T9, T10), (T11, T9)), `K8];
+type T9 = [((T10, T11), (T12, T10)), `K9];
+type T10 = [((T11, T12), (T13, T11)), `K10];
+type T11 = [((T12, T13), (T0, T12)), `K11];
+type T12 = [((T13, T0), (T1, T13)), `K12];
+type T13 = [((T0, T1), (T2, T0)), `K13];
+let f = |x: T0| Show::show(x);
+0

@@ -1457,6 +1457,19 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+// CR claude for claude: [perf/low] Types that name each other in a cycle still double
+// the check for each type added, on the concrete and `&mut` paths: the probe's 14 types
+// take 2.5 s of CPU, 16 take 12.7 s (rev1221e-05 fixed those with no cycle). Each impl
+// tried that does not fit calls `memo_invalidate_provisional`, a head for another type
+// included, so each question drops every answer saved so far that rests on the cycle.
+// Only an answer recorded since the attempt began can rest on it. Taking the length of
+// `provisional` before each attempt, and in `memo_record`, and dropping only what is
+// past it brings 14 types to 0.2 s and 18 to under 1 s; every graphix-types and
+// graphix-tests test passes and 12,000 random recursive types and bounds get the same
+// verdicts. A no that is not cached (`has_free`) must drop from its own mark too; the
+// calls after one bound of several fails then have nothing to do. probe:
+// design/review-2026-12-21/repro/rev1221f-02.gx (rev1221f-02)
+
 /// The impl of `trait_id` for `t`: the impl whose head can be made `t`. An
 /// impl's bound can ask the question again of the type it is being tried
 /// for (a recursive typedef under a generic impl): met again, it is

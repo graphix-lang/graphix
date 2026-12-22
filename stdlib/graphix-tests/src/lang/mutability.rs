@@ -993,6 +993,14 @@ run!(
     FuseExpect::Jit
 );
 
+// CR claude for claude: [test-gap/medium] No test fails if `MemoKey` loses its second
+// part, which keeps `trait_holds` (this type) apart from `bound_implies_trait` (every
+// type under it). With the two sharing a key, `'b: &i64 |x: (&i64, 'b)| Show::show(x)`
+// is accepted where `Show` has impls for `i64`, `&'e` and pairs but none for `&mut`:
+// the first part's yes answers for `'b`, which may be a `&mut i64`. All 33,037
+// graphix-types and graphix-tests tests still pass that way. Add it as a pin, refused
+// with `write 'b: &i64 + Show`. (rev1221f-03)
+
 run!(
     trait_holds_dag_typedef_linear,
     r#"{

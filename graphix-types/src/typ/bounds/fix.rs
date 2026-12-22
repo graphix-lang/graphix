@@ -1788,6 +1788,23 @@ impl Solving {
         self.hold_inner(env, name, bounds, t, true)
     }
 
+    // CR claude for claude: [bug/high] Older than this review's range (the 12-16
+    // release does it too). A generic function that wraps its argument and passes it to
+    // a function bounded by a trait of the program's own is refused though every call
+    // has the impl: with `impl<'e: Show> Show for Array<'e>` and `let g = 'c: Show |x:
+    // 'c| Show::show(x)`, `let f = |x| g([x]); f(1)` says `Array<'_> does not implement
+    // Show`, and so does `'z: Show |x: 'z| g([x])`. A tuple, struct or `&` in place of
+    // the array is the same; `Show::show([x])` checks. The relation holds when it is
+    // made. `finish` asks again through `judge` once `f` is closed, the variable is a
+    // scheme's by then, and `find_impl` answers no for any type with one (`has_free`).
+    // Skipping the trait question here when `t.has_free()` passes every graphix-types
+    // and graphix-tests test, and of 1,000 random wrappers it accepts 258, all of which
+    // build, where this accepts 23; a call with no impl is still refused at the call.
+    // It gives up one refusal: an uncalled `f` whose type no impl's head matches.
+    // Asking there only whether some impl's head matches would keep it. probes:
+    // design/review-2026-12-21/repro/rev1221f-01.gx, rev1221f-01-declared.gx
+    // (rev1221f-01)
+
     fn hold_inner(
         &self,
         env: &Env,

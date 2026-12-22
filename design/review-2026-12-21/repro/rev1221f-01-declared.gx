@@ -1,0 +1,8 @@
+// The same with the variable declared: "Array<'z> does not implement Show".
+trait Show { val show: fn(self) -> string };
+
+impl Show for i64 { let show = |self| "i" };
+impl<'e: Show> Show for Array<'e> { let show = |self| "a" };
+let g = 'c: Show |x: 'c| Show::show(x);
+let f = 'z: Show |x: 'z| g([x]);
+f(1)
