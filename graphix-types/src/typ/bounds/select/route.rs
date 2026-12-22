@@ -1632,6 +1632,15 @@ impl Solving {
                 }
                 return Ok(());
             }
+            // CR claude for claude: [readability/low] One arm over the budget
+            // hides a case that is plainly missing. With `` `Big(..)`` covered
+            // by an over-budget arm and then `` `Big(_, ..)``, and `` `C`` in
+            // no arm, this says the select is too large to check where
+            // 9f0368b98 said "nothing matches `C". The flag belongs to the rest
+            // it widened: once a later arm takes that rest, what is left is
+            // exact. probe: design/review-2026-12-21/repro/rev1221c-04.gx
+            // (rev1221c-04)
+
             if coarsened {
                 bail!(
                     "select is too large to check exhaustiveness exactly (exceeded \

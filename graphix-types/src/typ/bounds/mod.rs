@@ -2725,6 +2725,13 @@ impl Solving {
         }
     }
 
+    // CR claude for claude: [readability/low] The note is lost where the
+    // function returns a function, alone or in a field. `let y = max(1, 2); let
+    // mk = |z| { let k = y; |x| x + x }; (mk(0)(1), mk(0)(1.5))` fails only
+    // because `mk` captured `y`: annotating `y` makes it pass. 9f0368b98 said
+    // so, and now the refusal does not name `y`. probe:
+    // design/review-2026-12-21/repro/rev1221c-06.gx (rev1221c-06)
+
     /// Record that `fn_name` was kept monomorphic because it captured `cap`,
     /// tagging only the open non-generic cells created inside `fn_name` that
     /// appear in its signature `t` and would have been generalized (negative

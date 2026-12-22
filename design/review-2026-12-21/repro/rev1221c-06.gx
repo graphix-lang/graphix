@@ -1,0 +1,5 @@
+// The two uses conflict only because `mk` was kept to one instance: `let y:
+// i64 = max(1, 2)` makes it pass. 9f0368b98 says so; now nothing does.
+let y = max(1, 2);
+let mk = |z| { let k = y; |x| x + x };
+(mk(0)(1), mk(0)(1.5))

@@ -1,0 +1,3 @@
+impl<'e: Any> Show for &'e { let show = |self| "r" };
+let g = 'c: Show |x: 'c| Show::show(x);
+let f = 'a: &i64 |x: 'a| g(x)

@@ -1,0 +1,25 @@
+// Every value is covered. Refused "missing match cases: nothing matches (true,
+// [`E0, `E1, ..])", naming the cases the arms handle. With 16 events in place
+// of 17 it is accepted.
+let f = |shift: bool, e: [`E0, `E1, `E2, `E3, `E4, `E5, `E6, `E7, `E8, `E9, `E10, `E11, `E12, `E13, `E14, `E15, `E16]|
+  select (shift, e) {
+    (true, `E0) => 0,
+    (true, `E1) => 1,
+    (true, `E2) => 2,
+    (true, `E3) => 3,
+    (true, `E4) => 4,
+    (true, `E5) => 5,
+    (true, `E6) => 6,
+    (true, `E7) => 7,
+    (true, `E8) => 8,
+    (true, `E9) => 9,
+    (true, `E10) => 10,
+    (true, `E11) => 11,
+    (true, `E12) => 12,
+    (true, `E13) => 13,
+    (true, `E14) => 14,
+    (true, `E15) => 15,
+    (true, `E16) => 16,
+    (false, _) => -1
+  };
+f(true, `E0)

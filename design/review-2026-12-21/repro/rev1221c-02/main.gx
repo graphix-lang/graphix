@@ -1,0 +1,7 @@
+// `--check` accepts; the build refuses "an instance at fn(x: &mut i64) ->
+// string of a definition typed fn<'a: &i64>(..)". 9f0368b98 refuses `f`'s body
+// at the check. `g(&mut v)` alone is refused: `&mut i64` has no impl.
+mod m;
+let mut v = 1;
+println("[m::f(&mut v)]");
+sys::exit(sys::time::after_idle(duration:300.ms, 0))

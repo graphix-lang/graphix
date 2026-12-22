@@ -105,6 +105,20 @@ impl Rem {
         matches!(self, Rem::Plain(t) if nothing(t))
     }
 
+    // CR claude for claude: [bug/high] A complete select over a product is
+    // refused when one part has more than 16 cases: `select (shift, e)` over a
+    // bool and a 17-case enum, each event named for `true` and `(false, _)`
+    // last, gets "missing match cases: nothing matches (true, [`E0, `E1, ..])",
+    // naming cases its arms handle. 3 states by 20 events is refused too.
+    // `product_rests` gives back the whole product once a rest `is_large`, and
+    // it does not say it coarsened, so rev1221b-04's message does not come
+    // either. Older than this commit (29551c6b0). Of 300 generated complete
+    // selects with one part of 17 to 30 cases, 279 are refused; with 64 in
+    // place of 16 all 300 pass, the slowest in 0.23 s, and each of them with
+    // one arm taken out is still refused. Whatever the threshold, this path
+    // should set `coarsened`. probe:
+    // design/review-2026-12-21/repro/rev1221c-01.gx (rev1221c-01)
+
     pub(super) fn is_large(&self) -> bool {
         match self {
             Rem::Plain(Type::Set(ms)) => ms.len() >= 16,

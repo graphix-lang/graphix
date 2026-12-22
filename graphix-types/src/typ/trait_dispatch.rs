@@ -532,6 +532,16 @@ impl Type {
         ensure_sufficient(|| Self::trait_holds_inner(tid, env, t))
     }
 
+    // CR claude for claude: [bug/medium] `'a: W` over `type W = Abstract<Any>`
+    // can no longer be passed to `'c: Ord` or `'c: Eq`, which 9f0368b98
+    // accepts. The walk goes into the abstract's representation and finds
+    // `Any`, but no subtype of `W` changes that: only `W`'s arguments vary, and
+    // they are asked above. The concrete `|x: W, y: W| g(x, y)` is still
+    // accepted, and so is `x < y` on the declared variable. Answering false
+    // after the arguments and the impl accepts it, and `'a: W<Any>` over `type
+    // W<'p> = Abstract<'p>` is still refused. probe:
+    // design/review-2026-12-21/repro/rev1221c-03.gx (rev1221c-03)
+
     /// Whether `t` contains `Any`, an open cell, or a non-atomic primitive
     /// (`Array`/`Map`/`Error`/`Abstract`) whose subtypes can hold unordered or
     /// indiscernible values. Completed `false` identities stay in `seen` so
@@ -666,6 +676,25 @@ impl Type {
             _ => Self::rigid_bound_implements_in(tid, env, c, memo, hit_cycle),
         }
     }
+
+    // CR claude for claude: [bug/medium] An impl for `&'e` does not cover every
+    // subtype of `&i64`: `&mut i64` is one, and it has no impl (`g(&mut v)` is
+    // refused). So the check accepts `'a: &i64` passed to `'c: Show`, and where
+    // a `val` declares `'a: &i64` a use with `&mut v` passes the check and the
+    // build refuses it ("an instance at fn(x: &mut i64) -> string of a
+    // definition typed fn<'a: &i64>(..)"). 9f0368b98 refused the body. The same
+    // for `[&i64, null]` and `Array<&i64>`. Drop the shared reference pair from
+    // `same_head`, or ask for an impl of `&mut` too. probe: `graphix --expand
+    // design/review-2026-12-21/repro/rev1221c-02/main.gx` (rev1221c-02)
+
+    // CR claude for claude: [perf/low] The memo does not help a type that
+    // refers back to itself: an answer that met a question still open is not
+    // kept, so every level under the cycle is asked again each time it is
+    // reached. `design/review-2026-12-21/repro/cost.py showcycle 12` takes 4 s
+    // and each level multiplies it by about 2.2 (87f6cb213 took 6.5 s, so this
+    // is not new), where the same type without the cycle takes no time at 20
+    // levels. An answer that assumed an open question true holds until some
+    // answer is false, so it can be kept until then. (rev1221c-05)
 
     /// Whether a single visible impl of `tid` covers every non-bottom subtype
     /// of composite bound `c`: an invariant `&mut` match, or a matching outer

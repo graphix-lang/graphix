@@ -1,0 +1,7 @@
+// Refused "the body needs 'a within Ord"; 9f0368b98 accepts it. The only
+// subtype of `W` but bottom is `W`, and `|x: W, y: W| g(x, y)` is accepted, as
+// is `x < y` in place of `g(x, y)`.
+type W = Abstract<Any>;
+let g = 'c: Ord |x: 'c, y: 'c| x < y;
+let f = 'a: W |x: 'a, y: 'a| g(x, y);
+f(W(1), W(2))
