@@ -712,20 +712,6 @@ impl Type {
         }
     }
 
-    // CR claude for claude: [bug/low] An answer that leans on an open question
-    // can still be kept as `Proven(true)`. For an `&mut` bound
-    // `check_param_bounds` asks `trait_holds`, which answers true when the type
-    // is already being asked (`ASKED`) and has no way to say so, so `hit_cycle`
-    // stays false. With ``type T = [`A, &mut T, (&mut T, string)]`` and no impl
-    // for `string`, `T` is refused but `&mut T` stays proven, and `'b: T + &mut
-    // T, 'a: ('b, i64)` passes the check. The build refuses a use of it through
-    // a module. It came with ba19a5d9e (9f0368b98 refuses `f`'s body) and takes
-    // a contrived bound. Setting `hit_cycle` there whenever `ASKED` is not
-    // empty fixes it: of 4,000 random recursive bounds checked against an
-    // answer worked out apart from the checker, 9 are wrongly accepted now and
-    // none with that. probe: `graphix --expand
-    // design/review-2026-12-21/repro/rev1221d-01/main.gx` (rev1221d-01)
-
     /// Whether visible impl(s) of `tid` cover every non-bottom subtype of
     /// composite bound `c`: an invariant `&mut` match, both `&'e` and `&mut 'e`
     /// covering impls for `&T` (since `&mut U <: &T`), or a matching outer
@@ -760,7 +746,14 @@ impl Type {
                     Self::Any => (),
                     Self::Ref(tr) if let Some(req_tid) = env.trait_of_ref(tr) => {
                         let ok = match invariant {
-                            true => Self::trait_holds(req_tid, env, arg)?,
+                            true => {
+                                if !ASKED.with_borrow(Vec::is_empty)
+                                    || !RIGID_ASKED.with_borrow(Vec::is_empty)
+                                {
+                                    *hit_cycle = true;
+                                }
+                                Self::trait_holds(req_tid, env, arg)?
+                            }
                             false => {
                                 arg.bound_implies_trait_in(env, req_tid, memo, hit_cycle)?
                             }

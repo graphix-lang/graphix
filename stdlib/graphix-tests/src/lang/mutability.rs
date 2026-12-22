@@ -928,6 +928,24 @@ run!(
 );
 
 run!(
+    rigid_recursive_mut_ref_false_cycle_refused,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        type T = [&mut T, (&mut T, string), `A];
+        impl Show for i64 { let show = |self| "i" };
+        impl Show for `A { let show = |self| "a" };
+        impl<'e: Show, 'f: Show> Show for ('e, 'f) { let show = |self| "p" };
+        impl<'e: Show> Show for &mut 'e { let show = |self| "m" };
+        let g = 'c: Show |x: 'c| Show::show(x);
+        let f = 'b: T + &mut T, 'a: ('b, i64) |x: 'a| g(x);
+        let mut v: T = `A;
+        f((&mut v, 1))
+    }"#,
+    refused("does not implement Show");
+    FuseExpect::None
+);
+
+run!(
     byref_union_missing_trait_impl_refused,
     r#"{
         trait Show { val show: fn(self) -> string };
