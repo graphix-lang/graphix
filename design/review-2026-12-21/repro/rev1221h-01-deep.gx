@@ -1,0 +1,20 @@
+trait Show { val show: fn(self) -> string };
+impl Show for i64 { let show = |self| "i" };
+impl<'e: Show, 'f: Show> Show for ('e, 'f) { let show = |self| "p" };
+type D0<'a> = ('a, 'a);
+type D1<'a> = (D0<'a>, D0<'a>);
+type D2<'a> = (D1<'a>, D1<'a>);
+type D3<'a> = (D2<'a>, D2<'a>);
+type D4<'a> = (D3<'a>, D3<'a>);
+type D5<'a> = (D4<'a>, D4<'a>);
+type D6<'a> = (D5<'a>, D5<'a>);
+type D7<'a> = (D6<'a>, D6<'a>);
+type D8<'a> = (D7<'a>, D7<'a>);
+type D9<'a> = (D8<'a>, D8<'a>);
+type D10<'a> = (D9<'a>, D9<'a>);
+type D11<'a> = (D10<'a>, D10<'a>);
+type D12<'a> = (D11<'a>, D11<'a>);
+let g = 'c: Show |x: 'c| Show::show(x);
+let f = 'z: Show |y: 'z, x: D12<'z>| g(x);
+let h = |x| { let y: D12<i64> = never(); g((x, y)) };
+0

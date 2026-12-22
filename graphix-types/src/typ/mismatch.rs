@@ -1290,6 +1290,13 @@ impl Type {
             Self::Fn(_) => "is a function",
             _ => "holds a function",
         };
+        // CR claude for claude: [readability/low] The select this suggests names the
+        // trait's first method, not the one called: with `val name` declared before
+        // `val show`, `Show::show(v)` is told to write `f => Show::name(f)`. It also
+        // names only one of the other members, so over `[fn(q: i64) -> i64, null, i64]`
+        // it gives `i64 as _ => ..`, which leaves `null` with the function and is
+        // refused again. List every member without a function as an arm, and name the
+        // method that was called, or none. (rev1221h-04)
         let method = def.methods.first().map(|m| m.name.as_str()).unwrap_or("method");
         Some(match members.iter().find(|m| !m.holds_fn(env)) {
             Some(other) => anyhow::anyhow!(

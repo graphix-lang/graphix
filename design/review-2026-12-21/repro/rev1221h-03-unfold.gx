@@ -1,0 +1,7 @@
+trait Show { val show: fn(self) -> string };
+impl<'e: Any> Show for {cb: i64, y: 'e} { let show = |self| "i" };
+impl<'e: Any> Show for {cb: null, y: 'e} { let show = |self| "n" };
+let v: [i64, null] = 1;
+let g = 'c: Show |x: 'c| Show::show(x);
+let f = |x| g({cb: v, y: x});
+f("s")

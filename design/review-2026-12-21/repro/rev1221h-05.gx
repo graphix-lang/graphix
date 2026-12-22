@@ -1,0 +1,7 @@
+trait Show { val show: fn(self) -> string };
+impl<'e: Any> Show for (Array<'e>, i64) { let show = |self| "a" };
+impl Show for (null, i64) { let show = |self| "n" };
+let b = true;
+let g = 'c: Show |x: 'c| Show::show(x);
+let f = |x| g((select b { true => [x], false => null }, 1));
+f("s")

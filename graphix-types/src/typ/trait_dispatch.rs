@@ -1226,6 +1226,18 @@ impl Type {
             {
                 return Ok(false);
             }
+            // CR claude for claude: [bug/low] What is left of rev1221g-04: `holds_fn`
+            // stops at an abstract type, so a member whose abstract type has a function
+            // in its arguments still passes the check and fails the build:
+            // `Show::show(v)` over `v: [Bx<fn(q: i64) -> i64>, null]` with `type Bx<'a>
+            // = Abstract<'a>` ends in `missing match cases: nothing matches Bx<fn(q:
+            // i64) -> i64>`. The same holds under an array, a struct or a variant, and
+            // where the parameter is not used (`type Ph<'a> = Abstract<i64>`). `type W
+            // = Abstract<fn(q: i64) -> i64>`, with no parameter, is fine, and so is
+            // `Bx<&i64>`. The dispatch should ask about the arguments of an abstract
+            // type too, here and in `rigid_bound_implements_in` and
+            // `fn_member_refusal`; `holds_fn` itself has other callers. probe:
+            // design/review-2026-12-21/repro/rev1221h-02.gx (rev1221h-02)
             // nor when its dispatch, which tests each member, can't tell two
             // apart, gives a value of two to the one the union puts first, or
             // must match a member that is or holds a function; each member is
@@ -1248,6 +1260,20 @@ impl Type {
                 return Ok(true);
             }
         }
+        // CR claude for claude: [perf/medium] The memo is off for every question while
+        // any cell is in `UNIFYING_OPEN`, so generic wrappers over traits lose it.
+        // Three layers of 12 calls each over `impl<'e: Show> Show for Array<'e>` take
+        // 5.8 s of CPU to check, and 0.9 s with the memo on. A wrapper over a type that
+        // names its part twice doubles with each level again: 13 levels took 0.02 s at
+        // 71d81940b and now take over 20 s, which is what rev1221e-05 fixed. What the
+        // memo can't do is give an open part and a decided ⊥ one key. I tried that
+        // instead: `type_ident` answers a fixed marker for a cell in `UNIFYING_OPEN`,
+        // and `cacheable` here and in `rigid_bound_implements_in` drops
+        // `in_unifying_open`. The times come back (0.9 s and 0.2 s),
+        // rev1221h-03-memo.gx is still refused, 340 random generic programs get the
+        // same verdicts, and the graphix-types tests and the graphix-tests `interp`
+        // tests pass. probes: design/review-2026-12-21/repro/rev1221h-01.gx,
+        // rev1221h-01-deep.gx (rev1221h-01)
         let asked = |t: &Type, f: &dyn Fn() -> Result<bool>| {
             let cacheable = !t.has_free() && !super::bounds::in_unifying_open();
             let id = sub::identity(env, t);
@@ -1441,6 +1467,16 @@ impl Type {
                 if find_impl_in(env, tid, t, may_fit)?.is_some() {
                     return Ok(true);
                 }
+                // CR claude for claude: [bug/low] Older than this commit: a wrapper is
+                // refused where a part of its argument is a union still open, and the
+                // call written out is accepted. With impls for `(Array<'e>, i64)` and
+                // `(null, i64)`, `|x| g((select b { true => [x], false => null }, 1))`
+                // says `('_, i64) does not implement Show`, with `["s"]` in place of
+                // `[x]` it checks and builds, and so does the wrapper over the select
+                // alone. A struct field does the same. No one impl fits, and `unfold`
+                // sees a cell where the written-out type has a union; I think it has to
+                // look at what the cell holds from below, but have not tried it. probe:
+                // design/review-2026-12-21/repro/rev1221h-05.gx (rev1221h-05)
                 if may_fit && !is_hole {
                     let u = unfold(t);
                     if !u.is_empty()

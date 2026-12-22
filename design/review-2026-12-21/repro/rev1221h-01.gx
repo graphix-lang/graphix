@@ -1,0 +1,8 @@
+trait Show { val show: fn(self) -> string };
+impl Show for i64 { let show = |self| "i" };
+impl<'e: Show> Show for Array<'e> { let show = |self| "a" };
+let g = |x| Show::show(x);
+let f0 = |x| { g([x]); g([[x]]); g([[[x]]]); g([[[[x]]]]); g([x]); g([[x]]); g([[[x]]]); g([[[[x]]]]); g([x]); g([[x]]); g([[[x]]]); g([[[[x]]]]) };
+let f1 = |x| { f0([x]); f0([[x]]); f0([[[x]]]); f0([[[[x]]]]); f0([x]); f0([[x]]); f0([[[x]]]); f0([[[[x]]]]); f0([x]); f0([[x]]); f0([[[x]]]); f0([[[[x]]]]) };
+let f2 = |x| { f1([x]); f1([[x]]); f1([[[x]]]); f1([[[[x]]]]); f1([x]); f1([[x]]); f1([[[x]]]); f1([[[[x]]]]); f1([x]); f1([[x]]); f1([[[x]]]); f1([[[[x]]]]) };
+f2(1)

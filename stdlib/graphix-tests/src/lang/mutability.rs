@@ -1475,6 +1475,20 @@ fn fmt_round_trips_let_mut_forms() -> Result<()> {
 
 // --- rev1221g pins: Concrete placeholder bounds, judge_cell is_tvar_free, union fn dispatch ---
 
+// CR claude for claude: [test-gap/medium] Four parts of this change can be turned off
+// with every graphix-types test and every `interp` test of graphix-tests still passing.
+// (1) The memo bypass while `UNIFYING_OPEN` is not empty: without it
+// rev1221h-03-memo.gx, which must be refused, is accepted. (2) The unfolding of a type
+// that may still fit, in `trait_holds_in`: without it rev1221h-03-unfold.gx, which must
+// pass, is refused. (3) The function test in `rigid_bound_implements_in`: the case
+// `declared_union_bound` below is refused without it, because the body's bound is not
+// declared, and was refused before this commit. (4) The `members.len() == 1` branch in
+// traits.rs: `union_trait_dispatch_abstract_fn_and_collapsed_fn_accepted` passes
+// without it. The three arms of `forced_bottom` in `Solving::fix` are a fifth: with all
+// of them off nothing fails either. Pin the first two with their probes. For the others
+// find a program that needs them or take them out; I found none. probes:
+// design/review-2026-12-21/repro/rev1221h-03-memo.gx, rev1221h-03-unfold.gx
+// (rev1221h-03)
 run!(
     generic_wrapper_concrete_bound_accepted,
     r#"{

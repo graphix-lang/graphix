@@ -1,0 +1,6 @@
+type Bx<'a> = Abstract<'a>;
+trait Show { val show: fn(self) -> string };
+impl<'e: Any> Show for Bx<'e> { let show = |self| "b" };
+impl Show for null { let show = |self| "n" };
+let v: [Bx<fn(q: i64) -> i64>, null] = Bx(|q: i64| q);
+Show::show(v)
