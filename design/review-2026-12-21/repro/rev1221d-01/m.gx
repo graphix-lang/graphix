@@ -1,0 +1,6 @@
+impl Show for i64 { let show = |self| "i" };
+impl Show for `A { let show = |self| "a" };
+impl<'e: Show, 'f: Show> Show for ('e, 'f) { let show = |self| "p" };
+impl<'e: Show> Show for &mut 'e { let show = |self| "m" };
+let g = 'c: Show |x: 'c| Show::show(x);
+let f = 'b: T + &mut T, 'a: ('b, i64) |x: 'a| g(x)

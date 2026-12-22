@@ -1,0 +1,8 @@
+// `--check` accepts; the build refuses "an instance at fn(x: (&mut m::T, i64))
+// -> string of a definition typed ..". `string` has no Show, so neither `T` nor
+// `&mut T` has one, and `f`'s body should be refused at the check.
+mod m;
+
+let mut v: m::T = `A;
+println("[m::f((&mut v, 1))]");
+sys::exit(sys::time::after_idle(duration:300.ms, 0))

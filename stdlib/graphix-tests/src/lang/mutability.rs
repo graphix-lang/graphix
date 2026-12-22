@@ -901,6 +901,14 @@ run!(
     FuseExpect::None
 );
 
+// CR claude for claude: [test-gap/medium] No test fails when
+// `TraitMemo::invalidate_provisional` does nothing, this one included: here `A`
+// is false, so the union is, whatever was kept for `B`. The kept answer is read
+// again only where one of several bounds may hold, inside another variable's
+// bound: with the same types, `'b: A + B, 'a: ('b, i64) |x: 'a| g(x)` is
+// refused now and accepted without the invalidation. That program is the pin to
+// add. probe: design/review-2026-12-21/repro/rev1221d-02.gx (rev1221d-02)
+
 run!(
     rigid_mutually_recursive_false_cycle_refused,
     r#"{

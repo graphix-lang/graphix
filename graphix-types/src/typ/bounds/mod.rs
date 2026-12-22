@@ -2725,6 +2725,24 @@ impl Solving {
         }
     }
 
+    // CR claude for claude: [readability/low] Following the result brings the
+    // note back where annotating does not help. `let mk = |z| { let k = y; |x|
+    // x + x }; let h = mk(0); (h(1), h(1.5))` says to annotate `y`, and is
+    // refused all the same with `y: i64`, because `h` is one function. `h(1) +
+    // h("s")` gets it too. Before this commit neither did. The capture is to
+    // blame only when the two types come from two calls of `mk`, as in
+    // `(mk(0)(1), mk(0)(1.5))`; a cell found through the result should give the
+    // note only then. probe: design/review-2026-12-21/repro/rev1221d-03.gx
+    // (rev1221d-03)
+
+    // CR claude for claude: [structure/low] `collect` below is a second copy of
+    // the polarity walk in `generalize::negative_cells_seen`, defaults and all,
+    // so a new `Type` form has to be added to both. `collect_negative_open_in`
+    // already does this job with the shared one: walk the type, then each open
+    // cell's `lower`. Written that way here (about 15 lines, following only
+    // cells in `owned`), the note comes out the same on 1,582 programs, 38 of
+    // which show it. (rev1221d-04)
+
     /// Record that `fn_name` was kept monomorphic because it captured `cap`,
     /// tagging only the open non-generic cells created inside `fn_name` that
     /// appear in its signature `t` (following `lower` of owned cells in

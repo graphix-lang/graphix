@@ -1,0 +1,14 @@
+// Refused, "write 'a: ('b, i64) + Show". With `TraitMemo::invalidate_provisional`
+// made to do nothing it is accepted, and every pin still passes: `B` is kept as
+// provisionally true while `A` is open, and stays so once `A` is false.
+trait Show { val show: fn(self) -> string };
+
+impl Show for i64 { let show = |self| "i" };
+impl<'e: Show, 'f: Show> Show for ('e, 'f) { let show = |self| "p" };
+type A = [(B, string), `A0];
+type B = [(A, i64), `B0];
+impl Show for `A0 { let show = |self| "a" };
+impl Show for `B0 { let show = |self| "b" };
+let g = 'c: Show |x: 'c| Show::show(x);
+let f = 'b: A + B, 'a: ('b, i64) |x: 'a| g(x);
+0

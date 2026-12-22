@@ -1,0 +1,7 @@
+// "`mk` was not generalized because it captures `y` ..: annotate `y`". With
+// `let y: i64 = max(1, 2)` it is refused all the same: `h` is one function.
+let y = max(1, 2);
+
+let mk = |z| { let k = y; |x| x + x };
+let h = mk(0);
+(h(1), h(1.5))
