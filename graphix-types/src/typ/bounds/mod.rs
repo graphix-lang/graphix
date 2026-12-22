@@ -2819,6 +2819,19 @@ impl Solving {
         }
     }
 
+    // CR claude for claude: [readability/low] Counting reads of the function itself
+    // loses the note where it helps. With `let d2 = dbl; (d2(1), d2(1.5))`, `dbl` is
+    // read once, so the refusal no longer says to annotate `y`, though `y: i64` makes
+    // it check; `let d2 = c ~ dbl` and a renamed factory are the same. Through a
+    // wrapper, `let go = |x| dbl(x); (go(1), go(1.5))`, the note now says to annotate
+    // `dbl`, a function, where dda46ba02 said `y`. Two changes bring all of these back
+    // and keep the new omitted-note cases: count an alias's reads as the function's
+    // (and not the read that made the alias), and where the capture is itself a
+    // function kept monomorphic, name what that one captured. Still wrong either way:
+    // an unrelated second `mk(1)` beside `let h = mk(0); (h(1), h(1.5))` shows the note
+    // again. probes: design/review-2026-12-21/repro/rev1221e-02.gx,
+    // rev1221e-02-wrapper.gx (rev1221e-02)
+
     /// Record a syntactic read of `bind_id` during checking so the
     /// monomorphized-capture note fires only when the function itself was used
     /// at more than one site.

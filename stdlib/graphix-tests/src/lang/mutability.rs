@@ -959,6 +959,13 @@ run!(
     FuseExpect::Jit
 );
 
+// CR claude for claude: [test-gap/medium] This passes in all four modes with the
+// rev1221d-01 fix taken out (dda46ba02's `trait_dispatch.rs` under this file). The call
+// `f((&mut v, 1))` is refused on its own, `string does not implement Show`, which holds
+// the text asked for. Without the call, ending in `0`, the old check accepts the
+// program and the new one says `write 'a: ('b, i64) + Show`: drop the last two lines
+// and ask for that. (rev1221e-03)
+
 run!(
     rigid_recursive_mut_ref_false_cycle_refused,
     r#"{

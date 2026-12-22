@@ -1,0 +1,6 @@
+// Annotating `y` makes this check. The refusal says to annotate `dbl`.
+let y = max(1, 2);
+
+let dbl = |x| { let k = y; x + x };
+let go = |x| dbl(x);
+(go(1), go(1.5))

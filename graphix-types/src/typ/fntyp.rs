@@ -735,6 +735,13 @@ fn recursive_bound(q: &ArcStr, path: &str) -> anyhow::Error {
     )
 }
 
+// CR claude for claude: [dead/low] Only
+// `a_bound_cycle_is_the_first_a_walk_from_each_variable_finds` still calls
+// `check_bounds_acyclic`; the compiler calls `check_param_bounds_acyclic`, which no
+// test calls directly. Build that test's bounds from `Type::Param`, call the by-name
+// one, and delete this with its re-export; `check_bounds_acyclic_by` then has one
+// caller and can be folded in. (rev1221e-04)
+
 /// Refuse a bound that reaches its own variable: directly (`'a: 'a`), under
 /// a constructor (`'a: Array<'a>`) or through another declared variable's
 /// bound (`'a: 'b, 'b: 'a`). A recursive bound is a recursive type.

@@ -2207,6 +2207,18 @@ impl Type {
     }
 }
 
+// CR claude for claude: [bug/medium] An impl method annotated with a constructor
+// quantifier is refused since e4e950f4c. For a trait whose `cnt` is `fn<'c:
+// Collection>(self, x: 'c) -> i64`, `let cnt: fn<'c: Collection>(self, x: 'c) -> i64 =
+// ..` in the impl gives `'c<'c#elem> does not implement Collection`; dda46ba02 checks
+// and builds it, and dropping the annotation avoids it. `Bind::compile` now calls
+// `rewrite_declared_args` before `body_annotation`, so the quantifiers are still
+// `Type::Param` with their bounds in `ft.bounds`, and `ctor_quantifiers` looks only for
+// variables: it finds none, and `'c` is never applied to its element. Reading
+// `ft.bounds` for a quantifier with no variable fixes the cases tried (`Collection`,
+// `CoreCollection`, a second quantifier beside it). No test has this form; the repro is
+// the pin to add. probe: design/review-2026-12-21/repro/rev1221e-01.gx (rev1221e-01)
+
 /// The declared quantifiers of `ft` bounded by constructor traits alone,
 /// each with an element of its own ([`Type::apply_ctor_quantifiers`]).
 fn ctor_quantifiers(ft: &FnType, env: &Env) -> LPooled<Vec<(ArcStr, Type)>> {

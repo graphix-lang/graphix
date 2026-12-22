@@ -1,0 +1,9 @@
+// A method annotation may declare a constructor quantifier, as its trait does.
+// dda46ba02 checks and builds this; e4e950f4c refuses it.
+trait Cnt { val cnt: fn<'c: Collection>(self, x: 'c) -> i64 };
+
+impl Cnt for i64 {
+    let cnt: fn<'c: Collection>(self, x: 'c) -> i64 = |self, x| Collection::len(x)
+};
+
+Cnt::cnt(1, [1, 2])

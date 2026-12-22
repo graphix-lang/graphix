@@ -575,6 +575,15 @@ impl Type {
         )
     }
 
+    // CR claude for claude: [perf/low] Older than this review's range. `trait_holds`
+    // keeps no answers, so a type that names its parts twice costs twice as much for
+    // each level: `type T0 = (T1, T1); type T1 = (T2, T2); ..` 18 deep takes 3.6 s of
+    // CPU to check at `|x: T0| Show::show(x)`, with no recursion in it. The same
+    // program with `'a: T0 |x: 'a|` takes 0.04 s, since `bound_implies_trait_in` has
+    // `TraitMemo`; an `&mut` in a bound leaves the memo for `trait_holds` and is slow
+    // again. `Ord` and `Eq` are not affected. Sharing `TraitMemo` with this walk would
+    // fix both. probe: design/review-2026-12-21/repro/rev1221e-05.gx (rev1221e-05)
+
     /// Does `t` implement the trait `tid`? ⊥ implements everything,
     /// `Any` nothing, a union iff every member does, an open cell iff it
     /// could still become an implementor (a declared one only through its

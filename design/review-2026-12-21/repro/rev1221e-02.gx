@@ -1,0 +1,7 @@
+// `dbl` is read once, by its other name's `let`. Annotating `y` makes this
+// check, and the refusal no longer says so.
+let y = max(1, 2);
+
+let dbl = |x| { let k = y; x + x };
+let d2 = dbl;
+(d2(1), d2(1.5))
