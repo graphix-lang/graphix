@@ -2725,17 +2725,12 @@ impl Solving {
         }
     }
 
-    // CR claude for claude: [readability/low] The note is lost where the
-    // function returns a function, alone or in a field. `let y = max(1, 2); let
-    // mk = |z| { let k = y; |x| x + x }; (mk(0)(1), mk(0)(1.5))` fails only
-    // because `mk` captured `y`: annotating `y` makes it pass. 9f0368b98 said
-    // so, and now the refusal does not name `y`. probe:
-    // design/review-2026-12-21/repro/rev1221c-06.gx (rev1221c-06)
-
     /// Record that `fn_name` was kept monomorphic because it captured `cap`,
     /// tagging only the open non-generic cells created inside `fn_name` that
-    /// appear in its signature `t` and would have been generalized (negative
-    /// or invariant signature cells, or unconstrained return cells).
+    /// appear in its signature `t` (following `lower` of owned cells in
+    /// positive position for returned functions) and would have been
+    /// generalized (negative/invariant signature cells or unconstrained return
+    /// cells).
     pub fn note_monomorphized_capture(
         &mut self,
         mark: ScopeMark,
@@ -2755,21 +2750,78 @@ impl Solving {
         if owned.is_empty() {
             return;
         }
-        let mut candidates: SmallVec<[TVar; 8]> = SmallVec::new();
-        generalize::negative_cells(t, true, &mut candidates);
-        for c in cells_in(t) {
-            if owned.contains(&c.cell_addr())
-                && c.peek(|cell| {
-                    cell.lower.is_empty()
-                        && cell
-                            .solving
-                            .as_ref()
-                            .is_none_or(|k| k.feeders.is_empty() && k.from.is_empty())
-                })
-            {
-                candidates.push(c);
+        fn collect(
+            t: &Type,
+            positive: bool,
+            owned: &AHashSet<usize>,
+            out: &mut SmallVec<[TVar; 8]>,
+            seen: &mut PinnedKeySet<bool>,
+        ) {
+            if !seen.visit_node(t, positive) {
+                return;
             }
+            ensure_sufficient(|| match t {
+                Type::TVar(v) => match v.binding() {
+                    Some(b) => collect(&b, positive, owned, out, seen),
+                    None if !positive => out.push(v.clone()),
+                    None if owned.contains(&v.cell_addr()) => {
+                        let (lowers, unconstrained) = v.peek(|cell| {
+                            let un = cell.lower.is_empty()
+                                && cell.solving.as_ref().is_none_or(|k| {
+                                    k.feeders.is_empty() && k.from.is_empty()
+                                });
+                            (cell.lower.clone(), un)
+                        });
+                        if unconstrained {
+                            out.push(v.clone());
+                        } else {
+                            for l in lowers.iter() {
+                                collect(l, true, owned, out, seen);
+                            }
+                        }
+                    }
+                    None => (),
+                },
+                Type::Fn(f) => {
+                    for a in f.args.iter() {
+                        collect(&a.typ, !positive, owned, out, seen);
+                        match a.kind.default() {
+                            Some(DefaultType::Of(d)) => {
+                                collect(d, positive, owned, out, seen)
+                            }
+                            Some(DefaultType::Param) => {
+                                collect(&a.typ, positive, owned, out, seen)
+                            }
+                            None => (),
+                        }
+                    }
+                    if let Some(v) = &f.vargs {
+                        collect(v, !positive, owned, out, seen);
+                    }
+                    collect(&f.rtype, positive, owned, out, seen);
+                    collect(&f.throws, positive, owned, out, seen);
+                }
+                Type::ByRef(Mutability::Mut, x) => {
+                    collect(x, false, owned, out, seen);
+                    collect(x, true, owned, out, seen);
+                }
+                Type::Abstract { params, .. } => params.iter().for_each(|p| {
+                    collect(p, false, owned, out, seen);
+                    collect(p, true, owned, out, seen);
+                }),
+                Type::Ref(r) => r.params.iter().for_each(|p| {
+                    collect(p, false, owned, out, seen);
+                    collect(p, true, owned, out, seen);
+                }),
+                Type::App(c, x) => [c, x].into_iter().for_each(|p| {
+                    collect(p, false, owned, out, seen);
+                    collect(p, true, owned, out, seen);
+                }),
+                t => t.for_each_child(&mut |c| collect(c, positive, owned, out, seen)),
+            });
         }
+        let mut candidates: SmallVec<[TVar; 8]> = SmallVec::new();
+        collect(t, true, &owned, &mut candidates, &mut PinnedKeySet::new());
         for c in candidates {
             if !c.level().is_generic() && owned.contains(&c.cell_addr()) {
                 let (lower_at_def, upper_at_def) =

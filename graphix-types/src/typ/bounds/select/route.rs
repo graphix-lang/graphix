@@ -152,13 +152,14 @@ fn merge_binds(binds: Vec<(TVar, Type)>) -> Vec<(TVar, Type)> {
 }
 
 /// Remaining scrutinee members during a select's arm walk, bucketed by head
-/// so each arm touches only the members it can match.
+/// so each arm touches only the members it can match. Each entry carries
+/// whether splitting widened it so covering a widened rest clears its flag.
 pub(super) struct Reach {
-    variants: LPooled<AHashMap<ArcStr, SmallVec<[Rem; 1]>>>,
-    tuples: LPooled<AHashMap<usize, SmallVec<[Rem; 1]>>>,
-    abstracts: LPooled<AHashMap<AbstractId, SmallVec<[Rem; 1]>>>,
-    other: LPooled<Vec<Rem>>,
-    wild: LPooled<Vec<Rem>>,
+    variants: LPooled<AHashMap<ArcStr, SmallVec<[(Rem, bool); 1]>>>,
+    tuples: LPooled<AHashMap<usize, SmallVec<[(Rem, bool); 1]>>>,
+    abstracts: LPooled<AHashMap<AbstractId, SmallVec<[(Rem, bool); 1]>>>,
+    other: LPooled<Vec<(Rem, bool)>>,
+    wild: LPooled<Vec<(Rem, bool)>>,
     count: usize,
 }
 
@@ -216,7 +217,7 @@ impl Reach {
             wild: LPooled::take(),
             count: 0,
         };
-        reach.push(env, r);
+        reach.push(env, r, false);
         reach
     }
 
@@ -224,14 +225,14 @@ impl Reach {
         self.count == 0
     }
 
-    fn push(&mut self, env: &Env, r: Rem) {
+    fn push(&mut self, env: &Env, r: Rem, coarsened: bool) {
         if r.is_empty() {
             return;
         }
         match &r {
             Rem::Set(ms) => {
                 for m in ms.iter() {
-                    self.push(env, m.clone());
+                    self.push(env, m.clone(), coarsened);
                 }
                 return;
             }
@@ -241,7 +242,7 @@ impl Reach {
                 }
                 if let Type::Set(ms) = t {
                     for m in ms.iter() {
-                        self.push(env, Rem::Plain(m.clone()));
+                        self.push(env, Rem::Plain(m.clone()), coarsened);
                     }
                     return;
                 }
@@ -250,29 +251,31 @@ impl Reach {
         }
         self.count += 1;
         match &r {
-            Rem::Within(_) => self.wild.push(r),
+            Rem::Within(_) => self.wild.push((r, coarsened)),
             Rem::Payload(p) => match &p.0 {
                 Type::Abstract { id, .. } => {
-                    self.abstracts.entry(*id).or_default().push(r);
+                    self.abstracts.entry(*id).or_default().push((r, coarsened));
                 }
-                _ => self.wild.push(r),
+                _ => self.wild.push((r, coarsened)),
             },
-            Rem::Bool(_) | Rem::Lengths(_) | Rem::Struct(_) => self.other.push(r),
+            Rem::Bool(_) | Rem::Lengths(_) | Rem::Struct(_) => {
+                self.other.push((r, coarsened))
+            }
             Rem::Tuple(ts) => {
-                self.tuples.entry(ts.len()).or_default().push(r);
+                self.tuples.entry(ts.len()).or_default().push((r, coarsened));
             }
             Rem::Variant(tag, ..) => {
-                self.variants.entry(tag.clone()).or_default().push(r);
+                self.variants.entry(tag.clone()).or_default().push((r, coarsened));
             }
             Rem::Plain(t) => match t {
                 Type::Variant(tag, ..) => {
-                    self.variants.entry(tag.clone()).or_default().push(r);
+                    self.variants.entry(tag.clone()).or_default().push((r, coarsened));
                 }
                 Type::Tuple(ts) => {
-                    self.tuples.entry(ts.len()).or_default().push(r);
+                    self.tuples.entry(ts.len()).or_default().push((r, coarsened));
                 }
                 Type::Abstract { id, .. } => {
-                    self.abstracts.entry(*id).or_default().push(r);
+                    self.abstracts.entry(*id).or_default().push((r, coarsened));
                 }
                 Type::Any
                 | Type::Bound(_)
@@ -280,15 +283,15 @@ impl Reach {
                 | Type::Rigid(_)
                 | Type::Ref(_)
                 | Type::App(..) => {
-                    self.wild.push(r);
+                    self.wild.push((r, coarsened));
                 }
-                _ => self.other.push(r),
+                _ => self.other.push((r, coarsened)),
             },
             Rem::Set(_) => unreachable!(),
         }
     }
 
-    fn collect_all(&self, out: &mut Vec<Rem>) {
+    fn collect_all(&self, out: &mut Vec<(Rem, bool)>) {
         out.extend(self.variants.values().flat_map(|v| v.iter().cloned()));
         out.extend(self.tuples.values().flat_map(|v| v.iter().cloned()));
         out.extend(self.abstracts.values().flat_map(|v| v.iter().cloned()));
@@ -296,7 +299,7 @@ impl Reach {
         out.extend(self.wild.iter().cloned());
     }
 
-    fn drain_all(&mut self, out: &mut Vec<Rem>) {
+    fn drain_all(&mut self, out: &mut Vec<(Rem, bool)>) {
         out.extend(self.variants.drain().flat_map(|(_, v)| v));
         out.extend(self.tuples.drain().flat_map(|(_, v)| v));
         out.extend(self.abstracts.drain().flat_map(|(_, v)| v));
@@ -306,7 +309,7 @@ impl Reach {
     }
 
     /// Collect (without removing) the members that `target` can touch.
-    pub(super) fn peek_target(&self, target: &PatTarget<'_>, out: &mut Vec<Rem>) {
+    pub(super) fn peek_target(&self, target: &PatTarget<'_>, out: &mut Vec<(Rem, bool)>) {
         match target {
             PatTarget::Any | PatTarget::All => self.collect_all(out),
             PatTarget::Variants(tags) => {
@@ -337,8 +340,10 @@ impl Reach {
     }
 
     /// Remove and return the members that `target` can touch.
-    fn take_target(&mut self, target: &PatTarget<'_>, out: &mut Vec<Rem>) {
-        let take_wild = |wild: &mut Vec<Rem>, count: &mut usize, out: &mut Vec<Rem>| {
+    fn take_target(&mut self, target: &PatTarget<'_>, out: &mut Vec<(Rem, bool)>) {
+        let take_wild = |wild: &mut Vec<(Rem, bool)>,
+                         count: &mut usize,
+                         out: &mut Vec<(Rem, bool)>| {
             *count -= wild.len();
             out.extend(wild.drain(..));
         };
@@ -375,13 +380,14 @@ impl Reach {
         }
     }
 
-    fn into_rem(mut self) -> Rem {
+    fn into_rem(mut self) -> (Rem, bool) {
         if self.count == 0 {
-            return Rem::empty();
+            return (Rem::empty(), false);
         }
-        let mut all: LPooled<Vec<Rem>> = LPooled::take();
+        let mut all: LPooled<Vec<(Rem, bool)>> = LPooled::take();
         self.drain_all(&mut all);
-        Rem::union(all.drain(..))
+        let coarsened = all.iter().any(|(_, c)| *c);
+        (Rem::union(all.drain(..).map(|(r, _)| r)), coarsened)
     }
 }
 
@@ -872,7 +878,7 @@ impl Solving {
                                     orig_ref
                                         .map(|r| Rem::Plain(r.clone()))
                                         .unwrap_or_else(|| wrap(xs.to_vec())),
-                                    child_coarsened || opts.coarsen_split,
+                                    true,
                                 );
                             }
                             large_branch |= is_large;
@@ -1400,29 +1406,28 @@ impl Solving {
     }
 
     /// Route one arm's pattern `pat` against the matching buckets of `reach`,
-    /// returning the admitted part, bindings, and whether product splitting
-    /// hit `SPLIT_BUDGET` while leaving a non-empty rest, and updating `reach`
-    /// when `!guarded`.
+    /// returning the admitted part and bindings, and updating `reach` when
+    /// `!guarded`.
     pub(super) fn route_reach(
         &self,
         env: &Env,
         pat: &Pat,
         guarded: bool,
         reach: &mut Reach,
-    ) -> Result<(Rem, Vec<(TVar, Type)>, bool)> {
+    ) -> Result<(Rem, Vec<(TVar, Type)>)> {
         if reach.is_empty() {
-            return Ok((Rem::empty(), vec![], false));
+            return Ok((Rem::empty(), vec![]));
         }
         let initial_count = reach.count;
         let target = pat_target(pat);
-        let mut touched: LPooled<Vec<Rem>> = LPooled::take();
+        let mut touched: LPooled<Vec<(Rem, bool)>> = LPooled::take();
         if guarded {
             reach.peek_target(&target, &mut touched);
         } else {
             reach.take_target(&target, &mut touched);
         }
         if touched.is_empty() {
-            return Ok((Rem::empty(), vec![], false));
+            return Ok((Rem::empty(), vec![]));
         }
         if matches!(target, PatTarget::Any) {
             let mut wholes: SmallVec<[TVar; 2]> = SmallVec::new();
@@ -1433,7 +1438,7 @@ impl Solving {
             }
             let Pat::Any(bound) = inner else { unreachable!() };
             let mut parts: LPooled<Vec<Rem>> = LPooled::take();
-            for m in touched.drain(..) {
+            for (m, _) in touched.drain(..) {
                 let m = match m {
                     Rem::Plain(t @ (Type::Ref(_) | Type::TVar(_))) => {
                         Rem::Plain(self.expand(env, &t))
@@ -1455,14 +1460,13 @@ impl Solving {
                     binds.push((v, erased.clone()));
                 }
             }
-            return Ok((part, binds, false));
+            return Ok((part, binds));
         }
         let mut local = (touched.len() > 1).then(RouteMemo::new);
         let mut parts: LPooled<Vec<Rem>> = LPooled::take();
         let mut binds = vec![];
-        let mut coarsened = false;
         let total = touched.len();
-        for (idx, m) in touched.drain(..).enumerate() {
+        for (idx, (m, was_coarsened)) in touched.drain(..).enumerate() {
             let remaining = total - idx;
             let opts = RouteOpts {
                 need_rest: !guarded,
@@ -1475,12 +1479,11 @@ impl Solving {
                 parts.push(r.part);
             }
             if !guarded {
-                coarsened |= r.coarsened && !r.rest.is_empty();
-                reach.push(env, r.rest);
+                reach.push(env, r.rest, was_coarsened || r.coarsened);
             }
             binds.extend(r.binds);
         }
-        Ok((Rem::union(parts.drain(..)), merge_binds(binds), coarsened))
+        Ok((Rem::union(parts.drain(..)), merge_binds(binds)))
     }
 
     /// [`Self::select_route`], with `arm` the arm being routed when it
@@ -1511,7 +1514,6 @@ impl Solving {
         let mut reach = Reach::from_rem(env, Rem::Plain(initial));
         let mut binds: LPooled<Vec<(TVar, Type, usize)>> = LPooled::take();
         let mut hits: LPooled<Vec<usize>> = LPooled::take();
-        let mut coarsened = false;
         let template = self.selects[id].template.clone();
         for (i, arm) in template.arms.iter().enumerate() {
             if reach.is_empty() {
@@ -1521,10 +1523,10 @@ impl Solving {
             // a run-time test can't tell apart two types with one run-time
             // form: every reference has one
             if let Some(test) = arm.pat.written_test() {
-                let mut touched: LPooled<Vec<Rem>> = LPooled::take();
+                let mut touched: LPooled<Vec<(Rem, bool)>> = LPooled::take();
                 reach.peek_target(&pat_target(&arm.pat), &mut touched);
                 if !touched.is_empty() {
-                    let reached = union_of(touched.drain(..).map(|r| r.erase()));
+                    let reached = union_of(touched.drain(..).map(|(r, _)| r.erase()));
                     // a declared variable in a member the test does not hold whole
                     // may be another type of the test's form, which the test takes
                     // for its own unless it holds every type of that form; decided
@@ -1591,9 +1593,8 @@ impl Solving {
                     }
                 }
             }
-            let (part, arm_binds, arm_coarsened) =
+            let (part, arm_binds) =
                 self.route_reach(env, &arm.pat, arm.guarded, &mut reach)?;
-            coarsened |= arm_coarsened;
             if let Pat::Struct(_, _, false) = &arm.pat {
                 self.one_layout(env, id, i, &part)?
             }
@@ -1603,7 +1604,7 @@ impl Solving {
             }
         }
         *arm_at = None;
-        let rem = reach.into_rem();
+        let (rem, coarsened) = reach.into_rem();
         if !rem.is_empty() {
             let mut open: SmallVec<[TVar; 4]> = SmallVec::new();
             rem.undecided(&mut open);
@@ -1632,20 +1633,10 @@ impl Solving {
                 }
                 return Ok(());
             }
-            // CR claude for claude: [readability/low] One arm over the budget
-            // hides a case that is plainly missing. With `` `Big(..)`` covered
-            // by an over-budget arm and then `` `Big(_, ..)``, and `` `C`` in
-            // no arm, this says the select is too large to check where
-            // 9f0368b98 said "nothing matches `C". The flag belongs to the rest
-            // it widened: once a later arm takes that rest, what is left is
-            // exact. probe: design/review-2026-12-21/repro/rev1221c-04.gx
-            // (rev1221c-04)
-
             if coarsened {
                 bail!(
-                    "select is too large to check exhaustiveness exactly (exceeded \
-                     {SPLIT_BUDGET}-part split budget): add a catch-all `_` arm or split \
-                     the pattern ({})",
+                    "select is too large to check exhaustiveness exactly: add a \
+                     catch-all `_` arm or split the pattern ({})",
                     template.at
                 );
             }

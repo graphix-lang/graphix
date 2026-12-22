@@ -796,7 +796,126 @@ run!(
         };
         f((true, true, true, true, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false))
     }"#,
-    refused("select is too large to check exhaustiveness exactly (exceeded 1024-part split budget)");
+    refused("select is too large to check exhaustiveness exactly");
+    FuseExpect::None
+);
+
+run!(
+    select_product_over_17_cases_accepted,
+    r#"{
+        let f = |shift: bool, e: [`E0, `E1, `E2, `E3, `E4, `E5, `E6, `E7, `E8, `E9, `E10, `E11, `E12, `E13, `E14, `E15, `E16]|
+            select (shift, e) {
+                (true, `E0) => 0,
+                (true, `E1) => 1,
+                (true, `E2) => 2,
+                (true, `E3) => 3,
+                (true, `E4) => 4,
+                (true, `E5) => 5,
+                (true, `E6) => 6,
+                (true, `E7) => 7,
+                (true, `E8) => 8,
+                (true, `E9) => 9,
+                (true, `E10) => 10,
+                (true, `E11) => 11,
+                (true, `E12) => 12,
+                (true, `E13) => 13,
+                (true, `E14) => 14,
+                (true, `E15) => 15,
+                (true, `E16) => 16,
+                (false, _) => -1
+            };
+        f(true, `E0)
+    }"#,
+    is(Value::I64(0));
+    FuseExpect::Jit
+);
+
+run!(
+    select_covered_over_budget_arm_reports_missing_sibling,
+    r#"{
+        let f = |x: [`Big(bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool, bool), `C]| select x {
+            `Big(true, true, true, true, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _)
+            | `Big(_, _, _, _, true, true, true, true, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _)
+            | `Big(_, _, _, _, _, _, _, _, true, true, true, true, _, _, _, _, _, _, _, _, _, _, _, _)
+            | `Big(_, _, _, _, _, _, _, _, _, _, _, _, true, true, true, true, _, _, _, _, _, _, _, _)
+            | `Big(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, true, true, true, true, _, _, _, _)
+            | `Big(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, true, true, true, true) => 1,
+            `Big(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) => 2
+        };
+        f(`C)
+    }"#,
+    refused("missing match cases: nothing matches `C");
+    FuseExpect::None
+);
+
+run!(
+    rigid_shared_ref_without_mut_impl_refused,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl<'e: Any> Show for &'e { let show = |self| "r" };
+        let g = 'c: Show |x: 'c| Show::show(x);
+        let f = 'a: &i64 |x: 'a| g(x);
+        let v = 1;
+        f(&v)
+    }"#,
+    refused("write 'a: &i64 + Show");
+    FuseExpect::None
+);
+
+run!(
+    rigid_shared_ref_with_shared_and_mut_impls_accepted,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl<'e: Any> Show for &'e { let show = |self| "r" };
+        impl<'e: Any> Show for &mut 'e { let show = |self| "m" };
+        let g = 'c: Show |x: 'c| Show::show(x);
+        let f = 'a: &i64 |x: 'a| g(x);
+        let mut v = 1;
+        (f(&v), f(&mut v))
+    }"#,
+    prints("[\"r\", \"m\"]");
+    FuseExpect::None
+);
+
+run!(
+    rigid_abstract_any_no_params_implies_ord,
+    r#"{
+        type W = Abstract<Any>;
+        let g = 'c: Ord |x: 'c, y: 'c| x < y;
+        let f = 'a: W |x: 'a, y: 'a| g(x, y);
+        f(W(1), W(2))
+    }"#,
+    is(Value::Bool(true));
+    FuseExpect::None
+);
+
+run!(
+    rigid_abstract_any_param_refused_ord,
+    r#"{
+        type W<'p> = Abstract<'p>;
+        let g = 'c: Ord |x: 'c, y: 'c| x < y;
+        let f = 'a: W<Any> |x: 'a, y: 'a| g(x, y);
+        f(W(1), W(2))
+    }"#,
+    refused("write 'a: W<Any> + Ord");
+    FuseExpect::None
+);
+
+run!(
+    rigid_mutually_recursive_false_cycle_refused,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl Show for i64 { let show = |self| "i" };
+        impl<'e: Show, 'f: Show> Show for ('e, 'f) { let show = |self| "p" };
+        type A = [`A0, (B, string)];
+        type B = [`B0, (A, i64)];
+        impl Show for `A0 { let show = |self| "a" };
+        impl Show for `B0 { let show = |self| "b" };
+        let g = 'c: Show |x: 'c| Show::show(x);
+        let f = 'a: [A, B] |x: 'a| g(x);
+        f(`B0)
+    }"#,
+    refused("does not implement Show");
     FuseExpect::None
 );
 
@@ -849,6 +968,28 @@ run!(
         (a, b)
     }"#,
     refused("`id` was not generalized because it captures `y` whose type is not yet decided");
+    FuseExpect::None
+);
+
+run!(
+    monomorphized_capture_returned_fn_names_capture,
+    r#"{
+        let y = max(1, 2);
+        let mk = |z| { let k = y; |x| x + x };
+        (mk(0)(1), mk(0)(1.5))
+    }"#,
+    refused("`mk` was not generalized because it captures `y` whose type is not yet decided");
+    FuseExpect::None
+);
+
+run!(
+    monomorphized_capture_returned_struct_fn_names_capture,
+    r#"{
+        let y = max(1, 2);
+        let mk = |z| { let k = y; { f: |x| x + x } };
+        (mk(0).f(1), mk(0).f(1.5))
+    }"#,
+    refused("`mk` was not generalized because it captures `y` whose type is not yet decided");
     FuseExpect::None
 );
 

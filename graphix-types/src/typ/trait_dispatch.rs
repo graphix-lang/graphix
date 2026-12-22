@@ -15,6 +15,59 @@ use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use triomphe::Arc;
 
+/// Per-query coinductive memo for [`Type::bound_implies_trait`]. `true` results
+/// that relied on an active cycle assumption are stored as `ProvisionalTrue`
+/// and propagate `hit_cycle` on cache hit; any `false` branch invalidates all
+/// provisional entries while keeping unconditionally sound `Proven(false)`.
+#[derive(Clone, Copy)]
+enum MemoVal {
+    Proven(bool),
+    ProvisionalTrue,
+}
+
+struct TraitMemo {
+    results: LPooled<AHashMap<(TraitId, u128), MemoVal>>,
+    provisional: LPooled<Vec<(TraitId, u128)>>,
+}
+
+impl TraitMemo {
+    fn new() -> Self {
+        Self { results: LPooled::take(), provisional: LPooled::take() }
+    }
+
+    fn get(&self, key: &(TraitId, u128), hit_cycle: &mut bool) -> Option<bool> {
+        match self.results.get(key)? {
+            MemoVal::Proven(ans) => Some(*ans),
+            MemoVal::ProvisionalTrue => {
+                *hit_cycle = true;
+                Some(true)
+            }
+        }
+    }
+
+    fn record(&mut self, key: (TraitId, u128), ans: bool, cyclic: bool) {
+        if !ans {
+            self.invalidate_provisional();
+            self.results.insert(key, MemoVal::Proven(false));
+        } else if cyclic {
+            if !matches!(self.results.get(&key), Some(MemoVal::Proven(true))) {
+                self.results.insert(key, MemoVal::ProvisionalTrue);
+                self.provisional.push(key);
+            }
+        } else {
+            self.results.insert(key, MemoVal::Proven(true));
+        }
+    }
+
+    fn invalidate_provisional(&mut self) {
+        for k in self.provisional.drain(..) {
+            if matches!(self.results.get(&k), Some(MemoVal::ProvisionalTrue)) {
+                self.results.remove(&k);
+            }
+        }
+    }
+}
+
 /// The named types a member walk expanded: each definition's parameter
 /// lists, told apart by [`strictly_identical`], so two open cells are two.
 pub(super) type Expanded = AHashMap<super::TypeDefId, SmallVec<[TypSlice<Type>; 1]>>;
@@ -532,16 +585,6 @@ impl Type {
         ensure_sufficient(|| Self::trait_holds_inner(tid, env, t))
     }
 
-    // CR claude for claude: [bug/medium] `'a: W` over `type W = Abstract<Any>`
-    // can no longer be passed to `'c: Ord` or `'c: Eq`, which 9f0368b98
-    // accepts. The walk goes into the abstract's representation and finds
-    // `Any`, but no subtype of `W` changes that: only `W`'s arguments vary, and
-    // they are asked above. The concrete `|x: W, y: W| g(x, y)` is still
-    // accepted, and so is `x < y` on the declared variable. Answering false
-    // after the arguments and the impl accepts it, and `'a: W<Any>` over `type
-    // W<'p> = Abstract<'p>` is still refused. probe:
-    // design/review-2026-12-21/repro/rev1221c-03.gx (rev1221c-03)
-
     /// Whether `t` contains `Any`, an open cell, or a non-atomic primitive
     /// (`Array`/`Map`/`Error`/`Abstract`) whose subtypes can hold unordered or
     /// indiscernible values. Completed `false` identities stay in `seen` so
@@ -580,25 +623,17 @@ impl Type {
                 }
                 Self::holds_unbounded_subtype(env, &body, ordered, seen)
             }
-            Self::Abstract { id, params } => {
+            Self::Abstract { params, .. } => {
+                if params.is_empty() {
+                    return false;
+                }
                 let key = sub::identity(env, t);
                 if !seen.insert(key) {
                     return false;
                 }
-                if params
+                params
                     .iter()
                     .any(|p| Self::holds_unbounded_subtype(env, p, ordered, seen))
-                {
-                    return true;
-                }
-                let kind = if ordered { CoreTrait::Ord } else { CoreTrait::Eq };
-                if env.implements_type(kind, *id, params) {
-                    return false;
-                }
-                env.abstract_reps.get(id).is_some_and(|rep| {
-                    let inst = rep.instantiate_with(params);
-                    Self::holds_unbounded_subtype(env, &inst, ordered, seen)
-                })
             }
             _ => t
                 .try_for_each_child(&mut |c| match Self::holds_unbounded_subtype(
@@ -615,7 +650,7 @@ impl Type {
     /// variable) satisfies trait `tid`. Shared by [`Self::trait_holds`] and
     /// [`Self::implies`] so checking and "write `'a: ...`" diagnostics agree.
     pub(crate) fn bound_implies_trait(&self, env: &Env, tid: TraitId) -> Result<bool> {
-        let mut memo: LPooled<AHashMap<(TraitId, u128), bool>> = LPooled::take();
+        let mut memo = TraitMemo::new();
         let mut hit_cycle = false;
         self.bound_implies_trait_in(env, tid, &mut memo, &mut hit_cycle)
     }
@@ -624,7 +659,7 @@ impl Type {
         &self,
         env: &Env,
         tid: TraitId,
-        memo: &mut AHashMap<(TraitId, u128), bool>,
+        memo: &mut TraitMemo,
         hit_cycle: &mut bool,
     ) -> Result<bool> {
         let mut c = self;
@@ -677,34 +712,16 @@ impl Type {
         }
     }
 
-    // CR claude for claude: [bug/medium] An impl for `&'e` does not cover every
-    // subtype of `&i64`: `&mut i64` is one, and it has no impl (`g(&mut v)` is
-    // refused). So the check accepts `'a: &i64` passed to `'c: Show`, and where
-    // a `val` declares `'a: &i64` a use with `&mut v` passes the check and the
-    // build refuses it ("an instance at fn(x: &mut i64) -> string of a
-    // definition typed fn<'a: &i64>(..)"). 9f0368b98 refused the body. The same
-    // for `[&i64, null]` and `Array<&i64>`. Drop the shared reference pair from
-    // `same_head`, or ask for an impl of `&mut` too. probe: `graphix --expand
-    // design/review-2026-12-21/repro/rev1221c-02/main.gx` (rev1221c-02)
-
-    // CR claude for claude: [perf/low] The memo does not help a type that
-    // refers back to itself: an answer that met a question still open is not
-    // kept, so every level under the cycle is asked again each time it is
-    // reached. `design/review-2026-12-21/repro/cost.py showcycle 12` takes 4 s
-    // and each level multiplies it by about 2.2 (87f6cb213 took 6.5 s, so this
-    // is not new), where the same type without the cycle takes no time at 20
-    // levels. An answer that assumed an open question true holds until some
-    // answer is false, so it can be kept until then. (rev1221c-05)
-
-    /// Whether a single visible impl of `tid` covers every non-bottom subtype
-    /// of composite bound `c`: an invariant `&mut` match, or a matching outer
+    /// Whether visible impl(s) of `tid` cover every non-bottom subtype of
+    /// composite bound `c`: an invariant `&mut` match, both `&'e` and `&mut 'e`
+    /// covering impls for `&T` (since `&mut U <: &T`), or a matching outer
     /// constructor whose every covariant child is a distinct impl parameter
     /// whose bounds hold for every subtype of the corresponding child of `c`.
     fn composite_impl_covers_subtypes(
         tid: TraitId,
         env: &Env,
         c: &Self,
-        memo: &mut AHashMap<(TraitId, u128), bool>,
+        memo: &mut TraitMemo,
         hit_cycle: &mut bool,
     ) -> Result<bool> {
         let Some(list) = env.impls_all(tid) else { return Ok(false) };
@@ -718,7 +735,7 @@ impl Type {
         let check_param_bounds = |sr: &SchemeRef,
                                   arg: &Type,
                                   invariant: bool,
-                                  memo: &mut AHashMap<(TraitId, u128), bool>,
+                                  memo: &mut TraitMemo,
                                   hit_cycle: &mut bool|
          -> Result<bool> {
             for b in sr.bounds().iter() {
@@ -752,14 +769,8 @@ impl Type {
             }
             Ok(true)
         };
-        for im in list.iter().filter(|im| !env.impl_hidden(im)) {
-            if let (Some(a), Some(b)) = (im.target.resolved_abstract(), wanted_abs)
-                && a != b
-            {
-                continue;
-            }
-            let head_owned;
-            let mut head = &im.target;
+        let resolve_head = |target: &Type| -> Type {
+            let mut head = target;
             while let Self::Settled(s) = head {
                 head = &s.typ;
             }
@@ -768,11 +779,51 @@ impl Type {
                 && let Ok(expanded) = head.lookup_ref(env)
                 && expanded != *head
             {
-                head_owned = expanded;
-                head = &head_owned;
+                return expanded;
             }
+            head.clone()
+        };
+        if let Self::ByRef(Mutability::Shared, ce) = c {
+            let find_byref = |want_mut: Mutability,
+                              memo: &mut TraitMemo,
+                              hit_cycle: &mut bool|
+             -> Result<bool> {
+                for im in list.iter().filter(|im| !env.impl_hidden(im)) {
+                    if im.params.is_empty() {
+                        continue;
+                    }
+                    let head = resolve_head(&im.target);
+                    let Self::ByRef(m, he) = &head else { continue };
+                    if *m != want_mut {
+                        continue;
+                    }
+                    let mut he = he.as_ref();
+                    while let Self::Settled(s) = he {
+                        he = &s.typ;
+                    }
+                    let Self::Scheme(sr) = he else { continue };
+                    if !is_param(im, sr) {
+                        continue;
+                    }
+                    if check_param_bounds(sr, ce, false, memo, hit_cycle)? {
+                        return Ok(true);
+                    }
+                    memo.invalidate_provisional();
+                }
+                Ok(false)
+            };
+            return Ok(find_byref(Mutability::Shared, memo, hit_cycle)?
+                && find_byref(Mutability::Mut, memo, hit_cycle)?);
+        }
+        for im in list.iter().filter(|im| !env.impl_hidden(im)) {
+            if let (Some(a), Some(b)) = (im.target.resolved_abstract(), wanted_abs)
+                && a != b
+            {
+                continue;
+            }
+            let head = resolve_head(&im.target);
             if let (Self::ByRef(Mutability::Mut, he), Self::ByRef(Mutability::Mut, ce)) =
-                (head, c)
+                (&head, c)
             {
                 if im.params.is_empty() && strictly_identical(he, ce) {
                     return Ok(true);
@@ -783,20 +834,17 @@ impl Type {
                 {
                     return Ok(true);
                 }
+                memo.invalidate_provisional();
                 continue;
             }
             if im.params.is_empty() {
                 continue;
             }
             let mut pairs: SmallVec<[(&Type, &Type); 4]> = SmallVec::new();
-            let same_head = match (head, c) {
+            let same_head = match (&head, c) {
                 (Self::Array(he), Self::Array(ce))
                 | (Self::List(he), Self::List(ce))
-                | (Self::Error(he), Self::Error(ce))
-                | (
-                    Self::ByRef(Mutability::Shared, he),
-                    Self::ByRef(Mutability::Shared, ce),
-                ) => {
+                | (Self::Error(he), Self::Error(ce)) => {
                     pairs.push((he, ce));
                     true
                 }
@@ -868,6 +916,7 @@ impl Type {
             if all_ok {
                 return Ok(true);
             }
+            memo.invalidate_provisional();
         }
         Ok(false)
     }
@@ -881,7 +930,7 @@ impl Type {
         tid: TraitId,
         env: &Env,
         c: &Self,
-        memo: &mut AHashMap<(TraitId, u128), bool>,
+        memo: &mut TraitMemo,
         hit_cycle: &mut bool,
     ) -> Result<bool> {
         let mut c = c;
@@ -904,6 +953,7 @@ impl Type {
                     if b.bound_implies_trait_in(env, tid, memo, hit_cycle)? {
                         return Ok(true);
                     }
+                    memo.invalidate_provisional();
                 }
                 Ok(false)
             }
@@ -912,7 +962,7 @@ impl Type {
                 None if is_hole => Ok(env.find_impl(tid, c)?.is_some()),
                 None => {
                     let key = (tid, sub::identity(env, c));
-                    if let Some(&ans) = memo.get(&key) {
+                    if let Some(ans) = memo.get(&key, hit_cycle) {
                         return Ok(ans);
                     }
                     if ASKED.with_borrow(|a| a.contains(&key)) {
@@ -922,6 +972,7 @@ impl Type {
                     let _asking = Asking::push(&ASKED, key);
                     let e = c.lookup_ref(env)?;
                     if e == *c {
+                        memo.invalidate_provisional();
                         return Ok(false);
                     }
                     let mut sub_cycle = false;
@@ -934,9 +985,8 @@ impl Type {
                     )?;
                     if sub_cycle {
                         *hit_cycle = true;
-                    } else {
-                        memo.insert(key, ans);
                     }
+                    memo.record(key, ans, sub_cycle);
                     Ok(ans)
                 }
             },
@@ -975,6 +1025,7 @@ impl Type {
                 }
                 for m in members.iter() {
                     if !Self::rigid_bound_implements_in(tid, env, m, memo, hit_cycle)? {
+                        memo.invalidate_provisional();
                         return Ok(false);
                     }
                 }
@@ -997,7 +1048,7 @@ impl Type {
             | Self::ByRef(..)
             | Self::Abstract { .. } => {
                 let key = (tid, sub::identity(env, c));
-                if let Some(&ans) = memo.get(&key) {
+                if let Some(ans) = memo.get(&key, hit_cycle) {
                     return Ok(ans);
                 }
                 let mut sub_cycle = false;
@@ -1010,9 +1061,8 @@ impl Type {
                 )?;
                 if sub_cycle {
                     *hit_cycle = true;
-                } else {
-                    memo.insert(key, ans);
                 }
+                memo.record(key, ans, sub_cycle);
                 Ok(ans)
             }
             _ => Ok(false),
@@ -1039,12 +1089,13 @@ impl Type {
                 if r.conjunct_implies(env, &bound)? {
                     return Ok(true);
                 }
-                let mut memo: LPooled<AHashMap<(TraitId, u128), bool>> = LPooled::take();
+                let mut memo = TraitMemo::new();
                 let mut hit_cycle = false;
                 for c in r.bounds().iter() {
                     if c.bound_implies_trait_in(env, tid, &mut memo, &mut hit_cycle)? {
                         return Ok(true);
                     }
+                    memo.invalidate_provisional();
                 }
                 Ok(false)
             }
@@ -1120,12 +1171,13 @@ impl Type {
                     return Ok(false);
                 }
                 let _asking = Asking::push(&RIGID_ASKED, key);
-                let mut memo: LPooled<AHashMap<(TraitId, u128), bool>> = LPooled::take();
+                let mut memo = TraitMemo::new();
                 let mut hit_cycle = false;
                 for c in r.bounds().iter() {
                     if c.bound_implies_trait_in(env, tid, &mut memo, &mut hit_cycle)? {
                         return Ok(true);
                     }
+                    memo.invalidate_provisional();
                 }
                 Ok(false)
             }
