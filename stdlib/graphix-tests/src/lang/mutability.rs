@@ -959,13 +959,6 @@ run!(
     FuseExpect::Jit
 );
 
-// CR claude for claude: [test-gap/medium] This passes in all four modes with the
-// rev1221d-01 fix taken out (dda46ba02's `trait_dispatch.rs` under this file). The call
-// `f((&mut v, 1))` is refused on its own, `string does not implement Show`, which holds
-// the text asked for. Without the call, ending in `0`, the old check accepts the
-// program and the new one says `write 'a: ('b, i64) + Show`: drop the last two lines
-// and ask for that. (rev1221e-03)
-
 run!(
     rigid_recursive_mut_ref_false_cycle_refused,
     r#"{
@@ -977,10 +970,67 @@ run!(
         impl<'e: Show> Show for &mut 'e { let show = |self| "m" };
         let g = 'c: Show |x: 'c| Show::show(x);
         let f = 'b: T + &mut T, 'a: ('b, i64) |x: 'a| g(x);
-        let mut v: T = `A;
-        f((&mut v, 1))
+        0
     }"#,
-    refused("does not implement Show");
+    refused("write 'a: ('b, i64) + Show");
+    FuseExpect::None
+);
+
+run!(
+    impl_method_annotated_with_ctor_quantifier_accepted,
+    r#"{
+        trait Cnt {
+            val cnt: fn<'c: Collection>(self, x: 'c) -> i64;
+            val id: fn<'c: Collection, 'a: Any>(self, x: 'c, y: 'a) -> ('c, 'a)
+        };
+        impl Cnt for i64 {
+            let cnt: fn<'c: Collection>(self, x: 'c) -> i64 = |self, x| Collection::len(x);
+            let id: fn<'c: Collection, 'a: Any>(self, x: 'c, y: 'a) -> ('c, 'a) = |self, x, y| (x, y)
+        };
+        (Cnt::cnt(1, [1, 2]), Cnt::id(1, [3], "ok").1)
+    }"#,
+    prints("[i64:2, \"ok\"]");
+    FuseExpect::Jit
+);
+
+run!(
+    trait_holds_dag_typedef_linear,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl Show for i64 { let show = |self| "i" };
+        impl<'e: Show, 'f: Show> Show for ('e, 'f) { let show = |self| "p" };
+        impl<'e: Show> Show for &mut 'e { let show = |self| "m" };
+        type T0 = (T1, T1);
+        type T1 = (T2, T2);
+        type T2 = (T3, T3);
+        type T3 = (T4, T4);
+        type T4 = (T5, T5);
+        type T5 = (T6, T6);
+        type T6 = (T7, T7);
+        type T7 = (T8, T8);
+        type T8 = (T9, T9);
+        type T9 = (T10, T10);
+        type T10 = (T11, T11);
+        type T11 = (T12, T12);
+        type T12 = (T13, T13);
+        type T13 = (T14, T14);
+        type T14 = (T15, T15);
+        type T15 = (T16, T16);
+        type T16 = (T17, T17);
+        type T17 = (T18, T18);
+        type T18 = (T19, T19);
+        type T19 = (T20, T20);
+        type T20 = (T21, T21);
+        type T21 = (T22, T22);
+        type T22 = (T23, T23);
+        type T23 = (T24, T24);
+        type T24 = (T25, T25);
+        type T25 = (i64, i64);
+        let f = |x: T0| Show::show(x);
+        let g = 'a: &mut T0 |x: 'a| Show::show(x);
+        0
+    }"#,
+    is(Value::I64(0));
     FuseExpect::None
 );
 
@@ -1058,6 +1108,57 @@ run!(
     FuseExpect::None
 );
 
+run!(
+    monomorphized_capture_alias_names_capture,
+    r#"{
+        let y = max(1, 2);
+        let dbl = |x| { let k = y; x + x };
+        let d2 = dbl;
+        (d2(1), d2(1.5))
+    }"#,
+    refused("`dbl` was not generalized because it captures `y` whose type is not yet decided");
+    FuseExpect::None
+);
+
+run!(
+    monomorphized_capture_sampled_alias_names_capture,
+    r#"{
+        let y = max(1, 2);
+        let c = true;
+        let dbl = |x| { let k = y; x + x };
+        let d2 = c ~ dbl;
+        (d2(1), d2(1.5))
+    }"#,
+    refused("`dbl` was not generalized because it captures `y` whose type is not yet decided");
+    FuseExpect::None
+);
+
+run!(
+    monomorphized_capture_wrapper_names_root_capture,
+    r#"{
+        let y = max(1, 2);
+        let dbl = |x| { let k = y; x + x };
+        let go = |x| dbl(x);
+        (go(1), go(1.5))
+    }"#,
+    refused("`dbl` was not generalized because it captures `y` whose type is not yet decided");
+    FuseExpect::None
+);
+
+run!(
+    monomorphized_capture_aliased_wrapper_names_root_capture,
+    r#"{
+        let y = max(1, 2);
+        let dbl = |x| { let k = y; x + x };
+        let d2 = dbl;
+        let go = |x| d2(x);
+        let g2 = go;
+        (g2(1), g2(1.5))
+    }"#,
+    refused("`dbl` was not generalized because it captures `y` whose type is not yet decided");
+    FuseExpect::None
+);
+
 #[tokio::test]
 async fn monomorphized_capture_note_omitted_on_single_use_or_monomorphic_errors()
 -> Result<()> {
@@ -1091,6 +1192,16 @@ async fn monomorphized_capture_note_omitted_on_single_use_or_monomorphic_errors(
             "single call to factory bound to local h mixed add",
             "{ let y = max(1, 2); let mk = |z| { let k = y; |x| x + x }; let h = mk(0); h(1) + h(\"s\") }",
             "Number does not contain string",
+        ),
+        (
+            "single call through alias of factory",
+            "{ let y = max(1, 2); let mk = |z| { let k = y; |x| x + x }; let mk2 = mk; let h = mk2(0); (h(1), h(1.5)) }",
+            "both operands must be one numeric type",
+        ),
+        (
+            "single call through wrapper",
+            "{ let y = max(1, 2); let dbl = |x| { let k = y; x + x }; let go = |x| dbl(x); let r: string = go(1); r }",
+            "string does not contain i64",
         ),
     ] {
         let msg =

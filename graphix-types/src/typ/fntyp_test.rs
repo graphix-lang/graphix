@@ -96,8 +96,9 @@ fn a_seeded_bound_reaching_its_cell_is_refused() {
 /// what a breadth-first walk from each variable in turn finds.
 #[test]
 fn a_bound_cycle_is_the_first_a_walk_from_each_variable_finds() {
-    use super::check_bounds_acyclic;
-    use crate::typ::{TVar, Type};
+    use super::check_param_bounds_acyclic;
+    use crate::typ::Type;
+    use arcstr::ArcStr;
     use std::collections::VecDeque;
     let name = |v: usize| format!("v{v}");
     // (variable, the variables its bound names), as declared
@@ -147,15 +148,14 @@ fn a_bound_cycle_is_the_first_a_walk_from_each_variable_finds() {
         let decls: Vec<(usize, Vec<usize>)> = (0..1 + rand(14))
             .map(|_| (rand(vars), (0..rand(4)).map(|_| rand(vars + 2)).collect()))
             .collect();
-        let constraints: Vec<(TVar, Type)> = decls
+        let constraints: Vec<(ArcStr, Type)> = decls
             .iter()
             .map(|(v, to)| {
-                let tv = |v: usize| TVar::empty_named(name(v).into());
-                let parts = to.iter().map(|t| Type::TVar(tv(*t)));
-                (tv(*v), Type::Tuple(parts.chain([Type::Bottom]).collect()))
+                let parts = to.iter().map(|t| Type::Param(name(*t).into()));
+                (name(*v).into(), Type::Tuple(parts.chain([Type::Bottom]).collect()))
             })
             .collect();
-        let got = check_bounds_acyclic(&constraints).map_err(|e| e.to_string());
+        let got = check_param_bounds_acyclic(&constraints).map_err(|e| e.to_string());
         match first_cycle(&decls) {
             None => {
                 met[0] += 1;

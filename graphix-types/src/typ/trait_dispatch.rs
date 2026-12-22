@@ -15,41 +15,54 @@ use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use triomphe::Arc;
 
-/// Per-query coinductive memo for [`Type::bound_implies_trait`]. `true` results
-/// that relied on an active cycle assumption are stored as `ProvisionalTrue`
-/// and propagate `hit_cycle` on cache hit; any `false` branch invalidates all
-/// provisional entries while keeping unconditionally sound `Proven(false)`.
+/// Per-query coinductive memo shared across [`Type::trait_holds`],
+/// [`Type::bound_implies_trait`], and [`find_impl`]. `true` results that relied
+/// on an active positive cycle assumption (`ASKED`, `TRYING`, or a
+/// `ProvisionalTrue` hit) are stored as `ProvisionalTrue`; any `false` branch
+/// invalidates all provisional entries, and a `false` that depended on an
+/// inductive `RIGID_ASKED` cutoff is not cached.
 #[derive(Clone, Copy)]
 enum MemoVal {
     Proven(bool),
     ProvisionalTrue,
 }
 
+type MemoKey = (TraitId, bool, u128);
+
 struct TraitMemo {
-    results: LPooled<AHashMap<(TraitId, u128), MemoVal>>,
-    provisional: LPooled<Vec<(TraitId, u128)>>,
+    results: LPooled<AHashMap<MemoKey, MemoVal>>,
+    provisional: LPooled<Vec<MemoKey>>,
+    pos_cycles: u64,
+    neg_cycles: u64,
 }
 
 impl TraitMemo {
     fn new() -> Self {
-        Self { results: LPooled::take(), provisional: LPooled::take() }
+        Self {
+            results: LPooled::take(),
+            provisional: LPooled::take(),
+            pos_cycles: 0,
+            neg_cycles: 0,
+        }
     }
 
-    fn get(&self, key: &(TraitId, u128), hit_cycle: &mut bool) -> Option<bool> {
+    fn get(&mut self, key: &MemoKey) -> Option<bool> {
         match self.results.get(key)? {
             MemoVal::Proven(ans) => Some(*ans),
             MemoVal::ProvisionalTrue => {
-                *hit_cycle = true;
+                self.pos_cycles = self.pos_cycles.wrapping_add(1);
                 Some(true)
             }
         }
     }
 
-    fn record(&mut self, key: (TraitId, u128), ans: bool, cyclic: bool) {
+    fn record(&mut self, key: MemoKey, ans: bool, pos_cyclic: bool, neg_cyclic: bool) {
         if !ans {
             self.invalidate_provisional();
-            self.results.insert(key, MemoVal::Proven(false));
-        } else if cyclic {
+            if !neg_cyclic {
+                self.results.insert(key, MemoVal::Proven(false));
+            }
+        } else if pos_cyclic {
             if !matches!(self.results.get(&key), Some(MemoVal::Proven(true))) {
                 self.results.insert(key, MemoVal::ProvisionalTrue);
                 self.provisional.push(key);
@@ -66,6 +79,74 @@ impl TraitMemo {
             }
         }
     }
+}
+
+struct MemoGuard(bool);
+
+impl MemoGuard {
+    fn enter() -> Self {
+        let installed = ACTIVE_MEMO.with_borrow_mut(|slot| {
+            if slot.is_none() {
+                *slot = Some(TraitMemo::new());
+                true
+            } else {
+                false
+            }
+        });
+        Self(installed)
+    }
+}
+
+impl Drop for MemoGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            ACTIVE_MEMO.with_borrow_mut(|slot| *slot = None);
+        }
+    }
+}
+
+fn memo_get(key: MemoKey) -> Option<bool> {
+    ACTIVE_MEMO.with_borrow_mut(|slot| slot.as_mut()?.get(&key))
+}
+
+fn memo_snapshot() -> (u64, u64) {
+    ACTIVE_MEMO.with_borrow(|slot| {
+        slot.as_ref().map_or((0, 0), |m| (m.pos_cycles, m.neg_cycles))
+    })
+}
+
+fn memo_record(key: MemoKey, ans: bool, before: (u64, u64)) {
+    ACTIVE_MEMO.with_borrow_mut(|slot| {
+        if let Some(m) = slot.as_mut() {
+            let pos_cyclic = m.pos_cycles != before.0;
+            let neg_cyclic = m.neg_cycles != before.1;
+            m.record(key, ans, pos_cyclic, neg_cyclic);
+        }
+    })
+}
+
+fn memo_mark_pos_cycle() {
+    ACTIVE_MEMO.with_borrow_mut(|slot| {
+        if let Some(m) = slot.as_mut() {
+            m.pos_cycles = m.pos_cycles.wrapping_add(1);
+        }
+    })
+}
+
+fn memo_mark_neg_cycle() {
+    ACTIVE_MEMO.with_borrow_mut(|slot| {
+        if let Some(m) = slot.as_mut() {
+            m.neg_cycles = m.neg_cycles.wrapping_add(1);
+        }
+    })
+}
+
+fn memo_invalidate_provisional() {
+    ACTIVE_MEMO.with_borrow_mut(|slot| {
+        if let Some(m) = slot.as_mut() {
+            m.invalidate_provisional();
+        }
+    })
 }
 
 /// The named types a member walk expanded: each definition's parameter
@@ -575,15 +656,6 @@ impl Type {
         )
     }
 
-    // CR claude for claude: [perf/low] Older than this review's range. `trait_holds`
-    // keeps no answers, so a type that names its parts twice costs twice as much for
-    // each level: `type T0 = (T1, T1); type T1 = (T2, T2); ..` 18 deep takes 3.6 s of
-    // CPU to check at `|x: T0| Show::show(x)`, with no recursion in it. The same
-    // program with `'a: T0 |x: 'a|` takes 0.04 s, since `bound_implies_trait_in` has
-    // `TraitMemo`; an `&mut` in a bound leaves the memo for `trait_holds` and is slow
-    // again. `Ord` and `Eq` are not affected. Sharing `TraitMemo` with this walk would
-    // fix both. probe: design/review-2026-12-21/repro/rev1221e-05.gx (rev1221e-05)
-
     /// Does `t` implement the trait `tid`? ⊥ implements everything,
     /// `Any` nothing, a union iff every member does, an open cell iff it
     /// could still become an implementor (a declared one only through its
@@ -591,6 +663,7 @@ impl Type {
     /// impl table. A question met again inside its own answer holds if the
     /// rest does.
     pub(crate) fn trait_holds(tid: TraitId, env: &Env, t: &Self) -> Result<bool> {
+        let _memo = MemoGuard::enter();
         ensure_sufficient(|| Self::trait_holds_inner(tid, env, t))
     }
 
@@ -659,18 +732,11 @@ impl Type {
     /// variable) satisfies trait `tid`. Shared by [`Self::trait_holds`] and
     /// [`Self::implies`] so checking and "write `'a: ...`" diagnostics agree.
     pub(crate) fn bound_implies_trait(&self, env: &Env, tid: TraitId) -> Result<bool> {
-        let mut memo = TraitMemo::new();
-        let mut hit_cycle = false;
-        self.bound_implies_trait_in(env, tid, &mut memo, &mut hit_cycle)
+        let _memo = MemoGuard::enter();
+        self.bound_implies_trait_in(env, tid)
     }
 
-    fn bound_implies_trait_in(
-        &self,
-        env: &Env,
-        tid: TraitId,
-        memo: &mut TraitMemo,
-        hit_cycle: &mut bool,
-    ) -> Result<bool> {
+    fn bound_implies_trait_in(&self, env: &Env, tid: TraitId) -> Result<bool> {
         let mut c = self;
         while let Self::Settled(s) = c {
             c = &s.typ;
@@ -689,7 +755,7 @@ impl Type {
                     Self::Rigid(r) => {
                         let rkey = (tid, r.slot_addr());
                         if RIGID_ASKED.with_borrow(|a| a.contains(&rkey)) {
-                            *hit_cycle = true;
+                            memo_mark_neg_cycle();
                             return Ok(false);
                         }
                         let _asking = Asking::push(&RIGID_ASKED, rkey);
@@ -702,7 +768,7 @@ impl Type {
                             return Ok(true);
                         }
                         for b in r.bounds().iter() {
-                            if b.bound_implies_trait_in(env, tid, memo, hit_cycle)? {
+                            if b.bound_implies_trait_in(env, tid)? {
                                 return Ok(true);
                             }
                         }
@@ -717,7 +783,7 @@ impl Type {
                     }
                 }
             }
-            _ => Self::rigid_bound_implements_in(tid, env, c, memo, hit_cycle),
+            _ => Self::rigid_bound_implements_in(tid, env, c),
         }
     }
 
@@ -726,13 +792,7 @@ impl Type {
     /// covering impls for `&T` (since `&mut U <: &T`), or a matching outer
     /// constructor whose every covariant child is a distinct impl parameter
     /// whose bounds hold for every subtype of the corresponding child of `c`.
-    fn composite_impl_covers_subtypes(
-        tid: TraitId,
-        env: &Env,
-        c: &Self,
-        memo: &mut TraitMemo,
-        hit_cycle: &mut bool,
-    ) -> Result<bool> {
+    fn composite_impl_covers_subtypes(tid: TraitId, env: &Env, c: &Self) -> Result<bool> {
         let Some(list) = env.impls_all(tid) else { return Ok(false) };
         let wanted_abs = match c {
             Self::Abstract { id, .. } => Some(*id),
@@ -741,50 +801,37 @@ impl Type {
         let is_param = |im: &ImplDef, sr: &SchemeRef| {
             im.params.iter().any(|p| p.slot_addr() == sr.slot_addr())
         };
-        let check_param_bounds = |sr: &SchemeRef,
-                                  arg: &Type,
-                                  invariant: bool,
-                                  memo: &mut TraitMemo,
-                                  hit_cycle: &mut bool|
-         -> Result<bool> {
-            for b in sr.bounds().iter() {
-                if b.has_scheme() {
-                    return Ok(false);
-                }
-                match b {
-                    Self::Any => (),
-                    Self::Ref(tr) if let Some(req_tid) = env.trait_of_ref(tr) => {
-                        let ok = match invariant {
-                            true => {
-                                if !ASKED.with_borrow(Vec::is_empty)
-                                    || !RIGID_ASKED.with_borrow(Vec::is_empty)
-                                {
-                                    *hit_cycle = true;
-                                }
-                                Self::trait_holds(req_tid, env, arg)?
-                            }
-                            false => {
-                                arg.bound_implies_trait_in(env, req_tid, memo, hit_cycle)?
-                            }
-                        };
-                        if !ok {
-                            return Ok(false);
-                        }
+        let check_param_bounds =
+            |sr: &SchemeRef, arg: &Type, invariant: bool| -> Result<bool> {
+                for b in sr.bounds().iter() {
+                    if b.has_scheme() {
+                        return Ok(false);
                     }
-                    Self::Bound(_) => {
-                        if !arg.implies(env, b)? {
-                            return Ok(false);
+                    match b {
+                        Self::Any => (),
+                        Self::Ref(tr) if let Some(req_tid) = env.trait_of_ref(tr) => {
+                            let ok = match invariant {
+                                true => Self::trait_holds(req_tid, env, arg)?,
+                                false => arg.bound_implies_trait_in(env, req_tid)?,
+                            };
+                            if !ok {
+                                return Ok(false);
+                            }
                         }
-                    }
-                    _ => {
-                        if !b.decided_holds(env, arg)? {
-                            return Ok(false);
+                        Self::Bound(_) => {
+                            if !arg.implies(env, b)? {
+                                return Ok(false);
+                            }
+                        }
+                        _ => {
+                            if !b.decided_holds(env, arg)? {
+                                return Ok(false);
+                            }
                         }
                     }
                 }
-            }
-            Ok(true)
-        };
+                Ok(true)
+            };
         let resolve_head = |target: &Type| -> Type {
             let mut head = target;
             while let Self::Settled(s) = head {
@@ -800,10 +847,7 @@ impl Type {
             head.clone()
         };
         if let Self::ByRef(Mutability::Shared, ce) = c {
-            let find_byref = |want_mut: Mutability,
-                              memo: &mut TraitMemo,
-                              hit_cycle: &mut bool|
-             -> Result<bool> {
+            let find_byref = |want_mut: Mutability| -> Result<bool> {
                 for im in list.iter().filter(|im| !env.impl_hidden(im)) {
                     if im.params.is_empty() {
                         continue;
@@ -821,15 +865,14 @@ impl Type {
                     if !is_param(im, sr) {
                         continue;
                     }
-                    if check_param_bounds(sr, ce, false, memo, hit_cycle)? {
+                    if check_param_bounds(sr, ce, false)? {
                         return Ok(true);
                     }
-                    memo.invalidate_provisional();
+                    memo_invalidate_provisional();
                 }
                 Ok(false)
             };
-            return Ok(find_byref(Mutability::Shared, memo, hit_cycle)?
-                && find_byref(Mutability::Mut, memo, hit_cycle)?);
+            return Ok(find_byref(Mutability::Shared)? && find_byref(Mutability::Mut)?);
         }
         for im in list.iter().filter(|im| !env.impl_hidden(im)) {
             if let (Some(a), Some(b)) = (im.target.resolved_abstract(), wanted_abs)
@@ -846,11 +889,11 @@ impl Type {
                 }
                 if let Self::Scheme(sr) = he.as_ref()
                     && is_param(im, sr)
-                    && check_param_bounds(sr, ce, true, memo, hit_cycle)?
+                    && check_param_bounds(sr, ce, true)?
                 {
                     return Ok(true);
                 }
-                memo.invalidate_provisional();
+                memo_invalidate_provisional();
                 continue;
             }
             if im.params.is_empty() {
@@ -924,7 +967,7 @@ impl Type {
             }
             let mut all_ok = true;
             for (sr, arg) in matched {
-                if !check_param_bounds(sr, arg, false, memo, hit_cycle)? {
+                if !check_param_bounds(sr, arg, false)? {
                     all_ok = false;
                     break;
                 }
@@ -932,7 +975,7 @@ impl Type {
             if all_ok {
                 return Ok(true);
             }
-            memo.invalidate_provisional();
+            memo_invalidate_provisional();
         }
         Ok(false)
     }
@@ -942,13 +985,7 @@ impl Type {
     /// transitive rigid bound that does, an atomic type implementing `tid`, a
     /// composite covered for all subtypes by a single impl, or a union of such
     /// types when `tid` dispatches cleanly by member.
-    fn rigid_bound_implements_in(
-        tid: TraitId,
-        env: &Env,
-        c: &Self,
-        memo: &mut TraitMemo,
-        hit_cycle: &mut bool,
-    ) -> Result<bool> {
+    fn rigid_bound_implements_in(tid: TraitId, env: &Env, c: &Self) -> Result<bool> {
         let mut c = c;
         while let Self::Settled(s) = c {
             c = &s.typ;
@@ -961,15 +998,15 @@ impl Type {
             Self::Rigid(r) => {
                 let rkey = (tid, r.slot_addr());
                 if RIGID_ASKED.with_borrow(|a| a.contains(&rkey)) {
-                    *hit_cycle = true;
+                    memo_mark_neg_cycle();
                     return Ok(false);
                 }
                 let _asking = Asking::push(&RIGID_ASKED, rkey);
                 for b in r.bounds().iter() {
-                    if b.bound_implies_trait_in(env, tid, memo, hit_cycle)? {
+                    if b.bound_implies_trait_in(env, tid)? {
                         return Ok(true);
                     }
-                    memo.invalidate_provisional();
+                    memo_invalidate_provisional();
                 }
                 Ok(false)
             }
@@ -977,32 +1014,30 @@ impl Type {
                 Some(o) => Ok(env.trait_extends(o, tid)),
                 None if is_hole => Ok(env.find_impl(tid, c)?.is_some()),
                 None => {
-                    let key = (tid, sub::identity(env, c));
-                    if let Some(ans) = memo.get(&key, hit_cycle) {
+                    let cacheable = !c.has_free();
+                    let id = sub::identity(env, c);
+                    let mkey = (tid, true, id);
+                    if cacheable && let Some(ans) = memo_get(mkey) {
                         return Ok(ans);
                     }
-                    if ASKED.with_borrow(|a| a.contains(&key)) {
-                        *hit_cycle = true;
+                    let akey = (tid, id);
+                    if ASKED.with_borrow(|a| a.contains(&akey)) {
+                        memo_mark_pos_cycle();
                         return Ok(true);
                     }
-                    let _asking = Asking::push(&ASKED, key);
+                    let _asking = Asking::push(&ASKED, akey);
                     let e = c.lookup_ref(env)?;
                     if e == *c {
-                        memo.invalidate_provisional();
+                        memo_invalidate_provisional();
                         return Ok(false);
                     }
-                    let mut sub_cycle = false;
-                    let ans = Self::rigid_bound_implements_in(
-                        tid,
-                        env,
-                        &e,
-                        memo,
-                        &mut sub_cycle,
-                    )?;
-                    if sub_cycle {
-                        *hit_cycle = true;
+                    let before = memo_snapshot();
+                    let ans = Self::rigid_bound_implements_in(tid, env, &e)?;
+                    if cacheable {
+                        memo_record(mkey, ans, before);
+                    } else if !ans {
+                        memo_invalidate_provisional();
                     }
-                    memo.record(key, ans, sub_cycle);
                     Ok(ans)
                 }
             },
@@ -1040,8 +1075,8 @@ impl Type {
                     return Ok(false);
                 }
                 for m in members.iter() {
-                    if !Self::rigid_bound_implements_in(tid, env, m, memo, hit_cycle)? {
-                        memo.invalidate_provisional();
+                    if !Self::rigid_bound_implements_in(tid, env, m)? {
+                        memo_invalidate_provisional();
                         return Ok(false);
                     }
                 }
@@ -1063,22 +1098,18 @@ impl Type {
             | Self::Variant(..)
             | Self::ByRef(..)
             | Self::Abstract { .. } => {
-                let key = (tid, sub::identity(env, c));
-                if let Some(ans) = memo.get(&key, hit_cycle) {
+                let cacheable = !c.has_free();
+                let mkey = (tid, true, sub::identity(env, c));
+                if cacheable && let Some(ans) = memo_get(mkey) {
                     return Ok(ans);
                 }
-                let mut sub_cycle = false;
-                let ans = Self::composite_impl_covers_subtypes(
-                    tid,
-                    env,
-                    c,
-                    memo,
-                    &mut sub_cycle,
-                )?;
-                if sub_cycle {
-                    *hit_cycle = true;
+                let before = memo_snapshot();
+                let ans = Self::composite_impl_covers_subtypes(tid, env, c)?;
+                if cacheable {
+                    memo_record(mkey, ans, before);
+                } else if !ans {
+                    memo_invalidate_provisional();
                 }
-                memo.record(key, ans, sub_cycle);
                 Ok(ans)
             }
             _ => Ok(false),
@@ -1099,19 +1130,19 @@ impl Type {
             Self::Rigid(r) => {
                 let key = (tid, r.slot_addr());
                 if RIGID_ASKED.with_borrow(|a| a.contains(&key)) {
+                    memo_mark_neg_cycle();
                     return Ok(false);
                 }
                 let _asking = Asking::push(&RIGID_ASKED, key);
                 if r.conjunct_implies(env, &bound)? {
                     return Ok(true);
                 }
-                let mut memo = TraitMemo::new();
-                let mut hit_cycle = false;
+                let _memo = MemoGuard::enter();
                 for c in r.bounds().iter() {
-                    if c.bound_implies_trait_in(env, tid, &mut memo, &mut hit_cycle)? {
+                    if c.bound_implies_trait_in(env, tid)? {
                         return Ok(true);
                     }
-                    memo.invalidate_provisional();
+                    memo_invalidate_provisional();
                 }
                 Ok(false)
             }
@@ -1171,12 +1202,26 @@ impl Type {
             return Ok(true);
         }
         let asked = |t: &Type, f: &dyn Fn() -> Result<bool>| {
-            let key = (tid, sub::identity(env, t));
-            if ASKED.with_borrow(|a| a.contains(&key)) {
+            let cacheable = !t.has_free();
+            let id = sub::identity(env, t);
+            let mkey = (tid, false, id);
+            if cacheable && let Some(ans) = memo_get(mkey) {
+                return Ok(ans);
+            }
+            let akey = (tid, id);
+            if ASKED.with_borrow(|a| a.contains(&akey)) {
+                memo_mark_pos_cycle();
                 return Ok(true);
             }
-            let _asking = Asking::push(&ASKED, key);
-            f()
+            let _asking = Asking::push(&ASKED, akey);
+            let before = memo_snapshot();
+            let ans = f()?;
+            if cacheable {
+                memo_record(mkey, ans, before);
+            } else if !ans {
+                memo_invalidate_provisional();
+            }
+            Ok(ans)
         };
         match t {
             Self::Bottom | Self::Scheme(_) => Ok(true),
@@ -1184,16 +1229,15 @@ impl Type {
             Self::Rigid(r) => {
                 let key = (tid, r.slot_addr());
                 if RIGID_ASKED.with_borrow(|a| a.contains(&key)) {
+                    memo_mark_neg_cycle();
                     return Ok(false);
                 }
                 let _asking = Asking::push(&RIGID_ASKED, key);
-                let mut memo = TraitMemo::new();
-                let mut hit_cycle = false;
                 for c in r.bounds().iter() {
-                    if c.bound_implies_trait_in(env, tid, &mut memo, &mut hit_cycle)? {
+                    if c.bound_implies_trait_in(env, tid)? {
                         return Ok(true);
                     }
-                    memo.invalidate_provisional();
+                    memo_invalidate_provisional();
                 }
                 Ok(false)
             }
@@ -1407,6 +1451,10 @@ thread_local! {
     /// Active rigid-variable bound walks (inductive: re-entry returns false).
     static RIGID_ASKED: std::cell::RefCell<Vec<(TraitId, usize)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Active per-query memo shared across `trait_holds`, `bound_implies_trait`,
+    /// and `find_impl`.
+    static ACTIVE_MEMO: std::cell::RefCell<Option<TraitMemo>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The impl of `trait_id` for `t`: the impl whose head can be made `t`. An
@@ -1418,6 +1466,7 @@ pub(crate) fn find_impl(
     trait_id: TraitId,
     t: &Type,
 ) -> Result<Option<Arc<ImplDef>>> {
+    let _memo = MemoGuard::enter();
     let mut t = t;
     while let Type::Settled(s) = t {
         t = &s.typ;
@@ -1439,6 +1488,7 @@ pub(crate) fn find_impl(
             .map(|(.., im)| im.clone())
     });
     if trying.is_some() {
+        memo_mark_pos_cycle();
         return Ok(trying);
     }
     let wanted = t.with_deref(|t| t.and_then(Type::resolved_abstract));
@@ -1466,6 +1516,7 @@ pub(crate) fn find_impl(
         if fits {
             return Ok(Some(im.clone()));
         }
+        memo_invalidate_provisional();
     }
     if graphix_dbg_bind() {
         eprintln!("FIND-IMPL none for {t:?}");

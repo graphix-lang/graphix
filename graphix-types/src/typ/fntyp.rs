@@ -735,32 +735,14 @@ fn recursive_bound(q: &ArcStr, path: &str) -> anyhow::Error {
     )
 }
 
-// CR claude for claude: [dead/low] Only
-// `a_bound_cycle_is_the_first_a_walk_from_each_variable_finds` still calls
-// `check_bounds_acyclic`; the compiler calls `check_param_bounds_acyclic`, which no
-// test calls directly. Build that test's bounds from `Type::Param`, call the by-name
-// one, and delete this with its re-export; `check_bounds_acyclic_by` then has one
-// caller and can be folded in. (rev1221e-04)
-
 /// Refuse a bound that reaches its own variable: directly (`'a: 'a`), under
 /// a constructor (`'a: Array<'a>`) or through another declared variable's
 /// bound (`'a: 'b, 'b: 'a`). A recursive bound is a recursive type.
-pub fn check_bounds_acyclic(constraints: &[(TVar, Type)]) -> Result<()> {
-    check_bounds_acyclic_by(constraints.iter().map(|(tv, tc)| (&tv.name, tc)))
-}
-
-/// [`check_bounds_acyclic`] over syntactic `(param_name, bound)` pairs.
 pub fn check_param_bounds_acyclic(constraints: &[(ArcStr, Type)]) -> Result<()> {
-    check_bounds_acyclic_by(constraints.iter().map(|(name, tc)| (name, tc)))
-}
-
-fn check_bounds_acyclic_by<'a>(
-    constraints: impl Iterator<Item = (&'a ArcStr, &'a Type)> + Clone,
-) -> Result<()> {
     // each declared variable's node, numbered in the order first declared
     let mut node: LPooled<AHashMap<&ArcStr, usize>> = LPooled::take();
     let mut names: LPooled<Vec<&ArcStr>> = LPooled::take();
-    for (name, _) in constraints.clone() {
+    for (name, _) in constraints.iter() {
         node.entry(name).or_insert_with(|| {
             names.push(name);
             names.len() - 1
@@ -771,7 +753,7 @@ fn check_bounds_acyclic_by<'a>(
     let mut edges: LPooled<Vec<(usize, usize)>> = LPooled::take();
     let mut named: LPooled<AHashSet<ArcStr>> = LPooled::take();
     let mut to: LPooled<Vec<ArcStr>> = LPooled::take();
-    for (name, tc) in constraints.clone() {
+    for (name, tc) in constraints.iter() {
         tc.collect_param_names(&mut named);
         to.extend(named.drain().filter(|n| node.contains_key(n)));
         to.sort_unstable();
@@ -783,7 +765,8 @@ fn check_bounds_acyclic_by<'a>(
     start.extend((0..=names.len()).map(|v| edges.partition_point(|(f, _)| *f < v)));
     let named_by = |v: usize| edges[start[v]..start[v + 1]].iter().map(|(_, to)| *to);
     let cyclic = on_cycles(&start, &edges);
-    let Some(q) = constraints.map(|(name, _)| node[name]).find(|q| cyclic[*q]) else {
+    let Some(q) = constraints.iter().map(|(name, _)| node[name]).find(|q| cyclic[*q])
+    else {
         return Ok(());
     };
     let mut seen: LPooled<Vec<bool>> = LPooled::take();

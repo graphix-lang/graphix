@@ -748,14 +748,14 @@ impl Bind {
             crate::defer_written_names(ctx, &self.typ, &self.spec)?;
         }
         let around = current_level();
-        let mut mono_capture: Option<CompactString> = None;
+        let mut mono_capture: Option<(BindId, CompactString)> = None;
         if let Held::Definition(level) = self.held
             && let Some(lam) = direct_lambda_value(&self.node)
             && let Some(def) = lam.def_value().downcast_ref::<LambdaDef>()
         {
             let mut own_ids: SmallVec<[BindId; 2]> = SmallVec::new();
             self.pattern.ids(&mut |id| own_ids.push(id));
-            if let Some(cap) =
+            if let Some((cap_id, cap)) =
                 super::lambda::open_outer_capture(ctx, def, &own_ids, around)?
             {
                 let explicit_generic = super::lambda::has_declared_tvar(
@@ -770,7 +770,7 @@ impl Bind {
                          decided: annotate `{cap}` where it is bound"
                     );
                 }
-                mono_capture = Some(cap);
+                mono_capture = Some((cap_id, cap));
             }
         }
         let generalize_def = if matches!(self.held, Held::Definition(_)) {
@@ -914,7 +914,7 @@ impl Bind {
                 if matches!(self.held, Held::Definition(_)) {
                     node.typ().claim_free(around);
                 }
-                if let Some(cap) = mono_capture.take()
+                if let Some((cap_id, cap)) = mono_capture.take()
                     && let Some(bind_id) = self.pattern.single_bind_id()
                 {
                     let fn_name = b
@@ -927,6 +927,7 @@ impl Bind {
                             body_mark,
                             bind_id,
                             fn_name,
+                            cap_id,
                             cap,
                             node.typ(),
                         )
@@ -982,6 +983,13 @@ impl Bind {
                     wrap!(node, self.typ.check_contains(&ctx.env, node.typ()))?
                 }
             }
+        }
+        if !b.kind.is_mut()
+            && b.typ.is_none()
+            && let Some(alias_id) = self.pattern.single_bind_id()
+            && let Some(target_id) = scheme_ref_target(&self.node)
+        {
+            solving(|s| s.note_mono_capture_alias(alias_id, target_id));
         }
         if b.kind.is_mut() {
             self.pattern.ids(&mut |id| {

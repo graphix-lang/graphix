@@ -82,16 +82,16 @@ pub(in crate::node) fn open_outer_capture(
     def: &LambdaDef,
     own_ids: &[BindId],
     around: Level,
-) -> Result<Option<CompactString>> {
+) -> Result<Option<(BindId, CompactString)>> {
     let Some(body) = def.origin.body_expr() else { return Ok(None) };
     let refs = crate::node::writes::free_refs(&def.argspec, body);
     if refs.is_empty() {
         return Ok(None);
     }
     let depth = around.depth();
-    let mut candidates: SmallVec<[(CompactString, Type); 4]> = SmallVec::new();
+    let mut candidates: SmallVec<[(BindId, CompactString, Type); 4]> = SmallVec::new();
     let mut seen: LPooled<AHashSet<BindId>> = LPooled::take();
-    let mut written_hit: Option<CompactString> = None;
+    let mut written_hit: Option<(BindId, CompactString)> = None;
     ctx.with_restored(def.env.clone(), |ctx| {
         for name in refs.iter() {
             if let Ok(Some((_, bind))) = ctx.env.lookup_bind(&def.scope.lexical, name)
@@ -104,26 +104,26 @@ pub(in crate::node) fn open_outer_capture(
                     .unwrap_or_else(|| bind.typ.clone());
                 if bounds::has_open_cell_at_or_below(&typ, depth) {
                     if ctx.var_written(id) {
-                        written_hit = Some(bind_name);
+                        written_hit = Some((id, bind_name));
                         return;
                     }
-                    candidates.push((bind_name, typ));
+                    candidates.push((id, bind_name, typ));
                 }
             }
         }
     });
-    if let Some(name) = written_hit {
-        return Ok(Some(name));
+    if let Some(hit) = written_hit {
+        return Ok(Some(hit));
     }
     if candidates.is_empty() {
         return Ok(None);
     }
-    let mut need_full: SmallVec<[(CompactString, Type); 4]> = SmallVec::new();
-    for (name, typ) in candidates {
+    let mut need_full: SmallVec<[(BindId, CompactString, Type); 4]> = SmallVec::new();
+    for (id, name, typ) in candidates {
         match solving(|s| s.can_settle_captured_fast(&typ, depth)) {
             Some(true) => (),
-            Some(false) => return Ok(Some(name)),
-            None => need_full.push((name, typ)),
+            Some(false) => return Ok(Some((id, name))),
+            None => need_full.push((id, name, typ)),
         }
     }
     if need_full.is_empty() {
@@ -140,11 +140,11 @@ pub(in crate::node) fn open_outer_capture(
     solving(|s| {
         s.collect_open_negative_cells_with(depth, extra_types, &mut written_cells)
     });
-    for (name, typ) in need_full {
+    for (id, name, typ) in need_full {
         let settled =
             solving(|s| s.try_settle_captured(&ctx.env, &typ, depth, &written_cells))?;
         if !settled {
-            return Ok(Some(name));
+            return Ok(Some((id, name)));
         }
     }
     Ok(None)
@@ -189,7 +189,7 @@ impl DefGate {
         let binding_names = binding == LambdaBinding::Named;
         if binding_names
             && !eta
-            && let Some(cap) = open_outer_capture(ctx, def, &[], around)?
+            && let Some((_, cap)) = open_outer_capture(ctx, def, &[], around)?
         {
             bailat!(
                 spec,

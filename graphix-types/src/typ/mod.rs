@@ -104,8 +104,7 @@ pub use zonk::{RewriteMemo, ZonkMemo};
 pub(super) const RIGID_LOCAL_BIT: u32 = 1 << 31;
 
 pub use fntyp::{
-    DefaultType, FnArgKind, FnArgType, FnType, check_bounds_acyclic,
-    check_param_bounds_acyclic, seed_conjuncts,
+    DefaultType, FnArgKind, FnArgType, FnType, check_param_bounds_acyclic, seed_conjuncts,
 };
 pub use tval::{Naked, NakedPrefix, PlainScalar, TVal, member_of};
 pub use tvar::TVar;

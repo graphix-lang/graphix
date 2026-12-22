@@ -1021,6 +1021,9 @@ pub struct Solving {
     mono_captures: AHashMap<usize, MonoCapture>,
     /// Monomorphized capture bindings and how many times each binding was read.
     mono_capture_defs: AHashMap<BindId, MonoCaptureDef>,
+    /// Immutable unannotated aliases (`let d2 = dbl`, `let d2 = c ~ dbl`) mapped
+    /// to their underlying monomorphized capture binding.
+    mono_capture_aliases: AHashMap<BindId, BindId>,
     /// Writes into cells owned by an enclosing arena ([`Kept`]), replayed at [`absorb`].
     kept: Vec<(TVar, Kept)>,
 }
@@ -2458,6 +2461,7 @@ impl Solving {
             neg_owners_log: _,
             mono_captures,
             mono_capture_defs,
+            mono_capture_aliases,
             mut kept,
         } = task;
         let select_base = self.selects.len();
@@ -2519,6 +2523,7 @@ impl Solving {
                 .and_modify(|e| e.uses = e.uses.saturating_add(def.uses))
                 .or_insert(def);
         }
+        self.mono_capture_aliases.extend(mono_capture_aliases);
         for (v, k) in kept {
             match k {
                 Kept::Upper(t) => drop(self.record(&v, &t, false)),
@@ -2748,6 +2753,7 @@ impl Solving {
         mark: ScopeMark,
         bind_id: BindId,
         fn_name: ArcStr,
+        cap_id: BindId,
         cap: CompactString,
         t: &Type,
     ) {
@@ -2811,6 +2817,11 @@ impl Solving {
             }
         }
         if tagged {
+            let cap_root = self.resolve_mono_alias(cap_id);
+            let (fn_name, cap) = match self.mono_capture_defs.get(&cap_root) {
+                Some(parent) => (parent.fn_name.clone(), parent.cap.clone()),
+                None => (fn_name, cap),
+            };
             self.mono_capture_defs.entry(bind_id).or_insert(MonoCaptureDef {
                 fn_name,
                 cap,
@@ -2819,24 +2830,35 @@ impl Solving {
         }
     }
 
-    // CR claude for claude: [readability/low] Counting reads of the function itself
-    // loses the note where it helps. With `let d2 = dbl; (d2(1), d2(1.5))`, `dbl` is
-    // read once, so the refusal no longer says to annotate `y`, though `y: i64` makes
-    // it check; `let d2 = c ~ dbl` and a renamed factory are the same. Through a
-    // wrapper, `let go = |x| dbl(x); (go(1), go(1.5))`, the note now says to annotate
-    // `dbl`, a function, where dda46ba02 said `y`. Two changes bring all of these back
-    // and keep the new omitted-note cases: count an alias's reads as the function's
-    // (and not the read that made the alias), and where the capture is itself a
-    // function kept monomorphic, name what that one captured. Still wrong either way:
-    // an unrelated second `mk(1)` beside `let h = mk(0); (h(1), h(1.5))` shows the note
-    // again. probes: design/review-2026-12-21/repro/rev1221e-02.gx,
-    // rev1221e-02-wrapper.gx (rev1221e-02)
+    fn resolve_mono_alias(&self, mut id: BindId) -> BindId {
+        for _ in 0..16 {
+            match self.mono_capture_aliases.get(&id) {
+                Some(&next) if next != id => id = next,
+                _ => break,
+            }
+        }
+        id
+    }
+
+    /// Forward an immutable alias (`let d2 = dbl`, `let d2 = c ~ dbl`) to its
+    /// underlying monomorphized-capture binding without counting the alias
+    /// definition itself as a use.
+    pub fn note_mono_capture_alias(&mut self, alias_id: BindId, target_id: BindId) {
+        let root = self.resolve_mono_alias(target_id);
+        if let Some(def) = self.mono_capture_defs.get_mut(&root) {
+            def.uses = def.uses.saturating_sub(1);
+            if alias_id != root {
+                self.mono_capture_aliases.insert(alias_id, root);
+            }
+        }
+    }
 
     /// Record a syntactic read of `bind_id` during checking so the
     /// monomorphized-capture note fires only when the function itself was used
     /// at more than one site.
     pub fn note_mono_capture_use(&mut self, bind_id: BindId) {
-        if let Some(def) = self.mono_capture_defs.get_mut(&bind_id) {
+        let root = self.resolve_mono_alias(bind_id);
+        if let Some(def) = self.mono_capture_defs.get_mut(&root) {
             def.uses = def.uses.saturating_add(1);
         }
     }
