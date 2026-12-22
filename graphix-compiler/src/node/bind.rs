@@ -546,12 +546,13 @@ impl Bind {
             .is_some_and(crate::is_method_block);
         let annotation = match annotation {
             Some(t) => {
-                let t = super::lambda::body_annotation(ctx, t, &scope.lexical);
+                let t = t.scope_refs_only(&scope.lexical);
                 crate::warn_later_block_names(ctx, flags, &t)?;
                 let t = match declares_method {
                     true => t.rewrite_declared_args(&ctx.env)?,
                     false => t.rewrite_trait_args(&ctx.env)?,
                 };
+                let t = super::lambda::body_annotation(ctx, &t, &scope.lexical);
                 // the method's scheme is the trait's declaration, which
                 // `traits::implements` holds the binding to: the
                 // annotation's own variables are written ones, claimed by
@@ -913,14 +914,22 @@ impl Bind {
                 if matches!(self.held, Held::Definition(_)) {
                     node.typ().claim_free(around);
                 }
-                if let Some(cap) = mono_capture.take() {
+                if let Some(cap) = mono_capture.take()
+                    && let Some(bind_id) = self.pattern.single_bind_id()
+                {
                     let fn_name = b
                         .pattern
                         .single_bind()
                         .cloned()
                         .unwrap_or_else(|| literal!("function"));
                     solving(|s| {
-                        s.note_monomorphized_capture(body_mark, fn_name, cap, node.typ())
+                        s.note_monomorphized_capture(
+                            body_mark,
+                            bind_id,
+                            fn_name,
+                            cap,
+                            node.typ(),
+                        )
                     });
                 }
                 let mark = solving(|s| s.mark());
@@ -1748,6 +1757,7 @@ impl Update for Ref {
         if !bounds::active() {
             return Ok(());
         }
+        solving(|s| s.note_mono_capture_use(self.id));
         self.copy_scheme(ctx).map(|_| ())
     }
 

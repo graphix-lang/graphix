@@ -31,7 +31,7 @@ use crate::{
     },
     typ::{
         DefaultType, FnArgKind, FnArgType, FnType, TVar, Type, bounds,
-        check_bounds_acyclic,
+        check_param_bounds_acyclic,
         tvar::{AtLevel, Level, current_level},
     },
 };
@@ -161,6 +161,11 @@ impl Lambda {
                     .iter()
                     .any(|(_, e)| matches!(e, Type::TVar(e) if e.name == *name))
         });
+        for (_, elem) in ctors.iter() {
+            if let Type::TVar(tv) = elem {
+                names.insert(tv.name.clone(), elem.clone());
+            }
+        }
         // one variable per quantifier: a `'a: A + B` bound is a pair per
         // conjunct over one var
         let mut constraints: LPooled<Vec<_>> = l
@@ -173,18 +178,20 @@ impl Lambda {
                     Type::TVar(tv) => tv.clone(),
                     _ => bail!("BUG: a quantifier copied to no variable"),
                 };
-                let tc = tc.scope_refs_scoped(&scope.lexical, &mut names);
+                let tc = tc.scope_refs_only(&scope.lexical);
                 tc.check_bound(&ctx.env)?;
+                let tc = tc.scope_refs_scoped(&scope.lexical, &mut names);
                 record_trait_ref(&ctx.env, &tc);
                 Ok((tv, tc))
             })
             .collect::<Result<_>>()?;
-        check_bounds_acyclic(&constraints)?;
+        check_param_bounds_acyclic(&l.constraints)?;
         // a written type, as the definition's signature holds it
         let mut written = |env: &Env, t: &Type| -> Result<Type> {
-            Ok(t.scope_refs_scoped(&scope.lexical, &mut names)
+            Ok(t.scope_refs_only(&scope.lexical)
                 .rewrite_trait_args(env)?
-                .apply_ctor_quantifiers(&ctors))
+                .apply_ctor_quantifiers(&ctors)
+                .scope_refs_scoped(&scope.lexical, &mut names))
         };
         let rtype = l.rtype.as_ref().map(|t| written(&ctx.env, t)).transpose()?;
         let throws = l.throws.as_ref().map(|t| written(&ctx.env, t)).transpose()?;

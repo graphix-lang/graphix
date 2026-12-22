@@ -1,0 +1,21 @@
+// Written-annotation checks (`rewrite_trait_args`, `refuse_quantified_fns`)
+// run before `body_annotation` substitutes enclosing type variables, so a
+// quantified builtin like `all` passed to `'x` does not fail elaboration with
+// `QUANTIFIED_FN` inside nested instances.
+// Found by dec22a (aieka).
+{
+    let tm_f = |tm_a| {
+        let f = 'x: NoError |a: 'x| -> i64 {
+            let tm_f = |tm_a: i64| {
+                let tm_g = |tm_b: i64| ({
+                    let r: Result<[i64, 'x], `E> = a;
+                    0
+                });
+                tm_g(0)
+            };
+            tm_f(0)
+        };
+        f(all)
+    };
+    tm_f(0)
+}

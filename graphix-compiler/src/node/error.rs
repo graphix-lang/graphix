@@ -449,7 +449,7 @@ impl Catch {
     ) -> Result<(Node, Scope)> {
         let written = match &c.constraint {
             Some(t) => {
-                let t = super::lambda::body_annotation(ctx, t, &scope.lexical);
+                let t = t.scope_refs_only(&scope.lexical);
                 crate::warn_later_block_names(ctx, flags, &t)?;
                 t.refuse_quantified_fns(&ctx.env).at(&spec)?;
                 if let Some(name) = t.trait_as_type(&ctx.env) {
@@ -460,7 +460,7 @@ impl Catch {
                          (`fn<'a: {name}>`)"
                     )
                 }
-                Some(t)
+                Some(super::lambda::body_annotation(ctx, &t, &scope.lexical))
             }
             None => None,
         };

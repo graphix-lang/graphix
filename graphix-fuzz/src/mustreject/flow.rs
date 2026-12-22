@@ -487,11 +487,19 @@ fn earlier_let<'a>(
 ) -> Option<(usize, &'a BindExpr)> {
     let ExprKind::Ref { name } = &typemorph::unparen(r).kind else { return None };
     let name = name.to_string();
-    block[..si.min(block.len())].iter().enumerate().rev().find_map(|(j, s)| match &s.kind {
-        ExprKind::Bind(d) if matches!(&d.pattern, StructurePattern::Bind(n) if *n.name == name) => {
-            Some((j, &**d))
+    block[..si.min(block.len())].iter().enumerate().rev().find_map(|(j, s)| {
+        match &s.kind {
+            ExprKind::Bind(d)
+                if {
+                    let mut hit = false;
+                    d.pattern.with_names(&mut |n| hit |= &**n == name);
+                    hit
+                } =>
+            {
+                Some((j, &**d))
+            }
+            _ => None,
         }
-        _ => None,
     })
 }
 

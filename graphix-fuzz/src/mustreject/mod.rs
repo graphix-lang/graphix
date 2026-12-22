@@ -121,6 +121,7 @@ impl Family {
             }
             Family::WidenConsumer | Family::WidenHop => &[
                 "does not contain",
+                "does not match",
                 "missing match cases",
                 "cannot hold",
                 "cannot compute",

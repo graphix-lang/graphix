@@ -901,14 +901,6 @@ run!(
     FuseExpect::None
 );
 
-// CR claude for claude: [test-gap/medium] No test fails when
-// `TraitMemo::invalidate_provisional` does nothing, this one included: here `A`
-// is false, so the union is, whatever was kept for `B`. The kept answer is read
-// again only where one of several bounds may hold, inside another variable's
-// bound: with the same types, `'b: A + B, 'a: ('b, i64) |x: 'a| g(x)` is
-// refused now and accepted without the invalidation. That program is the pin to
-// add. probe: design/review-2026-12-21/repro/rev1221d-02.gx (rev1221d-02)
-
 run!(
     rigid_mutually_recursive_false_cycle_refused,
     r#"{
@@ -925,6 +917,46 @@ run!(
     }"#,
     refused("does not implement Show");
     FuseExpect::None
+);
+
+run!(
+    rigid_mutually_recursive_false_cycle_multi_bound_refused,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl Show for i64 { let show = |self| "i" };
+        impl<'e: Show, 'f: Show> Show for ('e, 'f) { let show = |self| "p" };
+        type A = [(B, string), `A0];
+        type B = [(A, i64), `B0];
+        impl Show for `A0 { let show = |self| "a" };
+        impl Show for `B0 { let show = |self| "b" };
+        let g = 'c: Show |x: 'c| Show::show(x);
+        let f = 'b: A + B, 'a: ('b, i64) |x: 'a| g(x);
+        0
+    }"#,
+    refused("write 'a: ('b, i64) + Show");
+    FuseExpect::None
+);
+
+run!(
+    nested_body_annotation_with_quantified_fn_type_arg_accepted,
+    r#"{
+        let f = 'x: NoError |a: 'x| -> i64 {
+            let inner = 'a: 'x |n: 'a| -> 'x {
+                let r: Result<[i64, 'x], `E> = a;
+                let _ = never<'x>();
+                { catch(e: Error<'x>) { let _ = e ~ 0; 0 }; 0 };
+                let _ = select r { i64 as _ => 0, _ => 1 };
+                n
+            };
+            let g = |m: 'x| -> 'x m;
+            let _ = inner(a);
+            let _ = g(a);
+            0
+        };
+        f(all)
+    }"#,
+    is(Value::I64(0));
+    FuseExpect::Jit
 );
 
 run!(
@@ -1042,6 +1074,16 @@ async fn monomorphized_capture_note_omitted_on_single_use_or_monomorphic_errors(
             "single use polymorphic return mismatch",
             "{ let y = max(1, 2); let id = |x| { let k = y; x }; let r: string = id(1); r }",
             "string does not contain i64",
+        ),
+        (
+            "single call to factory bound to local h",
+            "{ let y = max(1, 2); let mk = |z| { let k = y; |x| x + x }; let h = mk(0); (h(1), h(1.5)) }",
+            "both operands must be one numeric type",
+        ),
+        (
+            "single call to factory bound to local h mixed add",
+            "{ let y = max(1, 2); let mk = |z| { let k = y; |x| x + x }; let h = mk(0); h(1) + h(\"s\") }",
+            "Number does not contain string",
         ),
     ] {
         let msg =

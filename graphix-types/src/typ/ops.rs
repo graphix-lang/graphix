@@ -887,6 +887,11 @@ impl Type {
 
     fn apply_ctor_quantifiers_int(&self, ctors: &[(ArcStr, Type)]) -> Option<Type> {
         ensure_sufficient(|| match self {
+            Type::Param(name) => {
+                ctors.iter().find(|(n, _)| n == name).map(|(_, elem)| {
+                    Type::App(TypArc::new(self.clone()), TypArc::new(elem.clone()))
+                })
+            }
             Type::TVar(tv) => {
                 ctors.iter().find(|(name, _)| *name == tv.name).map(|(_, elem)| {
                     Type::App(TypArc::new(self.clone()), TypArc::new(elem.clone()))
@@ -1990,31 +1995,42 @@ impl Type {
         self.scope_refs_with(scope, &mut copies)
     }
 
+    fn scope_refs_raw(&self, scope: &ModPath, erase_tvars: bool) -> Type {
+        fn go(t: &Type, scope: &ModPath, erase_tvars: bool) -> Option<Type> {
+            ensure_sufficient(|| match t {
+                Type::TVar(tv) if erase_tvars => Some(match tv.binding() {
+                    Some(b) => go(&b, scope, true).unwrap_or(b),
+                    None => Type::Param(tv.name.clone()),
+                }),
+                Type::TVar(_) => None,
+                Type::Ref(tr) => {
+                    let params =
+                        TypSlice::from_iter(tr.params.iter().map(|p| {
+                            go(p, scope, erase_tvars).unwrap_or_else(|| p.clone())
+                        }));
+                    Some(Type::Ref(TypArc::new(tr.with_scope(scope.clone(), params))))
+                }
+                Type::Fn(ft) => ft
+                    .cow_walk(|c| go(c, scope, erase_tvars))
+                    .map(|f| Type::Fn(TypArc::new(f))),
+                t => t.cow_children(&mut |c| go(c, scope, erase_tvars)),
+            })
+        }
+        go(self, scope, erase_tvars).unwrap_or_else(|| self.clone())
+    }
+
     /// Scope every `Type::Ref` under `scope`, leaving `Type::Param` as
     /// `Type::Param` without allocating `TVar` cells (used for `TypeDef`
     /// bodies, representations, and parameter bounds).
     pub fn scope_refs_params(&self, scope: &ModPath) -> Type {
-        fn go(t: &Type, scope: &ModPath) -> Option<Type> {
-            ensure_sufficient(|| match t {
-                Type::TVar(tv) => Some(match tv.binding() {
-                    Some(b) => go(&b, scope).unwrap_or(b),
-                    None => Type::Param(tv.name.clone()),
-                }),
-                Type::Ref(tr) => {
-                    let params = TypSlice::from_iter(
-                        tr.params
-                            .iter()
-                            .map(|p| go(p, scope).unwrap_or_else(|| p.clone())),
-                    );
-                    Some(Type::Ref(TypArc::new(tr.with_scope(scope.clone(), params))))
-                }
-                Type::Fn(ft) => {
-                    ft.cow_walk(|c| go(c, scope)).map(|f| Type::Fn(TypArc::new(f)))
-                }
-                t => t.cow_children(&mut |c| go(c, scope)),
-            })
-        }
-        go(self, scope).unwrap_or_else(|| self.clone())
+        self.scope_refs_raw(scope, true)
+    }
+
+    /// Scope every `Type::Ref` under `scope` while leaving `Type::Param` and
+    /// existing `Type::TVar` untouched, so written-annotation checks run before
+    /// enclosing type variables are substituted.
+    pub fn scope_refs_only(&self, scope: &ModPath) -> Type {
+        self.scope_refs_raw(scope, false)
     }
 
     /// [`Self::scope_refs`] over `copies`, shared with the other parts of

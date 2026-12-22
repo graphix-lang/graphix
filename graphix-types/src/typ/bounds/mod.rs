@@ -5,7 +5,7 @@
 //! consistent with each other.
 
 use crate::{
-    SourcePosition, TypSlice,
+    BindId, SourcePosition, TypSlice,
     env::{Env, TraitMethodRef},
     expr::{At, Expr, ModPath, Origin},
     stack::ensure_sufficient,
@@ -1019,15 +1019,22 @@ pub struct Solving {
     /// Signature cells belonging to a lambda silently kept monomorphic because
     /// it captured an outer binding whose type was not yet decided.
     mono_captures: AHashMap<usize, MonoCapture>,
+    /// Monomorphized capture bindings and how many times each binding was read.
+    mono_capture_defs: AHashMap<BindId, MonoCaptureDef>,
     /// Writes into cells owned by an enclosing arena ([`Kept`]), replayed at [`absorb`].
     kept: Vec<(TVar, Kept)>,
+}
+
+struct MonoCaptureDef {
+    fn_name: ArcStr,
+    cap: CompactString,
+    uses: u32,
 }
 
 /// Record for an open signature cell of a function kept monomorphic because
 /// it captured an outer binding whose type was not yet decided.
 struct MonoCapture {
-    fn_name: ArcStr,
-    cap: CompactString,
+    bind_id: BindId,
     /// Number of lower and upper bounds already on the cell when the function's
     /// body finished checking, before any use of the function.
     lower_at_def: usize,
@@ -2450,6 +2457,7 @@ impl Solving {
             neg_owners,
             neg_owners_log: _,
             mono_captures,
+            mono_capture_defs,
             mut kept,
         } = task;
         let select_base = self.selects.len();
@@ -2505,6 +2513,12 @@ impl Solving {
             }
         }
         self.mono_captures.extend(mono_captures);
+        for (id, def) in mono_capture_defs {
+            self.mono_capture_defs
+                .entry(id)
+                .and_modify(|e| e.uses = e.uses.saturating_add(def.uses))
+                .or_insert(def);
+        }
         for (v, k) in kept {
             match k {
                 Kept::Upper(t) => drop(self.record(&v, &t, false)),
@@ -2725,33 +2739,14 @@ impl Solving {
         }
     }
 
-    // CR claude for claude: [readability/low] Following the result brings the
-    // note back where annotating does not help. `let mk = |z| { let k = y; |x|
-    // x + x }; let h = mk(0); (h(1), h(1.5))` says to annotate `y`, and is
-    // refused all the same with `y: i64`, because `h` is one function. `h(1) +
-    // h("s")` gets it too. Before this commit neither did. The capture is to
-    // blame only when the two types come from two calls of `mk`, as in
-    // `(mk(0)(1), mk(0)(1.5))`; a cell found through the result should give the
-    // note only then. probe: design/review-2026-12-21/repro/rev1221d-03.gx
-    // (rev1221d-03)
-
-    // CR claude for claude: [structure/low] `collect` below is a second copy of
-    // the polarity walk in `generalize::negative_cells_seen`, defaults and all,
-    // so a new `Type` form has to be added to both. `collect_negative_open_in`
-    // already does this job with the shared one: walk the type, then each open
-    // cell's `lower`. Written that way here (about 15 lines, following only
-    // cells in `owned`), the note comes out the same on 1,582 programs, 38 of
-    // which show it. (rev1221d-04)
-
-    /// Record that `fn_name` was kept monomorphic because it captured `cap`,
-    /// tagging only the open non-generic cells created inside `fn_name` that
-    /// appear in its signature `t` (following `lower` of owned cells in
-    /// positive position for returned functions) and would have been
-    /// generalized (negative/invariant signature cells or unconstrained return
-    /// cells).
+    /// Record that `fn_name` (`bind_id`) was kept monomorphic because it
+    /// captured `cap`, tagging only the open non-generic cells created inside
+    /// `fn_name` that appear in its signature `t` (following `lower` of owned
+    /// cells for returned functions) and would have been generalized.
     pub fn note_monomorphized_capture(
         &mut self,
         mark: ScopeMark,
+        bind_id: BindId,
         fn_name: ArcStr,
         cap: CompactString,
         t: &Type,
@@ -2768,89 +2763,68 @@ impl Solving {
         if owned.is_empty() {
             return;
         }
-        fn collect(
-            t: &Type,
-            positive: bool,
-            owned: &AHashSet<usize>,
-            out: &mut SmallVec<[TVar; 8]>,
-            seen: &mut PinnedKeySet<bool>,
-        ) {
-            if !seen.visit_node(t, positive) {
-                return;
-            }
-            ensure_sufficient(|| match t {
-                Type::TVar(v) => match v.binding() {
-                    Some(b) => collect(&b, positive, owned, out, seen),
-                    None if !positive => out.push(v.clone()),
-                    None if owned.contains(&v.cell_addr()) => {
-                        let (lowers, unconstrained) = v.peek(|cell| {
-                            let un = cell.lower.is_empty()
-                                && cell.solving.as_ref().is_none_or(|k| {
-                                    k.feeders.is_empty() && k.from.is_empty()
-                                });
-                            (cell.lower.clone(), un)
-                        });
-                        if unconstrained {
-                            out.push(v.clone());
-                        } else {
-                            for l in lowers.iter() {
-                                collect(l, true, owned, out, seen);
-                            }
-                        }
-                    }
-                    None => (),
-                },
-                Type::Fn(f) => {
-                    for a in f.args.iter() {
-                        collect(&a.typ, !positive, owned, out, seen);
-                        match a.kind.default() {
-                            Some(DefaultType::Of(d)) => {
-                                collect(d, positive, owned, out, seen)
-                            }
-                            Some(DefaultType::Param) => {
-                                collect(&a.typ, positive, owned, out, seen)
-                            }
-                            None => (),
-                        }
-                    }
-                    if let Some(v) = &f.vargs {
-                        collect(v, !positive, owned, out, seen);
-                    }
-                    collect(&f.rtype, positive, owned, out, seen);
-                    collect(&f.throws, positive, owned, out, seen);
-                }
-                Type::ByRef(Mutability::Mut, x) => {
-                    collect(x, false, owned, out, seen);
-                    collect(x, true, owned, out, seen);
-                }
-                Type::Abstract { params, .. } => params.iter().for_each(|p| {
-                    collect(p, false, owned, out, seen);
-                    collect(p, true, owned, out, seen);
-                }),
-                Type::Ref(r) => r.params.iter().for_each(|p| {
-                    collect(p, false, owned, out, seen);
-                    collect(p, true, owned, out, seen);
-                }),
-                Type::App(c, x) => [c, x].into_iter().for_each(|p| {
-                    collect(p, false, owned, out, seen);
-                    collect(p, true, owned, out, seen);
-                }),
-                t => t.for_each_child(&mut |c| collect(c, positive, owned, out, seen)),
-            });
-        }
         let mut candidates: SmallVec<[TVar; 8]> = SmallVec::new();
-        collect(t, true, &owned, &mut candidates, &mut PinnedKeySet::new());
+        let mut seen_neg = PinnedKeySet::new();
+        generalize::negative_cells_seen(t, true, &mut candidates, &mut seen_neg);
+        let mut seen_cells: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut work: SmallVec<[TVar; 4]> = open_cells(t).into_iter().collect();
+        while let Some(c) = work.pop() {
+            if c.level().is_generic()
+                || !owned.contains(&c.cell_addr())
+                || !seen_cells.insert(c.cell_addr())
+            {
+                continue;
+            }
+            let (lowers, unconstrained) = c.peek(|cell| {
+                let un = cell.lower.is_empty()
+                    && cell
+                        .solving
+                        .as_ref()
+                        .is_none_or(|k| k.feeders.is_empty() && k.from.is_empty());
+                (cell.lower.clone(), un)
+            });
+            if unconstrained {
+                candidates.push(c.clone());
+            } else {
+                for l in lowers.iter() {
+                    generalize::negative_cells_seen(
+                        l,
+                        true,
+                        &mut candidates,
+                        &mut seen_neg,
+                    );
+                }
+                inflow_cells(&c, true, false, &mut work);
+            }
+        }
+        let mut tagged = false;
         for c in candidates {
             if !c.level().is_generic() && owned.contains(&c.cell_addr()) {
                 let (lower_at_def, upper_at_def) =
                     c.peek(|cell| (cell.lower.len(), cell.above.upper().len()));
-                self.mono_captures.entry(c.cell_addr()).or_insert_with(|| MonoCapture {
-                    fn_name: fn_name.clone(),
-                    cap: cap.clone(),
+                self.mono_captures.entry(c.cell_addr()).or_insert(MonoCapture {
+                    bind_id,
                     lower_at_def,
                     upper_at_def,
                 });
+                tagged = true;
             }
+        }
+        if tagged {
+            self.mono_capture_defs.entry(bind_id).or_insert(MonoCaptureDef {
+                fn_name,
+                cap,
+                uses: 0,
+            });
+        }
+    }
+
+    /// Record a syntactic read of `bind_id` during checking so the
+    /// monomorphized-capture note fires only when the function itself was used
+    /// at more than one site.
+    pub fn note_mono_capture_use(&mut self, bind_id: BindId) {
+        if let Some(def) = self.mono_capture_defs.get_mut(&bind_id) {
+            def.uses = def.uses.saturating_add(1);
         }
     }
 
@@ -2879,6 +2853,9 @@ impl Solving {
         let Some(info) = self.mono_captures.get(&v.cell_addr()) else {
             return false;
         };
+        if self.mono_capture_defs.get(&info.bind_id).is_none_or(|d| d.uses < 2) {
+            return false;
+        }
         v.peek(|cell| {
             let lowers = &cell.lower[info.lower_at_def.min(cell.lower.len())..];
             let upper = cell.above.upper();
@@ -2934,8 +2911,11 @@ impl Solving {
     }
 
     pub(super) fn mono_capture_told(&self, v: &TVar, e: anyhow::Error) -> anyhow::Error {
-        let Some(MonoCapture { fn_name, cap, .. }) =
-            self.mono_captures.get(&v.cell_addr())
+        let Some(info) = self.mono_captures.get(&v.cell_addr()) else {
+            return e;
+        };
+        let Some(MonoCaptureDef { fn_name, cap, .. }) =
+            self.mono_capture_defs.get(&info.bind_id)
         else {
             return e;
         };
