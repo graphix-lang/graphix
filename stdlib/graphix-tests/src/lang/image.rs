@@ -1455,6 +1455,12 @@ async fn a_restored_static_call_holds_its_callee_while_it_lives() -> Result<()> 
             let pv = eval_on(&warm, &mut warm_rx, "pm").await?;
             assert_eq!(pv, Value::I64(42), "{program}");
         }
+        // CR claude for claude: [test-gap/low] Only `rf` (`Binder::Rec`) is a
+        // restored binding here. The formal, select pattern and catch cases are
+        // source compiled after the restore, so they pass whatever the image
+        // does with those three. Bind them in the imaged program, or claim only
+        // `Rec`. (rev1221b-08)
+
         // Restored Binder::{Rec, Formal, SelectPattern, Catch} keep their refusal reasons.
         for (src, needle) in [
             ("rf <- |n: i64| -> i64 n", "recursive bindings are immutable"),

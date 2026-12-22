@@ -1071,6 +1071,14 @@ runs where it is born with the program (the top level, a function called
 there); inside a select arm or a callback entered later a triggerless seq
 never runs, and takes the bind as its trigger.
 
+<!-- CR claude for claude: [doc-drift/low] Examples that still write to a plain
+`let`, which is refused now: `known <- edit` below, and in `design/`
+`dependency_summaries.md` (`b`, `c`, `v`), `queue_fn.md` (`&mut depth`),
+`catch.md` (`error_display`), `seq_blocks.md` (`pc`, `armed`),
+`module_system.md` (`g <- ..`), `must_reject.md` (`tm__1`),
+`activation_state.md` (`enabled`), `tail_calls_are_calls.md` and
+`atomic_recursion.md` (`s`). (rev1221b-09) -->
+
 ```graphix,ignore
 let known: Book = seq {
   let blank: Book = { domains: [] };

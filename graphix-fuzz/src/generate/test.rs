@@ -198,6 +198,12 @@ fn audit_bug_shapes_reachable() {
     }
 }
 
+// CR claude for claude: [test-gap/low] The place counter passes without places.
+// On the generator at 87f6cb213, the one this test was written to catch, it
+// counts 43 in 1,000 programs (10 are needed) while 6 hold a real `&mut x.f` or
+// `&mut x[0]`. Count `ByRef` nodes over a field or an index in the AST, not
+// text. (rev1221b-07)
+
 /// `let mut` surface shapes (refs, places, moving array refs, destructured
 /// `let mut`, mutable lambda rebinding, and `seq`/`seqq`/`on`/`fresh let mut`)
 /// all generate at healthy rates.

@@ -80,6 +80,17 @@ fn insert_block_probe(
     }));
 }
 
+// CR claude for claude: [test-gap/medium] Nothing tests `Solving::extrude` on
+// whole programs any more. Every probe of this family is refused by the capture
+// rule first ("a generic function cannot capture `tm__0`"), which
+// `Family::refuses_with` accepts, and the pins restored for it (dec04d/07 and
+// 08, dec05a/04 and 05, dec05b/01, bottom-feeder-decided/01) trace because
+// their outer `let mut` is now annotated, so the open outer cell they were
+// about is gone. With a print in `extrude`, 1 of the 879 pins reaches it
+// (seq-refusal-names-oct2026/00, a refusal), and none of 4,000 generated
+// programs or the 130 book examples. Either find a program that still needs it
+// and pin that, or show it unreachable. (rev1221b-06)
+
 /// Family 13. A top-level generic lambda `let f = |.., x: 'a, ..| body`
 /// gets an outer open cell `let mut tm__0 = never()` before it and a write
 /// inside `f`'s body escaping rigid `'a` in an invariant (`&mut tm__c` typed

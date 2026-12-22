@@ -1,0 +1,7 @@
+// `f` has no type variable, and annotating `y` changes nothing: the error is
+// the `string`. The first thing said is "`f` was not generalized because it
+// captures `y` whose type is not yet decided: annotate `y` where it is bound".
+let y = max(1, 2);
+let f = |x: i64| x + y;
+let r: string = f(1);
+r

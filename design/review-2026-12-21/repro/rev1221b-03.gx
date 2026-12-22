@@ -1,0 +1,8 @@
+// Refused with "'a does not implement Show" and no word of what to write;
+// `'a: Array<i64> + Show` passes and prints "arr". Every array has the impl.
+trait Show { val show: fn(self) -> string };
+impl<'e: Any> Show for Array<'e> { let show = |self| "arr" };
+let g = 'c: Show |x: 'c| Show::show(x);
+let f = 'a: Array<i64> |x: 'a| g(x);
+println(f([1]));
+sys::exit(sys::time::after_idle(duration:300.ms, 0))

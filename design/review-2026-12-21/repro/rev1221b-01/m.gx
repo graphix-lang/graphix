@@ -1,0 +1,2 @@
+let g = 'c: Ord |x: 'c, y: 'c| x < y;
+let f = 'a: R<i64> |x: 'a, y: 'a| g(x, y)

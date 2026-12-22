@@ -1005,6 +1005,18 @@ impl Solving {
                     }
                 })
             }
+            // CR claude for claude: [bug/medium] The budget added for
+            // rev1221-16 refuses selects that are exhaustive. Past 64 parts the
+            // rest is widened, and the select is told "missing match cases" for
+            // values its alternatives cover. That was my recommendation (D92),
+            // and I called the widening harmless; it is not. Of 2,400 generated
+            // covers in one arm, 23 are refused here and 87f6cb213 accepts all
+            // 2,400; the smallest is 15 alternatives over 8 fields. With 1024
+            // in place of 64 all 2,400 pass, the slowest in 0.7 s, and `cost.py
+            // orpat 8` checks in 0.4 s (4096: 3.4 s). A cover past any budget
+            // should be told the select is too large to check exactly, not that
+            // a case is missing. probe:
+            // design/review-2026-12-21/repro/rev1221b-04.gx (rev1221b-04)
             (Pat::Or(ps), _) => {
                 let mut local = (memo.is_none() && ps.len() > 1).then(RouteMemo::new);
                 let mut active = match memo {

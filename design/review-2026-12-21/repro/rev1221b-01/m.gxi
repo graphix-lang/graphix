@@ -1,0 +1,2 @@
+type R<'p> = [`N, `C('p, R<Any>)];
+val f: fn<'a: R<i64>>(x: 'a, y: 'a) -> bool;

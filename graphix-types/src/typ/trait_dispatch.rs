@@ -532,6 +532,28 @@ impl Type {
         ensure_sufficient(|| Self::trait_holds_inner(tid, env, t))
     }
 
+    // CR claude for claude: [bug/medium] What is left of rev1221-02. `seen`
+    // holds a typedef's `def_key`, which leaves out its arguments, so `R<Any>`
+    // met inside `R<i64>` is taken for the type already being walked and
+    // answered false. With ``type R<'p> = [`N, `C('p, R<Any>)]``, `'a: R<i64>`
+    // passes a callee's `'c: Ord`: `--check` accepts an order over functions
+    // and the build refuses it ("an instance at fn(x: `C(i64, `C(fn(n: i64) ->
+    // i64, `N)), .."). Keying by `sub::identity(env, t)` refuses it; I built
+    // that and ran the repro. probe: `graphix --expand
+    // design/review-2026-12-21/repro/rev1221b-01/main.gx` (rev1221b-01)
+
+    // CR claude for claude: [perf/medium] The walk is exponential in a type
+    // that names its parts twice, since `seen` is popped on the way out and
+    // nothing remembers an answer. `design/review-2026-12-21/repro/cost.py
+    // ordalias 21` checks in 3.7 s and took 0.15 s at 87f6cb213; each level
+    // doubles it. Leaving a visited type in `seen` (keyed as in rev1221b-01)
+    // gives 0.15 s again: the walk stops at the first true, so a finished type
+    // was false. `cost.py showunion 18` is the same growth outside this
+    // function, 0.13 s to 8.1 s, and that change does not touch it:
+    // `rigid_bound_implements` asks each member again with only an in-progress
+    // guard (`RIGID_ASKED`), and needs a memo for the length of one question.
+    // (rev1221b-02)
+
     /// Whether `t` contains `Any`, an open cell, or a non-atomic primitive
     /// (`Array`/`Map`/`Error`/`Abstract`) whose subtypes can hold unordered or
     /// indiscernible values.

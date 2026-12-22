@@ -2715,6 +2715,17 @@ impl Solving {
         }
     }
 
+    // CR claude for claude: [readability/medium] The note lands on errors the
+    // capture did not cause. `let y = max(1, 2); let f = |x: i64| x + y; let r:
+    // string = f(1)` now begins "`f` was not generalized because it captures
+    // `y` .. annotate `y`", though `f` has no type variable and annotating `y`
+    // leaves the same error. So do `let f = |x| { let k = y; x + 1 }; f("s")`
+    // and an `|x| x + n` handed to `array::map` over strings. Every open cell
+    // made since `mark` is tagged, whatever the refusal is about. Say it only
+    // where the refusal is between two uses of the function, in a cell that
+    // would have been generalized. probe:
+    // design/review-2026-12-21/repro/rev1221b-05.gx (rev1221b-05)
+
     /// Record that `fn_name` was kept monomorphic because it captured `cap`,
     /// tagging every open non-generic cell created since `mark` or held by `t`.
     pub fn note_monomorphized_capture(

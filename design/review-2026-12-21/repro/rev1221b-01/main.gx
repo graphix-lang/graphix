@@ -1,0 +1,8 @@
+// `--check` accepts; the build refuses "an instance at fn(x: `C(i64, `C(fn(n:
+// i64) -> i64, `N)), ..) of a definition typed fn<'a: R<i64>>(..)". With
+// `type R = [`N, `C(Any, R)]` the check refuses, "'a does not implement Ord".
+mod m;
+let h = |n: i64| n;
+let k = |n: i64| n + 1;
+println("lt=[m::f(`C(1, `C(h, `N)), `C(1, `C(k, `N)))]");
+sys::exit(sys::time::after_idle(duration:300.ms, 0))
