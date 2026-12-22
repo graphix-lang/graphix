@@ -1,0 +1,11 @@
+// must be refused by the check: the pair's dispatch cannot test a member whose
+// abstract type has a function in its arguments. With `holds_fn` in place of
+// `dispatch_holds_fn` in `trait_holds_in`, the check accepts it and the build
+// refuses it.
+type Bx<'a> = Abstract<'a>;
+trait Show { val show: fn(self) -> string };
+impl<'e: Any> Show for Bx<'e> { let show = |self| "b" };
+impl Show for null { let show = |self| "n" };
+impl<'e: Show, 'f: Show> Show for ('e, 'f) { let show = |self| Show::show(self.0) };
+let v: [Bx<fn(q: i64) -> i64>, null] = Bx(|q: i64| q);
+Show::show((v, null))

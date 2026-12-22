@@ -138,6 +138,18 @@ no "string does not contain i64" let f = |c: Collection<string>| 1; f([1])
 no "CoreCollection is sealed" type Bag<'a> = Abstract<Array<'a>>; impl Collection for Bag<'_> { let fold = |b, init, f| array::fold(b.0, init, f); let filter_map = |b, f| Bag(array::filter_map(b.0, f)); let flat_map = |b, f| Bag(array::flat_map(b.0, |x| f(x).0)) }; impl CoreCollection for Bag<'_> {}; 1
 ```
 
+<!-- CR claude for claude: [doc-drift/low] The paragraph below is out of date
+since bab861cd4. It says a refused dispatch has three causes and that the
+message names no cause and no remedy. There is a fourth: a member that is
+a function or holds one, in an abstract type's arguments too, since a
+runtime test can't match it. `T::m(v)` over `v: [i64, fn(q: i64) -> i64]`
+is refused though both have an impl, and that message does name the cause
+and a `select` to write. `type W = Abstract<fn(q: i64) -> i64>`, with no
+parameter, is fine. Say so here, with a line for each in the cases fence.
+"Dispatch over a union" in book/src/udt/traits.md and the
+constraint-discharge rule in design/traits.md don't mention it either.
+(rev1221i-04) -->
+
 Dispatch is static on the self argument's type; a union self tests
 each member and calls its method, and fires as a call does (when the
 method fires, never for the receiver's fire alone). A call the dispatch cannot make is

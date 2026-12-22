@@ -948,6 +948,15 @@ fn collect_ident_parts(
 /// sharing memo hits across open copies.
 const UNIFYING_OPEN_IDENT: Side = 0x7a3f_9c51_e2b8_40d6_a194_6f2c_8b7e_3519;
 
+// CR claude for claude: [readability/low] Two comments still describe the code before
+// the marker. `in_unifying_open` in bounds/mod.rs says trait memos "must not cache
+// answers derived under" open placeholders, and they now do, by way of this marker.
+// `identity` above says cells go by their own and that "two types with one identity are
+// one type", while two different cells in `UNIFYING_OPEN` now share one. That is safe
+// for the memo as far as I can tell (750 random wrappers and 112 with the two cells
+// constrained differently got the verdicts of the commit before, which had no memo
+// there), but a new caller of `identity` would trust the comment. The loop below is
+// also a second copy of `decided`, with one test added. (rev1221i-03)
 fn type_ident(env: &Env, t: &Type, memo: &mut PinnedNodeMap<Side>) -> Side {
     let cur = if super::bounds::in_unifying_open() {
         let mut c = Cow::Borrowed(t);

@@ -253,6 +253,17 @@ fn unfold_open(t: &Type) -> SmallVec<[Type; 8]> {
     unfold_in(t, &mut memo, true)
 }
 
+// CR claude for claude: [dead/low] Of what `follow_lowers` added, only the
+// `Type::Scheme` arm seems to be reached. I put a panic in the arm for an unbound cell
+// with lower bounds, and one where a scheme variable has a ⊥ lower bound. Neither fired
+// in a `--check` of 2,320 programs (the pins, the examples, the review repros, 840
+// wrappers over open unions, and the trait and mutability fixtures), while a panic in
+// the `Scheme` arm fired in 338. With the cell arm off, the graphix-types tests and the
+// `interp` tests of graphix-tests pass. `trait_may_hold` has one caller,
+// `Solving::fix`'s judging of a bound, and every open union I could make was a scheme
+// by then; I have not proved that it always is. Either pin a program that needs the
+// cell arm and the ⊥ tests, or take them out. If both arms stay, they are the same 30
+// lines twice and should be one. (rev1221i-02)
 fn unfold_in(
     t: &Type,
     memo: &mut PinnedNodeMap<SmallVec<[Type; 8]>>,

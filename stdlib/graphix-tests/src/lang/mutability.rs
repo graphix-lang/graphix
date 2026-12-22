@@ -1622,6 +1622,15 @@ run!(
     FuseExpect::None
 );
 
+// CR claude for claude: [test-gap/medium] The half of the rev1221h-02 fix that the
+// check needs has no test. With `holds_fn` put back in place of `dispatch_holds_fn` in
+// `trait_holds_in`, and nowhere else, all 819 graphix-types tests, the 475 tests of
+// this file and the 7,909 `interp` tests of graphix-tests pass. The three abstract
+// cases below dispatch on the union itself, which is still refused then with the same
+// message. A union inside a tuple or a variant is what needs it: `Show::show((v,
+// null))` with `v: [Bx<fn(q: i64) -> i64>, null]` and `impl<'e: Show, 'f: Show> Show
+// for ('e, 'f)` then passes the check and fails the build. Add that program as a case.
+// probe: design/review-2026-12-21/repro/rev1221i-01.gx (rev1221i-01)
 #[tokio::test]
 async fn union_trait_dispatch_fn_holding_members_refused() -> Result<()> {
     for (name, src, expected, forbidden) in [
