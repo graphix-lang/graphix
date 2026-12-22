@@ -1912,6 +1912,21 @@ impl Solving {
                         bail!("{} refuses {t}: {why}", named(p))
                     }
                 }
+                // CR claude for claude: [bug/low] What is left of rev1221f-01: a
+                // wrapper is still refused where the impl's bound is `Concrete` and the
+                // argument is under a constructor. With `impl<'e: Concrete> Show for
+                // Array<'e>`, `let f = |x| g([[x]]); f("a")` says `Array<'_> does not
+                // implement Show`, and so does `'z: Concrete |x: 'z| g([(x, 1)])`;
+                // `g([["a"]])` checks. Of 19 kinds of bound over 11 shapes it is the
+                // only one that differs from the call written out. The scratch solver
+                // of `may_find_impl` and `find_impl` settles the variable to ⊥, and
+                // `concrete_holds` refuses a ⊥ inside. Skipping `concrete_holds`
+                // whenever `unifying` is not the fix: it accepts both, but
+                // `Show::show([[]])`, whose part really is undecided, then passes the
+                // check and fails the build. The question has to be asked of the type
+                // before the scratch solver settles it, where `concrete_holds` admits
+                // an open part. probes: design/review-2026-12-21/repro/rev1221g-02.gx,
+                // rev1221g-02-declared.gx (rev1221g-02)
                 Type::Bound(Bound::Concrete) => {
                     if let Some(why) = t.map_key_failure(env, Open::Benign) {
                         return Err(why.as_map_key());

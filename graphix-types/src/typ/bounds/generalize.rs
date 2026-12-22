@@ -839,6 +839,18 @@ impl Solving {
                 (!ls.iter().any(same)).then(|| Left::Asked(asked.clone()))
             })
         }
+        // CR claude for claude: [perf/medium] The clause this gained for generic cells
+        // that are not quantified makes the check of wrappers over comparisons several
+        // times slower, with no trait in the program: `|x| x < x` under three layers of
+        // 12 calls each goes from 0.7 s of CPU to 4.7 s, two layers of 40 from 1.4 s to
+        // 9.8 s, three of 16 from 4.2 s to over 30 s. Every question now waits on the
+        // cells `instances_own` made generic for the one before, and `leave` copies and
+        // scans the whole `left` list for each. Without the clause the times are the
+        // old ones, every graphix-types and graphix-tests test passes, and 500 random
+        // generic programs get the same verdicts: `judge_cell`'s change to
+        // `is_tvar_free` already refuses the program I found that needs one of the two
+        // (rev1221g-03). probe: design/review-2026-12-21/repro/rev1221g-01.gx
+        // (rev1221g-01)
         let waits = |s: &Self, operand: &Type| -> SmallVec<[TVar; 4]> {
             let mut cells = SmallVec::new();
             cells_of(operand, true, &mut cells);
@@ -849,6 +861,20 @@ impl Solving {
             });
             cells
         };
+        // CR claude for claude: [test-gap/medium] No test fails with any of these
+        // turned off, nor with all of them off at once: this loop, its `trait_may_hold`
+        // and shape checks, the `waiting` cells of `held` below, the check of `asked`
+        // against the declared variables above, and generalizing `declared_tvars` right
+        // after `unskolemize_since_with_graphs`. All 33,077 graphix-types and
+        // graphix-tests tests still pass, and 1,000 random generic programs get the
+        // right verdict from an evaluator that reads only the impls. `trait_may_hold`
+        // in `hold_inner` and `has_scheme` in `fix_scope` do what rev1221f-01 asked.
+        // Find a program each of these is needed for and pin it, or take it out. One
+        // change is needed and has no pin either: with `is_tvar_free` in `judge_cell`
+        // back to `!has_free` and the clause of rev1221g-01 gone, `f(|q: i64| q)` over
+        // `let f = |x| g([&x])` and `impl<'e: Concrete> Show for &'e` passes the check
+        // and the build refuses it. Pin that one, refused. probe:
+        // design/review-2026-12-21/repro/rev1221g-03.gx (rev1221g-03)
         let asked_tail = self.asked.split_off(mark.asked.min(self.asked.len()));
         for asked in asked_tail {
             let waiting = waits(self, &asked.0);

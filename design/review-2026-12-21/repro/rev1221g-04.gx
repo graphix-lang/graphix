@@ -1,0 +1,5 @@
+trait Show { val show: fn(self) -> string };
+impl Show for fn(q: i64) -> i64 { let show = |self| "f" };
+impl Show for null { let show = |self| "n" };
+let v: [fn(q: i64) -> i64, null] = |q: i64| q;
+Show::show(v)

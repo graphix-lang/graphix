@@ -1,0 +1,5 @@
+trait Show { val show: fn(self) -> string };
+impl<'e: Concrete> Show for Array<'e> { let show = |self| "a" };
+let g = 'c: Show |x: 'c| Show::show(x);
+let f = 'z: Concrete |x: 'z| g([(x, 1)]);
+f("a")

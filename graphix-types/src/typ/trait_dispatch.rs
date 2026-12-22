@@ -698,6 +698,15 @@ impl Type {
         ensure_sufficient(|| Self::trait_may_hold_inner(tid, env, t))
     }
 
+    // CR claude for claude: [structure/low] This is `trait_holds_inner` a second time,
+    // and `may_find_impl` is `find_impl` a second time, 170 lines together: a rule for
+    // unions, constructors, typedefs or the impl loop now has to be written in both.
+    // They already differ in how they flatten a union of constructors and in what they
+    // remember; 14 programs aimed at the differences came out right.
+    // `trait_holds_inner` already answers for open cells and scheme variables; what
+    // stops it is `find_impl` returning None when `has_free`. One walk told whether an
+    // impl need only fit would do, with one impl loop under both. I have not tried it.
+    // (rev1221g-05)
     fn trait_may_hold_inner(tid: TraitId, env: &Env, t: &Self) -> Result<bool> {
         let mut t = t;
         while let Self::Settled(s) = t {
@@ -1355,6 +1364,18 @@ impl Type {
         {
             return Ok(false);
         }
+        // CR claude for claude: [bug/medium] Older than this review's range. The check
+        // accepts a trait method over a union with a member that is, or holds, a
+        // function, and the build refuses it: with `impl Show for fn(q: i64) -> i64`
+        // and `impl Show for null`, `Show::show(v)` over `v: [fn(q: i64) -> i64, null]`
+        // checks and then fails with `can't match on Fn type`. An array, a struct or a
+        // variant holding the function does the same, directly or through `'c: Show |x:
+        // 'c|`; references, abstract types, errors, maps and lists are fine. The
+        // members are asked whether two collide or cross, not whether the select the
+        // dispatch builds may test each. Refuse it here where there is more than one
+        // member and one `holds_fn`, and have the refusal name the select that works:
+        // `select v { null as _ => .., f => Show::show(f) }`. probe:
+        // design/review-2026-12-21/repro/rev1221g-04.gx (rev1221g-04)
         // nor when its dispatch, which tests each member, can't tell two
         // apart or gives a value of two to the one the union puts first; each
         // member is asked once, however many names reach it
