@@ -3094,10 +3094,9 @@ run!(
     ; FuseExpect::Jit
 );
 
-// Calling a helper monomorphized by a written capture refuses the open helper capture.
 run!(
     val_names_a_written_lambda_behind_a_generic_one,
-    refused("a generic function cannot capture `g` whose type is not yet decided: annotate `g` where it is bound"),
+    refused("a generic function cannot capture `k` whose type is not yet decided: annotate `k` where it is bound"),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",
     "/test/m.gx" => "let mut k = |x| x; k <- |x| x; let g = |x| k(x); let f = |x| g(x)"

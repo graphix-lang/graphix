@@ -2863,6 +2863,13 @@ impl Solving {
         }
     }
 
+    /// The undecided binding that kept `bind_id` (or the monomorphized function
+    /// it aliases) from generalizing, if any.
+    pub fn mono_capture_cap(&self, bind_id: BindId) -> Option<CompactString> {
+        let root = self.resolve_mono_alias(bind_id);
+        self.mono_capture_defs.get(&root).map(|d| d.cap.clone())
+    }
+
     fn has_two_distinct(bounds: &[Type], extra: Option<&Type>) -> bool {
         let mut first: Option<Type> = None;
         for t in bounds.iter().chain(extra) {

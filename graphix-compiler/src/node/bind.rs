@@ -763,16 +763,8 @@ impl Bind {
                     def.level,
                 ) || (b.typ.is_some()
                     && super::lambda::has_declared_tvar(&self.typ, level));
-                // CR claude for claude: [readability/low] This refusal still names the
-                // function, not the binding to annotate, as the note did before
-                // rev1221e-02. With `let y = max(1, 2); let dbl = |x| { let k = y; x +
-                // x }`, `let go = 'a: Any |v: 'a| (v, dbl(1))` says to annotate `dbl`,
-                // and after `let d2 = dbl` a call to `d2` says `d2`. Annotating `y`
-                // makes both check and keeps `dbl` generic. `open_outer_capture` now
-                // returns the id that `mono_capture_defs` is looked up by, so the
-                // note's walk to the root serves here and in the same refusal in
-                // `DefGate`, which drops the id. (rev1221f-04)
                 if explicit_generic {
+                    let cap = solving(|s| s.mono_capture_cap(cap_id)).unwrap_or(cap);
                     bailat!(
                         self.spec,
                         "a generic function cannot capture `{cap}` whose type is not yet \

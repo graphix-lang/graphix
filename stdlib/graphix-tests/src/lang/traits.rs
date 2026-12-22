@@ -3865,7 +3865,6 @@ run!(
     )
 );
 
-// Calling a helper monomorphized by an open outer capture refuses the helper capture.
 run!(
     method_over_a_helper_names_what_the_helper_writes,
     r#"{
@@ -3878,7 +3877,7 @@ run!(
     (Put::put(c, 1), Put::put(c, "s"))
 }"#,
     refused(
-        "a generic function cannot capture `keep` whose type is not yet decided: annotate `keep` where it is bound"
+        "a generic function cannot capture `y` whose type is not yet decided: annotate `y` where it is bound"
     )
 );
 

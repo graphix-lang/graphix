@@ -4390,7 +4390,7 @@ run!(
     let f = 'a: Concrete |x: 'a| -> 'a put(x);
     f(1)
 }"#,
-    refused("a generic function cannot capture `put` whose type is not yet decided: annotate `put` where it is bound");
+    refused("a generic function cannot capture `y` whose type is not yet decided: annotate `y` where it is bound");
     FuseExpect::None
 );
 // A function naming a type variable in its signature is generic and cannot

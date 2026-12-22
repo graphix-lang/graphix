@@ -3775,7 +3775,7 @@ run!(
 run!(
     val_holder_written_past_generic_helper_names_written_lambda,
     refused(
-        "a generic function cannot capture `g` whose type is not yet decided: annotate `g` where it is bound"
+        "a generic function cannot capture `k` whose type is not yet decided: annotate `k` where it is bound"
     ),
     "/test.gx" => "mod m; let result = (m::f(1), m::f(\"s\"))",
     "/test/m.gxi" => "val f: fn(x: 'a) -> 'a",

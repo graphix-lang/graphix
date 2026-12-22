@@ -189,8 +189,9 @@ impl DefGate {
         let binding_names = binding == LambdaBinding::Named;
         if binding_names
             && !eta
-            && let Some((_, cap)) = open_outer_capture(ctx, def, &[], around)?
+            && let Some((cap_id, cap)) = open_outer_capture(ctx, def, &[], around)?
         {
+            let cap = solving(|s| s.mono_capture_cap(cap_id)).unwrap_or(cap);
             bailat!(
                 spec,
                 "a generic function cannot capture `{cap}` whose type is not yet \

@@ -993,14 +993,6 @@ run!(
     FuseExpect::Jit
 );
 
-// CR claude for claude: [test-gap/medium] No test fails if `MemoKey` loses its second
-// part, which keeps `trait_holds` (this type) apart from `bound_implies_trait` (every
-// type under it). With the two sharing a key, `'b: &i64 |x: (&i64, 'b)| Show::show(x)`
-// is accepted where `Show` has impls for `i64`, `&'e` and pairs but none for `&mut`:
-// the first part's yes answers for `'b`, which may be a `&mut i64`. All 33,037
-// graphix-types and graphix-tests tests still pass that way. Add it as a pin, refused
-// with `write 'b: &i64 + Show`. (rev1221f-03)
-
 run!(
     trait_holds_dag_typedef_linear,
     r#"{
@@ -1039,6 +1031,156 @@ run!(
         0
     }"#,
     is(Value::I64(0));
+    FuseExpect::None
+);
+
+run!(
+    trait_memo_separates_concrete_and_subtype_modes,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl Show for i64 { let show = |self| "i" };
+        impl<'e: Show> Show for &'e { let show = |self| "r" };
+        impl<'e: Show, 'f: Show> Show for ('e, 'f) { let show = |self| "p" };
+        let f = 'b: &i64 |x: (&i64, 'b)| Show::show(x);
+        0
+    }"#,
+    refused("write 'b: &i64 + Show");
+    FuseExpect::None
+);
+
+run!(
+    trait_holds_cyclic_typedef_scoped_rollback_fast,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl Show for i64 { let show = |self| "i" };
+        impl<'e: Show, 'f: Show> Show for ('e, 'f) { let show = |self| "p" };
+        impl<'e: Show> Show for &mut 'e { let show = |self| "m" };
+        impl Show for `K0 { let show = |self| "k" };
+        impl Show for `K1 { let show = |self| "k" };
+        impl Show for `K2 { let show = |self| "k" };
+        impl Show for `K3 { let show = |self| "k" };
+        impl Show for `K4 { let show = |self| "k" };
+        impl Show for `K5 { let show = |self| "k" };
+        impl Show for `K6 { let show = |self| "k" };
+        impl Show for `K7 { let show = |self| "k" };
+        impl Show for `K8 { let show = |self| "k" };
+        impl Show for `K9 { let show = |self| "k" };
+        impl Show for `K10 { let show = |self| "k" };
+        impl Show for `K11 { let show = |self| "k" };
+        impl Show for `K12 { let show = |self| "k" };
+        impl Show for `K13 { let show = |self| "k" };
+        type T0 = [((T1, T2), (T3, T1)), `K0];
+        type T1 = [((T2, T3), (T4, T2)), `K1];
+        type T2 = [((T3, T4), (T5, T3)), `K2];
+        type T3 = [((T4, T5), (T6, T4)), `K3];
+        type T4 = [((T5, T6), (T7, T5)), `K4];
+        type T5 = [((T6, T7), (T8, T6)), `K5];
+        type T6 = [((T7, T8), (T9, T7)), `K6];
+        type T7 = [((T8, T9), (T10, T8)), `K7];
+        type T8 = [((T9, T10), (T11, T9)), `K8];
+        type T9 = [((T10, T11), (T12, T10)), `K9];
+        type T10 = [((T11, T12), (T13, T11)), `K10];
+        type T11 = [((T12, T13), (T0, T12)), `K11];
+        type T12 = [((T13, T0), (T1, T13)), `K12];
+        type T13 = [((T0, T1), (T2, T0)), `K13];
+        let f = |x: T0| Show::show(x);
+        let g = 'a: &mut T0 |x: 'a| Show::show(x);
+        0
+    }"#,
+    is(Value::I64(0));
+    FuseExpect::None
+);
+
+run!(
+    generic_wrapper_passes_wrapped_arg_to_trait_bounded_fn,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl Show for i64 { let show = |self| "i" };
+        impl<'e: Show> Show for Array<'e> { let show = |self| "a" };
+        impl<'e: Show, 'f: Show> Show for ('e, 'f) { let show = |self| "p" };
+        impl<'e: Show> Show for { a: 'e } { let show = |self| "s" };
+        impl<'e: Show> Show for &'e { let show = |self| "r" };
+        let g = 'c: Show |x: 'c| Show::show(x);
+        let fa = |x| g([x]);
+        let fd = 'z: Show |x: 'z| g([x]);
+        let fp = |x| g((x, 1));
+        let fs = |x| g({ a: x });
+        let fr = |x| g(&x);
+        let fu = |x, b: bool| g(select b { true => [x], false => 1 });
+        let fn2 = |x| fa([x]);
+        (fa(1), fd(1), fp(1), fs(1), fr(1), fu(1, true), fn2(1))
+    }"#,
+    prints("[\"a\", \"a\", \"p\", \"s\", \"r\", \"a\", \"a\"]");
+    FuseExpect::Jit
+);
+
+run!(
+    generic_wrapper_bad_call_arg_refused,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl Show for i64 { let show = |self| "i" };
+        impl<'e: Show> Show for Array<'e> { let show = |self| "a" };
+        let g = 'c: Show |x: 'c| Show::show(x);
+        let f = |x| g([x]);
+        f("nope")
+    }"#,
+    refused("Show does not contain Array<string>");
+    FuseExpect::None
+);
+
+run!(
+    generic_wrapper_nested_bad_call_arg_refused,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl Show for i64 { let show = |self| "i" };
+        impl<'e: Show> Show for Array<'e> { let show = |self| "a" };
+        let g = 'c: Show |x: 'c| Show::show(x);
+        let fa = |x| g([x]);
+        let fn2 = |x| fa([x]);
+        fn2("nope")
+    }"#,
+    refused("Show");
+    FuseExpect::None
+);
+
+run!(
+    generic_wrapper_uncalled_without_matching_impl_refused,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl Show for i64 { let show = |self| "i" };
+        let g = 'c: Show |x: 'c| Show::show(x);
+        let f = |x| g([x]);
+        0
+    }"#,
+    refused("does not implement Show");
+    FuseExpect::None
+);
+
+run!(
+    generic_wrapper_uncalled_concrete_bad_part_refused,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl Show for i64 { let show = |self| "i" };
+        impl<'e: Show, 'f: Show> Show for ('e, 'f) { let show = |self| "p" };
+        let g = 'c: Show |x: 'c| Show::show(x);
+        let f = |x| g((x, "nope"));
+        0
+    }"#,
+    refused("does not implement Show");
+    FuseExpect::None
+);
+
+run!(
+    generic_wrapper_declared_missing_bound_refused,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl Show for i64 { let show = |self| "i" };
+        impl<'e: Show> Show for Array<'e> { let show = |self| "a" };
+        let g = 'c: Show |x: 'c| Show::show(x);
+        let f = 'z: Any |x: 'z| g([x]);
+        0
+    }"#,
+    refused("Show");
     FuseExpect::None
 );
 
@@ -1164,6 +1306,31 @@ run!(
         (g2(1), g2(1.5))
     }"#,
     refused("`dbl` was not generalized because it captures `y` whose type is not yet decided");
+    FuseExpect::None
+);
+
+run!(
+    explicit_generic_capturing_monomorphized_fn_names_root_capture,
+    r#"{
+        let y = max(1, 2);
+        let dbl = |x| { let k = y; x + x };
+        let go = 'a: Any |v: 'a| (v, dbl(1));
+        go(0)
+    }"#,
+    refused("a generic function cannot capture `y` whose type is not yet decided: annotate `y` where it is bound");
+    FuseExpect::None
+);
+
+run!(
+    explicit_generic_capturing_aliased_monomorphized_fn_names_root_capture,
+    r#"{
+        let y = max(1, 2);
+        let dbl = |x| { let k = y; x + x };
+        let d2 = dbl;
+        let go = 'a: Any |v: 'a| (v, d2(1));
+        go(0)
+    }"#,
+    refused("a generic function cannot capture `y` whose type is not yet decided: annotate `y` where it is bound");
     FuseExpect::None
 );
 

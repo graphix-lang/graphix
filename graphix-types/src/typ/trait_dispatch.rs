@@ -29,6 +29,13 @@ enum MemoVal {
 
 type MemoKey = (TraitId, bool, u128);
 
+#[derive(Clone, Copy)]
+struct MemoSnap {
+    pos_cycles: u64,
+    neg_cycles: u64,
+    provisional: usize,
+}
+
 struct TraitMemo {
     results: LPooled<AHashMap<MemoKey, MemoVal>>,
     provisional: LPooled<Vec<MemoKey>>,
@@ -56,14 +63,19 @@ impl TraitMemo {
         }
     }
 
-    fn record(&mut self, key: MemoKey, ans: bool, pos_cyclic: bool, neg_cyclic: bool) {
+    fn record(&mut self, key: MemoKey, ans: bool, before: MemoSnap) {
+        let pos_cyclic = self.pos_cycles != before.pos_cycles;
+        let neg_cyclic = self.neg_cycles != before.neg_cycles;
         if !ans {
-            self.invalidate_provisional();
+            self.invalidate_provisional_since(before.provisional);
             if !neg_cyclic {
                 self.results.insert(key, MemoVal::Proven(false));
             }
         } else if pos_cyclic {
-            if !matches!(self.results.get(&key), Some(MemoVal::Proven(true))) {
+            if !matches!(
+                self.results.get(&key),
+                Some(MemoVal::Proven(true) | MemoVal::ProvisionalTrue)
+            ) {
                 self.results.insert(key, MemoVal::ProvisionalTrue);
                 self.provisional.push(key);
             }
@@ -72,8 +84,9 @@ impl TraitMemo {
         }
     }
 
-    fn invalidate_provisional(&mut self) {
-        for k in self.provisional.drain(..) {
+    fn invalidate_provisional_since(&mut self, mark: usize) {
+        let start = mark.min(self.provisional.len());
+        for k in self.provisional.drain(start..) {
             if matches!(self.results.get(&k), Some(MemoVal::ProvisionalTrue)) {
                 self.results.remove(&k);
             }
@@ -109,18 +122,27 @@ fn memo_get(key: MemoKey) -> Option<bool> {
     ACTIVE_MEMO.with_borrow_mut(|slot| slot.as_mut()?.get(&key))
 }
 
-fn memo_snapshot() -> (u64, u64) {
+fn memo_provisional_mark() -> usize {
+    ACTIVE_MEMO.with_borrow(|slot| slot.as_ref().map_or(0, |m| m.provisional.len()))
+}
+
+fn memo_snapshot() -> MemoSnap {
     ACTIVE_MEMO.with_borrow(|slot| {
-        slot.as_ref().map_or((0, 0), |m| (m.pos_cycles, m.neg_cycles))
+        slot.as_ref().map_or(
+            MemoSnap { pos_cycles: 0, neg_cycles: 0, provisional: 0 },
+            |m| MemoSnap {
+                pos_cycles: m.pos_cycles,
+                neg_cycles: m.neg_cycles,
+                provisional: m.provisional.len(),
+            },
+        )
     })
 }
 
-fn memo_record(key: MemoKey, ans: bool, before: (u64, u64)) {
+fn memo_record(key: MemoKey, ans: bool, before: MemoSnap) {
     ACTIVE_MEMO.with_borrow_mut(|slot| {
         if let Some(m) = slot.as_mut() {
-            let pos_cyclic = m.pos_cycles != before.0;
-            let neg_cyclic = m.neg_cycles != before.1;
-            m.record(key, ans, pos_cyclic, neg_cyclic);
+            m.record(key, ans, before);
         }
     })
 }
@@ -141,10 +163,10 @@ fn memo_mark_neg_cycle() {
     })
 }
 
-fn memo_invalidate_provisional() {
+fn memo_invalidate_provisional_since(mark: usize) {
     ACTIVE_MEMO.with_borrow_mut(|slot| {
         if let Some(m) = slot.as_mut() {
-            m.invalidate_provisional();
+            m.invalidate_provisional_since(mark);
         }
     })
 }
@@ -667,6 +689,148 @@ impl Type {
         ensure_sufficient(|| Self::trait_holds_inner(tid, env, t))
     }
 
+    /// Whether some instantiation of `t` (which may still hold open cells or
+    /// scheme variables) could implement trait `tid`. Concrete types delegate
+    /// to [`Self::trait_holds`]; types holding free variables require at least
+    /// one visible impl head to unify.
+    pub(crate) fn trait_may_hold(tid: TraitId, env: &Env, t: &Self) -> Result<bool> {
+        let _memo = MemoGuard::enter();
+        ensure_sufficient(|| Self::trait_may_hold_inner(tid, env, t))
+    }
+
+    fn trait_may_hold_inner(tid: TraitId, env: &Env, t: &Self) -> Result<bool> {
+        let mut t = t;
+        while let Self::Settled(s) = t {
+            t = &s.typ;
+        }
+        if !t.has_free() {
+            return Self::trait_holds(tid, env, t);
+        }
+        match CoreTrait::of_id(tid) {
+            Some(CoreTrait::Display) => return Ok(true),
+            Some(CoreTrait::Ord) => return Self::core_cmp_trait_holds(tid, env, t, true),
+            Some(CoreTrait::Eq) => return Self::core_cmp_trait_holds(tid, env, t, false),
+            _ => (),
+        }
+        let is_hole = env.trait_def(tid).is_some_and(|d| d.hole);
+        match t {
+            Self::Bottom | Self::Scheme(_) => Ok(true),
+            Self::Any => Ok(false),
+            Self::TVar(tv) => match tv.binding() {
+                Some(b) => Self::trait_may_hold(tid, env, &b),
+                None => Ok(true),
+            },
+            Self::Set(ts) if !is_hole => {
+                if env
+                    .trait_def(tid)
+                    .is_some_and(|d| d.self_beyond_receiver(env).is_some())
+                {
+                    return Ok(false);
+                }
+                let pmark = memo_provisional_mark();
+                for m in ts.iter() {
+                    if !Self::trait_may_hold(tid, env, m)? {
+                        memo_invalidate_provisional_since(pmark);
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            Self::Set(ts) => {
+                let mut ctor: Option<Type> = None;
+                let mut has_open = false;
+                for m in ts.iter() {
+                    let mut m = m;
+                    while let Self::Settled(s) = m {
+                        m = &s.typ;
+                    }
+                    match m {
+                        Self::Bottom => continue,
+                        Self::TVar(tv) if tv.binding().is_none() => {
+                            has_open = true;
+                            continue;
+                        }
+                        Self::Scheme(_) => {
+                            has_open = true;
+                            continue;
+                        }
+                        _ => (),
+                    }
+                    let c = if m.holes() > 0 {
+                        m.clone()
+                    } else if let Self::App(c, _) = m {
+                        (**c).clone()
+                    } else if let Some((c, _)) = Self::app_split(m, env)? {
+                        c
+                    } else if matches!(m, Self::Rigid(_))
+                        && Self::trait_holds(tid, env, m)?
+                    {
+                        m.clone()
+                    } else {
+                        return Ok(false);
+                    };
+                    match &ctor {
+                        None => ctor = Some(c),
+                        Some(prev) => {
+                            let same = strictly_identical(prev, &c)
+                                || (!prev.has_free()
+                                    && !c.has_free()
+                                    && prev.decided_holds(env, &c)?
+                                    && c.decided_holds(env, prev)?);
+                            if !same && !prev.has_free() && !c.has_free() {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                }
+                match ctor {
+                    Some(c) => Self::trait_may_hold(tid, env, &c),
+                    None => Ok(has_open),
+                }
+            }
+            Self::Ref(tr) => match env.trait_of_ref(tr) {
+                Some(o) => Ok(env.trait_extends(o, tid)),
+                None if is_hole => Ok(may_find_impl(env, tid, t)),
+                None => {
+                    let key = (tid, sub::identity(env, t));
+                    if ASKED.with_borrow(|a| a.contains(&key)) {
+                        memo_mark_pos_cycle();
+                        return Ok(true);
+                    }
+                    let _asking = Asking::push(&ASKED, key);
+                    let e = t.lookup_ref(env)?;
+                    if e == *t {
+                        return Ok(may_find_impl(env, tid, t));
+                    }
+                    Self::trait_may_hold(tid, env, &e)
+                }
+            },
+            t => {
+                if may_find_impl(env, tid, t) {
+                    return Ok(true);
+                }
+                if !is_hole {
+                    let u = unfold(t);
+                    if !u.is_empty()
+                        && env
+                            .trait_def(tid)
+                            .is_none_or(|d| d.self_beyond_receiver(env).is_none())
+                    {
+                        let pmark = memo_provisional_mark();
+                        for m in u.iter() {
+                            if !Self::trait_may_hold(tid, env, m)? {
+                                memo_invalidate_provisional_since(pmark);
+                                return Ok(false);
+                            }
+                        }
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+        }
+    }
+
     /// Whether `t` contains `Any`, an open cell, or a non-atomic primitive
     /// (`Array`/`Map`/`Error`/`Abstract`) whose subtypes can hold unordered or
     /// indiscernible values. Completed `false` identities stay in `seen` so
@@ -768,9 +932,11 @@ impl Type {
                             return Ok(true);
                         }
                         for b in r.bounds().iter() {
+                            let pmark = memo_provisional_mark();
                             if b.bound_implies_trait_in(env, tid)? {
                                 return Ok(true);
                             }
+                            memo_invalidate_provisional_since(pmark);
                         }
                         Ok(false)
                     }
@@ -865,10 +1031,11 @@ impl Type {
                     if !is_param(im, sr) {
                         continue;
                     }
+                    let pmark = memo_provisional_mark();
                     if check_param_bounds(sr, ce, false)? {
                         return Ok(true);
                     }
-                    memo_invalidate_provisional();
+                    memo_invalidate_provisional_since(pmark);
                 }
                 Ok(false)
             };
@@ -887,13 +1054,14 @@ impl Type {
                 if im.params.is_empty() && strictly_identical(he, ce) {
                     return Ok(true);
                 }
+                let pmark = memo_provisional_mark();
                 if let Self::Scheme(sr) = he.as_ref()
                     && is_param(im, sr)
                     && check_param_bounds(sr, ce, true)?
                 {
                     return Ok(true);
                 }
-                memo_invalidate_provisional();
+                memo_invalidate_provisional_since(pmark);
                 continue;
             }
             if im.params.is_empty() {
@@ -965,6 +1133,7 @@ impl Type {
             if !linear {
                 continue;
             }
+            let pmark = memo_provisional_mark();
             let mut all_ok = true;
             for (sr, arg) in matched {
                 if !check_param_bounds(sr, arg, false)? {
@@ -975,7 +1144,7 @@ impl Type {
             if all_ok {
                 return Ok(true);
             }
-            memo_invalidate_provisional();
+            memo_invalidate_provisional_since(pmark);
         }
         Ok(false)
     }
@@ -1003,10 +1172,11 @@ impl Type {
                 }
                 let _asking = Asking::push(&RIGID_ASKED, rkey);
                 for b in r.bounds().iter() {
+                    let pmark = memo_provisional_mark();
                     if b.bound_implies_trait_in(env, tid)? {
                         return Ok(true);
                     }
-                    memo_invalidate_provisional();
+                    memo_invalidate_provisional_since(pmark);
                 }
                 Ok(false)
             }
@@ -1028,7 +1198,6 @@ impl Type {
                     let _asking = Asking::push(&ASKED, akey);
                     let e = c.lookup_ref(env)?;
                     if e == *c {
-                        memo_invalidate_provisional();
                         return Ok(false);
                     }
                     let before = memo_snapshot();
@@ -1036,7 +1205,7 @@ impl Type {
                     if cacheable {
                         memo_record(mkey, ans, before);
                     } else if !ans {
-                        memo_invalidate_provisional();
+                        memo_invalidate_provisional_since(before.provisional);
                     }
                     Ok(ans)
                 }
@@ -1074,9 +1243,10 @@ impl Type {
                 {
                     return Ok(false);
                 }
+                let pmark = memo_provisional_mark();
                 for m in members.iter() {
                     if !Self::rigid_bound_implements_in(tid, env, m)? {
-                        memo_invalidate_provisional();
+                        memo_invalidate_provisional_since(pmark);
                         return Ok(false);
                     }
                 }
@@ -1108,7 +1278,7 @@ impl Type {
                 if cacheable {
                     memo_record(mkey, ans, before);
                 } else if !ans {
-                    memo_invalidate_provisional();
+                    memo_invalidate_provisional_since(before.provisional);
                 }
                 Ok(ans)
             }
@@ -1139,10 +1309,11 @@ impl Type {
                 }
                 let _memo = MemoGuard::enter();
                 for c in r.bounds().iter() {
+                    let pmark = memo_provisional_mark();
                     if c.bound_implies_trait_in(env, tid)? {
                         return Ok(true);
                     }
-                    memo_invalidate_provisional();
+                    memo_invalidate_provisional_since(pmark);
                 }
                 Ok(false)
             }
@@ -1194,8 +1365,10 @@ impl Type {
             {
                 return Ok(false);
             }
+            let pmark = memo_provisional_mark();
             for m in members.iter() {
                 if !Self::trait_holds(tid, env, m)? {
+                    memo_invalidate_provisional_since(pmark);
                     return Ok(false);
                 }
             }
@@ -1219,7 +1392,7 @@ impl Type {
             if cacheable {
                 memo_record(mkey, ans, before);
             } else if !ans {
-                memo_invalidate_provisional();
+                memo_invalidate_provisional_since(before.provisional);
             }
             Ok(ans)
         };
@@ -1234,10 +1407,11 @@ impl Type {
                 }
                 let _asking = Asking::push(&RIGID_ASKED, key);
                 for c in r.bounds().iter() {
+                    let pmark = memo_provisional_mark();
                     if c.bound_implies_trait_in(env, tid)? {
                         return Ok(true);
                     }
-                    memo_invalidate_provisional();
+                    memo_invalidate_provisional_since(pmark);
                 }
                 Ok(false)
             }
@@ -1360,8 +1534,10 @@ impl Type {
                 }
             }
             Self::Set(ts) => {
+                let pmark = memo_provisional_mark();
                 for m in ts.iter() {
                     if !Self::trait_holds(tid, env, m)? {
+                        memo_invalidate_provisional_since(pmark);
                         return Ok(false);
                     }
                 }
@@ -1457,19 +1633,6 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-// CR claude for claude: [perf/low] Types that name each other in a cycle still double
-// the check for each type added, on the concrete and `&mut` paths: the probe's 14 types
-// take 2.5 s of CPU, 16 take 12.7 s (rev1221e-05 fixed those with no cycle). Each impl
-// tried that does not fit calls `memo_invalidate_provisional`, a head for another type
-// included, so each question drops every answer saved so far that rests on the cycle.
-// Only an answer recorded since the attempt began can rest on it. Taking the length of
-// `provisional` before each attempt, and in `memo_record`, and dropping only what is
-// past it brings 14 types to 0.2 s and 18 to under 1 s; every graphix-types and
-// graphix-tests test passes and 12,000 random recursive types and bounds get the same
-// verdicts. A no that is not cached (`has_free`) must drop from its own mark too; the
-// calls after one bound of several fails then have nothing to do. probe:
-// design/review-2026-12-21/repro/rev1221f-02.gx (rev1221f-02)
-
 /// The impl of `trait_id` for `t`: the impl whose head can be made `t`. An
 /// impl's bound can ask the question again of the type it is being tried
 /// for (a recursive typedef under a generic impl): met again, it is
@@ -1511,6 +1674,7 @@ pub(crate) fn find_impl(
         {
             continue;
         }
+        let pmark = memo_provisional_mark();
         let fits = super::bounds::scoped(|| {
             let head = if im.params.is_empty() {
                 im.target.clone()
@@ -1529,10 +1693,40 @@ pub(crate) fn find_impl(
         if fits {
             return Ok(Some(im.clone()));
         }
-        memo_invalidate_provisional();
+        memo_invalidate_provisional_since(pmark);
     }
     if graphix_dbg_bind() {
         eprintln!("FIND-IMPL none for {t:?}");
     }
     Ok(None)
+}
+
+fn may_find_impl(env: &Env, trait_id: TraitId, t: &Type) -> bool {
+    let mut t = t;
+    while let Type::Settled(s) = t {
+        t = &s.typ;
+    }
+    let Some(list) = env.impls_all(trait_id) else { return false };
+    let wanted = t.with_deref(|t| t.and_then(Type::resolved_abstract));
+    for im in list.iter().filter(|im| !env.impl_hidden(im)) {
+        if let (Some(a), Some(b)) = (im.target.resolved_abstract(), wanted)
+            && a != b
+        {
+            continue;
+        }
+        let pmark = memo_provisional_mark();
+        let fits = super::bounds::scoped(|| {
+            let head = if im.params.is_empty() {
+                im.target.clone()
+            } else {
+                im.target.reset_tvars()
+            };
+            super::bounds::unifies(env, &[(&head, t)])
+        });
+        if fits {
+            return true;
+        }
+        memo_invalidate_provisional_since(pmark);
+    }
+    false
 }
