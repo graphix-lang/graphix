@@ -90,7 +90,7 @@ pub(in crate::typ) fn in_unifying_open() -> bool {
 }
 
 #[inline]
-pub(super) fn unifying_open_has(addr: usize) -> bool {
+pub(in crate::typ) fn unifying_open_has(addr: usize) -> bool {
     UNIFYING_OPEN.with_borrow(|v| v.contains(&addr))
 }
 

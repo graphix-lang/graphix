@@ -24,6 +24,7 @@ use compact_str::{CompactString, format_compact};
 use netidx_value::Typ;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
+use std::fmt::Write as _;
 use triomphe::Arc;
 
 /// The infinite-type refusal: what a unification asked for holds
@@ -1267,7 +1268,7 @@ impl Type {
         }
         let members = Self::dispatch_members_of(env, tid, t).ok()?;
         if members.len() <= 1
-            || !members.iter().any(|m| m.holds_fn(env))
+            || !members.iter().any(|m| m.dispatch_holds_fn(env))
             || def.self_beyond_receiver(env).is_some()
             || Self::dispatch_collision(env, &members).is_some()
             || Self::dispatch_crossing(env, &members).ok()?.is_some()
@@ -1284,36 +1285,38 @@ impl Type {
         t: &Self,
         members: &[Self],
     ) -> Option<anyhow::Error> {
-        let fn_mem = members.iter().find(|m| m.holds_fn(env))?;
+        let fn_mem = members.iter().find(|m| m.dispatch_holds_fn(env))?;
         let name = &def.name;
         let what = match fn_mem {
             Self::Fn(_) => "is a function",
             _ => "holds a function",
         };
-        // CR claude for claude: [readability/low] The select this suggests names the
-        // trait's first method, not the one called: with `val name` declared before
-        // `val show`, `Show::show(v)` is told to write `f => Show::name(f)`. It also
-        // names only one of the other members, so over `[fn(q: i64) -> i64, null, i64]`
-        // it gives `i64 as _ => ..`, which leaves `null` with the function and is
-        // refused again. List every member without a function as an arm, and name the
-        // method that was called, or none. (rev1221h-04)
-        let method = def.methods.first().map(|m| m.name.as_str()).unwrap_or("method");
-        Some(match members.iter().find(|m| !m.holds_fn(env)) {
-            Some(other) => anyhow::anyhow!(
-                "a {name} call over {} tests each member, and {} {what}, which a \
-                 runtime test cannot match: select on the other members first \
-                 (`select v {{ {} as _ => .., f => {name}::{method}(f) }}`)",
-                Brief(t),
-                Brief(fn_mem),
-                Brief(other)
-            ),
-            None => anyhow::anyhow!(
+        let fn_count = members.iter().filter(|m| m.dispatch_holds_fn(env)).count();
+        let others: SmallVec<[&Self; 4]> =
+            members.iter().filter(|m| !m.dispatch_holds_fn(env)).collect();
+        if fn_count != 1 || others.is_empty() {
+            return Some(anyhow::anyhow!(
                 "a {name} call over {} tests each member, and {} {what}, which a \
                  runtime test cannot match",
                 Brief(t),
                 Brief(fn_mem)
-            ),
-        })
+            ));
+        }
+        let mut arms: LPooled<String> = LPooled::take();
+        for other in others {
+            let _ = write!(arms, "{} as _ => .., ", Brief(other));
+        }
+        let fallback = match &def.methods[..] {
+            [only] => format_compact!("{name}::{}(f)", only.name),
+            _ => format_compact!(".."),
+        };
+        Some(anyhow::anyhow!(
+            "a {name} call over {} tests each member, and {} {what}, which a runtime \
+             test cannot match: select on the other members first (`select v {{ \
+             {arms}f => {fallback} }}`)",
+            Brief(t),
+            Brief(fn_mem),
+        ))
     }
 
     /// [`Self::impl_bound_refusal`] with `m` recorded as being asked about,

@@ -575,6 +575,18 @@ impl Type {
         })
     }
 
+    /// Whether a value of this type can hold a function anywhere a union
+    /// dispatch's runtime `select` would have to test — including inside the
+    /// type arguments of a parameterized abstract type (`Bx<fn(...)>`), while
+    /// parameterless `Abstract<fn(...)>` tests its nominal tag alone.
+    #[doc(hidden)]
+    pub fn dispatch_holds_fn(&self, env: &Env) -> bool {
+        self.holds(env, &mut Verdicts::new(), &|t| match t {
+            Type::Fn(_) => Some(true),
+            _ => None,
+        })
+    }
+
     pub(super) fn holds_unknown_in(&self, env: &Env, seen: &mut Verdicts<bool>) -> bool {
         self.holds(env, seen, &|t| match t {
             Type::Any | Type::Rigid(_) | Type::Scheme(_) => Some(true),

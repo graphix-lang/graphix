@@ -927,6 +927,34 @@ fn unifies_checks_predicate_bounds_and_held_unions() {
     assert!(!super::unifies(&env, &[(&u, &int_arr)]));
     let u_one = over(&env, "[Array<'a>, Array<i64>]", &[("a", &ta)]);
     assert!(super::unifies(&env, &[(&u_one, &int_arr)]));
+
+    // `Concrete` admits an unconstrained open placeholder (`Array<Array<'x>>`),
+    // but refuses both literal `Bottom` (`Array<Array<_>>`) and an open
+    // placeholder forced to `Bottom` through another slot.
+    let (e, te) = var("e");
+    e.write_cell(|c| c.above.push_declared(Type::Bound(Bound::Concrete)));
+    let arr_e = over(&env, "Array<'e>", &[("e", &te)]);
+    let (_, tb2) = var("b2");
+    let tri_e = over(&env, "('e, Array<'b2>, Array<'b2>)", &[("e", &te), ("b2", &tb2)]);
+    let (_, tx) = var("x");
+    let open_nested = over(&env, "Array<Array<'x>>", &[("x", &tx)]);
+    let lit_bottom = parsed(&env, "Array<Array<_>>");
+    let forced_tri = over(&env, "(Array<'x>, Array<'x>, Array<_>)", &[("x", &tx)]);
+    let settled_bot =
+        Type::Settled(crate::typ::Settled::bottom(arcstr::literal!("_"), []));
+    let forced_settled_tri = over(
+        &env,
+        "(Array<'x>, Array<'x>, Array<'s>)",
+        &[("x", &tx), ("s", &settled_bot)],
+    );
+    let (_, ty) = var("y");
+    let open_tri =
+        over(&env, "(Array<'x>, Array<'x>, Array<'y>)", &[("x", &tx), ("y", &ty)]);
+    assert!(super::unifies(&env, &[(&arr_e, &open_nested)]));
+    assert!(super::unifies(&env, &[(&tri_e, &open_tri)]));
+    assert!(!super::unifies(&env, &[(&arr_e, &lit_bottom)]));
+    assert!(!super::unifies(&env, &[(&tri_e, &forced_tri)]));
+    assert!(!super::unifies(&env, &[(&tri_e, &forced_settled_tri)]));
 }
 
 #[test]

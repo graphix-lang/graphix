@@ -1498,21 +1498,14 @@ impl Solving {
             }
             false => r.clone(),
         };
-        if self.unifying && matches!(r, Type::Bottom) {
-            let forced_bottom = v.cell_above().iter().any(|c| match c {
-                Type::Bottom => true,
-                Type::Settled(s) => matches!(s.typ, Type::Bottom),
-                Type::TVar(u) => {
-                    !self.unifying_open.contains(&u.cell_addr())
-                        && matches!(shallow(c), Type::Bottom)
-                }
-                _ => false,
-            });
-            if !forced_bottom && !self.unifying_open.contains(&v.cell_addr()) {
-                let addr = v.cell_addr();
-                self.unifying_open.push(addr);
-                super::UnifyingOpenGuard::push_one(addr);
-            }
+        if self.unifying
+            && matches!(r, Type::Bottom)
+            && !self.reaches_forced_bottom(v)
+            && !self.unifying_open.contains(&v.cell_addr())
+        {
+            let addr = v.cell_addr();
+            self.unifying_open.push(addr);
+            super::UnifyingOpenGuard::push_one(addr);
         }
         v.try_write(|c| c.set_binding(Some(bound)));
         if !matches!(r, Type::Bottom) {
@@ -1575,6 +1568,33 @@ impl Solving {
             self.judged.push(v.clone())
         }
         Ok(())
+    }
+
+    /// Whether `v` is constrained to `Bottom` from above (directly or through
+    /// open cells not defaulted to `Bottom` by this `unifies` probe).
+    fn reaches_forced_bottom(&self, v: &TVar) -> bool {
+        let mut seen: SmallVec<[usize; 4]> = SmallVec::from_iter([v.cell_addr()]);
+        let mut work: SmallVec<[TVar; 4]> = SmallVec::from_iter([v.clone()]);
+        while let Some(w) = work.pop() {
+            for c in w.cell_above().iter() {
+                match c {
+                    Type::Bottom => return true,
+                    Type::Settled(s) if matches!(s.typ, Type::Bottom) => return true,
+                    Type::TVar(u) if !self.unifying_open.contains(&u.cell_addr()) => {
+                        if u.is_bound() {
+                            if matches!(shallow(c), Type::Bottom) {
+                                return true;
+                            }
+                        } else if !seen.contains(&u.cell_addr()) {
+                            seen.push(u.cell_addr());
+                            work.push(u.clone());
+                        }
+                    }
+                    _ => (),
+                }
+            }
+        }
+        false
     }
 
     /// Whether something is asked of the type of `v`: it flows into a

@@ -2455,11 +2455,7 @@ impl CallSite {
                 return Err(why.at(&self.spec));
             }
             let members = Type::dispatch_arms_of(&ctx.env, def.id, &self_t)?;
-            if members.len() == 1 {
-                self_t = members[0].clone();
-            } else {
-                return self.lower_trait_union(ctx, &def, tm.index, &self_t, &members);
-            }
+            return self.lower_trait_union(ctx, &def, tm.index, &self_t, &members);
         }
         // A constructor trait selects by the receiver's outermost form.
         if def.hole {

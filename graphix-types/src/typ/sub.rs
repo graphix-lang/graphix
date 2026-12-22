@@ -943,9 +943,34 @@ fn collect_ident_parts(
     parts
 }
 
+/// Fixed structural identity for any cell currently in `UNIFYING_OPEN`, so
+/// `ACTIVE_MEMO` keeps open placeholders distinct from decided `⊥` while still
+/// sharing memo hits across open copies.
+const UNIFYING_OPEN_IDENT: Side = 0x7a3f_9c51_e2b8_40d6_a194_6f2c_8b7e_3519;
+
 fn type_ident(env: &Env, t: &Type, memo: &mut PinnedNodeMap<Side>) -> Side {
-    let t = decided(t);
-    let t = &*t;
+    let cur = if super::bounds::in_unifying_open() {
+        let mut c = Cow::Borrowed(t);
+        loop {
+            match c.as_ref() {
+                Type::TVar(tv) => {
+                    if super::bounds::unifying_open_has(tv.cell_addr()) {
+                        return UNIFYING_OPEN_IDENT;
+                    }
+                    match tv.binding() {
+                        Some(next) => c = Cow::Owned(next),
+                        None => break,
+                    }
+                }
+                Type::Settled(s) => c = Cow::Owned(s.typ.clone()),
+                _ => break,
+            }
+        }
+        c
+    } else {
+        decided(t)
+    };
+    let t = &*cur;
     if let Some(&id) = memo.get_part(t) {
         return id;
     }

@@ -242,55 +242,147 @@ const UNFOLDED: usize = 64;
 /// `t` has no such position, or more than [`UNFOLDED`] members.
 fn unfold(t: &Type) -> SmallVec<[Type; 8]> {
     let mut memo = PinnedNodeMap::new();
-    unfold_in(t, &mut memo)
+    unfold_in(t, &mut memo, false)
+}
+
+/// [`unfold`], also splitting open cells and scheme variables by their
+/// non-empty lower bounds when checking whether a polymorphic composite
+/// may still implement a trait by member.
+fn unfold_open(t: &Type) -> SmallVec<[Type; 8]> {
+    let mut memo = PinnedNodeMap::new();
+    unfold_in(t, &mut memo, true)
 }
 
 fn unfold_in(
     t: &Type,
     memo: &mut PinnedNodeMap<SmallVec<[Type; 8]>>,
+    follow_lowers: bool,
 ) -> SmallVec<[Type; 8]> {
     let mut t = t;
     while let Type::Settled(s) = t {
         t = &s.typ;
     }
+    fn push_unique(out: &mut SmallVec<[Type; 8]>, m: Type) {
+        if !out.iter().any(|o| strictly_identical(o, &m)) {
+            out.push(m);
+        }
+    }
     fn position(
         t: &Type,
         memo: &mut PinnedNodeMap<SmallVec<[Type; 8]>>,
+        follow_lowers: bool,
+        active: &mut SmallVec<[usize; 8]>,
         out: &mut SmallVec<[Type; 8]>,
     ) {
         match t {
-            Type::Settled(s) => position(&s.typ, memo, out),
+            Type::Settled(s) => position(&s.typ, memo, follow_lowers, active, out),
             Type::TVar(tv) => {
                 let addr = tv.cell_addr();
                 if let Some(cached) = memo.get_id(addr) {
                     match &cached[..] {
-                        [] => out.push(t.clone()),
-                        ms => out.extend(ms.iter().cloned()),
+                        [] => push_unique(out, t.clone()),
+                        ms => {
+                            for m in ms {
+                                push_unique(out, m.clone());
+                            }
+                        }
                     }
                     return;
                 }
                 match tv.binding() {
                     Some(b) => {
                         let start = out.len();
-                        position(&b, memo, out);
+                        position(&b, memo, follow_lowers, active, out);
                         let got: SmallVec<[Type; 8]> =
                             out[start..].iter().cloned().collect();
                         memo.insert_id(addr, got);
                     }
-                    None => out.push(t.clone()),
+                    None if follow_lowers => {
+                        if active.contains(&addr) {
+                            push_unique(out, t.clone());
+                            return;
+                        }
+                        let lowers = tv.cell_lower();
+                        if lowers.is_empty() {
+                            push_unique(out, t.clone());
+                            return;
+                        }
+                        active.push(addr);
+                        let mut got: SmallVec<[Type; 8]> = SmallVec::new();
+                        for l in lowers.iter() {
+                            if !matches!(l, Type::Bottom) {
+                                position(l, memo, follow_lowers, active, &mut got);
+                            }
+                        }
+                        active.pop();
+                        if got.is_empty() {
+                            push_unique(out, t.clone());
+                        } else {
+                            for m in got.iter() {
+                                push_unique(out, m.clone());
+                            }
+                            memo.insert_id(addr, got);
+                        }
+                    }
+                    None => push_unique(out, t.clone()),
                 }
             }
-            Type::Set(ms) => ms.iter().for_each(|m| position(m, memo, out)),
+            Type::Scheme(sr) if follow_lowers => {
+                let addr = sr.slot_addr();
+                if let Some(cached) = memo.get_id(addr) {
+                    match &cached[..] {
+                        [] => push_unique(out, t.clone()),
+                        ms => {
+                            for m in ms {
+                                push_unique(out, m.clone());
+                            }
+                        }
+                    }
+                    return;
+                }
+                if active.contains(&addr) {
+                    push_unique(out, t.clone());
+                    return;
+                }
+                let lowers = sr.lower();
+                if lowers.is_empty() {
+                    push_unique(out, t.clone());
+                    return;
+                }
+                active.push(addr);
+                let mut got: SmallVec<[Type; 8]> = SmallVec::new();
+                for l in lowers.iter() {
+                    if !matches!(l, Type::Bottom) {
+                        position(l, memo, follow_lowers, active, &mut got);
+                    }
+                }
+                active.pop();
+                if got.is_empty() {
+                    push_unique(out, t.clone());
+                } else {
+                    for m in got.iter() {
+                        push_unique(out, m.clone());
+                    }
+                    memo.insert_id(addr, got);
+                }
+            }
+            Type::Set(ms) => {
+                ms.iter().for_each(|m| position(m, memo, follow_lowers, active, out))
+            }
             Type::Primitive(p) if p.len() > 1 => {
-                out.extend(p.iter().map(|b| Type::Primitive(b.into())))
+                p.iter().for_each(|b| push_unique(out, Type::Primitive(b.into())))
             }
             Type::Tuple(_) | Type::Variant(..) | Type::Struct(_) => {
-                match &unfold_in(t, memo)[..] {
-                    [] => out.push(t.clone()),
-                    ms => out.extend(ms.iter().cloned()),
+                match &unfold_in(t, memo, follow_lowers)[..] {
+                    [] => push_unique(out, t.clone()),
+                    ms => {
+                        for m in ms {
+                            push_unique(out, m.clone());
+                        }
+                    }
                 }
             }
-            t => out.push(t.clone()),
+            t => push_unique(out, t.clone()),
         }
     }
     if let Some(cached) = memo.get_part(t) {
@@ -317,9 +409,10 @@ fn unfold_in(
         let mut all: SmallVec<[SmallVec<[Type; 4]>; 8]> =
             SmallVec::from_iter([parts.iter().map(|p| (*p).clone()).collect()]);
         let mut apart = false;
+        let mut active: SmallVec<[usize; 8]> = SmallVec::new();
         for (i, p) in parts.iter().enumerate() {
             let mut members: SmallVec<[Type; 8]> = SmallVec::new();
-            position(p, memo, &mut members);
+            position(p, memo, follow_lowers, &mut active, &mut members);
             if members.len() < 2 {
                 continue;
             }
@@ -1051,7 +1144,7 @@ impl Type {
                 Some(o) => Ok(env.trait_extends(o, tid)),
                 None if is_hole => Ok(env.find_impl(tid, c)?.is_some()),
                 None => {
-                    let cacheable = !c.has_free() && !super::bounds::in_unifying_open();
+                    let cacheable = !c.has_free();
                     let id = sub::identity(env, c);
                     let mkey = (tid, true, id);
                     if cacheable && let Some(ans) = memo_get(mkey) {
@@ -1107,7 +1200,8 @@ impl Type {
                 let members = Self::dispatch_members_of(env, tid, c)?;
                 if Self::dispatch_collision(env, &members).is_some()
                     || Self::dispatch_crossing(env, &members)?.is_some()
-                    || (members.len() > 1 && members.iter().any(|m| m.holds_fn(env)))
+                    || (members.len() > 1
+                        && members.iter().any(|m| m.dispatch_holds_fn(env)))
                 {
                     return Ok(false);
                 }
@@ -1136,7 +1230,7 @@ impl Type {
             | Self::Variant(..)
             | Self::ByRef(..)
             | Self::Abstract { .. } => {
-                let cacheable = !c.has_free() && !super::bounds::in_unifying_open();
+                let cacheable = !c.has_free();
                 let mkey = (tid, true, sub::identity(env, c));
                 if cacheable && let Some(ans) = memo_get(mkey) {
                     return Ok(ans);
@@ -1226,18 +1320,6 @@ impl Type {
             {
                 return Ok(false);
             }
-            // CR claude for claude: [bug/low] What is left of rev1221g-04: `holds_fn`
-            // stops at an abstract type, so a member whose abstract type has a function
-            // in its arguments still passes the check and fails the build:
-            // `Show::show(v)` over `v: [Bx<fn(q: i64) -> i64>, null]` with `type Bx<'a>
-            // = Abstract<'a>` ends in `missing match cases: nothing matches Bx<fn(q:
-            // i64) -> i64>`. The same holds under an array, a struct or a variant, and
-            // where the parameter is not used (`type Ph<'a> = Abstract<i64>`). `type W
-            // = Abstract<fn(q: i64) -> i64>`, with no parameter, is fine, and so is
-            // `Bx<&i64>`. The dispatch should ask about the arguments of an abstract
-            // type too, here and in `rigid_bound_implements_in` and
-            // `fn_member_refusal`; `holds_fn` itself has other callers. probe:
-            // design/review-2026-12-21/repro/rev1221h-02.gx (rev1221h-02)
             // nor when its dispatch, which tests each member, can't tell two
             // apart, gives a value of two to the one the union puts first, or
             // must match a member that is or holds a function; each member is
@@ -1246,7 +1328,8 @@ impl Type {
                 let members = Self::dispatch_members_of(env, tid, t)?;
                 if Self::dispatch_collision(env, &members).is_some()
                     || Self::dispatch_crossing(env, &members)?.is_some()
-                    || (members.len() > 1 && members.iter().any(|m| m.holds_fn(env)))
+                    || (members.len() > 1
+                        && members.iter().any(|m| m.dispatch_holds_fn(env)))
                 {
                     return Ok(false);
                 }
@@ -1260,22 +1343,8 @@ impl Type {
                 return Ok(true);
             }
         }
-        // CR claude for claude: [perf/medium] The memo is off for every question while
-        // any cell is in `UNIFYING_OPEN`, so generic wrappers over traits lose it.
-        // Three layers of 12 calls each over `impl<'e: Show> Show for Array<'e>` take
-        // 5.8 s of CPU to check, and 0.9 s with the memo on. A wrapper over a type that
-        // names its part twice doubles with each level again: 13 levels took 0.02 s at
-        // 71d81940b and now take over 20 s, which is what rev1221e-05 fixed. What the
-        // memo can't do is give an open part and a decided ⊥ one key. I tried that
-        // instead: `type_ident` answers a fixed marker for a cell in `UNIFYING_OPEN`,
-        // and `cacheable` here and in `rigid_bound_implements_in` drops
-        // `in_unifying_open`. The times come back (0.9 s and 0.2 s),
-        // rev1221h-03-memo.gx is still refused, 340 random generic programs get the
-        // same verdicts, and the graphix-types tests and the graphix-tests `interp`
-        // tests pass. probes: design/review-2026-12-21/repro/rev1221h-01.gx,
-        // rev1221h-01-deep.gx (rev1221h-01)
         let asked = |t: &Type, f: &dyn Fn() -> Result<bool>| {
-            let cacheable = !t.has_free() && !super::bounds::in_unifying_open();
+            let cacheable = !t.has_free();
             let id = sub::identity(env, t);
             let mkey = (tid, false, id);
             if cacheable && let Some(ans) = memo_get(mkey) {
@@ -1467,18 +1536,8 @@ impl Type {
                 if find_impl_in(env, tid, t, may_fit)?.is_some() {
                     return Ok(true);
                 }
-                // CR claude for claude: [bug/low] Older than this commit: a wrapper is
-                // refused where a part of its argument is a union still open, and the
-                // call written out is accepted. With impls for `(Array<'e>, i64)` and
-                // `(null, i64)`, `|x| g((select b { true => [x], false => null }, 1))`
-                // says `('_, i64) does not implement Show`, with `["s"]` in place of
-                // `[x]` it checks and builds, and so does the wrapper over the select
-                // alone. A struct field does the same. No one impl fits, and `unfold`
-                // sees a cell where the written-out type has a union; I think it has to
-                // look at what the cell holds from below, but have not tried it. probe:
-                // design/review-2026-12-21/repro/rev1221h-05.gx (rev1221h-05)
                 if may_fit && !is_hole {
-                    let u = unfold(t);
+                    let u = unfold_open(t);
                     if !u.is_empty()
                         && env
                             .trait_def(tid)
