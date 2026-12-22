@@ -731,7 +731,6 @@ impl Solving {
         // a predicate on a fixed cell that holds a declared variable of this
         // definition must already be declared by the signature
         let judged_start = mark.judged.min(self.judged.len());
-        let asked_start = mark.asked.min(self.asked.len());
         if !declared.is_empty() && !self.sealed {
             for v in self.judged[judged_start..].iter() {
                 let Some(t) = v.binding() else { continue };
@@ -762,14 +761,6 @@ impl Solving {
                     }
                 }
             }
-            for asked in self.asked[asked_start..].iter() {
-                let dt = deep(&asked.0);
-                if dt.has_rigid() {
-                    for p in asked.1.iter() {
-                        self.hold_declared_in(env, &dt, p, Some(&declared))?;
-                    }
-                }
-            }
         }
         self.judge_declared(env, mark)?;
         let t_final: std::borrow::Cow<'_, Type> = match unskolem {
@@ -789,12 +780,6 @@ impl Solving {
                     gmap,
                 );
                 declared.retain(|id| id.0 != group_id);
-                for tv in declared_tvars {
-                    if open_own(tv, depth) && tv.is_owned() {
-                        known_mut(tv, |k| k.quantified = true);
-                        tv.generalize();
-                    }
-                }
                 match orig {
                     Some(o) => std::borrow::Cow::Borrowed(o),
                     None => std::borrow::Cow::Owned(
@@ -839,101 +824,21 @@ impl Solving {
                 (!ls.iter().any(same)).then(|| Left::Asked(asked.clone()))
             })
         }
-        // CR claude for claude: [perf/medium] The clause this gained for generic cells
-        // that are not quantified makes the check of wrappers over comparisons several
-        // times slower, with no trait in the program: `|x| x < x` under three layers of
-        // 12 calls each goes from 0.7 s of CPU to 4.7 s, two layers of 40 from 1.4 s to
-        // 9.8 s, three of 16 from 4.2 s to over 30 s. Every question now waits on the
-        // cells `instances_own` made generic for the one before, and `leave` copies and
-        // scans the whole `left` list for each. Without the clause the times are the
-        // old ones, every graphix-types and graphix-tests test passes, and 500 random
-        // generic programs get the same verdicts: `judge_cell`'s change to
-        // `is_tvar_free` already refuses the program I found that needs one of the two
-        // (rev1221g-03). probe: design/review-2026-12-21/repro/rev1221g-01.gx
-        // (rev1221g-01)
-        let waits = |s: &Self, operand: &Type| -> SmallVec<[TVar; 4]> {
-            let mut cells = SmallVec::new();
-            cells_of(operand, true, &mut cells);
-            cells.retain(|c: &mut TVar| {
-                (open_own(c, depth)
-                    || (c.is_open() && c.level().is_generic() && !quantified(c)))
-                    && s.reaches_variable(c, &scheme_vars)
-            });
-            cells
-        };
-        // CR claude for claude: [test-gap/medium] No test fails with any of these
-        // turned off, nor with all of them off at once: this loop, its `trait_may_hold`
-        // and shape checks, the `waiting` cells of `held` below, the check of `asked`
-        // against the declared variables above, and generalizing `declared_tvars` right
-        // after `unskolemize_since_with_graphs`. All 33,077 graphix-types and
-        // graphix-tests tests still pass, and 1,000 random generic programs get the
-        // right verdict from an evaluator that reads only the impls. `trait_may_hold`
-        // in `hold_inner` and `has_scheme` in `fix_scope` do what rev1221f-01 asked.
-        // Find a program each of these is needed for and pin it, or take it out. One
-        // change is needed and has no pin either: with `is_tvar_free` in `judge_cell`
-        // back to `!has_free` and the clause of rev1221g-01 gone, `f(|q: i64| q)` over
-        // `let f = |x| g([&x])` and `impl<'e: Concrete> Show for &'e` passes the check
-        // and the build refuses it. Pin that one, refused. probe:
-        // design/review-2026-12-21/repro/rev1221g-03.gx (rev1221g-03)
-        let asked_tail = self.asked.split_off(mark.asked.min(self.asked.len()));
-        for asked in asked_tail {
-            let waiting = waits(self, &asked.0);
-            if scheme(&asked.0) || own_declared(&asked.0) || !waiting.is_empty() {
-                let dt = deep(&asked.0);
-                let shape: SmallVec<[Type; 1]> = asked
-                    .1
-                    .iter()
-                    .filter(|p| {
-                        matches!(p, Type::Bound(Bound::Ordered | Bound::Discernible))
-                    })
-                    .cloned()
-                    .collect();
-                if !shape.is_empty() {
-                    self.hold(env, &asked.2, &shape, &dt)?;
-                }
-                for p in asked.1.iter() {
-                    if let Type::Ref(tr) = p
-                        && let Some(tid) = env.trait_of_ref(tr)
-                        && !Type::trait_may_hold(tid, env, &dt)?
-                    {
-                        return Err(Type::bound_refusal(env, p, &dt, &mut Vec::new())
-                            .unwrap_or_else(|| anyhow!("{dt} does not implement {p}")));
-                    }
-                }
-                let leave_asked = |ls: &[Left]| {
-                    let same =
-                        |l: &Left| matches!(l, Left::Asked(a) if Arc::ptr_eq(a, &asked));
-                    (!ls.iter().any(same)).then(|| Left::Asked(asked.clone()))
-                };
-                for c in waiting.iter() {
-                    for u in self.instances_own(c, depth).iter() {
-                        self.leave(&Type::TVar(u.clone()), &leave_asked);
-                    }
-                }
-                self.generalize_left_cells(&asked.0, depth);
-                for p in asked.1.iter() {
-                    self.generalize_left_cells(p, depth);
-                }
-                self.leave(&asked.0, &leave_asked);
-            } else {
-                self.asked.push(asked);
-            }
-        }
         let held_start = mark.held.min(self.held.len());
         for i in held_start..self.held.len() {
             if self.held[i].2 {
                 continue;
             }
             let (a, b) = (self.held[i].0.clone(), self.held[i].1.clone());
-            let mut waiting = waits(self, &a);
-            waiting.extend(waits(self, &b));
             let mentions = |t: &Type| {
                 let mut cs = SmallVec::new();
                 cells_of(t, true, &mut cs);
                 cs.iter().any(|c| quantified(c) || scheme_vars.has(c)) || own_declared(t)
             };
-            if mentions(&a) || mentions(&b) || !waiting.is_empty() {
+            if mentions(&a) || mentions(&b) {
                 self.held[i].2 = true;
+                self.generalize_left_cells(&a, depth);
+                self.generalize_left_cells(&b, depth);
                 let pair = Arc::new((a, b));
                 let leave_held = |ls: &[Left]| {
                     let same = |l: &Left| match l {
@@ -945,13 +850,6 @@ impl Solving {
                     };
                     (!ls.iter().any(same)).then(|| Left::Held(pair.clone()))
                 };
-                for c in waiting.iter() {
-                    for u in self.instances_own(c, depth).iter() {
-                        self.leave(&Type::TVar(u.clone()), &leave_held);
-                    }
-                }
-                self.generalize_left_cells(&pair.0, depth);
-                self.generalize_left_cells(&pair.1, depth);
                 self.leave(&pair.0, &leave_held);
                 self.leave(&pair.1, &leave_held);
             }
@@ -960,6 +858,14 @@ impl Solving {
         // each instance's to judge: an operand that holds a cell each
         // instance copies, or a cell of the definition that waits on one
         let compared = self.compared.split_off(mark.compared.min(self.compared.len()));
+        let waits = |s: &Self, operand: &Type| -> SmallVec<[TVar; 4]> {
+            let mut cells = SmallVec::new();
+            cells_of(operand, true, &mut cells);
+            cells.retain(|c: &mut TVar| {
+                open_own(c, depth) && s.reaches_variable(c, &scheme_vars)
+            });
+            cells
+        };
         let mut left: Vec<(Comparison, SmallVec<[TVar; 4]>)> = Vec::new();
         for c in compared {
             let mut waiting = waits(self, &c.a);

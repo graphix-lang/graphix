@@ -761,6 +761,9 @@ impl TypeMismatch {
     /// `expected` refusing `actual`, noting the binding an earlier input
     /// settled where a ⊥ its end settled is why.
     pub(crate) fn noting(env: &Env, expected: &Type, actual: &Type) -> anyhow::Error {
+        if let Some(e) = Type::dispatch_fn_refusal(env, expected, actual) {
+            return e;
+        }
         Self::refusing(
             expected,
             actual,
@@ -1029,6 +1032,9 @@ impl Type {
         if let Some(e) = self.trait_refusal(env, t) {
             return e;
         }
+        if let Some(e) = Self::dispatch_fn_refusal(env, self, t) {
+            return e;
+        }
         if let Some(e) = self.uncastable_refusal(env, t) {
             return e;
         }
@@ -1242,7 +1248,65 @@ impl Type {
         if let Some((a, b)) = Self::dispatch_crossing(env, &members).ok()? {
             return Some(Self::crossing_refusal(&def.name, t, a, b));
         }
+        if members.len() > 1 {
+            return Self::fn_member_refusal(env, &def, t, &members);
+        }
         None
+    }
+
+    /// When `c` is a non-constructor trait ref and `t` is a multi-member union
+    /// whose members all implement `c` (and do not collide or cross) except
+    /// that one member is or holds a function, explain why and name the
+    /// `select` form that works.
+    fn dispatch_fn_refusal(env: &Env, c: &Self, t: &Self) -> Option<anyhow::Error> {
+        let Self::Ref(r) = c else { return None };
+        let tid = env.trait_of_ref(r)?;
+        let def = env.trait_def(tid)?;
+        if def.hole || CoreTrait::of_id(tid).is_some_and(CoreTrait::structural) {
+            return None;
+        }
+        let members = Self::dispatch_members_of(env, tid, t).ok()?;
+        if members.len() <= 1
+            || !members.iter().any(|m| m.holds_fn(env))
+            || def.self_beyond_receiver(env).is_some()
+            || Self::dispatch_collision(env, &members).is_some()
+            || Self::dispatch_crossing(env, &members).ok()?.is_some()
+            || members.iter().any(|m| !Self::trait_holds(tid, env, m).unwrap_or(false))
+        {
+            return None;
+        }
+        Self::fn_member_refusal(env, &def, t, &members)
+    }
+
+    fn fn_member_refusal(
+        env: &Env,
+        def: &crate::env::TraitDef,
+        t: &Self,
+        members: &[Self],
+    ) -> Option<anyhow::Error> {
+        let fn_mem = members.iter().find(|m| m.holds_fn(env))?;
+        let name = &def.name;
+        let what = match fn_mem {
+            Self::Fn(_) => "is a function",
+            _ => "holds a function",
+        };
+        let method = def.methods.first().map(|m| m.name.as_str()).unwrap_or("method");
+        Some(match members.iter().find(|m| !m.holds_fn(env)) {
+            Some(other) => anyhow::anyhow!(
+                "a {name} call over {} tests each member, and {} {what}, which a \
+                 runtime test cannot match: select on the other members first \
+                 (`select v {{ {} as _ => .., f => {name}::{method}(f) }}`)",
+                Brief(t),
+                Brief(fn_mem),
+                Brief(other)
+            ),
+            None => anyhow::anyhow!(
+                "a {name} call over {} tests each member, and {} {what}, which a \
+                 runtime test cannot match",
+                Brief(t),
+                Brief(fn_mem)
+            ),
+        })
     }
 
     /// [`Self::impl_bound_refusal`] with `m` recorded as being asked about,

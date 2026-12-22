@@ -625,7 +625,7 @@ impl Type {
     /// function and no abstract type [`Self::holds_uncastable`] refuses;
     /// open cells hold (a bind hands them the conjunct).
     pub(crate) fn data_holds(&self, env: &Env) -> bool {
-        !self.holds_beyond_data(env, false)
+        !self.holds_beyond_data(env, false, &[])
     }
 
     /// Whether `Concrete ⊇ self` holds as the type stands: [`Self::data_holds`]
@@ -633,14 +633,21 @@ impl Type {
     /// through type references; bound cells by their bindings, open cells
     /// admitted.
     pub(crate) fn concrete_holds(&self, env: &Env) -> bool {
-        !self.holds_beyond_data(env, true)
+        self.concrete_holds_except(env, &[])
+    }
+
+    /// [`Self::concrete_holds`], treating any `TVar` whose address is in
+    /// `open` as still open even if bound to ⊥ by a unification probe.
+    pub(crate) fn concrete_holds_except(&self, env: &Env, open: &[usize]) -> bool {
+        !self.holds_beyond_data(env, true, open)
     }
 
     /// Whether some part of this type is no data: a reference, a function,
     /// an abstract type with no cast, or, with `bottom`, ⊥.
-    fn holds_beyond_data(&self, env: &Env, bottom: bool) -> bool {
+    fn holds_beyond_data(&self, env: &Env, bottom: bool, open: &[usize]) -> bool {
         self.holds(env, &mut Verdicts::new(), &|t| match t {
             Type::ByRef(..) | Type::Fn(_) => Some(true),
+            Type::TVar(tv) if bottom && open.contains(&tv.cell_addr()) => Some(false),
             Type::Bottom => bottom.then_some(true),
             Type::Abstract { id, params } if !env.casts_type(*id, params) => Some(true),
             _ => None,

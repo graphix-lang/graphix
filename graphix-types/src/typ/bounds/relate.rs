@@ -55,10 +55,19 @@ pub fn unifies(env: &Env, pairs: &[(&Type, &Type)]) -> bool {
                 (ca, cb)
             })
             .collect();
-        for copy in known.values() {
+        let _open_guard = super::UnifyingOpenGuard::enter();
+        let mut unifying_open: SmallVec<[usize; 4]> = SmallVec::new();
+        for (&old_addr, copy) in known.iter() {
             copy.set_level(Level::TOP);
+            if super::unifying_open_has(old_addr) {
+                unifying_open.push(copy.cell_addr());
+            }
         }
-        let mut s = Solving { sealed: true, unifying: true, ..Solving::default() };
+        for &addr in unifying_open.iter() {
+            super::UnifyingOpenGuard::push_one(addr);
+        }
+        let mut s =
+            Solving { sealed: true, unifying: true, unifying_open, ..Solving::default() };
         let res = copied
             .iter()
             .try_for_each(|(a, b)| s.equal(env, a, b))

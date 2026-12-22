@@ -1472,3 +1472,161 @@ fn fmt_round_trips_let_mut_forms() -> Result<()> {
     assert_eq!(orig.len(), reparsed.len());
     Ok(())
 }
+
+// --- rev1221g pins: Concrete placeholder bounds, judge_cell is_tvar_free, union fn dispatch ---
+
+run!(
+    generic_wrapper_concrete_bound_accepted,
+    r#"{
+        trait Inner { val inner: fn(self) -> string };
+        impl<'a: Concrete> Inner for Array<'a> { let inner = |self| "i" };
+        trait Show { val show: fn(self) -> string };
+        impl<'e: Concrete> Show for Array<'e> { let show = |self| "a" };
+        trait Deep { val deep: fn(self) -> string };
+        impl<'e: Inner> Deep for Array<'e> { let deep = |self| "d" };
+        let g = 'c: Show |x: 'c| Show::show(x);
+        let h = 'c: Deep |x: 'c| Deep::deep(x);
+        let f1 = |x| g([[x]]);
+        let f2 = 'z: Concrete |x: 'z| g([(x, 1)]);
+        let f3 = |x| h([[[x]]]);
+        (f1("a"), f2("a"), f3("a"))
+    }"#,
+    prints("[\"a\", \"a\", \"d\"]");
+    FuseExpect::Jit
+);
+
+run!(
+    concrete_bound_empty_nested_array_refused,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl<'e: Concrete> Show for Array<'e> { let show = |self| "a" };
+        Show::show([[]])
+    }"#,
+    refused("Show does not contain Array<Array<_>>");
+    FuseExpect::None
+);
+
+run!(
+    generic_wrapper_concrete_bound_literal_empty_array_refused,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl<'e: Concrete> Show for Array<'e> { let show = |self| "a" };
+        let g = 'c: Show |x: 'c| Show::show(x);
+        let f = |x| g([(x, [])]);
+        f("a")
+    }"#,
+    refused("Show");
+    FuseExpect::None
+);
+
+run!(
+    generic_wrapper_concrete_ref_fn_arg_refused,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl<'e: Show> Show for Array<'e> { let show = |self| "a" };
+        impl<'e: Concrete> Show for &'e { let show = |self| "r" };
+        let g = 'c: Show |x: 'c| Show::show(x);
+        let f = |x| g([&x]);
+        f(|q: i64| q)
+    }"#,
+    refused("Show");
+    FuseExpect::None
+);
+
+run!(
+    union_trait_dispatch_fn_member_refused,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl Show for fn(q: i64) -> i64 { let show = |self| "f" };
+        impl Show for null { let show = |self| "n" };
+        let v: [fn(q: i64) -> i64, null] = |q: i64| q;
+        Show::show(v)
+    }"#,
+    refused("select v { null as _ => .., f => Show::show(f) }");
+    FuseExpect::None
+);
+
+#[tokio::test]
+async fn union_trait_dispatch_fn_holding_members_refused() -> Result<()> {
+    for (name, src, expected) in [
+        (
+            "array_holding_fn",
+            r#"{
+                trait Show { val show: fn(self) -> string };
+                impl Show for Array<fn(q: i64) -> i64> { let show = |self| "a" };
+                impl Show for null { let show = |self| "n" };
+                let v: [Array<fn(q: i64) -> i64>, null] = [|q: i64| q];
+                Show::show(v)
+            }"#,
+            "select v { null as _ => .., f => Show::show(f) }",
+        ),
+        (
+            "struct_holding_fn",
+            r#"{
+                trait Show { val show: fn(self) -> string };
+                impl Show for { f: fn(q: i64) -> i64 } { let show = |self| "s" };
+                impl Show for null { let show = |self| "n" };
+                let v: [{ f: fn(q: i64) -> i64 }, null] = { f: |q: i64| q };
+                Show::show(v)
+            }"#,
+            "select v { null as _ => .., f => Show::show(f) }",
+        ),
+        (
+            "variant_holding_fn",
+            r#"{
+                trait Show { val show: fn(self) -> string };
+                impl Show for `A(fn(q: i64) -> i64) { let show = |self| "v" };
+                impl Show for null { let show = |self| "n" };
+                let v: [`A(fn(q: i64) -> i64), null] = `A(|q: i64| q);
+                Show::show(v)
+            }"#,
+            "select v { null as _ => .., f => Show::show(f) }",
+        ),
+        (
+            "through_trait_bounded_fn",
+            r#"{
+                trait Show { val show: fn(self) -> string };
+                impl Show for fn(q: i64) -> i64 { let show = |self| "f" };
+                impl Show for null { let show = |self| "n" };
+                let g = 'c: Show |x: 'c| Show::show(x);
+                let v: [fn(q: i64) -> i64, null] = |q: i64| q;
+                g(v)
+            }"#,
+            "select v { null as _ => .., f => Show::show(f) }",
+        ),
+        (
+            "declared_union_bound",
+            r#"{
+                trait Show { val show: fn(self) -> string };
+                impl Show for fn(q: i64) -> i64 { let show = |self| "f" };
+                impl Show for null { let show = |self| "n" };
+                let g = 'c: [fn(q: i64) -> i64, null] |x: 'c| Show::show(x);
+                g(null)
+            }"#,
+            "Show",
+        ),
+    ] {
+        let msg =
+            graphix_package_core::testing::refusal(src, crate::TEST_REGISTER).await?;
+        assert!(msg.contains(expected), "{name}: expected `{expected}` in `{msg}`");
+    }
+    Ok(())
+}
+
+run!(
+    union_trait_dispatch_abstract_fn_and_collapsed_fn_accepted,
+    r#"{
+        type A = fn(q: i64) -> i64;
+        type B = fn(q: i64) -> i64;
+        type Wrap = Abstract<fn(q: i64) -> i64>;
+        trait Show { val show: fn(self) -> string };
+        impl Show for Wrap { let show = |self| "w" };
+        impl Show for fn(q: i64) -> i64 { let show = |self| "f" };
+        impl Show for null { let show = |self| "n" };
+        let v1: [Wrap, null] = Wrap(|q: i64| q);
+        let v2: [A, B] = |q: i64| q;
+        (Show::show(v1), Show::show(v2))
+    }"#,
+    prints("[\"w\", \"f\"]");
+    FuseExpect::Jit
+);

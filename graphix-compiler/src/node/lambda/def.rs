@@ -148,11 +148,42 @@ impl Drop for BodyShared {
     }
 }
 
-/// A type written in a body, scoped to `scope`: its same-named variables
-/// are one variable, and one a definition around the body declares (a
-/// nested fn type's own quantifiers are its own) is the innermost such
-/// definition's; any other is the written type's own (`Level::Written`).
-pub(crate) fn body_annotation(ctx: &CompileCtx, t: &Type, scope: &ModPath) -> Type {
+#[derive(Clone, Copy)]
+pub(crate) enum AnnotationKind {
+    Value,
+    Declared,
+    Predicate,
+}
+
+/// Scope, validate, and substitute a type written in a body: references are
+/// scoped and written-syntax checks run before enclosing type variables are
+/// substituted, so instantiating an enclosing variable never trips written-type
+/// refusals. Same-named variables within the type are one variable; any not
+/// declared by an enclosing definition becomes `Level::Written`.
+pub(crate) fn body_annotation(
+    ctx: &CompileCtx,
+    flags: BitFlags<CFlag>,
+    t: &Type,
+    scope: &ModPath,
+    kind: AnnotationKind,
+) -> Result<Type> {
+    let t = t.scope_refs_only(scope);
+    crate::warn_later_block_names(ctx, flags, &t)?;
+    let t = match kind {
+        AnnotationKind::Value => t.rewrite_trait_args(&ctx.env)?,
+        AnnotationKind::Declared => t.rewrite_declared_args(&ctx.env)?,
+        AnnotationKind::Predicate => {
+            t.refuse_quantified_fns(&ctx.env)?;
+            if let Some(name) = t.trait_as_type(&ctx.env) {
+                bail!(
+                    "trait {name} used as a type: a trait is a bound — write it as a \
+                     parameter's type (`fn(x: {name})`) or a quantifier's \
+                     (`fn<'a: {name}>`)"
+                )
+            }
+            t
+        }
+    };
     let mut names: LPooled<AHashMap<ArcStr, Type>> = LPooled::take();
     enclosing_tvars(ctx, &mut names);
     let enclosing: LPooled<AHashSet<ArcStr>> = names.keys().cloned().collect();
@@ -164,7 +195,7 @@ pub(crate) fn body_annotation(ctx: &CompileCtx, t: &Type, scope: &ModPath) -> Ty
             tv.own_written()
         }
     }
-    t
+    Ok(t)
 }
 
 /// The variables the definitions around the body being compiled declare,

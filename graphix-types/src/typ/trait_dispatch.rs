@@ -686,158 +686,16 @@ impl Type {
     /// rest does.
     pub(crate) fn trait_holds(tid: TraitId, env: &Env, t: &Self) -> Result<bool> {
         let _memo = MemoGuard::enter();
-        ensure_sufficient(|| Self::trait_holds_inner(tid, env, t))
+        ensure_sufficient(|| Self::trait_holds_in(tid, env, t, false))
     }
 
     /// Whether some instantiation of `t` (which may still hold open cells or
-    /// scheme variables) could implement trait `tid`. Concrete types delegate
-    /// to [`Self::trait_holds`]; types holding free variables require at least
-    /// one visible impl head to unify.
+    /// scheme variables) could implement trait `tid`. Ground types run the
+    /// full [`Self::trait_holds`] check; types holding free variables require
+    /// at least one visible impl head to unify.
     pub(crate) fn trait_may_hold(tid: TraitId, env: &Env, t: &Self) -> Result<bool> {
         let _memo = MemoGuard::enter();
-        ensure_sufficient(|| Self::trait_may_hold_inner(tid, env, t))
-    }
-
-    // CR claude for claude: [structure/low] This is `trait_holds_inner` a second time,
-    // and `may_find_impl` is `find_impl` a second time, 170 lines together: a rule for
-    // unions, constructors, typedefs or the impl loop now has to be written in both.
-    // They already differ in how they flatten a union of constructors and in what they
-    // remember; 14 programs aimed at the differences came out right.
-    // `trait_holds_inner` already answers for open cells and scheme variables; what
-    // stops it is `find_impl` returning None when `has_free`. One walk told whether an
-    // impl need only fit would do, with one impl loop under both. I have not tried it.
-    // (rev1221g-05)
-    fn trait_may_hold_inner(tid: TraitId, env: &Env, t: &Self) -> Result<bool> {
-        let mut t = t;
-        while let Self::Settled(s) = t {
-            t = &s.typ;
-        }
-        if !t.has_free() {
-            return Self::trait_holds(tid, env, t);
-        }
-        match CoreTrait::of_id(tid) {
-            Some(CoreTrait::Display) => return Ok(true),
-            Some(CoreTrait::Ord) => return Self::core_cmp_trait_holds(tid, env, t, true),
-            Some(CoreTrait::Eq) => return Self::core_cmp_trait_holds(tid, env, t, false),
-            _ => (),
-        }
-        let is_hole = env.trait_def(tid).is_some_and(|d| d.hole);
-        match t {
-            Self::Bottom | Self::Scheme(_) => Ok(true),
-            Self::Any => Ok(false),
-            Self::TVar(tv) => match tv.binding() {
-                Some(b) => Self::trait_may_hold(tid, env, &b),
-                None => Ok(true),
-            },
-            Self::Set(ts) if !is_hole => {
-                if env
-                    .trait_def(tid)
-                    .is_some_and(|d| d.self_beyond_receiver(env).is_some())
-                {
-                    return Ok(false);
-                }
-                let pmark = memo_provisional_mark();
-                for m in ts.iter() {
-                    if !Self::trait_may_hold(tid, env, m)? {
-                        memo_invalidate_provisional_since(pmark);
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            }
-            Self::Set(ts) => {
-                let mut ctor: Option<Type> = None;
-                let mut has_open = false;
-                for m in ts.iter() {
-                    let mut m = m;
-                    while let Self::Settled(s) = m {
-                        m = &s.typ;
-                    }
-                    match m {
-                        Self::Bottom => continue,
-                        Self::TVar(tv) if tv.binding().is_none() => {
-                            has_open = true;
-                            continue;
-                        }
-                        Self::Scheme(_) => {
-                            has_open = true;
-                            continue;
-                        }
-                        _ => (),
-                    }
-                    let c = if m.holes() > 0 {
-                        m.clone()
-                    } else if let Self::App(c, _) = m {
-                        (**c).clone()
-                    } else if let Some((c, _)) = Self::app_split(m, env)? {
-                        c
-                    } else if matches!(m, Self::Rigid(_))
-                        && Self::trait_holds(tid, env, m)?
-                    {
-                        m.clone()
-                    } else {
-                        return Ok(false);
-                    };
-                    match &ctor {
-                        None => ctor = Some(c),
-                        Some(prev) => {
-                            let same = strictly_identical(prev, &c)
-                                || (!prev.has_free()
-                                    && !c.has_free()
-                                    && prev.decided_holds(env, &c)?
-                                    && c.decided_holds(env, prev)?);
-                            if !same && !prev.has_free() && !c.has_free() {
-                                return Ok(false);
-                            }
-                        }
-                    }
-                }
-                match ctor {
-                    Some(c) => Self::trait_may_hold(tid, env, &c),
-                    None => Ok(has_open),
-                }
-            }
-            Self::Ref(tr) => match env.trait_of_ref(tr) {
-                Some(o) => Ok(env.trait_extends(o, tid)),
-                None if is_hole => Ok(may_find_impl(env, tid, t)),
-                None => {
-                    let key = (tid, sub::identity(env, t));
-                    if ASKED.with_borrow(|a| a.contains(&key)) {
-                        memo_mark_pos_cycle();
-                        return Ok(true);
-                    }
-                    let _asking = Asking::push(&ASKED, key);
-                    let e = t.lookup_ref(env)?;
-                    if e == *t {
-                        return Ok(may_find_impl(env, tid, t));
-                    }
-                    Self::trait_may_hold(tid, env, &e)
-                }
-            },
-            t => {
-                if may_find_impl(env, tid, t) {
-                    return Ok(true);
-                }
-                if !is_hole {
-                    let u = unfold(t);
-                    if !u.is_empty()
-                        && env
-                            .trait_def(tid)
-                            .is_none_or(|d| d.self_beyond_receiver(env).is_none())
-                    {
-                        let pmark = memo_provisional_mark();
-                        for m in u.iter() {
-                            if !Self::trait_may_hold(tid, env, m)? {
-                                memo_invalidate_provisional_since(pmark);
-                                return Ok(false);
-                            }
-                        }
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            }
-        }
+        ensure_sufficient(|| Self::trait_holds_in(tid, env, t, true))
     }
 
     /// Whether `t` contains `Any`, an open cell, or a non-atomic primitive
@@ -1193,7 +1051,7 @@ impl Type {
                 Some(o) => Ok(env.trait_extends(o, tid)),
                 None if is_hole => Ok(env.find_impl(tid, c)?.is_some()),
                 None => {
-                    let cacheable = !c.has_free();
+                    let cacheable = !c.has_free() && !super::bounds::in_unifying_open();
                     let id = sub::identity(env, c);
                     let mkey = (tid, true, id);
                     if cacheable && let Some(ans) = memo_get(mkey) {
@@ -1249,6 +1107,7 @@ impl Type {
                 let members = Self::dispatch_members_of(env, tid, c)?;
                 if Self::dispatch_collision(env, &members).is_some()
                     || Self::dispatch_crossing(env, &members)?.is_some()
+                    || (members.len() > 1 && members.iter().any(|m| m.holds_fn(env)))
                 {
                     return Ok(false);
                 }
@@ -1277,7 +1136,7 @@ impl Type {
             | Self::Variant(..)
             | Self::ByRef(..)
             | Self::Abstract { .. } => {
-                let cacheable = !c.has_free();
+                let cacheable = !c.has_free() && !super::bounds::in_unifying_open();
                 let mkey = (tid, true, sub::identity(env, c));
                 if cacheable && let Some(ans) = memo_get(mkey) {
                     return Ok(ans);
@@ -1342,13 +1201,13 @@ impl Type {
         }
     }
 
-    fn trait_holds_inner(tid: TraitId, env: &Env, t: &Self) -> Result<bool> {
+    fn trait_holds_in(tid: TraitId, env: &Env, t: &Self, may_fit: bool) -> Result<bool> {
         let mut t = t;
         while let Self::Settled(s) = t {
             t = &s.typ;
         }
+        let may_fit = may_fit && t.has_free();
         // Eq, Ord and Display have a structural default for every type
-
         match CoreTrait::of_id(tid) {
             Some(CoreTrait::Display) => return Ok(true),
             Some(CoreTrait::Ord) => return Self::core_cmp_trait_holds(tid, env, t, true),
@@ -1356,47 +1215,41 @@ impl Type {
             _ => (),
         }
         let is_hole = env.trait_def(tid).is_some_and(|d| d.hole);
-        // a union implements a trait when every member does, unless a method
-        // takes `self` beyond the receiver, which dispatch never narrows
-        let by_member = Self::trait_dispatches_by_member(env, tid, t)?;
-        if by_member
-            && env.trait_def(tid).is_some_and(|d| d.self_beyond_receiver(env).is_some())
-        {
-            return Ok(false);
-        }
-        // CR claude for claude: [bug/medium] Older than this review's range. The check
-        // accepts a trait method over a union with a member that is, or holds, a
-        // function, and the build refuses it: with `impl Show for fn(q: i64) -> i64`
-        // and `impl Show for null`, `Show::show(v)` over `v: [fn(q: i64) -> i64, null]`
-        // checks and then fails with `can't match on Fn type`. An array, a struct or a
-        // variant holding the function does the same, directly or through `'c: Show |x:
-        // 'c|`; references, abstract types, errors, maps and lists are fine. The
-        // members are asked whether two collide or cross, not whether the select the
-        // dispatch builds may test each. Refuse it here where there is more than one
-        // member and one `holds_fn`, and have the refusal name the select that works:
-        // `select v { null as _ => .., f => Show::show(f) }`. probe:
-        // design/review-2026-12-21/repro/rev1221g-04.gx (rev1221g-04)
-        // nor when its dispatch, which tests each member, can't tell two
-        // apart or gives a value of two to the one the union puts first; each
-        // member is asked once, however many names reach it
-        if by_member && !is_hole {
-            let members = Self::dispatch_members_of(env, tid, t)?;
-            if Self::dispatch_collision(env, &members).is_some()
-                || Self::dispatch_crossing(env, &members)?.is_some()
+        if !may_fit {
+            // a union implements a trait when every member does, unless a method
+            // takes `self` beyond the receiver, which dispatch never narrows
+            let by_member = Self::trait_dispatches_by_member(env, tid, t)?;
+            if by_member
+                && env
+                    .trait_def(tid)
+                    .is_some_and(|d| d.self_beyond_receiver(env).is_some())
             {
                 return Ok(false);
             }
-            let pmark = memo_provisional_mark();
-            for m in members.iter() {
-                if !Self::trait_holds(tid, env, m)? {
-                    memo_invalidate_provisional_since(pmark);
+            // nor when its dispatch, which tests each member, can't tell two
+            // apart, gives a value of two to the one the union puts first, or
+            // must match a member that is or holds a function; each member is
+            // asked once, however many names reach it
+            if by_member && !is_hole {
+                let members = Self::dispatch_members_of(env, tid, t)?;
+                if Self::dispatch_collision(env, &members).is_some()
+                    || Self::dispatch_crossing(env, &members)?.is_some()
+                    || (members.len() > 1 && members.iter().any(|m| m.holds_fn(env)))
+                {
                     return Ok(false);
                 }
+                let pmark = memo_provisional_mark();
+                for m in members.iter() {
+                    if !Self::trait_holds_in(tid, env, m, false)? {
+                        memo_invalidate_provisional_since(pmark);
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
             }
-            return Ok(true);
         }
         let asked = |t: &Type, f: &dyn Fn() -> Result<bool>| {
-            let cacheable = !t.has_free();
+            let cacheable = !t.has_free() && !super::bounds::in_unifying_open();
             let id = sub::identity(env, t);
             let mkey = (tid, false, id);
             if cacheable && let Some(ans) = memo_get(mkey) {
@@ -1437,7 +1290,7 @@ impl Type {
                 Ok(false)
             }
             Self::TVar(tv) => match tv.binding() {
-                Some(b) => Self::trait_holds(tid, env, &b),
+                Some(b) => Self::trait_holds_in(tid, env, &b, may_fit),
                 None => Ok(true),
             },
             Self::Set(ts) if is_hole => {
@@ -1529,7 +1382,7 @@ impl Type {
                     } else if let Some((c, _)) = Self::app_split(m, env)? {
                         c
                     } else if matches!(m, Type::Rigid(_))
-                        && Self::trait_holds(tid, env, m)?
+                        && Self::trait_holds_in(tid, env, m, false)?
                     {
                         m.clone()
                     } else {
@@ -1543,51 +1396,70 @@ impl Type {
                                     && !c.has_free()
                                     && prev.decided_holds(env, &c)?
                                     && c.decided_holds(env, prev)?);
-                            if !same {
+                            if !same && !(may_fit && (prev.has_free() || c.has_free())) {
                                 return Ok(false);
                             }
                         }
                     }
                 }
                 match ctor {
-                    Some(c) => Self::trait_holds(tid, env, &c),
+                    Some(c) => Self::trait_holds_in(tid, env, &c, may_fit),
                     None => Ok(has_open),
                 }
             }
             Self::Set(ts) => {
+                if env
+                    .trait_def(tid)
+                    .is_some_and(|d| d.self_beyond_receiver(env).is_some())
+                {
+                    return Ok(false);
+                }
                 let pmark = memo_provisional_mark();
                 for m in ts.iter() {
-                    if !Self::trait_holds(tid, env, m)? {
+                    if !Self::trait_holds_in(tid, env, m, may_fit)? {
                         memo_invalidate_provisional_since(pmark);
                         return Ok(false);
                     }
                 }
                 Ok(true)
             }
-            Self::Primitive(p) if p.len() > 1 => {
-                if is_hole {
-                    return Ok(false);
-                }
-                for m in p.iter() {
-                    if env.find_impl(tid, &Self::Primitive(m.into()))?.is_none() {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            }
+            Self::Primitive(p) if p.len() > 1 => Ok(false),
             Self::Ref(tr) => match env.trait_of_ref(tr) {
                 Some(o) => Ok(env.trait_extends(o, tid)),
                 // A constructor trait's reference is matched by name,
                 // never expanded.
-                None if env.trait_def(tid).is_some_and(|d| d.hole) => {
-                    Ok(env.find_impl(tid, t)?.is_some())
-                }
-                None => {
+                None if is_hole => Ok(find_impl_in(env, tid, t, may_fit)?.is_some()),
+                None => asked(t, &|| {
                     let e = t.lookup_ref(env)?;
-                    asked(t, &|| Self::trait_holds(tid, env, &e))
-                }
+                    if e == *t {
+                        return Ok(find_impl_in(env, tid, t, may_fit)?.is_some());
+                    }
+                    Self::trait_holds_in(tid, env, &e, may_fit)
+                }),
             },
-            t => asked(t, &|| Ok(find_impl(env, tid, t)?.is_some())),
+            t => asked(t, &|| {
+                if find_impl_in(env, tid, t, may_fit)?.is_some() {
+                    return Ok(true);
+                }
+                if may_fit && !is_hole {
+                    let u = unfold(t);
+                    if !u.is_empty()
+                        && env
+                            .trait_def(tid)
+                            .is_none_or(|d| d.self_beyond_receiver(env).is_none())
+                    {
+                        let pmark = memo_provisional_mark();
+                        for m in u.iter() {
+                            if !Self::trait_holds_in(tid, env, m, true)? {
+                                memo_invalidate_provisional_since(pmark);
+                                return Ok(false);
+                            }
+                        }
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }),
         }
     }
 
@@ -1663,6 +1535,15 @@ pub(crate) fn find_impl(
     trait_id: TraitId,
     t: &Type,
 ) -> Result<Option<Arc<ImplDef>>> {
+    find_impl_in(env, trait_id, t, false)
+}
+
+fn find_impl_in(
+    env: &Env,
+    trait_id: TraitId,
+    t: &Type,
+    may_fit: bool,
+) -> Result<Option<Arc<ImplDef>>> {
     let _memo = MemoGuard::enter();
     let mut t = t;
     while let Type::Settled(s) = t {
@@ -1673,20 +1554,22 @@ pub(crate) fn find_impl(
     // that fit it would each commit a guess; a declared (rigid) cell is a
     // constant, which takes the impl's bounds as a body's call hands a
     // declared variable a bound it needs, so each call checks them.
-
-    if t.has_free() {
+    let free = t.has_free();
+    if free && !may_fit {
         return Ok(None);
     }
-    let key = sub::identity(env, t);
-    let trying = TRYING.with_borrow(|s| {
-        s.iter()
-            .rev()
-            .find(|(id, k, _)| *id == trait_id && *k == key)
-            .map(|(.., im)| im.clone())
-    });
-    if trying.is_some() {
-        memo_mark_pos_cycle();
-        return Ok(trying);
+    let key = (!free).then(|| sub::identity(env, t));
+    if let Some(key) = key {
+        let trying = TRYING.with_borrow(|s| {
+            s.iter()
+                .rev()
+                .find(|(id, k, _)| *id == trait_id && *k == key)
+                .map(|(.., im)| im.clone())
+        });
+        if trying.is_some() {
+            memo_mark_pos_cycle();
+            return Ok(trying);
+        }
     }
     let wanted = t.with_deref(|t| t.and_then(Type::resolved_abstract));
     for im in list.iter().filter(|im| !env.impl_hidden(im)) {
@@ -1702,9 +1585,12 @@ pub(crate) fn find_impl(
             } else {
                 im.target.reset_tvars()
             };
-            let fits = {
-                let _trying = Asking::push(&TRYING, (trait_id, key, im.clone()));
-                super::bounds::unifies(env, &[(&head, t)])
+            let fits = match key {
+                Some(key) => {
+                    let _trying = Asking::push(&TRYING, (trait_id, key, im.clone()));
+                    super::bounds::unifies(env, &[(&head, t)])
+                }
+                None => super::bounds::unifies(env, &[(&head, t)]),
             };
             if graphix_dbg_bind() {
                 eprintln!("FIND-IMPL head={head:?} t={t:?} fits={fits}");
@@ -1720,34 +1606,4 @@ pub(crate) fn find_impl(
         eprintln!("FIND-IMPL none for {t:?}");
     }
     Ok(None)
-}
-
-fn may_find_impl(env: &Env, trait_id: TraitId, t: &Type) -> bool {
-    let mut t = t;
-    while let Type::Settled(s) = t {
-        t = &s.typ;
-    }
-    let Some(list) = env.impls_all(trait_id) else { return false };
-    let wanted = t.with_deref(|t| t.and_then(Type::resolved_abstract));
-    for im in list.iter().filter(|im| !env.impl_hidden(im)) {
-        if let (Some(a), Some(b)) = (im.target.resolved_abstract(), wanted)
-            && a != b
-        {
-            continue;
-        }
-        let pmark = memo_provisional_mark();
-        let fits = super::bounds::scoped(|| {
-            let head = if im.params.is_empty() {
-                im.target.clone()
-            } else {
-                im.target.reset_tvars()
-            };
-            super::bounds::unifies(env, &[(&head, t)])
-        });
-        if fits {
-            return true;
-        }
-        memo_invalidate_provisional_since(pmark);
-    }
-    false
 }

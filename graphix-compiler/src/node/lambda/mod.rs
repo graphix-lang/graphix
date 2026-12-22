@@ -6,11 +6,11 @@ mod table;
 mod test;
 
 pub(super) use def::enclosing_tvars;
+pub(crate) use def::{AnnotationKind, BodyCompile, Held, body_annotation};
 pub use def::{
     Around, BodyShare, BodyShared, DefBody, DefKind, DefOrigin, DefShare, DefSource,
     LambdaDef, ParamCalls, SourceData,
 };
-pub(crate) use def::{BodyCompile, Held, body_annotation};
 pub(super) use gate::{has_declared_tvar, open_outer_capture, record_trait_ref};
 pub(crate) use instance::{BuiltInLambda, fit_callee, loop_callback, same_parameters};
 pub use instance::{GXLambda, SelfCall};

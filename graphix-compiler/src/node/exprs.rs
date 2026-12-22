@@ -841,12 +841,13 @@ impl Never {
             .map(|e| compiler::compile_sink(ctx, flags, e.clone(), scope, top_id))
             .collect::<Result<Box<[_]>>>()?;
         let typ = match typ {
-            Some(t) => {
-                let t = t.scope_refs_only(&scope.lexical);
-                crate::warn_later_block_names(ctx, flags, &t)?;
-                let t = t.rewrite_trait_args(&ctx.env)?;
-                lambda::body_annotation(ctx, &t, &scope.lexical)
-            }
+            Some(t) => lambda::body_annotation(
+                ctx,
+                flags,
+                t,
+                &scope.lexical,
+                lambda::AnnotationKind::Value,
+            )?,
             None => Type::Bottom,
         };
         Ok(Self::with(spec, typ, n))

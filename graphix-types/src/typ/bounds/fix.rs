@@ -1420,12 +1420,16 @@ impl Solving {
         for v in &avs {
             self.fix(env, v)?;
         }
-        let (a, union) = (deep(a), deep(b));
+        let a_ref = match self.unifying && !self.unifying_open.is_empty() {
+            true => a.clone(),
+            false => deep(a),
+        };
+        let union = deep(b);
         let n = self.held.len();
         self.resolving = true;
-        let r = self.constrain(env, &a, &union);
+        let r = self.constrain(env, &a_ref, &union);
         self.resolving = false;
-        r.map_err(|e| decided_before(env, e, &a, b, fixed))?;
+        r.map_err(|e| decided_before(env, e, &a_ref, b, fixed))?;
         Ok(self.held.len() == n)
     }
 
@@ -1494,6 +1498,22 @@ impl Solving {
             }
             false => r.clone(),
         };
+        if self.unifying && matches!(r, Type::Bottom) {
+            let forced_bottom = v.cell_above().iter().any(|c| match c {
+                Type::Bottom => true,
+                Type::Settled(s) => matches!(s.typ, Type::Bottom),
+                Type::TVar(u) => {
+                    !self.unifying_open.contains(&u.cell_addr())
+                        && matches!(shallow(c), Type::Bottom)
+                }
+                _ => false,
+            });
+            if !forced_bottom && !self.unifying_open.contains(&v.cell_addr()) {
+                let addr = v.cell_addr();
+                self.unifying_open.push(addr);
+                super::UnifyingOpenGuard::push_one(addr);
+            }
+        }
         v.try_write(|c| c.set_binding(Some(bound)));
         if !matches!(r, Type::Bottom) {
             for i in 0..uses(v).len() {
@@ -1912,21 +1932,6 @@ impl Solving {
                         bail!("{} refuses {t}: {why}", named(p))
                     }
                 }
-                // CR claude for claude: [bug/low] What is left of rev1221f-01: a
-                // wrapper is still refused where the impl's bound is `Concrete` and the
-                // argument is under a constructor. With `impl<'e: Concrete> Show for
-                // Array<'e>`, `let f = |x| g([[x]]); f("a")` says `Array<'_> does not
-                // implement Show`, and so does `'z: Concrete |x: 'z| g([(x, 1)])`;
-                // `g([["a"]])` checks. Of 19 kinds of bound over 11 shapes it is the
-                // only one that differs from the call written out. The scratch solver
-                // of `may_find_impl` and `find_impl` settles the variable to ⊥, and
-                // `concrete_holds` refuses a ⊥ inside. Skipping `concrete_holds`
-                // whenever `unifying` is not the fix: it accepts both, but
-                // `Show::show([[]])`, whose part really is undecided, then passes the
-                // check and fails the build. The question has to be asked of the type
-                // before the scratch solver settles it, where `concrete_holds` admits
-                // an open part. probes: design/review-2026-12-21/repro/rev1221g-02.gx,
-                // rev1221g-02-declared.gx (rev1221g-02)
                 Type::Bound(Bound::Concrete) => {
                     if let Some(why) = t.map_key_failure(env, Open::Benign) {
                         return Err(why.as_map_key());
@@ -1936,7 +1941,7 @@ impl Solving {
                             .not_data(env, &[], [t, t])
                             .unwrap_or_else(|| t.no_data()));
                     }
-                    if !t.concrete_holds(env) {
+                    if !t.concrete_holds_except(env, &self.unifying_open) {
                         bail!(
                             "the type {t} must be fully known here, an operation reads it \
                              to know what to make, and nothing decides a part of it: \

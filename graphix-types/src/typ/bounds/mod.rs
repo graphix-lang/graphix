@@ -77,6 +77,43 @@ thread_local! {
     static SITE: RefCell<Option<Made>> = const { RefCell::new(None) };
     /// Whether [`BOUND_BY_OLD`] counts for a build ([`Build`]) or a check.
     static BUILDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Cell addresses that an enclosing [`unifies`] defaulted to `Bottom`
+    /// only because they were unconstrained open placeholders.
+    static UNIFYING_OPEN: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Whether an enclosing [`unifies`] probe is judging with defaulted-open
+/// placeholder cells (so trait memos must not cache answers derived under them).
+#[inline]
+pub(in crate::typ) fn in_unifying_open() -> bool {
+    UNIFYING_OPEN.with_borrow(|v| !v.is_empty())
+}
+
+#[inline]
+pub(super) fn unifying_open_has(addr: usize) -> bool {
+    UNIFYING_OPEN.with_borrow(|v| v.contains(&addr))
+}
+
+pub(super) struct UnifyingOpenGuard(usize);
+
+impl UnifyingOpenGuard {
+    pub(super) fn enter() -> Self {
+        Self(UNIFYING_OPEN.with_borrow(Vec::len))
+    }
+
+    pub(super) fn push_one(addr: usize) {
+        UNIFYING_OPEN.with_borrow_mut(|v| {
+            if !v.contains(&addr) {
+                v.push(addr);
+            }
+        });
+    }
+}
+
+impl Drop for UnifyingOpenGuard {
+    fn drop(&mut self) {
+        UNIFYING_OPEN.with_borrow_mut(|v| v.truncate(self.0));
+    }
 }
 
 /// Whether a cell arena is active on this thread (`Check`, `in_task`, or `scoped`).
@@ -1006,6 +1043,10 @@ pub struct Solving {
     /// Isolated unification probe ([`unifies`]): skip type-directed `Bottom`
     /// refusals on open cells while still enforcing all predicates and held choices.
     unifying: bool,
+    /// Open placeholder cells defaulted to `Bottom` by this [`unifies`] probe
+    /// (never forced to `Bottom` by an upper bound); `Concrete` treats them as
+    /// still open so literal `Bottom` (e.g. `[]`) is still refused.
+    unifying_open: SmallVec<[usize; 4]>,
     /// `(cell_addr, use)` currently being watched (cycle guard for [`Self::apply`]).
     watching: SmallVec<[(usize, Use); 4]>,
     /// Cached whether a typedef's own body contains a defaulted label (`?#`).
@@ -2454,6 +2495,7 @@ impl Solving {
             after,
             asked,
             unifying: _,
+            unifying_open: _,
             watching: _,
             def_default_label: _,
             mutable_cells,

@@ -673,17 +673,13 @@ impl PatternNode {
     ) -> Result<Self> {
         let (explicit, type_predicate, head_for_check) = match &spec.type_predicate {
             Some(t) => {
-                let t = t.scope_refs_only(&scope.lexical);
-                crate::warn_later_block_names(ctx, flags, &t)?;
-                t.refuse_quantified_fns(&ctx.env)?;
-                if let Some(name) = t.trait_as_type(&ctx.env) {
-                    bail!(
-                        "trait {name} used as a type: a trait is a bound — write it as \
-                         a parameter's type (`fn(x: {name})`) or a quantifier's \
-                         (`fn<'a: {name}>`)"
-                    )
-                }
-                let t = super::lambda::body_annotation(ctx, &t, &scope.lexical);
+                let t = super::lambda::body_annotation(
+                    ctx,
+                    flags,
+                    t,
+                    &scope.lexical,
+                    super::lambda::AnnotationKind::Predicate,
+                )?;
                 let resolved = t.lookup_ref(&ctx.env)?;
                 t.seed_refs(&ctx.env);
                 (true, t, resolved)

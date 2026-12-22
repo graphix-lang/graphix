@@ -448,20 +448,16 @@ impl Catch {
         c: &Arc<expr::CatchExpr>,
     ) -> Result<(Node, Scope)> {
         let written = match &c.constraint {
-            Some(t) => {
-                let t = t.scope_refs_only(&scope.lexical);
-                crate::warn_later_block_names(ctx, flags, &t)?;
-                t.refuse_quantified_fns(&ctx.env).at(&spec)?;
-                if let Some(name) = t.trait_as_type(&ctx.env) {
-                    bailat!(
-                        spec,
-                        "trait {name} used as a type: a trait is a bound — write it as \
-                         a parameter's type (`fn(x: {name})`) or a quantifier's \
-                         (`fn<'a: {name}>`)"
-                    )
-                }
-                Some(super::lambda::body_annotation(ctx, &t, &scope.lexical))
-            }
+            Some(t) => Some(
+                super::lambda::body_annotation(
+                    ctx,
+                    flags,
+                    t,
+                    &scope.lexical,
+                    super::lambda::AnnotationKind::Predicate,
+                )
+                .at(&spec)?,
+            ),
             None => None,
         };
         let catch_scope = scope.append_place("ca", &spec, None);
