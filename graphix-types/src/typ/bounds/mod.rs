@@ -1043,9 +1043,6 @@ pub struct Solving {
     /// (`deriving`, `unifying`, `Check::begin_elaboration`, and cycle re-checks
     /// in [`Self::fix`]).
     check_defaulted_labels: bool,
-    /// `SchemeGraphId`s to leave uninstantiated during the active
-    /// `instantiate` call (shared free schemes from an enclosing definition).
-    keep_schemes: SmallVec<[SchemeGraphId; 2]>,
     /// The labels the derived instance's call leaves out, whose defaults it
     /// passes.
     leaves: SmallVec<[ArcStr; 1]>,
@@ -1981,11 +1978,81 @@ fn takes(t: &Type, v: &TVar) -> bool {
     false
 }
 
+fn expand_ref_body(env: Option<&Env>, t: &Type) -> Option<(super::TypeDefId, Type)> {
+    let Type::Ref(tr) = t else { return None };
+    match env {
+        Some(env) => (!t.is_trait_ref(env)).then(|| t.lookup_ref_probe(env)).flatten(),
+        None => tr.expand_resolved(),
+    }
+}
+
+/// Visit each top-level union member of `t`, stepping through bound cells,
+/// `Type::Set`, filled `Type::App`, and non-trait typedef aliases. Memoizes
+/// expanded `Type::Ref` applications across the walk so DAGs of parameterized
+/// named unions stay linear.
+pub(super) fn for_each_head_member(
+    env: Option<&Env>,
+    t: &Type,
+    f: &mut impl FnMut(&Type) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    fn go(
+        env: Option<&Env>,
+        t: &Type,
+        seen_refs: &mut TypeSeen,
+        active_defs: &mut SmallVec<[super::TypeDefId; 4]>,
+        f: &mut impl FnMut(&Type) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        ensure_sufficient(|| {
+            let s = shallow(t);
+            match &s {
+                Type::Set(ms) => {
+                    for m in ms.iter() {
+                        go(env, m, seen_refs, active_defs, f)?;
+                    }
+                    ControlFlow::Continue(())
+                }
+                Type::App(c, x) => match Type::app_filled(c, x) {
+                    Some(filled) => go(env, &filled, seen_refs, active_defs, f),
+                    None => f(&s),
+                },
+                Type::Ref(_) => {
+                    if !seen_refs.insert(s.clone()) {
+                        return ControlFlow::Continue(());
+                    }
+                    match expand_ref_body(env, &s) {
+                        Some((key, body)) if !active_defs.contains(&key) => {
+                            active_defs.push(key);
+                            let r = go(env, &body, seen_refs, active_defs, f);
+                            active_defs.pop();
+                            r
+                        }
+                        _ => f(&s),
+                    }
+                }
+                _ => f(&s),
+            }
+        })
+    }
+    let mut seen_refs = TypeSeen::new();
+    let mut active_defs = SmallVec::new();
+    go(env, t, &mut seen_refs, &mut active_defs, f)
+}
+
 /// Push every open cell that flows into `v` (its `lower` bounds and cross-depth
 /// `feeders`, plus `from` provenance when `include_from`). With `interior`,
 /// collects open cells nested inside constructors in `lower`; otherwise only
-/// direct head-level open cells.
+/// direct head-level open cells (including top-level union members).
 pub(super) fn inflow_cells(
+    v: &TVar,
+    interior: bool,
+    include_from: bool,
+    out: &mut SmallVec<[TVar; 4]>,
+) {
+    inflow_cells_in(None, v, interior, include_from, out)
+}
+
+pub(super) fn inflow_cells_in(
+    env: Option<&Env>,
     v: &TVar,
     interior: bool,
     include_from: bool,
@@ -2005,9 +2072,15 @@ pub(super) fn inflow_cells(
         }
     } else {
         for l in lower.iter() {
-            if let Some(u) = open(&shallow(l)) {
-                out.push(u.clone());
+            if l.is_tvar_free() {
+                continue;
             }
+            let _ = for_each_head_member(env, l, &mut |m| {
+                if let Some(u) = open(m) {
+                    out.push(u.clone());
+                }
+                ControlFlow::Continue(())
+            });
         }
     }
     for f in feeders.into_iter().chain(from) {
@@ -2183,6 +2256,10 @@ pub fn standing_whole(t: &Type) -> Type {
 /// Whether anything says what `v` is: it is bound, or something that is
 /// no undecided cell flows into it.
 fn decided(v: &TVar) -> bool {
+    decided_in(None, v)
+}
+
+fn decided_in(env: Option<&Env>, v: &TVar) -> bool {
     if v.is_bound() {
         return true;
     }
@@ -2190,25 +2267,29 @@ fn decided(v: &TVar) -> bool {
     let mut work: SmallVec<[TVar; 8]> = SmallVec::from_iter([v.clone()]);
     seen.insert(v.cell_addr());
     while let Some(v) = work.pop() {
+        let mut push_or_decided = |l: &Type| -> bool {
+            for_each_head_member(env, l, &mut |m| match open(m) {
+                Some(u) if quantified(u) => ControlFlow::Break(()),
+                Some(u) => {
+                    if seen.insert(u.cell_addr()) {
+                        work.push(u.clone());
+                    }
+                    ControlFlow::Continue(())
+                }
+                None if matches!(m, Type::Bottom) => ControlFlow::Continue(()),
+                None => ControlFlow::Break(()),
+            })
+            .is_break()
+        };
         if v.is_bound() {
-            let s = shallow(&Type::TVar(v));
-            match open(&s) {
-                Some(u) if quantified(u) => return true,
-                Some(u) if seen.insert(u.cell_addr()) => work.push(u.clone()),
-                Some(_) => (),
-                None if matches!(s, Type::Bottom) => (),
-                None => return true,
+            if push_or_decided(&Type::TVar(v)) {
+                return true;
             }
             continue;
         }
         for l in v.cell_lower().iter() {
-            let s = shallow(l);
-            match open(&s) {
-                Some(u) if quantified(u) => return true,
-                Some(u) if seen.insert(u.cell_addr()) => work.push(u.clone()),
-                Some(_) => (),
-                None if matches!(s, Type::Bottom) => (),
-                None => return true,
+            if push_or_decided(l) {
+                return true;
             }
         }
         for u in feeders(&v) {
@@ -2519,7 +2600,6 @@ impl Solving {
             through: _,
             deriving: _,
             check_defaulted_labels: _,
-            keep_schemes: _,
             leaves: _,
             signature: _,
             judged,

@@ -637,6 +637,7 @@
 1	soak-dec22a/00_body_annotation_quantified_fn.gx
 1	soak-dec22c/00_callback_throws_defaulted_label.gx
 5	soak-dec22c/01_mono_reuse_generic_capture.gx
+2	soak-dec23a/00_union_open_member_singleton_instance.gx
 0	soak-jul2026/01_clone_rebind_typedef_panic.gx
 1	soak-jul2026/02_slice_taint_placeholder_error.gx
 1	soak-jul2026/03_dead_dollar_stmt_kernel_abort.gx

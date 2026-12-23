@@ -519,22 +519,6 @@ impl Solving {
         self.instantiate_into(t, above, at, &mut LPooled::take())
     }
 
-    /// [`Self::instantiate`], leaving any `Type::Scheme` whose graph id is in
-    /// `keep` uninstantiated (used when `f` and `g` in `relate_fn` share free
-    /// scheme variables from an enclosing definition).
-    pub(super) fn instantiate_keeping_schemes(
-        &mut self,
-        t: &Type,
-        above: u32,
-        at: Level,
-        keep: SmallVec<[SchemeGraphId; 2]>,
-    ) -> Type {
-        let prev = std::mem::replace(&mut self.keep_schemes, keep);
-        let out = self.instantiate(t, above, at);
-        self.keep_schemes = prev;
-        out
-    }
-
     /// The cell `held`, which a definition's name was given when its
     /// value was compiled, is `value`, the value's type now it is checked:
     /// a read of a generic name is compiled as a cell its instance flows
@@ -1098,7 +1082,6 @@ impl Solving {
             at: Level,
             scheming: bool,
             closing: Option<&'a AHashSet<usize>>,
-            keep_schemes: &'a [SchemeGraphId],
             copies: &'a mut AHashMap<usize, TVar>,
             schemes: &'a mut SchemeRemapMap,
             made: &'a mut SmallVec<[(TVar, TVar); 4]>,
@@ -1116,9 +1099,6 @@ impl Solving {
             ensure_sufficient(|| match t {
                 Type::Local(idx) if *idx & crate::typ::RIGID_LOCAL_BIT == 0 => {
                     let g = w.cur_graph?;
-                    if w.keep_schemes.contains(&g.id()) {
-                        return None;
-                    }
                     let sr = SchemeRef::of(g, *idx);
                     Some(Type::TVar(instantiate_scheme_slot(
                         &sr,
@@ -1131,9 +1111,6 @@ impl Solving {
                     )))
                 }
                 Type::Scheme(sr) => {
-                    if w.keep_schemes.contains(&sr.graph.id()) {
-                        return None;
-                    }
                     if w.scheming {
                         SchemeGraph::resolve_specialize(sr, w.copies, w.schemes)
                     } else {
@@ -1197,7 +1174,6 @@ impl Solving {
             at,
             scheming,
             closing,
-            keep_schemes: &self.keep_schemes,
             copies,
             schemes,
             made: &mut made,

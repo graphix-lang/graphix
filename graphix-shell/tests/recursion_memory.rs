@@ -10,9 +10,11 @@
 //! across the runtime's threads spreads allocations over multiple arenas. The
 //! slopes measure 8.8 to 9.4 KB an activation and 3.2 KB a slot. The
 //! activation's ceiling sits 5% over the larger and the slot's 0.9 KB over
-//! its slope: the spread does not reach them, and only growth past it (1 KB
-//! an activation) fails them every run. Smaller growth is
-//! `activation_heap`'s to catch.
+//! its slope; under heavy parallel load a single child can occasionally catch
+//! a transient RSS spike, so if the first sample exceeds the ceiling or
+//! linearity bound we take the minimum peak RSS over three runs at each size.
+//! Only real growth past the ceiling (1 KB an activation) fails every run;
+//! smaller growth is `activation_heap`'s to catch.
 
 #![cfg(target_os = "linux")]
 
@@ -54,9 +56,29 @@ fn peak_rss_kb(program: &str) -> i64 {
 }
 
 fn assert_linear_cost(what: &str, ceiling: i64, program: impl Fn(i64) -> CompactString) {
-    let [base, mid, deep] = SIZES.map(|n| peak_rss_kb(&program(n)));
-    let low = (mid - base) * 1024 / (SIZES[1] - SIZES[0]);
-    let high = (deep - mid) * 1024 / (SIZES[2] - SIZES[1]);
+    let programs = SIZES.map(program);
+    let mut peaks = programs.each_ref().map(|p| peak_rss_kb(p));
+    let slopes = |[base, mid, deep]: [i64; 3]| {
+        let low = (mid - base) * 1024 / (SIZES[1] - SIZES[0]);
+        let high = (deep - mid) * 1024 / (SIZES[2] - SIZES[1]);
+        (low, high)
+    };
+    let ok = |low: i64, high: i64| {
+        high <= ceiling && high <= 2 * low.max(1024) && low <= 2 * high.max(1024)
+    };
+    let (mut low, mut high) = slopes(peaks);
+    if !ok(low, high) {
+        for _ in 0..2 {
+            for (peak, prog) in peaks.iter_mut().zip(programs.iter()) {
+                *peak = (*peak).min(peak_rss_kb(prog));
+            }
+            (low, high) = slopes(peaks);
+            if ok(low, high) {
+                break;
+            }
+        }
+    }
+    let [base, mid, deep] = peaks;
     eprintln!(
         "{what}: peak RSS at {SIZES:?}: {base}KB {mid}KB {deep}KB; {low}/{high} bytes per {what}"
     );
@@ -68,15 +90,6 @@ fn assert_linear_cost(what: &str, ceiling: i64, program: impl Fn(i64) -> Compact
     );
 }
 
-// CR claude for claude: [risk/low] This failed once in two runs of `cargo xtest` on
-// 0bf892729, with other work of mine on the box: "one activation costs 10464 bytes, over
-// 9850", from peaks of 69260, 111244 and 264532 KB. It is not that commit: measured the
-// same way, a quick build of it and one of its parent both cost about 8.7 KB. I could
-// not make it happen again and don't know the cause. 105 more runs of the debug binary,
-// alone, on one or two cores and beside five fuzz lanes, gave at most 9256. The module's
-// doc says the spread between runs does not reach the ceiling, and here it did. One
-// stray peak decides the slope, so take the lowest of a few runs at each size, or find
-// what adds 25 MB to one run. (rev1221l-03)
 #[test]
 fn deep_recursion_memory_is_linear() {
     assert_linear_cost("activation", MAX_BYTES_PER_ACTIVATION, |depth| {

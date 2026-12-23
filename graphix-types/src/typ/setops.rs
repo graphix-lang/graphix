@@ -3,8 +3,8 @@ use crate::{
     env::Env,
     stack::ensure_sufficient,
     typ::{
-        Bound, Kept, Lazy, NodeKey, NodePairs, PinnedKeySet, PinnedNodeSet, RefHist,
-        RefPair, SchemeRef, TVar, Type, TypeRef,
+        Bound, FnType, Kept, Lazy, NodeKey, NodePairs, PinnedKeySet, PinnedNodeSet,
+        RefHist, RefPair, SchemeRef, TVar, Type, TypeRef,
         mismatch::AmbiguousMember,
         rigid::QuantVar,
         tvar::{Level, StandingEnds, cell_writes},
@@ -516,6 +516,11 @@ pub(super) fn strictly_same_unordered(a: &[Type], b: &[Type]) -> bool {
 /// function type too: one signature's variables are its own.
 pub fn strictly_identical(t0: &Type, t1: &Type) -> bool {
     Identity::new(Pairing::Strict, &mut NodePairs::default()).same(t0, t1)
+}
+
+/// [`strictly_identical`] for two [`FnType`]s without wrapping them in [`Type::Fn`].
+pub(crate) fn fn_strictly_identical(f0: &FnType, f1: &FnType) -> bool {
+    Identity::new(Pairing::Strict, &mut NodePairs::default()).same_fn(f0, f1)
 }
 
 /// [`one_type`] with a union's members but its open cells read in order:
@@ -1391,77 +1396,77 @@ impl<'a> Identity<'a> {
             (Type::Variant(tg0, a, _), Type::Variant(tg1, b, _)) => {
                 tg0 == tg1 && self.all(a, b)
             }
-            (Type::Fn(f0), Type::Fn(f1)) => {
-                let outer = !self.pairing.is_strict() && self.pairs.is_none();
-                if outer {
-                    self.pairs = Some(SmallVec::new());
-                    self.fn_quants = Some((SmallVec::new(), SmallVec::new()));
-                }
-                let saved_q = self.fn_quants.as_mut().map(|(q0, q1)| {
-                    let lens = (q0.len(), q1.len());
-                    f0.each_quantifier_var(|_, qv| match qv {
-                        QuantVar::Cell(tv) => {
-                            if let Some(open) = tv.open_cell() {
-                                q0.push(open.cell_addr());
-                            }
-                        }
-                        QuantVar::Scheme(sr) => q0.push(sr.slot_addr()),
-                    });
-                    f1.each_quantifier_var(|_, qv| match qv {
-                        QuantVar::Cell(tv) => {
-                            if let Some(open) = tv.open_cell() {
-                                q1.push(open.cell_addr());
-                            }
-                        }
-                        QuantVar::Scheme(sr) => q1.push(sr.slot_addr()),
-                    });
-                    lens
-                });
-                let by_name = matches!(self.pairing, Pairing::ByName);
-                let r = f0.args.len() == f1.args.len()
-                    && f0.quantifiers.len() == f1.quantifiers.len()
-                    && (!by_name || f0.quantifiers == f1.quantifiers)
-                    && f0.args.iter().zip(f1.args.iter()).all(|(a, b)| {
-                        a.kind.same_shape(&b.kind)
-                            && self.same(&a.typ, &b.typ)
-                            && match (a.kind.default(), b.kind.default()) {
-                                (Some(da), Some(db)) => {
-                                    self.same(da.of(&a.typ), db.of(&b.typ))
-                                }
-                                _ => true,
-                            }
-                    })
-                    && match (&f0.vargs, &f1.vargs) {
-                        (None, None) => true,
-                        (Some(a), Some(b)) => self.same(a, b),
-                        _ => false,
-                    }
-                    && self.same(&f0.rtype, &f1.rtype)
-                    && f0.bounds.len() == f1.bounds.len()
-                    && f0
-                        .bounds
-                        .iter()
-                        .zip(f1.bounds.iter())
-                        .all(|((n0, b0), (n1, b1))| n0 == n1 && self.same(b0, b1))
-                    && {
-                        let prev = mem::replace(&mut self.in_throws, true);
-                        let ok = self.same(&f0.throws, &f1.throws);
-                        self.in_throws = prev;
-                        ok
-                    };
-                if let (Some((l0, l1)), Some((q0, q1))) = (saved_q, &mut self.fn_quants) {
-                    q0.truncate(l0);
-                    q1.truncate(l1);
-                }
-                if outer {
-                    self.fn_quants = None;
-                    self.pairs = None;
-                    self.found_in_fn.clear();
-                }
-                r
-            }
+            (Type::Fn(f0), Type::Fn(f1)) => self.same_fn(f0, f1),
             _ => false,
         }
+    }
+
+    fn same_fn(&mut self, f0: &FnType, f1: &FnType) -> bool {
+        let outer = !self.pairing.is_strict() && self.pairs.is_none();
+        if outer {
+            self.pairs = Some(SmallVec::new());
+            self.fn_quants = Some((SmallVec::new(), SmallVec::new()));
+        }
+        let saved_q = self.fn_quants.as_mut().map(|(q0, q1)| {
+            let lens = (q0.len(), q1.len());
+            f0.each_quantifier_var(|_, qv| match qv {
+                QuantVar::Cell(tv) => {
+                    if let Some(open) = tv.open_cell() {
+                        q0.push(open.cell_addr());
+                    }
+                }
+                QuantVar::Scheme(sr) => q0.push(sr.slot_addr()),
+            });
+            f1.each_quantifier_var(|_, qv| match qv {
+                QuantVar::Cell(tv) => {
+                    if let Some(open) = tv.open_cell() {
+                        q1.push(open.cell_addr());
+                    }
+                }
+                QuantVar::Scheme(sr) => q1.push(sr.slot_addr()),
+            });
+            lens
+        });
+        let by_name = matches!(self.pairing, Pairing::ByName);
+        let r = f0.args.len() == f1.args.len()
+            && f0.quantifiers.len() == f1.quantifiers.len()
+            && (!by_name || f0.quantifiers == f1.quantifiers)
+            && f0.args.iter().zip(f1.args.iter()).all(|(a, b)| {
+                a.kind.same_shape(&b.kind)
+                    && self.same(&a.typ, &b.typ)
+                    && match (a.kind.default(), b.kind.default()) {
+                        (Some(da), Some(db)) => self.same(da.of(&a.typ), db.of(&b.typ)),
+                        _ => true,
+                    }
+            })
+            && match (&f0.vargs, &f1.vargs) {
+                (None, None) => true,
+                (Some(a), Some(b)) => self.same(a, b),
+                _ => false,
+            }
+            && self.same(&f0.rtype, &f1.rtype)
+            && f0.bounds.len() == f1.bounds.len()
+            && f0
+                .bounds
+                .iter()
+                .zip(f1.bounds.iter())
+                .all(|((n0, b0), (n1, b1))| n0 == n1 && self.same(b0, b1))
+            && {
+                let prev = mem::replace(&mut self.in_throws, true);
+                let ok = self.same(&f0.throws, &f1.throws);
+                self.in_throws = prev;
+                ok
+            };
+        if let (Some((l0, l1)), Some((q0, q1))) = (saved_q, &mut self.fn_quants) {
+            q0.truncate(l0);
+            q1.truncate(l1);
+        }
+        if outer {
+            self.fn_quants = None;
+            self.pairs = None;
+            self.found_in_fn.clear();
+        }
+        r
     }
 }
 

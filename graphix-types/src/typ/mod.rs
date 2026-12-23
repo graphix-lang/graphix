@@ -962,6 +962,17 @@ impl TypeRef {
         }
     }
 
+    /// Expand an already-resolved non-trait typedef reference without consulting `env`.
+    pub(crate) fn expand_resolved(&self) -> Option<(TypeDefId, Type)> {
+        let def = self.resolved()?;
+        let key = def.def_key();
+        if def.plain_body {
+            return Some((key, def.typ.clone()));
+        }
+        let known = def.bindings(&self.params)?;
+        Some((key, def.typ.replace_tvars(&known)))
+    }
+
     /// The trait the cell holds: a bound resolved once, where its name
     /// was visible.
     pub(crate) fn trait_id(&self) -> Option<TraitId> {

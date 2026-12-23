@@ -17,9 +17,11 @@ use crate::{
     stack::ensure_sufficient,
     typ::{
         AbstractId, Bound, FnArgType, FnType, PinnedKeySet, PinnedNodeSet, PrintFlag,
-        RigidGroup, RigidId, SchemeGraphId, TVar, TraitId, Type,
+        RigidGroup, RigidId, TVar, TraitId, Type,
         mismatch::TypeMismatch,
-        setops::{WALK_PAIRS, strictly_identical, union_identical},
+        setops::{
+            WALK_PAIRS, fn_strictly_identical, strictly_identical, union_identical,
+        },
         sub::{self, FnPolicy, SubErr, SubMode, SubResult},
         tvar::{AtLevel, Fresh, Level, ShortName},
     },
@@ -1602,59 +1604,13 @@ impl Solving {
     }
 }
 
-// CR claude for claude: [structure/low] One condition in `relate_fn` does the work of
-// this walk, `Solving::keep_schemes`, `instantiate_keeping_schemes` and the two
-// checks in the copy walk, about 100 lines: do not copy `f` when it and `g` are one
-// type (`strictly_identical`). Outside its own unit test I only saw this code reached
-// with both sides the same type. With that condition in its place, about 8,200
-// programs written by hand, from tables or at random keep their verdicts, and the
-// graphix-types tests and the `interp` tests of graphix-tests pass. Some rule is
-// needed here: 17 of those programs, a function that goes through a `let mut` of a
-// wider type (often a nullable one) and back, are refused without one. Keep the
-// equality test in `Solving::fix` too: no program needs it once this is in, but it
-// makes nested function state cheaper to check. If a program does need two different
-// signatures of one graph, add it as the test. probe:
-// design/review-2026-12-21/repro/rev1221l-01.gx (rev1221l-01)
-fn collect_fn_scheme_graphs(f: &FnType, out: &mut SmallVec<[SchemeGraphId; 2]>) {
-    fn go(t: &Type, out: &mut SmallVec<[SchemeGraphId; 2]>, seen: &mut PinnedNodeSet) {
-        if !t.has_scheme() {
-            return;
-        }
-        match t {
-            Type::Scheme(sr) => {
-                let id = sr.graph.id();
-                if !out.contains(&id) {
-                    out.push(id);
-                }
-            }
-            Type::TVar(tv) => {
-                if seen.insert_id(tv.cell_addr())
-                    && let Some(b) = tv.binding()
-                {
-                    go(&b, out, seen);
-                }
-            }
-            Type::Settled(s) => {
-                if seen.visit_node(t) {
-                    go(&s.typ, out, seen);
-                }
-            }
-            _ if !seen.visit_part(t) => (),
-            _ => ensure_sufficient(|| t.for_each_child(&mut |c| go(c, out, seen))),
-        }
-    }
-    let mut seen = PinnedNodeSet::new();
-    for a in f.args.iter() {
-        go(&a.typ, out, &mut seen);
-        if let Some(d) = a.kind.own_default() {
-            go(d, out, &mut seen);
-        }
-    }
-    if let Some(v) = &f.vargs {
-        go(v, out, &mut seen);
-    }
-    go(&f.rtype, out, &mut seen);
-    go(&f.throws, out, &mut seen);
+fn fn_has_scheme(f: &FnType) -> bool {
+    f.args
+        .iter()
+        .any(|a| a.typ.has_scheme() || a.kind.own_default().is_some_and(Type::has_scheme))
+        || f.vargs.as_ref().is_some_and(Type::has_scheme)
+        || f.rtype.has_scheme()
+        || f.throws.has_scheme()
 }
 
 impl SubMode for Solving {
@@ -2280,42 +2236,20 @@ impl SubMode for Solving {
     fn relate_fn(&mut self, env: &Env, f: &FnType, g: &FnType) -> SubResult {
         self.made_by_calls(f);
         let f_inst;
-        let f = if !self.signature && !self.decl_sig {
+        let f = if !self.signature
+            && !self.decl_sig
+            && fn_has_scheme(f)
+            && !fn_strictly_identical(f, g)
+        {
             let ft_ty = Type::Fn(TypArc::new(f.clone()));
-            if ft_ty.has_scheme() {
-                let mut keep: SmallVec<[SchemeGraphId; 2]> = SmallVec::new();
-                collect_fn_scheme_graphs(g, &mut keep);
-                let instantiate = if keep.is_empty() {
-                    true
-                } else {
-                    let mut f_graphs: SmallVec<[SchemeGraphId; 2]> = SmallVec::new();
-                    collect_fn_scheme_graphs(f, &mut f_graphs);
-                    f_graphs.iter().any(|id| !keep.contains(id))
-                };
-                if instantiate {
-                    let cur = crate::typ::tvar::current_level();
-                    let at = if cur.is_generic() { Level::TOP } else { cur };
-                    let inst = match keep.is_empty() {
-                        true => self.instantiate(&ft_ty, Level::GENERIC.depth() - 1, at),
-                        false => self.instantiate_keeping_schemes(
-                            &ft_ty,
-                            Level::GENERIC.depth() - 1,
-                            at,
-                            keep,
-                        ),
-                    };
-                    match inst {
-                        Type::Fn(ref inst) => {
-                            f_inst = inst.clone();
-                            &*f_inst
-                        }
-                        _ => f,
-                    }
-                } else {
-                    f
+            let cur = crate::typ::tvar::current_level();
+            let at = if cur.is_generic() { Level::TOP } else { cur };
+            match self.instantiate(&ft_ty, Level::GENERIC.depth() - 1, at) {
+                Type::Fn(ref inst) => {
+                    f_inst = inst.clone();
+                    &*f_inst
                 }
-            } else {
-                f
+                _ => f,
             }
         } else {
             f

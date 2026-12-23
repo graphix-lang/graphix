@@ -1457,17 +1457,8 @@ fn inflow_walks_follow_feeders_for_negative_open_and_fed_by_any() {
     );
 }
 
-// CR claude for claude: [test-gap/medium] This test passes with the whole fix it was
-// written for turned off, both `keep_schemes` and the equality test in `Solving::fix`.
-// `generic_mut_lambda_cycle_through_generic_call` in graphix-tests passes with either
-// one off and fails only with both off. So the part in `relate_fn` can be undone with
-// all the graphix-types tests and the `interp` tests of graphix-tests passing, and a
-// function kept in a nullable `let mut` is then refused with "i64 does not contain i64".
-// Add the probe as a `run!` test: it fails without that part. Then make this test fail
-// without it, or take it out. probe: design/review-2026-12-21/repro/rev1221l-01.gx
-// (rev1221l-02)
 #[test]
-fn relate_fn_preserves_shared_enclosing_scheme_vars() {
+fn relate_fn_skips_instantiating_identical_scheme() {
     use crate::{TypArc, typ::SchemeGraph};
     crate::typ::bounds::scoped(|| {
         let (env, _) = typed(&[], "null");
@@ -1477,23 +1468,28 @@ fn relate_fn_preserves_shared_enclosing_scheme_vars() {
         let (pr, tr) = var_at("r", 1);
         s.track(&px);
         s.track(&pr);
-        s.constrain(&env, &parsed(&env, "i64"), &tx).unwrap();
         s.constrain(&env, &tx, &tr).unwrap();
-        let pair_open = over(
-            &env,
-            "(fn(x: 'x) -> 'r, fn(x: 'x) -> ['r, null])",
-            &[("x", &tx), ("r", &tr)],
-        );
-        s.generalize(&env, &pair_open, 0, mark).unwrap();
-        let sealed = SchemeGraph::seal_closing(&pair_open, Some(0));
-        let Type::Tuple(parts) = &sealed.typ else { panic!("expected tuple") };
-        let (f_sealed, g_sealed) = (&parts[0], &parts[1]);
+        let f_open = over(&env, "fn(x: 'x) -> 'r", &[("x", &tx), ("r", &tr)]);
+        s.generalize(&env, &f_open, 0, mark).unwrap();
+        let sealed = SchemeGraph::seal_closing(&f_open, Some(0));
+        let f_sealed = &sealed.typ;
         let f_clone = match f_sealed {
             Type::Fn(ft) => Type::Fn(TypArc::new((**ft).clone())),
             _ => panic!("expected fn"),
         };
+        let cells_before = s.cells.len();
         s.constrain(&env, f_sealed, &f_clone).unwrap();
-        s.constrain(&env, f_sealed, g_sealed).unwrap();
+        assert_eq!(
+            s.cells.len(),
+            cells_before,
+            "relating a sealed fn signature to an identical copy must not instantiate it"
+        );
+        let target = parsed(&env, "fn(x: i64) -> i64");
+        s.constrain(&env, f_sealed, &target).unwrap();
+        assert!(
+            s.cells.len() > cells_before,
+            "relating a sealed fn signature to a distinct target must instantiate it"
+        );
         s.finish(&env).unwrap();
     });
 }

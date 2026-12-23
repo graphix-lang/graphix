@@ -20508,3 +20508,93 @@ run!(
     is(Value::Null);
     FuseExpect::None
 );
+
+run!(
+    union_open_member_singleton_without_select,
+    r#"{
+    let f = |x: [i64, 'a]| -> [i64, 'a] x;
+    f(1) * 1
+}"#,
+    is(Value::I64(1))
+);
+
+run!(
+    union_open_member_singleton_instance_via_select,
+    r#"{
+    let mut step = 0;
+    step <- {
+        let tm_f = |tm_x: i64| select {
+            let f = |x: [i64, 'a]| -> [i64, 'a] x;
+            f(1)
+        } {
+            n if n < 12 => n * 1,
+            _ => never()
+        };
+        tm_f(0)
+    };
+    select step { 1 | 2 | 3 => step, _ => never() }
+}"#,
+    is(Value::I64(1))
+);
+
+run!(
+    typedef_union_open_member_singleton_instance,
+    r#"{
+    type U<'a> = [i64, 'a];
+    let mut step = 0;
+    step <- {
+        let tm_f = |tm_x: i64| {
+            let f = |x: U<'a>| -> U<'a> x;
+            let x = f(1);
+            x + x
+        };
+        tm_f(0)
+    };
+    select step { 1 | 2 | 3 => step, _ => never() }
+}"#,
+    is(Value::I64(2))
+);
+
+run!(
+    union_bottom_single_lower_bound_singleton,
+    r#"{
+    let f = |x: [i64, 'a]| -> [i64, 'a] x;
+    let x = f(1);
+    let _ = select x { 1 => 1, _ => 0 };
+    x + x
+}"#,
+    is(Value::I64(2))
+);
+
+run!(
+    union_duplicate_bound_member_singleton,
+    r#"{
+    let g = |x: [i64, 'a], y: 'a| -> [i64, 'a] x;
+    let x = g(1, 2);
+    x + x
+}"#,
+    is(Value::I64(2))
+);
+
+run!(
+    union_two_distinct_numeric_members_still_refused,
+    r#"{
+    let g = |x: [i64, 'a], y: 'a| -> [i64, 'a] x;
+    let x = g(1, 2.0);
+    x + x
+}"#,
+    refused("cannot compute with [i64, f64]");
+    FuseExpect::None
+);
+
+run!(
+    union_all_undecided_reads_type_waits_for_demand,
+    r#"{
+    type Pair<'a, 'b> = ['a, 'b];
+    let f = |x: 'a, y: 'b| -> Pair<'a, 'b> x;
+    let g = |w| w + w;
+    let r: i64 = g(f(str::parse("1")$, never()));
+    r
+}"#,
+    is(Value::I64(2))
+);

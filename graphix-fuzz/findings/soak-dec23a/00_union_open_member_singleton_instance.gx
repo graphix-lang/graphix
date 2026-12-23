@@ -1,0 +1,22 @@
+// A union lower bound `[i64, 'a]` with an undecided open member `'a` must
+// flatten into `i64` plus `open_below('a)` when fixing a `Singleton` cell so
+// `--check` (where an outer `select` fixes `'a := _` first) and
+// `bounds::instance` (which derives `tm_f` without that outer `select`) agree.
+// Found by dec23a (ryouko).
+{
+    let mut step = 0;
+    step <- {
+        let tm_f = |tm_x: i64| select {
+            let f = |x: [i64, 'a]| -> [i64, 'a] x;
+            f(1)
+        } {
+            n if n < 12 => n * 1,
+            _ => never()
+        };
+        tm_f(0)
+    };
+    select step {
+        1 | 2 | 3 => step,
+        _ => never()
+    }
+}

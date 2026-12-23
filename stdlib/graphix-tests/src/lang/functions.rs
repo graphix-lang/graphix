@@ -4163,6 +4163,25 @@ run!(
     FuseExpect::None
 );
 
+// Same cycle routed through a wider nullable mutable binding and back via
+// select exercises `relate_fn` seeing a sealed signature related to itself.
+run!(
+    generic_mut_lambda_nullable_cycle_through_generic_call,
+    r#"{
+        let make = |start| {
+            let mut f = |x| (start, x);
+            let mut h = null;
+            h <- any(once(f), null);
+            f <- select h { null as _ => never(), g => g };
+            f
+        };
+        let go = |n: i64| make("a")(n);
+        go(1)
+    }"#,
+    prints("[\"a\", i64:1]");
+    FuseExpect::None
+);
+
 // Siblings that reach one ordered queuefn wrapper keep their serial
 // order when the fields, arguments or operands would fork.
 const ORDERED_SIBLINGS_STAY_SERIAL: &str = r#"
