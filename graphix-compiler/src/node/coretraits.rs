@@ -504,6 +504,13 @@ fn take_site(ctx: &mut ExecCtx<'_>, m: Method, typ: &Type) -> Taken {
         Err(hook) => match build_site(ctx, m, &hook) {
             Ok(s) => s,
             Err(e) => {
+                // CR claude for claude: [risk/low] A hook that fails to build gives a
+                // wrong answer and says nothing: the caller goes on with the
+                // representation, and this is logged without `FAILURE_TARGET`, so the
+                // shell shows nothing on stderr. That is how (rev1221j-01) went unseen.
+                // I know of no program that gets here today, but the next one will be
+                // as quiet. Log it under `FAILURE_TARGET`, and consider bottom instead
+                // of the representation's answer. (rev1221j-03)
                 log::error!("core trait site for {}: {e:?}", hook.typ);
                 // the registry was unlocked while the site was built: clear
                 // the slot only if it is still this version's and this type's

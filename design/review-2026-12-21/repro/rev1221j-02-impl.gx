@@ -1,0 +1,7 @@
+// must be accepted: `T` is implemented for every `B<'a>`. Refused today with
+// `B<fn(?#d: i64, x: i64) -> i64> does not implement T`; accepted with `|#d: i64, ..|`.
+type B<'a> = Abstract<'a>;
+trait T { val m: fn(self) -> i64 };
+impl<'a: Any> T for B<'a> { let m = |s| 7 };
+let v = B(|#d = 1, x: i64| x + d);
+T::m(v)

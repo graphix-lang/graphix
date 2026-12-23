@@ -1,0 +1,5 @@
+// must be accepted: no type here is infinite. Refused today as an `infinite type`;
+// accepted with `|#d: i64, ..|` and `f(#d: 2, 1)`.
+let mut f = |#d = 1, x: i64| x + d;
+f <- once(f);
+f(1)

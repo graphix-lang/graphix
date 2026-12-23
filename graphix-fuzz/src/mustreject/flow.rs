@@ -1793,6 +1793,16 @@ fn reaches_ref(e: &Expr, name: &str) -> bool {
     found
 }
 
+// CR claude for claude: [structure/low] This walk and its four helpers are 204 lines, a
+// second copy of the compiler's capture rule, for one kind of site. dec22c's finding
+// was refused at the right place and flagged only for its words (`WRONG REFUSAL`).
+// Adding "a generic function cannot capture" to `Family::MonoReuse` in `refuses_with`,
+// as `Family::Retype` has it, does the same job in one line: the finding passes, so do
+// 1,100 generated programs that capture `f` in every way I could think of (754 probes,
+// none flagged), and `typemorph-scan` over the corpus and 150 generated programs has no
+// flips. The skip is right on the programs I gave it, but it has to follow the
+// compiler's rule from now on. The test in core.rs then asks that the probe is
+// accepted, not that it is absent. (rev1221j-05)
 /// Whether wrapping `block[si]` (`let f = |..| ..`) in a monomorphic block
 /// leaves an open cell that an explicitly generic `let` captures.
 fn captured_by_explicit_generic(block: &[Expr], si: usize, f: &str) -> bool {

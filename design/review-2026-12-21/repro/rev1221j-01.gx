@@ -1,0 +1,17 @@
+// must print `true 1 HOOK 5`. With `Check::begin` in place of
+// `Check::begin_elaboration` in `SynthCall::build` (as before 283f71678) it
+// prints `false 2 B(..) error:..`: the four impls are passed over, silently.
+type B<'a> = Abstract<'a>;
+impl<'a: Any> Eq for B<'a> { let eq = |a, b| true };
+impl<'a: Any> Ord for B<'a> { let cmp = |a, b| `Equal };
+impl<'a: Any> Display for B<'a> { let fmt = |b| "HOOK" };
+impl<'a: Any> Cast for B<'a> {
+    let to_value = |b| 5;
+    let from_value = |v| error(`InvalidCast("no"))
+};
+let v = B(|#d = 1, x: i64| x + d);
+let w = B(|#d = 1, x: i64| x - d);
+let a: Any = v;
+let b: Any = w;
+println("[v == w] [map::len({a => 1, b => 2})] [v] [cast<i64>(a)]");
+sys::exit(sys::time::after_idle(duration:200.ms, 0))

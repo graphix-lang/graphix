@@ -256,6 +256,19 @@ impl SynthCall {
             }
         };
         let mut call = Self { site, args };
+        // CR claude for claude: [test-gap/medium] `begin_elaboration` here fixes a
+        // wrong answer that no test covers and the commit doesn't mention. Before
+        // 283f71678 a core trait's hook for a value holding a function with a defaulted
+        // label failed this check, and the runtime then used the representation: `v ==
+        // w` over `B(|#d = 1, x: i64| ..)` with `impl<'a: Any> Eq for B<'a>` was false
+        // where the impl says true, two keys its `Ord` calls equal were two map
+        // entries, and its `Display` and `Cast` were passed over. With `Check::begin`
+        // back here, in `lower_over_operands`, `Bind`, `Lambda::check_alone` and
+        // `Select`, and `allow_known_defaults` back to `self.deriving`, all together,
+        // the 819 graphix-types tests and the 7,912 `interp` tests of graphix-tests
+        // pass: only the one in `CallSite::typecheck0` is tested. Pin the four hooks.
+        // For the other places I found no program that needs them. probe:
+        // design/review-2026-12-21/repro/rev1221j-01.gx (rev1221j-01)
         // a call the build or the runtime makes is checked as a program's is
         let checked = {
             let mut check = crate::typ::bounds::Check::begin_elaboration();
