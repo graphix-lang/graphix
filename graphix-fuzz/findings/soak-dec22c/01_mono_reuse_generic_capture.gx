@@ -1,6 +1,7 @@
-// `mono_reuse` must skip `let f` when an explicitly generic `let` (`k`)
-// captures `f`, since making `f` monomorphic leaves an undecided cell that
-// triggers the generic-capture rule before `f`'s conflicting uses are reached.
+// When `mono_reuse` wraps `let f` in a monomorphic block and an explicitly
+// generic `let` (`k`) captures `f`, the compiler refuses the undecided capture
+// under the generic-capture rule before `f`'s conflicting uses are reached,
+// which `Family::MonoReuse` accepts in `refuses_with`.
 // Found by dec22c (ryouko).
 {
     let f = |a| {

@@ -171,11 +171,15 @@ pub(crate) fn made(t: &Type) -> bool {
 /// asks of two types ([`Type::check_contains`], [`Type::contains`]) is
 /// asked of the solver.
 pub fn begin() {
-    begin_with(false);
+    begin_with(true);
 }
 
-fn begin_with(elaborating: bool) {
-    ACTIVE.set(Some(Solving { places: true, elaborating, ..Solving::default() }));
+fn begin_with(check_defaulted_labels: bool) {
+    ACTIVE.set(Some(Solving {
+        places: true,
+        check_defaulted_labels,
+        ..Solving::default()
+    }));
     if !BUILDING.get() {
         BOUND_BY_OLD.set(Some(0))
     }
@@ -191,23 +195,24 @@ pub struct Check {
 
 impl Check {
     pub fn begin() -> Self {
-        Self::begin_inner(false)
-    }
-
-    /// Begin a build/elaboration check over already-checked types: when no
-    /// check is active, starts one with `elaborating` set so already-checked
-    /// defaulted-label function types (such as a callback's `throws`) are not
-    /// re-rejected as user-written higher-order optional-default types. When a
-    /// check is already active, joins it unchanged.
-    pub fn begin_elaboration() -> Self {
         Self::begin_inner(true)
     }
 
-    fn begin_inner(elaborating: bool) -> Self {
+    /// Begin a build/elaboration check over already-checked types: when no
+    /// check is active, starts one with `check_defaulted_labels: false` so
+    /// already-checked defaulted-label function types (such as a callback's
+    /// `throws` or a core trait hook's arguments) are not re-rejected as
+    /// user-written higher-order optional-default types. When a check is
+    /// already active, joins it unchanged.
+    pub fn begin_elaboration() -> Self {
+        Self::begin_inner(false)
+    }
+
+    fn begin_inner(check_defaulted_labels: bool) -> Self {
         let begins = !active();
         let arena = (begins && !arena::active()).then(|| FrameGuard::enter(false));
         if begins {
-            begin_with(elaborating)
+            begin_with(check_defaulted_labels)
         }
         Check { began: begins, _arena: arena }
     }
@@ -1029,13 +1034,15 @@ pub struct Solving {
     /// variable is to fit: one met again among its own bounds adds none.
     through: SmallVec<[usize; 4]>,
     /// An instance's signature is met with its definition's ([`instance`]):
-    /// skips `made`/unused-type refusals and relaxes already-checked higher-order
-    /// default-label guards, resolving any ambiguous union witness left in `held`.
+    /// skips `made`/unused-type refusals and resolves any ambiguous union
+    /// witness left in `held`.
     deriving: bool,
-    /// A build/elaboration check ([`Check::begin_elaboration`]) over already-checked
-    /// types: relaxes higher-order default-label guards when relating already-checked
-    /// types without relaxing `compared`, `type_directed`, or held-choice checks.
-    elaborating: bool,
+    /// Refuse passing a function with a defaulted label (`?#`) through a
+    /// function type keeping that label optional. Set for user-input checks
+    /// ([`Check::begin`], [`fits`]); off for internal structural relations
+    /// (`deriving`, `unifying`, `Check::begin_elaboration`, and cycle re-checks
+    /// in [`Self::fix`]).
+    check_defaulted_labels: bool,
     /// The labels the derived instance's call leaves out, whose defaults it
     /// passes.
     leaves: SmallVec<[ArcStr; 1]>,
@@ -2508,7 +2515,7 @@ impl Solving {
             sunk: _,
             through: _,
             deriving: _,
-            elaborating: _,
+            check_defaulted_labels: _,
             leaves: _,
             signature: _,
             judged,

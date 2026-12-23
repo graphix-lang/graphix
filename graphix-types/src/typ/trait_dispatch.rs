@@ -245,9 +245,9 @@ fn unfold(t: &Type) -> SmallVec<[Type; 8]> {
     unfold_in(t, &mut memo, false)
 }
 
-/// [`unfold`], also splitting open cells and scheme variables by their
-/// non-empty lower bounds when checking whether a polymorphic composite
-/// may still implement a trait by member.
+/// [`unfold`], also splitting scheme variables by their non-empty lower
+/// bounds when checking whether a polymorphic composite may still implement
+/// a trait by member.
 fn unfold_open(t: &Type) -> SmallVec<[Type; 8]> {
     let mut memo = PinnedNodeMap::new();
     unfold_in(t, &mut memo, true)
@@ -265,35 +265,6 @@ fn unfold_in(
     fn push_unique(out: &mut SmallVec<[Type; 8]>, m: Type) {
         if !out.iter().any(|o| strictly_identical(o, &m)) {
             out.push(m);
-        }
-    }
-    fn follow_lowers_of(
-        t: &Type,
-        addr: usize,
-        lowers: &[Type],
-        memo: &mut PinnedNodeMap<SmallVec<[Type; 8]>>,
-        active: &mut SmallVec<[usize; 8]>,
-        out: &mut SmallVec<[Type; 8]>,
-    ) {
-        if active.contains(&addr) || lowers.is_empty() {
-            push_unique(out, t.clone());
-            return;
-        }
-        active.push(addr);
-        let mut got: SmallVec<[Type; 8]> = SmallVec::new();
-        for l in lowers {
-            if !matches!(l, Type::Bottom) {
-                position(l, memo, true, active, &mut got);
-            }
-        }
-        active.pop();
-        if got.is_empty() {
-            push_unique(out, t.clone());
-        } else {
-            for m in got.iter() {
-                push_unique(out, m.clone());
-            }
-            memo.insert_id(addr, got);
         }
     }
     fn position(
@@ -326,10 +297,6 @@ fn unfold_in(
                             out[start..].iter().cloned().collect();
                         memo.insert_id(addr, got);
                     }
-                    None if follow_lowers => {
-                        let lowers = tv.cell_lower();
-                        follow_lowers_of(t, addr, &lowers, memo, active, out);
-                    }
                     None => push_unique(out, t.clone()),
                 }
             }
@@ -346,7 +313,27 @@ fn unfold_in(
                     }
                     return;
                 }
-                follow_lowers_of(t, addr, &sr.lower(), memo, active, out);
+                let lowers = sr.lower();
+                if active.contains(&addr) || lowers.is_empty() {
+                    push_unique(out, t.clone());
+                    return;
+                }
+                active.push(addr);
+                let mut got: SmallVec<[Type; 8]> = SmallVec::new();
+                for l in lowers.iter() {
+                    if !matches!(l, Type::Bottom) {
+                        position(l, memo, true, active, &mut got);
+                    }
+                }
+                active.pop();
+                if got.is_empty() {
+                    push_unique(out, t.clone());
+                } else {
+                    for m in got.iter() {
+                        push_unique(out, m.clone());
+                    }
+                    memo.insert_id(addr, got);
+                }
             }
             Type::Set(ms) => {
                 ms.iter().for_each(|m| position(m, memo, follow_lowers, active, out))

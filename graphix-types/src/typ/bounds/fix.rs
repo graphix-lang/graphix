@@ -1537,7 +1537,14 @@ impl Solving {
                 let Some(lower) = self.record(u, &held, false) else { continue };
                 self.track(u);
                 self.one_at_every_call(u, &[])?;
-                lower.iter().try_for_each(|l| self.relate(env, l, &r))?
+                let prev = if !fixed_from_bound {
+                    std::mem::replace(&mut self.check_defaulted_labels, false)
+                } else {
+                    self.check_defaulted_labels
+                };
+                let res = lower.iter().try_for_each(|l| self.relate(env, l, &r));
+                self.check_defaulted_labels = prev;
+                res?
             }
         }
         crate::typ::tvar::prove_ground_by_parts(v);
@@ -1559,10 +1566,15 @@ impl Solving {
         // left out: what that cell is now fits here, or no finite type
         // holds both
         if self.fixing.is_empty() {
-            for (from, to) in std::mem::take(&mut self.cycles) {
-                let (from, to) = (Type::TVar(from), Type::TVar(to));
-                self.constrain(env, &deep(&from), &deep(&to)).map_err(|_| infinite())?
-            }
+            let prev = std::mem::replace(&mut self.check_defaulted_labels, false);
+            let res = std::mem::take(&mut self.cycles).into_iter().try_for_each(
+                |(from, to)| {
+                    let (from, to) = (Type::TVar(from), Type::TVar(to));
+                    self.constrain(env, &deep(&from), &deep(&to)).map_err(|_| infinite())
+                },
+            );
+            self.check_defaulted_labels = prev;
+            res?
         }
         if v.cell_above().iter().any(judged) {
             self.judged.push(v.clone())

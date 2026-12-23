@@ -227,21 +227,24 @@ struct HookSite {
     call: SynthCall,
 }
 
-/// The hook of one implementation and a pool of sites bound at one
-/// concrete instantiation; a re-entrant dispatch uses a fresh site. No
-/// hook is the representation.
-struct Candidate {
-    hook: Option<Hook>,
-    pool: Vec<HookSite>,
+/// The resolved hook state for one concrete instantiation of an abstract type.
+enum HookState {
+    /// No implementation applies (structural semantics).
+    None,
+    /// The implementation delegates to the abstract type's representation.
+    Representation,
+    /// A resolved hook with a pool of built call sites.
+    Ready(Hook, Vec<HookSite>),
+    /// Hook lookup or site build failed (already logged under `FAILURE_TARGET`);
+    /// subsequent calls yield bottom rather than falling back to the representation.
+    Failed,
 }
 
 /// The state for one `(trait, AbstractId)` pair, valid while the
-/// trait's implementation list is the one it was resolved against:
-/// per concrete instantiation met, the implementation that applies
-/// (`None` = structural).
+/// trait's implementation list is the one it was resolved against.
 struct SiteEntry {
     version: Version,
-    by_type: SmallVec<[(Type, Option<Candidate>); 1]>,
+    by_type: SmallVec<[(Type, HookState); 1]>,
 }
 
 impl SiteEntry {
@@ -250,24 +253,29 @@ impl SiteEntry {
         match self.by_type.iter().position(|(seen, _)| seen == typ) {
             Some(i) => i,
             None => {
-                let candidate = impl_for(env, m.of(), typ).and_then(|(im, open)| {
-                    match hook_of(env, m, &im, typ, &open) {
-                        Ok(hook) => Some(Candidate { hook, pool: Vec::new() }),
+                let state = match impl_for(env, m.of(), typ) {
+                    None => HookState::None,
+                    Some((im, open)) => match hook_of(env, m, &im, typ, &open) {
+                        Ok(Some(hook)) => HookState::Ready(hook, Vec::new()),
+                        Ok(None) => HookState::Representation,
                         Err(e) => {
-                            log::error!("core trait lookup for {typ}: {e:?}");
-                            None
+                            log::error!(
+                                target: crate::FAILURE_TARGET,
+                                "core trait lookup for {typ}: {e:?}"
+                            );
+                            HookState::Failed
                         }
-                    }
-                });
-                self.by_type.push((typ.clone(), candidate));
+                    },
+                };
+                self.by_type.push((typ.clone(), state));
                 self.by_type.len() - 1
             }
         }
     }
 
-    fn candidate(&mut self, i: usize, typ: &Type) -> Option<&mut Candidate> {
+    fn state_mut(&mut self, i: usize, typ: &Type) -> Option<&mut HookState> {
         match self.by_type.get_mut(i) {
-            Some((seen, c)) if seen == typ => c.as_mut(),
+            Some((seen, s)) if seen == typ => Some(s),
             _ => None,
         }
     }
@@ -452,6 +460,7 @@ struct Loan {
 enum Taken {
     None,
     Representation,
+    Failed,
     Site(Loan),
 }
 
@@ -471,7 +480,7 @@ fn take_site(ctx: &mut ExecCtx<'_>, m: Method, typ: &Type) -> Taken {
             return Taken::Site(loan);
         }
     }
-    let (version, stale, found) = {
+    let (stale, found) = {
         let mut reg = ctx.core_hook_sites.lock();
         let version = Version { impls, generation: reg.generation };
         let stale = match reg.sites.get(&key) {
@@ -483,49 +492,65 @@ fn take_site(ctx: &mut ExecCtx<'_>, m: Method, typ: &Type) -> Taken {
             by_type: SmallVec::new(),
         });
         let slot = entry.slot(&ctx.cx.env, m, typ);
-        let found = entry.candidate(slot, typ).map(|c| match &c.hook {
-            None => None,
-            Some(hook) => Some((slot, c.pool.pop().ok_or_else(|| hook.clone()))),
-        });
-        (version, stale, found)
+        let found = match entry.state_mut(slot, typ) {
+            None | Some(HookState::None) => Taken::None,
+            Some(HookState::Representation) => Taken::Representation,
+            Some(HookState::Failed) => Taken::Failed,
+            Some(HookState::Ready(hook, pool)) => match pool.pop() {
+                Some(site) => Taken::Site(Loan {
+                    key,
+                    version: version.clone(),
+                    slot,
+                    typ: typ.clone(),
+                    site,
+                }),
+                None => {
+                    let hook = hook.clone();
+                    drop(reg);
+                    for (_, s) in stale.into_iter().flat_map(|e| e.by_type) {
+                        if let HookState::Ready(_, pool) = s {
+                            for mut site in pool {
+                                site.call.delete(ctx);
+                            }
+                        }
+                    }
+                    return match build_site(ctx, m, &hook) {
+                        Ok(site) => Taken::Site(Loan {
+                            key,
+                            version,
+                            slot,
+                            typ: typ.clone(),
+                            site,
+                        }),
+                        Err(e) => {
+                            log::error!(
+                                target: crate::FAILURE_TARGET,
+                                "core trait site for {}: {e:?}",
+                                hook.typ
+                            );
+                            if let Some(e) =
+                                ctx.core_hook_sites.lock().sites.get_mut(&key)
+                                && e.version.same(&version)
+                                && let Some(s) = e.state_mut(slot, typ)
+                            {
+                                *s = HookState::Failed;
+                            }
+                            Taken::Failed
+                        }
+                    };
+                }
+            },
+        };
+        (stale, found)
     };
-    for (_, c) in stale.into_iter().flat_map(|e| e.by_type) {
-        for mut s in c.into_iter().flat_map(|c| c.pool) {
-            s.call.delete(ctx);
+    for (_, s) in stale.into_iter().flat_map(|e| e.by_type) {
+        if let HookState::Ready(_, pool) = s {
+            for mut site in pool {
+                site.call.delete(ctx);
+            }
         }
     }
-    let (slot, site) = match found {
-        None => return Taken::None,
-        Some(None) => return Taken::Representation,
-        Some(Some(found)) => found,
-    };
-    let site = match site {
-        Ok(s) => s,
-        Err(hook) => match build_site(ctx, m, &hook) {
-            Ok(s) => s,
-            Err(e) => {
-                // CR claude for claude: [risk/low] A hook that fails to build gives a
-                // wrong answer and says nothing: the caller goes on with the
-                // representation, and this is logged without `FAILURE_TARGET`, so the
-                // shell shows nothing on stderr. That is how (rev1221j-01) went unseen.
-                // I know of no program that gets here today, but the next one will be
-                // as quiet. Log it under `FAILURE_TARGET`, and consider bottom instead
-                // of the representation's answer. (rev1221j-03)
-                log::error!("core trait site for {}: {e:?}", hook.typ);
-                // the registry was unlocked while the site was built: clear
-                // the slot only if it is still this version's and this type's
-                if let Some(e) = ctx.core_hook_sites.lock().sites.get_mut(&key)
-                    && e.version.same(&version)
-                    && let Some((seen, c)) = e.by_type.get_mut(slot)
-                    && seen == typ
-                {
-                    *c = None;
-                }
-                return Taken::None;
-            }
-        },
-    };
-    Taken::Site(Loan { key, version, slot, typ: typ.clone(), site })
+    found
 }
 
 /// Delete the pooled sites `gone` picks, by their trait and abstract type.
@@ -549,9 +574,11 @@ pub(crate) fn drop_sites(
     // a site registered under no boundary ([`call_hook`])
     let boundary = ctx.boundary.take();
     for e in dropped.drain(..) {
-        for (_, c) in e.by_type {
-            for mut s in c.into_iter().flat_map(|c| c.pool) {
-                s.call.delete(ctx)
+        for (_, s) in e.by_type {
+            if let HookState::Ready(_, pool) = s {
+                for mut site in pool {
+                    site.call.delete(ctx)
+                }
             }
         }
     }
@@ -564,17 +591,17 @@ fn return_site(ctx: &mut ExecCtx<'_>, loan: Loan) {
     }
     let rejected = {
         let mut reg = ctx.core_hook_sites.lock();
-        let pool = reg
+        let state = reg
             .sites
             .get_mut(&loan.key)
             .filter(|e| e.version.same(&loan.version))
-            .and_then(|e| e.candidate(loan.slot, &loan.typ));
-        match pool {
-            Some(c) => {
-                c.pool.push(loan.site);
+            .and_then(|e| e.state_mut(loan.slot, &loan.typ));
+        match state {
+            Some(HookState::Ready(_, pool)) => {
+                pool.push(loan.site);
                 None
             }
-            None => Some(loan.site),
+            _ => Some(loan.site),
         }
     };
     if let Some(mut site) = rejected {
@@ -594,6 +621,7 @@ fn call_hook_over(
     let mut loan = match take_site(ctx, m, typ) {
         Taken::None => return Hooked::None,
         Taken::Representation => return Hooked::Representation,
+        Taken::Failed => return Hooked::Ran(None),
         Taken::Site(loan) => loan,
     };
     let s = &mut loan.site;

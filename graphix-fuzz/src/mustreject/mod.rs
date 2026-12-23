@@ -104,7 +104,11 @@ impl Family {
     /// the mutation added) would hide the rule's regression.
     pub fn refuses_with(self, head: &str) -> bool {
         let says: &[&str] = match self {
-            Family::MonoReuse => &["does not contain", "and no value is both"],
+            Family::MonoReuse => &[
+                "does not contain",
+                "and no value is both",
+                "a generic function cannot capture",
+            ],
             Family::RigidVar => &[
                 "unbound",
                 "which the signature does not declare",

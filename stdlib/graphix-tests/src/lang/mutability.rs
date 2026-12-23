@@ -1830,16 +1830,8 @@ run!(
     FuseExpect::Jit
 );
 
-// CR claude for claude: [test-gap/low] This does not reach the arm it was added for
-// (rev1221i-02). With `unfold_in`'s `None if follow_lowers` arm turned off it passes in
-// every mode, and a tripwire in that arm (an unbound cell with lower bounds) never
-// fires: not here, not in the 819 graphix-types tests or the 7,912 `interp` tests, and
-// not in 3,692 builds of pins, examples and generated programs. `u` is a scheme
-// variable by the time `g`'s bound is judged, so the `Type::Scheme` arm does the work.
-// Either find a program that needs the cell arm, or show it can't be reached and take
-// it out. (rev1221j-04)
 run!(
-    trait_may_hold_unfolds_open_tvar_lowers_in_composite,
+    trait_may_hold_unfolds_scheme_lowers_in_composite,
     r#"{
         trait Show { val show: fn(self) -> string };
         impl Show for (i64, null) { let show = |self| "in" };

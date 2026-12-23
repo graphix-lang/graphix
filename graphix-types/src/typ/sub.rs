@@ -48,22 +48,6 @@ impl From<anyhow::Error> for SubErr {
     }
 }
 
-// CR claude for claude: [bug/low] The rule that refuses a defaulted label is still
-// asked of two types the check already has in two more places, and each gives a false
-// message. Both are older than 283f71678. (1) `match_head`, where a trait's impl is
-// looked up: with `impl<'a: Any> T for B<'a>`, `T::m(B(|#d = 1, x: i64| ..))` is
-// refused as "does not implement T", and `Ord` and `Cast` are missed the same way. An
-// array's impl is found, since its parameter is related one way only. (2)
-// `Solving::fix`, where it relates the cells of a cycle: `let mut f = |#d = 1, x: i64|
-// ..; f <- once(f)` is refused as an "infinite type", because `map_err(|_| infinite())`
-// drops the real reason. So is `array::fold(xs, dbg, |acc, x| acc)`. All of them pass
-// with `#d: i64`. I tried relaxing the rule under `self.unifying` and for that one
-// `constrain`: both repros and 14 variants then pass and run, and the graphix-types
-// tests and the `interp` tests of graphix-tests still pass. A flag per place is now
-// four (`deriving`, `elaborating` and these two). The rule is about a written function
-// type, so asking it only where one is written would need none of them. probes:
-// design/review-2026-12-21/repro/rev1221j-02-impl.gx, rev1221j-02-cycle.gx
-// (rev1221j-02)
 /// Policy differences between `Decided` and `Solving` in [`relate_fn_core`].
 pub(crate) enum FnPolicy<'a> {
     Decided,

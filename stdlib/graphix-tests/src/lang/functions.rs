@@ -4084,6 +4084,67 @@ run!(
     FuseExpect::Jit
 );
 
+// Core trait hooks (`Eq`, `Ord`, `Display`, `Cast`) on an abstract value
+// carrying a defaulted-label function must build and dispatch to the impls
+// rather than failing elaboration and falling back to representation semantics.
+run!(
+    defaulted_label_abstract_core_trait_hooks,
+    r#"{
+        type B<'a> = Abstract<'a>;
+        impl<'a: Any> Eq for B<'a> { let eq = |a, b| true };
+        impl<'a: Any> Ord for B<'a> { let cmp = |a, b| `Equal };
+        impl<'a: Any> Display for B<'a> { let fmt = |b| "HOOK" };
+        impl<'a: Any> Cast for B<'a> {
+            let to_value = |b| 5;
+            let from_value = |v| error(`InvalidCast("no"))
+        };
+        let v = B(|#d = 1, x: i64| x + d);
+        let w = B(|#d = 1, x: i64| x - d);
+        let a: Any = v;
+        let b: Any = w;
+        "[v == w] [map::len({a => 1, b => 2})] [v] [cast<i64>(a)$]"
+    }"#,
+    prints("\"true 1 HOOK 5\"");
+    FuseExpect::None
+);
+
+// Generic impl head matching (`match_head`) accepts abstract values carrying
+// defaulted-label functions, both direct lambdas and typedef-annotated bindings.
+run!(
+    defaulted_label_abstract_generic_trait_impl,
+    r#"{
+        type B<'a> = Abstract<'a>;
+        type F = fn(?#k: i64, x: i64) -> i64;
+        trait T { val m: fn(self) -> i64 };
+        impl<'a: Any> T for B<'a> { let m = |s| 7 };
+        let h: F = |#k: i64 = 10, x: i64| x + k;
+        (T::m(B(|#d = 1, x: i64| x + d)), T::m(B(h)))
+    }"#,
+    prints("[i64:7, i64:7]");
+    FuseExpect::Jit
+);
+
+// Solver cycle re-checks and inferred cell fixing do not refuse defaulted-label
+// functions as infinite types or higher-order optional-default writes.
+run!(
+    defaulted_label_cycle_in_mut_bind_and_fold,
+    r#"{
+        let mut f = |#d = 1, x: i64| x + d;
+        f <- once(f);
+        let mut a = |#d = 1, x: i64| x + d;
+        let g = |z: i64| {
+            let mut b = a;
+            b <- a;
+            b
+        };
+        let folded = array::fold([1, 2], |#d = 1, x: i64| x + d, |acc, x| acc);
+        let _ = array::fold([1, 2], dbg, |acc, x| acc);
+        (f(1), g(0)(2), folded(2))
+    }"#,
+    prints("[i64:2, i64:3, i64:3]");
+    FuseExpect::None
+);
+
 // Siblings that reach one ordered queuefn wrapper keep their serial
 // order when the fields, arguments or operands would fork.
 const ORDERED_SIBLINGS_STAY_SERIAL: &str = r#"

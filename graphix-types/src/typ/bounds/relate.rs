@@ -375,15 +375,11 @@ pub(super) fn stands_for(env: &Env, t: &Type) -> Result<Type> {
 /// defaulted labels while amortizing typedef-chain walks to O(1) per def.
 impl Solving {
     fn allow_fast(&mut self, env: &Env, t: &Type) -> bool {
-        self.deriving
-            || self.elaborating
-            || self.decl_sig
-            || !self.has_default_label(env, t)
+        !self.check_defaulted_labels || self.decl_sig || !self.has_default_label(env, t)
     }
 
     fn allow_fast_pair(&mut self, env: &Env, a: &Type, b: &Type) -> bool {
-        self.deriving
-            || self.elaborating
+        !self.check_defaulted_labels
             || self.decl_sig
             || (!self.has_default_label(env, a) && !self.has_default_label(env, b))
     }
@@ -747,9 +743,10 @@ pub fn fits(env: &Env, made: &Type, declared: &Type, outer: Level) -> Result<()>
     };
     match with(|s| fits(s, false)) {
         Some(r) => r,
-        None => {
-            super::scoped(|| fits(&mut isolated(), true).inspect_err(super::freeze_err))
-        }
+        None => super::scoped(|| {
+            let mut s = Solving { check_defaulted_labels: true, ..isolated() };
+            fits(&mut s, true).inspect_err(super::freeze_err)
+        }),
     }
 }
 
@@ -2248,7 +2245,7 @@ impl SubMode for Solving {
         };
         let signature = std::mem::take(&mut self.signature);
         let decl_sig = std::mem::take(&mut self.decl_sig);
-        let allow_known_defaults = self.deriving || self.elaborating;
+        let allow_known_defaults = !self.check_defaulted_labels;
         let leaves = std::mem::take(&mut self.leaves);
         let res = sub::relate_fn_core(
             self,
