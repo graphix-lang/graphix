@@ -1,0 +1,20 @@
+// Needs a forced failure: put `anyhow::bail!("forced")` at the top of `build_site`
+// (graphix-compiler/src/node/coretraits.rs). Without it the first lines are
+// `eq false ne true lt true` and `len 3 get two`. With it they are `eq true ne false
+// lt false` and `len 1 get three`, sort leaves its input as it was, and the select
+// takes the `nine` arm: two values of the type are never told apart.
+type W = Abstract<i64>;
+impl Eq for W { let eq = |a, b| a.0 == b.0 };
+impl Ord for W { let cmp = |a, b| select (a.0 < b.0, a.0 == b.0) { (true, _) => `Less, (_, true) => `Equal, _ => `Greater } };
+impl Display for W { let fmt = |a| "W" };
+impl Cast for W { let to_value = |a| a.0; let from_value = |v| error(`InvalidCast("no")) };
+let m = {W(1) => "one", W(2) => "two", W(3) => "three"};
+println("eq [W(1) == W(2)] ne [W(1) != W(2)] lt [W(1) < W(2)]");
+println("len [map::len(m)] get [m{W(2)}]");
+println("sort [array::sort([W(3), W(1), W(2)])]");
+println("dedup [array::len(array::dedup([W(1), W(2), W(3)]))] max [max(W(1), W(5))]");
+println("uniq [count(uniq(W(1)))]");
+let a: Any = W(7);
+println("cast [cast<i64>(a)] any [a == W(8)]");
+println("select [select W(1) { x if x == W(9) => "nine", _ => "other" }]");
+sys::exit(sys::time::after_idle(duration:200.ms, 0))

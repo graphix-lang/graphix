@@ -1537,6 +1537,14 @@ impl Solving {
                 let Some(lower) = self.record(u, &held, false) else { continue };
                 self.track(u);
                 self.one_at_every_call(u, &[])?;
+                // CR claude for claude: [dead/low] I found nothing that needs this
+                // relaxation. With it off, the graphix-types tests and the `interp`
+                // tests of graphix-tests pass, and 1,603 programs written by hand or
+                // from tables and 550 random ones keep their verdicts. Part `g` of
+                // `defaulted_label_cycle_in_mut_bind_and_fold` looks written for it and
+                // already passed at 283f71678. Add the program it is for, or take it
+                // out: this flow meets types the user wrote, which is where the rule
+                // belongs. (rev1221k-03)
                 let prev = if !fixed_from_bound {
                     std::mem::replace(&mut self.check_defaulted_labels, false)
                 } else {
@@ -1562,6 +1570,20 @@ impl Solving {
             }
         }
         again.iter().try_for_each(|w| self.fix(env, w))?;
+        // CR claude for claude: [bug/medium] A function kept in a `let mut` inside
+        // another function is refused as an "infinite type" when it is generic and
+        // passes through a generic call: `let make = |start| { let mut f = |x| (start,
+        // x); f <- once(f); f }; let go = |n: i64| make("a")(n)`. Nothing here is
+        // infinite, and `|x: i64|` or a top-level call passes. Older than 6dd1af1a6,
+        // and not the label rule: it is refused with that rule off. The flow re-checked
+        // here has the same type on both sides, `fn(x: 'x) -> 'r <= fn(x: 'x) -> 'r`,
+        // whose cells the enclosing definition has quantified, so relating them fails
+        // with "i64 does not contain i64", and `map_err(|_| infinite())` hides that. I
+        // tried skipping a flow whose two sides are equal after `deep`: 19 of 19 such
+        // programs then pass and build, a function that returns itself is still
+        // refused, and the graphix-types tests and the `interp` tests of graphix-tests
+        // pass. Keep the real error under the message too, so the next one isn't
+        // hidden. probe: design/review-2026-12-21/repro/rev1221k-01.gx (rev1221k-01)
         // a flow from a cell that was being fixed around this one was
         // left out: what that cell is now fits here, or no finite type
         // holds both

@@ -1,0 +1,5 @@
+// must be accepted, and print `("a", 1)`: no type here is infinite. Refused today as an
+// `infinite type`; accepted with `|x: i64|`, or with `f <- f` for `f <- once(f)`.
+let make = |start| { let mut f = |x| (start, x); f <- once(f); f };
+let go = |n: i64| make("a")(n);
+go(1)

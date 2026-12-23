@@ -464,6 +464,12 @@ enum Taken {
     Site(Loan),
 }
 
+// CR claude for claude: [structure/low] The loop that deletes a stale entry's pooled
+// sites is now here twice and in `drop_sites` once, and the build runs inside the match
+// that holds the registry's lock, behind a `drop(reg)` and an early `return`. Before,
+// the lock's block said what was found, and the deletion and the build came after it,
+// once each. Return the hook to build from that block, and give `SiteEntry` one method
+// that yields its pooled sites. (rev1221k-04)
 /// Take a site for `typ` out of the registry, building one when the
 /// pool is empty. The entry stays in the registry, so a re-entrant
 /// dispatch for the same tag finds it; a nested call takes another site.
@@ -621,6 +627,19 @@ fn call_hook_over(
     let mut loan = match take_site(ctx, m, typ) {
         Taken::None => return Hooked::None,
         Taken::Representation => return Hooked::Representation,
+        // CR claude for claude: [risk/low] This is not bottom for a comparison, as
+        // `HookState::Failed` says it is. `dispatch_eq` and `dispatch_cmp` take a hook
+        // with no value for a bottom key, and two bottom keys are equal, so every value
+        // of the type equals every other. With a forced failure `W(1) == W(2)` is true,
+        // a map of three keys keeps one entry and answers a lookup with the wrong
+        // value, a select takes the wrong arm, and `sort` leaves its input as it was.
+        // `Display` prints the representation. The representation, as before, was
+        // nearer the truth for `Eq` and `Ord`, now that the failure is reported. Either
+        // answer with it there and keep `Ran(None)` for `Cast`, which gives an error,
+        // or let the operation itself go bottom. The report should also name the
+        // method: a failure of all four traits prints one line, since the four texts
+        // are the same and the shell prints each once. I know of no program that gets
+        // here. probe: design/review-2026-12-21/repro/rev1221k-02.gx (rev1221k-02)
         Taken::Failed => return Hooked::Ran(None),
         Taken::Site(loan) => loan,
     };
