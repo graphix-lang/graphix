@@ -1,0 +1,7 @@
+// An identity type alias over a bound type variable (`type I<'a> = 'a`)
+// unfolds cleanly in `Singleton` fixing.
+{
+    type I<'a> = 'a;
+    let id = |x: 'a| -> I<'a> x;
+    id(1) + 1
+}

@@ -20655,3 +20655,23 @@ run!(
 }"#,
     is(Value::I64(2))
 );
+
+run!(
+    named_union_bound_members_singleton,
+    r#"{
+    type Either<'a, 'b> = ['a, 'b];
+    let pick = |c, x: 'a, y: 'b| -> Either<'a, 'b> select c { true => x, false => y };
+    pick(true, 1, 2) + 1
+}"#,
+    is(Value::I64(2))
+);
+
+run!(
+    identity_alias_bound_member_singleton,
+    r#"{
+    type I<'a> = 'a;
+    let id = |x: 'a| -> I<'a> x;
+    id(1) + 1
+}"#,
+    is(Value::I64(2))
+);

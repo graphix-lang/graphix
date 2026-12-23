@@ -517,25 +517,10 @@ fn unfold_singleton_lower(env: &Env, l: &Type, out: &mut SmallVec<[Type; 4]>) ->
                     if !seen_refs.insert(s.clone()) {
                         return;
                     }
-                    // CR claude for claude: [bug/high] The check never ends, and its memory
-                    // grows without bound, for a named union whose members turn out to be
-                    // one type: `type Either<'a, 'b> = ['a, 'b]`, both `i64`, then `+ 1`.
-                    // `type I<'a> = 'a` does it too. The parent accepts these.
-                    // `has_collapsible` looks at the body as it is, a bound variable, and
-                    // says it can be split. The test below looks through the variable, sees
-                    // `i64`, and pushes the name back as it was. So `Solving::fixed` gets
-                    // the same type from every turn of its loop. 136 of 5,000 random
-                    // programs over such unions hang, and `cargo xtest`, `regress` and the
-                    // short fuzz lanes all pass. Trial fix: test `&body`, not
-                    // `shallow(&body)`. Then none of the 5,000 hangs, the check and the
-                    // build agree on all of them, none the parent accepts is refused, and
-                    // the graphix-types tests and the `interp` tests of graphix-tests pass.
-                    // The full gate has not run on it. Pin the probe, and `I<'a>` as well.
-                    // probe: design/review-2026-12-21/repro/rev1221n-01.gx (rev1221n-01)
                     match s.lookup_ref_probe(env) {
                         Some((_, body))
                             if matches!(
-                                shallow(&body),
+                                &body,
                                 Type::Set(_)
                                     | Type::Ref(_)
                                     | Type::App(..)
@@ -557,8 +542,14 @@ fn unfold_singleton_lower(env: &Env, l: &Type, out: &mut SmallVec<[Type; 4]>) ->
     if matches!(s, Type::Set(_) | Type::Ref(_) | Type::App(..))
         && has_collapsible(env, &s, &mut TypeSeen::new())
     {
+        let start = out.len();
         collect(env, &s, &mut TypeSeen::new(), out);
-        true
+        if out.len() == start + 1 && strictly_identical(&out[start], &s) {
+            out.pop();
+            false
+        } else {
+            true
+        }
     } else {
         false
     }
@@ -2173,20 +2164,8 @@ impl Solving {
         let single = singleton(v);
         let fix_made = !decided_in(Some(env), v) && !(copied_formal(v) || single);
         let fed = feeders(v).into_iter().filter(|u| !quantified(u)).map(Type::TVar);
-        // CR claude for claude: [structure/low] Two of the four calls to
-        // `unfold_singleton_lower` in this function change nothing I can find: the ones
-        // made before `settled`, here and where `cyc` is filled from `flowing`. The calls
-        // on what `settled` returns split the same unions. With the first two off and
-        // (rev1221n-01) fixed, the graphix-types tests and the `interp` tests of
-        // graphix-tests pass, and 900 random programs over unions with an open member
-        // keep their verdicts. Take the two out, or add a test that needs them.
-        // (rev1221n-03)
-        let mut lowers: SmallVec<[Type; 4]> = SmallVec::new();
-        for l in v.cell_lower().into_iter().chain(fed) {
-            if !single || !unfold_singleton_lower(env, &l, &mut lowers) {
-                lowers.push(l);
-            }
-        }
+        let mut lowers: SmallVec<[Type; 4]> =
+            v.cell_lower().into_iter().chain(fed).collect();
         let mut idx = 0;
         while idx < lowers.len() {
             let l = lowers[idx].clone();
@@ -2204,12 +2183,7 @@ impl Solving {
                         && self.fixing.contains(&u.cell_addr())
                     {
                         let mut seen = SmallVec::from_iter([v.cell_addr()]);
-                        let mut cyc: SmallVec<[Type; 4]> = SmallVec::new();
-                        for t in flowing(u, &mut seen) {
-                            if !single || !unfold_singleton_lower(env, &t, &mut cyc) {
-                                cyc.push(t);
-                            }
-                        }
+                        let mut cyc = flowing(u, &mut seen);
                         let mut cidx = 0;
                         while cidx < cyc.len() {
                             let t = cyc[cidx].clone();

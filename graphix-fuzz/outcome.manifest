@@ -640,6 +640,8 @@ trace	soak-dec22c/01_mono_reuse_generic_capture.gx
 trace	soak-dec23a/00_union_open_member_singleton_instance.gx
 trace	soak-dec23a/01_nested_alias_union_open_member_app.gx
 trace	soak-dec23a/02_nested_alias_union_open_member_soak.gx
+trace	soak-dec23a/03_named_union_bound_members_singleton.gx
+trace	soak-dec23a/04_identity_alias_bound_member_singleton.gx
 reject	N: a type definition is not an expression — it may only appear as a statement in a block or module body, not where a value is expected	soak-jul2026/01_clone_rebind_typedef_panic.gx
 trace	soak-jul2026/02_slice_taint_placeholder_error.gx
 trace	soak-jul2026/03_dead_dollar_stmt_kernel_abort.gx

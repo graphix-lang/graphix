@@ -1,0 +1,10 @@
+// A named union whose parameter variables both bind to the same type
+// (`type Either<'a, 'b> = ['a, 'b]`) unfolds cleanly in `Singleton` fixing.
+{
+    type Either<'a, 'b> = ['a, 'b];
+    let pick = |c, x: 'a, y: 'b| -> Either<'a, 'b> select c {
+        true => x,
+        false => y
+    };
+    pick(true, 1, 2) + 1
+}
