@@ -20555,11 +20555,6 @@ run!(
     is(Value::I64(2))
 );
 
-// CR claude for claude: [test-gap/low] No test needs the new `one_type`. With the old
-// one back, which took any union for more than one type, these tests, the graphix-types
-// tests and the rest of the `interp` tests all pass. Programs do need it: over
-// `type U<'a> = [i64, 'a]`, `let x: U<U<i64>> = 1; x + 1` is accepted with it and
-// refused without it, "cannot compute with". Add that one. (rev1221m-03)
 run!(
     union_bottom_single_lower_bound_singleton,
     r#"{
@@ -20600,6 +20595,63 @@ run!(
     let g = |w| w + w;
     let r: i64 = g(f(str::parse("1")$, never()));
     r
+}"#,
+    is(Value::I64(2))
+);
+
+run!(
+    union_all_undecided_reads_type_two_numeric_types_refused,
+    r#"{
+    type Pair<'a, 'b> = ['a, 'b];
+    let f = |x: 'a, y: 'b| -> Pair<'a, 'b> x;
+    let x = str::parse("1")$;
+    let y = str::parse("1.5")$;
+    let r1: i64 = x;
+    let r2: f64 = y;
+    let p = f(x, y);
+    p + p
+}"#,
+    refused("cannot compute with Pair<i64, f64>");
+    FuseExpect::None
+);
+
+run!(
+    nested_typedef_union_open_member_app,
+    r#"{
+    type U<'a> = [i64, 'a];
+    let h = |q: i64| {
+        let f = |x: i64| -> U<U<'a>> x;
+        let n = f(1);
+        n + n
+    };
+    let app = |g, z| g(z);
+    select app(h, 1) { 1 => 1, k => k }
+}"#,
+    is(Value::I64(2))
+);
+
+run!(
+    nested_typedef_union_open_member_soak,
+    r#"{
+    type U<'a> = [i64, 'a];
+    let mut step = 0;
+    let h = |q| {
+        let f = |x: i64| -> U<U<'a>> x;
+        let n = f(1);
+        n + n
+    };
+    step <- h(0);
+    select step { 1 | 2 | 3 => step, _ => never() }
+}"#,
+    is(Value::I64(2))
+);
+
+run!(
+    nested_typedef_union_single_numeric_type,
+    r#"{
+    type U<'a> = [i64, 'a];
+    let x: U<U<i64>> = 1;
+    x + 1
 }"#,
     is(Value::I64(2))
 );

@@ -4,8 +4,8 @@ use super::{
     Asked, CallRole, Cells, Comparison, HeldBack, Kept, Left, Pending, Polarity,
     ScopeMark, Solving, TypeSeen, Use, cells_of, collect_negative_open_in, copied_formal,
     debug, decided, decided_in, deep, demanded, feeders, fixes, flowing, inflow_cells,
-    inflow_cells_in, is_predicate, known, made_by_type, open, open_cells, outflow_cells,
-    placed, quantified, reads_type,
+    is_predicate, known, made_by_type, open, open_cells, outflow_cells, placed,
+    quantified, reads_type,
     relate::{join_flows, stands_for, within_no_error},
     shallow, singleton, takes, traced_cells, use_outs, uses, with,
 };
@@ -474,100 +474,31 @@ pub(super) fn one_type(env: &Env, t: &Type) -> Result<bool> {
     single(env, t, &mut only, &mut seen_refs)
 }
 
-// CR claude for claude: [bug/medium] An alias inside itself, `U<U<'a>>` over
-// `type U<'a> = [i64, 'a]`, is not flattened: `scan` and `collect` here, and
-// `for_each_head_member`, stop at a definition that is already in `active_defs`,
-// whatever its arguments are. So the crash the dec23a pin is for still happens. In the
-// first probe the check accepts and the build refuses, where 0bf892729 refused in the
-// check. In the second a build with debug assertions panics, as the soak did. 27 of
-// 3,400 random programs shaped like the pin do one or the other, and every one of the
-// 15 I read nests an alias this way. Many more are only refused where the same union
-// written out is accepted (171 of 1,900 in another batch), `f(1) * 1` over
-// `-> U<U<'a>>` for one. Trial fix: dropping the `active_defs` test leaves 0 of the
-// 3,400, and the graphix-types tests and the `interp` tests of graphix-tests pass with
-// it. Nothing needs the test to stop the walk: an alias that comes back to itself
-// through unions and aliases alone is refused where it is declared. Pin both probes.
-// probes: design/review-2026-12-21/repro/rev1221m-01.gx, rev1221m-01-soak.gx
-// (rev1221m-01)
-/// Expand `l` into its top-level union members when `l` is a union, filled
-/// type application, or non-trait typedef that can simplify:
-/// - when `unfold_open` is true (a `Singleton` cell, whose single-type rule
-///   constrains every union member to fit its one type), whenever a direct
-///   member is `Bottom`, `Settled`, or a non-quantified `TVar` (open or bound);
-/// - when `unfold_open` is false, only when a direct member is `Bottom`,
-///   `Settled`, or a bound `TVar` AND no direct member is an open
-///   non-quantified `TVar` (keeping open union members like `Result<'b, E>`
-///   intact for downstream strips and selects).
-/// Returns `true` when `l` was expanded into `out`; otherwise pushes `l` (or
-/// its `shallow` form) unchanged and returns `false`.
-fn unfold_lower_bound(
-    env: &Env,
-    l: &Type,
-    unfold_open: bool,
-    out: &mut SmallVec<[Type; 4]>,
-) -> bool {
-    #[derive(Clone, Copy)]
-    struct Flags {
-        collapsible: bool,
-        has_open: bool,
-    }
-    fn scan(
-        env: &Env,
-        t: &Type,
-        seen_refs: &mut TypeSeen,
-        active_defs: &mut SmallVec<[TypeDefId; 4]>,
-    ) -> Flags {
+/// Expand `l` into its top-level union members for a `Singleton` cell when
+/// `l` is a union, filled type application, or non-trait typedef exposing
+/// `Bottom`, `Settled`, or a non-quantified `TVar` (open or bound).
+/// Returns `true` when `l` was expanded into `out`; otherwise leaves `out`
+/// untouched and returns `false`.
+fn unfold_singleton_lower(env: &Env, l: &Type, out: &mut SmallVec<[Type; 4]>) -> bool {
+    fn has_collapsible(env: &Env, t: &Type, seen_refs: &mut TypeSeen) -> bool {
         ensure_sufficient(|| match t {
-            Type::Bottom | Type::Settled(_) => {
-                Flags { collapsible: true, has_open: false }
-            }
-            Type::TVar(u) if quantified(u) => {
-                Flags { collapsible: false, has_open: false }
-            }
-            Type::TVar(u) => Flags { collapsible: true, has_open: u.is_open() },
-            Type::Set(ms) => {
-                let mut f = Flags { collapsible: false, has_open: false };
-                for m in ms.iter() {
-                    let mf = scan(env, m, seen_refs, active_defs);
-                    f.collapsible |= mf.collapsible;
-                    f.has_open |= mf.has_open;
-                    if f.collapsible && f.has_open {
-                        break;
-                    }
-                }
-                f
-            }
-            Type::App(c, x) => match Type::app_filled(c, x) {
-                Some(filled) => scan(env, &filled, seen_refs, active_defs),
-                None => Flags { collapsible: false, has_open: false },
-            },
+            Type::Bottom | Type::Settled(_) => true,
+            Type::TVar(u) => !quantified(u),
+            Type::Set(ms) => ms.iter().any(|m| has_collapsible(env, m, seen_refs)),
+            Type::App(c, x) => Type::app_filled(c, x)
+                .is_some_and(|filled| has_collapsible(env, &filled, seen_refs)),
             Type::Ref(_) if !t.is_trait_ref(env) => {
-                if !seen_refs.insert(t.clone()) {
-                    return Flags { collapsible: false, has_open: false };
-                }
-                match t.lookup_ref_probe(env) {
-                    Some((key, body)) if !active_defs.contains(&key) => {
-                        active_defs.push(key);
-                        let f = scan(env, &body, seen_refs, active_defs);
-                        active_defs.pop();
-                        f
-                    }
-                    _ => Flags { collapsible: false, has_open: false },
-                }
+                seen_refs.insert(t.clone())
+                    && t.lookup_ref_probe(env)
+                        .is_some_and(|(_, body)| has_collapsible(env, &body, seen_refs))
             }
-            _ => Flags { collapsible: false, has_open: false },
+            _ => false,
         })
     }
-    let should = |env: &Env, t: &Type| {
-        let f = scan(env, t, &mut TypeSeen::new(), &mut SmallVec::new());
-        f.collapsible && (unfold_open || !f.has_open)
-    };
     fn collect(
         env: &Env,
         t: &Type,
-        unfold_open: bool,
         seen_refs: &mut TypeSeen,
-        active_defs: &mut SmallVec<[TypeDefId; 4]>,
         out: &mut SmallVec<[Type; 4]>,
     ) {
         ensure_sufficient(|| {
@@ -575,13 +506,11 @@ fn unfold_lower_bound(
             match &s {
                 Type::Set(ms) => {
                     for m in ms.iter() {
-                        collect(env, m, unfold_open, seen_refs, active_defs, out);
+                        collect(env, m, seen_refs, out);
                     }
                 }
                 Type::App(c, x) => match Type::app_filled(c, x) {
-                    Some(filled) => {
-                        collect(env, &filled, unfold_open, seen_refs, active_defs, out)
-                    }
+                    Some(filled) => collect(env, &filled, seen_refs, out),
                     None => out.push(s),
                 },
                 Type::Ref(_) if !s.is_trait_ref(env) => {
@@ -589,27 +518,18 @@ fn unfold_lower_bound(
                         return;
                     }
                     match s.lookup_ref_probe(env) {
-                        Some((key, body)) if !active_defs.contains(&key) => {
-                            let f = scan(
-                                env,
-                                &body,
-                                &mut TypeSeen::new(),
-                                &mut SmallVec::from_iter([key]),
-                            );
-                            if f.collapsible && (unfold_open || !f.has_open) {
-                                active_defs.push(key);
-                                collect(
-                                    env,
-                                    &body,
-                                    unfold_open,
-                                    seen_refs,
-                                    active_defs,
-                                    out,
-                                );
-                                active_defs.pop();
-                            } else {
-                                out.push(s);
-                            }
+                        Some((_, body))
+                            if matches!(
+                                shallow(&body),
+                                Type::Set(_)
+                                    | Type::Ref(_)
+                                    | Type::App(..)
+                                    | Type::TVar(_)
+                                    | Type::Settled(_)
+                                    | Type::Bottom
+                            ) =>
+                        {
+                            collect(env, &body, seen_refs, out)
                         }
                         _ => out.push(s),
                     }
@@ -618,20 +538,13 @@ fn unfold_lower_bound(
             }
         })
     }
-    if let Type::TVar(u) = l
-        && demanded(u)
-        && !u.is_bound()
-        && !quantified(u)
-    {
-        out.push(l.clone());
-        return false;
-    }
     let s = shallow(l);
-    if matches!(s, Type::Set(_) | Type::Ref(_) | Type::App(..)) && should(env, &s) {
-        collect(env, &s, unfold_open, &mut TypeSeen::new(), &mut SmallVec::new(), out);
+    if matches!(s, Type::Set(_) | Type::Ref(_) | Type::App(..))
+        && has_collapsible(env, &s, &mut TypeSeen::new())
+    {
+        collect(env, &s, &mut TypeSeen::new(), out);
         true
     } else {
-        out.push(s);
         false
     }
 }
@@ -2247,7 +2160,9 @@ impl Solving {
         let fed = feeders(v).into_iter().filter(|u| !quantified(u)).map(Type::TVar);
         let mut lowers: SmallVec<[Type; 4]> = SmallVec::new();
         for l in v.cell_lower().into_iter().chain(fed) {
-            unfold_lower_bound(env, &l, single, &mut lowers);
+            if !single || !unfold_singleton_lower(env, &l, &mut lowers) {
+                lowers.push(l);
+            }
         }
         let mut idx = 0;
         while idx < lowers.len() {
@@ -2256,10 +2171,7 @@ impl Solving {
             match self.settled(env, &l, fix_made)? {
                 Some(Type::Bottom) => (),
                 Some(t) => {
-                    let mut expanded: SmallVec<[Type; 4]> = SmallVec::new();
-                    if unfold_lower_bound(env, &t, single, &mut expanded) {
-                        lowers.extend(expanded);
-                    } else {
+                    if !single || !unfold_singleton_lower(env, &t, &mut lowers) {
                         flows.push(t);
                     }
                 }
@@ -2271,7 +2183,9 @@ impl Solving {
                         let mut seen = SmallVec::from_iter([v.cell_addr()]);
                         let mut cyc: SmallVec<[Type; 4]> = SmallVec::new();
                         for t in flowing(u, &mut seen) {
-                            unfold_lower_bound(env, &t, single, &mut cyc);
+                            if !single || !unfold_singleton_lower(env, &t, &mut cyc) {
+                                cyc.push(t);
+                            }
                         }
                         let mut cidx = 0;
                         while cidx < cyc.len() {
@@ -2280,12 +2194,9 @@ impl Solving {
                             match self.settled(env, &t, false)? {
                                 None | Some(Type::Bottom) => (),
                                 Some(t) => {
-                                    let mut expanded: SmallVec<[Type; 4]> =
-                                        SmallVec::new();
-                                    if unfold_lower_bound(env, &t, single, &mut expanded)
+                                    if !single
+                                        || !unfold_singleton_lower(env, &t, &mut cyc)
                                     {
-                                        cyc.extend(expanded);
-                                    } else {
                                         flows.push(t);
                                     }
                                 }
@@ -2559,7 +2470,7 @@ impl Solving {
 
     /// Whether `u` is a `reads_type` cell or transitively fed by one through
     /// open, unfixed head-level inflows at `min` or deeper.
-    fn reaches_reads_type(&self, env: &Env, u: &TVar, min: u32) -> bool {
+    fn reaches_reads_type(&self, u: &TVar, min: u32) -> bool {
         let mut seen: SmallVec<[usize; 8]> = SmallVec::new();
         let mut work: SmallVec<[TVar; 4]> = SmallVec::from_iter([u.clone()]);
         while let Some(w) = work.pop() {
@@ -2575,7 +2486,7 @@ impl Solving {
             if reads_type(&w) {
                 return true;
             }
-            inflow_cells_in(Some(env), &w, false, false, &mut work);
+            inflow_cells(&w, false, false, &mut work);
         }
         false
     }
@@ -2596,8 +2507,7 @@ impl Solving {
             Some(u) if quantified(u) => Some(l),
             Some(u)
                 if !decided_in(Some(env), u)
-                    && !(fix_made
-                        && self.reaches_reads_type(env, u, self.fixing_min)) =>
+                    && !(fix_made && self.reaches_reads_type(u, self.fixing_min)) =>
             {
                 None
             }

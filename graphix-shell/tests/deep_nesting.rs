@@ -1956,6 +1956,24 @@ fn a_dag_of_parametrized_named_unions_checks_in_polynomial_time() {
     assert!(!out.status.success() && stderr.contains(&refusal), "{stderr}");
 }
 
+#[test]
+#[cfg(target_os = "linux")]
+fn a_singleton_dag_of_parametrized_named_unions_checks_in_polynomial_time() {
+    const DEPTH: usize = 40;
+    let mut types = String::from("type L0<'t> = ['t, i64];\ntype M0<'t> = ['t, i64];\n");
+    for i in 1..=DEPTH {
+        let p = i - 1;
+        types.push_str(&format!(
+            "type L{i}<'t> = [L{p}<'t>, M{p}<'t>];\ntype M{i}<'t> = [L{p}<'t>, M{p}<'t>];\n"
+        ));
+    }
+    completes_within(
+        &["--expand", "--no-cache"],
+        &format!("{types}let x: L{DEPTH}<i64> = 1;\nx + x\n"),
+        3 * BILLION,
+    );
+}
+
 /// A call whose signature holds typedefs that name each other, applied
 /// over open variables (every `T<i><'a, 'm>` names every `T<j>`, in both
 /// orders of its parameters), checks and elaborates in time polynomial in

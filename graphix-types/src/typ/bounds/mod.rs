@@ -1978,36 +1978,11 @@ fn takes(t: &Type, v: &TVar) -> bool {
     false
 }
 
-fn expand_ref_body(env: Option<&Env>, t: &Type) -> Option<(super::TypeDefId, Type)> {
-    let Type::Ref(tr) = t else { return None };
-    match env {
-        Some(env) => (!t.is_trait_ref(env)).then(|| t.lookup_ref_probe(env)).flatten(),
-        None => tr.expand_resolved(),
-    }
-}
-
-// CR claude for claude: [perf/low] Seven parts of 7d058d7ce change nothing I can find,
-// and one of them costs time. With all seven off, the 7,353 programs I have saved keep
-// their verdicts, and the graphix-types tests and the `interp` tests of graphix-tests
-// pass. With the trial fix of (rev1221m-01) in as well, both still pass, and 4,700 random
-// programs over unions with an open member keep the verdicts that fix gives. The parts:
-// - `unfold_lower_bound` for a cell that is not `Singleton` (`unfold_open` false). This
-//   is the slow one: it splits a union into its members and `join_flows` compares them
-//   pairwise. `type W<'a>` with 160 variants and `'a`, passed through a generic function
-//   40 times, takes 0.56 s to check. The parent takes 0.11 s, and this is as fast with
-//   that part off.
-// - the union walk in `decided_in` and in `inflow_cells_in`, which is all this function
-//   is for, and the `env` they take.
-// - in `unfold_lower_bound`, the early return on a `demanded` cell and the second `scan`
-//   inside `collect`.
-// - `seen_refs` in `one_type`.
-// Add a test that fails without each part that is needed, and take the rest out.
-// (rev1221m-02)
 /// Visit each top-level union member of `t`, stepping through bound cells,
-/// `Type::Set`, filled `Type::App`, and non-trait typedef aliases. Memoizes
-/// expanded `Type::Ref` applications across the walk so DAGs of parameterized
-/// named unions stay linear.
-pub(super) fn for_each_head_member(
+/// `Type::Set`, filled `Type::App`, and (when `env` is given) non-trait typedef
+/// aliases. Memoizes expanded `Type::Ref` applications across the walk so DAGs
+/// of parameterized named unions stay linear.
+fn for_each_head_member(
     env: Option<&Env>,
     t: &Type,
     f: &mut impl FnMut(&Type) -> ControlFlow<()>,
@@ -2016,7 +1991,6 @@ pub(super) fn for_each_head_member(
         env: Option<&Env>,
         t: &Type,
         seen_refs: &mut TypeSeen,
-        active_defs: &mut SmallVec<[super::TypeDefId; 4]>,
         f: &mut impl FnMut(&Type) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
         ensure_sufficient(|| {
@@ -2024,52 +1998,38 @@ pub(super) fn for_each_head_member(
             match &s {
                 Type::Set(ms) => {
                     for m in ms.iter() {
-                        go(env, m, seen_refs, active_defs, f)?;
+                        go(env, m, seen_refs, f)?;
                     }
                     ControlFlow::Continue(())
                 }
                 Type::App(c, x) => match Type::app_filled(c, x) {
-                    Some(filled) => go(env, &filled, seen_refs, active_defs, f),
+                    Some(filled) => go(env, &filled, seen_refs, f),
                     None => f(&s),
                 },
                 Type::Ref(_) => {
                     if !seen_refs.insert(s.clone()) {
                         return ControlFlow::Continue(());
                     }
-                    match expand_ref_body(env, &s) {
-                        Some((key, body)) if !active_defs.contains(&key) => {
-                            active_defs.push(key);
-                            let r = go(env, &body, seen_refs, active_defs, f);
-                            active_defs.pop();
-                            r
-                        }
-                        _ => f(&s),
+                    match env
+                        .filter(|e| !s.is_trait_ref(e))
+                        .and_then(|e| s.lookup_ref_probe(e))
+                    {
+                        Some((_, body)) => go(env, &body, seen_refs, f),
+                        None => f(&s),
                     }
                 }
                 _ => f(&s),
             }
         })
     }
-    let mut seen_refs = TypeSeen::new();
-    let mut active_defs = SmallVec::new();
-    go(env, t, &mut seen_refs, &mut active_defs, f)
+    go(env, t, &mut TypeSeen::new(), f)
 }
 
 /// Push every open cell that flows into `v` (its `lower` bounds and cross-depth
 /// `feeders`, plus `from` provenance when `include_from`). With `interior`,
 /// collects open cells nested inside constructors in `lower`; otherwise only
-/// direct head-level open cells (including top-level union members).
+/// direct head-level open cells.
 pub(super) fn inflow_cells(
-    v: &TVar,
-    interior: bool,
-    include_from: bool,
-    out: &mut SmallVec<[TVar; 4]>,
-) {
-    inflow_cells_in(None, v, interior, include_from, out)
-}
-
-pub(super) fn inflow_cells_in(
-    env: Option<&Env>,
     v: &TVar,
     interior: bool,
     include_from: bool,
@@ -2089,15 +2049,9 @@ pub(super) fn inflow_cells_in(
         }
     } else {
         for l in lower.iter() {
-            if l.is_tvar_free() {
-                continue;
+            if let Some(u) = open(&shallow(l)) {
+                out.push(u.clone());
             }
-            let _ = for_each_head_member(env, l, &mut |m| {
-                if let Some(u) = open(m) {
-                    out.push(u.clone());
-                }
-                ControlFlow::Continue(())
-            });
         }
     }
     for f in feeders.into_iter().chain(from) {

@@ -1,0 +1,17 @@
+// A nested union alias `U<U<'a>>` over `type U<'a> = [i64, 'a]` must unfold
+// through both `U` applications when fixing a `Singleton` cell so `--check`
+// and `bounds::instance` (via indirect `app(h, 1)`) agree.
+// Found by rev1221m-01.
+{
+    type U<'a> = [i64, 'a];
+    let h = |q: i64| {
+        let f = |x: i64| -> U<U<'a>> x;
+        let n = f(1);
+        n + n
+    };
+    let app = |g, z| g(z);
+    select app(h, 1) {
+        1 => 1,
+        k => k
+    }
+}
