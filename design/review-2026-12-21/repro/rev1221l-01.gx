@@ -1,0 +1,13 @@
+// (rev1221l-01) Accepted, and prints ("a", 1). Before 0bf892729 it was refused
+// with "i64 does not contain i64", and it is again where `relate_fn` copies a
+// signature related to itself. The test in `functions.rs` passes without that.
+let make = |start| {
+    let mut f = |x| (start, x);
+    let mut h = null;
+    h <- any(once(f), null);
+    f <- select h { null as _ => never(), g => g };
+    f
+};
+
+let go = |n: i64| make("a")(n);
+go(1)

@@ -1602,6 +1602,19 @@ impl Solving {
     }
 }
 
+// CR claude for claude: [structure/low] One condition in `relate_fn` does the work of
+// this walk, `Solving::keep_schemes`, `instantiate_keeping_schemes` and the two
+// checks in the copy walk, about 100 lines: do not copy `f` when it and `g` are one
+// type (`strictly_identical`). Outside its own unit test I only saw this code reached
+// with both sides the same type. With that condition in its place, about 8,200
+// programs written by hand, from tables or at random keep their verdicts, and the
+// graphix-types tests and the `interp` tests of graphix-tests pass. Some rule is
+// needed here: 17 of those programs, a function that goes through a `let mut` of a
+// wider type (often a nullable one) and back, are refused without one. Keep the
+// equality test in `Solving::fix` too: no program needs it once this is in, but it
+// makes nested function state cheaper to check. If a program does need two different
+// signatures of one graph, add it as the test. probe:
+// design/review-2026-12-21/repro/rev1221l-01.gx (rev1221l-01)
 fn collect_fn_scheme_graphs(f: &FnType, out: &mut SmallVec<[SchemeGraphId; 2]>) {
     fn go(t: &Type, out: &mut SmallVec<[SchemeGraphId; 2]>, seen: &mut PinnedNodeSet) {
         if !t.has_scheme() {

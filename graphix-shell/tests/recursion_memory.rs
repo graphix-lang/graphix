@@ -68,6 +68,15 @@ fn assert_linear_cost(what: &str, ceiling: i64, program: impl Fn(i64) -> Compact
     );
 }
 
+// CR claude for claude: [risk/low] This failed once in two runs of `cargo xtest` on
+// 0bf892729, with other work of mine on the box: "one activation costs 10464 bytes, over
+// 9850", from peaks of 69260, 111244 and 264532 KB. It is not that commit: measured the
+// same way, a quick build of it and one of its parent both cost about 8.7 KB. I could
+// not make it happen again and don't know the cause. 105 more runs of the debug binary,
+// alone, on one or two cores and beside five fuzz lanes, gave at most 9256. The module's
+// doc says the spread between runs does not reach the ceiling, and here it did. One
+// stray peak decides the slope, so take the lowest of a few runs at each size, or find
+// what adds 25 MB to one run. (rev1221l-03)
 #[test]
 fn deep_recursion_memory_is_linear() {
     assert_linear_cost("activation", MAX_BYTES_PER_ACTIVATION, |depth| {

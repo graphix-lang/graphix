@@ -1457,6 +1457,15 @@ fn inflow_walks_follow_feeders_for_negative_open_and_fed_by_any() {
     );
 }
 
+// CR claude for claude: [test-gap/medium] This test passes with the whole fix it was
+// written for turned off, both `keep_schemes` and the equality test in `Solving::fix`.
+// `generic_mut_lambda_cycle_through_generic_call` in graphix-tests passes with either
+// one off and fails only with both off. So the part in `relate_fn` can be undone with
+// all the graphix-types tests and the `interp` tests of graphix-tests passing, and a
+// function kept in a nullable `let mut` is then refused with "i64 does not contain i64".
+// Add the probe as a `run!` test: it fails without that part. Then make this test fail
+// without it, or take it out. probe: design/review-2026-12-21/repro/rev1221l-01.gx
+// (rev1221l-02)
 #[test]
 fn relate_fn_preserves_shared_enclosing_scheme_vars() {
     use crate::{TypArc, typ::SchemeGraph};
