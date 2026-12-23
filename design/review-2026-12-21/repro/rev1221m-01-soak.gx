@@ -1,0 +1,9 @@
+// The dec23a soak crash with an alias inside itself: a build with debug
+// assertions still panics, "InstanceTypes::copied succeeded but
+// bounds::instance failed" (rev1221m-01).
+type U<'a> = [i64, 'a];
+
+let mut step = 0;
+let h = |q| { let f = |x: i64| -> U<U<'a>> x; let n = f(1); n + n };
+step <- h(0);
+select step { 1 | 2 | 3 => step, _ => never() }

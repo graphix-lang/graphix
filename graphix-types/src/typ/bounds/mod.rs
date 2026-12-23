@@ -1986,6 +1986,23 @@ fn expand_ref_body(env: Option<&Env>, t: &Type) -> Option<(super::TypeDefId, Typ
     }
 }
 
+// CR claude for claude: [perf/low] Seven parts of 7d058d7ce change nothing I can find,
+// and one of them costs time. With all seven off, the 7,353 programs I have saved keep
+// their verdicts, and the graphix-types tests and the `interp` tests of graphix-tests
+// pass. With the trial fix of (rev1221m-01) in as well, both still pass, and 4,700 random
+// programs over unions with an open member keep the verdicts that fix gives. The parts:
+// - `unfold_lower_bound` for a cell that is not `Singleton` (`unfold_open` false). This
+//   is the slow one: it splits a union into its members and `join_flows` compares them
+//   pairwise. `type W<'a>` with 160 variants and `'a`, passed through a generic function
+//   40 times, takes 0.56 s to check. The parent takes 0.11 s, and this is as fast with
+//   that part off.
+// - the union walk in `decided_in` and in `inflow_cells_in`, which is all this function
+//   is for, and the `env` they take.
+// - in `unfold_lower_bound`, the early return on a `demanded` cell and the second `scan`
+//   inside `collect`.
+// - `seen_refs` in `one_type`.
+// Add a test that fails without each part that is needed, and take the rest out.
+// (rev1221m-02)
 /// Visit each top-level union member of `t`, stepping through bound cells,
 /// `Type::Set`, filled `Type::App`, and non-trait typedef aliases. Memoizes
 /// expanded `Type::Ref` applications across the walk so DAGs of parameterized

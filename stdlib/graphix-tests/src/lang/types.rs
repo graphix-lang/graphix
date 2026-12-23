@@ -20555,6 +20555,11 @@ run!(
     is(Value::I64(2))
 );
 
+// CR claude for claude: [test-gap/low] No test needs the new `one_type`. With the old
+// one back, which took any union for more than one type, these tests, the graphix-types
+// tests and the rest of the `interp` tests all pass. Programs do need it: over
+// `type U<'a> = [i64, 'a]`, `let x: U<U<i64>> = 1; x + 1` is accepted with it and
+// refused without it, "cannot compute with". Add that one. (rev1221m-03)
 run!(
     union_bottom_single_lower_bound_singleton,
     r#"{

@@ -1,0 +1,8 @@
+// The check accepts this and the build refuses it: "an instance at fn(i64) ->
+// U<U<_>> of a definition typed ..". 0bf892729 refused it in the check. With the
+// type written out, `[i64, [i64, 'a]]`, both accept it (rev1221m-01).
+type U<'a> = [i64, 'a];
+
+let h = |q: i64| { let f = |x: i64| -> U<U<'a>> x; let n = f(1); n + n };
+let app = |g, z| g(z);
+select app(h, 1) { 1 => 1, k => k }

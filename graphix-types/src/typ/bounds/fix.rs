@@ -474,6 +474,21 @@ pub(super) fn one_type(env: &Env, t: &Type) -> Result<bool> {
     single(env, t, &mut only, &mut seen_refs)
 }
 
+// CR claude for claude: [bug/medium] An alias inside itself, `U<U<'a>>` over
+// `type U<'a> = [i64, 'a]`, is not flattened: `scan` and `collect` here, and
+// `for_each_head_member`, stop at a definition that is already in `active_defs`,
+// whatever its arguments are. So the crash the dec23a pin is for still happens. In the
+// first probe the check accepts and the build refuses, where 0bf892729 refused in the
+// check. In the second a build with debug assertions panics, as the soak did. 27 of
+// 3,400 random programs shaped like the pin do one or the other, and every one of the
+// 15 I read nests an alias this way. Many more are only refused where the same union
+// written out is accepted (171 of 1,900 in another batch), `f(1) * 1` over
+// `-> U<U<'a>>` for one. Trial fix: dropping the `active_defs` test leaves 0 of the
+// 3,400, and the graphix-types tests and the `interp` tests of graphix-tests pass with
+// it. Nothing needs the test to stop the walk: an alias that comes back to itself
+// through unions and aliases alone is refused where it is declared. Pin both probes.
+// probes: design/review-2026-12-21/repro/rev1221m-01.gx, rev1221m-01-soak.gx
+// (rev1221m-01)
 /// Expand `l` into its top-level union members when `l` is a union, filled
 /// type application, or non-trait typedef that can simplify:
 /// - when `unfold_open` is true (a `Singleton` cell, whose single-type rule
