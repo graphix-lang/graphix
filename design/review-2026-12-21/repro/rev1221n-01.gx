@@ -1,0 +1,7 @@
+// `graphix --check` never ends on this, and its memory grows by some 25 MB a
+// second. The parent, a1d81f04c, accepts it, and it prints 2 (rev1221n-01).
+type Either<'a, 'b> = ['a, 'b];
+
+let pick = |c, x: 'a, y: 'b| -> Either<'a, 'b> select c { true => x, false => y };
+print(pick(true, 1, 2) + 1);
+sys::exit(sys::time::after_idle(duration:100.ms, 0))

@@ -1956,6 +1956,14 @@ fn a_dag_of_parametrized_named_unions_checks_in_polynomial_time() {
     assert!(!out.status.success() && stderr.contains(&refusal), "{stderr}");
 }
 
+// CR claude for claude: [test-gap/low] No test needs `seen_refs` in `collect` (in
+// `unfold_singleton_lower`) or in `for_each_head_member`. With either off, this test
+// still passes, and the check of the same types with every member undecided doubles in
+// time with each level. The test to add: start from `type L0<'t, 'u> = ['t, 'u]` and the
+// same for `M0`, give every level both parameters, and end with
+// `let f = |x: 'a, y: 'b| -> L40<'a, 'b> x; let g = |w| w + w;
+// let r: i64 = g(f(str::parse("1")$, never())); r`. It checks in 0.03 s, and with either
+// `seen_refs` off it is not done in 5 s. (rev1221n-02)
 #[test]
 #[cfg(target_os = "linux")]
 fn a_singleton_dag_of_parametrized_named_unions_checks_in_polynomial_time() {
