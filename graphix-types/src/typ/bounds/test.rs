@@ -1456,3 +1456,35 @@ fn inflow_walks_follow_feeders_for_negative_open_and_fed_by_any() {
         "fed_by_any must remain directed (upstream only)"
     );
 }
+
+#[test]
+fn relate_fn_preserves_shared_enclosing_scheme_vars() {
+    use crate::{TypArc, typ::SchemeGraph};
+    crate::typ::bounds::scoped(|| {
+        let (env, _) = typed(&[], "null");
+        let mut s = Solving::default();
+        let mark = s.mark();
+        let (px, tx) = var_at("x", 1);
+        let (pr, tr) = var_at("r", 1);
+        s.track(&px);
+        s.track(&pr);
+        s.constrain(&env, &parsed(&env, "i64"), &tx).unwrap();
+        s.constrain(&env, &tx, &tr).unwrap();
+        let pair_open = over(
+            &env,
+            "(fn(x: 'x) -> 'r, fn(x: 'x) -> ['r, null])",
+            &[("x", &tx), ("r", &tr)],
+        );
+        s.generalize(&env, &pair_open, 0, mark).unwrap();
+        let sealed = SchemeGraph::seal_closing(&pair_open, Some(0));
+        let Type::Tuple(parts) = &sealed.typ else { panic!("expected tuple") };
+        let (f_sealed, g_sealed) = (&parts[0], &parts[1]);
+        let f_clone = match f_sealed {
+            Type::Fn(ft) => Type::Fn(TypArc::new((**ft).clone())),
+            _ => panic!("expected fn"),
+        };
+        s.constrain(&env, f_sealed, &f_clone).unwrap();
+        s.constrain(&env, f_sealed, g_sealed).unwrap();
+        s.finish(&env).unwrap();
+    });
+}

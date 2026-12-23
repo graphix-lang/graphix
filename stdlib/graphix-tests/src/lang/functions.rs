@@ -4145,6 +4145,24 @@ run!(
     FuseExpect::None
 );
 
+// A mutable lambda cycling through `once(f)` inside a generic maker called
+// from another generic function must not fail cycle re-checking when the
+// outer scheme seals the lambda's parameter/return cells.
+run!(
+    generic_mut_lambda_cycle_through_generic_call,
+    r#"{
+        let make = |start| {
+            let mut f = |x| (start, x);
+            f <- once(f);
+            f
+        };
+        let go = |n: i64| make("a")(n);
+        go(1)
+    }"#,
+    prints("[\"a\", i64:1]");
+    FuseExpect::None
+);
+
 // Siblings that reach one ordered queuefn wrapper keep their serial
 // order when the fields, arguments or operands would fork.
 const ORDERED_SIBLINGS_STAY_SERIAL: &str = r#"

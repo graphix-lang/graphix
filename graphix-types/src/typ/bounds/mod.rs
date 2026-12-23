@@ -1043,6 +1043,9 @@ pub struct Solving {
     /// (`deriving`, `unifying`, `Check::begin_elaboration`, and cycle re-checks
     /// in [`Self::fix`]).
     check_defaulted_labels: bool,
+    /// `SchemeGraphId`s to leave uninstantiated during the active
+    /// `instantiate` call (shared free schemes from an enclosing definition).
+    keep_schemes: SmallVec<[SchemeGraphId; 2]>,
     /// The labels the derived instance's call leaves out, whose defaults it
     /// passes.
     leaves: SmallVec<[ArcStr; 1]>,
@@ -2516,6 +2519,7 @@ impl Solving {
             through: _,
             deriving: _,
             check_defaulted_labels: _,
+            keep_schemes: _,
             leaves: _,
             signature: _,
             judged,

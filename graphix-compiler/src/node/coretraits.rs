@@ -236,7 +236,9 @@ enum HookState {
     /// A resolved hook with a pool of built call sites.
     Ready(Hook, Vec<HookSite>),
     /// Hook lookup or site build failed (already logged under `FAILURE_TARGET`);
-    /// subsequent calls yield bottom rather than falling back to the representation.
+    /// subsequent Cast calls yield bottom (error), while Eq/Ord/Hash/Display
+    /// fall back to structural semantics rather than collapsing all values as
+    /// bottom keys.
     Failed,
 }
 
@@ -261,7 +263,7 @@ impl SiteEntry {
                         Err(e) => {
                             log::error!(
                                 target: crate::FAILURE_TARGET,
-                                "core trait lookup for {typ}: {e:?}"
+                                "core trait {m:?} lookup for {typ}: {e:?}"
                             );
                             HookState::Failed
                         }
@@ -277,6 +279,16 @@ impl SiteEntry {
         match self.by_type.get_mut(i) {
             Some((seen, s)) if seen == typ => Some(s),
             _ => None,
+        }
+    }
+
+    fn delete_pooled(self, ctx: &mut ExecCtx<'_>) {
+        for (_, s) in self.by_type {
+            if let HookState::Ready(_, pool) = s {
+                for mut site in pool {
+                    site.call.delete(ctx);
+                }
+            }
         }
     }
 }
@@ -464,12 +476,6 @@ enum Taken {
     Site(Loan),
 }
 
-// CR claude for claude: [structure/low] The loop that deletes a stale entry's pooled
-// sites is now here twice and in `drop_sites` once, and the build runs inside the match
-// that holds the registry's lock, behind a `drop(reg)` and an early `return`. Before,
-// the lock's block said what was found, and the deletion and the build came after it,
-// once each. Return the hook to build from that block, and give `SiteEntry` one method
-// that yields its pooled sites. (rev1221k-04)
 /// Take a site for `typ` out of the registry, building one when the
 /// pool is empty. The entry stays in the registry, so a re-entrant
 /// dispatch for the same tag finds it; a nested call takes another site.
@@ -486,7 +492,11 @@ fn take_site(ctx: &mut ExecCtx<'_>, m: Method, typ: &Type) -> Taken {
             return Taken::Site(loan);
         }
     }
-    let (stale, found) = {
+    enum Lookup {
+        Done(Taken),
+        Build { version: Version, slot: usize, hook: Hook },
+    }
+    let (stale, lookup) = {
         let mut reg = ctx.core_hook_sites.lock();
         let version = Version { impls, generation: reg.generation };
         let stale = match reg.sites.get(&key) {
@@ -498,65 +508,46 @@ fn take_site(ctx: &mut ExecCtx<'_>, m: Method, typ: &Type) -> Taken {
             by_type: SmallVec::new(),
         });
         let slot = entry.slot(&ctx.cx.env, m, typ);
-        let found = match entry.state_mut(slot, typ) {
-            None | Some(HookState::None) => Taken::None,
-            Some(HookState::Representation) => Taken::Representation,
-            Some(HookState::Failed) => Taken::Failed,
+        let lookup = match entry.state_mut(slot, typ) {
+            None | Some(HookState::None) => Lookup::Done(Taken::None),
+            Some(HookState::Representation) => Lookup::Done(Taken::Representation),
+            Some(HookState::Failed) => Lookup::Done(Taken::Failed),
             Some(HookState::Ready(hook, pool)) => match pool.pop() {
-                Some(site) => Taken::Site(Loan {
+                Some(site) => Lookup::Done(Taken::Site(Loan {
                     key,
-                    version: version.clone(),
+                    version,
                     slot,
                     typ: typ.clone(),
                     site,
-                }),
-                None => {
-                    let hook = hook.clone();
-                    drop(reg);
-                    for (_, s) in stale.into_iter().flat_map(|e| e.by_type) {
-                        if let HookState::Ready(_, pool) = s {
-                            for mut site in pool {
-                                site.call.delete(ctx);
-                            }
-                        }
-                    }
-                    return match build_site(ctx, m, &hook) {
-                        Ok(site) => Taken::Site(Loan {
-                            key,
-                            version,
-                            slot,
-                            typ: typ.clone(),
-                            site,
-                        }),
-                        Err(e) => {
-                            log::error!(
-                                target: crate::FAILURE_TARGET,
-                                "core trait site for {}: {e:?}",
-                                hook.typ
-                            );
-                            if let Some(e) =
-                                ctx.core_hook_sites.lock().sites.get_mut(&key)
-                                && e.version.same(&version)
-                                && let Some(s) = e.state_mut(slot, typ)
-                            {
-                                *s = HookState::Failed;
-                            }
-                            Taken::Failed
-                        }
-                    };
-                }
+                })),
+                None => Lookup::Build { version, slot, hook: hook.clone() },
             },
         };
-        (stale, found)
+        (stale, lookup)
     };
-    for (_, s) in stale.into_iter().flat_map(|e| e.by_type) {
-        if let HookState::Ready(_, pool) = s {
-            for mut site in pool {
-                site.call.delete(ctx);
-            }
-        }
+    if let Some(stale) = stale {
+        stale.delete_pooled(ctx);
     }
-    found
+    match lookup {
+        Lookup::Done(taken) => taken,
+        Lookup::Build { version, slot, hook } => match build_site(ctx, m, &hook) {
+            Ok(site) => Taken::Site(Loan { key, version, slot, typ: typ.clone(), site }),
+            Err(e) => {
+                log::error!(
+                    target: crate::FAILURE_TARGET,
+                    "core trait {m:?} site for {}: {e:?}",
+                    hook.typ
+                );
+                if let Some(e) = ctx.core_hook_sites.lock().sites.get_mut(&key)
+                    && e.version.same(&version)
+                    && let Some(s) = e.state_mut(slot, typ)
+                {
+                    *s = HookState::Failed;
+                }
+                Taken::Failed
+            }
+        },
+    }
 }
 
 /// Delete the pooled sites `gone` picks, by their trait and abstract type.
@@ -580,13 +571,7 @@ pub(crate) fn drop_sites(
     // a site registered under no boundary ([`call_hook`])
     let boundary = ctx.boundary.take();
     for e in dropped.drain(..) {
-        for (_, s) in e.by_type {
-            if let HookState::Ready(_, pool) = s {
-                for mut site in pool {
-                    site.call.delete(ctx)
-                }
-            }
-        }
+        e.delete_pooled(ctx);
     }
     ctx.boundary = boundary;
 }
@@ -627,20 +612,12 @@ fn call_hook_over(
     let mut loan = match take_site(ctx, m, typ) {
         Taken::None => return Hooked::None,
         Taken::Representation => return Hooked::Representation,
-        // CR claude for claude: [risk/low] This is not bottom for a comparison, as
-        // `HookState::Failed` says it is. `dispatch_eq` and `dispatch_cmp` take a hook
-        // with no value for a bottom key, and two bottom keys are equal, so every value
-        // of the type equals every other. With a forced failure `W(1) == W(2)` is true,
-        // a map of three keys keeps one entry and answers a lookup with the wrong
-        // value, a select takes the wrong arm, and `sort` leaves its input as it was.
-        // `Display` prints the representation. The representation, as before, was
-        // nearer the truth for `Eq` and `Ord`, now that the failure is reported. Either
-        // answer with it there and keep `Ran(None)` for `Cast`, which gives an error,
-        // or let the operation itself go bottom. The report should also name the
-        // method: a failure of all four traits prints one line, since the four texts
-        // are the same and the shell prints each once. I know of no program that gets
-        // here. probe: design/review-2026-12-21/repro/rev1221k-02.gx (rev1221k-02)
-        Taken::Failed => return Hooked::Ran(None),
+        Taken::Failed => {
+            return match m {
+                Method::ToValue | Method::FromValue => Hooked::Ran(None),
+                Method::Eq | Method::Cmp | Method::Hash | Method::Fmt => Hooked::None,
+            };
+        }
         Taken::Site(loan) => loan,
     };
     let s = &mut loan.site;
