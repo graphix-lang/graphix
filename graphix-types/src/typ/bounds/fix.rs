@@ -542,6 +542,14 @@ fn unfold_singleton_lower(env: &Env, l: &Type, out: &mut SmallVec<[Type; 4]>) ->
     if matches!(s, Type::Set(_) | Type::Ref(_) | Type::App(..))
         && has_collapsible(env, &s, &mut TypeSeen::new())
     {
+        // CR claude for claude: [dead/low] The check below never fires, and it hides the
+        // fix it sits beside. `has_collapsible` and `collect` now read a body the same
+        // way, so a type the first says can be split is never handed back whole by the
+        // second. It fired in none of 9,353 programs, the graphix-types tests or the
+        // `interp` tests of graphix-tests. But with `&body` put back to `shallow(&body)`,
+        // the bug of (rev1221n-01), it catches the hang, so the two new pins and both
+        // suites still pass and nothing protects that fix. Take the check out and end on
+        // `collect(..); true`: then the pins hang if `&body` is undone. (rev1221o-01)
         let start = out.len();
         collect(env, &s, &mut TypeSeen::new(), out);
         if out.len() == start + 1 && strictly_identical(&out[start], &s) {
