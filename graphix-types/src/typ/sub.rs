@@ -51,7 +51,12 @@ impl From<anyhow::Error> for SubErr {
 /// Policy differences between `Decided` and `Solving` in [`relate_fn_core`].
 pub(crate) enum FnPolicy<'a> {
     Decided,
-    Solving { signature: bool, decl_sig: bool, deriving: bool, leaves: &'a [ArcStr] },
+    Solving {
+        signature: bool,
+        decl_sig: bool,
+        allow_known_defaults: bool,
+        leaves: &'a [ArcStr],
+    },
 }
 
 /// Mode-specific hooks for the unified subtyping engine (`sub <= sup`).
@@ -713,7 +718,7 @@ pub(crate) fn relate_fn_core<M: SubMode>(
                 return Err(SubErr::Mismatch);
             }
         }
-        FnPolicy::Solving { signature, decl_sig, deriving, leaves } => {
+        FnPolicy::Solving { signature, decl_sig, allow_known_defaults, leaves } => {
             for (name, fa) in fl.iter().filter(|(_, a)| a.kind.has_default()) {
                 match gl.iter().find(|(n, _)| n == name) {
                     Some((_, ga)) if !ga.kind.has_default() => (),
@@ -762,7 +767,7 @@ pub(crate) fn relate_fn_core<M: SubMode>(
                             })?;
                         }
                     }
-                    Some((_, ga)) if deriving => {
+                    Some((_, ga)) if allow_known_defaults => {
                         if let (Some(given), Some(wanted)) =
                             (fa.kind.default(), ga.kind.default())
                         {
@@ -846,7 +851,10 @@ pub(crate) fn holds_sealed_defer_rigid(
     d.check(sub, sup)
 }
 
-/// `t`'s structural identity, its cells by their own: two types with one
+/// `t`'s structural identity, its cells by their own — except cells currently
+/// in `UNIFYING_OPEN`, which all hash to [`UNIFYING_OPEN_IDENT`] so trait
+/// memos keep open placeholders distinct from decided `⊥` while sharing hits
+/// across open copies. Outside `in_unifying_open()`, two types with one
 /// identity are one type. Uses a single local memo map without allocating a
 /// full [`Decided`] state.
 pub(crate) fn identity(env: &Env, t: &Type) -> u128 {
@@ -948,34 +956,12 @@ fn collect_ident_parts(
 /// sharing memo hits across open copies.
 const UNIFYING_OPEN_IDENT: Side = 0x7a3f_9c51_e2b8_40d6_a194_6f2c_8b7e_3519;
 
-// CR claude for claude: [readability/low] Two comments still describe the code before
-// the marker. `in_unifying_open` in bounds/mod.rs says trait memos "must not cache
-// answers derived under" open placeholders, and they now do, by way of this marker.
-// `identity` above says cells go by their own and that "two types with one identity are
-// one type", while two different cells in `UNIFYING_OPEN` now share one. That is safe
-// for the memo as far as I can tell (750 random wrappers and 112 with the two cells
-// constrained differently got the verdicts of the commit before, which had no memo
-// there), but a new caller of `identity` would trust the comment. The loop below is
-// also a second copy of `decided`, with one test added. (rev1221i-03)
 fn type_ident(env: &Env, t: &Type, memo: &mut PinnedNodeMap<Side>) -> Side {
     let cur = if super::bounds::in_unifying_open() {
-        let mut c = Cow::Borrowed(t);
-        loop {
-            match c.as_ref() {
-                Type::TVar(tv) => {
-                    if super::bounds::unifying_open_has(tv.cell_addr()) {
-                        return UNIFYING_OPEN_IDENT;
-                    }
-                    match tv.binding() {
-                        Some(next) => c = Cow::Owned(next),
-                        None => break,
-                    }
-                }
-                Type::Settled(s) => c = Cow::Owned(s.typ.clone()),
-                _ => break,
-            }
+        match decided_stopping(t, super::bounds::unifying_open_has) {
+            Some(c) => c,
+            None => return UNIFYING_OPEN_IDENT,
         }
-        c
     } else {
         decided(t)
     };
@@ -1040,26 +1026,43 @@ struct Decided<'e> {
     )>,
 }
 
-/// `t` with the bindings of its top cells followed.
-pub(crate) fn decided(t: &Type) -> Cow<'_, Type> {
+fn decided_stopping<'a>(
+    t: &'a Type,
+    stop_cell: impl Fn(usize) -> bool,
+) -> Option<Cow<'a, Type>> {
     let mut b = match t {
-        Type::TVar(tv) => match tv.binding() {
-            Some(b) => b,
-            None => return Cow::Borrowed(t),
-        },
+        Type::TVar(tv) => {
+            if stop_cell(tv.cell_addr()) {
+                return None;
+            }
+            match tv.binding() {
+                Some(b) => b,
+                None => return Some(Cow::Borrowed(t)),
+            }
+        }
         Type::Settled(s) => s.typ.clone(),
-        _ => return Cow::Borrowed(t),
+        _ => return Some(Cow::Borrowed(t)),
     };
     loop {
         match &b {
-            Type::TVar(tv) => match tv.binding() {
-                Some(next) => b = next,
-                None => return Cow::Owned(b),
-            },
+            Type::TVar(tv) => {
+                if stop_cell(tv.cell_addr()) {
+                    return None;
+                }
+                match tv.binding() {
+                    Some(next) => b = next,
+                    None => return Some(Cow::Owned(b)),
+                }
+            }
             Type::Settled(s) => b = s.typ.clone(),
-            _ => return Cow::Owned(b),
+            _ => return Some(Cow::Owned(b)),
         }
     }
+}
+
+/// `t` with the bindings of its top cells followed.
+pub(crate) fn decided(t: &Type) -> Cow<'_, Type> {
+    decided_stopping(t, |_| false).unwrap()
 }
 
 fn container_parts(t: &Type) -> Option<SmallVec<[Type; 8]>> {

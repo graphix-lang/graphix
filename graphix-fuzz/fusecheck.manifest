@@ -635,6 +635,8 @@
 1	soak-dec20e/00_quantify_fed_closes_feeder_cells.gx
 3	soak-dec20f/00_deriving_unfolds_walk_union_alias.gx
 1	soak-dec22a/00_body_annotation_quantified_fn.gx
+1	soak-dec22c/00_callback_throws_defaulted_label.gx
+5	soak-dec22c/01_mono_reuse_generic_capture.gx
 0	soak-jul2026/01_clone_rebind_typedef_panic.gx
 1	soak-jul2026/02_slice_taint_placeholder_error.gx
 1	soak-jul2026/03_dead_dollar_stmt_kernel_abort.gx

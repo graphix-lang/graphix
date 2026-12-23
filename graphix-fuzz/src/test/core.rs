@@ -564,6 +564,31 @@ async fn must_reject_families_are_refused_where_their_rules_say() {
         "{:?}",
         rep.rejects
     );
+    // a lambda captured (directly or through a binding built from it) by an
+    // explicitly generic `let` hits the generic-capture rule before the two
+    // conflicting uses of `f` are reached: `f` is skipped as a mono-reuse site
+    for captured in [
+        "{ let f = |a| { let g = |x| (x, a); 0 }; \
+           let k: fn(x: 'a) -> 'a = |x| { let tm_f = once; f }; \
+           (f(1.0), f(true), k(-1), k(\"t\")) }",
+        "{ let f = |a| 0; let g = |y| f; \
+           let k = |x: 'a| { let _ = g; x }; \
+           (f(1.0), f(true), k(1)) }",
+    ] {
+        let rep = typemorph_subject(captured, per, TM_CAP).await.unwrap();
+        assert!(
+            rep.rejects.iter().all(|p| p.verdict.is_none()),
+            "{captured}: {:?}",
+            rep.rejects
+        );
+        assert!(
+            !rep.rejects.iter().any(
+                |p| p.id.starts_with("mono-reuse#") && p.mutant.contains("let f = {")
+            ),
+            "{captured}: {:?}",
+            rep.rejects
+        );
+    }
     // a writer's refusal meets what a let's uses decided, and a widening
     // what a connect decides: both are right sites
     for (prog, family) in [

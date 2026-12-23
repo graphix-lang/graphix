@@ -4051,6 +4051,39 @@ run!(
     FuseExpect::None
 );
 
+// Elaboration of callback builtins (`filter`, `array::group`, ...) checks
+// synthetic calls against already-checked types, so a defaulted-label
+// function carried as data (for example in a raised error payload) is not
+// refused during build.
+run!(
+    defaulted_label_in_callback_throws,
+    r#"{
+        let c = array::iter([1, 2, 3]);
+        let mut r: [null, `Caught] = null;
+        {
+            catch(e) r <- e ~ `Caught;
+            filter(c, |v| select v { 2 => error(v ~ { let x = 0; dbg })?, _ => true })
+        };
+        r$
+    }"#,
+    prints("\"Caught\"");
+    FuseExpect::Jit
+);
+
+run!(
+    defaulted_label_in_group_callback_throws,
+    r#"{
+        let mut r: [null, `Caught] = null;
+        {
+            catch(e) r <- e ~ `Caught;
+            array::group(0, |n, x| error(x ~ { let y = 0; dbg })?)
+        };
+        r$
+    }"#,
+    prints("\"Caught\"");
+    FuseExpect::Jit
+);
+
 // Siblings that reach one ordered queuefn wrapper keep their serial
 // order when the fields, arguments or operands would fork.
 const ORDERED_SIBLINGS_STAY_SERIAL: &str = r#"

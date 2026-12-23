@@ -1583,6 +1583,12 @@ pub(super) fn mono_reuse(
         if shared {
             continue;
         }
+        // an explicitly generic `let` that captures `f` (or a binding built
+        // from it) refuses the open monomorphic cell under the generic-capture
+        // rule before the two conflicting uses of `f` are reached
+        if captured_by_explicit_generic(block, si, &f.name) {
+            continue;
+        }
         let (calls, values, _) = forwarded_uses(&stmts, si, f);
         // a call's argument types its parameter only where the definition
         // left the parameter open
@@ -1728,6 +1734,210 @@ fn uses_reached(
         _ if is_f(n) => refs.push(at),
         _ => (),
     });
+}
+
+fn expr_value(e: &Expr) -> &Expr {
+    match &e.kind {
+        ExprKind::ExplicitParens(e) | ExprKind::SeqGuard(e) | ExprKind::Live(e) => {
+            expr_value(e)
+        }
+        ExprKind::SeqCapture(c) => expr_value(&c.live),
+        ExprKind::BinOp { op: BinOp::Sample | BinOp::StrictSample, rhs, .. } => {
+            expr_value(rhs)
+        }
+        _ => e,
+    }
+}
+
+fn has_written_tvar(t: &Type) -> bool {
+    let mut found = false;
+    fn go(t: &Type, found: &mut bool) {
+        if *found {
+            return;
+        }
+        match t {
+            Type::Param(_) | Type::TVar(_) => *found = true,
+            Type::Fn(ft) if !ft.quantifiers.is_empty() || !ft.bounds.is_empty() => {
+                *found = true;
+            }
+            _ => t.for_each_child(&mut |c| go(c, found)),
+        }
+    }
+    go(t, &mut found);
+    found
+}
+
+fn is_explicit_generic_bind(b: &BindExpr) -> bool {
+    if b.kind.is_mut() || b.pattern.single_bind().is_none() {
+        return false;
+    }
+    let ExprKind::Lambda(l) = &expr_value(&b.value).kind else {
+        return false;
+    };
+    !l.constraints.is_empty()
+        || l.args.iter().any(|a| a.constraint.as_ref().is_some_and(has_written_tvar))
+        || l.rtype.as_ref().is_some_and(has_written_tvar)
+        || l.throws.as_ref().is_some_and(has_written_tvar)
+        || b.typ.as_ref().is_some_and(has_written_tvar)
+}
+
+fn reaches_ref(e: &Expr, name: &str) -> bool {
+    let mut found = false;
+    let mut idx = 0;
+    typemorph::for_each_reached(e, name, true, &mut idx, &mut |_, n| {
+        if !found && matches!(&n.kind, ExprKind::Ref { name: r } if r.to_string() == name)
+        {
+            found = true;
+        }
+    });
+    found
+}
+
+/// Whether wrapping `block[si]` (`let f = |..| ..`) in a monomorphic block
+/// leaves an open cell that an explicitly generic `let` captures.
+fn captured_by_explicit_generic(block: &[Expr], si: usize, f: &str) -> bool {
+    fn walk_stmts(stmts: &[Expr], affected: &mut Vec<CompactString>) -> bool {
+        let saved = affected.clone();
+        for st in stmts {
+            if walk_expr(st, affected) {
+                *affected = saved;
+                return true;
+            }
+            let mentions = affected.iter().any(|a| reaches_ref(st, a));
+            if !mentions && matches!(st.kind, ExprKind::Bind(_) | ExprKind::Use { .. }) {
+                typemorph::each_bound(st, &mut |b| {
+                    if let Some(b) = b {
+                        affected.retain(|a| **a != *b);
+                    }
+                });
+                if affected.is_empty() {
+                    break;
+                }
+            }
+            if mentions && let ExprKind::Bind(lb) = &st.kind {
+                lb.pattern.with_names(&mut |n| {
+                    let name: CompactString = n.as_str().into();
+                    if !affected.contains(&name) {
+                        affected.push(name);
+                    }
+                });
+            }
+        }
+        *affected = saved;
+        false
+    }
+
+    fn walk_expr(e: &Expr, affected: &mut Vec<CompactString>) -> bool {
+        match &e.kind {
+            ExprKind::Block { exprs } => walk_stmts(exprs, affected),
+            ExprKind::Seq(s) => {
+                if let Some(t) = &s.trigger
+                    && walk_expr(t.expr(), affected)
+                {
+                    return true;
+                }
+                let mut inner = affected.clone();
+                typemorph::each_bound(e, &mut |b| {
+                    if let Some(b) = b {
+                        inner.retain(|a| **a != *b);
+                    }
+                });
+                if inner.is_empty() {
+                    return false;
+                }
+                for h in s.abort.iter().map(|a| &**a).chain(s.kind.flush().map(|a| &**a))
+                {
+                    if walk_expr(h, &mut inner) {
+                        return true;
+                    }
+                }
+                walk_stmts(&s.body, &mut inner)
+            }
+            ExprKind::TryWith(t) => {
+                if walk_stmts(&t.body, affected) {
+                    return true;
+                }
+                let mut inner = affected.clone();
+                inner.retain(|a| a.as_str() != t.bind.as_str());
+                !inner.is_empty() && walk_stmts(&t.handler, &mut inner)
+            }
+            ExprKind::Select(se) => {
+                if walk_expr(&se.arg, affected) {
+                    return true;
+                }
+                for (p, body) in se.arms.iter() {
+                    let mut inner = affected.clone();
+                    p.structure_predicate.with_names(&mut |n| {
+                        inner.retain(|a| a.as_str() != n.as_str());
+                    });
+                    if inner.is_empty() {
+                        continue;
+                    }
+                    if p.guard.as_ref().is_some_and(|g| walk_expr(g, &mut inner))
+                        || walk_expr(body, &mut inner)
+                    {
+                        return true;
+                    }
+                }
+                false
+            }
+            ExprKind::Catch(c) => {
+                if let Some(m) = c.role.manual()
+                    && walk_expr(m, affected)
+                {
+                    return true;
+                }
+                let mut inner = affected.clone();
+                inner.retain(|a| a.as_str() != c.bind.as_str());
+                if inner.is_empty() {
+                    return false;
+                }
+                walk_expr(&c.handler, &mut inner)
+                    || c.role.action().is_some_and(|a| walk_expr(a, &mut inner))
+            }
+            ExprKind::Bind(b) => {
+                let mut sub_affected = affected.clone();
+                if b.kind.is_rec() {
+                    b.pattern.with_names(&mut |n| {
+                        sub_affected.retain(|a| a.as_str() != n.as_str());
+                    });
+                }
+                if is_explicit_generic_bind(b)
+                    && sub_affected.iter().any(|a| reaches_ref(expr_value(&b.value), a))
+                {
+                    return true;
+                }
+                walk_expr(&b.value, &mut sub_affected)
+            }
+            ExprKind::Lambda(l) => {
+                for d in l.args.iter().filter_map(|a| a.kind.default()) {
+                    if walk_expr(d, affected) {
+                        return true;
+                    }
+                }
+                let LambdaBody::Expr(body) = &l.body else { return false };
+                let mut inner = affected.clone();
+                for a in l.args.iter() {
+                    a.pattern.with_names(&mut |n| {
+                        inner.retain(|x| x.as_str() != n.as_str());
+                    });
+                }
+                !inner.is_empty() && walk_expr(body, &mut inner)
+            }
+            _ => {
+                let mut hit = false;
+                e.for_each_child(&mut |c| {
+                    if !hit && walk_expr(c, affected) {
+                        hit = true;
+                    }
+                });
+                hit
+            }
+        }
+    }
+
+    let mut affected = vec![CompactString::from(f)];
+    walk_stmts(&block[si + 1..], &mut affected)
 }
 
 /// Family 5. A select over a set of variants with no catch-all and no

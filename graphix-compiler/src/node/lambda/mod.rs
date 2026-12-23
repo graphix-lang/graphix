@@ -440,7 +440,7 @@ impl Lambda {
     /// check (a builtin, an id two nodes share) is checked as a program's
     /// are, in a check of its own.
     fn check_alone(&mut self, ctx: &mut CompileCtx) -> Result<()> {
-        let mut check = bounds::Check::begin();
+        let mut check = bounds::Check::begin_elaboration();
         let zmark = check.began().then(|| crate::ZonkMark::begin(ctx));
         let res = Update::typecheck0(self, ctx).and_then(|()| check.end(&ctx.env));
         match res {

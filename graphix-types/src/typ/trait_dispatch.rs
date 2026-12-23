@@ -253,17 +253,6 @@ fn unfold_open(t: &Type) -> SmallVec<[Type; 8]> {
     unfold_in(t, &mut memo, true)
 }
 
-// CR claude for claude: [dead/low] Of what `follow_lowers` added, only the
-// `Type::Scheme` arm seems to be reached. I put a panic in the arm for an unbound cell
-// with lower bounds, and one where a scheme variable has a ⊥ lower bound. Neither fired
-// in a `--check` of 2,320 programs (the pins, the examples, the review repros, 840
-// wrappers over open unions, and the trait and mutability fixtures), while a panic in
-// the `Scheme` arm fired in 338. With the cell arm off, the graphix-types tests and the
-// `interp` tests of graphix-tests pass. `trait_may_hold` has one caller,
-// `Solving::fix`'s judging of a bound, and every open union I could make was a scheme
-// by then; I have not proved that it always is. Either pin a program that needs the
-// cell arm and the ⊥ tests, or take them out. If both arms stay, they are the same 30
-// lines twice and should be one. (rev1221i-02)
 fn unfold_in(
     t: &Type,
     memo: &mut PinnedNodeMap<SmallVec<[Type; 8]>>,
@@ -276,6 +265,35 @@ fn unfold_in(
     fn push_unique(out: &mut SmallVec<[Type; 8]>, m: Type) {
         if !out.iter().any(|o| strictly_identical(o, &m)) {
             out.push(m);
+        }
+    }
+    fn follow_lowers_of(
+        t: &Type,
+        addr: usize,
+        lowers: &[Type],
+        memo: &mut PinnedNodeMap<SmallVec<[Type; 8]>>,
+        active: &mut SmallVec<[usize; 8]>,
+        out: &mut SmallVec<[Type; 8]>,
+    ) {
+        if active.contains(&addr) || lowers.is_empty() {
+            push_unique(out, t.clone());
+            return;
+        }
+        active.push(addr);
+        let mut got: SmallVec<[Type; 8]> = SmallVec::new();
+        for l in lowers {
+            if !matches!(l, Type::Bottom) {
+                position(l, memo, true, active, &mut got);
+            }
+        }
+        active.pop();
+        if got.is_empty() {
+            push_unique(out, t.clone());
+        } else {
+            for m in got.iter() {
+                push_unique(out, m.clone());
+            }
+            memo.insert_id(addr, got);
         }
     }
     fn position(
@@ -309,31 +327,8 @@ fn unfold_in(
                         memo.insert_id(addr, got);
                     }
                     None if follow_lowers => {
-                        if active.contains(&addr) {
-                            push_unique(out, t.clone());
-                            return;
-                        }
                         let lowers = tv.cell_lower();
-                        if lowers.is_empty() {
-                            push_unique(out, t.clone());
-                            return;
-                        }
-                        active.push(addr);
-                        let mut got: SmallVec<[Type; 8]> = SmallVec::new();
-                        for l in lowers.iter() {
-                            if !matches!(l, Type::Bottom) {
-                                position(l, memo, follow_lowers, active, &mut got);
-                            }
-                        }
-                        active.pop();
-                        if got.is_empty() {
-                            push_unique(out, t.clone());
-                        } else {
-                            for m in got.iter() {
-                                push_unique(out, m.clone());
-                            }
-                            memo.insert_id(addr, got);
-                        }
+                        follow_lowers_of(t, addr, &lowers, memo, active, out);
                     }
                     None => push_unique(out, t.clone()),
                 }
@@ -351,31 +346,7 @@ fn unfold_in(
                     }
                     return;
                 }
-                if active.contains(&addr) {
-                    push_unique(out, t.clone());
-                    return;
-                }
-                let lowers = sr.lower();
-                if lowers.is_empty() {
-                    push_unique(out, t.clone());
-                    return;
-                }
-                active.push(addr);
-                let mut got: SmallVec<[Type; 8]> = SmallVec::new();
-                for l in lowers.iter() {
-                    if !matches!(l, Type::Bottom) {
-                        position(l, memo, follow_lowers, active, &mut got);
-                    }
-                }
-                active.pop();
-                if got.is_empty() {
-                    push_unique(out, t.clone());
-                } else {
-                    for m in got.iter() {
-                        push_unique(out, m.clone());
-                    }
-                    memo.insert_id(addr, got);
-                }
+                follow_lowers_of(t, addr, &sr.lower(), memo, active, out);
             }
             Type::Set(ms) => {
                 ms.iter().for_each(|m| position(m, memo, follow_lowers, active, out))

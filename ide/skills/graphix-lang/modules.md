@@ -138,33 +138,25 @@ no "string does not contain i64" let f = |c: Collection<string>| 1; f([1])
 no "CoreCollection is sealed" type Bag<'a> = Abstract<Array<'a>>; impl Collection for Bag<'_> { let fold = |b, init, f| array::fold(b.0, init, f); let filter_map = |b, f| Bag(array::filter_map(b.0, f)); let flat_map = |b, f| Bag(array::flat_map(b.0, |x| f(x).0)) }; impl CoreCollection for Bag<'_> {}; 1
 ```
 
-<!-- CR claude for claude: [doc-drift/low] The paragraph below is out of date
-since bab861cd4. It says a refused dispatch has three causes and that the
-message names no cause and no remedy. There is a fourth: a member that is
-a function or holds one, in an abstract type's arguments too, since a
-runtime test can't match it. `T::m(v)` over `v: [i64, fn(q: i64) -> i64]`
-is refused though both have an impl, and that message does name the cause
-and a `select` to write. `type W = Abstract<fn(q: i64) -> i64>`, with no
-parameter, is fine. Say so here, with a line for each in the cases fence.
-"Dispatch over a union" in book/src/udt/traits.md and the
-constraint-discharge rule in design/traits.md don't mention it either.
-(rev1221i-04) -->
 
 Dispatch is static on the self argument's type; a union self tests
 each member and calls its method, and fires as a call does (when the
 method fires, never for the receiver's fire alone). A call the dispatch cannot make is
-refused as `T does not contain X`, the trait and the self argument's
-type: the message names no cause and no remedy. The causes are three. A
-type, or a member of the union, has no impl. The self is a union and a
-method of the trait takes `self` beyond its receiver (another
-parameter, the bound of a variable, or a function's parameter or a
-writable reference's referent in its result, `-> {cb: fn(d: self) ->
-string}`; `self` as data or as what a returned function returns is each
-member's own): select on the value and call per member. Two members of
-the union may share a value where neither holds the other (`Array<[i64,
-string]>` beside `Array<[i64, null]>`; any two array types, lists or
-maps, which share the empty one): give the value one member's type, or
-select on it yourself.
+refused for one of four causes. Three report `T does not contain X` (the trait and
+the self argument's type, without naming cause or remedy): a type or a member of
+the union has no impl; the self is a union and a method of the trait takes `self`
+beyond its receiver (another parameter, the bound of a variable, or a function's
+parameter or a writable reference's referent in its result, `-> {cb: fn(d: self) ->
+string}`; `self` as data or as what a returned function returns is each member's
+own — select on the value and call per member); or two members of the union may
+share a value where neither holds the other (`Array<[i64, string]>` beside
+`Array<[i64, null]>`; any two array types, lists or maps, which share the empty
+one — give the value one member's type, or select on it yourself). The fourth: a
+member of the union is a function or holds one (including in an abstract type's
+arguments, `Bx<fn(q: i64) -> i64>`), which a runtime test cannot match; that
+refusal names the cause and a `select` to write when only one member holds a
+function. A parameterless abstract wrapper (`type W = Abstract<fn(q: i64) -> i64>`)
+carries its own runtime tag and dispatches fine.
 
 ```graphix,cases
 ok trait T { val m: fn(self) -> i64 }; impl T for i64 { let m = |s| 1 }; impl T for string { let m = |s| 2 }; let v: [i64, string] = 1; T::m(v)
@@ -177,6 +169,8 @@ no "T does not contain [Array<i64>, Array<string>]" trait T { val m: fn(self) ->
 ok trait T { val m: fn(self) -> i64 }; impl T for Array<i64> { let m = |s| 1 }; impl T for Array<string> { let m = |s| 2 }; let e: Array<i64> = []; T::m(e)
 ok trait T { val m: fn(self) -> i64 }; impl T for Array<i64> { let m = |s| 1 }; impl T for Array<string> { let m = |s| 2 }; let e: Array<i64> = []; let v: [Array<i64>, Array<string>] = e; select v { Array<i64> as a => T::m(a), Array<string> as b => T::m(b) }
 ok trait T { val m: fn(self) -> i64 }; impl T for Array<i64> { let m = |s| 1 }; impl T for null { let m = |s| 2 }; let v: [Array<i64>, null] = [1]; T::m(v)
+no "which a runtime test cannot match" trait T { val m: fn(self) -> i64 }; impl T for i64 { let m = |s| 1 }; impl T for fn(q: i64) -> i64 { let m = |s| 2 }; let v: [i64, fn(q: i64) -> i64] = 1; T::m(v)
+ok type W = Abstract<fn(q: i64) -> i64>; trait T { val m: fn(self) -> i64 }; impl T for W { let m = |s| 1 }; impl T for null { let m = |s| 2 }; let v: [W, null] = W(|q: i64| q); T::m(v)
 ```
 
 In an impl, `self` is the impl's target in every type the impl writes (a

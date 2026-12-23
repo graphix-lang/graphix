@@ -210,6 +210,14 @@ select v {
 }
 ```
 
+A union call is also refused if a member is a function or holds one (including
+in a parameterized abstract type's arguments, such as `Bx<fn(q: i64) -> i64>`),
+because a runtime type test cannot match a function type. When only one member
+holds a function, write a `select` that matches the other members and binds the
+function-holding member as the catch-all arm. A parameterless abstract wrapper
+(`type Wrap = Abstract<fn(q: i64) -> i64>`) carries its own runtime tag and
+dispatches over a union normally.
+
 ## Traits as Bounds
 
 A trait names no value's type; it constrains a type variable:

@@ -396,7 +396,7 @@ pub(crate) fn lower_over_operands(
     }
     // under a check by bounds what the build lowers to is checked by it
     let mut body = {
-        let mut check = crate::typ::bounds::Check::begin();
+        let mut check = crate::typ::bounds::Check::begin_elaboration();
         let zmark = crate::ZonkMark::begin(ctx);
         let res = (|| {
             let mut body = compile(ctx, flags, body, &scope, top_id)
@@ -1282,7 +1282,7 @@ impl Update for Bind {
                 self.typ = row.clone();
                 self.pattern.ids(&mut |id| ctx.env.retype(id, row.clone()));
             } else if !types.settle(ctx, &self.spec, &mut self.typ)? {
-                let mut check = bounds::Check::begin();
+                let mut check = bounds::Check::begin_elaboration();
                 let zmark = check.began().then(|| crate::ZonkMark::begin(ctx));
                 let res =
                     wrap!(self.node, self.typ.check_contains(&ctx.env, self.node.typ()))

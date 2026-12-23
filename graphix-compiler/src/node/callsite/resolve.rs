@@ -1205,7 +1205,7 @@ impl CallSite {
     pub(crate) fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         // a call the build makes (a collection's callback, a lowering) is
         // checked as a program's are, in a check of its own
-        let mut check = bounds::Check::begin();
+        let mut check = bounds::Check::begin_elaboration();
         let began = check.began();
         let zmark = began.then(|| crate::ZonkMark::begin(ctx));
         self.note_kept_view(ctx);

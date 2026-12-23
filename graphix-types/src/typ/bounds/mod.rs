@@ -83,7 +83,8 @@ thread_local! {
 }
 
 /// Whether an enclosing [`unifies`] probe is judging with defaulted-open
-/// placeholder cells (so trait memos must not cache answers derived under them).
+/// placeholder cells (so [`crate::typ::sub::identity`] hashes them under a
+/// fixed marker instead of their settled `⊥` binding).
 #[inline]
 pub(in crate::typ) fn in_unifying_open() -> bool {
     UNIFYING_OPEN.with_borrow(|v| !v.is_empty())
@@ -170,7 +171,11 @@ pub(crate) fn made(t: &Type) -> bool {
 /// asks of two types ([`Type::check_contains`], [`Type::contains`]) is
 /// asked of the solver.
 pub fn begin() {
-    ACTIVE.set(Some(Solving { places: true, ..Solving::default() }));
+    begin_with(false);
+}
+
+fn begin_with(elaborating: bool) {
+    ACTIVE.set(Some(Solving { places: true, elaborating, ..Solving::default() }));
     if !BUILDING.get() {
         BOUND_BY_OLD.set(Some(0))
     }
@@ -186,10 +191,23 @@ pub struct Check {
 
 impl Check {
     pub fn begin() -> Self {
+        Self::begin_inner(false)
+    }
+
+    /// Begin a build/elaboration check over already-checked types: when no
+    /// check is active, starts one with `elaborating` set so already-checked
+    /// defaulted-label function types (such as a callback's `throws`) are not
+    /// re-rejected as user-written higher-order optional-default types. When a
+    /// check is already active, joins it unchanged.
+    pub fn begin_elaboration() -> Self {
+        Self::begin_inner(true)
+    }
+
+    fn begin_inner(elaborating: bool) -> Self {
         let begins = !active();
         let arena = (begins && !arena::active()).then(|| FrameGuard::enter(false));
         if begins {
-            begin()
+            begin_with(elaborating)
         }
         Check { began: begins, _arena: arena }
     }
@@ -1014,6 +1032,10 @@ pub struct Solving {
     /// skips `made`/unused-type refusals and relaxes already-checked higher-order
     /// default-label guards, resolving any ambiguous union witness left in `held`.
     deriving: bool,
+    /// A build/elaboration check ([`Check::begin_elaboration`]) over already-checked
+    /// types: relaxes higher-order default-label guards when relating already-checked
+    /// types without relaxing `compared`, `type_directed`, or held-choice checks.
+    elaborating: bool,
     /// The labels the derived instance's call leaves out, whose defaults it
     /// passes.
     leaves: SmallVec<[ArcStr; 1]>,
@@ -2486,6 +2508,7 @@ impl Solving {
             sunk: _,
             through: _,
             deriving: _,
+            elaborating: _,
             leaves: _,
             signature: _,
             judged,

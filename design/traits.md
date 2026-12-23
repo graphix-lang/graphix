@@ -514,7 +514,10 @@ it writes a variable of its own (pins
 
 **Constraint discharge** (`typ/contains.rs`): a trait `Ref` on the
 left of `contains` is the predicate `trait_contains`: ⊥ yes, `Any` no,
-a union iff every member its dispatch tests (below) and no method of
+a union iff every member its dispatch tests (below), no member's dispatch test
+is or holds a function (`dispatch_holds_fn`, including functions inside an
+abstract type's type parameters, while allowing a parameterless abstract type
+wrapping a function), and no method of
 the trait takes `self` beyond its receiver (`TraitDef::
 self_beyond_receiver`: in another parameter, in the bound of a
 variable its signature holds, through bounds, or where its result takes

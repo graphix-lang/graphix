@@ -1622,15 +1622,6 @@ run!(
     FuseExpect::None
 );
 
-// CR claude for claude: [test-gap/medium] The half of the rev1221h-02 fix that the
-// check needs has no test. With `holds_fn` put back in place of `dispatch_holds_fn` in
-// `trait_holds_in`, and nowhere else, all 819 graphix-types tests, the 475 tests of
-// this file and the 7,909 `interp` tests of graphix-tests pass. The three abstract
-// cases below dispatch on the union itself, which is still refused then with the same
-// message. A union inside a tuple or a variant is what needs it: `Show::show((v,
-// null))` with `v: [Bx<fn(q: i64) -> i64>, null]` and `impl<'e: Show, 'f: Show> Show
-// for ('e, 'f)` then passes the check and fails the build. Add that program as a case.
-// probe: design/review-2026-12-21/repro/rev1221i-01.gx (rev1221i-01)
 #[tokio::test]
 async fn union_trait_dispatch_fn_holding_members_refused() -> Result<()> {
     for (name, src, expected, forbidden) in [
@@ -1784,6 +1775,20 @@ async fn union_trait_dispatch_fn_holding_members_refused() -> Result<()> {
             Some("Show::name"),
         ),
         (
+            "tuple_containing_abstract_param_fn_union",
+            r#"{
+                type Bx<'a> = Abstract<'a>;
+                trait Show { val show: fn(self) -> string };
+                impl<'e: Any> Show for Bx<'e> { let show = |self| "b" };
+                impl Show for null { let show = |self| "n" };
+                impl<'e: Show, 'f: Show> Show for ('e, 'f) { let show = |self| Show::show(self.0) };
+                let v: [Bx<fn(q: i64) -> i64>, null] = Bx(|q: i64| q);
+                Show::show((v, null))
+            }"#,
+            "select v { (null, null) as _ => .., f => Show::show(f) }",
+            None,
+        ),
+        (
             "two_fn_holding_members_omits_select_suggestion",
             r#"{
                 trait Show { val show: fn(self) -> string };
@@ -1822,5 +1827,22 @@ run!(
         (Show::show(v1), Show::show(v2))
     }"#,
     prints("[\"w\", \"b\"]");
+    FuseExpect::Jit
+);
+
+run!(
+    trait_may_hold_unfolds_open_tvar_lowers_in_composite,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl Show for (i64, null) { let show = |self| "in" };
+        impl Show for (string, null) { let show = |self| "sn" };
+        let g = 'c: Show |x: 'c| Show::show(x);
+        let f = |n: i64, y| {
+            let u = select n { 0 => y, 1 => 1, _ => "s" };
+            g((u, null))
+        };
+        f(0, 2)
+    }"#,
+    prints("\"in\"");
     FuseExpect::Jit
 );

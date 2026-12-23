@@ -1,0 +1,26 @@
+// A defaulted-label function (`dbg`) carried inside a callback's raised error
+// payload already passed `--check`; elaboration's `Check::begin_elaboration`
+// must not re-reject it when checking the synthetic callback call against
+// `catch(e)`'s zonked bind type.
+// Found by dec22c (aieka).
+{
+    let c = array::iter([1, 2, 3]);
+    let mut r: [null, `Caught] = null;
+    {
+        catch(e) r <- e ~ `Caught;
+        filter(
+            c,
+            |v| select v {
+                2 => error(v ~ {
+                    let tm_f = |tm_a: i64| {
+                        let tm_g = |tm_b: i64| (`Boom);
+                        tm_g(0)
+                    };
+                    dbg
+                })?,
+                _ => true
+            }
+        )
+    };
+    r$
+}

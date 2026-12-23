@@ -323,6 +323,13 @@ again, since its bind holds only the values that reach it:</p>
   Array&lt;[i64, string]&gt; as a =&gt; show(a)
 }
 </code></pre>
+<p>A union call is also refused if a member is a function or holds one (including
+in a parameterized abstract type's arguments, such as <code>Bx&lt;fn(q: i64) -&gt; i64&gt;</code>),
+because a runtime type test cannot match a function type. When only one member
+holds a function, write a <code>select</code> that matches the other members and binds the
+function-holding member as the catch-all arm. A parameterless abstract wrapper
+(<code>type Wrap = Abstract&lt;fn(q: i64) -&gt; i64&gt;</code>) carries its own runtime tag and
+dispatches over a union normally.</p>
 <h2 id="traits-as-bounds"><a class="header" href="#traits-as-bounds">Traits as Bounds</a></h2>
 <p>A trait names no value's type; it constrains a type variable:</p>
 <pre><code class="language-graphix fragment">let describe = 'a: Show |x: 'a| "&lt;[show(x)]&gt;";

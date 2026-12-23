@@ -80,7 +80,10 @@ return unannotated: in a written binding that is a cell outside the
 definition, and meeting the variable is its escape, refused first. Nor one
 whose first parameter's declared variable another parameter or the return
 holds: the copy narrowed to one type asks its body to take the two as one,
-which the definition refuses ("['a, T] must be one type").
+which the definition refuses ("['a, T] must be one type"). Nor one captured
+(directly or through a binding built from it) by an explicitly generic `let`:
+making `f` monomorphic leaves its parameter cell undecided, so the generic
+binding refuses the capture first ("a generic function cannot capture").
 Mutation: instantiate the lambda once through a block into a written binding,
 and write it the lambda with its first parameter annotated at the first use's
 type and without the declared variables that leaves its signature not holding
