@@ -1,0 +1,5 @@
+// The note should name `k`, the variable the program wrote.
+let go = 0;
+
+let mut k = 3;
+seqq go { let f = |x| { let j = k; x + x }; (f(1), f(1.5)) }

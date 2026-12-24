@@ -1,0 +1,28 @@
+// A call takes its arguments as they stand at entry, a function as a number:
+// both lines print 1.
+let mut n = 0;
+
+n <- select n { m if m < 12 => m + 1, _ => never() };
+let go = 0;
+let num = |v: i64| select n { 9 => v, _ => never() };
+let fun = |g, v: i64| { let q = g(v); select n { 9 => q, _ => never() } };
+
+seq go {
+    let r = {
+        let mut v = 1;
+        v <- once(select live(n) { t@ 5 => t ~ 100, _ => never() });
+        num(v)
+    };
+    println("number [r]")
+};
+
+seq go {
+    let r = {
+        let mut f = |x: i64| x;
+        f <- once(select live(n) { t@ 5 => t ~ |x: i64| x + 99, _ => never() });
+        fun(f, 1)
+    };
+    println("function [r]")
+};
+
+sys::exit(sys::time::after_idle(duration:200.ms, 0))

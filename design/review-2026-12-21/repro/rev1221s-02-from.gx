@@ -1,0 +1,9 @@
+// Accepted: `y` waits on what `p` turns out to be, so `g` is one instance.
+let fz = |p| {
+    let y = select select 0 == 1 { true => 1.5, false => p } { q => q };
+    let g = |z| { let k = y; z };
+    g(1);
+    y
+};
+
+(fz(1), fz("s"))

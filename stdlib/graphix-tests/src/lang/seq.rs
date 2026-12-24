@@ -1329,6 +1329,21 @@ run!(
     FuseExpect::Jit
 );
 
+// CR claude for claude: [test-gap/medium] Three parts of 2a3fe1865 can be undone
+// with the type tests and the interpreter-mode language tests still passing.
+// Each has a program that tells, to add as a test:
+// - `CallSite::update`: without the `arm_slept && !fresh_step` branch, a call
+//   whose arm slept and woke runs a later replacement's constants. The probe
+//   `-arm` prints an extra `born b`. Only `rev1221r-01`'s side of the branch is
+//   tested, that it must not run without a sleep.
+// - `LocalScope::shadow`: without `!b.kind.is_mut()`, a step passes a written
+//   function to a call live, where it passes a written number as it stood at
+//   the call. The probe `-mut` prints `function 100` for `function 1`, as the
+//   parent commit does, so this is a fix no test holds.
+// - `Solving::walk_captured_inflow`: without its walk of `from`, a capture is
+//   settled before the parameter behind it is known, and the probe `-from`,
+//   which should pass, is refused with `f64 does not contain i64`.
+// probe: design/review-2026-12-21/repro/rev1221s-02-{arm,mut,from}.gx (rev1221s-02)
 run!(
     seq_dynamic_callee_bottom_then_replacement_born,
     r#"{

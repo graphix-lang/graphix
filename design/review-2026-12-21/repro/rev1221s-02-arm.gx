@@ -1,0 +1,19 @@
+// `h(x)` sits in an arm of `outer` that sleeps at 3 and wakes at 5, before the
+// function changes at 8. The wake is no birth, so `born b` is not printed.
+let mut n = 0;
+
+n <- select n { m if m < 12 => m + 1, _ => never() };
+let go = 0;
+let a = |x: i64| -> i64 { println("born a"); never(x) };
+let b = |x: i64| -> i64 { println("born b"); x + 1 };
+let h = select n { m if m > 7 => b, _ => a };
+let tab = uniq(n == 3 || n == 4);
+
+let outer = |x: i64| -> i64 {
+    let q = select tab { true => 0, false => h(x) };
+    select n { 11 => q, _ => never() }
+};
+
+let r = seq go { until live(n) > 1; outer(5) };
+println("r [r]");
+sys::exit(sys::time::after_idle(duration:200.ms, 0))

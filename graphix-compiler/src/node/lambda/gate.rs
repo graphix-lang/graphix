@@ -99,6 +99,15 @@ pub(in crate::node) fn open_outer_capture(
                 && seen.insert(bind.id)
             {
                 let id = bind.id;
+                // CR claude for claude: [readability/low] In a `seq` or `seqq`, the "was not
+                // generalized" note still shows the lowering's own name for the capture:
+                // `annotate #seqs46..51_0_0_#seqqcap46..51_0_k where it is bound`, for a
+                // variable the program calls `k`. The refusals in this file go through
+                // `display_bind_name`; the names collected here, which `Bind` hands to the
+                // note, do not. `display_bind_name(&bind.name)` here fixes `seqq`, `seq` and
+                // the trigger alike (tried: the notes say `k` and `go`, and the type tests and
+                // the interpreter-mode language tests pass).
+                // probe: design/review-2026-12-21/repro/rev1221s-01.gx (rev1221s-01)
                 let bind_name = bind.name.clone();
                 let typ = crate::node::bind::active_rec_sig(ctx, &bind.typ)
                     .unwrap_or_else(|| bind.typ.clone());
