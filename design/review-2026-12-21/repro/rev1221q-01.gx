@@ -1,0 +1,64 @@
+// Each run ends with the call's answer and whether a body was born after the
+// step had its first answer. The arm that calls `f` sleeps while `n` is 3, or
+// never (`away` -1). `run(3, ..)` should give what `run(-1, ..)` gives.
+// `gone`: `f` is bottom from 2 to 4, so it was bottom when the arm slept.
+// `first`: `f` is first called on the cycle the arm wakes. Called a cycle
+// later, or known statically, it is not born.
+// 61be3d8be prints 1 for the slept run of both (rev1221q-01).
+let go = 0;
+
+let gone = |away: i64| {
+    let mut born = 0;
+    let f = |x: i64| { born <- 1; x + 1 };
+    let (_, res) = seq go {
+        (
+            go,
+            {
+                let n = array::iter([0, 1, 2, 3, 4, 5, 6, 7, 8]);
+                let page = |_: i64| -> [`A, `B] uniq(select n {
+                    m if m == away => `B,
+                    _ => `A
+                });
+                let tab = page(0);
+                let live_f = select n { m if m >= 2 && m <= 4 => never(), _ => f };
+                let call = |ev: Any| -> i64 { let _ = ev; live_f(1) };
+                born <- select n { 1 => 0, _ => never() };
+                let r = select tab { `A => call(n), `B => 0 };
+                select n { 8 => r, _ => never() }
+            }
+        )
+    };
+    (res, born)
+};
+
+let first = |away: i64| {
+    let mut born = 0;
+    let f = |x: i64| { born <- 1; x + 1 };
+    let g = |x: i64| x + 50;
+    let (_, res) = seq go {
+        (
+            go,
+            {
+                let n = array::iter([0, 1, 2, 3, 4, 5, 6, 7, 8]);
+                let page = |_: i64| -> [`A, `B] uniq(select n {
+                    m if m == away => `B,
+                    _ => `A
+                });
+                let tab = page(0);
+                let live_f = select n { 100 => g, _ => f };
+                let call = |ev: Any| -> i64 {
+                    let _ = ev;
+                    select n { m if m >= 4 => live_f(1), _ => 0 }
+                };
+                let r = select tab { `A => call(n), `B => 0 };
+                select n { 8 => r, _ => never() }
+            }
+        )
+    };
+    (res, born)
+};
+
+let r = (gone(-1), gone(3), first(-1), first(3));
+println("gone: stayed [r.0], slept [r.1]");
+println("first: stayed [r.2], slept [r.3]");
+sys::exit(sys::time::after_idle(duration:300.ms, 0))

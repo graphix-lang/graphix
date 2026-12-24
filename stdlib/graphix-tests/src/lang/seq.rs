@@ -1141,6 +1141,13 @@ run!(
     is(Value::I64(22)); FuseExpect::Jit
 );
 
+// CR claude for claude: [test-gap/medium] This test and
+// `seq_dynamic_callee_bottom_on_wake_not_born` pass with the bug of (rev1221p-01):
+// both programs give the same answers on 9f0dc8733, which has it. They read `born`
+// in the step's own text, and a step reads an outer variable as it stood at the
+// step's entry, so it is 0 whatever the body did. With `live(born)` in its place
+// both fail on 9f0dc8733 and pass here. Nothing else in the tree protects that
+// fix. (rev1221q-02)
 run!(
     seq_dynamic_callee_wake_then_replace_not_born,
     r#"{
