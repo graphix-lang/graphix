@@ -542,22 +542,8 @@ fn unfold_singleton_lower(env: &Env, l: &Type, out: &mut SmallVec<[Type; 4]>) ->
     if matches!(s, Type::Set(_) | Type::Ref(_) | Type::App(..))
         && has_collapsible(env, &s, &mut TypeSeen::new())
     {
-        // CR claude for claude: [dead/low] The check below never fires, and it hides the
-        // fix it sits beside. `has_collapsible` and `collect` now read a body the same
-        // way, so a type the first says can be split is never handed back whole by the
-        // second. It fired in none of 9,353 programs, the graphix-types tests or the
-        // `interp` tests of graphix-tests. But with `&body` put back to `shallow(&body)`,
-        // the bug of (rev1221n-01), it catches the hang, so the two new pins and both
-        // suites still pass and nothing protects that fix. Take the check out and end on
-        // `collect(..); true`: then the pins hang if `&body` is undone. (rev1221o-01)
-        let start = out.len();
         collect(env, &s, &mut TypeSeen::new(), out);
-        if out.len() == start + 1 && strictly_identical(&out[start], &s) {
-            out.pop();
-            false
-        } else {
-            true
-        }
+        true
     } else {
         false
     }
@@ -1215,7 +1201,6 @@ impl Solving {
                 self.reach_filtered(&Type::TVar(v), &mut waiting, |u| !fixed_singleton(u))
             }
         }
-        let mut open_selects: LPooled<Vec<usize>> = LPooled::take();
         for &id in select_ids.iter() {
             if self.select_pending(id) {
                 for v in self.select_cells(id) {
@@ -1223,8 +1208,6 @@ impl Solving {
                         !fixed_singleton(u)
                     })
                 }
-            } else {
-                open_selects.push(id);
             }
         }
         for (_, out, raised, _, _) in self.strips[strip_start..].iter() {
@@ -1246,83 +1229,42 @@ impl Solving {
             }
         }
         if !waiting.is_empty() {
-            let mut select_by_in: LPooled<AHashMap<usize, SmallVec<[usize; 2]>>> =
-                LPooled::take();
-            for &id in open_selects.iter() {
-                for v in self.select_ins(id) {
-                    select_by_in.entry(v.cell_addr()).or_default().push(id);
-                }
-            }
             let lower_into = self.lower_into(mark.cells);
-            let mut direct_seen: LPooled<AHashSet<usize>> = LPooled::take();
             let mut direct: LPooled<Vec<TVar>> = LPooled::take();
             let mut interior: LPooled<Vec<TVar>> = LPooled::take();
             for v in waiting.iter() {
-                direct_seen.insert(v.cell_addr());
                 direct.push(v.clone());
                 interior.push(v.clone());
             }
             let mut next: SmallVec<[TVar; 8]> = SmallVec::new();
-            let mut fired_selects: LPooled<AHashSet<usize>> = LPooled::take();
-            while !direct.is_empty() || !interior.is_empty() {
-                // Direct head-level flow: new top-level values may arrive at `v`,
-                // so its upper bounds, sinks, and uses may fire.
-                while let Some(v) = direct.pop() {
-                    if !v.is_open() {
-                        continue;
-                    }
-                    next.clear();
-                    outflow_cells(&v, None, true, &mut next);
-                    for u in next.drain(..) {
-                        if u.is_open() && !fixed_singleton(&u) {
-                            if waiting.insert(&u) {
-                                interior.push(u.clone());
-                            }
-                            if direct_seen.insert(u.cell_addr()) {
-                                direct.push(u);
-                            }
-                        }
+            // Direct head-level flow: new top-level values may arrive at `v`,
+            // so its upper bounds, sinks, and uses may fire.
+            while let Some(v) = direct.pop() {
+                if !v.is_open() {
+                    continue;
+                }
+                next.clear();
+                outflow_cells(&v, None, true, &mut next);
+                for u in next.drain(..) {
+                    if u.is_open() && !fixed_singleton(&u) && waiting.insert(&u) {
+                        interior.push(u.clone());
+                        direct.push(u);
                     }
                 }
-                // Interior containment: `v` appears inside a constructor in `u`'s
-                // lower bounds (e.g. `List<v>`). `u` must wait so fixing `u` does
-                // not prematurely fix `v`, but interior changes cannot re-trigger
-                // `u`'s already-met uses, except a select inspecting `u`.
-                while let Some(v) = interior.pop() {
-                    if !v.is_open() {
-                        continue;
-                    }
-                    // CR claude for claude: [test-gap/low] No test needs this step. With
-                    // it switched off, the four new tests in types.rs still pass, as do
-                    // all 889 pins, the graphix-types tests and the `interp` tests of
-                    // graphix-tests, and none of 5,200 random captures of a select's result changes
-                    // verdict. `mutable_interior_select_scrutinee_captured_by_generic_refused`
-                    // looks like its test, but the parent refuses that program too, and
-                    // so does this commit without the step. Find a program that is
-                    // wrongly accepted without it and pin it, or drop the step with
-                    // `open_selects`, `select_by_in` and `fired_selects`. (rev1221p-03)
-                    if let Some(ids) = select_by_in.get(&v.cell_addr()) {
-                        for &id in ids.iter() {
-                            if fired_selects.insert(id) {
-                                for u in self.select_cells(id) {
-                                    if u.is_open() && !fixed_singleton(&u) {
-                                        if waiting.insert(&u) {
-                                            interior.push(u.clone());
-                                        }
-                                        if direct_seen.insert(u.cell_addr()) {
-                                            direct.push(u);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    next.clear();
-                    outflow_cells(&v, Some(&lower_into), false, &mut next);
-                    for u in next.drain(..) {
-                        if u.is_open() && !fixed_singleton(&u) && waiting.insert(&u) {
-                            interior.push(u);
-                        }
+            }
+            // Interior containment: `v` appears inside a constructor in `u`'s
+            // lower bounds (e.g. `List<v>`). `u` must wait so fixing `u` does
+            // not prematurely fix `v`, but interior changes cannot re-trigger
+            // `u`'s already-met uses.
+            while let Some(v) = interior.pop() {
+                if !v.is_open() {
+                    continue;
+                }
+                next.clear();
+                outflow_cells(&v, Some(&lower_into), false, &mut next);
+                for u in next.drain(..) {
+                    if u.is_open() && !fixed_singleton(&u) && waiting.insert(&u) {
+                        interior.push(u);
                     }
                 }
             }

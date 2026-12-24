@@ -1140,3 +1140,110 @@ run!(
 }"#,
     is(Value::I64(22)); FuseExpect::Jit
 );
+
+run!(
+    seq_dynamic_callee_wake_then_replace_not_born,
+    r#"{
+    let go = 0;
+    let run = |away: i64, replace_at: i64| {
+        let mut born = 0;
+        let mut f = |x: i64| x + 1;
+        let (_, res) = seq go {
+            (
+                go,
+                {
+                    let n = array::iter([0, 1, 2, 3, 4, 5, 6, 7, 8]);
+                    let page = |_: i64| -> [`A, `B] uniq(select n {
+                        m if m == away => `B,
+                        _ => `A
+                    });
+                    let tab = page(0);
+                    let call = |ev: Any| -> i64 { let _ = ev; f(1) };
+                    f <- select n {
+                        m if m == replace_at => |x: i64| { born <- 1; x + 7 },
+                        _ => never()
+                    };
+                    let r = select tab { `A => call(n), `B => 0 };
+                    select n { 8 => (r, born), _ => never() }
+                }
+            )
+        };
+        res
+    };
+    (
+        run(-1, 5),
+        run(3, 5),
+        run(-1, 2),
+        run(3, 2),
+        run(-1, 3),
+        run(3, 3)
+    )
+}"#,
+    prints("[[i64:8, i64:0], [i64:8, i64:0], [i64:8, i64:0], [i64:8, i64:0], [i64:8, i64:0], [i64:8, i64:0]]");
+    FuseExpect::Jit
+);
+
+run!(
+    seq_deferred_collection_first_bind_in_wake_arm,
+    r#"{
+    let in0 = 0;
+    let in1 = 1;
+    let tm_f = |_: i64| seq in0 {
+        let _ = await(in1);
+        (in0, {
+            let n = array::iter([0, 1, 2, 3, 4, 5, 6]);
+            let tab = { let t = |_: i64| uniq(select n { 3 => `B, _ => `A }); t(0) };
+            let click = select n { 1 => null, _ => never() };
+            let h = |ev: Any| -> i64 {
+                let _ = ev;
+                select n {
+                    m if m >= 4 => {
+                        let mut c = 99;
+                        c <- array::fold([1, 1], 0, |acc, x| acc + x);
+                        c
+                    },
+                    _ => 0
+                }
+            };
+            let r = select tab { `A => h(click), `B => 0 };
+            select n { 6 => r, _ => never() }
+        })
+    };
+    let (_, v) = ({ let g = |#d = tm_f, _: i64| d; g(0) })(0);
+    v
+}"#,
+    is(Value::I64(99)); FuseExpect::None
+);
+
+run!(
+    seq_dynamic_callee_bottom_on_wake_not_born,
+    r#"{
+    let go = 0;
+    let run = |away: i64| {
+        let mut born = 0;
+        let f0 = |x: i64| { born <- 1; x + 1 };
+        let (_, res) = seq go {
+            (
+                go,
+                {
+                    let n = array::iter([0, 1, 2, 3, 4, 5, 6, 7, 8]);
+                    let page = |_: i64| -> [`A, `B] uniq(select n {
+                        m if m == away => `B,
+                        _ => `A
+                    });
+                    let tab = page(0);
+                    let f_live = select n { 4 => never(), _ => f0 };
+                    let call = |ev: Any| -> i64 { let _ = ev; f_live(1) };
+                    born <- select n { 1 => 0, _ => never() };
+                    let r = select tab { `A => call(n), `B => 0 };
+                    select n { 8 => (r, born), _ => never() }
+                }
+            )
+        };
+        res
+    };
+    (run(-1), run(3))
+}"#,
+    prints("[[i64:2, i64:0], [i64:2, i64:0]]");
+    FuseExpect::Jit
+);
