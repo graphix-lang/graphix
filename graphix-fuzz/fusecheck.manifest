@@ -642,6 +642,8 @@
 2	soak-dec23a/02_nested_alias_union_open_member_soak.gx
 1	soak-dec23a/03_named_union_bound_members_singleton.gx
 1	soak-dec23a/04_identity_alias_bound_member_singleton.gx
+0	soak-dec23b/00_deferred_collection_wake_fresh_frame.gx
+2	soak-dec23b/01_block_wrap_select_scrutinee_capture.gx
 0	soak-jul2026/01_clone_rebind_typedef_panic.gx
 1	soak-jul2026/02_slice_taint_placeholder_error.gx
 1	soak-jul2026/03_dead_dollar_stmt_kernel_abort.gx

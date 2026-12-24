@@ -1081,3 +1081,62 @@ run!(
         let result = "[f]"
     "#,
     "/test/m.gx" => r#"let t = 0"#; FuseExpect::Jit);
+
+run!(
+    seq_deferred_collection_wake_in_fresh_frame,
+    r#"{
+    let in0 = 0;
+    let in1 = 1;
+    let tm_f = |_: i64| {
+        let a = seq in0 {
+            let _ = await(in1);
+            (in0, {
+                let n = array::iter([0, 1, 2, 3, 4, 5]);
+                let tab = { let t = |_: i64| uniq(select n { 3 => `B, _ => `A }); t(0) };
+                let click = select n { 1 => null, 2 => null, _ => never() };
+                let h = |ev: Any| -> i64 {
+                    let mut c = array::fold([1, 1], 0, |a, x| a + x);
+                    c <- ev ~ c + 10;
+                    c
+                };
+                let r = select tab { `A => h(click), `B => 0 };
+                select n { 5 => r, _ => never() }
+            })
+        };
+        a
+    };
+    let (_, v) = ({ let g = |#d = tm_f, _: i64| d; g(0) })(0);
+    v
+}"#,
+    is(Value::I64(22)); FuseExpect::None
+);
+
+run!(
+    seq_dynamic_callee_wake_in_fresh_frame,
+    r#"{
+    let in0 = 0;
+    let in1 = 1;
+    let f = select in0 == 0 { true => |x: i64| x + 1, false => |x: i64| x + 2 };
+    let tm_f = |_: i64| {
+        let a = seq in0 {
+            let _ = await(in1);
+            (in0, {
+                let n = array::iter([0, 1, 2, 3, 4, 5]);
+                let tab = { let t = |_: i64| uniq(select n { 3 => `B, _ => `A }); t(0) };
+                let click = select n { 1 => null, 2 => null, _ => never() };
+                let h = |ev: Any| -> i64 {
+                    let mut c = f(1);
+                    c <- ev ~ c + 10;
+                    c
+                };
+                let r = select tab { `A => h(click), `B => 0 };
+                select n { 5 => r, _ => never() }
+            })
+        };
+        a
+    };
+    let (_, v) = ({ let g = |#d = tm_f, _: i64| d; g(0) })(0);
+    v
+}"#,
+    is(Value::I64(22)); FuseExpect::Jit
+);

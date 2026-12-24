@@ -1,0 +1,22 @@
+// Wrapping an immutable concrete scrutinee (or tuple of concrete values) in a
+// block `{ let t = ...; t }` must stay concrete so a generic function capturing
+// the select's result settles without requiring an annotation.
+{
+    let x: [null, fn(i64) -> i64] = select 0 == 1 {
+        true => |a: i64| a,
+        false => null
+    };
+    let y = select { let t = x; t } {
+        null as _ => 0,
+        f => f(1)
+    };
+    let z = select { let t = (x, 1); t } {
+        (null, _) => 0,
+        (f, _) => f(1)
+    };
+    let g = 'c: Any |a: 'c| -> 'c select y + z == 0 {
+        true => a,
+        false => a
+    };
+    g(42)
+}

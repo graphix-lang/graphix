@@ -20675,3 +20675,52 @@ run!(
 }"#,
     is(Value::I64(2))
 );
+
+run!(
+    block_wrap_select_scrutinee_captured_by_generic,
+    r#"{
+    let x: [null, fn(i64) -> i64] = select 0 == 1 { true => |a: i64| a, false => null };
+    let y = select { let t = x; t } { null as _ => 0, f => f(1) };
+    let g = 'c: Any |z: 'c| -> 'c select y == 0 { true => z, false => z };
+    g(1)
+}"#,
+    is(Value::I64(1))
+);
+
+run!(
+    block_wrap_tuple_select_scrutinee_captured_by_generic,
+    r#"{
+    let x: [null, fn(i64) -> i64] = select 0 == 1 { true => |a: i64| a, false => null };
+    let y = select { let t = (x, 1); t } { (null, _) => 0, (f, _) => f(1) };
+    let g = 'c: Any |z: 'c| -> 'c select y == 0 { true => z, false => z };
+    g(1)
+}"#,
+    is(Value::I64(1))
+);
+
+run!(
+    block_wrap_rigid_select_scrutinee_captured_by_generic,
+    r#"{
+    let outer = |x: [null, fn('a) -> i64], v: 'a| {
+        let y = select { let t = x; t } { null as _ => 0, f => f(v) };
+        let g = 'c: Any |z: 'c| -> 'c select y == 0 { true => z, false => z };
+        g(1)
+    };
+    outer(null, 0)
+}"#,
+    is(Value::I64(1))
+);
+
+run!(
+    mutable_interior_select_scrutinee_captured_by_generic_refused,
+    r#"{
+    let mut a = 1;
+    let t = (a, 2);
+    let y = select t { (1, _) => 10, (x, _) => x };
+    let g = 'c: Any |z: 'c| -> 'c select y == 0 { true => z, false => z };
+    a <- "oops";
+    g(1)
+}"#,
+    refused("a generic function cannot capture `y` whose type is not yet decided");
+    FuseExpect::None
+);

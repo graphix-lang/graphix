@@ -1155,19 +1155,16 @@ impl Solving {
     /// Open cells reachable from unmet uses, held unions, pending selects, or
     /// pending `?`/`$` strips starting from `mark`.
     fn waiting_cells(&self, env: &Env, mark: ScopeMark) -> Cells {
-        self.waiting_cells_with(env, mark, false, None)
+        self.waiting_cells_with(env, mark, None)
     }
 
-    /// [`Self::waiting_cells`]; with `all_open_selects`, also includes selects
-    /// that already routed once but still have open scrutinee/residue cells
-    /// that could receive further flows later in the block; `extra_seeds`
-    /// seeds additional open cells that may receive further writes later in
-    /// the block (such as `<-` targets or live negative-position cells).
+    /// [`Self::waiting_cells`]; `extra_seeds` seeds additional open cells that
+    /// may receive further writes later in the block (such as `<-` targets or
+    /// live negative-position cells).
     fn waiting_cells_with(
         &self,
         env: &Env,
         mark: ScopeMark,
-        all_open_selects: bool,
         extra_seeds: Option<&AHashSet<usize>>,
     ) -> Cells {
         // A `Singleton` cell bounded within `Primitive` that already has a
@@ -1218,20 +1215,16 @@ impl Solving {
                 self.reach_filtered(&Type::TVar(v), &mut waiting, |u| !fixed_singleton(u))
             }
         }
+        let mut open_selects: LPooled<Vec<usize>> = LPooled::take();
         for &id in select_ids.iter() {
-            let active = match all_open_selects {
-                false => self.select_pending(id),
-                true => {
-                    !self.selects[id].waiting.is_empty()
-                        || !self.select_ins(id).is_empty()
-                }
-            };
-            if active {
+            if self.select_pending(id) {
                 for v in self.select_cells(id) {
                     self.reach_filtered(&Type::TVar(v), &mut waiting, |u| {
                         !fixed_singleton(u)
                     })
                 }
+            } else {
+                open_selects.push(id);
             }
         }
         for (_, out, raised, _, _) in self.strips[strip_start..].iter() {
@@ -1253,38 +1246,74 @@ impl Solving {
             }
         }
         if !waiting.is_empty() {
-            let mut work: LPooled<Vec<TVar>> = LPooled::take();
-            work.extend(waiting.iter().cloned());
-            let mut next: SmallVec<[TVar; 8]> = SmallVec::new();
-            // Direct head-level flow: new top-level values may arrive at `v`,
-            // so its upper bounds, sinks, and uses may fire.
-            while let Some(v) = work.pop() {
-                if !v.is_open() {
-                    continue;
-                }
-                next.clear();
-                outflow_cells(&v, None, true, &mut next);
-                for u in next.drain(..) {
-                    if u.is_open() && !fixed_singleton(&u) && waiting.insert(&u) {
-                        work.push(u);
-                    }
+            let mut select_by_in: LPooled<AHashMap<usize, SmallVec<[usize; 2]>>> =
+                LPooled::take();
+            for &id in open_selects.iter() {
+                for v in self.select_ins(id) {
+                    select_by_in.entry(v.cell_addr()).or_default().push(id);
                 }
             }
-            // Interior containment: `v` appears inside a constructor in `u`'s
-            // lower bounds (e.g. `List<v>`). `u` must wait so fixing `u` does
-            // not prematurely fix `v`, but interior changes cannot re-trigger
-            // `u`'s already-met uses.
             let lower_into = self.lower_into(mark.cells);
-            work.extend(waiting.iter().cloned());
-            while let Some(v) = work.pop() {
-                if !v.is_open() {
-                    continue;
+            let mut direct_seen: LPooled<AHashSet<usize>> = LPooled::take();
+            let mut direct: LPooled<Vec<TVar>> = LPooled::take();
+            let mut interior: LPooled<Vec<TVar>> = LPooled::take();
+            for v in waiting.iter() {
+                direct_seen.insert(v.cell_addr());
+                direct.push(v.clone());
+                interior.push(v.clone());
+            }
+            let mut next: SmallVec<[TVar; 8]> = SmallVec::new();
+            let mut fired_selects: LPooled<AHashSet<usize>> = LPooled::take();
+            while !direct.is_empty() || !interior.is_empty() {
+                // Direct head-level flow: new top-level values may arrive at `v`,
+                // so its upper bounds, sinks, and uses may fire.
+                while let Some(v) = direct.pop() {
+                    if !v.is_open() {
+                        continue;
+                    }
+                    next.clear();
+                    outflow_cells(&v, None, true, &mut next);
+                    for u in next.drain(..) {
+                        if u.is_open() && !fixed_singleton(&u) {
+                            if waiting.insert(&u) {
+                                interior.push(u.clone());
+                            }
+                            if direct_seen.insert(u.cell_addr()) {
+                                direct.push(u);
+                            }
+                        }
+                    }
                 }
-                next.clear();
-                outflow_cells(&v, Some(&lower_into), false, &mut next);
-                for u in next.drain(..) {
-                    if u.is_open() && !fixed_singleton(&u) && waiting.insert(&u) {
-                        work.push(u);
+                // Interior containment: `v` appears inside a constructor in `u`'s
+                // lower bounds (e.g. `List<v>`). `u` must wait so fixing `u` does
+                // not prematurely fix `v`, but interior changes cannot re-trigger
+                // `u`'s already-met uses, except a select inspecting `u`.
+                while let Some(v) = interior.pop() {
+                    if !v.is_open() {
+                        continue;
+                    }
+                    if let Some(ids) = select_by_in.get(&v.cell_addr()) {
+                        for &id in ids.iter() {
+                            if fired_selects.insert(id) {
+                                for u in self.select_cells(id) {
+                                    if u.is_open() && !fixed_singleton(&u) {
+                                        if waiting.insert(&u) {
+                                            interior.push(u.clone());
+                                        }
+                                        if direct_seen.insert(u.cell_addr()) {
+                                            direct.push(u);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    next.clear();
+                    outflow_cells(&v, Some(&lower_into), false, &mut next);
+                    for u in next.drain(..) {
+                        if u.is_open() && !fixed_singleton(&u) && waiting.insert(&u) {
+                            interior.push(u);
+                        }
                     }
                 }
             }
@@ -1424,7 +1453,7 @@ impl Solving {
             inflow_cells(&u, true, true, &mut work);
         }
         let waiting =
-            self.waiting_cells_with(env, ScopeMark::default(), true, Some(written_cells));
+            self.waiting_cells_with(env, ScopeMark::default(), Some(written_cells));
         if inflow.iter().any(|u| waiting.has(u)) {
             return Ok(false);
         }

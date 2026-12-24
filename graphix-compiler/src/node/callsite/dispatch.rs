@@ -109,6 +109,8 @@ impl CallSite {
         f: &LambdaDef,
         set: &mut Published,
     ) -> Result<()> {
+        let promote_static =
+            self.deferred_collection(ctx).is_some() && f.env.load.is_empty();
         f.pin_captures(ctx.control.lives());
         // the previous binding leaves in a batch of its own, so the build's
         // holds only what it made: a failed build registers nothing it
@@ -118,6 +120,13 @@ impl CallSite {
         let saved = crate::Saved::take(ctx);
         match self.build_bound(ctx, fv, f) {
             Ok(()) => {
+                if promote_static
+                    && let Callee::DynamicBound { apply, .. } =
+                        mem::replace(&mut self.callee, Callee::DynamicUnbound)
+                {
+                    self.set_callee(Callee::to_static(apply, false));
+                    self.step_due = false;
+                }
                 ctx.control.rebuilt();
                 ctx.apply_deferred();
             }
@@ -857,10 +866,13 @@ impl CallSite {
         if ctx.control.interrupted() {
             return self.resident.ride();
         }
-        // a call born again with its step is written no function: the one
-        // it holds is born with it, and its body says what fires
-
-        let written = !static_callee && fnode_tag.is_fired() && (bound || !reborn);
+        // a call born again with its step or waking in a fresh frame is
+        // written no function: the one it holds stays, and its body says what
+        // fires
+        let is_static = static_callee || matches!(self.callee, Callee::Static { .. });
+        let written = !is_static
+            && fnode_tag.is_fired()
+            && (bound || !(reborn || (woke && fresh_step)));
         let fire_back = returned && fnode_tag.triggers();
         let force_fresh = fire_back || written;
         if self.step_due
