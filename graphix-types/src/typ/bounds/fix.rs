@@ -1292,6 +1292,15 @@ impl Solving {
                     if !v.is_open() {
                         continue;
                     }
+                    // CR claude for claude: [test-gap/low] No test needs this step. With
+                    // it switched off, the four new tests in types.rs still pass, as do
+                    // all 889 pins, the graphix-types tests and the `interp` tests of
+                    // graphix-tests, and none of 5,200 random captures of a select's result changes
+                    // verdict. `mutable_interior_select_scrutinee_captured_by_generic_refused`
+                    // looks like its test, but the parent refuses that program too, and
+                    // so does this commit without the step. Find a program that is
+                    // wrongly accepted without it and pin it, or drop the step with
+                    // `open_selects`, `select_by_in` and `fired_selects`. (rev1221p-03)
                     if let Some(ids) = select_by_in.get(&v.cell_addr()) {
                         for &id in ids.iter() {
                             if fired_selects.insert(id) {

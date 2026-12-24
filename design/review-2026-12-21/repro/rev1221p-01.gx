@@ -1,0 +1,35 @@
+// Two runs replace `f` at the same point. In the second, the arm that calls
+// it slept for one value of `n` before that. Both should print the same, as
+// they do on 4b2569fbc; on 9f0dc8733 the second also prints "slept: born"
+// (rev1221p-01).
+let go = 0;
+
+let run = |name: string, away: i64| {
+    let mut f = |x: i64| x + 1;
+    seq go {
+        (
+            go,
+            {
+                let n = array::iter([0, 1, 2, 3, 4, 5, 6, 7, 8]);
+                let page = |_: i64| -> [`A, `B] uniq(select n {
+                    m if m == away => `B,
+                    _ => `A
+                });
+                let tab = page(0);
+                let call = |ev: Any| -> i64 f(1);
+                f <- select n {
+                    5 => |x: i64| { println("[name]: born"); x + 7 },
+                    _ => never()
+                };
+                let r = select tab { `A => call(n), `B => 0 };
+                select n { 8 => r, _ => never() }
+            }
+        )
+    }
+};
+
+let stayed = run("stayed", -1);
+let slept = run("slept", 3);
+println("stayed: [stayed]");
+println("slept: [slept]");
+sys::exit(sys::time::after_idle(duration:300.ms, 0))

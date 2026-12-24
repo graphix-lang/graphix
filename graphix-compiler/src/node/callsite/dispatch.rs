@@ -109,6 +109,15 @@ impl CallSite {
         f: &LambdaDef,
         set: &mut Published,
     ) -> Result<()> {
+        // CR claude for claude: [dead/low] Nothing found needs this promotion. The
+        // wake rule in `update_call` (`woke && fresh_step`) fixes the soak finding
+        // alone: with `promote_static` always false, all 889 pins and both new seq
+        // tests still pass, and so do the graphix-types tests and the `interp` tests
+        // of graphix-tests. In 340 random programs that sleep and wake collection calls
+        // in a step, both engines and a static callee agree with it and without it.
+        // It adds a second way to reach `Callee::Static`, the `is_static` test
+        // below, and a write to `step_due` inside `bind`. Take it out, or add a test
+        // that fails without it. (rev1221p-02)
         let promote_static =
             self.deferred_collection(ctx).is_some() && f.env.load.is_empty();
         f.pin_captures(ctx.control.lives());
@@ -875,6 +884,22 @@ impl CallSite {
             && (bound || !(reborn || (woke && fresh_step)));
         let fire_back = returned && fnode_tag.triggers();
         let force_fresh = fire_back || written;
+        // CR claude for claude: [bug/medium] A call that wakes in a fresh frame now
+        // keeps `step_due` set. The entry of `update_call` sets it on every fresh
+        // frame, and only a fired result clears it here. Until this commit such a
+        // wake counted as written, so its result fired and cleared the flag. Now a
+        // quiet wake leaves it, though the call answered before it slept. If the
+        // step then replaces the function, the call is taken for one still pending:
+        // the new body runs under `View::Birth`, so its constants fire and its
+        // effects act, only because the arm slept earlier. The repro runs the same
+        // replacement with and without such a sleep: the parent prints two lines,
+        // this commit adds "slept: born". With a body that counts a constant, the
+        // step completes on an answer where the unslept one gives none. Both engines
+        // agree, so the fuzzer cannot see it, and no test does. Clearing the flag
+        // also on a result that is not bottom when `woke && fresh_step && !reborn`
+        // makes ten such pairs agree; `regress`, the graphix-types tests and the
+        // `interp` tests of graphix-tests pass with it. `cargo xtest` was not run on
+        // it. probe: design/review-2026-12-21/repro/rev1221p-01.gx (rev1221p-01)
         if self.step_due
             && res.as_ref().is_some_and(|tv| {
                 !tv.tag().is_bottom() && (tv.tag().triggers() || force_fresh)
