@@ -581,6 +581,8 @@ impl Bind {
                 bailat!(spec, "let rec may only be used for lambdas")
             }
             let unwritten = !mutable && pat.single_bind().is_some();
+            let named_def = declares_method
+                || pat.single_bind().is_some_and(|name| !crate::is_lowered(name));
             let forwarded = match (&expr_value(value).kind, &annotation) {
                 (ExprKind::Ref { name }, None) if unwritten => {
                     scheme_named(ctx, scope, name)
@@ -590,6 +592,7 @@ impl Bind {
             if forwarded.is_some() {
                 held = Held::Scheme
             } else if unwritten
+                && named_def
                 && (defines(ctx, scope, value)
                     || (declares_method && expr::declared::has_lambda_tail(value)))
             {

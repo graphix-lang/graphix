@@ -25,7 +25,7 @@ use triomphe::Arc;
 pub(crate) static SYNTHETIC: LazyLock<Arc<Origin>> =
     LazyLock::new(|| Arc::new(Origin::default()));
 
-/// bind a variable and return a node referencing it
+/// bind a synthetic variable by id alone and return a node referencing it
 pub fn bind(
     ctx: &mut CompileCtx,
     scope: &ModPath,
@@ -33,16 +33,13 @@ pub fn bind(
     typ: Type,
     top_id: ExprId,
 ) -> (BindId, Node) {
-    let id = ctx
-        .env
-        .bind_variable(
-            scope,
-            name,
-            typ.clone(),
-            SourcePosition::default(),
-            SYNTHETIC.clone(),
-        )
-        .id;
+    let id = ctx.env.bind_synthetic(
+        scope,
+        name,
+        typ.clone(),
+        SourcePosition::default(),
+        SYNTHETIC.clone(),
+    );
     let spec = name_spec(name, SourcePosition::default(), SYNTHETIC.clone());
     (id, Ref::new(ctx, id, typ, top_id, spec))
 }

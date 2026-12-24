@@ -514,7 +514,6 @@ impl CallSite {
 
     pub(crate) fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
         self.slept.set();
-        self.step_due = false;
         // A recursive edge deselected by a shrink deletes its callee, so
         // re-reaching this depth binds a fresh activation. A static callee
         // that has never been dispatched is not slept, matching an imaged
@@ -622,28 +621,11 @@ impl CallSite {
         // callee discards the value.
         let static_callee = matches!(self.callee, Callee::Static { .. });
         let fresh_step = crate::node::wake::in_fresh_frame(ctx);
-        // CR claude for claude: [bug/low] (rev1221p-01) is fixed for a call whose last
-        // result stands at the wake, but the test below still takes a bottom result
-        // for "not answered yet". Two cases are born at a wake that should not be, on
-        // 9f0dc8733 and fbb55c949 too. (1) The call answered, its function went bottom,
-        // then the arm slept: when a function comes back, its constants fire and its
-        // effects act. (2) The call is first reached on the cycle the arm wakes: a
-        // function known statically, or reached a cycle later, is not born there.
-        // Against a model of when a body is born, 26 of 92 random schedules with a
-        // sleep differ, and none without one. Trial fix: let `step_due` outlive the
-        // sleep, as its own doc says it should. Do not clear it in `sleep`, set it
-        // here only when `!quiet_wake`, and drop `|| quiet_wake` where it is cleared.
-        // Then none of 82 schedules differs, and `regress`, the graphix-types tests and
-        // the `interp` tests of graphix-tests pass. `cargo xtest` was not run on it.
-        // probe: design/review-2026-12-21/repro/rev1221q-01.gx (rev1221q-01)
         let quiet_wake = woke && fresh_step && !reborn;
-        if fresh_step
-            && !static_callee
-            && (!quiet_wake
-                || matches!(self.callee, Callee::DynamicUnbound)
-                || self.resident.tag().is_bottom())
-        {
+        if fresh_step && !static_callee && !quiet_wake {
             self.step_due = true;
+        } else if woke && !fresh_step {
+            self.step_due = false;
         }
         let (fnode_tag, fnode_value) = {
             let tv = self.fnode.update(ctx);
@@ -896,8 +878,7 @@ impl CallSite {
         let force_fresh = fire_back || written;
         if self.step_due
             && res.as_ref().is_some_and(|tv| {
-                !tv.tag().is_bottom()
-                    && (tv.tag().triggers() || force_fresh || quiet_wake)
+                !tv.tag().is_bottom() && (tv.tag().triggers() || force_fresh)
             })
         {
             self.step_due = false;

@@ -2213,16 +2213,13 @@ impl ErrorRelay {
     ) -> (Self, Scope) {
         let typ = Type::Any;
         let lexical = scope.append_block("ca", top_id.inner()).lexical;
-        let bind_id = ctx
-            .env
-            .bind_variable(
-                &lexical,
-                "e",
-                typ,
-                Default::default(),
-                crate::node::genn::SYNTHETIC.clone(),
-            )
-            .id;
+        let bind_id = ctx.env.bind_synthetic(
+            &lexical,
+            "e",
+            typ,
+            Default::default(),
+            crate::node::genn::SYNTHETIC.clone(),
+        );
         ctx.env.mark_binder(bind_id, crate::env::Binder::Catch);
         ctx.record_ref(bind_id, top_id);
         let covered = scope.with_catch((bind_id, top_id), HandlerKind::Catch);

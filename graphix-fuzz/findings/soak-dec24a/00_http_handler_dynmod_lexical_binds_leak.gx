@@ -1,0 +1,24 @@
+// Deleting a dynamic module while an `http::serve` handler request is in flight
+// must not leak synthetic `ErrorRelay`/`Callback` entries into `env.lexical.binds`.
+{
+    let mut seen = 0;
+    let g = |x: i64| {
+        let handler = |req: http::Request| {
+            seen <- req ~ 1;
+            select false {
+                true => { body: "ok", headers: [], status: u16:200 },
+                false => never()
+            }
+        };
+        let server = http::serve(#addr: "127.0.0.1:0", #handler)$;
+        let addr = http::server_addr(server);
+        let client = http::default_client(server)$;
+        let _ = http::request(client, "http://[addr]/0")$;
+        select seen { 1 => x, _ => never() }
+    };
+    let status = mod m dynamic {
+        sig { use super::g; val v: i64 };
+        source "let v = g(2)"
+    };
+    select status { error as e => never(dbg(e)), null as _ => m::v }
+}

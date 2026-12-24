@@ -1020,17 +1020,33 @@ impl<'a> Machine<'a> {
     /// let's or a connect's right-hand side, is lowered as a block;
     /// anything else is issued.
     fn stmt_value(&self, e: &Expr, visible: &Names) -> Result<Expr> {
-        ensure_sufficient(|| match &e.kind {
-            ExprKind::Block { exprs } => self.lower_block(e, exprs, visible),
-            _ => Ok(issue_expr(e, visible, self.issue, self.res())),
+        ensure_sufficient(|| {
+            let mut cur = e;
+            let mut has_attrs = cur.dec.as_ref().is_some_and(|d| !d.attrs.is_empty());
+            while let ExprKind::ExplicitParens(inner) = &cur.kind {
+                cur = inner;
+                has_attrs |= cur.dec.as_ref().is_some_and(|d| !d.attrs.is_empty());
+            }
+            match &cur.kind {
+                ExprKind::Block { exprs } => {
+                    self.lower_block(e, has_attrs, exprs, visible)
+                }
+                _ => Ok(issue_expr(e, visible, self.issue, self.res())),
+            }
         })
     }
 
     /// A `{ … }` statement: every statement issued at entry, lets local to
     /// the block, connects clocked to the entry, and the value the last
     /// statement's once every statement has produced.
-    fn lower_block(&self, spec: &Expr, exprs: &[Expr], visible: &Names) -> Result<Expr> {
-        if spec.dec.as_ref().is_some_and(|d| !d.attrs.is_empty()) {
+    fn lower_block(
+        &self,
+        spec: &Expr,
+        has_attrs: bool,
+        exprs: &[Expr],
+        visible: &Names,
+    ) -> Result<Expr> {
+        if has_attrs {
             return Err(anyhow!(
                 "a `{{ .. }}` statement takes no attribute: annotate a statement in it"
             )

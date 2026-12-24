@@ -364,4 +364,44 @@ mod order_check_test {
         ));
         Ok(())
     }
+
+    #[test]
+    fn error_relay_and_callback_do_not_add_lexical_binds() -> Result<()> {
+        use graphix_compiler::{
+            Scope, TypArc,
+            expr::ExprId,
+            node::{ErrorRelay, genn},
+        };
+
+        let mut state = GXRt::new_state()?;
+        let lexical_count = |state: &graphix_compiler::ExecState| -> usize {
+            (&state.cx.env.lexical.binds).into_iter().map(|(_, ns)| ns.len()).sum()
+        };
+        let before = lexical_count(&state);
+        let fn1 = TypArc::new(parse_fn_type("fn(x: i64) -> i64")?);
+        let scope = Scope::root().append_block("fn", 1);
+        let (mut relay_compile, rscope) =
+            ErrorRelay::new(&mut state.cx, &scope, ExprId::new());
+        let (mut relay_rt, rtscope) =
+            ErrorRelay::new_runtime(&mut state.cx, &scope, ExprId::new());
+        let mut cb_new =
+            genn::Callback::new(&mut state.cx, &rscope, &fn1, &["x"], ExprId::new())?;
+        let mut cb_val = genn::Callback::of_value(
+            &mut state.cx,
+            &rtscope,
+            &fn1,
+            &["x"],
+            Value::Null,
+            ExprId::new(),
+        )?;
+        assert_eq!(lexical_count(&state), before);
+
+        let mut view = state.view();
+        cb_val.delete(&mut view);
+        cb_new.delete(&mut view);
+        relay_rt.delete(&mut view);
+        relay_compile.delete(&mut view);
+        assert_eq!(lexical_count(&state), before);
+        Ok(())
+    }
 }

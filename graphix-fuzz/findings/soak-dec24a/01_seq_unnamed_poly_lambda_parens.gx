@@ -1,0 +1,13 @@
+// expect: reject
+// An unnamed polymorphic lambda inside a `seq` block must be refused whether or
+// not the block is parenthesized (synthetic `#seqv` bindings must not
+// generalize unnamed lambdas).
+{
+    let mut step = 0;
+    step <- select step { s if s < 6 => s + 1, _ => never() };
+    let go = select step { 1 => |x| -1 / x > 2, _ => never() };
+    let mut a = 0;
+    let mut b = 0;
+    seq go { { let x = 3; a <- x; 'a: Discernible |x: 'a| x } };
+    select step { 6 => a * 10 + b, _ => never() }
+}

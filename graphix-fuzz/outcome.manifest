@@ -644,6 +644,8 @@ trace	soak-dec23a/03_named_union_bound_members_singleton.gx
 trace	soak-dec23a/04_identity_alias_bound_member_singleton.gx
 trace	soak-dec23b/00_deferred_collection_wake_fresh_frame.gx
 trace	soak-dec23b/01_block_wrap_select_scrutinee_capture.gx
+excluded	soak-dec24a/00_http_handler_dynmod_lexical_binds_leak.gx
+reject	N: a type variable ('a) on an unnamed lambda cannot be generalized: bind the lambda with `let`, or drop the type variable	soak-dec24a/01_seq_unnamed_poly_lambda_parens.gx
 reject	N: a type definition is not an expression — it may only appear as a statement in a block or module body, not where a value is expected	soak-jul2026/01_clone_rebind_typedef_panic.gx
 trace	soak-jul2026/02_slice_taint_placeholder_error.gx
 trace	soak-jul2026/03_dead_dollar_stmt_kernel_abort.gx

@@ -1141,13 +1141,6 @@ run!(
     is(Value::I64(22)); FuseExpect::Jit
 );
 
-// CR claude for claude: [test-gap/medium] This test and
-// `seq_dynamic_callee_bottom_on_wake_not_born` pass with the bug of (rev1221p-01):
-// both programs give the same answers on 9f0dc8733, which has it. They read `born`
-// in the step's own text, and a step reads an outer variable as it stood at the
-// step's entry, so it is 0 whatever the body did. With `live(born)` in its place
-// both fail on 9f0dc8733 and pass here. Nothing else in the tree protects that
-// fix. (rev1221q-02)
 run!(
     seq_dynamic_callee_wake_then_replace_not_born,
     r#"{
@@ -1171,7 +1164,7 @@ run!(
                         _ => never()
                     };
                     let r = select tab { `A => call(n), `B => 0 };
-                    select n { 8 => (r, born), _ => never() }
+                    select n { 8 => (r, live(born)), _ => never() }
                 }
             )
         };
@@ -1243,7 +1236,7 @@ run!(
                     let call = |ev: Any| -> i64 { let _ = ev; f_live(1) };
                     born <- select n { 1 => 0, _ => never() };
                     let r = select tab { `A => call(n), `B => 0 };
-                    select n { 8 => (r, born), _ => never() }
+                    select n { 8 => (r, live(born)), _ => never() }
                 }
             )
         };
@@ -1253,4 +1246,102 @@ run!(
 }"#,
     prints("[[i64:2, i64:0], [i64:2, i64:0]]");
     FuseExpect::Jit
+);
+
+run!(
+    seq_dynamic_callee_gone_before_sleep_and_first_on_wake_not_born,
+    r#"{
+    let go = 0;
+    let gone = |away: i64| {
+        let mut born = 0;
+        let f = |x: i64| { born <- 1; x + 1 };
+        let (_, res) = seq go {
+            (
+                go,
+                {
+                    let n = array::iter([0, 1, 2, 3, 4, 5, 6, 7, 8]);
+                    let page = |_: i64| -> [`A, `B] uniq(select n {
+                        m if m == away => `B,
+                        _ => `A
+                    });
+                    let tab = page(0);
+                    let live_f = select n { m if m >= 2 && m <= 4 => never(), _ => f };
+                    let call = |ev: Any| -> i64 { let _ = ev; live_f(1) };
+                    born <- select n { 1 => 0, _ => never() };
+                    let r = select tab { `A => call(n), `B => 0 };
+                    select n { 8 => (r, live(born)), _ => never() }
+                }
+            )
+        };
+        res
+    };
+    let first = |away: i64| {
+        let mut born = 0;
+        let f = |x: i64| { born <- 1; x + 1 };
+        let g = |x: i64| x + 50;
+        let (_, res) = seq go {
+            (
+                go,
+                {
+                    let n = array::iter([0, 1, 2, 3, 4, 5, 6, 7, 8]);
+                    let page = |_: i64| -> [`A, `B] uniq(select n {
+                        m if m == away => `B,
+                        _ => `A
+                    });
+                    let tab = page(0);
+                    let live_f = select n { 100 => g, _ => f };
+                    let call = |ev: Any| -> i64 {
+                        let _ = ev;
+                        select n { m if m >= 4 => live_f(1), _ => 0 }
+                    };
+                    let r = select tab { `A => call(n), `B => 0 };
+                    select n { 8 => (r, live(born)), _ => never() }
+                }
+            )
+        };
+        res
+    };
+    (gone(-1), gone(3), first(-1), first(3))
+}"#,
+    prints("[[i64:2, i64:0], [i64:2, i64:0], [i64:2, i64:0], [i64:2, i64:0]]");
+    FuseExpect::Jit
+);
+
+run!(
+    seq_unnamed_polymorphic_lambda_refused,
+    r#"{
+    let go = 0;
+    seq go { 'a: Discernible |x: 'a| x }
+}"#,
+    refused("a type variable ('a) on an unnamed lambda cannot be generalized");
+    FuseExpect::None
+);
+
+run!(
+    seq_block_unnamed_polymorphic_lambda_refused,
+    r#"{
+    let go = 0;
+    let mut a = 0;
+    seq go { { let x = 3; a <- x; 'a: Discernible |x: 'a| x } }
+}"#,
+    refused("a type variable ('a) on an unnamed lambda cannot be generalized");
+    FuseExpect::None
+);
+
+run!(
+    seq_parens_block_unnamed_polymorphic_lambda_refused,
+    r#"{
+    let go = 0;
+    let mut a = 0;
+    seq go { ({ let x = 3; a <- x; 'a: Discernible |x: 'a| x }) }
+}"#,
+    refused("a type variable ('a) on an unnamed lambda cannot be generalized");
+    FuseExpect::None
+);
+
+run!(
+    on_unnamed_polymorphic_lambda_refused,
+    r#"on ('a: Discernible |x: 'a| x) { 1 }"#,
+    refused("a type variable ('a) on an unnamed lambda cannot be generalized");
+    FuseExpect::None
 );
