@@ -1,0 +1,6 @@
+// Refused: "a generic function cannot capture `#seqs.._k` .. annotate it where it
+// is bound", though `k` is annotated. With `seq` it is accepted.
+let go = 0;
+
+let k: i64 = 3;
+seqq go { let f = 'a: Any |x: 'a| (k, x); f(1) }

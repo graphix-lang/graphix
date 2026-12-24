@@ -1,0 +1,9 @@
+// Prints `a 3`. Without the peel of parentheses in `Machine::stmt_value` (and on
+// 28efc505c) it prints `a 0`: the write in the block is lost.
+let go = 0;
+
+let mut a = 0;
+let t = sys::time::timer(duration:20.ms, false);
+let r = seq go { ({ let x = t ~ 3; a <- x; 7 }) };
+println("a [r ~ a]");
+sys::exit(sys::time::after_idle(duration:300.ms, 0))

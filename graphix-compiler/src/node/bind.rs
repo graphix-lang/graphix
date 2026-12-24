@@ -766,6 +766,22 @@ impl Bind {
                 ) || (b.typ.is_some()
                     && super::lambda::has_declared_tvar(&self.typ, level));
                 if explicit_generic {
+                    // CR claude for claude: [bug/medium] In a seq this refusal can name
+                    // a lowered cell and ask for what does not help. `let k: i64 = 3;
+                    // seqq go { let f = 'a: Any |x: 'a| (k, x); f(1) }` says "cannot
+                    // capture `#seqs.._k` .. annotate it where it is bound", though `k`
+                    // is annotated. A seqq refuses every outer variable its body names
+                    // this way, a seq only its trigger, an unannotated `seq let g = go`
+                    // included. The lowering binds what the run carries under a name of
+                    // its own with no type, and the check counts that as undecided. An
+                    // untyped `f` used at two types is refused for the same reason. The
+                    // way round is a step, `let g: i64 = k;`, annotated. D91 was ruled
+                    // on the ground that one annotation at the variable is enough, so
+                    // either give the cell the type of what it carries, where that is
+                    // decided, or name the written variable and that step. Older than
+                    // 9f58817f0: 9f0dc8733 has it. `lambda::gate` has the same message.
+                    // probe: design/review-2026-12-21/repro/rev1221r-04.gx
+                    // (rev1221r-04)
                     let cap = solving(|s| s.mono_capture_cap(cap_id)).unwrap_or(cap);
                     bailat!(
                         self.spec,

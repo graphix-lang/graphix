@@ -1328,6 +1328,17 @@ run!(
     FuseExpect::None
 );
 
+// CR claude for claude: [test-gap/medium] Two parts of this commit have no test: with
+// either undone the graphix-types tests and the `interp` tests of graphix-tests pass.
+// (1) The peel of parentheses in `Machine::stmt_value`. This test does not need it,
+// since the lambda in parentheses was refused before too. What the peel also fixes is a
+// lost write: in `seq go { ({ let x = t ~ 3; a <- x; 7 }) }`, with `t` a timer, the
+// step ended before the write and `a` stayed 0. Pin that. (2) `step_due` outliving
+// `CallSite::sleep`. Clear it there and a call still waiting when its arm sleeps is not
+// born when its function comes after the wake. In
+// `seq_dynamic_callee_gone_before_sleep_and_first_on_wake_not_born` add a run whose
+// function first comes after the wake, and expect `born` to be 1. probe for (1):
+// design/review-2026-12-21/repro/rev1221r-02.gx (rev1221r-02)
 run!(
     seq_parens_block_unnamed_polymorphic_lambda_refused,
     r#"{

@@ -1,0 +1,5 @@
+// Refused as an "unnamed lambda", though `let` binds it. Accepted on 28efc505c,
+// and outside a seq or in an `on` or `fresh` block on both.
+let go = 1;
+
+seq go { let f = go ~ 'a: Any |x: 'a| x; f(1) }

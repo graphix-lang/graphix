@@ -1,0 +1,13 @@
+// A step waits for `slow`; its function goes, then `load` comes. The step should
+// be issued again on `load`: 28efc505c prints `done 2`, 9f58817f0 prints nothing
+// and the seq waits for good.
+let mut n = 0;
+
+n <- select n { m if m < 6 => m + 1, _ => never() };
+let slow = |x: i64| -> i64 never(x);
+let load = |x: i64| -> i64 sys::time::timer(duration:20.ms, false) ~ x + 1;
+let f = select n { 3 => never(), m if m > 3 => load, _ => slow };
+let go = 0;
+let r = seq go { f(1) };
+println("done [r]");
+sys::exit(sys::time::after_idle(duration:500.ms, 0))

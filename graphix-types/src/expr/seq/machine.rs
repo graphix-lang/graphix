@@ -1008,6 +1008,17 @@ impl<'a> Machine<'a> {
         visible: &Names,
     ) -> Option<(ArcStr, Expr)> {
         let name = b.pattern.single_bind()?;
+        // CR claude for claude: [bug/low] `seq go { let f = go ~ 'a: Any |x: 'a| x;
+        // f(1) }` is refused since 9f58817f0: "a type variable ('a) on an unnamed
+        // lambda cannot be generalized: bind the lambda with `let`", which it is. It is
+        // accepted outside a seq and in an `on` or `fresh` block, and `~!` and
+        // `live(..)` do the same. A sampled lambda goes through `#seqv`, which no
+        // longer defines. The untyped `let f = go ~ |x| x + x` was one instance in a
+        // seq before this commit too, though the language skill lists `let f = c ~ |..|
+        // ..` as generic. Trial fix: look for the lambda here through `~`, `~!` and
+        // `live`, as `bind::expr_value` does. Both forms are then generic in a seq, and
+        // `regress`, the graphix-types tests and the `interp` tests of graphix-tests
+        // pass. probe: design/review-2026-12-21/repro/rev1221r-03.gx (rev1221r-03)
         if !inline_lambda(value) {
             return None;
         }

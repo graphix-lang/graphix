@@ -621,6 +621,21 @@ impl CallSite {
         // callee discards the value.
         let static_callee = matches!(self.callee, Callee::Static { .. });
         let fresh_step = crate::node::wake::in_fresh_frame(ctx);
+        // CR claude for claude: [bug/high] The `else if` below makes a waiting seq step
+        // hang. `update_bottom_callee` sets `slept` when the function goes bottom, so
+        // the next cycle has `woke` with no arm asleep, and `step_due` is cleared
+        // though the step has no answer. A different function that comes next is not
+        // born: its constants never fire and its effects do not act, so a step waiting
+        // on its timer or read waits for good. 28efc505c finishes the probe, this
+        // commit prints nothing. Of 144 random schedules 21 differ from a model of when
+        // a body is born, 11 of them with no sleep; on 28efc505c 15 do, all with a
+        // sleep. No test fails without the branch: the graphix-types tests and the
+        // `interp` tests of graphix-tests pass. It is right only for an arm inside the
+        // callee that slept and woke after the issue. Trial fix: let `CallSite::sleep`
+        // record that the call was put to sleep, and clear `step_due` here only then.
+        // None of 148 schedules differs with it, that arm behaves as before, and
+        // `regress` and the same tests pass; `cargo xtest` was not run on it. Pin the
+        // probe. probe: design/review-2026-12-21/repro/rev1221r-01.gx (rev1221r-01)
         let quiet_wake = woke && fresh_step && !reborn;
         if fresh_step && !static_callee && !quiet_wake {
             self.step_due = true;
