@@ -569,7 +569,7 @@ trace	soak-dec06a-dec2026/05_collection_app_upper_bounds_meetable.gx
 trace	soak-dec06c-dec2026/01_closing_scheme_cell_through_strip_mut_ref.gx
 trace	soak-dec06c-dec2026/02_instance_above_primitive_supertype.gx
 trace	soak-dec06c-dec2026/03_take_row_through_collection_app.gx
-reject	N: cannot compare iN with fn(n: iN) -> iN: neither type holds the other, so the two are never equal	soak-dec06c-dec2026/04_deferred_kinds_apart_comparison.gx
+reject	N: cannot compare iN with fn(n: '_N) -> '_N: neither type holds the other, so the two are never equal	soak-dec06c-dec2026/04_deferred_kinds_apart_comparison.gx
 trace	soak-dec06c-dec2026/05_collection_async_does_not_taint_sync.gx
 trace	soak-dec07a-dec2026/01_escaped_closure_arena_dep.gx
 trace	soak-dec07a-dec2026/02_failed_dynamic_module_earlier_epoch_write.gx

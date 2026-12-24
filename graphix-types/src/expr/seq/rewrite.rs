@@ -1,6 +1,6 @@
 use super::{
-    block, callee_ref, entry_fire, entry_snapshot, guard, inline_lambda, is_function,
-    let_bind, note_lowered, pat_bind, r#ref, ref_key, select,
+    block, callee_ref, direct_lambda, entry_fire, entry_snapshot, guard, inline_lambda,
+    is_function, let_bind, note_lowered, pat_bind, r#ref, ref_key, select,
 };
 use crate::{
     SourcePosition,
@@ -225,7 +225,7 @@ impl<'a> LocalScope<'a> {
     pub(super) fn shadow(&mut self, e: &'a Expr, map: &mut Names) {
         match &e.kind {
             ExprKind::Bind(b) => match b.pattern.single_bind() {
-                Some(n) if inline_lambda(&b.value) => {
+                Some(n) if !b.kind.is_mut() && direct_lambda(&b.value) => {
                     map.insert(n.clone(), Redirect::Function(n.clone()));
                 }
                 _ => b.pattern.with_names(&mut |n| {

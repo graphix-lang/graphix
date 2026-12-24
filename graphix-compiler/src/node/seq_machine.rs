@@ -656,10 +656,6 @@ pub struct SeqCapture {
     pub(crate) live: Node,
     pub(crate) live_id: BindId,
     pub(crate) is_live: AtomicBool,
-    /// The variable is a generalized binding, which nothing writes: the
-    /// capture is typed by `live`'s read, which carries its scheme, never
-    /// by the queue's one instance of it.
-    pub(crate) scheme: bool,
 }
 
 impl SeqCapture {
@@ -670,7 +666,6 @@ impl SeqCapture {
         live: Node,
         live_id: BindId,
         is_live: bool,
-        scheme: bool,
     ) -> Node {
         Node::new(Self {
             spec,
@@ -679,7 +674,6 @@ impl SeqCapture {
             live,
             live_id,
             is_live: AtomicBool::new(is_live),
-            scheme,
         })
     }
 
@@ -695,8 +689,7 @@ impl SeqCapture {
         let live = compile(ctx, flags, (*c.live).clone(), scope, top_id)?;
         let live_id = pc_id(&live)?;
         let machine = c.machine;
-        let scheme = super::bind::reads_generic(&ctx.env, &live);
-        Ok(Self::with(spec, machine, snapshot, live, live_id, false, scheme))
+        Ok(Self::with(spec, machine, snapshot, live, live_id, false))
     }
 
     pub(crate) fn image_decode(
@@ -709,8 +702,7 @@ impl SeqCapture {
         let live = decode_node(ctx, buf)?;
         let live_id = pc_id(&live).map_err(|_| PackError::InvalidFormat)?;
         let is_live = bool::decode(buf)?;
-        let scheme = bool::decode(buf)?;
-        Ok(Self::with(spec, machine, snapshot, live, live_id, is_live, scheme))
+        Ok(Self::with(spec, machine, snapshot, live, live_id, is_live))
     }
 
     fn chosen(&mut self) -> &mut Node {
@@ -735,8 +727,7 @@ impl Update for SeqCapture {
         self.machine.encode(buf)?;
         self.snapshot.image_encode(buf)?;
         self.live.image_encode(buf)?;
-        self.is_live.load(Relaxed).encode(buf)?;
-        self.scheme.encode(buf)
+        self.is_live.load(Relaxed).encode(buf)
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
@@ -744,10 +735,7 @@ impl Update for SeqCapture {
     }
 
     fn typ(&self) -> &Type {
-        match self.scheme {
-            true => self.live.typ(),
-            false => self.snapshot.typ(),
-        }
+        self.live.typ()
     }
 
     fn zonk_types(&mut self, _memo: &mut crate::typ::ZonkMemo) {}

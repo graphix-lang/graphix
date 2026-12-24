@@ -1,10 +1,10 @@
 use super::{
     CAUGHT, ENTRY_INPUT, ENTRY_SNAPSHOT, HANDLED, IDLE, IMMUT_TRIGGER, PC, Parts,
     RUN_EVENT, STATEMENT_VALUE, STEP_VALUE, TRIGGER, apply_core, apply_filter, block,
-    boolean, captured, connect, connect_path, declaration_refused, decorated, entry_fire,
-    entry_snapshot, guard, idle_of, inline_lambda, integer, is_declaration, is_function,
-    lambda_sampling, let_bind, let_mut_bind, let_pat, never, note_lowered, pat_lit,
-    reads_name, r#ref, ref_key, refuse_in_seq, refuse_rec,
+    boolean, captured, connect, connect_path, declaration_refused, decorated,
+    direct_lambda, entry_fire, entry_snapshot, guard, idle_of, integer, is_declaration,
+    is_function, lambda_sampling, let_bind, let_mut_bind, let_pat, never, note_lowered,
+    pat_lit, reads_name, r#ref, ref_key, refuse_in_seq, refuse_rec,
     rewrite::{
         Issue, LocalScope, Names, Redirect, Resolve, Rewrite, fn_names, issue_expr,
         redirect, rewrite, rewrite_target, rewrite_with, scope,
@@ -142,7 +142,7 @@ fn trigger_snapshot(
                 && let n = ArcStr::from(ref_key(name))
                 && (reads(&n) || aliases.iter().any(|a| reads(a)))
             {
-                let c = written_cell(&format_compact!("{TRIGGER}{id}"), &n);
+                let c = written_cell(&format_compact!("{IMMUT_TRIGGER}{id}"), &n);
                 decls.push(let_mut_bind(inner.pos, &c, None, never(inner.pos)));
                 writes.push(connect(pos, &c, r#ref(pos, go)));
                 for a in aliases {
@@ -1008,18 +1008,7 @@ impl<'a> Machine<'a> {
         visible: &Names,
     ) -> Option<(ArcStr, Expr)> {
         let name = b.pattern.single_bind()?;
-        // CR claude for claude: [bug/low] `seq go { let f = go ~ 'a: Any |x: 'a| x;
-        // f(1) }` is refused since 9f58817f0: "a type variable ('a) on an unnamed
-        // lambda cannot be generalized: bind the lambda with `let`", which it is. It is
-        // accepted outside a seq and in an `on` or `fresh` block, and `~!` and
-        // `live(..)` do the same. A sampled lambda goes through `#seqv`, which no
-        // longer defines. The untyped `let f = go ~ |x| x + x` was one instance in a
-        // seq before this commit too, though the language skill lists `let f = c ~ |..|
-        // ..` as generic. Trial fix: look for the lambda here through `~`, `~!` and
-        // `live`, as `bind::expr_value` does. Both forms are then generic in a seq, and
-        // `regress`, the graphix-types tests and the `interp` tests of graphix-tests
-        // pass. probe: design/review-2026-12-21/repro/rev1221r-03.gx (rev1221r-03)
-        if !inline_lambda(value) {
+        if !direct_lambda(value) {
             return None;
         }
         let lambda = rewrite_with(value, visible, Rewrite::Issue(self.issue), self.res());

@@ -1301,10 +1301,62 @@ run!(
         };
         res
     };
-    (gone(-1), gone(3), first(-1), first(3))
+    let waiting = |away: i64| {
+        let mut born = 0;
+        let f = |x: i64| { born <- 1; x + 1 };
+        let (_, res) = seq go {
+            (
+                go,
+                {
+                    let n = array::iter([0, 1, 2, 3, 4, 5, 6, 7, 8]);
+                    let page = |_: i64| -> [`A, `B] uniq(select n {
+                        m if m == away => `B,
+                        _ => `A
+                    });
+                    let tab = page(0);
+                    let live_f = select n { m if m < 5 => never(), _ => f };
+                    let call = |ev: Any| -> i64 { let _ = ev; live_f(1) };
+                    let r = select tab { `A => call(n), `B => 0 };
+                    select n { 8 => (r, live(born)), _ => never() }
+                }
+            )
+        };
+        res
+    };
+    (gone(-1), gone(3), first(-1), first(3), waiting(-1), waiting(3))
 }"#,
-    prints("[[i64:2, i64:0], [i64:2, i64:0], [i64:2, i64:0], [i64:2, i64:0]]");
+    prints("[[i64:2, i64:0], [i64:2, i64:0], [i64:2, i64:0], [i64:2, i64:0], [i64:2, i64:1], [i64:2, i64:1]]");
     FuseExpect::Jit
+);
+
+run!(
+    seq_dynamic_callee_bottom_then_replacement_born,
+    r#"{
+    let mut n = 0;
+    n <- select n { m if m < 6 => m + 1, _ => never() };
+    let slow = |x: i64| -> i64 never(x);
+    let load = |x: i64| -> i64 1 ~ (x + 1);
+    let f = select n { 3 => never(), m if m > 3 => load, _ => slow };
+    let go = 0;
+    let mut done = 0;
+    done <- seq go { f(1) };
+    select n { 6 => done, _ => never() }
+}"#,
+    is(Value::I64(2)); FuseExpect::Jit
+);
+
+run!(
+    seq_parens_block_write_completes_before_step_ends,
+    r#"{
+    let mut n = 0;
+    n <- select n { m if m < 4 => m + 1, _ => never() };
+    let t = select n { 2 => true, _ => never() };
+    let go = 0;
+    let mut a = 0;
+    let r = seq go { ({ let x = t ~ 3; a <- x; 7 }) };
+    r ~ a
+}"#,
+    is(Value::I64(3)); FuseExpect::Jit
 );
 
 run!(
@@ -1328,17 +1380,6 @@ run!(
     FuseExpect::None
 );
 
-// CR claude for claude: [test-gap/medium] Two parts of this commit have no test: with
-// either undone the graphix-types tests and the `interp` tests of graphix-tests pass.
-// (1) The peel of parentheses in `Machine::stmt_value`. This test does not need it,
-// since the lambda in parentheses was refused before too. What the peel also fixes is a
-// lost write: in `seq go { ({ let x = t ~ 3; a <- x; 7 }) }`, with `t` a timer, the
-// step ended before the write and `a` stayed 0. Pin that. (2) `step_due` outliving
-// `CallSite::sleep`. Clear it there and a call still waiting when its arm sleeps is not
-// born when its function comes after the wake. In
-// `seq_dynamic_callee_gone_before_sleep_and_first_on_wake_not_born` add a run whose
-// function first comes after the wake, and expect `born` to be 1. probe for (1):
-// design/review-2026-12-21/repro/rev1221r-02.gx (rev1221r-02)
 run!(
     seq_parens_block_unnamed_polymorphic_lambda_refused,
     r#"{
@@ -1354,5 +1395,115 @@ run!(
     on_unnamed_polymorphic_lambda_refused,
     r#"on ('a: Discernible |x: 'a| x) { 1 }"#,
     refused("a type variable ('a) on an unnamed lambda cannot be generalized");
+    FuseExpect::None
+);
+
+run!(
+    seq_bound_sampled_and_live_generic_lambda,
+    r#"{
+    let go = 1;
+    seq go {
+        let f = go ~ 'a: Any |x: 'a| x;
+        let g = go ~! 'a: Any |x: 'a| x;
+        let h = live('a: Any |x: 'a| x);
+        let u = go ~ |x| x;
+        let mapped = array::map([1, 2], f);
+        (f(1), f("a"), g(2), g("b"), h(3), h("c"), u(4), u("d"), mapped)
+    }
+}"#,
+    prints(r#"[i64:1, "a", i64:2, "b", i64:3, "c", i64:4, "d", [i64:1, i64:2]]"#);
+    FuseExpect::Jit
+);
+
+run!(
+    seqq_generic_lambda_captures_outer_and_trigger,
+    r#"{
+    let go = 0;
+    let k: i64 = 3;
+    let k_plain = 4;
+    let mut m = 0;
+    let a = seqq go {
+        let _ = m;
+        let f = 'a: Any |x: 'a| (k, x);
+        let u = |x| (k_plain, x);
+        let g = 'a: Any |x: 'a| (go, x);
+        (f(1), f("a"), u(2), u("b"), g(3), g("c"))
+    };
+    let b = seqq let t = go {
+        let f = 'a: Any |x: 'a| (t, x);
+        (f(1), f("a"))
+    };
+    (a, b)
+}"#,
+    prints(r#"[[[i64:3, i64:1], [i64:3, "a"], [i64:4, i64:2], [i64:4, "b"], [i64:0, i64:3], [i64:0, "c"]], [[i64:0, i64:1], [i64:0, "a"]]]"#);
+    FuseExpect::Jit
+);
+
+run!(
+    seq_generic_lambda_captures_trigger,
+    r#"{
+    let go = 10;
+    let a = seq go {
+        let f = 'a: Any |x: 'a| (go, x);
+        let u = |x| (go, x);
+        (f(1), f("a"), u(2), u("b"))
+    };
+    let b = seq let g = go {
+        let f = 'a: Any |x: 'a| (g, x);
+        (f(1), f("a"))
+    };
+    let c = seq let (p, q) = (1, "hi") {
+        let f = 'a: Any |x: 'a| (p, q, x);
+        (f(1), f("a"))
+    };
+    (a, b, c)
+}"#,
+    prints(r#"[[[i64:10, i64:1], [i64:10, "a"], [i64:10, i64:2], [i64:10, "b"]], [[i64:10, i64:1], [i64:10, "a"]], [[i64:1, "hi", i64:1], [i64:1, "hi", "a"]]]"#);
+    FuseExpect::Jit
+);
+
+run!(
+    generic_lambda_captures_polymorphic_call_result,
+    r#"{
+    let id = 'a: Any |x: 'a| x;
+    let y = id(3);
+    let k: i64 = 5;
+    let q = core::queue(#clock: true, (0, (k, 0)));
+    let z = q.1.0;
+    let f = 'b: Any |w: 'b| (y, z, w);
+    (f(1), f("a"))
+}"#,
+    prints(r#"[[i64:3, i64:5, i64:1], [i64:3, i64:5, "a"]]"#);
+    FuseExpect::Jit
+);
+
+run!(
+    seqq_generic_lambda_mutable_capture_names_written_var,
+    r#"{
+    let go = 0;
+    let mut k = 3;
+    seqq go { let f = 'a: Any |x: 'a| (k, x); f(1) }
+}"#,
+    refused("a generic function cannot capture `k` whose type is not yet decided: annotate `k` where it is bound");
+    FuseExpect::None
+);
+
+run!(
+    seq_generic_lambda_mutable_trigger_names_written_var,
+    r#"{
+    let mut go = 0;
+    seq go { let f = 'a: Any |x: 'a| (go, x); f(1) }
+}"#,
+    refused("a generic function cannot capture `go` whose type is not yet decided: annotate `go` where it is bound");
+    FuseExpect::None
+);
+
+run!(
+    seq_let_mut_trigger_generic_capture_names_written_var,
+    r#"{
+    let go = 0;
+    seq let mut g = go { let f = 'a: Any |x: 'a| (g, x); f(1) }
+}"#,
+    refused("a generic function cannot capture `g` whose type is not yet decided: annotate `g` where it is bound");
     FuseExpect::None
 );

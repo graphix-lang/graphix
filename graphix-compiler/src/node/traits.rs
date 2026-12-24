@@ -662,7 +662,7 @@ fn self_as_target(e: &Expr, target: &Type, generic: bool, env: &Env) -> Result<E
 
 /// Whether a method's `value` reads a binding: past grouping parentheses
 /// and a block's final expression, a name, or a field or tuple of what
-/// reads one (the shapes `bind::reads_generic` forwards a scheme from).
+/// reads one (the shapes that forward a scheme).
 fn reads_binding(value: &Expr) -> bool {
     let mut e = value;
     loop {

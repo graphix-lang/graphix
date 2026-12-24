@@ -1141,17 +1141,20 @@ impl Solving {
     /// Open cells reachable from unmet uses, held unions, pending selects, or
     /// pending `?`/`$` strips starting from `mark`.
     fn waiting_cells(&self, env: &Env, mark: ScopeMark) -> Cells {
-        self.waiting_cells_with(env, mark, None)
+        self.waiting_cells_with(env, mark, None, None)
     }
 
     /// [`Self::waiting_cells`]; `extra_seeds` seeds additional open cells that
     /// may receive further writes later in the block (such as `<-` targets or
-    /// live negative-position cells).
+    /// live negative-position cells). When `direct_out` is provided, it
+    /// receives the cell addresses reachable through head-level flow alone
+    /// (before interior constructor containment is added).
     fn waiting_cells_with(
         &self,
         env: &Env,
         mark: ScopeMark,
         extra_seeds: Option<&AHashSet<usize>>,
+        direct_out: Option<&mut AHashSet<usize>>,
     ) -> Cells {
         // A `Singleton` cell bounded within `Primitive` that already has a
         // single primitive lower bound can take no other valid type, so
@@ -1252,6 +1255,9 @@ impl Solving {
                     }
                 }
             }
+            if let Some(direct_out) = direct_out {
+                direct_out.extend(waiting.addrs.iter().copied());
+            }
             // Interior containment: `v` appears inside a constructor in `u`'s
             // lower bounds (e.g. `List<v>`). `u` must wait so fixing `u` does
             // not prematurely fix `v`, but interior changes cannot re-trigger
@@ -1315,6 +1321,57 @@ impl Solving {
         }
     }
 
+    /// Walk `roots`'s inflow subgraph for capture-settlement checks: value
+    /// lower bounds and feeders are walked with interior cells, while `from`
+    /// provenance (projection/call sources) is walked at head level so an
+    /// unrelated mutable sibling field cannot block a decided projection.
+    fn walk_captured_inflow(
+        roots: &[TVar],
+        mut visit: impl FnMut(&TVar, bool, bool) -> bool,
+    ) -> bool {
+        let mut seen: LPooled<AHashMap<usize, bool>> = LPooled::take();
+        let mut work: SmallVec<[(TVar, bool); 4]> =
+            roots.iter().map(|v| (v.clone(), true)).collect();
+        while let Some((u, interior)) = work.pop() {
+            if !u.is_open() || quantified(&u) || u.level().is_generic() {
+                continue;
+            }
+            let addr = u.cell_addr();
+            let first_visit = match seen.get_mut(&addr) {
+                Some(was_full) => {
+                    if *was_full || !interior {
+                        continue;
+                    }
+                    *was_full = true;
+                    false
+                }
+                None => {
+                    seen.insert(addr, interior);
+                    true
+                }
+            };
+            if !visit(&u, interior, first_visit) {
+                return false;
+            }
+            let mut next: SmallVec<[TVar; 4]> = SmallVec::new();
+            inflow_cells(&u, interior, false, &mut next);
+            for v in next.drain(..) {
+                work.push((v, interior));
+            }
+            if first_visit {
+                let from = u.peek(|c| {
+                    c.solving.as_ref().map(|k| k.from.clone()).unwrap_or_default()
+                });
+                for f in from {
+                    if f.is_open() {
+                        work.push((f, false));
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// Cheap local pre-check for [`Self::try_settle_captured`] walking only
     /// `t`'s own inflow subgraph: `Some(true)` if `t` already holds no open
     /// cells at `<= max_depth`, `Some(false)` if `t` is definitely blocked by
@@ -1333,28 +1390,18 @@ impl Solving {
         if !neg.is_empty() {
             return Some(false);
         }
-        let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
-        let mut work: SmallVec<[TVar; 4]> = roots.iter().cloned().collect();
-        while let Some(u) = work.pop() {
-            if !u.is_open()
-                || quantified(&u)
-                || u.level().is_generic()
-                || !seen.insert(u.cell_addr())
-            {
-                continue;
+        let ok = Self::walk_captured_inflow(&roots, |u, _, first_visit| {
+            if !first_visit {
+                return true;
             }
             let addr = u.cell_addr();
-            if u.level().depth() > max_depth
-                || self.mutable_cells.contains(&addr)
-                || self.has_live_neg_owner(addr, max_depth)
-                || !decided(&u)
-                || uses(&u).iter().any(|(_, met, _)| !met)
-            {
-                return Some(false);
-            }
-            inflow_cells(&u, true, true, &mut work);
-        }
-        None
+            u.level().depth() <= max_depth
+                && !self.mutable_cells.contains(&addr)
+                && !self.has_live_neg_owner(addr, max_depth)
+                && decided(u)
+                && !uses(u).iter().any(|(_, met, _)| !met)
+        });
+        if !ok { Some(false) } else { None }
     }
 
     /// Settle already-decided, non-written, zero-pending positive open cells
@@ -1381,31 +1428,38 @@ impl Solving {
         if !neg.is_empty() {
             return Ok(false);
         }
-        let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
-        let mut inflow: SmallVec<[TVar; 8]> = SmallVec::new();
-        let mut work: SmallVec<[TVar; 4]> = roots.iter().cloned().collect();
-        while let Some(u) = work.pop() {
-            if !u.is_open()
-                || quantified(&u)
-                || u.level().is_generic()
-                || !seen.insert(u.cell_addr())
-            {
-                continue;
+        let mut inflow: SmallVec<[(TVar, bool); 8]> = SmallVec::new();
+        let ok = Self::walk_captured_inflow(&roots, |u, interior, first_visit| {
+            if first_visit {
+                let addr = u.cell_addr();
+                if u.level().depth() > max_depth
+                    || written_cells.contains(&addr)
+                    || !decided_in(Some(env), u)
+                    || uses(u).iter().any(|(_, met, _)| !met)
+                {
+                    return false;
+                }
             }
-            let addr = u.cell_addr();
-            if u.level().depth() > max_depth
-                || written_cells.contains(&addr)
-                || !decided_in(Some(env), &u)
-                || uses(&u).iter().any(|(_, met, _)| !met)
-            {
-                return Ok(false);
-            }
-            inflow.push(u.clone());
-            inflow_cells(&u, true, true, &mut work);
+            inflow.push((u.clone(), interior));
+            true
+        });
+        if !ok {
+            return Ok(false);
         }
-        let waiting =
-            self.waiting_cells_with(env, ScopeMark::default(), Some(written_cells));
-        if inflow.iter().any(|u| waiting.has(u)) {
+        let mut direct_waiting: LPooled<AHashSet<usize>> = LPooled::take();
+        let all_waiting = self.waiting_cells_with(
+            env,
+            ScopeMark::default(),
+            Some(written_cells),
+            Some(&mut direct_waiting),
+        );
+        if inflow.iter().any(|(u, interior)| {
+            if *interior {
+                all_waiting.has(u)
+            } else {
+                direct_waiting.contains(&u.cell_addr())
+            }
+        }) {
             return Ok(false);
         }
         for v in roots {

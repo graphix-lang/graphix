@@ -47,13 +47,14 @@ pub(crate) const CORE_ROOT: &str = "#core";
 /// The label of a machine with no run in progress.
 pub const IDLE: i64 = -1;
 
-/// The prefix of a run's snapshot of its trigger, or of a mutable name a
-/// `seq let mut` binds: `#seqt<id>_<written>`.
+/// The prefix of a mutable `seq let mut` trigger cell: `#seqt<id>_<written>`.
 const TRIGGER: &str = "#seqt";
 
-/// The prefix of an immutable `seq let` trigger cell: `#seqti<id>_<written>`.
-/// Declared `let mut` so the machine may write it each run, while marked
-/// [`crate::env::Binder::SeqTrigger`] so user writes and `&mut` are refused.
+/// The prefix of a run's snapshot of its trigger (`seq go`), or of an
+/// immutable `seq let` trigger cell: `#seqti<id>_<written>`. Declared `let mut`
+/// so the machine may write it each run, while marked
+/// [`crate::env::Binder::SeqTrigger`] so user writes and `&mut` are refused
+/// and its single run-start write stays closed to generic captures.
 const IMMUT_TRIGGER: &str = "#seqti";
 
 /// Separates a cell's numbers from each other and from the written name
@@ -821,6 +822,22 @@ fn inline_lambda(mut e: &Expr) -> bool {
         e = inner;
     }
     matches!(e.kind, ExprKind::Lambda(_))
+}
+
+/// Whether `e` evaluates directly to a lambda literal through grouping
+/// parentheses, `live(..)`, and pass-through samples (`~`, `~!`), matching
+/// the shapes `Bind` treats as a direct lambda definition.
+fn direct_lambda(mut e: &Expr) -> bool {
+    loop {
+        match &e.kind {
+            ExprKind::ExplicitParens(inner) | ExprKind::Live(inner) => e = inner,
+            ExprKind::BinOp { op: BinOp::Sample | BinOp::StrictSample, rhs, .. } => {
+                e = rhs
+            }
+            ExprKind::Lambda(_) => return true,
+            _ => return false,
+        }
+    }
 }
 
 /// `input` as it stands at the entry clock `pc`, or at its first arrival

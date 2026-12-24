@@ -410,7 +410,7 @@ impl CallSite {
 /// The call's half of [`CallNode`]'s `Update`.
 impl CallSite {
     pub(crate) fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
-        if self.step_due {
+        if self.step_due || self.arm_slept {
             return Err(PackError::Application(image::NOT_QUIESCENT));
         }
         let mode = self.callee_mode()?;

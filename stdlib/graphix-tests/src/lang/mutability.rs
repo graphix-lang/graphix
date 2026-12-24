@@ -1200,9 +1200,65 @@ run!(
 );
 
 run!(
-    monomorphized_capture_names_undecided_capture,
+    generic_lambda_captures_max_call_result,
     r#"{
         let y = max(1, 2);
+        let dbl = |x| { let k = y; x + x };
+        (dbl(1), dbl(1.5))
+    }"#,
+    prints("[i64:2, f64:3.]");
+    FuseExpect::Jit
+);
+
+run!(
+    generic_lambda_capturing_result_of_stored_poly_fn_refused,
+    r#"{
+        let id = 'a: Any |x: 'a| x;
+        let p = (id, 1);
+        let y = p.0(3);
+        let f = 'b: Any |z: 'b| (y, z);
+        let _ = p.0("str");
+        f(1)
+    }"#,
+    refused("a generic function cannot capture `y` whose type is not yet decided");
+    FuseExpect::None
+);
+
+run!(
+    generic_lambda_capturing_pending_select_over_mutable_tuple_field_refused,
+    r#"{
+        let mut m = 1;
+        let s = (0, m);
+        let y = select s {
+            (i64, i64) as (a, _) => a,
+            _ => "bad"
+        };
+        let f = 'a: Any |x: 'a| (y, x);
+        m <- "oops";
+        f(1)
+    }"#,
+    refused("a generic function cannot capture `y` whose type is not yet decided");
+    FuseExpect::None
+);
+
+run!(
+    generic_lambda_capturing_non_mutable_tuple_projection_from_queue_accepted,
+    r#"{
+        let mut m = 0;
+        let q = core::queue(#clock: true, (1, (m, 0)));
+        let y = q.0;
+        let f = 'a: Any |x: 'a| (y, x);
+        m <- "s";
+        (f(1), f("a"))
+    }"#,
+    prints(r#"[[i64:1, i64:1], [i64:1, "a"]]"#);
+    FuseExpect::Jit
+);
+
+run!(
+    monomorphized_capture_names_undecided_capture,
+    r#"{
+        let mut y = 1;
         let dbl = |x| { let k = y; x + x };
         (dbl(1), dbl(1.5))
     }"#,
@@ -1213,7 +1269,7 @@ run!(
 run!(
     monomorphized_capture_downstream_names_undecided_capture,
     r#"{
-        let y = max(1, 2);
+        let mut y = 1;
         let id = |x| { let k = y; x };
         let a = id(1);
         let b = id("hi");
@@ -1226,7 +1282,7 @@ run!(
 run!(
     monomorphized_capture_annotated_conflict_names_capture,
     r#"{
-        let y = max(1, 2);
+        let mut y = 1;
         let id = |x| { let k = y; x };
         let a: i64 = id(1);
         let b: string = id("hi");
@@ -1239,7 +1295,7 @@ run!(
 run!(
     monomorphized_capture_returned_fn_names_capture,
     r#"{
-        let y = max(1, 2);
+        let mut y = 1;
         let mk = |z| { let k = y; |x| x + x };
         (mk(0)(1), mk(0)(1.5))
     }"#,
@@ -1250,7 +1306,7 @@ run!(
 run!(
     monomorphized_capture_returned_struct_fn_names_capture,
     r#"{
-        let y = max(1, 2);
+        let mut y = 1;
         let mk = |z| { let k = y; { f: |x| x + x } };
         (mk(0).f(1), mk(0).f(1.5))
     }"#,
@@ -1261,7 +1317,7 @@ run!(
 run!(
     monomorphized_capture_alias_names_capture,
     r#"{
-        let y = max(1, 2);
+        let mut y = 1;
         let dbl = |x| { let k = y; x + x };
         let d2 = dbl;
         (d2(1), d2(1.5))
@@ -1273,7 +1329,7 @@ run!(
 run!(
     monomorphized_capture_sampled_alias_names_capture,
     r#"{
-        let y = max(1, 2);
+        let mut y = 1;
         let c = true;
         let dbl = |x| { let k = y; x + x };
         let d2 = c ~ dbl;
@@ -1286,7 +1342,7 @@ run!(
 run!(
     monomorphized_capture_wrapper_names_root_capture,
     r#"{
-        let y = max(1, 2);
+        let mut y = 1;
         let dbl = |x| { let k = y; x + x };
         let go = |x| dbl(x);
         (go(1), go(1.5))
@@ -1298,7 +1354,7 @@ run!(
 run!(
     monomorphized_capture_aliased_wrapper_names_root_capture,
     r#"{
-        let y = max(1, 2);
+        let mut y = 1;
         let dbl = |x| { let k = y; x + x };
         let d2 = dbl;
         let go = |x| d2(x);
@@ -1312,7 +1368,7 @@ run!(
 run!(
     explicit_generic_capturing_monomorphized_fn_names_root_capture,
     r#"{
-        let y = max(1, 2);
+        let mut y = 1;
         let dbl = |x| { let k = y; x + x };
         let go = 'a: Any |v: 'a| (v, dbl(1));
         go(0)
@@ -1324,7 +1380,7 @@ run!(
 run!(
     explicit_generic_capturing_aliased_monomorphized_fn_names_root_capture,
     r#"{
-        let y = max(1, 2);
+        let mut y = 1;
         let dbl = |x| { let k = y; x + x };
         let d2 = dbl;
         let go = 'a: Any |v: 'a| (v, d2(1));
@@ -1340,42 +1396,42 @@ async fn monomorphized_capture_note_omitted_on_single_use_or_monomorphic_errors(
     for (name, src, must_contain) in [
         (
             "monomorphic fn return mismatch",
-            "{ let y = max(1, 2); let f = |x: i64| x + y; let r: string = f(1); r }",
+            "{ let mut y = 1; let f = |x: i64| x + y; let r: string = f(1); r }",
             "string does not contain i64",
         ),
         (
             "single call conflicts with body",
-            "{ let y = max(1, 2); let f = |x| { let k = y; x + 1 }; f(\"s\") }",
+            "{ let mut y = 1; let f = |x| { let k = y; x + 1 }; f(\"s\") }",
             "i64 does not contain string",
         ),
         (
             "single use in array::map",
-            "{ let n = max(1, 2); let f = |x| x + n; array::map([\"a\"], f) }",
+            "{ let mut n = 1; let f = |x| x + n; array::map([\"a\"], f) }",
             "Number does not contain string",
         ),
         (
             "single use polymorphic return mismatch",
-            "{ let y = max(1, 2); let id = |x| { let k = y; x }; let r: string = id(1); r }",
+            "{ let mut y = 1; let id = |x| { let k = y; x }; let r: string = id(1); r }",
             "string does not contain i64",
         ),
         (
             "single call to factory bound to local h",
-            "{ let y = max(1, 2); let mk = |z| { let k = y; |x| x + x }; let h = mk(0); (h(1), h(1.5)) }",
+            "{ let mut y = 1; let mk = |z| { let k = y; |x| x + x }; let h = mk(0); (h(1), h(1.5)) }",
             "both operands must be one numeric type",
         ),
         (
             "single call to factory bound to local h mixed add",
-            "{ let y = max(1, 2); let mk = |z| { let k = y; |x| x + x }; let h = mk(0); h(1) + h(\"s\") }",
+            "{ let mut y = 1; let mk = |z| { let k = y; |x| x + x }; let h = mk(0); h(1) + h(\"s\") }",
             "Number does not contain string",
         ),
         (
             "single call through alias of factory",
-            "{ let y = max(1, 2); let mk = |z| { let k = y; |x| x + x }; let mk2 = mk; let h = mk2(0); (h(1), h(1.5)) }",
+            "{ let mut y = 1; let mk = |z| { let k = y; |x| x + x }; let mk2 = mk; let h = mk2(0); (h(1), h(1.5)) }",
             "both operands must be one numeric type",
         ),
         (
             "single call through wrapper",
-            "{ let y = max(1, 2); let dbl = |x| { let k = y; x + x }; let go = |x| dbl(x); let r: string = go(1); r }",
+            "{ let mut y = 1; let dbl = |x| { let k = y; x + x }; let go = |x| dbl(x); let r: string = go(1); r }",
             "string does not contain i64",
         ),
     ] {

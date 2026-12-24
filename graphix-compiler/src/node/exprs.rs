@@ -207,11 +207,15 @@ fn target_pos(spec: &Expr) -> crate::SourcePosition {
     }
 }
 
-fn bind_display_name(bind: &env::Bind) -> CompactString {
-    match graphix_types::expr::seq::written_name(&bind.name) {
+pub(crate) fn display_bind_name(name: &str) -> CompactString {
+    match graphix_types::expr::seq::written_name(name) {
         Some(p) => format_compact!("{p}"),
-        None => CompactString::from(bind.name.as_str()),
+        None => CompactString::from(name),
     }
+}
+
+fn bind_display_name(bind: &env::Bind) -> CompactString {
+    display_bind_name(&bind.name)
 }
 
 /// Whether a binding declared in `bind.scope` may be written directly

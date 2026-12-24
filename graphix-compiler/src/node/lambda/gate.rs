@@ -103,7 +103,9 @@ pub(in crate::node) fn open_outer_capture(
                 let typ = crate::node::bind::active_rec_sig(ctx, &bind.typ)
                     .unwrap_or_else(|| bind.typ.clone());
                 if bounds::has_open_cell_at_or_below(&typ, depth) {
-                    if ctx.var_written(id) {
+                    if ctx.var_written(id)
+                        && !matches!(bind.binder, Some(crate::env::Binder::SeqTrigger))
+                    {
                         written_hit = Some((id, bind_name));
                         return;
                     }
@@ -192,6 +194,7 @@ impl DefGate {
             && let Some((cap_id, cap)) = open_outer_capture(ctx, def, &[], around)?
         {
             let cap = solving(|s| s.mono_capture_cap(cap_id)).unwrap_or(cap);
+            let cap = crate::node::exprs::display_bind_name(&cap);
             bailat!(
                 spec,
                 "a generic function cannot capture `{cap}` whose type is not yet \

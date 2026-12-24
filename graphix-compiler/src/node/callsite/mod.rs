@@ -349,6 +349,9 @@ pub struct CallSite {
     /// fresh bind (whether the function was bottom at issue or replaced while
     /// pending) receives the step's birth and fresh frame.
     step_due: bool,
+    /// `CallSite::sleep` ran since the last update (an enclosing arm slept,
+    /// distinct from `update_bottom_callee` setting `slept`).
+    arm_slept: bool,
     kind: SiteKind,
     /// The imaged instance decoded at this update's dispatch: the sites
     /// its first update leaves imaged are held after it.
@@ -460,6 +463,7 @@ impl CallSite {
             share: None,
             absent: None,
             step_due: false,
+            arm_slept: false,
             kind: SiteKind::Call,
             load_watch: None,
             kept: None,

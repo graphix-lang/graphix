@@ -258,7 +258,7 @@ fn parenthesized_trigger_is_snapshotted() {
     );
     let plain = parse_one("seq (t) { t }").unwrap();
     let lowered = desugar(&plain, &env, &root).unwrap();
-    let trig_cell = format_compact!("{TRIGGER}{}_t", plain.id.inner());
+    let trig_cell = format_compact!("{IMMUT_TRIGGER}{}_t", plain.id.inner());
     let has_cell = lowered.fold(false, &mut |found, e| {
             found
                 || matches!(&e.kind, ExprKind::Bind(b)

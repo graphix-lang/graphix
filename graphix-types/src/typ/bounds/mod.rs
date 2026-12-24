@@ -3232,6 +3232,33 @@ impl Solving {
         }
     }
 
+    /// Bind an untouched placeholder cell directly to `resolved` so an
+    /// unreferenced `Ref` placeholder does not enter `self.cells` or record
+    /// phantom negative owners; falls back to `constrain(resolved, held)` if
+    /// `held` has already been constrained or inside a speculative attempt.
+    pub fn resolve_placeholder(
+        &mut self,
+        env: &Env,
+        held: &Type,
+        resolved: &Type,
+    ) -> Result<()> {
+        if self.attempts == 0
+            && let Type::TVar(v) = held
+            && !matches!(resolved, Type::TVar(u) if u.same_cell(v))
+            && v.is_owned()
+            && v.peek(|c| {
+                c.binding.is_none()
+                    && c.solving.is_none()
+                    && c.lower.is_empty()
+                    && c.above.is_empty()
+            })
+        {
+            v.try_write(|c| c.set_binding(Some(resolved.clone())));
+            return Ok(());
+        }
+        self.constrain(env, resolved, held)
+    }
+
     /// The check is over: give up what it learned of each cell it
     /// decided ([`release`]).
     fn release(&self) {
