@@ -36,7 +36,8 @@ deleted, so a depth reached again starts from nothing. A traversal of a collecti
 keeps one activation of its callback for each element: for each position of an
 array, and for each key of a map.
 
-\paragraph{How feedback is written.} Only by a write, \gx{x <- e}, which lands at the
+\paragraph{How feedback is written.} Only by a write, \gx{x <- e}, to a mutable
+binding (\gx{let mut}), which lands at the
 start of a later cycle, one write a cycle for each binding. A node never runs twice
 in one cycle, so a reader that the cycle has already passed takes a value made after
 it in the next cycle. A sample \gx{e ~ v} is \gx{v} at each event of \gx{e}, and when
@@ -48,11 +49,11 @@ Section~\ref{sec:functions}. Each statement is a node of the graph, and the firs
 (Section~\ref{sec:language}).
 
 \begin{lstlisting}
-let i = 0;
+let mut i = 0;
 i <- select i { k if k < 6 => k + 1, _ => never() };
-let clicks = never();
+let mut clicks = never();
 clicks <- select i { 0 => 1, 2 => 2, 4 => 3, _ => never() };
-let total = 0;
+let mut total = 0;
 total <- clicks ~ total + 1;
 let shown = select i {
   3 => "hidden",

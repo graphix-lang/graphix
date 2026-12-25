@@ -109,45 +109,47 @@ fires again.
 \begin{figure}[t]
 \begin{mathpar}
 \inferrule*[right=Let-Fire]{\J{a.1}{e_1}{p} \\ \fd(p) \\ \deliver(a, p) \\ \rho[x \mapsto a] \vdash^\beta_{a.2} e_2 \Downarrow q}
-  {\J{a}{\mathtt{let}\ x = e_1;\ e_2}{q}}
+  {\J{a}{\mathtt{let}\ [\mathtt{mut}]\ x = e_1;\ e_2}{q}}
 \and
-\inferrule*[right=Let-Stand]{\J{a.1}{e_1}{(\St, v)} \\ a \notin \Wr \lor \sigma(a) = \bot \\ \sigma(a) := v \\ \rho[x \mapsto a] \vdash^\beta_{a.2} e_2 \Downarrow q}
-  {\J{a}{\mathtt{let}\ x = e_1;\ e_2}{q}}
+\inferrule*[right=Let-Stand]{\J{a.1}{e_1}{(\St, v)} \\ a \notin \Mut \lor \sigma(a) = \bot \\ \sigma(a) := v \\ \rho[x \mapsto a] \vdash^\beta_{a.2} e_2 \Downarrow q}
+  {\J{a}{\mathtt{let}\ [\mathtt{mut}]\ x = e_1;\ e_2}{q}}
 \and
-\inferrule*[right=Let-Hold]{\J{a.1}{e_1}{(\St, v)} \\ a \in \Wr \\ \sigma(a) \neq \bot \\ \rho[x \mapsto a] \vdash^\beta_{a.2} e_2 \Downarrow q}
-  {\J{a}{\mathtt{let}\ x = e_1;\ e_2}{q}}
+\inferrule*[right=Let-Hold]{\J{a.1}{e_1}{(\St, v)} \\ a \in \Mut \\ \sigma(a) \neq \bot \\ \rho[x \mapsto a] \vdash^\beta_{a.2} e_2 \Downarrow q}
+  {\J{a}{\mathtt{let}\ [\mathtt{mut}]\ x = e_1;\ e_2}{q}}
 \and
 \inferrule*[right=Read]{\rho(x) = \ell \\ R := R \cup \{(\ell, a)\}}
   {\J{a}{x}{\mbox{$\begin{cases}\Delta(\ell) & \text{if defined}\\ L(\ell, a) & \text{if defined}\\ (\phi_\beta, \sigma(\ell)) & \sigma(\ell) \neq \bot\\ \St\bot & \text{otherwise}\end{cases}$}}}
 \end{mathpar}
-\caption{Bindings and reads. The location of a \texttt{let} is its own address.}
+\caption{Bindings and reads. The location of a \texttt{let} or \texttt{let mut} is its
+own address; $a \in \Mut$ iff the binding is declared \texttt{let mut}.}
 \label{fig:let}
 \end{figure}
 
 A \gx{let} whose value fires delivers it, value or bottom, to the binding, and owes
 it to readers the walk has passed (\rname{Let-Fire}, Figure~\ref{fig:let}). A
-standing value sets, quietly, a binding nothing writes or one that holds no value
+standing value sets, quietly, an immutable binding or one that holds no value
 (\rname{Let-Stand}). A read
 sees the binding's delivery in this cycle, else a late fire owed to this reader, else
 the standing value, which fires in a birth (\rname{Read}).
 
-\paragraph{A binding something writes is state.} For a binding that holds a value,
-the last two let rules differ only in $\Wr$. A binding that some connect targets is driven by events, the fires of its
-value and the writes, and a standing value does not replace what it holds
-(\rname{Let-Hold}); a binding nothing writes is a value, and follows its
-initializer. $\Wr$ is a fact about the program's text: a binding is state if a
-connect anywhere in the program targets it, whether that connect ever runs or not.
-The difference shows only where a \gx{let}'s value stands with a new value, which
-happens when a branch wakes; Section~\ref{sec:wake} has the program in which a
-connect that never runs decides what a wake does.
+\paragraph{A \gx{let mut} binding is state.} For a binding that holds a value,
+the last two let rules differ only in $\Mut$. A binding declared \gx{let mut} is state:
+only it may be written with \gx{<-} or taken with \gx{&mut}, it is driven by events (the
+fires of its initializer and its writes), and a standing value does not replace what it
+holds (\rname{Let-Hold}). An immutable \gx{let} is a value, and follows its
+initializer. Mutability is declared at the binding itself, not inferred from connects
+or references: a \gx{let mut} is state even if nothing ever writes it, and every leaf
+of a destructuring \gx{let mut (a, b)} is state too. The difference shows only where a
+\gx{let}'s value stands with a new value, which happens when a branch wakes;
+Section~\ref{sec:wake} shows an unwritten \gx{let mut} keeping its value at a wake.
 
-Two programs show a written binding between its writes and its initializer. With
+Two programs show a mutable binding between its writes and its initializer. With
 the bound at 4,
 
 \begin{lstlisting}
-let base = 1;
+let mut base = 1;
 base <- select i { 3 => 100, _ => never() };
-let n = base;
+let mut n = base;
 n <- select i { 1 => 50, _ => never() };
 println("[i]:[n]")
 \end{lstlisting}
@@ -160,9 +162,9 @@ made in cycle~1 instead, both writes land in cycle~2, and \gx{n} is 100 from the
 and \rname{Let-Fire} delivers the initializer's fire later in the walk, which
 replaces it.
 
-The fired and the standing bottom differ in one place, a written binding:
+The fired and the standing bottom differ in one place, a \gx{let mut} binding:
 \rname{Let-Fire} delivers a fired bottom and empties the binding, where
-\rname{Let-Hold} keeps it. With \gx{let n = 10 / d}, a write of 77 to \gx{n} made in
+\rname{Let-Hold} keeps it. With \gx{let mut n = 10 / d}, a write of 77 to \gx{n} made in
 cycle~1, and \gx{d} becoming 0 in cycle~3, the program prints \gx{0:10}, \gx{1:10},
 \gx{2:77} and then nothing (\texttt{L5}): the division fires bottom in cycle~3 and
 \gx{n} has no value after it.
@@ -190,7 +192,7 @@ loop of this kind runs one step a cycle, never two in one.
 Because a write lands a cycle later, a binding trails what is written to it:
 
 \begin{lstlisting}
-let x = 0;
+let mut x = 0;
 x <- i * 10;
 println("[i]:[x]")
 \end{lstlisting}
@@ -207,7 +209,7 @@ through a function value or a reference made later in the text. The reader then
 takes each fire a cycle late:
 
 \begin{lstlisting}
-let h: fn(u: i64) -> i64 = never();
+let mut h: fn(u: i64) -> i64 = never();
 let r = h(0);
 let x = i * 10;
 h <- select i { 0 => |u| x + u, _ => never() };
@@ -219,7 +221,7 @@ at 4 (\texttt{W4}). The call \gx{h(0)} is walked before \gx{x}, and the body it 
 reads \gx{x}. In each cycle the read sees the value \gx{x} had in the cycle before,
 delivered by \rname{Late}, and the last value, made in cycle~4, reaches the call in
 a cycle the clock no longer drives: a cycle runs because $L'$ is not empty. A write to
-\gx{x} that lands in a cycle beats the late fire owed in it: adding
+\gx{x} (declared \gx{let mut}) that lands in a cycle beats the late fire owed in it: adding
 \gx!x <- select i { 2 => 999, _ => never() }! makes the line of cycle~3 \gx{3:999}
 (\texttt{W6}).
 
@@ -258,7 +260,7 @@ in cycle~1 only, \gx{t ~ (i * 10)} is \gx{10} in cycles 1 to 3, though \gx{i * 1
 fires in each (\texttt{S4}), and so is \gx{t ~! (i * 10)} (\texttt{S8}).
 
 \begin{lstlisting}
-let v = never();
+let mut v = never();
 v <- select i { 3 => 42, _ => never() };
 let t = select i { 1 => 1, 2 => 2, _ => never() };
 let s = t ~ v;

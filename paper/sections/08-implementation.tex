@@ -3,8 +3,10 @@
 
 The model of Sections~\ref{sec:types} to~\ref{sec:fixing} is small: a figure of
 rules for the relation, eight rules for the solver, a page of equations for
-routing, and a definition with three cases. The implementation is not. The solver
-is about 17,000 lines of Rust and the relation on decided types 1,500 more. Each
+routing, and a definition with three cases. The implementation is not. The solver in
+\file{bounds/} is about 19,300 lines of Rust (about 5,700 of them in
+\file{select/}), the unified subtype relation in \file{sub.rs} about 2,500, and the
+supporting cell, rigid-variable, scheme and zonking layer about 14,900 more. Each
 section above ends with a list of where the code does more than the model; this
 section says why, since the reasons are consequences of the combination and would
 meet anyone who built it.
@@ -36,11 +38,12 @@ argument that the answer cannot change later.
 
 \paragraph{A generic definition carries unfinished work.}
 In Simple-sub a scheme is a type and its variables' bounds. Here a variable also
-carries uses and checks that only an instance can finish, so copying a scheme is
-more than renaming, and closing a definition has to decide, cell by cell, what is
-fixed now and what is left to instances. Storing a bound between two cells on one
-of them keeps the state small and makes every bound that crosses a level a special
-case at close and at copy.
+carries uses and checks that only an instance can finish, so closing a definition
+checks that no undecided outer binding is captured, fixes inner cells, and seals the
+quantified variables into an immutable, acyclic scheme graph; copying a scheme
+instantiates that graph cleanly. Keeping inference cells in owned slots and zonking
+every checked type to an immutable representation at input end keeps lifetimes clear
+without a garbage collector over type graphs.
 
 \paragraph{Patterns meet every form of type.}
 The routing equations cover the regular part of the type language. References and
@@ -50,10 +53,12 @@ type does this pattern take'', and the answer must match the test the compiler
 builds. That table of cases is the largest part of the select code.
 
 \paragraph{Two relations must agree.}
-The compiler asks the relation on decided types on its own, after the check, so it
-cannot live inside the solver; and the solver hands a pair to it whenever no cell
-is involved. The two are separate code and must give the same answer on every pair
-both can be asked.
+The compiler asks the relation on decided types on its own, after the check, and the
+solver hands a pair to it whenever no cell is involved. Keeping two separate
+implementations of the relation proved a steady source of divergence, so both now
+share one traversal in \file{sub.rs}, parameterized by a small mode trait: decided
+subtyping runs it directly, and the solver supplies cell recording, held union
+choices, and trials.
 
 \paragraph{What is shown must be what is checked.}
 A scheme's variables carry uses, and a type printed for an author has no syntax for

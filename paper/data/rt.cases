@@ -5,7 +5,7 @@
 # Standing values: a wake's change reaches a reader as a moved value, not a fire.
 T1 | walk jit walk-forked jit-forked quiet-audit prune-audit | 1:0:1 / 2:0:1 / 3:0:1 / 4:50:1 / 5:50:1 | listing moved
 # The moved value is not taken by a sample, so the write z <- q ~ (z + 1) is made once.
-T2 | walk jit walk-forked jit-forked quiet-audit prune-audit | 1:0:1:0 / 2:0:1:1 / 3:0:1:1 / 4:50:1:1 / 5:50:1:1 | let i = 0; i <- select i { k if k < 5 => k + 1, _ => never() }; let x = 0; x <- select i { 2 => 5, _ => never() }; let h: fn(u: i64) -> i64 = never(); let r = select i { 2 => 0, 3 => 0, _ => { let y = x * 10; h <- select i { 0 => |u| y + u, _ => never() }; 1 } }; let q = h(0); let z = 0; z <- q ~ (z + 1); println("[i]:[q]:[count(q)]:[z]"); sys::exit(sys::time::after_idle(duration:100.ms, 0))
+T2 | walk jit walk-forked jit-forked quiet-audit prune-audit | 1:0:1:0 / 2:0:1:1 / 3:0:1:1 / 4:50:1:1 / 5:50:1:1 | let mut i = 0; i <- select i { k if k < 5 => k + 1, _ => never() }; let mut x = 0; x <- select i { 2 => 5, _ => never() }; let mut h: fn(u: i64) -> i64 = never(); let r = select i { 2 => 0, 3 => 0, _ => { let y = x * 10; h <- select i { 0 => |u| y + u, _ => never() }; 1 } }; let q = h(0); let mut z = 0; z <- q ~ (z + 1); println("[i]:[q]:[count(q)]:[z]"); sys::exit(sys::time::after_idle(duration:100.ms, 0))
 
 # Pruning: statements that read nothing delivered are skipped and change nothing.
 P1 | walk jit walk-forked jit-forked unpruned prune-audit quiet-audit | 0: HELLO, ADA / 1: HELLO, ADA / 2: HELLO, ADA / 3: HELLO, ADA / 4: HELLO, GRACE | listing prune
@@ -29,5 +29,5 @@ F12 | GRAPHIX_STACK_BUDGET=1G jit | 500000 | let rec count = |n: i64, acc: i64| 
 
 # Forking: a #[parallel] block, its refusal, and two writes merged in program order.
 K1 | walk jit walk-forked jit-forked par-audit | 0: 0 / 1: 5 / 2: 10 / 3: 15 | listing parallel
-K2 | walk jit | no "#[parallel] has nothing to run in parallel: statement 2 reads `a`, which an earlier statement publishes" | let i = 0; i <- select i { k if k < 3 => k + 1, _ => never() }; let r = #[parallel] { let a = i * 2; let b = a + 1; a + b }; println("[i]: [r]"); sys::exit(sys::time::after_idle(duration:100.ms, 0))
+K2 | walk jit | no "#[parallel] has nothing to run in parallel: statement 2 reads `a`, which an earlier statement publishes" | let mut i = 0; i <- select i { k if k < 3 => k + 1, _ => never() }; let r = #[parallel] { let a = i * 2; let b = a + 1; a + b }; println("[i]: [r]"); sys::exit(sys::time::after_idle(duration:100.ms, 0))
 K3 | walk jit walk-forked jit-forked par-audit | 0:0 / 1:0 / 2:10 / 3:20 | listing order

@@ -3,9 +3,10 @@
 
 Graphix is open source. The checker described here is in the repository at
 \url{https://github.com/graphix-lang/graphix}: the solver in
-\file{graphix-types/src/typ/bounds/}, the relation on decided types in
-\file{graphix-types/src/typ/holds.rs}, and the nodes that state the typing rules in
-\file{graphix-compiler/src/node/}.
+\file{graphix-types/src/typ/bounds/}, the unified subtype relation in
+\file{graphix-types/src/typ/sub.rs} (with schemes, rigid variables and zonking
+beside it in \file{graphix-types/src/typ/}), and the nodes that state the typing
+rules in \file{graphix-compiler/src/node/}.
 
 Every program in this paper, and an accepted and a refused program for each rule
 of Figures~\ref{fig:holds} to~\ref{fig:route} and each case of the definition in
@@ -14,15 +15,15 @@ Section~\ref{sec:fixing} where both exist, is a line of
 of the expected message. \texttt{make cases GRAPHIX=}\emph{path} in \file{paper/}
 runs them all through \texttt{graphix --check} and fails if any verdict differs.
 The transcript of the interactive shell in Section~\ref{sec:fixing} is not in the
-file, since each of its lines is an input of its own, and neither is the refusal
-of a value that could join more than one member of a union with nothing to decide
-which, for which we have no short program.
+file, since each of its lines is an input of its own.
 
-The claim of Section~\ref{sec:select} that routing is exact for array patterns has
-a check of its own. \texttt{make select-oracle GRAPHIX=}\emph{path} generates 900
-selects over arrays whose elements take two or three values, with arms that test up
-to four elements at either end, decides by enumerating arrays whether the arms cover
-every array and whether any arm is dead, and fails if a verdict of the check differs.
+The claim of Section~\ref{sec:select} that routing is exact for length-only array
+patterns and sound for refutable element patterns and sub-element type tests has a
+check of its own. \texttt{make select-oracle GRAPHIX=}\emph{path} generates 900
+selects over arrays whose elements take two or three values, decides by enumerating
+arrays whether the arms cover every array and whether any arm is dead, requires
+exact agreement wherever all slice patterns use irrefutable elements, and checks
+soundness everywhere else.
 
 \draftnote{The cases were last run at commit \commit{}, where all pass. Run them
 again at the release commit, set \texttt{\textbackslash commit} to it, and remove

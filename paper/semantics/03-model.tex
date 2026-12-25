@@ -64,7 +64,7 @@ maps names to locations, except that in a recursive closure's own environment it
 \subsection{State}
 
 The state of a running program is
-$\Sigma=(\sigma,\Delta,Q,L,L',R,N,O)$, with one static set beside it, $\Wr$.
+$\Sigma=(\sigma,\Delta,Q,L,L',R,N,O)$, with one static set beside it, $\Mut$.
 Figure~\ref{fig:state} says what each part holds.
 
 \begin{figure}[t]
@@ -80,7 +80,7 @@ $L, L' : \mathit{Loc}\times\mathit{Addr}\rightharpoonup\mathit{Prod}$ & fires ow
 $R\subseteq\mathit{Loc}\times\mathit{Addr}$ & the reads made so far in this cycle & who has been passed \\
 $N : \mathit{Addr}\rightharpoonup\ldots$ & each node's own state: a count; a sample's owed trigger and last output; a strict sample's last output; a \gx{select}'s arm or $\none$; a call site's activation $(d,n)$ or $\none$; a traversal's slots and whether it was bottom; a \gx{fresh} block's instance or $\none$ & state that lives from cycle to cycle \\
 $O$ & the lines printed in this cycle & output \\
-$\Wr$ (static) & every binder that a connect anywhere in the program's text targets, whether or not the connect ever runs, and every binder of which a writable reference is taken & bindings that are state \\
+$\Mut$ (static) & every binder declared \gx{let mut} (including destructured \gx{let mut} leaves and \gx{seq}/\gx{seqq}/\gx{on}/\gx{fresh let mut} triggers) & bindings that are state \\
 \bottomrule
 \end{tabular}
 \caption{The state of the model.}

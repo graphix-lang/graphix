@@ -55,16 +55,16 @@ the cycles before it.
 
 \conjecture{static callees}\label{conj:static}
 Replacing the $\phi_0$ of \rname{Call} by $\St$, when $e_0$ is a lambda or a name that
-a \gx{let} nothing writes binds to a lambda, changes no output.
+an immutable \gx{let} (not \gx{let mut}) binds to a lambda, changes no output.
 
 Such a function value fires only in a birth, when the body is born too. The
 implementation makes this replacement, and every case passes in it. The condition
-matters: in \texttt{F8b} the function is a name that nothing writes but that is bound
+matters: in \texttt{F8b} the function is an immutable binding that is bound
 to a \gx{select}, and its fire is why the call fires in cycle~1.
 
 \conjecture{two bottoms}\label{conj:bottoms}
 Identifying $\F\bot$ with $\St\bot$ changes no output, except through
-\rname{Let-Fire} on a binding in $\Wr$.
+\rname{Let-Fire} on a binding in $\Mut$ (\gx{let mut}).
 
 A fired bottom's fire reaches only other bottoms: a rule that consumes one either
 produces bottom or acts only on events, which have values. \rname{Let-Fire} is the

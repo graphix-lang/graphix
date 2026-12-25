@@ -18,7 +18,7 @@ audited. A fixture may also assert whether its build fuses anything at all
 (\sym{FuseExpect}, in the native mode), and in a debug build each walker mode fails if
 any native code ran. Fixtures run with a stack budget of 1~GiB.
 
-The repository holds 7,482 fixtures. Nine run in the two native modes only: eight
+The repository holds 7,440 fixtures. Seven run in the two native modes only: six
 whose native build refuses (\gx{#[native]}, \gx{#[tail_recursive]}), and one tail
 recursion deeper than that budget lets the walker's activations go (cases \texttt{F11}
 and \texttt{F12}).
@@ -87,11 +87,11 @@ and not the other is contained too. When both runs time out, the pair is scored 
 \subsection{The findings corpus}
 
 Every divergence the fuzzer finds is kept, once fixed, as a \emph{pin}: the program,
-minimised, under the directory of its finding. The corpus holds 865 pins in
-314 directories. Two manifests record, for each pin, its verdict and how many regions
-its build fuses. Of the 865 pins, 711 run to a trace that both engines must match, 130
-must be refused, 9 are contained, 13 are excluded, and 2 are recorded as unsure; 645
-of them fuse at least one region, 1,838 regions in all. The command
+minimised, under the directory of its finding. The corpus holds 891 pins in
+327 directories. Two manifests record, for each pin, its verdict and how many regions
+its build fuses. Of the 891 pins, 720 run to a trace that both engines must match, 146
+must be refused, 9 are contained, 14 are excluded, and 2 are recorded as unsure; 655
+of them fuse at least one region, 1,873 regions in all. The command
 \texttt{graphix-fuzz regress} runs every pin and compares both counts with the manifests, so a change that
 loses a region or moves a verdict fails it, and a change that means to must rewrite the
 manifests in a diff that is reviewed. \texttt{regress} is the gate every fuzzing campaign

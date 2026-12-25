@@ -33,11 +33,11 @@ the test for an array looks at its elements.
 \end{lstlisting}
 
 \paragraph{State that is written from several places.}
-No annotation is needed for a binding to hold more than its first value. The
+No annotation is needed for a mutable binding to hold more than its first value. The
 binding below is a \gx{[null, string]}, and a \gx{select} over it must cover both.
 
 \begin{lstlisting}
-let notice = null;
+let mut notice = null;
 notice <- "saved";
 \end{lstlisting}
 
@@ -94,9 +94,11 @@ Only a named type may be recursive. A function that builds a list out of variant
 needs the list type declared; left to inference its result is refused as an
 infinite type. The types Simple-sub infers may be recursive.
 
-\paragraph{Exact coverage by constants.}
+\paragraph{Exact coverage by constants or slice elements.}
 A \gx{select} over integers by constants always needs a last arm, since a constant
-takes nothing out of the remainder (Section~\ref{sec:select}).
+takes nothing out of the remainder, and an array or list pattern with a refutable
+element pattern leaves the slice remainder unchanged and likewise needs a catch-all
+arm (Section~\ref{sec:select}).
 
 \paragraph{Types that later code refines.}
 A binding's type is decided when its input ends. An author who wants an empty

@@ -77,11 +77,11 @@ The clock \gx{i} counts from 0 to 5. The arm \gx{_ =>} sleeps in cycles 2 and 3,
 while \gx{x} becomes 5, and wakes in cycle 4:
 
 \begin{lstlisting}[name=moved]
-let i = 0;
+let mut i = 0;
 i <- select i { k if k < 5 => k + 1, _ => never() };
-let x = 0;
+let mut x = 0;
 x <- select i { 2 => 5, _ => never() };
-let h: fn(u: i64) -> i64 = never();
+let mut h: fn(u: i64) -> i64 = never();
 let r = select i {
     2 => 0,
     3 => 0,

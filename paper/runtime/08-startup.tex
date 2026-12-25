@@ -7,8 +7,9 @@ as it stands before its first cycle, in a cache keyed by the executable's build
 identifier, and a later start of the same program restores the image instead of
 compiling (\sym{write_registration}).
 
-An image holds the environment of definitions, the node graph, the runtime's tables,
-and the kernels. Each node kind encodes and decodes itself
+An image holds the environment of definitions, the node graph, the compiler's tables,
+and the kernels; every checked type stored in it is already zonked and immutable, so no
+inference cell survives into an image. Each node kind encodes and decodes itself
 (\sym{Update::image_encode}, \sym{image_decode}), and so does each function
 application and builtin. A kernel is kept as its machine code with the relocations it
 needs (\sym{BodyRecord}), callees before callers, and restoring it links the code

@@ -144,23 +144,27 @@ reference is to read it, and a read of either gives a $\tau\vee\sigma$.
 
 \subsection{Where the implementation differs}
 
-The relation is about 1,500 lines of Rust in one file. Beyond Figure~\ref{fig:holds}
+The relation is about 2,500 lines of Rust in one file (\file{sub.rs}), parameterized
+so decided subtyping and the solver share one traversal. Beyond Figure~\ref{fig:holds}
 it handles:
 
 \begin{itemize}
 \item normalisation of unions: beside read-only references, products that differ
 in one component are merged into one product over a union, and \rname{Dist} is
 applied through nested products;
-\item labelled parameters with defaults, variadic functions, and what a function
-throws (covariant); two function types must agree in the number of positional
-parameters;
+\item labelled parameters, variadic functions, and what a function throws
+(covariant); two function types must agree in the number of positional parameters,
+and a function with a defaulted label (\gx{?#}) cannot be passed where the label is
+omitted through a first-class function type (defaults apply only at direct calls and
+top-level declarations);
 \item maps and lists (covariant) and an error type $\mathsf{Error}\langle\tau\rangle$
 (covariant, and it distributes like a product);
-\item abstract types, which are nominal and invariant in their parameters, and
-traits, which are predicates on a type and not types;
+\item abstract types, which are nominal and invariant in their parameters (save that
+$\bot$ sits below any parameter), and traits, which are predicates on a type and not
+types;
 \item declared type variables, each below itself and below its declared bound, and
-two uses of one named type, which are related by the variance of the definition's
-parameters without unfolding;
+recursive named types, where two uses of one named type---or of distinct recursive
+typedefs whose bodies embed---are related by parameter variance without unfolding;
 \item limits: \rname{Dist} works within a fixed budget of splits, and a pair of
 named types is unfolded at most 1,000 times before the program is refused with
 advice to annotate.

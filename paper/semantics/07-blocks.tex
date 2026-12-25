@@ -30,8 +30,8 @@ sampled strictly on the event (\rname{On}, Figure~\ref{fig:on}). So each value i
 taken when the event comes, a constant acts once an event, and nothing banks.
 
 \begin{lstlisting}
-let n = 0;
-let t = never();
+let mut n = 0;
+let mut t = never();
 t <- select i { 1 => 1, 3 => 3, _ => never() };
 on t { n <- n + 1 };
 println("[i]:[n]")
@@ -85,7 +85,7 @@ the judgement is $\born$: the block's constants fire, and what it reads fires wi
 value that stands.
 
 \begin{lstlisting}
-let t = never();
+let mut t = never();
 t <- select i { 1 => 1, 3 => 3, _ => never() };
 let r = fresh t { count(i) };
 println("[i]:[r]")
@@ -132,8 +132,8 @@ step, an arm of the machine over \gx{pc}.
 \begin{figure}[t]
 \begin{minipage}[t]{0.32\linewidth}
 \begin{lstlisting}[xleftmargin=0pt]
-let t = never();
-let n = 0;
+let mut t = never();
+let mut n = 0;
 let r = seq t {
   let a = t * 10;
   n <- a + 1;
@@ -144,10 +144,10 @@ println("[r]")
 \end{minipage}\hfill
 \begin{minipage}[t]{0.66\linewidth}
 \begin{lstlisting}[xleftmargin=0pt]
-let pc: i64 = -1;
+let mut pc: i64 = -1;
 let idle = select pc { -1 => true, _ => false };
-let res = never();
-let tt = never();
+let mut res = never();
+let mut tt = never();
 let go = core::filter(t, |x| x ~ idle);
 catch(e) rethrow(e) then pc <- -1 (machine pc);
 pc <- go ~ 0;
@@ -186,7 +186,9 @@ compiler decides that \texttt{S1} follows \texttt{S0} in the same cycle and
 an event of \gx{t} only while the machine is idle, so a \gx{seq} drops a trigger that
 comes while it runs (\texttt{Q3}). \gx{pc <- go ~ 0} starts the run, and
 \gx{tt <- go} keeps the value that started it, which the body reads in place of
-\gx{t}.
+\gx{t}. The trigger cell \gx{tt} is declared \gx{let mut} so the machine can write it
+each run, while user writes and \gx{&mut} to it are refused unless the author wrote
+\gx{seq let mut} (and likewise for \gx{on let mut} and \gx{fresh let mut}).
 \item \emph{A step completes at the first event of its value after its entry.} A
 step's value is \gx{any(pc ~! v, v)}: at the step's entry \gx{pc} fires, and the value
 as it stands completes the step; if it has none, its first event does, and a fired
@@ -221,7 +223,13 @@ its trigger, not one (\texttt{Q12}).
 
 The machine has three rules that the core does not, and a model of \gx{seq} would need
 each as a rule of its own. A step's entry is a third kind of birth: its constants fire
-(\texttt{Q15}), and a call the step makes is built anew in each run (\texttt{Q14}). A
+(\texttt{Q15}), and a call the step makes is \emph{reborn} in each run (\texttt{Q14}):
+stateful and asynchronous builtins reset, \gx{let} bindings take their initializers
+again (a \gx{let mut} whose initializer is bottom resets to bottom at step birth,
+whereas at a wake it keeps its last value; a \gx{catch} binder keeps its last value),
+and a dynamic callee that is absent at issue, goes bottom mid-step, or is replaced
+before answering still receives the step's birth when it binds, while an arm waking
+quietly inside a running step does not re-birth a callee that has already answered. A
 fire of an input that a step reads under \gx{live}, made while no step was reading it,
 is owed to that step once, at its entry, where the core keeps nothing for a body that
 does not run (\texttt{Q16}). And when the arm around a \gx{seq} sleeps, the run is

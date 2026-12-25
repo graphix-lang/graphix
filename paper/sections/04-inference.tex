@@ -34,7 +34,7 @@ current level.
 
 \begin{figure}[t]
 \small
-\begin{tabular}{@{}p{0.27\linewidth}p{0.16\linewidth}p{0.5\linewidth}@{}}
+\begin{tabular}{@{}p{0.31\linewidth}p{0.15\linewidth}p{0.47\linewidth}@{}}
 \toprule
 Expression & Its type & What is asked \\
 \midrule
@@ -42,16 +42,16 @@ $c$ & its base type & \\
 $x$ & & the type of $x$, or a copy of its scheme (Section~\ref{sec:generic}) \\
 \texttt{|}$x$\texttt{|} $e$ & $\fn{\beta}{\tau}$ & $e:\tau$ with $x:\beta$; a written parameter type takes the place of $\beta$ \\
 $e_0$\texttt{(}$e_1$\texttt{)}, \ $e_0:\fn{\sigma}{\rho}$ & $\rho$ & $\tau_1\sub\sigma$ \\
-$e_0$\texttt{(}$e_1$\texttt{)}, \ $e_0:\alpha$, $L(\alpha)=\emptyset$ & $\beta$ & $\alpha\sub\fn{\tau_1}{\beta}$ \\
+$e_0$\texttt{(}$e_1$\texttt{)}, \ $e_0:\alpha$ formal, $L(\alpha)=\emptyset$ & $\beta$ & $\alpha\sub\fn{\tau_1}{\beta}$ \\
 $e_0$\texttt{(}$e_1$\texttt{)}, \ otherwise & $\beta$ & the use $\mathit{call}(\tau_1,\beta)$ on $\tau_0$ \\
-\texttt{let} $x$ \texttt{=} $e_1$\texttt{;} $e_2$ & $\tau_2$ & $\tau_1\sub\beta$ and $x:\beta$; or $x$ gets a scheme (Section~\ref{sec:generic}) \\
-\texttt{let} $x$\texttt{:} $\sigma$ \texttt{=} $e_1$\texttt{;} $e_2$ & $\tau_2$ & $\tau_1\sub\sigma$ and $x:\sigma$ \\
-$x$ \texttt{<-} $e$ & & $\tau\sub\sigma$, where $x:\sigma$ \\
+\texttt{let [mut]} $x$ \texttt{=} $e_1$\texttt{;} $e_2$ & $\tau_2$ & $\tau_1\sub\beta$ and $x:\beta$; or $x$ gets a scheme if immutable (Section~\ref{sec:generic}) \\
+\texttt{let [mut]} $x$\texttt{:} $\sigma$ \texttt{=} $e_1$\texttt{;} $e_2$ & $\tau_2$ & $\tau_1\sub\sigma$ and $x:\sigma$ \\
+$x$ \texttt{<-} $e$ & & $\tau\sub\sigma$, where $x:\sigma$ is \texttt{let mut} \\
 \texttt{(}$e_1$\texttt{,} $e_2$\texttt{)} & $(\tau_1,\tau_2)$ & likewise structs and variants \\
 \texttt{[}$e_1$\texttt{,} \ldots\texttt{]} & $\Arr{\beta}$ & $\tau_i\sub\beta$ \\
 $e$\texttt{.}$l$ & $\beta$ & the use $\mathit{field}(l,\beta)$ on $\tau$; likewise $e$\texttt{.}$i$ \\
 $e_1\oplus e_2$ (arithmetic) & $\beta$ & $\tau_1$, $\tau_2$ and $\beta$ are made one type, each below the others; $\beta\sub\texttt{Number}$, and $\beta$ is \texttt{Singleton} \\
-\texttt{\&}$e$, \ \texttt{\&mut} $x$ & $\rf{\tau}$, \ $\rfm{\sigma}$ & where $x:\sigma$; \texttt{\&mut} of any other $e$ is $\rfm{\beta}$ with $\tau\sub\beta$ \\
+\texttt{\&}$e$, \ \texttt{\&mut} $x$ & $\rf{\tau}$, \ $\rfm{\sigma}$ & where $x:\sigma$ is \texttt{let mut} in this module; \texttt{\&mut} of any other $e$ is $\rfm{\beta}$ with $\tau\sub\beta$ \\
 \texttt{*}$e$ & $\beta$ & $\tau\sub\rf{\beta}$ \\
 \texttt{*}$e$ \texttt{<-} $e'$ & & the use $\mathit{write}(\tau')$ on $\tau$ \\
 \texttt{never()} & $\bot$ & \\
@@ -63,15 +63,14 @@ $\beta$ is fresh.}
 \label{fig:gen}
 \end{figure}
 
-Two rows carry the design. An unannotated \gx{let} does not give its name the type
-of its value: the name is a cell, the value flows into it, and so does every later
-write. And a write \gx{x <- e} is one more flow into the cell of \gx{x}. Together
-they give the rule an author holds in their head: \emph{an unannotated binding is
-the union of what the program writes to it}. An annotated binding is exactly its
-annotation.
+Two rows carry the design. An unannotated \gx{let mut} does not give its name the
+type of its first value: the name is a cell, the initialiser flows into it, and so
+does every later write \gx{x <- e}. Together they give the rule an author holds in
+their head: \emph{an unannotated mutable binding is the union of what the program
+writes to it}. An annotated binding is exactly its annotation.
 
 \begin{lstlisting}
-let x = never(); x <- 1; x <- "s";                  // x is [i64, string]
+let mut x = never(); x <- 1; x <- "s";              // x is [i64, string]
 select x { i64 as n => 0, string as s => 1 }
 \end{lstlisting}
 
@@ -109,8 +108,8 @@ rules: its cell has two lower bounds. An error is a lower bound that meets an up
 bound it does not fit, in whichever order the two arrive:
 
 \begin{lstlisting}
-let x = never(); x <- "s"; let y: i64 = x; y        // refused
-let x = never(); let y: i64 = x; x <- "s"; y        // refused
+let mut x = never(); x <- "s"; let y: i64 = x; y    // refused
+let mut x = never(); let y: i64 = x; x <- "s"; y    // refused
 \end{lstlisting}
 
 \noindent A union that reaches a cell is recorded whole, as one lower bound, and is
@@ -127,11 +126,18 @@ bound in the direction of the flow. We add a third, invariant, direction to that
 copy, for the target of a writable reference.
 
 \paragraph{Which bindings are generic.}
-Whether a \gx{let} is generic is decided by the text of its value. A function,
-data holding functions, and a read of a generic name are; the result of a call is
-not; and neither is any binding the program writes with \gx{<-} or through
-\gx{&mut} (the value restriction). A recursive definition is monomorphic inside its
-own body, and a function's parameter is one type throughout the body:
+Whether a \gx{let} is generic is decided syntactically. An immutable \gx{let} or
+\gx{let rec} whose value is a direct lambda (including through parentheses or the
+event combinators \gx{~} and \gx{~!}) or an alias of a generic name is generic,
+provided it captures no undecided outer binding; the result of a call, a data
+literal holding a function, an unnamed lambda, a destructuring \gx{let}, and any
+\gx{let mut} binding are not (the value restriction). An unannotated lambda that
+captures an undecided outer binding is checked monomorphically at the enclosing
+level (after trying to settle decided immutable captures), whereas one with declared
+type variables or trait bounds is refused until the captured binding is annotated;
+unnamed lambdas and \gx{let mut} bindings likewise refuse declared type variables
+and trait bounds. A recursive definition is monomorphic inside its own body, and a
+function's parameter is one type throughout the body:
 
 \begin{lstlisting}
 let id = |x| x;  (id(1), id("s"))                    // accepted: two instances
@@ -140,7 +146,8 @@ let f = |g| (g(1), g("s"));  f(|x: i64| x)           // refused: g is one functi
 
 \paragraph{Closing a definition.}
 When the check of a generic definition ends, the cells its type reaches that are
-deeper than the code around it become the \emph{variables} of its scheme. Every
+deeper than the code around it become the \emph{variables} of its scheme, sealed
+into an immutable, acyclic scheme graph with no open outer captures left. Every
 other cell made since the definition opened is fixed then and there
 (Section~\ref{sec:fixing}). A scheme's variable is never fixed. It keeps its
 bounds, its uses, and whatever checks could not be finished while it stood for
@@ -167,10 +174,10 @@ from the definition's variables to its own.
 
 \paragraph{Declared variables.}
 A variable the author writes is treated the other way. Inside its definition it is
-\emph{rigid}: the solver records no bound on it, it has exactly the bound that was
-written (\gx{Any} if none), and a body that needs more is refused with the text to
-write, as in ``write \gx{'a: Number + Singleton}''. At a call it is copied like any
-other variable. Inference is for what was left unwritten.
+an immutable \emph{rigid} handle: the solver records no bound on it, it has exactly
+the bound that was written (\gx{Any} if none), and a body that needs more is refused
+with the text to write, as in ``write \gx{'a: Number + Singleton}''. At a call it
+is copied like any other variable. Inference is for what was left unwritten.
 
 \subsection{Uses}
 \label{sec:uses}
@@ -202,9 +209,8 @@ element 0'', ``can't write through a read-only reference''.}
 \end{table}
 
 A use that no type has met when its cell is fixed is applied to the type the cell
-is fixed to. Where that is $\bot$ and a type was written for the cell, a field
-read, a position or an update is applied to the written type instead, and its
-result takes its type from there. A use on a scheme's variable is copied with the variable, which is how
+is fixed to; over $\bot$ it passes with result $\bot$, since no value can reach it.
+A use on a scheme's variable is copied with the variable, which is how
 a function that reads a field of its parameter is given a struct with more fields
 than it reads, or two structs that agree on nothing else:
 
@@ -250,17 +256,18 @@ let pick = |x: [Array<i64>, Array<string>]| x;
 pick([1]);                        // accepted: one member is left
 pick([]);                         // accepted: the empty array is in both
 pick([1, "a"]);                   // refused: no member is left
-let z = never(); let r = pick([z]); z <- 1; r    // accepted: held, then decided by z
+let mut z = never(); let r = pick([z]); z <- 1; r // accepted: held, then decided by z
 \end{lstlisting}
 
-When a held choice is decided, the values waiting on one union are taken together.
-A value that every remaining member can take, and that nothing decided between, goes
-to each of them, which is sound because such a value is in every one of them. A
-choice still open when the input ends is refused, naming the value, the union, and
-that nothing decided which member. Flow describes the same policy, to ``delay
-trying a branch until a point where we can decide whether the branch will
-definitely fail or succeed'' and otherwise ask for an annotation
-\citep{FlowUnions2016}.
+When a held choice is decided, a decided value that already fits the union (such as
+\gx{[]} of type $\Arr{\bot}$, which fits both $\Arr{\texttt{i64}}$ and
+$\Arr{\texttt{string}}$) succeeds at once; otherwise, if exactly one remaining
+member can take the value it commits to that member, and if more than one member
+still can, the choice is refused, naming the value, the union, and that nothing
+decided which member. A value is never pushed into more than one member. Flow
+describes the same policy, to ``delay trying a branch until a point where we can
+decide whether the branch will definitely fail or succeed'' and otherwise ask for an
+annotation \citep{FlowUnions2016}.
 
 A trial is the one departure from a state that only grows. The solver asks
 whether a relation would hold. In one form the question takes back every bound it
@@ -287,29 +294,27 @@ variable it must follow from the bounds the author wrote. These are qualified ty
 \item A bound between two cells is stored on one of them, the deeper, and the other
 keeps a note for fixing. The state is the one described; the cost is that a bound
 across a level needs handling of its own wherever a definition is closed or copied.
-\item There are three more kinds of use: for a method call, for the defaulted
-arguments of a call, and the form a \gx{select} takes once it is on a cell. An
-update takes several fields at once, and $\mathit{element}$ also takes
-\gx{bytes}. Comparisons keep a record that is judged when both operand types are
-known.
-\item A use is checked against the shape of a decided upper bound as soon as both
-are on the cell, so a read of a field that a written type lacks is refused before
-anything flows in. Two demands that no value could meet are refused in the same
-way, when the second is recorded, in a function nothing calls as well.
+\item There are two more kinds of use: for a method call and the form a \gx{select}
+takes once it is on a cell. An update takes several fields at once, and
+$\mathit{element}$ also takes \gx{bytes}. Comparisons keep a record that is judged
+when both operand types are known.
 \item Where a trial of the keeping form is put to several candidates, the first
 that fits is taken, and some refusals are not made inside a trial.
-\item The second call row needs every argument to be positional. A lambda that no
-binding names is one instance. A \gx{let} with an annotation over a generic value
-is itself generic, with the written type as its scheme.
+\item The second call row applies only when every argument is positional and the
+callee is an unreached formal parameter of an open definition. Unnamed lambdas,
+\gx{let mut} bindings, destructuring \gx{let}s, data literals holding functions, and
+unannotated \gx{let} lambdas that capture an undecided outer binding are
+monomorphic; an immutable \gx{let} with an annotation over a generic value is itself
+generic, with the written type as its scheme.
 \item The copy made by \rname{Level} is invariant under the parameters of an
 abstract type as well as under \gx{\&mut}.
 \item A \gx{Singleton} requirement is passed on to the cells that feed its cell.
 \item \rname{UnionR} has special cases for a union with exactly one member that is
 a cell (it takes what the others do not) and for base types (each is taken by the
 member that holds it).
-\item Closing a definition is the rule of Section~\ref{sec:generic} applied in a
-fixed sequence of steps, with further cases for a cell that code outside the
-definition will decide later and for a cell that a scheme's variable feeds.
-\item The solver asks trial questions at about forty places, nearly half of them in
-the code for unions and for fixing.
+\item Closing a definition checks the open-capture gate first (settling decided
+immutable captures when possible), then fixes inner cells and seals the scheme's
+variables and deferred checks into an immutable graph.
+\item The solver asks trial questions at about thirty places, mostly in the code for
+unions and for fixing.
 \end{itemize}

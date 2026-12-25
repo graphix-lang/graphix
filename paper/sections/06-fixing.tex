@@ -16,9 +16,8 @@ once for each input, because its engines need the types.
 
 \subsection{The rule}
 
-A cell is \emph{type-directed} if it carries the predicate \gx{Concrete}, or a cell
-that does flows into it: its values are made at run time by an operation that reads
-the type. The \emph{flows} of a cell $\alpha$ are its lower bounds after their own
+A cell is \emph{type-directed} if it carries the predicate \gx{Concrete} (or must be
+a function): its values are made at run time by an operation that reads the type. The \emph{flows} of a cell $\alpha$ are its lower bounds after their own
 cells have been fixed, less $\bot$: $F(\alpha)=\{\fix(\lambda)\mid\lambda\in L(\alpha)\}\setminus\{\bot\}$.
 Its \emph{demands} $A(\alpha)$ are the types asked of it, directly or through the
 open cells it flows into: the decided types in $U(\alpha)$, together with
@@ -57,10 +56,9 @@ x
 
 \noindent the cell of \gx{x} has the upper bound \gx{i64} and is fixed to \gx{_},
 not to \gx{i64}. Nothing ever produces a value there, and a type taken from what is
-asked of a value must not flow on as if a value had it. The demands of such a cell
-are still checked against each other. With a second line
-\gx{let z: string = x} the program is refused: ``a value here is used as i64 and as
-string, and no value is both''.
+asked of a value must not flow on as if a value had it. Because $\bot$ sits below
+every type, a second line \gx{let z: string = x} is accepted as well: no value ever
+arrives, so neither consumer can see one.
 
 This is where the rule parts from the systems that choose a type from bounds for
 one call. Kotlin's specification has a mode in which a variable's solution is ``the
@@ -82,15 +80,14 @@ let w = str::parse("1")$;         // refused: the type 'b must be known here, an
                                   //   its result goes
 \end{lstlisting}
 
-\noindent When several types are asked of such a cell, $\mathit{meet}$ gives the
-largest type the type language can write that is below all of them: one of the
-demands, if it is below the others; else the union of the members of the demands
-that are below every demand; else, for base types, their intersection; else a meet
-taken part by part. The type language has no intersection types, so this is not a
-lattice meet, and where no such type exists the program is refused: ``a value here
-is used as i64 and as string, and no value is both''. A meet that holds $\bot$ in a
-part, as \gx{Array<_>} for demands of \gx{Array<i64>} and \gx{Array<string>}, is
-refused too, since the operation could not make that part.
+\noindent When several types are asked of such a cell, $\mathit{meet}$ chooses a
+single demand that fits all the others, or else a unique non-$\bot$ member of one
+union demand that fits every demand. The type language has no intersection types, so
+this is not a lattice meet, and where no such type exists the program is refused:
+``a value here is used as i64 and as string, and no value is both''. A demand that
+itself holds $\bot$ in a part, such as \gx{Array<_>}, is refused too (``the type
+\gx{Array<_>} must be fully known here''), since the operation could not make that
+part.
 
 \begin{lstlisting}
 let x = json::read("1")$;
@@ -99,16 +96,13 @@ let a: [i64, null] = x;  let b: [i64, string] = x;        // x is read as an i64
 
 \subsection{After a cell is fixed}
 
-A use that no type met is applied to the fixed type; over $\bot$ it passes, since no
-value will reach it, except that a field read, an index or a struct update is still
-held to what was written for the cell: after \gx{let y: i64 = x}, \gx{x.0} is
-refused, and after \gx!let y: {a: i64} = x!, \gx{x.a} is an \gx{i64}. That last is
-the one place where a type taken from what is asked flows on. Each predicate on the cell is judged against the fixed type: a
-\gx{Singleton} cell fixed to a union of two numeric types is the refusal ``cannot
-compute with [i64, f64]''. And the fixed type must be finite. Cells that flow into
-each other in a cycle are fixed together, to one type; a cycle that passes through
-a constructor, as in \gx{x <- [x]}, has no finite type and is refused. Only a named
-type may be recursive.
+A use that no type met is applied to the fixed type; over $\bot$ it passes with
+result $\bot$, since no value will reach it. Each predicate on the cell is judged
+against the fixed type: a \gx{Singleton} cell fixed to a union of two numeric types
+is the refusal ``cannot compute with [i64, f64]''. And the fixed type must be
+finite. Cells that flow into each other in a cycle are fixed together, to one type;
+a cycle that passes through a constructor, as in \gx{x <- [x]}, has no finite type
+and is refused. Only a named type may be recursive.
 
 \subsection{When}
 
@@ -123,15 +117,17 @@ instance.
 interactive shell,
 
 \begin{lstlisting}
-> let e = []
+> let mut e = []
 > e <- [1]
 e is Array<_>, settled when its input ended, and cannot hold Array<i64>;
-declare e: Array<i64> where it is bound (line 1, column 5 in `let e = []`)
+declare e: Array<i64> where it is bound (line 1, column 9 in `let mut e = []`)
 \end{lstlisting}
 
 \noindent while the same two statements in one file are accepted, with \gx{e} an
 \gx{Array<i64>}. A type that later input could still widen would be a type the
-compiler had already acted on. The refusal names the binding to declare.
+compiler had already acted on. At input end every checked type is zonked to an
+immutable type (recording settled-cell provenance on an immutable tombstone rather
+than a live cell), and the refusal names the binding to declare.
 
 \subsection{In what order}
 \label{sec:schedule}
@@ -152,7 +148,8 @@ and which nothing else still waiting feeds;
 \item fix each cell that nothing still waiting could give a bound, a cell after the
 cells that flow into it, and a type-directed cell before the cells it flows into;
 \item repeat until nothing is left. At the end of an input what still waits is
-forced: a held choice that nothing decided is refused, and a cell nothing reached
+forced: an unresolved union choice or a directed cycle of waiting items is refused
+(asking the author to annotate one binding in the cycle), and a cell nothing reached
 is $\bot$. At the close of a definition it is left for the code around the
 definition, or for each instance.
 \end{enumerate}
@@ -166,25 +163,23 @@ says less about the schedule than about any other part of the design.
 \subsection{Where the implementation differs}
 
 \begin{itemize}
-\item The function that applies the definition to one cell distinguishes about
-thirty situations, among them a cell demanded as exactly one declared variable
-(it \emph{is} that variable), a type-directed cell under a \gx{Singleton} one, and
-a cell met again inside its own cycle.
+\item The function that applies the definition to one cell handles a handful of
+extra cases beyond the three in the definition, among them a cell demanded as
+exactly one declared variable (it \emph{is} that variable), \gx{NoError} narrowing,
+a type-directed cell under a \gx{Singleton} one, and a cell met again inside its own
+cycle.
 \item A scheme's variables are never fixed, but a definition's close may still
 decide part of what they carry, and an instance has a small solve of its own, over
 the function's signature alone, where the check did not already fix every cell a
 read copied. That solve also runs at run time when a function value is first
 called somewhere the check could not trace.
-\item Waiting items that feed each other in a cycle are settled, at an input's end,
-in a looser order and then in the order they were recorded. We know of no program
-whose verdict that changes.
-\item The demands of a $\bot$ cell are not checked against each other through a cell
-above it that already has a type, for a \gx{Singleton} cell, or inside a cycle. Two
-demands with no value in common on a cell nothing has flowed into are refused when
-the second is recorded, before fixing.
+\item Waiting items that feed each other in a directed cycle cannot be ordered by
+data flow and are refused at input end with ``type inference cycle: annotate one of
+the bindings or expressions in this cycle''.
 \item Predicates other than \gx{Singleton} are judged after all cells are fixed, or
 left to each instance. A second predicate, on cells that must be functions, makes a
 cell type-directed as \gx{Concrete} does.
-\item A few cells are fixed one at a time: by a pending item that needs one
-decided, and after the build, where a node met a cell no check decided.
+\item A few cells are fixed one at a time by a pending item that needs one decided;
+at input end all checked types are zonked to plain immutable types, so no live
+inference cell survives into elaboration or session images.
 \end{itemize}

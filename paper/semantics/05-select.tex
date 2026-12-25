@@ -78,7 +78,7 @@ bottom makes the choice undecidable: the select is bottom, and the arm it held s
 (\rname{Sel-Undec}). Arms below are not tried, since the guard might have been true.
 
 \begin{lstlisting}
-let g = never();
+let mut g = never();
 g <- select i { 3 => true, _ => never() };
 let r = select i { k if g => 1, _ => 2 };
 println("[i]:[r]")
@@ -108,7 +108,7 @@ runs. Nothing is kept for an arm while it sleeps: an event in that time is not
 delivered at the wake.
 
 \begin{lstlisting}
-let x = 0;
+let mut x = 0;
 x <- select i { 2 => 5, _ => never() };
 let r = select i { 2 => 0, 3 => 0, _ => count(x) };
 println("[i]:[r]")
@@ -129,7 +129,7 @@ side fires, so \gx!{ x <- 5; 0 }! in an arm first taken in cycle~2 never writes
 (\texttt{E15}). Sampling the constant on the arm's bind makes the entry the event:
 
 \begin{lstlisting}
-let x = 0;
+let mut x = 0;
 let r = select i { k if k >= 2 => { x <- k ~ 5; 0 }, _ => 1 };
 println("[i]:[x]")
 \end{lstlisting}
@@ -146,19 +146,19 @@ called outside any select pays \gx{42} in cycle~5 (\texttt{F12c}). A guard that 
 consulted sleeps as an arm does: \gx{k if (t ~ v) == 42 => 1} below an arm that takes
 cycle~2 drops its bank there and never pays (\texttt{E17}).
 
-\paragraph{A written binding at a wake.} A \gx{let} in a woken arm whose value stands
-with a new value takes it if nothing writes the binding (\rname{Let-Stand}) and keeps
-what it holds if something does (\rname{Let-Hold}):
+\paragraph{A \gx{let mut} binding at a wake.} A binding in a woken arm whose value stands
+with a new value takes it if it is an immutable \gx{let} (\rname{Let-Stand}) and keeps
+what it holds if it is declared \gx{let mut} (\rname{Let-Hold}):
 
 \begin{lstlisting}
-let x = 0;
+let mut x = 0;
 x <- select i { 1 => 7, _ => never() };
 let r = select i {
   1 => -1,
   2 => -1,
   _ => {
     let u = x;
-    let w = x;
+    let mut w = x;
     w <- select i { 0 => 9, _ => never() };
     u * 100 + w
   }
@@ -169,13 +169,13 @@ println("[i]:[r]")
 \noindent With the bound at 5 this prints \gx{0:0}, \gx{1:-1}, \gx{2:-1}, then
 \gx{3:709} in cycles 3 to 5 (\texttt{L4}). The write of 9 to \gx{w} lands in cycle~1,
 while the arm sleeps, and \gx{x} becomes 7 in cycle~2. At the wake \gx{u} takes 7 and
-\gx{w} keeps 9. Whether a binding is state is a fact of the program's text, not of
-what runs. In \texttt{L7} the arm is
-\gx!{ let u = x; let f = |v: i64| { u <- v; v }; u * 100 }!, and \gx{f} is never called.
-The program prints \gx{3:0} at the wake: the connect in \gx{f} puts \gx{u} in $\Wr$,
-and \gx{u} keeps 0. A \gx{let p = &mut u} in place of \gx{f} does the same
-(\texttt{L9}). A written binding whose value goes bottom while its arm sleeps
-keeps what it holds as well (\texttt{L8}).
+\gx{w} keeps 9. Whether a binding is state is decided by its declaration, not by
+whether any connect or reference targets it. In \texttt{L7} the arm is
+\gx!{ let mut u = x; u * 100 }!, with no write to \gx{u} anywhere in the program; it
+prints \gx{3:0} at the wake because \gx{u} is in $\Mut$ and keeps 0. Destructuring
+\gx!{ let mut (a, b) = (0, x); b * 100 }! does the same (\texttt{L9}): \gx{let mut}
+marks every leaf of its pattern as state. A \gx{let mut} binding whose value goes
+bottom while its arm sleeps keeps what it holds as well (\texttt{L8}).
 
 \subsection{Where the implementation differs}
 

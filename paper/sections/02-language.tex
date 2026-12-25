@@ -2,10 +2,11 @@
 \label{sec:language}
 
 A Graphix program is a graph. Every expression is a node, a node computes again when
-something it reads changes, and \gx{x <- e} writes the value of \gx{e} into \gx{x}
-for the next cycle, which is the only way to make a loop. The type system needs
-little of that. What it needs is that a binding may be written from many places, the
-type language, and what the compiler does with a type once it has one.
+something it reads changes, and \gx{x <- e} writes the value of \gx{e} into a
+mutable binding \gx{x} for the next cycle, which is the only way to make a loop. The
+type system needs little of that. What it needs is that a mutable binding may be
+written from many places, the type language, and what the compiler does with a type
+once it has one.
 
 \subsection{Syntax}
 
@@ -28,7 +29,7 @@ be recursive.
    \mid \texttt{\&}\tau \mid \texttt{\&mut }\tau \mid N\texttt{<}\tau_1\texttt{,}\ldots\texttt{>} \mid \texttt{'a} \\
 \textit{Base types} \quad b & ::= & \texttt{i64} \mid \texttt{f64} \mid \texttt{string} \mid \texttt{bool} \mid \texttt{null} \mid \cdots \\[0.4em]
 \textit{Expressions} \quad e & ::= & c \mid x \mid \texttt{|}x_1\texttt{,}\ldots\texttt{,}x_n\texttt{|}\;e \mid e\texttt{(}e_1\texttt{,}\ldots\texttt{,}e_n\texttt{)}
-   \mid \texttt{let }x\texttt{ = }e\texttt{; }e \mid \texttt{let }x\texttt{: }\tau\texttt{ = }e\texttt{; }e \\
+   \mid \texttt{let [mut] }x\texttt{ = }e\texttt{; }e \mid \texttt{let [mut] }x\texttt{: }\tau\texttt{ = }e\texttt{; }e \\
  & \mid & \texttt{(}e_1\texttt{,}\ldots\texttt{)} \mid \texttt{\{}l_1\texttt{:}\,e_1\texttt{,}\ldots\texttt{\}} \mid \tg{T}\texttt{(}e_1\texttt{,}\ldots\texttt{)} \mid \texttt{[}e_1\texttt{,}\ldots\texttt{]}
    \mid e\texttt{.}l \mid e\texttt{.}i \mid e\texttt{[}e\texttt{]} \mid e \oplus e \\
  & \mid & x\texttt{ <- }e \mid \texttt{\&}e \mid \texttt{\&mut }e \mid \texttt{*}e \mid \texttt{*}e\texttt{ <- }e
@@ -50,13 +51,15 @@ types, and the constructs that order events.}
 \label{fig:syntax}
 \end{figure}
 
-Parameters need no annotations, and a \gx{let} whose value is a function is generic.
+Parameters need no annotations. Bindings are immutable by default: an immutable
+\gx{let} whose value is a direct lambda (or an alias of a generic binding) is
+generic, while a mutable binding declared with \gx{let mut} is monomorphic and may
+be written with \gx{<-} or taken with \gx{&mut} from anywhere in its module.
 A function may also declare type variables and bounds on them (\gx{'a: Number}), and
-the check then holds the body to exactly what was declared. A binding is written
-with \gx{<-} from anywhere in its scope:
+the check then holds the body to exactly what was declared.
 
 \begin{lstlisting}
-let notice = null;
+let mut notice = null;
 notice <- "saved";                // notice is a [null, string]
 \end{lstlisting}
 
@@ -102,11 +105,12 @@ The compiler builds one node for each expression. Each node kind states its typi
 rule against the solver of Section~\ref{sec:inference}; that pass is \emph{the
 check}, and when it ends every type variable the program made, but those a generic
 definition keeps for its instances, has been given one type
-(Section~\ref{sec:fixing}). A second pass then lets each node take its
-decisions from the types, and a third compiles the pure parts of the graph to
-native code. A function's body is checked once, where it is defined; each call
-builds its own copy of the body's nodes, which take their types from the
-definition's check with the definition's variables replaced by the call's.
+(Section~\ref{sec:fixing}), and the checked types are zonked to immutable types so
+no live inference cell reaches later passes or session images. A second pass then
+lets each node take its decisions from the types, and a third compiles the pure
+parts of the graph to native code. A function's body is checked once, where it is
+defined; each call builds its own copy of the body's nodes, which take their types
+from the definition's check with the definition's variables replaced by the call's.
 
 In most languages with inferred types the types can be erased once the check has
 passed. Table~\ref{tab:readers} lists what Graphix decides from a type after the
@@ -122,13 +126,13 @@ in the image the shell caches to start a program quickly.
 Decision taken from a type & When \\
 \midrule
 The position of a struct field (or a lookup by name, where members of a union disagree) & second pass \\
-Whether \texttt{?} and \texttt{\$} take off an error or a null & the check, or second pass \\
+Whether \texttt{?} and \texttt{\$} take off an error or a null, and whether \texttt{?} extends an error chain & the check, or second pass \\
 The run-time test of each \texttt{select} arm & second pass \\
 Which function a call binds to, and which implementation of a trait & second pass \\
 What a type-directed operation makes & second pass \\
 How a cast reads its source & second pass, run time \\
 How \texttt{==} and \texttt{<} compare two values & first run \\
-How a value is printed inside a string & run time \\
+How a value is printed inside a string & second pass, run time \\
 The machine representation in compiled code (scalar, array, struct, variant, boxed) & native compilation \\
 \bottomrule
 \end{tabular}

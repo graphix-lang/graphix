@@ -11,7 +11,7 @@ type of a parameter as anywhere else, over tagged values or untagged ones.
 arms, deep patterns and guards, by testing values at run time, and must have an arm
 for every value and no arm that nothing reaches.
 \item Parameters and bindings need no annotations, generic functions are inferred,
-and a binding may be written from many places.
+and a mutable binding may be written from many places.
 \item It compiles each program to a graph that an interpreter walks or a native
 compiler compiles, and both read the inferred types: to choose the test of an arm,
 the position of a field, the representation of a value.
@@ -39,7 +39,7 @@ The Graphix checker combines four parts, each with a published source.
 \begin{itemize}
 \item \emph{Bounds with levels}, from Simple-sub
 (Section~\ref{sec:inference}). Each unknown type keeps the types that flow into it
-and the types it flows to. A binding written from three places has three lower
+and the types it flows to. A mutable binding written from three places has three lower
 bounds, and that is no error.
 \item \emph{Exact unions}, from the set-theoretic line, with no negation,
 difference or intersection type in the language (Section~\ref{sec:types}). A union
@@ -61,7 +61,7 @@ operation makes by reading its type.
 \noindent In a small program the parts work together like this:
 
 \begin{lstlisting}
-let last = never();                  // nothing flows in here
+let mut last = never();              // nothing flows in here
 // ev: [`Key('a), `Resize({w: 'b, h: 'c}), `Tick]
 let describe = |ev| select ev {
   `Key(k) => "key [k]",

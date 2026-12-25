@@ -106,14 +106,16 @@ Where a test cannot tell
 The first is never $\bot$, because the empty array passes any array test. The last
 line says a reference passes a test for any reference type, with the type it had.
 
-An array pattern routes by length. \gx{[p1, ..., pn]} takes the arrays of exactly
-$n$ elements, \gx{[p1, ..., pn, ..]} those of $n$ or more by their first $n$, and
-\gx{[.., p1, ..., pn]} those of $n$ or more by their last $n$, each element routed
-by its pattern. The rest is the lengths no arm has taken yet and, of the lengths
-taken, the arrays whose tested elements no arm admitted. That
-remainder, like the \gx{false} half of \gx{bool}, is not a type an author can write.
-Inside one routing the solver keeps such remainders as marked types of its own and
-erases the marks from every type that leaves routing.
+An array or list pattern routes by length. \gx{[p1, ..., pn]} takes arrays of
+length $n$, and \gx{[p1, ..., pn, ..]} and \gx{[.., p1, ..., pn]} those of length
+$n$ or more, routing each written element pattern against the element type to bind
+its names and detect impossible elements. Those lengths are subtracted from the
+remainder only when every element pattern is irrefutable (a wildcard or name); a
+refutable element pattern leaves the slice remainder unchanged, over-approximating
+what falls through. That length remainder, like the \gx{false} half of \gx{bool},
+is not a type an author can write. Inside one routing the solver keeps such
+remainders in a private remainder type and erases them to plain types when routing
+finishes.
 
 \subsection{Routing a select}
 
@@ -196,13 +198,13 @@ and are routed then. Dead arms are judged once, when the input ends; a select
 that no type ever reached is not judged.
 
 \begin{lstlisting}
-let v = never();
+let mut v = never();
 let z = select v { `J => 1, `M => 2 };
 v <- `J;        // refused: pattern `M will never match: nothing reaches it
 \end{lstlisting}
 
 \noindent The cure is to declare what the binding may hold,
-\gx{let v: [`J, `M] = never()}.
+\gx{let mut v: [`J, `M] = never()}.
 
 \paragraph{A parameter.} If no arm is guarded or takes everything, the union of
 what the arms admit becomes the parameter's upper bound, so
@@ -221,16 +223,17 @@ cells the patterns look into, leaves the names open, and the type is then routed
 
 Routing is exact, in the sense that $\pi$ and $\rho$ denote exactly the values that
 match and that do not, for base types, \gx{bool}, \gx{null}, unions, tuples, structs,
-variants, and array patterns, of an exact length or open at either end, over elements
-that are themselves routed exactly. So \gx{[true, ..]}, \gx{[.., true]},
-\gx{[.., false]} and \gx{[]} cover an \gx{Array<bool>}, and without the third arm
-the refusal names what is left, \gx{[false] | [false, .., false]}. Elsewhere routing
-keeps more than is there:
+variants, and array or list patterns of length below 64 whose element patterns are
+irrefutable (such as \gx{[]}, \gx{[_]} and \gx{[_, _, ..]}). Elsewhere routing keeps
+more than is there:
 
 \begin{itemize}
 \item a constant other than \gx{null}, \gx{true} and \gx{false} takes nothing out of
 the rest, so \gx!select x { 0 => a, 1 => b }! over an \gx{i64} is missing cases;
 \item a guarded arm takes nothing out;
+\item an array or list pattern with any refutable element pattern (such as
+\gx{[true, ..]} or \gx{[1]}) leaves the slice remainder unchanged, so covering an
+\gx{Array<bool>} by element values needs a catch-all arm;
 \item a test for an array takes the element type whole or not at all.
 \end{itemize}
 
@@ -242,16 +245,18 @@ name or leave a dead arm unreported. Neither can hide a value from an arm
 \subsection{Where the implementation differs}
 
 \begin{itemize}
-\item There are six kinds of marked type for remainders an author cannot write:
-the two halves of \gx{bool}, array lengths not yet taken, the arrays of one length
-that earlier arms left, the longer arrays whose first and last elements earlier open
-patterns left, and the like for abstract types and declared variables.
+\item Remainders that an author cannot write live in a select-private enum rather
+than synthetic types in the type language, with four non-plain forms: the two halves
+of \gx{bool}, array or list lengths not yet taken, the remaining payload of a
+visible abstract type, and the remaining subset of a declared variable within its
+bound. Every remainder is erased to a plain type before leaving select.
 \item A declared variable is routed by its bound, and what is left is still the
 variable, so a later name binds the variable itself. A written test may not name
 one.
-\item Limits keep the cost down: array lengths are tracked exactly below 64, and
-from 64 members of a union, or 16 in one component, the rest of a product in which
-more than one component can fail is the whole product. Each widens the rest.
+\item Limits keep the cost down: array and list lengths are tracked exactly below
+64, and from 1,024 members of a union, or 64 in one component, the rest of a product
+in which more than one component can fail is the whole product. Each widens the
+rest.
 \item A partial struct pattern \gx!{x, ..}! takes any struct with its fields. In a
 \gx{select} the members it reaches may lay those fields out differently, and the
 compiled arm then looks the field up by name; a destructuring \gx{let} or parameter
@@ -272,7 +277,7 @@ that another member holds.
 not; the dead-arm rule is what keeps an unreachable body's type out of a program.
 \end{itemize}
 
-\noindent The algorithm above is perhaps 150 lines. The select code is about 4,300,
+\noindent The algorithm above is perhaps 150 lines. The select code is about 5,700,
 and the largest part of it is a table of cases, a pattern form against a type form. It should
 be read as one algorithm for the regular part of the type language and a rule for
 each irregular part.

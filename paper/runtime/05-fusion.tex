@@ -54,8 +54,7 @@ discovery that opens every attempt refuses 10 wherever they stand: the two kinds
 connect, an error handler, the four kinds of node that implement \gx{seq}, a node
 that runs its child under fork flags of its own, and the module and \gx{impl}
 statements. It refuses 5 more at a region's root, where they would be all the region
-computes: a sample, \gx{any}, \gx{never}, taking a reference and reading through one. A binding
-that something writes is refused too, because its value is state that a wake keeps. The rest must emit code: each node
+computes: a sample, \gx{any}, \gx{never}, taking a reference and reading through one. A mutable binding (\gx{let mut}) is refused too, whether or not anything writes it, because its value is state that a wake keeps. The rest must emit code: each node
 kind that can be in a kernel implements \sym{Update::emit_clif}, and the default
 implementation refuses (``the node-walk computes \ldots'').
 
@@ -127,7 +126,7 @@ rather than run without it.
 This program, case \texttt{F1}, evaluates a polynomial at each tick of the clock:
 
 \begin{lstlisting}[name=native]
-let i = 0;
+let mut i = 0;
 i <- select i { k if k < 3 => k + 1, _ => never() };
 let poly = |x: f64| x * x * 3.0 + x * 2.0 + 1.0;
 let y = #[native] poly(cast<f64>(i)$);
@@ -151,7 +150,7 @@ to the walker (\sym{Native::check}). In the program above it holds. In this one,
 \texttt{F4}, it does not:
 
 \begin{lstlisting}[name=refused]
-let i = 0;
+let mut i = 0;
 i <- select i { k if k < 3 => k + 1, _ => never() };
 let y = #[native] count(i) * 2;
 println("[i]: [y]");
@@ -233,7 +232,7 @@ Under \gx{GRAPHIX_ACTIVATION_BUDGET=1000}, the program above stops with fusion o
 containment, not part of a program's meaning, so we state the exception and do not
 count the loop's passes against it.
 
-\paragraph{The check.} Every test fixture but nine runs in the walker and with
+\paragraph{The check.} Every test fixture but seven runs in the walker and with
 fusion, and its predicate must hold in both (Section~\ref{sec:harness}); a fixture can
 also assert whether its build fuses anything. The fuzzer's first pair runs every program in
 the walker and with fusion and compares the per-cycle traces, the printed output and

@@ -71,7 +71,7 @@ from forking. This program, case \texttt{K1}, computes two products of the clock
 block marked \gx{#[parallel]}:
 
 \begin{lstlisting}[name=parallel]
-let i = 0;
+let mut i = 0;
 i <- select i { k if k < 3 => k + 1, _ => never() };
 let r = #[parallel] {
     let a = i * 2;
@@ -94,9 +94,9 @@ The merge is seen in this program, case \texttt{K3}, where two forked statements
 the same binding in the same cycle:
 
 \begin{lstlisting}[name=order]
-let i = 0;
+let mut i = 0;
 i <- select i { k if k < 3 => k + 1, _ => never() };
-let x = 0;
+let mut x = 0;
 let t = select i { 1 => 1, _ => never() };
 #[parallel] {
     x <- t ~ 10;
@@ -120,7 +120,7 @@ same order, and the same fires are owed to the same readers in the next cycle. T
 effects that leave the program are the same, in an order that may differ.
 
 \paragraph{The check.} Every test fixture runs forked as well as serial, with every
-fork point forced, in native code and, all but nine, in the walker too, and its
+fork point forced, in native code and, all but seven, in the walker too, and its
 predicate must hold in every mode it runs in. The fuzzer compares the serial walker with the forced walker and
 with native code forked in \gx{auto} mode, and the serial native run with the forked
 one where the walker could not finish, on per-cycle traces. These compare results. The fork audit checks the analysis itself, at every join of

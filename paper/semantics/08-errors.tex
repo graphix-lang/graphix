@@ -65,8 +65,8 @@ a rule.
 \inferrule*[right=Deref]{\J{a.1}{e}{(\phi, \&\ell)} \\ \J{a}{\ell}{(\phi', v)}}
   {\J{a}{{*e}}{(\phi \lor \phi', v)}}
 \and
-\inferrule*[right=Ref-Write]{\J{a.0}{e_0}{(\phi, \&\ell)} \\ \J{a.1}{e_1}{p} \\ \ev(p) \Rightarrow Q(\ell) := Q(\ell) \cdot \val(p)}
-  {\J{a}{{*e_0} \leftarrow e_1}{\St\bot}}
+\inferrule*[right=Ref-Write]{\J{a.0}{x}{(\phi, \&\ell)} \\ \J{a.1}{e_1}{p} \\ \ev(p) \Rightarrow Q(\ell) := Q(\ell) \cdot \val(p)}
+  {\J{a}{{*x} \leftarrow e_1}{\St\bot}}
 \end{mathpar}
 \caption{References. $\J{a}{\ell}{\ldots}$ is \rname{Read} of the location $\ell$
 itself. \rname{Deref} and \rname{Ref-Write} have no case for a bottom reference. In the
@@ -79,11 +79,11 @@ through it waits for the reference's first value.}
 birth (\rname{Ref}, Figure~\ref{fig:ref}). \gx{*r} reads the binding \gx{r} names, by
 \rname{Read}, and fires when the reference or the binding fires (\rname{Deref}).
 \gx{*r <- e} is a write to that binding, and lands as a connect's does
-(\rname{Ref-Write}). A binding of which a writable reference \gx{&mut x} is taken is
-written, and so is in $\Wr$.
+(\rname{Ref-Write}). A writable reference \gx{&mut x} may be taken only of a
+\gx{let mut} binding in the same module, which is already in $\Mut$.
 
 \begin{lstlisting}
-let x = 0;
+let mut x = 0;
 let r = &mut x;
 let y = *r * 10;
 *r <- select i { 2 => 5, _ => never() };
@@ -99,7 +99,8 @@ behind (\texttt{X3}).
 
 \paragraph{Places.} A reference may also name a part of a binding: \gx{&a[i]},
 \gx{&s.f}, \gx{&t.0} and \gx!&m{k}! are \emph{places}, a binding and a path into
-it. Reading one follows the path; writing one rebuilds the binding along the path and
+it; writable place references (\gx{&mut a[i]}, \ldots) require the root binding to be
+declared \gx{let mut} in the same module. Reading one follows the path; writing one rebuilds the binding along the path and
 delivers the whole new value to it, when the write lands (\texttt{X9}). A place whose
 key is a variable, such as \gx{&vals[focus]}, is a moving reference: it names whatever
 the key names, and the reference fires when the key moves, not when a write leaves it
@@ -119,5 +120,6 @@ handler's name is bound to the whole.
 \item An error that \gx{$} drops is logged, and so is a \gx{?} with no handler; the
 model has no log.
 \item A write through a reference that has not yet had a value waits for it
-(\texttt{X14}), and a read through one is bottom.
+(\texttt{X14}), and a read through one is bottom; in \rname{Ref-Write} the
+implementation evaluates the right side before reading the reference variable.
 \end{itemize}

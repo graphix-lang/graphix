@@ -65,9 +65,9 @@ deep as it is.
 This program, case \texttt{P1}, prints a banner at every tick of a clock:
 
 \begin{lstlisting}[name=prune]
-let i = 0;
+let mut i = 0;
 i <- select i { k if k < 4 => k + 1, _ => never() };
-let name = "ada";
+let mut name = "ada";
 name <- select i { 3 => "grace", _ => never() };
 let greeting = "hello, [name]";
 let banner = str::to_upper(greeting);

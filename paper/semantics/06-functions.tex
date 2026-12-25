@@ -64,7 +64,7 @@ is their definition, the lambda node that made them. In
 \begin{lstlisting}
 let f = |v: i64| count(v);
 let g = |v: i64| count(v) * 100;
-let h: fn(v: i64) -> i64 = never();
+let mut h: fn(v: i64) -> i64 = never();
 h <- select i { 0 => f, 2 => f, 3 => g, _ => never() };
 let r = h(i);
 println("[i]:[r]")
@@ -131,8 +131,8 @@ Shrink depends only on which definitions are active above the arm, not on how th
 recursion is written. The program prints the same written with an accumulator, so
 that the recursive call is a tail call (\texttt{R3}); with the recursive call made by
 an inner closure (\texttt{R7}); through a function passed as an argument
-(\texttt{R8}); through a traversal's callback (\texttt{R6}); and through a function
-variable that a connect writes, \gx{h <- f} with \gx{f} calling \gx{h}, alone or as
+(\texttt{R8}); through a traversal's callback (\texttt{R6}); and through a mutable function
+variable (\gx{let mut h}) that a connect writes, \gx{h <- f} with \gx{f} calling \gx{h}, alone or as
 one half of a mutual recursion (\texttt{R9}, \texttt{R10}). A bottom argument
 deletes the depths below the first as well: with \gx{t} 3, bottom, 3, \gx{f(t)} prints
 \gx{3} and \gx{4} (\texttt{R5}). An arm whose path from the root holds no activation
@@ -224,10 +224,11 @@ in cycle~2 fires in cycles 0, 2 and 3 (\texttt{M11}).
 \subsection{Where the implementation differs}
 
 \begin{itemize}
-\item A call to a name the compiler resolves to a lambda ignores the function's fire,
-the $\phi_0$ of \rname{Call}. Such a function value fires only in a birth, when the
-body is born too, so no case can see the difference, and
-Conjecture~\ref{conj:static} says no program can.
+\item A call to a lambda literal or to an immutable \gx{let} binding that the compiler
+resolves to a lambda ignores the function's fire, the $\phi_0$ of \rname{Call}; a
+\gx{let mut} binding is never resolved statically, even if nothing writes it. Such a
+function value fires only in a birth, when the body is born too, so no case can see the
+difference, and Conjecture~\ref{conj:static} says no program can.
 \item A tail recursion with no state runs as one native loop, held to the answers its
 activations would give (\texttt{R4}); the companion paper describes it.
 \item The implementation deletes an activation when its call site is in an arm that
@@ -237,7 +238,7 @@ program's calls, or when a walk has found it on one: a call the compiler could n
 resolve that enters a definition already among the calls in progress marks every call
 site between the two, until the site is bound to another function. The two agree for
 recursion through a name, an argument, an inner closure, a traversal's callback and
-a written function variable (\texttt{R1}, \texttt{R8}, \texttt{R7}, \texttt{R6},
+a mutable function variable (\texttt{R1}, \texttt{R8}, \texttt{R7}, \texttt{R6},
 \texttt{R9}, \texttt{R10}).
 \item A callback with no state runs as one runner over all the elements, not a slot
 each; the productions are the same.

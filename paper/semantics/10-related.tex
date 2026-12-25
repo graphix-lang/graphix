@@ -145,7 +145,7 @@ Breaking every loop with a delay is the best covered of the mechanisms. In Lustr
 value comes back through the external event mechanism \citep{cooper2006frtime}, which
 is how a write comes back here. Bloom puts a binding for this timestep, \texttt{<=},
 beside one for the next, \texttt{<+} \citep{alvaro2011bloom}; that is the pair of
-\gx{let} and \gx{<-}. In Lingua Franca a feedback loop ``must include at least one
+\gx{let mut} and \gx{<-}. In Lingua Franca a feedback loop ``must include at least one
 microstep delay'' \citep{lohstroh2020reactors}; in ReactiveML an \texttt{await}
 receives the values emitted in an instant ``at the next instant''
 \citep{mandel2005reactiveml}.

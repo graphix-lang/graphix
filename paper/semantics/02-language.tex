@@ -14,13 +14,13 @@ value is a stream: a node has a value in each cycle, or none.
   \mid \texttt{[}c\texttt{,}\ldots\texttt{]} \mid \texttt{\{}c\texttt{ => }c\texttt{,}\ldots\texttt{\}} \\[0.3em]
 \textit{Expressions} \quad e & ::= & c \mid x \mid e \oplus e
   \mid \texttt{count(}e\texttt{)} \mid \texttt{println(}e\texttt{)} \mid \texttt{never(}e\texttt{)}
-  \mid \texttt{let }x\texttt{ = }e\texttt{; }e \mid \texttt{\{}e\texttt{; }e\texttt{\}} \\
+  \mid \texttt{let }x\texttt{ = }e\texttt{; }e \mid \texttt{let mut }x\texttt{ = }e\texttt{; }e \mid \texttt{\{}e\texttt{; }e\texttt{\}} \\
  & \mid & x\texttt{ <- }e \mid e\texttt{ \textasciitilde{} }e \mid e\texttt{ \textasciitilde! }e
   \mid \texttt{select }e\texttt{ \{}r\texttt{,}\ldots\texttt{,}r\texttt{\}} \\
  & \mid & \texttt{|}x\texttt{|}\;e \mid \texttt{let rec }f\texttt{ = |}x\texttt{| }e\texttt{; }e \mid e\texttt{(}e\texttt{)}
   \mid \texttt{array::map(}e\texttt{, }e\texttt{)} \mid \texttt{map::map(}e\texttt{, }e\texttt{)} \\
  & \mid & \texttt{on }e\texttt{ \{}e\texttt{\}} \mid \texttt{fresh let }x\texttt{ = }e\texttt{ \{}e\texttt{\}}
-  \mid e\texttt{\$} \mid \texttt{\&}x \mid \texttt{*}e \mid \texttt{*}e\texttt{ <- }e \\[0.3em]
+  \mid e\texttt{\$} \mid \texttt{\&}x \mid \texttt{\&mut }x \mid \texttt{*}e \mid \texttt{*}x\texttt{ <- }e \\[0.3em]
 \textit{Arms} \quad r & ::= & \pi\texttt{ => }e \mid \pi\texttt{ if }e\texttt{ => }e \\[0.3em]
 \textit{Patterns} \quad \pi & ::= & \texttt{\_} \mid x \mid c \mid x\texttt{@}\pi
   \mid \texttt{(}\pi\texttt{,}\ldots\texttt{)} \mid \tg{T}\texttt{(}\pi\texttt{,}\ldots\texttt{)}
@@ -43,9 +43,12 @@ tuple. \texttt{never()} is \texttt{never(null)}, and \texttt{fresh }$e$\texttt{
 section later.
 
 \begin{itemize}
-\item \gx{x <- e} is a \emph{connect}: it writes the value of \gx{e} to the binding
-\gx{x}, and the write lands at the start of a later cycle (Section~\ref{sec:feedback}).
-It is the only way to make a loop.
+\item \gx{x <- e} is a \emph{connect}: it writes the value of \gx{e} to a binding
+declared \gx{let mut} in the same module, and the write lands at the start of a later
+cycle (Section~\ref{sec:feedback}). Bindings are immutable by default; function
+parameters, \gx{select} pattern bindings, \gx{catch}/\gx{with} bindings, \gx{let rec}
+bindings and trait \gx{impl} methods are always immutable. A connect is the only way to
+make a loop.
 \item \gx{e ~ v} is a \emph{sample}: the value of \gx{v} at each event of \gx{e}.
 \gx{e ~! v} is the strict sample (Section~\ref{sec:sample}).
 \item \gx{select} takes a value apart with ordered arms, each a pattern and an
@@ -60,7 +63,8 @@ error values, the stateful builtins \gx{uniq}, \gx{once}, \gx{hold}, \gx{filter}
 others, timers, asynchronous calls, and the sequencing blocks \gx{seq} and \gx{seqq}.
 The model is untyped. It assumes a program that passed the check of the companion
 paper on the type checker, so that, for instance, the function of a call is a
-closure and the operand of \gx{*} a reference. It leaves out, and the paper
+closure, the operand of \gx{*} a reference, and every \gx{x <- e} or \gx{&mut x}
+targets a \gx{let mut} binding. It leaves out, and the paper
 describes in prose, \gx{seq} and \gx{seqq} (Section~\ref{sec:seq}), the error handler
 \gx{catch} and the operator \gx{?} (Section~\ref{sec:errors}), timers and
 asynchronous calls, writes that replace the one waiting instead of queueing behind
@@ -73,7 +77,7 @@ Figure~\ref{fig:seq}, which shows a lowering, is a case that was run
 same one:
 
 \begin{lstlisting}
-let i = 0;
+let mut i = 0;
 i <- select i { k if k < 4 => k + 1, _ => never() };
 println("[i]");
 sys::exit(sys::time::after_idle(duration:100.ms, 0))

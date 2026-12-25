@@ -40,7 +40,7 @@ and keeps state that gives the same productions in every later cycle
 (Invariant~3, Section~\ref{sec:contract}). The one exception is a run that a stack or
 activation budget stops in the walker and that native code completes.
 
-\emph{Check:} every fixture natively and all but nine in the walker; the fuzzer's \sym{Engine} pair;
+\emph{Check:} every fixture natively and all but seven in the walker; the fuzzer's \sym{Engine} pair;
 the findings corpus with its manifest of fused regions; \gx{#[native]} and
 \gx{#[tail_recursive]}. \emph{It cannot see} a fault in a builtin both engines call
 through one entry, a divergence in a value that never reaches a program's value or
@@ -52,7 +52,7 @@ independent, the forked cycle ends in the state the serial cycle ends in, and pe
 the same effects, in an order that may differ for effects that leave the program
 (Invariant~4, Section~\ref{sec:forking}).
 
-\emph{Check:} every fixture forked, natively and all but nine in the walker; the fuzzer's \sym{Par}
+\emph{Check:} every fixture forked, natively and all but seven in the walker; the fuzzer's \sym{Par}
 and \sym{JitPar} pairs; the fork audit at every join of the fixtures' forced modes and the fuzzer's forced walker. \emph{It cannot see} a
 schedule it does not run: the forced mode always splits in halves and \gx{auto} splits
 where it measures work, so a conflict that only another split would expose passes.
