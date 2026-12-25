@@ -869,6 +869,12 @@ impl Prints {
             self.kept.clear()
         }
         let hash = strict_hash_with(t, &mut self.kept, &mut SmallVec::new())?;
+        // CR claude for claude: [dead/low] This test can't fail any more:
+        // `BIND_EPOCH` is the thread's own since 4ccdb11bb and
+        // `strict_hash_with` binds nothing, so no binding changes between the two
+        // reads. `Some(Print { hash, epoch })` does, and the doc above loses "a
+        // binding changed under it or". `Print::epoch` itself is still needed:
+        // `Unfold` keeps prints across binds. (rev1221t-03)
         (bind_epoch() == epoch).then_some(Print { hash, epoch })
     }
 

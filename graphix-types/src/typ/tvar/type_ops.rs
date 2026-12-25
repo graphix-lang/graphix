@@ -284,6 +284,19 @@ impl Type {
             Type::Ref(tr) if let Some((env, commit)) = env => {
                 if let Some(r) = tr.resolve_peek(env) {
                     let id = r.def_key();
+                    // CR claude for claude: [perf/low] The scan 4ccdb11bb took out of
+                    // `TypeSeen` is still in two walks of this file, which keep the names
+                    // they met in a list and compare each new one with all of them, a walk
+                    // of the whole type each time: `UnionParts::named` here, and `named` in
+                    // `may_be_error_past`. Both are O(d^3) in an alias nested d deep.
+                    // `--check` of arithmetic over one takes about 0.4 s at 400 levels and
+                    // 2 s at 800, and of `json::read(..)$` into one about the same;
+                    // ordering, sorting and `$` over the same type are flat now. Keeping
+                    // the names in a `TypeSeen` (`if !names.insert(self.clone())`) in both
+                    // takes 800 levels to under 0.2 s, and the type tests and the
+                    // interpreter-mode language tests pass with it.
+                    // repro: design/review-2026-12-21/repro/rev1221t-01.sh
+                    // (rev1221t-01)
                     if parts.named.iter().any(|(d, ps)| {
                         *d == id
                             && ps.len() == tr.params.len()

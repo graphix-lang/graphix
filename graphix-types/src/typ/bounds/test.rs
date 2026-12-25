@@ -1494,6 +1494,16 @@ fn relate_fn_skips_instantiating_identical_scheme() {
     });
 }
 
+// CR claude for claude: [test-gap/low] This test covers the hash and the lower
+// threshold, and leaves two things open. (1) No test needs
+// `TypeSeen::ensure_epoch`: with the rebuild turned off, the type tests and the
+// interpreter-mode language tests all pass. Without it a type added while one of
+// its cells was open is not found once the cell is bound. The unit test in the
+// repro fails with the rebuild off and passes here. (2) The lookup bound,
+// `2 * DEPTH * DEPTH`, is 180,000 steps where the test takes 600, so a lookup
+// that walks each type whole still passes a test named linear; `20 * DEPTH`, the
+// bound on the inserts, holds for it too.
+// repro: design/review-2026-12-21/repro/rev1221t-02.rs (rev1221t-02)
 #[test]
 fn type_seen_deep_nested_ref_is_linear() {
     use super::{Prints, TypeSeen};
