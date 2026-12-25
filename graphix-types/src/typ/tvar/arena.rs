@@ -29,13 +29,13 @@ use triomphe::Arc;
 static NEXT_SCOPE: AtomicU64 = AtomicU64::new(1);
 static NEXT_CELL_ID: AtomicU64 = AtomicU64::new(1);
 static GROUND_EPOCH: AtomicU64 = AtomicU64::new(1);
-static BIND_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 const UNOWNED: u64 = 0;
 const CLOSED: u64 = u64::MAX;
 
 thread_local! {
     static WRITES: Cell<u64> = const { Cell::new(0) };
+    static BIND_EPOCH: Cell<u64> = const { Cell::new(1) };
     static SCOPES: RefCell<ScopeStack> = RefCell::new(ScopeStack::default());
 }
 
@@ -230,7 +230,7 @@ impl CellMut<'_> {
         if self.cell.binding.is_some() {
             GROUND_EPOCH.fetch_add(1, Ordering::Relaxed);
         }
-        BIND_EPOCH.fetch_add(1, Ordering::Relaxed);
+        BIND_EPOCH.set(BIND_EPOCH.get() + 1);
         self.cell.binding = binding;
         self.cell.ground = 0;
         self.cell.kept = Kept::default();
@@ -472,7 +472,7 @@ pub(crate) fn bump_ground_epoch() {
 
 #[inline]
 pub(crate) fn bind_epoch() -> u64 {
-    BIND_EPOCH.load(Ordering::Relaxed)
+    BIND_EPOCH.get()
 }
 
 #[inline]

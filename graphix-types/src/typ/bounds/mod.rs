@@ -769,6 +769,85 @@ fn identical(pa: Option<Print>, a: &Type, pb: Option<Print>, b: &Type) -> bool {
     !apart && strictly_identical(a, b)
 }
 
+/// Memoized structural hash consistent with [`strictly_identical`]: two
+/// strictly identical types always hash identically while no binding
+/// changes (`bind_epoch()`). Returns `None` on a cyclic `TVar` binding.
+fn strict_hash_with(
+    t: &Type,
+    memo: &mut AHashMap<NodeKey, (u64, Type)>,
+    active: &mut SmallVec<[usize; 4]>,
+) -> Option<u64> {
+    match t {
+        Type::TVar(v) => match v.binding() {
+            Some(b) => {
+                let addr = v.cell_addr();
+                let key = (addr, 0);
+                if let Some((hash, _)) = memo.get(&key) {
+                    return Some(*hash);
+                }
+                if active.contains(&addr) {
+                    return None;
+                }
+                active.push(addr);
+                let h = ensure_sufficient(|| strict_hash_with(&b, memo, active));
+                active.pop();
+                if let Some(hash) = h {
+                    memo.insert(key, (hash, t.clone()));
+                }
+                h
+            }
+            None => Some(cell_hash(v)),
+        },
+        Type::Settled(s) => {
+            let key = (s.addr(), 0);
+            if let Some((hash, _)) = memo.get(&key) {
+                return Some(*hash);
+            }
+            let h = ensure_sufficient(|| strict_hash_with(&s.typ, memo, active));
+            if let Some(hash) = h {
+                memo.insert(key, (hash, t.clone()));
+            }
+            h
+        }
+        Type::Rigid(r) => {
+            let mut h = AHasher::default();
+            (10u8, r.slot_addr()).hash(&mut h);
+            Some(h.finish())
+        }
+        Type::Scheme(sr) => {
+            let mut h = AHasher::default();
+            (11u8, sr.slot_addr()).hash(&mut h);
+            Some(h.finish())
+        }
+        _ => {
+            let key = t.node_key();
+            if let Some((hash, _)) = key.and_then(|k| memo.get(&k)) {
+                return Some(*hash);
+            }
+            let mut ok = true;
+            let hash = ensure_sufficient(|| {
+                node_hash(t, false, false, &mut |part, _| match ok
+                    .then(|| strict_hash_with(part, memo, active))
+                    .flatten()
+                {
+                    Some(h) => h,
+                    None => {
+                        ok = false;
+                        0
+                    }
+                })
+            });
+            if !ok {
+                return None;
+            }
+            if let Some(k) = key {
+                memo.insert(k, (hash, t.clone()));
+            }
+            Some(hash)
+        }
+    }
+}
+
 /// The prints of the shared nodes the solver has compared in `epoch`, each
 /// node held so its address stays its own.
 #[derive(Default)]
@@ -782,35 +861,15 @@ impl Prints {
     /// their prints.
     const FEW: usize = 8;
 
-    /// The print of `t`; `None` where a binding changed under it.
+    /// The print of `t`; `None` where a binding changed under it or a
+    /// cyclic binding was met.
     fn of(&mut self, t: &Type) -> Option<Print> {
         let epoch = bind_epoch();
         if std::mem::replace(&mut self.epoch, epoch) != epoch {
             self.kept.clear()
         }
-        let hash = self.read(t);
+        let hash = strict_hash_with(t, &mut self.kept, &mut SmallVec::new())?;
         (bind_epoch() == epoch).then_some(Print { hash, epoch })
-    }
-
-    /// The hash of `t` as `self.epoch` has it.
-    fn read(&mut self, t: &Type) -> u64 {
-        if let Type::TVar(v) = t {
-            return match v.binding() {
-                Some(b) => ensure_sufficient(|| self.read(&b)),
-                None => cell_hash(v),
-            };
-        }
-        let key = t.node_key();
-        if let Some((hash, _)) = key.and_then(|k| self.kept.get(&k)) {
-            return *hash;
-        }
-        let hash = ensure_sufficient(|| {
-            node_hash(t, false, false, &mut |part, _| self.read(part))
-        });
-        if let Some(k) = key {
-            self.kept.insert(k, (hash, t.clone()));
-        }
-        hash
     }
 
     /// Whether `t` is strictly identical to one of `ts`.
@@ -1180,94 +1239,108 @@ enum Pending {
     Strip,
 }
 
-fn strict_bucket(t: &Type) -> Option<u64> {
-    let mut h = AHasher::default();
-    let t = shallow(t);
-    match &t {
-        Type::TVar(tv) => (0u8, tv.cell_addr()).hash(&mut h),
-        Type::Rigid(r) => (11u8, r.id()).hash(&mut h),
-        Type::Param(p) => (12u8, p).hash(&mut h),
-        Type::Ref(tr) => match tr.target() {
-            super::RefTarget::Def(d) => (1u8, 0u8, d, tr.params.len()).hash(&mut h),
-            super::RefTarget::Trait(d) => (1u8, 1u8, d, tr.params.len()).hash(&mut h),
-            super::RefTarget::Open => return None,
-        },
-        Type::Variant(tag, args, _) => (2u8, tag, args.len()).hash(&mut h),
-        Type::Primitive(p) => (3u8, p.bits()).hash(&mut h),
-        Type::Abstract { id, params } => (4u8, id, params.len()).hash(&mut h),
-        Type::Struct(fs) => (5u8, fs.len(), fs.first().map(|(n, ..)| n)).hash(&mut h),
-        Type::Tuple(ts) => (6u8, ts.len()).hash(&mut h),
-        Type::Fn(f) => (7u8, f.args.len(), f.vargs.is_some()).hash(&mut h),
-        Type::Set(ms) => (8u8, ms.len()).hash(&mut h),
-        Type::ByRef(m, _) => (9u8, m.tag()).hash(&mut h),
-        other => (10u8, std::mem::discriminant(other)).hash(&mut h),
-    }
-    Some(h.finish())
-}
-
 /// Visited-type set compared by [`strictly_identical`] so distinct open `TVar`s
 /// are never equated (unlike `Type::PartialEq`). Uses an inline linear scan for
-/// small sets and upgrades to a pooled hash index past 8 entries.
+/// small sets and upgrades to a pooled memoized structural hash index past
+/// [`Self::HASH_THRESHOLD`] entries.
 struct TypeSeen {
     items: SmallVec<[Type; 4]>,
     index: Option<LPooled<AHashMap<u64, SmallVec<[usize; 2]>>>>,
-    open_refs: SmallVec<[usize; 2]>,
+    memo: Option<LPooled<AHashMap<NodeKey, (u64, Type)>>>,
+    unhashed: SmallVec<[usize; 2]>,
+    epoch: u64,
 }
 
 impl TypeSeen {
-    const HASH_THRESHOLD: usize = 8;
+    const HASH_THRESHOLD: usize = 4;
 
     fn new() -> Self {
-        TypeSeen { items: SmallVec::new(), index: None, open_refs: SmallVec::new() }
+        TypeSeen {
+            items: SmallVec::new(),
+            index: None,
+            memo: None,
+            unhashed: SmallVec::new(),
+            epoch: 0,
+        }
     }
 
     fn as_slice(&self) -> &[Type] {
         &self.items
     }
 
-    fn build_index(&mut self) {
-        let mut map: LPooled<AHashMap<u64, SmallVec<[usize; 2]>>> = LPooled::take();
-        self.open_refs.clear();
+    fn rebuild_index(&mut self, epoch: u64) {
+        let map = self.index.get_or_insert_with(LPooled::take);
+        map.clear();
+        let memo = self.memo.get_or_insert_with(LPooled::take);
+        memo.clear();
+        self.unhashed.clear();
+        self.epoch = epoch;
+        let mut active = SmallVec::new();
         for (i, item) in self.items.iter().enumerate() {
-            match strict_bucket(item) {
+            match strict_hash_with(item, memo, &mut active) {
                 Some(h) => map.entry(h).or_default().push(i),
-                None => self.open_refs.push(i),
+                None => self.unhashed.push(i),
             }
         }
-        self.index = Some(map);
+    }
+
+    fn ensure_epoch(&mut self) {
+        let epoch = bind_epoch();
+        if self.epoch != epoch {
+            self.rebuild_index(epoch);
+        }
     }
 
     fn insert(&mut self, t: Type) -> bool {
-        if self.contains(&t) {
+        if self.index.is_none() {
+            if self.items.iter().any(|s| strictly_identical(s, &t)) {
+                return false;
+            }
+            self.items.push(t);
+            if self.items.len() > Self::HASH_THRESHOLD {
+                self.rebuild_index(bind_epoch());
+            }
+            return true;
+        }
+        self.ensure_epoch();
+        let hash =
+            strict_hash_with(&t, self.memo.as_mut().unwrap(), &mut SmallVec::new());
+        let map = self.index.as_mut().unwrap();
+        let dup = match hash {
+            Some(h) => {
+                map.get(&h).is_some_and(|bucket| {
+                    bucket.iter().any(|&i| strictly_identical(&self.items[i], &t))
+                }) || self
+                    .unhashed
+                    .iter()
+                    .any(|&i| strictly_identical(&self.items[i], &t))
+            }
+            None => self.items.iter().any(|s| strictly_identical(s, &t)),
+        };
+        if dup {
             return false;
         }
         let idx = self.items.len();
-        if self.index.is_none() && idx >= Self::HASH_THRESHOLD {
-            self.build_index();
-        }
-        if let Some(map) = &mut self.index {
-            match strict_bucket(&t) {
-                Some(h) => map.entry(h).or_default().push(idx),
-                None => self.open_refs.push(idx),
-            }
+        match hash {
+            Some(h) => map.entry(h).or_default().push(idx),
+            None => self.unhashed.push(idx),
         }
         self.items.push(t);
         true
     }
 
-    fn contains(&self, t: &Type) -> bool {
-        let Some(map) = &self.index else {
+    fn contains(&mut self, t: &Type) -> bool {
+        if self.index.is_none() {
             return self.items.iter().any(|s| strictly_identical(s, t));
-        };
-        match strict_bucket(t) {
+        }
+        self.ensure_epoch();
+        let hash = strict_hash_with(t, self.memo.as_mut().unwrap(), &mut SmallVec::new());
+        let map = self.index.as_ref().unwrap();
+        match hash {
             Some(h) => {
                 map.get(&h).is_some_and(|bucket| {
                     bucket.iter().any(|&i| strictly_identical(&self.items[i], t))
-                }) || (matches!(shallow(t), Type::Ref(_))
-                    && self
-                        .open_refs
-                        .iter()
-                        .any(|&i| strictly_identical(&self.items[i], t)))
+                }) || self.unhashed.iter().any(|&i| strictly_identical(&self.items[i], t))
             }
             None => self.items.iter().any(|s| strictly_identical(s, t)),
         }

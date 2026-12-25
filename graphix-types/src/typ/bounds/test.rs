@@ -1493,3 +1493,64 @@ fn relate_fn_skips_instantiating_identical_scheme() {
         s.finish(&env).unwrap();
     });
 }
+
+#[test]
+fn type_seen_deep_nested_ref_is_linear() {
+    use super::{Prints, TypeSeen};
+    use crate::typ::{Settled, setops::IDENTITY_STEPS};
+    crate::typ::bounds::scoped(|| {
+        const DEPTH: usize = 300;
+        let src = format!("{}i64{}", "W<".repeat(DEPTH), ">".repeat(DEPTH));
+        let (env, root) = typed(&[("W<'a>", "'a")], &src);
+        let mut chain = Vec::with_capacity(DEPTH);
+        let mut cur = root;
+        for _ in 0..DEPTH {
+            let next = cur.lookup_ref(&env).unwrap();
+            chain.push(cur);
+            cur = next;
+        }
+        IDENTITY_STEPS.with(|c| c.set(0));
+        let mut seen = TypeSeen::new();
+        for t in &chain {
+            assert!(seen.insert(t.clone()));
+        }
+        let steps_insert = IDENTITY_STEPS.with(|c| c.get());
+        assert!(
+            steps_insert < 20 * DEPTH,
+            "inserting {DEPTH} nested W<..> into TypeSeen took {steps_insert} identity steps"
+        );
+        IDENTITY_STEPS.with(|c| c.set(0));
+        for t in &chain {
+            assert!(seen.contains(t));
+            assert!(!seen.insert(t.clone()));
+        }
+        let steps_lookup = IDENTITY_STEPS.with(|c| c.get());
+        assert!(
+            steps_lookup < 2 * DEPTH * DEPTH,
+            "looking up {DEPTH} nested W<..> took {steps_lookup} identity steps"
+        );
+        let mid = &chain[DEPTH / 2];
+        let settled = Type::Settled(Settled::demanded(
+            arcstr::literal!("x"),
+            mid.clone(),
+            smallvec::SmallVec::<[Type; 2]>::new(),
+            false,
+        ));
+        assert!(seen.contains(&settled));
+
+        // Prints matches Type::Settled to its inner type and handles cyclic TVar bindings.
+        let mut prints = Prints::default();
+        let p_mid = prints.of(mid).expect("acyclic ref print");
+        let p_settled = prints.of(&settled).expect("settled ref print");
+        assert_eq!(p_mid.hash, p_settled.hash);
+
+        let (cyc_v, cyc_t) = var_at("cyc", 0);
+        cyc_v.write_cell(|c| {
+            c.set_binding(Some(Type::Array(crate::TypArc::new(cyc_t.clone()))))
+        });
+        assert!(prints.of(&cyc_t).is_none());
+        assert!(seen.insert(cyc_t.clone()));
+        assert!(seen.contains(&cyc_t));
+        assert!(!seen.insert(cyc_t));
+    });
+}

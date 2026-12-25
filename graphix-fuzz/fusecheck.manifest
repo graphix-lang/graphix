@@ -826,6 +826,7 @@
 1	twochannel-jul2026/t4_small.gx
 1	twochannel-jul2026/t6_nontail_rec.gx
 2	twochannel-jul2026/v1_recursion.gx
+1	type-seen-nested-ref-dec2026/01_nested_typedef_fold.gx
 0	typecheck-liveness-jul2026/01_builtin_as_value_filter_map.gx
 0	typedef-cell-mode-parity-aug2026/00_stdlib_alias_partial_bind.gx
 0	typedef-cell-mode-parity-aug2026/01_labeled_args_sort.gx
