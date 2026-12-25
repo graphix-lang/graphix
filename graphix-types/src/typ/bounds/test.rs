@@ -1494,16 +1494,6 @@ fn relate_fn_skips_instantiating_identical_scheme() {
     });
 }
 
-// CR claude for claude: [test-gap/low] This test covers the hash and the lower
-// threshold, and leaves two things open. (1) No test needs
-// `TypeSeen::ensure_epoch`: with the rebuild turned off, the type tests and the
-// interpreter-mode language tests all pass. Without it a type added while one of
-// its cells was open is not found once the cell is bound. The unit test in the
-// repro fails with the rebuild off and passes here. (2) The lookup bound,
-// `2 * DEPTH * DEPTH`, is 180,000 steps where the test takes 600, so a lookup
-// that walks each type whole still passes a test named linear; `20 * DEPTH`, the
-// bound on the inserts, holds for it too.
-// repro: design/review-2026-12-21/repro/rev1221t-02.rs (rev1221t-02)
 #[test]
 fn type_seen_deep_nested_ref_is_linear() {
     use super::{Prints, TypeSeen};
@@ -1536,8 +1526,25 @@ fn type_seen_deep_nested_ref_is_linear() {
         }
         let steps_lookup = IDENTITY_STEPS.with(|c| c.get());
         assert!(
-            steps_lookup < 2 * DEPTH * DEPTH,
+            steps_lookup < 20 * DEPTH,
             "looking up {DEPTH} nested W<..> took {steps_lookup} identity steps"
+        );
+        let root_ref = &chain[0];
+        IDENTITY_STEPS.with(|c| c.set(0));
+        assert!(
+            root_ref
+                .one_number_holds(&env, false, crate::typ::tvar::RigidCheck::None)
+                .unwrap()
+        );
+        assert!(
+            !root_ref
+                .may_be_error(&env, false, crate::typ::tvar::RigidCheck::None)
+                .unwrap()
+        );
+        let steps_type_ops = IDENTITY_STEPS.with(|c| c.get());
+        assert!(
+            steps_type_ops < 40 * DEPTH,
+            "one_number_holds + may_be_error on {DEPTH} nested W<..> took {steps_type_ops} identity steps"
         );
         let mid = &chain[DEPTH / 2];
         let settled = Type::Settled(Settled::demanded(
@@ -1562,5 +1569,23 @@ fn type_seen_deep_nested_ref_is_linear() {
         assert!(seen.insert(cyc_t.clone()));
         assert!(seen.contains(&cyc_t));
         assert!(!seen.insert(cyc_t));
+    });
+}
+
+#[test]
+fn type_seen_finds_a_type_whose_cell_was_bound_after_it_was_added() {
+    use super::TypeSeen;
+    crate::typ::bounds::scoped(|| {
+        let (env, _) = typed(&[], "null");
+        let (cell, var) = var_at("x", 1);
+        let mut seen = TypeSeen::new();
+        for t in ["i64", "string", "bool", "f64", "bytes"] {
+            assert!(seen.insert(parsed(&env, t)));
+        }
+        assert!(seen.insert(Type::Array(crate::TypArc::new(var))));
+        assert!(!seen.contains(&parsed(&env, "Array<i64>")));
+        cell.bind(parsed(&env, "i64"));
+        assert!(seen.contains(&parsed(&env, "Array<i64>")));
+        assert!(!seen.insert(parsed(&env, "Array<i64>")));
     });
 }

@@ -11,9 +11,9 @@ use crate::{
     expr::TypeDefBody,
     stack::ensure_sufficient,
     typ::{
-        Bound, PinnedNodeMap, PinnedNodeSet, RefKey, RigidGroupId, RigidId, RigidRef,
+        Bound, PinnedNodeMap, PinnedNodeSet, RigidGroupId, RigidId, RigidRef,
         SchemeGraph, SchemeRef, SchemeRemapMap, TVarsSeen, Type, TypeDefId,
-        setops::{strictly_identical, union_identical},
+        bounds::TypeSeen, setops::union_identical,
     },
 };
 use ahash::{AHashMap, AHashSet};
@@ -202,7 +202,7 @@ impl Type {
         commit: bool,
         rigid: RigidCheck,
     ) -> Result<bool> {
-        self.may_be_error_past(env, (commit, rigid), &mut LPooled::take())
+        self.may_be_error_past(env, (commit, rigid), &mut TypeSeen::new())
     }
 
     /// [`Self::may_be_error`], each name expanded once a walk: one met
@@ -211,7 +211,7 @@ impl Type {
         &self,
         env: &Env,
         (commit, rigid): (bool, RigidCheck),
-        named: &mut LPooled<Vec<RefKey>>,
+        named: &mut TypeSeen,
     ) -> Result<bool> {
         ensure_sufficient(|| match self {
             Type::Error(_) | Type::Any => Ok(true),
@@ -239,12 +239,8 @@ impl Type {
                 None => Ok(false),
             },
             Type::Ref(tr) => {
-                if let Some(r) = tr.resolve_peek(env) {
-                    let k = (r.def_key(), tr.params.clone());
-                    if named.contains(&k) {
-                        return Ok(false);
-                    }
-                    named.push(k)
+                if tr.resolve_peek(env).is_some() && !named.insert(self.clone()) {
+                    return Ok(false);
                 }
                 #[cfg(test)]
                 MAY_BE_ERROR_NAMES.with(|n| n.set(n.get() + 1));
@@ -282,32 +278,8 @@ impl Type {
                 None => Ok(parts.member(self)),
             },
             Type::Ref(tr) if let Some((env, commit)) = env => {
-                if let Some(r) = tr.resolve_peek(env) {
-                    let id = r.def_key();
-                    // CR claude for claude: [perf/low] The scan 4ccdb11bb took out of
-                    // `TypeSeen` is still in two walks of this file, which keep the names
-                    // they met in a list and compare each new one with all of them, a walk
-                    // of the whole type each time: `UnionParts::named` here, and `named` in
-                    // `may_be_error_past`. Both are O(d^3) in an alias nested d deep.
-                    // `--check` of arithmetic over one takes about 0.4 s at 400 levels and
-                    // 2 s at 800, and of `json::read(..)$` into one about the same;
-                    // ordering, sorting and `$` over the same type are flat now. Keeping
-                    // the names in a `TypeSeen` (`if !names.insert(self.clone())`) in both
-                    // takes 800 levels to under 0.2 s, and the type tests and the
-                    // interpreter-mode language tests pass with it.
-                    // repro: design/review-2026-12-21/repro/rev1221t-01.sh
-                    // (rev1221t-01)
-                    if parts.named.iter().any(|(d, ps)| {
-                        *d == id
-                            && ps.len() == tr.params.len()
-                            && ps
-                                .iter()
-                                .zip(tr.params.iter())
-                                .all(|(a, b)| strictly_identical(a, b))
-                    }) {
-                        return Ok(());
-                    }
-                    parts.named.push((id, tr.params.clone()));
+                if tr.resolve_peek(env).is_some() && !parts.named.insert(self.clone()) {
+                    return Ok(());
                 }
                 match self.lookup_ref_with(env, commit)? {
                     Some(t) => t.union_parts(Some((env, commit)), parts),
@@ -1550,7 +1522,7 @@ struct UnionParts {
     /// met twice is one.
     prims: BitFlags<netidx_value::Typ>,
     others: SmallVec<[Type; 2]>,
-    named: LPooled<Vec<RefKey>>,
+    named: TypeSeen,
 }
 
 impl UnionParts {
@@ -1564,7 +1536,7 @@ impl UnionParts {
             has_scheme: false,
             prims: BitFlags::empty(),
             others: SmallVec::new(),
-            named: LPooled::take(),
+            named: TypeSeen::new(),
         }
     }
 

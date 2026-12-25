@@ -861,21 +861,14 @@ impl Prints {
     /// their prints.
     const FEW: usize = 8;
 
-    /// The print of `t`; `None` where a binding changed under it or a
-    /// cyclic binding was met.
+    /// The print of `t`; `None` where a cyclic binding was met.
     fn of(&mut self, t: &Type) -> Option<Print> {
         let epoch = bind_epoch();
         if std::mem::replace(&mut self.epoch, epoch) != epoch {
             self.kept.clear()
         }
         let hash = strict_hash_with(t, &mut self.kept, &mut SmallVec::new())?;
-        // CR claude for claude: [dead/low] This test can't fail any more:
-        // `BIND_EPOCH` is the thread's own since 4ccdb11bb and
-        // `strict_hash_with` binds nothing, so no binding changes between the two
-        // reads. `Some(Print { hash, epoch })` does, and the doc above loses "a
-        // binding changed under it or". `Print::epoch` itself is still needed:
-        // `Unfold` keeps prints across binds. (rev1221t-03)
-        (bind_epoch() == epoch).then_some(Print { hash, epoch })
+        Some(Print { hash, epoch })
     }
 
     /// Whether `t` is strictly identical to one of `ts`.
@@ -1249,7 +1242,7 @@ enum Pending {
 /// are never equated (unlike `Type::PartialEq`). Uses an inline linear scan for
 /// small sets and upgrades to a pooled memoized structural hash index past
 /// [`Self::HASH_THRESHOLD`] entries.
-struct TypeSeen {
+pub(crate) struct TypeSeen {
     items: SmallVec<[Type; 4]>,
     index: Option<LPooled<AHashMap<u64, SmallVec<[usize; 2]>>>>,
     memo: Option<LPooled<AHashMap<NodeKey, (u64, Type)>>>,
@@ -1260,7 +1253,7 @@ struct TypeSeen {
 impl TypeSeen {
     const HASH_THRESHOLD: usize = 4;
 
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         TypeSeen {
             items: SmallVec::new(),
             index: None,
@@ -1270,7 +1263,7 @@ impl TypeSeen {
         }
     }
 
-    fn as_slice(&self) -> &[Type] {
+    pub(crate) fn as_slice(&self) -> &[Type] {
         &self.items
     }
 
@@ -1297,7 +1290,7 @@ impl TypeSeen {
         }
     }
 
-    fn insert(&mut self, t: Type) -> bool {
+    pub(crate) fn insert(&mut self, t: Type) -> bool {
         if self.index.is_none() {
             if self.items.iter().any(|s| strictly_identical(s, &t)) {
                 return false;
@@ -1335,7 +1328,7 @@ impl TypeSeen {
         true
     }
 
-    fn contains(&mut self, t: &Type) -> bool {
+    pub(crate) fn contains(&mut self, t: &Type) -> bool {
         if self.index.is_none() {
             return self.items.iter().any(|s| strictly_identical(s, t));
         }
