@@ -1541,6 +1541,13 @@ fn type_seen_deep_nested_ref_is_linear() {
                 .may_be_error(&env, false, crate::typ::tvar::RigidCheck::None)
                 .unwrap()
         );
+        // CR claude for claude: [test-gap/low] This can't see the scan it was written
+        // for in `may_be_error_past`. The old list compared names with `==`, which
+        // `IDENTITY_STEPS` doesn't count: with that list back the walk adds 0 steps
+        // and this test passes, as do all the other type tests and the
+        // interpreter-mode language tests. (The one in `union_parts` it does catch.)
+        // Read the counter after each call and hold each to `1..20 * DEPTH`: both
+        // take 2,980 steps now, and either old list fails it. (rev1221u-01)
         let steps_type_ops = IDENTITY_STEPS.with(|c| c.get());
         assert!(
             steps_type_ops < 40 * DEPTH,
