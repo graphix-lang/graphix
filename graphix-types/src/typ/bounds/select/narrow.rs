@@ -1,6 +1,4 @@
-use super::super::{
-    Solving, TypeSeen, alike, bottom_below, deep, open, shallow, union_of,
-};
+use super::super::{Solving, alike, bottom_below, deep, open, shallow, union_of};
 use super::{empty, has, nothing};
 use crate::{
     TypArc, TypSlice,
@@ -197,15 +195,16 @@ impl Solving {
             s: &Solving,
             env: &Env,
             t: &Type,
-            seen_refs: &mut TypeSeen,
+            seen_refs: &mut Vec<Type>,
             seen_nodes: &mut AHashMap<NodeKey, Type>,
             seen_tvars: &mut SmallVec<[usize; 4]>,
         ) -> bool {
             let t = shallow(t);
             if matches!(t, Type::Ref(_)) {
-                if !seen_refs.insert(t.clone()) {
+                if seen_refs.iter().any(|x| strictly_identical(x, &t)) {
                     return false;
                 }
+                seen_refs.push(t.clone());
                 let exp = s.expand(env, &t);
                 return go(s, env, &exp, seen_refs, seen_nodes, seen_tvars);
             }
@@ -279,7 +278,7 @@ impl Solving {
                 _ => false,
             })
         }
-        let mut seen_refs = TypeSeen::new();
+        let mut seen_refs: LPooled<Vec<Type>> = LPooled::take();
         let mut seen_nodes: LPooled<AHashMap<NodeKey, Type>> = LPooled::take();
         let mut seen_tvars = SmallVec::new();
         go(self, env, t, &mut seen_refs, &mut seen_nodes, &mut seen_tvars)

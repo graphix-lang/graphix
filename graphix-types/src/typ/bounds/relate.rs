@@ -1790,21 +1790,23 @@ impl SubMode for Solving {
                     xs_rem.iter().try_for_each(|m| self.relate_sub(env, m, b))?;
                     return Ok(Some(()));
                 }
-                let primitive = |shapes: &[Type], bit: Typ| {
+                let primitive = |bit: Typ| {
                     shapes
+                        .as_slice()
                         .iter()
                         .any(|m| matches!(m, Type::Primitive(p) if p.contains(bit)))
                 };
                 let mut fixed_union: Option<Option<Type>> = None;
-                let mut is_decided = |shapes: &[Type], sx: &Type| {
-                    shapes.iter().any(|m| alike(m, sx))
-                        || (matches!(sx, Type::Error(_)) && primitive(shapes, Typ::Error))
-                        || (matches!(sx, Type::Array(_)) && primitive(shapes, Typ::Array))
-                        || (matches!(sx, Type::Map(_)) && primitive(shapes, Typ::Map))
+                let mut is_decided = |sx: &Type| {
+                    shapes.as_slice().iter().any(|m| alike(m, sx))
+                        || (matches!(sx, Type::Error(_)) && primitive(Typ::Error))
+                        || (matches!(sx, Type::Array(_)) && primitive(Typ::Array))
+                        || (matches!(sx, Type::Map(_)) && primitive(Typ::Map))
                         || (!sx.has_free()
                             && fixed_union
                                 .get_or_insert_with(|| {
                                     let fixed: SmallVec<[Type; 4]> = shapes
+                                        .as_slice()
                                         .iter()
                                         .filter(|m| !m.has_free())
                                         .cloned()
@@ -1838,7 +1840,7 @@ impl SubMode for Solving {
                                 self.track_open_non_generic(x);
                                 continue;
                             }
-                            if !allow_fast || is_decided(shapes.as_slice(), &sx) {
+                            if !allow_fast || is_decided(&sx) {
                                 self.relate_sub(env, x, b)?;
                             } else {
                                 rest.push(x.clone());
@@ -2034,13 +2036,12 @@ impl SubMode for Solving {
                 }
             }
         }
-        let allow_fast = self.allow_fast_pair(env, a, b);
-        let in_members = allow_fast && members_set.contains(a);
         let members = members_set.as_slice();
         let primitive = |bit: Typ| {
             members.iter().any(|m| matches!(m, Type::Primitive(p) if p.contains(bit)))
         };
-        if in_members
+        let allow_fast = self.allow_fast_pair(env, a, b);
+        if (allow_fast && members_set.contains(a))
             || members.iter().any(|m| matches!(m, Type::Any))
             || (matches!(a, Type::Error(_)) && primitive(Typ::Error))
             || (matches!(a, Type::Array(_)) && primitive(Typ::Array))

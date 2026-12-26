@@ -1034,7 +1034,7 @@ pub(crate) fn node_hash(
         }
         Type::Primitive(p) => (3u8, p.bits()).hash(&mut h),
         Type::Ref(tr) if named => (4u8, &tr.scope, &tr.name).hash(&mut h),
-        Type::Ref(tr) => (4u8, tr.params.len()).hash(&mut h),
+        Type::Ref(_) => 4u8.hash(&mut h),
         Type::Variant(tag, _, _) => (5u8, tag).hash(&mut h),
         Type::Struct(fs) => {
             6u8.hash(&mut h);
@@ -1042,9 +1042,6 @@ pub(crate) fn node_hash(
         }
         Type::Abstract { id, .. } => (7u8, id).hash(&mut h),
         Type::ByRef(m, _) => (8u8, m.tag()).hash(&mut h),
-        Type::Bound(b) => (12u8, *b as u8).hash(&mut h),
-        Type::Param(p) => (13u8, p).hash(&mut h),
-        Type::Local(slot) => (14u8, slot).hash(&mut h),
         t => (9u8, mem::discriminant(t)).hash(&mut h),
     }
     if !matches!(t, Type::Set(_) | Type::Fn(_)) {

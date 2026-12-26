@@ -11,9 +11,9 @@ use crate::{
     expr::TypeDefBody,
     stack::ensure_sufficient,
     typ::{
-        Bound, PinnedNodeMap, PinnedNodeSet, RigidGroupId, RigidId, RigidRef,
+        Bound, PinnedNodeMap, PinnedNodeSet, RefKey, RigidGroupId, RigidId, RigidRef,
         SchemeGraph, SchemeRef, SchemeRemapMap, TVarsSeen, Type, TypeDefId,
-        bounds::TypeSeen, setops::union_identical,
+        setops::{strictly_identical, union_identical},
     },
 };
 use ahash::{AHashMap, AHashSet};
@@ -202,7 +202,7 @@ impl Type {
         commit: bool,
         rigid: RigidCheck,
     ) -> Result<bool> {
-        self.may_be_error_past(env, (commit, rigid), &mut TypeSeen::new())
+        self.may_be_error_past(env, (commit, rigid), &mut LPooled::take())
     }
 
     /// [`Self::may_be_error`], each name expanded once a walk: one met
@@ -211,7 +211,7 @@ impl Type {
         &self,
         env: &Env,
         (commit, rigid): (bool, RigidCheck),
-        named: &mut TypeSeen,
+        named: &mut LPooled<Vec<RefKey>>,
     ) -> Result<bool> {
         ensure_sufficient(|| match self {
             Type::Error(_) | Type::Any => Ok(true),
@@ -239,8 +239,12 @@ impl Type {
                 None => Ok(false),
             },
             Type::Ref(tr) => {
-                if tr.resolve_peek(env).is_some() && !named.insert(self.clone()) {
-                    return Ok(false);
+                if let Some(r) = tr.resolve_peek(env) {
+                    let k = (r.def_key(), tr.params.clone());
+                    if named.contains(&k) {
+                        return Ok(false);
+                    }
+                    named.push(k)
                 }
                 #[cfg(test)]
                 MAY_BE_ERROR_NAMES.with(|n| n.set(n.get() + 1));
@@ -278,8 +282,19 @@ impl Type {
                 None => Ok(parts.member(self)),
             },
             Type::Ref(tr) if let Some((env, commit)) = env => {
-                if tr.resolve_peek(env).is_some() && !parts.named.insert(self.clone()) {
-                    return Ok(());
+                if let Some(r) = tr.resolve_peek(env) {
+                    let id = r.def_key();
+                    if parts.named.iter().any(|(d, ps)| {
+                        *d == id
+                            && ps.len() == tr.params.len()
+                            && ps
+                                .iter()
+                                .zip(tr.params.iter())
+                                .all(|(a, b)| strictly_identical(a, b))
+                    }) {
+                        return Ok(());
+                    }
+                    parts.named.push((id, tr.params.clone()));
                 }
                 match self.lookup_ref_with(env, commit)? {
                     Some(t) => t.union_parts(Some((env, commit)), parts),
@@ -1522,7 +1537,7 @@ struct UnionParts {
     /// met twice is one.
     prims: BitFlags<netidx_value::Typ>,
     others: SmallVec<[Type; 2]>,
-    named: TypeSeen,
+    named: LPooled<Vec<RefKey>>,
 }
 
 impl UnionParts {
@@ -1536,7 +1551,7 @@ impl UnionParts {
             has_scheme: false,
             prims: BitFlags::empty(),
             others: SmallVec::new(),
-            named: TypeSeen::new(),
+            named: LPooled::take(),
         }
     }
 

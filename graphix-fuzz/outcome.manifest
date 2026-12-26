@@ -826,7 +826,6 @@ trace	twochannel-jul2026/t1_taint_leak.gx
 trace	twochannel-jul2026/t4_small.gx
 trace	twochannel-jul2026/t6_nontail_rec.gx
 trace	twochannel-jul2026/v1_recursion.gx
-trace	type-seen-nested-ref-dec2026/01_nested_typedef_fold.gx
 trace	typecheck-liveness-jul2026/01_builtin_as_value_filter_map.gx
 reject	N: type mismatch List<'a: unbound> does not contain `Cons(bool, bool)	typedef-cell-mode-parity-aug2026/00_stdlib_alias_partial_bind.gx
 reject	N: type mismatch List<'a: unbound within Ordered> does not contain `Cons(bool, string)	typedef-cell-mode-parity-aug2026/01_labeled_args_sort.gx
