@@ -1,0 +1,13 @@
+// rev1221v-01: the error a refused dynamic load hands the program names a type
+// variable the checker numbered. Run it twice: the first (cold) run prints
+// ErrChain<'_9643>, the second (from the image) ErrChain<'_8>. With --no-cache
+// it is '_9643 each time, until any compile before it makes one more variable.
+let status = mod foo dynamic {
+    sig { use core; val a: i64; val w: i64 };
+    source """
+        let a = 1;
+        let w = { catch(e: Error<`A>) println("[e]"); error(`B)?; 1 }
+    """
+};
+println(select status { error as e => "[e]", null as _ => "ok" });
+sys::exit(sys::time::after_idle(duration:300.ms, 0))

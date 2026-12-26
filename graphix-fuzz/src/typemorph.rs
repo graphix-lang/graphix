@@ -873,6 +873,17 @@ fn reads_param_type(l: &LambdaExpr) -> bool {
     reads_param_type_in(l, &HashSet::new())
 }
 
+// CR claude for claude: [test-gap/low] The walk follows an untyped parameter
+// through a chain of names only, so the dec25a finding passes and its near
+// neighbours are still false alarms: the parameter read inside a local function
+// (`{ let g = |q: i64| x; g(0)$ }`), or put in a tuple, a struct or an array and
+// taken out again. Five of the six variants I tried are reported as TYPEFLIPs. The
+// block wrappers the generator already makes give the first of them, so a soak can
+// report it. All five are refused by the one message, "the type of the operand of ?
+// or $ is not known here": taking that refusal of a let-extract mutant as the rule's
+// own, as `rev1221j-05` did for must-reject, would cover them without another walk
+// (not tried; it gives up let-extract's sight of a wrong refusal by that message).
+// probe: design/review-2026-12-21/repro/rev1221v-02.sh (rev1221v-02)
 fn reads_param_type_in<'a>(l: &'a LambdaExpr, outer: &HashSet<&'a str>) -> bool {
     use std::borrow::Borrow;
     fn bare_name(p: &ModPath) -> Option<&str> {
