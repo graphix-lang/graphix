@@ -1,8 +1,8 @@
 # The review kit
 
 A full-repository review: one reviewer agent per file unit and per
-cross-cutting dimension, each returning findings with the place its CR goes.
-There is no verify phase; reviewers confirm by running. The findings become
+cross-cutting dimension, each returning findings with the place its CR goes,
+and after each a verifier that tries to refute them. What survives becomes
 CRs in the code and a summary in `design/REVIEW-<date>.md`.
 
 State lives outside the tree: `~/ptmp/reviews/review-<date>` (prompts,
@@ -13,7 +13,8 @@ binaries and the reviewers' scratch; bulk, tmpfs).
 
 ```sh
 export REVIEW_DATE=2026-11-16
-review/setup.sh        # debug binaries at HEAD behind memory-capped wrappers
+export REVIEW_TREE=~/tmp/review-$REVIEW_DATE/pin/graphix
+review/setup.sh        # a worktree pinned at HEAD, its debug binaries behind memory-capped wrappers
 review/units.py        # file units -> units.json, prompts; prints files no unit covers
 $EDITOR ~/ptmp/reviews/review-$REVIEW_DATE/context.md   # what changed since the last review
 review/dims.py         # dimensions, re-run groups, open_crs.txt, args.json
@@ -22,12 +23,15 @@ review/dims.py         # dimensions, re-run groups, open_crs.txt, args.json
 Then run `review/workflow.js` with the Workflow tool, `args` = the contents
 of `args.json`. The tool takes a script only from the session's own script
 directory, so copy it there or pass it inline. A run that dies part way is
-resumed with the same script and args: only the missing reviewers run again.
+finished by a new run whose `order` names only the reviewers it lost (a resume
+of parallel lanes runs far more than those again).
 
-A round narrower than the repository: `REVIEW_SCOPE=compiler` (set for
-`dims.py`) keeps the reviewers of graphix-types and graphix-compiler and
-has each report serious bugs only, and `REVIEW_MODELS=inherit` runs every
-reviewer on the session's model. Neither is set for a full round.
+For `dims.py`: `REVIEW_SCOPE=compiler` keeps the reviewers of graphix-types
+and graphix-compiler, `REVIEW_SERIOUS=1` has each report serious bugs only,
+`REVIEW_MODELS=inherit` runs every reviewer on the session's model, and
+`REVIEW_LANES` is how many run at a time (16). The reviewers save repros in
+`~/ptmp/reviews/review-<date>/repro`; copy it to `design/review-<date>/repro`
+with the CRs.
 
 A round includes the four design reviewers (`a-language`, `a-compiler`,
 `a-stdlib`, `a-packages` in `dims.py`), each writing a design assessment

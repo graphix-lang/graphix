@@ -1,16 +1,20 @@
 #!/bin/bash
-# setup.sh: build the debug binaries at HEAD and install the memory-capped
-# wrappers the reviewers run (WORK/bin/graphix, WORK/bin/graphix-fuzz).
+# setup.sh: pin a worktree at HEAD for the reviewers to read (WORK/pin/graphix,
+# with netidx beside it), build the debug binaries from it and install the
+# memory-capped wrappers they run (WORK/bin/graphix, WORK/bin/graphix-fuzz).
 # REVIEW_DATE=YYYY-MM-DD review/setup.sh
 set -euo pipefail
 : "${REVIEW_DATE:?set REVIEW_DATE=YYYY-MM-DD}"
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(dirname "$HERE")
 W=$HOME/tmp/review-$REVIEW_DATE; B=$W/bin
-mkdir -p "$B/real" "$W/work" "$REPO/design/review-$REVIEW_DATE/repro"
-cd "$REPO"
+P=$W/pin/graphix
+mkdir -p "$B/real" "$W/work" "$W/pin" "$HOME/ptmp/reviews/review-$REVIEW_DATE/repro"
+[ -d "$P" ] || git -C "$REPO" worktree add --detach "$P" HEAD
+[ -e "$W/pin/netidx" ] || ln -s "$(realpath "$REPO/../netidx")" "$W/pin/netidx"
+cd "$P"
+export CARGO_TARGET_DIR=$W/target
 cargo build --bin graphix --bin graphix-fuzz
-T=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
-cp "$T/debug/graphix" "$T/debug/graphix-fuzz" "$B/real/"
+cp "$W/target/debug/graphix" "$W/target/debug/graphix-fuzz" "$B/real/"
 cp "$HERE/probe-run" "$B/probe-run"; chmod +x "$B/probe-run"
 printf '#!/bin/bash\n# Memory-capped probe binary: see probe-run (OOM kill => message + exit 251).\nexec %s/probe-run 6G %s/real/graphix "$@"\n' "$B" "$B" > "$B/graphix"
 cat > "$B/graphix-fuzz" <<WRAP

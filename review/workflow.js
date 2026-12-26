@@ -1,28 +1,41 @@
 export const meta = {
   name: 'graphix-review',
-  description: 'Full-repo review of Graphix: one deep reviewer per file unit or cross-cutting dimension, each giving CR placements directly (no verify phase)',
+  description: 'Review of Graphix: one deep reviewer per file unit or cross-cutting dimension, each followed by a verifier that tries to refute its findings',
   phases: [
     { title: 'Review', detail: 'one deep reviewer per unit or cross-cutting dimension' },
+    { title: 'Verify', detail: 'one verifier per reviewer that found something' },
   ],
 }
 
 // args is STATE/args.json, written by review/dims.py:
-// {date, head, state, work, repro, prev: {date, commit}, context, scope, fable: [key] | null, order: [key]}
+// {date, head, tree, state, work, repro, prev: {date, commit}, context, scope, serious, lanes, fable: [key] | null, order: [key]}
 // A reviewer named in `fable` runs on Fable, the rest on Opus; with no `fable`
 // every reviewer runs on the session's model. scope 'compiler' is a round over
-// graphix-types and graphix-compiler that reports serious bugs only.
+// graphix-types and graphix-compiler; `serious` has it report serious bugs only.
+// `tree` is the checkout the reviewers read; `lanes` of them run at a time. To
+// finish reviewers a run lost, run again with `order` naming only those.
 const S = args.state
 const W = args.work
 const B = W + '/bin'
 const HEAD = args.head
 const REPRO = args.repro
-const REPRO_ABS = '/home/eric/proj/graphix/' + REPRO
+const TREE = args.tree
+const LANES = args.lanes || 16
+// kept outside the tree while the round runs; copied to REPRO when its CRs go in
+const REPRO_ABS = S + '/repro'
 const TAGS = ['bug', 'risk', 'structure', 'style', 'readability', 'perf', 'dead', 'doc-drift', 'test-gap']
 const SEVS = ['critical', 'high', 'medium', 'low']
-const SERIOUS = args.scope === 'compiler'
+const COMPILER = args.scope === 'compiler'
+const SERIOUS = args.serious
 const ROUND = SERIOUS
   ? 'the final review of the Graphix compiler before its release (graphix-types and graphix-compiler: the checker, the node-walk, fusion and the JIT, the runtime, session images), for SERIOUS BUGS ONLY'
+  : COMPILER
+  ? 'a full code review of the Graphix compiler, days before its 1.0 release: the crates graphix-types and graphix-compiler (the parser and printer, the checker, the node-walk, fusion and the JIT, the runtime, the debugger, session images)'
   : 'a full-repository code review of Graphix'
+const SCOPED = COMPILER ? `
+SCOPE: only graphix-types and graphix-compiler. The stdlib, the shell, the language server, the fuzzer and the book are the way in to them, not under review: where your assignment names code outside the two crates, use it to reach the compiler. Report a defect outside them only if you meet a serious one.
+The fuzzer runs daily, so an engine divergence on a shape its generator makes is unlikely to be left. What it cannot see: a bug both engines share (a wrong lowering, a wrong shared helper, a wrong rule), a type-system bug (both engines share the checker), a shape its generator does not make, and anything outside a program's trace (memory, time, the debugger, the cache). Look there.
+` : ''
 const PRIORITIES = SERIOUS
   ? `WHAT COUNTS, and nothing else is reported in this round: a serious correctness defect in the compiler. That is a wrong result; a crash, panic, abort or hang; memory unsafety / UB; type-checker unsoundness (the check accepts a program that then misbehaves); an ordinary valid program refused; the check and the build disagreeing; divergence between the node-walk interpreter and the JIT, between serial and parallel evaluation, between pruned and unpruned walks, between a cold run and a warm image start, or between a program run alone and one a debugger watches; memory or another resource that grows without bound under a steady workload; nondeterminism; exponential time or memory on a program someone would write; a security hole in code that handles external input. NOT reported: performance short of that, structure, style, readability, dead code, doc drift, test gaps, and any defect of medium or low severity.
 Your assignment may name code outside the two compiler crates (the stdlib, the shell, the language server): use it as the way in, and report a serious defect you meet there, but do not go looking there.
@@ -39,6 +52,9 @@ const TAGS_SEVS = SERIOUS
 - Severity: critical (UB / memory unsafety; wrong answers or crashes on ordinary programs; unsound typing that crashes the runtime), high (wrong answer / crash / engine divergence in a reachable less-common case; image corruption; deadlock or hang; a big perf cliff on ordinary programs), medium (edge-case misbehaviour, misleading diagnostics, leaks, fragile invariants likely to break), low (minor).`
 const HOW_MANY = SERIOUS
   ? `- Every finding is one you would stake the release on: at most ~10, most important first, each shown by a program you ran or by a code trace you are certain of. If the code is sound, say so and return none.`
+  : COMPILER
+  ? `- Report critical, high and medium findings of any tag, and a low one only for wrong behaviour you observed. No style, naming or comment nits. A perf finding needs a measured cost on a program someone would write, or superlinear growth you measured; a structure or dead finding needs a specific fix that removes code and adds no layer of abstraction (prove code unreachable before calling it dead: tests not reaching it is not proof).
+- Depth over breadth: at most ~12 findings, most important first. A reviewer who reads everything and reports two real defects has done better than one who reports twelve doubtful ones; if the code is sound, say so and return none.`
   : `- Every structure/readability/perf finding needs a specific, actionable fix that adds no layer of abstraction.
 - Depth over breadth: at most ~20 findings, most important first. No trivia, no rustfmt-level nits, nothing a compiler warning already says. If the code is healthy, say so and return few findings — do not pad.`
 
@@ -73,16 +89,16 @@ const FINDINGS = {
   required: ['summary', 'findings'],
 }
 
-const PRE = (key) => `You are one reviewer in ${ROUND} (/home/eric/proj/graphix, branch main, HEAD ${HEAD}), commissioned by its author Eric. CLAUDE.md (already in your context) holds the project's rules and the intended language semantics: treat it as the spec. Design docs live in design/ (index: design/README.md) and hold the rules as built.
+const PRE = (key) => `You are one reviewer in ${ROUND}, commissioned by its author Eric. The tree under review is ${TREE}, a checkout of commit ${HEAD}: read, grep and run git there, never in /home/eric/proj/graphix, where other people are working. CLAUDE.md (already in your context) holds the project's rules and the intended language semantics: treat it as the spec. Design docs live in design/ (index: design/README.md) and hold the rules as built.
 
 CONTEXT: ${args.context} Review the code as it stands; a fix that looks narrow (one site of a rule that applies at several, a symptom treated instead of the root cause) is worth a finding.
 
-THERE IS NO VERIFICATION PHASE after you: your report goes into the code as CRs as you write it. So be accurate. Confirm by running wherever you can, and drop a suspicion you could not substantiate rather than report it at low confidence. Precision matters more than count.
+Another agent will try to refute each of your findings, and what survives goes into the code as CRs as you wrote it. So be accurate. Confirm by running wherever you can, and drop a suspicion you could not substantiate rather than report it at low confidence. Precision matters more than count.
 
 ${PRIORITIES}
-
+${SCOPED}
 GROUND RULES
-- You are READ-ONLY with respect to the repository, except that you may create repro files under ${REPRO_ABS}/. Never commit, never run a \`cr\` command that writes, never run cargo fmt. Scratch files go under ${W}/work/${key}/ (create it).
+- You are READ-ONLY with respect to the repository, except that you may create repro files under ${REPRO_ABS}/. Never commit, never run an \`hx cr\` command that writes, never run cargo fmt. Scratch files go under ${W}/work/${key}/ (create it).
 - Prebuilt DEBUG binaries at HEAD (debug assertions and overflow checks on, opt-level s):
   * ${B}/graphix — \`timeout -s KILL 30 ${B}/graphix --no-cache prog.gx\` runs a program and prints the value of its last expression each time it updates. It never exits on its own: let the timeout kill it (exit 137), or end the program with a gated exit, e.g. \`sys::exit(sys::time::after_idle(duration:100.ms, 0))\` as a statement before the final expression. \`--check\` parses + typechecks only (the check alone); \`--expand\` builds too and prints every seq's lowered machine. \`--no-fusion\` runs the node-walk only. \`${B}/graphix fmt --stdout f.gx\` formats. \`${B}/graphix lsp\` is the language server on stdio. Without --no-cache a session image is written/read under $XDG_CACHE_HOME/graphix/ — point XDG_CACHE_HOME into your scratch dir whenever you run without --no-cache.
   * ${B}/graphix-fuzz — \`timeout -s KILL 180 ${B}/graphix-fuzz check prog.gx\` runs a program under the node-walk vs the JIT, each with no cache vs cold image vs warm image, forked-parallel vs serial and pruned vs unpruned, and the check against the build, and prints AGREE, or DIVERGENCE (exit 1) with both outcomes. A program for the fuzzer must NOT call sys::exit (the fuzzer ends the run itself; with sys::exit, timers, random values or the wall clock it prints EXCLUDED: nothing was compared, so the probe proves nothing). \`graphix-fuzz run prog.gx\` prints every mode's outcome plus fusion stats — use it to confirm an expression actually FUSED (top-level code or code with effects does not fuse; a JIT probe that never fuses proves nothing). Only check, run, minimize and typemorph <file> are available.
@@ -90,10 +106,10 @@ GROUND RULES
 - Before reading or writing ANY Graphix code (.gx/.gxi, or Graphix inside Rust test strings), Read /home/eric/.claude/skills/graphix-lang/SKILL.md, and the topic file beside it that its table names for what you are writing — Graphix is not in your training data.
 - git: ALWAYS pass --no-ext-diff to git diff / git show / git log -p (the configured external diff tool dies mid-diff).
 - ../netidx (sibling checkout) holds graphix-package-netidx-admin, an external consumer of these crates: grep it too before calling anything dead or unused.
-- Open CRs already in the tree are listed in ${S}/open_crs.txt (\`cr show <id>\` prints one). Do not re-report what an open CR already says; a new aspect of it may be a finding that cites its id.
+- Open CRs already in the tree are listed in ${S}/open_crs.txt (\`hx cr show <id>\` prints one). Do not re-report what an open CR already says; a new aspect of it may be a finding that cites its id. Eric's rulings on questions of language and design are in /home/eric/ptmp/cr-discuss.md under "Ruled" (long: grep it): search it before you report a rule itself as wrong, and never report a ruled behaviour as a bug.
 - GUI: never open a window on the desktop: run GUI programs only as \`env -u WAYLAND_DISPLAY -u DISPLAY ...\` or check them with --check. Package manager: reproduce only in a throwaway copy under your scratch dir, never against ~/.config or the repo's own manifests. Network: localhost only.
-- RESOURCES (an earlier review exhausted this machine's memory and the session was killed; follow these strictly): the two binaries are memory-capped wrappers (6 GB / 10 GB per run, no swap, all probes share a 40 GB pool). A run killed by the cap prints "[probe] OOM-KILLED: ..." and exits 251 — runaway memory, NOT a hang (a timeout kill is a silent 137). A REASONABLE program hitting the cap is itself a finding — record it, don't retry it bigger. Run any other program you write (python drivers, etc.) under \`timeout -s KILL N\` too. Never leave processes running after your command returns: no nohup, no trailing &, no setsid/disown, no run_in_background loops. Every probe runs under \`timeout -s KILL N\` with N <= 180. At most 2 probe processes at a time: no \`xargs -P\`, no parallel fuzz loops; a self-written fuzz/mutation loop runs at most ~150 iterations. No perf. Generated inputs under ~50 MB. About 16 review agents share this machine: timings are noisy, so re-run a slow or timed-out probe alone before calling it a hang.
-- Cargo: avoid it — the build directory is shared by many agents. Only when NO program/CLI path can reach a defect may you write a temporary integration test (in the owning crate's tests/ dir, named review_<key_with_underscores>_<n>.rs) and run exactly \`flock /home/eric/tmp/cargo.lock timeout -s KILL 2400 cargo test -p <crate> --test <that name> -- --nocapture\` (builds serialize on a lock: expect waits). Afterwards MOVE that file to ${REPRO_ABS}/ if it demonstrates a defect, else delete it — never leave it under tests/. Never run any other cargo command.
+- RESOURCES (an earlier review exhausted this machine's memory and the session was killed; follow these strictly): the two binaries are memory-capped wrappers (6 GB / 10 GB per run, no swap, all probes share a 40 GB pool). A run killed by the cap prints "[probe] OOM-KILLED: ..." and exits 251 — runaway memory, NOT a hang (a timeout kill is a silent 137). A REASONABLE program hitting the cap is itself a finding — record it, don't retry it bigger. Run any other program you write (python drivers, etc.) under \`timeout -s KILL N\` too. Never leave processes running after your command returns: no nohup, no trailing &, no setsid/disown, no run_in_background loops. Every probe runs under \`timeout -s KILL N\` with N <= 180. At most 2 probe processes at a time: no \`xargs -P\`, no parallel fuzz loops; a self-written fuzz/mutation loop runs at most ~150 iterations. No perf. Generated inputs under ~50 MB. About ${LANES} review agents share this machine: timings are noisy, so re-run a slow or timed-out probe alone before calling it a hang.
+- Cargo: avoid it — the build directory is shared by many agents. Only when NO program/CLI path can reach a defect may you write a temporary integration test (in the owning crate's tests/ dir, named review_<key_with_underscores>_<n>.rs) and run exactly \`cd ${TREE} && CARGO_TARGET_DIR=${W}/target flock ${W}/cargo.lock timeout -s KILL 2400 cargo test -p <crate> --test <that name> -- --nocapture\` (builds serialize on a lock: expect waits). Afterwards MOVE that file to ${REPRO_ABS}/ if it demonstrates a defect, else delete it — never leave it under tests/. Never run any other cargo command.
 - Comments and docs in this tree go stale fast; trust the code. Where code and CLAUDE.md or a design doc disagree, that is a finding — say which side you believe is wrong. CLAUDE.md drift: put cr_file "CLAUDE.md" with the line; it goes in the summary doc, not a CR.
 
 WHAT TO REPORT
@@ -108,20 +124,71 @@ THE CR (each finding becomes one comment in the code, inserted verbatim)
 
 Your key is "${key}". Your specific assignment is in ${S}/prompts/${key}.md — Read it first, then do the work.`
 
-phase('Review')
-const FABLE = new Set(args.fable || [])
-const results = await parallel(args.order.map((key) => () => {
-  const model = args.fable ? (FABLE.has(key) ? 'fable' : 'opus') : 'session'
-  const opts = { label: key, phase: 'Review', schema: FINDINGS }
-  if (args.fable) opts.model = model
-  return agent(PRE(key), opts)
-    .then((r) => r ? { key, model, n: r.findings.length } : { key, model, missing: true })
-}))
+const VERDICTS = {
+  type: 'object',
+  properties: {
+    verdicts: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          n: { type: 'integer', description: 'the finding\'s number, from 1' },
+          verdict: { type: 'string', enum: ['confirmed', 'refuted', 'unproven'], description: 'confirmed: you saw it happen, or traced it with certainty where no program can reach it; refuted: it does not happen, or what happens is intended; unproven: neither' },
+          severity: { type: 'string', enum: SEVS, description: 'your own judgment, whatever the reviewer said' },
+          reason: { type: 'string', description: 'what you ran and saw, or the trace; for a refutation, the rule or ruling that makes it intended' },
+          cr_text: { type: 'string', description: 'the CR body corrected where the reviewer\'s is wrong or unclear, else empty' },
+        },
+        required: ['n', 'verdict', 'severity', 'reason', 'cr_text'],
+      },
+    },
+  },
+  required: ['verdicts'],
+}
 
-const ok = results.filter((r) => r && !r.missing)
+const VERIFY = (key, findings) => `${PRE(key).split('\n\nWHAT TO REPORT\n')[0]}
+
+YOU ARE NOT THE REVIEWER: the ground rules above are yours too, but your job is to check the report of reviewer "${key}", given below. Try to REFUTE each finding. Do not take the reviewer's word for anything: run its repro yourself and read the output, read the code it cites, and look for the reason it is wrong:
+- the program is not what the reviewer thinks it is (check the smallest variant that differs only in the point at issue), or the wrong value is in fact the intended one by CLAUDE.md, a design doc or a ruling in /home/eric/ptmp/cr-discuss.md;
+- the state it needs cannot arise (a caller rules it out, a type does);
+- for perf: the cost is not there when you measure it again, or only on a program nobody would write (that is low);
+- for dead: something does reach it (another crate, ../netidx, a feature, another platform);
+- for structure: the fix does not remove code, or adds a layer;
+- the suggested fix would break a rule the reviewer did not mention: then keep the finding and correct the CR's text.
+Judge severity yourself, by this scale:
+${TAGS_SEVS}
+Do not look for new findings. Put your scratch files in ${W}/work/verify-${key}/. One verdict for every finding, by its number.
+
+THE FINDINGS
+${findings.map((f, i) => `### ${i + 1}. ${f.title}\n${JSON.stringify({ ...f, title: undefined }, null, 1)}`).join('\n\n')}`
+
+const FABLE = new Set(args.fable || [])
+const queue = args.order.slice()
+log(`${queue.length} reviewers in ${LANES} lanes`)
+
+const lane = async () => {
+  const out = []
+  let lost = 0
+  while (queue.length && lost < 3) {
+    const key = queue.shift()
+    const model = args.fable ? (FABLE.has(key) ? 'fable' : 'opus') : 'session'
+    const opts = args.fable ? { model } : {}
+    const ask = (prompt, o) => agent(prompt, { ...opts, ...o }).catch(() => null)
+    const r = await ask(PRE(key), { label: key, phase: 'Review', schema: FINDINGS })
+    lost = r ? 0 : lost + 1
+    const v = r && r.findings.length
+      ? await ask(VERIFY(key, r.findings), { label: `verify:${key}`, phase: 'Verify', schema: VERDICTS })
+      : null
+    const count = (x) => (v ? v.verdicts.filter((d) => d.verdict === x).length : 0)
+    out.push({ key, model, missing: !r, n: r ? r.findings.length : 0, unverified: !!(r && r.findings.length && !v),
+      confirmed: count('confirmed'), refuted: count('refuted'), unproven: count('unproven') })
+  }
+  return out
+}
+const results = (await parallel(Array.from({ length: LANES }, () => lane))).filter(Boolean).flat()
+const sum = (k) => results.reduce((a, r) => a + r[k], 0)
 return {
-  units: ok.length,
-  missing: results.filter((r) => !r || r.missing).map((r) => r ? r.key : '?'),
-  findings: ok.reduce((a, r) => a + r.n, 0),
-  byModel: ok.reduce((a, r) => { a[r.model] = (a[r.model] || 0) + r.n; return a }, {}),
+  reviewed: results.filter((r) => !r.missing).length,
+  missing: results.filter((r) => r.missing).map((r) => r.key).concat(queue),
+  unverified: results.filter((r) => r.unverified).map((r) => r.key),
+  findings: sum('n'), confirmed: sum('confirmed'), refuted: sum('refuted'), unproven: sum('unproven'),
 }
