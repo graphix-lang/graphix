@@ -277,6 +277,14 @@ unsafe fn mark_bti(_: *mut u8, _: usize, _: BranchProtection) -> io::Result<()> 
 // 2026-12-12 gemini: Reviewed 2026-12-12: macOS aarch64 MAP_JIT implementation looks
 // sound by reading, but cfg(all(target_os = "macos", target_arch = "aarch64")) remains
 // uncompiled and unpinned until tested on Apple Silicon (katana).
+// 2026-12-26 claude: The macOS path compiles: on washu-chan `cargo check --target
+// aarch64-apple-darwin -p graphix-compiler --tests` is clean at 6a73bd0a0 (psm needs
+// clang as its assembler: CC_aarch64_apple_darwin=clang, SDKROOT=/). katana's soaks run
+// Linux, so they cover the AArch64 code generation and the Linux arena, not this module.
+// Still owed: the run. Eric will boot katana into macOS before release (2026-12-26). It
+// needs one run of a fused program from a binary signed with the hardened runtime and
+// com.apple.security.cs.allow-jit, the case this CR is about; an unsigned build does not
+// exercise it.
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod os {
