@@ -1575,3 +1575,34 @@ run!(
     prints(r#"[i64:1, "s"]"#);
     FuseExpect::Jit
 );
+
+run!(
+    seqq_mono_capture_note_names_written_var,
+    r#"{
+    let go = 0;
+    let mut k = 3;
+    seqq go { let f = |x| { let j = k; x + x }; (f(1), f(1.5)) }
+}"#,
+    refused("`f` was not generalized because it captures `k` whose type is not yet decided: annotate `k` where it is bound");
+    FuseExpect::None
+);
+
+run!(
+    seq_mono_capture_mutable_trigger_note_names_written_var,
+    r#"{
+    let mut go = 0;
+    seq go { let f = |x| { let j = go; x + x }; (f(1), f(1.5)) }
+}"#,
+    refused("`f` was not generalized because it captures `go` whose type is not yet decided: annotate `go` where it is bound");
+    FuseExpect::None
+);
+
+run!(
+    seq_let_mut_trigger_mono_capture_note_names_written_var,
+    r#"{
+    let go = 0;
+    seq let mut g = go { let f = |x| { let j = g; x + x }; (f(1), f(1.5)) }
+}"#,
+    refused("`f` was not generalized because it captures `g` whose type is not yet decided: annotate `g` where it is bound");
+    FuseExpect::None
+);

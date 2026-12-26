@@ -767,7 +767,6 @@ impl Bind {
                     && super::lambda::has_declared_tvar(&self.typ, level));
                 if explicit_generic {
                     let cap = solving(|s| s.mono_capture_cap(cap_id)).unwrap_or(cap);
-                    let cap = super::exprs::display_bind_name(&cap);
                     bailat!(
                         self.spec,
                         "a generic function cannot capture `{cap}` whose type is not yet \
