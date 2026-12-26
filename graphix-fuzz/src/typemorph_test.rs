@@ -577,3 +577,28 @@ fn let_mut_skipped_by_inline_and_preserved_by_transforms() {
     };
     assert!(crate::mustreject::writes(exprs, "s"), "writes() must peel place roots");
 }
+
+#[test]
+fn let_extract_skips_wrapped_and_aliased_param_type_reads() {
+    for body in [
+        r#"{ let a = ["a"]; array::map(a, |s| |x| { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (x); tm_g(0) }; tm_f(0) }$) }"#,
+        r#"{ let a = ["a"]; array::map(a, |s| |x| { let y = x; y$ }) }"#,
+        r#"{ let a = ["a"]; array::map(a, |s| { let y = s; |x: i64| y$ }) }"#,
+        r#"{ let a = ["a"]; array::map(a, |s| |x| { let tm_f = |tm_a: i64| x; tm_f(0) }.a) }"#,
+        r#"{ let a = ["a"]; array::map(a, |s| |x| *({ let tm_f = |tm_a: i64| x; tm_f(0) })) }"#,
+    ] {
+        let (ps, noparse) = probes(body, 16);
+        assert_eq!(noparse, 0, "{body}");
+        assert!(
+            ps.iter().all(|p| p.kind != TmKind::LetExtract),
+            "let-extract must skip callback reading wrapped/aliased untyped param: {body}"
+        );
+    }
+    let shadowed = r#"{ let a = ["a"]; array::map(a, |x| |x: [i64, null]| x$) }"#;
+    let (ps, noparse) = probes(shadowed, 16);
+    assert_eq!(noparse, 0);
+    assert!(
+        ps.iter().any(|p| p.kind == TmKind::LetExtract),
+        "annotated inner parameter shadowing outer untyped parameter stays extractable"
+    );
+}
