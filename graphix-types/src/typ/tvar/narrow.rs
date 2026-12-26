@@ -43,7 +43,11 @@ pub struct OpenOverAny(pub ArcStr);
 
 impl fmt::Display for OpenOverAny {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "the type '{} is not decided over Any", ShortName(&self.0))
+        let name = match super::generated(&self.0) {
+            true => "_1",
+            false => &self.0,
+        };
+        write!(f, "the type '{} is not decided over Any", ShortName(name))
     }
 }
 

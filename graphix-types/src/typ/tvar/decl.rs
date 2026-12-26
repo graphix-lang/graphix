@@ -576,6 +576,8 @@ struct Shown {
     reserved: bool,
     /// Counter for per-message numbering of generated cells (`_1`, `_2`, ...).
     gen_next: u32,
+    /// Whether any table or counter has been written since the last clear.
+    dirty: bool,
 }
 
 impl Shown {
@@ -583,6 +585,7 @@ impl Shown {
     const KEPT: usize = 64;
 
     fn show(&mut self, addr: usize, name: ArcStr) {
+        self.dirty = true;
         self.taken.insert(name.clone());
         self.used.insert(name.clone());
         self.names.insert(addr, name);
@@ -602,6 +605,7 @@ impl Shown {
                 return;
             }
             self.reserved = true;
+            self.dirty = true;
             let mut vars: SmallVec<[(DeclaredVar, usize); 4]> = SmallVec::new();
             d.for_each(|v| {
                 if v.unwritten() || v.generated() {
@@ -645,6 +649,7 @@ impl Shown {
 
     /// Next per-message generated name (`_1`, `_2`, ...), skipping any taken.
     fn next_generated(&mut self) -> ArcStr {
+        self.dirty = true;
         loop {
             self.gen_next += 1;
             let name = ArcStr::from(format_compact!("_{}", self.gen_next).as_str());
@@ -678,6 +683,9 @@ impl Shown {
     }
 
     fn clear(&mut self) {
+        if !self.dirty {
+            return;
+        }
         if self.names.capacity() > Self::KEPT
             || self.held.capacity() > Self::KEPT
             || self.used.capacity() > Self::KEPT
@@ -694,6 +702,7 @@ impl Shown {
             self.unwalked.clear();
             self.reserved = false;
             self.gen_next = 0;
+            self.dirty = false;
         }
     }
 }
@@ -714,38 +723,42 @@ impl Drop for Message {
     fn drop(&mut self) {
         let depth = MESSAGE_DEPTH.get() - 1;
         MESSAGE_DEPTH.set(depth);
-        if depth == 0 {
+        if depth == 0 && PRINT_DEPTH.get() == 0 {
             SHOWN.with_borrow_mut(|s| s.clear())
         }
     }
 }
 
-/// A type being printed as its cells stand ([`crate::print_standing`]).
+/// A type being printed: keeps generated variable names numbered `_1`,
+/// `_2`, ... across the printed type (or enclosing [`Message`]), and under
+/// [`crate::print_standing`] reserves declared names for their own cells.
 pub(in crate::typ) struct Printing;
 
 impl Printing {
     /// `top` is the type being printed where no print encloses this one,
-    /// walked for the names it holds only when a name numbers apart.
-    pub(in crate::typ) fn enter(top: impl FnOnce() -> Type) -> Option<Self> {
-        if !crate::print_standing() {
-            return None;
-        }
+    /// evaluated only under [`crate::print_standing`].
+    pub(in crate::typ) fn enter(top: impl FnOnce() -> Type) -> Self {
         let depth = PRINT_DEPTH.get();
-        if depth == 0 {
+        if depth == 0 && crate::print_standing() {
             let top = top();
             SHOWN.with_borrow_mut(|s| {
                 s.reserve_declared(&top);
                 s.unwalked.push(top);
+                s.dirty = true;
             })
         }
         PRINT_DEPTH.set(depth + 1);
-        Some(Printing)
+        Printing
     }
 }
 
 impl Drop for Printing {
     fn drop(&mut self) {
-        PRINT_DEPTH.set(PRINT_DEPTH.get() - 1)
+        let depth = PRINT_DEPTH.get() - 1;
+        PRINT_DEPTH.set(depth);
+        if depth == 0 && MESSAGE_DEPTH.get() == 0 {
+            SHOWN.with_borrow_mut(|s| s.clear())
+        }
     }
 }
 
@@ -865,21 +878,38 @@ impl fmt::Display for UndeclaredBound {
     }
 }
 
-pub(in crate::typ) fn printed_rigid_name(r: &RigidRef) -> ArcStr {
-    if !crate::print_standing() || PRINT_DEPTH.get() == 0 {
-        return r.name().clone();
+fn printed_var_name(
+    addr: usize,
+    raw_name: &ArcStr,
+    is_generated: bool,
+    is_unwritten: bool,
+    declared_key: impl FnOnce() -> usize,
+) -> ArcStr {
+    let standing = crate::print_standing();
+    if !standing && !is_generated {
+        return raw_name.clone();
     }
-    let addr = r.slot_addr();
+    if PRINT_DEPTH.get() == 0 && MESSAGE_DEPTH.get() == 0 {
+        return match is_generated {
+            true => arcstr::literal!("_1"),
+            false => raw_name.clone(),
+        };
+    }
     SHOWN.with_borrow_mut(|s| match s.names.get(&addr) {
         Some(name) => name.clone(),
-        None if r.unwritten() => r.name().clone(),
+        None if is_unwritten => raw_name.clone(),
         None => {
-            let name = match s.declared.get(&addr) {
-                Some(name) => name.clone(),
-                None => match r.generated() {
-                    true => s.next_generated(),
-                    false => s.free_name(r.name()),
-                },
+            let name = if !standing {
+                s.next_generated()
+            } else {
+                let end = declared_key();
+                match s.declared.get(&end) {
+                    Some(name) => name.clone(),
+                    None => match is_generated {
+                        true => s.next_generated(),
+                        false => s.free_name(raw_name),
+                    },
+                }
             };
             s.show(addr, name.clone());
             name
@@ -887,26 +917,14 @@ pub(in crate::typ) fn printed_rigid_name(r: &RigidRef) -> ArcStr {
     })
 }
 
+pub(in crate::typ) fn printed_rigid_name(r: &RigidRef) -> ArcStr {
+    let addr = r.slot_addr();
+    printed_var_name(addr, r.name(), r.generated(), r.unwritten(), || addr)
+}
+
 pub(in crate::typ) fn printed_scheme_name(sr: &SchemeRef) -> ArcStr {
-    if !crate::print_standing() || PRINT_DEPTH.get() == 0 {
-        return sr.name().clone();
-    }
     let addr = sr.slot_addr();
-    SHOWN.with_borrow_mut(|s| match s.names.get(&addr) {
-        Some(name) => name.clone(),
-        None if sr.unwritten() => sr.name().clone(),
-        None => {
-            let name = match s.declared.get(&addr) {
-                Some(name) => name.clone(),
-                None => match sr.generated() {
-                    true => s.next_generated(),
-                    false => s.free_name(sr.name()),
-                },
-            };
-            s.show(addr, name.clone());
-            name
-        }
-    })
+    printed_var_name(addr, sr.name(), sr.generated(), sr.unwritten(), || addr)
 }
 
 pub(in crate::typ) fn fmt_scheme(
@@ -1024,25 +1042,8 @@ pub(in crate::typ) fn fmt_rigid(r: &RigidRef, f: &mut fmt::Formatter<'_>) -> fmt
 /// cell under it, then numbered apart, so two instances' cells of one
 /// declared or inferred variable read as two.
 pub(in crate::typ) fn printed_name(tv: &TVar) -> ArcStr {
-    if !crate::print_standing() || PRINT_DEPTH.get() == 0 {
-        return tv.name.clone();
-    }
-    let addr = tv.cell_addr();
-    SHOWN.with_borrow_mut(|s| match s.names.get(&addr) {
-        Some(name) => name.clone(),
-        None if tv.unwritten() => tv.name.clone(),
-        None => {
-            let end = tv.stands_for();
-            let name = match s.declared.get(&end) {
-                Some(name) => name.clone(),
-                None => match tv.generated() {
-                    true => s.next_generated(),
-                    false => s.free_name(&tv.name),
-                },
-            };
-            s.show(addr, name.clone());
-            name
-        }
+    printed_var_name(tv.cell_addr(), &tv.name, tv.generated(), tv.unwritten(), || {
+        tv.stands_for()
     })
 }
 
@@ -1066,6 +1067,7 @@ pub(super) fn prints_held(tv: &TVar) -> bool {
         }
         let held = tv.generated();
         if held {
+            s.dirty = true;
             s.held.insert(addr);
         }
         held
@@ -1087,10 +1089,8 @@ impl Drop for Listed {
 /// being printed shows another cell under, where cells print as they
 /// stand ([`crate::print_standing`]).
 pub(in crate::typ) fn quantifiers_apart<R>(ft: &FnType, f: impl FnOnce() -> R) -> R {
-    let Some(_printing) = Printing::enter(|| Type::Fn(TypArc::new(ft.clone()))) else {
-        return f();
-    };
-    if ft.quantifiers.is_empty() {
+    let _printing = Printing::enter(|| Type::Fn(TypArc::new(ft.clone())));
+    if !crate::print_standing() || ft.quantifiers.is_empty() {
         return f();
     }
     let mut own: SmallVec<[(ArcStr, usize); 2]> = SmallVec::new();
@@ -1120,9 +1120,12 @@ pub(in crate::typ) fn quantifiers_apart<R>(ft: &FnType, f: impl FnOnce() -> R) -
             if s.names.contains_key(&addr) {
                 return;
             }
-            let name = match alone && !s.taken.contains(&q) {
-                true => q,
-                false => s.numbered_apart(&q),
+            let name = if generated(&q) {
+                s.next_generated()
+            } else if alone && !s.taken.contains(&q) {
+                q
+            } else {
+                s.numbered_apart(&q)
             };
             s.show(addr, name);
             listed.0.push(addr)

@@ -347,14 +347,17 @@ fn unmet_bound_note(env: &Env, types: &[&Type]) -> Option<CompactString> {
             .cell_lower()
             .into_iter()
             .find(|l| !cell_admits(tv, env, l).unwrap_or(true))?;
-        let within = format_with_flags(PrintFlag::ReplacePrims, || {
-            let mut s = CompactString::default();
-            for (i, c) in tv.cell_above().iter().enumerate() {
-                s.push_str(if i == 0 { "" } else { " & " });
-                s.push_str(&format_compact!("{c}"));
-            }
-            s
-        });
+        let within = format_with_flags(
+            PrintFlag::ReplacePrims | PrintFlag::StandingHeaders,
+            || {
+                let mut s = CompactString::default();
+                for (i, c) in tv.cell_above().iter().enumerate() {
+                    s.push_str(if i == 0 { "" } else { " & " });
+                    s.push_str(&format_compact!("{c}"));
+                }
+                s
+            },
+        );
         let lower =
             format_with_flags(PrintFlag::DerefTVars | PrintFlag::ReplacePrims, || {
                 format_compact!("{lower}")

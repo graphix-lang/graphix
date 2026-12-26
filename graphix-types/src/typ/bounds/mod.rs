@@ -17,7 +17,7 @@ use crate::{
         tvar::{
             CellScope, ForeignWrite, InferCell, Level, ShortName,
             arena::{self, FrameGuard},
-            bind_epoch,
+            bind_epoch, printed_rigid_name,
         },
     },
 };
@@ -2355,7 +2355,7 @@ pub struct SealedSink {
 impl SealedSink {
     /// The declared variable's written name (e.g. `'a`).
     pub fn var_name(&self) -> CompactString {
-        format_compact!("'{}", ShortName(self.var.name()))
+        format_compact!("'{}", printed_rigid_name(&self.var))
     }
 }
 

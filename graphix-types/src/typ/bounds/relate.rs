@@ -23,7 +23,7 @@ use crate::{
             WALK_PAIRS, fn_strictly_identical, strictly_identical, union_identical,
         },
         sub::{self, FnPolicy, SubErr, SubMode, SubResult},
-        tvar::{AtLevel, Fresh, Level, ShortName},
+        tvar::{AtLevel, Fresh, Level, Message, ShortName, printed_rigid_name},
     },
 };
 use ahash::{AHashMap, AHashSet, AHasher};
@@ -1375,7 +1375,7 @@ impl Solving {
                                     format_compact!(
                                         "the implementation requires '{}: {joined}, \
                                          which the signature does not declare",
-                                        ShortName(v.name())
+                                        printed_rigid_name(v)
                                     )
                                 },
                             );
@@ -1437,6 +1437,7 @@ impl Solving {
         match lower.iter().any(beside) {
             false => Ok(()),
             true => {
+                let _msg = Message::enter();
                 let mut members: SmallVec<[CompactString; 2]> = SmallVec::new();
                 for t in lower.iter().filter(|t| !matches!(shallow(t), Type::Bottom)) {
                     let t = format_compact!("{}", deep(t));
@@ -1449,7 +1450,7 @@ impl Solving {
                     "[{}] must be one type, but the declared variable '{} may differ from \
                      its other members",
                     members.join(", "),
-                    ShortName(v.name())
+                    printed_rigid_name(&v)
                 )
             }
         }
@@ -1924,7 +1925,8 @@ impl SubMode for Solving {
                     return Ok(());
                 }
             }
-            let name = ShortName(v.name());
+            let _msg = Message::enter();
+            let name = printed_rigid_name(v);
             return Err(match self.sealed {
                 true => anyhow!(
                     "the implementation requires '{name}: {b}, which the signature \
@@ -1946,10 +1948,11 @@ impl SubMode for Solving {
                 compared_vars(env, a, bound, false, &mut reached);
                 for v in reached.iter() {
                     if !v.conjunct_implies(env, &b)? {
+                        let _msg = Message::enter();
                         return Err(anyhow!(
                             "the implementation requires '{}: {b}, which the \
                              signature does not declare",
-                            ShortName(v.name())
+                            printed_rigid_name(v)
                         )
                         .into());
                     }
@@ -2011,7 +2014,10 @@ impl SubMode for Solving {
                 Told::over(why, &format_compact!("{a} does not implement {b}"))
             }
             Some(why) => why,
-            None => anyhow!("{a} does not implement {b}"),
+            None => {
+                let _msg = Message::enter();
+                anyhow!("{a} does not implement {b}")
+            }
         }
         .into())
     }
@@ -2220,6 +2226,7 @@ impl SubMode for Solving {
                 }
                 let (b, a) = (at_lower_bound(b), at_lower_bound(a));
                 let err = TypeMismatch::beyond_bound(env, &b, &a).unwrap_or_else(|| {
+                    let _msg = Message::enter();
                     anyhow!(
                         "type mismatch {} does not contain {}",
                         crate::typ::print::BriefAsIs(&b),

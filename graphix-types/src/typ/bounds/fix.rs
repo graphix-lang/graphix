@@ -18,7 +18,7 @@ use crate::{
         Bound, CoreTrait, Open, PinnedKeySet, PinnedNodeSet, RigidGroup, RigidId,
         RigidRef, TVar, Type, TypeDefId,
         setops::strictly_identical,
-        tvar::{Level, ShortName},
+        tvar::{Level, Message, ShortName, printed_name, printed_rigid_name},
     },
 };
 use ahash::{AHashMap, AHashSet};
@@ -153,43 +153,46 @@ pub(super) fn refuse_bottom_type_directed_with_role(
 ) -> Result<()> {
     for p in v.cell_above().iter() {
         match p {
-            Type::Bound(Bound::Concrete) if made => match role {
-                Some(CallRole::UserResult) => bail!(
-                    "the type '{} must be known here, an operation reads it to \
-                     know what to make: annotate where its result goes (the binding \
-                     taking this call's result or the function's return type)",
-                    ShortName(&v.name)
-                ),
-                _ => bail!(
-                    "the type '{} must be known here, an operation reads it to \
-                     know what to make: annotate where its result goes",
-                    ShortName(&v.name)
-                ),
-            },
-            Type::Bound(Bound::Concrete) => match role {
-                Some(CallRole::Param(param)) => bail!(
-                    "the type '{} must be known here, a type-directed operation \
-                     reads it: annotate it (parameter {param})",
-                    ShortName(&v.name)
-                ),
-                _ => bail!(
-                    "the type '{} must be known here, a type-directed operation \
-                     reads it: annotate it",
-                    ShortName(&v.name)
-                ),
-            },
-            Type::Bound(Bound::Function) => match role {
-                Some(CallRole::Param(param)) => bail!(
-                    "the type '{} must be a function here, an operation reads \
-                     its signature: annotate it (parameter {param})",
-                    ShortName(&v.name)
-                ),
-                _ => bail!(
-                    "the type '{} must be a function here, an operation reads \
-                     its signature: annotate it",
-                    ShortName(&v.name)
-                ),
-            },
+            Type::Bound(Bound::Concrete) if made => {
+                let name = printed_name(v);
+                match role {
+                    Some(CallRole::UserResult) => bail!(
+                        "the type '{name} must be known here, an operation reads it to \
+                         know what to make: annotate where its result goes (the binding \
+                         taking this call's result or the function's return type)"
+                    ),
+                    _ => bail!(
+                        "the type '{name} must be known here, an operation reads it to \
+                         know what to make: annotate where its result goes"
+                    ),
+                }
+            }
+            Type::Bound(Bound::Concrete) => {
+                let name = printed_name(v);
+                match role {
+                    Some(CallRole::Param(param)) => bail!(
+                        "the type '{name} must be known here, a type-directed operation \
+                         reads it: annotate it (parameter {param})"
+                    ),
+                    _ => bail!(
+                        "the type '{name} must be known here, a type-directed operation \
+                         reads it: annotate it"
+                    ),
+                }
+            }
+            Type::Bound(Bound::Function) => {
+                let name = printed_name(v);
+                match role {
+                    Some(CallRole::Param(param)) => bail!(
+                        "the type '{name} must be a function here, an operation reads \
+                         its signature: annotate it (parameter {param})"
+                    ),
+                    _ => bail!(
+                        "the type '{name} must be a function here, an operation reads \
+                         its signature: annotate it"
+                    ),
+                }
+            }
             _ => (),
         }
     }
@@ -367,6 +370,7 @@ pub fn lookup_key_compared(env: &Env, map: &Type, key: &Type) -> Result<()> {
 
 /// The refusal of a comparison neither of whose operands holds the other.
 pub(super) fn incomparable(a: &Type, b: &Type, ordered: bool) -> anyhow::Error {
+    let _msg = Message::enter();
     match ordered {
         true => anyhow!(
             "cannot order {a} against {b}: neither type holds the other, so the answer \
@@ -582,6 +586,7 @@ fn decided_before(
     if takers.is_empty() {
         return e;
     }
+    let _msg = Message::enter();
     let mut was: LPooled<String> = LPooled::take();
     for (i, v) in takers.iter().enumerate() {
         let t = v.binding().map(|t| deep(&t)).unwrap_or(Type::Bottom);
@@ -837,6 +842,7 @@ impl Solving {
                 && avs.iter().chain(bvs.iter()).all(|v| self.fixable(&held, v, min))
                 && !fed_by(&fed, (Pending::Held, i), &avs)
             {
+                let _msg = Message::enter();
                 bail!(
                     "{a} could go to more than one member of the union {b}, and nothing \
                      has decided which"
@@ -1533,6 +1539,7 @@ impl Solving {
                         .chain(open_cells(b))
                         .all(|v| self.fixable(&held, &v, min))
                 {
+                    let _msg = Message::enter();
                     bail!(
                         "{a} could go to more than one member of the union {b}, and \
                          nothing has decided which"
@@ -1929,7 +1936,8 @@ impl Solving {
                 return Ok(());
             }
             if !v.conjunct_implies(env, b)? {
-                let name = ShortName(v.name());
+                let _msg = Message::enter();
+                let name = printed_rigid_name(v);
                 match self.sealed {
                     true => bail!(
                         "the implementation requires '{name}: {b}, which the signature \
@@ -2031,7 +2039,8 @@ impl Solving {
             if !r.declared_here() {
                 for p in needs.iter() {
                     if !r.conjunct_implies(env, p)? {
-                        let rname = ShortName(r.name());
+                        let _msg = Message::enter();
+                        let rname = printed_rigid_name(r);
                         match self.sealed {
                             true => bail!(
                                 "the implementation requires '{rname}: {p}, which the \

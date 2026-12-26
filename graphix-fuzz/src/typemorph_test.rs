@@ -586,6 +586,13 @@ fn let_extract_skips_wrapped_and_aliased_param_type_reads() {
         r#"{ let a = ["a"]; array::map(a, |s| { let y = s; |x: i64| y$ }) }"#,
         r#"{ let a = ["a"]; array::map(a, |s| |x| { let tm_f = |tm_a: i64| x; tm_f(0) }.a) }"#,
         r#"{ let a = ["a"]; array::map(a, |s| |x| *({ let tm_f = |tm_a: i64| x; tm_f(0) })) }"#,
+        r#"{ let a = ["a"]; array::map(a, |s| |x| { let g = |q: i64| x; g(0)$ }) }"#,
+        r#"{ let a = ["a"]; array::map(a, |s| |x| { let t = (x, 1); t.0$ }) }"#,
+        r#"{ let a = ["a"]; array::map(a, |s| |x| { let t = {v: x}; t.v$ }) }"#,
+        r#"{ let a = ["a"]; array::map(a, |s| |x| { let t = [x]; t[0]$$ }) }"#,
+        r#"{ let a = ["a"]; array::map(a, |s| |x| { let g = |q: i64| (q, x); g(0).1$ }) }"#,
+        r#"{ let a = ["a"]; array::map(a, |s| |x| { let t = (x, 1); let u = t.0; u$ }) }"#,
+        r#"{ let a = ["a"]; array::map(a, |s| |x| { let (u, _) = (x, 1); u$ }) }"#,
     ] {
         let (ps, noparse) = probes(body, 16);
         assert_eq!(noparse, 0, "{body}");
@@ -594,11 +601,16 @@ fn let_extract_skips_wrapped_and_aliased_param_type_reads() {
             "let-extract must skip callback reading wrapped/aliased untyped param: {body}"
         );
     }
-    let shadowed = r#"{ let a = ["a"]; array::map(a, |x| |x: [i64, null]| x$) }"#;
-    let (ps, noparse) = probes(shadowed, 16);
-    assert_eq!(noparse, 0);
-    assert!(
-        ps.iter().any(|p| p.kind == TmKind::LetExtract),
-        "annotated inner parameter shadowing outer untyped parameter stays extractable"
-    );
+    for extractable in [
+        r#"{ let a = ["a"]; array::map(a, |x| |x: [i64, null]| x$) }"#,
+        r#"{ let a = [1]; array::map(a, |x| { let t = (x, 1); t.0 + 1 }) }"#,
+        r#"{ let a = [1]; array::map(a, |x| { let g = |q: i64| x; g(0) + 1 }) }"#,
+    ] {
+        let (ps, noparse) = probes(extractable, 16);
+        assert_eq!(noparse, 0, "{extractable}");
+        assert!(
+            ps.iter().any(|p| p.kind == TmKind::LetExtract),
+            "callback stays extractable: {extractable}"
+        );
+    }
 }

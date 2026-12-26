@@ -11,7 +11,7 @@ use crate::{
         FnArgKind, FnArgType, FnType, Mutability, PinnedNodeSet, PrintFlag, TVar, Type,
         TypeDefId,
         setops::strictly_identical,
-        tvar::{AtLevel, Level, ShortName},
+        tvar::{AtLevel, Level, printed_rigid_name},
     },
 };
 use ahash::AHashSet;
@@ -828,7 +828,7 @@ impl Solving {
                 bail!(
                     "cannot take a mutable reference to a part of '{}: its upper bound \
                      is covariant and a caller may pass a narrower subtype",
-                    ShortName(v.name())
+                    printed_rigid_name(v)
                 )
             }
             (Type::Rigid(v), _) => {

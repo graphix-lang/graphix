@@ -1087,11 +1087,11 @@ impl TypeRef {
             if r.declared_here() {
                 bail!("{}", r.undeclared_bound(env, &[bound]))
             }
+            let _msg = tvar::Message::enter();
+            let name = tvar::printed_rigid_name(r);
             bail!(
-                "the body needs '{} within {bound}, which the signature does not \
-                 declare: add {bound} to the bound of '{}'",
-                tvar::ShortName(r.name()),
-                tvar::ShortName(r.name()),
+                "the body needs '{name} within {bound}, which the signature does not \
+                 declare: add {bound} to the bound of '{name}"
             )
         };
         for ((_, bound), arg) in def.params.iter().zip(self.params.iter()) {
@@ -1275,11 +1275,11 @@ impl TypeRef {
             if r.declared_here() {
                 bail!("{}", r.undeclared_bound(env, &[bound]))
             }
+            let _msg = tvar::Message::enter();
+            let name = tvar::printed_rigid_name(r);
             bail!(
-                "the body needs '{} within {bound}, which the signature does not \
-                 declare: add {bound} to the bound of '{}'",
-                tvar::ShortName(r.name()),
-                tvar::ShortName(r.name()),
+                "the body needs '{name} within {bound}, which the signature does not \
+                 declare: add {bound} to the bound of '{name}"
             )
         };
         let check_scheme = |sr: &SchemeRef, bound: &Type| -> Result<()> {
@@ -1289,11 +1289,11 @@ impl TypeRef {
             if sr.conjunct_implies(env, bound)? {
                 return Ok(());
             }
+            let _msg = tvar::Message::enter();
+            let name = tvar::printed_scheme_name(sr);
             bail!(
-                "the body needs '{} within {bound}, which the signature does not \
-                 declare: add {bound} to the bound of '{}'",
-                tvar::ShortName(sr.name()),
-                tvar::ShortName(sr.name()),
+                "the body needs '{name} within {bound}, which the signature does not \
+                 declare: add {bound} to the bound of '{name}"
             )
         };
         for ((_, bound), arg) in def.params.iter().zip(self.params.iter()) {

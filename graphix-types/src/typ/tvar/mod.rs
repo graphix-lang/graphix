@@ -1218,12 +1218,14 @@ impl TVar {
         }
         match self.conjunct_implies(env, &c)? {
             true => Ok(()),
-            false => bail!(
-                "the body needs '{} within {c}, which the signature does not declare: \
-                 add {c} to the bound of '{}'",
-                ShortName(&self.name),
-                ShortName(&self.name)
-            ),
+            false => {
+                let _msg = Message::enter();
+                let name = printed_name(self);
+                bail!(
+                    "the body needs '{name} within {c}, which the signature does not \
+                     declare: add {c} to the bound of '{name}"
+                )
+            }
         }
     }
 

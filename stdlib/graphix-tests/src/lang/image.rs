@@ -767,6 +767,26 @@ async fn a_restored_catch_stays_sealed() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn dynamic_load_error_numbers_generated_tvars_identically_cold_and_warm()
+-> Result<()> {
+    let program = r#"{
+        let status = mod foo dynamic {
+            sig { use core; val a: i64; val w: i64 };
+            source """
+                let a = 1;
+                let w = { catch(e: Error<`A>) e; error(`B)?; 1 }
+            """
+        };
+        select status { error as e => "[e]", null as _ => "ok" }
+    }"#;
+    let ((_, cold), (_, warm)) = cold_and_warm(program).await?;
+    let msg = format!("{}", cold.last().expect("the module refused its body"));
+    assert!(msg.contains("`A does not contain ErrChain<'_1>"), "{msg}");
+    assert_eq!(cold, warm);
+    Ok(())
+}
+
 /// `#[parallel]` and `#[serial]` restore with the program, on an
 /// expression, a `let` and a definition alike.
 #[tokio::test]

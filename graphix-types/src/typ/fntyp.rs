@@ -2276,6 +2276,7 @@ impl FnType {
 
     pub fn check_contains(&self, env: &Env, other: &Self) -> Result<()> {
         if !self.contains(env, other)? {
+            let _msg = tvar::Message::enter();
             bail!("Fn type mismatch {self} does not contain {other}")
         }
         Ok(())

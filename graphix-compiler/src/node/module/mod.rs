@@ -1179,15 +1179,6 @@ impl Update for Module {
                     match res {
                         Err(e) => {
                             self.put_back(set_aside);
-                            // CR claude for claude: [bug/low] The checker's own variable numbers reach the
-                            // program here: the message a refused load hands it as `DynamicLoadError` says
-                            // `ErrChain<'_9643>` on a cold start and `ErrChain<'_8>` from the image, so one
-                            // program computes two strings, and any earlier compile that makes one more
-                            // variable changes it again. A program that shows, stores or compares the error
-                            // sees it, and so would a cold against warm run of the fuzzer. Number the
-                            // generated variables a message prints from 1 in the order they print, or leave
-                            // the number out.
-                            // probe: design/review-2026-12-21/repro/rev1221v-01.gx, run twice (rev1221v-01)
                             failed = Some(errf!(ERR_TAG, "compile error {e:?}"))
                         }
                         Ok(()) => {

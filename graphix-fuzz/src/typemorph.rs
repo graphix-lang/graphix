@@ -870,21 +870,14 @@ pub(crate) fn open_value(e: &Expr) -> bool {
 /// in the body is held to the same: under a `let` its parameters are the
 /// scheme's, where one written in place takes what its uses give it.
 fn reads_param_type(l: &LambdaExpr) -> bool {
-    reads_param_type_in(l, &HashSet::new())
+    reads_param_type_in(l, &HashSet::new(), &HashSet::new())
 }
 
-// CR claude for claude: [test-gap/low] The walk follows an untyped parameter
-// through a chain of names only, so the dec25a finding passes and its near
-// neighbours are still false alarms: the parameter read inside a local function
-// (`{ let g = |q: i64| x; g(0)$ }`), or put in a tuple, a struct or an array and
-// taken out again. Five of the six variants I tried are reported as TYPEFLIPs. The
-// block wrappers the generator already makes give the first of them, so a soak can
-// report it. All five are refused by the one message, "the type of the operand of ?
-// or $ is not known here": taking that refusal of a let-extract mutant as the rule's
-// own, as `rev1221j-05` did for must-reject, would cover them without another walk
-// (not tried; it gives up let-extract's sight of a wrong refusal by that message).
-// probe: design/review-2026-12-21/repro/rev1221v-02.sh (rev1221v-02)
-fn reads_param_type_in<'a>(l: &'a LambdaExpr, outer: &HashSet<&'a str>) -> bool {
+fn reads_param_type_in<'a>(
+    l: &'a LambdaExpr,
+    outer_direct: &HashSet<&'a str>,
+    outer_holds: &HashSet<&'a str>,
+) -> bool {
     use std::borrow::Borrow;
     fn bare_name(p: &ModPath) -> Option<&str> {
         let s: &str = p.borrow();
@@ -908,84 +901,111 @@ fn reads_param_type_in<'a>(l: &'a LambdaExpr, outer: &HashSet<&'a str>) -> bool 
                 | ExprKind::ByRef(..)
         )
     }
-    fn mentions(e: &Expr, untyped: &HashSet<&str>) -> bool {
+    fn mentions(e: &Expr, names: &HashSet<&str>) -> bool {
         e.fold(false, &mut |found, n| {
             found
                 || matches!(
                     &n.kind,
                     ExprKind::Ref { name }
-                        if bare_name(name).is_some_and(|s| untyped.contains(s))
+                        if bare_name(name).is_some_and(|s| names.contains(s))
                 )
         })
     }
-    fn walk<'a>(e: &'a Expr, untyped: &mut HashSet<&'a str>) -> bool {
+    /// Whether `e` can evaluate to a value whose outer shape is unknown
+    /// because of an untyped parameter: a direct ref to an untyped binding, or
+    /// any non-`known_shape` expression (projection, index, call, etc.)
+    /// mentioning a binding that carries one.
+    fn unknown_from_param(
+        e: &Expr,
+        direct: &HashSet<&str>,
+        holds: &HashSet<&str>,
+    ) -> bool {
+        let e = unparen(e);
+        if let ExprKind::Ref { name } = &e.kind {
+            return bare_name(name).is_some_and(|s| direct.contains(s));
+        }
+        !known_shape(e) && mentions(e, holds)
+    }
+    fn walk<'a>(
+        e: &'a Expr,
+        direct: &mut HashSet<&'a str>,
+        holds: &mut HashSet<&'a str>,
+    ) -> bool {
         match &e.kind {
             ExprKind::Block { exprs } => {
-                let mut local = untyped.clone();
-                exprs.iter().any(|s| walk(s, &mut local))
+                let mut local_direct = direct.clone();
+                let mut local_holds = holds.clone();
+                exprs.iter().any(|s| walk(s, &mut local_direct, &mut local_holds))
             }
             ExprKind::Bind(b) => {
-                if b.typ.as_ref().is_some_and(composite) && mentions(&b.value, untyped) {
+                if b.typ.as_ref().is_some_and(composite) && mentions(&b.value, holds) {
                     return true;
                 }
-                if walk(&b.value, untyped) {
+                if walk(&b.value, direct, holds) {
                     return true;
                 }
-                let carries = b.typ.is_none()
-                    && direct_lambda(&b.value).is_none()
-                    && !known_shape(&b.value)
-                    && mentions(&b.value, untyped);
+                let single = matches!(b.pattern, StructurePattern::Bind(_));
+                let rhs_mentions = mentions(&b.value, holds);
+                let is_direct = b.typ.is_none()
+                    && (unknown_from_param(&b.value, direct, holds)
+                        || (!single && rhs_mentions));
+                let is_holds = b.typ.is_none() && (is_direct || rhs_mentions);
                 b.pattern.with_names(&mut |n| {
-                    if carries {
-                        untyped.insert(n.as_str());
+                    if is_direct {
+                        direct.insert(n.as_str());
                     } else {
-                        untyped.remove(n.as_str());
+                        direct.remove(n.as_str());
+                    }
+                    if is_holds {
+                        holds.insert(n.as_str());
+                    } else {
+                        holds.remove(n.as_str());
                     }
                 });
                 false
             }
             ExprKind::Connect { name, value, .. } => {
-                bare_name(name).is_some_and(|s| untyped.contains(s))
-                    || walk(value, untyped)
+                bare_name(name).is_some_and(|s| direct.contains(s))
+                    || walk(value, direct, holds)
             }
             ExprKind::Select(s) => {
-                if mentions(&s.arg, untyped) || walk(&s.arg, untyped) {
+                if mentions(&s.arg, holds) || walk(&s.arg, direct, holds) {
                     return true;
                 }
                 s.arms.iter().any(|(pat, arm_body)| {
-                    let mut arm = untyped.clone();
+                    let mut arm_direct = direct.clone();
+                    let mut arm_holds = holds.clone();
                     pat.structure_predicate.with_names(&mut |n| {
-                        arm.remove(n.as_str());
+                        arm_direct.remove(n.as_str());
+                        arm_holds.remove(n.as_str());
                     });
-                    pat.guard.as_ref().is_some_and(|g| walk(g, &mut arm))
-                        || walk(arm_body, &mut arm)
+                    pat.guard
+                        .as_ref()
+                        .is_some_and(|g| walk(g, &mut arm_direct, &mut arm_holds))
+                        || walk(arm_body, &mut arm_direct, &mut arm_holds)
                 })
             }
-            ExprKind::Lambda(inner) => reads_param_type_in(inner, untyped),
+            ExprKind::Lambda(inner) => reads_param_type_in(inner, direct, holds),
             ExprKind::StructRef { source, .. } | ExprKind::TupleRef { source, .. }
-                if !known_shape(source) && mentions(source, untyped) =>
+                if unknown_from_param(source, direct, holds) =>
             {
                 true
             }
-            ExprKind::StructWith(w)
-                if !known_shape(&w.source) && mentions(&w.source, untyped) =>
-            {
+            ExprKind::StructWith(w) if unknown_from_param(&w.source, direct, holds) => {
                 true
             }
-            ExprKind::Apply(ap)
-                if !known_shape(&ap.function) && mentions(&ap.function, untyped) =>
-            {
+            ExprKind::Apply(ap) if unknown_from_param(&ap.function, direct, holds) => {
                 true
             }
             ExprKind::Deref(x) | ExprKind::OrNever(x) | ExprKind::Qop { arg: x, .. }
-                if !known_shape(x) && mentions(x, untyped) =>
+                if unknown_from_param(x, direct, holds) =>
             {
                 true
             }
             _ => {
                 let mut hit = false;
                 e.for_each_child(&mut |c| {
-                    if !hit && walk(c, untyped) {
+                    if !hit && walk(c, direct, holds) {
                         hit = true;
                     }
                 });
@@ -993,22 +1013,25 @@ fn reads_param_type_in<'a>(l: &'a LambdaExpr, outer: &HashSet<&'a str>) -> bool 
             }
         }
     }
-    let mut untyped: HashSet<&'a str> = outer.clone();
+    let mut direct: HashSet<&'a str> = outer_direct.clone();
+    let mut holds: HashSet<&'a str> = outer_holds.clone();
     for a in l.args.iter() {
         let is_untyped = a.constraint.is_none();
         a.pattern.with_names(&mut |n| {
             if is_untyped {
-                untyped.insert(n.as_str());
+                direct.insert(n.as_str());
+                holds.insert(n.as_str());
             } else {
-                untyped.remove(n.as_str());
+                direct.remove(n.as_str());
+                holds.remove(n.as_str());
             }
         });
     }
     let LambdaBody::Expr(body) = &l.body else { return false };
-    if l.rtype.as_ref().is_some_and(composite) && mentions(body, &untyped) {
+    if l.rtype.as_ref().is_some_and(composite) && mentions(body, &holds) {
         return true;
     }
-    walk(body, &mut untyped)
+    walk(body, &mut direct, &mut holds)
 }
 
 pub(crate) struct StmtNames {

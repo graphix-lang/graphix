@@ -534,8 +534,8 @@ fn generated_cells_number_per_message_from_one() {
     let c = TVar::empty_named(literal!("_8144"));
     let t = Type::Tuple(TypSlice::from_iter([
         Type::TVar(a.clone()),
-        Type::TVar(b),
-        Type::TVar(a),
+        Type::TVar(b.clone()),
+        Type::TVar(a.clone()),
         Type::TVar(c),
     ]));
     let flags = PrintFlag::DerefTVars | PrintFlag::ReplacePrims;
@@ -543,6 +543,22 @@ fn generated_cells_number_per_message_from_one() {
     assert_eq!(first, "('_1: unbound, '_2: unbound, '_1: unbound, '_3: unbound)");
     let second = crate::format_with_flags(flags, || format!("{t}"));
     assert_eq!(second, first);
+    assert_eq!(format!("{t}"), "('_1, '_2, '_1, '_3)");
+    assert_eq!(format!("{t}"), "('_1, '_2, '_1, '_3)");
+    let shared = {
+        let _msg = Message::enter();
+        format!("{} vs {}", Type::TVar(a.clone()), Type::TVar(b.clone()))
+    };
+    assert_eq!(shared, "'_1 vs '_2");
+    let same = {
+        let _msg = Message::enter();
+        format!("{} vs {}", Type::TVar(a.clone()), Type::TVar(a))
+    };
+    assert_eq!(same, "'_1 vs '_1");
+    assert_eq!(
+        format!("{}", OpenOverAny(literal!("_9643"))),
+        "the type '_1 is not decided over Any"
+    );
 }
 
 #[test]
