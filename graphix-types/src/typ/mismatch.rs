@@ -347,6 +347,7 @@ fn unmet_bound_note(env: &Env, types: &[&Type]) -> Option<CompactString> {
             .cell_lower()
             .into_iter()
             .find(|l| !cell_admits(tv, env, l).unwrap_or(true))?;
+        let _msg = super::tvar::Message::enter();
         let within = format_with_flags(
             PrintFlag::ReplacePrims | PrintFlag::StandingHeaders,
             || {

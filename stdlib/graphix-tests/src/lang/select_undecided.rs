@@ -3203,6 +3203,22 @@ run!(an_arm_of_no_members_tag_beside_an_undecided_part_refused,
     _ => 3
 }"#, refused_renumbered("pattern (`M, _) will never match: nothing reaches it (1:34; the value is (`K, '_0) | (`L, i64))"); FuseExpect::None);
 
+run!(dead_arm_value_list_keeps_distinct_generated_var_names_apart,
+    r#"{
+    let f = |x, y, a: bool, b: bool, c: bool| {
+        let r = &mut (select c { true => (a, x), false => (`L, b, y) });
+        select *r {
+            (true, _) => 1,
+            (false, _) => 2,
+            (`L, true, _) => 3,
+            (`L, false, _) => 4,
+            (_, 0) => 5,
+            _ => 7
+        }
+    };
+    f("s", "t", true, true, true)
+}"#, refused("the value is [(bool, '_1), (`L, bool, '_2)] | (bool, '_1) | (`L, bool, '_2)"); FuseExpect::None);
+
 // A written test takes every value of its runtime form, so one over a
 // reference takes a reference to anything: the refusal names the two it
 // can't tell apart, whether the member it took leaves a case missing, a

@@ -735,6 +735,16 @@ async fn let_extract_files_no_flip_the_call_types_explain() {
         // a default reading an open type is refused in a generic factory
         "{ let f = |c| cast<Array<i64>>(c); \
              f(|k| { let mul = |#by = k, x| array::group; mul(0) }) }",
+        // inner uncalled lambda's open parameter stripped through aliases,
+        // local lambdas, composites, or writes (refused as "is not known here")
+        r#"{ let a = ["a"]; array::map(a, |s| |x| { let tm_f = |tm_a: i64| { let tm_g = |tm_b: i64| (x); tm_g(0) }; tm_f(0) }$) }"#,
+        r#"{ let a = ["a"]; array::map(a, |s| |x| { let g = |q: i64| x; g(0)$ }) }"#,
+        r#"{ let a = ["a"]; array::map(a, |s| |x| { let t = (x, 1); t.0$ }) }"#,
+        r#"{ let a = ["a"]; array::map(a, |s| |x| { let t = {v: x}; t.v$ }) }"#,
+        r#"{ let a = ["a"]; array::map(a, |s| |x| { let t = [x]; t[0]$$ }) }"#,
+        r#"{ let a = ["a"]; array::map(a, |s| |x| { let g = |q: i64| (q, x); g(0).1$ }) }"#,
+        r#"{ let a = ["a"]; array::map(a, |s| |x| { let mut st = never(); st <- x; st$ }) }"#,
+        r#"{ let a = ["a"]; array::map(a, |s| |x| { let mut st = never(); st <- (x, 1); st.0$ }) }"#,
     ] {
         let rep = typemorph_subject(prog, per, TM_CAP).await.unwrap();
         assert!(rep.base == TmVerdict::Accept, "{prog}");

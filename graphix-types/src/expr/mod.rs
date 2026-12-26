@@ -1802,21 +1802,13 @@ impl Expr {
                 b.pattern.with_names(&mut |n| lowered |= crate::is_lowered(n));
                 lowered
             }
-            // CR claude for claude: [bug/low] The other half of `rev1221v-01`: a refused
-            // dynamic load whose body holds a `fresh` block still hands the program a
-            // different string cold and warm, `(|#frv4611686018427397942| { ..` against
-            // `..938|`. `fresh` lowers to a lambda whose parameter carries the
-            // expression's id, and this test reads a lambda's quantifiers and not its
-            // parameters, so `ErrorContext` prints the lambda as if the program had
-            // written it. `seq`, `seqq` and `on` don't do this. Counting a lowered
-            // parameter here drops the frame; naming the parameter `#frv` with no id
-            // (`fresh::desugar`: only the block's first statement reads it, and an inner
-            // block's shadows it) also fixes the uncaught-error warning, which prints the
-            // lambda by another path. With the name alone cold and warm agree. The new
-            // image test covers type variables only.
-            // probe: design/review-2026-12-21/repro/rev1221w-01.gx, run twice (rev1221w-01)
             ExprKind::Lambda(l) => {
                 l.constraints.iter().any(|(name, _)| crate::is_lowered(name))
+                    || l.args.iter().any(|a| {
+                        let mut lowered = false;
+                        a.pattern.with_names(&mut |n| lowered |= crate::is_lowered(n));
+                        lowered
+                    })
             }
             ExprKind::Connect { name, .. } => {
                 Path::basename(&name.0).is_some_and(crate::is_lowered)

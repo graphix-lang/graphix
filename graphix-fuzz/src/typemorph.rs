@@ -870,181 +870,49 @@ pub(crate) fn open_value(e: &Expr) -> bool {
 /// in the body is held to the same: under a `let` its parameters are the
 /// scheme's, where one written in place takes what its uses give it.
 fn reads_param_type(l: &LambdaExpr) -> bool {
-    reads_param_type_in(l, &HashSet::new(), &HashSet::new())
-}
-
-// CR claude for claude: [structure/low] The third version of this walk, and it still
-// misses a parameter that reaches a binding by a write: `let mut st = never(); st <- x;
-// st$` and `st <- (x, 1); st.0$` are reported as TYPEFLIPs. Every miss so far is refused
-// by one rule, "is not known here", so accept that refusal where the mutant is judged (6
-// lines after the `accept` in `typemorph_subject_with`, for `TmKind::LetExtract` only)
-// and put `reads_param_type` back as it was before bbc1e53f9 (about 130 lines fewer).
-// Tried: no flip on 42 shapes, these two included, on a third of the pins, or on 120
-// generated programs, and it tries a few more mutants than the walk does (206 against
-// 203). It gives up nothing the walk keeps: a wrong refusal by that message on a shape
-// the walk skips is not seen today either.
-// `let_extract_skips_wrapped_and_aliased_param_type_reads` pins the walk itself and
-// would become a check that those bodies give no flip.
-// probe: design/review-2026-12-21/repro/rev1221w-03.sh (rev1221w-03)
-fn reads_param_type_in<'a>(
-    l: &'a LambdaExpr,
-    outer_direct: &HashSet<&'a str>,
-    outer_holds: &HashSet<&'a str>,
-) -> bool {
-    use std::borrow::Borrow;
-    fn bare_name(p: &ModPath) -> Option<&str> {
-        let s: &str = p.borrow();
-        s.strip_prefix('/').filter(|rest| !rest.contains('/'))
-    }
-    fn composite(t: &Type) -> bool {
-        !matches!(t, Type::Primitive(_))
-    }
-    fn known_shape(e: &Expr) -> bool {
-        matches!(
-            &unparen(e).kind,
-            ExprKind::Lambda(_)
-                | ExprKind::Constant(_)
-                | ExprKind::StringInterpolate { .. }
-                | ExprKind::Array { .. }
-                | ExprKind::List { .. }
-                | ExprKind::Tuple { .. }
-                | ExprKind::Struct { .. }
-                | ExprKind::Variant { .. }
-                | ExprKind::Map { .. }
-                | ExprKind::ByRef(..)
-        )
-    }
-    fn mentions(e: &Expr, names: &HashSet<&str>) -> bool {
-        e.fold(false, &mut |found, n| {
-            found
-                || matches!(
-                    &n.kind,
-                    ExprKind::Ref { name }
-                        if bare_name(name).is_some_and(|s| names.contains(s))
-                )
-        })
-    }
-    /// Whether `e` can evaluate to a value whose outer shape is unknown
-    /// because of an untyped parameter: a direct ref to an untyped binding, or
-    /// any non-`known_shape` expression (projection, index, call, etc.)
-    /// mentioning a binding that carries one.
-    fn unknown_from_param(
-        e: &Expr,
-        direct: &HashSet<&str>,
-        holds: &HashSet<&str>,
-    ) -> bool {
-        let e = unparen(e);
-        if let ExprKind::Ref { name } = &e.kind {
-            return bare_name(name).is_some_and(|s| direct.contains(s));
-        }
-        !known_shape(e) && mentions(e, holds)
-    }
-    fn walk<'a>(
-        e: &'a Expr,
-        direct: &mut HashSet<&'a str>,
-        holds: &mut HashSet<&'a str>,
-    ) -> bool {
-        match &e.kind {
-            ExprKind::Block { exprs } => {
-                let mut local_direct = direct.clone();
-                let mut local_holds = holds.clone();
-                exprs.iter().any(|s| walk(s, &mut local_direct, &mut local_holds))
-            }
-            ExprKind::Bind(b) => {
-                if b.typ.as_ref().is_some_and(composite) && mentions(&b.value, holds) {
-                    return true;
-                }
-                if walk(&b.value, direct, holds) {
-                    return true;
-                }
-                let single = matches!(b.pattern, StructurePattern::Bind(_));
-                let rhs_mentions = mentions(&b.value, holds);
-                let is_direct = b.typ.is_none()
-                    && (unknown_from_param(&b.value, direct, holds)
-                        || (!single && rhs_mentions));
-                let is_holds = b.typ.is_none() && (is_direct || rhs_mentions);
-                b.pattern.with_names(&mut |n| {
-                    if is_direct {
-                        direct.insert(n.as_str());
-                    } else {
-                        direct.remove(n.as_str());
-                    }
-                    if is_holds {
-                        holds.insert(n.as_str());
-                    } else {
-                        holds.remove(n.as_str());
-                    }
-                });
-                false
-            }
-            ExprKind::Connect { name, value, .. } => {
-                bare_name(name).is_some_and(|s| direct.contains(s))
-                    || walk(value, direct, holds)
-            }
-            ExprKind::Select(s) => {
-                if mentions(&s.arg, holds) || walk(&s.arg, direct, holds) {
-                    return true;
-                }
-                s.arms.iter().any(|(pat, arm_body)| {
-                    let mut arm_direct = direct.clone();
-                    let mut arm_holds = holds.clone();
-                    pat.structure_predicate.with_names(&mut |n| {
-                        arm_direct.remove(n.as_str());
-                        arm_holds.remove(n.as_str());
-                    });
-                    pat.guard
-                        .as_ref()
-                        .is_some_and(|g| walk(g, &mut arm_direct, &mut arm_holds))
-                        || walk(arm_body, &mut arm_direct, &mut arm_holds)
-                })
-            }
-            ExprKind::Lambda(inner) => reads_param_type_in(inner, direct, holds),
-            ExprKind::StructRef { source, .. } | ExprKind::TupleRef { source, .. }
-                if unknown_from_param(source, direct, holds) =>
-            {
-                true
-            }
-            ExprKind::StructWith(w) if unknown_from_param(&w.source, direct, holds) => {
-                true
-            }
-            ExprKind::Apply(ap) if unknown_from_param(&ap.function, direct, holds) => {
-                true
-            }
-            ExprKind::Deref(x) | ExprKind::OrNever(x) | ExprKind::Qop { arg: x, .. }
-                if unknown_from_param(x, direct, holds) =>
-            {
-                true
-            }
-            _ => {
-                let mut hit = false;
-                e.for_each_child(&mut |c| {
-                    if !hit && walk(c, direct, holds) {
-                        hit = true;
-                    }
-                });
-                hit
-            }
-        }
-    }
-    let mut direct: HashSet<&'a str> = outer_direct.clone();
-    let mut holds: HashSet<&'a str> = outer_holds.clone();
-    for a in l.args.iter() {
-        let is_untyped = a.constraint.is_none();
+    let mut untyped: HashSet<&str> = HashSet::new();
+    for a in l.args.iter().filter(|a| a.constraint.is_none()) {
         a.pattern.with_names(&mut |n| {
-            if is_untyped {
-                direct.insert(n.as_str());
-                holds.insert(n.as_str());
-            } else {
-                direct.remove(n.as_str());
-                holds.remove(n.as_str());
-            }
+            untyped.insert(n.as_str());
         });
     }
     let LambdaBody::Expr(body) = &l.body else { return false };
-    if l.rtype.as_ref().is_some_and(composite) && mentions(body, &holds) {
+    let writes_param = |n: &Expr| {
+        matches!(
+            &n.kind,
+            ExprKind::Connect { name, .. } if untyped.contains(name.to_string().as_str())
+        )
+    };
+    let is_param = |e: &Expr| {
+        matches!(
+            &unparen(e).kind,
+            ExprKind::Ref { name } if untyped.contains(name.to_string().as_str())
+        )
+    };
+    let mentions_param = |e: &Expr| e.fold(false, &mut |found, n| found || is_param(n));
+    let composite = |t: &Type| !matches!(t, Type::Primitive(_));
+    if l.rtype.as_ref().is_some_and(composite) && mentions_param(body) {
         return true;
     }
-    walk(body, &mut direct, &mut holds)
+    body.fold(false, &mut |found, n| {
+        found
+            || match &n.kind {
+                ExprKind::Bind(b) => {
+                    b.typ.as_ref().is_some_and(composite) && mentions_param(&b.value)
+                }
+                ExprKind::Connect { .. } => writes_param(n),
+                ExprKind::Select(s) => mentions_param(&s.arg),
+                ExprKind::StructRef { source, .. }
+                | ExprKind::TupleRef { source, .. } => is_param(source),
+                ExprKind::StructWith(w) => is_param(&w.source),
+                ExprKind::Apply(ap) => is_param(&ap.function),
+                ExprKind::Deref(x)
+                | ExprKind::OrNever(x)
+                | ExprKind::Qop { arg: x, .. } => is_param(x),
+                ExprKind::Lambda(inner) => reads_param_type(inner),
+                _ => false,
+            }
+    })
 }
 
 pub(crate) struct StmtNames {

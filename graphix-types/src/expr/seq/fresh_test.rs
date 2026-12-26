@@ -1,4 +1,3 @@
-use super::*;
 use crate::{
     PrintFlag,
     env::Env,
@@ -9,9 +8,7 @@ fn lowered(src: &str) -> String {
     let e = parse_one(src).unwrap_or_else(|e| panic!("{src}: {e:#}"));
     let l = crate::expr::seq::desugar(&e, &Env::default(), &ModPath::root())
         .unwrap_or_else(|e| panic!("{src}: {e:#}"));
-    let event = format_compact!("{EVENT}{}", e.id.inner());
     crate::format_with_flags(PrintFlag::Lowered, || l.to_string())
-        .replace(event.as_str(), EVENT)
 }
 
 /// The block is a function of its event, called with it; nothing in it

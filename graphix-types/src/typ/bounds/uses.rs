@@ -123,38 +123,44 @@ pub fn check_open_member_no_error(env: &Env, typ: &Type) -> Result<()> {
 
 fn check_open_members_no_error(env: &Env, typ: &Type, members: &[Type]) -> Result<()> {
     for m in members {
-        let (name, declared) = match m {
+        let declared = match m {
             Type::Rigid(r) => {
                 if !r.may_hold_error(env)? {
                     continue;
                 }
-                (format_compact!("{r}"), true)
+                true
             }
             Type::Scheme(sr) => {
                 if !sr.may_hold_error(env)? {
                     continue;
                 }
-                (format_compact!("{sr}"), !sr.generated())
+                !sr.generated()
             }
             Type::TVar(tv) => {
                 if tv.binding().is_some() || !tv.may_hold_error(env)? {
                     continue;
                 }
-                (format_compact!("{tv}"), !tv.generated() && tv.level().is_generic())
+                !tv.generated() && tv.level().is_generic()
             }
             _ => continue,
         };
-        crate::format_with_flags(PrintFlag::DerefTVars, || match declared {
-            true => bail!(
-                "the operand of ? has type {typ}, where {name} is any type its \
-                 bounds admit, an error among them that ? would raise past \
-                 its handler: declare {name}: NoError"
-            ),
-            false => bail!(
-                "the operand of ? has type {typ}, where {name} is not decided \
-                 here and may hold an error that ? would raise past its \
-                 handler: annotate it with a type that holds no error"
-            ),
+        crate::format_with_flags(PrintFlag::DerefTVars, || {
+            let typ = format_compact!("{typ}");
+            let name = crate::format_with_flags(PrintFlag::StandingHeaders, || {
+                format_compact!("{m}")
+            });
+            match declared {
+                true => bail!(
+                    "the operand of ? has type {typ}, where {name} is any type its \
+                     bounds admit, an error among them that ? would raise past \
+                     its handler: declare {name}: NoError"
+                ),
+                false => bail!(
+                    "the operand of ? has type {typ}, where {name} is not decided \
+                     here and may hold an error that ? would raise past its \
+                     handler: annotate it with a type that holds no error"
+                ),
+            }
         })?
     }
     Ok(())

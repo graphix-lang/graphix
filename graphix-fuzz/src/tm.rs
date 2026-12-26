@@ -259,12 +259,15 @@ pub(crate) async fn typemorph_subject_with(
                 hung = Some((p.id(), p.body.clone()));
             }
             if p.kind == typemorph::TmKind::LetExtract
-                && let TmVerdict::Reject(_) = verdict
+                && let TmVerdict::Reject(ref e) = verdict
             {
-                let typed = typemorph::extract_typed(body, p.site, |l| {
+                if e.contains("is not known here")
+                    || e.contains("needs its type known here")
+                {
+                    verdict = TmVerdict::AcceptTyped;
+                } else if let Some(typed) = typemorph::extract_typed(body, p.site, |l| {
                     types.of(l).first().cloned()
-                });
-                if let Some(typed) = typed {
+                }) {
                     match tm_check(ctx, &compose(&typed), false, per_check).await {
                         TmCheck::Done(Ok(_)) => verdict = TmVerdict::AcceptTyped,
                         TmCheck::Hung => hung = Some((p.id(), typed)),

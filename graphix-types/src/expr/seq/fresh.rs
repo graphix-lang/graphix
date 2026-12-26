@@ -15,17 +15,15 @@ use crate::{
 };
 use anyhow::{Result, bail};
 use arcstr::ArcStr;
-use compact_str::format_compact;
 use poolshark::local::LPooled;
 use triomphe::Arc;
 
-/// The prefix of the parameter that takes a block's event, `#frv<id>`.
+/// The parameter that takes a block's event.
 const EVENT: &str = "#frv";
 
 pub(super) fn desugar(seq: &Parts) -> Result<Expr> {
     let pos = seq.spec.pos;
     let Some(trigger) = seq.trigger else { bail!("BUG: a fresh block with no event") };
-    let event = format_compact!("{EVENT}{}", seq.spec.id.inner());
     let mut body: LPooled<Vec<Expr>> = LPooled::take();
     if let SeqTrigger::Bind(b) = trigger {
         refuse_rec(seq.spec, b)?;
@@ -34,7 +32,7 @@ pub(super) fn desugar(seq: &Parts) -> Result<Expr> {
             b.kind,
             b.pattern.clone(),
             b.typ.clone(),
-            r#ref(pos, &event),
+            r#ref(pos, EVENT),
         ))
     }
     body.extend(seq.body.iter().cloned());
@@ -45,7 +43,7 @@ pub(super) fn desugar(seq: &Parts) -> Result<Expr> {
         args: Arc::from_iter([Arg {
             comments: Default::default(),
             kind: ArgKind::Positional,
-            pattern: StructurePattern::Bind(Name::from(event.as_str())),
+            pattern: StructurePattern::Bind(Name::from(EVENT)),
             constraint: None,
             pos: WrittenAt(pos),
         }]),

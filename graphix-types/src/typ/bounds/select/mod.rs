@@ -1742,20 +1742,11 @@ impl Solving {
                 }
             }
             if let Some(i) = hit.iter().position(|h| !h) {
+                let _msg = crate::typ::tvar::Message::enter();
                 let seen = match s.seen.is_empty() {
                     true => &stands,
                     false => &s.seen,
                 };
-                // CR claude for claude: [readability/low] 973de931b numbers generated variables
-                // from 1 in each print, and these are printed one at a time, so two
-                // variables share a name: `(bool, '_1) | (`L, bool, '_1)` where the parent
-                // said '_1 and '_2, and the reader takes the two for one type. It is the only
-                // message of 13,404 checked programs this happened to. A
-                // `tvar::Message::enter()` held over the list and the message puts it right.
-                // `unmet_bound_note`, `Type::crossing_refusal` and
-                // `uses::check_open_members_no_error` also print a message's types apart; I
-                // found no program that shows it there.
-                // probe: design/review-2026-12-21/repro/rev1221w-02.gx (rev1221w-02)
                 let seen: Vec<String> =
                     seen.iter().map(|t| deep(t).to_string()).collect();
                 let (at, seen) = (&s.template.at, seen.join(" | "));

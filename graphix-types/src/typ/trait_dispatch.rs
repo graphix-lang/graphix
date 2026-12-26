@@ -731,6 +731,7 @@ impl Type {
     /// The refusal of a `name` call over `t`, whose members `a` and `b`
     /// cross.
     pub fn crossing_refusal(name: &str, t: &Type, a: &Type, b: &Type) -> anyhow::Error {
+        let _msg = crate::typ::tvar::Message::enter();
         anyhow::anyhow!(
             "a {name} call over {} tests each member, and a value may be both {} and \
              {}, neither of which holds the other: give the value one member's type",
