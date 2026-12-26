@@ -1536,22 +1536,21 @@ fn type_seen_deep_nested_ref_is_linear() {
                 .one_number_holds(&env, false, crate::typ::tvar::RigidCheck::None)
                 .unwrap()
         );
+        let steps_one_number = IDENTITY_STEPS.with(|c| c.get());
+        assert!(
+            (1..20 * DEPTH).contains(&steps_one_number),
+            "one_number_holds on {DEPTH} nested W<..> took {steps_one_number} identity steps"
+        );
+        IDENTITY_STEPS.with(|c| c.set(0));
         assert!(
             !root_ref
                 .may_be_error(&env, false, crate::typ::tvar::RigidCheck::None)
                 .unwrap()
         );
-        // CR claude for claude: [test-gap/low] This can't see the scan it was written
-        // for in `may_be_error_past`. The old list compared names with `==`, which
-        // `IDENTITY_STEPS` doesn't count: with that list back the walk adds 0 steps
-        // and this test passes, as do all the other type tests and the
-        // interpreter-mode language tests. (The one in `union_parts` it does catch.)
-        // Read the counter after each call and hold each to `1..20 * DEPTH`: both
-        // take 2,980 steps now, and either old list fails it. (rev1221u-01)
-        let steps_type_ops = IDENTITY_STEPS.with(|c| c.get());
+        let steps_may_be_error = IDENTITY_STEPS.with(|c| c.get());
         assert!(
-            steps_type_ops < 40 * DEPTH,
-            "one_number_holds + may_be_error on {DEPTH} nested W<..> took {steps_type_ops} identity steps"
+            (1..20 * DEPTH).contains(&steps_may_be_error),
+            "may_be_error on {DEPTH} nested W<..> took {steps_may_be_error} identity steps"
         );
         let mid = &chain[DEPTH / 2];
         let settled = Type::Settled(Settled::demanded(

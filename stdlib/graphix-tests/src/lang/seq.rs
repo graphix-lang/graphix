@@ -1329,21 +1329,6 @@ run!(
     FuseExpect::Jit
 );
 
-// CR claude for claude: [test-gap/medium] Three parts of 2a3fe1865 can be undone
-// with the type tests and the interpreter-mode language tests still passing.
-// Each has a program that tells, to add as a test:
-// - `CallSite::update`: without the `arm_slept && !fresh_step` branch, a call
-//   whose arm slept and woke runs a later replacement's constants. The probe
-//   `-arm` prints an extra `born b`. Only `rev1221r-01`'s side of the branch is
-//   tested, that it must not run without a sleep.
-// - `LocalScope::shadow`: without `!b.kind.is_mut()`, a step passes a written
-//   function to a call live, where it passes a written number as it stood at
-//   the call. The probe `-mut` prints `function 100` for `function 1`, as the
-//   parent commit does, so this is a fix no test holds.
-// - `Solving::walk_captured_inflow`: without its walk of `from`, a capture is
-//   settled before the parameter behind it is known, and the probe `-from`,
-//   which should pass, is refused with `f64 does not contain i64`.
-// probe: design/review-2026-12-21/repro/rev1221s-02-{arm,mut,from}.gx (rev1221s-02)
 run!(
     seq_dynamic_callee_bottom_then_replacement_born,
     r#"{
@@ -1521,4 +1506,72 @@ run!(
 }"#,
     refused("a generic function cannot capture `g` whose type is not yet decided: annotate `g` where it is bound");
     FuseExpect::None
+);
+
+run!(
+    seq_arm_sleep_wake_replacement_not_born,
+    r#"{
+    let mut n = 0;
+    n <- select n { m if m < 12 => m + 1, _ => never() };
+    let go = 0;
+    let mut born_a = 0;
+    let mut born_b = 0;
+    let a = |x: i64| -> i64 { born_a <- 1; never(x) };
+    let b = |x: i64| -> i64 { born_b <- 1; x + 1 };
+    let h = select n { m if m > 7 => b, _ => a };
+    let tab = uniq(n == 3 || n == 4);
+    let outer = |x: i64| -> i64 {
+        let q = select tab { true => 0, false => h(x) };
+        select n { 11 => q, _ => never() }
+    };
+    let r = seq go { until live(n) > 1; outer(5) };
+    r ~ (r, born_a, born_b)
+}"#,
+    prints("[i64:6, i64:1, i64:0]");
+    FuseExpect::Jit
+);
+
+run!(
+    seq_step_mut_fn_arg_snapshot_at_entry,
+    r#"{
+    let mut n = 0;
+    n <- select n { m if m < 12 => m + 1, _ => never() };
+    let go = 0;
+    let num = |v: i64| select n { 9 => v, _ => never() };
+    let fun = |g, v: i64| { let q = g(v); select n { 9 => q, _ => never() } };
+    let rn = seq go {
+        let r = {
+            let mut v = 1;
+            v <- once(select live(n) { t@ 5 => t ~ 100, _ => never() });
+            num(v)
+        };
+        r
+    };
+    let rf = seq go {
+        let r = {
+            let mut f = |x: i64| x;
+            f <- once(select live(n) { t@ 5 => t ~ |x: i64| x + 99, _ => never() });
+            fun(f, 1)
+        };
+        r
+    };
+    (rn, rf)
+}"#,
+    prints("[i64:1, i64:1]");
+    FuseExpect::Jit
+);
+
+run!(
+    seq_capture_inflow_follows_from_provenance,
+    r#"{
+    let fz = |p| {
+        let y = select select 0 == 1 { true => 1.5, false => p } { q => q };
+        let g = |z| { let k = y; z };
+        g(1);
+        y
+    };
+    (fz(1), fz("s"))
+}"#,
+    prints(r#"[i64:1, "s"]"#);
+    FuseExpect::Jit
 );
