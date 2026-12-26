@@ -1493,3 +1493,105 @@ fn relate_fn_skips_instantiating_identical_scheme() {
         s.finish(&env).unwrap();
     });
 }
+
+#[test]
+fn type_seen_deep_nested_ref_is_linear() {
+    use super::{Prints, TypeSeen};
+    use crate::typ::{Settled, setops::IDENTITY_STEPS};
+    crate::typ::bounds::scoped(|| {
+        const DEPTH: usize = 300;
+        let src = format!("{}i64{}", "W<".repeat(DEPTH), ">".repeat(DEPTH));
+        let (env, root) = typed(&[("W<'a>", "'a")], &src);
+        let mut chain = Vec::with_capacity(DEPTH);
+        let mut cur = root;
+        for _ in 0..DEPTH {
+            let next = cur.lookup_ref(&env).unwrap();
+            chain.push(cur);
+            cur = next;
+        }
+        IDENTITY_STEPS.with(|c| c.set(0));
+        let mut seen = TypeSeen::new();
+        for t in &chain {
+            assert!(seen.insert(t.clone()));
+        }
+        let steps_insert = IDENTITY_STEPS.with(|c| c.get());
+        assert!(
+            steps_insert < 20 * DEPTH,
+            "inserting {DEPTH} nested W<..> into TypeSeen took {steps_insert} identity steps"
+        );
+        IDENTITY_STEPS.with(|c| c.set(0));
+        for t in &chain {
+            assert!(seen.contains(t));
+            assert!(!seen.insert(t.clone()));
+        }
+        let steps_lookup = IDENTITY_STEPS.with(|c| c.get());
+        assert!(
+            steps_lookup < 20 * DEPTH,
+            "looking up {DEPTH} nested W<..> took {steps_lookup} identity steps"
+        );
+        let root_ref = &chain[0];
+        IDENTITY_STEPS.with(|c| c.set(0));
+        assert!(
+            root_ref
+                .one_number_holds(&env, false, crate::typ::tvar::RigidCheck::None)
+                .unwrap()
+        );
+        let steps_one_number = IDENTITY_STEPS.with(|c| c.get());
+        assert!(
+            (1..20 * DEPTH).contains(&steps_one_number),
+            "one_number_holds on {DEPTH} nested W<..> took {steps_one_number} identity steps"
+        );
+        IDENTITY_STEPS.with(|c| c.set(0));
+        assert!(
+            !root_ref
+                .may_be_error(&env, false, crate::typ::tvar::RigidCheck::None)
+                .unwrap()
+        );
+        let steps_may_be_error = IDENTITY_STEPS.with(|c| c.get());
+        assert!(
+            (1..20 * DEPTH).contains(&steps_may_be_error),
+            "may_be_error on {DEPTH} nested W<..> took {steps_may_be_error} identity steps"
+        );
+        let mid = &chain[DEPTH / 2];
+        let settled = Type::Settled(Settled::demanded(
+            arcstr::literal!("x"),
+            mid.clone(),
+            smallvec::SmallVec::<[Type; 2]>::new(),
+            false,
+        ));
+        assert!(seen.contains(&settled));
+
+        // Prints matches Type::Settled to its inner type and handles cyclic TVar bindings.
+        let mut prints = Prints::default();
+        let p_mid = prints.of(mid).expect("acyclic ref print");
+        let p_settled = prints.of(&settled).expect("settled ref print");
+        assert_eq!(p_mid.hash, p_settled.hash);
+
+        let (cyc_v, cyc_t) = var_at("cyc", 0);
+        cyc_v.write_cell(|c| {
+            c.set_binding(Some(Type::Array(crate::TypArc::new(cyc_t.clone()))))
+        });
+        assert!(prints.of(&cyc_t).is_none());
+        assert!(seen.insert(cyc_t.clone()));
+        assert!(seen.contains(&cyc_t));
+        assert!(!seen.insert(cyc_t));
+    });
+}
+
+#[test]
+fn type_seen_finds_a_type_whose_cell_was_bound_after_it_was_added() {
+    use super::TypeSeen;
+    crate::typ::bounds::scoped(|| {
+        let (env, _) = typed(&[], "null");
+        let (cell, var) = var_at("x", 1);
+        let mut seen = TypeSeen::new();
+        for t in ["i64", "string", "bool", "f64", "bytes"] {
+            assert!(seen.insert(parsed(&env, t)));
+        }
+        assert!(seen.insert(Type::Array(crate::TypArc::new(var))));
+        assert!(!seen.contains(&parsed(&env, "Array<i64>")));
+        cell.bind(parsed(&env, "i64"));
+        assert!(seen.contains(&parsed(&env, "Array<i64>")));
+        assert!(!seen.insert(parsed(&env, "Array<i64>")));
+    });
+}
