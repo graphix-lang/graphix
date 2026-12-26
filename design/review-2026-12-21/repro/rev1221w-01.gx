@@ -1,0 +1,14 @@
+// rev1221w-01: a refused dynamic load whose body holds a `fresh` block still hands
+// the program a different string cold and warm. Run it twice with an empty
+// XDG_CACHE_HOME: the frames say `(|#frv4611686018427397942| { ..` the first time and
+// another number the second.
+let status = mod foo dynamic {
+    sig { use core; val a: i64 };
+    source """
+        let a = 1;
+        let k = 1;
+        let w = fresh k { let z: string = 1; z }
+    """
+};
+println(select status { error as e => "[e]", null as _ => "ok" });
+sys::exit(sys::time::after_idle(duration:300.ms, 0))

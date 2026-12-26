@@ -873,6 +873,19 @@ fn reads_param_type(l: &LambdaExpr) -> bool {
     reads_param_type_in(l, &HashSet::new(), &HashSet::new())
 }
 
+// CR claude for claude: [structure/low] The third version of this walk, and it still
+// misses a parameter that reaches a binding by a write: `let mut st = never(); st <- x;
+// st$` and `st <- (x, 1); st.0$` are reported as TYPEFLIPs. Every miss so far is refused
+// by one rule, "is not known here", so accept that refusal where the mutant is judged (6
+// lines after the `accept` in `typemorph_subject_with`, for `TmKind::LetExtract` only)
+// and put `reads_param_type` back as it was before bbc1e53f9 (about 130 lines fewer).
+// Tried: no flip on 42 shapes, these two included, on a third of the pins, or on 120
+// generated programs, and it tries a few more mutants than the walk does (206 against
+// 203). It gives up nothing the walk keeps: a wrong refusal by that message on a shape
+// the walk skips is not seen today either.
+// `let_extract_skips_wrapped_and_aliased_param_type_reads` pins the walk itself and
+// would become a check that those bodies give no flip.
+// probe: design/review-2026-12-21/repro/rev1221w-03.sh (rev1221w-03)
 fn reads_param_type_in<'a>(
     l: &'a LambdaExpr,
     outer_direct: &HashSet<&'a str>,

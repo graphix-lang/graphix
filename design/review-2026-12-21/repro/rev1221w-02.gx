@@ -1,0 +1,17 @@
+// rev1221w-02: graphix --check. The two members hold two variables, `x`'s type and
+// `y`'s, and the refusal names both '_1:
+//   the value is [(bool, '_1), (`L, bool, '_2)] | (bool, '_1) | (`L, bool, '_1)
+{
+    let f = |x, y, a: bool, b: bool, c: bool| {
+        let r = &mut (select c { true => (a, x), false => (`L, b, y) });
+        select *r {
+            (true, _) => 1,
+            (false, _) => 2,
+            (`L, true, _) => 3,
+            (`L, false, _) => 4,
+            (_, 0) => 5,
+            _ => 7
+        }
+    };
+    f("s", "t", true, true, true)
+}
