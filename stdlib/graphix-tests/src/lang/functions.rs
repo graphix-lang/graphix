@@ -1575,6 +1575,167 @@ run!(
     jit_only
 );
 
+// Three nested uses of a HOF with many plain helper calls in between stay
+// static and fuse under `#[native]` (rev1227-35).
+run!(
+    reentry_budget_allows_three_nested_uses_with_plain_helpers_native,
+    r#"{
+        let sum_by = |xs: Array<i64>, f: fn(x: i64) -> i64| -> i64
+            array::fold(xs, 0, |acc, x| acc + f(x));
+        let sq = |x: i64| -> i64 x * x;
+        let clamp = |x: i64| -> i64 select x { x if x > 100 => 100, x => x };
+        let grid = |xs: Array<i64>| -> i64 sum_by(xs, |a| sum_by(xs, |b| {
+            let p = clamp(sq(a) + sq(b)) + clamp(sq(a) - sq(b)) + clamp(a * b)
+                + clamp(sq(a + b)) + clamp(sq(a - b));
+            let q = clamp(sq(a) + sq(p)) + clamp(sq(p) - sq(b)) + clamp(p * b)
+                + clamp(sq(p + b)) + clamp(sq(p - b));
+            let r = clamp(sq(q) + sq(p)) + clamp(sq(p) - sq(q)) + clamp(p * q)
+                + clamp(sq(p + q)) + clamp(sq(p - q));
+            r + sum_by(xs, |c| clamp(c * p))
+        }));
+        #[native] grid([1, 2, 3])
+    }"#,
+    is(Value::I64(-1762727));
+    FuseExpect::Jit
+);
+
+// Single-turn dynamic mutual recursion deletes unreached depths even when a
+// parameter may hold a function (`fn(..)`, `Any`, `Array<Any>`, a struct with
+// a function field, or an unbounded `'a`, including when `b` itself is passed
+// as an unused `Any` argument) (rev1227-37).
+async fn rec_mutual_dynamic_with_fn_or_any_param_deletes_unreached_depth(
+    mode: Mode,
+) -> Result<()> {
+    let cases = [
+        r#"{
+            let mut b: fn(n: i64, f: fn(x: i64) -> i64) -> i64 = never();
+            let a = |n: i64, f: fn(x: i64) -> i64| -> i64
+                select n { 0 => 0, _ => f(count(n)) + b(n - 1, f) };
+            b <- |m: i64, f: fn(x: i64) -> i64| -> i64
+                select m { 0 => 0, _ => f(count(m)) + a(m - 1, f) };
+            let t = array::iter(once(b) ~ [2, 0, 2]);
+            a(t, |x| x)
+        }"#,
+        r#"{
+            let mut b: fn(n: i64, f: Any) -> i64 = never();
+            let a = |n: i64, f: Any| -> i64
+                select n { 0 => 0, _ => count(n) + b(n - 1, f) };
+            b <- |m: i64, f: Any| -> i64
+                select m { 0 => 0, _ => count(m) + a(m - 1, f) };
+            let t = array::iter(once(b) ~ [2, 0, 2]);
+            a(t, 7)
+        }"#,
+        r#"{
+            let mut b: fn(n: i64, f: Any) -> i64 = never();
+            let a = |n: i64, f: Any| -> i64
+                select n { 0 => 0, _ => count(n) + b(n - 1, f) };
+            b <- |m: i64, f: Any| -> i64
+                select m { 0 => 0, _ => count(m) + a(m - 1, f) };
+            let t = array::iter(once(b) ~ [2, 0, 2]);
+            a(t, b)
+        }"#,
+        r#"{
+            let mk = || {
+                let mut b: fn(n: i64, f: Any) -> i64 = never();
+                let a = |n: i64, f: Any| -> i64
+                    select n { 0 => 0, _ => count(n) + b(n - 1, f) };
+                b <- |m: i64, f: Any| -> i64
+                    select m { 0 => 0, _ => count(m) + a(m - 1, f) };
+                let t = array::iter(once(b) ~ [2, 0, 2]);
+                a(t, b)
+            };
+            mk()
+        }"#,
+        r#"{
+            let mut b: fn(n: i64, f: Array<Any>) -> i64 = never();
+            let a = |n: i64, f: Array<Any>| -> i64
+                select n { 0 => 0, _ => count(n) + b(n - 1, f) };
+            b <- |m: i64, f: Array<Any>| -> i64
+                select m { 0 => 0, _ => count(m) + a(m - 1, f) };
+            let t = array::iter(once(b) ~ [2, 0, 2]);
+            a(t, [1, "x"])
+        }"#,
+        r#"{
+            let mut b: fn(n: i64, f: { g: fn(x: i64) -> i64 }) -> i64 = never();
+            let a = |n: i64, f: { g: fn(x: i64) -> i64 }| -> i64
+                select n { 0 => 0, _ => (f.g)(count(n)) + b(n - 1, f) };
+            b <- |m: i64, f: { g: fn(x: i64) -> i64 }| -> i64
+                select m { 0 => 0, _ => (f.g)(count(m)) + a(m - 1, f) };
+            let t = array::iter(once(b) ~ [2, 0, 2]);
+            a(t, { g: |x| x })
+        }"#,
+        r#"{
+            let mut b: fn(n: i64, f: i64) -> i64 = never();
+            let a = |n: i64, f: 'a| -> i64
+                select n { 0 => 0, _ => count(n) + b(n - 1, 0) };
+            b <- |m: i64, f: i64| -> i64
+                select m { 0 => 0, _ => count(m) + a(m - 1, f) };
+            let t = array::iter(once(b) ~ [2, 0, 2]);
+            a(t, 7)
+        }"#,
+    ];
+    for (idx, code) in cases.iter().enumerate() {
+        let (values, _) = run_delta(code, mode).await?;
+        assert_eq!(as_i64s(&values), [2, 0, 3], "case {idx} failed in mode {mode:?}");
+    }
+    Ok(())
+}
+
+modes!(rec_mutual_dynamic_with_fn_or_any_param_deletes_unreached_depth);
+
+// Nested HOF calls where the callback arrives inside a struct, behind a `&`
+// reference, or invoked through a nested closure pause and resume rather than
+// deleting state.
+async fn nested_hof_struct_and_ref_callbacks_pause_not_delete(mode: Mode) -> Result<()> {
+    let cases = [
+        r#"{
+            let step = array::iter([0, 1, 2, 3, 4, 5]);
+            let render_box = |show: bool, w: { draw: fn() -> i64 }| -> i64
+                select show { true => (w.draw)(), false => -1 };
+            let b = select step { 3 => false, _ => true };
+            let leaf = || count(step);
+            let mid = || render_box(true, { draw: leaf });
+            let boxes = [{ draw: mid }];
+            render_box(b, boxes[0]$)
+        }"#,
+        r#"{
+            let step = array::iter([0, 1, 2, 3, 4, 5]);
+            let panel = |show: bool, body: fn() -> i64| -> i64 {
+                let run = || body();
+                select show { true => run(), false => -1 }
+            };
+            let b = select step { 3 => false, _ => true };
+            let leaf = || count(step);
+            let mid = || panel(true, leaf);
+            let pages = [{ body: mid }];
+            panel(b, pages[0]$.body)
+        }"#,
+        r#"{
+            let step = array::iter([0, 1, 2, 3, 4, 5]);
+            let panel = |show: bool, r: &fn() -> i64| -> i64
+                select show { true => (*r)(), false => -1 };
+            let b = select step { 3 => false, _ => true };
+            let leaf = || count(step);
+            let lr = &leaf;
+            let mid = || panel(true, lr);
+            let mr = &mid;
+            let refs = [mr];
+            panel(b, refs[0]$)
+        }"#,
+    ];
+    for (idx, code) in cases.iter().enumerate() {
+        let (values, _) = run_delta(code, mode).await?;
+        assert_eq!(
+            as_i64s(&values),
+            [1, 2, 3, -1, 4, 5],
+            "case {idx} failed in mode {mode:?}"
+        );
+    }
+    Ok(())
+}
+
+modes!(nested_hof_struct_and_ref_callbacks_pause_not_delete);
+
 // A pure recursion's depth swinging 10, 5, 10, .. for 250 cycles: each
 // shrink deletes the depths below it, each deep cycle enters them afresh,
 // and every cycle answers its own sum.

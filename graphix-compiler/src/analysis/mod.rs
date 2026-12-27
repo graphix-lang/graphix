@@ -316,7 +316,10 @@ pub(crate) fn is_dynamic_module(m: &Module) -> bool {
 
 /// The definition `cs` calls, where the check resolved it and nothing
 /// writes the binding.
-fn callee_def<'a>(cs: &CallSite, ctx: &'a CompileCtx) -> Option<&'a LambdaDef> {
+pub(crate) fn callee_def<'a>(
+    cs: &CallSite,
+    ctx: &'a CompileCtx,
+) -> Option<&'a LambdaDef> {
     let lid = cs
         .static_target()
         .map(|t| t.definition)

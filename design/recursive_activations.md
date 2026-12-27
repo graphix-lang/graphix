@@ -212,10 +212,11 @@ A call site is recognized as recursive both statically (`is_recursive_edge`
 on SCCs in `analysis::tail_loops`) and dynamically at run time
 (`is_runtime_recursive`, marked via `ExecCtx::with_active_call` when a
 dynamic call repeats an active `(caller source, callee lambda)` edge, when
-a lambda calls itself directly across a dynamic edge, or when a
-non-higher-order lambda whose parameters cannot hold a function is
-re-entered across a dynamic call, covering single-turn variable, direct
-HOF self-recursion, and dynamic mutual recursion, closure-argument
+a lambda calls itself directly across a dynamic edge, or when an active
+lambda is re-entered across a dynamic call without having stepped through a
+function passed in its own arguments, covering single-turn variable, direct
+HOF self-recursion, and dynamic mutual recursion including functions with
+`fn(..)`, `Any`, container, or generic parameters, closure-argument
 recursion, and collection-callback recursion without mistaking nested uses
 of a higher-order function such as `array::map` or a data-dispatched view
 for recursion).

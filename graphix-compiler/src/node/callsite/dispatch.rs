@@ -856,9 +856,14 @@ impl CallSite {
             }
         };
         let res = match lambda_id {
-            Some(id) => ctx.with_active_call(id, dynamic, runtime_recursive, |ctx| {
-                dispatch(ctx, &mut self.callee, &mut self.arg_refs, self.step_due)
-            }),
+            Some(id) => ctx.with_active_call(
+                id,
+                dynamic,
+                runtime_recursive,
+                &self.args,
+                &self.fnode,
+                |ctx| dispatch(ctx, &mut self.callee, &mut self.arg_refs, self.step_due),
+            ),
             None => dispatch(ctx, &mut self.callee, &mut self.arg_refs, self.step_due),
         };
         let inner_learned = ctx.event.learned;

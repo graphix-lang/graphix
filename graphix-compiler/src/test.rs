@@ -319,6 +319,83 @@ mod late_fires_tests {
     }
 
     #[test]
+    fn fingerprint_memoizes_layers_above_recursive_helper() {
+        let mut state = rt::GXRt::new_state().expect("new_state");
+        let mut nodes = Vec::new();
+        let compile_top = |state: &mut ExecState, nodes: &mut Vec<Node>, s: &str| {
+            let expr = crate::expr::parser::parse_one(s).expect("parse");
+            let n = crate::compile(
+                &mut state.view(),
+                enumflags2::BitFlags::empty(),
+                &Scope::root(),
+                expr,
+            )
+            .expect("compile");
+            nodes.push(n);
+        };
+        let t0 = std::time::Instant::now();
+        compile_top(
+            &mut state,
+            &mut nodes,
+            "let rec down1 = |x: i64| -> i64 select x { 0 => 0, _ => down1(x - 1) }",
+        );
+        compile_top(
+            &mut state,
+            &mut nodes,
+            "let rec down2 = |x: i64| -> i64 select x { 0 => 1, _ => down2(x - 1) }",
+        );
+        compile_top(&mut state, &mut nodes, "let a0 = |x: i64| -> i64 down1(x)");
+        compile_top(&mut state, &mut nodes, "let b0 = |x: i64| -> i64 down1(x) + 1");
+        for i in 1..28 {
+            let a = format!("let a{i} = |x: i64| -> i64 a{}(x) + b{}(x)", i - 1, i - 1);
+            let b = format!("let b{i} = |x: i64| -> i64 a{}(x) - b{}(x)", i - 1, i - 1);
+            compile_top(&mut state, &mut nodes, &a);
+            compile_top(&mut state, &mut nodes, &b);
+        }
+        compile_top(&mut state, &mut nodes, "let c0 = |x: i64| -> i64 down2(x)");
+        compile_top(
+            &mut state,
+            &mut nodes,
+            "let pick = |f: fn(x: i64) -> i64, x: i64| -> i64 x + 1",
+        );
+        compile_top(&mut state, &mut nodes, "pick(a27, 3) + pick(c0, 3)");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(3),
+            "28 layers over let rec took {:?}",
+            t0.elapsed()
+        );
+        let by_name = |name: &str| {
+            let bind_id = state
+                .cx
+                .env
+                .by_id
+                .iter()
+                .find(|(_, b)| b.name.as_str() == name)
+                .map(|(id, _)| *id)
+                .unwrap_or_else(|| panic!("binding {name} not found"));
+            state
+                .cx
+                .bind_to_lambda
+                .get(&bind_id)
+                .and_then(|v| v.downcast_ref::<crate::node::lambda::LambdaDef>())
+                .map(|d| d.id)
+                .unwrap_or_else(|| panic!("lambda def for {name} not found"))
+        };
+        let fp1 = state.cx.get_fingerprint(by_name("down1")).expect("down1 cached");
+        let fp2 = state.cx.get_fingerprint(by_name("down2")).expect("down2 cached");
+        assert_ne!(fp1, fp2, "distinct let rec helpers must have distinct fingerprints");
+        assert!(state.cx.get_fingerprint(by_name("a0")).is_some());
+        assert!(state.cx.get_fingerprint(by_name("b0")).is_some());
+        assert!(state.cx.get_fingerprint(by_name("a26")).is_some());
+        assert!(state.cx.get_fingerprint(by_name("b26")).is_some());
+        assert!(state.cx.get_fingerprint(by_name("a27")).is_some());
+        assert!(state.cx.get_fingerprint(by_name("c0")).is_some());
+        for mut n in nodes.drain(..) {
+            n.delete(&mut state.view());
+        }
+    }
+
+    #[test]
     fn saved_restore_isolates_bind_reads_and_def_assertions() {
         let mut state = rt::GXRt::new_state().expect("new_state");
         let bid = BindId::new();

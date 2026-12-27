@@ -782,11 +782,15 @@ fn gen_abstract_section(
     if chance(rng, 0.7) {
         if has_gxi {
             gxi.push_str(
-                "type B<'a>;\nval mkb: fn(x: 'a) -> B<'a>;\nval unb: fn(b: B<'a>) -> 'a;\n",
+                "type B<'a: Ordered>;\n\
+                 val mkb: fn<'a: Ordered>(x: 'a) -> B<'a>;\n\
+                 val unb: fn<'a: Ordered>(b: B<'a>) -> 'a;\n",
             );
         }
         gx.push_str(
-            "type B<'a> = Abstract<'a>;\nlet mkb = |x| B(x);\nlet unb = |b: B<'a>| b.0;\n",
+            "type B<'a: Ordered> = Abstract<'a>;\n\
+             let mkb = |x| B(x);\n\
+             let unb = 'a: Ordered |b: B<'a>| b.0;\n",
         );
         let bty = GenType::Abstract { module: mname.to_string(), boxed: true };
         reg(ctx, "mkb", vec![I64], bty.clone());
@@ -796,18 +800,18 @@ fn gen_abstract_section(
             let generic_cast = chance(rng, 0.5);
             if has_gxi {
                 if generic_cast {
-                    gxi.push_str("impl<'a> Cast for B<'a>;\n");
+                    gxi.push_str("impl<'a: Ordered> Cast for B<'a>;\n");
                 } else {
                     gxi.push_str("impl Cast for B<i64>;\nimpl Cast for B<string>;\n");
                 }
                 gxi.push_str(
-                    "impl Eq for B<i64>;\nimpl Ord for B<i64>;\n\
+                    "impl<'a: Ordered> Eq for B<'a>;\nimpl<'a: Ordered> Ord for B<'a>;\n\
                      val bmap: fn(a: B<i64>, b: B<i64>) -> i64;\n\
                      val bcast: fn(x: B<i64>) -> i64;\n",
                 );
             }
             if generic_cast {
-                gx.push_str("impl<'a> Cast for B<'a> {};\n");
+                gx.push_str("impl<'a: Ordered> Cast for B<'a> {};\n");
             } else {
                 gx.push_str(
                     "impl Cast for B<i64> { let to_value = |b: B<i64>| b.0 + i64:10 };\n\
@@ -815,8 +819,8 @@ fn gen_abstract_section(
                 );
             }
             gx.push_str(
-                "impl Eq for B<i64> { let eq = |a, b| a.0 == b.0 };\n\
-                 impl Ord for B<i64> { let cmp = |a, b| select a.0 > b.0 { \
+                "impl<'a: Ordered> Eq for B<'a> { let eq = |a, b| a.0 == b.0 };\n\
+                 impl<'a: Ordered> Ord for B<'a> { let cmp = |a, b| select a.0 > b.0 { \
                    true => `Less, \
                    false => select a.0 == b.0 { true => `Equal, false => `Greater } \
                  } };\n\

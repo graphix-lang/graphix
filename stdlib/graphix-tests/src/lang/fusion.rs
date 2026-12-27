@@ -3178,6 +3178,79 @@ run!(
     FuseExpect::Jit
 );
 
+// Cost pin for f-select-01 (rev1227-28): shallow written type tests in fused
+// selects stay O(1) per lookup instead of walking the entire array/list/tree
+// on every iteration. Without f-select-01 these 16k * 64k lookups take >30s
+// in debug and >4s in release; with shallow tests they take milliseconds.
+#[tokio::test]
+async fn fused_written_type_test_shallow_and_narrowing_is_constant_cost() -> Result<()> {
+    let (tx, mut rx) = mpsc::channel(32);
+    let ctx = TestCtx::start(config(tx, crate::TEST_REGISTER, vec![], |_| {})?).await?;
+    let prog = r#"
+        type Col = [Array<i64>, string];
+        type Rows = [`Rows(Array<i64>), `Msg(string)];
+        type LOrS = [List<i64>, string];
+        type Tree = [{l: Tree, r: Tree, v: i64}, null];
+        let at_col = |c: Col, i: i64| -> i64 select c {
+            string as s => str::len(s),
+            Array<i64> as a => a[i]$
+        };
+        let at_rows = |r: Rows, i: i64| -> i64 select r {
+            `Msg(string) as `Msg(s) => str::len(s),
+            `Rows(Array<i64>) as `Rows(a) => a[i]$
+        };
+        let rec sum_list = |s: LOrS, acc: i64| -> i64 select s {
+            string as _ => acc,
+            List<i64> as l => select l { [<>] => acc, [<h, t..>] => sum_list(t, acc + h) }
+        };
+        let rec build = |lo: i64, hi: i64| -> Tree select lo >= hi {
+            true => null,
+            false => { let m = (lo + hi) / 2; {l: build(lo, m), r: build(m + 1, hi), v: m} }
+        };
+        let rec tree_get = |t: Tree, k: i64| -> i64 select t {
+            null as _ => 0,
+            {l: Tree, r: Tree, v: i64} as {l, r, v} => select k {
+                k if k == v => v,
+                k if k < v => tree_get(l, k),
+                k => tree_get(r, k)
+            }
+        };
+        let xs: Array<i64> = array::init(65536, |i| i);
+        let rows: Rows = `Rows(xs);
+        let idxs: Array<i64> = array::init(16384, |i| i);
+        let ls: List<i64> = list::init(8192, |i| i);
+        let t: Tree = build(0, 4096);
+        let t_idxs: Array<i64> = array::init(4096, |i| i);
+        let mut go: i64 = 0;
+        let out = #[native] select go {
+            0 => 0,
+            _ => {
+                let s1 = array::fold(idxs, 0, |acc, i| acc + at_col(xs, i));
+                let s2 = array::fold(idxs, 0, |acc, i| acc + at_rows(rows, i));
+                let s3 = sum_list(ls, 0);
+                let s4 = array::fold(t_idxs, 0, |acc, i| acc + tree_get(t, i));
+                s1 + s2 + s3 + s4
+            }
+        };
+        out
+    "#;
+    let compiled = ctx.rt.compile(ArcStr::from(prog)).await?;
+    let rid = compiled.exprs.last().unwrap().id;
+    assert_eq!(next_update(&ctx.rt, &mut rx, rid).await?, Value::I64(0));
+    let t0 = std::time::Instant::now();
+    let _w = ctx.rt.compile(ArcStr::from("go <- 1")).await?;
+    let val = next_update(&ctx.rt, &mut rx, rid).await?;
+    let elapsed = t0.elapsed();
+    let expected = 2 * (16_384i64 * 16_383 / 2) + 8_192 * 8_191 / 2 + 4_096 * 4_095 / 2;
+    assert_eq!(val, Value::I64(expected));
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "fused written type tests walked full containers ({elapsed:?})"
+    );
+    ctx.shutdown().await;
+    Ok(())
+}
+
 run!(
     fused_nested_union_part_soundness_null_not_false_or_zero,
     r#"{
@@ -3249,6 +3322,91 @@ run!(
     }"#,
     prints("[i64:-1, i64:-1, i64:49, i64:-1, i64:-1, i64:-1, i64:15, i64:-1, i64:6, i64:-10, i64:-20, i64:20, i64:0, i64:-1, i64:3, i64:-1, i64:9, i64:5, i64:6, i64:9, i64:-1, i64:8, i64:8, i64:-1, i64:12]");
     FuseExpect::Jit
+);
+
+// Cost pin for f-select-02 (rev1227-28): fused patterns over a union part of
+// a tuple (`select (c, i)` / `select (t, k)`) test only the part's shape
+// rather than walking the whole array/tree per iteration.
+#[tokio::test]
+async fn fused_nested_union_part_soundness_null_not_false_or_zero_is_constant_cost()
+-> Result<()> {
+    let (tx, mut rx) = mpsc::channel(32);
+    let ctx = TestCtx::start(config(tx, crate::TEST_REGISTER, vec![], |_| {})?).await?;
+    let prog = r#"
+        type Tree = [{l: Tree, r: Tree, v: i64}, null];
+        let at_pair = |c: [Array<i64>, null], i: i64| -> i64 select (c, i) {
+            (null, _) => 0,
+            ([], _) => 1,
+            (a, i) => a[i]$
+        };
+        let rec build = |lo: i64, hi: i64| -> Tree select lo >= hi {
+            true => null,
+            false => { let m = (lo + hi) / 2; {l: build(lo, m), r: build(m + 1, hi), v: m} }
+        };
+        let rec tree_get = |t: Tree, k: i64| -> i64 select (t, k) {
+            (null, _) => 0,
+            ({l, r, v}, k) => select k {
+                k if k == v => v,
+                k if k < v => tree_get(l, k),
+                k => tree_get(r, k)
+            }
+        };
+        let xs: Array<i64> = array::init(65536, |i| i);
+        let idxs: Array<i64> = array::init(16384, |i| i);
+        let t: Tree = build(0, 4096);
+        let t_idxs: Array<i64> = array::init(4096, |i| i);
+        let mut go: i64 = 0;
+        let out = #[native] select go {
+            0 => 0,
+            _ => {
+                let s1 = array::fold(idxs, 0, |acc, i| acc + at_pair(xs, i));
+                let s2 = array::fold(t_idxs, 0, |acc, i| acc + tree_get(t, i));
+                s1 + s2
+            }
+        };
+        out
+    "#;
+    let compiled = ctx.rt.compile(ArcStr::from(prog)).await?;
+    let rid = compiled.exprs.last().unwrap().id;
+    assert_eq!(next_update(&ctx.rt, &mut rx, rid).await?, Value::I64(0));
+    let t0 = std::time::Instant::now();
+    let _w = ctx.rt.compile(ArcStr::from("go <- 1")).await?;
+    let val = next_update(&ctx.rt, &mut rx, rid).await?;
+    let elapsed = t0.elapsed();
+    let expected = 16_384i64 * 16_383 / 2 + 4_096 * 4_095 / 2;
+    assert_eq!(val, Value::I64(expected));
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "fused nested union part tests walked full containers ({elapsed:?})"
+    );
+    ctx.shutdown().await;
+    Ok(())
+}
+
+// `#[native]` refusal names a pattern or wildcard parameter as written rather
+// than the internal `#arg0` slot (rev1227-40).
+run!(
+    native_refusal_names_pattern_parameter_as_written,
+    r#"{
+        let f = |{a, b}: {a: Any, b: i64}, x: i64| -> i64 b + x;
+        let v: {a: Any, b: i64} = {a: 1, b: 2};
+        #[native] f(v, 2)
+    }"#,
+    refused("formal `{ a, b }` has no kernel encoding");
+    FuseExpect::None;
+    jit_only
+);
+
+run!(
+    native_refusal_names_wildcard_parameter_as_written,
+    r#"{
+        let f = |_: Any, x: i64| -> i64 x + 1;
+        let v: Any = 1;
+        #[native] f(v, 2)
+    }"#,
+    refused("formal `_` has no kernel encoding");
+    FuseExpect::None;
+    jit_only
 );
 
 run!(

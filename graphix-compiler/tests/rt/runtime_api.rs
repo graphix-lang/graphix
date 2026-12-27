@@ -1533,12 +1533,59 @@ async fn reentry_budget_allows_non_recursive_siblings_and_reports_cap() -> Resul
         !msg.contains("run-time value"),
         "must not claim function is a run-time value: {msg}"
     );
+
+    // Three nested uses of a HOF with many plain helper calls in between stay
+    // static and fuse under `#[native]` (rev1227-35).
+    let (gx, mut rx) = start(BitFlags::from(CFlag::BindBuiltins)).await?;
+    let comp = gx
+        .compile(literal!(
+            r#"{
+                let fold = |a: Array<'a>, init: 'b, f: fn(acc: 'b, x: 'a) -> 'b throws 'e| -> 'b throws 'e 'array_fold;
+                let sum_by = |xs: Array<i64>, f: fn(x: i64) -> i64| -> i64 fold(xs, 0, |acc, x| acc + f(x));
+                let sq = |x: i64| -> i64 x * x;
+                let clamp = |x: i64| -> i64 select x { x if x > 100 => 100, x => x };
+                let grid = |xs: Array<i64>| -> i64 sum_by(xs, |a| sum_by(xs, |b| {
+                    let p = clamp(sq(a) + sq(b)) + clamp(sq(a) - sq(b)) + clamp(a * b) + clamp(sq(a + b)) + clamp(sq(a - b));
+                    let q = clamp(sq(a) + sq(p)) + clamp(sq(p) - sq(b)) + clamp(p * b) + clamp(sq(p + b)) + clamp(sq(p - b));
+                    let r = clamp(sq(q) + sq(p)) + clamp(sq(p) - sq(q)) + clamp(p * q) + clamp(sq(p + q)) + clamp(sq(p - q));
+                    r + sum_by(xs, |c| clamp(c * p))
+                }));
+                #[native] grid([1, 2, 3])
+            }"#
+        ))
+        .await?;
+    let vals = produced(&gx, &mut rx, comp.exprs[0].id).await;
+    assert_eq!(vals, vec![Value::I64(-1762727)]);
+
+    // A CPS evaluator with 30 recursive arms stays bounded and compiles fast
+    // instead of blowing up quadratically before the budget kicks in (rev1227-36).
+    let mut cps = String::from("{\ntype E = [`Lit(i64)");
+    for i in 0..30 {
+        cps.push_str(&format!(", `Op{i}(E)"));
+    }
+    cps.push_str(
+        "];\nlet rec eval = |e: E, k: fn(x: i64) -> i64| -> i64 select e {\n  `Lit(x) => k(x)",
+    );
+    for i in 0..30 {
+        cps.push_str(&format!(",\n  `Op{i}(a) => eval(a, |x| k(x + {i}))"));
+    }
+    cps.push_str("\n};\neval(`Op0(`Op1(`Op2(`Lit(1)))), |x| x)\n}");
+    let (gx, mut rx) = start(BitFlags::empty()).await?;
+    let t_cps = std::time::Instant::now();
+    let comp = gx.compile(ArcStr::from(cps)).await?;
+    let vals = produced(&gx, &mut rx, comp.exprs[0].id).await;
+    assert_eq!(vals, vec![Value::I64(4)]);
+    assert!(
+        t_cps.elapsed() < Duration::from_secs(3),
+        "30-arm CPS evaluator took {:?}",
+        t_cps.elapsed()
+    );
     Ok(())
 }
 
-/// Passing a function over a 26-layer helper DAG and running a closure-wrapping
-/// recursion both finish linearly thanks to cycle-free fingerprint memoization
-/// and O(1) stack cycle checks.
+/// Passing a function over a 26-layer acyclic helper DAG, a 28-layer helper DAG
+/// over a `let rec` helper, and running a closure-wrapping recursion all finish
+/// linearly thanks to closed-cycle fingerprint memoization and O(1) stack checks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fn_def_fingerprint_dag_and_closure_chain_scale_linearly() -> Result<()> {
     let mut src = String::from(
@@ -1565,8 +1612,62 @@ async fn fn_def_fingerprint_dag_and_closure_chain_scale_linearly() -> Result<()>
         t0.elapsed()
     );
 
+    // 28 layers of helpers sitting above a `let rec` helper stay linear too
+    // (rev1227-38: took >40s before closed-cycle memoization).
+    let mut rec_dag = String::from(
+        "{\nlet rec down = |x: i64| -> i64 select x { 0 => 0, _ => down(x - 1) };\n\
+         let a0 = |x: i64| -> i64 down(x);\nlet b0 = |x: i64| -> i64 down(x) + 1;\n",
+    );
+    for i in 1..28 {
+        rec_dag.push_str(&format!(
+            "let a{i} = |x: i64| -> i64 a{}(x) + b{}(x);\n\
+             let b{i} = |x: i64| -> i64 a{}(x) - b{}(x);\n",
+            i - 1,
+            i - 1,
+            i - 1,
+            i - 1
+        ));
+    }
+    rec_dag.push_str(
+        "let pick = |f: fn(x: i64) -> i64, x: i64| -> i64 x + 1;\npick(a27, 3)\n}",
+    );
+    let (gx, mut rx) = start(CFlag::FusionDisabled.into()).await?;
+    let t_rec = std::time::Instant::now();
+    let comp = gx.compile(ArcStr::from(rec_dag)).await?;
+    let vals = produced(&gx, &mut rx, comp.exprs[0].id).await;
+    assert_eq!(vals, vec![Value::I64(4)]);
+    assert!(
+        t_rec.elapsed() < Duration::from_secs(3),
+        "28-layer DAG over let rec took {:?} (expected milliseconds)",
+        t_rec.elapsed()
+    );
+
+    // Deep closure-wrapping chain (rev1227-28): at depth 5000, unmemoized
+    // fingerprinting takes >10s (cubic in depth), while memoized finishes well
+    // under 3s.
     let (gx, mut rx) = start(CFlag::FusionDisabled.into()).await?;
     let t1 = std::time::Instant::now();
+    let comp = gx
+        .compile(literal!(
+            r#"{
+                let rec f = |n: i64, g: fn(x: i64) -> i64| -> i64 select n {
+                    0 => 0,
+                    _ => f(n - 1, |x| g(x) + 1)
+                };
+                f(5000, |x| x)
+            }"#
+        ))
+        .await?;
+    let vals = produced(&gx, &mut rx, comp.exprs[0].id).await;
+    assert_eq!(vals, vec![Value::I64(0)]);
+    assert!(
+        t1.elapsed() < Duration::from_secs(3),
+        "depth-5000 closure-wrapping chain took {:?}",
+        t1.elapsed()
+    );
+
+    let (gx, mut rx) = start(CFlag::FusionDisabled.into()).await?;
+    let t2 = std::time::Instant::now();
     let comp = gx
         .compile(literal!(
             r#"{
@@ -1581,9 +1682,9 @@ async fn fn_def_fingerprint_dag_and_closure_chain_scale_linearly() -> Result<()>
     let vals = produced(&gx, &mut rx, comp.exprs[0].id).await;
     assert_eq!(vals, vec![Value::I64(80200)]);
     assert!(
-        t1.elapsed() < Duration::from_secs(5),
+        t2.elapsed() < Duration::from_secs(5),
         "depth-400 CPS chain took {:?}",
-        t1.elapsed()
+        t2.elapsed()
     );
     Ok(())
 }
@@ -1785,6 +1886,129 @@ async fn nested_hof_and_data_view_pause_while_dynamic_mutual_rec_deletes() -> Re
             vec![Value::I64(2), Value::I64(0), Value::I64(3)],
             "single-turn dynamic mutual recursion did not delete depth (flags={flags:?})"
         );
+
+        // 5. Single-turn dynamic mutual recursion with a `fn(..)` parameter
+        // (even one that the body calls) and with an `Any` parameter (even when
+        // passed `b` itself) still deletes shrunk depths (rev1227-37).
+        for (label, prog) in [
+            (
+                "fn param",
+                literal!(
+                    r#"
+                    let mut b: fn(n: i64, f: fn(x: i64) -> i64) -> i64 = |m: i64, f: fn(x: i64) -> i64| 0;
+                    let a = |n: i64, f: fn(x: i64) -> i64| -> i64 select n {
+                        0 => 0,
+                        _ => {
+                            let mut c = 0;
+                            c <- n ~ c + 1;
+                            f(c) + b(n - 1, f)
+                        }
+                    };
+                    b <- |m: i64, f: fn(x: i64) -> i64| -> i64 select m {
+                        0 => 0,
+                        _ => {
+                            let mut c = 0;
+                            c <- m ~ c + 1;
+                            f(c) + a(m - 1, f)
+                        }
+                    };
+                    let mut t: i64 = 0;
+                    a(t, |x| x)
+                    "#
+                ),
+            ),
+            (
+                "any param",
+                literal!(
+                    r#"
+                    let mut b: fn(n: i64, f: Any) -> i64 = |m: i64, f: Any| 0;
+                    let a = |n: i64, f: Any| -> i64 select n {
+                        0 => 0,
+                        _ => {
+                            let mut c = 0;
+                            c <- n ~ c + 1;
+                            c + b(n - 1, f)
+                        }
+                    };
+                    b <- |m: i64, f: Any| -> i64 select m {
+                        0 => 0,
+                        _ => {
+                            let mut c = 0;
+                            c <- m ~ c + 1;
+                            c + a(m - 1, f)
+                        }
+                    };
+                    let mut t: i64 = 0;
+                    a(t, b)
+                    "#
+                ),
+            ),
+        ] {
+            let (gx, mut rx) = start(flags).await?;
+            let comp = gx.compile(prog).await?;
+            let out = comp.exprs.last().unwrap().id;
+            let _ = produced(&gx, &mut rx, out).await;
+            let env = gx.get_env().await?;
+            let mut t = gx
+                .compile_ref_by_name(&env, &Scope::root(), &ModPath::from(["t"]))
+                .await?;
+            let mut answers = Vec::new();
+            for v in [2i64, 0, 2] {
+                t.set(v)?;
+                let batch = produced(&gx, &mut rx, out).await;
+                answers.push(batch.last().cloned().unwrap());
+            }
+            assert_eq!(
+                answers,
+                vec![Value::I64(2), Value::I64(0), Value::I64(3)],
+                "mutual recursion ({label}) did not delete depth (flags={flags:?})"
+            );
+        }
+
+        // 6. Nested HOF passing a struct holding a callback pauses and resumes.
+        let (gx, mut rx) = start(flags).await?;
+        let comp = gx
+            .compile(literal!(
+                r#"
+                let mut step: i64 = 0;
+                let render_box = |show: bool, w: { draw: fn() -> i64 }| -> i64 select show {
+                    true => (w.draw)(),
+                    false => -1
+                };
+                let b = select step { 3 => false, _ => true };
+                let leaf = || {
+                    let mut n = 0;
+                    n <- step ~ n + 1;
+                    n
+                };
+                let mid = || render_box(true, { draw: leaf });
+                let boxes = [{ draw: mid }];
+                render_box(b, boxes[0]$)
+                "#
+            ))
+            .await?;
+        let out = comp.exprs.last().unwrap().id;
+        let mut seen = vec![produced(&gx, &mut rx, out).await.last().cloned().unwrap()];
+        let env = gx.get_env().await?;
+        let mut step = gx
+            .compile_ref_by_name(&env, &Scope::root(), &ModPath::from(["step"]))
+            .await?;
+        for s in 1..=5i64 {
+            step.set(s)?;
+            seen.push(produced(&gx, &mut rx, out).await.last().cloned().unwrap());
+        }
+        let vals: Vec<i64> = seen
+            .iter()
+            .map(|v| match v {
+                Value::I64(n) => *n,
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            vals,
+            vec![1, 2, 3, -1, 4, 5],
+            "nested struct-callback HOF reset (flags={flags:?})"
+        );
     }
     Ok(())
 }
@@ -1950,6 +2174,36 @@ async fn debugger_cycle_log_drops_abstracts_and_caps_large_values() -> Result<()
         "replaced Abstract handle must drop immediately even with debugger cycle log active"
     );
 
+    // Deliver a short `Value::Bytes` slice of a 2 MB backing buffer, then
+    // replace it: the cycle log must NOT pin the backing buffer (rev1227-39).
+    struct DropBuf(Vec<u8>, StdArc<AtomicBool>);
+    impl AsRef<[u8]> for DropBuf {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+    impl Drop for DropBuf {
+        fn drop(&mut self) {
+            self.1.store(true, Ordering::SeqCst);
+        }
+    }
+    let buf_dropped = StdArc::new(AtomicBool::new(false));
+    let backing = bytes::Bytes::from_owner(DropBuf(
+        vec![0xabu8; 2 * 1024 * 1024],
+        buf_dropped.clone(),
+    ));
+    let hdr = backing.slice(0..8);
+    drop(backing);
+    res_ref.set(Value::Bytes(hdr.into()))?;
+    gx.wait_idle().await?;
+    assert!(!buf_dropped.load(Ordering::SeqCst), "live binding must hold slice");
+    res_ref.set(Value::Null)?;
+    gx.wait_idle().await?;
+    assert!(
+        buf_dropped.load(Ordering::SeqCst),
+        "short Bytes slice must not pin its backing buffer in the debugger cycle log"
+    );
+
     // Deliver a large array containing a drop witness, then replace it:
     // the array must not be pinned and the logged string must be capped.
     let arr_dropped = StdArc::new(AtomicBool::new(false));
@@ -2012,6 +2266,17 @@ async fn debugger_cycle_log_drops_abstracts_and_caps_large_values() -> Result<()
             assert!(
                 logged.iter().any(|t| t.starts_with(r#"[8, "x\"y\[z\]"#)),
                 "expected capped nested quoted string entry in {logged:?}"
+            );
+            let res_bytes: Vec<&str> = cycles
+                .iter()
+                .flat_map(|c| c.delivered.iter())
+                .filter(|d| d.name == "res")
+                .filter_map(|d| d.value.as_deref())
+                .filter(|v| v.starts_with("bytes:"))
+                .collect();
+            assert!(
+                !res_bytes.is_empty(),
+                "expected formatted short bytes slice logged for res"
             );
         }
         other => bail!("unexpected cycles reply: {other:?}"),

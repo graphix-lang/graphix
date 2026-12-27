@@ -588,11 +588,11 @@ fn gen_shadowed_dyn_hof(
             (ctx.fresh(), ctx.fresh(), ctx.fresh(), ctx.fresh(), ctx.fresh());
         vec![
             format!("type {tag}<'a> = Abstract<i64>"),
-            format!("impl Eq for {tag}<i64> {{ let eq = |a, b| a.0 == b.0 }}"),
-            format!("impl Eq for {tag}<string> {{ let eq = |a, b| false }}"),
+            format!("impl Display for {tag}<i64> {{ let fmt = |a| \"i\" }}"),
+            format!("impl Display for {tag}<string> {{ let fmt = |a| \"s\" }}"),
             format!(
                 "let {mk} = |w: 'a, h: fn(p: fn(x: i64) -> bool) -> bool| -> bool \
-                 {{ let chk = |t: {tag}<'a>| t == t; \
+                 {{ let chk = |t: {tag}<'a>| \"[t]\" == \"i\"; \
                  let g = |x: i64| {{ let t: {tag}<'a> = {tag}(x); chk(t) }}; h(g) }}"
             ),
             format!("let mut {hdyn}: fn(p: fn(x: i64) -> bool) -> bool = never()"),
@@ -1339,14 +1339,14 @@ fn gen_param_abstract_map_cast(
     let k1 = 1 + rng.below(5);
     let k2 = k1 + 1 + rng.below(5);
     let stmts = vec![
-        format!("type {bx}<'a> = Abstract<'a>"),
+        format!("type {bx}<'a: Ordered> = Abstract<'a>"),
         format!(
             "impl Cast for {bx}<i64> {{ let to_value = |b: {bx}<i64>| b.0 + i64:10 }}"
         ),
         format!("impl Cast for {bx}<string> {{}}"),
-        format!("impl Eq for {bx}<i64> {{ let eq = |x, y| x.0 == y.0 }}"),
+        format!("impl<'a: Ordered> Eq for {bx}<'a> {{ let eq = |x, y| x.0 == y.0 }}"),
         format!(
-            "impl Ord for {bx}<i64> {{ let cmp = |x, y| select x.0 > y.0 {{ \
+            "impl<'a: Ordered> Ord for {bx}<'a> {{ let cmp = |x, y| select x.0 > y.0 {{ \
              true => `Less, \
              false => select x.0 == y.0 {{ true => `Equal, false => `Greater }} }} }}"
         ),

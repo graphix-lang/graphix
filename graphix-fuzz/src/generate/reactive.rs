@@ -998,14 +998,16 @@ fn reactive_stress(
                 ctx.fresh(),
                 ctx.fresh(),
             );
-            stmts.push(format!("type {bx}<'a> = Abstract<'a>"));
+            stmts.push(format!("type {bx}<'a: Ordered> = Abstract<'a>"));
             stmts.push(format!(
                 "impl Cast for {bx}<i64> {{ let to_value = |b: {bx}<i64>| b.0 + i64:10 }}"
             ));
             stmts.push(format!("impl Cast for {bx}<string> {{}}"));
-            stmts.push(format!("impl Eq for {bx}<i64> {{ let eq = |a, b| a.0 == b.0 }}"));
             stmts.push(format!(
-                "impl Ord for {bx}<i64> {{ let cmp = |a, b| select a.0 > b.0 {{ \
+                "impl<'a: Ordered> Eq for {bx}<'a> {{ let eq = |a, b| a.0 == b.0 }}"
+            ));
+            stmts.push(format!(
+                "impl<'a: Ordered> Ord for {bx}<'a> {{ let cmp = |a, b| select a.0 > b.0 {{ \
                  true => `Less, \
                  false => select a.0 == b.0 {{ true => `Equal, false => `Greater }} }} }}"
             ));
