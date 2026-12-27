@@ -33,8 +33,14 @@ impl Tag {
     /// 60). It says something of a quiet production alone
     /// ([`Tag::moved`]): a fire says as much to every reader.
     pub const MOVED_BIT: u8 = 0x10;
+    /// "a catch-up delivery or step-birth fire, not a genuine event of
+    /// this cycle" (kernel disc bit 59). Held only on a triggering
+    /// production ([`Tag::is_caught_up`]): going quiet clears it.
+    pub const CAUGHT_UP_BIT: u8 = 0x08;
     /// Fired this cycle, not a bottom — the ordinary production.
     pub const FIRED: Tag = Tag(0);
+    /// Fired this cycle as a catch-up or step-birth delivery.
+    pub const CAUGHT_UP: Tag = Tag(Self::CAUGHT_UP_BIT);
     /// A value-channel refresh: present, valid, did not fire.
     pub const STALE: Tag = Tag(Self::STALE_BIT);
     /// A quiet value its readers recompute from: one a resume or an entry
@@ -46,14 +52,18 @@ impl Tag {
     /// has never produced.
     pub const STALE_BOTTOM: Tag = Tag(Self::TAINT_BIT | Self::STALE_BIT);
 
-    /// Wrap a raw tag byte; other bits are dropped, and `MOVED` is kept
-    /// only under `STALE`.
+    /// Wrap a raw tag byte; other bits are dropped, `MOVED` is kept only
+    /// under `STALE`, and `CAUGHT_UP` is kept only when not `STALE`.
     #[inline]
     pub fn from_raw(bits: u8) -> Self {
         const _: () = assert!(Tag::MOVED_BIT == Tag::STALE_BIT >> 1);
-        let masked = bits & (Self::STALE_BIT | Self::TAINT_BIT | Self::MOVED_BIT);
+        const _: () = assert!(Tag::CAUGHT_UP_BIT == Tag::STALE_BIT >> 2);
+        let masked = bits
+            & (Self::STALE_BIT | Self::TAINT_BIT | Self::MOVED_BIT | Self::CAUGHT_UP_BIT);
         let keep_moved = (masked & Self::STALE_BIT) >> 1;
-        Tag((masked & !Self::MOVED_BIT) | (masked & keep_moved))
+        let keep_caught_up = (!masked & Self::STALE_BIT) >> 2;
+        Tag((masked & !(Self::MOVED_BIT | Self::CAUGHT_UP_BIT))
+            | (masked & (keep_moved | keep_caught_up)))
     }
 
     pub fn bits(self) -> u8 {
@@ -85,16 +95,31 @@ impl Tag {
         self.0 & QUIET_MOVED == QUIET_MOVED
     }
 
-    /// Bottom ORs, fired ORs (so the STALE bit ANDs), and a quiet join
-    /// moved when an input did. `FIRED` is the identity for bottom and
-    /// absorbing for firing.
+    /// A triggering production that came only from a catch-up delivery or
+    /// step-birth constant/standing promotion, not from a genuine event of
+    /// this cycle.
+    #[inline]
+    pub fn is_caught_up(self) -> bool {
+        self.0 & (Self::STALE_BIT | Self::CAUGHT_UP_BIT) == Self::CAUGHT_UP_BIT
+    }
+
+    /// Bottom ORs, fired ORs (so the STALE bit ANDs), a quiet join moved
+    /// when an input did, and a triggering join is caught-up iff every
+    /// triggering input was caught-up. `FIRED` is the identity for bottom
+    /// and absorbing for genuine firing.
     #[inline]
     pub fn join(self, other: Tag) -> Tag {
         const _: () = assert!(Tag::MOVED_BIT == Tag::STALE_BIT >> 1);
+        const _: () = assert!(Tag::CAUGHT_UP_BIT == Tag::STALE_BIT >> 2);
         let either = self.0 | other.0;
         let quiet = (self.0 & other.0) & Self::STALE_BIT;
         let moved = either & Self::MOVED_BIT & (quiet >> 1);
-        Tag((either & Self::TAINT_BIT) | quiet | moved)
+        let not_genuine_a =
+            (self.0 & Self::STALE_BIT) | ((self.0 & Self::CAUGHT_UP_BIT) << 2);
+        let not_genuine_b =
+            (other.0 & Self::STALE_BIT) | ((other.0 & Self::CAUGHT_UP_BIT) << 2);
+        let caught_up = ((not_genuine_a & not_genuine_b) & !quiet) >> 2;
+        Tag((either & Self::TAINT_BIT) | quiet | moved | caught_up)
     }
 
     /// Set the STALE bit, keeping bottomness: the tag a resident
@@ -102,7 +127,7 @@ impl Tag {
     /// moved in the cycle it was computed in, never after.
     #[inline]
     pub fn quiet(self) -> Tag {
-        Tag((self.0 | Self::STALE_BIT) & !Self::MOVED_BIT)
+        Tag((self.0 | Self::STALE_BIT) & !(Self::MOVED_BIT | Self::CAUGHT_UP_BIT))
     }
 
     /// Clear the STALE bit, keeping bottomness: a fresh reader sees a
@@ -117,6 +142,16 @@ impl Tag {
     pub fn moved_if(self, moved: bool) -> Tag {
         match moved && !self.triggers() {
             true => Tag(self.0 | Self::MOVED_BIT),
+            false => self,
+        }
+    }
+
+    /// This triggering tag with `CAUGHT_UP` when `caught_up`; a quiet tag
+    /// is unchanged.
+    #[inline]
+    pub fn caught_up_if(self, caught_up: bool) -> Tag {
+        match caught_up && self.triggers() {
+            true => Tag(self.0 | Self::CAUGHT_UP_BIT),
             false => self,
         }
     }
@@ -210,6 +245,13 @@ impl TagValue {
     #[inline]
     pub fn fired(v: Value) -> Self {
         Self::tagged(v, Tag::FIRED)
+    }
+
+    /// A catch-up or step-birth delivery: fires consumers, not a genuine
+    /// event of this cycle for `await`.
+    #[inline]
+    pub fn caught_up(v: Value) -> Self {
+        Self::tagged(v, Tag::CAUGHT_UP)
     }
 
     /// A value-channel refresh: present and valid, did not fire.

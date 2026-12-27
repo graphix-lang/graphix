@@ -586,7 +586,12 @@ What the step learned joins its inputs when it is deselected
 (`TrackedFires::deselect`), so a fire of it between two runs is owed to
 the step's next entry.
 An arm of a step's select does the same; it did not run in the cycle it
-is deselected, so the select observes that cycle's fires again. A
+is deselected, so the select observes that cycle's fires again. Unlike
+steps of a machine (which share a single pending set so an event read by
+one step is spent for later steps), the arms and guards of a step's
+select (`CFlag::SeqStep`) each keep their own pending set for `live`
+inputs as well as for step-entry inputs: another arm reading a `live`
+change does not spend it for a sleeping arm or guard that wakes later. A
 passed step is asleep from the cycle it is passed, whatever
 its machine does after; a step selected when its machine falls asleep
 saw every write until then, walked or not (`all_fell_asleep`). A step's
@@ -713,27 +718,33 @@ what it reads nothing (`wake::in_body`, `design/bind_driven_bodies.md`).
   injects nothing for it, and a bit from before it was learned stays.
   `deselect` moves the set into `per_arm`; a sleep that is no deselect
   (a machine's) keeps it.
-- `entry`: for a `CFlag::SeqStep` select, step-entry inputs (`#seqpc` and
-  `#seqs...`) are tracked per consumer (arms and guards alike) rather than
-  in shared `pending`: each consumer spends its own bit on its first
-  evaluation in the run, and rebirth clears all bits for the next run, so
-  an earlier arm cannot steal step-entry fires from a later arm or guard.
-- `pending`: the fires no evaluation has consumed, one bit per input, so
-  N fires conflate to one catch-up at the standing value (for `awaited`
-  inputs, the last genuinely-fired `Value` is saved alongside the bit so
-  an event on a stream that went bottom before `await` entry is still
-  delivered, and catch-up injections from `wake::inject` do not stamp
-  `fired_at` so `forget_before` drops pre-run replies). A select's
-  `observe` records a cycle's fires of the tracked inputs before any
-  routing, and again after a deselect; the machine records them once its
-  steps ran, but for those an evaluated step reads (`observe_except`);
+- `step_select` (`StepSelectFires`): for a `CFlag::SeqStep` select, both
+  step-entry inputs (`#seqpc` and `#seqs...`) and `live` inputs are
+  tracked per consumer (arms and guards alike) rather than in shared
+  `pending`. Each consumer spends its own step-entry bit on its first
+  evaluation in the run (reset on rebirth via `clear_entry`), and keeps
+  its own `live_pending` set so one arm reading a `live` change does not
+  spend it for another arm or guard that wakes later; `run_guard`
+  delivers both step-entry and `live_pending` fires for the guard's own
+  consumer slot.
+- `pending`: for a `SeqMachine`, `RunEvent` select, or `Absent` call,
+  the fires no evaluation has consumed, one bit per input, so N fires
+  conflate to one catch-up at the standing value (for `awaited` inputs,
+  the last genuinely-fired `Value` is saved alongside the bit so an
+  event on a stream that went bottom before `await` entry is still
+  delivered; catch-up deliveries carry `Tag::CAUGHT_UP_BIT`, propagated
+  through joins and derived bindings in that cycle, so `await` ignores
+  both injected variables and values computed solely from them). A
+  select's `observe` records a cycle's fires of the tracked inputs before
+  any routing, and again after a deselect; the machine records them once
+  its steps ran, but for those an evaluated step reads (`observe_except`);
   `observe_late` records a late fire (`Event::late`) to a reader inside
   a consumer that does not run this cycle. `deliver` injects, for the
-  step or arm body about to run, each pending input it reads as a FIRED
-  entry at the standing value (or the saved value for an `await` step),
-  scoped to that evaluation (`restore`), and clears the bits; a
-  non-awaited input that is bottom spends its bit and injects nothing.
-  The bits survive sleep.
+  step, arm, or guard about to run, each pending input it reads as a
+  caught-up FIRED entry (`Tag::CAUGHT_UP`) at the standing value (or the
+  saved value for an `await` step), scoped to that evaluation
+  (`restore`), and clears the consumer's bits; a non-awaited input that
+  is bottom spends its bit and injects nothing. The bits survive sleep.
 - `carried`: the fires of a step's own `let`s, which belong to the entry
   of the first later step that reads them (`enter`).
 - `clock` (`ArmClock`): per consumer, the first cycle whose writes it

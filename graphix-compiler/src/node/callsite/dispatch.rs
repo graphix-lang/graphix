@@ -729,8 +729,10 @@ impl CallSite {
                         && !cur.tag().is_bottom()
                         && !cur.tag().triggers()
                     {
-                        let fired =
-                            TagValue::tagged(cur.value_cloned(), cur.tag().fresh());
+                        let fired = TagValue::tagged(
+                            cur.value_cloned(),
+                            cur.tag().fresh().caught_up_if(true),
+                        );
                         if publish_production(
                             ctx,
                             Feeds::Id(arg.id),
@@ -747,8 +749,11 @@ impl CallSite {
                     Some((_, tv)) => tv.clone(),
                     None if keep == Keep::Stored && !arg.stage.is_default() => {
                         let Some((tv, _)) = ctx.rt.store_get(&arg.id) else { continue };
-                        let tag =
-                            if reissue { tv.tag().fresh() } else { tv.tag().quiet() };
+                        let tag = if reissue {
+                            tv.tag().fresh().caught_up_if(true)
+                        } else {
+                            tv.tag().quiet()
+                        };
                         TagValue::tagged(tv.value_cloned(), tag)
                     }
                     None => continue,
@@ -757,7 +762,10 @@ impl CallSite {
                     continue;
                 }
                 let tv = if reissue && !arg.stage.is_default() {
-                    TagValue::tagged(tv.value_cloned(), tv.tag().fresh())
+                    TagValue::tagged(
+                        tv.value_cloned(),
+                        tv.tag().fresh().caught_up_if(true),
+                    )
                 } else {
                     tv
                 };
@@ -808,10 +816,12 @@ impl CallSite {
                     // birth and fresh frame.
                     let tv = match (renew, step_due) {
                         (true, _) => {
+                            let prev = mem::replace(&mut ctx.event.caught_up_birth, true);
                             let owed =
                                 crate::node::wake::deliver_owed(ctx, |r| f.refs(r));
                             let tv = ctx.born(|ctx| f.update(ctx, arg_refs).clone());
                             TrackedFires::restore(ctx.event, owed);
+                            ctx.event.caught_up_birth = prev;
                             tv
                         }
                         (false, true) if !fresh_step => {
@@ -908,7 +918,9 @@ impl CallSite {
             Some(mut tv)
                 if force_fresh && !(tv.tag().is_bottom() && ctx.event.reborn()) =>
             {
-                let tag = tv.tag().fresh();
+                let caught_up = (!tv.tag().triggers() || tv.tag().is_caught_up())
+                    && fnode_tag.is_caught_up();
+                let tag = tv.tag().fresh().caught_up_if(caught_up);
                 tv.retag(tag);
                 self.resident.set(tv)
             }
