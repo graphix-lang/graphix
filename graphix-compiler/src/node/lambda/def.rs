@@ -7,7 +7,7 @@ use crate::{
     effects::{LambdaFacts, NoLoop, RecursionKind},
     env::{Bind, Env, Lexical},
     expr::{Arg, Expr, ExprId, LambdaBody, ModPath},
-    ide::ExprTypeSite,
+    ide::{ExprTypeSite, Ide, IdeMode},
     image::ImageDecoder,
     node::collection::CollectionIntrinsic,
     reference::{Captures, Lives},
@@ -1279,12 +1279,12 @@ impl LambdaDef {
             .get_or_init(|| self.scope.append_place("fn", spec, None).lexical)
             .clone();
         let scope = Scope { lexical, ..Scope::root() };
-        let (mut ide_bind_mark, mut ide_field_ref_mark, mut ide_held_mark) = (0, 0, 0);
-        ctx.env.with_ide(|ide| {
-            ide_bind_mark = ide.binds.len();
-            ide_field_ref_mark = ide.field_refs.len();
-            ide_held_mark = ide.held.len();
-        });
+        let scratch_ide = if ctx.env.ide.is_lsp() {
+            IdeMode::Lsp(Some(Arc::new(Mutex::new(Ide::new()))))
+        } else {
+            IdeMode::Warnings(Arc::new(Mutex::new(Vec::new())))
+        };
+        let saved_ide = std::mem::replace(&mut ctx.env.ide, scratch_ide);
         ctx.def_gate_depth += 1;
         let res = ctx.with_restored(self.env.clone(), |ctx| {
             let compiling = BodyCompile {
@@ -1314,11 +1314,7 @@ impl LambdaDef {
             checked
         });
         ctx.def_gate_depth -= 1;
-        ctx.env.with_ide(|ide| {
-            ide.binds.truncate(ide_bind_mark);
-            ide.field_refs.truncate(ide_field_ref_mark);
-            ide.held.truncate(ide_held_mark);
-        });
+        ctx.env.ide = saved_ide;
         res
     }
 

@@ -2323,7 +2323,7 @@ impl Impl {
         {
             return Ok(());
         }
-        let Ok(CanonicalTarget { typ: Type::Abstract { id, .. }, .. }) =
+        let Ok(CanonicalTarget { typ: Type::Abstract { .. }, .. }) =
             resolve_target(&ctx.env, &self.def.target)
         else {
             return Ok(());
@@ -2343,21 +2343,111 @@ impl Impl {
         let (res, _discarded) = bounds::in_task(true, || -> Result<()> {
             let mut known: LPooled<AHashMap<usize, TVar>> = LPooled::take();
             let opened_target = self.def.target.reset_tvars_with(&mut known);
+            let Ok(canonical) = resolve_target(&ctx.env, &opened_target) else {
+                return Ok(());
+            };
+            let Type::Abstract { id, params: opened_params } = &canonical.typ else {
+                return Ok(());
+            };
             let mut param_tvars: SmallVec<[TVar; 4]> =
-                SmallVec::with_capacity(self.def.params.len());
-            for sr in self.def.params.iter() {
-                if let Some(tv) = known.get(&sr.slot_addr()) {
-                    param_tvars.push(tv.clone());
+                SmallVec::with_capacity(opened_params.len());
+            for p in opened_params.iter() {
+                match p {
+                    Type::TVar(tv) => param_tvars.push(tv.clone()),
+                    _ => return Ok(()),
                 }
             }
-            let decl_params = ctx.env.abstract_declared_params(id, None);
+            let decl_params = ctx
+                .env
+                .abstract_declared_params(
+                    *id,
+                    canonical.resolved.as_ref().map(|(r, _)| r.as_ref()),
+                )
+                .filter(|ps| ps.len() == param_tvars.len());
+            fn bound_mentions(t: &Type, cell: Option<&TVar>, name: &ArcStr) -> bool {
+                fn go(
+                    t: &Type,
+                    cell: Option<&TVar>,
+                    name: &ArcStr,
+                    seen: &mut crate::typ::PinnedNodeSet,
+                ) -> bool {
+                    ensure_sufficient(|| {
+                        if !seen.visit_node(t) {
+                            return false;
+                        }
+                        match t {
+                            Type::TVar(v) => {
+                                cell.is_some_and(|tv| v.same_cell(tv))
+                                    || v.name == *name
+                                    || v.binding()
+                                        .is_some_and(|b| go(&b, cell, name, seen))
+                            }
+                            Type::Param(n) => n == name,
+                            _ => {
+                                let mut hit = false;
+                                t.for_each_child(&mut |c| {
+                                    if !hit && go(c, cell, name, seen) {
+                                        hit = true;
+                                    }
+                                });
+                                hit
+                            }
+                        }
+                    })
+                }
+                go(t, cell, name, &mut crate::typ::PinnedNodeSet::new())
+            }
+            let n = param_tvars.len();
+            let mut order: SmallVec<[usize; 4]> = SmallVec::with_capacity(n);
+            let mut done: SmallVec<[bool; 4]> = smallvec::smallvec![false; n];
+            for _ in 0..n {
+                let mut progressed = false;
+                for i in 0..n {
+                    if done[i] {
+                        continue;
+                    }
+                    let ready = (0..n).all(|j| {
+                        j == i || done[j] || {
+                            let in_decl = decl_params.is_some_and(|ps| {
+                                ps[i]
+                                    .1
+                                    .as_ref()
+                                    .is_some_and(|b| bound_mentions(b, None, &ps[j].0))
+                            });
+                            let in_cell = param_tvars[i].cell_above().iter().any(|b| {
+                                bound_mentions(
+                                    b,
+                                    Some(&param_tvars[j]),
+                                    &param_tvars[j].name,
+                                )
+                            });
+                            !in_decl && !in_cell
+                        }
+                    });
+                    if ready {
+                        done[i] = true;
+                        order.push(i);
+                        progressed = true;
+                    }
+                }
+                if !progressed {
+                    for i in 0..n {
+                        if !done[i] {
+                            done[i] = true;
+                            order.push(i);
+                        }
+                    }
+                    break;
+                }
+            }
             let mut union_subst: LPooled<AHashMap<usize, Type>> = LPooled::take();
-            let mut name_subst: LPooled<AHashMap<ArcStr, Type>> = LPooled::take();
-            for (i, tv) in param_tvars.iter().enumerate() {
+            let mut decl_name_subst: LPooled<AHashMap<ArcStr, Type>> = LPooled::take();
+            let mut impl_name_subst: LPooled<AHashMap<ArcStr, Type>> = LPooled::take();
+            for &i in order.iter() {
+                let tv = &param_tvars[i];
                 let mut bounds_list: SmallVec<[Type; 2]> = SmallVec::new();
-                if let Some(Some(db)) = decl_params.and_then(|ps| ps.get(i)).map(|p| &p.1)
-                {
-                    let sub = db.replace_tvars(&name_subst).normalize();
+                if let Some(Some(db)) = decl_params.map(|ps| &ps[i].1) {
+                    let sub = db.replace_tvars(&decl_name_subst).normalize();
                     if !matches!(sub, Type::Any) {
                         bounds_list.push(sub);
                     }
@@ -2366,6 +2456,7 @@ impl Impl {
                     let sub = c
                         .replace_cells(&union_subst)
                         .unwrap_or_else(|| c.clone())
+                        .replace_tvars(&impl_name_subst)
                         .normalize();
                     if !matches!(sub, Type::Any) && !bounds_list.contains(&sub) {
                         bounds_list.push(sub);
@@ -2396,9 +2487,9 @@ impl Impl {
                     Type::Set(TypSlice::from_iter([l_r, r_r]))
                 };
                 union_subst.insert(tv.cell_addr(), union_ty.clone());
-                name_subst.insert(tv.name.clone(), union_ty.clone());
-                if let Some((dname, _)) = decl_params.and_then(|ps| ps.get(i)) {
-                    name_subst.insert(dname.clone(), union_ty);
+                impl_name_subst.insert(tv.name.clone(), union_ty.clone());
+                if let Some((dname, _)) = decl_params.map(|ps| &ps[i]) {
+                    decl_name_subst.insert(dname.clone(), union_ty);
                 }
             }
             let union_target =

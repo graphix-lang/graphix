@@ -8559,6 +8559,78 @@ run!(
 );
 
 run!(
+    d100_ord_parametric_cross_param_bound_order_independent,
+    r#"{
+        type Job1<'b: Ordered, 'a: ['b, null]> = Abstract<('a, 'b)>;
+        impl<'b: Ordered, 'a: ['b, null]> Ord for Job1<'b, 'a> {
+            let cmp = |a, b| select a.0.1 < b.0.1 {
+                true => `Less,
+                false => select a.0.1 > b.0.1 { true => `Greater, false => `Equal }
+            }
+        };
+        type Job2<'a: ['b, null], 'b: Ordered> = Abstract<('a, 'b)>;
+        impl<'a: ['b, null], 'b: Ordered> Ord for Job2<'a, 'b> {
+            let cmp = |a, b| select a.0.1 < b.0.1 {
+                true => `Less,
+                false => select a.0.1 > b.0.1 { true => `Greater, false => `Equal }
+            }
+        };
+        type Job3<'a: Array<'b>, 'b: Ordered> = Abstract<('a, 'b)>;
+        impl<'a: Array<'b>, 'b: Ordered> Ord for Job3<'a, 'b> {
+            let cmp = |a, b| select a.0.1 < b.0.1 {
+                true => `Less,
+                false => select a.0.1 > b.0.1 { true => `Greater, false => `Equal }
+            }
+        };
+        type Job4<'a: ['b, null], 'b: Ordered> = Abstract<('a, 'b)>;
+        impl<'b: Ordered, 'a: ['b, null]> Ord for Job4<'a, 'b> {
+            let cmp = |a, b| select a.0.1 < b.0.1 {
+                true => `Less,
+                false => select a.0.1 > b.0.1 { true => `Greater, false => `Equal }
+            }
+        };
+        type Job5<'a: ['b, null], 'b: Ordered> = Abstract<('a, 'b)>;
+        impl<'b: ['a, null], 'a: Ordered> Ord for Job5<'b, 'a> {
+            let cmp = |a, b| select a.0.1 < b.0.1 {
+                true => `Less,
+                false => select a.0.1 > b.0.1 { true => `Greater, false => `Equal }
+            }
+        };
+        let a1: Any = Job1((null, 1));
+        let b1: Any = Job1(("x", "y"));
+        let a2: Any = Job2((null, 1));
+        let b2: Any = Job2(("x", "y"));
+        let a3: Any = Job3(([1], 1));
+        let b3: Any = Job3((["x"], "y"));
+        let a4: Any = Job4((null, 1));
+        let b4: Any = Job4(("x", "y"));
+        let a5: Any = Job5((null, 1));
+        let b5: Any = Job5(("x", "y"));
+        (
+            a1 < b1 || b1 < a1,
+            a2 < b2 || b2 < a2,
+            a3 < b3 || b3 < a3,
+            a4 < b4 || b4 < a4,
+            a5 < b5 || b5 < a5,
+        )
+    }"#,
+    prints("[true, true, true, true, true]")
+);
+
+run!(
+    d100_ord_parametric_cross_param_bound_refuses_ord_cmp,
+    r#"{
+        type Job<'a: ['b, null], 'b: Ordered> = Abstract<('a, 'b)>;
+        impl<'a: ['b, null], 'b: Ordered> Ord for Job<'a, 'b> {
+            let cmp = |a, b| Ord::cmp(a.0.1, b.0.1)
+        };
+        1
+    }"#,
+    refused("must work when two instantiations meet as a union");
+    FuseExpect::None
+);
+
+run!(
     core_trait_capture_annotated_self_constructing_let_allowed,
     r#"{
         type V = Abstract<i64>;
