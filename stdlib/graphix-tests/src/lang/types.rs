@@ -18877,11 +18877,9 @@ run!(
             false => select a.0 > b.0 { true => `Greater, false => `Equal }
         }
     };
-    let a: Box<fn(x: i64) -> i64> = Box(|x| x);
-    let b: Box<fn(x: i64) -> i64> = Box(|x| x + 1);
-    a < b
+    Box(1) < Box(2)
 }"#,
-    refused("Box<fn(x: i64) -> i64> has no Ord implementation");
+    refused("with no specialization");
     FuseExpect::None
 );
 
@@ -18893,20 +18891,18 @@ run!(
         let eq = |a: Box<i64>, b: Box<i64>| a.0 == b.0;
         let hash = |a: Box<i64>| a.0
     };
-    let a: Box<[fn(x: i64) -> i64, fn(x: string) -> string]> = Box(|x: i64| x);
-    let b: Box<[fn(x: i64) -> i64, fn(x: string) -> string]> = Box(|x: string| x);
-    a == b
+    Box(1) == Box(2)
 }"#,
-    refused("has no Eq implementation");
+    refused("with no specialization");
     FuseExpect::None
 );
 
 run!(
     specialized_ord_impl_head_accepts_matched_instantiation,
     r#"{
-    type Box<'a> = Abstract<'a>;
-    impl Ord for Box<i64> {
-        let cmp = |a: Box<i64>, b: Box<i64>| select a.0 < b.0 {
+    type Box<'a: Ordered> = Abstract<'a>;
+    impl<'a: Ordered> Ord for Box<'a> {
+        let cmp = |a, b| select a.0 < b.0 {
             true => `Less,
             false => select a.0 > b.0 { true => `Greater, false => `Equal }
         }

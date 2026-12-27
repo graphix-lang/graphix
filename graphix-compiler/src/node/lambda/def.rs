@@ -7,7 +7,7 @@ use crate::{
     effects::{LambdaFacts, NoLoop, RecursionKind},
     env::{Bind, Env, Lexical},
     expr::{Arg, Expr, ExprId, LambdaBody, ModPath},
-    ide::ExprTypeSite,
+    ide::{ExprTypeSite, Ide, IdeMode},
     image::ImageDecoder,
     node::collection::CollectionIntrinsic,
     reference::{Captures, Lives},
@@ -30,7 +30,10 @@ use std::{
     cmp::Ordering,
     fmt,
     hash::Hash,
-    sync::{Arc as SArc, OnceLock, Weak},
+    sync::{
+        Arc as SArc, OnceLock, Weak,
+        atomic::{AtomicBool, Ordering as AtomicOrdering},
+    },
 };
 use triomphe::Arc;
 
@@ -447,6 +450,10 @@ pub struct LambdaDef {
     pub(crate) bind_id: OnceLock<BindId>,
     pub(crate) trait_method: OnceLock<MethodRequirement>,
     pub captures: OnceLock<Captures>,
+    /// Whether this definition's `#[pure]` assertion has already passed an
+    /// analysis: later builds that do not instantiate this definition need not
+    /// re-judge it from conservative `def_facts`.
+    pure_passed: AtomicBool,
 }
 
 impl LambdaDef {
@@ -524,6 +531,7 @@ impl LambdaDef {
             source,
             origin,
             level,
+            false,
         )
     }
 
@@ -568,6 +576,7 @@ impl LambdaDef {
             source,
             origin,
             level,
+            true,
         );
         if let Some(bid) = bind_id {
             let _ = def.bind_id.set(bid);
@@ -605,6 +614,7 @@ impl LambdaDef {
             source,
             DefOrigin::Runtime(init),
             level,
+            false,
         )
     }
 
@@ -624,6 +634,7 @@ impl LambdaDef {
         source: ExprId,
         origin: DefOrigin,
         level: Level,
+        pure_passed: bool,
     ) -> Self {
         LambdaDef {
             id,
@@ -646,7 +657,16 @@ impl LambdaDef {
             bind_id: OnceLock::new(),
             trait_method: OnceLock::new(),
             captures: OnceLock::new(),
+            pure_passed: AtomicBool::new(pure_passed),
         }
+    }
+
+    pub(crate) fn pure_passed(&self) -> bool {
+        self.pure_passed.load(AtomicOrdering::Relaxed)
+    }
+
+    pub(crate) fn mark_pure_passed(&self) {
+        self.pure_passed.store(true, AtomicOrdering::Relaxed);
     }
 }
 
@@ -949,6 +969,44 @@ impl LambdaDef {
         }
     }
 
+    /// Visit every `(Option<ExprId>, &Type)` stored in this definition's
+    /// `DefTable` and lexically nested lambdas' `DefTable`s.
+    pub(crate) fn for_each_table_expr_type(
+        &self,
+        f: &mut dyn FnMut(Option<ExprId>, &Type),
+    ) {
+        let Some(tables) = self.table.get() else { return };
+        let imaged = DefTable::imaged(tables);
+        let mut work: SmallVec<[&DefTable; 4]> = SmallVec::from_iter([&*tables.table]);
+        if !SArc::ptr_eq(&imaged, &tables.table) {
+            work.push(&*imaged);
+        }
+        while let Some(table) = work.pop() {
+            for (&id, t) in table.types.iter() {
+                f(Some(id), t);
+            }
+            for (&id, ts) in table.aux.iter() {
+                for t in ts.iter() {
+                    f(Some(id), t);
+                }
+            }
+            for t in table.formals.iter() {
+                f(None, t);
+            }
+            for (&id, ft) in table.ftypes.iter() {
+                f(Some(id), &Type::Fn(ft.clone()));
+            }
+            for (&id, ps) in table.copies.iter() {
+                for (_, t) in ps.iter() {
+                    f(Some(id), t);
+                }
+            }
+            for inner in table.lambdas.values() {
+                work.push(inner);
+            }
+        }
+    }
+
     /// Record every expression's written span and type snapshot from this
     /// definition's check (`DefTable`), including defaults and nested lambdas.
     pub(crate) fn record_expr_types(&self, out: &mut Vec<ExprTypeSite>) {
@@ -1197,6 +1255,69 @@ impl LambdaDef {
     }
 
     /// Build an instance of this definition at a call site (or definition check).
+    /// Typecheck a source definition's body at a synthetic argument signature
+    /// (`sig`, `args`) without modifying its recorded table, facts, or IDE
+    /// state, discarding the temporary instance on exit. Used to verify that a
+    /// parametric `Eq`/`Ord` impl method typechecks over unions of instances.
+    pub(crate) fn check_body_at_union(
+        &self,
+        ctx: &mut CompileCtx,
+        sig: TypArc<FnType>,
+        args: &mut [Node],
+    ) -> Result<()> {
+        let DefOrigin::Source { data, body_lexical, .. } = &self.origin else {
+            return Ok(());
+        };
+        let Some(source) = data.get() else {
+            return Ok(());
+        };
+        let SourceData { body, spec, enclosing } = source;
+        let DefBody::Expr(body) = body else {
+            return Ok(());
+        };
+        let lexical = body_lexical
+            .get_or_init(|| self.scope.append_place("fn", spec, None).lexical)
+            .clone();
+        let scope = Scope { lexical, ..Scope::root() };
+        let scratch_ide = if ctx.env.ide.is_lsp() {
+            IdeMode::Lsp(Some(Arc::new(Mutex::new(Ide::new()))))
+        } else {
+            IdeMode::Warnings(Arc::new(Mutex::new(Vec::new())))
+        };
+        let saved_ide = std::mem::replace(&mut ctx.env.ide, scratch_ide);
+        ctx.def_gate_depth += 1;
+        let res = ctx.with_restored(self.env.clone(), |ctx| {
+            let compiling = BodyCompile {
+                share: self.shared.get().clone(),
+                checking: true,
+                seed_specs: true,
+                types: None,
+                around: enclosing.clone(),
+            };
+            let outer = ctx.body.replace(compiling);
+            let built = GXLambda::new(
+                ctx,
+                CFlag::CheckOnly.into(),
+                self.id,
+                sig,
+                super::instance::Typing::Definition,
+                self.argspec.clone(),
+                args,
+                &scope,
+                ExprId::new(),
+                body.as_ref().clone(),
+            );
+            ctx.body = outer;
+            let mut f = built?;
+            let checked = f.typecheck0(ctx, args);
+            ctx.discard_apply(Box::new(f));
+            checked
+        });
+        ctx.def_gate_depth -= 1;
+        ctx.env.ide = saved_ide;
+        res
+    }
+
     pub(crate) fn instantiate(
         &self,
         scope: &Scope,

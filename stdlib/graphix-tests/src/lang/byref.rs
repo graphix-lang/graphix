@@ -1240,7 +1240,8 @@ run!(
 
 run!(any_reference_equality_selects_the_instantiated_impl, r#"{
     type Box<'t> = Abstract<'t>;
-    impl Eq for Box<i64> { let eq = |a, b| false };
+    type Other = Abstract<i64>;
+    impl Eq for Other { let eq = |a, b| false };
     let x = 1;
     let r: Any = &x;
     let s: Any = &x;
@@ -1298,9 +1299,9 @@ async fn any_reference_ordering_is_refused(mode: Mode) -> Result<()> {
         "map::filter_map_kv({1 => 2}, |_, v| `Keep((a, v)))",
         "{let nested: Any = (1, [a]); array::sort([nested])}",
         "{type Box = Abstract<&i64>; let b: Any = Box(&x); array::sort([b])}",
-        "{type Box<'t> = Abstract<'t>; impl Eq for Box<i64> {let eq = |a, b| true}; impl Ord for Box<i64> {let cmp = |a, b| `Equal}; let b: Any = Box(a); array::sort([b])}",
+        "{type Box<'t> = Abstract<'t>; let b: Any = Box(a); array::sort([b])}",
         "{type Box = Abstract<Any>; impl Eq for Box {let eq = |a, b| true}; let b = Box(a); b <= b}",
-        "{type Box<'t> = Abstract<'t>; impl Eq for Box<i64> {let eq = |a, b| true}; impl Ord for Box<i64> {let cmp = |a, b| `Equal}; let b = Box(a); b <= b}",
+        "{type Box<'t> = Abstract<'t>; let b = Box(a); b <= b}",
         "array::len(array::sort([a]))",
         "map::len({a => 1})",
     ] {

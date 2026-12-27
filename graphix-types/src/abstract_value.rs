@@ -204,24 +204,11 @@ impl GxAbstract {
         Type::Abstract { id: self.id, params: self.params.clone() }
     }
 
-    // CR claude for eric: [bug/high] Since D93(a), two instances of one abstract type
-    // can meet in one sort or map, and a pair of them is compared by payload while a
-    // pair of one instance is compared by the type's own `Ord` or `Eq`, because this
-    // returns `None` for parameters that don't fit each other. Two orders mixed is no
-    // order: with `impl<'a> Ord for Job<'a>` putting the higher priority first, `a < b
-    // && b < c && c < a` is true over `[Job<string>, Job<i64>]`, a sort comes out in
-    // the wrong order, and a map of 200 keys can't find 32 of them. With an `Eq` of its
-    // own, `==` stops being transitive. b30e3195f grouped by instance first and had
-    // neither. THE BOTTOM-KEY RULE in design/traits.md already forbids a fallback
-    // decided pair by pair. One impl that covers both instances should serve the pair,
-    // called at the union of the parameters; what to do where only one instance has an
-    // impl, or each has its own, is D100. probe:
-    // design/review-2026-12-26/repro/rev1227-02-ord-mixed-instances-cyclic.gx,
-    // rev1227-02-eq-mixed-instances.gx (rev1227-02)
     /// Common instantiation type of `self` and `other` for binary core-trait
-    /// dispatch (`Eq`/`Ord`): `Some` when both share `id` and every parameter
-    /// position is mutually contained or lifts past a D50 `bottom_below` `⊥`,
-    /// and `None` when the two instantiations are incompatible.
+    /// dispatch (`Eq`/`Ord`): `Some` when both share `id` and parameter arity,
+    /// lifting `⊥` (including cells bound to `⊥`) and taking the union of
+    /// differing parameters so one `Eq`/`Ord` implementation serves mixed
+    /// instances without pair-by-pair fallback.
     pub fn common_typ(&self, env: &Env, other: &Self) -> Option<Type> {
         if self.id != other.id || self.params.len() != other.params.len() {
             return None;
@@ -232,20 +219,28 @@ impl GxAbstract {
         {
             return Some(self.typ());
         }
+        let resolve = |t: &Type| {
+            let r = t.resolve_tvars();
+            r.deref_cloned().unwrap_or(r)
+        };
         let mut merged: SmallVec<[Type; 4]> = SmallVec::with_capacity(self.params.len());
-        for (i, (pa, pb)) in self.params.iter().zip(other.params.iter()).enumerate() {
+        for (pa, pb) in self.params.iter().zip(other.params.iter()) {
             if pa.eq_with_defs_in(pb, env) {
                 merged.push(pa.clone());
-            } else if Type::abstract_bottom_below(env, &self.id, i, pa) {
-                merged.push(pb.clone());
-            } else if Type::abstract_bottom_below(env, &self.id, i, pb) {
-                merged.push(pa.clone());
-            } else if pa.decided_holds(env, pb).unwrap_or(false)
-                && pb.decided_holds(env, pa).unwrap_or(false)
-            {
-                merged.push(pa.clone());
             } else {
-                return None;
+                let ra = resolve(pa);
+                let rb = resolve(pb);
+                if matches!(ra, Type::Bottom) {
+                    merged.push(rb);
+                } else if matches!(rb, Type::Bottom) {
+                    merged.push(ra);
+                } else if ra.decided_holds(env, &rb).unwrap_or(false)
+                    && rb.decided_holds(env, &ra).unwrap_or(false)
+                {
+                    merged.push(ra);
+                } else {
+                    merged.push(crate::typ::bounds::union_of([ra, rb]));
+                }
             }
         }
         Some(Type::Abstract { id: self.id, params: TypSlice::from_iter(merged) })

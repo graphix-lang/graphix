@@ -62,11 +62,32 @@ pub enum BoolOp {
 
 /// The node of a binary operator: its operands, resident and wake bit,
 /// their codec, plumbing and checks. `$typ` is the result type at
-/// construction; the operator supplies `update`, `emit_clif` and
-/// `typecheck_own`, which an instance runs again only for an operator that
-/// `settles` and whose row its definition's check did not record.
+/// construction; omitting `typ:` skips `compile` for nodes built directly
+/// (`Cmp`). The operator supplies `update`, `emit_clif` and `typecheck_own`,
+/// which an instance runs again only for an operator that `settles` and
+/// whose row its definition's check did not record.
 macro_rules! binary_node {
-    ($name:ident, $typ:expr, $(state: $state:ty,)? $(settles: $settles:literal,)? $(top_id: $has_top:ident,)? { $($methods:tt)* }) => {
+    (@compile $name:ident, $typ:expr, $($has_top:ident)?) => {
+        impl $name {
+            pub(crate) fn compile(
+                ctx: &mut CompileCtx,
+                flags: BitFlags<CFlag>,
+                spec: Arc<Expr>,
+                scope: &Scope,
+                top_id: ExprId,
+                lhs: &Expr,
+                rhs: &Expr,
+            ) -> Result<Node> {
+                let lhs = compile(ctx, flags, lhs.clone(), scope, top_id)?;
+                let rhs = compile(ctx, flags, rhs.clone(), scope, top_id)?;
+                let typ = ctx.instance_node_type(spec.id).unwrap_or_else(|| $typ);
+                $(let $has_top = top_id;)?
+                Ok(Self::node(spec, typ, lhs, rhs, Default::default() $(, $has_top)?))
+            }
+        }
+    };
+    (@compile $name:ident, $($has_top:ident)?) => {};
+    ($name:ident, $(typ: $typ:expr,)? $(state: $state:ty,)? $(settles: $settles:literal,)? $(top_id: $has_top:ident,)? { $($methods:tt)* }) => {
         #[derive(Debug)]
         pub struct $name {
             pub(crate) spec: Arc<Expr>,
@@ -83,28 +104,9 @@ macro_rules! binary_node {
             $($has_top: ExprId,)?
         }
 
-        impl $name {
-            // CR claude for claude: [dead/low] This hides that `Cmp::compile` is never
-            // called: `binary_node!` makes a `compile` for every operator, and `Cmp` is
-            // now built another way. Leave it out of the macro for `Cmp`, and the
-            // attribute with it. (rev1227-41)
-            #[allow(dead_code)]
-            pub(crate) fn compile(
-                ctx: &mut CompileCtx,
-                flags: BitFlags<CFlag>,
-                spec: Arc<Expr>,
-                scope: &Scope,
-                top_id: ExprId,
-                lhs: &Expr,
-                rhs: &Expr,
-            ) -> Result<Node> {
-                let lhs = compile(ctx, flags, lhs.clone(), scope, top_id)?;
-                let rhs = compile(ctx, flags, rhs.clone(), scope, top_id)?;
-                let typ = ctx.instance_node_type(spec.id).unwrap_or_else(|| $typ);
-                $(let $has_top = top_id;)?
-                Ok(Self::node(spec, typ, lhs, rhs, Default::default() $(, $has_top)?))
-            }
+        binary_node!(@compile $name, $($typ,)? $($has_top)?);
 
+        impl $name {
             pub(crate) fn image_decode(
                 ctx: &mut ExecCtx<'_>,
                 buf: &mut &[u8],
@@ -288,7 +290,7 @@ fn compared_by_bounds(env: &Env, lt: &Type, rt: &Type, holds: Bound) -> Result<(
 
 macro_rules! compare_op {
     ($name:ident, $op:tt, false) => {
-        binary_node!($name, Type::boolean(), state: Equality, top_id: top_id, {
+        binary_node!($name, typ: Type::boolean(), state: Equality, top_id: top_id, {
             fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
                 if matches!(self.state, Equality::Undecided) {
                     self.state = Equality::of(&ctx.env, self.lhs.typ(), self.rhs.typ(), false);
@@ -358,7 +360,7 @@ macro_rules! compare_op {
         }
     };
     ($name:ident, $op:tt, true) => {
-        binary_node!($name, Type::boolean(), state: Equality, {
+        binary_node!($name, typ: Type::boolean(), state: Equality, {
             fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
                 if matches!(self.state, Equality::Undecided) {
                     self.state = Equality::of(&ctx.env, self.lhs.typ(), self.rhs.typ(), true);
@@ -436,7 +438,7 @@ fn ordering_type() -> Type {
     TYP.clone()
 }
 
-binary_node!(Cmp, ordering_type(), state: Equality, {
+binary_node!(Cmp, state: Equality, {
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         if matches!(self.state, Equality::Undecided) {
             self.state = Equality::of(&ctx.env, self.lhs.typ(), self.rhs.typ(), true);
@@ -642,7 +644,7 @@ pub(crate) fn compared_refs(env: &Env, lhs: &Type, rhs: &Type) -> bool {
 
 macro_rules! bool_op {
     ($name:ident, $op:tt) => {
-        binary_node!($name, Type::boolean(), {
+        binary_node!($name, typ: Type::boolean(), {
             // Strict, not short-circuit: `false && ⊥ = ⊥`.
             fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
                 let (l, r, _, tag) = gated_operands!(self, ctx);
@@ -1117,7 +1119,7 @@ pub(crate) fn arith_rule(
 
 macro_rules! arith_op {
     ($name:ident, $checked:tt, $base:ident) => {
-        binary_node!($name, Type::empty_tvar(), settles: true, {
+        binary_node!($name, typ: Type::empty_tvar(), settles: true, {
             arith_emit_clif!($checked, $base);
 
             fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {

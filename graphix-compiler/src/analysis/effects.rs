@@ -10,6 +10,7 @@ use crate::{
     dbgenv::gxdbg_effect,
     effects::LambdaFacts,
     env::{Env, TraitMethodRef},
+    expr::ExprKind,
     fusion,
     node::{
         callsite::{ArgKey, ArgStage, CallSite},
@@ -17,7 +18,7 @@ use crate::{
     },
     profile::{self, Phase},
     tracked::TrackedMap,
-    typ::{FnType, Type},
+    typ::{FnArgKind, FnType, Type},
 };
 use ahash::AHashMap;
 use nohash::{IntMap, IntSet};
@@ -170,13 +171,21 @@ fn has_foreign_unbound_tvar(t: &Type, allowed_cells: Option<&IntSet<usize>>) -> 
     walk(t, allowed_cells, &mut seen)
 }
 
-// CR claude for claude: [bug/low] An impure `#[pure]` definition that nothing calls yet
-// is accepted in two cases that b30e3195f refused, and refused only once something
-// calls it. A declared variable takes the type of its first argument alone, so in `f(x,
-// "s")` over `'a: T |a: 'a, b: 'a| T::m(b)` the impl for string is never judged. And a
-// call that leaves out a defaulted function argument doesn't judge the default when it
-// is a named function. probe:
-// design/review-2026-12-26/repro/rev1227-11-uncalled-pure-accepted.sh (rev1227-11)
+fn record_scheme_arg(out: &mut AHashMap<usize, Type>, slot: usize, actual: &Type) {
+    match out.entry(slot) {
+        std::collections::hash_map::Entry::Vacant(e) => {
+            e.insert(actual.clone());
+        }
+        std::collections::hash_map::Entry::Occupied(mut e) => {
+            let prev = e.get();
+            if prev != actual {
+                let joined = crate::typ::bounds::union_of([prev.clone(), actual.clone()]);
+                e.insert(joined);
+            }
+        }
+    }
+}
+
 fn match_scheme_args(
     formal: &Type,
     actual: &Type,
@@ -186,14 +195,22 @@ fn match_scheme_args(
     crate::stack::ensure_sufficient(|| {
         let Some(actual_d) = actual.deref_cloned() else {
             if let Type::Scheme(sr) = formal {
-                out.entry(sr.slot_addr()).or_insert_with(|| actual.clone());
+                record_scheme_arg(out, sr.slot_addr(), actual);
             }
             return;
         };
         let actual = &actual_d;
+        if let Type::Set(ms) = actual
+            && !matches!(formal, Type::Scheme(_))
+        {
+            for m in ms.iter() {
+                match_scheme_args(formal, m, env, out);
+            }
+            return;
+        }
         match formal {
             Type::Scheme(sr) => {
-                out.entry(sr.slot_addr()).or_insert_with(|| actual.clone());
+                record_scheme_arg(out, sr.slot_addr(), actual);
             }
             Type::App(fc, fa) => {
                 if let Ok(Some((ac, aa))) = Type::app_split(actual, env) {
@@ -1136,7 +1153,60 @@ fn callback_facts_with_sig(
         }) else {
             return LambdaFacts::PURE;
         };
-        d.default_lambda_facts(default_expr.unparen().id).unwrap_or(LambdaFacts::PURE)
+        let default_expr = default_expr.unparen();
+        if let Some(facts) = d.default_lambda_facts(default_expr.id) {
+            return facts;
+        }
+        let default_typ = d.sig().args.iter().find_map(|a| match &a.kind {
+            FnArgKind::Labeled { name: n, .. } if n == name => {
+                a.kind.own_default().or(Some(&a.typ))
+            }
+            _ => None,
+        });
+        if let Some(dt) = default_typ
+            && !may_be_function(dt, &ctx.env)
+        {
+            return LambdaFacts::PURE;
+        }
+        if let ExprKind::Ref { name: ref_name } = &default_expr.kind {
+            let mut view = ctx.env.clone();
+            view.lexical = d.env.clone();
+            if let Ok(Some((_, bind))) = view.lookup_bind(&d.scope.lexical, ref_name) {
+                if !may_be_function(&bind.typ, &ctx.env) {
+                    return LambdaFacts::PURE;
+                }
+                let bid = bind.id;
+                if (unresolved.params)(bid) {
+                    return LambdaFacts::PURE;
+                }
+                if ctx.var_written(bid) {
+                    return unresolved.facts;
+                }
+                if let Some(def) = ctx
+                    .bind_to_lambda
+                    .get(&bid)
+                    .and_then(|v| v.downcast_ref::<LambdaDef>())
+                    .or_else(|| {
+                        ctx.fn_forward_resolutions
+                            .get(&bid)
+                            .and_then(|lid| lambda_def(ctx, *lid))
+                    })
+                {
+                    return of_def(def);
+                }
+                if let Some(info) = ctx.builtin_binding(bid) {
+                    return ctx.builtin_effect(info.name.as_str()).facts();
+                }
+                if let Some(&tm) = ctx.env.trait_methods.get(&bid) {
+                    return trait_method_floor(&ctx.env, tm);
+                }
+            }
+            return unresolved.facts;
+        }
+        match default_typ {
+            Some(dt) if may_be_function(dt, &ctx.env) => unresolved.facts,
+            _ => LambdaFacts::PURE,
+        }
     };
     cs.args.iter().fold(LambdaFacts::PURE, |acc, (key, a)| {
         if a.stage == ArgStage::Placeholder {

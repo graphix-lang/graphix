@@ -154,11 +154,12 @@ fn eq_ord_hash_ignore_params() {
 }
 
 #[test]
-fn common_typ_joins_d50_bottom_and_rejects_incompatible_params() {
+fn common_typ_unions_mixed_params_and_lifts_bottom() {
     use crate::{
         SourcePosition,
         env::Env,
         expr::{ModPath, Origin, Source, TypeDefBody, parser::parse_type},
+        typ::TVar,
     };
 
     let mut env = Env::default();
@@ -193,7 +194,10 @@ fn common_typ_joins_d50_bottom_and_rejects_incompatible_params() {
         GxAbstract::new(id, ArcStr::from(name), TypSlice::from_iter(params), Value::Null)
     };
 
+    let bot_cell = TVar::default();
+    bot_cell.bind(Type::Bottom);
     let opt_bot = mk("Opt", vec![Type::Bottom]);
+    let opt_bot_cell = mk("Opt", vec![Type::TVar(bot_cell)]);
     let opt_i64 = mk("Opt", vec![parse("i64")]);
     let opt_k = mk("Opt", vec![parse("K")]);
     let opt_str = mk("Opt", vec![parse("string")]);
@@ -201,10 +205,18 @@ fn common_typ_joins_d50_bottom_and_rejects_incompatible_params() {
 
     assert_eq!(opt_bot.common_typ(&env, &opt_i64), Some(opt_i64.typ()));
     assert_eq!(opt_i64.common_typ(&env, &opt_bot), Some(opt_i64.typ()));
+    assert_eq!(opt_bot_cell.common_typ(&env, &opt_i64), Some(opt_i64.typ()));
+    assert_eq!(opt_i64.common_typ(&env, &opt_bot_cell), Some(opt_i64.typ()));
     assert!(opt_i64.common_typ(&env, &opt_k).is_some());
     assert!(opt_k.common_typ(&env, &opt_i64).is_some());
-    assert_eq!(opt_i64.common_typ(&env, &opt_str), None);
-    assert_eq!(opt_i64.common_typ(&env, &opt_union), None);
+    let opt_i64_str = Type::Abstract {
+        id: AbstractId::of(&scope, "Opt"),
+        params: TypSlice::from_iter([parse("[i64, string]")]),
+    };
+    assert_eq!(opt_i64.common_typ(&env, &opt_str), Some(opt_i64_str.clone()));
+    assert_eq!(opt_str.common_typ(&env, &opt_i64), Some(opt_i64_str));
+    assert_eq!(opt_i64.common_typ(&env, &opt_union), Some(opt_union.typ()));
+    assert_eq!(opt_union.common_typ(&env, &opt_i64), Some(opt_union.typ()));
 
     let pair_a = mk("Pair", vec![Type::Bottom, parse("i64")]);
     let pair_b = mk("Pair", vec![parse("string"), Type::Bottom]);
@@ -217,8 +229,8 @@ fn common_typ_joins_d50_bottom_and_rejects_incompatible_params() {
 
     let sink_bot = mk("Sink", vec![Type::Bottom]);
     let sink_i64 = mk("Sink", vec![parse("i64")]);
-    assert_eq!(sink_bot.common_typ(&env, &sink_i64), None);
-    assert_eq!(sink_i64.common_typ(&env, &sink_bot), None);
+    assert_eq!(sink_bot.common_typ(&env, &sink_i64), Some(sink_i64.typ()));
+    assert_eq!(sink_i64.common_typ(&env, &sink_bot), Some(sink_i64.typ()));
 
     let plain_a = mk("Plain", vec![]);
     let plain_b = mk("Plain", vec![]);
@@ -230,7 +242,7 @@ fn common_typ_joins_d50_bottom_and_rejects_incompatible_params() {
     assert!(opt_i64.shares_params_key(&plain_a));
 
     // Same lexical (scope, name) across a reload with different TypeDefId bodies
-    // must not match as identical in common_typ.
+    // must union rather than collapse as identical in common_typ.
     let make_reloaded = |body: &str| {
         let mut e = env.clone();
         let m_scope = ModPath::from(["dyn_mod"]);
@@ -259,7 +271,134 @@ fn common_typ_joins_d50_bottom_and_rejects_incompatible_params() {
     let reload_i64 = make_reloaded("i64");
     let reload_i64_b = make_reloaded("i64");
     let reload_str = make_reloaded("string");
-    assert_eq!(reload_i64.common_typ(&env, &reload_str), None);
-    assert_eq!(reload_str.common_typ(&env, &reload_i64), None);
-    assert!(reload_i64.common_typ(&env, &reload_i64_b).is_some());
+    let joined_ab = reload_i64.common_typ(&env, &reload_str);
+    let joined_ba = reload_str.common_typ(&env, &reload_i64);
+    assert_eq!(joined_ab, joined_ba);
+    assert_ne!(joined_ab, Some(reload_i64.typ()));
+    assert_ne!(joined_ab, Some(reload_str.typ()));
+    assert_eq!(reload_i64.common_typ(&env, &reload_i64_b), Some(reload_i64.typ()));
+}
+
+#[test]
+fn union_closed_bound_classification() {
+    use crate::{
+        SourcePosition,
+        env::Env,
+        expr::{ModPath, Origin, Source, TypeDefBody, parser::parse_type},
+        typ::Bound,
+    };
+
+    let mut env = Env::default();
+    let scope = ModPath::root();
+    let ori = Arc::new(Origin::new(None, Source::Unspecified, ArcStr::new()));
+    let pos = SourcePosition { line: 1, column: 1 };
+    let core = ModPath::from(["core"]);
+    env.lexical.modules.insert_cow(core.clone());
+
+    env.deftrait(
+        &scope,
+        &ArcStr::from("Mark"),
+        &[],
+        false,
+        std::iter::empty(),
+        None,
+        pos,
+        ori.clone(),
+    )
+    .unwrap();
+    let inner_params: Arc<[(ArcStr, Option<Type>)]> =
+        [(ArcStr::from("a"), None)].into_iter().collect();
+    env.deftype(
+        &scope,
+        "Inner",
+        inner_params,
+        &TypeDefBody::Abstract(Some(parse_type("'a").unwrap())),
+        true,
+        None,
+        pos,
+        pos,
+        ori.clone(),
+    )
+    .unwrap();
+    for name in ["Eq", "Ord", "Display", "Cast"] {
+        env.deftrait(
+            &core,
+            &ArcStr::from(name),
+            &[],
+            false,
+            std::iter::empty(),
+            None,
+            pos,
+            ori.clone(),
+        )
+        .unwrap();
+    }
+
+    let formals = [ArcStr::from("a")];
+    let check_ty = |s: &str| {
+        let t = parse_type(s).unwrap();
+        t.scope_refs(&scope);
+        env.is_union_closed_bound(&t, &formals)
+    };
+    for name in ["core::Eq", "core::Ord", "core::Display", "core::Cast", "Mark"] {
+        let t = parse_type(name).unwrap();
+        t.scope_refs(&scope);
+        let Type::Ref(tr) = &t else { panic!("expected Type::Ref for {name}") };
+        assert!(env.trait_of_ref(tr).is_some(), "expected {name} to resolve as a trait");
+    }
+
+    for b in
+        [Bound::Ordered, Bound::Discernible, Bound::Data, Bound::NoError, Bound::Concrete]
+    {
+        assert!(
+            env.is_union_closed_bound(&Type::Bound(b), &formals),
+            "expected `{b:?}` to be union-closed"
+        );
+    }
+    for b in [
+        Bound::Singleton,
+        Bound::OneNumber,
+        Bound::Function,
+        Bound::JsonData,
+        Bound::TomlData,
+        Bound::PackData,
+    ] {
+        assert!(
+            !env.is_union_closed_bound(&Type::Bound(b), &formals),
+            "expected `{b:?}` to be refused as non-union-closed"
+        );
+    }
+    let set_with_singleton = Type::Set(TypSlice::from_iter([
+        Type::Bound(Bound::Singleton),
+        Type::Primitive(netidx_value::Typ::Null.into()),
+    ]));
+    assert!(!env.is_union_closed_bound(&set_with_singleton, &formals));
+
+    for ok in [
+        "Any",
+        "i64",
+        "[i64, string]",
+        "Number",
+        "Real",
+        "Int",
+        "Primitive",
+        "Array<i64>",
+        "['a, null]",
+        "Array<'a>",
+    ] {
+        assert!(check_ty(ok), "expected `{ok}` to be union-closed");
+    }
+
+    for bad in [
+        "core::Eq",
+        "core::Ord",
+        "core::Display",
+        "core::Cast",
+        "Mark",
+        "fn(x: 'a) -> i64",
+        "Inner<'a>",
+        "&mut 'a",
+    ] {
+        assert!(!check_ty(bad), "expected `{bad}` to be refused as non-union-closed");
+    }
 }
