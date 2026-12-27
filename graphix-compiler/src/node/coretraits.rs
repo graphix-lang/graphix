@@ -1038,6 +1038,27 @@ fn def_uses_abstract(
     callees.into_iter().any(|d| def_uses_abstract(d, target, ctx, seen))
 }
 
+fn expr_uses_abstract_fn(n: &Node, target: AbstractId, ctx: &CompileCtx) -> bool {
+    let mut hit = false;
+    crate::fusion::for_each_node(n, &mut |sub| {
+        if hit {
+            return;
+        }
+        let def = match sub.view() {
+            NodeView::Lambda(l) => l.def_value().downcast_ref::<LambdaDef>(),
+            NodeView::Ref(r) => static_lambda_def(ctx, r.id),
+            _ => None,
+        };
+        if let Some(d) = def {
+            let mut seen: LPooled<IntSet<LambdaId>> = LPooled::take();
+            if def_uses_abstract(d, target, ctx, &mut seen) {
+                hit = true;
+            }
+        }
+    });
+    hit
+}
+
 fn collect_value_captures(
     start: &LambdaDef,
     defined_binds: &IntMap<BindId, &Bind>,
@@ -1261,7 +1282,7 @@ pub(crate) fn check_core_impl_captures(
                     let call_use = !direct_use
                         && match n.view() {
                             NodeView::CallSite(cs) => {
-                                let callee = cs
+                                let resolved = cs
                                     .static_target()
                                     .and_then(|t| ctx.lambda_defs.get(&t.definition))
                                     .and_then(|v| v.downcast_ref::<LambdaDef>())
@@ -1271,16 +1292,17 @@ pub(crate) fn check_core_impl_captures(
                                             .get(&g.id())
                                             .and_then(|v| v.downcast_ref::<LambdaDef>()),
                                         _ => None,
-                                    })
-                                    .or_else(|| match cs.fnode().view() {
-                                        NodeView::Ref(r) => static_lambda_def(ctx, r.id),
-                                        _ => None,
                                     });
-                                callee.is_some_and(|d| {
+                                resolved.is_some_and(|d| {
                                     let mut seen: LPooled<IntSet<LambdaId>> =
                                         LPooled::take();
                                     def_uses_abstract(d, target_id, ctx, &mut seen)
-                                })
+                                }) || expr_uses_abstract_fn(cs.fnode(), target_id, ctx)
+                                    || cs.args.values().any(|a| {
+                                        a.node.as_ref().is_some_and(|an| {
+                                            expr_uses_abstract_fn(an, target_id, ctx)
+                                        })
+                                    })
                             }
                             _ => false,
                         };

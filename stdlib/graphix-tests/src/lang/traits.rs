@@ -7366,6 +7366,46 @@ run!(
 );
 
 run!(
+    core_trait_capture_below_inline_lambda_call_refused,
+    r#"{
+        type P = Abstract<i64>;
+        let r = (|| P(1) == P(2))();
+        let scale = 10;
+        impl Eq for P { let eq = |x, y| x.0 % scale == y.0 % scale };
+        r
+    }"#,
+    refused("captures `scale`");
+    FuseExpect::None
+);
+
+run!(
+    core_trait_capture_below_hof_inline_callback_refused,
+    r#"{
+        type P = Abstract<i64>;
+        let r = array::map([1], |_| P(1) == P(2));
+        let scale = 10;
+        impl Eq for P { let eq = |x, y| x.0 % scale == y.0 % scale };
+        r
+    }"#,
+    refused("captures `scale`");
+    FuseExpect::None
+);
+
+run!(
+    core_trait_capture_below_hof_named_callback_refused,
+    r#"{
+        type P = Abstract<i64>;
+        let check = |_| P(1) == P(2);
+        let r = array::map([1], check);
+        let scale = 10;
+        impl Eq for P { let eq = |x, y| x.0 % scale == y.0 % scale };
+        r
+    }"#,
+    refused("captures `scale`");
+    FuseExpect::None
+);
+
+run!(
     core_trait_capture_below_submodule_use_refused,
     refused("captures `scale`"),
     "/test.gx" => r#"

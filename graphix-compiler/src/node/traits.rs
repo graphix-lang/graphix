@@ -51,6 +51,7 @@ use netidx_core::{
     pack::{Pack, PackError, encode_varint},
     path::Path,
 };
+use nohash::IntSet;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::fmt::{Display, Write};
@@ -248,7 +249,7 @@ fn check_method_assertions<'a>(
     trait_name: &str,
     methods: &[TraitMethodDef],
     require_def: bool,
-    prototyped: &nohash::IntSet<BindId>,
+    prototyped: &IntSet<BindId>,
     mut lookup: impl FnMut(&TraitMethodDef) -> Option<(BindId, &'a Expr)>,
 ) -> Result<()> {
     for method in methods.iter().filter(|m| !m.requires.is_empty()) {
@@ -959,7 +960,7 @@ impl Update for Trait {
             }
             &*self.spec
         };
-        let empty = nohash::IntSet::default();
+        let empty = IntSet::default();
         check_method_assertions(
             ctx,
             &self.def.name,
@@ -2031,8 +2032,8 @@ impl Impl {
     fn build_prototypes(
         &mut self,
         ctx: &mut CompileCtx,
-    ) -> Result<LPooled<nohash::IntSet<BindId>>> {
-        let mut built: LPooled<nohash::IntSet<BindId>> = LPooled::take();
+    ) -> Result<LPooled<IntSet<BindId>>> {
+        let mut built: LPooled<IntSet<BindId>> = LPooled::take();
         let is_core = CoreTrait::of_id(self.def.trait_id).is_some();
         if !is_core
             && (!self.def.params.is_empty()
