@@ -422,6 +422,26 @@ fn trigger_aliases(seq: &Parts, env: &Env, scope: &ModPath) -> SmallVec<[ArcStr;
 /// ([`crate::CFlag::RunEvent`]); no source can spell it.
 pub const RUN_EVENT: ArcStr = literal!("seq-run");
 
+/// The attribute the lowering puts on a desugared `on` block so the compiler
+/// tracks its dynamic scope; no source can spell it.
+pub const ON_BLOCK: ArcStr = literal!("#on-block");
+
+/// The attribute the lowering puts on an `on` block's latched event pulse cell
+/// (`let #onh = #onk ~! null`) so the compiler binds it onto the enclosing
+/// `OnScope`; no source can spell it.
+pub const ON_CLOCK: ArcStr = literal!("#on-clock");
+
+/// The attribute the lowering puts on a parameter-dependent `Deref` inside a
+/// lambda written in an `on` block so the compiler clocks it to the lambda's
+/// own call events when invoked within that `on` block; no source can spell it.
+pub const ON_DEREF: ArcStr = literal!("#on-deref");
+
+/// The attribute the lowering puts on a parameter-independent local `Deref`
+/// inside a lambda written in an `on` block (such as `let q = &v; *q`) so the
+/// compiler clocks it to the `on` block's event pulse when invoked within that
+/// `on` block and leaves it live if the lambda escapes; no source can spell it.
+pub const ON_EVENT_DEREF: ArcStr = literal!("#on-event-deref");
+
 /// Whether a binding is a function: a trait method, or of a function type.
 fn is_function(env: &Env, bind: &crate::env::Bind) -> bool {
     env.trait_methods.get(&bind.id).is_some()

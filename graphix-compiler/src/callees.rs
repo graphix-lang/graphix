@@ -139,6 +139,11 @@ impl StaticCallees {
         Some(inners)
     }
 
+    /// Generation counter bumped on every join, unjoin, part, or release_kept.
+    pub(crate) fn generation(&self) -> u64 {
+        self.1.load(Ordering::Relaxed)
+    }
+
     /// `id` and every binding it is one variable with.
     pub(crate) fn variable(&self, id: BindId) -> SmallVec<[BindId; 2]> {
         let held = self.0.lock();

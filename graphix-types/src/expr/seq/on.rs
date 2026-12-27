@@ -7,33 +7,36 @@
 //! next.
 
 use super::{
-    Parts, block, callee_ref, captured, find_outside_lambdas, fold_outside_lambdas,
-    inline_lambda, is_declaration, let_bind, let_pat, r#ref, ref_key, refuse_rec,
-    renewed,
+    ON_BLOCK, ON_CLOCK, ON_DEREF, ON_EVENT_DEREF, Parts, block, callee_ref, captured,
+    find_outside_lambdas, fold_outside_lambdas, inline_lambda, is_declaration, let_bind,
+    let_pat, r#ref, ref_key, refuse_rec, renewed,
     rewrite::{EntryBase, Names, Redirect, Resolve, Rewrite, rewrite_stmts},
     simple_name, simple_ref_name, strip_live, written_cell,
 };
 use crate::{
     env::Env,
     expr::{
-        ApplyExpr, Arg, ArgKind, At, BinOp, BindExpr, CatchExpr, CatchRole, ConnectKind,
-        Expr, ExprId, ExprKind, LambdaBody, LambdaExpr, ModPath, ModuleKind, Pattern,
-        SelectExpr, SeqTrigger, TryWithExpr,
+        ApplyExpr, Arg, ArgKind, At, Attr, BinOp, BindExpr, CatchExpr, CatchRole,
+        ConnectKind, Expr, ExprKind, LambdaBody, LambdaExpr, ModPath, ModuleKind,
+        Pattern, SelectExpr, SeqTrigger, TryWithExpr,
     },
     stack::ensure_sufficient,
-    typ::{Bound, FnType, Mutability, Type, TypeDefId},
 };
 use ahash::{AHashMap, AHashSet};
 use anyhow::{Result, anyhow, bail};
 use arcstr::ArcStr;
 use compact_str::format_compact;
 use indexmap::IndexMap;
-use netidx_value::{Typ, Value};
+use netidx_value::Value;
 use poolshark::local::LPooled;
 use triomphe::Arc;
 
 /// The prefix of a block's clock, `let #onk<id> = e`.
 const CLOCK: &str = "#onk";
+
+/// The prefix of a block's latched event pulse, `let #onh<id> = #onk<id> ~! null`,
+/// emitted when a lambda in the block holds a parameter-independent local deref.
+const PULSE: &str = "#onh";
 
 /// The prefix of a block's sample of a binding it reads, `let
 /// #ons<id>_<n>_<v> = #onk<id> ~! v`.
@@ -46,6 +49,22 @@ pub(super) const TARGET: &str = "#ond";
 /// The prefix of a constant fired by the event, `let #onc<id>_<n> =
 /// #onk<id> ~! c`.
 const FIRED: &str = "#onc";
+
+/// Attach an internal compiler attribute to `e`, preserving any existing
+/// decorations.
+fn with_internal_attr(mut e: Expr, name: ArcStr) -> Expr {
+    let mut dec = e.dec.as_deref().cloned().unwrap_or_default();
+    if !dec.attrs.iter().any(|a| a.name == name) {
+        dec.attrs = dec
+            .attrs
+            .iter()
+            .cloned()
+            .chain([Attr { name, args: Arc::from_iter([]) }])
+            .collect();
+        e.dec = Some(Arc::new(dec));
+    }
+    e
+}
 
 /// A block's clock and the constants the event fires, each a cell of its
 /// own ahead of the body, as a read's sample is: it stands between two
@@ -62,9 +81,8 @@ struct Clock<'a> {
     /// Local `let f = |...| ...` inline lambda bindings currently in scope
     /// (standing values that do not fire on the clock).
     standing_fns: LPooled<AHashSet<ArcStr>>,
-    /// Lambdas called synchronously inside the `on` block (never escaping),
-    /// whose parameter and local-alias derefs are clocked to `name`.
-    called_lambdas: LPooled<AHashSet<ExprId>>,
+    /// Whether any lambda in the block emitted an `ON_EVENT_DEREF`.
+    has_event_deref: bool,
 }
 
 impl Clock<'_> {
@@ -461,726 +479,306 @@ fn through(e: &Expr, derefs: &mut Derefs) -> Expr {
     })
 }
 
-/// Whether `e` reads any variable outside the lambda-local names in `locals`.
-fn expr_reads_outside(e: &Expr, locals: &mut LPooled<Vec<ArcStr>>) -> bool {
+/// `(reads_local, reads_param)` for free references of `e` into `locals`,
+/// where each entry `(name, uses_param)` records whether a lambda-local
+/// binding is or derives from a lambda parameter.
+fn expr_local_flags(
+    e: &Expr,
+    locals: &[(ArcStr, bool)],
+    shadowed: &mut LPooled<Vec<ArcStr>>,
+) -> (bool, bool) {
     ensure_sufficient(|| match &e.kind {
-        ExprKind::Ref { name } => {
-            simple_name(name).is_none_or(|n| !locals.iter().any(|l| l.as_str() == n))
-        }
-        ExprKind::Seq(_) | ExprKind::Module { .. } | ExprKind::Live(_) => false,
-        ExprKind::Lambda(lam) => {
-            let mark = locals.len();
-            let mut outside = false;
-            for arg in lam.args.iter() {
-                if let Some(d) = arg.kind.default()
-                    && expr_reads_outside(d, locals)
-                {
-                    outside = true;
-                    break;
+        ExprKind::Ref { name } => match simple_name(name) {
+            Some(n) if !shadowed.iter().any(|s| s.as_str() == n) => {
+                match locals.iter().rev().find(|(l, _)| l.as_str() == n) {
+                    Some((_, uses_param)) => (true, *uses_param),
+                    None => (false, false),
                 }
-                arg.pattern.with_names(&mut |n| locals.push(n.clone()));
             }
-            if !outside && let LambdaBody::Expr(body) = &lam.body {
-                outside = expr_reads_outside(body, locals);
+            _ => (false, false),
+        },
+        ExprKind::Seq(_) | ExprKind::Module { .. } | ExprKind::Live(_) => (false, false),
+        ExprKind::Lambda(lam) => {
+            let mark = shadowed.len();
+            let (mut rl, mut rp) = (false, false);
+            for arg in lam.args.iter() {
+                if let Some(d) = arg.kind.default() {
+                    let (l, p) = expr_local_flags(d, locals, shadowed);
+                    rl |= l;
+                    rp |= p;
+                }
             }
-            locals.truncate(mark);
-            outside
+            for arg in lam.args.iter() {
+                arg.pattern.with_names(&mut |n| shadowed.push(n.clone()));
+            }
+            if let LambdaBody::Expr(body) = &lam.body {
+                let (l, p) = expr_local_flags(body, locals, shadowed);
+                rl |= l;
+                rp |= p;
+            }
+            shadowed.truncate(mark);
+            (rl, rp)
         }
         ExprKind::Block { exprs } => {
-            let mark = locals.len();
-            let mut outside = false;
+            let mark = shadowed.len();
+            let (mut rl, mut rp) = (false, false);
             for stmt in exprs.iter() {
                 match &stmt.kind {
                     ExprKind::Bind(b) if b.kind.is_rec() => {
-                        b.pattern.with_names(&mut |n| locals.push(n.clone()));
-                        if expr_reads_outside(&b.value, locals) {
-                            outside = true;
-                            break;
-                        }
+                        b.pattern.with_names(&mut |n| shadowed.push(n.clone()));
+                        let (l, p) = expr_local_flags(&b.value, locals, shadowed);
+                        rl |= l;
+                        rp |= p;
                     }
                     ExprKind::Bind(b) => {
-                        if expr_reads_outside(&b.value, locals) {
-                            outside = true;
-                            break;
-                        }
-                        b.pattern.with_names(&mut |n| locals.push(n.clone()));
+                        let (l, p) = expr_local_flags(&b.value, locals, shadowed);
+                        rl |= l;
+                        rp |= p;
+                        b.pattern.with_names(&mut |n| shadowed.push(n.clone()));
                     }
                     _ => {
-                        if expr_reads_outside(stmt, locals) {
-                            outside = true;
-                            break;
-                        }
+                        let (l, p) = expr_local_flags(stmt, locals, shadowed);
+                        rl |= l;
+                        rp |= p;
                     }
                 }
             }
-            locals.truncate(mark);
-            outside
+            shadowed.truncate(mark);
+            (rl, rp)
         }
         ExprKind::Select(sel) => {
-            if expr_reads_outside(&sel.arg, locals) {
-                return true;
-            }
+            let (mut rl, mut rp) = expr_local_flags(&sel.arg, locals, shadowed);
             for (pat, arm) in sel.arms.iter() {
-                let mark = locals.len();
-                pat.structure_predicate.with_names(&mut |n| locals.push(n.clone()));
-                let hit =
-                    pat.guard.as_ref().is_some_and(|g| expr_reads_outside(g, locals))
-                        || expr_reads_outside(arm, locals);
-                locals.truncate(mark);
-                if hit {
-                    return true;
+                let mark = shadowed.len();
+                pat.structure_predicate.with_names(&mut |n| shadowed.push(n.clone()));
+                if let Some(g) = &pat.guard {
+                    let (l, p) = expr_local_flags(g, locals, shadowed);
+                    rl |= l;
+                    rp |= p;
                 }
+                let (l, p) = expr_local_flags(arm, locals, shadowed);
+                rl |= l;
+                rp |= p;
+                shadowed.truncate(mark);
             }
-            false
+            (rl, rp)
         }
         ExprKind::Catch(c) => {
-            let mark = locals.len();
-            locals.push(c.bind.name.clone());
-            let mut hit = expr_reads_outside(&c.handler, locals);
-            if !hit && let CatchRole::Machine { action, .. } = &c.role {
-                hit = expr_reads_outside(action, locals);
+            let mark = shadowed.len();
+            shadowed.push(c.bind.name.clone());
+            let (mut rl, mut rp) = expr_local_flags(&c.handler, locals, shadowed);
+            if let CatchRole::Machine { action, .. } = &c.role {
+                let (l, p) = expr_local_flags(action, locals, shadowed);
+                rl |= l;
+                rp |= p;
             }
-            locals.truncate(mark);
-            hit
+            shadowed.truncate(mark);
+            (rl, rp)
         }
         ExprKind::TryWith(t) => {
-            let mark = locals.len();
-            let mut hit = false;
+            let mark = shadowed.len();
+            let (mut rl, mut rp) = (false, false);
             for stmt in t.body.iter() {
-                if expr_reads_outside(stmt, locals) {
-                    hit = true;
-                    break;
-                }
+                let (l, p) = expr_local_flags(stmt, locals, shadowed);
+                rl |= l;
+                rp |= p;
                 if let ExprKind::Bind(b) = &stmt.kind {
-                    b.pattern.with_names(&mut |n| locals.push(n.clone()));
+                    b.pattern.with_names(&mut |n| shadowed.push(n.clone()));
                 }
             }
-            locals.truncate(mark);
-            if !hit {
-                locals.push(t.bind.name.clone());
-                for stmt in t.handler.iter() {
-                    if expr_reads_outside(stmt, locals) {
-                        hit = true;
-                        break;
-                    }
-                    if let ExprKind::Bind(b) = &stmt.kind {
-                        b.pattern.with_names(&mut |n| locals.push(n.clone()));
-                    }
+            shadowed.truncate(mark);
+            shadowed.push(t.bind.name.clone());
+            for stmt in t.handler.iter() {
+                let (l, p) = expr_local_flags(stmt, locals, shadowed);
+                rl |= l;
+                rp |= p;
+                if let ExprKind::Bind(b) = &stmt.kind {
+                    b.pattern.with_names(&mut |n| shadowed.push(n.clone()));
                 }
-                locals.truncate(mark);
             }
-            hit
+            shadowed.truncate(mark);
+            (rl, rp)
         }
         _ => {
-            let mut hit = false;
+            let (mut rl, mut rp) = (false, false);
             e.for_each_child(&mut |c| {
-                if !hit && expr_reads_outside(c, locals) {
-                    hit = true;
-                }
+                let (l, p) = expr_local_flags(c, locals, shadowed);
+                rl |= l;
+                rp |= p;
             });
-            hit
+            (rl, rp)
         }
     })
 }
 
-/// Whether `t` may hold a function value (a concrete `Fn`, `Any`, `Abstract`,
-/// `Bound::Function`, unresolved alias/constructor application, or an unnamed
-/// generated inference cell such as an unannotated function's return type).
-/// Named polymorphic type parameters (such as `'b` in `array::map`/`fold`) do
-/// not count as holding a function.
-fn type_may_hold_fn(t: &Type, env: &Env, seen: &mut AHashSet<TypeDefId>) -> bool {
-    ensure_sufficient(|| match t {
-        Type::TVar(tv) => match tv.binding() {
-            Some(b) => type_may_hold_fn(&b, env, seen),
-            None => tv.name.starts_with('_'),
-        },
-        Type::Rigid(r) => r.generated(),
-        Type::Scheme(s) => s.name.starts_with('_'),
-        Type::Settled(s) => type_may_hold_fn(&s.typ, env, seen),
-        Type::Fn(_)
-        | Type::Any
-        | Type::Bound(Bound::Function)
-        | Type::Abstract { .. } => true,
-        Type::Primitive(p) => p.contains(Typ::Abstract),
-        Type::Set(ms) => ms.iter().any(|m| type_may_hold_fn(m, env, seen)),
-        Type::Ref(_) => match t.lookup_ref_probe(env) {
-            Some((id, expanded)) => {
-                if !seen.insert(id) {
-                    return false;
-                }
-                let res = type_may_hold_fn(&expanded, env, seen);
-                seen.remove(&id);
-                res
-            }
-            None => true,
-        },
-        Type::App(c, arg) => match Type::app_filled(c, arg) {
-            Some(filled) => type_may_hold_fn(&filled, env, seen),
-            None => true,
-        },
-        other => {
-            let mut hit = false;
-            other.for_each_child(&mut |c| {
-                if !hit && type_may_hold_fn(c, env, seen) {
-                    hit = true;
-                }
-            });
-            hit
-        }
-    })
+struct LambdaDerefs<'a> {
+    clock: &'a str,
+    has_event_deref: &'a mut bool,
+    /// `(name, uses_param)` stack for bindings introduced inside lambdas.
+    locals: LPooled<Vec<(ArcStr, bool)>>,
 }
 
-/// Inspect `t` as a resolved [`FnType`], expanding `Type::Ref` aliases.
-fn with_fn_type<R>(
-    t: &Type,
-    env: &Env,
-    seen: &mut AHashSet<TypeDefId>,
-    f: impl FnOnce(&FnType) -> R,
-) -> Option<R> {
-    ensure_sufficient(|| {
-        t.with_deref(|inner| match inner {
-            Some(Type::Fn(ft)) => Some(f(ft)),
-            Some(Type::Ref(_)) => {
-                let (id, expanded) = t.lookup_ref_probe(env)?;
-                if !seen.insert(id) {
-                    return None;
-                }
-                let res = with_fn_type(&expanded, env, seen, f);
-                seen.remove(&id);
-                res
-            }
-            _ => None,
-        })
-    })
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CallPos {
-    Called,
-    Escape,
-}
-
-struct CalledWalk<'a> {
-    env: &'a Env,
-    scope: &'a ModPath,
-    locals: LPooled<Vec<(ArcStr, Option<ExprId>)>>,
-    escaped: LPooled<AHashSet<ExprId>>,
-    called: LPooled<AHashSet<ExprId>>,
-}
-
-impl CalledWalk<'_> {
-    fn lookup_local(&self, name: &str) -> Option<Option<ExprId>> {
-        self.locals.iter().rev().find(|(n, _)| n.as_str() == name).map(|(_, id)| *id)
+impl LambdaDerefs<'_> {
+    fn flags(&self, e: &Expr) -> (bool, bool) {
+        let mut shadowed: LPooled<Vec<ArcStr>> = LPooled::take();
+        expr_local_flags(e, &self.locals, &mut shadowed)
     }
 
-    // CR claude for claude: [bug/high] The fix for x-on-fresh-03 makes two kinds of
-    // `on` block silently wrong that b30e3195f had right. (a) `on open {
-    // array::map(fetch(open), |r| *r) }` gives nothing when the reply comes, only at
-    // the next `open`: the sample `clock ~! *r` stands inside the callback's slot, and
-    // a slot or an arm made after the event has no sample. Rule 1 of
-    // design/on_blocks.md says it reads the value the last event took. (b) A callback
-    // the callee keeps (`|f| { cb <- f; null }`) or calls on events of its own is
-    // treated as called by the block, so the kept one never answers and the other reads
-    // old values; D95 1(a) says such a lambda stays live. This looks only at the
-    // callee's return type and `&mut` parameters, which don't say whether it calls the
-    // callback at once. probe:
-    // design/review-2026-12-26/repro/rev1227-32-on-callback-late-rows.gx,
-    // rev1227-32-on-callback-kept.gx (rev1227-32)
-    /// Whether positional argument `pos_idx` of `func` is positively known to
-    /// be a synchronously-called callback slot: `func` is an outer `Ref` whose
-    /// `env` signature has a `fn(..)` formal at positional index `pos_idx`, no
-    /// `&mut` parameter that could stash a function, and a resolved return type
-    /// that cannot hold a function, `Any`, or an abstract value.
-    fn callee_sync_callback_arg(&self, func: &Expr, pos_idx: usize) -> bool {
-        // CR claude for claude: [bug/medium] x-on-fresh-03 is fixed for some spellings
-        // of the call and not others. `array::map` and a function with a written `->
-        // i64` put the callback on the block's clock; `Collection::map`, the same
-        // function without `-> i64`, a labelled callback and a function called through
-        // a struct field do not, and answer again at every change of the cell. So
-        // adding a return type changes what the program does. design/on_blocks.md lists
-        // most of these but not the trait method. Decide by what the callee does with
-        // the callback, together with (rev1227-32). probe:
-        // design/review-2026-12-26/repro/rev1227-33-on-callee-forms.gx (rev1227-33)
-        let ExprKind::Ref { name } = &func.unparen().kind else { return false };
-        if simple_name(name).is_some_and(|n| self.lookup_local(n).is_some()) {
-            return false;
-        }
-        let Ok(Some((_, bind))) = self.env.lookup_bind(self.scope, name) else {
-            return false;
-        };
-        let mut seen: LPooled<AHashSet<TypeDefId>> = LPooled::take();
-        with_fn_type(&bind.typ, self.env, &mut seen, |ft| {
-            let Some(formal) = ft.args.iter().filter(|a| a.is_positional()).nth(pos_idx)
-            else {
-                return false;
-            };
-            let mut arg_seen: LPooled<AHashSet<TypeDefId>> = LPooled::take();
-            if with_fn_type(&formal.typ, self.env, &mut arg_seen, |_| ()).is_none() {
-                return false;
-            }
-            let mut ret_seen: LPooled<AHashSet<TypeDefId>> = LPooled::take();
-            if type_may_hold_fn(&ft.rtype, self.env, &mut ret_seen) {
-                return false;
-            }
-            !ft.args.iter().any(|a| {
-                a.typ.with_deref(|t| {
-                    matches!(
-                        t,
-                        Some(Type::ByRef(Mutability::Mut, inner))
-                            if type_may_hold_fn(inner, self.env, &mut ret_seen)
-                    )
-                })
-            })
-        })
-        .unwrap_or(false)
-    }
-
-    fn mark_refs_escaped(&mut self, e: &Expr) {
-        ensure_sufficient(|| match &e.kind {
-            ExprKind::Ref { name } => {
-                if let Some(n) = simple_name(name)
-                    && let Some(Some(id)) = self.lookup_local(n)
-                {
-                    self.escaped.insert(id);
-                }
-            }
-            ExprKind::Module { .. } => (),
-            ExprKind::Lambda(lam) => {
-                let mark = self.locals.len();
-                for arg in lam.args.iter() {
-                    if let Some(d) = arg.kind.default() {
-                        self.mark_refs_escaped(d);
-                    }
-                    arg.pattern.with_names(&mut |n| self.locals.push((n.clone(), None)));
-                }
-                if let LambdaBody::Expr(b) = &lam.body {
-                    self.mark_refs_escaped(b);
-                }
-                self.locals.truncate(mark);
-            }
-            ExprKind::Block { exprs } => {
-                let mark = self.locals.len();
-                for stmt in exprs.iter() {
-                    match &stmt.kind {
-                        ExprKind::Bind(b) if b.kind.is_rec() => {
-                            b.pattern
-                                .with_names(&mut |n| self.locals.push((n.clone(), None)));
-                            self.mark_refs_escaped(&b.value);
-                        }
-                        ExprKind::Bind(b) => {
-                            self.mark_refs_escaped(&b.value);
-                            b.pattern
-                                .with_names(&mut |n| self.locals.push((n.clone(), None)));
-                        }
-                        _ => self.mark_refs_escaped(stmt),
-                    }
-                }
-                self.locals.truncate(mark);
-            }
-            ExprKind::Select(sel) => {
-                self.mark_refs_escaped(&sel.arg);
-                for (pat, arm) in sel.arms.iter() {
-                    let mark = self.locals.len();
-                    pat.structure_predicate
-                        .with_names(&mut |n| self.locals.push((n.clone(), None)));
-                    if let Some(g) = &pat.guard {
-                        self.mark_refs_escaped(g);
-                    }
-                    self.mark_refs_escaped(arm);
-                    self.locals.truncate(mark);
-                }
-            }
-            ExprKind::Catch(c) => {
-                let mark = self.locals.len();
-                self.locals.push((c.bind.name.clone(), None));
-                self.mark_refs_escaped(&c.handler);
-                if let CatchRole::Machine { action, .. } = &c.role {
-                    self.mark_refs_escaped(action);
-                }
-                self.locals.truncate(mark);
-            }
-            ExprKind::TryWith(t) => {
-                let mark = self.locals.len();
-                for stmt in t.body.iter() {
-                    match &stmt.kind {
-                        ExprKind::Bind(b) => {
-                            self.mark_refs_escaped(&b.value);
-                            b.pattern
-                                .with_names(&mut |n| self.locals.push((n.clone(), None)));
-                        }
-                        _ => self.mark_refs_escaped(stmt),
-                    }
-                }
-                self.locals.truncate(mark);
-                self.locals.push((t.bind.name.clone(), None));
-                for stmt in t.handler.iter() {
-                    match &stmt.kind {
-                        ExprKind::Bind(b) => {
-                            self.mark_refs_escaped(&b.value);
-                            b.pattern
-                                .with_names(&mut |n| self.locals.push((n.clone(), None)));
-                        }
-                        _ => self.mark_refs_escaped(stmt),
-                    }
-                }
-                self.locals.truncate(mark);
-            }
-            ExprKind::Seq(sq) => {
-                if let Some(t) = &sq.trigger {
-                    self.mark_refs_escaped(t.expr());
-                }
-                let mark = self.locals.len();
-                if let Some(SeqTrigger::Bind(b)) = &sq.trigger {
-                    b.pattern.with_names(&mut |n| self.locals.push((n.clone(), None)));
-                }
-                if let Some(a) = &sq.abort {
-                    self.mark_refs_escaped(a);
-                }
-                if let Some(f) = sq.kind.flush() {
-                    self.mark_refs_escaped(f);
-                }
-                for stmt in sq.body.iter() {
-                    match &stmt.kind {
-                        ExprKind::Bind(b) => {
-                            self.mark_refs_escaped(&b.value);
-                            b.pattern
-                                .with_names(&mut |n| self.locals.push((n.clone(), None)));
-                        }
-                        _ => self.mark_refs_escaped(stmt),
-                    }
-                }
-                self.locals.truncate(mark);
-            }
-            _ => e.for_each_child(&mut |c| self.mark_refs_escaped(c)),
-        })
-    }
-
-    fn walk_lambda_body(&mut self, lam_expr: &Expr) {
-        let ExprKind::Lambda(lam) = &lam_expr.kind else { return };
+    fn stmts(&mut self, exprs: &[Expr]) -> Arc<[Expr]> {
         let mark = self.locals.len();
-        for arg in lam.args.iter() {
-            if let Some(d) = arg.kind.default() {
-                self.walk_expr(d, CallPos::Escape);
-            }
-            arg.pattern.with_names(&mut |n| self.locals.push((n.clone(), None)));
-        }
-        if let LambdaBody::Expr(b) = &lam.body {
-            self.walk_expr(b, CallPos::Escape);
-        }
-        self.locals.truncate(mark);
-    }
-
-    fn walk_stmts(&mut self, stmts: &[Expr], block_pos: CallPos) {
-        let mark = self.locals.len();
-        let last = stmts.len().saturating_sub(1);
-        for (i, stmt) in stmts.iter().enumerate() {
-            match &stmt.kind {
-                ExprKind::Bind(b)
-                    if !b.kind.is_mut()
-                        && b.pattern.single_bind().is_some()
-                        && matches!(b.value.unparen().kind, ExprKind::Lambda(_)) =>
-                {
-                    let name = b.pattern.single_bind().unwrap();
-                    let lam = b.value.unparen();
-                    if b.kind.is_rec() {
-                        self.locals.push((name.clone(), Some(lam.id)));
-                    }
-                    if self.escaped.contains(&lam.id) {
-                        self.mark_refs_escaped(lam);
-                    } else {
-                        self.walk_lambda_body(lam);
-                    }
-                    if !b.kind.is_rec() {
-                        self.locals.push((name.clone(), Some(lam.id)));
-                    }
-                }
+        let out: Arc<[Expr]> = exprs
+            .iter()
+            .map(|stmt| match &stmt.kind {
                 ExprKind::Bind(b) if b.kind.is_rec() => {
-                    b.pattern.with_names(&mut |n| self.locals.push((n.clone(), None)));
-                    self.walk_expr(&b.value, CallPos::Escape);
+                    let uses_param = self.flags(&b.value).1;
+                    b.pattern
+                        .with_names(&mut |n| self.locals.push((n.clone(), uses_param)));
+                    let value = self.expr(&b.value);
+                    renewed(
+                        stmt,
+                        ExprKind::Bind(Arc::new(BindExpr { value, ..(**b).clone() })),
+                    )
                 }
                 ExprKind::Bind(b) => {
-                    self.walk_expr(&b.value, CallPos::Escape);
-                    b.pattern.with_names(&mut |n| self.locals.push((n.clone(), None)));
+                    let value = self.expr(&b.value);
+                    let uses_param = self.flags(&value).1;
+                    b.pattern
+                        .with_names(&mut |n| self.locals.push((n.clone(), uses_param)));
+                    renewed(
+                        stmt,
+                        ExprKind::Bind(Arc::new(BindExpr { value, ..(**b).clone() })),
+                    )
                 }
-                ExprKind::Connect { value, .. } => {
-                    self.walk_expr(value, CallPos::Escape);
-                }
-                _ => {
-                    let pos = if i == last { block_pos } else { CallPos::Escape };
-                    self.walk_expr(stmt, pos);
-                }
-            }
-        }
+                _ => self.expr(stmt),
+            })
+            .collect();
         self.locals.truncate(mark);
+        out
     }
 
-    fn walk_expr(&mut self, e: &Expr, pos: CallPos) {
+    /// Rewrite every remaining non-live `Deref` inside a lambda written in an
+    /// `on` block in place (never hoisting across `select` arms or nested
+    /// lambdas): derefs reading only outer bindings are sampled on `clock`;
+    /// parameter-dependent derefs receive `ON_DEREF` (clocked to the lambda's
+    /// call events when invoked within the `on` block); parameter-independent
+    /// local derefs receive `ON_EVENT_DEREF` (clocked to the `on` block's
+    /// event pulse when invoked within the `on` block, live if escaped).
+    fn expr(&mut self, e: &Expr) -> Expr {
         ensure_sufficient(|| match &e.kind {
-            ExprKind::ExplicitParens(inner) => self.walk_expr(inner, pos),
-            ExprKind::Ref { name } => {
-                if let Some(n) = simple_name(name)
-                    && let Some(Some(id)) = self.lookup_local(n)
-                {
-                    match pos {
-                        CallPos::Called => {
-                            self.called.insert(id);
-                        }
-                        CallPos::Escape => {
-                            self.escaped.insert(id);
-                        }
-                    }
+            ExprKind::Seq(_) | ExprKind::Module { .. } | ExprKind::Live(_) => e.clone(),
+            ExprKind::Lambda(lam) => {
+                let mark = self.locals.len();
+                let args: Arc<[Arg]> = lam
+                    .args
+                    .iter()
+                    .map(|arg| {
+                        let kind = match &arg.kind {
+                            ArgKind::Defaulted(d) => ArgKind::Defaulted(self.expr(d)),
+                            other => other.clone(),
+                        };
+                        Arg { kind, ..arg.clone() }
+                    })
+                    .collect();
+                for arg in lam.args.iter() {
+                    arg.pattern.with_names(&mut |n| self.locals.push((n.clone(), true)));
                 }
+                let body = match &lam.body {
+                    LambdaBody::Expr(b) => LambdaBody::Expr(self.expr(b)),
+                    other => other.clone(),
+                };
+                self.locals.truncate(mark);
+                renewed(
+                    e,
+                    ExprKind::Lambda(Arc::new(LambdaExpr {
+                        args,
+                        body,
+                        ..(**lam).clone()
+                    })),
+                )
             }
-            ExprKind::Lambda(_) => match pos {
-                CallPos::Called => {
-                    self.called.insert(e.id);
-                    self.walk_lambda_body(e);
-                }
-                CallPos::Escape => self.mark_refs_escaped(e),
-            },
-            ExprKind::Apply(a) => {
-                self.walk_expr(&a.function, CallPos::Called);
-                let mut pos_idx = 0usize;
-                for (label, arg) in a.args.iter() {
-                    let arg_pos = if label.is_none() {
-                        let idx = pos_idx;
-                        pos_idx += 1;
-                        if self.callee_sync_callback_arg(&a.function, idx) {
-                            CallPos::Called
-                        } else {
-                            CallPos::Escape
-                        }
-                    } else {
-                        CallPos::Escape
-                    };
-                    self.walk_expr(arg, arg_pos);
-                }
+            ExprKind::Block { exprs } => {
+                let exprs = self.stmts(exprs);
+                renewed(e, ExprKind::Block { exprs })
             }
-            ExprKind::Block { exprs } => self.walk_stmts(exprs, pos),
             ExprKind::Select(sel) => {
-                self.walk_expr(&sel.arg, CallPos::Escape);
-                for (pat, arm) in sel.arms.iter() {
-                    let mark = self.locals.len();
-                    pat.structure_predicate
-                        .with_names(&mut |n| self.locals.push((n.clone(), None)));
-                    if let Some(g) = &pat.guard {
-                        self.walk_expr(g, CallPos::Escape);
-                    }
-                    self.walk_expr(arm, pos);
-                    self.locals.truncate(mark);
-                }
+                let arg = Arc::new(self.expr(&sel.arg));
+                let scrut_param = self.flags(&arg).1;
+                let arms: Arc<[(Pattern, Expr)]> = sel
+                    .arms
+                    .iter()
+                    .map(|(pat, arm)| {
+                        let mark = self.locals.len();
+                        pat.structure_predicate.with_names(&mut |n| {
+                            self.locals.push((n.clone(), scrut_param))
+                        });
+                        let guard = pat.guard.as_ref().map(|g| self.expr(g));
+                        let arm = self.expr(arm);
+                        self.locals.truncate(mark);
+                        (Pattern { guard, ..pat.clone() }, arm)
+                    })
+                    .collect();
+                renewed(e, ExprKind::Select(SelectExpr { arg, arms }))
             }
             ExprKind::Catch(c) => {
                 let mark = self.locals.len();
-                self.locals.push((c.bind.name.clone(), None));
-                self.walk_expr(&c.handler, CallPos::Escape);
-                if let CatchRole::Machine { action, .. } = &c.role {
-                    self.walk_expr(action, CallPos::Escape);
-                }
+                self.locals.push((c.bind.name.clone(), true));
+                let handler = Arc::new(self.expr(&c.handler));
+                let role = match &c.role {
+                    CatchRole::Machine { action, manual, pc, clock: c_clk } => {
+                        CatchRole::Machine {
+                            action: Arc::new(self.expr(action)),
+                            manual: manual.clone(),
+                            pc: pc.clone(),
+                            clock: c_clk.clone(),
+                        }
+                    }
+                    other => other.clone(),
+                };
                 self.locals.truncate(mark);
+                renewed(
+                    e,
+                    ExprKind::Catch(Arc::new(CatchExpr {
+                        handler,
+                        role,
+                        ..(**c).clone()
+                    })),
+                )
             }
             ExprKind::TryWith(t) => {
-                self.walk_stmts(&t.body, pos);
+                let body = self.stmts(&t.body);
                 let mark = self.locals.len();
-                self.locals.push((t.bind.name.clone(), None));
-                self.walk_stmts(&t.handler, pos);
+                self.locals.push((t.bind.name.clone(), true));
+                let handler = self.stmts(&t.handler);
                 self.locals.truncate(mark);
-            }
-            ExprKind::Seq(_) | ExprKind::Live(_) => self.mark_refs_escaped(e),
-            ExprKind::Module { .. } => (),
-            _ => e.for_each_child(&mut |c| self.walk_expr(c, CallPos::Escape)),
-        })
-    }
-}
-
-/// The `ExprId`s of lambdas inside `body` that are called synchronously in
-/// the `on` block and never escape (directly invoked, passed positionally to a
-/// `fn(..)` formal of a known `env` function whose resolved return type and
-/// `&mut` parameters cannot hold a function or abstract value, or bound to a
-/// local `let` used only in those positions).
-fn called_lambdas(
-    body: &[Expr],
-    env: &Env,
-    scope: &ModPath,
-) -> LPooled<AHashSet<ExprId>> {
-    let mut cx = CalledWalk {
-        env,
-        scope,
-        locals: LPooled::take(),
-        escaped: LPooled::take(),
-        called: LPooled::take(),
-    };
-    loop {
-        let prev = cx.escaped.len();
-        cx.called.clear();
-        cx.locals.clear();
-        cx.walk_stmts(body, CallPos::Escape);
-        if cx.escaped.len() == prev {
-            break;
-        }
-    }
-    cx.called.retain(|id| !cx.escaped.contains(id));
-    cx.called
-}
-
-fn clocked_derefs_stmts(
-    exprs: &[Expr],
-    clock: &str,
-    called: &AHashSet<ExprId>,
-    clock_all: bool,
-    locals: &mut LPooled<Vec<ArcStr>>,
-) -> Arc<[Expr]> {
-    let mark = locals.len();
-    let out: Arc<[Expr]> = exprs
-        .iter()
-        .map(|stmt| match &stmt.kind {
-            ExprKind::Bind(b) if b.kind.is_rec() => {
-                b.pattern.with_names(&mut |n| locals.push(n.clone()));
-                let value = clocked_derefs(&b.value, clock, called, clock_all, locals);
                 renewed(
-                    stmt,
-                    ExprKind::Bind(Arc::new(BindExpr { value, ..(**b).clone() })),
+                    e,
+                    ExprKind::TryWith(Arc::new(TryWithExpr {
+                        body,
+                        handler,
+                        ..(**t).clone()
+                    })),
                 )
             }
-            ExprKind::Bind(b) => {
-                let value = clocked_derefs(&b.value, clock, called, clock_all, locals);
-                b.pattern.with_names(&mut |n| locals.push(n.clone()));
-                renewed(
-                    stmt,
-                    ExprKind::Bind(Arc::new(BindExpr { value, ..(**b).clone() })),
-                )
+            ExprKind::ByRef(m, x) if x.place().is_some() => {
+                let inner = map_place(x, &mut |c| self.expr(c));
+                renewed(e, ExprKind::ByRef(*m, Arc::new(inner)))
             }
-            _ => clocked_derefs(stmt, clock, called, clock_all, locals),
+            ExprKind::Deref(x) => {
+                let inner = self.expr(x);
+                let (reads_local, reads_param) = self.flags(&inner);
+                let read = renewed(e, ExprKind::Deref(Arc::new(inner)));
+                if !reads_local {
+                    at(self.clock, read)
+                } else if reads_param {
+                    with_internal_attr(read, ON_DEREF)
+                } else {
+                    *self.has_event_deref = true;
+                    with_internal_attr(read, ON_EVENT_DEREF)
+                }
+            }
+            _ => e.map_children(&mut |c| self.expr(c)),
         })
-        .collect();
-    locals.truncate(mark);
-    out
-}
-
-/// Clock every remaining non-live `Deref` inside a lambda written in an `on`
-/// block: every deref (including parameters and local aliases) when the lambda
-/// is called synchronously inside the block (`clock_all`), and only derefs of
-/// captured references when the lambda escapes.
-fn clocked_derefs(
-    e: &Expr,
-    clock: &str,
-    called: &AHashSet<ExprId>,
-    clock_all: bool,
-    locals: &mut LPooled<Vec<ArcStr>>,
-) -> Expr {
-    ensure_sufficient(|| match &e.kind {
-        ExprKind::Seq(_) | ExprKind::Module { .. } | ExprKind::Live(_) => e.clone(),
-        ExprKind::Lambda(lam) => {
-            let inner_all = called.contains(&e.id);
-            let mark = locals.len();
-            let args: Arc<[Arg]> = lam
-                .args
-                .iter()
-                .map(|arg| {
-                    let kind = match &arg.kind {
-                        ArgKind::Defaulted(d) => ArgKind::Defaulted(clocked_derefs(
-                            d, clock, called, inner_all, locals,
-                        )),
-                        other => other.clone(),
-                    };
-                    arg.pattern.with_names(&mut |n| locals.push(n.clone()));
-                    Arg { kind, ..arg.clone() }
-                })
-                .collect();
-            let body = match &lam.body {
-                LambdaBody::Expr(b) => {
-                    LambdaBody::Expr(clocked_derefs(b, clock, called, inner_all, locals))
-                }
-                other => other.clone(),
-            };
-            locals.truncate(mark);
-            renewed(
-                e,
-                ExprKind::Lambda(Arc::new(LambdaExpr { args, body, ..(**lam).clone() })),
-            )
-        }
-        ExprKind::Block { exprs } => {
-            let exprs = clocked_derefs_stmts(exprs, clock, called, clock_all, locals);
-            renewed(e, ExprKind::Block { exprs })
-        }
-        ExprKind::Select(sel) => {
-            let arg =
-                Arc::new(clocked_derefs(&sel.arg, clock, called, clock_all, locals));
-            let arms: Arc<[(Pattern, Expr)]> = sel
-                .arms
-                .iter()
-                .map(|(pat, arm)| {
-                    let mark = locals.len();
-                    pat.structure_predicate.with_names(&mut |n| locals.push(n.clone()));
-                    let guard = pat
-                        .guard
-                        .as_ref()
-                        .map(|g| clocked_derefs(g, clock, called, clock_all, locals));
-                    let arm = clocked_derefs(arm, clock, called, clock_all, locals);
-                    locals.truncate(mark);
-                    (Pattern { guard, ..pat.clone() }, arm)
-                })
-                .collect();
-            renewed(e, ExprKind::Select(SelectExpr { arg, arms }))
-        }
-        ExprKind::Catch(c) => {
-            let mark = locals.len();
-            locals.push(c.bind.name.clone());
-            let handler =
-                Arc::new(clocked_derefs(&c.handler, clock, called, clock_all, locals));
-            let role = match &c.role {
-                CatchRole::Machine { action, manual, pc, clock: c_clk } => {
-                    CatchRole::Machine {
-                        action: Arc::new(clocked_derefs(
-                            action, clock, called, clock_all, locals,
-                        )),
-                        manual: manual.clone(),
-                        pc: pc.clone(),
-                        clock: c_clk.clone(),
-                    }
-                }
-                other => other.clone(),
-            };
-            locals.truncate(mark);
-            renewed(
-                e,
-                ExprKind::Catch(Arc::new(CatchExpr { handler, role, ..(**c).clone() })),
-            )
-        }
-        ExprKind::TryWith(t) => {
-            let body = clocked_derefs_stmts(&t.body, clock, called, clock_all, locals);
-            let mark = locals.len();
-            locals.push(t.bind.name.clone());
-            let handler =
-                clocked_derefs_stmts(&t.handler, clock, called, clock_all, locals);
-            locals.truncate(mark);
-            renewed(
-                e,
-                ExprKind::TryWith(Arc::new(TryWithExpr {
-                    body,
-                    handler,
-                    ..(**t).clone()
-                })),
-            )
-        }
-        ExprKind::ByRef(m, x) if x.place().is_some() => {
-            let inner = map_place(x, &mut |c| {
-                clocked_derefs(c, clock, called, clock_all, locals)
-            });
-            renewed(e, ExprKind::ByRef(*m, Arc::new(inner)))
-        }
-        ExprKind::Deref(x) => {
-            let reads_captured = clock_all || expr_reads_outside(x, locals);
-            let read = renewed(
-                e,
-                ExprKind::Deref(Arc::new(clocked_derefs(
-                    x, clock, called, clock_all, locals,
-                ))),
-            );
-            if reads_captured { at(clock, read) } else { read }
-        }
-        _ => e.map_children(&mut |c| clocked_derefs(c, clock, called, clock_all, locals)),
-    })
+    }
 }
 
 /// `e` with what reads no variable fired by `clock` ([`Clock::fired`]):
@@ -1195,9 +793,12 @@ fn clocked_derefs(
 fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
     ensure_sufficient(|| match &e.kind {
         ExprKind::Lambda(_) => {
-            let mut locals: LPooled<Vec<ArcStr>> = LPooled::take();
-            let clock_all = clock.called_lambdas.contains(&e.id);
-            clocked_derefs(e, clock.name, &clock.called_lambdas, clock_all, &mut locals)
+            let mut ld = LambdaDerefs {
+                clock: clock.name,
+                has_event_deref: &mut clock.has_event_deref,
+                locals: LPooled::take(),
+            };
+            ld.expr(e)
         }
         ExprKind::Seq(_) | ExprKind::Module { .. } | ExprKind::Live(_) => e.clone(),
         ExprKind::ByRef(m, x) if x.place().is_some() => {
@@ -1445,14 +1046,13 @@ pub(super) fn desugar(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
     };
     let body: LPooled<Vec<Expr>> = body.iter().map(|x| through(x, &mut derefs)).collect();
     let bound = bound_in(seq.body);
-    let called_lambdas = called_lambdas(&body, env, scope);
     let mut fired = Clock {
         name: &clock,
         id,
         fired: Vec::new(),
         bound: &bound,
         standing_fns: LPooled::take(),
-        called_lambdas,
+        has_event_deref: false,
     };
     let body = clocked_stmts(&body, &mut fired);
     let body: LPooled<Vec<Expr>> = body.iter().map(strip_live).collect();
@@ -1470,6 +1070,14 @@ pub(super) fn desugar(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
     }
     let mut out: LPooled<Vec<Expr>> = LPooled::take();
     out.push(let_bind(pos, &clock, None, trigger.expr().clone()));
+    if fired.has_event_deref {
+        let pulse = ArcStr::from(format_compact!("{PULSE}{id}").as_str());
+        let null_expr = ExprKind::Constant(Value::Null).to_expr(pos);
+        out.push(with_internal_attr(
+            let_bind(pos, &pulse, None, at(&clock, null_expr)),
+            ON_CLOCK,
+        ));
+    }
     if let SeqTrigger::Bind(b) = trigger {
         out.push(let_pat(
             pos,
@@ -1496,7 +1104,7 @@ pub(super) fn desugar(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
         out.push(let_bind(pos, &cell, None, at(&clock, constant)))
     }
     out.extend(body.iter().cloned());
-    Ok(block(pos, out.drain(..)))
+    Ok(with_internal_attr(block(pos, out.drain(..)), ON_BLOCK))
 }
 
 #[cfg(test)]

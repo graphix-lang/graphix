@@ -106,16 +106,23 @@ The seq rule (`design/seq_blocks.md` §5) decides it, and the lowering
 shares the seq's rewrite:
 
 - a lambda written in the block reads the event's values too, so nothing
-  in the block moves between two events; a lambda called synchronously
-  inside the block (directly invoked, passed positionally to a `fn(..)`
-  parameter of a known function whose resolved return type and `&mut`
-  parameters cannot hold a function or abstract value, or bound to a
-  local `let` used only in those positions) also clocks derefs of its
-  own parameters and local aliases (`array::map(fields, |f| *f)`,
-  `let get = |r| *r; get(&x)`), while any other lambda (returned,
-  written via `<-`, stored in data or a widget, passed by label, or
-  passed to an unannotated, polymorphic, local, or fn/abstract-returning
-  function) leaves parameter derefs live;
+  in the block moves between two events; when that lambda is called
+  within the dynamic scope of the `on` block that defined it (directly,
+  through a collection intrinsic or trait method, through an annotated or
+  unannotated helper, via a labelled argument or a struct field), derefs
+  of its own or an enclosing lambda's parameters (`array::map(fields, |f| *f)`,
+  `Collection::map(fields, |f| *f)`, `let get = |r| *r; get(&x)`, nested
+  closures) are clocked to the lambda's call events (and any enclosing
+  `on`-latched lambda's call events) — answering when late rows or arms
+  arrive, riding their last value when the target changes between calls,
+  and keeping that cached value if a sleeping arm wakes between events
+  (re-reading only if a clock fired while asleep) — while
+  parameter-independent local-alias derefs (`let q = &v; *q`,
+  `let q = r; *q`) are clocked to the defining `on` block's event pulse
+  (plus any local rebinding of the reference itself). Deref nodes stay in
+  place (never hoisted out of `select` arms or nested lambdas). When the
+  lambda leaves the block (returned, written via `<-`, stored in data or a
+  widget) and is called outside it, the same derefs stay live;
 - a function called by name is never sampled: the call resolves it where
   it stands, and what the callee reads is its own business;
 - a write's target, a `&x` and a `&mut x` reach the variable itself;
@@ -222,8 +229,25 @@ constant the event fires is a cell of its own beside them
 place. A read
 through a sampled reference is a second sample, `let #ond_r = #onk ~!
 *#ons_r`, shared the same way; a read through a reference the block
-makes is sampled where it stands. `graphix --expand` prints the lowered
-block.
+makes is sampled where it stands.
+
+For lambdas written in the block, `on::desugar` marks the lowered block
+with an internal `#on-block` attribute and marks lambda derefs in place:
+parameter-dependent derefs receive `#on-deref`, and parameter-independent
+local-alias derefs receive `#on-event-deref` (emitting one latched event
+pulse `let #onh = #onk ~! null` marked `#on-clock` when any lambda in
+the block has one). At compile time, `#on-block` pushes an `OnScope` onto
+`Scope::dynamic` (carrying `#onh`'s binding when present); each lambda
+instance whose definition's `OnScope` is active at its call site receives
+a per-instance call-clock binding (`on_call`, stamped in the store and
+forwarded from any enclosing `on`-latched lambda's `on_call` across
+nested lambdas and non-`on` helpers) for `#on-deref` nodes and its
+defining `OnScope`'s pulse (`on_event`) for `#on-event-deref` nodes,
+while instances called outside that `OnScope` compile as ordinary live
+`Deref` nodes. Clocked `Deref` nodes record their last sample cycle so
+waking a sleeping arm re-reads only when a clock fired while asleep or
+the target changed. `graphix --expand` prints the lowered block (hiding
+internal `#`-prefixed attributes).
 
 ## Why each read alone
 

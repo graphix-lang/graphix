@@ -1155,6 +1155,51 @@ impl Update for ByRef {
     }
 }
 
+/// Clock source for a `Deref` inside a lambda invoked within its defining `on`
+/// block: either the lambda's own call clock (for parameter-dependent derefs)
+/// or the defining `on` block's latched event pulse (for parameter-independent
+/// local derefs).
+#[derive(Debug, Clone, Copy)]
+enum OnClock {
+    Call(BindId),
+    Event(BindId),
+}
+
+impl OnClock {
+    fn id(self) -> BindId {
+        match self {
+            Self::Call(id) | Self::Event(id) => id,
+        }
+    }
+
+    fn encode(clock: Option<Self>, buf: &mut impl BufMut) -> Result<(), PackError> {
+        match clock {
+            None => buf.put_u8(0),
+            Some(Self::Call(id)) => {
+                buf.put_u8(1);
+                id.encode(buf)?;
+            }
+            Some(Self::Event(id)) => {
+                buf.put_u8(2);
+                id.encode(buf)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn decode(buf: &mut impl Buf) -> Result<Option<Self>, PackError> {
+        if !buf.has_remaining() {
+            return Err(PackError::BufferShort);
+        }
+        match buf.get_u8() {
+            0 => Ok(None),
+            1 => Ok(Some(Self::Call(BindId::decode(buf)?))),
+            2 => Ok(Some(Self::Event(BindId::decode(buf)?))),
+            _ => Err(PackError::UnknownTag),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Deref {
     pub(crate) spec: Arc<Expr>,
@@ -1167,6 +1212,15 @@ pub struct Deref {
     /// Its target may fire later in the walk of its own boundary (a
     /// nested block or a call after it in its statement makes it).
     read: ReadStamp,
+    /// When `Some`, this deref sits inside a lambda invoked within its
+    /// defining `on` block: it subscribes to its clock binding rather than its
+    /// referent, sampling the target on clock events and riding its last value
+    /// between them.
+    on_clock: Option<OnClock>,
+    /// Cycle at which `on_clock` last sampled its target, so waking a sleeping
+    /// arm without an intervening clock event keeps the cached value instead
+    /// of leaking referent mutations.
+    last_sample: Option<u64>,
 }
 
 /// A reference's target as a `Deref` reads it: the reference's own
@@ -1212,9 +1266,20 @@ impl Deref {
         top_id: ExprId,
         addr: Option<Addr>,
         read: ReadStamp,
+        on_clock: Option<OnClock>,
     ) -> Node {
         let resident = TagValue::phantom();
-        Node::new(Self { spec, typ, child, top_id, resident, addr, read })
+        Node::new(Self {
+            spec,
+            typ,
+            child,
+            top_id,
+            resident,
+            addr,
+            read,
+            on_clock,
+            last_sample: None,
+        })
     }
 
     pub(crate) fn image_decode(
@@ -1225,7 +1290,12 @@ impl Deref {
         let typ = Type::decode(buf)?;
         let child = decode_node(ctx, buf)?;
         let top_id = ExprId::decode(buf)?;
-        Ok(Self::with(spec, typ, child, top_id, None, ReadStamp::default()))
+        let on_clock = OnClock::decode(buf)?;
+        if let Some(clock) = on_clock {
+            let reader = ctx.late_reader(top_id);
+            ctx.ref_reader(clock.id(), reader);
+        }
+        Ok(Self::with(spec, typ, child, top_id, None, ReadStamp::default(), on_clock))
     }
 
     pub(crate) fn compile(
@@ -1237,8 +1307,23 @@ impl Deref {
         expr: &Expr,
     ) -> Result<Node> {
         let child = compile(ctx, flags, expr.clone(), scope, top_id)?;
+        let on_clock = spec.dec.as_ref().and_then(|d| {
+            d.attrs.iter().find_map(|a| {
+                if a.name == expr::seq::ON_DEREF {
+                    scope.dynamic.on_call().map(OnClock::Call)
+                } else if a.name == expr::seq::ON_EVENT_DEREF {
+                    scope.dynamic.on_event().map(OnClock::Event)
+                } else {
+                    None
+                }
+            })
+        });
+        if let Some(clock) = on_clock {
+            let reader = ctx.late_reader(top_id);
+            ctx.record_reader(clock.id(), reader);
+        }
         let typ = Type::empty_tvar();
-        Ok(Self::with(spec, typ, child, top_id, None, ReadStamp::default()))
+        Ok(Self::with(spec, typ, child, top_id, None, ReadStamp::default(), on_clock))
     }
 
     /// Address `cell`'s referent: the place it stands for, else the
@@ -1308,12 +1393,167 @@ impl Deref {
     }
 
     fn release(&mut self, ctx: &mut ExecCtx<'_>) {
-        if let Some(a) = self.addr.take() {
+        self.last_sample = None;
+        if let Some(a) = self.addr.take()
+            && self.on_clock.is_none()
+        {
             let reader = ctx.stamped_reader(self.top_id, Some(&self.read));
             if a.watch_cell {
                 ctx.unref_reader(a.cell, reader.clone());
             }
             ctx.unref_reader(a.id, reader);
+        }
+    }
+
+    fn update_on_clock(
+        &mut self,
+        ctx: &mut ExecCtx<'_>,
+        clock: OnClock,
+        cell: BindId,
+        addr: Tag,
+    ) -> &TagValue {
+        let (trigger_tag, clock_cycle) = match clock {
+            OnClock::Call(clock_id) => {
+                let (clock_tag, clock_cycle) =
+                    match read_var_by(ctx, &clock_id, self.top_id, None) {
+                        Some(VarRead::Late(tv)) if tv.tag().is_fired() => {
+                            (Some(tv.tag()), Some(ctx.rt.cycle()))
+                        }
+                        Some(VarRead::Delivered(tv)) => {
+                            let t = delivered_view(ctx.event, tv).tag();
+                            (t.is_fired().then_some(t), Some(ctx.rt.cycle()))
+                        }
+                        Some(VarRead::Standing((_, stamp))) => (None, stamp.cycle()),
+                        Some(VarRead::Late(_)) | None => (None, None),
+                    };
+                let trigger_tag = match (addr.triggers().then_some(addr), clock_tag) {
+                    (Some(a), Some(c)) => Some(a.join(c)),
+                    (Some(t), None) | (None, Some(t)) => Some(t),
+                    (None, None) => None,
+                };
+                (trigger_tag, clock_cycle)
+            }
+            OnClock::Event(event_id) => {
+                let read = read_var_by(ctx, &event_id, self.top_id, None);
+                let (fired_tag, clock_cycle, present) = match &read {
+                    Some(VarRead::Late(tv)) => {
+                        let t = tv.tag();
+                        let f = t.is_fired();
+                        (f.then_some(t), f.then(|| ctx.rt.cycle()), !t.is_bottom())
+                    }
+                    Some(VarRead::Delivered(tv)) => {
+                        let t = delivered_view(ctx.event, tv).tag();
+                        let f = t.is_fired();
+                        (f.then_some(t), f.then(|| ctx.rt.cycle()), !t.is_bottom())
+                    }
+                    Some(VarRead::Standing((tv, stamp))) => {
+                        let p = !tv.tag().is_bottom();
+                        (None, p.then(|| stamp.cycle()).flatten(), p)
+                    }
+                    None => (None, None, false),
+                };
+                if !present {
+                    self.addr = None;
+                    self.last_sample = None;
+                    return self.resident.set_bottom_as(Tag::STALE_BOTTOM);
+                }
+                let trigger_tag = match (addr.triggers().then_some(addr), fired_tag) {
+                    (Some(a), Some(c)) => Some(a.join(c)),
+                    (Some(t), None) | (None, Some(t)) => Some(t),
+                    (None, None) => None,
+                };
+                (trigger_tag, clock_cycle)
+            }
+        };
+        let trigger = trigger_tag.is_some();
+        let clock_missed =
+            clock_cycle.is_some_and(|c| self.last_sample.is_none_or(|last| c > last));
+        if !trigger && self.addr.is_some() && !addr.moved() && !clock_missed {
+            return self.resident.ride();
+        }
+        let (id, path) = ref_target(ctx, cell);
+        let path = path.clone();
+        let moved = match &mut self.addr {
+            Some(a) if a.id == id && a.path == path => {
+                a.cell = cell;
+                Moved::No
+            }
+            Some(a) if a.id == id => {
+                a.cell = cell;
+                a.path = path;
+                Moved::Path
+            }
+            prev => {
+                let moved = match prev {
+                    Some(_) => Moved::Target,
+                    None => Moved::First,
+                };
+                self.addr = Some(Addr { cell, id, path, watch_cell: false });
+                moved
+            }
+        };
+        if !trigger && moved == Moved::No && !clock_missed {
+            if !addr.moved() {
+                return self.resident.ride();
+            }
+            return if self.resident.tag().is_bottom() {
+                self.resident.set_bottom_as(Tag::STALE_BOTTOM.moved_if(true))
+            } else {
+                let v = self.resident.value_cloned();
+                self.resident.set(TagValue::tagged(v, Tag::MOVED))
+            };
+        }
+        self.last_sample = Some(ctx.rt.cycle());
+        let moved_out = addr.moved() || clock_missed || moved != Moved::No;
+        let res = read_var_by(ctx, &id, self.top_id, None)
+            .map(|read| read.production(ctx, &id));
+        let res = match (res, &self.addr) {
+            (Some(tv), Some(a)) if !a.path.is_empty() && !tv.tag().is_bottom() => {
+                let read =
+                    with_value_hooks(ctx, || tv.with_value(|v| read_path(v, &a.path)));
+                match read {
+                    Ok(v) => {
+                        let mut c = TagValue::fired(v);
+                        c.retag(tv.tag());
+                        Some(c)
+                    }
+                    Err(e) => {
+                        let btag = match trigger_tag {
+                            Some(t) => Tag::STALE_BOTTOM.join(t),
+                            None if ctx.event.view == super::View::Birth => {
+                                Tag::STALE_BOTTOM
+                            }
+                            None => Tag::STALE_BOTTOM.moved_if(moved_out),
+                        };
+                        if trigger || moved_out {
+                            let site = super::error::diagnostic_site(&self.spec);
+                            super::error::report_failure!(&format_compact!(
+                                "read through a reference {site}: {e}"
+                            ));
+                        }
+                        return self.resident.set_bottom_as(btag);
+                    }
+                }
+            }
+            (res, _) => res,
+        };
+        match res {
+            Some(tv) if !tv.tag().is_bottom() => {
+                let tag = match trigger_tag {
+                    Some(t) => t,
+                    None if ctx.event.view == super::View::Birth => Tag::FIRED,
+                    None => Tag::STALE.moved_if(moved_out),
+                };
+                self.resident.set(TagValue::tagged(tv.value_cloned(), tag))
+            }
+            _ => {
+                let btag = match trigger_tag {
+                    Some(t) => Tag::STALE_BOTTOM.join(t),
+                    None if ctx.event.view == super::View::Birth => Tag::STALE_BOTTOM,
+                    None => Tag::STALE_BOTTOM.moved_if(moved_out),
+                };
+                self.resident.set_bottom_as(btag)
+            }
         }
     }
 }
@@ -1335,10 +1575,15 @@ impl Update for Deref {
         self.spec.encode(buf)?;
         self.typ.encode(buf)?;
         self.child.image_encode(buf)?;
-        self.top_id.encode(buf)
+        self.top_id.encode(buf)?;
+        OnClock::encode(self.on_clock, buf)
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
+        if self.on_clock.is_some() && ctx.event.reborn() {
+            self.addr = None;
+            self.last_sample = None;
+        }
         let tv = self.child.update(ctx);
         let addr = tv.tag();
         let cell = match addr.is_bottom() {
@@ -1349,6 +1594,9 @@ impl Update for Deref {
             self.release(ctx);
             return self.resident.set_bottom_as(addr);
         };
+        if let Some(clock) = self.on_clock {
+            return self.update_on_clock(ctx, clock, cell, addr);
+        }
         let (id, moved) = self.address(ctx, cell);
         // a target the arm around it learns only now may owe a fire
         let owed = super::wake::owed(ctx, &id);
@@ -1421,6 +1669,10 @@ impl Update for Deref {
 
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.release(ctx);
+        if let Some(clock) = self.on_clock {
+            let reader = ctx.late_reader(self.top_id);
+            ctx.unref_reader(clock.id(), reader);
+        }
         self.child.delete(ctx);
     }
 
@@ -1438,7 +1690,9 @@ impl Update for Deref {
 
     fn refs(&self, refs: &mut Refs) {
         self.child.refs(refs);
-        if let Some(a) = &self.addr {
+        if let Some(clock) = self.on_clock {
+            refs.read(clock.id());
+        } else if let Some(a) = &self.addr {
             refs.read(a.id);
             if a.watch_cell {
                 refs.read(a.cell);

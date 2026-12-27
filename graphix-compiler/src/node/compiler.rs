@@ -237,11 +237,26 @@ fn compile_inner(
     // an error.
     let mut def_asserts: SmallVec<[DefAssertionKind; 2]> = SmallVec::new();
     let mut fork: Option<ForkKind> = None;
+    let mut on_block = false;
+    let mut on_clock_bind = false;
     let mut flags = flags;
     if let Some(dec) = &spec.dec {
         for attr in dec.attrs.iter() {
             if attr.name == crate::expr::seq::RUN_EVENT {
                 flags |= CFlag::RunEvent;
+                continue;
+            }
+            if attr.name == crate::expr::seq::ON_BLOCK {
+                on_block = true;
+                continue;
+            }
+            if attr.name == crate::expr::seq::ON_CLOCK {
+                on_clock_bind = true;
+                continue;
+            }
+            if attr.name == crate::expr::seq::ON_DEREF
+                || attr.name == crate::expr::seq::ON_EVENT_DEREF
+            {
                 continue;
             }
             if let Some(k) = fork_kind(&spec, attr)? {
@@ -290,6 +305,13 @@ fn compile_inner(
         let node = compile_inner(ctx, flags, child, scope, top_id, pos)?;
         return Ok(ForkControl::new(ctx.shared_spec(wrapper), kind, node));
     }
+    let on_scope;
+    let scope = if on_block {
+        on_scope = scope.with_on();
+        &on_scope
+    } else {
+        scope
+    };
     if !def_asserts.is_empty() {
         let shared = ctx.shared_spec(spec.clone());
         let node =
@@ -313,7 +335,15 @@ fn compile_inner(
         return Ok(node);
     }
     let spec = ctx.shared_spec(spec);
-    compile_kind(ctx, flags, &spec, scope, top_id, pos).sited(&spec)
+    let node = compile_kind(ctx, flags, &spec, scope, top_id, pos).sited(&spec)?;
+    if on_clock_bind
+        && let NodeView::Bind(b) = node.view()
+        && let Some(id) = b.pattern.single_bind_id()
+        && let Some(on) = scope.dynamic.on_scope()
+    {
+        on.set_clock(id);
+    }
+    Ok(node)
 }
 
 /// Compile a `mod` declaration, from statement position (a block or
