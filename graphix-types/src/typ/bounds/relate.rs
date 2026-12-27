@@ -1,8 +1,7 @@
 use super::uses::members_of;
 use super::{
     Added, Asked, Cells, Kept, Polarity, Prints, SealedSink, Site, Solving, TypeSeen,
-    UNNAMED, Unfold, Use, alike, at_lower_bound, cells_of, copied, debug, deep, depth,
-    feeders,
+    UNNAMED, Unfold, Use, alike, at_lower_bound, cells_of, debug, deep, depth, feeders,
     fix::{
         compared_vars, incomparable, kinds_apart, refuse_bottom_type_directed_with_role,
     },
@@ -1817,16 +1816,6 @@ impl SubMode for Solving {
         self.track_open_non_generic(t);
     }
 
-    // CR claude for claude: [bug/high] `$` and `?` on the nullable result of a generic
-    // call are refused inside a function whose parameters have no types: `let f = |a,
-    // b| opt::or(a, b)$; f(1, 2)` says "the type of the operand of ? or $ is not known
-    // here". The definition alone is refused, called or not. b30e3195f accepts it. A
-    // union is now related to a cell member by member, so the operand's bound is no
-    // longer the one union `['q, null]` whose shape says what `$` takes off. Trial
-    // (rev1227-trial-fixes.diff): drop only the member that is the cell itself, and
-    // relate the rest as one union. That fixes the repro with the same results as
-    // (rev1227-15), which was tested with it. probe:
-    // design/review-2026-12-26/repro/rev1227-16-strip-of-generic-result.gx (rev1227-16)
     fn handle_cells(
         &mut self,
         env: &Env,
@@ -1843,13 +1832,16 @@ impl SubMode for Solving {
         }
         if let Type::Set(ms) = a
             && let Some(vb) = open(b)
-            && ms.iter().any(|m| {
-                open(&shallow(m)).is_some_and(|w| {
-                    w.same_cell(vb) || w.name.starts_with('_') || copied(w)
-                })
-            })
+            && ms.iter().any(|m| open(&shallow(m)).is_some_and(|w| w.same_cell(vb)))
         {
-            ms.iter().try_for_each(|m| self.relate_sub(env, m, b))?;
+            let rest: SmallVec<[Type; 4]> = ms
+                .iter()
+                .filter(|m| !open(&shallow(m)).is_some_and(|w| w.same_cell(vb)))
+                .cloned()
+                .collect();
+            if !rest.is_empty() {
+                self.relate_sub(env, &union_of(rest), b)?;
+            }
             return Ok(Some(()));
         }
         if let Type::Ref(tr) = a
@@ -2245,19 +2237,6 @@ impl SubMode for Solving {
     // design/review-2026-12-26/repro/x-typecheck-patterns-union-arg-merged-variants.gx
     // (x-typecheck-patterns-03)
 
-    // CR claude for claude: [bug/high] An alias is refused where a union holds a
-    // constructor application, though the type it stands for is accepted: `let len_or =
-    // 'c: Collection, 'e: Any |x: ['c<'e>, null]| ..; let o: Option<Array<i64>> = [1];
-    // len_or(o)` fails with "Collection does not contain Option<'_>". `Result<..>`
-    // fails too, and so does an alias against itself. b30e3195f accepts these. When the
-    // application is the only member left to take the alias, the alias is related to it
-    // by its own name and never unfolded; the `(Ref, Set)` arm in `Walk::step` (sub.rs)
-    // leads here. Trial (rev1227-trial-fixes.diff): try such a member with
-    // `attempting`, and unfold the alias if it fails. Of 90 argument and parameter
-    // pairs lost since b30e3195f that brings back 68; the rest are (rev1227-17). 13,834
-    // saved programs keep their verdicts, and the type tests and the language tests
-    // pass in all four modes. probe:
-    // design/review-2026-12-26/repro/rev1227-15-alias-into-ctor-union.gx (rev1227-15)
     fn below_union(&mut self, env: &Env, a: &Type, ms: &[Type], b: &Type) -> SubResult {
         #[derive(Clone, Copy)]
         enum Taker<'a> {
@@ -2272,17 +2251,6 @@ impl SubMode for Solving {
         let mut stack: SmallVec<[Type; 4]> = ms.iter().rev().cloned().collect();
         while let Some(m) = stack.pop() {
             match shallow(&m) {
-                // CR claude for claude: [bug/medium] What the trial for (rev1227-15)
-                // leaves refused, all accepted by b30e3195f: an alias inside an alias
-                // against a union that holds a constructor application
-                // (`Option<L<i64>>`, `type L<'a> = Array<'a>`, into `['c<'e>, null]`),
-                // and the reverse, a constructor-trait call's result written into a
-                // union that holds an alias of a nullable (`[Opt<i64>, `X]` does not
-                // contain `Array<_>`). In each case writing one of the aliases out
-                // makes it pass, so the verdict depends on how the type is spelled.
-                // x-rerun-1-01 asked for the opposite. probe:
-                // design/review-2026-12-26/repro/rev1227-17-alias-inside-alias.gx,
-                // rev1227-17-ctor-result-into-nested-alias.gx (rev1227-17)
                 Type::Set(ref inner) => stack.extend(inner.iter().rev().cloned()),
                 named @ Type::Ref(_) => {
                     if let Type::Ref(tr) = &named
@@ -2292,7 +2260,7 @@ impl SubMode for Solving {
                         continue;
                     }
                     let body = named.lookup_ref(env)?;
-                    if matches!(a, Type::App(..))
+                    if let Type::App(c, _) = a
                         && let Type::Ref(tr) = &named
                         && !tr.params.is_empty()
                     {
@@ -2315,6 +2283,9 @@ impl SubMode for Solving {
                         );
                         if !same_ctor
                             && !ref_apps.iter().any(|r| strictly_identical(r, &named))
+                            && let Some((ctor, _)) = Type::app_split(&named, env)?
+                            && sub::ctor_satisfies_traits(env, c, &ctor)?
+                            && self.trying(false, |s| s.relate_sub(env, c, &ctor))
                         {
                             ref_apps.push(named.clone());
                         }
@@ -2405,9 +2376,16 @@ impl SubMode for Solving {
         let mut non_app_union: Option<Type> = None;
         let mut takers: SmallVec<[Taker<'_>; 2]> = SmallVec::new();
         match a {
-            Type::App(..) => {
+            Type::App(c, _) => {
                 for m in members {
                     if open(m).is_none() && alike(m, a) {
+                        if !matches!(m, Type::App(..))
+                            && let Some((ctor, _)) = Type::app_split(m, env)?
+                            && (!sub::ctor_satisfies_traits(env, c, &ctor)?
+                                || !self.trying(false, |s| s.relate_sub(env, c, &ctor)))
+                        {
+                            continue;
+                        }
                         takers.push(Taker::Member(m));
                     }
                 }
@@ -2416,31 +2394,38 @@ impl SubMode for Solving {
                 }
             }
             Type::Ref(_) => {
+                let ea = shallow(&a.lookup_ref(env)?);
+                let is_abstract = matches!(ea, Type::Abstract { .. });
                 let a_has_app = Type::app_split(a, env)?.is_some();
                 if a_has_app {
                     for m in members {
-                        if open(m).is_none() && matches!(m, Type::App(..)) {
+                        if open(m).is_none()
+                            && let Type::App(c, y) = m
+                            && (is_abstract
+                                || self.trying(false, |s| {
+                                    sub::apply_ref_app_left(s, env, a, c, y, m)
+                                }))
+                        {
                             takers.push(Taker::AppMember(m));
                         }
                     }
                 }
-                let ea = shallow(&a.lookup_ref(env)?);
+                if !is_abstract && takers.is_empty() {
+                    return self.unfolded(env, a, b);
+                }
                 match &ea {
-                    Type::Set(es) => {
+                    Type::Set(_) => {
                         let non_app: SmallVec<[Type; 4]> = members
                             .iter()
                             .filter(|m| open(m).is_none() && !matches!(m, Type::App(..)))
                             .cloned()
                             .collect();
-                        if !non_app.is_empty()
-                            && es.iter().all(|e| {
-                                let se = shallow(e);
-                                matches!(se, Type::Bottom | Type::Ref(_))
-                                    || non_app.iter().any(|m| can_take(m, &se))
-                            })
-                        {
-                            non_app_union = Some(union_of(non_app));
-                            takers.push(Taker::UnfoldLeft);
+                        if !non_app.is_empty() {
+                            let non_app_u = union_of(non_app);
+                            if self.trying(false, |s| s.unfolded(env, a, &non_app_u)) {
+                                non_app_union = Some(non_app_u);
+                                takers.push(Taker::UnfoldLeft);
+                            }
                         }
                     }
                     _ => {

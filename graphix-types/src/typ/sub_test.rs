@@ -1547,3 +1547,141 @@ fn below_upper_does_not_poison_shared_ref_across_bounds() {
     parsed(&env, "[string, bool]").check_contains(&env, &Type::TVar(x)).unwrap();
     check.end(&env).unwrap();
 }
+
+#[test]
+fn alias_into_ctor_union_and_ctor_into_nested_alias() {
+    use crate::{
+        BindId, SourcePosition,
+        env::{ImplDef, TraitMethodSig},
+        expr::{ModPath, Origin, TypeDefBody, parser::parse_type},
+        typ::{TVar, bounds, scheme::SchemeGraph},
+    };
+    use arcstr::literal;
+    use imhm::Map;
+    use triomphe::Arc;
+
+    let mut env = Env::default();
+    let root = ModPath::root();
+    let ori = Arc::new(Origin::default());
+    let pos = SourcePosition::default();
+    let def_alias = |env: &mut Env, name: &str, ps: &[&str], body: &str| {
+        let params: Arc<[(ArcStr, Option<Type>)]> =
+            Arc::from_iter(ps.iter().map(|p| (ArcStr::from(*p), None)));
+        let t = parse_type(body).unwrap().scope_refs(&root);
+        env.deftype(
+            &root,
+            name,
+            params,
+            &TypeDefBody::Alias(t),
+            true,
+            None,
+            pos,
+            pos,
+            ori.clone(),
+        )
+        .unwrap();
+    };
+    def_alias(&mut env, "Opt", &["a"], "['a, null]");
+    def_alias(&mut env, "L", &["a"], "Array<'a>");
+    def_alias(&mut env, "U", &["a"], "[Opt<'a>, `X]");
+    let self_tv = TVar::empty_named(literal!("self"));
+    let elem_tv = TVar::empty_named(literal!("a"));
+    let method_sig = TraitMethodSig {
+        name: literal!("len"),
+        pos,
+        typ: TypArc::new(FnType {
+            args: TypSlice::from_iter([FnArgType {
+                kind: FnArgKind::Positional { name: Some(literal!("self")) },
+                typ: Type::App(
+                    TypArc::new(Type::TVar(self_tv)),
+                    TypArc::new(Type::TVar(elem_tv)),
+                ),
+            }]),
+            vargs: None,
+            rtype: Type::Primitive(Typ::I64.into()),
+            throws: Type::Bottom,
+            explicit_throws: false,
+            quantifiers: Arc::from_iter([]),
+            bounds: Default::default(),
+            lambda_ids: Default::default(),
+        }),
+        self_index: Some(0),
+        requires: Arc::from_iter([]),
+    };
+    let c_def = env
+        .deftrait(
+            &root,
+            &literal!("C"),
+            &[],
+            false,
+            std::iter::once(method_sig),
+            None,
+            pos,
+            ori.clone(),
+        )
+        .unwrap();
+    let arr_target = SchemeGraph::seal_declared(&Type::Array(TypArc::new(Type::Hole)));
+    env.register_impl(Arc::new(ImplDef {
+        trait_id: c_def.id,
+        trait_anchor: BindId::new(),
+        scope: root.clone(),
+        target: arr_target,
+        params: Arc::from_iter([]),
+        methods: Map::new(),
+        declared: false,
+        pos,
+        ori: ori.clone(),
+        load: None,
+    }))
+    .unwrap();
+    env.seed_typedef_refs();
+
+    let c_trait = Type::Ref(TypArc::new(TypeRef {
+        scope: root.clone(),
+        name: ModPath::from_iter(["C"]),
+        params: TypSlice::from_iter([]),
+        pos: None,
+        ori: None,
+        resolved: Default::default(),
+    }));
+
+    // 1) Alias inside alias (`Opt<L<i64>>`) into `['c<'e>, null]` with `'c: C`.
+    {
+        let mut check = bounds::Check::begin();
+        let c = TVar::empty_named(literal!("c"));
+        let e = TVar::empty_named(literal!("e"));
+        c.write_cell(|cell| cell.above.push_declared(c_trait.clone()));
+        let app = Type::App(TypArc::new(Type::TVar(c)), TypArc::new(Type::TVar(e)));
+        let sup = Type::Set(TypSlice::from_iter([app, parsed(&env, "null")]));
+        sup.check_contains(&env, &parsed(&env, "Opt<L<i64>>")).unwrap();
+        assert!(sup.check_contains(&env, &parsed(&env, "Opt<string>")).is_err());
+        check.end(&env).unwrap();
+    }
+
+    // 2) Constructor application `'c<'e>` (fed `Array<_>`) into `U<'q>` (`[Opt<'q>, `X]`)
+    //    when `'q` already holds `i64`.
+    {
+        let mut check = bounds::Check::begin();
+        let c = TVar::empty_named(literal!("c"));
+        let e = TVar::empty_named(literal!("e"));
+        let q = TVar::empty_named(literal!("q"));
+        c.write_cell(|cell| cell.above.push_declared(c_trait.clone()));
+        let arr_hole = Type::Array(TypArc::new(Type::Hole));
+        Type::TVar(c.clone()).check_contains(&env, &arr_hole).unwrap();
+        Type::TVar(q.clone()).check_contains(&env, &parsed(&env, "i64")).unwrap();
+        let u_q = Type::Ref(TypArc::new(TypeRef {
+            scope: root.clone(),
+            name: ModPath::from_iter(["U"]),
+            params: TypSlice::from_iter([Type::TVar(q.clone())]),
+            pos: None,
+            ori: None,
+            resolved: Default::default(),
+        }));
+        let app = Type::App(TypArc::new(Type::TVar(c)), TypArc::new(Type::TVar(e)));
+        u_q.check_contains(&env, &app).unwrap();
+        check.end(&env).unwrap();
+        let got_q = bounds::deep(&Type::TVar(q));
+        assert!(got_q.contains(&env, &parsed(&env, "i64")).unwrap());
+        assert!(got_q.contains(&env, &parsed(&env, "Array<_>")).unwrap());
+    }
+}

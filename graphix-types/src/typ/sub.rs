@@ -939,6 +939,50 @@ fn relate_ref_app_left<M: SubMode>(
     m.unfolded(env, sub, sup)
 }
 
+pub(crate) fn ctor_satisfies_traits(env: &Env, c: &Type, ctor: &Type) -> Result<bool> {
+    let mut seen: SmallVec<[usize; 4]> = SmallVec::new();
+    let mut work: SmallVec<[Type; 4]> = SmallVec::from_iter([c.clone()]);
+    while let Some(cur) = work.pop() {
+        let cur = decided(&cur);
+        let bounds: SmallVec<[Type; 2]> = match &*cur {
+            Type::TVar(tv) => {
+                if seen.contains(&tv.cell_addr()) {
+                    continue;
+                }
+                seen.push(tv.cell_addr());
+                tv.cell_above().into_iter().collect()
+            }
+            Type::Rigid(r) => {
+                if seen.contains(&r.slot_addr()) {
+                    continue;
+                }
+                seen.push(r.slot_addr());
+                r.bounds().iter().cloned().collect()
+            }
+            Type::Scheme(sr) => {
+                if seen.contains(&sr.slot_addr()) {
+                    continue;
+                }
+                seen.push(sr.slot_addr());
+                sr.bounds().iter().cloned().collect()
+            }
+            _ => continue,
+        };
+        for b in bounds {
+            if let Type::Ref(btr) = &b
+                && let Some(tid) = env.trait_of_ref(btr)
+            {
+                if !Type::trait_holds(tid, env, ctor)? {
+                    return Ok(false);
+                }
+            } else if matches!(b, Type::TVar(_) | Type::Rigid(_) | Type::Scheme(_)) {
+                work.push(b);
+            }
+        }
+    }
+    Ok(true)
+}
+
 fn relate_ref_app_right<M: SubMode>(
     m: &mut M,
     env: &Env,
@@ -947,14 +991,16 @@ fn relate_ref_app_right<M: SubMode>(
     sup: &Type,
     sub: &Type,
 ) -> SubResult {
-    if Type::app_split(sup, env)?.is_some() {
+    if let Some((ctor, _)) = Type::app_split(sup, env)? {
         if sup
             .lookup_ref_with(env, false)?
             .is_some_and(|body| matches!(&*decided(&body), Type::Abstract { .. }))
         {
             return apply_ref_app_right(m, env, c, x, sup, sub);
         }
-        if m.try_sub(|m| apply_ref_app_right(m, env, c, x, sup, sub))? {
+        if ctor_satisfies_traits(env, c, &ctor)?
+            && m.try_sub(|m| apply_ref_app_right(m, env, c, x, sup, sub))?
+        {
             return Ok(());
         }
     }
