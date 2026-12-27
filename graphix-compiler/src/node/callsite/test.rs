@@ -318,3 +318,73 @@ fn deselected_sleep_preserves_unrun_static_recursive_edge() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn is_seq_pc_and_lambda_literal_recognize_entry_sampled_lambda() -> Result<()> {
+    use super::{is_seq_pc, lambda_literal};
+    use crate::expr::{BinOp, ExprKind, ModPath};
+
+    assert!(is_seq_pc(&ModPath::from(["#seqpc0"])));
+    assert!(is_seq_pc(&ModPath::from(["#seqpc42"])));
+    assert!(!is_seq_pc(&ModPath::from(["m", "#seqpc42"])));
+    assert!(!is_seq_pc(&ModPath::from(["#seqpc"])));
+    assert!(!is_seq_pc(&ModPath::from(["#seqpc42_x"])));
+    assert!(!is_seq_pc(&ModPath::from(["seqpc42"])));
+
+    let mut state = crate::rt::GXRt::new_state()?;
+    let scope = Scope::root();
+    state.cx.env.bind_variable(
+        &scope.lexical,
+        "#seqpc42",
+        Type::Primitive(Typ::I64.into()),
+        Default::default(),
+        crate::node::genn::SYNTHETIC.clone(),
+    );
+    state.cx.env.bind_variable(
+        &scope.lexical,
+        "k",
+        Type::Primitive(Typ::I64.into()),
+        Default::default(),
+        crate::node::genn::SYNTHETIC.clone(),
+    );
+    let pos = Default::default();
+    let lam = crate::expr::parser::parse_one("|x: i64| x + 1")?;
+    let pc_ref = ExprKind::Ref { name: ModPath::from(["#seqpc42"]) }.to_expr(pos);
+    let sampled = ExprKind::BinOp {
+        op: BinOp::StrictSample,
+        lhs: TArc::new(pc_ref),
+        rhs: TArc::new(lam.clone()),
+    }
+    .to_expr(pos);
+    let node = crate::node::compiler::compile(
+        &mut state.cx,
+        BitFlags::empty(),
+        sampled,
+        &scope,
+        ExprId::new(),
+    )?;
+    assert!(
+        lambda_literal(&node).is_some(),
+        "lambda_literal must see through `#seqpc42 ~! |x| ..`"
+    );
+
+    let other_ref = ExprKind::Ref { name: ModPath::from(["k"]) }.to_expr(pos);
+    let other_sampled = ExprKind::BinOp {
+        op: BinOp::StrictSample,
+        lhs: TArc::new(other_ref),
+        rhs: TArc::new(lam),
+    }
+    .to_expr(pos);
+    let other_node = crate::node::compiler::compile(
+        &mut state.cx,
+        BitFlags::empty(),
+        other_sampled,
+        &scope,
+        ExprId::new(),
+    )?;
+    assert!(
+        lambda_literal(&other_node).is_none(),
+        "lambda_literal must not see through non-seqpc sample"
+    );
+    Ok(())
+}

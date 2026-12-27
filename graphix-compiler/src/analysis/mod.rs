@@ -56,16 +56,18 @@ use seq_plan::{mark_impure_binds, plan_machines, record_bind_reads};
 use smallvec::SmallVec;
 use tail_loops::{check_def_assertions, mark_recursion};
 
-/// Direct reads and initializer purity of an unwritten binding (including
-/// its static callees), kept on [`CompileCtx`] for transitive read closure
-/// in `seq`/`seqq` planning and `#[pure]` verification.
+/// Direct reads, lambda captures, and initializer purity of a binding
+/// (including its static callees), kept on [`CompileCtx`] for transitive read
+/// closure in `seq`/`seqq` planning and `#[pure]` verification.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct BindReads {
     all: bool,
     refs: bool,
     impure: bool,
     dyn_export: bool,
+    untraced: bool,
     ids: Box<[BindId]>,
+    captures: Box<[BindId]>,
 }
 
 impl SameValue for BindReads {
@@ -74,19 +76,25 @@ impl SameValue for BindReads {
     }
 }
 
+fn merge_id_slices(a: &[BindId], b: &[BindId]) -> Box<[BindId]> {
+    let mut merged: LPooled<Vec<BindId>> = LPooled::take();
+    merged.extend_from_slice(a);
+    merged.extend_from_slice(b);
+    merged.sort_unstable();
+    merged.dedup();
+    merged.drain(..).collect()
+}
+
 impl BindReads {
     pub(crate) fn union(&self, other: &Self) -> Self {
-        let mut merged: LPooled<Vec<BindId>> = LPooled::take();
-        merged.extend_from_slice(&self.ids);
-        merged.extend_from_slice(&other.ids);
-        merged.sort_unstable();
-        merged.dedup();
         Self {
             all: self.all || other.all,
             refs: self.refs || other.refs,
             impure: self.impure || other.impure,
             dyn_export: self.dyn_export || other.dyn_export,
-            ids: merged.drain(..).collect(),
+            untraced: self.untraced || other.untraced,
+            ids: merge_id_slices(&self.ids, &other.ids),
+            captures: merge_id_slices(&self.captures, &other.captures),
         }
     }
 }
@@ -95,16 +103,23 @@ impl Pack for BindReads {
     fn encoded_len(&self) -> usize {
         1 + varint_len(self.ids.len() as u64)
             + self.ids.iter().map(|id| id.encoded_len()).sum::<usize>()
+            + varint_len(self.captures.len() as u64)
+            + self.captures.iter().map(|id| id.encoded_len()).sum::<usize>()
     }
 
     fn encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
         let bits = self.all as u8
             | (self.refs as u8) << 1
             | (self.impure as u8) << 2
-            | (self.dyn_export as u8) << 3;
+            | (self.dyn_export as u8) << 3
+            | (self.untraced as u8) << 4;
         buf.put_u8(bits);
         encode_varint(self.ids.len() as u64, buf);
         for id in self.ids.iter() {
+            id.encode(buf)?;
+        }
+        encode_varint(self.captures.len() as u64, buf);
+        for id in self.captures.iter() {
             id.encode(buf)?;
         }
         Ok(())
@@ -112,7 +127,7 @@ impl Pack for BindReads {
 
     fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
         let bits = u8::decode(buf)?;
-        if bits > 15 {
+        if bits > 31 {
             return Err(PackError::InvalidFormat);
         }
         let n = decode_varint(buf)? as usize;
@@ -120,12 +135,19 @@ impl Pack for BindReads {
         for _ in 0..n {
             ids.push(BindId::decode(buf)?);
         }
+        let nc = decode_varint(buf)? as usize;
+        let mut captures = Vec::with_capacity(crate::image::prealloc(nc));
+        for _ in 0..nc {
+            captures.push(BindId::decode(buf)?);
+        }
         Ok(Self {
             all: bits & 1 != 0,
             refs: bits & 2 != 0,
             impure: bits & 4 != 0,
             dyn_export: bits & 8 != 0,
+            untraced: bits & 16 != 0,
             ids: ids.into_boxed_slice(),
+            captures: captures.into_boxed_slice(),
         })
     }
 }
@@ -135,7 +157,7 @@ impl Pack for BindReads {
 pub fn analyze(root: &Node, ctx: &CompileCtx) -> Result<TailLoops> {
     let _profile = profile::phase(Phase::Analysis);
     let graph = collect_static_graph(root, None);
-    let bind_purity = record_bind_reads(&graph, ctx);
+    let bind_purity = record_bind_reads(&graph, None, ctx);
     let mut facts = infer_effects(&graph, ctx);
     while mark_impure_binds(&bind_purity, &facts, ctx) {
         facts = infer_effects(&graph, ctx);
@@ -164,6 +186,27 @@ pub(crate) fn analyze_bound_callee(
     self_bind: Option<BindId>,
     ctx: &CompileCtx,
 ) -> TailLoops {
+    analyze_bound(g, self_bind, None, ctx)
+}
+
+/// [`analyze_bound_callee`] for a runtime-bound call at `site`, giving `g`'s
+/// formals the reads of `site`'s arguments (or prototype arguments for a
+/// collection slot).
+pub(crate) fn analyze_bound_call(
+    g: &GXLambda,
+    self_bind: Option<BindId>,
+    site: &CallSite,
+    ctx: &CompileCtx,
+) -> TailLoops {
+    analyze_bound(g, self_bind, Some(site), ctx)
+}
+
+fn analyze_bound(
+    g: &GXLambda,
+    self_bind: Option<BindId>,
+    site: Option<&CallSite>,
+    ctx: &CompileCtx,
+) -> TailLoops {
     let _profile = profile::phase(Phase::Analysis);
     let mut graph = collect_static_graph(g.body(), Some(g));
     if let Some(sb) = self_bind
@@ -171,7 +214,7 @@ pub(crate) fn analyze_bound_callee(
     {
         graph.add_self_bind(sb, g.instance_id());
     }
-    let bind_purity = record_bind_reads(&graph, ctx);
+    let bind_purity = record_bind_reads(&graph, site.map(|s| (g, s)), ctx);
     let mut facts = infer_effects(&graph, ctx);
     while mark_impure_binds(&bind_purity, &facts, ctx) {
         facts = infer_effects(&graph, ctx);

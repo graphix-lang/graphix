@@ -163,11 +163,14 @@ fn a_function_and_a_nested_block_are_left_alone() {
     assert!(l.ends_with("f(#onc_0) }"), "{l}");
 }
 
-/// `on let` names the event's value, and `live` is read where it stands.
+/// `on let` latches the event's value at the event, and `live` is stripped.
 #[test]
 fn the_event_is_named_and_live_is_stripped() {
     let l = lowered("on let (a, b) = e { x <- a; y <- live(b) }");
-    assert!(l.starts_with("{ let #onk = e; let (a, b) = #onk; x <- a; y <- b }"), "{l}");
+    assert!(
+        l.starts_with("{ let #onk = e; let (a, b) = #onk ~! #onk; x <- a; y <- b }"),
+        "{l}"
+    );
 }
 
 #[test]
@@ -242,4 +245,89 @@ fn on_clocks_any_fn_ref_and_preserves_byref_places() {
     let text = crate::format_with_flags(PrintFlag::Lowered, || l.to_string());
     assert!(!text.contains("#ond"), "ByRef place must not hoist *r to #ond: {text}");
     assert!(text.contains("&mut (*#ons"), "{text}");
+}
+
+#[test]
+fn bare_trigger_variable_is_sampled_when_bound_in_env() {
+    let mut env = Env::default();
+    let root = ModPath::root();
+    let ori = Arc::new(Origin::default());
+    env.bind_variable(&root, "k", Type::Bottom, Default::default(), ori);
+    let e = parse_one("on k { k }").unwrap();
+    let l = crate::expr::seq::desugar(&e, &env, &root).unwrap();
+    let clock = format_compact!("{CLOCK}{}", e.id.inner());
+    let sample = format_compact!("{SAMPLE}{}_0_k", e.id.inner());
+    let text = crate::format_with_flags(PrintFlag::Lowered, || l.to_string());
+    assert!(text.contains(&format!("let {sample} = {clock} ~! k")), "{text}");
+}
+
+#[test]
+fn called_vs_escaping_lambda_derefs_in_on() {
+    // Sync callbacks and local called lambdas clock parameter & alias derefs.
+    let l = lowered("on k { saved <- array::map(fields, |f| *f) }");
+    assert!(l.contains("|f| #onk ~! *f"), "{l}");
+    let l = lowered("on k { let get = |r| *r; one <- get(&name) }");
+    assert!(l.contains("let get = |r| #onk ~! *r"), "{l}");
+    let l =
+        lowered("on k { a <- array::fold([1], 0, |acc, _| { let q = r; acc + *q }) }");
+    assert!(l.contains("#onk ~! *q"), "{l}");
+
+    // Escaping lambdas (returned, connected, stored in struct, escaping local,
+    // labeled callback, or callee returning a fn/widget) keep parameter derefs live.
+    for src in [
+        "on k { |r| *r }",
+        "on k { cb <- |r| *r }",
+        "on k { box <- { get: |r| *r } }",
+        "on k { let get = |r| *r; let _ = get(&name); cb <- get }",
+        "on k { w <- button(#on_press: |r| *r) }",
+    ] {
+        let l = lowered(src);
+        assert!(l.contains("|r| *r"), "{src}: {l}");
+        assert!(!l.contains("#onk ~! *r"), "{src}: {l}");
+    }
+
+    // Callee in env whose return type holds a function leaves positional callback live.
+    use crate::{
+        expr::WrittenAt,
+        typ::{FnArgKind, FnArgType, FnType, TypArc, TypSlice},
+    };
+    let mut env = Env::default();
+    let root = ModPath::root();
+    let ori = Arc::new(Origin::default());
+    let cb_ty = Type::Fn(TypArc::new(FnType {
+        args: TypSlice::from_iter([FnArgType {
+            kind: FnArgKind::Positional { name: None },
+            typ: Type::Any,
+        }]),
+        vargs: None,
+        rtype: Type::Any,
+        throws: Type::Bottom,
+        explicit_throws: false,
+        quantifiers: Arc::from_iter([]),
+        bounds: TypSlice::from_iter([]),
+        lambda_ids: Default::default(),
+    }));
+    let mk_ty = Type::Fn(TypArc::new(FnType {
+        args: TypSlice::from_iter([FnArgType {
+            kind: FnArgKind::Positional { name: None },
+            typ: cb_ty.clone(),
+        }]),
+        vargs: None,
+        rtype: Type::Struct(TypSlice::from_iter([(
+            ArcStr::from("cb"),
+            cb_ty,
+            WrittenAt::default(),
+        )])),
+        throws: Type::Bottom,
+        explicit_throws: false,
+        quantifiers: Arc::from_iter([]),
+        bounds: TypSlice::from_iter([]),
+        lambda_ids: Default::default(),
+    }));
+    env.bind_variable(&root, "mk_widget", mk_ty, Default::default(), ori);
+    let e = parse_one("on k { w <- mk_widget(|r| *r) }").unwrap();
+    let l = crate::expr::seq::desugar(&e, &env, &root).unwrap();
+    let text = crate::format_with_flags(PrintFlag::Lowered, || l.to_string());
+    assert!(text.contains("|r| *r"), "{text}");
+    assert!(!text.contains("~! *r"), "{text}");
 }

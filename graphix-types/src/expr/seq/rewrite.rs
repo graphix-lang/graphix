@@ -21,22 +21,34 @@ use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use triomphe::Arc;
 
+/// What a step's entry snapshot ([`Redirect::Entry`]) stands over: dropping
+/// the entry snapshot (for a write, `&`, a call's function, `live`, or a
+/// nested `seq`) restores this base instead of falling back to an unbound
+/// `seq let`/`with(e)` name or a bare trigger's live variable.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum EntryBase {
+    Source,
+    Cell(ArcStr),
+    Snapshot(ArcStr),
+}
+
 /// Where the rewrite sends a name. A cell (a `seq let` trigger's name, a
 /// try's `e`) takes every use. A snapshot (a trigger's value), a capture
 /// (a `seqq` request's external values) and an entry (a step's snapshot)
 /// take only reads: a write, a `&` or a call's function reaches the
-/// variable itself. A nested seq takes its own entries, and a `live`
-/// neither. A local identifies a completed let for later steps' snapshots
-/// and hides outer bindings of the same name.
+/// variable itself (or the underlying cell for an entry over one). A nested
+/// seq takes its own entries, and a `live` neither. A local identifies a
+/// completed let for later steps' snapshots and hides outer bindings of the
+/// same name.
 /// A function is a local or outer name bound to a function: it stays
 /// itself, and an issued call takes it at the call site, where the call
 /// resolves it.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) enum Redirect {
     Cell(ArcStr),
     Snapshot(ArcStr),
     Capture(ArcStr),
-    Entry(ArcStr),
+    Entry(ArcStr, EntryBase),
     Local(ArcStr),
     Function(ArcStr),
     /// A pattern bind of a scrutinee read live: read live, as its source.
@@ -49,15 +61,41 @@ impl Redirect {
             Self::Cell(n)
             | Self::Snapshot(n)
             | Self::Capture(n)
-            | Self::Entry(n)
+            | Self::Entry(n, _)
             | Self::Local(n)
             | Self::Function(n)
             | Self::Live(n) => n,
         }
     }
 
-    fn snapshot(&self) -> bool {
-        matches!(self, Self::Snapshot(_) | Self::Capture(_) | Self::Entry(_))
+    fn lowered_written<'a>(&'a self, written: &'a str) -> &'a str {
+        match self {
+            Self::Entry(_, EntryBase::Cell(c)) => c.as_str(),
+            _ => written,
+        }
+    }
+
+    fn cell(&self) -> Option<&ArcStr> {
+        match self {
+            Self::Cell(c) | Self::Entry(_, EntryBase::Cell(c)) => Some(c),
+            _ => None,
+        }
+    }
+
+    fn without_entry(&self) -> Option<Self> {
+        match self {
+            Self::Entry(_, EntryBase::Source) => None,
+            Self::Entry(_, EntryBase::Cell(c)) => Some(Self::Cell(c.clone())),
+            Self::Entry(_, EntryBase::Snapshot(c)) => Some(Self::Snapshot(c.clone())),
+            other => Some(other.clone()),
+        }
+    }
+
+    fn without_snapshots(&self) -> Option<Self> {
+        match self.without_entry()? {
+            Self::Snapshot(_) | Self::Capture(_) => None,
+            other => Some(other),
+        }
     }
 }
 
@@ -641,7 +679,7 @@ fn rewrite_path(p: &ModPath, at: SourcePosition, map: &Names) -> ModPath {
             p.clone()
         }
         Some(r) => {
-            note_lowered(r.name(), ref_key(p), Some(at), None);
+            note_lowered(r.name(), r.lowered_written(ref_key(p)), Some(at), None);
             ModPath::from([r.name().as_str()])
         }
     }
@@ -658,14 +696,17 @@ pub(super) fn rewrite_target(
     match redirect(p, map) {
         Some(Redirect::Function(_) | Redirect::Local(_) | Redirect::Live(_)) => p.clone(),
         Some(r) if deref => {
-            note_lowered(r.name(), ref_key(p), Some(at), None);
+            note_lowered(r.name(), r.lowered_written(ref_key(p)), Some(at), None);
             ModPath::from([r.name().as_str()])
         }
-        Some(Redirect::Cell(c)) => {
-            note_lowered(c, ref_key(p), Some(at), None);
-            ModPath::from([c.as_str()])
-        }
-        _ => p.clone(),
+        Some(r) => match r.cell() {
+            Some(c) => {
+                note_lowered(c, ref_key(p), Some(at), None);
+                ModPath::from([c.as_str()])
+            }
+            None => p.clone(),
+        },
+        None => p.clone(),
     }
 }
 
@@ -697,11 +738,29 @@ fn unbound(
     })
 }
 
-/// The entries of `map` that `keep` holds: a copy only when it drops one.
-fn only(map: &Names, keep: impl Fn(&Redirect) -> bool) -> Option<LPooled<Names>> {
-    (!map.values().all(&keep)).then(|| {
-        let mut kept = scope(map);
-        kept.retain(|_, r| keep(r));
+/// `map` with every redirect transformed by `f` (dropping `None`s): a copy
+/// only when at least one entry changes or drops.
+fn remap(
+    map: &Names,
+    f: impl Fn(&Redirect) -> Option<Redirect>,
+) -> Option<LPooled<Names>> {
+    let mut changed = false;
+    for r in map.values() {
+        match f(r) {
+            Some(ref next) if next == r => (),
+            _ => {
+                changed = true;
+                break;
+            }
+        }
+    }
+    changed.then(|| {
+        let mut kept: LPooled<Names> = LPooled::take();
+        for (k, r) in map.iter() {
+            if let Some(next) = f(r) {
+                kept.insert(k.clone(), next);
+            }
+        }
         kept
     })
 }
@@ -898,7 +957,7 @@ fn rewrite_with_inner(
     let kind = match &e.kind {
         // what a `live` reads is never a snapshot
         ExprKind::Live(x) => {
-            let live = only(map, |r| !r.snapshot());
+            let live = remap(map, Redirect::without_snapshots);
             let live = live.as_deref().unwrap_or(map);
             ExprKind::Live(Arc::new(rewrite_with(x, live, mode.deferred(), res)))
         }
@@ -958,8 +1017,10 @@ fn rewrite_with_inner(
         // and the body belong to the inner machine's own runs
         ExprKind::Seq(s) => {
             let SeqExpr { kind, trigger, abort, body } = &**s;
-            let outer =
-                only(map, |r| !matches!(r, Redirect::Entry(_) | Redirect::Capture(_)));
+            let outer = remap(map, |r| match r.without_entry()? {
+                Redirect::Capture(_) => None,
+                other => Some(other),
+            });
             let outer = outer.as_deref().unwrap_or(map);
             let trigger = trigger.as_ref().map(|t| t.map(|e| rewrite(e, outer)));
             let inner = match &trigger {
@@ -1007,7 +1068,7 @@ fn rewrite_with_inner(
         ExprKind::ByRef(m, x) => {
             let inner = match x.place() {
                 Some(_) => {
-                    let cells = only(map, |r| matches!(r, Redirect::Cell(_)));
+                    let cells = remap(map, |r| r.cell().cloned().map(Redirect::Cell));
                     let cells = cells.as_deref().unwrap_or(map);
                     rewrite_place(x, cells, map, mode, res)
                 }
@@ -1021,7 +1082,7 @@ fn rewrite_with_inner(
         ExprKind::Apply(a) => {
             let function = match callee_ref(e) {
                 Some(f) => {
-                    let unsnapped = only(map, |r| !r.snapshot());
+                    let unsnapped = remap(map, Redirect::without_snapshots);
                     rewrite(f, unsnapped.as_deref().unwrap_or(map))
                 }
                 None => rewrite(&a.function, map),

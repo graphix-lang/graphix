@@ -18,8 +18,8 @@ use crate::{
     Scope, bailat,
     expr::{
         ApplyExpr, Arg, ArgKind, At, Attr, BinOp, ConnectKind, Decorations, Expr, ExprId,
-        ExprKind, LambdaBody, LambdaExpr, ModPath, ModuleKind, Name, SelectExpr,
-        StructExpr, StructWithExpr, StructurePattern, print::PrettyDisplay,
+        ExprKind, LambdaBody, LambdaExpr, ModPath, ModuleKind, Name, SelectExpr, SeqKind,
+        SeqTrigger, StructExpr, StructWithExpr, StructurePattern, print::PrettyDisplay,
     },
     format_with_flags,
     ide::{ModuleRefSite, ScopeMapEntry},
@@ -34,6 +34,7 @@ use crate::{
 use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, Result};
 use arcstr::ArcStr;
+use compact_str::{CompactString, format_compact};
 use enumflags2::BitFlags;
 use netidx_value::Value;
 use poolshark::local::LPooled;
@@ -631,6 +632,7 @@ fn compile_kind(
                          write await(..)",
                     )?;
                 }
+                warn_triggerless_seq_in_on(ctx, flags, spec)?;
                 let lowered = crate::expr::seq::desugar(spec, &ctx.env, &scope.lexical)?;
                 if flags.contains(CFlag::ExpandSeq) {
                     let text = format_with_flags(
@@ -895,6 +897,93 @@ pub(super) fn eta_dispatcher(
         throws: ft.explicit_throws.then(|| ft.throws.clone()),
         body: LambdaBody::Expr(body),
     })))))
+}
+
+/// Whether `e` names no binding: a constant, or built of constants.
+fn expr_names_nothing(e: &Expr) -> bool {
+    ensure_sufficient(|| {
+        let mut none = !matches!(e.kind, ExprKind::Ref { .. });
+        e.for_each_child(&mut |c| none = none && expr_names_nothing(c));
+        none
+    })
+}
+
+/// Warn on a `seq` or `seqq` inside an `on` block that has no trigger (or a
+/// trigger reading no variable): it runs once at program start and never at
+/// the `on` block's event.
+fn warn_triggerless_seq_in_on(
+    ctx: &CompileCtx,
+    flags: BitFlags<CFlag>,
+    spec: &Expr,
+) -> Result<()> {
+    let ExprKind::Seq(s) = &spec.kind else { return Ok(()) };
+    if s.kind != SeqKind::On {
+        return Ok(());
+    }
+    let event_name: Option<CompactString> = match &s.trigger {
+        Some(SeqTrigger::Expr(e)) => match &e.unparen().kind {
+            ExprKind::Ref { name } => Some(format_compact!("{name}")),
+            _ => None,
+        },
+        Some(SeqTrigger::Bind(b)) => {
+            b.pattern.single_bind().map(|n| CompactString::from(n.as_str()))
+        }
+        None => None,
+    };
+    fn walk(
+        ctx: &CompileCtx,
+        flags: BitFlags<CFlag>,
+        e: &Expr,
+        event_name: Option<&str>,
+    ) -> Result<()> {
+        ensure_sufficient(|| match &e.kind {
+            ExprKind::Lambda(_) | ExprKind::Select(_) | ExprKind::Module { .. } => Ok(()),
+            ExprKind::Seq(inner) => {
+                if !matches!(inner.kind, SeqKind::Plain | SeqKind::Queued { .. }) {
+                    return Ok(());
+                }
+                let kw = inner.kind.keyword();
+                let what = match &inner.trigger {
+                    None => format_compact!("this {kw} has no trigger"),
+                    Some(t) if expr_names_nothing(t.expr()) => {
+                        format_compact!("this {kw}'s trigger reads no variable")
+                    }
+                    Some(_) => return Ok(()),
+                };
+                let suggestion = match event_name {
+                    Some(ev) => format_compact!("write `{kw} {ev} {{ .. }}`"),
+                    None => {
+                        format_compact!(
+                            "trigger it on the block's event (`{kw} <ev> {{ .. }}`)"
+                        )
+                    }
+                };
+                ctx.env.warn(
+                    flags,
+                    e,
+                    e.pos,
+                    e.end.0,
+                    format_args!(
+                        "{what}, so inside an `on` block it runs once when the block is \
+                         born and never at the event: {suggestion}"
+                    ),
+                )
+            }
+            _ => {
+                let mut res = Ok(());
+                e.for_each_child(&mut |c| {
+                    if res.is_ok() {
+                        res = walk(ctx, flags, c, event_name);
+                    }
+                });
+                res
+            }
+        })
+    }
+    for stmt in s.body.iter() {
+        walk(ctx, flags, stmt, event_name.as_deref())?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

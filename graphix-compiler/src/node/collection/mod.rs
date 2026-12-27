@@ -721,6 +721,9 @@ struct Callback {
     arg: Option<Arc<Expr>>,
     /// Synthetic slot call expressions, indexed by whether the callee is resolved.
     slot_spec: [OnceLock<genn::CallSpec>; 2],
+    /// Prototype positional argument `BindId`s, shared onto every slot call so
+    /// analysis copies their recorded reads onto the slot's callback formals.
+    proto_args: OnceLock<Arc<SmallVec<[BindId; 3]>>>,
 }
 
 impl Callback {
@@ -738,7 +741,16 @@ impl Callback {
         share: Option<SlotShare>,
         arg: Option<Arc<Expr>>,
     ) -> Self {
-        Self { scope, id, typ, top_id, share, arg, slot_spec: Default::default() }
+        Self {
+            scope,
+            id,
+            typ,
+            top_id,
+            share,
+            arg,
+            slot_spec: Default::default(),
+            proto_args: OnceLock::new(),
+        }
     }
 
     /// The source's bind and the callback of an intrinsic whose formals
@@ -852,7 +864,13 @@ impl Callback {
                 share.image_encode(buf)?
             }
         }
-        self.arg.as_deref().cloned().encode(buf)
+        self.arg.as_deref().cloned().encode(buf)?;
+        let proto_args = self.proto_args.get().map_or(&[][..], |v| v.as_slice());
+        buf.put_u8(proto_args.len() as u8);
+        for id in proto_args {
+            id.encode(buf)?;
+        }
+        Ok(())
     }
 
     fn image_decode(ctx: &mut ExecCtx<'_>, buf: &mut &[u8]) -> Result<Self, PackError> {
@@ -866,7 +884,16 @@ impl Callback {
             _ => return Err(PackError::UnknownTag),
         };
         let arg = Option::<Expr>::decode(buf)?.map(Arc::new);
-        Ok(Self::with(scope, id, typ, top_id, share, arg))
+        let n = u8::decode(buf)? as usize;
+        let mut proto_args: SmallVec<[BindId; 3]> = SmallVec::with_capacity(n);
+        for _ in 0..n {
+            proto_args.push(BindId::decode(buf)?);
+        }
+        let cb = Self::with(scope, id, typ, top_id, share, arg);
+        if !proto_args.is_empty() {
+            let _ = cb.proto_args.set(Arc::new(proto_args));
+        }
+        Ok(cb)
     }
 
     fn see_arg(&mut self, ctx: &CompileCtx) {
@@ -927,6 +954,16 @@ impl Callback {
             (self, Type::Fn(self.typ.clone()));
         let call = match kind {
             CallKind::Prototype(spec_id) => {
+                let ids: SmallVec<[BindId; 3]> = args
+                    .iter()
+                    .filter_map(|n| match n.view() {
+                        NodeView::Ref(r) => Some(r.id),
+                        _ => None,
+                    })
+                    .collect();
+                if !ids.is_empty() {
+                    let _ = self.proto_args.set(Arc::new(ids));
+                }
                 let function = genn::reference(ctx, *id, fty, *top_id);
                 genn::apply_prototype(
                     function,
@@ -952,11 +989,13 @@ impl Callback {
                     &self.slot_spec[usize::from(resolved)],
                 )
                 .map(|mut call| {
-                    if resolved
-                        && let Some(cs) =
-                            call.downcast_mut::<CallNode>().and_then(CallNode::call_mut)
+                    if let Some(cs) =
+                        call.downcast_mut::<CallNode>().and_then(CallNode::call_mut)
                     {
-                        cs.share = share.clone();
+                        if resolved {
+                            cs.share = share.clone();
+                        }
+                        cs.proto_args = self.proto_args.get().cloned();
                     }
                     call
                 })

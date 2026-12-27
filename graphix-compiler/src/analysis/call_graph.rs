@@ -7,7 +7,7 @@ use crate::{
     cost::Siblings,
     fusion,
     node::{
-        Runs,
+        Connect, Runs,
         bind::Bind,
         callsite::CallSite,
         collection::{FoldQBase, MapQBase},
@@ -75,8 +75,13 @@ pub(super) struct StaticCallGraph<'a> {
         AHashMap<(crate::expr::ExprId, Holder), SmallVec<[(BindId, &'a SeqCapture); 4]>>,
     >,
     /// `let` bindings met (excluding `SeqCapture` and bare `Lambda` literals),
-    /// for recording unwritten bindings' initializer reads.
+    /// for recording initializer reads.
     pub(super) binds: LPooled<Vec<&'a Bind>>,
+    /// Bare `let f = |...| ...` bindings, for recording lambda captures.
+    pub(super) lambda_binds: LPooled<Vec<&'a Bind>>,
+    /// `<-` connects met, for tracking reference and closure values written to
+    /// mutable bindings.
+    pub(super) connects: LPooled<Vec<&'a Connect>>,
     /// `select` nodes whose arms bind pattern variables.
     pub(super) selects: LPooled<Vec<&'a Select>>,
     /// `catch` error binders, which receive runtime error events.
@@ -100,6 +105,8 @@ impl<'a> StaticCallGraph<'a> {
             forks: LPooled::take(),
             captures: LPooled::take(),
             binds: LPooled::take(),
+            lambda_binds: LPooled::take(),
+            connects: LPooled::take(),
             selects: LPooled::take(),
             catches: LPooled::take(),
         }
@@ -216,9 +223,13 @@ fn walk_static_graph<'a>(
                                     .push((id, c));
                             }
                         }
-                        NodeView::Lambda(_) => (),
+                        NodeView::Lambda(_) => graph.lambda_binds.push(b),
                         _ => graph.binds.push(b),
                     }
+                    return;
+                }
+                NodeView::Connect(c) => {
+                    graph.connects.push(c);
                     return;
                 }
                 NodeView::Select(sel) => {

@@ -1,5 +1,7 @@
 use super::{
-    rewrite::{Issue, Names, Redirect, Resolve, Rewrite, rewrite, rewrite_with},
+    rewrite::{
+        EntryBase, Issue, Names, Redirect, Resolve, Rewrite, rewrite, rewrite_with,
+    },
     *,
 };
 use crate::{
@@ -231,7 +233,7 @@ fn nested_seq_keeps_request_and_takes_own_entries() {
         ("request", snapshot("request_snapshot")),
         ("bound", cell("bound_cell")),
         ("captured", Redirect::Capture(literal!("captured_snapshot"))),
-        ("entry", Redirect::Entry(literal!("entry_snapshot"))),
+        ("entry", Redirect::Entry(literal!("entry_snapshot"), EntryBase::Source)),
     ]);
     let env = Env::default();
     let root = ModPath::root();
@@ -242,6 +244,30 @@ fn nested_seq_keeps_request_and_takes_own_entries() {
         rewrite(&source, &map, Resolve { env: &env, scope: &root }).to_string(),
         expected.to_string()
     );
+}
+
+#[test]
+fn entry_over_cell_and_snapshot_preserves_underlying_redirect() {
+    let map = names(&[
+        ("c", Redirect::Entry(literal!("ec"), EntryBase::Cell(literal!("cell_c")))),
+        ("t", Redirect::Entry(literal!("et"), EntryBase::Snapshot(literal!("snap_t")))),
+    ]);
+    let env = Env::default();
+    let root = ModPath::root();
+    let res = Resolve { env: &env, scope: &root };
+    for (src, expected) in [
+        ("c + t", "ec + et"),
+        ("c <- c + 1", "cell_c <- ec + 1"),
+        ("t <- t + 1", "t <- et + 1"),
+        ("(&mut c, &t)", "(&mut cell_c, &t)"),
+        ("(c(c), t(t))", "(cell_c(ec), t(et))"),
+        ("(live(c), live(t))", "(live(cell_c), live(t))"),
+        ("seq t { (c, t) }", "seq snap_t { (cell_c, snap_t) }"),
+    ] {
+        let got = rewrite(&parse_one(src).unwrap(), &map, res);
+        let want = parse_one(expected).unwrap();
+        assert_eq!(got.to_string(), want.to_string(), "{src}");
+    }
 }
 
 #[test]
