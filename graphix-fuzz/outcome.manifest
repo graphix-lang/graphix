@@ -24,7 +24,7 @@ trace	audit-jul2026/01_shadowed_name_cross_kernel.gx
 trace	audit-jul2026/02_two_monomorphizations_one_region.gx
 trace	audit-jul2026/03_fold_callback_shared_adt_double_count.gx
 reject	N: recursive type B refers back to itself through unions and aliases alone, so it names no value; a recursive type must recurse through a structural body (variant, tuple, struct, array, ...)	bare-alias-cycle-aug2026/00_alias_cycle_absorbs_all.gx
-reject	N: type mismatch Number does not contain Array<string>	bottom-connect-target-aug2026/00_typedef_let.gx
+reject	N: type mismatch Number does not contain Array<'a: string>	bottom-connect-target-aug2026/00_typedef_let.gx
 reject	N: a connect (`<-`) produces no value — it may only appear as a statement, select arm body, lambda body, or block's last expression (for less-than a negative number, add a space: `< -`)	bottom-connect-target-aug2026/01_connect_let.gx
 trace	bottom-feeder-decided-dec2026/01_bottom_default_bounded_param_instance.gx
 trace	bottom-out-aug2026/00_class5_witness.gx
@@ -79,7 +79,7 @@ trace	const-body-firing-jul2026/p4_no_taint.gx
 trace	const-body-firing-jul2026/p6_two_folds.gx
 trace	const-body-firing-jul2026/p7_counter_src.gx
 trace	const-body-firing-jul2026/p8_one_fold_stmt.gx
-reject	N: type mismatch Array<'a: unbound within '_N: unbound> does not contain iN	constrain-order-diag-aug2026/00_tvar_bound_render_flap.gx
+reject	N: type mismatch Array<'a: unbound> does not contain iN	constrain-order-diag-aug2026/00_tvar_bound_render_flap.gx
 trace	crash-triage-jul2026/01_buffer_encode_pad_overflow.gx
 trace	crash-triage-jul2026/02_array_init_capacity_overflow.gx
 trace	crash-triage-jul2026/03_placeholder_leaf_read.gx
