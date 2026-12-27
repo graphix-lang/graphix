@@ -151,6 +151,25 @@ run!(
     FuseExpect::None
 );
 
+run!(
+    typed_read_in_or_default_with_declared_var_and_implied_upper_bound,
+    r#"{
+        let f = 'a: [i64, f64] + Concrete + NoError |s: string, d: 'a| -> 'a {
+            let r = opt::or_default(str::parse(s)$, d);
+            let _: [i64, f64] = r;
+            r
+        };
+        let g = 'a: Number + Singleton + Concrete + NoError |s: string, d: 'a| -> 'a {
+            let r = opt::or_default(str::parse(s)$, d);
+            let _: Number = r;
+            r
+        };
+        (f("5", 0), g("7", 0))
+    }"#,
+    prints("[i64:5, i64:7]");
+    FuseExpect::None
+);
+
 // Struct updates keep small unions of correlated records exact, and collapse
 // past the threshold so chains over many field variants stay linear.
 run!(

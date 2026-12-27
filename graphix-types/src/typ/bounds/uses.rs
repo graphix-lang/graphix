@@ -1403,4 +1403,92 @@ mod test {
             );
         });
     }
+
+    #[test]
+    fn collapsed_with_join_cells_wait_for_pending_held_choice() {
+        crate::typ::bounds::scoped(|| {
+            let (env, _) = typed(&[], "null");
+            let mut s = Solving::default();
+            let mark = s.mark();
+            let (src, tsrc) = var("src");
+            let (out, tout) = var("out");
+            let (maybe6, tmaybe6) = var("maybe6");
+            let (s6, ts6) = var("s6");
+            let (f5_cell, tf5) = var("f5_cell");
+            let (f5_stripped, tf5_stripped) = var("f5_stripped");
+            let (zalt, tzalt) = var("zalt");
+            for cell in [&src, &out, &maybe6, &s6, &f5_cell, &f5_stripped, &zalt] {
+                s.track(cell);
+            }
+            s.watch(
+                &env,
+                &tsrc,
+                Use::With {
+                    fields: smallvec::smallvec![(literal!("k"), parsed(&env, "i64"))],
+                    out: tout.clone(),
+                },
+            )
+            .unwrap();
+            s.watch(
+                &env,
+                &tout,
+                Use::Field { field: literal!("f5"), out: tf5.clone(), write: false },
+            )
+            .unwrap();
+            // 5 distinct structs with `f5: null` collapse `out` with a join cell
+            // for `f5` that is already decided (`null`).
+            for ty in [
+                "{ a: `A0, f5: null, k: i64 }",
+                "{ a: `A1, f5: null, k: i64 }",
+                "{ a: `A2, f5: null, k: i64 }",
+                "{ a: `A3, f5: null, k: i64 }",
+                "{ a: `A4, f5: null, k: i64 }",
+            ] {
+                s.constrain(&env, &parsed(&env, ty), &tsrc).unwrap();
+            }
+            let join_f5 = s
+                .with_shapes
+                .values()
+                .find_map(|v| match v {
+                    WithShape::Collapsed(cs) => Some(cs[1].clone()),
+                    WithShape::Exact(_) => None,
+                })
+                .expect("5 structs must collapse out");
+            // Pending strip on `out.f5` plus a pending held choice (`deriving = true`)
+            // feeding a 6th struct with `f5: string` into `src` via `[maybe6, null]$`.
+            s.hold_strip(tf5.clone(), tf5_stripped.clone(), None, None);
+            let maybe6_opt =
+                Type::Set(TypSlice::from_iter([tmaybe6.clone(), parsed(&env, "null")]));
+            s.hold_strip(maybe6_opt, ts6.clone(), None, None);
+            s.constrain(&env, &ts6, &tsrc).unwrap();
+            let sixth = parsed(&env, "{ a: `A5, f5: string, k: i64 }");
+            let union = Type::Set(TypSlice::from_iter([tmaybe6.clone(), tzalt.clone()]));
+            s.constrain(&env, &sixth, &union).unwrap();
+            assert!(!s.held.is_empty());
+
+            // Both `waiting_cells` and `pending_reaches` must propagate from `out`
+            // into its collapsed join cell `join_f5` (and downstream `f5_cell`).
+            let waiting = s.waiting_cells(&env, mark);
+            assert!(waiting.has(&join_f5), "join_f5 must be held in waiting");
+            let reaches = s.pending_reaches(&env, mark);
+            assert!(
+                reaches.get(&join_f5.cell_addr()).is_some_and(|fs| !fs.is_empty()),
+                "pending_reaches must propagate from collapsed out to join_f5"
+            );
+            assert!(
+                reaches.get(&f5_cell.cell_addr()).is_some_and(|fs| !fs.is_empty()),
+                "pending_reaches must propagate from join_f5 to f5_cell"
+            );
+
+            s.deriving = true;
+            s.fix_scope(&env, 0, true, mark).unwrap();
+            let got = deep(&tout);
+            let sample = parsed(&env, "{ a: `A5, f5: string, k: i64 }");
+            assert!(
+                got.contains(&env, &sample).unwrap(),
+                "collapsed With join cells must wait for pending held choice, got {got}"
+            );
+            assert_eq!(deep(&tf5_stripped), parsed(&env, "string"));
+        });
+    }
 }
