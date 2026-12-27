@@ -820,3 +820,163 @@ run!(
     "/test/m.gxi" => r#"type Id<'a> = Abstract<i64>; impl<'a> Cast for Id<'a>; trait Ctor { val f: fn(self<'a>) -> i64 }; impl Ctor for Id<'_>; val mk_user: fn(i64) -> Id<`User>; val g: fn<'c: Ctor>([{x: 'c<i64>}, {x: Id<`User>}]) -> Result<bytes, `PackError(string)>"#,
     "/test/m.gx" => r#"impl<'a> Cast for Id<'a> {}; impl Ctor for Id<'_> { let f = |_| 0 }; let mk_user = |n| Id(n); let g = |x| pack::write_bytes(x)"#
 );
+
+run!(
+    pack_refuses_numeric_sibling_primitives_beside_colliding_abstracts,
+    r#"{
+    type Id<'a> = Abstract<i64>;
+    impl<'a> Cast for Id<'a> {};
+    let u: Id<`User> = Id(1);
+    let o: Id<`Order> = Id(2);
+    let xs: Array<[(Id<`User>, i64), (Id<`Order>, u64)]> = [(u, 1), (o, u64:1)];
+    pack::write_bytes(xs)
+}"#,
+    refused("share the abstract tag Id");
+    FuseExpect::None
+);
+
+run!(
+    pack_refuses_real_sibling_primitives_beside_colliding_abstracts,
+    r#"{
+    type Id<'a> = Abstract<i64>;
+    impl<'a> Cast for Id<'a> {};
+    let u: Id<`User> = Id(1);
+    let o: Id<`Order> = Id(2);
+    let xs: Array<[(Id<`User>, f32), (Id<`Order>, f64)]> = [(u, f32:1.5), (o, 1.5)];
+    pack::write_bytes(xs)
+}"#,
+    refused("share the abstract tag Id");
+    FuseExpect::None
+);
+
+run!(
+    pack_accepts_int_vs_real_beside_colliding_abstracts_outside_cross_class,
+    r#"{
+    type Id<'a> = Abstract<i64>;
+    impl<'a> Cast for Id<'a> {};
+    let u: Id<`User> = Id(1);
+    let o: Id<`Order> = Id(2);
+    type V = [(Id<`User>, i64), (Id<`Order>, f64)];
+    let xs: Array<V> = [(u, 1), (o, 1.0), (o, 1.5)];
+    let back: Array<V> = pack::read(pack::write_bytes(xs)$)$;
+    let kind = |x: V| select x { (Id<`User>, i64) as (_, n) => ("u", n), (Id<`Order>, f64) as (_, f) => ("o", cast<i64>(f)$) };
+    (back == xs, array::map(back, kind))
+}"#,
+    prints(r#"[true, [["u", i64:1], ["o", i64:1], ["o", i64:1]]]"#);
+    FuseExpect::Jit
+);
+
+run!(
+    pack_refuses_array_vs_list_inside_composite_beside_colliding_abstracts,
+    r#"{
+    type Id<'a> = Abstract<i64>;
+    impl<'a> Cast for Id<'a> {};
+    let u: Id<`User> = Id(1);
+    let o: Id<`Order> = Id(2);
+    let xs: Array<[(Id<`User>, Array<i64>), (Id<`Order>, List<i64>)]> = [(u, [1]), (o, [<1>])];
+    pack::write_bytes(xs)
+}"#,
+    refused("share the abstract tag Id");
+    FuseExpect::None
+);
+
+run!(
+    pack_refuses_cross_class_variant_payload_beside_colliding_abstracts,
+    r#"{
+    type Id<'a> = Abstract<i64>;
+    impl<'a> Cast for Id<'a> {};
+    let u: Id<`User> = Id(1);
+    let o: Id<`Order> = Id(2);
+    let xs: Array<[`A(Id<`Order>, i64), `A(Id<`User>, string)]> = [`A(o, 5), `A(u, "5")];
+    pack::write_bytes(xs)
+}"#,
+    refused("share the abstract tag Id");
+    FuseExpect::None
+);
+
+run!(
+    pack_refuses_cross_class_variant_bare_tag_vs_string_beside_colliding_abstracts,
+    r#"{
+    type Id<'a> = Abstract<i64>;
+    impl<'a> Cast for Id<'a> {};
+    let u: Id<`User> = Id(1);
+    let o: Id<`Order> = Id(2);
+    let xs: Array<[`A(Id<`Order>, string), `A(Id<`User>, `Foo)]> = [`A(o, "Foo"), `A(u, `Foo)];
+    pack::write_bytes(xs)
+}"#,
+    refused("share the abstract tag Id");
+    FuseExpect::None
+);
+
+run!(
+    pack_refuses_cross_class_variant_tuple_vs_array_beside_colliding_abstracts,
+    r#"{
+    type Id<'a> = Abstract<i64>;
+    impl<'a> Cast for Id<'a> {};
+    let u: Id<`User> = Id(1);
+    let o: Id<`Order> = Id(2);
+    let xs: Array<[`A(Id<`Order>, (i64, i64)), `A(Id<`User>, Array<i64>)]> = [`A(o, (1, 2)), `A(u, [1, 2])];
+    pack::write_bytes(xs)
+}"#,
+    refused("share the abstract tag Id");
+    FuseExpect::None
+);
+
+run!(
+    pack_refuses_cross_class_variant_abstract_vs_rep_beside_colliding_abstracts,
+    r#"{
+    type Id<'a> = Abstract<i64>;
+    impl<'a> Cast for Id<'a> {};
+    type Meters = Abstract<f64>;
+    impl Cast for Meters {};
+    let u: Id<`User> = Id(1);
+    let o: Id<`Order> = Id(2);
+    let xs: Array<[`A(Id<`Order>, Meters), `A(Id<`User>, f64)]> = [`A(o, Meters(3.0)), `A(u, 3.0)];
+    pack::write_bytes(xs)
+}"#,
+    refused("share the abstract tag Id");
+    FuseExpect::None
+);
+
+run!(
+    pack_refuses_cross_class_variant_struct_optional_field_beside_colliding_abstracts,
+    r#"{
+    type Id<'a> = Abstract<i64>;
+    impl<'a> Cast for Id<'a> {};
+    let u: Id<`User> = Id(1);
+    let xs: Array<[`A({id: Id<`User>}), `A({id: Id<`Order>, opt: [i64, null]})]> = [`A({id: u})];
+    pack::write_bytes(xs)
+}"#,
+    refused("share the abstract tag Id");
+    FuseExpect::None
+);
+
+run!(
+    pack_refuses_cross_class_error_payload_beside_colliding_abstracts,
+    r#"{
+    type Id<'a> = Abstract<i64>;
+    impl<'a> Cast for Id<'a> {};
+    let u: Id<`User> = Id(1);
+    let o: Id<`Order> = Id(2);
+    let xs: Array<[Error<(Id<`Order>, string)>, Error<(Id<`User>, i64)>]> = [error((o, "5")), error((u, 5))];
+    pack::write_bytes(xs)
+}"#,
+    refused("share the abstract tag Id");
+    FuseExpect::None
+);
+
+run!(
+    pack_data_sealed_module_refuses_chained_rigid_bounds_order_independently_a_sub_b,
+    refused("PackData"),
+    "/test.gx" => "mod m; let result = m::f(1, 2)",
+    "/test/m.gxi" => r#"val f: fn<'b: PackData, 'a: 'b + PackData>('a, 'b) -> Result<bytes, `PackError(string)>"#,
+    "/test/m.gx" => r#"let f = 'b: PackData, 'a: 'b + PackData |x: 'a, y: 'b| { let a: [(Array<i64>, 'a), (Array<string>, 'b)] = ([], x); let b: [(Array<i64>, 'a), (Array<string>, 'b)] = ([], y); pack::write_bytes([a, b]) }"#
+);
+
+run!(
+    pack_data_sealed_module_refuses_chained_rigid_bounds_order_independently_b_sub_a,
+    refused("PackData"),
+    "/test.gx" => "mod m; let result = m::f(1, 2)",
+    "/test/m.gxi" => r#"val f: fn<'a: PackData, 'b: 'a + PackData>('a, 'b) -> Result<bytes, `PackError(string)>"#,
+    "/test/m.gx" => r#"let f = 'a: PackData, 'b: 'a + PackData |x: 'a, y: 'b| { let a: [(Array<i64>, 'a), (Array<string>, 'b)] = ([], x); let b: [(Array<i64>, 'a), (Array<string>, 'b)] = ([], y); pack::write_bytes([a, b]) }"#
+);

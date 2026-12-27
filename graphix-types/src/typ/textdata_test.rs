@@ -273,6 +273,34 @@ fn pack_refusal_checks_composites_nested_aliases_and_alias_dags() {
         "[(Map<i64, i64>, Id<`User>), (Map<string, string>, Id<`Order>)]",
         "[(Number, Id<`User>), (i64, Id<`Order>)]",
         "[([i64, f64], Id<`User>), (i64, Id<`Order>)]",
+        // Numeric siblings (int-vs-int and real-vs-real) convert with zero Choice penalty.
+        "[(Id<`User>, i64), (Id<`Order>, u64)]",
+        "[(Id<`User>, i8), (Id<`Order>, u8)]",
+        "[(Id<`User>, i32), (Id<`Order>, v64)]",
+        "[{id: Id<`User>, n: i64}, {id: Id<`Order>, n: u64}]",
+        "[Map<Id<`User>, i64>, Map<Id<`Order>, u64>]",
+        "[(Id<`User>, f32), (Id<`Order>, f64)]",
+        "[(Id<`Order>, decimal), (Id<`User>, f64)]",
+        // Array vs List inside composites share unmarked Array in in_own_class.
+        "[(Id<`User>, Array<i64>), (Id<`Order>, List<i64>)]",
+        "[(Id<`Order>, List<string>), (Id<`User>, Array<i64>)]",
+        "[{a: Id<`Order>, b: List<i64>}, {a: Id<`User>, b: Array<i64>}]",
+        "[`A(Id<`Order>, Array<i64>), `A(Id<`User>, List<i64>)]",
+        "[Array<Array<Id<`User>>>, Array<List<Id<`Order>>>]",
+        // Same-tag Variant and Error payloads cast across classes.
+        "[`A(Id<`User>, i64), `A(Id<`Order>, string)]",
+        "[`A(Id<`Order>, i64), `A(Id<`User>, string)]",
+        "[`A(Id<`Order>, string), `A(Id<`User>, bool)]",
+        "[`A(Id<`Order>, string), `A(Id<`User>, duration)]",
+        "[`A(Id<`Order>, string), `A(Id<`User>, datetime)]",
+        "[`A(Id<`Order>, string), `A(Id<`User>, `Foo)]",
+        "[`A(Id<`Order>, i64), `A(Id<`User>, bool)]",
+        "[`A(Id<`Order>, (i64, i64)), `A(Id<`User>, Array<i64>)]",
+        "[`A(Id<`Order>, bytes), `A(Id<`User>, Array<i64>)]",
+        "[`A(Id<`Order>, Meters), `A(Id<`User>, f64)]",
+        "[`A({id: Id<`User>}), `A({id: Id<`Order>, opt: [i64, null]})]",
+        "[Error<(Id<`Order>, string)>, Error<(Id<`User>, i64)>]",
+        "[Error<(Id<`Order>, string)>, Error<(Id<`User>, `Foo)>]",
         "[`A(Id<`User>), `A(Id<`Order>)]",
         "[Array<Id<`User>>, Array<Id<`Order>>]",
         "[List<Id<`User>>, List<Id<`Order>>]",
@@ -298,7 +326,12 @@ fn pack_refusal_checks_composites_nested_aliases_and_alias_dags() {
         "[{k: `A, id: Id<`User>}, {k: `B, id: Id<`Order>}]",
         "[(Id<`User>, `A), (Id<`Order>, `B)]",
         "[(Id<`User>, i64), (Id<`Order>, string)]",
+        "[(Id<`User>, i64), (Id<`Order>, f64)]",
         "[(Meters, Id<`User>), (Feet, Id<`Order>)]",
+        "[`A(Id<`Order>, Meters), `A(Id<`User>, Feet)]",
+        "[`A(Id<`Order>, Meters), `A(Id<`User>, null)]",
+        "[`A({id: Id<`User>}), `A({id: Id<`Order>, req: i64})]",
+        "[`A(Id<`User>, null), `A(Id<`Order>, i64)]",
         "[Array<Meters>, Array<Feet>]",
         "[Array<Id<`User>>, List<Id<`Order>>]",
         "[Map<`A, Id<`User>>, Map<`B, Id<`Order>>]",
@@ -398,6 +431,41 @@ fn pack_refusal_checks_composites_nested_aliases_and_alias_dags() {
         )
         .pack_refusal(&env)
         .is_none()
+    );
+
+    // Chained rigid bounds (`'a: 'b + PackData` vs `'b: 'a + PackData`) must be
+    // symmetric and order-independent.
+    let chain_b = mk_var("cb", &[pack.clone()]);
+    let chain_a = mk_var("ca", &[chain_b.clone(), pack.clone()]);
+    let arr_i64 = parse("Array<i64>");
+    let arr_str = parse("Array<string>");
+    assert!(
+        union2(
+            tuple2(arr_i64.clone(), chain_a.clone()),
+            tuple2(arr_str.clone(), chain_b.clone()),
+        )
+        .pack_refusal(&env)
+        .is_some()
+    );
+    assert!(
+        union2(tuple2(arr_i64.clone(), chain_b), tuple2(arr_str.clone(), chain_a))
+            .pack_refusal(&env)
+            .is_some()
+    );
+    let int_b = mk_var("ib", &[parse("i64")]);
+    let int_a = mk_var("ia", &[int_b.clone()]);
+    assert!(
+        union2(
+            tuple2(arr_i64.clone(), int_a.clone()),
+            tuple2(arr_str.clone(), int_b.clone())
+        )
+        .pack_refusal(&env)
+        .is_none()
+    );
+    assert!(
+        union2(tuple2(arr_i64, int_b), tuple2(arr_str, int_a))
+            .pack_refusal(&env)
+            .is_none()
     );
 
     // Alias DAG bound and composite alias DAG walk linearly (not 2^26).

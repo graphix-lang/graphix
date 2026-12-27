@@ -1939,6 +1939,19 @@ run!(
     FuseExpect::None
 );
 
+run!(
+    db_tree_refuses_numeric_sibling_value_beside_colliding_abstracts,
+    r#"{
+    type Id<'a> = Abstract<i64>;
+    impl<'a> Cast for Id<'a> {};
+    let d: db::Db = never();
+    let t: Result<db::Tree<i64, [(Id<`User>, i64), (Id<`Order>, u64)]>, `DbError(string)> = db::tree(d, "t");
+    t
+}"#,
+    refused("share the abstract tag Id");
+    FuseExpect::None
+);
+
 run_with_tempdir!(
     name: db_disjoint_composite_same_name_abstract_keys_stay_distinct,
     code: r#"{{
