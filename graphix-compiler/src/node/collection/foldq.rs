@@ -500,10 +500,12 @@ impl<C: MapCollection> Update for FoldQ<C> {
                 kept.map(|k| k.iter().map(Option::is_none).collect());
             let reseated = born.is_some();
             let genuine_base = su.tag.moved()
+                || su.moved
                 || woke
                 || su.paused
                 || callback_moved
                 || ext.moved
+                || ext.any
                 || reseated;
             let mut prod: Option<Tag> = None;
             if resized || su.back {
@@ -537,7 +539,7 @@ impl<C: MapCollection> Update for FoldQ<C> {
                         } else {
                             acc
                         };
-                        let acc_moved = acc_in.tag().moved();
+                        let acc_moved = acc_in.tag().moved() || acc_in.tag().triggers();
                         let tv = pure.runner.eval(
                             ctx,
                             Some(acc_in),

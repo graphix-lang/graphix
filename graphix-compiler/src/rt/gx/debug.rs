@@ -12,7 +12,7 @@ use crate::{
     expr::{ExprId, ModPath, Origin},
     is_lowered,
     seek::{BindSource, covering, in_file},
-    typ::Type,
+    typ::{Naked, Type},
 };
 use anyhow::{Result, anyhow};
 use arcstr::ArcStr;
@@ -24,7 +24,7 @@ use poolshark::{global::GPooled, local::LPooled};
 use smallvec::SmallVec;
 use std::{
     collections::VecDeque,
-    mem,
+    fmt, mem,
     path::{Path, PathBuf},
 };
 use tokio::sync::{
@@ -44,6 +44,8 @@ const LOG_WIDTH: usize = 128;
 /// The bindings [`Sessions::known`] holds before it first looks for the
 /// ones the program deleted.
 const KNOWN: usize = 1024;
+/// Maximum byte length of a pre-formatted value retained in the cycle log.
+const LOG_VALUE_MAX_BYTES: usize = 256;
 
 /// A binding as the debugger tells of it: its record, and its type as a
 /// snapshot that shares no live inference cell with the program. Type
@@ -276,13 +278,100 @@ impl Stop {
     }
 }
 
+struct CappedWrite {
+    buf: LPooled<String>,
+    cap: usize,
+    truncated: bool,
+}
+
+impl CappedWrite {
+    fn new(cap: usize) -> Self {
+        Self { buf: LPooled::take(), cap, truncated: false }
+    }
+
+    fn finish(mut self) -> ArcStr {
+        if self.truncated {
+            self.buf.push('…');
+        }
+        ArcStr::from(self.buf.as_str())
+    }
+}
+
+impl fmt::Write for CappedWrite {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        if self.truncated {
+            return Err(fmt::Error);
+        }
+        let rem = self.cap.saturating_sub(self.buf.len());
+        if s.len() <= rem {
+            self.buf.push_str(s);
+            Ok(())
+        } else {
+            let mut end = rem;
+            while end > 0 && !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.buf.push_str(&s[..end]);
+            self.truncated = true;
+            Err(fmt::Error)
+        }
+    }
+}
+
+fn format_logged_value(v: &Value) -> ArcStr {
+    let mut w = CappedWrite::new(LOG_VALUE_MAX_BYTES);
+    let _ = Naked(v).fmt_capped(&mut w, LOG_VALUE_MAX_BYTES);
+    w.finish()
+}
+
+/// A delivered value retained in the debugger's cycle log: either a small,
+/// resource-free scalar kept as a [`Value`] (formatted only if requested), or
+/// a bounded pre-formatted string so handles drop immediately and large
+/// collections are never pinned.
+#[derive(Clone)]
+pub(crate) enum LoggedValue {
+    Scalar(Value),
+    Text(ArcStr),
+}
+
+impl LoggedValue {
+    pub(crate) fn of(v: &Value) -> Self {
+        match v {
+            Value::Null
+            | Value::Bool(_)
+            | Value::U8(_)
+            | Value::I8(_)
+            | Value::U16(_)
+            | Value::I16(_)
+            | Value::U32(_)
+            | Value::V32(_)
+            | Value::I32(_)
+            | Value::Z32(_)
+            | Value::U64(_)
+            | Value::V64(_)
+            | Value::I64(_)
+            | Value::Z64(_)
+            | Value::F32(_)
+            | Value::F64(_)
+            | Value::Decimal(_)
+            | Value::DateTime(_)
+            | Value::Duration(_) => Self::Scalar(v.clone()),
+            Value::String(s) if s.len() <= LOG_VALUE_MAX_BYTES => Self::Scalar(v.clone()),
+            Value::Bytes(b) if b.len() <= LOG_VALUE_MAX_BYTES / 2 => {
+                Self::Scalar(v.clone())
+            }
+            _ => Self::Text(format_logged_value(v)),
+        }
+    }
+}
+
 /// What one cycle delivered to the bindings the program's author wrote:
 /// each with its value, or none where it went to no value. `more` counts
 /// those past [`LOG_WIDTH`].
 #[derive(Clone)]
 pub(crate) struct Logged {
     pub(crate) cycle: u64,
-    pub(crate) delivered: Vec<(Named, Option<Value>)>,
+    pub(crate) delivered: Vec<(Named, Option<LoggedValue>)>,
     pub(crate) more: usize,
 }
 
@@ -847,26 +936,8 @@ impl GX {
             };
             match delivered.len() < LOG_WIDTH {
                 true => {
-                    // CR claude for claude: [bug/high] The log keeps the live value of
-                    // every delivery for `LOG_CYCLES` cycles, from the first attach to
-                    // the end of the program, so a value the program has dropped is not
-                    // dropped. A child process with `kill_on_drop` keeps running and a
-                    // temporary directory stays on disk until 256 later cycles push
-                    // them out, which in a program that goes idle is never. After one
-                    // `graphix debug -c info` a program that replaces its child runs 5
-                    // of them instead of 1, and one that looks for a replaced temporary
-                    // directory finds it: the debugger changed what the program does.
-                    // It also holds every old copy of a large array the program
-                    // rewrites (101 MB becomes 310 MB). Log no live value that owns a
-                    // resource or is large: keep a small plain value as it is, and for
-                    // the rest a text cut to a fixed length as it is printed. `printed`
-                    // in rt/debug/mod.rs is no such text: it writes the whole value and
-                    // only the shell's client cuts it, so calling it on every delivery
-                    // would cost a pass over each value each cycle. probe:
-                    // design/review-2026-12-26/repro/x-debugger-log-keeps-values-alive.sh
-                    // and x-debugger-log-memory.py Also reported as (c-debug-08) with
-                    // c-debug-log-keeps-values.py. (x-debugger-01)
-                    let value = (!tag.is_bottom()).then(|| tv.value_cloned());
+                    let value =
+                        (!tag.is_bottom()).then(|| tv.with_value(LoggedValue::of));
                     delivered.push((bind.clone(), value))
                 }
                 false => more += 1,

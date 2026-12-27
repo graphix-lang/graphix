@@ -208,6 +208,24 @@ mod late_fires_tests {
         }
         state.view().release_references();
         assert!(!state.cx.unresolved_trait_calls.lock().contains_key(&lid));
+
+        let cached = LambdaId::new();
+        state.cx.insert_fingerprint(cached, 0xdead_beef);
+        assert_eq!(state.cx.get_fingerprint(cached), Some(0xdead_beef));
+        {
+            let _cap = reference::Lives::capture_lambda(
+                state.cx.control.lives(),
+                cached,
+                std::iter::empty(),
+            );
+        }
+        state.view().release_references();
+        assert_eq!(state.cx.get_fingerprint(cached), None);
+
+        let cleared = LambdaId::new();
+        state.cx.insert_fingerprint(cleared, 0xcafe_babe);
+        state.cx.join_interface_pair(BindId::new(), BindId::new());
+        assert_eq!(state.cx.get_fingerprint(cleared), None);
     }
 
     #[test]
@@ -229,6 +247,75 @@ mod late_fires_tests {
         assert!(same_param_types(&a, &a));
         assert!(!same_param_types(&a, &b));
         assert!(!same_param_types(&a, &c));
+    }
+
+    #[test]
+    fn fingerprint_local_memo_preserves_non_cacheable_in_dag() {
+        let mut state = rt::GXRt::new_state().expect("new_state");
+        let mut nodes = Vec::new();
+        let compile_top = |state: &mut ExecState, nodes: &mut Vec<Node>, s: &str| {
+            let expr = crate::expr::parser::parse_one(s).expect("parse");
+            let n = crate::compile(
+                &mut state.view(),
+                enumflags2::BitFlags::empty(),
+                &Scope::root(),
+                expr,
+            )
+            .expect("compile");
+            nodes.push(n);
+        };
+        compile_top(&mut state, &mut nodes, "let x = |n: i64| -> i64 n + 1");
+        let x_id = state
+            .cx
+            .env
+            .by_id
+            .iter()
+            .find(|(_, b)| b.name.as_str() == "x")
+            .map(|(id, _)| *id)
+            .expect("x bind");
+        state.cx.join_interface_pair(x_id, BindId::new());
+        for stmt in [
+            "let b = |n: i64| -> i64 x(n)",
+            "let c = |n: i64| -> i64 b(n) + 1",
+            "let d = |n: i64| -> i64 b(n) + 2",
+            "let a = |n: i64| -> i64 c(n) + d(n)",
+            "let p0 = |n: i64| -> i64 n + 1",
+            "let p = |n: i64| -> i64 p0(n) + 1",
+            "let app = |g: fn(n: i64) -> i64, n: i64| -> i64 g(n)",
+            "app(a, 1) + app(p, 1)",
+        ] {
+            compile_top(&mut state, &mut nodes, stmt);
+        }
+        let by_name = |name: &str| {
+            let bind_id = state
+                .cx
+                .env
+                .by_id
+                .iter()
+                .find(|(_, b)| b.name.as_str() == name)
+                .map(|(id, _)| *id)
+                .unwrap_or_else(|| panic!("binding {name} not found"));
+            state
+                .cx
+                .bind_to_lambda
+                .get(&bind_id)
+                .and_then(|v| v.downcast_ref::<crate::node::lambda::LambdaDef>())
+                .map(|d| d.id)
+                .unwrap_or_else(|| panic!("lambda def for {name} not found"))
+        };
+        let b_id = by_name("b");
+        let c_id = by_name("c");
+        let d_id = by_name("d");
+        let a_id = by_name("a");
+        let p_id = by_name("p");
+        assert!(state.cx.get_fingerprint(b_id).is_none());
+        assert!(state.cx.get_fingerprint(c_id).is_none());
+        assert!(state.cx.get_fingerprint(d_id).is_none());
+        assert!(state.cx.get_fingerprint(a_id).is_none());
+        assert!(state.cx.get_fingerprint(p_id).is_some());
+        for mut n in nodes.drain(..) {
+            n.delete(&mut state.view());
+        }
     }
 
     #[test]

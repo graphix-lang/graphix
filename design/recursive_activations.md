@@ -210,11 +210,15 @@ it; cleared on crossing a callee body (`GXLambda::sleep`) so a
 whole-recursion pause and external calls in the deselected arm retain.
 A call site is recognized as recursive both statically (`is_recursive_edge`
 on SCCs in `analysis::tail_loops`) and dynamically at run time
-(`is_runtime_recursive`, marked via `ExecCtx::with_active_call` whenever
-an active lambda call chain re-enters a lambda across at least one
-non-static call site, covering variable recursion, dynamic mutual
-recursion, closure-argument recursion, and collection-callback recursion
-while keeping static nested higher-order calls paused).
+(`is_runtime_recursive`, marked via `ExecCtx::with_active_call` when a
+dynamic call repeats an active `(caller source, callee lambda)` edge, when
+a lambda calls itself directly across a dynamic edge, or when a
+non-higher-order lambda whose parameters cannot hold a function is
+re-entered across a dynamic call, covering single-turn variable, direct
+HOF self-recursion, and dynamic mutual recursion, closure-argument
+recursion, and collection-callback recursion without mistaking nested uses
+of a higher-order function such as `array::map` or a data-dispatched view
+for recursion).
 Sleep is still pause for arms that PERSIST — an arm is a fixed position
 (pause/resume), a recursion depth is a transient invocation
 (delete/fresh). The JIT twin is `FusedKernel::update`'s reclaim of

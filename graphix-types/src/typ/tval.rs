@@ -46,6 +46,14 @@ pub(crate) fn fmt_naked_composite(f: &mut dyn fmt::Write, v: &Value) -> fmt::Res
 /// `v` as `println` shows a value with no static type.
 pub struct Naked<'a>(pub &'a Value);
 
+impl Naked<'_> {
+    /// Format `self.0` into `f`, capping the walk at `cap` values and
+    /// truncating oversized string/bytes leaves so formatting stays bounded.
+    pub fn fmt_capped(&self, f: &mut dyn fmt::Write, cap: usize) -> fmt::Result {
+        fmt_naked_capped(f, self.0, cap, PrintContext::Scalar)
+    }
+}
+
 impl fmt::Display for Naked<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt_naked(f, self.0)
@@ -163,7 +171,21 @@ fn fmt_naked_capped(
                         end -= 1;
                     }
                     let cut = Value::String(s[..end].into());
-                    write!(f, "{}…", NakedValue(&cut))?
+                    if context != PrintContext::Diagnostic
+                        && (context == PrintContext::Composite || !stack.is_empty())
+                    {
+                        write!(f, "{}…", Literal(&cut))?
+                    } else {
+                        write!(f, "{}…", NakedValue(&cut))?
+                    }
+                }
+                Value::Bytes(b) if capped && b.len() > MAX_LEAF => {
+                    let cut = Value::Bytes(b.slice(..MAX_LEAF).into());
+                    if context != PrintContext::Diagnostic {
+                        write!(f, "{}…", Literal(&cut))?
+                    } else {
+                        write!(f, "{}…", PlainScalar(&cut))?
+                    }
                 }
                 // a capped print is a message, where an untyped payload
                 // could show a reference's session id

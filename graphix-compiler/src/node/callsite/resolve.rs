@@ -34,7 +34,7 @@ use compact_str::format_compact;
 use enumflags2::BitFlags;
 use indexmap::map::Entry as ArgEntry;
 use netidx_value::Value;
-use nohash::IntSet;
+use nohash::{IntMap, IntSet};
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::{
@@ -100,83 +100,133 @@ fn record_deferred_tail_loops(due: analysis::TailLoops) {
     });
 }
 
-// CR claude for claude: [perf/low] `stack` stops a cycle, but nothing remembers a
-// definition already hashed. A callback that wraps the callback it was given makes
-// every call walk the whole chain again, so a continuation-passing recursion `sum(n -
-// 1, |x| k(x + n))` is quadratic at run time: 0.9 s at 1000 deep and 5.1 s at 3000
-// (debug build, --no-fusion), against 0.5 s at 3000 where the closure it makes does not
-// call k. A helper reached by many paths is also hashed once per path: passing a
-// function whose 36 helpers each use the two before it takes 5.7 s to build, against
-// 0.14 s when it is not passed. That half shows only where the callee never calls it,
-// since building its instance walks the same paths at a far higher cost each. Keep each
-// definition's fingerprint by LambdaId across calls (a memo for one walk does not help
-// the chain), storing only a result that met no back reference to a definition above it
-// on the stack, valid while what its captures resolve to stands, and dropped with the
-// definition. probe: design/review-2026-12-26/repro/x-stack-fingerprint-dag.sh
-// (x-stack-04)
-// CR claude for claude: [perf/high] This walks every function a definition captures,
-// transitively, for each function argument of each call site resolved, and keeps no
-// result, so a function is walked once for each path that reaches it. With helpers in
-// layers, two a layer and each calling both of the layer below, passing the top one to
-// a higher-order function takes 1.4 s to build at 22 layers, 5.2 s at 24 and 19 s at 26
-// (54 one-line functions, one call site, no recursion; debug build), against 0.3 s when
-// another function is passed. `--check` does not show it. A recursion that wraps its
-// function argument (`f(n - 1, |x| g(x) + 1)`) has a chain as long as its depth, walked
-// at each bind with a linear search of `stack` at each link: 5.2 s at depth 4000 and
-// 27.9 s at 8000, against 0.6 s and 0.8 s when the closure captures no function. Keep
-// each finished definition's fingerprint: within one walk that ends the exponential,
-// and across binds it makes the chain one link a bind. What is kept must not outlive a
-// capture's first write (`var_written`), and one taken inside a cycle depends on
-// `stack`. `BoundKey::of` lists the same chain at each bind with a linear `seen`, but
-// it cannot take this fingerprint as it is: it also compares each callee's enclosing
-// signatures, and names no binding for a run-time capture. probe:
-// design/review-2026-12-26/repro/x-recursion-fingerprint-exponential.py,
-// design/review-2026-12-26/repro/x-recursion-closure-chain-cubic.py (x-recursion-03)
-fn fn_def_fingerprint(
-    def: &LambdaDef,
-    ctx: &CompileCtx,
-    stack: &mut SmallVec<[LambdaId; 4]>,
-) -> u64 {
-    ensure_sufficient(|| {
-        let mut h = ahash::RandomState::with_seeds(0, 0, 0, 0).build_hasher();
-        def.source.hash(&mut h);
-        def.captured_ids(&mut |id| {
-            let mut hash_def = |cap_def: &LambdaDef| {
-                if let Some(pos) = stack.iter().position(|x| *x == cap_def.id) {
-                    1u8.hash(&mut h);
-                    pos.hash(&mut h);
-                } else {
-                    stack.push(cap_def.id);
-                    let sub = fn_def_fingerprint(cap_def, ctx, stack);
-                    stack.pop();
-                    2u8.hash(&mut h);
-                    sub.hash(&mut h);
+fn fn_def_fingerprint(def: &LambdaDef, ctx: &CompileCtx) -> u64 {
+    if let Some(fp) = ctx.get_fingerprint(def.id) {
+        return fp;
+    }
+    struct Walk<'a> {
+        ctx: &'a CompileCtx,
+        stack: LPooled<IntMap<LambdaId, usize>>,
+        depth: usize,
+        local: LPooled<IntMap<LambdaId, (u64, bool)>>,
+    }
+    impl Walk<'_> {
+        /// Returns `(fingerprint, cycle_free, cacheable)`.
+        fn visit(&mut self, def: &LambdaDef) -> (u64, bool, bool) {
+            if let Some(&(fp, cacheable)) = self.local.get(&def.id) {
+                return (fp, true, cacheable);
+            }
+            if let Some(fp) = self.ctx.get_fingerprint(def.id) {
+                return (fp, true, true);
+            }
+            ensure_sufficient(|| {
+                let my_depth = self.depth;
+                self.stack.insert(def.id, my_depth);
+                self.depth += 1;
+                let mut h = ahash::RandomState::with_seeds(0, 0, 0, 0).build_hasher();
+                def.source.hash(&mut h);
+                let mut cycle_free = true;
+                let mut cacheable = true;
+                let mut has_child_def = false;
+                let ctx = self.ctx;
+                def.captured_ids(&mut |id| {
+                    let (written, aliased) = ctx.var_written_and_aliased(id);
+                    if !written
+                        && let Some(cap_def) = ctx
+                            .bind_to_lambda
+                            .get(&id)
+                            .and_then(|v| v.downcast_ref::<LambdaDef>())
+                    {
+                        if aliased {
+                            cacheable = false;
+                        }
+                        has_child_def = true;
+                        if let Some(&pos) = self.stack.get(&cap_def.id) {
+                            cycle_free = false;
+                            1u8.hash(&mut h);
+                            pos.hash(&mut h);
+                        } else {
+                            let (sub, sub_acyclic, sub_cacheable) = self.visit(cap_def);
+                            cycle_free &= sub_acyclic;
+                            cacheable &= sub_cacheable;
+                            2u8.hash(&mut h);
+                            sub.hash(&mut h);
+                        }
+                    } else if let Some(lid) = ctx.fn_forward_resolutions.get(&id).copied()
+                    {
+                        cacheable = false;
+                        if let Some(cap_def) = ctx
+                            .lambda_defs
+                            .get(&lid)
+                            .and_then(|v| v.downcast_ref::<LambdaDef>())
+                        {
+                            if let Some(&pos) = self.stack.get(&cap_def.id) {
+                                cycle_free = false;
+                                1u8.hash(&mut h);
+                                pos.hash(&mut h);
+                            } else {
+                                let (sub, sub_acyclic, _) = self.visit(cap_def);
+                                cycle_free &= sub_acyclic;
+                                2u8.hash(&mut h);
+                                sub.hash(&mut h);
+                            }
+                        } else {
+                            3u8.hash(&mut h);
+                            lid.hash(&mut h);
+                        }
+                    } else if let Some(b) = ctx.env.by_id.get(&id) {
+                        if b.typ.is_function(&ctx.env) {
+                            if !written || aliased {
+                                cacheable = false;
+                            }
+                            4u8.hash(&mut h);
+                            id.hash(&mut h);
+                        } else if b.typ.with_deref(|t| t.is_none()) {
+                            cacheable = false;
+                        }
+                    } else {
+                        cacheable = false;
+                    }
+                });
+                self.depth -= 1;
+                self.stack.remove(&def.id);
+                let fp = h.finish();
+                if cycle_free {
+                    self.local.insert(def.id, (fp, cacheable));
+                    if cacheable && has_child_def {
+                        self.ctx.insert_fingerprint(def.id, fp);
+                    }
                 }
-            };
-            if !ctx.var_written(id)
-                && let Some(cap_def) = ctx
-                    .bind_to_lambda
-                    .get(&id)
-                    .and_then(|v| v.downcast_ref::<LambdaDef>())
+                (fp, cycle_free, cacheable)
+            })
+        }
+    }
+    let mut walk = Walk { ctx, stack: LPooled::take(), depth: 0, local: LPooled::take() };
+    walk.visit(def).0
+}
+
+fn body_call_fanout(ctx: &CompileCtx, apply: &dyn Apply, args: &ArgMap) -> usize {
+    let mut count = 0usize;
+    let mut visit = |node: &Node| {
+        fusion::for_each_node(node, &mut |n| {
+            if let NodeView::CallSite(cs) = n.view()
+                && static_builtin(ctx, cs).is_none()
             {
-                hash_def(cap_def);
-            } else if let Some(lid) = ctx.fn_forward_resolutions.get(&id).copied() {
-                if let Some(cap_def) =
-                    ctx.lambda_defs.get(&lid).and_then(|v| v.downcast_ref::<LambdaDef>())
-                {
-                    hash_def(cap_def);
-                } else {
-                    3u8.hash(&mut h);
-                    lid.hash(&mut h);
-                }
-            } else if ctx.env.by_id.get(&id).is_some_and(|b| b.typ.is_function(&ctx.env))
-            {
-                4u8.hash(&mut h);
-                id.hash(&mut h);
+                count += 1;
             }
         });
-        h.finish()
-    })
+    };
+    if let ApplyView::Lambda(g) = apply.view() {
+        visit(g.body());
+    }
+    for arg in args.values() {
+        if arg.stage.is_default()
+            && let Some(n) = arg.node.as_ref()
+        {
+            visit(n);
+        }
+    }
+    count.max(1)
 }
 
 /// Fit a site's arguments to its signature: a placeholder for each
@@ -510,7 +560,10 @@ impl CallSite {
                 });
                 return Ok(());
             }
-            crate::ResolvingMatch::DepthCap => return Ok(()),
+            crate::ResolvingMatch::DepthCap => {
+                self.depth_capped = true;
+                return Ok(());
+            }
             crate::ResolvingMatch::None => (),
         }
         let p = profile::phase(Phase::TaskFork);
@@ -634,10 +687,15 @@ impl CallSite {
                         resolved_ftype = z;
                     }
                     if let Some(instance) = instance {
+                        let fanout = self
+                            .callee
+                            .apply()
+                            .map_or(1, |apply| body_call_fanout(ctx, apply, &self.args));
                         ctx.update_resolving_ftype(
                             def.id,
                             instance,
                             resolved_ftype.clone(),
+                            fanout,
                         );
                     }
                     for (_, a) in self.args.iter_mut() {
@@ -891,8 +949,7 @@ impl CallSite {
     /// so it is left out wherever the bind has got to.
     pub(super) fn fn_arg_identity(&self, ctx: &CompileCtx) -> FnArgIdentity {
         let def_id = |def: &LambdaDef| -> (ExprId, u64) {
-            let mut stack: SmallVec<[LambdaId; 4]> = SmallVec::from_iter([def.id]);
-            (def.source, fn_def_fingerprint(def, ctx, &mut stack))
+            (def.source, fn_def_fingerprint(def, ctx))
         };
         let mut identity: FnArgIdentity = self
             .args
@@ -999,6 +1056,9 @@ impl CallSite {
         keep_binds: bool,
     ) {
         if !keep_binds {
+            if !params.binds.is_empty() {
+                ctx.clear_fingerprints();
+            }
             for id in params.binds.drain(..) {
                 ctx.bind_to_lambda.remove(&id);
             }

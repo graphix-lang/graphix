@@ -705,24 +705,13 @@ impl<C: MapCollection> Update for MapQ<C> {
             {
                 return self.resident.ride();
             }
-            // CR claude for claude: [bug/high] A collection on the shared pure runner
-            // keeps a trait dispatch's old answer. A trait call over a union receiver
-            // (`CFlag::Dispatch`) fires nothing for its receiver's fire and marks its
-            // quiet result MOVED, but `normalize_pure_tag` strips MOVED unless
-            // `genuine_moved` holds, and `genuine_moved` leaves out a source or capture
-            // that fired. So `array::map(a, |x| T::m(x, name))`, where T's methods do
-            // not depend on self, keeps its first result while `a` goes from `[1, 1]`
-            // to `["a", "b"]`. `FoldQ::update` has the same hole in `genuine_base`; the
-            // per-slot path and the JIT are right. OR `su.moved || ext.any` into both
-            // flags (MOVED is an event to no reader, so it costs a recompute), and pin
-            // map and fold with the union as the element and as a capture. probe:
-            // design/review-2026-12-26/repro/c-collection-pure-dispatch-moved.gx
-            // (c-collection-01)
             let genuine_moved = su.tag.moved()
+                || su.moved
                 || woke
                 || su.paused
                 || callback_moved
                 || ext.moved
+                || ext.any
                 || reseated;
             let mut out: LPooled<Vec<SlotState>> = LPooled::take();
             out.resize_with(new_len, || SlotState::Bottom);
