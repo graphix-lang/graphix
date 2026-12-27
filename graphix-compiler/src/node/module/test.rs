@@ -351,6 +351,25 @@ async fn scoping_and_struct_order_compile_and_eval_pins() -> Result<()> {
                { use Show as S; trait Show { val show: fn(self) -> i64 }; S::show(1) }"#,
             "Show names the trait a later statement",
         ),
+        (
+            r#"{ let x: Sh = 1; trait Sh { val show: fn(self) -> string }; x }"#,
+            "trait Sh used as a type above its declaration",
+        ),
+        (
+            r#"type Sh = i64; { let x: Sh = 1; trait Sh { val show: fn(self) -> string }; x }"#,
+            "trait Sh used as a type above its declaration",
+        ),
+        (
+            r#"trait Sh { val show: fn(self) -> string };
+               { let x: Sh = 1; trait Sh { val show: fn(self) -> i64 }; x }"#,
+            "trait Sh used as a type above its declaration",
+        ),
+        (
+            r#"trait Sh { val show: fn(self) -> string };
+               { let f = |x: Sh| x; trait Sh { val show: fn(self) -> i64 }; f(1) }"#,
+            "Sh names the trait a later statement",
+        ),
+        (r#"{ #[bogus] use self::x; 0 }"#, "#[bogus] on a declaration"),
     ] {
         let msg = format!("{:#}", compile_check(src).unwrap_err());
         assert!(msg.contains(needle), "{src} -> {msg}");

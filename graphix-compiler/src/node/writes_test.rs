@@ -78,3 +78,77 @@ fn free_binds_resolves_body_uses_and_fresh() {
         lambda_binds(&env, &root, "|x| fresh x { use self::acc as b; (b.a, x) }");
     assert_eq!(in_fresh, vec![acc]);
 }
+
+#[test]
+fn free_binds_depth_shadowing_and_frame_pop_restore() {
+    let mut env = Env::default();
+    let root = ModPath::root();
+    let st = ModPath::from(["st"]);
+    let sub = ModPath::from(["sub"]);
+    env.lexical.modules.insert_cow(root.clone());
+    env.lexical.modules.insert_cow(st.clone());
+    env.lexical.modules.insert_cow(sub.clone());
+    let acc = bind(&mut env, &root, "acc");
+    let a = bind(&mut env, &root, "a");
+    let cur = bind(&mut env, &st, "cur");
+
+    // Same-frame `let b` shadows `use self::acc as b` after the let,
+    // while its initializer still reads through the `use`.
+    assert!(
+        lambda_binds(&env, &root, "|b| { use self::acc as b; let b = 1; b }").is_empty()
+    );
+    assert_eq!(
+        lambda_binds(&env, &root, "|b| { use self::acc as b; let b = b; b }"),
+        vec![acc]
+    );
+
+    // Popping an inner block restores outer parameter shadowing and outer `use` frames.
+    assert_eq!(
+        lambda_binds(&env, &root, "|a| { let r = { use self::acc as a; a }; r + a }"),
+        vec![acc],
+        "outer param `a` must stay bound after inner `use` frame pops"
+    );
+    assert!(
+        lambda_binds(&env, &root, "|a| { let _ = { let a = 1; let a = 2; a }; a }")
+            .is_empty(),
+        "rebinding `a` twice in inner block must still restore outer param `a`"
+    );
+    assert_eq!(
+        lambda_binds(
+            &env,
+            &root,
+            "|x| { use self::acc as y; let u = { let y = 1; y }; u + y }"
+        ),
+        vec![acc],
+        "inner `let y` shadows outer `use`, then popping restores outer `use`"
+    );
+    assert!(
+        lambda_binds(&env, &root, "|x| { use self::acc as y; { let y = 1; y } }")
+            .is_empty(),
+        "inner `let y` completely shadows outer `use`"
+    );
+
+    // Local module shadows imported module in inner frame and restores on pop.
+    assert!(
+        lambda_binds(
+            &env,
+            &sub,
+            "|x| { use package::st; { mod st dynamic { sig { val cur: i64 }; source \"let cur = 1\" }; st::cur } }"
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        lambda_binds(
+            &env,
+            &sub,
+            "|x| { use package::st; let u = { mod st dynamic { sig { val cur: i64 }; source \"let cur = 1\" }; st::cur }; u + st::cur }"
+        ),
+        vec![cur]
+    );
+
+    // Unshadowed outer `a` still captured after inner block that bound `a` pops.
+    assert_eq!(
+        lambda_binds(&env, &root, "|x| { let u = { let a = 1; a }; u + a }"),
+        vec![a]
+    );
+}

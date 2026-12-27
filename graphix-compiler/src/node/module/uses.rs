@@ -57,38 +57,45 @@ pub(super) fn use_glob(
 /// where a value is (`let st = mod foo dynamic { .. }`, a call's argument,
 /// a dynamic module's source). What opens a scope of its own declares at
 /// that scope's level, and is not entered.
-pub(crate) fn declared_modules<'a>(e: &'a Expr, f: &mut impl FnMut(&'a Name)) {
+pub(crate) fn declared_module_decls<'a>(
+    e: &'a Expr,
+    f: &mut impl FnMut(&'a Name, &'a ModuleKind),
+) {
     match &e.kind {
         ExprKind::Block { .. }
         | ExprKind::Lambda(_)
         | ExprKind::Trait(_)
         | ExprKind::Impl(_) => (),
-        ExprKind::Select(s) => declared_modules(&s.arg, f),
+        ExprKind::Select(s) => declared_module_decls(&s.arg, f),
         ExprKind::Catch(c) => {
             if let CatchRole::Machine { manual: Some(m), .. } = &c.role {
-                declared_modules(m, f)
+                declared_module_decls(m, f)
             }
         }
         ExprKind::Seq(s) => {
             if matches!(s.kind, SeqKind::Fresh)
                 && let Some(t) = &s.trigger
             {
-                declared_modules(t.expr(), f)
+                declared_module_decls(t.expr(), f)
             }
         }
-        ExprKind::SeqMachine(m) => declared_modules(&m.pc, f),
+        ExprKind::SeqMachine(m) => declared_module_decls(&m.pc, f),
         ExprKind::SeqCapture(c) => {
-            declared_modules(&c.snapshot, f);
-            declared_modules(&c.live, f);
+            declared_module_decls(&c.snapshot, f);
+            declared_module_decls(&c.live, f);
         }
         ExprKind::Module { name, value } => {
-            f(name);
+            f(name, value);
             if let ModuleKind::Dynamic { source, .. } = &**value {
-                declared_modules(source, f)
+                declared_module_decls(source, f)
             }
         }
-        _ => ensure_sufficient(|| e.for_each_child(&mut |c| declared_modules(c, f))),
+        _ => ensure_sufficient(|| e.for_each_child(&mut |c| declared_module_decls(c, f))),
     }
+}
+
+pub(crate) fn declared_modules<'a>(e: &'a Expr, f: &mut impl FnMut(&'a Name)) {
+    declared_module_decls(e, &mut |name, _| f(name))
 }
 
 /// Whether statement `e` of a list declares a module there: what
@@ -175,7 +182,7 @@ fn use_trait_segments<'a>(
 /// the list opened because their path crosses a `mod` or `trait` the list
 /// itself declares; retried after each such declaration compiles.
 pub(crate) struct WaitingUses<'a> {
-    waiting: SmallVec<[&'a Expr; 8]>,
+    waiting: SmallVec<[(usize, &'a Expr); 8]>,
     modules: SmallVec<[&'a str; 8]>,
     traits: SmallVec<[(usize, &'a str); 4]>,
     settled_from: usize,
@@ -199,6 +206,10 @@ fn item_first_segment(item: &UseItem, at_mod_root: bool) -> Option<(&str, usize)
 }
 
 impl<'a> WaitingUses<'a> {
+    pub(crate) fn is_waiting(&self, stmt: usize) -> bool {
+        self.waiting.iter().any(|(i, _)| *i == stmt)
+    }
+
     fn unsettled_entries(
         &self,
     ) -> (SmallVec<[WaitingUse; 8]>, SmallVec<[WaitingGlob; 4]>) {
@@ -222,7 +233,7 @@ impl<'a> WaitingUses<'a> {
             smallvec::smallvec![false; self.waiting.len()];
         loop {
             let mut progress = false;
-            for (idx, e) in self.waiting.iter().enumerate() {
+            for (idx, &(_, e)) in self.waiting.iter().enumerate() {
                 if marked[idx] {
                     continue;
                 }
@@ -254,7 +265,7 @@ impl<'a> WaitingUses<'a> {
                 break;
             }
         }
-        for (idx, e) in self.waiting.iter().enumerate() {
+        for (idx, &(_, e)) in self.waiting.iter().enumerate() {
             if !marked[idx] {
                 continue;
             }
@@ -322,7 +333,7 @@ impl<'a> WaitingUses<'a> {
             let before = self.waiting.len();
             let mut i = 0;
             while i < self.waiting.len() {
-                let e = self.waiting[i];
+                let (_, e) = self.waiting[i];
                 // defer a path whose leading segment another waiting `use` in this
                 // list binds, so it never resolves against an outer module first
                 // CR claude for claude: [bug/medium] This holds back a `use` whose
@@ -344,7 +355,7 @@ impl<'a> WaitingUses<'a> {
                         .iter()
                         .any(|(si, t)| *si >= self.settled_from && *t == lead)
                 }) || use_waiting_deps(e).any(|lead| {
-                    self.waiting.iter().enumerate().any(|(j, other)| {
+                    self.waiting.iter().enumerate().any(|(j, &(_, other))| {
                         j != i && use_bound_names(other).any(|b| b == lead)
                     })
                 });
@@ -411,12 +422,15 @@ pub(crate) fn install_uses<'a>(
     ctx: &mut CompileCtx,
     flags: BitFlags<CFlag>,
     scope: &Scope,
+    module: bool,
     exprs: &[&'a Expr],
 ) -> Result<WaitingUses<'a>> {
+    let n = exprs.len();
     let waiting = exprs
         .iter()
         .copied()
-        .filter(|e| matches!(e.kind, ExprKind::Use { .. }))
+        .enumerate()
+        .filter(|&(i, e)| matches!(e.kind, ExprKind::Use { .. }) && (module || i + 1 < n))
         .collect();
     let mut modules = SmallVec::new();
     let mut traits = SmallVec::new();
