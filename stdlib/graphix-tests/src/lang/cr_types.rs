@@ -1508,10 +1508,11 @@ run!(
         let f5 = 'c: Ctor |x: ['c<i64>, 'b], d: 'c<i64>, y: 'b| -> 'b y;
         let lv: [L<i64>, string] = "ok";
         let r5 = str::len(f5(lv, l, "ok"));
-        (r1, r2, r3, r4, l_static, l_dyn, l_param, l_assign, l_maybe, l_res, r5)
+        let r5_amb = f5(l, [1], l);
+        (r1, r2, r3, r4, l_static, l_dyn, l_param, l_assign, l_maybe, l_res, r5, r5_amb)
     }"#,
     prints(
-        r#"[[i64:1], [i64:1], [i64:1], i64:2, ["C", i64:1, "N"], ["C", i64:1, "N"], i64:1, ["C", i64:1, "N"], ["C", i64:1, "N"], ["C", i64:1, "N"], i64:2]"#
+        r#"[[i64:1], [i64:1], [i64:1], i64:2, ["C", i64:1, "N"], ["C", i64:1, "N"], i64:1, ["C", i64:1, "N"], ["C", i64:1, "N"], ["C", i64:1, "N"], i64:2, ["C", i64:1, "N"]]"#
     )
 );
 
@@ -2353,6 +2354,7 @@ run!(
 run!(
     declared_var_into_open_union_keeps_var_not_bound,
     r#"{
+        type Opt2<'a> = Option<'a>;
         let f1 = |x: 'a, y: 'a| -> 'a opt::or_default(x, y);
         let f2 = 'a: Any |x: 'a, y: 'a| -> 'a opt::or_default(x, y);
         let f3 = 'a: Number |x: 'a, y: 'a| -> 'a opt::or_default(x, y);
@@ -2366,9 +2368,18 @@ run!(
             let take = |v: [Array<'q>, null]| -> [Array<'q>, null] v;
             take(x)
         };
-        (f1(1, 2), f2(1, 2), f3(1, 2), f4({id: 1}, {id: 2}).id, r5$, f6(3, 4), f7(5), f8([9])$)
+        let f9 = 'a: Number |x: 'a, y: 'a| -> 'a {
+            let take = |v: [Opt2<'q>, string], d: 'q| -> 'q d;
+            take(x, y)
+        };
+        let f10 = 'a: [Option<i64>, string] |x: 'a| -> [i64, string] opt::or_default(x, 0);
+        let r10a: [Option<i64>, string] = null;
+        let r10b: [Option<i64>, string] = "ok";
+        (f1(1, 2), f2(1, 2), f3(1, 2), f4({id: 1}, {id: 2}).id, r5$, f6(3, 4), f7(5), f8([9])$, f9(7, 8), f10(r10a), f10(r10b))
     }"#,
-    prints("[i64:1, i64:1, i64:1, i64:1, i64:1, i64:3, i64:6, [i64:9]]")
+    prints(
+        r#"[i64:1, i64:1, i64:1, i64:1, i64:1, i64:3, i64:6, [i64:9], i64:8, i64:0, "ok"]"#
+    )
 );
 
 run!(

@@ -445,7 +445,15 @@ fn split_union_open<M: SubMode>(
                         && let Some(body) = p.lookup_ref_with(env, false)?
                     {
                         let sb = m.prepare(env, &body)?;
-                        if matches!(sb, Type::Set(_)) || m.is_bare_open(&sb) {
+                        let peel = matches!(sb, Type::Set(_))
+                            || m.is_bare_open(&sb)
+                            || matches!(
+                                &sb,
+                                Type::Ref(tr2)
+                                    if env.trait_of_ref(tr2).is_none()
+                                        && m.may_hide_open(&sb)
+                            );
+                        if peel {
                             seen_refs.push(k);
                             stack.push(sb);
                             continue;
@@ -482,65 +490,71 @@ fn upper_overlaps_decided<M: SubMode>(
     decided_sup: &Type,
     seen_defs: &mut SmallVec<[TypeDefId; 4]>,
 ) -> SubResult<bool> {
-    let up = m.prepare(env, u)?;
-    match &up {
-        Type::Set(us) => {
-            for elem in us.iter() {
-                if probe_sub(m, env, elem, decided_sup)? {
-                    return Ok(true);
+    ensure_sufficient(|| {
+        let up = m.prepare(env, u)?;
+        match &up {
+            Type::Set(us) => {
+                for elem in us.iter() {
+                    if probe_sub(m, env, elem, decided_sup)?
+                        || upper_overlaps_decided(m, env, elem, decided_sup, seen_defs)?
+                    {
+                        return Ok(true);
+                    }
                 }
+                Ok(false)
             }
-            Ok(false)
-        }
-        Type::Primitive(p) if p.len() > 1 => {
-            for bit in p.iter() {
-                if probe_sub(m, env, &Type::Primitive(bit.into()), decided_sup)? {
-                    return Ok(true);
+            Type::Primitive(p) if p.len() > 1 => {
+                for bit in p.iter() {
+                    if probe_sub(m, env, &Type::Primitive(bit.into()), decided_sup)? {
+                        return Ok(true);
+                    }
                 }
+                Ok(false)
             }
-            Ok(false)
-        }
-        Type::Ref(tr) if env.trait_of_ref(tr).is_none() => {
-            let Some(d) = tr.resolve_peek(env) else { return Ok(false) };
-            let k = d.def_key();
-            if seen_defs.contains(&k) {
-                return Ok(false);
+            Type::Ref(tr) if env.trait_of_ref(tr).is_none() => {
+                let Some(d) = tr.resolve_peek(env) else { return Ok(false) };
+                let k = d.def_key();
+                if seen_defs.contains(&k) {
+                    return Ok(false);
+                }
+                let Some(body) = up.lookup_ref_with(env, false)? else {
+                    return Ok(false);
+                };
+                seen_defs.push(k);
+                let res = upper_overlaps_decided(m, env, &body, decided_sup, seen_defs);
+                seen_defs.pop();
+                res
             }
-            let Some(body) = up.lookup_ref_with(env, false)? else { return Ok(false) };
-            seen_defs.push(k);
-            let res = upper_overlaps_decided(m, env, &body, decided_sup, seen_defs);
-            seen_defs.pop();
-            res
-        }
-        Type::Rigid(w) => var_bounds_overlap_decided(
-            m,
-            env,
-            w.slot_addr(),
-            &w.bounds(),
-            decided_sup,
-            seen_defs,
-        ),
-        Type::Scheme(w) => var_bounds_overlap_decided(
-            m,
-            env,
-            w.slot_addr(),
-            &w.bounds(),
-            decided_sup,
-            seen_defs,
-        ),
-        Type::TVar(w) => {
-            let bounds = w.cell_above();
-            var_bounds_overlap_decided(
+            Type::Rigid(w) => var_bounds_overlap_decided(
                 m,
                 env,
-                w.cell_addr(),
-                &bounds,
+                w.slot_addr(),
+                &w.bounds(),
                 decided_sup,
                 seen_defs,
-            )
+            ),
+            Type::Scheme(w) => var_bounds_overlap_decided(
+                m,
+                env,
+                w.slot_addr(),
+                &w.bounds(),
+                decided_sup,
+                seen_defs,
+            ),
+            Type::TVar(w) => {
+                let bounds = w.cell_above();
+                var_bounds_overlap_decided(
+                    m,
+                    env,
+                    w.cell_addr(),
+                    &bounds,
+                    decided_sup,
+                    seen_defs,
+                )
+            }
+            _ => Ok(false),
         }
-        _ => Ok(false),
-    }
+    })
 }
 
 fn var_bounds_overlap_decided<M: SubMode>(

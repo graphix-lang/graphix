@@ -1147,7 +1147,6 @@ fn contract_passthrough_keeps_chained_wrappers_constant_size() {
 #[test]
 fn contract_passthrough_keeps_doubling_arithmetic_comparison_unread_and_union_constant() {
     use crate::TypSlice;
-    use smallvec::SmallVec;
     crate::typ::bounds::scoped(|| {
         let (env, _) = typed(&[], "null");
         let num = Type::Primitive(netidx_value::Typ::number());
@@ -1273,8 +1272,9 @@ fn contract_passthrough_keeps_doubling_arithmetic_comparison_unread_and_union_co
             s.finish(&env).unwrap();
         }
 
-        // 4. Doubly-calling union-of-tuples return (select arm inference):
-        // g0(y) = (y, i64); g_i(y) = [g_{i-1}(y), g_{i-1}(y)]
+        // 4. Doubly-calling union-of-tuples return with per-arm call-result and
+        // select-result cells (real Call/Select graph):
+        // g0(y) = (y, i64); g_i(y) = select k { 0 => g_{i-1}(y), _ => g_{i-1}(y) }
         {
             let mut s = Solving::default();
             let m0 = s.mark();
@@ -1289,16 +1289,17 @@ fn contract_passthrough_keeps_doubling_arithmetic_comparison_unread_and_union_co
             for i in 1..=20 {
                 let mi = s.mark();
                 let (yi, tyi) = var_at(&format!("_y{i}"), 1);
+                let (_sel, tsel) = var_at(&format!("_sel{i}"), 1);
                 let (_ri, tri) = var_at(&format!("_r{i}"), 1);
-                let mut arms = SmallVec::<[Type; 2]>::new();
-                for _ in 0..2 {
+                for arm in 0..2 {
+                    let (_call, tcall) = var_at(&format!("_c{i}_{arm}"), 1);
                     let inst = s.instantiate(&prev, 0, yi.level());
                     let Type::Fn(ft) = &inst else { panic!("expected fn") };
                     s.constrain(&env, &tyi, &ft.args[0].typ).unwrap();
-                    arms.push(ft.rtype.clone());
+                    s.constrain(&env, &ft.rtype, &tcall).unwrap();
+                    s.constrain(&env, &tcall, &tsel).unwrap();
                 }
-                let arm_union = Type::Set(TypSlice::from_iter(arms));
-                s.constrain(&env, &arm_union, &tri).unwrap();
+                s.constrain(&env, &tsel, &tri).unwrap();
                 let gi = over(&env, "fn(y: 'a) -> 'b", &[("a", &tyi), ("b", &tri)]);
                 s.generalize(&env, &gi, 0, mi).unwrap();
                 let sealed = crate::typ::SchemeGraph::seal(&gi);
@@ -1319,6 +1320,38 @@ fn contract_passthrough_keeps_doubling_arithmetic_comparison_unread_and_union_co
             let inst = s.instantiate(&prev, 0, Level::TOP);
             s.constrain(&env, &inst, &parsed(&env, "fn(y: string) -> (string, i64)"))
                 .unwrap();
+            s.finish(&env).unwrap();
+        }
+
+        // 5. Numeric helper squeezed to f64 (shader smooth/hash shape):
+        // f64 <= x <= f64 with intermediate op/result cells contracts to 0 slots.
+        {
+            let f64_t = parsed(&env, "f64");
+            let mut s = Solving::default();
+            let m0 = s.mark();
+            let (_x, tx) = var_at("_x", 1);
+            let (_op, top) = var_at("_op", 1);
+            let (_mid, tmid) = var_at("_mid", 1);
+            let (_r, tr) = var_at("_r", 1);
+            s.constrain(&env, &f64_t, &top).unwrap();
+            s.constrain(&env, &top, &f64_t).unwrap();
+            s.constrain(&env, &tx, &top).unwrap();
+            s.constrain(&env, &top, &tx).unwrap();
+            s.constrain(&env, &top, &num).unwrap();
+            s.constrain(&env, &top, &single).unwrap();
+            s.constrain(&env, &top, &tmid).unwrap();
+            s.constrain(&env, &tmid, &f64_t).unwrap();
+            s.constrain(&env, &tmid, &tr).unwrap();
+            let f = over(&env, "fn(x: 'a) -> 'b", &[("a", &tx), ("b", &tr)]);
+            s.generalize(&env, &f, 0, m0).unwrap();
+            let sealed = crate::typ::SchemeGraph::seal(&f);
+            assert_eq!(
+                sealed.map.len(),
+                0,
+                "squeezed f64 helper should contract to 0 sealed slots, got {}",
+                sealed.map.len()
+            );
+            assert_eq!(super::deep(&sealed.typ), parsed(&env, "fn(x: f64) -> f64"));
             s.finish(&env).unwrap();
         }
     });
@@ -1567,7 +1600,7 @@ fn quantify_fed_and_seal_closure_leave_no_leaked_def_cells() {
     let mark = s.mark();
     let (a, ta) = var_at("a", 1);
     let (mid, tmid) = var_at("_mid", 1);
-    let (src, tsrc) = var_at("_src", 1);
+    let (src, tsrc) = var_at("src", 1);
     let (ret, tret) = var_at("_ret", 1);
     s.track(&a);
     s.track(&mid);

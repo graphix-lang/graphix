@@ -863,7 +863,7 @@ impl Never {
                     &scope.lexical,
                     lambda::AnnotationKind::Value,
                 )?;
-                let level = crate::typ::tvar::current_level();
+                let level = current_level();
                 match &t {
                     Type::Fn(ft) => ft.claim(level),
                     t => t.claim_free(level),
