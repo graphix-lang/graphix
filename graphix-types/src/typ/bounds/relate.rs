@@ -2095,7 +2095,19 @@ impl SubMode for Solving {
                 Ok(())
             }
             Bound::Data if !a.has_unbound() => {
-                self.hold(env, &UNNAMED, std::slice::from_ref(&b), a)?;
+                if self.attempts > 0 {
+                    if !sub::holds(env, &b, a)? {
+                        return Err(SubErr::Mismatch);
+                    }
+                } else {
+                    self.hold(env, &UNNAMED, std::slice::from_ref(&b), a)?;
+                }
+                Ok(())
+            }
+            Bound::PackData if self.attempts > 0 && !a.has_unbound() => {
+                if !sub::holds(env, &b, a)? {
+                    return Err(SubErr::Mismatch);
+                }
                 Ok(())
             }
             _ if self.of_declared(a) => {

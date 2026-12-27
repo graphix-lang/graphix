@@ -256,6 +256,18 @@ fn holds_checks_pack_data_and_bound_hierarchy() {
         ori.clone(),
     )
     .unwrap();
+    env.deftype(
+        &root,
+        "Alias",
+        Arc::from_iter([(arcstr::literal!("x"), None)]),
+        &TypeDefBody::Alias(parse_type("'x").unwrap()),
+        true,
+        None,
+        pos,
+        pos,
+        ori.clone(),
+    )
+    .unwrap();
     env.seed_typedef_refs();
     let ma_id_ty =
         Type::Abstract { id: AbstractId::of(&ma, "Id"), params: TypSlice::from_iter([]) };
@@ -456,9 +468,50 @@ fn holds_checks_pack_data_and_bound_hierarchy() {
     assert!(
         holds_sealed(&env, &pack, &union2(num_var.clone(), id_user.clone())).unwrap()
     );
-    assert!(holds_sealed(&env, &pack, &union2(meters_var.clone(), id_user)).unwrap());
-    assert!(holds_sealed(&env, &pack, &union2(num_var, pack_var)).unwrap());
+    assert!(
+        holds_sealed(&env, &pack, &union2(meters_var.clone(), id_user.clone())).unwrap()
+    );
+    assert!(
+        holds_sealed(&env, &pack, &union2(num_var.clone(), pack_var.clone())).unwrap()
+    );
     assert!(holds_sealed(&env, &pack, &union2(meters_var, feet_var)).unwrap());
+
+    // Aliased rigid vars (`type Alias<'x> = 'x`) in unions under sealed PackData.
+    let alias_of = |arg: Type| {
+        let t = Type::Ref(TypArc::new(TypeRef::new(
+            root.clone(),
+            ModPath::from(["Alias"]),
+            TypSlice::from_iter([arg]),
+            None,
+            None,
+        )));
+        t.seed_refs(&env);
+        t
+    };
+    let i64_var = mk_var("i", &[parsed(&env, "i64")]);
+    assert!(
+        !holds_sealed(&env, &pack, &union2(alias_of(pack_var.clone()), id_user.clone()))
+            .unwrap()
+    );
+    assert!(
+        holds_sealed(&env, &pack, &union2(alias_of(i64_var), id_user.clone())).unwrap()
+    );
+
+    // Unfilled `Type::App(c, a)` in sealed PackData unions and argument walk.
+    let ctor_c = mk_var("c", &[]);
+    let ctor_d = mk_var("d", &[]);
+    let app = |c: &Type, a: Type| Type::App(TypArc::new(c.clone()), TypArc::new(a));
+    let app_c_i64 = app(&ctor_c, parsed(&env, "i64"));
+    let app_c_str = app(&ctor_c, parsed(&env, "string"));
+    let app_d_str = app(&ctor_d, parsed(&env, "string"));
+    let colliding = parsed(&env, "[Id<`User>, Id<`Order>]");
+    assert!(!holds_sealed(&env, &pack, &union2(app_c_i64.clone(), id_user)).unwrap());
+    assert!(!holds_sealed(&env, &pack, &union2(app_c_i64.clone(), app_c_str)).unwrap());
+    assert!(!holds_sealed(&env, &pack, &union2(app_c_i64.clone(), app_d_str)).unwrap());
+    assert!(holds_sealed(&env, &pack, &union2(app_c_i64.clone(), app_c_i64)).unwrap());
+    assert!(!holds_sealed(&env, &pack, &app(&ctor_c, colliding)).unwrap());
+    assert!(!holds_sealed(&env, &pack, &app(&ctor_c, data_var)).unwrap());
+    assert!(holds_sealed(&env, &pack, &app(&ctor_c, pack_var)).unwrap());
 }
 
 #[test]

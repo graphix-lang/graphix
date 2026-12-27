@@ -293,11 +293,15 @@ pub(super) fn compared_vars(
                 | Type::Local(_)
                 | Type::Fn(_)
                 | Type::ByRef(..) => (),
-                Type::App(c, x) => {
-                    if let Some(filled) = Type::app_filled(c, x) {
+                Type::App(c, x) => match Type::app_filled(c, x) {
+                    Some(filled) => {
                         go(env, &filled, bound, follow_lowers, out, seen, seen_addrs)
                     }
-                }
+                    None if bound == Bound::PackData => {
+                        go(env, x, bound, follow_lowers, out, seen, seen_addrs)
+                    }
+                    None => (),
+                },
                 Type::Abstract { id, params } => match bound {
                     Bound::Ordered | Bound::Discernible => {
                         let kind = match bound {

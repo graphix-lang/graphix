@@ -2726,6 +2726,7 @@ fn check_fixed_vars(env: &Env, p: Bound, t: &Type, rigid: RigidCheck) -> Result<
                 }
                 Type::App(c, x) => match Type::app_filled(c, x) {
                     Some(filled) => self.go(&filled, nested),
+                    None if self.p == Bound::PackData => self.go(x, true),
                     None => Ok(true),
                 },
                 t => {

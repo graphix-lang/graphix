@@ -14,7 +14,7 @@
 use crate::{
     TypSlice,
     env::Env,
-    typ::{AbstractId, PinnedKeySet, RigidRef, Typ, Type, TypeDefId, print::BriefAsIs},
+    typ::{AbstractId, PinnedKeySet, Typ, Type, TypeDefId, print::BriefAsIs},
 };
 use ahash::{AHashMap, AHashSet};
 use arcstr::ArcStr;
@@ -465,10 +465,16 @@ impl<'a> Walk<'a> {
         let mut seen: SmallVec<[TypeDefId; 4]> = SmallVec::new();
         loop {
             t = match &t {
-                Type::TVar(tv) => tv.binding()?,
+                Type::TVar(tv) => match tv.binding() {
+                    Some(b) => b,
+                    None => return Some(t),
+                },
                 Type::Settled(s) => s.typ.clone(),
-                Type::App(c, a) => Type::app_filled(c, a)?,
-                Type::Rigid(_) | Type::Scheme(_) => return None,
+                Type::App(c, a) => match Type::app_filled(c, a) {
+                    Some(filled) => filled,
+                    None => return Some(t),
+                },
+                Type::Rigid(_) | Type::Scheme(_) => return Some(t),
                 Type::Ref(_) => {
                     let (key, body) = self.expand(&t)?;
                     if seen.contains(&key) {
@@ -613,7 +619,8 @@ impl<'a> Walk<'a> {
             | Type::Map(_)
             | Type::Set(_)
             | Type::Variant(..)
-            | Type::Error(_) => self.walked.visit_part(t, false),
+            | Type::Error(_)
+            | Type::App(..) => self.walked.visit_part(t, false),
             _ => true,
         };
         if !fresh {
@@ -627,7 +634,7 @@ impl<'a> Walk<'a> {
             },
             Type::App(c, a) => match Type::app_filled(c, a) {
                 Some(filled) => self.pack_walk(&filled),
-                None => Ok(()),
+                None => self.pack_walk(a),
             },
             Type::Ref(tr) => match self.expand(t) {
                 Some((def, body)) => {
@@ -694,9 +701,10 @@ impl<'a> Walk<'a> {
 
     fn pack_union(&mut self, t: &Type) -> Result<(), PackRefusal> {
         let mut members: SmallVec<[(Type, Type); 8]> = SmallVec::new();
-        self.pack_members(t, &mut members, &mut vec![]);
+        let mut seen: LPooled<Vec<Type>> = LPooled::take();
+        self.pack_members(t, &mut members, &mut seen);
         let mut tags: SmallVec<[(ArcStr, &Type, &Type); 8]> = SmallVec::new();
-        let mut rigids: SmallVec<[(&RigidRef, &Type, AbstractTags); 4]> = SmallVec::new();
+        let mut opens: SmallVec<[(&Type, &Type, AbstractTags); 4]> = SmallVec::new();
         for (head, written) in members.iter() {
             match head {
                 Type::Abstract { id, .. } => {
@@ -716,21 +724,32 @@ impl<'a> Walk<'a> {
                         None => tags.push((tag, head, written)),
                     }
                 }
-                Type::Rigid(r) if !self.defer_rigid_untagged => {
-                    if !rigids.iter().any(|(prev, _, _)| prev.same_rigid(r)) {
+                Type::Rigid(_) if !self.defer_rigid_untagged => {
+                    if !opens
+                        .iter()
+                        .any(|(prev, _, _)| self.same(&mut Same::default(), prev, head))
+                    {
                         let rtags = self.type_abstract_tags(
                             head,
                             &mut SmallVec::new(),
                             &mut SmallVec::new(),
                         );
-                        rigids.push((r, written, rtags));
+                        opens.push((head, written, rtags));
+                    }
+                }
+                Type::App(..) if !self.defer_rigid_untagged => {
+                    if !opens
+                        .iter()
+                        .any(|(prev, _, _)| self.same(&mut Same::default(), prev, head))
+                    {
+                        opens.push((head, written, AbstractTags::Any));
                     }
                 }
                 _ => (),
             }
         }
         if !self.defer_rigid_untagged {
-            for (i, (_, r_written, r_tags)) in rigids.iter().enumerate() {
+            for (i, (_, r_written, r_tags)) in opens.iter().enumerate() {
                 if r_tags.is_empty() {
                     continue;
                 }
@@ -744,7 +763,7 @@ impl<'a> Walk<'a> {
                         });
                     }
                 }
-                for (_, r2_written, r2_tags) in rigids[i + 1..].iter() {
+                for (_, r2_written, r2_tags) in opens[i + 1..].iter() {
                     if r_tags.overlaps(r2_tags) {
                         return Err(PackRefusal::OpenPair {
                             union: t.clone(),
@@ -902,6 +921,9 @@ impl<'a> Walk<'a> {
             }
             (a, Type::App(c, x)) if let Some(b) = Type::app_filled(c, x) => {
                 self.same(cx, a, &b)
+            }
+            (Type::App(c0, x0), Type::App(c1, x1)) => {
+                self.same(cx, c0, c1) && self.same(cx, x0, x1)
             }
             (Type::Ref(_), b) => {
                 let Some((_, body)) = self.expand(a) else { return false };

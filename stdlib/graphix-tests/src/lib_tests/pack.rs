@@ -595,3 +595,74 @@ run!(
     "/test/m.gxi" => "val f: fn<'a: TomlData>(x: 'a) -> Result<string, `TomlError(string)>",
     "/test/m.gx" => "let f = |x| toml::write_str(x)"
 );
+
+run!(
+    pack_data_sealed_module_refuses_aliased_rigid_beside_abstract,
+    refused("PackData"),
+    "/test.gx" => "mod m; let result = m::f(42)",
+    "/test/m.gxi" => r#"type Id<'a> = Abstract<i64>; impl<'a> Cast for Id<'a>; type Alias<'x> = 'x; val f: fn<'a: PackData>([Alias<'a>, Id<`User>]) -> Result<bytes, `PackError(string)>"#,
+    "/test/m.gx" => r#"impl<'a> Cast for Id<'a> {}; let f = |x| pack::write_bytes(x)"#
+);
+
+run!(
+    pack_data_sealed_module_refuses_aliased_rigid_in_array_with_abstract,
+    refused("PackData"),
+    "/test.gx" => "mod m; let result = m::f(42)",
+    "/test/m.gxi" => r#"type Id<'a> = Abstract<i64>; impl<'a> Cast for Id<'a>; type Alias<'x> = 'x; val f: fn<'a: PackData>(Alias<'a>) -> Result<bytes, `PackError(string)>"#,
+    "/test/m.gx" => r#"impl<'a> Cast for Id<'a> {}; let u: Id<`User> = Id(1); let f = |x| pack::write_bytes([x, u])"#
+);
+
+run!(
+    pack_data_sealed_module_accepts_aliased_non_abstract_rigid_beside_abstract,
+    prints("i64:42"),
+    "/test.gx" => "mod m; let back: [i64, m::Id<`User>] = pack::read(m::f(42)$)$; let result = back",
+    "/test/m.gxi" => r#"type Id<'a> = Abstract<i64>; impl<'a> Cast for Id<'a>; type Alias<'x> = 'x; val f: fn<'a: i64>([Alias<'a>, Id<`User>]) -> Result<bytes, `PackError(string)>"#,
+    "/test/m.gx" => r#"impl<'a> Cast for Id<'a> {}; let f = |x| pack::write_bytes(x)"#
+    ; FuseExpect::None
+);
+
+run!(
+    pack_data_sealed_module_refuses_unfilled_app_beside_abstract,
+    refused("PackData"),
+    "/test.gx" => "mod m; let result = m::g(m::mk_user(1))",
+    "/test/m.gxi" => r#"type Id<'a> = Abstract<i64>; impl<'a> Cast for Id<'a>; trait Ctor { val f: fn(self<'a>) -> i64 }; impl Ctor for Id<'_>; val mk_user: fn(i64) -> Id<`User>; val g: fn<'c: Ctor>(['c<i64>, Id<`User>]) -> Result<bytes, `PackError(string)>"#,
+    "/test/m.gx" => r#"impl<'a> Cast for Id<'a> {}; impl Ctor for Id<'_> { let f = |_| 0 }; let mk_user = |n| Id(n); let g = |x| pack::write_bytes(x)"#
+);
+
+run!(
+    pack_data_sealed_module_refuses_unfilled_app_pair_with_distinct_args,
+    refused("PackData"),
+    "/test.gx" => "mod m; let result = m::g([1])",
+    "/test/m.gxi" => r#"trait Ctor { val f: fn(self<'a>) -> i64 }; impl Ctor for Array<'_>; val g: fn<'c: Ctor>(['c<i64>, 'c<string>]) -> Result<bytes, `PackError(string)>"#,
+    "/test/m.gx" => r#"impl Ctor for Array<'_> { let f = |_| 0 }; let g = |x| pack::write_bytes(x)"#
+);
+
+run!(
+    pack_data_sealed_module_accepts_identical_unfilled_app_pair,
+    prints("[i64:1]"),
+    "/test.gx" => "mod m; let back: Array<i64> = pack::read(m::g([1])$)$; let result = back",
+    "/test/m.gxi" => r#"trait Ctor { val f: fn(self<'a>) -> i64 }; impl Ctor for Array<'_>; val g: fn<'c: Ctor>(['c<i64>, 'c<i64>]) -> Result<bytes, `PackError(string)>"#,
+    "/test/m.gx" => r#"impl Ctor for Array<'_> { let f = |_| 0 }; let g = |x| pack::write_bytes(x)"#
+    ; FuseExpect::None
+);
+
+run!(
+    pack_data_sealed_module_refuses_unfilled_app_holding_colliding_abstracts,
+    refused("PackData"),
+    "/test.gx" => "mod m; let result = m::g([])",
+    "/test/m.gxi" => r#"type Id<'a> = Abstract<i64>; impl<'a> Cast for Id<'a>; trait Ctor { val f: fn(self<'a>) -> i64 }; impl Ctor for Array<'_>; val g: fn<'c: Ctor>('c<[Id<`User>, Id<`Order>]>) -> Result<bytes, `PackError(string)>"#,
+    "/test/m.gx" => r#"impl<'a> Cast for Id<'a> {}; impl Ctor for Array<'_> { let f = |_| 0 }; let g = |x| pack::write_bytes(x)"#
+);
+
+run!(
+    pack_data_union_dispatch_routes_non_pack_data_to_fallback_member,
+    r#"{
+    type Id<'a> = Abstract<i64>;
+    impl<'a> Cast for Id<'a> {};
+    let f = 'a: PackData, 'b: Any |x: ['a, 'b]| 1;
+    let xs: Array<[Id<`User>, Id<`Order>]> = [Id(1)];
+    (f(|z: i64| z), f(xs))
+}"#,
+    prints("[i64:1, i64:1]");
+    FuseExpect::Jit
+);
