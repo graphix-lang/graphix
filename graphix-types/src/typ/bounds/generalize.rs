@@ -952,6 +952,9 @@ impl Solving {
             // two constructors of different kinds hold one another at no
             // instance, whatever the cells under them become
             let (da, db) = (deep(&a), deep(&b));
+            if strictly_identical(&da, &db) {
+                continue;
+            }
             if kinds_apart(env, &da, &db)? {
                 return Err(placed(&made, incomparable(&da, &db, ordered)));
             }

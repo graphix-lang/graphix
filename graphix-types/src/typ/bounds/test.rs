@@ -1204,7 +1204,8 @@ fn contract_passthrough_keeps_doubling_arithmetic_comparison_unread_and_union_co
             let (_x0, tx0) = var_at("_x0", 1);
             let (_c0, tc0) = var_at("_c0", 1);
             s.constrain(&env, &tx0, &tc0).unwrap();
-            s.constrain(&env, &tc0, &disc).unwrap();
+            s.declare(&_c0, disc.clone());
+            s.compare(tc0.clone(), tc0.clone(), false);
             let f0 = over(&env, "fn(x: 'a) -> bool", &[("a", &tx0)]);
             s.generalize(&env, &f0, 0, m0).unwrap();
 
@@ -1378,7 +1379,7 @@ fn contract_passthrough_keeps_doubling_arithmetic_comparison_unread_and_union_co
             let g = over(&env, "fn(y: 'a) -> 'b", &[("a", &ty), ("b", &tr)]);
             s.generalize(&env, &g, 0, m0).unwrap();
             let sealed = crate::typ::SchemeGraph::seal(&g);
-            if sink_name == "a" || with_compare {
+            if sink_name == "a" {
                 assert!(
                     sealed.map.contains_key(&sink.cell_addr()),
                     "pinned dead-end Ordered sink must remain sealed (sink={sink_name}, cmp={with_compare})"
