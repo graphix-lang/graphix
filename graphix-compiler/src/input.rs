@@ -438,6 +438,14 @@ fn check_and_fuse_inner(
     }
     if let Err(e) = checked
         .and_then(|()| check_attribute_targets(node, ctx))
+        .and_then(|()| {
+            node::coretraits::check_core_impl_captures(
+                std::slice::from_ref(node),
+                flags,
+                false,
+                ctx,
+            )
+        })
         .and_then(|()| check_pending_names(ctx))
         .and_then(|()| check_pending_imports(ctx))
         .and_then(|()| verify(ctx, node))

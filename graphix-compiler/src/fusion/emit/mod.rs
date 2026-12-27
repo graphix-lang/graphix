@@ -60,7 +60,7 @@ pub(crate) use self::nodes::{
     emit_field_ref_node, emit_list_new_node, emit_map_new_node, emit_map_ref_node,
     emit_neg_node, emit_never_node, emit_not_node, emit_owned_value_operand_node,
     emit_ref_node, emit_seq_new_node, emit_string_interpolate_node, emit_struct_new_node,
-    emit_struct_with_node, emit_variant_new_node,
+    emit_struct_with_node, emit_three_way_cmp_node, emit_variant_new_node,
 };
 pub(crate) use self::record::{BodyRecord, ConstructSite, KernelType, NoMatchSite};
 pub(crate) use self::{scaffold::loop_body, select::emit_select_node};

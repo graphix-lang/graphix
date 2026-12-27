@@ -493,8 +493,9 @@ needs resolution; impl selection is a typecheck1 codegen decision:
 - **Constructor traits**: `TraitDef.hole` — a trait applies `self` in
   every signature or in none (mixed is an error at `deftrait`). An impl
   head has exactly one hole, as the last parameter of its outermost
-  form; a reference head (`List<'_>`) is owned by the package defining
-  the name, a builtin constructor by the trait's package only.
+  form; outside the trait's own package only `Abstract<..>` targets are
+  allowed (in the type's package or the trait's), while builtin and
+  structural constructors belong to the trait's package alone.
   `find_impl` matches constructors (`Array<'_>` structurally,
   references by name); `resolve_trait_call` decomposes the resolved
   self type instead of expanding it; a receiver that does not decompose

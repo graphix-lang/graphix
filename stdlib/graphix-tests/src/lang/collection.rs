@@ -107,27 +107,27 @@ run!(
     FuseExpect::Jit
 );
 
-// A cons list the program defines as a union typedef; `L<'_>` names the
-// constructor and `L<i64>` decomposes to it by name.
+// A cons list the program defines as an abstract recursive ADT; `L<'_>`
+// names the constructor and `L<i64>` decomposes to it by name.
 run!(
     collection_user_cons_list,
     is(Value::I64(122)),
     "/test.gx" => r#"
-        type L<'a> = [`C('a, L<'a>), `N];
-        let rec fold_l = |l: L<'a>, acc: 'b, f: fn(acc: 'b, x: 'a) -> 'b throws 'e| -> 'b throws 'e select l {
+        type L<'a> = Abstract<[`C('a, L<'a>), `N]>;
+        let rec fold_l = |l: L<'a>, acc: 'b, f: fn(acc: 'b, x: 'a) -> 'b throws 'e| -> 'b throws 'e select l.0 {
             `N => acc,
             `C(x, rest) => fold_l(rest, f(acc, x), f)
         };
-        let rec filter_map_l = |l: L<'a>, f: fn(x: 'a) -> [`Keep('b), null] throws 'e| -> L<'b> throws 'e select l {
-            `N => `N,
+        let rec filter_map_l = |l: L<'a>, f: fn(x: 'a) -> [`Keep('b), null] throws 'e| -> L<'b> throws 'e select l.0 {
+            `N => L(`N),
             `C(x, rest) => select f(x) {
                 null as _ => filter_map_l(rest, f),
-                `Keep(y) => `C(y, filter_map_l(rest, f))
+                `Keep(y) => L(`C(y, filter_map_l(rest, f)))
             }
         };
-        let rec append_l = |a: L<'a>, b: L<'a>| -> L<'a> select a { `N => b, `C(x, rest) => `C(x, append_l(rest, b)) };
-        let rec flat_map_l = |l: L<'a>, f: fn(x: 'a) -> L<'b> throws 'e| -> L<'b> throws 'e select l {
-            `N => `N,
+        let rec append_l = |a: L<'a>, b: L<'a>| -> L<'a> select a.0 { `N => b, `C(x, rest) => L(`C(x, append_l(rest, b))) };
+        let rec flat_map_l = |l: L<'a>, f: fn(x: 'a) -> L<'b> throws 'e| -> L<'b> throws 'e select l.0 {
+            `N => L(`N),
             `C(x, rest) => append_l(f(x), flat_map_l(rest, f))
         };
         impl Collection for L<'_> {
@@ -136,7 +136,7 @@ run!(
             let flat_map = |l, f| flat_map_l(l, f)
         };
         use Collection::*;
-        let l: L<i64> = `C(1, `C(2, `C(3, `N)));
+        let l: L<i64> = L(`C(1, L(`C(2, L(`C(3, L(`N)))))));
         let doubled = map(l, |x| x * 2);
         let s = fold(doubled, 0, |a, x| a + x);
         let result = s * 10 + len(filter(l, |x| x > 1))
@@ -650,21 +650,21 @@ run!(
     filter_map_keeps_with_keep,
     prints("[[i64:1, null, i64:3], [i64:1, i64:3], i64:3, i64:3, i64:2]"),
     "/test.gx" => r#"
-        type L<'a> = [`C('a, L<'a>), `N];
-        let rec fold_l = |l: L<'a>, acc: 'b, f: fn(acc: 'b, x: 'a) -> 'b throws 'e| -> 'b throws 'e select l {
+        type L<'a> = Abstract<[`C('a, L<'a>), `N]>;
+        let rec fold_l = |l: L<'a>, acc: 'b, f: fn(acc: 'b, x: 'a) -> 'b throws 'e| -> 'b throws 'e select l.0 {
             `N => acc,
             `C(x, rest) => fold_l(rest, f(acc, x), f)
         };
-        let rec filter_map_l = |l: L<'a>, f: fn(x: 'a) -> [`Keep('b), null] throws 'e| -> L<'b> throws 'e select l {
-            `N => `N,
+        let rec filter_map_l = |l: L<'a>, f: fn(x: 'a) -> [`Keep('b), null] throws 'e| -> L<'b> throws 'e select l.0 {
+            `N => L(`N),
             `C(x, rest) => select f(x) {
                 null as _ => filter_map_l(rest, f),
-                `Keep(y) => `C(y, filter_map_l(rest, f))
+                `Keep(y) => L(`C(y, filter_map_l(rest, f)))
             }
         };
-        let rec append_l = |a: L<'a>, b: L<'a>| -> L<'a> select a { `N => b, `C(x, rest) => `C(x, append_l(rest, b)) };
-        let rec flat_map_l = |l: L<'a>, f: fn(x: 'a) -> L<'b> throws 'e| -> L<'b> throws 'e select l {
-            `N => `N,
+        let rec append_l = |a: L<'a>, b: L<'a>| -> L<'a> select a.0 { `N => b, `C(x, rest) => L(`C(x, append_l(rest, b))) };
+        let rec flat_map_l = |l: L<'a>, f: fn(x: 'a) -> L<'b> throws 'e| -> L<'b> throws 'e select l.0 {
+            `N => L(`N),
             `C(x, rest) => append_l(f(x), flat_map_l(rest, f))
         };
         impl Collection for L<'_> {
@@ -673,7 +673,7 @@ run!(
             let flat_map = |l, f| flat_map_l(l, f)
         };
         let a: Array<[i64, null]> = [1, null, 3];
-        let ln: L<[i64, null]> = `C(1, `C(null, `C(3, `N)));
+        let ln: L<[i64, null]> = L(`C(1, L(`C(null, L(`C(3, L(`N)))))));
         let m: Map<string, [i64, null]> = {"a" => 1, "b" => null};
         let result = [
             cast<Any>(array::filter_map(a, |x| `Keep(x)))$,

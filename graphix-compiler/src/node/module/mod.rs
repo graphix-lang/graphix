@@ -554,6 +554,12 @@ impl Module {
                 for n in self.loaded.nodes.iter() {
                     crate::check_attribute_targets(n, ctx)?;
                 }
+                super::coretraits::check_core_impl_captures(
+                    &self.loaded.nodes,
+                    self.flags,
+                    !nodes.is_empty(),
+                    ctx,
+                )?;
                 let mut loops: LPooled<Vec<crate::analysis::TailLoops>> = LPooled::take();
                 for n in self.loaded.nodes.iter() {
                     loops.push(crate::analysis::analyze(n, ctx)?);

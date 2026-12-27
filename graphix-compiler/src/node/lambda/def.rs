@@ -364,6 +364,43 @@ impl BodyShared {
     }
 }
 
+/// Trait method requirement context (`#[pure]`/`#[sync]`) carried on a
+/// `LambdaDef` so deferred `DefAssertion` failures keep the
+/// `"method {m} of trait {T} requires ..."` wording.
+#[derive(Debug, Clone, PartialEq, Eq, netidx_derive::Pack)]
+pub struct MethodRequirement {
+    pub trait_name: ArcStr,
+    pub method_name: ArcStr,
+    /// Bit 0 = `#[pure]`, bit 1 = `#[sync]`.
+    pub kinds: u8,
+}
+
+impl MethodRequirement {
+    pub(crate) fn new(
+        trait_name: ArcStr,
+        method_name: ArcStr,
+        requires: &[ArcStr],
+    ) -> Self {
+        let mut kinds = 0u8;
+        for r in requires {
+            if r.as_str() == "pure" {
+                kinds |= 1;
+            } else if r.as_str() == "sync" {
+                kinds |= 2;
+            }
+        }
+        Self { trait_name, method_name, kinds }
+    }
+
+    pub(crate) fn matches(&self, kind: crate::DefAssertionKind) -> bool {
+        match kind {
+            crate::DefAssertionKind::Pure => self.kinds & 1 != 0,
+            crate::DefAssertionKind::Sync => self.kinds & 2 != 0,
+            _ => false,
+        }
+    }
+}
+
 pub struct LambdaDef {
     pub id: LambdaId,
     pub env: Lexical,
@@ -381,15 +418,13 @@ pub struct LambdaDef {
     pub table: SArc<DefTables>,
     /// What every compile of its body shares.
     pub shared: DefShare,
-    /// Sync/async effect and statelessness, computed by
-    /// `analysis::infer_effects`: the body's own, joined with every
-    /// instance's an analysis reached (a resolved callback's instance
-    /// joins its HOF instance's; a call through an unresolved parameter
-    /// is async), so they only degrade. Stateless: the body holds no
-    /// per-activation state (every builtin it reaches is
-    /// `Effect::Stateless` or `Effect::Io`, no `<-` targets its own
-    /// binding, every callee is stateless); a tail loop reuses one
-    /// activation only then.
+    /// Proven sync/async effect and statelessness facts: what the
+    /// definition's check proved without unresolved guesses, joined with
+    /// every analyzed instance's facts.
+    pub known_facts: Mutex<LambdaFacts>,
+    /// Conservative facts: `known_facts` joined with unresolved guesses from
+    /// the definition's check, used for uncalled definitions and callers
+    /// outside an analysis.
     pub facts: Mutex<LambdaFacts>,
     /// The function parameters its body calls that its check could not
     /// resolve.
@@ -410,6 +445,7 @@ pub struct LambdaDef {
     /// definition, so fused calls through aliases (`let h = helper; h(v)`)
     /// still record the definition's binding for debugger lookups.
     pub(crate) bind_id: OnceLock<BindId>,
+    pub(crate) trait_method: OnceLock<MethodRequirement>,
     pub captures: OnceLock<Captures>,
 }
 
@@ -482,6 +518,7 @@ impl LambdaDef {
             table,
             DefShare::new(shared),
             facts,
+            facts,
             param_calls,
             recursion,
             source,
@@ -493,6 +530,7 @@ impl LambdaDef {
     /// A source definition restored from an image: its body, spec,
     /// enclosing context, check tables and body share stay undecoded
     /// until first use.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_image(
         id: LambdaId,
         env: Lexical,
@@ -501,6 +539,7 @@ impl LambdaDef {
         typ: TypArc<FnType>,
         table: SArc<DefTables>,
         shared: DefShare,
+        known_facts: LambdaFacts,
         facts: LambdaFacts,
         param_calls: ParamCalls,
         recursion: RecursionKind,
@@ -510,6 +549,7 @@ impl LambdaDef {
         flags: BitFlags<CFlag>,
         data: DefSource,
         bind_id: Option<BindId>,
+        trait_method: Option<MethodRequirement>,
     ) -> Self {
         let origin =
             DefOrigin::Source { kind, flags, data, body_lexical: OnceLock::new() };
@@ -521,6 +561,7 @@ impl LambdaDef {
             typ,
             table,
             shared,
+            known_facts,
             facts,
             param_calls,
             recursion,
@@ -530,6 +571,9 @@ impl LambdaDef {
         );
         if let Some(bid) = bind_id {
             let _ = def.bind_id.set(bid);
+        }
+        if let Some(tm) = trait_method {
+            let _ = def.trait_method.set(tm);
         }
         def
     }
@@ -555,6 +599,7 @@ impl LambdaDef {
             Default::default(),
             Default::default(),
             LambdaFacts::ASYNC,
+            LambdaFacts::ASYNC,
             Default::default(),
             RecursionKind::NotRecursive,
             source,
@@ -563,6 +608,7 @@ impl LambdaDef {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn with(
         id: LambdaId,
         env: Lexical,
@@ -571,6 +617,7 @@ impl LambdaDef {
         typ: TypArc<FnType>,
         table: SArc<DefTables>,
         shared: DefShare,
+        known_facts: LambdaFacts,
         facts: LambdaFacts,
         param_calls: ParamCalls,
         recursion: RecursionKind,
@@ -588,6 +635,7 @@ impl LambdaDef {
             zonked_typ: OnceLock::new(),
             table,
             shared,
+            known_facts: Mutex::new(known_facts),
             facts: Mutex::new(facts),
             param_calls: Mutex::new(param_calls),
             recursion: Mutex::new(recursion),
@@ -596,6 +644,7 @@ impl LambdaDef {
             origin,
             level,
             bind_id: OnceLock::new(),
+            trait_method: OnceLock::new(),
             captures: OnceLock::new(),
         }
     }
@@ -866,8 +915,7 @@ impl LambdaDef {
     }
 
     /// Visit every type stored in this definition's `DefTable` and nested
-    /// lambdas' `DefTable`s so `settle_input` can mark decided cells settled.
-    #[cfg(debug_assertions)]
+    /// lambdas' `DefTable`s.
     pub(crate) fn for_each_table_type(&self, f: &mut dyn FnMut(&str, &Type)) {
         let Some(tables) = self.table.get() else { return };
         let imaged = DefTable::imaged(tables);
@@ -918,10 +966,25 @@ impl LambdaDef {
         }
     }
 
-    /// Degrade the facts by `facts`; they never improve.
+    /// Degrade the conservative facts by `facts`; they never improve.
     pub(crate) fn join_facts(&self, facts: LambdaFacts) {
         let mut f = self.facts.lock();
         *f = f.join(facts);
+    }
+
+    /// Degrade both proven and conservative facts by `facts`.
+    pub(crate) fn join_proven_facts(&self, facts: LambdaFacts) {
+        {
+            let mut k = self.known_facts.lock();
+            *k = k.join(facts);
+        }
+        self.join_facts(facts);
+    }
+
+    /// The effect facts of a checked default lambda literal recorded in this
+    /// definition's table.
+    pub(crate) fn default_lambda_facts(&self, id: ExprId) -> Option<LambdaFacts> {
+        self.table.get()?.table.default_lambda_facts(id)
     }
 
     /// Whether the definition is a Rust builtin's.
@@ -1039,7 +1102,7 @@ impl LambdaDef {
                 };
                 let Some(src) = data.get() else { continue };
                 let enclosing = new_enclosing.unwrap_or_else(|| src.enclosing.clone());
-                LambdaDef::of_source(
+                let rebuilt = LambdaDef::of_source(
                     inner.id,
                     inner.env.clone(),
                     inner.scope.clone(),
@@ -1047,7 +1110,7 @@ impl LambdaDef {
                     new_typ.unwrap_or_else(|| cur_sig.clone()),
                     new_table.unwrap_or_else(|| inner.table.clone()),
                     inner.shared.get().clone(),
-                    *inner.facts.lock(),
+                    *inner.known_facts.lock(),
                     inner.param_calls.lock().clone(),
                     *inner.recursion.lock(),
                     inner.source,
@@ -1056,7 +1119,15 @@ impl LambdaDef {
                     *flags,
                     src.spec.clone(),
                     enclosing,
-                )
+                );
+                rebuilt.join_facts(*inner.facts.lock());
+                if let Some(bid) = inner.bind_id.get().copied() {
+                    let _ = rebuilt.bind_id.set(bid);
+                }
+                if let Some(tm) = inner.trait_method.get().cloned() {
+                    let _ = rebuilt.trait_method.set(tm);
+                }
+                rebuilt
             };
             let wrapped = ctx.registry.lambdawrap.wrap(rebuilt);
             ctx.lambda_defs.insert(hid, wrapped);

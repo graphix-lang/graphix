@@ -756,6 +756,7 @@ fn runs_hooks(n: &Node, ctx: &CompileCtx) -> bool {
         NodeView::Gt(o) => holds(&o.lhs) || holds(&o.rhs),
         NodeView::Lte(o) => holds(&o.lhs) || holds(&o.rhs),
         NodeView::Gte(o) => holds(&o.lhs) || holds(&o.rhs),
+        NodeView::Cmp(o) => holds(&o.lhs) || holds(&o.rhs),
         NodeView::StringInterpolate(si) => si.args.iter().any(holds),
         NodeView::Map(m) => m.n.iter().step_by(2).any(holds),
         NodeView::MapRef(mr) => holds(&mr.key),
@@ -1040,6 +1041,7 @@ pub(super) fn own_access(
         | NodeView::Gt(_)
         | NodeView::Lte(_)
         | NodeView::Gte(_)
+        | NodeView::Cmp(_)
         | NodeView::And(_)
         | NodeView::Or(_)
         | NodeView::Not(_)

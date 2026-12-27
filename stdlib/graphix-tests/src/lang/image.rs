@@ -2338,3 +2338,31 @@ async fn unimaged_opaque_apply_refuses_save_with_not_imaged() -> Result<()> {
     ctx.shutdown().await;
     Ok(())
 }
+
+/// Three-way `Cmp` (`Ord::cmp`) round-trips through a program image in both
+/// fused and walked modes.
+#[tokio::test]
+async fn ord_cmp_node_image_roundtrip() -> Result<()> {
+    let program = literal!(
+        r#"{
+            type K = Abstract<i64>;
+            impl Ord for K {
+                let cmp = |a, b| Ord::cmp(b.0, a.0)
+            };
+            (Ord::cmp(K(1), K(2)), Ord::cmp(1, 2), Ord::cmp(2, 2))
+        }"#
+    );
+    for flags in [BitFlags::empty(), CFlag::FusionDisabled.into()] {
+        let (cold, mut cold_rx, image) =
+            start_cold(&program, flags, vec![], |_| {}).await?;
+        let cold_vals = first_values(&cold.rt, &mut cold_rx).await?;
+        cold.shutdown().await;
+        let (warm, mut warm_rx) = start_warm(image, flags, vec![], None, |_| {}).await?;
+        assert!(warm.rt.env_stats().await?.restored);
+        let _program = warm.rt.program().await?.expect("program restored");
+        let warm_vals = first_values(&warm.rt, &mut warm_rx).await?;
+        assert_eq!(cold_vals, warm_vals);
+        warm.shutdown().await;
+    }
+    Ok(())
+}

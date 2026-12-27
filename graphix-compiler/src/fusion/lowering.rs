@@ -653,6 +653,9 @@ pub(crate) fn meets_abstract(n: &Node, env: &Env) -> bool {
             NodeView::Gte(e) => {
                 e.lhs.typ().holds_abstract(env) || e.rhs.typ().holds_abstract(env)
             }
+            NodeView::Cmp(e) => {
+                e.lhs.typ().holds_abstract(env) || e.rhs.typ().holds_abstract(env)
+            }
             NodeView::Map(m) => {
                 m.n.chunks_exact(2).any(|kv| kv[0].typ().holds_abstract(env))
             }

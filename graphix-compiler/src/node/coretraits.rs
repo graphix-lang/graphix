@@ -8,20 +8,28 @@
 //! per key like NaN: a bottom key sorts below every real key and equal
 //! to other bottom keys.
 
-use super::genn::SynthCall;
+use super::{
+    bind::Bind,
+    genn::SynthCall,
+    lambda::LambdaDef,
+    traits::{CanonicalTarget, Impl, resolve_target},
+};
 use crate::{
-    BindId, Event, ExecCtx, Notify, Scope, TagValue, TypArc,
+    ApplyView, BindId, CFlag, CompileCtx, Event, ExecCtx, LambdaId, Node, NodeView,
+    Notify, Scope, SourcePosition, TagValue, TypArc, TypSlice,
     abstract_value::{self, CastHook, GxAbstract, ValueHookDispatch},
     branch::RtView,
     env::{Env, ImplDef},
-    expr::{Expr, ExprId},
-    typ::{AbstractId, CoreTrait, FnType, TVar, Type},
+    expr::{At, Expr, ExprId},
+    typ::{AbstractId, CoreTrait, FnType, TVar, Type, TypeDefId, strictly_identical},
 };
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use anyhow::{Result, anyhow};
 use arcstr::ArcStr;
 use compact_str::format_compact;
+use enumflags2::BitFlags;
 use netidx_value::Value;
+use nohash::{IntMap, IntSet};
 use parking_lot::Mutex;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
@@ -626,22 +634,6 @@ fn call_hook_over(
     }
     let site = &mut s.call.site;
     let run = |ctx: &mut ExecCtx<'_>| {
-        // CR claude for eric: [bug/high] A core-trait method that captures a `let`
-        // written below a use of the type finds that binding bottom in the first cycle,
-        // so the method produces nothing here and the bottom-key rule answers: `P(1) ==
-        // P(2)` is true, a map of three distinct keys holds one, `"[p]"` prints the
-        // structural form, a Cast write is an error. The comparing node does not depend
-        // on the capture, so it never runs again and the wrong answer stands, in both
-        // engines, with the check passing. A module that writes `mod table;` first and
-        // its rank table and `impl Ord` below it does this to every map literal at the
-        // top of `table`. A user trait called from the same place gets the right
-        // answer, since its call reads the capture as a late reader
-        // (design/dense_delivery.md, A fire the walk passed). Either refuse a
-        // core-trait implementation that captures a value `let` a use of the type can
-        // precede, naming the `let` to move, or have a dispatch that reads a
-        // never-valued capture record its node to run again next cycle. probe:
-        // design/review-2026-12-26/repro/c-traits-hook-capture-below-use.sh The choice
-        // is D97 in cr-discuss.md. (c-traits-01)
         let tv = site.update(ctx);
         if tv.tag().is_bottom() { None } else { Some(tv.value_cloned()) }
     };
@@ -688,16 +680,89 @@ fn warn_pair_bottom(t: CoreTrait, a: &GxAbstract, answer: impl std::fmt::Display
     );
 }
 
+/// The common abstract type for a pair of values of the same abstract id:
+/// returns `Some` when their parameter lists are mutually equivalent or lift
+/// through an uninhabited (`Bottom`) type parameter, and `None` when they
+/// are incompatible instantiations (falling back to structural semantics).
+fn common_typ(env: &Env, a: &GxAbstract, b: &GxAbstract) -> Option<Type> {
+    if a.id != b.id || a.params.len() != b.params.len() {
+        return None;
+    }
+    if a.params.is_empty() {
+        return Some(a.typ());
+    }
+    let mut params: SmallVec<[Type; 4]> = SmallVec::with_capacity(a.params.len());
+    let mut lifted = false;
+    for (pa, pb) in a.params.iter().zip(b.params.iter()) {
+        if strictly_identical(pa, pb) {
+            params.push(pa.clone());
+        } else if matches!(pa, Type::Bottom) {
+            params.push(pb.clone());
+            lifted = true;
+        } else if matches!(pb, Type::Bottom) {
+            params.push(pa.clone());
+            lifted = true;
+        } else if pa.decided_holds(env, pb).unwrap_or(false)
+            && pb.decided_holds(env, pa).unwrap_or(false)
+        {
+            params.push(pa.clone());
+        } else {
+            return None;
+        }
+    }
+    let merged = Type::Abstract { id: a.id, params: TypSlice::from_iter(params) };
+    if lifted {
+        let holds_a = merged.decided_holds(env, &a.typ()).unwrap_or(false);
+        let holds_b = merged.decided_holds(env, &b.typ()).unwrap_or(false);
+        if !holds_a || !holds_b {
+            return None;
+        }
+    }
+    Some(merged)
+}
+
+/// For a value `a` carrying a `Bottom` parameter, find `Eq` impl targets on
+/// `a.id` that hold `a.typ()`. Returns `Some(Some(t))` when a single concrete
+/// impl matches, `Some(None)` when multiple or parametric impls match (so
+/// `Eq` applies and hash falls back to type-only), or `None` when none
+/// matches.
+fn eq_target_for_bottom(env: &Env, a: &GxAbstract) -> Option<Option<Type>> {
+    if !a.params.iter().any(|p| matches!(p, Type::Bottom)) {
+        return None;
+    }
+    let at = a.typ();
+    let mut found: Option<Option<Type>> = None;
+    for (im, canonical) in impls_on(env, CoreTrait::Eq, a.id) {
+        let holds = if im.params.is_empty() {
+            canonical.decided_holds(env, &at).unwrap_or(false)
+        } else {
+            crate::typ::bounds::scoped(|| {
+                canonical.reset_tvars().decided_holds(env, &at).unwrap_or(false)
+            })
+        };
+        if !holds {
+            continue;
+        }
+        if !im.params.is_empty() {
+            return Some(None);
+        }
+        match &found {
+            None => found = Some(Some(canonical)),
+            Some(_) => return Some(None),
+        }
+    }
+    found
+}
+
 /// Run the method `m` on a pair of one abstract type instantiation
-/// (callers have already verified `id` and `params_key` match): `None` =
-/// no implementation.
+/// (`None` = no implementation or incompatible instantiations).
 fn pair(
     ctx: &mut ExecCtx<'_>,
     m: Method,
     a: &GxAbstract,
     b: &GxAbstract,
 ) -> Option<Option<Value>> {
-    let typ = a.typ();
+    let typ = common_typ(&ctx.env, a, b)?;
     call_hook(ctx, m, &typ, &[as_value(a), as_value(b)]).ran()
 }
 
@@ -711,15 +776,33 @@ fn dispatch_eq_applies(state: *mut u8, a: &GxAbstract) -> bool {
     let ctx = unsafe { lent(state) };
     let typ = a.typ();
     impl_for(&ctx.env, CoreTrait::Eq, &typ).is_some()
+        || eq_target_for_bottom(&ctx.env, a).is_some()
 }
 
 fn dispatch_cmp_applies(state: *mut u8, a: &GxAbstract) -> bool {
     // SAFETY: with_hooks lends its context exclusively to this dispatch.
     let ctx = unsafe { lent(state) };
     let typ = a.typ();
-    impl_for(&ctx.env, CoreTrait::Ord, &typ)
+    if impl_for(&ctx.env, CoreTrait::Ord, &typ)
         .and_then(|(im, _)| method_bind(&ctx.env, Method::Cmp, &im).ok().flatten())
         .is_some()
+    {
+        return true;
+    }
+    if a.params.iter().any(|p| matches!(p, Type::Bottom)) {
+        return impls_on(&ctx.env, CoreTrait::Ord, a.id).any(|(im, canonical)| {
+            method_bind(&ctx.env, Method::Cmp, &im).ok().flatten().is_some()
+                && crate::typ::bounds::scoped(|| {
+                    let target = if im.params.is_empty() {
+                        canonical
+                    } else {
+                        canonical.reset_tvars()
+                    };
+                    target.decided_holds(&ctx.env, &typ).unwrap_or(false)
+                })
+        });
+    }
+    false
 }
 
 fn dispatch_eq(state: *mut u8, a: &GxAbstract, b: &GxAbstract) -> Option<bool> {
@@ -789,9 +872,15 @@ fn dispatch_cmp(state: *mut u8, a: &GxAbstract, b: &GxAbstract) -> Option<Orderi
 fn dispatch_hash(state: *mut u8, a: &GxAbstract) -> Option<Value> {
     // SAFETY: with_hooks lent its context for this dispatch.
     let ctx = unsafe { lent(state) };
-    let part = call_hook(ctx, Method::Hash, &a.typ(), &[as_value(a)]).ran()??;
+    let typ = a.typ();
+    let dispatch_typ = if impl_for(&ctx.env, CoreTrait::Eq, &typ).is_some() {
+        typ
+    } else {
+        eq_target_for_bottom(&ctx.env, a).flatten()?
+    };
+    let part = call_hook(ctx, Method::Hash, &dispatch_typ, &[as_value(a)]).ran()??;
     Some(match abstract_value::get(&part) {
-        Some(g) if g.id == a.id && g.params_key() == a.params_key() => g.payload.clone(),
+        Some(g) if g.id == a.id => g.payload.clone(),
         _ => part,
     })
 }
@@ -847,6 +936,412 @@ fn trait_hooks_live(env: &Env, t: CoreTrait) -> bool {
         .trait_def(t.id())
         .is_some_and(|d| d.methods.iter().any(|m| m.default.is_some()));
     has_default || list.iter().any(|im| !im.methods.is_empty())
+}
+
+struct CoreCapture<'a> {
+    cap_id: BindId,
+    im: &'a Impl,
+    method: ArcStr,
+}
+
+fn typ_holds_abstract_id(t: &Type, target: AbstractId, env: &Env) -> bool {
+    fn walk(
+        t: &Type,
+        target: AbstractId,
+        env: &Env,
+        seen: &mut crate::typ::PinnedNodeSet,
+        seen_defs: &mut AHashSet<TypeDefId>,
+    ) -> bool {
+        crate::stack::ensure_sufficient(|| {
+            if !seen.visit_node(t) {
+                return false;
+            }
+            match t {
+                Type::Fn(_) => false,
+                Type::Abstract { id, params } => {
+                    *id == target
+                        || params.iter().any(|p| walk(p, target, env, seen, seen_defs))
+                }
+                Type::TVar(tv) => {
+                    tv.binding().is_some_and(|b| walk(&b, target, env, seen, seen_defs))
+                }
+                Type::Settled(s) => walk(&s.typ, target, env, seen, seen_defs),
+                Type::Ref(tr) => {
+                    if tr.params.iter().any(|p| walk(p, target, env, seen, seen_defs)) {
+                        return true;
+                    }
+                    let Some((def_key, expanded)) = t.lookup_ref_probe(env) else {
+                        return false;
+                    };
+                    if !seen_defs.insert(def_key) {
+                        return false;
+                    }
+                    let hit = walk(&expanded, target, env, seen, seen_defs);
+                    seen_defs.remove(&def_key);
+                    hit
+                }
+                t => {
+                    let mut hit = false;
+                    t.for_each_child(&mut |c| {
+                        if !hit {
+                            hit = walk(c, target, env, seen, seen_defs);
+                        }
+                    });
+                    hit
+                }
+            }
+        })
+    }
+    let mut seen = crate::typ::PinnedNodeSet::new();
+    let mut seen_defs: LPooled<AHashSet<TypeDefId>> = LPooled::take();
+    walk(t, target, env, &mut seen, &mut seen_defs)
+}
+
+fn static_lambda_def<'a>(ctx: &'a CompileCtx, id: BindId) -> Option<&'a LambdaDef> {
+    if ctx.var_written(id) {
+        return None;
+    }
+    ctx.bind_to_lambda.get(&id).and_then(|v| v.downcast_ref::<LambdaDef>()).or_else(
+        || {
+            ctx.fn_forward_resolutions
+                .get(&id)
+                .and_then(|lid| ctx.lambda_defs.get(lid))
+                .and_then(|v| v.downcast_ref::<LambdaDef>())
+        },
+    )
+}
+
+fn def_uses_abstract(
+    def: &LambdaDef,
+    target: AbstractId,
+    ctx: &CompileCtx,
+    seen: &mut IntSet<LambdaId>,
+) -> bool {
+    if !seen.insert(def.id) {
+        return false;
+    }
+    let mut hit = false;
+    def.for_each_table_type(&mut |_, t| {
+        if !hit && typ_holds_abstract_id(t, target, &ctx.env) {
+            hit = true;
+        }
+    });
+    if hit {
+        return true;
+    }
+    let mut callees: SmallVec<[&LambdaDef; 4]> = SmallVec::new();
+    def.captured_ids(&mut |cap| {
+        if let Some(d) = static_lambda_def(ctx, cap) {
+            callees.push(d);
+        }
+    });
+    callees.into_iter().any(|d| def_uses_abstract(d, target, ctx, seen))
+}
+
+fn expr_uses_abstract_fn(n: &Node, target: AbstractId, ctx: &CompileCtx) -> bool {
+    let mut hit = false;
+    crate::fusion::for_each_node(n, &mut |sub| {
+        if hit {
+            return;
+        }
+        let def = match sub.view() {
+            NodeView::Lambda(l) => l.def_value().downcast_ref::<LambdaDef>(),
+            NodeView::Ref(r) => static_lambda_def(ctx, r.id),
+            _ => None,
+        };
+        if let Some(d) = def {
+            let mut seen: LPooled<IntSet<LambdaId>> = LPooled::take();
+            if def_uses_abstract(d, target, ctx, &mut seen) {
+                hit = true;
+            }
+        }
+    });
+    hit
+}
+
+fn collect_value_captures(
+    start: &LambdaDef,
+    defined_binds: &IntMap<BindId, &Bind>,
+    ctx: &CompileCtx,
+    out: &mut Vec<BindId>,
+) {
+    let mut seen_defs: LPooled<IntSet<LambdaId>> = LPooled::take();
+    let mut seen_binds: LPooled<IntSet<BindId>> = LPooled::take();
+    let mut def_work: LPooled<Vec<&LambdaDef>> = LPooled::take();
+    let mut bind_work: LPooled<Vec<BindId>> = LPooled::take();
+    if seen_defs.insert(start.id) {
+        def_work.push(start);
+    }
+    while !def_work.is_empty() || !bind_work.is_empty() {
+        while let Some(def) = def_work.pop() {
+            def.captured_ids(&mut |cap| {
+                if ctx.builtin_bindings.contains_key(&cap) {
+                    return;
+                }
+                if let Some(callee) = static_lambda_def(ctx, cap) {
+                    if seen_defs.insert(callee.id) {
+                        def_work.push(callee);
+                    }
+                    return;
+                }
+                if defined_binds.contains_key(&cap) && seen_binds.insert(cap) {
+                    out.push(cap);
+                    bind_work.push(cap);
+                }
+            });
+        }
+        while let Some(bid) = bind_work.pop() {
+            let Some(bnode) = defined_binds.get(&bid) else { continue };
+            crate::fusion::for_each_node(&bnode.node, &mut |n| match n.view() {
+                NodeView::Ref(r) => {
+                    if ctx.builtin_bindings.contains_key(&r.id) {
+                        return;
+                    }
+                    if let Some(callee) = static_lambda_def(ctx, r.id) {
+                        if seen_defs.insert(callee.id) {
+                            def_work.push(callee);
+                        }
+                    } else if defined_binds.contains_key(&r.id) && seen_binds.insert(r.id)
+                    {
+                        out.push(r.id);
+                        bind_work.push(r.id);
+                    }
+                }
+                NodeView::Lambda(l) => {
+                    if let Some(d) = l.def_value().downcast_ref::<LambdaDef>()
+                        && seen_defs.insert(d.id)
+                    {
+                        def_work.push(d);
+                    }
+                }
+                _ => (),
+            });
+        }
+    }
+}
+
+/// Verify two invariants on core-trait (`Eq`/`Ord`/`Display`/`Cast`) impls
+/// across `roots`:
+/// 1. Refuse a core-trait impl method that captures a value `let` evaluated
+///    after a use of its type in the same compilation unit, naming the `let`
+///    to move up.
+/// 2. Warn when a late `impl Ord` arrives in a later input than its type's
+///    declaration, or when a dynamic module reload re-registers a
+///    `sig`-declared `Ord`, since maps already keyed by the type keep their
+///    old order and must be rebuilt.
+pub(crate) fn check_core_impl_captures(
+    roots: &[Node],
+    flags: BitFlags<CFlag>,
+    reloading: bool,
+    ctx: &CompileCtx,
+) -> Result<()> {
+    let mut declared_abstracts: LPooled<IntSet<AbstractId>> = LPooled::take();
+    let mut defined_binds: LPooled<IntMap<BindId, &Bind>> = LPooled::take();
+    let mut core_impls: LPooled<Vec<&Impl>> = LPooled::take();
+
+    fn collect<'a>(
+        n: &'a Node,
+        ctx: &CompileCtx,
+        declared: &mut IntSet<AbstractId>,
+        binds: &mut IntMap<BindId, &'a Bind>,
+        impls: &mut Vec<&'a Impl>,
+    ) {
+        crate::stack::ensure_sufficient(|| match n.view() {
+            NodeView::TypeDef(td) => {
+                if let Some(def) = ctx
+                    .env
+                    .lexical
+                    .typedefs
+                    .get(&td.scope)
+                    .and_then(|m| m.get(td.name.as_str()))
+                    && let Type::Abstract { id, .. } = def.typ()
+                {
+                    declared.insert(*id);
+                }
+            }
+            NodeView::Bind(b) => {
+                b.pattern.ids(&mut |id| {
+                    binds.insert(id, b);
+                });
+                if !matches!(b.node.view(), NodeView::Lambda(_)) {
+                    collect(&b.node, ctx, declared, binds, impls);
+                }
+            }
+            NodeView::Impl(im) => {
+                if CoreTrait::of_id(im.def.trait_id).is_some() {
+                    impls.push(im);
+                }
+            }
+            NodeView::Lambda(_) | NodeView::Constant(_) | NodeView::Nop(_) => (),
+            _ => n.for_each_child(&mut |c| collect(c, ctx, declared, binds, impls)),
+        });
+    }
+
+    for r in roots {
+        collect(r, ctx, &mut declared_abstracts, &mut defined_binds, &mut core_impls);
+    }
+    if core_impls.is_empty() {
+        return Ok(());
+    }
+
+    let mut by_target: LPooled<AHashMap<AbstractId, SmallVec<[CoreCapture<'_>; 4]>>> =
+        LPooled::take();
+    let mut caps: LPooled<Vec<BindId>> = LPooled::take();
+    for &im in core_impls.iter() {
+        let Ok(CanonicalTarget { typ: Type::Abstract { id: target_id, .. }, .. }) =
+            resolve_target(&ctx.env, &im.def.target)
+        else {
+            continue;
+        };
+        if CoreTrait::of_id(im.def.trait_id) == Some(CoreTrait::Ord) {
+            let late_input =
+                im.fulfils.is_none() && !declared_abstracts.contains(&target_id);
+            let reloaded_sig = reloading && im.def.load.is_some() && im.fulfils.is_some();
+            if late_input || reloaded_sig {
+                let (pos, end) = (im.spec.pos, im.spec.end.0);
+                ctx.env.warn(
+                    flags,
+                    &im.spec,
+                    pos,
+                    end,
+                    format_compact!(
+                        "impl Ord for {}: maps already keyed by {} keep their previous \
+                         order and must be rebuilt to use this implementation",
+                        im.def.target,
+                        im.def.target
+                    ),
+                )?;
+            }
+        }
+        for (mname, mbind) in im.def.methods.iter() {
+            let Some(def) = static_lambda_def(ctx, *mbind) else { continue };
+            caps.clear();
+            collect_value_captures(def, &defined_binds, ctx, &mut caps);
+            if caps.is_empty() {
+                continue;
+            }
+            let entry = by_target.entry(target_id).or_default();
+            for &cap_id in caps.iter() {
+                if !entry.iter().any(|c| c.cap_id == cap_id && std::ptr::eq(c.im, im)) {
+                    entry.push(CoreCapture {
+                        cap_id,
+                        im,
+                        method: ArcStr::from(mname.as_str()),
+                    });
+                }
+            }
+        }
+    }
+    if by_target.is_empty() {
+        return Ok(());
+    }
+
+    let mut bound: LPooled<IntSet<BindId>> = LPooled::take();
+    fn walk_order<'a>(
+        n: &'a Node,
+        ctx: &CompileCtx,
+        by_target: &AHashMap<AbstractId, SmallVec<[CoreCapture<'a>; 4]>>,
+        bound: &mut IntSet<BindId>,
+    ) -> Result<()> {
+        crate::stack::ensure_sufficient(|| match n.view() {
+            NodeView::Bind(b) => {
+                if !matches!(b.node.view(), NodeView::Lambda(_)) {
+                    walk_order(&b.node, ctx, by_target, bound)?;
+                }
+                b.pattern.ids(&mut |id| {
+                    bound.insert(id);
+                });
+                Ok(())
+            }
+            NodeView::Lambda(_)
+            | NodeView::Impl(_)
+            | NodeView::TypeDef(_)
+            | NodeView::Constant(_)
+            | NodeView::Nop(_) => Ok(()),
+            NodeView::Block(_) | NodeView::Module(_) | NodeView::ExplicitParens(_) => {
+                let mut res = Ok(());
+                n.for_each_child(&mut |c| {
+                    if res.is_ok() {
+                        res = walk_order(c, ctx, by_target, bound);
+                    }
+                });
+                res
+            }
+            _ => {
+                for (&target_id, caps) in by_target.iter() {
+                    let Some(pending) = caps.iter().find(|c| !bound.contains(&c.cap_id))
+                    else {
+                        continue;
+                    };
+                    let direct_use = typ_holds_abstract_id(n.typ(), target_id, &ctx.env)
+                        || matches!(
+                            n.view(),
+                            NodeView::TypeCast(tc)
+                                if typ_holds_abstract_id(&tc.target, target_id, &ctx.env)
+                        );
+                    let call_use = !direct_use
+                        && match n.view() {
+                            NodeView::CallSite(cs) => {
+                                let resolved = cs
+                                    .static_target()
+                                    .and_then(|t| ctx.lambda_defs.get(&t.definition))
+                                    .and_then(|v| v.downcast_ref::<LambdaDef>())
+                                    .or_else(|| match cs.resolved_apply() {
+                                        Some(ApplyView::Lambda(g)) => ctx
+                                            .lambda_defs
+                                            .get(&g.id())
+                                            .and_then(|v| v.downcast_ref::<LambdaDef>()),
+                                        _ => None,
+                                    });
+                                resolved.is_some_and(|d| {
+                                    let mut seen: LPooled<IntSet<LambdaId>> =
+                                        LPooled::take();
+                                    def_uses_abstract(d, target_id, ctx, &mut seen)
+                                }) || expr_uses_abstract_fn(cs.fnode(), target_id, ctx)
+                                    || cs.args.values().any(|a| {
+                                        a.node.as_ref().is_some_and(|an| {
+                                            expr_uses_abstract_fn(an, target_id, ctx)
+                                        })
+                                    })
+                            }
+                            _ => false,
+                        };
+                    if direct_use || call_use {
+                        let (bname, bpos) = ctx
+                            .env
+                            .by_id
+                            .get(&pending.cap_id)
+                            .map(|b| (b.name.as_str(), b.pos))
+                            .unwrap_or(("?", SourcePosition::default()));
+                        return Err(anyhow!(
+                            "impl {} for {}: method {} captures `{bname}` (declared at \
+                             {bpos}), which is evaluated after `{}` is used at {} (`{}`); \
+                             move `let {bname}` above the use",
+                            pending.im.trait_def.name,
+                            pending.im.def.target,
+                            pending.method,
+                            pending.im.def.target,
+                            n.spec().pos,
+                            n.spec(),
+                        )
+                        .at(&pending.im.spec));
+                    }
+                }
+                let mut res = Ok(());
+                n.for_each_child(&mut |c| {
+                    if res.is_ok() {
+                        res = walk_order(c, ctx, by_target, bound);
+                    }
+                });
+                res
+            }
+        })
+    }
+
+    for r in roots {
+        walk_order(r, ctx, &by_target, &mut bound)?;
+    }
+    Ok(())
 }
 
 /// Can any core-trait hook fire, including an empty `Cast` impl that

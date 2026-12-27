@@ -369,6 +369,7 @@ pub enum NodeView<'a> {
     Gt(&'a node::op::Gt),
     Lte(&'a node::op::Lte),
     Gte(&'a node::op::Gte),
+    Cmp(&'a node::op::Cmp),
     And(&'a node::op::And),
     Or(&'a node::op::Or),
     Not(&'a node::op::Unary),

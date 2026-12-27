@@ -114,7 +114,12 @@ host data structures across reloads expecting custom `Eq`, `Ord`, `Display`, or
 `Cast` behavior to persist. A type declared in `sig` (`type T;`) is one type
 across reloads: the first load that defines it fixes its representation, and
 its values compare, sort, print, and cast through the `sig`-declared core
-implementations of the current load.
+implementations of the current load. Implementing a core trait (`Eq`, `Ord`,
+`Display`, or `Cast`) for a `sig`-declared type without declaring that `impl`
+in `sig` is refused at load time. If a reload changes a `sig`-declared `Ord`,
+maps already built and keyed by that type retain the order from when they were
+built and must be rebuilt (for example via `map::from_array(map::to_array(m))`)
+before lookups will find their keys under the new order.
 
 ## What a Loaded Module Can See
 

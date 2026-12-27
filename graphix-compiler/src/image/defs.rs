@@ -229,6 +229,7 @@ pub(crate) fn def_encode(
         zonked_typ: _,
         table,
         shared,
+        known_facts,
         facts,
         param_calls,
         recursion,
@@ -237,6 +238,7 @@ pub(crate) fn def_encode(
         origin,
         level,
         bind_id,
+        trait_method,
         captures: _,
         ..
     } = def;
@@ -257,6 +259,7 @@ pub(crate) fn def_encode(
     scope_encode(scope, buf)?;
     argspec.encode(buf)?;
     typ.encode(buf)?;
+    known_facts.lock().encode(buf)?;
     facts.lock().encode(buf)?;
     param_calls.lock().encode(buf)?;
     recursion.lock().encode(buf)?;
@@ -266,6 +269,7 @@ pub(crate) fn def_encode(
     flags_encode(*flags, buf)?;
     source_data_encode(data, buf)?;
     bind_id.get().copied().encode(buf)?;
+    trait_method.get().cloned().encode(buf)?;
     tables_encode(imaged_table.as_ref().map(|(t, i)| (*t, i)), buf)?;
     body_share_encode(shared.get(), buf)
 }
@@ -280,6 +284,7 @@ pub(crate) fn def_decode(
     let scope = scope_decode(buf)?;
     let argspec: Arc<[Arg]> = Pack::decode(buf)?;
     let typ: crate::TypArc<FnType> = Pack::decode(buf)?;
+    let known_facts = LambdaFacts::decode(buf)?;
     let facts = LambdaFacts::decode(buf)?;
     let param_calls = super::super::node::lambda::ParamCalls::decode(buf)?;
     let recursion = Pack::decode(buf)?;
@@ -289,6 +294,7 @@ pub(crate) fn def_decode(
     let flags = flags_decode(buf)?;
     let data = source_decode(buf)?;
     let bind_id = Pack::decode(buf)?;
+    let trait_method = Pack::decode(buf)?;
     let table = std::sync::Arc::new(tables_decode(buf)?);
     let shared = share_decode(buf)?;
     ctx.wrap_lambda(LambdaDef::from_image(
@@ -299,6 +305,7 @@ pub(crate) fn def_decode(
         typ,
         table,
         shared,
+        known_facts,
         facts,
         param_calls,
         recursion,
@@ -308,6 +315,7 @@ pub(crate) fn def_decode(
         flags,
         data,
         bind_id,
+        trait_method,
     ));
     Ok(id)
 }
