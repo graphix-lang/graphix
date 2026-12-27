@@ -345,7 +345,7 @@ async fn queue_twins_hold_and_settle() {
 #[tokio::test(flavor = "multi_thread")]
 async fn on_twins_hold_and_settle() {
     use generate::on_twin::{Fault, gen_on_twin, gen_on_twin_faulty};
-    const N: usize = 24;
+    const N: usize = 32;
     let t = Duration::from_secs(120);
     let mut rng = mutate::Rng::new(47);
     for _ in 0..N {

@@ -6,8 +6,8 @@ use super::{
     is_function, lambda_sampling, let_bind, let_mut_bind, let_pat, never, note_lowered,
     pat_lit, reads_name, r#ref, ref_key, refuse_in_seq, refuse_rec,
     rewrite::{
-        Issue, LocalScope, Names, Redirect, Resolve, Rewrite, fn_names, issue_expr,
-        redirect, rewrite, rewrite_target, rewrite_with, scope,
+        EntryBase, Issue, LocalScope, Names, Redirect, Resolve, Rewrite, fn_names,
+        issue_expr, redirect, rewrite, rewrite_target, rewrite_with, scope,
     },
     sample, select, simple_name, strip_live, written_cell,
 };
@@ -588,65 +588,32 @@ impl<'a> Machine<'a> {
     /// step's `sink` writes through are read at its entry too, and so are a
     /// `seqq`'s capture cells, whose variables a callee's write makes live.
     fn snapshot(&mut self, e: &Expr, sink: &[Write], visible: &Names) -> Snapshot {
-        let mut vars: LPooled<IndexMap<ArcStr, Expr>> = LPooled::take();
+        let mut vars: LPooled<IndexMap<ArcStr, (Expr, EntryBase)>> = LPooled::take();
         let (env, scope_path, captures) = (self.env, self.scope_path, self.captures);
         let mut read = |name: &ModPath, at: &Expr, pos: SourcePosition| {
             let key = ref_key(name);
             if vars.contains_key(key) {
                 return;
             }
-            let outer = match redirect(name, visible) {
-                // CR claude for claude: [bug/medium] The name a `seq let mut` binds is
-                // a `Redirect::Cell`, so it is not snapshotted here and a step reads it
-                // live. `seq let mut c = t { let f = |k| k + c; c <- c + 100; f(0) }`
-                // started with 3 answers 103, while `seqq let mut c = t` and `seq t {
-                // let mut c = t; .. }` with the same body answer 3. If the cell is lent
-                // out by `&mut c` and written elsewhere, `until c > 50` completes,
-                // though the check warns it can never change after the step is entered.
-                // The rule is that every variable a step's text reads, inside its
-                // lambdas too, is taken at the step's entry. Snapshot a mutable trigger
-                // cell as a step's own `let mut` is. Counting it as outer is not
-                // enough: the snapshot's read must name the cell, and the
-                // `Redirect::Entry` put in the map replaces the `Redirect::Cell` that
-                // `rewrite_target` and the `ByRef` rewrite use to send a write or a
-                // `&mut` to the cell. A `with` clause's error name is a
-                // `Redirect::Cell` too. Pin the three spellings side by side. probe:
-                // design/review-2026-12-26/repro/x-seq-sampling-let-mut-trigger-live.gx
-                // (x-seq-sampling-02)
-                Some(Redirect::Local(_)) => true,
-                // CR claude for claude: [bug/high] A run's trigger value
-                // (`Redirect::Cell` of a `seq let`, `Redirect::Snapshot` of a bare `seq
-                // go`) and the error a `with(e)` binds are left out of the step's entry
-                // snapshot, so only the first step to read one, and any step entered in
-                // that same cycle, sees it fire. In a later step `cur <- id` in a
-                // select arm never writes, though `n <- 5` beside it does, and `id ~ r`
-                // never fires, so the run stalls for good. The same body works under
-                // `seqq`, with `let id = i` as the first step, or with an outer
-                // variable in place of `id`. seq_blocks.md section 5 says every
-                // variable the seq's text reads is sampled at the step's entry. Take
-                // the reads of these cells into the snapshot as those of a completed
-                // `let` (`Redirect::Local`) are. Mapping the name to `Redirect::Entry`
-                // alone is not enough: a write, a `&`, a call's function, a `live` and
-                // a nested seq drop an `Entry` and fall back to the source name, which
-                // is right for a `let` but unbound for a `seq let` or `with(e)` name
-                // and the live variable for a bare trigger, so those uses must still
-                // reach the cell. Pin `cur <- id` in an arm and `id ~ r` after a step
-                // that read `id`, for each trigger form and for `with(e)`, beside a
-                // nested seq that reads `id`. probe:
-                // design/review-2026-12-26/repro/x-engine-seq-errors-trigger-stale-in-later-step.gx
-                // (x-engine-seq-errors-01)
-                Some(_) => false,
-                None => {
-                    captures.contains(key)
-                        || matches!(env.lookup_bind(scope_path, name),
-                        Ok(Some((_, bind))) if !is_function(env, bind))
+            let source = match redirect(name, visible) {
+                Some(Redirect::Local(_)) => Some((name.clone(), EntryBase::Source)),
+                Some(Redirect::Cell(c)) => {
+                    Some((ModPath::from([c.as_str()]), EntryBase::Cell(c.clone())))
                 }
+                Some(Redirect::Snapshot(c)) => {
+                    Some((ModPath::from([c.as_str()]), EntryBase::Snapshot(c.clone())))
+                }
+                Some(_) => None,
+                None => (captures.contains(key)
+                    || matches!(env.lookup_bind(scope_path, name),
+                        Ok(Some((_, bind))) if !is_function(env, bind)))
+                .then(|| (name.clone(), EntryBase::Source)),
             };
-            if outer {
+            if let Some((read_name, base)) = source {
                 let mut read = at.clone();
                 read.pos = pos;
-                read.kind = ExprKind::Ref { name: name.clone() };
-                vars.insert(ArcStr::from(key), read);
+                read.kind = ExprKind::Ref { name: read_name };
+                vars.insert(ArcStr::from(key), (read, base));
             }
         };
         captured(e, false, &mut |r| {
@@ -669,9 +636,9 @@ impl<'a> Machine<'a> {
         let id = self.id;
         let mut map = scope(visible);
         let mut reads: LPooled<Vec<(ArcStr, Expr)>> = LPooled::take();
-        for (i, (k, read)) in vars.drain(..).enumerate() {
+        for (i, (k, (read, base))) in vars.drain(..).enumerate() {
             let c = written_cell(&format_compact!("{ENTRY_SNAPSHOT}{id}_{n}_{i}"), &k);
-            map.insert(k, Redirect::Entry(c.clone()));
+            map.insert(k, Redirect::Entry(c.clone(), base));
             reads.push((c, read));
         }
         Snapshot { map, reads, n, pos: e.pos }

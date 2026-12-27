@@ -3,9 +3,11 @@
 //! the event fires, a constant acts once an event, and nothing is paid
 //! late.
 
+use arcstr::ArcStr;
+use graphix_compiler::CFlag;
 use graphix_package_core::{
     run,
-    testing::{prints, refused},
+    testing::{Mode, TestCtx, config, prints, refused},
 };
 
 /// A clock of eight steps and an event `k` at steps 2, 5 and 7.
@@ -559,3 +561,210 @@ run!(
 }"#,
     prints("[[i64:-1, i64:-1], [i64:40, i64:40], [i64:80, i64:80]]")
 );
+
+// Lambdas called synchronously inside an `on` block clock derefs of their own
+// parameters and local aliases to the block's event.
+run!(
+    on_called_lambda_param_deref_is_clocked,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 10 => n + 1, _ => never() };
+    let mut name = "n0";
+    let mut email = "e0";
+    name <- select step { 4 => "n1", 7 => "n2", _ => never() };
+    let v = step * 10;
+    let r = &v;
+    let refs = [&v];
+    let fields = [&name, &email];
+    let save = select step { 2 => step, _ => never() };
+    let mut saved = [];
+    let mut one = "";
+    let mut mapped_local = [];
+    let mut folded = 0;
+    let mut aliased = 0;
+    let mut nested = [];
+    let mut imm = "";
+    on save { saved <- array::map(fields, |f| *f) };
+    on save { let get = |p: &string| *p; one <- get(&name) };
+    on save { let get = |p: &string| *p; mapped_local <- array::map(fields, get) };
+    on save { folded <- array::fold(refs, 0, |acc, p| acc + *p) };
+    on save { aliased <- array::fold([1], 0, |acc, _| { let q = r; acc + *q }) };
+    on save { nested <- array::map([fields], |row| array::map(row, |f| *f)) };
+    on save { imm <- (|p: &string| *p)(&name) };
+    let writes = (
+        count(saved),
+        count(one),
+        count(mapped_local),
+        count(folded),
+        count(aliased),
+        count(nested),
+        count(imm)
+    );
+    select step {
+        9 => (saved, one, mapped_local, folded, aliased, nested, imm, writes),
+        _ => never()
+    }
+}"#,
+    prints(
+        r#"[["n0", "e0"], "n0", ["n0", "e0"], i64:20, i64:20, [["n0", "e0"]], "n0", [i64:2, i64:2, i64:2, i64:2, i64:2, i64:2, i64:2]]"#
+    )
+);
+
+// Escaping lambdas (returned, written via `<-`, stored in structs or widgets,
+// passed by label, or local lambdas that escape) leave parameter derefs live so
+// calls between events read their argument live.
+run!(
+    on_escaping_lambda_param_deref_stays_live,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 10 => n + 1, _ => never() };
+    let mut name = "n0";
+    name <- select step { 4 => "n1", 7 => "n2", _ => never() };
+    let save = select step { 2 => step, _ => never() };
+    let ret_cb = on save { |r: &string| *r };
+    let mut conn_cb: fn(&string) -> string = |_| "";
+    on save { conn_cb <- |r: &string| *r };
+    let mut box_cb: { get: fn(&string) -> string } = { get: |_| "" };
+    on save { box_cb <- { get: |r: &string| *r } };
+    let mut esc_local: fn(&string) -> string = |_| "";
+    on save { let get = |r: &string| *r; let _ = get(&name); esc_local <- get };
+    let mut esc_chain: fn(&string) -> string = |_| "";
+    on save {
+        let a = |r: &string| *r;
+        let b = |r: &string| a(r);
+        esc_chain <- b
+    };
+    let mk_widget = |#on_click: fn(&string) -> string| { on_click };
+    let mut widget: { on_click: fn(&string) -> string } = { on_click: |_| "" };
+    on save { widget <- mk_widget(#on_click: |r: &string| *r) };
+    let mk_unann = |on_click: fn(&string) -> string| { on_click };
+    let mut w_unann: { on_click: fn(&string) -> string } = { on_click: |_| "" };
+    on save { w_unann <- mk_unann(|r: &string| *r) };
+    let mk_poly = |f| { cb: f };
+    let mut w_poly: { cb: fn(&string) -> string } = { cb: |_| "" };
+    on save { w_poly <- mk_poly(|r: &string| *r) };
+    let id = |x| x;
+    let mut id_cb: fn(&string) -> string = |_| "";
+    let mut once_cb: fn(&string) -> string = |_| "";
+    on save { id_cb <- id(|r: &string| *r); once_cb <- once(|r: &string| *r) };
+    let mut loc_box: { cb: fn(&string) -> string } = { cb: |_| "" };
+    let mut loc_wrap: fn(&string) -> string = |_| "";
+    on save {
+        let mk = |f: fn(&string) -> string| { cb: f };
+        loc_box <- mk(|r: &string| *r);
+        let wrap = |f: fn(&string) -> string| |r: &string| f(r);
+        loc_wrap <- wrap(|r: &string| *r)
+    };
+    let factory = { mk: |f: fn(&string) -> string| { cb: f } };
+    let mut field_box: { cb: fn(&string) -> string } = { cb: |_| "" };
+    let mut inline_cb: fn(&string) -> string = |_| "";
+    on save {
+        field_box <- (factory.mk)(|r: &string| *r);
+        inline_cb <- (|f: fn(&string) -> string| f)(|r: &string| *r)
+    };
+    type W = Abstract<fn(&string) -> string>;
+    let mk_w = |f: fn(&string) -> string| -> W W(f);
+    let mut w_abs: W = W(|_| "");
+    on save { w_abs <- mk_w(|r: &string| *r) };
+    let mut map_cb: fn(Array<&string>) -> Array<string> = |_| [];
+    on save { map_cb <- |fs: Array<&string>| array::map(fs, |f| *f) };
+    let fields = [&name];
+    let probe = |s: i64| (
+        s ~! ret_cb(&name),
+        s ~! conn_cb(&name),
+        s ~! (box_cb.get)(&name),
+        s ~! esc_local(&name),
+        s ~! esc_chain(&name),
+        s ~! (widget.on_click)(&name),
+        s ~! (w_unann.on_click)(&name),
+        s ~! (w_poly.cb)(&name),
+        s ~! id_cb(&name),
+        s ~! once_cb(&name),
+        s ~! (loc_box.cb)(&name),
+        s ~! loc_wrap(&name),
+        s ~! (field_box.cb)(&name),
+        s ~! inline_cb(&name),
+        s ~! (w_abs.0)(&name),
+        s ~! map_cb(fields)
+    );
+    let mut at5 = never();
+    at5 <- select step { 5 => probe(step), _ => never() };
+    let mut at8 = never();
+    at8 <- select step { 8 => probe(step), _ => never() };
+    (at5, at8)
+}"#,
+    prints(
+        r#"[["n1", "n1", "n1", "n1", "n1", "n1", "n1", "n1", "n1", "n1", "n1", "n1", "n1", "n1", "n1", ["n1"]], ["n2", "n2", "n2", "n2", "n2", "n2", "n2", "n2", "n2", "n2", "n2", "n2", "n2", "n2", "n2", ["n2"]]]"#
+    )
+);
+
+// An `on` block holds its own event value like every other captured variable:
+// it stands while the event is bottom and wakes to the last event the block ran
+// at after sleeping through another.
+run!(
+    on_event_value_is_latched_between_events_and_across_sleep,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 10 => n + 1, _ => never() };
+    let row = select step { 2 | 6 => step, _ => never() };
+    let title_let = on let r = row { "row [r]" };
+    let title_bare = on row { "bare [row]" };
+    let mut cb: fn(i64) -> i64 = |_| 0;
+    on let r = row { cb <- |u: i64| u ~ r };
+    let mut last = never<i64>();
+    last <- row;
+    let up = select step { 4 | 5 | 6 | 7 => false, _ => true };
+    let pair_let = select up { true => on let r = last { (r, step) }, false => (0, 0) };
+    let pair_bare = select up { true => on last { (last, step) }, false => (0, 0) };
+    let mut at4 = never();
+    at4 <- select step { s@ 4 => (s ~! title_let, s ~! title_bare, cb(s)), _ => never() };
+    let mut at8 = never();
+    at8 <- select step { s@ 8 => (s ~! pair_let, s ~! pair_bare), _ => never() };
+    (at4, at8)
+}"#,
+    prints(r#"[["row 2", "bare 2", i64:2], [[i64:2, i64:3], [i64:2, i64:3]]]"#)
+);
+
+async fn triggerless_seq_in_on_warns(mode: Mode) -> anyhow::Result<()> {
+    let (tx, _rx) = tokio::sync::mpsc::channel(32);
+    let flags = mode.flags() | CFlag::WarningsAreErrors;
+    let ctx = TestCtx::start(
+        config(tx, &crate::TEST_REGISTER, vec![], |ctx| {
+            ctx.control.set_par_mode(mode.par())
+        })?
+        .flags(flags),
+    )
+    .await?;
+    for ok in [
+        "{ let click = 1; on click { seq click { 1 } } }",
+        "{ let click = 1; on let ev = click { seq ev { 1 } } }",
+        "{ let click = 1; on click { seqq click { 1 } } }",
+    ] {
+        ctx.rt
+            .compile(ArcStr::from(ok))
+            .await
+            .map_err(|e| anyhow::anyhow!("{ok}: {e:#}"))?;
+    }
+    for (bad, needle) in [
+        ("{ let click = 1; on click { seq { 1 } } }", "write `seq click { .. }`"),
+        ("{ let click = 1; on click { seq 1 { 1 } } }", "write `seq click { .. }`"),
+        ("{ let click = 1; on click { seqq { 1 } } }", "write `seqq click { .. }`"),
+        ("{ let click = 1; on let ev = click { seq { 1 } } }", "write `seq ev { .. }`"),
+        (
+            "{ let click = 1; on click { select (seq { 1 }) { 1 => 2, _ => 3 } } }",
+            "write `seq click { .. }`",
+        ),
+        (
+            "{ let click = 1; on click { select click { n if (seq { true }) => n, _ => 0 } } }",
+            "write `seq click { .. }`",
+        ),
+    ] {
+        let err = ctx.rt.compile(ArcStr::from(bad)).await.expect_err(bad);
+        let msg = format!("{err:#}");
+        assert!(msg.contains(needle), "{bad}: {msg}");
+    }
+    ctx.shutdown().await;
+    Ok(())
+}
+
+modes!(triggerless_seq_in_on_warns);

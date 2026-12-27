@@ -23,7 +23,7 @@ use crate::{
     cost::ForkSite,
     env::{KeptView, LoadToken},
     explain::{self, Because, Explain, Note, Reached},
-    expr::{ApplyExpr, At, Expr, ExprId, ExprKind},
+    expr::{ApplyExpr, At, Expr, ExprId, ExprKind, ModPath},
     fusion::{
         self,
         emit::{
@@ -42,7 +42,7 @@ use arcstr::{ArcStr, literal};
 use compact_str::format_compact;
 use enumflags2::BitFlags;
 use indexmap::{IndexMap, map::Entry as ArgEntry};
-use netidx_core::pack::PackError;
+use netidx_core::{pack::PackError, path::Path};
 use netidx_value::Value;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
@@ -344,6 +344,10 @@ pub struct CallSite {
     /// A collection slot's share of its prototype's kernels, taken by
     /// the instance it binds.
     pub(crate) share: Option<SlotShare>,
+    /// For a collection slot call, the prototype's positional argument
+    /// `BindId`s so analysis copies their recorded reads onto the slot's
+    /// callback formals.
+    pub(crate) proto_args: Option<TArc<SmallVec<[BindId; 3]>>>,
     /// The bound callee's function went bottom and its instance sleeps.
     absent: Option<Box<Absent>>,
     /// A seq step issued this call and has not yet received an answer: a
@@ -463,6 +467,7 @@ impl CallSite {
             top_id,
             resident: TagValue::phantom(),
             share: None,
+            proto_args: None,
             absent: None,
             step_due: false,
             arm_slept: false,
@@ -1034,24 +1039,20 @@ fn peel_parens(mut node: &Node) -> &Node {
     node
 }
 
-// CR claude for claude: [bug/high] This is never true: `name.0` is a `Path`, whose text
-// begins with `/`, so it cannot start with `#seqpc`. `lambda_literal` therefore never
-// sees through the entry sample a seq step puts around an inline lambda argument, and
-// the callback counts as an unknown function. Three things follow. A seqq whose step
-// maps with an inline callback reads its captures live: `seqq t { let ys =
-// array::map([1, 2], |k| k + 1); until live(step) > 8; let a = n; (ys, a) }` answers n
-// = 8, and n = 2, the value at the enqueue, when the callback is bound to a name.
-// `#[native] array::map(xs, |k| ..)` in a step passes the check and fails the build.
-// And the call does not fuse: 200 runs mapping and folding 20,000 elements took 8.1 s
-// inline and 0.31 s with named callbacks (debug build). Compare the name's one
-// component instead, with a predicate kept beside the seq module's other cell names,
-// and pin the seqq value and the `#[native]` step. probe:
-// design/review-2026-12-26/repro/x-seq-sampling-inline-callback-opaque.gx and
-// x-seq-sampling-inline-callback-native.gx (x-seq-sampling-01)
+fn is_seq_pc(name: &ModPath) -> bool {
+    let mut parts = Path::parts(&name.0);
+    let (Some(first), None) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    first
+        .strip_prefix("#seqpc")
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn is_seq_pc_sample(s: &super::Sample) -> bool {
     matches!(
         &s.trigger.spec().kind,
-        ExprKind::Ref { name } if name.0.starts_with("#seqpc")
+        ExprKind::Ref { name } if is_seq_pc(name)
     )
 }
 

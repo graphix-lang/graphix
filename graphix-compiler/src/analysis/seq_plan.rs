@@ -2,7 +2,7 @@ use super::{
     BindReads,
     call_graph::StaticCallGraph,
     effects::{InstanceFacts, OwnTargets, Unresolved, callee_facts, node_facts},
-    is_local_name,
+    is_dynamic_module, is_local_name,
     region::{Detail, Summary, Vars, instance_summaries, local_summary},
     var_varies,
 };
@@ -12,7 +12,12 @@ use crate::{
     env::Env,
     expr::{Expr, ExprKind, LambdaBody, ModPath, ModuleKind, SeqKind, SeqTrigger},
     fusion,
-    node::{bind::Bind, callsite::ArgKey, lambda::LambdaDef, select::Select},
+    node::{
+        bind::Bind,
+        callsite::{ArgKey, CallSite},
+        lambda::{GXLambda, LambdaDef},
+        select::Select,
+    },
     profile::{self, Phase},
     tracked::TrackedMap,
 };
@@ -107,12 +112,51 @@ fn merge_bind_reads(
     }
 }
 
+/// Collect captured `BindId`s of all lambda literals under `rhs` (and whether
+/// any lambda lacked a checked capture table or `rhs` held a dynamic module).
+fn collect_rhs_captures(rhs: &Node, out: &mut Vec<BindId>) -> bool {
+    let mut untraced = false;
+    fusion::for_each_node(rhs, &mut |n| match n.view() {
+        NodeView::Lambda(l) => match l.def_value().downcast_ref::<LambdaDef>() {
+            Some(def) if def.is_builtin() || def.is_collection() => (),
+            Some(def) if def.table.get().is_some() => {
+                def.captured_ids(&mut |id| out.push(id));
+            }
+            _ => untraced = true,
+        },
+        NodeView::Module(m) if is_dynamic_module(m) => untraced = true,
+        _ => (),
+    });
+    untraced
+}
+
+/// Whether `id` is a compiler-lowered internal cell (such as a seq machine's
+/// `#seqr`, `#seqj`, `#seqpc`, `#seqqclock`, `#seqti`, `#seqe`) rather than a
+/// program variable (including an enclosing `seq let mut` trigger cell
+/// `#seqt<id>_<name>`).
+fn is_machine_lowered_bind(ctx: &CompileCtx, id: BindId) -> bool {
+    let Some(b) = ctx.env.by_id.get(&id) else {
+        return false;
+    };
+    if !crate::is_lowered(&b.name) {
+        return false;
+    }
+    let is_mut_trigger = b.name.strip_prefix("#seqt").is_some_and(|rest| {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        digits > 0 && rest[digits..].starts_with('_') && rest.len() > digits + 1
+    });
+    !is_mut_trigger
+}
+
 pub(super) fn record_bind_reads<'a>(
     graph: &StaticCallGraph<'a>,
+    caller_site: Option<(&'a GXLambda, &'a CallSite)>,
     ctx: &CompileCtx,
 ) -> LPooled<Vec<BindPurity>> {
     let mut deferred: LPooled<Vec<BindPurity>> = LPooled::take();
     if graph.binds.is_empty()
+        && graph.lambda_binds.is_empty()
+        && graph.connects.is_empty()
         && graph.selects.is_empty()
         && graph.catches.is_empty()
         && graph.edges.is_empty()
@@ -145,6 +189,8 @@ pub(super) fn record_bind_reads<'a>(
         rhs: &'a Node,
         s: Summary,
         cs: SmallVec<[LambdaInstanceId; 4]>,
+        captures: LPooled<Vec<BindId>>,
+        untraced: bool,
         impure: bool,
         is_step: bool,
     }
@@ -154,9 +200,12 @@ pub(super) fn record_bind_reads<'a>(
         let (impure, purity_callees) = rhs_purity(rhs, graph, ctx);
         let mut s = Summary::default();
         let mut cs = SmallVec::new();
+        let mut captures: LPooled<Vec<BindId>> = LPooled::take();
+        let mut untraced = false;
         if !is_step {
             local_summary(rhs, None, graph, ctx, Detail::Ids, &mut s, &mut cs);
             has_callees |= !cs.is_empty();
+            untraced = collect_rhs_captures(rhs, &mut captures);
         }
         let mut step_deps: SmallVec<[BindId; 2]> = SmallVec::new();
         if is_step && !impure {
@@ -169,23 +218,31 @@ pub(super) fn record_bind_reads<'a>(
             });
         }
         if !impure && (!purity_callees.is_empty() || !step_deps.is_empty()) {
-            deferred.push(BindPurity {
-                ids: ids.clone(),
-                callees: purity_callees,
-                step_deps,
-            });
+            let immut: SmallVec<[BindId; 2]> =
+                ids.iter().copied().filter(|id| !ctx.var_written(*id)).collect();
+            if !immut.is_empty() {
+                deferred.push(BindPurity {
+                    ids: immut,
+                    callees: purity_callees,
+                    step_deps,
+                });
+            }
         }
-        if !impure && (is_step || (s.reads.is_empty() && cs.is_empty())) {
+        if !impure
+            && (is_step
+                || (s.reads.is_empty()
+                    && cs.is_empty()
+                    && captures.is_empty()
+                    && !untraced))
+        {
             return;
         }
-        entries.push(Entry { ids, rhs, s, cs, impure, is_step });
+        entries.push(Entry { ids, rhs, s, cs, captures, untraced, impure, is_step });
     };
     for b in graph.binds.iter() {
         let mut ids: SmallVec<[BindId; 2]> = SmallVec::new();
         b.pattern.ids(&mut |id| {
-            if !ctx.var_written(id) {
-                ids.push(id);
-            }
+            ids.push(id);
         });
         if ids.is_empty() {
             continue;
@@ -197,7 +254,7 @@ pub(super) fn record_bind_reads<'a>(
         let mut ids: SmallVec<[BindId; 2]> = SmallVec::new();
         for (p, _) in sel.arms.iter() {
             p.structure_predicate.ids(&mut |id| {
-                if !ctx.var_written(id) && !ids.contains(&id) {
+                if !ids.contains(&id) {
                     ids.push(id);
                 }
             });
@@ -209,45 +266,53 @@ pub(super) fn record_bind_reads<'a>(
         push_rhs(ids, &sel.arg.node, is_step);
     }
     for m in graph.maps.iter() {
-        let mut ids: SmallVec<[BindId; 2]> = SmallVec::new();
-        for &id in m.prototype_ids() {
-            if !ctx.var_written(id) {
-                ids.push(id);
-            }
-        }
+        let ids: SmallVec<[BindId; 2]> = m.prototype_ids().iter().copied().collect();
         if !ids.is_empty() {
             push_rhs(ids, &m.source, false);
         }
     }
     for f in graph.folds.iter() {
-        let mut ids: SmallVec<[BindId; 2]> = SmallVec::new();
-        for &id in f.prototype_elements() {
-            if !ctx.var_written(id) {
-                ids.push(id);
-            }
-        }
+        let ids: SmallVec<[BindId; 2]> = f.prototype_elements().iter().copied().collect();
         if !ids.is_empty() {
             push_rhs(ids, &f.source, false);
         }
         let acc = f.prototype_acc();
-        if !ctx.var_written(acc) {
-            push_rhs(SmallVec::from_elem(acc, 1), &f.init, false);
-            push_rhs(SmallVec::from_elem(acc, 1), &f.source, false);
-            push_rhs(SmallVec::from_elem(acc, 1), &f.prototype, false);
-        }
+        push_rhs(SmallVec::from_elem(acc, 1), &f.init, false);
+        push_rhs(SmallVec::from_elem(acc, 1), &f.source, false);
+        push_rhs(SmallVec::from_elem(acc, 1), &f.prototype, false);
     }
     let mut targeted: LPooled<IntSet<LambdaInstanceId>> = LPooled::take();
     let mut untraced_formals: LPooled<Vec<BindId>> = LPooled::take();
+    let mut copied_formals: LPooled<Vec<(SmallVec<[BindId; 2]>, BindId)>> =
+        LPooled::take();
+    if let Some((seed_g, site)) = caller_site {
+        targeted.insert(seed_g.instance_id());
+        for (pat, key) in seed_g.args().iter().zip(ArgKey::of_formals(&seed_g.typ().args))
+        {
+            let mut ids: SmallVec<[BindId; 2]> = SmallVec::new();
+            pat.ids(&mut |id| ids.push(id));
+            if ids.is_empty() {
+                continue;
+            }
+            if let Some(proto_args) = &site.proto_args
+                && let ArgKey::Positional(idx) = key
+                && let Some(&proto_id) = proto_args.get(idx)
+            {
+                copied_formals.push((ids, proto_id));
+            } else {
+                match site.args.get(&key).and_then(|a| a.node.as_ref()) {
+                    Some(arg_node) => push_rhs(ids, arg_node, false),
+                    None => untraced_formals.extend(ids),
+                }
+            }
+        }
+    }
     for edge in graph.edges.iter() {
         targeted.insert(edge.callee);
         let Some(g) = graph.instances.get(&edge.callee) else { continue };
         for (pat, key) in g.args().iter().zip(ArgKey::of_formals(&g.typ().args)) {
             let mut ids: SmallVec<[BindId; 2]> = SmallVec::new();
-            pat.ids(&mut |id| {
-                if !ctx.var_written(id) {
-                    ids.push(id);
-                }
-            });
+            pat.ids(&mut |id| ids.push(id));
             if ids.is_empty() {
                 continue;
             }
@@ -262,11 +327,7 @@ pub(super) fn record_bind_reads<'a>(
             continue;
         }
         for pat in g.args().iter() {
-            pat.ids(&mut |id| {
-                if !ctx.var_written(id) {
-                    untraced_formals.push(id);
-                }
-            });
+            pat.ids(&mut |id| untraced_formals.push(id));
         }
     }
     let sums = has_callees.then(|| {
@@ -278,6 +339,13 @@ pub(super) fn record_bind_reads<'a>(
         )
     });
     let mut map = ctx.bind_reads.lock();
+    for (ids, proto_id) in copied_formals.drain(..) {
+        if let Some(br) = map.get(&proto_id).cloned() {
+            for id in ids {
+                merge_bind_reads(&mut map, id, br.clone());
+            }
+        }
+    }
     for m in graph.dyn_modules.iter() {
         m.exports(&mut |id| {
             merge_bind_reads(
@@ -288,7 +356,9 @@ pub(super) fn record_bind_reads<'a>(
                     refs: false,
                     impure: true,
                     dyn_export: true,
+                    untraced: true,
                     ids: Box::new([]),
+                    captures: Box::new([]),
                 },
             );
         });
@@ -302,7 +372,9 @@ pub(super) fn record_bind_reads<'a>(
                 refs: false,
                 impure: true,
                 dyn_export: false,
+                untraced: true,
                 ids: Box::new([]),
+                captures: Box::new([]),
             },
         );
     }
@@ -311,37 +383,90 @@ pub(super) fn record_bind_reads<'a>(
             map.get_or_default(id).impure = true;
         }
     }
-    for Entry { ids, rhs, mut s, cs, impure, is_step } in entries.drain(..) {
+    for b in graph.lambda_binds.iter() {
+        let mut caps: LPooled<Vec<BindId>> = LPooled::take();
+        let untraced = collect_rhs_captures(&b.node, &mut caps);
+        if caps.is_empty() && !untraced {
+            continue;
+        }
+        caps.sort_unstable();
+        caps.dedup();
+        b.pattern.ids(&mut |id| {
+            let cap_ids: Box<[BindId]> =
+                caps.iter().copied().filter(|d| *d != id).collect();
+            if untraced || !cap_ids.is_empty() {
+                merge_bind_reads(
+                    &mut map,
+                    id,
+                    BindReads { untraced, captures: cap_ids, ..Default::default() },
+                );
+            }
+        });
+    }
+    for c in graph.connects.iter() {
+        if !ctx.env.by_id.get(&c.id).is_some_and(|b| b.typ.reaches_out(&ctx.env)) {
+            continue;
+        }
+        let mut caps: LPooled<Vec<BindId>> = LPooled::take();
+        let mut refs = Refs::without_callees();
+        c.node.refs(&mut refs);
+        refs.with_external_refs(|d| caps.push(d));
+        let untraced = collect_rhs_captures(&c.node, &mut caps);
+        caps.retain(|d| *d != c.id);
+        caps.sort_unstable();
+        caps.dedup();
+        if untraced || !caps.is_empty() {
+            merge_bind_reads(
+                &mut map,
+                c.id,
+                BindReads {
+                    untraced,
+                    captures: caps.drain(..).collect(),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    for Entry { ids, rhs, mut s, cs, mut captures, untraced, impure, is_step } in
+        entries.drain(..)
+    {
         if is_step {
             if impure {
                 for id in ids {
-                    if !map.get(&id).is_some_and(|r| r.impure) {
+                    if !ctx.var_written(id) && !map.get(&id).is_some_and(|r| r.impure) {
                         map.get_or_default(id).impure = true;
                     }
                 }
             }
             continue;
         }
+        let mut callee_ids: LPooled<Vec<BindId>> = LPooled::take();
         if let Some(sums) = &sums {
             for c in cs.iter() {
                 if let Some(csum) = sums.get(c) {
+                    if !csum.reads.all {
+                        callee_ids.extend(csum.reads.ids.iter().copied());
+                    }
                     s.reads.union(&csum.reads);
                 }
             }
         }
-        if !impure && s.reads.is_empty() {
+        if !impure && s.reads.is_empty() && captures.is_empty() && !untraced {
             continue;
         }
         let mut ext_refs: Option<LPooled<Vec<BindId>>> = None;
-        if s.reads.all && !impure {
+        if s.reads.all {
             let mut refs = Refs::without_callees();
             rhs.refs(&mut refs);
             let mut v: LPooled<Vec<BindId>> = LPooled::take();
             refs.with_external_refs(|d| v.push(d));
+            v.extend(callee_ids.drain(..));
             v.sort_unstable();
             v.dedup();
             ext_refs = Some(v);
         }
+        captures.sort_unstable();
+        captures.dedup();
         for id in ids {
             let mut dep_ids: LPooled<Vec<BindId>> = LPooled::take();
             if !s.reads.all {
@@ -350,7 +475,15 @@ pub(super) fn record_bind_reads<'a>(
             } else if let Some(ext) = &ext_refs {
                 dep_ids.extend(ext.iter().copied().filter(|d| *d != id));
             }
-            if !impure && !s.reads.all && !s.reads.refs && dep_ids.is_empty() {
+            let cap_ids: Box<[BindId]> =
+                captures.iter().copied().filter(|d| *d != id).collect();
+            if !impure
+                && !s.reads.all
+                && !s.reads.refs
+                && !untraced
+                && dep_ids.is_empty()
+                && cap_ids.is_empty()
+            {
                 continue;
             }
             merge_bind_reads(
@@ -361,7 +494,9 @@ pub(super) fn record_bind_reads<'a>(
                     refs: s.reads.refs,
                     impure,
                     dyn_export: false,
+                    untraced,
                     ids: dep_ids.drain(..).collect(),
+                    captures: cap_ids,
                 },
             );
         }
@@ -369,8 +504,9 @@ pub(super) fn record_bind_reads<'a>(
     deferred
 }
 
-/// Close `reads` transitively over the initializers of every unwritten binding
-/// it names (and interface-pair aliases of each reached binding).
+/// Close `reads` transitively over the initializers of every binding it names
+/// (and interface-pair aliases of each reached binding), for step-boundary
+/// planning.
 fn close_reads(
     reads: &mut Vars,
     bind_reads: &TrackedMap<BindId, BindReads>,
@@ -393,27 +529,6 @@ fn close_reads(
                 }
             }
         }
-        // CR claude for claude: [bug/high] The closure stops at every `let mut`
-        // binding, and `record_bind_reads` records no initializer reads for one, but a
-        // `let mut` still follows its initializer. With `let mut d = b + 1`, a step
-        // that reads `d` after a step wrote `b` is planned as independent of that
-        // write: `seq go { b <- 5; let s = d; s }` gives 1, where `let d = b + 1` gives
-        // 6. With `let mut idle = !busy`, `seq go { busy <- false; until idle; 2 }`
-        // never completes. Under `seqq` the capture of `d` is never made live, so the
-        // run never sees its own write. `var_written` meant that some connect writes
-        // the binding when this stop was added; it now means `declared let mut`. Record
-        // the initializer reads of mutable bindings too and walk through them here;
-        // `var_varies` already answers for a mutable binding before it looks at the
-        // reads, so `#[pure]` does not change. Fix c-analysis finding 2 (the `let live
-        // =` test in `plan_machines`) first or together: a `let mut` whose initializer
-        // calls through a function value would otherwise get an `all` closure here and
-        // its `seqq` capture would go live, where today it is correctly the queued one.
-        // Both engines share the plan, so the fuzzer agrees on the stale value. probe:
-        // design/review-2026-12-26/repro/c-analysis-let-mut-derived-seq.gx
-        // (c-analysis-01)
-        if ctx.var_written(id) {
-            continue;
-        }
         let Some(deps) = bind_reads.get(&id) else {
             continue;
         };
@@ -430,6 +545,49 @@ fn close_reads(
             }
         }
     }
+}
+
+/// Close a `seqq` capture's transitive reads over both direct `ids` and lambda
+/// `captures`, keeping all named ids even across opaque calls and reporting
+/// whether the closure hit a genuinely untraced source (an untraced formal or
+/// dynamic module export).
+fn close_capture_reads(
+    live_id: BindId,
+    bind_reads: &TrackedMap<BindId, BindReads>,
+    ctx: &CompileCtx,
+) -> (Vars, bool) {
+    let mut cl = Vars::default();
+    let mut untraced = false;
+    cl.ids.insert(live_id);
+    let mut seen: LPooled<IntSet<BindId>> = LPooled::take();
+    let mut stack: LPooled<Vec<BindId>> = LPooled::take();
+    stack.push(live_id);
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        for alias in ctx.static_callees.variable(id) {
+            if alias != id {
+                cl.ids.insert(alias);
+                if !seen.contains(&alias) {
+                    stack.push(alias);
+                }
+            }
+        }
+        let Some(deps) = bind_reads.get(&id) else {
+            continue;
+        };
+        cl.all |= deps.all;
+        cl.refs |= deps.refs;
+        untraced |= deps.untraced || deps.dyn_export;
+        for &dep in deps.ids.iter().chain(deps.captures.iter()) {
+            cl.ids.insert(dep);
+            if !seen.contains(&dep) {
+                stack.push(dep);
+            }
+        }
+    }
+    (cl, untraced)
 }
 
 /// Collect the captured bindings written by `<-` inside `e` (including nested
@@ -736,18 +894,23 @@ pub(super) fn plan_machines(graph: &StaticCallGraph<'_>, ctx: &CompileCtx) {
             })
             .collect();
         if let Some(caps) = captures.get(&(m.id, *holder)) {
+            let mut own_bound: LPooled<IntSet<BindId>> = LPooled::take();
+            for s in m.steps.iter() {
+                let mut refs = Refs::without_callees();
+                for n in s.nodes.iter() {
+                    n.refs(&mut refs);
+                }
+                refs.with_bound(|id| {
+                    own_bound.insert(id);
+                });
+            }
             let mut written = Vars::default();
             access.iter().for_each(|s| {
                 written.union(&s.writes);
             });
-            let closures: SmallVec<[Vars; 4]> = caps
+            let closures: SmallVec<[(Vars, bool); 4]> = caps
                 .iter()
-                .map(|(_, c)| {
-                    let mut cl = Vars::default();
-                    cl.ids.insert(c.live_id);
-                    close_reads(&mut cl, &bind_reads, ctx);
-                    cl
-                })
+                .map(|(_, c)| close_capture_reads(c.live_id, &bind_reads, ctx))
                 .collect();
             let mut effective_ids: LPooled<IntSet<BindId>> = LPooled::take();
             if !written.all {
@@ -767,10 +930,12 @@ pub(super) fn plan_machines(graph: &StaticCallGraph<'_>, ctx: &CompileCtx) {
                 // without exception, so they need this one. probe:
                 // design/review-2026-12-26/repro/x-seq-sampling-lent-derived-capture.gx
                 // (x-seq-sampling-03)
-                effective_ids.extend(written.ids.iter().copied());
+                effective_ids.extend(written.ids.iter().copied().filter(|&id| {
+                    !is_machine_lowered_bind(ctx, id) && !own_bound.contains(&id)
+                }));
                 if written.dynamic {
                     let mut scopes: LPooled<AHashSet<&str>> = LPooled::take();
-                    let any_unknown = closures.iter().any(|cl| cl.all || cl.refs);
+                    let any_unknown = closures.iter().any(|(_, untraced)| *untraced);
                     if any_unknown {
                         for (_, b) in ctx.env.by_id.iter() {
                             if b.mutable {
@@ -790,7 +955,7 @@ pub(super) fn plan_machines(graph: &StaticCallGraph<'_>, ctx: &CompileCtx) {
                             }
                         }
                     } else {
-                        for cl in closures.iter() {
+                        for (cl, _) in closures.iter() {
                             for &id in cl.ids.iter() {
                                 if bind_reads.get(&id).is_some_and(|r| r.dyn_export) {
                                     effective_ids.insert(id);
@@ -811,36 +976,15 @@ pub(super) fn plan_machines(graph: &StaticCallGraph<'_>, ctx: &CompileCtx) {
                         }
                     }
                     collect_lambda_writes(ctx, &scopes, &mut effective_ids);
+                    effective_ids.retain(|&id| {
+                        !is_machine_lowered_bind(ctx, id) && !own_bound.contains(&id)
+                    });
                 }
             }
-            for ((id, c), cl) in caps.iter().zip(closures.iter()) {
-                // CR claude for claude: [bug/high] A capture whose read closure is
-                // `all` or `refs` goes live as soon as `effective_ids` is non-empty,
-                // and `effective_ids` includes the machine's own lowered write of its
-                // result cell (`#seqr`), so this happens even when the block writes
-                // nothing of the program's. The closure is unknown for a value from a
-                // call through a function value, for a value read through `*r`, and for
-                // every formal in `untraced_formals`, which includes the element of an
-                // `array::map` slot bound at run time. So `array::map([i * 10], |d|
-                // seqq i { until true; (i, d) })` answers (1, 50) (2, 50) (3, 50) where
-                // the same block outside the callback answers (1, 10) (2, 20) (3, 30):
-                // a queued request runs with a later request's data, against the book's
-                // rule that later changes do not change a queued request. An unrelated
-                // write in the block (`busy <- true`) does the same. Leave the
-                // machine's lowered bindings out of the writes, and give a slot's
-                // formals the reads recorded for the prototype's. For an unknown
-                // closure beside a real write, do not go by the ids recorded today
-                // alone: they leave out what a lambda captures, and `let h = {f: |x| b
-                // + x}; let d = (h.f)(1); seqq go { b <- 5; let s = d; s }` is rightly
-                // 6 now and would become 1. Record a lambda's captures as reads of the
-                // binding that holds it, check that `&x` records its target, then
-                // decide by the named ids. probe:
-                // design/review-2026-12-26/repro/c-analysis-seqq-opaque-capture-live.gx
-                // (c-analysis-02)
+            for ((id, c), (cl, untraced)) in caps.iter().zip(closures.iter()) {
                 let live = written.all
                     || (!effective_ids.is_empty()
-                        && (cl.all
-                            || cl.refs
+                        && (*untraced
                             || cl.ids.iter().any(|dep| effective_ids.contains(dep))));
                 c.is_live.store(live, Ordering::Relaxed);
                 if live {

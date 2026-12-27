@@ -106,15 +106,29 @@ The seq rule (`design/seq_blocks.md` §5) decides it, and the lowering
 shares the seq's rewrite:
 
 - a lambda written in the block reads the event's values too, so nothing
-  in the block moves between two events;
+  in the block moves between two events; a lambda called synchronously
+  inside the block (directly invoked, passed positionally to a `fn(..)`
+  parameter of a known function whose resolved return type and `&mut`
+  parameters cannot hold a function or abstract value, or bound to a
+  local `let` used only in those positions) also clocks derefs of its
+  own parameters and local aliases (`array::map(fields, |f| *f)`,
+  `let get = |r| *r; get(&x)`), while any other lambda (returned,
+  written via `<-`, stored in data or a widget, passed by label, or
+  passed to an unannotated, polymorphic, local, or fn/abstract-returning
+  function) leaves parameter derefs live;
 - a function called by name is never sampled: the call resolves it where
   it stands, and what the callee reads is its own business;
 - a write's target, a `&x` and a `&mut x` reach the variable itself;
 - `live(e)` reads `e` where it stands;
 - a nested `on` or `seq` block is its own: the outer block samples
-  nothing in it, its event and trigger included;
-- the event itself is read as it fires: in `on k { .. }` a read of `k`
-  is not sampled, and `on let pat = e { .. }` names the event's value.
+  nothing in it, its event and trigger included; a triggerless or
+  constant-triggered `seq`/`seqq` inside an `on` block warns, pointing
+  to `seq <ev> { .. }`;
+- the event itself is held at the event like every other captured
+  variable, so it stands until the next event and does not go bottom or
+  change between events (or across an arm sleep): in `on k { .. }` reads
+  of `k` are sampled on `#onk`, and `on let pat = e { .. }` binds `pat`
+  to `#onk ~! #onk`.
 
 ## What is refused
 

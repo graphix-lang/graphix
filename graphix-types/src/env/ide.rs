@@ -38,13 +38,36 @@ impl Env {
             if !l.sites.contains(&site.pos) {
                 return;
             }
-            site.name = ModPath::from([l.written.as_str()]);
+            let mut written = l.written;
             if l.decl.is_none() {
-                match self.lookup_bind(&site.scope, &site.name) {
-                    Ok(Some((_, b))) => site.bind_id = b.id,
-                    _ => return,
+                let mut resolved_decl = false;
+                while is_lowered(&written) {
+                    let Some(inner) = sink.lock().lowered_entry(&written).cloned() else {
+                        break;
+                    };
+                    if inner.decl.is_some() {
+                        match self
+                            .lookup_bind(&site.scope, &ModPath::from([written.as_str()]))
+                        {
+                            Ok(Some((_, b))) => site.bind_id = b.id,
+                            _ => return,
+                        }
+                        written = inner.written;
+                        resolved_decl = true;
+                        break;
+                    }
+                    written = inner.written;
+                }
+                if !resolved_decl {
+                    match self
+                        .lookup_bind(&site.scope, &ModPath::from([written.as_str()]))
+                    {
+                        Ok(Some((_, b))) => site.bind_id = b.id,
+                        _ => return,
+                    }
                 }
             }
+            site.name = ModPath::from([written.as_str()]);
         }
         sink.lock().references.push(site)
     }

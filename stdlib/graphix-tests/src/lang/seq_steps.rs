@@ -901,7 +901,99 @@ async fn a_step_entered_in_the_cycle_of_a_fire_reads_it_live(mode: Mode) -> Resu
     Ok(())
 }
 
+// A `let mut` still follows its initializer, so a seq step reading it waits
+// after a write to its input, and a `seqq` capture of it goes live.
+async fn let_mut_derived_binding_waits_and_goes_live(mode: Mode) -> Result<()> {
+    let code = r#"{
+        let go = 1;
+        let mut b = 0;
+        let mut d = b + 1;
+        let x = seq go { b <- 5; let s = d; s };
+        let mut c = 0;
+        let mut e = c + 1;
+        let y = seqq go { c <- 5; let s = e; s };
+        let mut busy = true;
+        let mut idle = !busy;
+        let z = seq go { busy <- false; until idle; 2 };
+        x * 100 + y * 10 + z
+    }"#;
+    assert_eq!(run(code, mode).await?, [662]);
+    Ok(())
+}
+
+// A `seqq` inside a collection callback keeps each queued request's element
+// capture even beside unrelated writes, and an opaque call or deref capture
+// goes live only when its transitive reads/captures meet a real write of the
+// machine.
+async fn seqq_collection_slot_and_opaque_captures(mode: Mode) -> Result<()> {
+    let cases = [
+        (
+            "map_clean",
+            "let a = array::map([i * 10], |d| seqq i { until true; i * 100 + d }); a[0]$",
+        ),
+        (
+            "map_unrelated",
+            "let a = array::map([i * 10], |d| seqq i { busy <- true; until true; i * 100 + d }); a[0]$",
+        ),
+        (
+            "fold_unrelated",
+            "array::fold([i * 10], 0, |_, d| seqq i { busy <- true; until true; i * 100 + d })",
+        ),
+        (
+            "opaque_unrelated",
+            "let h = { f: |x| i * 10 + x }; let d = (h.f)(0); seqq i { busy <- true; until true; i * 100 + d }",
+        ),
+        (
+            "deref_unrelated",
+            "let h = { f: |x| i * 10 + x }; let d = (h.f)(0); let r = &d; let v = *r; seqq i { busy <- true; until true; i * 100 + v }",
+        ),
+    ];
+    for (name, body) in cases {
+        let code = format!(
+            r#"{{
+                let mut i = 0;
+                i <- select i {{ x if x < 5 => x + 1, _ => never() }};
+                let mut busy = false;
+                {body}
+            }}"#
+        );
+        assert_eq!(run(&code, mode).await?, [0, 110, 220, 330, 440, 550], "{name}");
+    }
+
+    let related = r#"{
+        let mut step = 0;
+        step <- select step { n if n < 8 => n + 1, _ => never() };
+        let go = select step { 2 => 1, _ => never() };
+        let mut b = 0;
+        let h = { f: |x| b + x };
+        let d = (h.f)(1);
+        let x = seqq go { b <- 5; let s = d; s };
+        let mut b2 = 0;
+        let r2 = &b2;
+        let d2 = *r2;
+        let y = seqq go { b2 <- 5; let s = d2; s };
+        let mut b3 = 0;
+        let mut a3 = 1;
+        let mut r3 = &a3;
+        r3 <- select step { 1 => &b3, _ => never() };
+        let d3 = *r3;
+        let z = seqq go { b3 <- 5; let s = d3; s };
+        let mut b4 = 0;
+        let m4 = array::map([b4 + 1], |d| seqq go { b4 <- 5; let s = d; s });
+        let mut b5 = 0;
+        let mk = || |x| b5 + x;
+        let h5 = { f: mk() };
+        let d5 = (h5.f)(1);
+        let w = seqq go { b5 <- 5; let s = d5; s };
+        x * 10000 + y * 1000 + z * 100 + m4[0]$ * 10 + w
+    }"#;
+    assert_eq!(run(related, mode).await?, [65566]);
+    Ok(())
+}
+
 modes!(
+    let_mut_derived_binding_waits_and_goes_live,
+    seqq_collection_slot_and_opaque_captures,
     a_fire_while_a_step_waits_reaches_live,
     a_trigger_fired_while_its_step_waited_starts_a_nested_seq,
     a_target_written_while_a_step_waited_is_caught_up,

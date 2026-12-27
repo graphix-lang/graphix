@@ -430,14 +430,14 @@ impl CallSite {
                     self.spec
                 )));
             }
-            if let ApplyView::Lambda(g) = apply.view() {
-                let _an_span = perfdbg::span(&perfdbg::ANALYZE_NS);
-                let self_bind = match self.fnode.view() {
-                    NodeView::Ref(r) => Some(r.id),
-                    _ => None,
-                };
-                tail_loops = analysis::analyze_bound_callee(g, self_bind, ctx);
-            }
+        }
+        if let Some(ApplyView::Lambda(g)) = self.callee.apply().map(|a| a.view()) {
+            let _an_span = perfdbg::span(&perfdbg::ANALYZE_NS);
+            let self_bind = match self.fnode.view() {
+                NodeView::Ref(r) => Some(r.id),
+                _ => None,
+            };
+            tail_loops = analysis::analyze_bound_call(g, self_bind, self, ctx);
         }
         if restored_def {
             ctx.lambda_defs.remove(&f.id);
