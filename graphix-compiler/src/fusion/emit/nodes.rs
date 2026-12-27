@@ -12,7 +12,7 @@ use crate::{
         kernel_abi::{self, AbiKind, PrimType},
         lowering::{self},
     },
-    node::op::{ArithOp, BoolOp, CmpOp},
+    node::op::{ArithOp, BoolOp, CmpOp, EQUAL, GREATER, LESS},
     rep,
     typ::{Brief, Type},
 };
@@ -797,6 +797,72 @@ pub(crate) fn emit_cmp_node(
     let base = scalar_disc(cx.b, PrimType::Bool);
     let disc = propagate_flags(cx.b, base, &[l.cv.disc, r.cv.disc]);
     Ok(CompiledExpr::new(disc, result))
+}
+
+/// Three-way ordering comparison returning `` `Less ``, `` `Equal ``, or
+/// `` `Greater `` in one `Value::cmp` call (or inline scalar comparisons).
+pub(crate) fn emit_three_way_cmp_node(
+    cx: &mut BodyCx,
+    lhs: &Node,
+    rhs: &Node,
+) -> Result<CompiledExpr> {
+    if [lhs.typ(), rhs.typ()].iter().any(|t| t.orders_refs(cx.ctx.type_env)) {
+        return Err(anyhow!(
+            "emit_clif: comparison over references requires runtime context"
+        ));
+    }
+    let lprim = kernel_abi::freeze_for_abi_normalized(lhs.typ())
+        .as_ref()
+        .and_then(|t| kernel_abi::scalar_prim(t));
+    let rprim = kernel_abi::freeze_for_abi_normalized(rhs.typ())
+        .as_ref()
+        .and_then(|t| kernel_abi::scalar_prim(t));
+    let (lt, gt, discs) = if let (Some(lp), Some(rp)) = (lprim, rprim)
+        && lp == rp
+    {
+        let lcv = lhs.emit_clif(cx)?;
+        let rcv = rhs.emit_clif(cx)?;
+        let lt = compile_cmp(cx.b, CmpOp::Lt, lp, lcv.payload, rcv.payload);
+        let gt = compile_cmp(cx.b, CmpOp::Gt, lp, lcv.payload, rcv.payload);
+        (lt, gt, [lcv.disc, rcv.disc])
+    } else {
+        for n in [lhs, rhs] {
+            let t = n.typ();
+            if matches!(cx.node_kind(t), Some(AbiKind::Unit) | None) {
+                return Err(fusion::blocker(
+                    n.spec(),
+                    format_compact!(
+                        "emit_clif: operand of type {} has no comparable runtime form",
+                        Brief(t)
+                    ),
+                ));
+            }
+        }
+        let (l, r) = emit_value_pair(cx, lhs, rhs)?;
+        let args = [l.cv.disc, l.cv.payload, r.cv.disc, r.cv.payload];
+        let call = cx.call_helper("graphix_value_cmp", &args)?;
+        let ord = call[0];
+        drop_operands(cx, &[l, r])?;
+        let lt = cx.b.ins().icmp_imm_s(IntCC::SignedLessThan, ord, 0);
+        let gt = cx.b.ins().icmp_imm_s(IntCC::SignedGreaterThan, ord, 0);
+        (lt, gt, [l.cv.disc, r.cv.disc])
+    };
+    let (rdisc, rpay) = emit_unless_tainted(
+        cx,
+        &discs,
+        |_| Ok(()),
+        |cx| {
+            let less_ptr = cx.interned_value(&LESS)?;
+            let eq_ptr = cx.interned_value(&EQUAL)?;
+            let gt_ptr = cx.interned_value(&GREATER)?;
+            let ptr = cx.b.ins().select(lt, less_ptr, eq_ptr);
+            let ptr = cx.b.ins().select(gt, gt_ptr, ptr);
+            let call = cx.call_helper("graphix_value_clone_from_static", &[ptr])?;
+            Ok((cx.b.ins().band_imm_u(call[0], !STALE), call[1]))
+        },
+    )?;
+    let disc = propagate_flags(cx.b, rdisc, &discs);
+    Ok(CompiledExpr::new(disc, rpay))
 }
 
 /// Strict `band`/`bor`: both operands always evaluated, like the

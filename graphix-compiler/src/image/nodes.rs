@@ -31,7 +31,7 @@ macro_rules! node_tags {
 node_tags! {
     Bind, Lambda, Block, Module, Constant, TypeDef, Impl, Trait, Nop, Never,
     Struct, Ref, Add, Sub, Mul, Div, Mod, CheckedAdd, CheckedSub, CheckedMul,
-    CheckedDiv, CheckedMod, Eq, Ne, Lt, Gt, Lte, Gte, And, Or, Not, Neg, Array,
+    CheckedDiv, CheckedMod, Eq, Ne, Lt, Gt, Lte, Gte, Cmp, And, Or, Not, Neg, Array,
     ListLit, Tuple, Variant, ExplicitParens, StringInterpolate, Connect,
     ConnectDeref, TypeCast, Any, Sample, ArrayRef, ArraySlice, StructWith,
     StructRef, Construct, TupleRef, ByRef, Deref, Map, MapRef, Catch, Qop,
@@ -113,8 +113,8 @@ fn decode_tagged(ctx: &mut ExecCtx<'_>, buf: &mut &[u8]) -> Result<Node, PackErr
         map::{Map, MapRef},
         module::Module,
         op::{
-            Add, And, CheckedAdd, CheckedDiv, CheckedMod, CheckedMul, CheckedSub, Div,
-            Eq, Gt, Gte, Lt, Lte, Mod, Mul, Ne, Or, Sub, Unary, UnaryOp,
+            Add, And, CheckedAdd, CheckedDiv, CheckedMod, CheckedMul, CheckedSub, Cmp,
+            Div, Eq, Gt, Gte, Lt, Lte, Mod, Mul, Ne, Or, Sub, Unary, UnaryOp,
         },
         select::Select,
         traits::{Impl, Trait},
@@ -156,6 +156,7 @@ fn decode_tagged(ctx: &mut ExecCtx<'_>, buf: &mut &[u8]) -> Result<Node, PackErr
         NodeTag::Gt => Gt::image_decode(ctx, buf),
         NodeTag::Lte => Lte::image_decode(ctx, buf),
         NodeTag::Gte => Gte::image_decode(ctx, buf),
+        NodeTag::Cmp => Cmp::image_decode(ctx, buf),
         NodeTag::And => And::image_decode(ctx, buf),
         NodeTag::Or => Or::image_decode(ctx, buf),
         NodeTag::Not => Unary::image_decode(ctx, buf, UnaryOp::Not),

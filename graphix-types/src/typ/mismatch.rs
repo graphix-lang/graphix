@@ -1143,6 +1143,23 @@ impl Type {
             }
             let minted = matches!(&a, Self::Abstract { id, .. }
                 if env.abstract_reps.get(id).is_some());
+            if !minted
+                && let Self::Abstract { id, .. } = &a
+                && let Some(scope) =
+                    env.lexical.typedefs.into_iter().find_map(|(s, m)| {
+                        m.into_iter().any(|(_, td)| {
+                        matches!(td.typ(), Self::Abstract { id: tid, .. } if tid == id)
+                    })
+                    .then_some(s)
+                    })
+                && env.package_root(scope) == "/"
+            {
+                return Some(anyhow::anyhow!(
+                    "{a} has no Cast implementation here: declare `impl Cast for \
+                     {a};` in module {}'s interface and implement Cast for it there",
+                    crate::written_scope(scope)
+                ));
+            }
             let advice = match minted {
                 true => "implement Cast for it where it is defined",
                 false => {

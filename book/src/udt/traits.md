@@ -385,15 +385,18 @@ println({fg: red, n: 3})
 ```
 
 Outside core only an abstract type may implement a core trait (the
-rule of the previous section). A core trait's method runs inside the
-comparison or the print, as many times as the comparison needs, a sort
-or a map lookup included, so core declares it `#[pure]`: a body that
-counts, prints, waits on a timer, or captures a `let mut` binding (written
-or not) is a compile error. Direct self-dispatch inside an `Eq`, `Ord`, or `Display`
-implementation (`a == b`, `a < b`, `"[w]"`) is also refused at compile
-time — compare or format the payload (`a.0`) instead (structural
-recursion on pattern-bound sub-values in `select` arms stays allowed),
-and an `Eq::hash` returning `self` hashes its payload.
+rule of the previous section). A core trait's method runs inside the comparison or the print, as many
+times as the comparison needs, a sort or a map lookup included, so core
+declares it `#[pure]`: a body that counts, prints, waits on a timer, or
+captures a `let mut` binding (written or not) is a compile error. Any
+value `let` captured by a core-trait implementation must also be evaluated
+before any use of the type in the same compilation unit — declare such
+constants above the first use (or above the `type` declaration). Direct
+self-dispatch inside an `Eq`, `Ord`, or `Display` implementation (`a ==
+b`, `a < b`, `"[w]"`) is also refused at compile time — compare or format
+the payload (`a.0`) instead (structural recursion on pattern-bound
+sub-values in `select` arms stays allowed), and an `Eq::hash` returning
+`self` hashes its payload.
 
 Because the implementation rides the value, a MAP is keyed by the
 user's `Ord`:
@@ -419,7 +422,13 @@ order. A map consults `Ord` only (like a B-tree); keeping an `Eq`
 implementation consistent with the order is the implementor's duty,
 as it is in Rust. Likewise the implementation must be a consistent
 total order — one that answers differently across cycles corrupts
-the maps keyed by it.
+the maps keyed by it. Because maps store keys in the order active
+when they were built, any map already keyed by a type before a late
+`impl Ord` arrives (for instance in a later REPL input) or before a
+dynamic module reload changes a `sig`-declared `Ord` keeps its
+previous order and must be rebuilt (for example with
+`map::from_array(map::to_array(m))`) for lookups to use the new order;
+the compiler warns when a late or reloaded `impl Ord` is registered.
 
 If an implementation produces no value for some pair (an error
 dropped with `$`, say), the comparison still needs an answer that
@@ -591,8 +600,10 @@ constructor `'c`, not on the application.)
 The receiver must have a last type parameter: a union of collections,
 a struct or a bare primitive is not a constructor, and an impl head
 whose last parameter is filled (`impl Collection for Bag<i64>`) is
-refused. A trait spells its receiver one way throughout — `self<'a>`
-in every signature, or `self` in every signature.
+refused. Outside the trait's own package, a constructor trait's target
+must be an `Abstract<..>` type (`type Bag<'a> = Abstract<..>`), just as
+for ordinary traits. A trait spells its receiver one way throughout —
+`self<'a>` in every signature, or `self` in every signature.
 
 A parameter typed by a constructor trait can say what the elements
 are: `|c: Collection<string>|` takes any collection of strings, and

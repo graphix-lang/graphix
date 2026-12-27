@@ -805,8 +805,8 @@ pub(crate) use typed_by_row;
 #[derive(Debug)]
 pub struct TypeDef {
     spec: Arc<Expr>,
-    scope: ModPath,
-    name: ArcStr,
+    pub(crate) scope: ModPath,
+    pub(crate) name: ArcStr,
     /// The registered representation this abstract one must be, compared
     /// at the check, once the typedefs it names are declared.
     unchanged_from: Option<Arc<env::AbstractRep>>,

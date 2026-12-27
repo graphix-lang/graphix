@@ -373,12 +373,20 @@ signature time a hidden `type X;` has no representation yet
 (`check_target`'s `declared` flag).
 
 The dispatchers are the operators (`CallSite::lower_core_call`:
-`Eq::eq(a, b)` ≡ `a == b`, `Display::fmt(x)` ≡ `"[x]"`, `Ord::cmp` a
-select over `<`/`>`), so `trait_contains` answers true for the three
-and the dispatchers work on every value. `bind::lower_over_operands`
-is the lowering device for union dispatch and the dispatcher sugar —
-operand NODES move into `let #x` bindings, never recompiled source
-(recompiling at typecheck1 cannot see a lambda's parameters).
+`Eq::eq(a, b)` ≡ `a == b`, `Display::fmt(x)` ≡ `"[x]"`, `Ord::cmp(a, b)`
+lowers directly to a three-way `Cmp` node calling `Value::cmp` once), so
+`trait_contains` answers true for the three and the dispatchers work on
+every value. A core-trait impl method may not capture a value `let`
+evaluated after a use of its type (`coretraits::check_core_impl_captures`),
+and a dynamic module may not implement a core trait for a `sig`-declared
+type without declaring the `impl` in `sig`. Maps built before a late
+`impl Ord` arrives (e.g. in a later REPL input) or before a dynamic
+module reload changes a `sig`-declared `Ord` keep their previous key
+order and must be rebuilt; the compiler emits a warning in both cases.
+`bind::lower_over_operands` is the lowering device for union dispatch
+and `Eq`/`Display` dispatcher sugar — operand NODES move into `let #x`
+bindings, never recompiled source (recompiling at typecheck1 cannot see
+a lambda's parameters).
 
 ## 7. v1 as built
 

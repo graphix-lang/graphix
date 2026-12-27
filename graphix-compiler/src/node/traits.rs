@@ -13,7 +13,7 @@ use super::{
     callsite::{ArgKey, CallSite},
     coretraits::method_ftype,
     genn::SynthCall,
-    lambda::LambdaDef,
+    lambda::{LambdaDef, MethodRequirement},
 };
 use crate::{
     AddrSet, BindId, CFlag, CompileCtx, DefAssertionKind, ExecCtx, Node, NodeView, Scope,
@@ -51,7 +51,6 @@ use netidx_core::{
     pack::{Pack, PackError, encode_varint},
     path::Path,
 };
-use netidx_value::Value;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::fmt::{Display, Write};
@@ -241,11 +240,15 @@ fn check_required_lambda(
 
 /// Verify every `#[pure]` / `#[sync]` requirement of `methods` on the checked
 /// lambda bound by `lookup`, siting any refusal at the method's expression.
+/// Methods that get a prototype (`prototyped`) are judged here only by what
+/// the definition's check proved (leaving unresolved trait calls to
+/// `check_def_assertions` after prototype analysis).
 fn check_method_assertions<'a>(
     ctx: &CompileCtx,
     trait_name: &str,
     methods: &[TraitMethodDef],
     require_def: bool,
+    prototyped: &nohash::IntSet<BindId>,
     mut lookup: impl FnMut(&TraitMethodDef) -> Option<(BindId, &'a Expr)>,
 ) -> Result<()> {
     for method in methods.iter().filter(|m| !m.requires.is_empty()) {
@@ -258,29 +261,16 @@ fn check_method_assertions<'a>(
             }
             continue;
         };
+        let _ = def.trait_method.set(MethodRequirement::new(
+            ArcStr::from(trait_name),
+            method.name.clone(),
+            &method.requires,
+        ));
+        let proven = prototyped.contains(&bind).then(|| *def.known_facts.lock());
         for name in method.requires.iter() {
             let kind = DefAssertionKind::from_name(name).expect("method requirement");
-            // CR claude for claude: [bug/high] A trait method's `#[pure]`/`#[sync]` is
-            // judged here with `unresolved_trait_facts` joined in, and
-            // `resolve_trait_call_facts` gives every call of a constructor trait's
-            // method (`def.hole`: `Collection`) the async floor without looking for the
-            // implementation. So a `Display`, `Eq` or `Ord` impl whose body calls
-            // `Collection::len(t.0)`, `sum`, `is_empty` and so on is refused as impure,
-            // and so is one calling an ordinary trait's method on a receiver whose type
-            // is still open (`Score::score(a + 1)`). The same body in a called
-            // `#[pure]` lambda builds, and `--check` accepts the impl. For a method
-            // that gets a prototype (`build_prototypes`, just after this), judge here
-            // only what the definition's check knows, and leave its unresolved trait
-            // calls to `check_def_assertions`, which judges the prototype's instance at
-            // the analysis (its facts do not exist before then). A refusal must still
-            // name the method and the trait (pinned in cr_compiler_node.rs). For a
-            // method with no prototype, and for an uncalled `#[pure]` lambda, which the
-            // same floor refuses, resolve a constructor trait's implementation by the
-            // receiver. probe:
-            // design/review-2026-12-26/repro/c-lambda-b-pure-method-collection-call.gx
-            // (c-lambda-b-01)
             if let Some(message) =
-                crate::analysis::assertion_failure(kind, def, None, ctx)
+                crate::analysis::assertion_failure(kind, def, proven, ctx)
             {
                 return Err(anyhow!(
                     "method {} of trait {trait_name} requires {message}",
@@ -403,7 +393,7 @@ fn peel_bare_aliases(env: &Env, t: &Type) -> Result<Option<Type>> {
 /// bare type aliases and collapsing a union of one constructor's applications
 /// (produced when an open receiver cell or generic parameter collects multiple
 /// applications of the same constructor).
-fn receiver_constructor(env: &Env, t: &Type) -> Result<Option<(Type, Type)>> {
+pub(crate) fn receiver_constructor(env: &Env, t: &Type) -> Result<Option<(Type, Type)>> {
     let Some(cur) = peel_bare_aliases(env, t)? else { return Ok(None) };
     let Type::Set(ms) = &cur else {
         // CR claude for claude: [bug/medium] The build refuses constructor trait calls
@@ -969,9 +959,15 @@ impl Update for Trait {
             }
             &*self.spec
         };
-        check_method_assertions(ctx, &self.def.name, &record.methods, false, |m| {
-            Some((m.default?, site_of(&m.name)))
-        })
+        let empty = nohash::IntSet::default();
+        check_method_assertions(
+            ctx,
+            &self.def.name,
+            &record.methods,
+            false,
+            &empty,
+            |m| Some((m.default?, site_of(&m.name))),
+        )
     }
 
     fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
@@ -1090,10 +1086,10 @@ impl Fulfils {
 
 #[derive(Debug)]
 pub struct Impl {
-    spec: Arc<Expr>,
+    pub(crate) spec: Arc<Expr>,
     pub(crate) def: Arc<ImplDef>,
     pub(crate) fulfils: Option<Fulfils>,
-    trait_def: Arc<TraitDef>,
+    pub(crate) trait_def: Arc<TraitDef>,
     pub(crate) body: Node,
     /// For a core trait, one never-run call site per method so the
     /// analysis reaches the method's body and verifies its implicit
@@ -1288,27 +1284,20 @@ pub(crate) fn check_target(
                     canonical.resolved.as_ref().map_or("", |(r, _)| r.canonical_scope())
                 }
             },
-            // CR claude for eric: [bug/medium] A constructor trait may be implemented
-            // for a variant union by whoever names it, but the overlap check refuses
-            // two unions that can share a value, and one common tag is enough: a
-            // package with `type Opt<'a> = [`Some('a), `None]` and another with `type
-            // Slot<'a> = [`Full('a), `None]`, each with an `impl Collection`, load
-            // alone and are refused together, and a program with its own such type
-            // stops compiling when it adds one of them. No edit in the program that
-            // uses both packages fixes it. design/traits.md section 4 keeps structural
-            // targets to the trait's package to prevent exactly this ("never a
-            // load-time surprise between strangers") and does not mention the
-            // exception, which the book and design/recursive_activations.md section 7
-            // do, without this consequence. Either require `Abstract<..>` for a
-            // constructor-trait target outside the trait's package, or keep the
-            // exception and say in all three that such an impl is for a program, not
-            // for a package others load. probe:
-            // design/review-2026-12-26/repro/c-traits-ctor-impl-strangers-conflict.sh
-            // The choice is D97 in cr-discuss.md. (c-traits-04)
-            Type::Variant(..) | Type::Set(_) => {
-                canonical.resolved.as_ref().map_or("", |(r, _)| r.canonical_scope())
+            _ => {
+                if !owns_trait && !sig_declared {
+                    if load_scope.is_some() {
+                        return Err(dyn_refused());
+                    }
+                    bail!(
+                        "impl {} for {target}: only the trait's own package ({trait_pkg}) \
+                         may implement it for a non-abstract type; wrap the type in \
+                         `Abstract<..>` (`type T<'a> = Abstract<..>`)",
+                        trait_def.name
+                    )
+                }
+                trait_pkg
             }
-            _ => "/core",
         };
         if !owns_trait && !owns_type(type_scope) && !sig_declared {
             if load_scope.is_some() {
@@ -1316,7 +1305,7 @@ pub(crate) fn check_target(
             }
             let type_pkg = env.package_root(type_scope);
             bail!(
-                "impl {} for {target}: a named type's implementation must live in the \
+                "impl {} for {target}: an abstract type's implementation must live in the \
                  type's package ({type_pkg}) or the trait's ({trait_pkg})",
                 trait_def.name
             )
@@ -1324,7 +1313,7 @@ pub(crate) fn check_target(
         if matches!(&canonical.typ, Type::Tuple(_) | Type::Struct(_) | Type::Fn(_)) {
             bail!(
                 "impl {} for {target}: a structural type is not a constructor-trait \
-                 target; wrap it in `Abstract<..>` or a variant",
+                 target; wrap it in `Abstract<..>`",
                 trait_def.name
             );
         }
@@ -1378,6 +1367,19 @@ pub(crate) fn check_target(
                     canonical.resolved.as_ref().map_or("", |(r, _)| r.canonical_scope())
                 }
             };
+            if !declared
+                && CoreTrait::of_id(trait_def.id).is_some()
+                && !sig_declared
+                && env.is_dyn_sig_abstract(type_scope, *id)
+            {
+                bail!(
+                    "impl {} for {target}: `{target}` is declared in this dynamic \
+                     module's sig, so its core-trait implementation must be declared \
+                     there too (add `impl {} for {target};` to `sig`)",
+                    trait_def.name,
+                    trait_def.name,
+                )
+            }
             if !owns_trait && !owns_type(type_scope) && !sig_declared {
                 if load_scope.is_some() {
                     return Err(dyn_refused());
@@ -2024,14 +2026,19 @@ impl Impl {
 
     /// The core-trait prototypes: a call site per method over
     /// synthesized argument bindings of the target type, typechecked
-    /// and statically resolved like any call, never updated.
-    fn build_prototypes(&mut self, ctx: &mut CompileCtx) -> Result<()> {
+    /// and statically resolved like any call, never updated. Returns the
+    /// method bindings that received a prototype.
+    fn build_prototypes(
+        &mut self,
+        ctx: &mut CompileCtx,
+    ) -> Result<LPooled<nohash::IntSet<BindId>>> {
+        let mut built: LPooled<nohash::IntSet<BindId>> = LPooled::take();
         let is_core = CoreTrait::of_id(self.def.trait_id).is_some();
         if !is_core
             && (!self.def.params.is_empty()
                 || !self.trait_def.methods.iter().any(|m| !m.requires.is_empty()))
         {
-            return Ok(());
+            return Ok(built);
         }
         let scope = Scope { lexical: self.def.scope.clone(), ..Scope::root() };
         let top_id = self.spec.id;
@@ -2087,10 +2094,11 @@ impl Impl {
                 }
             })?;
             if let Some(call) = call {
+                built.insert(*bind);
                 self.prototypes.push(call);
             }
         }
-        Ok(())
+        Ok(built)
     }
 }
 
@@ -2437,6 +2445,11 @@ impl Update for Impl {
 
     fn typecheck1(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         wrap!(self.body, self.body.typecheck1(ctx))?;
+        let prototyped = if self.prototypes.is_empty() {
+            wrap!(self.body, self.build_prototypes(ctx))?
+        } else {
+            LPooled::take()
+        };
         let site_of = |name: &str| {
             if let ExprKind::Impl(im) = &self.spec.kind
                 && let Some(m) = im.methods.iter().find(|m| {
@@ -2453,11 +2466,9 @@ impl Update for Impl {
             &self.trait_def.name,
             &self.trait_def.methods,
             true,
+            &prototyped,
             |m| Some((*self.def.methods.get(m.name.as_str())?, site_of(&m.name))),
         )?;
-        if self.prototypes.is_empty() {
-            wrap!(self.body, self.build_prototypes(ctx))?;
-        }
         Ok(())
     }
 
@@ -2672,7 +2683,7 @@ impl CallSite {
 
     /// A core trait's dispatcher is the operator it stands behind:
     /// `Eq::eq(a, b)` is `a == b`, `Display::fmt(x)` is `"[x]"`,
-    /// `Ord::cmp(a, b)` tests `<` and `>`.
+    /// `Ord::cmp(a, b)` is a three-way `Cmp` node.
     fn lower_core_call(
         &mut self,
         ctx: &mut CompileCtx,
@@ -2680,6 +2691,14 @@ impl CallSite {
     ) -> Result<Option<Node>> {
         let (mut operands, names) = self.take_operands(None)?;
         let spec = (*self.spec).clone();
+        if core == CoreTrait::Ord {
+            let mut iter = operands.drain(..);
+            let (Some((_, lhs)), Some((_, rhs))) = (iter.next(), iter.next()) else {
+                bailat!(spec, "core trait call without its other argument")
+            };
+            let node = super::op::Cmp::new(self.spec.clone(), lhs, rhs);
+            return self.lowering(ctx, node).map(Some);
+        }
         let mk = |kind: ExprKind| Expr::synth(&spec, kind);
         let mut positional = names
             .iter()
@@ -2689,9 +2708,6 @@ impl CallSite {
             bailat!(spec, "core trait call without its self argument")
         };
         let (a, b) = (&a, b.as_ref());
-        let tag = |t: &'static str| {
-            mk(ExprKind::Variant { tag: ArcStr::from(t), args: Arc::from_iter([]) })
-        };
         let e = match (core, b) {
             (CoreTrait::Display, _) => {
                 mk(ExprKind::StringInterpolate { args: Arc::from_iter([a.clone()]) })
@@ -2701,55 +2717,8 @@ impl CallSite {
                 lhs: Arc::new(a.clone()),
                 rhs: Arc::new(b.clone()),
             }),
-            // CR claude for claude: [perf/high] `Ord::cmp(a, b)` becomes a select over
-            // the tuple `(a < b, a > b)`, and a tuple is strict, so a user's `cmp` runs
-            // twice for each call. An implementation that recurses through
-            // `Ord::cmp(xs, ys)`, the natural way to write a list or tree order, runs
-            // 2^n times: sorting two equal 20-element lists takes 6.8 s and 2 GB, and
-            // 24 elements is killed at 6 GB. Lower the call to one three-way comparison
-            // that runs `cmp` once and gives the ordering, in place of the two
-            // operators and the select. probe:
-            // design/review-2026-12-26/repro/x-traits-abstract-ord-cmp-doubles.gx
-            // (x-traits-abstract-01)
-            (CoreTrait::Ord, Some(b)) => {
-                let lt = mk(ExprKind::BinOp {
-                    op: crate::expr::BinOp::Lt,
-                    lhs: Arc::new(a.clone()),
-                    rhs: Arc::new(b.clone()),
-                });
-                let gt = mk(ExprKind::BinOp {
-                    op: crate::expr::BinOp::Gt,
-                    lhs: Arc::new(a.clone()),
-                    rhs: Arc::new(b.clone()),
-                });
-                let scrutinee = mk(ExprKind::Tuple { args: Arc::from_iter([lt, gt]) });
-                let arm = |l: StructurePattern, r: StructurePattern, body: Expr| {
-                    (
-                        Pattern {
-                            type_predicate: None,
-                            structure_predicate: StructurePattern::Tuple {
-                                all: None,
-                                binds: Arc::from_iter([l, r]),
-                            },
-                            guard: None,
-                            pos: WrittenAt::NOWHERE,
-                            end: WrittenAt::NOWHERE,
-                        },
-                        body,
-                    )
-                };
-                let lit = |b: bool| StructurePattern::literal(Value::Bool(b));
-                let any = || StructurePattern::Ignore;
-                mk(ExprKind::Select(SelectExpr {
-                    arg: Arc::new(scrutinee),
-                    arms: Arc::from_iter([
-                        arm(lit(true), any(), tag("Less")),
-                        arm(any(), lit(true), tag("Greater")),
-                        arm(any(), any(), tag("Equal")),
-                    ]),
-                }))
-            }
-            (CoreTrait::Eq | CoreTrait::Ord, None) => {
+            (CoreTrait::Ord, _) => unreachable!("Ord lowered directly to Cmp"),
+            (CoreTrait::Eq, None) => {
                 bailat!(spec, "core trait call without its other argument")
             }
             (CoreTrait::Cast, _) => unreachable!("Cast has no operator"),

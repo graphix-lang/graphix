@@ -1099,6 +1099,11 @@ impl DefTable {
     /// The rows of the definition's labeled defaults as its check
     /// compiled them: a call's bind types its default from them, as an
     /// instance types its body.
+    /// The effect facts of a checked default lambda literal recorded in this table.
+    pub(crate) fn default_lambda_facts(&self, id: ExprId) -> Option<LambdaFacts> {
+        self.lambdas.get(&id).map(|t| t.facts)
+    }
+
     pub(super) fn record_defaults(
         &mut self,
         defaults: &[Node],

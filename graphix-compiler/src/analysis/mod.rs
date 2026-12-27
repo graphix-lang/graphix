@@ -363,18 +363,101 @@ fn formal_type_of_key<'a>(ft: &'a FnType, key: &ArgKey) -> Option<&'a Type> {
     }
 }
 
+fn rules_out_function(t: &Type, env: &Env, seen: &mut AHashSet<TypeDefId>) -> bool {
+    t.with_deref(|inner| match inner {
+        Some(
+            Type::Primitive(_)
+            | Type::Tuple(_)
+            | Type::Struct(_)
+            | Type::Array(_)
+            | Type::List(_)
+            | Type::Map(_)
+            | Type::Variant(..)
+            | Type::Abstract { .. }
+            | Type::ByRef(..)
+            | Type::Error(_)
+            | Type::Bottom,
+        ) => true,
+        Some(Type::Bound(b)) => {
+            matches!(b, Bound::Ordered | Bound::Discernible | Bound::Data)
+        }
+        Some(Type::Set(ms)) => {
+            !ms.is_empty() && ms.iter().all(|m| rules_out_function(m, env, seen))
+        }
+        Some(r @ Type::Ref(_)) => match r.lookup_ref_probe(env) {
+            Some((id, expanded)) => {
+                if !seen.insert(id) {
+                    return false;
+                }
+                let res = rules_out_function(&expanded, env, seen);
+                seen.remove(&id);
+                res
+            }
+            None => false,
+        },
+        _ => false,
+    })
+}
+
 pub(crate) fn may_be_function(t: &Type, env: &Env) -> bool {
-    fn walk(t: &Type, env: &Env, seen: &mut AHashSet<TypeDefId>) -> bool {
-        t.with_deref(|inner| match inner {
-            None | Some(Type::Fn(_) | Type::Any) => true,
-            Some(Type::Bound(b)) => matches!(b, Bound::Function),
-            Some(Type::Set(ms)) => ms.iter().any(|m| walk(m, env, seen)),
-            Some(r @ Type::Ref(_)) => match r.lookup_ref_probe(env) {
+    fn var_may_be_function(
+        lower: &[Type],
+        above: &[Type],
+        env: &Env,
+        seen: &mut AHashSet<TypeDefId>,
+        cells: &mut crate::typ::PinnedNodeSet,
+    ) -> bool {
+        if above.iter().any(|u| rules_out_function(u, env, seen)) {
+            return false;
+        }
+        if lower.is_empty() {
+            true
+        } else {
+            lower.iter().any(|l| walk(l, env, seen, cells))
+        }
+    }
+    fn walk(
+        t: &Type,
+        env: &Env,
+        seen: &mut AHashSet<TypeDefId>,
+        cells: &mut crate::typ::PinnedNodeSet,
+    ) -> bool {
+        crate::stack::ensure_sufficient(|| match t {
+            Type::TVar(tv) => {
+                if !cells.insert_id(tv.cell_addr()) {
+                    return false;
+                }
+                match tv.binding() {
+                    Some(b) => walk(&b, env, seen, cells),
+                    None => {
+                        let lower = tv.cell_lower();
+                        let above = tv.cell_above();
+                        var_may_be_function(&lower, &above, env, seen, cells)
+                    }
+                }
+            }
+            Type::Rigid(r) => {
+                if !cells.insert_id(r.slot_addr()) {
+                    return false;
+                }
+                var_may_be_function(&r.lower(), &r.bounds(), env, seen, cells)
+            }
+            Type::Scheme(sr) => {
+                if !cells.insert_id(sr.slot_addr()) {
+                    return false;
+                }
+                var_may_be_function(&sr.lower(), &sr.bounds(), env, seen, cells)
+            }
+            Type::Settled(s) => walk(&s.typ, env, seen, cells),
+            Type::Fn(_) | Type::Any => true,
+            Type::Bound(b) => matches!(b, Bound::Function),
+            Type::Set(ms) => ms.iter().any(|m| walk(m, env, seen, cells)),
+            Type::Ref(_) => match t.lookup_ref_probe(env) {
                 Some((id, expanded)) => {
                     if !seen.insert(id) {
                         return false;
                     }
-                    let res = walk(&expanded, env, seen);
+                    let res = walk(&expanded, env, seen, cells);
                     seen.remove(&id);
                     res
                 }
@@ -384,7 +467,8 @@ pub(crate) fn may_be_function(t: &Type, env: &Env) -> bool {
         })
     }
     let mut seen: LPooled<AHashSet<TypeDefId>> = LPooled::take();
-    walk(t, env, &mut seen)
+    let mut cells = crate::typ::PinnedNodeSet::new();
+    walk(t, env, &mut seen, &mut cells)
 }
 
 fn is_callback_formal(ft: &FnType, formal: &Type, env: &Env) -> bool {

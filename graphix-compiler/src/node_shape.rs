@@ -263,6 +263,7 @@ pub fn kind_name(view: &NodeView<'_>) -> &'static str {
         V::Gt(_) => "Gt",
         V::Lte(_) => "Lte",
         V::Gte(_) => "Gte",
+        V::Cmp(_) => "Cmp",
         V::And(_) => "And",
         V::Or(_) => "Or",
         V::Not(_) => "Not",

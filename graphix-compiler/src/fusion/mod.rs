@@ -1562,6 +1562,7 @@ pub(crate) fn binary_operands<'a>(
         V::Gt(n) => (&n.lhs, &n.rhs, &n.fork),
         V::Lte(n) => (&n.lhs, &n.rhs, &n.fork),
         V::Gte(n) => (&n.lhs, &n.rhs, &n.fork),
+        V::Cmp(n) => (&n.lhs, &n.rhs, &n.fork),
         V::And(n) => (&n.lhs, &n.rhs, &n.fork),
         V::Or(n) => (&n.lhs, &n.rhs, &n.fork),
         _ => return None,

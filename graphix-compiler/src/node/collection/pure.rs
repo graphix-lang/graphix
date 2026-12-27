@@ -391,6 +391,7 @@ fn inspect_pure_call(
                 | NodeView::Gt(_)
                 | NodeView::Lte(_)
                 | NodeView::Gte(_)
+                | NodeView::Cmp(_)
                 | NodeView::StringInterpolate(_)
                 | NodeView::Map(_)
                 | NodeView::MapRef(_)

@@ -12,6 +12,7 @@ use crate::{
         emit::{
             BodyCx, CompiledExpr, emit_arith_node, emit_bool_node,
             emit_checked_arith_node, emit_cmp_node, emit_neg_node, emit_not_node,
+            emit_three_way_cmp_node,
         },
     },
     image::{
@@ -30,6 +31,7 @@ use enumflags2::BitFlags;
 use netidx_core::pack::{Pack, PackError};
 use netidx_value::{Typ, Value};
 use smallvec::SmallVec;
+use std::sync::LazyLock;
 use triomphe::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -82,6 +84,7 @@ macro_rules! binary_node {
         }
 
         impl $name {
+            #[allow(dead_code)]
             pub(crate) fn compile(
                 ctx: &mut CompileCtx,
                 flags: BitFlags<CFlag>,
@@ -404,6 +407,84 @@ compare_op!(Lt, <, true);
 compare_op!(Gt, >, true);
 compare_op!(Lte, <=, true);
 compare_op!(Gte, >=, true);
+
+pub(crate) static LESS: LazyLock<Value> =
+    LazyLock::new(|| crate::rep::make_variant(literal!("Less"), []));
+pub(crate) static EQUAL: LazyLock<Value> =
+    LazyLock::new(|| crate::rep::make_variant(literal!("Equal"), []));
+pub(crate) static GREATER: LazyLock<Value> =
+    LazyLock::new(|| crate::rep::make_variant(literal!("Greater"), []));
+
+fn ordering_type() -> Type {
+    use crate::{TypSlice, expr::WrittenAt};
+    static TYP: LazyLock<Type> = LazyLock::new(|| {
+        Type::Set(TypSlice::from_iter([
+            Type::Variant(literal!("Less"), TypSlice::from_iter([]), WrittenAt::NOWHERE),
+            Type::Variant(literal!("Equal"), TypSlice::from_iter([]), WrittenAt::NOWHERE),
+            Type::Variant(
+                literal!("Greater"),
+                TypSlice::from_iter([]),
+                WrittenAt::NOWHERE,
+            ),
+        ]))
+        .normalize()
+    });
+    TYP.clone()
+}
+
+binary_node!(Cmp, ordering_type(), state: Equality, {
+    fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
+        if matches!(self.state, Equality::Undecided) {
+            self.state = Equality::of(&ctx.env, self.lhs.typ(), self.rhs.typ(), true);
+        }
+        let (l, r, trig, tag) = gated_operands!(self, ctx);
+        if matches!(self.state, Equality::OrderRefs) {
+            let valid = coretraits::with_value_hooks(ctx, || {
+                l.with_value(crate::reference::orderable)
+                    && r.with_value(crate::reference::orderable)
+            });
+            if !valid {
+                if trig {
+                    let site = diagnostic_site(&self.spec);
+                    report_failure!(&format_compact!(
+                        "references have no order, including under Any {site}"
+                    ));
+                }
+                return self.resident.set_bottom_as(tag);
+            }
+        }
+        let ord = match &self.state {
+            Equality::Values { hooks: false } => {
+                l.with_value(|lv| r.with_value(|rv| lv.cmp(rv)))
+            }
+            _ => coretraits::with_value_hooks(ctx, || {
+                l.with_value(|lv| r.with_value(|rv| lv.cmp(rv)))
+            }),
+        };
+        let v = match ord {
+            std::cmp::Ordering::Less => LESS.clone(),
+            std::cmp::Ordering::Equal => EQUAL.clone(),
+            std::cmp::Ordering::Greater => GREATER.clone(),
+        };
+        self.resident.set(TagValue::tagged(v, tag))
+    }
+
+    fn emit_clif(&self, cx: &mut BodyCx) -> Result<CompiledExpr> {
+        emit_three_way_cmp_node(cx, &self.lhs, &self.rhs)
+    }
+});
+
+impl Cmp {
+    pub(crate) fn new(spec: Arc<Expr>, lhs: Node, rhs: Node) -> Node {
+        Self::node(spec, ordering_type(), lhs, rhs, Default::default())
+    }
+
+    fn typecheck_own(&mut self, ctx: &mut CompileCtx) -> Result<()> {
+        let (lt, rt) = (self.lhs.typ(), self.rhs.typ());
+        wrap!(self, compared_by_bounds(&ctx.env, lt, rt, Bound::Ordered))?;
+        Ok(())
+    }
+}
 
 /// Moving place reference cells watched by an `==`/`!=` over references so
 /// comparisons over held copies wake and recompute when a cell's path moves.

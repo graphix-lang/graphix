@@ -7166,3 +7166,399 @@ run!(
         let f = |x: i64| Base::b(x)
     "#
 );
+
+run!(
+    pure_core_methods_calling_collection_and_array_wrappers,
+    r#"{
+        type T = Abstract<Array<i64>>;
+        impl Display for T {
+            let fmt = |t| "n=[Collection::len(t.0)],s=[Collection::sum(t.0)],e=[Collection::is_empty(t.0)],a=[array::sum(t.0)]"
+        };
+        impl Eq for T {
+            let eq = |a, b| Collection::sum(a.0) == Collection::sum(b.0)
+        };
+        impl Ord for T {
+            let cmp = |a, b| Ord::cmp(array::max(a.0), array::max(b.0))
+        };
+        let x = T([1, 2]);
+        let y = T([3]);
+        ("[x]", x == y, x < y)
+    }"#,
+    prints(r#"["n=2,s=3,e=false,a=3", true, true]"#);
+    FuseExpect::Jit
+);
+
+run!(
+    pure_core_display_calling_trait_on_open_expr,
+    r#"{
+        trait Score { val score: fn(self) -> i64 };
+        impl Score for i64 { let score = |x| x * 2 };
+        type T = Abstract<i64>;
+        impl Display for T { let fmt = |t| "s=[Score::score(t.0 + 1)]" };
+        "[T(4)]"
+    }"#,
+    is(Value::String("s=10".into()));
+    FuseExpect::Jit
+);
+
+run!(
+    pure_core_display_calling_impure_trait_on_open_expr_refused,
+    r#"{
+        trait Score { val score: fn(self) -> i64 };
+        impl Score for i64 { let score = |x| count(x) };
+        type T = Abstract<i64>;
+        impl Display for T { let fmt = |t| "s=[Score::score(t.0 + 1)]" };
+        "[T(4)]"
+    }"#,
+    refused("method fmt of trait Display requires #[pure]: this function is not a pure function");
+    FuseExpect::None;
+    build_only
+);
+
+run!(
+    uncalled_pure_lambda_calling_collection_and_array_wrappers,
+    r#"{
+        let s1 = #[pure] |a: Array<i64>| Collection::len(a);
+        let s2 = #[pure] |a: Array<i64>| Collection::sum(a);
+        let s3 = #[pure] |a: Array<i64>| array::max(a);
+        1
+    }"#,
+    is(Value::I64(1))
+);
+
+run!(
+    uncalled_pure_lambda_calling_impure_collection_callback_refused,
+    r#"{
+        let s = #[pure] |a: Array<i64>| Collection::fold(a, 0, |acc, x| acc + count(x));
+        1
+    }"#,
+    refused("#[pure]: this function is not a pure function");
+    FuseExpect::None;
+    build_only
+);
+
+run!(
+    pure_and_sync_def_assertions_over_wrapper_open_arg_and_default,
+    r#"{
+        let app = |f, x: i64| f(x);
+        let app_def = |#f = |v: i64| v, x: i64| f(x);
+        let s1 = #[pure] |a: Array<i64>| array::max(a);
+        let s2 = #[sync] |a: Array<i64>| array::max(a);
+        let s3 = #[pure] |t: i64| app(|v| v, t + 1);
+        let s4 = #[pure] |t: i64| app_def(t);
+        (s1([1, 3])$, s2([2, 4])$, s3(5), s4(7))
+    }"#,
+    prints("[i64:3, i64:4, i64:6, i64:7]")
+);
+
+run!(
+    async_def_assertion_refuses_pure_wrapper_call,
+    r#"{
+        let s = #[async] |a: Array<i64>| array::max(a);
+        s([1])
+    }"#,
+    refused("#[async]: this function is sync");
+    FuseExpect::None;
+    build_only
+);
+
+run!(
+    pure_def_assertion_refuses_impure_omitted_fn_default,
+    r#"{
+        let app_def = |#f = |v: i64| count(v), x: i64| f(x);
+        let s = #[pure] |t: i64| app_def(t);
+        s(1)
+    }"#,
+    refused("#[pure]: this function is not a pure function");
+    FuseExpect::None;
+    build_only
+);
+
+run!(
+    ord_cmp_runs_once_for_recursive_abstract_list,
+    r#"{
+        type L = Abstract<[`Nil, `Cons(i64, L)]>;
+        impl Ord for L {
+            let cmp = |a, b| select (a.0, b.0) {
+                (`Nil, `Nil) => `Equal,
+                (`Nil, _) => `Less,
+                (_, `Nil) => `Greater,
+                (`Cons(x, xs), `Cons(y, ys)) => select Ord::cmp(x, y) {
+                    `Equal => Ord::cmp(xs, ys),
+                    o => o
+                }
+            }
+        };
+        let mk = |n: i64| -> L array::fold(array::init(n, |i| i), L(`Nil), |acc, i| L(`Cons(i, acc)));
+        let a = mk(24);
+        let b = mk(24);
+        let c = mk(23);
+        (Ord::cmp(a, b), Ord::cmp(c, a), array::len(array::sort([a, b])))
+    }"#,
+    prints(r#"["Equal", "Less", i64:2]"#);
+    FuseExpect::Jit
+);
+
+run!(
+    core_trait_capture_below_use_eq_refused,
+    r#"{
+        type P = Abstract<i64>;
+        let r = P(1) == P(2);
+        let scale = 10;
+        impl Eq for P { let eq = |x, y| x.0 % scale == y.0 % scale };
+        r
+    }"#,
+    refused("captures `scale`");
+    FuseExpect::None
+);
+
+run!(
+    core_trait_capture_below_use_ord_refused,
+    r#"{
+        type P = Abstract<string>;
+        let m = {P("low") => 1, P("high") => 2};
+        let rank = {"low" => 0, "high" => 2};
+        impl Ord for P { let cmp = |x, y| Ord::cmp(rank{x.0}$, rank{y.0}$) };
+        map::len(m)
+    }"#,
+    refused("captures `rank`");
+    FuseExpect::None
+);
+
+run!(
+    core_trait_capture_below_use_display_refused,
+    r#"{
+        type P = Abstract<i64>;
+        let r = "[P(1)]";
+        let pre = "P:";
+        impl Display for P { let fmt = |x| "[pre][x.0]" };
+        r
+    }"#,
+    refused("captures `pre`");
+    FuseExpect::None
+);
+
+run!(
+    core_trait_capture_below_use_cast_refused,
+    r#"{
+        type P = Abstract<i64>;
+        let r = json::write_str(P(1));
+        let scale = 10;
+        impl Cast for P { let to_value = |x| x.0 * scale };
+        r
+    }"#,
+    refused("captures `scale`");
+    FuseExpect::None
+);
+
+run!(
+    core_trait_capture_below_use_via_helper_refused,
+    r#"{
+        type P = Abstract<i64>;
+        let r = P(1) == P(2);
+        let scale = 10;
+        let helper = |x: i64| x % scale;
+        impl Eq for P { let eq = |x, y| helper(x.0) == helper(y.0) };
+        r
+    }"#,
+    refused("captures `scale`");
+    FuseExpect::None
+);
+
+run!(
+    core_trait_capture_below_submodule_use_refused,
+    refused("captures `scale`"),
+    "/test.gx" => r#"
+        mod p;
+        let result = p::sub::r
+    "#,
+    "/test/p.gxi" => r#"
+        type P;
+        impl Eq for P;
+        val mk: fn(x: i64) -> P;
+        mod sub;
+    "#,
+    "/test/p.gx" => r#"
+        type P = Abstract<i64>;
+        let mk = |x| P(x);
+        mod sub;
+        let scale = 10;
+        impl Eq for P { let eq = |x, y| x.0 % scale == y.0 % scale }
+    "#,
+    "/test/p/sub.gx" => r#"
+        use super::{mk};
+        let r = mk(1) == mk(2)
+    "#
+);
+
+run!(
+    core_trait_capture_above_use_allowed,
+    r#"{
+        type P = Abstract<i64>;
+        let scale = 10;
+        let pre = "P:";
+        impl Eq for P { let eq = |x, y| x.0 % scale == y.0 % scale };
+        impl Display for P { let fmt = |x| "[pre][x.0]" };
+        impl Cast for P { let to_value = |x| x.0 * scale };
+        (P(1) == P(2), P(1) == P(11), "[P(1)]", json::write_str(P(1))$)
+    }"#,
+    prints(r#"[false, true, "P:1", "{\"P\":10}"]"#);
+    FuseExpect::None
+);
+
+run!(
+    dynamic_module_undeclared_core_impl_for_sig_type_refused,
+    r#"{
+        let st = mod d dynamic {
+            sig { use core; type C; val mk: fn(x: i64) -> C };
+            source r"type C = Abstract<i64>; impl Cast for C { let to_value = |c: C| c.0 * 10 }; let mk = |x| C(x)"
+        };
+        select st {
+            error as e => select e.0 { `DynamicLoadError(msg) => msg },
+            null as _ => never()
+        }
+    }"#,
+    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if s.contains("add `impl Cast for C;` to `sig`"))
+);
+
+run!(
+    dynamic_module_sig_type_without_cast_names_interface_not_rust,
+    r#"{
+        let sd = mod d dynamic {
+            sig { use core; type C; val mk: fn(x: i64) -> C };
+            source never()
+        };
+        sd ~ json::write_str(d::mk(1))$
+    }"#,
+    |v: Result<&Value>| matches!(v, Err(e) if {
+        let s = format!("{e:#}");
+        s.contains("declare `impl Cast for C;` in module") && !s.contains("Rust type")
+    });
+    FuseExpect::None
+);
+
+run!(
+    constructor_trait_non_abstract_outside_package_refused,
+    r#"{
+        type Opt<'a> = [`Some('a), `None];
+        impl Collection for Opt<'_> {
+            let fold = |o, init, f| select o { `Some(x) => f(init, x), `None => init };
+            let filter_map = |o, f| select o { `Some(x) => select f(x) { null as _ => `None, `Keep(y) => `Some(y) }, `None => `None };
+            let flat_map = |o, f| select o { `Some(x) => f(x), `None => `None }
+        };
+        1
+    }"#,
+    refused("only the trait's own package (/core) may implement it for a non-abstract type");
+    FuseExpect::None
+);
+
+run!(
+    constructor_trait_abstract_outside_package_allowed,
+    r#"{
+        type Opt<'a> = Abstract<[`Some('a), `None]>;
+        impl Collection for Opt<'_> {
+            let fold = |o, init, f| select o.0 { `Some(x) => f(init, x), `None => init };
+            let filter_map = |o, f| select o.0 {
+                `Some(x) => select f(x) { null as _ => Opt(`None), `Keep(y) => Opt(`Some(y)) },
+                `None => Opt(`None)
+            };
+            let flat_map = |o, f| select o.0 { `Some(x) => f(x), `None => Opt(`None) }
+        };
+        Collection::fold(Opt(`Some(4)), 10, |acc, x| acc + x)
+    }"#,
+    is(Value::I64(14))
+);
+
+run!(
+    core_eq_and_ord_mixed_instantiations_under_any,
+    r#"{
+        type Box<'a> = Abstract<'a>;
+        impl Eq for Box<i64> { let eq = |a, b| a.0 % 10 == b.0 % 10 };
+        impl Eq for Box<string> { let eq = |a, b| true };
+        impl Ord for Box<i64> { let cmp = |a, b| Ord::cmp(b.0, a.0) };
+        let i1: Any = Box(1);
+        let i11: Any = Box(11);
+        let s1: Any = Box("a");
+        let s2: Any = Box("b");
+        (i1 == i11, s1 == s2, i1 == s1, Box(2) < Box(1), i1 < s1 || s1 < i1)
+    }"#,
+    prints("[true, true, false, true, true]")
+);
+
+async fn late_ord_in_later_input_warns_about_existing_maps(mode: Mode) -> Result<()> {
+    let (tx, _rx) = mpsc::channel(100);
+    let flags = mode.flags() | CFlag::WarningsAreErrors;
+    let ctx = TestCtx::start(
+        config(tx, &crate::TEST_REGISTER, vec![], |ctx| {
+            ctx.control.set_par_mode(mode.par())
+        })?
+        .flags(flags),
+    )
+    .await?;
+    let _e1 = ctx.rt.compile(literal!("type K = Abstract<string>")).await?;
+    let _e2 = ctx.rt.compile(literal!(r#"let m = {K("a") => 1, K("b") => 2}"#)).await?;
+    let err = ctx
+        .rt
+        .compile(literal!("impl Ord for K { let cmp = |a, b| Ord::cmp(b.0, a.0) }"))
+        .await
+        .expect_err("expected late Ord warning under WarningsAreErrors");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("must be rebuilt"),
+        "expected late Ord warning mentioning map rebuild, got: {msg}"
+    );
+    ctx.shutdown().await;
+    Ok(())
+}
+
+modes!(late_ord_in_later_input_warns_about_existing_maps);
+
+async fn reloaded_ord_in_dynamic_module_warns_about_existing_maps(
+    mode: Mode,
+) -> Result<()> {
+    let (tx, mut rx) = mpsc::channel(100);
+    let flags = mode.flags() | CFlag::WarningsAreErrors;
+    let ctx = TestCtx::start(
+        config(tx, &crate::TEST_REGISTER, vec![], |ctx| {
+            ctx.control.set_par_mode(mode.par())
+        })?
+        .flags(flags),
+    )
+    .await?;
+    let compiled = ctx
+        .rt
+        .compile(literal!(
+            r#"{
+                let mut src = r"type W = Abstract<i64>; impl Ord for W { let cmp = |a, b| Ord::cmp(a.0, b.0) }; let mk = |x| W(x)";
+                let st = mod foo dynamic {
+                    sig { use core; type W; impl Ord for W; val mk: fn(x: i64) -> W };
+                    source src
+                };
+                src <- once(st) ~ r"type W = Abstract<i64>; impl Ord for W { let cmp = |a, b| Ord::cmp(b.0, a.0) }; let mk = |x| W(x)";
+                select st {
+                    error as e => select e.0 { `DynamicLoadError(msg) => msg },
+                    null as _ => never()
+                }
+            }"#
+        ))
+        .await?;
+    let eid = compiled.exprs[0].id;
+    ctx.rt.wait_settled().await?;
+    let mut val = None;
+    while let Ok(mut batch) = rx.try_recv() {
+        for e in batch.drain(..) {
+            if let graphix_compiler::rt::GXEvent::Updated(id, v) = e
+                && id == eid
+            {
+                val = Some(v);
+            }
+        }
+    }
+    ctx.shutdown().await;
+    match val {
+        Some(Value::String(s)) if s.contains("must be rebuilt") => Ok(()),
+        other => anyhow::bail!("expected reload Ord rebuild warning, got {other:?}"),
+    }
+}
+
+modes!(reloaded_ord_in_dynamic_module_warns_about_existing_maps);

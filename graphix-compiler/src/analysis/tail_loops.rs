@@ -1,6 +1,6 @@
 use super::{
     call_graph::{StaticCallGraph, StaticEdge, strongly_connected},
-    effects::{InstanceFacts, def_facts, unresolved_trait_facts},
+    effects::{InstanceFacts, def_facts, def_known_facts, unresolved_trait_facts},
     lambda_def, var_varies,
 };
 use crate::{
@@ -264,31 +264,19 @@ pub(super) fn check_def_assertions(
         else {
             continue;
         };
-        // CR claude for claude: [bug/high] A covered definition's fold starts from
-        // `def_facts(d)`, and `def_body_facts` stores there, as async, whatever the
-        // definition's check could not resolve yet: a callee over a trait method
-        // (`array::max`, `sum`, `all`, `is_empty`, ..), an argument beside a callback
-        // whose type is still an open cell (`app(|v| v, t + 1)`, where
-        // `may_be_function` answers true), and an omitted default that is a function (a
-        // placeholder). The instances know better, but the join keeps the guess, so
-        // `#[pure]` and `#[sync]` refuse these pure functions, `#[async]` accepts them,
-        // and no `Display`, `Eq` or `Ord` impl can call `array::sum`. Keep the guess
-        // apart from what the check knows: judge a covered definition by the known
-        // facts and its instances', and use the guess only for an uncalled definition
-        // and for a caller outside the analysis. Then make the guess smaller: read an
-        // open cell by its lower bounds as `each_held_fn` does, skip the placeholder,
-        // and give a callee's unresolved trait call the caller's receiver where it is
-        // known (`array::max`'s own entry has none, so it always gets the async floor).
-        // probe: design/review-2026-12-26/repro/c-lambda-b-pure-refuses-pure-calls.sh
-        // (c-lambda-b-02)
-        let d_facts = graph
-            .instances
-            .iter()
-            .filter(|(_, g)| g.id() == d.id)
-            .fold(def_facts(d), |acc, (iid, _)| acc.join(facts[iid]));
+        let d_facts = if is_covered {
+            graph
+                .instances
+                .iter()
+                .filter(|(_, g)| g.id() == d.id)
+                .fold(def_known_facts(d), |acc, (iid, _)| acc.join(facts[iid]))
+        } else {
+            def_facts(d)
+        };
         if let Some(msg) =
             assertion_failure(a.kind, d, is_covered.then_some(d_facts), ctx)
         {
+            let kind = a.kind;
             let spec = a.spec.clone();
             if runtime_bind {
                 if a.said {
@@ -298,7 +286,15 @@ pub(super) fn check_def_assertions(
                     p.said = true;
                 }
             }
-            return Err(anyhow!("{msg}").at(&spec));
+            let err = match d.trait_method.get() {
+                Some(tm) if tm.matches(kind) => anyhow!(
+                    "method {} of trait {} requires {msg}",
+                    tm.method_name,
+                    tm.trait_name
+                ),
+                _ => anyhow!("{msg}"),
+            };
+            return Err(err.at(&spec));
         }
         if !is_covered {
             continue;

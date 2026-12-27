@@ -966,13 +966,13 @@ run!(
     two_dyn_mods_private_constructor_trait_impl_no_conflict,
     r#"{
         let code = r"
-            type Tree<'a> = [`Leaf('a), `Node(Array<Tree<'a>>)];
+            type Tree<'a> = Abstract<[`Leaf('a), `Node(Array<Tree<'a>>)]>;
             impl Collection for Tree<'_> {
                 let fold = |t, init, f| init;
-                let filter_map = |t, f| `Node([]);
-                let flat_map = |t, f| `Node([])
+                let filter_map = |t, f| Tree(`Node([]));
+                let flat_map = |t, f| Tree(`Node([]))
             };
-            let t: Tree<i64> = `Leaf(1);
+            let t: Tree<i64> = Tree(`Leaf(1));
             let v = Collection::len(t)
         ";
         let st1 = mod m1 dynamic {
@@ -999,7 +999,7 @@ run!(
         };
         Collection::fold((1, 2), 0, |a, x| a + x)
     }"#,
-    refused("must live in the type's package");
+    refused("only the trait's own package (/core) may implement it for a non-abstract type");
     FuseExpect::None
 );
 

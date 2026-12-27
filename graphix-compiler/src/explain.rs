@@ -253,6 +253,7 @@ impl<'a> Explain<'a> {
             | NodeView::Gt(_)
             | NodeView::Lte(_)
             | NodeView::Gte(_)
+            | NodeView::Cmp(_)
             | NodeView::And(_)
             | NodeView::Or(_)
             | NodeView::Not(_)

@@ -12,13 +12,14 @@ use crate::{
     env::{Env, TraitMethodRef},
     fusion,
     node::{
-        callsite::{ArgKey, CallSite},
+        callsite::{ArgKey, ArgStage, CallSite},
         lambda::{GXLambda, LambdaDef, ParamCalls},
     },
     profile::{self, Phase},
     tracked::TrackedMap,
-    typ::Type,
+    typ::{FnType, Type},
 };
+use ahash::AHashMap;
 use nohash::{IntMap, IntSet};
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
@@ -78,7 +79,7 @@ pub(super) fn infer_effects(
             && !d.is_collection()
             && !d.calls_param()
         {
-            d.join_facts(eff[iid]);
+            d.join_proven_facts(eff[iid]);
         }
     }
     eff
@@ -86,6 +87,10 @@ pub(super) fn infer_effects(
 
 pub(super) fn def_facts(d: &LambdaDef) -> LambdaFacts {
     *d.facts.lock()
+}
+
+pub(super) fn def_known_facts(d: &LambdaDef) -> LambdaFacts {
+    *d.known_facts.lock()
 }
 
 /// Reduce one instance body (nested lambda bodies excluded) to its
@@ -105,11 +110,241 @@ fn body_facts(
     BodyFacts { lambda: g.id(), known, callees }
 }
 
+fn collect_sig_cells(t: &Type, min_depth: u32, out: &mut IntSet<usize>) {
+    let mut seen = crate::typ::PinnedNodeSet::new();
+    fn walk(
+        t: &Type,
+        min_depth: u32,
+        seen: &mut crate::typ::PinnedNodeSet,
+        out: &mut IntSet<usize>,
+    ) {
+        crate::stack::ensure_sufficient(|| match t {
+            Type::TVar(tv) => {
+                if !seen.insert_id(tv.cell_addr()) {
+                    return;
+                }
+                match tv.binding() {
+                    Some(b) => walk(&b, min_depth, seen, out),
+                    None if tv.level().depth() >= min_depth => {
+                        out.insert(tv.cell_addr());
+                    }
+                    None => (),
+                }
+            }
+            t if !seen.visit_part(t) => (),
+            t => t.for_each_child(&mut |c| walk(c, min_depth, seen, out)),
+        });
+    }
+    walk(t, min_depth, &mut seen, out);
+}
+
+fn has_foreign_unbound_tvar(t: &Type, allowed_cells: Option<&IntSet<usize>>) -> bool {
+    let mut seen = crate::typ::PinnedNodeSet::new();
+    fn walk(
+        t: &Type,
+        allowed: Option<&IntSet<usize>>,
+        seen: &mut crate::typ::PinnedNodeSet,
+    ) -> bool {
+        crate::stack::ensure_sufficient(|| match t {
+            Type::TVar(tv) => {
+                if !seen.insert_id(tv.cell_addr()) {
+                    return false;
+                }
+                match tv.binding() {
+                    Some(b) => walk(&b, allowed, seen),
+                    None => !allowed.is_some_and(|s| s.contains(&tv.cell_addr())),
+                }
+            }
+            t if !seen.visit_part(t) => false,
+            t => {
+                let mut found = false;
+                t.for_each_child(&mut |c| {
+                    if !found {
+                        found = walk(c, allowed, seen);
+                    }
+                });
+                found
+            }
+        })
+    }
+    walk(t, allowed_cells, &mut seen)
+}
+
+fn match_scheme_args(
+    formal: &Type,
+    actual: &Type,
+    env: &Env,
+    out: &mut AHashMap<usize, Type>,
+) {
+    crate::stack::ensure_sufficient(|| {
+        let Some(actual_d) = actual.deref_cloned() else {
+            if let Type::Scheme(sr) = formal {
+                out.entry(sr.slot_addr()).or_insert_with(|| actual.clone());
+            }
+            return;
+        };
+        let actual = &actual_d;
+        match formal {
+            Type::Scheme(sr) => {
+                out.entry(sr.slot_addr()).or_insert_with(|| actual.clone());
+            }
+            Type::App(fc, fa) => {
+                if let Ok(Some((ac, aa))) = Type::app_split(actual, env) {
+                    match_scheme_args(fc, &ac, env, out);
+                    match_scheme_args(fa, &aa, env, out);
+                }
+            }
+            Type::Array(f) => {
+                if let Type::Array(a) = actual {
+                    match_scheme_args(f, a, env, out);
+                }
+            }
+            Type::List(f) => {
+                if let Type::List(a) = actual {
+                    match_scheme_args(f, a, env, out);
+                }
+            }
+            Type::Error(f) => {
+                if let Type::Error(a) = actual {
+                    match_scheme_args(f, a, env, out);
+                }
+            }
+            Type::ByRef(_, f) => {
+                if let Type::ByRef(_, a) = actual {
+                    match_scheme_args(f, a, env, out);
+                }
+            }
+            Type::Map(fm) => {
+                if let Type::Map(am) = actual {
+                    match_scheme_args(&fm.key, &am.key, env, out);
+                    match_scheme_args(&fm.value, &am.value, env, out);
+                }
+            }
+            Type::Tuple(fs) => {
+                if let Type::Tuple(as_) = actual
+                    && fs.len() == as_.len()
+                {
+                    for (f, a) in fs.iter().zip(as_.iter()) {
+                        match_scheme_args(f, a, env, out);
+                    }
+                }
+            }
+            Type::Struct(fs) => {
+                if let Type::Struct(as_) = actual
+                    && fs.len() == as_.len()
+                {
+                    for ((fnm, ft, _), (anm, at, _)) in fs.iter().zip(as_.iter()) {
+                        if fnm == anm {
+                            match_scheme_args(ft, at, env, out);
+                        }
+                    }
+                }
+            }
+            Type::Variant(ft, fs, _) => {
+                if let Type::Variant(at, as_, _) = actual
+                    && ft == at
+                    && fs.len() == as_.len()
+                {
+                    for (f, a) in fs.iter().zip(as_.iter()) {
+                        match_scheme_args(f, a, env, out);
+                    }
+                }
+            }
+            Type::Abstract { id: fid, params: fp } => {
+                if let Type::Abstract { id: aid, params: ap } = actual
+                    && fid == aid
+                    && fp.len() == ap.len()
+                {
+                    for (f, a) in fp.iter().zip(ap.iter()) {
+                        match_scheme_args(f, a, env, out);
+                    }
+                }
+            }
+            Type::Ref(fr) => {
+                if let Type::Ref(ar) = actual
+                    && fr.params.len() == ar.params.len()
+                {
+                    let same = match (fr.resolve_in(env), ar.resolve_in(env)) {
+                        (Some(fd), Some(ad)) => fd.def_key() == ad.def_key(),
+                        _ => fr.name == ar.name,
+                    };
+                    if same {
+                        for (f, a) in fr.params.iter().zip(ar.params.iter()) {
+                            match_scheme_args(f, a, env, out);
+                        }
+                    }
+                }
+            }
+            _ => (),
+        }
+    });
+}
+
+fn replace_scheme_slots(t: &Type, map: &AHashMap<usize, Type>) -> Type {
+    crate::stack::ensure_sufficient(|| match t {
+        Type::Scheme(sr) => {
+            map.get(&sr.slot_addr()).cloned().unwrap_or_else(|| t.clone())
+        }
+        Type::App(c, a) => {
+            let nc = replace_scheme_slots(c, map);
+            let na = replace_scheme_slots(a, map);
+            Type::app_filled(&nc, &na).unwrap_or_else(|| {
+                Type::App(crate::TypArc::new(nc), crate::TypArc::new(na))
+            })
+        }
+        other => other
+            .cow_children(&mut |c| {
+                let nc = replace_scheme_slots(c, map);
+                (nc != *c).then_some(nc)
+            })
+            .unwrap_or_else(|| other.clone()),
+    })
+}
+
+fn callee_arg_subst(
+    sig: &FnType,
+    cs: &CallSite,
+    env: &Env,
+) -> LPooled<AHashMap<usize, Type>> {
+    let mut map: LPooled<AHashMap<usize, Type>> = LPooled::take();
+    for (key, arg) in cs.args.iter() {
+        if arg.stage == ArgStage::Placeholder {
+            continue;
+        }
+        let Some(node) = arg.node.as_ref() else { continue };
+        let Some(formal) = formal_type_of_key(sig, key) else { continue };
+        let actual = node.typ().resolve_tvars().normalize();
+        if !matches!(actual, Type::Any | Type::Bottom) {
+            match_scheme_args(formal, &actual, env, &mut map);
+        }
+    }
+    map
+}
+
+fn subst_receiver(
+    recv: Option<&Type>,
+    map: &AHashMap<usize, Type>,
+    allowed_cells: Option<&IntSet<usize>>,
+) -> Option<Type> {
+    let recv = recv?;
+    let out = if map.is_empty() {
+        recv.clone()
+    } else {
+        replace_scheme_slots(recv, map).normalize()
+    };
+    (!matches!(out, Type::Any | Type::Bottom)
+        && !has_foreign_unbound_tvar(&out, allowed_cells))
+    .then_some(out)
+}
+
 /// The facts a definition's check gives its body before any instance is
-/// analyzed: what it knows. A call through one of the definition's own
-/// function parameters, or a builtin handed one, contributes nothing,
-/// since the caller's argument joins at the call, nor does a call not
-/// resolved yet (a `let rec`'s own), which an instance's analysis judges.
+/// analyzed: what it proves (stored on `LambdaDef::known_facts`) and the
+/// conservative facts including unresolved guesses (returned for
+/// `LambdaDef::facts` and `DefTable::facts`). A call through one of the
+/// definition's own function parameters, or a builtin handed one,
+/// contributes nothing, since the caller's argument joins at the call,
+/// nor does a call not resolved yet (a `let rec`'s own), which an
+/// instance's analysis judges.
 pub(crate) fn def_body_facts(
     g: &GXLambda,
     ctx: &CompileCtx,
@@ -119,6 +354,10 @@ pub(crate) fn def_body_facts(
         p.ids(&mut |id| {
             params.insert(id);
         });
+    }
+    let mut sig_cells: LPooled<IntSet<usize>> = LPooled::take();
+    if let Some(d) = lambda_def(ctx, g.id()) {
+        collect_sig_cells(&Type::Fn(g.typ().clone()), d.level.depth(), &mut sig_cells);
     }
     let own = |id: BindId| params.contains(&id);
     // a call through one of the definition's own parameters is the
@@ -135,7 +374,10 @@ pub(crate) fn def_body_facts(
     };
     let open_param =
         |id: BindId| params.contains(&id) || ctx.def_gate_params.contains_key(&id);
-    let unresolved = Unresolved { params: &open_param, facts: LambdaFacts::ASYNC };
+    let unresolved_guess =
+        Unresolved { params: &open_param, facts: LambdaFacts::ASYNC, proven_only: false };
+    let unresolved_known =
+        Unresolved { params: &open_param, facts: LambdaFacts::PURE, proven_only: true };
     let mut calls = ParamCalls::default();
     let param = |id: BindId, calls: &mut ParamCalls| {
         if own(id) {
@@ -153,81 +395,244 @@ pub(crate) fn def_body_facts(
     let mut unresolved_traits: SmallVec<[(TraitMethodRef, Option<Type>); 2]> =
         SmallVec::new();
     let bind_reads = ctx.bind_reads.lock();
-    let facts = walk_body(g, ctx, &bind_reads, &mut |cs| match cs.fnode().view() {
-        NodeView::Ref(r) if param(r.id, &mut calls) => LambdaFacts::PURE,
-        // a trait method resolves by its receiver at typecheck1
-        NodeView::Ref(r) if ctx.env.trait_methods.contains_key(&r.id) => {
-            if let Some(&tm) = ctx.env.trait_methods.get(&r.id) {
-                let entry = (tm, trait_call_receiver_type(cs, tm, &ctx.env));
-                if !unresolved_traits.contains(&entry) {
-                    unresolved_traits.push(entry);
-                }
+    let (known, full) = walk_body_pair(g, ctx, &bind_reads, &mut |cs| {
+        match cs.fnode().view() {
+            NodeView::Ref(r) if param(r.id, &mut calls) => {
+                (LambdaFacts::PURE, LambdaFacts::PURE)
             }
-            LambdaFacts::PURE
-        }
-        _ if recursive(cs) => LambdaFacts::PURE,
-        _ => {
-            let callee = callee_def(cs, ctx).filter(|d| d.id != g.id());
-            let mut callee_calls_own = false;
-            if let Some(d) = callee
-                && !d.is_builtin()
-            {
-                if let Some(ut) = ctx.unresolved_trait_calls.lock().get(&d.id) {
-                    for entry in ut.0.iter() {
-                        if !unresolved_traits.contains(entry) {
-                            unresolved_traits.push(entry.clone());
-                        }
+            // a trait method resolves by its receiver at typecheck1; its
+            // callback arguments are judged here against its declared sig
+            NodeView::Ref(r) if ctx.env.trait_methods.contains_key(&r.id) => {
+                let mut cb_known = LambdaFacts::PURE;
+                let mut cb_guess = LambdaFacts::PURE;
+                if let Some(&tm) = ctx.env.trait_methods.get(&r.id) {
+                    let recv = trait_call_receiver_type_allowed(
+                        cs,
+                        tm,
+                        &ctx.env,
+                        Some(&sig_cells),
+                    );
+                    let entry = (tm, recv);
+                    if !unresolved_traits.contains(&entry) {
+                        unresolved_traits.push(entry);
                     }
-                }
-                let dc = d.param_calls.lock();
-                callee_calls_own = dc.own || d.is_collection();
-                for &id in dc.captured.iter() {
-                    param(id, &mut calls);
-                }
-            }
-            let builtin = calls_builtin(cs, ctx);
-            let formal_ft = callee
-                .filter(|d| d.is_builtin() || d.is_collection())
-                .map(LambdaDef::sig);
-            if builtin || callee_calls_own {
-                for (key, arg) in cs.args.iter() {
-                    let Some(a) = arg.node.as_ref() else { continue };
-                    let is_cb = match formal_ft {
-                        Some(ft) => formal_type_of_key(ft, key)
-                            .is_none_or(|ftyp| is_callback_formal(ft, ftyp, &ctx.env)),
-                        None => may_be_function(a.typ(), &ctx.env),
-                    };
-                    if !is_cb {
-                        continue;
-                    }
-                    if let NodeView::Ref(r) = a.view() {
-                        param(r.id, &mut calls);
-                    }
-                    if let Some(cb) = handed_def(a, ctx)
-                        && cb.id != g.id()
+                    if let Some(td) = ctx.env.trait_def(tm.trait_id)
+                        && let Some(m) = td.methods.get(tm.index)
                     {
-                        for &id in cb.param_calls.lock().captured.iter() {
-                            param(id, &mut calls);
+                        for (key, arg) in cs.args.iter() {
+                            if arg.stage == ArgStage::Placeholder {
+                                continue;
+                            }
+                            let Some(a) = arg.node.as_ref() else { continue };
+                            let is_cb =
+                                formal_type_of_key(&m.typ, key).is_some_and(|ftyp| {
+                                    is_callback_formal(&m.typ, ftyp, &ctx.env)
+                                });
+                            if !is_cb {
+                                continue;
+                            }
+                            if let NodeView::Ref(r) = a.view() {
+                                param(r.id, &mut calls);
+                            }
+                            if let Some(cb) = handed_def(a, ctx)
+                                && cb.id != g.id()
+                            {
+                                for &id in cb.param_calls.lock().captured.iter() {
+                                    param(id, &mut calls);
+                                }
+                                if let Some(ut) =
+                                    ctx.unresolved_trait_calls.lock().get(&cb.id)
+                                {
+                                    for (utm, urecv) in ut.0.iter() {
+                                        let srecv = urecv
+                                            .as_ref()
+                                            .filter(|r| {
+                                                !has_foreign_unbound_tvar(
+                                                    r,
+                                                    Some(&sig_cells),
+                                                )
+                                            })
+                                            .cloned();
+                                        let entry = (*utm, srecv);
+                                        if !unresolved_traits.contains(&entry) {
+                                            unresolved_traits.push(entry);
+                                        }
+                                    }
+                                }
+                            }
                         }
-                        if let Some(ut) = ctx.unresolved_trait_calls.lock().get(&cb.id) {
-                            for entry in ut.0.iter() {
-                                if !unresolved_traits.contains(entry) {
-                                    unresolved_traits.push(entry.clone());
+                        cb_known = callback_facts_with_sig(
+                            cs,
+                            Some(&m.typ),
+                            ctx,
+                            &unresolved_known,
+                        );
+                        cb_guess = callback_facts_with_sig(
+                            cs,
+                            Some(&m.typ),
+                            ctx,
+                            &unresolved_guess,
+                        );
+                    }
+                }
+                (cb_known, cb_guess)
+            }
+            _ if recursive(cs) => (LambdaFacts::PURE, LambdaFacts::PURE),
+            _ => {
+                let callee = callee_def(cs, ctx).filter(|d| d.id != g.id());
+                let mut callee_calls_own = false;
+                let mut propagated_traits = false;
+                if let Some(d) = callee
+                    && !d.is_builtin()
+                {
+                    if let Some(ut) = ctx.unresolved_trait_calls.lock().get(&d.id)
+                        && !ut.0.is_empty()
+                    {
+                        propagated_traits = true;
+                        let subst = callee_arg_subst(d.sig(), cs, &ctx.env);
+                        for (tm, recv) in ut.0.iter() {
+                            let srecv =
+                                subst_receiver(recv.as_ref(), &subst, Some(&sig_cells));
+                            let entry = (*tm, srecv);
+                            if !unresolved_traits.contains(&entry) {
+                                unresolved_traits.push(entry);
+                            }
+                        }
+                    }
+                    let dc = d.param_calls.lock();
+                    callee_calls_own = dc.own || d.is_collection();
+                    for &id in dc.captured.iter() {
+                        param(id, &mut calls);
+                    }
+                }
+                let builtin = calls_builtin(cs, ctx);
+                let formal_ft = callee
+                    .filter(|d| d.is_builtin() || d.is_collection())
+                    .map(LambdaDef::sig);
+                if builtin || callee_calls_own {
+                    for (key, arg) in cs.args.iter() {
+                        if arg.stage == ArgStage::Placeholder {
+                            continue;
+                        }
+                        let Some(a) = arg.node.as_ref() else { continue };
+                        let is_cb = match formal_ft {
+                            Some(ft) => formal_type_of_key(ft, key).is_none_or(|ftyp| {
+                                is_callback_formal(ft, ftyp, &ctx.env)
+                            }),
+                            None => may_be_function(a.typ(), &ctx.env),
+                        };
+                        if !is_cb {
+                            continue;
+                        }
+                        if let NodeView::Ref(r) = a.view() {
+                            param(r.id, &mut calls);
+                        }
+                        if let Some(cb) = handed_def(a, ctx)
+                            && cb.id != g.id()
+                        {
+                            for &id in cb.param_calls.lock().captured.iter() {
+                                param(id, &mut calls);
+                            }
+                            if let Some(ut) =
+                                ctx.unresolved_trait_calls.lock().get(&cb.id)
+                            {
+                                for (utm, urecv) in ut.0.iter() {
+                                    let srecv = urecv
+                                        .as_ref()
+                                        .filter(|r| {
+                                            !has_foreign_unbound_tvar(r, Some(&sig_cells))
+                                        })
+                                        .cloned();
+                                    let entry = (*utm, srecv);
+                                    if !unresolved_traits.contains(&entry) {
+                                        unresolved_traits.push(entry);
+                                    }
                                 }
                             }
                         }
                     }
                 }
+                let k = callee_facts_inner(
+                    cs,
+                    None,
+                    ctx,
+                    &unresolved_known,
+                    propagated_traits,
+                    &mut |_| (),
+                );
+                let f = callee_facts_inner(
+                    cs,
+                    None,
+                    ctx,
+                    &unresolved_guess,
+                    propagated_traits,
+                    &mut |_| (),
+                );
+                (k, f)
             }
-            callee_facts(cs, None, ctx, &unresolved, &mut |_| ())
         }
     });
+    drop(bind_reads);
     if !unresolved_traits.is_empty() {
         ctx.unresolved_trait_calls
             .lock()
             .insert(g.id(), UnresolvedTraitCalls(unresolved_traits));
     }
-    (facts, calls)
+    if let Some(d) = lambda_def(ctx, g.id()) {
+        d.join_proven_facts(known);
+    }
+    (known.join(full), calls)
+}
+
+/// One body's proven and conservative facts, nested lambda bodies
+/// excluded, a call's from `call`.
+fn walk_body_pair(
+    g: &GXLambda,
+    ctx: &CompileCtx,
+    bind_reads: &TrackedMap<BindId, BindReads>,
+    call: &mut dyn FnMut(&CallSite) -> (LambdaFacts, LambdaFacts),
+) -> (LambdaFacts, LambdaFacts) {
+    let body = g.body();
+    let local: OnceCell<LPooled<IntSet<BindId>>> = OnceCell::new();
+    let is_local = |id: BindId| {
+        local
+            .get_or_init(|| {
+                let _profile = profile::phase(Phase::EffectRefs);
+                let mut refs = Refs::without_callees();
+                body.refs(&mut refs);
+                let mut local: LPooled<IntSet<BindId>> = LPooled::take();
+                for p in g.args().iter() {
+                    p.ids(&mut |id| {
+                        local.insert(id);
+                    });
+                }
+                refs.with_bound(|id| {
+                    local.insert(id);
+                });
+                local
+            })
+            .contains(&id)
+    };
+    let mut known = LambdaFacts::PURE;
+    let mut full = LambdaFacts::PURE;
+    fusion::for_each_node(body, &mut |n| {
+        let (ek, ef) = match n.view() {
+            NodeView::CallSite(cs) => call(cs),
+            _ => {
+                let e = node_facts(
+                    n,
+                    ctx,
+                    OwnTargets::Bound(&is_local),
+                    Some(bind_reads),
+                    &mut |_| LambdaFacts::PURE,
+                );
+                (e, e)
+            }
+        };
+        known = known.join(ek);
+        full = full.join(ef);
+    });
+    (known, full)
 }
 
 /// One body's facts, nested lambda bodies excluded, a call's from
@@ -381,6 +786,7 @@ pub(super) fn node_facts(
         | NodeView::Gt(_)
         | NodeView::Lte(_)
         | NodeView::Gte(_)
+        | NodeView::Cmp(_)
         | NodeView::And(_)
         | NodeView::Or(_)
         | NodeView::Lambda(_)
@@ -404,17 +810,44 @@ pub(super) fn callee_facts(
     unresolved: &Unresolved,
     pending: &mut dyn FnMut(LambdaInstanceId),
 ) -> LambdaFacts {
+    callee_facts_inner(cs, graph, ctx, unresolved, false, pending)
+}
+
+fn callee_facts_inner(
+    cs: &CallSite,
+    graph: Option<&StaticCallGraph<'_>>,
+    ctx: &CompileCtx,
+    unresolved: &Unresolved,
+    skip_callee_unresolved_traits: bool,
+    pending: &mut dyn FnMut(LambdaInstanceId),
+) -> LambdaFacts {
     let mut deferred = false;
-    let facts = callee_own_facts(cs, graph, ctx, unresolved, &mut |iid| {
-        deferred = true;
-        pending(iid);
-    });
+    let facts = callee_own_facts(
+        cs,
+        graph,
+        ctx,
+        unresolved,
+        skip_callee_unresolved_traits,
+        &mut |iid| {
+            deferred = true;
+            pending(iid);
+        },
+    );
     if deferred {
         return facts;
     }
-    let passes_callbacks = calls_builtin(cs, ctx)
-        || callee_def(cs, ctx)
-            .is_some_and(|d| d.is_collection() || d.param_calls.lock().own);
+    if let NodeView::Ref(r) = cs.fnode().view()
+        && let Some(&tm) = ctx.env.trait_methods.get(&r.id)
+        && let Some(td) = ctx.env.trait_def(tm.trait_id)
+        && let Some(m) = td.methods.get(tm.index)
+    {
+        return facts.join(callback_facts_with_sig(cs, Some(&m.typ), ctx, unresolved));
+    }
+    let callee = callee_def(cs, ctx);
+    let exact_callbacks =
+        calls_builtin(cs, ctx) || callee.is_some_and(LambdaDef::is_collection);
+    let passes_callbacks =
+        exact_callbacks || callee.is_some_and(|d| d.param_calls.lock().own);
     match passes_callbacks {
         true => facts.join(callback_facts(cs, ctx, unresolved)),
         false => facts,
@@ -426,12 +859,15 @@ pub(super) struct Unresolved<'a> {
     /// The parameters of the definition being checked: the caller's.
     params: &'a dyn Fn(BindId) -> bool,
     facts: LambdaFacts,
+    /// When true, collect only proven facts (no unresolved guesses or
+    /// unspecialized callee trait calls).
+    proven_only: bool,
 }
 
 impl Unresolved<'_> {
     /// An analysis of instances: anything unresolved may be async.
     pub(super) const ASYNC: Unresolved<'static> =
-        Unresolved { params: &|_| false, facts: LambdaFacts::ASYNC };
+        Unresolved { params: &|_| false, facts: LambdaFacts::ASYNC, proven_only: false };
 }
 
 fn captured_param_facts(
@@ -440,6 +876,9 @@ fn captured_param_facts(
     unresolved: &Unresolved,
 ) -> LambdaFacts {
     let calls = d.param_calls.lock();
+    let read_def = |d: &LambdaDef| {
+        if unresolved.proven_only { def_known_facts(d) } else { def_facts(d) }
+    };
     calls.captured.iter().fold(LambdaFacts::PURE, |acc, id| {
         let f = match (unresolved.params)(*id) {
             true => LambdaFacts::PURE,
@@ -448,7 +887,7 @@ fn captured_param_facts(
                 .fn_forward_resolutions
                 .get(id)
                 .and_then(|lid| lambda_def(ctx, *lid))
-                .map_or(unresolved.facts, def_facts),
+                .map_or(unresolved.facts, read_def),
         };
         acc.join(f)
     })
@@ -475,12 +914,23 @@ fn trait_call_receiver_type(
     tm: TraitMethodRef,
     env: &Env,
 ) -> Option<Type> {
+    trait_call_receiver_type_allowed(cs, tm, env, None)
+}
+
+fn trait_call_receiver_type_allowed(
+    cs: &CallSite,
+    tm: TraitMethodRef,
+    env: &Env,
+    allowed_cells: Option<&IntSet<usize>>,
+) -> Option<Type> {
     let def = env.trait_def(tm.trait_id)?;
     let m = def.methods.get(tm.index)?;
     let pos = m.typ.args[..m.self_index?].iter().filter(|a| a.is_positional()).count();
     let arg = cs.args.get(&ArgKey::Positional(pos))?.node.as_ref()?;
     let t = arg.typ().resolve_tvars().normalize();
-    (!t.has_unbound() && !matches!(t, Type::Any | Type::Bottom)).then_some(t)
+    (!matches!(t, Type::Any | Type::Bottom)
+        && !has_foreign_unbound_tvar(&t, allowed_cells))
+    .then_some(t)
 }
 
 fn resolve_trait_call_facts(
@@ -500,8 +950,68 @@ fn resolve_trait_call_facts(
     let Some(recv) = recv else {
         return floor;
     };
+    let self_pos = m
+        .self_index
+        .map(|idx| m.typ.args[..idx].iter().filter(|a| a.is_positional()).count());
+    let has_cb_formal =
+        m.typ.args.iter().any(|a| is_callback_formal(&m.typ, &a.typ, &ctx.env));
+    let of_member =
+        |member: &Type, recv_whole: &Type, seen: &mut IntSet<LambdaId>| -> LambdaFacts {
+            let Ok(Some(im)) = ctx.env.find_impl(def.id, member) else {
+                return floor;
+            };
+            let Some(bind) = im.methods.get(m.name.as_str()).copied().or(m.default)
+            else {
+                return floor;
+            };
+            if ctx.var_written(bind) {
+                return floor;
+            }
+            let md = ctx
+                .bind_to_lambda
+                .get(&bind)
+                .and_then(|v| v.downcast_ref::<LambdaDef>())
+                .or_else(|| {
+                    ctx.fn_forward_resolutions
+                        .get(&bind)
+                        .and_then(|lid| lambda_def(ctx, *lid))
+                });
+            match md {
+                Some(md) => {
+                    if !seen.insert(md.id) {
+                        return LambdaFacts::PURE;
+                    }
+                    let own = match (md.is_collection() || md.param_calls.lock().own)
+                        && !has_cb_formal
+                    {
+                        true => LambdaFacts::ASYNC,
+                        false => LambdaFacts::PURE,
+                    };
+                    let mut self_map: LPooled<AHashMap<usize, Type>> = LPooled::take();
+                    if let Some(pos) = self_pos
+                        && let Some(formal) =
+                            formal_type_of_key(md.sig(), &ArgKey::Positional(pos))
+                    {
+                        match_scheme_args(formal, recv_whole, &ctx.env, &mut self_map);
+                    }
+                    let subst = (!self_map.is_empty()).then_some(&*self_map);
+                    def_facts(md)
+                        .join(own)
+                        .join(captured_param_facts(md, ctx, unresolved))
+                        .join(unresolved_trait_facts_seen_with(
+                            md, subst, ctx, unresolved, seen,
+                        ))
+                }
+                None => floor,
+            }
+        };
     if def.hole {
-        return floor;
+        let Ok(Some((ctor, whole))) =
+            crate::node::traits::receiver_constructor(&ctx.env, recv)
+        else {
+            return floor;
+        };
+        return of_member(&ctor, &whole, seen);
     }
     let mut self_t = recv.clone();
     while let Type::Ref(tr) = &self_t
@@ -512,56 +1022,21 @@ fn resolve_trait_call_facts(
             Err(_) => return floor,
         }
     }
-    let of_member = |member: &Type, seen: &mut IntSet<LambdaId>| -> LambdaFacts {
-        let Ok(Some(im)) = ctx.env.find_impl(def.id, member) else {
-            return floor;
-        };
-        let Some(bind) = im.methods.get(m.name.as_str()).copied().or(m.default) else {
-            return floor;
-        };
-        if ctx.var_written(bind) {
-            return floor;
-        }
-        let md = ctx
-            .bind_to_lambda
-            .get(&bind)
-            .and_then(|v| v.downcast_ref::<LambdaDef>())
-            .or_else(|| {
-                ctx.fn_forward_resolutions
-                    .get(&bind)
-                    .and_then(|lid| lambda_def(ctx, *lid))
-            });
-        match md {
-            Some(md) => {
-                if !seen.insert(md.id) {
-                    return LambdaFacts::PURE;
-                }
-                let own = match md.is_collection() || md.param_calls.lock().own {
-                    true => LambdaFacts::ASYNC,
-                    false => LambdaFacts::PURE,
-                };
-                def_facts(md)
-                    .join(own)
-                    .join(captured_param_facts(md, ctx, unresolved))
-                    .join(unresolved_trait_facts_seen(md, ctx, unresolved, seen))
-            }
-            None => floor,
-        }
-    };
     if Type::trait_dispatches_by_member(&ctx.env, def.id, &self_t).unwrap_or(false) {
         match Type::dispatch_members_of(&ctx.env, def.id, &self_t) {
             Ok(members) => members
                 .iter()
-                .fold(LambdaFacts::PURE, |acc, mem| acc.join(of_member(mem, seen))),
+                .fold(LambdaFacts::PURE, |acc, mem| acc.join(of_member(mem, mem, seen))),
             Err(_) => floor,
         }
     } else {
-        of_member(&self_t, seen)
+        of_member(&self_t, &self_t, seen)
     }
 }
 
-fn unresolved_trait_facts_seen(
+fn unresolved_trait_facts_seen_with(
     d: &LambdaDef,
+    subst: Option<&AHashMap<usize, Type>>,
     ctx: &CompileCtx,
     unresolved: &Unresolved,
     seen: &mut IntSet<LambdaId>,
@@ -571,8 +1046,27 @@ fn unresolved_trait_facts_seen(
         _ => return LambdaFacts::PURE,
     };
     entries.iter().fold(LambdaFacts::PURE, |acc, (tm, recv)| {
-        acc.join(resolve_trait_call_facts(*tm, recv.as_ref(), ctx, unresolved, seen))
+        let resolved_recv = match (subst, recv) {
+            (Some(map), Some(t)) => Some(replace_scheme_slots(t, map).normalize()),
+            _ => recv.clone(),
+        };
+        acc.join(resolve_trait_call_facts(
+            *tm,
+            resolved_recv.as_ref(),
+            ctx,
+            unresolved,
+            seen,
+        ))
     })
+}
+
+fn unresolved_trait_facts_seen(
+    d: &LambdaDef,
+    ctx: &CompileCtx,
+    unresolved: &Unresolved,
+    seen: &mut IntSet<LambdaId>,
+) -> LambdaFacts {
+    unresolved_trait_facts_seen_with(d, None, ctx, unresolved, seen)
 }
 
 pub(super) fn unresolved_trait_facts(d: &LambdaDef, ctx: &CompileCtx) -> LambdaFacts {
@@ -586,9 +1080,24 @@ fn callback_facts(
     ctx: &CompileCtx,
     unresolved: &Unresolved,
 ) -> LambdaFacts {
+    let formal_ft = callee_def(cs, ctx)
+        .filter(|d| d.is_builtin() || d.is_collection())
+        .map(LambdaDef::sig);
+    callback_facts_with_sig(cs, formal_ft.map(|ft| &**ft), ctx, unresolved)
+}
+
+fn callback_facts_with_sig(
+    cs: &CallSite,
+    formal_ft: Option<&FnType>,
+    ctx: &CompileCtx,
+    unresolved: &Unresolved,
+) -> LambdaFacts {
     // a definition handed over: its own facts, joined with those of the
     // function parameters its body calls, which its check left open
     let of_def = |d: &LambdaDef| -> LambdaFacts {
+        if unresolved.proven_only {
+            return def_known_facts(d).join(captured_param_facts(d, ctx, unresolved));
+        }
         let own = match d.is_collection() || d.param_calls.lock().own {
             true => LambdaFacts::ASYNC,
             false => LambdaFacts::PURE,
@@ -606,13 +1115,28 @@ fn callback_facts(
             _ => handed_def(n, ctx).map_or(unresolved.facts, of_def),
         }
     };
-    let formal_ft = callee_def(cs, ctx)
-        .filter(|d| d.is_builtin() || d.is_collection())
-        .map(LambdaDef::sig);
-    cs.args
-        .iter()
-        .filter_map(|(key, a)| a.node.as_ref().map(|n| (key, n)))
-        .filter(|(key, n)| match formal_ft {
+    let placeholder_facts = |key: &ArgKey| -> LambdaFacts {
+        if unresolved.proven_only {
+            return LambdaFacts::PURE;
+        }
+        let ArgKey::Named(name) = key else { return LambdaFacts::PURE };
+        let Some(d) = callee_def(cs, ctx) else { return LambdaFacts::PURE };
+        let Some(default_expr) = d.argspec.iter().find_map(|arg| {
+            arg.pattern
+                .single_bind()
+                .filter(|n| **n == *name)
+                .and_then(|_| arg.kind.default())
+        }) else {
+            return LambdaFacts::PURE;
+        };
+        d.default_lambda_facts(default_expr.unparen().id).unwrap_or(LambdaFacts::PURE)
+    };
+    cs.args.iter().fold(LambdaFacts::PURE, |acc, (key, a)| {
+        if a.stage == ArgStage::Placeholder {
+            return acc.join(placeholder_facts(key));
+        }
+        let Some(n) = a.node.as_ref() else { return acc };
+        let is_cb = match formal_ft {
             Some(ft) => formal_type_of_key(ft, key)
                 .is_none_or(|ftyp| is_callback_formal(ft, ftyp, &ctx.env)),
             // CR claude for claude: [bug/low] An argument that holds a function (a
@@ -633,8 +1157,9 @@ fn callback_facts(
             // design/review-2026-12-26/repro/c-lambda-b-pure-misses-held-callback.gx
             // (c-lambda-b-03)
             None => may_be_function(n.typ(), &ctx.env),
-        })
-        .fold(LambdaFacts::PURE, |acc, (_, n)| acc.join(function(n)))
+        };
+        if is_cb { acc.join(function(n)) } else { acc }
+    })
 }
 
 /// A call's facts by its callee alone.
@@ -643,14 +1168,30 @@ fn callee_own_facts(
     graph: Option<&StaticCallGraph<'_>>,
     ctx: &CompileCtx,
     unresolved: &Unresolved,
+    skip_callee_unresolved_traits: bool,
     pending: &mut dyn FnMut(LambdaInstanceId),
 ) -> LambdaFacts {
     let of_def = |lid: LambdaId| -> LambdaFacts {
         lambda_def(ctx, lid)
             .map(|d| {
-                def_facts(d)
-                    .join(captured_param_facts(d, ctx, unresolved))
-                    .join(unresolved_trait_facts(d, ctx))
+                if unresolved.proven_only {
+                    return def_known_facts(d)
+                        .join(captured_param_facts(d, ctx, unresolved));
+                }
+                let mut f = def_facts(d).join(captured_param_facts(d, ctx, unresolved));
+                if !skip_callee_unresolved_traits {
+                    let subst = callee_arg_subst(d.sig(), cs, &ctx.env);
+                    let mut seen: LPooled<IntSet<LambdaId>> = LPooled::take();
+                    seen.insert(d.id);
+                    f = f.join(unresolved_trait_facts_seen_with(
+                        d,
+                        (!subst.is_empty()).then_some(&*subst),
+                        ctx,
+                        unresolved,
+                        &mut seen,
+                    ));
+                }
+                f
             })
             .unwrap_or(unresolved.facts)
     };

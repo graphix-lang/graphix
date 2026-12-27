@@ -6,32 +6,32 @@
 // recursions compile to native recursive calls (a frame per element);
 // only the node-walk keeps a retained activation per element, for fold
 // too.
-type L<'a> = [`C('a, L<'a>), `N];
+type L<'a> = Abstract<[`C('a, L<'a>), `N]>;
 
 let rec fold_l = |l: L<'a>, acc: 'b, f: fn(acc: 'b, x: 'a) -> 'b throws 'e|
     -> 'b throws 'e
-    select l {
+    select l.0 {
         `N => acc,
         `C(x, rest) => fold_l(rest, f(acc, x), f)
     };
 
 let rec filter_map_l = |l: L<'a>, f: fn(x: 'a) -> [`Keep('b), null] throws 'e|
     -> L<'b> throws 'e
-    select l {
-        `N => `N,
+    select l.0 {
+        `N => L(`N),
         `C(x, rest) => select f(x) {
             null as _ => filter_map_l(rest, f),
-            `Keep(y) => `C(y, filter_map_l(rest, f))
+            `Keep(y) => L(`C(y, filter_map_l(rest, f)))
         }
     };
 
 let rec append_l = |a: L<'a>, b: L<'a>| -> L<'a>
-    select a { `N => b, `C(x, rest) => `C(x, append_l(rest, b)) };
+    select a.0 { `N => b, `C(x, rest) => L(`C(x, append_l(rest, b))) };
 
 let rec flat_map_l = |l: L<'a>, f: fn(x: 'a) -> L<'b> throws 'e|
     -> L<'b> throws 'e
-    select l {
-        `N => `N,
+    select l.0 {
+        `N => L(`N),
         `C(x, rest) => append_l(f(x), flat_map_l(rest, f))
     };
 
@@ -42,7 +42,7 @@ impl Collection for L<'_> {
 };
 
 use Collection as C;
-let l: L<i64> = `C(1, `C(2, `C(3, `N)));
+let l: L<i64> = L(`C(1, L(`C(2, L(`C(3, L(`N)))))));
 let doubled = C::map(l, |x| x * 2);
 let s = #[native] C::fold(doubled, 0, |a, x| a + x);
 let n = C::len(C::filter(l, |x| x > 1));
