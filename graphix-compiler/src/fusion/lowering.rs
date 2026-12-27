@@ -1878,14 +1878,21 @@ fn formal_slots(
             },
             // `_` and destructured formals take a synthetic name no source can
             // write, so no body leaf resolves to the whole slot by name.
-
-            // CR claude for claude: [readability/low] A `#[native]` refusal can name
-            // this internal slot: "formal `#arg0` has no kernel encoding", for a
-            // parameter written `{a, b}`. New with the fix for f-lowering-01. Say the
-            // pattern as written, or its position ("the first parameter"). probe:
-            // design/review-2026-12-26/repro/rev1227-40-pattern-parameter-name.gx
-            // (rev1227-40)
             None => format_compact!("#arg{i}").as_str().into(),
+        };
+        let formal_label = || -> CompactString {
+            match id {
+                Some(_) => format_compact!("`{name}`"),
+                None => match ec
+                    .lambda_defs
+                    .get(&g.id())
+                    .and_then(|v| v.downcast_ref::<LambdaDef>())
+                    .and_then(|d| d.argspec.get(i))
+                {
+                    Some(arg) => format_compact!("`{}`", arg.pattern),
+                    None => format_compact!("parameter {}", i + 1),
+                },
+            }
         };
         let arg_typ = expand_refs(&fa.typ, &ec.env);
         // An invariant fn-typed formal drops out of the signature: its
@@ -1897,10 +1904,12 @@ fn formal_slots(
                 continue;
             }
             return Err(format_compact!(
-                "fn-typed formal `{name}` is not forwarded unchanged by its self-calls"
+                "fn-typed formal {} is not forwarded unchanged by its self-calls",
+                formal_label()
             ));
         }
-        let no_slot = || format_compact!("formal `{name}` has no kernel encoding");
+        let no_slot =
+            || format_compact!("formal {} has no kernel encoding", formal_label());
         let kt = freeze_in_env(&fa.typ, &ec.env).ok_or_else(no_slot)?;
         let kind = param_kind(&kt).ok_or_else(no_slot)?;
         out.params.push(KernelParam { name, kind, bind_id: id });

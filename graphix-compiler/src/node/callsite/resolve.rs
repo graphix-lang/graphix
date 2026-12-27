@@ -100,15 +100,6 @@ fn record_deferred_tail_loops(due: analysis::TailLoops) {
     });
 }
 
-// CR claude for claude: [perf/medium] x-recursion-03 is fixed only where no helper is
-// recursive. With two helpers a layer, each calling both of the layer below, 28 layers
-// take 0.2 s; make the bottom one `let rec` and they take 41 s, as on b30e3195f,
-// doubling with each layer. A call back to a function on the walk's stack clears
-// `cycle_free` for everything above it, even when the cycle closes inside one
-// definition, so none of the layers is memoized. Keep the lowest stack depth a walk
-// reached and memoize a definition whose cycles close at or below itself, hashing the
-// back reference by its distance from that definition. probe:
-// design/review-2026-12-26/repro/rev1227-38-layers-over-recursion.py (rev1227-38)
 fn fn_def_fingerprint(def: &LambdaDef, ctx: &CompileCtx) -> u64 {
     if let Some(fp) = ctx.get_fingerprint(def.id) {
         return fp;
@@ -120,13 +111,15 @@ fn fn_def_fingerprint(def: &LambdaDef, ctx: &CompileCtx) -> u64 {
         local: LPooled<IntMap<LambdaId, (u64, bool)>>,
     }
     impl Walk<'_> {
-        /// Returns `(fingerprint, cycle_free, cacheable)`.
-        fn visit(&mut self, def: &LambdaDef) -> (u64, bool, bool) {
+        /// Returns `(fingerprint, min_back, cacheable)` where `min_back` is the
+        /// lowest active stack depth reached by a back-edge inside `def`'s
+        /// subtree, or `usize::MAX` when every cycle closed at or below `def`.
+        fn visit(&mut self, def: &LambdaDef) -> (u64, usize, bool) {
             if let Some(&(fp, cacheable)) = self.local.get(&def.id) {
-                return (fp, true, cacheable);
+                return (fp, usize::MAX, cacheable);
             }
             if let Some(fp) = self.ctx.get_fingerprint(def.id) {
-                return (fp, true, true);
+                return (fp, usize::MAX, true);
             }
             ensure_sufficient(|| {
                 let my_depth = self.depth;
@@ -134,7 +127,7 @@ fn fn_def_fingerprint(def: &LambdaDef, ctx: &CompileCtx) -> u64 {
                 self.depth += 1;
                 let mut h = ahash::RandomState::with_seeds(0, 0, 0, 0).build_hasher();
                 def.source.hash(&mut h);
-                let mut cycle_free = true;
+                let mut min_back = usize::MAX;
                 let mut cacheable = true;
                 let mut has_child_def = false;
                 let ctx = self.ctx;
@@ -151,12 +144,12 @@ fn fn_def_fingerprint(def: &LambdaDef, ctx: &CompileCtx) -> u64 {
                         }
                         has_child_def = true;
                         if let Some(&pos) = self.stack.get(&cap_def.id) {
-                            cycle_free = false;
+                            min_back = min_back.min(pos);
                             1u8.hash(&mut h);
-                            pos.hash(&mut h);
+                            (my_depth - pos).hash(&mut h);
                         } else {
-                            let (sub, sub_acyclic, sub_cacheable) = self.visit(cap_def);
-                            cycle_free &= sub_acyclic;
+                            let (sub, sub_min_back, sub_cacheable) = self.visit(cap_def);
+                            min_back = min_back.min(sub_min_back);
                             cacheable &= sub_cacheable;
                             2u8.hash(&mut h);
                             sub.hash(&mut h);
@@ -170,12 +163,12 @@ fn fn_def_fingerprint(def: &LambdaDef, ctx: &CompileCtx) -> u64 {
                             .and_then(|v| v.downcast_ref::<LambdaDef>())
                         {
                             if let Some(&pos) = self.stack.get(&cap_def.id) {
-                                cycle_free = false;
+                                min_back = min_back.min(pos);
                                 1u8.hash(&mut h);
-                                pos.hash(&mut h);
+                                (my_depth - pos).hash(&mut h);
                             } else {
-                                let (sub, sub_acyclic, _) = self.visit(cap_def);
-                                cycle_free &= sub_acyclic;
+                                let (sub, sub_min_back, _) = self.visit(cap_def);
+                                min_back = min_back.min(sub_min_back);
                                 2u8.hash(&mut h);
                                 sub.hash(&mut h);
                             }
@@ -200,13 +193,15 @@ fn fn_def_fingerprint(def: &LambdaDef, ctx: &CompileCtx) -> u64 {
                 self.depth -= 1;
                 self.stack.remove(&def.id);
                 let fp = h.finish();
-                if cycle_free {
+                if min_back >= my_depth {
                     self.local.insert(def.id, (fp, cacheable));
                     if cacheable && has_child_def {
                         self.ctx.insert_fingerprint(def.id, fp);
                     }
+                    (fp, usize::MAX, cacheable)
+                } else {
+                    (fp, min_back, cacheable)
                 }
-                (fp, cycle_free, cacheable)
             })
         }
     }
@@ -220,6 +215,8 @@ fn body_call_fanout(ctx: &CompileCtx, apply: &dyn Apply, args: &ArgMap) -> usize
         fusion::for_each_node(node, &mut |n| {
             if let NodeView::CallSite(cs) = n.view()
                 && static_builtin(ctx, cs).is_none()
+                && crate::analysis::callee_def(cs, ctx)
+                    .is_none_or(|d| ctx.is_resolving_source(d.source))
             {
                 count += 1;
             }

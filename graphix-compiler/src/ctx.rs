@@ -2,12 +2,16 @@ use crate::{
     AbstractTypeRegistry, Apply, Attribute, AttributeCheckFn, AttributeTargetFn, BindId,
     BitFlags, BuiltIn, BuiltInCheckFn, BuiltInDecodeFn, BuiltInInitFn, BuiltInPerformFn,
     BuiltinBindInfo, CFlag, Control, Effect, Event, LambdaId, LambdaInstanceId, LibState,
-    Native, Node, Notify, ParMode, Pending, PendingImport, PruneMode, StaticCallees,
-    TagValue, View, WriteTarget, abstract_value, analysis, arg, branch,
+    Native, Node, NodeView, Notify, ParMode, Pending, PendingImport, PruneMode, Refs,
+    StaticCallees, TagValue, View, WriteTarget, abstract_value, analysis, arg, branch,
     env::{Env, ImplDef, Lexical, TraitDef},
     expr::{Expr, ExprId, ModPath},
     fusion, image,
-    node::{self, lambda::LambdaDef},
+    node::{
+        self,
+        lambda::{DefOrigin, LambdaDef},
+        place::RefPath,
+    },
     profile, prune, reference, rt,
     tracked::{TrackedMap, TrackedSet},
     typ::{AbstractId, Bound, FnType, Type, TypeDefId},
@@ -16,8 +20,13 @@ use ahash::{AHashMap, AHashSet};
 use anyhow::{Result, bail};
 use arcstr::ArcStr;
 use bytes::{Buf, BufMut};
-use netidx_core::pack::{Pack, PackError};
-use netidx_value::{Abstract, ValArray, Value, abstract_type::AbstractWrapper};
+use netidx_core::{
+    pack::{Pack, PackError},
+    path::Path,
+};
+use netidx_value::{
+    Abstract, ValArray, Value, abstract_type::AbstractWrapper, trace::Edge,
+};
 use nohash::{IntMap, IntSet};
 use parking_lot::Mutex;
 use poolshark::{
@@ -344,26 +353,9 @@ impl Resolving {
 /// Maximum number of nested static instantiations of the same `def`
 /// at distinct identities or parameter types before falling back to a lazy dynamic edge.
 const MAX_REENTRY_DEPTH: usize = 16;
-// CR claude for claude: [bug/high] An ordinary helper used at three nested levels no
-// longer compiles to native code, and `#[native]` refuses it though the check accepts
-// it: "hit the static re-entry cap and was left dynamic". With `let sum_by = |xs, f|
-// array::fold(xs, 0, |acc, x| acc + f(x))`, the nest `sum_by(xs, |a| sum_by(xs, |b| {
-// ..; r + sum_by(xs, |c| ..) }))` fails once the middle callback makes about 16 calls
-// of any kind. The program in the second repro takes 4.2 s where b30e3195f takes 0.2 s.
-// The budget multiplies `body_call_fanout`, which counts every call in a body that
-// isn't a builtin, plain helpers like `clamp(..)` included, though only a call that
-// leads back to a function already being built can make the nest grow. Trial
-// (rev1227-trial-fixes.diff): count a call only when its callee is unknown or its
-// source is already on the resolving stack, and lower the budget to 8, since the counts
-// are smaller. Both repros are then as before, (rev1227-36) is gone too, and the type
-// tests and the language tests pass in all four modes. fusecheck reports fewer regions
-// for the two programs written about this cap, soak-dec14a/08 (31 to 15) and
-// soak-dec16a/05 (6 to 5); everything else is unchanged. probe:
-// design/review-2026-12-26/repro/rev1227-35-three-nested-uses.gx,
-// rev1227-35-three-nested-uses-run.gx (rev1227-35)
 /// Maximum product of call-site fanouts along the active chain from the
 /// second-outermost frame of a source lambda down to the current site.
-const MAX_REENTRY_BUDGET: usize = 32;
+const MAX_REENTRY_BUDGET: usize = 8;
 
 /// Outcome of looking up `(def, identity, site_ftype)` on the active
 /// instantiation stack.
@@ -423,16 +415,6 @@ impl CompileCtx {
                 outermost_prod = prod;
             }
         }
-        // CR claude for claude: [perf/medium] A continuation-passing evaluator with
-        // about 16 to 31 recursive arms compiles 4 to 10 times slower than on
-        // b30e3195f: 3.1 s against 0.8 s CPU for 20 operators, 10.9 s against 1.1 s for
-        // 30. At 60 it is fast again. The first two levels of a source are outside the
-        // budget, so F sites build about F squared instances before the limit is asked.
-        // Bound the number of instances of one source as well as the product along one
-        // chain. The branching shapes this budget was added for did get 6 times faster,
-        // so keep those as the control. The trial in (rev1227-35) fixes this as well:
-        // 0.2 and 0.3 s, and the branching shapes stay as fast as now or faster. probe:
-        // design/review-2026-12-26/repro/rev1227-36-cps-evaluator-sites.py (rev1227-36)
         if depth >= MAX_REENTRY_DEPTH
             || (depth >= 2 && second_outermost_prod >= MAX_REENTRY_BUDGET)
         {
@@ -490,6 +472,11 @@ impl CompileCtx {
     /// Retire the innermost entry `push_resolving` made for `instance`.
     pub(crate) fn pop_resolving(&self, def: LambdaId, instance: LambdaInstanceId) {
         self.resolving_lambdas.lock().remove(def, instance)
+    }
+
+    /// Whether an instantiation written at `source` is currently resolving.
+    pub(crate) fn is_resolving_source(&self, source: ExprId) -> bool {
+        self.resolving_lambdas.lock().iter().any(|f| f.source == source)
     }
 
     /// Whether any instantiation of `def` is currently resolving.
@@ -805,6 +792,8 @@ struct ActiveCall {
     dynamic: bool,
     /// Dynamic call edges strictly below root up to and including this frame.
     dyn_count: u32,
+    args: *const node::callsite::ArgMap,
+    fnode: *const Node,
 }
 
 /// Pointer to the head of the active lambda call chain on the current stack.
@@ -1843,39 +1832,318 @@ impl<'a> ExecCtx<'a> {
         }
     }
 
-    // CR claude for claude: [bug/medium] Mutual recursion through a function variable
-    // gives a wrong answer when a parameter could hold a function: driven by 2, 0, 2
-    // the repro prints 2 0 4 where b30e3195f prints 2 0 3, in both engines. A depth no
-    // fire reaches should be deleted with its state (design/recursive_activations.md),
-    // and here it is kept. It happens for a parameter typed `fn(..)`, `Any`,
-    // `Array<Any>`, a struct with a function field, or an unbounded `'a`, and not for
-    // `i64`, `&i64` or no annotation, so writing a type changes the answer. The
-    // parameter types alone decide that such a function is a higher-order function
-    // under its own callback and not a recursion. Decide by whether the called function
-    // is already active and did not come in as an argument. The deletion pins in
-    // lang/functions.rs all take plain parameters. probe:
-    // design/review-2026-12-26/repro/rev1227-37-mutual-recursion-fn-parameter.gx,
-    // rev1227-37-mutual-recursion-any-parameter.gx (rev1227-37)
-    fn lambda_may_be_hof(&self, id: LambdaId) -> bool {
-        let Some(def) =
-            self.cx.lambda_defs.get(&id).and_then(|v| v.downcast_ref::<LambdaDef>())
-        else {
+    fn current_bind_value(&self, id: BindId) -> Option<Value> {
+        if let Some(tv) = self.event.variables.get(&id) {
+            return (!tv.tag().is_bottom()).then(|| tv.value_cloned());
+        }
+        self.rt
+            .store_get(&id)
+            .filter(|(tv, _)| !tv.tag().is_bottom())
+            .map(|(tv, _)| tv.value_cloned())
+    }
+
+    fn value_reaches_lambda(
+        &self,
+        root: &Value,
+        target: LambdaId,
+        seen_allocs: &mut IntSet<usize>,
+        seen_binds: &mut IntSet<BindId>,
+    ) -> bool {
+        let mut vals: LPooled<Vec<Value>> = LPooled::take();
+        vals.push(root.clone());
+        while let Some(v) = vals.pop() {
+            let mut edges: LPooled<Vec<Edge<'_>>> = LPooled::take();
+            v.edges(|e| edges.push(e));
+            while let Some(e) = edges.pop() {
+                if !seen_allocs.insert(e.id()) {
+                    continue;
+                }
+                match e.as_abstract() {
+                    None => e.children(|c| edges.push(c)),
+                    Some(abs) => {
+                        if let Some(d) = abs.downcast_ref::<LambdaDef>() {
+                            if d.id == target {
+                                return true;
+                            }
+                        } else if let Some(x) =
+                            abs.downcast_ref::<abstract_value::GxAbstract>()
+                        {
+                            vals.push(x.payload.clone());
+                        } else if let Some(cell) =
+                            reference::cell(&Value::Abstract(abs.clone()))
+                        {
+                            let root_bind = match self.rt.ref_path(&cell) {
+                                Some(RefPath::At(root, _)) => *root,
+                                Some(RefPath::Nowhere) => continue,
+                                None => self
+                                    .cx
+                                    .env
+                                    .byref_chain
+                                    .get(&cell)
+                                    .copied()
+                                    .unwrap_or(cell),
+                            };
+                            if seen_binds.insert(root_bind)
+                                && let Some(val) = self.current_bind_value(root_bind)
+                            {
+                                vals.push(val);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn args_contain_lambda(
+        &self,
+        args: &node::callsite::ArgMap,
+        target: LambdaId,
+    ) -> bool {
+        let mut composites: LPooled<Vec<Value>> = LPooled::take();
+        for arg in args.values() {
+            let may_hold =
+                arg.node.as_ref().is_none_or(|n| type_may_hold_fn(&self.cx.env, n.typ()));
+            if !may_hold {
+                continue;
+            }
+            match self.current_bind_value(arg.id) {
+                Some(Value::Abstract(abs))
+                    if abs
+                        .downcast_ref::<LambdaDef>()
+                        .is_some_and(|d| d.id == target) =>
+                {
+                    return true;
+                }
+                Some(
+                    v @ (Value::Array(_)
+                    | Value::Map(_)
+                    | Value::Abstract(_)
+                    | Value::Error(_)),
+                ) => {
+                    composites.push(v);
+                }
+                Some(_) => (),
+                None => {
+                    if let Some(n) = arg.node.as_ref()
+                        && let NodeView::Lambda(l) = n.view()
+                        && l.lambda_id() == Some(target)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        if composites.is_empty() {
+            return false;
+        }
+        let mut seen_allocs: LPooled<IntSet<usize>> = LPooled::take();
+        let mut seen_binds: LPooled<IntSet<BindId>> = LPooled::take();
+        composites.iter().any(|v| {
+            self.value_reaches_lambda(v, target, &mut seen_allocs, &mut seen_binds)
+        })
+    }
+
+    fn def_captures_id(def: &LambdaDef, id: BindId) -> bool {
+        let mut found = false;
+        def.captured_ids(&mut |cid| {
+            if cid == id {
+                found = true;
+            }
+        });
+        found
+    }
+
+    /// Whether `frame`'s callee expression (`frame.fnode`, inside `frame.parent`)
+    /// could carry a value passed into `target` as an argument (as opposed to only
+    /// reading bindings captured from outside `target`).
+    fn fnode_may_carry_arg(&self, target: FramePtr, frame: FramePtr) -> bool {
+        let f = unsafe { &*frame.0 };
+        let Some(parent_ptr) = f.parent else {
             return false;
         };
-        if def.is_collection() || def.calls_param() {
+        let parent = unsafe { &*parent_ptr.0 };
+        let Some(p_def) = self
+            .cx
+            .lambda_defs
+            .get(&parent.lambda)
+            .and_then(|v| v.downcast_ref::<LambdaDef>())
+        else {
+            return true;
+        };
+        if p_def.is_collection() {
             return true;
         }
-        let sig = def.sig();
-        sig.args.iter().any(|a| type_may_hold_fn(&self.cx.env, &a.typ))
-            || sig.vargs.as_ref().is_some_and(|v| type_may_hold_fn(&self.cx.env, v))
+        let fnode = unsafe { &*f.fnode };
+        let mut refs = Refs::default();
+        fnode.refs(&mut refs);
+        for &id in refs.refed.iter() {
+            if refs.bound.contains(&id) {
+                continue;
+            }
+            if !Self::def_captures_id(p_def, id) {
+                return true;
+            }
+            let Some(b) = self.cx.env.by_id.get(&id) else {
+                continue;
+            };
+            if parent_ptr.0 != target.0 {
+                let mut anc = parent.parent;
+                while let Some(anc_ptr) = anc {
+                    let anc_frame = unsafe { &*anc_ptr.0 };
+                    if let Some(anc_def) = self
+                        .cx
+                        .lambda_defs
+                        .get(&anc_frame.lambda)
+                        .and_then(|v| v.downcast_ref::<LambdaDef>())
+                    {
+                        let inside = match &anc_def.origin {
+                            DefOrigin::Source { body_lexical, .. } => {
+                                match body_lexical.get() {
+                                    Some(bl) => Path::is_parent(&**bl, &*b.scope),
+                                    None => {
+                                        Path::is_parent(
+                                            &*anc_def.scope.lexical,
+                                            &*b.scope,
+                                        ) && *b.scope != *anc_def.scope.lexical
+                                            && !Self::def_captures_id(anc_def, id)
+                                    }
+                                }
+                            }
+                            DefOrigin::Runtime(_) => false,
+                        };
+                        if inside {
+                            return true;
+                        }
+                    }
+                    if anc_ptr.0 == target.0 {
+                        break;
+                    }
+                    anc = anc_frame.parent;
+                }
+            }
+        }
+        false
+    }
+
+    fn all_sites_marked(
+        &self,
+        site: &AtomicBool,
+        prev_head: Option<FramePtr>,
+        target: FramePtr,
+    ) -> bool {
+        if !site.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut cur = prev_head;
+        while let Some(ptr) = cur {
+            if ptr.0 == target.0 {
+                break;
+            }
+            let frame = unsafe { &*ptr.0 };
+            if !unsafe { &*frame.site }.load(Ordering::Relaxed) {
+                return false;
+            }
+            cur = frame.parent;
+        }
+        true
+    }
+
+    /// Whether the chain strictly between `target` and the current call stepped
+    /// into a function passed in `target`'s own arguments (nested HOF use rather
+    /// than recursion).
+    fn entered_via_arg(&self, target: FramePtr, prev_head: Option<FramePtr>) -> bool {
+        let target_args = unsafe { &*(*target.0).args };
+        let mut cur = prev_head;
+        while let Some(ptr) = cur {
+            if ptr.0 == target.0 {
+                break;
+            }
+            let frame = unsafe { &*ptr.0 };
+            if self.args_contain_lambda(target_args, frame.lambda)
+                && self.fnode_may_carry_arg(target, ptr)
+            {
+                return true;
+            }
+            cur = frame.parent;
+        }
+        false
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_active_call_reentry(
+        &self,
+        lambda: LambdaId,
+        dynamic: bool,
+        site: &AtomicBool,
+        prev_head: Option<FramePtr>,
+        target: FramePtr,
+        dyn_count: u32,
+    ) {
+        let stop_before = if dynamic {
+            let cur_caller =
+                prev_head.map(|p| self.lambda_caller_key(unsafe { (*p.0).lambda }));
+            let mut matched = None;
+            let mut anc = Some(target);
+            while let Some(ptr) = anc {
+                let frame = unsafe { &*ptr.0 };
+                if frame.dynamic {
+                    let anc_caller = frame
+                        .parent
+                        .map(|p| self.lambda_caller_key(unsafe { (*p.0).lambda }));
+                    if anc_caller == cur_caller {
+                        matched = Some(ptr);
+                        break;
+                    }
+                }
+                anc = frame.prev_same;
+            }
+            if let Some(matched_ptr) = matched {
+                let matched_frame = unsafe { &*matched_ptr.0 };
+                Some(matched_frame.prev_same.or(matched_frame.parent))
+            } else if cur_caller == Some(self.lambda_caller_key(lambda)) {
+                Some(prev_head)
+            } else if dyn_count > unsafe { (*target.0).dyn_count }
+                && !self.all_sites_marked(site, prev_head, target)
+                && !self.entered_via_arg(target, prev_head)
+            {
+                Some(Some(target))
+            } else {
+                None
+            }
+        } else if dyn_count > unsafe { (*target.0).dyn_count }
+            && !self.all_sites_marked(site, prev_head, target)
+            && !self.entered_via_arg(target, prev_head)
+        {
+            Some(Some(target))
+        } else {
+            None
+        };
+        if let Some(stop_before) = stop_before {
+            site.store(true, Ordering::Relaxed);
+            let mut cur = prev_head;
+            while let Some(ptr) = cur {
+                if stop_before.is_some_and(|s| ptr.0 == s.0) {
+                    break;
+                }
+                let frame = unsafe { &*ptr.0 };
+                unsafe { &*frame.site }.store(true, Ordering::Relaxed);
+                cur = frame.parent;
+            }
+        }
     }
 
     /// Run `f` with a lambda invocation recorded on the active call chain.
+    #[inline(always)]
     pub(crate) fn with_active_call<T>(
         &mut self,
         lambda: LambdaId,
         dynamic: bool,
         site: &AtomicBool,
+        args: &node::callsite::ArgMap,
+        fnode: &Node,
         f: impl FnOnce(&mut Self) -> T,
     ) -> T {
         let prev_head = self.active_call.0;
@@ -1885,55 +2153,9 @@ impl<'a> ExecCtx<'a> {
         if dyn_count > 0
             && let Some(target) = prev_same
         {
-            let stop_before = if dynamic {
-                let cur_caller =
-                    prev_head.map(|p| self.lambda_caller_key(unsafe { (*p.0).lambda }));
-                let mut matched = None;
-                let mut anc = Some(target);
-                while let Some(ptr) = anc {
-                    let frame = unsafe { &*ptr.0 };
-                    if frame.dynamic {
-                        let anc_caller = frame
-                            .parent
-                            .map(|p| self.lambda_caller_key(unsafe { (*p.0).lambda }));
-                        if anc_caller == cur_caller {
-                            matched = Some(ptr);
-                            break;
-                        }
-                    }
-                    anc = frame.prev_same;
-                }
-                if let Some(matched_ptr) = matched {
-                    let matched_frame = unsafe { &*matched_ptr.0 };
-                    Some(matched_frame.prev_same.or(matched_frame.parent))
-                } else if cur_caller == Some(self.lambda_caller_key(lambda)) {
-                    Some(prev_head)
-                } else if dyn_count > unsafe { (*target.0).dyn_count }
-                    && !self.lambda_may_be_hof(lambda)
-                {
-                    Some(Some(target))
-                } else {
-                    None
-                }
-            } else if dyn_count > unsafe { (*target.0).dyn_count }
-                && !self.lambda_may_be_hof(lambda)
-            {
-                Some(Some(target))
-            } else {
-                None
-            };
-            if let Some(stop_before) = stop_before {
-                site.store(true, Ordering::Relaxed);
-                let mut cur = prev_head;
-                while let Some(ptr) = cur {
-                    if stop_before.is_some_and(|s| ptr.0 == s.0) {
-                        break;
-                    }
-                    let frame = unsafe { &*ptr.0 };
-                    unsafe { &*frame.site }.store(true, Ordering::Relaxed);
-                    cur = frame.parent;
-                }
-            }
+            self.check_active_call_reentry(
+                lambda, dynamic, site, prev_head, target, dyn_count,
+            );
         }
         let frame = ActiveCall {
             parent: prev_head,
@@ -1942,24 +2164,25 @@ impl<'a> ExecCtx<'a> {
             lambda,
             dynamic,
             dyn_count,
+            args: args as *const _,
+            fnode: fnode as *const _,
         };
         let frame_ptr = FramePtr(&frame as *const ActiveCall);
         let prev_in_seg = self.call_index.push(lambda, frame_ptr);
         self.active_call = CallChain(Some(frame_ptr));
         struct Guard<'a, 'b> {
             ctx: &'a mut ExecCtx<'b>,
-            prev_head: CallChain,
-            lambda: LambdaId,
+            frame: FramePtr,
             prev_in_seg: Option<FramePtr>,
         }
         impl Drop for Guard<'_, '_> {
             fn drop(&mut self) {
-                self.ctx.active_call = self.prev_head;
-                self.ctx.call_index.pop(self.lambda, self.prev_in_seg);
+                let frame = unsafe { &*self.frame.0 };
+                self.ctx.active_call = CallChain(frame.parent);
+                self.ctx.call_index.pop(frame.lambda, self.prev_in_seg);
             }
         }
-        let guard =
-            Guard { ctx: self, prev_head: CallChain(prev_head), lambda, prev_in_seg };
+        let guard = Guard { ctx: self, frame: frame_ptr, prev_in_seg };
         f(guard.ctx)
     }
 
