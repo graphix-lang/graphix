@@ -110,16 +110,19 @@ shares the seq's rewrite:
   within the dynamic scope of the `on` block that defined it (directly,
   through a collection intrinsic or trait method, through an annotated or
   unannotated helper, via a labelled argument or a struct field), derefs
-  of its own parameters (`array::map(fields, |f| *f)`,
-  `Collection::map(fields, |f| *f)`, `let get = |r| *r; get(&x)`) are
-  clocked to the lambda's own call events — answering when late rows or
-  arms arrive and riding their last value when the target changes between
-  calls — while parameter-independent local-alias derefs (`let q = &v; *q`,
-  `let q = r; *q`) are clocked to the defining `on` block's event pulse.
-  Deref nodes stay in place (never hoisted out of `select` arms or nested
-  lambdas). When the lambda leaves the block (returned, written via `<-`,
-  stored in data or a widget) and is called outside it, the same derefs
-  stay live;
+  of its own or an enclosing lambda's parameters (`array::map(fields, |f| *f)`,
+  `Collection::map(fields, |f| *f)`, `let get = |r| *r; get(&x)`, nested
+  closures) are clocked to the lambda's call events (and any enclosing
+  `on`-latched lambda's call events) — answering when late rows or arms
+  arrive, riding their last value when the target changes between calls,
+  and keeping that cached value if a sleeping arm wakes between events
+  (re-reading only if a clock fired while asleep) — while
+  parameter-independent local-alias derefs (`let q = &v; *q`,
+  `let q = r; *q`) are clocked to the defining `on` block's event pulse
+  (plus any local rebinding of the reference itself). Deref nodes stay in
+  place (never hoisted out of `select` arms or nested lambdas). When the
+  lambda leaves the block (returned, written via `<-`, stored in data or a
+  widget) and is called outside it, the same derefs stay live;
 - a function called by name is never sampled: the call resolves it where
   it stands, and what the callee reads is its own business;
 - a write's target, a `&x` and a `&mut x` reach the variable itself;
@@ -236,10 +239,14 @@ pulse `let #onh = #onk ~! null` marked `#on-clock` when any lambda in
 the block has one). At compile time, `#on-block` pushes an `OnScope` onto
 `Scope::dynamic` (carrying `#onh`'s binding when present); each lambda
 instance whose definition's `OnScope` is active at its call site receives
-a per-instance call-clock binding (`on_call`) for `#on-deref` nodes and
-its defining `OnScope`'s pulse (`on_event`) for `#on-event-deref` nodes,
+a per-instance call-clock binding (`on_call`, stamped in the store and
+forwarded from any enclosing `on`-latched lambda's `on_call` across
+nested lambdas and non-`on` helpers) for `#on-deref` nodes and its
+defining `OnScope`'s pulse (`on_event`) for `#on-event-deref` nodes,
 while instances called outside that `OnScope` compile as ordinary live
-`Deref` nodes. `graphix --expand` prints the lowered block (hiding
+`Deref` nodes. Clocked `Deref` nodes record their last sample cycle so
+waking a sleeping arm re-reads only when a clock fired while asleep or
+the target changed. `graphix --expand` prints the lowered block (hiding
 internal `#`-prefixed attributes).
 
 ## Why each read alone

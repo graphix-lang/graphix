@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     Apply, ApplyView, BindId, BindMode, CFlag, CompileCtx, ExecCtx, LambdaId,
-    LambdaInstanceId, Node, NodeView, Refs, Scope, Tag, TagValue, TypArc, dbgenv,
+    LambdaInstanceId, Node, NodeView, Notify, Refs, Scope, Tag, TagValue, TypArc, dbgenv,
     env::Lexical,
     explain::{Because, Explain},
     expr::{self, Arg, Expr, ExprId, Origin},
@@ -16,15 +16,16 @@ use crate::{
     },
     image::{self, ImageBuf, lexical_decode, lexical_encode, nodes::decode_node},
     node::{
-        WakeBit,
+        VarRead, WakeBit,
         callsite::{CallSite, Feeds, QuietAtRoot, publish_production},
         collection::CollectionIntrinsic,
         compiler::compile_sink,
+        delivered_view,
         pattern::{Holder, StructPatternNode, rigid_refusal},
+        read_var_by,
     },
     profile::{self, Phase},
     prune::BoundaryRef,
-    scope::OnScope,
     typ::{FnArgType, FnType, Type, bounds, tvar::current_level},
     wrap,
 };
@@ -105,22 +106,28 @@ pub struct GXLambda {
     /// instance is invoked within the `on` block that defined it and contains
     /// call-clocked derefs (`ON_DEREF`).
     on_call: Option<BindId>,
+    /// Enclosing `on`-latched lambda's call-clock binding and this call's
+    /// top id, forwarded into `on_call` so nested constant-arg lambdas also
+    /// fire on their enclosing lambda's calls.
+    outer_on_call: Option<(BindId, ExprId)>,
 }
 
-/// `(has_call, has_event)` for `ON_DEREF` / `ON_EVENT_DEREF` derefs belonging
-/// directly to this lambda body (without descending into nested lambdas,
-/// `seq`/`on` blocks, modules, or `live` escapes).
-fn body_on_deref_kinds(e: &Expr) -> (bool, bool) {
+/// `(has_call, has_event)` for `ON_DEREF` / `ON_EVENT_DEREF` derefs in `e`:
+/// `has_call` descends into nested lambdas (so an enclosing lambda creates a
+/// call clock for nested 0-arg/constant-arg closures reading its parameters);
+/// `has_event` inspects only this lambda's direct body. Both skip `seq`/`on`
+/// blocks, modules, and `live` escapes.
+fn body_on_deref_kinds(e: &Expr, in_nested: bool) -> (bool, bool) {
     crate::stack::ensure_sufficient(|| {
         if matches!(
             e.kind,
-            expr::ExprKind::Lambda(_)
-                | expr::ExprKind::Seq(_)
+            expr::ExprKind::Seq(_)
                 | expr::ExprKind::Module { .. }
                 | expr::ExprKind::Live(_)
         ) {
             return (false, false);
         }
+        let next_nested = in_nested || matches!(e.kind, expr::ExprKind::Lambda(_));
         let mut call = false;
         let mut event = false;
         if matches!(e.kind, expr::ExprKind::Deref(_))
@@ -128,11 +135,13 @@ fn body_on_deref_kinds(e: &Expr) -> (bool, bool) {
         {
             for a in d.attrs.iter() {
                 call |= a.name == expr::seq::ON_DEREF;
-                event |= a.name == expr::seq::ON_EVENT_DEREF;
+                if !in_nested {
+                    event |= a.name == expr::seq::ON_EVENT_DEREF;
+                }
             }
         }
         e.for_each_child(&mut |c| {
-            let (cc, ce) = body_on_deref_kinds(c);
+            let (cc, ce) = body_on_deref_kinds(c, next_nested);
             call |= cc;
             event |= ce;
         });
@@ -331,7 +340,8 @@ impl Apply for GXLambda {
         self.body.image_encode(buf)?;
         self.self_call.lock().encode(buf)?;
         lexical_encode(&self.env, buf)?;
-        self.on_call.encode(buf)
+        self.on_call.encode(buf)?;
+        self.outer_on_call.encode(buf)
     }
 
     fn view(&self) -> ApplyView<'_> {
@@ -375,12 +385,45 @@ impl Apply for GXLambda {
             publish_production(ctx, Feeds::Pattern(pat), tv, root);
         }
         if let Some(clock_id) = self.on_call {
+            let mut outer_stamp = None;
+            if let Some((outer_id, tid)) = self.outer_on_call {
+                match read_var_by(ctx, &outer_id, tid, None) {
+                    Some(VarRead::Late(tv)) if tv.tag().is_fired() => {
+                        let t = tv.tag();
+                        call_tag = Some(match call_tag {
+                            Some(prev) => prev.join(t),
+                            None => t,
+                        });
+                    }
+                    Some(VarRead::Delivered(tv)) => {
+                        let t = delivered_view(ctx.event, tv).tag();
+                        if t.is_fired() {
+                            call_tag = Some(match call_tag {
+                                Some(prev) => prev.join(t),
+                                None => t,
+                            });
+                        }
+                    }
+                    Some(VarRead::Standing((_, stamp))) => {
+                        outer_stamp = stamp.cycle();
+                    }
+                    Some(VarRead::Late(_)) | None => (),
+                }
+            }
             let tag = call_tag.or_else(|| {
                 (self.args.is_empty() && (first || woke || ctx.event.reborn()))
                     .then_some(Tag::FIRED)
             });
             if let Some(tag) = tag {
-                ctx.publish(clock_id, TagValue::tagged(Value::Null, tag));
+                ctx.deliver(clock_id, TagValue::tagged(Value::Null, tag), Notify::Walk);
+            } else if (woke || ctx.event.wake())
+                && let Some(outer_cyc) = outer_stamp
+            {
+                let own_cyc =
+                    ctx.rt.store_get(&clock_id).and_then(|(_, stamp)| stamp.cycle());
+                if own_cyc.is_none_or(|c| outer_cyc > c) {
+                    ctx.stand(clock_id, TagValue::tagged(Value::Null, Tag::MOVED));
+                }
             }
         }
         // an interrupted dispatch is not a bottom: it rides its last result
@@ -520,12 +563,22 @@ impl Apply for GXLambda {
         if let Some(id) = self.on_call {
             refs.bound.insert(id);
         }
+        if let Some((outer_id, _)) = self.outer_on_call {
+            refs.read(outer_id);
+        }
         self.body.refs(refs)
     }
 
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.charged.release(&ctx.control);
         self.body.delete(ctx);
+        if let Some(id) = self.on_call {
+            ctx.rt.store_release(&id);
+        }
+        if let Some((outer_id, tid)) = self.outer_on_call {
+            let reader = ctx.late_reader(tid);
+            ctx.unref_reader(outer_id, reader);
+        }
         for n in &self.args {
             n.ids(&mut |id| {
                 ctx.fn_forward_resolutions.remove(&id);
@@ -555,6 +608,7 @@ impl GXLambda {
         typing: Typing,
         charged: ActivationCharge,
         on_call: Option<BindId>,
+        outer_on_call: Option<(BindId, ExprId)>,
     ) -> Self {
         Self {
             slept: WakeBit::default(),
@@ -570,6 +624,7 @@ impl GXLambda {
             typing,
             charged,
             on_call,
+            outer_on_call,
         }
     }
 
@@ -620,24 +675,33 @@ impl GXLambda {
             _ => written_tvars(&typ, None),
         };
         let own = typ.clone();
-        let def_on = (!matches!(typing, Typing::Definition))
-            .then(|| {
-                ctx.lambda_defs
-                    .get(&id)
-                    .and_then(|v| v.downcast_ref::<LambdaDef>())
-                    .and_then(|d| d.scope.dynamic.on_scope())
-                    .filter(|os| scope.dynamic.has_on_scope(os))
-                    .cloned()
-            })
-            .flatten();
-        let (has_call, has_event) = match &def_on {
-            Some(_) => body_on_deref_kinds(&body),
-            None => (false, false),
+        let def_on_raw = ctx
+            .lambda_defs
+            .get(&id)
+            .and_then(|v| v.downcast_ref::<LambdaDef>())
+            .and_then(|d| d.scope.dynamic.on_scope())
+            .cloned();
+        let (on_call, outer_on_call, body_scope) = match (&typing, def_on_raw) {
+            (Typing::Definition, _) => (None, None, scope.with_on_clocks(None, None)),
+            // A helper defined outside every `on` block passes the caller's
+            // active `on` clocks through to callbacks it invokes.
+            (_, None) => (None, None, scope.clone()),
+            (_, Some(os)) if scope.dynamic.has_on_scope(&os) => {
+                let (has_call, has_event) = body_on_deref_kinds(&body, false);
+                let on_event = has_event.then(|| os.clock()).flatten();
+                let caller_clock = scope.dynamic.on_call();
+                let (on_call, outer_on_call, body_call) = match (has_call, caller_clock) {
+                    (false, _) => (None, None, caller_clock),
+                    (true, Some(outer)) if args.is_empty() => (None, None, Some(outer)),
+                    (true, outer) => {
+                        let own_clock = BindId::new();
+                        (Some(own_clock), outer.map(|o| (o, tid)), Some(own_clock))
+                    }
+                };
+                (on_call, outer_on_call, scope.with_on_clocks(body_call, on_event))
+            }
+            (_, Some(_)) => (None, None, scope.with_on_clocks(None, None)),
         };
-        let on_call = has_call.then(BindId::new);
-        let on_event =
-            has_event.then(|| def_on.as_ref().and_then(OnScope::clock)).flatten();
-        let body_scope = scope.with_on_clocks(on_call, on_event);
         let build = |ctx: &mut CompileCtx, _argpats: &[StructPatternNode]| {
             let outer = ctx.body.as_mut().map(|b| {
                 let around = &b.around;
@@ -672,8 +736,13 @@ impl GXLambda {
             scope,
             origin,
             on_call,
+            outer_on_call,
             build,
         )?;
+        if let Some((outer_id, tid)) = outer_on_call {
+            let reader = ctx.late_reader(tid);
+            ctx.record_reader(outer_id, reader);
+        }
         if let Some(types) = types
             && matches!(instance.typing, Typing::Substituted(..))
         {
@@ -713,6 +782,7 @@ impl GXLambda {
             scope,
             origin,
             None,
+            None,
             |ctx, argpats| {
                 intrinsic.build(ctx, spec, scope, tid, &typ, argpats, prototype)
             },
@@ -731,6 +801,7 @@ impl GXLambda {
         scope: &Scope,
         origin: Arc<Origin>,
         on_call: Option<BindId>,
+        outer_on_call: Option<(BindId, ExprId)>,
         build_body: impl FnOnce(&mut CompileCtx, &[StructPatternNode]) -> Result<Node>,
     ) -> Result<Self> {
         if arg_count != argspec.len() {
@@ -813,6 +884,7 @@ impl GXLambda {
             typing,
             ActivationCharge::born(),
             on_call,
+            outer_on_call,
         ))
     }
 
@@ -831,6 +903,11 @@ impl GXLambda {
         let self_call = Option::<SelfCall>::decode(buf)?;
         let env = lexical_decode(buf)?;
         let on_call = Option::<BindId>::decode(buf)?;
+        let outer_on_call = Option::<(BindId, ExprId)>::decode(buf)?;
+        if let Some((outer_id, tid)) = outer_on_call {
+            let reader = ctx.late_reader(tid);
+            ctx.ref_reader(outer_id, reader);
+        }
         // an image holds compile-time instances, which no cycle charged
         Ok(Self::with(
             id,
@@ -843,6 +920,7 @@ impl GXLambda {
             Typing::Restored,
             ActivationCharge::none(),
             on_call,
+            outer_on_call,
         ))
     }
 }

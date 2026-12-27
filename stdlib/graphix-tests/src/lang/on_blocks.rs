@@ -936,6 +936,148 @@ run!(
     )
 );
 
+// Waking a sleeping `select` arm between `on` events keeps the cached deref
+// value (without leaking referent writes), re-reading only if an `on` event
+// fired while asleep; `OnClock::Event` follows local reference target writes
+// (`q <- p`); nested 0-arg and constant-arg lambdas inherit their enclosing
+// lambda's call clock (including across a non-`on` helper).
+run!(
+    rev1227_32_on_callback_wake_rebind_and_outer_call_clock,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 30 => n + 1, _ => never() };
+    let mut v = 10;
+    v <- select step { 6 => 20, 18 => 30, _ => never() };
+    let mut w = 100;
+    w <- select step { 9 => 200, 18 => 300, _ => never() };
+    let k = select step { 3 => 1, 14 => 2, 22 => 3, _ => never() };
+    let mut show = true;
+    show <- select step { 5 => false, 8 => true, 16 => false, 20 => true, _ => never() };
+    let mut wake_call = 0;
+    on k {
+        let f = |p: &i64| select live(show) { true => *p, false => -1 };
+        wake_call <- f(&v)
+    };
+    let mut wake_event = 0;
+    on k {
+        let f = |x: i64| {
+            let q = &v;
+            select live(show) { true => *q + x, false => -1 }
+        };
+        wake_event <- f(k)
+    };
+    let mut show2 = true;
+    show2 <- select step { 5 => false, 16 => true, _ => never() };
+    let mut wake_sleep_k = 0;
+    on k {
+        let f = |p: &i64| select live(show2) { true => *p + 1, false => -1 };
+        wake_sleep_k <- f(&v)
+    };
+    let mut wake_map = [];
+    on k {
+        let rows = [&v];
+        wake_map <- array::map(rows, |p| select live(show) { true => *p + 1, false => -1 })
+    };
+    let mut wake_map_sleep_k = [];
+    on k {
+        let rows = [&v];
+        wake_map_sleep_k <- array::map(
+            rows,
+            |p| select live(show2) { true => *p + 1, false => -1 }
+        )
+    };
+    let mut nest_wake = 0;
+    on k {
+        let f = |p: &i64, _: i64| {
+            let g = |x: i64| *p + x;
+            select live(show) { true => g(1), false => -1 }
+        };
+        nest_wake <- f(live(&v), k)
+    };
+    let mut nest_wake_sleep_k = 0;
+    on k {
+        let f = |p: &i64, _: i64| {
+            let g = |x: i64| *p + x;
+            select live(show2) { true => g(1), false => -1 }
+        };
+        nest_wake_sleep_k <- f(live(&v), k)
+    };
+    let mut rebind = 0;
+    on k {
+        let f = |p: &i64| {
+            let mut q = &v;
+            q <- p;
+            *q
+        };
+        rebind <- f(&w)
+    };
+    let mut log_rebind = [];
+    log_rebind <- rebind ~ array::push(log_rebind, rebind);
+    let mut pick = true;
+    pick <- select step { 6 => false, _ => never() };
+    let mut sel_rebind = 0;
+    on k {
+        let f = |_: i64| {
+            let q = select live(pick) { true => &v, false => &w };
+            *q
+        };
+        sel_rebind <- f(k)
+    };
+    let mut log_sr = [];
+    log_sr <- sel_rebind ~ array::push(log_sr, sel_rebind);
+    let mut nest_zero = 0;
+    on k {
+        let f = |p: &i64, q: i64| {
+            let g = || *p + q;
+            g()
+        };
+        nest_zero <- f(live(&v), k)
+    };
+    let mut log_nz = [];
+    log_nz <- nest_zero ~ array::push(log_nz, nest_zero);
+    let mut nest_const = 0;
+    on k {
+        let f = |p: &i64, q: i64| {
+            let g = |x: i64| *p + q + x;
+            g(1)
+        };
+        nest_const <- f(live(&v), k)
+    };
+    let mut log_nc = [];
+    log_nc <- nest_const ~ array::push(log_nc, nest_const);
+    let apply1 = |h: fn(i64) -> i64| h(1);
+    let mut nest_helper = 0;
+    on k {
+        let f = |p: &i64, q: i64| apply1(|x| *p + q + x);
+        nest_helper <- f(live(&v), k)
+    };
+    let mut log_nh = [];
+    log_nh <- nest_helper ~ array::push(log_nh, nest_helper);
+    let mut at11 = never();
+    at11 <- select step {
+        s@ 11 => (s ~! wake_call, s ~! wake_event, s ~! wake_map, s ~! nest_wake),
+        _ => never()
+    };
+    let mut at18 = never();
+    at18 <- select step {
+        s@ 18 => (s ~! wake_sleep_k, s ~! wake_map_sleep_k, s ~! nest_wake_sleep_k),
+        _ => never()
+    };
+    let mut at22 = never();
+    at22 <- select step {
+        s@ 22 => (s ~! wake_call, s ~! wake_event, s ~! wake_map, s ~! nest_wake),
+        _ => never()
+    };
+    select step {
+        26 => (at11, at18, at22, log_rebind, log_sr, log_nz, log_nc, log_nh),
+        _ => never()
+    }
+}"#,
+    prints(
+        r#"[[i64:10, i64:11, [i64:11], i64:11], [i64:21, [i64:21], i64:21], [i64:20, i64:22, [i64:21], i64:21], [i64:0, i64:10, i64:100, i64:200, i64:200, i64:300, i64:300], [i64:0, i64:10, i64:100, i64:200, i64:300], [i64:0, i64:11, i64:22, i64:33], [i64:0, i64:12, i64:23, i64:34], [i64:0, i64:12, i64:23, i64:34]]"#
+    )
+);
+
 // Stored/escaping callbacks stay live even when stored via a null-returning
 // helper without `&mut` params; callbacks called on a callee's own later events
 // sample current targets at each call; the same lambda can be both clocked
@@ -1152,18 +1294,27 @@ async fn on_callback_program_image_round_trips(mode: Mode) -> anyhow::Result<()>
         };
         zero_ev <- f()
     };
+    let mut nest_ev = 0;
+    on ev {
+        let f = |p: &i64, q: i64| {
+            let g = |x: i64| *p + q + x;
+            g(1)
+        };
+        nest_ev <- f(live(&cell), ev)
+    };
     let cm = count(m);
     let ct = count(t);
     let cfld = count(fld);
     let cz = count(zero_ev);
+    let cnest = count(nest_ev);
     let mut at12 = never();
     at12 <- select step {
-        s@ 12 => (s ~! m, s ~! t, s ~! fld, s ~! zero_ev, s ~! cm, s ~! ct, s ~! cfld, s ~! cz),
+        s@ 12 => (s ~! m, s ~! t, s ~! fld, s ~! zero_ev, s ~! nest_ev, s ~! cm, s ~! ct, s ~! cfld, s ~! cz, s ~! cnest),
         _ => never()
     };
     let mut at20 = never();
     at20 <- select step {
-        s@ 20 => (s ~! m, s ~! t, s ~! fld, s ~! zero_ev, s ~! cm, s ~! ct, s ~! cfld, s ~! cz, s ~! log_s),
+        s@ 20 => (s ~! m, s ~! t, s ~! fld, s ~! zero_ev, s ~! nest_ev, s ~! cm, s ~! ct, s ~! cfld, s ~! cz, s ~! cnest, s ~! log_s),
         _ => never()
     };
     (at12, at20)
@@ -1205,8 +1356,8 @@ async fn on_callback_program_image_round_trips(mode: Mode) -> anyhow::Result<()>
     assert_eq!(
         warm_vals.last().map(String::as_str),
         Some(
-            "[[[i64:10], [i64:10], i64:10, i64:10, i64:1, i64:1, i64:1, i64:2], \
-             [[i64:30], [i64:30], i64:30, i64:30, i64:2, i64:2, i64:2, i64:3, [i64:120, i64:230]]]"
+            "[[[i64:10], [i64:10], i64:10, i64:10, i64:12, i64:1, i64:1, i64:1, i64:2, i64:2], \
+             [[i64:30], [i64:30], i64:30, i64:30, i64:33, i64:2, i64:2, i64:2, i64:3, i64:3, [i64:120, i64:230]]]"
         )
     );
     Ok(())

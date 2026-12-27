@@ -1206,6 +1206,10 @@ pub struct Deref {
     /// referent, sampling the target on clock events and riding its last value
     /// between them.
     on_clock: Option<OnClock>,
+    /// Cycle at which `on_clock` last sampled its target, so waking a sleeping
+    /// arm without an intervening clock event keeps the cached value instead
+    /// of leaking referent mutations.
+    last_sample: Option<u64>,
 }
 
 /// A reference's target as a `Deref` reads it: the reference's own
@@ -1254,7 +1258,17 @@ impl Deref {
         on_clock: Option<OnClock>,
     ) -> Node {
         let resident = TagValue::phantom();
-        Node::new(Self { spec, typ, child, top_id, resident, addr, read, on_clock })
+        Node::new(Self {
+            spec,
+            typ,
+            child,
+            top_id,
+            resident,
+            addr,
+            read,
+            on_clock,
+            last_sample: None,
+        })
     }
 
     pub(crate) fn image_decode(
@@ -1368,6 +1382,7 @@ impl Deref {
     }
 
     fn release(&mut self, ctx: &mut ExecCtx<'_>) {
+        self.last_sample = None;
         if let Some(a) = self.addr.take()
             && self.on_clock.is_none()
         {
@@ -1386,31 +1401,41 @@ impl Deref {
         cell: BindId,
         addr: Tag,
     ) -> &TagValue {
-        let trigger_tag = match clock {
+        let (trigger_tag, clock_cycle) = match clock {
             OnClock::Call(clock_id) => {
-                let clock_tag = match read_var_by(ctx, &clock_id, self.top_id, None) {
-                    Some(VarRead::Late(tv)) if tv.tag().is_fired() => Some(tv.tag()),
-                    Some(VarRead::Delivered(tv)) => {
-                        let t = delivered_view(ctx.event, tv).tag();
-                        t.is_fired().then_some(t)
-                    }
-                    Some(VarRead::Standing(..)) | Some(VarRead::Late(_)) | None => None,
-                };
-                match (addr.triggers().then_some(addr), clock_tag) {
+                let (clock_tag, clock_cycle) =
+                    match read_var_by(ctx, &clock_id, self.top_id, None) {
+                        Some(VarRead::Late(tv)) if tv.tag().is_fired() => {
+                            (Some(tv.tag()), Some(ctx.rt.cycle()))
+                        }
+                        Some(VarRead::Delivered(tv)) => {
+                            let t = delivered_view(ctx.event, tv).tag();
+                            (t.is_fired().then_some(t), Some(ctx.rt.cycle()))
+                        }
+                        Some(VarRead::Standing((_, stamp))) => (None, stamp.cycle()),
+                        Some(VarRead::Late(_)) | None => (None, None),
+                    };
+                let trigger_tag = match (addr.triggers().then_some(addr), clock_tag) {
                     (Some(a), Some(c)) => Some(a.join(c)),
                     (Some(t), None) | (None, Some(t)) => Some(t),
                     (None, None) => None,
-                }
+                };
+                (trigger_tag, clock_cycle)
             }
             OnClock::Event(event_id) => {
                 let read = read_var_by(ctx, &event_id, self.top_id, None);
-                let fired_tag = match &read {
-                    Some(VarRead::Late(tv)) if tv.tag().is_fired() => Some(tv.tag()),
+                let (fired_tag, clock_cycle) = match &read {
+                    Some(VarRead::Late(tv)) if tv.tag().is_fired() => {
+                        (Some(tv.tag()), Some(ctx.rt.cycle()))
+                    }
                     Some(VarRead::Delivered(tv)) => {
                         let t = delivered_view(ctx.event, tv).tag();
-                        t.is_fired().then_some(t)
+                        (t.is_fired().then_some(t), t.is_fired().then(|| ctx.rt.cycle()))
                     }
-                    Some(VarRead::Standing(..)) | Some(VarRead::Late(_)) | None => None,
+                    Some(VarRead::Standing((tv, stamp))) if !tv.tag().is_bottom() => {
+                        (None, stamp.cycle())
+                    }
+                    _ => (None, None),
                 };
                 let present = fired_tag.is_some()
                     || matches!(
@@ -1419,13 +1444,21 @@ impl Deref {
                     );
                 if !present {
                     self.addr = None;
+                    self.last_sample = None;
                     return self.resident.set_bottom_as(Tag::STALE_BOTTOM);
                 }
-                fired_tag
+                let trigger_tag = match (addr.triggers().then_some(addr), fired_tag) {
+                    (Some(a), Some(c)) => Some(a.join(c)),
+                    (Some(t), None) | (None, Some(t)) => Some(t),
+                    (None, None) => None,
+                };
+                (trigger_tag, clock_cycle)
             }
         };
         let trigger = trigger_tag.is_some();
-        if !trigger && self.addr.is_some() && !addr.moved() {
+        let clock_missed =
+            clock_cycle.is_some_and(|c| self.last_sample.is_none_or(|last| c > last));
+        if !trigger && self.addr.is_some() && !addr.moved() && !clock_missed {
             return self.resident.ride();
         }
         let (id, path) = ref_target(ctx, cell);
@@ -1449,9 +1482,19 @@ impl Deref {
                 moved
             }
         };
-        if !trigger && moved == Moved::No && !addr.moved() {
-            return self.resident.ride();
+        if !trigger && moved == Moved::No && !clock_missed {
+            if !addr.moved() {
+                return self.resident.ride();
+            }
+            return if self.resident.tag().is_bottom() {
+                self.resident.set_bottom_as(Tag::STALE_BOTTOM.moved_if(true))
+            } else {
+                let v = self.resident.value_cloned();
+                self.resident.set(TagValue::tagged(v, Tag::MOVED))
+            };
         }
+        self.last_sample = Some(ctx.rt.cycle());
+        let moved_out = addr.moved() || clock_missed || moved != Moved::No;
         let res = read_var_by(ctx, &id, self.top_id, None)
             .map(|read| read.production(ctx, &id));
         let res = match (res, &self.addr) {
@@ -1467,9 +1510,12 @@ impl Deref {
                     Err(e) => {
                         let btag = match trigger_tag {
                             Some(t) => Tag::STALE_BOTTOM.join(t),
-                            None => Tag::STALE_BOTTOM.moved_if(addr.moved()),
+                            None if ctx.event.view == super::View::Birth => {
+                                Tag::STALE_BOTTOM
+                            }
+                            None => Tag::STALE_BOTTOM.moved_if(moved_out),
                         };
-                        if trigger || addr.moved() || moved != Moved::No {
+                        if trigger || moved_out {
                             let site = super::error::diagnostic_site(&self.spec);
                             super::error::report_failure!(&format_compact!(
                                 "read through a reference {site}: {e}"
@@ -1485,15 +1531,16 @@ impl Deref {
             Some(tv) if !tv.tag().is_bottom() => {
                 let tag = match trigger_tag {
                     Some(t) => t,
-                    None if ctx.event.view == super::View::Birth => tv.tag(),
-                    None => Tag::STALE.moved_if(addr.moved()),
+                    None if ctx.event.view == super::View::Birth => Tag::FIRED,
+                    None => Tag::STALE.moved_if(moved_out),
                 };
                 self.resident.set(TagValue::tagged(tv.value_cloned(), tag))
             }
             _ => {
                 let btag = match trigger_tag {
                     Some(t) => Tag::STALE_BOTTOM.join(t),
-                    None => Tag::STALE_BOTTOM.moved_if(addr.moved()),
+                    None if ctx.event.view == super::View::Birth => Tag::STALE_BOTTOM,
+                    None => Tag::STALE_BOTTOM.moved_if(moved_out),
                 };
                 self.resident.set_bottom_as(btag)
             }
@@ -1525,6 +1572,7 @@ impl Update for Deref {
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         if self.on_clock.is_some() && ctx.event.reborn() {
             self.addr = None;
+            self.last_sample = None;
         }
         let tv = self.child.update(ctx);
         let addr = tv.tag();
