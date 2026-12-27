@@ -2528,8 +2528,7 @@ run!(
     FuseExpect::None
 );
 
-// A core implementation for one instantiation is not consulted for
-// another: `Box<string>` falls back to structural equality.
+// D100(a): a specialized `Eq` impl on a parametric abstract type is refused.
 run!(
     core_eq_other_instantiation_is_structural,
     r#"
@@ -2539,32 +2538,30 @@ run!(
   (Box(1) == Box(2), Box("a") == Box("b"))
 }
 "#,
-    prints("[true, false]");
-    FuseExpect::Jit
+    refused("with no specialization");
+    FuseExpect::None
 );
 
-// A phantom parameter still selects the implementation: the value
-// carries the type it was constructed at, not just its payload's.
+// A phantom parameter still selects a specialized `Display` implementation:
+// the value carries the type it was constructed at, not just its payload's.
 run!(
     core_eq_phantom_parameter,
     r#"
 {
   type Marker<'a> = Abstract<i64>;
-  impl Eq for Marker<i64> { let eq = |a, b| true };
-  impl Eq for Marker<string> { let eq = |a, b| false };
+  impl Display for Marker<i64> { let fmt = |a| "I([a.0])" };
+  impl Display for Marker<string> { let fmt = |a| "S([a.0])" };
   let a: Marker<string> = Marker(1);
-  let b: Marker<string> = Marker(1);
-  let c: Marker<i64> = Marker(1);
-  let d: Marker<i64> = Marker(2);
-  (a == b, c == d)
+  let c: Marker<i64> = Marker(2);
+  ("[a]", "[c]")
 }
 "#,
-    prints("[false, true]");
+    prints(r#"["S(1)", "I(2)"]"#);
     FuseExpect::Jit
 );
 
-// An implementation applies to the whole instantiation, not to one
-// that overlaps it; a repeated variable binds once; a bound is checked.
+// A specialized `Display` implementation applies to the whole instantiation,
+// not to one that overlaps it; a repeated variable binds once; a bound is checked.
 run!(
     core_eq_impl_must_apply,
     r#"
@@ -2574,19 +2571,16 @@ run!(
   type Bounded<'a> = Abstract<i64>;
   trait Mark { val mark: fn(self) -> bool };
   impl Mark for i64 { let mark = |x| true };
-  impl Eq for Marker<i64> { let eq = |a, b| true };
-  impl<'a> Eq for Pair<'a, 'a> { let eq = |a, b| true };
-  impl<'a: Mark> Eq for Bounded<'a> { let eq = |a, b| true };
+  impl Display for Marker<i64> { let fmt = |a| "M" };
+  impl<'a> Display for Pair<'a, 'a> { let fmt = |a| "P" };
+  impl<'a: Mark> Display for Bounded<'a> { let fmt = |a| "B" };
   let u: Marker<[i64, string]> = Marker(1);
-  let v: Marker<[i64, string]> = Marker(2);
   let s: Bounded<string> = Bounded(1);
-  let t: Bounded<string> = Bounded(2);
   let n: Bounded<i64> = Bounded(1);
-  let m: Bounded<i64> = Bounded(2);
-  (u == v, Pair((1, "a")) == Pair((2, "b")), Pair((1, 2)) == Pair((3, 4)), s == t, n == m)
+  ("[u]", "[Pair((1, "a"))]", "[Pair((1, 2))]", "[s]", "[n]")
 }
 "#,
-    prints("[false, false, true, false, true]");
+    prints(r#"["Marker(1)", "Pair((1, \"a\"))", "P", "Bounded(1)", "B"]"#);
     FuseExpect::Jit
 );
 
@@ -2608,21 +2602,22 @@ run!(
     FuseExpect::Jit
 );
 
-// A binary implementation is for one instantiation: a pair constructed
-// at two compares structurally, in both directions.
+// Under D100(a), mixed instantiations of a parametric abstract type with an
+// `Eq` impl compare through that single impl at the union of parameters in
+// both directions.
 run!(
     core_eq_mixed_instantiations_are_structural,
     r#"
 {
   type Box<'a> = Abstract<'a>;
-  impl Eq for Box<i64> { let eq = |a, b| true };
+  impl<'a> Eq for Box<'a> { let eq = |a, b| true };
   let a: [Box<i64>, Box<string>] = Box(1);
   let b: [Box<i64>, Box<string>] = Box("hi");
   let c: [Box<i64>, Box<string>] = Box(2);
   (a == b, b == a, a == c)
 }
 "#,
-    prints("[false, false, true]");
+    prints("[true, true, true]");
     FuseExpect::Jit
 );
 
@@ -2665,13 +2660,14 @@ run!(
     FuseExpect::Jit
 );
 
-// A bound naming another declared variable reads the fresh one: the
-// implementation applies to `Pair<string, [string, null]>`.
+// A covariant cross-parameter bound declared on the abstract type itself is
+// union-closed and accepted on `Eq`: `Pair<string, [string, null]>` and mixed
+// `Pair` instances both dispatch through the single impl.
 run!(
     core_eq_bound_names_other_var,
     r#"
 {
-  type Pair<'a, 'b> = Abstract<('a, 'b)>;
+  type Pair<'a, 'b: ['a, null]> = Abstract<('a, 'b)>;
   impl<'a, 'b: ['a, null]> Eq for Pair<'a, 'b> { let eq = |x, y| true };
   let q1: Pair<string, [string, null]> = Pair(("a", "x"));
   let q2: Pair<string, [string, null]> = Pair(("b", "y"));
@@ -7719,20 +7715,62 @@ run!(
     is(Value::I64(14))
 );
 
+// Mixed instantiations of a parametric abstract type with `Eq`/`Ord` meet
+// under `Any` and unions through the single impl at the union of parameters:
+// `==` stays transitive, `array::dedup` agrees with `==`, `<` has no cycles,
+// `array::sort` orders by `Ord`, and maps find every inserted key.
 run!(
     core_eq_and_ord_mixed_instantiations_under_any,
     r#"{
-        type Box<'a> = Abstract<'a>;
-        impl Eq for Box<i64> { let eq = |a, b| a.0 % 10 == b.0 % 10 };
-        impl Eq for Box<string> { let eq = |a, b| true };
-        impl Ord for Box<i64> { let cmp = |a, b| Ord::cmp(b.0, a.0) };
-        let i1: Any = Box(1);
-        let i11: Any = Box(11);
-        let s1: Any = Box("a");
-        let s2: Any = Box("b");
-        (i1 == i11, s1 == s2, i1 == s1, Box(2) < Box(1), i1 < s1 || s1 < i1)
+        type Id<'a> = Abstract<i64>;
+        impl<'a> Eq for Id<'a> {
+            let eq = |a, b| a.0 % 10 == b.0 % 10;
+            let hash = |a| a.0 % 10
+        };
+        let u_id: Id<`User> = Id(5);
+        let u2_id: Id<`User> = Id(15);
+        let o_id: Id<`Order> = Id(5);
+        let u: Any = u_id;
+        let u2: Any = u2_id;
+        let o: Any = o_id;
+
+        type Job<'a> = Abstract<{pri: i64, body: ['a, null]}>;
+        impl<'a> Ord for Job<'a> {
+            let cmp = |a, b| select a.0.pri {
+                p if p < b.0.pri => `Greater,
+                p if p > b.0.pri => `Less,
+                _ => `Equal
+            }
+        };
+        type Mail = Job<string>;
+        type Count = Job<i64>;
+        let mail = |p: i64| -> Mail Job({pri: p, body: null});
+        let count_ = |p: i64| -> Count Job({pri: p, body: null});
+        let a: Any = count_(1);
+        let b: Any = mail(2);
+        let c: Any = count_(3);
+        let d: Any = mail(4);
+        let sorted = array::map(
+            array::sort([a, b, c, d]),
+            |v: Any| select v { Mail as j => j.0.pri, Count as j => j.0.pri, _ => -1 }
+        );
+        let many: Array<[Mail, Count]> = array::init(200, |n| -> [Mail, Count] select n % 2 {
+            0 => count_((n * 7919) % 211),
+            _ => mail((n * 7919) % 211)
+        });
+        let m: Map<[Mail, Count], i64> = array::fold(many, {}, |m, j| map::insert(m, j, 1));
+        let missing = array::len(array::filter(many, |j| is_err(m{j})));
+        (
+            u2 == u,
+            u == o,
+            u2 == o,
+            array::len(array::dedup([u2, u, o])),
+            sorted,
+            a < b && b < c && c < a,
+            missing
+        )
     }"#,
-    prints("[true, true, false, true, true]")
+    prints("[true, true, true, i64:1, [i64:4, i64:3, i64:2, i64:1], false, i64:0]")
 );
 
 async fn late_ord_in_later_input_warns_about_existing_maps(mode: Mode) -> Result<()> {
@@ -7812,3 +7850,482 @@ async fn reloaded_ord_in_dynamic_module_warns_about_existing_maps(
 }
 
 modes!(reloaded_ord_in_dynamic_module_warns_about_existing_maps);
+
+// Reloading a dynamic module whose `sig`-declared `Ord` method text is
+// unchanged must not emit the map-rebuild warning, even under WarningsAreErrors.
+async fn reloaded_unchanged_ord_in_dynamic_module_does_not_warn(
+    mode: Mode,
+) -> Result<()> {
+    let (tx, mut rx) = mpsc::channel(100);
+    let flags = mode.flags() | CFlag::WarningsAreErrors;
+    let ctx = TestCtx::start(
+        config(tx, &crate::TEST_REGISTER, vec![], |ctx| {
+            ctx.control.set_par_mode(mode.par())
+        })?
+        .flags(flags),
+    )
+    .await?;
+    let compiled = ctx
+        .rt
+        .compile(literal!(
+            r#"{
+                let body = |n: i64| "type K = Abstract<string>; let mk = |s| K(s); impl Ord for K { let cmp = |a, b| Ord::cmp(b.0, a.0) }; let x = [n]";
+                let mut src = body(1);
+                let st = mod d dynamic {
+                    sig { use core; type K; impl Ord for K; val mk: fn(s: string) -> K; val x: i64 };
+                    source src
+                };
+                src <- once(st) ~ body(2);
+                select st {
+                    null as _ => d::x,
+                    error as _ => -1
+                }
+            }"#
+        ))
+        .await?;
+    let eid = compiled.exprs[0].id;
+    ctx.rt.wait_settled().await?;
+    let mut last = None;
+    while let Ok(mut batch) = rx.try_recv() {
+        for e in batch.drain(..) {
+            if let graphix_compiler::rt::GXEvent::Updated(id, v) = e
+                && id == eid
+            {
+                last = Some(v);
+            }
+        }
+    }
+    ctx.shutdown().await;
+    match last {
+        Some(Value::I64(2)) => Ok(()),
+        other => anyhow::bail!("expected clean reload Value::I64(2), got {other:?}"),
+    }
+}
+
+modes!(reloaded_unchanged_ord_in_dynamic_module_does_not_warn);
+
+// D100(a): specialized, repeated-param, extra-bound, and non-union-closed
+// bounds on `Eq`/`Ord` for parametric abstract types are refused; union-closed
+// bounds declared on the abstract type itself are accepted.
+run!(
+    d100_eq_repeated_param_refused,
+    r#"{
+        type Pair<'a, 'b> = Abstract<('a, 'b)>;
+        impl<'a> Eq for Pair<'a, 'a> { let eq = |a, b| true };
+        Pair((1, 2)) == Pair((3, 4))
+    }"#,
+    refused("with no specialization");
+    FuseExpect::None
+);
+
+run!(
+    d100_eq_specialized_alias_refused,
+    r#"{
+        type Box<'a> = Abstract<'a>;
+        type IntBox = Box<i64>;
+        impl Eq for IntBox { let eq = |a, b| a.0 == b.0 };
+        Box(1) == Box(1)
+    }"#,
+    refused("with no specialization");
+    FuseExpect::None
+);
+
+run!(
+    d100_eq_extra_bound_beyond_type_refused,
+    r#"{
+        type Box<'a> = Abstract<'a>;
+        impl<'a: Ordered> Ord for Box<'a> { let cmp = |a, b| Ord::cmp(a.0, b.0) };
+        Box(1) < Box(2)
+    }"#,
+    refused("adds bound `Ordered` beyond what `Box` declares");
+    FuseExpect::None
+);
+
+run!(
+    d100_eq_extra_cross_param_bound_refused,
+    r#"{
+        type Pair<'a, 'b> = Abstract<('a, 'b)>;
+        impl<'a, 'b: ['a, null]> Eq for Pair<'a, 'b> { let eq = |x, y| true };
+        Pair((1, 1)) == Pair((2, 2))
+    }"#,
+    refused("adds bound");
+    FuseExpect::None
+);
+
+run!(
+    d100_eq_non_union_closed_singleton_refused,
+    r#"{
+        type Box<'a: Singleton> = Abstract<'a>;
+        impl<'a: Singleton> Eq for Box<'a> { let eq = |a, b| true };
+        Box(1) == Box(2)
+    }"#,
+    refused("is not union-closed");
+    FuseExpect::None
+);
+
+run!(
+    d100_eq_non_union_closed_function_refused,
+    r#"{
+        type Box<'a: Function> = Abstract<'a>;
+        impl<'a: Function> Eq for Box<'a> { let eq = |a, b| true };
+        Box(|x: i64| x) == Box(|x: i64| x)
+    }"#,
+    refused("is not union-closed");
+    FuseExpect::None
+);
+
+run!(
+    d100_eq_non_union_closed_jsondata_refused,
+    r#"{
+        type Box<'a: JsonData> = Abstract<'a>;
+        impl<'a: JsonData> Eq for Box<'a> { let eq = |a, b| true };
+        Box(1) == Box(2)
+    }"#,
+    refused("is not union-closed");
+    FuseExpect::None
+);
+
+run!(
+    d100_eq_non_union_closed_tomldata_refused,
+    r#"{
+        type Box<'a: TomlData> = Abstract<'a>;
+        impl<'a: TomlData> Eq for Box<'a> { let eq = |a, b| true };
+        Box(1) == Box(2)
+    }"#,
+    refused("is not union-closed");
+    FuseExpect::None
+);
+
+run!(
+    d100_eq_non_union_closed_packdata_refused,
+    r#"{
+        type Box<'a: PackData> = Abstract<'a>;
+        impl<'a: PackData> Eq for Box<'a> { let eq = |a, b| true };
+        Box(1) == Box(2)
+    }"#,
+    refused("is not union-closed");
+    FuseExpect::None
+);
+
+run!(
+    d100_eq_non_union_closed_one_number_refused,
+    r#"{
+        type Box<'a: OneNumber> = Abstract<'a>;
+        impl<'a: OneNumber> Eq for Box<'a> { let eq = |a, b| true };
+        Box(1) == Box(2)
+    }"#,
+    refused("is not union-closed");
+    FuseExpect::None
+);
+
+run!(
+    d100_ord_non_union_closed_user_trait_refused,
+    r#"{
+        trait Mark { val mark: fn(self) -> i64 };
+        type Box<'a: Mark> = Abstract<'a>;
+        impl<'a: Mark> Ord for Box<'a> { let cmp = |a, b| `Equal };
+        1
+    }"#,
+    refused("is not union-closed");
+    FuseExpect::None
+);
+
+run!(
+    d100_eq_non_union_closed_forward_user_trait_refused,
+    r#"{
+        type Box<'a: Later> = Abstract<'a>;
+        impl<'a: Later> Eq for Box<'a> { let eq = |a, b| true };
+        trait Later { val f: fn(self) -> i64 };
+        1
+    }"#,
+    refused("is not union-closed");
+    FuseExpect::None
+);
+
+run!(
+    d100_eq_non_union_closed_invariant_cross_param_refused,
+    r#"{
+        type Inner<'a> = Abstract<'a>;
+        type Bad<'a, 'b: Inner<'a>> = Abstract<('a, 'b)>;
+        impl<'a, 'b: Inner<'a>> Eq for Bad<'a, 'b> { let eq = |a, b| true };
+        1
+    }"#,
+    refused("is not union-closed");
+    FuseExpect::None
+);
+
+run!(
+    d100_eq_union_closed_bounds_accepted,
+    r#"{
+        type N<'a: Number> = Abstract<'a>;
+        impl<'a: Number> Eq for N<'a> { let eq = |a, b| true };
+        type D<'a: Data> = Abstract<'a>;
+        impl<'a: Data> Eq for D<'a> { let eq = |a, b| true };
+        type O<'a: Ordered> = Abstract<'a>;
+        impl<'a: Ordered> Ord for O<'a> { let cmp = |a, b| Ord::cmp(a.0, b.0) };
+        type E<'a: NoError> = Abstract<'a>;
+        impl<'a: NoError> Eq for E<'a> { let eq = |a, b| true };
+        type C<'a: Concrete> = Abstract<'a>;
+        impl<'a: Concrete> Eq for C<'a> { let eq = |a, b| true };
+        type U<'a: [i64, string]> = Abstract<'a>;
+        impl<'a: [i64, string]> Eq for U<'a> { let eq = |a, b| true };
+        let n1: Any = N(1);
+        let n2: Any = N(1.5);
+        let o1: Any = O(1);
+        let o2: Any = O(2);
+        let u1: Any = U(1);
+        let u2: Any = U("s");
+        (n1 == n2, D(1) == D(2), o1 < o2, E(1) == E(2), C(1) == C(2), u1 == u2)
+    }"#,
+    prints("[true, true, true, true, true, true]")
+);
+
+// rev1227-05: an undecided `Opt(`None)` and a decided `Opt<i64>` compare equal
+// and deduplicate to 1 in every engine (JIT and --no-fusion alike).
+run!(
+    core_eq_undecided_bottom_param_dedup_matches_eq,
+    r#"{
+        type Opt<'a: Discernible> = Abstract<[`None, `Some('a)]>;
+        impl<'a: Discernible> Eq for Opt<'a> {
+            let eq = |a, b| a.0 == b.0;
+            let hash = |a| select a.0 { `None => 0, `Some(x) => x }
+        };
+        let one: Opt<i64> = Opt(`None);
+        let none = Opt(`None);
+        let xs = [none, one];
+        (xs[0]$ == xs[1]$, array::len(array::dedup(xs)))
+    }"#,
+    prints("[true, i64:1]")
+);
+
+// rev1227-07: a passed `#[pure]` / core-trait impl stays accepted across
+// subsequent REPL inputs and dynamic module loads, while a later impure call
+// to a polymorphic `#[pure]` function is still refused.
+async fn passed_pure_assertion_not_rejudged_on_later_build(mode: Mode) -> Result<()> {
+    let (tx, _rx) = mpsc::channel(100);
+    let ctx = TestCtx::start(
+        config(tx, &crate::TEST_REGISTER, vec![], |ctx| {
+            ctx.control.set_par_mode(mode.par())
+        })?
+        .flags(mode.flags()),
+    )
+    .await?;
+    let _e1 = ctx.rt.compile(literal!("type R = Abstract<i64>")).await?;
+    let _e2 = ctx
+        .rt
+        .compile(literal!(
+            "impl Eq for R { let eq = |a, b| array::sum([a.0, 1]) == array::sum([b.0, 1]) }"
+        ))
+        .await?;
+    let _e3 = ctx.rt.compile(literal!("1 + 1")).await?;
+    let _e4 = ctx.rt.compile(literal!("R(1) == R(2)")).await?;
+    let _e5 = ctx
+        .rt
+        .compile(literal!(
+            r#"{
+                let st = mod d dynamic { sig { val x: i64 }; source "let x = 41" };
+                (st, d::x)
+            }"#
+        ))
+        .await?;
+    let _e6 = ctx.rt.compile(literal!("let apply = #[pure] |g, x: i64| g(x)")).await?;
+    let _e7 = ctx.rt.compile(literal!("apply(|v: i64| v + 1, 2)")).await?;
+    let err = ctx
+        .rt
+        .compile(literal!("apply(|v: i64| count(v), 2)"))
+        .await
+        .expect_err("expected later impure call to #[pure] apply to be refused");
+    assert!(
+        format!("{err:#}").contains("#[pure]"),
+        "expected #[pure] refusal on later impure call, got: {err:#}"
+    );
+    ctx.shutdown().await;
+    Ok(())
+}
+
+modes!(passed_pure_assertion_not_rejudged_on_later_build);
+
+// rev1227-08: generic core-trait impl calling an impure trait method on its
+// type parameter is refused; calling a `#[pure]` trait method is accepted.
+run!(
+    generic_core_display_calling_impure_trait_refused,
+    r#"{
+        let mut st = 0;
+        trait U { val u: fn(self) -> i64 };
+        impl U for i64 { let u = |x| { st <- x ~ st + 1; x } };
+        type P<'a> = Abstract<'a>;
+        impl<'a: U> Display for P<'a> { let fmt = |p| "[U::u(p.0)]" };
+        "[P(1)]"
+    }"#,
+    refused("method fmt of trait Display requires #[pure]");
+    FuseExpect::None;
+    build_only
+);
+
+run!(
+    generic_core_display_calling_pure_trait_accepted,
+    r#"{
+        trait U { #[pure] val u: fn(self) -> i64 };
+        impl U for i64 { let u = |x| x + 1 };
+        type P<'a> = Abstract<'a>;
+        impl<'a: U> Display for P<'a> { let fmt = |p| "[U::u(p.0)]" };
+        "[P(41)]"
+    }"#,
+    prints("\"42\"")
+);
+
+// rev1227-09: a captured `let` whose own initializer constructs the type is
+// allowed when it stands above every other statement mentioning the type.
+run!(
+    core_trait_capture_self_constructing_let_allowed,
+    r#"{
+        type V = Abstract<i64>;
+        let zero = V(0);
+        impl Eq for V { let eq = |a, b| a.0 - zero.0 == b.0 - zero.0 };
+        type S = Abstract<string>;
+        let order = [S("lo"), S("mid"), S("hi")];
+        let rank = |s: string| array::fold(array::enumerate(order), 0, |r, (i, o)| select o.0 == s { true => i, false => r });
+        impl Ord for S { let cmp = |a, b| Ord::cmp(rank(a.0), rank(b.0)) };
+        type D = Abstract<i64>;
+        let first = D(1);
+        impl Display for D { let fmt = |v| "+[v.0 - first.0]" };
+        (V(1) == V(2), S("mid") < S("hi"), "[D(2)]")
+    }"#,
+    prints(r#"[false, true, "+1"]"#)
+);
+
+// rev1227-10: D101(a) text-order rule catches indirect uses through structs,
+// arrays, references, let mut, selects, trait methods/defaults, and sibling
+// module interface vals.
+run!(
+    core_trait_capture_below_fn_in_struct_refused,
+    r#"{
+        type P = Abstract<i64>;
+        let f = |x: i64| P(x) == P(2);
+        let s = {f: f};
+        let r = s.f(1);
+        let scale = 10;
+        impl Eq for P { let eq = |x, y| x.0 % scale == y.0 % scale };
+        r
+    }"#,
+    refused("captures `scale`");
+    FuseExpect::None
+);
+
+run!(
+    core_trait_capture_below_trait_method_and_default_refused,
+    r#"{
+        type P = Abstract<i64>;
+        trait T { val m: fn(self) -> bool = |s| P(1) == P(2) };
+        impl T for i64 {};
+        let r = T::m(1);
+        let scale = 10;
+        impl Eq for P { let eq = |x, y| x.0 % scale == y.0 % scale };
+        r
+    }"#,
+    refused("captures `scale`");
+    FuseExpect::None
+);
+
+run!(
+    core_trait_capture_sibling_mod_gxi_val_below_use_refused,
+    refused("captures `scale`"),
+    "/test.gx" => r#"
+        mod p;
+        let result = p::r
+    "#,
+    "/test/p.gxi" => r#"
+        type P;
+        impl Eq for P;
+        val r: bool;
+        mod tbl;
+    "#,
+    "/test/p.gx" => r#"
+        type P = Abstract<i64>;
+        let r = P(1) == P(2);
+        mod tbl;
+        impl Eq for P { let eq = |x, y| x.0 % tbl::scale == y.0 % tbl::scale }
+    "#,
+    "/test/p/tbl.gxi" => r#"
+        val scale: i64
+    "#,
+    "/test/p/tbl.gx" => r#"
+        let scale = 10
+    "#
+);
+
+// rev1227-11: uncalled `#[pure]` defs judge all arguments bound to a declared
+// type variable and judge omitted named-function defaults.
+run!(
+    uncalled_pure_judges_all_args_for_declared_var_refused,
+    r#"{
+        trait T { val m: fn(self) -> i64 };
+        impl T for i64 { let m = |x| x };
+        impl T for string { let m = |s| count(s) };
+        let f = 'a: T |a: 'a, b: 'a| -> i64 T::m(b);
+        let g = #[pure] |x: i64| f(x, "s");
+        1
+    }"#,
+    refused("#[pure]: this function is not a pure function of its arguments");
+    FuseExpect::None;
+    build_only
+);
+
+run!(
+    uncalled_pure_judges_omitted_named_impure_default_refused,
+    r#"{
+        let imp = |v: i64| count(v);
+        let app = |#f = imp, x: i64| f(x);
+        let g = #[pure] |x: i64| app(x);
+        1
+    }"#,
+    refused("#[pure]: this function is not a pure function of its arguments");
+    FuseExpect::None;
+    build_only
+);
+
+run!(
+    uncalled_pure_allows_omitted_named_pure_default,
+    r#"{
+        let inc = |v: i64| v + 1;
+        let app = |#f = inc, x: i64| f(x);
+        let g = #[pure] |x: i64| app(x);
+        g(41)
+    }"#,
+    is(Value::I64(42))
+);
+
+// rev1227-13: capture refusal prints clean user source (never `#seqv...`) and
+// deterministically names the first type in source order.
+run!(
+    core_trait_capture_seq_refusal_prints_user_source,
+    r#"{
+        type P = Abstract<i64>;
+        let r = seq { let a = P(1); a == P(2) };
+        let scale = 10;
+        impl Eq for P { let eq = |x, y| x.0 % scale == y.0 % scale };
+        r
+    }"#,
+    |v: Result<&Value>| matches!(v, Err(e) if {
+        let s = format!("{e:#}");
+        s.contains("captures `scale`") && s.contains("(`P(1)`)") && !s.contains("#seq")
+    });
+    FuseExpect::None
+);
+
+run!(
+    core_trait_capture_multi_type_refusal_is_deterministic,
+    r#"{
+        type P = Abstract<i64>;
+        type Q = Abstract<i64>;
+        type R = Abstract<i64>;
+        let r = (P(1), Q(1), R(1)) == (P(2), Q(2), R(2));
+        let sp = 10; let sq = 20; let sr = 30;
+        impl Eq for P { let eq = |x, y| x.0 % sp == y.0 % sp };
+        impl Eq for Q { let eq = |x, y| x.0 % sq == y.0 % sq };
+        impl Eq for R { let eq = |x, y| x.0 % sr == y.0 % sr };
+        r
+    }"#,
+    refused("impl Eq for P: method eq captures `sp`");
+    FuseExpect::None
+);

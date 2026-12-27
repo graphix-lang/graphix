@@ -30,7 +30,10 @@ use std::{
     cmp::Ordering,
     fmt,
     hash::Hash,
-    sync::{Arc as SArc, OnceLock, Weak},
+    sync::{
+        Arc as SArc, OnceLock, Weak,
+        atomic::{AtomicBool, Ordering as AtomicOrdering},
+    },
 };
 use triomphe::Arc;
 
@@ -447,6 +450,10 @@ pub struct LambdaDef {
     pub(crate) bind_id: OnceLock<BindId>,
     pub(crate) trait_method: OnceLock<MethodRequirement>,
     pub captures: OnceLock<Captures>,
+    /// Whether this definition's `#[pure]` assertion has already passed an
+    /// analysis: later builds that do not instantiate this definition need not
+    /// re-judge it from conservative `def_facts`.
+    pure_passed: AtomicBool,
 }
 
 impl LambdaDef {
@@ -524,6 +531,7 @@ impl LambdaDef {
             source,
             origin,
             level,
+            false,
         )
     }
 
@@ -568,6 +576,7 @@ impl LambdaDef {
             source,
             origin,
             level,
+            true,
         );
         if let Some(bid) = bind_id {
             let _ = def.bind_id.set(bid);
@@ -605,6 +614,7 @@ impl LambdaDef {
             source,
             DefOrigin::Runtime(init),
             level,
+            false,
         )
     }
 
@@ -624,6 +634,7 @@ impl LambdaDef {
         source: ExprId,
         origin: DefOrigin,
         level: Level,
+        pure_passed: bool,
     ) -> Self {
         LambdaDef {
             id,
@@ -646,7 +657,16 @@ impl LambdaDef {
             bind_id: OnceLock::new(),
             trait_method: OnceLock::new(),
             captures: OnceLock::new(),
+            pure_passed: AtomicBool::new(pure_passed),
         }
+    }
+
+    pub(crate) fn pure_passed(&self) -> bool {
+        self.pure_passed.load(AtomicOrdering::Relaxed)
+    }
+
+    pub(crate) fn mark_pure_passed(&self) {
+        self.pure_passed.store(true, AtomicOrdering::Relaxed);
     }
 }
 
@@ -941,6 +961,44 @@ impl LambdaDef {
             for ps in table.copies.values() {
                 for (_, t) in ps.iter() {
                     f("copies", t);
+                }
+            }
+            for inner in table.lambdas.values() {
+                work.push(inner);
+            }
+        }
+    }
+
+    /// Visit every `(Option<ExprId>, &Type)` stored in this definition's
+    /// `DefTable` and lexically nested lambdas' `DefTable`s.
+    pub(crate) fn for_each_table_expr_type(
+        &self,
+        f: &mut dyn FnMut(Option<ExprId>, &Type),
+    ) {
+        let Some(tables) = self.table.get() else { return };
+        let imaged = DefTable::imaged(tables);
+        let mut work: SmallVec<[&DefTable; 4]> = SmallVec::from_iter([&*tables.table]);
+        if !SArc::ptr_eq(&imaged, &tables.table) {
+            work.push(&*imaged);
+        }
+        while let Some(table) = work.pop() {
+            for (&id, t) in table.types.iter() {
+                f(Some(id), t);
+            }
+            for (&id, ts) in table.aux.iter() {
+                for t in ts.iter() {
+                    f(Some(id), t);
+                }
+            }
+            for t in table.formals.iter() {
+                f(None, t);
+            }
+            for (&id, ft) in table.ftypes.iter() {
+                f(Some(id), &Type::Fn(ft.clone()));
+            }
+            for (&id, ps) in table.copies.iter() {
+                for (_, t) in ps.iter() {
+                    f(Some(id), t);
                 }
             }
             for inner in table.lambdas.values() {

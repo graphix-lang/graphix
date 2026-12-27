@@ -528,15 +528,15 @@ async fn empty_cast_impl_leaves_value_hooks_not_live() -> Result<()> {
     Ok(())
 }
 
-// An Eq impl on one abstract instantiation does not disable payload hashing
-// on other instantiations of the same abstract type.
+// An Eq impl on one abstract type does not disable payload hashing on another.
 
 run!(
     eq_impl_on_one_instantiation_does_not_affect_other_instantiation_hash,
     r#"{
-    type W<'a> = Abstract<'a>;
-    impl Eq for W<i64> { let eq = |a, b| a.0 == b.0 };
-    let xs = array::init(4000, |i| W("s[i]"));
+    type W1 = Abstract<i64>;
+    type W2 = Abstract<string>;
+    impl Eq for W1 { let eq = |a, b| a.0 == b.0 };
+    let xs = array::init(4000, |i| W2("s[i]"));
     array::len(array::dedup(xs))
 }"#,
     is(Value::I64(4000))

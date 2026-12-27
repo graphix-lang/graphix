@@ -1098,10 +1098,10 @@ run!(
     bound_kernels_distinguish_callee_enclosing_and_ftype,
     r#"{
         type Tag<'a> = Abstract<i64>;
-        impl Eq for Tag<i64> { let eq = |a, b| a.0 == b.0 };
-        impl Eq for Tag<string> { let eq = |a, b| false };
+        impl Display for Tag<i64> { let fmt = |a| "i" };
+        impl Display for Tag<string> { let fmt = |a| "s" };
         let mk = |witness: 'a, h: fn(fn(i64) -> bool) -> bool| {
-            let check = |t: Tag<'a>| t == t;
+            let check = |t: Tag<'a>| "[t]" == "i";
             let g = |x: i64| {
                 let t: Tag<'a> = Tag(x);
                 check(t)

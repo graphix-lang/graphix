@@ -239,16 +239,6 @@ fn check_required_lambda(
     )
 }
 
-// CR claude for claude: [bug/high] An impl of a core trait with type parameters is no
-// longer checked for purity. When a method has a prototype only its known facts are
-// judged here, and what is left unresolved, a trait call on the parameter, goes to
-// `check_def_assertions`, which has no instance to judge it by. So `impl<'a: U> Ord for
-// P<'a>` whose `U::u` counts and prints is accepted: a map of three keys holds one and
-// a sort is wrong. The same in a `Display` gives 20,000 lines in native code and two
-// with --no-fusion. b30e3195f refused both. Count only an impl without parameters as
-// prototyped, and join the facts of the unresolved trait calls for a generic one.
-// probe: design/review-2026-12-26/repro/rev1227-08-generic-ord-impure.gx,
-// rev1227-08-generic-display-impure-engines-differ.gx (rev1227-08)
 /// Verify every `#[pure]` / `#[sync]` requirement of `methods` on the checked
 /// lambda bound by `lookup`, siting any refusal at the method's expression.
 /// Methods that get a prototype (`prototyped`) are judged here only by what
@@ -1551,6 +1541,7 @@ pub(crate) fn impl_head(
         )
     }
     check_target(env, scope, trait_def, &target, declared)?;
+    check_core_eq_ord_head(env, trait_def, &target, &params, &constraints)?;
     if params.is_empty() {
         return Ok((target, Arc::from_iter([])));
     }
@@ -1560,6 +1551,192 @@ pub(crate) fn impl_head(
     let params: Arc<[SchemeRef]> =
         Arc::from_iter(params.iter().map(|tv| by_name[&tv.name].clone()));
     Ok((sealed, params))
+}
+
+/// D100(a): an `Eq` or `Ord` impl on a parametric abstract type must take the
+/// abstract type's own distinct parameters with no extra bounds beyond what the
+/// type declares, and every parameter bound must be union-closed so mixed
+/// instances `T<[A, B]>` always satisfy the single impl with no pair-by-pair
+/// fallback.
+fn check_core_eq_ord_head(
+    env: &Env,
+    trait_def: &TraitDef,
+    target: &Type,
+    impl_params: &[TVar],
+    impl_constraints: &[(TVar, Type)],
+) -> Result<()> {
+    if !matches!(CoreTrait::of_id(trait_def.id), Some(CoreTrait::Eq | CoreTrait::Ord)) {
+        return Ok(());
+    }
+    let canonical = resolve_target(env, target)?;
+    let Type::Abstract { id, params: target_params } = &canonical.typ else {
+        return Ok(());
+    };
+    if target_params.is_empty() {
+        return Ok(());
+    }
+    let decl_params = env.abstract_declared_params(
+        *id,
+        canonical.resolved.as_ref().map(|(r, _)| r.as_ref()),
+    );
+    let type_name = env
+        .abstract_reps
+        .get(id)
+        .map(|r| r.name.clone())
+        .or_else(|| {
+            canonical
+                .resolved
+                .as_ref()
+                .and_then(|(_, n)| Path::basename(&**n).map(ArcStr::from))
+        })
+        .unwrap_or_else(|| literal!("T"));
+
+    let mut head_tvars: SmallVec<[TVar; 4]> =
+        SmallVec::with_capacity(target_params.len());
+    let mut seen_cells: SmallVec<[usize; 4]> =
+        SmallVec::with_capacity(target_params.len());
+    let mut non_param_or_dup = false;
+    for p in target_params.iter() {
+        match p {
+            Type::TVar(tv) if impl_params.iter().any(|ip| ip.same_cell(tv)) => {
+                if seen_cells.contains(&tv.cell_addr()) {
+                    non_param_or_dup = true;
+                    break;
+                }
+                seen_cells.push(tv.cell_addr());
+                head_tvars.push(tv.clone());
+            }
+            _ => {
+                non_param_or_dup = true;
+                break;
+            }
+        }
+    }
+    if non_param_or_dup {
+        let mut suggested = CompactString::new("");
+        for (i, _) in target_params.iter().enumerate() {
+            if i > 0 {
+                suggested.push_str(", ");
+            }
+            if let Some(dp) = decl_params.and_then(|ps| ps.get(i)) {
+                let _ = write!(suggested, "'{}", dp.0);
+            } else {
+                let _ = write!(suggested, "'a{i}");
+            }
+        }
+        bail!(
+            "impl {} for {target}: {} on a parametric abstract type must take the \
+             type's own distinct parameters with no specialization — write \
+             `impl<{suggested}> {} for {type_name}<{suggested}>`",
+            trait_def.name,
+            trait_def.name,
+            trait_def.name,
+        );
+    }
+
+    let formals: SmallVec<[ArcStr; 4]> =
+        head_tvars.iter().map(|tv| tv.name.clone()).collect();
+    let Some(decl_params) = decl_params else {
+        for (tv, bound) in impl_constraints.iter() {
+            if !env.is_union_closed_bound(bound, &formals) {
+                bail!(
+                    "impl {} for {target}: parameter `'{}` bound `{bound}` is not \
+                     union-closed; {} bounds on a parametric abstract type must hold \
+                     for unions of instances",
+                    trait_def.name,
+                    tv.name,
+                    trait_def.name,
+                );
+            }
+        }
+        return Ok(());
+    };
+    if decl_params.len() != head_tvars.len() {
+        return Ok(());
+    }
+
+    let mut decl_subst: LPooled<AHashMap<ArcStr, Type>> = LPooled::take();
+    for ((dname, _), tv) in decl_params.iter().zip(head_tvars.iter()) {
+        decl_subst.insert(dname.clone(), Type::TVar(tv.clone()));
+    }
+
+    let mut decl_bounds: SmallVec<[Type; 4]> = SmallVec::with_capacity(decl_params.len());
+    for ((_, dbound), tv) in decl_params.iter().zip(head_tvars.iter()) {
+        let db = match dbound {
+            Some(b) => {
+                let b = b.replace_tvars(&decl_subst);
+                if !env.is_union_closed_bound(&b, &formals) {
+                    bail!(
+                        "impl {} for {target}: parameter `'{}` bound `{b}` on `{type_name}` \
+                         is not union-closed; {} bounds on a parametric abstract type \
+                         must hold for unions of instances",
+                        trait_def.name,
+                        tv.name,
+                        trait_def.name,
+                    );
+                }
+                b
+            }
+            None => Type::Any,
+        };
+        decl_bounds.push(db);
+    }
+
+    bounds::scoped(|| -> Result<()> {
+        let rigid_map = RigidGroup::from_tvars(
+            &head_tvars,
+            Some(crate::typ::tvar::Level::TOP),
+            false,
+            0,
+        )
+        .map;
+        let rigid_decl: SmallVec<[Type; 4]> = decl_bounds
+            .iter()
+            .map(|b| b.replace_cells(&rigid_map).unwrap_or_else(|| b.clone()))
+            .collect();
+        for (tv, bound) in impl_constraints.iter() {
+            let Some(pos) = head_tvars.iter().position(|h| h.same_cell(tv)) else {
+                continue;
+            };
+            if !env.is_union_closed_bound(bound, &formals) {
+                bail!(
+                    "impl {} for {target}: parameter `'{}` bound `{bound}` is not \
+                     union-closed; {} bounds on a parametric abstract type must hold \
+                     for unions of instances",
+                    trait_def.name,
+                    tv.name,
+                    trait_def.name,
+                );
+            }
+            if matches!(bound, Type::Any) {
+                continue;
+            }
+            let rigid_c =
+                bound.replace_cells(&rigid_map).unwrap_or_else(|| bound.clone());
+            if !rigid_decl[pos].implies(env, &rigid_c)? {
+                match &decl_params[pos].1 {
+                    Some(orig) => bail!(
+                        "impl {} for {target}: parameter `'{}` adds bound `{bound}` beyond \
+                         what `{type_name}` declares (`{orig}`); {} on a parametric \
+                         abstract type may add no extra bounds beyond the type's own",
+                        trait_def.name,
+                        tv.name,
+                        trait_def.name,
+                    ),
+                    None => bail!(
+                        "impl {} for {target}: parameter `'{}` adds bound `{bound}` beyond \
+                         what `{type_name}` declares; {} on a parametric abstract type \
+                         may add no extra bounds beyond the type's own (put `{bound}` on \
+                         `{type_name}`'s declaration instead)",
+                        trait_def.name,
+                        tv.name,
+                        trait_def.name,
+                    ),
+                }
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Whether `e` directly denotes (or constructs a composite holding) a `self`
@@ -2045,9 +2222,9 @@ impl Impl {
     ) -> Result<LPooled<IntSet<BindId>>> {
         let mut built: LPooled<IntSet<BindId>> = LPooled::take();
         let is_core = CoreTrait::of_id(self.def.trait_id).is_some();
-        if !is_core
-            && (!self.def.params.is_empty()
-                || !self.trait_def.methods.iter().any(|m| !m.requires.is_empty()))
+        if !self.def.params.is_empty()
+            || (!is_core
+                && !self.trait_def.methods.iter().any(|m| !m.requires.is_empty()))
         {
             return Ok(built);
         }
@@ -2417,6 +2594,34 @@ impl Update for Impl {
                 c.check_bound(&ctx.env).at(&self.spec)?;
             }
         }
+        if matches!(
+            CoreTrait::of_id(self.def.trait_id),
+            Some(CoreTrait::Eq | CoreTrait::Ord)
+        ) {
+            bounds::scoped(|| -> Result<()> {
+                let mut known: LPooled<AHashMap<usize, TVar>> = LPooled::take();
+                let opened_target = self.def.target.reset_tvars_with(&mut known);
+                let mut opened_params: SmallVec<[TVar; 4]> =
+                    SmallVec::with_capacity(self.def.params.len());
+                let mut opened_constraints: LPooled<Vec<(TVar, Type)>> = LPooled::take();
+                for sr in self.def.params.iter() {
+                    if let Some(tv) = known.get(&sr.slot_addr()) {
+                        opened_params.push(tv.clone());
+                        for c in tv.cell_above().iter() {
+                            opened_constraints.push((tv.clone(), c.clone()));
+                        }
+                    }
+                }
+                check_core_eq_ord_head(
+                    &ctx.env,
+                    &self.trait_def,
+                    &opened_target,
+                    &opened_params,
+                    &opened_constraints,
+                )
+            })
+            .at(&self.spec)?;
+        }
         self.supertraits_implemented(&ctx.env).at(&self.spec)?;
         // a method that took the declared signature ([`signature_of`])
         // decides none of its variables
@@ -2488,6 +2693,14 @@ impl Update for Impl {
     }
 
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
+        if CoreTrait::of_id(self.def.trait_id) == Some(CoreTrait::Ord)
+            && self.def.load.is_some()
+            && let Some(fulfils) = &self.fulfils
+        {
+            super::coretraits::forget_replaced_ord(
+                fulfils.entry.methods.get("cmp").copied(),
+            );
+        }
         self.body.delete(ctx);
         for p in self.prototypes.iter_mut() {
             p.delete(ctx)
@@ -2496,6 +2709,15 @@ impl Update for Impl {
     }
 
     fn unregister(&mut self, ctx: &mut ExecCtx<'_>) {
+        if CoreTrait::of_id(self.def.trait_id) == Some(CoreTrait::Ord)
+            && self.def.load.is_some()
+            && let Some(fulfils) = &self.fulfils
+        {
+            super::coretraits::record_replaced_ord(
+                fulfils.entry.methods.get("cmp").copied(),
+                &self.spec,
+            );
+        }
         self.for_each_child_mut(&mut |c| c.unregister(ctx));
         self.unregister_impl(&mut ctx.env);
     }

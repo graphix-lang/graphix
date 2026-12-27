@@ -341,11 +341,38 @@ structurally with a warning (printing has no algebra to preserve).
 the bottom-key rule like every other consumer rather than bottoming
 the operator — uniformity over per-site behaviour.
 
+**Parametric `Eq` and `Ord` impls.** An `Eq` or `Ord` impl on a
+parametric abstract type `T<'a, ..>` must cover every instantiation of
+`T` through one uniform impl (`traits::check_core_eq_ord_head`): its
+head must take `T`'s own distinct type parameters with no concrete
+specialization (`impl Eq for Opt<i64>` and `impl<'a> Eq for Pair<'a,
+'a>` are refused), no bounds beyond what `T` itself declares, and every
+parameter bound must be **union-closed** (`Env::is_union_closed_bound`:
+allowing `Any`, `Ordered`, `Discernible`, `Data`, `NoError`, `Concrete`,
+`Number`/`Real`/`Int`/primitives, `Eq`/`Ord`/`Display`, and concrete
+types/unions covariant in head parameters; refusing `Singleton`,
+`OneNumber`, `Function`, `JsonData`/`TomlData`/`PackData`, `Cast`, user
+and constructor traits, and contravariant/invariant cross-parameter
+bounds). Because one impl covers every instantiation and its bounds
+survive unioning, two values of `T` at different type arguments (or one
+holding `Bottom` from an undecided constructor) compare through that
+single impl at the union of their parameters (`GxAbstract::common_typ`
+lifts `Bottom` and unions differing parameters, e.g. `Job<[i64,
+string]>`) with zero structural fallback on mixed pairs. `Display` and
+`Cast` are unary and remain free to specialize or add bounds.
+
 **Declared requirements.** A trait method may require `#[pure]` or
 `#[sync]` of every body (`TraitMethod::attrs`, `TraitMethodDef::
 requires`, validated by `traits::method_decl`): an implementation's
 method and the default are compiled carrying the assertion, which the
-analysis verifies like a written one. `#[pure]` allows diagnostic
+analysis verifies like a written one. A passed `#[pure]` assertion is
+recorded on the definition (`LambdaDef::pure_passed`) so subsequent
+compiles that do not instantiate it again do not re-judge it from
+conservative facts; a new call instance or a reloaded definition is
+judged afresh. Parametric impls do not synthesize prototype call sites
+(`Impl::build_prototypes`), so a generic core-trait impl's unresolved
+trait calls are judged conservatively by the effect analysis and refuse
+impure trait methods. `#[pure]` allows diagnostic
 output (`IoCall::diagnostic`, `dbg`; `LambdaFacts::world` is Io
 without it) and warns of it once per definition, and refuses capturing a
 `let mut` binding (written or not) directly or through a callee
@@ -376,13 +403,18 @@ The dispatchers are the operators (`CallSite::lower_core_call`:
 `Eq::eq(a, b)` ≡ `a == b`, `Display::fmt(x)` ≡ `"[x]"`, `Ord::cmp(a, b)`
 lowers directly to a three-way `Cmp` node calling `Value::cmp` once), so
 `trait_contains` answers true for the three and the dispatchers work on
-every value. A core-trait impl method may not capture a value `let`
-evaluated after a use of its type (`coretraits::check_core_impl_captures`),
-and a dynamic module may not implement a core trait for a `sig`-declared
-type without declaring the `impl` in `sig`. Maps built before a late
-`impl Ord` arrives (e.g. in a later REPL input) or before a dynamic
-module reload changes a `sig`-declared `Ord` keep their previous key
-order and must be rebuilt; the compiler emits a warning in both cases.
+every value. A core-trait impl method (`Eq`, `Ord`, `Display`, or `Cast`)
+may capture a `let` only if that `let` stands above the first statement
+in the compilation unit that mentions the type (other than the type's
+own declaration and the `let` itself — `coretraits::check_core_impl_captures`,
+checked in a single text-order walk with deterministic source-order
+reporting), and a dynamic module may not implement a core trait for a
+`sig`-declared type without declaring the `impl` in `sig`. Maps built
+before a late `impl Ord` arrives (e.g. in a later REPL input) or before
+a dynamic module reload changes a `sig`-declared `Ord` method's text
+keep their previous key order and must be rebuilt; the compiler emits a
+warning in both cases (reloading a dynamic module whose `Ord` method
+text is unchanged emits no warning).
 `bind::lower_over_operands` is the lowering device for union dispatch
 and `Eq`/`Display` dispatcher sugar — operand NODES move into `let #x`
 bindings, never recompiled source (recompiling at typecheck1 cannot see

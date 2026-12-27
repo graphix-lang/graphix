@@ -4,7 +4,8 @@ use crate::{
     expr::{ModPath, Origin},
     reference::Lives,
     typ::{
-        AbstractId, CoreTrait, FnType, ResolvedRef, SchemeRef, TraitId, Type, TypeDefId,
+        AbstractId, Bound, CoreTrait, FnType, ResolvedRef, SchemeRef, TraitId, Type,
+        TypeDefId,
     },
 };
 use ahash::AHashMap;
@@ -1086,6 +1087,50 @@ impl Env {
     /// Whether `t` implements `trait_id`, as a bound of that trait asks.
     pub fn type_implements(&self, trait_id: TraitId, t: &Type) -> Result<bool> {
         Type::trait_holds(trait_id, self, t)
+    }
+
+    /// The declared parameters and bounds of abstract type `id`, from its
+    /// registered [`AbstractRep`] or (for an opaque interface declaration) its
+    /// [`ResolvedRef`].
+    pub fn abstract_declared_params<'a>(
+        &'a self,
+        id: AbstractId,
+        resolved: Option<&'a ResolvedRef>,
+    ) -> Option<&'a [(ArcStr, Option<Type>)]> {
+        self.abstract_reps
+            .get(&id)
+            .map(|r| r.params.as_ref())
+            .or_else(|| resolved.map(|r| r.params().as_ref()))
+    }
+
+    /// Whether `bound` on a parameter of a parametric abstract type's `Eq` or
+    /// `Ord` impl is union-closed (so `T<[A, B]>` satisfies the single impl
+    /// whenever `T<A>` and `T<B>` do). `formals` names the impl's parameters
+    /// so cross-parameter bounds are accepted only in covariant positions.
+    pub fn is_union_closed_bound(&self, bound: &Type, formals: &[ArcStr]) -> bool {
+        match bound {
+            Type::Any | Type::Bottom | Type::Primitive(_) => true,
+            Type::Settled(s) => self.is_union_closed_bound(&s.typ, formals),
+            Type::TVar(tv) if let Some(b) = tv.binding() => {
+                self.is_union_closed_bound(&b, formals)
+            }
+            Type::Set(ts) => ts.iter().all(|t| self.is_union_closed_bound(t, formals)),
+            Type::Bound(b) => matches!(
+                b,
+                Bound::Ordered
+                    | Bound::Discernible
+                    | Bound::Data
+                    | Bound::NoError
+                    | Bound::Concrete
+            ),
+            Type::Ref(tr) if let Some(tid) = self.trait_of_ref(tr) => {
+                CoreTrait::of_id(tid).is_some_and(CoreTrait::structural)
+            }
+            other => {
+                formals.is_empty()
+                    || crate::typ::variance::covariant_in(self, other, formals)
+            }
+        }
     }
 
     /// The implementation of `trait_id` for `t`: unifies a fresh

@@ -385,13 +385,28 @@ println({fg: red, n: 3})
 ```
 
 Outside core only an abstract type may implement a core trait (the
-rule of the previous section). A core trait's method runs inside the comparison or the print, as many
+rule of the previous section). For a parametric abstract type
+`T<'a, ..>`, an `Eq` or `Ord` implementation must be uniform across all
+instantiations of `T`: it takes `T`'s own distinct parameters with no
+concrete specialization (`impl Eq for Opt<i64>` is refused), adds no
+bounds beyond what `T` itself declares, and every parameter bound must
+be union-closed (`Any`, `Ordered`, `Discernible`, `Data`, `NoError`,
+`Concrete`, `Number`, `Real`, `Int`, `Primitive`, and concrete types or
+unions — not `Singleton`, `OneNumber`, `Function`, `JsonData`,
+`TomlData`, `PackData`, or user traits). That guarantees mixed
+instantiations of `T` (for example under `Any` or a union `[T<i64>,
+T<string>]`) compare through that single implementation rather than
+falling back to structural comparison. `Display` and `Cast` remain free
+to specialize or add bounds.
+
+A core trait's method runs inside the comparison or the print, as many
 times as the comparison needs, a sort or a map lookup included, so core
 declares it `#[pure]`: a body that counts, prints, waits on a timer, or
 captures a `let mut` binding (written or not) is a compile error. Any
-value `let` captured by a core-trait implementation must also be evaluated
-before any use of the type in the same compilation unit — declare such
-constants above the first use (or above the `type` declaration). Direct
+`let` captured by an `Eq`, `Ord`, `Display`, or `Cast` implementation
+must stand above the first statement that mentions the type (other than
+the type's own declaration and the `let` itself) — declare such
+constants right after the `type` declaration or above it. Direct
 self-dispatch inside an `Eq`, `Ord`, or `Display` implementation (`a ==
 b`, `a < b`, `"[w]"`) is also refused at compile time — compare or format
 the payload (`a.0`) instead (structural recursion on pattern-bound
@@ -428,7 +443,8 @@ when they were built, any map already keyed by a type before a late
 dynamic module reload changes a `sig`-declared `Ord` keeps its
 previous order and must be rebuilt (for example with
 `map::from_array(map::to_array(m))`) for lookups to use the new order;
-the compiler warns when a late or reloaded `impl Ord` is registered.
+the compiler warns when a late `impl Ord` is registered or when a
+dynamic module reload changes the `Ord` method's text.
 
 If an implementation produces no value for some pair (an error
 dropped with `$`, say), the comparison still needs an answer that
