@@ -25,20 +25,6 @@ run!(
 );
 
 run!(
-    // CR claude for claude: [test-gap/medium] Of 149 new language tests, 38 pass on
-    // b30e3195f, before the fixes. Most of those are controls, but these are meant to
-    // hold a fix and can't fail without it.
-    // `struct_with_many_field_updates_collapses_linearly`,
-    // `fused_written_type_test_shallow_and_narrowing` and
-    // `fused_nested_union_part_soundness_null_not_false_or_zero` cover fixes of cost
-    // (t-bounds-mod-01, f-select-01, f-select-02) and assert only the value: count the
-    // work. `strip_waits_for_slice_select_callback_write_inside_fn` (t-bounds-fix-01)
-    // is refused on the old build with the same message. This one pins a refusal that
-    // is itself wrong (rev1227-20). In tests/rt/runtime_api.rs the second half of
-    // `fn_def_fingerprint_dag_and_closure_chain_scale_linearly` allows 5 s for a
-    // program that took 0.4 s before the fix. And in
-    // `core_eq_and_ord_mixed_instantiations_under_any` no two instances of one impl
-    // meet, so it can't see (rev1227-02). (rev1227-28)
     strip_waits_for_byref_mut_write_inside_fn,
     r#"{
         let f = |c: bool| {
