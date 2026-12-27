@@ -639,8 +639,8 @@ fn comment_above_struct_with_field() {
     crate::format_with_flags(crate::PrintFlag::AsWritten, || {
         let e = parse_one("{ s with\n// bump\nn: 1,\n// keep\nm\n}").unwrap();
         let want = vec![
-            (literal!("m"), vec![literal!(" keep")]),
             (literal!("n"), vec![literal!(" bump")]),
+            (literal!("m"), vec![literal!(" keep")]),
         ];
         assert_eq!(field_comments(&e), want);
         assert_eq!(field_comments(&parse_one(&e.to_string()).unwrap()), want);
@@ -1696,9 +1696,9 @@ fn struct0() {
         typ: None,
         value: ExprKind::Struct(StructExpr {
             args: Arc::from_iter([
+                ("foo".into(), int(42)),
                 ("bar".into(), refx("a")),
                 ("baz".into(), call(refx("f"), [refx("b")])),
-                ("foo".into(), int(42)),
                 ("test".into(), refx("test")),
             ]),
         })
@@ -1707,7 +1707,13 @@ fn struct0() {
     .to_expr_nopos();
     let s = "let a = { foo: 42, bar: a, baz: f(b), test }";
     let pe = parse_one(s).unwrap();
-    assert_eq!(e, pe)
+    assert_eq!(e, pe);
+    assert_ne!(
+        parse_one("{ z: 1, a: 2 }").unwrap(),
+        parse_one("{ a: 2, z: 1 }").unwrap(),
+    );
+    assert!(parse_one("{ z: 1, a: 2, z: 3 }").is_err());
+    assert!(parse_one("{ s with z: 1, a: 2, z: 3 }").is_err());
 }
 
 #[test]
@@ -1734,9 +1740,9 @@ fn bindstruct() {
         typ: None,
         value: ExprKind::Struct(StructExpr {
             args: Arc::from_iter([
+                ("foo".into(), int(42)),
                 ("bar".into(), refx("a")),
                 ("baz".into(), call(refx("f"), [refx("b")])),
-                ("foo".into(), int(42)),
             ]),
         })
         .to_expr_nopos(),

@@ -379,24 +379,8 @@ pub(crate) fn compile_block_children<'a>(
     ctx.env.open_block(
         list,
         exprs.iter().filter_map(|e| match &e.kind {
-            // CR claude for claude: [bug/high] Only the list's types reserve their
-            // names here; a trait the list declares does not. So what is resolved
-            // before the trait's statement takes an outer or core trait of that name,
-            // silently: `use Show::{show}` even below the block's own `trait Show`
-            // (every `use` is installed first), a call `Show::show(1)` above it, and an
-            // `impl` above it. `trait Eq { val eq: .. }; use Eq::{eq}; eq(1, 1)` calls
-            // core's `eq`, and `trait Display { val display: .. }; use
-            // Display::{display}` is refused because core's has no `display`. An
-            // interface has the `use` fault too, though `bind_sig` passes its traits'
-            // names to `open_block`: `bind_sig_phased` drains its uses before its
-            // traits, and `block_names` is read only for a name in type position, while
-            // a `use` prefix and `Show::show` resolve through `lexical.modules`.
-            // Reserve the trait names for every reader: a `use` through one waits for
-            // the trait's statement, and any other name of it above that statement is
-            // refused, saying to move the trait up, as is done for a `mod`. probe:
-            // design/review-2026-12-26/repro/x-scoping-trait-name-not-reserved.gx
-            // (x-scoping-02)
             ExprKind::TypeDef(td) => Some(td.name.name.as_str()),
+            ExprKind::Trait(t) => Some(t.name.as_str()),
             _ => None,
         }),
     );
@@ -415,7 +399,10 @@ pub(crate) fn compile_block_children<'a>(
     for (i, e) in exprs.iter().enumerate() {
         module::declared_modules(e, &mut |name| {
             later.modules.push((i, name.name.as_str().into()))
-        })
+        });
+        if let ExprKind::Trait(t) = &e.kind {
+            later.traits.push((i, t.name.as_str().into()));
+        }
     }
     waiting_uses.record_unsettled(&mut later);
     let brings = !later.is_empty();
@@ -485,7 +472,7 @@ pub(crate) fn compile_block_children<'a>(
                     scope = next;
                     children.push(node);
                     if declares_scope {
-                        waiting_uses.retry(ctx, flags, &scope)?;
+                        waiting_uses.retry(ctx, flags, &scope, i + 1)?;
                     }
                 }
             }

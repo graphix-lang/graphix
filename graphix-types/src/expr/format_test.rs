@@ -434,7 +434,8 @@ fn union_members_keep_their_order() {
 fn printing_outside_the_formatter_is_canonical() {
     use crate::expr::parser::parse_one;
     let cases = [
-        ("{ z: 1, a: 2 }", "{ a: 2, z: 1 }"),
+        ("{ z: 1, a: 2 }", "{ z: 1, a: 2 }"),
+        ("{ s with z: 1, a: 2 }", "{ s with z: 1, a: 2 }"),
         ("let { z, a } = s", "let { a, z } = s"),
         ("let r: { z: i64, a: i64 } = s", "let r: { a: i64, z: i64 } = s"),
         ("f(r\"x\")?", "f(\"x\")?"),

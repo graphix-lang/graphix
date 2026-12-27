@@ -4690,3 +4690,196 @@ run!(
     "#;
     FuseExpect::Jit
 );
+
+run!(
+    use_in_lambda_body_captures_open_outer_binding_renamed,
+    prints(r#"["s-1", "4702111234474983745-1"]"#),
+    "/test.gx" => r#"
+        let mut acc = {a: ["s"]};
+        let f = |x| { use self::acc as b; (b.a, x) };
+        let z = f(1);
+        acc <- once(z) ~ {a: [4702111234474983745]};
+        let g = |i| { let v = z.0[0]$; "[v]-[i]" };
+        let out = g(1);
+        let result = array::group(out, |n, _| n == 2)
+    "#;
+    FuseExpect::Jit
+);
+
+run!(
+    use_in_lambda_body_captures_open_outer_binding_named_above_and_fresh,
+    prints(r#"[["s", "s", "s"], ["42", "42", "42"]]"#),
+    "/test.gx" => r#"
+        let mut acc = {a: ["s"]};
+        let f_named = |x| { use self::acc; (acc.a, x) };
+        let f_above = |x| { let v = (b.a, x); use self::acc as b; v };
+        let f_fresh = |x| fresh x { use self::acc as b; (b.a, x) };
+        let z1 = f_named(1);
+        let z2 = f_above(2);
+        let z3 = f_fresh(3);
+        acc <- once((z1, z2, z3)) ~ {a: [42]};
+        let out = ("[z1.0[0]$]", "[z2.0[0]$]", "[z3.0[0]$]");
+        let result = array::group(out, |n, _| n == 2)
+    "#;
+    FuseExpect::Jit
+);
+
+run!(
+    use_in_lambda_body_captures_open_outer_binding_module_and_glob,
+    prints(r#"[["s", "s"], ["42", "42"]]"#),
+    "/test.gx" => r#"
+        mod st;
+        mod u;
+        let result = u::res
+    "#,
+    "/test/st.gx" => r#"
+        let mut cur = {sel: ["s"]};
+        let set = |v| { cur <- v; 0 }
+    "#,
+    "/test/u.gx" => r#"
+        let mut local_cur = {sel: ["s"]};
+        let f_mod = |x| { use super::st; (st::cur.sel, x) };
+        mod inner;
+        let z1 = f_mod(1);
+        let z2 = inner::f_glob(2);
+        let _ = super::st::set(once((z1, z2)) ~ {sel: [42]});
+        local_cur <- once((z1, z2)) ~ {sel: [42]};
+        let out = ("[z1.0[0]$]", "[z2.0[0]$]");
+        let res = array::group(out, |n, _| n == 2)
+    "#,
+    "/test/u/inner.gx" => r#"
+        let f_glob = |x| { use super::*; (local_cur.sel, x) }
+    "#;
+    FuseExpect::Jit
+);
+
+run!(
+    use_in_explicit_generic_lambda_named_refused,
+    refused("a generic function cannot capture `acc`"),
+    "/test.gx" => r#"
+        let mut acc = {a: ["s"]};
+        let f = |x: 'a| { use self::acc; (acc.a, x) };
+        let result = f(1)
+    "#;
+    FuseExpect::None
+);
+
+run!(
+    use_in_explicit_generic_lambda_renamed_refused,
+    refused("a generic function cannot capture `acc`"),
+    "/test.gx" => r#"
+        let mut acc = {a: ["s"]};
+        let f = |x: 'a| { use self::acc as b; (b.a, x) };
+        let result = f(1)
+    "#;
+    FuseExpect::None
+);
+
+run!(
+    use_in_explicit_generic_lambda_read_above_use_refused,
+    refused("a generic function cannot capture `acc`"),
+    "/test.gx" => r#"
+        let mut acc = {a: ["s"]};
+        let f = |x: 'a| { let v = (b.a, x); use self::acc as b; v };
+        let result = f(1)
+    "#;
+    FuseExpect::None
+);
+
+run!(
+    use_in_explicit_generic_lambda_fresh_refused,
+    refused("a generic function cannot capture `acc`"),
+    "/test.gx" => r#"
+        let mut acc = {a: ["s"]};
+        let f = |x: 'a| fresh x { use self::acc as b; (b.a, x) };
+        let result = f(1)
+    "#;
+    FuseExpect::None
+);
+
+run!(
+    use_in_explicit_generic_lambda_module_refused,
+    refused("a generic function cannot capture `cur`"),
+    "/test.gx" => r#"
+        mod st;
+        mod u;
+        let result = u::r
+    "#,
+    "/test/st.gx" => r#"
+        let mut cur = {sel: ["s"]}
+    "#,
+    "/test/u.gx" => r#"
+        let f = |x: 'a| { use super::st; (st::cur.sel, x) };
+        let r = f(1)
+    "#;
+    FuseExpect::None
+);
+
+run!(
+    use_in_explicit_generic_lambda_glob_refused,
+    refused("a generic function cannot capture `cur`"),
+    "/test.gx" => r#"
+        let mut cur = {sel: ["s"]};
+        mod u;
+        let result = u::r
+    "#,
+    "/test/u.gx" => r#"
+        let f = |x: 'a| { use super::*; (cur.sel, x) };
+        let r = f(1)
+    "#;
+    FuseExpect::None
+);
+
+run!(
+    missing_super_import_does_not_fall_through_to_core,
+    refused("max not defined"),
+    "/test.gx" => r#"
+        mod c;
+        let max = |a: i64, b: i64| 99;
+        let result = (c::r, max(1, 2))
+    "#,
+    "/test/c.gx" => r#"
+        use super::max;
+        let r = max(1, 2)
+    "#;
+    FuseExpect::None
+);
+
+run!(
+    missing_self_import_does_not_fall_through_to_core,
+    refused("min not defined"),
+    "/test.gx" => r#"
+        let r = { let z = 1; use self::min; min(1, 2) };
+        let min = |a: i64, b: i64| 99;
+        let result = r
+    "#;
+    FuseExpect::None
+);
+
+run!(
+    missing_self_import_does_not_fall_through_to_outer_block,
+    refused("v not defined"),
+    "/test.gx" => r#"
+        let r = { let v = "block v"; let g = { use self::v; let z = 0; v }; g };
+        let v = 7;
+        let result = r
+    "#;
+    FuseExpect::None
+);
+
+run!(
+    kind_miss_explicit_import_still_falls_through_to_glob,
+    is(Value::I64(42)),
+    "/test.gx" => r#"
+        mod m;
+        use m::sub::{self, *};
+        let result = sub(41)
+    "#,
+    "/test/m.gx" => r#"
+        mod sub
+    "#,
+    "/test/m/sub.gx" => r#"
+        let sub = |x: i64| x + 1
+    "#;
+    FuseExpect::Jit
+);

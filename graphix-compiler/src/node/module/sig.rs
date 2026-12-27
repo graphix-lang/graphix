@@ -1,4 +1,7 @@
-use super::uses::{compile_use_items, items_bound_names, items_lead_segments, use_glob};
+use super::uses::{
+    compile_use_items, items_bound_names, items_trait_segments, items_waiting_deps,
+    use_glob,
+};
 use crate::{
     BindId, CompileCtx, LambdaId, Node, PrintFlag, Scope, SourcePosition, TypArc,
     TypSlice, Update,
@@ -53,6 +56,7 @@ fn drain_sig_uses(
     ctx: &mut CompileCtx,
     scope: &Scope,
     waiting: &mut SmallVec<[(usize, &SigItem); 8]>,
+    uncompiled_traits: &[&str],
 ) -> Result<()> {
     loop {
         let before = waiting.len();
@@ -64,13 +68,15 @@ fn drain_sig_uses(
                 return Err(anyhow!("re-exports (`pub use`) are not yet supported"))
                     .placed(&si.ori, si.pos);
             }
-            let blocked = items_lead_segments(names).any(|lead| {
-                waiting.iter().enumerate().any(|(j, (_, other))| {
-                    j != idx
-                        && matches!(&other.kind, SigKind::Use { names, .. }
-                            if items_bound_names(names).any(|b| b == lead))
-                })
-            });
+            let blocked = items_trait_segments(names, true)
+                .any(|lead| uncompiled_traits.contains(&lead))
+                || items_waiting_deps(names).any(|lead| {
+                    waiting.iter().enumerate().any(|(j, (_, other))| {
+                        j != idx
+                            && matches!(&other.kind, SigKind::Use { names, .. }
+                                if items_bound_names(names).any(|b| b == lead))
+                    })
+                });
             if blocked {
                 idx += 1;
                 continue;
@@ -121,8 +127,16 @@ pub(super) fn bind_sig(
             _ => None,
         }),
     );
+    let mut later = crate::env::Unsettled::default();
+    for (i, si) in sig.items.iter().enumerate() {
+        if let SigKind::Trait(t) = &si.kind {
+            later.traits.push((i, t.name.as_str().into()));
+        }
+    }
+    let reopened = ctx.env.open_list(&scope.lexical, later);
     let res = bind_sig_phased(ctx, scope, sig);
     ctx.env.close_block(&scope.lexical);
+    ctx.env.close_list(&scope.lexical, reopened);
     res
 }
 
@@ -134,21 +148,34 @@ fn bind_sig_phased(ctx: &mut CompileCtx, scope: &Scope, sig: &Sig) -> Result<Sig
                 .placed(&si.ori, si.pos)?;
         }
     }
+    let mut uncompiled_traits: SmallVec<[&str; 4]> = sig
+        .items
+        .iter()
+        .filter_map(|si| match &si.kind {
+            SigKind::Trait(t) => Some(t.name.as_str()),
+            _ => None,
+        })
+        .collect();
     let mut waiting_uses: SmallVec<[(usize, &SigItem); 8]> = sig
         .items
         .iter()
         .enumerate()
         .filter(|(_, si)| matches!(si.kind, SigKind::Use { .. }))
         .collect();
-    drain_sig_uses(ctx, scope, &mut waiting_uses)?;
+    drain_sig_uses(ctx, scope, &mut waiting_uses, &uncompiled_traits)?;
     for (i, si) in sig.items.iter().enumerate() {
-        if matches!(si.kind, SigKind::Trait(_)) {
+        if let SigKind::Trait(t) = &si.kind {
+            ctx.env.settle_statement(&scope.lexical, i);
             bind_sig_item(ctx, &mut decls, scope, i, si, &si.ori)
                 .placed(&si.ori, si.pos)?;
+            uncompiled_traits.retain(|name| *name != t.name.as_str());
+            if !waiting_uses.is_empty() {
+                drain_sig_uses(ctx, scope, &mut waiting_uses, &uncompiled_traits)?;
+            }
         }
     }
     if !waiting_uses.is_empty() {
-        drain_sig_uses(ctx, scope, &mut waiting_uses)?;
+        drain_sig_uses(ctx, scope, &mut waiting_uses, &uncompiled_traits)?;
         // CR claude for claude: [bug/low] Only the first `use` still waiting is bound
         // and reported here; the rest are dropped without an error. So `sig { use
         // list::len; use nosuch::list; val v: i64 }` passes the check, though `use

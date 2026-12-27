@@ -1366,47 +1366,50 @@ pub(crate) fn emit_seq_new_node(
     Ok(CompiledExpr::new(disc, payload))
 }
 
-/// Push a struct's `[name, value]` pair onto its `outer` buf; `value`
-/// pushes the field into the pair's buf and returns its disc.
-fn push_struct_pair(
+/// Build one struct `[name, value]` pair as an owned `ValArray`, returning
+/// `(value_disc, pair_bits)` without touching any outer buf.
+fn build_struct_pair(
     cx: &mut BodyCx,
-    outer: ClifValue,
     name: &ArcStr,
-    value: impl FnOnce(&mut BodyCx, ClifValue) -> Result<ClifValue>,
-) -> Result<ClifValue> {
+    field: &Node,
+) -> Result<(ClifValue, ClifValue)> {
     let cap = cx.b.ins().iconst(types::I64, 2);
     let pair = open_value_buf(cx, cap)?;
     let name_ptr = cx.interned_str(name)?;
     cx.call_helper("graphix_value_buf_push_arcstr", &[pair, name_ptr])?;
-    let disc = value(cx, pair)?;
+    let disc = emit_push_field_node(cx, pair, field)?;
     let pair_bits = finalize_valarray(cx, pair)?;
-    cx.call_helper("graphix_value_buf_push_array", &[outer, pair_bits])?;
-    Ok(disc)
+    Ok((disc, pair_bits))
 }
 
-/// Struct literal: an outer ValArray of `[name, value]` pairs sorted by
-/// name (the canonical struct layout).
+/// Struct literal: evaluate fields in written order, then lay out the outer
+/// ValArray of `[name, value]` pairs in canonical sorted-name order.
 pub(crate) fn emit_struct_new_node(
     cx: &mut BodyCx,
     names: &[ArcStr],
     fields: &[Node],
+    sorted: &[usize],
 ) -> Result<CompiledExpr> {
-    if names.len() != fields.len() {
+    if names.len() != fields.len() || names.len() != sorted.len() {
         return Err(anyhow!("emit_clif: struct literal name/field arity mismatch"));
     }
-    let mut indexed: SmallVec<[(&ArcStr, &Node); 8]> =
-        names.iter().zip(fields.iter()).collect();
-    indexed.sort_by(|a, b| a.0.cmp(b.0));
-    let cap = cx.b.ins().iconst(types::I64, indexed.len() as i64 + 1);
+    let mut field_discs: SmallVec<[ClifValue; 8]> = SmallVec::with_capacity(fields.len());
+    let mut pairs: SmallVec<[ClifValue; 8]> = SmallVec::with_capacity(fields.len());
+    for (name, field) in names.iter().zip(fields.iter()) {
+        // Names are interned constants; only the value discs gate freshness.
+        let (disc, pair_bits) = build_struct_pair(cx, name, field)?;
+        cx.hold(LocalKind::Composite, CompiledExpr::new(disc, pair_bits));
+        field_discs.push(disc);
+        pairs.push(pair_bits);
+    }
+    for _ in 0..pairs.len() {
+        cx.release();
+    }
+    let cap = cx.b.ins().iconst(types::I64, fields.len() as i64 + 1);
     let outer = open_value_buf(cx, cap)?;
     push_marker(cx, outer, rep::Kind::Struct)?;
-    let mut field_discs: SmallVec<[ClifValue; 8]> = SmallVec::new();
-    for (name, field) in indexed {
-        // Names are interned constants; only the value discs gate freshness.
-        let disc = push_struct_pair(cx, outer, name, |cx, pair| {
-            emit_push_field_node(cx, pair, field)
-        })?;
-        field_discs.push(disc);
+    for &w in sorted {
+        cx.call_helper("graphix_value_buf_push_array", &[outer, pairs[w]])?;
     }
     let payload = finalize_valarray(cx, outer)?;
     let base = cx.b.ins().iconst(types::I64, value_disc::ARRAY);
@@ -1414,13 +1417,14 @@ pub(crate) fn emit_struct_new_node(
     Ok(CompiledExpr::new(disc, payload))
 }
 
-/// `{ source with f: v, ... }`: a new struct copying the source's sorted
-/// pairs, reading unchanged fields from the source and emitting each
-/// replacement. `Replace.index` is the field's sorted position when the
-/// source is one struct shape; over a union of structs (whose field sets
-/// may differ), `graphix_struct_with_entries` replaces by field name. The
-/// bufs and an owned source are registered for pending-exit cleanup so a
-/// may-bottom replacement does not leak them.
+/// `{ source with f: v, ... }`: evaluate `source`, then each replacement in
+/// written order, then lay out the new struct in canonical sorted-name order
+/// reading unchanged fields from the source. `Replace.index` is the field's
+/// sorted position when the source is one struct shape; over a union of
+/// structs (whose field sets may differ), `graphix_struct_with_entries`
+/// replaces by field name. The bufs, pre-built pairs, and an owned source
+/// are registered for pending-exit cleanup so a may-bottom replacement does
+/// not leak them.
 pub(crate) fn emit_struct_with_node(
     cx: &mut BodyCx,
     source: &Node,
@@ -1448,18 +1452,29 @@ pub(crate) fn emit_struct_with_node(
     let mut field_discs: SmallVec<[ClifValue; 8]> = smallvec![src_disc];
     let payload = match single_fields {
         Some(fields) => {
+            let mut built: SmallVec<[(usize, ClifValue); 8]> =
+                SmallVec::with_capacity(replace.len());
+            for r in replace {
+                let (disc, pair_bits) = build_struct_pair(cx, &r.name, &r.n)?;
+                cx.hold(LocalKind::Composite, CompiledExpr::new(disc, pair_bits));
+                field_discs.push(disc);
+                built.push((r.index.expect("checked above"), pair_bits));
+            }
+            for _ in 0..built.len() {
+                cx.release();
+            }
             let cap = cx.b.ins().iconst(types::I64, fields.len() as i64 + 1);
             let outer = open_value_buf(cx, cap)?;
             push_marker(cx, outer, rep::Kind::Struct)?;
             // a field's `[name, value]` pair is an unmarked array
             let pair = Type::Array(crate::TypArc::new(Type::Any));
-            for (i, (name, _)) in fields.iter().enumerate() {
-                match replace.iter().find(|r| r.index == Some(i)) {
-                    Some(r) => {
-                        let disc = push_struct_pair(cx, outer, name, |cx, pair| {
-                            emit_push_field_node(cx, pair, &r.n)
-                        })?;
-                        field_discs.push(disc);
+            for i in 0..fields.len() {
+                match built.iter().find(|(slot, _)| *slot == i) {
+                    Some(&(_, pair_bits)) => {
+                        cx.call_helper(
+                            "graphix_value_buf_push_array",
+                            &[outer, pair_bits],
+                        )?;
                     }
                     // a kept field's `[name, value]` pair is the source's, shared
                     None => {

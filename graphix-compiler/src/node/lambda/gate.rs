@@ -84,21 +84,20 @@ pub(in crate::node) fn open_outer_capture(
     around: Level,
 ) -> Result<Option<(BindId, CompactString)>> {
     let Some(body) = def.origin.body_expr() else { return Ok(None) };
-    let refs = crate::node::writes::free_refs(&def.argspec, body);
-    if refs.is_empty() {
-        return Ok(None);
-    }
     let depth = around.depth();
     let mut candidates: SmallVec<[(BindId, CompactString, Type); 4]> = SmallVec::new();
-    let mut seen: LPooled<AHashSet<BindId>> = LPooled::take();
     let mut written_hit: Option<(BindId, CompactString)> = None;
     ctx.with_restored(def.env.clone(), |ctx| {
-        for name in refs.iter() {
-            if let Ok(Some((_, bind))) = ctx.env.lookup_bind(&def.scope.lexical, name)
-                && !own_ids.contains(&bind.id)
-                && seen.insert(bind.id)
+        let ids = crate::node::writes::free_binds(
+            &ctx.env,
+            &def.scope.lexical,
+            &def.argspec,
+            body,
+        );
+        for id in ids.iter().copied() {
+            if !own_ids.contains(&id)
+                && let Some(bind) = ctx.env.by_id.get(&id)
             {
-                let id = bind.id;
                 let bind_name = crate::node::exprs::display_bind_name(&bind.name);
                 let typ = crate::node::bind::active_rec_sig(ctx, &bind.typ)
                     .unwrap_or_else(|| bind.typ.clone());

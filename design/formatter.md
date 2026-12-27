@@ -8,13 +8,15 @@ Pins: `graphix-types/src/expr/parser/test.rs`, `expr/format.rs`'s tests.
 **Formatter** (`graphix fmt`, `expr/format.rs`): parse → the one
 printer (`PrettyDisplay`, `expr/print/`) → reparse; a result whose
 syntax, comments, attributes or string delimiters differ from the input
-is refused, never written. The AST stays canonical (struct fields, union
-members and a use statement's names are held sorted); what the author
-chose rides beside it as metadata that decides nothing: `WrittenAt` (a
-position that is always equal, hashes to nothing, packs to nothing) on
+is refused, never written. The AST stays canonical where order decides
+nothing (struct type fields, struct pattern binds, union members and a
+use statement's names are held sorted; struct literal and `with` fields
+stay in written order because they evaluate in written order); what the
+author chose rides beside it as metadata that decides nothing: `WrittenAt`
+(a position that is always equal, hashes to nothing, packs to nothing) on
 struct pattern binds, struct type fields, variant types, every declared
-name (`Name`) and every expression's end, `Expr::pos`
-for struct literal fields, `Expr::str_form` for a string's delimiters,
+name (`Name`) and every expression's end, `Expr::str_form` for a string's
+delimiters,
 `Comments` and `Eol` (`Aside`: always equal) for the `//` lines above,
 after and below an interface item or a trait method. Lambda formals carry
 `ItemComments`, with the variadic formal and empty-list comments on

@@ -261,6 +261,7 @@ pub struct WaitingGlob {
 #[derive(Debug, Default, Clone)]
 pub struct Unsettled {
     pub modules: SmallVec<[(usize, CompactString); 8]>,
+    pub traits: SmallVec<[(usize, CompactString); 4]>,
     pub claimed_modules: SmallVec<[CompactString; 8]>,
     pub waiting_uses: SmallVec<[WaitingUse; 8]>,
     pub waiting_globs: SmallVec<[WaitingGlob; 4]>,
@@ -269,6 +270,7 @@ pub struct Unsettled {
 impl Unsettled {
     pub fn is_empty(&self) -> bool {
         self.modules.is_empty()
+            && self.traits.is_empty()
             && self.waiting_uses.is_empty()
             && self.waiting_globs.is_empty()
     }

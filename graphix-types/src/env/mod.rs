@@ -14,7 +14,7 @@ pub use lexical::{
     Lexical, LoadToken, OpenList, Redeclared, ScopeNames, Unsettled, WaitingGlob,
     WaitingUse,
 };
-pub use resolve::{NameNs, TypeName, UseAnchor};
+pub use resolve::{LookupHit, NameNs, TypeName, UseAnchor};
 pub use traits::{
     ImplDef, KeptImpl, KeptTrait, KeptView, TraitDef, TraitMethodDef, TraitMethodRef,
     TraitMethodSig,
