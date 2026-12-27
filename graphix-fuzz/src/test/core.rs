@@ -1003,7 +1003,10 @@ async fn new_must_reject_families_are_refused_at_right_site() {
                  Fun::fm([1], |x| x + 1) }",
             "alias-orphan#",
         ),
-        ("{ type Local = i64; let x: Local = 1; x }", "alias-orphan#"),
+        (
+            "{ type Local = i64; type Local2 = string; type Local3 = bool; let x: Local = 1; x }",
+            "alias-orphan#",
+        ),
         // Family 18: non-contractive and expansive forward typedefs
         (
             "{ type L<'a> = [`Nil, `Cons('a, L<'a>)]; let x: L<i64> = `Nil; x }",

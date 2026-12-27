@@ -874,7 +874,7 @@ run!(
     f({a: 1, c: 1})
 }"#,
     is(Value::I64(1));
-    FuseExpect::None
+    FuseExpect::Jit
 );
 
 // A capture over a partial struct pattern stands over the whole value, so a

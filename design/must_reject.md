@@ -435,13 +435,14 @@ unsealed `trait T` with no supertraits; (c) a top-level `type` or `mod`
 (including a dynamic module binding). Mutation: rewrite the `impl` target
 (or insert an `impl`) through a 2-hop alias `type Tm__0 = ...; type Tm__1 =
 Tm__0` pointing to a forbidden target (a union `[i64, string]` / `[i64, 'a]`,
-`Any`, or the trait itself) for (a)/(b), or to a foreign type for a foreign
-trait (`Array<'a>` for `core::Collection`, or `sys::process::Proc` for
+`Any`, or the trait itself) for (a)/(b), or to a foreign abstract type or
+non-abstract constructor target for a foreign trait (`core::Transparent<'a>`
+or `[`Tm__A('a), `Tm__B]` for `core::Collection`, or `sys::process::Proc` for
 `sys::io::Close`) for (c). Rule: `traits::resolve_target` and `check_target`
 (`node/traits.rs`) follow multi-hop aliases to the canonical target and
-defining scope (treating built-in constructors as `/core`), refusing unions,
-`Any`, traits, and orphan package/dynamic-module bypasses. Right site: the
-mutated or inserted `impl` (and alias statements for trait targets). Built
+defining scope, refusing unions, `Any`, traits, non-abstract targets outside
+the trait's own package, and orphan package/dynamic-module bypasses. Right site:
+the mutated or inserted `impl` (and alias statements for trait targets). Built
 (`alias-orphan`).
 
 **18. Non-contractive and expansive forward typedefs.** Site: (a) an

@@ -19466,7 +19466,7 @@ run!(
     1
 }"#,
     is(Value::I64(1));
-    FuseExpect::None
+    FuseExpect::Jit
 );
 
 // `held_below` respects `fixing_min` when an outer open binding flows into
@@ -19484,7 +19484,7 @@ run!(
     run(0)
 }"#,
     is(Value::I64(1));
-    FuseExpect::None
+    FuseExpect::Jit
 );
 
 // A copied join cell with lower bounds is not treated as a copied formal in

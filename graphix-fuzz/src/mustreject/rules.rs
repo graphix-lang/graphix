@@ -631,9 +631,10 @@ fn is_hole_trait(t: &TraitExpr) -> bool {
 /// a forbidden or foreign target (`traits::resolve_target` + `check_target`):
 /// (a) mutates an existing local-trait `impl` target to a 2-hop alias to a
 /// union, `Any`, or the trait itself; (b) appends a 2-hop union `impl` after a
-/// local `trait`; (c) inserts a foreign orphan 2-hop alias impl (`core::Collection`
-/// for `Array<'_>` or `sys::io::Close` for `sys::process::Proc`) beside a
-/// top-level `type` or `mod`.
+/// local `trait`; (c) inserts a foreign orphan or non-abstract constructor-trait
+/// 2-hop alias impl (`core::Collection` for `core::Transparent<'_>` or a
+/// non-abstract variant ADT, or `sys::io::Close` for `sys::process::Proc`)
+/// beside a top-level `type` or `mod`.
 pub(super) fn alias_orphan(root: &Expr, cap: usize, out: &mut Vec<RejectProbe>) {
     let ExprKind::Block { exprs: block } = &root.kind else { return };
     let mut local_traits: LPooled<AHashSet<&str>> = LPooled::take();
@@ -739,14 +740,18 @@ pub(super) fn alias_orphan(root: &Expr, cap: usize, out: &mut Vec<RejectProbe>) 
         if !is_site {
             continue;
         }
-        let src = match taken % 2 {
+        let src = match taken % 3 {
             0 => {
-                "type Tm__0<'a> = Array<'a>; type Tm__1<'a> = Tm__0<'a>; \
+                "type Tm__0<'a> = core::Transparent<'a>; type Tm__1<'a> = Tm__0<'a>; \
                   impl core::Collection for Tm__1<'_> {}"
             }
-            _ => {
+            1 => {
                 "type Tm__0 = sys::process::Proc; type Tm__1 = Tm__0; \
                   impl sys::io::Close for Tm__1 {}"
+            }
+            _ => {
+                "type Tm__0<'a> = [`Tm__A('a), `Tm__B]; type Tm__1<'a> = Tm__0<'a>; \
+                  impl core::Collection for Tm__1<'_> {}"
             }
         };
         let Some(stmts_in) = parse_stmts(src) else { continue };

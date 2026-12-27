@@ -171,6 +171,7 @@ impl Family {
                 "not an implementation target",
                 "a trait is not an implementation target",
                 "must live in the type's package",
+                "only the trait's own package",
                 "a dynamic module may only implement",
             ],
             Family::NonContractive => &["refers back to itself", "grows its parameter"],
