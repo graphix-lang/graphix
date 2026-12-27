@@ -393,7 +393,10 @@ bounds beyond what `T` itself declares, and every parameter bound must
 be union-closed (`Any`, `Ordered`, `Discernible`, `Data`, `NoError`,
 `Concrete`, `Number`, `Real`, `Int`, `Primitive`, and concrete types or
 unions — not `Singleton`, `OneNumber`, `Function`, `JsonData`,
-`TomlData`, `PackData`, or user traits). That guarantees mixed
+`TomlData`, `PackData`, or any trait, including `Eq`/`Ord`/`Display`),
+and its methods must typecheck when two distinct instantiations meet as
+a union (use `<`/`>`/`==` or `"[...]"` rather than `Ord::cmp`/`Eq::eq`/
+`Display::fmt` on a parametric payload). That guarantees mixed
 instantiations of `T` (for example under `Any` or a union `[T<i64>,
 T<string>]`) compare through that single implementation rather than
 falling back to structural comparison. `Display` and `Cast` remain free

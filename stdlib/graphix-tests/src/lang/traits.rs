@@ -7934,7 +7934,12 @@ run!(
     d100_eq_extra_bound_beyond_type_refused,
     r#"{
         type Box<'a> = Abstract<'a>;
-        impl<'a: Ordered> Ord for Box<'a> { let cmp = |a, b| Ord::cmp(a.0, b.0) };
+        impl<'a: Ordered> Ord for Box<'a> {
+            let cmp = |a, b| select a.0 < b.0 {
+                true => `Less,
+                false => select a.0 > b.0 { true => `Greater, false => `Equal }
+            }
+        };
         Box(1) < Box(2)
     }"#,
     refused("adds bound `Ordered` beyond what `Box` declares");
@@ -8062,7 +8067,12 @@ run!(
         type D<'a: Data> = Abstract<'a>;
         impl<'a: Data> Eq for D<'a> { let eq = |a, b| true };
         type O<'a: Ordered> = Abstract<'a>;
-        impl<'a: Ordered> Ord for O<'a> { let cmp = |a, b| Ord::cmp(a.0, b.0) };
+        impl<'a: Ordered> Ord for O<'a> {
+            let cmp = |a, b| select a.0 < b.0 {
+                true => `Less,
+                false => select a.0 > b.0 { true => `Greater, false => `Equal }
+            }
+        };
         type E<'a: NoError> = Abstract<'a>;
         impl<'a: NoError> Eq for E<'a> { let eq = |a, b| true };
         type C<'a: Concrete> = Abstract<'a>;
@@ -8072,10 +8082,10 @@ run!(
         let n1: Any = N(1);
         let n2: Any = N(1.5);
         let o1: Any = O(1);
-        let o2: Any = O(2);
+        let o2: Any = O("z");
         let u1: Any = U(1);
         let u2: Any = U("s");
-        (n1 == n2, D(1) == D(2), o1 < o2, E(1) == E(2), C(1) == C(2), u1 == u2)
+        (n1 == n2, D(1) == D(2), o1 < o2 || o2 < o1, E(1) == E(2), C(1) == C(2), u1 == u2)
     }"#,
     prints("[true, true, true, true, true, true]")
 );
@@ -8308,7 +8318,7 @@ run!(
     }"#,
     |v: Result<&Value>| matches!(v, Err(e) if {
         let s = format!("{e:#}");
-        s.contains("captures `scale`") && s.contains("(`P(1)`)") && !s.contains("#seq")
+        s.contains("captures `scale`") && s.contains("P(1)") && !s.contains("#seq")
     });
     FuseExpect::None
 );
@@ -8328,4 +8338,233 @@ run!(
     }"#,
     refused("impl Eq for P: method eq captures `sp`");
     FuseExpect::None
+);
+
+// Blocker 1 regressions: core traits Eq, Ord, and Display are not union-closed
+// bounds for parametric Eq/Ord impls.
+run!(
+    d100_ord_non_union_closed_core_ord_bound_refused,
+    r#"{
+        type Job<'a: Ord> = Abstract<'a>;
+        impl<'a: Ord> Ord for Job<'a> { let cmp = |a, b| `Equal };
+        1
+    }"#,
+    refused("is not union-closed");
+    FuseExpect::None
+);
+
+run!(
+    d100_eq_non_union_closed_core_eq_bound_refused,
+    r#"{
+        type Job<'a: Eq> = Abstract<'a>;
+        impl<'a: Eq> Eq for Job<'a> { let eq = |a, b| true };
+        1
+    }"#,
+    refused("is not union-closed");
+    FuseExpect::None
+);
+
+run!(
+    d100_eq_non_union_closed_core_display_bound_refused,
+    r#"{
+        type Box<'a: Display> = Abstract<'a>;
+        impl<'a: Display> Eq for Box<'a> { let eq = |a, b| true };
+        1
+    }"#,
+    refused("is not union-closed");
+    FuseExpect::None
+);
+
+// Blocker 2 regressions: parametric Eq/Ord impls calling union-rejecting
+// operations (Ord::cmp, Eq::eq, Display::fmt, directly or via a typed helper)
+// on a parametric payload are refused statically; using `<`/`>`/`==`/`"[...]"`
+// stays accepted and acyclic across mixed instantiations.
+run!(
+    d100_ord_parametric_calling_ord_cmp_on_param_refused,
+    r#"{
+        type Job<'a: Ordered> = Abstract<'a>;
+        impl<'a: Ordered> Ord for Job<'a> { let cmp = |a, b| Ord::cmp(a.0, b.0) };
+        1
+    }"#,
+    refused("must work when two instantiations meet as a union");
+    FuseExpect::None
+);
+
+run!(
+    d100_ord_parametric_calling_ord_cmp_via_typed_helper_refused,
+    r#"{
+        let helper = 'a: Ordered |u: 'a, v: 'a| Ord::cmp(u, v);
+        type Job<'a: Ordered> = Abstract<'a>;
+        impl<'a: Ordered> Ord for Job<'a> { let cmp = |a, b| helper(a.0, b.0) };
+        1
+    }"#,
+    refused("must work when two instantiations meet as a union");
+    FuseExpect::None
+);
+
+run!(
+    d100_eq_parametric_calling_eq_eq_on_param_refused,
+    r#"{
+        type Box<'a: Discernible> = Abstract<'a>;
+        impl<'a: Discernible> Eq for Box<'a> { let eq = |a, b| Eq::eq(a.0, b.0) };
+        1
+    }"#,
+    refused("must work when two instantiations meet as a union");
+    FuseExpect::None
+);
+
+run!(
+    d100_eq_parametric_calling_display_fmt_on_param_refused,
+    r#"{
+        type Box<'a> = Abstract<'a>;
+        impl<'a> Eq for Box<'a> { let eq = |a, b| Display::fmt(a.0) == Display::fmt(b.0) };
+        1
+    }"#,
+    refused("add Display to the bound of 'a");
+    FuseExpect::None
+);
+
+run!(
+    d100_ord_parametric_concrete_union_ord_cmp_refused,
+    r#"{
+        type U<'a: [i64, string]> = Abstract<'a>;
+        impl<'a: [i64, string]> Ord for U<'a> { let cmp = |a, b| Ord::cmp(a.0, b.0) };
+        1
+    }"#,
+    refused("must work when two instantiations meet as a union");
+    FuseExpect::None
+);
+
+run!(
+    d100_ord_parametric_mixed_instances_using_lt_gt_stay_acyclic,
+    r#"{
+        type Job<'a: Ordered> = Abstract<{a_prio: i64, payload: 'a}>;
+        impl<'a: Ordered> Ord for Job<'a> {
+            let cmp = |a, b| select a.0.a_prio > b.0.a_prio {
+                true => `Less,
+                false => select a.0.a_prio < b.0.a_prio {
+                    true => `Greater,
+                    false => select a.0.payload < b.0.payload {
+                        true => `Less,
+                        false => select a.0.payload > b.0.payload {
+                            true => `Greater,
+                            false => `Equal
+                        }
+                    }
+                }
+            }
+        };
+        let j1: Any = Job({a_prio: 3, payload: 1});
+        let j2: Any = Job({a_prio: 2, payload: "a"});
+        let j3: Any = Job({a_prio: 1, payload: 2});
+        let sorted = array::map(
+            array::sort([j3, j1, j2]),
+            |v: Any| select v { Job<i64> as j => j.0.a_prio, Job<string> as j => j.0.a_prio, _ => -1 }
+        );
+        (j1 < j3 && j3 < j2 && j2 < j1, j1 < j2 && j2 < j3 && j1 < j3, sorted)
+    }"#,
+    prints("[false, true, [i64:3, i64:2, i64:1]]")
+);
+
+run!(
+    d100_ord_parametric_concrete_union_select_accepted,
+    r#"{
+        type U<'a: [i64, string]> = Abstract<'a>;
+        impl<'a: [i64, string]> Ord for U<'a> {
+            let cmp = |a, b| select a.0 {
+                i64 as x => select b.0 { i64 as y => Ord::cmp(x, y), string as _ => `Less },
+                string as x => select b.0 { i64 as _ => `Greater, string as y => Ord::cmp(x, y) }
+            }
+        };
+        let a: Any = U(1);
+        let b: Any = U("a");
+        let c: Any = U(2);
+        (a < c, c < b, a < b)
+    }"#,
+    prints("[true, true, true]")
+);
+
+// Blocker 3 regressions: D101(a) text-order capture check catches scoped
+// `select` type predicates (in blocks and modules), `P(_)` constructor
+// patterns, and `let` type annotations (named and `_`) while keeping
+// `let zero: P = P(0)` allowed.
+run!(
+    core_trait_capture_below_select_type_pred_in_block_refused,
+    r#"{
+        type P = Abstract<i64>;
+        let x: Any = 1;
+        let y = select x { P as _ => 1, _ => 0 };
+        let k = 10;
+        impl Eq for P { let eq = |a, b| a.0 + k == b.0 + k };
+        y
+    }"#,
+    refused("captures `k`");
+    FuseExpect::None
+);
+
+run!(
+    core_trait_capture_below_select_type_pred_in_mod_refused,
+    refused("captures `k`"),
+    "/test.gx" => r#"
+        mod m;
+        let result = m::y
+    "#,
+    "/test/m.gx" => r#"
+        type P = Abstract<i64>;
+        let x: Any = 1;
+        let y = select x { P as _ => 1, _ => 0 };
+        let k = 10;
+        impl Eq for P { let eq = |a, b| a.0 + k == b.0 + k }
+    "#
+);
+
+run!(
+    core_trait_capture_below_select_ctor_pattern_refused,
+    r#"{
+        type P = Abstract<i64>;
+        let x: Any = 1;
+        let y = select x { P(_) => 1, _ => 0 };
+        let k = 10;
+        impl Eq for P { let eq = |a, b| a.0 + k == b.0 + k };
+        y
+    }"#,
+    refused("captures `k`");
+    FuseExpect::None
+);
+
+run!(
+    core_trait_capture_below_bind_type_annotation_refused,
+    r#"{
+        type P = Abstract<i64>;
+        let x: [P, i64] = 1;
+        let k = 10;
+        impl Eq for P { let eq = |a, b| a.0 + k == b.0 + k };
+        x
+    }"#,
+    refused("captures `k`");
+    FuseExpect::None
+);
+
+run!(
+    core_trait_capture_below_wildcard_bind_type_annotation_refused,
+    r#"{
+        type P = Abstract<i64>;
+        let _: [P, i64] = 1;
+        let k = 10;
+        impl Eq for P { let eq = |a, b| a.0 + k == b.0 + k };
+        P(1) == P(2)
+    }"#,
+    refused("captures `k`");
+    FuseExpect::None
+);
+
+run!(
+    core_trait_capture_annotated_self_constructing_let_allowed,
+    r#"{
+        type V = Abstract<i64>;
+        let zero: V = V(0);
+        impl Eq for V { let eq = |a, b| a.0 - zero.0 == b.0 - zero.0 };
+        (V(1) == V(2), V(3) == V(3))
+    }"#,
+    prints("[false, true]")
 );

@@ -12,6 +12,7 @@ use super::{
     bind::Bind,
     genn::SynthCall,
     lambda::LambdaDef,
+    pattern::StructPatternNode,
     traits::{CanonicalTarget, Impl, resolve_target},
 };
 use crate::{
@@ -357,11 +358,16 @@ impl Default for CoreHookSites {
     }
 }
 
-/// Previous load's canonical `Ord::cmp` text keyed by the `sig`-declared
-/// `cmp` binding (`BindId` is globally unique), populated by
-/// `Impl::unregister` before a dynamic reload checks and cleared on `delete`.
-static REPLACED_ORD: LazyLock<Mutex<AHashMap<BindId, CompactString>>> =
+/// Previous load's canonical `Ord::cmp` text keyed by `(runtime_key, sig_cmp_bind)`,
+/// where `runtime_key` identifies the owning runtime (`&*ctx.control`) so distinct
+/// runtimes and decoded images never collide. Populated by `Impl::unregister`
+/// before a dynamic reload checks and cleared by `Impl::delete`.
+static REPLACED_ORD: LazyLock<Mutex<AHashMap<(usize, BindId), CompactString>>> =
     LazyLock::new(|| Mutex::new(AHashMap::new()));
+
+fn runtime_ord_key(ctx: &CompileCtx) -> usize {
+    &*ctx.control as *const _ as usize
+}
 
 fn ord_cmp_text(spec: &Expr) -> Option<CompactString> {
     let ExprKind::Impl(im) = &spec.kind else { return None };
@@ -373,15 +379,19 @@ fn ord_cmp_text(spec: &Expr) -> Option<CompactString> {
     })
 }
 
-pub(super) fn record_replaced_ord(sig_cmp: Option<BindId>, spec: &Expr) {
+pub(super) fn record_replaced_ord(
+    ctx: &CompileCtx,
+    sig_cmp: Option<BindId>,
+    spec: &Expr,
+) {
     if let (Some(bind), Some(text)) = (sig_cmp, ord_cmp_text(spec)) {
-        REPLACED_ORD.lock().insert(bind, text);
+        REPLACED_ORD.lock().insert((runtime_ord_key(ctx), bind), text);
     }
 }
 
-pub(super) fn forget_replaced_ord(sig_cmp: Option<BindId>) {
+pub(super) fn forget_replaced_ord(ctx: &CompileCtx, sig_cmp: Option<BindId>) {
     if let Some(bind) = sig_cmp {
-        REPLACED_ORD.lock().remove(&bind);
+        REPLACED_ORD.lock().remove(&(runtime_ord_key(ctx), bind));
     }
 }
 
@@ -964,6 +974,53 @@ fn collect_pending_ids(
     walk(t, pending, env, &mut seen, &mut seen_defs, hits);
 }
 
+fn collect_struct_pattern_pending(
+    pat: &StructPatternNode,
+    pending: &IntSet<AbstractId>,
+    env: &Env,
+    hits: &mut IntSet<AbstractId>,
+) {
+    crate::stack::ensure_sufficient(|| match pat {
+        StructPatternNode::Ignore
+        | StructPatternNode::Literal { .. }
+        | StructPatternNode::Bind(_) => (),
+        StructPatternNode::Slice { binds, .. }
+        | StructPatternNode::Variant { binds, .. } => {
+            for b in binds.iter() {
+                collect_struct_pattern_pending(b, pending, env, hits);
+            }
+        }
+        StructPatternNode::SlicePrefix { prefix, .. } => {
+            for b in prefix.iter() {
+                collect_struct_pattern_pending(b, pending, env, hits);
+            }
+        }
+        StructPatternNode::SliceSuffix { suffix, .. } => {
+            for b in suffix.iter() {
+                collect_struct_pattern_pending(b, pending, env, hits);
+            }
+        }
+        StructPatternNode::Struct { binds, .. } => {
+            for (_, _, b) in binds.iter() {
+                collect_struct_pattern_pending(b, pending, env, hits);
+            }
+        }
+        StructPatternNode::Abstract { id, own, rep, bind, .. } => {
+            if pending.contains(id) {
+                hits.insert(*id);
+            }
+            collect_pending_ids(own, pending, env, hits);
+            collect_pending_ids(rep, pending, env, hits);
+            collect_struct_pattern_pending(bind, pending, env, hits);
+        }
+        StructPatternNode::Or { alts } => {
+            for a in alts.iter() {
+                collect_struct_pattern_pending(a, pending, env, hits);
+            }
+        }
+    })
+}
+
 fn static_lambda_def<'a>(ctx: &'a CompileCtx, id: BindId) -> Option<&'a LambdaDef> {
     if ctx.var_written(id) {
         return None;
@@ -1163,9 +1220,10 @@ pub(crate) fn check_core_impl_captures(
                     let sig_bind = f.entry.methods.get("cmp").copied();
                     let cur_text = ord_cmp_text(&im.spec);
                     match (sig_bind, cur_text) {
-                        (Some(bind), Some(cur)) => {
-                            REPLACED_ORD.lock().get(&bind).is_none_or(|prev| *prev != cur)
-                        }
+                        (Some(bind), Some(cur)) => REPLACED_ORD
+                            .lock()
+                            .get(&(runtime_ord_key(ctx), bind))
+                            .is_none_or(|prev| *prev != cur),
                         _ => true,
                     }
                 });
@@ -1298,10 +1356,30 @@ pub(crate) fn check_core_impl_captures(
                 if pending.is_empty() {
                     return Ok(());
                 }
-                walk_order(&b.node, ctx, targets, pending, bound, clean_spec)
+                walk_order(&b.node, ctx, targets, pending, bound, clean_spec)?;
+                if pending.is_empty() {
+                    return Ok(());
+                }
+                let mut hits: LPooled<IntSet<AbstractId>> = LPooled::take();
+                collect_pending_ids(&b.typ, pending, &ctx.env, &mut hits);
+                collect_struct_pattern_pending(&b.pattern, pending, &ctx.env, &mut hits);
+                b.pattern.ids(&mut |id| {
+                    if let Some(bind) = ctx.env.by_id.get(&id) {
+                        collect_pending_ids(&bind.typ, pending, &ctx.env, &mut hits);
+                    }
+                });
+                if let Some((_, cap)) = first_pending(targets, &hits, bound) {
+                    return Err(refusal(cap, clean_spec, ctx));
+                }
+                Ok(())
             }
             NodeView::TypeDef(_) | NodeView::Constant(_) | NodeView::Nop(_) => Ok(()),
             NodeView::Impl(im) => {
+                let mut hits: LPooled<IntSet<AbstractId>> = LPooled::take();
+                collect_pending_ids(&im.def.target, pending, &ctx.env, &mut hits);
+                if let Some((_, cap)) = first_pending(targets, &hits, bound) {
+                    return Err(refusal(cap, clean_spec, ctx));
+                }
                 walk_order(&im.body, ctx, targets, pending, bound, clean_spec)
             }
             NodeView::Block(_) | NodeView::Module(_) | NodeView::ExplicitParens(_) => {
@@ -1337,13 +1415,20 @@ pub(crate) fn check_core_impl_captures(
                     NodeView::TypeCast(tc) => {
                         collect_pending_ids(&tc.target, pending, &ctx.env, &mut hits);
                     }
-                    NodeView::Select(_) => {
-                        if let ExprKind::Select(se) = &n.spec().kind {
-                            for (pat, _) in se.arms.iter() {
-                                if let Some(tp) = &pat.type_predicate {
-                                    collect_pending_ids(tp, pending, &ctx.env, &mut hits);
-                                }
-                            }
+                    NodeView::Select(sel) => {
+                        for (pat, _) in sel.arms.iter() {
+                            collect_pending_ids(
+                                &pat.type_predicate,
+                                pending,
+                                &ctx.env,
+                                &mut hits,
+                            );
+                            collect_struct_pattern_pending(
+                                &pat.structure_predicate,
+                                pending,
+                                &ctx.env,
+                                &mut hits,
+                            );
                         }
                     }
                     _ => (),

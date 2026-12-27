@@ -8,7 +8,7 @@
 //! with the trait's dispatchers glob-visible.
 
 use super::{
-    Block,
+    Block, Nop,
     bind::{Bind, lower_over_operands},
     callsite::{ArgKey, CallSite},
     coretraits::method_ftype,
@@ -1553,6 +1553,102 @@ pub(crate) fn impl_head(
     Ok((sealed, params))
 }
 
+fn non_union_closed_hint(env: &Env, bound: &Type) -> &'static str {
+    if let Type::Ref(tr) = bound
+        && let Some(tid) = env.trait_of_ref(tr)
+    {
+        return match CoreTrait::of_id(tid) {
+            Some(CoreTrait::Eq) => " (use `Discernible` instead)",
+            Some(CoreTrait::Ord) => " (use `Ordered` instead)",
+            Some(CoreTrait::Display) => {
+                " (omit the `Display` bound; interpolation `\"[x]\"` works for any type)"
+            }
+            _ => "",
+        };
+    }
+    ""
+}
+
+/// Whether `t` is a single concrete runtime type with no open union, predicate
+/// bound, function, or type variable inside it.
+fn is_monomorphic_concrete(env: &Env, t: &Type, seen: &mut AHashSet<TypeDefId>) -> bool {
+    ensure_sufficient(|| match t {
+        Type::Bottom => true,
+        Type::Primitive(p) => {
+            p.len() == 1
+                && !p.intersects(
+                    netidx_value::Typ::Array
+                        | netidx_value::Typ::Map
+                        | netidx_value::Typ::Error
+                        | netidx_value::Typ::Abstract,
+                )
+        }
+        Type::Settled(s) => is_monomorphic_concrete(env, &s.typ, seen),
+        Type::TVar(tv) => {
+            tv.binding().is_some_and(|b| is_monomorphic_concrete(env, &b, seen))
+        }
+        Type::Array(e) | Type::List(e) | Type::Error(e) | Type::ByRef(_, e) => {
+            is_monomorphic_concrete(env, e, seen)
+        }
+        Type::Tuple(ts) => ts.iter().all(|e| is_monomorphic_concrete(env, e, seen)),
+        Type::Struct(fs) => {
+            fs.iter().all(|(_, e, _)| is_monomorphic_concrete(env, e, seen))
+        }
+        Type::Variant(_, ts, _) => {
+            ts.iter().all(|e| is_monomorphic_concrete(env, e, seen))
+        }
+        Type::Map(m) => {
+            is_monomorphic_concrete(env, &m.key, seen)
+                && is_monomorphic_concrete(env, &m.value, seen)
+        }
+        Type::Abstract { params, .. } => {
+            params.iter().all(|p| is_monomorphic_concrete(env, p, seen))
+        }
+        Type::Ref(tr) if env.trait_of_ref(tr).is_none() => {
+            let Some((key, expanded)) = t.lookup_ref_probe(env) else { return false };
+            if !seen.insert(key) {
+                return true;
+            }
+            let ok = is_monomorphic_concrete(env, &expanded, seen);
+            seen.remove(&key);
+            ok
+        }
+        _ => false,
+    })
+}
+
+/// Whether `t` itself is already the exact maximal union of any two subtypes of
+/// `t` (so testing a parametric `Eq`/`Ord` impl at `t` directly is both sound
+/// and exact, without minting two synthetic rigids).
+fn is_exact_union_bound(env: &Env, t: &Type) -> bool {
+    let mut seen: LPooled<AHashSet<TypeDefId>> = LPooled::take();
+    fn go(env: &Env, t: &Type, seen: &mut AHashSet<TypeDefId>) -> bool {
+        match t {
+            Type::Settled(s) => go(env, &s.typ, seen),
+            Type::Primitive(p) => !p.intersects(
+                netidx_value::Typ::Array
+                    | netidx_value::Typ::Map
+                    | netidx_value::Typ::Error
+                    | netidx_value::Typ::Abstract,
+            ),
+            Type::Set(ms) => ms.iter().all(|m| go(env, m, seen)),
+            Type::Ref(tr) if env.trait_of_ref(tr).is_none() => {
+                let Some((key, expanded)) = t.lookup_ref_probe(env) else {
+                    return false;
+                };
+                if !seen.insert(key) {
+                    return true;
+                }
+                let ok = go(env, &expanded, seen);
+                seen.remove(&key);
+                ok
+            }
+            other => is_monomorphic_concrete(env, other, seen),
+        }
+    }
+    go(env, t, &mut seen)
+}
+
 /// D100(a): an `Eq` or `Ord` impl on a parametric abstract type must take the
 /// abstract type's own distinct parameters with no extra bounds beyond what the
 /// type declares, and every parameter bound must be union-closed so mixed
@@ -1639,10 +1735,11 @@ fn check_core_eq_ord_head(
     let Some(decl_params) = decl_params else {
         for (tv, bound) in impl_constraints.iter() {
             if !env.is_union_closed_bound(bound, &formals) {
+                let hint = non_union_closed_hint(env, bound);
                 bail!(
                     "impl {} for {target}: parameter `'{}` bound `{bound}` is not \
                      union-closed; {} bounds on a parametric abstract type must hold \
-                     for unions of instances",
+                     for unions of instances{hint}",
                     trait_def.name,
                     tv.name,
                     trait_def.name,
@@ -1666,10 +1763,11 @@ fn check_core_eq_ord_head(
             Some(b) => {
                 let b = b.replace_tvars(&decl_subst);
                 if !env.is_union_closed_bound(&b, &formals) {
+                    let hint = non_union_closed_hint(env, &b);
                     bail!(
                         "impl {} for {target}: parameter `'{}` bound `{b}` on `{type_name}` \
                          is not union-closed; {} bounds on a parametric abstract type \
-                         must hold for unions of instances",
+                         must hold for unions of instances{hint}",
                         trait_def.name,
                         tv.name,
                         trait_def.name,
@@ -1699,10 +1797,11 @@ fn check_core_eq_ord_head(
                 continue;
             };
             if !env.is_union_closed_bound(bound, &formals) {
+                let hint = non_union_closed_hint(env, bound);
                 bail!(
                     "impl {} for {target}: parameter `'{}` bound `{bound}` is not \
                      union-closed; {} bounds on a parametric abstract type must hold \
-                     for unions of instances",
+                     for unions of instances{hint}",
                     trait_def.name,
                     tv.name,
                     trait_def.name,
@@ -2212,6 +2311,169 @@ impl Impl {
         Ok(Self::with(spec, def, fulfils, trait_def, body, Vec::new()))
     }
 
+    /// Verify that every method of a parametric `Eq` or `Ord` impl typechecks
+    /// when two distinct instantiations of the abstract type meet at the union
+    /// of their parameters (closing runtime `build_site` failures such as
+    /// calling `Ord::cmp`/`Eq::eq`/`Display::fmt` on a parametric payload).
+    fn check_parametric_eq_ord_union_safe(&self, ctx: &mut CompileCtx) -> Result<()> {
+        if !matches!(
+            CoreTrait::of_id(self.def.trait_id),
+            Some(CoreTrait::Eq | CoreTrait::Ord)
+        ) || self.def.params.is_empty()
+        {
+            return Ok(());
+        }
+        let Ok(CanonicalTarget { typ: Type::Abstract { id, .. }, .. }) =
+            resolve_target(&ctx.env, &self.def.target)
+        else {
+            return Ok(());
+        };
+        let methods = self.def.methods.clone();
+        let site_of = |name: &str| {
+            if let ExprKind::Impl(im) = &self.spec.kind
+                && let Some(m) = im.methods.iter().find(|m| {
+                    matches!(&m.kind, ExprKind::Bind(b)
+                        if b.pattern.single_bind().is_some_and(|n| &**n == name))
+                })
+            {
+                return m;
+            }
+            &*self.spec
+        };
+        let (res, _discarded) = bounds::in_task(true, || -> Result<()> {
+            let mut known: LPooled<AHashMap<usize, TVar>> = LPooled::take();
+            let opened_target = self.def.target.reset_tvars_with(&mut known);
+            let mut param_tvars: SmallVec<[TVar; 4]> =
+                SmallVec::with_capacity(self.def.params.len());
+            for sr in self.def.params.iter() {
+                if let Some(tv) = known.get(&sr.slot_addr()) {
+                    param_tvars.push(tv.clone());
+                }
+            }
+            let decl_params = ctx.env.abstract_declared_params(id, None);
+            let mut union_subst: LPooled<AHashMap<usize, Type>> = LPooled::take();
+            let mut name_subst: LPooled<AHashMap<ArcStr, Type>> = LPooled::take();
+            for (i, tv) in param_tvars.iter().enumerate() {
+                let mut bounds_list: SmallVec<[Type; 2]> = SmallVec::new();
+                if let Some(Some(db)) = decl_params.and_then(|ps| ps.get(i)).map(|p| &p.1)
+                {
+                    let sub = db.replace_tvars(&name_subst).normalize();
+                    if !matches!(sub, Type::Any) {
+                        bounds_list.push(sub);
+                    }
+                }
+                for c in tv.cell_above().iter() {
+                    let sub = c
+                        .replace_cells(&union_subst)
+                        .unwrap_or_else(|| c.clone())
+                        .normalize();
+                    if !matches!(sub, Type::Any) && !bounds_list.contains(&sub) {
+                        bounds_list.push(sub);
+                    }
+                }
+                let union_ty = if bounds_list.len() == 1
+                    && (is_exact_union_bound(&ctx.env, &bounds_list[0])
+                        || matches!(&bounds_list[0], Type::Set(ms) if ms.len() >= 2))
+                {
+                    bounds_list[0].clone()
+                } else {
+                    let l_name = format_compact!("{}#l", tv.name);
+                    let r_name = format_compact!("{}#r", tv.name);
+                    let l_tv = TVar::empty_named(ArcStr::from(l_name.as_str()));
+                    let r_tv = TVar::empty_named(ArcStr::from(r_name.as_str()));
+                    for b in bounds_list.iter() {
+                        l_tv.add_cell_constraint(b.clone());
+                        r_tv.add_cell_constraint(b.clone());
+                    }
+                    let group = RigidGroup::from_tvars(
+                        &[l_tv.clone(), r_tv.clone()],
+                        Some(crate::typ::tvar::Level::TOP),
+                        false,
+                        0,
+                    );
+                    let l_r = group.map[&l_tv.cell_addr()].clone();
+                    let r_r = group.map[&r_tv.cell_addr()].clone();
+                    Type::Set(TypSlice::from_iter([l_r, r_r]))
+                };
+                union_subst.insert(tv.cell_addr(), union_ty.clone());
+                name_subst.insert(tv.name.clone(), union_ty.clone());
+                if let Some((dname, _)) = decl_params.and_then(|ps| ps.get(i)) {
+                    name_subst.insert(dname.clone(), union_ty);
+                }
+            }
+            let union_target =
+                opened_target.replace_cells(&union_subst).unwrap_or(opened_target);
+
+            for (mname, bind) in methods.iter() {
+                let Some(ftype) = method_ftype(&ctx.env, *bind) else { continue };
+                let arity = ftype.args.len();
+                let arg_types: SmallVec<[Type; 2]> =
+                    (0..arity).map(|_| union_target.clone()).collect();
+                let site = site_of(mname.as_str());
+                let wrap_err = |e: anyhow::Error| {
+                    bounds::freeze_err(&e);
+                    Told::over(
+                        e,
+                        &format_compact!(
+                            "impl {} for {}: method {mname} must work when two \
+                             instantiations meet as a union (`{union_target}`); use \
+                             `<`/`>`/`==` or `\"[...]\"` instead of `Ord::cmp`/`Eq::eq`/\
+                             `Display::fmt` on a parametric payload",
+                            self.trait_def.name,
+                            self.def.target,
+                        ),
+                    )
+                    .at(site)
+                };
+                let (inst_res, _) = bounds::in_task(true, || -> Result<()> {
+                    let inst = ftype.instantiate(crate::typ::tvar::Level::TOP);
+                    for (formal, actual) in inst.args.iter().zip(arg_types.iter()) {
+                        formal
+                            .typ
+                            .check_contains(&ctx.env, actual)
+                            .inspect_err(bounds::freeze_err)?;
+                    }
+                    bounds::end(&ctx.env).inspect_err(bounds::freeze_err)
+                });
+                if let Err(e) = inst_res {
+                    return Err(wrap_err(e));
+                }
+                let def_val = ctx
+                    .bind_to_lambda
+                    .get(bind)
+                    .or_else(|| {
+                        ctx.fn_forward_resolutions
+                            .get(bind)
+                            .and_then(|lid| ctx.lambda_defs.get(lid))
+                    })
+                    .cloned();
+                if let Some(def) =
+                    def_val.as_ref().and_then(|v| v.downcast_ref::<LambdaDef>())
+                {
+                    let (body_res, _) = bounds::in_task(true, || -> Result<()> {
+                        let inst = ftype.instantiate(crate::typ::tvar::Level::TOP);
+                        for (formal, actual) in inst.args.iter().zip(arg_types.iter()) {
+                            formal
+                                .typ
+                                .check_contains(&ctx.env, actual)
+                                .inspect_err(bounds::freeze_err)?;
+                        }
+                        let mut args: SmallVec<[Node; 2]> =
+                            arg_types.iter().map(|t| Nop::new(t.clone())).collect();
+                        def.check_body_at_union(ctx, TypArc::new(inst), &mut args)
+                            .inspect_err(bounds::freeze_err)?;
+                        bounds::end(&ctx.env).inspect_err(bounds::freeze_err)
+                    });
+                    if let Err(e) = body_res {
+                        return Err(wrap_err(e));
+                    }
+                }
+            }
+            Ok(())
+        });
+        res
+    }
+
     /// The core-trait prototypes: a call site per method over
     /// synthesized argument bindings of the target type, typechecked
     /// and statically resolved like any call, never updated. Returns the
@@ -2656,6 +2918,7 @@ impl Update for Impl {
             }
         }
         self.check_core_self_recursion(&ctx.env)?;
+        self.check_parametric_eq_ord_union_safe(ctx)?;
         Ok(())
     }
 
@@ -2698,6 +2961,7 @@ impl Update for Impl {
             && let Some(fulfils) = &self.fulfils
         {
             super::coretraits::forget_replaced_ord(
+                ctx,
                 fulfils.entry.methods.get("cmp").copied(),
             );
         }
@@ -2714,6 +2978,7 @@ impl Update for Impl {
             && let Some(fulfils) = &self.fulfils
         {
             super::coretraits::record_replaced_ord(
+                ctx,
                 fulfils.entry.methods.get("cmp").copied(),
                 &self.spec,
             );

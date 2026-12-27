@@ -18902,7 +18902,10 @@ run!(
     r#"{
     type Box<'a: Ordered> = Abstract<'a>;
     impl<'a: Ordered> Ord for Box<'a> {
-        let cmp = |a, b| Ord::cmp(a.0, b.0)
+        let cmp = |a, b| select a.0 < b.0 {
+            true => `Less,
+            false => select a.0 > b.0 { true => `Greater, false => `Equal }
+        }
     };
     Box(1) < Box(2)
 }"#,

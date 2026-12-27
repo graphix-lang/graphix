@@ -349,11 +349,16 @@ specialization (`impl Eq for Opt<i64>` and `impl<'a> Eq for Pair<'a,
 'a>` are refused), no bounds beyond what `T` itself declares, and every
 parameter bound must be **union-closed** (`Env::is_union_closed_bound`:
 allowing `Any`, `Ordered`, `Discernible`, `Data`, `NoError`, `Concrete`,
-`Number`/`Real`/`Int`/primitives, `Eq`/`Ord`/`Display`, and concrete
-types/unions covariant in head parameters; refusing `Singleton`,
-`OneNumber`, `Function`, `JsonData`/`TomlData`/`PackData`, `Cast`, user
-and constructor traits, and contravariant/invariant cross-parameter
-bounds). Because one impl covers every instantiation and its bounds
+`Number`/`Real`/`Int`/primitives, and concrete types/unions covariant
+in head parameters; refusing `Singleton`, `OneNumber`, `Function`,
+`JsonData`/`TomlData`/`PackData`, all traits — including `Eq`, `Ord`,
+`Display`, `Cast`, user and constructor traits — and
+contravariant/invariant cross-parameter bounds). Each method of a
+parametric `Eq`/`Ord` impl is also checked in `Impl::typecheck0` against
+the union of two distinct instantiations
+(`Impl::check_parametric_eq_ord_union_safe`), refusing bodies that call
+union-rejecting operations such as `Ord::cmp`/`Eq::eq`/`Display::fmt` on
+a parametric payload (use `<`/`>`/`==` or `"[...]"` instead). Because one impl covers every instantiation and its bounds
 survive unioning, two values of `T` at different type arguments (or one
 holding `Bottom` from an undecided constructor) compare through that
 single impl at the union of their parameters (`GxAbstract::common_typ`

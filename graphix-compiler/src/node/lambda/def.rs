@@ -1255,6 +1255,73 @@ impl LambdaDef {
     }
 
     /// Build an instance of this definition at a call site (or definition check).
+    /// Typecheck a source definition's body at a synthetic argument signature
+    /// (`sig`, `args`) without modifying its recorded table, facts, or IDE
+    /// state, discarding the temporary instance on exit. Used to verify that a
+    /// parametric `Eq`/`Ord` impl method typechecks over unions of instances.
+    pub(crate) fn check_body_at_union(
+        &self,
+        ctx: &mut CompileCtx,
+        sig: TypArc<FnType>,
+        args: &mut [Node],
+    ) -> Result<()> {
+        let DefOrigin::Source { data, body_lexical, .. } = &self.origin else {
+            return Ok(());
+        };
+        let Some(source) = data.get() else {
+            return Ok(());
+        };
+        let SourceData { body, spec, enclosing } = source;
+        let DefBody::Expr(body) = body else {
+            return Ok(());
+        };
+        let lexical = body_lexical
+            .get_or_init(|| self.scope.append_place("fn", spec, None).lexical)
+            .clone();
+        let scope = Scope { lexical, ..Scope::root() };
+        let (mut ide_bind_mark, mut ide_field_ref_mark, mut ide_held_mark) = (0, 0, 0);
+        ctx.env.with_ide(|ide| {
+            ide_bind_mark = ide.binds.len();
+            ide_field_ref_mark = ide.field_refs.len();
+            ide_held_mark = ide.held.len();
+        });
+        ctx.def_gate_depth += 1;
+        let res = ctx.with_restored(self.env.clone(), |ctx| {
+            let compiling = BodyCompile {
+                share: self.shared.get().clone(),
+                checking: true,
+                seed_specs: true,
+                types: None,
+                around: enclosing.clone(),
+            };
+            let outer = ctx.body.replace(compiling);
+            let built = GXLambda::new(
+                ctx,
+                CFlag::CheckOnly.into(),
+                self.id,
+                sig,
+                super::instance::Typing::Definition,
+                self.argspec.clone(),
+                args,
+                &scope,
+                ExprId::new(),
+                body.as_ref().clone(),
+            );
+            ctx.body = outer;
+            let mut f = built?;
+            let checked = f.typecheck0(ctx, args);
+            ctx.discard_apply(Box::new(f));
+            checked
+        });
+        ctx.def_gate_depth -= 1;
+        ctx.env.with_ide(|ide| {
+            ide.binds.truncate(ide_bind_mark);
+            ide.field_refs.truncate(ide_field_ref_mark);
+            ide.held.truncate(ide_held_mark);
+        });
+        res
+    }
+
     pub(crate) fn instantiate(
         &self,
         scope: &Scope,

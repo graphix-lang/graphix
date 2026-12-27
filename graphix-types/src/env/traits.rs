@@ -1123,9 +1123,7 @@ impl Env {
                     | Bound::NoError
                     | Bound::Concrete
             ),
-            Type::Ref(tr) if let Some(tid) = self.trait_of_ref(tr) => {
-                CoreTrait::of_id(tid).is_some_and(CoreTrait::structural)
-            }
+            Type::Ref(tr) if self.trait_of_ref(tr).is_some() => false,
             other => {
                 formals.is_empty()
                     || crate::typ::variance::covariant_in(self, other, formals)

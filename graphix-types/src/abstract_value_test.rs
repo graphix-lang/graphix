@@ -383,16 +383,22 @@ fn union_closed_bound_classification() {
         "Int",
         "Primitive",
         "Array<i64>",
-        "core::Eq",
-        "core::Ord",
-        "core::Display",
         "['a, null]",
         "Array<'a>",
     ] {
         assert!(check_ty(ok), "expected `{ok}` to be union-closed");
     }
 
-    for bad in ["core::Cast", "Mark", "fn(x: 'a) -> i64", "Inner<'a>", "&mut 'a"] {
+    for bad in [
+        "core::Eq",
+        "core::Ord",
+        "core::Display",
+        "core::Cast",
+        "Mark",
+        "fn(x: 'a) -> i64",
+        "Inner<'a>",
+        "&mut 'a",
+    ] {
         assert!(!check_ty(bad), "expected `{bad}` to be refused as non-union-closed");
     }
 }
