@@ -710,7 +710,8 @@ impl Apply for QueueFn {
             match &self.lambda {
                 Some(v) if !f_tag.is_bottom() => {
                     let tag = Tag::FIRED.caught_up_if(
-                        f_tag.is_caught_up() || ctx.event.caught_up_birth(),
+                        f_tag.is_caught_up()
+                            || (!f_tag.triggers() && ctx.event.caught_up_birth()),
                     );
                     self.out.set(TagValue::tagged(v.clone(), tag))
                 }

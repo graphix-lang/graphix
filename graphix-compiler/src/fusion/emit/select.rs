@@ -31,13 +31,13 @@ use triomphe::Arc;
 
 use super::{
     abi::{
-        CompiledExpr, LocalKind, MOVED, OwnedKind, STALE, TAINT, ValueVar, bind_local,
-        clean_disc, is_tainted, is_untainted, local_payload_ty, owned_words,
-        propagate_flags, propagate_stale, propagate_taint, scalar_disc, value_disc,
+        CAUGHT_UP, CompiledExpr, LocalKind, MOVED, OwnedKind, STALE, TAINT, ValueVar,
+        bind_local, clean_disc, is_tainted, is_untainted, local_payload_ty, owned_words,
+        propagate_flags, scalar_disc, value_disc,
     },
     body::{
         BodyCx, CONSUMED_NONE, apply_consumed, consumed_tag, emit_into_slot,
-        ensure_owned_composite_src, fold_consumed, fold_stale, node_composite_source,
+        ensure_owned_composite_src, fold_consumed, node_composite_source,
         scrutinee_delivery,
     },
     call::{CompositeSource, emit_drop_local},
@@ -310,7 +310,7 @@ pub(crate) fn emit_select_node(cx: &mut BodyCx, sel: &Select) -> Result<Compiled
         // A standing bottom scrutinee does not re-fire the select, and
         // one a wake moved moved it.
         &mut |cx| {
-            let s = cx.b.ins().band_imm_u(scrut_disc, STALE | MOVED);
+            let s = cx.b.ins().band_imm_u(scrut_disc, STALE | MOVED | CAUGHT_UP);
             emit_select_bottom_value(cx, merge_shape, merge, s)
         },
         &mut |cx, stale_bits| {
@@ -1281,9 +1281,9 @@ fn emit_arm_condition(
         let pred = &pat.type_predicate;
         let nomatch = match nomatch {
             Some(b) => NoMatch::Fail(b),
-            None => {
-                NoMatch::Placeholders(cx.b.ins().band_imm_u(scrut.disc(), STALE | MOVED))
-            }
+            None => NoMatch::Placeholders(
+                cx.b.ins().band_imm_u(scrut.disc(), STALE | MOVED | CAUGHT_UP),
+            ),
         };
         let mut alt = |cx: &mut BodyCx, k: usize| {
             emit_alt_match(cx, alts, k, &arm, pred, scrut, scrut_typ)
@@ -2121,7 +2121,7 @@ fn install_arm_binds(
                 )
             }
             SelectArmBind::Or(alts) => {
-                let stale = cx.b.ins().band_imm_u(sdisc, STALE | MOVED);
+                let stale = cx.b.ins().band_imm_u(sdisc, STALE | MOVED | CAUGHT_UP);
                 let nomatch = NoMatch::Placeholders(stale);
                 let mut alt = |_: &mut BodyCx, k: usize| Ok(alts[k].clone());
                 stack::ensure_sufficient(|| {
@@ -2169,13 +2169,10 @@ fn emit_select_value_arm(
         _ => emit_select_arm_value(cx, body, &body_frozen, merge_shape)?,
     };
     // TAINT = OR(arm, scrutinee). Firing = OR(arm production, scrutinee
-    // delivery, consulted guard productions), as the STALE AND-fold
-    // (the interp's `own_fired`).
+    // delivery, consulted guard productions), carrying CAUGHT_UP iff every
+    // triggering contributor was caught-up.
     let base = clean_disc(cx.b, disc);
-    let d = propagate_taint(cx.b, base, &[disc, scrut_disc]);
-    let d = propagate_stale(cx.b, d, &[disc]);
-    let scrut_stale = cx.b.ins().band_imm_u(scrut_disc, STALE);
-    let d = fold_stale(cx.b, d, scrut_stale);
+    let d = propagate_flags(cx.b, base, &[disc, scrut_disc]);
     let d = apply_consumed(cx.b, d, guards_stale);
     // Drop the arm's owned pattern binds; the widening above made the
     // result independently owned.

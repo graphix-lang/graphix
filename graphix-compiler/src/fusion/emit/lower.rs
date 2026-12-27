@@ -91,8 +91,12 @@ pub(super) fn compile_into_function<'a>(
     let mut initial_vals: LPooled<Vec<ClifValue>> = LPooled::take();
     initial_vals.extend_from_slice(b.block_params(entry));
     // Under a wake view init is not genuine: consumers read `init & !wake`.
-    let CtxWord { born: born_flag, wake: wake_flag, run_gen } =
-        CtxWord::decode(b, initial_vals[0]);
+    let CtxWord {
+        born: born_flag,
+        wake: wake_flag,
+        caught_up_birth: caught_up_birth_flag,
+        run_gen,
+    } = CtxWord::decode(b, initial_vals[0]);
     let helper_refs = HelperRefs::new(helper_ids, names);
     let state_ptr = initial_vals[1];
     #[cfg(debug_assertions)]
@@ -189,6 +193,7 @@ pub(super) fn compile_into_function<'a>(
         },
         born_flag,
         wake_flag,
+        caught_up_birth_flag,
         run_gen,
         callee_refs: callees.refs,
         callee_ids: callees.ids,
@@ -401,12 +406,13 @@ pub(crate) struct SiteLayout {
     pub(crate) self_blocks: Arc<[kernel_abi::SelfBlock]>,
 }
 
-/// The context word (wire slot 0): two 0/1 flags and a 62-bit invocation
+/// The context word (wire slot 0): three 0/1 flags and a 61-bit invocation
 /// generation.
 #[derive(Clone, Copy)]
 pub(super) struct CtxWord {
     pub(super) born: ClifValue,
     pub(super) wake: ClifValue,
+    pub(super) caught_up_birth: ClifValue,
     pub(super) run_gen: ClifValue,
 }
 
@@ -415,14 +421,23 @@ impl CtxWord {
         let born = b.ins().band_imm_u(word, kernel_abi::CTX_BORN);
         let w = b.ins().band_imm_u(word, kernel_abi::CTX_WAKE);
         let wake = b.ins().ushr_imm_u(w, kernel_abi::CTX_WAKE.trailing_zeros() as i64);
+        let c = b.ins().band_imm_u(word, kernel_abi::CTX_CAUGHT_UP_BIRTH);
+        let caught_up_birth = b
+            .ins()
+            .ushr_imm_u(c, kernel_abi::CTX_CAUGHT_UP_BIRTH.trailing_zeros() as i64);
         let run_gen = b.ins().ushr_imm_u(word, kernel_abi::CTX_GEN_SHIFT);
-        Self { born, wake, run_gen }
+        Self { born, wake, caught_up_birth, run_gen }
     }
 
     pub(super) fn encode(self, b: &mut FunctionBuilder) -> ClifValue {
         let wake =
             b.ins().ishl_imm_u(self.wake, kernel_abi::CTX_WAKE.trailing_zeros() as i64);
+        let cu = b.ins().ishl_imm_u(
+            self.caught_up_birth,
+            kernel_abi::CTX_CAUGHT_UP_BIRTH.trailing_zeros() as i64,
+        );
         let flags = b.ins().bor(self.born, wake);
+        let flags = b.ins().bor(flags, cu);
         let gen_bits = b.ins().ishl_imm_u(self.run_gen, kernel_abi::CTX_GEN_SHIFT);
         b.ins().bor(flags, gen_bits)
     }
@@ -606,7 +621,10 @@ pub(crate) struct LowerCtx<'a> {
     /// Wire slot 0 bit 1: a wake view, under which init is not genuine
     /// (`init & !wake`).
     pub(super) wake_flag: ClifValue,
-    /// Wire slot 0 bits 2..64: the kernel's monotonic invocation generation.
+    /// Wire slot 0 bit 2: born constants and standing promotions carry
+    /// `Tag::CAUGHT_UP` (`Event::caught_up_birth`).
+    pub(super) caught_up_birth_flag: ClifValue,
+    /// Wire slot 0 bits 3..64: the kernel's monotonic invocation generation.
     pub(super) run_gen: ClifValue,
     /// The channel this body claims from.
     pub(super) claims: Channel,

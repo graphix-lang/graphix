@@ -762,10 +762,8 @@ impl CallSite {
                     continue;
                 }
                 let tv = if reissue && !arg.stage.is_default() {
-                    TagValue::tagged(
-                        tv.value_cloned(),
-                        tv.tag().fresh().caught_up_if(true),
-                    )
+                    let cu = !tv.tag().triggers() || tv.tag().is_caught_up();
+                    TagValue::tagged(tv.value_cloned(), tv.tag().fresh().caught_up_if(cu))
                 } else {
                     tv
                 };

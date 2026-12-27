@@ -515,7 +515,7 @@ impl TargetWatch {
                 continue;
             }
             if super::wake::owed(ctx, cell) {
-                out = out.join(Tag::FIRED);
+                out = out.join(Tag::CAUGHT_UP);
                 continue;
             }
             let ctag = match read_var_by(ctx, cell, top_id, Some(&self.read)) {
@@ -524,7 +524,7 @@ impl TargetWatch {
                 Some(VarRead::Standing(..)) | None => Tag::STALE,
             };
             let etag = if ctag.triggers() {
-                Tag::FIRED
+                Tag::FIRED.caught_up_if(ctag.is_caught_up())
             } else if ctag.moved() {
                 Tag::MOVED
             } else {

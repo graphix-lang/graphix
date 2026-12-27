@@ -227,6 +227,7 @@ pub(in crate::fusion::emit) fn emit_test_fn(
         },
         born_flag: zero,
         wake_flag: zero,
+        caught_up_birth_flag: zero,
         run_gen: zero,
         claims: Channel::State,
         state: StateChannel::new(zero),

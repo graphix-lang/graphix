@@ -285,7 +285,7 @@ impl FusedKernel {
                 "kernel param `{name}`: runtime {v:?} does not match the compiled {p:?} slot"
             )
         };
-        let flag = ((tag.bits() & !Tag::CAUGHT_UP_BIT) as u64) << 56;
+        let flag = (tag.bits() as u64) << 56;
         if tag.is_bottom() {
             let [disc, payload] = match p {
                 ParamKind::Scalar(prim) => [prim_to_value_disc(*prim) as u64, 0],
@@ -458,7 +458,12 @@ impl Update for FusedKernel {
         if self.run_gen == 0 {
             self.run_gen = 1;
         }
-        slots.push(kernel_abi::ctx_word(ctx.event.born(), wake, self.run_gen));
+        slots.push(kernel_abi::ctx_word(
+            ctx.event.born(),
+            wake,
+            ctx.event.caught_up_birth(),
+            self.run_gen,
+        ));
         slots.push(if self.state.is_empty() {
             0
         } else {
@@ -649,21 +654,16 @@ impl Update for FusedKernel {
         }
         // SAFETY: a non-pending run wrote a real Value's words into `out`.
         let tv = unsafe { TagValue::from_raw(out[0], out[1]) };
-        let kernel_caught_up = tag.is_caught_up()
-            || (!tag.triggers() && ctx.event.born() && ctx.event.caught_up_birth());
-        let out_tag = tv.tag().caught_up_if(kernel_caught_up);
+        let tag = tv.tag();
         if crate::dbgenv::graphix_dbg_invoke() {
-            eprintln!(
-                "KERNEL RESULT {} tag={out_tag:?} pending=false",
-                self.kernel.fn_name
-            );
+            eprintln!("KERNEL RESULT {} tag={tag:?} pending=false", self.kernel.fn_name);
         }
-        if out_tag.is_bottom() {
+        if tag.is_bottom() {
             drop(tv.value());
-            return self.resident.set(TagValue::tagged(Value::Null, out_tag));
+            return self.resident.set(TagValue::tagged(Value::Null, tag));
         }
         let v = tv.value();
-        self.resident.set(TagValue::tagged(v, out_tag))
+        self.resident.set(TagValue::tagged(v, tag))
     }
 
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {

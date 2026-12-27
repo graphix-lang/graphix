@@ -29,9 +29,10 @@ use smallvec::SmallVec;
 pub(crate) use super::abi::LocalKind;
 use super::{
     abi::{
-        CompiledExpr, FIRE_TEST, MOVED, STALE, SlotView, TAGS, TAINT, ValueVar,
-        bind_local, bind_scalar_var_with_disc, clean_disc, is_fresh, is_tainted,
-        owned_words, prim_to_value_disc, scalar_disc, value_disc,
+        CAUGHT_UP, CompiledExpr, FIRE_TEST, MOVED, STALE, SlotView, TAGS, TAINT,
+        ValueVar, bind_local, bind_scalar_var_with_disc, clean_disc, is_fresh,
+        is_tainted, owned_words, prim_to_value_disc, scalar_disc, stale_not_genuine,
+        value_disc,
     },
     body::{
         BodyCx, emit_interrupt_check_every, ensure_owned_composite_src,
@@ -686,15 +687,22 @@ impl LoopFrame {
             rows.enter(cx, self.i);
         }
         let born = cx.born_flag();
-        let standing = {
+        let (standing, promote_cu) = {
             let born = cx.b.ins().icmp_imm_s(IntCC::NotEqual, born, 0);
             let no_wake = cx.b.ins().icmp_imm_s(IntCC::Equal, cx.ctx.wake_flag, 0);
             let genuine = cx.b.ins().band(born, no_wake);
             let clear = cx.b.ins().iconst(types::I64, !STALE);
             let keep = cx.b.ins().iconst(types::I64, -1);
-            cx.b.ins().select(genuine, clear, keep)
+            let standing = cx.b.ins().select(genuine, clear, keep);
+            let cu_birth =
+                cx.b.ins().icmp_imm_s(IntCC::NotEqual, cx.ctx.caught_up_birth_flag, 0);
+            let cu_on = cx.b.ins().band(genuine, cu_birth);
+            let cu = cx.b.ins().iconst(types::I64, CAUGHT_UP);
+            let zero = cx.b.ins().iconst(types::I64, 0);
+            let promote_cu = cx.b.ins().select(cu_on, cu, zero);
+            (standing, promote_cu)
         };
-        cx.env.slot = Some(SlotView { standing, mark: cx.env.mark() });
+        cx.env.slot = Some(SlotView { standing, promote_cu, mark: cx.env.mark() });
         let r = bind(cx, self.i).and_then(|bound| {
             emit_interrupt_check_every(cx.b, cx.env, cx.ctx, self.i)?;
             Ok((bound, body(cx)?))
@@ -798,7 +806,7 @@ impl Accs {
         let z = cx.b.ins().iconst(types::I64, 0);
         cx.b.def_var(taint, z);
         let stale = cx.b.declare_var(types::I64);
-        let st = cx.b.ins().iconst(types::I64, STALE);
+        let st = cx.b.ins().iconst(types::I64, STALE | CAUGHT_UP);
         cx.b.def_var(stale, st);
         Accs { taint, stale }
     }
@@ -812,12 +820,12 @@ impl Accs {
         self.fold_stale(cx, disc);
     }
 
-    /// Fold one slot's STALE bit alone: in a fold TAINT rides only the
-    /// acc carry, so an acc-ignoring callback recovers.
+    /// Fold one slot's `(STALE, not_genuine)` bits alone: in a fold TAINT
+    /// rides only the acc carry, so an acc-ignoring callback recovers.
     fn fold_stale(&self, cx: &mut BodyCx, disc: ClifValue) {
         let cur = cx.b.use_var(self.stale);
-        let sb = cx.b.ins().band_imm_u(disc, STALE);
-        let n = cx.b.ins().band(cur, sb);
+        let sn = stale_not_genuine(cx.b, disc);
+        let n = cx.b.ins().band(cur, sn);
         cx.b.def_var(self.stale, n);
     }
 }
@@ -872,9 +880,10 @@ impl SlotFlags {
     ) -> CompiledExpr {
         let t = cx.b.use_var(self.accs.taint);
         r.disc = cx.b.ins().bor(r.disc, t);
-        // the slots' fold says whether a slot fired
+        // the slots' fold says whether a slot fired and whether all firing
+        // slots were caught-up
         let slots_acc = cx.b.use_var(self.accs.stale);
-        let src_word = cx.b.ins().band_imm_u(src, FIRE_TEST);
+        let src_sn = stale_not_genuine(cx.b, src);
         let src_taint = cx.b.ins().band_imm_u(src, TAINT);
         // a non-bottom result moved with the source where it reads the
         // source's elements
@@ -883,15 +892,16 @@ impl SlotFlags {
             r.disc = cx.b.ins().bor(r.disc, src_moved);
         }
         let acc = if self.kind == LoopKind::Fold {
-            let rs = cx.b.ins().band_imm_u(r.disc, STALE);
-            cx.b.ins().band(rs, slots_acc)
+            let rsn = stale_not_genuine(cx.b, r.disc);
+            cx.b.ins().band(rsn, slots_acc)
         } else {
             slots_acc
         };
-        let fired_word = cx.b.ins().band_imm_u(acc, FIRE_TEST);
-        let stale = self.exact_stale(cx, fired_word, src_word, src_taint);
+        let (fires, stale) = self.exact_stale(cx, acc, src_sn, src_taint);
         let untainted = {
-            let d = cx.b.ins().band_imm_u(r.disc, !STALE);
+            let d = cx.b.ins().band_imm_u(r.disc, !(STALE | CAUGHT_UP));
+            let no_moved = cx.b.ins().band_imm_u(d, !MOVED);
+            let d = cx.b.ins().select(fires, no_moved, d);
             cx.b.ins().bor(d, stale)
         };
         // A bottom source returns its own tag verbatim (ignoring a Fold's
@@ -904,19 +914,19 @@ impl SlotFlags {
         r
     }
 
-    /// The exact firing rule's STALE and MOVED contribution: fires iff a
-    /// slot fired, or the source fired and resized or is empty (a
-    /// pass-through loop, filter or find: the source fired at all),
+    /// The exact firing rule's STALE, MOVED, and CAUGHT_UP contribution:
+    /// fires iff a slot fired, or the source fired and resized or is empty
+    /// (a pass-through loop, filter or find: the source fired at all),
     /// against the prev-length word (stored `len + 1`; 0 = no previous
     /// observation). A resize under a quiet source is a quiet result that
     /// moved.
     fn exact_stale(
         &self,
         cx: &mut BodyCx,
-        fired_word: ClifValue,
-        src_word: ClifValue,
+        acc: ClifValue,
+        src_sn: ClifValue,
         src_taint: ClifValue,
-    ) -> ClifValue {
+    ) -> (ClifValue, ClifValue) {
         let (len, addr) = (self.len, self.word);
         let stored = cx.b.ins().load(types::I64, MemFlagsData::trusted(), addr, 0);
         let lenp1 = cx.b.ins().iadd_imm_s(len, 1);
@@ -936,6 +946,8 @@ impl SlotFlags {
         let forgot = cx.b.ins().bor_imm_u(stored, FORGOT);
         let recorded = cx.b.ins().select(valid, lenp1, forgot);
         cx.b.ins().store(MemFlagsData::trusted(), recorded, addr, 0);
+        let fired_word = cx.b.ins().band_imm_u(acc, FIRE_TEST);
+        let src_word = cx.b.ins().band_imm_u(src_sn, FIRE_TEST);
         let slot_fired = cx.b.ins().icmp_imm_s(IntCC::Equal, fired_word, 0);
         let src_fired = cx.b.ins().icmp_imm_s(IntCC::Equal, src_word, 0);
         let empty = cx.b.ins().icmp_imm_s(IntCC::Equal, len, 0);
@@ -948,11 +960,15 @@ impl SlotFlags {
             src_counts
         };
         let fires = cx.b.ins().bor(src_counts, slot_fired);
+        let cu_const = cx.b.ins().iconst(types::I64, CAUGHT_UP);
+        let slot_ng = cx.b.ins().select(slot_fired, acc, cu_const);
+        let src_ng = cx.b.ins().select(src_counts, src_sn, cu_const);
+        let fire_cu = cx.b.ins().band(slot_ng, src_ng);
+        let fire_cu = cx.b.ins().band_imm_u(fire_cu, CAUGHT_UP);
         let quiet = cx.b.ins().iconst(types::I64, STALE);
         let moved = cx.b.ins().iconst(types::I64, STALE | MOVED);
         let quiet = cx.b.ins().select(resized, moved, quiet);
-        let zero = cx.b.ins().iconst(types::I64, 0);
-        cx.b.ins().select(fires, zero, quiet)
+        (fires, cx.b.ins().select(fires, fire_cu, quiet))
     }
 }
 

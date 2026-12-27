@@ -1745,17 +1745,27 @@ pub(crate) const CTX_WIRE_SLOTS: usize = 4;
 pub(crate) const CTX_BORN: i64 = 1;
 /// The context word's wake bit (slot 0).
 pub(crate) const CTX_WAKE: i64 = 2;
-/// Bit shift of the 62-bit invocation generation in slot 0.
-pub(crate) const CTX_GEN_SHIFT: i64 = 2;
-/// Mask of the 62-bit invocation generation.
-pub(crate) const CTX_GEN_MASK: u64 = (1u64 << 62) - 1;
+/// The context word's caught-up-birth bit (slot 0): born constants and
+/// standing promotions carry `Tag::CAUGHT_UP` instead of genuine `Tag::FIRED`.
+pub(crate) const CTX_CAUGHT_UP_BIRTH: i64 = 4;
+/// Bit shift of the 61-bit invocation generation in slot 0.
+pub(crate) const CTX_GEN_SHIFT: i64 = 3;
+/// Mask of the 61-bit invocation generation.
+pub(crate) const CTX_GEN_MASK: u64 = (1u64 << 61) - 1;
 
 /// The context word of a run, `born` or not, reading standing values
-/// stale or not (`wake`), carrying the kernel's invocation generation
+/// stale or not (`wake`), whether born constants carry `CAUGHT_UP`
+/// (`caught_up_birth`), carrying the kernel's invocation generation
 /// (`run_gen`, non-zero on every live run).
-pub(crate) fn ctx_word(born: bool, wake: bool, run_gen: u64) -> u64 {
+pub(crate) fn ctx_word(
+    born: bool,
+    wake: bool,
+    caught_up_birth: bool,
+    run_gen: u64,
+) -> u64 {
     (born as u64 * CTX_BORN as u64)
         | (wake as u64 * CTX_WAKE as u64)
+        | (caught_up_birth as u64 * CTX_CAUGHT_UP_BIRTH as u64)
         | ((run_gen & CTX_GEN_MASK) << CTX_GEN_SHIFT)
 }
 

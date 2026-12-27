@@ -256,7 +256,7 @@ pub(crate) fn delivered_view(event: &Event, tv: &TagValue) -> TagValue {
 /// step reads it stale: its value is a past event the graph already consumed.
 pub(crate) fn standing_view(event: &Event, tv: &TagValue) -> TagValue {
     let tag = if event.view == View::Birth && !tv.tag().is_bottom() {
-        Tag::CAUGHT_UP
+        Tag::FIRED.caught_up_if(event.caught_up_birth())
     } else {
         tv.tag().quiet()
     };
