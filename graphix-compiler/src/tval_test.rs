@@ -71,3 +71,33 @@ fn from_raw_canonicalizes_moved() {
         Tag::STALE_BOTTOM.moved_if(true)
     );
 }
+
+#[test]
+fn caught_up_rides_triggering_joins_until_genuine_fire() {
+    use Tag as T;
+    assert!(T::CAUGHT_UP.is_fired());
+    assert!(T::CAUGHT_UP.triggers());
+    assert!(T::CAUGHT_UP.is_caught_up());
+    assert!(!T::FIRED.is_caught_up());
+    assert!(!T::STALE.is_caught_up());
+    assert!(!T::MOVED.is_caught_up());
+    assert_eq!(T::CAUGHT_UP.join(T::STALE), T::CAUGHT_UP);
+    assert_eq!(T::STALE.join(T::CAUGHT_UP), T::CAUGHT_UP);
+    assert_eq!(T::CAUGHT_UP.join(T::MOVED), T::CAUGHT_UP);
+    assert_eq!(T::CAUGHT_UP.join(T::CAUGHT_UP), T::CAUGHT_UP);
+    assert_eq!(T::CAUGHT_UP.join(T::FIRED), T::FIRED);
+    assert_eq!(T::FIRED.join(T::CAUGHT_UP), T::FIRED);
+    assert_eq!(T::CAUGHT_UP.join(T::STALE_BOTTOM), T::FRESH_BOTTOM.caught_up_if(true));
+    assert_eq!(T::CAUGHT_UP.join(T::FRESH_BOTTOM), T::FRESH_BOTTOM);
+    assert_eq!(T::CAUGHT_UP.quiet(), T::STALE);
+    assert_eq!(T::STALE.caught_up_if(true), T::STALE);
+    assert_eq!(T::from_raw(T::STALE_BIT | T::CAUGHT_UP_BIT), T::STALE);
+    assert_eq!(
+        T::from_raw(T::STALE_BIT | T::TAINT_BIT | T::CAUGHT_UP_BIT),
+        T::STALE_BOTTOM
+    );
+    assert_eq!(T::from_raw(T::CAUGHT_UP_BIT | T::MOVED_BIT), T::CAUGHT_UP);
+    let mut tv = TagValue::caught_up(Value::from(7i64));
+    assert!(matches!(tv.view(), TagView::Fired(x) if x.tag().is_caught_up()));
+    assert_eq!(tv.ride().tag(), T::STALE);
+}

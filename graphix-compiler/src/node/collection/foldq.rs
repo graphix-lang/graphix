@@ -390,6 +390,14 @@ impl<C: MapCollection> Update for FoldQ<C> {
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         let woke = self.slept.take();
+        if woke && ctx.event.reborn() && !ctx.event.born() {
+            if !matches!(self.slots, FoldSlots::Empty) {
+                let mut old = std::mem::replace(&mut self.slots, FoldSlots::Empty);
+                old.delete(ctx);
+            }
+            self.current = C::default();
+            self.seen = SourceSeen::Absent;
+        }
         let has_elements = self.slots.len() > 0;
         let su = read_source::<C>(
             ctx,
@@ -410,6 +418,7 @@ impl<C: MapCollection> Update for FoldQ<C> {
                 if ctx.event.reborn() && !matches!(self.slots, FoldSlots::Empty) {
                     let mut old = std::mem::replace(&mut self.slots, FoldSlots::Empty);
                     old.delete(ctx);
+                    self.current = C::default();
                     self.seen = SourceSeen::Absent;
                 }
                 return self.resident.set_bottom_as(tag);
@@ -576,7 +585,7 @@ impl<C: MapCollection> Update for FoldQ<C> {
                 self.resident.set_bottom_as(prod)
             } else {
                 let tag = match prod.triggers() {
-                    true => Tag::FIRED,
+                    true => Tag::FIRED.caught_up_if(prod.is_caught_up()),
                     false => Tag::STALE.moved_if(prod.moved()),
                 };
                 self.resident.set(TagValue::tagged(acc.value_cloned(), tag))
@@ -692,7 +701,7 @@ impl<C: MapCollection> Update for FoldQ<C> {
             // back from bottom.
             Some(SlotState::Value(v)) => {
                 let tag = match prod.triggers() {
-                    true => Tag::FIRED,
+                    true => Tag::FIRED.caught_up_if(prod.is_caught_up()),
                     false => Tag::STALE.moved_if(prod.moved()),
                 };
                 let v = v.clone();

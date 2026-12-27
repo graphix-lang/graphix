@@ -1191,7 +1191,8 @@ impl Payments {
             && matches!(self.pending.front(), Some(Payment::Ready(_)))
             && let Some(Payment::Ready(value)) = self.pending.pop_front()
         {
-            answer = Some(TagValue::fired(value));
+            let tag = if trigger.is_fired() { trigger.tag() } else { Tag::FIRED };
+            answer = Some(TagValue::tagged(value, tag));
         }
         for payment in self.pending.iter().skip(self.sent) {
             let Payment::Ready(value) = payment else { break };
@@ -1381,15 +1382,23 @@ impl Update for Sample {
             }
         }
         let trigger = self.trigger.update(ctx);
-        let fired = trigger.is_fired();
+        let trig_tag = trigger.tag();
+        let fired = trig_tag.is_fired();
         let arg_tag = self.arg.update(ctx);
         let owed = match &mut self.banking {
             Banking::Strict => {
                 return match (fired, self.arg.value.as_ref(), self.arg.tag.is_bottom()) {
                     (true, Some(v), false) => {
-                        self.resident.set(TagValue::fired(v.clone()))
+                        let tag = if arg_tag.is_fired() {
+                            trig_tag.join(arg_tag)
+                        } else {
+                            trig_tag
+                        };
+                        self.resident.set(TagValue::tagged(v.clone(), tag))
                     }
-                    (true, _, _) => self.resident.set_bottom(true),
+                    (true, _, _) => self.resident.set_bottom_as(
+                        Tag::FRESH_BOTTOM.caught_up_if(trig_tag.is_caught_up()),
+                    ),
                     (false, _, _) => self.resident.ride(),
                 };
             }
@@ -1410,7 +1419,13 @@ impl Update for Sample {
         match live {
             Some(value) if *owed && (fired || arg_tag.triggers()) => {
                 *owed = false;
-                self.resident.set(TagValue::fired(value.clone()))
+                let tag = match (fired, arg_tag.is_fired()) {
+                    (true, true) => trig_tag.join(arg_tag),
+                    (true, false) => trig_tag,
+                    (false, true) => arg_tag,
+                    (false, false) => Tag::FIRED,
+                };
+                self.resident.set(TagValue::tagged(value.clone(), tag))
             }
             _ => self.resident.ride(),
         }

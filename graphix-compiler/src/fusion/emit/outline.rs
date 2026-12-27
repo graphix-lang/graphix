@@ -105,6 +105,7 @@ pub(super) fn emit_outlined(
     let ctx_word = CtxWord {
         born: cx.ctx.born_flag,
         wake: cx.ctx.wake_flag,
+        caught_up_birth: cx.ctx.caught_up_birth_flag,
         run_gen: cx.ctx.run_gen,
     }
     .encode(cx.b);
@@ -254,8 +255,12 @@ fn emit_chunk(
         words.define(&mut b, disc, payload);
         env.bind(l.name.clone(), words, l.kind, l.bind_id);
     }
-    let CtxWord { born: born_flag, wake: wake_flag, run_gen } =
-        CtxWord::decode(&mut b, ctx_word);
+    let CtxWord {
+        born: born_flag,
+        wake: wake_flag,
+        caught_up_birth: caught_up_birth_flag,
+        run_gen,
+    } = CtxWord::decode(&mut b, ctx_word);
     let tail_scrut_stale_acc = b.declare_var(types::I64);
     let none = b.ins().iconst(types::I64, CONSUMED_NONE);
     b.def_var(tail_scrut_stale_acc, none);
@@ -279,6 +284,7 @@ fn emit_chunk(
         },
         born_flag,
         wake_flag,
+        caught_up_birth_flag,
         run_gen,
         claims: p.claims,
         state: continued(&p.state, state),

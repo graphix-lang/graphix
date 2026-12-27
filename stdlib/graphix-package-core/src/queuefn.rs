@@ -249,6 +249,7 @@ struct WrapperApply {
     /// binding per argument of this site's (`from[i]` feeds the `i`th).
     call: genn::Callback,
     arg_state: SmallVec<[ArgState; 4]>,
+    reborn: bool,
     typ: TypArc<FnType>,
     out: Resident,
 }
@@ -265,9 +266,10 @@ impl Apply for WrapperApply {
         // before lands; at a wake the credit banked while it slept pays its
         // calls, and a call it makes meanwhile queues behind them
         let cycle = ctx.rt.cycle();
+        let reborn = std::mem::take(&mut self.reborn);
         let mut landed = false;
         for (i, b) in self.call.args().iter().enumerate() {
-            if ctx.event.variables.contains_key(b) {
+            if ctx.event.variables.get(b).is_some_and(|tv| tv.is_fired()) {
                 landed = true;
                 self.arg_state[i] = ArgState::Present;
             }
@@ -283,7 +285,7 @@ impl Apply for WrapperApply {
         };
         write_count(ctx, count_write);
         release(ctx, released);
-        let mut delta: LPooled<Vec<(usize, BindId, Value)>> = LPooled::take();
+        let mut delta: LPooled<Vec<(usize, BindId, TagValue)>> = LPooled::take();
         let mut standing: LPooled<Vec<(usize, BindId, TagValue)>> = LPooled::take();
         let mut tags: LPooled<Vec<Tag>> = LPooled::take();
         for (i, n) in from.iter_mut().enumerate() {
@@ -292,7 +294,7 @@ impl Apply for WrapperApply {
             tags.push(tag);
             if let Some(&bid) = self.call.args().get(i) {
                 if let Some(v) = seam_tick(tv) {
-                    delta.push((i, bid, v.value_cloned()));
+                    delta.push((i, bid, v.clone()));
                 } else if let Some(v) = seam_value(tv) {
                     standing.push((i, bid, TagValue::tagged(v.value_cloned(), tag)));
                 }
@@ -310,7 +312,7 @@ impl Apply for WrapperApply {
                 s.has_in_flight(self.site) || s.queue.iter().any(|e| e.site == self.site)
             };
             for (i, bid, tv) in standing.drain(..) {
-                if ctx.event.variables.contains_key(&bid) {
+                if ctx.event.variables.get(&bid).is_some_and(|tv| tv.is_fired()) {
                     continue;
                 }
                 match self.arg_state[i] {
@@ -326,12 +328,6 @@ impl Apply for WrapperApply {
             }
         }
         if !delta.is_empty() {
-            let mut updates: LPooled<Vec<(BindId, Value)>> = LPooled::take();
-            let mut indices: LPooled<Vec<usize>> = LPooled::take();
-            for (i, bid, v) in delta.drain(..) {
-                indices.push(i);
-                updates.push((bid, v));
-            }
             let mut s = self.state.lock();
             let paid = s.pop_count > 0;
             if paid {
@@ -341,6 +337,12 @@ impl Apply for WrapperApply {
                 // a release landing in these binds this cycle goes first, and
                 // this call lands next cycle
                 if landed {
+                    let mut updates: LPooled<Vec<(BindId, Value)>> = LPooled::take();
+                    let mut indices: LPooled<Vec<usize>> = LPooled::take();
+                    for (i, bid, tv) in delta.drain(..) {
+                        indices.push(i);
+                        updates.push((bid, tv.value_cloned()));
+                    }
                     let entry = QueueEntry {
                         site: self.site,
                         updates,
@@ -357,18 +359,18 @@ impl Apply for WrapperApply {
                     release(ctx, Some(to_send));
                 } else {
                     drop(s);
-                    for i in indices.drain(..) {
+                    for (i, bid, tv) in delta.drain(..) {
                         self.arg_state[i] = ArgState::Present;
-                    }
-                    for (bid, v) in updates.drain(..) {
-                        ctx.deliver(bid, TagValue::fired(v), Notify::Walk);
+                        ctx.deliver(bid, tv, Notify::Walk);
                     }
                 }
             } else {
-                for i in indices.drain(..) {
+                let mut updates: LPooled<Vec<(BindId, Value)>> = LPooled::take();
+                for (i, bid, tv) in delta.drain(..) {
                     if self.arg_state[i] == ArgState::Unset {
                         self.arg_state[i] = ArgState::Queued;
                     }
+                    updates.push((bid, tv.value_cloned()));
                 }
                 s.queue.push_back(QueueEntry {
                     site: self.site,
@@ -381,10 +383,20 @@ impl Apply for WrapperApply {
                 write_count(ctx, w);
             }
         }
+        if reborn {
+            for &id in self.call.args() {
+                if !ctx.event.variables.contains_key(&id) {
+                    ctx.stand(
+                        id,
+                        TagValue::tagged(Value::Null, Tag::STALE_BOTTOM.moved_if(true)),
+                    );
+                }
+            }
+        }
         let tv = self.call.update(ctx);
         let tag = tv.tag();
         match tv.view() {
-            TagView::Fired(v) => self.out.set(TagValue::fired(v.value_cloned())),
+            TagView::Fired(v) => self.out.set(v.clone()),
             _ if bottom.is_some() => self.out.ride_or(bottom),
             TagView::Stale(v) if v.tag().moved() => {
                 self.out.set(TagValue::tagged(v.value_cloned(), Tag::MOVED))
@@ -432,13 +444,11 @@ impl Apply for WrapperApply {
         self.forget(ctx);
         for &id in self.call.args() {
             ctx.rt.store_release(&id);
-            ctx.stand(
-                id,
-                TagValue::tagged(Value::Null, Tag::STALE_BOTTOM.moved_if(true)),
-            );
+            ctx.event.variables.remove(&id);
         }
         self.arg_state.fill(ArgState::Unset);
         self.out.clear();
+        self.reborn = true;
     }
 }
 
@@ -698,20 +708,24 @@ impl Apply for QueueFn {
         self.maybe_write_count(ctx);
         if ctx.event.view == View::Birth {
             match &self.lambda {
-                Some(v) if !f_tag.is_bottom() => self.out.set(TagValue::fired(v.clone())),
+                Some(v) if !f_tag.is_bottom() => {
+                    let tag = Tag::FIRED.caught_up_if(
+                        f_tag.is_caught_up()
+                            || (!f_tag.triggers() && ctx.event.caught_up_birth()),
+                    );
+                    self.out.set(TagValue::tagged(v.clone(), tag))
+                }
                 _ => self.out.ride(),
             }
         } else if ctx.event.reborn() {
             match &self.lambda {
                 Some(v) if !f_tag.is_bottom() => {
-                    let tag = if f_tag.triggers() { Tag::FIRED } else { f_tag };
-                    self.out.set(TagValue::tagged(v.clone(), tag))
+                    self.out.set(TagValue::tagged(v.clone(), f_tag))
                 }
                 _ => self.out.ride(),
             }
         } else if let Some(v) = new_lambda {
-            let tag = if f_tag.triggers() { Tag::FIRED } else { f_tag };
-            self.out.set(TagValue::tagged(v, tag))
+            self.out.set(TagValue::tagged(v, f_tag))
         } else {
             self.out.ride()
         }
@@ -786,6 +800,7 @@ fn build_wrapper_apply(
         state,
         call,
         arg_state,
+        reborn: false,
         typ: ftyp,
         out: Resident::phantom(),
     }))

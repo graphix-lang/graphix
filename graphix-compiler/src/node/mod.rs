@@ -242,7 +242,7 @@ pub(crate) fn delivered_view(event: &Event, tv: &TagValue) -> TagValue {
     let mut tv = tv.clone();
     if event.view == View::Birth && (!tag.triggers() || tag.moved()) {
         let next = match (tag.is_bottom(), tag.triggers()) {
-            (false, _) => tag.fresh(),
+            (false, _) => tag.fresh().caught_up_if(event.caught_up_birth()),
             (true, true) => Tag::FRESH_BOTTOM,
             (true, false) => Tag::STALE_BOTTOM,
         };
@@ -251,12 +251,12 @@ pub(crate) fn delivered_view(event: &Event, tv: &TagValue) -> TagValue {
     tv
 }
 
-/// A standing entry as a reader sees it: fresh at a birth only (standing
-/// bottoms stay stale, as an absent phantom does). A wake or a step reads
-/// it stale: its value is a past event the graph already consumed.
+/// A standing entry as a reader sees it: fresh (caught-up) at a birth only
+/// (standing bottoms stay stale, as an absent phantom does). A wake or a
+/// step reads it stale: its value is a past event the graph already consumed.
 pub(crate) fn standing_view(event: &Event, tv: &TagValue) -> TagValue {
     let tag = if event.view == View::Birth && !tv.tag().is_bottom() {
-        tv.tag().fresh()
+        Tag::FIRED.caught_up_if(event.caught_up_birth())
     } else {
         tv.tag().quiet()
     };
@@ -986,10 +986,13 @@ pub(crate) fn produce_constant<'a>(
     resident: &'a mut TagValue,
     value: impl FnOnce() -> Value,
 ) -> &'a TagValue {
-    // a constant fires where it is born; off a birth, a resume included,
-    // it stands stale with its value, as a kernel's does
+    // a constant fires where it is born (marked caught-up under `View::Step`
+    // so step-born constants do not look like genuine events to `await`);
+    // off a birth, a resume included, it stands stale with its value, as a
+    // kernel's does
     if event.born() {
-        resident.set(TagValue::fired(value()))
+        let tag = Tag::FIRED.caught_up_if(event.caught_up_birth());
+        resident.set(TagValue::tagged(value(), tag))
     } else if resident.is_bottom() {
         resident.set(TagValue::stale(value()))
     } else {

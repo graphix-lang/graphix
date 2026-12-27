@@ -1999,3 +1999,250 @@ run!(
     prints("[[[[i64:1, i64:1], i64:2], [[i64:1, i64:1], i64:2], [[i64:1, i64:1], i64:2]], [i64:11, i64:21, i64:31]]");
     FuseExpect::Jit
 );
+
+// `MapQ` (array/map) and `FoldQ` with element-ignoring callbacks over a
+// late-arriving collection answer in every run of a seq step.
+run!(
+    rev1227_29_second_run_collection_element_ignoring_callback,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 70 => n + 1, _ => never() };
+    let go = select step { 3 => 1, 23 => 2, 43 => 3, _ => never() };
+    let fetch = |x: i64| -> Array<string> { let mut a = never(); a <- ["row [x]", "row [x + 1]"]; a };
+    let fetch_map = |x: i64| -> Map<string, i64> { let mut a = never(); a <- {"a" => x, "b" => x + 1}; a };
+    let save = |x: Array<Any>| -> i64 { let mut a = never(); a <- array::len(x); a };
+    let name = "none";
+    let a = |x: i64| select fetch(x) { rows => save(array::map(rows, |_| {name: &name, on: false})) };
+    let b = |x: i64| select fetch(x) { rows => save(array::map(rows, |_| false)) };
+    let c = |x: i64| select fetch(x) { rows => { let n = array::fold(rows, 0, |n, _| { let mut one = 1; n + one }); save([n, n]) } };
+    let d = |x: i64| select fetch_map(x) { m => save([map::len(map::map(m, |_| false))]) };
+    let ra_v = seq go { let r = a(go); (go, r) };
+    let rb_v = seq go { let r = b(go); (go, r) };
+    let rc_v = seq go { let r = c(go); (go, r) };
+    let rd_v = seq go { let r = d(go); (go, r) };
+    let mut ra = []; ra <- ra_v ~ array::push(ra, ra_v);
+    let mut rb = []; rb <- rb_v ~ array::push(rb, rb_v);
+    let mut rc = []; rc <- rc_v ~ array::push(rc, rc_v);
+    let mut rd = []; rd <- rd_v ~ array::push(rd, rd_v);
+    select step { 69 => (ra, rb, rc, rd), _ => never() }
+}"#,
+    prints("[[[i64:1, i64:2], [i64:2, i64:2], [i64:3, i64:2]], [[i64:1, i64:2], [i64:2, i64:2], [i64:3, i64:2]], [[i64:1, i64:2], [i64:2, i64:2], [i64:3, i64:2]], [[i64:1, i64:1], [i64:2, i64:1], [i64:3, i64:1]]]");
+    FuseExpect::Jit
+);
+
+// The first release of a `queuefn` in each run of a seq step runs in the birth
+// cycle so calls on captured arguments in guards and arms fire in every run.
+run!(
+    rev1227_30_second_run_queuefn_captured_arg,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 70 => n + 1, _ => never() };
+    let go = select step { 3 => 1, 23 => 2, 43 => 3, _ => never() };
+    let slow = |x: i64| { let mut a = never(); a <- x; a };
+    let a = |x: i64| {
+        let mut done = 0;
+        let get = queuefn(#clock: done, |y: i64| { done <- y ~ y; select y { n if slow(x) > 0 => 10, _ => 0 } });
+        get(x)
+    };
+    let b = |x: i64| {
+        let mut done = 0;
+        let get = queuefn(#clock: done, |y: i64| { done <- y ~ y; select y { n if slow(x) > 0 => n, _ => 0 } });
+        get(x)
+    };
+    let c = |x: i64| {
+        let mut done = 0;
+        let get = queuefn(#clock: done, |y: i64| { done <- y ~ y; select y { 0 => 0, _ => slow(x) } });
+        get(x)
+    };
+    let ra_v = seq go { let r = a(go); (go, r) };
+    let rb_v = seq go { let r = b(go); (go, r) };
+    let rc_v = seq go { let r = c(go); (go, r) };
+    let mut ra = []; ra <- ra_v ~ array::push(ra, ra_v);
+    let mut rb = []; rb <- rb_v ~ array::push(rb, rb_v);
+    let mut rc = []; rc <- rc_v ~ array::push(rc, rc_v);
+    select step { 69 => (ra, rb, rc), _ => never() }
+}"#,
+    prints("[[[i64:1, i64:10], [i64:2, i64:10], [i64:3, i64:10]], [[i64:1, i64:1], [i64:2, i64:2], [i64:3, i64:3]], [[i64:1, i64:1], [i64:2, i64:2], [i64:3, i64:3]]]");
+    FuseExpect::Jit
+);
+
+// `await` ignores catch-up deliveries carried through pattern binds, `let`s,
+// parameters, `filter`, and fused arithmetic, while taking genuine fires.
+run!(
+    rev1227_31_await_derived_stream_ignores_caught_up,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 45 => n + 1, _ => never() };
+    let go = select step { 3 => 1, 15 => 2, 27 => 3, _ => never() };
+    let pat_r = {
+        let mut req = 0; let mut wire = 0; wire <- req; let rep = wire * 10;
+        let ask = |n: i64| select rep { m => seq n { req <- n; let r = await(m); r } };
+        seq go { let x = ask(go); (go, x) }
+    };
+    let let_r = {
+        let mut req = 0; let mut wire = 0; wire <- req; let rep = wire * 10;
+        let ask = |n: i64| { let y = rep; seq n { req <- n; let r = await(y); r } };
+        seq go { let x = ask(go); (go, x) }
+    };
+    let param_r = {
+        let mut req = 0; let mut wire = 0; wire <- req; let rep = wire * 10;
+        let ask = |n: i64, replies: i64| seq n { req <- n; let r = await(replies); r };
+        seq go { let x = ask(go, live(rep)); (go, x) }
+    };
+    let filter_r = {
+        let mut req = 0; let mut wire = 0; wire <- req; let rep = wire * 10;
+        let ask = |n: i64| { let good = filter(rep, |v| v >= 0); seq n { req <- n; let r = await(good); r } };
+        seq go { let x = ask(go); (go, x) }
+    };
+    let fused_r = {
+        let mut req = 0; let mut wire = 0; wire <- req; let rep = wire * 10;
+        let ask = |n: i64| { let y = rep + 1; seq n { req <- n; let r = await(y); r } };
+        seq go { let x = ask(go); (go, x) }
+    };
+    let genuine_r = {
+        let mut req = 0; let mut wire = 0; wire <- req; let rep = wire * 10;
+        let ask = |n: i64| { let y = n + rep; seq n { req <- n; let r = await(y); r } };
+        seq go { let x = ask(go); (go, x) }
+    };
+    let mut r1 = []; r1 <- pat_r ~ array::push(r1, pat_r);
+    let mut r2 = []; r2 <- let_r ~ array::push(r2, let_r);
+    let mut r3 = []; r3 <- param_r ~ array::push(r3, param_r);
+    let mut r4 = []; r4 <- filter_r ~ array::push(r4, filter_r);
+    let mut r5 = []; r5 <- fused_r ~ array::push(r5, fused_r);
+    let mut r6 = []; r6 <- genuine_r ~ array::push(r6, genuine_r);
+    select step { 44 => (r1, r2, r3, r4, r5, r6), _ => never() }
+}"#,
+    prints("[[[i64:1, i64:10], [i64:2, i64:20], [i64:3, i64:30]], [[i64:1, i64:10], [i64:2, i64:20], [i64:3, i64:30]], [[i64:1, i64:10], [i64:2, i64:20], [i64:3, i64:30]], [[i64:1, i64:10], [i64:2, i64:20], [i64:3, i64:30]], [[i64:1, i64:11], [i64:2, i64:21], [i64:3, i64:31]], [[i64:1, i64:1], [i64:2, i64:12], [i64:3, i64:23]]]");
+    FuseExpect::Jit
+);
+
+// `CAUGHT_UP` propagates through fused select/block/constant/fastcall paths,
+// `ByRef`/`Deref`/place references, `TargetWatch` ref equality, and 0-arg
+// stateless builtins at step birth with JIT == interpreter parity.
+run!(
+    rev1227_31_await_caught_up_fusion_refs_and_nullary,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 45 => n + 1, _ => never() };
+    let go = select step { 3 => 1, 15 => 2, 27 => 3, _ => never() };
+    let fused_sel_r = {
+        let mut req = 0; let mut wire = 0; wire <- req; let rep = wire * 10;
+        let flag = true;
+        let ask = |n: i64| {
+            let y = select flag { true => rep, false => n };
+            seq n { req <- n; let r = await(y); r }
+        };
+        seq go { let x = ask(go); (go, x) }
+    };
+    let fused_dead_r = {
+        let mut req = 0; let mut wire = 0; wire <- req; let rep = wire * 10;
+        let ask = |n: i64| {
+            let y = { let _ = n; rep };
+            seq n { req <- n; let r = await(y); r }
+        };
+        seq go { let x = ask(go); (go, x) }
+    };
+    let fused_const_r = {
+        let mut req = 0; let mut wire = 0; wire <- req; let rep = wire * 10;
+        let flag = wire == 0;
+        let ask = |n: i64| {
+            let y = select flag { true => 999, false => rep + n * 0 };
+            seq n { req <- n; let r = await(y); r }
+        };
+        seq go { let x = ask(go); (go, x) }
+    };
+    let fused_fast_r = {
+        let mut req = 0; let mut wire = 0; wire <- req; let rep = wire * 10;
+        let ask = |n: i64| {
+            let y = str::concat("r", "[rep]");
+            seq n { req <- n; let r = await(y); r }
+        };
+        seq go { let x = ask(go); (go, x) }
+    };
+    let ref_r = {
+        let mut req = 0; let mut wire = 0; wire <- req; let rep = wire * 10;
+        let r = &rep;
+        let ask = |n: i64| {
+            let y = *r;
+            seq n { req <- n; let got = await(y); got }
+        };
+        seq go { let x = ask(go); (go, x) }
+    };
+    let place_out_r = {
+        let arr = [0, 10, 20, 30];
+        let mut req = 0;
+        let mut wire = 0;
+        wire <- any(req, select step { 10 | 22 => 0, _ => never() });
+        let r1 = &arr[wire];
+        let ask = |n: i64| {
+            let y = *r1;
+            seq n { req <- n; let got = await(y); got }
+        };
+        seq go { let x = ask(go); (go, x) }
+    };
+    let place_in_r = {
+        let arr = [0, 10, 20, 30];
+        let mut req = 0; let mut wire = 0; wire <- req;
+        let ask = |n: i64| {
+            let p = &arr[wire];
+            let y = *p;
+            seq n { req <- n; let got = await(y); got }
+        };
+        seq go { let x = ask(go); (go, x) }
+    };
+    let ref_eq_r = {
+        let arr = [0, 10, 20, 30];
+        let mut req = 0;
+        let mut wire = 0;
+        wire <- any(req, select step { 10 | 22 => 0, _ => never() });
+        let r1 = &arr[wire];
+        let r2 = &arr[2];
+        let ask = |n: i64| {
+            let y = r1 == r2;
+            seq n { req <- n; let got = await(y); got }
+        };
+        seq go { let x = ask(go); (go, x) }
+    };
+    let nullary_r = {
+        let mut req = 0; let mut wire = 0; wire <- req; let rep = wire * 10;
+        let ask = |n: i64| {
+            let y = (sys::args(), rep);
+            seq n { req <- n; let (_, r) = await(y); r }
+        };
+        seq go { let x = ask(go); (go, x) }
+    };
+    let mut a1 = []; a1 <- fused_sel_r ~ array::push(a1, fused_sel_r);
+    let mut a2 = []; a2 <- fused_dead_r ~ array::push(a2, fused_dead_r);
+    let mut a3 = []; a3 <- fused_const_r ~ array::push(a3, fused_const_r);
+    let mut a4 = []; a4 <- fused_fast_r ~ array::push(a4, fused_fast_r);
+    let mut a5 = []; a5 <- ref_r ~ array::push(a5, ref_r);
+    let mut a6 = []; a6 <- place_out_r ~ array::push(a6, place_out_r);
+    let mut a7 = []; a7 <- place_in_r ~ array::push(a7, place_in_r);
+    let mut a8 = []; a8 <- ref_eq_r ~ array::push(a8, ref_eq_r);
+    let mut a9 = []; a9 <- nullary_r ~ array::push(a9, nullary_r);
+    select step { 44 => (a1, a2, a3, a4, a5, a6, a7, a8, a9), _ => never() }
+}"#,
+    prints(r#"[[[i64:1, i64:10], [i64:2, i64:20], [i64:3, i64:30]], [[i64:1, i64:10], [i64:2, i64:20], [i64:3, i64:30]], [[i64:1, i64:10], [i64:2, i64:10], [i64:3, i64:20]], [[i64:1, "r10"], [i64:2, "r20"], [i64:3, "r30"]], [[i64:1, i64:10], [i64:2, i64:20], [i64:3, i64:30]], [[i64:1, i64:10], [i64:2, i64:20], [i64:3, i64:30]], [[i64:1, i64:10], [i64:2, i64:20], [i64:3, i64:30]], [[i64:1, false], [i64:2, true], [i64:3, false]], [[i64:1, i64:10], [i64:2, i64:20], [i64:3, i64:30]]]"#);
+    FuseExpect::Jit
+);
+
+// Each arm and guard of a step's select keeps its own `live` pending bits, so
+// another arm reading a change does not hide it from an arm or guard that wakes.
+run!(
+    rev1227_34_live_level_after_other_arm,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 40 => n + 1, _ => never() };
+    let go = select step { 3 => 1, _ => never() };
+    let mut phase = 0; phase <- select step { 9 => 1, 19 => 0, _ => never() };
+    let mut conn = 0; conn <- select step { 14 => 1, _ => never() };
+    let a = seq go { select live(phase) { 0 => select live(conn) { 1 => "up", _ => never() }, _ => { let _ = live(conn); never() } } };
+    let b = seq go { select live(phase) { 0 => select live(conn) { 1 => "up", _ => never() }, _ => never() } };
+    let c = seq go { select live(phase) { 0 if live(conn) == 1 => "up", 0 => never(), _ => { let _ = live(conn); never() } } };
+    let d = seq go { select live(phase) { 0 if select live(conn) { 1 => true, _ => false } => "up", 0 => never(), _ => { let _ = live(conn); never() } } };
+    let e = seq go { select live(phase) { 0 => filter(uniq(live(conn)), |v| v == 1), _ => { let _ = live(conn); never() } } };
+    select step { 39 => (a, b, c, d, e), _ => never() }
+}"#,
+    prints(r#"["up", "up", "up", "up", i64:1]"#);
+    FuseExpect::Jit
+);

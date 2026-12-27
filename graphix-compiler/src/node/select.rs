@@ -191,10 +191,10 @@ impl LazyArmFacts {
 struct EmissionPlanes {
     /// A consulted guard's production fired.
     guard_fire: bool,
-    /// A non-bottom fire was consumed.
-    sound: bool,
-    /// Any consumed input fired, bottom or not.
-    anyfire: bool,
+    /// Joined tag of sound (non-bottom) triggering consumed inputs.
+    sound_tag: Option<Tag>,
+    /// Joined tag of any triggering consumed inputs, bottom or not.
+    fire_tag: Option<Tag>,
     /// A consulted guard's current channel is bottom.
     consulted_bottom: bool,
     /// A consumed input moved at a wake ([`Tag::moved`]).
@@ -206,8 +206,8 @@ impl EmissionPlanes {
     fn new(guard_tags: &[(usize, Tag)], arg_prod: Tag, mask: &ArmMask) -> Self {
         let mut planes = EmissionPlanes {
             guard_fire: false,
-            sound: arg_prod.triggers(),
-            anyfire: arg_prod.triggers(),
+            sound_tag: arg_prod.triggers().then_some(arg_prod),
+            fire_tag: arg_prod.triggers().then_some(arg_prod),
             consulted_bottom: false,
             moved: arg_prod.moved(),
         };
@@ -215,8 +215,16 @@ impl EmissionPlanes {
         for t in consulted.map(|(_, t)| *t) {
             if t.triggers() {
                 planes.guard_fire = true;
-                planes.anyfire = true;
-                planes.sound |= !t.is_bottom();
+                planes.fire_tag = Some(match planes.fire_tag {
+                    None => t,
+                    Some(p) => p.join(t),
+                });
+                if !t.is_bottom() {
+                    planes.sound_tag = Some(match planes.sound_tag {
+                        None => t,
+                        Some(p) => p.join(t),
+                    });
+                }
             }
             planes.consulted_bottom |= t.is_bottom();
             planes.moved |= t.moved();
@@ -230,8 +238,8 @@ impl EmissionPlanes {
     fn call(arg_prod: Tag) -> Self {
         EmissionPlanes {
             guard_fire: false,
-            sound: false,
-            anyfire: false,
+            sound_tag: None,
+            fire_tag: None,
             consulted_bottom: false,
             moved: arg_prod.triggers() || arg_prod.moved(),
         }
@@ -243,11 +251,23 @@ impl EmissionPlanes {
     /// moved when the arm or a consumed input did.
     fn emit(&self, t: Tag, v: Option<Value>) -> TagValue {
         let moved = t.moved() || self.moved;
+        let caught_up = |a: Option<Tag>, b: Option<Tag>| match (a, b) {
+            (Some(a), Some(b)) => a.is_caught_up() && b.is_caught_up(),
+            (Some(a), None) => a.is_caught_up(),
+            (None, Some(b)) => b.is_caught_up(),
+            (None, None) => false,
+        };
         match v {
-            Some(v) if t.is_fired() || self.sound => TagValue::fired(v),
+            Some(v) if t.is_fired() || self.sound_tag.is_some() => {
+                let tag = Tag::FIRED
+                    .caught_up_if(caught_up(t.is_fired().then_some(t), self.sound_tag));
+                TagValue::tagged(v, tag)
+            }
             Some(v) => TagValue::tagged(v, Tag::STALE.moved_if(moved)),
-            None if t.triggers() || self.sound => {
-                TagValue::tagged(Value::Null, Tag::FRESH_BOTTOM)
+            None if t.triggers() || self.sound_tag.is_some() => {
+                let tag = Tag::FRESH_BOTTOM
+                    .caught_up_if(caught_up(t.triggers().then_some(t), self.sound_tag));
+                TagValue::tagged(Value::Null, tag)
             }
             None => TagValue::tagged(Value::Null, Tag::STALE_BOTTOM.moved_if(moved)),
         }
@@ -1125,22 +1145,6 @@ impl Update for Select {
                         let ran = guard_ran.get(i);
                         guard_ran.set(i);
                         let guard_reentry = guard_entered.replace(i);
-                        // CR claude for claude: [bug/high] The second run of a `seq`
-                        // step also hangs when the function it calls has a `queuefn`
-                        // whose callback makes a call on a captured argument in a guard
-                        // or an arm: `queuefn(#clock: done, |y| { done <- y ~ y; select
-                        // y { n if slow(x) > 0 => n, _ => 0 } })`. b30e3195f answers
-                        // every run for a guard, and gives the first run's answer again
-                        // for an arm, which was D94's item 2. In the first run the
-                        // callback is built when the queue releases the call, so
-                        // everything it reads fires. In the second it already exists
-                        // and `x` has already fired: the guard or arm is cleared as a
-                        // rebirth and nothing makes the call. By D94 1(a) the first
-                        // release in each run should be a birth, as it is in the first
-                        // run. The cause is from reading; I have not tried a fix.
-                        // probe:
-                        // design/review-2026-12-26/repro/rev1227-30-second-run-hangs-queuefn.gx
-                        // (rev1227-30)
                         let guard_reborn = guard_owes_rebirth.take(i);
                         let held = ran && steady;
                         let saved = pat.bind_tentative(ctx, v, arg_prod, held);
@@ -1219,9 +1223,9 @@ impl Update for Select {
                 if let Some(j) = selected.take().or(held) {
                     deselect(ctx, tracked, j, &mut arms[j], sleep_on_deselect.get(j));
                 }
-                let tag = match planes.anyfire {
-                    true => Tag::FRESH_BOTTOM,
-                    false => Tag::STALE_BOTTOM.moved_if(planes.moved),
+                let tag = match planes.fire_tag {
+                    Some(f) => Tag::FRESH_BOTTOM.caught_up_if(f.is_caught_up()),
+                    None => Tag::STALE_BOTTOM.moved_if(planes.moved),
                 };
                 return resident.set_bottom_as(tag);
             }

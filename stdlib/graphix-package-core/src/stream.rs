@@ -5,7 +5,7 @@ use crate::{
 use anyhow::{Result, bail};
 use arcstr::literal;
 use graphix_compiler::{
-    Apply, BindId, BuiltIn, CompileCtx, ExecCtx, Node, Refs, Scope, TagValue,
+    Apply, BindId, BuiltIn, CompileCtx, ExecCtx, Node, Refs, Scope, Tag, TagValue,
     effects::Effect,
     err,
     expr::ExprId,
@@ -70,7 +70,7 @@ impl Apply for FilterErr {
         }
         match seam_tick(x) {
             Some(tv) if tv.with_value(|v| matches!(v, Value::Error(_))) => {
-                self.out.set(TagValue::fired(tv.value_cloned()))
+                self.out.set(tv.clone())
             }
             _ => self.out.ride(),
         }
@@ -142,7 +142,7 @@ impl Apply for Once {
         match seam_tick(x) {
             Some(tv) => {
                 self.val = true;
-                self.out.set(TagValue::fired(tv.value_cloned()))
+                self.out.set(tv.clone())
             }
             None => self.out.ride(),
         }
@@ -258,7 +258,7 @@ impl<const TAKE: bool> Apply for Counted<TAKE> {
             }
             // take passes while its count runs; skip once it has run out,
             // or when it has none
-            (counting == TAKE).then(|| TagValue::fired(tv.value_cloned()))
+            (counting == TAKE).then(|| tv.clone())
         });
         match res {
             Some(tv) => self.out.set(tv),
@@ -362,7 +362,10 @@ impl Apply for Filter {
             return bottom;
         }
         let res = seam_tick(pred).and_then(|b| match b.value_cloned() {
-            Value::Bool(true) => self.pending.clone().map(|v| TagValue::fired(v)),
+            Value::Bool(true) => self.pending.clone().map(|v| {
+                let tag = if x_tag.triggers() { x_tag.join(b.tag()) } else { b.tag() };
+                TagValue::tagged(v, tag)
+            }),
             _ => None,
         });
         match res {
@@ -594,21 +597,25 @@ impl Apply for Hold {
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         use crate::sig::core_hold::index as a;
-        let mut ticked = false;
-        if seam_tick(from[a::clock].update(ctx)).is_some() {
+        let mut tick_tag: Option<Tag> = None;
+        if let Some(tv) = seam_tick(from[a::clock].update(ctx)) {
             self.triggered += 1;
-            ticked = true;
+            tick_tag = Some(tv.tag());
         }
         if let Some(tv) = seam_tick(from[a::v].update(ctx)) {
             self.current = Some(tv.value_cloned());
-            ticked = true;
+            let t = tv.tag();
+            tick_tag = Some(match tick_tag {
+                None => t,
+                Some(prev) => prev.join(t),
+            });
         }
         if self.triggered > 0
-            && ticked
+            && let Some(tag) = tick_tag
             && let Some(v) = self.current.take()
         {
             self.triggered -= 1;
-            self.out.set(TagValue::fired(v))
+            self.out.set(TagValue::tagged(v, tag))
         } else {
             self.out.ride()
         }
@@ -870,9 +877,9 @@ impl Apply for Throttle {
             };
         }
         macro_rules! emit {
-            () => {{
+            ($tag:expr) => {{
                 match self.last_v.clone() {
-                    Some(v) => return self.out.set(TagValue::fired(v)),
+                    Some(v) => return self.out.set(TagValue::tagged(v, $tag)),
                     None => ride!(),
                 }
             }};
@@ -880,11 +887,11 @@ impl Apply for Throttle {
         // emit now if the wait since `last` has passed, else hold the
         // value for a timer
         macro_rules! maybe_schedule {
-            ($last:expr) => {{
+            ($last:expr, $tag:expr) => {{
                 let (last, now) = ($last, Instant::now());
                 if now - last >= self.wait {
                     self.run = Run::Open { last: now };
-                    emit!()
+                    emit!($tag)
                 } else {
                     let tid = BindId::new();
                     ctx.ref_var(tid, self.top_id);
@@ -898,7 +905,7 @@ impl Apply for Throttle {
             self.wait = d;
             if let Run::Pending { last, tid } = self.run {
                 ctx.release_var(tid, self.top_id);
-                maybe_schedule!(last)
+                maybe_schedule!(last, Tag::FIRED)
             }
         }
         if let Run::Held { last } = self.run {
@@ -916,9 +923,9 @@ impl Apply for Throttle {
             match self.run {
                 Run::Idle => {
                     self.run = Run::Open { last: Instant::now() };
-                    emit!()
+                    emit!(x_tag)
                 }
-                Run::Open { last } => maybe_schedule!(last),
+                Run::Open { last } => maybe_schedule!(last, x_tag),
                 Run::Pending { .. } | Run::Held { .. } => (),
             }
         }
@@ -927,7 +934,7 @@ impl Apply for Throttle {
         {
             ctx.release_var(tid, self.top_id);
             self.run = Run::Open { last: Instant::now() };
-            emit!()
+            emit!(Tag::FIRED)
         }
         ride!()
     }
@@ -1004,9 +1011,9 @@ impl Apply for Count {
             return bottom;
         }
         match seam_tick(x) {
-            Some(_) => {
+            Some(tv) => {
                 self.count += 1;
-                self.out.set(TagValue::fired(Value::I64(self.count)))
+                self.out.set(TagValue::tagged(Value::I64(self.count), tv.tag()))
             }
             None => self.out.ride(),
         }
@@ -1076,9 +1083,11 @@ impl Apply for Uniq {
             *last = None;
             return out.set_bottom_as(tv.tag());
         }
-        let Some(v) = seam_tick(tv).map(|tv| tv.value_cloned()) else {
+        let Some(tick) = seam_tick(tv) else {
             return out.ride();
         };
+        let tag = tick.tag();
+        let v = tick.value_cloned();
         let cmp = match &self.2 {
             Some(t) => ctx.ref_targets(t, &v),
             None => v.clone(),
@@ -1091,7 +1100,7 @@ impl Apply for Uniq {
         };
         if changed {
             *last = Some(cmp);
-            out.set(TagValue::fired(v))
+            out.set(TagValue::tagged(v, tag))
         } else {
             out.ride()
         }

@@ -458,7 +458,12 @@ impl Update for FusedKernel {
         if self.run_gen == 0 {
             self.run_gen = 1;
         }
-        slots.push(kernel_abi::ctx_word(ctx.event.born(), wake, self.run_gen));
+        slots.push(kernel_abi::ctx_word(
+            ctx.event.born(),
+            wake,
+            ctx.event.caught_up_birth(),
+            self.run_gen,
+        ));
         slots.push(if self.state.is_empty() {
             0
         } else {

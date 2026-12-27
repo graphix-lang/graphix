@@ -178,8 +178,13 @@ pub(crate) const FIRE_TEST: i64 = STALE;
 /// result carries it to the node that stands the value.
 pub(crate) const MOVED: i64 = (crate::tval::Tag::MOVED_BIT as i64) << 56;
 
+/// Disc bit 59: a catch-up delivery or step-birth fire, not a genuine
+/// event of this cycle (`Tag::CAUGHT_UP_BIT`). Held only when [`STALE`]
+/// is clear.
+pub(crate) const CAUGHT_UP: i64 = (crate::tval::Tag::CAUGHT_UP_BIT as i64) << 56;
+
 /// The tag bits of a disc.
-pub(crate) const TAGS: i64 = TAINT | STALE | MOVED;
+pub(crate) const TAGS: i64 = TAINT | STALE | MOVED | CAUGHT_UP;
 
 impl CompiledExpr {
     pub fn new(disc: ClifValue, payload: ClifValue) -> Self {
@@ -192,46 +197,53 @@ pub(super) fn scalar_disc(b: &mut FunctionBuilder, prim: PrimType) -> ClifValue 
     b.ins().iconst(types::I64, prim_to_value_disc(prim))
 }
 
-/// OR each operand's [`TAINT`] and [`MOVED`] into `base`: any consumed
-/// bottom taints the result, any consumed moved value moved it.
-pub(super) fn propagate_taint(
-    b: &mut FunctionBuilder,
-    base: ClifValue,
-    operands: &[ClifValue],
-) -> ClifValue {
-    let mut disc = base;
-    for op in operands {
-        let t = b.ins().band_imm_u(*op, TAINT | MOVED);
-        disc = b.ins().bor(disc, t);
-    }
-    disc
+/// Encode a disc's `(STALE, CAUGHT_UP)` bits as `(STALE, not_genuine)` in
+/// bits `(61, 59)`, where `not_genuine = STALE | CAUGHT_UP`: both planes
+/// then combine across operands by pure bitwise AND.
+pub(super) fn stale_not_genuine(b: &mut FunctionBuilder, disc: ClifValue) -> ClifValue {
+    const _: () = assert!((STALE as u64) >> 2 == CAUGHT_UP as u64);
+    let s = b.ins().band_imm_u(disc, STALE);
+    let sc = b.ins().band_imm_u(disc, STALE | CAUGHT_UP);
+    let s_to_cu = b.ins().ushr_imm_u(s, 2);
+    b.ins().bor(sc, s_to_cu)
 }
 
-/// AND-reduce the operands' [`STALE`] into `base`: the result is stale
-/// only when every operand is.
-pub(super) fn propagate_stale(
-    b: &mut FunctionBuilder,
-    base: ClifValue,
-    operands: &[ClifValue],
-) -> ClifValue {
-    let Some((first, rest)) = operands.split_first() else { return base };
-    let mut all = b.ins().band_imm_u(*first, STALE);
-    for op in rest {
-        let s = b.ins().band_imm_u(*op, STALE);
-        all = b.ins().band(all, s);
-    }
-    b.ins().bor(base, all)
+/// Decode an AND-reduced `(STALE, not_genuine)` pair back into real
+/// `(STALE, CAUGHT_UP)` disc bits (clearing `CAUGHT_UP` whenever `STALE`
+/// is set).
+pub(super) fn decode_stale_cu(b: &mut FunctionBuilder, sn: ClifValue) -> ClifValue {
+    const _: () = assert!((STALE as u64) >> 2 == CAUGHT_UP as u64);
+    let sn = b.ins().band_imm_u(sn, STALE | CAUGHT_UP);
+    let s = b.ins().band_imm_u(sn, STALE);
+    let clear_cu = b.ins().ushr_imm_u(s, 2);
+    b.ins().bxor(sn, clear_cu)
 }
 
-/// [`propagate_taint`] then [`propagate_stale`]: the result disc of an
-/// op consuming `operands`.
+/// Join the tag planes (`TAINT`, `STALE`, `MOVED`, `CAUGHT_UP`) of
+/// `operands` into `base`, matching [`crate::tval::Tag::join`].
 pub(super) fn propagate_flags(
     b: &mut FunctionBuilder,
     base: ClifValue,
     operands: &[ClifValue],
 ) -> ClifValue {
-    let d = propagate_taint(b, base, operands);
-    propagate_stale(b, d, operands)
+    const _: () = assert!((STALE as u64) >> 1 == MOVED as u64);
+    let Some((first, rest)) = operands.split_first() else { return base };
+    let mut taint_moved = b.ins().band_imm_u(*first, TAINT | MOVED);
+    let mut all_sn = stale_not_genuine(b, *first);
+    for op in rest {
+        let tm = b.ins().band_imm_u(*op, TAINT | MOVED);
+        taint_moved = b.ins().bor(taint_moved, tm);
+        let sn = stale_not_genuine(b, *op);
+        all_sn = b.ins().band(all_sn, sn);
+    }
+    let stale_cu = decode_stale_cu(b, all_sn);
+    let taint = b.ins().band_imm_u(taint_moved, TAINT);
+    let stale = b.ins().band_imm_u(stale_cu, STALE);
+    let keep_moved = b.ins().ushr_imm_u(stale, 1);
+    let moved = b.ins().band(taint_moved, keep_moved);
+    let d = b.ins().bor(base, taint);
+    let d = b.ins().bor(d, moved);
+    b.ins().bor(d, stale_cu)
 }
 
 /// OR [`TAINT`] into `base` when `cond` (I8 0/1) is true.
@@ -269,16 +281,21 @@ pub(super) fn is_fresh(b: &mut FunctionBuilder, disc: ClifValue) -> ClifValue {
     b.ins().icmp_imm_s(IntCC::Equal, m, 0)
 }
 
-/// OR [`STALE`] into a constant's `disc` when `born_flag` is 0: a
-/// constant fires only where it is born.
+/// OR [`STALE`] into a constant's `disc` when `born_flag` is 0, or
+/// [`CAUGHT_UP`] when `born_flag != 0 && caught_up_birth_flag != 0`: a
+/// constant fires only where it is born, caught-up in step/frame births.
 pub(super) fn const_stale_gate(
     b: &mut FunctionBuilder,
     born_flag: ClifValue,
+    caught_up_birth_flag: ClifValue,
     disc: ClifValue,
 ) -> ClifValue {
     let not_init = b.ins().icmp_imm_s(IntCC::Equal, born_flag, 0);
+    let cu_birth = b.ins().icmp_imm_s(IntCC::NotEqual, caught_up_birth_flag, 0);
     let staled = b.ins().bor_imm_u(disc, STALE);
-    b.ins().select(not_init, staled, disc)
+    let cu = b.ins().bor_imm_u(disc, CAUGHT_UP);
+    let born_disc = b.ins().select(cu_birth, cu, disc);
+    b.ins().select(not_init, staled, born_disc)
 }
 
 /// Strip the tag bits ([`TAGS`]), leaving the netidx discriminant: a
@@ -417,6 +434,9 @@ pub(super) struct SlotView {
     /// clears STALE in a genuine birth (an init view, no wake), where a
     /// standing value reads as delivered.
     pub(super) standing: ClifValue,
+    /// `CAUGHT_UP` when a `View::Birth` promotion of a standing local
+    /// carries `Tag::CAUGHT_UP`, else `0`.
+    pub(super) promote_cu: ClifValue,
     /// The locals below this index were bound before the loop.
     pub(super) mark: usize,
 }

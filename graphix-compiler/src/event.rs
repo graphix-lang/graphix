@@ -116,9 +116,9 @@ pub struct Event {
     /// Private evaluation whose local bindings cannot escape (e.g.
     /// `PureRunner::eval`): suppress cross-root `Notify::Roots` queuing.
     pub(crate) local_only: bool,
-    /// Canonical `BindId`s currently carrying a catch-up delivery injected
-    /// by `node::wake` (not a genuine fire of this cycle).
-    pub(crate) injected: SmallVec<[BindId; 4]>,
+    /// Births inside this evaluation (a `FreshFrame` or `#[fresh]` renew)
+    /// mark born constants as caught-up rather than genuine cycle events.
+    pub(crate) caught_up_birth: bool,
 }
 
 pub(crate) const FEW_LATE: usize = 8;
@@ -250,7 +250,7 @@ impl Event {
             late: None,
             learned: false,
             local_only: false,
-            injected: SmallVec::new(),
+            caught_up_birth: false,
         }
     }
 
@@ -274,11 +274,13 @@ impl Event {
         self.view.reborn()
     }
 
-    /// Whether `id` (canonical) currently carries a catch-up delivery
-    /// injected by `node::wake`.
+    /// Whether constants born in this evaluation carry `Tag::CAUGHT_UP`
+    /// rather than counting as genuine events of this cycle: true under
+    /// `View::Step` (any `wake()` view) and inside a `FreshFrame` or
+    /// `#[fresh]` birth.
     #[inline]
-    pub(crate) fn is_injected(&self, id: &BindId) -> bool {
-        self.injected.contains(id)
+    pub fn caught_up_birth(&self) -> bool {
+        self.wake() || self.caught_up_birth
     }
 
     /// Take the cycle's custom delivery for `id`.
@@ -312,7 +314,7 @@ impl Event {
             late: self.late.clone(),
             learned: false,
             local_only: self.local_only,
-            injected: self.injected.clone(),
+            caught_up_birth: self.caught_up_birth,
         }
     }
 
@@ -326,15 +328,23 @@ impl Event {
             late: _,
             learned,
             local_only: _,
-            injected: _,
+            caught_up_birth: _,
         } = child;
         self.variables.merge(variables);
         self.learned |= learned;
     }
 
     pub fn clear(&mut self) {
-        let Self { view, variables, custom, root, late, learned, local_only, injected } =
-            self;
+        let Self {
+            view,
+            variables,
+            custom,
+            root,
+            late,
+            learned,
+            local_only,
+            caught_up_birth,
+        } = self;
         *view = View::Cycle;
         variables.clear();
         custom.lock().clear();
@@ -342,7 +352,7 @@ impl Event {
         *late = None;
         *learned = false;
         *local_only = false;
-        injected.clear();
+        *caught_up_birth = false;
     }
 }
 

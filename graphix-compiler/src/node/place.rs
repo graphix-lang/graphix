@@ -450,10 +450,8 @@ struct Resolved<'a> {
     address: Option<Address<'a>>,
     /// The root's production.
     root: TagValue,
-    /// Did the root or a key fire this cycle?
-    fired: bool,
-    /// Did the root or a key move quietly this cycle?
-    moved: bool,
+    /// Joined eventness/movedness of the root and key steps.
+    tag: Tag,
 }
 
 /// Unwrap `#[serial]` / `#[parallel]` (`ForkControl`) wrappers around a place
@@ -567,16 +565,14 @@ impl Place {
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> Resolved<'_> {
         let root = self.root.update(ctx).clone();
-        let mut fired = root.tag().triggers();
-        let mut moved = root.tag().moved();
+        let mut tag = event_tag(root.tag());
         let mut suffix: LPooled<Vec<Step>> = LPooled::take();
         let mut complete = true;
         for step in &mut self.steps {
             match step {
                 PlaceStep::Index(n) => {
                     let tv = n.update(ctx);
-                    fired |= tv.tag().triggers();
-                    moved |= tv.tag().moved();
+                    tag = tag.join(event_tag(tv.tag()));
                     let i = if tv.tag().is_bottom() {
                         None
                     } else {
@@ -591,8 +587,7 @@ impl Place {
                 PlaceStep::Field(name) => suffix.push(Step::Field(name.name.clone())),
                 PlaceStep::Key(n, check) => {
                     let tv = n.update(ctx);
-                    fired |= tv.tag().triggers();
-                    moved |= tv.tag().moved();
+                    tag = tag.join(event_tag(tv.tag()));
                     if tv.tag().is_bottom() {
                         complete = false
                     } else {
@@ -614,7 +609,7 @@ impl Place {
         } else {
             None
         };
-        Resolved { address, root, fired, moved }
+        Resolved { address, root, tag }
     }
 
     fn each(&mut self, f: &mut dyn FnMut(&mut Node)) {
@@ -968,7 +963,16 @@ impl Update for ByRef {
                 None
             }
             Referent::Place(place) => {
-                let Resolved { address, root, fired, moved } = place.update(ctx);
+                let Resolved { address, root, tag } = place.update(ctx);
+                let fired = tag.triggers();
+                let moved = tag.moved();
+                let born_tag = Tag::FIRED.caught_up_if(ctx.event.caught_up_birth());
+                let fire_tag = match (fired, ctx.event.born()) {
+                    (true, true) => tag.join(born_tag),
+                    (true, false) => tag,
+                    (false, true) => born_tag,
+                    (false, false) => Tag::STALE,
+                };
                 let Some(Address { bind, path, steps }) = address else {
                     let lost = matches!(self.registered, Some(RefPath::At(..)));
                     if !matches!(self.registered, Some(RefPath::Nowhere)) {
@@ -977,14 +981,19 @@ impl Update for ByRef {
                     }
                     if lost {
                         let btag = if fired || ctx.event.born() {
-                            Tag::FRESH_BOTTOM
+                            Tag::FRESH_BOTTOM.caught_up_if(fire_tag.is_caught_up())
                         } else {
                             Tag::STALE_BOTTOM.moved_if(true)
                         };
                         self.bottom_mirror(ctx, btag);
                         return self.resident.set_bottom_as(btag);
                     }
-                    return self.resident.set_bottom(ctx.event.born());
+                    let btag = if ctx.event.born() {
+                        Tag::FRESH_BOTTOM.caught_up_if(ctx.event.caught_up_birth())
+                    } else {
+                        Tag::STALE_BOTTOM
+                    };
+                    return self.resident.set_bottom_as(btag);
                 };
                 let was_registered = self.registered.is_some();
                 let same = matches!(&self.registered,
@@ -1000,7 +1009,7 @@ impl Update for ByRef {
                 // a bottom root sets it bottom
                 if fired || mirror_moved || !same || ctx.event.init() {
                     let event = if fired || ctx.event.born() {
-                        Tag::FIRED
+                        fire_tag
                     } else {
                         Tag::STALE.moved_if(mirror_moved)
                     };
@@ -1027,10 +1036,10 @@ impl Update for ByRef {
                 if same {
                     None
                 } else if retargeted {
-                    Some(if fired || ctx.event.born() { Tag::FIRED } else { Tag::MOVED })
+                    Some(if fired || ctx.event.born() { fire_tag } else { Tag::MOVED })
                 } else {
                     Some(if fired || ctx.event.born() {
-                        Tag::FIRED
+                        fire_tag
                     } else {
                         Tag::STALE.moved_if(moved)
                     })
@@ -1043,7 +1052,9 @@ impl Update for ByRef {
         let first = self.resident.tag().is_bottom() && self.keep.is_none();
         let emit_tag = match change {
             Some(tag) => Some(tag),
-            None if ctx.event.born() => Some(Tag::FIRED),
+            None if ctx.event.born() => {
+                Some(Tag::FIRED.caught_up_if(ctx.event.caught_up_birth()))
+            }
             None if first => Some(Tag::STALE),
             None => None,
         };
@@ -1185,7 +1196,7 @@ enum Moved {
 /// The non-bottom eventness/movedness of `tag`, stripping any taint bit.
 fn event_tag(tag: Tag) -> Tag {
     if tag.triggers() {
-        Tag::FIRED
+        Tag::FIRED.caught_up_if(tag.is_caught_up())
     } else if tag.moved() {
         Tag::MOVED
     } else {
@@ -1362,7 +1373,7 @@ impl Update for Deref {
             let tv = read.production(ctx, &id);
             let tag = tv.tag();
             match owed && !tag.triggers() && !tag.is_bottom() {
-                true => TagValue::fired(tv.value_cloned()),
+                true => TagValue::caught_up(tv.value_cloned()),
                 false => tv,
             }
         });

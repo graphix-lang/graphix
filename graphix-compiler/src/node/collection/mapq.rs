@@ -573,26 +573,17 @@ impl<C: MapCollection> Update for MapQ<C> {
         fuse_callback(ctx, &mut self.base.prototype, &mut self.callback)
     }
 
-    // CR claude for claude: [bug/high] The second run of a `seq` step hangs for good
-    // when a function it calls maps or folds a list that arrived late with a callback
-    // that ignores its element: `select fetch(x) { rows => save(array::map(rows, |_|
-    // false)) }`. The first run answers. b30e3195f answers every run; the D94 2(a) fix
-    // brought this in. A late arm now starts as a rebirth, and this drops its slots for
-    // a rebirth only in the branch where the source is bottom. Here the source fires in
-    // the same cycle, so the old slots stay, and a callback that doesn't read its
-    // element fires nothing. The engines also differ, since a callback that fuses does
-    // answer. `FoldQ::update` is the same. Trial (rev1227-trial-fixes.diff): when the
-    // collection wakes into a late arm (`woke`, `event.reborn()` and not
-    // `event.born()`), delete the slots and set `seen` to `Absent` before reading the
-    // source. Without the `born` test `a_callback_born_with_its_step_fires_nothing`
-    // fails. The repro is then right in both engines, and the type tests and the
-    // language tests pass in all four modes.
-    // `c_callsite_01_late_arm_mapq_foldq_and_seqq_reborn` only uses callbacks that read
-    // their element; the repro is the test to add. probe:
-    // design/review-2026-12-26/repro/rev1227-29-second-run-hangs-collection.gx
-    // (rev1227-29)
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         let woke = self.slept.take();
+        if woke && ctx.event.reborn() && !ctx.event.born() {
+            if !matches!(self.slots, MapSlots::Empty) {
+                let mut old = std::mem::replace(&mut self.slots, MapSlots::Empty);
+                old.delete(ctx);
+                self.fork.redecide();
+            }
+            self.current = C::default();
+            self.seen = SourceSeen::Absent;
+        }
         let has_elements = self.slots.len() > 0;
         let su = match read_source::<C>(
             ctx,
@@ -608,6 +599,7 @@ impl<C: MapCollection> Update for MapQ<C> {
                 if ctx.event.reborn() && !matches!(self.slots, MapSlots::Empty) {
                     let mut old = std::mem::replace(&mut self.slots, MapSlots::Empty);
                     old.delete(ctx);
+                    self.current = C::default();
                     self.seen = SourceSeen::Absent;
                     self.fork.redecide();
                 }

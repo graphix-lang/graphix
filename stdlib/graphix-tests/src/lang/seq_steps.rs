@@ -637,10 +637,33 @@ async fn a_fire_before_a_reference_took_its_target_is_not_its_own(
     Ok(())
 }
 
-// So is an arm of a step's select: the first arm bound the callee that
-// holds `ev` after the 5.
+// An arm of a step's select tracks its own pending bits: binding a callee
+// after the 5 leaves the 5 owed to that arm when it re-enters, while reading
+// the 8 spends its own bit without stealing the 8 from a sibling arm that
+// slept through it.
 async fn a_fire_before_an_arms_callee_was_bound_is_not_its_own(mode: Mode) -> Result<()> {
-    let code = r#"{
+    let own_arm = r#"{
+        let mut step = 0;
+        step <- select step { n if n < 16 => n + 1, _ => never() };
+        let go = select step { 1 => step, _ => never() };
+        let mut ev = never();
+        ev <- select step { EV => step, _ => never() };
+        let mut k = 1;
+        k <- select step { 6 => 2, _ => never() };
+        let f = select k {
+            1 => |u: i64| -> (i64, i64) (u, 0),
+            _ => |u: i64| ev ~ (ev, step)
+        };
+        seq go {
+            live(select live(step) != 10 {
+                true => filter(f(0), |(_, s)| s >= 11).0,
+                false => filter(ev, |_| false)
+            })
+        }
+    }"#;
+    assert_eq!(run(&own_arm.replace("EV", "5 | 13"), mode).await?, [5]);
+    assert_eq!(run(&own_arm.replace("EV", "5 | 8 | 13"), mode).await?, [13]);
+    let sibling_arm = r#"{
         let mut step = 0;
         step <- select step { n if n < 16 => n + 1, _ => never() };
         let go = select step { 1 => step, _ => never() };
@@ -656,8 +679,8 @@ async fn a_fire_before_an_arms_callee_was_bound_is_not_its_own(mode: Mode) -> Re
             })
         }
     }"#;
-    assert_eq!(run(&code.replace("EV", "5 | 13"), mode).await?, [5]);
-    assert_eq!(run(&code.replace("EV", "5 | 8 | 13"), mode).await?, [13]);
+    assert_eq!(run(&sibling_arm.replace("EV", "5 | 13"), mode).await?, [5]);
+    assert_eq!(run(&sibling_arm.replace("EV", "5 | 8 | 13"), mode).await?, [8]);
     Ok(())
 }
 
@@ -741,12 +764,34 @@ async fn a_fire_after_a_reference_left_its_target_is_owed(mode: Mode) -> Result<
     Ok(())
 }
 
-// An arm of a step's select is told the same: its reference left `ev`
-// before the 8, which the second arm is owed.
+// An arm of a step's select reports a dropped reference to its enclosing
+// machine: its reference left `ev` before the 8, which a later step is owed,
+// while the 5 it read is spent for that later step. A sibling arm of the
+// same select keeps its own bit and still receives whichever fire it slept
+// through.
 async fn a_fire_after_an_arms_reference_left_its_target_is_owed(
     mode: Mode,
 ) -> Result<()> {
-    let code = r#"{
+    let next_step = r#"{
+        let mut step = 0;
+        step <- select step { n if n < 16 => n + 1, _ => never() };
+        let go = select step { 1 => step, _ => never() };
+        let mut ev = never();
+        ev <- select step { EV => step, _ => never() };
+        let y = 0;
+        let mut p = &ev;
+        p <- select step { 6 => &y, _ => never() };
+        seq go {
+            until live(select live(step) < 10 {
+                true => any(*p, 0) * 0 > 1,
+                false => true
+            });
+            live(uniq(ev))
+        }
+    }"#;
+    assert_eq!(run(&next_step.replace("EV", "8 | 13"), mode).await?, [8]);
+    assert_eq!(run(&next_step.replace("EV", "5 | 13"), mode).await?, [13]);
+    let sibling_arm = r#"{
         let mut step = 0;
         step <- select step { n if n < 16 => n + 1, _ => never() };
         let go = select step { 1 => step, _ => never() };
@@ -762,8 +807,8 @@ async fn a_fire_after_an_arms_reference_left_its_target_is_owed(
             })
         }
     }"#;
-    assert_eq!(run(&code.replace("EV", "8 | 13"), mode).await?, [8]);
-    assert_eq!(run(&code.replace("EV", "5 | 13"), mode).await?, [13]);
+    assert_eq!(run(&sibling_arm.replace("EV", "8 | 13"), mode).await?, [8]);
+    assert_eq!(run(&sibling_arm.replace("EV", "5 | 13"), mode).await?, [5]);
     Ok(())
 }
 
@@ -790,11 +835,27 @@ async fn a_fire_after_a_later_runs_callee_was_replaced_is_owed(mode: Mode) -> Re
     Ok(())
 }
 
-// An arm of a step's select spends what its bound callee read as a step
-// does: the first arm's callee counted the 3, so the last arm waits for
-// the 9.
+// An arm of a step's select spends its own bit when its bound callee reads
+// a fire (so re-entering that arm waits for the 9), without spending a
+// sibling arm's bit (which still receives the 3 it slept through).
 async fn a_fire_an_arms_bound_callee_read_is_spent(mode: Mode) -> Result<()> {
-    let code = r#"{
+    let own_arm = r#"{
+        let mut step = 0;
+        step <- select step { n if n < 14 => n + 1, _ => never() };
+        let go = select step { 1 => step, _ => never() };
+        let mut ev = never();
+        ev <- select step { 3 | 9 => step, _ => never() };
+        let k = 1;
+        let f = select k { 1 => |u: i64| ev ~ (ev, step), _ => |u: i64| (0, 0) };
+        seq go {
+            live(select live(step) != 6 {
+                true => filter(f(0), |(_, s)| s >= 7).0,
+                false => never()
+            })
+        }
+    }"#;
+    assert_eq!(run(own_arm, mode).await?, [9]);
+    let sibling_arm = r#"{
         let mut step = 0;
         step <- select step { n if n < 14 => n + 1, _ => never() };
         let go = select step { 1 => step, _ => never() };
@@ -809,7 +870,7 @@ async fn a_fire_an_arms_bound_callee_read_is_spent(mode: Mode) -> Result<()> {
             })
         }
     }"#;
-    assert_eq!(run(code, mode).await?, [9]);
+    assert_eq!(run(sibling_arm, mode).await?, [3]);
     Ok(())
 }
 

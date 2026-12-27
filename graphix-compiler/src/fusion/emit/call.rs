@@ -27,9 +27,9 @@ use smallvec::SmallVec;
 
 use super::{
     abi::{
-        CompiledExpr, FIRE_TEST, JitEnv, LocalKind, MOVED, STALE, TAINT, ValueVar,
-        clean_disc, emit_untainted_i64, is_tainted, prim_to_value_disc, propagate_flags,
-        scalar_disc, value_disc,
+        CAUGHT_UP, CompiledExpr, FIRE_TEST, JitEnv, LocalKind, MOVED, STALE, TAINT,
+        ValueVar, clean_disc, emit_untainted_i64, is_tainted, prim_to_value_disc,
+        propagate_flags, scalar_disc, stale_not_genuine, value_disc,
     },
     body::{BodyCx, emit_into_slot, node_composite_source, node_is_bottom},
     lower::{
@@ -275,9 +275,32 @@ pub(crate) fn emit_builtin_call_node(
         }
     };
     let moved = cx.b.ins().band(moved, out_stale);
+    // A triggering call result is CAUGHT_UP iff every triggering consumed
+    // argument was CAUGHT_UP.
+    const _: () = assert!((STALE as u64) >> 2 == CAUGHT_UP as u64);
+    let caught_up = {
+        let cu_id = cx.b.ins().iconst(types::I64, STALE | CAUGHT_UP);
+        let mut all_sn = cu_id;
+        for (i, &d) in arg_discs.iter().enumerate() {
+            let sn = stale_not_genuine(cx.b, d);
+            let contrib = match trigger {
+                Some(t) if i != t => {
+                    let dt = is_tainted(cx.b, d);
+                    cx.b.ins().select(dt, sn, cu_id)
+                }
+                _ => sn,
+            };
+            all_sn = cx.b.ins().band(all_sn, contrib);
+        }
+        let raw_firing = cx.b.ins().bxor_imm_u(raw_stale, STALE);
+        let out_firing_cu = cx.b.ins().ushr_imm_u(raw_firing, 2);
+        let all_ng_cu = cx.b.ins().band_imm_u(all_sn, CAUGHT_UP);
+        cx.b.ins().band(all_ng_cu, out_firing_cu)
+    };
     // The returned disc's TAINT/STALE bits are the production's tag.
+    let extra = cx.b.ins().bor(moved, caught_up);
     let tagbits = cx.b.ins().band_imm_u(raw0, TAINT | STALE);
-    let tagbits = cx.b.ins().bor(tagbits, moved);
+    let tagbits = cx.b.ins().bor(tagbits, extra);
     match ret_abi {
         Some(AbiKind::Scalar(p)) => {
             // A bottom's placeholder payload is harmless garbage, guarded
@@ -357,8 +380,8 @@ pub(crate) fn emit_builtin_call_node(
                     (cx.b.ins().bor(base, tagbits), raw1)
                 }
                 // `raw0` is the real Value disc with the tag already in-band,
-                // but for what its arguments moved
-                _ => (cx.b.ins().bor(raw0, moved), raw1),
+                // but for what its arguments moved or caught up
+                _ => (cx.b.ins().bor(raw0, extra), raw1),
             };
             cx.b.ins().jump(dmerge, &[BlockArg::Value(disc), BlockArg::Value(pay)]);
         }
@@ -432,7 +455,13 @@ fn emit_callee_context_word(cx: &mut BodyCx) -> ClifValue {
     } else {
         cx.ctx.run_gen
     };
-    CtxWord { born: cx.born_flag(), wake: cx.ctx.wake_flag, run_gen }.encode(cx.b)
+    CtxWord {
+        born: cx.born_flag(),
+        wake: cx.ctx.wake_flag,
+        caught_up_birth: cx.caught_up_birth_flag(),
+        run_gen,
+    }
+    .encode(cx.b)
 }
 
 /// Claim a contiguous run from this body's channel and rebase the callee's
