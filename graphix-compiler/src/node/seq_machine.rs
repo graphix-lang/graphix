@@ -7,8 +7,10 @@
 //! for sleep and wake the machine is a select whose arms are its steps.
 
 use super::{
-    compile_block_children, compiler::compile, evaluation_order, typecheck_in_order,
-    typecheck1_statements, wake::TrackedFires,
+    compile_block_children,
+    compiler::compile,
+    evaluation_order, typecheck_in_order, typecheck1_statements,
+    wake::{ArmMask, TrackedFires},
 };
 use crate::{
     BindId, CFlag, CompileCtx, ExecCtx, Node, NodeView, Notify, Refs, Scope, TagValue,
@@ -193,18 +195,29 @@ impl SeqMachine {
         } = self;
         let Tracking { fires: tracked, lets, awaited: awaits } = tracked
             .get_or_insert_with(|| {
-                let fires =
-                    TrackedFires::new(&ctx.env, ctx.rt.cycle(), steps.len(), |i, r| {
-                        steps[i].refs(r)
-                    });
+                let mut fires = TrackedFires::new(ctx.rt.cycle(), steps.len(), |i, r| {
+                    steps[i].refs(r)
+                });
                 let (mut lets, mut awaits) = (IntSet::default(), IntSet::default());
-                for n in steps.iter().flat_map(|s| s.nodes.iter()) {
-                    if let NodeView::Bind(b) = n.view() {
-                        b.pattern.ids(&mut |id| {
-                            lets.insert(id);
-                        });
+                let mut await_consumers = ArmMask::new(steps.len());
+                let mut step_awaits: LPooled<IntSet<BindId>> = LPooled::take();
+                for (i, s) in steps.iter().enumerate() {
+                    step_awaits.clear();
+                    for n in s.nodes.iter() {
+                        if let NodeView::Bind(b) = n.view() {
+                            b.pattern.ids(&mut |id| {
+                                lets.insert(id);
+                            });
+                        }
+                        awaited(n, &mut step_awaits);
                     }
-                    awaited(n, &mut awaits)
+                    if !step_awaits.is_empty() {
+                        await_consumers.set(i);
+                        awaits.extend(step_awaits.drain());
+                    }
+                }
+                if !awaits.is_empty() {
+                    fires.set_awaited(awaits.clone(), await_consumers);
                 }
                 Tracking { fires, lets, awaited: awaits }
             });
@@ -222,24 +235,6 @@ impl SeqMachine {
             Some(None) => *running = false,
             // a run starts a cycle after the trigger that started it
             Some(Some(_)) if !mem::replace(running, true) => {
-                // CR claude for claude: [bug/high] This does not drop an old event when
-                // the seq is started by a step of another seq, nested or through a
-                // function the step calls. The outer step's catch-up (`wake::inject`,
-                // or the call's fresh frame) delivers the standing value of the awaited
-                // variable as a fire in this run's trigger cycle, and
-                // `TrackedFires::observe_except` stamps it `fired_at` this cycle, so it
-                // survives. The `await` then completes at once on an event from before
-                // the run: a helper `|n: i64| seq n { req <- n; let r = await(reply); r
-                // }` called three times from a seq returns each time the reply to the
-                // request before it, while the same statements inline are right. A
-                // catch-up delivery must not count as a fire of this cycle for an
-                // awaited input: stamp it with the cycle of the real write, or skip
-                // injected deliveries for the awaited set. Pin the nested and the
-                // called form, and add both to the fuzzer's await twin. probe:
-                // design/review-2026-12-26/repro/x-engine-seq-errors-await-in-called-seq-takes-old-event.gx
-                // Also reported as (x-on-fresh-01) with
-                // x-on-fresh-await-nested-takes-prerun-event.gx.
-                // (x-engine-seq-errors-02)
                 tracked.forget_before(ctx, awaits, ctx.rt.last_program_cycle())
             }
             _ => (),
@@ -591,6 +586,7 @@ impl Update for SeqMachine {
         }
         if let Some(t) = &mut self.tracked {
             t.fires.all_fell_asleep(super::wake::stopped(ctx));
+            t.fires.forget_before(ctx, &t.awaited, u64::MAX);
         }
         self.current = None;
         self.running = false;

@@ -111,7 +111,7 @@ impl<'a> Holders<'a> {
         !crate::is_lowered(&b.name)
             && !matches!(
                 b.binder,
-                Some(env::Binder::SelectPattern(_) | env::Binder::Referent)
+                Some(env::Binder::SelectPattern | env::Binder::Referent)
             )
     }
 

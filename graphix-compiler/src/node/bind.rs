@@ -1122,7 +1122,7 @@ impl Update for Bind {
         let woke = self.slept.take();
         // a body catches nothing up: only a seq machine's own names (its
         // `pc`, reset while its arm slept) are re-raised, as built
-        if woke && !ctx.event.born() && self.binds_lowered(ctx) {
+        if woke && !ctx.event.reborn() && self.binds_lowered(ctx) {
             self.reraise_writes_while_asleep(ctx);
         }
         // a seq machine's own state (its `pc`, a `seqq`'s first credit)
@@ -1159,7 +1159,7 @@ impl Update for Bind {
         let mut held: SmallVec<[BindId; 4]> = SmallVec::new();
         if (woke || ctx.event.wake() || tag.moved())
             && !tag.triggers()
-            && !ctx.event.born()
+            && !ctx.event.reborn()
         {
             self.pattern.ids(&mut |id| {
                 let holds =
@@ -1172,7 +1172,7 @@ impl Update for Bind {
         let publish = tag.triggers()
             || (!self.ever_published && !tag.is_bottom())
             || woke
-            || ctx.event.born()
+            || ctx.event.reborn()
             || tag.moved();
         if dbgenv::gxdbg_letbind() {
             eprintln!(
@@ -1184,7 +1184,7 @@ impl Update for Bind {
         }
         if publish {
             self.reraised.retain(|id| held.contains(id));
-            let birth_quiet = ctx.event.born() && !tag.triggers() && !tag.moved();
+            let birth_quiet = ctx.event.reborn() && !tag.triggers() && !tag.moved();
             if tag.is_bottom() {
                 self.pattern.ids(&mut |id| {
                     if !held.contains(&id) {

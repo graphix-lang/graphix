@@ -89,6 +89,15 @@ struct LazyArmFacts {
     /// re-entry, and the view a `seq_world` select enters its arm under
     /// (first entry is a birth; every later entry is a wake or step).
     entered: ArmMask,
+    /// Per arm: its guard was reached before in this run. For a `seq_world`
+    /// select, the guard's first reach in a run is a birth (`View::Step`).
+    guard_entered: ArmMask,
+    /// Per arm (non-`seq_world`): owes a state-only rebirth (`View::Reborn`)
+    /// on its first entry after an enclosing rebirth.
+    arm_owes_rebirth: ArmMask,
+    /// Per arm (non-`seq_world`): its guard owes a state-only rebirth
+    /// (`View::Reborn`) on its first reach after an enclosing rebirth.
+    guard_owes_rebirth: ArmMask,
     discriminants: Arc<ArmDiscriminants>,
     /// A value no arm matched was logged: once per select.
     logged_no_match: bool,
@@ -127,7 +136,8 @@ fn seq_world(flags: BitFlags<CFlag>) -> bool {
 
 fn guard_refs(pat: &PatternNode, r: &mut Refs) {
     if let Some(g) = &pat.guard {
-        g.node.refs(r)
+        g.node.refs(r);
+        bound_by(pat, r);
     }
 }
 
@@ -138,17 +148,20 @@ impl LazyArmFacts {
         ctx: &ExecCtx<'_>,
         arms: &[(PatternNode, Node)],
         discriminants: Arc<ArmDiscriminants>,
-        run_event: bool,
+        flags: BitFlags<CFlag>,
     ) -> Self {
         let has_guards = arms.iter().any(|(pat, _)| pat.guard.is_some());
         let consumers = arms.len() * (1 + usize::from(has_guards));
-        let tracked = run_event.then(|| {
-            TrackedFires::new(&ctx.env, ctx.rt.cycle(), consumers, |i, r| {
-                match arms.get(i) {
-                    Some(arm) => arm_refs(arm, r),
-                    None => guard_refs(&arms[i - arms.len()].0, r),
-                }
-            })
+        let tracked = seq_world(flags).then(|| {
+            let fill = |i: usize, r: &mut Refs| match arms.get(i) {
+                Some(arm) => arm_refs(arm, r),
+                None => guard_refs(&arms[i - arms.len()].0, r),
+            };
+            if flags.contains(CFlag::SeqStep) {
+                TrackedFires::new_step_select(&ctx.env, ctx.rt.cycle(), consumers, fill)
+            } else {
+                TrackedFires::new(ctx.rt.cycle(), consumers, fill)
+            }
         });
         LazyArmFacts {
             tracked,
@@ -156,6 +169,9 @@ impl LazyArmFacts {
                 arms.iter().map(|(_, n)| crate::analysis::arm_sleeps_on_deselect(ctx, n)),
             ),
             entered: ArmMask::new(arms.len()),
+            guard_entered: ArmMask::new(arms.len()),
+            arm_owes_rebirth: ArmMask::new(arms.len()),
+            guard_owes_rebirth: ArmMask::new(arms.len()),
             discriminants,
             logged_no_match: false,
             guarded: arms
@@ -348,7 +364,6 @@ impl Select {
         let own = flags & (CFlag::RunEvent | CFlag::Dispatch);
         let flags = flags & !own;
         let arg = Held::new(compile(ctx, flags, arg.clone(), scope, top_id)?);
-        let inputs = scrutinee_inputs(&ctx.env, &arg.node);
         // every instance holds its arms: exactly as many as written
         let mut built = Vec::with_capacity(arms.len());
         for (i, (pat, body)) in arms.iter().enumerate() {
@@ -361,7 +376,6 @@ impl Select {
                 top_id,
                 body.pos,
                 body.ori.clone(),
-                &inputs,
             )
             .at(&pattern_site(pat, body))
             .at(&spec)?;
@@ -803,25 +817,6 @@ fn names_nothing(e: &Expr) -> bool {
     })
 }
 
-/// The inputs whose fires reach a scrutinee, for the pattern binds it
-/// delivers: its triggering free refs (a level under a sample's right
-/// side is banked, never fired through), with a pattern bind among
-/// them standing for its own inputs.
-fn scrutinee_inputs(env: &Env, arg: &Node) -> Arc<[BindId]> {
-    let mut r = Refs::default();
-    arg.refs(&mut r);
-    let mut out: LPooled<IntSet<BindId>> = LPooled::take();
-    for id in r.triggering.difference(&r.bound) {
-        match env.pattern_inputs(*id) {
-            Some(inputs) => out.extend(inputs.iter().copied()),
-            None => {
-                out.insert(*id);
-            }
-        }
-    }
-    Arc::from_iter(out.drain())
-}
-
 /// Deselect arm `j`: sleep it unless it is pure. Under
 /// [`super::deselecting_arm`] a recursive-edge callee inside the arm is
 /// deleted (`CallSite::sleep`). The arm did not run this cycle, so the
@@ -895,6 +890,9 @@ impl Select {
         }
         if let Some(facts) = &mut self.arm_facts {
             facts.entered.clear(self.arms.len());
+            facts.guard_entered.clear(self.arms.len());
+            facts.arm_owes_rebirth.clear(self.arms.len());
+            facts.guard_owes_rebirth.clear(self.arms.len());
             facts.guard_ran.clear(self.arms.len());
             facts.guard_shaped = false;
         }
@@ -989,12 +987,8 @@ impl Update for Select {
                     self.arms.len(),
                 ))
             });
-            self.arm_facts = Some(LazyArmFacts::build(
-                ctx,
-                &self.arms,
-                discriminants,
-                seq_world(self.flags),
-            ));
+            self.arm_facts =
+                Some(LazyArmFacts::build(ctx, &self.arms, discriminants, self.flags));
         }
         let Self {
             selected,
@@ -1013,6 +1007,9 @@ impl Update for Select {
             tracked,
             sleep_on_deselect,
             entered,
+            guard_entered,
+            arm_owes_rebirth,
+            guard_owes_rebirth,
             discriminants,
             logged_no_match,
             guarded,
@@ -1023,34 +1020,19 @@ impl Update for Select {
         let woke = slept.take();
         // A reborn select starts with no arm; the arm it held is left as a
         // deselect leaves one unless the chain takes it again.
-        let held = match woke && ctx.event.born() {
+        let held = match woke && ctx.event.reborn() {
             false => None,
             true => {
-                // CR claude for eric: [bug/high] A rebirth clears the select's own
-                // memory but not the state inside its arms. In a function a seq step
-                // calls, an arm taken after the issue (when a reply arrives) is entered
-                // as a wake, so its calls are never `reborn` and still hold the
-                // previous run's results. The select fires on its scrutinee with that
-                // standing value and the step completes on it. A two-stage load called
-                // from a step, `select read_all(index)$ { p => read_all(p ~
-                // path_of(p))$ }`, returns run 0's text at every run and drops the read
-                // it just started; so does `select read_all(primary) { error as e =>
-                // read_all(e ~ fallback)$, s => s }`. The same select in the step's own
-                // text is right, and so is `e => fresh e { .. }` in the arm. The book
-                // (seq.md) says a step never completes on a value left standing from an
-                // earlier run, and seq_blocks.md 6.3 says a previous run's answer is
-                // never this issue's. The 11-11 ruling that such an arm is an arm like
-                // any other was asked about its constants firing; it does not say
-                // whether the arm keeps the last run's state. Proposed: mark every arm
-                // and guard here as owing a rebirth, and at its next entry start its
-                // state afresh without making the entry an event. If keeping the state
-                // is intended, both docs must say so and name `fresh` as the tool.
-                // probe:
-                // design/review-2026-12-26/repro/c-callsite-late-arm-keeps-last-run.gx
-                // The choice is D94 in cr-discuss.md. (c-callsite-01)
                 entered.clear(arms.len());
+                guard_entered.clear(arms.len());
                 guard_ran.clear(arms.len());
                 *guard_shaped = false;
+                if let Some(tracked) = tracked {
+                    tracked.clear_entry();
+                } else {
+                    arm_owes_rebirth.set_all(arms.len());
+                    guard_owes_rebirth.set_all(arms.len());
+                }
                 selected.take()
             }
         };
@@ -1142,37 +1124,30 @@ impl Update for Select {
                         let consumer = n_arms + i;
                         let ran = guard_ran.get(i);
                         guard_ran.set(i);
+                        let guard_reentry = guard_entered.replace(i);
+                        let guard_reborn = guard_owes_rebirth.take(i);
                         let held = ran && steady;
                         let saved = pat.bind_tentative(ctx, v, arg_prod, held);
                         let mut run = |ctx: &mut ExecCtx<'_>| match tracked {
                             None => wake::in_body(ctx, |ctx| pat.update(ctx)),
                             Some(tracked) => {
-                                // CR claude for claude: [bug/high] A call in a guard of
-                                // a step's select is never issued when the guard is
-                                // first reached after the step's entry, and the seq
-                                // hangs. `in_scope` delivers a guard no tracked fires,
-                                // on the ground that a guard reads only its pattern
-                                // binds. In a seq step that is not so: the lowering
-                                // makes the guard's call an issue atom that waits for a
-                                // fire of `pc` or of an argument's snapshot. `seq start
-                                // { select fetch(1) { n if under(limit) => 7, _ => 0 }
-                                // }` with an async `fetch` never completes, nor does it
-                                // with the guard `str::len("abc") == 3`, which works
-                                // outside a seq. Over a live scrutinee even a call that
-                                // reads the bind hangs: `select live(step) { n if n <
-                                // 20 => never(), n if under(n) => 7, _ => 0 }`, since a
-                                // live bind is passed live and leaves `pc` alone in the
-                                // snapshot. Deliver the step's entry to the guard as to
-                                // an arm, but from a bit of the guard's own: taking the
-                                // shared one would leave its arm's call unissued.
-                                // probe:
-                                // design/review-2026-12-26/repro/t-seq-guard-call-never-issued.gx
-                                // Also reported as (c-select-wake-02) with
-                                // c-select-wake-guard-call-never-issued.gx. (t-seq-02)
-                                tracked.in_scope(ctx, consumer, |ctx| pat.update(ctx))
+                                tracked.run_guard(ctx, consumer, |ctx| pat.update(ctx))
                             }
                         };
-                        let t = if ran { run(ctx) } else { ctx.enter_body(run) };
+                        let t = if seq_world(*flags) && !guard_reentry {
+                            let view = if ctx.event.view == View::Birth {
+                                View::Birth
+                            } else {
+                                View::Step
+                            };
+                            ctx.under(view, run)
+                        } else if guard_reborn && !ctx.event.born() {
+                            ctx.under(View::Reborn, run)
+                        } else if ran {
+                            run(ctx)
+                        } else {
+                            ctx.enter_body(run)
+                        };
                         if let Some(t) = t {
                             guard_tags.push((i, t));
                         }
@@ -1281,6 +1256,7 @@ impl Update for Select {
                 // what stands. A run event's select is the seq lowering's:
                 // its arm is born at every entry, as built.
                 let reentry = entered.replace(i);
+                let arm_reborn = arm_owes_rebirth.take(i);
                 if reentry && !sleep_on_deselect.get(i) {
                     let since = match tracked {
                         Some(tracked) => tracked.unseen(i),
@@ -1293,6 +1269,9 @@ impl Update for Select {
                     (true, _) => Some(View::Wake),
                     (false, true) if ctx.event.view == View::Birth => Some(View::Birth),
                     (false, true) => Some(View::Step),
+                    (false, false) if arm_reborn && !ctx.event.born() => {
+                        Some(View::Reborn)
+                    }
                     (false, false) => None,
                 };
                 let (t, v) = match view {

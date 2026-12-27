@@ -404,7 +404,7 @@ impl Update for FusedKernel {
         let woke = self.slept.take();
         // born again (a seq step's next run): its interior memory starts
         // afresh, as a call site's builtins are reborn
-        if woke && ctx.event.born() {
+        if woke && ctx.event.reborn() {
             crate::stack::with_control(&ctx.control, || self.free_state());
             self.state.fill(0);
             self.tree_size = 0;

@@ -1393,10 +1393,7 @@ impl<'a> ExecCtx<'a> {
     /// cycle, a seq step's entry) is part of that birth.
     pub fn enter_body<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         let prev = self.event.view;
-        self.event.view = match prev {
-            View::Birth | View::Step => prev,
-            View::Cycle | View::Wake => View::Wake,
-        };
+        self.event.view = if prev.reborn() { prev } else { View::Wake };
         let r = f(self);
         self.event.view = prev;
         r

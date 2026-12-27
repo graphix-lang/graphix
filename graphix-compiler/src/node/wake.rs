@@ -8,8 +8,10 @@ use crate::{
     BindId, Event, ExecCtx, Refs, TagValue,
     branch::{Prior, Stamp, VarAliases},
     env::Env,
+    expr::seq::is_step_entry,
     prune::BoundaryRef,
 };
+use netidx_value::Value;
 use nohash::{IntMap, IntSet};
 use parking_lot::Mutex;
 use poolshark::local::LPooled;
@@ -62,6 +64,8 @@ enum CatchUpKind {
         tracked: Arc<IntSet<BindId>>,
         /// Their fires no arm evaluation has read.
         pending: Arc<IntSet<BindId>>,
+        /// Step-entry fires this consumer has not yet spent.
+        entry_owed: Option<Arc<IntSet<BindId>>>,
         /// The pending fires this evaluation was owed: it read them, so it
         /// consumes their bits when it ends.
         taken: Mutex<IntSet<BindId>>,
@@ -102,9 +106,10 @@ impl CatchUp {
         while let Some(s) = scope {
             match &s.kind {
                 CatchUpKind::Body => (),
-                CatchUpKind::Tracker { tracked, pending, taken } => {
+                CatchUpKind::Tracker { tracked, pending, entry_owed, taken } => {
                     if tracked.contains(id) {
-                        let owed = pending.contains(id);
+                        let owed = pending.contains(id)
+                            || entry_owed.as_ref().is_some_and(|e| e.contains(id));
                         if owed {
                             taken.lock().insert(*id);
                         }
@@ -125,28 +130,12 @@ pub(crate) fn in_body<T>(
     ctx: &mut ExecCtx<'_>,
     f: impl FnOnce(&mut ExecCtx<'_>) -> T,
 ) -> T {
-    // CR claude for eric: [bug/high] This opens a scope that owes nothing even when the
-    // body is entered in the update of a seq step's birth, inside the call's
-    // `FreshFrame`. A callee resolved statically in that arm or guard reads its
-    // captures as delivered, since the frame's refs name them; one bound at its
-    // dispatch asks `deliver_owed` here and gets nothing, though its constants fire. So
-    // a step whose callee calls a function value from a select arm or a guard stalls in
-    // its first run, for good, when that function consumes a standing capture. A
-    // handler in a struct is enough: with `let h = { load: |_| read_all(path) }`, a
-    // function whose arm is `` `Load(n) => (h.load)(n) `` never answers the step that
-    // calls it, and answers without the select or when the callee resolves statically.
-    // bind_driven_bodies.md section 4 says a body entered in the update of a step's
-    // birth is part of that birth, and seq_blocks.md 6.3 says every input of a callee
-    // bound as it runs is delivered; the end of seq_blocks.md 6.4 ("a callee bound
-    // inside an arm in a step's callee is delivered nothing") describes the behaviour
-    // here. Proposed: keep the enclosing scope when `ctx.event.born()`, so that only a
-    // body entered later owes nothing, limit the 6.4 sentence to such a body, and pin
-    // an arm and a guard with a static and a run-time-bound callee. The fix is not
-    // built or tested. probe:
-    // design/review-2026-12-26/repro/c-callsite-step-dynamic-callee-in-arm.gx The
-    // choice is D94 in cr-discuss.md. (c-callsite-03)
     let outer = match &ctx.catch_up {
-        Some(outer) if ctx.event.init() && !matches!(outer.kind, CatchUpKind::Body) => {
+        Some(outer)
+            if ctx.event.init()
+                && !ctx.event.born()
+                && !matches!(outer.kind, CatchUpKind::Body) =>
+        {
             outer.clone()
         }
         _ => return f(ctx),
@@ -278,10 +267,48 @@ pub(crate) fn inject(ctx: &mut ExecCtx<'_>, id: BindId, injected: &mut Injected)
         }
         _ => return,
     };
+    inject_fired(ctx, id, v, injected);
+}
+
+fn inject_fired(ctx: &mut ExecCtx<'_>, id: BindId, v: Value, injected: &mut Injected) {
+    let canon = ctx.rt.var(id);
     if !ctx.event.init() {
-        ctx.rt.mark_readers(id);
+        ctx.rt.mark_readers(canon);
     }
-    injected.push((id, ctx.event.variables.put(id, TagValue::fired(v))));
+    ctx.event.injected.push(canon);
+    injected.push((canon, ctx.event.variables.put(canon, TagValue::fired(v))));
+}
+
+/// Deliver an awaited input's catch-up fire: a live non-bottom fire this cycle
+/// wins; otherwise `saved` (captured when the stream genuinely fired before it
+/// went bottom) is delivered fired, falling back to the current standing value.
+fn inject_awaited(
+    ctx: &mut ExecCtx<'_>,
+    id: BindId,
+    saved: Option<Value>,
+    injected: &mut Injected,
+) {
+    if matches!(read_var(ctx, &id), Some(VarRead::Delivered(tv)) if tv.is_fired()) {
+        return;
+    }
+    match saved {
+        Some(v) => inject_fired(ctx, id, v, injected),
+        None => inject(ctx, id, injected),
+    }
+}
+
+fn is_step_entry_id(env: &Env, id: BindId) -> bool {
+    env.by_id.get(&id).is_some_and(|b| is_step_entry(&b.name))
+}
+
+/// Step-entry inputs (`#seqpc` and `#seqs...`) tracked per consumer for a
+/// `CFlag::SeqStep` select: each arm and each guard receives its own one-shot
+/// delivery per run of the step, reset when the select is reborn.
+#[derive(Debug)]
+struct EntryFires {
+    ids: IntSet<BindId>,
+    fired: IntSet<BindId>,
+    spent: Vec<IntSet<BindId>>,
 }
 
 /// The seq machine's fire tracking (`design/seq_blocks.md`): one fire
@@ -289,18 +316,15 @@ pub(crate) fn inject(ctx: &mut ExecCtx<'_>, id: BindId, injected: &mut Injected)
 /// when the input fires and consumed by the arm evaluation that reads it,
 /// so an entered arm receives exactly the fires no reader saw, once, at
 /// the current standing value. A select gives each guard a consumer slot
-/// in the same tracker. The scrutinee and pattern binds (of any enclosing
-/// select) are not delivered by it. Survives sleep.
+/// in the same tracker, and tracks step-entry inputs per consumer.
+/// Pattern binds of an enclosing select are tracked as ordinary inputs;
+/// the select's own pattern binds are bound. Survives sleep.
 #[derive(Debug, Default)]
 pub(crate) struct TrackedFires {
     /// Per arm: the body's free refs. Refreshed at each deselect, when
     /// the arm's subtree is fully materialized; an evaluation that
     /// changed what the arm reads takes out what it reads no more.
     per_arm: Vec<IntSet<BindId>>,
-    /// Per arm: the inputs the pattern binds the body reads are facets
-    /// of. Reading a facet consumes the input's fire; the facet itself
-    /// is never delivered.
-    consumes: Vec<IntSet<BindId>>,
     /// The union of `per_arm`'s keys.
     all: Inputs,
     /// Sound fires no arm evaluation has consumed yet.
@@ -308,6 +332,15 @@ pub(crate) struct TrackedFires {
     /// The cycle each `pending` entry last genuinely fired (excluding quiet
     /// `Tag::MOVED` stands that advance `store_get`'s `Stamp` without firing).
     fired_at: IntMap<BindId, u64>,
+    /// Inputs read by `await(e)` steps in a `SeqMachine`.
+    awaited: IntSet<BindId>,
+    /// Consumer indices that hold an `await(e)` step.
+    await_consumers: ArmMask,
+    /// Last genuinely-fired value for each pending `awaited` input, so an
+    /// awaited stream that went bottom before `await` entry still delivers.
+    awaited_values: IntMap<BindId, Value>,
+    /// Per-consumer step-entry tracking for a `CFlag::SeqStep` select.
+    entry: Option<EntryFires>,
     /// A seq step's `let` fires, the entry of the first later step to
     /// read them: only an entered step takes them.
     carried: IntSet<BindId>,
@@ -339,6 +372,18 @@ fn fires(ctx: &ExecCtx<'_>, id: &BindId) -> bool {
         read_var(ctx, id),
         Some(VarRead::Delivered(tv)) if super::delivered_view(ctx.event, tv).is_fired()
     )
+}
+
+/// A genuine non-bottom fire of `id` in this cycle, excluding catch-up
+/// deliveries injected by `node::wake` and `View::Birth` stale promotions.
+fn genuine_fire(ctx: &ExecCtx<'_>, id: &BindId) -> Option<Value> {
+    if ctx.event.is_injected(id) {
+        return None;
+    }
+    match read_var(ctx, id) {
+        Some(VarRead::Delivered(tv)) if tv.is_fired() => Some(tv.value_cloned()),
+        _ => None,
+    }
 }
 
 /// One bit per arm; inline up to 64 arms.
@@ -381,6 +426,26 @@ impl ArmMask {
 
     pub(super) fn unset(&mut self, i: usize) {
         self.0[i / 64] &= !(1 << (i % 64));
+    }
+
+    pub(super) fn set_all(&mut self, arms: usize) {
+        self.clear(arms);
+        let full = arms / 64;
+        for w in &mut self.0[..full] {
+            *w = u64::MAX;
+        }
+        let rem = arms % 64;
+        if rem > 0 {
+            self.0[full] = (1u64 << rem) - 1;
+        }
+    }
+
+    pub(super) fn take(&mut self, i: usize) -> bool {
+        let was = self.get(i);
+        if was {
+            self.unset(i);
+        }
+        was
     }
 
     pub(super) fn get(&self, i: usize) -> bool {
@@ -462,45 +527,13 @@ pub(crate) type Injected = SmallVec<[(BindId, Prior<TagValue>); 4]>;
 type Scratch = LPooled<IntSet<BindId>>;
 
 impl TrackedFires {
-    /// An arm's tracked inputs into `inputs` and the pattern-bind inputs
-    /// it consumes into `consumes`, both cleared first, from `r`: the
-    /// arm's refs with its own binds in `bound`.
-    fn arm_refs(
-        env: &Env,
-        aliases: Option<&VarAliases>,
-        r: &Refs,
-        inputs: &mut IntSet<BindId>,
-        consumes: &mut IntSet<BindId>,
-    ) {
+    /// An arm's tracked inputs into `inputs`, cleared first, from `r`:
+    /// the arm's refs with its own binds in `bound`.
+    fn arm_refs(aliases: Option<&VarAliases>, r: &Refs, inputs: &mut IntSet<BindId>) {
         inputs.clear();
-        consumes.clear();
         let canon = |id: BindId| aliases.map_or(id, |a| a.var(id));
-        // CR claude for claude: [bug/high] A pattern bind of an enclosing select is not
-        // tracked here; a read of it counts as a read of every input of that select's
-        // scrutinee instead. A seq in the arm loses events both ways. In `select ev { x
-        // => seq go { until live(ready); let v = await(x); v } }` a fire of `ev` while
-        // the `until` waits is never recorded for `x`, so the `await` takes the next
-        // event, or hangs if there is none; `await(ev)`, or a `let y = x` and
-        // `await(y)`, takes the right one. In `select (a, ev) { (x, _) => .. }` a step
-        // that reads `x` spends the pending fire of `ev` too, and a later `await(ev)`
-        // misses an event no step read; `let (x, _) = (a, ev)` does not.
-        // design/seq_blocks.md says `await` takes a fire made while an earlier step was
-        // under way. Track the bind as an input of its own (`bind_event` delivers it
-        // like any variable), so a read of it spends its own fire and `consumes` can
-        // go. That changes a rule the same doc states (the `per_arm` and `consumes`
-        // bullets, and `Binder::SelectPattern`'s comment): a step that reads `x` and
-        // then awaits `ev` will take the same event, as it does today after `let x =
-        // ev`. Update them together. `guard_refs` must then list the pattern's own
-        // binds as bound. probe:
-        // design/review-2026-12-26/repro/c-select-wake-await-pattern-bind.gx
-        // (c-select-wake-03)
         for id in r.refed.difference(&r.bound).copied() {
-            match env.pattern_inputs(id) {
-                None => {
-                    inputs.insert(canon(id));
-                }
-                Some(ids) => consumes.extend(ids.iter().map(|pid| canon(*pid))),
-            }
+            inputs.insert(canon(id));
         }
     }
 
@@ -526,25 +559,39 @@ impl TrackedFires {
                 rebuilt_all = true;
             }
         }
-        for set in self.consumes.iter_mut() {
-            remap_set(set);
-        }
         for set in self.learned.iter_mut() {
             remap_set(set);
         }
         remap_set(&mut self.carried);
+        remap_set(&mut self.awaited);
+        if let Some(entry) = &mut self.entry {
+            remap_set(&mut entry.ids);
+            remap_set(&mut entry.fired);
+            for s in entry.spent.iter_mut() {
+                remap_set(s);
+            }
+        }
         if self.pending.iter().any(|id| aliases.var(*id) != *id) {
             let pending = Arc::make_mut(&mut self.pending);
             remap_set(pending);
         }
-        if self.fired_at.keys().any(|id| aliases.var(*id) != *id) {
-            let old = mem::take(&mut self.fired_at);
-            for (id, c) in old {
+        if self.fired_at.keys().any(|id| aliases.var(*id) != *id)
+            || self.awaited_values.keys().any(|id| aliases.var(*id) != *id)
+        {
+            let old_at = mem::take(&mut self.fired_at);
+            let mut old_vals = mem::take(&mut self.awaited_values);
+            for (id, c) in old_at {
                 let var = aliases.var(id);
-                self.fired_at
-                    .entry(var)
-                    .and_modify(|prev| *prev = (*prev).max(c))
-                    .or_insert(c);
+                let val = old_vals.remove(&id);
+                if self.fired_at.get(&var).is_none_or(|prev| c >= *prev) {
+                    self.fired_at.insert(var, c);
+                    if let Some(v) = val {
+                        self.awaited_values.insert(var, v);
+                    }
+                }
+            }
+            for (id, v) in old_vals {
+                self.awaited_values.entry(aliases.var(id)).or_insert(v);
             }
         }
         if rebuilt_all || self.all.counts.keys().any(|id| aliases.var(*id) != *id) {
@@ -558,17 +605,19 @@ impl TrackedFires {
     /// A tracker over `n` arms, built in `cycle`; `fill(i, r)` collects
     /// arm `i`'s refs.
     pub(crate) fn new(
-        env: &Env,
         cycle: u64,
         n: usize,
         mut fill: impl FnMut(usize, &mut Refs),
     ) -> Self {
         let mut t = TrackedFires {
             per_arm: (0..n).map(|_| IntSet::default()).collect(),
-            consumes: (0..n).map(|_| IntSet::default()).collect(),
             all: Inputs::default(),
             pending: Arc::default(),
             fired_at: IntMap::default(),
+            awaited: IntSet::default(),
+            await_consumers: ArmMask::default(),
+            awaited_values: IntMap::default(),
+            entry: None,
             carried: IntSet::default(),
             ran: ArmMask::new(n),
             clock: vec![ArmClock::Asleep(cycle); n],
@@ -578,12 +627,50 @@ impl TrackedFires {
         for i in 0..n {
             let mut r = Refs::default();
             with_external_refs(|| fill(i, &mut r));
-            Self::arm_refs(env, None, &r, &mut t.per_arm[i], &mut t.consumes[i]);
+            Self::arm_refs(None, &r, &mut t.per_arm[i]);
         }
         for id in t.per_arm.iter().flatten() {
             t.all.add(*id);
         }
         t
+    }
+
+    /// A tracker for a `CFlag::SeqStep` select, tracking step-entry inputs
+    /// (`#seqpc` and `#seqs...`) per consumer (arms and guards alike).
+    pub(crate) fn new_step_select(
+        env: &Env,
+        cycle: u64,
+        n: usize,
+        fill: impl FnMut(usize, &mut Refs),
+    ) -> Self {
+        let mut t = Self::new(cycle, n, fill);
+        let ids: IntSet<BindId> =
+            t.all.keys.iter().copied().filter(|id| is_step_entry_id(env, *id)).collect();
+        t.entry = Some(EntryFires {
+            ids,
+            fired: IntSet::default(),
+            spent: (0..n).map(|_| IntSet::default()).collect(),
+        });
+        t
+    }
+
+    /// Record the inputs awaited by `await(e)` steps and which consumer slots
+    /// are await steps.
+    pub(crate) fn set_awaited(&mut self, awaited: IntSet<BindId>, consumers: ArmMask) {
+        self.awaited = awaited;
+        self.await_consumers = consumers;
+        self.aliases_read_at = u64::MAX;
+    }
+
+    /// Clear per-consumer step-entry tracking when the select is reborn for a
+    /// new run of its step.
+    pub(crate) fn clear_entry(&mut self) {
+        if let Some(entry) = &mut self.entry {
+            entry.fired.clear();
+            for s in &mut entry.spent {
+                s.clear();
+            }
+        }
     }
 
     /// Arm `i` is deselected: it falls asleep this cycle, and its refs
@@ -601,10 +688,11 @@ impl TrackedFires {
         self.sync_aliases(ctx.rt.var_aliases());
         let Self {
             per_arm,
-            consumes,
             all,
             pending,
             fired_at,
+            awaited_values,
+            entry,
             carried,
             clock,
             learned,
@@ -622,17 +710,25 @@ impl TrackedFires {
             fill(&mut r);
         }
         let old = mem::take(&mut per_arm[i]);
-        Self::arm_refs(
-            &ctx.env,
-            Some(ctx.rt.var_aliases()),
-            &r,
-            &mut per_arm[i],
-            &mut consumes[i],
-        );
+        Self::arm_refs(Some(ctx.rt.var_aliases()), &r, &mut per_arm[i]);
         for id in per_arm[i].iter() {
             if !old.contains(id) {
                 all.add(*id);
-                if !learned[i].contains(id)
+                if let Some(entry) = entry.as_mut()
+                    && is_step_entry_id(&ctx.env, *id)
+                {
+                    entry.ids.insert(*id);
+                    if !learned[i].contains(id)
+                        && entry.fired.contains(id)
+                        && let Some(woke) = woke
+                        && ctx
+                            .rt
+                            .store_get(id)
+                            .is_some_and(|(_, stamp)| stamp.delivered_since(woke))
+                    {
+                        entry.spent[i].insert(*id);
+                    }
+                } else if !learned[i].contains(id)
                     && pending.contains(id)
                     && let Some(woke) = woke
                     && ctx
@@ -642,13 +738,22 @@ impl TrackedFires {
                 {
                     Arc::make_mut(pending).remove(id);
                     fired_at.remove(id);
+                    awaited_values.remove(id);
                 }
             }
         }
         learned[i].clear();
         for id in old.iter() {
             if !per_arm[i].contains(id) {
-                Self::unread(all, pending, fired_at, carried, id)
+                Self::unread(
+                    all,
+                    pending,
+                    fired_at,
+                    awaited_values,
+                    carried,
+                    entry.as_mut(),
+                    id,
+                )
             }
         }
     }
@@ -659,15 +764,26 @@ impl TrackedFires {
         all: &mut Inputs,
         pending: &mut Arc<IntSet<BindId>>,
         fired_at: &mut IntMap<BindId, u64>,
+        awaited_values: &mut IntMap<BindId, Value>,
         carried: &mut IntSet<BindId>,
+        entry: Option<&mut EntryFires>,
         id: &BindId,
     ) {
         if all.drop_one(id) {
             if pending.contains(id) {
                 Arc::make_mut(pending).remove(id);
                 fired_at.remove(id);
+                awaited_values.remove(id);
             }
             carried.remove(id);
+            if let Some(entry) = entry
+                && entry.ids.remove(id)
+            {
+                entry.fired.remove(id);
+                for s in &mut entry.spent {
+                    s.remove(id);
+                }
+            }
         }
     }
 
@@ -692,48 +808,74 @@ impl TrackedFires {
             return;
         }
         let aliases = ctx.rt.var_aliases();
-        let (mut inputs, mut consumed): (Scratch, Scratch) =
-            (LPooled::take(), LPooled::take());
+        let mut inputs: Scratch = LPooled::take();
         if first {
             let mut r = Refs::without_callees();
             fill(&mut r);
-            Self::arm_refs(&ctx.env, Some(aliases), &r, &mut inputs, &mut consumed);
-            let Self { per_arm, consumes, all, pending, fired_at, .. } = self;
+            Self::arm_refs(Some(aliases), &r, &mut inputs);
+            let Self { per_arm, all, pending, fired_at, awaited_values, entry, .. } =
+                self;
             for id in inputs.drain() {
                 if per_arm[i].insert(id) {
                     all.add(id);
-                    if pending.contains(&id) {
+                    if let Some(entry) = entry.as_mut()
+                        && is_step_entry_id(&ctx.env, id)
+                    {
+                        entry.ids.insert(id);
+                        entry.spent[i].insert(id);
+                    } else if pending.contains(&id) {
                         Arc::make_mut(pending).remove(&id);
                         fired_at.remove(&id);
+                        awaited_values.remove(&id);
                     }
                 }
             }
-            consumes[i].extend(consumed.drain());
         }
         if !changed {
             return;
         }
         let mut r = Refs::default();
         with_external_refs(|| fill(&mut r));
-        Self::arm_refs(&ctx.env, Some(aliases), &r, &mut inputs, &mut consumed);
-        let Self { per_arm, all, pending, fired_at, carried, learned, .. } = self;
+        Self::arm_refs(Some(aliases), &r, &mut inputs);
+        let Self {
+            per_arm,
+            all,
+            pending,
+            fired_at,
+            awaited_values,
+            carried,
+            entry,
+            learned,
+            ..
+        } = self;
         let learned = &mut learned[i];
         learned.retain(|id| inputs.contains(id));
         per_arm[i].retain(|id| {
             let read = inputs.contains(id);
             if !read {
-                Self::unread(all, pending, fired_at, carried, id)
+                Self::unread(
+                    all,
+                    pending,
+                    fired_at,
+                    awaited_values,
+                    carried,
+                    entry.as_mut(),
+                    id,
+                )
             }
             read
         });
         for id in inputs.drain() {
-            if !per_arm[i].contains(&id)
-                && learned.insert(id)
-                && pending.contains(&id)
-                && fires(ctx, &id)
-            {
-                Arc::make_mut(pending).remove(&id);
-                fired_at.remove(&id);
+            if !per_arm[i].contains(&id) && learned.insert(id) && fires(ctx, &id) {
+                if let Some(entry) = entry.as_mut()
+                    && entry.ids.contains(&id)
+                {
+                    entry.spent[i].insert(id);
+                } else if pending.contains(&id) {
+                    Arc::make_mut(pending).remove(&id);
+                    fired_at.remove(&id);
+                    awaited_values.remove(&id);
+                }
             }
         }
     }
@@ -761,7 +903,16 @@ impl TrackedFires {
         let carry_vars: Option<Scratch> =
             carried.map(|c| c.iter().map(|id| ctx.rt.var(*id)).collect());
         let Self {
-            all, pending, fired_at, carried: carried_bits, per_arm, learned, ..
+            all,
+            pending,
+            fired_at,
+            awaited,
+            awaited_values,
+            entry,
+            carried: carried_bits,
+            per_arm,
+            learned,
+            ..
         } = self;
         // CR claude for claude: [bug/medium] A seq step that names `ev` in plain text
         // reads it once, through its entry snapshot, but `ev` is in the step's
@@ -780,8 +931,32 @@ impl TrackedFires {
             .flat_map(|i| per_arm[*i].iter().chain(learned[*i].iter()).copied())
             .collect();
         for id in all.keys.iter() {
+            if let Some(entry) = entry.as_mut()
+                && entry.ids.contains(id)
+            {
+                if fires(ctx, id) {
+                    entry.fired.insert(*id);
+                    for &i in evaluated {
+                        if per_arm[i].contains(id) || learned[i].contains(id) {
+                            entry.spent[i].insert(*id);
+                        }
+                    }
+                }
+                continue;
+            }
             let carry = carry_vars.as_ref().is_some_and(|c| c.contains(id));
-            if (carry || !seen.contains(id)) && fires(ctx, id) {
+            if !(carry || !seen.contains(id)) {
+                continue;
+            }
+            if !carry && awaited.contains(id) {
+                if let Some(v) = genuine_fire(ctx, id) {
+                    if !pending.contains(id) {
+                        Arc::make_mut(pending).insert(*id);
+                    }
+                    fired_at.insert(*id, cycle);
+                    awaited_values.insert(*id, v);
+                }
+            } else if fires(ctx, id) {
                 if carry {
                     carried_bits.insert(*id);
                 } else {
@@ -808,7 +983,9 @@ impl TrackedFires {
         };
         self.sync_aliases(ctx.rt.var_aliases());
         let cycle = ctx.rt.cycle();
-        let Self { all, pending, fired_at, per_arm, .. } = self;
+        let Self {
+            all, pending, fired_at, awaited, awaited_values, entry, per_arm, ..
+        } = self;
         for id in all.keys.iter() {
             if fired_at.get(id) == Some(&cycle) || ctx.event.variables.contains_key(id) {
                 continue;
@@ -816,37 +993,54 @@ impl TrackedFires {
             let Some(fires) = late.get(&ctx.event.variables.var(*id)) else {
                 continue;
             };
-            let inside = fires.iter().any(|(r, tv)| {
-                tv.tag().triggers()
-                    && r.root == root
-                    && per_arm
-                        .iter()
-                        .enumerate()
-                        .any(|(i, ids)| ids.contains(id) && holds(i, r.boundary.as_ref()))
+            let is_entry = entry.as_ref().is_some_and(|e| e.ids.contains(id));
+            let is_awaited = !is_entry && awaited.contains(id);
+            let matched = fires.iter().find_map(|(r, tv)| {
+                let ok = if is_entry || is_awaited {
+                    tv.is_fired()
+                } else {
+                    tv.tag().triggers()
+                };
+                (ok && r.root == root
+                    && per_arm.iter().enumerate().any(|(i, ids)| {
+                        ids.contains(id) && holds(i, r.boundary.as_ref())
+                    }))
+                .then_some(tv)
             });
-            if inside {
+            if let Some(tv) = matched {
                 if let crate::branch::RtView::Fork(f) = &ctx.rt {
                     f.note_read(*id);
                 }
-                if !pending.contains(id) {
-                    Arc::make_mut(pending).insert(*id);
+                if is_entry {
+                    if let Some(entry) = entry.as_mut() {
+                        entry.fired.insert(*id);
+                    }
+                } else {
+                    if !pending.contains(id) {
+                        Arc::make_mut(pending).insert(*id);
+                    }
+                    fired_at.insert(*id, cycle);
+                    if is_awaited {
+                        awaited_values.insert(*id, tv.value_cloned());
+                    }
                 }
-                fired_at.insert(*id, cycle);
             }
         }
     }
 
-    /// Run `update` under arm `i`'s catch-up scope, without delivering
-    /// tracked fires (a select guard, which reads only its pattern binds).
-    pub(crate) fn in_scope<T>(
+    /// Run `update` for a guard under consumer `i`'s catch-up scope,
+    /// delivering its own per-consumer step-entry fires (if any).
+    pub(crate) fn run_guard<T>(
         &mut self,
         ctx: &mut ExecCtx<'_>,
         i: usize,
         update: impl FnOnce(&mut ExecCtx<'_>) -> T,
     ) -> T {
+        let injected = self.deliver_entry(ctx, i);
         let scope = self.open(ctx, i);
         let r = update(ctx);
         self.ran(ctx, i, scope);
+        Self::restore(ctx.event, injected);
         r
     }
 
@@ -896,12 +1090,24 @@ impl TrackedFires {
             Some(outer) => self.clock[i].unseen().min(outer.unseen),
             None => self.clock[i].unseen(),
         };
+        let entry_owed = self
+            .entry
+            .as_ref()
+            .filter(|e| !e.fired.is_empty())
+            .map(|e| {
+                let spent = &e.spent[i];
+                let owed: IntSet<BindId> =
+                    e.fired.iter().filter(|id| !spent.contains(id)).copied().collect();
+                Arc::new(owed)
+            })
+            .filter(|s| !s.is_empty());
         let scope = CatchUp {
             unseen,
             fresh: ctx.catch_up.as_deref().is_some_and(|o| o.fresh),
             kind: CatchUpKind::Tracker {
                 tracked: self.all.keys.clone(),
                 pending: self.pending.clone(),
+                entry_owed,
                 taken: Mutex::default(),
             },
             outer: ctx.catch_up.clone(),
@@ -925,10 +1131,16 @@ impl TrackedFires {
             };
             drop(scope);
             if !taken.is_empty() {
-                let pending = Arc::make_mut(&mut self.pending);
                 for id in taken.iter() {
-                    pending.remove(id);
-                    self.fired_at.remove(id);
+                    if let Some(entry) = &mut self.entry
+                        && entry.ids.contains(id)
+                    {
+                        entry.spent[i].insert(*id);
+                    } else {
+                        Arc::make_mut(&mut self.pending).remove(id);
+                        self.fired_at.remove(id);
+                        self.awaited_values.remove(id);
+                    }
                 }
             }
         }
@@ -980,31 +1192,60 @@ impl TrackedFires {
         }
     }
 
-    /// Consume the bits arm `i` reads, injecting one catch-up FIRED
-    /// delivery at the current standing value for each input not
-    /// delivered live this cycle. Returns the injected entries for
-    /// [`Self::restore`]; a bottomed or vanished input spends its bit
-    /// and injects nothing. An input the arm learned as it ran spends
-    /// its bit where it fires this cycle, and is delivered nothing.
-    fn deliver(&mut self, ctx: &mut ExecCtx<'_>, i: usize) -> Injected {
+    /// Deliver per-consumer step-entry fires that consumer `i` reads and has
+    /// not yet spent in this run.
+    fn deliver_entry(&mut self, ctx: &mut ExecCtx<'_>, i: usize) -> Injected {
         self.sync_aliases(ctx.rt.var_aliases());
         let mut injected = Injected::new();
+        let Some(entry) = &mut self.entry else { return injected };
+        if entry.fired.is_empty() {
+            return injected;
+        }
+        let Some(set) = self.per_arm.get(i) else { return injected };
+        let spent = &mut entry.spent[i];
+        let read: SmallVec<[BindId; 8]> = entry
+            .fired
+            .iter()
+            .filter(|id| set.contains(id) && !spent.contains(id))
+            .copied()
+            .collect();
+        for id in read {
+            spent.insert(id);
+            inject(ctx, id, &mut injected);
+        }
+        injected
+    }
+
+    /// Consume the bits arm `i` reads, injecting one catch-up FIRED
+    /// delivery at the current standing value for each input not
+    /// delivered live this cycle (or the last genuinely-fired value for
+    /// an awaited stream that went bottom before entry). Returns the
+    /// injected entries for [`Self::restore`]; a bottomed or vanished
+    /// non-awaited input spends its bit and injects nothing. An input
+    /// the arm learned as it ran spends its bit where it fires this
+    /// cycle, and is delivered nothing.
+    fn deliver(&mut self, ctx: &mut ExecCtx<'_>, i: usize) -> Injected {
+        let mut injected = self.deliver_entry(ctx, i);
         if self.pending.is_empty() {
             return injected;
         }
-        let Self { per_arm, consumes, pending, fired_at, learned, .. } = self;
+        let Self {
+            per_arm,
+            pending,
+            fired_at,
+            awaited,
+            await_consumers,
+            awaited_values,
+            learned,
+            ..
+        } = self;
         let pending = Arc::make_mut(pending);
-        if let Some(consumed) = consumes.get(i) {
-            for id in consumed.iter() {
-                pending.remove(id);
-                fired_at.remove(id);
-            }
-        }
         if let Some(learned) = learned.get(i) {
             for id in learned.iter() {
                 if pending.contains(id) && fires(ctx, id) {
                     pending.remove(id);
                     fired_at.remove(id);
+                    awaited_values.remove(id);
                 }
             }
         }
@@ -1014,34 +1255,26 @@ impl TrackedFires {
         } else {
             set.iter().filter(|id| pending.contains(id)).copied().collect()
         };
-        // CR claude for claude: [bug/high] A call in a later arm of a step's select is
-        // never issued, and the seq hangs. A step's call is issued when `pc` or one of
-        // its argument snapshots is delivered fired, and an arm taken after the step's
-        // entry gets that delivery from here. `pending` holds one bit per input for the
-        // whole select, so the first arm that reads an input spends it for every other
-        // arm. `seq start { select live(ready) { false => slow(msg), true => slow(msg)
-        // } }` never completes if `ready` turns true while the first call is in flight,
-        // and the seq drops every later start; with another argument in the first arm
-        // it completes. A write is lost the same way, with no hang: in `{ false => {
-        // println("[msg]"); never() }, true => { o <- msg; 1 } }` the seq completes and
-        // `o` is never written. Keep the step's entry (`pc` and the step's snapshots)
-        // as a bit per consumer, spent by that consumer's first evaluation in the run,
-        // so each arm's calls and writes happen once per entry whichever arms ran
-        // before it. probe:
-        // design/review-2026-12-26/repro/t-seq-second-arm-call-never-issued.gx Also
-        // reported as (c-select-wake-01) with
-        // c-select-wake-later-arm-call-never-issued.gx. (t-seq-01)
+        let is_await = await_consumers.get(i);
         for id in read {
             pending.remove(&id);
             fired_at.remove(&id);
-            inject(ctx, id, &mut injected);
+            let saved = awaited_values.remove(&id);
+            if is_await && awaited.contains(&id) {
+                inject_awaited(ctx, id, saved, &mut injected);
+            } else {
+                inject(ctx, id, &mut injected);
+            }
         }
         injected
     }
 
     pub(crate) fn restore(event: &mut Event, injected: Injected) {
-        for (id, prior) in injected {
-            event.variables.put_back(id, prior)
+        for (id, prior) in injected.into_iter().rev() {
+            event.variables.put_back(id, prior);
+            if let Some(pos) = event.injected.iter().rposition(|x| *x == id) {
+                event.injected.remove(pos);
+            }
         }
     }
 
@@ -1061,11 +1294,13 @@ impl TrackedFires {
         let stale = |id: &BindId| self.fired_at.get(id).is_none_or(|c| *c < since);
         if canon.iter().any(|id| self.pending.contains(id) && stale(id)) {
             let fired_at = &mut self.fired_at;
+            let awaited_values = &mut self.awaited_values;
             Arc::make_mut(&mut self.pending).retain(|id| {
                 let drop =
                     canon.contains(id) && fired_at.get(id).is_none_or(|c| *c < since);
                 if drop {
                     fired_at.remove(id);
+                    awaited_values.remove(id);
                 }
                 !drop
             });

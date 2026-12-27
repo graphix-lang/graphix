@@ -186,7 +186,7 @@ fn env_decode_preserves_all_binder_variants_and_mutability() {
     env.mark_mutable(plain_mut);
 
     let cases: [(&str, Binder, bool); 8] = [
-        ("sel", Binder::SelectPattern(Arc::from_iter([plain_imm, plain_mut])), false),
+        ("sel", Binder::SelectPattern, false),
         ("letp", Binder::LetPattern, true),
         ("refn", Binder::Referent, true),
         ("arg", Binder::Formal, false),
@@ -233,10 +233,7 @@ fn env_decode_preserves_all_binder_variants_and_mutability() {
 
     let sel = lookup("sel");
     assert!(!sel.mutable);
-    match &sel.binder {
-        Some(Binder::SelectPattern(ids)) => assert_eq!(&ids[..], &[r_imm.id, r_mut.id]),
-        other => panic!("expected SelectPattern, got {other:?}"),
-    }
+    assert!(matches!(sel.binder, Some(Binder::SelectPattern)));
     assert!(
         matches!(lookup("letp").binder, Some(Binder::LetPattern))
             && lookup("letp").mutable

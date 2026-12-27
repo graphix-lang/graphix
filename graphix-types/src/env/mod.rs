@@ -68,11 +68,8 @@ pub struct Bind {
 /// What bound a binding, when it is not a plain `let` name.
 #[derive(Debug, Clone, Pack)]
 pub enum Binder {
-    /// A select arm's pattern, with the inputs whose fires reach that
-    /// select's scrutinee (closed over enclosing pattern binds): a facet
-    /// of the scrutinee delivery, so no nested select tracks it for wake
-    /// catch-up, and an arm that reads it consumes those inputs' fires.
-    SelectPattern(Arc<[BindId]>),
+    /// A select arm's pattern.
+    SelectPattern,
     /// A destructuring `let`'s pattern: the type a wider writer needs is
     /// written on the pattern, not the name.
     LetPattern,
@@ -704,22 +701,9 @@ impl Env {
         });
     }
 
-    /// Record that `id` is bound by a select arm's pattern, over a
-    /// scrutinee whose fires come from `inputs`.
-    pub fn mark_pattern_bind(&mut self, id: BindId, inputs: Arc<[BindId]>) {
-        if let Some(b) = self.by_id.get_mut(&id) {
-            Arc::make_mut(b).binder = Some(Binder::SelectPattern(inputs));
-        }
-    }
-
-    /// The inputs a pattern bind is a facet of: those whose fires reach
-    /// its select's scrutinee, closed over enclosing pattern binds.
-    /// `None` for any other bind.
-    pub fn pattern_inputs(&self, id: BindId) -> Option<&[BindId]> {
-        match self.by_id.get(&id).and_then(|b| b.binder.as_ref()) {
-            Some(Binder::SelectPattern(inputs)) => Some(inputs),
-            _ => None,
-        }
+    /// Record that `id` is bound by a select arm's pattern.
+    pub fn mark_pattern_bind(&mut self, id: BindId) {
+        self.mark_binder(id, Binder::SelectPattern);
     }
 
     /// Record `binder` on `id`.
