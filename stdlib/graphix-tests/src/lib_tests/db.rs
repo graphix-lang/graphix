@@ -1908,3 +1908,58 @@ run_with_tempdir!(
         Ok(())
     }
 );
+
+run!(
+    db_tree_refuses_tuple_key_differing_only_in_same_name_abstract,
+    r#"{
+    type Id<'a> = Abstract<i64>;
+    impl<'a> Cast for Id<'a> {};
+    type UK = (`Row, Id<`User>, Id<`User>);
+    type OK = (`Row, Id<`Order>, Id<`Order>);
+    let d: db::Db = never();
+    let t: Result<db::Tree<[UK, OK], string>, `DbError(string)> = db::tree(d, "t");
+    t
+}"#,
+    refused("share the abstract tag Id");
+    FuseExpect::None
+);
+
+run!(
+    db_tree_refuses_struct_value_differing_only_in_same_name_abstract,
+    r#"{
+    type Id<'a> = Abstract<i64>;
+    impl<'a> Cast for Id<'a> {};
+    type UserRow = {id: Id<`User>, at: i64};
+    type OrderRow = {id: Id<`Order>, at: i64};
+    let d: db::Db = never();
+    let t: Result<db::Tree<i64, [UserRow, OrderRow]>, `DbError(string)> = db::tree(d, "t");
+    t
+}"#,
+    refused("share the abstract tag Id");
+    FuseExpect::None
+);
+
+run_with_tempdir!(
+    name: db_disjoint_composite_same_name_abstract_keys_stay_distinct,
+    code: r#"{{
+        type Id<'a> = Abstract<i64>;
+        impl<'a> Cast for Id<'a> {{}};
+        type Key = [{{k: `U, id: Id<`User>}}, {{k: `O, id: Id<`Order>}}];
+        let u: Key = {{k: `U, id: Id(1)}};
+        let o: Key = {{k: `O, id: Id(1)}};
+        seq {{
+            let d = db::open("{}")$;
+            let t: db::Tree<Key, string> = db::tree(d, "t")$;
+            let a = db::insert(t, u, "user one")$;
+            let b = db::insert(t, o, "order one")$;
+            let cu = db::get(t, u)$;
+            let co = db::get(t, o)$;
+            (a, b, cu, co)
+        }}
+    }}"#,
+    setup: |td| { td.path().join("disjoint_composite_ids.db") },
+    expect: |v: Value| -> Result<()> {
+        assert_eq!(v.to_string(), r#"[null, null, "user one", "order one"]"#);
+        Ok(())
+    }
+);

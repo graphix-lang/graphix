@@ -220,3 +220,199 @@ fn pack_refusal_catches_shared_abstract_tags_and_walks_dags_linearly() {
     let steps = WALK_STEPS.with(|n| n.get());
     assert!(steps <= 128, "{steps} pack_walk steps over a depth-30 shared DAG");
 }
+
+#[test]
+fn pack_refusal_checks_composites_nested_aliases_and_alias_dags() {
+    use crate::{
+        TypArc,
+        expr::ModPath,
+        typ::{Bound, RigidRef, tvar::Level},
+    };
+
+    let mut defs: Vec<(String, String)> = vec![
+        ("Id<'a>".into(), "Abstract<i64>".into()),
+        ("Meters".into(), "Abstract<f64>".into()),
+        ("Feet".into(), "Abstract<f64>".into()),
+        ("U".into(), "`User".into()),
+        ("Same<'x>".into(), "'x".into()),
+        ("WrapSet<'x>".into(), "['x, null]".into()),
+        ("UserEvent".into(), "{id: Id<`User>, by: Id<`User>, at: i64}".into()),
+        ("OrderEvent".into(), "{id: Id<`Order>, by: Id<`Order>, at: i64}".into()),
+        ("Rec<'a>".into(), "[`Nil, `Cons('a, Rec<'a>)]".into()),
+        ("A0".into(), "[`A0, `D0]".into()),
+        ("B0".into(), "[`B0, `C0]".into()),
+        ("P0".into(), "i64".into()),
+        ("Q0".into(), "i64".into()),
+        ("Number".into(), "[i64, f64]".into()),
+    ];
+    for i in 1..26 {
+        defs.push((format!("A{i}"), format!("[A{}, B{}]", i - 1, i - 1)));
+        defs.push((format!("B{i}"), format!("[B{}, A{}]", i - 1, i - 1)));
+        defs.push((format!("P{i}"), format!("(P{}, Q{})", i - 1, i - 1)));
+        defs.push((format!("Q{i}"), format!("(Q{}, P{})", i - 1, i - 1)));
+    }
+    let def_refs: Vec<(&str, &str)> = defs.iter().map(|(k, v)| (&**k, &**v)).collect();
+    let (env, _) = typed(&def_refs, "i64");
+    let root = ModPath::root();
+    let parse = |s: &str| {
+        let t = parse_type(s).unwrap().scope_refs(&root);
+        t.seed_refs(&env);
+        t
+    };
+
+    // Colliding composites and self-applied aliases must be refused.
+    for bad in [
+        "[UserEvent, OrderEvent]",
+        "[{id: Id<`User>, at: i64}, {id: Id<`Order>, at: i64}]",
+        "[{x: [Id<`User>, null]}, {x: [Id<`Order>, null]}]",
+        "[{k: [i64, `A], id: Id<`User>}, {k: [string, `A], id: Id<`Order>}]",
+        "[(Id<`User>, i64), (Id<`Order>, i64)]",
+        "[(`Row, Id<`User>, Id<`User>), (`Row, Id<`Order>, Id<`Order>)]",
+        "[(Array<i64>, Id<`User>), (Array<string>, Id<`Order>)]",
+        "[(List<i64>, Id<`User>), (List<string>, Id<`Order>)]",
+        "[(Map<i64, i64>, Id<`User>), (Map<string, string>, Id<`Order>)]",
+        "[(Number, Id<`User>), (i64, Id<`Order>)]",
+        "[([i64, f64], Id<`User>), (i64, Id<`Order>)]",
+        "[`A(Id<`User>), `A(Id<`Order>)]",
+        "[Array<Id<`User>>, Array<Id<`Order>>]",
+        "[List<Id<`User>>, List<Id<`Order>>]",
+        "[Map<Id<`User>, i64>, Map<Id<`Order>, i64>]",
+        "[Map<i64, Id<`User>>, Map<i64, Id<`Order>>]",
+        "[Error<Id<`User>>, Error<Id<`Order>>]",
+        "[Rec<Id<`User>>, Rec<Id<`Order>>]",
+        "[Same<Same<Id<`User>>>, Id<`Order>]",
+        "[Same<Same<Same<Id<`User>>>>, Id<`Order>]",
+        "[{id: Same<Same<Id<`User>>>}, {id: Id<`Order>}]",
+        "[Same<Same<{id: Id<`User>}>>, {id: Id<`Order>}]",
+        "[WrapSet<WrapSet<Id<`User>>>, Id<`Order>]",
+    ] {
+        let t = parse(bad);
+        assert!(t.pack_refusal(&env).is_some(), "PackData should refuse {bad}");
+    }
+
+    // Disjoint composites and identical aliased types stay accepted.
+    for ok in [
+        "[{a: Id<`User>}, {b: Id<`Order>}]",
+        "[`A(Id<`User>), `B(Id<`Order>)]",
+        "[`A(Id<`User>), `A(Id<`Order>, i64)]",
+        "[{k: `A, id: Id<`User>}, {k: `B, id: Id<`Order>}]",
+        "[(Id<`User>, `A), (Id<`Order>, `B)]",
+        "[(Id<`User>, i64), (Id<`Order>, string)]",
+        "[(Meters, Id<`User>), (Feet, Id<`Order>)]",
+        "[Array<Meters>, Array<Feet>]",
+        "[Array<Id<`User>>, List<Id<`Order>>]",
+        "[Map<`A, Id<`User>>, Map<`B, Id<`Order>>]",
+        "[Map<Id<`User>, `A>, Map<Id<`Order>, `B>]",
+        "[Error<`A(Id<`User>)>, Error<`B(Id<`Order>)>]",
+        "[Rec<Meters>, Rec<Feet>]",
+        "[{id: Id<`User>}, {id: Id<U>}]",
+        "[Id<[Same<Same<`A>>, `B]>, Id<[`A, `B]>]",
+        "[Id<[Same<Same<[`A, `B]>>, `C]>, Id<[`A, `B, `C]>]",
+    ] {
+        let t = parse(ok);
+        assert!(t.pack_refusal(&env).is_none(), "PackData should admit {ok}");
+    }
+
+    // Sealed rigid and unfilled App interactions inside and beside composites.
+    let mk_var = |name: &'static str, bounds: &[Type]| {
+        Type::Rigid(RigidRef::single(
+            ArcStr::from(name),
+            bounds.iter().cloned(),
+            [],
+            Level::GENERIC,
+            false,
+            0,
+        ))
+    };
+    let pack = Type::Bound(Bound::PackData);
+    let p = mk_var("p", &[pack.clone()]);
+    let p2 = mk_var("p2", &[pack.clone()]);
+    let n = mk_var("n", &[parse("[i64, f64]")]);
+    let s = mk_var("s", &[parse("string")]);
+    let dag_var = mk_var("d", &[parse("A25"), pack.clone()]);
+    let ctor_c = mk_var("c", &[]);
+    let app = |c: &Type, a: Type| Type::App(TypArc::new(c.clone()), TypArc::new(a));
+    let tuple2 = |a: Type, b: Type| Type::Tuple(TypSlice::from_iter([a, b]));
+    let union2 = |a: Type, b: Type| Type::Set(TypSlice::from_iter([a, b]));
+    let id_u = parse("Id<`User>");
+    let id_o = parse("Id<`Order>");
+
+    assert!(
+        union2(p.clone(), tuple2(id_u.clone(), parse("i64")))
+            .pack_refusal(&env)
+            .is_some()
+    );
+    assert!(
+        union2(p.clone(), tuple2(parse("i64"), parse("string")))
+            .pack_refusal(&env)
+            .is_none()
+    );
+    assert!(
+        union2(tuple2(p.clone(), parse("i64")), tuple2(id_u.clone(), parse("i64")))
+            .pack_refusal(&env)
+            .is_some()
+    );
+    assert!(
+        union2(tuple2(p.clone(), parse("`A")), tuple2(id_u.clone(), parse("`B")))
+            .pack_refusal(&env)
+            .is_none()
+    );
+    assert!(
+        union2(tuple2(p.clone(), parse("i64")), tuple2(p2, parse("i64")))
+            .pack_refusal(&env)
+            .is_some()
+    );
+    assert!(
+        union2(tuple2(n, id_u.clone()), tuple2(parse("i64"), id_o.clone()))
+            .pack_refusal(&env)
+            .is_some()
+    );
+    assert!(
+        union2(tuple2(s, id_u.clone()), tuple2(parse("i64"), id_o.clone()))
+            .pack_refusal(&env)
+            .is_none()
+    );
+    assert!(
+        union2(p.clone(), tuple2(p.clone(), parse("i64"))).pack_refusal(&env).is_some()
+    );
+    assert!(
+        union2(
+            tuple2(app(&ctor_c, parse("i64")), parse("i64")),
+            tuple2(id_u.clone(), parse("i64"))
+        )
+        .pack_refusal(&env)
+        .is_some()
+    );
+    assert!(
+        union2(
+            tuple2(app(&ctor_c, parse("i64")), parse("i64")),
+            tuple2(app(&ctor_c, parse("string")), parse("i64"))
+        )
+        .pack_refusal(&env)
+        .is_some()
+    );
+    assert!(
+        union2(
+            tuple2(app(&ctor_c, parse("i64")), parse("`A")),
+            tuple2(app(&ctor_c, parse("string")), parse("`B"))
+        )
+        .pack_refusal(&env)
+        .is_none()
+    );
+
+    // Alias DAG bound and composite alias DAG walk linearly (not 2^26).
+    WIRE_STEPS.with(|c| c.set(0));
+    assert!(union2(dag_var, id_u.clone()).pack_refusal(&env).is_none());
+    let steps = WIRE_STEPS.with(|c| c.get());
+    assert!(steps <= 512, "{steps} wire steps on depth-26 alias DAG bound");
+
+    WIRE_STEPS.with(|c| c.set(0));
+    assert!(parse("[A25, Id<`User>]").pack_refusal(&env).is_none());
+    let steps = WIRE_STEPS.with(|c| c.get());
+    assert!(steps <= 512, "{steps} wire steps on depth-26 alias union");
+
+    WIRE_STEPS.with(|c| c.set(0));
+    assert!(parse("[(P25, Id<`User>), (Q25, Id<`Order>)]").pack_refusal(&env).is_some());
+    let steps = WIRE_STEPS.with(|c| c.get());
+    assert!(steps <= 512, "{steps} wire steps on depth-26 tuple alias DAG");
+}
