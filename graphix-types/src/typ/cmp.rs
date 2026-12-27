@@ -927,6 +927,19 @@ impl Type {
         self.detach_open_refs_memo(env, &mut memo)
     }
 
+    // CR claude for claude: [bug/medium] The Tuple, Set, Variant and Abstract arms
+    // (through DetachMemo::detach_slice) and the Settled arm recurse with no
+    // ensure_sufficient; only the other arms are guarded. A flat chain of typedefs or
+    // lets makes a type as deep as the program is long, so fusing a select over it
+    // (DefType::resolve from StructPatternNode::may_admit_memo) overflows the runtime
+    // thread's stack and aborts the process, while --check accepts the program and
+    // --no-fusion builds it: 8000 typedefs `type A1 = [`N(A0), `Z]`, or 20000 lets `let
+    // x1 = (x0, 1)` given to a generic function that selects on its argument. Answer
+    // the leaf arms first and guard the rest of the match once instead of arm by arm.
+    // The `flattype` pin in deep_nesting.rs cannot catch this at any depth, since it
+    // nests arrays, whose arm is guarded: add a tuple and a variant chain of 20000
+    // links with a select over the last. probe:
+    // design/review-2026-12-26/repro/x-stack-detach-overflow.sh (x-stack-01)
     fn detach_open_refs_memo(
         &self,
         env: Option<&Env>,
@@ -1054,6 +1067,14 @@ impl DetachMemo {
         if let Some(cached) = self.slices.get(&addr) {
             return cached.clone();
         }
+        // CR claude for claude: [bug/medium] This recursion has no `ensure_sufficient`,
+        // and the tuple, set, variant and abstract arms of `detach_open_refs_memo`
+        // reach it without one, so a type nested deeply through them overflows the
+        // stack and aborts the process while fusion builds a kernel
+        // (`DefFnType::resolve`). The check accepts the program and the same chain of
+        // arrays builds. Wrap the call here, which covers all four arms and `DefSlice`,
+        // and add a tuple and a variant type chain to deep_nesting.rs. probe:
+        // design/review-2026-12-26/repro/x-rerun-4-detach-slice-stack.sh (x-rerun-4-03)
         let res = Type::cow_slice(ts, |t| t.detach_open_refs_memo(env, self));
         self.slices.insert(addr, res.clone());
         res

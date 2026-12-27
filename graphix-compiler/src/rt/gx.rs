@@ -854,6 +854,17 @@ impl GX {
         // behind anything its variable has waiting or was given.
         self.prune_stale_timers(timer_fires);
         let mut due: LPooled<Vec<(BindId, VarUpdate, Via)>> = LPooled::take();
+        // CR claude for claude: [bug/medium] A write a session makes to a program held
+        // before its first cycle (`--debug-wait`) is delivered here, or from `sets`
+        // below, in the cycle the program is born in, and the `let` that binds the
+        // variable then publishes its initializer over it. So `set x = 5` is answered
+        // "it lands when it runs" and x is 0 once the program runs; for `let mut x: i64
+        // = never()` x has no value. An eval'd `x <- 5` is lost the same way. After one
+        // `step` the same `set` works. Keep such a write queued until the root that
+        // binds the variable has had its first cycle, or refuse it and say the program
+        // has not started. probe:
+        // design/review-2026-12-26/repro/x-debugger-write-before-first-cycle-lost.sh
+        // (x-debugger-05)
         self.ctx.rt.var_updates.take(&mut due);
         let by_writes = tasks.is_empty()
             && timer_fires.is_empty()
@@ -1081,6 +1092,27 @@ impl GX {
         v: &Value,
         src_typ: Option<&Type>,
     ) -> result::Result<(), Option<Arc<Bind>>> {
+        // CR claude for claude: [bug/medium] This admits a write to an immutable
+        // binding that holds a statically resolved function, but calls of such a
+        // binding take the callee from `bind_to_lambda` or `builtin_bindings` and never
+        // read the variable. A debugger `set f = g` answers success and `print f` shows
+        // the new function, while every `f(..)`, also one evaluated afterwards, runs
+        // the old one; so do calls through an alias (`let h = f`) and `array::map(xs,
+        // f)`. Only a place that reads `f` as a value (a struct field) gets the new
+        // one. A `let rec` function and a function parameter behave the same. A program
+        // cannot do this, since `<-` needs `let mut`, which is never resolved
+        // statically. Refuse the write here when any binding of the variable is in
+        // `bind_to_lambda` or `builtin_bindings` and it is not `var_written`, with an
+        // error of its own saying that calls of the function are resolved statically
+        // and that one to be replaced must be bound with `let mut` (a parameter or a
+        // `let rec` cannot be `mut`, so do not tell the user to redeclare those). Do
+        // not refuse by type: a function binding that is not resolved statically (`let
+        // g: fn(..) = never()`, a select of lambdas) takes a write correctly, and
+        // leaks.rs relies on it. This narrows Eric's ruling that `set` reaches any
+        // binding (D64 item 3 in cr-discuss.md), though he refused the like REPL `<-`
+        // (item 16), so confirm it with him, then correct "Any binding may be set" in
+        // design/debugger.md. probe:
+        // design/review-2026-12-26/repro/c-rt-set-static-fn.sh (c-rt-02)
         if !self.ctx.env.by_id.contains_key(&id) {
             return Err(None);
         }
@@ -2046,6 +2078,17 @@ impl GX {
                 self.ctx.rt.forget_writes(*a);
                 self.ctx.rt.store_remove(self.ctx.rt.var_of(*a));
             }
+            // CR claude for claude: [bug/medium] Deleting a callable leaves its fusion
+            // failures in `FusionStats::failed` for good. `compile_callable` opens the
+            // compile frame under its own `eid`, so the failures are recorded with that
+            // top id. `genn::apply` gives the call's spec a different id, and
+            // `Node::delete` forgets the failures of the spec's id, so nothing matches.
+            // Every handler a TUI or GUI rebuilds adds its records again, and the
+            // process grows as long as the UI runs. Forget `c.expr`'s failures here and
+            // in `compile_callable`'s rollback, or build the call with `eid` as its
+            // expression's id, and pin that compiling and dropping a callable leaves
+            // `stats().failed` as it was. probe:
+            // design/review-2026-12-26/repro/x-leaks-callable-failures.py (x-leaks-02)
             if let Some(mut n) = self.nodes.remove(&c.expr) {
                 n.delete(&mut self.ctx.view())
             }

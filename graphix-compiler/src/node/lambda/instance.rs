@@ -258,6 +258,22 @@ impl Typing {
         let Some(tables) = table.get() else {
             bail!("an instance of {:?}, whose definition's check recorded no types", id)
         };
+        // CR claude for claude: [bug/medium] The instance's signature is solved in the
+        // definition's saved environment, but its types come from the call site, which
+        // can name a module compiled after the definition. Where the check never filled
+        // that name's resolution cell it is undefined here, so a program `--check`
+        // accepts is refused by the build, with a message that says nothing of the
+        // module. The annotation need not stand above the `mod`: with `let id = |x| x`
+        // in `lib` and `type N = {x: i64}` in `a`, `mod lib; mod a; let g: fn(x: a::N)
+        // -> a::N = lib::id; g({x: 1})` is refused and runs with the two `mod`s
+        // swapped; `let f: fn(x: a::N) -> a::N = |x| x; mod a; f("s")` is refused too.
+        // A build of 12-16 ran both. Fill the names the signature carries where the
+        // call stands, before solving in the definition's environment
+        // (`check_and_fuse_inner` seeds only typedef bodies before `typecheck1`, and
+        // `seed_node_types` runs after it); refusing the annotation at the check would
+        // refuse the first program, which is in order. probe:
+        // design/review-2026-12-26/repro/x-scoping-fn-annotation-above-mod.sh
+        // (x-scoping-04)
         match InstanceTypes::new(ctx, tables.clone(), def, typ) {
             Some(types) => Ok(Some(types)),
             None => crate::format_with_flags(crate::PrintFlag::DerefTVars, || {

@@ -520,6 +520,18 @@ impl Catch {
             own_handler.seal();
         }
         let polled = ctx.boundary.clone();
+        // CR claude for claude: [perf/medium] Every catch registers here as a poller of
+        // the covering seq machine, but a user catch reads nothing of the machine: in
+        // `Catch::update` only the `Try` and `Machine` roles use its stamp. A seq step
+        // that maps a function with its own `catch` over N items puts N pollers on the
+        // machine, and each raise and each handled receipt clones and marks all of them
+        // (`ErrorHandler::mark_pollers`), so the step costs N^2. 20 runs of such a step
+        // take 5.5 s at 4000 items and 21.9 s at 8000, against 1.3 s at 8000 without
+        // the `seqq` (debug build). Register a user catch on its own handler alone
+        // (`poll_from`/`unpoll`) and keep `polled_by` for the other two roles, with the
+        // same choice in `Catch::image_decode` and `Catch::delete`. probe:
+        // design/review-2026-12-26/repro/c-error-op-catch-in-seq-quadratic.gx
+        // (c-error-op-02)
         own_handler.polled_by(&polled);
         let node = Self::with(
             spec,
@@ -1043,6 +1055,14 @@ pub(crate) fn null_error(spec: &Expr) -> Value {
 
 /// Where a swallowed error or a failed operator reports itself, in both
 /// engines: the origin (`in file ..`), then the position.
+// CR claude for claude: [bug/low] For a node built from a stdlib body this prints the
+// stdlib wrapper's position and then the full text of the root module (`mod core; mod
+// array; ..`), because `Origin`'s Display writes the text of an unnamed parent. An
+// oversize `array::init` whose callback stays in the node-walk prints 20 lines on
+// stderr and never names the program's own call. Leave an unnamed parent's text out of
+// a diagnostic site, and have the collection nodes report the call that built them.
+// probe: design/review-2026-12-26/repro/f-helpers-stdlib-site-dump.gx Also reported as
+// (x-diagnostics-11) with x-diagnostics-init-oversize-site.sh. (f-helpers-02)
 pub fn diagnostic_site(spec: &Expr) -> ArcStr {
     format_compact!("{} at {}", spec.ori, spec.pos).as_str().into()
 }
@@ -1338,6 +1358,21 @@ impl Qop {
         if explain::valued(&self.resident) {
             return;
         }
+        // CR claude for claude: [bug/medium] `standing` is None for every node but a
+        // call, a cast, an index, a slice and a map lookup, so for any other operand
+        // `why` never says what the `$` or `?` dropped: `sel$`, `s.f$`, `(*r)$`, `(k ~
+        // sel)$`, `(1 /? zero)$`, a select, or just `(a[7])$` in parentheses all end in
+        // "everything it reads has a value: the nothing starts in this expression".
+        // design/debugger.md promises the error the operand holds or the null it
+        // strips, and a stripped null is reported nowhere else. Fix: `Qop` keeps the
+        // value it stripped, written where it strips it and cleared when the operand
+        // next gives a bottom or a value that passes (`strip_production` returns early
+        // there and does not touch `resident`), or `why` would name an error from an
+        // earlier cycle. `Update::standing` and its five implementations then go away,
+        // and the table in design/debugger.md stops naming it. probe:
+        // design/review-2026-12-26/repro/x-node-contract-why-dropped-operand.sh Also
+        // reported as (x-debugger-11) with x-debugger-why-false-leads.sh.
+        // (x-node-contract-03)
         let operand = self.n.standing().filter(|tv| explain::valued(tv));
         let stripped = operand.map(|tv| tv.value_cloned()).filter(|v| match self.strip {
             Strip::Error => matches!(v, Value::Error(_)),
@@ -1410,6 +1445,22 @@ impl Update for Qop {
             QopMode::Ignore => {
                 // a null is not a failure
                 if let Value::Error(e) = v {
+                    // CR claude for claude: [bug/low] This report, and the unhandled
+                    // one above, format the error without lending the value hooks, so
+                    // an abstract value in it prints as its raw representation even
+                    // when its type implements `Display`. A fused kernel lends them for
+                    // its whole run when `lowering::meets_abstract` says so, so the
+                    // same `$` reports `Bad(W(5))` under `--no-fusion` and
+                    // `Bad(shown<5>)` fused; a kernel that only receives the error as
+                    // an input prints the raw form again, because `meets_abstract` has
+                    // no `Qop` case. Format both reports inside
+                    // `coretraits::with_value_display_hooks`, and make `meets_abstract`
+                    // answer true for a `$` or a handler-less `?` whose operand's error
+                    // part holds an abstract. Test the error part only, not the whole
+                    // operand: a kernel under the loan never forks its loops, and
+                    // `xs[i]$` over an array of abstracts prints none. probe:
+                    // design/review-2026-12-26/repro/f-lowering-swallowed-display.gx
+                    // (f-lowering-03)
                     report_ignored!(&diagnostic_site(spec), e)
                 }
             }
@@ -1656,6 +1707,24 @@ impl SeqGuard {
                 let _ = self.resident.set_bottom(true);
                 return;
             }
+            // CR claude for eric: [bug/medium] A guard also sleeps when its select arm
+            // is left inside a step, so this issues the call again each time the arm is
+            // taken again, within one entry of the step. In one run of `seq t { select
+            // live(level) { 0 => { println("sent [t]"); w <- t; .. }, _ => never() } ..
+            // }`, with `level` leaving 0 three times, the println runs four times and
+            // the write once. `select live(busy) { false => submit(t), true => never()
+            // }`, where `submit` sets `busy` and its reply clears it, submits the same
+            // request again at every reply. The second issue is not a fresh call
+            // either: the arm is entered as a wake, so in the callee what reads the
+            // argument acts again and a constant write or effect (`busy <- true`) does
+            // not. seq_blocks.md says effects are issued exactly once per reaching and
+            // that the guard's first update in a run is the issue; the book repeats a
+            // call only where its argument reads live. Either issue once per entry of
+            // the step, which must say what happens to a call the arm's sleep aborted
+            // in flight (nothing would restart it), or make the re-issue a whole fresh
+            // call and write it into the book and seq_blocks.md. probe:
+            // design/review-2026-12-26/repro/x-seq-sampling-arm-reissue.gx The choice
+            // is D94 in cr-discuss.md. (x-seq-sampling-04)
             GuardState::Sleeping => {
                 self.state = GuardState::Running {
                     generation: current,

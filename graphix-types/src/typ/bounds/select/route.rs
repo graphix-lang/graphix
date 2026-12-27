@@ -20,6 +20,21 @@ use std::ops::ControlFlow;
 
 /// Maximum number of remaining disjuncts before product splitting coarsens to
 /// avoid exponential blowup.
+// CR claude for claude: [perf/low] The budget bounds the split, but what comes after it
+// is quadratic in it. A select whose arms each test two nullable fields that no other
+// arm tests reaches 1024 disjuncts at ten arms (20 fields), and each arm's reached type
+// is then joined pairwise with `contains` in `relate::join` when the solve ends, since
+// `absorbed` skips a bucket of more than 32 members. In a debug build ten such arms
+// take 3 s to check, twelve 9 s and fourteen 15 s. Arms whose fields overlap, one field
+// per arm, and bool or string literals all stay flat, so this is a shape a generator
+// makes, not a person. The budget itself is ruled (D92: 64 refused exhaustive selects),
+// and lowering it would refuse more of them as too large to check exactly, so make the
+// join cheaper instead: the parts one route leaves are disjoint products and need no
+// test against each other. The pin
+// `product_rests_and_absorbed_scale_linearly_on_recursive_and_wide_structs` never
+// routes a wide struct: add this one. probe:
+// design/review-2026-12-26/repro/x-rerun-1-select-independent-nullable-arms.py
+// (x-rerun-1-03)
 const SPLIT_BUDGET: usize = 1024;
 
 /// What one pattern makes of one type: the part it admits, what it
@@ -300,6 +315,16 @@ impl Reach {
     }
 
     fn drain_all(&mut self, out: &mut Vec<(Rem, bool)>) {
+        // CR claude for claude: [bug/low] The buckets are `AHashMap`s, so an arm that
+        // touches every member (a union test, an or-pattern with an alternative that is
+        // no variant) gets them in an order that changes with each process. The binds
+        // are routed in that order and `select_route_at` constrains the names by first
+        // appearance, so where alternatives name their binds in different orders the
+        // refusal reported for one file changes from run to run (21 and 19 of 40
+        // checks). Hand the members out in the order they were pushed, or constrain the
+        // names in the order the arm's pattern names them. Probe:
+        // design/review-2026-12-26/repro/t-narrow-b-refusal-order-by-hash.sh
+        // (t-narrow-b-03)
         out.extend(self.variants.drain().flat_map(|(_, v)| v));
         out.extend(self.tuples.drain().flat_map(|(_, v)| v));
         out.extend(self.abstracts.drain().flat_map(|(_, v)| v));
@@ -800,6 +825,20 @@ impl Solving {
             let coarsened = coarsened && !rest.is_empty();
             return Ok(Routed { part, rest, binds: merge_binds(binds), coarsened });
         }
+        // CR claude for claude: [perf/medium] `SPLIT_BUDGET` is consulted only by
+        // `route_reach`, over the scrutinee's top-level members, and by the `Pat::Or`
+        // loop. This branch, which routes what is left of a component, unions every
+        // member's rest without it, as does the branch over a union above it, and so
+        // does the `Pat::Test` arm, whose difference on products never looks at
+        // `coarsen_split`. A select over a tuple of 20 bools with 40 arms testing 6
+        // each checks in 0.24 s, and in 20 s once the tuple is one part of a pair; 20
+        // arms over 16 two-variant parts take 3.4 s as patterns and 27 s as type tests
+        // (debug build). `(state, key)` with a state of 12 three-variant fields and 20
+        // arms naming two of them each takes 7 s. Set `coarsen_split` here once the
+        // rests gathered plus the members left reach the budget, as `route_reach` does,
+        // and where it is set have the `Pat::Test` arm keep a member whole, reported as
+        // coarsened, instead of splitting it. probe:
+        // design/review-2026-12-26/repro/t-narrow-a-split-budget.py (t-narrow-a-03)
         if let Rem::Set(ms) = &cur {
             let mut local = (memo.is_none() && ms.len() > 1).then(RouteMemo::new);
             let mut active = match memo {
@@ -1371,6 +1410,18 @@ impl Solving {
         let r = self.select_route_at(env, id, t, &mut arm);
         r.map_err(|e| {
             let select = &self.selects[id];
+            // CR claude for claude: [bug/medium] A misuse of a name an arm binds is
+            // refused here, at the arm's pattern, with neither the name nor the read
+            // told: `(a, b) => { .. str::len(b) .. }` over `(i64, null)` says only `in:
+            // (a, b): string does not contain null`, and the pattern is not what is
+            // wrong. The arm is where design/select_coverage.md places it; a field read
+            // of the same name also tells the read under that position, because a `Use`
+            // carries its site and an upper bound carries none. Keep the site with the
+            // upper bound and tell it the same way; an untyped callback parameter,
+            // refused at its whole lambda, wants the same. Related: D57 in
+            // cr-discuss.md, not yet answered. probe:
+            // design/review-2026-12-26/repro/x-diagnostics-arm-bind-misuse-site.gx
+            // (x-diagnostics-03)
             let e = select.at_arm(arm, e);
             // the check of the expression it was made at places what it
             // finds; a value that reaches the select later is refused
@@ -1595,6 +1646,19 @@ impl Solving {
             }
             let (part, arm_binds) =
                 self.route_reach(env, &arm.pat, arm.guarded, &mut reach)?;
+            // CR claude for claude: [bug/medium] This refuses `let {x, ..} = v` and a
+            // parameter `{x, ..}` over struct members whose fields differ, because they
+            // have "no one layout to read". D47 rules that such a pattern reads its
+            // fields by name, and the compiler does (`realign_decided`,
+            // `StructWidth::Named`): the same pattern one level down (`let (n, {x, ..})
+            // = (1, v)`) and in a select arm, which is wrapped in `Pat::Whole` and so
+            // never matches here, checks and gives the right value in both engines.
+            // Delete `one_layout` and this call, turn its two pins in tuples_structs.rs
+            // into pins of the value, and drop the rule from the skill's select.md and
+            // design/select_coverage.md. probe:
+            // design/review-2026-12-26/repro/t-narrow-a-one-layout.gx Also reported as
+            // (t-narrow-b-01) with t-narrow-b-let-partial-struct-one-layout.gx.
+            // (t-narrow-a-02)
             if let Pat::Struct(_, _, false) = &arm.pat {
                 self.one_layout(env, id, i, &part)?
             }
@@ -1853,6 +1917,23 @@ impl Solving {
                     if cells.is_empty() {
                         break false;
                     }
+                    // CR claude for claude: [bug/medium] `awaited` asks only about
+                    // other pending uses, so a cell this select itself is about to fill
+                    // is fixed below at `_`, and the routing that follows is refused
+                    // for sending a value to it. `let mut xs = []; xs <- select (ev, ev
+                    // ~ xs) { (n, []) => [n], (n, xs) => xs }` fails this way: the
+                    // slice pattern looks into the element type, which only the
+                    // select's own `n` feeds, and the error is "type mismatch _ does
+                    // not contain i64" at a pattern that is not at fault. The push/pop
+                    // form over `[`Push(i64), `Pop]`, a state that starts as `[0]`, and
+                    // a fold whose callback matches `([], x)` over `(acc, x)` fail the
+                    // same way; annotating the state, or selecting over it apart from
+                    // the event, checks. Either give the select's own names the decided
+                    // parts of the waiting value before fixing what the patterns look
+                    // into, or refuse here and say to annotate the state binding.
+                    // probe:
+                    // design/review-2026-12-26/repro/x-engine-collections-state-binder-fixed-early.gx
+                    // (x-engine-collections-03)
                     if cells.iter().any(|v| awaited(id, v)) {
                         break true;
                     }

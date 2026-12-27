@@ -537,6 +537,19 @@ impl DefTable {
                 *t = u;
             }
         }
+        // CR claude for claude: [perf/low] The keys of `copies` are scheme slot
+        // addresses, and unskolemizing gives an inner scheme that holds this
+        // definition's variable a new graph with new addresses; this loop and the one
+        // in `unskolemized_memo` rewrite the copied types and keep the old keys.
+        // `seal`, `sealed_memo` and `zonk_cow` remap them with `remap_slot_addr`. So in
+        // an instance of `|x: 'a| { let g = |y: 'b| (y, x); .. }` `call_copies` returns
+        // keys `g`'s signature does not hold, `InstanceTypes::copied` returns `None`,
+        // and every call to `g` solves its instance's types again: 800 such calls enter
+        // the InstanceCheck phase 1606 times (95 ms) against 806 (10 ms) when `g` does
+        // not use `x`. Fix: remap each key through `graphs` in both functions, as
+        // `sealed_memo` does, after the rows are rewritten. probe:
+        // design/review-2026-12-26/repro/c-lambda-a-stale-call-copies.py
+        // (c-lambda-a-03)
         for pairs in self.copies.values_mut() {
             for (_, t) in pairs.iter_mut() {
                 if let Some(u) =
@@ -588,6 +601,24 @@ impl DefTable {
         self.unskolemized_memo(group_id, replacement, graphs, &mut memo)
     }
 
+    // CR claude for claude: [structure/medium] The walk over a table's rows (types,
+    // ftypes, aux, formals, copies, nested lambdas) is written five times:
+    // `unskolemize`, `unskolemized_memo`, `seal`, `zonk_cow` and `sealed_memo`, about
+    // 520 lines that should differ only in the rewrite a type gets. They have drifted:
+    // `seal`, `sealed_memo` and `zonk_cow` move the slot addresses that key `copies`,
+    // and the two unskolemize versions do not, so an instance loses its copies and is
+    // solved again (probe:
+    // design/review-2026-12-26/repro/c-lambda-a-stale-call-copies.py, 806 instance
+    // checks against 1606). The in-place `unskolemize` also rewrites the reachable
+    // cells after the rows, the others before them. One `map_rows` taking the type,
+    // signature, key and child rewrites, in the shape of `Around::map_types`, serves
+    // all of them; `HeldRewrite` in def.rs already holds the type and signature
+    // rewrites of an unskolemize and a seal. The in-place `unskolemize` and `seal` can
+    // go, since their one caller each, in the gate, can assign what `unskolemized` and
+    // `sealed` return. The rewrite of a call site's own `copies` map is likewise
+    // written twice, in `CallSite::typecheck0` and in the dispatch's `zonk_types`: one
+    // function beside `share_copies` would do. Also reported as (c-lambda-a-04).
+    // (x-dup-02)
     fn unskolemized_memo(
         &self,
         group_id: RigidGroupId,
@@ -1635,6 +1666,19 @@ fn rename_tvar(known: &AHashMap<usize, TVar>, v: &TVar) -> TVar {
 /// Compose an enclosing instance's cell and scheme map `outer` with this
 /// instance's `own` map so every nested lookup and `specialize` sees both
 /// without mutating `outer`.
+// CR claude for claude: [perf/medium] This copies every cell and scheme remap of the
+// enclosing instance into the map of each nested lambda's instance, and
+// `OuterKnown::zonk` builds one more full copy of the same shared `Live` map for each
+// nested definition. An instance of a generic function holding L local lambdas
+// therefore costs memory quadratic in L: 120 one-line local lambdas and 20 calls take
+// 1.8 GB to build against 0.39 GB with `i64` parameters, one call with 400 takes 970 MB
+// against 170 MB, and 240 lambdas with 20 calls are killed at a 6 GB limit. At 30
+// lambdas the cost is small. Keep the outer map as a shared parent that a lookup falls
+// through to, still resolving what it finds there through `own` as this does, and zonk
+// a shared `Live` map once per pass, by its Arc. That one zonk has to come after every
+// table of the pass is zonked: `forward_slot_types` adds entries only for the graphs
+// remapped so far. probe:
+// design/review-2026-12-26/repro/t-scheme-nested-known-copies.py (t-scheme-02)
 fn compose_known(outer: Option<&OuterKnown>, mut own: AHashMap<usize, TVar>) -> Known {
     let mut schemes = SchemeRemapMap::default();
     if let Some(outer) = outer {

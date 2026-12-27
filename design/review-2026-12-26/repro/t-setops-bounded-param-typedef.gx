@@ -1,0 +1,18 @@
+// A typedef cannot pass its own bounded parameter to a typedef with the same bound, itself included
+//
+// timeout -s KILL 30 graphix --no-cache --check t-setops-bounded-param-typedef.gx
+//
+// Expected: the program checks and runs, printing (1., `Node(1, `Leaf))
+//   (each definition passes on a parameter it declares to be a Number)
+// Observed: exit 1, "at: line: 14, column: 1 .. in: type Line<'a: Number> = ..
+//   type mismatch Number does not contain 'a".
+//   `type Tree<'a: Number>` alone is refused the same way ("does not contain 'a", at Tree).
+//   Both check with the binary of 12-16, from before typedef formals became Type::Param,
+//   and with the bound taken off Point and Tree. A bound of Ordered, Eq, Data or NoError
+//   passes; Number, Int, a written union and a trait do not.
+type Point<'a: Number> = {x: 'a, y: 'a};
+type Line<'a: Number> = {from: Point<'a>, to: Point<'a>};
+type Tree<'a: Number> = [`Leaf, `Node('a, Tree<'a>)];
+let l: Line<f64> = {from: {x: 0., y: 0.}, to: {x: 1., y: 1.}};
+let t: Tree<i64> = `Node(1, `Leaf);
+(l.to.x, t)

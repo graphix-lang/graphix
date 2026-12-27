@@ -1,0 +1,12 @@
+// A failure inside a stdlib traversal reports the stdlib wrapper's position and the whole root module
+// listing, and never the call in the program.
+// Run:  timeout -s KILL 30 graphix --no-cache f-helpers-stdlib-site-dump.gx
+// Expected: the report names line 10 of this file, the call that asked for the oversize array.
+// Observed: 20 lines on stderr: "collection init size 20000000 exceeds the 16777216 element limit in
+//   module /array\n    included from expr mod core;\nmod array;\nmod args; .. mod gui at line: 16,
+//   column: 12"; this file is not named. (`count` keeps the call in the node-walk.)
+let mut n = 0;
+n <- select n { k if k < 1 => k + 1, _ => never() };
+let a = array::init(n * 20000000, |i| count(i));
+sys::exit(sys::time::after_idle(duration:500.ms, n ~ 0));
+array::len(a)

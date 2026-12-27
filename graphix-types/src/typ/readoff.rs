@@ -209,6 +209,18 @@ impl Graph {
             }
             self.nodes.insert(addr, node);
         }
+        // CR claude for claude: [bug/low] The keys of this AHashMap come in a different
+        // order in each process, and `flows_from` is filled in that order, so
+        // `flows_in` lists the members of an inferred union differently from run to
+        // run. `let ch = |c, a, b| select c { true => a, false => b }` is shown as `->
+        // ['a, 'b]` in half of the runs and `-> ['b, 'a]` in the rest. Keep `nodes` in
+        // the order they are explored (an `IndexMap`, already a dependency) and iterate
+        // that. `merge_cycles` needs the same in all three places it depends on order:
+        // the `keys()` it reads, the `nodes.drain()` that fills the merged nodes'
+        // lists, and the choice of a cycle's representative, which sorts by cell
+        // address. probe:
+        // design/review-2026-12-26/repro/t-scheme-readoff-union-order.sh Also reported
+        // as (t-keys-05) with t-keys-hover-order.gx. (t-scheme-06)
         let addrs: LPooled<Vec<usize>> = self.nodes.keys().copied().collect();
         for a in addrs.iter() {
             let tos: SmallVec<[usize; 2]> = self.nodes[a].flows_to.clone();
@@ -886,6 +898,18 @@ impl Reading {
         for a in self.graph.above(addr).iter() {
             let Some(n) = self.graph.nodes.get(a) else { continue };
             for u in n.upper.iter() {
+                // CR claude for claude: [bug/medium] `==` on types takes any two open
+                // cells as equal, so two bounds that differ only in their cells
+                // (`Array<'a>` and `Array<'b>`, one from each use of a parameter) count
+                // as one here, in `raw_bounds`, in `Graph::add_lower` and `add_upper`,
+                // and in `merge_cycles`. The dropped bound was the second cell's only
+                // source, so that cell reads as `_`: `|xs| (xs[0]$, xs[1]$)` shows `->
+                // ('a, _)` and `|f| (f(1), f(2))` shows `-> ('a, _)`, though the check
+                // gives both elements a type and the program returns both. Compare with
+                // `strictly_identical`, and where two bounds of one cell have one
+                // shape, make their cells one variable. probe:
+                // design/review-2026-12-26/repro/t-keys-open-cells-equal.gx (driver
+                // t-keys-hover.py) (t-keys-03)
                 if !matches!(u, Type::Bound(_)) && !found.contains(u) {
                     found.push(u.clone())
                 }
@@ -1288,6 +1312,17 @@ impl Reading {
     /// Expand standing consuming cells that carry `Use::Routed` or `Use::Call`
     /// before producers are read so pattern binders and call returns stand in
     /// the signature.
+    // CR claude for claude: [bug/medium] Only `Use::Routed` and `Use::Call` are read
+    // here, so the result cell of a pending field read, tuple index or struct update
+    // has nothing flowing into it and `empty_producers` reads it as bottom. The type
+    // shown for `let h = |r| r.a` is then `fn(r: 'a) -> _`, which says that h never
+    // returns a value, while `h({a: 1})` is an i64; copied into an annotation it makes
+    // that call refused. `|r| r.0`, `|r| { r with a: 1 }` and `|x| array::map(x, |y|
+    // y.a)` are shown wrong the same way (`|r| r[0]` is shown right). Treat the result
+    // cell of every such use (`Field`, `Index`, `With`, and by reading `Method`) as a
+    // cell that stands for a variable, so it prints as one. probe:
+    // design/review-2026-12-26/repro/t-scheme-readoff-projection-bottom.sh
+    // (t-scheme-05)
     fn expand_uses(&mut self, subst: &mut AHashMap<usize, Type>) -> bool {
         let mut changed = false;
         let candidates: LPooled<Vec<(usize, TVar, Stands)>> = self
@@ -1306,6 +1341,18 @@ impl Reading {
             let level = cell.level();
             let mut routed: SmallVec<[&Template; 2]> = SmallVec::new();
             let mut calls: SmallVec<[Type; 1]> = SmallVec::new();
+            // CR claude for claude: [bug/medium] Only the `Routed` and `Call` uses of
+            // the standing cell itself are read: a field, index, `with` or write use is
+            // dropped, and so is any use on a cell the parameter flows into (`let y =
+            // x; select y {..}`, `let (a, b) = p`). `template_type` also gives up on a
+            // whole select when one arm is `_` or a partial struct. What those uses
+            // produce then has no source and reads as nothing, so the shown type is one
+            // the check does not honour: ``|x| select x { `A(v) => v, _ => 0 }`` shows
+            // `fn(x: 'a) -> i64` though it returns a string for ``A("s")``, and `|p|
+            // p.name` shows `fn(p: 'a) -> _`. Read the uses of every cell above the
+            // parameter, read the other kinds, and leave as a variable whatever cannot
+            // be traced. probe: design/review-2026-12-26/repro/t-keys-unread-uses.gx
+            // (driver t-keys-hover.py) (t-keys-02)
             for u in uses.iter() {
                 match u {
                     Use::Routed(_, tmpl) => routed.push(tmpl),
@@ -1477,6 +1524,18 @@ impl Reading {
             if self.bound_consumes.contains(a) {
                 continue;
             }
+            // CR claude for claude: [bug/medium] A cell with no lower bound is not
+            // always nothing. The result of `str::parse` has only the bounds `Concrete
+            // + NoError` and is picked by the caller, and a result produced through a
+            // parameter with two different upper bounds is live, but
+            // `refresh_bound_consumes` does not count that parameter as kept. Both read
+            // as `_`, the type with no values: `|s| str::parse(s)$` shows `fn(s:
+            // string) -> _` though `let n: i64 = parsed("1")` checks and gives 1, and
+            // `|f| (f(1), f("s"))` shows `-> (_, _)`. Read a cell as nothing only when
+            // no bound and no use says otherwise, and leave the rest as variables with
+            // their bounds. probe:
+            // design/review-2026-12-26/repro/t-keys-open-read-as-nothing.gx (driver
+            // t-keys-hover.py) (t-keys-04)
             let r = match top == Some(*a) {
                 true => self.fits(*a).unwrap_or(Type::Bottom),
                 false => Type::Bottom,

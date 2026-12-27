@@ -26,6 +26,15 @@ encoding:
     the word IS the handle, identical to `Value::Array`'s payload;
   - strings: the `ArcStr` bits (identical to `Value::String`'s
     payload);
+  <!-- CR claude for claude: [doc-drift/low] The end of this item says arithmetic takes
+  scalars only, so a varint or a union operand keeps its operator in the node-walk.
+  Varint and decimal arithmetic compiles: `emit_arith_node` and
+  `emit_checked_arith_node` send those operands to `emit_value_arith_node`, which calls
+  the Value helpers, and `#[native]` accepts `+`, `*`, `/` and `+?` over them. A union
+  operand never reaches fusion, because the check refuses arithmetic over two numeric
+  types. Replace the sentence with that. probe:
+  design/review-2026-12-26/repro/f-abi-value-arith-fuses.gx Also reported as
+  (f-helpers-03) with f-helpers-value-arith-fuses.gx. (f-abi-03) -->
   - variant / nullable / bare-value shapes: the `Value` payload word.
     A bare value is anything without a register or composite form: a
     map, an error, an abstract, a list, a datetime/duration/bytes, a

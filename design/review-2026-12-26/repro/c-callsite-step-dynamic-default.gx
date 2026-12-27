@@ -1,0 +1,27 @@
+// A seq step's call through a function value never answers when an omitted default reads a capture
+//
+// command:  timeout -s KILL 30 graphix --no-cache c-callsite-step-dynamic-default.gx
+//           (the same with --no-fusion)
+// expected: all five lines print 2: a call a step issues reads its callee's captures as delivered,
+//           and `k` stands
+// observed: the two lines that call `g` never print: the default has no value, so the step waits
+//           for good. `g` differs from `f` only in being `let mut`, which keeps the call from being
+//           resolved statically.
+let k = 5;
+let go = once(sys::time::timer(duration:50.ms, false)) ~ 1;
+let f = |#d: i64 = count(k), x: i64| -> i64 d + x;
+let mut g = |#d: i64 = count(k), x: i64| -> i64 d + x;
+let h = |x: i64| -> i64 count(k) + x;
+let mut i = |x: i64| -> i64 count(k) + x;
+let a = seq go { let r = f(1); r };
+let b = seq go { let r = g(1); r };
+let c = seq go { let r = h(1); r };
+let d = seq go { let r = i(1); r };
+let wrap = |x: i64| -> i64 g(x);
+let e = seq go { let r = wrap(1); r };
+println("static, default reads k: [a]");
+println("function value, default reads k: [b]");
+println("static, body reads k: [c]");
+println("function value, body reads k: [d]");
+println("function value inside a function, default reads k: [e]");
+sys::exit(sys::time::after_idle(duration:500.ms, go) ~ 0)

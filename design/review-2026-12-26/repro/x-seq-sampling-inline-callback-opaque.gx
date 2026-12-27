@@ -1,0 +1,26 @@
+// An inline callback in a seq step is an opaque call: a seqq capture is read
+// live, not as it stood at the enqueue.
+//
+// command: timeout -s KILL 5 graphix --no-cache x-seq-sampling-inline-callback-opaque.gx
+//
+// The two seqq bodies differ only in where `|k| k + 1` is written. Each is
+// queued at step 3, when `n` is 2, and reads `n` after step 8.
+//
+// expected: inline ([2, 3], 2)
+//           named ([2, 3], 2)
+// observed: inline ([2, 3], 8)
+//           named ([2, 3], 2)
+//
+// `GXDBG_SEQPLAN=1 graphix --no-cache --expand` reports the step's call as
+// `opaque call ("nop")(collection_element)`.
+let mut step = 0;
+step <- select step { n if n < 20 => n + 1, _ => never() };
+let mut n = 0;
+let bump = |x| n <- x;
+bump(step);
+let t = select step { 3 => step, _ => never() };
+let add = |k| k + 1;
+let inline = seqq t { let ys = array::map([1, 2], |k| k + 1); until live(step) > 8; let a = n; (ys, a) };
+let named = seqq t { let ys = array::map([1, 2], add); until live(step) > 8; let a = n; (ys, a) };
+println("inline [inline]");
+println("named [named]")

@@ -359,6 +359,21 @@ impl Caches {
         self.kernels.get(key).map(|e| &e.info).or_else(|| self.base.as_ref()?.kernel(key))
     }
 
+    // CR claude for claude: [perf/low] Every kernel cached or rolled back walks its
+    // whole callee tree here and in unnote_entry to count the references in it. A call
+    // that does not fuse is tried again at each level of the calls inside it, and each
+    // attempt builds and forgets every kernel below, so the build is cubic in the depth
+    // of a chain of calls whose last function holds state: 400 functions over `|x|
+    // uniq(x)` take 2.2 s and 800 take 13.6 s (debug build), against 0.3 s where the
+    // last function is pure and 0.24 s with --no-fusion. Below about 50 levels it does
+    // not show. Counting only the kernel's own body would lose ids: forget can evict a
+    // callee's entry (a scoped layout, a retired abstract id) while a caller's print
+    // still names what it resolves, and mentions gates what is recorded dead. Refcount
+    // the shared BodyPrint nodes instead, descending only where a node is first counted
+    // or last released, or build the indices when forget first needs them after a
+    // change. Remembering that a callee's instance cannot fuse would spare the repeated
+    // attempts too. probe:
+    // design/review-2026-12-26/repro/x-stack-refused-attempt-cubic.sh (x-stack-03)
     fn note_entry(
         &mut self,
         key: &crate::fusion::KernelCacheKey,
@@ -910,6 +925,20 @@ struct Declared {
 /// distinct kernels descends in height, so it checks at least once every
 /// this many frames, and a call that cannot start a deep chain pays
 /// nothing. A self-call always checks.
+// CR claude for claude: [bug/medium] This bounds how many frames run between two stack
+// checks, not how big they are. `check_frame` allows each function `MAX_FRAME`, a
+// quarter of the red zone, in explicit slots alone, and an outlined loop's chunk is a
+// second function of its kernel with a limit of its own. So a few unchecked calls can
+// take more than the last check left free, and the process aborts with a stack overflow
+// where the node-walk gives the value. Five to seven functions of about 230 KiB of
+// argument slots each, called from the base of a deep recursion, do it; so do two whose
+// loop chunks are that big as well. Bound the bytes instead: keep in `Declared` the
+// stack a kernel may use before the next check (its own slots, plus its largest
+// chunk's, plus the most any callee it calls unchecked may use), and check a call whose
+// callee's figure passes a quarter of the red zone. Keep the frame count too, for the
+// spills the slots do not show. probes:
+// design/review-2026-12-26/repro/f-jit-unchecked-calls-overflow.py,
+// design/review-2026-12-26/repro/f-jit-unchecked-calls-chunk-frames.py (f-jit-01)
 const CHECK_EVERY: u32 = 8;
 
 struct CachedBody {
@@ -1032,6 +1061,19 @@ fn compile_region(
                     em.pending.truncate(callee_mark);
                     Err(RegionError::Parent(e))
                 }
+                // CR claude for claude: [perf/medium] One callee that fails throws away
+                // every fresh callee of the attempt, including those whose bodies were
+                // already emitted cleanly, and `forget_attempt` then drops their
+                // signatures. The gate tries each enclosed call next and emits the same
+                // helpers again, so above an impure leaf the bodies emitted grow with
+                // the square of the call depth: 16 nested functions with 8 pure helpers
+                // each emit 2336 bodies for 144 functions, and 145 when the leaf is
+                // pure. Callees are emitted callees-first, so everything a clean one
+                // calls is clean: truncate `pending` to the last clean callee and drop
+                // only the failing callee and those not yet emitted, as the parent's
+                // failure already does. probe:
+                // design/review-2026-12-26/repro/f-gate-failed-callee-discards-clean-ones.py
+                // (f-gate-02)
                 None => {
                     // A fresh entry of a failed callee would hand out an id
                     // that no record answers.

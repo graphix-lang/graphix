@@ -1,0 +1,20 @@
+// A select over an event and an array state, with an arm that puts the event's
+// value in the array: the arm's name is fixed at `_` before the value reaches it.
+// Run:      graphix --no-cache --check x-engine-collections-state-binder-fixed-early.gx
+// Expected: checks (xs is [], then [1]), or a refusal that names `xs` to annotate
+// Observed: "type mismatch _ does not contain i64" at the pattern (`Push(x), xs)
+// Accepted: `let mut xs: Array<i64> = []`; `ev ~ xs { [] => [ev], xs => .. }`,
+// where the value put in the array is not the select's own name.
+// Refused the same way:
+//   let mut st = [0];
+//   st <- select (st, 1) { ([h, t..], n) => [h, n], ([], n) => [n] }; st
+//   array::fold([1, 2], [], |acc, x| select (acc, x) {
+//     ([], x) => [x], (a, x) => array::push(a, x) })
+let mut xs = [];
+let ev: [`Push(i64), `Pop] = `Push(1);
+xs <- select (ev, ev ~ xs) {
+    (`Push(x), xs) => array::push(xs, x),
+    (`Pop, [xs.., _]) => xs,
+    (`Pop, []) => []
+};
+xs

@@ -1,0 +1,21 @@
+// (variant of x-sleep-wake-nested-map-loses-state) A call made through a function value resets the state of a sleeping arm: nested
+// uses of one user-written higher-order function, wrong in both engines.
+//
+//   graphix-fuzz run x-sleep-wake-dynamic-nested-panel.gx
+//
+// r0 and r1 are the same call; r1 passes the function through a struct field. Nothing
+// is recursive (`panel` in `mid` runs `leaf`). `b` is false in the fourth cycle only.
+// Expected, both engines: (1, 1) (2, 2) (3, 3) (-1, -1) (4, 4) (5, 5)
+// Observed, both engines: (1, 1) (2, 2) (3, 3) (-1, -1) (4, 1) (5, 2)
+let step = array::iter([0, 1, 2, 3, 4, 5]);
+let panel = |show: bool, body: fn() -> i64| -> i64 select show {
+  true => body(),
+  false => -1
+};
+let b = select step { 3 => false, _ => true };
+let leaf = || count(step);
+let mid = || panel(true, leaf);
+let pages = [{ body: mid }];
+let r0 = panel(b, mid);
+let r1 = panel(b, pages[0]$.body);
+(r0, r1)

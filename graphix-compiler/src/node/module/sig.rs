@@ -149,6 +149,14 @@ fn bind_sig_phased(ctx: &mut CompileCtx, scope: &Scope, sig: &Sig) -> Result<Sig
     }
     if !waiting_uses.is_empty() {
         drain_sig_uses(ctx, scope, &mut waiting_uses)?;
+        // CR claude for claude: [bug/low] Only the first `use` still waiting is bound
+        // and reported here; the rest are dropped without an error. So `sig { use
+        // list::len; use nosuch::list; val v: i64 }` passes the check, though `use
+        // nosuch::list` alone is refused, and every load then fails with "use: no
+        // module `nosuch` in scope". An import that names nothing is to be refused at
+        // the check. Bind every waiting `use` in order with `?`, draining again after
+        // each that succeeds. probe:
+        // design/review-2026-12-26/repro/c-module-sig-use-dropped.sh (c-module-04)
         if let Some(&(i, si)) = waiting_uses.first() {
             bind_sig_item(ctx, &mut decls, scope, i, si, &si.ori)
                 .placed(&si.ori, si.pos)?;
@@ -237,6 +245,22 @@ fn bind_sig_item(
             crate::recheck_pending_typedefs(ctx, crate::Completed::Use)?;
         }
         SigKind::Bind(BindSig { name, typ }) => {
+            // CR claude for claude: [bug/medium] An interface's `val`s and `impl`s are
+            // bound before the submodules it declares are compiled, so a trait of `m`
+            // does not resolve here even under a `mod m;` above it. `val f: fn(x:
+            // m::Show) -> i64` keeps `m::Show` as a plain type, and
+            // `check_interface_names` later refuses it with advice to write `fn(x:
+            // m::Show)`, which is what the file says; `impl m::Show for string;` is
+            // refused with "no trait `m::Show` in scope". A type of `m` works in the
+            // same place, as do `fn<'a: m::Show>(x: 'a)`, both forms in a module with
+            // no interface, and the same interface over a script. The ruling of 11-24
+            // covers a `mod` below its use, not this. Either rewrite such a parameter
+            // once the submodules are compiled, or have both refusals say that an
+            // interface cannot name its submodule's trait there and point at the
+            // quantifier form. probe:
+            // design/review-2026-12-26/repro/c-ctx-iface-submodule-trait.sh Also
+            // reported as (t-resolver-01) with
+            // t-resolver-iface-submodule-supertrait.sh. (c-ctx-03)
             let typ = typ
                 .scope_refs_named(&scope.lexical, &mut LPooled::take())
                 .rewrite_declared_args(&ctx.env)?;
@@ -1235,6 +1259,14 @@ fn check_interface_names(
             }
             if t.has_scheme() {
                 let mut seen = PinnedNodeSet::new();
+                // CR claude for claude: [bug/low] This recurses through each bound of a
+                // scheme variable with no ensure_sufficient. The variables of a val can
+                // bound one another in a chain as long as the text, so `val f: fn<'a0:
+                // 'a1, 'a1: 'a2, ..>(x: 'a0) -> i64` with 300000 bounds overflows the
+                // stack and aborts --check, where the same bounds on a lambda check.
+                // Wrap the body in ensure_sufficient. probe:
+                // design/review-2026-12-26/repro/x-stack-scheme-bounds-overflow.sh
+                // (x-stack-07)
                 fn check_scheme_bounds(
                     view: &Env,
                     t: &Type,

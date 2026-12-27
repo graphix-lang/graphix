@@ -217,6 +217,18 @@ impl Env {
                     e.used.store(true, Ordering::Relaxed);
                     return Ok(Some(t));
                 }
+                // CR claude for claude: [bug/high] An explicit import that finds
+                // nothing falls through from here to the globs, the outer levels and
+                // the core prelude, and the refusal below leaves out `self::` and
+                // `super::` imports. So `use super::max; max(1, 2)` in a module whose
+                // parent binds `max` below the `mod` calls core's `max`, and `use
+                // self::v` in a block reads an outer block's `v`; the only sign is an
+                // unused-import warning. design/module_system.md says such an import is
+                // refused, and it is when no other name is spelled the same. Where the
+                // target exists in no namespace, refuse the name; fall through only
+                // when it exists as another kind. probe:
+                // design/review-2026-12-26/repro/x-scoping-self-import-falls-to-core.sh
+                // (x-scoping-03)
                 if settle
                     && !e.keyword_anchored
                     && let Some(m) = self.unsettled_module(&e.scope)
@@ -254,6 +266,19 @@ impl Env {
                     }
                 }
             }
+            // CR claude for claude: [bug/low] This returns one glob's hit before the
+            // refusals below for a glob whose module or trait is still to be declared
+            // (`later_module`, `waiting_globs`), so a name both provide is read as the
+            // first one's, where the rule is an error at the first use. `mod a; use
+            // a::*; use m::*; let r = x; mod m;` prints a's `x`, and the same program
+            // with `mod m` moved up is refused as ambiguous; a cast above `mod m` reads
+            // a's `T` where an annotation in the same list is refused as ambiguous.
+            // Refusing with `ChangesLater` before returning a hit, as is done when
+            // there is none, closes it at a price: a name only `a` has, read above `mod
+            // m`, checks today and would be refused too, as a name no glob there has
+            // (core's `count` included) already is. probe:
+            // design/review-2026-12-26/repro/t-env-a-glob-before-later-mod.sh
+            // (t-env-a-07)
             if let Some((_, t)) = found {
                 return Ok(Some(t));
             }

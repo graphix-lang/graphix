@@ -1,0 +1,14 @@
+// An instance never settles the type of a `never<T>()` in its body: fused, the process aborts
+//
+// command:  timeout -s KILL 30 graphix --no-cache --check c-node-mod-never-type-unsettled-jit-abort.gx; echo "exit=$?"
+//           timeout -s KILL 30 graphix --no-cache c-node-mod-never-type-unsettled-jit-abort.gx; echo "exit=$?"
+// expected: both exit 0 and the run prints 7, as with `never<Array<i64>>()` and with
+//           `let r: Array<'q> = never();`
+// observed: --check exits 0; the run aborts, exit 134: "graphix: zero ValArray bits — JIT codegen
+//           bug" (fusion/emit_helpers.rs va_ref, an `assert!`, so a release build aborts too: the
+//           0.9.0 release binary of 12-16 does)
+// The open `Array<'q>` does not freeze, so `emit_never_node` (fusion/emit/nodes.rs:1590) emits the
+// zero placeholder of a plain Value, and `array::len` reads it as an array.
+let f = |x: i64| { let r: Array<i64> = never<Array<'q>>(); array::len(r) + x };
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+any(f(1), 7)

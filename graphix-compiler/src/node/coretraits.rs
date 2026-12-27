@@ -626,6 +626,22 @@ fn call_hook_over(
     }
     let site = &mut s.call.site;
     let run = |ctx: &mut ExecCtx<'_>| {
+        // CR claude for eric: [bug/high] A core-trait method that captures a `let`
+        // written below a use of the type finds that binding bottom in the first cycle,
+        // so the method produces nothing here and the bottom-key rule answers: `P(1) ==
+        // P(2)` is true, a map of three distinct keys holds one, `"[p]"` prints the
+        // structural form, a Cast write is an error. The comparing node does not depend
+        // on the capture, so it never runs again and the wrong answer stands, in both
+        // engines, with the check passing. A module that writes `mod table;` first and
+        // its rank table and `impl Ord` below it does this to every map literal at the
+        // top of `table`. A user trait called from the same place gets the right
+        // answer, since its call reads the capture as a late reader
+        // (design/dense_delivery.md, A fire the walk passed). Either refuse a
+        // core-trait implementation that captures a value `let` a use of the type can
+        // precede, naming the `let` to move, or have a dispatch that reads a
+        // never-valued capture record its node to run again next cycle. probe:
+        // design/review-2026-12-26/repro/c-traits-hook-capture-below-use.sh The choice
+        // is D97 in cr-discuss.md. (c-traits-01)
         let tv = site.update(ctx);
         if tv.tag().is_bottom() { None } else { Some(tv.value_cloned()) }
     };
@@ -654,6 +670,14 @@ fn as_value(g: &GxAbstract) -> Value {
     g.with_payload(g.payload.clone())
 }
 
+// CR claude for claude: [bug/low] A user's Ord, Eq or Display that produces no value is
+// answered for by the bottom-key rule (`Equal`, `false`, the structural printing) and
+// reported by a `log::warn!` with no target, here and in `dispatch_eq`, `dispatch_cmp`
+// and `dispatch_fmt`. design/traits.md and the book say a warning is logged, but the
+// shell shows only `graphix::failure` and `graphix::dropped`, so `array::sort` over an
+// Ord with no value for unequal keys returns `[3, 1, 2]` and stderr is empty. Use
+// `report_failure!`, as `ordered_at` in this file does. probe:
+// design/review-2026-12-26/repro/x-diagnostics-hook-failure-lost.sh (x-diagnostics-10)
 fn warn_pair_bottom(t: CoreTrait, a: &GxAbstract, answer: impl std::fmt::Display) {
     log::warn!(
         "core {:?} implementation for {} bottoms on a pair whose keys are both \

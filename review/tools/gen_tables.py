@@ -16,14 +16,15 @@ AREAS = [
     (f"Re-runs of the {args['prev']['date']} repros", ('x-rerun-',)),
     ('Type checker and types', ('t-', 'x-typecheck', 'x-check-build', 'x-traits-abstract', 'x-diagnostics')),
     ('Compiler nodes and semantics', ('c-', 'x-engine', 'x-sleep-wake', 'x-seq-sampling', 'x-node-contract', 'x-prune',
-                                      'x-kind-markers', 'x-recursion', 'x-refs', 'x-dyn-modules', 'x-leaks')),
+                                      'x-kind-markers', 'x-recursion', 'x-refs', 'x-dyn-modules', 'x-leaks',
+                                      'x-on-fresh', 'x-scoping')),
     ('Fusion and the JIT', ('f-',)),
     ('Parallel evaluation and concurrency', ('x-parallel', 'x-concurrency')),
     ('Images', ('x-image',)),
     ('Robustness: stack, panics, unsafe, security', ('x-stack', 'x-panics', 'x-unsafe', 'x-security')),
     ('Performance', ('x-perf-',)),
     ('Formatter', ('x-formatter',)),
-    ('Runtime, shell, REPL, LSP, package manager', ('rt', 'shell', 'lsp', 'package', 'x-lsp-probe', 'x-repl')),
+    ('Runtime, debugger, shell, REPL, LSP, package manager', ('rt', 'shell', 'lsp', 'package', 'x-lsp-probe', 'x-repl', 'x-debugger')),
     ('Standard library (Rust)', ('core-', 'collections-str', 'small-pkgs', 'sys-', 'http-', 'db2', 'x-builtin-effects',
                                  'x-async-io')),
     ('Standard library (Graphix)', ('gx-',)),
@@ -74,12 +75,13 @@ for n, _ in AREAS + [('Other', ())]:
     if n in by: w(f'| {n} | ' + ' | '.join(str(by[n][s]) for s in SEV) + ' |')
 w('')
 
-w('## Design assessments\n')
-w('Four reviewers looked at one whole design each, not its lines. Their assessments are printed as written; '
-  'their findings are CRs like the others (ids `a-...`).\n')
-for k in args['order']:
-    if k.startswith('a-') and k in res:
-        w(f'### {k}\n\n{res[k]["summary"].strip()}\n')
+if nd:
+    w('## Design assessments\n')
+    w('Four reviewers looked at one whole design each, not its lines. Their assessments are printed as written; '
+      'their findings are CRs like the others (ids `a-...`).\n')
+    for k in args['order']:
+        if k.startswith('a-') and k in res:
+            w(f'### {k}\n\n{res[k]["summary"].strip()}\n')
 
 
 def row(x):

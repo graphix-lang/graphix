@@ -1311,6 +1311,26 @@ impl TypeRef {
                             ops::OpenVarOwned::Scheme(sr) => check_scheme(&sr, &bound)?,
                         }
                     }
+                    // CR claude for claude: [bug/high] A typedef's own parameter
+                    // reaches this test as if it were a decided type, so no typedef can
+                    // apply another typedef, or itself, to its parameter where that
+                    // parameter is bounded by a concrete type or a trait. `type
+                    // Point<'a: Number> = {x: 'a, y: 'a}; type Line<'a: Number> =
+                    // {from: Point<'a>, to: Point<'a>}` is refused with "Number does
+                    // not contain 'a". So are the recursive `type Tree<'a: Number> =
+                    // [`Leaf, `Node('a, Tree<'a>)]` and `type Page<'r: sys::io::Read> =
+                    // {reply: http::Reply<'r>}`. In a definition's body the formal is a
+                    // `Type::Param`: `open_var` answers None for it and `has_unbound`
+                    // does not count it. Skip the test where the argument or the bound
+                    // holds a `Param` (`TypeFlags::PARAM`): every expansion holds the
+                    // bound against the actual argument in `hold_bounds_of`. Do not ask
+                    // instead that the enclosing definition declare the bound: `type
+                    // Line<'a> = {from: Point<'a>}` checked before formals became
+                    // `Type::Param`, and should again. Pin all four programs, and one
+                    // with a compound argument (`P<['a, null]>` where P's bound is
+                    // `[Number, null]`). probe:
+                    // design/review-2026-12-26/repro/t-setops-bounded-param-typedef.gx
+                    // (t-setops-01)
                     if !arg.has_unbound() && !bound.has_unbound() {
                         bound.check_contains(env, arg)?
                     }

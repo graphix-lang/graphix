@@ -1,0 +1,33 @@
+// An on block writes when its event did not fire: a `*r` over a lambda's
+// parameter, in a lambda the block writes, is read live.
+//
+//   timeout -s KILL 30 graphix --no-cache x-on-fresh-on-lambda-param-deref-live.gx
+//
+// `save` fires once, at step 2. `name` changes at steps 5 and 8. By
+// design/on_blocks.md ("a read through a reference (`*r`) follows its target, so
+// it is taken at the event too"; "a lambda written in the block reads the event's
+// values too, so nothing in the block moves between two events") each block
+// writes once.
+//
+// expected: saved [], saved ["n0", "e0"]; one "", one n0; plain "", plain n0
+// observed: saved and one are written again at both changes of `name`
+//           (saved ["n1", "e0"], saved ["n2", "e0"], one n1, one n2);
+//           plain, the same read with no lambda, is written once
+let mut step = 0;
+step <- select step { n if n < 10 => n + 1, _ => never() };
+let mut name = "n0";
+let mut email = "e0";
+name <- select step { 4 => "n1", 7 => "n2", _ => never() };
+let save = select step { 2 => null, _ => never() };
+let fields = [&name, &email];
+let mut saved = [];
+on save { saved <- array::map(fields, |f| *f) };
+println("saved [saved]");
+let mut one = "";
+on save { let get = |r: &string| *r; one <- get(&name) };
+println("one [one]");
+let mut plain = "";
+on save { let r = fields[0]$; plain <- *r };
+println("plain [plain]");
+sys::exit(sys::time::after_idle(duration:200.ms, 0));
+0

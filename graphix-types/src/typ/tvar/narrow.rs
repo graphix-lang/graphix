@@ -309,6 +309,16 @@ impl Type {
         walk: &mut AnyWalk,
     ) -> Result<()> {
         ensure_sufficient(|| {
+            // CR claude for claude: [dead/low] This branch cannot run. `AnyWalk` is
+            // private and only `open_over_any` builds one, by `AnyWalk::default()`, and
+            // nothing sets `inside`, `abstracts` or `fns`: the entries that did,
+            // `close_over_any` and `widen_abstracts_over_any`, are gone. With it
+            // `widest_abstracts`, `any_beneath` and the public error `OpenOverAny` are
+            // unreachable; the only other user of that error is a unit test of its
+            // text. Delete the three fields, the branch, both functions, `OpenOverAny`
+            // with its re-export and its assertion in tvar/test.rs, and `rigid_admits`
+            // in mismatch.rs, whose one caller is `any_beneath`. Found by reading; not
+            // run. (t-tvar-b-03)
             if walk.inside && matches!(self.head(env)?, Some(Type::Any)) {
                 return match walk.abstracts {
                     true => pred.widest_abstracts(env, walk),

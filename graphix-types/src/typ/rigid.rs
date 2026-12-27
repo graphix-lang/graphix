@@ -344,6 +344,14 @@ impl RigidGroup {
         }
 
         // Iterative Tarjan's SCC emits components in reverse topological order.
+        // CR claude for claude: [structure/low] This is a second copy of `tarjan_scc`
+        // (bounds/fix.rs): the same iterative algorithm, giving the same members and
+        // ranges in the same sinks-first order. `on_cycles` in fntyp.rs and `growing`
+        // in expansive.rs are a third and a fourth. Move `tarjan_scc` to where all of
+        // typ/ can call it and use it in the three places: here with `|v, e|
+        // adj_edges[adj_start[v]..adj_end[v]].get(e).map(|&w| w as usize)`, in
+        // `on_cycles` with the ranges and self edges giving the flags, and in `growing`
+        // with `comp`. Found by reading; not run. (t-bounds-generalize-02)
         let mut index: LPooled<Vec<u32>> = LPooled::take();
         index.resize(n, u32::MAX);
         let mut lowlink: LPooled<Vec<u32>> = LPooled::take();
@@ -1447,6 +1455,23 @@ impl Type {
                 Type::Rigid(r) if r.group_id() == group_id => {
                     Some(replace(r.slot() as usize))
                 }
+                // CR claude for claude: [structure/low] This arm (find the graph in
+                // `graphs` and answer by `map_ref`, stop where it has no external
+                // variables, make an inner memo, call `SchemeGraph::map_types`, build a
+                // `SchemeRef` with the old slot and name) is copied into
+                // `replace_cells_memo`, the hydrating walk, `rewrite_type_with_graphs`,
+                // the walk in `tvar::type_ops` that opens rigids and `extrude_in`, with
+                // variants in `settle` and `normalize`. Keeping the old slot is right
+                // only because the lookup came first: `map_types` answers a graph
+                // already in the map with its target and drops the offset, so one
+                // merged into another at an offset must go through `map_ref`. No copy
+                // says so. `resolve_tvars_seen` in `normalize` already leaves the
+                // lookup out, and is right only because nothing but `map_types` fills
+                // its map; a rewrite over a seal's or a zonk's map that did the same
+                // would name another variable's slot. One
+                // `SchemeRef::map_external(graphs, f)` holding the lookup, the guard,
+                // the call and the new reference leaves each walk a call with its own
+                // memo. Found by reading; not run. (x-dup-07)
                 Type::Scheme(sr) => {
                     if let Some(remap) = graphs.get(&sr.graph.id()) {
                         return (!remap.is_identity(&sr.graph))

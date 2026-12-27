@@ -864,6 +864,23 @@ impl Solving {
                 Type::Abstract { id: y, params: qs },
             ) if x == y => match same_params(env, x, ps, qs) {
                 Some(true) => a,
+                // CR claude for claude: [bug/critical] For a written test this says no
+                // value of `W<string>` passes the test for `W<i64>`, but one carrying a
+                // bottom parameter does (`bottom_below`, D50): with `type W<'a> =
+                // Abstract<Array<'a>>`, `let e: W<_> = W([])` is a `W<string>` and
+                // passes `W<i64> as`. So `(W<i64>, _) as (_, g)` over `[(W<string>,
+                // i64), (W<i64>, fn(i64) -> i64)]` types `g` as the function alone
+                // while it holds an i64, and `g(1)` panics the runtime thread in both
+                // engines; with a tuple there instead, the JIT answers 0 and the
+                // node-walk nothing. A module that declares `val empty: W<_>` reaches
+                // it. Where `test` is set and the representation only reads each
+                // differing parameter, the part should be the abstract type at bottom
+                // for those parameters, and nothing where that type has no value
+                // (`empty`, as `Abstract<'a>` at bottom). `Array<string>` tested as
+                // `Array<i64>` keeps the empty array the same way, and the program is
+                // then refused as its `Array` twin is. probe:
+                // design/review-2026-12-26/repro/t-narrow-a-abstract-bottom-test.gx
+                // (t-narrow-a-01)
                 Some(false) => match !test && same_params(env, x, qs, ps) == Some(true) {
                     true => b,
                     false => Type::Bottom,
@@ -1023,9 +1040,36 @@ impl Solving {
                 left if left.is_empty() => Type::Bottom,
                 left => Type::Primitive(left),
             },
+            // CR claude for claude: [bug/low] There is no arm here for the primitive
+            // `array` or `error` less an `Array<Any>` or `Error<Any>` (`both` above has
+            // the pair in each direction), so the test takes nothing away. `select a {
+            // Array<Any> as b => 1 }` over `a: array` is refused with "missing match
+            // cases: nothing matches array", though the subtype relation holds the two
+            // types equal and slice patterns over `array` are routed as over
+            // `Array<Any>`; with a `_` arm after it the select is accepted, though that
+            // arm is dead. Take the member out of the primitive set where the tested
+            // element type leaves nothing of Any, and the same for `Typ::Map`, which no
+            // program can write but `both` handles. probe:
+            // design/review-2026-12-26/repro/x-rerun-2-select-array-any-not-exhaustive.gx
+            // (x-rerun-2-04)
             (Type::Error(_), p) if has(p, Typ::Error) => Type::Bottom,
             (Type::Array(_), p) if has(p, Typ::Array) => Type::Bottom,
             (Type::Map(_), p) if has(p, Typ::Map) => Type::Bottom,
+            // CR claude for claude: [bug/low] Where a test holds only some of the
+            // elements the whole array is left, the empty one included, but the
+            // run-time test for `Array<i64>` takes every `[]`, whatever its element
+            // type. So `select x { Array<i64> as a => 0, Array<string> as [h, ..] => 1
+            // }` over `[Array<i64>, Array<string>]` is refused with "nothing matches
+            // []", and the `[]` arm it asks for never runs in either engine and is not
+            // called dead. The same holds for lists and for an array inside a tuple.
+            // `less` returns a `Type`, which can't say that only the empty array is
+            // gone, so the change belongs in `less_rem` (rem.rs): after a run-time test
+            // (`test` true) that leaves an array or list, leave it with length 0 taken
+            // (`Rem::lengths` with its first bit set), for a `Rem::Plain` array or
+            // list, for one that is a part of a plain product, and for a
+            // `Rem::Lengths`. Probe:
+            // design/review-2026-12-26/repro/t-narrow-b-empty-array-left-after-test.gx
+            // (t-narrow-b-04)
             (Type::Array(x), Type::Array(y)) | (Type::List(x), Type::List(y))
                 if nothing(&self.less(env, test, x, y)) =>
             {

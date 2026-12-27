@@ -1,0 +1,14 @@
+// A dead select arm is accepted when the function also returns the scrutinee
+// Command: graphix --no-cache --check x-typecheck-bounds-dead-arm-state-returned.gx
+// Expected: refused, "pattern `Edti will never match: nothing reaches it": `st`
+//   holds `Menu or `Edit and no call of `comp` can widen it (it is not an
+//   argument, and nothing outside the body writes it).
+// Observed: exit 0. Return `view` alone instead of `(st, view)`, or write the
+//   same statements outside a function, and the arm is refused as expected.
+let comp = |ev| {
+  let mut st = `Menu;
+  st <- ev ~ `Edit;
+  let view = select st { `Menu => 1, `Edti => 2, _ => 3 };
+  (st, view)
+};
+comp(1)

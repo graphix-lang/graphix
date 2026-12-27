@@ -1,0 +1,11 @@
+// A core-trait impl (or any `#[pure]`/`#[sync]` trait method) that calls a `Collection` method is refused
+// as impure.
+// Command: timeout -s KILL 10 graphix --no-cache design/review-2026-12-26/repro/c-lambda-b-pure-method-collection-call.gx
+// Expected: "n=2". The body is pure: the same body in `let s = #[pure] |a: Array<i64>| Collection::len(a);
+//   s([1, 2])` builds and prints 2, and with `array::len(t.0)` (a builtin) this program prints "n=2".
+// Observed at 0ea245d8e: exit 1, "method fmt of trait Display requires #[pure]: this function is not a
+//   pure function of its arguments". `--check` accepts it. The same refusal for `Eq` and `Ord` methods that
+//   call `Collection::sum`, `max`, `is_empty`, .., and "this function is async" for a `#[sync]` method.
+type T = Abstract<Array<i64>>;
+impl Display for T { let fmt = |t| "n=[Collection::len(t.0)]" };
+"[T([1, 2])]"

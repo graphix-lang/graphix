@@ -736,6 +736,15 @@ impl Env {
     ) -> Result<()> {
         self.displace_names(scope);
         if replace {
+            // CR claude for claude: [bug/medium] Under `replace` the scope's value,
+            // type and trait named `key` are dropped whatever the import's target is;
+            // only the module below is judged by kind. An import covers only the kinds
+            // its target has, so in the REPL `let net = 5`, then `use sys::net` (a
+            // module and nothing else), leaves `net` "not defined", where the same
+            // lines as a script print 5. Drop each of the three only when the target
+            // has that kind, as the module case does with `import_target_is_module`.
+            // probe: design/review-2026-12-26/repro/t-env-a-repl-use-drops-value.sh
+            // (t-env-a-04)
             if let Some(binds) = self.lexical.binds.get_mut_cow(scope) {
                 binds.remove_cow(key);
             }
@@ -767,6 +776,21 @@ impl Env {
                 };
                 return Err(anyhow!(Redeclared(told)));
             }
+            // CR claude for claude: [bug/medium] A name is declared once per list, but
+            // this refuses an import only beside a `type`: the list's traits are not
+            // registered when its `use`s install, and modules are not looked at. With
+            // `use tr::Show` and a `trait Show` in one list, `Show::show(1)` calls the
+            // import above the trait and the file's own below it, giving ("tr 1", "own
+            // 1") with no warning; with `use bar::foo` and `mod foo` the import does
+            // nothing but warn that it is unused. An interface already refuses the
+            // trait case, since `bind_sig` gives `open_block` its traits' names and
+            // `compile_block_children` gives only its types'. Refuse in both an import
+            // of one of the list's traits' names, and a module imported under one of
+            // its modules' names (a value of that name is fine).
+            // design/module_system.md also still says a declaration after an import
+            // shadows it silently, which holds only for a `let`. probe:
+            // design/review-2026-12-26/repro/t-env-a-import-beside-mod-trait.sh
+            // (t-env-a-05)
             let declared = self.declares(scope, key)
                 || self
                     .lexical
@@ -1150,6 +1174,19 @@ impl Env {
 
     /// True iff an import target currently names something (any
     /// kind), following the chain rule for keyword-anchored entries.
+    // CR claude for claude: [bug/medium] This looks only at what the target scope
+    // declares, never at what it imports, while the lookup a reader makes follows the
+    // imports of a `self::`, `super::` or `package::` root (design/module_system.md
+    // puts them inside the privacy boundary). So under a parent with `use array::len`,
+    // `super::len([1, 2])` works in the child and `use super::len` is refused, "use: no
+    // `len` in ``". The same goes for a type, for `use self::len as l` in one file, and
+    // for a dynamic module's `sig { use super::len; .. }` through
+    // `import_target_declared`. Judge the target by the lookup its readers make, and
+    // keep an import cycle a refusal. For the dynamic sig, `Env::imported_view` must
+    // follow the parent's import too: it keeps only the names at the levels of the
+    // anchor's chain, so without that the check would accept the sig and every load
+    // would fail with `len` not defined. probe:
+    // design/review-2026-12-26/repro/t-env-a-use-super-import.sh (t-env-a-02)
     pub fn import_target_exists(&self, e: &ImportEntry) -> bool {
         let check = |lvl: &str| {
             self.declares(lvl, &e.name)

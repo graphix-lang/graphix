@@ -1,0 +1,12 @@
+// Title: a hover hides that a function throws what its argument throws
+// Command: python3 t-keys-hover.py t-keys-hidden-throws.gx ; graphix --check t-keys-hidden-throws.gx
+// Expected: mapped: fn(xs: Array<'a>, f: fn(x: 'a) -> 'b throws 'c) -> Array<'b> throws 'c,
+//   as `written`, the same function with its clause written, shows
+// Observed: mapped: fn(xs: Array<'a>, f: fn(x: 'a) -> 'b throws '_1) -> Array<'b>
+//   (no throws clause, and the variable under its generated name), while the check
+//   refuses the last line because mapped does throw it: "_ does not contain `E"
+let written = |xs: Array<'a>, f: fn(x: 'a) -> 'b throws 'e| -> Array<'b> throws 'e array::map(xs, f);
+let mapped = |xs, f| array::map(xs, f);
+let twice = |xs, f, g| (array::map(xs, f), array::map(xs, g));
+let quiet: fn(xs: Array<i64>, f: fn(x: i64) -> i64 throws `E) -> Array<i64> = mapped;
+0

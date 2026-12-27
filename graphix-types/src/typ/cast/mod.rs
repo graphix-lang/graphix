@@ -147,6 +147,22 @@ fn src_head(cx: &mut CastCx, src: Option<&Type>, env: &Env, v: &Value) -> Option
                         heads.push(h)
                     }
                 }
+                // CR claude for claude: [bug/medium] A source union with two members of
+                // the value's outer form gives None here (or `Array(Any)`), so
+                // everything beneath loses its static source, and an unmarked array
+                // there is read as a writer's data: a tuple of its length first. With
+                // `type U = [(i64, i64), Array<i64>]` and `type T = [(U, i64, i64), (U,
+                // string, string)]`, `cast<T>` of the T `([1, 2], 5, 5)` is `((1, 2),
+                // 5, 5)`; structs, maps, arrays and errors in such a union do the same.
+                // Take the member the value belongs to (`member_of`), or the union of
+                // the members' parts, instead. Three more sites drop a source they
+                // have: the Map to Array branch of `cast_int` (the pair's type),
+                // `cast_out_abstract` (the representation's type, where the impl leaves
+                // `to_value` out), and `cast_abstract`, which takes no `src` at all, so
+                // `cast<W>` of a U `[1, 2]` with `type W = Abstract<U>` is `W((1, 2))`.
+                // Both engines share this, so the fuzzer agrees on it. probe:
+                // design/review-2026-12-26/repro/t-cast-union-source-array-to-tuple.gx
+                // (t-cast-01)
                 return match &heads[..] {
                     [one] => Some(one.clone()),
                     [_, ..] if heads.iter().all(|h| matches!(h, Type::Array(_))) => {
@@ -812,6 +828,26 @@ impl Type {
                         for (k, val) in m.into_iter() {
                             let pair = rep::tuple([k.clone(), val.clone()]);
                             let c = cx
+                                // CR claude for claude: [perf/medium] `over_built`
+                                // turns off the memo of union readings (`CastCx::read`,
+                                // and `in_own_class`'s) for the whole subtree beneath
+                                // the pair, so a read there that fails, or that has to
+                                // drop a fraction, is exponential in the data's depth,
+                                // the cost the memo exists to prevent. With `type J =
+                                // [null, bool, i64, Array<J>, Map<string, J>]`,
+                                // `cast<Array<(string, J)>>` of a map read from a 127
+                                // byte JSON document 13 levels deep takes 4.5 s and
+                                // doubles with each level, where `cast<Map<string, J>>`
+                                // of it answers at once. A cast out of an abstract
+                                // value (`cast_out_abstract`) has the same cost. Keep
+                                // each built value alive in the `CastCx` until the cast
+                                // ends, boxed, since the memo keys on the address of
+                                // the `Value` itself, and use the memo beneath it.
+                                // `built` and `over_built` can go once the parsed
+                                // scalar `cast_member` hands to `in_own_class` is held
+                                // the same way. probe:
+                                // design/review-2026-12-26/repro/t-cast-map-to-pairs-exponential.py
+                                // (t-cast-02)
                                 .over_built(|cx| et.cast_int(env, cx, None, &pair))
                                 .map_err(|e| e.under(Step::Key(k.clone())))?;
                             out.push(c.unwrap_or(pair));
@@ -1187,6 +1223,19 @@ impl Type {
                 for p in params.iter() {
                     p.seed_refs(env);
                 }
+                // CR claude for claude: [perf/medium] `wrap` runs once per value cast:
+                // it seeds every parameter's refs and `GxAbstract::new` computes
+                // `params_key_for`, so both walk the whole parameter type for each
+                // value, and each value keeps its own copy of the key. In a debug
+                // build, casting an `Array<i64>` to `Array<Id<User>>` costs about 7.5
+                // us a value where `User` has 5 fields and 220 us where it has 30,
+                // against 0.5 us with no parameter and 0.1 us through the constructor,
+                // which makes the key once a site; 50,000 values of the 30-field one
+                // hold about 50 MB more than the constructor's. Keep the key in
+                // `CastCx` by the params allocation, holding the params as `expanded`
+                // does so the address stays theirs, seed the refs when it is made, and
+                // mint with `wrap_with_key`. probe:
+                // design/review-2026-12-26/repro/t-rep-cast-params-key.py (t-rep-03)
                 Ok(Some(abstract_value::wrap(
                     *id,
                     rep.name.clone(),
@@ -1372,6 +1421,21 @@ impl Type {
             }
         }
         // a writer wrote the tuple or the struct the data reads back as
+        // CR claude for claude: [bug/medium] This ranks a tuple or struct member by
+        // `in_own_class` of each part, which reads tuples, structs and variants by
+        // their markers, and data has none: a member with one nested in it is never
+        // ranked and falls in with the members that need conversions, where the
+        // integers come first. `{at: (1, 2), b: "5", c: "007"}` published and
+        // subscribed as `[{at: (i64, i64), b: i64, c: i64}, {at: (i64, i64), b: string,
+        // c: string}]` comes back with b 5 and c 7; with `at: i64` it comes back as
+        // written. The `tagged` group above has the same hole: `` `A("5", "007") ``
+        // over `` [`A(i64, i64), `A(string, string)] `` reads as `` `A(5, 7) ``. Judge
+        // a composite part by the data it would be read from, as `rep::read_tuple` and
+        // its siblings do, with a bare tag still a string first where another member
+        // takes a string there, and try the tagged members whose payload is in class
+        // first. probe:
+        // design/review-2026-12-26/repro/t-cast-nested-data-leaves-its-class.gx
+        // (t-cast-03)
         let rank = |cx: &mut CastCx, t: &Type| match (v, rep_head(env, t).as_deref()) {
             (Value::Array(a), Some(Type::Tuple(es)))
                 if rep::kind(v).is_none()

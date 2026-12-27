@@ -359,6 +359,17 @@ struct Session {
 fn send_to(events: &mpsc::Sender<Fired>, droppable: bool, fired: Fired) -> bool {
     match events.try_send(fired) {
         Ok(()) => true,
+        // CR claude for claude: [bug/medium] A queue full of `Fired::Watch` events,
+        // which are meant to be dropped, evicts the session as soon as a reply or a
+        // `Paused` comes, because those are not droppable. So a session that watches a
+        // busy program and waits for a break is disconnected at the moment the break is
+        // met: the client prints "the debugger closed the connection" and exits 1, and
+        // the program is left held. It happened in 5 of 6 runs of the probe. Keep the
+        // watch events out of the last slots (send one only while the channel has
+        // capacity in reserve), or give replies and control events their own channel.
+        // probe: design/review-2026-12-26/repro/x-debugger-busy-session-dropped.sh Also
+        // reported as (c-debug-01) with c-debug-busy-session-evicted.sh.
+        // (x-debugger-02)
         Err(TrySendError::Full(_)) => droppable,
         Err(TrySendError::Closed(_)) => false,
     }
@@ -587,6 +598,18 @@ impl GX {
                 }
                 let mut one = SETS.take();
                 one.push((id, v));
+                // CR claude for claude: [bug/low] While the program is held this write
+                // waits in `sets`, but a `<-` in an eval waits in the runtime's
+                // `var_updates`, and `GX::deliver_pending` delivers `var_updates`
+                // first. So `pause`, `set x = 1`, `x <- 2`, `continue` delivers 2 and
+                // then 1 and leaves x at 1, where the same commands without the pause
+                // leave it at 2. Before a quiet cycle runs, move what waits in `sets`
+                // into `var_updates`, so that one queue keeps the order the writes were
+                // made in. Move the embedder's writes too, which wait in `sets` during
+                // a hold: queueing the session's `set` alone would put it ahead of an
+                // earlier write of the embedder's. probe:
+                // design/review-2026-12-26/repro/x-debugger-held-writes-out-of-order.sh
+                // (x-debugger-04)
                 sets.push(EmbedderWrite::Set(one));
                 if let Some(s) = self.debug.by_id.get_mut(&session) {
                     s.awaited.push(token)
@@ -640,6 +663,16 @@ impl GX {
                     let _ = res.send(Err(anyhow!("the program has exited")));
                     return;
                 }
+                // CR claude for claude: [bug/low] An eval is meant to be a REPL input
+                // (design/debugger.md), but it compiles with the program's own flags,
+                // and a script's lack `CFlag::ReplaceImports`. What an eval binds
+                // outlives its session, so the second time a `use` is given to a
+                // running program it is refused, "`len` is already imported here:
+                // remove the repeated import", and `use str::len` cannot replace it; a
+                // `let` given twice is fine. Compile an eval with `ReplaceImports`
+                // added to the flags. probe:
+                // design/review-2026-12-26/repro/t-env-a-debugger-use-refused.sh
+                // (t-env-a-06)
                 let r = self.compile(rt, text).await;
                 self.record_compiled(&r);
                 if let Ok(r) = &r {
@@ -736,6 +769,17 @@ impl GX {
             for w in watches.iter() {
                 let var = ctx.rt.var_of(w.bind.id());
                 let Some((tv, at)) = ctx.rt.store.get(&var.id()) else { continue };
+                // CR claude for claude: [bug/low] The stamp is this cycle's for a value
+                // a wake recomputed too, which carries `Tag::MOVED` and is an event to
+                // no reader. So a watch sends `Fired` and `break y` holds at a wake
+                // where y did not fire (count(y) stays 1), and the list of what that
+                // cycle delivered, which `GX::delivered` makes from the tags that
+                // trigger, does not have y. Use one test for both. Reporting it in
+                // both, marked as moved and not fired, loses less than skipping it: y
+                // did take a new value there, which `break y == 10` should still see,
+                // while a plain `break y` should hold only at a fire. probe:
+                // design/review-2026-12-26/repro/c-debug-watch-counts-a-wake.sh
+                // (c-debug-11)
                 if at.delivered_in(cycle) {
                     let value = (!tv.is_bottom()).then(|| tv.value_cloned());
                     if !quiet
@@ -803,6 +847,25 @@ impl GX {
             };
             match delivered.len() < LOG_WIDTH {
                 true => {
+                    // CR claude for claude: [bug/high] The log keeps the live value of
+                    // every delivery for `LOG_CYCLES` cycles, from the first attach to
+                    // the end of the program, so a value the program has dropped is not
+                    // dropped. A child process with `kill_on_drop` keeps running and a
+                    // temporary directory stays on disk until 256 later cycles push
+                    // them out, which in a program that goes idle is never. After one
+                    // `graphix debug -c info` a program that replaces its child runs 5
+                    // of them instead of 1, and one that looks for a replaced temporary
+                    // directory finds it: the debugger changed what the program does.
+                    // It also holds every old copy of a large array the program
+                    // rewrites (101 MB becomes 310 MB). Log no live value that owns a
+                    // resource or is large: keep a small plain value as it is, and for
+                    // the rest a text cut to a fixed length as it is printed. `printed`
+                    // in rt/debug/mod.rs is no such text: it writes the whole value and
+                    // only the shell's client cuts it, so calling it on every delivery
+                    // would cost a pass over each value each cycle. probe:
+                    // design/review-2026-12-26/repro/x-debugger-log-keeps-values-alive.sh
+                    // and x-debugger-log-memory.py Also reported as (c-debug-08) with
+                    // c-debug-log-keeps-values.py. (x-debugger-01)
                     let value = (!tag.is_bottom()).then(|| tv.value_cloned());
                     delivered.push((bind.clone(), value))
                 }
@@ -846,6 +909,14 @@ impl GX {
 
     /// The `let` that binds `id`, and what its value reads.
     fn source_of(&self, id: BindId) -> Option<BindSource> {
+        // CR claude for claude: [bug/medium] This finds the `let` alone. For a variable
+        // that starts as `never()` and is given its value by a `<-`, `why` answers
+        // "`never()` never has a value" and says nothing of the `<-` or of what it
+        // waits for, which is what was asked. For a mutable binding also seek the
+        // connects that write it, and give the text and the account of each one's right
+        // side. probe: design/review-2026-12-26/repro/x-debugger-why-false-leads.sh
+        // (written) Also reported as (c-debug-05) with c-debug-why-ignores-connects.sh.
+        // (x-debugger-10)
         self.nodes.iter().find_map(|(_, n)| {
             let mut refs = Refs::seeking(id);
             n.refs(&mut refs);
@@ -927,6 +998,16 @@ impl GX {
             return Some(Why { held, source: None, reads: Vec::new(), again: true });
         }
         let expand = depth == 0 || held.value.is_none();
+        // CR claude for claude: [bug/medium] A binding already accounted for elsewhere
+        // in the answer comes back with `source: None`, which `proto::Why` defines as
+        // bound by nothing in the program, and the client says so: in `let now = e ~ 1;
+        // let a = now + 1; let b = now + 2; let both = a + b`, `why both` explains now
+        // under a and says under b that nothing binds it. The depth cap just above has
+        // the same trouble: it sets `again`, defined as a binding that feeds itself,
+        // for a chain with no loop. Make the outcome one field of `Why` that names the
+        // case (accounted for, shown above, feeds itself, cut at a cap, bound by
+        // nothing). probe:
+        // design/review-2026-12-26/repro/c-debug-why-revisited-binding.sh (c-debug-03)
         if expand && !visited.insert(id) {
             return Some(Why { held, source: None, reads: Vec::new(), again: false });
         }

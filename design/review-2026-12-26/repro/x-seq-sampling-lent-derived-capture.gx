@@ -1,0 +1,30 @@
+// In a seqq, a binding derived from a variable a step lends by `&mut` stays
+// the queued snapshot, while the variable itself is read live.
+//
+// command: timeout -s KILL 5 graphix --no-cache x-seq-sampling-lent-derived-capture.gx
+//
+// `d` is `b + 0`. `set` writes 5 to `b` through the reference it is lent, and
+// the read comes several cycles later.
+//
+// expected: seqq (5, 5)
+//           seq (5, 5)
+//           seqq, direct write (5, 5)
+// observed: seqq (5, 0)
+//           seq (5, 5)
+//           seqq, direct write (5, 5)
+let mut step = 0;
+step <- select step { n if n < 20 => n + 1, _ => never() };
+let t = select step { 3 => step, _ => never() };
+let set = |p: &mut i64, v| { *p <- v; v };
+let mut b = 0;
+let d = b + 0;
+let x = seqq t { set(&mut b, 5); until live(step) > 8; (b, d) };
+let mut b1 = 0;
+let d1 = b1 + 0;
+let y = seq t { set(&mut b1, 5); until live(step) > 8; (b1, d1) };
+let mut b2 = 0;
+let d2 = b2 + 0;
+let z = seqq t { b2 <- 5; until live(step) > 8; (b2, d2) };
+println("seqq [x]");
+println("seq [y]");
+println("seqq, direct write [z]")

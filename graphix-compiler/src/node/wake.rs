@@ -125,6 +125,26 @@ pub(crate) fn in_body<T>(
     ctx: &mut ExecCtx<'_>,
     f: impl FnOnce(&mut ExecCtx<'_>) -> T,
 ) -> T {
+    // CR claude for eric: [bug/high] This opens a scope that owes nothing even when the
+    // body is entered in the update of a seq step's birth, inside the call's
+    // `FreshFrame`. A callee resolved statically in that arm or guard reads its
+    // captures as delivered, since the frame's refs name them; one bound at its
+    // dispatch asks `deliver_owed` here and gets nothing, though its constants fire. So
+    // a step whose callee calls a function value from a select arm or a guard stalls in
+    // its first run, for good, when that function consumes a standing capture. A
+    // handler in a struct is enough: with `let h = { load: |_| read_all(path) }`, a
+    // function whose arm is `` `Load(n) => (h.load)(n) `` never answers the step that
+    // calls it, and answers without the select or when the callee resolves statically.
+    // bind_driven_bodies.md section 4 says a body entered in the update of a step's
+    // birth is part of that birth, and seq_blocks.md 6.3 says every input of a callee
+    // bound as it runs is delivered; the end of seq_blocks.md 6.4 ("a callee bound
+    // inside an arm in a step's callee is delivered nothing") describes the behaviour
+    // here. Proposed: keep the enclosing scope when `ctx.event.born()`, so that only a
+    // body entered later owes nothing, limit the 6.4 sentence to such a body, and pin
+    // an arm and a guard with a static and a run-time-bound callee. The fix is not
+    // built or tested. probe:
+    // design/review-2026-12-26/repro/c-callsite-step-dynamic-callee-in-arm.gx The
+    // choice is D94 in cr-discuss.md. (c-callsite-03)
     let outer = match &ctx.catch_up {
         Some(outer) if ctx.event.init() && !matches!(outer.kind, CatchUpKind::Body) => {
             outer.clone()
@@ -455,6 +475,25 @@ impl TrackedFires {
         inputs.clear();
         consumes.clear();
         let canon = |id: BindId| aliases.map_or(id, |a| a.var(id));
+        // CR claude for claude: [bug/high] A pattern bind of an enclosing select is not
+        // tracked here; a read of it counts as a read of every input of that select's
+        // scrutinee instead. A seq in the arm loses events both ways. In `select ev { x
+        // => seq go { until live(ready); let v = await(x); v } }` a fire of `ev` while
+        // the `until` waits is never recorded for `x`, so the `await` takes the next
+        // event, or hangs if there is none; `await(ev)`, or a `let y = x` and
+        // `await(y)`, takes the right one. In `select (a, ev) { (x, _) => .. }` a step
+        // that reads `x` spends the pending fire of `ev` too, and a later `await(ev)`
+        // misses an event no step read; `let (x, _) = (a, ev)` does not.
+        // design/seq_blocks.md says `await` takes a fire made while an earlier step was
+        // under way. Track the bind as an input of its own (`bind_event` delivers it
+        // like any variable), so a read of it spends its own fire and `consumes` can
+        // go. That changes a rule the same doc states (the `per_arm` and `consumes`
+        // bullets, and `Binder::SelectPattern`'s comment): a step that reads `x` and
+        // then awaits `ev` will take the same event, as it does today after `let x =
+        // ev`. Update them together. `guard_refs` must then list the pattern's own
+        // binds as bound. probe:
+        // design/review-2026-12-26/repro/c-select-wake-await-pattern-bind.gx
+        // (c-select-wake-03)
         for id in r.refed.difference(&r.bound).copied() {
             match env.pattern_inputs(id) {
                 None => {
@@ -724,6 +763,18 @@ impl TrackedFires {
         let Self {
             all, pending, fired_at, carried: carried_bits, per_arm, learned, ..
         } = self;
+        // CR claude for claude: [bug/medium] A seq step that names `ev` in plain text
+        // reads it once, through its entry snapshot, but `ev` is in the step's
+        // `per_arm` set, so every fire of it while the step is under way counts as seen
+        // and is owed to no later step. In `seq t { let a = slow(ev); let b =
+        // await(ev); (a, b) }` an event that arrives while `slow` works is lost: the
+        // `await` takes the one after it, or the run stalls for good if there is none.
+        // With `let p = ev; let a = slow(p);` the same event is taken. seq_blocks.md
+        // says the step's `ev` does not change while it runs, and that `await` takes
+        // the first fire no earlier step read. A variable read only by the entry
+        // snapshot should not count as seen once the entry sample is taken. probe:
+        // design/review-2026-12-26/repro/x-engine-seq-errors-await-loses-event-named-by-earlier-step.gx
+        // (x-engine-seq-errors-03)
         let seen: Scratch = evaluated
             .iter()
             .flat_map(|i| per_arm[*i].iter().chain(learned[*i].iter()).copied())
@@ -963,6 +1014,23 @@ impl TrackedFires {
         } else {
             set.iter().filter(|id| pending.contains(id)).copied().collect()
         };
+        // CR claude for claude: [bug/high] A call in a later arm of a step's select is
+        // never issued, and the seq hangs. A step's call is issued when `pc` or one of
+        // its argument snapshots is delivered fired, and an arm taken after the step's
+        // entry gets that delivery from here. `pending` holds one bit per input for the
+        // whole select, so the first arm that reads an input spends it for every other
+        // arm. `seq start { select live(ready) { false => slow(msg), true => slow(msg)
+        // } }` never completes if `ready` turns true while the first call is in flight,
+        // and the seq drops every later start; with another argument in the first arm
+        // it completes. A write is lost the same way, with no hang: in `{ false => {
+        // println("[msg]"); never() }, true => { o <- msg; 1 } }` the seq completes and
+        // `o` is never written. Keep the step's entry (`pc` and the step's snapshots)
+        // as a bit per consumer, spent by that consumer's first evaluation in the run,
+        // so each arm's calls and writes happen once per entry whichever arms ran
+        // before it. probe:
+        // design/review-2026-12-26/repro/t-seq-second-arm-call-never-issued.gx Also
+        // reported as (c-select-wake-01) with
+        // c-select-wake-later-arm-call-never-issued.gx. (t-seq-01)
         for id in read {
             pending.remove(&id);
             fired_at.remove(&id);

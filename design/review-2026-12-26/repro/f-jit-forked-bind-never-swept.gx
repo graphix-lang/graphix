@@ -1,0 +1,17 @@
+// A function bound at run time inside a forked evaluation branch installs its kernels but its
+// link never sweeps, so the code of every bind before it stays installed.
+//
+// g loads a new dynamic module source at each call, from the 4 slots of an array::map, 3000 cycles.
+// Run, sampling VmRSS of the process:
+//   GRAPHIX_PAR=off   timeout -s KILL 100 graphix --no-cache f-jit-forked-bind-never-swept.gx
+//   GRAPHIX_PAR=force timeout -s KILL 100 graphix --no-cache f-jit-forked-bind-never-swept.gx
+// (RUST_LOG=info counts the relocations: "moved N JIT kernels out of retired generations")
+// Expected: memory is flat in both.
+// Observed: off is flat (94 to 101 MB) and relocates 11 times; force grows steadily from 95 to
+// 192 MB, about 8 KB a load, and never relocates. GRAPHIX_PAR=auto was flat on this program, as off.
+let mut n = 0;
+n <- select n { n if n < 3000 => n + 1, _ => never() };
+let g = |k: i64| { let st = mod foo dynamic { sig { val y: i64 }; source "let f = |x: i64| -> i64 x * [k] + 1; let y = f(3)" }; (st, foo::y) };
+let r = array::map([1, 2, 3, 4], |i| g(n + i));
+sys::exit(select n { 3000 => 0, _ => never() });
+r

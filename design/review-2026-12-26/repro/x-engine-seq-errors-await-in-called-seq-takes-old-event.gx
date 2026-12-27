@@ -1,0 +1,23 @@
+// `await` in a seq that a step starts (a nested seq, or a function's) completes on an event from before its run.
+// Run: timeout -s KILL 180 graphix-fuzz check <this file>; graphix-fuzz run <this file>
+// A server answers each request n with n * 100 two cycles later. `ask` writes a request and awaits its
+// reply; `v` asks three times through it, `w` is the same body written inline (its own server).
+// Expected: v and w both (400, 500, 600) for go = 3 and (2100, 2200, 2300) for go = 20.
+// Observed (every mode, AGREE): w is right; v is (400, 400, 500), then (600, 2100, 2200): each ask after
+//   the first returns the reply to the request before it, the second run's first one the last run's.
+{ let mut step = 0; step <- select step { n if n < 60 => n + 1, _ => never() };
+let go = select step { k@ 3 => k, k@ 20 => k, _ => never() };
+let mut req = never(); let mut d1 = never(); d1 <- req ~ req * 100;
+let mut reply = never(); reply <- d1;
+let ask = |n: i64| seq n { req <- n; let r = await(reply); r };
+let v = seq go { let a = ask(go + 1); let b = ask(go + 2); let c = ask(go + 3); (a, b, c) };
+let mut req2 = never(); let mut d2 = never(); d2 <- req2 ~ req2 * 100;
+let mut reply2 = never(); reply2 <- d2;
+let w = seq go {
+  req2 <- go + 1; let a = await(reply2);
+  req2 <- go + 2; let b = await(reply2);
+  req2 <- go + 3; let c = await(reply2);
+  (a, b, c)
+};
+let mut vv = (0, 0, 0); vv <- v; let mut ww = (0, 0, 0); ww <- w; (vv, ww)
+}

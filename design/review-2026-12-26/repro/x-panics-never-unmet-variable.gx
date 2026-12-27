@@ -1,0 +1,16 @@
+// never<T>() leaves a type variable nothing else relates unfixed: a debug build panics
+//
+// command:  G=/home/eric/tmp/review-2026-12-26/bin/graphix
+//           timeout -s KILL 30 $G --no-cache --check x-panics-never-unmet-variable.gx; echo $?
+//           timeout -s KILL 30 $G --no-cache --expand x-panics-never-unmet-variable.gx; echo $?
+// expected: both accept it, as they do `let f = |y: i64| { let x: 'a = never(); x }; f(1)`
+// observed: --check exits 0; --expand exits 1 with
+//           Error: the check panicked: BUG: Type::TVar survived zonk on node `never<'a>()`: ..
+//           and a plain run's runtime thread panics the same way ("channel closed")
+//
+// The other way round, `{ never<'a>(); 1 }` and
+// `let f = |y: i64| { never<'a>(); y }; f(1)` panic under --check and run (1):
+// fusion replaced the never node before the assertion looked.
+// The assertion (input.rs assert_node_zonked) is in debug builds only.
+let f = |y: i64| never<'a>();
+f(1)

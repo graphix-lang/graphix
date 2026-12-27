@@ -381,6 +381,14 @@ impl KeySignals {
 /// Run `work`, which may wait on a busy runtime, telling each Ctrl-C
 /// meanwhile that it stops nothing: the work's result, and the interrupt
 /// if it came, once the work is done, which its stopped runtime makes soon.
+// CR claude for claude: [bug/medium] While the REPL waits here on a busy runtime it
+// hears neither SIGTERM nor SIGHUP. `Terminated` has replaced their default action, and
+// this wait selects only on the work and the keys, so with an input whose cycle never
+// ends the process is still running 10 s after either signal and only SIGKILL ends it.
+// Closing the terminal leaves it spinning on a core. An idle REPL ends in 0.02 s,
+// because its waits select on `terminated.recv()`. Hear `terminated` here too: abort
+// the runtime and leave the session with its exit code. probe:
+// design/review-2026-12-26/repro/x-repl-busy-ignores-sigterm.py (x-repl-03)
 async fn busy<T>(
     work: impl Future<Output = T>,
     keys: &mut mpsc::UnboundedReceiver<Key>,

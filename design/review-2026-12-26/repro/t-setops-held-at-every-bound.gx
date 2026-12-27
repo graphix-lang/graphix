@@ -1,0 +1,14 @@
+// An abstract pattern over an Any value "will never match" where the representation names a
+// typedef whose parameter bound does not admit Any
+//
+// timeout -s KILL 30 graphix --no-cache --check t-setops-held-at-every-bound.gx
+//
+// Expected: the program checks and prints 2, as it does with `type G<'t> = ..`, with G's
+//   body written out in W, or with the arm written `W<i64> as W({n, ..})`
+// Observed: exit 1, "pattern W({ n, .. }) will never match: nothing reaches it (..; the
+//   value is Any)". With the arm `W(g) => g.n`: "type mismatch NoError does not contain Any".
+type G<'t: NoError> = {v: 't, n: i64};
+type W<'a: NoError> = Abstract<G<'a>>;
+let w = W({v: 1, n: 2});
+let x: Any = w;
+select x { W({n, ..}) => n, _ => 0 }

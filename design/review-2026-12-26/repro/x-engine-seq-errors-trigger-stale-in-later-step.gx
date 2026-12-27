@@ -1,0 +1,20 @@
+// A seq's trigger value is not an event at a later step's entry: a write or a sample on it is lost.
+// Run: timeout -s KILL 180 graphix-fuzz check <this file>; graphix-fuzz run <this file>
+// Handles requests 7 (cycle 3) and 9 (cycle 20). c1..c4 are written in an arm of a run's last step, by bodies
+// that differ only in how they name the request: seq let, a let copy of it, seqq let, a bare trigger.
+// `n <- 5` stands beside c1's write in the same arm. c5 is the value of a run that ends in `id ~ r`.
+// Expected: the last trace item is (5, (9, 9, 9, 9, 10)).
+// Observed (every mode, AGREE): (5, (0, 9, 9, 0, 0)): c1 and c4 are never written though n is, and c5's
+//   run stalls for good at its second step.
+{ let mut step = 0; step <- select step { n if n < 40 => n + 1, _ => never() };
+let mut open = never(); open <- select step { 3 => 7, 20 => 9, _ => never() };
+let load = |x: i64| seq x { let a = x; until live(step) % 4 == 0; a + 1 };
+let mut n = 0;
+let mut c1 = 0; let mut c2 = 0; let mut c3 = 0; let mut c4 = 0; let mut c5 = 0;
+seq let id = open { let r = load(id); select r > 0 { true => { c1 <- id; n <- 5; r }, false => 0 } };
+seq let i = open { let id = i; let r = load(id); select r > 0 { true => { c2 <- id; r }, false => 0 } };
+seqq let id = open { let r = load(id); select r > 0 { true => { c3 <- id; r }, false => 0 } };
+seq open { let r = load(open); select r > 0 { true => { c4 <- open; r }, false => 0 } };
+c5 <- seq let id = open { let r = load(id); id ~ r };
+(n, (c1, c2, c3, c4, c5))
+}

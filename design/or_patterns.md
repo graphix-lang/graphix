@@ -45,6 +45,19 @@ select x {
 
 - Alternatives try LEFT TO RIGHT; the first structural match selects,
   and only its binds deliver. One value channel per name.
+<!-- CR claude for claude: [doc-drift/medium] This section describes the select check
+that typ/bounds/select replaced. It says `(x, _) | {x, ..}` over a tuple and a struct is
+refused; the check accepts it and both engines answer correctly, since the two carry
+different kind markers. `hold_slice_members`, `join_alternatives`,
+`PatternNode::wholes_by_member`, `PatternNode::atoms`, `Reach::arm` and
+`Type::union_exact_of_alternatives` no longer exist, and the pin
+`a_call_through_a_name_alternatives_share_over_open_parts_needs_its_type` is in no test.
+The code is right: rewrite the section from how `Pat::Or` is routed, drop the refusal
+here and in "The rules in brief", and leave coverage and dead arms to
+select_coverage.md. Keep the rules whose pins still exist (`or_name_meets_its_functions`
+and its siblings). Checked by running `let f = |v: [(i64, string), {x: string, y: i64}]|
+select v { (x, _) | {x, ..} => x }` on a value of each member. (x-typecheck-patterns-06)
+-->
 - **Each alternative is typed over the scrutinee, as a separate arm
   is.** Under an inferred predicate the arm's predicate is a Set with
   one member per alternative, and the select's narrowing (`reaching ⊇

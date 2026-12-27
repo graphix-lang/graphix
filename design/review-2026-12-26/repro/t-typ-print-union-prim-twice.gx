@@ -1,0 +1,10 @@
+// A union of cells whose primitive members overlap prints the shared one twice.
+//
+// run:      graphix --no-cache --check t-typ-print-union-prim-twice.gx
+// expected: "type mismatch i64 does not contain Array<[i64, null, string]>"
+// observed (0ea245d8e): "type mismatch i64 does not contain Array<[i64, null, i64, string]>"
+let x: [i64, null] = 1;
+let y: [i64, string] = 2;
+let u = [x, y];
+let z: i64 = u;
+z

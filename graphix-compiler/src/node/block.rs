@@ -379,6 +379,23 @@ pub(crate) fn compile_block_children<'a>(
     ctx.env.open_block(
         list,
         exprs.iter().filter_map(|e| match &e.kind {
+            // CR claude for claude: [bug/high] Only the list's types reserve their
+            // names here; a trait the list declares does not. So what is resolved
+            // before the trait's statement takes an outer or core trait of that name,
+            // silently: `use Show::{show}` even below the block's own `trait Show`
+            // (every `use` is installed first), a call `Show::show(1)` above it, and an
+            // `impl` above it. `trait Eq { val eq: .. }; use Eq::{eq}; eq(1, 1)` calls
+            // core's `eq`, and `trait Display { val display: .. }; use
+            // Display::{display}` is refused because core's has no `display`. An
+            // interface has the `use` fault too, though `bind_sig` passes its traits'
+            // names to `open_block`: `bind_sig_phased` drains its uses before its
+            // traits, and `block_names` is read only for a name in type position, while
+            // a `use` prefix and `Show::show` resolve through `lexical.modules`.
+            // Reserve the trait names for every reader: a `use` through one waits for
+            // the trait's statement, and any other name of it above that statement is
+            // refused, saying to move the trait up, as is done for a `mod`. probe:
+            // design/review-2026-12-26/repro/x-scoping-trait-name-not-reserved.gx
+            // (x-scoping-02)
             ExprKind::TypeDef(td) => Some(td.name.name.as_str()),
             _ => None,
         }),
@@ -539,6 +556,21 @@ pub(crate) fn defer_typedef_names(ctx: &mut CompileCtx, n: &Node) -> Result<()> 
             ctx.pending_names.push(crate::Pending::Body(t.clone(), (*td.spec).clone()));
         }
     }
+    // CR claude for claude: [bug/medium] A parameter's bound is not asked again whether
+    // it uses a trait as a type, as the bodies above are. `type T<'f: Array<S>> =
+    // Array<'f>` over a trait S of the same statement list passes the check, because S
+    // was not yet a trait when `Env::deftype` called `check_bound`. The build then
+    // fails with "undefined type S" or "no implementation of S for S"; the same bound
+    // over `Eq` is refused by the check. `defer_written_names` has the same gap for a
+    // lambda header or a trait method's declaration that stands above the trait, since
+    // `trait_as_type` does not look inside a variable's bounds. Call `check_bound` on
+    // each bound here that names a trait, and on the signature's own bounds there, and
+    // ask again at the end of the check for a bound that still holds an unresolved
+    // name. That must be `check_bound`, not `Pending::Body`'s `rewrite_trait_args`,
+    // which refuses a bare trait: `type T<'f: S>` in a block above `trait S` is legal
+    // today and must stay so. probe:
+    // design/review-2026-12-26/repro/t-fntyp-trait-in-typedef-bound.gx and
+    // design/review-2026-12-26/repro/t-fntyp-trait-in-quantifier-bound.gx (t-fntyp-01)
     for t in bounds.iter() {
         defer_unresolved_names(ctx, t, &td.spec)?;
     }
@@ -602,6 +634,17 @@ pub(crate) fn compile_statement(
             let spec = ctx.shared_spec(e.clone());
             return error::Catch::compile(ctx, flags, spec, scope, top_id, c);
         }
+        // CR claude for claude: [bug/low] A dynamic module in statement position is
+        // compiled here by `compile_module`, so it never reaches `compile_inner`, where
+        // attributes are read. `#[bogus] mod d dynamic { .. }` is accepted without a
+        // word, and #[parallel], #[sync], #[async], #[pure] and #[tail_recursive] there
+        // assert nothing; the build refuses each in the form `let s = #[bogus] mod d
+        // dynamic { .. }`. Have this arm call `compiler::compile_sink`, whose Module
+        // arm in `compile_kind` already compiles a dynamic module and finds
+        // `predeclared` itself. Keep the arm: without it the general `ExprKind::Module`
+        // arm below takes the statement and calls `compile_module` just the same.
+        // probe: design/review-2026-12-26/repro/c-node-mod-dynamic-mod-attr-ignored.gx
+        // (c-node-mod-03)
         ExprKind::Module { name, value }
             if matches!(&**value, ModuleKind::Dynamic { .. }) =>
         {

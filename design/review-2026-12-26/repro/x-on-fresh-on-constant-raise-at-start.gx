@@ -1,0 +1,20 @@
+// A `?` over a constant in an on block raises once at program start, before any
+// event, and never at an event.
+//
+//   timeout -s KILL 30 graphix --no-cache x-on-fresh-on-constant-raise-at-start.gx
+//
+// `k` fires at steps 4 and 7. design/on_blocks.md rule 2: a let's value and a
+// block's value that read no variable are fired by the event. `error(..)?` is
+// lowered so (`error(#onc)?`); a cast is lowered `#onk ~! cast<i64>("bad")?`, whose
+// `?` is under the sample, where the constant fires at the program's start.
+//
+// expected: "call" and "cast" printed after steps 4 and 7
+// observed: "cast" printed once, after step 0; "call" after steps 4 and 7
+let mut step = 0;
+step <- select step { n if n < 8 => n + 1, _ => never() };
+println("--- [step]");
+let k = select step { 4 | 7 => step, _ => never() };
+{ catch(e) println(e ~ "call"); on k { error(`Bad)? } };
+{ catch(e) println(e ~ "cast"); on k { cast<i64>("bad")? } };
+sys::exit(sys::time::after_idle(duration:200.ms, 0));
+0

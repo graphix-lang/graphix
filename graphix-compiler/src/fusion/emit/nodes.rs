@@ -929,6 +929,22 @@ pub(crate) fn emit_string_interpolate_node(
     let mut held_count = 0usize;
     for (part, typ) in args.iter().zip(typs.iter()) {
         match cx.node_kind(part.typ()) {
+            // CR claude for claude: [perf/medium] A constant piece of text is cloned
+            // from the kernel's one interned `ArcStr`, held, copied into the buffer and
+            // dropped, so each element of a loop writes the shared reference count
+            // twice for each piece. A string local named in the interpolation is cloned
+            // and dropped the same way (`emit_ref_node`), so a string captured from
+            // outside the loop costs the same. In a forked loop every worker writes the
+            // same counts and the loop stops scaling: a callback that interpolates four
+            // numbers goes from about 130 ns an element on one core to 25-35 on
+            // sixteen, with four pieces of constant text between them from about 180 to
+            // 95-135, and with four captured strings from 167 to 91, while four more
+            // scalar parts of about the same length scale fully (171 to 29). Push a
+            // part that is a constant or a read of a string local from a borrowed
+            // pointer, with a helper that only copies the text: no clone, hold or drop.
+            // It is cheaper serially too. Probe:
+            // design/review-2026-12-26/repro/f-nodes-constant-part-contention.py
+            // (f-nodes-03)
             Some(AbiKind::String) => {
                 let cv = part.emit_clif(cx)?;
                 cx.hold(LocalKind::String, cv);
@@ -1324,6 +1340,25 @@ pub(crate) fn emit_seq_new_node(
     kind: Option<rep::Kind>,
     fields: &[Node],
 ) -> Result<CompiledExpr> {
+    // CR claude for claude: [perf/medium] An array or tuple literal whose fields are
+    // all constants is allocated and filled again at every run of the kernel, and so
+    // are list, struct and variant literals, a payload-less tag included
+    // (`emit_list_new_node`, `emit_struct_new_node`, `emit_variant_new_node`), though
+    // design/distinct_composite_forms.md says a bare variant is an array constant.
+    // `emit_map_new_node` interns a constant map once, and the node-walk keeps a
+    // standing literal in its resident, so only compiled code pays this. Inside a
+    // serial loop a 12 element table costs about 155 ns an element against about 10 ns
+    // when bound outside the function, a tag arm about 120 ns against 40, and a five
+    // field constant style record adds about 800 ns (debug build).
+    // `lowering::node_const_value` already folds every one of these forms: intern the
+    // folded value here and give `emit_const_node` the composite kinds. Do not clone it
+    // where it is only read (the source of an index, a field read or a map lookup): in
+    // a forked loop every worker then writes one reference count, and a cloned table
+    // costs 23 ns an element on one core but 59 on sixteen, where the literal rebuilt
+    // as now costs 38 and a borrowed table 15. Such a source should be read borrowed
+    // from the interned constant, the map literal's too (67 ns on one core, 103 on
+    // sixteen, against 54 and 29 captured). Probe:
+    // design/review-2026-12-26/repro/f-nodes-constant-literal-rebuilt.py (f-nodes-01)
     let (buf, field_discs) = emit_fields_into_buf(cx, kind, fields)?;
     let payload = finalize_valarray(cx, buf)?;
     let base = cx.b.ins().iconst(types::I64, value_disc::ARRAY);

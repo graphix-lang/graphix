@@ -61,6 +61,27 @@ impl FreeRefs {
         self.scoped(|w| {
             for e in exprs {
                 match &e.kind {
+                    // CR claude for claude: [bug/critical] A `use` in a function's body
+                    // marks the name it binds as local and drops the path it imports,
+                    // so `open_outer_capture` never sees that the function captures an
+                    // outer binding. `let f = |x| { use self::acc as b; (b.a, x) }` is
+                    // then generalized over an `acc` whose type is still open, and a
+                    // later write of another type to `acc` reaches values the check
+                    // typed from the first. The check accepts the program, and the
+                    // kernel reads an i64 as a string's pointer: the process aborts
+                    // dereferencing an address the program picked. Two more forms
+                    // escape because `open_outer_capture` looks the body's names up in
+                    // the scope around the lambda, where they do not resolve: a glob
+                    // (`use super::*; cur.sel`) and an imported module (`use
+                    // package::st; st::cur.sel`). So recording each item's path here is
+                    // not enough. Resolve every reference of the body through the
+                    // `use`s in force where it stands (named, renamed, module and glob,
+                    // each holding through its whole block), then judge the binding it
+                    // reaches. Pin all four forms, a read above the `use`, and a `use`
+                    // in a `fresh` body. The `Use` case of the `SeqMachine` arm below
+                    // is dead: a seq refuses a `use` outside a lambda. Probe:
+                    // design/review-2026-12-26/repro/c-bind-use-in-body-capture.gx.
+                    // (c-bind-01)
                     ExprKind::Use { names, .. } => {
                         for item in names.iter() {
                             if let Some(local) = item.bound_name() {

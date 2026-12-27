@@ -441,6 +441,21 @@ fn shape_matches(l: &LambdaExpr, sig: &FnType) -> bool {
 /// lambda keeps its written annotations and takes only `tvar_free`
 /// non-trait types for its missing positions. Returns `None` when the
 /// shape does not match or nothing was filled.
+// CR claude for claude: [structure/low] This and `annotate_lambda` are one walk written
+// twice: parens, block tail, `shape_matches`, the four-part `partial` test, then
+// `annotate_lambda_expr`. They differ only in which types a partly annotated lambda may
+// take, the head variables, the filled-return callback and the builtin arm, which only
+// `annotate_lambda` has. Keep one recursion that takes `head_vars` and the predicate,
+// with the builtin arm in it, and make `annotate_lambda` a call of it. One visible
+// difference is that `let trim = { let q = 1; |s| 'str_trim }` (or the lambda in
+// parens) takes its types as a trait method's impl but is refused under an interface
+// `val`, by a message that says to declare the name in the interface, where it is
+// declared. The merge alone does not fix that: `is_builtin_expr` and `is_open_builtin`
+// see only a bare builtin and `has_lambda_tail` is false for one, so `declare_vals`
+// never sends such a value to this walk; have them look through parens and block tails
+// too. The doc comment describing `declare_vals` sits on `is_direct_lambda`; move it in
+// the same change. probe:
+// design/review-2026-12-26/repro/t-expr-block-tail-builtin-val.sh (t-expr-03)
 fn annotate_val_lambda(
     value: &Expr,
     sig: &FnType,

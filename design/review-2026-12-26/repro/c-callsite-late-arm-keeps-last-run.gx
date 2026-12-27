@@ -1,0 +1,42 @@
+// A step's call answers with an earlier run's result when its callee takes an arm after the issue
+//
+// command:  timeout -s KILL 30 graphix --no-cache c-callsite-late-arm-keeps-last-run.gx
+//           (the same with --no-fusion)
+// expected: run N prints "file N" on the first two lines and 1 on the last: a call a step makes is
+//           a fresh call at every run, its state starts afresh, and a step never completes on a value
+//           left standing from an earlier run
+// observed: "arm in the function" prints "file 0" at every run: `read_all` in the arm still holds
+//           run 0's text, and the step completes on it, dropping the read it started. "count in such
+//           an arm" goes 1, 2, 3, 4. The arm in the step's own text is right.
+let td = sys::fs::tempdir::create(null)$;
+let dir = sys::fs::tempdir::path(td);
+let mut run = 0;
+run <- sys::time::timer(duration:200.ms, 3) ~ run + 1;
+let load = |n: i64| -> string select sys::fs::read_all("[dir]/primary-[n]") {
+    error as e => sys::fs::read_all(e ~ "[dir]/fallback-[n]")$,
+    s => s
+};
+let tries = |n: i64| -> i64 select sys::fs::read_all("[dir]/primary-[n]") {
+    error as e => count(e),
+    _ => 0
+};
+let a = seq run {
+    let n = run;
+    sys::fs::write_all(#path: "[dir]/fallback-[n]", "file [n]")$;
+    let r = load(n);
+    "run [n] arm in the function: [r]"
+};
+let b = seq run {
+    let n = run;
+    sys::fs::write_all(#path: "[dir]/fallback-[n]", "file [n]")$;
+    let r = select sys::fs::read_all("[dir]/primary-[n]") {
+        error as e => sys::fs::read_all(e ~ "[dir]/fallback-[n]")$,
+        s => s
+    };
+    "run [n] arm in the step's text: [r]"
+};
+let d = seq run { let n = run; let r = tries(n); "run [n] count in such an arm: [r]" };
+println(a);
+println(b);
+println(d);
+sys::exit(sys::time::after_idle(duration:700.ms, run) ~ 0)

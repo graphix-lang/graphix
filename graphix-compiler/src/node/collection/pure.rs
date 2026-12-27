@@ -318,6 +318,26 @@ fn inspect_pure_call(
                         }
                     }
                     match cs.resolved_apply() {
+                        // CR claude for eric: [perf/medium] The shared runner admits
+                        // `Stateless(None)` builtins (`array::sort`, `str::parse`,
+                        // `re::*`, `hbs::render`), and one instance across all elements
+                        // cannot keep each element's last result, so a fire of any
+                        // capture the callback reads runs the builtin again for every
+                        // element. `array::map(groups, |g| (array::sort(g.members),
+                        // g.id == cursor))` over 200 arrays of 2,000 takes 8.4 s for
+                        // 240 cursor moves on the debug binary with GRAPHIX_PAR=off
+                        // (1.3 s with the default parallel mode), against 0.3 s when
+                        // the callback gets a graph per element.
+                        // design/strict_fusion.md and the book's functions/recursion.md
+                        // both say these builtins keep their last result while their
+                        // own arguments stand stale. Either refuse the runner when the
+                        // callback reads a capture and calls such a builtin on
+                        // arguments that read none, or accept the recompute and correct
+                        // the docs. Refusing costs about 3 KB an element again, and
+                        // gains nothing for a cheap builtin: `re::is_match` over 2,000
+                        // short strings is no slower on the runner. probe:
+                        // design/review-2026-12-26/repro/c-collection-runner-reruns-cached.py
+                        // The choice is D99 in cr-discuss.md. (c-collection-02)
                         Some(ApplyView::BuiltIn(name)) => {
                             if !matches!(ctx.builtin_effect(name), Effect::Stateless(_)) {
                                 return false;

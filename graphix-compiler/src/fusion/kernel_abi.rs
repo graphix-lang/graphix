@@ -1040,6 +1040,22 @@ impl Freeze {
             self.index.borrow_mut().entry(fp).or_default().push(refs.len() - 1);
             refs.len() - 1
         });
+        // CR claude for claude: [perf/low] A ref is expanded once for each set of the
+        // refs it meets that can be open around it, and in a group of typedefs wired
+        // densely to each other the number of such sets is exponential. 24 union types
+        // that each name three or four of the others at random take 39 s to build a
+        // one-line call, all of it here; 20 such types take 0.1 s, and the check or a
+        // build with --no-fusion takes 0.14 s in all (debug binary). I found no
+        // realistic program that does this: a 33-type Rust-like syntax tree in which
+        // Expr, Ty, Pat, Path, Item, Block and Stmt all reach one another freezes in
+        // 1.3 ms. `Expansions` stops the same form being built twice, but here the
+        // forms themselves are too many. Either leave a ref opaque once it is met
+        // inside an expansion of its own recursive group and expand it when a consumer
+        // reads the payload, or cap the expansions and let the region node-walk past
+        // the cap. The first changes how deep a kernel reads a recursive value before
+        // it de-fuses. No program I know of needs either, so this can wait. probe:
+        // design/review-2026-12-26/repro/x-perf-compile-freeze-mutual-types.gx
+        // (x-perf-compile-03)
         self.open.borrow_mut().insert(r);
         let outer = std::mem::take(&mut *self.met.borrow_mut());
         let t = self.freeze(&expanded);

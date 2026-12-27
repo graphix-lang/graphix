@@ -1,0 +1,30 @@
+// "graphix --check" does not end in 90 s: a form of twelve fields that start null
+let mut msg = never();
+let mut form = {name: null, email: null, phone: null, street: null, city: null, zip: null, country: null, age: null, height: null, avatar: null, bio: null, site: null};
+form <- select msg {
+    `Name(s) => {form with name: s},
+    `Email(s) => {form with email: s},
+    `Phone(s) => {form with phone: s},
+    `Street(s) => {form with street: s},
+    `City(s) => {form with city: s},
+    `Zip(s) => {form with zip: s},
+    `Country(s) => {form with country: s},
+    `Age(s) => {form with age: s},
+    `Height(s) => {form with height: s},
+    `Avatar(s) => {form with avatar: s},
+    `Bio(s) => {form with bio: s},
+    `Site(s) => {form with site: s}
+};
+msg <- `Name("x");
+msg <- `Email("x");
+msg <- `Phone("x");
+msg <- `Street("x");
+msg <- `City("x");
+msg <- `Zip("x");
+msg <- `Country("x");
+msg <- `Age("x");
+msg <- `Height("x");
+msg <- `Avatar("x");
+msg <- `Bio("x");
+msg <- `Site("x");
+form

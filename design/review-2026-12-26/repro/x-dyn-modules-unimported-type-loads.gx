@@ -1,0 +1,44 @@
+// A loaded body may name types and traits its sig does not import, where its check never reads them.
+//
+// timeout -s KILL 30 graphix --no-cache x-dyn-modules-unimported-type-loads.gx
+//
+// The sigs import nothing, so design/module_system.md and the skill's modules.md
+// ("a body that reaches past its sig's imports fails at the load") refuse every source below.
+//
+// expected: each of a..f prints a load error, as g and h do
+// observed: a..f print "loaded"; only g and h are refused:
+//   a (array of a host type): loaded
+//   b (bound by a host trait): loaded
+//   c (typedef over a host type): loaded
+//   d (core's Result, no `use core`): loaded
+//   e (trait method over a host type): loaded
+//   f (unused `use super::secret`): loaded
+//   g (the function of b, called): refused
+//   h (a name the host lacks): refused
+type Secret = Abstract<i64>;
+trait Peek { val peek: fn(self) -> i64 };
+let secret = 42;
+let say = |what: string, st: [null, Error<`DynamicLoadError(string)>]| select st {
+    null as _ => "[what]: loaded",
+    error as _ => "[what]: refused"
+};
+let a = mod a dynamic { sig { val v: i64 }; source "let f = |x: Array<super::Secret>| 1; let v = 1" };
+let b = mod b dynamic { sig { val v: i64 }; source "let f = 'a: super::Peek |x: 'a| 1; let v = 1" };
+let c = mod c dynamic { sig { val v: i64 }; source "type T = super::Secret; let v = 1" };
+let d = mod d dynamic { sig { val v: i64 }; source "let f = |x: Result<i64, `E>| 1; let v = 1" };
+let e = mod e dynamic { sig { val v: i64 }; source "trait Q { val q: fn(self) -> super::Secret }; let v = 1" };
+let f = mod f dynamic { sig { val v: i64 }; source "use super::secret; let v = 1" };
+let g = mod g dynamic { sig { val v: i64 }; source "let f = 'a: super::Peek |x: 'a| 1; let v = f(1)" };
+let h = mod h dynamic { sig { val v: i64 }; source "let f = |x: Array<super::Nope>| 1; let v = 1" };
+let out = str::join(#sep: "\n", [
+    say("a (array of a host type)", a),
+    say("b (bound by a host trait)", b),
+    say("c (typedef over a host type)", c),
+    say("d (core's Result, no `use core`)", d),
+    say("e (trait method over a host type)", e),
+    say("f (unused `use super::secret`)", f),
+    say("g (the function of b, called)", g),
+    say("h (a name the host lacks)", h)
+]);
+sys::exit(sys::time::after_idle(duration:300.ms, out ~ 0));
+println(out)

@@ -1,0 +1,13 @@
+// Title: read_off shows `_`, the type with no values, for open cells that are not nothing
+// Command: python3 t-keys-hover.py t-keys-open-read-as-nothing.gx ; graphix --no-cache t-keys-open-read-as-nothing.gx
+// Expected: a variable for each (parsed: fn(s: string) -> 'a, both: .. -> ('a, 'b), grow: .. -> Array<'a>)
+// Observed: parsed: fn(s: string) -> _          though parsed("1") is an i64 where one is asked for
+//   both: fn<'a: fn(i64) -> _ + fn(string) -> _>(f: 'a) -> (_, _)
+//   grow: fn<'a: [bytes, Array<Any>] + Array<_>>(xs: 'a) -> Array<_>   though grow([1]) is an Array<i64>
+let parsed = |s| str::parse(s)$;
+let both = |f| (f(1), f("s"));
+let grow = |xs| array::push(xs, xs[0]$);
+let n: i64 = parsed("1");
+let g: Array<i64> = grow([1]);
+let b: ([i64, string], [i64, string]) = both(|x| x);
+(n, g, b)

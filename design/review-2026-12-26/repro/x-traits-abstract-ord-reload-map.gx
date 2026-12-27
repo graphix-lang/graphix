@@ -1,0 +1,16 @@
+// A dynamic module's reload that changes a sig-declared type's `Ord` leaves a
+// map the program holds in its old order: keys it holds are no longer found
+// run: timeout -s KILL 10 graphix --no-cache x-traits-abstract-ord-reload-map.gx
+// expected: m{foo::mk(1)} is 1 and m{foo::mk(5)} is 5 after the reload as
+// before it, or the reload is refused
+// observed: after the reload both are error:`MapKeyError("map key W(1) not
+// found"), while the map printed beside them still holds both (both engines)
+let mut n = 0; n <- select n { k if k < 6 => k + 1, _ => never() };
+let src = select n {
+  0 => r#"type W = Abstract<i64>; impl Ord for W { let cmp = |a, b| Ord::cmp(a.0, b.0) }; let mk = |x| W(x)"#,
+  3 => r#"type W = Abstract<i64>; impl Ord for W { let cmp = |a, b| Ord::cmp(b.0, a.0) }; let mk = |x| W(x)"#,
+  _ => never()
+};
+let st = mod foo dynamic { sig { use core::*; type W; impl Ord for W; val mk: fn(x: i64) -> W }; source src };
+let m = once({foo::mk(1) => 1, foo::mk(2) => 2, foo::mk(3) => 3, foo::mk(4) => 4, foo::mk(5) => 5});
+(st, n ~ map::len(m), n ~ m{foo::mk(1)}, n ~ m{foo::mk(5)}, m)

@@ -1,0 +1,9 @@
+// Title: inside a function with an unannotated parameter every hover of the parameter and what is made from it shows `_`
+// Command: python3 t-keys-hover.py t-keys-body-hover-nothing.gx
+// Expected: y: 'a  and  z: ('a, i64), as in `header`, the same body with its variable in a header
+// Observed: y: _   and  z: (_, i64)   in `plain`, whose own hover is fn(x: 'a) -> ('a, i64);
+//   r: _ and s: (_, _) in `call`, whose own hover is fn(f: fn('a) -> 'b, x: 'a) -> ('b, 'a)
+let header = 'a: Number |x: 'a| { let y = x; let z = (y, 1); z };
+let plain = |x| { let y = x; let z = (y, 1); z };
+let call = |f, x| { let r = f(x); let s = (r, x); s };
+0

@@ -1,0 +1,10 @@
+// The `let rec` guard check reads a name a block's `use` imports as the recursive function's: a valid
+// program is refused.
+//
+// graphix --no-cache --check c-bind-rec-use-shadow.gx
+//
+// expected: accepted, and prints 1: `f` in the block is array::len, as it is when `f`'s let is not `rec`,
+//           and as with `let f = array::len;` in place of the `use`
+// observed: refused: "recursive call to `f` sits outside every `select` arm ..."
+let rec f = |x: i64| { use array::len as f; f([x]) };
+f(1)

@@ -844,6 +844,18 @@ impl Solving {
                         any |= self.apply(env, u, b)?
                     }
                 }
+                // CR claude for claude: [bug/medium] A read through a declared variable
+                // with no bound that reads is told `annotate the binding`, but `|x: 'a|
+                // x.b` is annotated: what helps is a bound, `'a: {b: i64}`, or a type
+                // in place of 'a. `node::unknown_read` says exactly that and the check
+                // never reaches it; the `Type::Rigid` arm for `Use::Method` above has
+                // the same text, and the pins `a_field_read_..` and
+                // `a_tuple_read_through_a_declared_variable_names_its_declaration` now
+                // expect it. `x[0]`, `x(1)` and `*x` name no remedy and print `'_1:
+                // unbound`. Move the declared-variable wording of `unknown_read` here
+                // and use it for all of them. probe:
+                // design/review-2026-12-26/repro/x-diagnostics-declared-read-remedy.sh
+                // (x-diagnostics-09)
                 match any {
                     true => Ok(true),
                     false => {
@@ -854,6 +866,19 @@ impl Solving {
                     }
                 }
             }
+            // CR claude for claude: [bug/medium] A `Type::App` whose constructor is
+            // still an open cell has no arm here: `app_filled` gives nothing for it,
+            // and only `Use::Method` waits on the constructor (`watch_method_open`). So
+            // an index or an abstract's `.0` on what a function generic over a
+            // constructor trait returns is refused: `let f = |c: Collection<i64>|
+            // Collection::filter(c, |x| x > 1); let b = f([1, 2]); b[0]$` says
+            // "self<'a> is no array and no bytes", while `b[0..1]`, `&b[0]`, a select
+            // on `b`, and `let b: Array<i64> = f([1, 2]); b[0]$` are accepted. Apply
+            // the use to each constructor already below the cell, filled with the
+            // argument, and keep it on the constructor cell for later ones, as
+            // `watch_inner` does for a plain cell. probe:
+            // design/review-2026-12-26/repro/x-check-build-index-of-constructor-result.gx
+            // (x-check-build-01)
             (Type::TVar(v), _) if v.is_open() && !quantified(v) => {
                 self.watch_inner(env, v, u.clone())
             }
@@ -864,6 +889,34 @@ impl Solving {
                     None => bail!("{a} has no field {field}"),
                 }
             }
+            // CR claude for claude: [perf/high] An update makes a new record type for
+            // every record type that reaches its operand, so a record whose fields each
+            // take several types collects one record per combination of them, and the
+            // check's time grows with the square of that count. It happens where the
+            // update is written back to what it reads (`st <- {st with f: v}`, a fold's
+            // reducer, a recursive function's state) and also along a chain with no
+            // write back (`let s1 = select b { true => {s0 with f0: 0}, false => s0 };
+            // ..`). An unannotated state record of six fields with a few variants each
+            // takes 4.3 s to check and one more field with two types 17 s; a form of
+            // twelve fields that start `null`, each set by one message, does not end in
+            // 90 s (a release build is about a quarter faster). The same programs check
+            // in 0.16 s where the record is annotated, or where each update writes the
+            // whole record with `st.f` for the fields it keeps: those reads are one
+            // cell a field, which joins what the field holds. Joining the kept fields
+            // always is not the fix: an update is specified to replace the field in
+            // every member of a union, and a state annotated as a union of records
+            // (``[{k: `A, v: i64, n: i64}, {k: `B, v: string, n: i64}]``, `s <- {s with
+            // n: 1}`) checks today and is refused when spelled as the literal. Keep the
+            // members apart up to a small number of records per update and set of field
+            // names, and past it feed every record of that shape, the earlier ones too,
+            // to one result record with a cell for each kept field, so the verdict does
+            // not depend on which arrived first. probe:
+            // design/review-2026-12-26/repro/t-bounds-mod-update-exponential.gx
+            // (t-bounds-mod-update-exponential.py times it by field count),
+            // t-bounds-mod-update-form.gx, t-bounds-mod-update-chain.gx;
+            // t-bounds-mod-update-correlated.gx must stay accepted. Also reported as
+            // (x-typecheck-bounds-01) with x-typecheck-bounds-with-exponential.gx.
+            // (t-bounds-mod-01)
             (Type::Struct(fs), Use::With { fields, out }) => {
                 if let Some((n, _)) =
                     fields.iter().find(|(n, _)| !fs.iter().any(|(m, ..)| m == n))
@@ -892,6 +945,15 @@ impl Solving {
             }
             (Type::Tuple(ts), Use::Index { i, out, write, .. }) => match ts.get(*i) {
                 Some(t) => self.part(env, t, out, *write).map(|()| true),
+                // CR claude for claude: [bug/low] `{a}` prints an inference variable
+                // for every part that came through a `let`, though the check knows its
+                // type: `let a = 1; let t = (a, "x"); t.7` says `('_1, string) has no
+                // element 7`, where the literal tuple says `(i64, string)`. The `has no
+                // field` and `is not a function` refusals in `apply`, and a let
+                // pattern's in `Template::missing_case`, do the same. Print the type
+                // through `Brief`, which follows the variables and caps the length.
+                // probe: design/review-2026-12-26/repro/x-rerun-4-refusal-names-cell.sh
+                // (x-rerun-4-05)
                 None => bail!("{a} has no element {i}"),
             },
             (Type::Array(t), Use::Element { out }) => {

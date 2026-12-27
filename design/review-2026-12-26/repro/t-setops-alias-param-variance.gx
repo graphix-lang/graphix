@@ -1,0 +1,14 @@
+// A parameter that stands in a union through an alias of a bare parameter is recorded as covariant
+//
+// timeout -s KILL 30 graphix --no-cache --check t-setops-alias-param-variance.gx
+//
+// Expected: the program checks: T<[i64, null]> and T<i64> are both [i64, null].
+//   It does check with `type T<'a> = ['a, null]`, and with x annotated
+//   `[[i64, null], null]`, and with the binary of 12-16, from before typedef formals
+//   became Type::Param.
+// Observed: exit 1, "type mismatch T<i64> does not contain T<[i64, null]>"
+type Id<'a> = 'a;
+type T<'a> = [Id<'a>, null];
+let x: T<[i64, null]> = null;
+let y: T<i64> = x;
+y

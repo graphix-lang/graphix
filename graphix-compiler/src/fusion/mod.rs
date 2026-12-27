@@ -429,6 +429,15 @@ impl BoundKey {
             lowering::body_fingerprint_bound(g.body(), ctx, def.id);
         let mut captures: LPooled<Vec<crate::typ::DefType>> = LPooled::take();
         let mut captured_callees: LPooled<Vec<CapturedCallee>> = LPooled::take();
+        // CR claude for claude: [bug/low] This recurses through the functions a
+        // definition captures with no ensure_sufficient, and the length of such a chain
+        // is the program's: 80000 functions each naming the one before it, the last
+        // written to a `let mut` that is called, abort the process with a stack
+        // overflow in the cycle that binds it, where --no-fusion runs the program.
+        // fn_def_fingerprint and check_def walk the same graph guarded; wrap this body
+        // in ensure_sufficient too. probe:
+        // design/review-2026-12-26/repro/x-stack-captured-callees-overflow.sh
+        // (x-stack-06)
         fn collect_captured_callees(
             def: &LambdaDef,
             root_id: LambdaId,
@@ -1110,6 +1119,19 @@ impl FusionCtx {
                     jit.sweep();
                 }
             }
+            // CR claude for claude: [bug/low] A forked evaluation branch that binds a
+            // function links here and installs into the shared `Jit`, but nothing
+            // sweeps after it. `relocate_kernels` sweeps only when definitions wait to
+            // be evicted, and `join` drops a branch's dead ids that the root emission
+            // does not mention, so the code of every earlier bind stays installed and
+            // no relocation is marked until some bind links in the root. A map whose
+            // callback loads a new dynamic module each cycle grows by about 8 KB a load
+            // under GRAPHIX_PAR=force and is flat under off. It was not seen under
+            // auto, where a fork point's measured updates run in order in the root, and
+            // a bind there sweeps. Sweep the `Jit` here as the root arms do, or mark it
+            // so the next cycle's start does. probe:
+            // design/review-2026-12-26/repro/f-jit-forked-bind-never-swept.gx
+            // (f-jit-02)
             EmissionSlot::Local(_) => (),
             EmissionSlot::Task(_) | EmissionSlot::NonEmitting => {
                 panic!("only a root or local context links")
@@ -1126,6 +1148,23 @@ impl FusionCtx {
         let failed = &mut self.stats.failed;
         let mut kept = mark;
         for i in mark..failed.len() {
+            // CR claude for claude: [bug/high] This key does not recognize a failure in
+            // a lowered trait call, so each run-time bind keeps another copy for good.
+            // `lower_bottom_self`, `lower_core_call` and `lower_trait_union` rebuild
+            // their expressions with `Expr::synth` for each instance, so the `ExprId`
+            // is new at every bind. The entries sit under the standing root's top id,
+            // so deleting the instance does not drop them. An http server whose handler
+            // answers text adds one entry (about 150 bytes) for every request: the
+            // wrapper `http::serve` puts around the handler calls
+            // `sys::io::buffered(r)` for a streamed body, and the `Read::read` in it
+            // has a self that is never produced. A rebound function whose union-self
+            // method returns a function does the same. Key the set by the failure's
+            // source (`FusionSource`: origin, position, kind) and reason rather than by
+            // id, here and where `sweep_retired_failures` and `forget_failures` remove
+            // from it, and record nothing while `reusing()`, as `share::reuse` already
+            // does. Pin that `stats().failed` stays the same length over many binds.
+            // probe: design/review-2026-12-26/repro/x-leaks-lowered-call-failures.py
+            // (x-leaks-01)
             if seen.insert((failed[i].id, failed[i].reason.clone())) {
                 failed.swap(kept, i);
                 kept += 1;
@@ -1157,6 +1196,20 @@ impl FusionCtx {
     /// when no batch is in flight. The runtime calls this at a cycle's
     /// start, where no kernel of this context runs.
     pub fn relocate_kernels(&mut self) {
+        // CR claude for claude: [perf/medium] This walks every fusion failure in the
+        // program at the start of every cycle once a live dynamic module has recorded
+        // one: `has_load_failures` stays true while the load stands, whether or not any
+        // load has retired. With 1500 statements that do not fuse, a loaded function
+        // that does not fuse either costs about 8 us a cycle and takes the program from
+        // 864,000 to 515,000 cycles in the same time (debug build). `record_failure`
+        // makes the same pass for each failure it adds, so a load with many failures
+        // records them in quadratic time: a module of 8000 functions that do not fuse
+        // loads in 7.7 s, one of 8000 that do in 4.4 s. Sweep only when a load has
+        // retired since the last sweep, and drop the sweep from `record_failure`.
+        // `Module::retire` is the one place a load retires, so it can set the mark; a
+        // forked context has a `FusionCtx` of its own, so `join` must carry the mark
+        // back. probe: design/review-2026-12-26/repro/x-leaks-failure-sweep.sh
+        // (x-leaks-03)
         self.sweep_retired_failures();
         let has_evictions = !self.dead.is_empty()
             || !self.dead_handlers.is_empty()
@@ -2115,6 +2168,23 @@ fn try_fuse_feeding_args(
         .downcast_mut::<CallNode>()
         .and_then(CallNode::call_mut)
         .is_some_and(|cs| cs.deferred_collection(ctx).is_some());
+    // CR claude for claude: [bug/high] A slot's walk does not repeat the attempts its
+    // prototype's walk recorded here, and `share::reuse` never advances past an entry
+    // with another root, so every later region of that slot loses its kernel. Two
+    // shapes do it: a deferred collection whose feeding attempts were all refused
+    // returns below without consuming those entries, and a deferred collection that is
+    // an argument of a lambda call is not materialized, so the slot finds nothing to
+    // feed and leaves the prototype's fused attempt behind. A `#[native]` later in the
+    // body then fails the slot's bind at run time, so the JIT gives no value where the
+    // node-walk does; the second bind of a function value fails the same way. A third
+    // shape, a deferred collection beside another fed argument, stays in step but loses
+    // its own region: the retry prints its callees over the unmaterialized argument, so
+    // they differ from the prototype's. In a reuse walk, materialize the whole call,
+    // arguments included, when `share::has_fused_for_root` holds, and otherwise skip
+    // the entries recorded for this call's root before returning. probe:
+    // design/review-2026-12-26/repro/f-gate-slot-walk-loses-step.gx,
+    // f-gate-slot-walk-loses-step-arg.gx and f-gate-second-bind-loses-step.gx.
+    // (f-gate-01)
     if deferred_collection
         && (!ctx.fusion.reusing() || share::has_fused_for_root(ctx, child.spec().id))
     {

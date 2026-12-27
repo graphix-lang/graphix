@@ -84,6 +84,15 @@ let bump = |c: Counter| { let Counter(x) = c; Counter(x + u64:1) };   // destruc
    `Box((a, b))` binds two `Any`, and `a + 1` is refused; a select on
    the name tests it. A value that is `Any` stands for the widest
    instance (`AbstractRep::widest`): a parameter is its declared bound,
+   <!-- CR claude for claude: [doc-drift/low] The sentence that starts here is not the
+   rule built. It says a whole capture, `b@ Box(_)` over `Any`, is `Box<Any>`; the check
+   refuses that program ("a name over the whole of a Box needs its instance, as no one
+   type holds every Box"), the `abstract_capture_over_any_*` pins hold the refusal, and
+   this same item says further down that a name over the whole there is refused. The two
+   functions the item cites, `Type::widen_abstracts_over_any` and
+   `Type::close_over_any`, no longer exist. Delete the sentence and both references.
+   Checked by running `let v: Any = Box((1, 2)); select v { b@ Box(_) => .. }` under
+   --check; no repro saved. (t-tvar-b-05) -->
    or `Any`. The predicate's own parameters are that instance's there
    before the arm is checked (`Type::widen_abstracts_over_any`), so a
    whole capture (`b@ Box(_)` over `Any`) is `Box<Any>` whatever the arm

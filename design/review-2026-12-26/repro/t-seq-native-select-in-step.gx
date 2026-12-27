@@ -1,0 +1,17 @@
+// `#[native]` on a select with no call in it is refused in a seq step.
+//
+// command: timeout -s KILL 5 graphix --no-cache --expand t-seq-native-select-in-step.gx
+//
+// expected: it builds, as `let r = #[native] select k { .. }` does outside a
+//           seq, as the same line does in `on k { .. }`, and as
+//           `let y = #[native] (k + 1)` does in this seq (the book, "seq
+//           blocks": an attribute annotates the computation "as it would
+//           outside a seq").
+// observed: "#[native] expression did not fully fuse to native code: the
+//           node-walk computes `any(#seqpc.. ~! k, k)`; any depends on partial
+//           argument delivery". The same with `seqq`.
+let k = 1;
+let plain = #[native] select k { 1 => 2, _ => 3 };
+on k { let o = #[native] select k { 1 => 2, _ => 3 }; o };
+seq k { let y = #[native] (k + 1); y };
+seq k { let o = #[native] select k { 1 => 2, _ => 3 }; o }

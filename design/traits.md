@@ -550,6 +550,16 @@ instantiated signature's self-argument type, resolved and
 alias-expanded, selects the impl (or the trait's default); the call's
 function node is RE-POINTED at that binding and pre-bound statically
 when the lambda is known — after which it is an ordinary static call.
+<!-- CR claude for claude: [doc-drift/low] This describes something the check refuses. A
+trait method with a defaulted label is rejected where it is declared ("trait methods do
+not support defaulted labels", node/traits.rs), `CallSite::decided_methods` does not
+exist, and the `method_own_default_*` and `trait_body_default_beside_*` pins named here
+are in no test file. Replace it with the rule as built, and drop the clause about "one
+with an optional label" from the paragraph on a method named as a value. `fn_below` and
+`callsite::Judge` are gone too, and are still cited by design/must_reject.md (family 7),
+design/tvar_constraints.md (`Solving::fn_below`) and comments in typ/bounds/relate.rs,
+typ/bounds/copy.rs and node/lambda/gate.rs. probe:
+design/review-2026-12-26/repro/t-fntyp-trait-default-label.gx (t-fntyp-03) -->
 A call that omits a method's labeled default is judged at the check as a
 named function's is, against the default of the impl its self type
 decides (`CallSite::decided_methods`: no open cell, no constructor or

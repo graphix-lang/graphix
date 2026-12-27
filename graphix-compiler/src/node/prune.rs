@@ -113,6 +113,19 @@ impl Prune {
         post: Option<&(TagValue, branch::Stamp)>,
     ) -> bool {
         match (pre, post) {
+            // CR claude for claude: [bug/low] An entry that was absent and now stands
+            // as a stale bottom counts as a change here, so the audit panics on a
+            // program whose pruned and unpruned walks print the same trace. It happens
+            // while a call's function value is bottom: `CallSite::update_bottom_callee`
+            // sets the site's `slept` bit at every update, so the next walk stands
+            // every argument in the store, and one that never had a value goes from
+            // absent to bottom. `g(never())` in an arm, with `g` going bottom while the
+            // arm is taken, is enough. What reads a call's argument takes both as no
+            // value. Count `(None, Some(p))` as unchanged when `p` is a bottom that
+            // neither triggers nor moved. `run!` audits every skip in `interp` and
+            // `jit_par`, so a correct fixture of this shape fails there. probe:
+            // design/review-2026-12-26/repro/x-sleep-wake-prune-audit-false-alarm.gx
+            // (x-sleep-wake-03)
             (None, None) => true,
             (Some((s, sc)), Some((p, pc))) => {
                 let same_val = s.tag().is_bottom() == p.tag().is_bottom()

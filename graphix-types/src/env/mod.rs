@@ -106,6 +106,18 @@ fn same_origin(a: &Arc<Origin>, b: &Arc<Origin>) -> bool {
 fn in_scope(scope: &ModPath) -> CompactString {
     match &*scope.0 {
         "/" | "" => CompactString::const_new("at the top level"),
+        // CR claude for claude: [bug/low] In a block or a function this prints the
+        // compiler's generated scope, so a duplicate type is refused with "T is already
+        // defined in scope #fn5.9~165e3c4cd5d5::#do5.13~165e3c4cd5d5" (a duplicate
+        // trait in a block likewise). `written_level` (env/lexical.rs) already renders
+        // a scope as the source names it ("a block in `/`"): use it here. "duplicate
+        // module definition" (graphix-compiler/src/node/block.rs, node/compiler.rs) and
+        // "no module .. in .." (env/resolve.rs, `lookup` and `descend`) print the raw
+        // path too: "duplicate module definition #do1.9~6b96af89789b::foo". Render
+        // those from the written scope as well; the pins on "no module `net` in `sys`"
+        // and "no module `sys` in `/`" hold their present wording. Probe:
+        // design/review-2026-12-26/repro/t-env-b-generated-scope-in-refusal.gx
+        // (t-env-b-04)
         _ => format_compact!("in scope {scope}"),
     }
 }

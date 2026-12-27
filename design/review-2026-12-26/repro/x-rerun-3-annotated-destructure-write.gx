@@ -1,0 +1,13 @@
+// An annotated destructuring `let mut` takes a write its annotation refuses.
+// (t-seq-06, whose fix covers a single name only)
+//
+// run:      timeout -s KILL 10 graphix --no-cache x-rerun-3-annotated-destructure-write.gx
+// expected: refused at the check, as `let mut a: i64 = 1; a <- "bad"` is:
+//           "a is i64 and cannot hold string"
+// observed: checks (exit 0) and prints 1, then "bad"
+//
+// The same for a struct pattern, for `let mut (a, b): (i64, i64)` in a seq, for the
+// let of `seq`, `seqq`, `on` and `fresh`, and for a write through `&mut a`.
+let mut (a, b): (i64, i64) = (1, 2);
+a <- "bad";
+a

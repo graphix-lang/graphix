@@ -1,0 +1,8 @@
+// A constructor trait call on an applied alias passes the check and fails the build.
+// Command:  timeout -s KILL 30 graphix --no-cache --check t-sub-param-alias-receiver.gx   (accepts, exit 0)
+//           timeout -s KILL 30 graphix --no-cache t-sub-param-alias-receiver.gx
+// Expected: 1 (as with `let rows: Array<{id: i64, v: string}>`, or `type Rows = Array<{id: i64, v: string}>`)
+// Observed: exit 1, "no implementation of Collection for Rows<'_>"
+type Rows<'a> = Array<{id: i64, v: 'a}>;
+let rows: Rows<string> = [{id: 1, v: "a"}];
+Collection::fold(rows, 0, |acc, r| acc + r.id)

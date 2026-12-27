@@ -4,6 +4,21 @@ use super::{
     ResolvedRef, RigidRef, SchemeRef, TVar, TraitId, Type, TypeDefId, TypeRef, Unguarded,
 };
 
+// CR claude for claude: [structure/medium] A type variable is a cell, a rigid or a
+// scheme variable, and five enums say so separately: this one, `OpenVar` in
+// `tvar::type_ops`, `OpenVar` inside `open_collision`, `Open` inside `Type::crosses`,
+// and `IdVar` in `setops` (a cell or a scheme variable, already with `addr`, `name`,
+// `above` and `lower`). Beside them `typed_bounds` is implemented once per form, and a
+// dozen walks that read what a variable holds repeat one arm three times (`visit_type`,
+// `named_defs`, `named_traits`, `names_held`, `holds_other_cell`, `Type::holds`,
+// `ref_over_any`, `uncastable_source`, `app_could_match`,
+// `collect_candidate_abstracts`, `collect_abstract_ids`). The walks do not agree on
+// what a variable holds: `named_defs` skips lower bounds, `collect_abstract_ids` reads
+// a rigid's and a scheme's but not a cell's, and `uncastable_source` reads nothing
+// else. One enum of the three forms with `addr`, `name`, `above`, `lower` and
+// `typed_bounds` replaces the five and gives each walk a single arm. It has to be able
+// to own the variable, as this one does: `open_var` finds one behind a binding or a
+// typedef, where there is nothing to borrow. Found by reading; not run. (x-dup-04)
 pub(crate) enum OpenVarOwned {
     Cell(TVar),
     Rigid(RigidRef),
@@ -472,6 +487,20 @@ impl Type {
             Type::Abstract { params, .. } => params.iter().any(Type::mentions_self),
             Type::Ref(tr) => match self.lookup_ref_probe(env) {
                 Some((key, body)) => {
+                    // CR claude for claude: [bug/medium] `seen` compares a typedef's
+                    // parameters with `==`, under which any two open variables are
+                    // equal, so once `Cb<'b>` has been visited `Cb<self>` counts as
+                    // visited and its `self` is never found. A trait whose method
+                    // returns `(Cb<'b>, Cb<self>)` (`type Cb<'a> = fn(x: 'a) -> i64`)
+                    // then passes `TraitDef::self_beyond_receiver`: the check accepts a
+                    // call of it on a `[i64, string]` and the build refuses it. With
+                    // the two halves swapped the check refuses it, so the verdict
+                    // depends on the order of the parts. Compare the parameters with
+                    // `strictly_identical`, as `first_expansion` in trait_dispatch.rs
+                    // does (an `Expanded` per value of `taken` would replace this
+                    // list), and pin both orders. probe:
+                    // design/review-2026-12-26/repro/t-ops-self-taken-in-conflates-vars.gx
+                    // (t-ops-01)
                     let visit = (key, taken, tr.params.clone());
                     !seen.contains(&visit) && {
                         seen.push(visit);
@@ -906,6 +935,17 @@ impl Type {
 
     /// This type with its hole replaced by `arg`; `None` if it has no
     /// hole (it is not a constructor).
+    // CR claude for claude: [perf/low] This visits a shared node once per path: it has
+    // no memo and can't tell that a subtree holds no hole, so filling `Map<K, '_>`
+    // walks all of `K` as a tree, and `app_filled` does it each time a bound
+    // constructor is looked at. Calling `|c: Collection| Collection::map(c, |v| (v,
+    // 1))` on a map whose key is a chain of n shared pairs doubles the check with each
+    // level (0.3 s at 20, 2.5 s at 24, 9.5 s at 26, dev build), where the same type as
+    // an array's element stays at 0.15 s. design/type_operation_scaling.md asks every
+    // type operation to scale with the DAG. A `HOLE` bit in `TypeFlags`, left out of
+    // `is_tvar_free`, lets this and `holes` return at once below the hole, with no
+    // memo. probe: design/review-2026-12-26/repro/t-ops-fill-hole-exponential.sh
+    // (t-ops-02)
     pub fn fill_hole(&self, arg: &Type) -> Option<Type> {
         ensure_sufficient(|| match self {
             Type::Hole => Some(arg.clone()),
@@ -1622,6 +1662,17 @@ impl Type {
     /// A `Bottom` anywhere in the type's own structure (fn signatures
     /// and references are leaves): the diagnostic for `_` written in
     /// type position where a wildcard was meant.
+    // CR claude for claude: [perf/low] This walks a type as a tree with no memo, and
+    // `Type::could_pass` calls it on the parameters of every typedef name it reaches,
+    // so a type that nests a parameterized typedef N deep costs 2^N although it has N
+    // nodes. The cost falls on the runtime thread, at a select's first evaluation: with
+    // `type P<'a, 'b> = ('a, 'b)` nested 27 deep a debug build spends about 2.7 s
+    // there, doubling with each level, while the same program over a plain tuple stays
+    // flat. Keep a visited set by node here, or answer the question from the `done`
+    // memo of `bottom_as_any`, and extend
+    // `could_pass_reads_a_predicate_dag_once_a_node` to a parameterized typedef. probe:
+    // design/review-2026-12-26/repro/x-rerun-2-has-bottom-dag-exponential.sh
+    // (x-rerun-2-03)
     pub fn has_bottom(&self) -> bool {
         ensure_sufficient(|| {
             self.with_deref(|t| match t {

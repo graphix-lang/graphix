@@ -1,0 +1,17 @@
+// As f-gate-slot-walk-loses-step.gx, where the collection is an argument of a
+// lambda call: the slot judges which arguments to feed with the collection still
+// deferred, so it feeds nothing and leaves the prototype's fused attempt behind.
+//
+// Run:      graphix-fuzz check f-gate-slot-walk-loses-step-arg.gx
+// Expected: AGREE: [(4, 2, 3), (4, 2, 5), (4, 2, 7)]
+// Observed: DIVERGENCE, jit: Trace([])
+let xs = [1, 2, 3];
+let f = |x: i64| x * 2 + 1;
+let g = |a: Array<i64>| array::len(a) * 2;
+let two = |a: Array<i64>, b: i64| array::len(a) + b;
+array::map(xs, |x| {
+    let a = g(array::map([x, x], |y| count(y) + y));
+    let c = two(array::map([x], |y| y + 1), count(x));
+    let b = #[native] f(x);
+    (a, c, b)
+})

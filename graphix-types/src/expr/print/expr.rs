@@ -224,6 +224,21 @@ fn trigger_parens(t: &Expr, bound: bool) -> TriggerParens<'_> {
         }
         e => matches!(&e.kind, Block { .. } | Struct(_) | StructWith(_) | Map { .. }),
     };
+    // CR claude for claude: [bug/medium] A trigger that reads a field, an index or a
+    // call off a parenthesized map access gets parentheses around the whole trigger,
+    // which reads back as another tree, so `graphix fmt` refuses the file: `seq
+    // (m{"k"}$).f { .. }`, `on let v = (m{"k"}$).f { .. }`, `seq 1 ~ (m{"k"}$).f { ..
+    // }`, all of which the check accepts. `reads_bare` is false for any map access
+    // outside brackets and that always answers `Whole`; `Source` covers only a leftmost
+    // source that would read as the body or as a flush clause. Parenthesize the source
+    // that holds the map access instead, in whichever operand it stands: a trigger can
+    // hold several (`a ~ (m{"k"}$).f + (n{"j"}$).g`), so one `PAREN_SOURCE` pointer is
+    // not enough. It must be the source of a field, an index or a call, never the
+    // operand of a `?` or `$`, whose parentheses the parser keeps as `ExplicitParens`:
+    // `(m{"k"}$).f$`, not `(m{"k"}$.f)$`. A last operand `&|x| x` is refused the same
+    // way, since `reads_bare` takes a lambda as an operator's right side but not under
+    // a `&`. Probe: design/review-2026-12-26/repro/t-print-seq-trigger-map-read.sh.
+    // (t-print-02)
     match (reads_bare(t), reads_as_body_or_clause, postfix) {
         (false, _, _) | (true, true, None) => TriggerParens::Whole,
         (true, true, Some(_)) => TriggerParens::Source(first),
@@ -338,6 +353,22 @@ fn head_fits(col: usize, limit: usize, e: &ExprKind) -> bool {
                     }
                 }
         }
+        // CR claude for claude: [perf/low] A select behind `?`, `$`, `.f`, `[i]`, `!`,
+        // `-` or `&` lands here, where `head_min` counts it as `select _ {` however
+        // long its scrutinee is; the `Seq` arm likewise leaves out an `abort` or
+        // `flush` clause that does not fit, and the `Lambda` arm a zero-argument
+        // lambda's return type. A wrong yes makes `hug_bracketed` print past the width
+        // (93 columns for `some_function_name_long(select <60 characters> { .. }$)`, 73
+        // without the `$`), and makes `pretty_tail_bare` lay a body out, roll it back
+        // and lay it out again, so time doubles with each level whose head is too long:
+        // at the default indent it stays under 0.4 s, at indent 2 nested `select .. { _
+        // => .. }$` takes 0.35 s at depth 16 and 5.4 s at depth 20, against 0.02 s
+        // without the `$`. Have `head_fits` recurse through the postfix and prefix
+        // forms to the expression whose bracket opens the line, and count the seq's
+        // clauses and that return type. Cutting a layout off when its first line passes
+        // the limit would need care: `LambdaExpr`, `pretty_then` and `pretty_lookup`
+        // write such a line on purpose, measure it and take it back. Probe:
+        // design/review-2026-12-26/repro/t-print-head-behind-postfix.py. (t-print-03)
         k => col + head_min(k) <= limit,
     })
 }
@@ -1085,6 +1116,18 @@ impl PrettyDisplay for ExprKind {
                 })?;
                 writeln!(buf, "]")
             }
+            // CR claude for claude: [bug/medium] A comment after the lone expression in
+            // parentheses is never printed, so `graphix fmt` refuses the file with
+            // "formatter bug: the formatted text lost or moved a comment": `let ok =
+            // (\n 1 == 1\n && 2 == 2 // both\n);`. The parser reads the parentheses as
+            // a one-item list and keeps the comment in the expression's `eol` or
+            // `below`, but this arm and `pretty_parens` write only what stands above
+            // it, and `prints_as_bare_postfix` looks at `shows` and not `trails`, so
+            // `(s // c\n).f` loses its parentheses too. Lay the expression out as a
+            // one-item list (`pretty_items`) in both places, and have
+            // `prints_as_bare_postfix` answer false when `trails`. Probe:
+            // design/review-2026-12-26/repro/t-print-comment-after-parenthesized.sh.
+            // (t-print-01)
             ExplicitParens(e) => {
                 writeln!(buf, "(")?;
                 buf.nested(|buf| e.fmt_pretty(buf))?;

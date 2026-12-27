@@ -351,6 +351,16 @@ fn unfold_in(
                     }
                 }
             }
+            // CR claude for claude: [bug/medium] A named union at a position is not
+            // taken apart, so whether a trait dispatches depends on how the type is
+            // spelled. With `impl T for `A(i64)` and `impl T for `A(string)`, `T::m(x)`
+            // is accepted and runs for `x: `A([i64, string])`, but for `type U = [i64,
+            // string]` and `x: `A(U)` it is refused with "T does not contain `A(U)".
+            // `(U, i64)` behaves the same way. `unfold` takes no `Env`, so a
+            // `Type::Ref` naming a union falls to this arm and stays whole. Pass the
+            // `Env` in, expand a name that is not a trait and take its members, guarded
+            // against recursion as `flatten_members` is. probe:
+            // design/review-2026-12-26/repro/t-sub-dispatch-named-union.gx (t-sub-03)
             t => push_unique(out, t.clone()),
         }
     }

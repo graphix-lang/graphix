@@ -1,0 +1,14 @@
+// A `use` through a trait its own list declares binds an outer (or core) trait of the same name.
+// Command: graphix --no-cache design/review-2026-12-26/repro/t-env-a-use-through-list-trait.gx
+// Expected: `count`, `S::count` and `Show::count` are all the block's trait's method: (99, 99, 99).
+// Observed at 0ea245d8e: (1, 1, 99), no warning: both imports reach the outer trait.
+trait Show { val count: fn(self) -> i64 };
+impl Show for i64 { let count = |s| 1 };
+let r = {
+  trait Show { val count: fn(self) -> i64 };
+  impl Show for i64 { let count = |s| 99 };
+  use Show::count;
+  use Show as S;
+  (count(1), S::count(1), Show::count(1))
+};
+r

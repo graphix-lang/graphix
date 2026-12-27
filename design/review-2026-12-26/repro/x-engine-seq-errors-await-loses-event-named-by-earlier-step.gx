@@ -1,0 +1,14 @@
+// `await(ev)` misses an event that arrives while an earlier step is under way, if that step names `ev`.
+// Run: timeout -s KILL 180 graphix-fuzz check <this file>; graphix-fuzz run <this file>
+// `ev` stands at 1 when the run starts (cycle 3), then fires 60 (cycle 7) and 160 (cycle 17). `slow` holds
+// its step until cycle 10. The step reads `ev` once, at its entry (1), so 60 is an event no step read.
+// Expected: v == w == (1, 60): the two bodies differ only in a `let` that names the snapshot.
+// Observed (every mode, AGREE): w is (1, 60) but v is (1, 160); without the event at 17 v's run never ends.
+{ let mut step = 0; step <- select step { n if n < 40 => n + 1, _ => never() };
+let mut t: i64 = never(); t <- select step { 2 => 1, _ => never() };
+let mut ev: i64 = 1; ev <- select step { 6 => 60, 16 => 160, _ => never() };
+let slow = |x| seq x { let a = x; until live(step) >= 10; a };
+let v = seq t { let a = slow(ev); let b = await(ev); (a, b) };
+let w = seq t { let p = ev; let a = slow(p); let b = await(ev); (a, b) };
+let mut vv = (0, 0); vv <- v; let mut ww = (0, 0); ww <- w; (vv, ww)
+}

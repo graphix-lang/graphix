@@ -1,0 +1,21 @@
+// A recursion that passes a closure to itself keeps the state of the depths a shrink
+// should delete: the answer depends on whether the recursive call passes `g` or `|x| g(x)`.
+//
+// command:  timeout -s KILL 170 graphix-fuzz run x-recursion-closure-arg-retains-depths.gx
+// expected: (3, 3) (2, 2) (6, 6) (0, 0) (6, 6): shrink = delete (design/recursive_activations.md 2),
+//           as the pin rec_shrink_deletes_unreached_depths holds for the same recursion with no
+//           function argument
+// observed: (3, 3) (2, 2) (7, 6) (0, 0) (10, 6), both engines: `cps` keeps every depth asleep and
+//           resumes it, which is the answer that pin calls wrong
+{
+  let t = array::iter([3, 1, 3, 0, 3]);
+  let rec cps = |n: i64, g: fn(x: i64) -> i64| -> i64 select n {
+    0 => g(0),
+    _ => count(n) + cps(n - 1, |x: i64| g(x))
+  };
+  let rec fwd = |n: i64, g: fn(x: i64) -> i64| -> i64 select n {
+    0 => g(0),
+    _ => count(n) + fwd(n - 1, g)
+  };
+  (cps(t, |x: i64| x), fwd(t, |x: i64| x))
+}

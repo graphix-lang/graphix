@@ -1,0 +1,18 @@
+// Title: A function with a destructured or `_` parameter never gets a kernel
+// Command: time timeout -s KILL 120 graphix --no-cache f-lowering-destructured-formal.gx
+//   and:   graphix --no-cache --expand <this file> with `#[tail_recursive]` above the `let rec`
+// Expected: a pure tail recursion compiles to a native loop, as it does when the
+//   parameter is named and destructured by a `let`:
+//     let rec go = |p: (i64, i64)| -> i64 { let (i, a) = p; select i { .. } };
+//   which takes 0.19 s and 87 MB here.
+// Observed (debug build): 21.6 s and 3.2 GB; `#[native]` says "lambda `go` has no
+//   kernel: a formal has no name". The same happens for `|_, i: i64, a: i64|`
+//   (19.6 s against 0.15 s with the unused parameter named).
+let rec go = |(i, a): (i64, i64)| -> i64 select i {
+  0 => a,
+  i => go((i - 1, (a + i) % 1000003))
+};
+let r = go((300000, 0));
+println(r);
+sys::exit(r ~ 0);
+0

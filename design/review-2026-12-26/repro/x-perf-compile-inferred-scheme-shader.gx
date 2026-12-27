@@ -1,0 +1,22 @@
+// Fourteen small untyped numeric helpers: --check takes 2.5 s (debug), 0.15 s with each `|x, y|` written `|x: f64, y: f64|`.
+// Command:  time timeout -s KILL 60 graphix --no-cache --check x-perf-compile-inferred-scheme-shader.gx
+let sq = |x| x * x;
+let lerp = |a, b, t| a + (b - a) * t;
+let smooth = |t| t * t * (3.0 - 2.0 * t);
+let hash = |x, y| { let h = x * 127.1 + y * 311.7; h * h % 1.0 };
+let corner = |x, y, dx, dy| hash(x + dx, y + dy);
+let noise = |x, y| {
+    let u = smooth(x % 1.0);
+    let v = smooth(y % 1.0);
+    lerp(lerp(corner(x, y, 0.0, 0.0), corner(x, y, 1.0, 0.0), u),
+         lerp(corner(x, y, 0.0, 1.0), corner(x, y, 1.0, 1.0), u), v)
+};
+let fbm = |x, y| noise(x, y) * 0.5 + noise(x * 2.0, y * 2.0) * 0.25 + noise(x * 4.0, y * 4.0) * 0.125;
+let warp = |x, y| fbm(x + fbm(x, y), y + fbm(x + 5.2, y + 1.3));
+let grad = |x, y| (warp(x + 0.01, y) - warp(x - 0.01, y), warp(x, y + 0.01) - warp(x, y - 0.01));
+let shade = |x, y| { let (gx, gy) = grad(x, y); sq(gx) + sq(gy) + warp(x, y) };
+let normal = |x, y| { let c = shade(x, y); (shade(x + 0.01, y) - c, shade(x, y + 0.01) - c) };
+let light = |x, y| { let (nx, ny) = normal(x, y); sq(nx) + sq(ny) + shade(x, y) };
+let sample4 = |x, y| light(x, y) + light(x + 0.5, y) + light(x, y + 0.5) + light(x + 0.5, y + 0.5);
+let pixel = |x, y| sample4(x, y) / 4.0;
+pixel(1.0, 2.0)

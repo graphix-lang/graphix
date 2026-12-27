@@ -802,6 +802,35 @@ impl Solving {
         let judged_tail = self.judged.split_off(mark.judged.min(self.judged.len()));
         let mut left_judged: LPooled<Vec<TVar>> = LPooled::take();
         for v in judged_tail {
+            // CR claude for claude: [bug/high] A check that an unannotated generic
+            // helper inside this definition already left to its own instances is left
+            // again here, on this definition's declared variable. In `let f = 'a:
+            // Discernible |x: 'a, l: Array<i64>| { let is = |p| (x, p) == (x, 2);
+            // array::filter(l, is) }` the helper's operand cell is still open when the
+            // helper closes and is fixed to `[('a, i64), ('a, p)]` when `f` closes, so
+            // `leave` puts the check on `'a` too. Every instance of `f` then copies the
+            // helper's `p`, which nothing feeds, and fixes it to `_`. The helper's
+            // signature in that instance is `fn(p: _)`: the check accepts the program
+            // and the build refuses it ("an instance at fn(x: i64) -> bool throws _ of
+            // a definition typed fn(p: _) -> bool"), or, where the helper is returned
+            // or stored in a struct, the build accepts too and the call never has a
+            // value. A direct call `is(2)` panics a debug build at the
+            // `InstanceTypes::copied` audit. The waiting selects below do the same
+            // through their unconditional `self.leave(&w, &waits)`: a helper `|p|
+            // select (x, p) { (_, 1) => true, _ => false }` passed to `array::filter`
+            // is refused by the build in the same way. All of these work with `x:
+            // string`, with `|p: i64|`, or with the lambda written at the call. Skip a
+            // judged cell or a waiting select whose type holds a variable that a
+            // definition inside had quantified before this close (generic, and not in
+            // `newly`): that variable already carries the check, and each use of the
+            // helper in this body made the copy this definition leaves to its
+            // instances. This fix has not been tried. Pin the comparison, the select,
+            // the helper passed to a collection function and the helper returned.
+            // Probes:
+            // design/review-2026-12-26/repro/t-bounds-generalize-nested-helper-build.gx
+            // and
+            // design/review-2026-12-26/repro/t-bounds-generalize-nested-helper-run.gx.
+            // (t-bounds-generalize-01)
             if v.binding().is_some_and(|t| scheme(&t) || own_declared(&t)) {
                 left_judged.push(v);
             } else {
@@ -1221,6 +1250,32 @@ impl Solving {
         }
         let own_set: LPooled<AHashSet<usize>> =
             own.iter().map(|v| v.cell_addr()).collect();
+        // CR claude for claude: [perf/high] An inferred function's scheme keeps a copy
+        // of the cells of every call its body makes, because this closure refuses the
+        // cells that matter. Arithmetic's cell carries `Number + Singleton`, and
+        // `same_by_bounds` (graphix-compiler/src/node/op.rs) relates it to each operand
+        // both ways, so the operand is an upper bound of it too and it never has just
+        // one. A comparison's cell, and the cell of a `let` nothing reads, have no
+        // upper bound at all. So the check doubles for each function that calls the one
+        // before it twice: `let f1 = |x| f0(x) + f0(x)` and so on takes 0.8 s at 14
+        // functions, 3.7 s at 16, 16 s at 18, and passes 6 GB at 20 (debug binary);
+        // `f0(x) && f0(x)` over `|x| x == x` takes 21 s at 16. Fourteen small untyped
+        // numeric helpers (noise, fbm, a gradient, a light) take 2.5 s, 0.15 s with
+        // their parameters typed. With one call per level it is quadratic: 1000
+        // functions take 8 s. Declaring the parameter's type or its bound makes the
+        // check flat. (The build makes an instance per call site, so it grows with the
+        // same call tree either way, but at 14 functions it takes 4.1 s inferred and
+        // 0.6 s declared.) Accepting a middle cell that has declared bounds is not
+        // enough by itself. First make cells related both ways one cell with the bounds
+        // of all of them; then accept a relay whose only extra is declared bounds,
+        // moving them onto the lower end, deduplicated; and bind a cell with one lower
+        // bound and nothing above it to that bound. The pin
+        // contract_passthrough_keeps_chained_wrappers_constant_size covers only a
+        // bound-free chain: add a function that calls the one before it twice, for
+        // arithmetic, for a comparison, and with an unread `let`. probe:
+        // design/review-2026-12-26/repro/x-perf-compile-inferred-scheme-exponential.py
+        // Also reported as (c-lambda-a-01) with c-lambda-a-inferred-return-doubles.py,
+        // (x-rerun-3-03) with x-rerun-3-untyped-helper-chain.py. (x-perf-compile-01)
         let relay_ends = |m: &TVar| -> Option<(TVar, TVar)> {
             let ma = m.cell_addr();
             if !newly.contains(&ma)

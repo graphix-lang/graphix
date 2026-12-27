@@ -634,6 +634,25 @@ pub fn fits(env: &Env, made: &Type, declared: &Type, outer: Level) -> Result<()>
         let one = s.instantiate(made, Level::GENERIC.depth() - 1, level);
         let sealed = std::mem::replace(&mut s.sealed, true);
         let res = (|| -> Result<()> {
+            // CR claude for claude: [bug/medium] An implementation whose `let` is not
+            // generalized (a data literal, a call's result, a field read, a select) is
+            // an outer open cell here, so the declaration's rigid variables are
+            // extruded to that cell's level and refused, even where everything the cell
+            // holds is decided and fits. `val c: {n: i64, on: [fn(x: 'a) -> null,
+            // null]}` over `let c = {n: 1, on: null}` is refused, and so is `val f:
+            // fn(x: 'a) -> i64` over `let f = k(0)` typed `fn(x: Any) -> i64`; each is
+            // accepted once the let is annotated with the very type the message prints.
+            // A trait method's value is judged here too and behaves the same. The
+            // message says the implementation writes 'a to a binding outside its let,
+            // though nothing is written, and it does not name that annotation. Where
+            // `standing_whole(&one)` leaves no open cell, fix the implementation's cell
+            // at that type, as the annotation does, and relate that; keep this path for
+            // one that still has an undecided cell. Relating the standing type without
+            // fixing the cell is unsound: a later val's check can still widen it (`val
+            // r: &mut [null, i64]` over `let mut x = null; let (r, q) = (&mut x, 0)`).
+            // probe:
+            // design/review-2026-12-26/repro/x-check-build-val-refuses-decided-let.sh
+            // (x-check-build-02)
             s.constrain_decl(env, &one, &held)?;
             // the instance is decided here, where the declaration's
             // variables are still constants and sealed remains active
@@ -1493,6 +1512,39 @@ impl Solving {
     /// reachable from `t` as made (`Kept::Made`), skipping function parameters
     /// so parameter-only bounds (e.g. `net::publish`'s `#on_write`) stay
     /// unmade when uncalled.
+    // CR claude for claude: [bug/medium] Only a Concrete or Function variable in a
+    // function's return position is marked here, so a binding that outlives its REPL
+    // input with one only in a callback's parameter, in `throws` or under `&mut` is
+    // accepted, and `settle_input` settles the variable to bottom. After `let h =
+    // mk(true)`, with h of type `fn(s: string, cb: fn(v: 'a) -> i64) -> i64`, the call
+    // `h("5", |v: i64| v + 1)` type checks, never answers, and logs `no concrete return
+    // type found`; the same happens through a select or a `let mut`, while the same
+    // `let mut` and call in one input answer 6. Eric's ruling on t-settle-01 (commit
+    // 0a882ecef) was to refuse every surviving binding whose type still holds an
+    // undecided Concrete or Function cell, wherever it stands. Refuse it at the input's
+    // end as the return position is, and extend
+    // `settled_fn_return_inhabited_param_refused` to a callback parameter, `throws` and
+    // `&mut`. design/tvar_constraints.md states the narrower rule (the
+    // `mark_return_reads_type` row) and lists `let h = [list::nil, &[f]]` over such a
+    // function as `ok`: both change with it. probe:
+    // design/review-2026-12-26/repro/x-rerun-2-repl-callback-concrete-settles-bottom.sh
+    // (x-rerun-2-01)
+    // CR claude for claude: [bug/high] The walk misses a `Concrete` or `Function`
+    // variable when the callee's return type is inferred. The return position is then
+    // an open cell, the variable stands only in what flows into that cell, and the TVar
+    // branch tests the cell alone. The variable is never marked made, `judge_cell` lets
+    // it fix to bottom, and the check accepts a program whose instance the build
+    // refuses ("an instance at .. of a definition typed .."). With a direct call a
+    // debug build panics in the `audit_derive` audit; with a callee read from an array
+    // or chosen by a select the bind fails at run time. The same function with its
+    // return type written out is refused by the check with "the type 'b must be known
+    // here", which is the rule design/tvar_constraints.md gives for every
+    // return-position cell. Follow an open return cell's lower bounds, under the same
+    // `seen` set, and mark the `reads_type` cells found there. That also refuses
+    // inferred forms that build today (`'b: Concrete |y: 'b| y` left uncalled in the
+    // same place), as their written forms already are, so run a census before landing
+    // it. probe: design/review-2026-12-26/repro/t-scheme-concrete-in-inferred-return.gx
+    // Another gap in the same walk: (x-rerun-2-01). (t-scheme-01)
     pub(super) fn mark_return_reads_type(&mut self, t: &Type) {
         if self.deriving || t.is_tvar_free() {
             return;
@@ -1554,6 +1606,18 @@ impl Solving {
                 return Ok(t.clone());
             }
         }
+        // CR claude for claude: [bug/medium] A read whose value goes to `[Array<Row>,
+        // null]` and to a generic `Array<'a>` parameter is refused as undecided ("the
+        // type Array<_> must be fully known here"), though Array<Row> is the one type
+        // both hold. This loop accepts the demand `Array<'a>` as it stands, which gives
+        // 'a only an upper bound and so no type, before the step below that picks the
+        // unique member of a union demand. With `rows[0]$` in place of
+        // `array::len(rows)` that step does run, counts the open member `Array<'_1>` of
+        // the index's demand beside Array<Row>, and refuses with "no value is both".
+        // Try the unique member with no free cells before the demands that hold free
+        // cells, and do not count open members against a decided one. probe:
+        // design/review-2026-12-26/repro/x-rerun-3-union-demand-generic-param.gx
+        // (x-rerun-3-01)
         for t in ts.iter().filter(|t| t.has_free()) {
             if self.attempting(|s| ts.iter().try_for_each(|o| s.constrain(env, t, o))) {
                 return Ok(t.clone());
@@ -1698,6 +1762,22 @@ impl SubMode for Solving {
         b: &Type,
         given: &Type,
     ) -> SubResult<Option<()>> {
+        // CR claude for claude: [bug/high] This drops `'a <= ['a, T]`, but the mirror
+        // `['a, T] <= 'a`, which only says `T <= 'a`, is recorded whole as a lower
+        // bound of `'a`. `settled` then finds the cell inside its own bound and refuses
+        // the program: "infinite type: a variable holds itself in [i64, '_1]". It
+        // happens where an unannotated tuple, struct or variant state is destructured
+        // inside a larger value and rebuilt from its parts: `let mut st = (0, 1); st <-
+        // select (ev, ev ~ st) { (n, (a, b)) => (a, b + n) }` (the book's `select (ev,
+        // ev ~ state)` with the state taken apart in the pattern), `let ((a, b), n) =
+        // (st, 1); st <- (a, b + n)`, and a tail loop or fold that selects over `(st,
+        // n)`. A union with open members should be related to a cell member by member,
+        // so the cell itself adds nothing, and `finite_all` should not count a union's
+        // own members as inside a type. Annotating the state, or taking it apart in a
+        // pattern of its own (`(n, s) => (s.0, s.1 + n)`), gets past it, but the
+        // message suggests neither and names no binding. probe:
+        // design/review-2026-12-26/repro/x-engine-collections-state-union-infinite.gx
+        // (x-engine-collections-02)
         if let (Type::TVar(v), Type::Set(ms)) = (a, b)
             && ms.iter().any(|m| matches!(&shallow(m), Type::TVar(w) if w.same_cell(v)))
         {
@@ -1735,6 +1815,24 @@ impl SubMode for Solving {
             return Ok(Some(()));
         }
         // What no decided member of `b` takes goes to its single open member as one type.
+        // CR claude for claude: [bug/medium] A member of the left union that is an open
+        // cell goes whole to the open member of the right one, with whatever it holds.
+        // `array::find` over an `Array<[i64, null]>` returns `[c, null]` with `c`
+        // holding `[i64, null]`, so passing it to `['a, null]` makes `'a` `[i64,
+        // null]`, and `opt::or_default(array::find(xs, p), 0)` is refused where an
+        // `i64` is wanted ("i64 does not contain [i64, null]"). `list::head` over a
+        // nullable list, `opt::map` with an arithmetic callback and a value passed to
+        // `['a, Error<'e>]` fail alike. The same value checks when it is bound with
+        // `let u: [i64, null] = ..`, or when the `find` and the `or_default` are two
+        // REPL inputs. The rule is that each type goes to the written member that takes
+        // it and only the rest to the variable
+        // (`covered_primitive_stays_out_of_the_open_member`). Fix: relate an open cell
+        // among the left members to the whole right union, as a cell passed alone is,
+        // so each value it holds goes to the member that takes it. Check what that does
+        // to inferred signatures, since the cell then keeps the union as a bound, and
+        // pin the `find` program. Probe:
+        // design/review-2026-12-26/repro/t-bounds-relate-union-cell-member.gx.
+        // (t-bounds-relate-02)
         if let (Type::Set(xs), Type::Set(ys)) = (a, b) {
             if ys.iter().filter(|m| open(&shallow(m)).is_some()).count() == 1 {
                 let ys: SmallVec<[Type; 4]> = ys.iter().map(shallow).collect();
@@ -2022,6 +2120,18 @@ impl SubMode for Solving {
         .into())
     }
 
+    // CR claude for claude: [bug/low] A product whose part is a union is related to a
+    // union with free members only as a whole, so a valid call is refused. With `f =
+    // 'a: Number |x: [('a, i64), (string, i64)]| 0`, `|v: [(string, i64), (i64, i64)]|
+    // f(v)` fails with "does not contain ([i64, string], i64)": v's type merged to one
+    // tuple, and neither member takes all of it, though each half has its member.
+    // `f(select b { true => ("a", 1), false => (1, 1) })` checks, so writing the type
+    // down is what breaks the program; variants and structs fail the same way. The
+    // decided engine splits such a value (`distributed`), but it is asked here only
+    // about members with no free cell. Split a decided value the same way here, or name
+    // the rewrite `(['a, string], i64)` in the refusal. probe:
+    // design/review-2026-12-26/repro/x-typecheck-patterns-union-arg-merged-variants.gx
+    // (x-typecheck-patterns-03)
     fn below_union(&mut self, env: &Env, a: &Type, ms: &[Type], b: &Type) -> SubResult {
         let mut members_set = TypeSeen::new();
         let mut seen = TypeSeen::new();
@@ -2164,6 +2274,31 @@ impl SubMode for Solving {
                         Err(self.mismatch(a, b))
                     }
                     ([m], []) => self.relate_sub(env, a, m),
+                    // CR claude for claude: [bug/medium] Whether a value may go to the
+                    // open member of a union depends on when it arrives. Here a value
+                    // that no other member can take goes to the open member at once and
+                    // widens its variable. A value that is held first (another member
+                    // could still take it, or it holds a cell with a feeder) is judged
+                    // by `fix_pending` only after that has fixed the open member, and
+                    // is refused with "a decided member takes no other type". So over
+                    // `|v: [Array<i64>, 'b], w: 'b| v`, `f([true], ["s"])` checks and
+                    // `let z = true; f([z], ["s"])` is refused, and swapping two
+                    // statements or two parameters flips other calls. Both verdicts are
+                    // sound, but CLAUDE.md and design/tvar_constraints.md say order
+                    // does not change a verdict. `open_feeder` (305bebc17, for
+                    // paper-03) made only the two statement orders of one program
+                    // agree. Recommended: `fix_pending` relates a held pair again by
+                    // the rule used here before it fixes the union's members, so only a
+                    // value several members could take meets a fixed one; `f(true, 1,
+                    // "s")` over `['a, 'b]` stays refused. That accepts what
+                    // `union_bound_a_decided_variable_member_takes_no_other_type_refused`
+                    // (lang/types.rs) and the pair at lang/inference.rs pin as refused;
+                    // those pins change with it. Holding every value that meets an open
+                    // member would also be uniform, but it would refuse calls like
+                    // `opt::or_default(u, "none")` over `u: [i64, null]`, which check
+                    // today. Probe:
+                    // design/review-2026-12-26/repro/t-bounds-relate-held-choice-order.sh.
+                    // (t-bounds-relate-01)
                     ([], [m]) if !open_feeder() => self.relate_sub(env, a, m),
                     _ => Ok(self.push_held(a.clone(), b.clone(), false)),
                 }
@@ -2193,6 +2328,24 @@ impl SubMode for Solving {
             Type::Ref(r) => r.resolve_peek(env).map(|d| d.def_key()),
             _ => None,
         };
+        // CR claude for claude: [bug/medium] A side that is no typedef name has the key
+        // None, so every comparison of a plain type with one typedef counts against the
+        // same `(None, Some(def))` entry, and a finite walk is refused at `WALK_PAIRS`.
+        // A typedef of over 1000 members is refused where its members are walked
+        // against its name: `type W = [Big, null]; let y: W = x` with `x: Big`, an
+        // alias `type Icon = Big` given a `Big`, `Big as _` after another arm. So is a
+        // literal tree with over 1000 distinct subtree types given its declared
+        // recursive type. The message says to annotate types that are annotated
+        // already, and the same let with the union written out in place of the name
+        // checks. The cap is there for recursive pairs that never end. Counting only
+        // pairs of two names would not do: where two recursions are out of phase each
+        // step compares a name with a written union, never two names, and only this cap
+        // stops the walk (t-narrow-b-out-of-phase-cap.gx, which must stay refused). Cap
+        // how deep the unfoldings nest (the pairs in progress) and not how many there
+        // were: a wide union nests one deep, and a literal no deeper than it is
+        // written. Same in the `unfolded` of typ/sub.rs. Probes:
+        // design/review-2026-12-26/repro/t-narrow-b-named-union-pair-cap.sh,
+        // design/review-2026-12-26/repro/t-narrow-b-out-of-phase-cap.gx (t-narrow-b-02)
         let key = (def_key(a), def_key(b));
         if self.unfold_steps.get(&key).copied().unwrap_or(0) >= WALK_PAIRS {
             return Err(anyhow!(
@@ -2224,7 +2377,33 @@ impl SubMode for Solving {
                 if self.attempts > 0 || !self.unfolding.is_empty() {
                     return Err(SubErr::Mismatch);
                 }
+                // CR claude for claude: [bug/low] This message can print one type on
+                // both sides. The refused relation has already written its bound into
+                // the cell inside the type, so `at_lower_bound` prints that cell as
+                // what it was just asked to be: with `type W<'a> = Abstract<Array<'a>>;
+                // let w = W([]); let a: W<i64> = w; let b: W<[i64, null]> = w;` the
+                // refusal reads `W<[i64, null]> does not contain W<[i64, null]>`, and
+                // the `i64` it conflicts with is never named (the two uses swapped
+                // print it right). Say the leaf pair `SubErr::MismatchAt` carries,
+                // which this arm drops, or read the cell without the bound just added.
+                // probe:
+                // design/review-2026-12-26/repro/x-typecheck-bounds-nominal-mismatch-same-type.gx
+                // (x-typecheck-bounds-04)
                 let (b, a) = (at_lower_bound(b), at_lower_bound(a));
+                // CR claude for claude: [bug/medium] This words the refusal from the
+                // two outermost types and drops the pair that failed, so a record's
+                // message never says which field is wrong, missing or extra. For a
+                // 40-field `S`, a literal whose last field has the wrong type and one
+                // that lacks it get the same message: 34 right fields, then the
+                // 512-byte cut. Two typedefs give only "S does not contain T". A record
+                // type written out does no better: `let s: {..} = {..}` prints both
+                // types cut the same way, and a value already bound gives the leaf pair
+                // alone ("i64 does not contain string") with no field. Where both sides
+                // are records once unfolded, end the message with the first field that
+                // differs, e.g. "field_39 is string, not i64" or "field_39 is missing",
+                // here and in `TypeMismatch`. probe:
+                // design/review-2026-12-26/repro/t-typ-print-record-field-unnamed.py
+                // (t-typ-print-04)
                 let err = TypeMismatch::beyond_bound(env, &b, &a).unwrap_or_else(|| {
                     let _msg = Message::enter();
                     anyhow!(

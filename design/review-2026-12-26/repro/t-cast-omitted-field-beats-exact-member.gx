@@ -1,0 +1,34 @@
+// t-cast: data that one struct member names field for field reads as another
+// member that has to make up a null field, and an empty array reads as a
+// struct.
+//
+// graphix --no-cache --no-netidx design/review-2026-12-26/repro/t-cast-omitted-field-beats-exact-member.gx
+//
+// expected (what a writer emits of a value reads back as it):
+//   cast:  {b: 1}
+//   empty: []
+//   net:   {b: 1} -> {b: 1}
+//   net:   [] -> []
+//   arm:   whole
+// observed:
+//   cast:  {a: null, b: 1}
+//   empty: {a: null}
+//   net:   {b: 1} -> {a: null, b: 1}
+//   net:   [] -> {a: null}
+//   arm:   partial
+type S = [{b: i64}, {a: [i64, null], b: i64}];
+type E = [{a: [i64, null]}, Array<i64>];
+let raw: Any = [["b", 1]];
+let nil: Any = [];
+let s: S = {b: 1};
+let e: E = [];
+sys::net::publish("/local/t-cast/s", s)$;
+sys::net::publish("/local/t-cast/e", e)$;
+let s2: S = sys::net::subscribe("/local/t-cast/s")$;
+let e2: E = sys::net::subscribe("/local/t-cast/e")$;
+println("cast:  [cast<S>(raw)$]");
+println("empty: [cast<E>(nil)$]");
+println("net:   [s] -> [s2]");
+println("net:   [e] -> [e2]");
+println("arm:   [select s2 { {b: i64} as _ => "whole", _ => "partial" }]");
+sys::exit(sys::time::after_idle(duration:500.ms, 0))

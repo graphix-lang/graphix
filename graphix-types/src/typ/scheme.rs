@@ -1242,6 +1242,27 @@ fn locals_and_external(t: &Type, out: &mut Vec<u32>) -> bool {
                     None => *ext = true,
                 }
             }
+            // CR claude for claude: [perf/medium] A `Type::Rigid` here is a variable an
+            // enclosing definition declared (this definition's own are unskolemized
+            // before the seal), one type at every instance of this scheme while that
+            // body is checked. Yet it counts as external, so `compute_frozen` evicts
+            // every slot whose value holds one. `Solving::copy_frozen`, whose decision
+            // this is said to repeat exactly, finds outside variables with `cells_of`,
+            // which skips a rigid. A helper whose inferred return type holds the outer
+            // `'a` is then copied, with everything below it, at each call, and the
+            // sharing between calls is lost. Take a chain of helpers that each return a
+            // struct of three calls to the one before. With `x: 'a`, ten of them check
+            // in 4.5 s; eight build in 26 s and nine do not build in 120 s. With `x:
+            // i64` ten check in 0.15 s and eight build in 0.44 s (debug binary). Count
+            // a rigid as decided here and in `replace_locals_frozen` (a rigid
+            // `Type::Local`, the scheme's own, stays external). Record the predicate
+            // check of a frozen value that holds one, which `fv.is_tvar_free()` skips
+            // today. Give `replace_locals_frozen` a memo by node: a value holding a
+            // rigid is not `is_tvar_free`, so its shared parts would be walked as a
+            // tree. The timings were run; that this eviction is the cause is by
+            // reading. probe:
+            // design/review-2026-12-26/repro/t-tvar-b-rigid-frozen-blowup.gx
+            // (t-tvar-b-01)
             Type::Rigid(_) | Type::Scheme(_) => *ext = true,
             Type::Param(_) => (),
             Type::Settled(s) => {
@@ -1492,6 +1513,21 @@ fn compute_frozen(slots: &mut [SchemeSlot], left: &mut Vec<SchemeLeft>) {
             let mut settled = true;
             let mut straight: SmallVec<[usize; 4]> = SmallVec::from_iter([idx]);
             let mut seen: SmallVec<[usize; 8]> = SmallVec::from_iter([idx]);
+            // CR claude for claude: [perf/medium] This walk visits every slot reachable
+            // through straight lower edges for each slot, and never reads `memo` for a
+            // slot it reaches, so a chain of N cells is walked N times. `seen.contains`
+            // is a linear scan and `union_of` over the gathered parts is quadratic too
+            // (`Kept::merge_with` scans merged-away members), so the check is cubic in
+            // a chain of unannotated lets inside a function: 0.25 s at 200 lets, 1.7 s
+            // at 400, 23.5 s at 1000 (debug binary). A `seq` in a function that writes
+            // a `let mut v = 0` takes 1 s at 100 step pairs and 7.6 s at 200. Declaring
+            // the return type or the `let mut`'s type makes both linear, and so is the
+            // same code at top level. Take a finished slot's memoized value as one part
+            // instead of descending, with an in-progress state told apart from a
+            // finished None so cycles are still walked, and mark seen slots by index.
+            // probe: design/review-2026-12-26/repro/x-perf-compile-frozen-slot-cubic.py
+            // Also reported as (f-gate-03) with f-gate-scheme-seal-cubic.py,
+            // (x-stack-02) with x-stack-frozen-cubic.sh. (x-perf-compile-02)
             while let Some(w) = straight.pop() {
                 let slot = &slots[w];
                 for l in slot.lower.iter() {
@@ -2353,6 +2389,21 @@ impl SchemeGraph {
             }
             let mut slot_left: SmallVec<[u32; 0]> = SmallVec::new();
             for l in left.iter() {
+                // CR claude for claude: [perf/low] Each leftover check of each cell is
+                // compared with every distinct check listed so far, so sealing a
+                // definition takes time quadratic in the checks it leaves to its
+                // instances. It shows once a scheme holds thousands of them: a chain of
+                // functions that each call the one below twice over `x.a < y.a` checks
+                // in 3.3 s at 14 levels and 11.9 s at 15, against 0.7 s and 1.5 s for
+                // the same chain over `x.a + y.a`, which leaves none. One function with
+                // 1000 such comparisons does not show it. Stack samples at 16 levels
+                // are all in `Left::same` here. Look the check up in a hash map by a
+                // structural hash consistent with `Left::same`, with the Arc address as
+                // a first try only: `same` also joins equal pairs in different
+                // allocations, and the address alone would list those twice. The `done`
+                // scan in copy.rs's instantiation has the same shape. probe:
+                // design/review-2026-12-26/repro/t-scheme-seal-left-quadratic.sh
+                // (t-scheme-04)
                 let idx = if let Some(pos) = left_raw.iter().position(|e| e.same(l)) {
                     pos as u32
                 } else {
@@ -2619,6 +2670,19 @@ impl SchemeGraph {
         let Some(_guard) = MapTypesVisit::enter(key) else {
             return None;
         };
+        // CR claude for claude: [perf/low] This walk has no memo, so a part of the type
+        // shared by several parents is rebuilt once per path. A generic function that
+        // captures a value built by repeated pairing (`let a1 = (a0, a0)`, ..) inside a
+        // definition with a declared variable makes the check take time 2^n in the
+        // depth: 1.3 s at 24 levels, 18 s at 28, against 0.15 s at every depth when the
+        // parameter is unannotated. Memo by node, as `rewrite_to_local` and
+        // `rewrite_type_with_graphs` do. `collapse_group` in `map_group` and
+        // `replace_locals_frozen` recurse the same way (found by reading, not
+        // triggered): the memo of the first is per member, since its result depends on
+        // `off`, and that of the second lasts one walk, since the walk also clears
+        // `settled`. probe:
+        // design/review-2026-12-26/repro/t-scheme-map-types-dag-exponential.sh
+        // (t-scheme-03)
         fn collapse_self(t: &Type, this: &Arc<SchemeGraph>) -> Option<Type> {
             if t.is_tvar_free() {
                 return None;
@@ -2811,6 +2875,17 @@ impl SchemeGraph {
     /// Merge a mutually cyclic group of `SchemeGraph`s into one acyclic
     /// `SchemeGraph`, rewriting every external type via `f` and collapsing any
     /// reference to a member of `members` into a `Type::Local(offset + slot)`.
+    // CR claude for claude: [structure/medium] Rebuilding a `SchemeSlot` is written
+    // four times: in the seal's loop over absorbed graphs, in `map_types`, here and in
+    // `specialize_body`. Each repeats the bounds and lower loops, three ten-argument
+    // `rewrite_slot_binds` calls, the uses loop and the whole struct literal, so a new
+    // field or a fix has to be made in all four. `map_types` is also this function over
+    // one member with both offsets zero (`collapse_self` is `collapse_group` with one
+    // member), plus its early exits and a flag that keeps the old graph where nothing
+    // changed. Put the slot's rewrite in one `SchemeSlot::rewritten` that takes the
+    // type, bind and `left` maps and says whether it changed, call it from the four
+    // places, and make `map_types` its early exits over this body; about 300 lines go,
+    // `collapse_self` with them. Found by reading; not run. (x-dup-03)
     pub(crate) fn map_group(
         members: &[Arc<Self>],
         f: &mut impl FnMut(&Type, &mut SchemeRemapMap) -> Option<Type>,

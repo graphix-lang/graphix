@@ -1,0 +1,18 @@
+// A select over the primitive `array` (or `error`) whose arm tests Array<Any>
+// (Error<Any>) is refused as missing a case, though each type holds the other.
+// (Beside t-parser-b-01, whose fix made slice patterns read `array` as
+// Array<Any>; a type test does not.)
+//
+// graphix --check x-rerun-2-select-array-any-not-exhaustive.gx
+//
+// expected: accepted; run, it prints (1, 1, 1)
+// observed: refused at the first select:
+//             missing match cases: nothing matches array
+//           The slice patterns and the lets of `same` alone are accepted.
+let a: array = [1];
+let same: Array<Any> = a;
+let slices = select a { [] => 0, [_, ..] => 1 };
+let r = select a { Array<Any> as _ => 1 };
+let e: [error, i64] = error(1);
+let q = select e { Error<Any> as _ => 1, i64 as _ => 2 };
+(slices, r, q)

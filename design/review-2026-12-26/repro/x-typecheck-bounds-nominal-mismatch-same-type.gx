@@ -1,0 +1,10 @@
+// A refused use of an abstract type prints one type on both sides
+// Command: graphix --no-cache --check x-typecheck-bounds-nominal-mismatch-same-type.gx
+// Expected: a refusal naming the two types, as with the last two lines swapped:
+//   "type mismatch W<i64> does not contain W<[i64, null]>"
+// Observed: "type mismatch W<[i64, null]> does not contain W<[i64, null]>"
+type W<'a> = Abstract<Array<'a>>;
+let w = W([]);
+let a: W<i64> = w;
+let b: W<[i64, null]> = w;
+0

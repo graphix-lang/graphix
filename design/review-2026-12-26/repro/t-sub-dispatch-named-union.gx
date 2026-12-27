@@ -1,0 +1,10 @@
+// A trait dispatch by member is refused when the union inside a composite is written by name.
+// Command:  timeout -s KILL 30 graphix --no-cache --check t-sub-dispatch-named-union.gx
+// Expected: accepted, and running it prints 2: with `A([i64, string]) written in place of `A(U) it does
+// Observed: exit 1, "type mismatch T does not contain `A(U)"
+trait T { val m: fn(self) -> i64 };
+impl T for `A(i64) { let m = |s| 1 };
+impl T for `A(string) { let m = |s| 2 };
+type U = [i64, string];
+let x: `A(U) = `A("s");
+T::m(x)

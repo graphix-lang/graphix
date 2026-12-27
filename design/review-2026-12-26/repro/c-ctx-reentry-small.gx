@@ -1,0 +1,18 @@
+// MAX_REENTRY_TOTAL refuses a small `#[native]` program that recurses nowhere
+//
+// Every instance built below the outer `or0` counts: 1 + 16 * 2 = 33 of them, over
+// the cap of 32, though at most two are ever nested.
+//
+// graphix --no-cache --expand c-ctx-reentry-small.gx
+//
+// expected: exit 0, as with `#[native] all(40)` for the last line
+// observed: exit 1 every time, on 1 core and on 32:
+//   call `or0(half(x + 1), |y| y + 2)` has no static callee: its function is a
+//   run-time value, so it dispatches at run time
+let or0 = |v: [i64, null], f: fn(x: i64) -> i64| -> i64 select v { null as _ => 0, i64 as x => f(x) };
+let half = |x: i64| -> [i64, null] select x % 2 { 0 => x / 2, _ => null };
+let leaf = |x: i64| -> i64 or0(half(x), |y| y + 1) + or0(half(x + 1), |y| y + 2);
+let quad = |x: i64| -> i64 leaf(x) + leaf(x + 1) + leaf(x + 2) + leaf(x + 3);
+let all = |x: i64| -> i64 quad(x) + quad(x + 4) + quad(x + 8) + quad(x + 12);
+let app = |x: i64| -> i64 or0(half(x), |y| all(y));
+#[native] app(40)

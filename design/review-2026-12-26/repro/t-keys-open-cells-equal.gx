@@ -1,0 +1,17 @@
+// Title: read_off takes two bounds that differ only in their open cells as one, so the second's result reads `_`
+// Command: python3 t-keys-hover.py t-keys-open-cells-equal.gx ; graphix --no-cache t-keys-open-cells-equal.gx
+// Expected: both elements of each result show a type (`('a, 'a)`, or a variable each)
+// Observed: two: fn(xs: [bytes, Array<'a>]) -> ('a, _)      though two([1, 2]) is an (i64, i64)
+//   calls: fn(f: fn(i64) -> 'a) -> ('a, _)                  though calls(|n| "[n]") is a (string, string)
+//   last: fn(f: fn('a) -> 'b, x: 'a, y: 'c) -> _            though last(|n| "[n]", 1, 2) is a string
+//   fields: fn(r: &'a) -> ('a, _)
+let two = |xs| (xs[0]$, xs[1]$);
+let calls = |f| (f(1), f(2));
+let last = |f, x, y| { f(x); f(y) };
+let fields = |r| (*r, *r);
+let a: (i64, i64) = two([1, 2]);
+let b: (string, string) = calls(|n| "[n]");
+let c: string = last(|n| "[n]", 1, 2);
+let v = 1;
+let d: (i64, i64) = fields(&v);
+(a, b, c, d)

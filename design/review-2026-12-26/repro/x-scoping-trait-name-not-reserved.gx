@@ -1,0 +1,30 @@
+// A trait a block declares does not reserve its name: a `use` of it, even below it, a call and an
+// `impl` above it all take the outer trait of that name.
+// Command: graphix --no-cache design/review-2026-12-26/repro/x-scoping-trait-name-not-reserved.gx
+// Expected: `show` in `below` is the block's trait's method, so ("inner", "inner"); the call and the
+//   impl above the block's trait are refused as a name above its `mod` is, or mean the block's trait.
+// Observed at 0ea245d8e: (("outer", "inner"), ("outer", 100), (7, "outer A")): the import, the call
+//   and the impl reach the outer trait, with no warning. The same holds against a trait of core's:
+//   `trait Eq { val eq: fn(self, x: i64) -> string }; use Eq::{eq}; eq(1, 1)` calls core's `eq`.
+trait Show { val show: fn(self) -> string };
+impl Show for i64 { let show = |s| "outer" };
+trait A { val m: fn(self) -> string };
+let below = {
+  trait Show { val show: fn(self) -> string };
+  use Show::{show};
+  impl Show for i64 { let show = |s| "inner" };
+  (show(1), Show::show(1))
+};
+let call = {
+  let v = Show::show(1);
+  trait Show { val show: fn(self) -> i64 };
+  impl Show for i64 { let show = |s| 100 };
+  (v, Show::show(1))
+};
+let implementation = {
+  impl A for i64 { let m = |s| "outer A" };
+  trait A { val m: fn(self) -> i64 };
+  impl A for i64 { let m = |s| 7 };
+  A::m(1)
+};
+(below, call, (implementation, A::m(2)))

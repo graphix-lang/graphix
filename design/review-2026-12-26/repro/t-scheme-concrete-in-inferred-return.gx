@@ -1,0 +1,16 @@
+// t-scheme: the check accepts an instance whose Concrete variable fixes to
+//   bottom inside an inferred return type, and the build refuses it
+// command:  timeout -s KILL 30 /home/eric/tmp/review-2026-12-26/bin/graphix --no-cache --check t-scheme-concrete-in-inferred-return.gx; echo $?
+//           timeout -s KILL 10 /home/eric/tmp/review-2026-12-26/bin/graphix --no-cache t-scheme-concrete-in-inferred-return.gx
+// expected: both accept it (it prints 1), or the check refuses it as it does
+//           when g's return is written out, `|y: 'b| -> fn(n: i64) -> ['b, null] |n| y`:
+//           "the type 'b must be known here, an operation reads it to know what to make"
+// observed: --check exits 0; the run refuses `array::map([1, 2], f)`: "an instance
+//           at fn(x: i64) -> { get: fn(y: _) -> fn(n: i64) -> [null, _], x: i64 }
+//           throws _ of a definition typed fn(x: '_1) -> { get: fn<'b: Concrete>(y:
+//           'b) -> fn(n: i64) -> [null, 'b], x: '_1 }". With `f(1)` in place of the
+//           map a debug build panics (audit_derive, node/lambda/instance.rs).
+let g = 'b: Concrete |y: 'b| |n: i64| -> ['b, null] select n { 0 => null, _ => y };
+let f = |x| { get: g, x };
+let r = array::map([1, 2], f);
+r[0]$.x

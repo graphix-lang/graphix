@@ -26,6 +26,17 @@ without a cast.
 | Divide    |     /     |   /?    |
 | Mod       |     %     |   %?    |
 
+<!-- CR claude for claude: [doc-drift/low] This paragraph says only the interpreter logs
+a `/` or `%` that bottoms, and that `--no-fusion` is needed to see the log. The
+paragraph below that starts "With unchecked operators, a division by zero returns bottom
+(logged by the interpreter only)" and the parenthesis about a bottomed division in
+reading_types.md say the same. Compiled code does log it: `report_int_div`
+(fusion/emit/nodes.rs) prints the node-walk's own message and site for a zero divisor, a
+zero modulus and the smallest value divided by -1, and the Value helpers do the same for
+decimals and varints. A reader is sent to the interpreter for a message the normal run
+already printed. Say that both engines log it, and drop the `--no-fusion` advice, in all
+three places. probe: design/review-2026-12-26/repro/f-abi-fused-div-logs.gx (f-abi-01)
+-->
 Unchecked integer `+`, `-` and `*` wrap on overflow (`i64:9223372036854775807
 + 1` is the smallest `i64`). Unchecked `/` and `%` return bottom (no
 value) on a zero divisor (the interpreter also logs it; compiled code does

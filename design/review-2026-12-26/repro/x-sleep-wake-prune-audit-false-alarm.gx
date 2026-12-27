@@ -1,0 +1,15 @@
+// GRAPHIX_PRUNE=audit panics on a program whose pruned and unpruned walks answer alike.
+//
+//   GRAPHIX_PRUNE=audit graphix --no-cache --no-fusion x-sleep-wake-prune-audit-false-alarm.gx
+//
+// Expected: runs to its end, as GRAPHIX_PRUNE=on and GRAPHIX_PRUNE=off do (the same trace).
+// Observed: exit 1, "GRAPHIX_PRUNE=audit: a boundary nothing marked changed in a cycle:
+//   TagValue(Null, Tag(96)) -> TagValue(Null, Tag(96)), published [], store [(BindId(..),
+//   Some(TagValue(Null, Tag(96))))]": the argument of `g` was absent from the store and
+//   now stands there as a stale bottom.
+let clk = array::iter(array::init(9, |i| i));
+let s = filter(clk, |q| q == 4 || q == 6) % 3;
+let g = select s { 0 => never(), _ => |q: i64| -> i64 1 };
+let r = select clk { 4 | 5 | 6 | 7 => g((fresh let k = 1 { k })), _ => 1 };
+println("[clk ~! (clk, r)]");
+sys::exit(filter(clk, |q| q == 8) ~ 0)

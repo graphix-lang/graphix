@@ -1,0 +1,16 @@
+// A trait written as a type inside a typedef parameter's bound passes the check
+// when the trait is one the same statement list declares; the build then refuses.
+//
+// Command:
+//   timeout -s KILL 30 graphix --no-cache --check t-fntyp-trait-in-typedef-bound.gx; echo $?
+//   timeout -s KILL 30 graphix --no-cache t-fntyp-trait-in-typedef-bound.gx; echo $?
+//   (graphix-fuzz check on the same file prints DIVERGENCE: the check accepted what the build refused)
+// Expected: the check refuses the typedef, as it does with a core trait in the same
+//   place (`type T<'f: Array<Eq>> = Array<'f>`): "trait S used as a type: a trait is a bound .."
+// Observed: --check exits 0; the run exits 1 with
+//   "in the instance of f([[1]]) at this call site .. undefined type S at line .."
+trait S { val s: fn(self) -> i64 };
+impl S for i64 { let s = |x| x };
+type T<'f: Array<S>> = Array<'f>;
+let f = |x: T<'q>| S::s(x[0]$[0]$);
+f([[1]])

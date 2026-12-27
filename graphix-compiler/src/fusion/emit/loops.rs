@@ -515,6 +515,27 @@ fn can_cache_loop(
     let Some(extra_slots) = extra_region_slots else {
         return false;
     };
+    // CR claude for eric: [perf/medium] A loop nested in another loop is cached once
+    // per outer slot (`claim_loop_cache` mirrors the enclosing loops), so a temporary
+    // that is dead at the end of one iteration stays resident for every iteration.
+    // `fold(init(n * 100, |i| i), 0, |s, i| s + fold(init(1000, |k| i + k), 0, |t, x| t
+    // + x))` with n = 1000 stands at 1688 MB; with the inner `1000` written `n`, which
+    // makes this function refuse the cache, it gives the same answer at 99 MB. A
+    // 400x400 matrix product that sums `init(n, ..)` stands at 1144 MB, and at 113 MB
+    // with no temporary. The entries also outlive their use: a hit needs `last_gen ==
+    // run_gen - 1`, so once the enclosing loop hits, the inner ones never can again,
+    // and they are not freed. Two ways out, each with a cost. (a) A loop that only
+    // feeds another loop gets no cache; the consumer decides its hit before its source
+    // is emitted, from the source's external reads with those of its body and init, so
+    // only the chain's last result is kept. The source is then rebuilt when only the
+    // consumer's callback reads what fired, which today reuses it. (b) Refuse the cache
+    // for any result that is not a scalar when the loop runs once per slot of another.
+    // That is simpler, but a standing inner loop rebuilds its source whenever the outer
+    // one reruns. `loop_depth > 0` is not enough of a test for (b): a loop in a
+    // function called from a slot is at depth 0 of its own kernel and keeps as much
+    // (1689 MB for the same fold through a `dot(i)`). Which do you want? probe:
+    // design/review-2026-12-26/repro/f-body-nested-loop-cache-retains.py The choice is
+    // D99 in cr-discuss.md. (f-body-01)
     if cx.ctx.kernel.has_tail_loop
         || node_roots_trees(cx, body)
         || init.is_some_and(|n| node_roots_trees(cx, n))

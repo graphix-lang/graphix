@@ -131,6 +131,23 @@ pub(in crate::node) fn open_outer_capture(
     if need_full.is_empty() {
         return Ok(None);
     }
+    // CR claude for claude: [perf/medium] This set is built again for every named
+    // function that captures an unannotated binding, `let a = 7; let f = |x| x + a`
+    // included, and building it walks every cell of the solver and the type of every
+    // binding of every enclosing scope. The check is quadratic in such functions: 1600
+    // of them take 3.2 s and 3200 take 11.9 s in the debug build, against 0.37 s and
+    // 0.74 s with the captured bindings annotated. A helper closure over a local `let`
+    // inside each of 3200 functions takes 4.8 s against 0.76 s. There are two
+    // whole-solver walks per function: `collect_open_negative_cells_with` here (30 of
+    // 40 stack samples), and `waiting_cells_with` from the default mark inside
+    // `try_settle_captured` (8 of 40), so removing only the first leaves the check
+    // quadratic. `can_settle_captured_fast` already asks an index kept as bounds are
+    // added (`neg_owners`) for the part that comes from lower bounds. Keep the
+    // bindings' types in such an index as they are declared, and have
+    // `try_settle_captured` answer both questions, whether a cell is in a negative
+    // position and whether it still waits, for the cells the capture's inflow reaches
+    // rather than for the whole solver. Probe:
+    // design/review-2026-12-26/repro/c-bind-capture-quadratic.py. (c-bind-02)
     let mut written_cells: LPooled<AHashSet<usize>> = LPooled::take();
     let extra_types = Path::dirnames(&def.scope.lexical.0)
         .filter_map(|dir| def.env.binds.get(dir))
@@ -481,6 +498,20 @@ impl DefGate {
     /// Collect the quantifiers the close is about to generalize, which a type
     /// shown in the definition's text holds as its own.
     fn collect_held(&self, cells: &mut SmallVec<[TVar; 2]>) {
+        // CR claude for claude: [bug/medium] Only the header's quantifiers are held for
+        // the types shown inside the body, so a parameter left open without a header
+        // (`|x|`, or `|x: 'a|`) is unknown to `Type::read_off` there: it finds nothing
+        // flowing into the cell and reads it as `_`, the type with no values. In `|x| {
+        // let y = x; let z = (y, 1); z }` a hover shows `x: _`, `y: _` and `z: (_,
+        // i64)`, while the function itself shows `fn(x: 'a) -> ('a, i64)`; in `|f, x| {
+        // let r = f(x); .. }` it shows `r: _`. With a header the locals read `'a` and
+        // `('a, i64)`. Hold the signature's inferred variables too, those a parameter's
+        // uses make (`r`) included, each under the letter the function's own hover
+        // gives it: `name_auto_variables` skips a held cell, so one held as it is would
+        // print its generated name. Pin a hover of a parameter and of a local in a
+        // lambda with no header. probe:
+        // design/review-2026-12-26/repro/t-keys-body-hover-nothing.gx (driver
+        // t-keys-hover.py) (t-keys-01)
         self.sig.each_quantifier(|name, tv| {
             if let Some(c) = tv.open_cell()
                 && !c.level().is_generic()
@@ -539,6 +570,22 @@ pub(super) fn picked_return(
             let _ = write!(vars, "{sep}{r}");
         }
         let s = if picked.len() == 1 { "" } else { "s" };
+        // CR claude for claude: [bug/low] `written_form` gives a declared variable its
+        // source name even where the signature shadows it. In `let f = |y: 'a| { let g
+        // = 'a: Any |x: 'a| -> Array<'a> [y]; g(1) }` the body's `'a` is f's, and the
+        // refusal ends "drop `-> Array<'a>`, or write the body's type, `-> Array<'a>`":
+        // the annotation already there, offered as its own fix, and `'a` for a variable
+        // the same message has just called `'a1`. The shadowing variable need not be in
+        // the return: with g `'a: Any, 'b: Any |x: 'a, z: 'b| -> Array<'b> [y]` the
+        // advice is `-> Array<'a>`, and writing that is refused with the same advice
+        // again. Offer no form where the body's type holds a declared variable that is
+        // not one of the signature's but shares a name with one, so the message says
+        // only to drop the return, or to rename one of the two. `picked` holds the
+        // return's variables alone, so pass the whole signature (the caller in
+        // instance.rs has it as `self.typ`). `written_form_with` cannot express this:
+        // its callback's `None` means the variable's own name. probe:
+        // design/review-2026-12-26/repro/t-tvar-b-picked-return-shadowed.gx
+        // (t-tvar-b-02)
         let fix = match body.written_form(&mut |_| None) {
             Some(t) => {
                 format_compact!("drop `-> {rtype}`, or write the body's type, `-> {t}`")
@@ -708,6 +755,28 @@ fn judge_default(ctx: &mut CompileCtx, at: &FnArgType, node: &mut Node) -> Resul
         // variable, some instance of it has to
         match (at.typ.has_rigid(), bounds::var_addrs_in(&at.typ).is_empty()) {
             (true, _) => {
+                // CR claude for claude: [bug/medium] `open_rigids(None)` opens the
+                // variables of the definitions around this one along with its own, so a
+                // default that fits its parameter as written can meet a union of fresh
+                // cells and be refused as undecided. `let f = |x: 'a, z: 'c| { let g =
+                // |#d: ['a, 'c] = x, y: 'b| (d, y); g(1) }; f(true, 1)` is refused with
+                // "bool could go to more than one member of the union ['a, 'c], and
+                // nothing has decided which", with no position and no mention of the
+                // default, whether or not `g` is called; `x` is an `'a`, `let d: ['a,
+                // 'c] = x` checks, and so does `g(#d: x, 1)` where `#d` has no default.
+                // Fix: ask first whether the default fits with only this definition's
+                // group open (the gate's `rigid_group`; nothing open when it has none),
+                // and open the enclosing variables only where it does not. That second
+                // step has to stay: the rule is that some instance of the variable
+                // takes the default and each call that omits it is checked at its own
+                // (Q-G2, 11-20), and `default_of_one_declared_variable_for_another`
+                // pins a default that fits only so. Pin the program above. The comment
+                // on `check_defaults`, book/src/functions/labeled.md and
+                // design/must_reject.md (family 7) still state the older rule, that
+                // such a default fits whatever `'a` is, and two of them name a
+                // `callsite::Judge` that no longer exists. probe:
+                // design/review-2026-12-26/repro/c-lambda-a-default-enclosing-variable.gx
+                // (c-lambda-a-02)
                 let target = at.typ.open_rigids(None).reset_tvars();
                 target.check_contains(&ctx.env, &inst)?;
             }

@@ -1,0 +1,12 @@
+// A `#[pure]` trait method that hands a stateful function over inside a struct builds: the analysis looks
+// for callbacks only among arguments that are functions themselves.
+// Command: timeout -s KILL 10 graphix --no-cache design/review-2026-12-26/repro/c-lambda-b-pure-misses-held-callback.gx
+// Expected: a refusal, "method u of trait U requires #[pure]". book/src/udt/traits.md: "a body that breaks
+//   it fails the build even when no call reaches the method". With `let app = |f, x: i64| f(x)` and
+//   `app(|v: i64| count(v), 1)`, the same function passed bare, it is refused.
+// Observed at 0ea245d8e: the program builds and prints 1. A call made through a function value then runs
+//   the impure method, and the violation is only logged.
+let app = |{f}, x: i64| f(x);
+trait U { #[pure] val u: fn(self) -> i64 };
+impl<'a> U for Array<'a> { let u = |t| app({f: |v: i64| count(v)}, 1) };
+1

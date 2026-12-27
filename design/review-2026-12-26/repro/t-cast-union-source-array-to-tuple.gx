@@ -1,0 +1,39 @@
+// t-cast: a cast from a type to that same type turns an array into a tuple
+// where the source is a union two of whose members share the value's form.
+//
+// graphix --no-cache --no-netidx design/review-2026-12-26/repro/t-cast-union-source-array-to-tuple.gx
+//
+// expected (a cast to the value's own type holds the value as it is; an
+// array the source type says is one reads as an array member it inhabits):
+//   one member:  ([1, 2], 5)
+//   tuple union: ([1, 2], 5, 5)
+//   array union: [([1, 2], 3)]
+//   map union:   {"a" => [1, 2]}
+//   to pairs:    [("a", [1, 2])]
+//   abstract:    [1, 2]
+// observed:
+//   one member:  ([1, 2], 5)
+//   tuple union: ((1, 2), 5, 5)
+//   array union: [((1, 2), 3)]
+//   map union:   {"a" => (1, 2)}
+//   to pairs:    [("a", (1, 2))]
+//   abstract:    (1, 2)
+// `graphix-fuzz check` prints AGREE: both engines call the one cast.
+type U = [(i64, i64), Array<i64>];
+type T = [(U, i64, i64), (U, string, string)];
+type A = [Array<(U, i64)>, Array<(U, string)>];
+type M = [Map<string, U>, Map<i64, U>];
+type W = Abstract<U>;
+impl Cast for W {};
+let one: (U, i64) = ([1, 2], 5);
+let t: T = ([1, 2], 5, 5);
+let a: A = [([1, 2], 3)];
+let m: M = {"a" => [1, 2]};
+let p: Map<string, U> = {"a" => [1, 2]};
+println("one member:  [cast<(U, i64)>(one)$]");
+println("tuple union: [cast<T>(t)$]");
+println("array union: [cast<A>(a)$]");
+println("map union:   [cast<M>(m)$]");
+println("to pairs:    [cast<Array<(string, U)>>(p)$]");
+println("abstract:    [cast<U>(W([1, 2]))$]");
+sys::exit(sys::time::after_idle(duration:100.ms, 0))

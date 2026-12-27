@@ -1,0 +1,17 @@
+// The book says compiled code does not log a division that bottoms; it does, with the interpreter's own message.
+// Command: timeout -s KILL 30 graphix --no-cache f-abi-fused-div-logs.gx
+//   (#[native] proves each division is compiled)
+// Expected by book/src/core/fundamental_types.md and reading_types.md: no diagnostic, only (7, 7, i8:7)
+// Observed, on stderr, then the value:
+//   arith error in file .. at line: 12, column: 37 "attempt to divide by zero"
+//   arith error in file .. at line: 13, column: 37 "attempt to calculate the remainder with a divisor of zero"
+//   arith error in file .. at line: 14, column: 35 "attempt to divide with overflow"
+//   (7, 7, i8:7)
+// The same three lines appear with --no-fusion.
+
+let f = |a: i64, b: i64| #[native] (a / b);
+let g = |a: i64, b: i64| #[native] (a % b);
+let h = |a: i8, b: i8| #[native] (a / b);
+let r = (any(f(1, 0), 7), any(g(1, 0), 7), any(h(i8:-128, i8:-1), i8:7));
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+r

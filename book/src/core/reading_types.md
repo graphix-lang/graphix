@@ -319,6 +319,14 @@ over a type holding two numeric types, `[i64, f64]` or `Number`, even
 would not say what it is. A call of `f` with two `[i64, f64]` values is
 refused the same way, where it is called.
 
+<!-- CR claude for claude: [doc-drift/medium] This paragraph says any two numbers order
+"by their value whatever their types", and polymorphism.md and the graphix-lang skill
+say the same. Two numbers of different types that are equal in value order by their type
+instead: with `n: i64 = 100` and `limit: f64 = 100.0`, `n < limit` is true and `n >=
+limit` is false. The tie rule is ruled and keeps the order total, but no user document
+states it, so a threshold test written from this text is silently wrong at the boundary.
+State the rule in all three places, with the advice to cast one side. probe:
+design/review-2026-12-26/repro/f-abi-mixed-number-tie.gx (f-abi-02) -->
 A comparison takes two operands where one's type holds the other's.
 `x == 3` over `x: [i64, null]` and `` v == `Red `` over `` v: [`Green,
 `Red] `` check, and so do two values of one union type, of which values

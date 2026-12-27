@@ -1,0 +1,16 @@
+// "graphix --check" takes 18 s: a chain of conditional updates, no write back to what is read
+let mut b = false;
+b <- true;
+let s0 = {f0: null, f1: null, f2: null, f3: null, f4: null, f5: null, f6: null, f7: null, f8: null, f9: null, f10: null};
+let s1 = select b { true => {s0 with f0: 0}, false => s0 };
+let s2 = select b { true => {s1 with f1: 1}, false => s1 };
+let s3 = select b { true => {s2 with f2: 2}, false => s2 };
+let s4 = select b { true => {s3 with f3: 3}, false => s3 };
+let s5 = select b { true => {s4 with f4: 4}, false => s4 };
+let s6 = select b { true => {s5 with f5: 5}, false => s5 };
+let s7 = select b { true => {s6 with f6: 6}, false => s6 };
+let s8 = select b { true => {s7 with f7: 7}, false => s7 };
+let s9 = select b { true => {s8 with f8: 8}, false => s8 };
+let s10 = select b { true => {s9 with f9: 9}, false => s9 };
+let s11 = select b { true => {s10 with f10: 10}, false => s10 };
+s11

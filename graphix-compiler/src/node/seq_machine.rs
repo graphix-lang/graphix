@@ -222,6 +222,24 @@ impl SeqMachine {
             Some(None) => *running = false,
             // a run starts a cycle after the trigger that started it
             Some(Some(_)) if !mem::replace(running, true) => {
+                // CR claude for claude: [bug/high] This does not drop an old event when
+                // the seq is started by a step of another seq, nested or through a
+                // function the step calls. The outer step's catch-up (`wake::inject`,
+                // or the call's fresh frame) delivers the standing value of the awaited
+                // variable as a fire in this run's trigger cycle, and
+                // `TrackedFires::observe_except` stamps it `fired_at` this cycle, so it
+                // survives. The `await` then completes at once on an event from before
+                // the run: a helper `|n: i64| seq n { req <- n; let r = await(reply); r
+                // }` called three times from a seq returns each time the reply to the
+                // request before it, while the same statements inline are right. A
+                // catch-up delivery must not count as a fire of this cycle for an
+                // awaited input: stamp it with the cycle of the real write, or skip
+                // injected deliveries for the awaited set. Pin the nested and the
+                // called form, and add both to the fuzzer's await twin. probe:
+                // design/review-2026-12-26/repro/x-engine-seq-errors-await-in-called-seq-takes-old-event.gx
+                // Also reported as (x-on-fresh-01) with
+                // x-on-fresh-await-nested-takes-prerun-event.gx.
+                // (x-engine-seq-errors-02)
                 tracked.forget_before(ctx, awaits, ctx.rt.last_program_cycle())
             }
             _ => (),

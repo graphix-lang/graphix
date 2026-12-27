@@ -1,0 +1,41 @@
+// Title: whether a type a dynamic module's sig declares has a Cast impl is
+//   answered by what happens to be loaded
+// Command: timeout -s KILL 5 graphix --no-cache t-env-b-undeclared-core-impl-by-load-order.gx
+// `d`'s sig declares the type C and no impl of it. `b` and `c` are the same
+// text, `b` loaded before `d` and `c` after it.
+// Expected: one verdict for one text, as for a trait of the sig's own (`t`,
+//   the control: "type mismatch T does not contain C" before and after).
+// Observed:
+//   b [error:`DynamicLoadError("... C has no Cast implementation ...: it is a Rust type, ...")]
+//   c [null]
+//   5 {"C":50} .. 7 {"C":70}
+//   then `d` reloads without the impl and c::w, accepted by its check, fails:
+//   ignored error ... JsonError("C has no Cast implementation")
+let mut ep = 0;
+ep <- select ep { n if n < 12 => n + 1, _ => never() };
+let sd = mod d dynamic {
+  sig { use core; type C; trait T { val m: fn(self) -> i64 }; val mk: fn(x: i64) -> C };
+  source select ep {
+    3 => ep ~ r#"type C = Abstract<i64>; impl Cast for C { let to_value = |c: C| c.0 * 10 }; impl T for C { let m = |c| c.0 }; let mk = |x| C(x)"#,
+    8 => ep ~ r#"type C = Abstract<i64>; let mk = |x| C(x)"#,
+    _ => never()
+  }
+};
+let text = "let w = |x| json::write_str(d::mk(x))$";
+let sb = mod b dynamic {
+  sig { use core; use json; use super::d; val w: fn(x: i64) -> string };
+  source select ep { 1 => ep ~ text, _ => never() }
+};
+let sc = mod c dynamic {
+  sig { use core; use json; use super::d; val w: fn(x: i64) -> string };
+  source select ep { 5 => ep ~ text, _ => never() }
+};
+let st = mod t dynamic {
+  sig { use core; use super::d; val w: fn(x: i64) -> i64 };
+  source select ep { 1 | 5 => ep ~ "let w = |x| d::T::m(d::mk(x))", _ => never() }
+};
+println("b [sb]");
+println("c [sc]");
+println("t [st]");
+println("[ep] [c::w(ep)]");
+0

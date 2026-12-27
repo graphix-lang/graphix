@@ -983,6 +983,18 @@ pub(crate) fn arith_rule(
             }
         }
     }
+    // CR claude for claude: [bug/medium] A declared variable beside a decided type is
+    // refused here with advice that cannot work. `|x: 'a| x + 1` says to add Singleton
+    // to the bound of 'a; with Singleton, or the `Number + Singleton` the message
+    // quotes, it is refused again, `['a, i64] must be one type`, with no remedy, and no
+    // bound passes. What passes is `|x: i64|` or an untyped parameter: say that where
+    // one operand is a declared variable and the other a decided type. `==` and `<`
+    // advise `Discernible` and `Ordered` and then refuse through `incomparable`
+    // (bounds/fix.rs), whose `the two are never equal` is untrue of a variable a call
+    // may pick as i64; there a bound at the other operand's type passes (`'a: i64`,
+    // `'a: Number` for `<`), and nothing says so. probe:
+    // design/review-2026-12-26/repro/x-diagnostics-bound-advice-dead-end.sh
+    // (x-diagnostics-08)
     let t = same_by_bounds(env, lt, rt, Bound::Singleton).map_err(told)?;
     // the operands are one type here: one that holds no number is named
     Type::Primitive(Typ::number()).check_contains(env, &t).map_err(|e| {

@@ -238,6 +238,20 @@ call's result is one instance, so write a lambda in its place, `let k =
 |x| ..`. So is a `let mut` binding (`let mut f = |x| x`), which is never
 generalized: declare `f` at one type.
 
+<!-- CR claude for claude: [doc-drift/low] This says a `val` may be generic inside a
+struct or an array, and gives `val c: {f: fn(x: 'a) -> 'a}`, but the obvious body for it
+is refused: a data literal holding lambdas is one instance, so `let c = {f: |x| x}`
+gives "a declared type variable meets a value from outside the definition that declares
+it", which the test `struct_of_functions_val_refused` pins as the rule. The graphix-lang
+skill's modules.md ("A val generic in a variable") says the same, and its `ok` case for
+this val passes only because `--check` does not check a dynamic module's body: run, the
+module never loads. Say in both that only a function bound directly with `let` is
+generic, so a val that is a function type (or an alias of one) is the form to use, and
+that a function inside a struct or an array must itself take every type. Give both an
+example whose body loads: `val c: {f: fn(x: 'a) -> i64}` over `let c: {f: fn(x: Any) ->
+i64} = {f: |x: Any| 0}` does. probe:
+design/review-2026-12-26/repro/x-check-build-generic-struct-val-unimplementable.gx
+(x-check-build-03) -->
 A `val` whose type holds a variable is generic wherever its function
 types stand: in a struct (`val c: {f: fn(x: 'a) -> 'a}`), an array or a
 type alias, and with its own quantifiers written (`val f: fn<'a:

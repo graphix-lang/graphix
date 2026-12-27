@@ -1,0 +1,32 @@
+// A struct literal and a functional update evaluate their fields in the order
+// of the fields' names, not the order they are written in; a call's labeled
+// arguments, a map literal and a tuple run in written order.
+//
+// run: graphix --no-cache c-data-cost-struct-field-order.gx   (same with --no-fusion)
+// expected: every line reads [z.., a..]: raises, writes and prints in text order
+//   call:   ["z rem", "a div"]
+//   struct: ["z rem", "a div"]
+//   with:   ["z rem", "a div"]
+//   writes: tuple last=second, struct last=second
+// observed: the struct lines are reversed
+//   call:   ["z rem", "a div"]
+//   struct: ["a div", "z rem"]
+//   with:   ["a div", "z rem"]
+//   writes: tuple last=second, struct last=first
+let n = 1;
+let name = |e: string| select e { s if str::contains(#part: "remainder", s) => "z rem", _ => "a div" };
+let mut c = []; let mut s = []; let mut w = [];
+let f = |#a: i64, #z: i64| a + z;
+let rc = { catch(e) c <- e ~ array::push(c, name("[e]")); f(#z: (n %? 0)?, #a: (n /? 0)?) };
+let rs = { catch(e) s <- e ~ array::push(s, name("[e]")); {z: (n %? 0)?, a: (n /? 0)?} };
+let base = {z: 0, a: 0};
+let rw = { catch(e) w <- e ~ array::push(w, name("[e]")); {base with z: (n %? 0)?, a: (n /? 0)?} };
+let mut xt = "none"; let mut xs = "none";
+let wt = ({ xt <- n ~ "first"; 1 }, { xt <- n ~ "second"; 2 });
+let ws = {z: { xs <- n ~ "first"; 1 }, a: { xs <- n ~ "second"; 2 }};
+let done = sys::time::after_idle(duration:100.ms, 0);
+println("call:   [done ~ c]");
+println("struct: [done ~ s]");
+println("with:   [done ~ w]");
+println("writes: tuple last=[done ~ xt], struct last=[done ~ xs]");
+sys::exit(sys::time::after_idle(duration:200.ms, 0))

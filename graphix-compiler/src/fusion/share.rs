@@ -498,6 +498,21 @@ impl SlotShare {
         SlotShare { table, base }
     }
 
+    // CR claude for claude: [perf/low] Every collection call nested in one callback
+    // shares one `Table` in memory, but this writes the whole table at each of them,
+    // and `image_decode` builds a table and a set of kernel entries for each. So k
+    // nested calls that do not fuse cost k*k entries: the same body as a map callback
+    // instead of a plain function takes the image's instance heap from 252 KB to 9.4 MB
+    // at k=400 and from 509 KB to 37 MB at k=800, and the warm run from 114 to 358 ms
+    // and from 146 to 689 ms (debug build). Up to about k=50 the start is no slower,
+    // only the image larger. Write the table as a shared object keyed by its Arc, as
+    // `body_share_encode` does for `BodyShare`, and keep only the reference and `base`
+    // here. Unlike a `BodyShare`, a decoded table holds kernels waiting in
+    // `Jit::restored`: when `CallSite::materialize` fails it forgets them
+    // (`forget_restored_since`), so a table decoded in that attempt must leave the
+    // decoder's store too, or a later site takes kernels that were never installed.
+    // Probe: design/review-2026-12-26/repro/c-image-slot-table-quadratic.py
+    // (c-image-02)
     pub(crate) fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
         let entries =
             self.table.get().expect("prototype walk fills its share table before encode");

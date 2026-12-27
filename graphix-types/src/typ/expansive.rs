@@ -643,6 +643,20 @@ fn cyclic_param_bound(env: &Env, def: &DefRef) -> Option<Result<ArcStr, ()>> {
 }
 
 pub(crate) fn expansive(env: &Env, def: &DefRef) -> Expansive {
+    // CR claude for claude: [bug/medium] `regular` may have been set by the walk of
+    // another definition that applies this one, and that walk judges growth alone.
+    // Returning here then skips `cyclic_param_bound`, so whether a typedef that reaches
+    // itself through a parameter's bound is refused depends on the order its block
+    // declares the types in. ``type D<'a, 'b: P<i64>> = `X('a, 'b); type P<'p> = [i64,
+    // `C(D<'p, i64>)];`` is accepted, and the same two declarations swapped are refused
+    // with "names itself in the bound of 'b", though a list's declarations are in force
+    // throughout it. Judging the bound before this shortcut is not enough.
+    // `Env::check_typedef_guard` (env/typedefs.rs) reads the same mark, and
+    // `recheck_pending_typedefs` (graphix-compiler/src/input.rs) then forgets the
+    // deferred definition without calling this function again. Give the bound's verdict
+    // a mark of its own that only the definition's own walk sets, read it in both
+    // places, and pin every order. probe:
+    // design/review-2026-12-26/repro/t-typ-mod-cyclic-bound-order.sh (t-typ-mod-03)
     if def.params().is_empty() || def.regular.get().is_some() {
         return Expansive::Regular;
     }

@@ -1,0 +1,11 @@
+// design/catch.md: a `?` over a generic Result does not re-raise a chain with its history
+// Run: timeout -s KILL 30 /home/eric/tmp/review-2026-12-26/bin/graphix --no-cache c-error-op-catch-doc-chain.gx
+// Expected by design/catch.md ("The rule"): "extended", the chain of the first raise being the new link's cause.
+// Observed (as design/tvar_constraints.md, book/src/core/error.md and the pin
+//   generic_reraise_over_opaque_var_wraps_chain say): "wrapped", with the whole first chain as the error.
+let must = |r: Result<i64, 'e>| -> i64 r?;
+let mut first: Error<ErrChain<`Zero>> = never();
+{ catch(e) first <- e; error(`Zero)? };
+let r: [i64, Error<ErrChain<`Zero>>] = first;
+{ catch(e) println("[select e.0.cause { null => "wrapped", c => "extended" }] [e.0.error]"); must(r) };
+sys::exit(sys::time::after_idle(duration:300.ms, 0))

@@ -1,0 +1,11 @@
+// design/traits.md describes calls that omit a trait method's labeled default;
+// the check refuses the declaration.
+//
+// Command:
+//   timeout -s KILL 30 graphix --no-cache --check t-fntyp-trait-default-label.gx; echo $?
+// Expected by the doc: a call may leave out #d, judged against the impl's default
+// Observed: exit 1, "trait method cb cannot have defaulted label ?#d: trait methods do
+//   not support defaulted labels (use a required label `#d`)"
+trait T { val cb: fn(?#d: i64, self, x: i64) -> i64 };
+impl T for i64 { let cb = |#d = 1, s, x| x + d };
+T::cb(3, 4)

@@ -1,0 +1,27 @@
+// Two values of one abstract type at one instantiation compare unequal, and
+// a map keyed by one does not find the other, when a union in the
+// instantiation is written with named members the same union written out
+// merges (two structs or variants that differ in one field).
+//
+// timeout -s KILL 15 graphix --no-cache t-typ-mod-regular-key-unmerged-union.gx
+// (the same with --no-fusion)
+//
+// expected: (true, true, "found", true)
+//   the check assigns named to written's type and back, so the two are one type
+// observed: (false, false, "missing", false)
+type Box<'a> = Abstract<'a>;
+type P = {a: f64, b: bool};
+type Q = {a: bool, b: bool};
+type A1 = `A(i64);
+type A2 = `A(string);
+let p: P = {a: 1.0, b: true};
+let named: Box<[P, Q]> = Box(p);
+let written: Box<[{a: f64, b: bool}, {a: bool, b: bool}]> = Box(p);
+let same: Box<[P, Q]> = written;
+let back: Box<[{a: f64, b: bool}, {a: bool, b: bool}]> = named;
+let m = {written => "found"};
+let v: Box<[A1, A2]> = Box(`A(1));
+let v2: Box<[`A(i64), `A(string)]> = Box(`A(1));
+let r = (named == written, same == named, select m{back} { error as _ => "missing", s => s }, v == v2);
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+r

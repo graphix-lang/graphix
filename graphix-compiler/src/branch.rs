@@ -490,6 +490,23 @@ fn add_reader_delta(map: &mut ReaderDeltas, key: BindId, r: Reader, delta: i32) 
     }
 }
 
+// CR claude for claude: [perf/medium] In a fork, `RtView::each_reader` copies all of
+// the root's readers through this linear search, so one delivery to a variable with R
+// readers costs on the order of R squared comparisons and R `Reader` clones, even when
+// no branch changed that variable's readers. At the root the same visit is linear. A
+// binding made in a forked call and read by every slot of a stateful `array::map` has
+// one reader per slot: at 40000 slots the default mode took 13 s against 6.5 s with
+// GRAPHIX_PAR=off, and with GRAPHIX_PAR=force on one thread doubling the slots from
+// 20000 multiplied the time by 3.3. When the slots read no such binding, the default
+// mode took 3.4 s against 5.7 s and doubling was linear. When no fork in the chain
+// holds a delta for the variable, `each_reader` can call the root's `readers` directly;
+// otherwise it need only look up the readers that have one. `add_reader_delta` searches
+// the same way, so slots registering inside a branch cost the square as well (about 1 s
+// over the control for the first cycle at 20000 slots, 3.4 s at 40000, forced on one
+// thread), and `migrate_left_alias` uses both. Holding the deltas in a table that
+// hashes past a few entries, as `Readers` in `GXRt` does, would fix those. Probe:
+// design/review-2026-12-26/repro/c-branch-fork-readers-quadratic.py Also reported as
+// (x-parallel-01) with x-parallel-reader-quadratic.sh. (c-branch-01)
 fn accumulate_reader_counts(
     out: &mut LPooled<Vec<(Reader, i32)>>,
     r: &Reader,

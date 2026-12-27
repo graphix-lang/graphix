@@ -1,0 +1,12 @@
+// Title: a seqq in a collection callback reads its captures live, not as they were queued
+// Command: timeout -s KILL 60 graphix-fuzz run design/review-2026-12-26/repro/c-analysis-seqq-opaque-capture-live.gx
+// Expected: each request keeps the `d` of its own trigger, as the same block outside the
+//   callback does: ([(0, 0)], (0, 0)) .. ([(5, 50)], (5, 50)). The block writes nothing.
+// Observed: the array's half is (0, 20), then (1, 50), (2, 50), (3, 50), (4, 50), (5, 50)
+//   in every mode, interpreter and JIT.
+let mut i = 0;
+i <- select i { x if x < 5 => x + 1, _ => never() };
+let a = array::map([i * 10], |d| seqq i { until true; (i, d) });
+let k = i * 10;
+let b = seqq i { until true; (i, k) };
+(a, b)

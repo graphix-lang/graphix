@@ -1,0 +1,30 @@
+// A step's call hangs when its callee calls a function value from a select arm or a guard
+//
+// command:  timeout -s KILL 30 graphix --no-cache c-callsite-step-dynamic-callee-in-arm.gx
+//           (the same with --no-fusion)
+// expected: every line prints at each of the three runs: `path` stands, and a call a step issues
+//           reads what it captures as delivered
+// observed: "arm, function value" and "guard, function value" never print, at any run. The arm is
+//           taken in the update that issues the call, and `load_dyn` is `load` chosen at run time.
+let mut run = 0;
+run <- sys::time::timer(duration:100.ms, 2) ~ run + 1;
+let mode: [`Local, `Off] = `Local;
+let path = "/etc/hostname";
+let load = |_: i64| -> bool !is_err(sys::fs::read_all(path));
+let load_dyn = select mode { `Local => load, `Off => |_: i64| -> bool false };
+let direct = |f: fn(i64) -> bool, u: i64| -> bool f(u);
+let in_arm = |f: fn(i64) -> bool, u: i64| -> bool select u { n if n >= 0 => f(n), _ => false };
+let in_guard = |f: fn(i64) -> bool, u: i64| -> bool select u { n if f(n) => true, _ => false };
+let a = seq run { let r = direct(load, run); r };
+let b = seq run { let r = direct(load_dyn, run); r };
+let c = seq run { let r = in_arm(load, run); r };
+let d = seq run { let r = in_arm(load_dyn, run); r };
+let e = seq run { let r = in_guard(load, run); r };
+let f = seq run { let r = in_guard(load_dyn, run); r };
+println("run [a ~ run] body, static: [a]");
+println("run [b ~ run] body, function value: [b]");
+println("run [c ~ run] arm, static: [c]");
+println("run [d ~ run] arm, function value: [d]");
+println("run [e ~ run] guard, static: [e]");
+println("run [f ~ run] guard, function value: [f]");
+sys::exit(sys::time::after_idle(duration:500.ms, run) ~ 0)

@@ -395,6 +395,27 @@ impl CompileCtx {
                 depth += 1;
             }
         }
+        // CR claude for claude: [bug/high] `total` counts every instance of one source
+        // function built under its outermost active frame, finished siblings included
+        // and through every function called on the way: `Resolving::push` adds to an
+        // atomic the frames share and nothing subtracts. So a helper that wraps a
+        // computation which uses the same helper reaches `MAX_REENTRY_TOTAL` with no
+        // recursion and a nesting of two (c-ctx-reentry-small.gx: seven lines, 33
+        // instances), and its later call sites are left dynamic. The statements of a
+        // body elaborate in parallel tasks that share the counter, so near the cap the
+        // verdict depends on core count and schedule: c-ctx-reentry-total.gx under
+        // `#[native]` was accepted in about half the runs on 32 threads and refused in
+        // every run on 1, 2 or 4 cores. The refusal gives the false reason that the
+        // function is a run-time value; without `#[native]` the calls silently lose
+        // fusion. Decide the cap from the active chain alone, so neither siblings nor
+        // scheduling can move it. The depth cap by itself does not bound a branching
+        // recursion (pins soak-dec14a/08 and soak-dec16a/05), so that case needs a
+        // bound of its own, such as a budget each frame hands down before any fork. Say
+        // in the `#[native]` report that the cap left the call dynamic, and document it
+        // in design/architecture.md, which names only the depth cap. probe:
+        // design/review-2026-12-26/repro/c-ctx-reentry-small.gx and
+        // c-ctx-reentry-total.gx Also reported as (x-recursion-01) with
+        // x-recursion-reentry-cap-loses-state.gx. (c-ctx-01)
         if depth >= MAX_REENTRY_DEPTH || total >= MAX_REENTRY_TOTAL {
             ResolvingMatch::DepthCap
         } else {
@@ -1438,6 +1459,21 @@ impl<'a> ExecCtx<'a> {
         Value::Array(ValArray::from_iter(target))
     }
 
+    // CR claude for claude: [perf/low] `==` and `!=` over collections of place
+    // references cost the square of the number of references. Each place cell found is
+    // deduplicated by `!out.contains(&cell)` on a SmallVec (here and in the hooks path
+    // below), and `TargetWatch::sync` (node/op.rs) then compares the watched set with
+    // the new one by a scan per cell, at every fire, even when the set has not changed.
+    // In a debug build, comparing two arrays of 32000 `&a[i]` takes about 0.4 s a cycle
+    // and doubling N makes the run 3.6 times as long; `uniq` over the same references,
+    // which resolves them the same way but collects no cells, grows linearly (0.9 s
+    // against 9 s for 20 cycles). It takes thousands of references to notice: at 1000
+    // the extra cost is about 0.5 ms a cycle. `BindId` is `Ord`, so push every cell
+    // without testing, then sort and dedup once in `sync` and keep `watched` sorted:
+    // the same-set test is then a walk of two sorted slices and each membership test a
+    // binary search, and the usual one or two cells stay inline in the SmallVec, which
+    // a map would give up. Nothing depends on the order of the cells. probe:
+    // design/review-2026-12-26/repro/x-refs-eq-place-refs-quadratic.py (x-refs-01)
     fn ref_targets_with(
         &mut self,
         t: &Type,
@@ -1724,6 +1760,34 @@ impl<'a> ExecCtx<'a> {
         let prev_head = self.active_call.0;
         let prev_dyn = prev_head.map_or(0, |p| unsafe { (*p.0).dyn_count });
         let dyn_count = prev_dyn + u32::from(dynamic);
+        // CR claude for claude: [bug/high] This takes a nested use of one higher-order
+        // function for recursion. The test is that the callee's lambda is already
+        // active and some call between is dynamic. A collection's callback call is
+        // dynamic, so every `array::map` below an `array::map` callback is marked, and
+        // `CallSite::sleep` then deletes its callee when its arm is deselected.
+        // `array::map([1], |i| select open { true => array::map([1, 2], |j|
+        // count(clk)), false => [] })` starts its counts over at every wake, in both
+        // engines. The same select outside the outer map keeps them, and so does an
+        // inner `list::map`. A view called through a struct field in a map callback
+        // resets in the node-walk and not in the JIT. Sleep is pause, and nothing here
+        // is a recursion depth. The rule in `recursive_activations.md` ("re-enters a
+        // lambda across at least one non-static call site") has the same fault and
+        // changes with the code. The test must tell a function that reaches itself from
+        // one that is handed another use of itself as an argument. Keying on the
+        // written call site together with its callee is closer, but not enough alone.
+        // With `let wrap = |show, body| panel(show, body)`, a `wrap` nested in a `wrap`
+        // through a function value enters the `panel` site twice with the same callee
+        // and is no recursion, so look at the dynamic call sites, whose callees differ
+        // there. A mutual recursion through a variable that goes one turn deep (`a`
+        // calls `b` calls `a(0)`) repeats no site, yet its depths must still be
+        // deleted: driven by 2, 0, 2 it answers 2, 0, 3 today. Pin both beside the
+        // `rec_*_shrink_*` pins, with a nested map in an arm and a view called through
+        // a field. probe:
+        // design/review-2026-12-26/repro/x-sleep-wake-nested-map-loses-state.gx (also
+        // x-sleep-wake-dynamic-nested-hof.gx for the divergence and
+        // x-sleep-wake-dynamic-nested-panel.gx for a user's function). Also reported as
+        // (x-node-contract-01) with x-node-contract-nested-map-arm-deleted.gx.
+        // (x-sleep-wake-01)
         if dyn_count > 0
             && let Some(target) = self.call_index.get(lambda)
             && dyn_count > unsafe { (*target.0).dyn_count }

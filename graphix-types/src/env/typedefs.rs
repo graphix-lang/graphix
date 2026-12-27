@@ -852,6 +852,19 @@ impl Env {
     pub fn abstract_rep(&self, id: AbstractId, from: &ModPath) -> Option<&AbstractRep> {
         let r = self.abstract_reps.get(&id)?;
         let declares = |t: &Type| matches!(t, Type::Abstract { id: d, .. } if *d == id);
+        // CR claude for claude: [bug/medium] A child module cannot construct, read or
+        // match an abstract type its parent module (or the script) declares: `use
+        // super::T; T(2)` in a submodule is refused with "the definition of T is not
+        // visible here". chain_levels stops at the root of the module enclosing `from`,
+        // so only the declaring module itself passes. The privacy rule in
+        // design/module_system.md and the book gives a private item to the defining
+        // module and its descendants, for values and types alike, and the child does
+        // read the parent's private values and struct types. Apply this test at every
+        // ancestor scope of `from`, past module roots, which still keeps sibling blocks
+        // out. Pin a child of a module with an interface and a child of a script, and
+        // decide explicitly whether a dynamic module's body stays refused. probe:
+        // design/review-2026-12-26/repro/c-module-child-cannot-construct-parent-abstract.sh
+        // (c-module-01)
         let visible = r.public
             || chain_levels(from).any(|scope| {
                 match self

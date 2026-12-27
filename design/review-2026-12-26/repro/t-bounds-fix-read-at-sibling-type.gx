@@ -1,0 +1,16 @@
+// A typed read passed for a generic parameter is read at the type of the call's
+// other argument, not at the type the call's annotated result asks for.
+//
+// Run:      timeout -s KILL 5 graphix --no-cache t-bounds-fix-read-at-sibling-type.gx
+// Expected: ([{n: "a", tag: null}, {n: "b", tag: "x"}], [0, 1.5]): `rows` and
+//           `nums` are annotated, and `[{..}, json::read(s)$]`, an array literal
+//           in place of the push, reads both so.
+// Observed: nothing is printed: the read of `rows` is made at {n: string, tag: null},
+//           the type of the row beside it, and fails ("ignored error .. tag: can't
+//           cast "x" to null"). With `nums` as the last line it prints [0, 1].
+//           The same with --no-fusion; graphix-fuzz check says AGREE.
+type Row = {n: string, tag: [string, null]};
+let s = """{"n": "b", "tag": "x"}""";
+let rows: Array<Row> = array::push([{n: "a", tag: null}], json::read(s)$);
+let nums: Array<[i64, f64]> = array::push([0], str::parse("1.5")$);
+(rows, nums)

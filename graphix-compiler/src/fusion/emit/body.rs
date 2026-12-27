@@ -911,6 +911,13 @@ impl<'a, 'f, 'c> BodyCx<'a, 'f, 'c> {
     /// recipe the body's record keeps for a loader.
     pub(crate) fn const_ptr(&mut self, recipe: KernelConst) -> Result<ClifValue> {
         let mut consts = self.ctx.consts.borrow_mut();
+        // CR claude for claude: [perf/low] Each use of a constant scans every constant
+        // the body has interned, so emitting a body is quadratic in its distinct
+        // constants. An array literal of 50,000 distinct strings spends 2.7 s here and
+        // one of 100,000 spends 11 s (debug build), where the same literal of one
+        // repeated string is linear. Keep a hash index over the recipes beside the list
+        // and look the recipe up in that. probe:
+        // design/review-2026-12-26/repro/f-jit-const-intern-quadratic.py (f-jit-03)
         let gv = match consts.iter().find(|c| c.recipe.same_as(&recipe)) {
             Some(c) => c.gv,
             None => {

@@ -1,0 +1,8 @@
+// design/unified_value_abi.md says varint arithmetic keeps its operator in the node-walk; it fuses.
+// Run:  timeout -s KILL 60 graphix --no-cache --expand f-helpers-value-arith-fuses.gx; echo $?
+// Expected by the doc: `#[native]` refuses the v64 addition ("did not fully fuse to native code").
+// Observed: exit 0, no refusal; `graphix-fuzz check` prints AGREE with fused=3.
+let f = |x: v64, y: decimal| #[native] (x + v64:1, y * y);
+let mut n = v64:0;
+n <- select n { k if k < v64:3 => k + v64:1, _ => never() };
+f(n, decimal:1.5)

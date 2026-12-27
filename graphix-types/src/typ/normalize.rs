@@ -806,6 +806,22 @@ impl Type {
                 if differing.is_some() {
                     return None;
                 }
+                // CR claude for claude: [perf/medium] This merges the first differing
+                // part in full before the later parts are compared, and the work is
+                // thrown away when a second part differs too. Fusion reaches it with
+                // expanded recursive types: `composite_member` freezes each member a
+                // pattern may pass and `one_form` unions their parts again at every
+                // pattern level, so the build is exponential in the pattern's depth.
+                // For two mutually recursive unions of `{arg, op}` structs, a partial
+                // struct pattern three levels deep builds in 1.6 to 2 s and four levels
+                // deep in 75 to 90 s (debug binary); with --no-fusion, or with the
+                // fields renamed so the tag sorts first, it takes 0.15 s. Compare the
+                // parts with `flat_eq` first, stop at the second that differs, and
+                // merge only when exactly one does: the result is the same. (`one_form`
+                // could also union the parts as the named types they are and freeze
+                // once, but with the tag first the build is fast without that.) probe:
+                // design/review-2026-12-26/repro/c-pattern-nested-struct-build-time.gx
+                // (c-pattern-01)
                 differing = Some((i, a.merge(b, cx, collapsing)?));
             }
             Some(differing)

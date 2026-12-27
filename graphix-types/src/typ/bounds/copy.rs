@@ -564,6 +564,27 @@ impl Solving {
         // what the definition left to its instances, each once
         let mut done: SmallVec<[Left; 4]> = SmallVec::new();
         let mut done_schemes: LPooled<AHashSet<(SchemeGraphId, u32)>> = LPooled::take();
+        // CR claude for claude: [bug/medium] Copying a function's scheme also runs the
+        // checks left by a generic helper defined inside it, with the helper's
+        // parameter fed by nothing. A comparison or a waiting select in the helper that
+        // also reads the outer function's declared variable is left on that variable
+        // too, so each call of the outer function follows it here, copies the helper's
+        // own quantified cells and judges them empty. `let f = 'a: Discernible |x: 'a,
+        // y: 'a| { let g = |p| [p, null] == [x]; g(y) }; f("k", "k")` is refused at the
+        // call, "cannot compare Array<null> with Array<string>", even if `g` is never
+        // called; it passes with `|x, y|` or with the comparison written in place of
+        // `g`. A helper that selects on `(x, p)` passes the check and fails the build:
+        // `let f = |x: 'a, l: Array<i64>| { let g = |p| select (x, p) { (_, 1) => 1,
+        // (_, n) => n }; array::map(l, g) }; f("k", [1, 2])` is refused, "an instance
+        // at fn(x: i64) -> i64 throws _ of a definition typed fn(p: _) -> i64", and
+        // where `g` is called by name a debug build panics in `audit_derive`.
+        // `GRAPHIX_BOUNDS_DEBUG=cells` shows the call of `f` fixing the helper's cells
+        // to `null` and `_`. A check should be left to the instances of the innermost
+        // scheme whose cells it reads: a use of `g` inside `f` leaves its own copy,
+        // with the parameter fed, for `f`'s instances to judge, so an instance of `f`
+        // needs neither `g`'s quantified cells nor `g`'s checks. probe:
+        // design/review-2026-12-26/repro/x-typecheck-generics-nested-helper-check-refuses.sh
+        // (x-typecheck-generics-02)
         while !self.copied.is_empty() || !self.copied_schemes.is_empty() {
             while let Some(v) = self.copied.pop() {
                 let left = v.peek(|c| c.solving.as_ref().map(|k| k.left.clone()));

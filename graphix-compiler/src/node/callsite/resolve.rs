@@ -100,6 +100,38 @@ fn record_deferred_tail_loops(due: analysis::TailLoops) {
     });
 }
 
+// CR claude for claude: [perf/low] `stack` stops a cycle, but nothing remembers a
+// definition already hashed. A callback that wraps the callback it was given makes
+// every call walk the whole chain again, so a continuation-passing recursion `sum(n -
+// 1, |x| k(x + n))` is quadratic at run time: 0.9 s at 1000 deep and 5.1 s at 3000
+// (debug build, --no-fusion), against 0.5 s at 3000 where the closure it makes does not
+// call k. A helper reached by many paths is also hashed once per path: passing a
+// function whose 36 helpers each use the two before it takes 5.7 s to build, against
+// 0.14 s when it is not passed. That half shows only where the callee never calls it,
+// since building its instance walks the same paths at a far higher cost each. Keep each
+// definition's fingerprint by LambdaId across calls (a memo for one walk does not help
+// the chain), storing only a result that met no back reference to a definition above it
+// on the stack, valid while what its captures resolve to stands, and dropped with the
+// definition. probe: design/review-2026-12-26/repro/x-stack-fingerprint-dag.sh
+// (x-stack-04)
+// CR claude for claude: [perf/high] This walks every function a definition captures,
+// transitively, for each function argument of each call site resolved, and keeps no
+// result, so a function is walked once for each path that reaches it. With helpers in
+// layers, two a layer and each calling both of the layer below, passing the top one to
+// a higher-order function takes 1.4 s to build at 22 layers, 5.2 s at 24 and 19 s at 26
+// (54 one-line functions, one call site, no recursion; debug build), against 0.3 s when
+// another function is passed. `--check` does not show it. A recursion that wraps its
+// function argument (`f(n - 1, |x| g(x) + 1)`) has a chain as long as its depth, walked
+// at each bind with a linear search of `stack` at each link: 5.2 s at depth 4000 and
+// 27.9 s at 8000, against 0.6 s and 0.8 s when the closure captures no function. Keep
+// each finished definition's fingerprint: within one walk that ends the exponential,
+// and across binds it makes the chain one link a bind. What is kept must not outlive a
+// capture's first write (`var_written`), and one taken inside a cycle depends on
+// `stack`. `BoundKey::of` lists the same chain at each bind with a linear `seen`, but
+// it cannot take this fingerprint as it is: it also compares each callee's enclosing
+// signatures, and names no binding for a run-time capture. probe:
+// design/review-2026-12-26/repro/x-recursion-fingerprint-exponential.py,
+// design/review-2026-12-26/repro/x-recursion-closure-chain-cubic.py (x-recursion-03)
 fn fn_def_fingerprint(
     def: &LambdaDef,
     ctx: &CompileCtx,
@@ -177,6 +209,16 @@ fn fill_omitted(args: &mut ArgMap, ftype: &FnType) -> Result<()> {
             bail!("unknown labeled argument {name}: the function is {ftype}")
         }
     }
+    // CR claude for claude: [bug/low] The refusals of this function print `{ftype}` as
+    // it is, so a result the check knows comes out as a generated variable: `let f =
+    // |x: i64| {a: x, b: "s"}; f(1, 2)` says `the function is fn(x: i64) -> '_1`, where
+    // a type mismatch over the same f prints `fn(x: i64) -> { a: i64, b: string }`.
+    // Print the function with its generated cells at their lower bounds
+    // (`bounds::at_lower_bound`), here and in the arity refusals of `Solving::call_at`.
+    // Not under `PrintFlag::DerefTVars`: that would turn a generic function's `'a` into
+    // `'a: unbound`. probe:
+    // design/review-2026-12-26/repro/x-diagnostics-arity-names-cell.sh
+    // (x-diagnostics-12)
     let required = ftype.args.iter().filter(|a| a.is_positional()).count();
     let provided = args.keys().filter(|k| matches!(k, ArgKey::Positional(_))).count();
     if provided < required {

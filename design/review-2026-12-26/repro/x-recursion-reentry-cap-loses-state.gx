@@ -1,0 +1,88 @@
+// A state variable goes back to its initial value when the page around it is hidden, once
+// one wrapper function is used more than about 32 times inside itself.
+//
+// Nothing here recurses and no function is a run-time value. `CompileCtx::resolving` counts
+// the uses of `visible` nested in the outer one and, past MAX_REENTRY_TOTAL (32), binds the
+// rest at run time; `with_active_call` then takes the re-entry of `visible` over such an
+// edge for a recursion, and the select that hides the page deletes the page's instance where
+// it should put it to sleep.
+//
+// command:  timeout -s KILL 10 graphix --no-cache x-recursion-reentry-cap-loses-state.gx
+//           timeout -s KILL 170 graphix-fuzz run x-recursion-reentry-cap-loses-state.gx
+// expected: 1 2 0 3 4 (`count` in a sleeping arm keeps its state), as f0..f30 alone give
+// observed: 1 2 0 1 2, in both engines.
+//           The count is checked (`load`) and taken (`fetch_add`) in separate steps by
+//           compile tasks that run in parallel, so between 32 uses and about 47 the same
+//           program answers either way from run to run: with f0..f41 or f0..f44 `graphix`
+//           printed both answers over three runs, and with f0..f31 `graphix-fuzz` did.
+{
+  let visible = |show: bool, body: fn() -> i64| -> i64 select show {
+    true => body(),
+    false => 0
+  };
+  let step = array::iter([0, 1, 2, 3, 4]);
+  let shown = select step { 2 => false, _ => true };
+  visible(shown, || {
+    let f0 = visible(true, || count(step));
+    let f1 = visible(true, || 1);
+    let f2 = visible(true, || 2);
+    let f3 = visible(true, || 3);
+    let f4 = visible(true, || 4);
+    let f5 = visible(true, || 5);
+    let f6 = visible(true, || 6);
+    let f7 = visible(true, || 7);
+    let f8 = visible(true, || 8);
+    let f9 = visible(true, || 9);
+    let f10 = visible(true, || 10);
+    let f11 = visible(true, || 11);
+    let f12 = visible(true, || 12);
+    let f13 = visible(true, || 13);
+    let f14 = visible(true, || 14);
+    let f15 = visible(true, || 15);
+    let f16 = visible(true, || 16);
+    let f17 = visible(true, || 17);
+    let f18 = visible(true, || 18);
+    let f19 = visible(true, || 19);
+    let f20 = visible(true, || 20);
+    let f21 = visible(true, || 21);
+    let f22 = visible(true, || 22);
+    let f23 = visible(true, || 23);
+    let f24 = visible(true, || 24);
+    let f25 = visible(true, || 25);
+    let f26 = visible(true, || 26);
+    let f27 = visible(true, || 27);
+    let f28 = visible(true, || 28);
+    let f29 = visible(true, || 29);
+    let f30 = visible(true, || 30);
+    let f31 = visible(true, || 31);
+    let f32 = visible(true, || 32);
+    let f33 = visible(true, || 33);
+    let f34 = visible(true, || 34);
+    let f35 = visible(true, || 35);
+    let f36 = visible(true, || 36);
+    let f37 = visible(true, || 37);
+    let f38 = visible(true, || 38);
+    let f39 = visible(true, || 39);
+    let f40 = visible(true, || 40);
+    let f41 = visible(true, || 41);
+    let f42 = visible(true, || 42);
+    let f43 = visible(true, || 43);
+    let f44 = visible(true, || 44);
+    let f45 = visible(true, || 45);
+    let f46 = visible(true, || 46);
+    let f47 = visible(true, || 47);
+    let f48 = visible(true, || 48);
+    let f49 = visible(true, || 49);
+    let f50 = visible(true, || 50);
+    let f51 = visible(true, || 51);
+    let f52 = visible(true, || 52);
+    let f53 = visible(true, || 53);
+    let f54 = visible(true, || 54);
+    let f55 = visible(true, || 55);
+    let f56 = visible(true, || 56);
+    let f57 = visible(true, || 57);
+    let f58 = visible(true, || 58);
+    let f59 = visible(true, || 59);
+    f0
+  })
+}

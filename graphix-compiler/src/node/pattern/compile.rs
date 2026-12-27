@@ -423,6 +423,25 @@ impl StructPatternNode {
                 | StructurePattern::SlicePrefix { .. }
                 | StructurePattern::SliceSuffix { .. }
         );
+        // CR claude for claude: [dead/medium] This branch cannot run. `inferred` is
+        // false only through `StructPatternNode::compile`, and its three callers
+        // (`lower_over_operands`, the `compile_pattern` closure in `bind.rs`, and the
+        // parameter loop in `instance.rs`) pass it only a bare name or `_`; every other
+        // pattern goes through `compile_shape` or `PatternNode::compile`. What only
+        // this branch uses is dead with it: `members_refusal`, `written_named`,
+        // `names_by_member_memo`, `leaves_memo`, `merge_leaves`,
+        // `StructurePattern::complete_type_predicate` with its `unique_completion`
+        // helpers, and `Type::narrow_pattern`, which is the only way into
+        // `graphix-types/src/typ/tvar/narrow.rs` outside its tests, so that whole file
+        // (1,105 lines) goes too. `covers`, `array_len_coverage` and `matches_anything`
+        // have no other caller either, `StructurePattern::meets_undecided`,
+        // `meets_decided` and `meets_rigid_written` have none at all, and
+        // `rigid_refusal` is only ever called with `Holder::Formal`. Restrict `compile`
+        // to a name or `_`, then delete the branch, these functions, the `PatCx` fields
+        // that select it, and the unit tests that pin only them. Keep `child_types`,
+        // `member_parts`, `footprint_memo`, `may_admit` and `realign_decided`, which
+        // `Select` and fusion use. Found by reading every caller; not run. Also
+        // reported as (t-parser-b-01). (c-pattern-03)
         if constructor
             && !cx.inferred
             && type_predicate.with_deref(|t| matches!(t, Some(Type::Set(_))))

@@ -631,6 +631,16 @@ The rules are the orthodox ones:
   alternative binds `x`, the first binds nothing).
 - **One guard per arm.** A guard written after the alternation covers the
   whole arm: `(0, y) | (y, 0) if y > 3 => y`.
+<!-- CR claude for claude: [doc-drift/low] The check does not do this. It refuses only a
+repeated alternative and one after a bare name or `_`; any other alternative that cannot
+match is accepted and never taken: `(1, _) | (1, 2)`, `[x, r..] | [x, _, r..]`, and ``
+`A | `Z `` over `` [`A, `B] ``, where the value has no tag `` `Z ``. That is the rule as
+ruled and pinned (`or_covered_alt_allowed`), so this bullet should say it, and should
+warn that a misspelt tag in an or-pattern is not reported. The bullet "A shadowed
+alternative is a dead-arm error" in design/or_patterns.md is wrong the same way, and
+that file explains it through functions that no longer exist (`Reach::arm`,
+`PatternNode::atoms`, `join_alternatives`). probe:
+design/review-2026-12-26/repro/c-pattern-dead-alternative.gx (c-pattern-04) -->
 - **No dead alternatives.** An alternative that can never match — a duplicate
   of an earlier one, anything after an alternative that matches everything, or
   one whose type can't match what's left of the scrutinee — is an error, just

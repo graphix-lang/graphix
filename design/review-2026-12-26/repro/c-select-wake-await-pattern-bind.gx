@@ -1,0 +1,28 @@
+// A seq in a select's arm loses events: `await(x)` on a pattern bind, and `await(b)` after a read of one
+//
+// command:  timeout -s KILL 30 graphix --no-cache c-select-wake-await-pattern-bind.gx
+//           (the same with --no-fusion)
+// expected: every line prints 10 (twice: the select emits again when `ev` fires 20). The event 10
+//           is made while `until` waits, after the run was started, and no step before the `await` reads it (design/seq_blocks.md, `await(e)`: "a fire while an
+//           earlier step of the run was under way is taken when the `await` is entered").
+// observed: name, copy and pair_name print 10; bind and pair_bind print 20: the event 10 is lost.
+//           bind awaits the arm's pattern bind, whose fires the machine does not track. pair_bind reads
+//           `x`, the half of the scrutinee `(a, b)` that is a; the read spends the fire of b too.
+let mut step = 0;
+step <- select step { n if n < 16 => n + 1, _ => never() };
+let a = 1;
+let mut ev = 0;
+ev <- select step { 5 => 10, 11 => 20, _ => never() };
+let ready = select step { n if n >= 8 => true, _ => false };
+let go = select step { 2 => 1, _ => never() };
+let name = select ev { _ => seq go { until live(ready); let v = await(ev); v } };
+let copy = select ev { x => { let y = x; seq go { until live(ready); let v = await(y); v } } };
+let bind = select ev { x => seq go { until live(ready); let v = await(x); v } };
+let pair_name = select (a, ev) { (_, _) => seq go { until live(ready); let k = a; let v = await(ev); v * k } };
+let pair_bind = select (a, ev) { (x, _) => seq go { until live(ready); let k = x; let v = await(ev); v * k } };
+println("name: [name]");
+println("copy: [copy]");
+println("bind: [bind]");
+println("pair_name: [pair_name]");
+println("pair_bind: [pair_bind]");
+sys::exit(sys::time::after_idle(duration:500.ms, step) ~ 0)

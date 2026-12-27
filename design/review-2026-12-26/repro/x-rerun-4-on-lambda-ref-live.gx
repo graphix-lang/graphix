@@ -1,0 +1,29 @@
+// Title: in an on block, a lambda's read through a reference it was handed, or
+//        aliased, is live: the block runs, and writes, between two events
+// Command: timeout -s KILL 10 graphix --no-cache x-rerun-4-on-lambda-ref-live.gx
+// Expected (design/on_blocks.md, "a lambda written in the block reads the
+//        event's values too, so nothing in the block moves between two
+//        events"): `k` fires once, as `v` is 30, so each of the three
+//        accumulators is written once, to 30, and the last line ends
+//        `30, 30, 30, writes (2, 2, 2)` (one write each, over the initial 0).
+// Observed (0ea245d8e, both engines): `param` (the callback's own argument)
+//        and `alias` (a let of the captured reference inside the lambda) are
+//        written at every later change of `v`, 40, 50, 60, 70, with no event;
+//        only `direct` (`*r` on the captured name) is taken at the event:
+//        (8, "param", 70, "alias", 70, "direct", 30, "writes", (6, 6, 2))
+let mut step = 0;
+step <- select step { n if n < 8 => n + 1, _ => never() };
+let mut k = never<i64>();
+k <- select step { 2 => step, _ => never() };
+let v = step * 10;
+let r = &v;
+let refs = [&v];
+let mut param = 0;
+let mut alias = 0;
+let mut direct = 0;
+on k { param <- array::fold(refs, 0, |acc, p| acc + *p) };
+on k { alias <- array::fold([1], 0, |acc, _| { let q = r; acc + *q }) };
+on k { direct <- array::fold([1], 0, |acc, _| acc + *r) };
+let writes = (count(param), count(alias), count(direct));
+dbg((step, "param", param, "alias", alias, "direct", direct, "writes", writes));
+sys::exit(select step { 8 => 0, _ => never() })

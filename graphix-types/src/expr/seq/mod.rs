@@ -249,6 +249,20 @@ fn lower_awaits(stmts: &[Expr]) -> Result<Arc<[Expr]>> {
             .at(a));
         }
         let once = apply_core(inner.pos, "once", [(None, inner.clone())]);
+        // CR claude for claude: [bug/high] `await(e)` loses an event that arrives
+        // before the await is entered if `e` is bottom again by then. The seq waits for
+        // a later event and takes that one instead, or waits forever if none comes.
+        // This holds for an event during an earlier step and for one in the trigger's
+        // own cycle. The fire tracker keeps a pending bit and no value: `deliver`
+        // clears the bit and injects what the variable holds, which is nothing. Picking
+        // events with ``select msg { `Reply(n) => n, _ => never() }`` makes such a
+        // stream. design/seq_blocks.md and the book say a reply that arrives before its
+        // `await` is not lost; every pin and the fuzzer's await twin use a stream that
+        // holds its last value. Fix: keep the awaited stream's last fired value with
+        // its pending bit and deliver that. probe:
+        // design/review-2026-12-26/repro/x-on-fresh-await-loses-bottoming-event.gx Also
+        // reported as (x-seq-sampling-05) with x-seq-sampling-await-bottomed-stream.gx.
+        // (x-on-fresh-02)
         let marked = ExprKind::SeqAwait(Arc::new(once)).to_expr(inner.pos);
         Ok(renewed(a, ExprKind::Live(Arc::new(marked))))
     };

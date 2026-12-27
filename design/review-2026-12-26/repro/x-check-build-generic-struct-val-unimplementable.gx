@@ -1,0 +1,16 @@
+// The docs' example of a `val` generic inside a struct has no implementation:
+// a data literal is monomorphic, so the module never loads.
+//
+// run:      timeout -s KILL 5 graphix --no-cache x-check-build-generic-struct-val-unimplementable.gx
+// expected: null (loaded), as ide/skills/graphix-lang/modules.md ("A val generic in
+//           a variable") and book/src/modules/interfaces.md say of this very val
+// observed: error:`DynamicLoadError(".. val c is declared { f: fn(x: 'a) -> 'a } but
+//           implemented ..: a declared type variable meets a value from outside
+//           the definition that declares it ..")
+//           `--check` accepts it, since the body is checked only as it loads; the
+//           same val and body as a static module are refused by the check.
+let st = mod m dynamic {
+  sig { val c: {f: fn(x: 'a) -> 'a} };
+  source "let c = {f: |x| x}"
+};
+st

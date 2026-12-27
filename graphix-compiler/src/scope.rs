@@ -280,6 +280,21 @@ impl ErrorHandler {
         }
     }
 
+    // CR claude for claude: [perf/low] Every raise under a seq visits every catch the
+    // seq's step runs. `polled_by` puts each nested `Catch` in its covering machine's
+    // `pollers`, and `raise` and `handled` both call this on the machine, which clones
+    // the whole list and visits each entry. A step that maps N elements through a
+    // function with a `catch` of its own does about 2N^2 visits when they all fail: 21
+    // s for 32000 elements in a debug build, against 6.6 s for the same map outside a
+    // seq and 7 s in the seq when 1 in 100 fails. It is small below a few thousand
+    // failures. The visits do nothing: a user `catch` (`action: None`) uses no state of
+    // the machine in `Catch::update`; only a `try`'s handler reads the machine's
+    // `aborted_in` and `abort_stamp`, and the program text fixes how many of those a
+    // machine has. Register a user catch with its own handler alone (`poll_from`, and
+    // `unpoll` in `delete`; both `Catch::compile` and `image_decode` register), and
+    // keep `polled_by` for a `try`. The machine's list then holds only its own catch,
+    // its `SeqGuard`s and its `try`s. probe:
+    // design/review-2026-12-26/repro/x-prune-raise-marks-every-catch.py (x-prune-01)
     pub(crate) fn mark_pollers(&self, ctx: &mut ExecCtx<'_>, wake: PollerWake) {
         let cycle = ctx.rt.cycle();
         let pollers: SmallVec<[Poller; 2]> = self.0.pollers.lock().clone();

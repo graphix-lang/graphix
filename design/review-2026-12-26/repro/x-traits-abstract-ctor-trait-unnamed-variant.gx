@@ -1,0 +1,16 @@
+// A constructor-trait call on a variant value whose type is not written by
+// name passes the check and is refused by the build
+// run: graphix --no-cache --check x-traits-abstract-ctor-trait-unnamed-variant.gx; echo $?
+//      graphix --no-cache --expand x-traits-abstract-ctor-trait-unnamed-variant.gx; echo $?
+//      graphix-fuzz check x-traits-abstract-ctor-trait-unnamed-variant.gx
+// expected: check and build agree (`Some("1"), or one refusal from both)
+// observed: --check exits 0; the build refuses with "cannot resolve Fun::fm:
+// `Some(i64) is not a type constructor (it has no last type parameter for Fun
+// to abstract over)"; graphix-fuzz prints DIVERGENCE, "the check accepted what
+// the build refused". With `let v: Opt<i64> = `Some(1); Fun::fm(v, ..)` both accept.
+trait Fun { val fm: fn(self<'a>, f: fn(x: 'a) -> 'b) -> self<'b> };
+type Opt<'a> = [`Some('a), `None];
+impl Fun for Opt<'_> {
+    let fm = |p, f| select p { `Some(x) => `Some(f(x)), `None => `None }
+};
+Fun::fm(`Some(1), |x| "[x]")

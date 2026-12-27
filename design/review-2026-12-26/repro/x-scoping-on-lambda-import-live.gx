@@ -1,0 +1,14 @@
+// A name a lambda in an `on` block imports with `use` is read live, not at the block's event.
+// Command: graphix --no-cache design/review-2026-12-26/repro/x-scoping-on-lambda-import-live.gx
+// Expected: both blocks answer once, at the event, with what `n` held then: (3, 3) and no more.
+//   `self::n` written in the lambda is sampled so.
+// Observed at 0ea245d8e: (3, 3), (3, 4), (3, 5), (3, 6): the second block's value follows `n` off
+//   its clock. In a `seq` step the same import reads `n` live too, where the plain name reads it as
+//   it stood at the step's entry.
+let clk = sys::time::timer(duration:20.ms, 6);
+let mut n = 0;
+n <- clk ~ n + 1;
+let ev = select n { 3 => n, _ => never() };
+let plain = on ev { let f = |z| n + z; f(0) };
+let imported = on ev { let f = |z| { use self::n; let q = 0; n + z + q }; f(0) };
+(plain, imported)

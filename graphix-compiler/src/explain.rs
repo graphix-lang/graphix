@@ -12,6 +12,19 @@ use nohash::{IntMap, IntSet};
 use triomphe::Arc;
 
 /// The calls one account follows into before it stops.
+// CR claude for claude: [bug/medium] This bounds the calls an account follows, but a
+// select, seq, sample or `$` between them nests the answer too and is not counted. Each
+// part is two JSON levels in proto::Reason, and the client's serde_json refuses a line
+// nested past 128, so `why` on a binding computed by `let rec f = |n| select uniq(n) {
+// 0 => never(), n => 1 + f(n - 1) }` works at f(29), and at f(30) the client ends with
+// "recursion limit exceeded at line 1 column 4451", leaving the commands after it
+// unanswered. The reads of a proto::Why nest in the same line (WHY_DEPTH in
+// rt/gx/debug.rs), so 20 bindings that each read the one before, the first of them
+// f(20), fail as well. Bound the nesting of the whole answer, reads and accounts
+// together, rather than the calls of one account, and pin a `why` over a recursion a
+// few hundred calls deep and one over a chain of bindings that ends in one. probe:
+// design/review-2026-12-26/repro/x-stack-why-recursion.sh Also reported as (c-debug-04)
+// with c-debug-why-json-depth.sh. (x-stack-05)
 const CALLS: usize = 32;
 
 #[derive(Debug, Clone)]
@@ -164,6 +177,30 @@ impl<'a> Explain<'a> {
             | NodeView::Connect(_)
             | NodeView::ConnectDeref(_) => (),
             // a value when its parts are
+            // CR claude for claude: [bug/medium] `why` over a collection call explains
+            // the wrong call. `for_each_child` of `MapQ` and `FoldQ` yields the source,
+            // the fold's init and the prototype, never the slots, and the prototype
+            // never runs. When an element's body has no value and the callback did not
+            // fuse whole, the account follows the prototype, whose bindings were never
+            // written, and blames the callback's parameter or a select's argument that
+            // in fact has a value. After a warm start the prototype's callee is not
+            // decoded yet, so the same question gets "the call has not been made", and
+            // a captured binding that is the real cause is not named. The default
+            // engine does it too: `array::map([1, 2, 3], |i| pick(i))`, where `pick`
+            // waits on an async call for some elements. The same call made outside the
+            // collection is explained correctly. Fix: account for the source (and
+            // init), then for an element that has no value, never the prototype.
+            // `NodeView::MapQ`/`FoldQ` carry only the base, so the slots have to be
+            // made reachable from the view. Slots with a call each can answer through
+            // `CallSite::explain`. A pure callback has no call per element: one
+            // `PureRunner` is reused, holds the state of the last element it ran, and
+            // has its locals cleared after the pass, so that case needs an answer of
+            // its own (at least which element has no value). Pin both kinds of slot,
+            // cold and warm. probe:
+            // design/review-2026-12-26/repro/x-image-why-collection-prototype.gx (run
+            // twice with one XDG_CACHE_HOME) Also reported as (c-debug-02) with
+            // c-debug-why-collection-prototype.sh, (x-debugger-08) with
+            // x-debugger-why-false-leads.sh. (x-image-01)
             NodeView::MapQ(_)
             | NodeView::FoldQ(_)
             | NodeView::Catch(_)
@@ -189,6 +226,16 @@ impl<'a> Explain<'a> {
             | NodeView::ArraySlice(_)
             | NodeView::MapRef(_)
             | NodeView::ByRef(_)
+            // CR claude for claude: [bug/medium] A dereference is not a value when its
+            // parts are: the reference has a value even when the variable it refers to
+            // has none. So `why v` for `let v = *r + 1` shows `r = &ref` and says
+            // "everything it reads has a value: the nothing starts in this expression",
+            // and the blank variable behind `r` is never named. Give `Deref` an arm of
+            // its own that also reads the binding its target is rooted at. probe:
+            // design/review-2026-12-26/repro/x-debugger-why-false-leads.sh (deref) Also
+            // reported as (x-node-contract-04) with
+            // x-node-contract-why-deref-target.sh, (c-debug-06) with
+            // c-debug-why-through-reference.sh. (x-debugger-09)
             | NodeView::Deref(_)
             | NodeView::Add(_)
             | NodeView::Sub(_)

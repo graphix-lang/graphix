@@ -738,6 +738,17 @@ pub(super) fn listed_union(
         if let Type::Set(members) = &typ {
             let ats = || members.iter().filter_map(|m| m.written_at()).map(key);
             let last = ats().max();
+            // CR claude for claude: [bug/low] This looks only at the union's direct
+            // members, so it misses a union inside a struct field that merged with
+            // another struct member's. In ``type A = [{b: [`X, `Y // c ]}, {b: `Z}]``,
+            // with the comment on its own line below `` `Y ``, the merge puts `` `Z ``
+            // after `` `Y ``, the comment has no place to print, and the formatter
+            // refuses the whole file with "formatter bug: the formatted text lost or
+            // moved a comment or an attribute". Apply the test to every union the
+            // merged type holds, at any depth, so the parser refuses this comment as it
+            // does the direct case. probe:
+            // design/review-2026-12-26/repro/t-parser-b-below-comment-merged-struct.sh
+            // (t-parser-b-04)
             let misplaced = |n: &&TypeNote| {
                 !n.below.lines().is_empty()
                     && ats().any(|at| at == key(n.at))

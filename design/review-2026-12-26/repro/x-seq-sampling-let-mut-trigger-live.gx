@@ -1,0 +1,23 @@
+// A step reads the name a `seq let mut` binds live, not as it stood at the
+// step's entry.
+//
+// command: timeout -s KILL 5 graphix --no-cache x-seq-sampling-let-mut-trigger-live.gx
+//
+// Each `f` captures `c` in the step that defines it, before the next step
+// adds 100 to it, so f(0) is the value the run started with, 3.
+//
+// expected: seq let mut 3
+//           seqq let mut 3
+//           let mut 3
+// observed: seq let mut 103
+//           seqq let mut 3
+//           let mut 3
+let mut step = 0;
+step <- select step { n if n < 20 => n + 1, _ => never() };
+let t = select step { 3 => step, _ => never() };
+let a = seq let mut c = t { let f = |k| k + c; c <- c + 100; f(0) };
+let b = seqq let mut c = t { let f = |k| k + c; c <- c + 100; f(0) };
+let d = seq t { let mut c = t; let f = |k| k + c; c <- c + 100; f(0) };
+println("seq let mut [a]");
+println("seqq let mut [b]");
+println("let mut [d]")

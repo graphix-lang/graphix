@@ -1,0 +1,18 @@
+// A state tuple destructured beside its event and rebuilt from its own parts is
+// refused as an infinite type.
+// Run:      graphix --no-cache --check x-engine-collections-state-union-infinite.gx
+// Expected: checks; st is (0, 1), then (0, 2)
+// Observed: "infinite type: a variable holds itself in [i64, '_1]"
+// `a` is i64 whatever the number of steps: `[i64, 'a] <= 'a` adds nothing.
+// Accepted: `let mut st: (i64, i64) = (0, 1)`; the select over `ev ~ st` alone,
+// `{ (a, b) => (a, b + ev) }`; `(e, s) => (s.0, s.1 + e)`.
+// Refused the same way:
+//   let mut st = (0, 1); let ((a, b), n) = (st, 1); st <- (a, b + n); st
+//   let rec f = |st, n| select (st, n) {
+//     ((a, b), 0) => a, ((a, b), n) => f((b, a + b), n - 1) }; f((0, 1), 10)
+//   array::fold([1, 2], (0, 1), |st, t| select (st, t) {
+//     ((a, _), 1) => (a, t), (st, _) => st })
+let mut st = (0, 1);
+let ev = 1;
+st <- select (ev, ev ~ st) { (n, (a, b)) => (a, b + n) };
+st

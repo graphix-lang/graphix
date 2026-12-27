@@ -1,0 +1,24 @@
+// A `$` inside a function is paid before a pending optional callback (or
+// reference) writes its operand: the check gives `f` a type its value is not of.
+//
+// Run:      timeout -s KILL 10 graphix --no-cache t-bounds-fix-strip-paid-before-write.gx
+// Expected: refused by --check, "Array<i64> does not contain i64", as it is with
+//           `let r = |e| a <- e; r(x ~ 5)` (no `$` between), since a takes 5.
+// Observed: --check accepts (exit 0). The run prints 2, then stops with
+//             thread 'graphix-runtime' panicked at graphix-compiler/src/fusion/kernel.rs:
+//             kernel param `v`: runtime I64(5) does not match the compiled Array { .. } slot
+//             Error: graphix runtime is dead
+//           With --no-fusion it logs ArrayIndexError("expected an array") instead.
+//           With `v` as the last line it prints [1] and then 5, for an Array<i64>.
+//           The same with `true => &mut a` and `*r <- x ~ 5`.
+let f = |x, c| {
+  let mut a = null;
+  a <- [x];
+  let v = a$;
+  let cb = select c { true => |e| a <- e, false => null };
+  let r = cb$;
+  r(x ~ 5);
+  v
+};
+let v: Array<i64> = f(1, true);
+v[0]$ + 1

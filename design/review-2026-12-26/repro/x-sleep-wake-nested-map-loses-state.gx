@@ -1,0 +1,16 @@
+// A collection call in a select arm loses its slots' state when the arm sleeps, if the
+// select is in the callback of the same collection function: the nested call is taken
+// for run-time recursion and deleted.
+//
+//   graphix-fuzz run x-sleep-wake-nested-map-loses-state.gx
+//
+// `flat` and `nested` are the same select, `nested` once inside an `array::map` callback.
+// The arm sleeps for two cycles and wakes. Sleep is pause, so both count on.
+// Expected, both engines: from the sixth cycle ([4, 4], [[4, 4]]) ([5, 5], [[5, 5]]) ..
+// Observed, both engines: from the sixth cycle ([4, 4], [[1, 1]]) ([5, 5], [[2, 2]]) ..
+let clk = array::iter(array::init(8, |i| i));
+let open = select clk { 3 | 4 => false, _ => true };
+let flat = select open { true => array::map([1, 2], |j| count(clk)), false => [] };
+let nested = array::map([1], |i|
+  select open { true => array::map([1, 2], |j| count(clk)), false => [] });
+(flat, nested)

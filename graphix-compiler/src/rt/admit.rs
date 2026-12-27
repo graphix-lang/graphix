@@ -43,6 +43,18 @@ struct AdmitHist {
 }
 
 impl AdmitHist {
+    // CR claude for claude: [bug/medium] With a source type (a debugger `set`) every
+    // child gets a fresh id here, and the id is part of the `met` key, so the memo
+    // never hits: a union whose members share a leading component (struct kinds that
+    // all have `children`) walks the shared child again for each member it tries.
+    // `combine_src` also keeps equal parts, so the source type of a recursive child
+    // multiplies at each level. A `set` of a binary tree of three struct kinds takes
+    // 1.7 s at depth 8 and 56 s at depth 10, all on the runtime's thread, and at depth
+    // 16 it runs the program out of memory; an evaluated `<-` of the same tree is
+    // immediate. Give equal source types the same id and drop equal parts in
+    // `combine_src` (both are needed), and pin a deep value of such a union in
+    // admit_test.rs. probe: design/review-2026-12-26/repro/c-rt-admit-exponential.sh
+    // (c-rt-01)
     fn next_src(&mut self, has_src: bool) -> u64 {
         if !has_src {
             0

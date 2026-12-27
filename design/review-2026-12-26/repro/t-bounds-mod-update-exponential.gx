@@ -1,0 +1,34 @@
+// The check of a small state machine that updates its record with `{st with f: v}` takes
+// 4 s, and grows with the product of the number of types each field takes, squared
+// command:  time timeout -s KILL 170 graphix --no-cache --check t-bounds-mod-update-exponential.gx
+// expected: checked at once, as it is (0.15 s) where `st` is annotated with a record type,
+//           or where each arm writes the whole record (`{screen: `Help, focus: st.focus, ..}`)
+// observed: 4.3 s (debug build), exit 0. The solver gives `st` one record type per
+//           combination of the fields' types, 5 * 4 * 4 * 3 * 2 * 2 = 960 of them. One more
+//           field with two types makes it about 4 times that; ten fields that start `null`
+//           take 5.7 s, eleven 25 s, twelve do not end in 30 s
+//           (t-bounds-mod-update-exponential.py times those).
+let mut key = never();
+let mut st = {
+    screen: `Home, focus: `List, sort: `Name, theme: `Light, selected: null, error: null
+};
+st <- select key {
+    `Home => {st with screen: `Home},
+    `Settings => {st with screen: `Settings},
+    `Help => {st with screen: `Help},
+    `Log => {st with screen: `Log},
+    `Search => {st with screen: `Search, focus: `Input},
+    `Tab => {st with focus: `Detail},
+    `Menu => {st with focus: `Menu},
+    `ByDate => {st with sort: `Date},
+    `BySize => {st with sort: `Size},
+    `ByOwner => {st with sort: `Owner},
+    `Dark => {st with theme: `Dark},
+    `System => {st with theme: `System},
+    `Open(i) => {st with selected: i},
+    `Failed(e) => {st with error: e}
+};
+key <- `Home; key <- `Settings; key <- `Help; key <- `Log; key <- `Search; key <- `Tab;
+key <- `Menu; key <- `ByDate; key <- `BySize; key <- `ByOwner; key <- `Dark;
+key <- `System; key <- `Open(3); key <- `Failed("no");
+st

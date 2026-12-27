@@ -59,6 +59,15 @@ const WATCHED: usize = 64;
 /// Maximum byte length of a single incoming JSON debugger line (including hello).
 const MAX_LINE_BYTES: usize = 1024 * 1024;
 /// Maximum queued runtime events per attached debugger session.
+// CR claude for claude: [perf/medium] This bounds a session's queue by the number of
+// events, but a `Fired::Watch` holds the live value, and so does the `Fired::Value` of
+// what an eval shows. So a client that stops reading (a stopped terminal is enough)
+// makes the program keep up to 2048 versions of what it watches until `WRITE_TIMEOUT`
+// drops the session. A program that pushes to a 100k-element array every 5 ms grew from
+// 310 MB to 2430 MB in 9 seconds, with a `watch rows` and with an `eval rows` alike; a
+// client that reads keeps it near 320 MB. Keep only the newest waiting value of each
+// watch and of the value shown. probe:
+// design/review-2026-12-26/repro/x-debugger-log-memory.py (x-debugger-06)
 const SESSION_EVENTS_CAP: usize = 2048;
 /// Write timeout for sending a message to a debugger peer before disconnecting it.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -220,6 +229,16 @@ impl Debugger {
             select! {
                 _ = self.gx.0.tx.closed() => break Ok(()),
                 conn = listener.accept() => {
+                    // CR claude for claude: [bug/medium] An accept that fails for a
+                    // passing reason, such as the program being out of file
+                    // descriptors, ends this loop and drops the listener, so no session
+                    // can attach again though the program runs on. If the program was
+                    // paused it stays held for good, since nothing can send `continue`.
+                    // Log the error, wait a moment and accept again; only the runtime
+                    // closing should end the loop. `listen_pipe` has the same `?` on
+                    // `connect` and on the next instance. probe:
+                    // design/review-2026-12-26/repro/x-debugger-accept-error-ends-listener.py
+                    // (x-debugger-03)
                     let (stream, _) = conn.context("accepting a debugger")?;
                     self.spawn(stream)
                 }
@@ -414,6 +433,15 @@ fn resolve(env: &Env, target: &str) -> Result<LPooled<Vec<Arc<Bind>>>> {
             }
         }
         if found.is_empty() {
+            // CR claude for claude: [bug/low] A top-level `let b = a * 2` that fused is
+            // refused here with `no binding is named b`, as a typo would be;
+            // `--no-fusion` finds it. Say here too that fused code keeps no bindings.
+            // The advice the branch for a place gives (print the place for the block)
+            // is not enough on its own: in this program `print p.gx` answers with that
+            // same advice and no block, since `fused_at` finds the file by a binding's
+            // origin and a file that fused whole has none left. So name `--no-fusion`
+            // as well, or let `fused_at` find the file without a binding. probe:
+            // design/review-2026-12-26/repro/c-debug-fused-name-hint.sh (c-debug-10)
             bail!("no binding is named {target}")
         }
     }
@@ -448,6 +476,20 @@ fn written(spec: &Expr) -> ArcStr {
         Some(before + within.or((column == line.chars().count()).then_some(line.len()))?)
     };
     let text = &spec.ori.text;
+    // CR claude for claude: [bug/low] An expression restored from a session image has
+    // no `end`, so on a cached run nothing is quoted as its source wrote it. `let h =
+    // 0xff` is shown as `let h = 255`, a commented multi-line block becomes one line,
+    // and a `let` in an `on` block is quoted with every statement after it on its line.
+    // The first run quotes the same program correctly. The source text is in
+    // `spec.ori`, and `seek::covering` already parses it again to place restored
+    // expressions: where `end` is missing, take it from the parsed expression that
+    // starts at `spec.pos` and equals `spec` (the test `Refs::seeks_inside` makes). For
+    // what a lowering rewrote, which equals nothing in the source, take the one of the
+    // same kind that starts there, and keep the present fallback where there is none or
+    // more than one: kind alone is ambiguous, since in `a + b + c` both sums start at
+    // `a`. Parse a file once per answer, not once per quote. Assert the quoted text
+    // cold and from the image. probe:
+    // design/review-2026-12-26/repro/t-image-debug-text.sh (t-image-02)
     let span = spec.end.get().and_then(|end| {
         let (from, to) = (offset(text, spec.pos)?, offset(text, end)?);
         text.get(from..to).filter(|s| !s.trim().is_empty())
@@ -880,6 +922,12 @@ impl<W: AsyncWrite + Unpin> Session<W> {
         text: ArcStr,
     ) -> Result<(Value, Type, ArcStr, CompRes)> {
         let res = self.compile(text).await?;
+        // CR claude for claude: [bug/low] `output` says whether the shell displays an
+        // expression, and it is false for a lambda, so `set g = |x: i64| -> i64 x *
+        // 100` is refused with `a value is an expression`; the same function as the
+        // last expression of a block is accepted and takes effect. Take any last
+        // expression that has a value here, a lambda included. probe:
+        // design/review-2026-12-26/repro/c-debug-set-lambda-refused.sh (c-debug-09)
         let Some(out) = res.exprs.last().filter(|e| e.output) else {
             bail!("a value is an expression")
         };
@@ -1031,9 +1079,31 @@ impl<W: AsyncWrite + Unpin> Session<W> {
             }
             Command::Watch { target } => self.watch(&target, None).await,
             Command::Break { target, when } => {
+                // CR claude for claude: [bug/low] `break n == 3.0` and `break n ==
+                // "hello"` over an i64 are accepted though they can never be met: the
+                // type of the value is not related to the binding's. The language
+                // refuses the same comparison ("neither type holds the other, so the
+                // two are never equal") and `set` refuses the value, but here the
+                // program runs past 3 and a `wait` for the break never ends. Relate the
+                // two types as the comparison's typecheck does and refuse with its
+                // message. probe:
+                // design/review-2026-12-26/repro/x-debugger-break-never-met.sh
+                // (x-debugger-12)
                 let stop = match when {
                     When::Value => Stop::Fires,
                     When::NoValue => Stop::NoValue,
+                    // CR claude for claude: [bug/medium] The value's type is never
+                    // checked against the bindings the break is on. With `i: i32`,
+                    // `break i == 3` is accepted (3 is an i64) and never holds, though
+                    // i passes 3 and `break i == i32:3` holds; the language refuses `i
+                    // == 3`, and `set i = 3` is refused. Check the expression's type
+                    // against each target's as `==` does, and refuse the break with
+                    // that message where none of them can equal it. A name may stand
+                    // for instances of several types (a generic function's local that
+                    // is an i32 in one call and a string in another), so one target
+                    // that cannot is no reason to refuse. probe:
+                    // design/review-2026-12-26/repro/c-debug-break-type-mismatch.sh
+                    // (c-debug-07)
                     When::Equals { value } => {
                         let (v, out_typ, shown, keep) = self.eval_value(value).await?;
                         let want = gx
@@ -1096,6 +1166,19 @@ impl<W: AsyncWrite + Unpin> Session<W> {
                     let rt = &ctx.rt;
                     let (cycle, timers, tasks) =
                         (rt.cycle, rt.timers.len(), rt.tasks.len());
+                    // CR claude for claude: [bug/low] `info` reports
+                    // `FusionStats::fused`, which counts the regions compiles have
+                    // fused, as the program's fused blocks. A program restored from its
+                    // session image compiles nothing, so every run after the first says
+                    // `0 fused blocks` while its kernels run and `print` of a place
+                    // inside one shows the block. An `eval` that fused also stays
+                    // counted after the next `eval` replaced it. Count the fused nodes
+                    // the program holds when `info` is asked: a `Refs` walk over the
+                    // runtime's nodes in the answer to `Op::State` (rt/gx/debug.rs), as
+                    // `fused_at` makes, since `with_ctx` does not see the nodes. Pin it
+                    // cold and from the image. probe:
+                    // design/review-2026-12-26/repro/t-image-info-fused-count.sh
+                    // (t-image-01)
                     (cycle, ctx.env.by_id.len(), ctx.fusion.fused(), timers, tasks)
                 });
                 let (cycle, bindings, fused, timers, tasks) = read.await?;

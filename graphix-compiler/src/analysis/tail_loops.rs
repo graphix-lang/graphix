@@ -264,6 +264,23 @@ pub(super) fn check_def_assertions(
         else {
             continue;
         };
+        // CR claude for claude: [bug/high] A covered definition's fold starts from
+        // `def_facts(d)`, and `def_body_facts` stores there, as async, whatever the
+        // definition's check could not resolve yet: a callee over a trait method
+        // (`array::max`, `sum`, `all`, `is_empty`, ..), an argument beside a callback
+        // whose type is still an open cell (`app(|v| v, t + 1)`, where
+        // `may_be_function` answers true), and an omitted default that is a function (a
+        // placeholder). The instances know better, but the join keeps the guess, so
+        // `#[pure]` and `#[sync]` refuse these pure functions, `#[async]` accepts them,
+        // and no `Display`, `Eq` or `Ord` impl can call `array::sum`. Keep the guess
+        // apart from what the check knows: judge a covered definition by the known
+        // facts and its instances', and use the guess only for an uncalled definition
+        // and for a caller outside the analysis. Then make the guess smaller: read an
+        // open cell by its lower bounds as `each_held_fn` does, skip the placeholder,
+        // and give a callee's unresolved trait call the caller's receiver where it is
+        // known (`array::max`'s own entry has none, so it always gets the async floor).
+        // probe: design/review-2026-12-26/repro/c-lambda-b-pure-refuses-pure-calls.sh
+        // (c-lambda-b-02)
         let d_facts = graph
             .instances
             .iter()
@@ -443,6 +460,24 @@ pub(super) fn mark_recursion(
                     && components.get(&edge.callee).map(|(c, _)| c) == Some(caller)
             },
         );
+        // CR claude for claude: [bug/medium] The cycle is looked for among instances,
+        // and a `let rec` that passes itself a closure (`f(n - 1, |x| g(x))`) has a
+        // different instance at each depth, since `FnArgIdentity` differs. Its first
+        // `MAX_REENTRY_DEPTH` edges are static and in no cycle, so neither this nor
+        // `with_active_call` marks them, and a shrink puts the depths to sleep where it
+        // should delete them. With `count(n)` at each depth, depths 3 1 3 0 3 give 3 2
+        // 7 0 10; the same recursion passing `g` itself gives the pinned 3 2 6 0 6. A
+        // closure that captures nothing (`|x| x + 1`) gives 3 2 6 0 9, and a mutual
+        // recursion passing closures 3 2 7 0 10.
+        // `rec_closure_arg_shrink_deletes_unreached_depths` misses it because it
+        // recurses through a `let mut` variable, whose edge is dynamic. The cycle
+        // should be judged over definitions, whichever instance each edge resolved to:
+        // every edge of a mutual recursion counts, not only the one back to the
+        // enclosing definition, while a callback re-entering a higher-order function
+        // (`panel(a, || panel(b, ..))`) stays paused, as
+        // `static_nested_hof_pauses_not_deletes` pins. probe:
+        // design/review-2026-12-26/repro/x-recursion-closure-arg-retains-depths.gx
+        // (x-recursion-02)
         edge.site.set_recursive_edge(recursive);
     }
     // a blocker reads its callees' self-calls (`lowering::site_memory`),

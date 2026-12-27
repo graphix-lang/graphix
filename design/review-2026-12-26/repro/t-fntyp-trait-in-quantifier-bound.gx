@@ -1,0 +1,13 @@
+// A trait written as a type inside a lambda quantifier's bound passes the check
+// when the lambda stands above the trait; the build then refuses.
+//
+// Command:
+//   timeout -s KILL 30 graphix --no-cache --check t-fntyp-trait-in-quantifier-bound.gx; echo $?
+//   timeout -s KILL 30 graphix --no-cache t-fntyp-trait-in-quantifier-bound.gx; echo $?
+// Expected: the check refuses the lambda's header, as it does when the trait is
+//   declared above it: "trait S used as a type: a trait is a bound .."
+// Observed: --check exits 0; the run exits 1 with "no implementation of S for S"
+let f = 'a: Array<S> |x: 'a| x[0]$;
+trait S { val s: fn(self) -> i64 };
+impl S for i64 { let s = |x| x };
+S::s(f([1]))

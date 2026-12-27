@@ -248,6 +248,21 @@ impl<'a> WaitingUses<'a> {
         flags: BitFlags<CFlag>,
         scope: &Scope,
     ) -> Result<bool> {
+        // CR claude for claude: [bug/low] `ReplaceImports` holds for the whole REPL
+        // session, so it replaces here, and in `compile_use`, in every statement list
+        // and not only the input's own. In the REPL a block or a file module may import
+        // one name twice, against "file modules keep the error" in
+        // design/module_system.md and the rule of one declaration per list. A module
+        // that loads in the REPL is then refused in a program, and since a list's
+        // `use`s all install first, a `use str::len` at the bottom changes what `len`
+        // means in a function above it and the refusal lands on a correct call. Clear
+        // the flag when a module body, a block or a lambda body is compiled, as the
+        // runtime defaults in node/callsite/defaults.rs do. The pin
+        // `replace_imports_parallel_lambda_instances_do_not_panic` and the fuzzer's
+        // session `parallel-replace-imports` import one name twice in a lambda's block
+        // under the flag, and change with it. probe:
+        // design/review-2026-12-26/repro/t-env-a-replace-imports-in-lists.sh
+        // (t-env-a-03)
         let replace = flags.contains(CFlag::ReplaceImports);
         let initial = self.waiting.len();
         loop {
@@ -257,6 +272,39 @@ impl<'a> WaitingUses<'a> {
                 let e = self.waiting[i];
                 // defer a path whose leading segment another waiting `use` in this
                 // list binds, so it never resolves against an outer module first
+                // CR claude for claude: [bug/medium] This holds back a `use` whose
+                // first segment another waiting `use` binds by name, but not one whose
+                // first segment a waiting glob may bring. So `{ use sub::x; use a::*; x
+                // }` imports from the outer `sub` and `{ use a::*; use sub::x; x }`
+                // from `a::sub`: two imports that change places give values of two
+                // types, though a list's declarations hold throughout it. With two
+                // globs, `{ use sub::*; use a::*; x }` is refused as ambiguous between
+                // `/sub` and `/a/sub`. Install a list's globs first, each once no
+                // waiting `use` binds its own first segment, then the imports; a glob
+                // that leads through a name another glob brings needs the same care.
+                // Two globs must not wait for each other, so a waiting glob cannot
+                // simply count as binding every lead. probe:
+                // design/review-2026-12-26/repro/x-scoping-use-order-with-glob.sh
+                // (x-scoping-05)
+                // CR claude for claude: [bug/high] A `use` is held back here only for a
+                // name another waiting `use` binds, never for a trait this list
+                // declares, though `WaitingUses::traits` has them. So `use Eq::eq` or
+                // `use Eq as E` installs before the list's own `trait Eq` exists and
+                // binds the outer or core trait of that name, for good and with no
+                // warning. In a script, `trait Eq { val eq: fn(self, other: self) ->
+                // string }; impl Eq for i64 { let eq = |a, b| "mine" }; use Eq::eq;
+                // eq(1, 1)` calls core's and gives true, and a script with its own
+                // `trait Display { val show .. }` is refused at `use Display::show;
+                // show(1)` with "show not defined". `drain_sig_uses` has the same test
+                // and the same bug in an interface. In both places hold back a `use`
+                // whose first or only segment names a trait of the list that has not
+                // compiled yet. One written above its trait is then resolved by
+                // `compile_use` at its own statement, still before the trait: refuse it
+                // there, as it is refused today when no outer trait has the name.
+                // probe:
+                // design/review-2026-12-26/repro/t-env-a-use-through-list-trait.gx and
+                // design/review-2026-12-26/repro/t-env-a-use-core-named-trait.sh
+                // (t-env-a-01)
                 let blocked = use_lead_segments(e).any(|lead| {
                     self.waiting.iter().enumerate().any(|(j, other)| {
                         j != i && use_bound_names(other).any(|b| b == lead)
@@ -404,6 +452,18 @@ fn resolve_use_item(
     if let Some(g) = use_glob(env, &scope.lexical, item)? {
         return Ok(UseInstall::Glob(g));
     }
+    // CR claude for claude: [bug/medium] The prefix is resolved before the list's own
+    // modules have compiled, by a lookup that does not refuse a name such a module may
+    // still provide (`Env::use_anchor` goes through `canonical_modpath`, which does not
+    // settle). In `mod ui; use ui::list; use list::len; len([<1, 2>])` the import of
+    // `list` finds nothing yet, so the lookup falls through to the package prelude and
+    // `len` is the package `list`'s: the program prints 2 in place of calling
+    // `ui::list::len`. The same happens through `use ui::*`, and `use list::*` is
+    // refused as ambiguous between the two. Resolve the prefix with the settling
+    // lookup, so that the `use` waits in `WaitingUses` until the `mod` is compiled; the
+    // list's modules must then be recorded as unsettled before `install_uses` runs.
+    // probe: design/review-2026-12-26/repro/x-scoping-use-prefix-takes-package.sh
+    // (x-scoping-01)
     let anchor = env.use_anchor(&scope.lexical, prefix)?;
     let (target, keyword_anchored) = match anchor {
         Some(UseAnchor::Chain(a)) => (modpath(a), true),

@@ -1,0 +1,22 @@
+// Title: a name bound by a select arm and misused in its body is refused at the
+//        arm's pattern; neither the use nor the name is told
+// Command: graphix --no-cache --check x-diagnostics-arm-bind-misuse-site.gx
+// Expected: the refusal names `str::len(b)`, line 19, as it does with
+//   `let (a, b) = t;` in place of the select
+// Observed (0ea245d8e): "at: line: 15, column: 3 .. in: (a, b): type mismatch
+//   string does not contain null". The arm binds two names and reads b three
+//   times; nothing says which name or which read. An untyped callback parameter
+//   is the same: `array::map([1], |x| { ..; str::len(x) })` is refused at the
+//   lambda, `|x: i64|` at the read.
+let t = (1, null);
+let show = |label: string, n: i64| "[label]: [n]";
+
+select t {
+  (a, b) => {
+    let header = show("a", a);
+    let present = b != null;
+    let shown = "[b]";
+    let width = str::len(b);
+    "[header] [present] [shown] [width]"
+  }
+}

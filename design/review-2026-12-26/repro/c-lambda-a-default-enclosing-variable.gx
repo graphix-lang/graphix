@@ -1,0 +1,23 @@
+// A default typed by an enclosing function's variable is judged with that
+// variable opened, so a valid program is refused, with no position.
+//
+// Run:      graphix --check c-lambda-a-default-enclosing-variable.gx
+// Expected: accepted. `x` is an `'a` and `['a, 'c]` holds `'a`; the same value
+//           given at the call, `g(#d: x, 1)` over `|#d: ['a, 'c], y: 'b|`, is
+//           accepted, and so is the default over written types (`|#d: ['b, i64] = x`
+//           in `|x: i64|`).
+// Observed: Error: in file ...
+//           Caused by:
+//               bool could go to more than one member of the union ['a, 'c], and
+//               nothing has decided which
+//           The refusal is made when `f` is called, whether or not `f` calls `g`,
+//           and names neither the default, nor `g`, nor the call.
+//
+// The other face of the same rule: here the default does not fit `'a`, which
+// `mk`'s caller picks, and the check accepts the definition:
+//     let mk = |z: 'a| { let g = |#d: 'a = 1, y: i64| -> 'a d; g }; mk("s")(2)
+let f = |x: 'a, z: 'c| {
+    let g = |#d: ['a, 'c] = x, y: 'b| (d, y);
+    g(1)
+};
+f(true, 1)

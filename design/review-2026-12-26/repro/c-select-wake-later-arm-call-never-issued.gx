@@ -1,0 +1,38 @@
+// A call in a step's select is never made when an earlier arm of that select also made one
+//
+// command:  timeout -s KILL 30 graphix --no-cache c-select-wake-later-arm-call-never-issued.gx
+//           (the same with --no-fusion)
+// expected: a and b print the same: "a: ran job 7 on h1" and "b: ran job 7 on h1", and c prints
+//           "c: ran job 7 on h1" as well. The arm `Ready is taken while the step is under way, and
+//           a call in it is a call the step makes.
+// observed: only a prints. b and c differ from a in the `Waiting arm alone, which makes a call; their
+//           `Ready arm is taken and its call is never issued, so the step and its seq hang for good.
+//
+// The issue atom of each call fires on the entry event (`#seqpc`). A step's select keeps one pending
+// bit for it across all its arms, and the first arm that makes a call spends it.
+let mut step = 0;
+step <- select step { n if n < 12 => n + 1, _ => never() };
+let mut status: [`Waiting, `Ready(i64)] = `Waiting;
+status <- select step { 6 => `Ready(7), _ => never() };
+let go = select step { 2 => 1, _ => never() };
+let host = "h1";
+let mut notes = 0;
+let note = |s: string| { notes <- s ~ notes + 1; s };
+let run_job = |id: i64| "ran job [id] on [host]";
+let run_on = |h: string| "ran job 7 on [h]";
+let a = seq go {
+    let r = select live(status) { `Waiting => never(), `Ready(id) => run_job(id) };
+    r
+};
+let b = seq go {
+    let r = select live(status) { `Waiting => { note(host); never() }, `Ready(id) => run_job(id) };
+    r
+};
+let c = seq go {
+    let r = select live(status) { `Waiting => { note(host); never() }, `Ready(_) => run_on(host) };
+    r
+};
+println("a: [a]");
+println("b: [b]");
+println("c: [c]");
+sys::exit(sys::time::after_idle(duration:500.ms, step) ~ 0)

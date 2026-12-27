@@ -1,0 +1,17 @@
+// picked_return's advice names a shadowed outer 'a as the inner one: following it changes nothing
+//
+// timeout -s KILL 30 /home/eric/tmp/review-2026-12-26/bin/graphix --no-cache --check t-tvar-b-picked-return-shadowed.gx
+//
+// The body of g is Array<'a> of f's 'a, which g's own 'a shadows, so no
+// annotation g can write names it. Expected: "drop `-> Array<'a>`, or write
+// the body's type" with no form offered, or advice to rename one of the two.
+// Observed, one name for two variables and the annotation already there
+// offered as its own fix:
+//   type mismatch 'a: unbound within Any does not contain 'a1: unbound: a call
+//   picks 'a, and the body's value need not be of the type it picks; drop
+//   `-> Array<'a>`, or write the body's type, `-> Array<'a>`
+let f = |y: 'a| {
+  let g = 'a: Any |x: 'a| -> Array<'a> [y];
+  g(1)
+};
+f("s")

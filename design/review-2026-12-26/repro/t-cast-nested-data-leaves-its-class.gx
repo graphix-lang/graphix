@@ -1,0 +1,38 @@
+// t-cast: strings a program publishes come back as integers when the union
+// member that wrote them is a variant, or holds a tuple, struct or variant.
+//
+// graphix --no-cache --no-netidx design/review-2026-12-26/repro/t-cast-nested-data-leaves-its-class.gx
+//
+// expected (the members of a value's class come before any conversion, as
+// the flat struct reads):
+//   flat:    {at: 1, b: "5", c: "007"} -> {at: 1, b: "5", c: "007"}
+//   nested:  {at: (1, 2), b: "5", c: "007"} -> {at: (1, 2), b: "5", c: "007"}
+//   tuple:   ((1, 2), "5", "007") -> ((1, 2), "5", "007")
+//   variant: `A("5", "007") -> `A("5", "007")
+// observed:
+//   flat:    {at: 1, b: "5", c: "007"} -> {at: 1, b: "5", c: "007"}
+//   nested:  {at: (1, 2), b: "5", c: "007"} -> {at: (1, 2), b: 5, c: 7}
+//   tuple:   ((1, 2), "5", "007") -> ((1, 2), 5, 7)
+//   variant: `A("5", "007") -> `A(5, 7)
+type P = (i64, i64);
+type F = [{at: i64, b: i64, c: i64}, {at: i64, b: string, c: string}];
+type S = [{at: P, b: i64, c: i64}, {at: P, b: string, c: string}];
+type T = [(P, i64, i64), (P, string, string)];
+type V = [`A(i64, i64), `A(string, string)];
+let f: F = {at: 1, b: "5", c: "007"};
+let s: S = {at: (1, 2), b: "5", c: "007"};
+let t: T = ((1, 2), "5", "007");
+let v: V = `A("5", "007");
+sys::net::publish("/local/t-cast/f", f)$;
+sys::net::publish("/local/t-cast/s", s)$;
+sys::net::publish("/local/t-cast/t", t)$;
+sys::net::publish("/local/t-cast/v", v)$;
+let f2: F = sys::net::subscribe("/local/t-cast/f")$;
+let s2: S = sys::net::subscribe("/local/t-cast/s")$;
+let t2: T = sys::net::subscribe("/local/t-cast/t")$;
+let v2: V = sys::net::subscribe("/local/t-cast/v")$;
+println("flat:    [f] -> [f2]");
+println("nested:  [s] -> [s2]");
+println("tuple:   [t] -> [t2]");
+println("variant: [v] -> [v2]");
+sys::exit(sys::time::after_idle(duration:500.ms, 0))

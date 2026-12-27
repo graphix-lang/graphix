@@ -1076,6 +1076,17 @@ impl StructurePattern {
     /// The first open cell `undecided` admits, never one held rigid, whose
     /// value this pattern, over a value of `typ`, tests or binds inside,
     /// met as [`Self::meets_rigid`] meets a rigid one.
+    // CR claude for claude: [dead/low] Nothing calls `meets_undecided`, `meets_decided`
+    // or `meets_rigid_written`, and nothing outside this file builds a `Decided`, here
+    // or in netidx: their users went with the old select check. `meets_rigid` is the
+    // only way into the walk, so `met` is always `Met::Rigid` and `written` always
+    // `None`. The other `Met` modes, `MetVar::TVar`, `destructures` with
+    // `only_destructures` (its one caller), `written_parts` and `may_hold_value_of` are
+    // dead, and the `stop` and `held` callbacks of `Type::union_members_stopping_all`
+    // are always the constant ones. Delete them, so `meets_in` and `may_hold` each do
+    // one thing. The free functions `union_members_open` and `union_members_with`
+    // below, re-exported by `expr`, have no user either (the methods on `Type` do).
+    // Found by grep. (t-parser-b-02)
     pub fn meets_undecided(
         &self,
         env: &Env,

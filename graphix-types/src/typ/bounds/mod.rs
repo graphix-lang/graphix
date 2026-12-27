@@ -2774,6 +2774,22 @@ impl Solving {
         let fits = f(self).is_ok();
         self.attempts -= 1;
         if !(fits && keep) {
+            // CR claude for claude: [bug/medium] A trial that is taken back here leaves
+            // its foreign writes behind. In a module task, `Solving::record` on a cell
+            // the surrounding code made calls `TVar::decide`, which pushes a
+            // `ForeignWrite` onto the arena's `ScopeStack::foreign`, and nothing
+            // removes it when the trial fails or was only a probe. `Module::typecheck0`
+            // refuses on the first entry, so a module is refused ("the check decides a
+            // type the code around the module left open: annotate `h`") because a union
+            // member was tried and dropped, though the member it takes writes nothing
+            // outside. With `let g = |x: [('a, i64), (null, Array<'b>)]| x; let h = {f:
+            // g}` around the module, `super::h.f((null, []))` in it is refused; with
+            // each pair's two fields swapped, or with the statement inline, it is
+            // accepted, so the verdict depends on field order. Note the length of
+            // `foreign` when the trial starts and truncate to it here with the rest.
+            // probe:
+            // design/review-2026-12-26/repro/t-tvar-a-failed-trial-foreign-write.sh
+            // (t-tvar-a-01)
             self.kept.truncate(kept);
             self.held.truncate(held);
             self.unfolded.truncate(unfolded);
@@ -2906,6 +2922,17 @@ impl Solving {
     fn push_held(&mut self, a: Type, b: Type, scheme: bool) {
         self.track_open_non_generic(&a);
         self.track_open_non_generic(&b);
+        // CR claude for claude: [bug/medium] A held entry records no site, so every
+        // refusal of one (`place_held`, `could go to more than one member of the
+        // union`) comes out with no line and no expression, and a mistake in a.gx is
+        // reported as `Error: in file main.gx` alone. Any argument with an undecided
+        // type takes this path when the parameter is a union with two members of one
+        // shape, or a trait and the argument holds an open cell: `draw([label])` over
+        // `[Array<i64>, Array<f64>]`, `Show::show(["a"])`. Keep `self.site()` in the
+        // entry, as `strips` and `Comparison` do, and pass those errors through
+        // `placed`; the ambiguity refusal should also say what to annotate. probe:
+        // design/review-2026-12-26/repro/x-diagnostics-held-no-position.sh
+        // (x-diagnostics-01)
         self.held.push((a, b, scheme));
     }
 
@@ -3584,6 +3611,20 @@ impl Solving {
         let mut seen_graphs: LPooled<AHashSet<SchemeGraphId>> = LPooled::take();
         let mut work: LPooled<Vec<TVar>> = LPooled::take();
         let mut to_rewrite: LPooled<Vec<TVar>> = LPooled::take();
+        // CR claude for claude: [structure/low] `push_cells` is `collect` in
+        // `rewrite_reachable_cells` (typ/rigid.rs) again, and the rewrite of each
+        // cell's binding, bounds and lower bounds further down is that function's
+        // second half again. Both run when a definition closes, this one from the
+        // solver's records and the other from the definition's table, and a cell both
+        // reach must come out the same from either. The uses, `left`, links and noted
+        // negatives are this function's own. Two smaller differences look like drift:
+        // the other copy pins the nodes it has seen where this one keeps bare keys, and
+        // it skips every cell in the sealed map where this one skips only those still
+        // `quantified`. A collector struct holding the seen sets and the work list,
+        // with one `push` and the skip left to the caller, and one function giving a
+        // cell's rewritten binding, bounds and lower bounds would serve both, and would
+        // replace the five-argument calls that fill this function. Found by reading;
+        // not run. (x-dup-08)
         fn push_cells(
             t: &Type,
             seen_cells: &mut AHashSet<usize>,

@@ -1,0 +1,14 @@
+// A generic function with a declared variable cannot use its own local generic
+// helper when the helper compares (or selects on) a value that holds both the
+// declared variable and the helper's parameter: the check accepts, the build refuses.
+//
+// run:      graphix --no-cache --check  t-bounds-generalize-nested-helper-build.gx   (accepted)
+//           graphix --no-cache --expand t-bounds-generalize-nested-helper-build.gx   (refused)
+// expected: the program builds and gives [2]
+// observed: "an instance at fn(x: i64) -> bool throws _ of a definition typed
+//           fn(p: _) -> bool"; writing `|p: i64|` makes it build and give [2]
+let f = 'a: Discernible |x: 'a, l: Array<i64>| {
+  let is = |p| (x, p) == (x, 2);
+  array::filter(l, is)
+};
+f("k", [1, 2])

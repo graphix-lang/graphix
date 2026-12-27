@@ -260,6 +260,25 @@ fn check_method_assertions<'a>(
         };
         for name in method.requires.iter() {
             let kind = DefAssertionKind::from_name(name).expect("method requirement");
+            // CR claude for claude: [bug/high] A trait method's `#[pure]`/`#[sync]` is
+            // judged here with `unresolved_trait_facts` joined in, and
+            // `resolve_trait_call_facts` gives every call of a constructor trait's
+            // method (`def.hole`: `Collection`) the async floor without looking for the
+            // implementation. So a `Display`, `Eq` or `Ord` impl whose body calls
+            // `Collection::len(t.0)`, `sum`, `is_empty` and so on is refused as impure,
+            // and so is one calling an ordinary trait's method on a receiver whose type
+            // is still open (`Score::score(a + 1)`). The same body in a called
+            // `#[pure]` lambda builds, and `--check` accepts the impl. For a method
+            // that gets a prototype (`build_prototypes`, just after this), judge here
+            // only what the definition's check knows, and leave its unresolved trait
+            // calls to `check_def_assertions`, which judges the prototype's instance at
+            // the analysis (its facts do not exist before then). A refusal must still
+            // name the method and the trait (pinned in cr_compiler_node.rs). For a
+            // method with no prototype, and for an uncalled `#[pure]` lambda, which the
+            // same floor refuses, resolve a constructor trait's implementation by the
+            // receiver. probe:
+            // design/review-2026-12-26/repro/c-lambda-b-pure-method-collection-call.gx
+            // (c-lambda-b-01)
             if let Some(message) =
                 crate::analysis::assertion_failure(kind, def, None, ctx)
             {
@@ -387,6 +406,23 @@ fn peel_bare_aliases(env: &Env, t: &Type) -> Result<Option<Type>> {
 fn receiver_constructor(env: &Env, t: &Type) -> Result<Option<(Type, Type)>> {
     let Some(cur) = peel_bare_aliases(env, t)? else { return Ok(None) };
     let Type::Set(ms) = &cur else {
+        // CR claude for claude: [bug/medium] The build refuses constructor trait calls
+        // the check accepts when the receiver is an applied alias. `app_split` splits a
+        // named type by its name, so for `type Rows<'a> = Array<{id: i64, v: 'a}>` the
+        // constructor here is `Rows<'_>`, no implementation matches it, and
+        // `Collection::fold(rows, ..)` fails with "no implementation of Collection for
+        // Rows<'_>". `type Opt<'a> = Array<['a, null]>` and `type M<'v, 'k> = Map<'k,
+        // 'v>` fail the same way. The check tries the split by name, then unfolds the
+        // alias (`relate_ref_app_left` in typ/sub.rs), and passes the call. The
+        // converse fails too: an `impl W for P<'_>` with `P<'a> = Array<('a, i64)>`
+        // passes the check for a receiver typed `Array<(i64, i64)>` and is not found
+        // here. Choose the implementation by the check's rule (the one whose
+        // constructor, applied, holds the receiver): where the constructor by name has
+        // none, expand the alias and split again, and compare an implementation written
+        // for an alias by its expansion. design/recursive_activations.md section 7
+        // still says a name is decomposed and never expanded; correct it in the same
+        // change. probe: design/review-2026-12-26/repro/t-sub-param-alias-receiver.gx
+        // and t-sub-param-alias-impl.gx (t-sub-01)
         return Ok(Type::app_split(&cur, env)?.map(|(ctor, _)| (ctor, cur)));
     };
     let mut work: LPooled<Vec<Type>> = ms.iter().rev().cloned().collect();
@@ -1252,6 +1288,23 @@ pub(crate) fn check_target(
                     canonical.resolved.as_ref().map_or("", |(r, _)| r.canonical_scope())
                 }
             },
+            // CR claude for eric: [bug/medium] A constructor trait may be implemented
+            // for a variant union by whoever names it, but the overlap check refuses
+            // two unions that can share a value, and one common tag is enough: a
+            // package with `type Opt<'a> = [`Some('a), `None]` and another with `type
+            // Slot<'a> = [`Full('a), `None]`, each with an `impl Collection`, load
+            // alone and are refused together, and a program with its own such type
+            // stops compiling when it adds one of them. No edit in the program that
+            // uses both packages fixes it. design/traits.md section 4 keeps structural
+            // targets to the trait's package to prevent exactly this ("never a
+            // load-time surprise between strangers") and does not mention the
+            // exception, which the book and design/recursive_activations.md section 7
+            // do, without this consequence. Either require `Abstract<..>` for a
+            // constructor-trait target outside the trait's package, or keep the
+            // exception and say in all three that such an impl is for a program, not
+            // for a package others load. probe:
+            // design/review-2026-12-26/repro/c-traits-ctor-impl-strangers-conflict.sh
+            // The choice is D97 in cr-discuss.md. (c-traits-04)
             Type::Variant(..) | Type::Set(_) => {
                 canonical.resolved.as_ref().map_or("", |(r, _)| r.canonical_scope())
             }
@@ -1418,6 +1471,17 @@ pub(crate) fn impl_head(
     head.target.collect_param_names(&mut in_target);
     // read before scoping the target adds its names
     let undeclared = in_target.iter().find(|name| !known.contains_key(*name)).cloned();
+    // CR claude for claude: [bug/medium] The target is never asked whether it holds a
+    // function type with quantifiers of its own, which is refused elsewhere
+    // (`QUANTIFIED_FN`). `impl T for fn<'b: Number>(x: 'b) -> 'b {}` is accepted, its
+    // `'b` belongs to no impl parameter so nothing seals it, and the check panics in a
+    // debug build with "Type::TVar survived zonk on impl target". An impl declared in a
+    // dynamic module's `sig` does the same. A release build has no such assertion and
+    // keeps the live cell in `ImplDef.target`, which the session image cannot encode
+    // (that part found by reading). Call `target.refuse_quantified_fns(env)?` once the
+    // target is scoped; `impl<'b: Number> T for fn(x: 'b) -> 'b` is the spelling that
+    // works. probe: design/review-2026-12-26/repro/t-fntyp-quantified-impl-target.gx
+    // (t-fntyp-02)
     let target = head.target.scope_refs_named(scope, &mut known);
     for tv in params.iter() {
         if !in_target.contains(&tv.name) {
@@ -1600,6 +1664,20 @@ fn check_core_method_body(
                 }
                 Ok(())
             }
+            // CR claude for claude: [bug/medium] The self-dispatch check knows the
+            // operators, interpolation and `dbg`, but not a call of the trait's own
+            // method: `cmp(b, a)` in an `impl Ord`, `Eq::eq(b, a)` in an `impl Eq` and
+            // `Display::fmt(w)` in an `impl Display` pass the check and then recurse
+            // without end (the `cmp` and `fmt` programs are OOM-killed at 6 GB), where
+            // `b < a`, `b == a` and `"[w]"` in the same places are refused. A `hash`
+            // returning a composite that holds `self`, such as `(w, 0)`, never finishes
+            // either: `dispatch_hash` guards only a result that is `self` itself. Match
+            // an `Apply` whose function names the trait's own method, bare or by path,
+            // for all three traits, and refuse it when an argument holds `self` by the
+            // same test the operators use (another trait's method, `Ord::cmp(a, b)` in
+            // an `impl Eq`, stays allowed); check `hash`'s result too. probe:
+            // design/review-2026-12-26/repro/c-traits-core-self-call-unrefused.sh
+            // (c-traits-03)
             ExprKind::Apply(app) if core == CoreTrait::Display => {
                 let is_dbg = matches!(&app.function.unparen().kind, ExprKind::Ref { name }
                     if &*name.0 == "dbg" || &*name.0 == "core::dbg");
@@ -1794,6 +1872,23 @@ impl Impl {
             )?;
         }
         let bscope = scope.append_place("impl", &spec, None);
+        // CR claude for claude: [bug/medium] The trait's dispatchers are imported into
+        // the impl's scope and the impl's methods are then bound there under their own
+        // names, so a bare `size(x)` in a method is the dispatcher if `size` is written
+        // later and this impl's own method if it is written earlier. Swapping two
+        // methods changes an answer (1 against 100 when `x` is another impl's type) or
+        // turns a valid program into a type mismatch: `impl<'a: Show> Show for
+        // Array<'a>` whose `debug` calls `show` on its elements is refused when `show`
+        // comes first. A trait's default bodies always dispatch, because
+        // `Trait::compile_defaults_block` binds them as `#name` (pin
+        // `default_calls_its_sibling_through_dispatch`). Bind the impl's methods the
+        // same way, keeping a `let rec` method's own name for its own body, and pin
+        // both orders. A runtime-only method (`Cast`'s two, `Eq::hash`) called bare by
+        // a sibling is accepted today only when it is written first, and refused as
+        // "never by a program" when it is written later: decide that case too, since
+        // binding as `#name` refuses it in both orders. probe:
+        // design/review-2026-12-26/repro/c-traits-impl-bare-sibling-order.sh
+        // (c-traits-02)
         ctx.env.import_glob(&bscope.lexical, Glob::Module(trait_def.path.clone()));
         let head_vars: LPooled<Vec<ArcStr>> =
             params.iter().map(|sr| sr.name().clone()).collect();
@@ -1861,6 +1956,21 @@ impl Impl {
             && let Some(rep) = ctx.env.abstract_reps.get(&id)
         {
             let inst = rep.instantiate_with(&tparams);
+            // CR claude for claude: [bug/medium] An `impl Cast for R {}` whose
+            // representation holds an abstract type with no `Cast` passes here, and
+            // `holds_beyond_data` and `uncastable_but` stop at `R` because it has an
+            // implementation, so nothing refuses it. Every write of `R`, and every read
+            // of it from data, then checks and fails at run time: with `type R =
+            // Abstract<{x: T, y: i64}>` and no `impl Cast for T`,
+            // `json::write_str(R(..))` always gives `JsonError("T has no Cast
+            // implementation")`, where `json::write_str({x: T(1), y: 2})` is refused by
+            // the check, as design/abstract_cast.md says it should be. Where the impl
+            // leaves a method to the representation, refuse it as a function or a
+            // reference is refused, and name the inner type. Judge it once the
+            // implementations beside it are registered, since `impl Cast for T` may be
+            // written below. probe:
+            // design/review-2026-12-26/repro/x-traits-abstract-cast-default-dead.gx
+            // (x-traits-abstract-05)
             if inst.holds_ref(&ctx.env) || inst.holds_fn(&ctx.env) {
                 bailat!(
                     spec,
@@ -2187,6 +2297,25 @@ impl Impl {
     /// finds nothing to give back. The hook sites of a type left with no
     /// implementation of a core trait go with it.
     fn give_back(&self, ctx: &mut ExecCtx<'_>) {
+        // CR claude for claude: [bug/medium] An impl of Eq, Ord, Display or Cast is
+        // lost to a function that outlives the block declaring it, while a user trait's
+        // impl is kept. give_back unregisters the impl and drops its hook sites, and
+        // take_site looks the hook up in the run-time env, whose view names no kept
+        // entry (keep_impl). So `==`, sorting, map keys, printing and writers go back
+        // to the default, and so does a function that calls `Eq::eq` or `Display::fmt`
+        // by name. In the REPL, a function kept in a `let mut` past its block finds
+        // none of the keys of a map it captured (the map was built in the impl's
+        // order), prints `A(1)` where it printed `A<1>`, and fails a cast the check
+        // accepted. design/module_system.md says what a kept function's view names
+        // keeps its meaning; its 'Not kept' list has no exception for core traits. Only
+        // a host that drops an expression reaches this: an impl in a function body is
+        // refused. Fix: when the type is declared in the same block, keep its core
+        // impls while a function made in that block lives, and let the hook lookup find
+        // the kept entry by abstract id. Decide too what a bare value of the type held
+        // outside prints and compares by: today it changes the same way. Probe:
+        // design/review-2026-12-26/repro/t-env-b-core-impl-lost-on-drop.sh Also
+        // reported as (x-rerun-2-02) with
+        // x-rerun-2-core-impl-dropped-under-saved-fn.sh. (t-env-b-01)
         if self.fulfils.is_none() && self.def.load.is_none() {
             ctx.keep_impl(&self.def);
         }
@@ -2459,6 +2588,20 @@ impl CallSite {
         }
         // A constructor trait selects by the receiver's outermost form.
         if def.hole {
+            // CR claude for claude: [bug/medium] The check accepts a constructor-trait
+            // call whose receiver is a bare variant, since `` `Some(i64) `` fits the
+            // implementation's filled target `Opt<'a>` in `apply_method_typing`
+            // (typ/bounds/uses.rs), but `receiver_constructor` cannot split a variant
+            // type into a constructor and a last parameter, so the build refuses the
+            // same call: `` Fun::fm(`Some(1), f) `` under `impl Fun for Opt<'_>` checks
+            // and then fails with "`Some(i64) is not a type constructor". The check
+            // already refuses the whole union written structurally (`` [`Some(i64),
+            // `None] ``: "a constructor trait requires one type constructor"), so it
+            // should refuse the lone variant too, where the method use is applied, and
+            // say to annotate the value with the named type: with `let v: Opt<i64> =
+            // ..` both accept. probe:
+            // design/review-2026-12-26/repro/x-traits-abstract-ctor-trait-unnamed-variant.gx
+            // (x-traits-abstract-03)
             self_t = match receiver_constructor(&ctx.env, &self_t)? {
                 Some((ctor, receiver)) => {
                     // the implementation is called with the receiver as
@@ -2558,6 +2701,16 @@ impl CallSite {
                 lhs: Arc::new(a.clone()),
                 rhs: Arc::new(b.clone()),
             }),
+            // CR claude for claude: [perf/high] `Ord::cmp(a, b)` becomes a select over
+            // the tuple `(a < b, a > b)`, and a tuple is strict, so a user's `cmp` runs
+            // twice for each call. An implementation that recurses through
+            // `Ord::cmp(xs, ys)`, the natural way to write a list or tree order, runs
+            // 2^n times: sorting two equal 20-element lists takes 6.8 s and 2 GB, and
+            // 24 elements is killed at 6 GB. Lower the call to one three-way comparison
+            // that runs `cmp` once and gives the ordering, in place of the two
+            // operators and the select. probe:
+            // design/review-2026-12-26/repro/x-traits-abstract-ord-cmp-doubles.gx
+            // (x-traits-abstract-01)
             (CoreTrait::Ord, Some(b)) => {
                 let lt = mk(ExprKind::BinOp {
                     op: crate::expr::BinOp::Lt,
@@ -2690,6 +2843,22 @@ impl CallSite {
                     mk(ExprKind::Block { exprs: Arc::from_iter([own, call]) })
                 }
             };
+            // CR claude for claude: [bug/medium] The arm for a member is a written test
+            // of the member's type, and `Solving::tested` reads a ⊥ in a written test
+            // as `Any`. For a member such as `B<Array<_>>` (what `B([])` is, under
+            // `type B<'a> = Abstract<'a>`) the arm tests for `B<Array<Any>>`, and since
+            // abstract parameters are invariant the member matches no arm: the check
+            // accepts `let mut v = null; v <- B([]); Show::show(v)` and the build
+            // refuses it with "missing match cases: nothing matches B<Array<_>>".
+            // `bottom_below` (D50) lets through only a parameter that is itself ⊥.
+            // Where the representation only reads the parameter, one that holds ⊥
+            // inside it should pass too when it is below the other side's parameter
+            // (`Array<⊥>` under `Array<T>`, never under `string`), so the test has to
+            // see both parameters. Its three callers need the same rule: the relation
+            // in `sub.rs`, the routing in `same_params`, and the run-time test in
+            // `is_a_int`. probe:
+            // design/review-2026-12-26/repro/x-traits-abstract-union-dispatch-empty-param.gx
+            // (x-traits-abstract-02)
             let pat = Pattern {
                 type_predicate: Some(mem),
                 structure_predicate: StructurePattern::Bind(literal!("#t").into()),

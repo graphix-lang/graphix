@@ -1,0 +1,28 @@
+// `why` over a collection call explains the prototype, which never runs, not the slots
+//
+// command (X = an empty scratch directory; run it twice, cold then warm):
+//   XDG_CACHE_HOME=X graphix --no-fusion debug --run x-image-why-collection-prototype.gx \
+//     -c "break n == 3" -c continue -c wait -c "why one" -c "why evs"
+//
+// expected: `why evs` says of a slot what `why one` says of the same call made
+//   directly: the select of `gate` holds arm 2 of 2, `never()` never has a value,
+//   and `n`, `limit` and `i` have values.
+// observed, cold: `why evs` follows `gate` to "the select's argument has had no
+//   value", then `limit`, `check`'s `i` and the callback's `i`, each "has no value,
+//   never written", and ends "the nothing starts in this expression" at the
+//   callback's parameter. The array has three elements and every slot has run.
+// observed, warm (from the image): `why evs` says only
+//   "the call has not been made: ("nop")(collection_element)".
+// `why tot`, a fold, answers the same two ways.
+let clk = sys::time::timer(duration:20.ms, true);
+let mut n = 0;
+n <- clk ~ n + 1;
+let check = |i: i64| {
+  let limit = i + 100;
+  let gate = select n > limit { true => i, false => never() };
+  gate
+};
+let one = check(1);
+let evs = array::map([1, 2, 3], |i| check(i));
+let tot = array::fold([1, 2, 3], 0, |acc, i| acc + check(i));
+(n, one, evs, tot)

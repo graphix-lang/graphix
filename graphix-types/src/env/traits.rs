@@ -816,6 +816,25 @@ impl Env {
         }
         let trait_id = im.trait_id;
         let mut list = list;
+        // CR claude for eric: [bug/medium] An `Ord` can come into force, or change, for
+        // a type whose values already key live maps, and those maps keep the order they
+        // were built in. In the REPL, `type K = Abstract<string>`, a map over `K`, then
+        // `impl Ord for K` in a later input: `m{K("D")}` was 4 and is now
+        // `MapKeyError`, though `m` still prints the key. A dynamic module that
+        // declares `type W; impl Ord for W` does the same when it reloads with a
+        // different order. design/traits.md (section 4) calls such a map silent
+        // corruption and gives it as the reason for coherence. D38 rules that a value
+        // compares by the implementation registered now, and a reload that changes a
+        // declared `Eq` or `Display` is pinned as supported, but neither says what
+        // becomes of maps already built. For `Ord`, which should hold: an
+        // implementation is refused outside the input or load that declares its type,
+        // and a declared `Ord` may not change on reload (whether two orders differ
+        // cannot be decided, so any new body would count); or the docs say that maps
+        // built before are invalid? probe:
+        // design/review-2026-12-26/repro/x-traits-abstract-ord-after-map.sh and
+        // design/review-2026-12-26/repro/x-traits-abstract-ord-reload-map.gx Also
+        // reported as (x-repl-01) with x-repl-later-ord-breaks-map.sh. The choice is
+        // D97 in cr-discuss.md. (x-traits-abstract-04)
         Arc::make_mut(&mut list).push(im);
         self.impls.insert(trait_id, list);
         Ok(None)
@@ -1036,6 +1055,26 @@ impl Env {
         if !im.declared && self.in_sibling(&im.scope) {
             return true;
         }
+        // CR claude for eric: [bug/medium] Because core traits skip this rule, an `impl
+        // Cast for C` that a dynamic module's body writes, for a type its sig declares,
+        // is visible outside the load although the sig does not declare it. A caller's
+        // verdict then depends on load order: the same text is refused when it is
+        // checked before the module loads and accepted after, and the accepted call
+        // fails with "C has no Cast implementation" once the module reloads without the
+        // impl. Eq, Ord and Display are visible the same way, but only change how
+        // values compare and print. An undeclared impl of the sig's own trait is
+        // refused in both orders. A static module differs again: the program around it
+        // sees the undeclared Cast impl, and a sibling module is refused with "the impl
+        // in module /d is not in its interface (declare `impl Cast for C;` there)".
+        // Question for Eric: should a load refuse an undeclared core impl of a type its
+        // sig declares, naming the line to add to the sig, or should the check hide it
+        // outside the load? I would refuse it at the load, so no value compares or
+        // prints by an impl the interface does not mention. Either way the refusal
+        // before the first load needs fixing: it calls a sig's `type C;` a Rust type
+        // (typ/mismatch.rs, `minted` in not_data), where it should name the sig line as
+        // the sibling message does. Probe:
+        // design/review-2026-12-26/repro/t-env-b-undeclared-core-impl-by-load-order.gx
+        // The choice is D97 in cr-discuss.md. (t-env-b-03)
         if CoreTrait::of_id(im.trait_id).is_none()
             && let Some(im_load) = &im.load
         {

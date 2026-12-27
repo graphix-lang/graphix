@@ -308,6 +308,19 @@ impl StructPatternNode {
             memo.footprints.get_or_insert_with(LPooled::take);
             memo.admits.get_or_insert_with(LPooled::take);
         }
+        // CR claude for claude: [dead/low] No caller can reach this refusal: `checking`
+        // is false in the one call from outside (`names_by_member_memo`) and only
+        // passed on after that. `inferred` is false at every outside call of
+        // `leaves_memo`, `footprint_memo` and `covers` too, so the inferred halves of
+        // `child_types` and all of `children_inferred` are dead. `array_len_coverage`
+        // has no caller, `is_array_slice` only calls itself, and `array_len_range` and
+        // `matches_anything` serve only `array_len_coverage`; they are `pub`, so
+        // nothing warns, and neither the workspace nor ../netidx uses them.
+        // `Leaf::fresh` is only copied through `merge_leaves` to a consumer that drops
+        // it. All of it belonged to the select check that 56282c9ad deleted: delete it,
+        // with the flags in `PatMemo`'s keys. design/or_patterns.md describes this
+        // refusal and `matches_anything` as live and changes with it. Found by reading
+        // the callers; not run. (x-typecheck-patterns-04)
         if checking {
             for (i, a) in alts.iter().enumerate() {
                 let Some(fp) = a.footprint_memo(env, &ts[i], sub, memo) else { continue };

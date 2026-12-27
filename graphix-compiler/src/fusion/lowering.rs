@@ -1804,6 +1804,23 @@ fn formal_slots(
         tail_invariant: Vec::new(),
     };
     for (i, fa) in g.typ().args.iter().enumerate() {
+        // CR claude for claude: [perf/high] A formal that is a tuple or struct pattern
+        // (`p@ (a, b)` included), or a `_` no declared signature names, refuses the
+        // whole lambda ("a formal has no name", "formal .. is destructured"). Every
+        // direct call of a pure function written `|(x, y), z|` or `|_, x|` therefore
+        // node-walks, and its tail recursion keeps an activation per call. A
+        // 300,000-pass `let rec go = |(i, a): (i64, i64)| ..` takes 22 s and 3.2 GB in
+        // a debug build, against 0.19 s and 86 MB when the parameter is named and a
+        // `let` destructures it. Collection callbacks and `let` already emit the same
+        // patterns (`emit_composite_binds`), and a `_` that a declared `fn(u: i64, ..)`
+        // names already fuses with no bind id. Give such a formal a slot under a name
+        // no program can write (`#arg<i>`, also in place of the declared name, so no
+        // body leaf resolves to the whole composite), and in `compile_into_function`
+        // bind the pattern's names over it at the body's (or tail loop's) head; `_`
+        // needs only the slot. Neither strict_fusion.md nor the book's recursion page
+        // names this limit. probe:
+        // design/review-2026-12-26/repro/f-lowering-destructured-formal.gx
+        // (f-lowering-01)
         let id = g.args().get(i).and_then(|p| p.single_bind_id());
         let name = match &fa.kind {
             FnArgKind::Positional { name: Some(n) } => n.clone(),

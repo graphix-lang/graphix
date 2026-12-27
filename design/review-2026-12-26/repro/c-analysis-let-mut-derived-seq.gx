@@ -1,0 +1,17 @@
+// Title: a seq/seqq step reads a stale value through a `let mut` whose initializer it wrote
+// Command: timeout -s KILL 60 graphix-fuzz run design/review-2026-12-26/repro/c-analysis-let-mut-derived-seq.gx
+// Expected: (6, 6, 6): `d` follows `b + 1` whether or not it is declared `mut`, so a
+//   step after `b <- 5` waits for the write to land, and a seqq capture of `d` is live.
+//   With `let d = b + 1` (nothing else changed) the program gives (6, 6, 6).
+// Observed: (1, 1, 6) in every mode, interpreter and JIT.
+let go = 1;
+let mut b = 0;
+let mut d = b + 1;
+let x = seq go { b <- 5; let s = d; s };
+let mut c = 0;
+let mut e = c + 1;
+let y = seqq go { c <- 5; let s = e; s };
+let mut f = 0;
+let g = f + 1;
+let z = seqq go { f <- 5; let s = g; s };
+(x, y, z)

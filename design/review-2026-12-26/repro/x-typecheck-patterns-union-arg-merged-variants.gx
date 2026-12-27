@@ -1,0 +1,13 @@
+// A union of same-shape products is refused at a parameter whose member holds a bounded 'a
+// cmd: timeout -s KILL 30 /home/eric/tmp/review-2026-12-26/bin/graphix --no-cache --check x-typecheck-patterns-union-arg-merged-variants.gx
+// expected: accepted: each member of v's type fits its own member of x's ((i64, i64) at 'a = i64)
+// observed: refused at f(v): "type mismatch [(string, i64), ('a: unbound within Number, i64)] does
+//           not contain ([i64, string], i64)": v's type merged to one tuple, which no member takes whole.
+//           The three calls above it check, so writing v's type down is what breaks the program.
+//           [`V('a), `V(string)] and [{v: 'a}, {v: string}] fail alike; ['a, string] and
+//           [Array<'a>, Array<string>] pass, as does the parameter with no bound on 'a.
+let f = 'a: Number |x: [('a, i64), (string, i64)]| 0;
+f((1, 1));
+f(("a", 1));
+|b: bool| f(select b { true => ("a", 1), false => (1, 1) });
+|v: [(string, i64), (i64, i64)]| f(v)

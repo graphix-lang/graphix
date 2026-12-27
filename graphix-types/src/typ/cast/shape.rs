@@ -91,6 +91,19 @@ impl ShallowScrutinee {
                     })
                     .is_break()
                 });
+                // CR claude for claude: [perf/medium] One union below the scrutinee's
+                // top with two members of one shape turns the shallow test off for
+                // every arm, and two structs with the same field count are one shape
+                // here. A list or array arm then runs the full `is_a` over the whole
+                // remaining value at each step, even when the pattern's element type is
+                // the scrutinee's own and nothing needs telling apart. A recursive walk
+                // of `List<[{a: i64, k: i64}, {a: i64, z: i64}]>` in a body that
+                // node-walks is quadratic: 24.3 s for 16000 elements with --no-fusion,
+                // against 1.17 s when the second struct has three fields. Test for a
+                // collision only at the parts the predicate narrows; a part it holds
+                // whole can be `Any`, as `shallow_child` already answers. probe:
+                // design/review-2026-12-26/repro/c-pattern-same-width-list-walk.py
+                // (c-pattern-02)
                 if collides {
                     return None;
                 }
@@ -605,6 +618,16 @@ fn target_admits_abstract(
 /// First abstract type in `src` with no `Cast` implementation that casting
 /// `src` to `target` would have to convert out of, or `None` if `src` can
 /// legitimately cast to `target`.
+// CR claude for claude: [structure/low] The same loop (skip a bottom member, stop at
+// the first that casts, else give the first that doesn't) is written five times here:
+// for the lower bounds of a rigid variable, a scheme and an open cell, for a source
+// union's members and for a target union's. The three variable arms also repeat the
+// push and pop on `beneath`, with a pop on each early return. One helper over an
+// iterator of types, and one block that takes a variable's address and lower bounds and
+// pops once, would remove about 70 lines and keep the five verdicts one rule.
+// `open_collision` below already has an enum over the three kinds of variable
+// (`OpenVar`, with `addr`) that the block can share, given a `lower`. Found by reading;
+// not run. (t-cast-07)
 pub(super) fn uncastable_source(
     env: &Env,
     seen: &mut RepSeen,
@@ -619,6 +642,24 @@ pub(super) fn uncastable_source(
         if matches!(&*t_head, Type::Any | Type::Bottom | Type::Hole | Type::Bound(_)) {
             return None;
         }
+        // CR claude for claude: [bug/low] A cast out of a declared type variable is
+        // judged by the variable's lower bounds only, and a declared variable has none,
+        // so its written bound is never read: `'a: W |x: 'a| cast<string>(x)` over an
+        // abstract `W` with no `Cast` impl passes the check and answers `InvalidCast`
+        // at every call, where `|x: W| cast<string>(x)` is refused. `Type::holds` reads
+        // lower bounds only as well, so `holds_ref` lets `'a: &i64 |x: 'a|
+        // cast<i64>(x)` through. The same loop is written here for a rigid, a scheme
+        // variable and an open cell. The `typed_bounds` loop at the end of the cell's
+        // arm does not help: only a cell bound to a rigid or scheme variable reaches
+        // it, and it reads the cell's own bounds, not that variable's. Judge the forms
+        // in one arm: the lower bounds where there are any, else a rigid's or scheme
+        // variable's `typed_bounds`, refused where any one of them is uncastable, since
+        // each holds every value. For `holds_ref` it is the other way about: a value
+        // can hold a reference only where every typed bound can. Make that change for
+        // the cast's question alone, since `holds` answers many others. A cell still
+        // open at the cast gathers bounds later, so judge it where the definition ends,
+        // or the verdict depends on statement order. probe:
+        // design/review-2026-12-26/repro/x-dup-cast-out-of-bounded-var.sh (x-dup-01)
         if let Type::Rigid(r) = src {
             let addr = r.slot_addr();
             if beneath.contains(&addr) {
@@ -1851,6 +1892,19 @@ fn rep_ambiguity(
         {
             return r;
         }
+        // CR claude for claude: [perf/low] The walk remembers a named type only when
+        // the part is itself a reference. A part of an expanded typedef is usually a
+        // cell bound to one: `ref_at` gives nothing for it, `rep_head` expands the
+        // reference again, and `once_node` keys on the fresh body, whose address never
+        // repeats. A typedef that names its parameter twice is therefore walked once
+        // per path. With `type P<'a, 'b> = {a: 'a, b: 'b}` and values nested by `mk =
+        // |x: 'a| -> P<'a, 'a> {a: x, b: x}`, checking `x == x` takes 0.7 s at depth 20
+        // and 11 s at 24, where the program without the comparison takes 0.14 s; `<`, a
+        // map key, sort and uniq grow the same way. Follow cells to the reference
+        // before asking `ref_at`, so an application met through a cell is visited once.
+        // probe:
+        // design/review-2026-12-26/repro/x-rerun-1-rep-ambiguity-dag-exponential.sh
+        // (x-rerun-1-04)
         walk(seen, ref_at(t), None, |seen| {
             let Some(head) = rep_head(env, t) else {
                 seen.env_read = true;

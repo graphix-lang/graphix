@@ -123,6 +123,17 @@ impl<'a> LocalScope<'a> {
     }
 
     fn module_binds(&self, kind: &ModuleKind, key: &str) -> bool {
+        // CR claude for claude: [bug/low] A dynamic module is taken to bind nothing,
+        // though its signature lists what a glob of it brings. So in a lambda inside an
+        // `on` or `seq` block, `mod m dynamic { sig { val n: string }; .. }; use m::*;
+        // n` keeps the redirect of an outer `n` and reads the outer binding's sample: 5
+        // where the same lambda outside the block reads "dyn". Look the key up in the
+        // `sig` of `ModuleKind::Dynamic`. That alone does not fix the usual form, `let
+        // st = mod m dynamic { .. }`: `shadow` records only a `mod` that is a statement
+        // of its own, so record a dynamic module written where a value is too, as
+        // `declared_modules` (`graphix-compiler/src/node/module/uses.rs`) finds it.
+        // probe: design/review-2026-12-26/repro/x-scoping-on-lambda-dynamic-glob.gx
+        // (x-scoping-06)
         let ModuleKind::Resolved { exprs, .. } = kind else { return false };
         let simple = !key.starts_with('/');
         let first = if simple { key } else { Path::parts(key).next().unwrap_or("") };
@@ -248,6 +259,23 @@ impl<'a> LocalScope<'a> {
                             map.retain(|k, _| !self.glob_binds(prefix, k));
                         }
                     } else if let Some(n) = u.bound_name() {
+                        // CR claude for claude: [bug/medium] A `use` inside a lambda
+                        // drops its name from the redirects as if it were a new local
+                        // binding, but it names a binding made outside the block. So
+                        // `on ev { let f = |z| { use self::n; let q = 0; n + z + q };
+                        // f(0) }` reads `n` live and gives a new value each time `n`
+                        // moves, off the block's clock, where the plain `n` and the
+                        // path `self::n` are sampled at the event; `use self::n as k`
+                        // and `use self::*` do the same, and a `seq` step's lambda
+                        // reads it live too. design/on_blocks.md says every outer
+                        // binding the block's text reads is taken at the event.
+                        // Redirect a name imported from outside the block to a sample
+                        // of the path it names. A `use` in a lambda cannot be refused
+                        // outright as one at the block's own level is: that refusal
+                        // tells the author to write it inside a lambda, and an import
+                        // of a function, a type or a module there is fine. probe:
+                        // design/review-2026-12-26/repro/x-scoping-on-lambda-import-live.gx
+                        // (x-scoping-07)
                         self.uses.push((n, &u.path));
                         map.retain(|k, _| !Self::key_matches(k, n));
                     }
@@ -1013,6 +1041,19 @@ fn rewrite_with_inner(
         // arm while an arm holding an issued call waits on its own completion.
         ExprKind::Select(s) => ExprKind::Select(SelectExpr {
             arg: Arc::new(match mode {
+                // CR claude for claude: [bug/medium] This wraps the scrutinee in
+                // `any(pc ~! e, e)` even when the select holds no call at all, and
+                // `any` does not fuse, so no select in a seq step can be native. `seq k
+                // { let o = #[native] select k { 1 => 2, _ => 3 }; o }` is refused with
+                // a message about `any(#seqpc.. ~! k, k)`, which the author never
+                // wrote; the same line builds outside a seq and in an `on` block, and
+                // the book says an attribute on a step reads as it would outside a seq.
+                // The wrapper serves a select whose arm holds an issued call. One with
+                // no call is a level, and `issue_expr` already fires the whole step
+                // value at entry. Wrap only when the select holds a call
+                // (`has_call(e)`). probe:
+                // design/review-2026-12-26/repro/t-seq-native-select-in-step.gx
+                // (t-seq-04)
                 Rewrite::Issue(issue) if !has_call(&s.arg) => {
                     entry_fire(rewrite(&s.arg, map), issue.pc)
                 }

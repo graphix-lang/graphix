@@ -1,0 +1,6 @@
+// Title: a refusal in a block prints the compiler's generated scope name
+// Command: graphix --check t-env-b-generated-scope-in-refusal.gx
+// Expected: the scope as the source names it, e.g. "T is already defined in a block in `/`"
+// Observed: "T is already defined in scope #fn<..>~<hash>::#do<..>~<hash>"
+let f = |x| { type T = i64; type T = string; x };
+f(1)

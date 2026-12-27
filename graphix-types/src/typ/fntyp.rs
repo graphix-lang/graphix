@@ -2468,6 +2468,16 @@ fn standing_cells(t: &Type, cells: &mut AHashSet<usize>, seen: &mut PinnedNodeSe
             return;
         }
         if let Type::Fn(ft) = t {
+            // CR claude for claude: [bug/medium] A cell in an implicit `throws` slot is
+            // kept from being named even where the signature prints it elsewhere, in a
+            // parameter's own `throws` clause. It keeps its generated name, and
+            // `suppress_throws` then drops the outer clause because the name starts
+            // with `_`. So `|xs, f| array::map(xs, f)` shows `fn(xs: Array<'a>, f:
+            // fn(x: 'a) -> 'b throws '_1) -> Array<'b>`, which hides that it throws
+            // what `f` throws, while the check refuses to use it as a function that
+            // does not throw. Exclude only a cell that stands nowhere but in implicit
+            // slots. probe: design/review-2026-12-26/repro/t-keys-hidden-throws.gx
+            // (driver t-keys-hover.py) (t-keys-06)
             if !ft.explicit_throws
                 && let Type::TVar(tv) = &ft.throws
                 && let Some(open) = tv.open_cell()

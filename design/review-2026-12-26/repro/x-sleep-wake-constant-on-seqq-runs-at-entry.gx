@@ -1,0 +1,20 @@
+// An `on` or `seqq` block whose event is a constant runs when its arm is first entered
+// in a later cycle, though entering an arm fires nothing.
+//
+//   graphix-fuzz run x-sleep-wake-constant-on-seqq-runs-at-entry.gx
+//
+// The arm is first taken in the third cycle. design/bind_driven_bodies.md, section 4: a
+// constant trigger "fires only in a birth, so such a seq never runs in a body entered
+// later"; the compiler warns of each of these blocks and says the same.
+// Expected, both engines: the last value is (7, 0, 0, 0, 0, 0)
+// Observed, both engines: the last value is (7, 1, 0, 7, 7, 0): `on 7`, `seqq let k = 7`
+//   and `seqq 7` ran; `let k = 7; on k` and `seq let k = 7` did not.
+let clk = array::iter(array::init(8, |i| i));
+let t = select clk { 0 | 1 | 5 => 0, _ => 1 };
+let mut a = 0; let mut b = 0; let mut c = 0; let mut d = 0; let mut e = 0;
+select t { 1 => { on 7 { a <- a + 1 }; 0 }, _ => 0 };
+select t { 1 => { let k = 7; on k { b <- b + 1 }; 0 }, _ => 0 };
+select t { 1 => { seqq let k = 7 { c <- c + k }; 0 }, _ => 0 };
+select t { 1 => { seqq 7 { d <- d + 7 }; 0 }, _ => 0 };
+select t { 1 => { seq let k = 7 { e <- e + k }; 0 }, _ => 0 };
+(clk, a, b, c, d, e)

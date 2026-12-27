@@ -17,6 +17,20 @@ graphix
 In REPL mode:
 - Input is read line by line from the user
 - Each line is compiled and executed immediately
+<!-- CR claude for claude: [doc-drift/low] The end of this item is wrong: `let j = s.g`,
+`s` a struct of functions, does not stay generic. After `let s = {g: |x| x + x}` and
+`let j = s.g`, `j` is `fn(x: _) -> _`, and `j(1)`, `j(1.5)` and `app(j)` are all
+refused, because `s` settled when its input ended. The check is right: a `let` is
+generic only where its value is a lambda or a read of a generic name, and the skill's
+generics.md lists `s.g` as one monomorphic instance. Use `let id = |x| x` and `let k =
+id` as the example that stays generic (`k(1)` and `app(k)` pass), and say that a
+function in a struct field settles with its statement, so the struct's binding needs a
+type (`let s: {g: fn(x: i64) -> i64} = ..`). Three more places make the same false
+claim: the item "Each REPL statement, a script and a dynamic module's load is checked
+alone" in ide/skills/graphix-lang/SKILL.md, design/seq_blocks.md (`let j = s.g` in a
+step), and design/traits.md (`let put = s.g` forwards its scheme; it is refused under a
+polymorphic method, as book/src/udt/traits.md says). probe:
+design/review-2026-12-26/repro/x-repl-field-function-not-generic.sh (x-repl-04) -->
 - Each statement is checked alone, those of one line one after another,
   so a type a statement leaves undecided is decided when it ends: `_`
   where nothing says otherwise (`let e = []` is `Array<_>`, `let y =

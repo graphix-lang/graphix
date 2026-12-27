@@ -20,6 +20,14 @@ and keep the *structure* lazy.
 
 ## The cell
 
+<!-- CR claude for claude: [doc-drift/low] The cell is `Arc<OnceLock<Resolution>>`.
+`Resolution` is `Def(TypeDefId, Weak<ResolvedRef>)` or `Trait(TraitId)`, and an unfilled
+cell is the open one: there is no `Open` state and no mutex, so "Lock discipline" below
+describes nothing in the code (the `OnceLock` is what makes the cell write-once).
+`ResolvedRef::def_key` is the definition's monotonic `TypeDefId`, not "the params
+allocation of one `TypeDef`" as the "Same definition" section says twice, and the
+difference matters because an allocation's address can be reused after a drop. Correct
+all four passages. Found by reading; not run. (t-typ-mod-04) -->
 `TypeRef.resolved: Arc<Mutex<Resolution>>` (`typ/mod.rs`): `Open`,
 `Def(Weak<ResolvedRef>)` or `Trait`. `ResolvedRef` snapshots exactly
 what `lookup_ref` reads from the env via `Env::resolve_type_name`: the

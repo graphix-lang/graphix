@@ -460,6 +460,25 @@ impl CallSite {
                     && let Some(node) = &mut arg.node
                 {
                     arg.stage = ArgStage::Running;
+                    // CR claude for claude: [bug/medium] Inside a seq step's fresh
+                    // frame this takes the `else` branch, which runs the default for
+                    // the first time without delivering what the frame owes it. A
+                    // statically resolved callee's default gets its captures fired when
+                    // the frame opens, and the dispatch below calls `deliver_owed` for
+                    // the instance, but the instance's refs do not name the default's
+                    // node. So in `let mut g = |#d: i64 = count(k), x| d + x; seq go {
+                    // let r = g(1); r }`, `d` is bottom at the first bind and the first
+                    // run waits for good (every later trigger is dropped), where the
+                    // same function bound with `let` answers 2. A default of
+                    // `read_all(path)` stalls the same way, and so does a call to `g`
+                    // inside a function the step calls. A default that only needs the
+                    // value (`#d = k`) or reads constants alone answers. Call
+                    // `deliver_owed` over the default node's refs before its first
+                    // update and `TrackedFires::restore` after it, as the dispatch
+                    // does, and pin the function value called by the step and one call
+                    // deeper. probe:
+                    // design/review-2026-12-26/repro/c-callsite-step-dynamic-default.gx
+                    // (c-callsite-02)
                     let tv = if birth && !crate::node::wake::in_fresh_frame(ctx) {
                         let frame = FreshFrame::open(ctx, |r| node.refs(r));
                         let tv = node.update(ctx).clone();

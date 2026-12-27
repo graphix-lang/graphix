@@ -1,0 +1,17 @@
+// A trait call over a union with a member `B<Array<_>>` (an abstract value
+// built from an empty array, its element type undecided) passes the check and
+// is refused by the build
+// run: graphix --no-cache --check x-traits-abstract-union-dispatch-empty-param.gx; echo $?
+//      graphix --no-cache --expand x-traits-abstract-union-dispatch-empty-param.gx; echo $?
+//      graphix-fuzz check x-traits-abstract-union-dispatch-empty-param.gx
+// expected: "B" (as with `B([1])`, or with `type B<'a> = Abstract<Array<'a>>`)
+// observed: --check exits 0; the build refuses `Show::show(v)` with "missing
+// match cases: nothing matches B<Array<_>>"; graphix-fuzz prints DIVERGENCE,
+// "the check accepted what the build refused"
+trait Show { val show: fn(self) -> string };
+type B<'a> = Abstract<'a>;
+impl<'a> Show for B<'a> { let show = |b| "B" };
+impl Show for null { let show = |n| "null" };
+let mut v = null;
+v <- B([]);
+Show::show(v)

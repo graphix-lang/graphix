@@ -524,6 +524,25 @@ fn warn_stale_consumer(
             });
             r
         };
+        // CR claude for claude: [bug/medium] A dynamic module consumes its source's
+        // events as an async builtin consumes its arguments', but only call sites are
+        // tested here, so it gets no warning. In an arm first taken after the program's
+        // first cycle, `mod m dynamic { .. source src }` over a standing `src` never
+        // loads: its status is neither null nor an error, its vals stay bottom, and
+        // nothing is logged. A source that changes while the arm sleeps is not loaded
+        // at the wake either. That is the rule (entering an arm fires nothing), and
+        // `count(src)` in the same arm is warned of. `warn_constant_action` misses it
+        // too: a literal source never loads in such an arm, or in a slot of
+        // `array::map` added later, and there the whole mapped array stops updating.
+        // Match a dynamic `NodeView::Module` in both walks, test what its source reads
+        // as a call's arguments are tested, and still walk the source for the calls in
+        // it. The remedies are the ones the builtin's message names: `source any(src, k
+        // ~ src)` (`k ~ src` alone loads at the entry but not when `src` changes
+        // later), move it out of the arm, or `fresh k { .. }`; for a literal, `k ~
+        // ".."`. Say in book/src/modules/dynamic.md that entering an arm does not load.
+        // probe: design/review-2026-12-26/repro/x-dyn-modules-arm-never-loads.gx Also
+        // reported as (c-module-05) with c-module-constant-source-in-arm.gx.
+        // (x-dyn-modules-02)
         let cs = match n.view() {
             NodeView::Lambda(_) | NodeView::SeqMachine(_) => return Ok(()),
             NodeView::Select(s)
@@ -539,6 +558,16 @@ fn warn_stale_consumer(
             NodeView::CallSite(cs) => cs,
             _ => return walk(n),
         };
+        // CR claude for claude: [bug/medium] Every `seq t { .. }` in a select arm whose
+        // trigger the arm does not bind is warned "this call consumes events". The call
+        // is the `#core::filter` the seq's lowering puts ahead of its machine, which
+        // the author never wrote, and the advice is wrong for it: feeding the trigger
+        // the arm's bind would run the seq at every entry of the arm. `seqq` and `on`
+        // in the same place are not warned of. Fix: walk past a call whose callee is a
+        // lowered name (`is_lowered`), and add such a seq to the accepted programs of
+        // `stale_consumer_warning`. probe:
+        // design/review-2026-12-26/repro/x-on-fresh-seq-in-arm-spurious-warning.gx
+        // (x-on-fresh-07)
         let consumes = super::callsite::static_builtin(ctx, cs).is_some_and(|b| {
             matches!(ctx.builtin_effect(b), Effect::Sync | Effect::Async)
         });
@@ -997,6 +1026,28 @@ impl Update for Select {
         let held = match woke && ctx.event.born() {
             false => None,
             true => {
+                // CR claude for eric: [bug/high] A rebirth clears the select's own
+                // memory but not the state inside its arms. In a function a seq step
+                // calls, an arm taken after the issue (when a reply arrives) is entered
+                // as a wake, so its calls are never `reborn` and still hold the
+                // previous run's results. The select fires on its scrutinee with that
+                // standing value and the step completes on it. A two-stage load called
+                // from a step, `select read_all(index)$ { p => read_all(p ~
+                // path_of(p))$ }`, returns run 0's text at every run and drops the read
+                // it just started; so does `select read_all(primary) { error as e =>
+                // read_all(e ~ fallback)$, s => s }`. The same select in the step's own
+                // text is right, and so is `e => fresh e { .. }` in the arm. The book
+                // (seq.md) says a step never completes on a value left standing from an
+                // earlier run, and seq_blocks.md 6.3 says a previous run's answer is
+                // never this issue's. The 11-11 ruling that such an arm is an arm like
+                // any other was asked about its constants firing; it does not say
+                // whether the arm keeps the last run's state. Proposed: mark every arm
+                // and guard here as owing a rebirth, and at its next entry start its
+                // state afresh without making the entry an event. If keeping the state
+                // is intended, both docs must say so and name `fresh` as the tool.
+                // probe:
+                // design/review-2026-12-26/repro/c-callsite-late-arm-keeps-last-run.gx
+                // The choice is D94 in cr-discuss.md. (c-callsite-01)
                 entered.clear(arms.len());
                 guard_ran.clear(arms.len());
                 *guard_shaped = false;
@@ -1096,6 +1147,28 @@ impl Update for Select {
                         let mut run = |ctx: &mut ExecCtx<'_>| match tracked {
                             None => wake::in_body(ctx, |ctx| pat.update(ctx)),
                             Some(tracked) => {
+                                // CR claude for claude: [bug/high] A call in a guard of
+                                // a step's select is never issued when the guard is
+                                // first reached after the step's entry, and the seq
+                                // hangs. `in_scope` delivers a guard no tracked fires,
+                                // on the ground that a guard reads only its pattern
+                                // binds. In a seq step that is not so: the lowering
+                                // makes the guard's call an issue atom that waits for a
+                                // fire of `pc` or of an argument's snapshot. `seq start
+                                // { select fetch(1) { n if under(limit) => 7, _ => 0 }
+                                // }` with an async `fetch` never completes, nor does it
+                                // with the guard `str::len("abc") == 3`, which works
+                                // outside a seq. Over a live scrutinee even a call that
+                                // reads the bind hangs: `select live(step) { n if n <
+                                // 20 => never(), n if under(n) => 7, _ => 0 }`, since a
+                                // live bind is passed live and leaves `pc` alone in the
+                                // snapshot. Deliver the step's entry to the guard as to
+                                // an arm, but from a bit of the guard's own: taking the
+                                // shared one would leave its arm's call unissued.
+                                // probe:
+                                // design/review-2026-12-26/repro/t-seq-guard-call-never-issued.gx
+                                // Also reported as (c-select-wake-02) with
+                                // c-select-wake-guard-call-never-issued.gx. (t-seq-02)
                                 tracked.in_scope(ctx, consumer, |ctx| pat.update(ctx))
                             }
                         };
@@ -1546,6 +1619,16 @@ impl Select {
                     Some(taken.untold(&format_compact!("the test {written}")))
                 })
             };
+            // CR claude for claude: [bug/medium] This names the scrutinee's whole type
+            // as what nothing matches, covered cases included. A select over a call's
+            // result, an unannotated `let` of a value, or in a seq step takes this
+            // path, so ``select f(`A(1)) { `A(n) => n, `B => 1 }`` over ``[`A(i64), `B,
+            // `C]`` says ``nothing matches [`A(i64), `B, `C]``, and the same select
+            // over an annotated binding says ``nothing matches `C``. Name only the
+            // members `most` does not hold, or let the routing refuse it with
+            // `Rem::format_missing`. probe:
+            // design/review-2026-12-26/repro/x-diagnostics-missing-names-all.sh
+            // (x-diagnostics-07)
             let missing = |e: anyhow::Error| match e.downcast_ref::<TypeMismatch>() {
                 Some(m) => {
                     anyhow!("missing match cases: nothing matches {} ({at})", m.actual())

@@ -231,6 +231,22 @@ fn use_tree(i: &mut Input, in_group: bool) -> R<UsePaths> {
             },
             |i| use_path(i, in_group)
         )?;
+        // CR claude for claude: [bug/low] A comment on a bare group (`{..}` with no
+        // path before it) of two or more paths parses, but the formatter can then
+        // refuse the file: `use`, `// both`, `{array::map, str::join};` gives
+        // "formatter bug: the formatted text lost or moved a comment or an attribute".
+        // It is the same inside a group (`use { // c {str::join, array::map},
+        // list::len}`), after a `::` (`use str:: // c {a::b, c}`), each with the
+        // comment on its own line, and for a comment ending a bare group's line.
+        // `UsePaths::comment` gives it depth 0 on the first path; where no other path
+        // shares that path's first segment the printer writes it on the path alone, and
+        // the reparse reads it at the path's last segment. Give a comment on a bare
+        // group to the group's first entry, at the depth a comment written on that
+        // entry has (its last segment, unless the entry is itself a group under a
+        // prefix). Refusing comments at the top level is not the fix: `use`, `// c`,
+        // `array::map;` formats today. probe:
+        // design/review-2026-12-26/repro/t-parser-b-use-comment-above-group.sh
+        // (t-parser-b-03)
         for c in comments.drain(..) {
             paths.comment(UseCommentKind::Above, c);
         }

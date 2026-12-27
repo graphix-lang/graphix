@@ -1,0 +1,14 @@
+// Title: A select or let with an abstract pattern refuses to fuse
+// Command: time timeout -s KILL 120 graphix --no-cache f-lowering-abstract-pattern.gx
+// Expected: `select w { W(0) => .., W(i) => .. }` compiles as `select w.0 { 0 => .., i => .. }`
+//   does (0.15 s here).
+// Observed (debug build): 8.2 s; `#[native]` says "abstract patterns are not lowered".
+type W = Abstract<i64>;
+let rec go = |w: W, a: i64| -> i64 select w {
+  W(0) => a,
+  W(i) => go(W(i - 1), (a + i) % 1000003)
+};
+let r = go(W(100000), 0);
+println(r);
+sys::exit(r ~ 0);
+0

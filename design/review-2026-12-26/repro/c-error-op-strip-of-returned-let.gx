@@ -1,0 +1,17 @@
+// A `$` or `?` over a let of known type is refused when the function also returns that let
+// Run: timeout -s KILL 30 /home/eric/tmp/review-2026-12-26/bin/graphix --no-cache --check c-error-op-strip-of-returned-let.gx
+// Expected: accepted (exit 0). `y` is a let of an annotated parameter, `[i64, null]`;
+//   run without --check it prints "got 1" and then 1.
+// Observed: exit 1, "the type of the operand of ? or $ is not known here: annotate it" at `y$`.
+// Each of these variants is accepted, and differs only as said:
+//   the value returned is not y:       { let y = x; println("got [y$]"); 0 }
+//   a select in place of the $:        println("got [select y { null as _ => 0, v => v }]")
+//   the parameter read directly:       { println("got [x$]"); x }
+//   the same block outside a function: { let x: [i64, null] = 1; let y = x; println("got [y$]"); y }
+// Refused in the same way, with every type written on the parameter or in a signature:
+//   |s: string| { let r = cast<i64>(s); println("got [r$]"); r }
+//   |p: string| { let r = sys::fs::read_all(p); let n = str::len(r$); (r, n) }
+//   |xs: Array<[i64, null]>| array::map(xs, |x| (x, x$))
+//   |rows: Array<{age: [i64, null], name: string}>| array::filter(rows, |r| r.age$ > 3)
+let f = |x: [i64, null]| { let y = x; println("got [y$]"); y };
+f(1)

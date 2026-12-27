@@ -1198,6 +1198,16 @@ impl<'a> Identity<'a> {
         }
     }
 
+    // CR claude for claude: [structure/low] This is `vars` again for a rigid: the
+    // `ByName` branch and the whole `Renaming`/`Across` branch (the pair lookup, the
+    // same-variable case and its rollback, the comparison of bounds, the lower bounds
+    // under `in_lower`) are the same lines with `bounds` for `above`. The one real
+    // difference is that a rigid is compared by address under `ByPosition` and
+    // `Collapsing`. A fix to the pairing made in one and not the other makes identity
+    // depend on which form a variable has. `IdVar` already lets `vars` take a cell or a
+    // scheme variable: give it a `Rigid` form, compare that form by address under those
+    // two pairings, and delete this function, about 85 lines. Found by reading; not
+    // run. (x-dup-06)
     fn rigids(&mut self, a: &super::RigidRef, b: &super::RigidRef) -> bool {
         let (x, y) = (a.slot_addr(), b.slot_addr());
         let Some(pairs) = &mut self.pairs else {

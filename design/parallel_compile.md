@@ -212,6 +212,23 @@ the body's state before any runs, one per statement, on the evaluation pool
 (`node::typecheck1_statements`); they join in evaluation order, and the
 first error in order is the body's.
 
+<!-- CR claude for claude: [doc-drift/low] This section is the reason compile tasks
+cannot race on inference cells, and the machinery it names is gone: `tvar::new_task`,
+`InTask`, `tvar::earlier_task`, `tvar::written`, the pin
+`a_stolen_job_runs_under_its_spawners_context`, and in the module checks
+`tvar::OwnWrites` and `tvar::decided`. What holds the rule now is `typ/tvar/arena.rs`: a
+cell records its owner scope, and a write to a cell whose scope is closed or not on the
+thread's stack is refused. `TaskContext::enter` sets the thread's scopes aside for each
+job; `bounds::in_task` gives a check's task a scope of its own, and only while a check
+by bounds runs, so an elaboration task has none and is held off the check's cells by
+their owner alone; `bounds::scoped` makes what is around it read-only. Rewrite the
+section around that, say what a new compile fork must enter in the check and in
+elaboration, name the pin that exists
+(`module_task_isolates_outer_cells_and_records_foreign_writes`), and drop the dead names
+from design/parallel_eval.md, design/architecture.md (`OwnWrites::enter_input`,
+`tvar::in_input`) and design/module_system.md (`tvar::decided`). probe:
+design/review-2026-12-26/repro/x-parallel-task-audit-dead.sh Also reported as
+(t-tvar-a-03), (c-module-03). (x-parallel-03) -->
 **Ownership.** Each parallel statement is a compile task with a fresh id
 (`tvar::new_task`, entered by `InTask`); a nested fork runs in its
 parent's task. The task, the level and the module's foreign-write record

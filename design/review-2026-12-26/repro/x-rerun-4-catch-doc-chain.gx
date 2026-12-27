@@ -1,0 +1,27 @@
+// Title: design/catch.md describes the chain rule the check no longer has
+// Command: timeout -s KILL 10 graphix --no-cache x-rerun-4-catch-doc-chain.gx
+// catch.md: a struct that ErrChain<E> contains is a chain, a call that makes
+//   'e a chain re-raises that chain (never nested), and ErrChain<ErrChain<X>>
+//   is ErrChain<X>. By it: (`Inner("a"), `Inner("a"), "look").
+// design/tvar_constraints.md and the code: only an operand visibly typed
+//   ErrChain<..> is extended; a lookalike or a type variable is wrapped whole.
+// Observed (0ea245d8e): the raise through f holds the chain `kept` was, whole,
+//   where the direct one holds `Inner; the lookalike is wrapped whole. And
+//   `let x: ErrChain<ErrChain<`A>> = never(); let y: ErrChain<`A> = x` is
+//   refused, "ErrChain<`A> does not contain ErrChain<ErrChain<`A>>".
+let f = |x: Result<i64, 'e>| -> i64 x?;
+let mut kept = never();
+{ catch(e) kept <- e; error(`Inner("a"))? };
+let r: Result<i64, ErrChain<`Inner(string)>> = kept;
+let mut generic = never();
+{ catch(e) generic <- e.0.error; f(r) };
+let mut direct = never();
+{ catch(e) direct <- e.0.error; r? };
+type Look = {cause: null, error: string, ori: Ori, pos: Pos};
+let l: Look = {cause: null, error: "look", ori: {parent: null, source: `Program, text: ""}, pos: {line: i32:1, column: i32:1}};
+let mut look = never();
+{ catch(e) look <- e.0.error; error(l)? };
+println("generic [generic]");
+println("direct [direct]");
+println("look [look]");
+sys::exit(sys::time::after_idle(duration:200.ms, 0))

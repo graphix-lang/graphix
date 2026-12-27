@@ -41,6 +41,17 @@ impl TextRefusal {
     /// What is refused of the type `t`, and why, in the words a refusal of
     /// `format` data ("JSON", "TOML") gives.
     pub fn told(&self, name: &str, t: &Type) -> (CompactString, CompactString) {
+        // CR claude for claude: [perf/low] Every type this message names is printed
+        // whole with `{}`, two to four times over, and `Display for Type` has no cap
+        // under these flags. A type that shares its parts prints as a tree: 18 lines of
+        // `let x = (x, x);` make a `json::write_str` refusal 3.7 MB, doubling with each
+        // line, where a type mismatch over the same `x` is 757 bytes. The TOML refusals
+        // do the same in `Walk::toml_root_refusal` and `toml_root_refusal` below, and
+        // in the `refuses {t}: {why}` messages at bounds/fix.rs and 2135 and
+        // bounds/generalize.rs. Print all of them through `BriefAsIs`, which cuts at
+        // 512 bytes and keeps the wording. probe:
+        // design/review-2026-12-26/repro/t-typ-print-textdata-refusal-tree.py
+        // (t-typ-print-03)
         let r = |t: &Type| t.resolve_tvars();
         let what = || format_compact!("{}", r(t));
         match self {
@@ -237,6 +248,15 @@ impl<'a> Walk<'a> {
         }
     }
 
+    // CR claude for claude: [bug/medium] This walk passes every `Type::App` unread, and
+    // `head`, `members`, `same_inner` and `toml_root_refusal` do not expand one either;
+    // only `unsupported_toml_leaf` does. So with `let keep = |c: Collection<[i64,
+    // string]>| c`, `json::write_str(keep(["5", 1]))` checks and writes untagged data,
+    // while the same value bound to `Array<[i64, string]>` first is refused.
+    // `toml::write_str` of a `Collection<i64>` holding an array checks too, and always
+    // fails at run time. Expand a filled application with `Type::app_filled` in `head`
+    // and here, and treat one whose constructor is open as an open variable. probe:
+    // design/review-2026-12-26/repro/t-typ-print-app-data-unjudged.sh (t-typ-print-01)
     fn walk(&mut self, t: &Type) -> Result<(), TextRefusal> {
         #[cfg(test)]
         WALK_STEPS.with(|n| n.set(n.get() + 1));

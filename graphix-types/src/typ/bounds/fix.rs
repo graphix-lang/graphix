@@ -796,6 +796,19 @@ impl Solving {
         };
         let held_start = mark.held.min(self.held.len());
         for i in held_start..self.held.len() {
+            // CR claude for claude: [bug/low] A held choice's outputs are taken to be
+            // the union's cells alone, but where the held value is an untyped lambda
+            // the choice also decides the lambda's parameters. They are not counted
+            // here or in `waiting_cells_with`, so a `$` or select over the parameter is
+            // paid first with the parameter as nothing. `f(|q| q$ + 1, n, "s")` over
+            // `k: [fn(x: 'a) -> i64, 'b], v: 'a, w: 'b` is refused, "fn(q: _) -> i64
+            // goes to no member", though 'b is string and the function member takes the
+            // lambda; annotating q, or a signature without the union, is accepted.
+            // Start also from the open cells in negative positions of the held value,
+            // and choose the member by the value's head so the choice does not wait for
+            // the lambda's result. probe:
+            // design/review-2026-12-26/repro/t-bounds-fix-held-lambda-param.sh
+            // (t-bounds-fix-05)
             reach_from(
                 (Pending::Held, i),
                 open_cells(&self.held[i].1).into_iter().collect(),
@@ -812,6 +825,23 @@ impl Solving {
         }
         let strip_start = mark.strips.min(self.strips.len());
         for i in strip_start..self.strips.len() {
+            // CR claude for claude: [bug/critical] A pending use's reach starts only
+            // from what it gives out, never from what can be pushed in through it: the
+            // parameters of a function, or the referent of a `&mut`, that flows through
+            // its operand. In `let v = a$; let cb = select c { true => |e| a <- e,
+            // false => null }; let r = cb$; r(5); v` inside a function, nothing says
+            // the pending `cb$` still feeds `a`, so `a$` is paid from the shape `a` has
+            // so far (`StripAction::Shaped`) and dropped, and the i64 that reaches `a`
+            // later never reaches `v`. The check gives an i64 the type Array<i64>, and
+            // a fused use of it panics and kills the runtime. `&mut a` in place of the
+            // callback does the same, and so does a select whose slice pattern binds
+            // the callback (`select [|e| a <- e] { [g, ..] => .. }`). At top level the
+            // same statements are a valid program and are refused (`[null, Array<i64>]
+            // does not contain i64`), unless `let v = a$` is moved last. Start each
+            // strip and select also from the open cells in negative positions of what
+            // flows into its operand (`collect_negative_open_in` finds them). probe:
+            // design/review-2026-12-26/repro/t-bounds-fix-strip-paid-before-write.gx
+            // (t-bounds-fix-01)
             let (_, out, raised, _, _) = &self.strips[i];
             let starts = open_cells(out)
                 .into_iter()
@@ -988,6 +1018,23 @@ impl Solving {
                 let (avs, bvs) = (open_cells(&a), open_cells(&b));
                 let ready =
                     avs.iter().chain(bvs.iter()).all(|v| self.fixable(&held, v, min));
+                // CR claude for claude: [bug/medium] A held choice waits for what feeds
+                // the value but not for what feeds the union's members, so a member
+                // another pending choice or `$` still feeds is fixed too early or taken
+                // as open. With `f = |v: ['a, 'b], p: 'a, q: 'b| -> 'a p` and `g = |v:
+                // ['c, 'd], q: 'd| -> 'c never()`, `let r = f(1, m, "s"); m <- g(2.5,
+                // "t"); r` is accepted (`f(1, 2.5, "s")` is refused) and the same two
+                // statements swapped are refused; another signature flips the other
+                // way, and annotating `m` with the type it is inferred to have turns an
+                // accepted call into a refused one. Statement order must not change a
+                // verdict. Ask that the members be unfed too, not counting other values
+                // held at the same union, nor a use that itself waits on this choice:
+                // `m <- 3; m <- null; let r = f(5, m, "s"); m <- r$` feeds 'a from the
+                // choice's own result, checks today, and must not become a "type
+                // inference cycle". probe:
+                // design/review-2026-12-26/repro/t-bounds-fix-held-choice-order.sh Same
+                // pass, other gaps: (x-typecheck-bounds-02), (t-bounds-relate-01).
+                // (t-bounds-fix-04)
                 if ready && free((Pending::Held, i), &avs) {
                     ready_held[offset] = true;
                     any_ready_held = true;
@@ -1027,6 +1074,26 @@ impl Solving {
                         groups.push((b, values));
                     }
                 }
+                // CR claude for claude: [bug/medium] The check's verdict depends on
+                // statement order here. The groups are paid in the order they were
+                // held, and paying one can send a type into the open member of the next
+                // group's union; that member then counts as decided, is fixed to that
+                // one type, and the next group's value is refused. With `id = |x: ['a,
+                // Array<'a>]| x` and `two = |x: ['a, Array<'a>], y: ['a, Array<'a>]|
+                // x`, `let t = two(v, [1.5]); v <- id([2]);` is accepted and the two
+                // statements swapped are refused (`[i64, Array<i64>] does not contain
+                // Array<f64>`); `two([2], [1.5])` passes and `two(id([2]), [1.5])` does
+                // not. Readiness asks only whether another pending use feeds the
+                // value's cells, never the union's. Either fix gives one verdict, but
+                // not the same one: taking `decided_in` for every ready group before
+                // the first is paid accepts both orders, as the direct call is; holding
+                // a group back while another held entry reaches its union's open
+                // members refuses both, as `v` annotated `[i64, Array<i64>]` is today,
+                // and two entries that reach each other's unions would then wait for
+                // ever. Pin both orders. probe:
+                // design/review-2026-12-26/repro/x-typecheck-bounds-held-union-order.sh
+                // Same pass, other gaps: (t-bounds-fix-04), (t-bounds-relate-01).
+                // (x-typecheck-bounds-02)
                 for (b, values) in groups.drain(..) {
                     let bvs = open_cells(&b);
                     let mut fixed: SmallVec<[TVar; 2]> = SmallVec::new();
@@ -1074,6 +1141,29 @@ impl Solving {
                         actions.push(StripAction::Ready);
                         any_strip_ready = true;
                     } else if ins.iter().any(quantified) {
+                        // CR claude for claude: [bug/medium] A `?` or `$` is refused
+                        // here whenever its operand's cell is quantified, even when
+                        // everything that reaches the cell is decided. A let becomes
+                        // quantified as soon as the function returns it, so `|x: [i64,
+                        // null]| { let y = x; println("[y$]"); y }` is refused as "not
+                        // known here" though `x` is annotated. So are the same body
+                        // over `cast<i64>(s)`, `sys::fs::read_all(p)` or `a[0]`, and
+                        // `|rows: Array<{age: [i64, null], name: string}>|
+                        // array::filter(rows, |r| r.age$ > 3)`. A `select` over the
+                        // same operand is accepted, and so is the strip once the let is
+                        // not returned. design/tvar_constraints.md says such a strip is
+                        // paid when the scheme closes, by the operand's shape. Try the
+                        // shape from the operand's lower bounds first (`shaped`,
+                        // looking through open cells whose own lower bounds are all
+                        // decided). Keep the refusal where a lower bound is undecided,
+                        // and where the cell is a parameter a caller of the
+                        // definition's result can still feed: in `|a: [i64, null]| {
+                        // let s = {h: |x| x$}; (s.h(a), s) }` the call inside gives `x`
+                        // a decided lower bound, but a later `s.h(error(`E))` widens
+                        // it. A callback's parameter that does not leave the definition
+                        // is not such a cell. probe:
+                        // design/review-2026-12-26/repro/c-error-op-strip-of-returned-let.gx
+                        // (c-error-op-01)
                         let unknown = anyhow!(
                             "the type of the operand of ? or $ is not known here: \
                              annotate it"
@@ -1107,6 +1197,22 @@ impl Solving {
                             }
                             None => {
                                 let ins = open_cells(&operand);
+                                // CR claude for claude: [bug/medium] This fixes every
+                                // open cell in the strip's operand, including a
+                                // callback's parameters and a `&mut`'s referent, where
+                                // the strip only needs to know which members are errors
+                                // or null. With `let g = select c { true => |v| [v],
+                                // false => null }` and `n: [i64, null]`, `g$(1)` then
+                                // `g$(n)` is refused ("i64 does not contain [i64,
+                                // null]"), while the two calls swapped, or one `let h =
+                                // g$`, are accepted. An optional `&mut last` over `let
+                                // mut last = null` refuses `*q <- 5` after `let q =
+                                // r$`, where a plain `&mut last` accepts it. Statement
+                                // order must not change a verdict. Fix only the cells
+                                // that decide the operand's members and leave those
+                                // under a function or `&mut` open. probe:
+                                // design/review-2026-12-26/repro/t-bounds-fix-strip-fixes-inside.sh
+                                // (t-bounds-fix-03)
                                 ins.iter().try_for_each(|v| self.fix(env, v))?;
                                 let raises = raised.is_some();
                                 if !strippable(env, &deep(&operand), raises)? {
@@ -1124,6 +1230,22 @@ impl Solving {
                                         return Err(placed(&made, unknown));
                                     }
                                 }
+                                // CR claude for claude: [bug/medium] A `$` or `?` over
+                                // a call's result is paid here, after later uses have
+                                // bounded its result, and their clash is placed at the
+                                // `$`. `let t = f(1)$; .. str::len(t)` is refused at
+                                // the `f(1)$` with `string does not contain i64`, and
+                                // the use that is wrong is never named. With the call's
+                                // result annotated, or with no `$`, it is refused at
+                                // the use, and a field read `t.b` is placed at the use
+                                // too, because a `Use` carries its own site and an
+                                // upper bound carries none. Record where an upper bound
+                                // was asked and place or tell the refusal there. D57 in
+                                // cr-discuss.md, not yet answered, asks the same
+                                // question for selects and has this shape among its
+                                // examples. probe:
+                                // design/review-2026-12-26/repro/x-diagnostics-strip-misuse-site.sh
+                                // (x-diagnostics-02)
                                 self.stripped(
                                     env,
                                     &deep(&operand),
@@ -2278,6 +2400,27 @@ impl Solving {
                 while idx < above_work.len() {
                     let u = above_work[idx].clone();
                     idx += 1;
+                    // CR claude for claude: [bug/high] The walk for what is asked of a
+                    // typed read stops at a called function's variable that a sibling
+                    // argument has reached (`copied_formal`), fixes that variable from
+                    // the sibling's value and takes the result as the demand, so the
+                    // annotation on the call's result is never read. `let rows:
+                    // Array<Row> = array::push([{n: "a", tag: null}], json::read(s)$)`
+                    // reads the row at `{n: string, tag: null}` and fails on a valid
+                    // row, and `let nums: Array<[i64, f64]> = array::push([0],
+                    // str::parse("1.5")$)` gives [0, 1], where the array literal gives
+                    // [0, 1.5]. `let r: Array<i64> = opt::or_default(json::read(s)$,
+                    // [])` is refused, "annotate it", though annotated. The rule
+                    // (generics.md) is that a typed read takes its type from the
+                    // annotation its call's result goes to and nothing from a sibling
+                    // argument; over `|x: 'a, y: 'a|`, `f(1, str::parse("1.5"))`
+                    // follows it and `f(1, str::parse("1.5")$)` does not. Walk through
+                    // such a variable when something above it asks for a type, and use
+                    // the sibling's type only when nothing does
+                    // (`opt::or_default(str::parse(s)$, 0)` unannotated must go on
+                    // reading an i64). probe:
+                    // design/review-2026-12-26/repro/t-bounds-fix-read-at-sibling-type.gx
+                    // (t-bounds-fix-02)
                     if let Type::TVar(c) = &u
                         && !c.is_bound()
                         && !quantified(c)

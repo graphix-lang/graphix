@@ -812,6 +812,19 @@ impl Built {
         }
         const WHY: &str = "its package's build read another declaration than this \
                            binding has (write the types on the binding)";
+        // CR claude for claude: [bug/low] This compares each parameter's kind with the
+        // kind built at that position, never its label, so a binding whose labels stand
+        // in another order than the package's build read is accepted and the Rust side
+        // reads one label's value as the other's. With str's source overridden by
+        // `--package` (documented as needing no rebuild, its signatures still checked
+        // on load) and `let replace = |#rep, #pat, s| 'str_replace`,
+        // `str::replace(#pat: "a", #rep: "b", "aac")` prints `aac` where it should
+        // print `bbc`, and nothing is reported. Record each labeled parameter's label
+        // in `Built` (as written, not as the Rust identifier `sig::ident` makes of it)
+        // and refuse here a binding whose labels are not the built ones in the built
+        // order, naming that order. Leave positional parameters free: they are read by
+        // position, and another name for one is harmless. probe:
+        // design/review-2026-12-26/repro/t-expr-builtin-label-order.sh (t-expr-02)
         for (i, (a, built)) in l.args.iter().zip(self.params).enumerate() {
             let b = bound(a.constraint.as_ref());
             if !built.reads(b) {

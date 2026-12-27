@@ -1,0 +1,21 @@
+// A fused collection init or map build that fails reports no location, so distinct failures print as one line.
+// Run:  timeout -s KILL 30 graphix --no-cache f-helpers-fused-failure-no-site.gx
+//       timeout -s KILL 30 graphix --no-cache --no-fusion f-helpers-fused-failure-no-site.gx
+// Expected (as --no-fusion prints): each failure names where it is, so the two inits and the two
+// map failures below are four reports.
+// Observed fused: two lines in all, neither with a place:
+//   collection init size 20000000 exceeds the 16777216 element limit
+//   references have no order, including under Any
+let mut n = 0;
+n <- select n { k if k < 1 => k + 1, _ => never() };
+type K = Abstract<Any>;
+let x = 1;
+let r: Any = &x;
+let k = K(r);
+let m: Map<K, i64> = {K("a") => 1};
+let i1 = |n: i64| #[native] array::len(array::init(n * 20000000, |i| u8:0));
+let i2 = |n: i64| #[native] list::len(list::init(n * 20000000, |i| i));
+let lit = |k: K, n: i64| #[native] {k => n};
+let get = |m: Map<K, i64>, k: K, n: i64| #[native] (m{k}, n);
+sys::exit(sys::time::after_idle(duration:500.ms, n ~ 0));
+(i1(n), i2(n), lit(k, n), get(m, k, n))

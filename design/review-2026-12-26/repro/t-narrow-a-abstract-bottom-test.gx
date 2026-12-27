@@ -1,0 +1,26 @@
+// A type test on an abstract type binds a name to a type its value does not have
+//
+// timeout -s KILL 30 /home/eric/tmp/review-2026-12-26/bin/graphix --no-cache t-narrow-a-abstract-bottom-test.gx
+//   (and again with --no-fusion; --check accepts the program)
+//
+// `empty` carries the parameter _ (bottom), so it passes the run-time test for
+// Stack<i64> (D50) and the pair (empty, 5) reaches the first arm. The check
+// says no (Stack<string>, i64) reaches that arm, so `g` is typed as a function
+// alone while it holds 5.
+//
+// expected: the check gives `g` the type [i64, fn(i64) -> i64] and refuses
+//   `g(1)`, as it does when Stack<'a> is replaced by Array<'a>
+// observed: the runtime thread panics in both engines:
+//   panicked at graphix-compiler/src/node/callsite/dispatch.rs
+//   value I64(5) is not a function
+//   Error: runtime did not respond
+//
+// With `(Stack<i64>, (i64, i64))` as the second member and `g.0 + g.1` as the
+// first arm's body, the JIT answers 0 and the node-walk answers nothing.
+type Stack<'a> = Abstract<Array<'a>>;
+let empty: Stack<_> = Stack([]);
+let f = |j: [(Stack<string>, i64), (Stack<i64>, fn(i64) -> i64)]| select j {
+  (Stack<i64>, _) as (_, g) => g(1),
+  (Stack<string>, _) as (_, n) => n
+};
+f((empty, 5))

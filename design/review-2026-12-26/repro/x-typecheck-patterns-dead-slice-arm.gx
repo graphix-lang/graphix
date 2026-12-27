@@ -1,0 +1,17 @@
+// A dead slice arm is accepted where the parameter is unannotated
+// cmd: timeout -s KILL 30 /home/eric/tmp/review-2026-12-26/bin/graphix --no-cache x-typecheck-patterns-dead-slice-arm.gx
+//      (and with --check)
+// expected: refused, "pattern .. will never match: .. an earlier arm takes every value it would"
+//           (the parameter written `x: Array<i64>` is refused so, and so is the unannotated
+//           `|x| select x { (a, _) => a, (a, 1) => a + 1, _ => 0 }`: "an arm nothing reaches is
+//           refused, over an undecided parameter too", design/tvar_constraints.md)
+// observed: --check exits 0; the program prints 1, the second arm never taken.
+//           `[] => 0, [] => 3` and `[1, ..] => 0, [1, 2, ..] => 3` pass the same way.
+let f = |x| select x {
+  [a, ..] => a,
+  [a, b, ..] => a + b,
+  _ => 0
+};
+let r = f([1, 2]);
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+r

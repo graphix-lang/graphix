@@ -1,0 +1,43 @@
+// MAX_REENTRY_TOTAL refuses `#[native]` on a non-recursive program, by core count and schedule
+//
+// `twice` is an ordinary helper; `app` uses it once, and its callback uses it 22
+// times. Nothing recurses and no function here is a run-time value.
+//
+// for i in 1 2 3 4 5 6 7 8 9 10; do graphix --no-cache --expand c-ctx-reentry-total.gx >/dev/null 2>&1; echo -n "$? "; done
+// taskset -c 0-3 graphix --no-cache --expand c-ctx-reentry-total.gx
+//
+// expected: exit 0 every time (with 15 of the `let`s it is)
+// observed: over all cores of a 32-thread box exit 0 in 4 of 10 runs, 1 in the other
+//   6; on 1, 2 or 4 cores refused 10 times of 10:
+//     #[native] expression did not fully fuse to native code:
+//       - call `twice(|y| y + 1, x)` has no static callee: its function is a
+//         run-time value, so it dispatches at run time
+//   The call it names differs from run to run. `--check` accepts it always.
+let twice = |f: fn(x: i64) -> i64, x: i64| -> i64 f(f(x));
+let app = |n: i64| -> i64 twice(|x| {
+  let a0 = twice(|y| y + 0, x);
+  let a1 = twice(|y| y + 1, x);
+  let a2 = twice(|y| y + 2, x);
+  let a3 = twice(|y| y + 3, x);
+  let a4 = twice(|y| y + 4, x);
+  let a5 = twice(|y| y + 5, x);
+  let a6 = twice(|y| y + 6, x);
+  let a7 = twice(|y| y + 7, x);
+  let a8 = twice(|y| y + 8, x);
+  let a9 = twice(|y| y + 9, x);
+  let a10 = twice(|y| y + 10, x);
+  let a11 = twice(|y| y + 11, x);
+  let a12 = twice(|y| y + 12, x);
+  let a13 = twice(|y| y + 13, x);
+  let a14 = twice(|y| y + 14, x);
+  let a15 = twice(|y| y + 15, x);
+  let a16 = twice(|y| y + 16, x);
+  let a17 = twice(|y| y + 17, x);
+  let a18 = twice(|y| y + 18, x);
+  let a19 = twice(|y| y + 19, x);
+  let a20 = twice(|y| y + 20, x);
+  let a21 = twice(|y| y + 21, x);
+  a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11 + a12 + a13 + a14 + a15
+    + a16 + a17 + a18 + a19 + a20 + a21
+}, n);
+#[native] app(3)

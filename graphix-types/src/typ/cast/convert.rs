@@ -280,6 +280,20 @@ pub(super) fn fields_in_own_class(
     fs: &[(ArcStr, Type, crate::typ::WrittenAt)],
     a: &ValArray,
 ) -> bool {
+    // CR claude for claude: [bug/medium] This never asks whether `fs` has fields the
+    // data lacks, so a struct member that must fill one with null ranks beside the
+    // member the data names in full, and an empty array passes for any struct. `{b: 1}`
+    // published and subscribed as `[{b: i64}, {a: [i64, null], b: i64}]` comes back as
+    // `{a: null, b: 1}` (name the extra field `z` and it comes back whole), and `[]`
+    // over `[{a: [i64, null]}, Array<i64>]` comes back as `{a: null}`, so a select on
+    // either takes the wrong arm. Try a member the data names in full before one with a
+    // field to fill, as a member that would drop a field already waits for one that
+    // reads the struct whole, and never rank an empty array as a struct. The last group
+    // needs the same order: data `[["b", "7"]]` over that union reads there as `{a:
+    // null, b: 7}`. A struct with a field to fill still comes before the array members,
+    // as a struct does now. probe:
+    // design/review-2026-12-26/repro/t-cast-omitted-field-beats-exact-member.gx
+    // (t-cast-04)
     a.iter().all(|p| match p {
         Value::Array(kv) if kv.len() == 2 => match (&kv[0], &kv[1]) {
             (Value::String(n), x) => fs
@@ -479,6 +493,13 @@ pub(super) fn integer(v: &Value, t: Typ) -> Option<Value> {
             secs + (secs < 0 && d.timestamp_subsec_nanos() > 0) as i128
         }
         Value::Duration(d) => d.as_secs() as i128,
+        // CR claude for claude: [bug/low] A decimal falls through to here, and netidx's
+        // cast refuses a negative one for an unsigned target without dropping its
+        // fraction, so `cast<u8>(decimal:-0.5)` is an InvalidCast while
+        // `cast<u8>(-0.5)` and `cast<u8>("-0.5")` are 0. Truncate a decimal to an i128
+        // in its own arm and let `of_int` judge the range, as the floats do. probe:
+        // design/review-2026-12-26/repro/t-cast-negative-decimal-fraction-to-unsigned.gx
+        // (t-cast-06)
         v => return v.clone().cast(t),
     };
     of_int(n, t)

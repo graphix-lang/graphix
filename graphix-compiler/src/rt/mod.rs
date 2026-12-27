@@ -788,6 +788,20 @@ impl GXHandle {
         }
     }
 
+    // CR claude for claude: [bug/medium] A caller waiting here is not freed when the
+    // runtime is interrupted or aborted during a compile. `exec` awaits only the reply,
+    // and the check never polls the control's flag, so the reply comes only when the
+    // check ends by itself. `interrupt`'s doc says it stops the runtime busy or idle,
+    // and the book says Ctrl-\ stops the runtime whether something is running or not.
+    // In a debug build the reset takes 0.03 s when a cycle spins, 6 s when the REPL is
+    // checking an unannotated 10-field state machine, and 31 s with 11 fields. The root
+    // fix is for the check to poll the control and end with an error when it is
+    // stopped. Racing the reply with the stop here frees an embedder's caller at once,
+    // but not the REPL: `Session::finish` in graphix-shell/src/lib.rs then waits up to
+    // `TEARDOWN_BOUND` (5 s) for the old runtime's thread, which is still checking.
+    // Such a race also needs a signal of its own: `aborted` wakes one waiter, and that
+    // is the run loop. probe:
+    // design/review-2026-12-26/repro/x-repl-interrupt-waits-for-check.py (x-repl-02)
     async fn exec<R, F: FnOnce(oneshot::Sender<R>) -> ToGX>(&self, f: F) -> Result<R> {
         let (tx, rx) = oneshot::channel();
         self.0.tx.send(f(tx)).map_err(|_| self.stopped("runtime is dead"))?;

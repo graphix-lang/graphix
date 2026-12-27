@@ -541,6 +541,22 @@ fn graphix_f32_rem(a: f32, b: f32) -> f32 {
 }
 
 /// A collection init count past the element limit, on the cycle it fired.
+// CR claude for claude: [bug/low] This helper, `graphix_map_ref`,
+// `graphix_map_finalize` and `graphix_valarray_into_cmap` report a failure (an oversize
+// init, a map key that holds a reference) with no location, where the node-walk gives a
+// site and fused integer division does too. The shell prints each distinct report once,
+// so failures at different sites collapse into one line: in the probe four failures
+// print as two lines, neither with a place. Intern a `diagnostic_site` at the emit
+// sites, as `report_int_div` does, and pass it in: the map literal's and the lookup's
+// own spec, and for the two collection helpers the call's (`callsite.spec`, which
+// `MapQBase::emit_clif_call` holds), because the node's own spec is the stdlib
+// wrapper's body and names no call of the program (two oversize `array::init` calls
+// print as one report in the node-walk too). For the map helpers a null site can
+// replace the check flag. `log_init_oversize`, `pairs_to_map` and `map_get`, which
+// exist only to pass no spec, then go away. The pin
+// `init_oversize_is_logged_by_both_engines` checks only the count, so it should check
+// the site as well. probe:
+// design/review-2026-12-26/repro/f-helpers-fused-failure-no-site.gx (f-helpers-01)
 fn graphix_init_oversize(n: i64) {
     crate::node::collection::log_init_oversize(n)
 }

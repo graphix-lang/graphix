@@ -1,0 +1,14 @@
+// The same defect as t-bounds-generalize-nested-helper-build.gx where the helper
+// is returned: the check AND the build accept, and the call never has a value.
+//
+// run:      timeout -s KILL 5 graphix --no-cache t-bounds-generalize-nested-helper-run.gx
+// expected: true
+// observed: no value; stderr says "s(2): binding the callee failed: a run-time bind
+//           at s(2) did not type: an instance at fn(i64) -> bool of a definition
+//           typed fn(p: _) -> bool"
+let f = 'a: Discernible |x: 'a| {
+  let is = |p| (x, p) == (x, 2);
+  is
+};
+let s = f("k");
+s(2)

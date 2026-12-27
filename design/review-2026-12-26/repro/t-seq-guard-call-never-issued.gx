@@ -1,0 +1,32 @@
+// A call in a guard of a step's select is never issued when the guard is first
+// reached after the step's entry: the seq hangs.
+//
+// command: timeout -s KILL 10 graphix --no-cache t-seq-guard-call-never-issued.gx
+//          (the same with --no-fusion)
+//
+// expected: `a` to `e` all print 7: `limit` is 5 and `under(5)` is true.
+// observed: `a`, `b` and `c` print 7; `d` and `e` never print. `a` has no call
+//           in its guard, `b`'s guard call reads the pattern bind, `c`'s
+//           scrutinee is there at entry. In `d` (a scrutinee that answers later)
+//           and `e` (a guard reached when a live scrutinee moves) the guard's
+//           call is never issued, so the guard is bottom and the step never ends.
+let mut step = 0;
+step <- select step { n if n < 40 => n + 1, _ => never() };
+let start = select step { 10 => step, _ => never() };
+let limit = 5;
+let under = |n: i64| n < 50;
+let fetch = |n: i64| sys::time::after_idle(duration:5.ms, n);
+
+let a = seq start { select fetch(1) { n if limit < 50 => 7, _ => 0 } };
+let b = seq start { select fetch(1) { n if under(limit + n) => 7, _ => 0 } };
+let c = seq start { let r = fetch(1); select r { n if under(limit) => 7, _ => 0 } };
+let d = seq start { select fetch(1) { n if under(limit) => 7, _ => 0 } };
+let e = seq start {
+    select live(step) { n if n < 20 => never(), n if under(limit) => 7, _ => 0 }
+};
+println("a [a]");
+println("b [b]");
+println("c [c]");
+println("d [d]");
+println("e [e]");
+sys::exit(sys::time::after_idle(duration:300.ms, step ~ 0))

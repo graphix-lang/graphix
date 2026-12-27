@@ -1,0 +1,31 @@
+// A dynamic module in an arm first taken later never loads, and the check does not warn.
+//
+// timeout -s KILL 30 graphix --check x-dyn-modules-arm-never-loads.gx
+// timeout -s KILL 30 graphix --no-cache x-dyn-modules-arm-never-loads.gx
+//
+// Entering an arm fires nothing its captures hold (design/bind_driven_bodies.md), so `source src`
+// is never an event and the module never compiles. The check warns of that shape for a builtin
+// (`count(src)` below: "this call consumes events, and entering its arm fires nothing it reads").
+//
+// expected: a warning at `mod m dynamic` as well as at `count(src)`
+// observed: one warning, at `count(src)`; the run prints "status none, m::v none": no null, no
+//           DynamicLoadError, nothing logged. With `source n ~ src` it prints "status arrived, m::v 1".
+let tick = sys::time::timer(duration:50.ms, 3)$;
+let mut n = 0;
+n <- tick ~ n + 1;
+let src = "let v = 1";
+let mut status = "none";
+let mut value = "none";
+select n >= 2 {
+    true => {
+        let st = mod m dynamic { sig { val v: i64 }; source src };
+        status <- st ~ "arrived";
+        value <- "[m::v]";
+        let c = count(src);
+        null
+    },
+    false => null
+};
+let out = sys::time::after_idle(duration:500.ms, n) ~ "status [status], m::v [value]";
+sys::exit(sys::time::after_idle(duration:100.ms, out ~ 0));
+println(out)

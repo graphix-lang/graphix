@@ -442,6 +442,20 @@ impl Rem {
     }
 
     /// Format an unmatched select remainder as the patterns/types that are missing.
+    // CR claude for claude: [bug/medium] A select's refusal prints what the arms leave
+    // with a plain `{t}`: no Brief cap and no DerefTVars. A type that shares its parts
+    // prints as a tree, so `select (y20, true) { (_, true) => 1 }` over a 20-level
+    // chain of pairs is refused with 7 MB of text and y24 with 117 MB, while any other
+    // mismatch on the same binding stops at Brief::BYTES. Solved cells also print as
+    // variables: `let a = 1; let y = (a, a); let z = (y, y); select z { (1, _) => 1 }`
+    // says "nothing matches ('_1, '_1)". `dead_arms` prints "the value is .." uncapped
+    // the same way. The pin `shared_residual_missing_cases_is_brief` now expects a 720
+    // KB message, so it holds the regression in place. Print the parts here and in
+    // `dead_arms` through Brief, stop the assembled text at Brief::BYTES, and give the
+    // pin its short text back. probe:
+    // design/review-2026-12-26/repro/x-typecheck-patterns-refusal-prints-tree.gx Also
+    // reported as (x-rerun-4-04) with x-rerun-4-refusal-unbounded.sh.
+    // (x-typecheck-patterns-01)
     pub(super) fn format_missing(&self, env: &Env) -> CompactString {
         ensure_sufficient(|| match self {
             Rem::Plain(t) => format_compact!("{t}"),

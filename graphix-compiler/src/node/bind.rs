@@ -212,6 +212,18 @@ fn walk_unguarded_rec(e: &Expr, scope: &mut SmallVec<[(ArcStr, bool); 8]>) -> Re
                 Ok(())
             }
         }
+        // CR claude for claude: [bug/low] A `use` in the block does not shadow the
+        // recursive function's name here, so `let rec f = |x: i64| { use array::len as
+        // f; f([x]) }` is refused as an unguarded recursive call, though `f` in the
+        // block is `array::len`. The same body is accepted without `rec`, or with `let
+        // f = array::len;` for the `use`. Before walking the statements (a `use` holds
+        // through its whole block), push the `bound_name` of each item of the block's
+        // `use` statements into the scope as not recursive, and do the same for a
+        // `fresh` body in the `Seq` arm above, the only other statement list here that
+        // may hold a `use`. A glob is refused wrongly too (`let rec len = |x: i64| {
+        // use array::*; len([x]) }`) and has no `bound_name`: whether it brings the
+        // name has to be asked of the environment. Probe:
+        // design/review-2026-12-26/repro/c-bind-rec-use-shadow.gx. (c-bind-03)
         Block { exprs } => {
             let mark = scope.len();
             let mut r = Ok(());
@@ -288,6 +300,17 @@ fn scheme_named(ctx: &CompileCtx, scope: &Scope, name: &ModPath) -> Option<Type>
 }
 
 /// The target binding of a scheme-forwarding expression (`f`, `c ~ f`, ...).
+// CR claude for claude: [bug/low] This and `forward_scheme_ref` do not see through a
+// `ForkControl` node, while `Bind::compile` finds the forwarded scheme from the AST,
+// where the attribute does not hide the name. For `let f = |x| x; #[serial] let g = f;
+// (g(1), g("s"))` the value compiles to a `ForkControl` around the `Ref`, so the `Ref`
+// is not given f's scheme, its own copy keeps an open cell, and a debug build's --check
+// panics in `assert_node_zonked`. Any function does it, `|x: i64| -> i64 x + 1`
+// included, and so does `let g = #[serial] f`; without the attribute each is accepted.
+// The binding itself still takes f's scheme, so calls through g are typed correctly,
+// and a release binary of 12-16 prints (1, "s"). Give both functions a `ForkControl`
+// case. probe: design/review-2026-12-26/repro/c-node-mod-fork-attr-generic-alias.gx
+// (c-node-mod-02)
 fn scheme_ref_target(node: &Node) -> Option<BindId> {
     match node.view() {
         NodeView::Ref(r) => Some(r.id),
@@ -949,6 +972,20 @@ impl Bind {
                     });
                 }
                 checked?;
+                // CR claude for claude: [bug/medium] The annotation of a destructuring
+                // `let mut` does not hold its names: `let mut (a, b): (i64, i64) = (1,
+                // 2); a <- "bad"; a` checks and prints "bad", where `let mut a: i64 =
+                // 1; a <- "bad"` is refused. `destructure_let` only routes the
+                // annotated type into each name's cell, so a write joins its own type
+                // in beside it. A write through `&mut a` and the annotated lets of
+                // `seq`, `seqq`, `on` and `fresh` do the same (`trigger_snapshot`
+                // declares the cells of a seq with an annotated pattern and relies on
+                // it to seal them). Where the let is annotated, bound each name's cell
+                // above by its part of the annotation, and pin the destructured forms
+                // beside `seq_let_annotation_seals_trigger_cell`, which covers one name
+                // only. probe:
+                // design/review-2026-12-26/repro/x-rerun-3-annotated-destructure-write.gx
+                // (x-rerun-3-02)
                 if b.pattern.single_bind().is_none() {
                     let pat = self.pattern.by_bounds(ctx).at(&self.spec)?;
                     super::pattern::destructure_let(
@@ -1090,6 +1127,21 @@ impl Update for Bind {
         }
         // a seq machine's own state (its `pc`, a `seqq`'s first credit)
         // is born with the machine, in whatever body it is first run
+        // CR claude for claude: [bug/medium] This births more than a machine's own
+        // state. Any lowered name bound to a constant passes, and the lowering also
+        // gives `#` names to the program's own constant event: `#onk` for `on 7`,
+        // `#seqqrequest` for `seqq 7` and for a `seqq { .. }` with no trigger (bound to
+        // `true`), `#seqbind` for `seqq let k = 7`. So those blocks run when an arm, or
+        // a collection slot added later, is first entered after the program's first
+        // cycle, in both engines. `bind_driven_bodies.md` section 4 says a missing or
+        // constant trigger never runs in a body entered later, and
+        // `warn_triggerless_seq` tells the user so about these very blocks. `seq 7`,
+        // `seq { .. }` and `let k = 7; on k` follow the rule. Birth only the lets the
+        // lowering makes for the machine itself (`pc`, the `seqq` activation credit),
+        // marked as such by the lowering and not recognized by the `#`, and pin the
+        // four forms in an arm entered later. probe:
+        // design/review-2026-12-26/repro/x-sleep-wake-constant-on-seqq-runs-at-entry.gx
+        // (x-sleep-wake-02)
         let machine_birth = !self.ever_published
             && !ctx.event.born()
             && matches!(self.node.view(), NodeView::Constant(_))

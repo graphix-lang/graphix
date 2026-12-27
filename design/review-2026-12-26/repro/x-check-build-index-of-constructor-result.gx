@@ -1,0 +1,16 @@
+// An index, or the `.0` of an abstract, is refused on what a function generic
+// over a constructor trait returns, though the type is known at the call.
+//
+// run:      graphix --no-cache --check x-check-build-index-of-constructor-result.gx
+// expected: accepted, as each of these is (each run gives the right value):
+//             b[0..1]    &b[0]    f({"a" => 1}){"a"}    array::len(b)
+//             select b { [x, ..] => x, _ => 0 }
+//             let b: Array<i64> = f([1, 2]); b[0]$
+//             Collection::filter([1, 2], |x| x > 1)[0]$      (no function between)
+//             let f = |c| Collection::filter(c, |x| x > 1)   (parameter unannotated)
+// observed: "self<'a> is no array and no bytes" at `b[0]`
+//           (`|c: Collection<'a>| c` alone gives "'#c<'a> is no array and no bytes";
+//           an `Abstract` result read with `.0` gives "self<'b> has no element 0")
+let f = |c: Collection<i64>| Collection::filter(c, |x| x > 1);
+let b = f([1, 2]);
+b[0]$

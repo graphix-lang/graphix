@@ -222,6 +222,24 @@ pub(crate) fn step<M: SubMode>(
         (Type::App(c, x), Type::Ref(_)) => {
             return relate_ref_app_right(m, env, c, x, &sup, &sub);
         }
+        // CR claude for claude: [bug/high] A named type against a union that holds a
+        // constructor application is unfolded here before the union's members are
+        // tried, so `L<i64>` never matches the `'c<i64>` in `['c<i64>, null]` when L is
+        // an alias of a variant, a union of variants or an Error: the unfolded body has
+        // no constructor to split, and `alike` drops the application. The arms above
+        // relate the two by name only when the application stands alone. With the
+        // book's `L` and its Collection impl, a function returning `['c<i64>, null]`
+        // passes the check and then panics the debug build ("InstanceTypes::copied
+        // succeeded but bounds::instance failed"), the same function called through an
+        // array passes the check and fails to bind at run time, and a parameter typed
+        // `['c<i64>, null]` refuses an `L<i64>`. Every one of these works for Array.
+        // Let below_union weigh the reference itself against the union's App members,
+        // by relate_ref_app_left's rule, beside the members its unfolded form fits. Do
+        // not commit to the first App that takes it: `f(l, [1], l)` over `|x: ['c<i64>,
+        // 'b], d: 'c<i64>, y: 'b|` is accepted today with 'c the Array and 'b the L.
+        // Extend `bounds_type_app_in_union_and_alias_accepted` past Array. probe:
+        // design/review-2026-12-26/repro/x-rerun-1-ctor-app-in-union-union-alias.sh
+        // (x-rerun-1-01)
         (Type::Ref(_), _) | (_, Type::Ref(_)) => return m.unfolded(env, &sub, &sup),
         _ => (),
     }
@@ -256,6 +274,38 @@ pub(crate) fn step<M: SubMode>(
             return Err(m.mismatch(&sub, &sup));
         }
     }
+    // CR claude for claude: [structure/medium] The rule for a variable below a type
+    // (the same-variable member test, `push_through`, the loop over its upper bounds
+    // that skips markers and tells a miss from a hard error, `pop_through`, then
+    // `below_union` or a mismatch) is written three times in a row, for a rigid, a
+    // scheme variable and a cell, about 42 lines each; the rule for a type below a
+    // variable's lower bounds is written three times just above. They differ only in
+    // accessor names and in how a union's member is read, `decided` for the first two
+    // and `prepare` for the cell. This is the core of the subtyping check, and a change
+    // made to one form and not the others gives declared and inferred variables
+    // different rules. Two helpers, one over a slice of lower bounds and one over an
+    // address and a slice of upper bounds, leave each form its accessors and its
+    // same-variable test. Found by reading; not run. (x-dup-05)
+    // CR claude for claude: [bug/high] A declared variable related to a union with a
+    // bare open member (`Option<'q>`, `['q, null]`, `['q, Error<'e>]`) is taken as its
+    // bound, not as itself: the trial of each of `v.bounds()` against the whole union
+    // succeeds by writing the bound into the open cell, so `below_union` never sees the
+    // variable. `let f = 'a: Number |x: 'a, y: 'a| -> 'a opt::or_default(x, y)` is
+    // refused ("'a: unbound within Number does not contain Number .. drop `-> 'a`"),
+    // and so is the same function with `'a: Any`, while the bare `|x: 'a, y: 'a|`
+    // passes. The same happens to `let r = select c { true => x, false => null };
+    // opt::or_default(r, y)`. With a trait bound the trait becomes a value's type: `let
+    // f = |c: bool, x: S| { let r = select c { true => x, false => null }; opt::map(r,
+    // |v| S::s(v)) }; f(true, 1)` passes the check and the build refuses it, "no
+    // implementation of S for S". The bound should decide only what the union's other
+    // members take of it (`'a: [i64, null]` into `['q, null]` must still split, and
+    // `'a: Array<i64>` into `[Array<'q>, null]` must still go by its bound); a bare
+    // open member should be given the variable itself, never its bound. The Scheme and
+    // TVar arms below are copies of this block, so one helper should hold the rule for
+    // all three. Pin the `'a: Any` and `'a: Number` forms beside the bare one, and the
+    // trait form through the build. probe:
+    // design/review-2026-12-26/repro/x-typecheck-generics-declared-var-becomes-bound.sh
+    // (x-typecheck-generics-01)
     if let Type::Rigid(v) = &sub {
         if let Type::Set(ms) = &sup
             && ms
@@ -755,6 +805,21 @@ pub(crate) fn relate_fn_core<M: SubMode>(
                                         )
                                     }
                                 };
+                                // CR claude for claude: [bug/low] The message prints
+                                // `wanted`, the declared default's type, as the
+                                // parameter's type. For `?#d: [i64, string] = i64` over
+                                // `|#d: [i64, string] = 1, x|` it says the default does
+                                // not fit `?#d: i64` and advises `?#d: i64 = [i64,
+                                // string]`. That narrows the parameter to i64, and then
+                                // `f(3)` and `f(#d: "a", 3)` are both refused. Quote
+                                // the declaration as written in the first place (`?#d:
+                                // [i64, string] = i64`: the default does fit the
+                                // parameter, and what it does not fit is the `= i64`).
+                                // In the advice print `ga.typ` as the parameter, and
+                                // drop the `= ..` where the default's type equals it,
+                                // so the advice here is `?#d: [i64, string]`. probe:
+                                // design/review-2026-12-26/repro/t-fntyp-default-refusal-names-default.gx
+                                // (t-fntyp-04)
                                 SubErr::Error(Told::over(
                                     ae,
                                     &format!(
@@ -821,6 +886,18 @@ pub(crate) fn relate_fn_core<M: SubMode>(
         }
     }
     m.sub(env, &f.rtype, &g.rtype)?;
+    // CR claude for claude: [bug/medium] A function that raises, where the wanted type
+    // declares no `throws`, is refused with the raw mismatch of this line: `_ does not
+    // contain Error<ErrChain<'_1: unbound>>` for a callback with a `?`, and `val f is
+    // declared fn(x: i64) -> i64 but implemented fn(x: i64) -> i64: type mismatch _
+    // does not contain ..` for an interface, whose two types print the same. Nothing
+    // says the difference is in what is thrown or what to write. Tell it here: the
+    // function throws T, which the type wanted does not declare; write `throws T`
+    // there, or handle the error in the function. The pins
+    // `throws_mismatch_names_nothing` (interfaces.rs) and `uncaught_in_lambda_throws`
+    // (errors.rs) hold the raw text and change with it. probe:
+    // design/review-2026-12-26/repro/x-diagnostics-throws-mismatch.sh
+    // (x-diagnostics-05)
     m.sub(env, &f.throws, &g.throws)
 }
 
@@ -1353,6 +1430,22 @@ impl<'e> Decided<'e> {
     fn distributed(&mut self, sub: &Type, ms: &[Type]) -> SubResult<bool> {
         const MOST: usize = 256;
         self.try_sub(|d| {
+            // CR claude for claude: [perf/low] This budget does not bound the walk: a
+            // nested `distributed` (reached through `attempt` and `below_union` from
+            // `split_coord` and the projections) starts again with a full one, so when
+            // the relation fails every level multiplies the work of the one below. A 17
+            // line program over nested unions of pairs checks in 0.2 s at depth 5, 1.25
+            // s at depth 6 and 48 s at depth 7 (debug build). An accepted program pays
+            // too, when one member of a union refuses before another holds (0.3 s, 1.1
+            // s and 5.9 s at depths 6, 7 and 8). It takes a union at two or more fields
+            // of every level, nested six deep; recursive types and ordinary nested
+            // records stay instant. Repeats are not caught, since `memo` is keyed by
+            // node address and the containers and projected unions are rebuilt each
+            // time. Key `memo` by the structural `ident` that `Decided::sub` already
+            // computes, and measure again. If the budget must also be shared by the
+            // nested calls, a refusal reached because it ran out must not be stored in
+            // `memo`: it would depend on what was walked before it. probe:
+            // design/review-2026-12-26/repro/t-sub-distribute-exponential.py (t-sub-02)
             let mut budget = MOST - 1;
             if d.distributed_step(sub, ms, &mut budget)? {
                 Ok(())
@@ -2154,6 +2247,21 @@ impl SubMode for Decided<'_> {
             _ => None,
         };
         let def_pair = (def_key(sub), def_key(sup));
+        // CR claude for claude: [bug/low] `steps` is never lowered or cleared during a
+        // walk, so this cap counts every unfolding of a pair of definitions, not how
+        // deep they nest. Each member of a union on the left is compared with a named
+        // type on the right under one key, so a union of more than 1000 members is
+        // refused against the same union by name with "type check exceeded the
+        // recursive expansion limit", though nothing in it is recursive (999 members
+        // pass, 1001 fail). A literal of a recursive type is refused the same way: with
+        // ``type T = [`A(T), `B(T), `P(T, T), `L]``, a tree of 512 distinct leaf chains
+        // given to `let y: T` fails, and "annotate the types" is no help since it is
+        // annotated. Clearing the count when `active_names` becomes empty, as
+        // `Solving::unfolded` does, fixes only the first, since the tree's outermost
+        // unfolding stays open to the end. Take one off the count as each unfolding
+        // ends, so it measures nesting: a divergent pair still reaches the cap, and
+        // `names` keeps a repeated pair from being walked again. probe:
+        // design/review-2026-12-26/repro/t-sub-wide-union-limit.py (t-sub-04)
         if self.steps.get(&def_pair).copied().unwrap_or(0) >= super::setops::WALK_PAIRS {
             return Err(anyhow!(
                 "type check exceeded the recursive expansion limit ({} pairs) \

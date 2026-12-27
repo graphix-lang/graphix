@@ -299,6 +299,15 @@ pub fn read_path<'a>(
         let (_, next) = step_value(step, cur)?;
         cur = match (step, next) {
             (_, Some(v)) => v,
+            // CR claude for claude: [bug/low] The key is printed by the raw value
+            // printer, so a composite key shows its marker and an array key netidx's
+            // typed form: reading `&m{k}` with `(5, "b")` missing logs `no key
+            // [abstract:EnwukQtE2EoTn2Uo4FoXw40A, i64:5, "b"]`, where `m{k}` says `map
+            // key (5, "b") not found`. `write_path` has the same line, and a write
+            // through `&mut m{k}.x` that is dropped logs the same text. Print the key
+            // through `NakedPrefix` in both, as map access does. probe:
+            // design/review-2026-12-26/repro/t-rep-reference-no-key-prints-marker.gx
+            // (t-rep-04)
             (Step::Key(k, _), None) => bail!("no key {k}"),
             (_, None) => unreachable!(),
         };

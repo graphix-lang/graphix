@@ -1,0 +1,26 @@
+// In a lambda inside an `on` (or `seq`) block, a glob `use` of a dynamic module does not shadow the
+// outer name: the lowering puts the block's sample of the outer binding there.
+// Command: graphix --no-cache design/review-2026-12-26/repro/x-scoping-on-lambda-dynamic-glob.gx
+// Expected: the two lambdas are the same text, so both read the module's `n`:
+//   ((null, "dyn"), (null, "dyn")).
+// Observed at 0ea245d8e: ((null, 5), (null, "dyn")): in the `on` block `n` is the outer 5, another
+//   value of another type. `seq clk { .. }` in place of `on clk { .. }` gives (null, 5) too.
+let clk = sys::time::timer(duration:50.ms, 3);
+let n = 5;
+let in_on = on clk {
+  let f = |z| {
+    let st = mod m dynamic { sig { val n: string }; source "let n = \"dyn\"" };
+    use m::*;
+    (st, n)
+  };
+  f(0)
+};
+let plain = {
+  let f = |z| {
+    let st = mod m dynamic { sig { val n: string }; source "let n = \"dyn\"" };
+    use m::*;
+    (st, n)
+  };
+  f(clk)
+};
+(in_on, plain)

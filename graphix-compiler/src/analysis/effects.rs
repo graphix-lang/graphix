@@ -615,6 +615,23 @@ fn callback_facts(
         .filter(|(key, n)| match formal_ft {
             Some(ft) => formal_type_of_key(ft, key)
                 .is_none_or(|ftyp| is_callback_formal(ft, ftyp, &ctx.env)),
+            // CR claude for claude: [bug/low] An argument that holds a function (a
+            // struct, tuple, array or abstract) is skipped here because it is not one
+            // itself. A callee that takes its formal apart (`|{f}, x| f(x)`) is marked
+            // as calling its own parameter, which leaves the caller to join the
+            // argument's facts, so nobody judges the callback. An impl with type
+            // parameters whose `#[pure]` method calls `app({f: |v| count(v)}, 1)`
+            // therefore builds when no static call reaches it, though the book says it
+            // fails, and so does an uncalled `#[pure]` lambda with that body. The same
+            // function passed bare is refused, and so is the held one once an instance
+            // is analysed. Besides `may_be_function`, count an argument whose type
+            // holds a function anywhere, here and in `def_body_facts`: `Type::holds_fn`
+            // finds one in a struct, tuple or array but not in an abstract's payload
+            // (`|W(f), x| f(x)` has the same gap). Fix c-lambda-b-02 first, or this
+            // guess will also refuse a called function that hands over a struct whose
+            // function is never called. probe:
+            // design/review-2026-12-26/repro/c-lambda-b-pure-misses-held-callback.gx
+            // (c-lambda-b-03)
             None => may_be_function(n.typ(), &ctx.env),
         })
         .fold(LambdaFacts::PURE, |acc, (_, n)| acc.join(function(n)))

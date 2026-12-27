@@ -333,6 +333,18 @@ impl Type {
             }
             Self::App(c, a) => match Type::app_filled(c, a) {
                 Some(filled) => write!(f, "{filled}"),
+                // CR claude for claude: [bug/medium] A constructor cell that holds only
+                // a lower bound is not filled here, and that is what a function over
+                // `Collection` returns, so a refusal prints solver cells instead of the
+                // type. With `let double = |c: Collection<i64>| Collection::map(c, |x|
+                // x * 2)`, `str::len(double([1, 2]))` says "string does not contain
+                // 'self: unbound within Collection & '#c: unbound within Collection
+                // above Array<'_> above ..", where the same function with `c`
+                // unannotated says `Array<..>`. Where the open constructor has one
+                // lower bound, follow it and fill it with the argument before printing.
+                // probe:
+                // design/review-2026-12-26/repro/t-typ-print-app-ctor-lower-unfilled.sh
+                // (t-typ-print-05)
                 None => write!(f, "{c}<{a}>"),
             },
             Self::Hole => write!(f, "'_"),
@@ -461,6 +473,14 @@ fn standing_members(s: &[Type], out: &mut Vec<Type>) {
                 None => out.push(t.clone()),
             },
             Type::Primitive(p) => {
+                // CR claude for claude: [bug/low] Two primitive members merge only
+                // where one contains the other, so sets that overlap print their shared
+                // part twice: an array of a `[i64, null]` and a `[i64, string]` prints
+                // as `Array<[i64, null, i64, string]>` in a refusal. Union `p` into the
+                // first `Type::Primitive` already in `out`, else push it; that also
+                // replaces the `retain_mut` pass below. probe:
+                // design/review-2026-12-26/repro/t-typ-print-union-prim-twice.gx
+                // (t-typ-print-07)
                 if out.iter().any(|m| matches!(m, Type::Primitive(q) if q.contains(*p))) {
                     return;
                 }
@@ -629,6 +649,19 @@ impl Parts<'_> {
     }
 
     fn print_alike(&mut self, k: &Type, t: &Type) -> bool {
+        // CR claude for claude: [perf/low] Comparing two members by printing them,
+        // where a cell holds a union, prints the whole nest below again at each level:
+        // k lookalike arms nested n deep cost about k^n prints for a message of a few
+        // hundred bytes. A `select` of 8 arms `[x]` (or `(i, id(x))`) rebinding `x`
+        // over 9 lines takes 6 s to refuse `let z: i64 = x`, and each line more
+        // multiplies that by about 8; without the type error it checks in 0.14 s. Up to
+        // about 5 such levels cost nothing, so no ordinary program meets it. D43 item 2
+        // dropped `print-lookalike-copies-exp-01` because no program showed this cost,
+        // and this one does. In these programs the arms share the cells below them, so
+        // keeping each held cell's text once per message, keyed by the cell, would do;
+        // one budget for all prints of a message would bound every shape. probe:
+        // design/review-2026-12-26/repro/t-typ-print-lookalike-members-exp.py
+        // (t-typ-print-02)
         let _alone = Restore::replace(&ALONE, true);
         let start = self.text.len();
         let kept =

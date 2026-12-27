@@ -328,6 +328,15 @@ fn root(e: Expr, clock: &mut Clock) -> Expr {
         || matches!(e.unparen().kind, ExprKind::Never { .. })
     {
         true => e,
+        // CR claude for claude: [bug/low] A `?` over a constant is wrapped whole: `on k
+        // { cast<i64>("bad")? }` becomes `#onk ~! cast<i64>("bad")?`, whose `?` sits
+        // under the sample and raises when the constant fires, once at program start
+        // and never at an event. design/on_blocks.md rule 2 says a value that reads no
+        // variable is fired by the event, and ``error(`Bad)?`` in the same place does
+        // raise at each one. Fix: in `clocked`, fire the operand of a `Qop` and leave
+        // the `?` outside the sample. probe:
+        // design/review-2026-12-26/repro/x-on-fresh-on-constant-raise-at-start.gx
+        // (x-on-fresh-08)
         false => clock.fired(e),
     }
 }
@@ -400,6 +409,22 @@ fn through(e: &Expr, derefs: &mut Derefs) -> Expr {
         }
         ExprKind::Deref(x) => {
             let inner = through(x, derefs);
+            // CR claude for claude: [bug/medium] Only a deref of a sampled cell or a
+            // field of one gets a cell at the head of the block. `*loc` over a `let` of
+            // the block and `*(refs[0]$)` are sampled where they stand, so the sample
+            // ends up inside the lambda's body or the arm and has a value only while
+            // the event fires. A callback written by `on ask { let loc = refs[0]$; cb
+            // <- |u| u ~ *loc }` gives nothing when it is called later, and so does an
+            // arm that a `live` read wakes between events. Rule 1 of
+            // design/on_blocks.md says both read the value the last event took; its
+            // Lowering section says a read through a reference the block makes is
+            // sampled where it stands, which cannot give that. Fix: give `*loc` a cell
+            // right after the binding it reads. An operand that can fail (`refs[0]$`)
+            // may go no further out than just outside the lambda, in the arm it stands
+            // in, or an untaken arm would report its failure (pin
+            // `untaken_arm_calls_raises_ops_and_mut_refs_are_not_hoisted`). probe:
+            // design/review-2026-12-26/repro/x-on-fresh-on-callback-compound-deref-bottom.gx
+            // (x-on-fresh-04)
             if hoistable_deref_operand(&inner, &derefs.sampled) {
                 let cell = if let Some(n) = simple_ref_name(inner.unparen())
                     && let Some(target) = derefs.direct.get(&n)
@@ -684,6 +709,19 @@ fn clocked_derefs(e: &Expr, clock: &str, locals: &mut LPooled<Vec<ArcStr>>) -> E
             let reads_captured = expr_reads_outside(x, locals);
             let read =
                 renewed(e, ExprKind::Deref(Arc::new(clocked_derefs(x, clock, locals))));
+            // CR claude for eric: [bug/high] A deref of a lambda's parameter is left
+            // live even when the lambda runs inside the block, so the block acts when
+            // its event did not fire. `on save { saved <- array::map(fields, |f| *f) }`
+            // over an array of references writes `saved` again at every later change of
+            // a field; the same read without the lambda writes once.
+            // design/on_blocks.md says a read through a reference is taken at the event
+            // and that nothing in the block moves between two events. Either clock
+            // these reads in a lambda the block itself calls (an inline callback, a
+            // local function) and keep them live only in one that leaves the block, or
+            // rule them live and say so in the doc and the book. probe:
+            // design/review-2026-12-26/repro/x-on-fresh-on-lambda-param-deref-live.gx
+            // Also reported as (x-rerun-4-01) with x-rerun-4-on-lambda-ref-live.gx. The
+            // choice is D95 in cr-discuss.md. (x-on-fresh-03)
             if reads_captured { at(clock, read) } else { read }
         }
         _ => e.map_children(&mut |c| clocked_derefs(c, clock, locals)),
@@ -705,6 +743,20 @@ fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
             let mut locals: LPooled<Vec<ArcStr>> = LPooled::take();
             clocked_derefs(e, clock.name, &mut locals)
         }
+        // CR claude for eric: [risk/medium] A `seq { .. }` with no trigger inside an
+        // `on` block, or one with a constant trigger (`seq 1 { .. }`), runs once when
+        // the program starts, before any event, and never at an event: `on click { seq
+        // { save(); toast <- "saved" } }` saves at startup and ignores every click.
+        // This follows design/seq_blocks.md (a triggerless seq runs in the birth that
+        // reaches it) and design/on_blocks.md (a nested seq's trigger is its own), but
+        // the block's rule 2 says what reads no variable acts once an event, so a
+        // reader expects a run at each click. The check warns of the same seq in a
+        // select arm and in a collection callback (`warn_triggerless_seq`) and says
+        // nothing here. Proposed: warn or refuse here too and say to write `seq click {
+        // .. }`, or clock a triggerless seq by the block's event; state the choice in
+        // design/on_blocks.md. probe:
+        // design/review-2026-12-26/repro/x-on-fresh-triggerless-seq-in-on.gx The choice
+        // is D95 in cr-discuss.md. (x-on-fresh-06)
         ExprKind::Seq(_) | ExprKind::Module { .. } | ExprKind::Live(_) => e.clone(),
         ExprKind::ByRef(m, x) if x.place().is_some() => {
             let inner = map_place(x, &mut |c| clocked(c, clock));
@@ -802,6 +854,20 @@ fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
             }));
             renewed(e, ExprKind::Any { args })
         }
+        // CR claude for claude: [bug/medium] A `?` falls here, so its operand is
+        // rewritten (a constant becomes `#onc..`, a borrow or a deref `#onk.. ~! ..`)
+        // while `ExprKind::Qop::written` stays `None`, and `null_error` prints the
+        // lowered operand into the error the program catches: `on go { f(1)? }` raises
+        // `NullError("f(#onc4611686018427397940_0)")` where `seq go`, `seqq go` and
+        // `fresh go` raise `NullError("f(1)")`. The id comes from a process-wide
+        // counter, so the string also changes when the run starts from a warm
+        // registration image. `clocked_derefs` has the same hole for a lambda in the
+        // block: with `let r = &v` in the block, `|q: i64| (*r)?` prints `(#onk.. ~!
+        // *r)`. Give both a `Qop` arm that records the original operand in `written`
+        // when the rewrite changed it and keeps one already recorded, as the `Qop` arm
+        // in `seq/rewrite.rs` does, with that rule in one helper the three share, and
+        // pin the text for `on` beside `seq_null_error_names_the_operand`. probe:
+        // design/review-2026-12-26/repro/t-expr-on-null-error-lowered.gx (t-expr-01)
         _ => e.map_children(&mut |c| clocked(c, clock)),
     })
 }
@@ -895,6 +961,22 @@ pub(super) fn desugar(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
                 _ => return,
             };
             let key = ref_key(name);
+            // CR claude for claude: [perf/medium] This samples a function passed by
+            // name along with the values, so in `on k { o <- array::map(xs, f) }` the
+            // callback is a run-time value: the loop does not fuse, and `#[native]` on
+            // it is refused. Measured over 20000 elements, an event costs about 10
+            // times what it does with `|x| f(x)`. The same line fuses in a plain
+            // expression, in a seq and in a seqq, whose lowerings leave function names
+            // out, and design/on_blocks.md rule 2 says a function that is an argument
+            // stands as written. Leave out a name bound to a function definition (a
+            // `let` of a lambda or an alias of one, a `val`), and count it as standing
+            // in `fires` and `is_standing_arg`, so a call whose only argument is a
+            // function is still issued by the event. Do not reuse the seq's
+            // `is_function`, which goes by type: a name whose function changes (`let g
+            // = select b { true => f1, false => f2 }`, a `let mut`) must stay sampled,
+            // or `on k { o <- array::map(xs, g) }` writes `o` when `g` changes, between
+            // two events. Pin both. probe:
+            // design/review-2026-12-26/repro/t-seq-on-named-callback.sh (t-seq-03)
             let outer = !own.contains(key)
                 && !vars.contains_key(key)
                 && matches!(env.lookup_bind(scope, name), Ok(Some(_)));
@@ -948,6 +1030,20 @@ pub(super) fn desugar(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
         }
     }
     let mut out: LPooled<Vec<Expr>> = LPooled::take();
+    // CR claude for eric: [bug/medium] The block's samples stand until the next event,
+    // but the event's own value is the live expression, so the two disagree between
+    // events. `on let r = row { "row [r]" }` goes bottom as soon as `row` does, where a
+    // block that reads any other variable stands and `fresh let` holds its event. A
+    // callback `on let r = row { cb <- |u| u ~ r }` gives nothing when called between
+    // events and is paid later with the next event's value. After an arm sleeps through
+    // an event, `on let r = last { (r, step) }` wakes to (6, 3), a pair no event had.
+    // design/on_blocks.md says the event "is read as it fires" and is not sampled; it
+    // also says a woken arm and a lambda read the value the last event took, and the
+    // book says a read of the event is the value that fired. Proposed: hold the event's
+    // value in a cell taken at the event like the other samples, read by the pattern
+    // and by the event's name, keep `#onk` as the trigger only, and correct the doc.
+    // probe: design/review-2026-12-26/repro/x-on-fresh-on-event-value-not-latched.gx
+    // The choice is D95 in cr-discuss.md. (x-on-fresh-05)
     out.push(let_bind(pos, &clock, None, trigger.expr().clone()));
     if let SeqTrigger::Bind(b) = trigger {
         out.push(let_pat(

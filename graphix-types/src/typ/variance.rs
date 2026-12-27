@@ -341,6 +341,20 @@ impl<'a> Scan<'a> {
                 };
                 let holds = tr.params.iter().any(|a| self.holds(d, a));
                 match c.typ() {
+                    // CR claude for claude: [bug/medium] A definition whose body is its
+                    // bare parameter (`type Id<'a> = 'a`) is not looked through here:
+                    // its body is a `Type::Param`, which falls to the arm below and is
+                    // pushed as if it were a constructor. `apart` then finds the
+                    // members of `type T<'a> = [Id<'a>, null]` apart and T's parameter
+                    // is recorded as covariant, not left to the walk, so `T<i64>`
+                    // refuses a `T<[i64, null]>` although both are `[i64, null]`. With
+                    // `['a, null]` written in T the program checks. Add
+                    // `Type::Param(_)` to this arm: `expansion` gives the argument, and
+                    // a bare formal answers false as it does when written directly.
+                    // `variance_test.rs` has no alias of a bare parameter; add one.
+                    // probe:
+                    // design/review-2026-12-26/repro/t-setops-alias-param-variance.gx
+                    // (t-setops-02)
                     Type::Set(_) | Type::Ref(_) | Type::TVar(_) => {
                         let Some(body) = self.expansion(&c, &tr.params) else {
                             return false;
@@ -629,6 +643,20 @@ pub(crate) fn held_at_every(env: &Env, t: &Type, at: &AHashMap<ArcStr, Type>) ->
             {
                 let params = tr.params.iter().map(|a| self.of(a, above));
                 let params = TypSlice::from_iter(params.collect::<SmallVec<[Type; 4]>>());
+                // CR claude for claude: [bug/medium] The name is kept with the widened
+                // arguments even where the definition's bound refuses them. With `type
+                // G<'t: NoError> = {v: 't, n: i64}; type W<'a: NoError> =
+                // Abstract<G<'a>>`, `AbstractRep::widest` gives `Any` for `'a` and this
+                // returns `G<Any>`, which G's own bound does not admit. A select over
+                // an `Any` value then refuses the arm `W({n, ..})` as one that "will
+                // never match", though it matches at run time (with G's body written
+                // out in W it checks and gives 2), and `W(g) => g.n` reports "NoError
+                // does not contain Any". A trait bound on G fails the same way. Keep
+                // the name only where the new application meets the definition's bounds
+                // (`hold_bounds_of` without commit), else look through the body as the
+                // code below does, which gives `{v: Any, n: i64}`. Pin both arms.
+                // probe: design/review-2026-12-26/repro/t-setops-held-at-every-bound.gx
+                // (t-setops-03)
                 return Type::Ref(TypArc::new(tr.with_params(params)));
             }
             let Some(known) = c.bindings(&tr.params) else { return all(above) };

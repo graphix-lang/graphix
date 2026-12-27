@@ -1,0 +1,18 @@
+// Title: a function's shown type is wrong where its parameter's use is one the reading does not read
+// Command: python3 t-keys-hover.py t-keys-unread-uses.gx ; graphix --no-cache t-keys-unread-uses.gx
+// Expected: the result names what the parameter's part gives, as `wild` without its `_` arm shows
+//   (fn(x: `A('a)) -> 'a), and the parameter shows what a call must pass
+// Observed: wild: fn(x: 'a) -> i64            though wild(`A("s")) is a [string, i64]
+//   pair: fn(p: (Any, Any)) -> _              though pair(("s", 2)) is a string
+//   alias: fn(x: [`A(Any), `B(Any)]) -> _     though the same select on `x` itself reads right (direct)
+//   field: fn(p: 'a) -> _                     though field({name: "s"}) is a string and field(1) is refused
+let direct = |x| select x { `A(v) => v, `B(v) => v };
+let wild = |x| select x { `A(v) => v, _ => 0 };
+let pair = |p| { let (a, b) = p; a };
+let alias = |x| { let y = x; select y { `A(v) => v, `B(v) => v } };
+let field = |p| p.name;
+let w: [string, i64] = wild(`A("s"));
+let p: string = pair(("s", 2));
+let l: string = alias(`A("s"));
+let f: string = field({name: "s"});
+(w, p, l, f)

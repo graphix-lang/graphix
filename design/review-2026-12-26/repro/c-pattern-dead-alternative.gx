@@ -1,0 +1,10 @@
+// c-pattern: alternatives that can never match are accepted; the book and
+// design/or_patterns.md say they are refused.
+//
+// Command: timeout -s KILL 20 graphix --no-cache --check c-pattern-dead-alternative.gx
+// Expected by book/src/core/select.md ("No dead alternatives"): a refusal for each.
+// Observed: exit 0 (and `graphix` runs it, printing (1, 1, 1)).
+let tag = |x: [`A, `B]| select x { `A | `Z => 1, `B => 2 };
+let covered = |x: (i64, i64)| select x { (1, _) | (1, 2) => 1, _ => 0 };
+let shadowed = |x: Array<i64>| select x { [x, r..] | [x, _, r..] => 1, [] => 0 };
+(tag(`A), covered((1, 5)), shadowed([1]))

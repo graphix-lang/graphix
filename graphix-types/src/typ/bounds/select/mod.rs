@@ -41,6 +41,17 @@ pub enum Pat<V = TVar> {
     Test(Type, Box<Pat<V>>),
     /// A literal of a primitive type: `whole` where the literal is every
     /// value of the type (`null`).
+    // CR claude for claude: [structure/low] The compiler never builds this shape, nor
+    // `Elems` with `open: Some(_)`: `StructPatternNode::by_bounds` makes literals
+    // `LitVal` or `Bool`, and open slices `ElemsPrefix` or `ElemsSuffix`. Only unit
+    // tests and the graphix-bounds-spike mirror construct the two, yet every walk over
+    // `Pat`, `covers`, `CoverIndex`, `SliceSide::Open`, the routing, the readoff and
+    // the image codec handle them. The tests that use `open: Some(None)` as their open
+    // ladder run a path no program takes; the real prefix and suffix comparison has its
+    // own table in select/test.rs. Delete `Lit`, `open` and `SliceSide::Open`, and have
+    // the tests and the mirror build the shapes the compiler does (the prototype's own
+    // `Lit` must then carry the literal's value). Found by reading; not run.
+    // (x-typecheck-patterns-05)
     Lit(Type, bool),
     /// A literal carrying its exact value so duplicate literals are detected
     /// structurally; `Value::Null` is whole for `null`.
@@ -484,6 +495,19 @@ impl Pat {
     /// the scrutinee's type: its structure alone takes all of `other`'s.
     /// Slice coverage runs only when `judged` so unannotated polymorphic
     /// slice ladders stay allowed until a concrete scrutinee is judged.
+    // CR claude for claude: [bug/medium] Slice arms are compared only when `judged`, so
+    // over an unannotated parameter a slice arm that nothing can reach is accepted.
+    // `let f = |x| select x { [a, ..] => a, [a, b, ..] => a + b, _ => 0 }; f([1, 2])`
+    // checks and answers 1; with `x: Array<i64>` written it is refused, and so are the
+    // tuple and struct twins with no annotation. The comment here says such a ladder is
+    // allowed "until a concrete scrutinee is judged", but that never happens:
+    // `dead_arms` skips every instance's select. The comparison is structural and holds
+    // whatever the element type turns out to be, and design/select_coverage.md and
+    // design/tvar_constraints.md both say such an arm is dead over an undecided
+    // parameter too. Drop `judged` here and in `CoverIndex`, and pin the unannotated
+    // ladder. probe:
+    // design/review-2026-12-26/repro/x-typecheck-patterns-dead-slice-arm.gx
+    // (x-typecheck-patterns-02)
     fn covers(&self, env: &Env, other: &Pat, judged: bool) -> bool {
         ensure_sufficient(|| match (self, other) {
             (Pat::Whole(_, p), q) => p.covers(env, q, judged),
@@ -567,6 +591,15 @@ impl Pat {
     }
 
     /// The pattern with each cell it binds through `f`.
+    // CR claude for claude: [structure/low] Three of the six mapping and visiting walks
+    // over `Pat` in this file repeat the other three arm for arm: `map_cells` is
+    // `map_vars` with each type cloned, `map_types` is `map_vars_cow` with no cell
+    // changed, and `cells` is `for_each_type_and_var` ignoring the types, in the same
+    // order. `Template::map_types` repeats `Template::map_vars_cow`, and `select_copy`
+    // repeats `select_copy_scheme` but for the walk it calls. Write each as a call of
+    // the general one, with `select_copy_scheme` generic over the binder type; about
+    // 200 lines go, and a new pattern form then touches three of these walks instead of
+    // six. Found by reading; not run. (t-narrow-a-04)
     pub(super) fn map_cells(&self, f: &mut dyn FnMut(&TVar) -> TVar) -> Pat {
         ensure_sufficient(|| {
             let named =
@@ -1015,6 +1048,18 @@ fn empty(env: &Env, t: &Type) -> bool {
                     return *e;
                 }
                 let e = ensure_sufficient(|| parts(env, t, judged, seen_abs));
+                // CR claude for claude: [perf/low] Nothing is memoized under an
+                // abstract type's representation, so a select or a let that opens an
+                // abstract type over a value sharing its parts checks in time 2^depth:
+                // with `let x = (x, x)` 26 times and `type W<'a> = Abstract<'a>`,
+                // `select W(x) { W((a, b)) => 1 }` takes 2.5 s, doubling a level, where
+                // the same select over the bare tuple takes 0.14 s. `seen_abs` is
+                // non-empty for everything below the representation, though only a
+                // verdict reached through one of its two cuts (a repeated abstract
+                // type, or the limit of 16) is not final. Record the verdict unless a
+                // cut was taken under it. probe:
+                // design/review-2026-12-26/repro/x-rerun-3-abstract-payload-dag.py
+                // (x-rerun-3-04)
                 if seen_abs.is_empty() {
                     judged.insert_part(t, e);
                 }
@@ -1651,6 +1696,27 @@ impl Solving {
     /// and still has an open scrutinee or residue cell.
     pub(super) fn select_pending(&self, id: usize) -> bool {
         let s = &self.selects[id];
+        // CR claude for claude: [bug/high] A function is refused wherever it is used,
+        // with "type inference cycle", though its definition checks and there is no
+        // cycle, when one select's pattern looks into a part an earlier select or `let`
+        // pattern named (a literal, a tag, a slice, a nested tuple) and the earlier
+        // one's scrutinee is reached by the function's type: `|x| { let a = (1, x); let
+        // d = select a { (n, s) => (s, n) }; let m = select d { (y, 0) => y, (y, _) =>
+        // y }; (a, m) }`. An instance copies a `Use::Routed` as a new select that is
+        // not `routed` and has an open scrutinee, so this calls it pending although
+        // nothing waits in it. Its binders then count as feeding the next select in
+        // `pending_reaches`, and `refuse_pending_cycle` takes any fed waiting select
+        // for a cycle without checking that the feeders lead back to it. A fold in a
+        // function is refused the same way: `|d: Array<i64>| array::fold(d, (0, 0),
+        // |acc, x| select acc { (0, s) => (x, s), (n, s) => (n, s + x) })`. There the
+        // one select is copied twice, from `Left::Waiting` with its value and from
+        // `Use::Routed` with none; the two share binders but not an id, so `fed_by`
+        // does not exempt it. A copy with nothing waiting and an unfed scrutinee should
+        // be fixed first or start out routed, the two copies of one template should
+        // count as one use, and a cycle should be reported only where following the
+        // feeders returns to the use. No test pins either shape. probe:
+        // design/review-2026-12-26/repro/x-engine-collections-instance-false-cycle.gx
+        // (x-engine-collections-01)
         !s.waiting.is_empty() || (!s.routed && !self.select_ins(id).is_empty())
     }
 
@@ -1700,6 +1766,24 @@ impl Solving {
                 if judged(s) && !t.has_unbound() {
                     continue;
                 }
+                // CR claude for claude: [bug/medium] A dead arm is accepted when the
+                // function also returns the scrutinee. In `|ev| { let mut st = `Menu;
+                // st <- ev ~ `Edit; let view = select st { `Menu => 1, `Edti => 2, _ =>
+                // 3 }; (st, view) }` the arm `Edti` passes (so it does with a plain
+                // `let st = `Menu`); return `view` alone, annotate `st`, or write the
+                // statements at top level and it is refused. Returning `st` makes its
+                // type a scheme variable with lower bounds only, which no call can
+                // widen, but opening it here lets it stand for anything within its
+                // upper bound, so every arm counts as reached, and instances are not
+                // judged. Take a scheme variable that no parameter and no writable
+                // reference of the function's type reaches at the union of its lower
+                // bounds, and open only those a call can widen: a returned `&mut st` is
+                // one (`*r <- `Edti` by the caller reaches the arm) and must stay
+                // accepted. The decision `copy_frozen` and `compute_frozen` make is
+                // close but bars every variable a select reads, which is every one of
+                // these. probe:
+                // design/review-2026-12-26/repro/x-typecheck-bounds-dead-arm-state-returned.gx
+                // (x-typecheck-bounds-03)
                 let t = if t.has_scheme() {
                     crate::typ::scheme::open_schemes_raw(
                         &t,

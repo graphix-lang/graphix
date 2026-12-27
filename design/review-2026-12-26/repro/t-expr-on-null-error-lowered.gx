@@ -1,0 +1,16 @@
+// `?` over a null in an `on` block raises a NullError whose text is the
+// lowered operand, an internal cell's id included, where the operand calls
+// with a constant.
+//
+// Command (twice more without --no-cache, XDG_CACHE_HOME in a scratch dir):
+//   timeout -s KILL 30 graphix --no-cache t-expr-on-null-error-lowered.gx
+// Expected (what `seq go`, `seqq go`, `fresh go` in place of `on go` print):
+//   caught `NullError("f(1)")
+// Observed:
+//   caught `NullError("f(#onc4611686018427397940_0)")
+// and, run with the session image, another number (..397343_0): the value the
+// program reads differs between a run with the cache and one without.
+sys::exit(sys::time::after_idle(duration:300.ms, 0));
+let f = |x: i64| -> [i64, null] select x { 1 => null, n => n };
+let go = 1;
+{ catch(e) println("caught [e.0.error]"); on go { f(1)? }; null }

@@ -1,0 +1,14 @@
+// An `impl Cast` that leaves its methods out is accepted for a type whose
+// representation holds an abstract type with no Cast; every write and read of
+// it then passes the check and fails at run time, every time
+// run: graphix --no-cache --check x-traits-abstract-cast-default-dead.gx; echo $?
+//      timeout -s KILL 10 graphix --no-cache x-traits-abstract-cast-default-dead.gx
+// expected: a refusal, at the impl (as for a representation holding a function
+// or a reference) or at the write (`json::write_str(T(1))` alone is refused:
+// "T has no Cast implementation")
+// observed: --check exits 0; the program prints
+// (error(`JsonError("T has no Cast implementation")), error(`InvalidCast(..)))
+type T = Abstract<i64>;
+type R = Abstract<{x: T, y: i64}>;
+impl Cast for R {};
+(json::write_str(R({x: T(1), y: 2})), cast<R>({x: 1, y: 2}))

@@ -770,6 +770,16 @@ impl Update for TypeCast {
     fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         crate::defer_written_names(ctx, &self.target, &self.spec)?;
         self.typecheck0_with(ctx, &mut |n, ctx| n.typecheck0(ctx))?;
+        // CR claude for claude: [bug/low] This and `check_cast_from` below judge the
+        // source as its cells stand here, and nothing asks again once a later statement
+        // decides them. `let mut x = never(); x <- &1; cast<i64>(x)` is refused, while
+        // `let mut x = never(); let r = cast<i64>(x); x <- &1; r` passes the check and
+        // can only answer an InvalidCast; an abstract type with no Cast implementation
+        // goes the same way. A verdict must not depend on statement order, and
+        // `Ordered` and `Data` refuse both orders. Judge the source at the check's end,
+        // and leave the run-time refusal to what only an instance decides. probe:
+        // design/review-2026-12-26/repro/t-cast-source-judged-by-statement-order.sh
+        // (t-cast-05)
         if self.n.typ().holds_ref(&ctx.env) {
             bailat!(self.spec, "can't cast a reference")
         }
@@ -932,6 +942,23 @@ impl Update for Never {
         self.typecheck0_with(ctx, &mut |n, ctx| n.typecheck0(ctx))
     }
 
+    // CR claude for claude: [bug/high] An instance never takes the type of its
+    // `never<T>()` from its definition's row: this recurses into the arguments and
+    // leaves `self.typ` alone, where the other nodes with a type of their own call
+    // `InstanceTypes::settle`. A variable written in T is made afresh for each
+    // instance, so it stays unbound even where the definition's check decided it.
+    // Fused, that aborts the process: in `let f = |x: i64| { let r: Array<i64> =
+    // never<Array<'q>>(); array::len(r) + x }; f(1)` the open type does not freeze,
+    // `emit_never_node` emits the zero placeholder of a plain Value, and `array::len`
+    // reads it as an array ("zero ValArray bits", an `assert!`, so not only in debug
+    // builds). Node-walked, a debug build panics in `assert_node_zonked`; and
+    // `#[native]` refuses a select with such an arm ("doesn't freeze concrete").
+    // --check accepts each. `let r: Array<'q> = never()` works. Settle `self.typ` here
+    // before the arguments. probes:
+    // design/review-2026-12-26/repro/c-node-mod-never-type-unsettled-jit-abort.gx,
+    // design/review-2026-12-26/repro/c-node-mod-never-type-unsettled-in-instance.gx
+    // Also reported as (x-panics-01) with x-panics-never-unmet-variable.gx.
+    // (c-node-mod-01)
     fn typecheck0_instance(
         &mut self,
         ctx: &mut CompileCtx,
@@ -1046,6 +1073,29 @@ impl Update for Any {
                 self.from = Some(i);
                 self.resident.set(tv)
             }
+            // CR claude for claude: [doc-drift/low] The rule this branch implements is
+            // written nowhere. In a cycle whose only events are bottoms, `any` goes
+            // bottom, whichever child its value came from: the latest event wins, and a
+            // bottom is an event. That was deliberate (1e87affb9: "a triggering bottom
+            // wins only alone"), but the sentence saying so has gone from the comment
+            // above, and design/organic_firing.md, design/bind_driven_bodies.md and
+            // design/sleep_and_wake.md describe only the quiet case, where the child in
+            // `from` is found bottom at a wake or moves to bottom. The book and the
+            // graphix-lang skill use `any(target, k ~ target)` and never say what `any`
+            // evaluates to. The effect surprises: `any(5, ev)` over `let ev = select n
+            // { 3 => 1, _ => never() }` loses the 5 at the first `n` that does not
+            // match, and the fallback `any(10 / d, -1)` gives -1 at the first failure
+            // and bottom at the second, where `any(10 / d, d ~ -1)` keeps it. State the
+            // rule in design/organic_firing.md, the book and the skill, with the
+            // clocked default as the idiom, and pin it: `any(7, 10 / d)` awake is
+            // bottom once `d` is 0, and in an arm that slept through the change it is
+            // still 7, since a missed event is not caught up. If a default should
+            // survive another child's bottom, that is a change of rule: clear only when
+            // the child in `from` is bottom, and check the seq lowering's `any(pc ~! v,
+            // v)`, whose value comes from its first child after the entry fire and
+            // would then outlive a later bottom of `v`. probe:
+            // design/review-2026-12-26/repro/x-engine-firing-any-other-child-bottom.gx
+            // (x-engine-firing-01)
             None if bottomed => {
                 self.from = None;
                 self.resident.set_bottom(true)
@@ -1492,6 +1542,17 @@ impl Connect {
                     refs.with_refs(|id| reads |= id == self.id);
                     write_mismatch(&ctx.env, bind, written, reads, &self.spec.ori)
                 }
+                // CR claude for claude: [bug/low] A write whose right side is an open
+                // cell falls to this arm and loses `n is i64 and cannot hold string;
+                // declare n: [i64, string] where it is bound`: the mismatch names the
+                // cell's lower bound, `string`, while `m.refuses(held, written)`
+                // compares it with the cell. So `let s = "a"; n <- s`, `n <- k ~ s`, `n
+                // <- f("a")` and `on k { n <- "s" }` say only `i64 does not contain
+                // string`, and `let s: string = "a"; n <- s` says it all. Compare with
+                // what stands in `written` (`bounds::standing`) where it is open.
+                // probe:
+                // design/review-2026-12-26/repro/x-diagnostics-write-remedy-lost.sh
+                // (x-diagnostics-06)
                 _ => e,
             }
         });

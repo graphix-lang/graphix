@@ -873,6 +873,21 @@ impl CallSite {
                     }
                 }
             }
+            // CR claude for claude: [bug/medium] A debugger's seek (`Refs::seeking`)
+            // learns nothing from an imaged callee: this adds the summary's ids and
+            // never enters the body, and `passes` finds no parameter either. So on a
+            // run restored from its image, `why x` for a `let` or a parameter inside a
+            // call the program has not made yet answers "nothing in the program's nodes
+            // binds it", where a --no-cache run walks from x to the select that holds
+            // the other arm. That is the question `why` is for, and every start after
+            // the first is a cached one. The simplest repair changes no node: when a
+            // seek's binding is in the imaged `RefsSummary::bound`, report this site as
+            // the source, with its call path and a note that the call has not been
+            // made. To give the whole chain instead, the debugger must materialize the
+            // site, and then also do what the first dispatch does after it
+            // (`hold_imaged` over the decoded body), or the nested imaged sites' reads
+            // stay unregistered and a pruned walk can miss a delivery. Probe:
+            // design/review-2026-12-26/repro/c-image-why-unentered-call.sh (c-image-01)
             if let Callee::Imaged { instance, refs: imaged, .. } = &self.callee {
                 imaged.flat(*instance).add_to(refs);
             }
@@ -1007,6 +1022,20 @@ fn peel_parens(mut node: &Node) -> &Node {
     node
 }
 
+// CR claude for claude: [bug/high] This is never true: `name.0` is a `Path`, whose text
+// begins with `/`, so it cannot start with `#seqpc`. `lambda_literal` therefore never
+// sees through the entry sample a seq step puts around an inline lambda argument, and
+// the callback counts as an unknown function. Three things follow. A seqq whose step
+// maps with an inline callback reads its captures live: `seqq t { let ys =
+// array::map([1, 2], |k| k + 1); until live(step) > 8; let a = n; (ys, a) }` answers n
+// = 8, and n = 2, the value at the enqueue, when the callback is bound to a name.
+// `#[native] array::map(xs, |k| ..)` in a step passes the check and fails the build.
+// And the call does not fuse: 200 runs mapping and folding 20,000 elements took 8.1 s
+// inline and 0.31 s with named callbacks (debug build). Compare the name's one
+// component instead, with a predicate kept beside the seq module's other cell names,
+// and pin the seqq value and the `#[native]` step. probe:
+// design/review-2026-12-26/repro/x-seq-sampling-inline-callback-opaque.gx and
+// x-seq-sampling-inline-callback-native.gx (x-seq-sampling-01)
 fn is_seq_pc_sample(s: &super::Sample) -> bool {
     matches!(
         &s.trigger.spec().kind,

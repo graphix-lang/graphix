@@ -56,6 +56,17 @@ pub(crate) fn check_and_fuse_with(
         ctx,
         flags,
         node,
+        // CR claude for claude: [perf/medium] Marks of 0 make `check_and_fuse_inner`
+        // zonk the type of every live binding, definition and builtin binding, twice,
+        // and `GX::compile_callable` comes through here for every GUI and TUI handler.
+        // A callable for `|c: i64| c + 1` costs 40 us in an empty program, about 1 ms
+        // with only the stdlib registered and 5 ms beside 8000 functions (dev profile),
+        // while an input that calls the same function goes from 0.2 to 0.5 ms.
+        // Everything older than the callable was zonked when its own input ended, so
+        // take the marks as arguments and have `compile_callable` pass a
+        // `BindId::new()` and `LambdaId::new()` made beside its `Saved::take`, as
+        // `Input` does. probe: design/review-2026-12-26/repro/c-ctx-callable-zonk.rs
+        // and c-ctx-callable-zonk-stdlib.rs (c-ctx-02)
         BindId::from_inner(0),
         LambdaId::from_inner(0),
         before_end,
@@ -592,6 +603,16 @@ pub(crate) fn check_pending_names(ctx: &mut CompileCtx) -> Result<()> {
                     && t != Type::Bottom
                 {
                     let told = match callee {
+                        // CR claude for claude: [bug/low] The warning for an error
+                        // raised from a function call prints the error's type whole,
+                        // which is 2^depth bytes for a type that shares its parts: with
+                        // `let x = (x, x)` 24 times, `let f = |v| error(v)?; f(x)`
+                        // checks and writes a 117 MB warning, where a type mismatch
+                        // over the same type writes under 1 KB. Print it as
+                        // `Brief(&t)`, as the mismatches do; `Brief` dereferences
+                        // variables itself, so `resolve_tvars` is not needed. probe:
+                        // design/review-2026-12-26/repro/x-rerun-3-uncaught-warning-prints-tree.py
+                        // (x-rerun-3-05)
                         Some(f) => format_compact!(
                             "error {} raised from function call {f}",
                             t.resolve_tvars()

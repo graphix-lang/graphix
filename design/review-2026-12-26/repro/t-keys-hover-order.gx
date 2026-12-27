@@ -1,0 +1,8 @@
+// Title: a hover of one unchanged program differs from run to run in the order of a union's variables
+// Command: python3 t-keys-hover.py t-keys-hover-order.gx 12
+// Expected: one answer for each binding, 12 times
+// Observed: pick is ['a, 'b] in about half the runs and ['b, 'a] in the rest;
+//   three has up to six answers
+let pick = |c, a, b| select c { true => a, false => b };
+let three = |c, a, b, d| select c { 0 => a, 1 => b, _ => d };
+0

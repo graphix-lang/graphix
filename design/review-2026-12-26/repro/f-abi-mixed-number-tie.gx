@@ -1,0 +1,17 @@
+// The book and the skill say any two numbers order "by their value whatever their types", but two numbers
+// equal in value order by their TYPE, so `100 >= 100.0` is false.
+// Command: timeout -s KILL 30 graphix --no-cache f-abi-mixed-number-tie.gx   (the same with --no-fusion)
+// Expected from the text: (<, <=, >, >=) of two equal values = (false, true, false, true) in every row
+// Observed:
+//   i64 100 against f64 100.0: (true, true, false, false)
+//   f64 100.0 against i64 100: (false, false, true, true)
+//   i32 100 against i64 100:   (true, true, false, false)
+
+let n: i64 = 100;
+let limit: f64 = 100.0;
+let small: i32 = i32:100;
+println("i64 100 against f64 100.0: [(n < limit, n <= limit, n > limit, n >= limit)]");
+println("f64 100.0 against i64 100: [(limit < n, limit <= n, limit > n, limit >= n)]");
+println("i32 100 against i64 100:   [(small < n, small <= n, small > n, small >= n)]");
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+0

@@ -1,0 +1,18 @@
+// Title: a union that holds an inference variable gives the variable's null to the `'a` of a `['a, null]` parameter
+// Run: timeout -s KILL 30 /home/eric/tmp/review-2026-12-26/bin/graphix --check t-bounds-relate-union-cell-member.gx
+// Expected: accepted, as `annotated` is: `array::find` returns `[i64, null]` here, whose null goes to
+//   the `null` of `opt::or_default`'s `['a, null]` and only the `i64` to `'a`.
+// Observed: refused at `inferred`, "type mismatch i64 does not contain [i64, null]". Delete the
+//   `let inferred` line and the last line's use of it and the program checks.
+let xs: Array<[i64, null]> = [1, null, 3];
+let annotated = {
+  let found: [i64, null] = array::find(xs, |x| true);
+  let r: i64 = opt::or_default(found, 0);
+  r
+};
+let inferred = {
+  let found = array::find(xs, |x| true);
+  let r: i64 = opt::or_default(found, 0);
+  r
+};
+(annotated, inferred)

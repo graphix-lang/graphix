@@ -1,0 +1,27 @@
+// `any` loses its value when a child the value did not come from fires a bottom.
+//
+// timeout -s KILL 30 /home/eric/tmp/review-2026-12-26/bin/graphix --no-cache x-engine-firing-any-other-child-bottom.gx
+// (the same with --no-fusion)
+//
+// `awake` and `slept` are the same expression over the same `d`, and in both
+// the value is the constant 7, which stands for the whole run. 10 / d fires a
+// bottom at cycle 5. `slept` sits in an arm that sleeps from cycle 3 to 6.
+//
+// Expected: awake and slept agree. By the rule the docs write (an `any` stands
+// bottom when the child its value came from is bottom, design/organic_firing.md),
+// both are 7 at cycle 7 on, and m stays 5 until ev fires 1.
+// Observed, both engines: `awake 7` for cycles 0-4, then nothing (awake is
+// bottom to the end); `slept 7` again from cycle 7 on. m prints 5 at cycle 0,
+// 1 at cycle 3, and nothing at any other cycle.
+let mut n = 0; n <- select n { x if x < 9 => x + 1, _ => never() };
+let mut d = 1; d <- select n { 4 => 0, _ => never() };
+let mut open = true; open <- select n { 2 => false, 6 => true, _ => never() };
+let awake = any(7, 10 / d);
+println(n ~! "cyc [n] awake [awake]");
+let slept = select open { true => any(7, 10 / d), false => 0 };
+println(n ~! "cyc [n] slept [slept]");
+let ev = select n { 3 => 1, _ => never() };
+let m = any(5, ev);
+println(n ~! "cyc [n] m [m]");
+sys::exit(select n { 9 => 0, _ => never() });
+n

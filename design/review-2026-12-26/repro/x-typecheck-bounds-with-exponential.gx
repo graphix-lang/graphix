@@ -1,0 +1,36 @@
+// Checking `{s with f: v}` state updates is exponential in the number of fields
+// Command: time graphix --no-cache --check x-typecheck-bounds-with-exponential.gx
+// Expected: about 0.15 s, what the same program takes when `st` is annotated or
+//   each update is written as a struct literal (`{selected: x, filter: s.filter, ..}`).
+// Observed: 41 s for these 11 fields; 0.16 s at 6, 0.6 s at 8, 2.3 s at 9,
+//   9.3 s at 10: four times as long for each field.
+type Ev = [`Select(i64), `Filter(string), `Err(string), `Hover(i64), `Anchor((i64, i64)), `Modal(string), `Clip(string), `Drag(i64), `Login(string), `Version(string), `Open(string)];
+let mut ev: Ev = never();
+let mut st = {
+  selected: null,
+  filter: null,
+  error: null,
+  hover: null,
+  anchor: null,
+  modal: null,
+  clip: null,
+  drag: null,
+  user: null,
+  version: null,
+  path: null
+};
+st <- select ev {
+  `Select(x) => {(ev ~ st) with selected: x},
+  `Filter(x) => {(ev ~ st) with filter: x},
+  `Err(x) => {(ev ~ st) with error: x},
+  `Hover(x) => {(ev ~ st) with hover: x},
+  `Anchor(x) => {(ev ~ st) with anchor: x},
+  `Modal(x) => {(ev ~ st) with modal: x},
+  `Clip(x) => {(ev ~ st) with clip: x},
+  `Drag(x) => {(ev ~ st) with drag: x},
+  `Login(x) => {(ev ~ st) with user: x},
+  `Version(x) => {(ev ~ st) with version: x},
+  `Open(x) => {(ev ~ st) with path: x}
+};
+ev <- `Select(3);
+st.selected

@@ -1,0 +1,13 @@
+// design/unified_value_abi.md says arithmetic over a varint or a decimal keeps its operator in the node-walk;
+// it compiles, through the Value helpers (emit_value_arith_node).
+// Command: timeout -s KILL 30 graphix --no-cache f-abi-value-arith-fuses.gx
+// Expected from the doc: #[native] refuses each function (an operator left in the node-walk)
+// Observed: accepted, (v32:7, z64:-12, decimal:0.75, decimal:4.0)
+
+let f = |a: v32, b: v32| #[native] (a + b);
+let g = |a: z64, b: z64| #[native] (a * b);
+let h = |a: decimal, b: decimal| #[native] (a / b);
+let k = |a: decimal, b: decimal| #[native] (a +? b);
+let r = (f(v32:3, v32:4), g(z64:-3, z64:4), h(decimal:3.0, decimal:4.0), k(decimal:1.5, decimal:2.5));
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+r

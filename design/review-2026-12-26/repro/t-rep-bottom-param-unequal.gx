@@ -1,0 +1,44 @@
+// An abstract value built where nothing decides its type's parameter
+// (`P(`None)`, `Stack([])`) is unequal to, orders apart from and is another
+// map key than the same value built where the parameter is decided, though the
+// check holds it to be of that type (D50: P<_> is below every P<'a>)
+//
+// timeout -s KILL 30 graphix --no-cache t-rep-bottom-param-unequal.gx
+// (the same with --no-fusion)
+//
+// expected: (true, true, true, [1, 3, 5])
+//   xs is an Array<P<i64>> of two `None; x and none both hold `None; two maps
+//   of one entry, each `None; `Ord` for Job reads `pri` alone
+// observed: (false, false, false, [3, 5, 1])
+//   with `let x: P<i64> = ..` and `let jobs: Array<Job<string>> = ..` those
+//   two parts are as expected
+//
+// A REPL needs no `_`: an input's open parameter is fixed at its end.
+//   type Stack<'a> = Abstract<Array<'a>>
+//   let e = Stack([])
+//   let s: Stack<i64> = Stack([])
+//   let xs: Array<Stack<i64>> = [e, s]
+//   xs[0]$ == xs[1]$                                  -> false
+//   array::dedup(xs)                                  -> [Stack([]), Stack([])]
+//   let m: Map<Stack<i64>, string> = {s => "found"}
+//   m{e}                                              -> MapKeyError
+type P<'a> = Abstract<[`None, `Some('a)]>;
+let none: P<i64> = P(`None);
+let undecided: P<_> = P(`None);
+let xs: Array<P<i64>> = [undecided, none];
+let c = 0;
+let x = select c { 0 => P(`None), _ => P(`Some(c)) };
+let m: Map<string, P<i64>> = {"k" => none};
+
+type Job<'a> = Abstract<{pri: i64, tag: ['a, null]}>;
+impl<'a> Ord for Job<'a> {
+    let cmp = |a, b| select a.0.pri {
+        p if p < b.0.pri => `Less,
+        p if p > b.0.pri => `Greater,
+        _ => `Equal
+    }
+};
+let jobs = [Job({pri: 5, tag: null}), Job({pri: 1, tag: "x"}), Job({pri: 3, tag: null})];
+let pris = array::map(array::sort(jobs), |j| j.0.pri);
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+(xs[0]$ == xs[1]$, x == none, {"k" => P(`None)} == m, pris)

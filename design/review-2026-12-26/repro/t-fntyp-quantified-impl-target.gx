@@ -1,0 +1,12 @@
+// A quantified function type written in an impl's target is not refused: its
+// variable is never sealed, and a debug build's check panics.
+//
+// Command:
+//   timeout -s KILL 30 graphix --no-cache --check t-fntyp-quantified-impl-target.gx; echo $?
+// Expected: "a function type with type variables of its own .. stands only as a
+//   definition's signature", as for every other place a type is written, or 5
+//   (what `impl<'b: Number> T for fn(x: 'b) -> 'b {}` gives)
+// Observed: exit 1, "the check panicked: BUG: Type::TVar survived zonk on impl target: Fn(..)"
+trait T { val m: fn(self) -> i64 = |s| 5 };
+impl T for fn<'b: Number>(x: 'b) -> 'b {};
+T::m(|x: i64| x)

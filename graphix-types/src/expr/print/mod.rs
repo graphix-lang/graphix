@@ -72,6 +72,16 @@ pub(crate) fn pretty_file_items<T>(
         let start = buf.mark();
         item(buf, it)?;
         let spans_lines = buf.since(start).trim_end_matches('\n').contains('\n');
+        // CR claude for claude: [bug/low] A file whose last item spans lines and ends
+        // in `;` is formatted with a blank line at its end. The empty statement after
+        // that `;` prints nothing but is still an item here, so the blank line meant to
+        // stand between two items is written after the last one, and `graphix fmt
+        // --check` calls the file without it unformatted
+        // (book/src/examples/tui/tabs_navigation.gx ends in such a line). Return before
+        // this test when the item wrote nothing since `start`, and add the multi-line
+        // case to `an_empty_statement_is_its_semicolon`, which covers only a one-line
+        // last item. Probe:
+        // design/review-2026-12-26/repro/t-print-blank-line-at-end.sh. (t-print-04)
         if prev_spans_lines.is_some_and(|prev| prev || spans_lines) {
             buf.insert_newline(start)
         }

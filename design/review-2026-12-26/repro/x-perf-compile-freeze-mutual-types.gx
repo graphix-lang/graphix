@@ -1,0 +1,33 @@
+// The ABI freeze is exponential in the number of typedefs that name each other
+// without a common hub: 24 of them take the build about 38 s (debug), the check none.
+// Command:  GRAPHIX_PROFILE=1 timeout -s KILL 120 graphix --no-cache --expand x-perf-compile-freeze-mutual-types.gx
+// Expected: about as long as `--check` of the same file (0.01 s over startup).
+// Observed: 37.6 s, `phase=Freeze calls=16 self_ns=37516530138`; the same
+//           generator over 20 types takes 0.10 s, over 16 types 0.03 s.
+type T0 = [`Leaf0, `K0_1(Array<T1>), `K0_7(Array<T7>), `K0_17(Array<T17>), `K0_18(Array<T18>)];
+type T1 = [`Leaf1, `K1_2(Array<T2>), `K1_4(Array<T4>), `K1_11(Array<T11>), `K1_19(Array<T19>)];
+type T2 = [`Leaf2, `K2_3(Array<T3>), `K2_15(Array<T15>), `K2_18(Array<T18>), `K2_20(Array<T20>)];
+type T3 = [`Leaf3, `K3_0(Array<T0>), `K3_2(Array<T2>), `K3_4(Array<T4>), `K3_19(Array<T19>)];
+type T4 = [`Leaf4, `K4_5(Array<T5>), `K4_8(Array<T8>), `K4_15(Array<T15>), `K4_17(Array<T17>)];
+type T5 = [`Leaf5, `K5_6(Array<T6>), `K5_7(Array<T7>), `K5_22(Array<T22>)];
+type T6 = [`Leaf6, `K6_7(Array<T7>), `K6_15(Array<T15>), `K6_17(Array<T17>)];
+type T7 = [`Leaf7, `K7_8(Array<T8>), `K7_12(Array<T12>), `K7_15(Array<T15>), `K7_20(Array<T20>)];
+type T8 = [`Leaf8, `K8_4(Array<T4>), `K8_7(Array<T7>), `K8_9(Array<T9>), `K8_20(Array<T20>)];
+type T9 = [`Leaf9, `K9_4(Array<T4>), `K9_10(Array<T10>), `K9_12(Array<T12>), `K9_16(Array<T16>)];
+type T10 = [`Leaf10, `K10_0(Array<T0>), `K10_11(Array<T11>), `K10_21(Array<T21>), `K10_23(Array<T23>)];
+type T11 = [`Leaf11, `K11_2(Array<T2>), `K11_5(Array<T5>), `K11_12(Array<T12>), `K11_18(Array<T18>)];
+type T12 = [`Leaf12, `K12_0(Array<T0>), `K12_1(Array<T1>), `K12_9(Array<T9>), `K12_13(Array<T13>)];
+type T13 = [`Leaf13, `K13_8(Array<T8>), `K13_14(Array<T14>), `K13_15(Array<T15>), `K13_19(Array<T19>)];
+type T14 = [`Leaf14, `K14_12(Array<T12>), `K14_15(Array<T15>), `K14_22(Array<T22>), `K14_23(Array<T23>)];
+type T15 = [`Leaf15, `K15_12(Array<T12>), `K15_13(Array<T13>), `K15_16(Array<T16>), `K15_23(Array<T23>)];
+type T16 = [`Leaf16, `K16_4(Array<T4>), `K16_14(Array<T14>), `K16_17(Array<T17>), `K16_18(Array<T18>)];
+type T17 = [`Leaf17, `K17_1(Array<T1>), `K17_3(Array<T3>), `K17_11(Array<T11>), `K17_18(Array<T18>)];
+type T18 = [`Leaf18, `K18_4(Array<T4>), `K18_6(Array<T6>), `K18_15(Array<T15>), `K18_19(Array<T19>)];
+type T19 = [`Leaf19, `K19_8(Array<T8>), `K19_13(Array<T13>), `K19_20(Array<T20>), `K19_21(Array<T21>)];
+type T20 = [`Leaf20, `K20_9(Array<T9>), `K20_13(Array<T13>), `K20_20(Array<T20>), `K20_21(Array<T21>)];
+type T21 = [`Leaf21, `K21_12(Array<T12>), `K21_16(Array<T16>), `K21_18(Array<T18>), `K21_22(Array<T22>)];
+type T22 = [`Leaf22, `K22_11(Array<T11>), `K22_17(Array<T17>), `K22_18(Array<T18>), `K22_23(Array<T23>)];
+type T23 = [`Leaf23, `K23_0(Array<T0>), `K23_7(Array<T7>), `K23_13(Array<T13>), `K23_18(Array<T18>)];
+let f = |x: T0| -> i64 0;
+let y: T0 = `Leaf0;
+f(y)

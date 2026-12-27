@@ -1,0 +1,35 @@
+// A callback an on block writes gives nothing when it is called after the event,
+// if it reads through a reference the block bound or indexed.
+//
+//   timeout -s KILL 30 graphix --no-cache x-on-fresh-on-callback-compound-deref-bottom.gx
+//
+// `ask` fires once, at step 2, where `v` is 20. `yes` calls the callbacks at step
+// 5. design/on_blocks.md: "a lambda the block writes read[s] the value the last
+// event took". `named` reads `*r` (r bound outside the block) and `taken` reads
+// a `let` of the target: both give 20. `bound` reads `*loc` (loc a `let` of the
+// block) and `indexed` reads `*(refs[0]$)`: the lowering puts `#onk ~! *..` inside
+// the lambda's body, which samples only while the event fires.
+//
+// expected: named 20, taken 20, bound 20, indexed 20
+// observed: named 20, taken 20
+let mut step = 0;
+step <- select step { n if n < 8 => n + 1, _ => never() };
+let v = step * 10;
+let r = &v;
+let refs = [&v];
+let ask = select step { 2 => null, _ => never() };
+let yes = select step { 5 => null, _ => never() };
+let mut named = |u: null| never<i64>();
+let mut taken = |u: null| never<i64>();
+let mut bound = |u: null| never<i64>();
+let mut indexed = |u: null| never<i64>();
+on ask { named <- |u: null| u ~ *r };
+on ask { let loc = refs[0]$; let at = *loc; taken <- |u: null| u ~ at };
+on ask { let loc = refs[0]$; bound <- |u: null| u ~ *loc };
+on ask { indexed <- |u: null| u ~ *(refs[0]$) };
+println("named [named(yes)]");
+println("taken [taken(yes)]");
+println("bound [bound(yes)]");
+println("indexed [indexed(yes)]");
+sys::exit(sys::time::after_idle(duration:200.ms, 0));
+0

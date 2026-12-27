@@ -281,6 +281,23 @@ fn rewrite(v: &Value, depth: usize, forms: Forms) -> Result<Option<Value>> {
             let inner = rewrite(&data, depth + 1, child_forms)?.unwrap_or(data);
             Ok(Some(match forms {
                 Forms::Strip | Forms::KeepBareAbstract => inner,
+                // CR claude for eric: [bug/high] The tag is the type's bare name, with
+                // no module and no parameters, and `cast_abstract` reads it back by
+                // that name alone. Two members of a union that share a name write as
+                // one: `[Id<`User>, Id<`Order>]` and `[ma::Id, mb::Id]` come back from
+                // pack as the wrong type with no error, `[Box<i64>, Box<string>]` reads
+                // `Box("2")` back as `Box(2)`, and in a db tree keyed by such a union
+                // inserting order 1 overwrites user 1. `JsonData` and `TomlData` refuse
+                // these unions because the members share a tag; `Data`, which pack and
+                // db use, does not, and design/distinct_composite_forms.md, pack's
+                // interface and the book say they round-trip. Either refuse a union
+                // whose members share a tag where pack and db write and read one (a
+                // bound of their own: `Data` is also `sys::net`'s, which is ruled
+                // permissive, and the text formats' other refusals do not apply here),
+                // or write the module path and the parameters in the tag, which changes
+                // the stored format. probe:
+                // design/review-2026-12-26/repro/t-rep-pack-same-name-abstracts.sh The
+                // choice is D96 in cr-discuss.md. (t-rep-02)
                 Forms::Keep => crate::rep::make_abstract(g.name.clone(), inner),
             }))
         }
@@ -435,6 +452,29 @@ impl Drop for GxAbstract {
 
 impl PartialEq for GxAbstract {
     fn eq(&self, other: &Self) -> bool {
+        // CR claude for eric: [bug/high] A value built where nothing decides its
+        // parameter (`Opt(`None)`, `Stack([])`, a record whose `['a, null]` field is
+        // null) carries the key of ⊥, and by D50 the check and the type test both take
+        // it for an `Opt<i64>`. Here, in `cmp` and in `hash` the parameters are
+        // compared before the payload and before any `Eq` or `Ord` implementation. So
+        // with `let one: Opt<i64> = Opt(`None)`, `one == Opt(`None)` is false, even
+        // under an `Eq` that always answers true; in a stack module `pop(push(empty(),
+        // 1)) == empty()` is false; `array::dedup` keeps both, a map keyed by one
+        // misses the other, and `array::sort` over an unannotated `Array<Job<string>>`
+        // with an `Ord` on `pri` gives [3, 5, 1]. Both engines agree. You ruled that
+        // the parameters are compared, and on 11-19 that a construction left at ⊥ is
+        // unequal to a decided one ("fine as is; annotate to decide it", pinned by
+        // `block_types::abstract_parameters_an_annotation_decides_compare`), but that
+        // question was about a phantom parameter under `Any`, and its note said only a
+        // parameter the payload does not use can be left open, which these cases show
+        // is not so. ⊥ is below every instance and equality must be transitive, so the
+        // consistent rule is to leave the parameters out of all three and let the
+        // payload or the implementation decide (then `Box<i64>(1)` equals `Box<[i64,
+        // null]>(1)` again, and those pins change); the other way is to stop a value at
+        // ⊥ from standing for a decided instance. book/src/modules/interfaces.md
+        // already says same tag and equal payloads. probe:
+        // design/review-2026-12-26/repro/t-rep-bottom-param-unequal.gx The choice is
+        // D93 in cr-discuss.md. (t-rep-01)
         if self.id != other.id || self.params_key() != other.params_key() {
             return false;
         }

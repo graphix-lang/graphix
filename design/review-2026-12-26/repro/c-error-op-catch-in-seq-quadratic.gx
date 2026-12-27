@@ -1,0 +1,18 @@
+// N collection slots that each hold a `catch` cost N^2 inside a seq step
+// Run: time env GRAPHIX_PAR=off timeout -s KILL 120 /home/eric/tmp/review-2026-12-26/bin/graphix --no-cache --no-fusion c-error-op-catch-in-seq-quadratic.gx
+//   (the program ends itself after 20 runs of the step; change 8000 to 2000, 4000, 16000 for the growth)
+// Expected: time linear in N, as it is with `let out = { .. };` in place of `let out = seqq n { .. };`
+//   (N = 4000, 8000, 16000: 0.7 s, 1.6 s, 3.4 s).
+// Observed (debug build), N = 2000, 4000, 8000, 16000: 1.5 s, 5.4 s, 21.7 s, 81.3 s.
+//   With fusion and parallel evaluation at their defaults, N = 8000: 21.5 s against 0.7 s without seqq.
+let mut n = 0;
+let f = |x: i64| -> i64 {
+  let mut r = x;
+  catch(e) r <- e ~ -1;
+  let y = select x % 2 { 1 => error(x ~ `Odd)?, _ => x };
+  r + 0 * any(y, x)
+};
+let out = seqq n { let ys = array::map(array::init(8000, |i| i + 0 * n), f); array::len(ys) + n };
+n <- select out { o if o - 8000 < 20 => o - 8000 + 1, _ => never() };
+let done = select n { 20 => sys::exit(n ~ 0), _ => null };
+out

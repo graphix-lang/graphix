@@ -1,0 +1,14 @@
+// A let or parameter pattern `{x, ..}` is refused over structs whose fields differ
+//
+// timeout -s KILL 30 /home/eric/tmp/review-2026-12-26/bin/graphix --no-cache --check t-narrow-a-one-layout.gx
+//
+// expected: accepted, and prints 7 when run: D47 rules that a partial struct
+//   pattern over members that put a field at different places reads it by
+//   name. `let (n, {x, ..}) = (1, v); x` and `select v { {x, ..} => x }`,
+//   the same pattern over the same value, check and print 7 in both engines
+// observed: "this pattern leaves fields out, and { a: string, x: i64 } and
+//   { x: i64, z: string } reach it, whose fields differ, so it has no one
+//   layout to read: bind the value whole and take it apart in a select"
+let v: [{x: i64, z: string}, {a: string, x: i64}] = {a: "q", x: 7};
+let {x, ..} = v;
+x

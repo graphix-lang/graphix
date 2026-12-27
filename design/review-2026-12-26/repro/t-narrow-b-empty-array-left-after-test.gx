@@ -1,0 +1,18 @@
+// A test on one array type takes every empty array, but the check still asks for an arm for `[]`
+//
+// timeout -s KILL 60 bin/graphix-fuzz run t-narrow-b-empty-array-left-after-test.gx
+//
+// Observed: both engines refuse it:
+//   missing match cases: nothing matches []
+// Expected: it checks and prints (0, 1, 0). `Array<i64> as a` takes every `[]` at run time,
+// the empty `Array<string>` included, so nothing is left for a third arm.
+//
+// With the arm the refusal asks for added (`[] => 2` after the first or the second arm) it
+// checks and both engines print Trace([0:(0, 1, 0)]): the added arm never runs, and the
+// check does not call it dead.
+let f = |x: [Array<i64>, Array<string>]| select x {
+  Array<i64> as a => 0,
+  Array<string> as [h, ..] => 1
+};
+let none: Array<string> = [];
+(f(none), f(["a"]), f([1]))

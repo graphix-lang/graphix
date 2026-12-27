@@ -1,0 +1,11 @@
+// The converse of t-sub-param-alias-receiver.gx: an implementation written for an applied alias.
+// Command:  timeout -s KILL 30 graphix --no-cache --check t-sub-param-alias-impl.gx   (accepts, exit 0)
+//           timeout -s KILL 30 graphix --no-cache t-sub-param-alias-impl.gx
+// Expected: [("s1", 2)] (what W::mp(x, ..) prints), or a refusal by the check
+// Observed: exit 1, "no implementation of W for Array<'_>"
+trait W { val mp: fn(self<'a>, f: fn(x: 'a) -> 'b) -> self<'b> };
+type P<'a> = Array<('a, i64)>;
+impl W for P<'_> { let mp = |m, f| array::map(m, |(a, n)| (f(a), n)) };
+let x: P<i64> = [(1, 2)];
+let y: Array<(i64, i64)> = x;
+W::mp(y, |v| "s[v]")

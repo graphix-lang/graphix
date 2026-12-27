@@ -1,0 +1,22 @@
+// Two selects in a row in a function that also returns the first one's
+// scrutinee: the definition checks, every use of it is refused as a cycle.
+// Run:      graphix --no-cache --check x-engine-collections-instance-false-cycle.gx
+// Expected: checks; f("s") is ((1, "s"), "s")
+// Observed: "type inference cycle: annotate one of the bindings or
+//           expressions in this cycle", placed at the use of `f`.
+// There is no cycle: x -> a -> d -> m. `|x: string|`, returning `m` alone,
+// or the same four lines at the top level all check.
+//
+// The same refusal, for a fold whose callback selects over its accumulator:
+//   let g = |d: Array<i64>| array::fold(d, (0, 0), |acc, x| select acc {
+//       (0, s) => (x, s),
+//       (n, s) => (n, s + x)
+//   });
+//   g([2, 3])
+let f = |x| {
+    let a = (1, x);
+    let d = select a { (n, s) => (s, n) };
+    let m = select d { (y, 0) => y, (y, _) => y };
+    (a, m)
+};
+f("s")

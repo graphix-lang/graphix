@@ -1,0 +1,37 @@
+// A call in a step's select is never issued when an arm taken before it in the
+// same step read the same names: the seq hangs.
+//
+// command: timeout -s KILL 10 graphix --no-cache t-seq-second-arm-call-never-issued.gx
+//          (the same with --no-fusion)
+//
+// expected: every line prints, `a` to `d` alike: "x sent 5", as `a` and `b` do.
+// observed: `a` and `b` print; `c` and `d` never do. Their first arm's
+//           println took the step's entry fire and `msg`'s, so when the second
+//           arm is taken its call's issue snapshot has nothing to fire on, and
+//           the seq is stuck in the step for good (it drops every later start).
+//           The arms of `a` share no name; `b` adds 0, whose constant fires.
+let mut step = 0;
+step <- select step { n if n < 40 => n + 1, _ => never() };
+let ready = step > 20;
+let start = select step { 10 | 30 => step, _ => never() };
+let msg = 5;
+let send = |m: i64| "sent [m]";
+let hello = || "sent 5";
+
+let a = seq start {
+    select live(ready) { false => { println("a waits"); never() }, true => send(msg) }
+};
+let b = seq start {
+    select live(ready) { false => { println("b waits with [msg]"); never() }, true => send(msg + 0) }
+};
+let c = seq start {
+    select live(ready) { false => { println("c waits with [msg]"); never() }, true => send(msg) }
+};
+let d = seq start {
+    select live(ready) { false => { println("d waits"); never() }, true => hello() }
+};
+println("a [a]");
+println("b [b]");
+println("c [c]");
+println("d [d]");
+sys::exit(sys::time::after_idle(duration:200.ms, step ~ 0))

@@ -1,0 +1,16 @@
+// A read whose value goes to `[Array<Row>, null]` and to a generic `Array<'a>`
+// parameter is refused as undecided, though Array<Row> is the one type both hold.
+// (a variant of t-bounds-c-07)
+//
+// run:      timeout -s KILL 30 graphix --no-cache --check x-rerun-3-union-demand-generic-param.gx
+//           timeout -s KILL 10 graphix --no-cache x-rerun-3-union-demand-generic-param.gx
+// expected: accepted, and prints 2, as it does with `let mut cache: Array<Row> = []`,
+//           and as `select rows { [h, ..] => h.n, [] => 0 }` in place of the last line does
+// observed: "the type Array<_> must be fully known here: it is judged by its structure,
+//           and nothing decides a part of it: annotate it"
+type Row = {n: i64};
+let body = r#"[{"n": 1}, {"n": 2}]"#;
+let mut cache: [Array<Row>, null] = null;
+let rows = json::read(body)$;
+cache <- rows;
+array::len(rows)

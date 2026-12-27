@@ -1,0 +1,23 @@
+// `await(e)` loses an event that came while an earlier step worked if `e` has
+// gone bottom since, and the run hangs.
+//
+// command: timeout -s KILL 5 graphix --no-cache x-seq-sampling-await-bottomed-stream.gx
+//
+// A reply comes at 5, an unrelated line at 7, and the await is reached at 10.
+// `reply` is the usual way to pick one kind of message out of a stream.
+//
+// expected: select 50
+//           kept 50
+// observed: kept 50   (the first seq never finishes)
+let mut step = 0;
+step <- select step { n if n < 20 => n + 1, _ => never() };
+let mut line = never();
+line <- select step { 5 => `Reply(50), 7 => `Log("x"), _ => never() };
+let reply = select line { `Reply(n) => n, _ => never() };
+let mut kept = never();
+kept <- reply;
+let t = select step { 3 => step, _ => never() };
+let a = seq t { until live(step) > 9; let v = await(reply); v };
+let b = seq t { until live(step) > 9; let v = await(kept); v };
+println("select [a]");
+println("kept [b]")

@@ -53,10 +53,11 @@ When the run ends:
 
 ```sh
 review/tools/collect.py <transcript dir>/journal.jsonl    # -> results.json
+$EDITOR $S/merge.json                                     # duplicates, addressees (build_crs.py's doc)
 review/tools/build_crs.py                                 # -> crs.json, crs_excluded.json
 review/tools/insert_crs.py $S/crs.json --root . --dry-run # then without --dry-run
 git diff --name-only | grep -E '\.gxi?$' | xargs review/tools/fix_gx_crs.py ~/tmp/review-$REVIEW_DATE/bin/real/graphix
-cargo xtest                                               # the CRs must not break the gate
+cargo fmt --all --check                                   # CRs are comments: look that only comment lines changed, no gate
 review/tools/gen_tables.py                                # -> tables.md
 ```
 

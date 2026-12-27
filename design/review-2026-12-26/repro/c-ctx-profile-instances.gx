@@ -1,0 +1,15 @@
+// GRAPHIX_PROFILE_INSTANCES panics the runtime when a function is bound at run time
+//
+// GRAPHIX_PROFILE=1 GRAPHIX_PROFILE_INSTANCES=1 graphix --no-cache c-ctx-profile-instances.gx
+//
+// expected: 1, then 5, exit 0 (as without GRAPHIX_PROFILE_INSTANCES)
+// observed (debug build, 3 of 3 runs): exit 1,
+//   panicked at graphix-types/src/profile.rs:95:9:
+//   assertion `left == right` failed: instance closed out of order
+let id = |y: i64| y + 1;
+let mk = |k: i64| |x: i64| id(x) + k;
+let mut h = |x: i64| x;
+h <- mk(3);
+let r = h(1);
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+r

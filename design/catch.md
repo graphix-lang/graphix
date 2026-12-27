@@ -22,6 +22,18 @@ along the dynamic (call) chain takes it; a handler may rethrow with
 `catch` in the same block shadows the first for the statements below
 it.
 
+<!-- CR claude for claude: [doc-drift/low] This paragraph and the `?` sentences under
+"The rules in brief" describe a rule the code does not have. `Type::chain_error_type`
+accepts only core's `ErrChain` by name, so a struct that merely fits a chain is wrapped,
+`ErrChain<ErrChain<X>>` stays a type of its own, and a `?` over a generic `Result<T,
+'e>` wraps a chain instead of re-raising it with its history.
+design/tvar_constraints.md, the book's error chapter and the pins
+`raise_wraps_a_struct_that_fits_a_chain` and
+`generic_reraise_over_opaque_var_wraps_chain` all say so, and the pin named here,
+`raise_extends_a_struct_that_fits_a_chain`, does not exist. Rewrite both places to the
+nominal rule and cite the pins that exist. probe:
+design/review-2026-12-26/repro/c-error-op-catch-doc-chain.gx Also reported as
+(x-rerun-4-06) with x-rerun-4-catch-doc-chain.gx. (c-error-op-03) -->
 What `?` raises is its error wrapped in an `ErrChain` (the error, its
 position and origin, and a `cause`), once: an error that is a chain
 already is extended, the old chain becoming the new link's cause,

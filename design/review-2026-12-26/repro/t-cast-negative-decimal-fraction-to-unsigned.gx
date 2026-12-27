@@ -1,0 +1,20 @@
+// t-cast: a decimal between -1 and 0 is refused by an unsigned integer
+// target, where the float and the text of the same number read as 0.
+//
+// graphix --no-cache --no-netidx design/review-2026-12-26/repro/t-cast-negative-decimal-fraction-to-unsigned.gx
+//
+// expected (the fraction is dropped first, whatever class the number is of):
+//   float:   0
+//   text:    0
+//   decimal: 0
+//   signed:  0
+// observed:
+//   float:   0
+//   text:    0
+//   decimal: error:`InvalidCast("can't cast -0.5 to u8: no primitive conversion")
+//   signed:  0
+println("float:   [cast<u8>(-0.5)]");
+println("text:    [cast<u8>("-0.5")]");
+println("decimal: [cast<u8>(decimal:-0.5)]");
+println("signed:  [cast<i8>(decimal:-0.5)]");
+sys::exit(sys::time::after_idle(duration:100.ms, 0))

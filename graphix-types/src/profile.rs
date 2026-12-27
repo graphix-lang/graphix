@@ -411,6 +411,16 @@ pub fn elaboration(id: LambdaInstanceId) -> Elaboration {
     if !graphix_profile_instances() {
         return Elaboration(None);
     }
+    // CR claude for claude: [bug/low] The census outlives the root span that made it,
+    // and a bind at run time elaborates with no root open: this opens the instance on
+    // the finished root's census, the first `phase` inside the elaboration starts a new
+    // root with a new census, and the guard closes on that one. Under
+    // `GRAPHIX_PROFILE=1 GRAPHIX_PROFILE_INSTANCES=1` a debug build then panics in
+    // `Census::close` with "instance closed out of order", which stops the runtime of a
+    // program that binds at run time a function whose body calls another known
+    // function; a release build books the time to the wrong census. Return
+    // `Elaboration(None)` when `p.current` is `None`. probe:
+    // design/review-2026-12-26/repro/c-ctx-profile-instances.gx (c-ctx-04)
     PROFILE.with_borrow_mut(|p| match p.census.as_mut() {
         Some(c) => Elaboration(Some((id, c.open(id), Instant::now()))),
         None => Elaboration(None),

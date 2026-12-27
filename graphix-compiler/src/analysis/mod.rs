@@ -208,6 +208,18 @@ pub fn build_only_refusal(msg: &str) -> bool {
     BUILD_ONLY_REFUSALS.iter().any(|h| msg.contains(h))
 }
 
+// CR claude for claude: [perf/low] `walk_body` asks this about each outer variable a
+// newly bound instance reads, and it follows `bind_reads` to the end each time, keeping
+// nothing. In a recursion bound at run time (a `fresh` block, a closure in a `let mut`)
+// an enclosing variable leads to a formal, then to the caller's argument, and on
+// through every activation to the root call, so building the recursion is quadratic in
+// its depth: `fresh k { count(k) + f(k - 1) }` takes 4.4 s at depth 4000 and 16.6 s at
+// 8000 in a debug build, against 0.5 s and 0.8 s with `on k`. Keeping whether a binding
+// varies with its `BindReads` would stop the walk at the first dependency that has the
+// answer, but a kept `no` is right only until a binding anywhere behind it is written,
+// marked impure (`mark_impure_binds`) or given more reads, so that change has to reach
+// every entry that depends on it, not only its own. probe:
+// design/review-2026-12-26/repro/x-recursion-var-varies-chain.py (x-recursion-04)
 fn var_varies(
     id: BindId,
     bind_reads: &TrackedMap<BindId, BindReads>,

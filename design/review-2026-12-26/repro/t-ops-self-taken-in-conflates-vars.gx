@@ -1,0 +1,19 @@
+// Type::self_taken_in tells two typedef applications apart with `==`, under
+// which any two open variables are equal, so `Cb<'b>` met first hides `Cb<self>`.
+//
+// Run:      graphix --check t-ops-self-taken-in-conflates-vars.gx; echo $?
+//           timeout -s KILL 20 graphix --no-cache t-ops-self-taken-in-conflates-vars.gx; echo $?
+// Expected: the check refuses `T::m(v, null)`: m's result takes `self` in, so a
+//           union can't implement T. It does refuse it with the two halves of
+//           m's result swapped, `(Cb<self>, Cb<'b>)` (and `(r.0)("hello")`):
+//             type mismatch T does not contain [i64, string]
+// Observed: --check exits 0; the build (with and without --no-fusion) exits 1:
+//             type mismatch (Cb<null>, Cb<[i64, string]>) does not contain
+//             [(Cb<null>, Cb<i64>), (Cb<null>, Cb<string>)]
+type Cb<'a> = fn(x: 'a) -> i64;
+trait T { val m: fn<'b: Any>(self, y: 'b) -> (Cb<'b>, Cb<self>) };
+impl T for i64 { let m = |s, y| (|z| 0, |x: i64| x + s) };
+impl T for string { let m = |s, y| (|z| 0, |x: string| str::len(x)) };
+let v: [i64, string] = 1;
+let r = T::m(v, null);
+(r.1)("hello")

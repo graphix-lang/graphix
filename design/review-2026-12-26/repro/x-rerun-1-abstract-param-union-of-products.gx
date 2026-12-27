@@ -1,0 +1,13 @@
+// Title: two values of one declared type Box<Sum> compare unequal and miss as map keys when one was built at the product form of Sum
+// Command: timeout -s KILL 5 /home/eric/tmp/review-2026-12-26/bin/graphix --no-cache x-rerun-1-abstract-param-union-of-products.gx
+// Expected: (true, "found", "is Box<Sum>"): the check takes f as a Box<Sum> (abstract parameters are invariant, so the
+//   two parameters are one type to it), and the run-time type test says f is a Box<Sum>
+// Observed: (false, error:`MapKeyError("map key Box(…) not found"), "is Box<Sum>")
+type Box<'a> = Abstract<i64>;
+type Sum = [(i64, Array<i64>), (i64, null)];
+let f: Box<(i64, [Array<i64>, null])> = Box(1);
+let g: Box<Sum> = f;
+let h: Box<Sum> = Box(1);
+let dyn: Any = f;
+let is = select dyn { Box<Sum> as _ => "is Box<Sum>", _ => "is not" };
+(g == h, {g => "found"}{h}, is)

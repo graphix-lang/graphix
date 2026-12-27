@@ -1,0 +1,16 @@
+// c-pattern: a nested struct pattern over two mutually recursive unions makes
+// the build exponential in the pattern's depth, in fusion alone.
+//
+// Command: time timeout -s KILL 170 graphix --no-cache --expand c-pattern-nested-struct-build-time.gx
+// Expected: builds in about 0.15 s, as with --no-fusion --expand, with --check,
+//   or with `arg` renamed `sub` and `op` renamed `kind` (the tag then sorts
+//   before the recursive field).
+// Observed (debug binary): 75.6 s for the four levels below, 1.6 s for three,
+//   0.15 s for two. It does finish.
+type Expr = [{arg: Expr, op: `Neg}, {arg: Stmt, op: `Block}, i64];
+type Stmt = [{arg: Expr, op: `Return}, {arg: Stmt, op: `Loop}, null];
+let f = |e: Expr| -> i64 select e {
+  {arg: {arg: {arg: {arg: x, ..}, ..}, ..}, ..} => 1,
+  _ => 0
+};
+f(1)

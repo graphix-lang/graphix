@@ -1,0 +1,23 @@
+// Ord::cmp(a, b) calls the implementation twice, so a recursive Ord is exponential
+// run: timeout -s KILL 120 graphix --no-cache x-traits-abstract-ord-cmp-doubles.gx
+// (also with --no-fusion)
+// expected: a comparison of two 24-element lists runs `cmp` 25 times and is instant
+// observed: every `Ord::cmp(xs, ys)` runs `cmp` for `<` and again for `>`, so
+// the program runs it 2^n times: n = 14, 16, 18, 20 take 0.5, 0.9, 1.9, 6.8 s
+// (node-walk 0.4, 1.0, 3.1, 8.2) and 2 GB at n = 20; n = 24 is OOM-killed at 6 GB
+type L = Abstract<[`Nil, `Cons(i64, L)]>;
+impl Ord for L {
+    let cmp = |a, b| select (a.0, b.0) {
+        (`Nil, `Nil) => `Equal,
+        (`Nil, _) => `Less,
+        (_, `Nil) => `Greater,
+        (`Cons(x, xs), `Cons(y, ys)) => select Ord::cmp(x, y) {
+            `Equal => Ord::cmp(xs, ys),
+            o => o
+        }
+    }
+};
+let mk = |n: i64| -> L array::fold(array::init(n, |i| i), L(`Nil), |acc, i| L(`Cons(i, acc)));
+let n = 24;
+println("sorted [array::len(array::sort([mk(n), mk(n)]))]");
+sys::exit(sys::time::after_idle(duration:100.ms, 0))

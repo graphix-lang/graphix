@@ -764,6 +764,17 @@ impl Jit {
         &mut self,
         wrappers: &[Arc<BodyRecord>],
     ) -> Result<(Vec<*const u8>, Arc<CodeOwner>)> {
+        // CR claude for claude: [perf/low] Every install starts again at the first
+        // arena size, and an exhaustion marks a relocation. When the live kernels are
+        // larger than one such arena, `relocate` exhausts the generation it is filling,
+        // which marks the next relocation, so every kernel moves at every cycle and it
+        // never settles. With a 192 KiB arena, 1024 small regions relocate 1201 times
+        // in 1200 cycles and take 2.9 s against 0.7 s with 1 MiB; at the default sizes
+        // it needs over 64 MiB of live code on AArch64 or 256 MiB on x86-64. Size the
+        // generation a relocation fills by the live code it installs, up to the
+        // call-range limit, and do not mark another relocation from inside one that is
+        // already at that limit. probe:
+        // design/review-2026-12-26/repro/f-jit-relocates-every-cycle.py (f-jit-04)
         let mut sizes = arena_sizes(self.arena).peekable();
         loop {
             let generation = match self.generation.take() {

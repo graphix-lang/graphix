@@ -1,0 +1,19 @@
+// f-select: a select over a result union (`[T, Error<..>]`) loses fusion when an arm
+// writes any type but one primitive (`Error<string> as e`), or tests null.
+//
+// Command: timeout -s KILL 30 graphix --no-cache f-select-result-union-loses-fusion.gx
+// Expected: runs and prints 6 (every select is pure; `error as _` in place of
+//   `Error<string> as _` in `typed` and `three` fuses, and so does `null` one level
+//   down, in `` `A(null) ``).
+// Observed: refused, "#[native] expression did not fully fuse to native code:
+//   type predicate Error<string> not lowerable"; with `typed` removed the same for
+//   `three`, and with both removed, "null predicate over a result union
+//   [i64, null, Error<string>]". --no-fusion prints 6.
+// Cost: a fold of 200000 over such a select takes 0.67 s against 0.18 s for the
+//   `error as _` spelling (the whole fold is left to the node-walk; startup is 0.14 s).
+let typed = |r: [i64, Error<string>]| -> i64 #[native] select r { Error<string> as _ => 0, i64 as n => n };
+let three = |r: [i64, string, Error<string>]| -> i64 #[native] select r { Error<string> as _ => 0, i64 as n => n, _ => 1 };
+let nul = |r: [i64, null, Error<string>]| -> i64 #[native] select r { null => 0, error as _ => 1, n => n };
+let r = typed(1) + three(2) + nul(3);
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+r

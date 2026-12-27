@@ -1,0 +1,6 @@
+// accepted today and must stay so: an update keeps each member of a union of records apart
+let mut ev = never();
+let mut s: [{k: `A, v: i64, n: i64}, {k: `B, v: string, n: i64}] = {k: `A, v: 1, n: 0};
+s <- select ev { `X => {k: `B, v: "x", n: 0}, `Y => {s with n: 1} };
+ev <- `X; ev <- `Y;
+s

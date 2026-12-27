@@ -1367,6 +1367,16 @@ impl TVar {
         });
     }
 
+    // CR claude for claude: [dead/low] The one caller of `mark` passes
+    // `CellFact::Closed`, and every other write to a cell's `facts` sets `Closed` or
+    // copies another cell's, so `BottomFed` and `BottomRequired` are never set outside
+    // a unit test. `bottom_fed` is then always false, the arm of `write_mismatch` that
+    // says "inferred from an earlier use" never prints, and the mask on `Closed` in
+    // `contract_passthrough` is always zero. `unbind` has only a test caller and
+    // `binding_holding` none, here or in ../netidx. Delete the two variants,
+    // `bottom_fed`, that arm, `unbind` and `binding_holding`, and make `facts` a
+    // `closed: bool`; design/type_operation_scaling.md still names `BottomFed`. Found
+    // by reading; not run. (t-tvar-b-04)
     fn mark(&self, fact: CellFact) {
         if !self.peek(|c| c.facts.contains(fact)) {
             let _ = self.try_decide_write(|| None, |c| c.facts |= fact);

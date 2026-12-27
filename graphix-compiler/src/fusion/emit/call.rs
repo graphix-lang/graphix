@@ -1188,6 +1188,21 @@ pub(super) fn emit_pending_abort(
         let ptr = b.use_var(*var);
         ctx.call_helper(b, helper, &[ptr])?;
     }
+    // CR claude for claude: [perf/low] Held inputs are dropped by code of their own at
+    // every exit, where the owned locals below share one ladder of blocks.
+    // `emit_string_interpolate_node` holds each string part, constant text included,
+    // until the last has emitted, and every lambda call has an abort path, so an
+    // interpolation of n calls emits about n^2 drops: 400 calls take 0.8 s to compile
+    // and 800 take 3.2 s, against 0.05 s and 0.12 s when each call is bound with `let`
+    // first (debug build). At 40 calls it is 15 ms against 7, and no program in the
+    // tree comes near that, so this is a cliff for generated or very large templates
+    // only. The doc above says the code is linear in the locals and the exits, which
+    // this loop breaks. Put the held inputs on the ladder as well: a held value already
+    // has a spill slot a shared rung can read, and holds and locals nest, but they are
+    // kept on two stacks, so a hold must record how many locals stood below it for the
+    // rungs to be chained in order. Not holding constant text halves the drops by
+    // itself. Probe:
+    // design/review-2026-12-26/repro/f-nodes-held-parts-abort-quadratic.py (f-nodes-02)
     for (kind, vv) in ctx.owned_input_stack.borrow().iter().rev() {
         emit_drop_local(b, ctx, *kind, *vv)?;
     }

@@ -1,0 +1,13 @@
+// A fork attribute on a `let` that renames a generic function panics the check (debug build)
+//
+// command:  timeout -s KILL 30 graphix --no-cache --check c-node-mod-fork-attr-generic-alias.gx; echo "exit=$?"
+// expected: accepted, and a run prints (1, "s"), as it does without the attribute and with
+//           `#[serial] let g = (|x| x)`
+// observed: exit 1, "the check panicked: BUG: Type::TVar survived zonk on node
+//           `let g = #[serial] f`" (input.rs assert_node_zonked); a run stops at
+//           "loading initial modules"
+// `let g = #[serial] f` and, under --check, `#[parallel] let g = f` panic the same way.
+// The assertion is in debug builds only; a release build was not tried.
+let f = |x| x;
+#[serial] let g = f;
+(g(1), g("s"))

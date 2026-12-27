@@ -1,0 +1,17 @@
+// As f-gate-slot-walk-loses-step.gx, for a function value: the first bind builds
+// the kernels, and each later bind of the same lambda expression walks out of
+// step, so its #[native] refuses the bind.
+//
+// Run:      graphix-fuzz check f-gate-second-bind-loses-step.gx
+// Expected: AGREE, five values: ([2, 1], 21) ([2, 2], 43) ([2, 3], 25) ([2, 4], 47) ([2, 5], 29)
+// Observed: DIVERGENCE, jit: only the first, ([2, 1], 21)
+let f = |x: i64| x * 2 + 1;
+let mk = |k: i64| |x: i64| {
+    let a = array::map([count(x), x], |y| count(y) + y);
+    let b = #[native] f(x + k);
+    (a, b)
+};
+let mut n = 0;
+n <- select n { n if n < 4 => n + 1, _ => never() };
+let h = select n % 2 { 0 => mk(10), _ => mk(20) };
+h(n)

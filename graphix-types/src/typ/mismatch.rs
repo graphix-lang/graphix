@@ -376,6 +376,19 @@ fn used_beyond_its_bound(env: &Env, s: &Type, t: &Type) -> Option<UndeclaredBoun
     match t {
         Type::Rigid(r)
             if r.declared_here()
+                // CR claude for claude: [bug/low] `has_unbound` counts the signature's
+                // own rigid variables as open, so the note is dropped when the needed
+                // type names another declared variable. `|x: 'a, y: 'b| { let z:
+                // Array<'b> = x; z }` is refused with "Array<'b: unbound> does not
+                // contain 'a: unbound" and no remedy, though writing `'a: Array<'b>`
+                // makes it check, and with `Array<i64>` the message does say what to
+                // write. Use `has_free`, which leaves rigid variables out, and still
+                // give no note where a variable the needed type names has a bound that
+                // reaches this one: under `'b: 'a` the advice `'a: 'b` is itself
+                // refused, and `reaches_cell` does not look through a rigid variable's
+                // bounds. probe:
+                // design/review-2026-12-26/repro/t-typ-print-beyond-bound-names-var.sh
+                // (t-typ-print-06)
                 && !s.has_unbound()
                 && !s.reaches_cell(r.slot_addr()) =>
         {
@@ -788,6 +801,21 @@ impl TypeMismatch {
         Some(Self::refusing(expected, actual, None, Some(note)))
     }
 
+    // CR claude for claude: [bug/medium] Every mismatch of a check is built here with
+    // `kept_bare: false`, `unmet: None` and `apart: None`, and `handle_cells` refuses
+    // decided types before `relate_trait` can ask `Type::bound_refusal`. So the `Keep
+    // hint, `a bound of its impl is not met`, `the two T are different definitions` and
+    // `the impl in module .. is not in its interface (declare ..)` never reach a user
+    // whose types are decided: they see `Show does not contain Array<string>` or `T
+    // does not contain T`. book/src/modules/interfaces.md promises the last of them for
+    // `Show::show(1)`, which says `Show does not contain i64`. Only `contains_mismatch`
+    // computes them, and it runs outside a check by bounds. Compute the notes in one
+    // constructor when an error leaves the solver and ask `bound_refusal` there for a
+    // trait. The pins `keep_hint_at_any_keep_type`, `keep_hint_at_typedef_keep_type`
+    // and `filter_map_bare_value_refused` now expect the bare text: restore them, and
+    // pin the other notes. probe:
+    // design/review-2026-12-26/repro/x-diagnostics-trait-notes-lost.sh
+    // (x-diagnostics-04)
     fn refusing(
         expected: &Type,
         actual: &Type,
@@ -798,6 +826,13 @@ impl TypeMismatch {
             rendered: std::sync::OnceLock::new(),
             expected: expected.clone(),
             actual: actual.clone(),
+            // CR claude for claude: [bug/low] The solver's refusals are built here and
+            // never set `apart`, so a call refused over two block-scoped types of one
+            // name says only `type mismatch T does not contain T`. `render` already
+            // words the note that tells the two definitions apart, and
+            // `contains_mismatch` fills it in. Set it here with
+            // `same_name_apart(expected, actual)`. probe:
+            // design/review-2026-12-26/repro/x-rerun-4-same-name-note.sh (x-rerun-4-07)
             apart: None,
             kept_bare: false,
             settled,

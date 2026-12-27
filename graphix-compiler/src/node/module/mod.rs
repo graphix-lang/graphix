@@ -704,6 +704,29 @@ impl Module {
                         }
                     })
                 })
+                // CR claude for claude: [bug/medium] This runs after
+                // `with_restored_mut` has put the loader's env back, so a type name or
+                // trait bound the body's own check never expanded is looked up in the
+                // host program instead of the body's view. A body whose sig imports
+                // nothing loads with `let f = |x: Array<super::Secret>| 1`, `'a:
+                // super::Peek |x: 'a| 1`, `type T = super::Secret`, or core's `Result`
+                // without `use core;`. `|x: super::Secret| 1` is refused, so is the
+                // bounded function once the body calls it, and so is a name the host
+                // lacks: a guest can test which names its host declares. No value
+                // crosses, but design/module_system.md says a body that reaches past
+                // its view fails at the load. Judge the body's names under
+                // `self.loaded.env`. `check_pending_imports` in `compile_source` needs
+                // the same: an unused `use super::secret` loads. Moving the call into
+                // the closure is not enough by itself. The sig's own types and traits
+                // are spliced into the body and may name a host type by its path
+                // without importing it, so `sig { type B = {p: super::Plain}; val v:
+                // i64 }` loads today only through this host lookup. Resolve the spliced
+                // declarations' names in `sig_env` first. That also fixes `sig { type B
+                // = {p: super::Plain}; val f: fn(x: B) -> i64 }` with the body `let f =
+                // |x: B| x.p.a`, refused today with "undefined type super::Plain". Pin
+                // both sides. probe:
+                // design/review-2026-12-26/repro/x-dyn-modules-unimported-type-loads.gx
+                // (x-dyn-modules-01)
                 .and_then(|()| crate::check_pending_names(ctx))
                 .map_err(|e| crate::resite_pending_name(ctx, e))?;
             {
@@ -1004,6 +1027,18 @@ impl Module {
     }
 }
 
+// CR claude for claude: [bug/medium] `Module` does not override `refs`, so a debugger's
+// seek for one of its interface's vals (`Proxy::outer`) finds nothing: the
+// implementation's `Bind` answers only for the inner id. `why` over anything that reads
+// `m::v`, where `m` has a .gxi or is a dynamic module, stops at the interface with
+// "nothing in the program's nodes binds it", while the same module without an interface
+// is followed to where the nothing starts. Fix: a `refs` here that, when the walk seeks
+// a proxy's outer id, seeks its inner id while it walks the statements; pin it with a
+// static and a dynamic module. The seek needs no more than that: adding the outer ids
+// to `Refs::bound` as well would change what wakes, callee feeds and fusion take for an
+// external read, so that is a change of its own with its own pins. probe:
+// design/review-2026-12-26/repro/x-node-contract-why-stops-at-interface.sh Also
+// reported as (x-debugger-07) with x-debugger-why-false-leads.sh. (x-node-contract-02)
 impl Update for Module {
     /// A static body's statements take their definition's types, as a
     /// block's do; its signature is checked against them again.
@@ -1338,6 +1373,22 @@ impl Update for Module {
             Body::Static { .. } => Some(crate::env::InputHold::default()),
             Body::Dynamic { .. } => self.loaded.env.input.clone(),
         };
+        // CR claude for claude: [bug/low] Deleting a dynamic module keeps its sig's
+        // trait for host functions that dispatch through it (keep_sig_traits above),
+        // but this call drops the import tables that trait's default methods resolve
+        // their names in. `names` is a global table, not part of a definition's
+        // captured view, so the next time a kept host function binds a default, a
+        // sibling method called bare or a name the sig imports is "not defined" and the
+        // call is bottom. A default that reads no bare name works. A static module
+        // passes a fresh InputHold here, so its tables move to the views of the input
+        // that made them (displace_foreign), and the same program works. Fix: when a
+        // sig trait was kept, let the tables of the sig and of its defaults go to their
+        // input's views the same way, and clear only the loaded body's; pin a default
+        // that calls a sibling method bare and one that reads a sig import.
+        // design/module_system.md still says dynamic modules skip keep_trait, which
+        // this function no longer does. Probe:
+        // design/review-2026-12-26/repro/t-env-b-kept-sig-default-loses-names.sh
+        // (t-env-b-02)
         ctx.env.clear_names_under(&self.scope.lexical, own.as_ref());
         ctx.env.unbind_lexical_under(&self.scope.lexical);
     }

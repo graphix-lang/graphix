@@ -1,0 +1,20 @@
+// A let or parameter `{x, ..}` over struct members with different fields is refused, one level down it runs
+//
+// timeout -s KILL 60 bin/graphix-fuzz run t-narrow-b-let-partial-struct-one-layout.gx
+//
+// As written (the pattern one level down, in a tuple) both engines print
+//   Trace([0:(20, 30, 20, 30)])
+// which is right: the pattern reads `x` by name.
+//
+// Expected: the same pattern at the top of a let or a parameter checks too.
+// Replace the last line with either of
+//   let top_let = |t: U| { let {x, ..} = t; x }; (top_let({a: 10, x: 20}), top_let({x: 30, z: 40}))
+//   let top_par = |{x, ..}: U| x; (top_par({a: 10, x: 20}), top_par({x: 30, z: 40}))
+// Observed with `bin/graphix --no-cache --check`:
+//   this pattern leaves fields out, and { a: i64, x: i64 } and { x: i64, z: i64 } reach it,
+//   whose fields differ, so it has no one layout to read: bind the value whole and take it
+//   apart in a select
+type U = [{a: i64, x: i64}, {x: i64, z: i64}];
+let nested_let = |t: (i64, U)| { let (_, {x, ..}) = t; x };
+let nested_par = |(_, {x, ..}): (i64, U)| x;
+(nested_let((1, {a: 10, x: 20})), nested_let((1, {x: 30, z: 40})), nested_par((1, {a: 10, x: 20})), nested_par((1, {x: 30, z: 40})))

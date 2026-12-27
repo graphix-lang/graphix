@@ -1,0 +1,21 @@
+// A slot's fusion walk falls out of step with its prototype's when a call's
+// refused or fed attempts are not repeated, and every later region of the slot
+// loses its kernel; a #[native] there makes the slot's bind fail.
+//
+// Run:      graphix-fuzz check f-gate-slot-walk-loses-step.gx
+// Expected: AGREE: [([2, 2], 3), ([2, 3], 5), ([2, 4], 7)] in both engines
+// Observed: DIVERGENCE: interp has the value, jit: Trace([]), with, per slot,
+//   "f(collection_element): binding the callee failed: .. #[native] expression
+//    did not fully fuse to native code: the node-walk computes `f(x)`"
+//
+// The other two shapes of the same fault, in place of `let a = ..`:
+//   let a = g(array::map([x, x], |y| count(y) + y))            // g = |a| array::len(a) * 2
+//   let a = two(array::map([x], |y| y + 1), count(x))          // two = |a, b| array::len(a) + b
+// and the same body as a function value (`mk(k)` below) bound a second time.
+let xs = [1, 2, 3];
+let f = |x: i64| x * 2 + 1;
+array::map(xs, |x| {
+    let a = array::map([count(x), x], |y| count(y) + y);
+    let b = #[native] f(x);
+    (a, b)
+})

@@ -773,6 +773,23 @@ fn value_array(
     typ: &Type,
     exact: bool,
 ) -> Result<(ClifValue, ClifValue)> {
+    // CR claude for claude: [perf/high] A fused array, tuple or struct pattern over a
+    // union part of the scrutinee (an element, a field, a variant's payload) tests the
+    // part with `graphix_inferred_type_matches`, a full `is_a` that visits every
+    // element, on every select. The node-walk tests only the part's marker and length
+    // once the arm's shallow test has passed. So `select (c, i) { (null, _) => 0, ([],
+    // _) => 1, (a, i) => a[i]$ }` over `([Array<i64>, null], i64)`, run once per index
+    // of 32000 elements, takes 6.2 s fused and 0.26 s with --no-fusion, and a tree
+    // lookup written over `(t, k)` costs the size of the subtree at each level where
+    // the same lookup over `t` does not. `` `Rows([]) `` over `` `Rows([Array<i64>,
+    // null]) `` and an or-pattern part (`emit_value_leaf_cond`) cost the same. Fix:
+    // hand the part's own type in the scrutinee down beside the predicate's and test
+    // with its `shallow_discriminant`, as `emit_inferred_guard_cond` does for the whole
+    // scrutinee, keeping the deep test only where two members share a shape. The
+    // pattern inside the part must then take that function's `whole` flag as its
+    // `exact`, not the `true` the callers pass today: `((false, n), k)` over `([([bool,
+    // null], i64), null], i64)` would otherwise read a null as `false`. probe:
+    // design/review-2026-12-26/repro/f-select-nested-union-walks-value.py (f-select-02)
     let test = match exact {
         false => {
             let t = cx.interned_type(typ)?;
@@ -1506,6 +1523,24 @@ fn emit_predicate_test(
             }
             // Over a union or a lone variant, the value's own test against
             // the predicate, as the node-walk tests a written one.
+            // CR claude for claude: [perf/medium] An option or a result (`[List<i64>,
+            // null]`, `[i64, Error<string>]`, and `[i64, null, Error<string>]` or
+            // `[i64, string, Error<string>]`, whose primitives merge) is a
+            // `ValueKind::Nullable` scrutinee, which this test does not admit. So a
+            // written type other than one primitive or the union's own array, tuple or
+            // struct is refused as not lowerable: `Error<string> as e`, `[i64, null] as
+            // n`, `List<i64> as l`, `` `A(i64) as v `` over `` [`A(i64), null] ``.
+            // `emit_null_cond` likewise refuses a `null` arm over a result union,
+            // though its disc test is right for any Value. The whole function, and a
+            // fold or map around it, falls to the node-walk: 0.5 s for 200000 elements
+            // against 0.16 s when the arm is written `error as _`. The same tests over
+            // a union of three composite members fuse, and design/strict_fusion.md
+            // lists written type tests over any union as covered. Fix: admit `Nullable`
+            // here for predicates that are not a single primitive (those keep the tag
+            // test below), and remove the error-marked refusal in `emit_null_cond`.
+            // probe:
+            // design/review-2026-12-26/repro/f-select-result-union-loses-fusion.gx
+            // (f-select-03)
             _ if matches!(scrut_typ, Type::Set(_) | Type::Variant(..))
                 && matches!(
                     scrut,
@@ -1632,6 +1667,19 @@ fn emit_null_cond(cx: &mut BodyCx, scrut: SelectScrut, typ: &Type) -> Result<Cli
 /// OR `TAINT|STALE` into `disc` when `cond` is false: the pattern did
 /// not match, so nothing was delivered to this bind and a guard reading
 /// it bottoms. `None` = the caller already branched on the condition.
+// CR claude for claude: [dead/low] This never does anything: every caller of
+// `install_arm_binds` and `emit_arm_condition` passes `None` for `mask`, and
+// `emit_or_chain` only receives that same value, so the `Some` branch cannot run. Two
+// more parameters are fixed in the same way: `emit_arm_condition`'s `nomatch` is always
+// Some for an or-pattern arm, the only kind that reads it, and the `drops_from` that
+// `emit_select_arms` hands its callback always equals `mark`. They and their comments
+// describe a guard prologue that installed an arm's binds before branching on its
+// pattern, which is gone. Fix: delete this function, the `mask` and `drops_from`
+// parameters, the `None` case of `nomatch`, and the comments about masks and the
+// prologue. Keep the reads' drop-safe defaults and `NoMatch::Placeholders` for a nested
+// or-pattern: a destructuring `let` and a loop's element (`emit_let_binds`,
+// `emit_composite_binds`) still install binds unbranched over a bottom value. Found by
+// reading; not run. (f-select-04)
 fn mask_unmatched(
     cx: &mut BodyCx,
     disc: ClifValue,
@@ -2113,6 +2161,20 @@ fn emit_structure_cond(
         binds.push(bind_scrut(*id, &Type::of_literal(value)?, scrut, scrut_typ)?)
     }
     let scond: Option<ClifValue> = match sp {
+        // CR claude for claude: [perf/medium] An abstract pattern (`W(p)`) refuses
+        // emission here and in `emit_leaf_cond_inner`, so a pure function that matches
+        // or destructures an abstract value by its constructor node-walks, while the
+        // same function reading `w.0` fuses. A 100,000-pass tail recursion over `select
+        // w { W(0) => .., W(i) => .. }` takes 8.5 s in a debug build against 0.16 s for
+        // `select w.0 { 0 => .., i => .. }`. Where the scrutinee (or leaf) is the one
+        // abstract type, read the payload with the `graphix_abstract_get_*` helper that
+        // `.0` uses, then emit the inner pattern over it at the pattern's `rep`. Over a
+        // union, a nullable or `Any` the pattern is also a test of the value's type id
+        // (`StructPatternNode::is_match`): `W(p)` beside `i64 as n`, `null` or another
+        // abstract type checks and runs, so either emit that id test before the read or
+        // keep refusing there; never read the payload unguarded. strict_fusion.md's
+        // coverage list does not name this limit. probe:
+        // design/review-2026-12-26/repro/f-lowering-abstract-pattern.gx (f-lowering-02)
         StructPatternNode::Abstract { .. } => {
             return Err(anyhow!("emit_clif: abstract patterns are not lowered"));
         }
@@ -2343,6 +2405,24 @@ fn emit_member_cond(
                         .filter(|_| held())
                 });
                 let Some(member) = member else { return Ok(None) };
+                // CR claude for claude: [perf/high] A written type test in a fused
+                // select walks the whole value: `graphix_value_is_a` runs the full
+                // `is_a` of `Array<i64>`, `List<i64>` or a recursive struct on every
+                // select, here and in `emit_predicate_test` (a written variant or list
+                // type). The node-walk tests only the outermost shape when the written
+                // type holds the whole of every member it could match
+                // (`PatternNode::shallow_discriminant`, `covers_what_it_meets`), so
+                // fused code is far slower than unfused: indexing a 32000 element array
+                // through `select c { string as s => .., Array<i64> as a => a[i]$ }`,
+                // once per index, takes about 6 s fused and 0.25 s with --no-fusion,
+                // and a tree lookup goes from O(log n) to O(n). Fix: in both places,
+                // where `holds_what_it_meets` is true, intern the predicate's
+                // `shallow_discriminant` against the scrutinee's type, and the full
+                // type only otherwise. design/recursive_activations.md (Shallow
+                // discriminators) still says a written test always keeps the deep walk:
+                // correct it too. probe:
+                // design/review-2026-12-26/repro/f-select-typed-arm-walks-value.py
+                // (f-select-01)
                 let typ = cx.interned_type(pred_typ)?;
                 let call = cx.call_helper("graphix_value_is_a", &[typ, disc, payload])?;
                 (cx.b.ins().icmp_imm_s(IntCC::NotEqual, call[0], 0), member, exact)

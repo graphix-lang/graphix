@@ -1,0 +1,23 @@
+// A collection over a union calls a trait method that ignores its self: the
+// shared pure runner drops MOVED, so the result keeps its first cycle's value.
+//
+// run: graphix --no-cache c-collection-pure-dispatch-moved.gx
+//      (default engine: re::is_match keeps the callback out of native code)
+// expected: 0: [1, 1] 11 / 1: [1, 2] 12 / 2: [2, 2] 22 / 3: [2, 1] 21 / 4: [2, 1] 21
+// observed: 0: [1, 1] 11 / 1: [1, 1] 11 / 2: [1, 1] 11 / 3: [1, 1] 11 / 4: [1, 1] 11
+//
+// With `let m = |s, k| 1` and `|s, k| 2` as the methods the callback fuses and
+// `graphix-fuzz check` reports DIVERGENCE (interp wrong, jit right). A callback
+// that keeps state (`let mut n = 0; n <- x ~ n + 1; T::m(x, name)`) runs one
+// node graph per element and gives the expected values.
+trait T { val m: fn(self, s: string) -> i64 };
+impl T for i64 { let m = |s, k| select re::is_match(#pat: "a", k)$ { true => 1, false => -1 } };
+impl T for string { let m = |s, k| select re::is_match(#pat: "a", k)$ { true => 2, false => -2 } };
+let mut i = 0;
+i <- select i { k if k < 4 => k + 1, _ => never() };
+let a: Array<[i64, string]> = select i { 0 => [1, 1], 1 => [1, "b"], 2 => ["a", "b"], _ => ["a", 1] };
+let name = "a";
+let r = array::map(a, |x| T::m(x, name));
+let s = array::fold(a, 0, |acc, x| acc * 10 + T::m(x, name));
+println("[i]: [i ~ r] [i ~ s]");
+sys::exit(sys::time::after_idle(duration:100.ms, 0))

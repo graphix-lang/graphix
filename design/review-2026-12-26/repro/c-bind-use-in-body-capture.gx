@@ -1,0 +1,18 @@
+// A `use` inside a function's body hides the binding it imports from the capture check: unsound.
+//
+// graphix --no-cache --check c-bind-use-in-body-capture.gx     (accepts it)
+// graphix --no-cache c-bind-use-in-body-capture.gx
+//
+// expected: what the body reading `acc` by its own name does (put `(acc.a, x)` for the block): `f` is kept
+//           to one instance, `z` holds string or i64, and the run prints "s-1", "4702111234474983745-1"
+// observed: the check accepts it; the kernel reads an i64 as a string's pointer and the process aborts:
+//           "misaligned pointer dereference: address must be a multiple of 0x8 but is 0x4141414141414141"
+//           (4702111234474983745 is 0x4141414141414141: the program picks the address)
+// With `{a: [1]}` first and `{a: [{p: "s"}]}` written, a kernel summing `z.0[0]$` prints a heap address.
+// `use super::cur;` or `use super::*;` in a body in a module of its own does the same.
+let mut acc = {a: ["s"]};
+let f = |x| { use self::acc as b; (b.a, x) };
+let z = f(1);
+acc <- {a: [4702111234474983745]};
+let g = |i| { let v = z.0[0]$; "[v]-[i]" };
+g(1)

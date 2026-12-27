@@ -971,6 +971,17 @@ fn finite(i: &mut Input, start: Mark, v: Value) -> R<Value> {
             Value::F64(f) => !f.is_finite(),
             Value::F32(f) => !f.is_finite(),
             Value::Error(e) => holds_infinity(e),
+            // CR claude for claude: [bug/low] `holds_infinity` looks inside an error
+            // and an array but not a map, so `error:{1 => 1e999}` parses to a value
+            // holding an infinity that no literal can write. `graphix fmt` then says
+            // "formatter bug: the formatted text does not parse", where `error:[1e999]`
+            // is refused at the literal with "a float literal out of its type's range".
+            // The check refuses both, so only the message is wrong. Add a `Value::Map`
+            // arm over the keys and values, and add both programs to the pin
+            // `an_infinite_float_literal_is_refused_wherever_it_sits`, which tests
+            // scalars only. probe:
+            // design/review-2026-12-26/repro/t-parser-a-infinite-literal-in-error-map.sh
+            // (t-parser-a-02)
             Value::Array(a) => a.iter().any(holds_infinity),
             _ => false,
         }
@@ -1338,6 +1349,25 @@ fn struct_fields(i: &mut Input) -> R<LPooled<Vec<(ArcStr, Expr)>>> {
     let (mut fields, _) =
         comma_items(i, &struct_field, &|i| i.token('}').map(drop), false)?;
     let end = i.pos();
+    // CR claude for eric: [bug/medium] Sorting the fields here also decides the order
+    // they evaluate in: `Struct::compile` and `StructWith::compile` build their
+    // children in this order, so the raises and `<-` writes in the fields of a struct
+    // literal or a `{s with ..}` happen in the order of the field names, in the
+    // node-walk and in kernels. A tuple, a map literal and a call's labeled arguments
+    // run in written order, and the header of effect_order.rs states that rule for
+    // composite literals. `{z: { x <- n ~ "first"; 1 }, a: { x <- n ~ "second"; 2 }}`
+    // leaves x at "first", where the same blocks in a tuple, or with the two names
+    // swapped, leave "second": renaming a field can change a program's result, and
+    // neither the book nor the skill says so. Decide the rule. Name order: document it
+    // for structs and correct that header. Written order: the children go in written
+    // order, each with its sorted slot, and `emit_struct_new_node` and
+    // `emit_struct_with_node` must evaluate the fields before they lay out the pairs,
+    // since today they do both in one pass; add a struct and a `with` case for raises
+    // and writes. That also changes design/formatter.md, which keeps the AST's fields
+    // sorted and says the written order (`Expr::pos` of the values, which `Expr`
+    // equality ignores) decides nothing. probe:
+    // design/review-2026-12-26/repro/c-data-cost-struct-field-order.gx The choice is
+    // D98 in cr-discuss.md. (c-data-cost-01)
     match sort_unique(&mut fields, |(n, _)| n) {
         true => Ok(fields),
         false => Err(i.refuse_from(start, end, "struct fields must be unique")),
@@ -1358,6 +1388,16 @@ fn struct_head(i: &mut Input) -> R<bool> {
         |i| {
             i.attempt(|i| {
                 i.opener("//")?;
+                // CR claude for claude: [bug/low] This reads the comment to the next
+                // "\n", but a lone "\r" ends a line everywhere else in the parser
+                // (`line_text`, positions, the pin
+                // `a_lone_carriage_return_ends_a_line`). In a file with "\r" line
+                // endings the lookahead for `{ x // c\r}` swallows the closing brace,
+                // the literal is taken for a block, and the program is refused with
+                // "Unexpected `/`, Expected `}`"; the same text with "\n" or "\r\n"
+                // checks. Call `line_text(i)` here and add the case to that pin. probe:
+                // design/review-2026-12-26/repro/t-parser-a-lone-cr-comment-in-struct.sh
+                // (t-parser-a-01)
                 i.take_while(|c| c != '\n');
                 Ok(i.spaces())
             })

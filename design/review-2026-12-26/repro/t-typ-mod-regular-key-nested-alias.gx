@@ -1,0 +1,28 @@
+// Two values of one abstract type at one instantiation compare unequal, and
+// a map keyed by one does not find the other, when the instantiation nests
+// one union alias three deep (or two deep inside a union).
+//
+// timeout -s KILL 15 graphix --no-cache t-typ-mod-regular-key-nested-alias.gx
+// (the same with --no-fusion)
+//
+// expected: (true, true, true, "found", true)
+//   every one of the types is Box<[i64, null]> or Box<[i64, null, string]>:
+//   the check assigns x to y's type, and a comparison of one type's equal
+//   payloads is true
+// observed: (true, false, false, "missing", false)
+type Box<'a> = Abstract<'a>;
+type Opt<'a> = ['a, null];
+let wrap = |x: 'a| -> Box<Opt<'a>> Box(x);
+let v: Opt<i64> = 1;
+let w: Opt<Opt<i64>> = v;
+let one = wrap(1);
+let two = wrap(v);
+let three = wrap(w);
+let y: Box<[i64, null]> = three;
+let direct: Box<[i64, null]> = Box(1);
+let m = {direct => "found"};
+let u: Box<[Opt<Opt<i64>>, string]> = Box(1);
+let u2: Box<[i64, null, string]> = Box(1);
+let r = (one == direct, one == three, direct == y, select m{three} { error as _ => "missing", s => s }, u == u2);
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+r

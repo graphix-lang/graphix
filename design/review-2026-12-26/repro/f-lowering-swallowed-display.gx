@@ -1,0 +1,13 @@
+// Title: A dropped error's report ignores the value's Display impl unless a kernel lent the hooks
+// Command: graphix --no-cache --no-fusion <this file>   then   graphix --no-cache <this file>
+// Expected: both print "ignored error .. `Bad(shown<5>)" on stderr
+// Observed: --no-fusion prints `Bad(W(5)), the fused run prints `Bad(shown<5>)
+type W = Abstract<i64>;
+impl Display for W { let fmt = |a| "shown<[a.0]>" };
+let f = |x: i64| -> i64 {
+  let r: Result<i64, `Bad(W)> = select x { 0 => 0, n => error(`Bad(W(n))) };
+  r$ + 1
+};
+let a = f(5);
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+0

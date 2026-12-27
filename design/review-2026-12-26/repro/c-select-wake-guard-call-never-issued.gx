@@ -1,0 +1,32 @@
+// A call in a guard of a step's select is never made when the scrutinee arrives after the entry
+//
+// command:  timeout -s KILL 30 graphix --no-cache c-select-wake-guard-call-never-issued.gx
+//           (the same with --no-fusion)
+// expected: all five lines print 5. A guard is consulted when a value reaches it, whether the step was
+//           entered before that or not, and the same test written as an expression (b) or in the arm's
+//           body (c) answers.
+// observed: b, c and e print; a and d never do. In a the scrutinee has no value when the step is
+//           entered; in d an arm above the guard takes the value that stands there. The guard's call
+//           is never issued, the guard stands bottom, and the step and its seq hang for good.
+//
+// A guard runs through `TrackedFires::in_scope`, which delivers it no pending fire, so the entry event
+// its call's issue atom samples on (`#seqpc`) has passed when the guard is first consulted.
+let mut step = 0;
+step <- select step { n if n < 12 => n + 1, _ => never() };
+let mut reply: i64 = never();
+reply <- select step { 6 => 5, _ => never() };
+let mut level = 0;
+level <- select step { 6 => 5, _ => never() };
+let go = select step { 2 => 1, _ => never() };
+let ok = |v: i64| v > 3;
+let a = seq go { let r = select live(reply) { v if ok(v) => v, _ => 0 }; r };
+let b = seq go { let r = select live(reply) { v if v > 3 => v, _ => 0 }; r };
+let c = seq go { let r = select live(reply) { v => select ok(v) { true => v, false => 0 } }; r };
+let d = seq go { let r = select live(level) { 0 => never(), v if ok(v) => v, _ => 0 }; r };
+let e = seq go { let r = select live(level) { v if ok(v) => v, _ => never() }; r };
+println("a: [a]");
+println("b: [b]");
+println("c: [c]");
+println("d: [d]");
+println("e: [e]");
+sys::exit(sys::time::after_idle(duration:500.ms, step) ~ 0)

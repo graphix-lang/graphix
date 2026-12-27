@@ -1,0 +1,25 @@
+// await(e) in a seq nested in a step, or in a function a step calls, completes on
+// an event from before either run was started.
+//
+//   timeout -s KILL 30 graphix --no-cache x-on-fresh-await-nested-takes-prerun-event.gx
+//
+// `lines` fires at step 4 (a greeting) and at step 10 (the reply). Each seq is
+// triggered at step 6. design/seq_blocks.md, `await(e)`: "A fire from before the
+// run was started, or between two runs, is not the run's, and the `await` waits
+// past it."
+//
+// expected: every line says "reply"
+// observed: nested "greeting", called "greeting" (both at once, at step 6);
+//           flat "reply", queued "reply"
+let mut step = 0;
+step <- select step { n if n < 14 => n + 1, _ => never() };
+let mut lines = never<string>();
+lines <- select step { 3 => "greeting", 9 => "reply", _ => never() };
+let go = select step { 6 => null, _ => never() };
+let request = |cmd: string| seq cmd { let r = await(lines); r };
+println("flat [seq go { let r = await(lines); r }]");
+println("nested [seq go { let r = seq { let l = await(lines); l }; r }]");
+println("called [seq go { let r = request("GET"); r }]");
+println("queued [seq go { let r = seqq go { let l = await(lines); l }; r }]");
+sys::exit(sys::time::after_idle(duration:200.ms, 0));
+0

@@ -393,6 +393,24 @@ fn close_reads(
                 }
             }
         }
+        // CR claude for claude: [bug/high] The closure stops at every `let mut`
+        // binding, and `record_bind_reads` records no initializer reads for one, but a
+        // `let mut` still follows its initializer. With `let mut d = b + 1`, a step
+        // that reads `d` after a step wrote `b` is planned as independent of that
+        // write: `seq go { b <- 5; let s = d; s }` gives 1, where `let d = b + 1` gives
+        // 6. With `let mut idle = !busy`, `seq go { busy <- false; until idle; 2 }`
+        // never completes. Under `seqq` the capture of `d` is never made live, so the
+        // run never sees its own write. `var_written` meant that some connect writes
+        // the binding when this stop was added; it now means `declared let mut`. Record
+        // the initializer reads of mutable bindings too and walk through them here;
+        // `var_varies` already answers for a mutable binding before it looks at the
+        // reads, so `#[pure]` does not change. Fix c-analysis finding 2 (the `let live
+        // =` test in `plan_machines`) first or together: a `let mut` whose initializer
+        // calls through a function value would otherwise get an `all` closure here and
+        // its `seqq` capture would go live, where today it is correctly the queued one.
+        // Both engines share the plan, so the fuzzer agrees on the stale value. probe:
+        // design/review-2026-12-26/repro/c-analysis-let-mut-derived-seq.gx
+        // (c-analysis-01)
         if ctx.var_written(id) {
             continue;
         }
@@ -733,6 +751,22 @@ pub(super) fn plan_machines(graph: &StaticCallGraph<'_>, ctx: &CompileCtx) {
                 .collect();
             let mut effective_ids: LPooled<IntSet<BindId>> = LPooled::take();
             if !written.all {
+                // CR claude for claude: [bug/medium] These are the ids the steps write
+                // by name, so a variable a step lends by `&mut` is missing.
+                // `desugar_queued` makes the lent variable itself live, but a capture
+                // derived from it keeps its value from the enqueue. With `let d = b +
+                // 0`, `seqq t { set(&mut b, 5); until live(step) > 8; (b, d) }` answers
+                // (5, 0), where the same body as a `seq`, or with `b <- 5` in place of
+                // the call, answers (5, 5). `let p = &mut b; *p <- 5` in a step does
+                // the same. Add the roots of the `&mut` places written in the machine's
+                // own steps to this set. The ruling that a write through a reference
+                // makes no capture live stands where the target is not known (a
+                // reference held in a variable, or one a callee takes); here the step
+                // names it. The book (core/seq.md, Live state and waits), seq_blocks.md
+                // section 8 and dependency_summaries.md section 4 state that ruling
+                // without exception, so they need this one. probe:
+                // design/review-2026-12-26/repro/x-seq-sampling-lent-derived-capture.gx
+                // (x-seq-sampling-03)
                 effective_ids.extend(written.ids.iter().copied());
                 if written.dynamic {
                     let mut scopes: LPooled<AHashSet<&str>> = LPooled::take();
@@ -780,6 +814,29 @@ pub(super) fn plan_machines(graph: &StaticCallGraph<'_>, ctx: &CompileCtx) {
                 }
             }
             for ((id, c), cl) in caps.iter().zip(closures.iter()) {
+                // CR claude for claude: [bug/high] A capture whose read closure is
+                // `all` or `refs` goes live as soon as `effective_ids` is non-empty,
+                // and `effective_ids` includes the machine's own lowered write of its
+                // result cell (`#seqr`), so this happens even when the block writes
+                // nothing of the program's. The closure is unknown for a value from a
+                // call through a function value, for a value read through `*r`, and for
+                // every formal in `untraced_formals`, which includes the element of an
+                // `array::map` slot bound at run time. So `array::map([i * 10], |d|
+                // seqq i { until true; (i, d) })` answers (1, 50) (2, 50) (3, 50) where
+                // the same block outside the callback answers (1, 10) (2, 20) (3, 30):
+                // a queued request runs with a later request's data, against the book's
+                // rule that later changes do not change a queued request. An unrelated
+                // write in the block (`busy <- true`) does the same. Leave the
+                // machine's lowered bindings out of the writes, and give a slot's
+                // formals the reads recorded for the prototype's. For an unknown
+                // closure beside a real write, do not go by the ids recorded today
+                // alone: they leave out what a lambda captures, and `let h = {f: |x| b
+                // + x}; let d = (h.f)(1); seqq go { b <- 5; let s = d; s }` is rightly
+                // 6 now and would become 1. Record a lambda's captures as reads of the
+                // binding that holds it, check that `&x` records its target, then
+                // decide by the named ids. probe:
+                // design/review-2026-12-26/repro/c-analysis-seqq-opaque-capture-live.gx
+                // (c-analysis-02)
                 let live = written.all
                     || (!effective_ids.is_empty()
                         && (cl.all

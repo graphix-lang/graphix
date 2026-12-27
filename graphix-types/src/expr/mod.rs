@@ -568,6 +568,20 @@ impl ModuleKind {
     /// statement that is not one its interface added.
     pub fn implementation_origin(&self) -> Option<&Arc<Origin>> {
         let ModuleKind::Resolved { exprs, .. } = self else { return None };
+        // CR claude for claude: [bug/low] This guesses the module's own file as the
+        // first statement whose source does not end in `.gxi`. A statement spliced from
+        // the interface carries the interface's real path, so when foo.gxi is a symlink
+        // to a file with another extension (sigs/foo.v2) and a spliced item comes
+        // first, the interface is taken for the implementation: every `mod sub;` of the
+        // module, one written in foo.gx included, is looked for in sigs/foo/ instead of
+        // foo/ and refused as not found. The load chain gets the wrong file too, and so
+        // does the language server's go-to-definition on `mod foo` (`def_ori`, from
+        // `body_ori` in the compiler). The resolver knows the implementation's origin
+        // where it builds `ModuleKind::Resolved` (`resolve`, `RootFile::into_module`);
+        // keep it there and return it, which removes the scan and the extension test.
+        // Leave it out of equality and pack it as `SigItem::ori` is. probe:
+        // design/review-2026-12-26/repro/t-resolver-interface-link-other-name.sh
+        // (t-resolver-03)
         let is_interface = |o: &Origin| match &o.source {
             Source::File(p) => p.extension().is_some_and(|e| e == "gxi"),
             Source::Netidx(p) => p.ends_with(".gxi"),

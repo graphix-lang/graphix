@@ -1,0 +1,32 @@
+// A select's refusal prints what the arms leave whole, with no cap: 2^depth bytes.
+// cmd: timeout -s KILL 30 /home/eric/tmp/review-2026-12-26/bin/graphix --no-cache --check x-typecheck-patterns-refusal-prints-tree.gx | wc -c
+//      (2>&1 before the pipe)
+// expected: the remainder cut at Brief::BYTES (512) like every other diagnostic: under 2 KB
+//           (`let z: string = y20; z` in place of the select is refused in 896 bytes)
+// observed: 7,340,284 bytes. y22: 29 MB, y24: 117 MB (4x every two levels). The language server given y32 and
+//           the dead-arm form below was killed at its 6 GB memory cap.
+// `select y20 { (a, _) => 1, _ => 0 }` prints 7 MB the same way ("the value is ..").
+// Second symptom, same line: `let a = 1; let y = (a, a); let z = (y, y); select z { (1, _) => 1 }`
+// is refused with "nothing matches ('_1, '_1)", naming no type.
+let y0 = 1;
+let y1 = (y0, y0);
+let y2 = (y1, y1);
+let y3 = (y2, y2);
+let y4 = (y3, y3);
+let y5 = (y4, y4);
+let y6 = (y5, y5);
+let y7 = (y6, y6);
+let y8 = (y7, y7);
+let y9 = (y8, y8);
+let y10 = (y9, y9);
+let y11 = (y10, y10);
+let y12 = (y11, y11);
+let y13 = (y12, y12);
+let y14 = (y13, y13);
+let y15 = (y14, y14);
+let y16 = (y15, y15);
+let y17 = (y16, y16);
+let y18 = (y17, y17);
+let y19 = (y18, y18);
+let y20 = (y19, y19);
+select (y20, true) { (_, true) => 1 }

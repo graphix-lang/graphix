@@ -1,0 +1,23 @@
+// (variant of x-sleep-wake-nested-map-loses-state) A call made through a function value resets the state of a sleeping arm: nested
+// uses of one higher-order function are taken for run-time recursion.
+//
+//   graphix-fuzz check x-sleep-wake-dynamic-nested-hof.gx
+//
+// `page` is called from an `array::map` callback through a struct field, and `table`
+// maps too. Nothing here is recursive. The arm that calls `table` sleeps for two cycles
+// and wakes, so its `n` must go on from where it stood.
+// Expected, both engines: [2] [3] [4] [0] [0] [5] [6] [7] [8]
+// Observed: DIVERGENCE
+//   interp: [2] [3] [4] [0] [0] [2] [3] [4] [5]   (table's instance was deleted)
+//   jit:    [2] [3] [4] [0] [0] [5] [6] [7] [8]
+let clk = array::iter(array::init(8, |i| i));
+let tab = select clk { 3 | 4 => `Log, _ => `Table };
+let table = |k: i64| -> i64 {
+  let mut n = 0;
+  n <- k ~ n + 1;
+  let rows = array::map([1, 2], |r| r + n);
+  rows[1]$
+};
+let page = |k: i64| -> i64 select tab { `Table => table(k), `Log => 0 };
+let views = [{ render: page }];
+array::map(views, |v| (v.render)(clk))

@@ -1,0 +1,14 @@
+// A reference to a map entry that is not there logs the key with its form's
+// marker, not as the program writes it
+//
+// timeout -s KILL 30 graphix --no-cache t-rep-reference-no-key-prints-marker.gx
+//
+// expected, on stderr: .. at line: 12, column: 9: no key (5, "b")
+//   (`m{k}` itself says: map key (5, "b") not found)
+// observed: .. no key [abstract:EnwukQtE2EoTn2Uo4FoXw40A, i64:5, "b"]
+let m = {(1, "a") => 3};
+let k = (5, "b");
+// the reference
+let r = &m{k};
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+(*r, m{k})

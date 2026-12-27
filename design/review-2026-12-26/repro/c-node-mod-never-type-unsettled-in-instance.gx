@@ -1,0 +1,13 @@
+// An instance never settles the type of a `never<T>()` in its body: the build panics on what the check accepts
+//
+// command:  timeout -s KILL 30 graphix --no-cache --check c-node-mod-never-type-unsettled-in-instance.gx; echo "exit=$?"
+//           timeout -s KILL 30 graphix --no-cache --expand c-node-mod-never-type-unsettled-in-instance.gx; echo "exit=$?"
+// expected: both exit 0 and a run prints ([1], ["s"]), as with `let mut r: Array<'q> = never();`,
+//           with a bare `never()`, and with the parameter written `|t: 'q|`
+// observed: --check exits 0; --expand exits 1 with "the check panicked: BUG: Type::TVar survived
+//           zonk on node `never<Array<'q>>()`" (input.rs assert_node_zonked); a run stops at
+//           "loading initial modules"
+// 'q is decided here, by `r <- [t]`. The same: `|x: i64, y| select x { 0 => never<'q>(), _ => y }`.
+// The assertion is in debug builds only; a release build was not tried.
+let f = |t| { let mut r = never<Array<'q>>(); r <- [t]; r };
+(f(1), f("s"))

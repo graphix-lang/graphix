@@ -1,0 +1,12 @@
+// The refusal of a default that does not fit a declared default type prints the
+// default's type as the parameter's, and its advice narrows the parameter.
+//
+// Command:
+//   timeout -s KILL 30 graphix --no-cache --check t-fntyp-default-refusal-names-default.gx
+// Expected: a message over the parameter as written, `?#d: [i64, string]`
+// Observed: "the default of #d does not fit `?#d: i64`: write the default's type in the
+//   declared type (`?#d: i64 = [i64, string]`)"; with that written, `f(#d: "a", 3)` is
+//   refused ("type mismatch i64 does not contain string")
+let f: fn(?#d: [i64, string] = i64, x: i64) -> [i64, string] =
+  |#d: [i64, string] = 1, x| d;
+f(3)

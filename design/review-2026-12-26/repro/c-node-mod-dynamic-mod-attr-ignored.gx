@@ -1,0 +1,13 @@
+// An attribute on a dynamic module written as a statement is accepted and does nothing
+//
+// command:  timeout -s KILL 30 graphix --no-cache --expand c-node-mod-dynamic-mod-attr-ignored.gx; echo "exit=$?"
+// expected: refused, "unknown attribute #[bogus]", as `let s = #[bogus] mod d dynamic { .. }` is
+// observed: exit 0
+// #[parallel], #[sync], #[pure] and #[tail_recursive] there are ignored too; each is refused in
+// the `let s = ..` form ("#[parallel] has nothing to run in parallel", "#[sync] annotates a
+// function definition", ..). #[native] is refused in both places.
+#[bogus] mod d dynamic {
+  sig { val v: i64 };
+  source "let v = 1"
+};
+0

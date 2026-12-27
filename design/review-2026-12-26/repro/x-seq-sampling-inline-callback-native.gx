@@ -1,0 +1,13 @@
+// `#[native]` on a map with an inline callback is refused in a seq step.
+//
+// command: timeout -s KILL 5 graphix --no-cache --expand x-seq-sampling-inline-callback-native.gx
+//
+// expected: it builds, as it does with the callback bound outside the seq
+//           (`let f = |k| k * 2 + 1; .. array::map(xs, f)`) and as the same
+//           line does in an `on t { .. }` block.
+// observed: "#[native] expression did not fully fuse to native code: ..
+//           lambda call site `array::map(..)` not discovered"; --check accepts
+//           it and --no-fusion runs it.
+let xs = [1, 2, 3];
+let t = 1;
+seq t { let ys = #[native] array::map(xs, |k| k * 2 + 1); ys }

@@ -1,0 +1,25 @@
+// A call in an arm of a step's select is issued again each time the arm is
+// taken again, within one entry of the step.
+//
+// command: timeout -s KILL 5 graphix --no-cache x-seq-sampling-arm-reissue.gx
+//
+// One run, one entry of its first step. `level` leaves 0 at 5, 7 and 9 and
+// comes back. Neither the call nor the write reads anything live.
+//
+// expected: "sent 3" once and `writes` 1 (or both once per entry of the arm)
+// observed: "sent 3" four times, `writes` 1. The select below the seq, the
+//           same text outside a seq, prints "outside" once.
+let mut step = 0;
+step <- select step { n if n < 20 => n + 1, _ => never() };
+let level = select step { 5 | 7 | 9 => 1, _ => 0 };
+let t = select step { 3 => step, _ => never() };
+let mut w = never();
+let writes = count(w);
+seq t {
+    select live(level) {
+        0 => { println("sent [t]"); w <- t; select live(step) { n if n > 13 => n, _ => never() } },
+        _ => never()
+    };
+    println("writes [writes]")
+};
+select level { 0 => println("outside"), _ => never() }

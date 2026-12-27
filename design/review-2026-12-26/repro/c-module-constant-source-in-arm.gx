@@ -1,0 +1,20 @@
+// A dynamic module whose source reads no variable never loads in an arm first
+// taken after the program's first cycle, and nothing warns; a write, a raise,
+// an effectful call or a seq in the same place gets a warning.
+//
+// Run:      timeout -s KILL 30 graphix --no-cache c-module-constant-source-in-arm.gx
+// Expected: a warning at the `mod`, as `hit <- 1` in its place gets ("reads no
+//           variable, so it acts only if this arm is taken as its body is born").
+// Observed: no warning; prints (0, 0) and (1, 0), then nothing: m::v stays bottom.
+//           With `source n ~ "let v = 7"` it goes on to (2, 7) and (3, 7).
+let mut n = 0;
+n <- select n { k if k < 3 => k + 1, _ => never() };
+let o = select n {
+  0 | 1 => 0,
+  _ => {
+    let st = mod m dynamic { sig { val v: i64 }; source "let v = 7" };
+    m::v
+  }
+};
+sys::exit(sys::time::after_idle(duration:200.ms, n ~ 0));
+(n, o)

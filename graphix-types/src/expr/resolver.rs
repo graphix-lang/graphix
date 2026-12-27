@@ -1176,6 +1176,26 @@ impl RootFile {
                 }
                 Ok(Some((Source::File(canonical), text)))
             } else {
+                // CR claude for claude: [bug/low] The shell never reaches this check.
+                // Its `main` (main.rs) and `configure` (lib.rs) canonicalize the script
+                // path before they call `RootFile::load`, so `file` is already the real
+                // file and a distinct interface beside a symlinked script is dropped
+                // without a word: `graphix --check proj/main.gx`, with main.gx a link
+                // and `val x: string` in proj/main.gxi, exits 0 where a module laid out
+                // the same way is refused. Eric ruled on 12-13 that all three loaders
+                // refuse it. The unit test calls `RootFile::load` directly, so it
+                // cannot see this. Pass the path as the user gave it, made absolute,
+                // and let this function canonicalize; argv[0] and the script directory
+                // may stay canonical. The program cache's key may not: an entry written
+                // through the real path would answer a start through the link, and the
+                // refusal would happen cold and not warm. Key it by the path given,
+                // whose probes record the absent link-side .gxi.
+                // `a_script_file_is_configured_by_its_canonical_path`
+                // (graphix-shell/src/test.rs) pins the present behaviour and changes
+                // with it. Pin the refusal through the shell, cold and warm. probe:
+                // design/review-2026-12-26/repro/t-resolver-root-link-gxi-ignored.sh
+                // Also reported as (x-rerun-4-02) with x-rerun-4-root-link-gxi.sh.
+                // (t-resolver-02)
                 let link_intf_path = (file.extension().and_then(|s| s.to_str())
                     == Some("gx"))
                 .then(|| file.with_extension("gxi"));
