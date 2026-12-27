@@ -412,7 +412,7 @@ impl Apply for GXLambda {
             }
             let tag = call_tag.or_else(|| {
                 (self.args.is_empty() && (first || woke || ctx.event.reborn()))
-                    .then_some(Tag::FIRED)
+                    .then_some(Tag::FIRED.caught_up_if(ctx.event.caught_up_birth()))
             });
             if let Some(tag) = tag {
                 ctx.deliver(clock_id, TagValue::tagged(Value::Null, tag), Notify::Walk);

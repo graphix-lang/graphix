@@ -1541,7 +1541,9 @@ impl Deref {
             Some(tv) if !tv.tag().is_bottom() => {
                 let tag = match trigger_tag {
                     Some(t) => t,
-                    None if ctx.event.view == super::View::Birth => Tag::FIRED,
+                    None if ctx.event.view == super::View::Birth => {
+                        Tag::FIRED.caught_up_if(ctx.event.caught_up_birth())
+                    }
                     None => Tag::STALE.moved_if(moved_out),
                 };
                 self.resident.set(TagValue::tagged(tv.value_cloned(), tag))
