@@ -86,7 +86,7 @@ hold it) and, where it absorbed an older document, `Supersedes:`.
 | `builtins.md` | how a builtin is written and classified; what an async call site does with its calls |
 | `formatter.md` | `graphix fmt`, canonical printing, comments, layout |
 | `language_server.md` | roots, lazy checks, the last successful check, queries by target |
-| `testing.md` | how `run!` fixtures run; what a landing owes |
+| `testing.md` | how `run!` fixtures run; where a test goes; what a landing owes |
 | `debugging.md` | what a running program reports and where; scoped tracing and every debug environment variable |
 | `debugger.md` | a REPL attached to the running program over a socket, with debugger commands; phase 1 built (`print`, `list`, `watch`, `set`, `why`, the fused box), pause and node-level reasons designed |
 | `stdlib_notes.md` | notes on single packages |

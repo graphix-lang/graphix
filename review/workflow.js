@@ -89,7 +89,7 @@ const FINDINGS = {
   required: ['summary', 'findings'],
 }
 
-const PRE = (key) => `You are one reviewer in ${ROUND}, commissioned by its author Eric. The tree under review is ${TREE}, a checkout of commit ${HEAD}: read, grep and run git there, never in /home/eric/proj/graphix, where other people are working. CLAUDE.md (already in your context) holds the project's rules and the intended language semantics: treat it as the spec. Design docs live in design/ (index: design/README.md) and hold the rules as built.
+const PRE = (key) => `You are one reviewer in ${ROUND}, commissioned by its author Eric. The tree under review is ${TREE}, a checkout of commit ${HEAD}: read, grep and run git there, never in /home/eric/proj/graphix, where other people are working. CLAUDE.md (already in your context) holds the project's main rules and the intended language semantics in brief; the design docs in design/ (index: design/README.md) hold every rule as built. Read the docs of what you review, and treat both as the spec.
 
 CONTEXT: ${args.context} Review the code as it stands; a fix that looks narrow (one site of a rule that applies at several, a symptom treated instead of the root cause) is worth a finding.
 

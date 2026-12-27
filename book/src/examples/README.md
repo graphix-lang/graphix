@@ -24,9 +24,12 @@ input of a REPL transcript written inline in a page; use
 ```` ```graphix,repl ```` for a REPL setup block,
 ```` ```graphix,cases ```` for `ok`/`no "..."` check lines,
 ```` ```graphix,ignore ```` for a schematic fragment, and
-```` ```graphix,refused ```` for a program the check must refuse. The tui
-package's `examples_test` renders every TUI example and drives some with
-keys; any UI example also runs by hand:
+```` ```graphix,refused ```` for a program the check must refuse, with the
+message a transcript after it shows. A page's REPL transcripts share one
+session, and every `-:` type line must match the check, generated variable
+names renamed consistently. The tui and gui packages' `examples_test`
+render every UI example without a screen and drive some; any UI example
+also runs by hand:
 
 ```bash
 cargo run --bin graphix -- book/src/examples/tui/barchart_basic.gx

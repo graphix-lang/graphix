@@ -14,8 +14,7 @@
 # carries timestamped log lines that would never diff clean.
 #
 # GUI and TUI examples are excluded (they need a display or take over
-# the terminal — CLAUDE.md says test those manually) and so are net
-# examples (they need a netidx universe).
+# the terminal) and so are net examples (they need a netidx universe).
 #
 # PIN THE BINARY. Workers exec it per program, so a rebuild mid-run
 # swaps code under the capture and the result is mixed-version garbage

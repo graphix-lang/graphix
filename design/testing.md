@@ -3,7 +3,7 @@
 Status: current principle.
 Pins: `graphix-package-core/src/testing.rs`.
 
-How `run!` fixtures run, and what a landing owes.
+How `run!` fixtures run, where a test goes, and what a landing owes.
 
 - `run!` (`graphix-package-core/src/testing.rs`) runs a fixture in
   each `testing::Mode`: `interp` and `jit` (serial unless `GRAPHIX_PAR`
@@ -61,3 +61,28 @@ How `run!` fixtures run, and what a landing owes.
 
 - A semantics change is not landed until it has soaked; gates are not
   the fuzzer.
+
+## Where a test goes
+
+**Integration tests share a binary.** graphix-shell's, graphix-compiler's
+and graphix-tests' are one target each (`tests/shell/main.rs`,
+`tests/rt/main.rs`, `tests/shared/main.rs`, a module a file), so they run
+side by side. A new test file goes into the shared one unless it needs a
+process of its own: it sets process-wide state (an env var, a panic hook,
+the global thread pool), re-executes its binary, reads a child's peak RSS
+(which counts the parent's at the fork), or times itself against the wall
+clock. Those are `tests/*.rs` targets beside the shared one.
+
+**slow-tests.** A test that is slow AND covers something that rarely moves
+(a package build, a stack-depth guard, a network download) is
+`#[cfg_attr(not(feature = "slow-tests"), ignore = "slow-tests")]`. A plain
+`cargo xtest` shows it as ignored; the release gate, `cargo xtest
+--features slow-tests`, runs it. A test of the language's semantics is
+never gated so. A test that re-executes its own binary passes
+`--include-ignored` to the child.
+
+**The skill and the book.** `examples_compile.rs` checks every `graphix`
+fence in `ide/skills/graphix-lang/` as it does the book's
+(`book/src/examples/README.md`). A claim about what the check does goes in
+a `,cases` fence, so that the text is the test. What fails silently goes in
+`SKILL.md`; what the check refuses and names goes in the topic file.
