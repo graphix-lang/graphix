@@ -1152,8 +1152,26 @@ pub struct Solving {
     /// Immutable unannotated aliases (`let d2 = dbl`, `let d2 = c ~ dbl`) mapped
     /// to their underlying monomorphized capture binding.
     mono_capture_aliases: AHashMap<BindId, BindId>,
+    /// Per-`(Use::With out cell, field-name set)` struct propagation state.
+    with_shapes: AHashMap<WithShapeKey, WithShape>,
+    /// Undo log for `with_shapes` mutations during speculative `trying`.
+    with_shapes_undo: Vec<WithShapeUndo>,
     /// Writes into cells owned by an enclosing arena ([`Kept`]), replayed at [`absorb`].
     kept: Vec<(TVar, Kept)>,
+}
+
+type WithShapeKey = (usize, SmallVec<[ArcStr; 8]>);
+type StructFields = TypSlice<(ArcStr, Type, crate::expr::WrittenAt)>;
+
+enum WithShape {
+    Exact(SmallVec<[StructFields; 4]>),
+    Collapsed(SmallVec<[TVar; 8]>),
+}
+
+enum WithShapeUndo {
+    Remove(WithShapeKey),
+    PopExact(WithShapeKey),
+    RestoreExact(WithShapeKey, SmallVec<[StructFields; 4]>),
 }
 
 struct MonoCaptureDef {
@@ -2661,6 +2679,8 @@ impl Solving {
             mono_captures,
             mono_capture_defs,
             mono_capture_aliases,
+            with_shapes,
+            with_shapes_undo: _,
             mut kept,
         } = task;
         let select_base = self.selects.len();
@@ -2723,6 +2743,9 @@ impl Solving {
                 .or_insert(def);
         }
         self.mono_capture_aliases.extend(mono_capture_aliases);
+        for (k, v) in with_shapes {
+            self.with_shapes.entry(k).or_insert(v);
+        }
         for (v, k) in kept {
             match k {
                 Kept::Upper(t) => drop(self.record(&v, &t, false)),
@@ -2760,6 +2783,7 @@ impl Solving {
         let selects_touched_mark = self.selects_touched.len();
         let select_undo_mark = self.select_undo.len();
         let neg_owners_log_mark = self.neg_owners_log.len();
+        let with_shapes_undo_mark = self.with_shapes_undo.len();
         let (compared_mark, compared_kinds_mark) =
             (self.compared.len(), self.compared_kinds.len());
         let (asked_mark, judged_mark, strips_mark) =
@@ -2809,6 +2833,21 @@ impl Solving {
                     owners.pop();
                     if owners.is_empty() {
                         self.neg_owners.remove(&addr);
+                    }
+                }
+            }
+            for u in self.with_shapes_undo.drain(with_shapes_undo_mark..).rev() {
+                match u {
+                    WithShapeUndo::Remove(k) => {
+                        self.with_shapes.remove(&k);
+                    }
+                    WithShapeUndo::PopExact(k) => {
+                        if let Some(WithShape::Exact(v)) = self.with_shapes.get_mut(&k) {
+                            v.pop();
+                        }
+                    }
+                    WithShapeUndo::RestoreExact(k, prev) => {
+                        self.with_shapes.insert(k, WithShape::Exact(prev));
                     }
                 }
             }
@@ -2866,6 +2905,7 @@ impl Solving {
             self.rigid_sinks_log.clear();
             self.select_undo.clear();
             self.neg_owners_log.clear();
+            self.with_shapes_undo.clear();
         }
         fits
     }
@@ -3780,6 +3820,33 @@ impl Solving {
                 _ => (),
             }
         }
+        for (k, shape) in self.with_shapes.iter() {
+            if sealed_map.is_some_and(|m| m.contains_key(&k.0)) {
+                continue;
+            }
+            match shape {
+                WithShape::Exact(structs) => {
+                    for fs in structs.iter() {
+                        for (_, t, _) in fs.iter() {
+                            push_cells(
+                                t,
+                                &mut seen_cells,
+                                &mut seen_nodes,
+                                &mut seen_graphs,
+                                &mut work,
+                            );
+                        }
+                    }
+                }
+                WithShape::Collapsed(cells) => {
+                    for tv in cells.iter() {
+                        if seen_cells.insert(tv.cell_addr()) {
+                            work.push(tv.clone());
+                        }
+                    }
+                }
+            }
+        }
         for r in roots {
             push_cells(r, &mut seen_cells, &mut seen_nodes, &mut seen_graphs, &mut work);
         }
@@ -3981,6 +4048,27 @@ impl Solving {
                     rw_use(u, graphs, &mut memo, &mut rewrite);
                 }
                 _ => (),
+            }
+        }
+        for (k, shape) in self.with_shapes.iter_mut() {
+            if sealed_map.is_some_and(|m| m.contains_key(&k.0)) {
+                continue;
+            }
+            if let WithShape::Exact(structs) = shape {
+                for fs in structs.iter_mut() {
+                    let mut changed = false;
+                    let mut rebuilt: SmallVec<
+                        [(ArcStr, Type, crate::expr::WrittenAt); 4],
+                    > = SmallVec::with_capacity(fs.len());
+                    for (n, t, at) in fs.iter() {
+                        let mut nt = t.clone();
+                        changed |= rw_ty(&mut nt, graphs, &mut memo, &mut rewrite);
+                        rebuilt.push((n.clone(), nt, *at));
+                    }
+                    if changed {
+                        *fs = TypSlice::from_iter(rebuilt);
+                    }
+                }
             }
         }
         let mut bumped_ground = false;
