@@ -4,10 +4,10 @@ mod test;
 mod uses;
 
 pub use sig::check_script_sig;
-pub(crate) use sig::format_sealed_sink;
+pub(crate) use sig::{drain_sig_uses_in, format_sealed_sink};
 pub(crate) use uses::{
-    compile_use, compile_use_items, declared_module_decls, declared_modules,
-    declares_module, install_uses, settle_list_imports,
+    compile_use, compile_use_items, compile_use_items_at, declared_modules,
+    declares_module, install_uses, install_uses_in, settle_list_imports,
 };
 
 use sig::{

@@ -2079,3 +2079,55 @@ fn missing_explicit_import_does_not_fall_through_to_outer_or_core() {
         Some(m_mod)
     );
 }
+
+#[test]
+fn an_imported_view_ignores_scope_internal_imports_and_never_fabricates_modules() {
+    let mut outside = Env::default();
+    let blk = ModPath::from(["#do0"]);
+    let kd = ModPath::from(["#do0", "kd"]);
+    let kd_disp = ModPath::from(["#do0", "kd", "Disp"]);
+    at(&mut outside, &blk, "x");
+    let mut with_sig = outside.clone();
+    with_sig.lexical.modules.insert_cow(kd.clone());
+    with_sig.lexical.modules.insert_cow(kd_disp.clone());
+    at(&mut with_sig, &kd_disp, "show");
+    let ori = Arc::new(Origin::default());
+    let pos = SourcePosition::default();
+    with_sig
+        .import(
+            &kd,
+            "show",
+            ImportEntry {
+                scope: kd_disp.clone(),
+                name: "show".into(),
+                keyword_anchored: false,
+                pos,
+                ori: ori.clone(),
+                name_at: pos,
+                used: Default::default(),
+            },
+            false,
+        )
+        .unwrap();
+    with_sig.import_glob(&kd, Glob::Module(kd_disp.clone()));
+    with_sig
+        .import(
+            &kd,
+            "x",
+            ImportEntry {
+                scope: blk.clone(),
+                name: "x".into(),
+                keyword_anchored: true,
+                pos,
+                ori,
+                name_at: pos,
+                used: Default::default(),
+            },
+            false,
+        )
+        .unwrap();
+    let view = outside.imported_view(&kd, with_sig.names.get(&kd), []);
+    assert!(!view.lexical.modules.contains(&kd_disp));
+    assert!(!view.lexical.modules.contains(&blk));
+    assert!(view.lexical.binds.get(&blk).is_some_and(|v| v.get("x").is_some()));
+}

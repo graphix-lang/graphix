@@ -14,7 +14,7 @@ pub use lexical::{
     Lexical, LoadToken, OpenList, Redeclared, ScopeNames, Unsettled, WaitingGlob,
     WaitingUse,
 };
-pub use resolve::{LookupHit, NameNs, TypeName, UseAnchor};
+pub use resolve::{NameNs, TypeName, UseAnchor};
 pub use traits::{
     ImplDef, KeptImpl, KeptTrait, KeptView, TraitDef, TraitMethodDef, TraitMethodRef,
     TraitMethodSig,
@@ -455,14 +455,6 @@ impl Env {
         }
     }
 
-    // CR claude for claude: [bug/medium] x-scoping-02 is still open for a trait's own
-    // signature. A trait that names itself in its own `val`s gets the outer or core
-    // trait of that name: `trait Ord { val rank: ..; val above: fn<'b: Ord>(self, o:
-    // 'b) -> bool }` takes core's `Ord` for the bound, and the refusal says to write
-    // `'b: Ord + Ord`. Where the outer trait has other impls it accepts what it should
-    // not: `Show::both(1, "s")` passes and `both(1, 2)` is refused. A `use`, a call and
-    // an `impl` in the same list find the right one. probe:
-    // design/review-2026-12-26/repro/rev1227-21-trait-own-name-in-vals.gx (rev1227-21)
     /// Statement `stmt` of the list at `scope`, a `use` or a module,
     /// begins to compile: what it brings is no longer to come.
     pub fn settle_statement(&mut self, scope: &ModPath, stmt: usize) {

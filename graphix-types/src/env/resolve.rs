@@ -35,7 +35,7 @@ pub enum TypeName {
 
 /// Outcome of consulting one lexical level or chain for a name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LookupHit<T> {
+enum LookupHit<T> {
     Found(T),
     /// Not found here; search may continue to globs, outer levels and preludes.
     Miss,
@@ -926,132 +926,6 @@ impl Env {
         self.resolve_path(scope, name, NameNs::Module, true, |lvl, n| {
             self.module_at(lvl, n)
         })
-    }
-
-    /// Resolve a binding through an explicit import target `(scope, name,
-    /// keyword_anchored)` as seen from `origin`, distinguishing a genuine
-    /// kind-miss (`Miss`) from a missing target (`Shadowed`).
-    pub fn resolve_import_bind(
-        &self,
-        origin: &ModPath,
-        scope: &ModPath,
-        name: &str,
-        keyword_anchored: bool,
-    ) -> Result<LookupHit<(&ModPath, &Bind)>> {
-        let hit = self.target_lookup(
-            origin,
-            scope,
-            name,
-            keyword_anchored,
-            NameNs::Value,
-            1,
-            false,
-            &mut |lvl, n, _| {
-                self.lexical.binds.get_full(lvl).and_then(|(s, vars)| {
-                    vars.get(n)
-                        .and_then(|bid| self.by_id.get(bid).map(|bind| (s, &**bind)))
-                })
-            },
-        )?;
-        match hit {
-            LookupHit::Found(b) => Ok(LookupHit::Found(b)),
-            LookupHit::Miss | LookupHit::Shadowed => {
-                if self.target_hits_other_ns(
-                    origin,
-                    scope,
-                    name,
-                    keyword_anchored,
-                    NameNs::Value,
-                    1,
-                )? {
-                    Ok(LookupHit::Miss)
-                } else {
-                    Ok(LookupHit::Shadowed)
-                }
-            }
-        }
-    }
-
-    /// Resolve a module through an explicit import target `(scope, name,
-    /// keyword_anchored)` as seen from `origin`, distinguishing a genuine
-    /// kind-miss (`Miss`) from a missing target (`Shadowed`).
-    pub fn resolve_import_module(
-        &self,
-        origin: &ModPath,
-        scope: &ModPath,
-        name: &str,
-        keyword_anchored: bool,
-    ) -> Result<LookupHit<ModPath>> {
-        let hit = self.target_lookup(
-            origin,
-            scope,
-            name,
-            keyword_anchored,
-            NameNs::Module,
-            1,
-            false,
-            &mut |lvl, n, pkg_ok| {
-                (pkg_ok || !self.is_package_at(lvl, n))
-                    .then(|| self.module_at(lvl, n))
-                    .flatten()
-            },
-        )?;
-        match hit {
-            LookupHit::Found(m) => Ok(LookupHit::Found(m)),
-            LookupHit::Miss | LookupHit::Shadowed => {
-                if self.target_hits_other_ns(
-                    origin,
-                    scope,
-                    name,
-                    keyword_anchored,
-                    NameNs::Module,
-                    1,
-                )? {
-                    Ok(LookupHit::Miss)
-                } else {
-                    Ok(LookupHit::Shadowed)
-                }
-            }
-        }
-    }
-
-    /// Look up binding `name` in glob source `glob`.
-    pub fn resolve_glob_bind(
-        &self,
-        glob: &Glob,
-        name: &str,
-    ) -> Option<(&ModPath, &Bind)> {
-        glob.find(name, &mut |lvl, n| {
-            self.lexical.binds.get_full(lvl).and_then(|(s, vars)| {
-                vars.get(n).and_then(|bid| self.by_id.get(bid).map(|bind| (s, &**bind)))
-            })
-        })
-        .map(|(_, b)| b)
-    }
-
-    /// Look up module `name` in glob source `glob`.
-    pub fn resolve_glob_module(&self, glob: &Glob, name: &str) -> Option<ModPath> {
-        glob.find(name, &mut |lvl, n| {
-            (!self.is_package_at(lvl, n)).then(|| self.module_at(lvl, n)).flatten()
-        })
-        .map(|(_, m)| m)
-    }
-
-    /// Descend `segs` from module `cur` as seen from `origin`, returning
-    /// `None` if any step does not exist.
-    pub fn descend_module(
-        &self,
-        origin: &ModPath,
-        mut cur: ModPath,
-        segs: &[&str],
-    ) -> Result<Option<ModPath>> {
-        for seg in segs {
-            match self.descend_step(origin, &cur, seg, false)? {
-                Some(next) => cur = next,
-                None => return Ok(None),
-            }
-        }
-        Ok(Some(cur))
     }
 
     /// Completion's search from `scope` for a partial name: every scope

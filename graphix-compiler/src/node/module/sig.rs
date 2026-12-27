@@ -1,6 +1,6 @@
 use super::uses::{
-    compile_use_items, items_bound_names, items_trait_segments, items_waiting_deps,
-    use_glob,
+    compile_use_items, compile_use_items_at, items_bound_names, items_trait_segments,
+    items_waiting_deps, use_glob,
 };
 use crate::{
     BindId, CompileCtx, LambdaId, Node, PrintFlag, Scope, SourcePosition, TypArc,
@@ -52,12 +52,14 @@ impl SigDecls {
     }
 }
 
-fn drain_sig_uses(
-    ctx: &mut CompileCtx,
-    scope: &Scope,
+pub(crate) fn drain_sig_uses_in(
+    env: &mut Env,
+    pending: &mut Vec<crate::PendingImport>,
+    scope: &ModPath,
     waiting: &mut SmallVec<[(usize, &SigItem); 8]>,
     uncompiled_traits: &[&str],
-) -> Result<()> {
+) -> Result<bool> {
+    let initial = waiting.len();
     loop {
         let before = waiting.len();
         let mut idx = 0;
@@ -81,20 +83,10 @@ fn drain_sig_uses(
                 idx += 1;
                 continue;
             }
-            match compile_use_items(
-                &mut ctx.env,
-                &mut ctx.pending_imports,
-                si.pos,
-                &si.ori,
-                scope,
-                false,
-                false,
-                names,
+            match compile_use_items_at(
+                env, pending, si.pos, &si.ori, scope, false, false, names,
             ) {
-                Ok(()) => {
-                    waiting.remove(idx);
-                    crate::recheck_pending_typedefs(ctx, crate::Completed::Use)?;
-                }
+                Ok(()) => drop(waiting.remove(idx)),
                 Err(err) if err.downcast_ref::<Redeclared>().is_some() => {
                     return Err(err).placed(&si.ori, si.pos);
                 }
@@ -102,9 +94,27 @@ fn drain_sig_uses(
             }
         }
         if waiting.is_empty() || waiting.len() == before {
-            return Ok(());
+            return Ok(waiting.len() < initial);
         }
     }
+}
+
+fn drain_sig_uses(
+    ctx: &mut CompileCtx,
+    scope: &Scope,
+    waiting: &mut SmallVec<[(usize, &SigItem); 8]>,
+    uncompiled_traits: &[&str],
+) -> Result<()> {
+    if drain_sig_uses_in(
+        &mut ctx.env,
+        &mut ctx.pending_imports,
+        &scope.lexical,
+        waiting,
+        uncompiled_traits,
+    )? {
+        crate::recheck_pending_typedefs(ctx, crate::Completed::Use)?;
+    }
+    Ok(())
 }
 
 pub(super) fn bind_sig(
@@ -165,9 +175,9 @@ fn bind_sig_phased(ctx: &mut CompileCtx, scope: &Scope, sig: &Sig) -> Result<Sig
     drain_sig_uses(ctx, scope, &mut waiting_uses, &uncompiled_traits)?;
     for (i, si) in sig.items.iter().enumerate() {
         if let SigKind::Trait(t) = &si.kind {
-            ctx.env.settle_statement(&scope.lexical, i);
             bind_sig_item(ctx, &mut decls, scope, i, si, &si.ori)
                 .placed(&si.ori, si.pos)?;
+            ctx.env.settle_statement(&scope.lexical, i);
             uncompiled_traits.retain(|name| *name != t.name.as_str());
             if !waiting_uses.is_empty() {
                 drain_sig_uses(ctx, scope, &mut waiting_uses, &uncompiled_traits)?;

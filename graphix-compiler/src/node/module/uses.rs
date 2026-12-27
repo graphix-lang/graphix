@@ -57,10 +57,7 @@ pub(super) fn use_glob(
 /// where a value is (`let st = mod foo dynamic { .. }`, a call's argument,
 /// a dynamic module's source). What opens a scope of its own declares at
 /// that scope's level, and is not entered.
-pub(crate) fn declared_module_decls<'a>(
-    e: &'a Expr,
-    f: &mut impl FnMut(&'a Name, &'a ModuleKind),
-) {
+fn declared_module_decls<'a>(e: &'a Expr, f: &mut impl FnMut(&'a Name, &'a ModuleKind)) {
     match &e.kind {
         ExprKind::Block { .. }
         | ExprKind::Lambda(_)
@@ -306,35 +303,13 @@ impl<'a> WaitingUses<'a> {
         later.waiting_globs = globs;
     }
 
-    // CR claude for claude: [bug/low] A dynamic module whose `sig` declares a trait and
-    // imports one of its methods passes the check and never loads: "Disp is already
-    // defined as a module in scope kd". It loads with the `use` in the source instead.
-    // Older, but `trait Display { .. }; use Display::show` in a `sig` is new: b30e3195f
-    // refused it at the check, and now it fails at the load. probe:
-    // design/review-2026-12-26/repro/rev1227-22-sig-trait-use-load-fails.gx
-    // (rev1227-22)
-    fn drain_installable(
+    pub(crate) fn drain_installable_in(
         &mut self,
-        ctx: &mut CompileCtx,
-        flags: BitFlags<CFlag>,
-        scope: &Scope,
+        env: &mut Env,
+        pending: &mut Vec<PendingImport>,
+        replace: bool,
+        scope: &ModPath,
     ) -> Result<bool> {
-        // CR claude for claude: [bug/low] `ReplaceImports` holds for the whole REPL
-        // session, so it replaces here, and in `compile_use`, in every statement list
-        // and not only the input's own. In the REPL a block or a file module may import
-        // one name twice, against "file modules keep the error" in
-        // design/module_system.md and the rule of one declaration per list. A module
-        // that loads in the REPL is then refused in a program, and since a list's
-        // `use`s all install first, a `use str::len` at the bottom changes what `len`
-        // means in a function above it and the refusal lands on a correct call. Clear
-        // the flag when a module body, a block or a lambda body is compiled, as the
-        // runtime defaults in node/callsite/defaults.rs do. The pin
-        // `replace_imports_parallel_lambda_instances_do_not_panic` and the fuzzer's
-        // session `parallel-replace-imports` import one name twice in a lambda's block
-        // under the flag, and change with it. probe:
-        // design/review-2026-12-26/repro/t-env-a-replace-imports-in-lists.sh
-        // (t-env-a-03)
-        let replace = flags.contains(CFlag::ReplaceImports);
         let initial = self.waiting.len();
         loop {
             let before = self.waiting.len();
@@ -371,15 +346,8 @@ impl<'a> WaitingUses<'a> {
                     continue;
                 }
                 let ExprKind::Use { reexport, names } = &e.kind else { unreachable!() };
-                let installed = compile_use_items(
-                    &mut ctx.env,
-                    &mut ctx.pending_imports,
-                    e.pos,
-                    &e.ori,
-                    scope,
-                    replace,
-                    *reexport,
-                    names,
+                let installed = compile_use_items_at(
+                    env, pending, e.pos, &e.ori, scope, replace, *reexport, names,
                 );
                 match installed {
                     Ok(()) => drop(self.waiting.remove(i)),
@@ -395,6 +363,26 @@ impl<'a> WaitingUses<'a> {
         }
     }
 
+    pub(crate) fn retry_in(
+        &mut self,
+        env: &mut Env,
+        pending: &mut Vec<PendingImport>,
+        replace: bool,
+        scope: &ModPath,
+        settled_from: usize,
+    ) -> Result<bool> {
+        self.settled_from = settled_from;
+        if self.waiting.is_empty() {
+            return Ok(false);
+        }
+        if self.drain_installable_in(env, pending, replace, scope)? {
+            let (uses, globs) = self.unsettled_entries();
+            env.update_waiting_uses(scope, uses, globs);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub(crate) fn retry(
         &mut self,
         ctx: &mut CompileCtx,
@@ -402,13 +390,29 @@ impl<'a> WaitingUses<'a> {
         scope: &Scope,
         settled_from: usize,
     ) -> Result<()> {
-        self.settled_from = settled_from;
-        if self.waiting.is_empty() {
-            return Ok(());
-        }
-        if self.drain_installable(ctx, flags, scope)? {
-            let (uses, globs) = self.unsettled_entries();
-            ctx.env.update_waiting_uses(&scope.lexical, uses, globs);
+        // CR claude for claude: [bug/low] `ReplaceImports` holds for the whole REPL
+        // session, so it replaces here, and in `compile_use`, in every statement list
+        // and not only the input's own. In the REPL a block or a file module may import
+        // one name twice, against "file modules keep the error" in
+        // design/module_system.md and the rule of one declaration per list. A module
+        // that loads in the REPL is then refused in a program, and since a list's
+        // `use`s all install first, a `use str::len` at the bottom changes what `len`
+        // means in a function above it and the refusal lands on a correct call. Clear
+        // the flag when a module body, a block or a lambda body is compiled, as the
+        // runtime defaults in node/callsite/defaults.rs do. The pin
+        // `replace_imports_parallel_lambda_instances_do_not_panic` and the fuzzer's
+        // session `parallel-replace-imports` import one name twice in a lambda's block
+        // under the flag, and change with it. probe:
+        // design/review-2026-12-26/repro/t-env-a-replace-imports-in-lists.sh
+        // (t-env-a-03)
+        let replace = flags.contains(CFlag::ReplaceImports);
+        if self.retry_in(
+            &mut ctx.env,
+            &mut ctx.pending_imports,
+            replace,
+            &scope.lexical,
+            settled_from,
+        )? {
             crate::recheck_pending_typedefs(ctx, crate::Completed::Use)?;
         }
         Ok(())
@@ -425,10 +429,11 @@ impl<'a> WaitingUses<'a> {
 /// a `use` installed here is a no-op at its statement. An import whose
 /// target does not exist yet is pending, as one a statement installs is. A
 /// name the list declares twice is refused here ([`Redeclared`]).
-pub(crate) fn install_uses<'a>(
-    ctx: &mut CompileCtx,
-    flags: BitFlags<CFlag>,
-    scope: &Scope,
+pub(crate) fn install_uses_in<'a>(
+    env: &mut Env,
+    pending: &mut Vec<PendingImport>,
+    replace: bool,
+    scope: &ModPath,
     module: bool,
     exprs: &[&'a Expr],
 ) -> Result<WaitingUses<'a>> {
@@ -447,10 +452,27 @@ pub(crate) fn install_uses<'a>(
             traits.push((i, t.name.as_str()));
         }
     }
-    let at_mod_root = crate::mod_root(&scope.lexical) == &**scope.lexical;
+    let at_mod_root = crate::mod_root(scope) == &*scope.0;
     let mut wu = WaitingUses { waiting, modules, traits, settled_from: 0, at_mod_root };
-    wu.drain_installable(ctx, flags, scope)?;
+    wu.drain_installable_in(env, pending, replace, scope)?;
     Ok(wu)
+}
+
+pub(crate) fn install_uses<'a>(
+    ctx: &mut CompileCtx,
+    flags: BitFlags<CFlag>,
+    scope: &Scope,
+    module: bool,
+    exprs: &[&'a Expr],
+) -> Result<WaitingUses<'a>> {
+    install_uses_in(
+        &mut ctx.env,
+        &mut ctx.pending_imports,
+        flags.contains(CFlag::ReplaceImports),
+        &scope.lexical,
+        module,
+        exprs,
+    )
 }
 
 /// A list has compiled: of the imports pending since `mark`, drop each
@@ -496,7 +518,7 @@ fn resolve_use_item(
     env: &mut Env,
     pos: crate::SourcePosition,
     ori: &Arc<Origin>,
-    scope: &Scope,
+    scope: &ModPath,
     item: &UseItem,
 ) -> Result<UseInstall> {
     let modpath = |p: &str| ModPath(Path::from(ArcStr::from(p)));
@@ -505,13 +527,13 @@ fn resolve_use_item(
     let key: &str = item.bound_name().unwrap_or(base);
     let compiled_here = env
         .names
-        .get(&scope.lexical)
+        .get(scope)
         .and_then(|sn| sn.imports.get(key))
         .is_some_and(|e| e.pos == pos && *e.ori == **ori);
     if compiled_here {
         return Ok(UseInstall::Nothing);
     }
-    if let Some(g) = use_glob(env, &scope.lexical, item)? {
+    if let Some(g) = use_glob(env, scope, item)? {
         return Ok(UseInstall::Glob(g));
     }
     // CR claude for claude: [bug/medium] The prefix is resolved before the list's own
@@ -526,7 +548,7 @@ fn resolve_use_item(
     // list's modules must then be recorded as unsettled before `install_uses` runs.
     // probe: design/review-2026-12-26/repro/x-scoping-use-prefix-takes-package.sh
     // (x-scoping-01)
-    let anchor = env.use_anchor(&scope.lexical, prefix)?;
+    let anchor = env.use_anchor(scope, prefix)?;
     let (target, keyword_anchored) = match anchor {
         Some(UseAnchor::Chain(a)) => (modpath(a), true),
         Some(UseAnchor::Module(m)) => (m, false),
@@ -534,7 +556,7 @@ fn resolve_use_item(
             // `use m;` — a single segment names a module; importing
             // it means importing the name from its parent
             let p = ModPath(Path::from_iter([base]));
-            match env.resolve_module(&scope.lexical, &p)? {
+            match env.resolve_module(scope, &p)? {
                 Some(m) => (modpath(Path::dirname(&*m).unwrap_or("/")), false),
                 None => bail!("use: no module `{base}` in scope"),
             }
@@ -572,15 +594,15 @@ fn resolve_use_item(
 }
 
 /// Compile the items of a `use` statement, or of a signature's `use`,
-/// into the namespace table. Every item's prefix resolves against the
-/// scope as it stood before the statement: an item never sees a name
-/// its sibling installs.
-pub(crate) fn compile_use_items(
+/// into the namespace table at `scope`. Every item's prefix resolves
+/// against the scope as it stood before the statement: an item never
+/// sees a name its sibling installs.
+pub(crate) fn compile_use_items_at(
     env: &mut Env,
     pending: &mut Vec<PendingImport>,
     pos: crate::SourcePosition,
     ori: &Arc<Origin>,
-    scope: &Scope,
+    scope: &ModPath,
     replace: bool,
     reexport: bool,
     items: &[UseItem],
@@ -595,22 +617,39 @@ pub(crate) fn compile_use_items(
     for install in installs.iter() {
         match install {
             UseInstall::Nothing => (),
-            UseInstall::Glob(g) => env.import_glob(&scope.lexical, g.clone()),
+            UseInstall::Glob(g) => env.import_glob(scope, g.clone()),
             UseInstall::Import { key, entry } => {
                 if !env.import_target_exists(entry) {
                     pending.push(PendingImport {
-                        scope: scope.lexical.clone(),
+                        scope: scope.clone(),
                         key: key.clone(),
                         entry: entry.clone(),
                         pos,
                         ori: ori.clone(),
                     });
                 }
-                env.import(&scope.lexical, key, entry.clone(), replace)?
+                env.import(scope, key, entry.clone(), replace)?
             }
         }
     }
     Ok(())
+}
+
+/// Compile the items of a `use` statement, or of a signature's `use`,
+/// into the namespace table. Every item's prefix resolves against the
+/// scope as it stood before the statement: an item never sees a name
+/// its sibling installs.
+pub(crate) fn compile_use_items(
+    env: &mut Env,
+    pending: &mut Vec<PendingImport>,
+    pos: crate::SourcePosition,
+    ori: &Arc<Origin>,
+    scope: &Scope,
+    replace: bool,
+    reexport: bool,
+    items: &[UseItem],
+) -> Result<()> {
+    compile_use_items_at(env, pending, pos, ori, &scope.lexical, replace, reexport, items)
 }
 
 /// Compile a `use` statement: every item registers in the namespace

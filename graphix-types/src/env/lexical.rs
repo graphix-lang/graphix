@@ -627,6 +627,9 @@ impl Env {
         if let Some(table) = imports {
             for (_, e) in table.imports.iter() {
                 let mut keep = |l: &str| {
+                    if scope_is_under(l, scope) {
+                        return;
+                    }
                     names.entry(level(l)).or_default().insert(e.name.clone());
                     if !(e.keyword_anchored && self.is_package_at(l, e.name.as_str())) {
                         under.insert(ModPath(level(l).0.append(e.name.as_str())));
@@ -639,8 +642,13 @@ impl Env {
             }
             for g in table.globs.iter() {
                 match g {
-                    Glob::Module(m) => globbed.extend([m.clone()]),
-                    Glob::Chain(m) => globbed.extend(chain_levels(m).map(level)),
+                    Glob::Module(m) if !scope_is_under(m, scope) => {
+                        globbed.extend([m.clone()])
+                    }
+                    Glob::Chain(m) => globbed.extend(
+                        chain_levels(m).filter(|l| !scope_is_under(l, scope)).map(level),
+                    ),
+                    _ => (),
                 }
             }
         }
@@ -691,7 +699,19 @@ impl Env {
             }
         }
         for m in under.iter().chain(globbed.iter()).chain(names.keys()) {
-            t.keep_module_path(mod_root(m), self.lexical.modules.contains(mod_root(m)));
+            let root = mod_root(m);
+            let mut cur = match self.lexical.modules.contains(root) {
+                true => Some(root),
+                false => Path::dirname(root),
+            };
+            while let Some(p) = cur
+                && p != "/"
+            {
+                if self.lexical.modules.contains(p) {
+                    t.lexical.modules.insert_cow(ModPath(Path::from(ArcStr::from(p))));
+                }
+                cur = Path::dirname(p);
+            }
         }
         // a block's types are named through `block_types` wherever the
         // view lists no names for the block, so each block around the

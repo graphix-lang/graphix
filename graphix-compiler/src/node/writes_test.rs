@@ -22,7 +22,7 @@ fn lambda_binds(env: &Env, scope: &ModPath, text: &str) -> Vec<BindId> {
     let parsed = parse(text);
     let ExprKind::Lambda(lam) = &parsed[0].kind else { panic!("expected lambda") };
     let LambdaBody::Expr(body) = &lam.body else { panic!("expected expr body") };
-    free_binds(env, scope, &lam.args, body).drain(..).collect()
+    free_binds(env, scope, &lam.args, body, false).drain(..).collect()
 }
 
 #[test]
@@ -150,5 +150,128 @@ fn free_binds_depth_shadowing_and_frame_pop_restore() {
     assert_eq!(
         lambda_binds(&env, &root, "|x| { let u = { let a = 1; a }; u + a }"),
         vec![a]
+    );
+}
+
+#[test]
+fn free_binds_walks_static_modules_and_nested_mods() {
+    use crate::expr::{ModuleKind, Name};
+
+    let mut env = Env::default();
+    let root = ModPath::root();
+    env.lexical.modules.insert_cow(root.clone());
+    let acc = bind(&mut env, &root, "acc");
+
+    let make_mod = |name: &str, body_src: &str, sig_src: Option<&str>| {
+        let exprs = parse(body_src);
+        let sig = sig_src.map(|s| {
+            let ori = Origin::new(None, Source::Unspecified, ArcStr::from(s));
+            parser::parse_sig(ori).expect("sig parses")
+        });
+        let exprs = match &sig {
+            Some(s) => crate::expr::add_interface_modules(exprs, s),
+            None => exprs,
+        };
+        Expr::new(
+            ExprKind::Module {
+                name: Name::from(ArcStr::from(name)),
+                value: Arc::new(ModuleKind::Resolved {
+                    exprs,
+                    sig,
+                    from_interface: false,
+                }),
+            },
+            SourcePosition::NOWHERE,
+        )
+    };
+
+    let wrap_lambda = |param: &str, stmts: Vec<Expr>| {
+        let body = Expr::new(
+            ExprKind::Block { exprs: Arc::from_iter(stmts) },
+            SourcePosition::NOWHERE,
+        );
+        let parsed = parse(&format!("|{param}| 0"));
+        let ExprKind::Lambda(lam) = &parsed[0].kind else { panic!("expected lambda") };
+        free_binds(&env, &root, &lam.args, &body, false).drain(..).collect::<Vec<_>>()
+    };
+
+    // 1. `use super::acc` inside a static mod
+    let m1 = make_mod("sub", "use super::acc; let get = |y| acc.a", None);
+    let tail1 = parse("(sub::get(0), x)")[0].clone();
+    assert_eq!(wrap_lambda("x", vec![m1, tail1]), vec![acc]);
+
+    // 2. Direct `super::acc.a` inside a static mod
+    let m2 = make_mod("sub", "let v = super::acc.a", None);
+    let tail2 = parse("(sub::v, x)")[0].clone();
+    assert_eq!(wrap_lambda("x", vec![m2, tail2]), vec![acc]);
+
+    // 3. Static mod with a `.gxi` whose body reads `super::acc`
+    let m3 = make_mod(
+        "sub",
+        "let v = super::acc.a",
+        Some("use super::acc; val v: Array<string>"),
+    );
+    let tail3 = parse("(sub::v, x)")[0].clone();
+    assert_eq!(wrap_lambda("x", vec![m3, tail3]), vec![acc]);
+
+    // 4. Local parameter `acc` shadows outer `acc` for `super::acc` inside static mod
+    let m4 = make_mod("sub", "let v = super::acc.a", None);
+    let tail4 = parse("(sub::v, acc)")[0].clone();
+    assert!(wrap_lambda("acc", vec![m4, tail4]).is_empty());
+
+    // 5. Local `let acc` BEFORE `mod sub` shadows outer `acc`; AFTER does not
+    let let_acc = parse("let acc = {a: [\"local\"]}")[0].clone();
+    let m5 = make_mod("sub", "let v = super::acc.a", None);
+    let tail5 = parse("(sub::v, x)")[0].clone();
+    assert!(
+        wrap_lambda("x", vec![let_acc.clone(), m5.clone(), tail5.clone()]).is_empty()
+    );
+    assert_eq!(wrap_lambda("x", vec![m5, let_acc, tail5]), vec![acc]);
+}
+
+#[test]
+fn free_binds_matches_compiler_use_order_all_five_shapes() {
+    let mut env = Env::default();
+    let root = ModPath::root();
+    let sub = ModPath::from(["sub"]);
+    let sub_k = ModPath::from(["sub", "k"]);
+    let a = ModPath::from(["a"]);
+    let a_sub = ModPath::from(["a", "sub"]);
+    let m = ModPath::from(["m"]);
+    let m_sub = ModPath::from(["m", "sub"]);
+    let n = ModPath::from(["n"]);
+    let n_sub = ModPath::from(["n", "sub"]);
+    let n_sub_k = ModPath::from(["n", "sub", "k"]);
+    for p in [&root, &sub, &sub_k, &a, &a_sub, &m, &m_sub, &n, &n_sub, &n_sub_k] {
+        env.lexical.modules.insert_cow(p.clone());
+    }
+    let open_sub_acc = bind(&mut env, &sub, "acc");
+    let _closed_a_sub_acc = bind(&mut env, &a_sub, "acc");
+    let open_n_sub_acc = bind(&mut env, &n_sub, "acc");
+
+    // Shape 1: `use sub::acc; use a::*;`
+    assert_eq!(
+        lambda_binds(&env, &root, "|p| { use sub::acc; use a::*; (acc.a, p) }"),
+        vec![open_sub_acc]
+    );
+    // Shape 2: `use {a::sub, sub::acc};`
+    assert_eq!(
+        lambda_binds(&env, &root, "|p| { use {a::sub, sub::acc}; (acc.a, p) }"),
+        vec![open_sub_acc]
+    );
+    // Shape 3: `use sub as t; use a::*;`
+    assert_eq!(
+        lambda_binds(&env, &root, "|p| { use sub as t; use a::*; (t::acc.a, p) }"),
+        vec![open_sub_acc]
+    );
+    // Shape 4: `use {m::*, sub::*};`
+    assert_eq!(
+        lambda_binds(&env, &root, "|p| { use {m::*, sub::*}; (acc.a, p) }"),
+        vec![open_sub_acc]
+    );
+    // Shape 5: `use n::sub; use sub::k as n;`
+    assert_eq!(
+        lambda_binds(&env, &root, "|p| { use n::sub; use sub::k as n; (sub::acc.a, p) }"),
+        vec![open_n_sub_acc]
     );
 }

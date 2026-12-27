@@ -4883,3 +4883,245 @@ run!(
     "#;
     FuseExpect::Jit
 );
+
+run!(
+    static_mod_in_lambda_body_captures_open_outer_binding_use_path_and_fresh,
+    prints(r#"[["s-1", "s-2", "s-3"], ["4702111234474983745-1", "4702111234474983745-2", "4702111234474983745-3"]]"#),
+    "/test.gx" => r#"
+        let mut acc = {a: ["s"]};
+        let f_use = |x| { mod m_use; (m_use::get(0), x) };
+        let f_path = |x| { mod m_path; (m_path::v, x) };
+        let f_fresh = |x| fresh x { mod m_fresh; (m_fresh::v, x) };
+        let z1 = f_use(1);
+        let z2 = f_path(2);
+        let z3 = f_fresh(3);
+        acc <- once((z1, z2, z3)) ~ {a: [4702111234474983745]};
+        let g = |z, i| { let v = z.0[0]$; "[v]-[i]" };
+        let out = (g(z1, 1), g(z2, 2), g(z3, 3));
+        let result = array::group(out, |n, _| n == 2)
+    "#,
+    "/test/m_use.gx" => r#"
+        use super::acc;
+        let get = |y| acc.a
+    "#,
+    "/test/m_path.gx" => r#"
+        let v = super::acc.a
+    "#,
+    "/test/m_fresh.gx" => r#"
+        let v = super::acc.a
+    "#;
+    FuseExpect::Jit
+);
+
+run!(
+    static_mod_in_explicit_generic_lambda_refused,
+    refused("a generic function cannot capture `acc`"),
+    "/test.gx" => r#"
+        let mut acc = {a: ["s"]};
+        let f = |x: 'a| { mod sub; (sub::v, x) };
+        let result = f(1)
+    "#,
+    "/test/sub.gx" => r#"
+        let v = super::acc.a
+    "#;
+    FuseExpect::None
+);
+
+run!(
+    use_order_in_lambda_body_captures_open_outer_binding_all_five_shapes,
+    prints(r#"[["s-1", "s-2", "s-3", "s-4", "s-5"], ["4702111234474983745-1", "4702111234474983745-2", "4702111234474983745-3", "4702111234474983745-4", "4702111234474983745-5"]]"#),
+    "/test.gx" => r#"
+        mod sub;
+        mod a;
+        mod m;
+        mod n;
+        let f1 = |p| { use sub::acc; use a::*; (acc.a, p) };
+        let f2 = |p| { use {a::sub, sub::acc}; (acc.a, p) };
+        let f3 = |p| { use sub as t; use a::*; (t::acc.a, p) };
+        let f4 = |p| { use {m::*, sub::*}; (acc.a, p) };
+        let f5 = |p| { use n::sub; use sub::k as n; (sub::acc.a, p) };
+        let z1 = f1(1);
+        let z2 = f2(2);
+        let z3 = f3(3);
+        let z4 = f4(4);
+        let z5 = f5(5);
+        let trig = once((z1, z2, z3, z4, z5));
+        let w1 = sub::set(trig ~ {a: [4702111234474983745]});
+        let w2 = n::sub::set(trig ~ {a: [4702111234474983745]});
+        let g = |z, i| { let v = z.0[0]$; "[v]-[i]" };
+        let out = (g(z1, 1), g(z2, 2), g(z3, 3), g(z4, 4), g(z5, 5));
+        let result = array::group(out, |n, _| n == 2)
+    "#,
+    "/test/sub.gx" => r#"
+        mod k;
+        let mut acc = {a: ["s"]};
+        let set = |v| { acc <- v; null }
+    "#,
+    "/test/sub/k.gx" => r#"
+        let q = 1
+    "#,
+    "/test/a.gx" => r#"
+        mod sub
+    "#,
+    "/test/a/sub.gx" => r#"
+        let acc = {a: ["inner"]}
+    "#,
+    "/test/m.gx" => r#"
+        mod sub
+    "#,
+    "/test/m/sub.gx" => r#"
+        let other = 1
+    "#,
+    "/test/n.gx" => r#"
+        mod sub
+    "#,
+    "/test/n/sub.gx" => r#"
+        mod k;
+        let mut acc = {a: ["s"]};
+        let set = |v| { acc <- v; null }
+    "#,
+    "/test/n/sub/k.gx" => r#"
+        let q = 1
+    "#;
+    FuseExpect::Jit
+);
+
+run!(
+    use_order_grouped_and_cyclic_in_explicit_generic_lambda_refused,
+    refused("a generic function cannot capture `acc`"),
+    "/test.gx" => r#"
+        mod sub;
+        mod a;
+        let f = |p: 'a| { use {a::sub, sub::acc}; (acc.a, p) };
+        let result = f(1)
+    "#,
+    "/test/sub.gx" => r#"
+        let mut acc = {a: ["s"]}
+    "#,
+    "/test/a.gx" => r#"
+        mod sub
+    "#,
+    "/test/a/sub.gx" => r#"
+        let acc = {a: ["inner"]}
+    "#;
+    FuseExpect::None
+);
+
+run!(
+    trait_own_name_in_val_bound_shadows_core_trait,
+    r#"{
+        trait Ord {
+            val rank: fn(self) -> i64;
+            val above: fn<'b: Ord>(self, o: 'b) -> bool = |s, o| Ord::rank(s) > Ord::rank(o)
+        };
+        impl Ord for i64 { let rank = |s| s };
+        (Ord::above(2, 1), Ord::above(1, 2))
+    }"#,
+    prints("[true, false]");
+    FuseExpect::Jit
+);
+
+run!(
+    trait_own_name_in_val_bound_shadows_outer_trait,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl Show for string { let show = |s| s };
+        {
+            trait Show {
+                val name: fn(self) -> string;
+                val both: fn<'b: Show>(self, o: 'b) -> i64 = |s, o| 1
+            };
+            impl Show for i64 { let name = |s| "[s]" };
+            Show::both(1, 2)
+        }
+    }"#,
+    is(Value::I64(1));
+    FuseExpect::Jit
+);
+
+run!(
+    trait_own_name_in_val_bound_refuses_outer_trait_impl,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl Show for string { let show = |s| s };
+        {
+            trait Show {
+                val name: fn(self) -> string;
+                val both: fn<'b: Show>(self, o: 'b) -> i64 = |s, o| 1
+            };
+            impl Show for i64 { let name = |s| "[s]" };
+            Show::both(1, "s")
+        }
+    }"#,
+    refused("type mismatch Show does not contain string");
+    FuseExpect::None
+);
+
+run!(
+    trait_self_supertrait_cycle_refused,
+    r#"{
+        trait Ord: Ord { val rank: fn(self) -> i64 };
+        0
+    }"#,
+    refused("Ord names the trait");
+    FuseExpect::None
+);
+
+#[tokio::test(flavor = "current_thread")]
+async fn trait_own_name_in_val_bound_top_level_stmt() -> Result<()> {
+    use arcstr::ArcStr;
+    use graphix_package_core::testing::{init, next_update};
+    use tokio::sync::mpsc;
+    let (tx, mut rx) = mpsc::channel(1000);
+    let ctx = init(tx, crate::TEST_REGISTER).await?;
+    let _t = ctx
+        .rt
+        .compile(ArcStr::from(
+            "trait Ord { val rank: fn(self) -> i64; val above: fn<'b: Ord>(self, o: 'b) -> bool }",
+        ))
+        .await?;
+    let _im = ctx
+        .rt
+        .compile(ArcStr::from(
+            "impl Ord for i64 { let rank = |s| s; let above = |s, o| s > Ord::rank(o) }",
+        ))
+        .await?;
+    let call = ctx.rt.compile(ArcStr::from("Ord::above(2, 1)")).await?;
+    let val = next_update(&ctx.rt, &mut rx, call.exprs[0].id).await?;
+    assert_eq!(val, Value::Bool(true));
+    ctx.shutdown().await;
+    Ok(())
+}
+
+run!(
+    dynamic_module_sig_trait_and_method_use_loads,
+    r#"{
+        trait Disp { val other: fn(self) -> i64 };
+        let s1 = mod kd dynamic {
+            sig { use core; trait Disp { val show: fn(self) -> string }; use Disp::show; impl Disp for i64; val h: fn(x: i64) -> string };
+            source "impl Disp for i64 { let show = |x| \"i\[x\]\" }; let h = |x| show(x)"
+        };
+        let s2 = mod kd2 dynamic {
+            sig { use core; trait Display { val show: fn(self) -> string }; use Display::show; impl Display for i64; val h: fn(x: i64) -> string };
+            source "impl Display for i64 { let show = |x| \"d\[x\]\" }; let h = |x| show(x)"
+        };
+        let s3 = mod kd3 dynamic {
+            sig { use core; use Disp::show; trait Disp { val show: fn(self) -> string }; impl Disp for i64; val h: fn(x: i64) -> string };
+            source "impl Disp for i64 { let show = |x| \"b\[x\]\" }; let h = |x| show(x)"
+        };
+        let s4 = mod kd4 dynamic {
+            sig { use core; trait Disp { val show: fn(self) -> string }; use Disp::*; impl Disp for i64; val h: fn(x: i64) -> string };
+            source "impl Disp for i64 { let show = |x| \"g\[x\]\" }; let h = |x| show(x)"
+        };
+        let s5 = mod kd5 dynamic {
+            sig { use core; trait Ord { val rank: fn(self) -> i64; val above: fn<'b: Ord>(self, o: 'b) -> bool = |s, o| Ord::rank(s) > Ord::rank(o) }; use Ord::above; impl Ord for i64; val h: fn(x: i64, y: i64) -> bool };
+            source "impl Ord for i64 { let rank = |x| x }; let h = |x, y| above(x, y)"
+        };
+        select (s1, s2, s3, s4, s5) {
+            (null, null, null, null, null) => "[kd::h(1)]-[kd2::h(2)]-[kd3::h(3)]-[kd4::h(4)]-[kd5::h(5, 3)]",
+            _ => never()
+        }
+    }"#,
+    is(Value::String("i1-d2-b3-g4-true".into()));
+    FuseExpect::Jit
+);

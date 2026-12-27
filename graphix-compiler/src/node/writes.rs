@@ -1,168 +1,114 @@
 //! Free variable and connect reference walk over a lambda's defaults and body.
 
 use crate::{
-    BindId,
-    env::{Env, Glob, LookupHit, UseAnchor},
-    expr::{self, Expr, ExprKind, ModPath, ModuleKind, SigKind, UseItem},
-    node::module::declared_module_decls,
+    BindId, PendingImport, SourcePosition,
+    env::{Env, Glob, Lexical, Unsettled},
+    expr::{
+        self, Expr, ExprKind, ModPath, ModuleKind, Name, Origin, Sig, SigItem, SigKind,
+    },
+    ide::IdeMode,
+    node::module::{
+        compile_use_items_at, declared_modules, declares_module, drain_sig_uses_in,
+        install_uses_in,
+    },
+    typ::Type,
 };
 use ahash::{AHashMap, AHashSet};
-use arcstr::ArcStr;
-use compact_str::CompactString;
+use compact_str::{CompactString, format_compact};
 use netidx_core::path::Path;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
-use std::mem;
+use std::{
+    fmt::Write,
+    mem,
+    sync::atomic::{AtomicU64, Ordering},
+};
+use triomphe::Arc;
+
+static NEXT_CAP_SCOPE: AtomicU64 = AtomicU64::new(0);
+
+fn fresh_block(parent: &ModPath) -> ModPath {
+    let id = NEXT_CAP_SCOPE.fetch_add(1, Ordering::Relaxed);
+    let comp = format_compact!("#cap{id}");
+    ModPath(parent.0.append(comp.as_str()))
+}
 
 /// Outer bindings referenced (`Ref` or `Connect`) by a lambda's default
-/// expressions and body, respecting all inner lexical bindings, shadowing, and
-/// block-wide `use` statements (named, renamed, module, and glob).
+/// expressions and body, respecting all inner lexical bindings, shadowing,
+/// modules, traits, and block-wide `use` statements.
 pub(crate) fn free_binds(
     env: &Env,
     scope: &ModPath,
     argspec: &[expr::Arg],
     body: &Expr,
+    replace: bool,
 ) -> LPooled<Vec<BindId>> {
-    let mut w = FreeRefs::new(env, scope);
+    if !has_scope_decls(argspec, body) {
+        let mut w = SimpleFreeRefs::new(env, scope);
+        for a in argspec {
+            if let Some(d) = a.kind.default() {
+                w.expr(d);
+            }
+        }
+        w.scoped(|w| {
+            for a in argspec {
+                w.bound(&a.pattern);
+            }
+            w.expr(body);
+        });
+        return w.binds;
+    }
+    let mut w = EnvFreeRefs::new(env, replace);
     for a in argspec {
         if let Some(d) = a.kind.default() {
-            w.expr(d);
+            w.expr(scope, d);
         }
     }
-    w.scoped(|w| {
-        for a in argspec {
-            w.bound(&a.pattern);
-        }
-        w.expr(body);
-    });
+    let fn_scope = fresh_block(scope);
+    for a in argspec {
+        w.bind_pattern(&fn_scope, &a.pattern);
+    }
+    w.expr(&fn_scope, body);
     w.binds
 }
 
-enum LocalImport {
-    External {
-        scope: ModPath,
-        name: CompactString,
-        keyword_anchored: bool,
-    },
-    /// Names a module or trait declared inside the lambda body: shadows module
-    /// lookups, not values.
-    LocalModule,
-    /// Names a value imported from a module or trait declared inside the lambda
-    /// body: shadows value lookups, not modules.
-    LocalValue,
-}
-
-enum LocalGlob {
-    External(Glob),
-    Local { values: SmallVec<[CompactString; 4]>, modules: SmallVec<[CompactString; 2]> },
-}
-
-enum ModHit {
-    External(ModPath),
-    Local,
-    Missing,
-}
-
-struct FrameUses {
-    imports: LPooled<AHashMap<CompactString, LocalImport>>,
-    globs: SmallVec<[LocalGlob; 2]>,
-}
-
-impl FrameUses {
-    fn new() -> Self {
-        Self { imports: LPooled::take(), globs: SmallVec::new() }
+fn has_scope_decls(argspec: &[expr::Arg], body: &Expr) -> bool {
+    fn check(e: &Expr) -> bool {
+        crate::stack::ensure_sufficient(|| match &e.kind {
+            ExprKind::Use { .. } | ExprKind::Module { .. } | ExprKind::Trait(_) => true,
+            _ => {
+                let mut found = false;
+                e.for_each_child(&mut |c| {
+                    if !found {
+                        found = check(c);
+                    }
+                });
+                found
+            }
+        })
     }
+    argspec.iter().any(|a| a.kind.default().is_some_and(check)) || check(body)
 }
 
-struct Frame {
-    binds_undo_start: usize,
-    mods_undo_start: usize,
-    has_uses: bool,
-    uses: Option<FrameUses>,
-}
-
-struct FreeRefs<'a> {
+/// Fast O(1)-per-binding walker when a lambda contains no `use`, `mod`, or `trait`.
+struct SimpleFreeRefs<'a> {
     env: &'a Env,
     scope: &'a ModPath,
-    frames: SmallVec<[Frame; 4]>,
-    /// Indices into `frames` that have `uses.is_some()`, in ascending order.
-    uses_frames: SmallVec<[u32; 4]>,
-    /// Deepest active frame index binding each local variable name.
+    frames: SmallVec<[usize; 4]>,
     bind_top: LPooled<AHashMap<CompactString, u32>>,
-    /// Undo log for `bind_top`, sliced by each frame's `binds_undo_start`.
     binds_undo: LPooled<Vec<(CompactString, Option<u32>)>>,
-    /// Deepest active frame index declaring each local module or trait name.
-    mod_top: LPooled<AHashMap<CompactString, u32>>,
-    /// Undo log for `mod_top`, sliced by each frame's `mods_undo_start`.
-    mods_undo: LPooled<Vec<(CompactString, Option<u32>)>>,
-    /// Resolved outer `BindId`s reached during the walk.
     binds: LPooled<Vec<BindId>>,
     seen: LPooled<AHashSet<BindId>>,
 }
 
-fn local_module_exports(
-    kind: &ModuleKind,
-) -> (SmallVec<[CompactString; 4]>, SmallVec<[CompactString; 2]>) {
-    let mut values = SmallVec::new();
-    let mut modules = SmallVec::new();
-    match kind {
-        ModuleKind::Dynamic { sig, .. } => {
-            for si in sig.items.iter() {
-                match &si.kind {
-                    SigKind::Bind(b) => values.push(b.name.as_str().into()),
-                    SigKind::Module(m) => modules.push(m.as_str().into()),
-                    SigKind::Trait(t) => modules.push(t.name.as_str().into()),
-                    _ => (),
-                }
-            }
-        }
-        ModuleKind::Resolved { exprs, .. } => {
-            for e in exprs.iter() {
-                match &e.kind {
-                    ExprKind::Bind(b) => {
-                        b.pattern.with_names(&mut |n| values.push(n.as_str().into()));
-                    }
-                    ExprKind::Module { name, .. } => modules.push(name.as_str().into()),
-                    ExprKind::Trait(t) => modules.push(t.name.as_str().into()),
-                    _ => (),
-                }
-            }
-        }
-        ModuleKind::Unresolved { .. } => (),
-    }
-    (values, modules)
-}
-
-fn use_item_first_non_kw(item: &UseItem) -> Option<&str> {
-    let mut parts = Path::parts(&*item.path.0);
-    let first = parts.next()?;
-    if matches!(first, "self" | "super" | "package" | "*") {
-        return None;
-    }
-    match parts.next() {
-        Some(_) => Some(first),
-        None => item.rename.as_ref().filter(|r| r.as_str() != first).map(|_| first),
-    }
-}
-
-fn use_item_bound(item: &UseItem) -> Option<&str> {
-    if item.is_glob() {
-        return None;
-    }
-    item.bound_name().or_else(|| Path::basename(&*item.path.0))
-}
-
-impl<'a> FreeRefs<'a> {
+impl<'a> SimpleFreeRefs<'a> {
     fn new(env: &'a Env, scope: &'a ModPath) -> Self {
         Self {
             env,
             scope,
             frames: SmallVec::new(),
-            uses_frames: SmallVec::new(),
             bind_top: LPooled::take(),
             binds_undo: LPooled::take(),
-            mod_top: LPooled::take(),
-            mods_undo: LPooled::take(),
             binds: LPooled::take(),
             seen: LPooled::take(),
         }
@@ -175,20 +121,12 @@ impl<'a> FreeRefs<'a> {
     }
 
     fn push_frame(&mut self) {
-        self.frames.push(Frame {
-            binds_undo_start: self.binds_undo.len(),
-            mods_undo_start: self.mods_undo.len(),
-            has_uses: false,
-            uses: None,
-        });
+        self.frames.push(self.binds_undo.len());
     }
 
     fn pop_frame(&mut self) {
-        if let Some(frame) = self.frames.pop() {
-            if frame.has_uses {
-                self.uses_frames.pop();
-            }
-            for (name, prev) in self.binds_undo.drain(frame.binds_undo_start..).rev() {
+        if let Some(undo_start) = self.frames.pop() {
+            for (name, prev) in self.binds_undo.drain(undo_start..).rev() {
                 match prev {
                     Some(d) => {
                         self.bind_top.insert(name, d);
@@ -198,27 +136,7 @@ impl<'a> FreeRefs<'a> {
                     }
                 }
             }
-            for (name, prev) in self.mods_undo.drain(frame.mods_undo_start..).rev() {
-                match prev {
-                    Some(d) => {
-                        self.mod_top.insert(name, d);
-                    }
-                    None => {
-                        self.mod_top.remove(&name);
-                    }
-                }
-            }
         }
-    }
-
-    fn cur_uses_mut(&mut self) -> &mut FrameUses {
-        let idx = (self.frames.len() - 1) as u32;
-        let frame = self.frames.last_mut().expect("active frame");
-        if !frame.has_uses {
-            frame.has_uses = true;
-            self.uses_frames.push(idx);
-        }
-        frame.uses.get_or_insert_with(FrameUses::new)
     }
 
     fn nearer(&mut self, n: &str) {
@@ -238,23 +156,6 @@ impl<'a> FreeRefs<'a> {
         }
     }
 
-    fn nearer_mod(&mut self, n: &str) {
-        let cur = (self.frames.len() - 1) as u32;
-        match self.mod_top.get_mut(n) {
-            Some(prev) => {
-                if *prev != cur {
-                    let old = mem::replace(prev, cur);
-                    self.mods_undo.push((n.into(), Some(old)));
-                }
-            }
-            None => {
-                let key: CompactString = n.into();
-                self.mod_top.insert(key.clone(), cur);
-                self.mods_undo.push((key, None));
-            }
-        }
-    }
-
     fn bound(&mut self, p: &expr::StructurePattern) {
         p.with_names(&mut |n| self.nearer(n.as_str()));
     }
@@ -263,257 +164,6 @@ impl<'a> FreeRefs<'a> {
         self.push_frame();
         f(self);
         self.pop_frame();
-    }
-
-    fn resolve_module_path(&self, segs: &[&str]) -> ModHit {
-        let Some((&first, rest)) = segs.split_first() else { return ModHit::Missing };
-        if matches!(first, "self" | "super" | "package") {
-            let p = ModPath::from_iter(segs.iter().copied());
-            return match self.env.canonical_modpath(self.scope, &p) {
-                Ok(Some(m)) => ModHit::External(m),
-                _ => ModHit::Missing,
-            };
-        }
-        let mod_at = self.mod_top.get(first).copied();
-        let mut base: Option<ModPath> = None;
-        let mut shadowed = false;
-        for &idx in self.uses_frames.iter().rev() {
-            if mod_at.is_some_and(|m| idx <= m) {
-                return ModHit::Local;
-            }
-            let Some(uses) = &self.frames[idx as usize].uses else { continue };
-            if let Some(imp) = uses.imports.get(first) {
-                match imp {
-                    LocalImport::LocalModule => return ModHit::Local,
-                    LocalImport::LocalValue => (),
-                    LocalImport::External { scope, name, keyword_anchored } => match self
-                        .env
-                        .resolve_import_module(self.scope, scope, name, *keyword_anchored)
-                    {
-                        Ok(LookupHit::Found(m)) => {
-                            base = Some(m);
-                            break;
-                        }
-                        Ok(LookupHit::Shadowed) | Err(_) => {
-                            shadowed = true;
-                            break;
-                        }
-                        Ok(LookupHit::Miss) => (),
-                    },
-                }
-            }
-            for g in uses.globs.iter() {
-                match g {
-                    LocalGlob::External(glob) => {
-                        if let Some(m) = self.env.resolve_glob_module(glob, first) {
-                            base = Some(m);
-                            break;
-                        }
-                    }
-                    LocalGlob::Local { modules, .. } => {
-                        if modules.iter().any(|m| m.as_str() == first) {
-                            return ModHit::Local;
-                        }
-                    }
-                }
-            }
-            if base.is_some() {
-                break;
-            }
-        }
-        if !shadowed && base.is_none() && mod_at.is_some() {
-            return ModHit::Local;
-        }
-        if shadowed {
-            return ModHit::Missing;
-        }
-        let m = match base {
-            Some(m) => match self.env.descend_module(self.scope, m, rest) {
-                Ok(Some(m)) => m,
-                _ => return ModHit::Missing,
-            },
-            None => {
-                let p = ModPath::from_iter(segs.iter().copied());
-                match self.env.canonical_modpath(self.scope, &p) {
-                    Ok(Some(m)) => m,
-                    _ => return ModHit::Missing,
-                }
-            }
-        };
-        ModHit::External(m)
-    }
-
-    fn try_install_item(
-        &mut self,
-        item: &UseItem,
-        local_mods: &[(&str, &ModuleKind)],
-    ) -> bool {
-        let parts: SmallVec<[&str; 6]> = Path::parts(&*item.path.0).collect();
-        if parts.is_empty() {
-            return true;
-        }
-        let modpath = |p: &str| ModPath(Path::from(ArcStr::from(p)));
-        let is_bare_kw = |prefix: &[&str]| {
-            matches!(prefix, ["self"] | ["package"])
-                || (!prefix.is_empty() && prefix.iter().all(|s| *s == "super"))
-        };
-        if item.is_glob() {
-            let prefix = &parts[..parts.len() - 1];
-            if prefix.is_empty() {
-                return true;
-            }
-            let glob = if is_bare_kw(prefix) {
-                match self.env.use_anchor(self.scope, prefix) {
-                    Ok(Some(UseAnchor::Chain(a))) => {
-                        LocalGlob::External(Glob::Chain(modpath(a)))
-                    }
-                    Ok(Some(UseAnchor::Module(m))) => {
-                        LocalGlob::External(Glob::Module(m))
-                    }
-                    _ => return false,
-                }
-            } else {
-                match self.resolve_module_path(prefix) {
-                    ModHit::External(m) => LocalGlob::External(Glob::Module(m)),
-                    ModHit::Local => {
-                        let (values, modules) = match prefix {
-                            [name] => local_mods
-                                .iter()
-                                .find(|(n, _)| n == name)
-                                .map(|(_, k)| local_module_exports(k))
-                                .unwrap_or_default(),
-                            _ => Default::default(),
-                        };
-                        LocalGlob::Local { values, modules }
-                    }
-                    ModHit::Missing => return false,
-                }
-            };
-            self.cur_uses_mut().globs.push(glob);
-            return true;
-        }
-        let Some((&base, prefix)) = parts.split_last() else { return true };
-        let key: CompactString = item.bound_name().unwrap_or(base).into();
-        let entry = if prefix.is_empty() {
-            match self.resolve_module_path(&[base]) {
-                ModHit::External(m) => LocalImport::External {
-                    scope: modpath(Path::dirname(&*m).unwrap_or("/")),
-                    name: Path::basename(&*m).unwrap_or(base).into(),
-                    keyword_anchored: false,
-                },
-                ModHit::Local => LocalImport::LocalModule,
-                ModHit::Missing => return false,
-            }
-        } else if is_bare_kw(prefix) {
-            match self.env.use_anchor(self.scope, prefix) {
-                Ok(Some(UseAnchor::Chain(a))) => LocalImport::External {
-                    scope: modpath(a),
-                    name: base.into(),
-                    keyword_anchored: true,
-                },
-                Ok(Some(UseAnchor::Module(m))) => LocalImport::External {
-                    scope: m,
-                    name: base.into(),
-                    keyword_anchored: false,
-                },
-                _ => return false,
-            }
-        } else {
-            match self.resolve_module_path(prefix) {
-                ModHit::External(m) => LocalImport::External {
-                    scope: m,
-                    name: base.into(),
-                    keyword_anchored: false,
-                },
-                ModHit::Local => {
-                    let is_mod = match prefix {
-                        [name] => local_mods.iter().find(|(n, _)| n == name).is_some_and(
-                            |(_, k)| {
-                                local_module_exports(k)
-                                    .1
-                                    .iter()
-                                    .any(|m| m.as_str() == base)
-                            },
-                        ),
-                        _ => false,
-                    };
-                    if is_mod {
-                        LocalImport::LocalModule
-                    } else {
-                        LocalImport::LocalValue
-                    }
-                }
-                ModHit::Missing => return false,
-            }
-        };
-        self.cur_uses_mut().imports.entry(key).or_insert(entry);
-        true
-    }
-
-    fn install_block_uses(&mut self, exprs: &[Expr]) {
-        let mut local_mods: SmallVec<[(&str, &ModuleKind); 2]> = SmallVec::new();
-        let mut pending: SmallVec<[&UseItem; 8]> = SmallVec::new();
-        for e in exprs {
-            let mods_before = local_mods.len();
-            declared_module_decls(e, &mut |name, value| {
-                local_mods.push((name.name.as_str(), value));
-            });
-            for &(name, _) in &local_mods[mods_before..] {
-                self.nearer_mod(name);
-            }
-            match &e.kind {
-                ExprKind::Trait(t) => {
-                    self.nearer_mod(t.name.as_str());
-                }
-                ExprKind::Use { names, .. } => {
-                    pending.extend(names.iter());
-                }
-                _ => (),
-            }
-        }
-        if pending.is_empty() {
-            return;
-        }
-        let is_kw_lead = |item: &UseItem| {
-            matches!(
-                Path::parts(&*item.path.0).next(),
-                Some("self" | "super" | "package")
-            )
-        };
-        loop {
-            let before = pending.len();
-            let has_glob = pending.iter().any(|it| it.is_glob());
-            for priority_only in [true, false] {
-                let mut i = 0;
-                while i < pending.len() {
-                    let item = pending[i];
-                    if priority_only && has_glob && !item.is_glob() && !is_kw_lead(item) {
-                        i += 1;
-                        continue;
-                    }
-                    let blocked = use_item_first_non_kw(item).is_some_and(|lead| {
-                        pending.iter().enumerate().any(|(j, other)| {
-                            j != i && use_item_bound(other) == Some(lead)
-                        })
-                    });
-                    if blocked {
-                        i += 1;
-                        continue;
-                    }
-                    if self.try_install_item(item, &local_mods) {
-                        pending.remove(i);
-                    } else {
-                        i += 1;
-                    }
-                }
-                if pending.len() < before {
-                    break;
-                }
-            }
-            if pending.is_empty() || pending.len() == before {
-                break;
-            }
-        }
     }
 
     fn block(&mut self, exprs: &[Expr]) {
@@ -527,7 +177,6 @@ impl<'a> FreeRefs<'a> {
         prefix_name: Option<&str>,
     ) {
         self.scoped(|w| {
-            w.install_block_uses(exprs);
             if let Some(pat) = prefix_pat {
                 w.bound(pat);
             }
@@ -536,10 +185,9 @@ impl<'a> FreeRefs<'a> {
             }
             for e in exprs {
                 match &e.kind {
-                    ExprKind::Use { .. } => (),
                     ExprKind::Bind(b) => {
                         w.expr(e);
-                        w.bound(&b.pattern)
+                        w.bound(&b.pattern);
                     }
                     _ => w.expr(e),
                 }
@@ -548,93 +196,12 @@ impl<'a> FreeRefs<'a> {
     }
 
     fn note_ref(&mut self, name: &ModPath) {
-        let mut parts_iter = Path::parts(&**name);
-        let Some(first) = parts_iter.next() else { return };
-        let Some(second) = parts_iter.next() else {
-            let base = first;
-            let bound_at = self.bind_top.get(base).copied();
-            if base == "self" {
-                if bound_at.is_some() {
-                    return;
-                }
-                if let Ok(Some((_, bind))) = self.env.lookup_bind(self.scope, name) {
-                    self.record(bind.id);
-                }
-                return;
-            }
-            for &idx in self.uses_frames.iter().rev() {
-                if bound_at.is_some_and(|b| idx <= b) {
-                    return;
-                }
-                let Some(uses) = &self.frames[idx as usize].uses else { continue };
-                if let Some(imp) = uses.imports.get(base) {
-                    match imp {
-                        LocalImport::LocalValue => return,
-                        LocalImport::LocalModule => (),
-                        LocalImport::External { scope, name, keyword_anchored } => {
-                            match self.env.resolve_import_bind(
-                                self.scope,
-                                scope,
-                                name,
-                                *keyword_anchored,
-                            ) {
-                                Ok(LookupHit::Found((_, bind))) => {
-                                    self.record(bind.id);
-                                    return;
-                                }
-                                Ok(LookupHit::Shadowed) | Err(_) => return,
-                                Ok(LookupHit::Miss) => (),
-                            }
-                        }
-                    }
-                }
-                let mut glob_hit = false;
-                let mut glob_ids: SmallVec<[BindId; 2]> = SmallVec::new();
-                for g in uses.globs.iter() {
-                    match g {
-                        LocalGlob::External(glob) => {
-                            if let Some((_, bind)) =
-                                self.env.resolve_glob_bind(glob, base)
-                            {
-                                glob_ids.push(bind.id);
-                                glob_hit = true;
-                            }
-                        }
-                        LocalGlob::Local { values, .. } => {
-                            if values.iter().any(|n| n.as_str() == base) {
-                                glob_hit = true;
-                            }
-                        }
-                    }
-                }
-                if glob_hit {
-                    for id in glob_ids {
-                        self.record(id);
-                    }
-                    return;
-                }
-            }
-            if bound_at.is_some() {
-                return;
-            }
-            if let Ok(Some((_, bind))) = self.env.lookup_bind(self.scope, name) {
-                self.record(bind.id);
-            }
-            return;
-        };
-        if matches!(first, "self" | "super" | "package") || first.starts_with('#') {
-            if let Ok(Some((_, bind))) = self.env.lookup_bind(self.scope, name) {
-                self.record(bind.id);
-            }
+        let mut parts = Path::parts(&**name);
+        let Some(first) = parts.next() else { return };
+        if parts.next().is_none() && self.bind_top.contains_key(first) {
             return;
         }
-        let mut parts: SmallVec<[&str; 4]> = SmallVec::from_iter([first, second]);
-        parts.extend(parts_iter);
-        let Some((&base, prefix)) = parts.split_last() else { return };
-        if let ModHit::External(m) = self.resolve_module_path(prefix)
-            && let Ok(LookupHit::Found((_, bind))) =
-                self.env.resolve_import_bind(self.scope, &m, base, false)
-        {
+        if let Ok(Some((_, bind))) = self.env.lookup_bind(self.scope, name) {
             self.record(bind.id);
         }
     }
@@ -644,21 +211,21 @@ impl<'a> FreeRefs<'a> {
             ExprKind::Ref { name } => self.note_ref(name),
             ExprKind::Connect { name, value, .. } => {
                 self.note_ref(name);
-                self.expr(value)
+                self.expr(value);
             }
             ExprKind::Bind(b) if b.kind.is_rec() => self.scoped(|w| {
                 w.bound(&b.pattern);
-                w.expr(&b.value)
+                w.expr(&b.value);
             }),
             ExprKind::Lambda(l) => self.scoped(|w| {
                 for arg in l.args.iter() {
                     if let Some(d) = arg.kind.default() {
-                        w.expr(d)
+                        w.expr(d);
                     }
                 }
                 l.args.iter().for_each(|a| w.bound(&a.pattern));
                 if let expr::LambdaBody::Expr(body) = &l.body {
-                    w.expr(body)
+                    w.expr(body);
                 }
             }),
             ExprKind::Block { exprs } => self.block(exprs),
@@ -668,23 +235,23 @@ impl<'a> FreeRefs<'a> {
                     self.scoped(|w| {
                         w.bound(&p.structure_predicate);
                         if let Some(g) = &p.guard {
-                            w.expr(g)
+                            w.expr(g);
                         }
-                        w.expr(body)
-                    })
+                        w.expr(body);
+                    });
                 }
             }
             ExprKind::Catch(c) => {
                 if let Some(m) = c.role.manual() {
-                    self.expr(m)
+                    self.expr(m);
                 }
                 self.scoped(|w| {
                     w.nearer(c.bind.name.as_str());
                     w.expr(&c.handler);
                     if let Some(a) = c.role.action() {
-                        w.expr(a)
+                        w.expr(a);
                     }
-                })
+                });
             }
             ExprKind::TryWith(t) => {
                 self.block(&t.body);
@@ -692,10 +259,10 @@ impl<'a> FreeRefs<'a> {
             }
             ExprKind::Seq(sq) => {
                 if let Some(a) = &sq.abort {
-                    self.expr(a)
+                    self.expr(a);
                 }
                 if let expr::SeqKind::Queued { flush: Some(f) } = &sq.kind {
-                    self.expr(f)
+                    self.expr(f);
                 }
                 match &sq.trigger {
                     Some(expr::SeqTrigger::Bind(b)) => {
@@ -770,28 +337,465 @@ impl<'a> FreeRefs<'a> {
                 }
                 debug_assert_eq!(self.frames.len(), saved_frames);
             }
-            // CR claude for claude: [bug/critical] c-bind-01 is closed only for the
-            // forms it named: the check still accepts programs whose native code reads
-            // an integer the program picked as a pointer, and they die with SIGSEGV.
-            // This walk resolves a body's names a second time, and differs from the
-            // compiler in two ways. A static `mod` in a body is not walked at all, so
-            // `|x| { mod sub; (sub::v, x) }`, where `sub` reads an open `super::acc`,
-            // becomes generic over it. And `install_block_uses` brings a body's `use`s
-            // in by its own order: for `use sub::acc; use a::*;`, `use {a::sub,
-            // sub::acc};` and three more shapes it finds another binding than the
-            // compiler does. b30e3195f does the same in both. A third fix by shape will
-            // leave a fourth: judge the captures from the `BindId`s the compiled body
-            // resolved (`open_outer_capture` is the only caller of `free_binds`), or
-            // have both sides install `use`s through one routine. (x-scoping-05) fixes
-            // only two of the five orders. probe:
-            // design/review-2026-12-26/repro/rev1227-01-capture-through-mod.sh,
-            // rev1227-01-capture-use-order.sh (rev1227-01)
-            ExprKind::Module { value, .. } => {
-                if let ModuleKind::Dynamic { source, .. } = &**value {
-                    self.expr(source)
+            _ => e.for_each_child(&mut |c| self.expr(c)),
+        })
+    }
+}
+
+/// Compiler-exact walker backed by a scratch [`Env`] and the compiler's own
+/// `use`-installation routines (`install_uses_in`, `WaitingUses::retry_in`,
+/// `compile_use_items_at`, `drain_sig_uses_in`) for lambdas containing `use`,
+/// `mod`, or `trait`.
+struct EnvFreeRefs<'a> {
+    base_env: &'a Env,
+    env: Env,
+    pending: LPooled<Vec<PendingImport>>,
+    replace: bool,
+    dummy_ori: Arc<Origin>,
+    binds: LPooled<Vec<BindId>>,
+    seen: LPooled<AHashSet<BindId>>,
+}
+
+impl<'a> EnvFreeRefs<'a> {
+    fn new(base_env: &'a Env, replace: bool) -> Self {
+        let mut env = base_env.clone();
+        env.ide = IdeMode::Off;
+        Self {
+            base_env,
+            env,
+            pending: LPooled::take(),
+            replace,
+            dummy_ori: Arc::new(Origin::default()),
+            binds: LPooled::take(),
+            seen: LPooled::take(),
+        }
+    }
+
+    fn record(&mut self, id: BindId) {
+        if self.base_env.by_id.contains_key(&id) && self.seen.insert(id) {
+            self.binds.push(id);
+        }
+    }
+
+    fn bind_local(&mut self, scope: &ModPath, name: &str) {
+        self.env.bind_variable(
+            scope,
+            name,
+            Type::Bottom,
+            SourcePosition::NOWHERE,
+            self.dummy_ori.clone(),
+        );
+    }
+
+    fn bind_pattern(&mut self, scope: &ModPath, p: &expr::StructurePattern) {
+        p.with_names(&mut |n| self.bind_local(scope, n.as_str()));
+    }
+
+    fn note_ref(&mut self, scope: &ModPath, name: &ModPath) {
+        if let Ok(Some((_, bind))) = self.env.lookup_bind(scope, name) {
+            let id = bind.id;
+            self.record(id);
+        }
+    }
+
+    fn walk_block_at(
+        &mut self,
+        scope: &ModPath,
+        exprs: &[Expr],
+        module: bool,
+        prefix_pat: Option<&expr::StructurePattern>,
+        prefix_name: Option<&str>,
+    ) {
+        let refs: SmallVec<[&Expr; 32]> = exprs.iter().collect();
+        for e in refs.iter() {
+            declared_modules(e, &mut |name| {
+                self.env.lexical.modules.insert_cow(ModPath(scope.append(name)));
+            });
+        }
+        let mut waiting_uses = install_uses_in(
+            &mut self.env,
+            &mut self.pending,
+            self.replace,
+            scope,
+            module,
+            &refs,
+        )
+        .ok();
+        let mut later = Unsettled::default();
+        for (i, e) in refs.iter().enumerate() {
+            declared_modules(e, &mut |name| {
+                later.modules.push((i, name.name.as_str().into()));
+            });
+            if let ExprKind::Trait(t) = &e.kind {
+                later.traits.push((i, t.name.as_str().into()));
+            }
+        }
+        if let Some(wu) = &waiting_uses {
+            wu.record_unsettled(&mut later);
+        }
+        let brings = !later.is_empty();
+        let reopened = self.env.open_list(scope, later);
+        if let Some(pat) = prefix_pat {
+            self.bind_pattern(scope, pat);
+        }
+        if let Some(name) = prefix_name {
+            self.bind_local(scope, name);
+        }
+        let n = exprs.len();
+        for (i, e) in exprs.iter().enumerate() {
+            let declares_mod = declares_module(e);
+            let declares_trait = matches!(e.kind, ExprKind::Trait(_));
+            if brings && declares_mod {
+                self.env.settle_statement(scope, i);
+            }
+            match &e.kind {
+                ExprKind::Use { reexport, names } => {
+                    if (module || i + 1 < n)
+                        && waiting_uses.as_ref().is_none_or(|wu| wu.is_waiting(i))
+                    {
+                        let _ = compile_use_items_at(
+                            &mut self.env,
+                            &mut self.pending,
+                            e.pos,
+                            &e.ori,
+                            scope,
+                            self.replace,
+                            *reexport,
+                            names,
+                        );
+                    }
+                }
+                ExprKind::Bind(b) => {
+                    if b.kind.is_rec() {
+                        self.bind_pattern(scope, &b.pattern);
+                        self.expr(scope, &b.value);
+                    } else {
+                        self.expr(scope, &b.value);
+                        self.bind_pattern(scope, &b.pattern);
+                    }
+                }
+                _ => self.expr(scope, e),
+            }
+            if brings && declares_trait {
+                self.env.settle_statement(scope, i);
+            }
+            if declares_mod || declares_trait {
+                if let Some(wu) = waiting_uses.as_mut() {
+                    let _ = wu.retry_in(
+                        &mut self.env,
+                        &mut self.pending,
+                        self.replace,
+                        scope,
+                        i + 1,
+                    );
                 }
             }
-            _ => e.for_each_child(&mut |c| self.expr(c)),
+        }
+        self.env.close_list(scope, reopened);
+    }
+
+    fn bind_sig_for_names(&mut self, mod_scope: &ModPath, sig: &Sig) {
+        self.env.lexical.modules.insert_cow(mod_scope.clone());
+        for si in sig.items.iter() {
+            if let SigKind::Module(m) = &si.kind {
+                self.env.lexical.modules.insert_cow(ModPath(mod_scope.append(m)));
+            }
+        }
+        let mut later = Unsettled::default();
+        for (i, si) in sig.items.iter().enumerate() {
+            if let SigKind::Trait(t) = &si.kind {
+                later.traits.push((i, t.name.as_str().into()));
+            }
+        }
+        let reopened = self.env.open_list(mod_scope, later);
+        let mut uncompiled_traits: SmallVec<[&str; 4]> = sig
+            .items
+            .iter()
+            .filter_map(|si| match &si.kind {
+                SigKind::Trait(t) => Some(t.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        let mut waiting_uses: SmallVec<[(usize, &SigItem); 8]> = sig
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, si)| matches!(si.kind, SigKind::Use { .. }))
+            .collect();
+        let _ = drain_sig_uses_in(
+            &mut self.env,
+            &mut self.pending,
+            mod_scope,
+            &mut waiting_uses,
+            &uncompiled_traits,
+        );
+        for (i, si) in sig.items.iter().enumerate() {
+            if let SigKind::Trait(t) = &si.kind {
+                let tpath = ModPath(mod_scope.append(&t.name));
+                self.env.lexical.modules.insert_cow(tpath.clone());
+                for m in t.methods.iter() {
+                    self.bind_local(&tpath, &m.name);
+                }
+                self.env.settle_statement(mod_scope, i);
+                uncompiled_traits.retain(|name| *name != t.name.as_str());
+                if !waiting_uses.is_empty() {
+                    let _ = drain_sig_uses_in(
+                        &mut self.env,
+                        &mut self.pending,
+                        mod_scope,
+                        &mut waiting_uses,
+                        &uncompiled_traits,
+                    );
+                }
+            }
+        }
+        for (_, si) in waiting_uses.iter() {
+            if let SigKind::Use { reexport, names } = &si.kind {
+                let _ = compile_use_items_at(
+                    &mut self.env,
+                    &mut self.pending,
+                    si.pos,
+                    &si.ori,
+                    mod_scope,
+                    false,
+                    *reexport,
+                    names,
+                );
+            }
+        }
+        for si in sig.items.iter() {
+            if let SigKind::Bind(b) = &si.kind {
+                self.bind_local(mod_scope, &b.name);
+            }
+        }
+        self.env.close_list(mod_scope, reopened);
+    }
+
+    fn export_sig_modules(&mut self, inner: &Lexical, mod_scope: &ModPath, sig: &Sig) {
+        let mut sub: LPooled<String> = LPooled::take();
+        for si in sig.items.iter() {
+            if let SigKind::Module(m) = &si.kind {
+                let at = ModPath(mod_scope.append(m));
+                sub.clear();
+                let _ = write!(sub, "{}/", at.0);
+                let under =
+                    |path: &ModPath| *path == at || path.starts_with(sub.as_str());
+                self.env.lexical.modules.insert_cow(at.clone());
+                for p in inner.modules.iter().filter(|p| under(p)) {
+                    self.env.lexical.modules.insert_cow(p.clone());
+                }
+                for (p, binds) in inner.binds.iter().filter(|(p, _)| under(p)) {
+                    self.env.lexical.binds.insert_cow(p.clone(), binds.clone());
+                }
+            }
+        }
+    }
+
+    fn walk_static_mod_with_sig(
+        &mut self,
+        scope: &ModPath,
+        name: &Name,
+        sig: &Sig,
+        exprs: &[Expr],
+    ) {
+        let mod_scope = ModPath(scope.append(name));
+        let mut inner_lexical = self.env.lexical.clone();
+        inner_lexical.modules.insert_cow(mod_scope.clone());
+        self.bind_sig_for_names(&mod_scope, sig);
+        self.env.swap_lexical(&mut inner_lexical);
+        self.walk_block_at(&mod_scope, exprs, true, None, None);
+        self.env.swap_lexical(&mut inner_lexical);
+        self.export_sig_modules(&inner_lexical, &mod_scope, sig);
+    }
+
+    fn walk_trait_defaults(&mut self, scope: &ModPath, t: &expr::TraitExpr) {
+        let tpath = ModPath(scope.append(&t.name));
+        if !t.methods.iter().any(|m| m.default.is_some()) {
+            return;
+        }
+        let dscope = fresh_block(scope);
+        self.env.import_glob(&dscope, Glob::Module(tpath));
+        for m in t.methods.iter() {
+            if let Some(default) = &m.default {
+                self.expr(&dscope, default);
+            }
+        }
+    }
+
+    fn expr(&mut self, scope: &ModPath, e: &Expr) {
+        crate::stack::ensure_sufficient(|| match &e.kind {
+            ExprKind::Ref { name } => self.note_ref(scope, name),
+            ExprKind::Connect { name, value, .. } => {
+                self.note_ref(scope, name);
+                self.expr(scope, value);
+            }
+            ExprKind::Bind(b) => {
+                if b.kind.is_rec() {
+                    let bscope = fresh_block(scope);
+                    self.bind_pattern(&bscope, &b.pattern);
+                    self.expr(&bscope, &b.value);
+                } else {
+                    self.expr(scope, &b.value);
+                }
+            }
+            ExprKind::Lambda(l) => {
+                for arg in l.args.iter() {
+                    if let Some(d) = arg.kind.default() {
+                        self.expr(scope, d);
+                    }
+                }
+                let fn_scope = fresh_block(scope);
+                for a in l.args.iter() {
+                    self.bind_pattern(&fn_scope, &a.pattern);
+                }
+                if let expr::LambdaBody::Expr(body) = &l.body {
+                    self.expr(&fn_scope, body);
+                }
+            }
+            ExprKind::Block { exprs } => {
+                let bscope = fresh_block(scope);
+                self.walk_block_at(&bscope, exprs, false, None, None);
+            }
+            ExprKind::Select(s) => {
+                self.expr(scope, &s.arg);
+                for (p, body) in s.arms.iter() {
+                    let arm_scope = fresh_block(scope);
+                    self.bind_pattern(&arm_scope, &p.structure_predicate);
+                    if let Some(g) = &p.guard {
+                        self.expr(&arm_scope, g);
+                    }
+                    self.expr(&arm_scope, body);
+                }
+            }
+            ExprKind::Catch(c) => {
+                if let Some(m) = c.role.manual() {
+                    self.expr(scope, m);
+                }
+                let cscope = fresh_block(scope);
+                self.bind_local(&cscope, c.bind.name.as_str());
+                self.expr(&cscope, &c.handler);
+                if let Some(a) = c.role.action() {
+                    self.expr(&cscope, a);
+                }
+            }
+            ExprKind::TryWith(t) => {
+                let bscope = fresh_block(scope);
+                self.walk_block_at(&bscope, &t.body, false, None, None);
+                let hscope = fresh_block(scope);
+                self.walk_block_at(
+                    &hscope,
+                    &t.handler,
+                    false,
+                    None,
+                    Some(t.bind.name.as_str()),
+                );
+            }
+            ExprKind::Seq(sq) => {
+                if let Some(a) = &sq.abort {
+                    self.expr(scope, a);
+                }
+                if let expr::SeqKind::Queued { flush: Some(f) } = &sq.kind {
+                    self.expr(scope, f);
+                }
+                let bscope = fresh_block(scope);
+                match &sq.trigger {
+                    Some(expr::SeqTrigger::Bind(b)) => {
+                        self.expr(scope, &b.value);
+                        self.walk_block_at(
+                            &bscope,
+                            &sq.body,
+                            false,
+                            Some(&b.pattern),
+                            None,
+                        );
+                    }
+                    Some(expr::SeqTrigger::Expr(t)) => {
+                        self.expr(scope, t);
+                        self.walk_block_at(&bscope, &sq.body, false, None, None);
+                    }
+                    None => self.walk_block_at(&bscope, &sq.body, false, None, None),
+                }
+            }
+            ExprKind::SeqMachine(m) => {
+                self.expr(scope, &m.pc);
+                let nscopes = m.scopes.len().max(1);
+                let mut scopes: SmallVec<[Option<ModPath>; 8]> =
+                    smallvec::smallvec![None; nscopes];
+                scopes[0] = Some(fresh_block(scope));
+                fn resolve_scope(
+                    idx: usize,
+                    parents: &[u32],
+                    scopes: &mut [Option<ModPath>],
+                ) -> ModPath {
+                    if let Some(s) = &scopes[idx] {
+                        return s.clone();
+                    }
+                    let parent = parents[idx] as usize;
+                    let p = if parent == idx {
+                        scopes[0].clone().expect("root scope")
+                    } else {
+                        resolve_scope(parent, parents, scopes)
+                    };
+                    let s = fresh_block(&p);
+                    scopes[idx] = Some(s.clone());
+                    s
+                }
+                for s in 1..nscopes {
+                    resolve_scope(s, &m.scopes, &mut scopes);
+                }
+                for step in m.steps.iter() {
+                    let step_scope =
+                        scopes[step.scope as usize].as_ref().expect("step scope");
+                    for item in step.items.iter() {
+                        match &item.kind {
+                            ExprKind::Bind(b) => {
+                                if b.kind.is_rec() {
+                                    self.bind_pattern(step_scope, &b.pattern);
+                                    self.expr(step_scope, &b.value);
+                                } else {
+                                    self.expr(step_scope, &b.value);
+                                    self.bind_pattern(step_scope, &b.pattern);
+                                }
+                            }
+                            _ => self.expr(step_scope, item),
+                        }
+                    }
+                }
+            }
+            ExprKind::Trait(t) => {
+                let tpath = ModPath(scope.append(&t.name));
+                self.env.lexical.modules.insert_cow(tpath.clone());
+                for m in t.methods.iter() {
+                    self.bind_local(&tpath, &m.name);
+                }
+                self.walk_trait_defaults(scope, t);
+            }
+            ExprKind::Impl(im) => {
+                let iscope = fresh_block(scope);
+                self.walk_block_at(&iscope, &im.methods, true, None, None);
+            }
+            ExprKind::Module { name, value } => match &**value {
+                ModuleKind::Resolved { exprs, sig: None, .. } => {
+                    let mod_scope = ModPath(scope.append(name));
+                    self.env.lexical.modules.insert_cow(mod_scope.clone());
+                    self.walk_block_at(&mod_scope, exprs, true, None, None);
+                }
+                ModuleKind::Resolved { exprs, sig: Some(sig), .. } => {
+                    self.walk_static_mod_with_sig(scope, name, sig, exprs);
+                }
+                ModuleKind::Dynamic { sig, source } => {
+                    self.expr(scope, source);
+                    let mod_scope = ModPath(scope.append(name));
+                    self.bind_sig_for_names(&mod_scope, sig);
+                    for si in sig.items.iter() {
+                        if let SigKind::Trait(t) = &si.kind {
+                            self.walk_trait_defaults(&mod_scope, t);
+                        }
+                    }
+                }
+                ModuleKind::Unresolved { .. } => (),
+            },
+            _ => e.for_each_child(&mut |c| self.expr(scope, c)),
         })
     }
 }

@@ -87,12 +87,17 @@ pub(in crate::node) fn open_outer_capture(
     let depth = around.depth();
     let mut candidates: SmallVec<[(BindId, CompactString, Type); 4]> = SmallVec::new();
     let mut written_hit: Option<(BindId, CompactString)> = None;
+    let replace = matches!(
+        &def.origin,
+        DefOrigin::Source { flags, .. } if flags.contains(CFlag::ReplaceImports)
+    );
     ctx.with_restored(def.env.clone(), |ctx| {
         let ids = crate::node::writes::free_binds(
             &ctx.env,
             &def.scope.lexical,
             &def.argspec,
             body,
+            replace,
         );
         for id in ids.iter().copied() {
             if !own_ids.contains(&id)

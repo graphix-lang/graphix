@@ -464,9 +464,9 @@ pub(crate) fn compile_block_children<'a>(
             if matches!(e.kind, ExprKind::Catch(_)) {
                 catches.push(i);
             }
-            let declares_scope =
-                module::declares_module(e) || matches!(e.kind, ExprKind::Trait(_));
-            if brings && declares_scope {
+            let declares_mod = module::declares_module(e);
+            let declares_trait = matches!(e.kind, ExprKind::Trait(_));
+            if brings && declares_mod {
                 ctx.env.settle_statement(list, i)
             }
             match types.next_if(|(at, _)| *at == i) {
@@ -477,7 +477,10 @@ pub(crate) fn compile_block_children<'a>(
                     let (node, next) = statement(ctx, &scope, i, e, use_installed)?;
                     scope = next;
                     children.push(node);
-                    if declares_scope {
+                    if brings && declares_trait {
+                        ctx.env.settle_statement(list, i)
+                    }
+                    if declares_mod || declares_trait {
                         waiting_uses.retry(ctx, flags, &scope, i + 1)?;
                     }
                 }
@@ -672,7 +675,16 @@ pub(crate) fn compile_statement(
         }
         ExprKind::Trait(t) => {
             let spec = ctx.shared_spec(e.clone());
-            traits::Trait::compile(ctx, flags, spec, scope, t, top_id)
+            if matches!(at, StmtAt::TopLevel) {
+                let mut later = env::Unsettled::default();
+                later.traits.push((0, t.name.as_str().into()));
+                let reopened = ctx.env.open_list(&scope.lexical, later);
+                let res = traits::Trait::compile(ctx, flags, spec, scope, t, top_id);
+                ctx.env.close_list(&scope.lexical, reopened);
+                res
+            } else {
+                traits::Trait::compile(ctx, flags, spec, scope, t, top_id)
+            }
         }
         ExprKind::Impl(im) => {
             let spec = ctx.shared_spec(e.clone());
