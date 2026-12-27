@@ -1,0 +1,12 @@
+// A dynamic module whose sig declares a trait and imports a method of it passes the check and never loads.
+// Command: graphix --no-cache sig-trait-use-load-fails.gx
+// Expected: "i1", as without the sig's `use` (call `Disp::show`), or with the `use` in the source.
+// Observed on head and base: the status is an error, "Disp is already defined as a module in scope kd".
+// New reach on head: `trait Display { .. }; use Display::show` in a sig was refused by the check on base
+//   (it took core's Display); head accepts it and it fails here at the load.
+let st = mod kd dynamic {
+  sig { use core; trait Disp { val show: fn(self) -> string }; use Disp::show; impl Disp for i64; val h: fn(x: i64) -> string };
+  source "impl Disp for i64 { let show = |x| \"i\[x\]\" }; let h = |x| show(x)"
+};
+println(select st { error as e => "[e]", null as _ => kd::h(1) });
+sys::exit(sys::time::after_idle(duration:300.ms, 0))

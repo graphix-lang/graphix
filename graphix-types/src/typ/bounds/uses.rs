@@ -968,6 +968,18 @@ impl Solving {
         fields: &[(ArcStr, Type)],
         out: &Type,
     ) -> Result<bool> {
+        // CR claude for claude: [bug/high] A struct update over a declared union of
+        // five or more records is refused: with `Msg` five records `{k: tag, v: T, n:
+        // i64}`, `|m: Msg| -> Msg {m with n: m.n + 1}` fails, since the results are
+        // joined into one record with `v: [i64, f64, bool, null, string]`. Four records
+        // pass. `s <- t ~ {s with n: 1}`, `array::map` over `Array<Msg>` and a select
+        // on the result fail too. b30e3195f accepts them all, and the skill says an
+        // update applies "in every member". The limit is my advice in t-bounds-mod-01,
+        // and it was wrong as I put it: members a written type lists can't multiply,
+        // only records that keep arriving at an open operand can. Don't count the
+        // members that arrive together from one decided union. probe:
+        // design/review-2026-12-26/repro/rev1227-24-update-over-union-of-five.gx
+        // (rev1227-24)
         const WITH_COLLAPSE_THRESHOLD: usize = 4;
 
         if let Some((n, _)) =

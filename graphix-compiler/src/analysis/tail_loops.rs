@@ -235,6 +235,18 @@ fn walked_call<'a>(
     found
 }
 
+// CR claude for claude: [bug/high] A `#[pure]` function or an `Eq`/`Ord`/`Display` impl
+// that the build accepted is refused by the next one. A passed `Pure` assertion stays
+// in `def_assertions`, and a later build has no instance of the definition in its
+// graph, so it judges it again by `def_facts`, a guess that counts any call it can't
+// trace as impure. After `impl Eq for R { let eq = |a, b| array::sum([a.0, 1]) == .. }`
+// every REPL line is refused, `1 + 1` included; a program with such an impl can't load
+// a dynamic module; a package that has one is refused at the statement after its `mod`;
+// and with --no-fusion a right program prints a false error. b30e3195f refused the impl
+// itself, once. Record on the assertion that it passed, and judge again only a
+// definition that is new or was reloaded. Fix it with (rev1227-08): both are about
+// which facts may be trusted. probe:
+// design/review-2026-12-26/repro/rev1227-07-later-build-refuses-pure.sh (rev1227-07)
 /// Check every pending assertion whose definition this analysis
 /// reached, retiring a passed `#[async]`, which no later instance undoes.
 /// A passed `#[tail_recursive]` is `due`, and stays as the loops the

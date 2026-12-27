@@ -1,0 +1,21 @@
+// title: the second run of a step hangs when its callee maps a list that arrived late with a callback that ignores its element
+// command: graphix --no-cache rev1227-29-second-run-hangs-collection.gx ; graphix --no-cache --no-fusion rev1227-29-second-run-hangs-collection.gx
+// `fetch` is an async call; `save` is another, over the rows built from its reply.
+// expected: a, b and c answer in all three runs: (1, 2) (2, 2) (3, 2)
+// observed on 02006be5a: --no-fusion: a, b and c answer in the first run only, then the seq waits forever.
+//   fused: b answers in all three (its callback fuses), a and c in the first only: the engines disagree on b
+// observed on b30e3195f: all three answer in every run, in both modes
+let mut step = 0;
+step <- select step { n if n < 70 => n + 1, _ => never() };
+let go = select step { 3 => 1, 23 => 2, 43 => 3, _ => never() };
+let fetch = |x: i64| -> Array<string> { let mut a = never(); a <- ["row [x]", "row [x + 1]"]; a };
+let save = |x: Array<Any>| -> i64 { let mut a = never(); a <- array::len(x); a };
+let name = "none";
+let a = |x: i64| select fetch(x) { rows => save(array::map(rows, |_| {name: &name, on: false})) };
+let b = |x: i64| select fetch(x) { rows => save(array::map(rows, |_| false)) };
+let c = |x: i64| select fetch(x) { rows => { let n = array::fold(rows, 0, |n, _| { let mut one = 1; n + one }); save([n, n]) } };
+let p = |n: string, v: Any| println(v ~ "[n] [v]");
+p("a", seq go { let r = a(go); (go, r) });
+p("b", seq go { let r = b(go); (go, r) });
+p("c", seq go { let r = c(go); (go, r) });
+sys::exit(select step { 70 => 0, _ => never() })

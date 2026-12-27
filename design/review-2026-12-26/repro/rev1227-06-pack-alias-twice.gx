@@ -1,0 +1,13 @@
+// Title: an alias applied to itself hides an abstract type from PackData
+// Command: $GRAPHIX --no-cache d96-alias-twice.gx   (and with --no-fusion)
+// Expected: refused, as with one Same<..> (head refuses that one: "share the abstract tag Id")
+// Head and base, both engines: accepted; wrote user read order
+type Id<'a> = Abstract<i64>;
+impl<'a> Cast for Id<'a> {};
+type Same<'x> = 'x;
+let u: Id<`User> = Id(1);
+let v: [Same<Same<Id<`User>>>, Id<`Order>] = u;
+let b: [Same<Same<Id<`User>>>, Id<`Order>] = pack::read(pack::write_bytes(v)$)$;
+let kind = |x: [Id<`User>, Id<`Order>]| select x { Id<`User> as _ => "user", Id<`Order> as _ => "order" };
+sys::exit(sys::time::after_idle(duration:200.ms, 0));
+println("wrote [kind(v)] read [kind(b)]")

@@ -1125,6 +1125,22 @@ impl Update for Select {
                         let ran = guard_ran.get(i);
                         guard_ran.set(i);
                         let guard_reentry = guard_entered.replace(i);
+                        // CR claude for claude: [bug/high] The second run of a `seq`
+                        // step also hangs when the function it calls has a `queuefn`
+                        // whose callback makes a call on a captured argument in a guard
+                        // or an arm: `queuefn(#clock: done, |y| { done <- y ~ y; select
+                        // y { n if slow(x) > 0 => n, _ => 0 } })`. b30e3195f answers
+                        // every run for a guard, and gives the first run's answer again
+                        // for an arm, which was D94's item 2. In the first run the
+                        // callback is built when the queue releases the call, so
+                        // everything it reads fires. In the second it already exists
+                        // and `x` has already fired: the guard or arm is cleared as a
+                        // rebirth and nothing makes the call. By D94 1(a) the first
+                        // release in each run should be a birth, as it is in the first
+                        // run. The cause is from reading; I have not tried a fix.
+                        // probe:
+                        // design/review-2026-12-26/repro/rev1227-30-second-run-hangs-queuefn.gx
+                        // (rev1227-30)
                         let guard_reborn = guard_owes_rebirth.take(i);
                         let held = ran && steady;
                         let saved = pat.bind_tentative(ctx, v, arg_prod, held);

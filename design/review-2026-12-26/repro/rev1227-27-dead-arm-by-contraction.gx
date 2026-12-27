@@ -1,0 +1,11 @@
+// title: a dead arm over an unannotated parameter is refused only where the contraction happened to move the bound onto the scrutinee
+// command:  graphix --check dead-arm-by-contraction.gx; echo $?
+// expected: one rule. `x` is a Number in f and in g, so either both `null` arms are dead or neither is.
+// head:     exit 1 for f ("pattern null will never match", 9:30). Delete f and g alone is accepted.
+// base:     exit 0, both accepted. A program base accepts is now refused: correct by the rule
+//           "an arm nothing reaches is refused, over an undecided parameter too", but not by intent.
+let dbl = |x| x + x;
+let dbd = 'a: Number + Singleton |x: 'a| -> 'a x + x;
+let f = |x| { let a = select x { null as _ => 0, v => 1 }; let d = dbl(x); a };
+let g = |x| { let a = select x { null as _ => 0, v => 1 }; let d = dbd(x); a };
+(f(1), g(1))

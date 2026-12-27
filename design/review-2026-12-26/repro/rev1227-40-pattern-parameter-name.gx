@@ -1,0 +1,6 @@
+// Title: a #[native] refusal names the compiler's own slot `#arg0` where the program wrote a pattern
+// command: graphix --no-cache --expand rev1227-40-pattern-parameter-name.gx
+// expected: the parameter named as written, {a, b}; observed on 02006be5a: `#arg0`
+let f = |{a, b}: {a: Any, b: i64}, x: i64| -> i64 b + x;
+let v: {a: Any, b: i64} = {a: 1, b: 2};
+#[native] f(v, 2)

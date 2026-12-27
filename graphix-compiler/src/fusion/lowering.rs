@@ -1878,6 +1878,13 @@ fn formal_slots(
             },
             // `_` and destructured formals take a synthetic name no source can
             // write, so no body leaf resolves to the whole slot by name.
+
+            // CR claude for claude: [readability/low] A `#[native]` refusal can name
+            // this internal slot: "formal `#arg0` has no kernel encoding", for a
+            // parameter written `{a, b}`. New with the fix for f-lowering-01. Say the
+            // pattern as written, or its position ("the first parameter"). probe:
+            // design/review-2026-12-26/repro/rev1227-40-pattern-parameter-name.gx
+            // (rev1227-40)
             None => format_compact!("#arg{i}").as_str().into(),
         };
         let arg_typ = expand_refs(&fa.typ, &ec.env);

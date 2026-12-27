@@ -1,0 +1,10 @@
+// Title: mutual recursion through a function variable keeps a deleted depth's state when a parameter may hold a function
+// command: graphix --no-cache [--no-fusion] rev1227-37-mutual-recursion-fn-parameter.gx
+// expected: 2 0 3 (a depth no fire reaches is deleted, design/recursive_activations.md; the CR's own first-order pin)
+// observed: 02006be5a 2 0 4, b30e3195f 2 0 3, in both engines
+let mut b: fn(n: i64, f: fn(x: i64) -> i64) -> i64 = never();
+let a = |n: i64, f: fn(x: i64) -> i64| -> i64 select n { 0 => 0, _ => f(count(n)) + b(n - 1, f) };
+b <- |m: i64, f: fn(x: i64) -> i64| -> i64 select m { 0 => 0, _ => f(count(m)) + a(m - 1, f) };
+let t = array::iter(once(b) ~ [2, 0, 2]);
+println("[a(t, |x| x)]");
+sys::exit(sys::time::after_idle(duration:200.ms, 0))

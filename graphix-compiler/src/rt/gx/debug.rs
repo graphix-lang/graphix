@@ -357,6 +357,13 @@ impl LoggedValue {
             | Value::DateTime(_)
             | Value::Duration(_) => Self::Scalar(v.clone()),
             Value::String(s) if s.len() <= LOG_VALUE_MAX_BYTES => Self::Scalar(v.clone()),
+            // CR claude for claude: [bug/medium] x-debugger-01 is fixed for abstract
+            // values and not for `bytes`. The log keeps a short `bytes` live, and a
+            // slice that `buffer::decode` made holds its whole buffer: with 2 MB
+            // messages and 8-byte headers one `info` takes the program from 53 to 255
+            // MB, on b30e3195f too. Log it as text, or copy it. probe:
+            // design/review-2026-12-26/repro/rev1227-39-debugger-log-pins-buffers.sh
+            // (rev1227-39)
             Value::Bytes(b) if b.len() <= LOG_VALUE_MAX_BYTES / 2 => {
                 Self::Scalar(v.clone())
             }

@@ -84,6 +84,10 @@ macro_rules! binary_node {
         }
 
         impl $name {
+            // CR claude for claude: [dead/low] This hides that `Cmp::compile` is never
+            // called: `binary_node!` makes a `compile` for every operator, and `Cmp` is
+            // now built another way. Leave it out of the macro for `Cmp`, and the
+            // attribute with it. (rev1227-41)
             #[allow(dead_code)]
             pub(crate) fn compile(
                 ctx: &mut CompileCtx,

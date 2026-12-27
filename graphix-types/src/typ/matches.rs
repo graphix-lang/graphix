@@ -507,6 +507,20 @@ impl Type {
             (
                 Type::Abstract { id: id0, params: p0 },
                 Type::Abstract { id: id1, params: p1 },
+                // CR claude for claude: [bug/high] t-narrow-a-01 is fixed in the check and
+                // not in the native code. `could_pass` is asked whether a value of one type
+                // can pass the run-time test for another, and here it compares parameters
+                // without the D50 rule that an undecided value (`W<_>`) passes the test for
+                // `W<i64>`. So a fused select drops an arm the check now says is live, or
+                // reads a part at the wrong type: `select x { (W<i64>, _) as (_, n) => n, _
+                // => 0 }` gives 0.0 fused and 5 with --no-fusion. The fault is older; the
+                // check used to refuse some of the programs that reach it. Trial
+                // (rev1227-trial-fixes.diff): a parameter also passes when
+                // `Type::abstract_bottom_below(env, id0, i, &Type::Bottom)`. Both engines
+                // then agree on the repro, 13,834 saved programs keep their verdicts, and
+                // the type tests and the language tests pass in all four modes. probe:
+                // design/review-2026-12-26/repro/rev1227-03-fused-select-bottom-param.gx
+                // (rev1227-03)
             ) if hist.pass => {
                 if id0 != id1 {
                     return Ok(false);

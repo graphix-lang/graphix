@@ -1,0 +1,9 @@
+// An alias applied to an alias is refused where the parameter's union holds a constructor application.
+// Run: graphix --check <this file>
+// Expected: accepted, as with `v: [L<i64>, null]` or `v: Option<Array<i64>>` (the second once rev1227-15 is fixed).
+// Observed on 02006be5a: "type mismatch [null, 'c: unbound within Collection<..>] does not contain Option<L<i64>>".
+// Observed on b30e3195f: accepted.
+type L<'a> = Array<'a>;
+let f = 'c: Collection, 'e: Any |x: ['c<'e>, null]| 1;
+let v: Option<L<i64>> = never();
+f(v)

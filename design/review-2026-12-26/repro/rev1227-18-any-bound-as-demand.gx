@@ -1,0 +1,14 @@
+// The bound written for a called function's variable is taken as the type asked of a
+// typed read, so a read beside a sibling argument is made at the bound.
+//
+// Run:      graphix --check any-bound-as-demand.gx
+// Expected: accepted at the sibling's type, or refused with "annotate where its result
+//           goes" as `|x: ['a, null], y: 'a|` without `'a: Any` is on both binaries
+//           (`Any` is the bound of a bare 'a, so writing it should change nothing)
+// Head:     refused, "Any must be NoError here", which names no annotation
+//           (with `'a: Number` and a number it passes and r is a Number, not an i64)
+// Base:     accepted, and prints "b"
+let f = 'a: Any |x: ['a, null], y: 'a| -> 'a y;
+let r = f("a", str::parse("\"b\"")$);
+println("[r]");
+sys::exit(sys::time::timer(duration:200.ms, false) ~ 0)

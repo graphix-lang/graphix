@@ -1,0 +1,13 @@
+// Title: which of several refused types the capture check names differs from run to run
+// Command: for i in 1..12: graphix --check <this file>
+// Expected: the same message each run (the first in the program's text, P).
+// Observed on head: P 3 times, Q 6, R 3. Observed on base: accepted.
+type P = Abstract<i64>;
+type Q = Abstract<i64>;
+type R = Abstract<i64>;
+let r = (P(1), Q(1), R(1)) == (P(2), Q(2), R(2));
+let sp = 10; let sq = 20; let sr = 30;
+impl Eq for P { let eq = |x, y| x.0 % sp == y.0 % sp };
+impl Eq for Q { let eq = |x, y| x.0 % sq == y.0 % sq };
+impl Eq for R { let eq = |x, y| x.0 % sr == y.0 % sr };
+r

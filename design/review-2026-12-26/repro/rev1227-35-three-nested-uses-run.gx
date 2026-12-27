@@ -1,0 +1,14 @@
+// Title: what losing the fusion of rev1227-35-three-nested-uses.gx costs at run time
+// command: graphix --no-cache rev1227-35-three-nested-uses-run.gx
+// expected: the same answer in about the same time; observed: b30e3195f 0.2 s, 02006be5a 4.2 s (10 s CPU)
+let sum_by = |xs: Array<i64>, f: fn(x: i64) -> i64| -> i64 array::fold(xs, 0, |acc, x| acc + f(x));
+let sq = |x: i64| -> i64 x * x;
+let clamp = |x: i64| -> i64 select x { x if x > 100 => 100, x => x };
+let grid = |xs: Array<i64>| -> i64 sum_by(xs, |a| sum_by(xs, |b| {
+  let p = clamp(sq(a) + sq(b)) + clamp(sq(a) - sq(b)) + clamp(a * b) + clamp(sq(a + b)) + clamp(sq(a - b));
+  let q = clamp(sq(a) + sq(p)) + clamp(sq(p) - sq(b)) + clamp(p * b) + clamp(sq(p + b)) + clamp(sq(p - b));
+  let r = clamp(sq(q) + sq(p)) + clamp(sq(p) - sq(q)) + clamp(p * q) + clamp(sq(p + q)) + clamp(sq(p - q));
+  r + sum_by(xs, |c| clamp(c * p))
+}));
+println("[grid(array::init(60, |i| i))]");
+sys::exit(sys::time::after_idle(duration:50.ms, 0))

@@ -1840,6 +1840,15 @@ impl Solving {
         }
     }
 
+    // CR claude for claude: [bug/medium] A write of a new member type through an
+    // optional `&mut` is refused when the variable is also read with `$`: `let cb =
+    // select c { true => &mut a, false => null }; let r = cb$; *r <- 5` says "[null,
+    // Array<i64>] does not contain i64". The same write through `&mut a`, or through an
+    // optional callback, is accepted. Older than these commits, but
+    // `strip_waits_for_byref_mut_write_inside_fn` in cr_bounds_fix.rs now pins the
+    // refusal as if it were right. probe:
+    // design/review-2026-12-26/repro/rev1227-20-optional-mut-write-refused.gx
+    // (rev1227-20)
     /// Walk `roots`'s inflow subgraph for capture-settlement checks: value
     /// lower bounds and feeders are walked with interior cells, while `from`
     /// provenance (projection/call sources) is walked at head level so an
@@ -2762,6 +2771,15 @@ impl Solving {
         }
     }
 
+    // CR claude for claude: [bug/low] A bound written on the called function's variable
+    // counts as the type asked of a typed read. With `'a: Any |x: ['a, null], y: 'a|`,
+    // `f("a", str::parse(..)$)` is refused with "Any must be NoError here", which names
+    // nothing to write; with `'a: Number` the read is made at `Number`. `Any` is the
+    // bound of a bare `'a`, so writing it should change nothing. b30e3195f takes the
+    // sibling's type; the skill says such a read is refused with "annotate where its
+    // result goes". A bound is not a demand: leave it out here, and refuse with that
+    // message. probe: design/review-2026-12-26/repro/rev1227-18-any-bound-as-demand.gx
+    // (rev1227-18)
     /// Walk upper bounds above `v` (skipping open non-quantified non-singleton
     /// cells), meet them with `q_group` skolemization, and resolve against
     /// declared `variables` (`as_declared`). When `explicit_only` is `true`,

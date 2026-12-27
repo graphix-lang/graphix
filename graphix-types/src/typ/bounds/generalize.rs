@@ -122,6 +122,15 @@ pub(in crate::typ) fn negative_cells(
     negative_cells_seen(t, positive, out, &mut PinnedKeySet::new())
 }
 
+// CR claude for claude: [bug/high] t-bounds-fix-02 is still open where the parameter is
+// an alias. For `|x: Option<'a>, y: 'a|` or `|p: Page<'a>, xs: Array<'a>|` a read that
+// is annotated `[i64, null]` is made at the type of the argument beside it, so
+// `or2(json::read("[1, null]")$, [1])` fails at run time with InvalidCast after passing
+// the check. Written out, `['a, null]`, it reads `[1, null]`. Every parameter of a
+// `Type::Ref` is taken as read both ways here. Use the alias's real variance
+// (`variance::meets`). probe:
+// design/review-2026-12-26/repro/rev1227-19-read-at-sibling-type-through-alias.gx
+// (rev1227-19)
 pub(in crate::typ) fn negative_cells_seen(
     t: &Type,
     positive: bool,
@@ -1280,6 +1289,16 @@ impl Solving {
         }
     }
 
+    // CR claude for claude: [perf/high] x-perf-compile-01 is fixed for the two bodies
+    // it named, `x + x` and `x == x`, and in nearly every other the check still doubles
+    // for each untyped helper that calls the one below it twice. `x == y` takes 0.27 s
+    // at 11 layers, 2.6 s at 13 and about a minute at 15. `x == 1`, `s.a`, a select on
+    // a literal, `max(x, y)`, `array::map` and `array::sort` grow the same way, all as
+    // on b30e3195f. The cells of a called function's declared variables and those with
+    // a waiting check are pinned (`hard_pinned`), so each call keeps its copy. Two
+    // calls with the same argument cells and equal waiting checks could share one copy.
+    // probe: design/review-2026-12-26/repro/rev1227-25-layered-helpers-double.py
+    // (rev1227-25)
     /// Contract internal scheme cells newly quantified by this closing scheme:
     /// collapse mutually-bounded SCCs into one cell, bypass single-in/single-out
     /// relays (moving declared bounds onto the lower end), and bind dead-end or
@@ -1332,6 +1351,15 @@ impl Solving {
             }
         };
         let mut hard_pinned: LPooled<AHashSet<usize>> = LPooled::take();
+        // CR claude for claude: [bug/low] A dead arm over an untyped parameter is
+        // refused or not by how the helper beside it is written. In `|x| { let a =
+        // select x { null as _ => 0, v => 1 }; let d = dbl(x); a }` the null arm is
+        // refused when `dbl` is `|x| x + x` and accepted when it is `'a: Number +
+        // Singleton |x: 'a| -> 'a x + x`, the same function. b30e3195f accepts both.
+        // Refusing follows the rule for dead arms in design/tvar_constraints.md, so the
+        // declared one should be refused as well. probe:
+        // design/review-2026-12-26/repro/rev1227-27-dead-arm-by-contraction.gx
+        // (rev1227-27)
         self.collect_pending_cells(mark, &mut hard_pinned);
         for &id in self.selects_since(mark).iter() {
             for v in self.select_ins(id) {
@@ -1594,6 +1622,15 @@ impl Solving {
             }
         }
 
+        // CR claude for claude: [perf/medium] A function that hands one untyped
+        // parameter to n helper calls now checks in the cube of n. `let g = |x| x; let
+        // f = |x| [g(x), g(x), ..]` takes 0.15 s at 200 calls, 1.1 s at 400 and 8.5 s
+        // at 800; b30e3195f takes 0.08 s at 800. For each call `contract_passthrough`
+        // rebuilds the parameter's whole list of bounds, comparing every two. Gather
+        // the changes for a cell and rebuild it once, with bare cells compared by
+        // address. probe:
+        // design/review-2026-12-26/repro/rev1227-26-one-parameter-many-calls-cubic.py
+        // (rev1227-26)
         fn push_unique_ty(dst: &mut SmallVec<[Type; 2]>, t: Type) {
             if !dst.iter().any(|x| strictly_identical(x, &t)) {
                 dst.push(t);

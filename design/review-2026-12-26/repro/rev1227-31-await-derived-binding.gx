@@ -1,0 +1,22 @@
+// title: `await` of a `let` or a parameter that carries the stream takes the previous reply, in a function a step calls
+// command: graphix --no-cache rev1227-31-await-derived-binding.gx   (same with --no-fusion)
+// expected: named, let, param, through: each (1, 10) (2, 20) (3, 30)
+// observed on 02006be5a: named is right; let, param and through are one reply behind: (1, 0) (2, 10) (3, 20)
+// observed on b30e3195f: all four one reply behind
+let mut step = 0;
+step <- select step { n if n < 40 => n + 1, _ => never() };
+let go = select step { 3 => 1, 15 => 2, 27 => 3, _ => never() };
+let p = |n: string, v: Any| println(v ~ "[n] [v]");
+{ let mut req = 0; let mut wire = 0; wire <- req; let rep = wire * 10;
+  let ask = |n: i64| seq n { req <- n; let r = await(rep); r };
+  p("named", seq go { let x = ask(go); (go, x) }) };
+{ let mut req = 0; let mut wire = 0; wire <- req; let rep = wire * 10;
+  let ask = |n: i64| { let y = rep; seq n { req <- n; let r = await(y); r } };
+  p("let", seq go { let x = ask(go); (go, x) }) };
+{ let mut req = 0; let mut wire = 0; wire <- req; let rep = wire * 10;
+  let ask = |n: i64, replies: i64| seq n { req <- n; let r = await(replies); r };
+  p("param", seq go { let x = ask(go, live(rep)); (go, x) }) };
+{ let mut req = 0; let mut wire = 0; wire <- req; let rep = wire * 10;
+  let ask = |n: i64| { let good = filter(rep, |v| v >= 0); seq n { req <- n; let r = await(good); r } };
+  p("through", seq go { let x = ask(go); (go, x) }) };
+sys::exit(select step { 40 => 0, _ => never() })

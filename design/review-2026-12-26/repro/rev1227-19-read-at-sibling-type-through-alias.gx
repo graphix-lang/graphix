@@ -1,0 +1,18 @@
+// t-bounds-fix-02 left over: where the called function's parameter is an alias
+// (`Option<'a>`, a struct typedef), an annotated read is still made at the type of the
+// argument beside it. `|x: ['a, null], y: 'a|` reads [1, null] on head.
+//
+// Run:      graphix --no-cache read-at-sibling-type-through-alias.gx
+// Expected: [1, null] then [1, 1, null]
+// Head:     neither; "ignored error .. `InvalidCast("[1]: can't cast null to i64 ..")"
+//           and `InvalidCast("items[1]: can't cast null to i64 ..")
+// Base:     the same as head
+let or2 = |x: Option<'a>, y: 'a| -> 'a select x { null as _ => y, v => v };
+let r: Array<[i64, null]> = or2(json::read(r"[1, null]")$, [1]);
+println("[r]");
+
+type Page<'a> = {items: Array<'a>, next: [string, null]};
+let add = |p: Page<'a>, xs: Array<'a>| -> Array<'a> array::concat(xs, p.items);
+let q: Array<[i64, null]> = add(json::read(r#"{"items": [1, null], "next": null}"#)$, [1]);
+println("[q]");
+sys::exit(sys::time::timer(duration:300.ms, false) ~ 0)

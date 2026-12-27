@@ -1,0 +1,31 @@
+// title: the second run of a step hangs when its callee's queuefn callback calls on a captured argument
+// command: graphix --no-cache rev1227-30-second-run-hangs-queuefn.gx   (same with --no-fusion)
+// `load(base, id)` queues a request; the callback answers it with an async call that also reads `base`.
+// expected: each of a, b, c answers in all three runs
+//   a (1, 10) (2, 10) (3, 10)   b (1, 1) (2, 2) (3, 3)   c (1, 1) (2, 2) (3, 3)
+// observed on 02006be5a: a, b and c answer in the first run only; the seq then waits forever
+// observed on b30e3195f: a and b as expected; c (1, 1) (2, 1) (3, 1), run 1's answer kept (D94 item 2)
+let mut step = 0;
+step <- select step { n if n < 70 => n + 1, _ => never() };
+let go = select step { 3 => 1, 23 => 2, 43 => 3, _ => never() };
+let slow = |x: i64| { let mut a = never(); a <- x; a };
+let a = |x: i64| {
+    let mut done = 0;
+    let get = queuefn(#clock: done, |y: i64| { done <- y ~ y; select y { n if slow(x) > 0 => 10, _ => 0 } });
+    get(x)
+};
+let b = |x: i64| {
+    let mut done = 0;
+    let get = queuefn(#clock: done, |y: i64| { done <- y ~ y; select y { n if slow(x) > 0 => n, _ => 0 } });
+    get(x)
+};
+let c = |x: i64| {
+    let mut done = 0;
+    let get = queuefn(#clock: done, |y: i64| { done <- y ~ y; select y { 0 => 0, _ => slow(x) } });
+    get(x)
+};
+let p = |n: string, v: Any| println(v ~ "[n] [v]");
+p("a", seq go { let r = a(go); (go, r) });
+p("b", seq go { let r = b(go); (go, r) });
+p("c", seq go { let r = c(go); (go, r) });
+sys::exit(select step { 70 => 0, _ => never() })

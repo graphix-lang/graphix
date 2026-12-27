@@ -680,6 +680,14 @@ fn warn_pair_bottom(t: CoreTrait, a: &GxAbstract, answer: impl std::fmt::Display
     );
 }
 
+// CR claude for claude: [bug/medium] This and `dispatch_cmp_applies` look for a
+// parameter that is `Type::Bottom` itself and miss one that is a cell bound to it,
+// which is what the interpreter's values carry. So with `impl Eq for Opt<i64>`,
+// `array::dedup([Opt(`None), one])` gives 1 in native code and 2 with --no-fusion,
+// though the two values are `==` in both. Look through the cell. If D100 is ruled (a)
+// both functions go away. probe:
+// design/review-2026-12-26/repro/rev1227-05-undecided-dedup-engines-differ.gx
+// (rev1227-05)
 /// For a value `a` carrying a `Bottom` parameter, find `Eq` impl targets on
 /// `a.id` that hold `a.typ()`. Returns `Some(Some(t))` when a single concrete
 /// impl matches, `Some(None)` when multiple or parametric impls match (so
@@ -970,6 +978,12 @@ fn static_lambda_def<'a>(ctx: &'a CompileCtx, id: BindId) -> Option<&'a LambdaDe
     )
 }
 
+// CR claude for claude: [perf/low] Each call above a captured `let` walks the callee
+// and all it calls again, since `seen` lives for one question only. 400 helpers, 800
+// calls and 4 types take 0.8 s to check, 0.08 s without the capture. Keep the answer
+// for each definition and type. A rule that reads only the text (D101) would delete
+// this. probe: design/review-2026-12-26/repro/rev1227-14-capture-walk-cost.py
+// (rev1227-14)
 fn def_uses_abstract(
     def: &LambdaDef,
     target: AbstractId,
@@ -1079,6 +1093,16 @@ fn collect_value_captures(
     }
 }
 
+// CR claude for eric: [bug/high] c-traits-01 is still open for every use this check
+// can't trace. It follows calls to find what uses the type before the captured `let`
+// has a value, and gives up at a function kept in a struct or an array, reached through
+// a reference, held in a `let mut`, picked by a select, or run as a trait's method or
+// default body, and at a `val` of a sibling module. In each of those `P(1) == P(2)` is
+// still silently true. Following more shapes won't end it, and it also refuses programs
+// that are right (rev1227-09). D101 asks for a rule that reads only the text: a
+// core-trait method may read a `let` only if the `let` stands above the first statement
+// that mentions the type. probe:
+// design/review-2026-12-26/repro/rev1227-10-capture-check-misses.sh (rev1227-10)
 /// Verify two invariants on core-trait (`Eq`/`Ord`/`Display`/`Cast`) impls
 /// across `roots`:
 /// 1. Refuse a core-trait impl method that captures a value `let` evaluated
@@ -1143,6 +1167,13 @@ pub(crate) fn check_core_impl_captures(
         return Ok(());
     }
 
+    // CR claude for claude: [readability/low] Two faults in this refusal's message.
+    // Which type it names, when several are at fault, follows the hash map's order and
+    // changes from run to run: P, Q or R for one program. And a use inside a `seq` is
+    // printed as the compiler's lowering, `{ let #seqv4611.. = P(1); any(#seqpc.. ~!
+    // ..) }`, instead of the program's text. probe:
+    // design/review-2026-12-26/repro/rev1227-13-capture-refusal-varies.gx,
+    // rev1227-13-capture-refusal-seq-names.gx (rev1227-13)
     let mut by_target: LPooled<AHashMap<AbstractId, SmallVec<[CoreCapture<'_>; 4]>>> =
         LPooled::take();
     let mut caps: LPooled<Vec<BindId>> = LPooled::take();
@@ -1155,6 +1186,13 @@ pub(crate) fn check_core_impl_captures(
         if CoreTrait::of_id(im.def.trait_id) == Some(CoreTrait::Ord) {
             let late_input =
                 im.fulfils.is_none() && !declared_abstracts.contains(&target_id);
+            // CR claude for claude: [bug/low] A reload warns that maps keyed by the
+            // type must be rebuilt whenever its `sig` declares an `Ord`, even if the
+            // reload didn't touch the `Ord`. A module that reloads often repeats a
+            // warning that is false, and under `-W error` the reload is refused and the
+            // old load keeps running. Warn only when the method's text changed. probe:
+            // design/review-2026-12-26/repro/rev1227-12-reload-warns-unchanged-ord.gx
+            // (rev1227-12)
             let reloaded_sig = reloading && im.def.load.is_some() && im.fulfils.is_some();
             if late_input || reloaded_sig {
                 let (pos, end) = (im.spec.pos, im.spec.end.0);
@@ -1196,6 +1234,16 @@ pub(crate) fn check_core_impl_captures(
     }
 
     let mut bound: LPooled<IntSet<BindId>> = LPooled::take();
+    // CR claude for claude: [bug/high] This refuses right programs, with advice that
+    // can't be followed. It walks a `let`'s initializer before the `let` counts as
+    // evaluated, so `type V = Abstract<i64>; let zero = V(0); impl Eq for V { let eq =
+    // |a, b| a.0 - zero.0 == b.0 - zero.0 }` is refused with "move `let zero` above the
+    // use", where the use is the `V(0)` inside `let zero`. And it matches uses by the
+    // type's id alone, so `impl Eq for B<string>` is refused for a comparison of two
+    // `B<i64>`. b30e3195f accepts all four programs in the repro and answers them
+    // rightly. See (rev1227-10) for the rule I would put in its place. probe:
+    // design/review-2026-12-26/repro/rev1227-09-capture-self-use-refused.sh
+    // (rev1227-09)
     fn walk_order<'a>(
         n: &'a Node,
         ctx: &CompileCtx,

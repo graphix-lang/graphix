@@ -1,0 +1,17 @@
+// title: a struct update over a declared union of five records is refused
+// command:  graphix --check with-annotated-union-of-five.gx; echo $?
+// expected: accepted, prints { k: `B, n: 1, v: "x" }. The update replaces the field in
+//           every member of the union (skill, "Field access"), and everything is annotated.
+// head:     exit 1, "type mismatch [{ k: `A, n: i64, v: i64 }, ..] does not contain
+//           { k: [`A, `B, `C, `D, `E], n: i64, v: [i64, f64, bool, null, string] }"
+// base:     exit 0. Drop the `E member and head accepts too.
+type Msg = [
+  {k: `A, v: i64, n: i64},
+  {k: `B, v: string, n: i64},
+  {k: `C, v: bool, n: i64},
+  {k: `D, v: f64, n: i64},
+  {k: `E, v: null, n: i64}
+];
+let bump = |m: Msg| -> Msg {m with n: m.n + 1};
+println("[bump({k: `B, v: "x", n: 0})]");
+sys::exit(sys::time::after_idle(duration:20.ms, 0))

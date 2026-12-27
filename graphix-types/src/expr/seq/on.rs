@@ -673,12 +673,34 @@ impl CalledWalk<'_> {
         self.locals.iter().rev().find(|(n, _)| n.as_str() == name).map(|(_, id)| *id)
     }
 
+    // CR claude for claude: [bug/high] The fix for x-on-fresh-03 makes two kinds of
+    // `on` block silently wrong that b30e3195f had right. (a) `on open {
+    // array::map(fetch(open), |r| *r) }` gives nothing when the reply comes, only at
+    // the next `open`: the sample `clock ~! *r` stands inside the callback's slot, and
+    // a slot or an arm made after the event has no sample. Rule 1 of
+    // design/on_blocks.md says it reads the value the last event took. (b) A callback
+    // the callee keeps (`|f| { cb <- f; null }`) or calls on events of its own is
+    // treated as called by the block, so the kept one never answers and the other reads
+    // old values; D95 1(a) says such a lambda stays live. This looks only at the
+    // callee's return type and `&mut` parameters, which don't say whether it calls the
+    // callback at once. probe:
+    // design/review-2026-12-26/repro/rev1227-32-on-callback-late-rows.gx,
+    // rev1227-32-on-callback-kept.gx (rev1227-32)
     /// Whether positional argument `pos_idx` of `func` is positively known to
     /// be a synchronously-called callback slot: `func` is an outer `Ref` whose
     /// `env` signature has a `fn(..)` formal at positional index `pos_idx`, no
     /// `&mut` parameter that could stash a function, and a resolved return type
     /// that cannot hold a function, `Any`, or an abstract value.
     fn callee_sync_callback_arg(&self, func: &Expr, pos_idx: usize) -> bool {
+        // CR claude for claude: [bug/medium] x-on-fresh-03 is fixed for some spellings
+        // of the call and not others. `array::map` and a function with a written `->
+        // i64` put the callback on the block's clock; `Collection::map`, the same
+        // function without `-> i64`, a labelled callback and a function called through
+        // a struct field do not, and answer again at every change of the cell. So
+        // adding a return type changes what the program does. design/on_blocks.md lists
+        // most of these but not the trait method. Decide by what the callee does with
+        // the callback, together with (rev1227-32). probe:
+        // design/review-2026-12-26/repro/rev1227-33-on-callee-forms.gx (rev1227-33)
         let ExprKind::Ref { name } = &func.unparen().kind else { return false };
         if simple_name(name).is_some_and(|n| self.lookup_local(n).is_some()) {
             return false;

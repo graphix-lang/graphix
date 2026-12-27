@@ -1,0 +1,33 @@
+// Title: with an `Ord` of its own, `<` over two instances of one abstract type is cyclic: sorts and maps are wrong
+// Command: $GRAPHIX --no-cache d93-ord-mixed-instances-cyclic.gx   (and with --no-fusion)
+// `Ord` for Job puts the higher priority first. D93(a): "same type name and equal payloads are equal, or whatever
+// your Eq/Ord says". The one generic impl covers both instances.
+// Expected: sorted [4, 3, 2, 1]; cycle false; missing 0
+// Head:     sorted [1, 2, 3, 4]; cycle true (a<b, b<c, c<a); missing 32 of 200 map keys
+//           (and sorts of 700+ elements panic in std's sort, caught, with the array left unsorted)
+// Base:     sorted [4, 2, 3, 1] (grouped by instance, then the user's order); cycle false; missing 0
+type Job<'a> = Abstract<{pri: i64, body: ['a, null]}>;
+impl<'a> Ord for Job<'a> {
+    let cmp = |a, b| select a.0.pri {
+        p if p < b.0.pri => `Greater,
+        p if p > b.0.pri => `Less,
+        _ => `Equal
+    }
+};
+type Mail = Job<string>;
+type Count = Job<i64>;
+let mail = |p: i64| -> Mail Job({pri: p, body: null});
+let count_ = |p: i64| -> Count Job({pri: p, body: null});
+let pris = |xs: Array<[Mail, Count]>| array::map(xs, |j: [Mail, Count]| j.0.pri);
+let a: [Mail, Count] = count_(1);
+let b: [Mail, Count] = mail(2);
+let c: [Mail, Count] = count_(3);
+let many: Array<[Mail, Count]> = array::init(200, |n| -> [Mail, Count] select n % 2 {
+    0 => count_((n * 7919) % 211),
+    _ => mail((n * 7919) % 211)
+});
+let m: Map<[Mail, Count], i64> = array::fold(many, {}, |m, j| map::insert(m, j, 1));
+sys::exit(sys::time::after_idle(duration:300.ms, 0));
+println("sorted [pris(array::sort([a, b, c, mail(4)]))]");
+println("cycle [a < b && b < c && c < a]");
+println("missing [array::len(array::filter(many, |j| is_err(m{j})))] of [array::len(many)]")

@@ -1,0 +1,14 @@
+// Title: an impure generic Display is accepted, and the two engines give different programs
+// Command: graphix --no-cache [--no-fusion] <this file>
+// Expected: refused, "method fmt of trait Display requires #[pure]".
+// Observed on head: JIT spins (thousands of lines until the exit at 100 ms, "(\"1\", 21038)"); --no-fusion prints two
+//   lines and stops at ("1", 1).
+// Observed on base: refused in both modes.
+let mut st = 0;
+trait U { val u: fn(self) -> i64 };
+impl U for i64 { let u = |x| { st <- x ~ st + 1; x } };
+type P<'a> = Abstract<'a>;
+impl<'a: U> Display for P<'a> { let fmt = |p| "[U::u(p.0)]" };
+let res__ = ("[P(1)]", st);
+println("= [res__]");
+sys::exit(sys::time::after_idle(duration:100.ms, 0))

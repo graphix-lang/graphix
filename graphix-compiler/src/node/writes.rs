@@ -770,6 +770,22 @@ impl<'a> FreeRefs<'a> {
                 }
                 debug_assert_eq!(self.frames.len(), saved_frames);
             }
+            // CR claude for claude: [bug/critical] c-bind-01 is closed only for the
+            // forms it named: the check still accepts programs whose native code reads
+            // an integer the program picked as a pointer, and they die with SIGSEGV.
+            // This walk resolves a body's names a second time, and differs from the
+            // compiler in two ways. A static `mod` in a body is not walked at all, so
+            // `|x| { mod sub; (sub::v, x) }`, where `sub` reads an open `super::acc`,
+            // becomes generic over it. And `install_block_uses` brings a body's `use`s
+            // in by its own order: for `use sub::acc; use a::*;`, `use {a::sub,
+            // sub::acc};` and three more shapes it finds another binding than the
+            // compiler does. b30e3195f does the same in both. A third fix by shape will
+            // leave a fourth: judge the captures from the `BindId`s the compiled body
+            // resolved (`open_outer_capture` is the only caller of `free_binds`), or
+            // have both sides install `use`s through one routine. (x-scoping-05) fixes
+            // only two of the five orders. probe:
+            // design/review-2026-12-26/repro/rev1227-01-capture-through-mod.sh,
+            // rev1227-01-capture-use-order.sh (rev1227-01)
             ExprKind::Module { value, .. } => {
                 if let ModuleKind::Dynamic { source, .. } = &**value {
                     self.expr(source)

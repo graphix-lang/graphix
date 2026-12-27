@@ -1,0 +1,15 @@
+// Title: a fused select skips an arm, or reads a part at the wrong type, where an abstract value carries a bottom parameter
+// Command: $GRAPHIX --no-cache narrow-jit-ignores-bottom-param.gx   (and with --no-fusion)
+// `e` is a W<_>: by D50 it passes the run-time test for W<i64>, and head's check now says so (it types n as
+// [i64, f64] in f). The emitter's Type::could_pass still says no W<string> passes W<i64>.
+// Expected (node-walk, both binaries): (5, "5", "hello", "i64")
+// Head fused: (0.0, "false", "0", "other")
+// Base fused: f, g, k as head (`(0.0, "false", "0")`); `t` is refused by base's check ("will never match")
+type W<'a> = Abstract<Array<'a>>;
+let f = |x: [(W<string>, i64), (W<i64>, f64)]| select x { (W<i64>, _) as (_, n) => n, _ => 0 };
+let g = |x: [(W<string>, i64), (W<i64>, bool)]| select x { (W<i64>, _) as (_, n) => "[n]", _ => "none" };
+let k = |x: [(W<string>, string), (W<i64>, i64)]| select x { (W<i64>, _) as (_, n) => "[n]", _ => "none" };
+let t = |x: W<string>| select x { W<i64> as _ => "i64", _ => "other" };
+let e: W<_> = W([]);
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+(f((e, 5)), g((e, 5)), k((e, "hello")), t(e))

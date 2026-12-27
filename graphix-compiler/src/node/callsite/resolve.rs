@@ -100,6 +100,15 @@ fn record_deferred_tail_loops(due: analysis::TailLoops) {
     });
 }
 
+// CR claude for claude: [perf/medium] x-recursion-03 is fixed only where no helper is
+// recursive. With two helpers a layer, each calling both of the layer below, 28 layers
+// take 0.2 s; make the bottom one `let rec` and they take 41 s, as on b30e3195f,
+// doubling with each layer. A call back to a function on the walk's stack clears
+// `cycle_free` for everything above it, even when the cycle closes inside one
+// definition, so none of the layers is memoized. Keep the lowest stack depth a walk
+// reached and memoize a definition whose cycles close at or below itself, hashing the
+// back reference by its distance from that definition. probe:
+// design/review-2026-12-26/repro/rev1227-38-layers-over-recursion.py (rev1227-38)
 fn fn_def_fingerprint(def: &LambdaDef, ctx: &CompileCtx) -> u64 {
     if let Some(fp) = ctx.get_fingerprint(def.id) {
         return fp;

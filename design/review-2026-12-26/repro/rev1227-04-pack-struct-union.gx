@@ -1,0 +1,16 @@
+// Title: PackData admits a union whose members differ only in same-named abstract types one level down
+// Command: $GRAPHIX --no-cache d96-pack-struct-union.gx   (and with --no-fusion)
+// Ruling D96(a): pack and db refuse a union whose members share an abstract tag, since one reads back as the other.
+// Expected: refused, as [Id<`User>, Id<`Order>] itself is
+// Head and base, both engines: accepted; wrote ["user", "order"] read ["order", "order"]
+type Id<'a> = Abstract<i64>;
+impl<'a> Cast for Id<'a> {};
+type UserEvent = {id: Id<`User>, by: Id<`User>, at: i64};
+type OrderEvent = {id: Id<`Order>, by: Id<`Order>, at: i64};
+let o: Id<`Order> = Id(2);
+let u: Id<`User> = Id(1);
+let evs: Array<[UserEvent, OrderEvent]> = [{id: u, by: u, at: 1}, {id: o, by: o, at: 1}];
+let back: Array<[UserEvent, OrderEvent]> = pack::read(pack::write_bytes(evs)$)$;
+let kind = |e: [UserEvent, OrderEvent]| select e { UserEvent as _ => "user", OrderEvent as _ => "order" };
+sys::exit(sys::time::after_idle(duration:200.ms, 0));
+println("wrote [array::map(evs, kind)] read [array::map(back, kind)]")

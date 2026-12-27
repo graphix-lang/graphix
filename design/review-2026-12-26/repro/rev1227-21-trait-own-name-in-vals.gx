@@ -1,0 +1,13 @@
+// A trait that names itself in its own `val`s takes an outer (or core) trait of that name.
+// Command: graphix --check trait-own-name-in-vals.gx
+// Expected: accepted, as it is with every `Ord` spelled `Ordr`, and as a `.gxi` declaring the same
+//   trait is: `'b: Ord` in the trait is the trait itself. true prints when run.
+// Observed on 02006be5a and b30e3195f alike: refused, "'b does not implement Ord: the
+//   body needs 'b within Ord, which the signature does not declare: write 'b: Ord + Ord".
+// The other way it accepts what it should not: with an outer `trait Show` that only string
+//   implements, a block's `trait Show { val name: fn(self) -> string; val both: fn<'b: Show>(self, o:
+//   'b) -> i64 = |s, o| 1 }` implemented for i64 takes `Show::both(1, "s")` and refuses `both(1, 2)`.
+trait Ord { val rank: fn(self) -> i64; val above: fn<'b: Ord>(self, o: 'b) -> bool };
+impl Ord for i64 { let rank = |s| s; let above = |s, o| s > Ord::rank(o) };
+println("[Ord::above(2, 1)]");
+sys::exit(sys::time::after_idle(duration:100.ms, 0))

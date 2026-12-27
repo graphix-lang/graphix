@@ -1,0 +1,28 @@
+// An alias (`Option<..>`, `Result<..>`, any `type X<'a> = ..`) passed where a union
+// holds a constructor application is taken only as an application of its own name.
+//
+// Run:      graphix --check alias-into-ctor-union.gx
+// Expected: accepted; every line is well typed (written out, `[Array<i64>, null]`,
+//           each passes; `['c<'e>, null]` is what `Option<'c<'e>>` abbreviates)
+// Head:     refused, "type mismatch Collection does not contain Option<'_>".
+//           Alone: r2 "Collection does not contain Result<Array<i64>, '_>",
+//           r3 "St<'c<'e>> does not contain St<Array<i64>>" (one alias against itself)
+// Base:     accepted, and prints (1, 1, [1])
+let len_or = 'c: Collection, 'e: Any |x: ['c<'e>, null]| -> i64
+  select x { null as _ => 0, c => Collection::len(c) };
+let o: Option<Array<i64>> = [1];
+let r1 = len_or(o);
+
+let len_res = 'c: Collection, 'e: Any |x: ['c<'e>, Error<`E>]| -> i64
+  select x { error as _ => 0, c => Collection::len(c) };
+let res: Result<Array<i64>, `E> = [1];
+let r2 = len_res(res);
+
+type St<'a> = [Option<'a>, `Loading];
+let get = 'c: Collection, 'e: Any |x: St<'c<'e>>, y: 'c<'e>| -> 'c<'e>
+  select x { null as _ => y, `Loading => y, c => c };
+let st: St<Array<i64>> = [1];
+let r3 = get(st, [2]);
+
+println("([r1], [r2], [r3])");
+sys::exit(sys::time::timer(duration:200.ms, false) ~ 0)

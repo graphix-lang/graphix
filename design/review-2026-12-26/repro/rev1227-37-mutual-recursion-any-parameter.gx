@@ -1,0 +1,9 @@
+// Title: the same as rev1227-37-mutual-recursion-fn-parameter.gx with a parameter of type Any that is given 7
+// command: graphix --no-cache [--no-fusion] rev1227-37-mutual-recursion-any-parameter.gx
+// expected: 2 0 3; observed: 02006be5a 2 0 4, b30e3195f 2 0 3, in both engines
+let mut b: fn(n: i64, f: Any) -> i64 = never();
+let a = |n: i64, f: Any| -> i64 select n { 0 => 0, _ => count(n) + b(n - 1, f) };
+b <- |m: i64, f: Any| -> i64 select m { 0 => 0, _ => count(m) + a(m - 1, f) };
+let t = array::iter(once(b) ~ [2, 0, 2]);
+println("[a(t, 7)]");
+sys::exit(sys::time::after_idle(duration:200.ms, 0))

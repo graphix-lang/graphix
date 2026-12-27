@@ -460,6 +460,14 @@ impl<'a> Walk<'a> {
         }
     }
 
+    // CR claude for claude: [bug/low] Two faults in how the pack bound follows aliases.
+    // `seen` here holds definitions and not applications, so an alias applied to itself
+    // ends the walk: `[Same<Same<Id<`User>>>, Id<`Order>]` is accepted and a user reads
+    // back as an order, where one `Same` is refused. And `type_abstract_tags` keeps no
+    // memo, so a bound whose aliases each name two others takes four times as long for
+    // every two levels: 1.6 s at 24 and 6.3 s at 26, against 0.1 s with the bound
+    // `Data`. probe: design/review-2026-12-26/repro/rev1227-06-pack-alias-twice.gx,
+    // rev1227-06-pack-alias-dag.sh (rev1227-06)
     fn pack_head(&self, t: &Type) -> Option<Type> {
         let mut t = t.clone();
         let mut seen: SmallVec<[TypeDefId; 4]> = SmallVec::new();
@@ -699,6 +707,17 @@ impl<'a> Walk<'a> {
         })
     }
 
+    // CR claude for claude: [bug/high] t-rep-02 is fixed only where the abstract types
+    // stand directly in the union. This compares the members that are `Abstract`
+    // themselves, so two structs, tuples or variants that differ only in a same-named
+    // abstract type inside them are accepted, and one reads back as the other. `[{id:
+    // Id<`User>, ..}, {id: Id<`Order>, ..}]` written as [user, order] reads back as
+    // [order, order], and in a db tree keyed by such a union one row overwrites the
+    // other. D96(a) asks for both to be refused. Compare every two members by what is
+    // stored, that is with each abstract type replaced by its tag, and refuse a pair
+    // that is then the same (or overlaps) and was not before. probe:
+    // design/review-2026-12-26/repro/rev1227-04-pack-struct-union.gx,
+    // rev1227-04-db-tuple-key.sh (rev1227-04)
     fn pack_union(&mut self, t: &Type) -> Result<(), PackRefusal> {
         let mut members: SmallVec<[(Type, Type); 8]> = SmallVec::new();
         let mut seen: LPooled<Vec<Type>> = LPooled::take();

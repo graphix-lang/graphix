@@ -1,0 +1,13 @@
+// Title: a reload warns of a late Ord though the Ord did not change; under -W error the reload is refused
+// Command: graphix --no-cache [-W error] <this file>
+// Expected: no warning: only `x` differs between the two sources, the order is the same.
+// Observed on head: the warning at the second load; with -W error the second load is a DynamicLoadError and x stays 1.
+// Observed on base: no warning, x goes 1 then 2 in both.
+let body = |n: i64| "type K = Abstract<string>; let mk = |s| K(s); impl Ord for K { let cmp = |a, b| Ord::cmp(b.0, a.0) }; let x = [n]";
+let mut src = body(1);
+let st = mod d dynamic { sig { use core; type K; impl Ord for K; val mk: fn(s: string) -> K; val x: i64 }; source src };
+println("st [st]");
+println("x [d::x]");
+let tick = sys::time::after_idle(duration:50.ms, 1);
+src <- tick ~ body(2);
+sys::exit(sys::time::after_idle(duration:300.ms, 0))

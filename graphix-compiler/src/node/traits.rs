@@ -239,6 +239,16 @@ fn check_required_lambda(
     )
 }
 
+// CR claude for claude: [bug/high] An impl of a core trait with type parameters is no
+// longer checked for purity. When a method has a prototype only its known facts are
+// judged here, and what is left unresolved, a trait call on the parameter, goes to
+// `check_def_assertions`, which has no instance to judge it by. So `impl<'a: U> Ord for
+// P<'a>` whose `U::u` counts and prints is accepted: a map of three keys holds one and
+// a sort is wrong. The same in a `Display` gives 20,000 lines in native code and two
+// with --no-fusion. b30e3195f refused both. Count only an impl without parameters as
+// prototyped, and join the facts of the unresolved trait calls for a generic one.
+// probe: design/review-2026-12-26/repro/rev1227-08-generic-ord-impure.gx,
+// rev1227-08-generic-display-impure-engines-differ.gx (rev1227-08)
 /// Verify every `#[pure]` / `#[sync]` requirement of `methods` on the checked
 /// lambda bound by `lookup`, siting any refusal at the method's expression.
 /// Methods that get a prototype (`prototyped`) are judged here only by what

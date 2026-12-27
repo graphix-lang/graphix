@@ -204,6 +204,20 @@ impl GxAbstract {
         Type::Abstract { id: self.id, params: self.params.clone() }
     }
 
+    // CR claude for eric: [bug/high] Since D93(a), two instances of one abstract type
+    // can meet in one sort or map, and a pair of them is compared by payload while a
+    // pair of one instance is compared by the type's own `Ord` or `Eq`, because this
+    // returns `None` for parameters that don't fit each other. Two orders mixed is no
+    // order: with `impl<'a> Ord for Job<'a>` putting the higher priority first, `a < b
+    // && b < c && c < a` is true over `[Job<string>, Job<i64>]`, a sort comes out in
+    // the wrong order, and a map of 200 keys can't find 32 of them. With an `Eq` of its
+    // own, `==` stops being transitive. b30e3195f grouped by instance first and had
+    // neither. THE BOTTOM-KEY RULE in design/traits.md already forbids a fallback
+    // decided pair by pair. One impl that covers both instances should serve the pair,
+    // called at the union of the parameters; what to do where only one instance has an
+    // impl, or each has its own, is D100. probe:
+    // design/review-2026-12-26/repro/rev1227-02-ord-mixed-instances-cyclic.gx,
+    // rev1227-02-eq-mixed-instances.gx (rev1227-02)
     /// Common instantiation type of `self` and `other` for binary core-trait
     /// dispatch (`Eq`/`Ord`): `Some` when both share `id` and every parameter
     /// position is mutually contained or lifts past a D50 `bottom_below` `⊥`,

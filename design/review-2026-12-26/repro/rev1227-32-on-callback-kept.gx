@@ -1,0 +1,21 @@
+// title: in an `on` block, a callback its callee keeps or calls later reads its reference parameter at the last event, or not at all
+// command: graphix --no-cache rev1227-32-on-callback-kept.gx   (same with --no-fusion)
+// `store` keeps the callback in a variable; `later` calls it on its own events. The block does not call either.
+// expected (D95 item 1(a): a lambda that leaves the block stays live): each line shows cell as it stands,
+//   stored: 120, 230   later: 120, 230
+// observed on 02006be5a: stored prints nothing; later: 110, 210
+// observed on b30e3195f: stored: 120, 230   later: 120, 230
+let mut step = 0;
+step <- select step { n if n < 30 => n + 1, _ => never() };
+let mut cell = 10; cell <- select step { 8 => 20, 14 => 30, _ => never() };
+let ev = select step { 5 => 1, _ => never() };
+let ask = select step { 11 => 100, 17 => 200, _ => never() };
+let mut cb: [fn(r: &i64, x: i64) -> i64, null] = null;
+let store = |f: fn(r: &i64, x: i64) -> i64| -> null { cb <- f; null };
+on ev { store(|r, x| *r + x) };
+let s = (cb$)(&cell, ask);
+println(ask ~ "stored: [s]");
+let later = |f: fn(r: &i64, x: i64) -> i64, t: i64| -> i64 f(&cell, ask);
+let l = on ev { later(|r, x| *r + x, ev) };
+println(ask ~ "later: [l]");
+sys::exit(select step { 30 => 0, _ => never() })

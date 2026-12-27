@@ -339,6 +339,17 @@ pub(crate) struct TrackedFires {
     /// Last genuinely-fired value for each pending `awaited` input, so an
     /// awaited stream that went bottom before `await` entry still delivers.
     awaited_values: IntMap<BindId, Value>,
+    // CR claude for claude: [bug/medium] A step waits forever for a `live` value that
+    // has already changed, when another arm of the same select read the change: in
+    // `select live(phase) { 0 => select live(conn) { 1 => "up", _ => never() }, _ => {
+    // println("[live(conn)]"); never() } }`, `conn` becomes 1 while the second arm is
+    // taken, and back in the first arm it still reads 0. Without the read in the other
+    // arm it answers. t-seq-01 gave each arm its own bit for what it reads at the
+    // step's entry; `live` inputs still share one. Older than these commits. All 4
+    // failures in 3,900 random step selects were this shape. design/seq_blocks.md
+    // describes the shared bit, so change it there too. probe:
+    // design/review-2026-12-26/repro/rev1227-34-live-level-after-other-arm.gx
+    // (rev1227-34)
     /// Per-consumer step-entry tracking for a `CFlag::SeqStep` select.
     entry: Option<EntryFires>,
     /// A seq step's `let` fires, the entry of the first later step to
@@ -374,6 +385,17 @@ fn fires(ctx: &ExecCtx<'_>, id: &BindId) -> bool {
     )
 }
 
+// CR claude for claude: [bug/high] `await` takes the previous reply when what it names
+// is computed from the stream and not the stream itself. Only the id that was delivered
+// to catch a reader up is marked (`is_injected`), so a binding computed from it counts
+// as an event of this run. Two forms. New since b30e3195f: a select's pattern bind,
+// `let ask = |n| select rep { m => seq n { req <- n; let r = await(m); r } }`, gives
+// (1, 0) (2, 10) (3, 20) where it gave (1, 10) (2, 20) (3, 30). Older, so
+// x-engine-seq-errors-02 is only fixed for the stream's own name: a `let y = rep`, a
+// parameter, and `filter(rep, ..)`. Nothing is logged in either. Carry the mark with
+// the value, for example as a bit of its tag, to everything computed from it in that
+// cycle. probe: design/review-2026-12-26/repro/rev1227-31-await-pattern-bind.gx,
+// rev1227-31-await-derived-binding.gx (rev1227-31)
 /// A genuine non-bottom fire of `id` in this cycle, excluding catch-up
 /// deliveries injected by `node::wake` and `View::Birth` stale promotions.
 fn genuine_fire(ctx: &ExecCtx<'_>, id: &BindId) -> Option<Value> {

@@ -1,0 +1,23 @@
+// title: in an `on` block, `|r| *r` in a callback gives nothing for rows, or an arm, that arrive after the event
+// command: graphix --no-cache rev1227-32-on-callback-late-rows.gx   (same with --no-fusion)
+// `fetch(open)` is an async call whose reply is a list of references. `open` fires at 5 and at 25.
+// expected: a and c answer when the reply comes, at 7, as d (the same cell through a captured reference) does;
+//   b answers [10] when `show` turns true, at 11
+// observed on 02006be5a: a, b and c answer nothing until the second event, at 25
+// observed on b30e3195f: a [10] at 7, c 10 at 7, b [10] at 11
+let mut step = 0;
+step <- select step { n if n < 40 => n + 1, _ => never() };
+let open = select step { 5 => 1, 25 => 2, _ => never() };
+let show = { let mut m = false; m <- select step { 10 => true, _ => never() }; m };
+let cell = 10;
+let one = &cell;
+let fetch = |x: i64| -> Array<&i64> { let mut a = never(); let mut b = never(); a <- x; b <- a; select b { _ => [&cell] } };
+let a = on open { array::map(fetch(open), |r| *r) };
+println(a ~ "a [a] at [step]");
+let b = on open { array::map([one], |r| select live(show) { true => *r, false => 0 }) };
+println(b ~ "b [b] at [step]");
+let c = on open { let rows = fetch(open); array::fold(rows, 0, |acc, r| acc + *r) };
+println(c ~ "c [c] at [step]");
+let d = on open { array::map(fetch(open), |_| *one) };
+println(d ~ "d [d] at [step]");
+sys::exit(select step { 40 => 0, _ => never() })

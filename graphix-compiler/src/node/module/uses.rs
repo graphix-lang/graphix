@@ -306,6 +306,13 @@ impl<'a> WaitingUses<'a> {
         later.waiting_globs = globs;
     }
 
+    // CR claude for claude: [bug/low] A dynamic module whose `sig` declares a trait and
+    // imports one of its methods passes the check and never loads: "Disp is already
+    // defined as a module in scope kd". It loads with the `use` in the source instead.
+    // Older, but `trait Display { .. }; use Display::show` in a `sig` is new: b30e3195f
+    // refused it at the check, and now it fails at the load. probe:
+    // design/review-2026-12-26/repro/rev1227-22-sig-trait-use-load-fails.gx
+    // (rev1227-22)
     fn drain_installable(
         &mut self,
         ctx: &mut CompileCtx,

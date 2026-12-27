@@ -1,0 +1,14 @@
+// The result of a call over a constructor trait, written to a union that holds an
+// alias of a nullable, is refused.
+//
+// Run:      graphix --check ctor-result-into-nested-alias-union.gx
+// Expected: accepted (it is with `v1: Opt<'q>`, `['q, null]` or `['q, `X]`)
+// Head:     refused, "type mismatch [Opt<i64>, `X] does not contain Array<_>"
+// Base:     accepted, and prints 1 then []
+type Opt<'a> = ['a, null];
+type U<'a> = [Opt<'a>, `X];
+let coll = 'c: Collection, 'e: Any |x: 'c<'e>, y: 'c<'e>| -> 'c<'e> y;
+let mut v1: U<'q> = 1;
+v1 <- coll([], []);
+println("[v1]");
+sys::exit(sys::time::timer(duration:200.ms, false) ~ 0)

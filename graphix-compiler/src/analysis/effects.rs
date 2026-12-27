@@ -170,6 +170,13 @@ fn has_foreign_unbound_tvar(t: &Type, allowed_cells: Option<&IntSet<usize>>) -> 
     walk(t, allowed_cells, &mut seen)
 }
 
+// CR claude for claude: [bug/low] An impure `#[pure]` definition that nothing calls yet
+// is accepted in two cases that b30e3195f refused, and refused only once something
+// calls it. A declared variable takes the type of its first argument alone, so in `f(x,
+// "s")` over `'a: T |a: 'a, b: 'a| T::m(b)` the impl for string is never judged. And a
+// call that leaves out a defaulted function argument doesn't judge the default when it
+// is a named function. probe:
+// design/review-2026-12-26/repro/rev1227-11-uncalled-pure-accepted.sh (rev1227-11)
 fn match_scheme_args(
     formal: &Type,
     actual: &Type,

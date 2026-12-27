@@ -344,6 +344,23 @@ impl Resolving {
 /// Maximum number of nested static instantiations of the same `def`
 /// at distinct identities or parameter types before falling back to a lazy dynamic edge.
 const MAX_REENTRY_DEPTH: usize = 16;
+// CR claude for claude: [bug/high] An ordinary helper used at three nested levels no
+// longer compiles to native code, and `#[native]` refuses it though the check accepts
+// it: "hit the static re-entry cap and was left dynamic". With `let sum_by = |xs, f|
+// array::fold(xs, 0, |acc, x| acc + f(x))`, the nest `sum_by(xs, |a| sum_by(xs, |b| {
+// ..; r + sum_by(xs, |c| ..) }))` fails once the middle callback makes about 16 calls
+// of any kind. The program in the second repro takes 4.2 s where b30e3195f takes 0.2 s.
+// The budget multiplies `body_call_fanout`, which counts every call in a body that
+// isn't a builtin, plain helpers like `clamp(..)` included, though only a call that
+// leads back to a function already being built can make the nest grow. Trial
+// (rev1227-trial-fixes.diff): count a call only when its callee is unknown or its
+// source is already on the resolving stack, and lower the budget to 8, since the counts
+// are smaller. Both repros are then as before, (rev1227-36) is gone too, and the type
+// tests and the language tests pass in all four modes. fusecheck reports fewer regions
+// for the two programs written about this cap, soak-dec14a/08 (31 to 15) and
+// soak-dec16a/05 (6 to 5); everything else is unchanged. probe:
+// design/review-2026-12-26/repro/rev1227-35-three-nested-uses.gx,
+// rev1227-35-three-nested-uses-run.gx (rev1227-35)
 /// Maximum product of call-site fanouts along the active chain from the
 /// second-outermost frame of a source lambda down to the current site.
 const MAX_REENTRY_BUDGET: usize = 32;
@@ -406,6 +423,16 @@ impl CompileCtx {
                 outermost_prod = prod;
             }
         }
+        // CR claude for claude: [perf/medium] A continuation-passing evaluator with
+        // about 16 to 31 recursive arms compiles 4 to 10 times slower than on
+        // b30e3195f: 3.1 s against 0.8 s CPU for 20 operators, 10.9 s against 1.1 s for
+        // 30. At 60 it is fast again. The first two levels of a source are outside the
+        // budget, so F sites build about F squared instances before the limit is asked.
+        // Bound the number of instances of one source as well as the product along one
+        // chain. The branching shapes this budget was added for did get 6 times faster,
+        // so keep those as the control. The trial in (rev1227-35) fixes this as well:
+        // 0.2 and 0.3 s, and the branching shapes stay as fast as now or faster. probe:
+        // design/review-2026-12-26/repro/rev1227-36-cps-evaluator-sites.py (rev1227-36)
         if depth >= MAX_REENTRY_DEPTH
             || (depth >= 2 && second_outermost_prod >= MAX_REENTRY_BUDGET)
         {
@@ -1816,6 +1843,19 @@ impl<'a> ExecCtx<'a> {
         }
     }
 
+    // CR claude for claude: [bug/medium] Mutual recursion through a function variable
+    // gives a wrong answer when a parameter could hold a function: driven by 2, 0, 2
+    // the repro prints 2 0 4 where b30e3195f prints 2 0 3, in both engines. A depth no
+    // fire reaches should be deleted with its state (design/recursive_activations.md),
+    // and here it is kept. It happens for a parameter typed `fn(..)`, `Any`,
+    // `Array<Any>`, a struct with a function field, or an unbounded `'a`, and not for
+    // `i64`, `&i64` or no annotation, so writing a type changes the answer. The
+    // parameter types alone decide that such a function is a higher-order function
+    // under its own callback and not a recursion. Decide by whether the called function
+    // is already active and did not come in as an argument. The deletion pins in
+    // lang/functions.rs all take plain parameters. probe:
+    // design/review-2026-12-26/repro/rev1227-37-mutual-recursion-fn-parameter.gx,
+    // rev1227-37-mutual-recursion-any-parameter.gx (rev1227-37)
     fn lambda_may_be_hof(&self, id: LambdaId) -> bool {
         let Some(def) =
             self.cx.lambda_defs.get(&id).and_then(|v| v.downcast_ref::<LambdaDef>())

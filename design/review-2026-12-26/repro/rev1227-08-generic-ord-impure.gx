@@ -1,0 +1,14 @@
+// Title: a generic core-trait impl (`impl<'a: U> Ord for P<'a>`) is no longer checked for purity
+// Command: graphix --no-cache [--no-fusion] <this file>
+// Expected: refused, "method cmp of trait Ord requires #[pure]" (book udt/traits.md: "a body that counts, prints ..
+//   is a compile error"; design/traits.md 6), as the same impl over the non-generic `type P = Abstract<i64>` is.
+// Observed on head: accepted in both modes; the map of three keys prints {P(2) => "b"}, the sort [P(3), P(1), P(2)].
+// Observed on base: refused.
+trait U { val u: fn(self) -> i64 };
+impl U for i64 { let u = |x| { println("u [x]"); count(x) } };
+type P<'a> = Abstract<'a>;
+impl<'a: U> Ord for P<'a> { let cmp = |p, q| Ord::cmp(U::u(p.0), U::u(q.0)) };
+let m = {P(3) => "c", P(1) => "a", P(2) => "b"};
+println("map [m]");
+println("sorted [array::sort([P(3), P(1), P(2)])]");
+sys::exit(sys::time::after_idle(duration:100.ms, 0))

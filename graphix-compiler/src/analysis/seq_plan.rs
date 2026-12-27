@@ -148,6 +148,17 @@ fn is_machine_lowered_bind(ctx: &CompileCtx, id: BindId) -> bool {
     !is_mut_trigger
 }
 
+// CR claude for claude: [perf/medium] A recursion that passes a closure over its own
+// argument, `sum(n - 1, |x| k(x + n))`, now builds in the square of its depth: 9 s at
+// 2000 levels with --no-fusion, 2.3 s on b30e3195f, 1.9 s against 0.8 s at 1000. The
+// parameters of a call bound at run time now read what the call's arguments read, so
+// `var_varies` follows the chain back to the root call at every level, which is the
+// cost (x-recursion-04) describes, now reached without a `fresh` block. Trial: keeping
+// the answer with the parameter's `BindReads` gives 1.4 s and passes the type, compiler
+// and interpreter-mode language tests, but a kept "no" is wrong once something behind
+// it is written, as (x-recursion-04) says. Give the kept answer an epoch that a write,
+// `mark_impure_binds` and a new read move on. probe:
+// design/review-2026-12-26/repro/rev1227-23-closure-over-argument.py (rev1227-23)
 pub(super) fn record_bind_reads<'a>(
     graph: &StaticCallGraph<'a>,
     caller_site: Option<(&'a GXLambda, &'a CallSite)>,

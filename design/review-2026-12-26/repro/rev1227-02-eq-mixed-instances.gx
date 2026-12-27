@@ -1,0 +1,18 @@
+// Title: a generic `Eq` is not an equivalence over two instances; dedup and == disagree
+// Command: $GRAPHIX --no-cache d93-eq-hash-disagree.gx
+// Eq compares the last digit. u is an Id<`User>, o an Id<`Order>.
+// Expected: == transitive. Head: u15==u5, u5==o5, but u15==o5 false.  Base: u5==o5 false, an equivalence.
+type Id<'a> = Abstract<i64>;
+impl<'a> Eq for Id<'a> {
+    let eq = |a, b| a.0 % 10 == b.0 % 10;
+    let hash = |a| a.0 % 10
+};
+type U = [Id<`User>, Id<`Order>];
+let u: Id<`User> = Id(5);
+let u2: Id<`User> = Id(15);
+let o: Id<`Order> = Id(5);
+let xs: Array<U> = [u2, u, o];
+let e = |i: i64, j: i64| xs[i]$ == xs[j]$;
+sys::exit(sys::time::after_idle(duration:200.ms, 0));
+println("u15==u5 [e(0, 1)], u5==o5 [e(1, 2)], u15==o5 [e(0, 2)]");
+println("dedup [array::len(array::dedup(xs))] of [array::len(array::dedup([u, o]))]")

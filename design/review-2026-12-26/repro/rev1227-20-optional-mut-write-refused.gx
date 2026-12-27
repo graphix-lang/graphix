@@ -1,0 +1,17 @@
+// A write of a new member type through an optional `&mut` is refused once the variable
+// is also read with `$`, though the plain `&mut` and the optional callback pass.
+//
+// Run:      graphix --check optional-mut-write-refused.gx
+// Expected: accepted, prints [1] then 5, as with `let r = &mut a` or with
+//           `true => |e| a <- e` and `r(5)` (head accepts both)
+// Head:     refused, "[null, Array<i64>] does not contain i64"
+// Base:     the same as head
+let c = true;
+let mut a = null;
+a <- [1];
+let v = a$;
+let cb = select c { true => &mut a, false => null };
+let r = cb$;
+*r <- 5;
+println("[v]");
+sys::exit(sys::time::timer(duration:200.ms, false) ~ 0)

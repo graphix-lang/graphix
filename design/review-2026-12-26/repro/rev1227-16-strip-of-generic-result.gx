@@ -1,0 +1,16 @@
+// `$` or `?` on the nullable result of a generic call is refused inside a function
+// whose parameters are not annotated, at the definition, called or not.
+//
+// Run:      graphix --check strip-of-generic-result-in-function.gx
+// Expected: accepted: the operand is `['q, null]`, whose shape says what `$` takes
+//           (design/tvar_constraints.md, the row "a `?` or a `$` whose operand reaches
+//           a closing scheme's variables is paid when the scheme closes")
+// Head:     refused, "the type of the operand of ? or $ is not known here: annotate it"
+//           (each of f, g and h alone too; `|a: 'z, b: 'z|` passes)
+// Base:     accepted, and prints (1, [1], 3)
+let f = |a, b| opt::or(a, b)$;
+let g = |xs| array::map(xs, |x| opt::filter(x, |v| v > 0)$);
+let h = |cfg, dflt| { let port = opt::or(cfg, dflt)$; port + 1 };
+let (a, b, c) = (f(1, 2), g([1]), h(2, 3));
+println("([a], [b], [c])");
+sys::exit(sys::time::timer(duration:200.ms, false) ~ 0)

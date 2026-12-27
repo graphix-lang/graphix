@@ -1817,6 +1817,16 @@ impl SubMode for Solving {
         self.track_open_non_generic(t);
     }
 
+    // CR claude for claude: [bug/high] `$` and `?` on the nullable result of a generic
+    // call are refused inside a function whose parameters have no types: `let f = |a,
+    // b| opt::or(a, b)$; f(1, 2)` says "the type of the operand of ? or $ is not known
+    // here". The definition alone is refused, called or not. b30e3195f accepts it. A
+    // union is now related to a cell member by member, so the operand's bound is no
+    // longer the one union `['q, null]` whose shape says what `$` takes off. Trial
+    // (rev1227-trial-fixes.diff): drop only the member that is the cell itself, and
+    // relate the rest as one union. That fixes the repro with the same results as
+    // (rev1227-15), which was tested with it. probe:
+    // design/review-2026-12-26/repro/rev1227-16-strip-of-generic-result.gx (rev1227-16)
     fn handle_cells(
         &mut self,
         env: &Env,
@@ -2234,6 +2244,20 @@ impl SubMode for Solving {
     // the rewrite `(['a, string], i64)` in the refusal. probe:
     // design/review-2026-12-26/repro/x-typecheck-patterns-union-arg-merged-variants.gx
     // (x-typecheck-patterns-03)
+
+    // CR claude for claude: [bug/high] An alias is refused where a union holds a
+    // constructor application, though the type it stands for is accepted: `let len_or =
+    // 'c: Collection, 'e: Any |x: ['c<'e>, null]| ..; let o: Option<Array<i64>> = [1];
+    // len_or(o)` fails with "Collection does not contain Option<'_>". `Result<..>`
+    // fails too, and so does an alias against itself. b30e3195f accepts these. When the
+    // application is the only member left to take the alias, the alias is related to it
+    // by its own name and never unfolded; the `(Ref, Set)` arm in `Walk::step` (sub.rs)
+    // leads here. Trial (rev1227-trial-fixes.diff): try such a member with
+    // `attempting`, and unfold the alias if it fails. Of 90 argument and parameter
+    // pairs lost since b30e3195f that brings back 68; the rest are (rev1227-17). 13,834
+    // saved programs keep their verdicts, and the type tests and the language tests
+    // pass in all four modes. probe:
+    // design/review-2026-12-26/repro/rev1227-15-alias-into-ctor-union.gx (rev1227-15)
     fn below_union(&mut self, env: &Env, a: &Type, ms: &[Type], b: &Type) -> SubResult {
         #[derive(Clone, Copy)]
         enum Taker<'a> {
@@ -2248,6 +2272,17 @@ impl SubMode for Solving {
         let mut stack: SmallVec<[Type; 4]> = ms.iter().rev().cloned().collect();
         while let Some(m) = stack.pop() {
             match shallow(&m) {
+                // CR claude for claude: [bug/medium] What the trial for (rev1227-15)
+                // leaves refused, all accepted by b30e3195f: an alias inside an alias
+                // against a union that holds a constructor application
+                // (`Option<L<i64>>`, `type L<'a> = Array<'a>`, into `['c<'e>, null]`),
+                // and the reverse, a constructor-trait call's result written into a
+                // union that holds an alias of a nullable (`[Opt<i64>, `X]` does not
+                // contain `Array<_>`). In each case writing one of the aliases out
+                // makes it pass, so the verdict depends on how the type is spelled.
+                // x-rerun-1-01 asked for the opposite. probe:
+                // design/review-2026-12-26/repro/rev1227-17-alias-inside-alias.gx,
+                // rev1227-17-ctor-result-into-nested-alias.gx (rev1227-17)
                 Type::Set(ref inner) => stack.extend(inner.iter().rev().cloned()),
                 named @ Type::Ref(_) => {
                     if let Type::Ref(tr) = &named
