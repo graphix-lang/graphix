@@ -422,6 +422,15 @@ fn trigger_aliases(seq: &Parts, env: &Env, scope: &ModPath) -> SmallVec<[ArcStr;
 /// ([`crate::CFlag::RunEvent`]); no source can spell it.
 pub const RUN_EVENT: ArcStr = literal!("seq-run");
 
+/// The attribute the lowering puts on a desugared `on` block so the compiler
+/// tracks its dynamic scope; no source can spell it.
+pub const ON_BLOCK: ArcStr = literal!("#on-block");
+
+/// The attribute the lowering puts on a parameter/local `Deref` inside a
+/// lambda written in an `on` block so the compiler clocks it when the lambda
+/// is called within that `on` block; no source can spell it.
+pub const ON_DEREF: ArcStr = literal!("#on-deref");
+
 /// Whether a binding is a function: a trait method, or of a function type.
 fn is_function(env: &Env, bind: &crate::env::Bind) -> bool {
     env.trait_methods.get(&bind.id).is_some()

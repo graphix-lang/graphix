@@ -153,6 +153,10 @@ fn hug_bracketed(
     Ok(true)
 }
 
+fn visible_attr(a: &crate::expr::Attr) -> bool {
+    !crate::is_lowered(&a.name)
+}
+
 /// The lines above a decorated expression: its comments, then its
 /// attributes.
 pub(crate) fn write_leading(
@@ -161,7 +165,7 @@ pub(crate) fn write_leading(
 ) -> fmt::Result {
     if let Some(dec) = dec {
         write_comments(f, dec.comments.iter())?;
-        for a in dec.attrs.iter() {
+        for a in dec.attrs.iter().filter(|a| visible_attr(a)) {
             writeln!(f, "{a}")?;
         }
     }
@@ -228,7 +232,8 @@ fn shows_comments(lines: &[Comment]) -> bool {
 /// Whether `dec` prints anything above what it decorates: its attributes,
 /// and its comments as written. Only what prints decides a layout.
 fn shows(dec: &Option<Arc<Decorations>>) -> bool {
-    dec.as_ref().is_some_and(|d| !d.attrs.is_empty() || shows_comments(&d.comments))
+    dec.as_ref()
+        .is_some_and(|d| d.attrs.iter().any(visible_attr) || shows_comments(&d.comments))
 }
 
 /// Whether `dec` prints comments after a list item: one ending its line,

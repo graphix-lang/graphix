@@ -44,8 +44,8 @@ impl Ornament<'_> {
     /// A `#[..]` attribute.
     fn is_attr(&self) -> bool {
         match self {
-            Self::Decorations(d) => !d.attrs.is_empty(),
-            Self::Attrs(a) => !a.is_empty(),
+            Self::Decorations(d) => d.attrs.iter().any(|a| !crate::is_lowered(&a.name)),
+            Self::Attrs(a) => a.iter().any(|a| !crate::is_lowered(&a.name)),
             _ => false,
         }
     }

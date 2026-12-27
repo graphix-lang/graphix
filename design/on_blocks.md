@@ -106,16 +106,18 @@ The seq rule (`design/seq_blocks.md` §5) decides it, and the lowering
 shares the seq's rewrite:
 
 - a lambda written in the block reads the event's values too, so nothing
-  in the block moves between two events; a lambda called synchronously
-  inside the block (directly invoked, passed positionally to a `fn(..)`
-  parameter of a known function whose resolved return type and `&mut`
-  parameters cannot hold a function or abstract value, or bound to a
-  local `let` used only in those positions) also clocks derefs of its
-  own parameters and local aliases (`array::map(fields, |f| *f)`,
-  `let get = |r| *r; get(&x)`), while any other lambda (returned,
-  written via `<-`, stored in data or a widget, passed by label, or
-  passed to an unannotated, polymorphic, local, or fn/abstract-returning
-  function) leaves parameter derefs live;
+  in the block moves between two events; when that lambda is called
+  within the dynamic scope of the `on` block that defined it (directly,
+  through a collection intrinsic or trait method, through an annotated or
+  unannotated helper, via a labelled argument or a struct field), derefs
+  of its own parameters and local aliases (`array::map(fields, |f| *f)`,
+  `Collection::map(fields, |f| *f)`, `let get = |r| *r; get(&x)`) are
+  clocked to the lambda's own call events — answering when late rows or
+  arms arrive and riding their last value when the target changes between
+  calls, with pure parameter derefs inside `select` arms or nested
+  lambdas hoisted to the top of the lambda. When the lambda leaves the
+  block (returned, written via `<-`, stored in data or a widget) and is
+  called outside it, the same derefs stay live;
 - a function called by name is never sampled: the call resolves it where
   it stands, and what the callee reads is its own business;
 - a write's target, a `&x` and a `&mut x` reach the variable itself;
@@ -222,8 +224,19 @@ constant the event fires is a cell of its own beside them
 place. A read
 through a sampled reference is a second sample, `let #ond_r = #onk ~!
 *#ons_r`, shared the same way; a read through a reference the block
-makes is sampled where it stands. `graphix --expand` prints the lowered
-block.
+makes is sampled where it stands.
+
+For lambdas written in the block, `on::desugar` marks the lowered block
+with an internal `#on-block` attribute and marks parameter and local
+derefs inside those lambdas with `#on-deref`, hoisting pure parameter
+derefs out of `select` arms and nested lambdas into `#ondp` cells at the
+top of the parameter's lambda. At compile time, `#on-block` pushes an
+`OnScope` onto `Scope::dynamic`; each lambda instance whose definition's
+`OnScope` is active at its call site receives a per-instance call-clock
+binding (`on_call`) that its `#on-deref` `Deref` nodes watch instead of
+the target reference, while instances called outside that `OnScope`
+compile as ordinary live `Deref` nodes. `graphix --expand` prints the
+lowered block (hiding internal `#`-prefixed attributes).
 
 ## Why each read alone
 

@@ -4,7 +4,14 @@
 
 use crate::env::{Map, Set};
 use poolshark::local::LPooled;
-use std::{fmt::Debug, hash::Hash, ops::Deref};
+use std::{
+    fmt::Debug,
+    hash::Hash,
+    ops::Deref,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+static NEXT_FORK_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Add a joined fork's touched keys to the parent's, whose order does
 /// not matter: the larger list is kept and the smaller copied in, so a
@@ -59,6 +66,8 @@ pub struct TrackedMap<K: Hash + Eq + Clone + Debug, V: Clone + Debug + SameValue
     forked_at: u64,
     /// The map this one forked from, as it stood at the fork.
     base: Option<Map<K, V>>,
+    /// Zero on the root map, unique non-zero id on each forked map.
+    fork_id: u64,
 }
 
 impl<K: Hash + Eq + Clone + Debug, V: Clone + Debug + SameValue> Default
@@ -73,7 +82,7 @@ impl<K: Hash + Eq + Clone + Debug, V: Clone + Debug + SameValue> From<Map<K, V>>
     for TrackedMap<K, V>
 {
     fn from(map: Map<K, V>) -> Self {
-        Self { map, touched: None, generation: 0, forked_at: 0, base: None }
+        Self { map, touched: None, generation: 0, forked_at: 0, base: None, fork_id: 0 }
     }
 }
 
@@ -176,6 +185,11 @@ impl<K: Hash + Eq + Clone + Debug, V: Clone + Debug + SameValue> TrackedMap<K, V
         cur
     }
 
+    /// Zero on the root map, non-zero unique id on a forked map.
+    pub fn fork_id(&self) -> u64 {
+        self.fork_id
+    }
+
     /// A copy that records what it writes.
     pub fn fork(&self) -> Self {
         Self {
@@ -184,13 +198,14 @@ impl<K: Hash + Eq + Clone + Debug, V: Clone + Debug + SameValue> TrackedMap<K, V
             generation: self.generation,
             forked_at: self.generation,
             base: Some(self.map.clone()),
+            fork_id: NEXT_FORK_ID.fetch_add(1, Ordering::Relaxed),
         }
     }
 
     /// Write back what `fork` wrote. A map written nowhere since the
     /// fork takes the fork's whole.
     pub fn join(&mut self, fork: Self) {
-        let Self { map, touched, generation, forked_at, base } = fork;
+        let Self { map, touched, generation, forked_at, base, fork_id: _ } = fork;
         if self.generation == forked_at {
             self.map = map;
             self.generation = generation;
@@ -240,7 +255,7 @@ impl<K: Hash + Eq + Clone + Debug, V: Clone + Debug + SameValue> TrackedMap<K, V
         fork: Self,
         mut merge: impl FnMut(Option<&V>, Option<&V>) -> Option<V>,
     ) {
-        let Self { map, touched, generation, forked_at, base } = fork;
+        let Self { map, touched, generation, forked_at, base, fork_id: _ } = fork;
         if self.generation == forked_at {
             self.map = map;
             self.generation = generation;

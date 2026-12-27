@@ -64,6 +64,17 @@ impl Scope {
         Self { dynamic: self.dynamic.with_catch(catch, kind), ..self.clone() }
     }
 
+    /// The scope inside an `on` block compiled here.
+    pub(crate) fn with_on(&self) -> Self {
+        Self { dynamic: self.dynamic.with_on(), ..self.clone() }
+    }
+
+    /// The scope inside a lambda instance's body, carrying its call-clock
+    /// binding when it is invoked inside the `on` block that defined it.
+    pub(crate) fn with_on_call(&self, on_call: Option<BindId>) -> Self {
+        Self { dynamic: self.dynamic.with_on_call(on_call), ..self.clone() }
+    }
+
     pub fn root() -> Self {
         Self {
             lexical: ModPath::root(),
@@ -73,11 +84,55 @@ impl Scope {
     }
 }
 
-/// The chain of installed error handlers visible at a point, innermost
-/// first, one node per install. Each node names the handler's
-/// error-variable bind and the top it lives under.
+/// One compiled `on` block's dynamic scope identity, chained to any
+/// enclosing `on` block so nested `on` blocks match outer definitions too.
+struct OnNode {
+    parent: Option<OnScope>,
+}
+
+impl Drop for OnNode {
+    fn drop(&mut self) {
+        let mut cur = self.parent.take();
+        while let Some(on) = cur {
+            match Arc::try_unwrap(on.0) {
+                Ok(mut node) => cur = node.parent.take(),
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct OnScope(Arc<OnNode>);
+
+impl OnScope {
+    pub(crate) fn new(parent: Option<OnScope>) -> Self {
+        Self(Arc::new(OnNode { parent }))
+    }
+
+    pub(crate) fn identity(&self) -> usize {
+        Arc::as_ptr(&self.0) as *const () as usize
+    }
+
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub(crate) fn parent(&self) -> Option<OnScope> {
+        self.0.parent.clone()
+    }
+}
+
+/// The dynamic scope visible at a point: the chain of installed error
+/// handlers (innermost first), the chain of enclosing `on` blocks, and the
+/// active call-clock binding inside a lambda invoked within its defining `on`
+/// block.
 #[derive(Clone, Default)]
-pub struct DynScope(Option<ErrorHandler>);
+pub struct DynScope {
+    handler: Option<ErrorHandler>,
+    on: Option<OnScope>,
+    on_call: Option<BindId>,
+}
 
 /// What installed a handler. A seq machine's and a `try`'s count the
 /// errors raised to the handlers under them, which their steps wait on.
@@ -134,7 +189,7 @@ struct DynNode {
     /// The handler that reads the error was checked: a raise compiled
     /// later must fit the type it was checked at.
     sealed: AtomicBool,
-    parent: DynScope,
+    parent: Option<ErrorHandler>,
 }
 
 #[derive(Clone)]
@@ -363,6 +418,10 @@ impl ErrorHandler {
     }
 
     pub(crate) fn parent(&self) -> DynScope {
+        DynScope::from_parts(self.0.parent.clone(), None, None)
+    }
+
+    pub(crate) fn parent_handler(&self) -> Option<ErrorHandler> {
         self.0.parent.clone()
     }
 
@@ -387,49 +446,89 @@ impl Debug for ErrorHandler {
 
 impl DynScope {
     pub fn root() -> Self {
-        Self(None)
+        Self { handler: None, on: None, on_call: None }
     }
 
-    pub(crate) fn from_handler(h: ErrorHandler) -> Self {
-        Self(Some(h))
+    pub(crate) fn from_parts(
+        handler: Option<ErrorHandler>,
+        on: Option<OnScope>,
+        on_call: Option<BindId>,
+    ) -> Self {
+        Self { handler, on, on_call }
     }
 
     pub fn with_catch(&self, catch: (BindId, ExprId), kind: HandlerKind) -> Self {
-        let parent = self.0.as_ref();
-        Self(Some(ErrorHandler(Arc::new(DynNode {
-            catch,
-            kind,
-            machine: parent.and_then(ErrorHandler::machine),
-            counter: parent.and_then(|p| match p.0.kind {
-                HandlerKind::Catch => p.0.counter.clone(),
-                HandlerKind::Try | HandlerKind::Machine => Some(p.clone()),
-            }),
-            aborted: AtomicU64::new(0),
-            raised: AtomicU64::new(0),
-            aborts: AtomicU64::new(0),
-            nested: AtomicU64::new(0),
-            pollers: Mutex::new(SmallVec::new()),
-            sealed: AtomicBool::new(false),
-            parent: self.clone(),
-        }))))
+        let parent = self.handler.as_ref();
+        Self {
+            handler: Some(ErrorHandler(Arc::new(DynNode {
+                catch,
+                kind,
+                machine: parent.and_then(ErrorHandler::machine),
+                counter: parent.and_then(|p| match p.0.kind {
+                    HandlerKind::Catch => p.0.counter.clone(),
+                    HandlerKind::Try | HandlerKind::Machine => Some(p.clone()),
+                }),
+                aborted: AtomicU64::new(0),
+                raised: AtomicU64::new(0),
+                aborts: AtomicU64::new(0),
+                nested: AtomicU64::new(0),
+                pollers: Mutex::new(SmallVec::new()),
+                sealed: AtomicBool::new(false),
+                parent: self.handler.clone(),
+            }))),
+            on: self.on.clone(),
+            on_call: self.on_call,
+        }
+    }
+
+    pub(crate) fn with_on(&self) -> Self {
+        Self {
+            handler: self.handler.clone(),
+            on: Some(OnScope::new(self.on.clone())),
+            on_call: None,
+        }
+    }
+
+    pub(crate) fn with_on_call(&self, on_call: Option<BindId>) -> Self {
+        Self { handler: self.handler.clone(), on: self.on.clone(), on_call }
     }
 
     /// The innermost visible handler, if any.
     pub fn catch(&self) -> Option<(BindId, ExprId)> {
-        self.0.as_ref().map(ErrorHandler::id)
+        self.handler.as_ref().map(ErrorHandler::id)
     }
 
     pub(crate) fn handler(&self) -> Option<ErrorHandler> {
-        self.0.clone()
+        self.handler.clone()
+    }
+
+    pub(crate) fn on_scope(&self) -> Option<&OnScope> {
+        self.on.as_ref()
+    }
+
+    /// Whether `target` is on this scope's chain of active `on` blocks.
+    pub(crate) fn has_on_scope(&self, target: &OnScope) -> bool {
+        let mut cur = self.on.as_ref();
+        while let Some(on) = cur {
+            if on.same(target) {
+                return true;
+            }
+            cur = on.0.parent.as_ref();
+        }
+        false
+    }
+
+    pub(crate) fn on_call(&self) -> Option<BindId> {
+        self.on_call
     }
 
     /// The number of handlers visible from here.
     pub fn depth(&self) -> usize {
         let mut n = 0;
-        let mut cur = self.0.as_ref();
+        let mut cur = self.handler.as_ref();
         while let Some(node) = cur {
             n += 1;
-            cur = node.0.parent.0.as_ref();
+            cur = node.0.parent.as_ref();
         }
         n
     }
@@ -454,7 +553,7 @@ impl Drop for DynNode {
             if let Some(c) = node.counter.take() {
                 work.push(c);
             }
-            if let Some(p) = node.parent.0.take() {
+            if let Some(p) = node.parent.take() {
                 work.push(p);
             }
         };

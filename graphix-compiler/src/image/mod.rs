@@ -24,6 +24,7 @@ use crate::{
         callsite::InstanceRefsTable,
         lambda::{BodyShare, DefTable, SourceData},
     },
+    scope::OnScope,
 };
 use ahash::AHashMap;
 use bytes::{Buf, BufMut};
@@ -46,6 +47,7 @@ type Deferred = Box<dyn FnOnce(&mut ImageBuf) -> Result<(), PackError>>;
 #[derive(Default)]
 pub(crate) struct Compiled {
     handlers: Table<usize, ErrorHandler>,
+    on_scopes: Table<usize, OnScope>,
     /// Kernel signatures, slot-chain leaves, activation layouts and body
     /// records by `Arc`.
     pub(crate) kernel_sigs: Table<usize, triomphe::Arc<KernelSig>>,
@@ -92,11 +94,11 @@ pub(crate) struct Restored {
     pub(crate) materializing: bool,
 }
 
-/// A dynamic scope is the chain of handlers a `?` sees; each handler is
-/// shared by every node under its catch, so it is an object: written
-/// once, parent first, its counters pristine before any cycle.
-fn dynscope_len(scope: &DynScope) -> usize {
-    match scope.handler() {
+/// A handler chain is shared by every node under its catch, so each
+/// handler is an object: written once, parent first, its counters pristine
+/// before any cycle.
+fn handler_chain_len(h: Option<&ErrorHandler>) -> usize {
+    match h {
         None => 1,
         Some(h) => {
             let key = h.identity();
@@ -108,22 +110,25 @@ fn dynscope_len(scope: &DynScope) -> usize {
 /// A handler outside its scope (a catch's own, a `?`'s resolved one)
 /// is the same object the scope codec shares.
 pub(crate) fn handler_len(h: &ErrorHandler) -> usize {
-    dynscope_len(&DynScope::from_handler(h.clone()))
+    handler_chain_len(Some(h))
 }
 
 pub(crate) fn handler_encode(
     h: &ErrorHandler,
     buf: &mut impl BufMut,
 ) -> Result<(), PackError> {
-    dynscope_encode(&DynScope::from_handler(h.clone()), buf)
+    handler_chain_encode(Some(h), buf)
 }
 
 pub(crate) fn handler_decode(buf: &mut impl Buf) -> Result<ErrorHandler, PackError> {
-    dynscope_decode(buf)?.handler().ok_or(PackError::InvalidFormat)
+    handler_chain_decode(buf)?.ok_or(PackError::InvalidFormat)
 }
 
-fn dynscope_encode(scope: &DynScope, buf: &mut impl BufMut) -> Result<(), PackError> {
-    let Some(h) = scope.handler() else {
+fn handler_chain_encode(
+    h: Option<&ErrorHandler>,
+    buf: &mut impl BufMut,
+) -> Result<(), PackError> {
+    let Some(h) = h else {
         buf.put_u8(ROOT);
         return Ok(());
     };
@@ -146,18 +151,15 @@ fn dynscope_encode(scope: &DynScope, buf: &mut impl BufMut) -> Result<(), PackEr
                 HandlerKind::Machine => 2,
             });
             h.sealed().encode(buf)?;
-            dynscope_encode(&h.parent(), buf)
+            handler_chain_encode(h.parent_handler().as_ref(), buf)
         },
     )
 }
 
-fn dynscope_decode(buf: &mut impl Buf) -> Result<DynScope, PackError> {
+fn handler_chain_decode(buf: &mut impl Buf) -> Result<Option<ErrorHandler>, PackError> {
     shared_decode(
         buf,
-        |ord| {
-            built::<Foreign<ErrorHandler>>(ord)
-                .map(|Foreign(h)| DynScope::from_handler(h))
-        },
+        |ord| built::<Foreign<ErrorHandler>>(ord).map(|Foreign(h)| Some(h)),
         |sub| {
             let bind = BindId::decode(sub)?;
             let expr = ExprId::decode(sub)?;
@@ -171,23 +173,72 @@ fn dynscope_decode(buf: &mut impl Buf) -> Result<DynScope, PackError> {
                 _ => return Err(PackError::UnknownTag),
             };
             let sealed = bool::decode(sub)?;
-            let parent = dynscope_decode(sub)?;
-            let scope = parent.with_catch((bind, expr), kind);
+            let parent = handler_chain_decode(sub)?;
+            let scope =
+                DynScope::from_parts(parent, None, None).with_catch((bind, expr), kind);
             let h = scope.handler().expect("with_catch installs a handler");
             if sealed {
                 h.seal()
             }
-            if !enter(Foreign(h).into_obj())? {
+            if !enter(Foreign(h.clone()).into_obj())? {
                 return Err(PackError::InvalidFormat);
             }
-            Ok(scope)
+            Ok(Some(h))
         },
-        |b| dynscope_decode(b),
+        |b| handler_chain_decode(b),
         |tag| match tag {
-            ROOT => Ok(DynScope::root()),
+            ROOT => Ok(None),
             _ => Err(PackError::UnknownTag),
         },
     )
+}
+
+fn on_chain_encode(on: Option<&OnScope>, buf: &mut impl BufMut) -> Result<(), PackError> {
+    let Some(on) = on else {
+        buf.put_u8(ROOT);
+        return Ok(());
+    };
+    let key = on.identity();
+    object_encode(
+        &key,
+        |k| (*k, on.clone()),
+        |e| &mut e.ext::<Compiled>().on_scopes,
+        buf,
+        |buf| on_chain_encode(on.parent().as_ref(), buf),
+    )
+}
+
+fn on_chain_decode(buf: &mut impl Buf) -> Result<Option<OnScope>, PackError> {
+    shared_decode(
+        buf,
+        |ord| built::<Foreign<OnScope>>(ord).map(|Foreign(on)| Some(on)),
+        |sub| {
+            let parent = on_chain_decode(sub)?;
+            let on = OnScope::new(parent);
+            if !enter(Foreign(on.clone()).into_obj())? {
+                return Err(PackError::InvalidFormat);
+            }
+            Ok(Some(on))
+        },
+        |b| on_chain_decode(b),
+        |tag| match tag {
+            ROOT => Ok(None),
+            _ => Err(PackError::UnknownTag),
+        },
+    )
+}
+
+fn dynscope_encode(scope: &DynScope, buf: &mut impl BufMut) -> Result<(), PackError> {
+    handler_chain_encode(scope.handler().as_ref(), buf)?;
+    on_chain_encode(scope.on_scope(), buf)?;
+    scope.on_call().encode(buf)
+}
+
+fn dynscope_decode(buf: &mut impl Buf) -> Result<DynScope, PackError> {
+    let handler = handler_chain_decode(buf)?;
+    let on = on_chain_decode(buf)?;
+    let on_call = Option::<BindId>::decode(buf)?;
+    Ok(DynScope::from_parts(handler, on, on_call))
 }
 
 pub fn scope_encode(scope: &Scope, buf: &mut impl BufMut) -> Result<(), PackError> {

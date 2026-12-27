@@ -1,8 +1,8 @@
 use super::{
-    BindReads,
+    BindReads, bump_varies_epoch,
     call_graph::StaticCallGraph,
     effects::{InstanceFacts, OwnTargets, Unresolved, callee_facts, node_facts},
-    is_dynamic_module, is_local_name,
+    is_dynamic_module, is_local_name, max_absent_bind,
     region::{Detail, Summary, Vars, instance_summaries, local_summary},
     var_varies,
 };
@@ -34,6 +34,12 @@ pub(super) struct BindPurity {
     step_deps: SmallVec<[BindId; 2]>,
 }
 
+pub(super) struct RecordedBinds {
+    deferred: LPooled<Vec<BindPurity>>,
+    pub(super) touched: LPooled<Vec<BindId>>,
+    fresh: LPooled<IntSet<BindId>>,
+}
+
 fn rhs_purity(
     rhs: &Node,
     graph: &StaticCallGraph<'_>,
@@ -61,16 +67,16 @@ fn rhs_purity(
 }
 
 pub(super) fn mark_impure_binds(
-    deferred: &[BindPurity],
+    recorded: &mut RecordedBinds,
     facts: &InstanceFacts,
     ctx: &CompileCtx,
 ) -> bool {
-    if deferred.is_empty() {
+    if recorded.deferred.is_empty() {
         return false;
     }
     let mut map = ctx.bind_reads.lock();
     let mut changed = false;
-    for bp in deferred {
+    for bp in recorded.deferred.iter() {
         let already = bp.ids.iter().all(|id| map.get(id).is_some_and(|r| r.impure));
         if already {
             continue;
@@ -79,8 +85,12 @@ pub(super) fn mark_impure_binds(
             || bp.step_deps.iter().any(|dep| var_varies(*dep, &map, ctx));
         if impure {
             for &id in &bp.ids {
-                if !map.get(&id).is_some_and(|r| r.impure) {
-                    map.get_or_default(id).impure = true;
+                if mark_bind_impure(
+                    &mut map,
+                    id,
+                    &mut recorded.fresh,
+                    &mut recorded.touched,
+                ) {
                     changed = true;
                 }
             }
@@ -89,25 +99,62 @@ pub(super) fn mark_impure_binds(
     changed
 }
 
+pub(super) fn mark_bind_impure(
+    map: &mut TrackedMap<BindId, BindReads>,
+    id: BindId,
+    fresh: &mut IntSet<BindId>,
+    touched: &mut Vec<BindId>,
+) -> bool {
+    if map.get(&id).is_some_and(|r| r.impure) {
+        return false;
+    }
+    if !fresh.contains(&id) {
+        if map.contains_key(&id) || id.inner() <= max_absent_bind() {
+            bump_varies_epoch();
+        } else {
+            fresh.insert(id);
+        }
+    }
+    let entry = map.get_or_default(id);
+    entry.impure = true;
+    entry.varies_epoch = 0;
+    touched.push(id);
+    true
+}
+
 /// Record the direct reads and initializer purity of every unwritten binding
 /// met in `graph` (`let`, `select` pattern binds, `catch` binders; static
 /// callees included, excluding `seq` step binds' reads whose steps sleep once
 /// passed) on [`CompileCtx::bind_reads`] so `seq`/`seqq` planning and `#[pure]`
 /// close reads transitively across batches and dynamic closures.
-fn merge_bind_reads(
+pub(super) fn merge_bind_reads(
     map: &mut TrackedMap<BindId, BindReads>,
     id: BindId,
-    next: BindReads,
+    mut next: BindReads,
+    fresh: &mut IntSet<BindId>,
+    touched: &mut Vec<BindId>,
 ) {
+    next.varies_epoch = 0;
+    next.varies = false;
     match map.get(&id) {
         Some(prev) => {
             let merged = prev.union(&next);
             if merged != *prev {
+                if !fresh.contains(&id) && !prev.varies_fields_eq(&merged) {
+                    bump_varies_epoch();
+                }
                 map.insert(id, merged);
+                touched.push(id);
             }
         }
         None => {
+            if id.inner() > max_absent_bind() {
+                fresh.insert(id);
+            } else if next.refs || next.impure || !next.ids.is_empty() {
+                bump_varies_epoch();
+            }
             map.insert(id, next);
+            touched.push(id);
         }
     }
 }
@@ -148,23 +195,14 @@ fn is_machine_lowered_bind(ctx: &CompileCtx, id: BindId) -> bool {
     !is_mut_trigger
 }
 
-// CR claude for claude: [perf/medium] A recursion that passes a closure over its own
-// argument, `sum(n - 1, |x| k(x + n))`, now builds in the square of its depth: 9 s at
-// 2000 levels with --no-fusion, 2.3 s on b30e3195f, 1.9 s against 0.8 s at 1000. The
-// parameters of a call bound at run time now read what the call's arguments read, so
-// `var_varies` follows the chain back to the root call at every level, which is the
-// cost (x-recursion-04) describes, now reached without a `fresh` block. Trial: keeping
-// the answer with the parameter's `BindReads` gives 1.4 s and passes the type, compiler
-// and interpreter-mode language tests, but a kept "no" is wrong once something behind
-// it is written, as (x-recursion-04) says. Give the kept answer an epoch that a write,
-// `mark_impure_binds` and a new read move on. probe:
-// design/review-2026-12-26/repro/rev1227-23-closure-over-argument.py (rev1227-23)
 pub(super) fn record_bind_reads<'a>(
     graph: &StaticCallGraph<'a>,
     caller_site: Option<(&'a GXLambda, &'a CallSite)>,
     ctx: &CompileCtx,
-) -> LPooled<Vec<BindPurity>> {
+) -> RecordedBinds {
     let mut deferred: LPooled<Vec<BindPurity>> = LPooled::take();
+    let mut touched: LPooled<Vec<BindId>> = LPooled::take();
+    let mut fresh: LPooled<IntSet<BindId>> = LPooled::take();
     if graph.binds.is_empty()
         && graph.lambda_binds.is_empty()
         && graph.connects.is_empty()
@@ -176,7 +214,7 @@ pub(super) fn record_bind_reads<'a>(
         && graph.folds.is_empty()
         && graph.dyn_modules.is_empty()
     {
-        return deferred;
+        return RecordedBinds { deferred, touched, fresh };
     }
     let mut step_binds: LPooled<AddrSet> = LPooled::take();
     let mut step_selects: LPooled<AddrSet> = LPooled::take();
@@ -353,7 +391,7 @@ pub(super) fn record_bind_reads<'a>(
     for (ids, proto_id) in copied_formals.drain(..) {
         if let Some(br) = map.get(&proto_id).cloned() {
             for id in ids {
-                merge_bind_reads(&mut map, id, br.clone());
+                merge_bind_reads(&mut map, id, br.clone(), &mut fresh, &mut touched);
             }
         }
     }
@@ -370,7 +408,11 @@ pub(super) fn record_bind_reads<'a>(
                     untraced: true,
                     ids: Box::new([]),
                     captures: Box::new([]),
+                    varies_epoch: 0,
+                    varies: false,
                 },
+                &mut fresh,
+                &mut touched,
             );
         });
     }
@@ -386,12 +428,16 @@ pub(super) fn record_bind_reads<'a>(
                 untraced: true,
                 ids: Box::new([]),
                 captures: Box::new([]),
+                varies_epoch: 0,
+                varies: false,
             },
+            &mut fresh,
+            &mut touched,
         );
     }
     for &id in graph.catches.iter() {
-        if !ctx.var_written(id) && !map.get(&id).is_some_and(|r| r.impure) {
-            map.get_or_default(id).impure = true;
+        if !ctx.var_written(id) {
+            mark_bind_impure(&mut map, id, &mut fresh, &mut touched);
         }
     }
     for b in graph.lambda_binds.iter() {
@@ -410,6 +456,8 @@ pub(super) fn record_bind_reads<'a>(
                     &mut map,
                     id,
                     BindReads { untraced, captures: cap_ids, ..Default::default() },
+                    &mut fresh,
+                    &mut touched,
                 );
             }
         });
@@ -435,6 +483,8 @@ pub(super) fn record_bind_reads<'a>(
                     captures: caps.drain(..).collect(),
                     ..Default::default()
                 },
+                &mut fresh,
+                &mut touched,
             );
         }
     }
@@ -444,8 +494,8 @@ pub(super) fn record_bind_reads<'a>(
         if is_step {
             if impure {
                 for id in ids {
-                    if !ctx.var_written(id) && !map.get(&id).is_some_and(|r| r.impure) {
-                        map.get_or_default(id).impure = true;
+                    if !ctx.var_written(id) {
+                        mark_bind_impure(&mut map, id, &mut fresh, &mut touched);
                     }
                 }
             }
@@ -508,11 +558,15 @@ pub(super) fn record_bind_reads<'a>(
                     untraced,
                     ids: dep_ids.drain(..).collect(),
                     captures: cap_ids,
+                    varies_epoch: 0,
+                    varies: false,
                 },
+                &mut fresh,
+                &mut touched,
             );
         }
     }
-    deferred
+    RecordedBinds { deferred, touched, fresh }
 }
 
 /// Close `reads` transitively over the initializers of every binding it names

@@ -50,16 +50,61 @@ use netidx_core::{
     pack::{Pack, PackError, decode_varint, encode_varint, varint_len},
     path::Path,
 };
-use nohash::IntSet;
+use nohash::{IntMap, IntSet};
 use poolshark::local::LPooled;
 use seq_plan::{mark_impure_binds, plan_machines, record_bind_reads};
 use smallvec::SmallVec;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tail_loops::{check_def_assertions, mark_recursion};
+
+const FORK_EPOCH_BIT: u64 = 1 << 63;
+static BIND_READS_EPOCH: AtomicU64 = AtomicU64::new(1);
+static MAX_ABSENT_BIND: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn bump_varies_epoch() {
+    BIND_READS_EPOCH.fetch_add(1, Ordering::AcqRel);
+}
+
+pub(super) fn max_absent_bind() -> u64 {
+    MAX_ABSENT_BIND.load(Ordering::Acquire)
+}
+
+fn record_absent_bind(id: BindId) {
+    MAX_ABSENT_BIND.fetch_max(id.inner(), Ordering::AcqRel);
+}
+
+fn root_varies_epoch(ctx: &CompileCtx) -> u64 {
+    let e = BIND_READS_EPOCH
+        .load(Ordering::Acquire)
+        .wrapping_add(ctx.static_callees.generation())
+        & !FORK_EPOCH_BIT;
+    if e == 0 { 1 } else { e }
+}
+
+fn fork_varies_stamp(fork_id: u64, root_epoch: u64) -> u64 {
+    if fork_id == 0 {
+        return 0;
+    }
+    let fid = fork_id & 0x7FFF_FFFF;
+    if fid == 0 {
+        return 0;
+    }
+    FORK_EPOCH_BIT | (fid << 32) | (root_epoch & 0xFFFF_FFFF)
+}
+
+fn varies_hit(deps: &BindReads, root_epoch: u64, fork_stamp: u64) -> Option<bool> {
+    let e = deps.varies_epoch;
+    if e != 0 && (e == root_epoch || (fork_stamp != 0 && e == fork_stamp)) {
+        Some(deps.varies)
+    } else {
+        None
+    }
+}
 
 /// Direct reads, lambda captures, and initializer purity of a binding
 /// (including its static callees), kept on [`CompileCtx`] for transitive read
 /// closure in `seq`/`seqq` planning and `#[pure]` verification.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct BindReads {
     all: bool,
     refs: bool,
@@ -68,7 +113,23 @@ pub(crate) struct BindReads {
     untraced: bool,
     ids: Box<[BindId]>,
     captures: Box<[BindId]>,
+    varies_epoch: u64,
+    varies: bool,
 }
+
+impl PartialEq for BindReads {
+    fn eq(&self, other: &Self) -> bool {
+        self.all == other.all
+            && self.refs == other.refs
+            && self.impure == other.impure
+            && self.dyn_export == other.dyn_export
+            && self.untraced == other.untraced
+            && self.ids == other.ids
+            && self.captures == other.captures
+    }
+}
+
+impl Eq for BindReads {}
 
 impl SameValue for BindReads {
     fn same_value(&self, other: &Self) -> bool {
@@ -95,7 +156,13 @@ impl BindReads {
             untraced: self.untraced || other.untraced,
             ids: merge_id_slices(&self.ids, &other.ids),
             captures: merge_id_slices(&self.captures, &other.captures),
+            varies_epoch: 0,
+            varies: false,
         }
+    }
+
+    pub(super) fn varies_fields_eq(&self, other: &Self) -> bool {
+        self.refs == other.refs && self.impure == other.impure && self.ids == other.ids
     }
 }
 
@@ -148,6 +215,8 @@ impl Pack for BindReads {
             untraced: bits & 16 != 0,
             ids: ids.into_boxed_slice(),
             captures: captures.into_boxed_slice(),
+            varies_epoch: 0,
+            varies: false,
         })
     }
 }
@@ -157,11 +226,12 @@ impl Pack for BindReads {
 pub fn analyze(root: &Node, ctx: &CompileCtx) -> Result<TailLoops> {
     let _profile = profile::phase(Phase::Analysis);
     let graph = collect_static_graph(root, None);
-    let bind_purity = record_bind_reads(&graph, None, ctx);
+    let mut recorded = record_bind_reads(&graph, None, ctx);
     let mut facts = infer_effects(&graph, ctx);
-    while mark_impure_binds(&bind_purity, &facts, ctx) {
+    while mark_impure_binds(&mut recorded, &facts, ctx) {
         facts = infer_effects(&graph, ctx);
     }
+    cache_bind_varies(&recorded.touched, ctx);
     mark_recursion(&graph, &facts, ctx);
     plan_machines(&graph, ctx);
     plan_forks(&graph, ctx);
@@ -214,11 +284,12 @@ fn analyze_bound(
     {
         graph.add_self_bind(sb, g.instance_id());
     }
-    let bind_purity = record_bind_reads(&graph, site.map(|s| (g, s)), ctx);
+    let mut recorded = record_bind_reads(&graph, site.map(|s| (g, s)), ctx);
     let mut facts = infer_effects(&graph, ctx);
-    while mark_impure_binds(&bind_purity, &facts, ctx) {
+    while mark_impure_binds(&mut recorded, &facts, ctx) {
         facts = infer_effects(&graph, ctx);
     }
+    cache_bind_varies(&recorded.touched, ctx);
     mark_recursion(&graph, &facts, ctx);
     plan_machines(&graph, ctx);
     plan_forks(&graph, ctx);
@@ -251,23 +322,18 @@ pub fn build_only_refusal(msg: &str) -> bool {
     BUILD_ONLY_REFUSALS.iter().any(|h| msg.contains(h))
 }
 
-// CR claude for claude: [perf/low] `walk_body` asks this about each outer variable a
-// newly bound instance reads, and it follows `bind_reads` to the end each time, keeping
-// nothing. In a recursion bound at run time (a `fresh` block, a closure in a `let mut`)
-// an enclosing variable leads to a formal, then to the caller's argument, and on
-// through every activation to the root call, so building the recursion is quadratic in
-// its depth: `fresh k { count(k) + f(k - 1) }` takes 4.4 s at depth 4000 and 16.6 s at
-// 8000 in a debug build, against 0.5 s and 0.8 s with `on k`. Keeping whether a binding
-// varies with its `BindReads` would stop the walk at the first dependency that has the
-// answer, but a kept `no` is right only until a binding anywhere behind it is written,
-// marked impure (`mark_impure_binds`) or given more reads, so that change has to reach
-// every entry that depends on it, not only its own. probe:
-// design/review-2026-12-26/repro/x-recursion-var-varies-chain.py (x-recursion-04)
 fn var_varies(
     id: BindId,
     bind_reads: &TrackedMap<BindId, BindReads>,
     ctx: &CompileCtx,
 ) -> bool {
+    let root_epoch = root_varies_epoch(ctx);
+    let fork_stamp = fork_varies_stamp(bind_reads.fork_id(), root_epoch);
+    if let Some(deps) = bind_reads.get(&id)
+        && let Some(v) = varies_hit(deps, root_epoch, fork_stamp)
+    {
+        return v;
+    }
     let mut seen: LPooled<IntSet<BindId>> = LPooled::take();
     let mut stack: LPooled<Vec<BindId>> = LPooled::take();
     stack.push(id);
@@ -275,27 +341,135 @@ fn var_varies(
         if !seen.insert(cur) {
             continue;
         }
+        if let Some(deps) = bind_reads.get(&cur) {
+            if let Some(v) = varies_hit(deps, root_epoch, fork_stamp) {
+                if v {
+                    return true;
+                }
+                continue;
+            }
+            if deps.refs || deps.impure {
+                return true;
+            }
+        }
         if ctx.var_written(cur) {
             return true;
+        }
+        if let Some(deps) = bind_reads.get(&cur) {
+            for &dep in deps.ids.iter() {
+                if !seen.contains(&dep) {
+                    stack.push(dep);
+                }
+            }
         }
         for alias in ctx.static_callees.variable(cur) {
             if alias != cur && !seen.contains(&alias) {
                 stack.push(alias);
             }
         }
-        let Some(deps) = bind_reads.get(&cur) else {
+    }
+    false
+}
+
+fn cache_bind_varies(ids: &[BindId], ctx: &CompileCtx) {
+    if ids.is_empty() {
+        return;
+    }
+    let mut map = ctx.bind_reads.lock();
+    let root_epoch = root_varies_epoch(ctx);
+    let fork_id = map.fork_id();
+    let fork_stamp = fork_varies_stamp(fork_id, root_epoch);
+    let stamp = if fork_id == 0 {
+        root_epoch
+    } else if fork_stamp != 0 {
+        fork_stamp
+    } else {
+        return;
+    };
+    let mut target_set: LPooled<IntSet<BindId>> = ids.iter().copied().collect();
+    let mut seen: LPooled<IntSet<BindId>> = LPooled::take();
+    let mut stack: LPooled<Vec<BindId>> = LPooled::take();
+    let mut parent: LPooled<IntMap<BindId, BindId>> = LPooled::take();
+    for &start in ids {
+        if !target_set.contains(&start) {
             continue;
-        };
-        if deps.refs || deps.impure {
-            return true;
         }
-        for &dep in deps.ids.iter() {
-            if !seen.contains(&dep) {
-                stack.push(dep);
+        if let Some(deps) = map.get(&start)
+            && varies_hit(deps, root_epoch, fork_stamp).is_some()
+        {
+            target_set.remove(&start);
+            continue;
+        }
+        seen.clear();
+        stack.clear();
+        parent.clear();
+        seen.insert(start);
+        stack.push(start);
+        let mut witness: Option<BindId> = None;
+        while let Some(cur) = stack.pop() {
+            if let Some(deps) = map.get(&cur) {
+                if let Some(v) = varies_hit(deps, root_epoch, fork_stamp) {
+                    if v {
+                        witness = Some(cur);
+                        break;
+                    }
+                    continue;
+                }
+                if deps.refs || deps.impure {
+                    witness = Some(cur);
+                    break;
+                }
+            }
+            if ctx.var_written(cur) {
+                witness = Some(cur);
+                break;
+            }
+            if let Some(deps) = map.get(&cur) {
+                for &dep in deps.ids.iter() {
+                    if seen.insert(dep) {
+                        parent.insert(dep, cur);
+                        stack.push(dep);
+                    }
+                }
+            }
+            for alias in ctx.static_callees.variable(cur) {
+                if alias != cur && seen.insert(alias) {
+                    parent.insert(alias, cur);
+                    stack.push(alias);
+                }
+            }
+        }
+        if let Some(mut cur) = witness {
+            loop {
+                let in_target = target_set.remove(&cur);
+                if (fork_id == 0 || in_target)
+                    && let Some(entry) = map.get_mut(&cur)
+                {
+                    entry.varies_epoch = stamp;
+                    entry.varies = true;
+                }
+                match parent.get(&cur).copied() {
+                    Some(p) => cur = p,
+                    None => break,
+                }
+            }
+        } else {
+            for &u in seen.iter() {
+                if !map.contains_key(&u) {
+                    record_absent_bind(u);
+                }
+            }
+            for &u in seen.iter() {
+                let in_target = target_set.remove(&u);
+                if (fork_id == 0 || in_target)
+                    && let Some(entry) = map.get_mut(&u)
+                {
+                    entry.varies_epoch = stamp;
+                    entry.varies = false;
+                }
             }
         }
     }
-    false
 }
 
 /// Each call a body makes, nested lambda bodies excluded.
@@ -646,4 +820,190 @@ fn calls_recursive(n: &Node, ctx: &CompileCtx) -> bool {
     let NodeView::CallSite(cs) = n.view() else { return false };
     callee_def(cs, ctx)
         .is_some_and(|d| *d.recursion.lock() != RecursionKind::NotRecursive)
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::{
+        BindId,
+        analysis::seq_plan::{mark_bind_impure, merge_bind_reads},
+        rt::GXRt,
+    };
+
+    #[test]
+    fn var_varies_cache_invalidates_on_reads_impure_joins_and_isolates_forks() {
+        let mut state = GXRt::new_state().expect("state");
+        let ctx = &mut state.cx;
+        let mut fresh: LPooled<IntSet<BindId>> = LPooled::take();
+        let mut touched: LPooled<Vec<BindId>> = LPooled::take();
+
+        // 1. Absent leaf later given varying reads invalidates cached `false`.
+        let leaf = BindId::new();
+        let mid = BindId::new();
+        let top = BindId::new();
+        {
+            let mut map = ctx.bind_reads.lock();
+            merge_bind_reads(
+                &mut map,
+                mid,
+                BindReads { ids: Box::new([leaf]), ..BindReads::default() },
+                &mut fresh,
+                &mut touched,
+            );
+            merge_bind_reads(
+                &mut map,
+                top,
+                BindReads { ids: Box::new([mid]), ..BindReads::default() },
+                &mut fresh,
+                &mut touched,
+            );
+        }
+        cache_bind_varies(&touched, ctx);
+        {
+            let map = ctx.bind_reads.lock();
+            assert!(!var_varies(top, &map, ctx));
+            let e = map.get(&top).unwrap();
+            assert_ne!(e.varies_epoch, 0);
+            assert!(!e.varies);
+        }
+        fresh.clear();
+        touched.clear();
+        {
+            let mut map = ctx.bind_reads.lock();
+            merge_bind_reads(
+                &mut map,
+                leaf,
+                BindReads { refs: true, ..BindReads::default() },
+                &mut fresh,
+                &mut touched,
+            );
+        }
+        {
+            let map = ctx.bind_reads.lock();
+            assert!(var_varies(top, &map, ctx));
+        }
+
+        // 2. `mark_bind_impure` on an upstream bind invalidates cached `false`.
+        let u0 = BindId::new();
+        let u1 = BindId::new();
+        fresh.clear();
+        touched.clear();
+        {
+            let mut map = ctx.bind_reads.lock();
+            merge_bind_reads(
+                &mut map,
+                u0,
+                BindReads::default(),
+                &mut fresh,
+                &mut touched,
+            );
+            merge_bind_reads(
+                &mut map,
+                u1,
+                BindReads { ids: Box::new([u0]), ..BindReads::default() },
+                &mut fresh,
+                &mut touched,
+            );
+        }
+        cache_bind_varies(&touched, ctx);
+        assert!(!var_varies(u1, &ctx.bind_reads.lock(), ctx));
+        fresh.clear();
+        touched.clear();
+        assert!(mark_bind_impure(
+            &mut ctx.bind_reads.lock(),
+            u0,
+            &mut fresh,
+            &mut touched
+        ));
+        assert!(var_varies(u1, &ctx.bind_reads.lock(), ctx));
+
+        // 3. `static_callees.join` to a mutable bind invalidates cached `false`.
+        let iface = BindId::new();
+        let derived = BindId::new();
+        let mutable_target = ctx
+            .env
+            .bind_variable(
+                &ModPath::root(),
+                "m",
+                Type::Bottom,
+                Default::default(),
+                crate::node::genn::SYNTHETIC.clone(),
+            )
+            .id;
+        ctx.env.mark_mutable(mutable_target);
+        assert!(ctx.var_written(mutable_target));
+        fresh.clear();
+        touched.clear();
+        {
+            let mut map = ctx.bind_reads.lock();
+            merge_bind_reads(
+                &mut map,
+                derived,
+                BindReads { ids: Box::new([iface]), ..BindReads::default() },
+                &mut fresh,
+                &mut touched,
+            );
+        }
+        cache_bind_varies(&touched, ctx);
+        assert!(!var_varies(derived, &ctx.bind_reads.lock(), ctx));
+        ctx.static_callees.join(iface, mutable_target);
+        assert!(var_varies(derived, &ctx.bind_reads.lock(), ctx));
+
+        // 4. Forked CompileCtx stamps use fork-private epochs and never leak to root.
+        let r0 = BindId::new();
+        let r1 = BindId::new();
+        fresh.clear();
+        touched.clear();
+        {
+            let mut map = ctx.bind_reads.lock();
+            merge_bind_reads(
+                &mut map,
+                r1,
+                BindReads { ids: Box::new([r0]), ..BindReads::default() },
+                &mut fresh,
+                &mut touched,
+            );
+        }
+        cache_bind_varies(&touched, ctx);
+        let root_r1_epoch = ctx.bind_reads.lock().get(&r1).unwrap().varies_epoch;
+        assert_eq!(root_r1_epoch & FORK_EPOCH_BIT, 0);
+
+        let forked = ctx.fork();
+        let f2 = BindId::new();
+        fresh.clear();
+        touched.clear();
+        {
+            let mut map = forked.bind_reads.lock();
+            merge_bind_reads(
+                &mut map,
+                f2,
+                BindReads { ids: Box::new([r1]), ..BindReads::default() },
+                &mut fresh,
+                &mut touched,
+            );
+        }
+        cache_bind_varies(&touched, &forked);
+        {
+            let fmap = forked.bind_reads.lock();
+            assert!(!var_varies(f2, &fmap, &forked));
+            assert_ne!(fmap.get(&f2).unwrap().varies_epoch & FORK_EPOCH_BIT, 0);
+            assert_eq!(fmap.get(&r1).unwrap().varies_epoch, root_r1_epoch);
+        }
+        // Mutating `r0` on the fork flips `r1` on the fork while leaving root `false`.
+        fresh.clear();
+        touched.clear();
+        {
+            let mut fmap = forked.bind_reads.lock();
+            merge_bind_reads(
+                &mut fmap,
+                r0,
+                BindReads { refs: true, ..BindReads::default() },
+                &mut fresh,
+                &mut touched,
+            );
+        }
+        assert!(var_varies(r1, &forked.bind_reads.lock(), &forked));
+        assert!(!var_varies(r1, &ctx.bind_reads.lock(), ctx));
+    }
 }

@@ -237,11 +237,19 @@ fn compile_inner(
     // an error.
     let mut def_asserts: SmallVec<[DefAssertionKind; 2]> = SmallVec::new();
     let mut fork: Option<ForkKind> = None;
+    let mut on_block = false;
     let mut flags = flags;
     if let Some(dec) = &spec.dec {
         for attr in dec.attrs.iter() {
             if attr.name == crate::expr::seq::RUN_EVENT {
                 flags |= CFlag::RunEvent;
+                continue;
+            }
+            if attr.name == crate::expr::seq::ON_BLOCK {
+                on_block = true;
+                continue;
+            }
+            if attr.name == crate::expr::seq::ON_DEREF {
                 continue;
             }
             if let Some(k) = fork_kind(&spec, attr)? {
@@ -290,6 +298,13 @@ fn compile_inner(
         let node = compile_inner(ctx, flags, child, scope, top_id, pos)?;
         return Ok(ForkControl::new(ctx.shared_spec(wrapper), kind, node));
     }
+    let on_scope;
+    let scope = if on_block {
+        on_scope = scope.with_on();
+        &on_scope
+    } else {
+        scope
+    };
     if !def_asserts.is_empty() {
         let shared = ctx.shared_spec(spec.clone());
         let node =
