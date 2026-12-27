@@ -444,7 +444,6 @@ impl<'a> EnvFreeRefs<'a> {
         let n = exprs.len();
         for (i, e) in exprs.iter().enumerate() {
             let declares_mod = declares_module(e);
-            let declares_trait = matches!(e.kind, ExprKind::Trait(_));
             if brings && declares_mod {
                 self.env.settle_statement(scope, i);
             }
@@ -474,12 +473,29 @@ impl<'a> EnvFreeRefs<'a> {
                         self.bind_pattern(scope, &b.pattern);
                     }
                 }
+                ExprKind::Trait(t) => {
+                    let tpath = ModPath(scope.append(&t.name));
+                    self.env.lexical.modules.insert_cow(tpath.clone());
+                    for m in t.methods.iter() {
+                        self.bind_local(&tpath, &m.name);
+                    }
+                    if brings {
+                        self.env.settle_statement(scope, i);
+                    }
+                    if let Some(wu) = waiting_uses.as_mut() {
+                        let _ = wu.retry_in(
+                            &mut self.env,
+                            &mut self.pending,
+                            self.replace,
+                            scope,
+                            i + 1,
+                        );
+                    }
+                    self.walk_trait_defaults(scope, t);
+                }
                 _ => self.expr(scope, e),
             }
-            if brings && declares_trait {
-                self.env.settle_statement(scope, i);
-            }
-            if declares_mod || declares_trait {
+            if declares_mod {
                 if let Some(wu) = waiting_uses.as_mut() {
                     let _ = wu.retry_in(
                         &mut self.env,

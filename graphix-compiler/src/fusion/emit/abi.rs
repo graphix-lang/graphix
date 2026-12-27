@@ -199,12 +199,13 @@ pub(super) fn scalar_disc(b: &mut FunctionBuilder, prim: PrimType) -> ClifValue 
 
 /// Encode a disc's `(STALE, CAUGHT_UP)` bits as `(STALE, not_genuine)` in
 /// bits `(61, 59)`, where `not_genuine = STALE | CAUGHT_UP`: both planes
-/// then combine across operands by pure bitwise AND.
+/// then combine across operands by pure bitwise AND. Bit 57 may hold a
+/// shifted copy of `CAUGHT_UP` and is ignored by [`decode_stale_cu`] and
+/// callers that mask to `STALE`/`CAUGHT_UP`.
 pub(super) fn stale_not_genuine(b: &mut FunctionBuilder, disc: ClifValue) -> ClifValue {
     const _: () = assert!((STALE as u64) >> 2 == CAUGHT_UP as u64);
-    let s = b.ins().band_imm_u(disc, STALE);
     let sc = b.ins().band_imm_u(disc, STALE | CAUGHT_UP);
-    let s_to_cu = b.ins().ushr_imm_u(s, 2);
+    let s_to_cu = b.ins().ushr_imm_u(sc, 2);
     b.ins().bor(sc, s_to_cu)
 }
 
@@ -228,19 +229,22 @@ pub(super) fn propagate_flags(
 ) -> ClifValue {
     const _: () = assert!((STALE as u64) >> 1 == MOVED as u64);
     let Some((first, rest)) = operands.split_first() else { return base };
-    let mut taint_moved = b.ins().band_imm_u(*first, TAINT | MOVED);
+    if rest.is_empty() {
+        let tags = b.ins().band_imm_u(*first, TAGS);
+        return b.ins().bor(base, tags);
+    }
+    let mut or_all = *first;
     let mut all_sn = stale_not_genuine(b, *first);
     for op in rest {
-        let tm = b.ins().band_imm_u(*op, TAINT | MOVED);
-        taint_moved = b.ins().bor(taint_moved, tm);
+        or_all = b.ins().bor(or_all, *op);
         let sn = stale_not_genuine(b, *op);
         all_sn = b.ins().band(all_sn, sn);
     }
     let stale_cu = decode_stale_cu(b, all_sn);
-    let taint = b.ins().band_imm_u(taint_moved, TAINT);
+    let taint = b.ins().band_imm_u(or_all, TAINT);
     let stale = b.ins().band_imm_u(stale_cu, STALE);
     let keep_moved = b.ins().ushr_imm_u(stale, 1);
-    let moved = b.ins().band(taint_moved, keep_moved);
+    let moved = b.ins().band(or_all, keep_moved);
     let d = b.ins().bor(base, taint);
     let d = b.ins().bor(d, moved);
     b.ins().bor(d, stale_cu)
@@ -290,12 +294,14 @@ pub(super) fn const_stale_gate(
     caught_up_birth_flag: ClifValue,
     disc: ClifValue,
 ) -> ClifValue {
-    let not_init = b.ins().icmp_imm_s(IntCC::Equal, born_flag, 0);
-    let cu_birth = b.ins().icmp_imm_s(IntCC::NotEqual, caught_up_birth_flag, 0);
-    let staled = b.ins().bor_imm_u(disc, STALE);
-    let cu = b.ins().bor_imm_u(disc, CAUGHT_UP);
-    let born_disc = b.ins().select(cu_birth, cu, disc);
-    b.ins().select(not_init, staled, born_disc)
+    const _: () = assert!((STALE as u64) >> 2 == CAUGHT_UP as u64);
+    const CU_SHIFT: i64 = (CAUGHT_UP as u64).trailing_zeros() as i64;
+    let not_born = b.ins().bxor_imm_u(born_flag, 1);
+    let stale_bit = b.ins().ishl_imm_u(not_born, 2);
+    let cu_bit = b.ins().band(born_flag, caught_up_birth_flag);
+    let bits = b.ins().bor(stale_bit, cu_bit);
+    let tag = b.ins().ishl_imm_u(bits, CU_SHIFT);
+    b.ins().bor(disc, tag)
 }
 
 /// Strip the tag bits ([`TAGS`]), leaving the netidx discriminant: a

@@ -1421,8 +1421,10 @@ pub(super) fn emit_kernel_return(
     // The result fires if its value chain fired or any tail-select
     // scrutinee or consulted guard on the executed path did, in any
     // pass of the loop (`TailCtx::tail_scrut_stale_acc`).
-    let acc = cx.b.use_var(cx.ctx.tail.tail_scrut_stale_acc);
-    cv.disc = apply_consumed(cx.b, cv.disc, acc);
+    if cx.ctx.tail.loop_head.is_some() {
+        let acc = cx.b.use_var(cx.ctx.tail.tail_scrut_stale_acc);
+        cv.disc = apply_consumed(cx.b, cv.disc, acc);
+    }
     // The disc is rebased on the static return shape's Value
     // discriminant: `TagValue::from_raw` decodes these exact bits, so
     // they must be a valid one-hot discriminant plus tag bits.

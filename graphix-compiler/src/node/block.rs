@@ -410,7 +410,12 @@ pub(crate) fn compile_block_children<'a>(
     let mut children: LPooled<Vec<Node>> = LPooled::take();
     let mut catches: LPooled<Vec<usize>> = LPooled::take();
     let statement =
-        |ctx: &mut CompileCtx, scope: &Scope, i: usize, e: &Expr, use_installed: bool| {
+        |ctx: &mut CompileCtx,
+         scope: &Scope,
+         i: usize,
+         e: &Expr,
+         use_installed: bool,
+         on_trait_declared: &mut dyn FnMut(&mut CompileCtx) -> Result<()>| {
             let at = StmtAt::Block {
                 value: !module && i + 1 == n,
                 last: i + 1 == n,
@@ -418,7 +423,15 @@ pub(crate) fn compile_block_children<'a>(
             };
             let boundary = prune::Prune::boundary(ctx);
             let (node, next) = ctx.in_boundary(Some(&boundary), |ctx| {
-                compile_statement(ctx, flags, e, scope, top_id, at)
+                compile_statement_with(
+                    ctx,
+                    flags,
+                    e,
+                    scope,
+                    top_id,
+                    at,
+                    on_trait_declared,
+                )
             })?;
             Ok::<_, anyhow::Error>((prune::Prune::wrap(boundary, node), next))
         };
@@ -438,7 +451,7 @@ pub(crate) fn compile_block_children<'a>(
             let mut k = 0;
             while k < waiting.len() {
                 let (i, e) = waiting[k];
-                match statement(ctx, &scope, i, e, false) {
+                match statement(ctx, &scope, i, e, false, &mut |_| Ok(())) {
                     Ok((node, _)) => {
                         types.push((i, node));
                         waiting.remove(k);
@@ -465,7 +478,6 @@ pub(crate) fn compile_block_children<'a>(
                 catches.push(i);
             }
             let declares_mod = module::declares_module(e);
-            let declares_trait = matches!(e.kind, ExprKind::Trait(_));
             if brings && declares_mod {
                 ctx.env.settle_statement(list, i)
             }
@@ -474,13 +486,23 @@ pub(crate) fn compile_block_children<'a>(
                 None => {
                     let use_installed = matches!(e.kind, ExprKind::Use { .. })
                         && !waiting_uses.is_waiting(i);
-                    let (node, next) = statement(ctx, &scope, i, e, use_installed)?;
+                    let mut on_trait_declared = |ctx: &mut CompileCtx| {
+                        if brings {
+                            ctx.env.settle_statement(list, i);
+                        }
+                        waiting_uses.retry(ctx, flags, &scope, i + 1)
+                    };
+                    let (node, next) = statement(
+                        ctx,
+                        &scope,
+                        i,
+                        e,
+                        use_installed,
+                        &mut on_trait_declared,
+                    )?;
                     scope = next;
                     children.push(node);
-                    if brings && declares_trait {
-                        ctx.env.settle_statement(list, i)
-                    }
-                    if declares_mod || declares_trait {
+                    if declares_mod {
                         waiting_uses.retry(ctx, flags, &scope, i + 1)?;
                     }
                 }
@@ -603,6 +625,18 @@ pub(crate) fn compile_statement(
     top_id: ExprId,
     at: StmtAt,
 ) -> Result<(Node, Scope)> {
+    compile_statement_with(ctx, flags, e, scope, top_id, at, &mut |_| Ok(()))
+}
+
+fn compile_statement_with(
+    ctx: &mut CompileCtx,
+    flags: BitFlags<CFlag>,
+    e: &Expr,
+    scope: &Scope,
+    top_id: ExprId,
+    at: StmtAt,
+    on_trait_declared: &mut dyn FnMut(&mut CompileCtx) -> Result<()>,
+) -> Result<(Node, Scope)> {
     let predeclared = matches!(at, StmtAt::Block { .. });
     // an attribute decorates a computation; a declaration has none
     let declaration = match &e.kind {
@@ -675,16 +709,19 @@ pub(crate) fn compile_statement(
         }
         ExprKind::Trait(t) => {
             let spec = ctx.shared_spec(e.clone());
-            if matches!(at, StmtAt::TopLevel) {
+            let def = if matches!(at, StmtAt::TopLevel) {
                 let mut later = env::Unsettled::default();
                 later.traits.push((0, t.name.as_str().into()));
                 let reopened = ctx.env.open_list(&scope.lexical, later);
-                let res = traits::Trait::compile(ctx, flags, spec, scope, t, top_id);
+                let res = traits::Trait::declare(ctx, &spec, scope, t);
                 ctx.env.close_list(&scope.lexical, reopened);
-                res
+                res?
             } else {
-                traits::Trait::compile(ctx, flags, spec, scope, t, top_id)
-            }
+                let def = traits::Trait::declare(ctx, &spec, scope, t)?;
+                on_trait_declared(ctx)?;
+                def
+            };
+            traits::Trait::compile_defaults(ctx, flags, spec, scope, t, def, top_id)
         }
         ExprKind::Impl(im) => {
             let spec = ctx.shared_spec(e.clone());

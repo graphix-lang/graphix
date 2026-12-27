@@ -434,8 +434,9 @@ async fn c_prune_wake_02_stands_since_nested_wake_preserves_moved() -> Result<()
 // c-prune-wake-04: TrackedFires canonicalizes aliases across dynamic module interfaces.
 #[tokio::test]
 async fn c_prune_wake_04_tracked_fires_canonicalizes_dynmod_aliases() -> Result<()> {
-    let src = literal!(
-        r#"
+    // Bump at step 6 (lands at 7 while step 1 reads `m::read_inner`): canonicalizing
+    // the inner/interface alias spends `m::x`, so step 2 skips 10 and waits for 20.
+    let template = r#"
         let _ = mod m dynamic {
             sig {
                 val x: i64;
@@ -445,25 +446,33 @@ async fn c_prune_wake_04_tracked_fires_canonicalizes_dynmod_aliases() -> Result<
             source "let mut x = 0; let bump = |v: i64| -> null { x <- v; null }; let read_inner = |k: i64| -> i64 x"
         };
         let mut step = 0;
-        step <- select step { n if n < 12 => n + 1, _ => never() };
-        let _ = m::bump(select step { 6 => 10, _ => never() });
-        let mut arm = 0;
-        arm <- select step { 2 => 1, 4 => 0, 9 => 1, _ => never() };
-        let mut hits = 0;
-        let _ = seq {
-            select live(arm) {
-                0 => { let _ = m::read_inner(0); never() },
-                _ => { hits <- live(m::x) ~ live(step); never() }
-            }
+        step <- select step { n if n < 14 => n + 1, _ => never() };
+        let _ = m::bump(select step { 6 => 10, 11 => 20, _ => never() });
+        let res = seq {
+            until live(step) >= 3;
+            STEP1;
+            live(uniq(m::x))
         };
-        (step, hits)
-        "#
+        (step, any(res, 0))
+        "#;
+    let spent = ArcStr::from(
+        template.replace("STEP1", "until live(m::read_inner(0) * 0 + step) >= 9"),
     );
-    for (mode, vals) in run_settled_all_modes(src).await? {
+    for (mode, vals) in run_settled_all_modes(spent).await? {
         assert_eq!(
             vals.last().map(ToString::to_string).as_deref(),
-            Some("[i64:12, i64:0]"),
-            "{mode:?}: {vals:?}"
+            Some("[i64:14, i64:20]"),
+            "spent {mode:?}: {vals:?}"
+        );
+    }
+    // Control: without `m::read_inner(0)` in step 1, `m::x`'s 10 stays pending
+    // and step 2 catches up on 10 instead of waiting for 20.
+    let unspent = ArcStr::from(template.replace("STEP1", "until live(step) >= 9"));
+    for (mode, vals) in run_settled_all_modes(unspent).await? {
+        assert_eq!(
+            vals.last().map(ToString::to_string).as_deref(),
+            Some("[i64:14, i64:10]"),
+            "unspent {mode:?}: {vals:?}"
         );
     }
     Ok(())

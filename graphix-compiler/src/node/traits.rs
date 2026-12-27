@@ -835,25 +835,22 @@ impl Trait {
         Ok((defaults, dscope.lexical))
     }
 
-    pub(crate) fn compile(
+    pub(crate) fn declare(
         ctx: &mut CompileCtx,
-        flags: BitFlags<CFlag>,
-        spec: Arc<Expr>,
+        spec: &Arc<Expr>,
         scope: &Scope,
         t: &TraitExpr,
-        top_id: ExprId,
-    ) -> Result<Node> {
-        let supers = supertraits(&ctx.env, &scope.lexical, t).at(&spec)?;
-        trait_outside_functions(&ctx.env, &scope.lexical, &t.name).at(&spec)?;
+    ) -> Result<Arc<TraitDef>> {
+        let supers = supertraits(&ctx.env, &scope.lexical, t).at(spec)?;
+        trait_outside_functions(&ctx.env, &scope.lexical, &t.name).at(spec)?;
         let tref = trait_ref(&scope.lexical, &t.name, spec.pos, &spec.ori);
         let mut sigs = t
             .methods
             .iter()
             .map(|m| method_decl(&ctx.env, m, &tref, &scope.lexical, &t.name, spec.pos))
             .collect::<Result<LPooled<Vec<_>>>>()
-            .at(&spec)?;
-        let def = ctx
-            .env
+            .at(spec)?;
+        ctx.env
             .deftrait(
                 &scope.lexical,
                 &t.name,
@@ -864,7 +861,18 @@ impl Trait {
                 t.name.pos_or(spec.pos),
                 spec.ori.clone(),
             )
-            .at(&spec)?;
+            .at(spec)
+    }
+
+    pub(crate) fn compile_defaults(
+        ctx: &mut CompileCtx,
+        flags: BitFlags<CFlag>,
+        spec: Arc<Expr>,
+        scope: &Scope,
+        t: &TraitExpr,
+        def: Arc<TraitDef>,
+        top_id: ExprId,
+    ) -> Result<Node> {
         let (defaults, _) =
             Self::compile_defaults_block(ctx, flags, &spec, scope, t, &def, top_id)?;
         // the node keeps its own declaration: deleting it removes the

@@ -5093,6 +5093,59 @@ async fn trait_own_name_in_val_bound_top_level_stmt() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn trait_own_name_in_val_bound_top_level_stmt_with_default() -> Result<()> {
+    use arcstr::ArcStr;
+    use graphix_package_core::testing::{init, next_update};
+    use tokio::sync::mpsc;
+    let (tx, mut rx) = mpsc::channel(1000);
+    let ctx = init(tx, crate::TEST_REGISTER).await?;
+    let _t = ctx
+        .rt
+        .compile(ArcStr::from(
+            "trait Ord { val rank: fn(self) -> i64; val above: fn<'b: Ord>(self, o: 'b) -> bool = |s, o| Ord::rank(s) > Ord::rank(o) }",
+        ))
+        .await?;
+    let _im =
+        ctx.rt.compile(ArcStr::from("impl Ord for i64 { let rank = |s| s }")).await?;
+    let call = ctx.rt.compile(ArcStr::from("Ord::above(2, 1)")).await?;
+    let val = next_update(&ctx.rt, &mut rx, call.exprs[0].id).await?;
+    assert_eq!(val, Value::Bool(true));
+    ctx.shutdown().await;
+    Ok(())
+}
+
+run!(
+    trait_default_sees_later_use_of_own_method_over_outer,
+    r#"{
+        let g = |x: i64| 999;
+        {
+            trait Show {
+                val f: fn(self) -> i64 = |s| 1;
+                val h: fn(self) -> i64 = |s| g(s)
+            };
+            use Show::f as g;
+            impl Show for i64 {};
+            (Show::h(1), g(1))
+        }
+    }"#,
+    prints("[i64:1, i64:1]");
+    FuseExpect::Jit
+);
+
+run!(
+    trait_default_with_later_other_trait_glob_use_refused,
+    r#"{
+        trait Show { val f: fn(self) -> i64 = |s| count([1]) };
+        trait Later { val count: fn(self) -> i64 };
+        impl Show for i64 {};
+        use Later::*;
+        Show::f(1)
+    }"#,
+    refused("imports from a declaration later");
+    FuseExpect::None
+);
+
 run!(
     dynamic_module_sig_trait_and_method_use_loads,
     r#"{
