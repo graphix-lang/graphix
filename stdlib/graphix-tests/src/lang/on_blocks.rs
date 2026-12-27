@@ -966,6 +966,25 @@ run!(
         };
         wake_event <- f(k)
     };
+    let r = &v;
+    let outer_wake_dir = select show {
+        true => on k { *r + k },
+        false => -1
+    };
+    let outer_wake_ev = select show {
+        true => on k {
+            let f = |x: i64| {
+                let q = &v;
+                *q + x
+            };
+            f(k)
+        },
+        false => -1
+    };
+    let mut log_owd = [];
+    log_owd <- outer_wake_dir ~ array::push(log_owd, outer_wake_dir);
+    let mut log_owe = [];
+    log_owe <- outer_wake_ev ~ array::push(log_owe, outer_wake_ev);
     let mut show2 = true;
     show2 <- select step { 5 => false, 16 => true, _ => never() };
     let mut wake_sleep_k = 0;
@@ -1069,12 +1088,23 @@ run!(
         _ => never()
     };
     select step {
-        26 => (at11, at18, at22, log_rebind, log_sr, log_nz, log_nc, log_nh),
+        26 => (
+            at11,
+            at18,
+            at22,
+            log_owd,
+            log_owe,
+            log_rebind,
+            log_sr,
+            log_nz,
+            log_nc,
+            log_nh
+        ),
         _ => never()
     }
 }"#,
     prints(
-        r#"[[i64:10, i64:11, [i64:11], i64:11], [i64:21, [i64:21], i64:21], [i64:20, i64:22, [i64:21], i64:21], [i64:0, i64:10, i64:100, i64:200, i64:200, i64:300, i64:300], [i64:0, i64:10, i64:100, i64:200, i64:300], [i64:0, i64:11, i64:22, i64:33], [i64:0, i64:12, i64:23, i64:34], [i64:0, i64:12, i64:23, i64:34]]"#
+        r#"[[i64:10, i64:11, [i64:11], i64:11], [i64:21, [i64:21], i64:21], [i64:20, i64:22, [i64:21], i64:21], [i64:11, i64:-1, i64:11, i64:22, i64:-1, i64:22, i64:33], [i64:11, i64:-1, i64:11, i64:22, i64:-1, i64:22, i64:33], [i64:0, i64:10, i64:100, i64:200, i64:200, i64:300, i64:300], [i64:0, i64:10, i64:100, i64:200, i64:300], [i64:0, i64:11, i64:22, i64:33], [i64:0, i64:12, i64:23, i64:34], [i64:0, i64:12, i64:23, i64:34]]"#
     )
 );
 

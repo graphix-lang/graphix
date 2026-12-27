@@ -1424,24 +1424,23 @@ impl Deref {
             }
             OnClock::Event(event_id) => {
                 let read = read_var_by(ctx, &event_id, self.top_id, None);
-                let (fired_tag, clock_cycle) = match &read {
-                    Some(VarRead::Late(tv)) if tv.tag().is_fired() => {
-                        (Some(tv.tag()), Some(ctx.rt.cycle()))
+                let (fired_tag, clock_cycle, present) = match &read {
+                    Some(VarRead::Late(tv)) => {
+                        let t = tv.tag();
+                        let f = t.is_fired();
+                        (f.then_some(t), f.then(|| ctx.rt.cycle()), !t.is_bottom())
                     }
                     Some(VarRead::Delivered(tv)) => {
                         let t = delivered_view(ctx.event, tv).tag();
-                        (t.is_fired().then_some(t), t.is_fired().then(|| ctx.rt.cycle()))
+                        let f = t.is_fired();
+                        (f.then_some(t), f.then(|| ctx.rt.cycle()), !t.is_bottom())
                     }
-                    Some(VarRead::Standing((tv, stamp))) if !tv.tag().is_bottom() => {
-                        (None, stamp.cycle())
+                    Some(VarRead::Standing((tv, stamp))) => {
+                        let p = !tv.tag().is_bottom();
+                        (None, p.then(|| stamp.cycle()).flatten(), p)
                     }
-                    _ => (None, None),
+                    None => (None, None, false),
                 };
-                let present = fired_tag.is_some()
-                    || matches!(
-                        read,
-                        Some(VarRead::Standing((tv, _))) if !tv.tag().is_bottom()
-                    );
                 if !present {
                     self.addr = None;
                     self.last_sample = None;
