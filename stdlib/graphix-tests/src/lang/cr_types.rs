@@ -2484,3 +2484,258 @@ run!(
     refused("Tr does not contain (fn(z: i64) -> i64, i64)");
     FuseExpect::None
 );
+
+run!(
+    read_at_sibling_type_through_covariant_aliases,
+    r##"{
+        type Opt2<'a> = Option<'a>;
+        type Page<'a> = {items: Array<'a>, next: [string, null]};
+        type Wrap<'a> = Page<Opt2<'a>>;
+        type RList<'a> = [`Cons('a, RList<'a>), `Nil];
+        let or2 = |x: Option<'a>, y: 'a| -> 'a select x { null as _ => y, v => v };
+        let or_opt2 = |x: Opt2<'a>, y: 'a| -> 'a select x { null as _ => y, v => v };
+        let add_page = |p: Page<'a>, xs: Array<'a>| -> Array<'a> array::concat(xs, p.items);
+        let add_wrap = |w: Wrap<'a>, xs: Array<Opt2<'a>>| -> Array<Opt2<'a>> array::concat(xs, w.items);
+        let hd = |xs: RList<'a>, d: 'a| -> 'a select xs { `Cons(h, _) => h, `Nil => d };
+        let mk = |v: 'a| -> RList<'a> `Cons(v, `Nil);
+        let r1: Array<[i64, null]> = or2(json::read(r"[1, null]")$, [1]);
+        let r2: Array<[i64, null]> = or_opt2(json::read(r"[1, null]")$, [1]);
+        let r3: Array<[i64, null]> = add_page(json::read(r#"{"items": [1, null], "next": null}"#)$, [1]);
+        let r4: Array<[i64, null]> = add_wrap(json::read(r#"{"items": [1, null], "next": null}"#)$, [1]);
+        let r5: Array<[i64, null]> = hd(mk(json::read(r"[1, null]")$), [1]);
+        (r1, r2, r3, r4, r5)
+    }"##,
+    prints(
+        "[[i64:1, null], [i64:1, null], [i64:1, i64:1, null], [i64:1, i64:1, null], [i64:1, null]]"
+    )
+);
+
+run!(
+    contravariant_and_invariant_aliases_preserve_polarity,
+    r#"{
+        type Sink<'a> = fn(x: 'a) -> i64;
+        type DoubleSink<'a> = Sink<Sink<'a>>;
+        type Cell<'a> = &mut 'a;
+        let run_sink = |cb: Sink<'a>, y: 'a| -> i64 cb(y);
+        let s = run_sink(|x: [i64, null]| select x { null as _ => 0, n => n }, str::parse("7")$);
+        let use_ds = |d: DoubleSink<'a>, y: 'a| -> 'a y;
+        let d_res: Array<[i64, null]> = use_ds(
+            |cb: Sink<Array<[i64, null]>>| cb([1, null]),
+            json::read(r"[1, null]")$
+        );
+        let mut cell_v: i64 = 10;
+        let set_cell = |c: Cell<'a>, y: 'a| -> 'a { *c <- y; y };
+        let c_res = set_cell(&mut cell_v, 20);
+        (s, d_res, c_res)
+    }"#,
+    prints("[i64:7, [i64:1, null], i64:20]")
+);
+
+run!(
+    dead_arm_over_untyped_param_with_inferred_helper_refused,
+    r#"{
+        let dbl = |x| x + x;
+        let f = |x| { let a = select x { null as _ => 0, v => 1 }; let d = dbl(x); a };
+        f(1)
+    }"#,
+    refused("pattern null will never match");
+    FuseExpect::None
+);
+
+run!(
+    dead_arm_over_untyped_param_with_declared_helper_refused,
+    r#"{
+        let dbd = 'a: Number + Singleton |x: 'a| -> 'a x + x;
+        let g = |x| { let a = select x { null as _ => 0, v => 1 }; let d = dbd(x); a };
+        g(1)
+    }"#,
+    refused("pattern null will never match");
+    FuseExpect::None
+);
+
+run!(
+    dead_arm_over_untyped_param_with_declared_binary_helper_refused,
+    r#"{
+        let dbd2 = 'a: Number + Singleton |x: 'a, y: 'a| -> 'a x + y;
+        let g = |x, y| { let a = select x { null as _ => 0, v => 1 }; let d = dbd2(x, y); a };
+        g(1, 2)
+    }"#,
+    refused("pattern null will never match");
+    FuseExpect::None
+);
+
+run!(
+    dead_arm_over_tuple_scrutinee_with_declared_helper_refused,
+    r#"{
+        let dbd = 'a: Number + Singleton |x: 'a| -> 'a x + x;
+        let g = |x, y| { let a = select (x, y) { (null, _) => 0, _ => 1 }; let d = dbd(x); a };
+        g(1, 2)
+    }"#,
+    refused("will never match");
+    FuseExpect::None
+);
+
+run!(
+    live_arm_over_untyped_param_with_declared_helper_runs,
+    r#"{
+        let dbd = 'a: Number + Singleton |x: 'a| -> 'a x + x;
+        let g = |x| { let a = select x { 0 => 10, v => v }; let d = dbd(x); a + d };
+        g(3)
+    }"#,
+    is(Value::I64(9))
+);
+
+run!(
+    layered_doubling_helpers_refuse_bad_swapped_comparison,
+    r#"{
+        let f0 = |x, y| x < y;
+        let f1 = |x, y| f0(x, y) || f0(y, x);
+        let f2 = |x, y| f1(x, y) || f1(y, x);
+        f2(1, "a")
+    }"#,
+    refused("cannot order i64 against string");
+    FuseExpect::None
+);
+
+run!(
+    layered_doubling_helpers_refuse_unordered_sort,
+    r#"{
+        let f0 = |a| array::sort(a);
+        let f1 = |a| array::concat(f0(a), f0(a));
+        f1([|x: i64| x])
+    }"#,
+    refused("must be Ordered");
+    FuseExpect::None
+);
+
+run!(
+    layered_doubling_helpers_refuse_conflicting_field_uses,
+    r#"{
+        let f = |s| { let a = s.a; let b = s.a; (a + 1, str::len(b)) };
+        f({a: 1})
+    }"#,
+    refused("string does not contain i64");
+    FuseExpect::None
+);
+
+run!(
+    unrelated_never_cells_keep_distinct_upper_bounds,
+    r#"{
+        let f = |_| { let a = never(); let b = never(); let _ = (a + 1, str::len(b)); 42 };
+        f(0)
+    }"#,
+    is(Value::I64(42));
+    FuseExpect::None
+);
+
+run!(
+    layered_doubling_helpers_null_or_value_runs,
+    r#"{
+        let f0 = |s| select s { null as _ => null, v => v };
+        let f1 = |s| { let a = f0(s); let b = f0(s); select a { null as _ => b, v => v } };
+        let f2 = |s| { let a = f1(s); let b = f1(s); select a { null as _ => b, v => v } };
+        let f3 = |s| { let a = f2(s); let b = f2(s); select a { null as _ => b, v => v } };
+        (f3(42), f3(null))
+    }"#,
+    prints("[i64:42, null]")
+);
+
+#[tokio::test(flavor = "current_thread")]
+async fn layered_doubling_helpers_and_many_calls_scale_without_blowup() -> Result<()> {
+    let (tx, _rx) = tokio::sync::mpsc::channel(100);
+    let ctx = TestCtx::start(config(tx, crate::TEST_REGISTER, vec![], |_| {})?).await?;
+    let depth = 15;
+    let shapes: &[(&str, &str, &str, &str)] = &[
+        (
+            "x == y",
+            "let f0 = |x, y| x == y;",
+            "let f{i} = |x, y| f{p}(x, y) && f{p}(x, y);",
+            "f{n}(1, 2)",
+        ),
+        (
+            "x < y swapped",
+            "let f0 = |x, y| x < y;",
+            "let f{i} = |x, y| f{p}(x, y) || f{p}(y, x);",
+            "f{n}(1, 2)",
+        ),
+        (
+            "x == 1",
+            "let f0 = |x| x == 1;",
+            "let f{i} = |x| f{p}(x) && f{p}(x);",
+            "f{n}(1)",
+        ),
+        ("s.a", "let f0 = |s| s.a;", "let f{i} = |s| f{p}(s) + f{p}(s);", "f{n}({a: 1})"),
+        (
+            "select literal",
+            "let f0 = |x| select x { 0 => 1, n => n };",
+            "let f{i} = |x| f{p}(x) + f{p}(x);",
+            "f{n}(1)",
+        ),
+        (
+            "max(x, y)",
+            "let f0 = |x, y| max(x, y);",
+            "let f{i} = |x, y| max(f{p}(x, y), f{p}(y, x));",
+            "f{n}(1, 2)",
+        ),
+        (
+            "array::map",
+            "let f0 = |a| array::map(a, |x| x);",
+            "let f{i} = |a| array::concat(f{p}(a), f{p}(a));",
+            "f{n}([1])",
+        ),
+        (
+            "array::sort",
+            "let f0 = |a| array::sort(a);",
+            "let f{i} = |a| array::concat(f{p}(a), f{p}(a));",
+            "f{n}([1])",
+        ),
+        (
+            "declared leaf",
+            "let f0 = 'a: Number + Singleton |x: 'a| x + x;",
+            "let f{i} = |x| f{p}(x) + f{p}(x);",
+            "f{n}(1)",
+        ),
+        (
+            "null or value",
+            "let f0 = |s| select s { null as _ => null, v => v };",
+            "let f{i} = |s| { let a = f{p}(s); let b = f{p}(s); select a { null as _ => b, v => v } };",
+            "f{n}(1)",
+        ),
+    ];
+    for (name, base, step, call) in shapes {
+        let mut src = String::from("{\n");
+        src.push_str(base);
+        src.push('\n');
+        for i in 1..=depth {
+            let line =
+                step.replace("{i}", &i.to_string()).replace("{p}", &(i - 1).to_string());
+            src.push_str(&line);
+            src.push('\n');
+        }
+        src.push_str(&call.replace("{n}", &depth.to_string()));
+        src.push_str("\n}");
+        let start = std::time::Instant::now();
+        ctx.rt
+            .check(Load::Text(ArcStr::from(src)), None)
+            .await
+            .map_err(|e| anyhow::anyhow!("shape {name} failed: {e:#}"))?;
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "shape {name} at depth {depth} took {:?}",
+            start.elapsed()
+        );
+    }
+
+    // One untyped parameter passed to 600 helper calls stays linear.
+    let calls = vec!["g(x)"; 600].join(", ");
+    let fanout_src = format!("{{\nlet g = |x| x;\nlet f = |x| [{calls}];\nf(1)\n}}");
+    let start = std::time::Instant::now();
+    ctx.rt.check(Load::Text(ArcStr::from(fanout_src)), None).await?;
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(3),
+        "600-call fanout check took {:?}",
+        start.elapsed()
+    );
+    ctx.shutdown().await;
+    Ok(())
+}
