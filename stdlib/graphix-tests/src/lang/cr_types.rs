@@ -1465,6 +1465,21 @@ run!(
 run!(
     bounds_type_app_in_union_and_alias_accepted,
     r#"{
+        trait Ctor {
+            val is_empty: fn(self<'a>) -> bool;
+            val fold_i: fn(self<i64>, i64, fn(i64, i64) -> i64) -> i64;
+        };
+        type L<'a> = [`C('a, L<'a>), `N];
+        let rec fold_l = |l: L<i64>, acc: i64, f: fn(i64, i64) -> i64| -> i64
+            select l { `N => acc, `C(x, rest) => fold_l(rest, f(acc, x), f) };
+        impl Ctor for L<'_> {
+            let is_empty = |l| select l { `N => true, `C(_, _) => false };
+            let fold_i = |l, init, f| fold_l(l, init, f)
+        };
+        impl Ctor for Array<'_> {
+            let is_empty = |a| array::len(a) == 0;
+            let fold_i = |a, init, f| array::fold(a, init, f)
+        };
         let f1 = 'c: Collection |d: 'c<i64>, c: ['c<i64>, null]| opt::or_default(c, d);
         let r1 = f1([2], [1]);
         let f2 = 'c: Collection |r: Result<'c<i64>, `E>| r$;
@@ -1475,9 +1490,30 @@ run!(
         let f4 = 'c: Collection |x: ['c<i64>, 'b], y: 'b| -> 'b y;
         let v: [Array<i64>, string] = "hi";
         let r4 = str::len(f4(v, "ok"));
-        (r1, r2, r3, r4)
+        let l: L<i64> = `C(1, `N);
+        let some = 'c: Ctor |c: 'c<i64>| -> ['c<i64>, null]
+            select Ctor::is_empty(c) { true => null, false => c };
+        let l_static = some(l);
+        let fs = [some];
+        let l_dyn = fs[0]$(l);
+        let total = 'c: Ctor |c: ['c<i64>, null]|
+            select c { null as _ => 0, c => Ctor::fold_i(c, 0, |a, x| a + x) };
+        let l_param = total(l);
+        let g: fn(c: L<i64>) -> [L<i64>, null] = some;
+        let l_assign = g(l);
+        let to_maybe = 'c: Ctor |c: 'c<i64>| -> Maybe<'c<i64>> c;
+        let l_maybe = to_maybe(l);
+        let unwrap_res = 'c: Ctor |r: Result<'c<i64>, `E>| r$;
+        let l_res = unwrap_res(l);
+        let f5 = 'c: Ctor |x: ['c<i64>, 'b], d: 'c<i64>, y: 'b| -> 'b y;
+        let lv: [L<i64>, string] = "ok";
+        let r5 = str::len(f5(lv, l, "ok"));
+        let r5_amb = f5(l, [1], l);
+        (r1, r2, r3, r4, l_static, l_dyn, l_param, l_assign, l_maybe, l_res, r5, r5_amb)
     }"#,
-    prints("[[i64:1], [i64:1], [i64:1], i64:2]")
+    prints(
+        r#"[[i64:1], [i64:1], [i64:1], i64:2, ["C", i64:1, "N"], ["C", i64:1, "N"], i64:1, ["C", i64:1, "N"], ["C", i64:1, "N"], ["C", i64:1, "N"], i64:2, ["C", i64:1, "N"]]"#
+    )
 );
 
 run!(
@@ -2159,5 +2195,292 @@ run!(
         0
     }"#,
     refused("missing match cases");
+    FuseExpect::None
+);
+
+run!(
+    never_type_settled_in_generic_instance_jit_and_interp,
+    r#"{
+        let f = |x: i64| { let r: Array<i64> = never<Array<'q>>(); array::len(r) + x };
+        any(f(1), 7)
+    }"#,
+    is(Value::I64(7))
+);
+
+run!(
+    never_type_settled_across_polymorphic_instances,
+    r#"{
+        let f = |t| { let mut r = never<Array<'q>>(); r <- [t]; r };
+        (f(1), f("s"))
+    }"#,
+    prints(r#"[[i64:1], ["s"]]"#);
+    FuseExpect::None
+);
+
+run!(
+    never_unmet_variable_returned_and_discarded,
+    r#"{
+        let f = |y: i64| { never<'a>(); y };
+        let g = |y: i64| never<'a>();
+        let _ = g(1);
+        { never<'b>(); f(1) }
+    }"#,
+    is(Value::I64(1))
+);
+
+run!(
+    never_type_in_native_select_arm_fuses,
+    r#"{
+        let f = |x: i64, y: i64| #[native] select x { 0 => never<'q>(), _ => y };
+        f(1, 42)
+    }"#,
+    is(Value::I64(42))
+);
+
+run!(
+    typedef_bounded_param_applied_to_bounded_typedef_self_trait_unbounded_and_compound,
+    r#"{
+        type Point<'a: Number> = {x: 'a, y: 'a};
+        type Line<'a: Number> = {from: Point<'a>, to: Point<'a>};
+        type Line2<'a> = {from: Point<'a>};
+        type Tree<'a: Number> = [`Leaf, `Node('a, Tree<'a>)];
+        type Page<'r: sys::io::Read> = {reply: http::Reply<'r>};
+        trait Tr { val v: fn(self) -> i64 };
+        impl Tr for i64 { let v = |x| x };
+        type Boxed<'r: Tr> = {item: 'r};
+        type Holder<'r: Tr> = {b: Boxed<'r>};
+        type OptNum<'a: [Number, null]> = {v: 'a};
+        type WrapOpt<'a> = OptNum<['a, null]>;
+        let l: Line<f64> = {from: {x: 0., y: 0.}, to: {x: 1., y: 1.}};
+        let l2: Line2<f64> = {from: {x: 2., y: 3.}};
+        let t: Tree<i64> = `Node(1, `Leaf);
+        let h: Holder<i64> = {b: {item: 5}};
+        let w: WrapOpt<i64> = {v: 9};
+        let p: [Page<sys::io::Cursor>, null] = null;
+        let _ = p;
+        (l.to.x, l2.from.y, t, Tr::v(h.b.item), w.v)
+    }"#,
+    prints(r#"[f64:1., f64:3., ["Node", i64:1, "Leaf"], i64:5, i64:9]"#)
+);
+
+run!(
+    typedef_unbounded_param_forwarding_to_bounded_typedef_refuses_bad_inst,
+    r#"{
+        type Point<'a: Number> = {x: 'a, y: 'a};
+        type Line<'a> = {from: Point<'a>};
+        let bad: Line<string> = {from: {x: "a", y: "b"}};
+        bad.from.x
+    }"#,
+    refused("Line<string> does not contain");
+    FuseExpect::None
+);
+
+run!(
+    typedef_compound_param_forwarding_to_bounded_typedef_refuses_bad_inst,
+    r#"{
+        type OptNum<'a: [Number, null]> = {v: 'a};
+        type WrapOpt<'a> = OptNum<['a, null]>;
+        let bad: WrapOpt<string> = {v: "x"};
+        bad.v
+    }"#,
+    refused("does not contain");
+    FuseExpect::None
+);
+
+run!(
+    concrete_variable_in_inferred_return_refused_in_map,
+    r#"{
+        let g = 'b: Concrete |y: 'b| |n: i64| -> ['b, null] select n { 0 => null, _ => y };
+        let f = |x| { get: g, x };
+        let r = array::map([1, 2], f);
+        r[0]$.x
+    }"#,
+    refused("the type 'b must be known here");
+    FuseExpect::None
+);
+
+run!(
+    concrete_variable_in_inferred_return_refused_direct_call,
+    r#"{
+        let g = 'b: Concrete |y: 'b| |n: i64| -> ['b, null] select n { 0 => null, _ => y };
+        let f = |x| { get: g, x };
+        f(1).x
+    }"#,
+    refused("the type 'b must be known here");
+    FuseExpect::None
+);
+
+run!(
+    concrete_variable_in_inferred_return_accepted_when_decided,
+    r#"{
+        let g = 'b: Concrete |y: 'b| |n: i64| -> ['b, null] select n { 0 => null, _ => y };
+        let f = |x| { get: g, x };
+        let r: {get: fn(y: i64) -> fn(n: i64) -> [i64, null], x: i64} = f(1);
+        r.get(7)(1)$
+    }"#,
+    is(Value::I64(7));
+    FuseExpect::None
+);
+
+run!(
+    state_union_destructured_and_rebuilt_all_shapes_accepted,
+    r#"{
+        let mut st1 = (0, 1);
+        let ev = 1;
+        st1 <- select (ev, ev ~ st1) { (n, (a, b)) => (a, b + n) };
+        let mut st2 = (0, 1);
+        let ((a2, b2), n2) = (ev ~ st2, ev);
+        st2 <- (a2, b2 + n2);
+        let unsampled = || {
+            let mut st3 = (0, 1);
+            let ((a3, b3), n3) = (st3, 1);
+            st3 <- (a3, b3 + n3);
+            st3
+        };
+        let _ = unsampled;
+        let rec fib = |st, n| select (st, n) {
+            ((a, _), 0) => a,
+            ((a, b), n) => fib((b, a + b), n - 1)
+        };
+        let folded = array::fold([1, 2], (0, 1), |st, t| select (st, t) {
+            ((a, _), 1) => (a, t),
+            (st, _) => st
+        });
+        (fib((0, 1), 10), folded, st1.0 + st2.0)
+    }"#,
+    prints("[i64:55, [i64:0, i64:1], i64:0]")
+);
+
+run!(
+    declared_var_into_open_union_keeps_var_not_bound,
+    r#"{
+        type Opt2<'a> = Option<'a>;
+        let f1 = |x: 'a, y: 'a| -> 'a opt::or_default(x, y);
+        let f2 = 'a: Any |x: 'a, y: 'a| -> 'a opt::or_default(x, y);
+        let f3 = 'a: Number |x: 'a, y: 'a| -> 'a opt::or_default(x, y);
+        let f4 = 'a: {id: i64} |x: 'a, y: 'a| -> 'a opt::or_default(x, y);
+        let un = |v: ['q, null]| -> ['q, null] v;
+        let f5 = 'a: Number |x: 'a| un(x);
+        let r5: [i64, null] = f5(1);
+        let f6 = 'b: Number, 'a: 'b |x: 'a, y: 'a| -> 'a opt::or_default(x, y);
+        let f7 = 'a: [i64, null] |x: 'a| opt::or_default(x, 0) + 1;
+        let f8 = 'a: Array<i64> |x: 'a| {
+            let take = |v: [Array<'q>, null]| -> [Array<'q>, null] v;
+            take(x)
+        };
+        let f9 = 'a: Number |x: 'a, y: 'a| -> 'a {
+            let take = |v: [Opt2<'q>, string], d: 'q| -> 'q d;
+            take(x, y)
+        };
+        let f10 = 'a: [Option<i64>, string] |x: 'a| -> [i64, string] opt::or_default(x, 0);
+        let r10a: [Option<i64>, string] = null;
+        let r10b: [Option<i64>, string] = "ok";
+        (f1(1, 2), f2(1, 2), f3(1, 2), f4({id: 1}, {id: 2}).id, r5$, f6(3, 4), f7(5), f8([9])$, f9(7, 8), f10(r10a), f10(r10b))
+    }"#,
+    prints(
+        r#"[i64:1, i64:1, i64:1, i64:1, i64:1, i64:3, i64:6, [i64:9], i64:8, i64:0, "ok"]"#
+    )
+);
+
+run!(
+    trait_param_into_option_combinators_checks_and_runs,
+    r#"{
+        trait S { val s: fn(self) -> i64 };
+        impl S for i64 { let s = |x| x };
+        let f1 = |x: S| S::s(opt::or_default(x, x));
+        let f2 = |x: S| opt::or_default(x, x);
+        let f3 = |c: bool, x: S| {
+            let r = select c { true => x, false => null };
+            opt::map(r, |v| S::s(v))
+        };
+        (f1(1), S::s(f2(2)), f3(true, 3)$)
+    }"#,
+    prints("[i64:1, i64:2, i64:3]")
+);
+
+run!(
+    nested_generic_helper_comparison_and_select_in_declared_fn,
+    r#"{
+        let f_cmp_filter = 'a: Discernible |x: 'a, l: Array<i64>| {
+            let is = |p| (x, p) == (x, 2);
+            array::filter(l, is)
+        };
+        let f_cmp_ret = 'a: Discernible |x: 'a| {
+            let is = |p| (x, p) == (x, 2);
+            is
+        };
+        let f_cmp_direct = 'a: Discernible |x: 'a| {
+            let is = |p| (x, p) == (x, 2);
+            is(2)
+        };
+        let f_sel_filter = 'a: Discernible |x: 'a, l: Array<i64>| {
+            let is = |p| select (x, p) { (_, 1) => true, _ => false };
+            array::filter(l, is)
+        };
+        let f_sel_ret = 'a: Discernible |x: 'a| {
+            let is = |p| select (x, p) { (_, 1) => true, _ => false };
+            is
+        };
+        let s1 = f_cmp_ret("k");
+        let s2 = f_sel_ret("k");
+        (f_cmp_filter("k", [1, 2]), s1(2), f_cmp_direct("k"), f_sel_filter("k", [1, 2]), s2(1))
+    }"#,
+    prints("[[i64:2], true, true, [i64:1], true]")
+);
+
+run!(
+    contract_passthrough_preserves_dead_end_ordered_sink_on_tuple_refused,
+    r#"{
+        let g0 = |y| { let t = (y, 1); let _ = t < t; t };
+        g0(|z: i64| z)
+    }"#,
+    refused("Ordered");
+    FuseExpect::None
+);
+
+run!(
+    contract_passthrough_preserves_dead_end_ordered_sink_through_array_refused,
+    r#"{
+        let g0 = |y| { let t = (y, 1); let _ = t < t; let arr = [t]; arr };
+        g0(|z: i64| z)
+    }"#,
+    refused("Ordered");
+    FuseExpect::None
+);
+
+run!(
+    contract_passthrough_preserves_dead_end_data_and_trait_sinks_valid,
+    r#"{
+        trait Tr { val f: fn(self) -> i64 };
+        impl Tr for (i64, i64) { let f = |x| x.0 };
+        let need = 'a: Tr |x: 'a| Tr::f(x);
+        let g1 = |y| { let t = (y, 1); let _ = json::write_str(t); t };
+        let g2 = |y| { let t = (y, 1); let _ = json::write_str(t); let arr = [t]; arr };
+        let g3 = |y| { let t = (y, 1); let _ = need(t); t };
+        (g1(1), g2(2), g3(3))
+    }"#,
+    prints("[[i64:1, i64:1], [[i64:2, i64:1]], [i64:3, i64:1]]")
+);
+
+run!(
+    contract_passthrough_preserves_dead_end_json_data_sink_refused,
+    r#"{
+        let g0 = |y| { let t = (y, 1); let _ = json::write_str(t); t };
+        g0(|z: i64| z)
+    }"#,
+    refused("is not data");
+    FuseExpect::None
+);
+
+run!(
+    contract_passthrough_preserves_dead_end_trait_sink_refused,
+    r#"{
+        trait Tr { val f: fn(self) -> i64 };
+        impl Tr for (i64, i64) { let f = |x| x.0 };
+        let need = 'a: Tr |x: 'a| Tr::f(x);
+        let g0 = |y| { let t = (y, 1); let _ = need(t); t };
+        g0(|z: i64| z)
+    }"#,
+    refused("Tr does not contain (fn(z: i64) -> i64, i64)");
     FuseExpect::None
 );

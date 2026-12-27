@@ -1097,6 +1097,9 @@ impl TypeRef {
         for ((_, bound), arg) in def.params.iter().zip(self.params.iter()) {
             let Some(bound) = bound else { continue };
             let bound = bound.replace_tvars(&known);
+            if bound.has_param() {
+                continue;
+            }
             match arg.open_var(env) {
                 Some(ops::OpenVarOwned::Cell(tv)) => {
                     if commit {
@@ -1125,17 +1128,23 @@ impl TypeRef {
                             ops::OpenVarOwned::Scheme(_) => (),
                         }
                     }
-                    match bound.check_contains(env, arg) {
-                        Err(e) if unseen(&e) => (),
-                        held => held?,
+                    if !arg.has_param() {
+                        match bound.check_contains(env, arg) {
+                            Err(e) if unseen(&e) => (),
+                            held => held?,
+                        }
                     }
                 }
-                None => match bound.decided_holds(env, arg) {
-                    Ok(true) => (),
-                    Ok(false) => return Ok(false),
-                    Err(e) if unseen(&e) => (),
-                    Err(e) => return Err(e),
-                },
+                None => {
+                    if !arg.has_param() {
+                        match bound.decided_holds(env, arg) {
+                            Ok(true) => (),
+                            Ok(false) => return Ok(false),
+                            Err(e) if unseen(&e) => (),
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
             }
         }
         Ok(true)
@@ -1299,6 +1308,9 @@ impl TypeRef {
         for ((_, bound), arg) in def.params.iter().zip(self.params.iter()) {
             let Some(bound) = bound else { continue };
             let bound = bound.replace_tvars(&known);
+            if bound.has_param() {
+                continue;
+            }
             match arg.open_var(env) {
                 Some(ops::OpenVarOwned::Cell(tv)) => add_bound(&tv, &bound)?,
                 Some(ops::OpenVarOwned::Rigid(r)) => check_rigid(&r, &bound)?,
@@ -1311,27 +1323,7 @@ impl TypeRef {
                             ops::OpenVarOwned::Scheme(sr) => check_scheme(&sr, &bound)?,
                         }
                     }
-                    // CR claude for claude: [bug/high] A typedef's own parameter
-                    // reaches this test as if it were a decided type, so no typedef can
-                    // apply another typedef, or itself, to its parameter where that
-                    // parameter is bounded by a concrete type or a trait. `type
-                    // Point<'a: Number> = {x: 'a, y: 'a}; type Line<'a: Number> =
-                    // {from: Point<'a>, to: Point<'a>}` is refused with "Number does
-                    // not contain 'a". So are the recursive `type Tree<'a: Number> =
-                    // [`Leaf, `Node('a, Tree<'a>)]` and `type Page<'r: sys::io::Read> =
-                    // {reply: http::Reply<'r>}`. In a definition's body the formal is a
-                    // `Type::Param`: `open_var` answers None for it and `has_unbound`
-                    // does not count it. Skip the test where the argument or the bound
-                    // holds a `Param` (`TypeFlags::PARAM`): every expansion holds the
-                    // bound against the actual argument in `hold_bounds_of`. Do not ask
-                    // instead that the enclosing definition declare the bound: `type
-                    // Line<'a> = {from: Point<'a>}` checked before formals became
-                    // `Type::Param`, and should again. Pin all four programs, and one
-                    // with a compound argument (`P<['a, null]>` where P's bound is
-                    // `[Number, null]`). probe:
-                    // design/review-2026-12-26/repro/t-setops-bounded-param-typedef.gx
-                    // (t-setops-01)
-                    if !arg.has_unbound() && !bound.has_unbound() {
+                    if !arg.has_unbound() && !bound.has_unbound() && !arg.has_param() {
                         bound.check_contains(env, arg)?
                     }
                 }
@@ -1662,6 +1654,12 @@ impl Type {
     #[inline]
     pub fn is_tvar_free(&self) -> bool {
         self.type_flags().is_empty()
+    }
+
+    /// Whether this type holds a typedef formal parameter (`Type::Param`). O(1).
+    #[inline]
+    pub fn has_param(&self) -> bool {
+        self.type_flags().contains(TypeFlags::PARAM)
     }
 
     pub(crate) fn contains_fn_structural(&self) -> bool {

@@ -855,13 +855,21 @@ impl Never {
             .map(|e| compiler::compile_sink(ctx, flags, e.clone(), scope, top_id))
             .collect::<Result<Box<[_]>>>()?;
         let typ = match typ {
-            Some(t) => lambda::body_annotation(
-                ctx,
-                flags,
-                t,
-                &scope.lexical,
-                lambda::AnnotationKind::Value,
-            )?,
+            Some(t) => {
+                let t = lambda::body_annotation(
+                    ctx,
+                    flags,
+                    t,
+                    &scope.lexical,
+                    lambda::AnnotationKind::Value,
+                )?;
+                let level = current_level();
+                match &t {
+                    Type::Fn(ft) => ft.claim(level),
+                    t => t.claim_free(level),
+                }
+                t
+            }
             None => Type::Bottom,
         };
         Ok(Self::with(spec, typ, n))
@@ -939,31 +947,18 @@ impl Update for Never {
         let mut r = Ok(());
         applications(&self.typ, &ctx.env, &mut r);
         wrap!(self, r)?;
+        wrap!(self, self.typ.check_contains(&ctx.env, &Type::Bottom))?;
         self.typecheck0_with(ctx, &mut |n, ctx| n.typecheck0(ctx))
     }
 
-    // CR claude for claude: [bug/high] An instance never takes the type of its
-    // `never<T>()` from its definition's row: this recurses into the arguments and
-    // leaves `self.typ` alone, where the other nodes with a type of their own call
-    // `InstanceTypes::settle`. A variable written in T is made afresh for each
-    // instance, so it stays unbound even where the definition's check decided it.
-    // Fused, that aborts the process: in `let f = |x: i64| { let r: Array<i64> =
-    // never<Array<'q>>(); array::len(r) + x }; f(1)` the open type does not freeze,
-    // `emit_never_node` emits the zero placeholder of a plain Value, and `array::len`
-    // reads it as an array ("zero ValArray bits", an `assert!`, so not only in debug
-    // builds). Node-walked, a debug build panics in `assert_node_zonked`; and
-    // `#[native]` refuses a select with such an arm ("doesn't freeze concrete").
-    // --check accepts each. `let r: Array<'q> = never()` works. Settle `self.typ` here
-    // before the arguments. probes:
-    // design/review-2026-12-26/repro/c-node-mod-never-type-unsettled-jit-abort.gx,
-    // design/review-2026-12-26/repro/c-node-mod-never-type-unsettled-in-instance.gx
-    // Also reported as (x-panics-01) with x-panics-never-unmet-variable.gx.
-    // (c-node-mod-01)
     fn typecheck0_instance(
         &mut self,
         ctx: &mut CompileCtx,
         types: &mut lambda::InstanceTypes,
     ) -> Result<()> {
+        if !types.settle(ctx, &self.spec, &mut self.typ)? {
+            wrap!(self, self.typ.check_contains(&ctx.env, &Type::Bottom))?;
+        }
         self.typecheck0_with(ctx, &mut |n, ctx| n.typecheck0_instance(ctx, types))
     }
 

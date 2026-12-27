@@ -1145,6 +1145,283 @@ fn contract_passthrough_keeps_chained_wrappers_constant_size() {
 }
 
 #[test]
+fn contract_passthrough_keeps_doubling_arithmetic_comparison_unread_and_union_constant() {
+    use crate::TypSlice;
+    crate::typ::bounds::scoped(|| {
+        let (env, _) = typed(&[], "null");
+        let num = Type::Primitive(netidx_value::Typ::number());
+        let single = Type::Bound(Bound::Singleton);
+        let disc = Type::Bound(Bound::Discernible);
+        let bool_t = parsed(&env, "bool");
+        let i64_t = parsed(&env, "i64");
+
+        // 1. Doubly-calling arithmetic DAG: f_i(x) = f_{i-1}(x) + f_{i-1}(x)
+        {
+            let mut s = Solving::default();
+            let m0 = s.mark();
+            let (_x0, tx0) = var_at("_x0", 1);
+            let (_r0, tr0) = var_at("_r0", 1);
+            s.constrain(&env, &tr0, &num).unwrap();
+            s.constrain(&env, &tr0, &single).unwrap();
+            s.constrain(&env, &tx0, &tr0).unwrap();
+            s.constrain(&env, &tr0, &tx0).unwrap();
+            let f0 = over(&env, "fn(x: 'a) -> 'b", &[("a", &tx0), ("b", &tr0)]);
+            s.generalize(&env, &f0, 0, m0).unwrap();
+
+            let mut prev = f0;
+            for i in 1..=20 {
+                let mi = s.mark();
+                let (xi, txi) = var_at(&format!("_x{i}"), 1);
+                let (_ri, tri) = var_at(&format!("_r{i}"), 1);
+                s.constrain(&env, &tri, &num).unwrap();
+                s.constrain(&env, &tri, &single).unwrap();
+                for _ in 0..2 {
+                    let inst = s.instantiate(&prev, 0, xi.level());
+                    let Type::Fn(ft) = &inst else { panic!("expected fn") };
+                    s.constrain(&env, &txi, &ft.args[0].typ).unwrap();
+                    s.constrain(&env, &ft.rtype, &tri).unwrap();
+                    s.constrain(&env, &tri, &ft.rtype).unwrap();
+                }
+                let fi = over(&env, "fn(x: 'a) -> 'b", &[("a", &txi), ("b", &tri)]);
+                s.generalize(&env, &fi, 0, mi).unwrap();
+                let sealed = crate::typ::SchemeGraph::seal(&fi);
+                let slots = sealed.map.len();
+                assert!(
+                    slots <= 2,
+                    "arith f{i} should keep <= 2 sealed slots, got {slots}"
+                );
+                prev = sealed.typ;
+            }
+            let inst = s.instantiate(&prev, 0, Level::TOP);
+            s.constrain(&env, &inst, &parsed(&env, "fn(x: i64) -> i64")).unwrap();
+            s.finish(&env).unwrap();
+        }
+
+        // 2. Doubly-calling comparison DAG: f0(x) = x == x; f_i(x) = f_{i-1}(x) && f_{i-1}(x)
+        {
+            let mut s = Solving::default();
+            let m0 = s.mark();
+            let (_x0, tx0) = var_at("_x0", 1);
+            let (_c0, tc0) = var_at("_c0", 1);
+            s.constrain(&env, &tx0, &tc0).unwrap();
+            s.declare(&_c0, disc.clone());
+            s.compare(tc0.clone(), tc0.clone(), false);
+            let f0 = over(&env, "fn(x: 'a) -> bool", &[("a", &tx0)]);
+            s.generalize(&env, &f0, 0, m0).unwrap();
+
+            let mut prev = f0;
+            for i in 1..=20 {
+                let mi = s.mark();
+                let (xi, txi) = var_at(&format!("_x{i}"), 1);
+                for _ in 0..2 {
+                    let inst = s.instantiate(&prev, 0, xi.level());
+                    let Type::Fn(ft) = &inst else { panic!("expected fn") };
+                    s.constrain(&env, &txi, &ft.args[0].typ).unwrap();
+                    s.constrain(&env, &ft.rtype, &bool_t).unwrap();
+                }
+                let fi = over(&env, "fn(x: 'a) -> bool", &[("a", &txi)]);
+                s.generalize(&env, &fi, 0, mi).unwrap();
+                let sealed = crate::typ::SchemeGraph::seal(&fi);
+                let slots = sealed.map.len();
+                assert!(
+                    slots <= 2,
+                    "cmp f{i} should keep <= 2 sealed slots, got {slots}"
+                );
+                prev = sealed.typ;
+            }
+            let inst = s.instantiate(&prev, 0, Level::TOP);
+            s.constrain(&env, &inst, &parsed(&env, "fn(x: i64) -> bool")).unwrap();
+            s.finish(&env).unwrap();
+        }
+
+        // 3. Doubly-calling with unread let: f_i(x) = { let _ = f_{i-1}(x); f_{i-1}(x) }
+        {
+            let mut s = Solving::default();
+            let m0 = s.mark();
+            let (_x0, tx0) = var_at("_x0", 1);
+            let (_r0, tr0) = var_at("_r0", 1);
+            s.constrain(&env, &tx0, &tr0).unwrap();
+            let f0 = over(&env, "fn(x: 'a) -> 'b", &[("a", &tx0), ("b", &tr0)]);
+            s.generalize(&env, &f0, 0, m0).unwrap();
+
+            let mut prev = f0;
+            for i in 1..=20 {
+                let mi = s.mark();
+                let (xi, txi) = var_at(&format!("_x{i}"), 1);
+                let (_ri, tri) = var_at(&format!("_r{i}"), 1);
+                // First call's result goes to an unread local cell.
+                let inst0 = s.instantiate(&prev, 0, xi.level());
+                let Type::Fn(ft0) = &inst0 else { panic!("expected fn") };
+                s.constrain(&env, &txi, &ft0.args[0].typ).unwrap();
+                // Second call's result is returned.
+                let inst1 = s.instantiate(&prev, 0, xi.level());
+                let Type::Fn(ft1) = &inst1 else { panic!("expected fn") };
+                s.constrain(&env, &txi, &ft1.args[0].typ).unwrap();
+                s.constrain(&env, &ft1.rtype, &tri).unwrap();
+                let fi = over(&env, "fn(x: 'a) -> 'b", &[("a", &txi), ("b", &tri)]);
+                s.generalize(&env, &fi, 0, mi).unwrap();
+                let sealed = crate::typ::SchemeGraph::seal(&fi);
+                let slots = sealed.map.len();
+                assert!(
+                    slots <= 2,
+                    "unread f{i} should keep <= 2 sealed slots, got {slots}"
+                );
+                prev = sealed.typ;
+            }
+            let inst = s.instantiate(&prev, 0, Level::TOP);
+            s.constrain(&env, &inst, &parsed(&env, "fn(x: i64) -> i64")).unwrap();
+            s.finish(&env).unwrap();
+        }
+
+        // 4. Doubly-calling union-of-tuples return with per-arm call-result and
+        // select-result cells (real Call/Select graph):
+        // g0(y) = (y, i64); g_i(y) = select k { 0 => g_{i-1}(y), _ => g_{i-1}(y) }
+        {
+            let mut s = Solving::default();
+            let m0 = s.mark();
+            let (_y0, ty0) = var_at("_y0", 1);
+            let (_r0, tr0) = var_at("_r0", 1);
+            let tup0 = Type::Tuple(TypSlice::from_iter([ty0.clone(), i64_t.clone()]));
+            s.constrain(&env, &tup0, &tr0).unwrap();
+            let g0 = over(&env, "fn(y: 'a) -> 'b", &[("a", &ty0), ("b", &tr0)]);
+            s.generalize(&env, &g0, 0, m0).unwrap();
+
+            let mut prev = g0;
+            for i in 1..=20 {
+                let mi = s.mark();
+                let (yi, tyi) = var_at(&format!("_y{i}"), 1);
+                let (_sel, tsel) = var_at(&format!("_sel{i}"), 1);
+                let (_ri, tri) = var_at(&format!("_r{i}"), 1);
+                for arm in 0..2 {
+                    let (_call, tcall) = var_at(&format!("_c{i}_{arm}"), 1);
+                    let inst = s.instantiate(&prev, 0, yi.level());
+                    let Type::Fn(ft) = &inst else { panic!("expected fn") };
+                    s.constrain(&env, &tyi, &ft.args[0].typ).unwrap();
+                    s.constrain(&env, &ft.rtype, &tcall).unwrap();
+                    s.constrain(&env, &tcall, &tsel).unwrap();
+                }
+                s.constrain(&env, &tsel, &tri).unwrap();
+                let gi = over(&env, "fn(y: 'a) -> 'b", &[("a", &tyi), ("b", &tri)]);
+                s.generalize(&env, &gi, 0, mi).unwrap();
+                let sealed = crate::typ::SchemeGraph::seal(&gi);
+                let slots = sealed.map.len();
+                assert!(
+                    slots <= 2,
+                    "select-union g{i} should keep <= 2 sealed slots, got {slots}"
+                );
+                if let Type::Fn(ft) = &sealed.typ {
+                    assert!(
+                        !matches!(&ft.rtype, Type::Set(_)),
+                        "select-union g{i} return should collapse duplicates, got {}",
+                        ft.rtype
+                    );
+                }
+                prev = sealed.typ;
+            }
+            let inst = s.instantiate(&prev, 0, Level::TOP);
+            s.constrain(&env, &inst, &parsed(&env, "fn(y: string) -> (string, i64)"))
+                .unwrap();
+            s.finish(&env).unwrap();
+        }
+
+        // 5. Numeric helper squeezed to f64 (shader smooth/hash shape):
+        // f64 <= x <= f64 with intermediate op/result cells contracts to 0 slots.
+        {
+            let f64_t = parsed(&env, "f64");
+            let mut s = Solving::default();
+            let m0 = s.mark();
+            let (_x, tx) = var_at("_x", 1);
+            let (_op, top) = var_at("_op", 1);
+            let (_mid, tmid) = var_at("_mid", 1);
+            let (_r, tr) = var_at("_r", 1);
+            s.constrain(&env, &f64_t, &top).unwrap();
+            s.constrain(&env, &top, &f64_t).unwrap();
+            s.constrain(&env, &tx, &top).unwrap();
+            s.constrain(&env, &top, &tx).unwrap();
+            s.constrain(&env, &top, &num).unwrap();
+            s.constrain(&env, &top, &single).unwrap();
+            s.constrain(&env, &top, &tmid).unwrap();
+            s.constrain(&env, &tmid, &f64_t).unwrap();
+            s.constrain(&env, &tmid, &tr).unwrap();
+            let f = over(&env, "fn(x: 'a) -> 'b", &[("a", &tx), ("b", &tr)]);
+            s.generalize(&env, &f, 0, m0).unwrap();
+            let sealed = crate::typ::SchemeGraph::seal(&f);
+            assert_eq!(
+                sealed.map.len(),
+                0,
+                "squeezed f64 helper should contract to 0 sealed slots, got {}",
+                sealed.map.len()
+            );
+            assert_eq!(super::deep(&sealed.typ), parsed(&env, "fn(x: f64) -> f64"));
+            s.finish(&env).unwrap();
+        }
+
+        // 6. Intermediate single-non-var-lower cell feeding a dead-end constraint
+        // sink (`_t <= sink <= Ordered`, both declared and via `compare`, matching
+        // `t < t` and `json::write_str(t)`) must NOT be contracted away: `sink` is
+        // only reachable via `_t.upper`, so contracting `_t` would drop `Ordered`
+        // and orphan `sink`.
+        for (sink_name, with_compare) in [("_cmp", false), ("_cmp", true), ("a", false)] {
+            let mut s = Solving::default();
+            let m0 = s.mark();
+            let (_y, ty) = var_at("_y", 1);
+            let (_t, tt) = var_at("_t", 1);
+            let (sink, tsink) = var_at(sink_name, 1);
+            let (_r, tr) = var_at("_r", 1);
+            let tup = Type::Tuple(TypSlice::from_iter([ty.clone(), i64_t.clone()]));
+            s.constrain(&env, &tup, &tt).unwrap();
+            s.constrain(&env, &tt, &tsink).unwrap();
+            s.declare(&sink, Type::Bound(Bound::Ordered));
+            if with_compare {
+                s.compare(tsink.clone(), tsink.clone(), true);
+            }
+            s.constrain(&env, &tt, &tr).unwrap();
+            let g = over(&env, "fn(y: 'a) -> 'b", &[("a", &ty), ("b", &tr)]);
+            s.generalize(&env, &g, 0, m0).unwrap();
+            let sealed = crate::typ::SchemeGraph::seal(&g);
+            if sink_name == "a" {
+                assert!(
+                    sealed.map.contains_key(&sink.cell_addr()),
+                    "pinned dead-end Ordered sink must remain sealed (sink={sink_name}, cmp={with_compare})"
+                );
+            }
+            let inst = s.instantiate(&sealed.typ, 0, Level::TOP);
+            let fn_arg = parsed(&env, "fn(z: i64) -> i64");
+            let call = over(&env, "fn(y: 'a) -> ('a, i64)", &[("a", &fn_arg)]);
+            let res = s.constrain(&env, &inst, &call).and_then(|()| s.finish(&env));
+            assert!(
+                res.is_err(),
+                "calling g0 with non-Ordered fn must be refused (sink={sink_name}, cmp={with_compare})"
+            );
+        }
+    });
+}
+
+#[test]
+fn set_with_open_self_below_cell_relates_member_by_member() {
+    crate::typ::bounds::scoped(|| {
+        let (env, _) = typed(&[], "null");
+        let mut s = Solving::default();
+        let (a, ta) = var_at("_a", 0);
+        let u = Type::Set(crate::TypSlice::from_iter([parsed(&env, "i64"), ta.clone()]));
+        s.constrain(&env, &u, &ta).unwrap();
+        s.finish(&env).unwrap();
+        assert_eq!(a.binding(), Some(parsed(&env, "i64")));
+    });
+}
+
+#[test]
+fn fixes_skips_generic_cells_for_inner_scope_close() {
+    crate::typ::bounds::scoped(|| {
+        let (v, _) = var_at("_inner", 2);
+        assert!(super::fixes(&v, 1));
+        v.generalize();
+        assert!(!super::fixes(&v, 1));
+        assert!(super::fixes(&v, 0));
+    });
+}
+
+#[test]
 fn extrude_tracks_unconstrained_negative_twins_for_inner_scope_close() {
     let (env, _) = typed(&[], "null");
     let mut s = Solving::default();
@@ -1363,7 +1640,7 @@ fn quantify_fed_and_seal_closure_leave_no_leaked_def_cells() {
     let mark = s.mark();
     let (a, ta) = var_at("a", 1);
     let (mid, tmid) = var_at("_mid", 1);
-    let (src, tsrc) = var_at("_src", 1);
+    let (src, tsrc) = var_at("src", 1);
     let (ret, tret) = var_at("_ret", 1);
     s.track(&a);
     s.track(&mid);

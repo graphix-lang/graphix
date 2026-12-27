@@ -152,6 +152,24 @@ pub(crate) trait SubMode: Sized {
     fn enrich_param_err(&self, _env: &Env, _fa: &Type, _ga: &Type, e: SubErr) -> SubErr {
         e
     }
+
+    /// Whether `t` (already prepared / shallow-derefed) is a bare open cell
+    /// that accepts arbitrary types into itself.
+    fn is_bare_open(&self, _t: &Type) -> bool {
+        false
+    }
+
+    /// Whether `t` (a non-trait `Type::Ref`) might expand to a union or bare
+    /// open cell.
+    fn may_hide_open(&self, _t: &Type) -> bool {
+        false
+    }
+
+    /// Expand a single `Type::Ref` using this mode's rules (`lookup_ref` in
+    /// `Solving`, `expand` in `Decided`).
+    fn expand_one_ref(&mut self, env: &Env, t: &Type) -> SubResult<Option<Type>> {
+        Ok(Some(t.lookup_ref(env)?))
+    }
 }
 
 /// One structural subtyping step (`raw_sub <= raw_sup`) shared by `Decided`
@@ -222,220 +240,63 @@ pub(crate) fn step<M: SubMode>(
         (Type::App(c, x), Type::Ref(_)) => {
             return relate_ref_app_right(m, env, c, x, &sup, &sub);
         }
-        // CR claude for claude: [bug/high] A named type against a union that holds a
-        // constructor application is unfolded here before the union's members are
-        // tried, so `L<i64>` never matches the `'c<i64>` in `['c<i64>, null]` when L is
-        // an alias of a variant, a union of variants or an Error: the unfolded body has
-        // no constructor to split, and `alike` drops the application. The arms above
-        // relate the two by name only when the application stands alone. With the
-        // book's `L` and its Collection impl, a function returning `['c<i64>, null]`
-        // passes the check and then panics the debug build ("InstanceTypes::copied
-        // succeeded but bounds::instance failed"), the same function called through an
-        // array passes the check and fails to bind at run time, and a parameter typed
-        // `['c<i64>, null]` refuses an `L<i64>`. Every one of these works for Array.
-        // Let below_union weigh the reference itself against the union's App members,
-        // by relate_ref_app_left's rule, beside the members its unfolded form fits. Do
-        // not commit to the first App that takes it: `f(l, [1], l)` over `|x: ['c<i64>,
-        // 'b], d: 'c<i64>, y: 'b|` is accepted today with 'c the Array and 'b the L.
-        // Extend `bounds_type_app_in_union_and_alias_accepted` past Array. probe:
-        // design/review-2026-12-26/repro/x-rerun-1-ctor-app-in-union-union-alias.sh
-        // (x-rerun-1-01)
+        (Type::Ref(_), Type::Set(ms))
+            if Type::app_split(&sub, env)?.is_some() && union_holds_app(env, ms)? =>
+        {
+            return m.below_union(env, &sub, ms, &sup);
+        }
+        (Type::Ref(ra), Type::Ref(rb))
+            if ra.def_key_peek(env) != rb.def_key_peek(env)
+                && Type::app_split(&sub, env)?.is_some()
+                && ref_holds_app_union(env, &sup)? =>
+        {
+            return match m.expand_one_ref(env, &sup)? {
+                Some(esup) => m.sub(env, &sub, &esup),
+                None => Err(m.mismatch(&sub, &sup)),
+            };
+        }
         (Type::Ref(_), _) | (_, Type::Ref(_)) => return m.unfolded(env, &sub, &sup),
         _ => (),
     }
     // Only rigid/quantified variables reach here in both modes.
-    if let Type::Rigid(w) = &sup {
-        for l in w.lower().iter() {
-            if m.try_sub(|m| m.sub(env, &sub, l))? {
-                return Ok(());
-            }
-        }
-        if !matches!(sub, Type::TVar(_) | Type::Rigid(_) | Type::Scheme(_)) {
-            return Err(m.mismatch(&sub, &sup));
-        }
-    }
-    if let Type::Scheme(w) = &sup {
-        for l in w.lower().iter() {
-            if m.try_sub(|m| m.sub(env, &sub, l))? {
-                return Ok(());
-            }
-        }
-        if !matches!(sub, Type::TVar(_) | Type::Rigid(_) | Type::Scheme(_)) {
-            return Err(m.mismatch(&sub, &sup));
-        }
-    }
-    if let Type::TVar(w) = &sup {
-        for l in w.cell_lower().iter() {
-            if m.try_sub(|m| m.sub(env, &sub, l))? {
-                return Ok(());
-            }
-        }
-        if !matches!(sub, Type::TVar(_) | Type::Rigid(_) | Type::Scheme(_)) {
-            return Err(m.mismatch(&sub, &sup));
-        }
-    }
-    // CR claude for claude: [structure/medium] The rule for a variable below a type
-    // (the same-variable member test, `push_through`, the loop over its upper bounds
-    // that skips markers and tells a miss from a hard error, `pop_through`, then
-    // `below_union` or a mismatch) is written three times in a row, for a rigid, a
-    // scheme variable and a cell, about 42 lines each; the rule for a type below a
-    // variable's lower bounds is written three times just above. They differ only in
-    // accessor names and in how a union's member is read, `decided` for the first two
-    // and `prepare` for the cell. This is the core of the subtyping check, and a change
-    // made to one form and not the others gives declared and inferred variables
-    // different rules. Two helpers, one over a slice of lower bounds and one over an
-    // address and a slice of upper bounds, leave each form its accessors and its
-    // same-variable test. Found by reading; not run. (x-dup-05)
-    // CR claude for claude: [bug/high] A declared variable related to a union with a
-    // bare open member (`Option<'q>`, `['q, null]`, `['q, Error<'e>]`) is taken as its
-    // bound, not as itself: the trial of each of `v.bounds()` against the whole union
-    // succeeds by writing the bound into the open cell, so `below_union` never sees the
-    // variable. `let f = 'a: Number |x: 'a, y: 'a| -> 'a opt::or_default(x, y)` is
-    // refused ("'a: unbound within Number does not contain Number .. drop `-> 'a`"),
-    // and so is the same function with `'a: Any`, while the bare `|x: 'a, y: 'a|`
-    // passes. The same happens to `let r = select c { true => x, false => null };
-    // opt::or_default(r, y)`. With a trait bound the trait becomes a value's type: `let
-    // f = |c: bool, x: S| { let r = select c { true => x, false => null }; opt::map(r,
-    // |v| S::s(v)) }; f(true, 1)` passes the check and the build refuses it, "no
-    // implementation of S for S". The bound should decide only what the union's other
-    // members take of it (`'a: [i64, null]` into `['q, null]` must still split, and
-    // `'a: Array<i64>` into `[Array<'q>, null]` must still go by its bound); a bare
-    // open member should be given the variable itself, never its bound. The Scheme and
-    // TVar arms below are copies of this block, so one helper should hold the rule for
-    // all three. Pin the `'a: Any` and `'a: Number` forms beside the bare one, and the
-    // trait form through the build. probe:
-    // design/review-2026-12-26/repro/x-typecheck-generics-declared-var-becomes-bound.sh
-    // (x-typecheck-generics-01)
-    if let Type::Rigid(v) = &sub {
-        if let Type::Set(ms) = &sup
-            && ms
-                .iter()
-                .any(|elem| matches!(&*decided(elem), Type::Rigid(w) if w.same_rigid(v)))
-        {
-            m.track(&sub);
-            m.track(&sup);
+    match &sup {
+        Type::Rigid(w) if above_lower(m, env, &sub, &sup, &w.lower())? => return Ok(()),
+        Type::Scheme(w) if above_lower(m, env, &sub, &sup, &w.lower())? => return Ok(()),
+        Type::TVar(w) if above_lower(m, env, &sub, &sup, &w.cell_lower())? => {
             return Ok(());
         }
-        let addr = v.slot_addr();
-        if !m.push_through(addr) {
-            return Err(m.mismatch(&sub, &sup));
-        }
-        let mut fits = false;
-        let mut hard = None;
-        for u in v.bounds().iter() {
-            if matches!(u, Type::Bound(_)) {
-                continue;
-            }
-            match m.try_sub(|m| m.sub(env, u, &sup)) {
-                Ok(true) => {
-                    fits = true;
-                    break;
-                }
-                Ok(false) => (),
-                Err(e) => {
-                    hard = Some(e);
-                    break;
-                }
-            }
-        }
-        m.pop_through();
-        if let Some(e) = hard {
-            return Err(e);
-        }
-        return match (fits, &sup) {
-            (true, _) => Ok(()),
-            (false, Type::Set(ms)) => m.below_union(env, &sub, ms, &sup),
-            (false, _) => Err(m.mismatch(&sub, &sup)),
-        };
+        _ => (),
     }
-    if let Type::Scheme(v) = &sub {
-        if let Type::Set(ms) = &sup
-            && ms.iter().any(
-                |elem| matches!(&*decided(elem), Type::Scheme(w) if w.same_scheme(v)),
-            )
-        {
-            m.track(&sub);
-            m.track(&sup);
-            return Ok(());
+    match &sub {
+        Type::Rigid(v) => {
+            return below_upper(
+                m,
+                env,
+                &sub,
+                &sup,
+                v.slot_addr(),
+                &v.bounds(),
+                |_, e| Ok(matches!(&*decided(e), Type::Rigid(w) if w.same_rigid(v))),
+            );
         }
-        let addr = v.slot_addr();
-        if !m.push_through(addr) {
-            return Err(m.mismatch(&sub, &sup));
+        Type::Scheme(v) => {
+            return below_upper(
+                m,
+                env,
+                &sub,
+                &sup,
+                v.slot_addr(),
+                &v.bounds(),
+                |_, e| Ok(matches!(&*decided(e), Type::Scheme(w) if w.same_scheme(v))),
+            );
         }
-        let mut fits = false;
-        let mut hard = None;
-        for u in v.bounds().iter() {
-            if matches!(u, Type::Bound(_)) {
-                continue;
-            }
-            match m.try_sub(|m| m.sub(env, u, &sup)) {
-                Ok(true) => {
-                    fits = true;
-                    break;
-                }
-                Ok(false) => (),
-                Err(e) => {
-                    hard = Some(e);
-                    break;
-                }
-            }
+        Type::TVar(v) => {
+            let bounds = v.cell_above();
+            return below_upper(m, env, &sub, &sup, v.cell_addr(), &bounds, |m, e| {
+                Ok(matches!(m.prepare(env, e)?, Type::TVar(ref w) if w.same_cell(v)))
+            });
         }
-        m.pop_through();
-        if let Some(e) = hard {
-            return Err(e);
-        }
-        return match (fits, &sup) {
-            (true, _) => Ok(()),
-            (false, Type::Set(ms)) => m.below_union(env, &sub, ms, &sup),
-            (false, _) => Err(m.mismatch(&sub, &sup)),
-        };
-    }
-    if let Type::TVar(v) = &sub {
-        if let Type::Set(ms) = &sup {
-            let mut has_same = false;
-            for elem in ms.iter() {
-                if matches!(m.prepare(env, elem)?, Type::TVar(ref w) if w.same_cell(v)) {
-                    has_same = true;
-                    break;
-                }
-            }
-            if has_same {
-                m.track(&sub);
-                m.track(&sup);
-                return Ok(());
-            }
-        }
-        let addr = v.cell_addr();
-        if !m.push_through(addr) {
-            return Err(m.mismatch(&sub, &sup));
-        }
-        let mut fits = false;
-        let mut hard = None;
-        for u in v.cell_above().iter() {
-            if matches!(u, Type::Bound(_)) {
-                continue;
-            }
-            match m.try_sub(|m| m.sub(env, u, &sup)) {
-                Ok(true) => {
-                    fits = true;
-                    break;
-                }
-                Ok(false) => (),
-                Err(e) => {
-                    hard = Some(e);
-                    break;
-                }
-            }
-        }
-        m.pop_through();
-        if let Some(e) = hard {
-            return Err(e);
-        }
-        return match (fits, &sup) {
-            (true, _) => Ok(()),
-            (false, Type::Set(ms)) => m.below_union(env, &sub, ms, &sup),
-            (false, _) => Err(m.mismatch(&sub, &sup)),
-        };
+        _ => (),
     }
     if let Type::Set(ms) = &sup {
         return m.below_union(env, &sub, ms, &sup);
@@ -540,6 +401,384 @@ pub(crate) fn step<M: SubMode>(
     }
 }
 
+fn above_lower<M: SubMode>(
+    m: &mut M,
+    env: &Env,
+    sub: &Type,
+    sup: &Type,
+    lower: &[Type],
+) -> SubResult<bool> {
+    for l in lower {
+        if m.try_sub(|m| m.sub(env, sub, l))? {
+            return Ok(true);
+        }
+    }
+    if !matches!(sub, Type::TVar(_) | Type::Rigid(_) | Type::Scheme(_)) {
+        return Err(m.mismatch(sub, sup));
+    }
+    Ok(false)
+}
+
+fn split_union_open<M: SubMode>(
+    m: &mut M,
+    env: &Env,
+    ms: &[Type],
+) -> SubResult<Option<SmallVec<[Type; 4]>>> {
+    let mut non_open: SmallVec<[Type; 4]> = SmallVec::new();
+    let mut has_open = false;
+    let mut seen_refs: SmallVec<[TypeDefId; 4]> = SmallVec::new();
+    let mut stack: SmallVec<[Type; 4]> = ms.iter().rev().cloned().collect();
+    while let Some(elem) = stack.pop() {
+        let p = m.prepare(env, &elem)?;
+        if m.is_bare_open(&p) {
+            has_open = true;
+            continue;
+        }
+        match p {
+            Type::Set(ref inner) => stack.extend(inner.iter().rev().cloned()),
+            Type::Ref(ref tr)
+                if env.trait_of_ref(tr).is_none() && m.may_hide_open(&p) =>
+            {
+                if let Some(d) = tr.resolve_peek(env) {
+                    let k = d.def_key();
+                    if !seen_refs.contains(&k)
+                        && let Some(body) = p.lookup_ref_with(env, false)?
+                    {
+                        let sb = m.prepare(env, &body)?;
+                        let peel = matches!(sb, Type::Set(_))
+                            || m.is_bare_open(&sb)
+                            || matches!(
+                                &sb,
+                                Type::Ref(tr2)
+                                    if env.trait_of_ref(tr2).is_none()
+                                        && m.may_hide_open(&sb)
+                            );
+                        if peel {
+                            seen_refs.push(k);
+                            stack.push(sb);
+                            continue;
+                        }
+                    }
+                }
+                non_open.push(p);
+            }
+            other => non_open.push(other),
+        }
+    }
+    Ok(has_open.then_some(non_open))
+}
+
+fn probe_sub<M: SubMode>(
+    m: &mut M,
+    env: &Env,
+    sub: &Type,
+    sup: &Type,
+) -> SubResult<bool> {
+    let mut hit = false;
+    let _ = m.try_sub(|m| {
+        m.sub(env, sub, sup)?;
+        hit = true;
+        Err(SubErr::Mismatch)
+    })?;
+    Ok(hit)
+}
+
+fn upper_overlaps_decided<M: SubMode>(
+    m: &mut M,
+    env: &Env,
+    u: &Type,
+    decided_sup: &Type,
+    seen_defs: &mut SmallVec<[TypeDefId; 4]>,
+) -> SubResult<bool> {
+    ensure_sufficient(|| {
+        let up = m.prepare(env, u)?;
+        match &up {
+            Type::Set(us) => {
+                for elem in us.iter() {
+                    if probe_sub(m, env, elem, decided_sup)?
+                        || upper_overlaps_decided(m, env, elem, decided_sup, seen_defs)?
+                    {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Type::Primitive(p) if p.len() > 1 => {
+                for bit in p.iter() {
+                    if probe_sub(m, env, &Type::Primitive(bit.into()), decided_sup)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Type::Ref(tr) if env.trait_of_ref(tr).is_none() => {
+                let Some(d) = tr.resolve_peek(env) else { return Ok(false) };
+                let k = d.def_key();
+                if seen_defs.contains(&k) {
+                    return Ok(false);
+                }
+                let Some(body) = up.lookup_ref_with(env, false)? else {
+                    return Ok(false);
+                };
+                seen_defs.push(k);
+                let res = upper_overlaps_decided(m, env, &body, decided_sup, seen_defs);
+                seen_defs.pop();
+                res
+            }
+            Type::Rigid(w) => var_bounds_overlap_decided(
+                m,
+                env,
+                w.slot_addr(),
+                &w.bounds(),
+                decided_sup,
+                seen_defs,
+            ),
+            Type::Scheme(w) => var_bounds_overlap_decided(
+                m,
+                env,
+                w.slot_addr(),
+                &w.bounds(),
+                decided_sup,
+                seen_defs,
+            ),
+            Type::TVar(w) => {
+                let bounds = w.cell_above();
+                var_bounds_overlap_decided(
+                    m,
+                    env,
+                    w.cell_addr(),
+                    &bounds,
+                    decided_sup,
+                    seen_defs,
+                )
+            }
+            _ => Ok(false),
+        }
+    })
+}
+
+fn var_bounds_overlap_decided<M: SubMode>(
+    m: &mut M,
+    env: &Env,
+    addr: usize,
+    bounds: &[Type],
+    decided_sup: &Type,
+    seen_defs: &mut SmallVec<[TypeDefId; 4]>,
+) -> SubResult<bool> {
+    if !m.push_through(addr) {
+        return Ok(false);
+    }
+    let res = (|| -> SubResult<bool> {
+        for u in bounds {
+            if matches!(u, Type::Bound(_)) {
+                continue;
+            }
+            if upper_overlaps_decided(m, env, u, decided_sup, seen_defs)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })();
+    m.pop_through();
+    res
+}
+
+fn below_upper<M: SubMode>(
+    m: &mut M,
+    env: &Env,
+    sub: &Type,
+    sup: &Type,
+    addr: usize,
+    bounds: &[Type],
+    mut same_var: impl FnMut(&mut M, &Type) -> SubResult<bool>,
+) -> SubResult {
+    if let Type::Set(ms) = sup {
+        for elem in ms.iter() {
+            if same_var(m, elem)? {
+                m.track(sub);
+                m.track(sup);
+                return Ok(());
+            }
+        }
+    }
+    let open_decided = match sup {
+        Type::Set(ms) => split_union_open(m, env, ms)?,
+        _ => None,
+    };
+    let Some(decided_ms) = open_decided else {
+        if !m.push_through(addr) {
+            return Err(m.mismatch(sub, sup));
+        }
+        let res = (|| -> SubResult<bool> {
+            for u in bounds {
+                if matches!(u, Type::Bound(_)) {
+                    continue;
+                }
+                if m.try_sub(|m| m.sub(env, u, sup))? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })();
+        m.pop_through();
+        return match (res?, sup) {
+            (true, _) => Ok(()),
+            (false, Type::Set(ms)) => m.below_union(env, sub, ms, sup),
+            (false, _) => Err(m.mismatch(sub, sup)),
+        };
+    };
+    let Type::Set(ms) = sup else { unreachable!() };
+    let mut tried: SmallVec<[bool; 4]> = SmallVec::new();
+    tried.resize(bounds.len(), false);
+    if !decided_ms.is_empty() {
+        if !m.push_through(addr) {
+            return Err(m.mismatch(sub, sup));
+        }
+        let decided_sup = match &decided_ms[..] {
+            [one] => one.clone(),
+            many => Type::Set(TypSlice::from_iter(many.iter().cloned())),
+        };
+        let mut seen_defs: SmallVec<[TypeDefId; 4]> = SmallVec::new();
+        let res = (|| -> SubResult<bool> {
+            for (i, u) in bounds.iter().enumerate() {
+                if matches!(u, Type::Bound(_)) {
+                    continue;
+                }
+                if m.try_sub(|m| m.sub(env, u, &decided_sup))? {
+                    return Ok(true);
+                }
+                if upper_overlaps_decided(m, env, u, &decided_sup, &mut seen_defs)? {
+                    tried[i] = true;
+                    if m.try_sub(|m| m.sub(env, u, sup))? {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        })();
+        m.pop_through();
+        if res? {
+            return Ok(());
+        }
+    }
+    if m.try_sub(|m| m.below_union(env, sub, ms, sup))? {
+        return Ok(());
+    }
+    if m.push_through(addr) {
+        let res = (|| -> SubResult<bool> {
+            for (i, u) in bounds.iter().enumerate() {
+                if tried[i]
+                    || matches!(u, Type::Bound(_))
+                    || matches!(u, Type::Ref(tr) if env.trait_of_ref(tr).is_some())
+                {
+                    continue;
+                }
+                if m.try_sub(|m| m.sub(env, u, sup))? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })();
+        m.pop_through();
+        if res? {
+            return Ok(());
+        }
+    }
+    m.below_union(env, sub, ms, sup)
+}
+
+fn type_holds_app_in_union(
+    env: &Env,
+    t: &Type,
+    seen: &mut SmallVec<[TypeDefId; 4]>,
+) -> Result<bool> {
+    ensure_sufficient(|| match &*decided(t) {
+        Type::App(..) => Ok(true),
+        Type::Set(ms) => {
+            for m in ms.iter() {
+                if type_holds_app_in_union(env, m, seen)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        r @ Type::Ref(tr) if env.trait_of_ref(tr).is_none() => {
+            let Some(d) = tr.resolve_peek(env) else { return Ok(false) };
+            let k = d.def_key();
+            if seen.contains(&k) {
+                return Ok(false);
+            }
+            let Some(body) = r.lookup_ref_with(env, false)? else { return Ok(false) };
+            seen.push(k);
+            let res = type_holds_app_in_union(env, &body, seen);
+            seen.pop();
+            res
+        }
+        _ => Ok(false),
+    })
+}
+
+fn union_holds_app(env: &Env, ms: &[Type]) -> Result<bool> {
+    let mut seen: SmallVec<[TypeDefId; 4]> = SmallVec::new();
+    for m in ms {
+        if type_holds_app_in_union(env, m, &mut seen)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn ref_holds_app_union(env: &Env, sup: &Type) -> Result<bool> {
+    let Type::Ref(tr) = sup else { return Ok(false) };
+    if env.trait_of_ref(tr).is_some() {
+        return Ok(false);
+    }
+    let Some(d) = tr.resolve_peek(env) else { return Ok(false) };
+    let Some(body) = sup.lookup_ref_with(env, false)? else { return Ok(false) };
+    let mut seen: SmallVec<[TypeDefId; 4]> = SmallVec::from_iter([d.def_key()]);
+    type_holds_app_in_union(env, &body, &mut seen)
+}
+
+pub(crate) fn apply_ref_app_left<M: SubMode>(
+    m: &mut M,
+    env: &Env,
+    sub: &Type,
+    c: &Type,
+    y: &Type,
+    sup: &Type,
+) -> SubResult {
+    match Type::app_split(sub, env)? {
+        Some((ctor, arg)) => {
+            m.sub(env, &ctor, c)?;
+            match ctor.fill_hole(y) {
+                Some(filled) => m.sub(env, sub, &filled),
+                None => m.equal(env, &arg, y),
+            }
+        }
+        None => Err(m.mismatch(sub, sup)),
+    }
+}
+
+pub(crate) fn apply_ref_app_right<M: SubMode>(
+    m: &mut M,
+    env: &Env,
+    c: &Type,
+    x: &Type,
+    sup: &Type,
+    sub: &Type,
+) -> SubResult {
+    match Type::app_split(sup, env)? {
+        Some((ctor, arg)) => {
+            m.sub(env, c, &ctor)?;
+            match ctor.fill_hole(x) {
+                Some(filled) => m.sub(env, &filled, sup),
+                None => m.equal(env, x, &arg),
+            }
+        }
+        None => Err(m.mismatch(sub, sup)),
+    }
+}
+
 fn relate_ref_app_left<M: SubMode>(
     m: &mut M,
     env: &Env,
@@ -548,21 +787,14 @@ fn relate_ref_app_left<M: SubMode>(
     y: &Type,
     sup: &Type,
 ) -> SubResult {
-    if let Some((ctor, arg)) = Type::app_split(sub, env)? {
-        let apply = |m: &mut M| {
-            m.sub(env, &ctor, c)?;
-            match ctor.fill_hole(y) {
-                Some(filled) => m.sub(env, sub, &filled),
-                None => m.equal(env, &arg, y),
-            }
-        };
+    if Type::app_split(sub, env)?.is_some() {
         if sub
             .lookup_ref_with(env, false)?
             .is_some_and(|body| matches!(&*decided(&body), Type::Abstract { .. }))
         {
-            return apply(m);
+            return apply_ref_app_left(m, env, sub, c, y, sup);
         }
-        if m.try_sub(apply)? {
+        if m.try_sub(|m| apply_ref_app_left(m, env, sub, c, y, sup))? {
             return Ok(());
         }
     }
@@ -577,21 +809,14 @@ fn relate_ref_app_right<M: SubMode>(
     sup: &Type,
     sub: &Type,
 ) -> SubResult {
-    if let Some((ctor, arg)) = Type::app_split(sup, env)? {
-        let apply = |m: &mut M| {
-            m.sub(env, c, &ctor)?;
-            match ctor.fill_hole(x) {
-                Some(filled) => m.sub(env, &filled, sup),
-                None => m.equal(env, x, &arg),
-            }
-        };
+    if Type::app_split(sup, env)?.is_some() {
         if sup
             .lookup_ref_with(env, false)?
             .is_some_and(|body| matches!(&*decided(&body), Type::Abstract { .. }))
         {
-            return apply(m);
+            return apply_ref_app_right(m, env, c, x, sup, sub);
         }
-        if m.try_sub(apply)? {
+        if m.try_sub(|m| apply_ref_app_right(m, env, c, x, sup, sub))? {
             return Ok(());
         }
     }
@@ -1975,8 +2200,14 @@ impl SubMode for Decided<'_> {
         _raw_sup: &Type,
     ) -> SubResult<Option<()>> {
         // Trait on `sup` runs before local quantifiers / open cells so `q <= Eq`
-        // checks `trait_holds` without binding `q := Eq`.
+        // checks `trait_holds` without binding `q := Eq`; a trait on `sub` never
+        // flows into a value quantifier or open cell.
         if let Type::Ref(tr) = sup
+            && env.trait_of_ref(tr).is_some()
+        {
+            return Ok(None);
+        }
+        if let Type::Ref(tr) = sub
             && env.trait_of_ref(tr).is_some()
         {
             return Ok(None);
@@ -2215,6 +2446,11 @@ impl SubMode for Decided<'_> {
                 return Ok(());
             }
         }
+        if let Type::Ref(tr) = sub
+            && env.trait_of_ref(tr).is_none()
+        {
+            return self.unfolded(env, sub, sup);
+        }
         Err(SubErr::Mismatch)
     }
 
@@ -2389,6 +2625,19 @@ impl SubMode for Decided<'_> {
 
     fn pop_through(&mut self) {
         self.through.pop();
+    }
+
+    fn is_bare_open(&self, t: &Type) -> bool {
+        Self::var_addr(t).is_some_and(|a| self.is_unbound_quant_addr(a))
+            || matches!(self.cell_kind_var(t), Some(CellKind::Open | CellKind::Made))
+    }
+
+    fn may_hide_open(&self, t: &Type) -> bool {
+        !t.is_tvar_free()
+    }
+
+    fn expand_one_ref(&mut self, _env: &Env, t: &Type) -> SubResult<Option<Type>> {
+        Ok(self.expand(t)?)
     }
 }
 

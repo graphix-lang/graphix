@@ -927,3 +927,183 @@ fn variable_outside_functions_distinguishes_typedef_instantiations_and_memoizes_
     let d20 = parsed(&env, "D20<'a>");
     assert_eq!(d20.variable_outside_functions(&env), None);
 }
+
+#[test]
+fn typedef_check_application_and_hold_bounds_skip_type_param() {
+    use crate::expr::{ModPath, TypeDefBody, parser::parse_type};
+    use arcstr::literal;
+    use triomphe::Arc;
+
+    let root = ModPath::root();
+    let (mut env, _) = typed(&[("Number", "[i64, f64]")], "null");
+    let def_with = |env: &mut Env, name: &str, bound: Option<&str>, body: &str| {
+        let b = bound.map(|s| parse_type(s).unwrap().scope_refs(&root));
+        let body = parse_type(body).unwrap().scope_refs(&root);
+        env.deftype(
+            &root,
+            name,
+            Arc::from_iter([(literal!("a"), b)]),
+            &TypeDefBody::Alias(body),
+            true,
+            None,
+            Default::default(),
+            Default::default(),
+            Arc::new(Default::default()),
+        )
+        .unwrap();
+    };
+    def_with(&mut env, "Point", Some("Number"), "{x: 'a, y: 'a}");
+    def_with(&mut env, "Line", Some("Number"), "{from: Point<'a>, to: Point<'a>}");
+    def_with(&mut env, "LineUnbounded", None, "{from: Point<'a>}");
+    def_with(&mut env, "Tree", Some("Number"), "[`Leaf, `Node('a, Tree<'a>)]");
+    def_with(&mut env, "OptNum", Some("[Number, null]"), "{v: 'a}");
+    def_with(&mut env, "WrapOpt", None, "OptNum<['a, null]>");
+
+    let param0 = Type::Param(literal!("a"));
+    let point_param = TypeRef {
+        scope: root.clone(),
+        name: ModPath::from(["Point"]),
+        params: TypSlice::from_iter([param0.clone()]),
+        pos: None,
+        ori: None,
+        resolved: Default::default(),
+    };
+    let opt_param = TypeRef {
+        scope: root,
+        name: ModPath::from(["OptNum"]),
+        params: TypSlice::from_iter([Type::Set(TypSlice::from_iter([
+            param0,
+            Type::Primitive(Typ::Null.into()),
+        ]))]),
+        pos: None,
+        ori: None,
+        resolved: Default::default(),
+    };
+    crate::typ::bounds::scoped(|| {
+        point_param.check_application(&env).unwrap();
+        opt_param.check_application(&env).unwrap();
+        let point_def = point_param.resolve_peek(&env).unwrap();
+        assert!(point_param.hold_bounds_of(&env, &point_def, true).unwrap());
+        assert!(point_param.hold_bounds_of(&env, &point_def, false).unwrap());
+        let opt_def = opt_param.resolve_peek(&env).unwrap();
+        assert!(opt_param.hold_bounds_of(&env, &opt_def, true).unwrap());
+        assert!(opt_param.hold_bounds_of(&env, &opt_def, false).unwrap());
+
+        // Valid concrete instantiations succeed through expansion.
+        assert!(parsed(&env, "Line<f64>").lookup_ref(&env).is_ok());
+        assert!(parsed(&env, "Tree<i64>").lookup_ref(&env).is_ok());
+        assert!(parsed(&env, "LineUnbounded<f64>").lookup_ref(&env).is_ok());
+        let wrap_ok = parsed(&env, "WrapOpt<i64>").lookup_ref(&env).unwrap();
+        assert!(wrap_ok.lookup_ref(&env).is_ok());
+
+        // Invalid concrete instantiations are still rejected on expansion.
+        let line_bad = parsed(&env, "LineUnbounded<string>").lookup_ref(&env).unwrap();
+        let Type::Struct(ref fields) = line_bad else { panic!("expected struct") };
+        assert!(fields[0].1.lookup_ref(&env).is_err());
+        let wrap_bad = parsed(&env, "WrapOpt<string>").lookup_ref(&env).unwrap();
+        assert!(wrap_bad.lookup_ref(&env).is_err());
+    });
+}
+
+#[test]
+fn below_upper_preserves_declared_var_and_blocks_trait_into_open_cell() {
+    use crate::{
+        SourcePosition,
+        expr::{ModPath, Origin},
+        typ::{TVar, bounds, tvar::Level},
+    };
+    use arcstr::literal;
+    use triomphe::Arc;
+
+    let (mut env, _) = typed(&[("Number", "[i64, f64]")], "null");
+    let scope = ModPath::root();
+    let pos = SourcePosition::default();
+    let ori = Arc::new(Origin::default());
+    env.deftrait(&scope, &literal!("Tr"), &[], false, std::iter::empty(), None, pos, ori)
+        .unwrap();
+    let tr_ref = Type::Ref(TypArc::new(TypeRef {
+        scope,
+        name: ModPath::from(["Tr"]),
+        params: TypSlice::default(),
+        pos: None,
+        ori: None,
+        resolved: Default::default(),
+    }));
+    let null_t = Type::Primitive(Typ::Null.into());
+
+    // Rigid `'a: Number` and `'a: Any` into `['q, null]` give `'a` itself to `'q`.
+    for bound in [parsed(&env, "Number"), Type::Any] {
+        let mut check = bounds::Check::begin();
+        let a = Type::Rigid(RigidRef::single(
+            literal!("a"),
+            [bound],
+            [],
+            Level::TOP,
+            false,
+            0,
+        ));
+        let q = TVar::empty_named(literal!("_q"));
+        let opt_q =
+            Type::Set(TypSlice::from_iter([Type::TVar(q.clone()), null_t.clone()]));
+        opt_q.check_contains(&env, &a).unwrap();
+        a.check_contains(&env, &Type::TVar(q)).unwrap();
+        check.end(&env).unwrap();
+    }
+
+    // Rigid `'a: [i64, null]` into `['q, null]` still splits `null` out.
+    {
+        let mut check = bounds::Check::begin();
+        let a = Type::Rigid(RigidRef::single(
+            literal!("a"),
+            [parsed(&env, "[i64, null]")],
+            [],
+            Level::TOP,
+            false,
+            0,
+        ));
+        let q = TVar::empty_named(literal!("_q"));
+        let opt_q =
+            Type::Set(TypSlice::from_iter([Type::TVar(q.clone()), null_t.clone()]));
+        opt_q.check_contains(&env, &a).unwrap();
+        check.end(&env).unwrap();
+        assert_eq!(q.binding(), Some(Type::Primitive(Typ::I64.into())));
+    }
+
+    // Rigid `'a: Array<i64>` into `[Array<'q>, null]` still matches `Array<'q>`.
+    {
+        let mut check = bounds::Check::begin();
+        let a = Type::Rigid(RigidRef::single(
+            literal!("a"),
+            [parsed(&env, "Array<i64>")],
+            [],
+            Level::TOP,
+            false,
+            0,
+        ));
+        let q = TVar::empty_named(literal!("_q"));
+        let arr_opt = Type::Set(TypSlice::from_iter([
+            Type::Array(TypArc::new(Type::TVar(q.clone()))),
+            null_t.clone(),
+        ]));
+        arr_opt.check_contains(&env, &a).unwrap();
+        check.end(&env).unwrap();
+        assert_eq!(q.binding(), Some(Type::Primitive(Typ::I64.into())));
+    }
+
+    // A trait ref never flows into a bare open value cell (directly or in a union).
+    {
+        let mut check = bounds::Check::begin();
+        let q = TVar::empty_named(literal!("_q"));
+        let res = Type::TVar(q).check_contains(&env, &tr_ref);
+        assert!(res.is_err());
+        let _ = check.end(&env);
+    }
+    {
+        let mut check = bounds::Check::begin();
+        let q = TVar::empty_named(literal!("_q"));
+        let opt_q = Type::Set(TypSlice::from_iter([Type::TVar(q), null_t]));
+        let res = opt_q.check_contains(&env, &tr_ref);
+        assert!(res.is_err());
+        let _ = check.end(&env);
+    }
+}
