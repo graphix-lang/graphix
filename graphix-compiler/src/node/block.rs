@@ -380,12 +380,11 @@ pub(crate) fn compile_block_children<'a>(
         list,
         exprs.iter().filter_map(|e| match &e.kind {
             ExprKind::TypeDef(td) => Some(td.name.name.as_str()),
-            ExprKind::Trait(t) => Some(t.name.as_str()),
             _ => None,
         }),
     );
     let pending = ctx.pending_imports.len();
-    let mut waiting_uses = match module::install_uses(ctx, flags, scope, &exprs) {
+    let mut waiting_uses = match module::install_uses(ctx, flags, scope, module, &exprs) {
         Ok(wu) => wu,
         Err(e) => {
             if declares_types {
@@ -410,14 +409,19 @@ pub(crate) fn compile_block_children<'a>(
     let mut scope = scope.clone();
     let mut children: LPooled<Vec<Node>> = LPooled::take();
     let mut catches: LPooled<Vec<usize>> = LPooled::take();
-    let statement = |ctx: &mut CompileCtx, scope: &Scope, i: usize, e: &Expr| {
-        let at = StmtAt::Block { value: !module && i + 1 == n, last: i + 1 == n };
-        let boundary = prune::Prune::boundary(ctx);
-        let (node, next) = ctx.in_boundary(Some(&boundary), |ctx| {
-            compile_statement(ctx, flags, e, scope, top_id, at)
-        })?;
-        Ok::<_, anyhow::Error>((prune::Prune::wrap(boundary, node), next))
-    };
+    let statement =
+        |ctx: &mut CompileCtx, scope: &Scope, i: usize, e: &Expr, use_installed: bool| {
+            let at = StmtAt::Block {
+                value: !module && i + 1 == n,
+                last: i + 1 == n,
+                use_installed,
+            };
+            let boundary = prune::Prune::boundary(ctx);
+            let (node, next) = ctx.in_boundary(Some(&boundary), |ctx| {
+                compile_statement(ctx, flags, e, scope, top_id, at)
+            })?;
+            Ok::<_, anyhow::Error>((prune::Prune::wrap(boundary, node), next))
+        };
     // a list's types are in force throughout it: each is declared before
     // any other statement compiles, and stands where it is written. One
     // that applies an alias the list defines below it waits for the alias;
@@ -434,7 +438,7 @@ pub(crate) fn compile_block_children<'a>(
             let mut k = 0;
             while k < waiting.len() {
                 let (i, e) = waiting[k];
-                match statement(ctx, &scope, i, e) {
+                match statement(ctx, &scope, i, e, false) {
                     Ok((node, _)) => {
                         types.push((i, node));
                         waiting.remove(k);
@@ -468,7 +472,9 @@ pub(crate) fn compile_block_children<'a>(
             match types.next_if(|(at, _)| *at == i) {
                 Some((_, node)) => children.push(node),
                 None => {
-                    let (node, next) = statement(ctx, &scope, i, e)?;
+                    let use_installed = matches!(e.kind, ExprKind::Use { .. })
+                        && !waiting_uses.is_waiting(i);
+                    let (node, next) = statement(ctx, &scope, i, e, use_installed)?;
                     scope = next;
                     children.push(node);
                     if declares_scope {
@@ -571,9 +577,12 @@ pub(crate) enum StmtAt {
     TopLevel,
     /// `value`: the statement is the block's value, its last statement
     /// unless the block is a module's body.
+    /// `use_installed`: a `use` already installed by [`module::install_uses`]
+    /// or [`module::WaitingUses::retry`].
     Block {
         value: bool,
         last: bool,
+        use_installed: bool,
     },
 }
 
@@ -643,6 +652,11 @@ pub(crate) fn compile_statement(
         }
         _ if matches!(at, StmtAt::Block { value: true, .. }) => {
             compiler::compile_sink(ctx, flags, e.clone(), scope, top_id)
+        }
+        ExprKind::Use { .. }
+            if matches!(at, StmtAt::Block { use_installed: true, .. }) =>
+        {
+            Ok(super::Nop::new(Type::Bottom))
         }
         ExprKind::Use { reexport, names } => {
             let spec = ctx.shared_spec(e.clone());

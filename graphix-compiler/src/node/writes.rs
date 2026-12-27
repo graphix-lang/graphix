@@ -4,14 +4,15 @@ use crate::{
     BindId,
     env::{Env, Glob, LookupHit, UseAnchor},
     expr::{self, Expr, ExprKind, ModPath, ModuleKind, SigKind, UseItem},
-    node::module::declared_modules,
+    node::module::declared_module_decls,
 };
-use ahash::AHashSet;
+use ahash::{AHashMap, AHashSet};
 use arcstr::ArcStr;
 use compact_str::CompactString;
 use netidx_core::path::Path;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
+use std::mem;
 
 /// Outer bindings referenced (`Ref` or `Connect`) by a lambda's default
 /// expressions and body, respecting all inner lexical bindings, shadowing, and
@@ -62,15 +63,21 @@ enum ModHit {
     Missing,
 }
 
-#[derive(Default)]
 struct FrameUses {
-    imports: SmallVec<[(CompactString, LocalImport); 4]>,
+    imports: LPooled<AHashMap<CompactString, LocalImport>>,
     globs: SmallVec<[LocalGlob; 2]>,
 }
 
+impl FrameUses {
+    fn new() -> Self {
+        Self { imports: LPooled::take(), globs: SmallVec::new() }
+    }
+}
+
 struct Frame {
-    binds_start: usize,
-    mods_start: usize,
+    binds_undo_start: usize,
+    mods_undo_start: usize,
+    has_uses: bool,
     uses: Option<FrameUses>,
 }
 
@@ -78,10 +85,16 @@ struct FreeRefs<'a> {
     env: &'a Env,
     scope: &'a ModPath,
     frames: SmallVec<[Frame; 4]>,
-    /// Flat pooled storage of local binding names sliced by each frame's `binds_start`.
-    binds_buf: LPooled<Vec<CompactString>>,
-    /// Flat pooled storage of local module/trait names sliced by each frame's `mods_start`.
-    mods_buf: LPooled<Vec<CompactString>>,
+    /// Indices into `frames` that have `uses.is_some()`, in ascending order.
+    uses_frames: SmallVec<[u32; 4]>,
+    /// Deepest active frame index binding each local variable name.
+    bind_top: LPooled<AHashMap<CompactString, u32>>,
+    /// Undo log for `bind_top`, sliced by each frame's `binds_undo_start`.
+    binds_undo: LPooled<Vec<(CompactString, Option<u32>)>>,
+    /// Deepest active frame index declaring each local module or trait name.
+    mod_top: LPooled<AHashMap<CompactString, u32>>,
+    /// Undo log for `mod_top`, sliced by each frame's `mods_undo_start`.
+    mods_undo: LPooled<Vec<(CompactString, Option<u32>)>>,
     /// Resolved outer `BindId`s reached during the walk.
     binds: LPooled<Vec<BindId>>,
     seen: LPooled<AHashSet<BindId>>,
@@ -145,8 +158,11 @@ impl<'a> FreeRefs<'a> {
             env,
             scope,
             frames: SmallVec::new(),
-            binds_buf: LPooled::take(),
-            mods_buf: LPooled::take(),
+            uses_frames: SmallVec::new(),
+            bind_top: LPooled::take(),
+            binds_undo: LPooled::take(),
+            mod_top: LPooled::take(),
+            mods_undo: LPooled::take(),
             binds: LPooled::take(),
             seen: LPooled::take(),
         }
@@ -160,38 +176,87 @@ impl<'a> FreeRefs<'a> {
 
     fn push_frame(&mut self) {
         self.frames.push(Frame {
-            binds_start: self.binds_buf.len(),
-            mods_start: self.mods_buf.len(),
+            binds_undo_start: self.binds_undo.len(),
+            mods_undo_start: self.mods_undo.len(),
+            has_uses: false,
             uses: None,
         });
     }
 
     fn pop_frame(&mut self) {
         if let Some(frame) = self.frames.pop() {
-            self.binds_buf.truncate(frame.binds_start);
-            self.mods_buf.truncate(frame.mods_start);
+            if frame.has_uses {
+                self.uses_frames.pop();
+            }
+            for (name, prev) in self.binds_undo.drain(frame.binds_undo_start..).rev() {
+                match prev {
+                    Some(d) => {
+                        self.bind_top.insert(name, d);
+                    }
+                    None => {
+                        self.bind_top.remove(&name);
+                    }
+                }
+            }
+            for (name, prev) in self.mods_undo.drain(frame.mods_undo_start..).rev() {
+                match prev {
+                    Some(d) => {
+                        self.mod_top.insert(name, d);
+                    }
+                    None => {
+                        self.mod_top.remove(&name);
+                    }
+                }
+            }
         }
     }
 
-    fn frame_binds(&self, idx: usize) -> &[CompactString] {
-        let start = self.frames[idx].binds_start;
-        let end =
-            self.frames.get(idx + 1).map_or(self.binds_buf.len(), |f| f.binds_start);
-        &self.binds_buf[start..end]
+    fn cur_uses_mut(&mut self) -> &mut FrameUses {
+        let idx = (self.frames.len() - 1) as u32;
+        let frame = self.frames.last_mut().expect("active frame");
+        if !frame.has_uses {
+            frame.has_uses = true;
+            self.uses_frames.push(idx);
+        }
+        frame.uses.get_or_insert_with(FrameUses::new)
     }
 
-    fn frame_mods(&self, idx: usize) -> &[CompactString] {
-        let start = self.frames[idx].mods_start;
-        let end = self.frames.get(idx + 1).map_or(self.mods_buf.len(), |f| f.mods_start);
-        &self.mods_buf[start..end]
+    fn nearer(&mut self, n: &str) {
+        let cur = (self.frames.len() - 1) as u32;
+        match self.bind_top.get_mut(n) {
+            Some(prev) => {
+                if *prev != cur {
+                    let old = mem::replace(prev, cur);
+                    self.binds_undo.push((n.into(), Some(old)));
+                }
+            }
+            None => {
+                let key: CompactString = n.into();
+                self.bind_top.insert(key.clone(), cur);
+                self.binds_undo.push((key, None));
+            }
+        }
     }
 
-    fn nearer(&mut self, n: CompactString) {
-        self.binds_buf.push(n);
+    fn nearer_mod(&mut self, n: &str) {
+        let cur = (self.frames.len() - 1) as u32;
+        match self.mod_top.get_mut(n) {
+            Some(prev) => {
+                if *prev != cur {
+                    let old = mem::replace(prev, cur);
+                    self.mods_undo.push((n.into(), Some(old)));
+                }
+            }
+            None => {
+                let key: CompactString = n.into();
+                self.mod_top.insert(key.clone(), cur);
+                self.mods_undo.push((key, None));
+            }
+        }
     }
 
     fn bound(&mut self, p: &expr::StructurePattern) {
-        p.with_names(&mut |n| self.nearer(n.as_str().into()));
+        p.with_names(&mut |n| self.nearer(n.as_str()));
     }
 
     fn scoped(&mut self, f: impl FnOnce(&mut Self)) {
@@ -209,58 +274,55 @@ impl<'a> FreeRefs<'a> {
                 _ => ModHit::Missing,
             };
         }
+        let mod_at = self.mod_top.get(first).copied();
         let mut base: Option<ModPath> = None;
         let mut shadowed = false;
-        for idx in (0..self.frames.len()).rev() {
-            if self.frame_mods(idx).iter().any(|m| m.as_str() == first) {
+        for &idx in self.uses_frames.iter().rev() {
+            if mod_at.is_some_and(|m| idx <= m) {
                 return ModHit::Local;
             }
-            if let Some(uses) = &self.frames[idx].uses {
-                if let Some((_, imp)) =
-                    uses.imports.iter().find(|(k, _)| k.as_str() == first)
-                {
-                    match imp {
-                        LocalImport::LocalModule => return ModHit::Local,
-                        LocalImport::LocalValue => (),
-                        LocalImport::External { scope, name, keyword_anchored } => {
-                            match self.env.resolve_import_module(
-                                self.scope,
-                                scope,
-                                name,
-                                *keyword_anchored,
-                            ) {
-                                Ok(LookupHit::Found(m)) => {
-                                    base = Some(m);
-                                    break;
-                                }
-                                Ok(LookupHit::Shadowed) | Err(_) => {
-                                    shadowed = true;
-                                    break;
-                                }
-                                Ok(LookupHit::Miss) => (),
-                            }
+            let Some(uses) = &self.frames[idx as usize].uses else { continue };
+            if let Some(imp) = uses.imports.get(first) {
+                match imp {
+                    LocalImport::LocalModule => return ModHit::Local,
+                    LocalImport::LocalValue => (),
+                    LocalImport::External { scope, name, keyword_anchored } => match self
+                        .env
+                        .resolve_import_module(self.scope, scope, name, *keyword_anchored)
+                    {
+                        Ok(LookupHit::Found(m)) => {
+                            base = Some(m);
+                            break;
                         }
-                    }
-                }
-                for g in uses.globs.iter() {
-                    match g {
-                        LocalGlob::External(glob) => {
-                            if let Some(m) = self.env.resolve_glob_module(glob, first) {
-                                base = Some(m);
-                                break;
-                            }
+                        Ok(LookupHit::Shadowed) | Err(_) => {
+                            shadowed = true;
+                            break;
                         }
-                        LocalGlob::Local { modules, .. } => {
-                            if modules.iter().any(|m| m.as_str() == first) {
-                                return ModHit::Local;
-                            }
-                        }
-                    }
-                }
-                if base.is_some() {
-                    break;
+                        Ok(LookupHit::Miss) => (),
+                    },
                 }
             }
+            for g in uses.globs.iter() {
+                match g {
+                    LocalGlob::External(glob) => {
+                        if let Some(m) = self.env.resolve_glob_module(glob, first) {
+                            base = Some(m);
+                            break;
+                        }
+                    }
+                    LocalGlob::Local { modules, .. } => {
+                        if modules.iter().any(|m| m.as_str() == first) {
+                            return ModHit::Local;
+                        }
+                    }
+                }
+            }
+            if base.is_some() {
+                break;
+            }
+        }
+        if !shadowed && base.is_none() && mod_at.is_some() {
+            return ModHit::Local;
         }
         if shadowed {
             return ModHit::Missing;
@@ -327,13 +389,7 @@ impl<'a> FreeRefs<'a> {
                     ModHit::Missing => return false,
                 }
             };
-            self.frames
-                .last_mut()
-                .expect("active frame")
-                .uses
-                .get_or_insert_with(FrameUses::default)
-                .globs
-                .push(glob);
+            self.cur_uses_mut().globs.push(glob);
             return true;
         }
         let Some((&base, prefix)) = parts.split_last() else { return true };
@@ -390,68 +446,24 @@ impl<'a> FreeRefs<'a> {
                 ModHit::Missing => return false,
             }
         };
-        let uses = self
-            .frames
-            .last_mut()
-            .expect("active frame")
-            .uses
-            .get_or_insert_with(FrameUses::default);
-        if !uses.imports.iter().any(|(k, _)| *k == key) {
-            uses.imports.push((key, entry));
-        }
+        self.cur_uses_mut().imports.entry(key).or_insert(entry);
         true
-    }
-
-    fn collect_local_mods<'e>(
-        e: &'e Expr,
-        out: &mut SmallVec<[(&'e str, &'e ModuleKind); 2]>,
-    ) {
-        match &e.kind {
-            ExprKind::Block { .. }
-            | ExprKind::Lambda(_)
-            | ExprKind::Trait(_)
-            | ExprKind::Impl(_) => (),
-            ExprKind::Select(s) => Self::collect_local_mods(&s.arg, out),
-            ExprKind::Catch(c) => {
-                if let expr::CatchRole::Machine { manual: Some(m), .. } = &c.role {
-                    Self::collect_local_mods(m, out);
-                }
-            }
-            ExprKind::Seq(s) => {
-                if matches!(s.kind, expr::SeqKind::Fresh)
-                    && let Some(t) = &s.trigger
-                {
-                    Self::collect_local_mods(t.expr(), out);
-                }
-            }
-            ExprKind::SeqMachine(m) => Self::collect_local_mods(&m.pc, out),
-            ExprKind::SeqCapture(c) => {
-                Self::collect_local_mods(&c.snapshot, out);
-                Self::collect_local_mods(&c.live, out);
-            }
-            ExprKind::Module { name, value } => {
-                out.push((name.as_str(), value));
-                if let ModuleKind::Dynamic { source, .. } = &**value {
-                    Self::collect_local_mods(source, out);
-                }
-            }
-            _ => crate::stack::ensure_sufficient(|| {
-                e.for_each_child(&mut |c| Self::collect_local_mods(c, out))
-            }),
-        }
     }
 
     fn install_block_uses(&mut self, exprs: &[Expr]) {
         let mut local_mods: SmallVec<[(&str, &ModuleKind); 2]> = SmallVec::new();
         let mut pending: SmallVec<[&UseItem; 8]> = SmallVec::new();
         for e in exprs {
-            declared_modules(e, &mut |name| {
-                self.mods_buf.push(name.name.as_str().into());
+            let mods_before = local_mods.len();
+            declared_module_decls(e, &mut |name, value| {
+                local_mods.push((name.name.as_str(), value));
             });
-            Self::collect_local_mods(e, &mut local_mods);
+            for &(name, _) in &local_mods[mods_before..] {
+                self.nearer_mod(name);
+            }
             match &e.kind {
                 ExprKind::Trait(t) => {
-                    self.mods_buf.push(t.name.as_str().into());
+                    self.nearer_mod(t.name.as_str());
                 }
                 ExprKind::Use { names, .. } => {
                     pending.extend(names.iter());
@@ -520,7 +532,7 @@ impl<'a> FreeRefs<'a> {
                 w.bound(pat);
             }
             if let Some(name) = prefix_name {
-                w.nearer(name.into());
+                w.nearer(name);
             }
             for e in exprs {
                 match &e.kind {
@@ -536,87 +548,89 @@ impl<'a> FreeRefs<'a> {
     }
 
     fn note_ref(&mut self, name: &ModPath) {
-        let parts: SmallVec<[&str; 4]> = Path::parts(&**name).collect();
-        let Some((&base, prefix)) = parts.split_last() else { return };
-        if prefix.is_empty() {
+        let mut parts_iter = Path::parts(&**name);
+        let Some(first) = parts_iter.next() else { return };
+        let Some(second) = parts_iter.next() else {
+            let base = first;
+            let bound_at = self.bind_top.get(base).copied();
             if base == "self" {
-                for idx in (0..self.frames.len()).rev() {
-                    if self.frame_binds(idx).iter().any(|b| b.as_str() == base) {
-                        return;
-                    }
+                if bound_at.is_some() {
+                    return;
                 }
                 if let Ok(Some((_, bind))) = self.env.lookup_bind(self.scope, name) {
                     self.record(bind.id);
                 }
                 return;
             }
-            for idx in (0..self.frames.len()).rev() {
-                if self.frame_binds(idx).iter().any(|b| b.as_str() == base) {
+            for &idx in self.uses_frames.iter().rev() {
+                if bound_at.is_some_and(|b| idx <= b) {
                     return;
                 }
-                if let Some(uses) = &self.frames[idx].uses {
-                    if let Some((_, imp)) =
-                        uses.imports.iter().find(|(k, _)| k.as_str() == base)
-                    {
-                        match imp {
-                            LocalImport::LocalValue => return,
-                            LocalImport::LocalModule => (),
-                            LocalImport::External { scope, name, keyword_anchored } => {
-                                match self.env.resolve_import_bind(
-                                    self.scope,
-                                    scope,
-                                    name,
-                                    *keyword_anchored,
-                                ) {
-                                    Ok(LookupHit::Found((_, bind))) => {
-                                        self.record(bind.id);
-                                        return;
-                                    }
-                                    Ok(LookupHit::Shadowed) | Err(_) => return,
-                                    Ok(LookupHit::Miss) => (),
+                let Some(uses) = &self.frames[idx as usize].uses else { continue };
+                if let Some(imp) = uses.imports.get(base) {
+                    match imp {
+                        LocalImport::LocalValue => return,
+                        LocalImport::LocalModule => (),
+                        LocalImport::External { scope, name, keyword_anchored } => {
+                            match self.env.resolve_import_bind(
+                                self.scope,
+                                scope,
+                                name,
+                                *keyword_anchored,
+                            ) {
+                                Ok(LookupHit::Found((_, bind))) => {
+                                    self.record(bind.id);
+                                    return;
                                 }
+                                Ok(LookupHit::Shadowed) | Err(_) => return,
+                                Ok(LookupHit::Miss) => (),
                             }
                         }
-                    }
-                    let mut glob_hit = false;
-                    let mut glob_ids: SmallVec<[BindId; 2]> = SmallVec::new();
-                    for g in uses.globs.iter() {
-                        match g {
-                            LocalGlob::External(glob) => {
-                                if let Some((_, bind)) =
-                                    self.env.resolve_glob_bind(glob, base)
-                                {
-                                    glob_ids.push(bind.id);
-                                    glob_hit = true;
-                                }
-                            }
-                            LocalGlob::Local { values, .. } => {
-                                if values.iter().any(|n| n.as_str() == base) {
-                                    glob_hit = true;
-                                }
-                            }
-                        }
-                    }
-                    if glob_hit {
-                        for id in glob_ids {
-                            self.record(id);
-                        }
-                        return;
                     }
                 }
+                let mut glob_hit = false;
+                let mut glob_ids: SmallVec<[BindId; 2]> = SmallVec::new();
+                for g in uses.globs.iter() {
+                    match g {
+                        LocalGlob::External(glob) => {
+                            if let Some((_, bind)) =
+                                self.env.resolve_glob_bind(glob, base)
+                            {
+                                glob_ids.push(bind.id);
+                                glob_hit = true;
+                            }
+                        }
+                        LocalGlob::Local { values, .. } => {
+                            if values.iter().any(|n| n.as_str() == base) {
+                                glob_hit = true;
+                            }
+                        }
+                    }
+                }
+                if glob_hit {
+                    for id in glob_ids {
+                        self.record(id);
+                    }
+                    return;
+                }
+            }
+            if bound_at.is_some() {
+                return;
             }
             if let Ok(Some((_, bind))) = self.env.lookup_bind(self.scope, name) {
                 self.record(bind.id);
             }
             return;
-        }
-        if matches!(prefix[0], "self" | "super" | "package") || prefix[0].starts_with('#')
-        {
+        };
+        if matches!(first, "self" | "super" | "package") || first.starts_with('#') {
             if let Ok(Some((_, bind))) = self.env.lookup_bind(self.scope, name) {
                 self.record(bind.id);
             }
             return;
         }
+        let mut parts: SmallVec<[&str; 4]> = SmallVec::from_iter([first, second]);
+        parts.extend(parts_iter);
+        let Some((&base, prefix)) = parts.split_last() else { return };
         if let ModHit::External(m) = self.resolve_module_path(prefix)
             && let Ok(LookupHit::Found((_, bind))) =
                 self.env.resolve_import_bind(self.scope, &m, base, false)
@@ -665,7 +679,7 @@ impl<'a> FreeRefs<'a> {
                     self.expr(m)
                 }
                 self.scoped(|w| {
-                    w.nearer(c.bind.name.as_str().into());
+                    w.nearer(c.bind.name.as_str());
                     w.expr(&c.handler);
                     if let Some(a) = c.role.action() {
                         w.expr(a)
@@ -732,7 +746,7 @@ impl<'a> FreeRefs<'a> {
                         for &pushed in &path[common..] {
                             self.push_frame();
                             for n in m_bounds[pushed].iter() {
-                                self.nearer(n.clone());
+                                self.nearer(n.as_str());
                             }
                             active.push(pushed);
                         }
@@ -743,9 +757,8 @@ impl<'a> FreeRefs<'a> {
                             ExprKind::Bind(b) => {
                                 self.expr(e);
                                 b.pattern.with_names(&mut |n| {
-                                    let n: CompactString = n.as_str().into();
-                                    self.nearer(n.clone());
-                                    m_bounds[cur_scope].push(n);
+                                    self.nearer(n.as_str());
+                                    m_bounds[cur_scope].push(n.as_str().into());
                                 });
                             }
                             _ => self.expr(e),
