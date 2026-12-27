@@ -422,3 +422,56 @@ fn could_pass_preserves_contravariant_bottom_in_fn() {
     );
     assert!(ty("fn(?#x: _) -> _").could_pass(&env, &ty("fn(?#x: i64) -> i64")).unwrap());
 }
+
+#[test]
+fn could_pass_honors_d50_abstract_bottom_and_emptiness() {
+    use crate::typ::Type;
+    let (env, _) = typed(
+        &[
+            ("W<'a>", "Abstract<Array<'a>>"),
+            ("Opt<'a>", "Abstract<['a, null]>"),
+            ("Box<'a>", "Abstract<'a>"),
+            ("OptSink<'a>", "Abstract<[null, fn('a) -> i64]>"),
+            ("Pair<'a, 'b>", "Abstract<(Array<'a>, 'b)>"),
+            ("Either<'a, 'b>", "Abstract<['a, 'b]>"),
+        ],
+        "null",
+    );
+    let ty = |s: &str| parsed(&env, s);
+
+    // Read-only parameter with inhabited `<_>` rep passes across instantiations.
+    assert!(ty("W<i64>").could_pass(&env, &ty("W<string>")).unwrap());
+    assert!(ty("W<string>").could_pass(&env, &ty("W<i64>")).unwrap());
+    assert!(ty("(W<i64>, _)").could_pass(&env, &ty("(W<string>, i64)")).unwrap());
+    assert!(ty("W<i64>").could_pass(&env, &ty("W<_>")).unwrap());
+    assert!(ty("W<_>").could_pass(&env, &ty("W<i64>")).unwrap());
+    assert!(ty("Opt<i64>").could_pass(&env, &ty("Opt<string>")).unwrap());
+    assert!(!ty("W<i64>").holds_what_it_meets(
+        &env,
+        &[ty("W<i64>"), ty("W<string>")],
+        Type::could_pass,
+    ));
+
+    // Uninhabited `<_>` rep (`Box<_>`) and non-read-only parameter (`OptSink`) stay apart.
+    assert!(!ty("Box<i64>").could_pass(&env, &ty("Box<string>")).unwrap());
+    assert!(!ty("(Box<i64>, _)").could_pass(&env, &ty("(Box<string>, i64)")).unwrap());
+    assert!(ty("Box<i64>").could_pass(&env, &ty("Box<i64>")).unwrap());
+    assert!(!ty("OptSink<i64>").could_pass(&env, &ty("OptSink<string>")).unwrap());
+    assert!(
+        !ty("(OptSink<i64>, _)").could_pass(&env, &ty("(OptSink<string>, i64)")).unwrap()
+    );
+
+    // Multi-parameter abstracts check emptiness of the merged `<Bottom, ..>` instance.
+    assert!(
+        ty("Pair<i64, string>").could_pass(&env, &ty("Pair<string, string>")).unwrap()
+    );
+    assert!(!ty("Pair<i64, i64>").could_pass(&env, &ty("Pair<string, string>")).unwrap());
+    assert!(!ty("Pair<i64, i64>").could_pass(&env, &ty("Pair<i64, string>")).unwrap());
+    assert!(ty("Either<i64, i64>").could_pass(&env, &ty("Either<string, i64>")).unwrap());
+    assert!(
+        !ty("Either<i64, f64>").could_pass(&env, &ty("Either<string, bool>")).unwrap()
+    );
+
+    // Distinct abstract types never pass each other.
+    assert!(!ty("W<i64>").could_pass(&env, &ty("Opt<i64>")).unwrap());
+}

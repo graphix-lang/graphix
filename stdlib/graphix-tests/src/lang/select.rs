@@ -14717,3 +14717,38 @@ impl Bag for Stack<'_> { let len = |s| array::len(s.0) };
 let empty = || Stack([])
 "#
 );
+
+run!(
+    fused_select_abstract_bottom_param_agrees_with_node_walk,
+    r#"{
+    type W<'a> = Abstract<Array<'a>>;
+    type Pair<'a, 'b> = Abstract<(Array<'a>, 'b)>;
+    type Box<'a> = Abstract<'a>;
+    let f = |x: [(W<string>, i64), (W<i64>, f64)]| select x {
+        (W<i64>, _) as (_, n) => n,
+        _ => 0
+    };
+    let g = |x: [(W<string>, i64), (W<i64>, bool)]| select x {
+        (W<i64>, _) as (_, n) => "[n]",
+        _ => "none"
+    };
+    let k = |x: [(W<string>, string), (W<i64>, i64)]| select x {
+        (W<i64>, _) as (_, n) => "[n]",
+        _ => "none"
+    };
+    let t = |x: W<string>| select x { W<i64> as _ => "i64", _ => "other" };
+    let p = |x: [(Pair<string, string>, i64), (Pair<i64, string>, string)]| select x {
+        (Pair<i64, string>, _) as (_, v) => "[v]",
+        _ => "miss"
+    };
+    let fb = |j: [(Box<string>, i64), (Box<i64>, f64)]| #[native] select j {
+        (Box<i64>, _) as (_, x) => x + 1.0,
+        (Box<string>, _) as (_, n) => cast<f64>(n)$
+    };
+    let e: W<_> = W([]);
+    let pe: Pair<_, string> = Pair(([], "hi"));
+    (f((e, 5)), g((e, 5)), k((e, "hello")), t(e), p((pe, 7)), fb((Box("a"), 3)), fb((Box(1), 2.5)))
+}"#,
+    prints(r#"[i64:5, "5", "hello", "i64", "7", f64:3., f64:3.5]"#);
+    FuseExpect::Jit
+);

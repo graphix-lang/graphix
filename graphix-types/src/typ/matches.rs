@@ -1,9 +1,10 @@
 use crate::{
-    TypArc,
+    TypArc, TypSlice,
     env::Env,
     stack::ensure_sufficient,
     typ::{
-        AndAc, Kept, Lazy, NodeKey, NodePairs, RefHist, RefPair, Type, TypeDefId,
+        AbstractId, AndAc, DefSlice, Kept, Lazy, NodeKey, NodePairs, PinnedNodeMap,
+        RefHist, RefPair, Type, TypeDefId,
         fntyp::Polarity,
         setops::{Pairs, Unfoldings, memo_on},
     },
@@ -507,20 +508,6 @@ impl Type {
             (
                 Type::Abstract { id: id0, params: p0 },
                 Type::Abstract { id: id1, params: p1 },
-                // CR claude for claude: [bug/high] t-narrow-a-01 is fixed in the check and
-                // not in the native code. `could_pass` is asked whether a value of one type
-                // can pass the run-time test for another, and here it compares parameters
-                // without the D50 rule that an undecided value (`W<_>`) passes the test for
-                // `W<i64>`. So a fused select drops an arm the check now says is live, or
-                // reads a part at the wrong type: `select x { (W<i64>, _) as (_, n) => n, _
-                // => 0 }` gives 0.0 fused and 5 with --no-fusion. The fault is older; the
-                // check used to refuse some of the programs that reach it. Trial
-                // (rev1227-trial-fixes.diff): a parameter also passes when
-                // `Type::abstract_bottom_below(env, id0, i, &Type::Bottom)`. Both engines
-                // then agree on the repro, 13,834 saved programs keep their verdicts, and
-                // the type tests and the language tests pass in all four modes. probe:
-                // design/review-2026-12-26/repro/rev1227-03-fused-select-bottom-param.gx
-                // (rev1227-03)
             ) if hist.pass => {
                 if id0 != id1 {
                     return Ok(false);
@@ -532,12 +519,21 @@ impl Type {
                     return Ok(false);
                 }
                 let mut inner = MatchHist::new();
-                Ok(p0
-                    .iter()
-                    .zip(p1.iter())
-                    .map(|(t0, t1)| t0.could_match_int(env, &mut inner, t1))
-                    .collect::<Result<AndAc>>()?
-                    .0)
+                let mut merged: Option<SmallVec<[Type; 4]>> = None;
+                for (i, (t0, t1)) in p0.iter().zip(p1.iter()).enumerate() {
+                    if t0.could_match_int(env, &mut inner, t1)? {
+                        if let Some(m) = merged.as_mut() {
+                            m.push(t1.clone());
+                        }
+                    } else if Type::abstract_bottom_below(env, id0, i, &Type::Bottom) {
+                        let m = merged
+                            .get_or_insert_with(|| p1[..i].iter().cloned().collect());
+                        m.push(Type::Bottom);
+                    } else {
+                        return Ok(false);
+                    }
+                }
+                Ok(merged.is_none_or(|m| !abstract_empty(env, id0, &m)))
             }
             (
                 Type::Abstract { id: id0, params: p0 },
@@ -798,3 +794,79 @@ impl Type {
 #[cfg(test)]
 #[path = "matches_test.rs"]
 mod test;
+
+/// Whether the abstract type `id<params>` is uninhabited: its instantiated
+/// representation is empty (`Bottom`, empty primitive set, a product with an
+/// empty part, or a union whose every member is empty). Named types and open
+/// or recursive positions are taken as inhabited so `could_pass` stays sound.
+fn abstract_empty(env: &Env, id: &AbstractId, params: &[Type]) -> bool {
+    let Some(rep) = env.abstract_reps.get(id) else {
+        return false;
+    };
+    let body = rep.instantiate_with(params);
+    let mut judged = PinnedNodeMap::new();
+    let mut seen_abs: SmallVec<[(AbstractId, DefSlice); 4]> = SmallVec::new();
+    let key_params = TypSlice::from_iter(params.iter().cloned());
+    seen_abs.push((*id, DefSlice::resolve(&key_params, env)));
+    let mut cuts = 0usize;
+    type_empty(env, &body, &mut judged, &mut seen_abs, &mut cuts)
+}
+
+fn type_empty(
+    env: &Env,
+    t: &Type,
+    judged: &mut PinnedNodeMap<bool>,
+    seen_abs: &mut SmallVec<[(AbstractId, DefSlice); 4]>,
+    cuts: &mut usize,
+) -> bool {
+    match t {
+        Type::Bottom => true,
+        Type::Settled(s) => s.is_bottom(),
+        Type::Primitive(p) => p.is_empty(),
+        Type::TVar(tv) => {
+            tv.binding().is_some_and(|b| type_empty(env, &b, judged, seen_abs, cuts))
+        }
+        Type::Tuple(_)
+        | Type::Variant(..)
+        | Type::Struct(_)
+        | Type::Set(_)
+        | Type::Abstract { .. } => {
+            if let Some(e) = judged.get_part(t) {
+                return *e;
+            }
+            let before = *cuts;
+            let e = ensure_sufficient(|| match t {
+                Type::Tuple(ts) | Type::Variant(_, ts, _) => {
+                    ts.iter().any(|t| type_empty(env, t, judged, seen_abs, cuts))
+                }
+                Type::Struct(fs) => {
+                    fs.iter().any(|(_, t, _)| type_empty(env, t, judged, seen_abs, cuts))
+                }
+                Type::Set(ms) => {
+                    ms.iter().all(|t| type_empty(env, t, judged, seen_abs, cuts))
+                }
+                Type::Abstract { id, params } => {
+                    let key = (*id, DefSlice::resolve(params, env));
+                    if seen_abs.len() >= 16 || seen_abs.contains(&key) {
+                        *cuts += 1;
+                        return false;
+                    }
+                    let Some(rep) = env.abstract_reps.get(id) else {
+                        return false;
+                    };
+                    let body = rep.instantiate_with(params);
+                    seen_abs.push(key);
+                    let e = type_empty(env, &body, judged, seen_abs, cuts);
+                    seen_abs.pop();
+                    e
+                }
+                _ => unreachable!(),
+            });
+            if *cuts == before {
+                judged.insert_part(t, e);
+            }
+            e
+        }
+        _ => false,
+    }
+}
