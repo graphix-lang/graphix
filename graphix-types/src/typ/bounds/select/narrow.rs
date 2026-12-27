@@ -111,30 +111,34 @@ fn both_abstract(
     if empty(env, &out) { Type::Bottom } else { out }
 }
 
-/// Fill a decomposed constructor `ctor` with narrowed element type `e`,
-/// honoring D50 (`bottom_below`) and Rust-backed tag tests for abstracts.
-fn both_app_ctor(env: &Env, test: bool, ctor: &Type, e: &Type, orig: &Type) -> Type {
-    match ctor {
-        Type::Abstract { id, params } => {
-            if test && env.abstract_reps.get(id).is_none() {
-                return orig.clone();
-            }
-            if nothing(e) {
-                let hole = params.iter().position(|p| matches!(p, Type::Hole));
-                match hole {
-                    Some(i) if bottom_below(env, id, i, &Type::Bottom) => {
-                        let out = ctor.fill_hole(&Type::Bottom).unwrap_or(Type::Bottom);
-                        if empty(env, &out) { Type::Bottom } else { out }
-                    }
-                    _ => Type::Bottom,
-                }
-            } else {
-                let out = ctor.fill_hole(e).unwrap_or(Type::Bottom);
-                if empty(env, &out) { Type::Bottom } else { out }
+/// Narrow two instances of one abstract type `id` (`ps` vs `qs`), honoring
+/// D50 (`bottom_below`) and emptiness.
+fn both_abstract_pair(
+    env: &Env,
+    test: bool,
+    id: &AbstractId,
+    ps: &[Type],
+    qs: &[Type],
+) -> Type {
+    let out = match same_params(env, id, ps, qs) {
+        Some(true) => {
+            Type::Abstract { id: *id, params: TypSlice::from_iter(ps.iter().cloned()) }
+        }
+        Some(false) => return both_abstract(env, test, id, ps, qs),
+        None => {
+            let a_unbound = ps.iter().any(Type::has_unbound);
+            let b_unbound = qs.iter().any(Type::has_unbound);
+            let chosen = match !test && b_unbound && !a_unbound {
+                true => ps,
+                false => qs,
+            };
+            Type::Abstract {
+                id: *id,
+                params: TypSlice::from_iter(chosen.iter().cloned()),
             }
         }
-        _ => ctor.fill_hole(e).unwrap_or(Type::Bottom),
-    }
+    };
+    if empty(env, &out) { Type::Bottom } else { out }
 }
 
 /// Whether two lists of an abstract type's parameters are the same
@@ -775,6 +779,45 @@ impl Solving {
         go(self, env, t, &mut memo, &mut keep)
     }
 
+    /// Narrow a decomposed constructor `ctor` (with `elem` at its hole)
+    /// against an `App` argument `x`. Abstract constructors keep invariant
+    /// parameter narrowing (with D50 `bottom_below` and Rust-backed tag
+    /// tests), while covariant containers (`Array`/`List`/`Map`) narrow
+    /// their element type with `both`.
+    fn both_app(
+        &self,
+        env: &Env,
+        test: bool,
+        ctor: &Type,
+        elem: &Type,
+        x: &Type,
+        app_first: bool,
+        orig: &Type,
+    ) -> Type {
+        if let Type::Abstract { id, .. } = ctor {
+            if test && env.abstract_reps.get(id).is_none() {
+                return orig.clone();
+            }
+            let Some(Type::Abstract { params: ref app_ps, .. }) = ctor.fill_hole(x)
+            else {
+                return Type::Bottom;
+            };
+            let Some(Type::Abstract { params: ref t_ps, .. }) = ctor.fill_hole(elem)
+            else {
+                return Type::Bottom;
+            };
+            return match app_first {
+                true => both_abstract_pair(env, test, id, app_ps, t_ps),
+                false => both_abstract_pair(env, test, id, t_ps, app_ps),
+            };
+        }
+        let e = match app_first {
+            true => self.both(env, test, x, elem),
+            false => self.both(env, test, elem, x),
+        };
+        ctor.fill_hole(&e).unwrap_or(Type::Bottom)
+    }
+
     fn both_in(&self, env: &Env, test: bool, a: &Type, b: &Type) -> Type {
         let (a, b) = (self.expand(env, a), self.expand(env, b));
         let each = |xs: &[Type], ys: &[Type]| -> Option<TypSlice<Type>> {
@@ -927,14 +970,7 @@ impl Solving {
             (
                 Type::Abstract { id: x, params: ps },
                 Type::Abstract { id: y, params: qs },
-            ) if x == y => match same_params(env, x, ps, qs) {
-                Some(true) => a,
-                Some(false) => both_abstract(env, test, x, ps, qs),
-                None => match !test && b.has_unbound() && !a.has_unbound() {
-                    true => a,
-                    false => b,
-                },
-            },
+            ) if x == y => both_abstract_pair(env, test, x, ps, qs),
             (Type::App(c, x), Type::App(_, y)) => {
                 Type::App(c.clone(), TypArc::new(self.both(env, test, x, y)))
             }
@@ -960,8 +996,7 @@ impl Solving {
                         self.both(env, true, x, &m.value),
                     )
                 } else if let Ok(Some((ctor, elem))) = Type::app_split(t, env) {
-                    let e = self.both(env, test, x, &elem);
-                    both_app_ctor(env, test, &ctor, &e, t)
+                    self.both_app(env, test, &ctor, &elem, x, true, t)
                 } else {
                     Type::Bottom
                 }
@@ -972,8 +1007,7 @@ impl Solving {
                 {
                     Type::Primitive(*p & (Typ::Array | Typ::Map))
                 } else if let Ok(Some((ctor, elem))) = Type::app_split(t, env) {
-                    let e = self.both(env, test, &elem, x);
-                    both_app_ctor(env, test, &ctor, &e, t)
+                    self.both_app(env, test, &ctor, &elem, x, false, t)
                 } else {
                     Type::Bottom
                 }

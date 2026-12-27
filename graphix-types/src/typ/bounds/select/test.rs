@@ -1479,7 +1479,14 @@ fn narrow_abstract_honors_bottom_below_and_emptiness() {
         0,
     ));
     let app_str = Type::App(TypArc::new(ctor_rigid.clone()), TypArc::new(str_t.clone()));
-    let app_i64 = Type::App(TypArc::new(ctor_rigid), TypArc::new(i64_t.clone()));
+    let app_i64 = Type::App(TypArc::new(ctor_rigid.clone()), TypArc::new(i64_t.clone()));
+    let app_bot = Type::App(TypArc::new(ctor_rigid.clone()), TypArc::new(Type::Bottom));
+    let app_union = Type::App(
+        TypArc::new(ctor_rigid.clone()),
+        TypArc::new(parsed(&env, "[i64, string]")),
+    );
+    let app_arr_str =
+        Type::App(TypArc::new(ctor_rigid), TypArc::new(parsed(&env, "Array<string>")));
 
     assert_eq!(
         s.both(&env, true, &app_str, &abs(stack, vec![i64_t.clone()])),
@@ -1494,6 +1501,26 @@ fn narrow_abstract_honors_bottom_below_and_emptiness() {
         Type::Bottom
     );
     assert_eq!(s.both(&env, true, &abs(boxed, vec![str_t]), &app_i64), Type::Bottom);
+
+    // Invariant abstract parameters under Type::App must not narrow covariantly.
+    assert_eq!(
+        s.both(&env, true, &app_i64, &abs(stack, vec![parsed(&env, "[i64, null]")])),
+        abs(stack, vec![Type::Bottom])
+    );
+    assert_eq!(
+        s.both(&env, true, &app_union, &abs(boxed, vec![parsed(&env, "[i64, bool]")])),
+        Type::Bottom
+    );
+    assert_eq!(
+        s.both(
+            &env,
+            true,
+            &app_arr_str,
+            &abs(opt_sink, vec![parsed(&env, "Array<i64>")])
+        ),
+        Type::Bottom
+    );
+    assert_eq!(s.both(&env, true, &app_bot, &abs(boxed, vec![i64_t])), Type::Bottom);
 }
 
 #[test]

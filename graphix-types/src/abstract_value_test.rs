@@ -224,4 +224,42 @@ fn common_typ_joins_d50_bottom_and_rejects_incompatible_params() {
     let plain_b = mk("Plain", vec![]);
     assert_eq!(plain_a.common_typ(&env, &plain_b), Some(plain_a.typ()));
     assert_eq!(plain_a.common_typ(&env, &opt_i64), None);
+
+    // Primitive-only params share EMPTY_PARAMS_KEY with no extra allocation.
+    assert!(opt_i64.shares_params_key(&opt_str));
+    assert!(opt_i64.shares_params_key(&plain_a));
+
+    // Same lexical (scope, name) across a reload with different TypeDefId bodies
+    // must not match as identical in common_typ.
+    let make_reloaded = |body: &str| {
+        let mut e = env.clone();
+        let m_scope = ModPath::from(["dyn_mod"]);
+        e.deftype(
+            &m_scope,
+            "T",
+            Arc::from_iter([]),
+            &TypeDefBody::Alias(parse(body)),
+            true,
+            None,
+            pos,
+            pos,
+            ori.clone(),
+        )
+        .unwrap();
+        let tr = crate::typ::TypeRef::new(
+            m_scope,
+            ModPath::from(["T"]),
+            TypSlice::from_iter([]),
+            None,
+            None,
+        );
+        assert!(tr.resolve_in(&e).is_some());
+        mk("Opt", vec![Type::Ref(crate::TypArc::new(tr))])
+    };
+    let reload_i64 = make_reloaded("i64");
+    let reload_i64_b = make_reloaded("i64");
+    let reload_str = make_reloaded("string");
+    assert_eq!(reload_i64.common_typ(&env, &reload_str), None);
+    assert_eq!(reload_str.common_typ(&env, &reload_i64), None);
+    assert!(reload_i64.common_typ(&env, &reload_i64_b).is_some());
 }

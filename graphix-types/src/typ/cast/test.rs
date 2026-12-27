@@ -955,6 +955,7 @@ fn cast_abstract_caches_params_key_per_cast() {
     assert_eq!(elems.len(), 2000);
     let first = abstract_value::get(&elems[0]).unwrap();
     let last = abstract_value::get(&elems[1999]).unwrap();
+    assert!(first.shares_params_key(last));
     assert_eq!(first.id, id);
     assert_eq!(last.id, id);
     assert_eq!(first.payload, Value::I64(0));

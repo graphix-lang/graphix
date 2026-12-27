@@ -138,6 +138,9 @@ pub fn params_key_for(params: &[Type]) -> ParamsKey {
     for p in params {
         p.named_defs(&mut cells, &mut defs);
     }
+    if defs.is_empty() {
+        return EMPTY_PARAMS_KEY.clone();
+    }
     Arc::new(ParamsKeyData { _defs: defs.drain().map(|(_, d)| d).collect() })
 }
 
@@ -209,19 +212,22 @@ impl GxAbstract {
         if self.id != other.id || self.params.len() != other.params.len() {
             return None;
         }
-        if self.params.is_empty() || self.params == other.params {
+        if self.params.is_empty()
+            || self.params.as_ptr() == other.params.as_ptr()
+            || Type::slice_eq_with_defs_in(&self.params, &other.params, env)
+        {
             return Some(self.typ());
         }
         let mut merged: SmallVec<[Type; 4]> = SmallVec::with_capacity(self.params.len());
         for (i, (pa, pb)) in self.params.iter().zip(other.params.iter()).enumerate() {
-            if pa == pb {
+            if pa.eq_with_defs_in(pb, env) {
                 merged.push(pa.clone());
             } else if Type::abstract_bottom_below(env, &self.id, i, pa) {
                 merged.push(pb.clone());
             } else if Type::abstract_bottom_below(env, &self.id, i, pb) {
                 merged.push(pa.clone());
-            } else if pa.contains(env, pb).unwrap_or(false)
-                && pb.contains(env, pa).unwrap_or(false)
+            } else if pa.decided_holds(env, pb).unwrap_or(false)
+                && pb.decided_holds(env, pa).unwrap_or(false)
             {
                 merged.push(pa.clone());
             } else {
@@ -229,6 +235,11 @@ impl GxAbstract {
             }
         }
         Some(Type::Abstract { id: self.id, params: TypSlice::from_iter(merged) })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shares_params_key(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.params_key, &other.params_key)
     }
 
     #[doc(hidden)]
