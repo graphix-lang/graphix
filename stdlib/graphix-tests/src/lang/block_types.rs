@@ -295,9 +295,8 @@ run!(
 );
 
 // A parameter an annotation decides, written inline, names the typedef its
-// scope means there: equal types compare equal, and a block's own `R` is
-// another type. A write decides nothing of what a construction carries:
-// `v`'s `B(1)` carries ⊥, unlike `a`'s, whose binding is annotated.
+// scope means there: a block's own `R` is another type to a type test, while
+// `==` and map keys compare tag and payload regardless of parameters.
 run!(
     abstract_parameters_an_annotation_decides_compare,
     r#"{
@@ -319,9 +318,12 @@ run!(
     let xs: Array<Any> = [c, t, v, a, o];
     let m: Map<Any, i64> = {};
     let n = array::fold(xs, m, |acc, x| map::insert(acc, x, 1));
-    (array::map(xs, |x| x == xs[0]$), xs[1]$ == xs[4]$, map::len(n), q)
+    let is_r = array::map(xs, |x| select x { B<R<i64>> as _ => true, _ => false });
+    (array::map(xs, |x| x == xs[0]$), is_r, map::len(n), q)
 }"#,
-    prints("[[true, true, false, true, false], false, i64:3, i64:1]")
+    prints(
+        "[[true, true, true, true, true], [true, true, true, true, false], i64:1, i64:1]"
+    )
 );
 
 // A type test does not decide an abstract type's open parameter: what the
@@ -388,9 +390,10 @@ run!(
     let xs: Array<Any> = [good, t, t2, wrong];
     let m: Map<Any, i64> = {};
     let n = array::fold(xs, m, |acc, x| map::insert(acc, x, 1));
-    (array::map(xs, |x| x == xs[0]$), map::len(n), g(1))
+    let is_r2 = array::map(xs, |x| select x { B<R2<i64>> as _ => true, _ => false });
+    (array::map(xs, |x| x == xs[0]$), is_r2, map::len(n), g(1))
 }"#,
-    prints("[[true, true, true, false], i64:2, i64:1]")
+    prints("[[true, true, true, true], [true, true, true, false], i64:1, i64:1]")
 );
 
 // A dynamic module's new source is a new source: a block it declares at

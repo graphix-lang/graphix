@@ -3625,8 +3625,8 @@ fn inconsistent_eq_warning_matches_answer() -> Result<()> {
     Ok(())
 }
 
-// Two instantiations of one abstract are two values: a select tells
-// them apart, and so do ==, the orderings and map keys.
+// A select tells two instantiations of one abstract type apart, while
+// ==, the orderings and map keys compare tag and payload.
 run!(
     abstract_instantiations_are_distinct,
     r#"{
@@ -3634,10 +3634,14 @@ run!(
     let p: Box<[i64, null]> = Box(1);
     let q: Box<i64> = Box(1);
     let xs: Array<[Box<i64>, Box<[i64, null]>]> = [p, q];
+    let kinds = array::map(xs, |x| select x {
+        Box<i64> as _ => "i64",
+        Box<[i64, null]> as _ => "opt"
+    });
     let m = {p => "p", q => "q"};
-    (xs[0]$ == xs[1]$, map::len(m), m{p}$, m{q}$)
+    (kinds, xs[0]$ == xs[1]$, map::len(m), m{p}$, m{q}$)
 }"#,
-    prints("[false, i64:2, \"p\", \"q\"]")
+    prints("[[\"opt\", \"i64\"], true, i64:1, \"q\", \"q\"]")
 );
 
 // Parameters compare as types, not as written: an alias, a cast's
@@ -3659,8 +3663,8 @@ run!(
     prints("[true, true, true, true, i64:1, \"constructed\"]")
 );
 
-// A parameter applying a recursive typedef to arguments compares as the
-// regular tree it names.
+// A parameter applying a recursive typedef to arguments is tested by its
+// regular tree in select, while == and map keys compare tag and payload.
 run!(
     abstract_applied_recursive_parameters_compare,
     r#"{
@@ -3669,11 +3673,16 @@ run!(
     let a: B<R<u64>> = B(1);
     let b: B<R<u64>> = B(1);
     let c: B<R<i64>> = B(1);
+    let xs: Array<[B<R<u64>>, B<R<i64>>]> = [a, c];
+    let kinds = array::map(xs, |x| select x {
+        B<R<u64>> as _ => "u64",
+        B<R<i64>> as _ => "i64"
+    });
     let m = {a => "a", b => "b"};
     let n: Map<[B<R<u64>>, B<R<i64>>], string> = {a => "a", c => "c"};
-    (a == b, map::len(m), map::len(n))
+    (kinds, a == b, map::len(m), map::len(n))
 }"#,
-    prints("[true, i64:1, i64:2]")
+    prints("[[\"u64\", \"i64\"], true, i64:1, i64:1]")
 );
 
 // A recursive alias compares as the regular tree it names, however many
@@ -3691,6 +3700,69 @@ run!(
     (a == b, a <= b, a >= b, map::len(m))
 }"#,
     prints("[true, true, true, i64:1]")
+);
+
+run!(
+    abstract_bottom_param_equals_decided_and_dedups,
+    r#"{
+    type P<'a> = Abstract<[`None, `Some('a)]>;
+    let none: P<i64> = P(`None);
+    let undecided: P<_> = P(`None);
+    let xs: Array<P<i64>> = [undecided, none];
+    let c = 0;
+    let x = select c { 0 => P(`None), _ => P(`Some(c)) };
+    let m: Map<P<i64>, string> = {none => "found"};
+    let mk: Map<string, P<i64>> = {"k" => none};
+    (
+        xs[0]$ == xs[1]$,
+        x == none,
+        undecided <= none,
+        undecided >= none,
+        array::len(array::dedup(xs)),
+        m{undecided}$,
+        {"k" => P(`None)} == mk
+    )
+}"#,
+    prints("[true, true, true, true, i64:1, \"found\", true]")
+);
+
+run!(
+    abstract_param_equivalent_union_spellings_compare_equally,
+    r#"{
+    type Box<'a> = Abstract<'a>;
+    type P = {a: f64, b: bool};
+    type Q = {a: bool, b: bool};
+    let p: P = {a: 1.0, b: true};
+    let named: Box<[P, Q]> = Box(p);
+    let written: Box<[{a: f64, b: bool}, {a: bool, b: bool}]> = Box(p);
+    let m1 = {written => "found"};
+
+    type Opt<'a> = ['a, null];
+    let v: Opt<i64> = 1;
+    let w: Opt<Opt<i64>> = v;
+    let three: Box<Opt<Opt<Opt<i64>>>> = Box(w);
+    let direct: Box<[i64, null]> = Box(1);
+    let m2 = {direct => "found"};
+
+    type Tag<'a> = Abstract<i64>;
+    type Sum = [(i64, Array<i64>), (i64, null)];
+    let prod: Tag<(i64, [Array<i64>, null])> = Tag(1);
+    let sum_a: Tag<Sum> = prod;
+    let sum_b: Tag<Sum> = Tag(1);
+    let dyn: Any = prod;
+    let is_sum = select dyn { Tag<Sum> as _ => true, _ => false };
+
+    (
+        named == written,
+        m1{named}$,
+        three == direct,
+        m2{three}$,
+        sum_a == sum_b,
+        {sum_a => "found"}{sum_b}$,
+        is_sum
+    )
+}"#,
+    prints("[true, \"found\", true, \"found\", true, \"found\", true]")
 );
 
 // `Eq::hash` is the part of a value `eq` reads: the runtime hashes it, so
