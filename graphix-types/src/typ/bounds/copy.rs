@@ -2,7 +2,9 @@ use super::{
     Added, Asked, Cells, Kept, Left, Polarity, Solving, Use, cells_in, cells_of, copied,
     debug, deep, feeders,
     generalize::{frozen, negative_cells},
-    isolated, known, known_mut, quantified, reads_type, shallow, uses, with,
+    isolated, known, known_mut, quantified, reads_type,
+    select::SelectCopyKey,
+    shallow, uses, with,
 };
 use crate::{
     TypArc, TypSlice,
@@ -212,7 +214,16 @@ pub fn specialize_with(
     schemes: &mut SchemeRemapMap,
 ) -> Type {
     let mut solving = Solving { scheming: true, ..Solving::default() };
-    solving.copy_with(t, None, Level::GENERIC.depth() - 1, Level::GENERIC, known, schemes)
+    let mut selects: LPooled<AHashMap<SelectCopyKey, usize>> = LPooled::take();
+    solving.copy_with(
+        t,
+        None,
+        Level::GENERIC.depth() - 1,
+        Level::GENERIC,
+        known,
+        schemes,
+        &mut selects,
+    )
 }
 
 impl Solving {
@@ -559,8 +570,9 @@ impl Solving {
         let outer = std::mem::take(&mut self.copied);
         let outer_schemes = std::mem::take(&mut self.copied_schemes);
         let outer_parts = self.copied_parts.replace(PinnedNodeMap::new());
+        let mut copied_selects: LPooled<AHashMap<SelectCopyKey, usize>> = LPooled::take();
         self.copy_frozen(t, at, copies);
-        let t = self.copy_with(t, None, above, at, copies, schemes);
+        let t = self.copy_with(t, None, above, at, copies, schemes, &mut copied_selects);
         // what the definition left to its instances, each once
         let mut done: SmallVec<[Left; 4]> = SmallVec::new();
         let mut done_schemes: LPooled<AHashSet<(SchemeGraphId, u32)>> = LPooled::take();
@@ -594,22 +606,57 @@ impl Solving {
                     }
                     match &l {
                         Left::Held(pair) => {
-                            let a =
-                                self.copy_with(&pair.0, None, above, at, copies, schemes);
-                            let b =
-                                self.copy_with(&pair.1, None, above, at, copies, schemes);
+                            let a = self.copy_with(
+                                &pair.0,
+                                None,
+                                above,
+                                at,
+                                copies,
+                                schemes,
+                                &mut copied_selects,
+                            );
+                            let b = self.copy_with(
+                                &pair.1,
+                                None,
+                                above,
+                                at,
+                                copies,
+                                schemes,
+                                &mut copied_selects,
+                            );
                             self.push_held(a, b, false)
                         }
                         Left::Compared(pair) => {
-                            let a =
-                                self.copy_with(&pair.0, None, above, at, copies, schemes);
-                            let b =
-                                self.copy_with(&pair.1, None, above, at, copies, schemes);
+                            let a = self.copy_with(
+                                &pair.0,
+                                None,
+                                above,
+                                at,
+                                copies,
+                                schemes,
+                                &mut copied_selects,
+                            );
+                            let b = self.copy_with(
+                                &pair.1,
+                                None,
+                                above,
+                                at,
+                                copies,
+                                schemes,
+                                &mut copied_selects,
+                            );
                             self.compare(a, b, pair.2)
                         }
                         Left::Asked(asked) => {
-                            let t = self
-                                .copy_with(&asked.0, None, above, at, copies, schemes);
+                            let t = self.copy_with(
+                                &asked.0,
+                                None,
+                                above,
+                                at,
+                                copies,
+                                schemes,
+                                &mut copied_selects,
+                            );
                             self.asked.push(Arc::new(Asked(
                                 t,
                                 asked.1.clone(),
@@ -624,15 +671,41 @@ impl Solving {
                                 at,
                                 copies,
                                 schemes,
+                                &mut copied_selects,
                             );
                         }
                         // a select that waited on one of the scheme's
                         // variables is the instance's to finish
                         Left::Waiting(of, w) => {
-                            let new = self.select_copy(of, &mut |s, v| {
-                                s.copy_cell(v, above, at, copies, schemes)
-                            });
-                            let w = self.copy_with(w, None, above, at, copies, schemes);
+                            let mut nested_selects: LPooled<
+                                AHashMap<SelectCopyKey, usize>,
+                            > = LPooled::take();
+                            let new = self.select_copy_dedup(
+                                of,
+                                &mut copied_selects,
+                                &mut |s, v| {
+                                    s.copy_cell(
+                                        v,
+                                        above,
+                                        at,
+                                        copies,
+                                        schemes,
+                                        &mut nested_selects,
+                                    )
+                                },
+                            );
+                            for (k, v) in nested_selects.drain() {
+                                copied_selects.entry(k).or_insert(v);
+                            }
+                            let w = self.copy_with(
+                                w,
+                                None,
+                                above,
+                                at,
+                                copies,
+                                schemes,
+                                &mut copied_selects,
+                            );
                             self.select_wait(new, w)
                         }
                     }
@@ -655,6 +728,7 @@ impl Solving {
                                 at,
                                 copies,
                                 schemes,
+                                &mut copied_selects,
                             );
                             let b = self.copy_with(
                                 b,
@@ -663,6 +737,7 @@ impl Solving {
                                 at,
                                 copies,
                                 schemes,
+                                &mut copied_selects,
                             );
                             self.push_held(a, b, false);
                         }
@@ -674,6 +749,7 @@ impl Solving {
                                 at,
                                 copies,
                                 schemes,
+                                &mut copied_selects,
                             );
                             let b = self.copy_with(
                                 b,
@@ -682,6 +758,7 @@ impl Solving {
                                 at,
                                 copies,
                                 schemes,
+                                &mut copied_selects,
                             );
                             self.compare(a, b, *ord);
                         }
@@ -693,6 +770,7 @@ impl Solving {
                                 at,
                                 copies,
                                 schemes,
+                                &mut copied_selects,
                             );
                             let preds: SmallVec<[Type; 1]> = preds
                                 .iter()
@@ -704,20 +782,32 @@ impl Solving {
                                         at,
                                         copies,
                                         schemes,
+                                        &mut copied_selects,
                                     )
                                 })
                                 .collect();
                             self.asked.push(Arc::new(Asked(t, preds, name.clone())));
                         }
                         SchemeLeft::Single(b) => {
-                            let _ = self
-                                .copy_scheme_bind(b, &graph, above, at, copies, schemes);
+                            let _ = self.copy_scheme_bind(
+                                b,
+                                &graph,
+                                above,
+                                at,
+                                copies,
+                                schemes,
+                                &mut copied_selects,
+                            );
                         }
                         SchemeLeft::Waiting(of, w) => {
-                            let new = self.select_copy_scheme(
+                            let mut nested_selects: LPooled<
+                                AHashMap<SelectCopyKey, usize>,
+                            > = LPooled::take();
+                            let new = self.select_copy_scheme_dedup(
                                 of,
-                                &mut (&mut *copies, &mut *schemes),
-                                |s, (copies, schemes), ty| {
+                                &mut copied_selects,
+                                &mut (&mut *copies, &mut *schemes, &mut nested_selects),
+                                |s, (copies, schemes, selects), ty| {
                                     s.copy_with(
                                         ty,
                                         Some(&graph),
@@ -725,14 +815,18 @@ impl Solving {
                                         at,
                                         copies,
                                         schemes,
+                                        selects,
                                     )
                                 },
-                                |s, (copies, schemes), b| {
+                                |s, (copies, schemes, selects), b| {
                                     s.copy_scheme_bind_cell(
-                                        b, &graph, above, at, copies, schemes,
+                                        b, &graph, above, at, copies, schemes, selects,
                                     )
                                 },
                             );
+                            for (k, v) in nested_selects.drain() {
+                                copied_selects.entry(k).or_insert(v);
+                            }
                             let w = self.copy_with(
                                 w,
                                 Some(&graph),
@@ -740,6 +834,7 @@ impl Solving {
                                 at,
                                 copies,
                                 schemes,
+                                &mut copied_selects,
                             );
                             self.select_wait(new, w);
                         }
@@ -922,6 +1017,7 @@ impl Solving {
 
     /// The copy of the cell `v`, or `v` where it is no deeper than
     /// `above`.
+    #[allow(clippy::too_many_arguments)]
     fn copy_cell(
         &mut self,
         v: &TVar,
@@ -929,13 +1025,23 @@ impl Solving {
         at: Level,
         copies: &mut AHashMap<usize, TVar>,
         schemes: &mut SchemeRemapMap,
+        copied_selects: &mut AHashMap<SelectCopyKey, usize>,
     ) -> TVar {
-        match &self.copy_with(&Type::TVar(v.clone()), None, above, at, copies, schemes) {
+        match &self.copy_with(
+            &Type::TVar(v.clone()),
+            None,
+            above,
+            at,
+            copies,
+            schemes,
+            copied_selects,
+        ) {
             Type::TVar(n) => n.clone(),
             _ => v.clone(),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn copy_scheme_bind(
         &mut self,
         b: &SchemeBind,
@@ -944,6 +1050,7 @@ impl Solving {
         at: Level,
         copies: &mut AHashMap<usize, TVar>,
         schemes: &mut SchemeRemapMap,
+        copied_selects: &mut AHashMap<SelectCopyKey, usize>,
     ) -> Type {
         match b {
             SchemeBind::Local(idx) => self.copy_with(
@@ -953,13 +1060,15 @@ impl Solving {
                 at,
                 copies,
                 schemes,
+                copied_selects,
             ),
             SchemeBind::External(t) => {
-                self.copy_with(t, Some(graph), above, at, copies, schemes)
+                self.copy_with(t, Some(graph), above, at, copies, schemes, copied_selects)
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn copy_scheme_bind_cell(
         &mut self,
         b: &SchemeBind,
@@ -968,8 +1077,10 @@ impl Solving {
         at: Level,
         copies: &mut AHashMap<usize, TVar>,
         schemes: &mut SchemeRemapMap,
+        copied_selects: &mut AHashMap<SelectCopyKey, usize>,
     ) -> TVar {
-        let t = self.copy_scheme_bind(b, graph, above, at, copies, schemes);
+        let t =
+            self.copy_scheme_bind(b, graph, above, at, copies, schemes, copied_selects);
         if let Type::TVar(tv) = &t {
             return tv.clone();
         }
@@ -981,6 +1092,7 @@ impl Solving {
         tv
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn copy_with(
         &mut self,
         t: &Type,
@@ -989,10 +1101,14 @@ impl Solving {
         at: Level,
         copies: &mut AHashMap<usize, TVar>,
         schemes: &mut SchemeRemapMap,
+        copied_selects: &mut AHashMap<SelectCopyKey, usize>,
     ) -> Type {
-        ensure_sufficient(|| self.copy_in(t, cur_graph, above, at, copies, schemes))
+        ensure_sufficient(|| {
+            self.copy_in(t, cur_graph, above, at, copies, schemes, copied_selects)
+        })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn copy_in(
         &mut self,
         t: &Type,
@@ -1001,6 +1117,7 @@ impl Solving {
         at: Level,
         copies: &mut AHashMap<usize, TVar>,
         schemes: &mut SchemeRemapMap,
+        copied_selects: &mut AHashMap<SelectCopyKey, usize>,
     ) -> Type {
         if t.is_tvar_free() {
             return t.clone();
@@ -1218,22 +1335,68 @@ impl Solving {
             let mut lower: SmallVec<[Type; 1]> = slot
                 .lower
                 .iter()
-                .map(|l| self.copy_with(l, Some(&graph), above, at, copies, schemes))
+                .map(|l| {
+                    self.copy_with(
+                        l,
+                        Some(&graph),
+                        above,
+                        at,
+                        copies,
+                        schemes,
+                        copied_selects,
+                    )
+                })
                 .collect();
             let declared: SmallVec<[Type; 1]> = slot.bounds[..dlen]
                 .iter()
-                .map(|b| self.copy_with(b, Some(&graph), above, at, copies, schemes))
+                .map(|b| {
+                    self.copy_with(
+                        b,
+                        Some(&graph),
+                        above,
+                        at,
+                        copies,
+                        schemes,
+                        copied_selects,
+                    )
+                })
                 .collect();
             let mut upper: SmallVec<[Type; 1]> = slot.bounds[dlen..]
                 .iter()
-                .map(|b| self.copy_with(b, Some(&graph), above, at, copies, schemes))
+                .map(|b| {
+                    self.copy_with(
+                        b,
+                        Some(&graph),
+                        above,
+                        at,
+                        copies,
+                        schemes,
+                        copied_selects,
+                    )
+                })
                 .collect();
             for s in slot.sinks.iter() {
-                upper.push(self.copy_scheme_bind(s, &graph, above, at, copies, schemes));
+                upper.push(self.copy_scheme_bind(
+                    s,
+                    &graph,
+                    above,
+                    at,
+                    copies,
+                    schemes,
+                    copied_selects,
+                ));
             }
             let mut feeds: SmallVec<[TVar; 1]> = SmallVec::new();
             for f in slot.feeders.iter() {
-                let copied = self.copy_scheme_bind(f, &graph, above, at, copies, schemes);
+                let copied = self.copy_scheme_bind(
+                    f,
+                    &graph,
+                    above,
+                    at,
+                    copies,
+                    schemes,
+                    copied_selects,
+                );
                 match &shallow(&copied) {
                     Type::TVar(w) => feeds.push(w.clone()),
                     Type::Bottom => (),
@@ -1300,6 +1463,7 @@ impl Solving {
                             at,
                             copies,
                             schemes,
+                            copied_selects,
                         ),
                         write: *write,
                     },
@@ -1312,6 +1476,7 @@ impl Solving {
                             at,
                             copies,
                             schemes,
+                            copied_selects,
                         ),
                         write: *write,
                         from: from.clone(),
@@ -1324,6 +1489,7 @@ impl Solving {
                             at,
                             copies,
                             schemes,
+                            copied_selects,
                         ),
                     },
                     SchemeUse::Call { args, out, throws } => Use::Call {
@@ -1339,6 +1505,7 @@ impl Solving {
                                         at,
                                         copies,
                                         schemes,
+                                        copied_selects,
                                     ),
                                 )
                             })
@@ -1350,6 +1517,7 @@ impl Solving {
                             at,
                             copies,
                             schemes,
+                            copied_selects,
                         ),
                         throws: self.copy_with(
                             throws,
@@ -1358,6 +1526,7 @@ impl Solving {
                             at,
                             copies,
                             schemes,
+                            copied_selects,
                         ),
                     },
                     SchemeUse::With { fields, out } => Use::With {
@@ -1373,6 +1542,7 @@ impl Solving {
                                         at,
                                         copies,
                                         schemes,
+                                        copied_selects,
                                     ),
                                 )
                             })
@@ -1384,6 +1554,7 @@ impl Solving {
                             at,
                             copies,
                             schemes,
+                            copied_selects,
                         ),
                     },
                     SchemeUse::Write { value } => Use::Write {
@@ -1394,22 +1565,39 @@ impl Solving {
                             at,
                             copies,
                             schemes,
+                            copied_selects,
                         ),
                     },
                     SchemeUse::Routed(of) => {
-                        let new = self.select_copy_scheme(
+                        let mut nested_selects: LPooled<AHashMap<SelectCopyKey, usize>> =
+                            LPooled::take();
+                        let new = self.select_copy_scheme_dedup(
                             of,
-                            &mut (&mut *copies, &mut *schemes),
-                            |s, (copies, schemes), ty| {
-                                s.copy_with(ty, Some(&graph), above, at, copies, schemes)
+                            copied_selects,
+                            &mut (&mut *copies, &mut *schemes, &mut nested_selects),
+                            |s, (copies, schemes, selects), ty| {
+                                s.copy_with(
+                                    ty,
+                                    Some(&graph),
+                                    above,
+                                    at,
+                                    copies,
+                                    schemes,
+                                    selects,
+                                )
                             },
-                            |s, (copies, schemes), b| {
+                            |s, (copies, schemes, selects), b| {
                                 s.copy_scheme_bind_cell(
-                                    b, &graph, above, at, copies, schemes,
+                                    b, &graph, above, at, copies, schemes, selects,
                                 )
                             },
                         );
-                        self.select_scrutinee(new, Type::TVar(n.clone()));
+                        for (k, v) in nested_selects.drain() {
+                            copied_selects.entry(k).or_insert(v);
+                        }
+                        if !*met {
+                            self.select_scrutinee(new, Type::TVar(n.clone()));
+                        }
                         Use::Routed(new, self.selects[new].template.clone())
                     }
                     SchemeUse::Method {
@@ -1439,6 +1627,7 @@ impl Solving {
                                         at,
                                         copies,
                                         schemes,
+                                        copied_selects,
                                     ),
                                 )
                             })
@@ -1450,6 +1639,7 @@ impl Solving {
                             at,
                             copies,
                             schemes,
+                            copied_selects,
                         ),
                         throws: self.copy_with(
                             throws,
@@ -1458,15 +1648,12 @@ impl Solving {
                             at,
                             copies,
                             schemes,
+                            copied_selects,
                         ),
                         level: at,
                     },
                 };
-                let met = *met
-                    && !matches!(
-                        u,
-                        Use::Select(_) | Use::Routed(..) | Use::Method { .. }
-                    );
+                let met = *met && !matches!(u, Use::Select(_) | Use::Method { .. });
                 let made = self.site().or_else(|| orig_made.clone());
                 known_mut(&n, |k| k.uses.push((u, met, made)));
             }
@@ -1489,18 +1676,33 @@ impl Solving {
                     None => Default::default(),
                 });
             upper.extend(sinks.into_iter().map(Type::TVar));
-            let all = |s: &mut Self,
-                       ts: &[Type],
-                       copies: &mut AHashMap<usize, TVar>,
-                       schemes: &mut SchemeRemapMap| {
-                ts.iter()
-                    .map(|t| s.copy_with(t, None, above, at, copies, schemes))
-                    .collect()
-            };
+            let all =
+                |s: &mut Self,
+                 ts: &[Type],
+                 copies: &mut AHashMap<usize, TVar>,
+                 schemes: &mut SchemeRemapMap,
+                 copied_selects: &mut AHashMap<SelectCopyKey, usize>| {
+                    ts.iter()
+                        .map(|t| {
+                            s.copy_with(
+                                t,
+                                None,
+                                above,
+                                at,
+                                copies,
+                                schemes,
+                                copied_selects,
+                            )
+                        })
+                        .collect()
+                };
             let orig_lower = lower;
-            let mut lower: SmallVec<[Type; 1]> = all(self, &orig_lower, copies, schemes);
-            let declared: SmallVec<[Type; 1]> = all(self, &declared, copies, schemes);
-            let upper: SmallVec<[Type; 1]> = all(self, &upper, copies, schemes);
+            let mut lower: SmallVec<[Type; 1]> =
+                all(self, &orig_lower, copies, schemes, copied_selects);
+            let declared: SmallVec<[Type; 1]> =
+                all(self, &declared, copies, schemes, copied_selects);
+            let upper: SmallVec<[Type; 1]> =
+                all(self, &upper, copies, schemes, copied_selects);
             let mut feeds: SmallVec<[TVar; 1]> = SmallVec::new();
             for u in fed.iter() {
                 let copied = self.copy_with(
@@ -1510,6 +1712,7 @@ impl Solving {
                     at,
                     copies,
                     schemes,
+                    copied_selects,
                 );
                 match &shallow(&copied) {
                     Type::TVar(w) => feeds.push(w.clone()),
@@ -1553,19 +1756,42 @@ impl Solving {
                 let u = match u {
                     Use::Routed(_, of) if self.scheming => {
                         let of = self.template_copy(of, &mut |s, v| {
-                            s.copy_cell(v, above, at, copies, schemes)
+                            s.copy_cell(v, above, at, copies, schemes, copied_selects)
                         });
                         Use::Routed(usize::MAX, of)
                     }
                     Use::Routed(_, of) => {
-                        let new = self.select_copy(of, &mut |s, v| {
-                            s.copy_cell(v, above, at, copies, schemes)
-                        });
-                        self.select_scrutinee(new, Type::TVar(n.clone()));
+                        let mut nested_selects: LPooled<AHashMap<SelectCopyKey, usize>> =
+                            LPooled::take();
+                        let new =
+                            self.select_copy_dedup(of, copied_selects, &mut |s, v| {
+                                s.copy_cell(
+                                    v,
+                                    above,
+                                    at,
+                                    copies,
+                                    schemes,
+                                    &mut nested_selects,
+                                )
+                            });
+                        for (k, v) in nested_selects.drain() {
+                            copied_selects.entry(k).or_insert(v);
+                        }
+                        if !*met {
+                            self.select_scrutinee(new, Type::TVar(n.clone()));
+                        }
                         Use::Routed(new, self.selects[new].template.clone())
                     }
                     u => u.map(&mut |t| {
-                        self.copy_with(t, None, above, at, copies, schemes)
+                        self.copy_with(
+                            t,
+                            None,
+                            above,
+                            at,
+                            copies,
+                            schemes,
+                            copied_selects,
+                        )
                     }),
                 };
                 let u = match u {
@@ -1592,11 +1818,7 @@ impl Solving {
                     },
                     u => u,
                 };
-                let met = *met
-                    && !matches!(
-                        u,
-                        Use::Select(_) | Use::Routed(..) | Use::Method { .. }
-                    );
+                let met = *met && !matches!(u, Use::Select(_) | Use::Method { .. });
                 let made = self.site().or_else(|| orig_made.clone());
                 known_mut(&n, |k| k.uses.push((u, met, made)));
             }
@@ -1608,29 +1830,82 @@ impl Solving {
             for l in left.into_iter().flatten() {
                 let l = match l {
                     Left::Held(pair) => Left::Held(Arc::new((
-                        self.copy_with(&pair.0, None, above, at, copies, schemes),
-                        self.copy_with(&pair.1, None, above, at, copies, schemes),
+                        self.copy_with(
+                            &pair.0,
+                            None,
+                            above,
+                            at,
+                            copies,
+                            schemes,
+                            copied_selects,
+                        ),
+                        self.copy_with(
+                            &pair.1,
+                            None,
+                            above,
+                            at,
+                            copies,
+                            schemes,
+                            copied_selects,
+                        ),
                     ))),
                     Left::Compared(pair) => Left::Compared(Arc::new((
-                        self.copy_with(&pair.0, None, above, at, copies, schemes),
-                        self.copy_with(&pair.1, None, above, at, copies, schemes),
+                        self.copy_with(
+                            &pair.0,
+                            None,
+                            above,
+                            at,
+                            copies,
+                            schemes,
+                            copied_selects,
+                        ),
+                        self.copy_with(
+                            &pair.1,
+                            None,
+                            above,
+                            at,
+                            copies,
+                            schemes,
+                            copied_selects,
+                        ),
                         pair.2,
                     ))),
                     Left::Asked(asked) => Left::Asked(Arc::new(Asked(
-                        self.copy_with(&asked.0, None, above, at, copies, schemes),
+                        self.copy_with(
+                            &asked.0,
+                            None,
+                            above,
+                            at,
+                            copies,
+                            schemes,
+                            copied_selects,
+                        ),
                         asked.1.clone(),
                         asked.2.clone(),
                     ))),
-                    Left::Single(u) => {
-                        Left::Single(self.copy_cell(&u, above, at, copies, schemes))
-                    }
+                    Left::Single(u) => Left::Single(self.copy_cell(
+                        &u,
+                        above,
+                        at,
+                        copies,
+                        schemes,
+                        copied_selects,
+                    )),
                     Left::Waiting(of, w) => {
                         let of = self.template_copy(&of, &mut |s, v| {
-                            s.copy_cell(v, above, at, copies, schemes)
+                            s.copy_cell(v, above, at, copies, schemes, copied_selects)
                         });
                         Left::Waiting(
                             of,
-                            self.copy_with(&w, None, above, at, copies, schemes),
+                            self.copy_with(
+                                &w,
+                                None,
+                                above,
+                                at,
+                                copies,
+                                schemes,
+                                copied_selects,
+                            ),
                         )
                     }
                 };

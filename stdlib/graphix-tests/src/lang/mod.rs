@@ -8,6 +8,7 @@ mod block_types;
 mod byref;
 mod cast_trait;
 mod collection;
+pub mod cr_bounds_fix;
 pub mod cr_compiler_fusion;
 pub mod cr_compiler_node;
 pub mod cr_compiler_rt;

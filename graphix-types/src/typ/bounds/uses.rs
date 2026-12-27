@@ -1,7 +1,8 @@
 use super::{
-    Arg, CallRole, Kept, Polarity, Solving, TypeSeen, Use, WriteOutcome, deep, flowing,
-    generalize::takes_nothing, is_predicate, known, open, open_cells, quantified, rep,
-    shallow, union_of, use_outs, uses,
+    Arg, CallRole, Kept, Polarity, Solving, StructFields, TypeSeen, Use, WithShape,
+    WithShapeKey, WithShapeUndo, WriteOutcome, deep, flowing, generalize::takes_nothing,
+    is_predicate, known, open, open_cells, quantified, rep, shallow, union_of, use_outs,
+    uses,
 };
 use crate::{
     TypArc, TypSlice,
@@ -619,6 +620,13 @@ impl Solving {
                 }
                 WriteOutcome::Kept | WriteOutcome::Skipped => (),
             }
+            if !met
+                && let Use::Routed(id, _) = &u
+                && *id < self.selects.len()
+                && self.selects[*id].instance
+            {
+                self.select_scrutinee(*id, Type::TVar(v.clone()));
+            }
             Ok(met)
         })();
         self.watching.pop();
@@ -889,47 +897,8 @@ impl Solving {
                     None => bail!("{a} has no field {field}"),
                 }
             }
-            // CR claude for claude: [perf/high] An update makes a new record type for
-            // every record type that reaches its operand, so a record whose fields each
-            // take several types collects one record per combination of them, and the
-            // check's time grows with the square of that count. It happens where the
-            // update is written back to what it reads (`st <- {st with f: v}`, a fold's
-            // reducer, a recursive function's state) and also along a chain with no
-            // write back (`let s1 = select b { true => {s0 with f0: 0}, false => s0 };
-            // ..`). An unannotated state record of six fields with a few variants each
-            // takes 4.3 s to check and one more field with two types 17 s; a form of
-            // twelve fields that start `null`, each set by one message, does not end in
-            // 90 s (a release build is about a quarter faster). The same programs check
-            // in 0.16 s where the record is annotated, or where each update writes the
-            // whole record with `st.f` for the fields it keeps: those reads are one
-            // cell a field, which joins what the field holds. Joining the kept fields
-            // always is not the fix: an update is specified to replace the field in
-            // every member of a union, and a state annotated as a union of records
-            // (``[{k: `A, v: i64, n: i64}, {k: `B, v: string, n: i64}]``, `s <- {s with
-            // n: 1}`) checks today and is refused when spelled as the literal. Keep the
-            // members apart up to a small number of records per update and set of field
-            // names, and past it feed every record of that shape, the earlier ones too,
-            // to one result record with a cell for each kept field, so the verdict does
-            // not depend on which arrived first. probe:
-            // design/review-2026-12-26/repro/t-bounds-mod-update-exponential.gx
-            // (t-bounds-mod-update-exponential.py times it by field count),
-            // t-bounds-mod-update-form.gx, t-bounds-mod-update-chain.gx;
-            // t-bounds-mod-update-correlated.gx must stay accepted. Also reported as
-            // (x-typecheck-bounds-01) with x-typecheck-bounds-with-exponential.gx.
-            // (t-bounds-mod-01)
             (Type::Struct(fs), Use::With { fields, out }) => {
-                if let Some((n, _)) =
-                    fields.iter().find(|(n, _)| !fs.iter().any(|(m, ..)| m == n))
-                {
-                    bail!("{a} has no field {n}")
-                }
-                let new =
-                    |n: &ArcStr| fields.iter().find(|(m, _)| m == n).map(|(_, t)| t);
-                let fs = fs
-                    .iter()
-                    .map(|(n, t, at)| (n.clone(), new(n).unwrap_or(t).clone(), *at));
-                let updated = Type::Struct(TypSlice::from_iter(fs));
-                self.constrain(env, &updated, out).map(|()| true)
+                self.apply_with(env, &a, fs, fields, out)
             }
             (Type::Abstract { id, params }, Use::Index { i: 0, out, write, from }) => {
                 match env.abstract_rep(*id, from).and_then(|_| rep(env, id, params)) {
@@ -985,6 +954,119 @@ impl Solving {
             (_, Use::Select(_) | Use::Routed(..)) => Ok(false),
             (_, Use::Method { name, .. }) => bail!("{a} has no implementation of {name}"),
         })
+    }
+
+    /// Apply a `Use::With` struct update to one struct `fs`. Distinct updated
+    /// structs of one `(out, field-name-set)` propagate individually up to
+    /// `WITH_COLLAPSE_THRESHOLD`, then collapse into one struct with a fresh
+    /// join cell per field fed by all earlier and future structs.
+    fn apply_with(
+        &mut self,
+        env: &Env,
+        a: &Type,
+        fs: &StructFields,
+        fields: &[(ArcStr, Type)],
+        out: &Type,
+    ) -> Result<bool> {
+        const WITH_COLLAPSE_THRESHOLD: usize = 4;
+
+        if let Some((n, _)) =
+            fields.iter().find(|(n, _)| !fs.iter().any(|(m, ..)| m == n))
+        {
+            bail!("{a} has no field {n}")
+        }
+        let replaced = |n: &ArcStr| fields.iter().find(|(m, _)| m == n).map(|(_, t)| t);
+        let out_shallow = shallow(out);
+        let Some(out_v) = open(&out_shallow).filter(|v| !v.level().is_generic()) else {
+            let updated =
+                Type::Struct(TypSlice::from_iter(fs.iter().map(|(n, t, at)| {
+                    (n.clone(), replaced(n).unwrap_or(t).clone(), *at)
+                })));
+            return self.constrain(env, &updated, out).map(|()| true);
+        };
+        let key: WithShapeKey =
+            (out_v.cell_addr(), fs.iter().map(|(n, ..)| n.clone()).collect());
+        if let Some(WithShape::Collapsed(cells)) = self.with_shapes.get(&key) {
+            let targets: SmallVec<[TVar; 8]> = cells.clone();
+            for ((n, t, _), cell) in fs.iter().zip(targets.iter()) {
+                self.constrain(env, replaced(n).unwrap_or(t), &Type::TVar(cell.clone()))?;
+            }
+            return Ok(true);
+        }
+        let updated_fs: StructFields = TypSlice::from_iter(
+            fs.iter()
+                .map(|(n, t, at)| (n.clone(), replaced(n).unwrap_or(t).clone(), *at)),
+        );
+        let same_struct = |prev: &StructFields, cur: &StructFields| {
+            prev.len() == cur.len()
+                && prev.iter().zip(cur.iter()).all(|((n0, t0, _), (n1, t1, _))| {
+                    n0 == n1 && strictly_identical(t0, t1)
+                })
+        };
+        let should_collapse = match self.with_shapes.get(&key) {
+            Some(WithShape::Exact(seen)) => {
+                if seen.iter().any(|prev| same_struct(prev, &updated_fs)) {
+                    return Ok(true);
+                }
+                seen.len() >= WITH_COLLAPSE_THRESHOLD
+            }
+            Some(WithShape::Collapsed(_)) => unreachable!(),
+            None => false,
+        };
+        if !should_collapse {
+            let record = self.attempts > 0;
+            match self.with_shapes.get_mut(&key) {
+                Some(WithShape::Exact(seen)) => {
+                    seen.push(updated_fs.clone());
+                    if record {
+                        self.with_shapes_undo.push(WithShapeUndo::PopExact(key));
+                    }
+                }
+                Some(WithShape::Collapsed(_)) => unreachable!(),
+                None => {
+                    let mut seen = SmallVec::new();
+                    seen.push(updated_fs.clone());
+                    self.with_shapes.insert(key.clone(), WithShape::Exact(seen));
+                    if record {
+                        self.with_shapes_undo.push(WithShapeUndo::Remove(key));
+                    }
+                }
+            }
+            return self.constrain(env, &Type::Struct(updated_fs), out).map(|()| true);
+        }
+        let out_level = out_v.level();
+        let mut join_cells: SmallVec<[TVar; 8]> = SmallVec::with_capacity(fs.len());
+        let mut collapsed_fields: SmallVec<[(ArcStr, Type, crate::expr::WrittenAt); 8]> =
+            SmallVec::with_capacity(fs.len());
+        {
+            let _at = AtLevel::enter(out_level);
+            for (n, _, at) in fs.iter() {
+                let cell = TVar::default();
+                join_cells.push(cell.clone());
+                collapsed_fields.push((n.clone(), Type::TVar(cell), *at));
+            }
+        }
+        for cell in join_cells.iter() {
+            self.track(cell);
+        }
+        let prev_seen = match self
+            .with_shapes
+            .insert(key.clone(), WithShape::Collapsed(join_cells.clone()))
+        {
+            Some(WithShape::Exact(prev)) => prev,
+            _ => unreachable!(),
+        };
+        if self.attempts > 0 {
+            self.with_shapes_undo
+                .push(WithShapeUndo::RestoreExact(key, prev_seen.clone()));
+        }
+        for prev_fs in prev_seen.iter().chain(std::iter::once(&updated_fs)) {
+            for ((_, t, _), cell) in prev_fs.iter().zip(join_cells.iter()) {
+                self.constrain(env, t, &Type::TVar(cell.clone()))?;
+            }
+        }
+        let collapsed = Type::Struct(TypSlice::from_iter(collapsed_fields));
+        self.constrain(env, &collapsed, out).map(|()| true)
     }
 
     /// A call of a function whose type is known: each argument fits its
@@ -1141,5 +1223,184 @@ impl Solving {
                 "the default of #{name} is passed here, where the call leaves #{name} out"
             ))
         })
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::typ::{
+        cast::tests::{parsed, typed},
+        tvar::{AtLevel, Level},
+    };
+    use arcstr::literal;
+
+    fn var(name: &str) -> (TVar, Type) {
+        let _at = AtLevel::enter(Level::TOP);
+        let tv = TVar::empty_named(ArcStr::from(name));
+        (tv.clone(), Type::TVar(tv))
+    }
+
+    #[test]
+    fn with_threshold_keeps_correlated_structs_exact() {
+        crate::typ::bounds::scoped(|| {
+            let (env, _) = typed(&[], "null");
+            let mut s = Solving::default();
+            let (src, tsrc) = var("src");
+            let (out, tout) = var("out");
+            s.track(&src);
+            s.track(&out);
+            s.watch(
+                &env,
+                &tsrc,
+                Use::With {
+                    fields: smallvec::smallvec![(literal!("n"), parsed(&env, "i64"))],
+                    out: tout.clone(),
+                },
+            )
+            .unwrap();
+            let s1 = parsed(&env, "{ k: `A, n: i64, v: i64 }");
+            let s2 = parsed(&env, "{ k: `B, n: i64, v: string }");
+            let expected =
+                parsed(&env, "[{ k: `A, n: i64, v: i64 }, { k: `B, n: i64, v: string }]");
+            s.constrain(&env, &s1, &tsrc).unwrap();
+            s.constrain(&env, &s2, &tsrc).unwrap();
+            s.constrain(&env, &tout, &expected).unwrap();
+            s.finish(&env).unwrap();
+            assert!(
+                s.with_shapes.values().all(|v| matches!(v, WithShape::Exact(_))),
+                "2 correlated variants must stay exact below threshold"
+            );
+        });
+    }
+
+    #[test]
+    fn with_collapses_past_threshold_order_independently_and_rolls_back() {
+        crate::typ::bounds::scoped(|| {
+            let (env, _) = typed(&[], "null");
+            let inputs = [
+                "{ a: `A0, b: i64, c: i64 }",
+                "{ a: `A1, b: string, c: i64 }",
+                "{ a: `A2, b: bool, c: i64 }",
+                "{ a: `A3, b: f64, c: i64 }",
+                "{ a: `A4, b: bytes, c: i64 }",
+                "{ a: `A5, b: null, c: i64 }",
+            ];
+            let run = |order: &[usize]| -> Type {
+                let mut s = Solving::default();
+                let (src, tsrc) = var("src");
+                let (out, tout) = var("out");
+                s.track(&src);
+                s.track(&out);
+                s.watch(
+                    &env,
+                    &tsrc,
+                    Use::With {
+                        fields: smallvec::smallvec![(
+                            literal!("c"),
+                            parsed(&env, "string")
+                        )],
+                        out: tout.clone(),
+                    },
+                )
+                .unwrap();
+                for &idx in &order[..4] {
+                    s.constrain(&env, &parsed(&env, inputs[idx]), &tsrc).unwrap();
+                }
+                assert!(
+                    s.with_shapes.values().all(|v| matches!(v, WithShape::Exact(_))),
+                    "first 4 distinct structs stay Exact"
+                );
+                // Speculative probe collapsing on 5th struct and failing must roll back.
+                let committed = s.attempting(|s| {
+                    s.constrain(&env, &parsed(&env, inputs[order[4]]), &tsrc)?;
+                    assert!(
+                        s.with_shapes
+                            .values()
+                            .any(|v| matches!(v, WithShape::Collapsed(_)))
+                    );
+                    bail!("force rollback")
+                });
+                assert!(!committed);
+                assert!(
+                    s.with_shapes.values().all(|v| matches!(v, WithShape::Exact(_))),
+                    "failed trying probe must roll back collapse to Exact"
+                );
+                // Real 5th and 6th arrivals collapse and feed earlier structs too.
+                s.constrain(&env, &parsed(&env, inputs[order[4]]), &tsrc).unwrap();
+                assert!(
+                    s.with_shapes.values().any(|v| matches!(v, WithShape::Collapsed(_)))
+                );
+                let lowers_after_5 = out.cell_lower().len();
+                s.constrain(&env, &parsed(&env, inputs[order[5]]), &tsrc).unwrap();
+                assert_eq!(
+                    out.cell_lower().len(),
+                    lowers_after_5,
+                    "post-collapse arrival must feed join cells, not add a new struct"
+                );
+                s.finish(&env).unwrap();
+                deep(&tout)
+            };
+            let fwd = run(&[0, 1, 2, 3, 4, 5]);
+            let rev = run(&[5, 4, 3, 2, 1, 0]);
+            let expected = parsed(
+                &env,
+                "{ a: [`A0, `A1, `A2, `A3, `A4, `A5], b: [i64, string, bool, f64, bytes, null], c: string }",
+            );
+            assert!(expected.contains(&env, &fwd).unwrap());
+            assert!(expected.contains(&env, &rev).unwrap());
+            assert!(fwd.contains(&env, &rev).unwrap());
+            assert!(rev.contains(&env, &fwd).unwrap());
+        });
+    }
+
+    #[test]
+    fn with_shared_out_different_updated_fields_preserves_both() {
+        crate::typ::bounds::scoped(|| {
+            let (env, _) = typed(&[], "null");
+            let mut s = Solving::default();
+            let (src1, tsrc1) = var("src1");
+            let (src2, tsrc2) = var("src2");
+            let (out, tout) = var("out");
+            s.track(&src1);
+            s.track(&src2);
+            s.track(&out);
+            s.watch(
+                &env,
+                &tsrc1,
+                Use::With {
+                    fields: smallvec::smallvec![(literal!("a"), parsed(&env, "i64"))],
+                    out: tout.clone(),
+                },
+            )
+            .unwrap();
+            s.watch(
+                &env,
+                &tsrc2,
+                Use::With {
+                    fields: smallvec::smallvec![(literal!("b"), parsed(&env, "bytes"))],
+                    out: tout.clone(),
+                },
+            )
+            .unwrap();
+            for ty in [
+                "{ a: null, b: `B0 }",
+                "{ a: null, b: `B1 }",
+                "{ a: null, b: `B2 }",
+                "{ a: null, b: `B3 }",
+                "{ a: null, b: `B4 }",
+            ] {
+                s.constrain(&env, &parsed(&env, ty), &tsrc1).unwrap();
+            }
+            // Now `out` is collapsed on `[a, b]`; second `Use::With` updates `b` and keeps `a: string`.
+            s.constrain(&env, &parsed(&env, "{ a: string, b: `B5 }"), &tsrc2).unwrap();
+            s.finish(&env).unwrap();
+            let got = deep(&tout);
+            let sample = parsed(&env, "{ a: string, b: bytes }");
+            assert!(
+                got.contains(&env, &sample).unwrap(),
+                "collapsed shared-out With must receive both kept `a: string` and replaced `b: bytes`, got {got}"
+            );
+        });
     }
 }

@@ -1597,7 +1597,29 @@ impl Solving {
     }
 
     /// A copy of the select `of` for an instance of the generic
+    /// definition it is in, each cell its patterns bind through `f`,
+    /// reusing an existing copy in `dedup` when the copied template shares
+    /// the same source site and copied binders.
+    pub(super) fn select_copy_dedup(
+        &mut self,
+        of: &Arc<Template>,
+        dedup: &mut AHashMap<SelectCopyKey, usize>,
+        f: &mut dyn FnMut(&mut Self, &TVar) -> TVar,
+    ) -> usize {
+        let arms: Vec<Arm> = of
+            .arms
+            .iter()
+            .map(|a| Arm {
+                pat: a.pat.map_cells(&mut |v| f(self, v)),
+                guarded: a.guarded,
+            })
+            .collect();
+        self.finish_select_copy(arms, &of.at, &of.let_pattern, dedup)
+    }
+
+    /// A copy of the select `of` for an instance of the generic
     /// definition it is in, each cell its patterns bind through `f`.
+    #[cfg(test)]
     pub(super) fn select_copy(
         &mut self,
         of: &Template,
@@ -1621,10 +1643,12 @@ impl Solving {
     }
 
     /// Copy a sealed `Template<SchemeBind>` into a live `Select` for an
-    /// instance of the scheme it belongs to.
-    pub(super) fn select_copy_scheme<C>(
+    /// instance of the scheme it belongs to, deduplicating across `Use::Routed`
+    /// and `Left::Waiting` copies of one template within one instantiation.
+    pub(super) fn select_copy_scheme_dedup<C>(
         &mut self,
-        of: &Template<crate::typ::SchemeBind>,
+        of: &Arc<Template<crate::typ::SchemeBind>>,
+        dedup: &mut AHashMap<SelectCopyKey, usize>,
         cx: &mut C,
         mut ft: impl FnMut(&mut Self, &mut C, &Type) -> Type,
         mut fb: impl FnMut(&mut Self, &mut C, &crate::typ::SchemeBind) -> TVar,
@@ -1641,12 +1665,36 @@ impl Solving {
                 guarded: a.guarded,
             })
             .collect();
-        let new = self.select(arms, of.at.clone());
-        if let Some(written) = &of.let_pattern {
+        self.finish_select_copy(arms, &of.at, &of.let_pattern, dedup)
+    }
+
+    fn finish_select_copy(
+        &mut self,
+        arms: Vec<Arm>,
+        at: &ArcStr,
+        let_pattern: &Option<ArcStr>,
+        dedup: &mut AHashMap<SelectCopyKey, usize>,
+    ) -> usize {
+        let mut binders: SmallVec<[TVar; 4]> = SmallVec::new();
+        for a in &arms {
+            a.pat.cells(&mut binders);
+        }
+        let key = SelectCopyKey {
+            at: at.clone(),
+            let_pattern: let_pattern.clone(),
+            arms_len: arms.len(),
+            binders: binders.iter().map(TVar::cell_addr).collect(),
+        };
+        if let Some(&existing) = dedup.get(&key) {
+            return existing;
+        }
+        let new = self.select(arms, at.clone());
+        if let Some(written) = let_pattern {
             self.destructure_written(new, written.clone());
         }
         self.selects[new].instance = true;
         self.selects[new].made = self.site();
+        dedup.insert(key, new);
         new
     }
 
@@ -1696,27 +1744,6 @@ impl Solving {
     /// and still has an open scrutinee or residue cell.
     pub(super) fn select_pending(&self, id: usize) -> bool {
         let s = &self.selects[id];
-        // CR claude for claude: [bug/high] A function is refused wherever it is used,
-        // with "type inference cycle", though its definition checks and there is no
-        // cycle, when one select's pattern looks into a part an earlier select or `let`
-        // pattern named (a literal, a tag, a slice, a nested tuple) and the earlier
-        // one's scrutinee is reached by the function's type: `|x| { let a = (1, x); let
-        // d = select a { (n, s) => (s, n) }; let m = select d { (y, 0) => y, (y, _) =>
-        // y }; (a, m) }`. An instance copies a `Use::Routed` as a new select that is
-        // not `routed` and has an open scrutinee, so this calls it pending although
-        // nothing waits in it. Its binders then count as feeding the next select in
-        // `pending_reaches`, and `refuse_pending_cycle` takes any fed waiting select
-        // for a cycle without checking that the feeders lead back to it. A fold in a
-        // function is refused the same way: `|d: Array<i64>| array::fold(d, (0, 0),
-        // |acc, x| select acc { (0, s) => (x, s), (n, s) => (n, s + x) })`. There the
-        // one select is copied twice, from `Left::Waiting` with its value and from
-        // `Use::Routed` with none; the two share binders but not an id, so `fed_by`
-        // does not exempt it. A copy with nothing waiting and an unfed scrutinee should
-        // be fixed first or start out routed, the two copies of one template should
-        // count as one use, and a cycle should be reported only where following the
-        // feeders returns to the use. No test pins either shape. probe:
-        // design/review-2026-12-26/repro/x-engine-collections-instance-false-cycle.gx
-        // (x-engine-collections-01)
         !s.waiting.is_empty() || (!s.routed && !self.select_ins(id).is_empty())
     }
 
@@ -1920,6 +1947,9 @@ impl Solving {
 
     /// Have the select `id` know its scrutinee `t`.
     pub(super) fn select_scrutinee(&mut self, id: usize, t: Type) {
+        if self.selects[id].scrutinees.iter().any(|prev| strictly_identical(prev, &t)) {
+            return;
+        }
         self.selects[id].scrutinees.push(t);
         self.touch_select(id);
         if self.attempts > 0 {
@@ -1929,12 +1959,23 @@ impl Solving {
 
     /// Have the select `id` wait on `t`.
     pub(super) fn select_wait(&mut self, id: usize, t: Type) {
+        if self.selects[id].waiting.iter().any(|prev| strictly_identical(prev, &t)) {
+            return;
+        }
         self.selects[id].waiting.push(t);
         self.touch_select(id);
         if self.attempts > 0 {
             self.select_undo.push(SelectUndo::Waiting(id));
         }
     }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+pub(super) struct SelectCopyKey {
+    at: ArcStr,
+    let_pattern: Option<ArcStr>,
+    arms_len: usize,
+    binders: SmallVec<[usize; 4]>,
 }
 
 /// Undo entry for a mutation to an existing [`Select`] recorded while
