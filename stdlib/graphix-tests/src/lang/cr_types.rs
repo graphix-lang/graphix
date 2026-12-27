@@ -2427,3 +2427,60 @@ run!(
     }"#,
     prints("[[i64:2], true, true, [i64:1], true]")
 );
+
+run!(
+    contract_passthrough_preserves_dead_end_ordered_sink_on_tuple_refused,
+    r#"{
+        let g0 = |y| { let t = (y, 1); let _ = t < t; t };
+        g0(|z: i64| z)
+    }"#,
+    refused("Ordered");
+    FuseExpect::None
+);
+
+run!(
+    contract_passthrough_preserves_dead_end_ordered_sink_through_array_refused,
+    r#"{
+        let g0 = |y| { let t = (y, 1); let _ = t < t; let arr = [t]; arr };
+        g0(|z: i64| z)
+    }"#,
+    refused("Ordered");
+    FuseExpect::None
+);
+
+run!(
+    contract_passthrough_preserves_dead_end_data_and_trait_sinks_valid,
+    r#"{
+        trait Tr { val f: fn(self) -> i64 };
+        impl Tr for (i64, i64) { let f = |x| x.0 };
+        let need = 'a: Tr |x: 'a| Tr::f(x);
+        let g1 = |y| { let t = (y, 1); let _ = json::write_str(t); t };
+        let g2 = |y| { let t = (y, 1); let _ = json::write_str(t); let arr = [t]; arr };
+        let g3 = |y| { let t = (y, 1); let _ = need(t); t };
+        (g1(1), g2(2), g3(3))
+    }"#,
+    prints("[[i64:1, i64:1], [[i64:2, i64:1]], [i64:3, i64:1]]")
+);
+
+run!(
+    contract_passthrough_preserves_dead_end_json_data_sink_refused,
+    r#"{
+        let g0 = |y| { let t = (y, 1); let _ = json::write_str(t); t };
+        g0(|z: i64| z)
+    }"#,
+    refused("is not data");
+    FuseExpect::None
+);
+
+run!(
+    contract_passthrough_preserves_dead_end_trait_sink_refused,
+    r#"{
+        trait Tr { val f: fn(self) -> i64 };
+        impl Tr for (i64, i64) { let f = |x| x.0 };
+        let need = 'a: Tr |x: 'a| Tr::f(x);
+        let g0 = |y| { let t = (y, 1); let _ = need(t); t };
+        g0(|z: i64| z)
+    }"#,
+    refused("Tr does not contain (fn(z: i64) -> i64, i64)");
+    FuseExpect::None
+);

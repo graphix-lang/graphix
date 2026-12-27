@@ -952,9 +952,6 @@ impl Solving {
             // two constructors of different kinds hold one another at no
             // instance, whatever the cells under them become
             let (da, db) = (deep(&a), deep(&b));
-            if strictly_identical(&da, &db) {
-                continue;
-            }
             if kinds_apart(env, &da, &db)? {
                 return Err(placed(&made, incomparable(&da, &db, ordered)));
             }
@@ -2392,7 +2389,8 @@ impl Solving {
 
             // Pass 3: Bind dead-end / covariant-only cells with a single lower
             // bound to that lower bound, rewiring outgoing edges when binding
-            // an internal single-non-var-lower cell.
+            // an internal single-non-var-lower cell whose targets stay
+            // backward-reachable from `t`.
             rebuild_graph(
                 &own_cells,
                 &addr_to_idx,
@@ -2402,6 +2400,48 @@ impl Solving {
                 &mut has_non_var_lower,
                 &mut has_non_var_upper,
             );
+            let mut backward_from_sig: LPooled<Vec<bool>> = LPooled::take();
+            backward_from_sig.resize(n, false);
+            {
+                let mut work: LPooled<Vec<usize>> = LPooled::take();
+                let mut cs: SmallVec<[TVar; 4]> = SmallVec::new();
+                cells_of(t, true, &mut cs);
+                for c in cs.iter() {
+                    if let Some(&idx) = addr_to_idx.get(&c.cell_addr())
+                        && active[idx]
+                        && !backward_from_sig[idx]
+                    {
+                        backward_from_sig[idx] = true;
+                        work.push(idx);
+                    }
+                }
+                while let Some(idx) = work.pop() {
+                    let v = &own_cells[idx];
+                    for l in v.cell_lower().iter() {
+                        cs.clear();
+                        cells_of(l, true, &mut cs);
+                        for c in cs.iter() {
+                            if let Some(&ui) = addr_to_idx.get(&c.cell_addr())
+                                && active[ui]
+                                && !backward_from_sig[ui]
+                            {
+                                backward_from_sig[ui] = true;
+                                work.push(ui);
+                            }
+                        }
+                    }
+                    for f in feeders(v).iter() {
+                        if !f.is_bound()
+                            && let Some(&ui) = addr_to_idx.get(&f.cell_addr())
+                            && active[ui]
+                            && !backward_from_sig[ui]
+                        {
+                            backward_from_sig[ui] = true;
+                            work.push(ui);
+                        }
+                    }
+                }
+            }
             for i in 0..n {
                 if !active[i] || has_non_var_upper[i] {
                     continue;
@@ -2474,6 +2514,7 @@ impl Solving {
                     && rev[i].is_empty()
                     && feeders(m).is_empty()
                     && (adj[i].is_empty() || !sig_cells.contains(&ma))
+                    && adj[i].iter().all(|&bi| backward_from_sig[bi])
                 {
                     let lower = m.cell_lower();
                     if lower.len() != 1 {

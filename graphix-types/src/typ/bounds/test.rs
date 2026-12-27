@@ -1354,6 +1354,45 @@ fn contract_passthrough_keeps_doubling_arithmetic_comparison_unread_and_union_co
             assert_eq!(super::deep(&sealed.typ), parsed(&env, "fn(x: f64) -> f64"));
             s.finish(&env).unwrap();
         }
+
+        // 6. Intermediate single-non-var-lower cell feeding a dead-end constraint
+        // sink (`_t <= sink <= Ordered`, both declared and via `compare`, matching
+        // `t < t` and `json::write_str(t)`) must NOT be contracted away: `sink` is
+        // only reachable via `_t.upper`, so contracting `_t` would drop `Ordered`
+        // and orphan `sink`.
+        for (sink_name, with_compare) in [("_cmp", false), ("_cmp", true), ("a", false)] {
+            let mut s = Solving::default();
+            let m0 = s.mark();
+            let (_y, ty) = var_at("_y", 1);
+            let (_t, tt) = var_at("_t", 1);
+            let (sink, tsink) = var_at(sink_name, 1);
+            let (_r, tr) = var_at("_r", 1);
+            let tup = Type::Tuple(TypSlice::from_iter([ty.clone(), i64_t.clone()]));
+            s.constrain(&env, &tup, &tt).unwrap();
+            s.constrain(&env, &tt, &tsink).unwrap();
+            s.declare(&sink, Type::Bound(Bound::Ordered));
+            if with_compare {
+                s.compare(tsink.clone(), tsink.clone(), true);
+            }
+            s.constrain(&env, &tt, &tr).unwrap();
+            let g = over(&env, "fn(y: 'a) -> 'b", &[("a", &ty), ("b", &tr)]);
+            s.generalize(&env, &g, 0, m0).unwrap();
+            let sealed = crate::typ::SchemeGraph::seal(&g);
+            if sink_name == "a" || with_compare {
+                assert!(
+                    sealed.map.contains_key(&sink.cell_addr()),
+                    "pinned dead-end Ordered sink must remain sealed (sink={sink_name}, cmp={with_compare})"
+                );
+            }
+            let inst = s.instantiate(&sealed.typ, 0, Level::TOP);
+            let fn_arg = parsed(&env, "fn(z: i64) -> i64");
+            let call = over(&env, "fn(y: 'a) -> ('a, i64)", &[("a", &fn_arg)]);
+            let res = s.constrain(&env, &inst, &call).and_then(|()| s.finish(&env));
+            assert!(
+                res.is_err(),
+                "calling g0 with non-Ordered fn must be refused (sink={sink_name}, cmp={with_compare})"
+            );
+        }
     });
 }
 
