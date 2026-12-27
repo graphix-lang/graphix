@@ -733,7 +733,17 @@ without a cast.</p>
 <tr><td>Divide</td><td>/</td><td>/?</td></tr>
 <tr><td>Mod</td><td>%</td><td>%?</td></tr>
 </tbody></table>
-</div>
+</div><!-- CR claude for claude: [doc-drift/low] This paragraph says only the interpreter logs
+a `/` or `%` that bottoms, and that `--no-fusion` is needed to see the log. The
+paragraph below that starts "With unchecked operators, a division by zero returns bottom
+(logged by the interpreter only)" and the parenthesis about a bottomed division in
+reading_types.md say the same. Compiled code does log it: `report_int_div`
+(fusion/emit/nodes.rs) prints the node-walk's own message and site for a zero divisor, a
+zero modulus and the smallest value divided by -1, and the Value helpers do the same for
+decimals and varints. A reader is sent to the interpreter for a message the normal run
+already printed. Say that both engines log it, and drop the `--no-fusion` advice, in all
+three places. probe: design/review-2026-12-26/repro/f-abi-fused-div-logs.gx (f-abi-01)
+-->
 <p>Unchecked integer <code>+</code>, <code>-</code> and <code>*</code> wrap on overflow (`i64:9223372036854775807</p>
 <ul>
 <li>1<code>is the smallest</code>i64<code>). Unchecked </code>/<code>and</code>%<code>return bottom (no value) on a zero divisor (the interpreter also logs it; compiled code does not, so run with</code>--no-fusion<code>to see the log), and</code>/<code>also on the one quotient that overflows, the smallest signed value divided by</code>-1<code>; </code>x %
@@ -1380,6 +1390,14 @@ over a type holding two numeric types, <code>[i64, f64]</code> or <code>Number</
 <code>x * x</code>: its values would promote at runtime, so the result's type
 would not say what it is. A call of <code>f</code> with two <code>[i64, f64]</code> values is
 refused the same way, where it is called.</p>
+<!-- CR claude for claude: [doc-drift/medium] This paragraph says any two numbers order
+"by their value whatever their types", and polymorphism.md and the graphix-lang skill
+say the same. Two numbers of different types that are equal in value order by their type
+instead: with `n: i64 = 100` and `limit: f64 = 100.0`, `n < limit` is true and `n >=
+limit` is false. The tie rule is ruled and keeps the order total, but no user document
+states it, so a threshold test written from this text is silently wrong at the boundary.
+State the rule in all three places, with the advice to cast one side. probe:
+design/review-2026-12-26/repro/f-abi-mixed-number-tie.gx (f-abi-02) -->
 <p>A comparison takes two operands where one's type holds the other's.
 <code>x == 3</code> over <code>x: [i64, null]</code> and <code>v == `Red</code> over <code>v: [`Green, `Red]</code> check, and so do two values of one union type, of which values
 of different types are never equal (over two <code>[i64, f64]</code> values,
@@ -2429,6 +2447,18 @@ parameter's type.
 alternative binds <code>x</code>, the first binds nothing).</li>
 <li><strong>One guard per arm.</strong> A guard written after the alternation covers the
 whole arm: <code>(0, y) | (y, 0) if y &gt; 3 =&gt; y</code>.</li>
+</ul>
+<!-- CR claude for claude: [doc-drift/low] The check does not do this. It refuses only a
+repeated alternative and one after a bare name or `_`; any other alternative that cannot
+match is accepted and never taken: `(1, _) | (1, 2)`, `[x, r..] | [x, _, r..]`, and ``
+`A | `Z `` over `` [`A, `B] ``, where the value has no tag `` `Z ``. That is the rule as
+ruled and pinned (`or_covered_alt_allowed`), so this bullet should say it, and should
+warn that a misspelt tag in an or-pattern is not reported. The bullet "A shadowed
+alternative is a dead-arm error" in design/or_patterns.md is wrong the same way, and
+that file explains it through functions that no longer exist (`Reach::arm`,
+`PatternNode::atoms`, `join_alternatives`). probe:
+design/review-2026-12-26/repro/c-pattern-dead-alternative.gx (c-pattern-04) -->
+<ul>
 <li><strong>No dead alternatives.</strong> An alternative that can never match — a duplicate
 of an earlier one, anything after an alternative that matches everything, or
 one whose type can't match what's left of the scrutinee — is an error, just
@@ -4968,15 +4998,17 @@ println([red, red]);
 println({fg: red, n: 3})
 </code></pre>
 <p>Outside core only an abstract type may implement a core trait (the
-rule of the previous section). A core trait's method runs inside the
-comparison or the print, as many times as the comparison needs, a sort
-or a map lookup included, so core declares it <code>#[pure]</code>: a body that
-counts, prints, waits on a timer, or captures a <code>let mut</code> binding (written
-or not) is a compile error. Direct self-dispatch inside an <code>Eq</code>, <code>Ord</code>, or <code>Display</code>
-implementation (<code>a == b</code>, <code>a &lt; b</code>, <code>"[w]"</code>) is also refused at compile
-time — compare or format the payload (<code>a.0</code>) instead (structural
-recursion on pattern-bound sub-values in <code>select</code> arms stays allowed),
-and an <code>Eq::hash</code> returning <code>self</code> hashes its payload.</p>
+rule of the previous section). A core trait's method runs inside the comparison or the print, as many
+times as the comparison needs, a sort or a map lookup included, so core
+declares it <code>#[pure]</code>: a body that counts, prints, waits on a timer, or
+captures a <code>let mut</code> binding (written or not) is a compile error. Any
+value <code>let</code> captured by a core-trait implementation must also be evaluated
+before any use of the type in the same compilation unit — declare such
+constants above the first use (or above the <code>type</code> declaration). Direct
+self-dispatch inside an <code>Eq</code>, <code>Ord</code>, or <code>Display</code> implementation (<code>a == b</code>, <code>a &lt; b</code>, <code>"[w]"</code>) is also refused at compile time — compare or format
+the payload (<code>a.0</code>) instead (structural recursion on pattern-bound
+sub-values in <code>select</code> arms stays allowed), and an <code>Eq::hash</code> returning
+<code>self</code> hashes its payload.</p>
 <p>Because the implementation rides the value, a MAP is keyed by the
 user's <code>Ord</code>:</p>
 <pre><code class="language-graphix">type T = Abstract&lt;i64&gt;;
@@ -4998,7 +5030,13 @@ order. A map consults <code>Ord</code> only (like a B-tree); keeping an <code>Eq
 implementation consistent with the order is the implementor's duty,
 as it is in Rust. Likewise the implementation must be a consistent
 total order — one that answers differently across cycles corrupts
-the maps keyed by it.</p>
+the maps keyed by it. Because maps store keys in the order active
+when they were built, any map already keyed by a type before a late
+<code>impl Ord</code> arrives (for instance in a later REPL input) or before a
+dynamic module reload changes a <code>sig</code>-declared <code>Ord</code> keeps its
+previous order and must be rebuilt (for example with
+<code>map::from_array(map::to_array(m))</code>) for lookups to use the new order;
+the compiler warns when a late or reloaded <code>impl Ord</code> is registered.</p>
 <p>If an implementation produces no value for some pair (an error
 dropped with <code>$</code>, say), the comparison still needs an answer that
 preserves the total order — for the comparison operators (<code>==</code>, <code>!=</code>,
@@ -5138,8 +5176,10 @@ constructor <code>'c</code>, not on the application.)</p>
 <p>The receiver must have a last type parameter: a union of collections,
 a struct or a bare primitive is not a constructor, and an impl head
 whose last parameter is filled (<code>impl Collection for Bag&lt;i64&gt;</code>) is
-refused. A trait spells its receiver one way throughout — <code>self&lt;'a&gt;</code>
-in every signature, or <code>self</code> in every signature.</p>
+refused. Outside the trait's own package, a constructor trait's target
+must be an <code>Abstract&lt;..&gt;</code> type (<code>type Bag&lt;'a&gt; = Abstract&lt;..&gt;</code>), just as
+for ordinary traits. A trait spells its receiver one way throughout —
+<code>self&lt;'a&gt;</code> in every signature, or <code>self</code> in every signature.</p>
 <p>A parameter typed by a constructor trait can say what the elements
 are: <code>|c: Collection&lt;string&gt;|</code> takes any collection of strings, and
 <code>|c: Collection&lt;'a&gt;, x: 'a|</code> ties the element to another parameter.
@@ -5259,32 +5299,32 @@ defaults:</p>
 // recursions compile to native recursive calls (a frame per element);
 // only the node-walk keeps a retained activation per element, for fold
 // too.
-type L&lt;'a&gt; = [`C('a, L&lt;'a&gt;), `N];
+type L&lt;'a&gt; = Abstract&lt;[`C('a, L&lt;'a&gt;), `N]&gt;;
 
 let rec fold_l = |l: L&lt;'a&gt;, acc: 'b, f: fn(acc: 'b, x: 'a) -&gt; 'b throws 'e|
     -&gt; 'b throws 'e
-    select l {
+    select l.0 {
         `N =&gt; acc,
         `C(x, rest) =&gt; fold_l(rest, f(acc, x), f)
     };
 
 let rec filter_map_l = |l: L&lt;'a&gt;, f: fn(x: 'a) -&gt; [`Keep('b), null] throws 'e|
     -&gt; L&lt;'b&gt; throws 'e
-    select l {
-        `N =&gt; `N,
+    select l.0 {
+        `N =&gt; L(`N),
         `C(x, rest) =&gt; select f(x) {
             null as _ =&gt; filter_map_l(rest, f),
-            `Keep(y) =&gt; `C(y, filter_map_l(rest, f))
+            `Keep(y) =&gt; L(`C(y, filter_map_l(rest, f)))
         }
     };
 
 let rec append_l = |a: L&lt;'a&gt;, b: L&lt;'a&gt;| -&gt; L&lt;'a&gt;
-    select a { `N =&gt; b, `C(x, rest) =&gt; `C(x, append_l(rest, b)) };
+    select a.0 { `N =&gt; b, `C(x, rest) =&gt; L(`C(x, append_l(rest, b))) };
 
 let rec flat_map_l = |l: L&lt;'a&gt;, f: fn(x: 'a) -&gt; L&lt;'b&gt; throws 'e|
     -&gt; L&lt;'b&gt; throws 'e
-    select l {
-        `N =&gt; `N,
+    select l.0 {
+        `N =&gt; L(`N),
         `C(x, rest) =&gt; append_l(f(x), flat_map_l(rest, f))
     };
 
@@ -5295,7 +5335,7 @@ impl Collection for L&lt;'_&gt; {
 };
 
 use Collection as C;
-let l: L&lt;i64&gt; = `C(1, `C(2, `C(3, `N)));
+let l: L&lt;i64&gt; = L(`C(1, L(`C(2, L(`C(3, L(`N)))))));
 let doubled = C::map(l, |x| x * 2);
 let s = #[native] C::fold(doubled, 0, |a, x| a + x);
 let n = C::len(C::filter(l, |x| x &gt; 1));
@@ -5639,6 +5679,20 @@ for every call, and is refused: give <code>y</code> a type that holds every <cod
 calls a function a call returned, <code>let k = mk(); let f = |x| k(x)</code>: the
 call's result is one instance, so write a lambda in its place, <code>let k = |x| ..</code>. So is a <code>let mut</code> binding (<code>let mut f = |x| x</code>), which is never
 generalized: declare <code>f</code> at one type.</p>
+<!-- CR claude for claude: [doc-drift/low] This says a `val` may be generic inside a
+struct or an array, and gives `val c: {f: fn(x: 'a) -> 'a}`, but the obvious body for it
+is refused: a data literal holding lambdas is one instance, so `let c = {f: |x| x}`
+gives "a declared type variable meets a value from outside the definition that declares
+it", which the test `struct_of_functions_val_refused` pins as the rule. The graphix-lang
+skill's modules.md ("A val generic in a variable") says the same, and its `ok` case for
+this val passes only because `--check` does not check a dynamic module's body: run, the
+module never loads. Say in both that only a function bound directly with `let` is
+generic, so a val that is a function type (or an alias of one) is the form to use, and
+that a function inside a struct or an array must itself take every type. Give both an
+example whose body loads: `val c: {f: fn(x: 'a) -> i64}` over `let c: {f: fn(x: Any) ->
+i64} = {f: |x: Any| 0}` does. probe:
+design/review-2026-12-26/repro/x-check-build-generic-struct-val-unimplementable.gx
+(x-check-build-03) -->
 <p>A <code>val</code> whose type holds a variable is generic wherever its function
 types stand: in a struct (<code>val c: {f: fn(x: 'a) -&gt; 'a}</code>), an array or a
 type alias, and with its own quantifiers written (<code>val f: fn&lt;'a: Any&gt;(..)</code>) or not; each use takes it at its own types. A function type
@@ -6026,7 +6080,12 @@ host data structures across reloads expecting custom <code>Eq</code>, <code>Ord<
 <code>Cast</code> behavior to persist. A type declared in <code>sig</code> (<code>type T;</code>) is one type
 across reloads: the first load that defines it fixes its representation, and
 its values compare, sort, print, and cast through the <code>sig</code>-declared core
-implementations of the current load.</p>
+implementations of the current load. Implementing a core trait (<code>Eq</code>, <code>Ord</code>,
+<code>Display</code>, or <code>Cast</code>) for a <code>sig</code>-declared type without declaring that <code>impl</code>
+in <code>sig</code> is refused at load time. If a reload changes a <code>sig</code>-declared <code>Ord</code>,
+maps already built and keyed by that type retain the order from when they were
+built and must be rebuilt (for example via <code>map::from_array(map::to_array(m))</code>)
+before lookups will find their keys under the new order.</p>
 <h2 id="what-a-loaded-module-can-see"><a class="header" href="#what-a-loaded-module-can-see">What a Loaded Module Can See</a></h2>
 <p>A loaded module starts with nothing: no package, not even <code>core</code>, and none of
 the loading program's bindings, types or modules. The module in the example
@@ -6106,6 +6165,22 @@ program and <code>use super::r;</code> in the <code>sig</code>, the body <code>l
 <ul>
 <li>Input is read line by line from the user</li>
 <li>Each line is compiled and executed immediately</li>
+</ul>
+<!-- CR claude for claude: [doc-drift/low] The end of this item is wrong: `let j = s.g`,
+`s` a struct of functions, does not stay generic. After `let s = {g: |x| x + x}` and
+`let j = s.g`, `j` is `fn(x: _) -> _`, and `j(1)`, `j(1.5)` and `app(j)` are all
+refused, because `s` settled when its input ended. The check is right: a `let` is
+generic only where its value is a lambda or a read of a generic name, and the skill's
+generics.md lists `s.g` as one monomorphic instance. Use `let id = |x| x` and `let k =
+id` as the example that stays generic (`k(1)` and `app(k)` pass), and say that a
+function in a struct field settles with its statement, so the struct's binding needs a
+type (`let s: {g: fn(x: i64) -> i64} = ..`). Three more places make the same false
+claim: the item "Each REPL statement, a script and a dynamic module's load is checked
+alone" in ide/skills/graphix-lang/SKILL.md, design/seq_blocks.md (`let j = s.g` in a
+step), and design/traits.md (`let put = s.g` forwards its scheme; it is refused under a
+polymorphic method, as book/src/udt/traits.md says). probe:
+design/review-2026-12-26/repro/x-repl-field-function-not-generic.sh (x-repl-04) -->
+<ul>
 <li>Each statement is checked alone, those of one line one after another,
 so a type a statement leaves undecided is decided when it ends: <code>_</code>
 where nothing says otherwise (<code>let e = []</code> is <code>Array&lt;_&gt;</code>, <code>let y = never()</code> is <code>_</code>). A later statement, on the same line or a later one,
@@ -9264,9 +9339,10 @@ that read it; <code>#strict: true</code> refuses one, with the cast's message.
 That holds for a subscription, an rpc's reply (<code>call</code>, <code>callq</code>), an
 rpc's arguments as its handler takes them (<code>rpc</code>) and a publication's
 writes (<code>publish</code>).</p>
-<p>Unlike <code>json</code> and <code>toml</code>, <code>sys::net</code> does not enforce a disambiguated
-union bound (<code>JsonData</code>): it stays permissive so Graphix programs can
-read arbitrary unmarked values published by non-Graphix netidx services.
+<p>Unlike <code>json</code>, <code>toml</code>, <code>pack</code>, and <code>db</code>, <code>sys::net</code> does not enforce a
+disambiguated union bound (<code>JsonData</code>/<code>TomlData</code>/<code>PackData</code>): it stays
+permissive (<code>Data</code>) so Graphix programs can read arbitrary unmarked
+values published by non-Graphix netidx services.
 Because wire values carry no Graphix kind markers, a union whose members
 share the same unmarked wire form — such as <code>[Array&lt;i64&gt;, (i64, i64)]</code>
 (both are <code>Value::Array</code>) or <code>[string, `A]</code> (bare variant <code>`A</code>
@@ -10218,21 +10294,23 @@ type ReadError = [`PackError(string), `InvalidCast(string), sys::io::IOError, `E
 /// the error `` `Eof `` at its end, as `json::read` reads one.
 /// A struct of the target reads the fields it names and drops the rest
 /// (data a newer writer gave a field more), or refuses one under
-/// `#strict: true`.
-val read: fn&lt;'b: Concrete, 'r: BufRead&gt;(?#strict: bool, ?#buf_size: u64, ?#limit: u64, input: [bytes, 'r]) -&gt; Result&lt;'b, ReadError&gt;;
+/// `#strict: true`. The target must satisfy `PackData`: unions of
+/// distinct abstract types sharing one unqualified name are refused.
+val read: fn&lt;'b: Concrete + PackData, 'r: BufRead&gt;(?#strict: bool, ?#buf_size: u64, ?#limit: u64, input: [bytes, 'r]) -&gt; Result&lt;'b, ReadError&gt;;
 
 /// Read the packed values of a stream to its end, delivering them in
 /// batches paced by `clock`, `buf_size` bytes asked of the stream at
 /// once and one value at most `limit` bytes, as `json::read_many` does.
-val read_many: fn&lt;'b: Concrete, 'r: BufRead&gt;(?#strict: bool, ?#buf_size: u64, ?#limit: u64, ?#batch: sys::io::Batch, ?#clock: sys::io::Clock, s: 'r) -&gt; Result&lt;[`Eof, Array&lt;'b&gt;], [`PackError(string), `InvalidCast(string), sys::io::IOError]&gt;;
+val read_many: fn&lt;'b: Concrete + PackData, 'r: BufRead&gt;(?#strict: bool, ?#buf_size: u64, ?#limit: u64, ?#batch: sys::io::Batch, ?#clock: sys::io::Clock, s: 'r) -&gt; Result&lt;[`Eof, Array&lt;'b&gt;], [`PackError(string), `InvalidCast(string), sys::io::IOError]&gt;;
 
 /// Encode a value to packed binary bytes, preserving tuple, struct,
-/// variant, list and abstract kinds. Abstract values carry their type tag
-/// beside the data their Cast impl produces, so unions of abstract types
-/// round-trip faithfully.
+/// variant, list and abstract kinds. Abstract values carry their bare type
+/// name tag beside the data their Cast impl produces, so unions of abstract
+/// types with distinct names round-trip faithfully; unions of distinct
+/// abstract types sharing one bare name are refused by `PackData`.
 ///
 /// To write to a stream, write the bytes — `Write::write_exact(f, pack::write_bytes(v)?)`.
-val write_bytes: fn&lt;'a: Data&gt;(value: 'a) -&gt; Result&lt;bytes, `PackError(string)&gt;;
+val write_bytes: fn&lt;'a: PackData&gt;(value: 'a) -&gt; Result&lt;bytes, `PackError(string)&gt;;
 
 /// What a write to a stream answers when it fails: the value does not
 /// pack, or the stream failed.
@@ -10242,11 +10320,11 @@ type WriteError = [`PackError(string), sys::io::IOError];
 /// values written one after another read back apart ([read],
 /// [read_many]). It writes when the stream or the value fires, as
 /// `Write::write_exact(s, pack::write_bytes(value)?)` does.
-val write: fn&lt;'a: Data, 'w: Write&gt;(s: 'w, value: 'a) -&gt; Result&lt;null, WriteError&gt;;
+val write: fn&lt;'a: PackData, 'w: Write&gt;(s: 'w, value: 'a) -&gt; Result&lt;null, WriteError&gt;;
 
 /// Write an array of values to a stream, packed one after another, in one
 /// write.
-val write_many: fn&lt;'a: Data, 'w: Write&gt;(s: 'w, values: CoreCollection&lt;'a&gt;) -&gt; Result&lt;null, WriteError&gt;;
+val write_many: fn&lt;'a: PackData, 'w: Write&gt;(s: 'w, values: CoreCollection&lt;'a&gt;) -&gt; Result&lt;null, WriteError&gt;;
 </code></pre>
 <p><code>pack::read</code> reads the whole of <code>bytes</code>, in the cycle they arrive, or the
 next value of a stream (<a href="stdlib/sys/io.html">sys::io</a>), one a call: packed values
@@ -10268,9 +10346,13 @@ more space-efficient than JSON or TOML and supports the full range of
 data types including bytes, datetime, and duration. Tuple, struct,
 variant, list, and abstract kinds are preserved (using compact 1-byte
 kind framing), so a value in a union reads back as the same kind:
-abstract values carry their type name tag alongside their <code>Cast</code> data, so
-unions such as <code>[B, i64]</code>, <code>[Array&lt;B&gt;, Array&lt;i64&gt;]</code>, and <code>[Meters, Feet]</code>
-round-trip faithfully.</p>
+abstract values carry their bare type name tag alongside their <code>Cast</code>
+data, so unions of abstract types with distinct names — such as
+<code>[B, i64]</code>, <code>[Array&lt;B&gt;, Array&lt;i64&gt;]</code>, and <code>[Meters, Feet]</code> — round-trip
+faithfully. Because the tag is the bare type name, <code>pack</code> requires
+<code>PackData</code>, which refuses any union holding two distinct abstract types
+with the same bare name (such as <code>[Id&lt;</code>User&gt;, Id&lt;<code>Order&gt;]</code> or
+<code>[ma::Id, mb::Id]</code>); wrap colliding members in distinct variants.</p>
 <p>The reader also accepts older unmarked or legacy-marked data. A kind
 erased by an older writer cannot be recovered from an ambiguous union
 target; rewrite such values from a source that still knows their original
@@ -10409,9 +10491,14 @@ is not <code>array::sort</code>'s order.</p>
 <h2 id="interface-2"><a class="header" href="#interface-2">Interface</a></h2>
 <p>Stored values preserve tuple, struct, variant, list, and abstract kinds
 (using compact 1-byte kind framing), including in unions: abstract values
-carry their type name tag alongside their <code>Cast</code> data, so unions such as
-<code>[B, i64]</code>, <code>[Array&lt;B&gt;, Array&lt;i64&gt;]</code>, and <code>[Meters, Feet]</code> round-trip
-faithfully across keys, values, cursors, and subscriptions.</p>
+carry their bare type name tag alongside their <code>Cast</code> data, so unions of
+abstract types with distinct names — such as <code>[B, i64]</code>,
+<code>[Array&lt;B&gt;, Array&lt;i64&gt;]</code>, and <code>[Meters, Feet]</code> — round-trip faithfully
+across keys, values, cursors, and subscriptions. Because the tag is the
+bare type name, <code>db::tree</code> and <code>db::txn::tree</code> require <code>PackData</code>, which
+refuses any union holding two distinct abstract types with the same bare
+name (such as <code>[Id&lt;</code>User&gt;, Id&lt;<code>Order&gt;]</code> or <code>[ma::Id, mb::Id]</code>); wrap
+colliding members in distinct variants.</p>
 <p>Older unmarked records remain readable when their tree metadata is
 compatible, but an erased kind cannot be recovered at an ambiguous union.
 In particular, a tuple written by a build that erased composite kinds
@@ -10464,7 +10551,7 @@ val drop_tree: fn(db: Db, name: string) -&gt; Result&lt;bool, `DbError(string)&g
 /// Pass null for the default (unnamed) tree. The key and value
 /// types are recorded on first open; reopening the same tree with
 /// different types returns a `DbError`.
-val tree: fn&lt;'k: Concrete + Ordered + Data, 'v: Concrete + Data&gt;(db: Db, name: [string, null]) -&gt; Result&lt;Tree&lt;'k, 'v&gt;, `DbError(string)&gt;;
+val tree: fn&lt;'k: Concrete + Ordered + PackData, 'v: Concrete + PackData&gt;(db: Db, name: [string, null]) -&gt; Result&lt;Tree&lt;'k, 'v&gt;, `DbError(string)&gt;;
 
 /// Get the value for a key, or null if not found.
 val get: fn(t: Tree&lt;'k, 'v&gt;, key: 'k) -&gt; Result&lt;['v, null], `DbError(string)&gt;;
@@ -10583,7 +10670,7 @@ val begin: fn(db: Db) -&gt; Result&lt;Txn, `DbError(string)&gt;;
 /// Open a tree within the transaction. Pass null for the default tree. A tree
 /// that does not exist yet is created when the transaction commits, and not
 /// at all when it rolls back or fails.
-val tree: fn&lt;'k: Concrete + Ordered + Data, 'v: Concrete + Data&gt;(txn: Txn, name: [string, null]) -&gt; Result&lt;TxnTree&lt;'k, 'v&gt;, `DbError(string)&gt;;
+val tree: fn&lt;'k: Concrete + Ordered + PackData, 'v: Concrete + PackData&gt;(txn: Txn, name: [string, null]) -&gt; Result&lt;TxnTree&lt;'k, 'v&gt;, `DbError(string)&gt;;
 
 /// Get a value within the transaction.
 val get: fn(t: TxnTree&lt;'k, 'v&gt;, key: 'k) -&gt; Result&lt;['v, null], `DbError(string)&gt;;

@@ -175,9 +175,14 @@ is not <code>array::sort</code>'s order.</p>
 <h2 id="interface"><a class="header" href="#interface">Interface</a></h2>
 <p>Stored values preserve tuple, struct, variant, list, and abstract kinds
 (using compact 1-byte kind framing), including in unions: abstract values
-carry their type name tag alongside their <code>Cast</code> data, so unions such as
-<code>[B, i64]</code>, <code>[Array&lt;B&gt;, Array&lt;i64&gt;]</code>, and <code>[Meters, Feet]</code> round-trip
-faithfully across keys, values, cursors, and subscriptions.</p>
+carry their bare type name tag alongside their <code>Cast</code> data, so unions of
+abstract types with distinct names — such as <code>[B, i64]</code>,
+<code>[Array&lt;B&gt;, Array&lt;i64&gt;]</code>, and <code>[Meters, Feet]</code> — round-trip faithfully
+across keys, values, cursors, and subscriptions. Because the tag is the
+bare type name, <code>db::tree</code> and <code>db::txn::tree</code> require <code>PackData</code>, which
+refuses any union holding two distinct abstract types with the same bare
+name (such as <code>[Id&lt;</code>User&gt;, Id&lt;<code>Order&gt;]</code> or <code>[ma::Id, mb::Id]</code>); wrap
+colliding members in distinct variants.</p>
 <p>Older unmarked records remain readable when their tree metadata is
 compatible, but an erased kind cannot be recovered at an ambiguous union.
 In particular, a tuple written by a build that erased composite kinds
@@ -230,7 +235,7 @@ val drop_tree: fn(db: Db, name: string) -&gt; Result&lt;bool, `DbError(string)&g
 /// Pass null for the default (unnamed) tree. The key and value
 /// types are recorded on first open; reopening the same tree with
 /// different types returns a `DbError`.
-val tree: fn&lt;'k: Concrete + Ordered + Data, 'v: Concrete + Data&gt;(db: Db, name: [string, null]) -&gt; Result&lt;Tree&lt;'k, 'v&gt;, `DbError(string)&gt;;
+val tree: fn&lt;'k: Concrete + Ordered + PackData, 'v: Concrete + PackData&gt;(db: Db, name: [string, null]) -&gt; Result&lt;Tree&lt;'k, 'v&gt;, `DbError(string)&gt;;
 
 /// Get the value for a key, or null if not found.
 val get: fn(t: Tree&lt;'k, 'v&gt;, key: 'k) -&gt; Result&lt;['v, null], `DbError(string)&gt;;
@@ -349,7 +354,7 @@ val begin: fn(db: Db) -&gt; Result&lt;Txn, `DbError(string)&gt;;
 /// Open a tree within the transaction. Pass null for the default tree. A tree
 /// that does not exist yet is created when the transaction commits, and not
 /// at all when it rolls back or fails.
-val tree: fn&lt;'k: Concrete + Ordered + Data, 'v: Concrete + Data&gt;(txn: Txn, name: [string, null]) -&gt; Result&lt;TxnTree&lt;'k, 'v&gt;, `DbError(string)&gt;;
+val tree: fn&lt;'k: Concrete + Ordered + PackData, 'v: Concrete + PackData&gt;(txn: Txn, name: [string, null]) -&gt; Result&lt;TxnTree&lt;'k, 'v&gt;, `DbError(string)&gt;;
 
 /// Get a value within the transaction.
 val get: fn(t: TxnTree&lt;'k, 'v&gt;, key: 'k) -&gt; Result&lt;['v, null], `DbError(string)&gt;;

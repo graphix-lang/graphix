@@ -259,7 +259,12 @@ host data structures across reloads expecting custom <code>Eq</code>, <code>Ord<
 <code>Cast</code> behavior to persist. A type declared in <code>sig</code> (<code>type T;</code>) is one type
 across reloads: the first load that defines it fixes its representation, and
 its values compare, sort, print, and cast through the <code>sig</code>-declared core
-implementations of the current load.</p>
+implementations of the current load. Implementing a core trait (<code>Eq</code>, <code>Ord</code>,
+<code>Display</code>, or <code>Cast</code>) for a <code>sig</code>-declared type without declaring that <code>impl</code>
+in <code>sig</code> is refused at load time. If a reload changes a <code>sig</code>-declared <code>Ord</code>,
+maps already built and keyed by that type retain the order from when they were
+built and must be rebuilt (for example via <code>map::from_array(map::to_array(m))</code>)
+before lookups will find their keys under the new order.</p>
 <h2 id="what-a-loaded-module-can-see"><a class="header" href="#what-a-loaded-module-can-see">What a Loaded Module Can See</a></h2>
 <p>A loaded module starts with nothing: no package, not even <code>core</code>, and none of
 the loading program's bindings, types or modules. The module in the example

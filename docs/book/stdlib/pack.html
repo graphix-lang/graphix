@@ -172,21 +172,23 @@ type ReadError = [`PackError(string), `InvalidCast(string), sys::io::IOError, `E
 /// the error `` `Eof `` at its end, as `json::read` reads one.
 /// A struct of the target reads the fields it names and drops the rest
 /// (data a newer writer gave a field more), or refuses one under
-/// `#strict: true`.
-val read: fn&lt;'b: Concrete, 'r: BufRead&gt;(?#strict: bool, ?#buf_size: u64, ?#limit: u64, input: [bytes, 'r]) -&gt; Result&lt;'b, ReadError&gt;;
+/// `#strict: true`. The target must satisfy `PackData`: unions of
+/// distinct abstract types sharing one unqualified name are refused.
+val read: fn&lt;'b: Concrete + PackData, 'r: BufRead&gt;(?#strict: bool, ?#buf_size: u64, ?#limit: u64, input: [bytes, 'r]) -&gt; Result&lt;'b, ReadError&gt;;
 
 /// Read the packed values of a stream to its end, delivering them in
 /// batches paced by `clock`, `buf_size` bytes asked of the stream at
 /// once and one value at most `limit` bytes, as `json::read_many` does.
-val read_many: fn&lt;'b: Concrete, 'r: BufRead&gt;(?#strict: bool, ?#buf_size: u64, ?#limit: u64, ?#batch: sys::io::Batch, ?#clock: sys::io::Clock, s: 'r) -&gt; Result&lt;[`Eof, Array&lt;'b&gt;], [`PackError(string), `InvalidCast(string), sys::io::IOError]&gt;;
+val read_many: fn&lt;'b: Concrete + PackData, 'r: BufRead&gt;(?#strict: bool, ?#buf_size: u64, ?#limit: u64, ?#batch: sys::io::Batch, ?#clock: sys::io::Clock, s: 'r) -&gt; Result&lt;[`Eof, Array&lt;'b&gt;], [`PackError(string), `InvalidCast(string), sys::io::IOError]&gt;;
 
 /// Encode a value to packed binary bytes, preserving tuple, struct,
-/// variant, list and abstract kinds. Abstract values carry their type tag
-/// beside the data their Cast impl produces, so unions of abstract types
-/// round-trip faithfully.
+/// variant, list and abstract kinds. Abstract values carry their bare type
+/// name tag beside the data their Cast impl produces, so unions of abstract
+/// types with distinct names round-trip faithfully; unions of distinct
+/// abstract types sharing one bare name are refused by `PackData`.
 ///
 /// To write to a stream, write the bytes — `Write::write_exact(f, pack::write_bytes(v)?)`.
-val write_bytes: fn&lt;'a: Data&gt;(value: 'a) -&gt; Result&lt;bytes, `PackError(string)&gt;;
+val write_bytes: fn&lt;'a: PackData&gt;(value: 'a) -&gt; Result&lt;bytes, `PackError(string)&gt;;
 
 /// What a write to a stream answers when it fails: the value does not
 /// pack, or the stream failed.
@@ -196,11 +198,11 @@ type WriteError = [`PackError(string), sys::io::IOError];
 /// values written one after another read back apart ([read],
 /// [read_many]). It writes when the stream or the value fires, as
 /// `Write::write_exact(s, pack::write_bytes(value)?)` does.
-val write: fn&lt;'a: Data, 'w: Write&gt;(s: 'w, value: 'a) -&gt; Result&lt;null, WriteError&gt;;
+val write: fn&lt;'a: PackData, 'w: Write&gt;(s: 'w, value: 'a) -&gt; Result&lt;null, WriteError&gt;;
 
 /// Write an array of values to a stream, packed one after another, in one
 /// write.
-val write_many: fn&lt;'a: Data, 'w: Write&gt;(s: 'w, values: CoreCollection&lt;'a&gt;) -&gt; Result&lt;null, WriteError&gt;;
+val write_many: fn&lt;'a: PackData, 'w: Write&gt;(s: 'w, values: CoreCollection&lt;'a&gt;) -&gt; Result&lt;null, WriteError&gt;;
 </code></pre>
 <p><code>pack::read</code> reads the whole of <code>bytes</code>, in the cycle they arrive, or the
 next value of a stream (<a href="sys/io.html">sys::io</a>), one a call: packed values
@@ -222,9 +224,13 @@ more space-efficient than JSON or TOML and supports the full range of
 data types including bytes, datetime, and duration. Tuple, struct,
 variant, list, and abstract kinds are preserved (using compact 1-byte
 kind framing), so a value in a union reads back as the same kind:
-abstract values carry their type name tag alongside their <code>Cast</code> data, so
-unions such as <code>[B, i64]</code>, <code>[Array&lt;B&gt;, Array&lt;i64&gt;]</code>, and <code>[Meters, Feet]</code>
-round-trip faithfully.</p>
+abstract values carry their bare type name tag alongside their <code>Cast</code>
+data, so unions of abstract types with distinct names — such as
+<code>[B, i64]</code>, <code>[Array&lt;B&gt;, Array&lt;i64&gt;]</code>, and <code>[Meters, Feet]</code> — round-trip
+faithfully. Because the tag is the bare type name, <code>pack</code> requires
+<code>PackData</code>, which refuses any union holding two distinct abstract types
+with the same bare name (such as <code>[Id&lt;</code>User&gt;, Id&lt;<code>Order&gt;]</code> or
+<code>[ma::Id, mb::Id]</code>); wrap colliding members in distinct variants.</p>
 <p>The reader also accepts older unmarked or legacy-marked data. A kind
 erased by an older writer cannot be recovered from an ambiguous union
 target; rewrite such values from a source that still knows their original

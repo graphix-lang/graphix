@@ -166,9 +166,10 @@ that read it; <code>#strict: true</code> refuses one, with the cast's message.
 That holds for a subscription, an rpc's reply (<code>call</code>, <code>callq</code>), an
 rpc's arguments as its handler takes them (<code>rpc</code>) and a publication's
 writes (<code>publish</code>).</p>
-<p>Unlike <code>json</code> and <code>toml</code>, <code>sys::net</code> does not enforce a disambiguated
-union bound (<code>JsonData</code>): it stays permissive so Graphix programs can
-read arbitrary unmarked values published by non-Graphix netidx services.
+<p>Unlike <code>json</code>, <code>toml</code>, <code>pack</code>, and <code>db</code>, <code>sys::net</code> does not enforce a
+disambiguated union bound (<code>JsonData</code>/<code>TomlData</code>/<code>PackData</code>): it stays
+permissive (<code>Data</code>) so Graphix programs can read arbitrary unmarked
+values published by non-Graphix netidx services.
 Because wire values carry no Graphix kind markers, a union whose members
 share the same unmarked wire form — such as <code>[Array&lt;i64&gt;, (i64, i64)]</code>
 (both are <code>Value::Array</code>) or <code>[string, `A]</code> (bare variant <code>`A</code>

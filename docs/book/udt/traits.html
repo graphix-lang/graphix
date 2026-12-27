@@ -454,15 +454,17 @@ println([red, red]);
 println({fg: red, n: 3})
 </code></pre>
 <p>Outside core only an abstract type may implement a core trait (the
-rule of the previous section). A core trait's method runs inside the
-comparison or the print, as many times as the comparison needs, a sort
-or a map lookup included, so core declares it <code>#[pure]</code>: a body that
-counts, prints, waits on a timer, or captures a <code>let mut</code> binding (written
-or not) is a compile error. Direct self-dispatch inside an <code>Eq</code>, <code>Ord</code>, or <code>Display</code>
-implementation (<code>a == b</code>, <code>a &lt; b</code>, <code>"[w]"</code>) is also refused at compile
-time — compare or format the payload (<code>a.0</code>) instead (structural
-recursion on pattern-bound sub-values in <code>select</code> arms stays allowed),
-and an <code>Eq::hash</code> returning <code>self</code> hashes its payload.</p>
+rule of the previous section). A core trait's method runs inside the comparison or the print, as many
+times as the comparison needs, a sort or a map lookup included, so core
+declares it <code>#[pure]</code>: a body that counts, prints, waits on a timer, or
+captures a <code>let mut</code> binding (written or not) is a compile error. Any
+value <code>let</code> captured by a core-trait implementation must also be evaluated
+before any use of the type in the same compilation unit — declare such
+constants above the first use (or above the <code>type</code> declaration). Direct
+self-dispatch inside an <code>Eq</code>, <code>Ord</code>, or <code>Display</code> implementation (<code>a == b</code>, <code>a &lt; b</code>, <code>"[w]"</code>) is also refused at compile time — compare or format
+the payload (<code>a.0</code>) instead (structural recursion on pattern-bound
+sub-values in <code>select</code> arms stays allowed), and an <code>Eq::hash</code> returning
+<code>self</code> hashes its payload.</p>
 <p>Because the implementation rides the value, a MAP is keyed by the
 user's <code>Ord</code>:</p>
 <pre><code class="language-graphix">type T = Abstract&lt;i64&gt;;
@@ -484,7 +486,13 @@ order. A map consults <code>Ord</code> only (like a B-tree); keeping an <code>Eq
 implementation consistent with the order is the implementor's duty,
 as it is in Rust. Likewise the implementation must be a consistent
 total order — one that answers differently across cycles corrupts
-the maps keyed by it.</p>
+the maps keyed by it. Because maps store keys in the order active
+when they were built, any map already keyed by a type before a late
+<code>impl Ord</code> arrives (for instance in a later REPL input) or before a
+dynamic module reload changes a <code>sig</code>-declared <code>Ord</code> keeps its
+previous order and must be rebuilt (for example with
+<code>map::from_array(map::to_array(m))</code>) for lookups to use the new order;
+the compiler warns when a late or reloaded <code>impl Ord</code> is registered.</p>
 <p>If an implementation produces no value for some pair (an error
 dropped with <code>$</code>, say), the comparison still needs an answer that
 preserves the total order — for the comparison operators (<code>==</code>, <code>!=</code>,
@@ -624,8 +632,10 @@ constructor <code>'c</code>, not on the application.)</p>
 <p>The receiver must have a last type parameter: a union of collections,
 a struct or a bare primitive is not a constructor, and an impl head
 whose last parameter is filled (<code>impl Collection for Bag&lt;i64&gt;</code>) is
-refused. A trait spells its receiver one way throughout — <code>self&lt;'a&gt;</code>
-in every signature, or <code>self</code> in every signature.</p>
+refused. Outside the trait's own package, a constructor trait's target
+must be an <code>Abstract&lt;..&gt;</code> type (<code>type Bag&lt;'a&gt; = Abstract&lt;..&gt;</code>), just as
+for ordinary traits. A trait spells its receiver one way throughout —
+<code>self&lt;'a&gt;</code> in every signature, or <code>self</code> in every signature.</p>
 <p>A parameter typed by a constructor trait can say what the elements
 are: <code>|c: Collection&lt;string&gt;|</code> takes any collection of strings, and
 <code>|c: Collection&lt;'a&gt;, x: 'a|</code> ties the element to another parameter.
