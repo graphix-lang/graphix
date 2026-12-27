@@ -31,6 +31,12 @@ pub enum View {
     /// moved, constants stand, and a `<-` target keeps its value. Nothing
     /// is delivered for what fired while the body did not run.
     Wake,
+    /// A body entered for the first time after an enclosing rebirth (an
+    /// arm or guard of a select in a seq step's callee, reached after the
+    /// issue cycle): standing values read stale and constants stand (as
+    /// under `Wake`), while woken state starts afresh (as under `Birth` /
+    /// `Step`).
+    Reborn,
     /// Nodes born into a world that stands: constants fire, standing
     /// values read stale. A seq step entered for a run, a birth inside a
     /// resume.
@@ -43,9 +49,9 @@ impl View {
         self != View::Cycle
     }
 
-    /// Standing values read stale, and a `<-` target keeps its value.
+    /// Standing values read stale.
     pub fn wake(self) -> bool {
-        matches!(self, View::Wake | View::Step)
+        matches!(self, View::Wake | View::Reborn | View::Step)
     }
 
     /// Constants fire: something here is born.
@@ -53,13 +59,25 @@ impl View {
         matches!(self, View::Birth | View::Step)
     }
 
+    /// Woken state starts afresh (a birth, a step entry, or a body entered
+    /// after an enclosing rebirth).
+    pub fn reborn(self) -> bool {
+        matches!(self, View::Birth | View::Step | View::Reborn)
+    }
+
     /// `inner` nested in `self`: each fact holds if either holds it.
     pub fn join(self, inner: View) -> View {
-        match (self.born() || inner.born(), self.wake() || inner.wake()) {
-            (false, false) => View::Cycle,
-            (true, false) => View::Birth,
-            (false, true) => View::Wake,
-            (true, true) => View::Step,
+        match (
+            self.born() || inner.born(),
+            self.wake() || inner.wake(),
+            self.reborn() || inner.reborn(),
+        ) {
+            (false, false, false) => View::Cycle,
+            (true, false, _) => View::Birth,
+            (false, true, false) => View::Wake,
+            (false, true, true) => View::Reborn,
+            (true, true, _) => View::Step,
+            (false, false, true) => unreachable!(),
         }
     }
 }
@@ -98,6 +116,9 @@ pub struct Event {
     /// Private evaluation whose local bindings cannot escape (e.g.
     /// `PureRunner::eval`): suppress cross-root `Notify::Roots` queuing.
     pub(crate) local_only: bool,
+    /// Canonical `BindId`s currently carrying a catch-up delivery injected
+    /// by `node::wake` (not a genuine fire of this cycle).
+    pub(crate) injected: SmallVec<[BindId; 4]>,
 }
 
 pub(crate) const FEW_LATE: usize = 8;
@@ -229,6 +250,7 @@ impl Event {
             late: None,
             learned: false,
             local_only: false,
+            injected: SmallVec::new(),
         }
     }
 
@@ -245,6 +267,18 @@ impl Event {
     /// Constants fire: something here is born.
     pub fn born(&self) -> bool {
         self.view.born()
+    }
+
+    /// Woken state starts afresh.
+    pub fn reborn(&self) -> bool {
+        self.view.reborn()
+    }
+
+    /// Whether `id` (canonical) currently carries a catch-up delivery
+    /// injected by `node::wake`.
+    #[inline]
+    pub(crate) fn is_injected(&self, id: &BindId) -> bool {
+        self.injected.contains(id)
     }
 
     /// Take the cycle's custom delivery for `id`.
@@ -278,6 +312,7 @@ impl Event {
             late: self.late.clone(),
             learned: false,
             local_only: self.local_only,
+            injected: self.injected.clone(),
         }
     }
 
@@ -291,13 +326,15 @@ impl Event {
             late: _,
             learned,
             local_only: _,
+            injected: _,
         } = child;
         self.variables.merge(variables);
         self.learned |= learned;
     }
 
     pub fn clear(&mut self) {
-        let Self { view, variables, custom, root, late, learned, local_only } = self;
+        let Self { view, variables, custom, root, late, learned, local_only, injected } =
+            self;
         *view = View::Cycle;
         variables.clear();
         custom.lock().clear();
@@ -305,6 +342,7 @@ impl Event {
         *late = None;
         *learned = false;
         *local_only = false;
+        injected.clear();
     }
 }
 

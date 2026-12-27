@@ -238,7 +238,6 @@ fn tentative_bind_masks_and_restores_event_variables() -> Result<()> {
             e.id,
             e.pos,
             e.ori.clone(),
-            &Arc::from_iter([]),
         )
     })?;
     let mut id = None;

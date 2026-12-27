@@ -1108,7 +1108,7 @@ run!(
     let (_, v) = ({ let g = |#d = tm_f, _: i64| d; g(0) })(0);
     v
 }"#,
-    is(Value::I64(22)); FuseExpect::None
+    is(Value::I64(12)); FuseExpect::None
 );
 
 run!(
@@ -1138,7 +1138,7 @@ run!(
     let (_, v) = ({ let g = |#d = tm_f, _: i64| d; g(0) })(0);
     v
 }"#,
-    is(Value::I64(22)); FuseExpect::Jit
+    is(Value::I64(12)); FuseExpect::Jit
 );
 
 run!(
@@ -1605,4 +1605,397 @@ run!(
 }"#,
     refused("`f` was not generalized because it captures `g` whose type is not yet decided: annotate `g` where it is bound");
     FuseExpect::None
+);
+
+// Step-entry fires (`#seqpc` and `#seqs...`) are tracked per consumer in a
+// step's select, so an earlier arm reading them does not steal them from a
+// later arm's call or write, including nested step selects and across runs.
+run!(
+    t_seq_01_later_arm_call_and_write_issued_across_runs,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 45 => n + 1, _ => never() };
+    let ready = (step >= 10 && step < 20) || step >= 30;
+    let inner = (step >= 14 && step < 20) || step >= 34;
+    let start = select step { 4 => 1, 24 => 2, _ => never() };
+    let mut msg = 5;
+    msg <- select step { 20 => 9, _ => never() };
+    let mut note_n = 0;
+    let note = |m: i64| -> i64 { note_n <- m ~ note_n + 1; m };
+    let send = |m: i64| -> i64 m * 10;
+    let hello = || -> i64 77;
+    let mut wrote = [];
+    let a = seq start {
+        select live(ready) {
+            false => { note(msg); never() },
+            true => send(msg)
+        }
+    };
+    let b = seq start {
+        select live(ready) {
+            false => { note(msg); never() },
+            true => hello()
+        }
+    };
+    let c = seq start {
+        select live(ready) {
+            false => { note(msg); never() },
+            true => { wrote <- array::push(wrote, msg); msg }
+        }
+    };
+    let d = seq start {
+        select live(ready) {
+            false => { note(msg); never() },
+            true => select live(inner) {
+                false => { note(msg); never() },
+                true => send(msg)
+            }
+        }
+    };
+    let mut ra = []; ra <- a ~ array::push(ra, a);
+    let mut rb = []; rb <- b ~ array::push(rb, b);
+    let mut rc = []; rc <- c ~ array::push(rc, c);
+    let mut rd = []; rd <- d ~ array::push(rd, d);
+    select step { 44 => (ra, rb, rc, rd, wrote), _ => never() }
+}"#,
+    prints("[[i64:50, i64:90], [i64:77, i64:77], [i64:5, i64:9], [i64:50, i64:90], [i64:5, i64:9]]");
+    FuseExpect::Jit
+);
+
+// A guard in a step's select receives its own per-consumer step-entry delivery
+// on first reach (without stealing its arm's delivery), across runs.
+run!(
+    t_seq_02_guard_call_issued_on_first_reach_across_runs,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 45 => n + 1, _ => never() };
+    let start = select step { 2 => 1, 22 => 2, _ => never() };
+    let limit = 5;
+    let under = |n: i64| -> bool n < 50;
+    let send = |m: i64| -> i64 m * 10;
+    let delayed = |k: i64| -> i64 select step {
+        n if (k == 1 && n == 8) || (k == 2 && n == 28) => k,
+        _ => never()
+    };
+    let a = seq start {
+        select delayed(start) {
+            n if under(limit) => send(limit),
+            _ => 0
+        }
+    };
+    let b = seq start {
+        select delayed(start) {
+            n if str::len("abc") == 3 => n * 100,
+            _ => 0
+        }
+    };
+    let c = seq start {
+        select live(step) {
+            n if (start == 1 && n < 10) || (start == 2 && n < 30) => never(),
+            n if under(n) => send(limit),
+            _ => 0
+        }
+    };
+    let mut ra = []; ra <- a ~ array::push(ra, a);
+    let mut rb = []; rb <- b ~ array::push(rb, b);
+    let mut rc = []; rc <- c ~ array::push(rc, c);
+    select step { 44 => (ra, rb, rc), _ => never() }
+}"#,
+    prints("[[i64:50, i64:50], [i64:100, i64:200], [i64:50, i64:50]]");
+    FuseExpect::Jit
+);
+
+// Enclosing select pattern binds are tracked as ordinary inputs: awaiting a
+// pattern bind receives missed fires, and reading one half of a tuple
+// scrutinee does not spend a sibling's pending fire.
+run!(
+    c_select_wake_03_await_enclosing_pattern_bind_and_tuple_sibling,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 16 => n + 1, _ => never() };
+    let a = 1;
+    let mut ev = 0;
+    ev <- select step { 5 => 10, 11 => 20, _ => never() };
+    let ready = select step { n if n >= 8 => true, _ => false };
+    let go = select step { 2 => 1, _ => never() };
+    let bind = select ev { x => seq go { until live(ready); let v = await(x); v } };
+    let pair_bind = select (a, ev) {
+        (x, _) => seq go { until live(ready); let k = x; let v = await(ev); v * k }
+    };
+    let mut lb = []; lb <- once(bind) ~ array::push(lb, bind);
+    let mut lp = []; lp <- once(pair_bind) ~ array::push(lp, pair_bind);
+    select step { 15 => (lb, lp), _ => never() }
+}"#,
+    prints("[[i64:10], [i64:10]]");
+    FuseExpect::Jit
+);
+
+// `await(e)` preserves an event that fired while an earlier step ran or in the
+// trigger's own cycle even if `e` goes bottom before (or on) the cycle `await`
+// is entered, and drops pre-run values on the next run.
+run!(
+    x_on_fresh_02_await_preserves_event_after_stream_bottoms,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 30 => n + 1, _ => never() };
+    let mut msg: [`Reply(i64), `Progress] = `Progress;
+    msg <- select step {
+        2 => `Reply(30),
+        3 => `Progress,
+        14 => `Reply(60),
+        15 => `Progress,
+        22 => `Reply(90),
+        23 => `Progress,
+        _ => never()
+    };
+    let reply = select msg { `Reply(n) => n, `Progress => never() };
+    let t_early = select step { 1 => 1, 18 => 2, _ => never() };
+    let a = seq t_early {
+        until live(step) >= (select t_early { 1 => 5, _ => 25 });
+        let r = await(reply);
+        r
+    };
+    // Event arrives in trigger cycle (14) and goes bottom on entry cycle (15).
+    let t_same = select step { 14 => null, _ => never() };
+    let b = seq t_same { let r = await(reply); r };
+    let mut ra = []; ra <- a ~ array::push(ra, a);
+    let mut rb = []; rb <- b ~ array::push(rb, b);
+    select step { 29 => (ra, rb), _ => never() }
+}"#,
+    prints("[[i64:30, i64:90], [i64:60]]");
+    FuseExpect::Jit
+);
+
+// `await(e)` inside a nested or called seq ignores catch-up deliveries
+// injected by the enclosing step or FreshFrame, while still taking a genuine
+// fire in its trigger cycle.
+run!(
+    x_engine_seq_errors_02_nested_and_called_seq_await_drops_prerun_event,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 65 => n + 1, _ => never() };
+    let go = select step { k@ 3 => k, k@ 30 => k, _ => never() };
+    let mut req = never();
+    let mut d1 = never();
+    d1 <- req ~ req * 100;
+    let mut reply = never();
+    reply <- d1;
+    let ask = |n: i64| seq n { req <- n; let r = await(reply); r };
+    let v = seq go { let a = ask(go + 1); let b = ask(go + 2); let c = ask(go + 3); (a, b, c) };
+
+    let mut lines = never<string>();
+    lines <- select step { 2 => "greeting", 10 => "reply", _ => never() };
+    let go2 = select step { 6 => null, _ => never() };
+    let request = |cmd: string| seq cmd { let r = await(lines); r };
+    let nested = seq go2 { let r = seq { let l = await(lines); l }; r };
+    let called = seq go2 { let r = request("GET"); r };
+    let queued = seq go2 { let r = seqq go2 { let l = await(lines); l }; r };
+
+    // Genuine fire in the inner trigger cycle (10) is still taken.
+    let go3 = select step { 9 => null, _ => never() };
+    let same_cycle = seq go3 { let r = seq { let l = await(lines); l }; r };
+
+    let mut rv = []; rv <- v ~ array::push(rv, v);
+    select step { 64 => (rv, nested, called, queued, same_cycle), _ => never() }
+}"#,
+    prints(r#"[[[i64:400, i64:500, i64:600], [i64:3100, i64:3200, i64:3300]], "reply", "reply", "reply", "reply"]"#);
+    FuseExpect::Jit
+);
+
+// An arm or guard entered in the update of a step's birth stays in the call's
+// FreshFrame so dynamically bound callees receive their standing captures.
+run!(
+    c_callsite_03_dynamic_callee_in_arm_and_guard_born_with_step,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 20 => n + 1, _ => never() };
+    let go = select step { 2 => 1, 10 => 2, _ => never() };
+    let mode: [`Local, `Off] = `Local;
+    let seed = 42;
+    let read_seed = |_: i64| -> i64 once(seed);
+    let read_dyn = select mode { `Local => read_seed, `Off => |_: i64| -> i64 0 };
+    let in_arm = |f: fn(i64) -> i64, u: i64| -> i64 select u {
+        n if n > 0 => f(n),
+        _ => 0
+    };
+    let in_guard = |f: fn(i64) -> i64, u: i64| -> i64 select u {
+        n if f(n) == 42 => n,
+        _ => 0
+    };
+    let a = seq go { in_arm(read_seed, go) };
+    let b = seq go { in_arm(read_dyn, go) };
+    let c = seq go { in_guard(read_seed, go) };
+    let d = seq go { in_guard(read_dyn, go) };
+    let mut ra = []; ra <- a ~ array::push(ra, a);
+    let mut rb = []; rb <- b ~ array::push(rb, b);
+    let mut rc = []; rc <- c ~ array::push(rc, c);
+    let mut rd = []; rd <- d ~ array::push(rd, d);
+    select step { 19 => (ra, rb, rc, rd), _ => never() }
+}"#,
+    prints("[[i64:42, i64:42], [i64:42, i64:42], [i64:1, i64:2], [i64:1, i64:2]]");
+    FuseExpect::Jit
+);
+
+// A select inside a step's callee whose arm or guard is entered after the
+// issue starts its state afresh on rebirth without firing constants, across
+// node-walk and fused arms.
+run!(
+    c_callsite_01_late_arm_and_guard_rebirth_without_firing_constants,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 45 => n + 1, _ => never() };
+    let go = select step { 2 => 1, 16 => 2, 30 => 3, _ => never() };
+    let stage1 = |n: i64| -> [i64, Error<`Miss(i64)>] once(select step {
+        s if (n == 1 && s == 6) || (n == 2 && s == 20) || (n == 3 && s == 34) => error(`Miss(n)),
+        _ => never()
+    });
+    let stage2 = |n: i64| -> i64 once(select step {
+        s if (n == 1 && s == 9) || (n == 2 && s == 23) || (n == 3 && s == 37) => n * 100,
+        _ => never()
+    });
+    let mut const_flag = 0;
+    let load = |n: i64| -> (i64, i64, i64) select stage1(n) {
+        error as e if count(e) == 1 => {
+            const_flag <- 1;
+            let mut acc = 0;
+            acc <- e ~ acc + 10;
+            let r = stage2(e ~ n);
+            (r, count(e), r ~ acc)
+        },
+        _ => (0, 0, 0)
+    };
+    // Also exercise a fused late arm containing a loop over a local array.
+    let load_fused = |n: i64| -> i64 select stage1(n) {
+        error as e => {
+            let xs = [n, n + 1];
+            e ~ array::fold(xs, 0, |a, x| a + x)
+        },
+        _ => 0
+    };
+    let a = seq go { load(go) };
+    let b = seq go { load_fused(go) };
+    let mut ra = []; ra <- a ~ array::push(ra, a);
+    let mut rb = []; rb <- b ~ array::push(rb, b);
+    select step { 44 => (ra, rb, const_flag), _ => never() }
+}"#,
+    prints("[[[i64:100, i64:1, i64:10], [i64:200, i64:1, i64:10], [i64:300, i64:1, i64:10]], [i64:3, i64:5, i64:7], i64:0]");
+    FuseExpect::Jit
+);
+
+// Async two-stage `read_all` in a step's callee returns each run's fallback
+// file rather than run 0's cached result.
+run!(
+    c_callsite_01_late_arm_async_read_all_reborn,
+    r#"{
+    let td = sys::fs::tempdir::create(null)$;
+    let dir = sys::fs::tempdir::path(td);
+    let mut run_id = 0;
+    let load = |n: i64| -> string select sys::fs::read_all("[dir]/primary-[n]") {
+        error as e => sys::fs::read_all(e ~ "[dir]/fallback-[n]")$,
+        s => s
+    };
+    let out = seq run_id {
+        let n = run_id;
+        sys::fs::write_all(#path: "[dir]/fallback-[n]", "file [n]")$;
+        load(n)
+    };
+    run_id <- select out {
+        "file 0" => 1,
+        "file 1" => 2,
+        _ => never()
+    };
+    let mut results = [];
+    results <- out ~ array::push(results, out);
+    select results { [_, _, _] => results, _ => never() }
+}"#,
+    prints(r#"["file 0", "file 1", "file 2"]"#);
+    FuseExpect::Jit
+);
+
+// An arm of a step's select taken twice in one run issues a call once per run
+// if it already answered, and re-issues it as a fresh call if arm sleep
+// aborted it before answering.
+run!(
+    x_seq_sampling_04_step_arm_reentry_issues_once_unless_aborted,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 45 => n + 1, _ => never() };
+    let level = select step { 5 | 7 | 9 | 25 | 27 => 1, _ => 0 };
+    let t = select step { 3 => 1, 23 => 2, _ => never() };
+    let mut calls = 0;
+    let bump = |v: i64| -> i64 { calls <- v ~ calls + 1; v };
+    let mut w = never<i64>();
+    let writes = count(w);
+    let a = seq t {
+        select live(level) {
+            0 => {
+                bump(t);
+                w <- t;
+                select live(step) {
+                    n if (t == 1 && n > 13) || (t == 2 && n > 33) => n,
+                    _ => never()
+                }
+            },
+            _ => never()
+        }
+    };
+    // Aborted before answering: sleep at step 6 aborts the slow call (which
+    // would only answer at step 10); re-entry at step 8 re-issues it fresh
+    // (firing its constant `started <- 1`) and it completes at step 12.
+    let busy = select step { 6 | 7 => true, _ => false };
+    let mut started = 0;
+    let slow = |v: i64| -> i64 {
+        let born = once(1);
+        started <- born ~ started + 1;
+        select step { 12 => v * 10, _ => never() }
+    };
+    let t2 = select step { 4 => 7, _ => never() };
+    let b = seq t2 {
+        select live(busy) {
+            false => slow(t2),
+            true => never()
+        }
+    };
+    let mut ra = []; ra <- a ~ array::push(ra, a);
+    select step { 44 => (ra, calls, writes, b, started), _ => never() }
+}"#,
+    prints("[[i64:14, i64:34], i64:2, i64:2, i64:70, i64:2]");
+    FuseExpect::Jit
+);
+
+// `MapQ`, `FoldQ` (over a bottom-on-entry source) and `seqq` inside a late arm
+// of a step's callee reset their slot/credit state on `View::Reborn`.
+run!(
+    c_callsite_01_late_arm_mapq_foldq_and_seqq_reborn,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 48 => n + 1, _ => never() };
+    let go = select step { 2 => 1, 16 => 2, 30 => 3, _ => never() };
+    let stage1 = |n: i64| -> [i64, Error<`Miss(i64)>] once(select step {
+        s if (n == 1 && s == 6) || (n == 2 && s == 20) || (n == 3 && s == 34) => error(`Miss(n)),
+        _ => never()
+    });
+    let load_coll = |n: i64| -> (Array<i64>, i64) select stage1(n) {
+        error as e => {
+            let mut xs: Array<i64> = never();
+            xs <- e ~ [n, n + 1];
+            (array::map(xs, |x| count(x)), array::fold(xs, 0, |a, x| a + count(x)))
+        },
+        _ => ([], 0)
+    };
+    let load_seqq = |n: i64| -> i64 select stage1(n) {
+        error as e => seqq e {
+            let x = n * 10;
+            x + 1
+        },
+        _ => 0
+    };
+    let a = seq go { load_coll(go) };
+    let b = seq go { load_seqq(go) };
+    let mut ra = []; ra <- a ~ array::push(ra, a);
+    let mut rb = []; rb <- b ~ array::push(rb, b);
+    select step { 47 => (ra, rb), _ => never() }
+}"#,
+    prints("[[[[i64:1, i64:1], i64:2], [[i64:1, i64:1], i64:2], [[i64:1, i64:1], i64:2]], [i64:11, i64:21, i64:31]]");
+    FuseExpect::Jit
 );

@@ -599,7 +599,7 @@ impl Update for Catch {
         let (suppress_rethrow, try_aborted) =
             match self.action.as_mut().map(|a| &mut a.role) {
                 Some(AbortRole::Try { run_stamp, aborted, .. }) => {
-                    if ctx.event.born() {
+                    if ctx.event.reborn() {
                         *run_stamp = None;
                         *aborted = false;
                     }
@@ -618,7 +618,7 @@ impl Update for Catch {
                     (*aborted, *aborted)
                 }
                 Some(AbortRole::Machine { run_stamp, aborting, .. }) => {
-                    if ctx.event.born() {
+                    if ctx.event.reborn() {
                         *run_stamp = None;
                         *aborting = false;
                     }
@@ -685,7 +685,7 @@ impl Update for Catch {
         if let Some(abort) = &mut self.action {
             if let AbortRole::Machine { clock: Some((clock, owed)), .. } = &mut abort.role
                 && std::mem::take(owed)
-                && !ctx.event.born()
+                && !ctx.event.reborn()
             {
                 ctx.rt.set_var(*clock, Value::Bool(true));
             }
@@ -1601,7 +1601,12 @@ impl Update for Qop {
 
 #[derive(Debug)]
 enum GuardState {
-    Sleeping,
+    Sleeping {
+        /// Handler generations under which this guard already passed an answer
+        /// in the current step run (`None` if not yet answered, or aborted
+        /// before answering).
+        passed_in: Option<(u64, u64)>,
+    },
     /// Entered under this handler generation; before a fired production
     /// has passed, a standing value is the previous run's answer. `owed`:
     /// a fire arrived while nested catches drained, passed once they have.
@@ -1659,7 +1664,7 @@ impl SeqGuard {
             n,
             handler,
             machine,
-            state: GuardState::Sleeping,
+            state: GuardState::Sleeping { passed_in: None },
             call,
             resident: TagValue::phantom(),
             top_id,
@@ -1701,38 +1706,21 @@ impl SeqGuard {
     fn update_inner(&mut self, ctx: &mut ExecCtx<'_>) {
         let current = (self.handler.generation(), self.machine.generation());
         let (generation, passed, owed, issue) = match self.state {
-            GuardState::Sleeping if self.machine.aborted_in(ctx.rt.cycle()) => {
+            GuardState::Sleeping { .. } if self.machine.aborted_in(ctx.rt.cycle()) => {
                 self.state = GuardState::Failed;
                 self.set_poller_state(PollerState::Idle);
                 let _ = self.resident.set_bottom(true);
                 return;
             }
-            // CR claude for eric: [bug/medium] A guard also sleeps when its select arm
-            // is left inside a step, so this issues the call again each time the arm is
-            // taken again, within one entry of the step. In one run of `seq t { select
-            // live(level) { 0 => { println("sent [t]"); w <- t; .. }, _ => never() } ..
-            // }`, with `level` leaving 0 three times, the println runs four times and
-            // the write once. `select live(busy) { false => submit(t), true => never()
-            // }`, where `submit` sets `busy` and its reply clears it, submits the same
-            // request again at every reply. The second issue is not a fresh call
-            // either: the arm is entered as a wake, so in the callee what reads the
-            // argument acts again and a constant write or effect (`busy <- true`) does
-            // not. seq_blocks.md says effects are issued exactly once per reaching and
-            // that the guard's first update in a run is the issue; the book repeats a
-            // call only where its argument reads live. Either issue once per entry of
-            // the step, which must say what happens to a call the arm's sleep aborted
-            // in flight (nothing would restart it), or make the re-issue a whole fresh
-            // call and write it into the book and seq_blocks.md. probe:
-            // design/review-2026-12-26/repro/x-seq-sampling-arm-reissue.gx The choice
-            // is D94 in cr-discuss.md. (x-seq-sampling-04)
-            GuardState::Sleeping => {
+            GuardState::Sleeping { passed_in } => {
+                let already_passed = !ctx.event.reborn() && passed_in == Some(current);
                 self.state = GuardState::Running {
                     generation: current,
-                    passed: false,
+                    passed: already_passed,
                     owed: false,
                 };
                 self.set_poller_state(PollerState::Running);
-                (current, false, false, self.call)
+                (current, already_passed, false, self.call && !already_passed)
             }
             GuardState::Running { generation, passed, owed } => {
                 (generation, passed, owed, false)
@@ -1747,10 +1735,19 @@ impl SeqGuard {
         };
         if generation == current || self.handler.has_nested_errors() {
             let n = &mut self.n;
+            let prev_view = if issue && !ctx.event.born() {
+                let next = ctx.event.view.join(View::Step);
+                Some(std::mem::replace(&mut ctx.event.view, next))
+            } else {
+                None
+            };
             let frame = issue.then(|| FreshFrame::open(ctx, |r| n.refs(r)));
             let value = n.update(ctx);
             if let Some(frame) = frame {
                 frame.close(ctx)
+            }
+            if let Some(prev) = prev_view {
+                ctx.event.view = prev;
             }
             if generation == (self.handler.generation(), self.machine.generation()) {
                 if self.handler.has_nested_errors() {
@@ -1843,7 +1840,12 @@ impl Update for SeqGuard {
     }
 
     fn sleep(&mut self, ctx: &mut ExecCtx<'_>) {
-        self.state = GuardState::Sleeping;
+        let passed_in = match self.state {
+            GuardState::Running { generation, passed: true, .. } => Some(generation),
+            GuardState::Sleeping { passed_in } => passed_in,
+            GuardState::Running { passed: false, .. } | GuardState::Failed => None,
+        };
+        self.state = GuardState::Sleeping { passed_in };
         self.resident = TagValue::phantom();
         self.set_poller_state(PollerState::Idle);
         self.n.sleep(ctx);

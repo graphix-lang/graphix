@@ -582,7 +582,7 @@ impl CallSite {
         }
         let woke = self.slept.take();
         let arm_slept = mem::replace(&mut self.arm_slept, false);
-        let reborn = woke && ctx.event.born();
+        let reborn = woke && ctx.event.reborn();
         if reborn && self.is_fresh() {
             self.clear_prepared_bind(ctx);
             ctx.apply_deferred();
@@ -906,7 +906,7 @@ impl CallSite {
         }
         match res {
             Some(mut tv)
-                if force_fresh && !(tv.tag().is_bottom() && ctx.event.born()) =>
+                if force_fresh && !(tv.tag().is_bottom() && ctx.event.reborn()) =>
             {
                 let tag = tv.tag().fresh();
                 tv.retag(tag);
@@ -962,9 +962,7 @@ impl CallSite {
                     // a call a seq step issues is the step's: as built
                     step: crate::node::wake::in_fresh_frame(ctx).then(|| {
                         let captured =
-                            TrackedFires::new(&ctx.env, ctx.rt.cycle(), 1, |_, r| {
-                                f.refs(r)
-                            });
+                            TrackedFires::new(ctx.rt.cycle(), 1, |_, r| f.refs(r));
                         (SmallVec::new(), captured)
                     }),
                     unborn: None,

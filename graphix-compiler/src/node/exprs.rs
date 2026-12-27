@@ -288,7 +288,7 @@ pub(crate) fn check_mutable_write(
             "cannot {what} `{name}`: function parameters are immutable; \
              copy it into a `let mut` binding first"
         ),
-        Some(env::Binder::SelectPattern(_)) => bail!(
+        Some(env::Binder::SelectPattern) => bail!(
             "cannot {what} `{name}`: select pattern bindings are immutable; \
              copy it into a `let mut` binding first"
         ),
@@ -532,7 +532,7 @@ impl Update for ConnectDeref {
         // lands when the reference fires its first target; a reference that
         // goes bottom after arrival drops writes, and sleep drops pending
         let woke = self.slept.take();
-        if woke && ctx.event.born() {
+        if woke && ctx.event.reborn() {
             self.cell = None;
             self.arrived = false;
             self.pending = None;
@@ -1048,7 +1048,7 @@ impl Update for Any {
         // the resident stands bottom, moved
 
         let woke = self.slept.take();
-        if woke && ctx.event.born() {
+        if woke && ctx.event.reborn() {
             self.resident = TagValue::phantom();
             self.from = None;
         }
@@ -1377,7 +1377,7 @@ impl Update for Sample {
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
-        if self.slept.take() && ctx.event.born() {
+        if self.slept.take() && ctx.event.reborn() {
             self.resident = TagValue::phantom();
             match &mut self.banking {
                 Banking::Strict => (),

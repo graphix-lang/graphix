@@ -669,7 +669,6 @@ impl PatternNode {
         top_id: ExprId,
         pos: SourcePosition,
         ori: Arc<Origin>,
-        inputs: &Arc<[BindId]>,
     ) -> Result<Self> {
         let (explicit, type_predicate, head_for_check) = match &spec.type_predicate {
             Some(t) => {
@@ -744,7 +743,7 @@ impl PatternNode {
         let structure_predicate = StructPatternNode::compile_with(ctx, cx, &shape, sp)?;
         structure_predicate.ids(&mut |id| {
             ctx.env.retype(id, Type::empty_tvar());
-            ctx.env.mark_pattern_bind(id, inputs.clone());
+            ctx.env.mark_pattern_bind(id);
         });
         let guard = spec
             .guard

@@ -880,10 +880,10 @@ impl ByRef {
             ctx.deliver(self.id, tv, Notify::Roots)
         } else if ctx.event.init() || tv.tag().moved() {
             let holds = self.is_mut_cell(ctx)
-                && !ctx.event.born()
+                && !ctx.event.reborn()
                 && ctx.rt.store_get(&self.id).is_some_and(|(v, _)| !v.tag().is_bottom());
             if !holds {
-                if ctx.event.born() {
+                if ctx.event.reborn() {
                     let mut tv = tv;
                     if !tv.tag().moved() && ctx.rt.store_get(&self.id).is_some() {
                         tv.retag(tv.tag().moved_if(true));

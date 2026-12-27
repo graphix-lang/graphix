@@ -460,7 +460,10 @@ call's tuple is the entry clock alone.
 The completion guard sits on the CALL inside the snapshot select, not
 outside it: the select fires at entry carrying the call's resident,
 and only the call's own fired production is this invocation's answer.
-The guard's first update in a run is the issue, and the call is a
+The guard's first update in a run is the issue (within one run of a
+step, an arm of a step's select taken twice issues a call that already
+answered only once, while a call aborted by sleep before answering is
+issued again as a fresh call), and the call is a
 fresh frame (`SeqGuard`, `wake::FreshFrame`): for that update every
 input of the call that stands (its arguments, a function value and a
 `live` read included, its callee's captures, nested callees' included)
@@ -472,7 +475,9 @@ one holding no answer (`CachedArgsAsync::reborn`, `RpcCall::reborn`,
 `RpcCallQ::reborn`), so a previous run's answer is never this issue's;
 its `let`s take their initializers again (a `let mut` whose
 initializer is bottom resets to bottom at step birth), its selects forget their
-entry history, and what is bound inside it (a `catch` binder, a nested
+entry history and mark every arm and guard as owing a state-only rebirth
+(`View::Reborn`) so an arm or guard first reached after the issue starts
+its state afresh without firing its constants, and what is bound inside it (a `catch` binder, a nested
 seq's `pc`) reads stale, never re-raising a previous run's event. A fused call is its kernel run
 born, its interior memory cleared, over the same delivered inputs. What
 the callee captures from outside keeps its value. A bound callee whose
@@ -683,7 +688,9 @@ captures. A body's select holds no tracker, and a body's evaluation owes
 what it reads nothing (`wake::in_body`, `design/bind_driven_bodies.md`).
 
 - `per_arm`: each consumer's free refs, what it references minus what is
-  bound within it and minus pattern binds. Collected when the tracker is
+  bound within it (including this select's own pattern binds for its arms
+  and guards; pattern binds of an enclosing select are tracked as ordinary
+  inputs). Collected when the tracker is
   built (a machine's and a select's on their first update) and again at
   each deselect (`deselect`): compile-time refs cannot see through a
   lambda literal into an instantiated body, deselect-time refs can. After a consumer's
@@ -706,20 +713,27 @@ what it reads nothing (`wake::in_body`, `design/bind_driven_bodies.md`).
   injects nothing for it, and a bit from before it was learned stays.
   `deselect` moves the set into `per_arm`; a sleep that is no deselect
   (a machine's) keeps it.
-- `consumes`: per consumer, the inputs the pattern binds it reads are
-  facets of (`Env::pattern_inputs`). Reading a pattern bind consumes
-  those inputs' bits; the bind itself is never delivered.
+- `entry`: for a `CFlag::SeqStep` select, step-entry inputs (`#seqpc` and
+  `#seqs...`) are tracked per consumer (arms and guards alike) rather than
+  in shared `pending`: each consumer spends its own bit on its first
+  evaluation in the run, and rebirth clears all bits for the next run, so
+  an earlier arm cannot steal step-entry fires from a later arm or guard.
 - `pending`: the fires no evaluation has consumed, one bit per input, so
-  N fires conflate to one catch-up at the standing value. A select's
+  N fires conflate to one catch-up at the standing value (for `awaited`
+  inputs, the last genuinely-fired `Value` is saved alongside the bit so
+  an event on a stream that went bottom before `await` entry is still
+  delivered, and catch-up injections from `wake::inject` do not stamp
+  `fired_at` so `forget_before` drops pre-run replies). A select's
   `observe` records a cycle's fires of the tracked inputs before any
   routing, and again after a deselect; the machine records them once its
   steps ran, but for those an evaluated step reads (`observe_except`);
   `observe_late` records a late fire (`Event::late`) to a reader inside
   a consumer that does not run this cycle. `deliver` injects, for the
   step or arm body about to run, each pending input it reads as a FIRED
-  entry at the standing value, scoped to that evaluation (`restore`),
-  and clears the bits; an input that is bottom spends its bit and
-  injects nothing. The bits survive sleep.
+  entry at the standing value (or the saved value for an `await` step),
+  scoped to that evaluation (`restore`), and clears the bits; a
+  non-awaited input that is bottom spends its bit and injects nothing.
+  The bits survive sleep.
 - `carried`: the fires of a step's own `let`s, which belong to the entry
   of the first later step that reads them (`enter`).
 - `clock` (`ArmClock`): per consumer, the first cycle whose writes it
@@ -743,9 +757,11 @@ its bit, which the evaluation consumes when it ends (`TrackedFires::ran`).
 An input no tracker tracks is owed. A call a step issues is a fresh
 frame (`wake::FreshFrame`): a scope that owes everything that stands,
 but for an input a select inside it tracks, opened around the issue with
-each owed input of the call delivered FIRED (`wake::deliver_owed`). A body opens a scope that owes nothing
-(`wake::in_body`), so a callee bound inside an arm in a step's callee is
-delivered nothing.
+each owed input of the call delivered FIRED (`wake::deliver_owed`). A body
+entered off a birth opens a scope that owes nothing (`wake::in_body`), so
+a callee bound inside an arm in a step's callee entered after the step's
+birth is delivered nothing; one entered in the update of the step's birth
+(`ctx.event.born()`) stays in the enclosing fresh frame.
 
 ### 6.5 What sleep does for free
 

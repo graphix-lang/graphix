@@ -317,7 +317,7 @@ impl Apply for GXLambda {
         let first = mem::replace(&mut self.first_dispatch, false);
         // the formals' value channel seeds from a quiet arg production on
         // the first dispatch and after a wake
-        let root = if first || woke || ctx.event.born() {
+        let root = if first || woke || ctx.event.reborn() {
             QuietAtRoot::Stand
         } else {
             QuietAtRoot::Skip

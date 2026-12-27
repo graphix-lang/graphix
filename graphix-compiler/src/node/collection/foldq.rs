@@ -407,7 +407,7 @@ impl<C: MapCollection> Update for FoldQ<C> {
         let su = match su {
             Ok(su) => su,
             Err(tag) => {
-                if ctx.event.born() && !matches!(self.slots, FoldSlots::Empty) {
+                if ctx.event.reborn() && !matches!(self.slots, FoldSlots::Empty) {
                     let mut old = std::mem::replace(&mut self.slots, FoldSlots::Empty);
                     old.delete(ctx);
                     self.seen = SourceSeen::Absent;

@@ -690,7 +690,7 @@ impl Apply for QueueFn {
         }
         // a fire born with the queuefn is no credit
         let trigger_fired =
-            seam_tick(from[a::clock].update(ctx)).is_some() && !ctx.event.born();
+            seam_tick(from[a::clock].update(ctx)).is_some() && !ctx.event.reborn();
         if trigger_fired {
             let popped = self.state.lock().trigger(ctx.rt.cycle());
             release(ctx, popped);
@@ -701,7 +701,7 @@ impl Apply for QueueFn {
                 Some(v) if !f_tag.is_bottom() => self.out.set(TagValue::fired(v.clone())),
                 _ => self.out.ride(),
             }
-        } else if ctx.event.born() {
+        } else if ctx.event.reborn() {
             match &self.lambda {
                 Some(v) if !f_tag.is_bottom() => {
                     let tag = if f_tag.triggers() { Tag::FIRED } else { f_tag };
