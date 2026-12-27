@@ -685,7 +685,7 @@ impl Update for Catch {
         if let Some(abort) = &mut self.action {
             if let AbortRole::Machine { clock: Some((clock, owed)), .. } = &mut abort.role
                 && std::mem::take(owed)
-                && !ctx.event.born()
+                && !ctx.event.reborn()
             {
                 ctx.rt.set_var(*clock, Value::Bool(true));
             }

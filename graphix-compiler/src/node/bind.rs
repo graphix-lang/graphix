@@ -1142,7 +1142,7 @@ impl Update for Bind {
         // four forms in an arm entered later. probe:
         // design/review-2026-12-26/repro/x-sleep-wake-constant-on-seqq-runs-at-entry.gx
         // (x-sleep-wake-02)
-        let machine_birth = !self.ever_published
+        let machine_birth = (!self.ever_published || ctx.event.reborn())
             && !ctx.event.born()
             && matches!(self.node.view(), NodeView::Constant(_))
             && self.binds_lowered(ctx);

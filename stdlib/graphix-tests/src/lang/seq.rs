@@ -1962,3 +1962,40 @@ run!(
     prints("[[i64:14, i64:34], i64:2, i64:2, i64:70, i64:2]");
     FuseExpect::Jit
 );
+
+// `MapQ`, `FoldQ` (over a bottom-on-entry source) and `seqq` inside a late arm
+// of a step's callee reset their slot/credit state on `View::Reborn`.
+run!(
+    c_callsite_01_late_arm_mapq_foldq_and_seqq_reborn,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 48 => n + 1, _ => never() };
+    let go = select step { 2 => 1, 16 => 2, 30 => 3, _ => never() };
+    let stage1 = |n: i64| -> [i64, Error<`Miss(i64)>] once(select step {
+        s if (n == 1 && s == 6) || (n == 2 && s == 20) || (n == 3 && s == 34) => error(`Miss(n)),
+        _ => never()
+    });
+    let load_coll = |n: i64| -> (Array<i64>, i64) select stage1(n) {
+        error as e => {
+            let mut xs: Array<i64> = never();
+            xs <- e ~ [n, n + 1];
+            (array::map(xs, |x| count(x)), array::fold(xs, 0, |a, x| a + count(x)))
+        },
+        _ => ([], 0)
+    };
+    let load_seqq = |n: i64| -> i64 select stage1(n) {
+        error as e => seqq e {
+            let x = n * 10;
+            x + 1
+        },
+        _ => 0
+    };
+    let a = seq go { load_coll(go) };
+    let b = seq go { load_seqq(go) };
+    let mut ra = []; ra <- a ~ array::push(ra, a);
+    let mut rb = []; rb <- b ~ array::push(rb, b);
+    select step { 47 => (ra, rb), _ => never() }
+}"#,
+    prints("[[[[i64:1, i64:1], i64:2], [[i64:1, i64:1], i64:2], [[i64:1, i64:1], i64:2]], [i64:11, i64:21, i64:31]]");
+    FuseExpect::Jit
+);

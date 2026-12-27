@@ -587,7 +587,7 @@ impl<C: MapCollection> Update for MapQ<C> {
         ) {
             Ok(su) => su,
             Err(tag) => {
-                if ctx.event.born() && !matches!(self.slots, MapSlots::Empty) {
+                if ctx.event.reborn() && !matches!(self.slots, MapSlots::Empty) {
                     let mut old = std::mem::replace(&mut self.slots, MapSlots::Empty);
                     old.delete(ctx);
                     self.seen = SourceSeen::Absent;
