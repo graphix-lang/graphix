@@ -1627,79 +1627,104 @@ impl Solving {
             memo: &mut PinnedNodeMap<Option<Type>>,
             visiting: &mut SmallVec<[usize; 8]>,
         ) -> Option<Type> {
-            if t.is_tvar_free() {
-                return None;
-            }
-            ensure_sufficient(|| match t {
-                Type::TVar(tv) => {
-                    let b = tv.binding()?;
-                    let addr = tv.cell_addr();
-                    if visiting.contains(&addr) {
-                        return None;
-                    }
-                    if let Some(cached) = memo.get_id(addr) {
-                        return cached.clone();
-                    }
-                    visiting.push(addr);
-                    let out = resolve_bound_ty(&b, memo, visiting).unwrap_or(b);
-                    visiting.pop();
-                    memo.insert_id(addr, Some(out.clone()));
-                    Some(out)
+            fn go(
+                t: &Type,
+                memo: &mut PinnedNodeMap<Option<Type>>,
+                visiting: &mut SmallVec<[usize; 8]>,
+                hit_cycle: &mut bool,
+            ) -> Option<Type> {
+                if t.is_tvar_free() {
+                    return None;
                 }
-                Type::Set(ms) => {
-                    if let Some(cached) = memo.get_part(t) {
-                        return cached.clone();
+                ensure_sufficient(|| match t {
+                    Type::TVar(tv) => {
+                        let b = tv.binding()?;
+                        let addr = tv.cell_addr();
+                        if visiting.contains(&addr) {
+                            *hit_cycle = true;
+                            return None;
+                        }
+                        if let Some(cached) = memo.get_id(addr) {
+                            return cached.clone();
+                        }
+                        let mut sub_cycle = false;
+                        visiting.push(addr);
+                        let out = go(&b, memo, visiting, &mut sub_cycle).unwrap_or(b);
+                        visiting.pop();
+                        if sub_cycle {
+                            *hit_cycle = true;
+                        } else {
+                            memo.insert_id(addr, Some(out.clone()));
+                        }
+                        Some(out)
                     }
-                    let mut changed = false;
-                    let mut flat: SmallVec<[Type; 4]> = SmallVec::with_capacity(ms.len());
-                    let mut push_flat = |item: Type, changed: &mut bool| match item {
-                        Type::Set(ref inner) => {
-                            *changed = true;
-                            for x in inner.iter() {
-                                if !flat.iter().any(|p| strictly_identical(p, x)) {
-                                    flat.push(x.clone());
+                    Type::Set(ms) => {
+                        if let Some(cached) = memo.get_part(t) {
+                            return cached.clone();
+                        }
+                        let mut sub_cycle = false;
+                        let mut changed = false;
+                        let mut flat: SmallVec<[Type; 4]> =
+                            SmallVec::with_capacity(ms.len());
+                        let mut push_flat = |item: Type, changed: &mut bool| match item {
+                            Type::Set(ref inner) => {
+                                *changed = true;
+                                for x in inner.iter() {
+                                    if !flat.iter().any(|p| strictly_identical(p, x)) {
+                                        flat.push(x.clone());
+                                    }
                                 }
                             }
-                        }
-                        other => {
-                            if flat.iter().any(|p| strictly_identical(p, &other)) {
-                                *changed = true;
-                            } else {
-                                flat.push(other);
+                            other => {
+                                if flat.iter().any(|p| strictly_identical(p, &other)) {
+                                    *changed = true;
+                                } else {
+                                    flat.push(other);
+                                }
+                            }
+                        };
+                        for m in ms.iter() {
+                            match go(m, memo, visiting, &mut sub_cycle) {
+                                Some(nm) => {
+                                    changed = true;
+                                    push_flat(nm, &mut changed);
+                                }
+                                None => push_flat(m.clone(), &mut changed),
                             }
                         }
-                    };
-                    for m in ms.iter() {
-                        match resolve_bound_ty(m, memo, visiting) {
-                            Some(nm) => {
-                                changed = true;
-                                push_flat(nm, &mut changed);
-                            }
-                            None => push_flat(m.clone(), &mut changed),
+                        let out = if changed || flat.len() <= 1 {
+                            Some(match flat.len() {
+                                0 => Type::Bottom,
+                                1 => flat.pop().unwrap(),
+                                _ => Type::Set(TypSlice::from_iter(flat)),
+                            })
+                        } else {
+                            None
+                        };
+                        if sub_cycle {
+                            *hit_cycle = true;
+                        } else {
+                            memo.insert_part(t, out.clone());
                         }
+                        out
                     }
-                    let out = if changed || flat.len() <= 1 {
-                        Some(match flat.len() {
-                            0 => Type::Bottom,
-                            1 => flat.pop().unwrap(),
-                            _ => Type::Set(TypSlice::from_iter(flat)),
-                        })
-                    } else {
-                        None
-                    };
-                    memo.insert_part(t, out.clone());
-                    out
-                }
-                _ => {
-                    if let Some(cached) = memo.get_part(t) {
-                        return cached.clone();
+                    _ => {
+                        if let Some(cached) = memo.get_part(t) {
+                            return cached.clone();
+                        }
+                        let mut sub_cycle = false;
+                        let out = t
+                            .cow_children(&mut |c| go(c, memo, visiting, &mut sub_cycle));
+                        if sub_cycle {
+                            *hit_cycle = true;
+                        } else {
+                            memo.insert_part(t, out.clone());
+                        }
+                        out
                     }
-                    let out =
-                        t.cow_children(&mut |c| resolve_bound_ty(c, memo, visiting));
-                    memo.insert_part(t, out.clone());
-                    out
-                }
-            })
+                })
+            }
+            go(t, memo, visiting, &mut false)
         }
         let clear_and_bind = |m: &TVar, target: Type| {
             m.write_cell(|w| {

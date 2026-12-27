@@ -2042,3 +2042,52 @@ fn relate_sub_memoizes_shared_composite_dag() {
         assert_eq!(fixed(&a), "i64");
     });
 }
+
+#[test]
+fn trying_rolls_back_related_cache_after_mid_attempt_epoch_reset() {
+    use crate::TypSlice;
+    crate::typ::bounds::scoped(|| {
+        let (env, _) = typed(&[], "null");
+        let mut s = Solving::default();
+        let (_x, tx) = var("x");
+        let (_y, ty) = var("y");
+        let (other, _) = var("other");
+        let pair_a = Type::Tuple(TypSlice::from_iter([tx.clone(), tx.clone()]));
+        let pair_b =
+            Type::Tuple(TypSlice::from_iter([parsed(&env, "i64"), parsed(&env, "i64")]));
+        let pair_c = Type::Tuple(TypSlice::from_iter([ty.clone(), ty.clone()]));
+        let key_outer = (pair_a.part_key().unwrap(), pair_b.part_key().unwrap());
+        let key_inner = (pair_c.part_key().unwrap(), pair_b.part_key().unwrap());
+        // Simulate an active outer `relate_sub` with an outer `trying` that
+        // logged 2 entries, followed by an inner `trying` where `bind_epoch()`
+        // advances (clearing `related`/`related_log`), then logs 1 new key and
+        // fails: rollback must clear the inner key rather than keeping it.
+        s.relate_depth = 1;
+        s.related_epoch = crate::typ::tvar::bind_epoch();
+        let kept = s.trying(true, |s| -> anyhow::Result<()> {
+            s.related.insert(key_outer);
+            s.related_log.push(key_outer);
+            s.related_log.push(key_outer);
+            let inner_ok = s.trying(true, |s| -> anyhow::Result<()> {
+                other.bind(parsed(&env, "i64"));
+                s.related.clear();
+                s.related_log.clear();
+                s.related_epoch = crate::typ::tvar::bind_epoch();
+                s.related.insert(key_inner);
+                s.related_log.push(key_inner);
+                anyhow::bail!("rollback inner")
+            });
+            assert!(!inner_ok);
+            assert!(
+                !s.related.contains(&key_inner),
+                "inner rollback after epoch reset must evict inner key"
+            );
+            Ok(())
+        });
+        assert!(kept);
+        s.relate_depth = 0;
+        s.related.clear();
+        s.related_log.clear();
+        s.related_keep.clear();
+    });
+}

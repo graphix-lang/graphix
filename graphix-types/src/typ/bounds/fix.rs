@@ -994,7 +994,7 @@ impl Solving {
 
     /// Reverse index from an open cell `c` to every open cell `u` (from
     /// `cells_mark` onward) whose lower bounds contain `c` in a strictly
-    /// covariant position (excluding `Fn` parameters and `&mut` referents so
+    /// covariant data position (excluding `Fn` bodies and `&mut` referents so
     /// negative seeds do not feed back into their own handle cells).
     fn positive_lower_into(
         &self,

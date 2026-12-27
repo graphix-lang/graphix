@@ -645,8 +645,6 @@ fn below_upper<M: SubMode>(
             [one] => one.clone(),
             many => Type::Set(TypSlice::from_iter(many.iter().cloned())),
         };
-        let mut seen_defs = super::bounds::TypeSeen::new();
-        let mut seen_nodes = PinnedNodeSet::new();
         let res = (|| -> SubResult<bool> {
             for (i, u) in bounds.iter().enumerate() {
                 if matches!(u, Type::Bound(_)) {
@@ -655,6 +653,8 @@ fn below_upper<M: SubMode>(
                 if m.try_sub(|m| m.sub(env, u, &decided_sup))? {
                     return Ok(true);
                 }
+                let mut seen_defs = super::bounds::TypeSeen::new();
+                let mut seen_nodes = PinnedNodeSet::new();
                 if upper_overlaps_decided(
                     m,
                     env,
@@ -702,20 +702,52 @@ fn below_upper<M: SubMode>(
     m.below_union(env, sub, ms, sup)
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum AppBits {
+    Small(u64),
+    Large(Box<[u64]>),
+}
+
+impl AppBits {
+    fn new(len: usize) -> Self {
+        if len <= 64 {
+            Self::Small(0)
+        } else {
+            Self::Large(vec![0; len.div_ceil(64)].into_boxed_slice())
+        }
+    }
+
+    fn set(&mut self, i: usize) {
+        match self {
+            Self::Small(b) => *b |= 1u64 << i,
+            Self::Large(words) => words[i / 64] |= 1u64 << (i % 64),
+        }
+    }
+
+    fn get(&self, i: usize) -> bool {
+        match self {
+            Self::Small(b) => (*b & (1u64 << i)) != 0,
+            Self::Large(words) => (words[i / 64] & (1u64 << (i % 64))) != 0,
+        }
+    }
+}
+
 struct AppSearch<'e> {
     env: &'e Env,
-    seen_defs: LPooled<AHashSet<(TypeDefId, u64)>>,
-    seen_wide: super::bounds::TypeSeen,
-    seen_nodes: PinnedNodeSet,
+    active: LPooled<Vec<(TypeDefId, AppBits)>>,
+    known: LPooled<AHashMap<(TypeDefId, AppBits), bool>>,
+    seen_sets: PinnedNodeMap<bool>,
+    leaned_depth: usize,
 }
 
 impl<'e> AppSearch<'e> {
     fn new(env: &'e Env) -> Self {
         Self {
             env,
-            seen_defs: LPooled::take(),
-            seen_wide: super::bounds::TypeSeen::new(),
-            seen_nodes: PinnedNodeSet::new(),
+            active: LPooled::take(),
+            known: LPooled::take(),
+            seen_sets: PinnedNodeMap::new(),
+            leaned_depth: usize::MAX,
         }
     }
 
@@ -726,15 +758,18 @@ impl<'e> AppSearch<'e> {
             match t {
                 Type::App(..) => Ok(true),
                 Type::Set(ms) => {
-                    if !self.seen_nodes.visit_part(t) {
-                        return Ok(false);
+                    if let Some(&r) = self.seen_sets.get_part(t) {
+                        return Ok(r);
                     }
+                    let mut found = false;
                     for m in ms.iter() {
                         if self.type_has_app(m)? {
-                            return Ok(true);
+                            found = true;
+                            break;
                         }
                     }
-                    Ok(false)
+                    self.seen_sets.insert_part(t, found);
+                    Ok(found)
                 }
                 Type::Ref(tr) if self.env.trait_of_ref(tr).is_none() => {
                     let Some(d) = tr.resolve_peek(self.env) else { return Ok(false) };
@@ -742,52 +777,61 @@ impl<'e> AppSearch<'e> {
                     if params.len() != tr.params.len() {
                         return Ok(false);
                     }
-                    if params.len() <= 64 {
-                        let mut bits = 0u64;
-                        for (i, arg) in tr.params.iter().enumerate() {
-                            if self.type_has_app(arg)? {
-                                bits |= 1u64 << i;
-                            }
+                    let mut bits = AppBits::new(params.len());
+                    for (i, arg) in tr.params.iter().enumerate() {
+                        if self.type_has_app(arg)? {
+                            bits.set(i);
                         }
-                        self.def_has_app(&d, bits)
-                    } else {
-                        if !self.seen_wide.insert(t.clone()) {
-                            return Ok(false);
-                        }
-                        let Some(body) = t.lookup_ref_with(self.env, false)? else {
-                            return Ok(false);
-                        };
-                        self.type_has_app(&body)
                     }
+                    self.def_has_app(&d, bits)
                 }
                 _ => Ok(false),
             }
         })
     }
 
-    fn def_has_app(&mut self, d: &super::ResolvedRef, bits: u64) -> Result<bool> {
-        if !self.seen_defs.insert((d.def_key(), bits)) {
+    fn def_has_app(&mut self, d: &super::ResolvedRef, bits: AppBits) -> Result<bool> {
+        let key = (d.def_key(), bits);
+        if let Some(&r) = self.known.get(&key) {
+            return Ok(r);
+        }
+        if let Some(pos) = self.active.iter().position(|k| k == &key) {
+            self.leaned_depth = self.leaned_depth.min(pos);
             return Ok(false);
         }
-        self.body_has_app(d.typ(), d.params(), bits)
+        let my_depth = self.active.len();
+        let prev_leaned = std::mem::replace(&mut self.leaned_depth, usize::MAX);
+        self.active.push(key.clone());
+        let r = self.body_has_app(d.typ(), d.params(), &key.1)?;
+        self.active.pop();
+        if r {
+            self.known.insert(key, true);
+            self.leaned_depth = prev_leaned;
+        } else if self.leaned_depth >= my_depth {
+            self.known.insert(key, false);
+            self.leaned_depth = prev_leaned;
+        } else {
+            self.leaned_depth = prev_leaned.min(self.leaned_depth);
+        }
+        Ok(r)
     }
 
     fn body_has_app(
         &mut self,
         t: &Type,
         params: &[(ArcStr, Option<Type>)],
-        bits: u64,
+        bits: &AppBits,
     ) -> Result<bool> {
         ensure_sufficient(|| match &*decided(t) {
             Type::App(..) => Ok(true),
             Type::Param(name) => Ok(params
                 .iter()
                 .position(|(p, _)| p == name)
-                .is_some_and(|i| (bits & (1u64 << i)) != 0)),
+                .is_some_and(|i| bits.get(i))),
             Type::TVar(tv) => Ok(params
                 .iter()
                 .position(|(p, _)| p == &tv.name)
-                .is_some_and(|i| (bits & (1u64 << i)) != 0)),
+                .is_some_and(|i| bits.get(i))),
             Type::Set(ms) => {
                 for m in ms.iter() {
                     if self.body_has_app(m, params, bits)? {
@@ -802,19 +846,13 @@ impl<'e> AppSearch<'e> {
                 if p2.len() != tr.params.len() {
                     return Ok(false);
                 }
-                if p2.len() <= 64 {
-                    let mut child_bits = 0u64;
-                    for (i, arg) in tr.params.iter().enumerate() {
-                        if self.body_has_app(arg, params, bits)? {
-                            child_bits |= 1u64 << i;
-                        }
+                let mut child_bits = AppBits::new(p2.len());
+                for (i, arg) in tr.params.iter().enumerate() {
+                    if self.body_has_app(arg, params, bits)? {
+                        child_bits.set(i);
                     }
-                    self.def_has_app(&d2, child_bits)
-                } else if self.seen_defs.insert((d2.def_key(), u64::MAX)) {
-                    self.body_has_app(d2.typ(), p2, 0)
-                } else {
-                    Ok(false)
                 }
+                self.def_has_app(&d2, child_bits)
             }
             _ => Ok(false),
         })

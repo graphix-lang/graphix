@@ -1023,7 +1023,7 @@ pub struct Solving {
     /// with `Ok(())` during the current top-level `relate_sub`.
     related: LPooled<AHashSet<(NodeKey, NodeKey)>>,
     /// Undo log of `related` insertions made while `attempts > 0`.
-    related_log: Vec<(NodeKey, NodeKey)>,
+    related_log: LPooled<Vec<(NodeKey, NodeKey)>>,
     /// Pins types whose `NodeKey`s are in `related` so addresses cannot be
     /// reused while `related` is live.
     related_keep: LPooled<Vec<Type>>,
@@ -2815,6 +2815,7 @@ impl Solving {
         let (mark, held) = (self.added.len(), self.held.len());
         let (unfolded, twinned) = (self.unfolded.len(), self.twinned.len());
         let related_log_mark = self.related_log.len();
+        let related_epoch_mark = self.related_epoch;
         let (rigid_twinned, rigid_sinks_log) =
             (self.rigid_twinned.len(), self.rigid_sinks_log.len());
         let kept = self.kept.len();
@@ -2858,9 +2859,15 @@ impl Solving {
             self.kept.truncate(kept);
             self.held.truncate(held);
             self.unfolded.truncate(unfolded);
-            let rstart = related_log_mark.min(self.related_log.len());
-            for key in self.related_log.drain(rstart..).rev() {
-                self.related.remove(&key);
+            if self.related_epoch != related_epoch_mark {
+                self.related.clear();
+                self.related_log.clear();
+                self.related_keep.clear();
+            } else {
+                let rstart = related_log_mark.min(self.related_log.len());
+                for key in self.related_log.drain(rstart..).rev() {
+                    self.related.remove(&key);
+                }
             }
             self.cells.truncate(cells_mark);
             self.made_at.truncate(made_at_mark);
