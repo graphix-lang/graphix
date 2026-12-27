@@ -68,6 +68,8 @@ pub struct TrackedMap<K: Hash + Eq + Clone + Debug, V: Clone + Debug + SameValue
     base: Option<Map<K, V>>,
     /// Zero on the root map, unique non-zero id on each forked map.
     fork_id: u64,
+    /// Bumped whenever a fork carrying writes joins into this map.
+    join_gen: u64,
 }
 
 impl<K: Hash + Eq + Clone + Debug, V: Clone + Debug + SameValue> Default
@@ -82,7 +84,15 @@ impl<K: Hash + Eq + Clone + Debug, V: Clone + Debug + SameValue> From<Map<K, V>>
     for TrackedMap<K, V>
 {
     fn from(map: Map<K, V>) -> Self {
-        Self { map, touched: None, generation: 0, forked_at: 0, base: None, fork_id: 0 }
+        Self {
+            map,
+            touched: None,
+            generation: 0,
+            forked_at: 0,
+            base: None,
+            fork_id: 0,
+            join_gen: 0,
+        }
     }
 }
 
@@ -190,6 +200,11 @@ impl<K: Hash + Eq + Clone + Debug, V: Clone + Debug + SameValue> TrackedMap<K, V
         self.fork_id
     }
 
+    /// Monotonic count of fork joins that merged writes into this map.
+    pub fn join_generation(&self) -> u64 {
+        self.join_gen
+    }
+
     /// A copy that records what it writes.
     pub fn fork(&self) -> Self {
         Self {
@@ -199,16 +214,23 @@ impl<K: Hash + Eq + Clone + Debug, V: Clone + Debug + SameValue> TrackedMap<K, V
             forked_at: self.generation,
             base: Some(self.map.clone()),
             fork_id: NEXT_FORK_ID.fetch_add(1, Ordering::Relaxed),
+            join_gen: self.join_gen,
         }
     }
 
     /// Write back what `fork` wrote. A map written nowhere since the
     /// fork takes the fork's whole.
     pub fn join(&mut self, fork: Self) {
-        let Self { map, touched, generation, forked_at, base, fork_id: _ } = fork;
+        let Self { map, touched, generation, forked_at, base, fork_id: _, join_gen: _ } =
+            fork;
         if self.generation == forked_at {
+            let wrote = generation != forked_at
+                || touched.as_ref().is_some_and(|t| !t.is_empty());
             self.map = map;
             self.generation = generation;
+            if wrote {
+                self.join_gen = self.join_gen.wrapping_add(1);
+            }
             if let (Some(mine), Some(mut theirs)) = (&mut self.touched, touched) {
                 absorb(mine, &mut theirs)
             }
@@ -218,6 +240,7 @@ impl<K: Hash + Eq + Clone + Debug, V: Clone + Debug + SameValue> TrackedMap<K, V
             return;
         };
         self.generation += 1;
+        self.join_gen = self.join_gen.wrapping_add(1);
         let same = |a: Option<&V>, b: Option<&V>| match (a, b) {
             (None, None) => true,
             (Some(a), Some(b)) => a.same_value(b),
@@ -255,10 +278,16 @@ impl<K: Hash + Eq + Clone + Debug, V: Clone + Debug + SameValue> TrackedMap<K, V
         fork: Self,
         mut merge: impl FnMut(Option<&V>, Option<&V>) -> Option<V>,
     ) {
-        let Self { map, touched, generation, forked_at, base, fork_id: _ } = fork;
+        let Self { map, touched, generation, forked_at, base, fork_id: _, join_gen: _ } =
+            fork;
         if self.generation == forked_at {
+            let wrote = generation != forked_at
+                || touched.as_ref().is_some_and(|t| !t.is_empty());
             self.map = map;
             self.generation = generation;
+            if wrote {
+                self.join_gen = self.join_gen.wrapping_add(1);
+            }
             if let (Some(mine), Some(mut theirs)) = (&mut self.touched, touched) {
                 absorb(mine, &mut theirs)
             }
@@ -268,6 +297,7 @@ impl<K: Hash + Eq + Clone + Debug, V: Clone + Debug + SameValue> TrackedMap<K, V
             return;
         };
         self.generation += 1;
+        self.join_gen = self.join_gen.wrapping_add(1);
         let same = |a: Option<&V>, b: Option<&V>| match (a, b) {
             (None, None) => true,
             (Some(a), Some(b)) => a.same_value(b),

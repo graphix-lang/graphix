@@ -826,7 +826,113 @@ run!(
     }
 }"#,
     prints(
-        r#"[[[i64:7, [i64:10]], [i64:27, [i64:30]]], [[i64:5, [i64:0]], [i64:11, [i64:10]], [i64:25, [i64:30]]], [[i64:7, i64:10], [i64:25, i64:30], [i64:27, i64:30]], [i64:20], [i64:30], [[i64:5, i64:11], [i64:25, i64:31]], [[i64:7, [i64:10]], [i64:25, [i64:30]], [i64:27, [i64:30]]], [[i64:25, [i64:99]]], [[i64:7, [i64:10]], [i64:25, [i64:30]], [i64:27, [i64:30]]]]"#
+        r#"[[[i64:7, [i64:10]], [i64:27, [i64:30]]], [[i64:5, [i64:0]], [i64:11, [i64:20]], [i64:25, [i64:30]]], [[i64:7, i64:10], [i64:25, i64:30], [i64:27, i64:30]], [i64:20], [i64:30], [[i64:5, i64:11], [i64:25, i64:31]], [[i64:7, [i64:10]], [i64:25, [i64:30]]], [[i64:25, [i64:99]]], [[i64:7, [i64:10]], [i64:25, [i64:30]], [i64:27, [i64:30]]]]"#
+    )
+);
+
+// Zero-arg and nested constant-arg lambdas with local `&v` follow each `on`
+// event without leaking between events (and stay live when escaped); nested
+// lambdas capturing an outer parameter stay live on escape and follow `live`
+// calls in-block; untaken `select` arms are never evaluated eagerly.
+run!(
+    rev1227_32_on_callback_nested_event_and_untaken_arm,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 30 => n + 1, _ => never() };
+    let mut v = 10;
+    v <- select step { 7 => 20, 14 => 30, _ => never() };
+    let mut other = 100;
+    other <- select step { 7 => 200, _ => never() };
+    let k = select step { 3 => 1, 10 => 2, 18 => 3, _ => never() };
+    let tick = select step { 5 => 1, 12 => 2, _ => never() };
+    let mut b_zero = 0;
+    on k {
+        let f = || {
+            let q = &v;
+            *q
+        };
+        b_zero <- f()
+    };
+    let mut log_zero = [];
+    log_zero <- b_zero ~ array::push(log_zero, b_zero);
+    let mut cb_zero: [fn() -> i64, null] = null;
+    on k {
+        cb_zero <- || {
+            let q = &v;
+            *q
+        }
+    };
+    let live_zero = (cb_zero$)();
+    let mut out_const = 0;
+    on k {
+        let f = |p: &i64| {
+            let g = |x: i64| {
+                let p = &other;
+                *p + x
+            };
+            g(1)
+        };
+        out_const <- f(&v)
+    };
+    let mut log_const = [];
+    log_const <- out_const ~ array::push(log_const, out_const);
+    let mut cb_nested: [fn(i64) -> i64, null] = null;
+    on k {
+        let f = |p: &i64| |x: i64| *p + x;
+        cb_nested <- f(&v)
+    };
+    let esc_nested = select cb_nested {
+        null as _ => never(),
+        g => g(tick)
+    };
+    let mut log_esc = [];
+    log_esc <- tick ~ array::push(log_esc, esc_nested);
+    let mut out_live_tick = 0;
+    on k {
+        let f = |p: &i64| {
+            let g = |x: i64| *p + x;
+            g(live(tick))
+        };
+        out_live_tick <- f(&v)
+    };
+    let mut log_live_tick = [];
+    log_live_tick <- out_live_tick ~ array::push(log_live_tick, out_live_tick);
+    let arr = [1, 2];
+    let mut idx = 0;
+    idx <- select step { 2 => 99, _ => never() };
+    let mut ok = true;
+    ok <- select step { 2 => false, _ => never() };
+    let rows = [{ ok, r: &arr[idx] }];
+    let mut out_guard = [];
+    on k {
+        out_guard <- array::map(rows, |p| select p.ok {
+            true => *(p.r),
+            false => -1
+        })
+    };
+    let mut cb_guard: [fn({ ok: bool, r: &i64 }) -> i64, null] = null;
+    on k {
+        cb_guard <- |p: { ok: bool, r: &i64 }| select p.ok {
+            true => *(p.r),
+            false => -1
+        }
+    };
+    let esc_guard = (cb_guard$)({ ok, r: &arr[idx] });
+    select step {
+        25 => (
+            log_zero,
+            live_zero,
+            log_const,
+            log_esc,
+            log_live_tick,
+            out_guard,
+            esc_guard
+        ),
+        _ => never()
+    }
+}"#,
+    prints(
+        r#"[[i64:0, i64:10, i64:20, i64:30], i64:30, [i64:0, i64:101, i64:201, i64:201], [i64:11, i64:22], [i64:0, i64:11, i64:22], [i64:-1], i64:-1]"#
     )
 );
 
@@ -1038,17 +1144,26 @@ async fn on_callback_program_image_round_trips(mode: Mode) -> anyhow::Result<()>
     let m = on ev { array::map([one], |r| *r) };
     let t = on ev { Collection::map([one], |r| *r) };
     let fld = on ev { (h.typed)(|r| *r, one) };
+    let mut zero_ev = 0;
+    on ev {
+        let f = || {
+            let q = &cell;
+            *q
+        };
+        zero_ev <- f()
+    };
     let cm = count(m);
     let ct = count(t);
     let cfld = count(fld);
+    let cz = count(zero_ev);
     let mut at12 = never();
     at12 <- select step {
-        s@ 12 => (s ~! m, s ~! t, s ~! fld, s ~! cm, s ~! ct, s ~! cfld),
+        s@ 12 => (s ~! m, s ~! t, s ~! fld, s ~! zero_ev, s ~! cm, s ~! ct, s ~! cfld, s ~! cz),
         _ => never()
     };
     let mut at20 = never();
     at20 <- select step {
-        s@ 20 => (s ~! m, s ~! t, s ~! fld, s ~! cm, s ~! ct, s ~! cfld, s ~! log_s),
+        s@ 20 => (s ~! m, s ~! t, s ~! fld, s ~! zero_ev, s ~! cm, s ~! ct, s ~! cfld, s ~! cz, s ~! log_s),
         _ => never()
     };
     (at12, at20)
@@ -1090,8 +1205,8 @@ async fn on_callback_program_image_round_trips(mode: Mode) -> anyhow::Result<()>
     assert_eq!(
         warm_vals.last().map(String::as_str),
         Some(
-            "[[[i64:10], [i64:10], i64:10, i64:1, i64:1, i64:1], \
-             [[i64:30], [i64:30], i64:30, i64:2, i64:2, i64:2, [i64:120, i64:230]]]"
+            "[[[i64:10], [i64:10], i64:10, i64:10, i64:1, i64:1, i64:1, i64:2], \
+             [[i64:30], [i64:30], i64:30, i64:30, i64:2, i64:2, i64:2, i64:3, [i64:120, i64:230]]]"
         )
     );
     Ok(())

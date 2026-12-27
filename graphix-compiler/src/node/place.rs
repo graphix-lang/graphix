@@ -1144,6 +1144,51 @@ impl Update for ByRef {
     }
 }
 
+/// Clock source for a `Deref` inside a lambda invoked within its defining `on`
+/// block: either the lambda's own call clock (for parameter-dependent derefs)
+/// or the defining `on` block's latched event pulse (for parameter-independent
+/// local derefs).
+#[derive(Debug, Clone, Copy)]
+enum OnClock {
+    Call(BindId),
+    Event(BindId),
+}
+
+impl OnClock {
+    fn id(self) -> BindId {
+        match self {
+            Self::Call(id) | Self::Event(id) => id,
+        }
+    }
+
+    fn encode(clock: Option<Self>, buf: &mut impl BufMut) -> Result<(), PackError> {
+        match clock {
+            None => buf.put_u8(0),
+            Some(Self::Call(id)) => {
+                buf.put_u8(1);
+                id.encode(buf)?;
+            }
+            Some(Self::Event(id)) => {
+                buf.put_u8(2);
+                id.encode(buf)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn decode(buf: &mut impl Buf) -> Result<Option<Self>, PackError> {
+        if !buf.has_remaining() {
+            return Err(PackError::BufferShort);
+        }
+        match buf.get_u8() {
+            0 => Ok(None),
+            1 => Ok(Some(Self::Call(BindId::decode(buf)?))),
+            2 => Ok(Some(Self::Event(BindId::decode(buf)?))),
+            _ => Err(PackError::UnknownTag),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Deref {
     pub(crate) spec: Arc<Expr>,
@@ -1157,10 +1202,10 @@ pub struct Deref {
     /// nested block or a call after it in its statement makes it).
     read: ReadStamp,
     /// When `Some`, this deref sits inside a lambda invoked within its
-    /// defining `on` block: it subscribes to the lambda's call clock rather
-    /// than its referent, sampling the target on call events and riding its
-    /// last value between them.
-    on_clock: Option<BindId>,
+    /// defining `on` block: it subscribes to its clock binding rather than its
+    /// referent, sampling the target on clock events and riding its last value
+    /// between them.
+    on_clock: Option<OnClock>,
 }
 
 /// A reference's target as a `Deref` reads it: the reference's own
@@ -1206,7 +1251,7 @@ impl Deref {
         top_id: ExprId,
         addr: Option<Addr>,
         read: ReadStamp,
-        on_clock: Option<BindId>,
+        on_clock: Option<OnClock>,
     ) -> Node {
         let resident = TagValue::phantom();
         Node::new(Self { spec, typ, child, top_id, resident, addr, read, on_clock })
@@ -1220,10 +1265,10 @@ impl Deref {
         let typ = Type::decode(buf)?;
         let child = decode_node(ctx, buf)?;
         let top_id = ExprId::decode(buf)?;
-        let on_clock = Option::<BindId>::decode(buf)?;
-        if let Some(clock_id) = on_clock {
+        let on_clock = OnClock::decode(buf)?;
+        if let Some(clock) = on_clock {
             let reader = ctx.late_reader(top_id);
-            ctx.ref_reader(clock_id, reader);
+            ctx.ref_reader(clock.id(), reader);
         }
         Ok(Self::with(spec, typ, child, top_id, None, ReadStamp::default(), on_clock))
     }
@@ -1237,15 +1282,20 @@ impl Deref {
         expr: &Expr,
     ) -> Result<Node> {
         let child = compile(ctx, flags, expr.clone(), scope, top_id)?;
-        let on_clock = spec
-            .dec
-            .as_ref()
-            .is_some_and(|d| d.attrs.iter().any(|a| a.name == expr::seq::ON_DEREF))
-            .then(|| scope.dynamic.on_call())
-            .flatten();
-        if let Some(clock_id) = on_clock {
+        let on_clock = spec.dec.as_ref().and_then(|d| {
+            d.attrs.iter().find_map(|a| {
+                if a.name == expr::seq::ON_DEREF {
+                    scope.dynamic.on_call().map(OnClock::Call)
+                } else if a.name == expr::seq::ON_EVENT_DEREF {
+                    scope.dynamic.on_event().map(OnClock::Event)
+                } else {
+                    None
+                }
+            })
+        });
+        if let Some(clock) = on_clock {
             let reader = ctx.late_reader(top_id);
-            ctx.record_reader(clock_id, reader);
+            ctx.record_reader(clock.id(), reader);
         }
         let typ = Type::empty_tvar();
         Ok(Self::with(spec, typ, child, top_id, None, ReadStamp::default(), on_clock))
@@ -1332,18 +1382,49 @@ impl Deref {
     fn update_on_clock(
         &mut self,
         ctx: &mut ExecCtx<'_>,
-        clock_id: BindId,
+        clock: OnClock,
         cell: BindId,
         addr: Tag,
     ) -> &TagValue {
-        let clock_fired = match read_var_by(ctx, &clock_id, self.top_id, None) {
-            Some(VarRead::Late(tv)) => tv.tag().is_fired(),
-            Some(VarRead::Delivered(tv)) => {
-                delivered_view(ctx.event, tv).tag().is_fired()
+        let trigger_tag = match clock {
+            OnClock::Call(clock_id) => {
+                let clock_tag = match read_var_by(ctx, &clock_id, self.top_id, None) {
+                    Some(VarRead::Late(tv)) if tv.tag().is_fired() => Some(tv.tag()),
+                    Some(VarRead::Delivered(tv)) => {
+                        let t = delivered_view(ctx.event, tv).tag();
+                        t.is_fired().then_some(t)
+                    }
+                    Some(VarRead::Standing(..)) | Some(VarRead::Late(_)) | None => None,
+                };
+                match (addr.triggers().then_some(addr), clock_tag) {
+                    (Some(a), Some(c)) => Some(a.join(c)),
+                    (Some(t), None) | (None, Some(t)) => Some(t),
+                    (None, None) => None,
+                }
             }
-            Some(VarRead::Standing(..)) | None => false,
+            OnClock::Event(event_id) => {
+                let read = read_var_by(ctx, &event_id, self.top_id, None);
+                let fired_tag = match &read {
+                    Some(VarRead::Late(tv)) if tv.tag().is_fired() => Some(tv.tag()),
+                    Some(VarRead::Delivered(tv)) => {
+                        let t = delivered_view(ctx.event, tv).tag();
+                        t.is_fired().then_some(t)
+                    }
+                    Some(VarRead::Standing(..)) | Some(VarRead::Late(_)) | None => None,
+                };
+                let present = fired_tag.is_some()
+                    || matches!(
+                        read,
+                        Some(VarRead::Standing((tv, _))) if !tv.tag().is_bottom()
+                    );
+                if !present {
+                    self.addr = None;
+                    return self.resident.set_bottom_as(Tag::STALE_BOTTOM);
+                }
+                fired_tag
+            }
         };
-        let trigger = addr.triggers() || clock_fired;
+        let trigger = trigger_tag.is_some();
         if !trigger && self.addr.is_some() && !addr.moved() {
             return self.resident.ride();
         }
@@ -1384,10 +1465,9 @@ impl Deref {
                         Some(c)
                     }
                     Err(e) => {
-                        let btag = if trigger {
-                            Tag::FRESH_BOTTOM
-                        } else {
-                            Tag::STALE_BOTTOM.moved_if(addr.moved())
+                        let btag = match trigger_tag {
+                            Some(t) => Tag::STALE_BOTTOM.join(t),
+                            None => Tag::STALE_BOTTOM.moved_if(addr.moved()),
                         };
                         if trigger || addr.moved() || moved != Moved::No {
                             let site = super::error::diagnostic_site(&self.spec);
@@ -1403,18 +1483,17 @@ impl Deref {
         };
         match res {
             Some(tv) if !tv.tag().is_bottom() => {
-                let tag = if trigger || ctx.event.view == super::View::Birth {
-                    Tag::FIRED
-                } else {
-                    Tag::STALE.moved_if(addr.moved())
+                let tag = match trigger_tag {
+                    Some(t) => t,
+                    None if ctx.event.view == super::View::Birth => tv.tag(),
+                    None => Tag::STALE.moved_if(addr.moved()),
                 };
                 self.resident.set(TagValue::tagged(tv.value_cloned(), tag))
             }
             _ => {
-                let btag = if trigger {
-                    Tag::FRESH_BOTTOM
-                } else {
-                    Tag::STALE_BOTTOM.moved_if(addr.moved())
+                let btag = match trigger_tag {
+                    Some(t) => Tag::STALE_BOTTOM.join(t),
+                    None => Tag::STALE_BOTTOM.moved_if(addr.moved()),
                 };
                 self.resident.set_bottom_as(btag)
             }
@@ -1440,7 +1519,7 @@ impl Update for Deref {
         self.typ.encode(buf)?;
         self.child.image_encode(buf)?;
         self.top_id.encode(buf)?;
-        self.on_clock.encode(buf)
+        OnClock::encode(self.on_clock, buf)
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
@@ -1457,8 +1536,8 @@ impl Update for Deref {
             self.release(ctx);
             return self.resident.set_bottom_as(addr);
         };
-        if let Some(clock_id) = self.on_clock {
-            return self.update_on_clock(ctx, clock_id, cell, addr);
+        if let Some(clock) = self.on_clock {
+            return self.update_on_clock(ctx, clock, cell, addr);
         }
         let (id, moved) = self.address(ctx, cell);
         // a target the arm around it learns only now may owe a fire
@@ -1532,9 +1611,9 @@ impl Update for Deref {
 
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.release(ctx);
-        if let Some(clock_id) = self.on_clock {
+        if let Some(clock) = self.on_clock {
             let reader = ctx.late_reader(self.top_id);
-            ctx.unref_reader(clock_id, reader);
+            ctx.unref_reader(clock.id(), reader);
         }
         self.child.delete(ctx);
     }
@@ -1553,8 +1632,8 @@ impl Update for Deref {
 
     fn refs(&self, refs: &mut Refs) {
         self.child.refs(refs);
-        if let Some(clock_id) = self.on_clock {
-            refs.read(clock_id);
+        if let Some(clock) = self.on_clock {
+            refs.read(clock.id());
         } else if let Some(a) = &self.addr {
             refs.read(a.id);
             if a.watch_cell {

@@ -73,10 +73,14 @@ fn record_absent_bind(id: BindId) {
     MAX_ABSENT_BIND.fetch_max(id.inner(), Ordering::AcqRel);
 }
 
-fn root_varies_epoch(ctx: &CompileCtx) -> u64 {
+fn root_varies_epoch(
+    ctx: &CompileCtx,
+    bind_reads: &TrackedMap<BindId, BindReads>,
+) -> u64 {
     let e = BIND_READS_EPOCH
         .load(Ordering::Acquire)
         .wrapping_add(ctx.static_callees.generation())
+        .wrapping_add(bind_reads.join_generation())
         & !FORK_EPOCH_BIT;
     if e == 0 { 1 } else { e }
 }
@@ -327,7 +331,7 @@ fn var_varies(
     bind_reads: &TrackedMap<BindId, BindReads>,
     ctx: &CompileCtx,
 ) -> bool {
-    let root_epoch = root_varies_epoch(ctx);
+    let root_epoch = root_varies_epoch(ctx, bind_reads);
     let fork_stamp = fork_varies_stamp(bind_reads.fork_id(), root_epoch);
     if let Some(deps) = bind_reads.get(&id)
         && let Some(v) = varies_hit(deps, root_epoch, fork_stamp)
@@ -376,7 +380,7 @@ fn cache_bind_varies(ids: &[BindId], ctx: &CompileCtx) {
         return;
     }
     let mut map = ctx.bind_reads.lock();
-    let root_epoch = root_varies_epoch(ctx);
+    let root_epoch = root_varies_epoch(ctx, &map);
     let fork_id = map.fork_id();
     let fork_stamp = fork_varies_stamp(fork_id, root_epoch);
     let stamp = if fork_id == 0 {
@@ -1005,5 +1009,45 @@ mod test {
         }
         assert!(var_varies(r1, &forked.bind_reads.lock(), &forked));
         assert!(!var_varies(r1, &ctx.bind_reads.lock(), ctx));
+
+        // 5. Fork-join interleaving: fork bumps epoch while mutating `j0`, root
+        // caches `j1: false` at the post-bump epoch before join, then join merges
+        // `j0` into root and must invalidate root's cached `j1: false`.
+        let j0 = BindId::new();
+        let j1 = BindId::new();
+        fresh.clear();
+        touched.clear();
+        {
+            let mut map = ctx.bind_reads.lock();
+            merge_bind_reads(
+                &mut map,
+                j1,
+                BindReads { ids: Box::new([j0]), ..BindReads::default() },
+                &mut fresh,
+                &mut touched,
+            );
+        }
+        cache_bind_varies(&touched, ctx);
+        assert!(!var_varies(j1, &ctx.bind_reads.lock(), ctx));
+
+        let branch = ctx.fork();
+        fresh.clear();
+        touched.clear();
+        {
+            let mut bmap = branch.bind_reads.lock();
+            merge_bind_reads(
+                &mut bmap,
+                j0,
+                BindReads { refs: true, ..BindReads::default() },
+                &mut fresh,
+                &mut touched,
+            );
+        }
+        // Root caches `j1: false` at the epoch `branch` just bumped, before join.
+        cache_bind_varies(&[j1], ctx);
+        assert!(!var_varies(j1, &ctx.bind_reads.lock(), ctx));
+
+        ctx.join(branch);
+        assert!(var_varies(j1, &ctx.bind_reads.lock(), ctx));
     }
 }

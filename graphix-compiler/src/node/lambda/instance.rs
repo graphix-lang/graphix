@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     Apply, ApplyView, BindId, BindMode, CFlag, CompileCtx, ExecCtx, LambdaId,
-    LambdaInstanceId, Node, NodeView, Refs, Scope, TagValue, TypArc, dbgenv,
+    LambdaInstanceId, Node, NodeView, Refs, Scope, Tag, TagValue, TypArc, dbgenv,
     env::Lexical,
     explain::{Because, Explain},
     expr::{self, Arg, Expr, ExprId, Origin},
@@ -24,6 +24,7 @@ use crate::{
     },
     profile::{self, Phase},
     prune::BoundaryRef,
+    scope::OnScope,
     typ::{FnArgType, FnType, Type, bounds, tvar::current_level},
     wrap,
 };
@@ -106,10 +107,10 @@ pub struct GXLambda {
     on_call: Option<BindId>,
 }
 
-/// Whether `e` contains an `ON_DEREF`-marked deref belonging to this lambda
-/// body (without descending into nested lambdas, `seq`/`on` blocks, modules,
-/// or `live` escapes).
-fn has_on_deref(e: &Expr) -> bool {
+/// `(has_call, has_event)` for `ON_DEREF` / `ON_EVENT_DEREF` derefs belonging
+/// directly to this lambda body (without descending into nested lambdas,
+/// `seq`/`on` blocks, modules, or `live` escapes).
+fn body_on_deref_kinds(e: &Expr) -> (bool, bool) {
     crate::stack::ensure_sufficient(|| {
         if matches!(
             e.kind,
@@ -118,18 +119,24 @@ fn has_on_deref(e: &Expr) -> bool {
                 | expr::ExprKind::Module { .. }
                 | expr::ExprKind::Live(_)
         ) {
-            return false;
+            return (false, false);
         }
+        let mut call = false;
+        let mut event = false;
         if matches!(e.kind, expr::ExprKind::Deref(_))
-            && e.dec
-                .as_ref()
-                .is_some_and(|d| d.attrs.iter().any(|a| a.name == expr::seq::ON_DEREF))
+            && let Some(d) = &e.dec
         {
-            return true;
+            for a in d.attrs.iter() {
+                call |= a.name == expr::seq::ON_DEREF;
+                event |= a.name == expr::seq::ON_EVENT_DEREF;
+            }
         }
-        let mut found = false;
-        e.for_each_child(&mut |c| found = found || has_on_deref(c));
-        found
+        e.for_each_child(&mut |c| {
+            let (cc, ce) = body_on_deref_kinds(c);
+            call |= cc;
+            event |= ce;
+        });
+        (call, event)
     })
 }
 
@@ -355,17 +362,26 @@ impl Apply for GXLambda {
         } else {
             QuietAtRoot::Skip
         };
-        let mut any_fired = false;
+        let mut call_tag: Option<Tag> = None;
         for (arg, pat) in from.iter_mut().zip(&self.args) {
             let tv = arg.update(ctx);
-            any_fired |= tv.is_fired();
+            if tv.is_fired() {
+                let t = tv.tag();
+                call_tag = Some(match call_tag {
+                    Some(prev) => prev.join(t),
+                    None => t,
+                });
+            }
             publish_production(ctx, Feeds::Pattern(pat), tv, root);
         }
-        if let Some(clock_id) = self.on_call
-            && (any_fired
-                || (self.args.is_empty() && (first || woke || ctx.event.reborn())))
-        {
-            ctx.publish(clock_id, TagValue::fired(Value::Null));
+        if let Some(clock_id) = self.on_call {
+            let tag = call_tag.or_else(|| {
+                (self.args.is_empty() && (first || woke || ctx.event.reborn()))
+                    .then_some(Tag::FIRED)
+            });
+            if let Some(tag) = tag {
+                ctx.publish(clock_id, TagValue::tagged(Value::Null, tag));
+            }
         }
         // an interrupted dispatch is not a bottom: it rides its last result
         if ctx.control.interrupted() {
@@ -604,15 +620,24 @@ impl GXLambda {
             _ => written_tvars(&typ, None),
         };
         let own = typ.clone();
-        let on_latched = !matches!(typing, Typing::Definition)
-            && ctx
-                .lambda_defs
-                .get(&id)
-                .and_then(|v| v.downcast_ref::<LambdaDef>())
-                .and_then(|d| d.scope.dynamic.on_scope())
-                .is_some_and(|os| scope.dynamic.has_on_scope(os));
-        let on_call = (on_latched && has_on_deref(&body)).then(BindId::new);
-        let body_scope = scope.with_on_call(on_call);
+        let def_on = (!matches!(typing, Typing::Definition))
+            .then(|| {
+                ctx.lambda_defs
+                    .get(&id)
+                    .and_then(|v| v.downcast_ref::<LambdaDef>())
+                    .and_then(|d| d.scope.dynamic.on_scope())
+                    .filter(|os| scope.dynamic.has_on_scope(os))
+                    .cloned()
+            })
+            .flatten();
+        let (has_call, has_event) = match &def_on {
+            Some(_) => body_on_deref_kinds(&body),
+            None => (false, false),
+        };
+        let on_call = has_call.then(BindId::new);
+        let on_event =
+            has_event.then(|| def_on.as_ref().and_then(OnScope::clock)).flatten();
+        let body_scope = scope.with_on_clocks(on_call, on_event);
         let build = |ctx: &mut CompileCtx, _argpats: &[StructPatternNode]| {
             let outer = ctx.body.as_mut().map(|b| {
                 let around = &b.around;

@@ -276,7 +276,7 @@ fn count_attr(e: &Expr, name: &str) -> usize {
 }
 
 #[test]
-fn on_block_and_lambda_derefs_mark_and_hoist_uniformly() {
+fn on_block_and_lambda_derefs_mark_uniformly_in_place() {
     let mut env = Env::default();
     let root = ModPath::root();
     let ori = Arc::new(Origin::default());
@@ -288,8 +288,10 @@ fn on_block_and_lambda_derefs_mark_and_hoist_uniformly() {
         let l = crate::expr::seq::desugar(&e, &env, &root)
             .unwrap_or_else(|e| panic!("{src}: {e:#}"));
         let clock = format_compact!("{CLOCK}{}", e.id.inner());
+        let pulse = format_compact!("{PULSE}{}", e.id.inner());
         let text = crate::format_with_flags(PrintFlag::Lowered, || l.to_string())
-            .replace(clock.as_str(), CLOCK);
+            .replace(clock.as_str(), CLOCK)
+            .replace(pulse.as_str(), PULSE);
         (l, text)
     };
 
@@ -302,42 +304,47 @@ fn on_block_and_lambda_derefs_mark_and_hoist_uniformly() {
         "on k { saved <- label(#f: |f| *f, r) }",
         "on k { saved <- (h.typed)(|f| *f, r) }",
         "on k { cb <- |f| *f }",
-        "on k { a <- array::fold([1], 0, |acc, _| { let q = r; acc + *q }) }",
     ] {
         let (l, text) = desugar_in(src);
         assert!(has_attr(&l, &ON_BLOCK), "{src}: missing ON_BLOCK");
         assert_eq!(count_attr(&l, &ON_DEREF), 1, "{src}: expected 1 ON_DEREF");
-        assert!(!text.contains("#on-block") && !text.contains("#on-deref"), "{text}");
+        assert_eq!(
+            count_attr(&l, &ON_EVENT_DEREF),
+            0,
+            "{src}: unexpected ON_EVENT_DEREF"
+        );
+        assert_eq!(count_attr(&l, &ON_CLOCK), 0, "{src}: unexpected ON_CLOCK");
+        assert!(
+            !text.contains("#on-block")
+                && !text.contains("#on-clock")
+                && !text.contains("#on-deref")
+                && !text.contains("#on-event-deref"),
+            "{text}"
+        );
         assert!(!text.contains("#onk ~! *"), "{src}: {text}");
     }
 
-    // Pure parameter derefs inside a select arm, guard, or nested lambda hoist
-    // to `#ondp<lam>_<n>` at the top of the parameter's lambda.
-    let (l, text) = desugar_in(
-        "on k { array::map([r], |p| select live(show) { true => *p, false => 0 }) }",
-    );
-    assert_eq!(count_attr(&l, &ON_DEREF), 1);
-    assert!(
-        text.contains("let #ondp0_0 = *p; select show { true => #ondp0_0, false => 0 }"),
-        "{text}"
-    );
-
-    let (l, text) = desugar_in("on k { let f = |p| { let g = |x| *p + x; g(1) }; f(r) }");
-    assert_eq!(count_attr(&l, &ON_DEREF), 1);
-    assert!(text.contains("let #ondp0_0 = *p;"), "{text}");
-    assert!(text.contains("let g = |x| #ondp0_0 + x"), "{text}");
-
-    // Struct/tuple projections of a parameter hoist too; chained `**p` hoists both.
-    let (l, text) = desugar_in(
-        "on k { array::map([r], |p| select live(show) { true => **(p.a), false => 0 }) }",
-    );
-    assert_eq!(count_attr(&l, &ON_DEREF), 2);
-    assert!(text.contains("let #ondp0_0 = *(p.a); let #ondp0_1 = *#ondp0_0;"), "{text}");
-
-    // Pattern-bound, shadowed, and fallible derefs stay in place with ON_DEREF (not hoisted).
+    // Parameter-independent local-alias derefs (`let q = &v; *q`, `let q = r; *q`)
+    // receive ON_EVENT_DEREF and emit the `#onh = #onk ~! null` pulse marked ON_CLOCK.
     for src in [
+        "on k { a <- array::fold([1], 0, |acc, _| { let q = r; acc + *q }) }",
+        "on k { let f = || { let q = &r; *q }; f() }",
+        "on k { let f = |p| { let g = |x| { let p = &r; *p + x }; g(1) }; f(r) }",
+    ] {
+        let (l, text) = desugar_in(src);
+        assert_eq!(count_attr(&l, &ON_DEREF), 0, "{src}: {text}");
+        assert_eq!(count_attr(&l, &ON_EVENT_DEREF), 1, "{src}: {text}");
+        assert_eq!(count_attr(&l, &ON_CLOCK), 1, "{src}: {text}");
+        assert!(text.contains("let #onh = #onk ~! null;"), "{src}: {text}");
+    }
+
+    // Parameter derefs inside select arms or nested lambdas stay in place (never
+    // hoisted, so untaken arms do not run and escaping nested closures stay live).
+    for src in [
+        "on k { array::map([r], |p| select live(show) { true => *p, false => 0 }) }",
+        "on k { array::map([r], |p| select p.ok { true => *(p.r), false => -1 }) }",
+        "on k { let f = |p| |x| *p + x; cb <- f(r) }",
         "on k { array::map([r], |opt| select opt { `Some(p) => *p, `None => 0 }) }",
-        "on k { array::map([r], |p| select live(show) { true => { let p = r; *p }, false => 0 }) }",
         "on k { array::map([r], |arr| select live(show) { true => *(arr[0]$), false => 0 }) }",
     ] {
         let (l, text) = desugar_in(src);
@@ -354,15 +361,16 @@ fn on_block_and_lambda_derefs_mark_and_hoist_uniformly() {
 
     let (l, text) = desugar_in("on k { let loc = fields[0]$; cb <- |u| u ~ *loc }");
     assert_eq!(count_attr(&l, &ON_DEREF), 0, "{text}");
+    assert_eq!(count_attr(&l, &ON_EVENT_DEREF), 0, "{text}");
     assert!(text.contains("#onk ~! *loc"), "{text}");
 
-    // `live(*p)` and `&mut (*p)[0]` place roots are never marked ON_DEREF.
+    // `live(*p)` and `&mut (*p)[0]` place roots are never marked ON_DEREF / ON_EVENT_DEREF.
     for src in [
         "on k { array::map([r], |p| live(*p)) }",
         "on k { array::map([r], |p| { let s = &mut (*p)[0]; *s <- 5; 0 }) }",
     ] {
         let (l, text) = desugar_in(src);
         assert_eq!(count_attr(&l, &ON_DEREF), 0, "{src}: {text}");
-        assert!(!text.contains("#ondp"), "{src}: {text}");
+        assert_eq!(count_attr(&l, &ON_EVENT_DEREF), 0, "{src}: {text}");
     }
 }
