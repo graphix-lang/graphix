@@ -45,6 +45,172 @@ fn fed_by(
         })
 }
 
+/// Collect open cells inside `t` that sit behind a writable `&mut` handle (and,
+/// when `include_fn` is `true`, behind a callable `Fn` handle) so fixing an
+/// enclosing cell leaves those targets and parameters open for pending writes
+/// and calls.
+fn collect_handle_cells(
+    env: &Env,
+    t: &Type,
+    include_fn: bool,
+    out: &mut SmallVec<[TVar; 4]>,
+) {
+    fn go(
+        env: &Env,
+        t: &Type,
+        include_fn: bool,
+        out: &mut SmallVec<[TVar; 4]>,
+        seen: &mut PinnedNodeSet,
+        seen_refs: &mut TypeSeen,
+        seen_abs: &mut SmallVec<[Type; 4]>,
+    ) {
+        if t.is_tvar_free() {
+            return;
+        }
+        ensure_sufficient(|| match t {
+            Type::TVar(v) if v.ground_now() => (),
+            Type::TVar(v) => {
+                if let Some(b) = v.binding()
+                    && seen.insert_id(v.cell_addr())
+                {
+                    go(env, &b, include_fn, out, seen, seen_refs, seen_abs);
+                }
+            }
+            Type::Settled(s) => {
+                if seen.visit_node(t) {
+                    go(env, &s.typ, include_fn, out, seen, seen_refs, seen_abs);
+                }
+            }
+            Type::ByRef(Mutability::Mut, inner) => {
+                if seen.visit_part(t) {
+                    cells_of(inner, false, out);
+                }
+            }
+            Type::Fn(_) if include_fn => {
+                if seen.visit_part(t) {
+                    cells_of(t, false, out);
+                }
+            }
+            Type::Fn(_)
+            | Type::Rigid(_)
+            | Type::Scheme(_)
+            | Type::Param(_)
+            | Type::Local(_) => (),
+            t if !seen.visit_part(t) => (),
+            Type::Abstract { id, params } => {
+                if seen_abs.len() < 16
+                    && !seen_abs.iter().any(|s| strictly_identical(s, t))
+                    && let Some(body) = rep(env, id, params)
+                {
+                    seen_abs.push(t.clone());
+                    go(env, &body, include_fn, out, seen, seen_refs, seen_abs);
+                    seen_abs.pop();
+                }
+            }
+            Type::Ref(r) if !r.params.is_empty() && !t.is_trait_ref(env) => {
+                if seen_refs.insert(t.clone())
+                    && let Some((_, body)) = t.lookup_ref_probe(env)
+                {
+                    go(env, &body, include_fn, out, seen, seen_refs, seen_abs);
+                }
+            }
+            Type::Ref(_) => (),
+            Type::App(c, x) => match Type::app_filled(c, x) {
+                Some(filled) => {
+                    go(env, &filled, include_fn, out, seen, seen_refs, seen_abs)
+                }
+                None => {
+                    go(env, c, include_fn, out, seen, seen_refs, seen_abs);
+                    go(env, x, include_fn, out, seen, seen_refs, seen_abs);
+                }
+            },
+            t => t.for_each_child(&mut |c| {
+                go(env, c, include_fn, out, seen, seen_refs, seen_abs)
+            }),
+        })
+    }
+    if t.is_tvar_free() {
+        return;
+    }
+    let mut seen = PinnedNodeSet::new();
+    let mut seen_refs = TypeSeen::new();
+    let mut seen_abs = SmallVec::new();
+    go(env, t, include_fn, out, &mut seen, &mut seen_refs, &mut seen_abs);
+}
+
+/// Open cells that determine whether `?` (`raises`) or `$` strips errors or
+/// null off `t`: head-level variables through unions, aliases, filled or
+/// constructor-head applications, and (when raising) `Error` payloads, never
+/// entering functions, references, or other containers.
+fn strip_head_cells(env: &Env, t: &Type, raises: bool, out: &mut SmallVec<[TVar; 4]>) {
+    fn go(
+        env: &Env,
+        t: &Type,
+        raises: bool,
+        out: &mut SmallVec<[TVar; 4]>,
+        seen: &mut PinnedNodeSet,
+        seen_refs: &mut TypeSeen,
+    ) {
+        if t.is_tvar_free() {
+            return;
+        }
+        ensure_sufficient(|| match t {
+            Type::TVar(v) if v.ground_now() => (),
+            Type::TVar(v) => match v.binding() {
+                Some(b) => {
+                    if seen.insert_id(v.cell_addr()) {
+                        go(env, &b, raises, out, seen, seen_refs);
+                    }
+                }
+                None => {
+                    if seen.insert_id(v.cell_addr()) {
+                        out.push(v.clone());
+                    }
+                }
+            },
+            Type::Settled(s) => {
+                if seen.visit_node(t) {
+                    go(env, &s.typ, raises, out, seen, seen_refs);
+                }
+            }
+            Type::Set(ms) => {
+                if seen.visit_part(t) {
+                    for m in ms.iter() {
+                        go(env, m, raises, out, seen, seen_refs);
+                    }
+                }
+            }
+            Type::App(c, x) => {
+                if seen.visit_part(t) {
+                    match Type::app_filled(c, x) {
+                        Some(filled) => go(env, &filled, raises, out, seen, seen_refs),
+                        None => go(env, c, raises, out, seen, seen_refs),
+                    }
+                }
+            }
+            Type::Ref(_) if !t.is_trait_ref(env) => {
+                if seen_refs.insert(t.clone())
+                    && let Some((_, body)) = t.lookup_ref_probe(env)
+                {
+                    go(env, &body, raises, out, seen, seen_refs);
+                }
+            }
+            Type::Error(e) if raises => {
+                if seen.visit_part(t) {
+                    go(env, e, raises, out, seen, seen_refs);
+                }
+            }
+            _ => (),
+        })
+    }
+    if t.is_tvar_free() {
+        return;
+    }
+    let mut seen = PinnedNodeSet::new();
+    let mut seen_refs = TypeSeen::new();
+    go(env, t, raises, out, &mut seen, &mut seen_refs);
+}
+
 /// Open cells in strictly covariant data positions of `t` (expanding
 /// transparent `Type::Ref`, filled `Type::App`, and visible `Type::Abstract`
 /// reps; never entering `Fn` bodies or `&mut` referents so negative seeds
@@ -924,8 +1090,10 @@ impl Solving {
             if last && strip_start < self.strips.len() {
                 let held = self.pending_held_back(min, mark);
                 if let Some((_, _, _, _, made)) =
-                    self.strips[strip_start..].iter().find(|(op, ..)| {
-                        open_cells(op).iter().all(|v| self.fixable(&held, v, min))
+                    self.strips[strip_start..].iter().find(|(op, _, raised, _, _)| {
+                        let mut ins = SmallVec::new();
+                        strip_head_cells(env, op, raised.is_some(), &mut ins);
+                        ins.iter().all(|v| self.fixable(&held, v, min))
                     })
                 {
                     return Err(placed(
@@ -1214,7 +1382,12 @@ impl Solving {
             let ins: SmallVec<[TVar; 4]> = match key {
                 (Pending::Held, i) => open_cells(&self.held[i].0),
                 (Pending::Select, id) => self.select_ins(id),
-                (Pending::Strip, i) => open_cells(&self.strips[i].0),
+                (Pending::Strip, i) => {
+                    let (op, _, raised, _, _) = &self.strips[i];
+                    let mut ins = SmallVec::new();
+                    strip_head_cells(env, op, raised.is_some(), &mut ins);
+                    ins
+                }
             };
             let out = &mut edges[ui];
             for v in ins.iter().filter(|v| v.is_open()) {
@@ -1244,11 +1417,12 @@ impl Solving {
             )
         };
         for i in strip_start..self.strips.len() {
-            let (operand, _, _, _, made) = &self.strips[i];
+            let (operand, _, raised, _, made) = &self.strips[i];
             if operand.has_scheme() {
                 continue;
             }
-            let ins = open_cells(operand);
+            let mut ins = SmallVec::new();
+            strip_head_cells(env, operand, raised.is_some(), &mut ins);
             if ins.iter().all(|v| self.fixable(&held, v, min))
                 && in_cycle((Pending::Strip, i))
             {
@@ -1492,7 +1666,8 @@ impl Solving {
                         actions.push(StripAction::Keep);
                         continue;
                     }
-                    let ins = open_cells(operand);
+                    let mut ins = SmallVec::new();
+                    strip_head_cells(env, operand, raised.is_some(), &mut ins);
                     let unfed = free((Pending::Strip, i), &ins);
                     if ins.iter().all(|v| self.fixable(&held, v, min)) && unfed {
                         actions.push(StripAction::Ready);
@@ -1553,7 +1728,6 @@ impl Solving {
                                     .map_err(|e| placed(&made, e))?;
                             }
                             None => {
-                                let ins = open_cells(&operand);
                                 // CR claude for claude: [bug/medium] This fixes every
                                 // open cell in the strip's operand, including a
                                 // callback's parameters and a `&mut`'s referent, where
@@ -1570,15 +1744,27 @@ impl Solving {
                                 // under a function or `&mut` open. probe:
                                 // design/review-2026-12-26/repro/t-bounds-fix-strip-fixes-inside.sh
                                 // (t-bounds-fix-03)
-                                ins.iter().try_for_each(|v| self.fix(env, v))?;
                                 let raises = raised.is_some();
+                                let mut ins = SmallVec::new();
+                                strip_head_cells(env, &operand, raises, &mut ins);
+                                ins.iter()
+                                    .try_for_each(|v| self.fix_strip_head(env, v))?;
+                                while !strippable(env, &deep(&operand), raises)? {
+                                    let mut more = SmallVec::new();
+                                    strip_head_cells(env, &operand, raises, &mut more);
+                                    if more.is_empty() {
+                                        break;
+                                    }
+                                    more.iter()
+                                        .try_for_each(|v| self.fix_strip_head(env, v))?;
+                                    if !more.iter().any(|v| v.is_bound()) {
+                                        break;
+                                    }
+                                }
                                 if !strippable(env, &deep(&operand), raises)? {
-                                    self.fix_in(env, &operand)?;
-                                    if !strippable(env, &deep(&operand), raises)?
-                                        && (operand.has_scheme()
-                                            || open_cells(&operand)
-                                                .iter()
-                                                .any(quantified))
+                                    let mut rem = SmallVec::new();
+                                    strip_head_cells(env, &operand, raises, &mut rem);
+                                    if operand.has_scheme() || rem.iter().any(quantified)
                                     {
                                         let unknown = anyhow!(
                                             "the type of the operand of ? or $ is not \
@@ -1840,15 +2026,6 @@ impl Solving {
         }
     }
 
-    // CR claude for claude: [bug/medium] A write of a new member type through an
-    // optional `&mut` is refused when the variable is also read with `$`: `let cb =
-    // select c { true => &mut a, false => null }; let r = cb$; *r <- 5` says "[null,
-    // Array<i64>] does not contain i64". The same write through `&mut a`, or through an
-    // optional callback, is accepted. Older than these commits, but
-    // `strip_waits_for_byref_mut_write_inside_fn` in cr_bounds_fix.rs now pins the
-    // refusal as if it were right. probe:
-    // design/review-2026-12-26/repro/rev1227-20-optional-mut-write-refused.gx
-    // (rev1227-20)
     /// Walk `roots`'s inflow subgraph for capture-settlement checks: value
     /// lower bounds and feeders are walked with interior cells, while `from`
     /// provenance (projection/call sources) is walked at head level so an
@@ -2073,6 +2250,7 @@ impl Solving {
     }
 
     /// Fix every cell of `t`, those nothing has decided included.
+    #[cfg(test)]
     pub(super) fn fix_in(&mut self, env: &Env, t: &Type) -> Result<()> {
         loop {
             let cells = open_cells(t);
@@ -2148,16 +2326,28 @@ impl Solving {
     /// nothing does, the narrowest of what its uses demand for a
     /// type-directed (`reads_type`) cell and bottom otherwise.
     pub(super) fn fix(&mut self, env: &Env, v: &TVar) -> Result<()> {
-        ensure_sufficient(|| self.fix_cell(env, v)).map_err(|e| self.placed_at(v, e))
+        self.fix_mode(env, v, false)
     }
 
-    fn fix_cell(&mut self, env: &Env, v: &TVar) -> Result<()> {
+    /// Like [`Self::fix`], but leaves cells inside `&mut` and `Fn` handles
+    /// open while resolving a `?`/`$` strip operand's head members.
+    fn fix_strip_head(&mut self, env: &Env, v: &TVar) -> Result<()> {
+        self.fix_mode(env, v, true)
+    }
+
+    fn fix_mode(&mut self, env: &Env, v: &TVar, shallow_handles: bool) -> Result<()> {
+        ensure_sufficient(|| self.fix_cell(env, v, shallow_handles))
+            .map_err(|e| self.placed_at(v, e))
+    }
+
+    fn fix_cell(&mut self, env: &Env, v: &TVar, shallow_handles: bool) -> Result<()> {
         if v.is_bound() || quantified(v) || !self.fixing.insert(v.cell_addr()) {
             return Ok(());
         }
         let mut open_below: SmallVec<[TVar; 2]> = SmallVec::new();
         let mut substituted_uppers: SmallVec<[Type; 2]> = SmallVec::new();
-        let r = self.fixed(env, v, &mut open_below, &mut substituted_uppers);
+        let r =
+            self.fixed(env, v, &mut open_below, &mut substituted_uppers, shallow_handles);
         self.fixing.remove(&v.cell_addr());
         let Some(r) = r? else { return Ok(()) };
         let routes =
@@ -2255,7 +2445,7 @@ impl Solving {
                 again.push(w);
             }
         }
-        again.iter().try_for_each(|w| self.fix(env, w))?;
+        again.iter().try_for_each(|w| self.fix_mode(env, w, shallow_handles))?;
         if self.fixing.is_empty() {
             let prev = std::mem::replace(&mut self.check_defaulted_labels, false);
             let res = std::mem::take(&mut self.cycles).into_iter().try_for_each(
@@ -2771,15 +2961,6 @@ impl Solving {
         }
     }
 
-    // CR claude for claude: [bug/low] A bound written on the called function's variable
-    // counts as the type asked of a typed read. With `'a: Any |x: ['a, null], y: 'a|`,
-    // `f("a", str::parse(..)$)` is refused with "Any must be NoError here", which names
-    // nothing to write; with `'a: Number` the read is made at `Number`. `Any` is the
-    // bound of a bare `'a`, so writing it should change nothing. b30e3195f takes the
-    // sibling's type; the skill says such a read is refused with "annotate where its
-    // result goes". A bound is not a demand: leave it out here, and refuse with that
-    // message. probe: design/review-2026-12-26/repro/rev1227-18-any-bound-as-demand.gx
-    // (rev1227-18)
     /// Walk upper bounds above `v` (skipping open non-quantified non-singleton
     /// cells), meet them with `q_group` skolemization, and resolve against
     /// declared `variables` (`as_declared`). When `explicit_only` is `true`,
@@ -2814,8 +2995,18 @@ impl Solving {
             let mut fallback_formals: SmallVec<[TVar; 2]> = SmallVec::new();
             let mut seen_above: LPooled<AHashSet<usize>> = LPooled::take();
             seen_above.insert(addr);
-            let mut above_work: SmallVec<[Type; 4]> =
-                v.cell_above().into_iter().collect();
+            let mut above_work: SmallVec<[Type; 4]> = SmallVec::new();
+            if explicit_only {
+                above_work.extend(v.cell_declared().into_iter().filter(|u| {
+                    is_predicate(env, u) || matches!(u, Type::TVar(w) if !quantified(w))
+                }));
+                above_work.extend(v.cell_upper());
+            } else {
+                above_work.extend(
+                    v.cell_declared().into_iter().filter(|u| !matches!(u, Type::Any)),
+                );
+                above_work.extend(v.cell_upper());
+            }
             let mut idx = 0;
             while idx < above_work.len() {
                 let u = above_work[idx].clone();
@@ -2842,7 +3033,11 @@ impl Solving {
                         fallback_formals.push(c.clone());
                     }
                     if seen_above.insert(c.cell_addr()) {
-                        above_work.extend(c.cell_above());
+                        above_work.extend(c.cell_declared().into_iter().filter(|u| {
+                            is_predicate(env, u)
+                                || matches!(u, Type::TVar(w) if !quantified(w))
+                        }));
+                        above_work.extend(c.cell_upper());
                     }
                     continue;
                 }
@@ -3082,6 +3277,7 @@ impl Solving {
         v: &TVar,
         open_below: &mut SmallVec<[TVar; 2]>,
         substituted_uppers: &mut SmallVec<[Type; 2]>,
+        shallow_handles: bool,
     ) -> Result<Option<Type>> {
         let mut flows: SmallVec<[Type; 4]> = SmallVec::new();
         let mut around: Option<TVar> = None;
@@ -3105,7 +3301,7 @@ impl Solving {
                 members.push(l);
             }
             for m in members {
-                match self.settled_in(env, &m, &orig, fix_made)? {
+                match self.settled_in(env, &m, &orig, fix_made, shallow_handles)? {
                     Some(Type::Bottom) => (),
                     Some(t) => {
                         if !single || !unfold_singleton_lower(env, &t, &mut lowers) {
@@ -3135,7 +3331,13 @@ impl Solving {
                                     c_members.push(t);
                                 }
                                 for cm in c_members {
-                                    match self.settled_in(env, &cm, &c_orig, false)? {
+                                    match self.settled_in(
+                                        env,
+                                        &cm,
+                                        &c_orig,
+                                        false,
+                                        shallow_handles,
+                                    )? {
                                         None | Some(Type::Bottom) => (),
                                         Some(t) => {
                                             if !single
@@ -3179,8 +3381,12 @@ impl Solving {
                 let mut newly: SmallVec<[Type; 2]> = SmallVec::new();
                 for u in open_below.iter() {
                     if u.is_bound()
-                        && let Some(s) =
-                            self.settled(env, &Type::TVar(u.clone()), false)?
+                        && let Some(s) = self.settled(
+                            env,
+                            &Type::TVar(u.clone()),
+                            false,
+                            shallow_handles,
+                        )?
                         && !matches!(s, Type::Bottom)
                     {
                         newly.push(s);
@@ -3255,9 +3461,15 @@ impl Solving {
     /// What a lower bound `l` says once the cells in it are fixed: nothing
     /// for a cell nothing flows into that is not fixed yet (it is fixed
     /// from above, later); one fixed by what is asked of it holds that.
-    fn settled(&mut self, env: &Env, l: &Type, fix_made: bool) -> Result<Option<Type>> {
+    fn settled(
+        &mut self,
+        env: &Env,
+        l: &Type,
+        fix_made: bool,
+        shallow_handles: bool,
+    ) -> Result<Option<Type>> {
         let orig = shallow(l);
-        self.settled_in(env, l, &orig, fix_made)
+        self.settled_in(env, l, &orig, fix_made, shallow_handles)
     }
 
     fn settled_in(
@@ -3266,6 +3478,7 @@ impl Solving {
         l: &Type,
         orig: &Type,
         fix_made: bool,
+        shallow_handles: bool,
     ) -> Result<Option<Type>> {
         if let Type::TVar(u) = l
             && demanded(u)
@@ -3286,7 +3499,8 @@ impl Solving {
                     work.extend(nested.iter().cloned());
                     continue;
                 }
-                if let Some(t) = self.settled_in(env, &m, orig, fix_made)?
+                if let Some(t) =
+                    self.settled_in(env, &m, orig, fix_made, shallow_handles)?
                     && !matches!(t, Type::Bottom)
                 {
                     parts.push(t);
@@ -3307,19 +3521,36 @@ impl Solving {
                 None
             }
             Some(u) => {
-                self.fix(env, u)?;
+                self.fix_mode(env, u, shallow_handles)?;
                 u.binding().map(|b| match b {
                     Type::Settled(ref s) => s.typ.clone(),
                     other => other,
                 })
             }
             None => {
-                for u in open_cells(&l) {
+                let cells = open_cells(&l);
+                if cells.is_empty() {
+                    return Ok(Some(l));
+                }
+                for u in &cells {
                     if self.fixing.contains(&u.cell_addr()) {
                         bail!("infinite type: a variable holds itself in {orig}")
                     }
-                    if decided_in(Some(env), &u) {
-                        self.fix(env, &u)?
+                }
+                if cells.iter().any(|u| decided_in(Some(env), u)) {
+                    let mut skipped: SmallVec<[TVar; 4]> = SmallVec::new();
+                    if shallow_handles
+                        || matches!(&l, Type::ByRef(Mutability::Mut, _))
+                        || !self.mutable_cells.is_empty()
+                    {
+                        collect_handle_cells(env, &l, shallow_handles, &mut skipped);
+                    }
+                    for u in cells {
+                        if !skipped.iter().any(|h| h.same_cell(&u))
+                            && decided_in(Some(env), &u)
+                        {
+                            self.fix_mode(env, &u, shallow_handles)?;
+                        }
                     }
                 }
                 Some(l)
@@ -3333,7 +3564,19 @@ impl Solving {
         let mut seen: SmallVec<[usize; 8]> = SmallVec::from_iter([v.cell_addr()]);
         let mut work: SmallVec<[TVar; 8]> = SmallVec::from_iter([v.clone()]);
         while let Some(w) = work.pop() {
-            for u in w.cell_above() {
+            let mut uppers: SmallVec<[Type; 4]> = w.cell_upper().into_iter().collect();
+            if w.same_cell(v) {
+                uppers.extend(
+                    w.cell_declared().into_iter().filter(|u| !matches!(u, Type::Any)),
+                );
+            } else {
+                uppers.extend(
+                    w.cell_declared()
+                        .into_iter()
+                        .filter(|u| matches!(u, Type::TVar(c) if !quantified(c))),
+                );
+            }
+            for u in uppers {
                 // a cell is read by what is demanded of it, whatever has
                 // decided it since
                 match &u {
@@ -3594,6 +3837,80 @@ mod test {
             assert!(
                 format!("{err:#}").contains("must be known here"),
                 "expected unasked Concrete refusal, got: {err:#}"
+            );
+        });
+    }
+
+    #[test]
+    fn declared_bound_on_called_formal_is_not_explicit_demand() {
+        crate::typ::bounds::scoped(|| {
+            let (env, _) = typed(&[("Number", "[i64, f64]")], "null");
+            for (bound_src, sib_src) in [("Any", "string"), ("Number", "i64")] {
+                let mut s = Solving::default();
+                let (r, tr) = var("r");
+                let (a, ta) = var("a");
+                s.track(&r);
+                s.track(&a);
+                super::super::known_mut(&a, |k| k.copied_formal = true);
+                s.declare(&a, parsed(&env, bound_src));
+                s.declare(&r, Type::Bound(Bound::Concrete));
+                s.declare(&r, Type::Bound(Bound::NoError));
+                s.write(&r, Kept::Made);
+                s.constrain(&env, &parsed(&env, sib_src), &ta).unwrap();
+                s.constrain(&env, &tr, &ta).unwrap();
+                let err = s.finish(&env).unwrap_err();
+                let msg = format!("{err:#}");
+                assert!(
+                    msg.contains("annotate where its result goes"),
+                    "bound {bound_src} must not act as demand, got: {msg}"
+                );
+            }
+            // Explicit demand above the copied formal still resolves `r`.
+            let mut s = Solving::default();
+            let (r, tr) = var("r");
+            let (a, ta) = var("a");
+            s.track(&r);
+            s.track(&a);
+            super::super::known_mut(&a, |k| k.copied_formal = true);
+            s.declare(&a, parsed(&env, "Any"));
+            s.declare(&r, Type::Bound(Bound::Concrete));
+            s.declare(&r, Type::Bound(Bound::NoError));
+            s.write(&r, Kept::Made);
+            s.constrain(&env, &parsed(&env, "string"), &ta).unwrap();
+            s.constrain(&env, &tr, &ta).unwrap();
+            s.constrain(&env, &ta, &parsed(&env, "string")).unwrap();
+            s.finish(&env).unwrap();
+            assert_eq!(deep(&tr), parsed(&env, "string"));
+        });
+    }
+
+    #[test]
+    fn strip_over_optional_byref_mut_leaves_referent_open_for_write() {
+        crate::typ::bounds::scoped(|| {
+            let (env, _) = typed(&[], "null");
+            let mut s = Solving::default();
+            let (a, ta) = var("a");
+            let (v, tv) = var("v");
+            let (p, tp) = var("p");
+            let (r, tr) = var("r");
+            for cell in [&a, &v, &p, &r] {
+                s.track(cell);
+            }
+            s.constrain(&env, &parsed(&env, "null"), &ta).unwrap();
+            s.constrain(&env, &parsed(&env, "Array<i64>"), &ta).unwrap();
+            s.hold_strip(ta.clone(), tv.clone(), None, None);
+            let mut_a = Type::ByRef(Mutability::Mut, crate::TypArc::new(ta.clone()));
+            s.constrain(&env, &mut_a, &tp).unwrap();
+            s.constrain(&env, &parsed(&env, "null"), &tp).unwrap();
+            s.hold_strip(tp.clone(), tr.clone(), None, None);
+            s.watch(&env, &tr, Use::Write { value: parsed(&env, "i64") }).unwrap();
+            s.finish(&env).unwrap();
+            let got_v = deep(&tv);
+            let want_v = parsed(&env, "[i64, Array<i64>]");
+            assert!(
+                want_v.contains(&env, &got_v).unwrap()
+                    && got_v.contains(&env, &want_v).unwrap(),
+                "expected [i64, Array<i64>], got {got_v}"
             );
         });
     }

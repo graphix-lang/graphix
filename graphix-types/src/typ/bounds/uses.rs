@@ -825,6 +825,9 @@ impl Solving {
             }
             bail!("{a} has no implementation of {name}")
         }
+        if let Use::With { fields, out } = u {
+            return self.apply_with_arrival(env, &a, fields, out);
+        }
         ensure_sufficient(|| match (&a, u) {
             (Type::Bottom, _) => Ok(false),
             (Type::Set(ms), _) => {
@@ -898,7 +901,7 @@ impl Solving {
                 }
             }
             (Type::Struct(fs), Use::With { fields, out }) => {
-                self.apply_with(env, &a, fs, fields, out)
+                self.apply_with_batch(env, &[(a.clone(), fs.clone())], fields, out)
             }
             (Type::Abstract { id, params }, Use::Index { i: 0, out, write, from }) => {
                 match env.abstract_rep(*id, from).and_then(|_| rep(env, id, params)) {
@@ -956,129 +959,253 @@ impl Solving {
         })
     }
 
-    /// Apply a `Use::With` struct update to one struct `fs`. Distinct updated
-    /// structs of one `(out, field-name-set)` propagate individually up to
-    /// `WITH_COLLAPSE_THRESHOLD`, then collapse into one struct with a fresh
-    /// join cell per field fed by all earlier and future structs.
-    fn apply_with(
+    /// Apply `Use::With` to one arrival `a`, peeling a decided union into a
+    /// single batch so all records arriving together from one union count as
+    /// one arrival rather than tripping `WITH_COLLAPSE_THRESHOLD` on their own.
+    fn apply_with_arrival(
         &mut self,
         env: &Env,
         a: &Type,
-        fs: &StructFields,
         fields: &[(ArcStr, Type)],
         out: &Type,
     ) -> Result<bool> {
-        // CR claude for claude: [bug/high] A struct update over a declared union of
-        // five or more records is refused: with `Msg` five records `{k: tag, v: T, n:
-        // i64}`, `|m: Msg| -> Msg {m with n: m.n + 1}` fails, since the results are
-        // joined into one record with `v: [i64, f64, bool, null, string]`. Four records
-        // pass. `s <- t ~ {s with n: 1}`, `array::map` over `Array<Msg>` and a select
-        // on the result fail too. b30e3195f accepts them all, and the skill says an
-        // update applies "in every member". The limit is my advice in t-bounds-mod-01,
-        // and it was wrong as I put it: members a written type lists can't multiply,
-        // only records that keep arriving at an open operand can. Don't count the
-        // members that arrive together from one decided union. probe:
-        // design/review-2026-12-26/repro/rev1227-24-update-over-union-of-five.gx
-        // (rev1227-24)
+        let mut any = false;
+        let mut structs: SmallVec<[(Type, StructFields); 4]> = SmallVec::new();
+        let mut open_vars: SmallVec<[TVar; 2]> = SmallVec::new();
+        let mut seen_refs = TypeSeen::new();
+        let mut stack: SmallVec<[Type; 8]> = SmallVec::new();
+        stack.push(a.clone());
+        while let Some(cur) = stack.pop() {
+            let cur = shallow(&cur);
+            let cur = match &cur {
+                Type::App(c, x) => Type::app_filled(c, x).unwrap_or(cur),
+                _ => cur,
+            };
+            match cur {
+                Type::Bottom => (),
+                Type::Set(ref ms) => stack.extend(ms.iter().rev().cloned()),
+                named @ Type::Ref(_) => {
+                    if seen_refs.insert(named.clone()) {
+                        stack.push(named.lookup_ref(env)?);
+                    }
+                }
+                Type::Rigid(ref v) => {
+                    let mut rigid_any = false;
+                    let u = Use::With {
+                        fields: fields.iter().cloned().collect(),
+                        out: out.clone(),
+                    };
+                    for b in v.bounds().iter() {
+                        if !is_predicate(env, b) {
+                            rigid_any |= self.apply(env, &u, b)?;
+                        }
+                    }
+                    if !rigid_any {
+                        bail!(
+                            "{} needs its type known here: annotate the binding",
+                            u.needs()
+                        )
+                    }
+                    any = true;
+                }
+                Type::TVar(ref v) if v.is_open() && !quantified(v) => {
+                    if !open_vars.iter().any(|w| w.same_cell(v)) {
+                        open_vars.push(v.clone());
+                    }
+                }
+                Type::TVar(_) | Type::Scheme(_) => (),
+                Type::Struct(ref fs) => structs.push((cur.clone(), fs.clone())),
+                other => bail!("{other} is not a struct"),
+            }
+        }
+        if !open_vars.is_empty() {
+            let u =
+                Use::With { fields: fields.iter().cloned().collect(), out: out.clone() };
+            for v in open_vars {
+                any |= self.watch_inner(env, &v, u.clone())?;
+            }
+        }
+        if !structs.is_empty() {
+            any |= self.apply_with_batch(env, &structs, fields, out)?;
+        }
+        Ok(any)
+    }
+
+    /// Apply a `Use::With` struct update to one arrival batch of structs.
+    /// Distinct arrivals of one `(out, field-name-set)` propagate individually
+    /// up to `WITH_COLLAPSE_THRESHOLD` (with all records arriving together
+    /// from one decided union counting as one arrival), then collapse into one
+    /// struct with a fresh join cell per field fed by all earlier and future
+    /// structs.
+    fn apply_with_batch(
+        &mut self,
+        env: &Env,
+        batch: &[(Type, StructFields)],
+        fields: &[(ArcStr, Type)],
+        out: &Type,
+    ) -> Result<bool> {
         const WITH_COLLAPSE_THRESHOLD: usize = 4;
 
-        if let Some((n, _)) =
-            fields.iter().find(|(n, _)| !fs.iter().any(|(m, ..)| m == n))
-        {
-            bail!("{a} has no field {n}")
+        for (a, fs) in batch {
+            if let Some((n, _)) =
+                fields.iter().find(|(n, _)| !fs.iter().any(|(m, ..)| m == n))
+            {
+                bail!("{a} has no field {n}")
+            }
         }
         let replaced = |n: &ArcStr| fields.iter().find(|(m, _)| m == n).map(|(_, t)| t);
+        let updated_of = |fs: &StructFields| -> StructFields {
+            TypSlice::from_iter(
+                fs.iter()
+                    .map(|(n, t, at)| (n.clone(), replaced(n).unwrap_or(t).clone(), *at)),
+            )
+        };
         let out_shallow = shallow(out);
         let Some(out_v) = open(&out_shallow).filter(|v| !v.level().is_generic()) else {
-            let updated =
-                Type::Struct(TypSlice::from_iter(fs.iter().map(|(n, t, at)| {
-                    (n.clone(), replaced(n).unwrap_or(t).clone(), *at)
-                })));
-            return self.constrain(env, &updated, out).map(|()| true);
-        };
-        let key: WithShapeKey =
-            (out_v.cell_addr(), fs.iter().map(|(n, ..)| n.clone()).collect());
-        if let Some(WithShape::Collapsed(cells)) = self.with_shapes.get(&key) {
-            let targets: SmallVec<[TVar; 8]> = cells.clone();
-            for ((n, t, _), cell) in fs.iter().zip(targets.iter()) {
-                self.constrain(env, replaced(n).unwrap_or(t), &Type::TVar(cell.clone()))?;
+            for (_, fs) in batch {
+                self.constrain(env, &Type::Struct(updated_of(fs)), out)?;
             }
             return Ok(true);
-        }
-        let updated_fs: StructFields = TypSlice::from_iter(
-            fs.iter()
-                .map(|(n, t, at)| (n.clone(), replaced(n).unwrap_or(t).clone(), *at)),
-        );
+        };
         let same_struct = |prev: &StructFields, cur: &StructFields| {
             prev.len() == cur.len()
                 && prev.iter().zip(cur.iter()).all(|((n0, t0, _), (n1, t1, _))| {
                     n0 == n1 && strictly_identical(t0, t1)
                 })
         };
-        let should_collapse = match self.with_shapes.get(&key) {
-            Some(WithShape::Exact(seen)) => {
-                if seen.iter().any(|prev| same_struct(prev, &updated_fs)) {
-                    return Ok(true);
+        let mut groups: SmallVec<[(WithShapeKey, SmallVec<[StructFields; 4]>); 2]> =
+            SmallVec::new();
+        for (_, fs) in batch {
+            let key: WithShapeKey =
+                (out_v.cell_addr(), fs.iter().map(|(n, ..)| n.clone()).collect());
+            let upd = updated_of(fs);
+            if let Some((_, list)) = groups.iter_mut().find(|(k, _)| k == &key) {
+                if !list.iter().any(|prev| same_struct(prev, &upd)) {
+                    list.push(upd);
                 }
-                seen.len() >= WITH_COLLAPSE_THRESHOLD
+            } else {
+                let mut list = SmallVec::new();
+                list.push(upd);
+                groups.push((key, list));
             }
-            Some(WithShape::Collapsed(_)) => unreachable!(),
-            None => false,
-        };
-        if !should_collapse {
-            let record = self.attempts > 0;
-            match self.with_shapes.get_mut(&key) {
-                Some(WithShape::Exact(seen)) => {
-                    seen.push(updated_fs.clone());
-                    if record {
-                        self.with_shapes_undo.push(WithShapeUndo::PopExact(key));
+        }
+        for (key, group) in groups {
+            if let Some(WithShape::Collapsed(cells)) = self.with_shapes.get(&key) {
+                let targets: SmallVec<[TVar; 8]> = cells.clone();
+                for upd in &group {
+                    for ((_, t, _), cell) in upd.iter().zip(targets.iter()) {
+                        self.constrain(env, t, &Type::TVar(cell.clone()))?;
                     }
                 }
+                continue;
+            }
+            let emit_as_set = group.len() > WITH_COLLAPSE_THRESHOLD;
+            let emitted_set = emit_as_set.then(|| {
+                Type::Set(TypSlice::from_iter(group.iter().cloned().map(Type::Struct)))
+            });
+            let lower = out_v.cell_lower();
+            let already_emitted = match &emitted_set {
+                Some(set) => lower.iter().any(|l| strictly_identical(l, set)),
+                None => group.iter().all(|upd| {
+                    lower.iter().any(
+                        |l| matches!(l, Type::Struct(prev) if same_struct(prev, upd)),
+                    )
+                }),
+            };
+            if already_emitted {
+                continue;
+            }
+            let summary: StructFields = if group.len() == 1 {
+                group[0].clone()
+            } else {
+                let template = &group[0];
+                TypSlice::from_iter((0..template.len()).map(|fi| {
+                    let (ref n, _, at) = template[fi];
+                    let mut col: SmallVec<[Type; 4]> = SmallVec::new();
+                    for upd in &group {
+                        let t = &upd[fi].1;
+                        if !col.iter().any(|prev| strictly_identical(prev, t)) {
+                            col.push(t.clone());
+                        }
+                    }
+                    (n.clone(), union_of(col), at)
+                }))
+            };
+            let should_collapse = match self.with_shapes.get(&key) {
+                Some(WithShape::Exact(seen)) => seen.len() >= WITH_COLLAPSE_THRESHOLD,
                 Some(WithShape::Collapsed(_)) => unreachable!(),
-                None => {
-                    let mut seen = SmallVec::new();
-                    seen.push(updated_fs.clone());
-                    self.with_shapes.insert(key.clone(), WithShape::Exact(seen));
-                    if record {
-                        self.with_shapes_undo.push(WithShapeUndo::Remove(key));
+                None => false,
+            };
+            if !should_collapse {
+                let record = self.attempts > 0;
+                match self.with_shapes.get_mut(&key) {
+                    Some(WithShape::Exact(seen)) => {
+                        seen.push(summary);
+                        if record {
+                            self.with_shapes_undo.push(WithShapeUndo::PopExact(key));
+                        }
+                    }
+                    Some(WithShape::Collapsed(_)) => unreachable!(),
+                    None => {
+                        let mut seen = SmallVec::new();
+                        seen.push(summary);
+                        self.with_shapes.insert(key.clone(), WithShape::Exact(seen));
+                        if record {
+                            self.with_shapes_undo.push(WithShapeUndo::Remove(key));
+                        }
                     }
                 }
+                match emitted_set {
+                    Some(set) => self.constrain(env, &set, out)?,
+                    None => {
+                        for upd in &group {
+                            self.constrain(env, &Type::Struct(upd.clone()), out)?;
+                        }
+                    }
+                }
+                continue;
             }
-            return self.constrain(env, &Type::Struct(updated_fs), out).map(|()| true);
-        }
-        let out_level = out_v.level();
-        let mut join_cells: SmallVec<[TVar; 8]> = SmallVec::with_capacity(fs.len());
-        let mut collapsed_fields: SmallVec<[(ArcStr, Type, crate::expr::WrittenAt); 8]> =
-            SmallVec::with_capacity(fs.len());
-        {
-            let _at = AtLevel::enter(out_level);
-            for (n, _, at) in fs.iter() {
-                let cell = TVar::default();
-                join_cells.push(cell.clone());
-                collapsed_fields.push((n.clone(), Type::TVar(cell), *at));
+            let out_level = out_v.level();
+            let template = &group[0];
+            let mut join_cells: SmallVec<[TVar; 8]> =
+                SmallVec::with_capacity(template.len());
+            let mut collapsed_fields: SmallVec<
+                [(ArcStr, Type, crate::expr::WrittenAt); 8],
+            > = SmallVec::with_capacity(template.len());
+            {
+                let _at = AtLevel::enter(out_level);
+                for (n, _, at) in template.iter() {
+                    let cell = TVar::default();
+                    join_cells.push(cell.clone());
+                    collapsed_fields.push((n.clone(), Type::TVar(cell), *at));
+                }
             }
-        }
-        for cell in join_cells.iter() {
-            self.track(cell);
-        }
-        let prev_seen = match self
-            .with_shapes
-            .insert(key.clone(), WithShape::Collapsed(join_cells.clone()))
-        {
-            Some(WithShape::Exact(prev)) => prev,
-            _ => unreachable!(),
-        };
-        if self.attempts > 0 {
-            self.with_shapes_undo
-                .push(WithShapeUndo::RestoreExact(key, prev_seen.clone()));
-        }
-        for prev_fs in prev_seen.iter().chain(std::iter::once(&updated_fs)) {
-            for ((_, t, _), cell) in prev_fs.iter().zip(join_cells.iter()) {
-                self.constrain(env, t, &Type::TVar(cell.clone()))?;
+            for cell in join_cells.iter() {
+                self.track(cell);
             }
+            let prev_seen = match self
+                .with_shapes
+                .insert(key.clone(), WithShape::Collapsed(join_cells.clone()))
+            {
+                Some(WithShape::Exact(prev)) => prev,
+                _ => unreachable!(),
+            };
+            if self.attempts > 0 {
+                self.with_shapes_undo
+                    .push(WithShapeUndo::RestoreExact(key, prev_seen.clone()));
+            }
+            for prev_fs in prev_seen.iter().chain(std::iter::once(&summary)) {
+                for ((_, t, _), cell) in prev_fs.iter().zip(join_cells.iter()) {
+                    self.constrain(env, t, &Type::TVar(cell.clone()))?;
+                }
+            }
+            self.constrain(
+                env,
+                &Type::Struct(TypSlice::from_iter(collapsed_fields)),
+                out,
+            )?;
         }
-        let collapsed = Type::Struct(TypSlice::from_iter(collapsed_fields));
-        self.constrain(env, &collapsed, out).map(|()| true)
+        Ok(true)
     }
 
     /// A call of a function whose type is known: each argument fits its
@@ -1501,6 +1628,72 @@ mod test {
                 "collapsed With join cells must wait for pending held choice, got {got}"
             );
             assert_eq!(deep(&tf5_stripped), parsed(&env, "string"));
+        });
+    }
+
+    #[test]
+    fn with_decided_union_of_five_stays_exact_and_five_distinct_unions_collapse() {
+        crate::typ::bounds::scoped(|| {
+            let (env, _) = typed(&[], "null");
+            let mut s = Solving::default();
+            let (src, tsrc) = var("src");
+            let (out, tout) = var("out");
+            s.track(&src);
+            s.track(&out);
+            s.watch(
+                &env,
+                &tsrc,
+                Use::With {
+                    fields: smallvec::smallvec![(literal!("n"), parsed(&env, "i64"))],
+                    out: tout.clone(),
+                },
+            )
+            .unwrap();
+            let msg = parsed(
+                &env,
+                "[{ k: `A, v: i64, n: i64 }, { k: `B, v: string, n: i64 }, \
+                  { k: `C, v: bool, n: i64 }, { k: `D, v: f64, n: i64 }, \
+                  { k: `E, v: null, n: i64 }]",
+            );
+            s.constrain(&env, &msg, &tsrc).unwrap();
+            // Feeding `out` back into `src` models `s <- t ~ {s with n: 1}`.
+            s.constrain(&env, &tout, &tsrc).unwrap();
+            s.constrain(&env, &tout, &msg).unwrap();
+            s.finish(&env).unwrap();
+            assert!(
+                s.with_shapes.values().all(|v| matches!(v, WithShape::Exact(_))),
+                "one decided union of 5 records must stay Exact"
+            );
+
+            // Five distinct union arrivals still collapse at the 5th arrival.
+            let mut s2 = Solving::default();
+            let (src2, tsrc2) = var("src2");
+            let (out2, tout2) = var("out2");
+            s2.track(&src2);
+            s2.track(&out2);
+            s2.watch(
+                &env,
+                &tsrc2,
+                Use::With {
+                    fields: smallvec::smallvec![(literal!("n"), parsed(&env, "i64"))],
+                    out: tout2.clone(),
+                },
+            )
+            .unwrap();
+            for ty in [
+                "[{ k: `A0, v: i64, n: i64 }, { k: `B0, v: string, n: i64 }]",
+                "[{ k: `A1, v: i64, n: i64 }, { k: `B1, v: string, n: i64 }]",
+                "[{ k: `A2, v: i64, n: i64 }, { k: `B2, v: string, n: i64 }]",
+                "[{ k: `A3, v: i64, n: i64 }, { k: `B3, v: string, n: i64 }]",
+                "[{ k: `A4, v: i64, n: i64 }, { k: `B4, v: string, n: i64 }]",
+            ] {
+                s2.constrain(&env, &parsed(&env, ty), &tsrc2).unwrap();
+            }
+            assert!(
+                s2.with_shapes.values().any(|v| matches!(v, WithShape::Collapsed(_))),
+                "5 distinct union arrivals must collapse past threshold"
+            );
+            s2.finish(&env).unwrap();
         });
     }
 }
