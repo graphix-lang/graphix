@@ -33,6 +33,26 @@ pub enum TypeName {
     Trait(TraitId),
 }
 
+/// Outcome of consulting one lexical level or chain for a name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LookupHit<T> {
+    Found(T),
+    /// Not found here; search may continue to globs, outer levels and preludes.
+    Miss,
+    /// Explicitly imported here, but target exists in no namespace: stop
+    /// instead of falling through to globs, outer levels or preludes.
+    Shadowed,
+}
+
+impl<T> LookupHit<T> {
+    fn into_option(self) -> Option<T> {
+        match self {
+            Self::Found(t) => Some(t),
+            Self::Miss | Self::Shadowed => None,
+        }
+    }
+}
+
 /// Why a type name its scope declares has no definition where it is
 /// looked up.
 enum Unseen {
@@ -136,9 +156,104 @@ impl Env {
         depth: usize,
         settle: bool,
         f: &mut impl FnMut(&str, &str, bool) -> Option<T>,
-    ) -> Result<Option<T>> {
+    ) -> Result<LookupHit<T>> {
         let inside = scope_is_under(origin, mod_root(level));
         self.lookup_in(origin, level, inside, n, ns, depth, settle, true, f)
+    }
+
+    fn target_lookup<T>(
+        &self,
+        origin: &str,
+        scope: &str,
+        name: &str,
+        keyword_anchored: bool,
+        ns: NameNs,
+        depth: usize,
+        settle: bool,
+        f: &mut impl FnMut(&str, &str, bool) -> Option<T>,
+    ) -> Result<LookupHit<T>> {
+        if keyword_anchored {
+            self.chain_lookup(origin, scope, name, ns, depth, settle, f)
+        } else {
+            self.lookup_at(origin, scope, name, ns, depth, settle, f)
+        }
+    }
+
+    /// Whether `(scope, name, keyword_anchored)` resolves in any namespace
+    /// other than `ns`, so a miss in `ns` is a genuine kind-miss rather than
+    /// a missing import target.
+    fn target_hits_other_ns(
+        &self,
+        origin: &str,
+        scope: &str,
+        name: &str,
+        keyword_anchored: bool,
+        ns: NameNs,
+        depth: usize,
+    ) -> Result<bool> {
+        if ns != NameNs::Value
+            && matches!(
+                self.target_lookup(
+                    origin,
+                    scope,
+                    name,
+                    keyword_anchored,
+                    NameNs::Value,
+                    depth,
+                    false,
+                    &mut |lvl, n, _| {
+                        self.lexical.binds.get(lvl).and_then(|v| v.get(n)).map(|_| ())
+                    },
+                )?,
+                LookupHit::Found(())
+            )
+        {
+            return Ok(true);
+        }
+        if ns != NameNs::Type
+            && matches!(
+                self.target_lookup(
+                    origin,
+                    scope,
+                    name,
+                    keyword_anchored,
+                    NameNs::Type,
+                    depth,
+                    false,
+                    &mut |lvl, n, _| {
+                        self.type_name_at(lvl, n)
+                            .filter(|r| !matches!(r, Err(Unseen::Dead)))
+                            .map(|_| ())
+                    },
+                )?,
+                LookupHit::Found(())
+            )
+        {
+            return Ok(true);
+        }
+        if ns != NameNs::Module
+            && matches!(
+                self.target_lookup(
+                    origin,
+                    scope,
+                    name,
+                    keyword_anchored,
+                    NameNs::Module,
+                    depth,
+                    false,
+                    &mut |lvl, n, pkg_ok| {
+                        (pkg_ok || !self.is_package_at(lvl, n))
+                            .then(|| self.module_at(lvl, n))
+                            .flatten()
+                            .map(|_| ())
+                    },
+                )?,
+                LookupHit::Found(())
+            )
+        {
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// [`Self::lookup_at`], with whether `origin` is inside the level's
@@ -154,12 +269,12 @@ impl Env {
         settle: bool,
         pkg_ok: bool,
         f: &mut impl FnMut(&str, &str, bool) -> Option<T>,
-    ) -> Result<Option<T>> {
+    ) -> Result<LookupHit<T>> {
         if let Some(t) = f(level, n, pkg_ok) {
-            return Ok(Some(t));
+            return Ok(LookupHit::Found(t));
         }
         if !inside {
-            return Ok(None);
+            return Ok(LookupHit::Miss);
         }
         let kind = || scope_kind(level);
         let open_at = (settle
@@ -167,6 +282,15 @@ impl Env {
         .then(|| self.unsettled.get(level).or_else(|| self.lexical.open.get(level)))
         .flatten();
         if let Some((l, from)) = open_at {
+            if ns != NameNs::Value
+                && l.traits.iter().any(|(si, k)| *si >= *from && k.as_str() == n)
+            {
+                return Err(anyhow!(ChangesLater(format_compact!(
+                    "{n} names the trait a later statement of this {kind} declares: \
+                     declare it before its first use",
+                    kind = kind()
+                ))));
+            }
             for wu in l.waiting_uses.iter() {
                 if wu.bound.as_str() == n
                     && (!wu.values_only || ns == NameNs::Value)
@@ -200,39 +324,21 @@ impl Env {
                 bail!("import chain too deep resolving `{n}` (import cycle?)")
             }
             if let Some(e) = sn.imports.get(n) {
-                let hit = if e.keyword_anchored {
-                    self.chain_lookup(
-                        origin,
-                        &e.scope,
-                        &e.name,
-                        ns,
-                        depth + 1,
-                        settle,
-                        f,
-                    )?
-                } else {
-                    self.lookup_at(origin, &e.scope, &e.name, ns, depth + 1, settle, f)?
-                };
-                if let Some(t) = hit {
+                let hit = self.target_lookup(
+                    origin,
+                    &e.scope,
+                    &e.name,
+                    e.keyword_anchored,
+                    ns,
+                    depth + 1,
+                    settle,
+                    f,
+                )?;
+                if let LookupHit::Found(t) = hit {
                     e.used.store(true, Ordering::Relaxed);
-                    return Ok(Some(t));
+                    return Ok(LookupHit::Found(t));
                 }
-                // CR claude for claude: [bug/high] An explicit import that finds
-                // nothing falls through from here to the globs, the outer levels and
-                // the core prelude, and the refusal below leaves out `self::` and
-                // `super::` imports. So `use super::max; max(1, 2)` in a module whose
-                // parent binds `max` below the `mod` calls core's `max`, and `use
-                // self::v` in a block reads an outer block's `v`; the only sign is an
-                // unused-import warning. design/module_system.md says such an import is
-                // refused, and it is when no other name is spelled the same. Where the
-                // target exists in no namespace, refuse the name; fall through only
-                // when it exists as another kind. probe:
-                // design/review-2026-12-26/repro/x-scoping-self-import-falls-to-core.sh
-                // (x-scoping-03)
-                if settle
-                    && !e.keyword_anchored
-                    && let Some(m) = self.unsettled_module(&e.scope)
-                {
+                if settle && let Some(m) = self.unsettled_module(&e.scope) {
                     return Err(anyhow!(ChangesLater(format_compact!(
                         "{n} names what a `use` of this {kind} imports from module \
                          {}, which a later statement declares: declare the module \
@@ -240,6 +346,16 @@ impl Env {
                         written_level(m),
                         kind = kind()
                     ))));
+                }
+                if !self.target_hits_other_ns(
+                    origin,
+                    &e.scope,
+                    &e.name,
+                    e.keyword_anchored,
+                    ns,
+                    depth + 1,
+                )? {
+                    return Ok(LookupHit::Shadowed);
                 }
                 // A kind-miss on an import falls through to globs
                 // (`use gui::text::{self, *}`).
@@ -280,7 +396,7 @@ impl Env {
             // design/review-2026-12-26/repro/t-env-a-glob-before-later-mod.sh
             // (t-env-a-07)
             if let Some((_, t)) = found {
-                return Ok(Some(t));
+                return Ok(LookupHit::Found(t));
             }
         }
         if let Some(m) = later_module {
@@ -307,7 +423,7 @@ impl Env {
                 }
             }
         }
-        Ok(None)
+        Ok(LookupHit::Miss)
     }
 
     /// Whether the list being compiled at `level` declares a module named
@@ -379,16 +495,16 @@ impl Env {
         depth: usize,
         settle: bool,
         f: &mut impl FnMut(&str, &str, bool) -> Option<T>,
-    ) -> Result<Option<T>> {
+    ) -> Result<LookupHit<T>> {
         let inside = scope_is_under(origin, mod_root(from));
         for level in chain_levels(from) {
-            if let Some(t) =
-                self.lookup_in(origin, level, inside, n, ns, depth, settle, false, f)?
-            {
-                return Ok(Some(t));
+            match self.lookup_in(origin, level, inside, n, ns, depth, settle, false, f)? {
+                LookupHit::Found(t) => return Ok(LookupHit::Found(t)),
+                LookupHit::Shadowed => return Ok(LookupHit::Shadowed),
+                LookupHit::Miss => (),
             }
         }
-        Ok(None)
+        Ok(LookupHit::Miss)
     }
 
     /// Whether `n` at `lvl` names a registered package root (from the
@@ -423,10 +539,10 @@ impl Env {
                 .then(|| self.module_at(lvl, n))
                 .flatten()
         };
-        if let Some(p) =
-            self.chain_lookup(scope, scope, seg, NameNs::Module, 0, settle, &mut f)?
-        {
-            return Ok(Some(p));
+        match self.chain_lookup(scope, scope, seg, NameNs::Module, 0, settle, &mut f)? {
+            LookupHit::Found(p) => return Ok(Some(p)),
+            LookupHit::Shadowed => return Ok(None),
+            LookupHit::Miss => (),
         }
         // A dynamic module's view may keep `/sys/net` without `/sys`: the
         // descent gates, not the root.
@@ -445,9 +561,11 @@ impl Env {
         seg: &str,
         settle: bool,
     ) -> Result<Option<ModPath>> {
-        self.lookup_at(origin, cur, seg, NameNs::Module, 0, settle, &mut |lvl, n, _| {
-            self.module_at(lvl, n)
-        })
+        Ok(self
+            .lookup_at(origin, cur, seg, NameNs::Module, 0, settle, &mut |lvl, n, _| {
+                self.module_at(lvl, n)
+            })?
+            .into_option())
     }
 
     /// Resolve `name`, written at `scope`: `f` is consulted with
@@ -489,7 +607,9 @@ impl Env {
         // A bare `self` in value position is the receiver binding;
         // only `self::x` is the path keyword.
         if parts.len() == 1 && base == "self" && ns == NameNs::Value {
-            return self.chain_lookup(scope, scope, base, ns, 0, settle, &mut f);
+            return Ok(self
+                .chain_lookup(scope, scope, base, ns, 0, settle, &mut f)?
+                .into_option());
         }
         let lead = match parts[0] {
             "self" | "package" => 1,
@@ -508,10 +628,10 @@ impl Env {
         let anchor: &str = match self.path_anchor(scope, &parts[..lead])? {
             Some(anchor) => anchor,
             None if parts.len() == 1 => {
-                if let Some(t) =
-                    self.chain_lookup(scope, scope, base, ns, 0, settle, &mut f)?
-                {
-                    return Ok(Some(t));
+                match self.chain_lookup(scope, scope, base, ns, 0, settle, &mut f)? {
+                    LookupHit::Found(t) => return Ok(Some(t)),
+                    LookupHit::Shadowed => return Ok(None),
+                    LookupHit::Miss => (),
                 }
                 if ns == NameNs::Module && self.package_roots.contains(base) {
                     if let Some(t) = f("/", base, true) {
@@ -523,7 +643,9 @@ impl Env {
             None => match self.resolve_module_seg(scope, parts[0], settle)? {
                 Some(m) => {
                     let m = self.descend(scope, m, &interior[1..], settle)?;
-                    return self.lookup_at(scope, &m, base, ns, 0, settle, &mut f);
+                    return Ok(self
+                        .lookup_at(scope, &m, base, ns, 0, settle, &mut f)?
+                        .into_option());
                 }
                 None => return Ok(None),
             },
@@ -531,26 +653,31 @@ impl Env {
         // `super::x` resolves along the anchor's own chain (a super
         // anchor may be a block level). No preludes for keyword roots.
         if interior.is_empty() {
-            return self.chain_lookup(scope, anchor, base, ns, 0, settle, &mut f);
+            return Ok(self
+                .chain_lookup(scope, anchor, base, ns, 0, settle, &mut f)?
+                .into_option());
         }
-        let first = match self.chain_lookup(
-            scope,
-            anchor,
-            interior[0],
-            NameNs::Module,
-            0,
-            settle,
-            &mut |lvl, n, pkg_ok| {
-                (pkg_ok || !self.is_package_at(lvl, n))
-                    .then(|| self.module_at(lvl, n))
-                    .flatten()
-            },
-        )? {
+        let first = match self
+            .chain_lookup(
+                scope,
+                anchor,
+                interior[0],
+                NameNs::Module,
+                0,
+                settle,
+                &mut |lvl, n, pkg_ok| {
+                    (pkg_ok || !self.is_package_at(lvl, n))
+                        .then(|| self.module_at(lvl, n))
+                        .flatten()
+                },
+            )?
+            .into_option()
+        {
             Some(m) => m,
             None => bail!("no module `{}` in `{anchor}`", interior[0]),
         };
         let m = self.descend(scope, first, &interior[1..], settle)?;
-        self.lookup_at(scope, &m, base, ns, 0, settle, &mut f)
+        Ok(self.lookup_at(scope, &m, base, ns, 0, settle, &mut f)?.into_option())
     }
 
     /// Walk `segs` down from module `cur`, erroring on a missing
@@ -774,7 +901,7 @@ impl Env {
             }
             Some(_) => {
                 let p = ModPath(Path::from_iter(prefix.iter().copied()));
-                match self.canonical_modpath(scope, &p)? {
+                match self.resolve_module(scope, &p)? {
                     Some(m) => Some(UseAnchor::Module(m)),
                     None => bail!("use: no module `{p}` in scope"),
                 }
@@ -788,6 +915,143 @@ impl Env {
         name: &ModPath,
     ) -> Result<Option<ModPath>> {
         self.resolve_visible(scope, name, NameNs::Module, |lvl, n| self.module_at(lvl, n))
+    }
+
+    /// Resolve module path `name` at `scope`, refusing unsettled declarations.
+    pub fn resolve_module(
+        &self,
+        scope: &ModPath,
+        name: &ModPath,
+    ) -> Result<Option<ModPath>> {
+        self.resolve_path(scope, name, NameNs::Module, true, |lvl, n| {
+            self.module_at(lvl, n)
+        })
+    }
+
+    /// Resolve a binding through an explicit import target `(scope, name,
+    /// keyword_anchored)` as seen from `origin`, distinguishing a genuine
+    /// kind-miss (`Miss`) from a missing target (`Shadowed`).
+    pub fn resolve_import_bind(
+        &self,
+        origin: &ModPath,
+        scope: &ModPath,
+        name: &str,
+        keyword_anchored: bool,
+    ) -> Result<LookupHit<(&ModPath, &Bind)>> {
+        let hit = self.target_lookup(
+            origin,
+            scope,
+            name,
+            keyword_anchored,
+            NameNs::Value,
+            1,
+            false,
+            &mut |lvl, n, _| {
+                self.lexical.binds.get_full(lvl).and_then(|(s, vars)| {
+                    vars.get(n)
+                        .and_then(|bid| self.by_id.get(bid).map(|bind| (s, &**bind)))
+                })
+            },
+        )?;
+        match hit {
+            LookupHit::Found(b) => Ok(LookupHit::Found(b)),
+            LookupHit::Miss | LookupHit::Shadowed => {
+                if self.target_hits_other_ns(
+                    origin,
+                    scope,
+                    name,
+                    keyword_anchored,
+                    NameNs::Value,
+                    1,
+                )? {
+                    Ok(LookupHit::Miss)
+                } else {
+                    Ok(LookupHit::Shadowed)
+                }
+            }
+        }
+    }
+
+    /// Resolve a module through an explicit import target `(scope, name,
+    /// keyword_anchored)` as seen from `origin`, distinguishing a genuine
+    /// kind-miss (`Miss`) from a missing target (`Shadowed`).
+    pub fn resolve_import_module(
+        &self,
+        origin: &ModPath,
+        scope: &ModPath,
+        name: &str,
+        keyword_anchored: bool,
+    ) -> Result<LookupHit<ModPath>> {
+        let hit = self.target_lookup(
+            origin,
+            scope,
+            name,
+            keyword_anchored,
+            NameNs::Module,
+            1,
+            false,
+            &mut |lvl, n, pkg_ok| {
+                (pkg_ok || !self.is_package_at(lvl, n))
+                    .then(|| self.module_at(lvl, n))
+                    .flatten()
+            },
+        )?;
+        match hit {
+            LookupHit::Found(m) => Ok(LookupHit::Found(m)),
+            LookupHit::Miss | LookupHit::Shadowed => {
+                if self.target_hits_other_ns(
+                    origin,
+                    scope,
+                    name,
+                    keyword_anchored,
+                    NameNs::Module,
+                    1,
+                )? {
+                    Ok(LookupHit::Miss)
+                } else {
+                    Ok(LookupHit::Shadowed)
+                }
+            }
+        }
+    }
+
+    /// Look up binding `name` in glob source `glob`.
+    pub fn resolve_glob_bind(
+        &self,
+        glob: &Glob,
+        name: &str,
+    ) -> Option<(&ModPath, &Bind)> {
+        glob.find(name, &mut |lvl, n| {
+            self.lexical.binds.get_full(lvl).and_then(|(s, vars)| {
+                vars.get(n).and_then(|bid| self.by_id.get(bid).map(|bind| (s, &**bind)))
+            })
+        })
+        .map(|(_, b)| b)
+    }
+
+    /// Look up module `name` in glob source `glob`.
+    pub fn resolve_glob_module(&self, glob: &Glob, name: &str) -> Option<ModPath> {
+        glob.find(name, &mut |lvl, n| {
+            (!self.is_package_at(lvl, n)).then(|| self.module_at(lvl, n)).flatten()
+        })
+        .map(|(_, m)| m)
+    }
+
+    /// Descend `segs` from module `cur` as seen from `origin`, returning
+    /// `None` if any step does not exist.
+    pub fn descend_module(
+        &self,
+        origin: &ModPath,
+        mut cur: ModPath,
+        segs: &[&str],
+    ) -> Result<Option<ModPath>> {
+        for seg in segs {
+            match self.descend_step(origin, &cur, seg, false)? {
+                Some(next) => cur = next,
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(cur))
     }
 
     /// Completion's search from `scope` for a partial name: every scope

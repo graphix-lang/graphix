@@ -2026,3 +2026,56 @@ fn resolved_and_head_abstract_follow_alias_chains_with_cycle_guard() {
     head.seed_refs(&env);
     assert_eq!(head.resolved_abstract(), Some(box_id));
 }
+
+#[test]
+fn missing_explicit_import_does_not_fall_through_to_outer_or_core() {
+    let mut env = Env::default();
+    let ori = Arc::new(Origin::unspecified(""));
+    let pos = SourcePosition::NOWHERE;
+    let root = ModPath::root();
+    let core = ModPath::from(["core"]);
+    let outer_blk = ModPath(root.append("#do1"));
+    let inner_blk = ModPath(outer_blk.append("#do2"));
+    let sub = ModPath::from(["sub"]);
+    let m = ModPath::from(["m"]);
+    env.lexical.modules.insert_cow(root.clone());
+    env.lexical.modules.insert_cow(core.clone());
+    env.lexical.modules.insert_cow(sub.clone());
+    env.lexical.modules.insert_cow(m.clone());
+    let core_max = env.bind_variable(&core, "max", Type::Bottom, pos, ori.clone()).id;
+    let outer_v = env.bind_variable(&outer_blk, "v", Type::Bottom, pos, ori.clone()).id;
+    let m_mod = env.bind_variable(&m, "sub", Type::Bottom, pos, ori.clone()).id;
+
+    let entry = |scope: ModPath, name: &str, keyword_anchored: bool| ImportEntry {
+        scope,
+        name: name.into(),
+        keyword_anchored,
+        pos,
+        ori: ori.clone(),
+        name_at: pos,
+        used: Default::default(),
+    };
+    // `use self::max` in inner_blk when `/` has no `max`: must NOT fall through to `/core::max`
+    env.import(&inner_blk, "max", entry(root.clone(), "max", true), false).unwrap();
+    // `use self::v` in inner_blk when `/` has no `v`: must NOT fall through to `outer_blk::v`
+    env.import(&inner_blk, "v", entry(root.clone(), "v", true), false).unwrap();
+    // `use super::sub` + `use m::*` in inner_blk where `/sub` IS a module (kind-miss in Value):
+    // MUST still fall through to `use m::*` and find `m::sub`!
+    env.import(&inner_blk, "sub", entry(root.clone(), "sub", true), false).unwrap();
+    env.import_glob(&inner_blk, Glob::Module(m.clone()));
+
+    assert_eq!(
+        env.lookup_bind(&outer_blk, &ModPath::from(["max"])).unwrap().map(|(_, b)| b.id),
+        Some(core_max)
+    );
+    assert_eq!(
+        env.lookup_bind(&outer_blk, &ModPath::from(["v"])).unwrap().map(|(_, b)| b.id),
+        Some(outer_v)
+    );
+    assert!(env.lookup_bind(&inner_blk, &ModPath::from(["max"])).unwrap().is_none());
+    assert!(env.lookup_bind(&inner_blk, &ModPath::from(["v"])).unwrap().is_none());
+    assert_eq!(
+        env.lookup_bind(&inner_blk, &ModPath::from(["sub"])).unwrap().map(|(_, b)| b.id),
+        Some(m_mod)
+    );
+}

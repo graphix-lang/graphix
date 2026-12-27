@@ -1135,3 +1135,80 @@ run!(
     is(Value::I64(42));
     FuseExpect::None
 );
+
+// Struct literal and `{s with ..}` evaluate fields in written order for both
+// writes and raises, while laying out fields in canonical sorted-name order.
+run!(
+    struct_literal_and_with_writes_in_written_order,
+    r#"{
+        let f = |n: i64| {
+            let mut xs = "none";
+            let mut xw = "none";
+            let ws = {z: { xs <- n ~ "first"; 1 }, a: { xs <- n ~ "second"; 2 }};
+            let base = {a: 0, m: 9, z: 0};
+            let ww = {base with z: { xw <- n ~ "first"; 3 }, a: { xw <- n ~ "second"; 4 }};
+            (xs, xw, ws.a, ws.z, ww.a, ww.m, ww.z)
+        };
+        let r = f(1);
+        select (r.0, r.1) {
+            ("second", "second") => r,
+            _ => never()
+        }
+    }"#,
+    prints(r#"["second", "second", i64:2, i64:1, i64:4, i64:9, i64:3]"#);
+    FuseExpect::Jit
+);
+
+run!(
+    struct_literal_and_with_raises_in_written_order,
+    r#"{
+        let tag = |e: string| select e { s if str::contains(#part: "remainder", s) => "z", _ => "a" };
+        let f = |n: i64| {
+            let mut s = [];
+            let mut w = [];
+            let rs = { catch(e) s <- e ~ array::push(s, tag("[e]")); {z: (n %? 0)?, a: (n /? 0)?} };
+            let base = {a: 0, z: 0};
+            let rw = { catch(e) w <- e ~ array::push(w, tag("[e]")); {base with z: (n %? 0)?, a: (n /? 0)?} };
+            (s, w)
+        };
+        let r = f(1);
+        select (array::len(r.0), array::len(r.1)) {
+            (2, 2) => r,
+            _ => never()
+        }
+    }"#,
+    prints(r#"[["z", "a"], ["z", "a"]]"#);
+    FuseExpect::Jit
+);
+
+run!(
+    struct_with_union_source_evaluates_in_written_order,
+    r#"{
+        let f = |s: [{a: i64, z: i64}, {a: i64, m: i64, z: i64}], n: i64| {
+            let mut x = "none";
+            let out = {s with z: { x <- n ~ "first"; 10 }, a: { x <- n ~ "second"; 20 }};
+            (x, out.a, out.z)
+        };
+        let r = f({a: 1, m: 2, z: 3}, 1);
+        select r.0 {
+            "second" => r,
+            _ => never()
+        }
+    }"#,
+    prints(r#"["second", i64:20, i64:10]"#);
+    FuseExpect::Jit
+);
+
+run!(
+    constant_struct_literal_in_fused_map_stays_sorted,
+    r#"{
+        let f = |k: string| #[native] {
+            let m = { "k" => {z: 1, a: 2, m: 3} };
+            let s = m{k}$;
+            (s.a, s.m, s.z)
+        };
+        f("k")
+    }"#,
+    prints("[i64:2, i64:3, i64:1]");
+    FuseExpect::Jit
+);

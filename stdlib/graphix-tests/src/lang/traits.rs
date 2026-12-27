@@ -7166,3 +7166,141 @@ run!(
         let f = |x: i64| Base::b(x)
     "#
 );
+
+// List and interface trait declarations reserve their names against outer and
+// core traits for `use`, qualified calls, and `impl`.
+run!(
+    use_through_list_trait_shadows_outer_and_core_traits,
+    r#"{
+        trait Show { val count: fn(self) -> i64 };
+        impl Show for i64 { let count = |s| 1 };
+        let a = {
+            trait Show { val count: fn(self) -> i64 };
+            impl Show for i64 { let count = |s| 99 };
+            use Show::count;
+            use Show as S;
+            (count(1), S::count(1), Show::count(1))
+        };
+        let b = {
+            trait Display { val show: fn(self) -> string };
+            impl Display for i64 { let show = |x| "mine [x]" };
+            use Display::show;
+            show(1)
+        };
+        let c = {
+            trait Collection { val total: fn(self) -> i64 };
+            impl Collection for i64 { let total = |s| 77 };
+            use Collection as C;
+            C::total(1)
+        };
+        let d = {
+            trait Eq { val eq: fn(self, other: self) -> string };
+            impl Eq for i64 { let eq = |x, y| "mine" };
+            use Eq::eq;
+            eq(1, 1)
+        };
+        (a, b, c, d)
+    }"#,
+    prints(r#"[[i64:99, i64:99, i64:99], "mine 1", i64:77, "mine"]"#);
+    FuseExpect::Jit
+);
+
+run!(
+    interface_use_of_core_named_trait_binds_own_trait,
+    is(Value::I64(99)),
+    "/test.gx" => r#"
+        mod kd;
+        let result = kd::g(1)
+    "#,
+    "/test/kd.gxi" => r#"
+        trait Collection { val total: fn(self) -> i64 };
+        use Collection as C;
+        impl Collection for i64;
+        val g: fn<'a: C>(x: 'a) -> i64
+    "#,
+    "/test/kd.gx" => r#"
+        impl Collection for i64 { let total = |s| 99 };
+        let g = |x| Collection::total(x)
+    "#;
+    FuseExpect::Jit
+);
+
+run!(
+    call_above_list_trait_refused_even_with_outer_trait,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl Show for i64 { let show = |s| "outer" };
+        {
+            let v = Show::show(1);
+            trait Show { val show: fn(self) -> i64 };
+            impl Show for i64 { let show = |s| 100 };
+            (v, Show::show(1))
+        }
+    }"#,
+    refused("Show names the trait a later statement");
+    FuseExpect::None
+);
+
+run!(
+    impl_above_list_trait_refused_even_with_outer_trait,
+    r#"{
+        trait A { val m: fn(self) -> string };
+        {
+            impl A for i64 { let m = |s| "outer A" };
+            trait A { val m: fn(self) -> i64 };
+            impl A for i64 { let m = |s| 7 };
+            A::m(1)
+        }
+    }"#,
+    refused("A names the trait a later statement");
+    FuseExpect::None
+);
+
+run!(
+    use_method_above_list_trait_refused_even_with_outer_trait,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl Show for i64 { let show = |s| "outer" };
+        {
+            use Show::show;
+            trait Show { val show: fn(self) -> i64 };
+            impl Show for i64 { let show = |s| 100 };
+            show(1)
+        }
+    }"#,
+    refused("Show names the trait a later statement");
+    FuseExpect::None
+);
+
+run!(
+    use_alias_above_list_trait_refused_even_with_outer_trait,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl Show for i64 { let show = |s| "outer" };
+        {
+            use Show as S;
+            trait Show { val show: fn(self) -> i64 };
+            impl Show for i64 { let show = |s| 100 };
+            S::show(1)
+        }
+    }"#,
+    refused("Show names the trait a later statement");
+    FuseExpect::None
+);
+
+run!(
+    read_through_alias_above_list_trait_refused,
+    r#"{
+        trait S { val show: fn(self) -> string };
+        impl S for i64 { let show = |s| "outer" };
+        {
+            let v = S::show(1);
+            trait Show { val show: fn(self) -> i64 };
+            impl Show for i64 { let show = |s| 100 };
+            use Show as S;
+            v
+        }
+    }"#,
+    refused("imports from a declaration later");
+    FuseExpect::None
+);

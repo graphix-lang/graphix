@@ -5,6 +5,7 @@ use crate::{
     format_with_flags,
     typ::{Bound, FnArgKind, FnArgType, FnType, Mutability, Type, TypeRef},
 };
+use ahash::AHashSet;
 use bytes::Bytes;
 use chrono::prelude::*;
 use enumflags2::BitFlags;
@@ -1488,8 +1489,8 @@ macro_rules! structure {
     ($inner:expr) => {
         (collection::vec((field_name(), decorated($inner)), (1, 10)), trailers())
             .prop_map(|(mut a, trailers)| {
-                a.sort_by_key(|(n, _)| n.clone());
-                a.dedup_by_key(|(n, _)| n.clone());
+                let mut seen: LPooled<AHashSet<ArcStr>> = LPooled::take();
+                a.retain(|(n, _)| seen.insert(n.clone()));
                 trailers.on(a.iter_mut().map(|(_, e)| e));
                 ExprKind::Struct(StructExpr { args: Arc::from_iter(a) }).to_expr_nopos()
             })
@@ -1616,8 +1617,8 @@ macro_rules! structwith {
         ($inner, collection::vec((field_name(), decorated($inner)), (1, 10)), trailers())
             .prop_map(|(source, mut replace, trailers)| {
                 let source = Arc::new(source);
-                replace.sort_by_key(|(f, _)| f.clone());
-                replace.dedup_by_key(|(f, _)| f.clone());
+                let mut seen: LPooled<AHashSet<ArcStr>> = LPooled::take();
+                replace.retain(|(f, _)| seen.insert(f.clone()));
                 trailers.on(replace.iter_mut().map(|(_, e)| e));
                 ExprKind::StructWith(StructWithExpr {
                     source,

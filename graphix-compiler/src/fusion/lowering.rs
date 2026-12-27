@@ -587,8 +587,9 @@ fn node_const_value_inner(node: &Node) -> Option<Value> {
             Some(crate::rep::make_variant(v.tag.clone(), vals.drain(..)))
         }
         NodeView::Struct(st) => {
-            let mut vals = const_values(&st.n)?;
-            let fields = st.names.iter().cloned().zip(vals.drain(..));
+            let vals = const_values(&st.n)?;
+            let fields =
+                st.sorted.iter().map(|&i| (st.names[i].clone(), vals[i].clone()));
             Some(crate::rep::structure(fields))
         }
         NodeView::Map(m) => const_map(&m.n),

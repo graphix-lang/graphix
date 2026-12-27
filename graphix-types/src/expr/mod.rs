@@ -1883,6 +1883,7 @@ impl Expr {
                 for (name, e) in args.iter() {
                     fields.push((name.clone(), e.literal_value()?))
                 }
+                fields.sort_unstable_by(|a, b| a.0.cmp(&b.0));
                 Some(rep::structure(fields.drain(..)))
             }
             ExprKind::Map { args } => {

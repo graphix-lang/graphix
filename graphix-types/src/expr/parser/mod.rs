@@ -1342,33 +1342,17 @@ fn struct_field(i: &mut Input) -> R<(ArcStr, Expr)> {
 }
 
 /// The `name: value, name, ..` field list of a struct literal or a
-/// functional update: names unique, sorted by name; decorations above a
-/// field attach to its value.
+/// functional update: names unique, kept in written order; decorations above
+/// a field attach to its value.
 fn struct_fields(i: &mut Input) -> R<LPooled<Vec<(ArcStr, Expr)>>> {
     let start = i.mark();
-    let (mut fields, _) =
-        comma_items(i, &struct_field, &|i| i.token('}').map(drop), false)?;
+    let (fields, _) = comma_items(i, &struct_field, &|i| i.token('}').map(drop), false)?;
     let end = i.pos();
-    // CR claude for eric: [bug/medium] Sorting the fields here also decides the order
-    // they evaluate in: `Struct::compile` and `StructWith::compile` build their
-    // children in this order, so the raises and `<-` writes in the fields of a struct
-    // literal or a `{s with ..}` happen in the order of the field names, in the
-    // node-walk and in kernels. A tuple, a map literal and a call's labeled arguments
-    // run in written order, and the header of effect_order.rs states that rule for
-    // composite literals. `{z: { x <- n ~ "first"; 1 }, a: { x <- n ~ "second"; 2 }}`
-    // leaves x at "first", where the same blocks in a tuple, or with the two names
-    // swapped, leave "second": renaming a field can change a program's result, and
-    // neither the book nor the skill says so. Decide the rule. Name order: document it
-    // for structs and correct that header. Written order: the children go in written
-    // order, each with its sorted slot, and `emit_struct_new_node` and
-    // `emit_struct_with_node` must evaluate the fields before they lay out the pairs,
-    // since today they do both in one pass; add a struct and a `with` case for raises
-    // and writes. That also changes design/formatter.md, which keeps the AST's fields
-    // sorted and says the written order (`Expr::pos` of the values, which `Expr`
-    // equality ignores) decides nothing. probe:
-    // design/review-2026-12-26/repro/c-data-cost-struct-field-order.gx The choice is
-    // D98 in cr-discuss.md. (c-data-cost-01)
-    match sort_unique(&mut fields, |(n, _)| n) {
+    let unique = {
+        let mut seen: LPooled<AHashSet<&str>> = LPooled::take();
+        fields.iter().all(|(n, _)| seen.insert(n.as_str()))
+    };
+    match unique {
         true => Ok(fields),
         false => Err(i.refuse_from(start, end, "struct fields must be unique")),
     }

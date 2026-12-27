@@ -10,7 +10,7 @@ use crate::{
     stack::ensure_sufficient,
     typ::Type,
 };
-use ahash::AHashSet;
+use ahash::AHashMap;
 use anyhow::{Result, bail};
 use arcstr::ArcStr;
 use compact_str::{CompactString, format_compact};
@@ -111,17 +111,34 @@ pub(super) fn items_bound_names<'a>(
     })
 }
 
-/// Leading path segments of multi-segment `use` items (and globs), other than
-/// the path keywords `self`, `super` and `package`.
-pub(super) fn items_lead_segments<'a>(
+/// Leading path segments of multi-segment `use` items (and globs), or a
+/// renamed single-segment item (`use S as S2`), other than the path keywords
+/// `self`, `super` and `package`.
+pub(super) fn items_waiting_deps<'a>(
     items: &'a [UseItem],
 ) -> impl Iterator<Item = &'a str> {
     items.iter().filter_map(|item| {
         let mut parts = Path::parts(&*item.path.0);
         let first = parts.next()?;
-        let _second = parts.next()?;
-        (!matches!(first, "self" | "super" | "package")).then_some(first)
+        if matches!(first, "self" | "super" | "package" | "*") {
+            return None;
+        }
+        match parts.next() {
+            Some(_) => Some(first),
+            None => item.rename.as_ref().filter(|r| r.as_str() != first).map(|_| first),
+        }
     })
+}
+
+/// First (or only) segment of each `use` item that may name a trait declared
+/// in the current list, stripping a leading `self` when at a module root.
+pub(super) fn items_trait_segments<'a>(
+    items: &'a [UseItem],
+    at_mod_root: bool,
+) -> impl Iterator<Item = &'a str> {
+    items
+        .iter()
+        .filter_map(move |item| item_first_segment(item, at_mod_root).map(|(seg, _)| seg))
 }
 
 /// Names a `use` statement binds in the current scope (non-glob items).
@@ -133,14 +150,25 @@ fn use_bound_names<'a>(e: &'a Expr) -> impl Iterator<Item = &'a str> {
     items_bound_names(items)
 }
 
-/// Leading path segments of `e`'s multi-segment items (and globs), other than
-/// the path keywords `self`, `super` and `package`.
-fn use_lead_segments<'a>(e: &'a Expr) -> impl Iterator<Item = &'a str> {
+/// Segments of `e` that may read a name bound by another `use` in the same list.
+fn use_waiting_deps<'a>(e: &'a Expr) -> impl Iterator<Item = &'a str> {
     let items = match &e.kind {
         ExprKind::Use { names, .. } => &names[..],
         _ => &[],
     };
-    items_lead_segments(items)
+    items_waiting_deps(items)
+}
+
+/// First (or only) segment of each item in `e` that may name a trait of this list.
+fn use_trait_segments<'a>(
+    e: &'a Expr,
+    at_mod_root: bool,
+) -> impl Iterator<Item = &'a str> {
+    let items = match &e.kind {
+        ExprKind::Use { names, .. } => &names[..],
+        _ => &[],
+    };
+    items_trait_segments(items, at_mod_root)
 }
 
 /// `use` statements in a statement list that could not be installed when
@@ -150,22 +178,24 @@ pub(crate) struct WaitingUses<'a> {
     waiting: SmallVec<[&'a Expr; 8]>,
     modules: SmallVec<[&'a str; 8]>,
     traits: SmallVec<[(usize, &'a str); 4]>,
+    settled_from: usize,
+    at_mod_root: bool,
 }
 
-/// First non-`self` segment of a multi-segment `use` item path, along with
-/// whether there is exactly one segment after it (`Lead::X` or `Lead::*`).
-fn item_lead_segment(item: &UseItem) -> Option<(&str, bool)> {
+/// First (or only) segment of a `use` item path that may name a declaration of
+/// the current list, along with the count of segments after it (`0` for `T` /
+/// `T as S`, `1` for `T::x` / `T::*`, `>= 2` for deeper paths).
+fn item_first_segment(item: &UseItem, at_mod_root: bool) -> Option<(&str, usize)> {
     let mut parts = Path::parts(&*item.path.0);
     let first = match parts.next()? {
-        "self" => parts.next()?,
+        "self" if at_mod_root => parts.next()?,
+        "self" | "super" | "package" | "*" => return None,
         seg => seg,
     };
-    if matches!(first, "super" | "package") {
+    if matches!(first, "self" | "super" | "package" | "*") {
         return None;
     }
-    let _second = parts.next()?;
-    let two_segs = parts.next().is_none();
-    Some((first, two_segs))
+    Some((first, parts.count()))
 }
 
 impl<'a> WaitingUses<'a> {
@@ -177,9 +207,17 @@ impl<'a> WaitingUses<'a> {
         if self.waiting.is_empty() {
             return (uses, globs);
         }
-        let mut reachable: LPooled<AHashSet<&str>> = LPooled::take();
-        reachable.extend(self.modules.iter().copied());
-        reachable.extend(self.traits.iter().map(|(_, n)| *n));
+        // Map reachable names to `Some(stmt_idx)` when they name an uncompiled
+        // trait of this list, or `None` when they name a module or non-trait.
+        let mut reachable: LPooled<AHashMap<&str, Option<usize>>> = LPooled::take();
+        for &m in self.modules.iter() {
+            reachable.insert(m, None);
+        }
+        for &(si, t) in self.traits.iter() {
+            if si >= self.settled_from {
+                reachable.insert(t, Some(si));
+            }
+        }
         let mut marked: SmallVec<[bool; 8]> =
             smallvec::smallvec![false; self.waiting.len()];
         loop {
@@ -190,13 +228,26 @@ impl<'a> WaitingUses<'a> {
                 }
                 let ExprKind::Use { names, .. } = &e.kind else { continue };
                 let depends = names.iter().any(|item| {
-                    item_lead_segment(item)
-                        .is_some_and(|(lead, _)| reachable.contains(lead))
+                    item_first_segment(item, self.at_mod_root)
+                        .is_some_and(|(lead, _)| reachable.contains_key(lead))
                 });
                 if depends {
                     marked[idx] = true;
                     progress = true;
-                    reachable.extend(use_bound_names(e));
+                    for item in names.iter() {
+                        if item.is_glob() {
+                            continue;
+                        }
+                        let Some(bound) =
+                            item.bound_name().or_else(|| Path::basename(&*item.path.0))
+                        else {
+                            continue;
+                        };
+                        let trait_stmt = item_first_segment(item, self.at_mod_root)
+                            .filter(|(_, rem)| *rem == 0)
+                            .and_then(|(lead, _)| reachable.get(lead).copied().flatten());
+                        reachable.entry(bound).or_insert(trait_stmt);
+                    }
                 }
             }
             if !progress {
@@ -209,15 +260,17 @@ impl<'a> WaitingUses<'a> {
             }
             let ExprKind::Use { names, .. } = &e.kind else { continue };
             for item in names.iter() {
-                let (values_only, lead_trait_stmt) = match item_lead_segment(item) {
-                    Some((lead, true)) => {
-                        match self.traits.iter().find(|(_, t)| *t == lead) {
-                            Some((si, _)) => (true, Some(*si)),
-                            None => (false, None),
+                let (values_only, lead_trait_stmt) =
+                    match item_first_segment(item, self.at_mod_root) {
+                        Some((lead, 0)) => {
+                            (false, reachable.get(lead).copied().flatten())
                         }
-                    }
-                    _ => (false, None),
-                };
+                        Some((lead, 1)) => match reachable.get(lead).copied().flatten() {
+                            Some(si) => (true, Some(si)),
+                            None => (false, None),
+                        },
+                        _ => (false, None),
+                    };
                 let path = format_compact!("{}", item.path);
                 if item.is_glob() {
                     globs.push(WaitingGlob { path, values_only, lead_trait_stmt });
@@ -286,26 +339,11 @@ impl<'a> WaitingUses<'a> {
                 // simply count as binding every lead. probe:
                 // design/review-2026-12-26/repro/x-scoping-use-order-with-glob.sh
                 // (x-scoping-05)
-                // CR claude for claude: [bug/high] A `use` is held back here only for a
-                // name another waiting `use` binds, never for a trait this list
-                // declares, though `WaitingUses::traits` has them. So `use Eq::eq` or
-                // `use Eq as E` installs before the list's own `trait Eq` exists and
-                // binds the outer or core trait of that name, for good and with no
-                // warning. In a script, `trait Eq { val eq: fn(self, other: self) ->
-                // string }; impl Eq for i64 { let eq = |a, b| "mine" }; use Eq::eq;
-                // eq(1, 1)` calls core's and gives true, and a script with its own
-                // `trait Display { val show .. }` is refused at `use Display::show;
-                // show(1)` with "show not defined". `drain_sig_uses` has the same test
-                // and the same bug in an interface. In both places hold back a `use`
-                // whose first or only segment names a trait of the list that has not
-                // compiled yet. One written above its trait is then resolved by
-                // `compile_use` at its own statement, still before the trait: refuse it
-                // there, as it is refused today when no outer trait has the name.
-                // probe:
-                // design/review-2026-12-26/repro/t-env-a-use-through-list-trait.gx and
-                // design/review-2026-12-26/repro/t-env-a-use-core-named-trait.sh
-                // (t-env-a-01)
-                let blocked = use_lead_segments(e).any(|lead| {
+                let blocked = use_trait_segments(e, self.at_mod_root).any(|lead| {
+                    self.traits
+                        .iter()
+                        .any(|(si, t)| *si >= self.settled_from && *t == lead)
+                }) || use_waiting_deps(e).any(|lead| {
                     self.waiting.iter().enumerate().any(|(j, other)| {
                         j != i && use_bound_names(other).any(|b| b == lead)
                     })
@@ -344,7 +382,9 @@ impl<'a> WaitingUses<'a> {
         ctx: &mut CompileCtx,
         flags: BitFlags<CFlag>,
         scope: &Scope,
+        settled_from: usize,
     ) -> Result<()> {
+        self.settled_from = settled_from;
         if self.waiting.is_empty() {
             return Ok(());
         }
@@ -386,7 +426,8 @@ pub(crate) fn install_uses<'a>(
             traits.push((i, t.name.as_str()));
         }
     }
-    let mut wu = WaitingUses { waiting, modules, traits };
+    let at_mod_root = crate::mod_root(&scope.lexical) == &**scope.lexical;
+    let mut wu = WaitingUses { waiting, modules, traits, settled_from: 0, at_mod_root };
     wu.drain_installable(ctx, flags, scope)?;
     Ok(wu)
 }
@@ -472,7 +513,7 @@ fn resolve_use_item(
             // `use m;` — a single segment names a module; importing
             // it means importing the name from its parent
             let p = ModPath(Path::from_iter([base]));
-            match env.canonical_modpath(&scope.lexical, &p)? {
+            match env.resolve_module(&scope.lexical, &p)? {
                 Some(m) => (modpath(Path::dirname(&*m).unwrap_or("/")), false),
                 None => bail!("use: no module `{base}` in scope"),
             }

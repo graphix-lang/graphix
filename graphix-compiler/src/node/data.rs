@@ -93,8 +93,14 @@ pub struct Struct {
     slept: WakeBit,
     pub(crate) spec: Arc<Expr>,
     pub typ: Type,
+    /// Field names in written order, aligned with [`Self::n`].
     pub names: Box<[ArcStr]>,
+    /// Field expressions in written order, so effects, raises and writes run
+    /// in written order.
     pub n: Box<[Node]>,
+    /// Written indices in canonical sorted-name order: `sorted[s]` is the
+    /// index into `names` and `n` for sorted field slot `s`.
+    pub sorted: Box<[usize]>,
     resident: TagValue,
     pub(crate) fork: ForkSite,
 }
@@ -107,11 +113,14 @@ impl Struct {
         n: Box<[Node]>,
         fork: ForkSite,
     ) -> Node {
+        let mut sorted: Box<[usize]> = (0..names.len()).collect();
+        sorted.sort_unstable_by(|&a, &b| names[a].cmp(&names[b]));
         Node::new(Self {
             spec,
             typ,
             names,
             n,
+            sorted,
             resident: TagValue::phantom(),
             slept: WakeBit::default(),
             fork,
@@ -131,10 +140,11 @@ impl Struct {
             .iter()
             .map(|(_, e)| compile(ctx, flags, e.clone(), scope, top_id))
             .collect::<Result<Box<[_]>>>()?;
-        let typs = names
+        let mut sorted: SmallVec<[usize; 8]> = (0..names.len()).collect();
+        sorted.sort_unstable_by(|&a, &b| names[a].cmp(&names[b]));
+        let typs = sorted
             .iter()
-            .zip(n.iter())
-            .map(|(n, a)| (n.clone(), a.typ().clone(), WrittenAt::NOWHERE));
+            .map(|&i| (names[i].clone(), n[i].typ().clone(), WrittenAt::NOWHERE));
         let typ = Type::Struct(TypSlice::from_iter(typs));
         Ok(Self::with(spec, typ, names, n, Default::default()))
     }
@@ -182,13 +192,15 @@ impl Update for Struct {
             }),
         };
         let held = held.as_ref().and_then(rep::struct_fields);
-        let iter =
-            self.names.iter().zip(prods).enumerate().map(|(i, (name, tv))| match held {
+        let iter = self.sorted.iter().enumerate().map(|(s, &w)| {
+            let tv = &prods[w];
+            match held {
                 Some(held) if !(tv.tag().triggers() || tv.tag().moved()) => {
-                    held[i].clone()
+                    held[s].clone()
                 }
-                _ => rep::make_field(name.clone(), tv.value_cloned()),
-            });
+                _ => rep::make_field(self.names[w].clone(), tv.value_cloned()),
+            }
+        });
         let v = rep::structure_of_fields(iter);
         self.resident.set(TagValue::tagged(v, tag))
     }
@@ -196,7 +208,7 @@ impl Update for Struct {
     super::typed_by_row!();
 
     fn emit_clif(&self, cx: &mut BodyCx) -> Result<CompiledExpr> {
-        emit_struct_new_node(cx, &self.names, &self.n)
+        emit_struct_new_node(cx, &self.names, &self.n, &self.sorted)
     }
 }
 
@@ -1110,7 +1122,17 @@ impl Struct {
         check: bool,
     ) -> Result<()> {
         let Type::Struct(typs) = &self.typ else { unreachable!("Struct::typ") };
-        typecheck_parts(ctx, child, check, &mut self.n, typs.iter().map(|(_, t, _)| t))
+        for n in self.n.iter_mut() {
+            wrap!(n, child(n, ctx))?
+        }
+        if !check {
+            return Ok(());
+        }
+        for ((_, t, _), &w) in typs.iter().zip(self.sorted.iter()) {
+            let n = &self.n[w];
+            wrap!(n, t.check_contains(&ctx.env, n.typ()))?
+        }
+        Ok(())
     }
 }
 

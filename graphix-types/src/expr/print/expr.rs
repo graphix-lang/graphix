@@ -24,7 +24,6 @@ use compact_str::{CompactString, format_compact};
 use netidx_core::path::Path;
 use netidx_value::Value;
 use poolshark::local::LPooled;
-use smallvec::SmallVec;
 use std::{
     cell::Cell,
     fmt::{self, Formatter, Write},
@@ -475,7 +474,7 @@ fn puns(name: &str, e: &Expr) -> bool {
 
 /// The fields of a struct literal or a functional update, flat.
 fn write_fields(f: &mut Formatter<'_>, fields: &[(ArcStr, Expr)]) -> fmt::Result {
-    for (i, (name, e)) in as_written(fields).into_iter().enumerate() {
+    for (i, (name, e)) in fields.iter().enumerate() {
         if i > 0 {
             write!(f, ", ")?
         }
@@ -491,9 +490,8 @@ fn write_fields(f: &mut Formatter<'_>, fields: &[(ArcStr, Expr)]) -> fmt::Result
 /// The fields of a struct literal or a functional update, one to a line.
 fn pretty_fields(buf: &mut PrettyBuf, fields: &[(ArcStr, Expr)]) -> fmt::Result {
     buf.nested(|buf| {
-        let fields = as_written(fields);
         let below = fields.last().map(|(_, e)| below_of(e)).unwrap_or(&[]);
-        let item = |buf: &mut PrettyBuf, (name, e): &&(ArcStr, Expr)| {
+        let item = |buf: &mut PrettyBuf, (name, e): &(ArcStr, Expr)| {
             write_leading(buf, &e.dec)?;
             match puns(name, e) {
                 true => writeln!(buf, "{name}"),
@@ -503,7 +501,7 @@ fn pretty_fields(buf: &mut PrettyBuf, fields: &[(ArcStr, Expr)]) -> fmt::Result 
                 }
             }
         };
-        pretty_separated(buf, &fields, ",", item, |(_, e)| eol_of(e), below)
+        pretty_separated(buf, fields, ",", item, |(_, e)| eol_of(e), below)
     })
 }
 
@@ -556,17 +554,6 @@ impl PrettyDisplay for StructExpr {
         pretty_fields(buf, &self.args)?;
         writeln!(buf, "}}")
     }
-}
-
-/// Struct fields in the order they were written, which is the order of
-/// their values' positions; compiler-built values have none and keep
-/// the order of their names.
-fn as_written(fields: &[(ArcStr, Expr)]) -> SmallVec<[&(ArcStr, Expr); 16]> {
-    let mut fields: SmallVec<[&(ArcStr, Expr); 16]> = fields.iter().collect();
-    if print_as_written() {
-        fields.sort_by_key(|(_, e)| (e.pos.line, e.pos.column));
-    }
-    fields
 }
 
 /// Whether `e` can be the bare source of a postfix operator without parens:

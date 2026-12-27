@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    expr::ModuleKind,
+    expr::{Load, ModuleKind},
     ide::{Ide, IdeMode},
 };
 use arcstr::literal;
@@ -216,5 +216,278 @@ fn script_sig_refuses_body_typedef_shadow_and_accepts_linked_repeated_head_impl(
         &body,
         Some(&sig),
     )?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scoping_and_struct_order_compile_and_eval_pins() -> Result<()> {
+    use crate::rt::{GXConfig, GXEvent, GXRt};
+    use netidx_value::Value;
+    use poolshark::global::GPooled;
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+
+    let compile_check = |src: &str| -> Result<()> {
+        let mut state = GXRt::new_state()?;
+        let ori = Origin::new(None, Source::Unspecified, ArcStr::from(src));
+        let exprs = parser::parse(ori.clone())?;
+        let mut wrapped = Expr::new(
+            ExprKind::Block { exprs: exprs.clone() },
+            crate::SourcePosition { line: 1, column: 1 },
+        );
+        wrapped.ori = Arc::new(ori);
+        crate::compile_script(
+            &mut state.view(),
+            CFlag::CheckOnly.into(),
+            &Scope::root(),
+            wrapped,
+            &exprs,
+            None,
+        )?;
+        Ok(())
+    };
+
+    async fn eval_last(
+        src: &str,
+        fuse: bool,
+        expect_updates: usize,
+    ) -> Result<Vec<Value>> {
+        let state = GXRt::new_state()?;
+        let (tx, mut rx) = mpsc::channel::<GPooled<Vec<GXEvent>>>(100);
+        let flags = if fuse { BitFlags::empty() } else { CFlag::FusionDisabled.into() };
+        let gx = GXConfig::builder(state, tx).flags(flags).build()?.start().await?;
+        let compiled = gx.load(Load::Text(ArcStr::from(src))).await?;
+        let target = compiled.exprs.last().expect("expr").id;
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_millis(500), async {
+            while let Some(mut b) = rx.recv().await {
+                for e in b.drain(..) {
+                    if let GXEvent::Updated(id, v) = e
+                        && id == target
+                    {
+                        out.push(v);
+                        if out.len() >= expect_updates {
+                            return;
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        Ok(out)
+    }
+
+    // c-bind-01: explicit generic lambda with use in body / above use / fresh is refused
+    for src in [
+        r#"let mut acc = {a: ["s"]}; let f = |x: 'a| { use self::acc; (acc.a, x) }; f(1)"#,
+        r#"let mut acc = {a: ["s"]}; let f = |x: 'a| { use self::acc as b; (b.a, x) }; f(1)"#,
+        r#"let mut acc = {a: ["s"]}; let f = |x: 'a| { let v = (b.a, x); use self::acc as b; v }; f(1)"#,
+        r#"let mut acc = {a: ["s"]}; let f = |x: 'a| fresh x { use self::acc as b; (b.a, x) }; f(1)"#,
+    ] {
+        let msg = format!("{:#}", compile_check(src).unwrap_err());
+        assert!(
+            msg.contains("a generic function cannot capture `acc`"),
+            "{src} -> {msg}"
+        );
+    }
+
+    // c-bind-01: runtime soundness pin (0x4141414141414141 write after renamed use in body)
+    let unsound_src = r#"
+        let mut acc = {a: ["s"]};
+        let f = |x| { use self::acc as b; (b.a, x) };
+        let z = f(1);
+        acc <- {a: [4702111234474983745]};
+        let g = |i| { let v = z.0[0]$; "[v]-[i]" };
+        g(1)
+    "#;
+    for fuse in [false, true] {
+        let vals = eval_last(unsound_src, fuse, 2).await?;
+        let rendered: Vec<String> = vals.iter().map(|v| format!("{v}")).collect();
+        assert_eq!(rendered, vec!["\"s-1\"", "\"4702111234474983745-1\""], "fuse={fuse}");
+    }
+
+    // x-scoping-02 & t-env-a-01: trait in list shadows outer trait for use/call/impl
+    let shadow_src = r#"
+        trait Show { val count: fn(self) -> i64 };
+        impl Show for i64 { let count = |s| 1 };
+        let r = {
+            trait Show { val count: fn(self) -> i64 };
+            impl Show for i64 { let count = |s| 99 };
+            use Show::count;
+            use Show as S;
+            (count(1), S::count(1), Show::count(1))
+        };
+        r
+    "#;
+    for fuse in [false, true] {
+        let vals = eval_last(shadow_src, fuse, 1).await?;
+        assert_eq!(vals.len(), 1, "fuse={fuse}");
+        assert_eq!(
+            crate::rep::tuple_elems(&vals[0]),
+            Some([Value::I64(99), Value::I64(99), Value::I64(99)].as_slice()),
+            "fuse={fuse}"
+        );
+    }
+
+    for (src, needle) in [
+        (
+            r#"trait Show { val show: fn(self) -> string };
+               impl Show for i64 { let show = |s| "outer" };
+               { let v = Show::show(1); trait Show { val show: fn(self) -> i64 }; (v, Show::show(1)) }"#,
+            "Show names the trait a later statement",
+        ),
+        (
+            r#"trait A { val m: fn(self) -> string };
+               { impl A for i64 { let m = |s| "outer" }; trait A { val m: fn(self) -> i64 }; A::m(1) }"#,
+            "A names the trait a later statement",
+        ),
+        (
+            r#"trait Show { val show: fn(self) -> string };
+               { use Show::show; trait Show { val show: fn(self) -> i64 }; show(1) }"#,
+            "Show names the trait a later statement",
+        ),
+        (
+            r#"trait Show { val show: fn(self) -> string };
+               { use Show as S; trait Show { val show: fn(self) -> i64 }; S::show(1) }"#,
+            "Show names the trait a later statement",
+        ),
+    ] {
+        let msg = format!("{:#}", compile_check(src).unwrap_err());
+        assert!(msg.contains(needle), "{src} -> {msg}");
+    }
+
+    // t-env-a-01: .gxi `use T as C` shadows outer/core trait `T`
+    {
+        let mut state = GXRt::new_state()?;
+        let core_ori = Origin::new(
+            None,
+            Source::Unspecified,
+            literal!("trait Collection { val other: fn(self) -> string }; 0"),
+        );
+        let core_exprs = parser::parse(core_ori.clone())?;
+        let mut core_wrapped = Expr::new(
+            ExprKind::Block { exprs: core_exprs.clone() },
+            crate::SourcePosition { line: 1, column: 1 },
+        );
+        core_wrapped.ori = Arc::new(core_ori);
+        crate::compile_script(
+            &mut state.view(),
+            CFlag::CheckOnly.into(),
+            &Scope::root(),
+            core_wrapped,
+            &core_exprs,
+            None,
+        )?;
+        let sig_ori = Origin::new(
+            None,
+            Source::File("kd.gxi".into()),
+            literal!(
+                "trait Collection { val total: fn(self) -> i64 };\n\
+                 use Collection as C;\n\
+                 impl Collection for i64;\n\
+                 val g: fn<'a: C>(x: 'a) -> i64\n"
+            ),
+        );
+        let impl_ori = Origin::new(
+            None,
+            Source::File("kd.gx".into()),
+            literal!(
+                "impl Collection for i64 { let total = |s| 99 };\n\
+                 let g = |x| Collection::total(x);\n\
+                 0\n"
+            ),
+        );
+        let sig = parser::parse_sig(sig_ori)?;
+        let body = add_interface_modules(parser::parse(impl_ori.clone())?, &sig);
+        let mut wrapped = Expr::new(
+            ExprKind::Block { exprs: body.clone() },
+            crate::SourcePosition { line: 1, column: 1 },
+        );
+        wrapped.ori = Arc::new(impl_ori);
+        let kd_scope = Scope::root().append("kd");
+        crate::compile_script(
+            &mut state.view(),
+            CFlag::CheckOnly.into(),
+            &kd_scope,
+            wrapped,
+            &body,
+            Some(&sig),
+        )?;
+    }
+
+    // x-scoping-03: missing `use self::v` does not fall through to outer block
+    {
+        let src = r#"let r = { let v = "block v"; let g = { use self::v; let z = 0; v }; g }; let v = 7; r"#;
+        let msg = format!("{:#}", compile_check(src).unwrap_err());
+        assert!(msg.contains("v not defined"), "{msg}");
+    }
+
+    // c-data-cost-01 (D98a): struct literal & with evaluate fields in written order
+    let order_src = r#"
+        let f = |n: i64| {
+            let mut xs = "none";
+            let mut xw = "none";
+            let ws = {z: { xs <- n ~ "first"; 1 }, a: { xs <- n ~ "second"; 2 }};
+            let base = {a: 0, m: 9, z: 0};
+            let ww = {base with z: { xw <- n ~ "first"; 3 }, a: { xw <- n ~ "second"; 4 }};
+            (xs, xw, ws.a, ws.z, ww.a, ww.m, ww.z)
+        };
+        f(1)
+    "#;
+    for fuse in [false, true] {
+        let vals = eval_last(order_src, fuse, 3).await?;
+        let last = vals.last().expect("value");
+        assert_eq!(
+            crate::rep::tuple_elems(last),
+            Some(
+                [
+                    Value::String(literal!("second")),
+                    Value::String(literal!("second")),
+                    Value::I64(2),
+                    Value::I64(1),
+                    Value::I64(4),
+                    Value::I64(9),
+                    Value::I64(3),
+                ]
+                .as_slice()
+            ),
+            "fuse={fuse}, vals={vals:?}"
+        );
+    }
+
+    // c-data-cost-01 (D98a): raises in struct literal & with happen in written order
+    let raise_src = r#"
+        let f = |n: i64| {
+            let mut rs = "none";
+            let mut rw = "none";
+            let s_val = {
+                catch(e) rs <- e ~ "[e]";
+                {z: (n %? 0)?, a: (n /? 0)?}
+            };
+            let base = {a: 0, z: 0};
+            let w_val = {
+                catch(e) rw <- e ~ "[e]";
+                {base with z: (n %? 0)?, a: (n /? 0)?}
+            };
+            (rs, rw)
+        };
+        f(1)
+    "#;
+    for fuse in [false, true] {
+        let vals = eval_last(raise_src, fuse, 3).await?;
+        assert_eq!(vals.len(), 3, "fuse={fuse}, vals={vals:?}");
+        for el in crate::rep::tuple_elems(&vals[1]).expect("tuple") {
+            let s = format!("{el}");
+            assert!(s.contains("remainder"), "fuse={fuse}, el={s}, vals={vals:?}");
+        }
+        for el in crate::rep::tuple_elems(&vals[2]).expect("tuple") {
+            let s = format!("{el}");
+            assert!(
+                s.contains("divide") && !s.contains("remainder"),
+                "fuse={fuse}, el={s}, vals={vals:?}"
+            );
+        }
+    }
+
     Ok(())
 }
