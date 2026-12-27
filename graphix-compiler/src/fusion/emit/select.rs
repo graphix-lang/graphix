@@ -26,6 +26,7 @@ use cranelift_codegen::ir::{
 use cranelift_frontend::FunctionBuilder;
 use netidx_value::{Typ, Value};
 use smallvec::SmallVec;
+use std::borrow::Cow;
 use triomphe::Arc;
 
 use super::{
@@ -388,7 +389,7 @@ pub(super) fn emit_let_binds(
     let (scrut, scrut_typ, _kept) = classify_scrutinee(cx, value, typ, id)?;
     let mut binds: SmallVec<[SelectArmBind; 8]> = SmallVec::new();
     emit_structure_cond(
-        cx, pattern, &scrut_typ, false, scrut, &scrut_typ, true, &mut binds,
+        cx, pattern, &scrut_typ, false, scrut, &scrut_typ, None, true, &mut binds,
     )?;
     install_arm_binds(cx, &binds, scrut, None)
 }
@@ -403,9 +404,38 @@ pub(super) fn emit_composite_binds(
     disc: ClifValue,
     ptr: ClifValue,
 ) -> Result<()> {
-    let scrut = SelectScrut::Composite { disc, ptr, exact: true };
+    emit_formal_binds(cx, pattern, typ, LocalKind::Composite, disc, ptr)
+}
+
+/// An irrefutable pattern's names bound over a formal parameter's
+/// `(disc, payload)` of `kind` and frozen type `typ`.
+pub(super) fn emit_formal_binds(
+    cx: &mut BodyCx,
+    pattern: &StructPatternNode,
+    typ: &Type,
+    kind: LocalKind,
+    disc: ClifValue,
+    payload: ClifValue,
+) -> Result<()> {
+    let scrut = match kind {
+        LocalKind::Composite => {
+            SelectScrut::Composite { disc, ptr: payload, exact: true }
+        }
+        LocalKind::Scalar(prim) => SelectScrut::Scalar { disc, value: payload, prim },
+        LocalKind::String => {
+            SelectScrut::Value { kind: ValueKind::String, disc, payload }
+        }
+        LocalKind::Value => {
+            let vkind = match kernel_abi::abi_kind(typ) {
+                Some(AbiKind::Variant) => ValueKind::Variant,
+                Some(AbiKind::Nullable) => ValueKind::Nullable,
+                _ => ValueKind::Value,
+            };
+            SelectScrut::Value { kind: vkind, disc, payload }
+        }
+    };
     let mut binds: SmallVec<[SelectArmBind; 8]> = SmallVec::new();
-    emit_structure_cond(cx, pattern, typ, false, scrut, typ, true, &mut binds)?;
+    emit_structure_cond(cx, pattern, typ, false, scrut, typ, None, true, &mut binds)?;
     install_arm_binds(cx, &binds, scrut, None)
 }
 
@@ -491,12 +521,13 @@ fn emit_composite_pattern_cond(
     cx: &mut BodyCx,
     ptr: ClifValue,
     scrut_typ: &Type,
+    own_typ: Option<&Type>,
     pat: &StructPatternNode,
     exact: bool,
     binds: &mut SmallVec<[SelectArmBind; 8]>,
 ) -> Result<ClifValue> {
     stack::ensure_sufficient(|| {
-        emit_composite_pattern_cond_inner(cx, ptr, scrut_typ, pat, exact, binds)
+        emit_composite_pattern_cond_inner(cx, ptr, scrut_typ, own_typ, pat, exact, binds)
     })
 }
 
@@ -504,6 +535,7 @@ fn emit_composite_pattern_cond_inner(
     cx: &mut BodyCx,
     ptr: ClifValue,
     scrut_typ: &Type,
+    own_typ: Option<&Type>,
     pat: &StructPatternNode,
     exact: bool,
     binds: &mut SmallVec<[SelectArmBind; 8]>,
@@ -511,10 +543,12 @@ fn emit_composite_pattern_cond_inner(
     let call = cx.call_helper("graphix_valarray_len", &[ptr])?;
     let len = call[0];
     let styp = resolve_node_typ(cx.ctx, scrut_typ);
+    let own_styp = own_typ.map(|t| resolve_node_typ(cx.ctx, t));
     struct LeafSpec<'p> {
         idx: ElemIdx,
         sub: &'p StructPatternNode,
         typ: Type,
+        own_typ: Option<Type>,
     }
     let (leaves, len_cc, n): (SmallVec<[LeafSpec; 8]>, IntCC, usize) = match pat {
         StructPatternNode::Slice {
@@ -553,6 +587,17 @@ fn emit_composite_pattern_cond_inner(
                     }
                 }
             };
+            let own_elt = |j: usize| -> Option<Type> {
+                match (kind, own_styp.as_ref()?) {
+                    (SliceKind::Tuple, Type::Tuple(elts))
+                        if elts.len() == pbinds.len() =>
+                    {
+                        Some(elts[j].clone())
+                    }
+                    (SliceKind::Array, Type::Array(t)) => Some((**t).clone()),
+                    _ => None,
+                }
+            };
             // a tuple's elements start at its base in its array
             let base = match kind {
                 SliceKind::Tuple => crate::rep::TUPLE_BASE,
@@ -562,7 +607,12 @@ fn emit_composite_pattern_cond_inner(
                 .iter()
                 .enumerate()
                 .map(|(j, sub)| {
-                    Ok(LeafSpec { idx: ElemIdx::FromStart(base + j), sub, typ: elt(j)? })
+                    Ok(LeafSpec {
+                        idx: ElemIdx::FromStart(base + j),
+                        sub,
+                        typ: elt(j)?,
+                        own_typ: own_elt(j),
+                    })
                 })
                 .collect::<Result<SmallVec<[_; 8]>>>()?;
             (leaves, IntCC::Equal, base + pbinds.len())
@@ -589,6 +639,10 @@ fn emit_composite_pattern_cond_inner(
                     ));
                 }
             };
+            let own_t = match own_styp.as_ref() {
+                Some(Type::Array(t)) => Some((**t).clone()),
+                _ => None,
+            };
             let leaves = prefix
                 .iter()
                 .enumerate()
@@ -596,6 +650,7 @@ fn emit_composite_pattern_cond_inner(
                     idx: ElemIdx::FromStart(j),
                     sub,
                     typ: t.clone(),
+                    own_typ: own_t.clone(),
                 })
                 .collect();
             (leaves, IntCC::SignedGreaterThanOrEqual, prefix.len())
@@ -622,6 +677,10 @@ fn emit_composite_pattern_cond_inner(
                     ));
                 }
             };
+            let own_t = match own_styp.as_ref() {
+                Some(Type::Array(t)) => Some((**t).clone()),
+                _ => None,
+            };
             let n = suffix.len();
             let leaves = suffix
                 .iter()
@@ -630,6 +689,7 @@ fn emit_composite_pattern_cond_inner(
                     idx: ElemIdx::FromEnd { back: n - j, len },
                     sub,
                     typ: t.clone(),
+                    own_typ: own_t.clone(),
                 })
                 .collect();
             (leaves, IntCC::SignedGreaterThanOrEqual, n)
@@ -652,9 +712,13 @@ fn emit_composite_pattern_cond_inner(
                     ));
                 }
             };
+            let own_flds = match own_styp.as_ref() {
+                Some(Type::Struct(flds)) => Some(flds),
+                _ => None,
+            };
             let leaves = sbinds
                 .iter()
-                .map(|(_, i, sub)| {
+                .map(|(fname, i, sub)| {
                     let typ =
                         flds.get(*i).map(|(_, t, _)| t.clone()).ok_or_else(|| {
                             anyhow!(
@@ -662,7 +726,12 @@ fn emit_composite_pattern_cond_inner(
                                  of range"
                             )
                         })?;
-                    Ok(LeafSpec { idx: ElemIdx::StructField(*i), sub, typ })
+                    let own_typ = own_flds.and_then(|fs| {
+                        fs.get(*i)
+                            .filter(|(n, _, _)| n == fname)
+                            .map(|(_, t, _)| t.clone())
+                    });
+                    Ok(LeafSpec { idx: ElemIdx::StructField(*i), sub, typ, own_typ })
                 })
                 .collect::<Result<SmallVec<[_; 8]>>>()?;
             // a struct's fields start at its base in its array
@@ -687,7 +756,15 @@ fn emit_composite_pattern_cond_inner(
     let mut cond = cx.b.ins().icmp(len_cc, len, n_c);
     for leaf in &leaves {
         let at = LeafAt::Elem { ptr, idx: leaf.idx };
-        if let Some(c) = emit_leaf_cond(cx, at, leaf.sub, &leaf.typ, exact, binds)? {
+        if let Some(c) = emit_leaf_cond(
+            cx,
+            at,
+            leaf.sub,
+            &leaf.typ,
+            leaf.own_typ.as_ref(),
+            exact,
+            binds,
+        )? {
             cond = cx.b.ins().band(cond, c);
         }
     }
@@ -740,8 +817,9 @@ impl LeafAt {
         self,
         cx: &mut BodyCx,
         typ: &Type,
+        scrut_typ: Option<&Type>,
         exact: bool,
-    ) -> Result<(ClifValue, Option<ClifValue>)> {
+    ) -> Result<(ClifValue, Option<ClifValue>, bool)> {
         if let LeafAt::Elem { ptr, idx } = self
             && exact
         {
@@ -753,73 +831,75 @@ impl LeafAt {
                     unreachable!("abstract read has no element index")
                 }
             };
-            return Ok((cx.call_helper(helper, &[ptr, idx_v])?[0], None));
+            return Ok((cx.call_helper(helper, &[ptr, idx_v])?[0], None, true));
         }
         let typed =
             exact && matches!(self, LeafAt::ListHead { .. } | LeafAt::Payload { .. });
         let words = self.words(cx)?;
-        let (ptr, test) = value_array(cx, words, typ, typed)?;
-        Ok((ptr, (!typed).then_some(test)))
+        let (ptr, test, whole) = value_array(cx, words, typ, scrut_typ, typed)?;
+        Ok((ptr, (!typed).then_some(test), whole))
     }
 }
 
 /// The borrowed words `v` of a value of the composite type `typ` as a
 /// borrowed array, the empty array where they are none (an element past
 /// the length, a payload of no variant) or, unless `exact`, of another
-/// type; and the test that they are of `typ`.
+/// type; the test that they are of `typ`; and whether passing that test
+/// proves the value has `typ` whole (false when a shallow shape test
+/// admits a wider member of `scrut_typ`).
 fn value_array(
     cx: &mut BodyCx,
     (disc, payload): (ClifValue, ClifValue),
     typ: &Type,
+    scrut_typ: Option<&Type>,
     exact: bool,
-) -> Result<(ClifValue, ClifValue)> {
-    // CR claude for claude: [perf/high] A fused array, tuple or struct pattern over a
-    // union part of the scrutinee (an element, a field, a variant's payload) tests the
-    // part with `graphix_inferred_type_matches`, a full `is_a` that visits every
-    // element, on every select. The node-walk tests only the part's marker and length
-    // once the arm's shallow test has passed. So `select (c, i) { (null, _) => 0, ([],
-    // _) => 1, (a, i) => a[i]$ }` over `([Array<i64>, null], i64)`, run once per index
-    // of 32000 elements, takes 6.2 s fused and 0.26 s with --no-fusion, and a tree
-    // lookup written over `(t, k)` costs the size of the subtree at each level where
-    // the same lookup over `t` does not. `` `Rows([]) `` over `` `Rows([Array<i64>,
-    // null]) `` and an or-pattern part (`emit_value_leaf_cond`) cost the same. Fix:
-    // hand the part's own type in the scrutinee down beside the predicate's and test
-    // with its `shallow_discriminant`, as `emit_inferred_guard_cond` does for the whole
-    // scrutinee, keeping the deep test only where two members share a shape. The
-    // pattern inside the part must then take that function's `whole` flag as its
-    // `exact`, not the `true` the callers pass today: `((false, n), k)` over `([([bool,
-    // null], i64), null], i64)` would otherwise read a null as `false`. probe:
-    // design/review-2026-12-26/repro/f-select-nested-union-walks-value.py (f-select-02)
-    let test = match exact {
+) -> Result<(ClifValue, ClifValue, bool)> {
+    let (test, whole) = match exact {
         false => {
-            let t = cx.interned_type(typ)?;
+            let (test_typ, whole) = match scrut_typ {
+                Some(st) => {
+                    let env = cx.ctx.type_env;
+                    match typ.shallow_discriminant(env, st) {
+                        Some(shallow) => {
+                            (Cow::Owned(shallow), holds_what_it_meets(env, typ, st))
+                        }
+                        None => (Cow::Borrowed(typ), true),
+                    }
+                }
+                None => (Cow::Borrowed(typ), true),
+            };
+            let t = cx.interned_type(&test_typ)?;
             let call =
                 cx.call_helper("graphix_inferred_type_matches", &[disc, payload, t])?;
-            cx.b.ins().icmp_imm_s(IntCC::NotEqual, call[0], 0)
+            (cx.b.ins().icmp_imm_s(IntCC::NotEqual, call[0], 0), whole)
         }
         true => {
             let cd = clean_disc(cx.b, disc);
-            cx.b.ins().icmp_imm_s(IntCC::Equal, cd, value_disc::ARRAY)
+            (cx.b.ins().icmp_imm_s(IntCC::Equal, cd, value_disc::ARRAY), true)
         }
     };
     let empty = cx.call_helper("graphix_valarray_empty_borrowed", &[])?[0];
-    Ok((cx.b.ins().select(test, payload, empty), test))
+    Ok((cx.b.ins().select(test, payload, empty), test, whole))
 }
 
 /// The condition of the sub-pattern `sub` over the value of type `typ`
 /// at `at`, pushing its binds onto `binds`; `None` when every value
 /// matches. A tuple, array or struct pattern reads the value as an array.
 /// `exact`: `typ` is the value's own type, not its arm's predicate's,
-/// which may name one member of a union the value is any member of.
+/// which may name one member of a union the value is any member of;
+/// `scrut_typ` is the value's own type in the scrutinee when known.
 fn emit_leaf_cond(
     cx: &mut BodyCx,
     at: LeafAt,
     sub: &StructPatternNode,
     typ: &Type,
+    scrut_typ: Option<&Type>,
     exact: bool,
     binds: &mut SmallVec<[SelectArmBind; 8]>,
 ) -> Result<Option<ClifValue>> {
-    stack::ensure_sufficient(|| emit_leaf_cond_inner(cx, at, sub, typ, exact, binds))
+    stack::ensure_sufficient(|| {
+        emit_leaf_cond_inner(cx, at, sub, typ, scrut_typ, exact, binds)
+    })
 }
 
 fn emit_leaf_cond_inner(
@@ -827,6 +907,7 @@ fn emit_leaf_cond_inner(
     at: LeafAt,
     sub: &StructPatternNode,
     typ: &Type,
+    scrut_typ: Option<&Type>,
     exact: bool,
     binds: &mut SmallVec<[SelectArmBind; 8]>,
 ) -> Result<Option<ClifValue>> {
@@ -852,7 +933,7 @@ fn emit_leaf_cond_inner(
             })?;
             binds.push(at.bind(*id, &lit, kind));
             let bare = StructPatternNode::Literal { all: None, value: value.clone() };
-            emit_leaf_cond_inner(cx, at, &bare, typ, exact, binds)?
+            emit_leaf_cond_inner(cx, at, &bare, typ, scrut_typ, exact, binds)?
         }
         // The typed element read is total: a slot not of `prim`'s family
         // reads as 0, which a `0` literal would match. Only the value's
@@ -870,11 +951,11 @@ fn emit_leaf_cond_inner(
         }
         StructPatternNode::Literal { all: None, .. } => {
             let words = at.words(cx)?;
-            Some(emit_value_leaf_cond(cx, sub, typ, exact, words)?)
+            Some(emit_value_leaf_cond(cx, sub, typ, scrut_typ, exact, words)?)
         }
         StructPatternNode::Or { .. } if !binds_any(sub) => {
             let words = at.words(cx)?;
-            Some(emit_value_leaf_cond(cx, sub, typ, exact, words)?)
+            Some(emit_value_leaf_cond(cx, sub, typ, scrut_typ, exact, words)?)
         }
         StructPatternNode::Or { alts } => {
             let alts = alts
@@ -884,7 +965,8 @@ fn emit_leaf_cond_inner(
                         return Ok(None);
                     }
                     let mut binds: SmallVec<[SelectArmBind; 8]> = SmallVec::new();
-                    let c = emit_leaf_cond(cx, at, alt, typ, exact, &mut binds)?;
+                    let c =
+                        emit_leaf_cond(cx, at, alt, typ, scrut_typ, exact, &mut binds)?;
                     Ok(Some((c, binds)))
                 })
                 .collect::<Result<Box<[Option<AltMatch>]>>>()?;
@@ -897,13 +979,16 @@ fn emit_leaf_cond_inner(
                 binds.push(at.bind(*id, typ, LocalKind::Value));
             }
             let words = at.words(cx)?;
+            let scrut_frozen = scrut_typ
+                .or_else(|| exact.then_some(typ))
+                .and_then(|t| freeze_node_typ(cx.ctx, t));
             Some(emit_variant_cond(
                 cx,
                 words,
                 tag,
                 payloads,
                 typ,
-                exact.then_some(typ),
+                scrut_frozen.as_ref(),
                 binds,
             )?)
         }
@@ -911,15 +996,30 @@ fn emit_leaf_cond_inner(
         | StructPatternNode::SlicePrefix { list: true, .. } => {
             let words = at.words(cx)?;
             let whole = |id| at.bind(id, typ, LocalKind::Value);
-            Some(emit_list_pattern_cond(cx, sub, words, typ, exact, whole, binds)?)
+            Some(emit_list_pattern_cond(
+                cx, sub, words, typ, scrut_typ, exact, whole, binds,
+            )?)
         }
         StructPatternNode::Slice { .. }
         | StructPatternNode::SlicePrefix { .. }
         | StructPatternNode::SliceSuffix { .. }
         | StructPatternNode::Struct { .. } => match kernel_abi::abi_kind(typ) {
             Some(AbiKind::Array | AbiKind::Tuple | AbiKind::Struct) => {
-                let (ptr, test) = at.array(cx, typ, exact)?;
-                let c = emit_composite_pattern_cond(cx, ptr, typ, sub, true, binds)?;
+                let (ptr, test, whole) = at.array(cx, typ, scrut_typ, exact)?;
+                let child_scrut = (!whole)
+                    .then(|| {
+                        scrut_typ.and_then(|st| composite_member(cx, sub, Some(typ), st))
+                    })
+                    .flatten();
+                let c = emit_composite_pattern_cond(
+                    cx,
+                    ptr,
+                    typ,
+                    child_scrut.as_ref(),
+                    sub,
+                    whole,
+                    binds,
+                )?;
                 Some(match test {
                     Some(t) => cx.b.ins().band(t, c),
                     None => c,
@@ -932,8 +1032,22 @@ fn emit_leaf_cond_inner(
                          not lowerable"
                     )
                 };
-                let (ptr, test) = at.array(cx, &member, false)?;
-                let c = emit_composite_pattern_cond(cx, ptr, &member, sub, true, binds)?;
+                let st = scrut_typ.or_else(|| exact.then_some(typ));
+                let (ptr, test, whole) = at.array(cx, &member, st, false)?;
+                let child_scrut = (!whole)
+                    .then(|| {
+                        st.and_then(|st| composite_member(cx, sub, Some(&member), st))
+                    })
+                    .flatten();
+                let c = emit_composite_pattern_cond(
+                    cx,
+                    ptr,
+                    &member,
+                    child_scrut.as_ref(),
+                    sub,
+                    whole,
+                    binds,
+                )?;
                 Some(match test {
                     Some(t) => cx.b.ins().band(t, c),
                     None => c,
@@ -1074,6 +1188,7 @@ fn emit_value_leaf_cond(
     cx: &mut BodyCx,
     sub: &StructPatternNode,
     typ: &Type,
+    scrut_typ: Option<&Type>,
     exact: bool,
     v: (ClifValue, ClifValue),
 ) -> Result<ClifValue> {
@@ -1098,10 +1213,12 @@ fn emit_value_leaf_cond(
     for alt in alts.iter().filter(|a| a.may_admit(cx.ctx.type_env, typ)) {
         let c = match is_composite_pattern(alt) {
             true => {
-                let (member, exact) = match &member {
-                    Some(member) => (member.clone(), exact),
+                let (member, exact_m, st) = match &member {
+                    Some(member) => (member.clone(), exact, scrut_typ),
                     None => match composite_member(cx, alt, None, typ) {
-                        Some(member) => (member, false),
+                        Some(member) => {
+                            (member, false, scrut_typ.or_else(|| exact.then_some(typ)))
+                        }
                         None => bail!(
                             "emit_clif: slice/tuple/struct select pattern over {} \
                              not lowerable",
@@ -1109,14 +1226,26 @@ fn emit_value_leaf_cond(
                         ),
                     },
                 };
-                let (ptr, test) = value_array(cx, v, &member, exact)?;
-                let c =
-                    emit_composite_pattern_cond(cx, ptr, &member, alt, true, &mut binds)?;
+                let (ptr, test, whole) = value_array(cx, v, &member, st, exact_m)?;
+                let child_scrut = (!whole)
+                    .then(|| {
+                        st.and_then(|st| composite_member(cx, alt, Some(&member), st))
+                    })
+                    .flatten();
+                let c = emit_composite_pattern_cond(
+                    cx,
+                    ptr,
+                    &member,
+                    child_scrut.as_ref(),
+                    alt,
+                    whole,
+                    &mut binds,
+                )?;
                 Some(cx.b.ins().band(test, c))
             }
-            false => {
-                emit_structure_cond(cx, alt, typ, false, scrut, typ, exact, &mut binds)?
-            }
+            false => emit_structure_cond(
+                cx, alt, typ, false, scrut, typ, scrut_typ, exact, &mut binds,
+            )?,
         };
         let c = match c {
             Some(c) => c,
@@ -1415,6 +1544,23 @@ fn holds_what_it_meets(env: &Env, pred: &Type, scrut_typ: &Type) -> bool {
         && pred.holds_what_it_meets(env, &members, Type::could_pass)
 }
 
+/// The type to test against `scrut_typ` for a written predicate `pred_typ`:
+/// its O(1) shallow discriminator when `pred_typ` holds the whole of every
+/// member of `scrut_typ` it could pass, else `pred_typ` itself.
+fn written_test_type<'a>(
+    cx: &BodyCx,
+    pred_typ: &'a Type,
+    scrut_typ: &Type,
+    held: Option<bool>,
+) -> Cow<'a, Type> {
+    let env = cx.ctx.type_env;
+    let held = held.unwrap_or_else(|| holds_what_it_meets(env, pred_typ, scrut_typ));
+    if held && let Some(shallow) = pred_typ.shallow_discriminant(env, scrut_typ) {
+        return Cow::Owned(shallow);
+    }
+    Cow::Borrowed(pred_typ)
+}
+
 /// Emit arm `pat`'s pattern condition against `scrut`: the type
 /// predicate (`tcond`) and the structure condition (`scond`), pushing
 /// the pattern's binds onto `binds`.
@@ -1455,6 +1601,7 @@ fn emit_arm_cond(
         tcond.is_some(),
         scrut,
         scrut_typ,
+        None,
         exact,
         binds,
     )?;
@@ -1553,7 +1700,9 @@ fn emit_predicate_test(
                 let SelectScrut::Value { disc, payload, .. } = scrut else {
                     unreachable!()
                 };
-                let typ = cx.interned_type(&pat.type_predicate)?;
+                let test_typ =
+                    written_test_type(cx, &pat.type_predicate, scrut_typ, None);
+                let typ = cx.interned_type(&test_typ)?;
                 let call = cx.call_helper("graphix_value_is_a", &[typ, disc, payload])?;
                 Some(cx.b.ins().icmp_imm_s(IntCC::NotEqual, call[0], 0))
             }
@@ -1736,6 +1885,7 @@ fn emit_list_pattern_cond(
     pat: &StructPatternNode,
     list: (ClifValue, ClifValue),
     list_typ: &Type,
+    scrut_list_typ: Option<&Type>,
     typed: bool,
     whole: impl FnOnce(BindId) -> SelectArmBind,
     binds: &mut SmallVec<[SelectArmBind; 8]>,
@@ -1748,6 +1898,14 @@ fn emit_list_pattern_cond(
         .ok_or_else(|| {
             anyhow!("emit_clif: list pattern over non-list {}", Brief(list_typ))
         })?;
+    let scrut_et = scrut_list_typ.and_then(|st| list_pattern_type(cx, st).ok()).and_then(
+        |(lt, _)| {
+            lt.with_deref(|t| match t {
+                Some(Type::List(et)) => Some((**et).clone()),
+                _ => None,
+            })
+        },
+    );
     let (all, elems, exact, tail) = match pat {
         StructPatternNode::Slice { kind: SliceKind::List, all, binds: pb } => {
             (all, pb, true, None)
@@ -1765,9 +1923,15 @@ fn emit_list_pattern_cond(
     let ex = cx.b.ins().iconst(types::I8, exact as i64);
     let mut cond = cx.call_helper("graphix_list_match", &[list.0, list.1, kc, ex])?[0];
     for (idx, sub) in elems.iter().enumerate() {
-        if let Some(c) =
-            emit_leaf_cond(cx, LeafAt::ListHead { list, idx }, sub, &et, typed, binds)?
-        {
+        if let Some(c) = emit_leaf_cond(
+            cx,
+            LeafAt::ListHead { list, idx },
+            sub,
+            &et,
+            scrut_et.as_ref(),
+            typed,
+            binds,
+        )? {
             cond = cx.b.ins().band(cond, c);
         }
     }
@@ -2148,6 +2312,7 @@ fn emit_structure_cond(
     has_tcond: bool,
     scrut: SelectScrut,
     scrut_typ: &Type,
+    own_typ: Option<&Type>,
     exact: bool,
     binds: &mut SmallVec<[SelectArmBind; 8]>,
 ) -> Result<Option<ClifValue>> {
@@ -2270,13 +2435,17 @@ fn emit_structure_cond(
                         Brief(pred_typ)
                     )
                 })?;
+            let own_frozen = match own_typ {
+                Some(ot) => freeze_node_typ(cx.ctx, ot),
+                None => exact.then_some(scrut_frozen).flatten(),
+            };
             Some(emit_variant_cond(
                 cx,
                 (disc, payload),
                 tag,
                 pbinds,
                 &pred,
-                exact.then_some(scrut_frozen.as_ref()).flatten(),
+                own_frozen.as_ref(),
                 binds,
             )?)
         }
@@ -2301,6 +2470,7 @@ fn emit_structure_cond(
                 p,
                 (disc, payload),
                 &list_typ,
+                own_typ,
                 exact && typed,
                 whole,
                 binds,
@@ -2321,6 +2491,7 @@ fn emit_structure_cond(
                     cx,
                     ptr,
                     scrut_typ,
+                    own_typ,
                     p,
                     exact && scrut_exact,
                     binds,
@@ -2399,31 +2570,16 @@ fn emit_member_cond(
             (_, pred) if written => {
                 let exact = pred.is_some() || exact_in;
                 let any_structure = StructPatternNode::Ignore;
-                let held = || holds_what_it_meets(cx.ctx.type_env, pred_typ, scrut_typ);
+                let held = holds_what_it_meets(cx.ctx.type_env, pred_typ, scrut_typ);
                 let member = pred.or_else(|| {
-                    composite_member(cx, &any_structure, Some(pred_typ), scrut_typ)
-                        .filter(|_| held())
+                    held.then(|| {
+                        composite_member(cx, &any_structure, Some(pred_typ), scrut_typ)
+                    })
+                    .flatten()
                 });
                 let Some(member) = member else { return Ok(None) };
-                // CR claude for claude: [perf/high] A written type test in a fused
-                // select walks the whole value: `graphix_value_is_a` runs the full
-                // `is_a` of `Array<i64>`, `List<i64>` or a recursive struct on every
-                // select, here and in `emit_predicate_test` (a written variant or list
-                // type). The node-walk tests only the outermost shape when the written
-                // type holds the whole of every member it could match
-                // (`PatternNode::shallow_discriminant`, `covers_what_it_meets`), so
-                // fused code is far slower than unfused: indexing a 32000 element array
-                // through `select c { string as s => .., Array<i64> as a => a[i]$ }`,
-                // once per index, takes about 6 s fused and 0.25 s with --no-fusion,
-                // and a tree lookup goes from O(log n) to O(n). Fix: in both places,
-                // where `holds_what_it_meets` is true, intern the predicate's
-                // `shallow_discriminant` against the scrutinee's type, and the full
-                // type only otherwise. design/recursive_activations.md (Shallow
-                // discriminators) still says a written test always keeps the deep walk:
-                // correct it too. probe:
-                // design/review-2026-12-26/repro/f-select-typed-arm-walks-value.py
-                // (f-select-01)
-                let typ = cx.interned_type(pred_typ)?;
+                let test_typ = written_test_type(cx, pred_typ, scrut_typ, Some(held));
+                let typ = cx.interned_type(&test_typ)?;
                 let call = cx.call_helper("graphix_value_is_a", &[typ, disc, payload])?;
                 (cx.b.ins().icmp_imm_s(IntCC::NotEqual, call[0], 0), member, exact)
             }
@@ -2435,7 +2591,7 @@ fn emit_member_cond(
                         None => return Ok(None),
                     },
                 };
-                let (test, exact) =
+                let (test, mut exact) =
                     emit_inferred_guard_cond(cx, pred_typ, scrut, scrut_typ)?;
                 let test = match test {
                     Some(test) => test,
@@ -2444,7 +2600,18 @@ fn emit_member_cond(
                     None if (unique || !exact_in)
                         && !matches!(scrut, SelectScrut::Composite { .. }) =>
                     {
-                        let t = cx.interned_type(&pred)?;
+                        let env = cx.ctx.type_env;
+                        let test_typ = if exact_in
+                            && let Some(shallow) =
+                                pred.shallow_discriminant(env, scrut_typ)
+                        {
+                            exact = holds_what_it_meets(env, &pred, scrut_typ);
+                            Cow::Owned(shallow)
+                        } else {
+                            exact = true;
+                            Cow::Borrowed(&pred)
+                        };
+                        let t = cx.interned_type(&test_typ)?;
                         let args = [disc, payload, t];
                         let call =
                             cx.call_helper("graphix_inferred_type_matches", &args)?;
@@ -2455,6 +2622,15 @@ fn emit_member_cond(
                 (test, pred, exact_in && (exact || unique))
             }
         };
+    let own_member = (!exact)
+        .then(|| {
+            if is_composite(scrut_typ) {
+                Some(scrut_typ.clone())
+            } else {
+                composite_member(cx, sp, Some(pred_typ), scrut_typ)
+            }
+        })
+        .flatten();
     let empty = cx.call_helper("graphix_valarray_empty_borrowed", &[])?[0];
     let ptr = cx.b.ins().select(test, payload, empty);
     let member_scrut = SelectScrut::Composite { disc, ptr, exact };
@@ -2465,6 +2641,7 @@ fn emit_member_cond(
         false,
         member_scrut,
         &member,
+        own_member.as_ref(),
         exact,
         binds,
     )?;
@@ -2573,10 +2750,17 @@ fn emit_variant_cond(
     let mut cond = call[0];
     let scrut_elts = scrut.and_then(|s| unique_variant_payloads(s, tag, pbinds.len()));
     for (idx, (sub, elt)) in pbinds.iter().zip(elts.iter()).enumerate() {
-        let exact = scrut_elts.is_some_and(|se| se[idx] == *elt);
-        if let Some(c) =
-            emit_leaf_cond(cx, LeafAt::Payload { v, idx }, sub, elt, exact, binds)?
-        {
+        let scrut_elt = scrut_elts.map(|se| &se[idx]);
+        let exact = scrut_elt.is_some_and(|se| *se == *elt);
+        if let Some(c) = emit_leaf_cond(
+            cx,
+            LeafAt::Payload { v, idx },
+            sub,
+            elt,
+            scrut_elt,
+            exact,
+            binds,
+        )? {
             cond = cx.b.ins().band(cond, c);
         }
     }
@@ -2702,7 +2886,7 @@ fn emit_alt_match(
         return Ok(Some((c, binds)));
     }
     let c = emit_structure_cond(
-        cx, &alts[k], at, typed, scrut, scrut_typ, exact, &mut binds,
+        cx, &alts[k], at, typed, scrut, scrut_typ, None, exact, &mut binds,
     )?;
     let c = match (arm.test, c) {
         (Some(t), Some(c)) => Some(cx.b.ins().band(t, c)),

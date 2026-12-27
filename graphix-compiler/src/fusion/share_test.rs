@@ -85,3 +85,26 @@ fn note_skipped_jumps_only_matching_prototype_span() {
     leave_node(&mut state.cx, prev);
     assert!(matches!(state.cx.fusion.share, Some(Share::Reuse { next: 2, .. })));
 }
+
+#[test]
+fn skip_root_advances_only_matching_entries() {
+    let mut state = crate::rt::GXRt::new_state().unwrap();
+    let root = ExprId::new();
+    let other = ExprId::new();
+    let table: Table = Arc::new(OnceLock::from(vec![
+        SharedAttempt::refused(root, None),
+        SharedAttempt::refused(root, None),
+        SharedAttempt::Prototype { root: Some(root), end: 4 },
+        SharedAttempt::refused(other, None),
+        SharedAttempt::refused(root, None),
+    ]));
+    state.cx.fusion.share =
+        Some(Share::Reuse { table: table.clone(), next: 0, current_node: None });
+    skip_root(&mut state.cx, other);
+    assert!(matches!(state.cx.fusion.share, Some(Share::Reuse { next: 0, .. })));
+    skip_root(&mut state.cx, root);
+    assert!(matches!(state.cx.fusion.share, Some(Share::Reuse { next: 2, .. })));
+    // Must not skip past a Prototype span even when its root matches.
+    skip_root(&mut state.cx, root);
+    assert!(matches!(state.cx.fusion.share, Some(Share::Reuse { next: 2, .. })));
+}

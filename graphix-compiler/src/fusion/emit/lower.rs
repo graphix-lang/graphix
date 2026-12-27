@@ -35,7 +35,9 @@ use triomphe::Arc;
 
 use super::{
     abi::{JitEnv, LocalKind, ValueVar, local_payload_ty},
-    body::{BodyRole, BodySource, CONSUMED_NONE, emit_interrupt_check_every, param_id},
+    body::{
+        BodyCx, BodyRole, BodySource, CONSUMED_NONE, emit_interrupt_check_every, param_id,
+    },
     call::BufKind,
     jit::{ChunkFn, Names},
     record::{EmitConst, KernelConst},
@@ -244,6 +246,20 @@ pub(super) fn compile_into_function<'a>(
     } else {
         None
     };
+    if !spec.destructured_formals.is_empty() {
+        let mut cx = BodyCx { b: &mut *b, env: &mut env, ctx: &lower };
+        for df in spec.destructured_formals {
+            let local = cx.env.locals.get(df.slot_idx).ok_or_else(|| {
+                anyhow!("destructured formal slot {} missing", df.slot_idx)
+            })?;
+            let kind = local.kind;
+            let disc = cx.b.use_var(local.words.disc);
+            let payload = cx.b.use_var(local.words.payload);
+            super::select::emit_formal_binds(
+                &mut cx, df.pattern, &df.typ, kind, disc, payload,
+            )?;
+        }
+    }
     body.hook.emit(b, &mut env, &lower)?;
 
     if let Some((head, _)) = loop_head {

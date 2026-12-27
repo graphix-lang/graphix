@@ -62,6 +62,30 @@ struct FusionSource {
     kind: std::mem::Discriminant<ExprKind>,
 }
 
+impl PartialEq for FusionSource {
+    fn eq(&self, other: &Self) -> bool {
+        self.pos == other.pos
+            && self.kind == other.kind
+            && (Arc::ptr_eq(&self.origin, &other.origin)
+                || self.origin.as_ref() == other.origin.as_ref())
+    }
+}
+
+impl Eq for FusionSource {}
+
+impl std::hash::Hash for FusionSource {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.pos.hash(state);
+        self.kind.hash(state);
+        let mut cur = Some(self.origin.as_ref());
+        while let Some(o) = cur {
+            o.tag().hash(state);
+            cur = o.parent.as_deref();
+        }
+        0u8.hash(state);
+    }
+}
+
 impl FusionSource {
     fn new(spec: &Expr) -> Self {
         Self {
@@ -793,10 +817,10 @@ pub struct FusionCtx {
     /// kernel spliced anywhere may change one, so any splice forgets them
     /// all ([`kernel_node`]). Shared with the context's compile tasks.
     fingerprints: Arc<parking_lot::Mutex<Fingerprints>>,
-    /// The failures the run-time binds recorded, by expression and reason
+    /// The failures the run-time binds recorded, by source and reason
     /// ([`Self::keep_new_failures`]). Shared with the context's compile
     /// tasks.
-    bound_failures: Arc<parking_lot::Mutex<AHashSet<(ExprId, ArcStr)>>>,
+    bound_failures: Arc<parking_lot::Mutex<AHashSet<(FusionSource, ArcStr)>>>,
     /// Force [`fuse_each`] onto its serial walk without touching process
     /// environment variables.
     serial: bool,
@@ -1069,7 +1093,7 @@ impl FusionCtx {
         let mut any_load = false;
         self.stats.failed.retain(|f| {
             if f.load.is_retired() {
-                bound.remove(&(f.id, f.reason.clone()));
+                bound.remove(&(f.source.clone(), f.reason.clone()));
                 false
             } else {
                 any_load |= !f.load.is_empty();
@@ -1148,24 +1172,7 @@ impl FusionCtx {
         let failed = &mut self.stats.failed;
         let mut kept = mark;
         for i in mark..failed.len() {
-            // CR claude for claude: [bug/high] This key does not recognize a failure in
-            // a lowered trait call, so each run-time bind keeps another copy for good.
-            // `lower_bottom_self`, `lower_core_call` and `lower_trait_union` rebuild
-            // their expressions with `Expr::synth` for each instance, so the `ExprId`
-            // is new at every bind. The entries sit under the standing root's top id,
-            // so deleting the instance does not drop them. An http server whose handler
-            // answers text adds one entry (about 150 bytes) for every request: the
-            // wrapper `http::serve` puts around the handler calls
-            // `sys::io::buffered(r)` for a streamed body, and the `Read::read` in it
-            // has a self that is never produced. A rebound function whose union-self
-            // method returns a function does the same. Key the set by the failure's
-            // source (`FusionSource`: origin, position, kind) and reason rather than by
-            // id, here and where `sweep_retired_failures` and `forget_failures` remove
-            // from it, and record nothing while `reusing()`, as `share::reuse` already
-            // does. Pin that `stats().failed` stays the same length over many binds.
-            // probe: design/review-2026-12-26/repro/x-leaks-lowered-call-failures.py
-            // (x-leaks-01)
-            if seen.insert((failed[i].id, failed[i].reason.clone())) {
+            if seen.insert((failed[i].source.clone(), failed[i].reason.clone())) {
                 failed.swap(kept, i);
                 kept += 1;
             }
@@ -1277,6 +1284,9 @@ impl FusionCtx {
         reason: &str,
         load: &crate::env::ActiveLoads,
     ) {
+        if self.reusing() {
+            return;
+        }
         self.sweep_retired_failures();
         if let Some(top) = self.top_id {
             self.failure_tops.insert(top);
@@ -1326,7 +1336,7 @@ impl FusionCtx {
         let mut bound = self.bound_failures.lock();
         self.stats.failed.retain(|f| {
             if f.top_id == Some(top_id) {
-                bound.remove(&(f.id, f.reason.clone()));
+                bound.remove(&(f.source.clone(), f.reason.clone()));
                 false
             } else {
                 true
@@ -1736,6 +1746,9 @@ pub struct CalleeBody<'n> {
     /// This body's formal ids for the kernel's, where the kernel was
     /// cached from another instance of the definition: old to new.
     pub params: SmallVec<[(BindId, BindId); 4]>,
+    /// This instance's destructured formal patterns paired with their
+    /// kernel param slot and frozen type.
+    pub destructured_formals: SmallVec<[lowering::DestructuredFormal<'n>; 2]>,
     /// Region-input bindings this callee loads directly from wire slot 3.
     pub region_captures: Vec<lowering::RegionCapture>,
 }
@@ -1951,6 +1964,7 @@ pub(crate) fn discover_lambda_calls<'n>(
                         sites: LambdaSites::default(),
                         apply_sites: cached.apply_sites.clone(),
                         params: lowering::rebound_formals(g, &cached.kernel),
+                        destructured_formals: lowering::destructured_formals(g, &cached),
                         region_captures: cached.region_captures.clone(),
                     },
                 );
@@ -2161,32 +2175,34 @@ static FED_ARGS: LazyLock<ModPath> = LazyLock::new(|| ModPath::from(["#fed"]));
 fn try_fuse_feeding_args(
     child: &mut Node,
     ctx: &mut CompileCtx,
+    blocker: Option<ExprId>,
+) -> anyhow::Result<Option<Node>> {
+    let root_id = child.spec().id;
+    let reusing = ctx.fusion.reusing();
+    let res = try_fuse_feeding_args_inner(child, ctx, blocker)?;
+    if res.is_none() && reusing {
+        share::skip_root(ctx, root_id);
+    }
+    Ok(res)
+}
+
+fn try_fuse_feeding_args_inner(
+    child: &mut Node,
+    ctx: &mut CompileCtx,
     mut blocker: Option<ExprId>,
 ) -> anyhow::Result<Option<Node>> {
-    let top_id = ctx.fusion.top_id.unwrap_or(child.spec().id);
-    let deferred_collection = child
+    let root_id = child.spec().id;
+    let top_id = ctx.fusion.top_id.unwrap_or(root_id);
+    if ctx.fusion.reusing() {
+        if share::has_fused_for_root(ctx, root_id) {
+            materialize_deferred_collections(child, ctx)?;
+        } else {
+            return Ok(None);
+        }
+    } else if child
         .downcast_mut::<CallNode>()
         .and_then(CallNode::call_mut)
-        .is_some_and(|cs| cs.deferred_collection(ctx).is_some());
-    // CR claude for claude: [bug/high] A slot's walk does not repeat the attempts its
-    // prototype's walk recorded here, and `share::reuse` never advances past an entry
-    // with another root, so every later region of that slot loses its kernel. Two
-    // shapes do it: a deferred collection whose feeding attempts were all refused
-    // returns below without consuming those entries, and a deferred collection that is
-    // an argument of a lambda call is not materialized, so the slot finds nothing to
-    // feed and leaves the prototype's fused attempt behind. A `#[native]` later in the
-    // body then fails the slot's bind at run time, so the JIT gives no value where the
-    // node-walk does; the second bind of a function value fails the same way. A third
-    // shape, a deferred collection beside another fed argument, stays in step but loses
-    // its own region: the retry prints its callees over the unmaterialized argument, so
-    // they differ from the prototype's. In a reuse walk, materialize the whole call,
-    // arguments included, when `share::has_fused_for_root` holds, and otherwise skip
-    // the entries recorded for this call's root before returning. probe:
-    // design/review-2026-12-26/repro/f-gate-slot-walk-loses-step.gx,
-    // f-gate-slot-walk-loses-step-arg.gx and f-gate-second-bind-loses-step.gx.
-    // (f-gate-01)
-    if deferred_collection
-        && (!ctx.fusion.reusing() || share::has_fused_for_root(ctx, child.spec().id))
+        .is_some_and(|cs| cs.deferred_collection(ctx).is_some())
     {
         materialize_deferred_collections(child, ctx)?;
     }

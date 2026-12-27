@@ -221,6 +221,16 @@ pub(crate) fn has_fused_for_root(ctx: &CompileCtx, root: ExprId) -> bool {
     })
 }
 
+pub(crate) fn skip_root(ctx: &mut CompileCtx, root: ExprId) {
+    let Some(Share::Reuse { table, next, .. }) = &mut ctx.fusion.share else {
+        return;
+    };
+    let entries = table.get().expect("prototype walk fills its share table before reuse");
+    while entries.get(*next).is_some_and(|e| e.root() == Some(root)) {
+        *next += 1;
+    }
+}
+
 /// A collection's part of a table: its prototype's attempts start at
 /// `base`.
 #[derive(Clone)]

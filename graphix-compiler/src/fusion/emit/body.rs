@@ -11,7 +11,7 @@ use crate::{
     fusion::{
         LambdaCallInfo, LambdaSites,
         kernel_abi::{self, AbiKind, KernelKey, PrimType},
-        lowering::{BuiltinCallSiteInfo, RegionCapture},
+        lowering::{BuiltinCallSiteInfo, DestructuredFormal, RegionCapture},
     },
     node::{callsite::CallSite, lambda::GXLambda},
     typ::Type,
@@ -215,6 +215,9 @@ pub(super) struct BodySpec<'a> {
     /// This body's own formal ids for the kernel's (cached from another
     /// instance of the definition): old to new.
     pub(super) params: &'a [(BindId, BindId)],
+    /// This instance's destructured formal patterns paired with their
+    /// kernel param slot and frozen type.
+    pub(super) destructured_formals: &'a [DestructuredFormal<'a>],
     /// The region's loops ([`crate::fusion::Loops`]), each a `GXLambda`.
     pub(super) loops: &'a ErasedLoops<'a>,
     /// Region-input bindings this body loads directly from wire slot 3.

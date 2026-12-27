@@ -4,6 +4,7 @@ use super::i64s;
 use crate::init;
 use anyhow::{Context, Result, bail};
 use arcstr::ArcStr;
+use compact_str::format_compact;
 use graphix_compiler::rt::EnvStats;
 use graphix_compiler::{
     BitFlags, CFlag, Scope,
@@ -3029,5 +3030,285 @@ run!(
         select array::len(log) { 2 => (log, narrowed), _ => never() }
     }"#,
     prints("[[i64:2, i64:4], [i64:11, i64:2, i64:3, null]]");
+    FuseExpect::Jit
+);
+
+run!(
+    slot_walk_deferred_collection_refused_keeps_step,
+    r#"{
+        let xs = [1, 2, 3];
+        let f = |x: i64| x * 2 + 1;
+        array::map(xs, |x| {
+            let a = array::map([count(x), x], |y| count(y) + y);
+            let b = #[native] f(x);
+            (a, b)
+        })
+    }"#,
+    prints("[[[i64:2, i64:2], i64:3], [[i64:2, i64:3], i64:5], [[i64:2, i64:4], i64:7]]");
+    FuseExpect::Jit
+);
+
+run!(
+    slot_walk_deferred_collection_arg_and_sibling_fed,
+    r#"{
+        let xs = [1, 2, 3];
+        let f = |x: i64| x * 2 + 1;
+        let g = |a: Array<i64>| array::len(a) * 2;
+        let two = |a: Array<i64>, b: i64| array::len(a) + b;
+        array::map(xs, |x| {
+            let a = g(array::map([x, x], |y| count(y) + y));
+            let c = two(array::map([x], |y| y + 1), count(x));
+            let b = #[native] f(x);
+            (a, c, b)
+        })
+    }"#,
+    prints("[[i64:4, i64:2, i64:3], [i64:4, i64:2, i64:5], [i64:4, i64:2, i64:7]]");
+    FuseExpect::Jit
+);
+
+run!(
+    second_dynamic_bind_deferred_collection_keeps_step,
+    r#"{
+        let f = |x: i64| x * 2 + 1;
+        let mk = |k: i64| |x: i64| {
+            let a = array::map([count(x), x], |y| count(y) + y);
+            let b = #[native] f(x + k);
+            (a, b)
+        };
+        let mut n = 0;
+        n <- select n { n if n < 4 => n + 1, _ => never() };
+        let h = select n % 2 { 0 => mk(10), _ => mk(20) };
+        array::group(h(n), |k, _| k == 5)
+    }"#,
+    prints("[[[i64:2, i64:1], i64:21], [[i64:2, i64:2], i64:43], [[i64:2, i64:3], i64:25], [[i64:2, i64:4], i64:47], [[i64:2, i64:5], i64:29]]");
+    FuseExpect::Jit
+);
+
+#[tokio::test]
+async fn repeated_dynamic_binds_with_lowered_trait_call_do_not_grow_failed() -> Result<()>
+{
+    let (tx, mut rx) = mpsc::channel(32);
+    let ctx = TestCtx::start(config(tx, crate::TEST_REGISTER, vec![], |_| {})?).await?;
+    let prog = r#"
+        trait Mk { val mk: fn(self) -> fn(x: i64) -> i64 };
+        impl Mk for string { let mk = |s| |x: i64| x + str::len(s) };
+        impl Mk for i64 { let mk = |s| |x: i64| x + s };
+        let mut n = 0;
+        let f = |x: i64| -> i64 {
+            let c = count(x);
+            let v: [i64, string] = select x % 3 { 0 => x, _ => "a" };
+            let k = Mk::mk(v);
+            k(x) + c
+        };
+        let mut g: fn(x: i64) -> i64 = |x: i64| x;
+        g <- select n % 2 { 0 => f, _ => |x: i64| x };
+        let r = g(n);
+        r
+    "#;
+    let compiled = ctx.rt.compile(ArcStr::from(prog)).await?;
+    let rid = compiled.exprs.last().unwrap().id;
+    let _ = next_update(&ctx.rt, &mut rx, rid).await?;
+    let mut after_first_binds = None;
+    for step in 1..=20i64 {
+        let _w = ctx.rt.compile(format_compact!("n <- {step}").as_str().into()).await?;
+        let _ = next_update(&ctx.rt, &mut rx, rid).await?;
+        let failed = ctx.rt.fusion_stats().await?.failed.len();
+        if step == 4 {
+            after_first_binds = Some(failed);
+        } else if let Some(base) = after_first_binds {
+            assert_eq!(
+                failed, base,
+                "stats().failed grew at step {step}: {failed} vs {base}"
+            );
+        }
+    }
+    ctx.shutdown().await;
+    Ok(())
+}
+
+run!(
+    fused_written_type_test_shallow_and_narrowing,
+    r#"{
+        type Col = [Array<i64>, string];
+        type Rows = [`Rows(Array<i64>), `Msg(string)];
+        type LOrS = [List<i64>, string];
+        type Tree = [{l: Tree, r: Tree, v: i64}, null];
+        let at_col = |c: Col, i: i64| -> i64 select c {
+            string as s => str::len(s),
+            Array<i64> as a => a[i]$
+        };
+        let at_rows = |r: Rows, i: i64| -> i64 select r {
+            `Msg(string) as `Msg(s) => str::len(s),
+            `Rows(Array<i64>) as `Rows(a) => a[i]$
+        };
+        let rec sum_list = |s: LOrS, acc: i64| -> i64 select s {
+            string as _ => acc,
+            List<i64> as l => select l { [<>] => acc, [<h, t..>] => sum_list(t, acc + h) }
+        };
+        let rec tree_get = |t: Tree, k: i64| -> i64 select t {
+            null as _ => -1,
+            {l: Tree, r: Tree, v: i64} as {l, r, v} => select k {
+                k if k == v => v,
+                k if k < v => tree_get(l, k),
+                k => tree_get(r, k)
+            }
+        };
+        let narrow = |x: [Array<[i64, string]>, string]| -> i64 select x {
+            Array<i64> as a => array::len(a),
+            Array<[i64, string]> as _ => -2,
+            string as s => str::len(s)
+        };
+        let t: Tree = {l: {l: null, r: null, v: 1}, r: {l: null, r: null, v: 5}, v: 3};
+        let mixed: Array<[i64, string]> = [1, "x"];
+        let ints: Array<[i64, string]> = [1, 2, 3];
+        #[native] (
+            at_col([10, 20, 30], 2),
+            at_col("abcd", 0),
+            at_rows(`Rows([7, 8]), 1),
+            at_rows(`Msg("hi"), 0),
+            sum_list([<1, 2, 3, 4>], 0),
+            tree_get(t, 5),
+            tree_get(t, 4),
+            narrow(mixed),
+            narrow(ints),
+            narrow("ok")
+        )
+    }"#,
+    prints("[i64:30, i64:4, i64:8, i64:2, i64:10, i64:5, i64:-1, i64:-2, i64:3, i64:2]");
+    FuseExpect::Jit
+);
+
+run!(
+    fused_nested_union_part_soundness_null_not_false_or_zero,
+    r#"{
+        let check_bool = |x: ([([bool, null], i64), null], i64)| -> i64 select x {
+            ((false, n), k) => n + k,
+            _ => -1
+        };
+        let check_zero = |x: ([([i64, null], i64), null], i64)| -> i64 select x {
+            ((0, n), k) => n + k,
+            _ => -1
+        };
+        let check_deep = |x: ([([([bool, null], i64), null], i64), null], i64)| -> i64 select x {
+            (((false, n), m), k) => n + m + k,
+            _ => -1
+        };
+        let at_pair = |c: [Array<i64>, null], i: i64| -> i64 select (c, i) {
+            (null, _) => -10,
+            ([], _) => -20,
+            (a, i) => a[i]$
+        };
+        let var_part = |v: `Rows([Array<i64>, null])| -> i64 select v {
+            `Rows([]) => 0,
+            `Rows(null) => -1,
+            `Rows(a) => array::len(a)
+        };
+        let var_bool = |v: [`Box(([bool, null], i64)), null]| -> i64 select v {
+            `Box((false, n)) => n,
+            _ => -1
+        };
+        let or_leaf = |x: ([Array<i64>, null], i64)| -> i64 select x {
+            ([] | null, k) => k,
+            (a, k) => array::len(a) + k
+        };
+        let or_bool = |x: ([([bool, null], i64), null], i64)| -> i64 select x {
+            ((false, 1) | null, k) => k,
+            _ => -1
+        };
+        let same_shape = |x: ([(i64, i64), (string, string)], i64)| -> i64 select x {
+            ((0, n), k) => n + k,
+            _ => -1
+        };
+        #[native] (
+            check_bool(((null, 42), 7)),
+            check_bool(((true, 42), 7)),
+            check_bool(((false, 42), 7)),
+            check_bool((null, 7)),
+            check_zero(((null, 10), 5)),
+            check_zero(((1, 10), 5)),
+            check_zero(((0, 10), 5)),
+            check_deep((((null, 1), 2), 3)),
+            check_deep((((false, 1), 2), 3)),
+            at_pair(null, 0),
+            at_pair([], 0),
+            at_pair([10, 20], 1),
+            var_part(`Rows([])),
+            var_part(`Rows(null)),
+            var_part(`Rows([1, 2, 3])),
+            var_bool(`Box((null, 9))),
+            var_bool(`Box((false, 9))),
+            or_leaf(([], 5)),
+            or_leaf((null, 6)),
+            or_leaf(([1, 2], 7)),
+            or_bool(((null, 1), 8)),
+            or_bool(((false, 1), 8)),
+            or_bool((null, 8)),
+            same_shape((("a", "b"), 3)),
+            same_shape(((0, 9), 3))
+        )
+    }"#,
+    prints("[i64:-1, i64:-1, i64:49, i64:-1, i64:-1, i64:-1, i64:15, i64:-1, i64:6, i64:-10, i64:-20, i64:20, i64:0, i64:-1, i64:3, i64:-1, i64:9, i64:5, i64:6, i64:9, i64:-1, i64:8, i64:8, i64:-1, i64:12]");
+    FuseExpect::Jit
+);
+
+run!(
+    destructured_and_wildcard_formals_fuse_and_tail_loop,
+    r#"{
+        #[tail_recursive]
+        let rec sum_pair = |(i, a): (i64, i64)| -> i64 select i {
+            0 => a,
+            i => sum_pair((i - 1, a + i))
+        };
+        #[tail_recursive]
+        let rec sum_wild = |_, i: i64, a: i64| -> i64 select i {
+            0 => a,
+            i => sum_wild(i * 2, i - 1, a + i)
+        };
+        #[tail_recursive]
+        let rec walk_at = |p@ (i, s): (i64, string)| -> i64 select i {
+            0 => str::len(s),
+            _ => walk_at((p.0 - 1, "[s]a"))
+        };
+        #[tail_recursive]
+        let rec walk_struct = |{n, xs}: {n: i64, xs: Array<i64>}| -> i64 select n {
+            0 => array::len(xs),
+            _ => walk_struct({n: n - 1, xs: array::push(xs, n)})
+        };
+        let shadow_declared: fn(x: (i64, i64)) -> i64 = |(x, y)| x * 10 + y;
+        let skip_fn_wild = |_: fn(i64) -> i64, x: i64| x + 1;
+        let id = |y: i64| y;
+        #[tail_recursive]
+        let rec rec_fn_wild = |_: fn(i64) -> i64, n: i64| -> i64 select n {
+            0 => 0,
+            n => rec_fn_wild(id, n - 1)
+        };
+        let rec rec_fn_wild_fresh = |_: fn(i64) -> i64, n: i64| -> i64 select n {
+            0 => 0,
+            n => rec_fn_wild_fresh(|y| y, n - 1)
+        };
+        let apply_pair = |f: fn(i64) -> i64, (a, b): (i64, i64)| f(a) + f(b);
+        let unwrap_v = |`Wrap(x): `Wrap(i64)| x + 1;
+        let add_pair = |(a, b)| a + b;
+        let r1 = #[native] (
+            sum_pair((100, 0)),
+            sum_wild(999, 100, 0),
+            walk_at((4, "")),
+            walk_struct({n: 3, xs: []}),
+            shadow_declared((3, 7)),
+            skip_fn_wild(|k| k, 41),
+            rec_fn_wild(id, 50),
+            rec_fn_wild_fresh(|k| k, 20),
+            apply_pair(|k| k * 2, (3, 4)),
+            unwrap_v(`Wrap(9)),
+            add_pair((10, 20)),
+            add_pair((30, 40)),
+            add_pair((1.5, 2.5))
+        );
+        let r2 = #[native] add_pair((5, 6));
+        let dyn_go = select true { true => sum_pair, false => sum_pair };
+        let r3 = dyn_go((100, 0));
+        (r1, r2, r3)
+    }"#,
+    prints("[[i64:5050, i64:5050, i64:4, i64:3, i64:37, i64:42, i64:0, i64:0, i64:14, i64:10, i64:30, i64:70, f64:4.], i64:11, i64:5050]");
     FuseExpect::Jit
 );

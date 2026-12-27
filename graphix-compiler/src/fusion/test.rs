@@ -156,3 +156,46 @@ fn retired_load_failures_are_swept_from_stats_and_bound_failures() {
     assert!(root.stats.failed.is_empty(), "retired load failure must sweep");
     assert!(root.bound_failures.lock().is_empty(), "bound_failures must sweep");
 }
+
+#[test]
+fn bound_failures_deduplicate_by_source_and_skip_while_reusing() {
+    let mut root = FusionCtx::new();
+    let top = ExprId::new();
+    root.top_id = Some(top);
+    let ori = Arc::new(Origin::unspecified("let x = 1"));
+    let pos = crate::SourcePosition { line: 3, column: 5 };
+    let mk_spec = || {
+        let mut e =
+            Expr::new(crate::expr::ExprKind::Constant(netidx_value::Value::Null), pos);
+        e.ori = ori.clone();
+        e
+    };
+    let s1 = mk_spec();
+    let s2 = mk_spec();
+    assert_ne!(s1.id, s2.id);
+    let load = crate::env::ActiveLoads::default();
+
+    root.record_failure(&s1, "no kernel return", &load);
+    root.keep_new_failures(0);
+    assert_eq!(root.stats.failed.len(), 1);
+    assert_eq!(root.bound_failures.lock().len(), 1);
+
+    // Distinct ExprId at the same source and reason deduplicates.
+    let mark = root.stats.failed.len();
+    root.record_failure(&s2, "no kernel return", &load);
+    root.keep_new_failures(mark);
+    assert_eq!(root.stats.failed.len(), 1);
+    assert_eq!(root.bound_failures.lock().len(), 1);
+
+    // Reusing walk records nothing.
+    let table = Arc::new(std::sync::OnceLock::from(Vec::new()));
+    root.share = Some(share::Share::Reuse { table, next: 0, current_node: None });
+    root.record_failure(&s2, "another reason", &load);
+    root.share = None;
+    assert_eq!(root.stats.failed.len(), 1);
+
+    // Deleting the top root removes both `stats.failed` and `bound_failures`.
+    root.forget_failures(top);
+    assert!(root.stats.failed.is_empty());
+    assert!(root.bound_failures.lock().is_empty());
+}

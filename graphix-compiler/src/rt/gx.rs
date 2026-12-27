@@ -1980,6 +1980,7 @@ impl GX {
             bounds::freeze_err(&e);
             saved.rollback(&mut self.ctx.view(), |ctx| {
                 n.delete(ctx);
+                ctx.fusion.forget_failures(eid);
                 ctx.drop_deferred();
             });
             return Err(e);
@@ -2078,20 +2079,10 @@ impl GX {
                 self.ctx.rt.forget_writes(*a);
                 self.ctx.rt.store_remove(self.ctx.rt.var_of(*a));
             }
-            // CR claude for claude: [bug/medium] Deleting a callable leaves its fusion
-            // failures in `FusionStats::failed` for good. `compile_callable` opens the
-            // compile frame under its own `eid`, so the failures are recorded with that
-            // top id. `genn::apply` gives the call's spec a different id, and
-            // `Node::delete` forgets the failures of the spec's id, so nothing matches.
-            // Every handler a TUI or GUI rebuilds adds its records again, and the
-            // process grows as long as the UI runs. Forget `c.expr`'s failures here and
-            // in `compile_callable`'s rollback, or build the call with `eid` as its
-            // expression's id, and pin that compiling and dropping a callable leaves
-            // `stats().failed` as it was. probe:
-            // design/review-2026-12-26/repro/x-leaks-callable-failures.py (x-leaks-02)
             if let Some(mut n) = self.nodes.remove(&c.expr) {
                 n.delete(&mut self.ctx.view())
             }
+            self.ctx.cx.fusion.forget_failures(c.expr);
         }
     }
 

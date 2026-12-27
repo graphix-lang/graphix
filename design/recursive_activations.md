@@ -566,8 +566,11 @@ a 1000-element list aborted the process. Two rules:
   replaced by its outermost form (payloads → `Any`) iff exactly ONE
   member overlaps its runtime footprint. Same tag+arity twins,
   tuple-vs-array, any-length arrays beside other array members, and
-  explicit `x as T` predicates keep the deep walk (the user's claim
-  stays strict). A payload position keeps the predicate's part where the
+  explicit `T as x` predicates that narrow a member (e.g. `Array<i64>
+  as a` over `Array<[i64, string]>`) keep the deep walk; an explicit
+  `T as x` predicate that holds the whole of every member it could meet
+  (`holds_what_it_meets` / `covers_what_it_meets`) uses its shallow
+  discriminator in both engines. A payload position keeps the predicate's part where the
   member holds `Any` there (outside function types and references) and
   the part does not hold the member's: a pattern that takes an `Any`
   apart is typed by its arm, and only this test checks it (`((a, b), n)`

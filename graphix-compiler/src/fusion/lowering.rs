@@ -1558,8 +1558,31 @@ fn each_arg_node(cs: &CallSite, f: &mut impl FnMut(&Node)) {
     }
 }
 
+/// One destructured formal of a callee body: its slot index in
+/// `KernelSig::params`, the emitted instance's own pattern, and its
+/// frozen ABI type.
+#[derive(Clone)]
+pub struct DestructuredFormal<'n> {
+    pub slot_idx: usize,
+    pub pattern: &'n StructPatternNode,
+    pub typ: Type,
+}
+
+fn is_pure_ignored_arg(mut n: &Node) -> bool {
+    loop {
+        match n.view() {
+            NodeView::ExplicitParens(ep) => n = &ep.n,
+            NodeView::Lambda(_) | NodeView::Ref(_) | NodeView::Constant(_) => {
+                return true;
+            }
+            _ => return false,
+        }
+    }
+}
+
 /// Per formal: is it passed unchanged (a `Ref` to its own binding) by
-/// every self-call the body emits? Such a formal needs no rebind slot.
+/// every self-call the body emits, or an ignored `_` formal whose
+/// self-call arguments are pure? Such a formal needs no rebind slot.
 /// Vacuously true with no self-calls; a destructured formal is never
 /// invariant.
 pub(crate) fn invariant_formals(
@@ -1568,7 +1591,10 @@ pub(crate) fn invariant_formals(
 ) -> SmallVec<[bool; 8]> {
     let ids: SmallVec<[Option<BindId>; 8]> =
         g.args().iter().map(|p| p.single_bind_id()).collect();
-    let mut inv: SmallVec<[bool; 8]> = ids.iter().map(|id| id.is_some()).collect();
+    let ignored: SmallVec<[bool; 8]> =
+        g.args().iter().map(|p| matches!(p, StructPatternNode::Ignore)).collect();
+    let mut inv: SmallVec<[bool; 8]> =
+        ids.iter().zip(ignored.iter()).map(|(id, ig)| id.is_some() || *ig).collect();
     let Some(sb) = self_bind else { return inv };
     for_each_self_call(g.body(), sb, &mut |cs| {
         for i in 0..inv.len() {
@@ -1576,11 +1602,13 @@ pub(crate) fn invariant_formals(
                 continue;
             }
             let arg = formal_arg(cs, g.typ(), i);
-            let keep = matches!(
-                (ids[i], arg),
-                (Some(fid), Some(a))
-                    if matches!(a.view(), NodeView::Ref(r) if r.id == fid)
-            );
+            let keep = match (ids[i], arg) {
+                (Some(fid), Some(a)) => {
+                    matches!(a.view(), NodeView::Ref(r) if r.id == fid)
+                }
+                (None, Some(a)) if ignored[i] => is_pure_ignored_arg(a),
+                _ => false,
+            };
             if !keep {
                 inv[i] = false;
             }
@@ -1640,6 +1668,32 @@ pub(crate) fn rebound_formals(
         .filter_map(|(i, p)| {
             let (old, new) = (p.bind_id?, g.args().get(i)?.single_bind_id()?);
             (old != new).then_some((old, new))
+        })
+        .collect()
+}
+
+/// `g`'s own destructured formal patterns paired with their slot index
+/// and frozen ABI type in `cached`.
+pub(crate) fn destructured_formals<'n>(
+    g: &'n GXLambda,
+    cached: &CachedKernel,
+) -> SmallVec<[DestructuredFormal<'n>; 2]> {
+    let formals = (0..g.typ().args.len())
+        .filter(|i| !cached.kernel.skipped_args.contains(&(*i as u32)));
+    formals
+        .enumerate()
+        .filter_map(|(slot_idx, i)| {
+            let pat = g.args().get(i)?;
+            if pat.single_bind_id().is_some() {
+                return None;
+            }
+            let mut has_ids = false;
+            pat.ids(&mut |_| has_ids = true);
+            if !has_ids {
+                return None;
+            }
+            let typ = cached.arg_types.get(slot_idx)?.clone();
+            Some(DestructuredFormal { slot_idx, pattern: pat, typ })
         })
         .collect()
 }
@@ -1804,35 +1858,23 @@ fn formal_slots(
         tail_invariant: Vec::new(),
     };
     for (i, fa) in g.typ().args.iter().enumerate() {
-        // CR claude for claude: [perf/high] A formal that is a tuple or struct pattern
-        // (`p@ (a, b)` included), or a `_` no declared signature names, refuses the
-        // whole lambda ("a formal has no name", "formal .. is destructured"). Every
-        // direct call of a pure function written `|(x, y), z|` or `|_, x|` therefore
-        // node-walks, and its tail recursion keeps an activation per call. A
-        // 300,000-pass `let rec go = |(i, a): (i64, i64)| ..` takes 22 s and 3.2 GB in
-        // a debug build, against 0.19 s and 86 MB when the parameter is named and a
-        // `let` destructures it. Collection callbacks and `let` already emit the same
-        // patterns (`emit_composite_binds`), and a `_` that a declared `fn(u: i64, ..)`
-        // names already fuses with no bind id. Give such a formal a slot under a name
-        // no program can write (`#arg<i>`, also in place of the declared name, so no
-        // body leaf resolves to the whole composite), and in `compile_into_function`
-        // bind the pattern's names over it at the body's (or tail loop's) head; `_`
-        // needs only the slot. Neither strict_fusion.md nor the book's recursion page
-        // names this limit. probe:
-        // design/review-2026-12-26/repro/f-lowering-destructured-formal.gx
-        // (f-lowering-01)
         let id = g.args().get(i).and_then(|p| p.single_bind_id());
-        let name = match &fa.kind {
-            FnArgKind::Positional { name: Some(n) } => n.clone(),
-            FnArgKind::Labeled { name, .. } => name.clone(),
-            // a declared signature leaves its receiver unnamed: the
-            // formal's binding names it
-            FnArgKind::Positional { name: None } => {
-                match id.and_then(|id| ec.env.by_id.get(&id)) {
-                    Some(b) => ArcStr::from(b.name.as_str()),
-                    None => return Err("a formal has no name".into()),
-                }
-            }
+        let name: ArcStr = match id {
+            Some(bind_id) => match &fa.kind {
+                FnArgKind::Positional { name: Some(n) } => n.clone(),
+                FnArgKind::Labeled { name, .. } => name.clone(),
+                // a declared signature leaves its receiver unnamed: the
+                // formal's binding names it
+                FnArgKind::Positional { name: None } => ec
+                    .env
+                    .by_id
+                    .get(&bind_id)
+                    .map(|b| ArcStr::from(b.name.as_str()))
+                    .ok_or("a formal has no name")?,
+            },
+            // `_` and destructured formals take a synthetic name no source can
+            // write, so no body leaf resolves to the whole slot by name.
+            None => format_compact!("#arg{i}").as_str().into(),
         };
         let arg_typ = expand_refs(&fa.typ, &ec.env);
         // An invariant fn-typed formal drops out of the signature: its
@@ -1850,17 +1892,6 @@ fn formal_slots(
         let no_slot = || format_compact!("formal `{name}` has no kernel encoding");
         let kt = freeze_in_env(&fa.typ, &ec.env).ok_or_else(no_slot)?;
         let kind = param_kind(&kt).ok_or_else(no_slot)?;
-        // A destructured formal refuses: a name-only slot would let a
-        // same-named body leaf resolve to the whole composite.
-        if id.is_none() {
-            let mut has_ids = false;
-            if let Some(p) = g.args().get(i) {
-                p.ids(&mut |_| has_ids = true);
-            }
-            if has_ids {
-                return Err(format_compact!("formal `{name}` is destructured"));
-            }
-        }
         out.params.push(KernelParam { name, kind, bind_id: id });
         out.arg_types.push(kt.clone());
         out.by_position.push((i, kt));
