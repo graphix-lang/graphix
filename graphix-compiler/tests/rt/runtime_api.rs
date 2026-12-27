@@ -1667,6 +1667,7 @@ async fn fn_def_fingerprint_dag_and_closure_chain_scale_linearly() -> Result<()>
     );
 
     let (gx, mut rx) = start(CFlag::FusionDisabled.into()).await?;
+    let t2 = std::time::Instant::now();
     let comp = gx
         .compile(literal!(
             r#"{
@@ -1680,6 +1681,11 @@ async fn fn_def_fingerprint_dag_and_closure_chain_scale_linearly() -> Result<()>
         .await?;
     let vals = produced(&gx, &mut rx, comp.exprs[0].id).await;
     assert_eq!(vals, vec![Value::I64(80200)]);
+    assert!(
+        t2.elapsed() < Duration::from_secs(5),
+        "depth-400 CPS chain took {:?}",
+        t2.elapsed()
+    );
     Ok(())
 }
 

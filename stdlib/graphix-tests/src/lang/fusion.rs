@@ -3241,8 +3241,8 @@ async fn fused_written_type_test_shallow_and_narrowing_is_constant_cost() -> Res
     let _w = ctx.rt.compile(ArcStr::from("go <- 1")).await?;
     let val = next_update(&ctx.rt, &mut rx, rid).await?;
     let elapsed = t0.elapsed();
-    // 2 * (16384*16383/2) + 8192*8191/2 + 4096*4095/2 = 310345728
-    assert_eq!(val, Value::I64(310_345_728));
+    let expected = 2 * (16_384i64 * 16_383 / 2) + 8_192 * 8_191 / 2 + 4_096 * 4_095 / 2;
+    assert_eq!(val, Value::I64(expected));
     assert!(
         elapsed < std::time::Duration::from_secs(2),
         "fused written type tests walked full containers ({elapsed:?})"
@@ -3373,8 +3373,8 @@ async fn fused_nested_union_part_soundness_null_not_false_or_zero_is_constant_co
     let _w = ctx.rt.compile(ArcStr::from("go <- 1")).await?;
     let val = next_update(&ctx.rt, &mut rx, rid).await?;
     let elapsed = t0.elapsed();
-    // 16384*16383/2 + 4096*4095/2 = 142598144
-    assert_eq!(val, Value::I64(142_598_144));
+    let expected = 16_384i64 * 16_383 / 2 + 4_096 * 4_095 / 2;
+    assert_eq!(val, Value::I64(expected));
     assert!(
         elapsed < std::time::Duration::from_secs(2),
         "fused nested union part tests walked full containers ({elapsed:?})"
