@@ -55,7 +55,7 @@ enum E {
     Outer(String),
     /// State variable `i`, which the block may write: likewise.
     State(usize),
-    /// A name the block makes, a parameter, or the event's own name.
+    /// A name the block makes, or a parameter.
     Own(String),
     /// `live(v)`: `v` where it stands.
     Live(String),
@@ -96,7 +96,7 @@ enum S {
 }
 
 enum Clock {
-    /// `on k`: the block reads the event's name as it fires.
+    /// `on k`: the block samples the event's name as it fires.
     Name(String),
     /// `on e`
     Expr(String),
@@ -155,6 +155,7 @@ impl Gen<'_> {
             2..=4 => E::State(self.rng.below(STATES)),
             5..=7 if !sc.outer.is_empty() => E::Outer(self.pick(&sc.outer)),
             8 | 9 if !sc.own.is_empty() => E::Own(self.pick(&sc.own)),
+            8 | 9 if !sc.outer.is_empty() => E::Outer(self.pick(&sc.outer)),
             10 => {
                 let v = ["x", "y"][self.rng.below(2)];
                 match sc.outer.iter().any(|o| o == v) {
@@ -382,7 +383,7 @@ impl Gen<'_> {
             None => "k".to_string(),
         };
         let (clock, own) = match self.rng.below(10) {
-            0..=5 => (Clock::Name(ev.clone()), vec![ev.clone()]),
+            0..=5 => (Clock::Name(ev.clone()), vec![]),
             6 | 7 => (Clock::Expr(format!("({ev} + 1)")), vec![]),
             8 => {
                 let p = self.fresh("p");
@@ -693,7 +694,9 @@ fn hand_block(b: &Block, fault: Fault, ids: &mut usize) -> String {
     let mut out = String::from("{ ");
     let _ = match &b.clock {
         Clock::Name(e) | Clock::Expr(e) => write!(out, "let {clock} = {e}; "),
-        Clock::Let(p, e) => write!(out, "let {clock} = {e}; let {p} = {clock}; "),
+        Clock::Let(p, e) => {
+            write!(out, "let {clock} = {e}; let {p} = {clock} ~! {clock}; ")
+        }
     };
     for (name, of) in &h.samples {
         let _ = write!(out, "let {name} = {clock} ~! {of}; ");

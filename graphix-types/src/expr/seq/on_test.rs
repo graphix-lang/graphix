@@ -263,71 +263,126 @@ fn bare_trigger_variable_is_sampled_when_bound_in_env() {
 
 #[test]
 fn called_vs_escaping_lambda_derefs_in_on() {
+    use crate::{
+        expr::parser::parse_type,
+        typ::{AbstractId, FnArgKind, FnArgType, FnType, TypArc, TypSlice},
+    };
+    let mut env = Env::default();
+    let root = ModPath::root();
+    let array_mod = ModPath::from(["array"]);
+    env.lexical.modules.insert_cow(array_mod.clone());
+    let ori = Arc::new(Origin::default());
+    let bind = |env: &mut Env, scope: &ModPath, name: &str, ty: Type| {
+        env.bind_variable(scope, name, ty, Default::default(), ori.clone());
+    };
+    bind(
+        &mut env,
+        &array_mod,
+        "map",
+        parse_type("fn(Array<'a>, fn('a) -> 'b) -> Array<'b>").unwrap(),
+    );
+    bind(
+        &mut env,
+        &array_mod,
+        "fold",
+        parse_type("fn(Array<'a>, 'b, fn('b, 'a) -> 'b) -> 'b").unwrap(),
+    );
+    bind(&mut env, &root, "id", parse_type("fn('a) -> 'a").unwrap());
+    bind(
+        &mut env,
+        &root,
+        "mk_widget_ret",
+        parse_type("fn(fn(&string) -> string) -> { cb: fn(&string) -> string }").unwrap(),
+    );
+    bind(
+        &mut env,
+        &root,
+        "mk_widget_unannotated",
+        Type::Fn(TypArc::new(FnType {
+            args: TypSlice::from_iter([FnArgType {
+                kind: FnArgKind::Positional { name: None },
+                typ: parse_type("fn(&string) -> string").unwrap(),
+            }]),
+            vargs: None,
+            rtype: Type::empty_tvar(),
+            throws: Type::Bottom,
+            explicit_throws: false,
+            quantifiers: Arc::from_iter([]),
+            bounds: TypSlice::from_iter([]),
+            lambda_ids: Default::default(),
+        })),
+    );
+    bind(
+        &mut env,
+        &root,
+        "mk_abstract",
+        Type::Fn(TypArc::new(FnType {
+            args: TypSlice::from_iter([FnArgType {
+                kind: FnArgKind::Positional { name: None },
+                typ: parse_type("fn(&string) -> string").unwrap(),
+            }]),
+            vargs: None,
+            rtype: Type::Abstract {
+                id: AbstractId::of(&root, "W"),
+                params: TypSlice::from_iter([]),
+            },
+            throws: Type::Bottom,
+            explicit_throws: false,
+            quantifiers: Arc::from_iter([]),
+            bounds: TypSlice::from_iter([]),
+            lambda_ids: Default::default(),
+        })),
+    );
+    bind(
+        &mut env,
+        &root,
+        "reg_mut",
+        parse_type("fn(&mut fn(&string) -> string, fn(&string) -> string) -> null")
+            .unwrap(),
+    );
+
+    let lower_in = |src: &str| {
+        let e = parse_one(src).unwrap_or_else(|e| panic!("{src}: {e:#}"));
+        let l = crate::expr::seq::desugar(&e, &env, &root)
+            .unwrap_or_else(|e| panic!("{src}: {e:#}"));
+        let clock = format_compact!("{CLOCK}{}", e.id.inner());
+        crate::format_with_flags(PrintFlag::Lowered, || l.to_string())
+            .replace(clock.as_str(), CLOCK)
+    };
+
     // Sync callbacks and local called lambdas clock parameter & alias derefs.
-    let l = lowered("on k { saved <- array::map(fields, |f| *f) }");
+    let l = lower_in("on k { saved <- array::map(fields, |f| *f) }");
     assert!(l.contains("|f| #onk ~! *f"), "{l}");
-    let l = lowered("on k { let get = |r| *r; one <- get(&name) }");
+    let l = lower_in("on k { let get = |r| *r; one <- get(&name) }");
     assert!(l.contains("let get = |r| #onk ~! *r"), "{l}");
+    let l = lower_in("on k { let f = |r| *r; saved <- array::map(fields, f) }");
+    assert!(l.contains("let f = |r| #onk ~! *r"), "{l}");
     let l =
-        lowered("on k { a <- array::fold([1], 0, |acc, _| { let q = r; acc + *q }) }");
+        lower_in("on k { a <- array::fold([1], 0, |acc, _| { let q = r; acc + *q }) }");
     assert!(l.contains("#onk ~! *q"), "{l}");
 
     // Escaping lambdas (returned, connected, stored in struct, escaping local,
-    // labeled callback, or callee returning a fn/widget) keep parameter derefs live.
+    // labeled callback, unannotated/polymorphic/abstract/fn-returning/local/
+    // non-ref/&mut-stashing callees, or fold init) keep parameter derefs live.
     for src in [
         "on k { |r| *r }",
         "on k { cb <- |r| *r }",
         "on k { box <- { get: |r| *r } }",
         "on k { let get = |r| *r; let _ = get(&name); cb <- get }",
         "on k { w <- button(#on_press: |r| *r) }",
+        "on k { w <- mk_widget_ret(|r| *r) }",
+        "on k { w <- mk_widget_unannotated(|r| *r) }",
+        "on k { w <- mk_abstract(|r| *r) }",
+        "on k { cb <- id(|r| *r) }",
+        "on k { let mk = |f| { cb: f }; box <- mk(|r| *r) }",
+        "on k { let wrap = |f| |r| f(r); cb <- wrap(|r| *r) }",
+        "on k { box <- (factory.mk)(|r| *r) }",
+        "on k { cb <- (|f| f)(|r| *r) }",
+        "on k { reg_mut(&mut slot, |r| *r) }",
+        "on k { cb <- array::fold(xs, |r| *r, |acc, _| acc) }",
     ] {
-        let l = lowered(src);
+        let l = lower_in(src);
         assert!(l.contains("|r| *r"), "{src}: {l}");
         assert!(!l.contains("#onk ~! *r"), "{src}: {l}");
     }
-
-    // Callee in env whose return type holds a function leaves positional callback live.
-    use crate::{
-        expr::WrittenAt,
-        typ::{FnArgKind, FnArgType, FnType, TypArc, TypSlice},
-    };
-    let mut env = Env::default();
-    let root = ModPath::root();
-    let ori = Arc::new(Origin::default());
-    let cb_ty = Type::Fn(TypArc::new(FnType {
-        args: TypSlice::from_iter([FnArgType {
-            kind: FnArgKind::Positional { name: None },
-            typ: Type::Any,
-        }]),
-        vargs: None,
-        rtype: Type::Any,
-        throws: Type::Bottom,
-        explicit_throws: false,
-        quantifiers: Arc::from_iter([]),
-        bounds: TypSlice::from_iter([]),
-        lambda_ids: Default::default(),
-    }));
-    let mk_ty = Type::Fn(TypArc::new(FnType {
-        args: TypSlice::from_iter([FnArgType {
-            kind: FnArgKind::Positional { name: None },
-            typ: cb_ty.clone(),
-        }]),
-        vargs: None,
-        rtype: Type::Struct(TypSlice::from_iter([(
-            ArcStr::from("cb"),
-            cb_ty,
-            WrittenAt::default(),
-        )])),
-        throws: Type::Bottom,
-        explicit_throws: false,
-        quantifiers: Arc::from_iter([]),
-        bounds: TypSlice::from_iter([]),
-        lambda_ids: Default::default(),
-    }));
-    env.bind_variable(&root, "mk_widget", mk_ty, Default::default(), ori);
-    let e = parse_one("on k { w <- mk_widget(|r| *r) }").unwrap();
-    let l = crate::expr::seq::desugar(&e, &env, &root).unwrap();
-    let text = crate::format_with_flags(PrintFlag::Lowered, || l.to_string());
-    assert!(text.contains("|r| *r"), "{text}");
-    assert!(!text.contains("~! *r"), "{text}");
 }

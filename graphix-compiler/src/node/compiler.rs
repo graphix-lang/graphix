@@ -937,7 +937,16 @@ fn warn_triggerless_seq_in_on(
         event_name: Option<&str>,
     ) -> Result<()> {
         ensure_sufficient(|| match &e.kind {
-            ExprKind::Lambda(_) | ExprKind::Select(_) | ExprKind::Module { .. } => Ok(()),
+            ExprKind::Lambda(_) | ExprKind::Module { .. } => Ok(()),
+            ExprKind::Select(sel) => {
+                walk(ctx, flags, &sel.arg, event_name)?;
+                for (pat, _) in sel.arms.iter() {
+                    if let Some(g) = &pat.guard {
+                        walk(ctx, flags, g, event_name)?;
+                    }
+                }
+                Ok(())
+            }
             ExprKind::Seq(inner) => {
                 if !matches!(inner.kind, SeqKind::Plain | SeqKind::Queued { .. }) {
                     return Ok(());

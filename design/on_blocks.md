@@ -107,12 +107,15 @@ shares the seq's rewrite:
 
 - a lambda written in the block reads the event's values too, so nothing
   in the block moves between two events; a lambda called synchronously
-  inside the block (directly invoked, passed positionally to a call
-  whose return type does not hold a function, or bound to a local `let`
-  that never escapes) also clocks derefs of its own parameters and local
-  aliases (`array::map(fields, |f| *f)`, `let get = |r| *r; get(&x)`),
-  while an escaping lambda (returned, written via `<-`, stored in data
-  or a widget, or passed by label) leaves parameter derefs live;
+  inside the block (directly invoked, passed positionally to a `fn(..)`
+  parameter of a known function whose resolved return type and `&mut`
+  parameters cannot hold a function or abstract value, or bound to a
+  local `let` used only in those positions) also clocks derefs of its
+  own parameters and local aliases (`array::map(fields, |f| *f)`,
+  `let get = |r| *r; get(&x)`), while any other lambda (returned,
+  written via `<-`, stored in data or a widget, passed by label, or
+  passed to an unannotated, polymorphic, local, or fn/abstract-returning
+  function) leaves parameter derefs live;
 - a function called by name is never sampled: the call resolves it where
   it stands, and what the callee reads is its own business;
 - a write's target, a `&x` and a `&mut x` reach the variable itself;

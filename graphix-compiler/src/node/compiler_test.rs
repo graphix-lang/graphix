@@ -82,6 +82,14 @@ fn warn_triggerless_seq_in_on_emits_expected_warnings() -> Result<()> {
         ("on click { seq 1 { 1 } }", Some("write `seq click { .. }`")),
         ("on click { seqq { 1 } }", Some("write `seqq click { .. }`")),
         ("on let ev = click { seq { 1 } }", Some("write `seq ev { .. }`")),
+        (
+            "on click { select (seq { 1 }) { 1 => 2, _ => 3 } }",
+            Some("write `seq click { .. }`"),
+        ),
+        (
+            "on click { select click { n if (seq { true }) => n, _ => 0 } }",
+            Some("write `seq click { .. }`"),
+        ),
         ("on click { seq click { 1 } }", None),
         ("on let ev = click { seq ev { 1 } }", None),
         ("on click { select flag { true => seq { 1 }, false => 0 } }", None),

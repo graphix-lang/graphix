@@ -637,6 +637,35 @@ run!(
     let mk_widget = |#on_click: fn(&string) -> string| { on_click };
     let mut widget: { on_click: fn(&string) -> string } = { on_click: |_| "" };
     on save { widget <- mk_widget(#on_click: |r: &string| *r) };
+    let mk_unann = |on_click: fn(&string) -> string| { on_click };
+    let mut w_unann: { on_click: fn(&string) -> string } = { on_click: |_| "" };
+    on save { w_unann <- mk_unann(|r: &string| *r) };
+    let mk_poly = |f| { cb: f };
+    let mut w_poly: { cb: fn(&string) -> string } = { cb: |_| "" };
+    on save { w_poly <- mk_poly(|r: &string| *r) };
+    let id = |x| x;
+    let mut id_cb: fn(&string) -> string = |_| "";
+    let mut once_cb: fn(&string) -> string = |_| "";
+    on save { id_cb <- id(|r: &string| *r); once_cb <- once(|r: &string| *r) };
+    let mut loc_box: { cb: fn(&string) -> string } = { cb: |_| "" };
+    let mut loc_wrap: fn(&string) -> string = |_| "";
+    on save {
+        let mk = |f: fn(&string) -> string| { cb: f };
+        loc_box <- mk(|r: &string| *r);
+        let wrap = |f: fn(&string) -> string| |r: &string| f(r);
+        loc_wrap <- wrap(|r: &string| *r)
+    };
+    let factory = { mk: |f: fn(&string) -> string| { cb: f } };
+    let mut field_box: { cb: fn(&string) -> string } = { cb: |_| "" };
+    let mut inline_cb: fn(&string) -> string = |_| "";
+    on save {
+        field_box <- (factory.mk)(|r: &string| *r);
+        inline_cb <- (|f: fn(&string) -> string| f)(|r: &string| *r)
+    };
+    type W = Abstract<fn(&string) -> string>;
+    let mk_w = |f: fn(&string) -> string| -> W W(f);
+    let mut w_abs: W = W(|_| "");
+    on save { w_abs <- mk_w(|r: &string| *r) };
     let mut map_cb: fn(Array<&string>) -> Array<string> = |_| [];
     on save { map_cb <- |fs: Array<&string>| array::map(fs, |f| *f) };
     let fields = [&name];
@@ -647,6 +676,15 @@ run!(
         s ~! esc_local(&name),
         s ~! esc_chain(&name),
         s ~! (widget.on_click)(&name),
+        s ~! (w_unann.on_click)(&name),
+        s ~! (w_poly.cb)(&name),
+        s ~! id_cb(&name),
+        s ~! once_cb(&name),
+        s ~! (loc_box.cb)(&name),
+        s ~! loc_wrap(&name),
+        s ~! (field_box.cb)(&name),
+        s ~! inline_cb(&name),
+        s ~! (w_abs.0)(&name),
         s ~! map_cb(fields)
     );
     let mut at5 = never();
@@ -656,7 +694,7 @@ run!(
     (at5, at8)
 }"#,
     prints(
-        r#"[["n1", "n1", "n1", "n1", "n1", "n1", ["n1"]], ["n2", "n2", "n2", "n2", "n2", "n2", ["n2"]]]"#
+        r#"[["n1", "n1", "n1", "n1", "n1", "n1", "n1", "n1", "n1", "n1", "n1", "n1", "n1", "n1", "n1", ["n1"]], ["n2", "n2", "n2", "n2", "n2", "n2", "n2", "n2", "n2", "n2", "n2", "n2", "n2", "n2", "n2", ["n2"]]]"#
     )
 );
 
@@ -712,6 +750,14 @@ async fn triggerless_seq_in_on_warns(mode: Mode) -> anyhow::Result<()> {
         ("{ let click = 1; on click { seq 1 { 1 } } }", "write `seq click { .. }`"),
         ("{ let click = 1; on click { seqq { 1 } } }", "write `seqq click { .. }`"),
         ("{ let click = 1; on let ev = click { seq { 1 } } }", "write `seq ev { .. }`"),
+        (
+            "{ let click = 1; on click { select (seq { 1 }) { 1 => 2, _ => 3 } } }",
+            "write `seq click { .. }`",
+        ),
+        (
+            "{ let click = 1; on click { select click { n if (seq { true }) => n, _ => 0 } } }",
+            "write `seq click { .. }`",
+        ),
     ] {
         let err = ctx.rt.compile(ArcStr::from(bad)).await.expect_err(bad);
         let msg = format!("{err:#}");

@@ -21,14 +21,14 @@ use crate::{
         SelectExpr, SeqTrigger, TryWithExpr,
     },
     stack::ensure_sufficient,
-    typ::{Bound, Type, TypeDefId},
+    typ::{Bound, FnType, Mutability, Type, TypeDefId},
 };
 use ahash::{AHashMap, AHashSet};
 use anyhow::{Result, anyhow, bail};
 use arcstr::ArcStr;
 use compact_str::format_compact;
 use indexmap::IndexMap;
-use netidx_value::Value;
+use netidx_value::{Typ, Value};
 use poolshark::local::LPooled;
 use triomphe::Arc;
 
@@ -583,41 +583,73 @@ fn expr_reads_outside(e: &Expr, locals: &mut LPooled<Vec<ArcStr>>) -> bool {
     })
 }
 
-/// Whether `t` concretely holds a function type or `Any` (ignoring bare
-/// polymorphic type variables such as `'b` in `Array<'b>`).
-fn type_holds_fn(t: &Type, env: &Env, seen: &mut AHashSet<TypeDefId>) -> bool {
+/// Whether `t` may hold a function value (a concrete `Fn`, `Any`, `Abstract`,
+/// `Bound::Function`, unresolved alias/constructor application, or an unnamed
+/// generated inference cell such as an unannotated function's return type).
+/// Named polymorphic type parameters (such as `'b` in `array::map`/`fold`) do
+/// not count as holding a function.
+fn type_may_hold_fn(t: &Type, env: &Env, seen: &mut AHashSet<TypeDefId>) -> bool {
+    ensure_sufficient(|| match t {
+        Type::TVar(tv) => match tv.binding() {
+            Some(b) => type_may_hold_fn(&b, env, seen),
+            None => tv.name.starts_with('_'),
+        },
+        Type::Rigid(r) => r.generated(),
+        Type::Scheme(s) => s.name.starts_with('_'),
+        Type::Settled(s) => type_may_hold_fn(&s.typ, env, seen),
+        Type::Fn(_)
+        | Type::Any
+        | Type::Bound(Bound::Function)
+        | Type::Abstract { .. } => true,
+        Type::Primitive(p) => p.contains(Typ::Abstract),
+        Type::Set(ms) => ms.iter().any(|m| type_may_hold_fn(m, env, seen)),
+        Type::Ref(_) => match t.lookup_ref_probe(env) {
+            Some((id, expanded)) => {
+                if !seen.insert(id) {
+                    return false;
+                }
+                let res = type_may_hold_fn(&expanded, env, seen);
+                seen.remove(&id);
+                res
+            }
+            None => true,
+        },
+        Type::App(c, arg) => match Type::app_filled(c, arg) {
+            Some(filled) => type_may_hold_fn(&filled, env, seen),
+            None => true,
+        },
+        other => {
+            let mut hit = false;
+            other.for_each_child(&mut |c| {
+                if !hit && type_may_hold_fn(c, env, seen) {
+                    hit = true;
+                }
+            });
+            hit
+        }
+    })
+}
+
+/// Inspect `t` as a resolved [`FnType`], expanding `Type::Ref` aliases.
+fn with_fn_type<R>(
+    t: &Type,
+    env: &Env,
+    seen: &mut AHashSet<TypeDefId>,
+    f: impl FnOnce(&FnType) -> R,
+) -> Option<R> {
     ensure_sufficient(|| {
         t.with_deref(|inner| match inner {
-            Some(Type::Fn(_) | Type::Any) => true,
-            Some(Type::Bound(Bound::Function)) => true,
-            Some(Type::Set(ms)) => ms.iter().any(|m| type_holds_fn(m, env, seen)),
-            Some(Type::Ref(_)) => match t.lookup_ref_probe(env) {
-                Some((id, expanded)) => {
-                    if !seen.insert(id) {
-                        return false;
-                    }
-                    let res = type_holds_fn(&expanded, env, seen);
-                    seen.remove(&id);
-                    res
+            Some(Type::Fn(ft)) => Some(f(ft)),
+            Some(Type::Ref(_)) => {
+                let (id, expanded) = t.lookup_ref_probe(env)?;
+                if !seen.insert(id) {
+                    return None;
                 }
-                None => false,
-            },
-            Some(Type::App(c, arg)) => {
-                if let Some(filled) = Type::app_filled(c, arg) {
-                    return type_holds_fn(&filled, env, seen);
-                }
-                type_holds_fn(arg, env, seen)
+                let res = with_fn_type(&expanded, env, seen, f);
+                seen.remove(&id);
+                res
             }
-            Some(other) => {
-                let mut hit = false;
-                other.for_each_child(&mut |c| {
-                    if !hit && type_holds_fn(c, env, seen) {
-                        hit = true;
-                    }
-                });
-                hit
-            }
-            None => false,
+            _ => None,
         })
     })
 }
@@ -641,7 +673,12 @@ impl CalledWalk<'_> {
         self.locals.iter().rev().find(|(n, _)| n.as_str() == name).map(|(_, id)| *id)
     }
 
-    fn callee_returns_fn(&self, func: &Expr) -> bool {
+    /// Whether positional argument `pos_idx` of `func` is positively known to
+    /// be a synchronously-called callback slot: `func` is an outer `Ref` whose
+    /// `env` signature has a `fn(..)` formal at positional index `pos_idx`, no
+    /// `&mut` parameter that could stash a function, and a resolved return type
+    /// that cannot hold a function, `Any`, or an abstract value.
+    fn callee_sync_callback_arg(&self, func: &Expr, pos_idx: usize) -> bool {
         let ExprKind::Ref { name } = &func.unparen().kind else { return false };
         if simple_name(name).is_some_and(|n| self.lookup_local(n).is_some()) {
             return false;
@@ -650,9 +687,30 @@ impl CalledWalk<'_> {
             return false;
         };
         let mut seen: LPooled<AHashSet<TypeDefId>> = LPooled::take();
-        bind.typ.with_deref(|t| {
-            matches!(t, Some(Type::Fn(ft)) if type_holds_fn(&ft.rtype, self.env, &mut seen))
+        with_fn_type(&bind.typ, self.env, &mut seen, |ft| {
+            let Some(formal) = ft.args.iter().filter(|a| a.is_positional()).nth(pos_idx)
+            else {
+                return false;
+            };
+            let mut arg_seen: LPooled<AHashSet<TypeDefId>> = LPooled::take();
+            if with_fn_type(&formal.typ, self.env, &mut arg_seen, |_| ()).is_none() {
+                return false;
+            }
+            let mut ret_seen: LPooled<AHashSet<TypeDefId>> = LPooled::take();
+            if type_may_hold_fn(&ft.rtype, self.env, &mut ret_seen) {
+                return false;
+            }
+            !ft.args.iter().any(|a| {
+                a.typ.with_deref(|t| {
+                    matches!(
+                        t,
+                        Some(Type::ByRef(Mutability::Mut, inner))
+                            if type_may_hold_fn(inner, self.env, &mut ret_seen)
+                    )
+                })
+            })
         })
+        .unwrap_or(false)
     }
 
     fn mark_refs_escaped(&mut self, e: &Expr) {
@@ -860,10 +918,16 @@ impl CalledWalk<'_> {
             },
             ExprKind::Apply(a) => {
                 self.walk_expr(&a.function, CallPos::Called);
-                let returns_fn = self.callee_returns_fn(&a.function);
+                let mut pos_idx = 0usize;
                 for (label, arg) in a.args.iter() {
-                    let arg_pos = if label.is_none() && !returns_fn {
-                        CallPos::Called
+                    let arg_pos = if label.is_none() {
+                        let idx = pos_idx;
+                        pos_idx += 1;
+                        if self.callee_sync_callback_arg(&a.function, idx) {
+                            CallPos::Called
+                        } else {
+                            CallPos::Escape
+                        }
                     } else {
                         CallPos::Escape
                     };
@@ -909,8 +973,9 @@ impl CalledWalk<'_> {
 
 /// The `ExprId`s of lambdas inside `body` that are called synchronously in
 /// the `on` block and never escape (directly invoked, passed positionally to a
-/// call whose return type does not hold a function, or bound to a local `let`
-/// used only in those positions).
+/// `fn(..)` formal of a known `env` function whose resolved return type and
+/// `&mut` parameters cannot hold a function or abstract value, or bound to a
+/// local `let` used only in those positions).
 fn called_lambdas(
     body: &[Expr],
     env: &Env,
