@@ -1919,15 +1919,17 @@ impl Solving {
 
         let mut sig_cells: LPooled<AHashSet<usize>> = LPooled::take();
         let mut non_pos_cells: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut seen_pol = PinnedKeySet::new();
         {
-            let mut seen = PinnedKeySet::new();
             let mut sig_opt = Some(&mut *sig_cells);
-            walk_polarity(t, Polarity::Pos, &mut sig_opt, &mut non_pos_cells, &mut seen);
+            walk_polarity(
+                t,
+                Polarity::Pos,
+                &mut sig_opt,
+                &mut non_pos_cells,
+                &mut seen_pol,
+            );
         }
-        // Snapshot cells occurring in negative/invariant positions of `t`
-        // (caller-fed cells) before compound upper bounds widen `non_pos_cells`.
-        let mut sig_neg_cells: LPooled<AHashSet<usize>> =
-            non_pos_cells.iter().copied().collect();
         {
             let mut seen_sig = PinnedNodeSet::new();
             let mut work: LPooled<Vec<usize>> = LPooled::take();
@@ -1950,8 +1952,36 @@ impl Solving {
                 }
             }
         }
+        let walk_lowers = |non_pos_cells: &mut AHashSet<usize>,
+                           seen: &mut PinnedKeySet<Polarity>,
+                           follow_bare_inv: bool| {
+            let mut no_sig: Option<&mut AHashSet<usize>> = None;
+            loop {
+                let before = non_pos_cells.len();
+                for v in own_cells.iter() {
+                    let pol = match non_pos_cells.contains(&v.cell_addr()) {
+                        true => Polarity::Inv,
+                        false => Polarity::Pos,
+                    };
+                    for l in v.cell_lower().iter() {
+                        if (follow_bare_inv && pol != Polarity::Pos)
+                            || !matches!(l, Type::TVar(u) if !u.is_bound())
+                        {
+                            walk_polarity(l, pol, &mut no_sig, non_pos_cells, seen);
+                        }
+                    }
+                }
+                if non_pos_cells.len() == before {
+                    break;
+                }
+            }
+        };
+        walk_lowers(&mut non_pos_cells, &mut seen_pol, true);
+        // Snapshot cells occurring in negative/invariant positions of `t` or
+        // any `cell_lower()` before compound upper bounds widen `non_pos_cells`.
+        let mut sig_neg_cells: LPooled<AHashSet<usize>> =
+            non_pos_cells.iter().copied().collect();
         {
-            let mut seen = PinnedKeySet::new();
             let mut no_sig: Option<&mut AHashSet<usize>> = None;
             for v in own_cells.iter() {
                 for u_ty in v.cell_upper().iter() {
@@ -1961,34 +1991,12 @@ impl Solving {
                             Polarity::Inv,
                             &mut no_sig,
                             &mut non_pos_cells,
-                            &mut seen,
+                            &mut seen_pol,
                         );
                     }
                 }
             }
-            loop {
-                let before = non_pos_cells.len();
-                for v in own_cells.iter() {
-                    let pol = match non_pos_cells.contains(&v.cell_addr()) {
-                        true => Polarity::Inv,
-                        false => Polarity::Pos,
-                    };
-                    for l in v.cell_lower().iter() {
-                        if !matches!(l, Type::TVar(u) if !u.is_bound()) {
-                            walk_polarity(
-                                l,
-                                pol,
-                                &mut no_sig,
-                                &mut non_pos_cells,
-                                &mut seen,
-                            );
-                        }
-                    }
-                }
-                if non_pos_cells.len() == before {
-                    break;
-                }
-            }
+            walk_lowers(&mut non_pos_cells, &mut seen_pol, false);
         }
 
         struct TyDedup<const N: usize> {
@@ -2377,13 +2385,41 @@ impl Solving {
                             && same_template_exact(t0, t1))
                 }
                 (
-                    Use::Method { method: m0, at: at0, out: o0, throws: t0, .. },
-                    Use::Method { method: m1, at: at1, out: o1, throws: t1, .. },
+                    Use::Method {
+                        method: m0,
+                        typings: tps0,
+                        receiver: r0,
+                        at: at0,
+                        args: a0,
+                        out: o0,
+                        throws: t0,
+                        ..
+                    },
+                    Use::Method {
+                        method: m1,
+                        typings: tps1,
+                        receiver: r1,
+                        at: at1,
+                        args: a1,
+                        out: o1,
+                        throws: t1,
+                        ..
+                    },
                 ) => {
                     m0 == m1
+                        && r0 == r1
                         && at0 == at1
+                        && tps0.len() == tps1.len()
+                        && tps0
+                            .iter()
+                            .zip(tps1.iter())
+                            .all(|(x, y)| strictly_identical(x, y))
                         && strictly_identical(o0, o1)
                         && strictly_identical(t0, t1)
+                        && a0.len() == a1.len()
+                        && a0.iter().zip(a1.iter()).all(|((l0, x0), (l1, x1))| {
+                            l0 == l1 && strictly_identical(x0, x1)
+                        })
                 }
                 _ => false,
             }
@@ -4944,8 +4980,10 @@ impl Solving {
             );
             non_inst_scrutinees.sort_unstable();
             non_inst_scrutinees.dedup();
-            let mut visited: LPooled<Vec<bool>> = LPooled::take();
-            let mut bfs: LPooled<Vec<usize>> = LPooled::take();
+            let mut visited: LPooled<AHashSet<usize>> = LPooled::take();
+            let mut visited_rigids: LPooled<AHashSet<usize>> = LPooled::take();
+            let mut bfs: LPooled<Vec<TVar>> = LPooled::take();
+            let mut rigid_q: SmallVec<[RigidRef; 4]> = SmallVec::new();
             for &si in non_inst_scrutinees.iter() {
                 if !active[si] {
                     continue;
@@ -4954,41 +4992,92 @@ impl Solving {
                 if s.is_bound() || !s.name.starts_with('_') || reads_type(s) {
                     continue;
                 }
+                let sa = s.cell_addr();
                 visited.clear();
-                visited.resize(n, false);
+                visited_rigids.clear();
                 bfs.clear();
-                visited[si] = true;
-                bfs.push(si);
+                rigid_q.clear();
+                visited.insert(sa);
+                bfs.push(s.clone());
                 let mut head = 0;
                 let mut extra_decl: SmallVec<[Type; 2]> = SmallVec::new();
                 let mut extra_upper: SmallVec<[Type; 2]> = SmallVec::new();
-                while head < bfs.len() {
-                    let cur = bfs[head];
-                    head += 1;
-                    if cur != si {
-                        for d in own_cells[cur].cell_declared().iter() {
-                            if d.is_tvar_free()
-                                && !matches!(d, Type::Bound(_) | Type::Any)
-                                && !d.is_trait_ref(env)
-                                && !extra_decl.iter().any(|e| strictly_identical(e, d))
-                            {
-                                extra_decl.push(d.clone());
+                let record_bound = |ty: &Type, dst: &mut SmallVec<[Type; 2]>| {
+                    if ty.is_tvar_free()
+                        && !matches!(ty, Type::Bound(_) | Type::Any)
+                        && !ty.is_trait_ref(env)
+                        && !dst.iter().any(|e| strictly_identical(e, ty))
+                    {
+                        dst.push(ty.clone());
+                    }
+                };
+                let enqueue_ty =
+                    |ty: &Type,
+                     visited: &mut AHashSet<usize>,
+                     visited_rigids: &mut AHashSet<usize>,
+                     bfs: &mut Vec<TVar>,
+                     rigid_q: &mut SmallVec<[RigidRef; 4]>| {
+                        match &shallow(ty) {
+                            Type::TVar(w) if !w.is_bound() => {
+                                if visited.insert(w.cell_addr()) {
+                                    bfs.push(w.clone());
+                                }
+                            }
+                            Type::Rigid(r) => {
+                                if visited_rigids.insert(r.slot_addr()) {
+                                    rigid_q.push(r.clone());
+                                }
+                            }
+                            _ => (),
+                        }
+                    };
+                while head < bfs.len() || !rigid_q.is_empty() {
+                    while head < bfs.len() {
+                        let cur = bfs[head].clone();
+                        head += 1;
+                        let ca = cur.cell_addr();
+                        let decls = cur.cell_declared();
+                        let uppers = cur.cell_upper();
+                        if ca != sa {
+                            for d in decls.iter() {
+                                record_bound(d, &mut extra_decl);
+                            }
+                            for u in uppers.iter() {
+                                record_bound(u, &mut extra_upper);
                             }
                         }
-                        for u in own_cells[cur].cell_upper().iter() {
-                            if u.is_tvar_free()
-                                && !matches!(u, Type::Bound(_) | Type::Any)
-                                && !u.is_trait_ref(env)
-                                && !extra_upper.iter().any(|e| strictly_identical(e, u))
-                            {
-                                extra_upper.push(u.clone());
+                        for b in decls.iter().chain(uppers.iter()) {
+                            enqueue_ty(
+                                b,
+                                &mut visited,
+                                &mut visited_rigids,
+                                &mut bfs,
+                                &mut rigid_q,
+                            );
+                        }
+                        if let Some(&ci) = addr_to_idx.get(&ca)
+                            && active[ci]
+                        {
+                            for &nxt in adj[ci].iter() {
+                                if active[nxt] {
+                                    let w = &own_cells[nxt];
+                                    if visited.insert(w.cell_addr()) {
+                                        bfs.push(w.clone());
+                                    }
+                                }
                             }
                         }
                     }
-                    for &nxt in adj[cur].iter() {
-                        if active[nxt] && !visited[nxt] {
-                            visited[nxt] = true;
-                            bfs.push(nxt);
+                    while let Some(r) = rigid_q.pop() {
+                        for b in r.bounds().iter() {
+                            record_bound(b, &mut extra_decl);
+                            enqueue_ty(
+                                b,
+                                &mut visited,
+                                &mut visited_rigids,
+                                &mut bfs,
+                                &mut rigid_q,
+                            );
                         }
                     }
                 }

@@ -2475,5 +2475,90 @@ fn dead_arm_over_untyped_param_refused_with_declared_helper() {
             format!("{err:#}").contains("will never match"),
             "expected dead-arm refusal, got: {err:#}"
         );
+
+        // Chained declared bounds `'a: Number + Singleton, 'b: 'a |x: 'b| -> 'b`
+        let mut s = Solving::default();
+        let md = s.mark();
+        let (da, tda) = var_at("a", 1);
+        let (db, tdb) = var_at("b", 1);
+        s.declare(&da, num);
+        s.declare(&da, single);
+        s.declare(&db, tda);
+        let dbd2 = over(&env, "fn(x: 'b) -> 'b", &[("b", &tdb)]);
+        s.generalize(&env, &dbd2, 0, md).unwrap();
+        let dbd2_sealed = crate::typ::SchemeGraph::seal(&dbd2).typ;
+
+        let mg = s.mark();
+        let (x, tx) = var_at("_x", 1);
+        let (v, _tv) = var_at("_v", 1);
+        let sid = s.select(
+            vec![
+                Arm {
+                    pat: Pat::Test(parsed(&env, "null"), Box::new(Pat::Any(None))),
+                    guarded: false,
+                },
+                Arm { pat: Pat::Any(Some(v)), guarded: false },
+            ],
+            ArcStr::from("null_arm_chained"),
+        );
+        s.select_scrutinee(sid, tx.clone());
+        s.watch(&env, &tx, Use::Select(sid)).unwrap();
+        let inst = s.instantiate(&dbd2_sealed, 0, x.level());
+        let Type::Fn(ft) = &inst else { panic!("expected fn") };
+        s.constrain(&env, &tx, &ft.args[0].typ).unwrap();
+        let g = over(&env, "fn(x: 'a) -> 'r", &[("a", &tx), ("r", &i64_t)]);
+        s.generalize(&env, &g, 0, mg).unwrap();
+        let err = s.finish(&env).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("will never match"),
+            "expected chained declared dead-arm refusal, got: {err:#}"
+        );
+    });
+}
+
+#[test]
+fn contract_passthrough_keeps_covariant_upper_cells_with_negative_lower_occurrences_apart()
+ {
+    crate::typ::bounds::scoped(|| {
+        let (env, _) = typed(&[], "null");
+        let mut s = Solving::default();
+
+        // sink_of = |a: Array<'e>| -> fn('e) -> 'e |x: 'e| x
+        let ms = s.mark();
+        let (_e, te) = var_at("e", 1);
+        let sink_of = over(&env, "fn(a: Array<'e>) -> fn(x: 'e) -> 'e", &[("e", &te)]);
+        s.generalize(&env, &sink_of, 0, ms).unwrap();
+        let sink_sealed = crate::typ::SchemeGraph::seal(&sink_of).typ;
+
+        // f = |a| { let cb1 = sink_of(a); let cb2 = sink_of(a); (cb1, cb2) }
+        // Each call's result sits in its own cell's `cell_lower()` (`fn('e_i) -> 'e_i`),
+        // so `'e1` and `'e2` occur negatively via `cell_lower()` and must NOT merge.
+        let mf = s.mark();
+        let (a, ta) = var_at("_a", 1);
+        let (_cb1, tcb1) = var_at("_cb1", 1);
+        let (_cb2, tcb2) = var_at("_cb2", 1);
+        for tcb in [&tcb1, &tcb2] {
+            let inst = s.instantiate(&sink_sealed, 0, a.level());
+            let Type::Fn(ft) = &inst else { panic!("expected fn") };
+            s.constrain(&env, &ta, &ft.args[0].typ).unwrap();
+            s.constrain(&env, &ft.rtype, tcb).unwrap();
+        }
+        let f = over(
+            &env,
+            "fn(a: 'a) -> ('c1, 'c2)",
+            &[("a", &ta), ("c1", &tcb1), ("c2", &tcb2)],
+        );
+        s.generalize(&env, &f, 0, mf).unwrap();
+        let f_sealed = crate::typ::SchemeGraph::seal(&f).typ;
+
+        // Calling f([1]) yields two independent closures: cb1 widens to [i64, string]
+        // and cb2 widens to [i64, bool] without coupling.
+        let inst = s.instantiate(&f_sealed, 0, Level::TOP);
+        let call_t = parsed(
+            &env,
+            "fn(a: Array<i64>) -> (fn(x: string) -> [i64, string], fn(x: bool) -> [i64, bool])",
+        );
+        s.constrain(&env, &inst, &call_t).unwrap();
+        s.finish(&env).unwrap();
     });
 }

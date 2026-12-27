@@ -2576,6 +2576,42 @@ run!(
 );
 
 run!(
+    dead_arm_over_untyped_param_with_chained_declared_helper_refused,
+    r#"{
+        let dbd = 'a: Number + Singleton, 'b: 'a |x: 'b| -> 'b x + x;
+        let g = |x| { let a = select x { null as _ => 0, v => 1 }; let d = dbd(x); a };
+        g(1)
+    }"#,
+    refused("pattern null will never match");
+    FuseExpect::None
+);
+
+run!(
+    covariant_upper_cells_with_negative_lower_closures_stay_independent,
+    r#"{
+        type BoxArr<'a> = Array<'a>;
+        let sink_of = |a: Array<'e>| -> fn('e) -> 'e |x: 'e| x;
+        let sink_box = |a: BoxArr<'e>| -> fn('e) -> 'e |x: 'e| x;
+        let mk_ref = |a: Array<'e>| -> fn(&mut 'e) -> i64 |r: &mut 'e| 0;
+        let f_fn = |a| { let cb1 = sink_of(a); let cb2 = sink_of(a); (cb1, cb2) };
+        let f_box = |a| { let r1 = {cb: sink_box(a)}; let r2 = {cb: sink_box(a)}; (r1, r2) };
+        let f_mut = |a| (mk_ref(a), mk_ref(a));
+        let (cb1, cb2) = f_fn([1]);
+        let r1: [i64, string] = cb1("hi");
+        let r2: [i64, bool] = cb2(true);
+        let (b1, b2) = f_box([1]);
+        let r3: [i64, string] = (b1.cb)("ok");
+        let r4: [i64, bool] = (b2.cb)(false);
+        let mut m1: [i64, string] = 1;
+        let mut m2: [i64, bool] = 1;
+        let (g1, g2) = f_mut([1]);
+        (r1, r2, r3, r4, g1(&mut m1), g2(&mut m2))
+    }"#,
+    prints(r#"["hi", true, "ok", false, i64:0, i64:0]"#);
+    FuseExpect::None
+);
+
+run!(
     live_arm_over_untyped_param_with_declared_helper_runs,
     r#"{
         let dbd = 'a: Number + Singleton |x: 'a| -> 'a x + x;
