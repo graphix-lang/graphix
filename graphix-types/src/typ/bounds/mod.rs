@@ -1015,6 +1015,18 @@ pub struct Solving {
     /// current outermost [`Self::unfolded`] walk; each pair is capped at
     /// [`WALK_PAIRS`].
     unfold_steps: AHashMap<(Option<super::TypeDefId>, Option<super::TypeDefId>), usize>,
+    /// Nesting depth of `relate_sub`; when it returns to 0, `related` clears.
+    relate_depth: u32,
+    /// `bind_epoch()` when `related` was populated.
+    related_epoch: u64,
+    /// Composite `(a.part_key(), b.part_key())` pairs that completed eagerly
+    /// with `Ok(())` during the current top-level `relate_sub`.
+    related: LPooled<AHashSet<(NodeKey, NodeKey)>>,
+    /// Undo log of `related` insertions made while `attempts > 0`.
+    related_log: LPooled<Vec<(NodeKey, NodeKey)>>,
+    /// Pins types whose `NodeKey`s are in `related` so addresses cannot be
+    /// reused while `related` is live.
+    related_keep: LPooled<Vec<Type>>,
     /// What each cell has had added since the outermost attempt began, in
     /// order, each the last of its list when added: a failed attempt takes
     /// its own back.
@@ -2648,6 +2660,11 @@ impl Solving {
             unfolding: _,
             unfolded: _,
             unfold_steps: _,
+            relate_depth: _,
+            related_epoch: _,
+            related: _,
+            related_log: _,
+            related_keep: _,
             added: _,
             attempts: _,
             held,
@@ -2797,6 +2814,8 @@ impl Solving {
     ) -> bool {
         let (mark, held) = (self.added.len(), self.held.len());
         let (unfolded, twinned) = (self.unfolded.len(), self.twinned.len());
+        let related_log_mark = self.related_log.len();
+        let related_epoch_mark = self.related_epoch;
         let (rigid_twinned, rigid_sinks_log) =
             (self.rigid_twinned.len(), self.rigid_sinks_log.len());
         let kept = self.kept.len();
@@ -2840,6 +2859,16 @@ impl Solving {
             self.kept.truncate(kept);
             self.held.truncate(held);
             self.unfolded.truncate(unfolded);
+            if self.related_epoch != related_epoch_mark {
+                self.related.clear();
+                self.related_log.clear();
+                self.related_keep.clear();
+            } else {
+                let rstart = related_log_mark.min(self.related_log.len());
+                for key in self.related_log.drain(rstart..).rev() {
+                    self.related.remove(&key);
+                }
+            }
             self.cells.truncate(cells_mark);
             self.made_at.truncate(made_at_mark);
             self.called.truncate(called_mark);
@@ -2929,6 +2958,7 @@ impl Solving {
             self.select_undo.clear();
             self.neg_owners_log.clear();
             self.with_shapes_undo.clear();
+            self.related_log.clear();
         }
         fits
     }

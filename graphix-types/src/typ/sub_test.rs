@@ -1425,3 +1425,125 @@ fn below_upper_preserves_declared_var_and_blocks_trait_into_open_cell() {
         let _ = check.end(&env);
     }
 }
+
+#[test]
+fn union_holds_app_handles_deep_parametrized_union_dag() {
+    const DEPTH: usize = 40;
+    let mut defs: Vec<(String, String)> = vec![
+        ("L0<'t, 'u>".into(), "['t, 'u]".into()),
+        ("M0<'t, 'u>".into(), "['t, 'u]".into()),
+    ];
+    for i in 1..=DEPTH {
+        let p = i - 1;
+        defs.push((format!("L{i}<'t, 'u>"), format!("[L{p}<'t, 'u>, M{p}<'t, 'u>]")));
+        defs.push((format!("M{i}<'t, 'u>"), format!("[L{p}<'t, 'u>, M{p}<'t, 'u>]")));
+    }
+    let def_refs: Vec<(&str, &str)> =
+        defs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let (env, _) = typed(&def_refs, "null");
+
+    let plain = parsed(&env, &format!("L{DEPTH}<i64, string>"));
+    assert!(!ref_holds_app_union(&env, &plain).unwrap());
+
+    let app =
+        Type::App(TypArc::new(parsed(&env, "i64")), TypArc::new(parsed(&env, "string")));
+    let Type::Ref(ref tr) = plain else { unreachable!() };
+    let with_app = Type::Ref(TypArc::new(TypeRef {
+        params: TypSlice::from_iter([parsed(&env, "i64"), app]),
+        ..(**tr).clone()
+    }));
+    assert!(ref_holds_app_union(&env, &with_app).unwrap());
+}
+
+#[test]
+fn app_search_handles_mutual_cycles_shared_sets_and_over_64_params() {
+    let (env, _) = typed(
+        &[
+            ("Box<'a>", "Array<'a>"),
+            ("KeepSecond<'a, 'b>", "[Array<'a>, 'b]"),
+            ("Loop1<'t>", "[Box<Loop2<'t>>, 't]"),
+            ("Loop2<'t>", "[Loop1<'t>, i64]"),
+            ("Dead1<'t>", "[Box<Dead2<'t>>, i64]"),
+            ("Dead2<'t>", "[Dead1<'t>, string]"),
+        ],
+        "null",
+    );
+    let app =
+        Type::App(TypArc::new(parsed(&env, "i64")), TypArc::new(parsed(&env, "string")));
+
+    let replace_arg = |base: &Type, args: Vec<Type>| match base {
+        Type::Ref(tr) => Type::Ref(TypArc::new(TypeRef {
+            params: TypSlice::from_iter(args),
+            ..(**tr).clone()
+        })),
+        _ => unreachable!(),
+    };
+
+    // Mutual cycle in arg 0 must not poison `(Loop2, 1)` for arg 1.
+    let loop1_app = replace_arg(&parsed(&env, "Loop1<i64>"), vec![app.clone()]);
+    let loop2_app = replace_arg(&parsed(&env, "Loop2<i64>"), vec![app.clone()]);
+    let ks_cycle =
+        replace_arg(&parsed(&env, "KeepSecond<i64, i64>"), vec![loop1_app, loop2_app]);
+    assert!(ref_holds_app_union(&env, &ks_cycle).unwrap());
+
+    // Mutual cycle without any app returns false.
+    let dead1_app = replace_arg(&parsed(&env, "Dead1<i64>"), vec![app.clone()]);
+    assert!(!ref_holds_app_union(&env, &dead1_app).unwrap());
+
+    // Shared Type::Set argument appearing in both positions keeps its `true` result.
+    let shared_set = Type::Set(TypSlice::from_iter([app.clone(), parsed(&env, "i64")]));
+    let ks_shared = replace_arg(
+        &parsed(&env, "KeepSecond<i64, i64>"),
+        vec![shared_set.clone(), shared_set],
+    );
+    assert!(ref_holds_app_union(&env, &ks_shared).unwrap());
+
+    // Over 64 parameters: `App` passed in parameter 65 is preserved through `body_has_app`.
+    let ps = (0..66).map(|i| format!("'p{i}")).collect::<Vec<_>>().join(", ");
+    let def_lhs = format!("Wide<{ps}>");
+    let def_rhs = format!(
+        "[{}, 'p65]",
+        (0..65).map(|i| format!("Array<'p{i}>")).collect::<Vec<_>>().join(", ")
+    );
+    let wrap_lhs = format!("WrapWide<{ps}>");
+    let wrap_rhs = format!("Wide<{ps}>");
+    let (env_wide, _) = typed(&[(&def_lhs, &def_rhs), (&wrap_lhs, &wrap_rhs)], "null");
+    let sixty_six_i64 = vec!["i64"; 66].join(", ");
+    let base_wide = parsed(&env_wide, &format!("WrapWide<{sixty_six_i64}>"));
+    assert!(!ref_holds_app_union(&env_wide, &base_wide).unwrap());
+    let mut wide_args: Vec<Type> = (0..65).map(|_| parsed(&env_wide, "i64")).collect();
+    wide_args.push(app);
+    let wide_with_app = replace_arg(&base_wide, wide_args);
+    assert!(ref_holds_app_union(&env_wide, &wide_with_app).unwrap());
+}
+
+#[test]
+fn below_upper_does_not_poison_shared_ref_across_bounds() {
+    use crate::typ::{TVar, bounds};
+    use arcstr::literal;
+    let (env, _) = typed(
+        &[
+            ("S<'t>", "[i64, 't]"),
+            ("U0", "[S<string>, fn(x: i64) -> i64]"),
+            ("U1", "[S<string>, bool]"),
+        ],
+        "null",
+    );
+    let mut check = bounds::Check::begin();
+    let a = Type::Rigid(RigidRef::single(
+        literal!("a"),
+        [parsed(&env, "U0"), parsed(&env, "U1"), Type::Bound(Bound::Data)],
+        [],
+        Level::TOP,
+        false,
+        0,
+    ));
+    let x = TVar::empty_named(literal!("_x"));
+    x.write_cell(|c| c.above.push_declared(Type::Bound(Bound::Data)));
+    let sup =
+        Type::Set(TypSlice::from_iter([parsed(&env, "i64"), Type::TVar(x.clone())]));
+    sup.check_contains(&env, &a).unwrap();
+    Type::TVar(x.clone()).check_contains(&env, &parsed(&env, "string")).unwrap();
+    parsed(&env, "[string, bool]").check_contains(&env, &Type::TVar(x)).unwrap();
+    check.end(&env).unwrap();
+}

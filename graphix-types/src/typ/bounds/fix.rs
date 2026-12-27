@@ -45,9 +45,10 @@ fn fed_by(
         })
 }
 
-/// Open cells in strictly covariant positions of `t` (expanding transparent
-/// `Type::Ref`, filled `Type::App`, and visible `Type::Abstract` reps; never
-/// entering `Fn` parameter positions or `&mut` referents).
+/// Open cells in strictly covariant data positions of `t` (expanding
+/// transparent `Type::Ref`, filled `Type::App`, and visible `Type::Abstract`
+/// reps; never entering `Fn` bodies or `&mut` referents so negative seeds
+/// cannot feed back into their own handle cells).
 fn positive_open_cells(env: &Env, t: &Type, out: &mut SmallVec<[TVar; 4]>) {
     fn go(
         env: &Env,
@@ -79,20 +80,12 @@ fn positive_open_cells(env: &Env, t: &Type, out: &mut SmallVec<[TVar; 4]>) {
                 }
             }
             Type::ByRef(Mutability::Mut, _)
+            | Type::Fn(_)
             | Type::Rigid(_)
             | Type::Scheme(_)
             | Type::Param(_)
             | Type::Local(_) => (),
             t if !seen.visit_part(t) => (),
-            Type::Fn(f) => {
-                for a in f.args.iter() {
-                    if let Some(DefaultType::Of(d)) = a.kind.default() {
-                        go(env, d, out, seen, seen_refs, seen_abs);
-                    }
-                }
-                go(env, &f.rtype, out, seen, seen_refs, seen_abs);
-                go(env, &f.throws, out, seen, seen_refs, seen_abs);
-            }
             Type::Abstract { id, params } => {
                 if seen_abs.len() < 16
                     && !seen_abs.iter().any(|s| strictly_identical(s, t))
@@ -1001,7 +994,7 @@ impl Solving {
 
     /// Reverse index from an open cell `c` to every open cell `u` (from
     /// `cells_mark` onward) whose lower bounds contain `c` in a strictly
-    /// covariant position (excluding `Fn` parameters and `&mut` referents so
+    /// covariant data position (excluding `Fn` bodies and `&mut` referents so
     /// negative seeds do not feed back into their own handle cells).
     fn positive_lower_into(
         &self,
@@ -2810,11 +2803,19 @@ impl Solving {
                 let u = above_work[idx].clone();
                 idx += 1;
                 if let Type::TVar(c) = &u
-                    && !c.is_bound()
                     && !quantified(c)
-                    && !(decided_in(Some(env), c) && singleton(c))
+                    && ((!c.is_bound() && !(decided_in(Some(env), c) && singleton(c)))
+                        || (c.is_bound()
+                            && for_each_head_member(None, &u, &mut |m| match open(m) {
+                                Some(w) if seen_above.contains(&w.cell_addr()) => {
+                                    ControlFlow::Break(())
+                                }
+                                _ => ControlFlow::Continue(()),
+                            })
+                            .is_break()))
                 {
                     if !explicit_only
+                        && !c.is_bound()
                         && decided_in(Some(env), c)
                         && copied_formal(c)
                         && !self.fixing.contains(&c.cell_addr())
@@ -3135,7 +3136,11 @@ impl Solving {
                         } else if let Some(u) = open(&shallow(&m))
                             && !u.same_cell(v)
                         {
-                            open_below.push(u.clone())
+                            if !single && self.reaches_reads_type(u, self.fixing_min) {
+                                flows.push(Type::TVar(u.clone()))
+                            } else {
+                                open_below.push(u.clone())
+                            }
                         }
                     }
                 }

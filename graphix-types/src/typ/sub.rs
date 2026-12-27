@@ -426,7 +426,7 @@ fn split_union_open<M: SubMode>(
 ) -> SubResult<Option<SmallVec<[Type; 4]>>> {
     let mut non_open: SmallVec<[Type; 4]> = SmallVec::new();
     let mut has_open = false;
-    let mut seen_refs: SmallVec<[TypeDefId; 4]> = SmallVec::new();
+    let mut seen_refs = super::bounds::TypeSeen::new();
     let mut stack: SmallVec<[Type; 4]> = ms.iter().rev().cloned().collect();
     while let Some(elem) = stack.pop() {
         let p = m.prepare(env, &elem)?;
@@ -439,25 +439,22 @@ fn split_union_open<M: SubMode>(
             Type::Ref(ref tr)
                 if env.trait_of_ref(tr).is_none() && m.may_hide_open(&p) =>
             {
-                if let Some(d) = tr.resolve_peek(env) {
-                    let k = d.def_key();
-                    if !seen_refs.contains(&k)
-                        && let Some(body) = p.lookup_ref_with(env, false)?
-                    {
-                        let sb = m.prepare(env, &body)?;
-                        let peel = matches!(sb, Type::Set(_))
-                            || m.is_bare_open(&sb)
-                            || matches!(
-                                &sb,
-                                Type::Ref(tr2)
-                                    if env.trait_of_ref(tr2).is_none()
-                                        && m.may_hide_open(&sb)
-                            );
-                        if peel {
-                            seen_refs.push(k);
-                            stack.push(sb);
-                            continue;
-                        }
+                if !seen_refs.contains(&p)
+                    && let Some(body) = p.lookup_ref_with(env, false)?
+                {
+                    let sb = m.prepare(env, &body)?;
+                    let peel = matches!(sb, Type::Set(_))
+                        || m.is_bare_open(&sb)
+                        || matches!(
+                            &sb,
+                            Type::Ref(tr2)
+                                if env.trait_of_ref(tr2).is_none()
+                                    && m.may_hide_open(&sb)
+                        );
+                    if peel {
+                        seen_refs.insert(p);
+                        stack.push(sb);
+                        continue;
                     }
                 }
                 non_open.push(p);
@@ -488,15 +485,26 @@ fn upper_overlaps_decided<M: SubMode>(
     env: &Env,
     u: &Type,
     decided_sup: &Type,
-    seen_defs: &mut SmallVec<[TypeDefId; 4]>,
+    seen_defs: &mut super::bounds::TypeSeen,
+    seen_nodes: &mut PinnedNodeSet,
 ) -> SubResult<bool> {
     ensure_sufficient(|| {
         let up = m.prepare(env, u)?;
         match &up {
             Type::Set(us) => {
+                if !seen_nodes.visit_part(&up) {
+                    return Ok(false);
+                }
                 for elem in us.iter() {
                     if probe_sub(m, env, elem, decided_sup)?
-                        || upper_overlaps_decided(m, env, elem, decided_sup, seen_defs)?
+                        || upper_overlaps_decided(
+                            m,
+                            env,
+                            elem,
+                            decided_sup,
+                            seen_defs,
+                            seen_nodes,
+                        )?
                     {
                         return Ok(true);
                     }
@@ -512,18 +520,13 @@ fn upper_overlaps_decided<M: SubMode>(
                 Ok(false)
             }
             Type::Ref(tr) if env.trait_of_ref(tr).is_none() => {
-                let Some(d) = tr.resolve_peek(env) else { return Ok(false) };
-                let k = d.def_key();
-                if seen_defs.contains(&k) {
+                if !seen_defs.insert(up.clone()) {
                     return Ok(false);
                 }
                 let Some(body) = up.lookup_ref_with(env, false)? else {
                     return Ok(false);
                 };
-                seen_defs.push(k);
-                let res = upper_overlaps_decided(m, env, &body, decided_sup, seen_defs);
-                seen_defs.pop();
-                res
+                upper_overlaps_decided(m, env, &body, decided_sup, seen_defs, seen_nodes)
             }
             Type::Rigid(w) => var_bounds_overlap_decided(
                 m,
@@ -532,6 +535,7 @@ fn upper_overlaps_decided<M: SubMode>(
                 &w.bounds(),
                 decided_sup,
                 seen_defs,
+                seen_nodes,
             ),
             Type::Scheme(w) => var_bounds_overlap_decided(
                 m,
@@ -540,6 +544,7 @@ fn upper_overlaps_decided<M: SubMode>(
                 &w.bounds(),
                 decided_sup,
                 seen_defs,
+                seen_nodes,
             ),
             Type::TVar(w) => {
                 let bounds = w.cell_above();
@@ -550,6 +555,7 @@ fn upper_overlaps_decided<M: SubMode>(
                     &bounds,
                     decided_sup,
                     seen_defs,
+                    seen_nodes,
                 )
             }
             _ => Ok(false),
@@ -563,7 +569,8 @@ fn var_bounds_overlap_decided<M: SubMode>(
     addr: usize,
     bounds: &[Type],
     decided_sup: &Type,
-    seen_defs: &mut SmallVec<[TypeDefId; 4]>,
+    seen_defs: &mut super::bounds::TypeSeen,
+    seen_nodes: &mut PinnedNodeSet,
 ) -> SubResult<bool> {
     if !m.push_through(addr) {
         return Ok(false);
@@ -573,7 +580,7 @@ fn var_bounds_overlap_decided<M: SubMode>(
             if matches!(u, Type::Bound(_)) {
                 continue;
             }
-            if upper_overlaps_decided(m, env, u, decided_sup, seen_defs)? {
+            if upper_overlaps_decided(m, env, u, decided_sup, seen_defs, seen_nodes)? {
                 return Ok(true);
             }
         }
@@ -638,7 +645,6 @@ fn below_upper<M: SubMode>(
             [one] => one.clone(),
             many => Type::Set(TypSlice::from_iter(many.iter().cloned())),
         };
-        let mut seen_defs: SmallVec<[TypeDefId; 4]> = SmallVec::new();
         let res = (|| -> SubResult<bool> {
             for (i, u) in bounds.iter().enumerate() {
                 if matches!(u, Type::Bound(_)) {
@@ -647,7 +653,16 @@ fn below_upper<M: SubMode>(
                 if m.try_sub(|m| m.sub(env, u, &decided_sup))? {
                     return Ok(true);
                 }
-                if upper_overlaps_decided(m, env, u, &decided_sup, &mut seen_defs)? {
+                let mut seen_defs = super::bounds::TypeSeen::new();
+                let mut seen_nodes = PinnedNodeSet::new();
+                if upper_overlaps_decided(
+                    m,
+                    env,
+                    u,
+                    &decided_sup,
+                    &mut seen_defs,
+                    &mut seen_nodes,
+                )? {
                     tried[i] = true;
                     if m.try_sub(|m| m.sub(env, u, sup))? {
                         return Ok(true);
@@ -687,41 +702,167 @@ fn below_upper<M: SubMode>(
     m.below_union(env, sub, ms, sup)
 }
 
-fn type_holds_app_in_union(
-    env: &Env,
-    t: &Type,
-    seen: &mut SmallVec<[TypeDefId; 4]>,
-) -> Result<bool> {
-    ensure_sufficient(|| match &*decided(t) {
-        Type::App(..) => Ok(true),
-        Type::Set(ms) => {
-            for m in ms.iter() {
-                if type_holds_app_in_union(env, m, seen)? {
-                    return Ok(true);
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum AppBits {
+    Small(u64),
+    Large(Box<[u64]>),
+}
+
+impl AppBits {
+    fn new(len: usize) -> Self {
+        if len <= 64 {
+            Self::Small(0)
+        } else {
+            Self::Large(vec![0; len.div_ceil(64)].into_boxed_slice())
+        }
+    }
+
+    fn set(&mut self, i: usize) {
+        match self {
+            Self::Small(b) => *b |= 1u64 << i,
+            Self::Large(words) => words[i / 64] |= 1u64 << (i % 64),
+        }
+    }
+
+    fn get(&self, i: usize) -> bool {
+        match self {
+            Self::Small(b) => (*b & (1u64 << i)) != 0,
+            Self::Large(words) => (words[i / 64] & (1u64 << (i % 64))) != 0,
+        }
+    }
+}
+
+struct AppSearch<'e> {
+    env: &'e Env,
+    active: LPooled<Vec<(TypeDefId, AppBits)>>,
+    known: LPooled<AHashMap<(TypeDefId, AppBits), bool>>,
+    seen_sets: PinnedNodeMap<bool>,
+    leaned_depth: usize,
+}
+
+impl<'e> AppSearch<'e> {
+    fn new(env: &'e Env) -> Self {
+        Self {
+            env,
+            active: LPooled::take(),
+            known: LPooled::take(),
+            seen_sets: PinnedNodeMap::new(),
+            leaned_depth: usize::MAX,
+        }
+    }
+
+    fn type_has_app(&mut self, t: &Type) -> Result<bool> {
+        ensure_sufficient(|| {
+            let cur = decided(t);
+            let t = &*cur;
+            match t {
+                Type::App(..) => Ok(true),
+                Type::Set(ms) => {
+                    if let Some(&r) = self.seen_sets.get_part(t) {
+                        return Ok(r);
+                    }
+                    let mut found = false;
+                    for m in ms.iter() {
+                        if self.type_has_app(m)? {
+                            found = true;
+                            break;
+                        }
+                    }
+                    self.seen_sets.insert_part(t, found);
+                    Ok(found)
                 }
+                Type::Ref(tr) if self.env.trait_of_ref(tr).is_none() => {
+                    let Some(d) = tr.resolve_peek(self.env) else { return Ok(false) };
+                    let params = d.params();
+                    if params.len() != tr.params.len() {
+                        return Ok(false);
+                    }
+                    let mut bits = AppBits::new(params.len());
+                    for (i, arg) in tr.params.iter().enumerate() {
+                        if self.type_has_app(arg)? {
+                            bits.set(i);
+                        }
+                    }
+                    self.def_has_app(&d, bits)
+                }
+                _ => Ok(false),
             }
-            Ok(false)
+        })
+    }
+
+    fn def_has_app(&mut self, d: &super::ResolvedRef, bits: AppBits) -> Result<bool> {
+        let key = (d.def_key(), bits);
+        if let Some(&r) = self.known.get(&key) {
+            return Ok(r);
         }
-        r @ Type::Ref(tr) if env.trait_of_ref(tr).is_none() => {
-            let Some(d) = tr.resolve_peek(env) else { return Ok(false) };
-            let k = d.def_key();
-            if seen.contains(&k) {
-                return Ok(false);
+        if let Some(pos) = self.active.iter().position(|k| k == &key) {
+            self.leaned_depth = self.leaned_depth.min(pos);
+            return Ok(false);
+        }
+        let my_depth = self.active.len();
+        let prev_leaned = std::mem::replace(&mut self.leaned_depth, usize::MAX);
+        self.active.push(key.clone());
+        let r = self.body_has_app(d.typ(), d.params(), &key.1)?;
+        self.active.pop();
+        if r {
+            self.known.insert(key, true);
+            self.leaned_depth = prev_leaned;
+        } else if self.leaned_depth >= my_depth {
+            self.known.insert(key, false);
+            self.leaned_depth = prev_leaned;
+        } else {
+            self.leaned_depth = prev_leaned.min(self.leaned_depth);
+        }
+        Ok(r)
+    }
+
+    fn body_has_app(
+        &mut self,
+        t: &Type,
+        params: &[(ArcStr, Option<Type>)],
+        bits: &AppBits,
+    ) -> Result<bool> {
+        ensure_sufficient(|| match &*decided(t) {
+            Type::App(..) => Ok(true),
+            Type::Param(name) => Ok(params
+                .iter()
+                .position(|(p, _)| p == name)
+                .is_some_and(|i| bits.get(i))),
+            Type::TVar(tv) => Ok(params
+                .iter()
+                .position(|(p, _)| p == &tv.name)
+                .is_some_and(|i| bits.get(i))),
+            Type::Set(ms) => {
+                for m in ms.iter() {
+                    if self.body_has_app(m, params, bits)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
             }
-            let Some(body) = r.lookup_ref_with(env, false)? else { return Ok(false) };
-            seen.push(k);
-            let res = type_holds_app_in_union(env, &body, seen);
-            seen.pop();
-            res
-        }
-        _ => Ok(false),
-    })
+            Type::Ref(tr) if self.env.trait_of_ref(tr).is_none() => {
+                let Some(d2) = tr.resolve_peek(self.env) else { return Ok(false) };
+                let p2 = d2.params();
+                if p2.len() != tr.params.len() {
+                    return Ok(false);
+                }
+                let mut child_bits = AppBits::new(p2.len());
+                for (i, arg) in tr.params.iter().enumerate() {
+                    if self.body_has_app(arg, params, bits)? {
+                        child_bits.set(i);
+                    }
+                }
+                self.def_has_app(&d2, child_bits)
+            }
+            _ => Ok(false),
+        })
+    }
 }
 
 fn union_holds_app(env: &Env, ms: &[Type]) -> Result<bool> {
-    let mut seen: SmallVec<[TypeDefId; 4]> = SmallVec::new();
+    let mut search = AppSearch::new(env);
     for m in ms {
-        if type_holds_app_in_union(env, m, &mut seen)? {
+        if search.type_has_app(m)? {
             return Ok(true);
         }
     }
@@ -733,10 +874,7 @@ fn ref_holds_app_union(env: &Env, sup: &Type) -> Result<bool> {
     if env.trait_of_ref(tr).is_some() {
         return Ok(false);
     }
-    let Some(d) = tr.resolve_peek(env) else { return Ok(false) };
-    let Some(body) = sup.lookup_ref_with(env, false)? else { return Ok(false) };
-    let mut seen: SmallVec<[TypeDefId; 4]> = SmallVec::from_iter([d.def_key()]);
-    type_holds_app_in_union(env, &body, &mut seen)
+    AppSearch::new(env).type_has_app(sup)
 }
 
 pub(crate) fn apply_ref_app_left<M: SubMode>(

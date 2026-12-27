@@ -1872,3 +1872,222 @@ fn type_seen_finds_a_type_whose_cell_was_bound_after_it_was_added() {
         assert!(!seen.insert(parsed(&env, "Array<i64>")));
     });
 }
+
+#[test]
+fn fixed_keeps_open_reads_type_member_for_pending_strip() {
+    use super::Kept;
+    use crate::TypSlice;
+    crate::typ::bounds::scoped(|| {
+        let (env, _) = typed(&[], "null");
+
+        // With downstream demand after `$`, `'b` stays in `reply`'s union and
+        // resolves to `Array<string>` instead of fixing `reply` to `Error<...>` alone.
+        let mut s = Solving::default();
+        let (b, tb) = var("b");
+        let (_reply, treply) = var("reply");
+        let (out, tout) = var("out");
+        s.declare(&b, Type::Bound(Bound::Concrete));
+        s.write(&b, Kept::Made);
+        let union =
+            Type::Set(TypSlice::from_iter([tb.clone(), parsed(&env, "Error<string>")]));
+        s.constrain(&env, &union, &treply).unwrap();
+        s.hold_strip(treply.clone(), tout.clone(), None, None);
+        s.constrain(&env, &tout, &parsed(&env, "Array<string>")).unwrap();
+        s.finish(&env).unwrap();
+        assert_eq!(fixed(&b), "Array<string>");
+        assert_eq!(fixed(&out), "Array<string>");
+
+        // Without downstream demand, `'b` still refuses as unknown.
+        let mut s = Solving::default();
+        let (b, tb) = var("b");
+        let (_reply, treply) = var("reply");
+        let (_out, tout) = var("out");
+        s.declare(&b, Type::Bound(Bound::Concrete));
+        s.write(&b, Kept::Made);
+        let union =
+            Type::Set(TypSlice::from_iter([tb.clone(), parsed(&env, "Error<string>")]));
+        s.constrain(&env, &union, &treply).unwrap();
+        s.hold_strip(treply, tout, None, None);
+        let err = s.finish(&env).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("must be known here"),
+            "unexpected error: {err:#}"
+        );
+    });
+}
+
+#[test]
+fn made_by_calls_skips_nested_fn_params_and_marks_nested_fn_return() {
+    let is_made = |v: &TVar| v.peek(|c| c.solving.as_ref().is_some_and(|k| k.made));
+    crate::typ::bounds::scoped(|| {
+        let (env, _) = typed(&[], "null");
+
+        // Returning a function whose `Concrete` variable is only in a parameter
+        // must not mark that parameter as `Kept::Made`.
+        let mut s = Solving::default();
+        let (a, ta) = var("a");
+        s.declare(&a, Type::Bound(Bound::Concrete));
+        let inner = over(&env, "fn(#on_write: 'a) -> null", &[("a", &ta)]);
+        let outer = match over(&env, "fn() -> 'r", &[("r", &inner)]) {
+            Type::Fn(ref ft) => ft.clone(),
+            _ => unreachable!(),
+        };
+        let (_out, tout) = var("out");
+        s.call(&env, &outer, &[], &tout).unwrap();
+        assert!(!is_made(&a));
+        s.finish(&env).unwrap();
+
+        // Returning a function whose `Concrete` variable is in its return
+        // position marks it as `Kept::Made`, so leaving it unannotated fails.
+        let mut s = Solving::default();
+        let (b, tb) = var("b");
+        s.declare(&b, Type::Bound(Bound::Concrete));
+        let inner = over(&env, "fn(s: string) -> 'b", &[("b", &tb)]);
+        let outer = match over(&env, "fn() -> 'r", &[("r", &inner)]) {
+            Type::Fn(ref ft) => ft.clone(),
+            _ => unreachable!(),
+        };
+        let (_out, tout) = var("out");
+        s.call(&env, &outer, &[], &tout).unwrap();
+        assert!(is_made(&b));
+        let err = s.finish(&env).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("an operation reads it to know what to make"),
+            "unexpected error: {err:#}"
+        );
+
+        // Calling an identity function on a `Concrete` parameter must not
+        // follow the formal's lower bound to mark the caller's parameter made.
+        let mut s = Solving::default();
+        let (p, tp) = var("p");
+        let (_t, tt) = var("t");
+        s.declare(&p, Type::Bound(Bound::Concrete));
+        let id = match over(&env, "fn(x: 't) -> 't", &[("t", &tt)]) {
+            Type::Fn(ref ft) => ft.clone(),
+            _ => unreachable!(),
+        };
+        let (_out, tout) = var("out");
+        s.call(&env, &id, &[(None, tp)], &tout).unwrap();
+        assert!(!is_made(&p));
+    });
+}
+
+#[test]
+fn positive_open_cells_stops_at_fn_avoiding_false_strip_cycle() {
+    use super::select::{Arm, Pat};
+
+    crate::typ::bounds::scoped(|| {
+        let (env, _) = typed(&[], "null");
+        let mut s = Solving::default();
+        let (param, tparam) = var("p");
+        let (elem, telem) = var("v");
+        let (_sel_out, tsel_out) = var("sel");
+        let sel_id = s.select(
+            vec![Arm {
+                pat: Pat::Tuple(None, vec![Pat::Any(None), Pat::Any(Some(elem.clone()))]),
+                guarded: false,
+            }],
+            ArcStr::from("param_destr"),
+        );
+        s.select_scrutinee(sel_id, tparam.clone());
+        s.watch(&env, &tparam, Use::Select(sel_id)).unwrap();
+        s.constrain(&env, &telem, &tsel_out).unwrap();
+
+        let lam = over(&env, "fn(p: 'p) -> 'r", &[("p", &tparam), ("r", &tsel_out)]);
+        let (_opt, topt) = var("opt");
+        s.constrain(&env, &lam, &topt).unwrap();
+        s.constrain(&env, &parsed(&env, "null"), &topt).unwrap();
+
+        let (stripped, tstripped) = var("f");
+        s.hold_strip(topt, tstripped.clone(), None, None);
+        let (call_out, tcall_out) = var("res");
+        s.watch(
+            &env,
+            &tstripped,
+            Use::Call {
+                args: smallvec::smallvec![(None, parsed(&env, "(i64, string)"))],
+                out: tcall_out,
+                throws: Type::Bottom,
+            },
+        )
+        .unwrap();
+        s.finish(&env).unwrap();
+        assert_eq!(fixed(&param), "(i64, string)");
+        assert_eq!(fixed(&elem), "string");
+        assert_eq!(fixed(&call_out), "string");
+        assert_eq!(
+            stripped.binding().unwrap().resolve_tvars().to_string(),
+            "fn(p: (i64, string)) -> string"
+        );
+    });
+}
+
+#[test]
+fn relate_sub_memoizes_shared_composite_dag() {
+    use crate::TypSlice;
+    crate::typ::bounds::scoped(|| {
+        let (env, _) = typed(&[], "null");
+        let mut s = Solving::default();
+        let (a, mut da) = var("a");
+        let mut db = parsed(&env, "i64");
+        for _ in 0..60 {
+            da = Type::Tuple(TypSlice::from_iter([da.clone(), da]));
+            db = Type::Tuple(TypSlice::from_iter([db.clone(), db]));
+        }
+        let fa =
+            over(&env, "fn(x: 'a) -> 'r", &[("a", &Type::TVar(a.clone())), ("r", &da)]);
+        let fb = over(&env, "fn(x: i64) -> 'r", &[("r", &db)]);
+        s.constrain(&env, &fa, &fb).unwrap();
+        s.finish(&env).unwrap();
+        assert_eq!(fixed(&a), "i64");
+    });
+}
+
+#[test]
+fn trying_rolls_back_related_cache_after_mid_attempt_epoch_reset() {
+    use crate::TypSlice;
+    crate::typ::bounds::scoped(|| {
+        let (env, _) = typed(&[], "null");
+        let mut s = Solving::default();
+        let (_x, tx) = var("x");
+        let (_y, ty) = var("y");
+        let (other, _) = var("other");
+        let pair_a = Type::Tuple(TypSlice::from_iter([tx.clone(), tx.clone()]));
+        let pair_b =
+            Type::Tuple(TypSlice::from_iter([parsed(&env, "i64"), parsed(&env, "i64")]));
+        let pair_c = Type::Tuple(TypSlice::from_iter([ty.clone(), ty.clone()]));
+        let key_outer = (pair_a.part_key().unwrap(), pair_b.part_key().unwrap());
+        let key_inner = (pair_c.part_key().unwrap(), pair_b.part_key().unwrap());
+        // Simulate an active outer `relate_sub` with an outer `trying` that
+        // logged 2 entries, followed by an inner `trying` where `bind_epoch()`
+        // advances (clearing `related`/`related_log`), then logs 1 new key and
+        // fails: rollback must clear the inner key rather than keeping it.
+        s.relate_depth = 1;
+        s.related_epoch = crate::typ::tvar::bind_epoch();
+        let kept = s.trying(true, |s| -> anyhow::Result<()> {
+            s.related.insert(key_outer);
+            s.related_log.push(key_outer);
+            s.related_log.push(key_outer);
+            let inner_ok = s.trying(true, |s| -> anyhow::Result<()> {
+                other.bind(parsed(&env, "i64"));
+                s.related.clear();
+                s.related_log.clear();
+                s.related_epoch = crate::typ::tvar::bind_epoch();
+                s.related.insert(key_inner);
+                s.related_log.push(key_inner);
+                anyhow::bail!("rollback inner")
+            });
+            assert!(!inner_ok);
+            assert!(
+                !s.related.contains(&key_inner),
+                "inner rollback after epoch reset must evict inner key"
+            );
+            Ok(())
+        });
+        assert!(kept);
+        s.relate_depth = 0;
+        s.related.clear();
+        s.related_log.clear();
+        s.related_keep.clear();
+    });
+}
