@@ -208,6 +208,24 @@ mod late_fires_tests {
         }
         state.view().release_references();
         assert!(!state.cx.unresolved_trait_calls.lock().contains_key(&lid));
+
+        let cached = LambdaId::new();
+        state.cx.insert_fingerprint(cached, 0xdead_beef);
+        assert_eq!(state.cx.get_fingerprint(cached), Some(0xdead_beef));
+        {
+            let _cap = reference::Lives::capture_lambda(
+                state.cx.control.lives(),
+                cached,
+                std::iter::empty(),
+            );
+        }
+        state.view().release_references();
+        assert_eq!(state.cx.get_fingerprint(cached), None);
+
+        let cleared = LambdaId::new();
+        state.cx.insert_fingerprint(cleared, 0xcafe_babe);
+        state.cx.join_interface_pair(BindId::new(), BindId::new());
+        assert_eq!(state.cx.get_fingerprint(cleared), None);
     }
 
     #[test]

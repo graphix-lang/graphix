@@ -548,3 +548,40 @@ fn programs_in_different_directories_are_told_apart() {
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success() && said.contains("no program that runs"), "{said}");
 }
+
+/// Attaching a debugger session does not delay RAII drops (such as `TempDir`)
+/// by retaining live `Value::Abstract` handles in the cycle log.
+#[test]
+fn debugger_cycle_log_does_not_delay_tempdir_drop() {
+    const PROGRAM: &str = r#"let mut n = 0;
+let trig = select n { 0 => never(), k => k };
+let td = sys::fs::tempdir::create(trig)$;
+let path = sys::fs::tempdir::path(td);
+let mut paths: Array<string> = [];
+paths <- path ~ array::push(paths, path);
+let count_dirs = array::len(paths);
+let status = select count_dirs {
+    k@ 2 => select sys::fs::is_dir(k ~ paths[0]$) {
+        error as _ => "gone",
+        _ => "still_there"
+    },
+    _ => never()
+};
+let go = false;
+sys::exit(select go { true => go ~ 0, false => never() })
+"#;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket = socket_in(dir.path());
+    let offer = format!("--debug={}", socket.display());
+    let run = Running::start(dir.path(), PROGRAM, &["--no-cache", offer.as_str()]);
+    assert!(run.ask(&["info"]).contains("running"));
+    has(&run.ask(&["break count_dirs == 1"]), &["watch 1: count_dirs"]);
+    has(&run.ask(&["set n = 1"]), &["n <- 1"]);
+    has(&run.ask(&["wait"]), &["held before cycle"]);
+    has(&run.ask(&["unwatch 1", "break status", "continue"]), &["running"]);
+    has(&run.ask(&["set n = 2"]), &["n <- 2"]);
+    has(&run.ask(&["wait"]), &["held before cycle"]);
+    has(&run.ask(&["print status"]), &["status: string = \"gone\""]);
+    let _ = run.debug(None, &["set go = true", "continue"]);
+    assert!(run.ended().success());
+}

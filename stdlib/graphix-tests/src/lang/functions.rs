@@ -1400,6 +1400,138 @@ async fn static_nested_hof_pauses_not_deletes(mode: Mode) -> Result<()> {
 
 modes!(static_nested_hof_pauses_not_deletes);
 
+// Nested `array::map` inside a select arm inside an `array::map` callback,
+// data-dispatched views, and nested `wrap`/`panel` through struct fields are
+// nested HOF uses (not recursion), so deselecting pauses rather than deleting.
+async fn nested_map_and_dynamic_views_pause_not_delete(mode: Mode) -> Result<()> {
+    let nested_map = r#"{
+        let clk = array::iter(array::init(8, |i| i));
+        let open = select clk { 3 | 4 => false, _ => true };
+        let flat = select open { true => array::map([1, 2], |j| count(clk)), false => [] };
+        let nested = array::map([1], |i|
+            select open { true => array::map([1, 2], |j| count(clk)), false => [] });
+        (flat, nested)
+    }"#;
+    let (values, _) = run_delta(nested_map, mode).await?;
+    let shown: Vec<String> = values.iter().map(|v| format!("{v}")).collect();
+    assert_eq!(
+        shown,
+        vec![
+            "[[i64:1, i64:1], [[i64:1, i64:1]]]",
+            "[[i64:2, i64:2], [[i64:2, i64:2]]]",
+            "[[i64:3, i64:3], [[i64:3, i64:3]]]",
+            "[[], [[]]]",
+            "[[], [[]]]",
+            "[[i64:4, i64:4], [[i64:4, i64:4]]]",
+            "[[i64:5, i64:5], [[i64:5, i64:5]]]",
+            "[[i64:6, i64:6], [[i64:6, i64:6]]]",
+        ]
+    );
+
+    let view_in_map = r#"{
+        let clk = array::iter(array::init(8, |i| i));
+        let tab = select clk { 3 | 4 => `Log, _ => `Table };
+        let table = |k: i64| -> i64 {
+            let mut n = 0;
+            n <- k ~ n + 1;
+            let rows = array::map([1, 2], |r| r + n);
+            rows[1]$
+        };
+        let page = |k: i64| -> i64 select tab { `Table => table(k), `Log => 0 };
+        let views = [{ render: page }];
+        array::map(views, |v| (v.render)(clk))[0]$
+    }"#;
+    let (values, _) = run_delta(view_in_map, mode).await?;
+    assert_eq!(as_i64s(&values), [2, 3, 4, 0, 0, 5, 6, 7, 8]);
+
+    let wrap_panel = r#"{
+        let step = array::iter([0, 1, 2, 3, 4, 5]);
+        let panel = |show: bool, body: fn() -> i64| -> i64 select show {
+            true => body(),
+            false => -1
+        };
+        let wrap = |show: bool, body: fn() -> i64| -> i64 panel(show, body);
+        let b = select step { 3 => false, _ => true };
+        let leaf = || count(step);
+        let mid = || wrap(true, leaf);
+        let pages = [{ body: mid }];
+        let r0 = wrap(b, mid);
+        let r1 = wrap(b, pages[0]$.body);
+        (r0, r1)
+    }"#;
+    let (values, _) = run_delta(wrap_panel, mode).await?;
+    let shown: Vec<String> = values.iter().map(|v| format!("{v}")).collect();
+    assert_eq!(
+        shown,
+        vec![
+            "[i64:1, i64:1]",
+            "[i64:2, i64:2]",
+            "[i64:3, i64:3]",
+            "[i64:-1, i64:-1]",
+            "[i64:4, i64:4]",
+            "[i64:5, i64:5]",
+        ]
+    );
+    Ok(())
+}
+
+modes!(nested_map_and_dynamic_views_pause_not_delete);
+
+// Single-turn dynamic mutual recursion (`a -> b -> a(0)`) still deletes its
+// depth on shrink (`2, 0, 2` -> `2, 0, 3`, not `2, 0, 4`).
+async fn rec_mutual_dynamic_single_turn_deletes_unreached_depth(
+    mode: Mode,
+) -> Result<()> {
+    let code = r#"{
+        let mut b: fn(n: i64) -> i64 = never();
+        let a = |n: i64| -> i64 select n { 0 => 0, _ => count(n) + b(n - 1) };
+        b <- |m: i64| -> i64 select m { 0 => 0, _ => count(m) + a(m - 1) };
+        let t = array::iter(once(b) ~ [2, 0, 2]);
+        a(t)
+    }"#;
+    let (values, _) = run_delta(code, mode).await?;
+    assert_eq!(as_i64s(&values), [2, 0, 3]);
+    Ok(())
+}
+
+modes!(rec_mutual_dynamic_single_turn_deletes_unreached_depth);
+
+// Non-recursive nested helpers with >32 sibling instances stay static under
+// `#[native]`, while a call that actually hits the static re-entry cap reports
+// the cap reason rather than claiming the callee is a run-time value.
+run!(
+    reentry_budget_allows_non_recursive_nested_siblings_native,
+    r#"{
+        let or0 = |v: [i64, null], f: fn(x: i64) -> i64| -> i64
+            select v { null as _ => 0, i64 as x => f(x) };
+        let half = |x: i64| -> [i64, null] select x % 2 { 0 => x / 2, _ => null };
+        let leaf = |x: i64| -> i64
+            or0(half(x), |y| y + 1) + or0(half(x + 1), |y| y + 2);
+        let quad = |x: i64| -> i64
+            leaf(x) + leaf(x + 1) + leaf(x + 2) + leaf(x + 3);
+        let all = |x: i64| -> i64
+            quad(x) + quad(x + 4) + quad(x + 8) + quad(x + 12);
+        let app = |x: i64| -> i64 or0(half(x), |y| all(y));
+        #[native] app(40)
+    }"#,
+    is(Value::I64(248));
+    FuseExpect::Jit
+);
+
+run!(
+    native_reports_static_reentry_cap_reason,
+    r#"{
+        let rec f = |n: i64, g: fn(y: i64) -> i64| -> i64 select n {
+            0 => g(0),
+            _ => f(n - 1, |y| g(y + 1))
+        };
+        #[native] f(3, |x| x)
+    }"#,
+    refused("hit the static re-entry cap");
+    FuseExpect::None;
+    jit_only
+);
+
 // A pure recursion's depth swinging 10, 5, 10, .. for 250 cycles: each
 // shrink deletes the depths below it, each deep cycle enters them afresh,
 // and every cycle answers its own sum.

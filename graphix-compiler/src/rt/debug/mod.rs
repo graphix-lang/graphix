@@ -13,8 +13,8 @@ pub use client::Client;
 use crate::rt::{
     CompExp, CompRes, GXHandle, ToGX,
     gx::debug::{
-        Fired, Fused, Held, Logged, Named, Op, Paused, State, Stop, Watching, Why,
-        WriteErr, authored, held,
+        Fired, Fused, Held, Logged, LoggedValue, Named, Op, Paused, State, Stop,
+        Watching, Why, WriteErr, authored, held,
     },
 };
 use crate::{
@@ -657,10 +657,13 @@ impl<W: AsyncWrite + Unpin> Session<W> {
     }
 
     fn cycle(&self, l: &Logged) -> proto::Cycle {
-        let delivered = |(b, v): &(Named, Option<Value>)| proto::Delivered {
+        let delivered = |(b, v): &(Named, Option<LoggedValue>)| proto::Delivered {
             binding: handle(b.id()),
             name: b.name().clone(),
-            value: v.as_ref().map(|v| printed(&self.env, &b.typ, v)),
+            value: v.as_ref().map(|v| match v {
+                LoggedValue::Scalar(v) => printed(&self.env, &b.typ, v),
+                LoggedValue::Text(s) => s.clone(),
+            }),
         };
         proto::Cycle {
             cycle: l.cycle,

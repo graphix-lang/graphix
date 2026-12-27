@@ -1382,3 +1382,610 @@ async fn release_references_runs_before_saved_snapshot_in_compile_and_check() ->
     }
     Ok(())
 }
+
+/// Non-recursive nested helpers with many sibling calls stay under `#[native]`
+/// regardless of core count or scheduling, branching closure recursion is
+/// bounded by the per-chain budget, and a depth-capped call reports the real
+/// cap reason under `#[native]`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reentry_budget_allows_non_recursive_siblings_and_reports_cap() -> Result<()> {
+    let small = literal!(
+        r#"{
+            let or0 = |v: [i64, null], f: fn(x: i64) -> i64| -> i64
+                select v { null as _ => 0, i64 as x => f(x) };
+            let half = |x: i64| -> [i64, null] select x % 2 { 0 => x / 2, _ => null };
+            let leaf = |x: i64| -> i64
+                or0(half(x), |y| y + 1) + or0(half(x + 1), |y| y + 2);
+            let quad = |x: i64| -> i64
+                leaf(x) + leaf(x + 1) + leaf(x + 2) + leaf(x + 3);
+            let all = |x: i64| -> i64
+                quad(x) + quad(x + 4) + quad(x + 8) + quad(x + 12);
+            let app = |x: i64| -> i64 or0(half(x), |y| all(y));
+            #[native] app(40)
+        }"#
+    );
+    let (gx, mut rx) = start(BitFlags::empty()).await?;
+    let comp = gx.compile(small).await?;
+    let vals = produced(&gx, &mut rx, comp.exprs[0].id).await;
+    assert_eq!(vals, vec![Value::I64(248)]);
+
+    let many_siblings = literal!(
+        r#"{
+            let twice = |f: fn(x: i64) -> i64, x: i64| -> i64 f(f(x));
+            let app = |n: i64| -> i64 twice(|x| {
+                let a0 = twice(|y| y + 0, x);
+                let a1 = twice(|y| y + 1, x);
+                let a2 = twice(|y| y + 2, x);
+                let a3 = twice(|y| y + 3, x);
+                let a4 = twice(|y| y + 4, x);
+                let a5 = twice(|y| y + 5, x);
+                let a6 = twice(|y| y + 6, x);
+                let a7 = twice(|y| y + 7, x);
+                let a8 = twice(|y| y + 8, x);
+                let a9 = twice(|y| y + 9, x);
+                let a10 = twice(|y| y + 10, x);
+                let a11 = twice(|y| y + 11, x);
+                let a12 = twice(|y| y + 12, x);
+                let a13 = twice(|y| y + 13, x);
+                let a14 = twice(|y| y + 14, x);
+                let a15 = twice(|y| y + 15, x);
+                let a16 = twice(|y| y + 16, x);
+                let a17 = twice(|y| y + 17, x);
+                let a18 = twice(|y| y + 18, x);
+                let a19 = twice(|y| y + 19, x);
+                let a20 = twice(|y| y + 20, x);
+                let a21 = twice(|y| y + 21, x);
+                a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11 + a12 + a13
+                    + a14 + a15 + a16 + a17 + a18 + a19 + a20 + a21
+            }, n);
+            #[native] app(3)
+        }"#
+    );
+    for _ in 0..4 {
+        let (gx, mut rx) = start(BitFlags::empty()).await?;
+        let comp = gx.compile(many_siblings.clone()).await?;
+        let vals = produced(&gx, &mut rx, comp.exprs[0].id).await;
+        assert_eq!(vals.len(), 1);
+    }
+
+    // 60 sibling calls to `visible` inside an outer `visible` (depth 2) all
+    // resolve statically and preserve state when the outer select arm sleeps.
+    {
+        let mut src = String::from(
+            "let visible = |show: bool, body: fn() -> i64| -> i64 \
+             select show { true => body(), false => 0 };\n\
+             let mut step: i64 = 0;\n\
+             let shown = select step { 2 => false, _ => true };\n\
+             visible(shown, || {\n\
+             let f0 = visible(true, || { let mut c = 0; c <- step ~ c + 1; c });\n",
+        );
+        for i in 1..60 {
+            src.push_str(&format!("let f{i} = visible(true, || {i});\n"));
+        }
+        src.push_str("f0\n})");
+        let (gx, mut rx) = start(BitFlags::empty()).await?;
+        let comp = gx.compile(ArcStr::from(src)).await?;
+        let out = comp.exprs.last().unwrap().id;
+        let mut vals = vec![produced(&gx, &mut rx, out).await.last().cloned().unwrap()];
+        let env = gx.get_env().await?;
+        let mut step = gx
+            .compile_ref_by_name(&env, &Scope::root(), &ModPath::from(["step"]))
+            .await?;
+        for s in 1..=4i64 {
+            step.set(s)?;
+            vals.push(produced(&gx, &mut rx, out).await.last().cloned().unwrap());
+        }
+        // Step 0 -> 1, step 1 -> 2, step 2 (hidden) -> 0, step 3 (wakes) -> 3, step 4 -> 4
+        assert_eq!(
+            vals,
+            vec![
+                Value::I64(1),
+                Value::I64(2),
+                Value::I64(0),
+                Value::I64(3),
+                Value::I64(4),
+            ]
+        );
+    }
+
+    // Branching continuation recursion stays bounded and compiles quickly.
+    let (gx, mut rx) = start(BitFlags::empty()).await?;
+    let t0 = std::time::Instant::now();
+    let comp = gx
+        .compile(literal!(
+            r#"{
+                let rec f = |n: i64, g: fn(y: i64) -> i64| -> i64 select n {
+                    0 => g(0),
+                    _ => f(n - 1, |y| g(y + {
+                        let tm_f = |#tm_d = ({ let tm_f = |tm_x: i64| (1); tm_f(0) }), tm_x: i64| tm_d;
+                        g(0)
+                    }))
+                };
+                f(3, |x| x)
+            }"#
+        ))
+        .await?;
+    let vals = produced(&gx, &mut rx, comp.exprs[0].id).await;
+    assert_eq!(vals, vec![Value::I64(0)]);
+    assert!(t0.elapsed() < Duration::from_secs(5), "took {:?}", t0.elapsed());
+
+    // `#[native]` on a call that hits the static re-entry cap reports the cap
+    // directly rather than claiming the callee is a run-time value.
+    let (gx, _rx) = start(BitFlags::empty()).await?;
+    let err = gx
+        .compile(literal!(
+            r#"{
+                let rec f = |n: i64, g: fn(y: i64) -> i64| -> i64 select n {
+                    0 => g(0),
+                    _ => f(n - 1, |y| g(y + 1))
+                };
+                #[native] f(3, |x| x)
+            }"#
+        ))
+        .await
+        .expect_err("depth-capped recursion must be refused by #[native]");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("hit the static re-entry cap"),
+        "expected re-entry cap reason, got: {msg}"
+    );
+    assert!(
+        !msg.contains("run-time value"),
+        "must not claim function is a run-time value: {msg}"
+    );
+    Ok(())
+}
+
+/// Passing a function over a 26-layer helper DAG and running a closure-wrapping
+/// recursion both finish linearly thanks to cycle-free fingerprint memoization
+/// and O(1) stack cycle checks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fn_def_fingerprint_dag_and_closure_chain_scale_linearly() -> Result<()> {
+    let mut src = String::from(
+        "{\nlet a0 = |x: i64| -> i64 x + 1;\nlet b0 = |x: i64| -> i64 x + 2;\n",
+    );
+    for i in 1..=26 {
+        for name in ["a", "b"] {
+            src.push_str(&format!(
+                "let {name}{i} = |x: i64| -> i64 select x {{ 0 => a{}(x), _ => b{}(x) }};\n",
+                i - 1,
+                i - 1
+            ));
+        }
+    }
+    src.push_str("let app = |g: fn(x: i64) -> i64, x: i64| -> i64 x;\napp(a26, 3)\n}");
+    let (gx, mut rx) = start(CFlag::FusionDisabled.into()).await?;
+    let t0 = std::time::Instant::now();
+    let comp = gx.compile(ArcStr::from(src)).await?;
+    let vals = produced(&gx, &mut rx, comp.exprs[0].id).await;
+    assert_eq!(vals, vec![Value::I64(3)]);
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "26-layer DAG took {:?} (expected milliseconds)",
+        t0.elapsed()
+    );
+
+    let (gx, mut rx) = start(CFlag::FusionDisabled.into()).await?;
+    let t1 = std::time::Instant::now();
+    let comp = gx
+        .compile(literal!(
+            r#"{
+                let rec sum = |n: i64, k: fn(x: i64) -> i64| -> i64 select n {
+                    0 => k(0),
+                    n => sum(n - 1, |x| k(x + n))
+                };
+                sum(400, |x| x)
+            }"#
+        ))
+        .await?;
+    let vals = produced(&gx, &mut rx, comp.exprs[0].id).await;
+    assert_eq!(vals, vec![Value::I64(80200)]);
+    assert!(
+        t1.elapsed() < Duration::from_secs(5),
+        "depth-400 CPS chain took {:?}",
+        t1.elapsed()
+    );
+    Ok(())
+}
+
+/// Nested uses of a HOF (`array::map` inside `array::map`, data-dispatched
+/// views, nested `panel`/`wrap` through a struct field) pause and resume across
+/// arm sleep in both engines, while single-turn dynamic mutual recursion still
+/// deletes shrunk depths.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nested_hof_and_data_view_pause_while_dynamic_mutual_rec_deletes() -> Result<()> {
+    for flags in
+        [BitFlags::from(CFlag::BindBuiltins), CFlag::BindBuiltins | CFlag::FusionDisabled]
+    {
+        // 1. Nested map inside select arm inside map callback keeps state.
+        let (gx, mut rx) = start(flags).await?;
+        let comp = gx
+            .compile(literal!(
+                r#"
+                let map = |a: Array<'a>, f: fn(x: 'a) -> 'b throws 'e| -> Array<'b> throws 'e 'array_map;
+                let mut clk: i64 = 0;
+                let open = select clk { 3 | 4 => false, _ => true };
+                let tick = |k: i64| -> i64 {
+                    let mut n = 0;
+                    n <- k ~ n + 1;
+                    n
+                };
+                let nested = map([1], |i|
+                    select open { true => map([1, 2], |j| tick(clk)), false => [] });
+                nested
+                "#
+            ))
+            .await?;
+        let out = comp.exprs.last().unwrap().id;
+        let mut seen = vec![produced(&gx, &mut rx, out).await.last().cloned().unwrap()];
+        let env = gx.get_env().await?;
+        let mut clk =
+            gx.compile_ref_by_name(&env, &Scope::root(), &ModPath::from(["clk"])).await?;
+        for step in 1..=6i64 {
+            clk.set(step)?;
+            seen.push(produced(&gx, &mut rx, out).await.last().cloned().unwrap());
+        }
+        let counts: Vec<Vec<i64>> = seen
+            .iter()
+            .map(|v| match v {
+                Value::Array(outer) => match outer.first() {
+                    Some(Value::Array(inner)) => inner
+                        .iter()
+                        .map(|x| match x {
+                            Value::I64(n) => *n,
+                            other => panic!("unexpected inner {other:?}"),
+                        })
+                        .collect(),
+                    other => panic!("unexpected outer {other:?}"),
+                },
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            counts,
+            vec![
+                vec![1, 1],
+                vec![2, 2],
+                vec![3, 3],
+                vec![],
+                vec![],
+                vec![4, 4],
+                vec![5, 5],
+            ],
+            "nested map reset on wake (flags={flags:?})"
+        );
+
+        // 2. Data-dispatched view in map callback calling map resumes in both engines.
+        let (gx, mut rx) = start(flags).await?;
+        let comp = gx
+            .compile(literal!(
+                r#"
+                let map = |a: Array<'a>, f: fn(x: 'a) -> 'b throws 'e| -> Array<'b> throws 'e 'array_map;
+                let mut clk: i64 = 0;
+                let tab = select clk { 3 | 4 => `Log, _ => `Table };
+                let table = |k: i64| -> i64 {
+                    let mut n = 0;
+                    n <- k ~ n + 1;
+                    let rows = map([1, 2], |r| r + n);
+                    rows[1]$
+                };
+                let page = |k: i64| -> i64 select tab { `Table => table(k), `Log => 0 };
+                let views = [{ render: page }];
+                map(views, |v| (v.render)(clk))
+                "#
+            ))
+            .await?;
+        let out = comp.exprs.last().unwrap().id;
+        let mut seen = vec![produced(&gx, &mut rx, out).await.last().cloned().unwrap()];
+        let env = gx.get_env().await?;
+        let mut clk =
+            gx.compile_ref_by_name(&env, &Scope::root(), &ModPath::from(["clk"])).await?;
+        for step in 1..=6i64 {
+            clk.set(step)?;
+            seen.push(produced(&gx, &mut rx, out).await.last().cloned().unwrap());
+        }
+        let vals: Vec<i64> = seen
+            .iter()
+            .map(|v| match v {
+                Value::Array(a) => match a.first() {
+                    Some(Value::I64(n)) => *n,
+                    other => panic!("unexpected {other:?}"),
+                },
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(vals, vec![3, 4, 5, 0, 0, 6, 7], "flags={flags:?}");
+
+        // 3. Nested `wrap` -> `panel` through struct field keeps state.
+        let (gx, mut rx) = start(flags).await?;
+        let comp = gx
+            .compile(literal!(
+                r#"
+                let mut step: i64 = 0;
+                let panel = |show: bool, body: fn() -> i64| -> i64 select show {
+                    true => body(),
+                    false => -1
+                };
+                let wrap = |show: bool, body: fn() -> i64| -> i64 panel(show, body);
+                let b = select step { 3 => false, _ => true };
+                let leaf = || {
+                    let mut n = 0;
+                    n <- step ~ n + 1;
+                    n
+                };
+                let mid = || wrap(true, leaf);
+                let pages = [{ body: mid }];
+                wrap(b, pages[0]$.body)
+                "#
+            ))
+            .await?;
+        let out = comp.exprs.last().unwrap().id;
+        let mut seen = vec![produced(&gx, &mut rx, out).await.last().cloned().unwrap()];
+        let env = gx.get_env().await?;
+        let mut step = gx
+            .compile_ref_by_name(&env, &Scope::root(), &ModPath::from(["step"]))
+            .await?;
+        for s in 1..=5i64 {
+            step.set(s)?;
+            seen.push(produced(&gx, &mut rx, out).await.last().cloned().unwrap());
+        }
+        let vals: Vec<i64> = seen
+            .iter()
+            .map(|v| match v {
+                Value::I64(n) => *n,
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(vals, vec![1, 2, 3, -1, 4, 5], "wrap in wrap reset (flags={flags:?})");
+
+        // 4. Single-turn dynamic mutual recursion (`a -> b -> a(0)`) still deletes
+        // shrunk depths when driven by 2, 0, 2.
+        let (gx, mut rx) = start(flags).await?;
+        let comp = gx
+            .compile(literal!(
+                r#"
+                let mut b: fn(n: i64) -> i64 = |m: i64| 0;
+                let a = |n: i64| -> i64 select n {
+                    0 => 0,
+                    _ => {
+                        let mut c = 0;
+                        c <- n ~ c + 1;
+                        c + b(n - 1)
+                    }
+                };
+                b <- |m: i64| -> i64 select m {
+                    0 => 0,
+                    _ => {
+                        let mut c = 0;
+                        c <- m ~ c + 1;
+                        c + a(m - 1)
+                    }
+                };
+                let mut t: i64 = 0;
+                a(t)
+                "#
+            ))
+            .await?;
+        let out = comp.exprs.last().unwrap().id;
+        let _ = produced(&gx, &mut rx, out).await;
+        let env = gx.get_env().await?;
+        let mut t =
+            gx.compile_ref_by_name(&env, &Scope::root(), &ModPath::from(["t"])).await?;
+        let mut answers = Vec::new();
+        for v in [2i64, 0, 2] {
+            t.set(v)?;
+            let batch = produced(&gx, &mut rx, out).await;
+            answers.push(batch.last().cloned().unwrap());
+        }
+        // First t=2: a(2) settles to c=1, b(1) settles to c=1 -> 2.
+        // t=0: 0 (b(1) deleted!).
+        // Second t=2: a(2) settles to c=2, fresh b(1) settles to c=1 -> 3 (NOT 4!).
+        assert_eq!(
+            answers,
+            vec![Value::I64(2), Value::I64(0), Value::I64(3)],
+            "single-turn dynamic mutual recursion did not delete depth (flags={flags:?})"
+        );
+    }
+    Ok(())
+}
+
+/// Pure collection runners (`MapQ` and `FoldQ`) preserve trait-dispatch `MOVED`
+/// results when a union element, union capture, or union fold `init` fires.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pure_collection_dispatch_updates_on_union_element_capture_and_init() -> Result<()>
+{
+    for flags in
+        [CFlag::BindBuiltins | CFlag::FusionDisabled, BitFlags::from(CFlag::BindBuiltins)]
+    {
+        let (gx, mut rx) = start(flags).await?;
+        let comp = gx
+            .compile(literal!(
+                r#"
+                let map = |a: Array<'a>, f: fn(x: 'a) -> 'b throws 'e| -> Array<'b> throws 'e 'array_map;
+                let fold = |a: Array<'a>, init: 'b, f: fn(acc: 'b, x: 'a) -> 'b throws 'e| -> 'b throws 'e 'array_fold;
+                trait T { val m: fn(self, s: string) -> i64 };
+                impl T for i64 { let m = |s, k| select k { "a" => 1, _ => -1 } };
+                impl T for string { let m = |s, k| select k { "a" => 2, _ => -2 } };
+                let name = "a";
+                let mut step: i64 = 0;
+                let a: Array<[i64, string]> = select step {
+                    0 => [1, 1],
+                    1 => [1, "b"],
+                    2 => ["a", "b"],
+                    _ => ["a", 1]
+                };
+                let cap: [i64, string] = select step { 0 | 2 => 1, _ => "b" };
+                let init_u: [i64, string] = select step { 0 | 2 => 1, _ => "b" };
+                let map_elem = map(a, |x| T::m(x, name));
+                let fold_elem = fold(a, 0, |acc, x| acc * 10 + T::m(x, name));
+                let map_cap = map([0], |_| T::m(cap, name));
+                let fold_cap = fold([0], 0, |acc, _| acc * 10 + T::m(cap, name));
+                let fold_init = fold([0], init_u, |acc, _| T::m(acc, name));
+                (step ~ map_elem, step ~ fold_elem, step ~ map_cap, step ~ fold_cap, step ~ fold_init)
+                "#
+            ))
+            .await?;
+        let out = comp.exprs.last().unwrap().id;
+        let mut seen = produced(&gx, &mut rx, out).await;
+        let env = gx.get_env().await?;
+        let mut step = gx
+            .compile_ref_by_name(&env, &Scope::root(), &ModPath::from(["step"]))
+            .await?;
+        for s in 1..=3i64 {
+            step.set(s)?;
+            seen.extend(produced(&gx, &mut rx, out).await);
+        }
+        let printed: Vec<String> =
+            seen.iter().map(|v| format!("{}", graphix_compiler::typ::Naked(v))).collect();
+        assert_eq!(
+            printed,
+            vec![
+                "([1, 1], 11, [1], 1, 1)",
+                "([1, 2], 12, [2], 2, 2)",
+                "([2, 2], 22, [1], 1, 1)",
+                "([2, 1], 21, [2], 2, 2)",
+            ],
+            "flags={flags:?}"
+        );
+    }
+    Ok(())
+}
+
+/// The debugger cycle log drops `Value::Abstract` handles immediately instead
+/// of retaining them for 256 cycles, and caps large collections without walking
+/// every element.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn debugger_cycle_log_drops_abstracts_and_caps_large_values() -> Result<()> {
+    use netidx_value::{Abstract, ValArray};
+    use std::sync::{
+        Arc as StdArc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    #[derive(Debug)]
+    struct DropWitness(StdArc<AtomicBool>);
+    impl Drop for DropWitness {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    impl PartialEq for DropWitness {
+        fn eq(&self, other: &Self) -> bool {
+            StdArc::ptr_eq(&self.0, &other.0)
+        }
+    }
+    impl Eq for DropWitness {}
+    impl PartialOrd for DropWitness {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for DropWitness {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            (StdArc::as_ptr(&self.0) as usize).cmp(&(StdArc::as_ptr(&other.0) as usize))
+        }
+    }
+    impl std::hash::Hash for DropWitness {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            (StdArc::as_ptr(&self.0) as usize).hash(state);
+        }
+    }
+    impl netidx_core::pack::Pack for DropWitness {
+        fn encoded_len(&self) -> usize {
+            0
+        }
+        fn encode(
+            &self,
+            _: &mut impl bytes::BufMut,
+        ) -> std::result::Result<(), PackError> {
+            Err(PackError::InvalidFormat)
+        }
+        fn decode(_: &mut impl bytes::Buf) -> std::result::Result<Self, PackError> {
+            Err(PackError::InvalidFormat)
+        }
+    }
+
+    static WITNESS_WRAP: std::sync::OnceLock<
+        netidx_value::abstract_type::AbstractWrapper<DropWitness>,
+    > = std::sync::OnceLock::new();
+    let wrap = WITNESS_WRAP.get_or_init(|| {
+        Abstract::register(graphix_compiler::AbstractTypeRegistry::uuid::<DropWitness>(
+            "test_drop_witness",
+        ))
+        .expect("register DropWitness")
+    });
+
+    let (gx, mut rx) = start(BitFlags::empty()).await?;
+    let _drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let _comp = gx
+        .compile(literal!("let mut res: Any = null; let mut rows: Any = null; res"))
+        .await?;
+    gx.wait_idle().await?;
+
+    let debugger = Debugger::new(gx.clone());
+    let (ours, theirs) = tokio::io::duplex(1 << 16);
+    let served = tokio::spawn(async move { debugger.serve(theirs).await });
+    let mut client = Client::connect(ours).await?;
+    let info = client.ask(Command::Info).await?;
+    assert!(matches!(info, Outcome::Ok(Reply::Info { .. })), "{info:?}");
+
+    let env = gx.get_env().await?;
+    let mut res_ref =
+        gx.compile_ref_by_name(&env, &Scope::root(), &ModPath::from(["res"])).await?;
+    let mut rows_ref =
+        gx.compile_ref_by_name(&env, &Scope::root(), &ModPath::from(["rows"])).await?;
+
+    // Deliver a Value::Abstract witness, then replace it: the cycle log must
+    // NOT pin the old Abstract handle.
+    let dropped1 = StdArc::new(AtomicBool::new(false));
+    res_ref.set(wrap.wrap(DropWitness(dropped1.clone())))?;
+    gx.wait_idle().await?;
+    assert!(!dropped1.load(Ordering::SeqCst), "live binding must hold handle");
+
+    let dropped2 = StdArc::new(AtomicBool::new(false));
+    res_ref.set(wrap.wrap(DropWitness(dropped2.clone())))?;
+    gx.wait_idle().await?;
+    assert!(
+        dropped1.load(Ordering::SeqCst),
+        "replaced Abstract handle must drop immediately even with debugger cycle log active"
+    );
+
+    // Deliver a large array containing a drop witness, then replace it:
+    // the array must not be pinned and the logged string must be capped.
+    let arr_dropped = StdArc::new(AtomicBool::new(false));
+    let big = Value::Array(ValArray::from_iter(
+        std::iter::once(wrap.wrap(DropWitness(arr_dropped.clone())))
+            .chain((1..50_000i64).map(Value::I64)),
+    ));
+    rows_ref.set(big)?;
+    gx.wait_idle().await?;
+    rows_ref.set(Value::Null)?;
+    gx.wait_idle().await?;
+    assert!(
+        arr_dropped.load(Ordering::SeqCst),
+        "replaced large array must drop immediately even with debugger cycle log active"
+    );
+
+    let cycles = client.ask(Command::Cycles { last: Some(10) }).await?;
+    match cycles {
+        Outcome::Ok(Reply::Cycles { cycles }) => {
+            let rows_entry = cycles
+                .iter()
+                .flat_map(|c| c.delivered.iter())
+                .find(|d| d.name == "rows" && d.value.as_deref() != Some("null"))
+                .expect("logged rows delivery");
+            let text = rows_entry.value.as_deref().expect("logged text");
+            assert!(text.ends_with('…'), "expected truncated rows text, got: {text}");
+            assert!(
+                text.len() <= 264,
+                "logged text too long ({} bytes): {text}",
+                text.len()
+            );
+        }
+        other => bail!("unexpected cycles reply: {other:?}"),
+    }
+
+    drop(client);
+    let _ = timeout(Duration::from_secs(5), served).await;
+    Ok(())
+}

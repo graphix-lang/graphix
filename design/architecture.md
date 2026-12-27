@@ -187,8 +187,12 @@ is a self-call and reuses the instance (`ResolvingMatch::Same`), while a
 different identity or distinct parameter types (such as a HOF nested under
 its own callback, or a generic recursive trait impl called at nested
 instantiations) builds a fresh static instance so it can fuse natively —
-up to `MAX_REENTRY_DEPTH` (16), where type-growing polymorphic recursion
-hits `ResolvingMatch::DepthCap` and falls back to a lazy dynamic edge. An instantiation snapshots its def's
+up to `MAX_REENTRY_DEPTH` (16) and, once nested at depth ≥ 2, up to the
+per-chain call-site fanout budget `MAX_REENTRY_BUDGET` (32) computed from the
+second-outermost active frame of that source down the chain — so neither
+finished siblings nor parallel task scheduling can move the cap, while
+type-growing and branching recursions hit `ResolvingMatch::DepthCap`, fall
+back to a lazy dynamic edge, and report the cap directly under `#[native]`. An instantiation snapshots its def's
 `LambdaIds`. Never special-case collection intrinsics here. A bind at
 run time (a fresh activation, a collection slot, a dynamic call)
 typechecks its instance under `node::as_runtime_bind` (a fresh compile

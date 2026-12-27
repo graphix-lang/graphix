@@ -10,7 +10,7 @@ use crate::{
     node::{self, lambda::LambdaDef},
     profile, prune, reference, rt,
     tracked::{TrackedMap, TrackedSet},
-    typ::{FnType, Type},
+    typ::{AbstractId, Bound, FnType, Type, TypeDefId},
 };
 use ahash::{AHashMap, AHashSet};
 use anyhow::{Result, bail};
@@ -31,7 +31,7 @@ use std::{
     mem,
     sync::{
         LazyLock,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
 };
 use triomphe::Arc;
@@ -256,7 +256,7 @@ struct ResolvingFrame {
     def: LambdaId,
     source: ExprId,
     r: ResolvingLambda,
-    total: Arc<AtomicUsize>,
+    fanout: usize,
     next: Resolving,
 }
 
@@ -266,22 +266,21 @@ impl Resolving {
     }
 
     fn push(&mut self, def: LambdaId, source: ExprId, r: ResolvingLambda) {
-        let total = match self.iter().find(|f| f.source == source) {
-            Some(existing) => {
-                existing.total.fetch_add(1, Ordering::Relaxed);
-                existing.total.clone()
-            }
-            None => Arc::new(AtomicUsize::new(1)),
-        };
         let next = mem::take(self);
-        self.0 = Some(Arc::new(ResolvingFrame { def, source, r, total, next }));
+        self.0 = Some(Arc::new(ResolvingFrame { def, source, r, fanout: 1, next }));
     }
 
-    /// Remove the innermost frame of `def` for `instance`.
-    fn update_ftype(&mut self, def: LambdaId, instance: LambdaInstanceId, ftype: FnType) {
-        let mut above: SmallVec<
-            [(LambdaId, ExprId, ResolvingLambda, Arc<AtomicUsize>); 4],
-        > = SmallVec::new();
+    /// Update the cached `ftype` and call-site `fanout` of the innermost frame
+    /// of `def` for `instance`.
+    fn update_ftype(
+        &mut self,
+        def: LambdaId,
+        instance: LambdaInstanceId,
+        ftype: FnType,
+        fanout: usize,
+    ) {
+        let mut above: SmallVec<[(LambdaId, ExprId, ResolvingLambda, usize); 4]> =
+            SmallVec::new();
         let mut at = self.clone();
         while let Some(f) = at.0.clone() {
             if f.def == def && f.r.instance == instance {
@@ -291,39 +290,48 @@ impl Resolving {
                     def: f.def,
                     source: f.source,
                     r,
-                    total: f.total.clone(),
+                    fanout: fanout.max(1),
                     next: f.next.clone(),
                 })));
-                for (d, source, r, total) in above.drain(..).rev() {
+                for (d, source, r, fanout) in above.drain(..).rev() {
                     let next = mem::take(&mut rebuilt);
-                    rebuilt.0 =
-                        Some(Arc::new(ResolvingFrame { def: d, source, r, total, next }));
+                    rebuilt.0 = Some(Arc::new(ResolvingFrame {
+                        def: d,
+                        source,
+                        r,
+                        fanout,
+                        next,
+                    }));
                 }
                 *self = rebuilt;
                 return;
             }
-            above.push((f.def, f.source, f.r.clone(), f.total.clone()));
+            above.push((f.def, f.source, f.r.clone(), f.fanout));
             at = f.next.clone();
         }
     }
 
     fn remove(&mut self, def: LambdaId, instance: LambdaInstanceId) {
-        let mut above: SmallVec<
-            [(LambdaId, ExprId, ResolvingLambda, Arc<AtomicUsize>); 4],
-        > = SmallVec::new();
+        let mut above: SmallVec<[(LambdaId, ExprId, ResolvingLambda, usize); 4]> =
+            SmallVec::new();
         let mut at = self.clone();
         while let Some(f) = at.0.clone() {
             if f.def == def && f.r.instance == instance {
                 at = f.next.clone();
-                for (d, source, r, total) in above.drain(..).rev() {
+                for (d, source, r, fanout) in above.drain(..).rev() {
                     let next = mem::take(&mut at);
-                    at.0 =
-                        Some(Arc::new(ResolvingFrame { def: d, source, r, total, next }));
+                    at.0 = Some(Arc::new(ResolvingFrame {
+                        def: d,
+                        source,
+                        r,
+                        fanout,
+                        next,
+                    }));
                 }
                 *self = at;
                 return;
             }
-            above.push((f.def, f.source, f.r.clone(), f.total.clone()));
+            above.push((f.def, f.source, f.r.clone(), f.fanout));
             at = f.next.clone();
         }
     }
@@ -336,8 +344,9 @@ impl Resolving {
 /// Maximum number of nested static instantiations of the same `def`
 /// at distinct identities or parameter types before falling back to a lazy dynamic edge.
 const MAX_REENTRY_DEPTH: usize = 16;
-/// Maximum total static instantiations of `def` within one resolution tree.
-const MAX_REENTRY_TOTAL: usize = 32;
+/// Maximum product of call-site fanouts along the active chain from the
+/// second-outermost frame of a source lambda down to the current site.
+const MAX_REENTRY_BUDGET: usize = 32;
 
 /// Outcome of looking up `(def, identity, site_ftype)` on the active
 /// instantiation stack.
@@ -369,8 +378,8 @@ impl CompileCtx {
 
     /// The active instantiation of `def` with this identity and parameter types,
     /// or `DepthCap` once nested instantiations of `source` at distinct
-    /// identities or parameter types reach [`MAX_REENTRY_DEPTH`] or
-    /// [`MAX_REENTRY_TOTAL`].
+    /// identities or parameter types reach [`MAX_REENTRY_DEPTH`] or the
+    /// per-chain branching budget [`MAX_REENTRY_BUDGET`].
     pub(crate) fn resolving(
         &self,
         def: LambdaId,
@@ -380,7 +389,9 @@ impl CompileCtx {
     ) -> ResolvingMatch {
         let stack = self.resolving_lambdas.lock();
         let mut depth = 0usize;
-        let mut total = 0usize;
+        let mut prod = 1usize;
+        let mut outermost_prod = 1usize;
+        let mut second_outermost_prod = 1usize;
         for f in stack.iter() {
             if f.def == def
                 && f.r.identity == *identity
@@ -388,35 +399,16 @@ impl CompileCtx {
             {
                 return ResolvingMatch::Same(f.r.clone());
             }
+            prod = prod.saturating_mul(f.fanout);
             if f.source == source {
-                if depth == 0 {
-                    total = f.total.load(Ordering::Relaxed);
-                }
                 depth += 1;
+                second_outermost_prod = outermost_prod;
+                outermost_prod = prod;
             }
         }
-        // CR claude for claude: [bug/high] `total` counts every instance of one source
-        // function built under its outermost active frame, finished siblings included
-        // and through every function called on the way: `Resolving::push` adds to an
-        // atomic the frames share and nothing subtracts. So a helper that wraps a
-        // computation which uses the same helper reaches `MAX_REENTRY_TOTAL` with no
-        // recursion and a nesting of two (c-ctx-reentry-small.gx: seven lines, 33
-        // instances), and its later call sites are left dynamic. The statements of a
-        // body elaborate in parallel tasks that share the counter, so near the cap the
-        // verdict depends on core count and schedule: c-ctx-reentry-total.gx under
-        // `#[native]` was accepted in about half the runs on 32 threads and refused in
-        // every run on 1, 2 or 4 cores. The refusal gives the false reason that the
-        // function is a run-time value; without `#[native]` the calls silently lose
-        // fusion. Decide the cap from the active chain alone, so neither siblings nor
-        // scheduling can move it. The depth cap by itself does not bound a branching
-        // recursion (pins soak-dec14a/08 and soak-dec16a/05), so that case needs a
-        // bound of its own, such as a budget each frame hands down before any fork. Say
-        // in the `#[native]` report that the cap left the call dynamic, and document it
-        // in design/architecture.md, which names only the depth cap. probe:
-        // design/review-2026-12-26/repro/c-ctx-reentry-small.gx and
-        // c-ctx-reentry-total.gx Also reported as (x-recursion-01) with
-        // x-recursion-reentry-cap-loses-state.gx. (c-ctx-01)
-        if depth >= MAX_REENTRY_DEPTH || total >= MAX_REENTRY_TOTAL {
+        if depth >= MAX_REENTRY_DEPTH
+            || (depth >= 2 && second_outermost_prod >= MAX_REENTRY_BUDGET)
+        {
             ResolvingMatch::DepthCap
         } else {
             ResolvingMatch::None
@@ -456,14 +448,16 @@ impl CompileCtx {
         self.resolving_lambdas.lock().push(def, source, r)
     }
 
-    /// Update the cached `ftype` of an active resolving frame after zonking.
+    /// Update the cached `ftype` and call-site `fanout` of an active resolving
+    /// frame after zonking.
     pub(crate) fn update_resolving_ftype(
         &self,
         def: LambdaId,
         instance: LambdaInstanceId,
         ftype: FnType,
+        fanout: usize,
     ) {
-        self.resolving_lambdas.lock().update_ftype(def, instance, ftype)
+        self.resolving_lambdas.lock().update_ftype(def, instance, ftype, fanout)
     }
 
     /// Retire the innermost entry `push_resolving` made for `instance`.
@@ -560,12 +554,52 @@ macro_rules! env_restore_methods {
     };
 }
 
+struct FingerprintCache {
+    entries: IntMap<LambdaId, u64>,
+    cap: usize,
+}
+
+impl Default for FingerprintCache {
+    fn default() -> Self {
+        Self { entries: IntMap::default(), cap: 4096 }
+    }
+}
+
 /// What registration fills and compiling only reads, shared by every
 /// compile task.
 pub(crate) struct Registry {
     pub(crate) lambdawrap: AbstractWrapper<LambdaDef>,
     pub(crate) builtins: AHashMap<&'static str, BuiltinEntry>,
     pub(crate) attributes: AHashMap<&'static str, (AttributeCheckFn, AttributeTargetFn)>,
+    fingerprints: Mutex<FingerprintCache>,
+}
+
+impl Registry {
+    pub(crate) fn get_fingerprint(&self, id: LambdaId) -> Option<u64> {
+        self.fingerprints.lock().entries.get(&id).copied()
+    }
+
+    pub(crate) fn insert_fingerprint(
+        &self,
+        id: LambdaId,
+        fp: u64,
+        live: &TrackedMap<LambdaId, Value>,
+    ) {
+        let mut cache = self.fingerprints.lock();
+        if cache.entries.len() >= cache.cap {
+            cache.entries.retain(|lid, _| live.contains_key(lid));
+            cache.cap = (2 * cache.entries.len()).max(4096);
+        }
+        cache.entries.insert(id, fp);
+    }
+
+    pub(crate) fn forget_fingerprint(&self, id: LambdaId) {
+        self.fingerprints.lock().entries.remove(&id);
+    }
+
+    pub(crate) fn clear_fingerprints(&self) {
+        self.fingerprints.lock().entries.clear();
+    }
 }
 
 /// Everything compiling and typechecking read and write: the builtin
@@ -738,7 +772,10 @@ unsafe impl Sync for FramePtr {}
 /// read-only across forked branches.
 struct ActiveCall {
     parent: Option<FramePtr>,
+    prev_same: Option<FramePtr>,
     site: *const AtomicBool,
+    lambda: LambdaId,
+    dynamic: bool,
     /// Dynamic call edges strictly below root up to and including this frame.
     dyn_count: u32,
 }
@@ -1130,11 +1167,34 @@ impl CompileCtx {
             || self.static_callees.variable(id).iter().any(|&n| self.bind_is_mut(n))
     }
 
+    /// `(written, aliased)` for `id` in one `static_callees` lookup: whether
+    /// `id` or an interface alias is mutable, and whether `id` is joined in an
+    /// interface pair.
+    pub(crate) fn var_written_and_aliased(&self, id: BindId) -> (bool, bool) {
+        let vars = self.static_callees.variable(id);
+        let aliased = vars.len() > 1;
+        let written = vars.iter().any(|&n| self.bind_is_mut(n));
+        (written, aliased)
+    }
+
+    pub(crate) fn get_fingerprint(&self, id: LambdaId) -> Option<u64> {
+        self.registry.get_fingerprint(id)
+    }
+
+    pub(crate) fn insert_fingerprint(&self, id: LambdaId, fp: u64) {
+        self.registry.insert_fingerprint(id, fp, &self.lambda_defs)
+    }
+
+    pub(crate) fn clear_fingerprints(&self) {
+        self.registry.clear_fingerprints()
+    }
+
     /// Join `inner`, a body's binding implementing an interface `val`, with
     /// `outer`, the `val`'s ([`StaticCallees::join`]): from here on they
     /// are one variable, the val's at run time.
     pub(crate) fn join_interface_pair(&mut self, inner: BindId, outer: BindId) {
         self.static_callees.join(inner, outer);
+        self.registry.clear_fingerprints();
         if self.control.in_saved() {
             self.joined_log.push((inner, outer));
         }
@@ -1288,6 +1348,7 @@ impl ExecState {
                     lambdawrap: Abstract::register(id)?,
                     builtins: AHashMap::default(),
                     attributes: AHashMap::default(),
+                    fingerprints: Mutex::new(FingerprintCache::default()),
                 }),
                 control: Arc::new(Control::new()),
                 tags: TrackedSet::default(),
@@ -1609,7 +1670,8 @@ impl<'a> ExecCtx<'a> {
         if named {
             self.rt.store_own(inner)
         }
-        self.static_callees.part(inner, outer)
+        self.static_callees.part(inner, outer);
+        self.cx.registry.clear_fingerprints()
     }
 
     /// `id`, released, leaves the pair [`StaticCallees::keep`] held it in:
@@ -1746,7 +1808,29 @@ impl<'a> ExecCtx<'a> {
         lives.dead_lambdas(|id| {
             self.cx.fusion.forget_def(id);
             self.cx.unresolved_trait_calls.lock().remove(&id);
+            self.cx.registry.forget_fingerprint(id);
         });
+    }
+
+    fn lambda_caller_key(&self, id: LambdaId) -> CallerKey {
+        match self.cx.lambda_defs.get(&id).and_then(|v| v.downcast_ref::<LambdaDef>()) {
+            Some(def) => CallerKey::Source(def.source),
+            None => CallerKey::Lambda(id),
+        }
+    }
+
+    fn lambda_may_be_hof(&self, id: LambdaId) -> bool {
+        let Some(def) =
+            self.cx.lambda_defs.get(&id).and_then(|v| v.downcast_ref::<LambdaDef>())
+        else {
+            return false;
+        };
+        if def.is_collection() || def.calls_param() {
+            return true;
+        }
+        let sig = def.sig();
+        sig.args.iter().any(|a| type_may_hold_fn(&self.cx.env, &a.typ))
+            || sig.vargs.as_ref().is_some_and(|v| type_may_hold_fn(&self.cx.env, v))
     }
 
     /// Run `f` with a lambda invocation recorded on the active call chain.
@@ -1760,50 +1844,66 @@ impl<'a> ExecCtx<'a> {
         let prev_head = self.active_call.0;
         let prev_dyn = prev_head.map_or(0, |p| unsafe { (*p.0).dyn_count });
         let dyn_count = prev_dyn + u32::from(dynamic);
-        // CR claude for claude: [bug/high] This takes a nested use of one higher-order
-        // function for recursion. The test is that the callee's lambda is already
-        // active and some call between is dynamic. A collection's callback call is
-        // dynamic, so every `array::map` below an `array::map` callback is marked, and
-        // `CallSite::sleep` then deletes its callee when its arm is deselected.
-        // `array::map([1], |i| select open { true => array::map([1, 2], |j|
-        // count(clk)), false => [] })` starts its counts over at every wake, in both
-        // engines. The same select outside the outer map keeps them, and so does an
-        // inner `list::map`. A view called through a struct field in a map callback
-        // resets in the node-walk and not in the JIT. Sleep is pause, and nothing here
-        // is a recursion depth. The rule in `recursive_activations.md` ("re-enters a
-        // lambda across at least one non-static call site") has the same fault and
-        // changes with the code. The test must tell a function that reaches itself from
-        // one that is handed another use of itself as an argument. Keying on the
-        // written call site together with its callee is closer, but not enough alone.
-        // With `let wrap = |show, body| panel(show, body)`, a `wrap` nested in a `wrap`
-        // through a function value enters the `panel` site twice with the same callee
-        // and is no recursion, so look at the dynamic call sites, whose callees differ
-        // there. A mutual recursion through a variable that goes one turn deep (`a`
-        // calls `b` calls `a(0)`) repeats no site, yet its depths must still be
-        // deleted: driven by 2, 0, 2 it answers 2, 0, 3 today. Pin both beside the
-        // `rec_*_shrink_*` pins, with a nested map in an arm and a view called through
-        // a field. probe:
-        // design/review-2026-12-26/repro/x-sleep-wake-nested-map-loses-state.gx (also
-        // x-sleep-wake-dynamic-nested-hof.gx for the divergence and
-        // x-sleep-wake-dynamic-nested-panel.gx for a user's function). Also reported as
-        // (x-node-contract-01) with x-node-contract-nested-map-arm-deleted.gx.
-        // (x-sleep-wake-01)
+        let prev_same = self.call_index.get(lambda);
         if dyn_count > 0
-            && let Some(target) = self.call_index.get(lambda)
-            && dyn_count > unsafe { (*target.0).dyn_count }
+            && let Some(target) = prev_same
         {
-            site.store(true, Ordering::Relaxed);
-            let mut cur = prev_head;
-            while let Some(ptr) = cur {
-                if ptr.0 == target.0 {
-                    break;
+            let stop_before = if dynamic {
+                let cur_caller =
+                    prev_head.map(|p| self.lambda_caller_key(unsafe { (*p.0).lambda }));
+                let mut matched = None;
+                let mut anc = Some(target);
+                while let Some(ptr) = anc {
+                    let frame = unsafe { &*ptr.0 };
+                    if frame.dynamic {
+                        let anc_caller = frame
+                            .parent
+                            .map(|p| self.lambda_caller_key(unsafe { (*p.0).lambda }));
+                        if anc_caller == cur_caller {
+                            matched = Some(ptr);
+                            break;
+                        }
+                    }
+                    anc = frame.prev_same;
                 }
-                let frame = unsafe { &*ptr.0 };
-                unsafe { &*frame.site }.store(true, Ordering::Relaxed);
-                cur = frame.parent;
+                if let Some(matched_ptr) = matched {
+                    let matched_frame = unsafe { &*matched_ptr.0 };
+                    Some(matched_frame.prev_same.or(matched_frame.parent))
+                } else if dyn_count > unsafe { (*target.0).dyn_count }
+                    && !self.lambda_may_be_hof(lambda)
+                {
+                    Some(Some(target))
+                } else {
+                    None
+                }
+            } else if dyn_count > unsafe { (*target.0).dyn_count }
+                && !self.lambda_may_be_hof(lambda)
+            {
+                Some(Some(target))
+            } else {
+                None
+            };
+            if let Some(stop_before) = stop_before {
+                site.store(true, Ordering::Relaxed);
+                let mut cur = prev_head;
+                while let Some(ptr) = cur {
+                    if stop_before.is_some_and(|s| ptr.0 == s.0) {
+                        break;
+                    }
+                    let frame = unsafe { &*ptr.0 };
+                    unsafe { &*frame.site }.store(true, Ordering::Relaxed);
+                    cur = frame.parent;
+                }
             }
         }
-        let frame = ActiveCall { parent: prev_head, site: site as *const _, dyn_count };
+        let frame = ActiveCall {
+            parent: prev_head,
+            prev_same,
+            site: site as *const _,
+            lambda,
+            dynamic,
+            dyn_count,
+        };
         let frame_ptr = FramePtr(&frame as *const ActiveCall);
         let prev_in_seg = self.call_index.push(lambda, frame_ptr);
         self.active_call = CallChain(Some(frame_ptr));
@@ -2123,4 +2223,178 @@ impl<'a> ExecCtx<'a> {
         }
     }
     env_restore_methods!();
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallerKey {
+    Source(ExprId),
+    Lambda(LambdaId),
+}
+
+/// Whether values of type `t` may hold a function (directly or inside data).
+fn type_may_hold_fn(env: &Env, t: &Type) -> bool {
+    struct Seen {
+        defs: LPooled<AHashSet<TypeDefId>>,
+        abstracts: LPooled<IntSet<AbstractId>>,
+        active_vars: LPooled<IntSet<usize>>,
+        memo_vars: LPooled<IntMap<usize, bool>>,
+    }
+    fn visit_var_bounds(
+        env: &Env,
+        addr: usize,
+        bounds: &[Type],
+        seen: &mut Seen,
+    ) -> (bool, bool) {
+        if let Some(&res) = seen.memo_vars.get(&addr) {
+            return (res, false);
+        }
+        if !seen.active_vars.insert(addr) {
+            return (true, true);
+        }
+        let mut cyc = false;
+        let mut res = true;
+        for b in bounds {
+            let (h, c) = go(env, b, seen);
+            cyc |= c;
+            if !h {
+                res = false;
+                break;
+            }
+        }
+        seen.active_vars.remove(&addr);
+        if !cyc {
+            seen.memo_vars.insert(addr, res);
+        }
+        (res, cyc)
+    }
+    fn go(env: &Env, t: &Type, seen: &mut Seen) -> (bool, bool) {
+        crate::stack::ensure_sufficient(|| match t {
+            Type::Bottom
+            | Type::Primitive(_)
+            | Type::Bound(
+                Bound::Data
+                | Bound::OneNumber
+                | Bound::Ordered
+                | Bound::JsonData
+                | Bound::TomlData,
+            ) => (false, false),
+            Type::Fn(_)
+            | Type::Any
+            | Type::Hole
+            | Type::Param(_)
+            | Type::Local(_)
+            | Type::Bound(
+                Bound::Function
+                | Bound::Concrete
+                | Bound::Singleton
+                | Bound::NoError
+                | Bound::Discernible,
+            ) => (true, false),
+            Type::Settled(s) => go(env, &s.typ, seen),
+            Type::TVar(tv) => {
+                let addr = tv.cell_addr();
+                if let Some(&res) = seen.memo_vars.get(&addr) {
+                    return (res, false);
+                }
+                if !seen.active_vars.insert(addr) {
+                    return (false, true);
+                }
+                let (res, cyc) = t.with_deref(|inner| match inner {
+                    Some(inner) => go(env, inner, seen),
+                    None => (true, false),
+                });
+                seen.active_vars.remove(&addr);
+                if !cyc {
+                    seen.memo_vars.insert(addr, res);
+                }
+                (res, cyc)
+            }
+            Type::Rigid(r) => visit_var_bounds(env, r.slot_addr(), &r.bounds(), seen),
+            Type::Scheme(s) => visit_var_bounds(env, s.slot_addr(), &s.bounds(), seen),
+            Type::Ref(_) => match t.lookup_ref_probe(env) {
+                Some((id, expanded)) => {
+                    if !seen.defs.insert(id) {
+                        return (false, true);
+                    }
+                    let res = go(env, &expanded, seen);
+                    seen.defs.remove(&id);
+                    res
+                }
+                None => (false, false),
+            },
+            Type::Abstract { id, params } => {
+                let mut cyc = false;
+                for p in params.iter() {
+                    let (h, c) = go(env, p, seen);
+                    cyc |= c;
+                    if h {
+                        return (true, cyc);
+                    }
+                }
+                let Some(rep) = env.abstract_reps.get(id) else {
+                    return (false, cyc);
+                };
+                if !seen.abstracts.insert(*id) {
+                    return (false, true);
+                }
+                let (h, c) = go(env, &rep.rep, seen);
+                seen.abstracts.remove(id);
+                (h, cyc | c)
+            }
+            Type::App(c, a) => match Type::app_filled(c, a) {
+                Some(filled) => go(env, &filled, seen),
+                None => {
+                    let (h0, c0) = go(env, c, seen);
+                    if h0 {
+                        (true, c0)
+                    } else {
+                        let (h1, c1) = go(env, a, seen);
+                        (h1, c0 | c1)
+                    }
+                }
+            },
+            Type::Array(inner)
+            | Type::List(inner)
+            | Type::ByRef(_, inner)
+            | Type::Error(inner) => go(env, inner, seen),
+            Type::Map(m) => {
+                let (h0, c0) = go(env, &m.key, seen);
+                if h0 {
+                    (true, c0)
+                } else {
+                    let (h1, c1) = go(env, &m.value, seen);
+                    (h1, c0 | c1)
+                }
+            }
+            Type::Tuple(ts) | Type::Set(ts) | Type::Variant(_, ts, _) => {
+                let mut cyc = false;
+                for t in ts.iter() {
+                    let (h, c) = go(env, t, seen);
+                    cyc |= c;
+                    if h {
+                        return (true, cyc);
+                    }
+                }
+                (false, cyc)
+            }
+            Type::Struct(fs) => {
+                let mut cyc = false;
+                for (_, t, _) in fs.iter() {
+                    let (h, c) = go(env, t, seen);
+                    cyc |= c;
+                    if h {
+                        return (true, cyc);
+                    }
+                }
+                (false, cyc)
+            }
+        })
+    }
+    let mut seen = Seen {
+        defs: LPooled::take(),
+        abstracts: LPooled::take(),
+        active_vars: LPooled::take(),
+        memo_vars: LPooled::take(),
+    };
+    go(env, t, &mut seen).0
 }

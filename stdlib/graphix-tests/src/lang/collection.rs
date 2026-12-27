@@ -1617,3 +1617,39 @@ run!(
     }"#,
     prints("[i64:1, i64:11, i64:21, i64:31]")
 );
+
+// Shared pure collection runners preserve trait-dispatch MOVED results when a
+// union element, union capture, or union fold init fires (including callbacks
+// kept in the node-walk via `re::is_match`).
+run!(
+    pure_collection_union_dispatch_element_capture_and_init,
+    r#"{
+        trait T { val m: fn(self, s: string) -> i64 };
+        impl T for i64 {
+            let m = |s, k| select re::is_match(#pat: "a", k)$ { true => 1, false => -1 }
+        };
+        impl T for string {
+            let m = |s, k| select re::is_match(#pat: "a", k)$ { true => 2, false => -2 }
+        };
+        let mut i = 0;
+        i <- select i { k if k < 3 => k + 1, _ => never() };
+        let a: Array<[i64, string]> = select i {
+            0 => [1, 1],
+            1 => [1, "b"],
+            2 => ["a", "b"],
+            _ => ["a", 1]
+        };
+        let cap: [i64, string] = select i { 0 | 2 => 1, _ => "b" };
+        let init_u: [i64, string] = select i { 0 | 2 => 1, _ => "b" };
+        let name = "a";
+        let me = array::map(a, |x| T::m(x, name));
+        let fe = array::fold(a, 0, |acc, x| acc * 10 + T::m(x, name));
+        let mc = array::map([0], |_| T::m(cap, name));
+        let fc = array::fold([0], 0, |acc, _| acc * 10 + T::m(cap, name));
+        let fi = array::fold([0], init_u, |acc, _| T::m(acc, name));
+        array::group((i ~ me, i ~ fe, i ~ mc, i ~ fc, i ~ fi), |n, _| n == 4)
+    }"#,
+    prints(
+        "[[[i64:1, i64:1], i64:11, [i64:1], i64:1, i64:1], [[i64:1, i64:2], i64:12, [i64:2], i64:2, i64:2], [[i64:2, i64:2], i64:22, [i64:1], i64:1, i64:1], [[i64:2, i64:1], i64:21, [i64:2], i64:2, i64:2]]"
+    )
+);

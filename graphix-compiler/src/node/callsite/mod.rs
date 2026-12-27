@@ -336,6 +336,7 @@ pub struct CallSite {
     pub(crate) static_target: Option<StaticCallTarget>,
     pub(crate) recursive_edge: AtomicBool,
     pub(crate) runtime_recursive: AtomicBool,
+    pub(super) depth_capped: bool,
     pub(super) flags: BitFlags<CFlag>,
     pub(super) scope: Scope,
     pub(super) top_id: ExprId,
@@ -456,6 +457,7 @@ impl CallSite {
             static_target: None,
             recursive_edge: AtomicBool::new(false),
             runtime_recursive: AtomicBool::new(false),
+            depth_capped: false,
             flags,
             scope,
             top_id,
@@ -967,6 +969,16 @@ impl CallSite {
         // compiled default node.
         let info = match cx.builtin_site(self.spec.id) {
             Some(info) => info.clone(),
+            None if self.callee.apply().is_none() && self.depth_capped => {
+                return Err(fusion::blocker(
+                    &self.spec,
+                    format_compact!(
+                        "emit_clif: call `{}` hit the static re-entry cap and was \
+                         left dynamic, so it dispatches at run time",
+                        self.spec.kind
+                    ),
+                ));
+            }
             None if self.callee.apply().is_none() => {
                 return Err(fusion::blocker(
                     &self.spec,
