@@ -3,6 +3,8 @@
 //! equi-recursive containment (`type R = [i64, Array<R>]` and `type S =
 //! [i64, Array<R>]`) have one key, whatever form each was written in.
 
+#![cfg(test)]
+
 use crate::typ::{DefSlice, FnArgKind, FnArgType, PinnedNodeMap, Type, TypeDefId};
 use ahash::AHashMap;
 use compact_str::format_compact;
@@ -127,36 +129,6 @@ impl Graph {
                             match &members[..] {
                                 [] => self.leaf(b'_', &[]),
                                 [m] => *m,
-                                // CR claude for claude: [bug/high] The members are kept
-                                // as they come, but `Type::merge` has already merged a
-                                // union written with inline structs, tuples or variants
-                                // that differ in one field, and it does not merge the
-                                // same union written with named members. So `Box<[P,
-                                // Q]>` and `Box<[{a: f64, b: bool}, {a: bool, b:
-                                // bool}]>` get different keys, although the check
-                                // assigns each to the other and a type test takes one
-                                // for the other. In both engines two values declared
-                                // `Box<[P, Q]>` with one payload can compare unequal,
-                                // and a map keyed by one does not find the other. An
-                                // inferred type against an annotation with named
-                                // members is enough: `let x = Box(v)` against `let y:
-                                // Box<[Click, Key]> = Box(v)`, where `Click` is ``
-                                // `Ev(i64) `` and `Key` is `` `Ev(string) ``. Merging
-                                // the expanded members here by the same rule fixes
-                                // these cases but is not a canonical form, since merges
-                                // are not confluent (normalize.rs,
-                                // `flatten_set_tracked`): `[{a: i64, b: [i64, string]},
-                                // {a: string, b: i64}]` and `[{a: [i64, string], b:
-                                // i64}, {a: i64, b: string}]` are also assignable each
-                                // way and also compare unequal today. The key needs one
-                                // form for every spelling the check holds equal, chosen
-                                // by what the fields mean and not how they are spelled,
-                                // and it must end on a recursive union. Pin named
-                                // against written, inferred against named, and the two
-                                // merges above. probe:
-                                // design/review-2026-12-26/repro/t-typ-mod-regular-key-unmerged-union.gx
-                                // If the parameters leave the key (D93 in
-                                // cr-discuss.md), this is fixed with it. (t-typ-mod-02)
                                 _ => self.push(Node::Union(members)),
                             }
                         }
@@ -279,21 +251,6 @@ impl Graph {
             }
             Type::Ref(_) => match Self::expand(t) {
                 Some((def, body))
-                    // CR claude for claude: [bug/medium] This guard compares the
-                    // definition alone, so an alias applied to another application of
-                    // itself is not flattened. `Opt<Opt<Opt<i64>>>`, or `Opt<Opt<i64>>`
-                    // inside a union, keeps a nested union, and its key differs from
-                    // the key of `[i64, null]`, though the check holds the two types
-                    // equal. `GxAbstract`'s `Eq`, `Ord` and `Hash` start from this key,
-                    // so in both engines two values of one abstract type compare
-                    // unequal and a map keyed by one does not find the other. A typedef
-                    // is contractive, so a union never reaches itself without a
-                    // constructor between and the walk ends without a guard: drop
-                    // `active`, or key it by definition and arguments as `refs` is.
-                    // probe:
-                    // design/review-2026-12-26/repro/t-typ-mod-regular-key-nested-alias.gx
-                    // If the parameters leave the key (D93 in cr-discuss.md), this is
-                    // fixed with it. (t-typ-mod-01)
                     if !active.contains(&def)
                         && matches!(
                             body,
@@ -354,23 +311,6 @@ struct Sig<'a> {
 
 /// The key of `roots` read as regular trees: equal exactly when each
 /// root is the same regular tree as its counterpart.
-// CR claude for eric: [bug/medium] This key and the check disagree on when two abstract
-// parameters are one type. The check takes them as equal when each holds the other, so
-// `(i64, [Array<i64>, null])` and `Sum = [(i64, Array<i64>), (i64, null)]` are one
-// parameter. The key compares trees and gives the two different keys, so two values of
-// one declared type `Box<Sum>` with equal payloads compare unequal and one misses as a
-// map key for the other, while a select's type test, which follows the check, says both
-// are `Box<Sum>`. No second written `Box` type is needed: with `type Box<'a> =
-// Abstract<'a>`, `let g: Box<Sum> = Box(p); let h: Box<Sum> = Box(q)` over equal p and
-// q of the two forms gives `g == h` false, since each value keeps the form its payload
-// settled the parameter to. A variant with one slot does the same. One rule has to
-// serve both. If the check judges an abstract's parameters by this tree equality, a
-// cell bounded by both forms must also settle to the one asked for, not to the
-// payload's. If the key is made canonical, merging products that differ in one slot is
-// not enough: [(`A, [`C, `D]), (`B, `C)] and [([`A, `B], `C), (`A, `D)] are one type to
-// the check and neither merges. probe:
-// design/review-2026-12-26/repro/x-rerun-1-abstract-param-union-of-products.gx The
-// choice is D93 in cr-discuss.md. (x-rerun-1-02)
 pub(crate) fn key(roots: &[Type]) -> Arc<[u8]> {
     let mut g = Graph::new();
     let roots: SmallVec<[usize; 4]> = roots.iter().map(|t| g.node(t)).collect();

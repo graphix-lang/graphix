@@ -4,6 +4,7 @@
 
 use crate::{
     TypSlice,
+    env::Env,
     typ::{AbstractId, ResolvedRef, Type},
 };
 use anyhow::{Result, anyhow};
@@ -12,6 +13,7 @@ use bytes::{Buf, BufMut};
 use netidx_core::pack::{Pack, PackError};
 use netidx_value::{Abstract, Value, abstract_type::AbstractWrapper};
 use poolshark::local::LPooled;
+use smallvec::SmallVec;
 use std::{
     cell::Cell,
     cmp::Ordering,
@@ -110,37 +112,36 @@ fn hooked<T>(f: impl FnOnce(&ValueHookDispatch) -> Option<T>) -> Option<T> {
     f(unsafe { &*p })
 }
 
-/// Shared regular-tree key and strong typedef owners for a parametric abstract
-/// type's type arguments, keeping referenced `ResolvedRef`s alive past module
+/// Shared strong typedef owners for a parametric abstract type's type
+/// arguments, keeping referenced `ResolvedRef`s alive past module
 /// unload/reload so `Type::is_a` and core-trait dispatch never observe expired
 /// weak refs.
 #[derive(Debug)]
 pub struct ParamsKeyData {
-    key: Arc<[u8]>,
     _defs: Box<[sync::Arc<ResolvedRef>]>,
 }
 
-/// Shared regular-tree parameter key handle for an abstract value.
+/// Shared parameter typedef-owner handle for an abstract value.
 pub type ParamsKey = Arc<ParamsKeyData>;
 
-static EMPTY_PARAMS_KEY: LazyLock<ParamsKey> = LazyLock::new(|| {
-    Arc::new(ParamsKeyData { key: crate::typ::regular::key(&[]), _defs: Box::from([]) })
-});
+static EMPTY_PARAMS_KEY: LazyLock<ParamsKey> =
+    LazyLock::new(|| Arc::new(ParamsKeyData { _defs: Box::from([]) }));
 
-/// Pre-compute a shared regular-tree parameter key and retain strong owners for
-/// all referenced typedef resolutions in `params`.
+/// Retain strong owners for all referenced typedef resolutions in `params`.
 pub fn params_key_for(params: &[Type]) -> ParamsKey {
     if params.is_empty() {
         return EMPTY_PARAMS_KEY.clone();
     }
-    let key = crate::typ::regular::key(params);
     let mut cells = crate::typ::PinnedNodeSet::new();
     let mut defs: LPooled<ahash::AHashMap<usize, sync::Arc<ResolvedRef>>> =
         LPooled::take();
     for p in params {
         p.named_defs(&mut cells, &mut defs);
     }
-    Arc::new(ParamsKeyData { key, _defs: defs.drain().map(|(_, d)| d).collect() })
+    if defs.is_empty() {
+        return EMPTY_PARAMS_KEY.clone();
+    }
+    Arc::new(ParamsKeyData { _defs: defs.drain().map(|(_, d)| d).collect() })
 }
 
 #[derive(Clone)]
@@ -154,16 +155,14 @@ pub struct GxAbstract {
     /// The type's name, for rendering (`Counter(5)`); identity is `id`.
     #[doc(hidden)]
     pub name: ArcStr,
-    /// The type arguments the value was constructed at, so a core-trait
-    /// implementation for one instantiation is told from another's.
+    /// The type arguments the value was constructed at, so type tests and
+    /// core-trait dispatch tell instantiations apart.
     #[doc(hidden)]
     pub params: TypSlice<Type>,
     #[doc(hidden)]
     pub payload: Value,
-    /// `params` read as regular trees ([`crate::typ::regular`]), made at
-    /// the first comparison and shared among values built at one site:
-    /// two instantiations are two values, whatever form each wrote its
-    /// parameters in.
+    /// Strong owners for typedef resolutions referenced by `params`, shared
+    /// among values built at one site.
     params_key: ParamsKey,
 }
 
@@ -184,7 +183,7 @@ impl GxAbstract {
     }
 
     /// Mint a new value with the same abstract type, type arguments, and
-    /// cached regular-tree parameter key around `payload`.
+    /// shared parameter typedef owners around `payload`.
     pub fn with_payload(&self, payload: Value) -> Value {
         WRAPPER.wrap(Self {
             id: self.id,
@@ -205,8 +204,47 @@ impl GxAbstract {
         Type::Abstract { id: self.id, params: self.params.clone() }
     }
 
+    /// Common instantiation type of `self` and `other` for binary core-trait
+    /// dispatch (`Eq`/`Ord`): `Some` when both share `id` and every parameter
+    /// position is mutually contained or lifts past a D50 `bottom_below` `⊥`,
+    /// and `None` when the two instantiations are incompatible.
+    pub fn common_typ(&self, env: &Env, other: &Self) -> Option<Type> {
+        if self.id != other.id || self.params.len() != other.params.len() {
+            return None;
+        }
+        if self.params.is_empty()
+            || self.params.as_ptr() == other.params.as_ptr()
+            || Type::slice_eq_with_defs_in(&self.params, &other.params, env)
+        {
+            return Some(self.typ());
+        }
+        let mut merged: SmallVec<[Type; 4]> = SmallVec::with_capacity(self.params.len());
+        for (i, (pa, pb)) in self.params.iter().zip(other.params.iter()).enumerate() {
+            if pa.eq_with_defs_in(pb, env) {
+                merged.push(pa.clone());
+            } else if Type::abstract_bottom_below(env, &self.id, i, pa) {
+                merged.push(pb.clone());
+            } else if Type::abstract_bottom_below(env, &self.id, i, pb) {
+                merged.push(pa.clone());
+            } else if pa.decided_holds(env, pb).unwrap_or(false)
+                && pb.decided_holds(env, pa).unwrap_or(false)
+            {
+                merged.push(pa.clone());
+            } else {
+                return None;
+            }
+        }
+        Some(Type::Abstract { id: self.id, params: TypSlice::from_iter(merged) })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shares_params_key(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.params_key, &other.params_key)
+    }
+
+    #[doc(hidden)]
     pub fn params_key(&self) -> &[u8] {
-        &self.params_key.key
+        &[]
     }
 }
 
@@ -452,30 +490,7 @@ impl Drop for GxAbstract {
 
 impl PartialEq for GxAbstract {
     fn eq(&self, other: &Self) -> bool {
-        // CR claude for eric: [bug/high] A value built where nothing decides its
-        // parameter (`Opt(`None)`, `Stack([])`, a record whose `['a, null]` field is
-        // null) carries the key of ⊥, and by D50 the check and the type test both take
-        // it for an `Opt<i64>`. Here, in `cmp` and in `hash` the parameters are
-        // compared before the payload and before any `Eq` or `Ord` implementation. So
-        // with `let one: Opt<i64> = Opt(`None)`, `one == Opt(`None)` is false, even
-        // under an `Eq` that always answers true; in a stack module `pop(push(empty(),
-        // 1)) == empty()` is false; `array::dedup` keeps both, a map keyed by one
-        // misses the other, and `array::sort` over an unannotated `Array<Job<string>>`
-        // with an `Ord` on `pri` gives [3, 5, 1]. Both engines agree. You ruled that
-        // the parameters are compared, and on 11-19 that a construction left at ⊥ is
-        // unequal to a decided one ("fine as is; annotate to decide it", pinned by
-        // `block_types::abstract_parameters_an_annotation_decides_compare`), but that
-        // question was about a phantom parameter under `Any`, and its note said only a
-        // parameter the payload does not use can be left open, which these cases show
-        // is not so. ⊥ is below every instance and equality must be transitive, so the
-        // consistent rule is to leave the parameters out of all three and let the
-        // payload or the implementation decide (then `Box<i64>(1)` equals `Box<[i64,
-        // null]>(1)` again, and those pins change); the other way is to stop a value at
-        // ⊥ from standing for a decided instance. book/src/modules/interfaces.md
-        // already says same tag and equal payloads. probe:
-        // design/review-2026-12-26/repro/t-rep-bottom-param-unequal.gx The choice is
-        // D93 in cr-discuss.md. (t-rep-01)
-        if self.id != other.id || self.params_key() != other.params_key() {
+        if self.id != other.id {
             return false;
         }
         if let Some(b) = hooked(|h| (h.eq)(h.state, self, other)) {
@@ -499,10 +514,6 @@ impl Ord for GxAbstract {
             Ordering::Equal => {}
             o => return o,
         }
-        match self.params_key().cmp(other.params_key()) {
-            Ordering::Equal => {}
-            o => return o,
-        }
         if let Some(o) = hooked(|h| (h.cmp)(h.state, self, other)) {
             return o;
         }
@@ -510,14 +521,12 @@ impl Ord for GxAbstract {
     }
 }
 
-/// Where an `Eq` implementation may decide equality the id, the
-/// parameters and what its `hash` returns are hashed, since no hash of
-/// the payload can agree with it; elsewhere equality is the payload's,
-/// and so is the hash.
+/// Where an `Eq` implementation may decide equality the id and what its
+/// `hash` returns are hashed, since no hash of the payload can agree with
+/// it; elsewhere equality is the payload's, and so is the hash.
 impl Hash for GxAbstract {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.id.hash(state);
-        self.params_key().hash(state);
         match hooked(|h| (h.eq_applies)(h.state, self).then(|| (h.hash)(h.state, self))) {
             None => crate::stack::ensure_sufficient(|| self.payload.hash(state)),
             Some(part) => crate::stack::ensure_sufficient(|| part.hash(state)),

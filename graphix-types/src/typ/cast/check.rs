@@ -962,4 +962,13 @@ impl Type {
     ) -> Value {
         map_refs(env, &mut LPooled::take(), self, v, f)
     }
+
+    pub(crate) fn abstract_bottom_below(
+        env: &Env,
+        id: &AbstractId,
+        i: usize,
+        x: &Type,
+    ) -> bool {
+        crate::typ::bounds::bottom_below(env, id, i, x)
+    }
 }

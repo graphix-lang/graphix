@@ -233,6 +233,10 @@ struct CastCx {
     /// Each reference's expansion, by definition and params allocation,
     /// with the params held so the allocation stays theirs.
     expanded: LPooled<AHashMap<(super::TypeDefId, usize), (TypSlice<Type>, Type)>>,
+    /// Cached `ParamsKey` (and strong `ResolvedRef` owners) per abstract
+    /// params allocation, holding the slice so its address stays theirs.
+    params_keys:
+        LPooled<AHashMap<(usize, usize), (TypSlice<Type>, abstract_value::ParamsKey)>>,
     /// Each union's reading of a value inside another union's, by the
     /// union's members, the value's address and `holds`, with the union
     /// held so the members stay its: a union tries several members over
@@ -386,6 +390,7 @@ impl CastCx {
         CastCx {
             hist: LPooled::take(),
             expanded: LPooled::take(),
+            params_keys: LPooled::take(),
             read: LPooled::take(),
             own_class: LPooled::take(),
             own_class_active: LPooled::take(),
@@ -401,6 +406,26 @@ impl CastCx {
             check_keys,
             unnamed,
         }
+    }
+
+    fn params_key(
+        &mut self,
+        env: &Env,
+        params: &TypSlice<Type>,
+    ) -> abstract_value::ParamsKey {
+        if params.is_empty() {
+            return abstract_value::params_key_for(&[]);
+        }
+        let key = (params.as_ptr().addr(), params.len());
+        if let Some((_, pk)) = self.params_keys.get(&key) {
+            return pk.clone();
+        }
+        for p in params.iter() {
+            p.seed_refs(env);
+        }
+        let pk = abstract_value::params_key_for(params);
+        self.params_keys.insert(key, (params.clone(), pk.clone()));
+        pk
     }
 
     /// The scalar the text `v` parses as ([`parsed_scalar`]), parsed once
@@ -1219,27 +1244,13 @@ impl Type {
             if !wrapped && let Some(g) = abstract_value::get(v) {
                 return self.cast_out_abstract(env, cx, g, v);
             }
-            let wrap = |payload: Option<Value>, data: &Value| {
-                for p in params.iter() {
-                    p.seed_refs(env);
-                }
-                // CR claude for claude: [perf/medium] `wrap` runs once per value cast:
-                // it seeds every parameter's refs and `GxAbstract::new` computes
-                // `params_key_for`, so both walk the whole parameter type for each
-                // value, and each value keeps its own copy of the key. In a debug
-                // build, casting an `Array<i64>` to `Array<Id<User>>` costs about 7.5
-                // us a value where `User` has 5 fields and 220 us where it has 30,
-                // against 0.5 us with no parameter and 0.1 us through the constructor,
-                // which makes the key once a site; 50,000 values of the 30-field one
-                // hold about 50 MB more than the constructor's. Keep the key in
-                // `CastCx` by the params allocation, holding the params as `expanded`
-                // does so the address stays theirs, seed the refs when it is made, and
-                // mint with `wrap_with_key`. probe:
-                // design/review-2026-12-26/repro/t-rep-cast-params-key.py (t-rep-03)
-                Ok(Some(abstract_value::wrap(
+            let wrap = |cx: &mut CastCx, payload: Option<Value>, data: &Value| {
+                let params_key = cx.params_key(env, params);
+                Ok(Some(abstract_value::wrap_with_key(
                     *id,
                     rep.name.clone(),
                     params.clone(),
+                    params_key,
                     payload.unwrap_or_else(|| data.clone()),
                 )))
             };
@@ -1248,7 +1259,7 @@ impl Type {
                 let prev = mem::replace(&mut cx.transparent, true);
                 let payload = inner().cast_int(env, cx, None, v);
                 cx.transparent = prev;
-                return wrap(payload?, v);
+                return wrap(cx, payload?, v);
             }
             let v = match wrapped {
                 false => match rep::abstract_data(v) {
@@ -1309,7 +1320,7 @@ impl Type {
                     } else {
                         inner().cast_int(env, cx, None, v)
                     };
-                    wrap(cast_res?, v)
+                    wrap(cx, cast_res?, v)
                 }
             }
         })

@@ -128,3 +128,138 @@ fn depth_guards_restore_on_caught_panic() {
     assert_eq!(DECODE_DEPTH.with(Cell::get), 0);
     nested(&DECODE_DEPTH, || Ok(())).expect("decode depth after caught panics");
 }
+
+#[test]
+fn eq_ord_hash_ignore_params() {
+    use netidx_value::Typ;
+
+    let id = AbstractId::of(&crate::expr::ModPath::from(["m"]), "Opt");
+    let make = |p: Type, payload: Value| {
+        GxAbstract::new(id, arcstr::literal!("Opt"), TypSlice::from_iter([p]), payload)
+    };
+    let bot = make(Type::Bottom, Value::I64(7));
+    let int = make(Type::Primitive(Typ::I64.into()), Value::I64(7));
+    let str_t = make(Type::Primitive(Typ::String.into()), Value::I64(7));
+    let other_payload = make(Type::Primitive(Typ::I64.into()), Value::I64(8));
+
+    assert_eq!(bot, int);
+    assert_eq!(int, str_t);
+    assert_eq!(bot.cmp(&int), Ordering::Equal);
+    assert_eq!(int.cmp(&str_t), Ordering::Equal);
+    assert_eq!(hash_of(&bot), hash_of(&int));
+    assert_eq!(hash_of(&int), hash_of(&str_t));
+
+    assert_ne!(bot, other_payload);
+    assert_eq!(bot.cmp(&other_payload), Ordering::Less);
+}
+
+#[test]
+fn common_typ_joins_d50_bottom_and_rejects_incompatible_params() {
+    use crate::{
+        SourcePosition,
+        env::Env,
+        expr::{ModPath, Origin, Source, TypeDefBody, parser::parse_type},
+    };
+
+    let mut env = Env::default();
+    let scope = ModPath::root();
+    let ori = Arc::new(Origin::new(None, Source::Unspecified, ArcStr::new()));
+    let pos = SourcePosition { line: 1, column: 1 };
+    let mut def = |name: &str, params: &[&str], body: TypeDefBody| {
+        let ps: Arc<[(ArcStr, Option<Type>)]> =
+            params.iter().map(|&p| (ArcStr::from(p), None)).collect();
+        env.deftype(&scope, name, ps, &body, true, None, pos, pos, ori.clone()).unwrap();
+    };
+    def("K", &[], TypeDefBody::Alias(parse_type("i64").unwrap()));
+    def(
+        "Opt",
+        &["a"],
+        TypeDefBody::Abstract(Some(parse_type("[`None, `Some('a)]").unwrap())),
+    );
+    def(
+        "Pair",
+        &["a", "b"],
+        TypeDefBody::Abstract(Some(parse_type("(Array<'a>, Array<'b>)").unwrap())),
+    );
+    def(
+        "Sink",
+        &["a"],
+        TypeDefBody::Abstract(Some(parse_type("fn('a) -> i64").unwrap())),
+    );
+
+    let parse = |s: &str| parse_type(s).unwrap();
+    let mk = |name: &str, params: Vec<Type>| {
+        let id = AbstractId::of(&scope, name);
+        GxAbstract::new(id, ArcStr::from(name), TypSlice::from_iter(params), Value::Null)
+    };
+
+    let opt_bot = mk("Opt", vec![Type::Bottom]);
+    let opt_i64 = mk("Opt", vec![parse("i64")]);
+    let opt_k = mk("Opt", vec![parse("K")]);
+    let opt_str = mk("Opt", vec![parse("string")]);
+    let opt_union = mk("Opt", vec![parse("[i64, null]")]);
+
+    assert_eq!(opt_bot.common_typ(&env, &opt_i64), Some(opt_i64.typ()));
+    assert_eq!(opt_i64.common_typ(&env, &opt_bot), Some(opt_i64.typ()));
+    assert!(opt_i64.common_typ(&env, &opt_k).is_some());
+    assert!(opt_k.common_typ(&env, &opt_i64).is_some());
+    assert_eq!(opt_i64.common_typ(&env, &opt_str), None);
+    assert_eq!(opt_i64.common_typ(&env, &opt_union), None);
+
+    let pair_a = mk("Pair", vec![Type::Bottom, parse("i64")]);
+    let pair_b = mk("Pair", vec![parse("string"), Type::Bottom]);
+    let pair_joined = Type::Abstract {
+        id: AbstractId::of(&scope, "Pair"),
+        params: TypSlice::from_iter([parse("string"), parse("i64")]),
+    };
+    assert_eq!(pair_a.common_typ(&env, &pair_b), Some(pair_joined.clone()));
+    assert_eq!(pair_b.common_typ(&env, &pair_a), Some(pair_joined));
+
+    let sink_bot = mk("Sink", vec![Type::Bottom]);
+    let sink_i64 = mk("Sink", vec![parse("i64")]);
+    assert_eq!(sink_bot.common_typ(&env, &sink_i64), None);
+    assert_eq!(sink_i64.common_typ(&env, &sink_bot), None);
+
+    let plain_a = mk("Plain", vec![]);
+    let plain_b = mk("Plain", vec![]);
+    assert_eq!(plain_a.common_typ(&env, &plain_b), Some(plain_a.typ()));
+    assert_eq!(plain_a.common_typ(&env, &opt_i64), None);
+
+    // Primitive-only params share EMPTY_PARAMS_KEY with no extra allocation.
+    assert!(opt_i64.shares_params_key(&opt_str));
+    assert!(opt_i64.shares_params_key(&plain_a));
+
+    // Same lexical (scope, name) across a reload with different TypeDefId bodies
+    // must not match as identical in common_typ.
+    let make_reloaded = |body: &str| {
+        let mut e = env.clone();
+        let m_scope = ModPath::from(["dyn_mod"]);
+        e.deftype(
+            &m_scope,
+            "T",
+            Arc::from_iter([]),
+            &TypeDefBody::Alias(parse(body)),
+            true,
+            None,
+            pos,
+            pos,
+            ori.clone(),
+        )
+        .unwrap();
+        let tr = crate::typ::TypeRef::new(
+            m_scope,
+            ModPath::from(["T"]),
+            TypSlice::from_iter([]),
+            None,
+            None,
+        );
+        assert!(tr.resolve_in(&e).is_some());
+        mk("Opt", vec![Type::Ref(crate::TypArc::new(tr))])
+    };
+    let reload_i64 = make_reloaded("i64");
+    let reload_i64_b = make_reloaded("i64");
+    let reload_str = make_reloaded("string");
+    assert_eq!(reload_i64.common_typ(&env, &reload_str), None);
+    assert_eq!(reload_str.common_typ(&env, &reload_i64), None);
+    assert!(reload_i64.common_typ(&env, &reload_i64_b).is_some());
+}

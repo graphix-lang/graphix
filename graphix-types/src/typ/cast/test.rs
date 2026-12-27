@@ -889,3 +889,75 @@ fn ref_over_any_covers_aliases_prim_containers_tvars_and_rust_abstracts() {
     ));
     assert!(parsed(&env, "(&mut i64, i64)").ref_over_any(&env, &rigid));
 }
+
+#[test]
+fn cast_abstract_caches_params_key_per_cast() {
+    use crate::{
+        SourcePosition,
+        abstract_value::{self, CastHook, ValueHookDispatch, with_value_hooks},
+        expr::{Origin, Source, TypeDefBody},
+    };
+    use arcstr::ArcStr;
+    use netidx_value::ValArray;
+    use std::{fmt::Write, ptr};
+
+    let mut fields = String::from("{");
+    for i in 0..30 {
+        if i > 0 {
+            fields.push_str(", ");
+        }
+        let _ = write!(
+            &mut fields,
+            "f{i}: [string, null, Array<{{a{i}: i64, b{i}: string}}>]"
+        );
+    }
+    fields.push('}');
+    let (mut env, _) = typed(&[("Row", fields.as_str())], "null");
+    let scope = ModPath::root();
+    let ori = Arc::new(Origin::new(None, Source::Unspecified, ArcStr::new()));
+    let pos = SourcePosition { line: 1, column: 1 };
+    env.deftype(
+        &scope,
+        "Id",
+        Arc::from_iter([(literal!("a"), None)]),
+        &TypeDefBody::Abstract(Some(parse_type("i64").unwrap())),
+        true,
+        None,
+        pos,
+        pos,
+        ori,
+    )
+    .unwrap();
+    let id = AbstractId::of(&scope, "Id");
+    let arr_id_row = Type::Array(TypArc::new(Type::Abstract {
+        id,
+        params: TypSlice::from_iter([parsed(&env, "Row")]),
+    }));
+    let hooks = ValueHookDispatch {
+        state: ptr::null_mut(),
+        eq: |_, _, _| None,
+        eq_applies: |_, _| false,
+        hash: |_, _| None,
+        cmp: |_, _, _| None,
+        cmp_applies: |_, _| false,
+        fmt: |_, _| None,
+        to_value: |_, _| Some(CastHook::Representation),
+        from_value: |_, _, _| Some(CastHook::Representation),
+        read_as_rep: |_, _| true,
+    };
+    let input = Value::Array(ValArray::from_iter((0..2000i64).map(Value::I64)));
+    let out = with_value_hooks(&hooks, || {
+        arr_id_row
+            .cast_with(&env, None, input, CastInput::Data, false, Unnamed::Dropped)
+            .unwrap()
+    });
+    let Value::Array(elems) = out else { panic!("expected array") };
+    assert_eq!(elems.len(), 2000);
+    let first = abstract_value::get(&elems[0]).unwrap();
+    let last = abstract_value::get(&elems[1999]).unwrap();
+    assert!(first.shares_params_key(last));
+    assert_eq!(first.id, id);
+    assert_eq!(last.id, id);
+    assert_eq!(first.payload, Value::I64(0));
+    assert_eq!(last.payload, Value::I64(1999));
+}

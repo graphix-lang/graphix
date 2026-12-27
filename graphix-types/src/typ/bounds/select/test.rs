@@ -1373,6 +1373,157 @@ fn narrow_preserves_byref_abstract_and_fn_under_false_test() {
 }
 
 #[test]
+fn narrow_abstract_honors_bottom_below_and_emptiness() {
+    use crate::{
+        SourcePosition,
+        env::Env,
+        expr::{ModPath, Origin, Source, TypeDefBody, parser::parse_type},
+        typ::{AbstractId, TypeRef},
+    };
+    use triomphe::Arc;
+
+    let mut env = Env::default();
+    let scope = ModPath::root();
+    let ori = Arc::new(Origin::new(None, Source::Unspecified, ArcStr::new()));
+    let pos = SourcePosition { line: 1, column: 1 };
+    let mut def_abs = |name: &str, params: &[&str], rep: &str| -> AbstractId {
+        let ps: Arc<[(ArcStr, Option<Type>)]> =
+            params.iter().map(|&p| (ArcStr::from(p), None)).collect();
+        env.deftype(
+            &scope,
+            name,
+            ps,
+            &TypeDefBody::Abstract(Some(parse_type(rep).unwrap())),
+            true,
+            None,
+            pos,
+            pos,
+            ori.clone(),
+        )
+        .unwrap();
+        AbstractId::of(&scope, name)
+    };
+    let stack = def_abs("Stack", &["a"], "Array<'a>");
+    let boxed = def_abs("Box", &["a"], "'a");
+    let opt_sink = def_abs("OptSink", &["a"], "[null, fn('a) -> i64]");
+    let pair = def_abs("Pair", &["a", "b"], "(Array<'a>, 'b)");
+
+    let s = Solving::default();
+    let abs = |id, ps: Vec<Type>| Type::Abstract { id, params: TypSlice::from_iter(ps) };
+    let i64_t = parsed(&env, "i64");
+    let str_t = parsed(&env, "string");
+
+    // Read-only param with non-empty Abstract<_> preserves Stack<_> under written test.
+    let stack_both = s.both(
+        &env,
+        true,
+        &abs(stack, vec![str_t.clone()]),
+        &abs(stack, vec![i64_t.clone()]),
+    );
+    assert_eq!(stack_both, abs(stack, vec![Type::Bottom]));
+
+    // Abstract<'a> at Bottom is empty, so Box<string> tested as Box<i64> is Bottom.
+    let box_both = s.both(
+        &env,
+        true,
+        &abs(boxed, vec![str_t.clone()]),
+        &abs(boxed, vec![i64_t.clone()]),
+    );
+    assert_eq!(box_both, Type::Bottom);
+
+    // Non-read-only param fails bottom_below even though OptSink<_> is non-empty.
+    let sink_both = s.both(
+        &env,
+        true,
+        &abs(opt_sink, vec![str_t.clone()]),
+        &abs(opt_sink, vec![i64_t.clone()]),
+    );
+    assert_eq!(sink_both, Type::Bottom);
+
+    // Multi-param abstract keeps equal slots and bottoms differing read-only slots.
+    let pair_both = s.both(
+        &env,
+        true,
+        &abs(pair, vec![str_t.clone(), i64_t.clone()]),
+        &abs(pair, vec![i64_t.clone(), i64_t.clone()]),
+    );
+    assert_eq!(pair_both, abs(pair, vec![Type::Bottom, i64_t.clone()]));
+
+    // Type::App vs Abstract honors D50 in both operand orders.
+    let sealed_name = ArcStr::from("SealedC");
+    let _ = env
+        .deftrait(
+            &scope,
+            &sealed_name,
+            &[],
+            true,
+            std::iter::empty(),
+            None,
+            pos,
+            ori.clone(),
+        )
+        .unwrap();
+    let sealed_ref = Type::Ref(TypArc::new(TypeRef::new(
+        scope.clone(),
+        ModPath::from(["SealedC"]),
+        TypSlice::from_iter([]),
+        None,
+        None,
+    )));
+    let ctor_rigid = Type::Rigid(RigidRef::single(
+        ArcStr::from("c"),
+        [sealed_ref],
+        [],
+        Level::Def { depth: 1, owner: LambdaId::new() },
+        true,
+        0,
+    ));
+    let app_str = Type::App(TypArc::new(ctor_rigid.clone()), TypArc::new(str_t.clone()));
+    let app_i64 = Type::App(TypArc::new(ctor_rigid.clone()), TypArc::new(i64_t.clone()));
+    let app_bot = Type::App(TypArc::new(ctor_rigid.clone()), TypArc::new(Type::Bottom));
+    let app_union = Type::App(
+        TypArc::new(ctor_rigid.clone()),
+        TypArc::new(parsed(&env, "[i64, string]")),
+    );
+    let app_arr_str =
+        Type::App(TypArc::new(ctor_rigid), TypArc::new(parsed(&env, "Array<string>")));
+
+    assert_eq!(
+        s.both(&env, true, &app_str, &abs(stack, vec![i64_t.clone()])),
+        abs(stack, vec![Type::Bottom])
+    );
+    assert_eq!(
+        s.both(&env, true, &abs(stack, vec![str_t.clone()]), &app_i64),
+        abs(stack, vec![Type::Bottom])
+    );
+    assert_eq!(
+        s.both(&env, true, &app_str, &abs(boxed, vec![i64_t.clone()])),
+        Type::Bottom
+    );
+    assert_eq!(s.both(&env, true, &abs(boxed, vec![str_t]), &app_i64), Type::Bottom);
+
+    // Invariant abstract parameters under Type::App must not narrow covariantly.
+    assert_eq!(
+        s.both(&env, true, &app_i64, &abs(stack, vec![parsed(&env, "[i64, null]")])),
+        abs(stack, vec![Type::Bottom])
+    );
+    assert_eq!(
+        s.both(&env, true, &app_union, &abs(boxed, vec![parsed(&env, "[i64, bool]")])),
+        Type::Bottom
+    );
+    assert_eq!(
+        s.both(
+            &env,
+            true,
+            &app_arr_str,
+            &abs(opt_sink, vec![parsed(&env, "Array<i64>")])
+        ),
+        Type::Bottom
+    );
+    assert_eq!(s.both(&env, true, &app_bot, &abs(boxed, vec![i64_t])), Type::Bottom);
+}
+
+#[test]
 fn product_preserves_array_lengths_and_abstract_payload_rem() {
     use crate::{expr::ModPath, typ::AbstractId};
     use std::sync::OnceLock;

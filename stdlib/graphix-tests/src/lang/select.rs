@@ -14642,3 +14642,78 @@ run!(
     i64s(&[0, 1, 2, 2, 3]);
     FuseExpect::Jit
 );
+
+run!(
+    abstract_bottom_test_preserves_matching_bottom_sibling_refused,
+    r#"{
+    type Stack<'a> = Abstract<Array<'a>>;
+    let empty: Stack<_> = Stack([]);
+    let f = |j: [(Stack<string>, i64), (Stack<i64>, fn(i64) -> i64)]| select j {
+        (Stack<i64>, _) as (_, g) => g(1),
+        (Stack<string>, _) as (_, n) => n
+    };
+    f((empty, 5))
+}"#,
+    refused("i64 is not a function");
+    FuseExpect::None
+);
+
+run!(
+    abstract_bottom_test_tuple_sibling_refused,
+    r#"{
+    type Stack<'a> = Abstract<Array<'a>>;
+    let empty: Stack<_> = Stack([]);
+    let f = |j: [(Stack<string>, i64), (Stack<i64>, (i64, i64))]| select j {
+        (Stack<i64>, _) as (_, g) => g.0 + g.1,
+        (Stack<string>, _) as (_, n) => n
+    };
+    f((empty, 5))
+}"#,
+    refused("i64 has no element 0");
+    FuseExpect::None
+);
+
+run!(
+    abstract_bottom_test_empty_and_non_readonly_stay_disjoint,
+    r#"{
+    type Box<'a> = Abstract<'a>;
+    type OptSink<'a> = Abstract<[null, fn('a) -> i64]>;
+    let fb = |j: [(Box<string>, i64), (Box<i64>, fn(i64) -> i64)]| select j {
+        (Box<i64>, _) as (_, g) => g(1),
+        (Box<string>, _) as (_, n) => n
+    };
+    let fs = |j: [(OptSink<string>, i64), (OptSink<i64>, fn(i64) -> i64)]| select j {
+        (OptSink<i64>, _) as (_, g) => g(1),
+        (OptSink<string>, _) as (_, n) => n
+    };
+    let s: OptSink<string> = OptSink(null);
+    (fb((Box("a"), 5)), fb((Box(1), |x| x + 10)), fs((s, 7)))
+}"#,
+    prints("[i64:5, i64:11, i64:7]");
+    FuseExpect::Jit
+);
+
+run!(
+    abstract_bottom_test_via_sealed_ctor_app_refused,
+    refused("i64 is not a function"),
+    "/test.gx" => r#"
+mod m;
+let empty: m::Stack<_> = m::empty();
+let f = 'c: m::Bag |j: [('c<string>, i64), (m::Stack<i64>, fn(i64) -> i64)]| select j {
+    (m::Stack<i64>, _) as (_, g) => g(1),
+    _ => 0
+};
+let result = f((empty, 5))
+"#,
+    "/test/m.gxi" => r#"
+#[sealed]
+trait Bag { val len: fn(self<'a>) -> i64 };
+type Stack<'a> = Abstract<Array<'a>>;
+impl Bag for Stack<'_>;
+val empty: fn() -> Stack<_>
+"#,
+    "/test/m.gx" => r#"
+impl Bag for Stack<'_> { let len = |s| array::len(s.0) };
+let empty = || Stack([])
+"#
+);
