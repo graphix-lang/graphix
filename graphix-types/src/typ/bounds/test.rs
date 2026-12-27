@@ -2091,3 +2091,474 @@ fn trying_rolls_back_related_cache_after_mid_attempt_epoch_reset() {
         s.related_keep.clear();
     });
 }
+
+#[test]
+fn negative_cells_respects_typedef_alias_variance() {
+    use super::generalize::negative_cells;
+    use smallvec::SmallVec;
+    crate::typ::bounds::scoped(|| {
+        let (env, _) = typed(
+            &[
+                ("Opt<'a>", "['a, null]"),
+                ("Opt2<'a>", "Opt<'a>"),
+                ("Page<'a>", "{items: Array<'a>, next: [string, null]}"),
+                ("Wrap<'a>", "Page<Opt2<'a>>"),
+                ("Sink<'a>", "fn(x: 'a) -> i64"),
+                ("DoubleSink<'a>", "Sink<Sink<'a>>"),
+                ("Cell<'a>", "&mut 'a"),
+                ("Loop<'a>", "[`Done, `Next(Loop<'a>)]"),
+                ("RList<'a>", "[`Cons('a, RList<'a>), `Nil]"),
+                ("Flip<'a>", "fn(x: Flip<'a>) -> 'a"),
+            ],
+            "null",
+        );
+        env.seed_typedef_refs();
+
+        let neg_addrs = |ty_str: &str, positive: bool| -> Vec<usize> {
+            let (a, ta) = var("a");
+            let ty = over(&env, ty_str, &[("a", &ta)]);
+            ty.seed_refs(&env);
+            let mut out: SmallVec<[TVar; 8]> = SmallVec::new();
+            negative_cells(&ty, positive, &mut out);
+            out.into_iter().filter(|v| v.same_cell(&a)).map(|v| v.cell_addr()).collect()
+        };
+
+        // Covariant aliases: negative only when the outer position is negative.
+        for ty in
+            ["Opt<'a>", "Opt2<'a>", "Page<'a>", "Wrap<'a>", "DoubleSink<'a>", "RList<'a>"]
+        {
+            assert!(
+                neg_addrs(ty, true).is_empty(),
+                "{ty} at positive polarity must not mark 'a negative"
+            );
+            assert!(
+                !neg_addrs(ty, false).is_empty(),
+                "{ty} at negative polarity must mark 'a negative"
+            );
+        }
+
+        // Contravariant alias: negative when outer position is positive, positive when negative.
+        assert!(!neg_addrs("Sink<'a>", true).is_empty());
+        assert!(neg_addrs("Sink<'a>", false).is_empty());
+
+        // Invariant aliases: negative in both polarities.
+        for ty in ["Cell<'a>", "Flip<'a>"] {
+            assert!(!neg_addrs(ty, true).is_empty(), "{ty} must be invariant (+)");
+            assert!(!neg_addrs(ty, false).is_empty(), "{ty} must be invariant (-)");
+        }
+
+        // Unused parameter alias: never negative in either polarity.
+        assert!(neg_addrs("Loop<'a>", true).is_empty());
+        assert!(neg_addrs("Loop<'a>", false).is_empty());
+    });
+}
+
+#[test]
+fn contract_passthrough_keeps_doubling_helpers_constant_across_shapes() {
+    use super::select::{Arm, Pat};
+    crate::typ::bounds::scoped(|| {
+        let (env, _) = typed(&[], "null");
+        let num = Type::Primitive(netidx_value::Typ::number());
+        let single = Type::Bound(Bound::Singleton);
+        let disc = Type::Bound(Bound::Discernible);
+        let ord = Type::Bound(Bound::Ordered);
+        let bool_t = parsed(&env, "bool");
+        let i64_t = parsed(&env, "i64");
+
+        // 1. Two-argument swapped comparison: f_i(x, y) = f_{i-1}(x, y) || f_{i-1}(y, x)
+        {
+            let mut s = Solving::default();
+            let m0 = s.mark();
+            let (_x0, tx0) = var_at("_x0", 1);
+            let (_y0, ty0) = var_at("_y0", 1);
+            let (cx0, tcx0) = var_at("_cx0", 1);
+            let (cy0, tcy0) = var_at("_cy0", 1);
+            s.constrain(&env, &tx0, &tcx0).unwrap();
+            s.constrain(&env, &ty0, &tcy0).unwrap();
+            s.declare(&cx0, disc.clone());
+            s.declare(&cy0, disc.clone());
+            s.compare(tcx0, tcy0, true);
+            let f0 = over(&env, "fn(x: 'a, y: 'b) -> bool", &[("a", &tx0), ("b", &ty0)]);
+            s.generalize(&env, &f0, 0, m0).unwrap();
+
+            let mut prev = crate::typ::SchemeGraph::seal(&f0).typ;
+            for i in 1..=20 {
+                let mi = s.mark();
+                let (xi, txi) = var_at(&format!("_x{i}"), 1);
+                let (_yi, tyi) = var_at(&format!("_y{i}"), 1);
+                for (a_arg, b_arg) in [(&txi, &tyi), (&tyi, &txi)] {
+                    let inst = s.instantiate(&prev, 0, xi.level());
+                    let Type::Fn(ft) = &inst else { panic!("expected fn") };
+                    s.constrain(&env, a_arg, &ft.args[0].typ).unwrap();
+                    s.constrain(&env, b_arg, &ft.args[1].typ).unwrap();
+                    s.constrain(&env, &ft.rtype, &bool_t).unwrap();
+                }
+                let fi =
+                    over(&env, "fn(x: 'a, y: 'b) -> bool", &[("a", &txi), ("b", &tyi)]);
+                s.generalize(&env, &fi, 0, mi).unwrap();
+                let sealed = crate::typ::SchemeGraph::seal(&fi);
+                assert!(
+                    sealed.map.len() <= 3,
+                    "swapped cmp f{i} should keep <= 3 slots, got {}",
+                    sealed.map.len()
+                );
+                prev = sealed.typ;
+            }
+            let inst = s.instantiate(&prev, 0, Level::TOP);
+            s.constrain(&env, &inst, &parsed(&env, "fn(x: i64, y: i64) -> bool"))
+                .unwrap();
+            s.finish(&env).unwrap();
+        }
+
+        // 2. Struct field access: f0(s) = s.a; f_i(s) = f_{i-1}(s) + f_{i-1}(s)
+        {
+            let mut s = Solving::default();
+            let m0 = s.mark();
+            let (_s0, ts0) = var_at("_s0", 1);
+            let (_f0r, tf0r) = var_at("_f0", 1);
+            s.watch(
+                &env,
+                &ts0,
+                Use::Field { field: ArcStr::from("a"), out: tf0r.clone(), write: false },
+            )
+            .unwrap();
+            let f0 = over(&env, "fn(s: 'a) -> 'b", &[("a", &ts0), ("b", &tf0r)]);
+            s.generalize(&env, &f0, 0, m0).unwrap();
+
+            let mut prev = crate::typ::SchemeGraph::seal(&f0).typ;
+            for i in 1..=20 {
+                let mi = s.mark();
+                let (si, tsi) = var_at(&format!("_s{i}"), 1);
+                let (_ri, tri) = var_at(&format!("_r{i}"), 1);
+                s.constrain(&env, &tri, &num).unwrap();
+                s.constrain(&env, &tri, &single).unwrap();
+                for _ in 0..2 {
+                    let inst = s.instantiate(&prev, 0, si.level());
+                    let Type::Fn(ft) = &inst else { panic!("expected fn") };
+                    s.constrain(&env, &tsi, &ft.args[0].typ).unwrap();
+                    s.constrain(&env, &ft.rtype, &tri).unwrap();
+                    s.constrain(&env, &tri, &ft.rtype).unwrap();
+                }
+                let fi = over(&env, "fn(s: 'a) -> 'b", &[("a", &tsi), ("b", &tri)]);
+                s.generalize(&env, &fi, 0, mi).unwrap();
+                let sealed = crate::typ::SchemeGraph::seal(&fi);
+                assert!(
+                    sealed.map.len() <= 3,
+                    "field access f{i} should keep <= 3 slots, got {}",
+                    sealed.map.len()
+                );
+                prev = sealed.typ;
+            }
+            let inst = s.instantiate(&prev, 0, Level::TOP);
+            s.constrain(&env, &inst, &parsed(&env, "fn(s: {a: i64}) -> i64")).unwrap();
+            s.finish(&env).unwrap();
+        }
+
+        // 3. Covariant compound upper (array::sort shape):
+        //    f0(a) = sort(a); f_i(a) = concat(f_{i-1}(a), f_{i-1}(a))
+        {
+            let mut s = Solving::default();
+            let m0 = s.mark();
+            let (_a0, ta0) = var_at("_a0", 1);
+            let (e0, te0) = var_at("a", 1);
+            s.declare(&e0, ord.clone());
+            let arr_e0 = Type::Array(crate::TypArc::new(te0));
+            s.constrain(&env, &ta0, &arr_e0).unwrap();
+            let f0 = over(&env, "fn(a: 'x) -> 'r", &[("x", &ta0), ("r", &arr_e0)]);
+            s.generalize(&env, &f0, 0, m0).unwrap();
+
+            let mut prev = crate::typ::SchemeGraph::seal(&f0).typ;
+            for i in 1..=20 {
+                let mi = s.mark();
+                let (ai, tai) = var_at(&format!("_a{i}"), 1);
+                let (_ei, tei) = var_at("a", 1);
+                let arr_out = Type::Array(crate::TypArc::new(tei));
+                for _ in 0..2 {
+                    let inst = s.instantiate(&prev, 0, ai.level());
+                    let Type::Fn(ft) = &inst else { panic!("expected fn") };
+                    s.constrain(&env, &tai, &ft.args[0].typ).unwrap();
+                    s.constrain(&env, &ft.rtype, &arr_out).unwrap();
+                }
+                let fi = over(&env, "fn(a: 'x) -> 'r", &[("x", &tai), ("r", &arr_out)]);
+                s.generalize(&env, &fi, 0, mi).unwrap();
+                let sealed = crate::typ::SchemeGraph::seal(&fi);
+                assert!(
+                    sealed.map.len() <= 4,
+                    "sort-like f{i} should keep <= 4 slots, got {}",
+                    sealed.map.len()
+                );
+                prev = sealed.typ;
+            }
+            let inst = s.instantiate(&prev, 0, Level::TOP);
+            s.constrain(&env, &inst, &parsed(&env, "fn(a: Array<i64>) -> Array<i64>"))
+                .unwrap();
+            s.finish(&env).unwrap();
+        }
+
+        // 4. Declared leaf `'a: Number + Singleton |x: 'a| -> 'a x + x`
+        {
+            let mut s = Solving::default();
+            let m0 = s.mark();
+            let (a0, ta0) = var_at("a", 1);
+            s.declare(&a0, num.clone());
+            s.declare(&a0, single.clone());
+            let f0 = over(&env, "fn(x: 'a) -> 'a", &[("a", &ta0)]);
+            s.generalize(&env, &f0, 0, m0).unwrap();
+
+            let mut prev = crate::typ::SchemeGraph::seal(&f0).typ;
+            for i in 1..=20 {
+                let mi = s.mark();
+                let (xi, txi) = var_at(&format!("_x{i}"), 1);
+                let (_ri, tri) = var_at(&format!("_r{i}"), 1);
+                s.constrain(&env, &tri, &num).unwrap();
+                s.constrain(&env, &tri, &single).unwrap();
+                for _ in 0..2 {
+                    let inst = s.instantiate(&prev, 0, xi.level());
+                    let Type::Fn(ft) = &inst else { panic!("expected fn") };
+                    s.constrain(&env, &txi, &ft.args[0].typ).unwrap();
+                    s.constrain(&env, &ft.rtype, &tri).unwrap();
+                    s.constrain(&env, &tri, &ft.rtype).unwrap();
+                }
+                let fi = over(&env, "fn(x: 'a) -> 'b", &[("a", &txi), ("b", &tri)]);
+                s.generalize(&env, &fi, 0, mi).unwrap();
+                let sealed = crate::typ::SchemeGraph::seal(&fi);
+                assert!(
+                    sealed.map.len() <= 3,
+                    "declared leaf f{i} should keep <= 3 slots, got {}",
+                    sealed.map.len()
+                );
+                prev = sealed.typ;
+            }
+            let inst = s.instantiate(&prev, 0, Level::TOP);
+            s.constrain(&env, &inst, &parsed(&env, "fn(x: i64) -> i64")).unwrap();
+            s.finish(&env).unwrap();
+        }
+
+        // 5. Select on a literal doubled across 15 layers.
+        {
+            let mut s = Solving::default();
+            let m0 = s.mark();
+            let (_x0, tx0) = var_at("_x0", 1);
+            let (n0, tn0) = var_at("_n0", 1);
+            let (_r0, tr0) = var_at("_r0", 1);
+            let sid = s.select(
+                vec![
+                    Arm { pat: Pat::Lit(i64_t.clone(), false), guarded: false },
+                    Arm { pat: Pat::Any(Some(n0)), guarded: false },
+                ],
+                ArcStr::from("lit_sel"),
+            );
+            s.select_scrutinee(sid, tx0.clone());
+            s.watch(&env, &tx0, Use::Select(sid)).unwrap();
+            s.constrain(&env, &i64_t, &tr0).unwrap();
+            s.constrain(&env, &tn0, &tr0).unwrap();
+            let f0 = over(&env, "fn(x: 'a) -> 'b", &[("a", &tx0), ("b", &tr0)]);
+            s.generalize(&env, &f0, 0, m0).unwrap();
+
+            let mut prev = crate::typ::SchemeGraph::seal(&f0).typ;
+            for i in 1..=15 {
+                let mi = s.mark();
+                let (xi, txi) = var_at(&format!("_x{i}"), 1);
+                let (_ri, tri) = var_at(&format!("_r{i}"), 1);
+                s.constrain(&env, &tri, &num).unwrap();
+                s.constrain(&env, &tri, &single).unwrap();
+                for _ in 0..2 {
+                    let inst = s.instantiate(&prev, 0, xi.level());
+                    let Type::Fn(ft) = &inst else { panic!("expected fn") };
+                    s.constrain(&env, &txi, &ft.args[0].typ).unwrap();
+                    s.constrain(&env, &ft.rtype, &tri).unwrap();
+                    s.constrain(&env, &tri, &ft.rtype).unwrap();
+                }
+                let fi = over(&env, "fn(x: 'a) -> 'b", &[("a", &txi), ("b", &tri)]);
+                s.generalize(&env, &fi, 0, mi).unwrap();
+                let sealed = crate::typ::SchemeGraph::seal(&fi);
+                assert!(
+                    sealed.map.len() <= 4,
+                    "select lit f{i} should keep <= 4 slots, got {}",
+                    sealed.map.len()
+                );
+                prev = sealed.typ;
+            }
+            let inst = s.instantiate(&prev, 0, Level::TOP);
+            s.constrain(&env, &inst, &parsed(&env, "fn(x: i64) -> i64")).unwrap();
+            s.finish(&env).unwrap();
+        }
+    });
+}
+
+#[test]
+fn contract_passthrough_batches_many_calls_to_one_parameter_linearly() {
+    crate::typ::bounds::scoped(|| {
+        let (env, _) = typed(&[], "null");
+        let mut s = Solving::default();
+
+        // g = |x| x
+        let mg = s.mark();
+        let (_gx, tgx) = var_at("_gx", 1);
+        let (_gr, tgr) = var_at("_gr", 1);
+        s.constrain(&env, &tgx, &tgr).unwrap();
+        let g = over(&env, "fn(x: 'a) -> 'b", &[("a", &tgx), ("b", &tgr)]);
+        s.generalize(&env, &g, 0, mg).unwrap();
+        let g_sealed = crate::typ::SchemeGraph::seal(&g).typ;
+
+        // f = |x| [g(x), g(x), ..] (800 calls on one untyped parameter)
+        let mf = s.mark();
+        let (fx, tfx) = var_at("_fx", 1);
+        let (_elem, telem) = var_at("_elem", 1);
+        for _ in 0..800 {
+            let inst = s.instantiate(&g_sealed, 0, fx.level());
+            let Type::Fn(ft) = &inst else { panic!("expected fn") };
+            s.constrain(&env, &tfx, &ft.args[0].typ).unwrap();
+            s.constrain(&env, &ft.rtype, &telem).unwrap();
+        }
+        let arr_r = Type::Array(crate::TypArc::new(telem));
+        let f = over(&env, "fn(x: 'a) -> 'r", &[("a", &tfx), ("r", &arr_r)]);
+        let start = std::time::Instant::now();
+        s.generalize(&env, &f, 0, mf).unwrap();
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "generalizing 800 calls on one param took {:?}",
+            start.elapsed()
+        );
+        let sealed = crate::typ::SchemeGraph::seal(&f);
+        assert!(
+            sealed.map.len() <= 2,
+            "800 calls should collapse to <= 2 slots, got {}",
+            sealed.map.len()
+        );
+        let inst = s.instantiate(&sealed.typ, 0, Level::TOP);
+        s.constrain(&env, &inst, &parsed(&env, "fn(x: i64) -> Array<i64>")).unwrap();
+        s.finish(&env).unwrap();
+    });
+}
+
+#[test]
+fn dead_arm_over_untyped_param_refused_with_declared_helper() {
+    use super::select::{Arm, Pat};
+    crate::typ::bounds::scoped(|| {
+        let (env, _) = typed(&[], "null");
+        let num = Type::Primitive(netidx_value::Typ::number());
+        let single = Type::Bound(Bound::Singleton);
+        let null_t = parsed(&env, "null");
+        let i64_t = parsed(&env, "i64");
+
+        // dbd = 'a: Number + Singleton |x: 'a| -> 'a x + x
+        let mut s = Solving::default();
+        let md = s.mark();
+        let (da, tda) = var_at("a", 1);
+        s.declare(&da, num.clone());
+        s.declare(&da, single.clone());
+        let dbd = over(&env, "fn(x: 'a) -> 'a", &[("a", &tda)]);
+        s.generalize(&env, &dbd, 0, md).unwrap();
+        let dbd_sealed = crate::typ::SchemeGraph::seal(&dbd).typ;
+
+        // g = |x| { let a = select x { null as _ => 0, v => 1 }; let d = dbd(x); a }
+        let mg = s.mark();
+        let (x, tx) = var_at("_x", 1);
+        let (v, _tv) = var_at("_v", 1);
+        let sid = s.select(
+            vec![
+                Arm { pat: Pat::Test(null_t, Box::new(Pat::Any(None))), guarded: false },
+                Arm { pat: Pat::Any(Some(v)), guarded: false },
+            ],
+            ArcStr::from("null_arm"),
+        );
+        s.select_scrutinee(sid, tx.clone());
+        s.watch(&env, &tx, Use::Select(sid)).unwrap();
+        let inst = s.instantiate(&dbd_sealed, 0, x.level());
+        let Type::Fn(ft) = &inst else { panic!("expected fn") };
+        s.constrain(&env, &tx, &ft.args[0].typ).unwrap();
+        let g = over(&env, "fn(x: 'a) -> 'r", &[("a", &tx), ("r", &i64_t)]);
+        s.generalize(&env, &g, 0, mg).unwrap();
+        let err = s.finish(&env).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("will never match"),
+            "expected dead-arm refusal, got: {err:#}"
+        );
+
+        // Chained declared bounds `'a: Number + Singleton, 'b: 'a |x: 'b| -> 'b`
+        let mut s = Solving::default();
+        let md = s.mark();
+        let (da, tda) = var_at("a", 1);
+        let (db, tdb) = var_at("b", 1);
+        s.declare(&da, num);
+        s.declare(&da, single);
+        s.declare(&db, tda);
+        let dbd2 = over(&env, "fn(x: 'b) -> 'b", &[("b", &tdb)]);
+        s.generalize(&env, &dbd2, 0, md).unwrap();
+        let dbd2_sealed = crate::typ::SchemeGraph::seal(&dbd2).typ;
+
+        let mg = s.mark();
+        let (x, tx) = var_at("_x", 1);
+        let (v, _tv) = var_at("_v", 1);
+        let sid = s.select(
+            vec![
+                Arm {
+                    pat: Pat::Test(parsed(&env, "null"), Box::new(Pat::Any(None))),
+                    guarded: false,
+                },
+                Arm { pat: Pat::Any(Some(v)), guarded: false },
+            ],
+            ArcStr::from("null_arm_chained"),
+        );
+        s.select_scrutinee(sid, tx.clone());
+        s.watch(&env, &tx, Use::Select(sid)).unwrap();
+        let inst = s.instantiate(&dbd2_sealed, 0, x.level());
+        let Type::Fn(ft) = &inst else { panic!("expected fn") };
+        s.constrain(&env, &tx, &ft.args[0].typ).unwrap();
+        let g = over(&env, "fn(x: 'a) -> 'r", &[("a", &tx), ("r", &i64_t)]);
+        s.generalize(&env, &g, 0, mg).unwrap();
+        let err = s.finish(&env).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("will never match"),
+            "expected chained declared dead-arm refusal, got: {err:#}"
+        );
+    });
+}
+
+#[test]
+fn contract_passthrough_keeps_covariant_upper_cells_with_negative_lower_occurrences_apart()
+ {
+    crate::typ::bounds::scoped(|| {
+        let (env, _) = typed(&[], "null");
+        let mut s = Solving::default();
+
+        // sink_of = |a: Array<'e>| -> fn('e) -> 'e |x: 'e| x
+        let ms = s.mark();
+        let (_e, te) = var_at("e", 1);
+        let sink_of = over(&env, "fn(a: Array<'e>) -> fn(x: 'e) -> 'e", &[("e", &te)]);
+        s.generalize(&env, &sink_of, 0, ms).unwrap();
+        let sink_sealed = crate::typ::SchemeGraph::seal(&sink_of).typ;
+
+        // f = |a| { let cb1 = sink_of(a); let cb2 = sink_of(a); (cb1, cb2) }
+        // Each call's result sits in its own cell's `cell_lower()` (`fn('e_i) -> 'e_i`),
+        // so `'e1` and `'e2` occur negatively via `cell_lower()` and must NOT merge.
+        let mf = s.mark();
+        let (a, ta) = var_at("_a", 1);
+        let (_cb1, tcb1) = var_at("_cb1", 1);
+        let (_cb2, tcb2) = var_at("_cb2", 1);
+        for tcb in [&tcb1, &tcb2] {
+            let inst = s.instantiate(&sink_sealed, 0, a.level());
+            let Type::Fn(ft) = &inst else { panic!("expected fn") };
+            s.constrain(&env, &ta, &ft.args[0].typ).unwrap();
+            s.constrain(&env, &ft.rtype, tcb).unwrap();
+        }
+        let f = over(
+            &env,
+            "fn(a: 'a) -> ('c1, 'c2)",
+            &[("a", &ta), ("c1", &tcb1), ("c2", &tcb2)],
+        );
+        s.generalize(&env, &f, 0, mf).unwrap();
+        let f_sealed = crate::typ::SchemeGraph::seal(&f).typ;
+
+        // Calling f([1]) yields two independent closures: cb1 widens to [i64, string]
+        // and cb2 widens to [i64, bool] without coupling.
+        let inst = s.instantiate(&f_sealed, 0, Level::TOP);
+        let call_t = parsed(
+            &env,
+            "fn(a: Array<i64>) -> (fn(x: string) -> [i64, string], fn(x: bool) -> [i64, bool])",
+        );
+        s.constrain(&env, &inst, &call_t).unwrap();
+        s.finish(&env).unwrap();
+    });
+}
