@@ -24,8 +24,7 @@ use poolshark::{global::GPooled, local::LPooled};
 use smallvec::SmallVec;
 use std::{
     collections::VecDeque,
-    fmt::{self, Write as _},
-    mem,
+    fmt, mem,
     path::{Path, PathBuf},
 };
 use tokio::sync::{
@@ -321,15 +320,7 @@ impl fmt::Write for CappedWrite {
 
 fn format_logged_value(v: &Value) -> ArcStr {
     let mut w = CappedWrite::new(LOG_VALUE_MAX_BYTES);
-    if let Value::Bytes(b) = v
-        && b.len() > LOG_VALUE_MAX_BYTES
-    {
-        let prefix = Value::Bytes(b.slice(..LOG_VALUE_MAX_BYTES).into());
-        let _ = write!(w, "{}", Naked(&prefix));
-        w.truncated = true;
-    } else {
-        let _ = write!(w, "{}", Naked(v));
-    }
+    let _ = Naked(v).fmt_capped(&mut w, LOG_VALUE_MAX_BYTES);
     w.finish()
 }
 

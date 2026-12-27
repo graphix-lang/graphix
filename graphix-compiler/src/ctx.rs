@@ -1869,6 +1869,8 @@ impl<'a> ExecCtx<'a> {
                 if let Some(matched_ptr) = matched {
                     let matched_frame = unsafe { &*matched_ptr.0 };
                     Some(matched_frame.prev_same.or(matched_frame.parent))
+                } else if cur_caller == Some(self.lambda_caller_key(lambda)) {
+                    Some(prev_head)
                 } else if dyn_count > unsafe { (*target.0).dyn_count }
                     && !self.lambda_may_be_hof(lambda)
                 {
@@ -2322,25 +2324,32 @@ fn type_may_hold_fn(env: &Env, t: &Type) -> bool {
                 }
                 None => (false, false),
             },
-            Type::Abstract { id, params } => {
-                let mut cyc = false;
-                for p in params.iter() {
-                    let (h, c) = go(env, p, seen);
-                    cyc |= c;
-                    if h {
-                        return (true, cyc);
+            Type::Abstract { id, params } => match env.abstract_reps.get(id) {
+                Some(rep) => {
+                    if !seen.abstracts.insert(*id) {
+                        return (false, true);
                     }
+                    let res = if rep.params.is_empty() {
+                        go(env, &rep.rep, seen)
+                    } else {
+                        let inst = rep.instantiate_with(params);
+                        go(env, &inst, seen)
+                    };
+                    seen.abstracts.remove(id);
+                    res
                 }
-                let Some(rep) = env.abstract_reps.get(id) else {
-                    return (false, cyc);
-                };
-                if !seen.abstracts.insert(*id) {
-                    return (false, true);
+                None => {
+                    let mut cyc = false;
+                    for p in params.iter() {
+                        let (h, c) = go(env, p, seen);
+                        cyc |= c;
+                        if h {
+                            return (true, cyc);
+                        }
+                    }
+                    (false, cyc)
                 }
-                let (h, c) = go(env, &rep.rep, seen);
-                seen.abstracts.remove(id);
-                (h, cyc | c)
-            }
+            },
             Type::App(c, a) => match Type::app_filled(c, a) {
                 Some(filled) => go(env, &filled, seen),
                 None => {

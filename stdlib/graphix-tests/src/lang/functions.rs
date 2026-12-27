@@ -1496,6 +1496,49 @@ async fn rec_mutual_dynamic_single_turn_deletes_unreached_depth(
 
 modes!(rec_mutual_dynamic_single_turn_deletes_unreached_depth);
 
+// Single-turn dynamic mutual recursion over a parametric Graphix abstract
+// (`Box<i64>`) still deletes its shrunk depth: `Box<i64>` is instantiated
+// before checking whether the parameter may hold a function.
+async fn rec_mutual_dynamic_parametric_abstract_deletes_unreached_depth(
+    mode: Mode,
+) -> Result<()> {
+    let code = r#"{
+        type Box<'a> = Abstract<'a>;
+        let mut b: fn(x: Box<i64>) -> i64 = never();
+        let a = |x: Box<i64>| -> i64 select x.0 { 0 => 0, n => count(n) + b(Box(n - 1)) };
+        b <- |y: Box<i64>| -> i64 select y.0 { 0 => 0, m => count(m) + a(Box(m - 1)) };
+        let t = array::iter(once(b) ~ [2, 0, 2]);
+        a(Box(t))
+    }"#;
+    let (values, _) = run_delta(code, mode).await?;
+    assert_eq!(as_i64s(&values), [2, 0, 3]);
+    Ok(())
+}
+
+modes!(rec_mutual_dynamic_parametric_abstract_deletes_unreached_depth);
+
+// Direct dynamic self-recursion of a HOF at depth 1 marks only the self-call
+// `runtime_recursive`, so shrinking `1 -> 0 -> 1` deletes the inner `f(0)`
+// activation while preserving the outer arm's state (`2, 1, 3`, not `2, 1, 4`).
+async fn rec_dynamic_hof_self_depth_one_deletes_unreached_depth(
+    mode: Mode,
+) -> Result<()> {
+    let code = r#"{
+        let mut f: fn(n: i64, g: fn(x: i64) -> i64) -> i64 = never();
+        f <- |n, g| select n {
+            0 => count(n) + g(0),
+            _ => count(n) + f(n - 1, g)
+        };
+        let t = array::iter(once(f) ~ [1, 0, 1]);
+        f(t, |x| x)
+    }"#;
+    let (values, _) = run_delta(code, mode).await?;
+    assert_eq!(as_i64s(&values), [2, 1, 3]);
+    Ok(())
+}
+
+modes!(rec_dynamic_hof_self_depth_one_deletes_unreached_depth);
+
 // Non-recursive nested helpers with >32 sibling instances stay static under
 // `#[native]`, while a call that actually hits the static re-entry cap reports
 // the cap reason rather than claiming the callee is a run-time value.

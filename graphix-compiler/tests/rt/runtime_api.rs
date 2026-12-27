@@ -1966,20 +1966,52 @@ async fn debugger_cycle_log_drops_abstracts_and_caps_large_values() -> Result<()
         "replaced large array must drop immediately even with debugger cycle log active"
     );
 
-    let cycles = client.ask(Command::Cycles { last: Some(10) }).await?;
+    // Deliver nested 10 MB Bytes and quoted String leaves over several cycles:
+    // formatting must stop at the leaf cap without encoding or escaping whole
+    // payloads.
+    let big_bytes =
+        Value::Bytes(bytes::Bytes::from(vec![0x5au8; 10 * 1024 * 1024]).into());
+    let big_quoted = Value::String(ArcStr::from(r#"x"y[z]"#.repeat(1_500_000)));
+    let nested_bytes = Value::Array(ValArray::from_iter([Value::I64(7), big_bytes]));
+    let nested_str = Value::Array(ValArray::from_iter([Value::I64(8), big_quoted]));
+    let t_start = std::time::Instant::now();
+    for _ in 0..8 {
+        rows_ref.set(nested_bytes.clone())?;
+        gx.wait_idle().await?;
+        rows_ref.set(nested_str.clone())?;
+        gx.wait_idle().await?;
+    }
+    assert!(
+        t_start.elapsed() < Duration::from_secs(2),
+        "nested large leaf logging took too long: {:?}",
+        t_start.elapsed()
+    );
+
+    let cycles = client.ask(Command::Cycles { last: Some(25) }).await?;
     match cycles {
         Outcome::Ok(Reply::Cycles { cycles }) => {
-            let rows_entry = cycles
+            let logged: Vec<&str> = cycles
                 .iter()
                 .flat_map(|c| c.delivered.iter())
-                .find(|d| d.name == "rows" && d.value.as_deref() != Some("null"))
-                .expect("logged rows delivery");
-            let text = rows_entry.value.as_deref().expect("logged text");
-            assert!(text.ends_with('…'), "expected truncated rows text, got: {text}");
+                .filter(|d| d.name == "rows" && d.value.as_deref() != Some("null"))
+                .filter_map(|d| d.value.as_deref())
+                .collect();
+            assert!(!logged.is_empty(), "expected logged rows deliveries");
+            for text in &logged {
+                assert!(text.ends_with('…'), "expected truncated rows text, got: {text}");
+                assert!(
+                    text.len() <= 264,
+                    "logged text too long ({} bytes): {text}",
+                    text.len()
+                );
+            }
             assert!(
-                text.len() <= 264,
-                "logged text too long ({} bytes): {text}",
-                text.len()
+                logged.iter().any(|t| t.starts_with("[7, bytes:")),
+                "expected capped nested bytes entry in {logged:?}"
+            );
+            assert!(
+                logged.iter().any(|t| t.starts_with(r#"[8, "x\"y\[z\]"#)),
+                "expected capped nested quoted string entry in {logged:?}"
             );
         }
         other => bail!("unexpected cycles reply: {other:?}"),

@@ -108,13 +108,13 @@ fn fn_def_fingerprint(def: &LambdaDef, ctx: &CompileCtx) -> u64 {
         ctx: &'a CompileCtx,
         stack: LPooled<IntMap<LambdaId, usize>>,
         depth: usize,
-        local: LPooled<IntMap<LambdaId, u64>>,
+        local: LPooled<IntMap<LambdaId, (u64, bool)>>,
     }
     impl Walk<'_> {
         /// Returns `(fingerprint, cycle_free, cacheable)`.
         fn visit(&mut self, def: &LambdaDef) -> (u64, bool, bool) {
-            if let Some(&fp) = self.local.get(&def.id) {
-                return (fp, true, true);
+            if let Some(&(fp, cacheable)) = self.local.get(&def.id) {
+                return (fp, true, cacheable);
             }
             if let Some(fp) = self.ctx.get_fingerprint(def.id) {
                 return (fp, true, true);
@@ -192,7 +192,7 @@ fn fn_def_fingerprint(def: &LambdaDef, ctx: &CompileCtx) -> u64 {
                 self.stack.remove(&def.id);
                 let fp = h.finish();
                 if cycle_free {
-                    self.local.insert(def.id, fp);
+                    self.local.insert(def.id, (fp, cacheable));
                     if cacheable && has_child_def {
                         self.ctx.insert_fingerprint(def.id, fp);
                     }
