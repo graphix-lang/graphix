@@ -12,9 +12,10 @@ That holds for a subscription, an rpc's reply (`call`, `callq`), an
 rpc's arguments as its handler takes them (`rpc`) and a publication's
 writes (`publish`).
 
-Unlike `json` and `toml`, `sys::net` does not enforce a disambiguated
-union bound (`JsonData`): it stays permissive so Graphix programs can
-read arbitrary unmarked values published by non-Graphix netidx services.
+Unlike `json`, `toml`, `pack`, and `db`, `sys::net` does not enforce a
+disambiguated union bound (`JsonData`/`TomlData`/`PackData`): it stays
+permissive (`Data`) so Graphix programs can read arbitrary unmarked
+values published by non-Graphix netidx services.
 Because wire values carry no Graphix kind markers, a union whose members
 share the same unmarked wire form — such as `[Array<i64>, (i64, i64)]`
 (both are `Value::Array`) or `` [string, `A] `` (bare variant `` `A ``

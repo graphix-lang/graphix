@@ -1,5 +1,8 @@
 use anyhow::Result;
-use graphix_package_core::run_with_tempdir;
+use graphix_package_core::{
+    run, run_with_tempdir,
+    testing::{FuseExpect, refused},
+};
 use netidx::subscriber::Value;
 
 fn assert_tree_type(v: &Value, expected_key: &str, expected_val: &str) {
@@ -1830,6 +1833,78 @@ run_with_tempdir!(
             v.to_string(),
             r#"["m", "f", [[["f", f64:3.], "f"], [["m", f64:3.], "m"]], [[["m", f64:3.], "m"], [["f", f64:3.], "f"]]]"#
         );
+        Ok(())
+    }
+);
+
+run!(
+    db_tree_refuses_colliding_abstract_union_key,
+    r#"{
+    type Id<'a> = Abstract<i64>;
+    impl<'a> Cast for Id<'a> {};
+    let d: db::Db = never();
+    let t: Result<db::Tree<[Id<`User>, Id<`Order>], string>, `DbError(string)> = db::tree(d, "t");
+    t
+}"#,
+    refused("share the abstract tag Id");
+    FuseExpect::None
+);
+
+run!(
+    db_tree_refuses_colliding_abstract_union_value,
+    r#"{
+    type Id<'a> = Abstract<i64>;
+    impl<'a> Cast for Id<'a> {};
+    let d: db::Db = never();
+    let t: Result<db::Tree<string, [Id<`User>, Id<`Order>]>, `DbError(string)> = db::tree(d, "t");
+    t
+}"#,
+    refused("share the abstract tag Id");
+    FuseExpect::None
+);
+
+run!(
+    db_txn_tree_refuses_colliding_abstract_union_key,
+    r#"{
+    type Id<'a> = Abstract<i64>;
+    impl<'a> Cast for Id<'a> {};
+    let tx: db::txn::Txn = never();
+    let t: Result<db::txn::TxnTree<[Id<`User>, Id<`Order>], string>, `DbError(string)> = db::txn::tree(tx, "t");
+    t
+}"#,
+    refused("share the abstract tag Id");
+    FuseExpect::None
+);
+
+run!(
+    db_tree_refuses_different_module_same_name_abstract_union,
+    refused("share the abstract tag Id"),
+    "/test.gx" => r#"mod ma; mod mb; let d: db::Db = never(); let result: Result<db::Tree<[ma::Id, mb::Id], string>, `DbError(string)> = db::tree(d, "t")"#,
+    "/test/ma.gx" => r#"type Id = Abstract<i64>; impl Cast for Id {}; let mk = |x: i64| Id(x)"#,
+    "/test/mb.gx" => r#"type Id = Abstract<i64>; impl Cast for Id {}; let mk = |x: i64| Id(x)"#
+);
+
+run_with_tempdir!(
+    name: db_variant_wrapped_same_name_abstract_keys_stay_distinct,
+    code: r#"{{
+        type Id<'a> = Abstract<i64>;
+        impl<'a> Cast for Id<'a> {{}};
+        type Key = [`U(Id<`User>), `O(Id<`Order>)];
+        let u: Key = `U(Id(1));
+        let o: Key = `O(Id(1));
+        seq {{
+            let d = db::open("{}")$;
+            let t: db::Tree<Key, string> = db::tree(d, "t")$;
+            let a = db::insert(t, u, "user one")$;
+            let b = db::insert(t, o, "order one")$;
+            let cu = db::get(t, u)$;
+            let co = db::get(t, o)$;
+            (a, b, cu, co)
+        }}
+    }}"#,
+    setup: |td| { td.path().join("wrapped_ids.db") },
+    expect: |v: Value| -> Result<()> {
+        assert_eq!(v.to_string(), r#"[null, null, "user one", "order one"]"#);
         Ok(())
     }
 );

@@ -2346,12 +2346,25 @@ impl SubMode for Decided<'_> {
             Bound::Ordered => {
                 t.discernible(env, true) && check_fixed_vars(env, p, t, rigid)?
             }
+            Bound::PackData => {
+                let refusal = match self.defer_rigid_untagged {
+                    true => t.pack_refusal_defer_rigid(env),
+                    false => t.pack_refusal(env),
+                };
+                t.data_holds(env)
+                    && refusal.is_none()
+                    && check_fixed_vars(env, Bound::Data, t, rigid)?
+                    && check_fixed_vars(env, p, t, rigid)?
+            }
             Bound::JsonData | Bound::TomlData => {
                 let refusal = match self.defer_rigid_untagged {
                     true => t.text_refusal_defer_rigid(env),
                     false => t.text_refusal(env),
                 };
-                refusal.is_none() && check_fixed_vars(env, p, t, rigid)?
+                t.data_holds(env)
+                    && refusal.is_none()
+                    && check_fixed_vars(env, Bound::Data, t, rigid)?
+                    && check_fixed_vars(env, p, t, rigid)?
             }
         };
         if ok { Ok(()) } else { Err(SubErr::Mismatch) }
@@ -2730,7 +2743,9 @@ fn check_fixed_vars(env: &Env, p: Bound, t: &Type, rigid: RigidCheck) -> Result<
                         }
                         Type::Array(e) | Type::List(e) => self.go(e, true),
                         Type::Error(e) => match self.p {
-                            Bound::JsonData | Bound::TomlData => Ok(true),
+                            Bound::JsonData | Bound::TomlData => {
+                                check_fixed_vars(self.env, Bound::PackData, e, self.rigid)
+                            }
                             _ => self.go(e, true),
                         },
                         Type::Tuple(ps) | Type::Variant(_, ps, _) => {
@@ -2768,6 +2783,25 @@ fn check_fixed_vars(env: &Env, p: Bound, t: &Type, rigid: RigidCheck) -> Result<
                                     _ => CoreTrait::Eq,
                                 };
                                 if self.env.implements_type(kind, *id, params) {
+                                    return Ok(true);
+                                }
+                                let Some(made) = self.env.abstract_reps.get(id) else {
+                                    return Ok(true);
+                                };
+                                let key =
+                                    (*id, DefSlice::resolve(params, self.env), nested);
+                                if !self.seen_abs.insert(key) {
+                                    return Ok(true);
+                                }
+                                let rep = made.instantiate_with(params);
+                                self.go(&rep, true)
+                            }
+                            Bound::PackData => {
+                                let inspects_rep = self
+                                    .env
+                                    .written_as_representation_type(*id, params)
+                                    || self.env.read_as_representation_type(*id, params);
+                                if !inspects_rep {
                                     return Ok(true);
                                 }
                                 let Some(made) = self.env.abstract_reps.get(id) else {

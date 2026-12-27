@@ -1,7 +1,7 @@
 use anyhow::Result;
 use graphix_package_core::{
     run,
-    testing::{FuseExpect, prints},
+    testing::{FuseExpect, prints, refused},
 };
 use netidx::subscriber::Value;
 
@@ -202,7 +202,7 @@ async fn pack_abstract_read_checks_the_payload() -> Result<()> {
 
 run!(pack_preserves_union_member_kinds, r#"{
     type E = pack::ReadError;
-    let round = 'a: Data + Concrete + Discernible + NoError |v: 'a| {
+    let round = 'a: Concrete + PackData + Discernible + NoError |v: 'a| {
         let r: Result<'a, E> = pack::read(pack::write_bytes(v)$);
         select r { error as _ => false, got => got == v }
     };
@@ -306,3 +306,292 @@ run!(pack_stream_abstract_union_and_custom_cast_round_trip, r#"{
     });
     (once(tags), mix_tags, back_mix == mixes)
 }"#, prints(r#"[[["m", f64:3.], ["f", f64:3.], ["m", f64:1.5]], [["outer", i64:7], ["inner", i64:7], ["int", i64:7]], true]"#); FuseExpect::Jit);
+
+run!(
+    pack_refuses_same_id_different_params_abstract_union_write,
+    r#"{
+    type Id<'a> = Abstract<i64>;
+    impl<'a> Cast for Id<'a> {};
+    let u: Id<`User> = Id(1);
+    let o: Id<`Order> = Id(2);
+    let v: Array<[Id<`User>, Id<`Order>]> = [u, o];
+    pack::write_bytes(v)
+}"#,
+    refused("PackData refuses Array<[Id<`Order>, Id<`User>]>");
+    FuseExpect::None
+);
+
+run!(
+    pack_refuses_same_id_different_params_abstract_union_read,
+    r#"{
+    type Id<'a> = Abstract<i64>;
+    impl<'a> Cast for Id<'a> {};
+    let u: Id<`User> = Id(1);
+    let b = pack::write_bytes(u)$;
+    let r: Result<[Id<`User>, Id<`Order>], pack::ReadError> = pack::read(b);
+    r
+}"#,
+    refused("share the abstract tag Id");
+    FuseExpect::None
+);
+
+run!(
+    pack_refuses_same_id_different_rep_abstract_union,
+    r#"{
+    type Box<'a> = Abstract<'a>;
+    impl<'a> Cast for Box<'a> {};
+    let v: Array<[Box<i64>, Box<string>]> = [Box(1), Box("2")];
+    pack::write_bytes(v)
+}"#,
+    refused("share the abstract tag Box");
+    FuseExpect::None
+);
+
+run!(
+    pack_refuses_different_module_same_name_abstract_union_write,
+    refused("share the abstract tag Id"),
+    "/test.gx" => r#"mod ma; mod mb; let v: Array<[ma::Id, mb::Id]> = [ma::mk(1), mb::mk(2)]; let result = pack::write_bytes(v)"#,
+    "/test/ma.gx" => r#"type Id = Abstract<i64>; impl Cast for Id {}; let mk = |x: i64| Id(x)"#,
+    "/test/mb.gx" => r#"type Id = Abstract<i64>; impl Cast for Id {}; let mk = |x: i64| Id(x)"#
+);
+
+run!(
+    pack_refuses_different_module_same_name_abstract_union_read,
+    refused("share the abstract tag Id"),
+    "/test.gx" => r#"mod ma; mod mb; let b = pack::write_bytes(ma::mk(1))$; let result: Result<[ma::Id, mb::Id], pack::ReadError> = pack::read(b)"#,
+    "/test/ma.gx" => r#"type Id = Abstract<i64>; impl Cast for Id {}; let mk = |x: i64| Id(x)"#,
+    "/test/mb.gx" => r#"type Id = Abstract<i64>; impl Cast for Id {}; let mk = |x: i64| Id(x)"#
+);
+
+run!(
+    pack_refuses_colliding_abstracts_nested_in_struct,
+    r#"{
+    type Id<'a> = Abstract<i64>;
+    impl<'a> Cast for Id<'a> {};
+    let v: {item: [Id<`User>, Id<`Order>]} = {item: Id(1)};
+    pack::write_bytes(v)
+}"#,
+    refused("share the abstract tag Id");
+    FuseExpect::None
+);
+
+run!(
+    pack_refuses_colliding_abstracts_nested_in_map_and_variant_and_list,
+    r#"{
+    type Id<'a> = Abstract<i64>;
+    impl<'a> Cast for Id<'a> {};
+    let m: Map<i64, `Wrap(List<[Id<`User>, Id<`Order>]>)> = {1 => `Wrap([<Id(1)>])};
+    pack::write_bytes(m)
+}"#,
+    refused("share the abstract tag Id");
+    FuseExpect::None
+);
+
+run!(
+    pack_refuses_colliding_abstracts_nested_in_error,
+    r#"{
+    type Id<'a> = Abstract<i64>;
+    impl<'a> Cast for Id<'a> {};
+    let e: Error<[Id<`User>, Id<`Order>]> = error(Id(1));
+    pack::write_bytes(e)
+}"#,
+    refused("share the abstract tag Id");
+    FuseExpect::None
+);
+
+run!(
+    pack_refuses_colliding_abstracts_nested_in_abstract_rep,
+    r#"{
+    type Id<'a> = Abstract<i64>;
+    impl<'a> Cast for Id<'a> {};
+    type Wrap = Abstract<[Id<`User>, Id<`Order>]>;
+    impl Cast for Wrap {};
+    pack::write_bytes(Wrap(Id(1)))
+}"#,
+    refused("share the abstract tag Id");
+    FuseExpect::None
+);
+
+run!(
+    pack_refuses_colliding_abstracts_on_stream_write_and_read_many,
+    r#"{
+    type Id<'a> = Abstract<i64>;
+    impl<'a> Cast for Id<'a> {};
+    let cur = sys::io::cursor_mut(buffer::from_string(""));
+    let v: [Id<`User>, Id<`Order>] = Id(1);
+    pack::write(cur, v)
+}"#,
+    refused("share the abstract tag Id");
+    FuseExpect::None
+);
+
+run!(
+    pack_refuses_colliding_abstracts_on_read_many,
+    r#"{
+    type Id<'a> = Abstract<i64>;
+    impl<'a> Cast for Id<'a> {};
+    let cur = sys::io::cursor(buffer::from_string(""));
+    let r: Result<[`Eof, Array<[Id<`User>, Id<`Order>]>], [`PackError(string), `InvalidCast(string), sys::io::IOError]> = pack::read_many(cur);
+    r
+}"#,
+    refused("share the abstract tag Id");
+    FuseExpect::None
+);
+
+run!(
+    pack_refuses_function_and_uncastable_abstract_with_data_message,
+    r#"{
+    type Secret = Abstract<i64>;
+    pack::write_bytes(Secret(1))
+}"#,
+    refused("Secret has no Cast implementation");
+    FuseExpect::None
+);
+
+run!(
+    pack_refuses_function_value_with_not_data_message,
+    r#"pack::write_bytes(|x: i64| x)"#,
+    refused("is not data");
+    FuseExpect::None
+);
+
+run!(
+    pack_accepts_variant_wrapped_same_name_abstracts_and_binary_types,
+    r#"{
+    type Id<'a> = Abstract<i64>;
+    impl<'a> Cast for Id<'a> {};
+    type U = `User;
+    type Wrapped = [`U(Id<`User>), `O(Id<`Order>)];
+    let ws: Array<Wrapped> = [`U(Id(1)), `O(Id(2))];
+    let wback: Array<Wrapped> = pack::read(pack::write_bytes(ws)$)$;
+    let tags = array::map(wback, |x| select x {
+        `U(u) => ("user", u.0),
+        `O(o) => ("order", o.0)
+    });
+
+    // Same abstract via alias and abstract beside same-named variant are valid PackData.
+    let same_id: [Id<U>, Id<`User>] = Id(7);
+    let same_back: [Id<U>, Id<`User>] = pack::read(pack::write_bytes(same_id)$)$;
+    let av: Array<[Id<`User>, `Id]> = [Id(9), `Id];
+    let av_back: Array<[Id<`User>, `Id]> = pack::read(pack::write_bytes(av)$)$;
+
+    // bytes, datetime, duration, non-string map keys, mixed primitive/numeric unions remain valid.
+    type Mixed = [i64, f64, string, bytes, datetime, duration];
+    let dt = datetime:"2025-01-02T03:04:05Z";
+    let dur = duration:2.5s;
+    let bs = bytes:SGVsbG8=;
+    let mix: Array<Mixed> = [1, 2.5, "hi", bs, dt, dur];
+    let mix_back: Array<Mixed> = pack::read(pack::write_bytes(mix)$)$;
+    let mp: Map<(i64, string), [bytes, duration]> = {(1, "a") => bs, (2, "b") => dur};
+    let mp_back: Map<(i64, string), [bytes, duration]> = pack::read(pack::write_bytes(mp)$)$;
+
+    (tags, same_back == same_id, av_back == av, mix_back == mix, mp_back == mp)
+}"#,
+    prints(r#"[[["user", i64:1], ["order", i64:2]], true, true, true, true]"#);
+    FuseExpect::Jit
+);
+
+run!(
+    pack_data_bound_hierarchy_subtyping,
+    r#"{
+    let from_json = 'a: JsonData |x: 'a| pack::write_bytes(x)$;
+    let from_toml = 'a: TomlData |x: 'a| pack::write_bytes(x)$;
+    let to_data = 'a: PackData |x: 'a| -> 'a {
+        let need_data = 'd: Data |y: 'd| y;
+        need_data(x)
+    };
+    let a: i64 = pack::read(from_json(42))$;
+    let b: {x: string} = pack::read(from_toml({x: "ok"}))$;
+    let c = to_data([i64:1, f64:2.5, bytes:SGVsbG8=]);
+    (a, b.x, array::len(c))
+}"#,
+    prints(r#"[i64:42, "ok", i64:3]"#);
+    FuseExpect::Jit
+);
+
+run!(
+    pack_data_bound_not_implied_by_data,
+    r#"{
+    let f = 'a: Data |x: 'a| pack::write_bytes(x);
+    f(1)
+}"#,
+    refused("PackData");
+    FuseExpect::None
+);
+
+run!(
+    pack_data_bound_not_implied_by_concrete,
+    r#"{
+    let f = 'a: Concrete + NoError |b: bytes| -> 'a pack::read(b)$;
+    0
+}"#,
+    refused("PackData");
+    FuseExpect::None
+);
+
+run!(
+    pack_data_local_generic_defers_rigid_beside_abstract_to_call_site,
+    r#"{
+    type Id<'a> = Abstract<i64>;
+    impl<'a> Cast for Id<'a> {};
+    let u: Id<`User> = Id(1);
+    let w = 'a: PackData |x: 'a| pack::write_bytes([x, u])$;
+    let back: Array<[i64, Id<`User>]> = pack::read(w(42))$;
+    array::len(back)
+}"#,
+    prints("i64:2");
+    FuseExpect::Jit
+);
+
+run!(
+    pack_data_local_generic_refuses_colliding_call_site,
+    r#"{
+    type Id<'a> = Abstract<i64>;
+    impl<'a> Cast for Id<'a> {};
+    let u: Id<`User> = Id(1);
+    let o: Id<`Order> = Id(2);
+    let w = 'a: PackData |x: 'a| pack::write_bytes([x, u])$;
+    w(o)
+}"#,
+    refused("share the abstract tag Id");
+    FuseExpect::None
+);
+
+run!(
+    pack_data_sealed_module_refuses_rigid_beside_abstract,
+    refused("PackData"),
+    "/test.gx" => "mod m; let result = m::f(42)",
+    "/test/m.gxi" => r#"type Id<'a> = Abstract<i64>; impl<'a> Cast for Id<'a>; val f: fn<'a: PackData>(['a, Id<`User>]) -> Result<bytes, `PackError(string)>"#,
+    "/test/m.gx" => r#"impl<'a> Cast for Id<'a> {}; let f = |x| pack::write_bytes(x)"#
+);
+
+run!(
+    pack_data_typedef_bound_refuses_colliding_abstracts,
+    r#"{
+    type Id<'a> = Abstract<i64>;
+    impl<'a> Cast for Id<'a> {};
+    type OnlyPack<'a: PackData> = 'a;
+    let x: OnlyPack<[Id<`User>, Id<`Order>]> = Id(1);
+    x
+}"#,
+    refused("share the abstract tag Id");
+    FuseExpect::None
+);
+
+run!(
+    toml_write_still_refuses_bare_toml_data_var,
+    r#"{
+    let f = 'a: TomlData |x: 'a| toml::write_str(x);
+    f(1)
+}"#,
+    refused("Data + TomlData");
+    FuseExpect::None
+);
+
+run!(
+    toml_write_sealed_module_refuses_bare_toml_data_var,
+    refused("Data + TomlData"),
+    "/test.gx" => "mod m; let result = m::f(1)",
+    "/test/m.gxi" => "val f: fn<'a: TomlData>(x: 'a) -> Result<string, `TomlError(string)>",
+    "/test/m.gx" => "let f = |x| toml::write_str(x)"
+);

@@ -753,17 +753,27 @@ impl Solving {
                     }
                     if predicates.contains(&Type::Bound(Bound::Data))
                         && predicates.contains(&Type::Bound(Bound::TomlData))
-                        && let Some(why) = dt.toml_write_refusal(env)
                     {
-                        let named = match v.name.starts_with('_') {
-                            true => compact_str::format_compact!("TomlData"),
-                            false => {
-                                compact_str::format_compact!("'{}: TomlData", v.name)
-                            }
-                        };
-                        return Err(
-                            self.placed_at(v, anyhow!("{named} refuses {dt}: {why}"))
-                        );
+                        if let Type::Rigid(r) = &dt {
+                            super::fix::check_toml_write_rigid(
+                                env,
+                                self.sealed,
+                                &v.name,
+                                &dt,
+                                r,
+                            )
+                            .map_err(|e| self.placed_at(v, e))?;
+                        } else if let Some(why) = dt.toml_write_refusal(env) {
+                            let named = match v.name.starts_with('_') {
+                                true => compact_str::format_compact!("TomlData"),
+                                false => {
+                                    compact_str::format_compact!("'{}: TomlData", v.name)
+                                }
+                            };
+                            return Err(
+                                self.placed_at(v, anyhow!("{named} refuses {dt}: {why}"))
+                            );
+                        }
                     }
                 }
             }

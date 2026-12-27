@@ -496,7 +496,7 @@ fn check_and_fuse_inner(
 /// Fill the resolution cell of every name the types of `node` and the
 /// nodes under it hold, once the check has ended, as a definition's table
 /// seeds its body's rows (`DefTable::record`): a value carries the types
-/// it was built at (`typ::regular`). A module's statements are seeded
+/// it was built at. A module's statements are seeded
 /// under the module's own env (`Module::typecheck1_nodes`).
 pub(crate) fn seed_node_types(env: &Env, node: &Node, seen: &mut typ::PinnedNodeSet) {
     stack::ensure_sufficient(|| {

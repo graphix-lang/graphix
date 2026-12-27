@@ -61,7 +61,13 @@ whose keys are scalars as an object. Every union a json/toml read or
 write holds is one member beside null, or variants and abstract types
 under distinct tags: `[i64, string]`, `[Port, u8]` and `` [string, `A] ``
 are refused (`JsonData`/`TomlData`); tag the members, `` [`N(i64),
-`S(string)] ``.
+`S(string)] ``. `pack` and `db` preserve composite and abstract kinds on
+the wire and require `PackData`: mixed primitive/composite unions,
+`bytes`, `datetime`, `duration`, non-string map keys, and unions of
+abstracts with distinct names all pass, while any union holding two
+distinct abstract types with the same bare name (such as
+`` [Id<`User>, Id<`Order>] `` or `[ma::Id, mb::Id]`) is refused; wrap
+colliding members in distinct variants.
 
 A datetime and a duration have TWO text forms: interpolation, `println`
 and `sprintf` write `2020-01-01 00:00:00 UTC` and `90.s`; `cast<string>`
@@ -126,7 +132,8 @@ naming the failing path; behind `$` the binding stays bottom and logs once
 to stderr (`ignored error in ..`), so read stderr first when a subscribed
 value never arrives.
 
-Unlike `json` and `toml`, `sys::net` does not enforce `JsonData` so that
+Unlike `json`, `toml`, `pack`, and `db`, `sys::net` does not enforce
+`JsonData` or `PackData` so that
 programs can read arbitrary unmarked data from non-Graphix services. A
 union whose members share an unmarked wire form (`[Array<i64>, (i64,
 i64)]`, `` [string, `A] ``) therefore resolves on read by cast priority
@@ -138,6 +145,8 @@ and must round-trip unambiguously.
 ```graphix,cases
 no "JsonData refuses" let v: [i64, string] = 1; json::write_str(v)
 ok let v: [`N(i64), `S(string)] = `N(1); json::write_str(v)
+no "PackData refuses" type Id<'a> = Abstract<i64>; impl<'a> Cast for Id<'a> {}; let v: [Id<`User>, Id<`Order>] = Id(1); pack::write_bytes(v)
+ok let v: [i64, string, bytes] = 1; pack::write_bytes(v)
 ok cast<[`Star, `Moon]>("Star")
 ok cast<string>(`Star)
 ok cast<[`Line({x: f64}), `Dot]>(["Line", [["x", 1.0]]])

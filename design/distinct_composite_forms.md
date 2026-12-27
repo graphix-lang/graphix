@@ -62,8 +62,12 @@ arrays need no tag.
   `validate_marked_data` (markers only in composite headers, sorted
   struct fields, variant tags, list tails, abstract tags). Other abstract
   values remain forbidden. Abstract values cross through `Cast` and carry
-  their `Kind::Abstract` type name tag, so unions of abstracts (such as
-  `[B, i64]` and `[Meters, Feet]`) round-trip faithfully.
+  their `Kind::Abstract` bare type name tag, so unions of abstract types
+  with distinct names (such as `[B, i64]` and `[Meters, Feet]`) round-trip
+  faithfully; unions of distinct abstract types sharing one bare name
+  (such as `[Id<`User>, Id<`Order>]` or `[ma::Id, mb::Id]`) are refused
+  statically by the `PackData` bound on `pack` and `db` (keeping `Data`
+  permissive for `sys::net` and keeping the compact wire format unchanged).
 - Rust readers (the derives, and the gui/tui hand impls that read a
   bare variant as a string) either see stripped values or learn the
   marker.
@@ -223,8 +227,10 @@ values in Rust use `rep` or a `GraphixShape` derive.
   `rep::encode_marked_data` with compact 1-byte `0x80..=0x87` framing);
   their reader, `rep::decode_marked_data`, decodes compact framing and
   legacy `< 0x80` data, admitting markers only in well-formed composites
-  and tagged abstracts, with no other abstract value admitted. Image reads
-  admit markers within the image session.
+  and tagged abstracts, with no other abstract value admitted. `pack` and
+  `db` require `PackData` (`Data` plus no union holding two distinct
+  abstract types with the same bare name), while `sys::net` keeps `Data`.
+  Image reads admit markers within the image session.
   A primitive `array` holds
   arrays only; `cast<string>` of a bare variant is its tag.
 

@@ -73,7 +73,6 @@ pub use ops::UnresolvableRef;
 mod print;
 pub use print::{Brief, Noted};
 mod readoff;
-pub(crate) mod regular;
 pub mod rigid;
 pub use rigid::{
     RigidBuilt, RigidGroup, RigidGroupId, RigidId, RigidRef, seal_reachable_cells_memo,
@@ -91,7 +90,7 @@ pub use setops::strictly_identical;
 #[doc(hidden)]
 pub mod settle;
 mod textdata;
-pub use textdata::{TextRefusal, toml_root_refusal};
+pub use textdata::{PackRefusal, TextRefusal, toml_root_refusal};
 pub(crate) mod tval;
 #[doc(hidden)]
 pub mod tvar;
@@ -1094,7 +1093,7 @@ impl TypeRef {
                  declare: add {bound} to the bound of '{name}"
             )
         };
-        for ((_, bound), arg) in def.params.iter().zip(self.params.iter()) {
+        for ((param_name, bound), arg) in def.params.iter().zip(self.params.iter()) {
             let Some(bound) = bound else { continue };
             let bound = bound.replace_tvars(&known);
             if bound.has_param() {
@@ -1129,9 +1128,25 @@ impl TypeRef {
                         }
                     }
                     if !arg.has_param() {
-                        match bound.check_contains(env, arg) {
-                            Err(e) if unseen(&e) => (),
-                            held => held?,
+                        if matches!(
+                            bound,
+                            Type::Bound(
+                                Bound::PackData | Bound::JsonData | Bound::TomlData
+                            )
+                        ) && !arg.has_unbound()
+                            && let Some(r) = bounds::check_typedef_data_bound(
+                                env, param_name, &bound, arg,
+                            )
+                        {
+                            match r {
+                                Err(e) if unseen(&e) => (),
+                                held => held?,
+                            }
+                        } else {
+                            match bound.check_contains(env, arg) {
+                                Err(e) if unseen(&e) => (),
+                                held => held?,
+                            }
                         }
                     }
                 }
@@ -1305,7 +1320,7 @@ impl TypeRef {
                  declare: add {bound} to the bound of '{name}"
             )
         };
-        for ((_, bound), arg) in def.params.iter().zip(self.params.iter()) {
+        for ((param_name, bound), arg) in def.params.iter().zip(self.params.iter()) {
             let Some(bound) = bound else { continue };
             let bound = bound.replace_tvars(&known);
             if bound.has_param() {
@@ -1324,7 +1339,18 @@ impl TypeRef {
                         }
                     }
                     if !arg.has_unbound() && !bound.has_unbound() && !arg.has_param() {
-                        bound.check_contains(env, arg)?
+                        if matches!(
+                            bound,
+                            Type::Bound(
+                                Bound::PackData | Bound::JsonData | Bound::TomlData
+                            )
+                        ) && let Some(r) =
+                            bounds::check_typedef_data_bound(env, param_name, &bound, arg)
+                        {
+                            r?
+                        } else {
+                            bound.check_contains(env, arg)?
+                        }
                     }
                 }
             }
@@ -1528,9 +1554,14 @@ pub enum Bound {
     /// cell, which neither orders nor names what it points to, so values
     /// of the type order, hash and compare by value alone.
     Ordered,
-    /// The conjunct `'a: JsonData`: every union in whatever binds the cell
-    /// tells its members apart by a tag ([`Type::text_refusal`]), so what
-    /// `json::read` reads is what was written; an open cell holds.
+    /// The conjunct `'a: PackData`: `Data`, plus no union anywhere in
+    /// whatever binds the cell holds two distinct abstract types sharing the
+    /// same bare type name ([`Type::pack_refusal`]), so what `pack` and `db`
+    /// write reads back as the same type; an open cell holds.
+    PackData,
+    /// The conjunct `'a: JsonData`: `Data`, and every union in whatever binds
+    /// the cell tells its members apart by a tag ([`Type::text_refusal`]), so
+    /// what `json::read` reads is what was written; an open cell holds.
     JsonData,
     /// `JsonData` for TOML.
     TomlData,
@@ -1708,6 +1739,7 @@ impl Debug for Type {
             Self::Bound(Bound::NoError) => f.write_str("NoError"),
             Self::Bound(Bound::Discernible) => f.write_str("Discernible"),
             Self::Bound(Bound::Ordered) => f.write_str("Ordered"),
+            Self::Bound(Bound::PackData) => f.write_str("PackData"),
             Self::Bound(Bound::JsonData) => f.write_str("JsonData"),
             Self::Bound(Bound::TomlData) => f.write_str("TomlData"),
             Self::Primitive(p) => f.debug_tuple("Primitive").field(p).finish(),
@@ -1806,6 +1838,7 @@ mod tag {
     pub const SCHEME: u8 = 31;
     pub const LOCAL: u8 = 32;
     pub const RIGID: u8 = 33;
+    pub const PACK_DATA: u8 = 34;
 }
 
 pub(super) fn key_text(s: &str, out: &mut Vec<u8>) {
@@ -1876,6 +1909,7 @@ impl Type {
             Type::Bound(Bound::NoError) => out.put_u8(tag::NO_ERROR),
             Type::Bound(Bound::Discernible) => out.put_u8(tag::DISCERNIBLE),
             Type::Bound(Bound::Ordered) => out.put_u8(tag::ORDERED),
+            Type::Bound(Bound::PackData) => out.put_u8(tag::PACK_DATA),
             Type::Bound(Bound::JsonData) => out.put_u8(tag::JSON_DATA),
             Type::Bound(Bound::TomlData) => out.put_u8(tag::TOML_DATA),
             Type::Primitive(p) => {
@@ -2031,6 +2065,7 @@ impl Type {
             Type::Bound(Bound::NoError) => Ok(buf.put_u8(tag::NO_ERROR)),
             Type::Bound(Bound::Discernible) => Ok(buf.put_u8(tag::DISCERNIBLE)),
             Type::Bound(Bound::Ordered) => Ok(buf.put_u8(tag::ORDERED)),
+            Type::Bound(Bound::PackData) => Ok(buf.put_u8(tag::PACK_DATA)),
             Type::Bound(Bound::JsonData) => Ok(buf.put_u8(tag::JSON_DATA)),
             Type::Bound(Bound::TomlData) => Ok(buf.put_u8(tag::TOML_DATA)),
             Type::Primitive(p) => {
@@ -2134,6 +2169,7 @@ impl Type {
             tag::NO_ERROR => Type::Bound(Bound::NoError),
             tag::DISCERNIBLE => Type::Bound(Bound::Discernible),
             tag::ORDERED => Type::Bound(Bound::Ordered),
+            tag::PACK_DATA => Type::Bound(Bound::PackData),
             tag::JSON_DATA => Type::Bound(Bound::JsonData),
             tag::TOML_DATA => Type::Bound(Bound::TomlData),
             tag::PRIMITIVE => Type::Primitive(PackTrait::decode(buf)?),

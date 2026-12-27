@@ -116,7 +116,7 @@ fn union_members_expand_each_name_once() {
     let (env, t) = typed(&defs, "[L20, `D]");
     let walk = Walk::new(&env);
     let mut out = SmallVec::new();
-    walk.members(&t, &mut out, &mut vec![]);
+    walk.members(&t, &mut out, &mut vec![], None);
     let leaves: Vec<String> = out.iter().map(|(h, _)| h.to_string()).collect();
     assert_eq!(leaves, ["`A", "`B", "`A", "`C", "`D"]);
     assert!(t.text_refusal(&env).is_none());
@@ -150,4 +150,73 @@ fn shared_dag_walks_linearly() {
     assert!(t.text_refusal(&env).is_none());
     let steps = WALK_STEPS.with(|n| n.get());
     assert!(steps <= 128, "{steps} walk steps over a depth-30 shared DAG");
+}
+
+#[test]
+fn pack_refusal_catches_shared_abstract_tags_and_walks_dags_linearly() {
+    use crate::{
+        BindId, SourcePosition,
+        env::ImplDef,
+        expr::{ModPath, Origin},
+        typ::CoreTrait,
+    };
+    use imhm::Map;
+    use triomphe::Arc;
+
+    let (mut env, _) = typed(
+        &[
+            ("Id<'a>", "Abstract<i64>"),
+            ("Meters", "Abstract<f64>"),
+            ("Feet", "Abstract<f64>"),
+            ("Wrap", "Abstract<[Id<`User>, Id<`Order>]>"),
+        ],
+        "i64",
+    );
+    let root = ModPath::root();
+    let ori = Arc::new(Origin::default());
+    let pos = SourcePosition::default();
+    for name in ["Meters", "Feet", "Wrap"] {
+        env.register_impl(Arc::new(ImplDef {
+            trait_id: CoreTrait::Cast.id(),
+            trait_anchor: BindId::new(),
+            target: Type::Abstract {
+                id: AbstractId::of(&root, name),
+                params: TypSlice::from_iter([]),
+            },
+            params: Arc::from_iter([]),
+            scope: root.clone(),
+            methods: Map::new(),
+            declared: false,
+            load: None,
+            pos,
+            ori: ori.clone(),
+        }))
+        .unwrap();
+    }
+
+    let check = |s: &str| {
+        let t = parse_type(s).unwrap().scope_refs(&root);
+        t.seed_refs(&env);
+        t.pack_refusal(&env)
+    };
+    let why = check("[Id<`User>, Id<`Order>]").expect("colliding Id");
+    let (_, msg) = why.told(&parse_type("[Id<`User>, Id<`Order>]").unwrap());
+    assert!(msg.contains("share the abstract tag Id"), "{msg}");
+    assert!(check("Array<[Id<`User>, Id<`Order>]>").is_some());
+    assert!(check("{x: [Id<`User>, Id<`Order>]}").is_some());
+    assert!(check("Error<[Id<`User>, Id<`Order>]>").is_some());
+    assert!(check("Wrap").is_some());
+    assert!(check("[Meters, Feet]").is_none());
+    assert!(check("[i64, string, bytes, duration, datetime]").is_none());
+    assert!(check("[Id<`User>, `Id]").is_none());
+
+    // Shared structural DAG walks linearly in pack_refusal too.
+    let mut t = Type::Primitive(Typ::I64.into());
+    for _ in 0..30 {
+        t = Type::Tuple(TypSlice::from_iter([t.clone(), t]));
+    }
+    WALK_STEPS.with(|n| n.set(0));
+    assert!(t.pack_refusal(&env).is_none());
+    let steps = WALK_STEPS.with(|n| n.get());
+    assert!(steps <= 128, "{steps} pack_walk steps over a depth-30 shared DAG");
 }

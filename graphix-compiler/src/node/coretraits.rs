@@ -16,12 +16,12 @@ use super::{
 };
 use crate::{
     ApplyView, BindId, CFlag, CompileCtx, Event, ExecCtx, LambdaId, Node, NodeView,
-    Notify, Scope, SourcePosition, TagValue, TypArc, TypSlice,
+    Notify, Scope, SourcePosition, TagValue, TypArc,
     abstract_value::{self, CastHook, GxAbstract, ValueHookDispatch},
     branch::RtView,
     env::{Env, ImplDef},
     expr::{At, Expr, ExprId},
-    typ::{AbstractId, CoreTrait, FnType, TVar, Type, TypeDefId, strictly_identical},
+    typ::{AbstractId, CoreTrait, FnType, TVar, Type, TypeDefId},
 };
 use ahash::{AHashMap, AHashSet};
 use anyhow::{Result, anyhow};
@@ -680,47 +680,6 @@ fn warn_pair_bottom(t: CoreTrait, a: &GxAbstract, answer: impl std::fmt::Display
     );
 }
 
-/// The common abstract type for a pair of values of the same abstract id:
-/// returns `Some` when their parameter lists are mutually equivalent or lift
-/// through an uninhabited (`Bottom`) type parameter, and `None` when they
-/// are incompatible instantiations (falling back to structural semantics).
-fn common_typ(env: &Env, a: &GxAbstract, b: &GxAbstract) -> Option<Type> {
-    if a.id != b.id || a.params.len() != b.params.len() {
-        return None;
-    }
-    if a.params.is_empty() {
-        return Some(a.typ());
-    }
-    let mut params: SmallVec<[Type; 4]> = SmallVec::with_capacity(a.params.len());
-    let mut lifted = false;
-    for (pa, pb) in a.params.iter().zip(b.params.iter()) {
-        if strictly_identical(pa, pb) {
-            params.push(pa.clone());
-        } else if matches!(pa, Type::Bottom) {
-            params.push(pb.clone());
-            lifted = true;
-        } else if matches!(pb, Type::Bottom) {
-            params.push(pa.clone());
-            lifted = true;
-        } else if pa.decided_holds(env, pb).unwrap_or(false)
-            && pb.decided_holds(env, pa).unwrap_or(false)
-        {
-            params.push(pa.clone());
-        } else {
-            return None;
-        }
-    }
-    let merged = Type::Abstract { id: a.id, params: TypSlice::from_iter(params) };
-    if lifted {
-        let holds_a = merged.decided_holds(env, &a.typ()).unwrap_or(false);
-        let holds_b = merged.decided_holds(env, &b.typ()).unwrap_or(false);
-        if !holds_a || !holds_b {
-            return None;
-        }
-    }
-    Some(merged)
-}
-
 /// For a value `a` carrying a `Bottom` parameter, find `Eq` impl targets on
 /// `a.id` that hold `a.typ()`. Returns `Some(Some(t))` when a single concrete
 /// impl matches, `Some(None)` when multiple or parametric impls match (so
@@ -762,7 +721,7 @@ fn pair(
     a: &GxAbstract,
     b: &GxAbstract,
 ) -> Option<Option<Value>> {
-    let typ = common_typ(&ctx.env, a, b)?;
+    let typ = a.common_typ(&ctx.env, b)?;
     call_hook(ctx, m, &typ, &[as_value(a), as_value(b)]).ran()
 }
 

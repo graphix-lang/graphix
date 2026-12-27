@@ -32,9 +32,13 @@ more space-efficient than JSON or TOML and supports the full range of
 data types including bytes, datetime, and duration. Tuple, struct,
 variant, list, and abstract kinds are preserved (using compact 1-byte
 kind framing), so a value in a union reads back as the same kind:
-abstract values carry their type name tag alongside their `Cast` data, so
-unions such as `[B, i64]`, `[Array<B>, Array<i64>]`, and `[Meters, Feet]`
-round-trip faithfully.
+abstract values carry their bare type name tag alongside their `Cast`
+data, so unions of abstract types with distinct names — such as
+`[B, i64]`, `[Array<B>, Array<i64>]`, and `[Meters, Feet]` — round-trip
+faithfully. Because the tag is the bare type name, `pack` requires
+`PackData`, which refuses any union holding two distinct abstract types
+with the same bare name (such as `[Id<`User>, Id<`Order>]` or
+`[ma::Id, mb::Id]`); wrap colliding members in distinct variants.
 
 The reader also accepts older unmarked or legacy-marked data. A kind
 erased by an older writer cannot be recovered from an ambiguous union

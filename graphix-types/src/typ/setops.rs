@@ -1358,6 +1358,7 @@ impl<'a> Identity<'a> {
             | (Type::Bound(Bound::NoError), Type::Bound(Bound::NoError))
             | (Type::Bound(Bound::Discernible), Type::Bound(Bound::Discernible))
             | (Type::Bound(Bound::Ordered), Type::Bound(Bound::Ordered))
+            | (Type::Bound(Bound::PackData), Type::Bound(Bound::PackData))
             | (Type::Bound(Bound::JsonData), Type::Bound(Bound::JsonData))
             | (Type::Bound(Bound::TomlData), Type::Bound(Bound::TomlData))
             | (Type::Bound(Bound::Singleton), Type::Bound(Bound::Singleton)) => true,

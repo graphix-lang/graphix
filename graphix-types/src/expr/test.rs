@@ -595,6 +595,7 @@ fn bound(inner: impl Strategy<Value = Type>) -> impl Strategy<Value = Type> {
         Bound::NoError,
         Bound::Discernible,
         Bound::Ordered,
+        Bound::PackData,
         Bound::JsonData,
         Bound::TomlData,
     ]);

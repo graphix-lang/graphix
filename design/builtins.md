@@ -205,7 +205,10 @@ thread-local `FastMemo`, never in state. A type-directed builtin
 refuses the target where it settles open or holds a reference (data
 can't be one; the run-time cast refuses one too) or an abstract type
 with no `Cast` impl, `json::read`'s and `toml::read`'s target is also
-`'b: JsonData`/`TomlData`, and so are the json and toml writers' values
+`'b: JsonData`/`TomlData`, and so are the json and toml writers' values;
+`pack` and `db` require `PackData` (`Data` plus `Type::pack_refusal`,
+refusing any union holding two distinct abstract types with the same bare
+name), while `sys::net` keeps `Data`
 (`Type::text_refusal`: every union in the type is one member beside
 null, or members each carrying a tag, a variant's or an abstract type's
 name (none inside the data a `from_value` reads, where abstract values are

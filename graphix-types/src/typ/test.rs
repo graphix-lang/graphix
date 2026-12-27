@@ -122,8 +122,7 @@ fn tvar_claim_handles_deep_feeder_chain_without_overflow() {
 }
 
 #[test]
-fn readoff_and_fntyp_and_regular_key_scale_linearly_on_shared_dags() {
-    let (env, dag) = pair_dag(30, false);
+fn readoff_and_fntyp_scale_linearly_on_shared_dags() {
     let tv = TVar::empty_named(literal!("x"));
     let mut cur = Type::TVar(tv.clone());
     for _ in 0..30 {
@@ -140,9 +139,6 @@ fn readoff_and_fntyp_and_regular_key_scale_linearly_on_shared_dags() {
     };
     let named = ft.name_auto_variables(&[]);
     assert_eq!(named.args.len(), 1);
-    let frozen = cur.frozen(&env);
-    let _ = regular::key(&[dag]);
-    let _ = regular::key(&[frozen]);
     let _ = Type::Fn(TypArc::new(ft)).read_off(&[]);
 }
 

@@ -2043,7 +2043,11 @@ impl SubMode for Solving {
         if self.sealed && !matches!(a, Type::TVar(_) | Type::Rigid(_)) && a.has_rigid() {
             if matches!(
                 bound,
-                Bound::Ordered | Bound::Discernible | Bound::Data | Bound::Concrete
+                Bound::Ordered
+                    | Bound::Discernible
+                    | Bound::Data
+                    | Bound::Concrete
+                    | Bound::PackData
             ) {
                 let mut reached = SmallVec::new();
                 compared_vars(env, a, bound, false, &mut reached);
@@ -2056,6 +2060,22 @@ impl SubMode for Solving {
                             printed_rigid_name(v)
                         )
                         .into());
+                    }
+                }
+                if bound == Bound::PackData {
+                    let mut data_reached = SmallVec::new();
+                    compared_vars(env, a, Bound::Data, false, &mut data_reached);
+                    let data_bound = Type::Bound(Bound::Data);
+                    for v in data_reached.iter() {
+                        if !v.conjunct_implies(env, &data_bound)? {
+                            let _msg = Message::enter();
+                            return Err(anyhow!(
+                                "the implementation requires '{}: Data, which the \
+                                 signature does not declare",
+                                printed_rigid_name(v)
+                            )
+                            .into());
+                        }
                     }
                 }
             }

@@ -92,6 +92,11 @@ impl Type {
                     (Type::Bound(Bound::Ordered), Type::Bound(Bound::Discernible))
                         | (Type::Bound(Bound::Singleton), Type::Bound(Bound::OneNumber))
                         | (Type::Bound(Bound::Concrete), Type::Bound(Bound::Data))
+                        | (Type::Bound(Bound::PackData), Type::Bound(Bound::Data))
+                        | (Type::Bound(Bound::JsonData), Type::Bound(Bound::PackData))
+                        | (Type::Bound(Bound::JsonData), Type::Bound(Bound::Data))
+                        | (Type::Bound(Bound::TomlData), Type::Bound(Bound::PackData))
+                        | (Type::Bound(Bound::TomlData), Type::Bound(Bound::Data))
                 )
             {
                 return Ok(true);
@@ -553,14 +558,14 @@ fn write_members(f: &mut impl std::fmt::Write, members: &[&Type]) -> std::fmt::R
 /// Whether `self` is a `Type::Rigid` or `Type::TVar` holding a `Data` bound.
 fn has_open_data_cell(t: &Type, seen: &mut PinnedNodeSet) -> bool {
     ensure_sufficient(|| match t {
-        Type::Rigid(r) => r.requires_data(),
+        Type::Rigid(r) => r.requires_any_data(),
         Type::TVar(tv) => {
             if !seen.insert_id(tv.cell_addr()) {
                 return false;
             }
             match tv.binding() {
                 Some(b) => has_open_data_cell(&b, seen),
-                None => tv.requires_data(),
+                None => tv.requires_any_data(),
             }
         }
         t => {
@@ -615,7 +620,7 @@ impl<'a> DataMeet<'a> {
             let other = t[1 - i];
             match t[i] {
                 Type::Rigid(r) => {
-                    return (r.requires_data()
+                    return (r.requires_any_data()
                         && !self.own[i].contains(r.name())
                         && (other.holds_fn(self.env) || other.holds_ref(self.env)))
                     .then(|| other.clone());
@@ -627,7 +632,7 @@ impl<'a> DataMeet<'a> {
                             t[i] = &b;
                             self.walk(t)
                         }
-                        None => (tv.requires_data()
+                        None => (tv.requires_any_data()
                             && !self.own[i].contains(&tv.name)
                             && (other.holds_fn(self.env) || other.holds_ref(self.env)))
                         .then(|| other.clone()),
@@ -1098,10 +1103,10 @@ impl Type {
     fn uncastable_refusal(&self, env: &Env, t: &Self) -> Option<anyhow::Error> {
         let open = |t: &Type| {
             find_open_cell(t, true, &mut |tv| {
-                tv.requires_concrete() || tv.requires_data()
+                tv.requires_concrete() || tv.requires_any_data()
             })
             .is_some()
-                || t.first_rigid(&|r| r.requires_concrete() || r.requires_data())
+                || t.first_rigid(&|r| r.requires_concrete() || r.requires_any_data())
                     .is_some()
         };
         if !open(self) && !open(t) {

@@ -290,6 +290,9 @@ impl Type {
             (Type::Bound(Bound::Ordered), _) => {
                 matches!(other, Type::Bound(Bound::Ordered))
             }
+            (Type::Bound(Bound::PackData), _) => {
+                matches!(other, Type::Bound(Bound::PackData))
+            }
             (Type::Bound(Bound::JsonData), _) => {
                 matches!(other, Type::Bound(Bound::JsonData))
             }
@@ -426,6 +429,7 @@ impl Type {
                 matches!(other, Type::Bound(Bound::Discernible))
             }
             Type::Bound(Bound::Ordered) => matches!(other, Type::Bound(Bound::Ordered)),
+            Type::Bound(Bound::PackData) => matches!(other, Type::Bound(Bound::PackData)),
             Type::Bound(Bound::JsonData) => matches!(other, Type::Bound(Bound::JsonData)),
             Type::Bound(Bound::TomlData) => matches!(other, Type::Bound(Bound::TomlData)),
             Type::Primitive(a) => matches!(other, Type::Primitive(b) if a == b),
@@ -618,6 +622,7 @@ impl Type {
             Type::Bound(Bound::Ordered) => 31,
             Type::Bound(Bound::JsonData) => 32,
             Type::Bound(Bound::TomlData) => 33,
+            Type::Bound(Bound::PackData) => 34,
         }
     }
 

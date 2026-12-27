@@ -318,6 +318,17 @@ pub(super) fn compared_vars(
                             go(env, p, bound, follow_lowers, out, seen, seen_addrs);
                         }
                     }
+                    Bound::PackData => {
+                        if (env.written_as_representation_type(*id, params)
+                            || env.read_as_representation_type(*id, params))
+                            && !seen.iter().any(|x| strictly_identical(x, &s))
+                            && let Some(made) = env.abstract_reps.get(id)
+                        {
+                            seen.push(s.clone());
+                            let rep = made.instantiate_with(params);
+                            go(env, &rep, bound, follow_lowers, out, seen, seen_addrs);
+                        }
+                    }
                     _ => (),
                 },
                 named @ Type::Ref(_) => {
@@ -803,6 +814,45 @@ fn decided_before(
          {was}, and a decided member takes no other type"
     );
     Told::over(e, &told)
+}
+
+/// When a `Data + TomlData` sink (`toml::write_str` / `toml::write_bytes`)
+/// receives a rigid type variable `r`, verify either `r` has no TOML write
+/// refusal and declares `Data` (so callers enforce TOML write-root rules) or
+/// `r`'s own non-predicate bound already guarantees a valid TOML table root.
+pub(super) fn check_toml_write_rigid(
+    env: &Env,
+    sealed: bool,
+    sink_name: &ArcStr,
+    t: &Type,
+    r: &RigidRef,
+) -> Result<()> {
+    if let Some(why) = t.toml_write_refusal(env) {
+        let named = match sink_name.starts_with('_') {
+            true => format_compact!("TomlData"),
+            false => format_compact!("'{sink_name}: TomlData"),
+        };
+        bail!("{named} refuses {t}: {why}")
+    }
+    let has_table_bound = r
+        .bounds()
+        .iter()
+        .any(|c| !c.is_predicate() && !c.is_trait_ref(env) && !matches!(c, Type::Any));
+    if !r.requires_data() && !has_table_bound {
+        let _msg = Message::enter();
+        let rname = printed_rigid_name(r);
+        match sealed {
+            true => bail!(
+                "the implementation requires '{rname}: Data + TomlData, which the \
+                 signature does not declare"
+            ),
+            false => bail!(
+                "the body needs '{rname} within Data + TomlData, which the signature \
+                 does not declare: write '{rname}: Data + TomlData"
+            ),
+        }
+    }
+    Ok(())
 }
 
 impl Solving {
@@ -2422,13 +2472,43 @@ impl Solving {
             Ok(())
         };
         if let Type::Bound(
-            bound @ (Bound::Ordered | Bound::Discernible | Bound::Data | Bound::Concrete),
+            bound @ (Bound::Ordered
+            | Bound::Discernible
+            | Bound::Data
+            | Bound::Concrete
+            | Bound::PackData),
         ) = b
         {
             let mut reached = SmallVec::new();
             compared_vars(env, t, *bound, true, &mut reached);
             for v in reached.iter() {
                 check_var(v)?;
+            }
+            if *bound == Bound::PackData {
+                let mut data_reached = SmallVec::new();
+                compared_vars(env, t, Bound::Data, true, &mut data_reached);
+                let data_bound = Type::Bound(Bound::Data);
+                for v in data_reached.iter() {
+                    if !v.conjunct_implies(env, &data_bound)? {
+                        if let Some(lacks) =
+                            v.undeclared_needs(env, &[data_bound.clone()])?
+                        {
+                            bail!("{lacks}");
+                        }
+                        let _msg = Message::enter();
+                        let name = printed_rigid_name(v);
+                        match self.sealed {
+                            true => bail!(
+                                "the implementation requires '{name}: Data, which the \
+                                 signature does not declare"
+                            ),
+                            false => bail!(
+                                "the body needs '{name} within Data, which the signature \
+                                 does not declare: add Data to the bound of '{name}"
+                            ),
+                        }
+                    }
+                }
             }
         } else if is_predicate(env, b)
             && let Type::Rigid(v) = &stands_for(env, t)?
@@ -2527,13 +2607,8 @@ impl Solving {
             }
             if bounds.contains(&Type::Bound(Bound::Data))
                 && bounds.contains(&Type::Bound(Bound::TomlData))
-                && let Some(why) = t.toml_write_refusal(env)
             {
-                let named = match name.starts_with('_') {
-                    true => format_compact!("TomlData"),
-                    false => format_compact!("'{name}: TomlData"),
-                };
-                bail!("{named} refuses {t}: {why}")
+                check_toml_write_rigid(env, self.sealed, name, t, r)?;
             }
             return Ok(());
         }
@@ -2588,7 +2663,23 @@ impl Solving {
                         .not_data(env, &[], [t, t])
                         .unwrap_or_else(|| t.no_data()));
                 }
+                Type::Bound(Bound::PackData) => {
+                    if !t.data_holds(env) {
+                        return Err(t
+                            .not_data(env, &[], [t, t])
+                            .unwrap_or_else(|| t.no_data()));
+                    }
+                    if let Some(why) = t.pack_refusal(env) {
+                        let (what, why) = why.told(t);
+                        bail!("{} refuses {what}: {why}", named(p))
+                    }
+                }
                 Type::Bound(b @ (Bound::JsonData | Bound::TomlData)) => {
+                    if !t.data_holds(env) {
+                        return Err(t
+                            .not_data(env, &[], [t, t])
+                            .unwrap_or_else(|| t.no_data()));
+                    }
                     let format = match b {
                         Bound::JsonData => "JSON",
                         _ => "TOML",

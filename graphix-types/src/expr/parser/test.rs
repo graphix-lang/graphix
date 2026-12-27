@@ -2235,6 +2235,7 @@ fn list_is_a_reserved_type_name() {
         "NoError",
         "Discernible",
         "Ordered",
+        "PackData",
         "JsonData",
         "TomlData",
     ] {

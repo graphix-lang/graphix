@@ -14,7 +14,7 @@
 use crate::{
     TypSlice,
     env::Env,
-    typ::{AbstractId, PinnedKeySet, Typ, Type, TypeDefId},
+    typ::{AbstractId, PinnedKeySet, RigidRef, Typ, Type, TypeDefId, print::BriefAsIs},
 };
 use ahash::{AHashMap, AHashSet};
 use arcstr::ArcStr;
@@ -22,6 +22,131 @@ use compact_str::{CompactString, format_compact};
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::fmt::Write;
+
+/// Why pack or db may not read back what they write of a type
+/// ([`Type::pack_refusal`]): pack and db tag abstract values by their
+/// unqualified type name, so two distinct abstract members of a union that
+/// share one name write identically on the wire.
+#[derive(Debug, Clone)]
+pub enum PackRefusal {
+    /// Two distinct abstract members of a union share one bare type name.
+    SharedTag { union: Type, tag: ArcStr, a: Type, b: Type },
+    /// A rigid type variable whose bound does not rule out an abstract type
+    /// with tag `tag` stands beside an abstract member carrying `tag`.
+    OpenBesideAbstract { union: Type, rigid: Type, other: Type, tag: ArcStr },
+    /// Two distinct rigid type variables whose bounds do not rule out
+    /// colliding abstract types stand together in a union.
+    OpenPair { union: Type, a: Type, b: Type },
+}
+
+impl PackRefusal {
+    /// What is refused of the type `t`, and why, in the words a `PackData`
+    /// refusal gives.
+    pub fn told(&self, t: &Type) -> (CompactString, CompactString) {
+        let r = |t: &Type| t.resolve_tvars();
+        let what = format_compact!("{}", BriefAsIs(&r(t)));
+        match self {
+            Self::SharedTag { union, tag, a, b } => (
+                what,
+                format_compact!(
+                    "{} and {} in {} share the abstract tag {tag}, so what one \
+                     writes as packed data may read back as the other (wrap \
+                     colliding members in distinct variants)",
+                    BriefAsIs(&r(a)),
+                    BriefAsIs(&r(b)),
+                    BriefAsIs(&r(union))
+                ),
+            ),
+            Self::OpenBesideAbstract { union, rigid, other, tag } => (
+                what,
+                format_compact!(
+                    "{} and {} in {} may share the abstract tag {tag}, so what \
+                     one writes as packed data may read back as the other (wrap \
+                     colliding members in distinct variants)",
+                    BriefAsIs(&r(rigid)),
+                    BriefAsIs(&r(other)),
+                    BriefAsIs(&r(union))
+                ),
+            ),
+            Self::OpenPair { union, a, b } => (
+                what,
+                format_compact!(
+                    "{} and {} in {} may instantiate to abstract types sharing \
+                     one tag, so what one writes as packed data may read back as \
+                     the other (wrap colliding members in distinct variants)",
+                    BriefAsIs(&r(a)),
+                    BriefAsIs(&r(b)),
+                    BriefAsIs(&r(union))
+                ),
+            ),
+        }
+    }
+
+    fn into_text_refusal(self) -> TextRefusal {
+        match self {
+            Self::SharedTag { union, tag, a, b } => {
+                TextRefusal::SharedTag { union, tag, a, b }
+            }
+            Self::OpenBesideAbstract { union, rigid, .. } => {
+                TextRefusal::Untagged { union, member: rigid, read_by: None }
+            }
+            Self::OpenPair { union, a, .. } => {
+                TextRefusal::Untagged { union, member: a, read_by: None }
+            }
+        }
+    }
+}
+
+/// Which abstract bare names a type can stand for at the head of a union.
+enum AbstractTags {
+    /// Unbounded (could instantiate to any abstract type).
+    Any,
+    /// Only abstract types whose bare names are in this set (empty = none).
+    Only(SmallVec<[ArcStr; 4]>),
+}
+
+impl AbstractTags {
+    fn union_with(&mut self, other: Self) {
+        match (self, other) {
+            (Self::Any, _) => (),
+            (s, Self::Any) => *s = Self::Any,
+            (Self::Only(a), Self::Only(b)) => {
+                for tag in b {
+                    if !a.contains(&tag) {
+                        a.push(tag);
+                    }
+                }
+            }
+        }
+    }
+
+    fn intersect_with(&mut self, other: Self) {
+        match (self, other) {
+            (_, Self::Any) => (),
+            (s @ Self::Any, o) => *s = o,
+            (Self::Only(a), Self::Only(b)) => a.retain(|tag| b.contains(tag)),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Only(ts) if ts.is_empty())
+    }
+
+    fn admits_tag(&self, tag: &str) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Only(ts) => ts.iter().any(|t| &**t == tag),
+        }
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Only(a), _) | (_, Self::Only(a)) if a.is_empty() => false,
+            (Self::Any, _) | (_, Self::Any) => true,
+            (Self::Only(a), Self::Only(b)) => a.iter().any(|t| b.contains(t)),
+        }
+    }
+}
 
 /// Why JSON or TOML may not read back what they write of a type
 /// ([`Type::text_refusal`]).
@@ -302,11 +427,11 @@ impl<'a> Walk<'a> {
                 self.walk(&m.key)?;
                 self.walk(&m.value)
             }
+            Type::Error(e) => self.pack_check_error(e),
             Type::Abstract { id, params } => self.abstract_type(t, *id, params),
             Type::Primitive(_)
             | Type::Any
             | Type::Bottom
-            | Type::Error(_)
             | Type::Fn(_)
             | Type::ByRef(..)
             | Type::App(..)
@@ -317,6 +442,320 @@ impl<'a> Walk<'a> {
             | Type::Hole
             | Type::Bound(_) => Ok(()),
         })
+    }
+
+    /// Check the payload of a `Type::Error(e)` for shared-tag abstract unions
+    /// using a fresh walk so `walked` / `seen` caches stay separate from the
+    /// enclosing text-data walk.
+    fn pack_check_error(&self, e: &Type) -> Result<(), TextRefusal> {
+        let mut pw = Walk::new(self.env);
+        pw.defer_rigid_untagged = self.defer_rigid_untagged;
+        pw.pack_walk(e).map_err(PackRefusal::into_text_refusal)
+    }
+
+    fn abstract_tag(&self, id: AbstractId) -> Option<ArcStr> {
+        match self.env.abstract_reps.get(&id) {
+            Some(r) => Some(r.name.clone()),
+            None => id.name(),
+        }
+    }
+
+    fn pack_head(&self, t: &Type) -> Option<Type> {
+        let mut t = t.clone();
+        let mut seen: SmallVec<[TypeDefId; 4]> = SmallVec::new();
+        loop {
+            t = match &t {
+                Type::TVar(tv) => tv.binding()?,
+                Type::Settled(s) => s.typ.clone(),
+                Type::App(c, a) => Type::app_filled(c, a)?,
+                Type::Rigid(_) | Type::Scheme(_) => return None,
+                Type::Ref(_) => {
+                    let (key, body) = self.expand(&t)?;
+                    if seen.contains(&key) {
+                        return None;
+                    }
+                    seen.push(key);
+                    body
+                }
+                _ => return Some(t),
+            }
+        }
+    }
+
+    fn pack_members(
+        &self,
+        t: &Type,
+        out: &mut SmallVec<[(Type, Type); 8]>,
+        seen: &mut Vec<Type>,
+    ) {
+        crate::stack::ensure_sufficient(|| match t {
+            Type::Settled(s) => self.pack_members(&s.typ, out, seen),
+            Type::TVar(tv) => match tv.binding() {
+                Some(b) => self.pack_members(&b, out, seen),
+                None => out.push((t.clone(), t.clone())),
+            },
+            Type::App(c, a) => match Type::app_filled(c, a) {
+                Some(filled) => self.pack_members(&filled, out, seen),
+                None => out.push((t.clone(), t.clone())),
+            },
+            Type::Set(ms) => ms.iter().for_each(|m| self.pack_members(m, out, seen)),
+            Type::Bottom => (),
+            Type::Ref(_) if seen.contains(t) => (),
+            Type::Ref(_) => match self.pack_head(t) {
+                Some(h @ Type::Set(_)) => {
+                    seen.push(t.clone());
+                    self.pack_members(&h, out, seen);
+                }
+                Some(h) => out.push((h, t.clone())),
+                None => out.push((t.clone(), t.clone())),
+            },
+            t => out.push((t.clone(), t.clone())),
+        })
+    }
+
+    fn type_abstract_tags(
+        &self,
+        t: &Type,
+        seen_rigids: &mut SmallVec<[usize; 4]>,
+        seen_defs: &mut SmallVec<[TypeDefId; 4]>,
+    ) -> AbstractTags {
+        crate::stack::ensure_sufficient(|| match t {
+            Type::Bottom
+            | Type::Primitive(_)
+            | Type::Tuple(_)
+            | Type::Struct(_)
+            | Type::Array(_)
+            | Type::List(_)
+            | Type::Map(_)
+            | Type::Variant(..)
+            | Type::Error(_)
+            | Type::Fn(_)
+            | Type::ByRef(..) => AbstractTags::Only(SmallVec::new()),
+            Type::Abstract { id, .. } => match self.abstract_tag(*id) {
+                Some(tag) => AbstractTags::Only(SmallVec::from_iter([tag])),
+                None => AbstractTags::Any,
+            },
+            Type::Settled(s) => self.type_abstract_tags(&s.typ, seen_rigids, seen_defs),
+            Type::TVar(tv) => match tv.binding() {
+                Some(b) => self.type_abstract_tags(&b, seen_rigids, seen_defs),
+                None => AbstractTags::Any,
+            },
+            Type::App(c, a) => match Type::app_filled(c, a) {
+                Some(filled) => self.type_abstract_tags(&filled, seen_rigids, seen_defs),
+                None => AbstractTags::Any,
+            },
+            Type::Set(ms) => {
+                let mut acc = AbstractTags::Only(SmallVec::new());
+                for m in ms.iter() {
+                    acc.union_with(self.type_abstract_tags(m, seen_rigids, seen_defs));
+                    if matches!(acc, AbstractTags::Any) {
+                        return AbstractTags::Any;
+                    }
+                }
+                acc
+            }
+            Type::Ref(_) => match self.expand(t) {
+                Some((key, body)) => {
+                    if seen_defs.contains(&key) {
+                        return AbstractTags::Only(SmallVec::new());
+                    }
+                    seen_defs.push(key);
+                    let res = self.type_abstract_tags(&body, seen_rigids, seen_defs);
+                    seen_defs.pop();
+                    res
+                }
+                None => AbstractTags::Any,
+            },
+            Type::Rigid(r) => {
+                let addr = r.slot_addr();
+                if seen_rigids.contains(&addr) {
+                    return AbstractTags::Any;
+                }
+                seen_rigids.push(addr);
+                let mut acc = AbstractTags::Any;
+                for c in r.bounds().iter() {
+                    if c.is_predicate()
+                        || c.is_trait_ref(self.env)
+                        || matches!(c, Type::Any)
+                    {
+                        continue;
+                    }
+                    acc.intersect_with(self.type_abstract_tags(
+                        c,
+                        seen_rigids,
+                        seen_defs,
+                    ));
+                    if acc.is_empty() {
+                        break;
+                    }
+                }
+                seen_rigids.pop();
+                acc
+            }
+            Type::Any
+            | Type::Scheme(_)
+            | Type::Param(_)
+            | Type::Local(_)
+            | Type::Hole
+            | Type::Bound(_) => AbstractTags::Any,
+        })
+    }
+
+    fn pack_walk(&mut self, t: &Type) -> Result<(), PackRefusal> {
+        #[cfg(test)]
+        WALK_STEPS.with(|n| n.set(n.get() + 1));
+        let fresh = match t {
+            Type::TVar(tv) => self.walked.insert_id(tv.cell_addr(), false),
+            Type::Tuple(_)
+            | Type::Struct(_)
+            | Type::Array(_)
+            | Type::List(_)
+            | Type::Map(_)
+            | Type::Set(_)
+            | Type::Variant(..)
+            | Type::Error(_) => self.walked.visit_part(t, false),
+            _ => true,
+        };
+        if !fresh {
+            return Ok(());
+        }
+        crate::stack::ensure_sufficient(|| match t {
+            Type::Settled(s) => self.pack_walk(&s.typ),
+            Type::TVar(tv) => match tv.binding() {
+                Some(b) => self.pack_walk(&b),
+                None => Ok(()),
+            },
+            Type::App(c, a) => match Type::app_filled(c, a) {
+                Some(filled) => self.pack_walk(&filled),
+                None => Ok(()),
+            },
+            Type::Ref(tr) => match self.expand(t) {
+                Some((def, body)) => {
+                    let params = Type::cow_slice(&tr.params, |p| {
+                        p.detach_open_refs(Some(self.env))
+                    })
+                    .unwrap_or_else(|| tr.params.clone());
+                    if !self.seen.insert((
+                        Named::Def(def),
+                        false,
+                        super::DefSlice::from_filled(params),
+                    )) {
+                        return Ok(());
+                    }
+                    self.pack_walk(&body)
+                }
+                None => Ok(()),
+            },
+            Type::Set(_) => self.pack_union(t),
+            Type::Array(e) | Type::List(e) | Type::Error(e) => self.pack_walk(e),
+            Type::Tuple(ts) | Type::Variant(_, ts, _) => {
+                ts.iter().try_for_each(|t| self.pack_walk(t))
+            }
+            Type::Struct(fs) => fs.iter().try_for_each(|(_, t, _)| self.pack_walk(t)),
+            Type::Map(m) => {
+                self.pack_walk(&m.key)?;
+                self.pack_walk(&m.value)
+            }
+            Type::Abstract { id, params } => {
+                let Some(rep) = self.env.abstract_reps.get(id) else {
+                    return Ok(());
+                };
+                if !self.env.written_as_representation_type(*id, params)
+                    && !self.env.read_as_representation_type(*id, params)
+                {
+                    return Ok(());
+                }
+                let params_frozen =
+                    Type::cow_slice(params, |p| p.detach_open_refs(Some(self.env)))
+                        .unwrap_or_else(|| params.clone());
+                if !self.seen.insert((
+                    Named::Abstract(*id),
+                    false,
+                    super::DefSlice::from_filled(params_frozen),
+                )) {
+                    return Ok(());
+                }
+                let body = rep.instantiate_with(params);
+                self.pack_walk(&body)
+            }
+            Type::Primitive(_)
+            | Type::Any
+            | Type::Bottom
+            | Type::Fn(_)
+            | Type::ByRef(..)
+            | Type::Param(_)
+            | Type::Rigid(_)
+            | Type::Scheme(_)
+            | Type::Local(_)
+            | Type::Hole
+            | Type::Bound(_) => Ok(()),
+        })
+    }
+
+    fn pack_union(&mut self, t: &Type) -> Result<(), PackRefusal> {
+        let mut members: SmallVec<[(Type, Type); 8]> = SmallVec::new();
+        self.pack_members(t, &mut members, &mut vec![]);
+        let mut tags: SmallVec<[(ArcStr, &Type, &Type); 8]> = SmallVec::new();
+        let mut rigids: SmallVec<[(&RigidRef, &Type, AbstractTags); 4]> = SmallVec::new();
+        for (head, written) in members.iter() {
+            match head {
+                Type::Abstract { id, .. } => {
+                    let Some(tag) = self.abstract_tag(*id) else { continue };
+                    match tags.iter().find(|(t, _, _)| *t == tag) {
+                        Some((_, a, a_written))
+                            if !self.same(&mut Same::default(), a, head) =>
+                        {
+                            return Err(PackRefusal::SharedTag {
+                                union: t.clone(),
+                                tag,
+                                a: (*a_written).clone(),
+                                b: written.clone(),
+                            });
+                        }
+                        Some(_) => (),
+                        None => tags.push((tag, head, written)),
+                    }
+                }
+                Type::Rigid(r) if !self.defer_rigid_untagged => {
+                    if !rigids.iter().any(|(prev, _, _)| prev.same_rigid(r)) {
+                        let rtags = self.type_abstract_tags(
+                            head,
+                            &mut SmallVec::new(),
+                            &mut SmallVec::new(),
+                        );
+                        rigids.push((r, written, rtags));
+                    }
+                }
+                _ => (),
+            }
+        }
+        if !self.defer_rigid_untagged {
+            for (i, (_, r_written, r_tags)) in rigids.iter().enumerate() {
+                if r_tags.is_empty() {
+                    continue;
+                }
+                for (tag, _, a_written) in tags.iter() {
+                    if r_tags.admits_tag(tag) {
+                        return Err(PackRefusal::OpenBesideAbstract {
+                            union: t.clone(),
+                            rigid: (*r_written).clone(),
+                            other: (*a_written).clone(),
+                            tag: tag.clone(),
+                        });
+                    }
+                }
+                for (_, r2_written, r2_tags) in rigids[i + 1..].iter() {
+                    if r_tags.overlaps(r2_tags) {
+                        return Err(PackRefusal::OpenPair {
+                            union: t.clone(),
+                            a: (*r_written).clone(),
+                            b: (*r2_written).clone(),
+                        });
+                    }
+                }
+            }
+        }
+        members.iter().try_for_each(|(_, written)| self.pack_walk(written))
     }
 
     /// An abstract type: its representation where its `Cast`
@@ -353,30 +792,45 @@ impl<'a> Walk<'a> {
 
     /// The members of the union `t` past every union and name in them,
     /// each its constructor beside the type written; an open variable is
-    /// its own constructor. An error is no member: no data reads into one.
+    /// its own constructor. An error is no member: no data reads into one,
+    /// though `errors` (when given) records each error payload so the caller
+    /// can check it for shared-tag abstract unions.
     /// `seen` holds the names expanded, each once.
     fn members(
         &self,
         t: &Type,
         out: &mut SmallVec<[(Type, Type); 8]>,
         seen: &mut Vec<Type>,
+        mut errors: Option<&mut SmallVec<[Type; 2]>>,
     ) {
         crate::stack::ensure_sufficient(|| match t {
-            Type::Settled(s) => self.members(&s.typ, out, seen),
+            Type::Settled(s) => self.members(&s.typ, out, seen, errors),
             Type::TVar(tv) => match tv.binding() {
-                Some(b) => self.members(&b, out, seen),
+                Some(b) => self.members(&b, out, seen, errors),
                 None => out.push((t.clone(), t.clone())),
             },
-            Type::Set(ms) => ms.iter().for_each(|m| self.members(m, out, seen)),
+            Type::Set(ms) => {
+                ms.iter().for_each(|m| self.members(m, out, seen, errors.as_deref_mut()))
+            }
             Type::Primitive(p) => (*p & !Typ::Error)
                 .iter()
                 .for_each(|b| out.push((Type::Primitive(b.into()), t.clone()))),
-            Type::Bottom | Type::Error(_) => (),
+            Type::Bottom => (),
+            Type::Error(e) => {
+                if let Some(errs) = errors {
+                    errs.push((**e).clone());
+                }
+            }
             Type::Ref(_) if seen.contains(t) => (),
             Type::Ref(_) => match self.head(t) {
                 Some(h @ (Type::Set(_) | Type::Primitive(_))) => {
                     seen.push(t.clone());
-                    self.members(&h, out, seen);
+                    self.members(&h, out, seen, errors);
+                }
+                Some(Type::Error(ref e)) => {
+                    if let Some(errs) = errors {
+                        errs.push((**e).clone());
+                    }
                 }
                 Some(h) => out.push((h, t.clone())),
                 None => out.push((t.clone(), t.clone())),
@@ -443,6 +897,12 @@ impl<'a> Walk<'a> {
             (a, Type::TVar(tv)) if let Some(b) = tv.binding() => self.same(cx, a, &b),
             (Type::Settled(s), b) => self.same(cx, &s.typ, b),
             (a, Type::Settled(s)) => self.same(cx, a, &s.typ),
+            (Type::App(c, x), b) if let Some(a) = Type::app_filled(c, x) => {
+                self.same(cx, &a, b)
+            }
+            (a, Type::App(c, x)) if let Some(b) = Type::app_filled(c, x) => {
+                self.same(cx, a, &b)
+            }
             (Type::Ref(_), b) => {
                 let Some((_, body)) = self.expand(a) else { return false };
                 self.same(cx, &body, b)
@@ -453,8 +913,8 @@ impl<'a> Walk<'a> {
             }
             (a, b) if union(a) || union(b) => {
                 let (mut xs, mut ys) = (SmallVec::new(), SmallVec::new());
-                self.members(a, &mut xs, &mut vec![]);
-                self.members(b, &mut ys, &mut vec![]);
+                self.members(a, &mut xs, &mut vec![], None);
+                self.members(b, &mut ys, &mut vec![], None);
                 let covers = |cx: &mut Same, xs: &[(Type, Type)], ys: &[(Type, Type)]| {
                     xs.iter().all(|(x, _)| ys.iter().any(|(y, _)| self.same(cx, x, y)))
                 };
@@ -488,7 +948,8 @@ impl<'a> Walk<'a> {
 
     fn union(&mut self, t: &Type) -> Result<(), TextRefusal> {
         let mut members: SmallVec<[(Type, Type); 8]> = SmallVec::new();
-        self.members(t, &mut members, &mut vec![]);
+        let mut errors: SmallVec<[Type; 2]> = SmallVec::new();
+        self.members(t, &mut members, &mut vec![], Some(&mut errors));
         let null = Type::Primitive(Typ::Null.into());
         members.retain(|(h, _)| *h != null);
         let mut tags: SmallVec<[(ArcStr, &Type, &Type); 8]> = SmallVec::new();
@@ -516,7 +977,8 @@ impl<'a> Walk<'a> {
                 None => tags.push((tag, head, written)),
             }
         }
-        members.iter().try_for_each(|(_, written)| self.walk(written))
+        members.iter().try_for_each(|(_, written)| self.walk(written))?;
+        errors.iter().try_for_each(|e| self.pack_check_error(e))
     }
 
     /// The first `decimal` or `duration` reachable in values written from `t`
@@ -621,7 +1083,7 @@ impl<'a> Walk<'a> {
         seen_rigids: &mut SmallVec<[usize; 4]>,
     ) -> Option<CompactString> {
         let mut members: SmallVec<[(Type, Type); 8]> = SmallVec::new();
-        self.members(t, &mut members, &mut vec![]);
+        self.members(t, &mut members, &mut vec![], None);
         for (head, written) in members {
             match &head {
                 Type::Struct(_)
@@ -669,6 +1131,21 @@ impl<'a> Walk<'a> {
 }
 
 impl Type {
+    /// Why pack or db may not read back what they write of this type: a
+    /// union holding two distinct abstract types with the same bare name;
+    /// `None` when every abstract union tells its members apart by tag.
+    pub fn pack_refusal(&self, env: &Env) -> Option<PackRefusal> {
+        Walk::new(env).pack_walk(self).err()
+    }
+
+    /// [`Self::pack_refusal`], deferring rigid variables beside abstract
+    /// union members for unsealed local bodies judged at each call site.
+    pub(crate) fn pack_refusal_defer_rigid(&self, env: &Env) -> Option<PackRefusal> {
+        let mut walk = Walk::new(env);
+        walk.defer_rigid_untagged = true;
+        walk.pack_walk(self).err()
+    }
+
     /// Why JSON or TOML may not read back what they write of this type:
     /// a union whose members a tag does not tell apart, or a
     /// `Transparent` over a type that is not abstract; `None` when they

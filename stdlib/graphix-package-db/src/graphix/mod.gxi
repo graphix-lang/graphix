@@ -43,7 +43,7 @@ val drop_tree: fn(db: Db, name: string) -> Result<bool, `DbError(string)>;
 /// Pass null for the default (unnamed) tree. The key and value
 /// types are recorded on first open; reopening the same tree with
 /// different types returns a `DbError`.
-val tree: fn<'k: Concrete + Ordered + Data, 'v: Concrete + Data>(db: Db, name: [string, null]) -> Result<Tree<'k, 'v>, `DbError(string)>;
+val tree: fn<'k: Concrete + Ordered + PackData, 'v: Concrete + PackData>(db: Db, name: [string, null]) -> Result<Tree<'k, 'v>, `DbError(string)>;
 
 /// Get the value for a key, or null if not found.
 val get: fn(t: Tree<'k, 'v>, key: 'k) -> Result<['v, null], `DbError(string)>;

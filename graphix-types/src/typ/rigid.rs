@@ -711,6 +711,17 @@ impl RigidRef {
         self.requires(Bound::Data)
     }
 
+    pub(crate) fn requires_any_data(&self) -> bool {
+        self.bounds().iter().any(|c| {
+            matches!(
+                c,
+                Type::Bound(
+                    Bound::Data | Bound::PackData | Bound::JsonData | Bound::TomlData
+                )
+            )
+        })
+    }
+
     pub fn may_hold_error(&self, env: &Env) -> Result<bool> {
         Ok(!self.conjunct_implies(env, &Type::Bound(Bound::NoError))?)
     }

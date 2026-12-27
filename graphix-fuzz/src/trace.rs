@@ -398,7 +398,7 @@ pub fn same(a: &Value, b: &Value) -> bool {
                     (abstract_value::get(a), abstract_value::get(b)) =>
             {
                 work.push((&x.payload, &y.payload));
-                x.id == y.id && x.params_key() == y.params_key()
+                x.id == y.id
             }
             (a, b) => a == b,
         };

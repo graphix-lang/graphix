@@ -207,7 +207,7 @@ fn final_prints_are_a_set() {
 }
 
 #[test]
-fn trace_same_compares_abstract_params_by_regular_key_across_scopes() {
+fn trace_same_compares_abstracts_by_id_and_payload() {
     use graphix_compiler::{
         SourcePosition, TypSlice, abstract_value,
         env::Env,
@@ -218,7 +218,8 @@ fn trace_same_compares_abstract_params_by_regular_key_across_scopes() {
     use triomphe::Arc;
 
     let id = AbstractId::of(&ModPath::from(["test"]), "Box");
-    let make_val = |scope_str: &str, body: Type| {
+    let other_id = AbstractId::of(&ModPath::from(["test"]), "Other");
+    let make_val = |id: AbstractId, scope_str: &str, body: Type, payload: Value| {
         let mut env = Env::default();
         let scope = ModPath::from([scope_str]);
         let ori = Arc::new(Origin::new(None, Source::Unspecified, ArcStr::new()));
@@ -245,19 +246,33 @@ fn trace_same_compares_abstract_params_by_regular_key_across_scopes() {
         );
         assert!(tr.resolve_in(&env).is_some());
         let params = TypSlice::from_iter([Type::Ref(tr.into())]);
-        let v = abstract_value::wrap(id, ArcStr::from("Box"), params, Value::I64(7));
-        // Force params_key computation while env / ResolvedRef is alive.
+        let v = abstract_value::wrap(id, ArcStr::from("Box"), params, payload);
         assert_eq!(v, v);
         v
     };
-    let a = make_val("#do1.1~aaaa", Type::Primitive(Typ::I64.into()));
-    let b = make_val("#do1.1~bbbb", Type::Primitive(Typ::I64.into()));
+    let a = make_val(id, "#do1.1~aaaa", Type::Primitive(Typ::I64.into()), Value::I64(7));
+    let b = make_val(id, "#do1.1~bbbb", Type::Primitive(Typ::I64.into()), Value::I64(7));
     assert_eq!(a, b);
     assert!(same(&a, &b));
 
-    // Different underlying parameter types must still compare unequal.
-    let c = make_val("#do1.1~cccc", Type::Primitive(Typ::String.into()));
-    assert!(!same(&a, &c));
+    let c =
+        make_val(id, "#do1.1~cccc", Type::Primitive(Typ::String.into()), Value::I64(7));
+    assert_eq!(a, c);
+    assert!(same(&a, &c));
+
+    let diff_payload =
+        make_val(id, "#do1.1~dddd", Type::Primitive(Typ::I64.into()), Value::I64(8));
+    assert_ne!(a, diff_payload);
+    assert!(!same(&a, &diff_payload));
+
+    let diff_id = make_val(
+        other_id,
+        "#do1.1~eeee",
+        Type::Primitive(Typ::I64.into()),
+        Value::I64(7),
+    );
+    assert_ne!(a, diff_id);
+    assert!(!same(&a, &diff_id));
 }
 
 #[tokio::test]

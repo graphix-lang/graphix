@@ -197,6 +197,271 @@ fn holds_checks_json_data_and_toml_data_predicates() {
 }
 
 #[test]
+fn holds_checks_pack_data_and_bound_hierarchy() {
+    use crate::{
+        BindId, SourcePosition,
+        env::ImplDef,
+        expr::{ModPath, Origin, TypeDefBody, parser::parse_type},
+        typ::{
+            TVar,
+            scheme::{SchemeGraph, SchemeRef},
+        },
+    };
+    use imhm::Map;
+    use triomphe::Arc;
+
+    let mut env = Env::default();
+    let root = ModPath::root();
+    let ma = ModPath(root.append("ma"));
+    let mb = ModPath(root.append("mb"));
+    let ori = Arc::new(Origin::default());
+    let pos = SourcePosition::default();
+
+    // Register abstract types: Id<'a>, Box<'a>, Meters, Feet, NoCast, Wrap, ma::Id, mb::Id
+    let reg_abs = |env: &mut Env, scope: &ModPath, name: &str, ps: &[&str], rep: &str| {
+        let params: Arc<[(ArcStr, Option<Type>)]> =
+            Arc::from_iter(ps.iter().map(|p| (ArcStr::from(*p), None)));
+        let rep_t = parse_type(rep).unwrap().scope_refs(scope);
+        env.deftype(
+            scope,
+            name,
+            params,
+            &TypeDefBody::Abstract(Some(rep_t)),
+            true,
+            None,
+            pos,
+            pos,
+            ori.clone(),
+        )
+        .unwrap();
+    };
+    reg_abs(&mut env, &root, "Id", &["a"], "i64");
+    reg_abs(&mut env, &root, "Box", &["a"], "'a");
+    reg_abs(&mut env, &root, "Meters", &[], "f64");
+    reg_abs(&mut env, &root, "Feet", &[], "f64");
+    reg_abs(&mut env, &root, "NoCast", &[], "i64");
+    reg_abs(&mut env, &root, "Wrap", &[], "[Id<`User>, Id<`Order>]");
+    reg_abs(&mut env, &root, "CustomWrap", &[], "[Id<`User>, Id<`Order>]");
+    reg_abs(&mut env, &ma, "Id", &[], "i64");
+    reg_abs(&mut env, &mb, "Id", &[], "i64");
+    env.deftype(
+        &root,
+        "U",
+        Arc::from_iter([]),
+        &TypeDefBody::Alias(parse_type("`User").unwrap()),
+        true,
+        None,
+        pos,
+        pos,
+        ori.clone(),
+    )
+    .unwrap();
+    env.seed_typedef_refs();
+    let ma_id_ty =
+        Type::Abstract { id: AbstractId::of(&ma, "Id"), params: TypSlice::from_iter([]) };
+    let mb_id_ty =
+        Type::Abstract { id: AbstractId::of(&mb, "Id"), params: TypSlice::from_iter([]) };
+
+    let reg_cast = |env: &mut Env,
+                    scope: &ModPath,
+                    name: &str,
+                    nparams: usize,
+                    custom_both: bool| {
+        let id = AbstractId::of(scope, name);
+        let (target, params): (Type, Arc<[SchemeRef]>) = if nparams == 0 {
+            (Type::Abstract { id, params: TypSlice::from_iter([]) }, Arc::from_iter([]))
+        } else {
+            let tv = TVar::empty_named(arcstr::literal!("a"));
+            let raw =
+                Type::Abstract { id, params: TypSlice::from_iter([Type::TVar(tv)]) };
+            let sealed = SchemeGraph::seal_declared(&raw);
+            let sr = match &sealed {
+                Type::Abstract { params, .. } => match &params[0] {
+                    Type::Scheme(sr) => sr.clone(),
+                    _ => unreachable!(),
+                },
+                _ => unreachable!(),
+            };
+            (sealed, Arc::from_iter([sr]))
+        };
+        let mut methods = Map::new();
+        if custom_both {
+            methods = methods
+                .insert(compact_str::CompactString::const_new("to_value"), BindId::new())
+                .0;
+            methods = methods
+                .insert(
+                    compact_str::CompactString::const_new("from_value"),
+                    BindId::new(),
+                )
+                .0;
+        }
+        env.register_impl(Arc::new(ImplDef {
+            trait_id: CoreTrait::Cast.id(),
+            trait_anchor: BindId::new(),
+            target,
+            params,
+            scope: scope.clone(),
+            methods,
+            declared: false,
+            load: None,
+            pos,
+            ori: ori.clone(),
+        }))
+        .unwrap();
+    };
+    reg_cast(&mut env, &root, "Id", 1, false);
+    reg_cast(&mut env, &root, "Box", 1, false);
+    reg_cast(&mut env, &root, "Meters", 0, false);
+    reg_cast(&mut env, &root, "Feet", 0, false);
+    reg_cast(&mut env, &root, "Wrap", 0, false);
+    reg_cast(&mut env, &root, "CustomWrap", 0, true);
+    reg_cast(&mut env, &ma, "Id", 0, false);
+    reg_cast(&mut env, &mb, "Id", 0, false);
+
+    let data = Type::Bound(Bound::Data);
+    let concrete = Type::Bound(Bound::Concrete);
+    let pack = Type::Bound(Bound::PackData);
+    let json = Type::Bound(Bound::JsonData);
+    let toml = Type::Bound(Bound::TomlData);
+
+    // Valid PackData types (including non-JSON/TOML types and non-colliding abstracts).
+    for ok_ty in [
+        "i64",
+        "bytes",
+        "datetime",
+        "duration",
+        "[i64, string]",
+        "[u8, i64, f64]",
+        "Map<i64, bytes>",
+        "Map<(i64, string), duration>",
+        "Array<[i64, string, bytes]>",
+        "[`A(i64), `A(string)]",
+        "[{a: i64}, {b: string}]",
+        "[Meters, Feet]",
+        "[Id<`User>, i64, null]",
+        "[Id<`User>, `Id]",
+        "[Id<U>, Id<`User>]",
+        "[`U(Id<`User>), `O(Id<`Order>)]",
+        "CustomWrap",
+        "[i64, Error<string>]",
+        "Error<[i64, string]>",
+    ] {
+        let t = parsed(&env, ok_ty);
+        assert!(holds(&env, &pack, &t).unwrap(), "PackData should admit {ok_ty}");
+    }
+
+    // Refused by PackData: non-Data types and colliding abstract unions.
+    for bad_ty in [
+        "fn(i64) -> i64",
+        "&i64",
+        "&mut i64",
+        "NoCast",
+        "[Id<`User>, Id<`Order>]",
+        "[Box<i64>, Box<string>]",
+        "Array<[Id<`User>, Id<`Order>]>",
+        "List<[Id<`User>, Id<`Order>]>",
+        "(i64, [Id<`User>, Id<`Order>])",
+        "{k: [Id<`User>, Id<`Order>]}",
+        "Map<[Id<`User>, Id<`Order>], i64>",
+        "Map<i64, [Id<`User>, Id<`Order>]>",
+        "`Tag([Id<`User>, Id<`Order>])",
+        "Error<[Id<`User>, Id<`Order>]>",
+        "Wrap",
+    ] {
+        let t = parsed(&env, bad_ty);
+        assert!(!holds(&env, &pack, &t).unwrap(), "PackData should refuse {bad_ty}");
+    }
+
+    let diff_mod_same_name =
+        Type::Set(TypSlice::from_iter([ma_id_ty.clone(), mb_id_ty.clone()]));
+    assert!(
+        !holds(&env, &pack, &diff_mod_same_name).unwrap(),
+        "PackData should refuse [ma::Id, mb::Id]"
+    );
+    assert!(holds(&env, &pack, &ma_id_ty).unwrap());
+    assert!(holds(&env, &pack, &mb_id_ty).unwrap());
+
+    // JsonData and TomlData also refuse non-Data types and colliding abstract unions in Error.
+    for bad_text in ["fn(i64) -> i64", "&i64", "NoCast", "Error<[Id<`User>, Id<`Order>]>"]
+    {
+        let t = parsed(&env, bad_text);
+        assert!(!holds(&env, &json, &t).unwrap(), "JsonData should refuse {bad_text}");
+        assert!(!holds(&env, &toml, &t).unwrap(), "TomlData should refuse {bad_text}");
+    }
+
+    // Bound hierarchy: JsonData / TomlData <= PackData <= Data; Concrete <= Data.
+    let mk_var = |name: &'static str, bounds: &[Type]| {
+        Type::Rigid(RigidRef::single(
+            ArcStr::from(name),
+            bounds.iter().cloned(),
+            [],
+            Level::GENERIC,
+            false,
+            0,
+        ))
+    };
+    let data_var = mk_var("d", &[data.clone()]);
+    let conc_var = mk_var("c", &[concrete.clone()]);
+    let pack_var = mk_var("p", &[pack.clone()]);
+    let json_var = mk_var("j", &[json.clone()]);
+    let toml_var = mk_var("t", &[toml.clone()]);
+
+    // PackData <= Data, not vice versa; PackData incomparable with Concrete.
+    assert!(holds_sealed(&env, &data, &pack_var).unwrap());
+    assert!(!holds_sealed(&env, &pack, &data_var).unwrap());
+    assert!(!holds_sealed(&env, &pack, &conc_var).unwrap());
+    assert!(!holds_sealed(&env, &concrete, &pack_var).unwrap());
+
+    // JsonData <= PackData <= Data; TomlData <= PackData <= Data.
+    assert!(holds_sealed(&env, &pack, &json_var).unwrap());
+    assert!(holds_sealed(&env, &data, &json_var).unwrap());
+    assert!(holds_sealed(&env, &pack, &toml_var).unwrap());
+    assert!(holds_sealed(&env, &data, &toml_var).unwrap());
+    assert!(!holds_sealed(&env, &json, &pack_var).unwrap());
+    assert!(!holds_sealed(&env, &toml, &pack_var).unwrap());
+    assert!(!holds_sealed(&env, &json, &toml_var).unwrap());
+    assert!(!holds_sealed(&env, &toml, &json_var).unwrap());
+
+    // Sealed rigid variable interactions inside unions under PackData.
+    let id_user = parsed(&env, "Id<`User>");
+    let num_var = mk_var("n", &[parsed(&env, "[i64, f64]")]);
+    let meters_var = mk_var("m", &[parsed(&env, "Meters")]);
+    let feet_var = mk_var("f", &[parsed(&env, "Feet")]);
+    let pack_var2 = mk_var("p2", &[pack.clone()]);
+    let union2 = |a: Type, b: Type| Type::Set(TypSlice::from_iter([a, b]));
+
+    assert!(
+        !holds_sealed(&env, &pack, &union2(pack_var.clone(), id_user.clone())).unwrap()
+    );
+    assert!(
+        holds_sealed_defer_rigid(&env, &pack, &union2(pack_var.clone(), id_user.clone()))
+            .unwrap()
+    );
+    assert!(!holds_sealed(&env, &pack, &union2(pack_var.clone(), pack_var2)).unwrap());
+    assert!(
+        holds_sealed(&env, &pack, &union2(pack_var.clone(), pack_var.clone())).unwrap()
+    );
+    assert!(
+        holds_sealed(&env, &pack, &union2(pack_var.clone(), parsed(&env, "null")))
+            .unwrap()
+    );
+    assert!(
+        holds_sealed(&env, &pack, &union2(pack_var.clone(), parsed(&env, "i64")))
+            .unwrap()
+    );
+    assert!(
+        holds_sealed(&env, &pack, &union2(pack_var.clone(), parsed(&env, "`A"))).unwrap()
+    );
+    assert!(
+        holds_sealed(&env, &pack, &union2(num_var.clone(), id_user.clone())).unwrap()
+    );
+    assert!(holds_sealed(&env, &pack, &union2(meters_var.clone(), id_user)).unwrap());
+    assert!(holds_sealed(&env, &pack, &union2(num_var, pack_var)).unwrap());
+    assert!(holds_sealed(&env, &pack, &union2(meters_var, feet_var)).unwrap());
+}
+
+#[test]
 fn holds_expanded_rolls_back_speculative_inst_and_keys_names_by_invariant() {
     // Part 1: speculative `own` binding during equal-params check must roll
     // back before expanding `T<'z, 'a> = [Array<'z>, Array<'a>]`.

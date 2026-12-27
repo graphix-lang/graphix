@@ -2274,6 +2274,7 @@ fn type_may_hold_fn(env: &Env, t: &Type) -> bool {
                 Bound::Data
                 | Bound::OneNumber
                 | Bound::Ordered
+                | Bound::PackData
                 | Bound::JsonData
                 | Bound::TomlData,
             ) => (false, false),

@@ -241,11 +241,6 @@ impl GxAbstract {
     pub(crate) fn shares_params_key(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.params_key, &other.params_key)
     }
-
-    #[doc(hidden)]
-    pub fn params_key(&self) -> &[u8] {
-        &[]
-    }
 }
 
 impl GxAbstract {
@@ -319,23 +314,6 @@ fn rewrite(v: &Value, depth: usize, forms: Forms) -> Result<Option<Value>> {
             let inner = rewrite(&data, depth + 1, child_forms)?.unwrap_or(data);
             Ok(Some(match forms {
                 Forms::Strip | Forms::KeepBareAbstract => inner,
-                // CR claude for eric: [bug/high] The tag is the type's bare name, with
-                // no module and no parameters, and `cast_abstract` reads it back by
-                // that name alone. Two members of a union that share a name write as
-                // one: `[Id<`User>, Id<`Order>]` and `[ma::Id, mb::Id]` come back from
-                // pack as the wrong type with no error, `[Box<i64>, Box<string>]` reads
-                // `Box("2")` back as `Box(2)`, and in a db tree keyed by such a union
-                // inserting order 1 overwrites user 1. `JsonData` and `TomlData` refuse
-                // these unions because the members share a tag; `Data`, which pack and
-                // db use, does not, and design/distinct_composite_forms.md, pack's
-                // interface and the book say they round-trip. Either refuse a union
-                // whose members share a tag where pack and db write and read one (a
-                // bound of their own: `Data` is also `sys::net`'s, which is ruled
-                // permissive, and the text formats' other refusals do not apply here),
-                // or write the module path and the parameters in the tag, which changes
-                // the stored format. probe:
-                // design/review-2026-12-26/repro/t-rep-pack-same-name-abstracts.sh The
-                // choice is D96 in cr-discuss.md. (t-rep-02)
                 Forms::Keep => crate::rep::make_abstract(g.name.clone(), inner),
             }))
         }

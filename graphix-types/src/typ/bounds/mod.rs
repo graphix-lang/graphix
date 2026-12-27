@@ -327,6 +327,28 @@ pub fn with<T>(f: impl FnOnce(&mut Solving) -> T) -> Option<T> {
     Some(r)
 }
 
+/// Check a closed typedef parameter argument against a data-format bound
+/// (`PackData`, `JsonData`, `TomlData`) when inside the solver, preserving
+/// the parameter's name in diagnostics and returning a plain error in probes.
+pub(crate) fn check_typedef_data_bound(
+    env: &Env,
+    param: &ArcStr,
+    bound: &Type,
+    arg: &Type,
+) -> Option<Result<()>> {
+    with(|s| {
+        if s.attempts > 0 {
+            if super::sub::holds(env, bound, arg)? {
+                Ok(())
+            } else {
+                anyhow::bail!("{arg} must be {bound} here")
+            }
+        } else {
+            s.hold(env, param, std::slice::from_ref(bound), arg)
+        }
+    })
+}
+
 /// The solver and cell scopes of a module's check under a check by bounds
 /// ([`in_task`], [`in_module_task`]), for the enclosing check to [`absorb`].
 pub struct Tasked {

@@ -1339,8 +1339,24 @@ impl TVar {
     }
 
     /// Whether the cell holds the `Data` conjunct.
+    #[cfg(test)]
     pub(crate) fn requires_data(&self) -> bool {
         self.requires(Bound::Data)
+    }
+
+    /// Whether the cell holds a data bound (`Data`, `PackData`, `JsonData`,
+    /// or `TomlData`).
+    pub(crate) fn requires_any_data(&self) -> bool {
+        self.peek(|c| {
+            c.above.all().iter().any(|c| {
+                matches!(
+                    c,
+                    Type::Bound(
+                        Bound::Data | Bound::PackData | Bound::JsonData | Bound::TomlData
+                    )
+                )
+            })
+        })
     }
 
     pub(super) fn normalize_int(&self, cx: &mut super::normalize::NormCx) -> Self {

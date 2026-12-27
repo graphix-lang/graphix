@@ -422,7 +422,15 @@ fn rules_out_function(t: &Type, env: &Env, seen: &mut AHashSet<TypeDefId>) -> bo
             | Type::Bottom,
         ) => true,
         Some(Type::Bound(b)) => {
-            matches!(b, Bound::Ordered | Bound::Discernible | Bound::Data)
+            matches!(
+                b,
+                Bound::Ordered
+                    | Bound::Discernible
+                    | Bound::Data
+                    | Bound::PackData
+                    | Bound::JsonData
+                    | Bound::TomlData
+            )
         }
         Some(Type::Set(ms)) => {
             !ms.is_empty() && ms.iter().all(|m| rules_out_function(m, env, seen))
