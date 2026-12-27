@@ -2182,6 +2182,7 @@ fn fixes(v: &TVar, min: u32) -> bool {
         && v.peek(|c| {
             c.binding.is_none()
                 && !c.solving.as_ref().is_some_and(|k| k.quantified)
+                && (min == 0 || c.level != Level::Generic)
                 && c.level.depth() >= min
         })
 }

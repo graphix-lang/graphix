@@ -1,7 +1,8 @@
 use super::uses::members_of;
 use super::{
     Added, Asked, Cells, Kept, Polarity, Prints, SealedSink, Site, Solving, TypeSeen,
-    UNNAMED, Unfold, Use, alike, at_lower_bound, cells_in, cells_of, debug, deep, depth,
+    UNNAMED, Unfold, Use, alike, at_lower_bound, cells_in, cells_of, copied, debug, deep,
+    depth, feeders,
     fix::{
         compared_vars, incomparable, kinds_apart, refuse_bottom_type_directed_with_role,
     },
@@ -1529,22 +1530,6 @@ impl Solving {
     // function as `ok`: both change with it. probe:
     // design/review-2026-12-26/repro/x-rerun-2-repl-callback-concrete-settles-bottom.sh
     // (x-rerun-2-01)
-    // CR claude for claude: [bug/high] The walk misses a `Concrete` or `Function`
-    // variable when the callee's return type is inferred. The return position is then
-    // an open cell, the variable stands only in what flows into that cell, and the TVar
-    // branch tests the cell alone. The variable is never marked made, `judge_cell` lets
-    // it fix to bottom, and the check accepts a program whose instance the build
-    // refuses ("an instance at .. of a definition typed .."). With a direct call a
-    // debug build panics in the `audit_derive` audit; with a callee read from an array
-    // or chosen by a select the bind fails at run time. The same function with its
-    // return type written out is refused by the check with "the type 'b must be known
-    // here", which is the rule design/tvar_constraints.md gives for every
-    // return-position cell. Follow an open return cell's lower bounds, under the same
-    // `seen` set, and mark the `reads_type` cells found there. That also refuses
-    // inferred forms that build today (`'b: Concrete |y: 'b| y` left uncalled in the
-    // same place), as their written forms already are, so run a census before landing
-    // it. probe: design/review-2026-12-26/repro/t-scheme-concrete-in-inferred-return.gx
-    // Another gap in the same walk: (x-rerun-2-01). (t-scheme-01)
     pub(super) fn mark_return_reads_type(&mut self, t: &Type) {
         if self.deriving || t.is_tvar_free() {
             return;
@@ -1558,9 +1543,19 @@ impl Solving {
             let cur = shallow(t);
             ensure_sufficient(|| match &cur {
                 Type::TVar(v) => {
-                    if in_fn_return && reads_type(v) {
-                        s.has_type_directed = true;
-                        s.write(v, Kept::Made);
+                    if in_fn_return {
+                        if reads_type(v) {
+                            s.has_type_directed = true;
+                            s.write(v, Kept::Made);
+                        }
+                        if seen.visit_node(&cur, true) {
+                            for l in v.cell_lower().iter() {
+                                go(s, l, true, seen);
+                            }
+                            for f in feeders(v).iter() {
+                                go(s, &Type::TVar(f.clone()), true, seen);
+                            }
+                        }
                     }
                 }
                 Type::Fn(ft) => {
@@ -1762,28 +1757,28 @@ impl SubMode for Solving {
         b: &Type,
         given: &Type,
     ) -> SubResult<Option<()>> {
-        // CR claude for claude: [bug/high] This drops `'a <= ['a, T]`, but the mirror
-        // `['a, T] <= 'a`, which only says `T <= 'a`, is recorded whole as a lower
-        // bound of `'a`. `settled` then finds the cell inside its own bound and refuses
-        // the program: "infinite type: a variable holds itself in [i64, '_1]". It
-        // happens where an unannotated tuple, struct or variant state is destructured
-        // inside a larger value and rebuilt from its parts: `let mut st = (0, 1); st <-
-        // select (ev, ev ~ st) { (n, (a, b)) => (a, b + n) }` (the book's `select (ev,
-        // ev ~ state)` with the state taken apart in the pattern), `let ((a, b), n) =
-        // (st, 1); st <- (a, b + n)`, and a tail loop or fold that selects over `(st,
-        // n)`. A union with open members should be related to a cell member by member,
-        // so the cell itself adds nothing, and `finite_all` should not count a union's
-        // own members as inside a type. Annotating the state, or taking it apart in a
-        // pattern of its own (`(n, s) => (s.0, s.1 + n)`), gets past it, but the
-        // message suggests neither and names no binding. probe:
-        // design/review-2026-12-26/repro/x-engine-collections-state-union-infinite.gx
-        // (x-engine-collections-02)
         if let (Type::TVar(v), Type::Set(ms)) = (a, b)
             && ms.iter().any(|m| matches!(&shallow(m), Type::TVar(w) if w.same_cell(v)))
         {
             self.track_open_non_generic(a);
             self.track_open_non_generic(b);
             return Ok(Some(()));
+        }
+        if let Type::Set(ms) = a
+            && let Some(vb) = open(b)
+            && ms.iter().any(|m| {
+                open(&shallow(m)).is_some_and(|w| {
+                    w.same_cell(vb) || w.name.starts_with('_') || copied(w)
+                })
+            })
+        {
+            ms.iter().try_for_each(|m| self.relate_sub(env, m, b))?;
+            return Ok(Some(()));
+        }
+        if let Type::Ref(tr) = a
+            && env.trait_of_ref(tr).is_some()
+        {
+            return Ok(None);
         }
         // With no unbound cell on either side, delegate to decided subtyping.
         if !self.signature
@@ -1937,7 +1932,15 @@ impl SubMode for Solving {
                                 self.track_open_non_generic(x);
                                 continue;
                             }
-                            if !allow_fast || is_decided(shapes.as_slice(), &sx) {
+                            if !allow_fast
+                                || is_decided(shapes.as_slice(), &sx)
+                                || (is_ref
+                                    && shapes
+                                        .as_slice()
+                                        .iter()
+                                        .any(|m| matches!(m, Type::App(..)))
+                                    && Type::app_split(x, env)?.is_some())
+                            {
                                 self.relate_sub(env, x, b)?;
                             } else {
                                 rest.push(x.clone());
@@ -2133,14 +2136,55 @@ impl SubMode for Solving {
     // design/review-2026-12-26/repro/x-typecheck-patterns-union-arg-merged-variants.gx
     // (x-typecheck-patterns-03)
     fn below_union(&mut self, env: &Env, a: &Type, ms: &[Type], b: &Type) -> SubResult {
+        #[derive(Clone, Copy)]
+        enum Taker<'a> {
+            Member(&'a Type),
+            RefApp(&'a Type),
+            AppMember(&'a Type),
+            UnfoldLeft,
+        }
         let mut members_set = TypeSeen::new();
         let mut seen = TypeSeen::new();
+        let mut ref_apps: SmallVec<[Type; 2]> = SmallVec::new();
         let mut stack: SmallVec<[Type; 4]> = ms.iter().rev().cloned().collect();
         while let Some(m) = stack.pop() {
             match shallow(&m) {
                 Type::Set(ref inner) => stack.extend(inner.iter().rev().cloned()),
                 named @ Type::Ref(_) => {
+                    if let Type::Ref(tr) = &named
+                        && env.trait_of_ref(tr).is_some()
+                    {
+                        members_set.insert(named);
+                        continue;
+                    }
                     let body = named.lookup_ref(env)?;
+                    if matches!(a, Type::App(..))
+                        && let Type::Ref(tr) = &named
+                        && !tr.params.is_empty()
+                    {
+                        let sb = shallow(&body);
+                        let same_ctor = matches!(
+                            &sb,
+                            Type::Array(_)
+                                | Type::List(_)
+                                | Type::Map(_)
+                                | Type::Abstract { .. }
+                                | Type::App(..)
+                        ) || matches!(
+                            &sb,
+                            Type::Ref(r2)
+                                if r2
+                                    .params
+                                    .last()
+                                    .zip(tr.params.last())
+                                    .is_some_and(|(x, y)| strictly_identical(x, y))
+                        );
+                        if !same_ctor
+                            && !ref_apps.iter().any(|r| strictly_identical(r, &named))
+                        {
+                            ref_apps.push(named.clone());
+                        }
+                    }
                     if seen.insert(named) {
                         stack.push(body);
                     }
@@ -2151,7 +2195,9 @@ impl SubMode for Solving {
             }
         }
         let allow_fast = self.allow_fast_pair(env, a, b);
-        let in_members = allow_fast && members_set.contains(a);
+        let in_members = allow_fast
+            && (members_set.contains(a)
+                || (matches!(a, Type::Ref(_)) && seen.contains(a)));
         let members = members_set.as_slice();
         let primitive = |bit: Typ| {
             members.iter().any(|m| matches!(m, Type::Primitive(p) if p.contains(bit)))
@@ -2165,6 +2211,20 @@ impl SubMode for Solving {
             self.track_open_non_generic(a);
             self.track_open_non_generic(b);
             return Ok(());
+        }
+        // A trait is never a value type and must never flow into open value cells.
+        if let Type::Ref(tr) = a
+            && env.trait_of_ref(tr).is_some()
+        {
+            for m in members {
+                if let Type::Ref(mtr) = m
+                    && env.trait_of_ref(mtr).is_some()
+                    && self.attempt(env, a, m)
+                {
+                    return Ok(());
+                }
+            }
+            return Err(self.mismatch(a, b));
         }
         if allow_fast && !a.has_free() {
             let decided: SmallVec<[Type; 4]> =
@@ -2201,32 +2261,125 @@ impl SubMode for Solving {
                 (false, _) => Ok(self.push_held(a.clone(), b.clone(), false)),
             };
         }
-        let takers: SmallVec<[&Type; 2]> =
-            members.iter().filter(|m| open(m).is_none() && alike(m, a)).collect();
+        let can_take = |m: &Type, e: &Type| {
+            matches!(m, Type::Any)
+                || alike(m, e)
+                || matches!((e, m), (Type::Error(_), Type::Primitive(p)) if p.contains(Typ::Error))
+                || matches!((e, m), (Type::Array(_), Type::Primitive(p)) if p.contains(Typ::Array))
+                || matches!((e, m), (Type::Map(_), Type::Primitive(p)) if p.contains(Typ::Map))
+        };
+        let mut non_app_union: Option<Type> = None;
+        let mut takers: SmallVec<[Taker<'_>; 2]> = SmallVec::new();
+        match a {
+            Type::App(..) => {
+                for m in members {
+                    if open(m).is_none() && alike(m, a) {
+                        takers.push(Taker::Member(m));
+                    }
+                }
+                for r in ref_apps.iter() {
+                    takers.push(Taker::RefApp(r));
+                }
+            }
+            Type::Ref(_) => {
+                let a_has_app = Type::app_split(a, env)?.is_some();
+                if a_has_app {
+                    for m in members {
+                        if open(m).is_none() && matches!(m, Type::App(..)) {
+                            takers.push(Taker::AppMember(m));
+                        }
+                    }
+                }
+                let ea = shallow(&a.lookup_ref(env)?);
+                match &ea {
+                    Type::Set(es) => {
+                        let non_app: SmallVec<[Type; 4]> = members
+                            .iter()
+                            .filter(|m| open(m).is_none() && !matches!(m, Type::App(..)))
+                            .cloned()
+                            .collect();
+                        if !non_app.is_empty()
+                            && es.iter().all(|e| {
+                                let se = shallow(e);
+                                matches!(se, Type::Bottom | Type::Ref(_))
+                                    || non_app.iter().any(|m| can_take(m, &se))
+                            })
+                        {
+                            non_app_union = Some(union_of(non_app));
+                            takers.push(Taker::UnfoldLeft);
+                        }
+                    }
+                    _ => {
+                        for m in members {
+                            if open(m).is_none()
+                                && !matches!(m, Type::App(..))
+                                && can_take(m, &ea)
+                            {
+                                takers.push(Taker::Member(m));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                for m in members {
+                    if open(m).is_none() && alike(m, a) {
+                        takers.push(Taker::Member(m));
+                    }
+                }
+            }
+        }
+        let relate_taker = |s: &mut Self, tk: Taker<'_>| -> SubResult {
+            match tk {
+                Taker::Member(m) => s.relate_sub(env, a, m),
+                Taker::RefApp(r) => match a {
+                    Type::App(c, x) => sub::apply_ref_app_right(s, env, c, x, r, a),
+                    _ => unreachable!(),
+                },
+                Taker::AppMember(m) => match m {
+                    Type::App(c, y) => sub::apply_ref_app_left(s, env, a, c, y, m),
+                    _ => unreachable!(),
+                },
+                Taker::UnfoldLeft => s.unfolded(env, a, non_app_union.as_ref().unwrap()),
+            }
+        };
+        let taker_has_free = |tk: Taker<'_>| match tk {
+            Taker::Member(m) | Taker::RefApp(m) | Taker::AppMember(m) => m.has_free(),
+            Taker::UnfoldLeft => non_app_union.as_ref().is_some_and(Type::has_free),
+        };
         match (&takers[..], &cells[..]) {
-            ([m], []) | ([], [m]) => self.relate_sub(env, a, m),
-            ([], []) => Err(self.mismatch(a, b)),
+            ([tk], []) => relate_taker(self, *tk),
+            ([], [m]) => self.relate_sub(env, a, m),
+            ([], []) => match a {
+                Type::Ref(_) => self.unfolded(env, a, b),
+                _ => Err(self.mismatch(a, b)),
+            },
             _ if self.resolving && !a.has_free() => {
-                let (decided, loose): (SmallVec<[&Type; 2]>, SmallVec<[&Type; 2]>) =
-                    takers.iter().copied().partition(|m| !m.has_free());
-                if decided.iter().any(|m| self.attempt(env, a, m)) {
+                let (decided, loose): (
+                    SmallVec<[Taker<'_>; 2]>,
+                    SmallVec<[Taker<'_>; 2]>,
+                ) = takers.iter().copied().partition(|tk| !taker_has_free(*tk));
+                if decided.iter().any(|&tk| self.attempting(|s| relate_taker(s, tk))) {
                     return Ok(());
                 }
                 let loose_probed = self.attempts == 0 && loose.len() > 1;
-                let able: SmallVec<[&Type; 2]> = if loose_probed {
+                let able: SmallVec<[Taker<'_>; 2]> = if loose_probed {
                     let prev = std::mem::replace(&mut self.resolving, false);
-                    let able =
-                        loose.iter().copied().filter(|m| self.probe(env, a, m)).collect();
+                    let able = loose
+                        .iter()
+                        .copied()
+                        .filter(|&tk| self.trying(false, |s| relate_taker(s, tk)))
+                        .collect();
                     self.resolving = prev;
                     able
                 } else {
                     loose
                 };
                 match &able[..] {
-                    [m] => {
+                    [tk] => {
                         let resolved = self.attempting(|s| {
                             let n = s.held.len();
-                            s.relate_sub(env, a, m)?;
+                            relate_taker(s, *tk)?;
                             if loose_probed && s.held.len() > n {
                                 return Err(SubErr::Mismatch);
                             }
@@ -2246,8 +2399,11 @@ impl SubMode for Solving {
             }
             _ if self.attempts > 0 => Ok(self.push_held(a.clone(), b.clone(), false)),
             _ => {
-                let able: SmallVec<[&Type; 2]> =
-                    takers.iter().copied().filter(|m| self.probe(env, a, m)).collect();
+                let able: SmallVec<[Taker<'_>; 2]> = takers
+                    .iter()
+                    .copied()
+                    .filter(|&tk| self.trying(false, |s| relate_taker(s, tk)))
+                    .collect();
                 let open_feeder = || {
                     super::open_cells(a).iter().any(|c| {
                         let lower = c.cell_lower();
@@ -2262,10 +2418,11 @@ impl SubMode for Solving {
                 };
                 match (&able[..], &cells[..]) {
                     ([], []) if !b.has_free() && !allow_fast => {
-                        if let Some(m) =
-                            takers.iter().find(|m| sub::holds(env, m, a).unwrap_or(false))
-                        {
-                            self.relate_sub(env, a, m)
+                        if let Some(&tk) = takers.iter().find(|&&tk| match tk {
+                            Taker::Member(m) => sub::holds(env, m, a).unwrap_or(false),
+                            _ => false,
+                        }) {
+                            relate_taker(self, tk)
                         } else {
                             Err(self.mismatch(a, b))
                         }
@@ -2273,7 +2430,7 @@ impl SubMode for Solving {
                     ([], []) if !b.has_free() && !sub::holds(env, b, a)? => {
                         Err(self.mismatch(a, b))
                     }
-                    ([m], []) => self.relate_sub(env, a, m),
+                    ([tk], []) => relate_taker(self, *tk),
                     // CR claude for claude: [bug/medium] Whether a value may go to the
                     // open member of a union depends on when it arrives. Here a value
                     // that no other member can take goes to the open member at once and
@@ -2484,5 +2641,13 @@ impl SubMode for Solving {
         }
         let ae = self.into_error(env, ga, fa, e);
         SubErr::Error(takes_nothing(fa, ae))
+    }
+
+    fn is_bare_open(&self, t: &Type) -> bool {
+        open(t).is_some()
+    }
+
+    fn may_hide_open(&self, t: &Type) -> bool {
+        t.has_unbound()
     }
 }

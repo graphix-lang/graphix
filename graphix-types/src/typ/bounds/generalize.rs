@@ -1,19 +1,24 @@
 use super::{
-    Asked, Cells, Comparison, HeldBack, Kept, Left, ScopeMark, Solving, Use, cells_of,
+    Asked, Cells, Comparison, HeldBack, Kept, Left, Polarity, ScopeMark, Solving, Use,
+    cells_of,
     copy::holds_unowned,
     debug, deep, feeders,
     fix::{finite_all, incomparable, kinds_apart, not_one, one_type},
     is_predicate, known, known_mut, later, map_cells, open, open_own, placed, quantified,
+    reads_type,
     relate::join,
     scheme, shallow, singleton, union_of, use_outs, uses,
 };
 use crate::{
+    TypSlice,
     env::Env,
     expr::Told,
     stack::ensure_sufficient,
     typ::{
-        Bound, DefaultType, Mutability, PinnedKeySet, RigidGroupId, RigidId, RigidRef,
-        TVar, Type, setops::strictly_identical, tvar::ShortName,
+        Bound, DefaultType, Mutability, PinnedKeySet, PinnedNodeMap, PinnedNodeSet,
+        RigidGroupId, RigidId, RigidRef, TVar, Type,
+        setops::strictly_identical,
+        tvar::{Level, ShortName},
     },
 };
 use ahash::{AHashMap, AHashSet};
@@ -704,6 +709,7 @@ impl Solving {
                 }
             }
         }
+        let mut gen_here: LPooled<AHashSet<usize>> = newly.iter().copied().collect();
         let cells_start = mark.cells.min(self.cells.len());
         for v in self.cells[cells_start..].iter() {
             let pending = open_own(v, depth)
@@ -720,7 +726,7 @@ impl Solving {
             }
             self.singles.push(v.clone());
             // each instance whose variables it reaches checks a copy
-            let reached = self.instances_own(v, depth);
+            let reached = self.instances_own(v, depth, &mut gen_here);
             for u in reached.iter().filter(|u| !u.same_cell(v)) {
                 self.leave(&Type::TVar(u.clone()), |ls| {
                     let same = |l: &Left| matches!(l, Left::Single(w) if w.same_cell(v));
@@ -799,38 +805,50 @@ impl Solving {
         // each instance's to judge
         let sealed = self.sealed;
         let own_declared = |t: &Type| !sealed && has_declared(t, &declared);
+        fn has_free_scheme(t: &Type) -> bool {
+            fn go(t: &Type, seen: &mut PinnedNodeSet) -> bool {
+                if !t.has_scheme() {
+                    return false;
+                }
+                ensure_sufficient(|| match t {
+                    Type::Scheme(_) => true,
+                    Type::Fn(_) => false,
+                    Type::TVar(v) => match v.binding() {
+                        Some(b) if seen.insert_id(v.cell_addr()) => go(&b, seen),
+                        _ => false,
+                    },
+                    other => {
+                        if !seen.visit_part(other) {
+                            return false;
+                        }
+                        let mut found = false;
+                        other.for_each_child(&mut |c| {
+                            if !found && go(c, seen) {
+                                found = true;
+                            }
+                        });
+                        found
+                    }
+                })
+            }
+            t.has_scheme() && go(t, &mut PinnedNodeSet::new())
+        }
+        let inner_generic = |t: &Type, gen_here: &AHashSet<usize>| {
+            if has_free_scheme(t) {
+                return true;
+            }
+            let mut cs: SmallVec<[TVar; 4]> = SmallVec::new();
+            cells_of(t, true, &mut cs);
+            cs.iter().any(|c| {
+                c.level() == Level::Generic && !gen_here.contains(&c.cell_addr())
+            })
+        };
         let judged_tail = self.judged.split_off(mark.judged.min(self.judged.len()));
         let mut left_judged: LPooled<Vec<TVar>> = LPooled::take();
         for v in judged_tail {
-            // CR claude for claude: [bug/high] A check that an unannotated generic
-            // helper inside this definition already left to its own instances is left
-            // again here, on this definition's declared variable. In `let f = 'a:
-            // Discernible |x: 'a, l: Array<i64>| { let is = |p| (x, p) == (x, 2);
-            // array::filter(l, is) }` the helper's operand cell is still open when the
-            // helper closes and is fixed to `[('a, i64), ('a, p)]` when `f` closes, so
-            // `leave` puts the check on `'a` too. Every instance of `f` then copies the
-            // helper's `p`, which nothing feeds, and fixes it to `_`. The helper's
-            // signature in that instance is `fn(p: _)`: the check accepts the program
-            // and the build refuses it ("an instance at fn(x: i64) -> bool throws _ of
-            // a definition typed fn(p: _) -> bool"), or, where the helper is returned
-            // or stored in a struct, the build accepts too and the call never has a
-            // value. A direct call `is(2)` panics a debug build at the
-            // `InstanceTypes::copied` audit. The waiting selects below do the same
-            // through their unconditional `self.leave(&w, &waits)`: a helper `|p|
-            // select (x, p) { (_, 1) => true, _ => false }` passed to `array::filter`
-            // is refused by the build in the same way. All of these work with `x:
-            // string`, with `|p: i64|`, or with the lambda written at the call. Skip a
-            // judged cell or a waiting select whose type holds a variable that a
-            // definition inside had quantified before this close (generic, and not in
-            // `newly`): that variable already carries the check, and each use of the
-            // helper in this body made the copy this definition leaves to its
-            // instances. This fix has not been tried. Pin the comparison, the select,
-            // the helper passed to a collection function and the helper returned.
-            // Probes:
-            // design/review-2026-12-26/repro/t-bounds-generalize-nested-helper-build.gx
-            // and
-            // design/review-2026-12-26/repro/t-bounds-generalize-nested-helper-run.gx.
-            // (t-bounds-generalize-01)
+            if v.binding().is_some_and(|t| inner_generic(&t, &gen_here)) {
+                continue;
+            }
             if v.binding().is_some_and(|t| scheme(&t) || own_declared(&t)) {
                 left_judged.push(v);
             } else {
@@ -842,9 +860,9 @@ impl Solving {
             let predicates: SmallVec<[Type; 1]> =
                 v.cell_above().into_iter().filter(|c| is_predicate(env, c)).collect();
             self.hold_shape(env, &v, &t)?;
-            self.generalize_left_cells(&t, depth);
+            self.generalize_left_cells(&t, depth, &mut gen_here);
             for p in predicates.iter() {
-                self.generalize_left_cells(p, depth);
+                self.generalize_left_cells(p, depth, &mut gen_here);
             }
             let asked = Arc::new(Asked(t, predicates, v.name.clone()));
             self.leave(&asked.0, |ls| {
@@ -859,6 +877,9 @@ impl Solving {
                 continue;
             }
             let (a, b) = (self.held[i].0.clone(), self.held[i].1.clone());
+            if inner_generic(&a, &gen_here) || inner_generic(&b, &gen_here) {
+                continue;
+            }
             let mentions = |t: &Type| {
                 let mut cs = SmallVec::new();
                 cells_of(t, true, &mut cs);
@@ -866,8 +887,8 @@ impl Solving {
             };
             if mentions(&a) || mentions(&b) {
                 self.held[i].2 = true;
-                self.generalize_left_cells(&a, depth);
-                self.generalize_left_cells(&b, depth);
+                self.generalize_left_cells(&a, depth, &mut gen_here);
+                self.generalize_left_cells(&b, depth, &mut gen_here);
                 let pair = Arc::new((a, b));
                 let leave_held = |ls: &[Left]| {
                     let same = |l: &Left| match l {
@@ -897,6 +918,9 @@ impl Solving {
         };
         let mut left: Vec<(Comparison, SmallVec<[TVar; 4]>)> = Vec::new();
         for c in compared {
+            if inner_generic(&c.a, &gen_here) || inner_generic(&c.b, &gen_here) {
+                continue;
+            }
             let mut waiting = waits(self, &c.a);
             waiting.extend(waits(self, &c.b));
             match holds_unowned(&c.a)
@@ -928,6 +952,9 @@ impl Solving {
             // two constructors of different kinds hold one another at no
             // instance, whatever the cells under them become
             let (da, db) = (deep(&a), deep(&b));
+            if strictly_identical(&da, &db) {
+                continue;
+            }
             if kinds_apart(env, &da, &db)? {
                 return Err(placed(&made, incomparable(&da, &db, ordered)));
             }
@@ -941,18 +968,25 @@ impl Solving {
             }
             let pair = Arc::new((a, b, ordered));
             let judges = |ls: &[Left]| {
-                let same =
-                    |l: &Left| matches!(l, Left::Compared(p) if Arc::ptr_eq(p, &pair));
+                let same = |l: &Left| match l {
+                    Left::Compared(p) => {
+                        Arc::ptr_eq(p, &pair)
+                            || (p.2 == pair.2
+                                && strictly_identical(&p.0, &pair.0)
+                                && strictly_identical(&p.1, &pair.1))
+                    }
+                    _ => false,
+                };
                 (!ls.iter().any(same)).then(|| Left::Compared(pair.clone()))
             };
             // the variables a waiting cell reaches carry it to each copy
             for c in waiting.iter() {
-                for u in self.instances_own(c, depth).iter() {
+                for u in self.instances_own(c, depth, &mut gen_here).iter() {
                     self.leave(&Type::TVar(u.clone()), &judges)
                 }
             }
-            self.generalize_left_cells(&pair.0, depth);
-            self.generalize_left_cells(&pair.1, depth);
+            self.generalize_left_cells(&pair.0, depth, &mut gen_here);
+            self.generalize_left_cells(&pair.1, depth, &mut gen_here);
             for t in [&pair.0, &pair.1] {
                 self.leave(t, &judges)
             }
@@ -961,8 +995,16 @@ impl Solving {
         let mut left_selects: SmallVec<[usize; 4]> = SmallVec::new();
         for &id in select_ids.iter() {
             let of = self.selects[id].template.clone();
+            let waiting = self.selects[id].waiting.clone();
+            if waiting.iter().any(|w| inner_generic(w, &gen_here))
+                || self.select_cells(id).iter().any(|c| {
+                    c.level() == Level::Generic && !gen_here.contains(&c.cell_addr())
+                })
+            {
+                continue;
+            }
             let mut left_here = false;
-            for w in self.selects[id].waiting.clone() {
+            for w in waiting {
                 let waits = |ls: &[Left]| {
                     let same = |l: &Left| match l {
                         Left::Waiting(t, u) => {
@@ -988,7 +1030,7 @@ impl Solving {
                 for c in cells.iter().filter(|c| {
                     open_own(c, depth) && self.reaches_variable(c, &scheme_vars)
                 }) {
-                    for u in self.instances_own(c, depth).iter() {
+                    for u in self.instances_own(c, depth, &mut gen_here).iter() {
                         self.leave(&Type::TVar(u.clone()), &waits)
                     }
                 }
@@ -1019,17 +1061,20 @@ impl Solving {
                     {
                         known_mut(u, |k| k.quantified = true);
                         u.generalize();
+                        gen_here.insert(u.cell_addr());
                     }
                 }
             }
             let of = self.selects[id].template.clone();
             of.for_each_type_and_var(
-                &mut (),
-                &mut |_, ty| self.generalize_left_cells(ty, depth),
-                &mut |_, c| self.generalize_left_cells(&Type::TVar(c.clone()), depth),
+                &mut gen_here,
+                &mut |gh, ty| self.generalize_left_cells(ty, depth, gh),
+                &mut |gh, c| {
+                    self.generalize_left_cells(&Type::TVar(c.clone()), depth, gh)
+                },
             );
             for w in self.selects[id].waiting.clone() {
-                self.generalize_left_cells(&w, depth);
+                self.generalize_left_cells(&w, depth, &mut gen_here);
             }
         }
         self.close_reachable_above(env, &t_final, depth, &declared)?;
@@ -1225,9 +1270,11 @@ impl Solving {
         }
     }
 
-    /// Contract internal pass-through cells `a <= m <= b` newly quantified by
-    /// this closing scheme into direct `a <= b` edges with `m := a`, so chained
-    /// polymorphic wrappers keep O(1) scheme cells instead of growing per hop.
+    /// Contract internal scheme cells newly quantified by this closing scheme:
+    /// collapse mutually-bounded SCCs into one cell, bypass single-in/single-out
+    /// relays (moving declared bounds onto the lower end), and bind dead-end or
+    /// covariant-only single-lower cells to their lower bound, deduplicating
+    /// compound bounds so chained inferred helpers stay O(1).
     fn contract_passthrough(
         &self,
         t: &Type,
@@ -1236,214 +1283,103 @@ impl Solving {
         depth: u32,
         mark: ScopeMark,
     ) {
-        if self.attempts > 0 || newly.len() < 2 {
+        if self.attempts > 0 || newly.is_empty() {
             return;
         }
-        let can_mutate = |v: &TVar| v.is_owned();
-        let mut sig_cells: LPooled<AHashSet<usize>> = LPooled::take();
-        {
-            let mut cs: SmallVec<[TVar; 4]> = SmallVec::new();
-            cells_of(t, true, &mut cs);
-            for v in cs {
-                sig_cells.insert(v.cell_addr());
+        let mut own_cells: LPooled<Vec<TVar>> = LPooled::take();
+        let mut addr_to_idx: LPooled<AHashMap<usize, usize>> = LPooled::take();
+        for v in own.iter() {
+            let va = v.cell_addr();
+            if newly.contains(&va)
+                && v.is_owned()
+                && !v.is_bound()
+                && !addr_to_idx.contains_key(&va)
+            {
+                addr_to_idx.insert(va, own_cells.len());
+                own_cells.push(v.clone());
             }
         }
-        let own_set: LPooled<AHashSet<usize>> =
-            own.iter().map(|v| v.cell_addr()).collect();
-        // CR claude for claude: [perf/high] An inferred function's scheme keeps a copy
-        // of the cells of every call its body makes, because this closure refuses the
-        // cells that matter. Arithmetic's cell carries `Number + Singleton`, and
-        // `same_by_bounds` (graphix-compiler/src/node/op.rs) relates it to each operand
-        // both ways, so the operand is an upper bound of it too and it never has just
-        // one. A comparison's cell, and the cell of a `let` nothing reads, have no
-        // upper bound at all. So the check doubles for each function that calls the one
-        // before it twice: `let f1 = |x| f0(x) + f0(x)` and so on takes 0.8 s at 14
-        // functions, 3.7 s at 16, 16 s at 18, and passes 6 GB at 20 (debug binary);
-        // `f0(x) && f0(x)` over `|x| x == x` takes 21 s at 16. Fourteen small untyped
-        // numeric helpers (noise, fbm, a gradient, a light) take 2.5 s, 0.15 s with
-        // their parameters typed. With one call per level it is quadratic: 1000
-        // functions take 8 s. Declaring the parameter's type or its bound makes the
-        // check flat. (The build makes an instance per call site, so it grows with the
-        // same call tree either way, but at 14 functions it takes 4.1 s inferred and
-        // 0.6 s declared.) Accepting a middle cell that has declared bounds is not
-        // enough by itself. First make cells related both ways one cell with the bounds
-        // of all of them; then accept a relay whose only extra is declared bounds,
-        // moving them onto the lower end, deduplicated; and bind a cell with one lower
-        // bound and nothing above it to that bound. The pin
-        // contract_passthrough_keeps_chained_wrappers_constant_size covers only a
-        // bound-free chain: add a function that calls the one before it twice, for
-        // arithmetic, for a comparison, and with an unread `let`. probe:
-        // design/review-2026-12-26/repro/x-perf-compile-inferred-scheme-exponential.py
-        // Also reported as (c-lambda-a-01) with c-lambda-a-inferred-return-doubles.py,
-        // (x-rerun-3-03) with x-rerun-3-untyped-helper-chain.py. (x-perf-compile-01)
-        let relay_ends = |m: &TVar| -> Option<(TVar, TVar)> {
-            let ma = m.cell_addr();
-            if !newly.contains(&ma)
-                || sig_cells.contains(&ma)
-                || !m.name.starts_with('_')
-                || !m.is_owned()
-            {
-                return None;
-            }
-            let (a, b, from) = m.peek(|c| {
-                if c.binding.is_some()
-                    || (c.facts.bits() & !(crate::typ::tvar::CellFact::Closed as u8)) != 0
-                    || !c.above.declared().is_empty()
-                    || c.above.upper().len() != 1
-                {
-                    return None;
-                }
-                let b = match &c.above.upper()[0] {
-                    Type::TVar(b) => b.clone(),
-                    _ => return None,
-                };
-                let (a, from) = match &c.solving {
-                    Some(k) => {
-                        if !k.uses.is_empty()
-                            || !k.left.is_empty()
-                            || k.demanded
-                            || k.made
-                            || !k.sinks.is_empty()
-                            || k.from.len() > 1
-                        {
-                            return None;
-                        }
-                        let a = match (c.lower.as_slice(), k.feeders.as_slice()) {
-                            ([Type::TVar(a)], []) => a.clone(),
-                            ([], [a]) => a.clone(),
-                            _ => return None,
-                        };
-                        (a, k.from.first().cloned())
-                    }
-                    None => match c.lower.as_slice() {
-                        [Type::TVar(a)] => (a.clone(), None),
-                        _ => return None,
-                    },
-                };
-                Some((a, b, from))
-            })?;
-            if from.as_ref().is_some_and(|f| !f.same_cell(&a)) {
-                return None;
-            }
-            let (aa, ba) = (a.cell_addr(), b.cell_addr());
-            if aa == ma
-                || ba == ma
-                || !newly.contains(&aa)
-                || !newly.contains(&ba)
-                || !own_set.contains(&aa)
-                || !own_set.contains(&ba)
-                || a.is_bound()
-                || b.is_bound()
-                || !can_mutate(&a)
-                || !can_mutate(&b)
-            {
-                return None;
-            }
-            Some((a, b))
-        };
-        let mut cands: LPooled<AHashMap<usize, (usize, usize)>> = LPooled::take();
-        let mut cand_order: LPooled<Vec<TVar>> = LPooled::take();
-        for m in own.iter() {
-            if let Some((a, b)) = relay_ends(m) {
-                cands.insert(m.cell_addr(), (a.cell_addr(), b.cell_addr()));
-                cand_order.push(m.clone());
-            }
-        }
-        if cands.is_empty() {
+        if own_cells.is_empty() {
             return;
         }
-        let mut pinned: LPooled<AHashSet<usize>> = LPooled::take();
-        self.collect_pending_cells(mark, &mut pinned);
-        let add_cells = |ty: &Type, pinned: &mut AHashSet<usize>| {
+        let add_cells = |ty: &Type, dst: &mut AHashSet<usize>| {
             let mut cs: SmallVec<[TVar; 4]> = SmallVec::new();
             cells_of(ty, true, &mut cs);
             for v in cs {
-                pinned.insert(v.cell_addr());
+                dst.insert(v.cell_addr());
             }
         };
-        for &id in self.selects_since(mark).iter() {
-            for v in self.select_ins(id) {
-                pinned.insert(v.cell_addr());
-            }
-            for v in self.select_cells(id) {
-                pinned.insert(v.cell_addr());
-            }
-        }
-        for (a, b) in self.after.iter().chain(self.cycles.iter()) {
-            pinned.insert(a.cell_addr());
-            pinned.insert(b.cell_addr());
-        }
-        for (&(k, _, _), (v1, _, v2)) in self.twins.iter() {
-            pinned.insert(k);
-            pinned.insert(v1.cell_addr());
-            pinned.insert(v2.cell_addr());
-        }
-        if let Some(closing) = &self.closing {
-            pinned.extend(closing.iter().copied());
-        }
-        let pin_left = |l: &Left, pinned: &mut AHashSet<usize>| {
+        let pin_left = |l: &Left, dst: &mut AHashSet<usize>| {
             let mut cs: SmallVec<[TVar; 4]> = SmallVec::new();
             l.cells(&mut cs);
             for v in cs {
-                pinned.insert(v.cell_addr());
+                dst.insert(v.cell_addr());
             }
             if let Left::Asked(a) = l {
                 for p in a.1.iter() {
-                    add_cells(p, pinned);
+                    add_cells(p, dst);
                 }
             }
         };
-        for v in own.iter() {
+        let mut hard_pinned: LPooled<AHashSet<usize>> = LPooled::take();
+        self.collect_pending_cells(mark, &mut hard_pinned);
+        for &id in self.selects_since(mark).iter() {
+            for v in self.select_ins(id) {
+                hard_pinned.insert(v.cell_addr());
+            }
+            for v in self.select_cells(id) {
+                hard_pinned.insert(v.cell_addr());
+            }
+        }
+        for (a, b) in self.after.iter().chain(self.cycles.iter()) {
+            hard_pinned.insert(a.cell_addr());
+            hard_pinned.insert(b.cell_addr());
+        }
+        for (&(k, _, _), (v1, _, v2)) in self.twins.iter() {
+            hard_pinned.insert(k);
+            hard_pinned.insert(v1.cell_addr());
+            hard_pinned.insert(v2.cell_addr());
+        }
+        if let Some(closing) = &self.closing {
+            hard_pinned.extend(closing.iter().copied());
+        }
+        for v in own_cells.iter() {
             let va = v.cell_addr();
-            for l in v.cell_lower().iter() {
-                match l {
-                    Type::TVar(u)
-                        if !u.is_bound()
-                            && cands
-                                .get(&u.cell_addr())
-                                .is_some_and(|&(_, b)| b == va) => {}
-                    _ => add_cells(l, &mut pinned),
-                }
+            let pin_self = !v.name.starts_with('_')
+                || reads_type(v)
+                || v.peek(|c| {
+                    (c.facts.bits() & !(crate::typ::tvar::CellFact::Closed as u8)) != 0
+                        || c.solving.as_ref().is_some_and(|k| {
+                            !k.uses.is_empty()
+                                || !k.left.is_empty()
+                                || !k.sinks.is_empty()
+                                || k.demanded
+                                || k.made
+                        })
+                });
+            if pin_self {
+                hard_pinned.insert(va);
             }
             for d in v.cell_declared().iter() {
-                add_cells(d, &mut pinned);
-            }
-            for u_ty in v.cell_upper().iter() {
-                match u_ty {
-                    Type::TVar(u)
-                        if !u.is_bound()
-                            && cands
-                                .get(&u.cell_addr())
-                                .is_some_and(|&(a, _)| a == va) => {}
-                    _ => add_cells(u_ty, &mut pinned),
-                }
+                add_cells(d, &mut hard_pinned);
             }
             for (u, _, _) in uses(v).iter() {
-                u.each(&mut |ut| add_cells(ut, &mut pinned));
+                u.each(&mut |ut| add_cells(ut, &mut hard_pinned));
             }
             for l in known(v, |k| k.left.clone()).iter() {
-                pin_left(l, &mut pinned);
+                pin_left(l, &mut hard_pinned);
             }
-            let (feds, from, sinks) = v.peek(|c| match &c.solving {
-                Some(k) => (k.feeders.clone(), k.from.clone(), k.sinks.clone()),
-                None => (SmallVec::new(), SmallVec::new(), SmallVec::new()),
-            });
-            for f in feds.iter().chain(from.iter()) {
-                if !cands.get(&f.cell_addr()).is_some_and(|&(_, b)| b == va) {
-                    pinned.insert(f.cell_addr());
-                }
-            }
-            for f in sinks.iter() {
-                pinned.insert(f.cell_addr());
+            for s in known(v, |k| k.sinks.clone()).iter() {
+                hard_pinned.insert(s.cell_addr());
             }
         }
         // Any non-scheme open cell created in this scope that has demands, uses,
         // lefts, or was claimed to `<= depth` pins the cells it mentions; a pure
         // dead-end observer cell (only `lower`, no upper/uses/lefts, deeper than
-        // `depth`) safely follows `m := a`.
+        // `depth`) safely follows contractions.
         for v in self.cells[mark.cells.min(self.cells.len())..].iter() {
             let va = v.cell_addr();
-            if own_set.contains(&va) || v.is_bound() {
+            if addr_to_idx.contains_key(&va) || v.is_bound() {
                 continue;
             }
             let active = v.level().depth() <= depth
@@ -1460,100 +1396,836 @@ impl Solving {
                 continue;
             }
             for l in v.cell_lower().iter() {
-                add_cells(l, &mut pinned);
+                add_cells(l, &mut hard_pinned);
             }
             for u_ty in v.cell_above().iter() {
-                add_cells(u_ty, &mut pinned);
+                add_cells(u_ty, &mut hard_pinned);
             }
             for (u, _, _) in uses(v).iter() {
-                u.each(&mut |ut| add_cells(ut, &mut pinned));
+                u.each(&mut |ut| add_cells(ut, &mut hard_pinned));
             }
             for l in known(v, |k| k.left.clone()).iter() {
-                pin_left(l, &mut pinned);
+                pin_left(l, &mut hard_pinned);
             }
             for f in feeders(v).iter() {
-                pinned.insert(f.cell_addr());
+                hard_pinned.insert(f.cell_addr());
             }
         }
-        let mut contracted: LPooled<Vec<TVar>> = LPooled::take();
-        for m in cand_order.iter() {
-            let ma = m.cell_addr();
-            if pinned.contains(&ma) {
-                continue;
-            }
-            let Some((a, b)) = relay_ends(m) else {
-                continue;
-            };
-            let (aa, ba) = (a.cell_addr(), b.cell_addr());
-            let a_declared = a.cell_declared();
-            let a_upper = a.cell_upper();
-            let b_lower = b.cell_lower();
-            let b_feeders = feeders(&b);
-            let has_a_edge = a_upper.iter().any(
-                |u| matches!(u, Type::TVar(tv) if !tv.is_bound() && tv.cell_addr() == ma),
-            );
-            let has_b_lower = b_lower.iter().any(
-                |l| matches!(l, Type::TVar(tv) if !tv.is_bound() && tv.cell_addr() == ma),
-            );
-            let has_b_feeder = b_feeders.iter().any(|f| f.cell_addr() == ma);
-            if !has_a_edge || (!has_b_lower && !has_b_feeder) {
-                continue;
-            }
-            let mut new_upper: SmallVec<[Type; 2]> =
-                SmallVec::with_capacity(a_upper.len());
-            let mut pushed_b = aa == ba
-                || a_upper.iter().any(|u| {
-                    matches!(u, Type::TVar(tv) if !tv.is_bound() && tv.cell_addr() == ba)
-                });
-            for u in a_upper {
-                if matches!(&u, Type::TVar(tv) if !tv.is_bound() && tv.cell_addr() == ma)
-                {
-                    if !pushed_b {
-                        new_upper.push(Type::TVar(b.clone()));
-                        pushed_b = true;
+
+        fn walk_polarity(
+            t: &Type,
+            pol: Polarity,
+            sig: &mut Option<&mut AHashSet<usize>>,
+            non_pos: &mut AHashSet<usize>,
+            seen: &mut PinnedKeySet<Polarity>,
+        ) {
+            let cur = shallow(t);
+            ensure_sufficient(|| match &cur {
+                Type::TVar(v) => {
+                    let a = v.cell_addr();
+                    if let Some(s) = sig.as_deref_mut() {
+                        s.insert(a);
                     }
-                } else {
-                    new_upper.push(u);
+                    if pol != Polarity::Pos {
+                        non_pos.insert(a);
+                    }
                 }
-            }
-            let new_lower = has_b_lower.then(|| {
-                let mut out: SmallVec<[Type; 1]> = SmallVec::with_capacity(b_lower.len());
-                let mut pushed_a = aa == ba
-                    || b_lower.iter().any(|l| {
-                        matches!(l, Type::TVar(tv) if !tv.is_bound() && tv.cell_addr() == aa)
+                Type::Fn(ft) => {
+                    if !seen.visit_part(&cur, pol) {
+                        return;
+                    }
+                    let neg = pol.flip();
+                    for a in ft.args.iter() {
+                        walk_polarity(&a.typ, neg, sig, non_pos, seen);
+                        if let Some(d) = a.kind.own_default() {
+                            walk_polarity(d, Polarity::Inv, sig, non_pos, seen);
+                        }
+                    }
+                    if let Some(va) = &ft.vargs {
+                        walk_polarity(va, neg, sig, non_pos, seen);
+                    }
+                    walk_polarity(&ft.rtype, pol, sig, non_pos, seen);
+                    walk_polarity(&ft.throws, pol, sig, non_pos, seen);
+                }
+                Type::ByRef(Mutability::Mut, inner) => {
+                    if !seen.visit_part(&cur, Polarity::Inv) {
+                        return;
+                    }
+                    walk_polarity(inner, Polarity::Inv, sig, non_pos, seen);
+                }
+                Type::Abstract { params, .. } => {
+                    if !seen.visit_part(&cur, Polarity::Inv) {
+                        return;
+                    }
+                    for p in params.iter() {
+                        walk_polarity(p, Polarity::Inv, sig, non_pos, seen);
+                    }
+                }
+                Type::Ref(tr) => {
+                    if !seen.visit_part(&cur, Polarity::Inv) {
+                        return;
+                    }
+                    for p in tr.params.iter() {
+                        walk_polarity(p, Polarity::Inv, sig, non_pos, seen);
+                    }
+                }
+                Type::App(c, x) => {
+                    if !seen.visit_part(&cur, Polarity::Inv) {
+                        return;
+                    }
+                    walk_polarity(c, Polarity::Inv, sig, non_pos, seen);
+                    walk_polarity(x, Polarity::Inv, sig, non_pos, seen);
+                }
+                Type::Settled(s) => {
+                    if !seen.visit_node(&cur, Polarity::Inv) {
+                        return;
+                    }
+                    walk_polarity(&s.typ, Polarity::Inv, sig, non_pos, seen);
+                    for a in s.above.iter() {
+                        walk_polarity(a, Polarity::Inv, sig, non_pos, seen);
+                    }
+                }
+                other => {
+                    if !seen.visit_part(other, pol) {
+                        return;
+                    }
+                    other.for_each_child(&mut |c| {
+                        walk_polarity(c, pol, sig, non_pos, seen)
                     });
-                for l in b_lower {
-                    if matches!(&l, Type::TVar(tv) if !tv.is_bound() && tv.cell_addr() == ma) {
-                        if !pushed_a {
-                            out.push(Type::TVar(a.clone()));
-                            pushed_a = true;
+                }
+            })
+        }
+
+        let mut sig_cells: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut non_pos_cells: LPooled<AHashSet<usize>> = LPooled::take();
+        {
+            let mut seen = PinnedKeySet::new();
+            let mut sig_opt = Some(&mut *sig_cells);
+            walk_polarity(t, Polarity::Pos, &mut sig_opt, &mut non_pos_cells, &mut seen);
+        }
+        {
+            let mut seen_sig = PinnedNodeSet::new();
+            let mut work: LPooled<Vec<usize>> = LPooled::take();
+            work.extend(sig_cells.iter().copied());
+            while let Some(va) = work.pop() {
+                let Some(&idx) = addr_to_idx.get(&va) else { continue };
+                for l in own_cells[idx].cell_lower().iter() {
+                    if !matches!(l, Type::TVar(u) if !u.is_bound())
+                        && seen_sig.visit_node(l)
+                    {
+                        let mut cs: SmallVec<[TVar; 4]> = SmallVec::new();
+                        cells_of(l, true, &mut cs);
+                        for c in cs {
+                            let ca = c.cell_addr();
+                            if sig_cells.insert(ca) {
+                                work.push(ca);
+                            }
                         }
-                    } else {
-                        out.push(l);
                     }
                 }
-                out
-            });
-            let new_feeders = has_b_feeder.then(|| {
-                let mut out: SmallVec<[TVar; 1]> =
-                    SmallVec::with_capacity(b_feeders.len());
-                let mut pushed_a =
-                    aa == ba || b_feeders.iter().any(|f| f.cell_addr() == aa);
-                for f in b_feeders {
-                    if f.cell_addr() == ma {
-                        if !pushed_a {
-                            out.push(a.clone());
-                            pushed_a = true;
-                        }
-                    } else {
-                        out.push(f);
+            }
+        }
+        {
+            let mut seen = PinnedKeySet::new();
+            let mut no_sig: Option<&mut AHashSet<usize>> = None;
+            for v in own_cells.iter() {
+                for u_ty in v.cell_upper().iter() {
+                    if !matches!(u_ty, Type::TVar(u) if !u.is_bound()) {
+                        walk_polarity(
+                            u_ty,
+                            Polarity::Inv,
+                            &mut no_sig,
+                            &mut non_pos_cells,
+                            &mut seen,
+                        );
                     }
                 }
-                out
-            });
-            a.write_cell(|c| c.above.set(a_declared, new_upper));
-            {
-                let new_from = (aa != ba).then(|| a.clone());
+            }
+            loop {
+                let before = non_pos_cells.len();
+                for v in own_cells.iter() {
+                    let pol = match non_pos_cells.contains(&v.cell_addr()) {
+                        true => Polarity::Inv,
+                        false => Polarity::Pos,
+                    };
+                    for l in v.cell_lower().iter() {
+                        if !matches!(l, Type::TVar(u) if !u.is_bound()) {
+                            walk_polarity(
+                                l,
+                                pol,
+                                &mut no_sig,
+                                &mut non_pos_cells,
+                                &mut seen,
+                            );
+                        }
+                    }
+                }
+                if non_pos_cells.len() == before {
+                    break;
+                }
+            }
+        }
+
+        fn push_unique_ty(dst: &mut SmallVec<[Type; 2]>, t: Type) {
+            if !dst.iter().any(|x| strictly_identical(x, &t)) {
+                dst.push(t);
+            }
+        }
+        fn push_unique_ty1(dst: &mut SmallVec<[Type; 1]>, t: Type) {
+            if !dst.iter().any(|x| strictly_identical(x, &t)) {
+                dst.push(t);
+            }
+        }
+        fn push_unique_var(dst: &mut SmallVec<[TVar; 1]>, v: TVar) {
+            let va = v.cell_addr();
+            if !dst.iter().any(|x| x.cell_addr() == va) {
+                dst.push(v);
+            }
+        }
+        fn occurs_in_ty(t: &Type, target: usize) -> bool {
+            let mut cs: SmallVec<[TVar; 4]> = SmallVec::new();
+            cells_of(t, true, &mut cs);
+            cs.iter().any(|c| c.cell_addr() == target)
+        }
+        fn occurs_in_compound_bounds(v: &TVar, target: usize) -> bool {
+            v.cell_lower().iter().any(|l| {
+                !matches!(l, Type::TVar(u) if !u.is_bound()) && occurs_in_ty(l, target)
+            }) || v.cell_upper().iter().any(|u| {
+                !matches!(u, Type::TVar(w) if !w.is_bound()) && occurs_in_ty(u, target)
+            }) || v.cell_declared().iter().any(|d| occurs_in_ty(d, target))
+        }
+        fn resolve_bound_ty(
+            t: &Type,
+            memo: &mut PinnedNodeMap<Option<Type>>,
+            visiting: &mut SmallVec<[usize; 8]>,
+        ) -> Option<Type> {
+            if t.is_tvar_free() {
+                return None;
+            }
+            ensure_sufficient(|| match t {
+                Type::TVar(tv) => {
+                    let b = tv.binding()?;
+                    let addr = tv.cell_addr();
+                    if visiting.contains(&addr) {
+                        return None;
+                    }
+                    visiting.push(addr);
+                    let out = resolve_bound_ty(&b, memo, visiting).unwrap_or(b);
+                    visiting.pop();
+                    Some(out)
+                }
+                Type::Set(ms) => {
+                    if let Some(cached) = memo.get_part(t) {
+                        return cached.clone();
+                    }
+                    let mut changed = false;
+                    let mut flat: SmallVec<[Type; 4]> = SmallVec::with_capacity(ms.len());
+                    let mut push_flat = |item: Type, changed: &mut bool| match item {
+                        Type::Set(ref inner) => {
+                            *changed = true;
+                            for x in inner.iter() {
+                                if !flat.iter().any(|p| strictly_identical(p, x)) {
+                                    flat.push(x.clone());
+                                }
+                            }
+                        }
+                        other => {
+                            if flat.iter().any(|p| strictly_identical(p, &other)) {
+                                *changed = true;
+                            } else {
+                                flat.push(other);
+                            }
+                        }
+                    };
+                    for m in ms.iter() {
+                        match resolve_bound_ty(m, memo, visiting) {
+                            Some(nm) => {
+                                changed = true;
+                                push_flat(nm, &mut changed);
+                            }
+                            None => push_flat(m.clone(), &mut changed),
+                        }
+                    }
+                    let out = if changed || flat.len() <= 1 {
+                        Some(match flat.len() {
+                            0 => Type::Bottom,
+                            1 => flat.pop().unwrap(),
+                            _ => Type::Set(TypSlice::from_iter(flat)),
+                        })
+                    } else {
+                        None
+                    };
+                    memo.insert_part(t, out.clone());
+                    out
+                }
+                _ => {
+                    if let Some(cached) = memo.get_part(t) {
+                        return cached.clone();
+                    }
+                    let out =
+                        t.cow_children(&mut |c| resolve_bound_ty(c, memo, visiting));
+                    memo.insert_part(t, out.clone());
+                    out
+                }
+            })
+        }
+        fn tarjan_sccs(
+            n: usize,
+            adj: &[SmallVec<[usize; 4]>],
+            active: &[bool],
+        ) -> LPooled<Vec<SmallVec<[usize; 4]>>> {
+            struct State<'a> {
+                adj: &'a [SmallVec<[usize; 4]>],
+                active: &'a [bool],
+                next_idx: u32,
+                index: LPooled<Vec<u32>>,
+                low: LPooled<Vec<u32>>,
+                on_stack: LPooled<Vec<bool>>,
+                stack: LPooled<Vec<usize>>,
+                out: LPooled<Vec<SmallVec<[usize; 4]>>>,
+            }
+            fn dfs(v: usize, st: &mut State<'_>) {
+                ensure_sufficient(|| {
+                    let cur = st.next_idx;
+                    st.next_idx += 1;
+                    st.index[v] = cur;
+                    st.low[v] = cur;
+                    st.stack.push(v);
+                    st.on_stack[v] = true;
+                    for &w in st.adj[v].iter() {
+                        if !st.active[w] {
+                            continue;
+                        }
+                        if st.index[w] == u32::MAX {
+                            dfs(w, st);
+                            st.low[v] = st.low[v].min(st.low[w]);
+                        } else if st.on_stack[w] {
+                            st.low[v] = st.low[v].min(st.index[w]);
+                        }
+                    }
+                    if st.low[v] == st.index[v] {
+                        let mut comp: SmallVec<[usize; 4]> = SmallVec::new();
+                        while let Some(w) = st.stack.pop() {
+                            st.on_stack[w] = false;
+                            comp.push(w);
+                            if w == v {
+                                break;
+                            }
+                        }
+                        if comp.len() >= 2 {
+                            st.out.push(comp);
+                        }
+                    }
+                })
+            }
+            let mut index: LPooled<Vec<u32>> = LPooled::take();
+            index.resize(n, u32::MAX);
+            let mut low: LPooled<Vec<u32>> = LPooled::take();
+            low.resize(n, 0);
+            let mut on_stack: LPooled<Vec<bool>> = LPooled::take();
+            on_stack.resize(n, false);
+            let mut st = State {
+                adj,
+                active,
+                next_idx: 0,
+                index,
+                low,
+                on_stack,
+                stack: LPooled::take(),
+                out: LPooled::take(),
+            };
+            for i in 0..n {
+                if active[i] && st.index[i] == u32::MAX {
+                    dfs(i, &mut st);
+                }
+            }
+            st.out
+        }
+
+        let n = own_cells.len();
+        let mut contracted: LPooled<Vec<TVar>> = LPooled::take();
+        let mut adj: LPooled<Vec<SmallVec<[usize; 4]>>> = LPooled::take();
+        let mut rev: LPooled<Vec<SmallVec<[usize; 4]>>> = LPooled::take();
+        let mut active: LPooled<Vec<bool>> = LPooled::take();
+        let mut has_non_var_lower: LPooled<Vec<bool>> = LPooled::take();
+        let mut has_non_var_upper: LPooled<Vec<bool>> = LPooled::take();
+
+        let rebuild_graph =
+            |own_cells: &[TVar],
+             addr_to_idx: &AHashMap<usize, usize>,
+             active: &mut Vec<bool>,
+             adj: &mut Vec<SmallVec<[usize; 4]>>,
+             rev: &mut Vec<SmallVec<[usize; 4]>>,
+             has_non_var_lower: &mut Vec<bool>,
+             has_non_var_upper: &mut Vec<bool>| {
+                active.clear();
+                active.extend(own_cells.iter().map(|v| !v.is_bound()));
+                adj.clear();
+                adj.resize_with(own_cells.len(), SmallVec::new);
+                rev.clear();
+                rev.resize_with(own_cells.len(), SmallVec::new);
+                has_non_var_lower.clear();
+                has_non_var_lower.resize(own_cells.len(), false);
+                has_non_var_upper.clear();
+                has_non_var_upper.resize(own_cells.len(), false);
+                let add_edge =
+                    |u: usize,
+                     w: usize,
+                     adj: &mut [SmallVec<[usize; 4]>],
+                     rev: &mut [SmallVec<[usize; 4]>]| {
+                        if u != w {
+                            if !adj[u].contains(&w) {
+                                adj[u].push(w);
+                            }
+                            if !rev[w].contains(&u) {
+                                rev[w].push(u);
+                            }
+                        }
+                    };
+                for (i, v) in own_cells.iter().enumerate() {
+                    if !active[i] {
+                        continue;
+                    }
+                    for u_ty in v.cell_upper().iter() {
+                        match u_ty {
+                            Type::TVar(w) if !w.is_bound() => {
+                                if let Some(&wi) = addr_to_idx.get(&w.cell_addr())
+                                    && active[wi]
+                                {
+                                    add_edge(i, wi, adj, rev);
+                                } else {
+                                    has_non_var_upper[i] = true;
+                                }
+                            }
+                            // Cell-free upper constraints (Number, Singleton, Discernible,
+                            // traits, ground types) move onto the lower end just like
+                            // declared bounds; only bounds holding open cells block.
+                            t if t.is_tvar_free()
+                                && !matches!(
+                                    t,
+                                    Type::Bound(Bound::Concrete | Bound::Function)
+                                ) => {}
+                            _ => has_non_var_upper[i] = true,
+                        }
+                    }
+                    for l in v.cell_lower().iter() {
+                        match l {
+                            Type::TVar(u) if !u.is_bound() => {
+                                if let Some(&ui) = addr_to_idx.get(&u.cell_addr())
+                                    && active[ui]
+                                {
+                                    add_edge(ui, i, adj, rev);
+                                } else {
+                                    has_non_var_lower[i] = true;
+                                }
+                            }
+                            _ => has_non_var_lower[i] = true,
+                        }
+                    }
+                    for f in feeders(v).iter() {
+                        if !f.is_bound() {
+                            if let Some(&ui) = addr_to_idx.get(&f.cell_addr())
+                                && active[ui]
+                            {
+                                add_edge(ui, i, adj, rev);
+                            } else {
+                                has_non_var_lower[i] = true;
+                            }
+                        }
+                    }
+                }
+            };
+
+        let mut pass_changed = true;
+        while pass_changed {
+            pass_changed = false;
+
+            // Pass 1: Collapse strongly connected components of mutually-bounded cells.
+            rebuild_graph(
+                &own_cells,
+                &addr_to_idx,
+                &mut active,
+                &mut adj,
+                &mut rev,
+                &mut has_non_var_lower,
+                &mut has_non_var_upper,
+            );
+            let sccs = tarjan_sccs(n, &adj, &active);
+            if !sccs.is_empty() {
+                let mut elim_to_rep: LPooled<AHashMap<usize, usize>> = LPooled::take();
+                let mut rep_members: LPooled<AHashMap<usize, SmallVec<[usize; 4]>>> =
+                    LPooled::take();
+                for comp in sccs.iter() {
+                    let rep_idx = comp
+                        .iter()
+                        .copied()
+                        .find(|&i| hard_pinned.contains(&own_cells[i].cell_addr()))
+                        .or_else(|| {
+                            comp.iter()
+                                .copied()
+                                .find(|&i| sig_cells.contains(&own_cells[i].cell_addr()))
+                        })
+                        .unwrap_or(comp[0]);
+                    let mut elims: SmallVec<[usize; 4]> = SmallVec::new();
+                    for &i in comp.iter() {
+                        if i != rep_idx
+                            && !hard_pinned.contains(&own_cells[i].cell_addr())
+                        {
+                            elims.push(i);
+                            elim_to_rep.insert(own_cells[i].cell_addr(), rep_idx);
+                        }
+                    }
+                    if !elims.is_empty() {
+                        rep_members.insert(rep_idx, elims);
+                    }
+                }
+                if !elim_to_rep.is_empty() {
+                    pass_changed = true;
+                    // Collect merged bounds for each representative before mutating.
+                    for (&rep_idx, elims) in rep_members.iter() {
+                        let rep = &own_cells[rep_idx];
+                        let rep_addr = rep.cell_addr();
+                        let mut decl: SmallVec<[Type; 2]> =
+                            rep.cell_declared().into_iter().collect();
+                        let mut upper: SmallVec<[Type; 2]> = SmallVec::new();
+                        let mut lower: SmallVec<[Type; 1]> = SmallVec::new();
+                        let mut feds: SmallVec<[TVar; 1]> = SmallVec::new();
+                        let mut froms: SmallVec<[TVar; 1]> = SmallVec::new();
+                        let remap_ty = |t: Type| -> Option<Type> {
+                            match &t {
+                                Type::TVar(u) if !u.is_bound() => {
+                                    let ua = u.cell_addr();
+                                    let target = elim_to_rep
+                                        .get(&ua)
+                                        .map(|&ri| own_cells[ri].clone())
+                                        .unwrap_or_else(|| u.clone());
+                                    (target.cell_addr() != rep_addr)
+                                        .then(|| Type::TVar(target))
+                                }
+                                _ => Some(t),
+                            }
+                        };
+                        let remap_var = |u: TVar| -> Option<TVar> {
+                            let target = elim_to_rep
+                                .get(&u.cell_addr())
+                                .map(|&ri| own_cells[ri].clone())
+                                .unwrap_or(u);
+                            (target.cell_addr() != rep_addr).then_some(target)
+                        };
+                        for idx in std::iter::once(rep_idx).chain(elims.iter().copied()) {
+                            let v = &own_cells[idx];
+                            if idx != rep_idx {
+                                for d in v.cell_declared() {
+                                    push_unique_ty(&mut decl, d);
+                                }
+                            }
+                            for u_ty in v.cell_upper() {
+                                if let Some(nt) = remap_ty(u_ty) {
+                                    push_unique_ty(&mut upper, nt);
+                                }
+                            }
+                            for l in v.cell_lower() {
+                                if let Some(nt) = remap_ty(l) {
+                                    push_unique_ty1(&mut lower, nt);
+                                }
+                            }
+                            let (vf, vfr) = v.peek(|c| match &c.solving {
+                                Some(k) => (k.feeders.clone(), k.from.clone()),
+                                None => (SmallVec::new(), SmallVec::new()),
+                            });
+                            for f in vf {
+                                if let Some(nf) = remap_var(f) {
+                                    push_unique_var(&mut feds, nf);
+                                }
+                            }
+                            for fr in vfr {
+                                if let Some(nfr) = remap_var(fr) {
+                                    push_unique_var(&mut froms, nfr);
+                                }
+                            }
+                        }
+                        rep.write_cell(|c| {
+                            c.lower = lower;
+                            c.above.set(decl, upper);
+                            if !feds.is_empty()
+                                || !froms.is_empty()
+                                || c.solving.is_some()
+                            {
+                                let k = c.solving.get_or_insert_default();
+                                k.feeders = feds;
+                                k.from.clear();
+                                k.from_addrs = None;
+                                for fr in froms {
+                                    k.push_from(fr);
+                                }
+                            }
+                        });
+                    }
+                    // Rewrite bare references to eliminated cells in all remaining cells.
+                    for (i, w) in own_cells.iter().enumerate() {
+                        if !active[i]
+                            || elim_to_rep.contains_key(&w.cell_addr())
+                            || rep_members.contains_key(&i)
+                        {
+                            continue;
+                        }
+                        let wa = w.cell_addr();
+                        let w_upper = w.cell_upper();
+                        let w_lower = w.cell_lower();
+                        let (w_feds, w_from) = w.peek(|c| match &c.solving {
+                            Some(k) => (k.feeders.clone(), k.from.clone()),
+                            None => (SmallVec::new(), SmallVec::new()),
+                        });
+                        let touches_u = w_upper.iter().any(|u| {
+                            matches!(u, Type::TVar(tv) if !tv.is_bound() && elim_to_rep.contains_key(&tv.cell_addr()))
+                        });
+                        let touches_l = w_lower.iter().any(|l| {
+                            matches!(l, Type::TVar(tv) if !tv.is_bound() && elim_to_rep.contains_key(&tv.cell_addr()))
+                        });
+                        let touches_f = w_feds
+                            .iter()
+                            .any(|f| elim_to_rep.contains_key(&f.cell_addr()));
+                        let touches_fr = w_from
+                            .iter()
+                            .any(|f| elim_to_rep.contains_key(&f.cell_addr()));
+                        if !touches_u && !touches_l && !touches_f && !touches_fr {
+                            continue;
+                        }
+                        let new_upper = touches_u.then(|| {
+                            let mut out: SmallVec<[Type; 2]> = SmallVec::new();
+                            for u in w_upper {
+                                match &u {
+                                    Type::TVar(tv) if !tv.is_bound() => {
+                                        if let Some(&ri) =
+                                            elim_to_rep.get(&tv.cell_addr())
+                                        {
+                                            let r = &own_cells[ri];
+                                            if r.cell_addr() != wa {
+                                                push_unique_ty(
+                                                    &mut out,
+                                                    Type::TVar(r.clone()),
+                                                );
+                                            }
+                                        } else {
+                                            push_unique_ty(&mut out, u);
+                                        }
+                                    }
+                                    _ => push_unique_ty(&mut out, u),
+                                }
+                            }
+                            out
+                        });
+                        let new_lower = touches_l.then(|| {
+                            let mut out: SmallVec<[Type; 1]> = SmallVec::new();
+                            for l in w_lower {
+                                match &l {
+                                    Type::TVar(tv) if !tv.is_bound() => {
+                                        if let Some(&ri) =
+                                            elim_to_rep.get(&tv.cell_addr())
+                                        {
+                                            let r = &own_cells[ri];
+                                            if r.cell_addr() != wa {
+                                                push_unique_ty1(
+                                                    &mut out,
+                                                    Type::TVar(r.clone()),
+                                                );
+                                            }
+                                        } else {
+                                            push_unique_ty1(&mut out, l);
+                                        }
+                                    }
+                                    _ => push_unique_ty1(&mut out, l),
+                                }
+                            }
+                            out
+                        });
+                        let new_feds = touches_f.then(|| {
+                            let mut out: SmallVec<[TVar; 1]> = SmallVec::new();
+                            for f in w_feds {
+                                if let Some(&ri) = elim_to_rep.get(&f.cell_addr()) {
+                                    let r = &own_cells[ri];
+                                    if r.cell_addr() != wa {
+                                        push_unique_var(&mut out, r.clone());
+                                    }
+                                } else {
+                                    push_unique_var(&mut out, f);
+                                }
+                            }
+                            out
+                        });
+                        let new_from = touches_fr.then(|| {
+                            let mut out: SmallVec<[TVar; 1]> = SmallVec::new();
+                            for f in w_from {
+                                if let Some(&ri) = elim_to_rep.get(&f.cell_addr()) {
+                                    let r = &own_cells[ri];
+                                    if r.cell_addr() != wa {
+                                        push_unique_var(&mut out, r.clone());
+                                    }
+                                } else {
+                                    push_unique_var(&mut out, f);
+                                }
+                            }
+                            out
+                        });
+                        let w_decl = touches_u.then(|| w.cell_declared());
+                        w.write_cell(|c| {
+                            if let (Some(d), Some(nu)) = (w_decl, new_upper) {
+                                c.above.set(d, nu);
+                            }
+                            if let Some(nl) = new_lower {
+                                c.lower = nl;
+                            }
+                            if let Some(k) = c.solving.as_mut() {
+                                if let Some(nf) = new_feds {
+                                    k.feeders = nf;
+                                }
+                                if let Some(nfr) = new_from {
+                                    k.from.clear();
+                                    k.from_addrs = None;
+                                    for fr in nfr {
+                                        k.push_from(fr);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    // Clear and bind every eliminated cell to its representative.
+                    for (&rep_idx, elims) in rep_members.iter() {
+                        let rep = &own_cells[rep_idx];
+                        for &ei in elims.iter() {
+                            let m = &own_cells[ei];
+                            m.write_cell(|c| {
+                                c.lower.clear();
+                                c.above.set(std::iter::empty(), std::iter::empty());
+                                if let Some(k) = c.solving.as_mut() {
+                                    k.feeders.clear();
+                                    k.from.clear();
+                                    k.from_addrs = None;
+                                }
+                                c.set_binding(Some(Type::TVar(rep.clone())));
+                            });
+                            contracted.push(m.clone());
+                        }
+                    }
+                }
+            }
+
+            // Pass 2: Contract single-in / single-out relays `a <= m <= b`,
+            // moving any declared bounds onto `a` (deduplicated).
+            rebuild_graph(
+                &own_cells,
+                &addr_to_idx,
+                &mut active,
+                &mut adj,
+                &mut rev,
+                &mut has_non_var_lower,
+                &mut has_non_var_upper,
+            );
+            for i in 0..n {
+                if !active[i] || has_non_var_lower[i] || has_non_var_upper[i] {
+                    continue;
+                }
+                if rev[i].len() != 1 || adj[i].len() != 1 {
+                    continue;
+                }
+                let m = &own_cells[i];
+                let ma = m.cell_addr();
+                if m.is_bound()
+                    || hard_pinned.contains(&ma)
+                    || sig_cells.contains(&ma)
+                    || non_pos_cells.contains(&ma)
+                {
+                    continue;
+                }
+                let (ai, bi) = (rev[i][0], adj[i][0]);
+                if ai == bi {
+                    continue;
+                }
+                let (a, b) = (&own_cells[ai], &own_cells[bi]);
+                if a.is_bound() || b.is_bound() {
+                    continue;
+                }
+                let (aa, ba) = (a.cell_addr(), b.cell_addr());
+                let from_ok = m.peek(|c| match &c.solving {
+                    Some(k) => k.from.iter().all(|f| f.is_bound() || f.cell_addr() == aa),
+                    None => true,
+                });
+                if !from_ok || occurs_in_compound_bounds(a, ma) {
+                    continue;
+                }
+                let m_decl = m.cell_declared();
+                let mut a_decl: SmallVec<[Type; 2]> =
+                    a.cell_declared().into_iter().collect();
+                for d in m_decl {
+                    push_unique_ty(&mut a_decl, d);
+                }
+                let m_extra_upper: SmallVec<[Type; 2]> = m
+                    .cell_upper()
+                    .into_iter()
+                    .filter(|u| {
+                        !matches!(u, Type::TVar(tv) if !tv.is_bound() && tv.cell_addr() == ba)
+                    })
+                    .collect();
+                let a_upper = a.cell_upper();
+                let b_lower = b.cell_lower();
+                let b_feeders = feeders(b);
+                let has_a_edge = a_upper.iter().any(
+                    |u| matches!(u, Type::TVar(tv) if !tv.is_bound() && tv.cell_addr() == ma),
+                );
+                let has_b_lower = b_lower.iter().any(
+                    |l| matches!(l, Type::TVar(tv) if !tv.is_bound() && tv.cell_addr() == ma),
+                );
+                let has_b_feeder = b_feeders.iter().any(|f| f.cell_addr() == ma);
+                let mut new_upper: SmallVec<[Type; 2]> =
+                    SmallVec::with_capacity(a_upper.len() + m_extra_upper.len() + 1);
+                for u in a_upper {
+                    if matches!(&u, Type::TVar(tv) if !tv.is_bound() && tv.cell_addr() == ma)
+                    {
+                        push_unique_ty(&mut new_upper, Type::TVar(b.clone()));
+                    } else {
+                        push_unique_ty(&mut new_upper, u);
+                    }
+                }
+                for u in m_extra_upper {
+                    push_unique_ty(&mut new_upper, u);
+                }
+                if !has_a_edge && !has_b_lower && !has_b_feeder {
+                    push_unique_ty(&mut new_upper, Type::TVar(b.clone()));
+                }
+                let new_lower = if has_b_lower {
+                    let mut out: SmallVec<[Type; 1]> =
+                        SmallVec::with_capacity(b_lower.len());
+                    for l in b_lower {
+                        if matches!(&l, Type::TVar(tv) if !tv.is_bound() && tv.cell_addr() == ma)
+                        {
+                            push_unique_ty1(&mut out, Type::TVar(a.clone()));
+                        } else {
+                            push_unique_ty1(&mut out, l);
+                        }
+                    }
+                    Some(out)
+                } else {
+                    None
+                };
+                let new_feeders = if has_b_feeder {
+                    let mut out: SmallVec<[TVar; 1]> =
+                        SmallVec::with_capacity(b_feeders.len());
+                    for f in b_feeders {
+                        if f.cell_addr() == ma {
+                            push_unique_var(&mut out, a.clone());
+                        } else {
+                            push_unique_var(&mut out, f);
+                        }
+                    }
+                    Some(out)
+                } else if !has_a_edge && !has_b_lower {
+                    let mut out = b_feeders;
+                    push_unique_var(&mut out, a.clone());
+                    Some(out)
+                } else {
+                    None
+                };
+                a.write_cell(|c| c.above.set(a_decl, new_upper));
                 b.write_cell(|w| {
                     if let Some(nl) = new_lower {
                         w.lower = nl;
@@ -1562,42 +2234,260 @@ impl Solving {
                         if let Some(nf) = new_feeders {
                             k.feeders = nf;
                         }
-                        k.replace_from(ma, new_from);
+                        k.replace_from(ma, (aa != ba).then(|| a.clone()));
                     }
                 });
+                m.write_cell(|w| {
+                    w.lower.clear();
+                    w.above.set(std::iter::empty(), std::iter::empty());
+                    if let Some(k) = w.solving.as_mut() {
+                        k.feeders.clear();
+                        k.from.clear();
+                        k.from_addrs = None;
+                    }
+                    w.set_binding(Some(Type::TVar(a.clone())));
+                });
+                contracted.push(m.clone());
+                active[i] = false;
+                pass_changed = true;
             }
-            m.write_cell(|w| {
-                w.lower.clear();
-                w.above.set(std::iter::empty(), std::iter::empty());
-                if let Some(k) = w.solving.as_mut() {
-                    k.feeders.clear();
-                    k.from.clear();
-                    k.from_addrs = None;
+
+            // Pass 3: Bind dead-end / covariant-only cells with a single lower
+            // bound and nothing above them to that lower bound.
+            rebuild_graph(
+                &own_cells,
+                &addr_to_idx,
+                &mut active,
+                &mut adj,
+                &mut rev,
+                &mut has_non_var_lower,
+                &mut has_non_var_upper,
+            );
+            for i in 0..n {
+                if !active[i] || has_non_var_upper[i] || !adj[i].is_empty() {
+                    continue;
                 }
-                w.set_binding(Some(Type::TVar(a.clone())));
-            });
-            contracted.push(m.clone());
+                let m = &own_cells[i];
+                let ma = m.cell_addr();
+                if m.is_bound()
+                    || hard_pinned.contains(&ma)
+                    || non_pos_cells.contains(&ma)
+                {
+                    continue;
+                }
+                if !has_non_var_lower[i]
+                    && rev[i].len() == 1
+                    && (!sig_cells.contains(&ma) || known(m, |k| k.copied))
+                {
+                    let ai = rev[i][0];
+                    let a = &own_cells[ai];
+                    if a.is_bound() {
+                        continue;
+                    }
+                    let aa = a.cell_addr();
+                    let from_ok = m.peek(|c| match &c.solving {
+                        Some(k) => {
+                            k.from.iter().all(|f| f.is_bound() || f.cell_addr() == aa)
+                        }
+                        None => true,
+                    });
+                    if !from_ok || occurs_in_compound_bounds(a, ma) {
+                        continue;
+                    }
+                    let m_decl = m.cell_declared();
+                    let mut a_decl: SmallVec<[Type; 2]> =
+                        a.cell_declared().into_iter().collect();
+                    for d in m_decl {
+                        push_unique_ty(&mut a_decl, d);
+                    }
+                    let m_extra_upper = m.cell_upper();
+                    let mut a_upper: SmallVec<[Type; 2]> = a
+                        .cell_upper()
+                        .into_iter()
+                        .filter(|u| {
+                            !matches!(u, Type::TVar(tv) if !tv.is_bound() && tv.cell_addr() == ma)
+                        })
+                        .collect();
+                    for u in m_extra_upper {
+                        push_unique_ty(&mut a_upper, u);
+                    }
+                    a.write_cell(|c| c.above.set(a_decl, a_upper));
+                    for (wi, w) in own_cells.iter().enumerate() {
+                        if wi != i && active[wi] {
+                            w.write_cell(|c| {
+                                if let Some(k) = c.solving.as_mut() {
+                                    k.replace_from(
+                                        ma,
+                                        (w.cell_addr() != aa).then(|| a.clone()),
+                                    );
+                                }
+                            });
+                        }
+                    }
+                    m.write_cell(|w| {
+                        w.lower.clear();
+                        w.above.set(std::iter::empty(), std::iter::empty());
+                        if let Some(k) = w.solving.as_mut() {
+                            k.feeders.clear();
+                            k.from.clear();
+                            k.from_addrs = None;
+                        }
+                        w.set_binding(Some(Type::TVar(a.clone())));
+                    });
+                    contracted.push(m.clone());
+                    active[i] = false;
+                    pass_changed = true;
+                } else if has_non_var_lower[i]
+                    && rev[i].is_empty()
+                    && m.cell_declared().is_empty()
+                    && m.cell_upper().is_empty()
+                    && feeders(m).is_empty()
+                {
+                    let lower = m.cell_lower();
+                    if lower.len() != 1 {
+                        continue;
+                    }
+                    let l = &lower[0];
+                    if matches!(shallow(l), Type::Bottom | Type::TVar(_))
+                        || occurs_in_ty(l, ma)
+                    {
+                        continue;
+                    }
+                    let from_ok = m.peek(|c| match &c.solving {
+                        Some(k) => k
+                            .from
+                            .iter()
+                            .all(|f| f.is_bound() || occurs_in_ty(l, f.cell_addr())),
+                        None => true,
+                    });
+                    if !from_ok {
+                        continue;
+                    }
+                    let mut memo = PinnedNodeMap::new();
+                    let mut visiting: SmallVec<[usize; 8]> = SmallVec::new();
+                    let bound_ty = resolve_bound_ty(l, &mut memo, &mut visiting)
+                        .unwrap_or_else(|| l.clone());
+                    if matches!(shallow(&bound_ty), Type::Bottom | Type::TVar(_))
+                        || occurs_in_ty(&bound_ty, ma)
+                    {
+                        continue;
+                    }
+                    m.write_cell(|w| {
+                        w.lower.clear();
+                        w.above.set(std::iter::empty(), std::iter::empty());
+                        if let Some(k) = w.solving.as_mut() {
+                            k.feeders.clear();
+                            k.from.clear();
+                            k.from_addrs = None;
+                        }
+                        w.set_binding(Some(bound_ty));
+                    });
+                    contracted.push(m.clone());
+                    active[i] = false;
+                    pass_changed = true;
+                }
+            }
+
+            // Pass 4: Path-compress contracted bindings and deduplicate
+            // compound bounds on remaining active cells.
+            if pass_changed {
+                let mut memo = PinnedNodeMap::new();
+                let mut visiting: SmallVec<[usize; 8]> = SmallVec::new();
+                for m in contracted.iter() {
+                    let Some(b) = m.binding() else { continue };
+                    match &b {
+                        Type::TVar(t) => {
+                            let mut cur = t.clone();
+                            let first_addr = cur.cell_addr();
+                            loop {
+                                match &cur.binding() {
+                                    Some(Type::TVar(next)) if !next.same_cell(&cur) => {
+                                        cur = next.clone()
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            if let Some(final_ty) = cur.binding() {
+                                let norm =
+                                    resolve_bound_ty(&final_ty, &mut memo, &mut visiting)
+                                        .unwrap_or(final_ty);
+                                m.write_cell(|c| c.set_binding(Some(norm)));
+                            } else if cur.cell_addr() != first_addr {
+                                m.write_cell(|c| c.set_binding(Some(Type::TVar(cur))));
+                            }
+                        }
+                        other => {
+                            if let Some(norm) =
+                                resolve_bound_ty(other, &mut memo, &mut visiting)
+                            {
+                                m.write_cell(|c| c.set_binding(Some(norm)));
+                            }
+                        }
+                    }
+                }
+                for v in own_cells.iter() {
+                    if v.is_bound() {
+                        continue;
+                    }
+                    let va = v.cell_addr();
+                    let lower = v.cell_lower();
+                    let mut new_lower: Option<SmallVec<[Type; 1]>> = None;
+                    for (idx, l) in lower.iter().enumerate() {
+                        let resolved = resolve_bound_ty(l, &mut memo, &mut visiting);
+                        if resolved.is_some() || new_lower.is_some() {
+                            let out = new_lower.get_or_insert_with(|| {
+                                lower[..idx].iter().cloned().collect()
+                            });
+                            let item = resolved.unwrap_or_else(|| l.clone());
+                            if !matches!(&item, Type::TVar(u) if !u.is_bound() && u.cell_addr() == va)
+                            {
+                                push_unique_ty1(out, item);
+                            }
+                        }
+                    }
+                    if new_lower.is_none() && lower.len() > 1 {
+                        let mut dedup: SmallVec<[Type; 1]> = SmallVec::new();
+                        for l in lower.iter() {
+                            if !matches!(l, Type::TVar(u) if !u.is_bound() && u.cell_addr() == va)
+                            {
+                                push_unique_ty1(&mut dedup, l.clone());
+                            }
+                        }
+                        if dedup.len() < lower.len() {
+                            new_lower = Some(dedup);
+                        }
+                    }
+                    let upper = v.cell_upper();
+                    let mut new_upper: Option<SmallVec<[Type; 2]>> = None;
+                    for (idx, u) in upper.iter().enumerate() {
+                        let resolved = resolve_bound_ty(u, &mut memo, &mut visiting);
+                        if resolved.is_some() || new_upper.is_some() {
+                            let out = new_upper.get_or_insert_with(|| {
+                                upper[..idx].iter().cloned().collect()
+                            });
+                            let item = resolved.unwrap_or_else(|| u.clone());
+                            if !matches!(&item, Type::TVar(w) if !w.is_bound() && w.cell_addr() == va)
+                            {
+                                push_unique_ty(out, item);
+                            }
+                        }
+                    }
+                    if new_lower.is_some() || new_upper.is_some() {
+                        let decl = new_upper.as_ref().map(|_| v.cell_declared());
+                        v.write_cell(|c| {
+                            if let Some(nl) = new_lower {
+                                c.lower = nl;
+                            }
+                            if let (Some(d), Some(nu)) = (decl, new_upper) {
+                                c.above.set(d, nu);
+                            }
+                        });
+                    }
+                }
+            }
         }
         if !contracted.is_empty() {
-            debug(|| format!("contracted {} pass-through cells", contracted.len()));
-        }
-        // Path-compress contracted bindings to 1 hop so DefTable lookups never
-        // chase chains of contracted cells.
-        for m in contracted.iter() {
-            let mut cur = match &m.binding() {
-                Some(Type::TVar(t)) => t.clone(),
-                _ => continue,
-            };
-            let first_addr = cur.cell_addr();
-            loop {
-                match &cur.binding() {
-                    Some(Type::TVar(next)) if !next.same_cell(&cur) => cur = next.clone(),
-                    _ => break,
-                }
-            }
-            if cur.cell_addr() != first_addr {
-                m.write_cell(|c| c.set_binding(Some(Type::TVar(cur))));
-            }
+            debug(|| format!("contracted {} scheme cells", contracted.len()));
         }
     }
 
@@ -1686,7 +2576,12 @@ impl Solving {
         }
     }
 
-    fn generalize_left_cells(&self, t: &Type, depth: u32) {
+    fn generalize_left_cells(
+        &self,
+        t: &Type,
+        depth: u32,
+        gen_here: &mut AHashSet<usize>,
+    ) {
         let mut cs = SmallVec::new();
         cells_of(t, false, &mut cs);
         for c in cs {
@@ -1699,6 +2594,7 @@ impl Solving {
                     if u.is_owned() {
                         known_mut(u, |k| k.quantified = true);
                         u.generalize();
+                        gen_here.insert(u.cell_addr());
                     }
                 }
             }
@@ -1708,12 +2604,19 @@ impl Solving {
     /// Make the closing definition's cell `v` each instance's, with what
     /// stands between it and the scheme's variables it reaches, so a copy
     /// reads no cell of the definition; the cells it reaches.
-    fn instances_own(&self, v: &TVar, depth: u32) -> Cells {
+    fn instances_own(
+        &self,
+        v: &TVar,
+        depth: u32,
+        gen_here: &mut AHashSet<usize>,
+    ) -> Cells {
         v.generalize();
+        gen_here.insert(v.cell_addr());
         let mut reached = Cells::new();
         self.reach(&Type::TVar(v.clone()), &mut reached);
         for u in reached.iter().filter(|u| open_own(u, depth)) {
             u.generalize();
+            gen_here.insert(u.cell_addr());
         }
         reached
     }
