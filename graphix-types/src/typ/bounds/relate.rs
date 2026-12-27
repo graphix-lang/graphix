@@ -1,8 +1,8 @@
 use super::uses::members_of;
 use super::{
     Added, Asked, Cells, Kept, Polarity, Prints, SealedSink, Site, Solving, TypeSeen,
-    UNNAMED, Unfold, Use, alike, at_lower_bound, cells_in, cells_of, copied, debug, deep,
-    depth, feeders,
+    UNNAMED, Unfold, Use, alike, at_lower_bound, cells_of, copied, debug, deep, depth,
+    feeders,
     fix::{
         compared_vars, incomparable, kinds_apart, refuse_bottom_type_directed_with_role,
     },
@@ -24,7 +24,9 @@ use crate::{
             WALK_PAIRS, fn_strictly_identical, strictly_identical, union_identical,
         },
         sub::{self, FnPolicy, SubErr, SubMode, SubResult},
-        tvar::{AtLevel, Fresh, Level, Message, ShortName, printed_rigid_name},
+        tvar::{
+            AtLevel, Fresh, Level, Message, ShortName, bind_epoch, printed_rigid_name,
+        },
     },
 };
 use ahash::{AHashMap, AHashSet, AHasher};
@@ -1097,7 +1099,52 @@ impl Solving {
     }
 
     fn relate_sub(&mut self, env: &Env, a: &Type, b: &Type) -> SubResult {
+        let can_cache = !self.decl_sig
+            && !self.signature
+            && self.leaves.is_empty()
+            && self.unfolding.is_empty()
+            && self.through.is_empty();
+        let cache_pair = if can_cache && self.relate_depth > 0 {
+            let epoch = bind_epoch();
+            if self.related_epoch != epoch {
+                self.related.clear();
+                self.related_log.clear();
+                self.related_keep.clear();
+                self.related_epoch = epoch;
+            }
+            let sa = shallow(a);
+            let sb = shallow(b);
+            sa.part_key().zip(sb.part_key()).map(|k| (k, sa, sb))
+        } else {
+            None
+        };
+        if let Some((key, _, _)) = &cache_pair
+            && self.related.contains(key)
+        {
+            return Ok(());
+        }
+        let held_before = self.held.len();
+        self.relate_depth += 1;
         let r = ensure_sufficient(|| sub::step(self, env, a, b));
+        self.relate_depth -= 1;
+        if self.relate_depth == 0 {
+            self.related.clear();
+            self.related_log.clear();
+            self.related_keep.clear();
+        } else if r.is_ok()
+            && self.held.len() == held_before
+            && self.unfolding.is_empty()
+            && self.through.is_empty()
+            && let Some((key, sa, sb)) = cache_pair
+            && self.related_epoch == bind_epoch()
+            && self.related.insert(key)
+        {
+            self.related_keep.push(sa);
+            self.related_keep.push(sb);
+            if self.attempts > 0 {
+                self.related_log.push(key);
+            }
+        }
         match r {
             Ok(()) => Ok(()),
             Err(e) if self.attempts == 0 => {
@@ -1531,6 +1578,15 @@ impl Solving {
     // design/review-2026-12-26/repro/x-rerun-2-repl-callback-concrete-settles-bottom.sh
     // (x-rerun-2-01)
     pub(super) fn mark_return_reads_type(&mut self, t: &Type) {
+        self.mark_return_reads_type_in(t, false, true)
+    }
+
+    fn mark_return_reads_type_in(
+        &mut self,
+        t: &Type,
+        in_fn_return: bool,
+        follow_lower: bool,
+    ) {
         if self.deriving || t.is_tvar_free() {
             return;
         }
@@ -1538,9 +1594,24 @@ impl Solving {
             s: &mut Solving,
             t: &Type,
             in_fn_return: bool,
+            follow_lower: bool,
             seen: &mut PinnedKeySet<bool>,
         ) {
+            if t.is_tvar_free() {
+                return;
+            }
+            if let Type::TVar(tv) = t {
+                if tv.ground_now() {
+                    return;
+                }
+                if tv.is_bound() && !seen.visit_node(t, in_fn_return) {
+                    return;
+                }
+            }
             let cur = shallow(t);
+            if cur.is_tvar_free() {
+                return;
+            }
             ensure_sufficient(|| match &cur {
                 Type::TVar(v) => {
                     if in_fn_return {
@@ -1548,12 +1619,12 @@ impl Solving {
                             s.has_type_directed = true;
                             s.write(v, Kept::Made);
                         }
-                        if seen.visit_node(&cur, true) {
+                        if follow_lower && seen.visit_node(&cur, true) {
                             for l in v.cell_lower().iter() {
-                                go(s, l, true, seen);
+                                go(s, l, true, follow_lower, seen);
                             }
                             for f in feeders(v).iter() {
-                                go(s, &Type::TVar(f.clone()), true, seen);
+                                go(s, &Type::TVar(f.clone()), true, follow_lower, seen);
                             }
                         }
                     }
@@ -1562,30 +1633,26 @@ impl Solving {
                     if !seen.visit_part(&cur, true) {
                         return;
                     }
-                    go(s, &ft.rtype, true, seen);
+                    go(s, &ft.rtype, true, follow_lower, seen);
                 }
                 other => {
                     if !seen.visit_part(other, in_fn_return) {
                         return;
                     }
-                    other.for_each_child(&mut |c| go(s, c, in_fn_return, seen));
+                    other.for_each_child(&mut |c| {
+                        go(s, c, in_fn_return, follow_lower, seen)
+                    });
                 }
             })
         }
-        go(self, t, false, &mut PinnedKeySet::new());
+        go(self, t, in_fn_return, follow_lower, &mut PinnedKeySet::new());
     }
 
     /// What the result of `ft` is read to make is made by its calls. An
     /// instance's types are fitted to what the check decided, where its
     /// copies carry what the check's calls made.
     pub(super) fn made_by_calls(&mut self, ft: &FnType) {
-        if self.deriving {
-            return;
-        }
-        for v in cells_in(&ft.rtype).iter().filter(|v| reads_type(v)) {
-            self.has_type_directed = true;
-            self.write(v, Kept::Made);
-        }
+        self.mark_return_reads_type_in(&ft.rtype, true, false)
     }
 
     /// The narrowest existing demand in `ts` that every other holds; nothing

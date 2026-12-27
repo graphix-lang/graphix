@@ -1425,3 +1425,32 @@ fn below_upper_preserves_declared_var_and_blocks_trait_into_open_cell() {
         let _ = check.end(&env);
     }
 }
+
+#[test]
+fn union_holds_app_handles_deep_parametrized_union_dag() {
+    const DEPTH: usize = 40;
+    let mut defs: Vec<(String, String)> = vec![
+        ("L0<'t, 'u>".into(), "['t, 'u]".into()),
+        ("M0<'t, 'u>".into(), "['t, 'u]".into()),
+    ];
+    for i in 1..=DEPTH {
+        let p = i - 1;
+        defs.push((format!("L{i}<'t, 'u>"), format!("[L{p}<'t, 'u>, M{p}<'t, 'u>]")));
+        defs.push((format!("M{i}<'t, 'u>"), format!("[L{p}<'t, 'u>, M{p}<'t, 'u>]")));
+    }
+    let def_refs: Vec<(&str, &str)> =
+        defs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let (env, _) = typed(&def_refs, "null");
+
+    let plain = parsed(&env, &format!("L{DEPTH}<i64, string>"));
+    assert!(!ref_holds_app_union(&env, &plain).unwrap());
+
+    let app =
+        Type::App(TypArc::new(parsed(&env, "i64")), TypArc::new(parsed(&env, "string")));
+    let Type::Ref(ref tr) = plain else { unreachable!() };
+    let with_app = Type::Ref(TypArc::new(TypeRef {
+        params: TypSlice::from_iter([parsed(&env, "i64"), app]),
+        ..(**tr).clone()
+    }));
+    assert!(ref_holds_app_union(&env, &with_app).unwrap());
+}

@@ -1637,9 +1637,13 @@ impl Solving {
                     if visiting.contains(&addr) {
                         return None;
                     }
+                    if let Some(cached) = memo.get_id(addr) {
+                        return cached.clone();
+                    }
                     visiting.push(addr);
                     let out = resolve_bound_ty(&b, memo, visiting).unwrap_or(b);
                     visiting.pop();
+                    memo.insert_id(addr, Some(out.clone()));
                     Some(out)
                 }
                 Type::Set(ms) => {
