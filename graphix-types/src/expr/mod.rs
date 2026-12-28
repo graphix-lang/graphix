@@ -837,6 +837,9 @@ pub struct SeqMachineExpr {
     pub pc: Arc<Expr>,
     pub scopes: Arc<[u32]>,
     pub steps: Arc<[SeqStep]>,
+    /// The outer variables a `seqq` body lends by `&mut`, which count as
+    /// written by the run.
+    pub lent: Arc<[ModPath]>,
 }
 
 /// One statement of a seq machine. `items` compile as one statement
@@ -2302,6 +2305,7 @@ impl Expr {
                 id: m.id,
                 pc: a(f, &m.pc),
                 scopes: m.scopes.clone(),
+                lent: m.lent.clone(),
                 steps: Arc::from_iter(m.steps.iter().map(|s| {
                     let SeqStep { label, scope, until, value, items, next } = s;
                     SeqStep {

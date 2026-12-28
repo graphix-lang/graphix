@@ -905,6 +905,72 @@ run!(
     |v: Result<&Value>| matches!(v, Ok(v) if v.to_string() == "[i64:3, i64:1]")
 );
 
+// A variable a `seqq` body lends by `&mut` counts as written by the run:
+// what is derived from it is read as under `seq`. A reference made outside
+// the body, a `&` lend and a shadowing local leave the request's snapshot.
+run!(
+    seqq_lent_variable_makes_derived_capture_live,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 20 => n + 1, _ => never() };
+    let t = select step { 3 => step, _ => never() };
+    let set = |p: &mut i64, v| { *p <- v; v };
+    let mut a = 0;
+    let a1 = a + 0;
+    let call = seqq t { set(&mut a, 5); until live(step) > 8; (a, a1) };
+    let mut b = 0;
+    let b1 = b + 0;
+    let local = seqq t { let p = &mut b; *p <- 5; until live(step) > 8; (b, b1) };
+    let mut s = {f: 0};
+    let s1 = s.f + 0;
+    let place = seqq t { set(&mut s.f, 5); until live(step) > 8; (s.f, s1) };
+    let mut c = 0;
+    let c1 = c + 0;
+    let callback = seqq t { array::map([5], |x| set(&mut c, x)); until live(step) > 8; (c, c1) };
+    let mut e = 0;
+    let e1 = e + 0;
+    let nested = seqq t { let v = seq { set(&mut e, 5); until live(step) > 8; e }; (v, e1) };
+    let f = |start: i64| {
+        let mut x = start;
+        let x1 = x + 0;
+        seqq t { set(&mut x, 5); until live(step) > 8; (x, x1) }
+    };
+    let activation = f(1);
+    let mut trig = 0;
+    let trig1 = trig + 0;
+    let lent_trigger = once(seqq trig {
+        select trig < 5 { true => set(&mut trig, 5), false => 0 };
+        until live(step) > 8;
+        (trig, trig1)
+    });
+    let mut g = 0;
+    let g1 = g + 0;
+    g <- select step { 5 => 7, _ => never() };
+    let shadowed = seqq t { let mut g = 0; set(&mut g, 5); until live(step) > 8; (g, g1) };
+    let mut h = 0;
+    let h1 = h + 0;
+    h <- select step { 5 => 7, _ => never() };
+    let read_only = seqq t { let p = &h; until live(step) > 8; (*p, h1) };
+    let mut i = 0;
+    let p = &mut i;
+    let i1 = i + 0;
+    let held = seqq t { *p <- 5; until live(step) > 8; (*p, i1) };
+    select step {
+        19 => (
+            (call, local, place, callback, nested, activation),
+            lent_trigger,
+            (shadowed, read_only, held)
+        ),
+        _ => never()
+    }
+}"#,
+    |v: Result<&Value>| matches!(v, Ok(v) if v.to_string() == concat!(
+        "[[[i64:5, i64:5], [i64:5, i64:5], [i64:5, i64:5], [i64:5, i64:5], ",
+        "[i64:5, i64:5], [i64:5, i64:5]], [i64:0, i64:5], ",
+        "[[i64:5, i64:0], [i64:7, i64:0], [i64:5, i64:0]]]"
+    ))
+);
+
 // A `{ .. }` statement of declarations alone is no step, and neither is a
 // `let rec`, a try's included.
 run!(seq_declaration_block_refused, r#"seq { { type T = i64; use str }; 1 }"#, refused("a declaration is not a seq step"); FuseExpect::None);

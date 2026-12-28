@@ -48,6 +48,7 @@ fn seq_machine_decode_rejects_oob_next_and_same_cycle_loops() {
                 next.encode(&mut buf)?;
                 same_cycle.encode(&mut buf)?;
             }
+            encode_varint(0, &mut buf);
             Ok(())
         })
         .expect("encode seq_machine");

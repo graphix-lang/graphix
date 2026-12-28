@@ -14,8 +14,8 @@ use crate::{
     BindId,
     env::Env,
     expr::{
-        BinOp, BindExpr, ConnectKind, Expr, ExprKind, ModPath, SeqCaptureExpr, SeqExpr,
-        SeqKind, SeqTrigger,
+        BinOp, BindExpr, ConnectKind, Expr, ExprKind, ModPath, Mutability,
+        SeqCaptureExpr, SeqExpr, SeqKind, SeqTrigger,
     },
 };
 use ahash::AHashSet;
@@ -95,6 +95,7 @@ pub(super) fn desugar_queued(seq: &Parts, env: &Env, scope: &ModPath) -> Result<
     // a capture the body writes or takes a reference to stays live; a run reads
     // its own request, so the trigger's variable is never live
     let mut live_ids: LPooled<AHashSet<BindId>> = LPooled::take();
+    let mut lent: LPooled<IndexMap<BindId, ModPath>> = LPooled::take();
     walk_scoped_stmts(body, &[], res, |w, e| match &e.kind {
         ExprKind::Apply(a) => fn_position_args(a, w, env, scope, &mut fn_args),
         ExprKind::Connect { name, kind: ConnectKind::Direct, .. }
@@ -106,13 +107,18 @@ pub(super) fn desugar_queued(seq: &Parts, env: &Env, scope: &ModPath) -> Result<
                 live_ids.insert(b.id);
             }
         }
-        ExprKind::ByRef(_, place) => {
+        ExprKind::ByRef(m, place) => {
             if let Some(name) = place_root(place)
                 && !w.is_shadowed(name)
                 && let Ok(Some((_, b))) = env.lookup_bind(scope, name)
-                && Some(b.id) != trigger_id
             {
-                live_ids.insert(b.id);
+                // a lent trigger variable is the outer one, not the request
+                if let Mutability::Mut = m {
+                    lent.insert(b.id, name.clone());
+                }
+                if Some(b.id) != trigger_id {
+                    live_ids.insert(b.id);
+                }
             }
         }
         _ => (),
@@ -302,6 +308,7 @@ pub(super) fn desugar_queued(seq: &Parts, env: &Env, scope: &ModPath) -> Result<
         flush: flush_reads_request.then_some((flushed.as_str(), requests.as_str())),
         lets: qlets,
         captures: captures.iter().map(|(_, (_, cell, _))| cell.clone()).collect(),
+        lent: Arc::from_iter(lent.drain(..).map(|(_, name)| name)),
     };
     prelude.push(let_bind(
         pos,

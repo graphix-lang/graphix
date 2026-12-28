@@ -3464,6 +3464,7 @@ fn compiler_kinds_children_agree() {
                 id: ExprId::new(),
                 pc: arc("pc"),
                 scopes: Arc::from_iter([0]),
+                lent: Arc::from_iter([]),
                 steps: Arc::from_iter([
                     SeqStep {
                         label: literal!("S0"),

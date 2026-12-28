@@ -46,6 +46,8 @@ pub(super) struct Queue<'a> {
     pub(super) lets: LPooled<Vec<Expr>>,
     /// The cells the lets bind to the run's captures.
     pub(super) captures: LPooled<AHashSet<ArcStr>>,
+    /// The outer variables the body lends by `&mut`.
+    pub(super) lent: Arc<[ModPath]>,
 }
 
 /// `p` with every bound name rewritten by `rename` (preserving positions and
@@ -309,6 +311,7 @@ pub(super) fn desugar_plain(
     exprs.extend(snapshot_decls);
     exprs.extend(join_cells.drain(..));
     let res = Resolve { env, scope: scope_path };
+    let lent = queue.as_ref().map_or_else(|| Arc::from_iter([]), |q| q.lent.clone());
     let flush_handoff = queue.as_ref().and_then(|q| q.flush.map(|_| q.clock));
     run_events(&mut exprs, spec, &idle, &aborted, abort, flush, queue, &visible, res);
     // the trigger is outside the machine's handler: a busy machine drops
@@ -373,6 +376,7 @@ pub(super) fn desugar_plain(
             pc: Arc::new(r#ref(pos, &pc)),
             scopes: Arc::from_iter(scopes.iter().copied()),
             steps: Arc::from_iter(steps),
+            lent,
         }))
         .to_expr(pos),
     );

@@ -973,13 +973,17 @@ pub(super) fn plan_machines(graph: &StaticCallGraph<'_>, ctx: &CompileCtx) {
             access.iter().for_each(|s| {
                 written.union(&s.writes);
             });
+            // the body names what it lends, so a capture derived from it is live
+            let mut lent: LPooled<IntSet<BindId>> = m.lent.iter().copied().collect();
+            ctx.static_callees.add_joined(&mut lent);
+            written.ids.extend(lent.drain());
             let closures: SmallVec<[(Vars, bool); 4]> = caps
                 .iter()
                 .map(|(_, c)| close_capture_reads(c.live_id, &bind_reads, ctx))
                 .collect();
             let mut effective_ids: LPooled<IntSet<BindId>> = LPooled::take();
             if !written.all {
-                // CR claude for claude: [bug/medium] These are the ids the steps write
+                // XCR claude for claude: [bug/medium] These are the ids the steps write
                 // by name, so a variable a step lends by `&mut` is missing.
                 // `desugar_queued` makes the lent variable itself live, but a capture
                 // derived from it keeps its value from the enqueue. With `let d = b +
@@ -995,6 +999,13 @@ pub(super) fn plan_machines(graph: &StaticCallGraph<'_>, ctx: &CompileCtx) {
                 // without exception, so they need this one. probe:
                 // design/review-2026-12-26/repro/x-seq-sampling-lent-derived-capture.gx
                 // (x-seq-sampling-03)
+                // 2026-12-27 claude: desugar_queued records the roots of the &mut
+                // places in the body's own text (inline callbacks and nested seqs
+                // included, the trigger's variable too), SeqMachineExpr::lent carries
+                // them to the node and plan_machines counts them as written. A &mut
+                // inside a function the body calls, or a reference made outside it,
+                // still makes no capture live. Fails without the fix:
+                // seqq_lent_variable_makes_derived_capture_live.
                 effective_ids.extend(written.ids.iter().copied().filter(|&id| {
                     !is_machine_lowered_bind(ctx, id) && !own_bound.contains(&id)
                 }));

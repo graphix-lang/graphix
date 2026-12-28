@@ -116,6 +116,8 @@ pub struct SeqMachine {
     pub(crate) pc: Node,
     pub(crate) pc_id: BindId,
     pub(crate) steps: Box<[Step]>,
+    /// The outer variables a `seqq` body lends by `&mut`.
+    pub(crate) lent: Box<[BindId]>,
     /// The awake step. A sleeping machine is reset.
     current: Option<usize>,
     /// A run is under way: a step has been entered since `pc` last was
@@ -166,6 +168,7 @@ impl SeqMachine {
         pc: Node,
         pc_id: BindId,
         steps: Box<[Step]>,
+        lent: Box<[BindId]>,
         expand: bool,
     ) -> Node {
         Node::new(Self {
@@ -174,6 +177,7 @@ impl SeqMachine {
             pc,
             pc_id,
             steps,
+            lent,
             current: None,
             running: false,
             tracked: None,
@@ -188,6 +192,7 @@ impl SeqMachine {
             pc,
             pc_id,
             steps,
+            lent: _,
             current,
             running,
             tracked,
@@ -318,12 +323,21 @@ impl SeqMachine {
             scopes.push(s);
         }
         let steps = Self::compile_steps(ctx, flags, top_id, m, &scopes)?;
+        let lent = m
+            .lent
+            .iter()
+            .map(|name| match ctx.env.lookup_bind(&scope.lexical, name)? {
+                Some((_, bind)) => Ok(bind.id),
+                None => bail!("BUG: a seq lends the unknown variable {name}"),
+            })
+            .collect::<Result<Box<[_]>>>()?;
         Ok(Self::with(
             spec,
             m.id,
             pc,
             pc_id,
             steps.into_boxed_slice(),
+            lent,
             flags.contains(CFlag::ExpandSeq),
         ))
     }
@@ -387,6 +401,11 @@ impl SeqMachine {
                 .map_err(|_| PackError::InvalidFormat)?;
             steps.push(step);
         }
+        let n = crate::image::decode_count(buf, 1)?;
+        let mut lent = Vec::with_capacity(n.min(crate::image::PREALLOC_CAP));
+        for _ in 0..n {
+            lent.push(BindId::decode(buf)?);
+        }
         for s in &steps {
             if let Some(next) = s.next
                 && next >= steps.len()
@@ -418,7 +437,8 @@ impl SeqMachine {
                 state[k] = 2;
             }
         }
-        Ok(Self::with(spec, id, pc, pc_id, steps.into_boxed_slice(), false))
+        let steps = steps.into_boxed_slice();
+        Ok(Self::with(spec, id, pc, pc_id, steps, lent.into_boxed_slice(), false))
     }
 }
 
@@ -569,7 +589,7 @@ impl Update for SeqMachine {
             s.next.map(|n| n as u64).encode(buf)?;
             s.same_cycle.load(Relaxed).encode(buf)?;
         }
-        Ok(())
+        image::slice_encode(&self.lent, buf)
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {

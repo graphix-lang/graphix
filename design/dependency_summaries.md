@@ -172,9 +172,10 @@ name. A captured variable some step may write through a callee is a
 `SeqCapture` (`ExprKind::SeqCapture`, `node/seq_machine.rs`): the
 queued snapshot, or the variable itself when the analysis finds that a
 step of its machine names it among its writes (`Vars::names`: an `all`
-counts, `refs` does not). A write through a reference keeps the queued
-handle and makes no capture live, as before; `&x` in the body already
-keeps `x` live. A live capture's reads count as reads of its variable
+counts, `refs` does not), or when the body lends it by `&mut` in its own
+text (the machine's `lent`). Any other write through a reference keeps the
+queued handle and makes no capture live; `&x` in the body already keeps
+`x` live. A live capture's reads count as reads of its variable
 for the boundary rule. The trigger's own capture is always the queued
 request.
 
