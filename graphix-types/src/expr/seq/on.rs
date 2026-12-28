@@ -496,6 +496,7 @@ fn through(e: &Expr, derefs: &mut Derefs) -> Expr {
         // a live value, *p in f is read again when x fires between two events (the call
         // clock, (rev1228-01)), where *r in the block's own text is not. Both are as
         // before 516439f23, on eaf5f7108 too; 02006be5a kept the event's value in (2).
+        // 2026-12-28 claude: The question is D104 in ~/ptmp/cr-discuss.md.
         ExprKind::Deref(x) => {
             let inner = through(x, derefs);
             // CR claude for claude: [bug/medium] Only a deref of a sampled cell or a
