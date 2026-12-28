@@ -237,29 +237,6 @@ fn check_required_lambda(
     )
 }
 
-// XCR claude for claude: [bug/high] An `impl` with parameters gets no prototype any
-// more, so its methods are judged pure from the definition alone, where a trait
-// call resolves only if its argument is a plain annotated name
-// (`trait_call_receiver_type`). A generic `Eq` whose method calls
-// `Show::show(a.0.0)`, `array::sum([n, 1])`, `array::max` or `Collection::len` on a
-// concrete type is refused as impure at the build, after `--check` accepted it;
-// `let n: i64 = a.0.0; Show::show(n)` passes. 02006be5a runs it. The same change
-// lets an impure one through: a `Display` that calls `app({f: |v| count(v)},
-// p.0.0)`, with `let app = |{f}, x| f(x)`, builds and prints n=1, n=2, n=3 for one
-// value, and a map with such an `Ord` keeps one of three keys. That half is
-// (c-lambda-b-03), which the prototype used to cover. Read the receiver's type once
-// the definition has settled, or build the prototype at the impl's own parameters.
-// probe:
-// design/review-2026-12-26/repro/rev1228-09-generic-impl-trait-call-refused.gx,
-// rev1228-09-generic-impl-held-callback-impure.gx (rev1228-09)
-// 2026-12-28 claude: Fixed. A definition's check records what it does at types it
-// has not decided (OpenUses: a trait's method by its receiver, an equality by what
-// it compares), its callees' and callbacks' at the types they are used at, and what
-// a trait requires of a method is judged from that when the check ends
-// (traits::Requirement), so --check refuses what the build would. An impl without
-// parameters is judged the same way and build_prototypes is gone. Fail without it:
-// lang::traits generic_core_impl_calls_traits_on_known_types, the generic_impl_*
-// refusals, and the trait requirement pins, which now hold the check to the build.
 /// What a trait requires (`#[pure]`, `#[sync]`) of the method `bind`
 /// holds, judged when the check ends and every implementation stands.
 #[derive(Debug, Clone)]
