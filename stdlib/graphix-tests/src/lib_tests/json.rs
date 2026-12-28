@@ -1365,6 +1365,20 @@ run!(
     FuseExpect::None
 );
 
+// A generic recursive type with a nullable part has finitely many parts.
+run!(
+    json_round_trips_a_recursive_type_with_a_nullable_part,
+    r#"{
+    type Tree<'a> = [`Node([Tree<'a>, null], Tree<'a>), `Leaf('a)];
+    let t: Tree<i64> = `Node(`Node(null, `Leaf(1)), `Leaf(2));
+    let s = json::write_str(t)?;
+    let back: Tree<i64> = json::read(s)?;
+    (back, back == t)
+}"#,
+    prints(r#"[["Node", ["Node", null, ["Leaf", i64:1]], ["Leaf", i64:2]], true]"#);
+    FuseExpect::Jit
+);
+
 // `write_many` takes any core collection: a list's values, a map's in
 // key order.
 run!(

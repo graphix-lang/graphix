@@ -26,7 +26,7 @@ use enumflags2::BitFlags;
 use indexmap::IndexMap;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
-use std::{fmt::Write, hash::Hash};
+use std::{cell::RefCell, fmt::Write, hash::Hash};
 
 /// Why pack or db may not read back what they write of a type
 /// ([`Type::pack_refusal`]): pack and db tag abstract values by their
@@ -181,6 +181,16 @@ impl Answer for WireMeet {
     }
 }
 
+/// Whether two types are alike, a pair in progress assumed to be.
+impl Answer for bool {
+    fn rank(&self) -> u8 {
+        match self {
+            true => 0,
+            false => Self::LAST,
+        }
+    }
+}
+
 struct InProgress<V> {
     assumed: V,
     read: bool,
@@ -253,9 +263,7 @@ impl<K: Clone + Eq + Hash + 'static, V: Answer> Answers<K, V> {
 struct WireCx {
     meets: Answers<WirePairKey, WireMeet>,
     finds: Answers<(WireKey, bool), FoundAbs>,
-    /// The body of each application, one node however often it is met: else a
-    /// part of one, paired with a recursive type, is a new pair every time.
-    bodies: LPooled<AHashMap<WireKey, (TypeDefId, Type)>>,
+    same: Same,
     pinned: LPooled<Vec<Type>>,
 }
 
@@ -264,7 +272,7 @@ impl WireCx {
         Self {
             meets: Answers::new(),
             finds: Answers::new(),
-            bodies: LPooled::take(),
+            same: Same::new(),
             pinned: LPooled::take(),
         }
     }
@@ -436,18 +444,14 @@ enum Named {
     Abstract(AbstractId),
 }
 
-/// A [`Walk::same`] comparison: the pairs it is inside, and each pair it
-/// found apart, or alike without leaning on a pair it was inside
-/// (`leaned`).
-#[derive(Default)]
-struct Same {
-    path: LPooled<Vec<(super::DefType, super::DefType)>>,
-    known: LPooled<AHashMap<(super::DefType, super::DefType), bool>>,
-    leaned: bool,
-}
+/// The pairs [`Walk::same`] was asked of.
+type Same = Answers<(super::DefType, super::DefType), bool>;
 
 struct Walk<'a> {
     env: &'a Env,
+    /// The body of each application, one node however often it is met: else a
+    /// part of a recursive type is a new part every time.
+    bodies: RefCell<LPooled<AHashMap<(TypeDefId, DefSlice), Type>>>,
     /// The abstract type whose `from_value` reads the data the walk is in;
     /// `None` in the text itself.
     read_by: Option<ArcStr>,
@@ -466,6 +470,7 @@ impl<'a> Walk<'a> {
     fn new(env: &'a Env) -> Self {
         Walk {
             env,
+            bodies: RefCell::new(LPooled::take()),
             read_by: None,
             seen: LPooled::take(),
             walked: PinnedKeySet::new(),
@@ -500,11 +505,18 @@ impl<'a> Walk<'a> {
 
     /// The typedef reference `t`'s body at its arguments; `None` when it
     /// names nothing known. Fills no cell and adds no constraint.
-    fn expand(&self, t: &Type) -> Option<(super::TypeDefId, Type)> {
+    fn expand(&self, t: &Type) -> Option<(TypeDefId, Type)> {
         let Type::Ref(tr) = t else { return None };
         let def = tr.resolve_peek(self.env)?;
+        let id = def.def_key();
+        let app = (id, DefSlice::resolve(&tr.params, self.env));
+        if let Some(body) = self.bodies.borrow().get(&app) {
+            return Some((id, body.clone()));
+        }
         let known = def.bindings(&tr.params)?;
-        Some((def.def_key(), def.typ.replace_tvars(&known)))
+        let body = def.typ.replace_tvars(&known);
+        self.bodies.borrow_mut().insert(app, body.clone());
+        Some((id, body))
     }
 
     /// `t` through its variables and names to its constructor; `None` for
@@ -541,7 +553,7 @@ impl<'a> Walk<'a> {
     // design/review-2026-12-26/repro/t-typ-print-app-data-unjudged.sh (t-typ-print-01)
     fn walk(&mut self, t: &Type) -> Result<(), TextRefusal> {
         #[cfg(test)]
-        WALK_STEPS.with(|n| n.set(n.get() + 1));
+        step(&WALK_STEPS);
         let fresh = match t {
             Type::TVar(tv) => {
                 self.walked.insert_id(tv.cell_addr(), self.read_by.is_some())
@@ -617,7 +629,7 @@ impl<'a> Walk<'a> {
         }
     }
 
-    fn pack_head(&self, cx: &mut WireCx, t: &Type) -> Option<Type> {
+    fn pack_head(&self, t: &Type) -> Option<Type> {
         let mut t = t.clone();
         let mut seen: LPooled<AHashSet<(TypeDefId, DefSlice)>> = LPooled::take();
         loop {
@@ -633,7 +645,7 @@ impl<'a> Walk<'a> {
                 },
                 Type::Rigid(_) | Type::Scheme(_) => return Some(t),
                 Type::Ref(tr) => {
-                    let (key, body) = self.wire_expand(cx, &t)?;
+                    let (key, body) = self.expand(&t)?;
                     let app = (key, DefSlice::resolve(&tr.params, self.env));
                     if !seen.insert(app) {
                         return None;
@@ -647,27 +659,25 @@ impl<'a> Walk<'a> {
 
     fn pack_members(
         &self,
-        cx: &mut WireCx,
         t: &Type,
         out: &mut SmallVec<[(Type, Type); 8]>,
         seen_refs: &mut AHashSet<(TypeDefId, DefSlice)>,
         seen_sets: &mut PinnedNodeSet,
     ) {
         crate::stack::ensure_sufficient(|| match t {
-            Type::Settled(s) => self.pack_members(cx, &s.typ, out, seen_refs, seen_sets),
+            Type::Settled(s) => self.pack_members(&s.typ, out, seen_refs, seen_sets),
             Type::TVar(tv) => match tv.binding() {
-                Some(b) => self.pack_members(cx, &b, out, seen_refs, seen_sets),
+                Some(b) => self.pack_members(&b, out, seen_refs, seen_sets),
                 None => out.push((t.clone(), t.clone())),
             },
             Type::App(c, a) => match Type::app_filled(c, a) {
-                Some(filled) => self.pack_members(cx, &filled, out, seen_refs, seen_sets),
+                Some(filled) => self.pack_members(&filled, out, seen_refs, seen_sets),
                 None => out.push((t.clone(), t.clone())),
             },
             Type::Set(ms) => {
                 if seen_sets.visit_part(t) {
-                    ms.iter().for_each(|m| {
-                        self.pack_members(cx, m, out, seen_refs, seen_sets)
-                    });
+                    ms.iter()
+                        .for_each(|m| self.pack_members(m, out, seen_refs, seen_sets));
                 }
             }
             Type::Bottom => (),
@@ -677,10 +687,10 @@ impl<'a> Walk<'a> {
                     if seen_refs.contains(&app) {
                         return;
                     }
-                    match self.pack_head(cx, t) {
+                    match self.pack_head(t) {
                         Some(h @ Type::Set(_)) => {
                             seen_refs.insert(app);
-                            self.pack_members(cx, &h, out, seen_refs, seen_sets);
+                            self.pack_members(&h, out, seen_refs, seen_sets);
                         }
                         Some(h) => out.push((h, t.clone())),
                         None => out.push((t.clone(), t.clone())),
@@ -714,17 +724,6 @@ impl<'a> Walk<'a> {
             Type::Any => Some(WireKey::Any),
             _ => None,
         }
-    }
-
-    /// [`Self::expand`], once for each application.
-    fn wire_expand(&self, cx: &mut WireCx, t: &Type) -> Option<(TypeDefId, Type)> {
-        let k = self.wire_key(t)?;
-        if let Some(known) = cx.bodies.get(&k) {
-            return Some(known.clone());
-        }
-        let expanded = self.expand(t)?;
-        cx.bodies.insert(k, expanded.clone());
-        Some(expanded)
     }
 
     fn wire_bucket(&self, head: &Type) -> Option<WireBucket> {
@@ -849,9 +848,9 @@ impl<'a> Walk<'a> {
         is_bound: bool,
     ) -> FoundAbs {
         #[cfg(test)]
-        wire_step();
+        step(&WIRE_STEPS);
         match t {
-            Type::Ref(_) => match self.wire_expand(cx, t) {
+            Type::Ref(_) => match self.expand(t) {
                 Some((_, body)) => self.find_abstract_or_open(cx, &body, is_bound),
                 None => FoundAbs::None,
             },
@@ -1095,26 +1094,22 @@ impl<'a> Walk<'a> {
         rb: bool,
     ) -> WireMeet {
         #[cfg(test)]
-        wire_step();
+        step(&WIRE_STEPS);
         match (a, b) {
             (Type::Bottom, _) | (_, Type::Bottom) => WireMeet::Disjoint,
             (a, b) if !lb && !rb && a.eq_with_defs_in(b, self.env) => WireMeet::Overlap,
             (Type::TVar(_), _) | (_, Type::TVar(_)) => WireMeet::Disjoint,
-            (Type::Ref(_), Type::Ref(_)) => {
-                match (self.wire_expand(cx, a), self.wire_expand(cx, b)) {
-                    (Some((_, ba)), Some((_, bb))) => {
-                        self.wire_meet(cx, &ba, lb, &bb, rb)
-                    }
-                    (Some((_, ba)), None) => self.wire_meet(cx, &ba, lb, b, rb),
-                    (None, Some((_, bb))) => self.wire_meet(cx, a, lb, &bb, rb),
-                    (None, None) => WireMeet::Disjoint,
-                }
-            }
-            (Type::Ref(_), _) => match self.wire_expand(cx, a) {
+            (Type::Ref(_), Type::Ref(_)) => match (self.expand(a), self.expand(b)) {
+                (Some((_, ba)), Some((_, bb))) => self.wire_meet(cx, &ba, lb, &bb, rb),
+                (Some((_, ba)), None) => self.wire_meet(cx, &ba, lb, b, rb),
+                (None, Some((_, bb))) => self.wire_meet(cx, a, lb, &bb, rb),
+                (None, None) => WireMeet::Disjoint,
+            },
+            (Type::Ref(_), _) => match self.expand(a) {
                 Some((_, ba)) => self.wire_meet(cx, &ba, lb, b, rb),
                 None => WireMeet::Disjoint,
             },
-            (_, Type::Ref(_)) => match self.wire_expand(cx, b) {
+            (_, Type::Ref(_)) => match self.expand(b) {
                 Some((_, bb)) => self.wire_meet(cx, a, lb, &bb, rb),
                 None => WireMeet::Disjoint,
             },
@@ -1132,7 +1127,7 @@ impl<'a> Walk<'a> {
                 false => self.wire_meet_rigid(cx, r, other, lb).flip(),
             },
             (Type::App(..), Type::App(..))
-                if !lb && !rb && self.same(&mut Same::default(), a, b) =>
+                if !lb && !rb && self.same(&mut cx.same, a, b) =>
             {
                 WireMeet::Overlap
             }
@@ -1168,7 +1163,7 @@ impl<'a> Walk<'a> {
                         WireMeet::Collide(Collision::SharedTag(tag0.clone()))
                     }
                 };
-                if !self.same(&mut Same::default(), a, b) {
+                if !self.same(&mut cx.same, a, b) {
                     return collide();
                 }
                 if (lb || rb)
@@ -1276,7 +1271,7 @@ impl<'a> Walk<'a> {
 
     fn pack_walk(&mut self, cx: &mut WireCx, t: &Type) -> Result<(), PackRefusal> {
         #[cfg(test)]
-        WALK_STEPS.with(|n| n.set(n.get() + 1));
+        step(&WALK_STEPS);
         let fresh = match t {
             Type::TVar(tv) => self.walked.insert_id(tv.cell_addr(), false),
             Type::Tuple(_)
@@ -1303,7 +1298,7 @@ impl<'a> Walk<'a> {
                 Some(filled) => self.pack_walk(cx, &filled),
                 None => self.pack_walk(cx, a),
             },
-            Type::Ref(tr) => match self.wire_expand(cx, t) {
+            Type::Ref(tr) => match self.expand(t) {
                 Some((def, body)) => {
                     let params = Type::cow_slice(&tr.params, |p| {
                         p.detach_open_refs(Some(self.env))
@@ -1370,7 +1365,7 @@ impl<'a> Walk<'a> {
         let mut members: SmallVec<[(Type, Type); 8]> = SmallVec::new();
         let mut seen_refs: LPooled<AHashSet<(TypeDefId, DefSlice)>> = LPooled::take();
         let mut seen_sets = PinnedNodeSet::new();
-        self.pack_members(cx, t, &mut members, &mut seen_refs, &mut seen_sets);
+        self.pack_members(t, &mut members, &mut seen_refs, &mut seen_sets);
 
         let mut bucket_idx: LPooled<AHashMap<WireBucket, usize>> = LPooled::take();
         let mut buckets: LPooled<Vec<SmallVec<[usize; 4]>>> = LPooled::take();
@@ -1535,25 +1530,18 @@ impl<'a> Walk<'a> {
         }
         let key =
             (super::DefType::resolve(a, self.env), super::DefType::resolve(b, self.env));
-        if let Some(r) = cx.known.get(&key) {
-            return *r;
+        if let Some(r) = cx.read(&key) {
+            return r;
         }
-        if cx.path.contains(&key) {
-            cx.leaned = true;
-            return true;
-        }
-        let leaned = std::mem::replace(&mut cx.leaned, false);
-        cx.path.push(key.clone());
+        cx.enter(&key, true);
         let r = crate::stack::ensure_sufficient(|| self.same_inner(cx, a, b));
-        cx.path.pop();
-        if !r || !cx.leaned {
-            cx.known.insert(key, r);
-        }
-        cx.leaned |= leaned;
+        cx.leave(key, r);
         r
     }
 
     fn same_inner(&self, cx: &mut Same, a: &Type, b: &Type) -> bool {
+        #[cfg(test)]
+        step(&WIRE_STEPS);
         let union = |t: &Type| match t {
             Type::Set(_) => true,
             Type::Primitive(p) => p.len() != 1,
@@ -1642,7 +1630,7 @@ impl<'a> Walk<'a> {
                 continue;
             };
             match tags.iter().find(|(t, _, _)| *t == tag) {
-                Some((_, a, a_written)) if !self.same(&mut Same::default(), a, head) => {
+                Some((_, a, a_written)) if !self.same(&mut Same::new(), a, head) => {
                     let (a, b) = ((*a_written).clone(), written.clone());
                     return Err(TextRefusal::SharedTag { union: t.clone(), tag, a, b });
                 }
@@ -1886,7 +1874,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn wire_step() {
-    let steps = WIRE_STEPS.with(|n| n.replace(n.get() + 1));
-    assert!(steps < 200_000, "a `PackData` walk without end");
+fn step(steps: &'static std::thread::LocalKey<std::cell::Cell<usize>>) {
+    let taken = steps.with(|n| n.replace(n.get() + 1));
+    assert!(taken < 200_000, "a walk without end");
 }

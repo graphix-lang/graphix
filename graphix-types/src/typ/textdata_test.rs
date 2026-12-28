@@ -559,6 +559,9 @@ fn pack_refusal_walks_types_that_name_each_other_once() {
         ("[(A0<i64>, i64), (B0<i64>, string)]", [user, order], false),
         ("[(A0<'v>, `A), (B0<'v>, `A)]", ["('a, i64)", "('a, string)"], false),
         ("[(A0<'v>, `A), (B0<'v>, `A)]", ["'a", order], true),
+        ("[(Id<A0<i64>>, `A), (Id<B0<i64>>, `B)]", ["i64", "i64"], false),
+        ("[(Id<A0<i64>>, `A), (Id<B0<i64>>, `A)]", ["i64", "i64"], false),
+        ("[(Id<A0<i64>>, `A), (Id<B0<i64>>, `A)]", ["i64", "string"], true),
     ] {
         for union in [true, false] {
             for (n, near) in [(40, 2), (6, 6), (12, 12), (24, 24)] {
@@ -568,10 +571,33 @@ fn pack_refusal_walks_types_that_name_each_other_once() {
                 let what = format!("{t} ending {ends:?}, {near} of {n}, union: {union}");
                 assert_eq!(refused, refuses, "{what}");
                 // a pair of unions compares each member with each
-                let pairs = if t.starts_with('[') && union { near } else { 1 };
-                let limit = 20 * n * (near + 1) * pairs;
+                let pairs = if t.starts_with('[') && union { near } else { 0 };
+                let limit = n * (near + 1) * (20 + 3 * pairs);
                 assert!(steps <= limit, "{what}: {steps} steps, limit {limit}");
             }
+        }
+    }
+}
+
+// `JsonData` asks once of each type of those that name each other, and of a
+// recursive one whose part is nullable.
+#[test]
+fn text_refusal_walks_types_that_name_each_other_once() {
+    for (n, near) in [(1, 1), (40, 2), (24, 24)] {
+        for (union, end, refuses) in
+            [(true, "'a", false), (false, "'a", false), (false, "['a, string]", true)]
+        {
+            let mut defs = naming_each_other("A", n, near, union, end);
+            defs.push(("L<'a>".into(), "[`Cons('a, [L<'a>, null]), `Of(A0<'a>)]".into()));
+            let defs: Vec<_> = defs.iter().map(|(k, v)| (&**k, &**v)).collect();
+            let (env, t) = typed(&defs, "L<i64>");
+            WALK_STEPS.with(|c| c.set(0));
+            let refused = t.text_refusal(&env).is_some();
+            let steps = WALK_STEPS.with(|c| c.get());
+            let what = format!("{near} of {n}, union: {union}, ending {end}");
+            assert_eq!(refused, refuses, "{what}");
+            let limit = 20 + 5 * n * (near + 1);
+            assert!(steps <= limit, "{what}: {steps} steps, limit {limit}");
         }
     }
 }
@@ -602,6 +628,10 @@ fn pack_refusal_asks_again_what_rested_on_a_wrong_assumption() {
     // Y collides only if K's two sides meet, and they do not
     let defs = [("K", "(Y#, OTHER)"), ("Y", "[`B(Y#, i64), `C(K#, ID)]")];
     assert!(!judged(&defs, "[`R([`P(K1), `Q(Y1)]), `R([`P(K2), `Q(Y2)])]"));
+    // the two Y are one type only if the two K are, and they are not
+    let defs = [("K", "(Y#, OTHER)"), ("Y", "Array<K#>")];
+    let t = "[`R([`P(Id<K1>, i64), `Q(Id<Y1>)]), `R([`P(Id<K2>, string), `Q(Id<Y2>)])]";
+    assert!(judged(&defs, t));
 }
 
 // `PackData` judges a type as the walk along every path of it does, which
@@ -610,10 +640,11 @@ fn pack_refusal_asks_again_what_rested_on_a_wrong_assumption() {
 fn pack_refusal_judges_as_the_walk_along_every_path() {
     /// A type over the names N0 to N`n` and G, a leaf as often as not.
     fn part(g: &mut Gen, n: usize, leaves: &[&str], depth: usize) -> CompactString {
-        match g.pick(if depth == 0 { 6 } else { 12 }) {
+        match g.pick(if depth == 0 { 7 } else { 13 }) {
             0..2 => return g.one(leaves).into(),
             2..5 => return format_compact!("N{}", g.pick(n)),
             5 => return format_compact!("G<{}>", g.one(leaves)),
+            6 => return format_compact!("Id<N{}>", g.pick(n)),
             _ => (),
         }
         let a = part(g, n, leaves, depth - 1);
@@ -632,7 +663,7 @@ fn pack_refusal_judges_as_the_walk_along_every_path() {
     let open = [&leaves[..], &["'v", "'v"]].concat();
     let mut g = Gen(0x2545f4914f6cdd1d);
     let (mut admitted, mut refused) = (0, 0);
-    for _ in 0..4000 {
+    for _ in 0..8000 {
         let n = 1 + g.pick(3);
         let mut defs = vec![("Id<'a>".to_string(), "Abstract<i64>".to_string())];
         // each name twice, alike but for what the second holds of the first's
@@ -677,9 +708,10 @@ fn pack_refusal_judges_as_the_walk_along_every_path() {
             .collect();
         let t = with_var(&t, &bounds);
         WIRE_STEPS.with(|c| c.set(0));
+        WALK_STEPS.with(|c| c.set(0));
         let kept = t.pack_refusal(&env);
         // the paths of a larger one are too many to walk
-        if WIRE_STEPS.with(|c| c.get()) > 200 {
+        if WIRE_STEPS.with(|c| c.get()) > 150 {
             continue;
         }
         WIRE_EVERY_PATH.with(|p| p.set(true));
