@@ -36,7 +36,7 @@ use route::Reach;
 use smallvec::SmallVec;
 use triomphe::Arc;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Pat<V = TVar> {
     /// Admits everything; binds it where named.
     Any(Option<V>),
@@ -916,7 +916,7 @@ fn blind(env: &Env, id: &AbstractId, captured: bool) -> Option<ArcStr> {
     (captured && !made.params.is_empty()).then(|| made.name.clone())
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Arm<V = TVar> {
     pub pat: Pat<V>,
     pub guarded: bool,
@@ -1074,7 +1074,7 @@ pub fn admitted(arms: &[Arm]) -> Option<Type> {
 
 /// A select as written: its arms, and where it is. A use of a scheme's
 /// variable holds it, so each instance routes its own values down a copy.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Template<V = TVar> {
     pub(super) arms: Vec<Arm<V>>,
     at: ArcStr,
@@ -1763,6 +1763,13 @@ impl Solving {
     // beside a helper that takes an `Array<i64>` passes too. Every build so far does
     // this. probe: design/review-2026-12-26/repro/rev1228-40-dead-null-arm-left.gx
     // (rev1228-40)
+    // 2026-12-28 claude: Since the rewrite of (rev1228-35) an arm that is dead by a
+    // type asked of once(x) is refused where that type holds a variable, as
+    // (array::len(once(x)), select x { {f: a} => a, w => w }) is: the cell of once is
+    // now the parameter's. Before, only a type with no variable in it (once(x) + 1)
+    // refused the arm.
+    // lang::helper_layers::arm_over_a_value_asked_through_a_call_refused pins it. The
+    // probe here still passes.
     /// An arm of a select that nothing reaches.
     pub(super) fn dead_arms(&self, env: &Env) -> Result<()> {
         let judged = |s: &Select| s.routed && !s.instance && s.waiting.is_empty();

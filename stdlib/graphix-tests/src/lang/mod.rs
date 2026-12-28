@@ -27,6 +27,7 @@ mod functions;
 mod fusion;
 mod fusion_parity;
 mod fusion_review;
+mod helper_layers;
 mod image;
 mod inference;
 

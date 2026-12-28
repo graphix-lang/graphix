@@ -36,6 +36,7 @@ use std::{
 };
 use triomphe::Arc;
 
+mod contract;
 mod copy;
 mod fix;
 mod generalize;
@@ -489,27 +490,17 @@ impl Known {
         self.from.push(u);
     }
 
+    fn set_from(&mut self, from: impl IntoIterator<Item = TVar>) {
+        self.from.clear();
+        self.from_addrs = None;
+        from.into_iter().for_each(|u| self.push_from(u))
+    }
+
     fn pop_from(&mut self) {
         if let Some(u) = self.from.pop()
             && let Some(set) = &mut self.from_addrs
         {
             set.remove(&u.cell_addr());
-        }
-    }
-
-    /// Replace occurrences of cell `old_addr` in `from` with `new_v` (if given
-    /// and not already present), keeping `from_addrs` in sync.
-    fn replace_from(&mut self, old_addr: usize, new_v: Option<TVar>) {
-        if !self.has_from(old_addr) {
-            return;
-        }
-        let mut insert = new_v.filter(|v| !self.has_from(v.cell_addr()));
-        self.from.retain(|u| u.cell_addr() != old_addr);
-        if let Some(set) = &mut self.from_addrs {
-            set.remove(&old_addr);
-        }
-        if let Some(v) = insert.take() {
-            self.push_from(v);
         }
     }
 
@@ -577,7 +568,12 @@ impl Left {
                 Arc::ptr_eq(p, q) || (id(&p.0, &q.0) && id(&p.1, &q.1) && p.2 == q.2)
             }
             (Left::Asked(p), Left::Asked(q)) => {
-                Arc::ptr_eq(p, q) || (id(&p.0, &q.0) && p.2 == q.2)
+                let same = |(a, b)| id(a, b);
+                Arc::ptr_eq(p, q)
+                    || (id(&p.0, &q.0)
+                        && p.2 == q.2
+                        && p.1.len() == q.1.len()
+                        && p.1.iter().zip(q.1.iter()).all(same))
             }
             (Left::Single(u), Left::Single(w)) => u.same_cell(w),
             (Left::Waiting(s, u), Left::Waiting(t, w)) => {
@@ -1380,6 +1376,12 @@ impl TypeSeen {
         true
     }
 
+    fn extend(&mut self, ts: impl IntoIterator<Item = Type>) {
+        for t in ts {
+            self.insert(t);
+        }
+    }
+
     pub(crate) fn contains(&mut self, t: &Type) -> bool {
         if self.index.is_none() {
             return self.items.iter().any(|s| strictly_identical(s, t));
@@ -2009,6 +2011,12 @@ impl Cells {
             self.met.push(v.clone())
         }
         new
+    }
+
+    fn extend(&mut self, vs: impl IntoIterator<Item = TVar>) {
+        for v in vs {
+            self.insert(&v);
+        }
     }
 
     fn has(&self, v: &TVar) -> bool {

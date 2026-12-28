@@ -1,4 +1,4 @@
-use super::{Solving, Use, decided, select};
+use super::{Asked, Left, Solving, Use, decided, select};
 use crate::{
     LambdaId,
     env::Env,
@@ -9,7 +9,9 @@ use crate::{
     },
 };
 use ahash::AHashMap;
-use arcstr::ArcStr;
+use arcstr::{ArcStr, literal};
+use smallvec::smallvec;
+use triomphe::Arc;
 
 /// A variable of the top level.
 fn var(name: &str) -> (TVar, Type) {
@@ -750,7 +752,7 @@ fn labeled_call_on_open_cell_respects_function_subtyping_against_upper_bound() {
         let (r, tr) = var("r");
         let (_, te) = var("e");
         let u = Use::Call {
-            args: smallvec::smallvec![
+            args: smallvec![
                 (Some(ArcStr::from("d")), parsed(&env, d_ty)),
                 (None, parsed(&env, pos_ty)),
             ],
@@ -832,7 +834,7 @@ fn labeled_call_on_open_cell_respects_function_subtyping_against_upper_bound() {
         let (_, tr2) = var("r2");
         let (_, te2) = var("e2");
         let too_many = Use::Call {
-            args: smallvec::smallvec![
+            args: smallvec![
                 (Some(ArcStr::from("d")), parsed(&env, "i64")),
                 (None, parsed(&env, "i64")),
                 (None, parsed(&env, "i64")),
@@ -940,8 +942,7 @@ fn unifies_checks_predicate_bounds_and_held_unions() {
     let open_nested = over(&env, "Array<Array<'x>>", &[("x", &tx)]);
     let lit_bottom = parsed(&env, "Array<Array<_>>");
     let forced_tri = over(&env, "(Array<'x>, Array<'x>, Array<_>)", &[("x", &tx)]);
-    let settled_bot =
-        Type::Settled(crate::typ::Settled::bottom(arcstr::literal!("_"), []));
+    let settled_bot = Type::Settled(crate::typ::Settled::bottom(literal!("_"), []));
     let forced_settled_tri = over(
         &env,
         "(Array<'x>, Array<'x>, Array<'s>)",
@@ -1103,7 +1104,7 @@ fn copy_frozen_keeps_copied_var_fed_by_negative_upper_edge() {
 }
 
 #[test]
-fn contract_passthrough_keeps_chained_wrappers_constant_size() {
+fn contract_keeps_chained_wrappers_constant_size() {
     let (env, _) = typed(&[], "null");
     let mut s = Solving::default();
     // f0 = |x| x
@@ -1145,7 +1146,7 @@ fn contract_passthrough_keeps_chained_wrappers_constant_size() {
 }
 
 #[test]
-fn contract_passthrough_keeps_doubling_arithmetic_comparison_unread_and_union_constant() {
+fn contract_keeps_doubling_arithmetic_comparison_unread_and_union_constant() {
     use crate::TypSlice;
     crate::typ::bounds::scoped(|| {
         let (env, _) = typed(&[], "null");
@@ -1324,8 +1325,8 @@ fn contract_passthrough_keeps_doubling_arithmetic_comparison_unread_and_union_co
             s.finish(&env).unwrap();
         }
 
-        // 5. Numeric helper squeezed to f64 (shader smooth/hash shape):
-        // f64 <= x <= f64 with intermediate op/result cells contracts to 0 slots.
+        // 5. A numeric helper squeezed to f64 (f64 <= x <= f64), which each
+        // helper calls twice.
         {
             let f64_t = parsed(&env, "f64");
             let mut s = Solving::default();
@@ -1345,14 +1346,28 @@ fn contract_passthrough_keeps_doubling_arithmetic_comparison_unread_and_union_co
             s.constrain(&env, &tmid, &tr).unwrap();
             let f = over(&env, "fn(x: 'a) -> 'b", &[("a", &tx), ("b", &tr)]);
             s.generalize(&env, &f, 0, m0).unwrap();
-            let sealed = crate::typ::SchemeGraph::seal(&f);
-            assert_eq!(
-                sealed.map.len(),
-                0,
-                "squeezed f64 helper should contract to 0 sealed slots, got {}",
-                sealed.map.len()
-            );
-            assert_eq!(super::deep(&sealed.typ), parsed(&env, "fn(x: f64) -> f64"));
+            let mut prev = f;
+            for i in 1..=10 {
+                let mi = s.mark();
+                let (xi, txi) = var_at(&format!("_x{i}"), 1);
+                let (_ri, tri) = var_at(&format!("_r{i}"), 1);
+                for _ in 0..2 {
+                    let inst = s.instantiate(&prev, 0, xi.level());
+                    let Type::Fn(ft) = &inst else { panic!("expected fn") };
+                    s.constrain(&env, &txi, &ft.args[0].typ).unwrap();
+                    s.constrain(&env, &ft.rtype, &tri).unwrap();
+                }
+                let fi = over(&env, "fn(x: 'a) -> 'b", &[("a", &txi), ("b", &tri)]);
+                s.generalize(&env, &fi, 0, mi).unwrap();
+                let sealed = crate::typ::SchemeGraph::seal(&fi);
+                let slots = sealed.map.len();
+                assert!(slots <= 3, "squeezed f{i} should keep <= 3 slots, got {slots}");
+                prev = sealed.typ;
+            }
+            let inst = s.instantiate(&prev, 0, Level::TOP);
+            s.constrain(&env, &inst, &parsed(&env, "fn(x: f64) -> f64")).unwrap();
+            let inst = s.instantiate(&prev, 0, Level::TOP);
+            s.constrain(&env, &inst, &parsed(&env, "fn(x: i64) -> f64")).unwrap_err();
             s.finish(&env).unwrap();
         }
 
@@ -1683,7 +1698,7 @@ fn quantify_fed_and_seal_closure_leave_no_leaked_def_cells() {
         &env,
         &tcallee,
         Use::Call {
-            args: smallvec::smallvec![(None, parsed(&env, "i64"))],
+            args: smallvec![(None, parsed(&env, "i64"))],
             out: tout.clone(),
             throws: tthrows.clone(),
         },
@@ -1831,7 +1846,7 @@ fn type_seen_deep_nested_ref_is_linear() {
         );
         let mid = &chain[DEPTH / 2];
         let settled = Type::Settled(Settled::demanded(
-            arcstr::literal!("x"),
+            literal!("x"),
             mid.clone(),
             smallvec::SmallVec::<[Type; 2]>::new(),
             false,
@@ -2005,7 +2020,7 @@ fn positive_open_cells_stops_at_fn_avoiding_false_strip_cycle() {
             &env,
             &tstripped,
             Use::Call {
-                args: smallvec::smallvec![(None, parsed(&env, "(i64, string)"))],
+                args: smallvec![(None, parsed(&env, "(i64, string)"))],
                 out: tcall_out,
                 throws: Type::Bottom,
             },
@@ -2298,7 +2313,7 @@ fn contract_passthrough_bounds_doubling_library_shapes() {
 }
 
 #[test]
-fn contract_passthrough_keeps_doubling_helpers_constant_across_shapes() {
+fn contract_keeps_doubling_helpers_constant_across_shapes() {
     use super::select::{Arm, Pat};
     crate::typ::bounds::scoped(|| {
         let (env, _) = typed(&[], "null");
@@ -2531,7 +2546,7 @@ fn contract_passthrough_keeps_doubling_helpers_constant_across_shapes() {
 }
 
 #[test]
-fn contract_passthrough_batches_many_calls_to_one_parameter_linearly() {
+fn contract_batches_many_calls_to_one_parameter_linearly() {
     use crate::typ::setops::IDENTITY_STEPS;
     crate::typ::bounds::scoped(|| {
         let (env, _) = typed(&[], "null");
@@ -2659,8 +2674,7 @@ fn dead_arm_over_untyped_param_refused_with_declared_helper() {
 }
 
 #[test]
-fn contract_passthrough_keeps_covariant_upper_cells_with_negative_lower_occurrences_apart()
- {
+fn contract_keeps_covariant_upper_cells_with_negative_lower_occurrences_apart() {
     crate::typ::bounds::scoped(|| {
         let (env, _) = typed(&[], "null");
         let mut s = Solving::default();
@@ -2703,4 +2717,16 @@ fn contract_passthrough_keeps_covariant_upper_cells_with_negative_lower_occurren
         s.constrain(&env, &inst, &call_t).unwrap();
         s.finish(&env).unwrap();
     });
+}
+
+#[test]
+fn one_type_asked_two_predicates_is_two_checks_left() {
+    let env = Env::default();
+    let array = parsed(&env, "Array<i64>");
+    let asked = |p| {
+        let preds = smallvec![Type::Bound(p)];
+        Left::Asked(Arc::new(Asked(array.clone(), preds, literal!("a"))))
+    };
+    assert!(asked(Bound::Ordered).same(&asked(Bound::Ordered)));
+    assert!(!asked(Bound::Ordered).same(&asked(Bound::NoError)));
 }

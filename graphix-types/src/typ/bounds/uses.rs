@@ -314,7 +314,7 @@ pub fn raised_payload(env: &Env, handler: &Type) -> Option<Type> {
     })
 }
 
-fn same_use(a: &Use, b: &Use) -> bool {
+pub(super) fn same_use(a: &Use, b: &Use) -> bool {
     match (a, b) {
         (
             Use::Field { field: f0, out: o0, write: w0 },
