@@ -90,7 +90,7 @@ pub(super) fn desugar_queued(seq: &Parts, env: &Env, scope: &ModPath) -> Result<
             _ => SmallVec::new(),
         };
     let is_trigger = |n: &str| trigger_names.iter().any(|t| t.as_str() == n);
-    let res = Resolve { env, scope };
+    let res = Resolve::new(env, scope);
     let mut fn_args: LPooled<AHashSet<ArcStr>> = LPooled::take();
     // a capture the body writes or takes a reference to stays live; a run reads
     // its own request, so the trigger's variable is never live

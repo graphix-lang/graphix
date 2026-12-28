@@ -220,7 +220,7 @@ fn the_rewrite_respects_scopes() {
             &parse_one(src).expect("parses"),
             &map,
             mode,
-            Resolve { env: &env, scope: &root },
+            Resolve::new(&env, &root),
         );
         let want = parse_one(expected).expect("parses");
         assert_eq!(got.to_string(), want.to_string(), "{src}");
@@ -241,7 +241,7 @@ fn nested_seq_keeps_request_and_takes_own_entries() {
     let expected =
         parse_one("seq request_snapshot { (bound_cell, captured, entry) }").unwrap();
     assert_eq!(
-        rewrite(&source, &map, Resolve { env: &env, scope: &root }).to_string(),
+        rewrite(&source, &map, Resolve::new(&env, &root)).to_string(),
         expected.to_string()
     );
 }
@@ -254,7 +254,7 @@ fn entry_over_cell_and_snapshot_preserves_underlying_redirect() {
     ]);
     let env = Env::default();
     let root = ModPath::root();
-    let res = Resolve { env: &env, scope: &root };
+    let res = Resolve::new(&env, &root);
     for (src, expected) in [
         ("c + t", "ec + et"),
         ("c <- c + 1", "cell_c <- ec + 1"),
@@ -413,7 +413,7 @@ fn glob_use_drops_only_module_bindings() {
         ("len", snapshot("slen")),
         ("y", Redirect::Capture(literal!("cy"))),
     ]);
-    let res = Resolve { env: &env, scope: &root };
+    let res = Resolve::new(&env, &root);
     let src = parse_one("{ use m::*; (x, len, y) }").unwrap();
     let got = rewrite(&src, &map, res);
     let want = parse_one("{ use m::*; (cx, len, cy) }").unwrap();

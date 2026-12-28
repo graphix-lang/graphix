@@ -311,7 +311,7 @@ pub(super) fn desugar_plain(
     exprs.push(let_mut_bind(pos, &result, None, never(pos)));
     exprs.extend(snapshot_decls);
     exprs.extend(join_cells.drain(..));
-    let res = Resolve { env, scope: scope_path };
+    let res = Resolve::new(env, scope_path);
     let lent = queue.as_ref().map_or_else(|| Arc::from_iter([]), |q| q.lent.clone());
     let flush_handoff = queue.as_ref().and_then(|q| q.flush.map(|_| q.clock));
     run_events(&mut exprs, spec, &idle, &aborted, abort, flush, queue, &visible, res);
@@ -582,7 +582,7 @@ fn label(k: usize) -> ArcStr {
 
 impl<'a> Machine<'a> {
     fn res(&self) -> Resolve<'a> {
-        Resolve { env: self.env, scope: self.scope_path }
+        Resolve::new(self.env, self.scope_path)
     }
 
     /// The step's entry snapshot of `e`'s external variables and completed

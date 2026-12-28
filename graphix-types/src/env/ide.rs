@@ -30,7 +30,9 @@ impl Env {
     /// that name resolves to, or the cell, when the seq declared the name.
     pub fn push_reference(&self, mut site: ReferenceSite) {
         let Some(sink) = self.ide.sink() else { return };
-        if Path::parts(&site.name.0).next() == Some(crate::expr::seq::CORE_ROOT) {
+        if site.pos == SourcePosition::NOWHERE
+            || Path::parts(&site.name.0).next() == Some(crate::expr::seq::CORE_ROOT)
+        {
             return;
         }
         if let Some(base) = Path::basename(&site.name.0).filter(|n| is_lowered(n)) {

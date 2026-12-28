@@ -401,7 +401,7 @@ fn trigger_aliases(seq: &Parts, env: &Env, scope: &ModPath) -> SmallVec<[ArcStr;
     let ExprKind::Ref { name } = &e.unparen().kind else { return out };
     let Ok(Some((_, b))) = env.lookup_bind(scope, name) else { return out };
     let (id, key) = (b.id, ref_key(name));
-    let res = rewrite::Resolve { env, scope };
+    let res = rewrite::Resolve::new(env, scope);
     let clauses = seq.abort.into_iter().chain(seq.flush).map(slice::from_ref);
     let mut imports: LPooled<Vec<Expr>> = LPooled::take();
     for c in iter::once(&seq.body[..]).chain(clauses) {
@@ -424,21 +424,21 @@ fn trigger_aliases(seq: &Parts, env: &Env, scope: &ModPath) -> SmallVec<[ArcStr;
     out
 }
 
-/// The attribute the lowering puts on a `use` whose names it reads by the
-/// paths they import, so the import counts as read; no source can spell it.
+/// The attribute the lowering puts on a `use`: its arguments are the names
+/// of the statement's that the lowering reads by the paths they import, so
+/// each import counts as read; no source can spell it.
 pub const SEQ_READS: ArcStr = literal!("#seq-reads");
 
 /// Attach an internal compiler attribute to `e`, preserving any existing
 /// decorations.
-fn with_internal_attr(mut e: Expr, name: ArcStr) -> Expr {
+fn with_internal_attr(e: Expr, name: ArcStr) -> Expr {
+    with_attr(e, Attr { name, args: Arc::from_iter([]) })
+}
+
+fn with_attr(mut e: Expr, attr: Attr) -> Expr {
     let mut dec = e.dec.as_deref().cloned().unwrap_or_default();
-    if !dec.attrs.iter().any(|a| a.name == name) {
-        dec.attrs = dec
-            .attrs
-            .iter()
-            .cloned()
-            .chain([Attr { name, args: Arc::from_iter([]) }])
-            .collect();
+    if !dec.attrs.iter().any(|a| a.name == attr.name) {
+        dec.attrs = dec.attrs.iter().cloned().chain([attr]).collect();
         e.dec = Some(Arc::new(dec));
     }
     e

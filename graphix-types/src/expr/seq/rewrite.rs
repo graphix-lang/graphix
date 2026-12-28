@@ -1,15 +1,16 @@
 use super::{
     SEQ_READS, block, callee_ref, direct_lambda, entry_fire, entry_snapshot, guard,
     inline_lambda, is_function, let_bind, note_lowered, pat_bind, r#ref, ref_key, select,
-    with_internal_attr,
+    with_attr,
 };
 use crate::{
     SourcePosition,
     env::Env,
     expr::{
-        ApplyExpr, Arg, ArgKind, BinOp, CatchExpr, ConnectKind, Expr, ExprId, ExprKind,
-        LambdaBody, LambdaExpr, ModPath, ModuleKind, SelectExpr, SeqExpr, SeqKind,
-        SeqTrigger, StructurePattern, TraitExpr, TraitMethod, TryWithExpr, UseItem,
+        ApplyExpr, Arg, ArgKind, Attr, BinOp, CatchExpr, ConnectKind, Expr, ExprId,
+        ExprKind, LambdaBody, LambdaExpr, ModPath, ModuleKind, SelectExpr, SeqExpr,
+        SeqKind, SeqTrigger, StructurePattern, TraitExpr, TraitMethod, TryWithExpr,
+        UseItem,
     },
     stack::ensure_sufficient,
     typ::Type,
@@ -18,6 +19,7 @@ use ahash::{AHashMap, AHashSet};
 use arcstr::ArcStr;
 use compact_str::{CompactString, format_compact};
 use netidx_core::path::Path;
+use netidx_value::Value;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::ops::Range;
@@ -135,14 +137,22 @@ pub(super) struct Issue<'a> {
     pub(super) pc: &'a str,
 }
 
-/// Resolution context for glob `use` shadowing during AST rewrites.
+/// How a name in a seq's text resolves: the env and scope the seq stands in,
+/// and the declarations of the blocks around the point in the text.
 #[derive(Clone, Copy)]
 pub(super) struct Resolve<'a> {
     pub(super) env: &'a Env,
     pub(super) scope: &'a ModPath,
+    mods: &'a [(&'a str, &'a ModuleKind)],
+    traits: &'a [(&'a str, &'a TraitExpr)],
+    uses: &'a [(&'a str, &'a ModPath)],
 }
 
-impl Resolve<'_> {
+impl<'a> Resolve<'a> {
+    pub(super) fn new(env: &'a Env, scope: &'a ModPath) -> Self {
+        Self { env, scope, mods: &[], traits: &[], uses: &[] }
+    }
+
     fn glob_binds(&self, prefix: &[&str], key: &str) -> bool {
         if self.env.use_anchor(self.scope, prefix).ok().flatten().is_none() {
             return false;
@@ -169,13 +179,21 @@ pub(super) struct LocalScope<'a> {
 }
 
 impl<'a> LocalScope<'a> {
+    /// The scope of a block at `res`: it has the declarations of the blocks
+    /// around it.
     pub(super) fn new(res: Resolve<'a>) -> Self {
         Self {
             res,
-            mods: SmallVec::new(),
-            traits: SmallVec::new(),
-            uses: SmallVec::new(),
+            mods: SmallVec::from_slice(res.mods),
+            traits: SmallVec::from_slice(res.traits),
+            uses: SmallVec::from_slice(res.uses),
         }
+    }
+
+    /// The resolution of what stands inside this scope.
+    fn inside<'s>(&'s self) -> Resolve<'s> {
+        let Resolve { env, scope, .. } = self.res;
+        Resolve { env, scope, mods: &self.mods, traits: &self.traits, uses: &self.uses }
     }
 
     fn key_matches(key: &str, name: &str) -> bool {
@@ -732,19 +750,18 @@ pub(super) fn imported_reads(stmts: &[Expr], res: Resolve<'_>) -> LPooled<Vec<Ex
         return reads;
     }
     walk_scoped_stmts(stmts, &[], res, |w, e| {
-        let (name, pos) = match &e.kind {
-            ExprKind::Ref { name } => (name, e.pos),
-            ExprKind::Connect { name, at, kind: ConnectKind::Deref, .. } => {
-                (name, at.get().unwrap_or(e.pos))
-            }
-            _ => return,
+        let (ExprKind::Ref { name }
+        | ExprKind::Connect { name, kind: ConnectKind::Deref, .. }) = &e.kind
+        else {
+            return;
         };
         let Some(path) = w.outside(name).filter(|p| p != name) else { return };
         if let Ok(Some((_, b))) = res.env.lookup_bind(res.scope, &path)
             && (b.mutable || !is_function(res.env, b))
         {
+            // the lowering's own read: the source writes another name here
             let mut read = e.with_kind(ExprKind::Ref { name: path });
-            read.pos = pos;
+            read.pos = SourcePosition::NOWHERE;
             reads.push(read);
         }
     });
@@ -774,7 +791,7 @@ pub(super) fn fn_names(
 ) -> LPooled<AHashSet<ArcStr>> {
     let mut fn_args: LPooled<AHashSet<ArcStr>> = LPooled::take();
     let mut args: LPooled<AHashMap<ArcStr, ModPath>> = LPooled::take();
-    walk_scoped_stmts(body, seed, Resolve { env, scope }, |w, e| {
+    walk_scoped_stmts(body, seed, Resolve::new(env, scope), |w, e| {
         if let ExprKind::Apply(a) = &e.kind {
             for (_, arg) in a.args.iter() {
                 if let ExprKind::Ref { name } = &arg.unparen().kind
@@ -1040,7 +1057,7 @@ fn rewrite_step<'a>(
     if rec {
         local.shadow(x, inner);
     }
-    let r = rewrite_with(x, inner, mode, local.res);
+    let r = rewrite_with(x, inner, mode, local.inside());
     if !rec {
         local.shadow(x, inner);
     }
@@ -1067,17 +1084,28 @@ pub(super) fn rewrite_stmts(
         _ => None,
     });
     let redirected = local.import(uses.flatten(), &mut inner);
-    let reads = |u: &UseItem| u.bound_name().is_some_and(|n| redirected.contains(&n));
+    let read = |names: &[UseItem]| -> Arc<[Expr]> {
+        let bound = names.iter().filter_map(|u| u.bound_name());
+        Arc::from_iter(
+            bound
+                .filter(|n| redirected.contains(n))
+                .map(|n| ExprKind::Constant(Value::String(n.into())).to_expr_nopos()),
+        )
+    };
     Arc::from_iter(stmts.iter().map(|x| {
-        if let ExprKind::Use { names, .. } = &x.kind
-            && names.iter().any(reads)
-        {
-            with_internal_attr(x.clone(), SEQ_READS)
+        let args = match &x.kind {
+            ExprKind::Use { names, .. } if !redirected.is_empty() => {
+                Some(read(names)).filter(|a| !a.is_empty())
+            }
+            _ => None,
+        };
+        if let Some(args) = args {
+            with_attr(x.clone(), Attr { name: SEQ_READS, args })
         } else if matches!(
             x.kind,
             ExprKind::Module { .. } | ExprKind::Trait(_) | ExprKind::Use { .. }
         ) {
-            rewrite_with(x, &inner, mode, local.res)
+            rewrite_with(x, &inner, mode, local.inside())
         } else {
             rewrite_step(x, &mut inner, &mut local, mode)
         }

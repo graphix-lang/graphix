@@ -993,7 +993,7 @@ pub(super) fn desugar(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
         });
     }
     let mut vars: LPooled<IndexMap<ArcStr, Expr>> = LPooled::take();
-    let imports = imported_reads(seq.body, Resolve { env, scope });
+    let imports = imported_reads(seq.body, Resolve::new(env, scope));
     for stmt in seq.body.iter().chain(imports.iter()) {
         captured(stmt, false, &mut |r| {
             let (name, at_pos) = match &r.kind {
@@ -1041,7 +1041,7 @@ pub(super) fn desugar(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
         map.insert(key, Redirect::Entry(cell.clone(), EntryBase::Source));
         samples.push((cell, read))
     }
-    let body = rewrite_stmts(seq.body, &map, Rewrite::Bindings, Resolve { env, scope });
+    let body = rewrite_stmts(seq.body, &map, Rewrite::Bindings, Resolve::new(env, scope));
     let mut derefs = Derefs {
         id,
         direct: &targets,

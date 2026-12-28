@@ -1512,13 +1512,23 @@ run!(
     "/test/m.gxi" => IMPORTED_SIG
 );
 
-// An import the lowering reads by its path still counts as used.
+// An import the lowering reads by its path still counts as used, and no
+// other name of its statement does.
 async fn an_import_a_block_samples_is_used(mode: Mode) -> anyhow::Result<()> {
     let (tx, _rx) = tokio::sync::mpsc::channel(32);
     let unused = IMPORTED
         .replace("n + z + q }; f(0) };\nlet renamed", "z + q }; f(0) };\nlet renamed");
+    let one_of_two = IMPORTED.replace(
+        "use self::n; let q = 0; n + z + q",
+        "use self::{n, w}; let q = 0; n + z + q",
+    );
     assert_ne!(unused, IMPORTED);
-    for (program, warns) in [(IMPORTED, None), (&*unused, Some("unused import `n`"))] {
+    assert_ne!(one_of_two, IMPORTED);
+    for (program, warns) in [
+        (IMPORTED, None),
+        (&*unused, Some("unused import `n`")),
+        (&*one_of_two, Some("unused import `w`")),
+    ] {
         let files = ahash::AHashMap::from_iter(
             [
                 ("/test.gx", program),
@@ -1552,3 +1562,72 @@ async fn an_import_a_block_samples_is_used(mode: Mode) -> anyhow::Result<()> {
 }
 
 modes!(an_import_a_block_samples_is_used);
+
+/// Inner lambdas that import through an outer lambda's module alias, over
+/// outer functions of the same names.
+const OUTER_ALIAS: &str = r#"
+mod m;
+let sq = |v: i64| v + 1;
+let double = |v: i64| v + 1;
+let mut step = 0;
+step <- select step { n if n < 2 => n + 1, _ => never() };
+let result = on step {
+    let f = |z: i64| {
+        use self::m as o;
+        let g = |q: i64| { use o::double as sq; let w = 0; array::map([q + w], sq) };
+        let h = |q: i64| { use o::*; let w = 0; array::map([q + w], double) };
+        (g(z), h(z))
+    };
+    (f(3), array::map([1], sq), array::map([1], double))
+}
+"#;
+
+// An inner block's `use` resolves through the `use`s of the blocks around it.
+run!(
+    an_import_through_an_outer_blocks_alias_hides_the_outer_name,
+    prints("[[[i64:6], [i64:6]], [i64:2], [i64:2]]"),
+    "/test.gx" => OUTER_ALIAS,
+    "/test/m.gx" => "let double = |v: i64| v * 2\n",
+    "/test/m.gxi" => "val double: fn(v: i64) -> i64;\n"
+);
+
+/// A block reading a module item through a lambda's own `use` alias.
+const IMPORTED_REF: &str = r#"
+mod m;
+let mut step = 0;
+step <- select step { n if n < 8 => n + 1, _ => never() };
+let result = on step { let f = |z: i64| { use self::m::x as o; let q = 0; o + z + q }; f(0) }
+"#;
+
+// Each reference the language server is told of is written where it says.
+#[tokio::test(flavor = "current_thread")]
+async fn an_imported_read_is_referenced_as_written() -> anyhow::Result<()> {
+    let (tx, _rx) = mpsc::channel(32);
+    let files = ahash::AHashMap::from_iter(
+        [
+            ("/test.gx", IMPORTED_REF),
+            ("/test/m.gx", IMPORTED_MOD),
+            ("/test/m.gxi", IMPORTED_SIG),
+        ]
+        .map(|(p, c)| (Path::from(p), VfsEntry::from(ArcStr::from(c)))),
+    );
+    let ctx = TestCtx::start(
+        config(tx, &crate::TEST_REGISTER, vec![VfsResolver::new(files)], |_| {})?
+            .lsp_mode(true),
+    )
+    .await?;
+    let got =
+        ctx.rt.check(Load::Text(literal!("{ mod test; test::result }")), None).await?;
+    let mut seen = 0;
+    for r in got.ide.references.iter().filter(|r| r.ori.text.contains("self::m::x as o"))
+    {
+        let line = r.ori.text.lines().nth(r.pos.line as usize - 1);
+        let written = line.and_then(|l| l.get(r.pos.column as usize - 1..));
+        let name = r.name.0.trim_start_matches('/').replace('/', "::");
+        assert!(written.is_some_and(|w| w.starts_with(&name)), "{r:?}");
+        seen += 1;
+    }
+    assert!(seen > 0);
+    ctx.shutdown().await;
+    Ok(())
+}

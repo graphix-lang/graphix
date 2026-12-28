@@ -16,6 +16,7 @@ use arcstr::ArcStr;
 use compact_str::{CompactString, format_compact};
 use enumflags2::BitFlags;
 use netidx_core::path::Path;
+use netidx_value::Value;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use triomphe::Arc;
@@ -612,10 +613,9 @@ fn resolve_use_item(
 /// The imports of a `use` a lowering reads by the paths they name, which no
 /// lookup goes through.
 fn mark_read(env: &Env, scope: &ModPath, stmt: &Expr) {
-    let ExprKind::Use { names, .. } = &stmt.kind else { return };
-    let dec = stmt.dec.as_ref();
-    if dec.is_some_and(|d| d.attrs.iter().any(|a| a.name == SEQ_READS)) {
-        for n in names.iter().filter_map(|u| u.bound_name()) {
+    let attrs = stmt.dec.iter().flat_map(|d| d.attrs.iter());
+    for arg in attrs.filter(|a| a.name == SEQ_READS).flat_map(|a| a.args.iter()) {
+        if let ExprKind::Constant(Value::String(n)) = &arg.kind {
             env.mark_import_used(scope, n)
         }
     }
