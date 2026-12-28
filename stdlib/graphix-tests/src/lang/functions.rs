@@ -1379,6 +1379,123 @@ async fn rec_collection_callback_shrink_deletes_unreached_depths(
 
 modes!(rec_collection_callback_shrink_deletes_unreached_depths);
 
+// A depth that shrinks and grows again is built once more, where each level
+// recurses in a collection's callback and hands down a closure over its own
+// function argument: no level's collection is built without end.
+async fn rec_collection_closure_arg_regrows(mode: Mode) -> Result<()> {
+    let cases: [(&str, &[i64]); 7] = [
+        (
+            r#"{
+                let rec f = |n: i64, e: fn(x: i64) -> i64| -> i64 select n {
+                    0 => 0,
+                    _ => count(n) + array::fold([n - 1], 0, |a, x| a + f(x, |x| e(x)))
+                };
+                f(array::iter([3, 1, 3, 0, 3]), |x| x)
+            }"#,
+            &[3, 2, 6, 0, 6],
+        ),
+        (
+            r#"{
+                let rec f = |n: i64, e: fn(x: i64) -> i64| -> i64 select n {
+                    0 => e(0),
+                    _ => count(n)
+                        + list::fold(list::map([<n - 1>], |x| f(x, |x| e(x) + 1)), 0, |a, b| a + b)
+                };
+                f(array::iter([1, 0, 2, 1, 2]), |x| x)
+            }"#,
+            &[2, 0, 5, 4, 8],
+        ),
+        (
+            r#"{
+                let rec f = |n: i64, e: fn(x: i64) -> i64| -> i64 select n {
+                    0 => 0,
+                    _ => count(n)
+                        + array::fold([n - 1], 0, |a, x| a + f(x, |x| e(x)))
+                        + array::fold([n - 1], 0, |a, x| a + f(x, |x| e(x) + 1))
+                };
+                f(array::iter([2, 0, 2]), |x| x)
+            }"#,
+            &[3, 0, 4],
+        ),
+        (
+            r#"{
+                let rec f = |n: i64, e: fn(x: i64) -> i64| -> i64 select n {
+                    0 => 0,
+                    _ => count(n) + array::fold([n - 1], 0, |a, x| a + f(x, |x| e(x)))
+                };
+                let t = array::iter([3, 1, 3, 0, 3]);
+                array::fold(array::map([t], |n| f(n, |x| x)), 0, |a, b| a + b)
+            }"#,
+            &[3, 2, 6, 0, 6],
+        ),
+        (
+            r#"{
+                type Tree = {name: string, open: bool, kids: Array<Tree>};
+                let rec lines = |t: Tree, indent: fn(s: string) -> string| -> Array<string>
+                    select t.open {
+                        false => [indent("+ [t.name]")],
+                        true => {
+                            let seen = count(t);
+                            array::push(
+                                array::flatten(array::map(t.kids, |k| lines(k, |s| indent("  [s]")))),
+                                indent("- [t.name] ([seen])")
+                            )
+                        }
+                    };
+                let leaf = |n: string| -> Tree {name: n, open: true, kids: []};
+                let root = |open: bool| -> Tree {name: "root", open, kids: [leaf("a"), leaf("b")]};
+                let tree = array::iter([root(true), root(false), root(true)]);
+                select lines(tree, |s| s) {
+                    ["  - a (1)", "  - b (1)", "- root (1)"] => 1,
+                    ["+ root"] => 2,
+                    ["  - a (1)", "  - b (1)", "- root (2)"] => 3,
+                    _ => 0
+                }
+            }"#,
+            &[1, 2, 3],
+        ),
+        (
+            r#"{
+                let sum = |xs: Array<i64>, g: fn(x: i64) -> i64| -> i64
+                    array::fold(xs, 0, |a, x| a + g(x));
+                let rec f = |n: i64, e: fn(x: i64) -> i64| -> i64 select n {
+                    0 => 0,
+                    _ => count(n) + array::fold([n - 1], 0, |a, x|
+                        a + sum([x], |y| f(y, |x| e(x))))
+                };
+                f(array::iter([3, 1, 3, 0, 3]), |x| x)
+            }"#,
+            &[3, 2, 6, 0, 6],
+        ),
+        (
+            r#"{
+                trait G { val g: fn(self, n: i64, e: fn(x: i64) -> i64) -> i64 };
+                impl G for i64 {
+                    let g = |x, n, e| select n {
+                        0 => 0,
+                        _ => count(n) + array::fold([n - 1], 0, |a, m| a + G::g("s", m, |x| e(x)))
+                    }
+                };
+                impl G for string {
+                    let g = |x, n, e| select n {
+                        0 => 0,
+                        _ => count(n) + array::fold([n - 1], 0, |a, m| a + G::g(1, m, |x| e(x)))
+                    }
+                };
+                G::g(1, array::iter([3, 1, 3, 0, 3]), |x| x)
+            }"#,
+            &[3, 2, 6, 0, 6],
+        ),
+    ];
+    for (idx, (code, expected)) in cases.iter().enumerate() {
+        let (values, _) = run_delta(code, mode).await?;
+        assert_eq!(as_i64s(&values), *expected, "case {idx} in mode {mode:?}");
+    }
+    Ok(())
+}
+
+modes!(rec_collection_closure_arg_regrows);
+
 // Static nested higher-order calls (`panel(a, || panel(b, || count(x)))`) are
 // distinct instantiations, not recursion: deselecting pauses rather than
 // deleting their state.
@@ -1558,6 +1675,22 @@ run!(
         #[native] app(40)
     }"#,
     is(Value::I64(248));
+    FuseExpect::Jit
+);
+
+// A nest of collection calls the program wrote out is no recursion, so it
+// fuses past the re-entry cap, through a helper that comes round again too.
+run!(
+    reentry_cap_does_not_stop_a_written_collection_nest_native,
+    r#"{
+        let sum = |xs: Array<i64>, g: fn(x: i64) -> i64| -> i64
+            array::fold(xs, 0, |a, x| a + g(x)) + array::fold(xs, 0, |a, x| a + g(x));
+        let xs = [1, 2];
+        #[native] sum(xs, |a| array::fold(xs, 0, |s, b| s + sum(xs, |c|
+            array::fold(xs, 0, |s, d| s + sum(xs, |e| a * b * c * d * e))
+                + array::fold(xs, 0, |s, d| s + d))))
+    }"#,
+    is(Value::I64(2040));
     FuseExpect::Jit
 );
 

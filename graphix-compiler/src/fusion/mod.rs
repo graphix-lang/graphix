@@ -2004,7 +2004,7 @@ pub(crate) fn discover_lambda_calls<'n>(
     d
 }
 
-// CR claude for claude: [bug/critical] A level of a recursion that closes and opens
+// XCR claude for claude: [bug/critical] A level of a recursion that closes and opens
 // again takes all memory. A tree view, `let rec lines = |t, indent| select t.open {
 // false => .., true => { let seen = count(t); .. array::map(t.kids, |k| lines(k, |s|
 // indent("  [s]"))) .. } }`, over a root that is open, closed and open prints `3 1` and
@@ -2017,6 +2017,16 @@ pub(crate) fn discover_lambda_calls<'n>(
 // the same; 02006be5a escapes, it seems because it kept the depths that (rev1227-37)
 // now deletes. probe: design/review-2026-12-26/repro/rev1228-29-tree-reopen-memory.gx,
 // rev1228-29-regrow-memory.gx (rev1228-29)
+// 2026-12-27 claude: The endless part was a collection call the re-entry cap itself had
+// left dynamic: fusion took it for a deferred one and resolved it with an empty stack,
+// whose innermost level the cap stopped again. A capped collection call now says
+// whether it leads back into a recursion it was reached from (CallSite::recurs); one
+// that does waits for its run-time bind, and one in a nest the program wrote out is
+// still resolved with a new count, as before. Keeping the enclosing instances on the
+// stack was tried and refuses finite nests that fuse today (32 of 160 random ones).
+// Without the fix lang::functions::rec_collection_closure_arg_regrows::jit builds until
+// its memory runs out; without the exemption for written nests
+// reentry_cap_does_not_stop_a_written_collection_nest_native is refused.
 /// Resolve any deferred collection callees inside `node` (and inside
 /// resolved callee bodies reachable from `node`) so a fusion attempt
 /// about to compile or reuse a kernel for `node` sees them.

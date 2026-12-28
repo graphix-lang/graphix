@@ -1,0 +1,11 @@
+// Title: two collection calls a level, each handing its recursion a closure, take 23 G instructions at depth 2
+// command: graphix --no-cache --no-fusion rev1228-30-two-collections-per-level.gx
+// observed: 23 G instructions (fused 46 G); 02006be5a 1.4 G, b30e3195f 6 G. Either collection alone: 2.2 G.
+// expected: 2 0 8 4 12
+let rec f = |n: i64, e: fn(x: i64) -> i64| -> i64 select n {
+  0 => e(0),
+  _ => count(n) + list::fold(list::map([<n - 1>], |x| f(x, |x| e(x) + 1)), 0, |a, b| a + b) + map::fold({"a" => n - 1}, 0, |acc, kv| acc + f(kv, |x| e(x)))
+};
+let t = array::iter([1, 0, 2, 1, 2]);
+println("[f(t, |x| x)]");
+sys::exit(sys::time::after_idle(duration:20.s, 0))

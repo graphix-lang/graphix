@@ -394,6 +394,15 @@ const MAX_REENTRY_DEPTH: usize = 16;
 // come through the same written call. probe:
 // design/review-2026-12-26/repro/rev1228-31-finite-nest-refused.gx,
 // rev1228-31-finite-nest-cost.gx (rev1228-31)
+// 2026-12-27 claude: A collection call the cap stops in a written nest is resolved
+// again at fusion with a new count (Capped::Nest, resolve_deferred_collection), so a
+// nest of direct array::fold calls fuses at any depth; what is refused is a call of a
+// helper. A capped helper call inside such a nest gets the new count too, so counting
+// only re-entries through one written call must keep
+// reentry_cap_does_not_stop_a_written_collection_nest_native and
+// rec_collection_closure_arg_regrows. ~/ptmp/fix27/scratch/d/rnd.py makes random finite
+// nests and compares what #[native] accepts with the older builds: in 310 of them this
+// tree and 1c39084dd accept the same ones.
 /// Maximum product of call-site fanouts along the active chain from the
 /// second-outermost frame of a source lambda down to the current site.
 const MAX_REENTRY_BUDGET: usize = 8;
@@ -518,6 +527,23 @@ impl CompileCtx {
     /// Whether an instantiation written at `source` is currently resolving.
     pub(crate) fn is_resolving_source(&self, source: ExprId) -> bool {
         self.resolving_lambdas.lock().iter().any(|f| f.source == source)
+    }
+
+    /// The definition of each instantiation currently resolving.
+    pub(crate) fn each_resolving_def(&self, mut f: impl FnMut(&node::lambda::LambdaDef)) {
+        let stack = self.resolving_lambdas.lock().clone();
+        for frame in stack.iter() {
+            if let Some(d) =
+                self.lambda_defs.get(&frame.def).and_then(|v| v.downcast_ref())
+            {
+                f(d)
+            }
+        }
+    }
+
+    /// The definition `id` is bound to, where one is known.
+    pub(crate) fn lambda_of(&self, id: BindId) -> Option<&node::lambda::LambdaDef> {
+        self.bind_to_lambda.get(&id)?.downcast_ref()
     }
 
     /// Whether any instantiation of `def` is currently resolving.

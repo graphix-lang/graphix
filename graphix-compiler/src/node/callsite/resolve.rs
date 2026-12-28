@@ -1,5 +1,5 @@
 use super::{
-    Arg, ArgKey, ArgMap, ArgStage, CallSite, Callee, StaticCallTarget,
+    Arg, ArgKey, ArgMap, ArgStage, CallSite, Callee, Capped, StaticCallTarget,
     defaults::{KeptImpls, checked_default},
     lambda_literal, static_builtin,
 };
@@ -222,6 +222,12 @@ fn fn_def_fingerprint(def: &LambdaDef, ctx: &CompileCtx) -> u64 {
 // handed, or captures, a function that reaches a source being resolved. (rev1227-36) is
 // fixed for one helper only. probe:
 // design/review-2026-12-26/repro/rev1228-30-helper-per-arm-compile.gx (rev1228-30)
+// 2026-12-27 claude: Seen while fixing (rev1228-29), which leaves this open: two
+// collection calls a level cost the same way with no helper at all. A recursion of
+// depth 2 that sums a list::map and a map::fold, each callback recursing with a new
+// closure, takes 23 G instructions under --no-fusion and 46 G fused, where 02006be5a
+// takes 1.4 G; either collection alone takes 2.2 G. probe:
+// design/review-2026-12-26/repro/rev1228-30-two-collections-per-level.gx
 fn body_call_fanout(ctx: &CompileCtx, apply: &dyn Apply, args: &ArgMap) -> usize {
     let mut count = 0usize;
     let mut visit = |node: &Node| {
@@ -312,6 +318,58 @@ fn arg_ref(ctx: &mut CompileCtx, top_id: ExprId, arg: &Arg, typ: &Type) -> Node 
         None => (typ.clone(), NOP.clone()),
     };
     Ref::new(ctx, arg.id, typ, top_id, spec)
+}
+
+/// The walk of [`CallSite::reaches`].
+struct Reach<'a, H> {
+    ctx: &'a CompileCtx,
+    traits: bool,
+    hit: H,
+    seen: LPooled<IntSet<LambdaId>>,
+    found: bool,
+}
+
+impl<H: Fn(BindId, Option<&LambdaDef>) -> bool> Reach<'_, H> {
+    fn node(&mut self, node: &Node) {
+        fusion::for_each_node(node, &mut |n| match n.view() {
+            NodeView::Ref(r) => self.bind(r.id),
+            NodeView::Lambda(l) => {
+                if let Some(d) = l.def_value().downcast_ref::<LambdaDef>() {
+                    self.def(d)
+                }
+            }
+            _ => (),
+        })
+    }
+
+    fn bind(&mut self, id: BindId) {
+        let ctx = self.ctx;
+        let def = ctx.lambda_of(id);
+        self.found = self.found || (self.hit)(id, def);
+        if self.found || ctx.var_written(id) {
+            return;
+        }
+        if let Some(def) = def {
+            return self.def(def);
+        }
+        if self.traits
+            && let Some(tm) = ctx.env.trait_methods.get(&id)
+            && let Some(of) = ctx.env.trait_def(tm.trait_id)
+        {
+            let name = of.methods[tm.index].name.as_str();
+            for im in ctx.env.impls_of(tm.trait_id).iter().flat_map(|l| l.iter()) {
+                if let Some(id) = im.methods.get(name) {
+                    self.bind(*id)
+                }
+            }
+        }
+    }
+
+    fn def(&mut self, def: &LambdaDef) {
+        if !self.found && self.seen.insert(def.id) {
+            ensure_sufficient(|| def.captured_ids(&mut |id| self.bind(id)))
+        }
+    }
 }
 
 impl CallSite {
@@ -580,7 +638,10 @@ impl CallSite {
                 return Ok(());
             }
             crate::ResolvingMatch::DepthCap => {
-                self.depth_capped = true;
+                self.capped = Some(match def.is_collection() && self.recurs(ctx) {
+                    true => Capped::Recursion,
+                    false => Capped::Nest,
+                });
                 return Ok(());
             }
             crate::ResolvingMatch::None => (),
@@ -826,86 +887,53 @@ impl CallSite {
     /// `resolving_lambdas`), so leaving it unbound until fusion or first
     /// dispatch produces the same static resolution if fusion later needs it.
     fn can_defer_collection(&self, ctx: &CompileCtx) -> bool {
-        let transient_bind = |id: BindId| {
+        !self.reaches(ctx, false, |id, def| {
             ctx.fn_param_args.contains_key(&id)
-                || ctx
-                    .bind_to_lambda
-                    .get(&id)
-                    .and_then(|v| v.downcast_ref::<LambdaDef>())
-                    .is_some_and(|d| {
-                        ctx.is_resolving_def(d.id)
-                            || *d.recursion.lock() != RecursionKind::NotRecursive
-                    })
-        };
-        fn check_def(
-            ctx: &CompileCtx,
-            def: &LambdaDef,
-            transient_bind: &impl Fn(BindId) -> bool,
-            seen_defs: &mut IntSet<LambdaId>,
-            depends: &mut bool,
-        ) {
-            if *depends || !seen_defs.insert(def.id) {
-                return;
-            }
-            ensure_sufficient(|| {
-                def.captured_ids(&mut |id| {
-                    if *depends {
-                        return;
-                    }
-                    if transient_bind(id) {
-                        *depends = true;
-                    } else if !ctx.var_written(id)
-                        && let Some(cap_def) = ctx
-                            .bind_to_lambda
-                            .get(&id)
-                            .and_then(|v| v.downcast_ref::<LambdaDef>())
-                    {
-                        check_def(ctx, cap_def, transient_bind, seen_defs, depends);
-                    }
-                });
-            });
-        }
-        let mut depends = false;
-        let mut seen_defs: LPooled<IntSet<LambdaId>> = LPooled::take();
-        let mut check = |node: &Node, depends: &mut bool| {
-            fusion::for_each_node(node, &mut |n| {
-                if *depends {
-                    return;
+                || def.is_some_and(|d| {
+                    ctx.is_resolving_def(d.id)
+                        || *d.recursion.lock() != RecursionKind::NotRecursive
+                })
+        })
+    }
+
+    /// Whether this call leads back into a recursion it was reached from: a
+    /// definition being resolved that names itself, or calls a trait method
+    /// (whose implementations may name each other).
+    fn recurs(&self, ctx: &CompileCtx) -> bool {
+        let mut recursions: LPooled<IntSet<ExprId>> = LPooled::take();
+        ctx.each_resolving_def(|def| {
+            def.captured_ids(&mut |id| {
+                if ctx.env.trait_methods.contains_key(&id)
+                    || ctx.lambda_of(id).is_some_and(|d| d.source == def.source)
+                {
+                    recursions.insert(def.source);
                 }
-                match n.view() {
-                    NodeView::Ref(r) => {
-                        if transient_bind(r.id) {
-                            *depends = true;
-                        } else if !ctx.var_written(r.id)
-                            && let Some(d) = ctx
-                                .bind_to_lambda
-                                .get(&r.id)
-                                .and_then(|v| v.downcast_ref::<LambdaDef>())
-                        {
-                            check_def(ctx, d, &transient_bind, &mut seen_defs, depends);
-                        }
-                    }
-                    NodeView::Lambda(l) => {
-                        if let Some(d) = l.def_value().downcast_ref::<LambdaDef>() {
-                            check_def(ctx, d, &transient_bind, &mut seen_defs, depends);
-                        }
-                    }
-                    _ => (),
-                }
-            });
-        };
-        check(&self.fnode, &mut depends);
-        if !depends {
-            for arg in self.args.values() {
-                if let Some(n) = &arg.node {
-                    check(n, &mut depends);
-                    if depends {
-                        break;
-                    }
-                }
+            })
+        });
+        !recursions.is_empty()
+            && self.reaches(ctx, true, |_, def| {
+                def.is_some_and(|d| recursions.contains(&d.source))
+            })
+    }
+
+    /// Whether this call's function or arguments read a binding `hit` holds
+    /// of, with the definition it is bound to, themselves or through the
+    /// definitions they read; with `traits`, through each implementation of
+    /// a trait method they read too.
+    fn reaches(
+        &self,
+        ctx: &CompileCtx,
+        traits: bool,
+        hit: impl Fn(BindId, Option<&LambdaDef>) -> bool,
+    ) -> bool {
+        let mut reach = Reach { ctx, traits, hit, seen: LPooled::take(), found: false };
+        reach.node(&self.fnode);
+        for arg in self.args.values() {
+            if let Some(n) = &arg.node {
+                reach.node(n);
             }
         }
-        !depends
+        reach.found
     }
 
     /// The `LambdaDef` value of a collection call that
@@ -927,11 +955,15 @@ impl CallSite {
     }
 
     /// Statically resolve a deferred collection call so fusion can inspect
-    /// and inline its loop.
+    /// and inline its loop. The next level of a recursion the re-entry cap
+    /// stopped is a run-time bind's: here it would start the count again.
     pub(crate) fn resolve_deferred_collection(
         &mut self,
         ctx: &mut CompileCtx,
     ) -> Result<()> {
+        if self.capped == Some(Capped::Recursion) {
+            return Ok(());
+        }
         let Some(fv) = self.deferred_collection(ctx) else {
             return Ok(());
         };

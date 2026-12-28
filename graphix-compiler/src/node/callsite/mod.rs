@@ -330,6 +330,14 @@ impl Callee {
     }
 }
 
+/// What the re-entry cap (`CompileCtx::resolving`) left dynamic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Capped {
+    /// A collection call leading back into a recursion it was reached from.
+    Recursion,
+    Nest,
+}
+
 #[derive(Debug)]
 pub struct CallSite {
     pub(super) slept: WakeBit,
@@ -343,7 +351,7 @@ pub struct CallSite {
     pub(crate) static_target: Option<StaticCallTarget>,
     pub(crate) recursive_edge: AtomicBool,
     pub(crate) runtime_recursive: AtomicBool,
-    pub(super) depth_capped: bool,
+    pub(super) capped: Option<Capped>,
     pub(super) flags: BitFlags<CFlag>,
     pub(super) scope: Scope,
     pub(super) top_id: ExprId,
@@ -468,7 +476,7 @@ impl CallSite {
             static_target: None,
             recursive_edge: AtomicBool::new(false),
             runtime_recursive: AtomicBool::new(false),
-            depth_capped: false,
+            capped: None,
             flags,
             scope,
             top_id,
@@ -981,7 +989,7 @@ impl CallSite {
         // compiled default node.
         let info = match cx.builtin_site(self.spec.id) {
             Some(info) => info.clone(),
-            None if self.callee.apply().is_none() && self.depth_capped => {
+            None if self.callee.apply().is_none() && self.capped.is_some() => {
                 return Err(fusion::blocker(
                     &self.spec,
                     format_compact!(

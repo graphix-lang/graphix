@@ -193,8 +193,15 @@ per-chain call-site fanout budget `MAX_REENTRY_BUDGET` (32) computed from the
 second-outermost active frame of that source down the chain — so neither
 finished siblings nor parallel task scheduling can move the cap, while
 type-growing and branching recursions hit `ResolvingMatch::DepthCap`, fall
-back to a lazy dynamic edge, and report the cap directly under `#[native]`. An instantiation snapshots its def's
-`LambdaIds`. Never special-case collection intrinsics here. A bind at
+back to a lazy dynamic edge, and report the cap directly under
+`#[native]`. A collection call the cap stopped in a nest the program
+wrote out is resolved again where fusion wants its loop
+(`resolve_deferred_collection`), with an empty stack and so a new count;
+one that leads back into a recursion it was reached from
+(`Capped::Recursion`) waits for its run-time bind, since a new count
+there would build level after level without end. An instantiation
+snapshots its def's `LambdaIds`.
+Never special-case collection intrinsics here. A bind at
 run time (a fresh activation, a collection slot, a dynamic call)
 typechecks its instance under `node::as_runtime_bind` (a fresh compile
 task at `Level::TOP`, settling nothing).
