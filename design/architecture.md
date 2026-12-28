@@ -200,10 +200,12 @@ enters a function not yet on the stack (the callback written there), so only
 the frames after the last such entry (`ResolvingFrame::first`) count. Every
 frame counts for a call that leads back into a recursion (`CallSite::recurs`,
 below), since each arm of a recursion can write a function of its own too. A
-call whose parameters are a smaller type than
-the last instance's (a trait method over the parts of a nested type) is
-never capped: the type ends it. A capped collection call that does not
-lead back is resolved again where fusion wants its loop
+trait method that calls itself on parts of its receiver has a fan-out of 1
+where the parts are together a smaller type than the whole (`walks_a_type`):
+it makes no more instances than the type has parts. One that takes a part
+twice, as in two arms of a select, makes a tree and is counted as one. A
+capped collection call that does not lead back is resolved again where
+fusion wants its loop
 (`resolve_deferred_collection`), with an empty stack and so a new count;
 one that leads back into a definition being resolved
 (`Capped::Recursion`) waits for its run-time bind, since a new count

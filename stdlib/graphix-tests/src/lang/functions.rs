@@ -1856,6 +1856,30 @@ run!(
     FuseExpect::Jit
 );
 
+// One that takes a part in each of two arms makes a tree as deep as the type.
+run!(
+    reentry_cap_stops_a_method_that_takes_a_part_in_two_arms,
+    {
+        let nested = (0..28).fold(String::from("1"), |s, i| format!("({s}, {i})"));
+        format!(
+            r#"{{
+                trait M {{ val m: fn(self, n: i64) -> i64 }};
+                impl M for i64 {{ let m = |x, n| x + n }};
+                impl<'a: M, 'b: M> M for ('a, 'b) {{
+                    let m = |x, n| select n {{
+                        0 => 0,
+                        1 => M::m(x.0, n + 1),
+                        _ => M::m(x.0, n - 1) + M::m(x.1, n)
+                    }}
+                }};
+                M::m({nested}, 3)
+            }}"#
+        )
+    },
+    is(Value::I64(242));
+    FuseExpect::Jit
+);
+
 // A callback for each arm of a recursion is no nest: its levels count, or the
 // build would make every order the arms can follow one another in.
 run!(

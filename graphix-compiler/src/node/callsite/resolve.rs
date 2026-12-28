@@ -9,7 +9,10 @@ use crate::{
     effects::RecursionKind,
     env::{TraitMethodRef, scope_is_under},
     expr::{At, Expr, ExprId, ModPath},
-    fusion,
+    fusion::{
+        self,
+        lowering::{FUSION_SIZE_CAP, unfolded_size},
+    },
     node::{
         NOP, Nop,
         bind::Ref,
@@ -228,16 +231,22 @@ fn fn_def_fingerprint(def: &LambdaDef, ctx: &CompileCtx) -> u64 {
 // closure, takes 23 G instructions under --no-fusion and 46 G fused, where 02006be5a
 // takes 1.4 G; either collection alone takes 2.2 G. probe:
 // design/review-2026-12-26/repro/rev1228-30-two-collections-per-level.gx
-fn body_call_fanout(ctx: &CompileCtx, apply: &dyn Apply, args: &ArgMap) -> usize {
-    let mut count = 0usize;
-    let mut visit = |node: &Node| {
+fn body_call_fanout<'a>(
+    ctx: &CompileCtx,
+    apply: &'a dyn Apply,
+    args: &'a ArgMap,
+    source: ExprId,
+    ftype: &FnType,
+) -> usize {
+    let mut calls: SmallVec<[&'a CallSite; 8]> = SmallVec::new();
+    let mut visit = |node: &'a Node| {
         fusion::for_each_node(node, &mut |n| {
             if let NodeView::CallSite(cs) = n.view()
                 && static_builtin(ctx, cs).is_none()
                 && crate::analysis::callee_def(cs, ctx)
                     .is_none_or(|d| ctx.is_resolving_source(d.source))
             {
-                count += 1;
+                calls.push(cs);
             }
         });
     };
@@ -251,7 +260,38 @@ fn body_call_fanout(ctx: &CompileCtx, apply: &dyn Apply, args: &ArgMap) -> usize
             visit(n);
         }
     }
-    count.max(1)
+    match calls.len() {
+        0 | 1 => 1,
+        _ if walks_a_type(ctx, source, ftype, &calls) => 1,
+        n => n,
+    }
+}
+
+/// Whether `calls` all call the trait method that `source` implements and pass
+/// smaller types in the place of one of its parameters, all together, than that
+/// parameter's. They walk a type's parts, so no more instances follow than parts.
+fn walks_a_type(
+    ctx: &CompileCtx,
+    source: ExprId,
+    ftype: &FnType,
+    calls: &[&CallSite],
+) -> bool {
+    let method = |cs: &CallSite| match cs.fnode.view() {
+        NodeView::Ref(r) => Some(r.id),
+        _ => None,
+    };
+    let Some(id) = calls.first().and_then(|cs| method(cs)) else { return false };
+    let mut implements = false;
+    ctx.each_method(id, |id| {
+        implements |= ctx.lambda_of(id).is_some_and(|d| d.source == source)
+    });
+    let size = |t: &Type| unfolded_size(&t.resolve_tvars(), FUSION_SIZE_CAP);
+    implements
+        && calls.iter().all(|cs| method(cs) == Some(id))
+        && ftype.args.iter().enumerate().any(|(i, param)| {
+            let parts = calls.iter().map(|cs| Some(size(&cs.ftype()?.args.get(i)?.typ)));
+            parts.sum::<Option<u64>>().is_some_and(|parts| parts < size(&param.typ))
+        })
 }
 
 /// Fit a site's arguments to its signature: a placeholder for each
@@ -801,10 +841,15 @@ impl CallSite {
                         resolved_ftype = z;
                     }
                     if let Some(instance) = instance {
-                        let fanout = self
-                            .callee
-                            .apply()
-                            .map_or(1, |apply| body_call_fanout(ctx, apply, &self.args));
+                        let fanout = self.callee.apply().map_or(1, |apply| {
+                            body_call_fanout(
+                                ctx,
+                                apply,
+                                &self.args,
+                                def.source,
+                                &resolved_ftype,
+                            )
+                        });
                         ctx.update_resolving_ftype(
                             def.id,
                             instance,

@@ -793,10 +793,15 @@ pub(crate) fn freeze_in_env(t: &Type, env: &Env) -> Option<Type> {
 /// is work the freeze would discard.
 pub(crate) const FUSION_SIZE_CAP: u32 = 4_096;
 
-/// Whether `t` unfolds, as a tree, past `cap` nodes. A shared part
-/// counts at every place it unfolds but is walked once, so the check is
-/// linear in the type's allocations however much it shares.
+/// Whether `t` unfolds, as a tree, past `cap` nodes.
 pub(crate) fn unfolds_past(t: &Type, cap: u32) -> bool {
+    unfolded_size(t, cap) > cap as u64
+}
+
+/// How many nodes `t` unfolds to, as a tree, or some number past `cap`.
+/// A shared part counts at every place it unfolds but is walked once, so
+/// this is linear in the type's allocations however much it shares.
+pub(crate) fn unfolded_size(t: &Type, cap: u32) -> u64 {
     fn size(t: &Type, cap: u64, memo: &mut crate::typ::PinnedNodeMap<u64>) -> u64 {
         crate::stack::ensure_sufficient(|| {
             if cap == 0 {
@@ -828,7 +833,7 @@ pub(crate) fn unfolds_past(t: &Type, cap: u32) -> bool {
         })
     }
     let mut memo = crate::typ::PinnedNodeMap::new();
-    size(t, cap as u64, &mut memo) > cap as u64
+    size(t, cap as u64, &mut memo)
 }
 
 /// State of one top-level resolve. Refs are interned once to dense indices

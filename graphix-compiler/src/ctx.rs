@@ -14,7 +14,6 @@ use crate::{
         place::RefPath,
     },
     profile, prune, reference, rt,
-    stack::ensure_sufficient,
     tracked::{TrackedMap, TrackedSet},
     typ::{AbstractId, Bound, FnType, Type, TypeDefId},
 };
@@ -437,19 +436,6 @@ pub(crate) fn same_param_types(a: &FnType, b: &FnType) -> bool {
         && a.throws.resolve_tvars() == b.throws.resolve_tvars()
 }
 
-/// How much type the parameters of `f` hold, unbounded where one is undecided.
-fn param_size(f: &FnType) -> usize {
-    fn size(t: &Type) -> usize {
-        let mut n = if let Type::TVar(_) = t { usize::MAX } else { 1 };
-        ensure_sufficient(|| {
-            t.for_each_child(&mut |c| n = n.saturating_add(size(c)));
-        });
-        n
-    }
-    let sizes = f.args.iter().map(|a| size(&a.typ.resolve_tvars()));
-    sizes.fold(0, usize::saturating_add)
-}
-
 impl CompileCtx {
     pub(crate) fn instance_node_type(&mut self, id: ExprId) -> Option<Type> {
         self.body.as_mut()?.types.as_mut()?.typ(id)
@@ -459,7 +445,7 @@ impl CompileCtx {
     /// or `DepthCap` once nested instantiations of `source` reach
     /// [`MAX_REENTRY_DEPTH`] or [`MAX_REENTRY_BUDGET`]. Each level of a written
     /// nest enters a function of its own, so unless the call `recurs` only the
-    /// frames past the last such entry count. Parameters that shrink end alone.
+    /// frames past the last such entry count.
     pub(crate) fn resolving(
         &self,
         def: LambdaId,
@@ -472,7 +458,6 @@ impl CompileCtx {
         let mut depth = 0usize;
         let mut prod = 1usize;
         let mut outermost_prod = 1usize;
-        let mut innermost = None;
         let mut over_since_first = None;
         let mut over = false;
         for f in stack.iter() {
@@ -484,7 +469,6 @@ impl CompileCtx {
             }
             prod = prod.saturating_mul(f.fanout);
             if f.source == source {
-                innermost.get_or_insert(&f.r.ftype);
                 depth += 1;
                 let second_outermost_prod = mem::replace(&mut outermost_prod, prod);
                 over = depth >= MAX_REENTRY_DEPTH
@@ -494,10 +478,7 @@ impl CompileCtx {
                 over_since_first.get_or_insert(over);
             }
         }
-        let shrinks = || {
-            site_ftype.zip(innermost).is_some_and(|(s, f)| param_size(s) < param_size(f))
-        };
-        if over && !shrinks() && (over_since_first == Some(true) || recurs()) {
+        if over && (over_since_first == Some(true) || recurs()) {
             ResolvingMatch::DepthCap
         } else {
             ResolvingMatch::None
@@ -2666,7 +2647,7 @@ fn type_may_hold_fn(env: &Env, t: &Type) -> bool {
         (res, cyc)
     }
     fn go(env: &Env, t: &Type, seen: &mut Seen) -> (bool, bool) {
-        ensure_sufficient(|| match t {
+        crate::stack::ensure_sufficient(|| match t {
             Type::Bottom
             | Type::Primitive(_)
             | Type::Bound(
