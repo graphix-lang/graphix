@@ -836,6 +836,25 @@ pub fn method_typing(sig: &Type, target: &Type) -> Type {
 // random programs of nested helper calls. probe:
 // design/review-2026-12-26/repro/fix27-a-03-slow-check-of-called-helper.gx (fix27-a-03)
 
+/// The members of `t`, a union or the name of one, where one is an open cell.
+fn open_union(env: &Env, t: &Type) -> Result<Option<TypSlice<Type>>> {
+    let ms = match t {
+        Type::Set(ms) => ms.clone(),
+        Type::Ref(tr)
+            if !tr.params.is_empty()
+                && t.has_unbound()
+                && env.trait_of_ref(tr).is_none() =>
+        {
+            match &shallow(&t.lookup_ref(env)?) {
+                Type::Set(ms) => ms.clone(),
+                _ => return Ok(None),
+            }
+        }
+        _ => return Ok(None),
+    };
+    Ok(ms.iter().any(|m| open(&shallow(m)).is_some()).then_some(ms))
+}
+
 /// Join multiple settled flow types, collapsing structurally identical members.
 pub(super) fn join_flows(env: &Env, many: &[Type]) -> Result<Type> {
     let mut members: SmallVec<[Type; 4]> = SmallVec::new();
@@ -1848,9 +1867,8 @@ impl SubMode for Solving {
             self.track_open_non_generic(b);
             return Ok(Some(()));
         }
-        if let Type::Set(ms) = a
-            && let Some(vb) = open(b)
-            && ms.iter().any(|m| open(&shallow(m)).is_some())
+        if let Some(vb) = open(b)
+            && let Some(ms) = open_union(env, a)?
         {
             for m in ms.iter() {
                 if !open(&shallow(m)).is_some_and(|w| w.same_cell(vb)) {
@@ -1894,7 +1912,7 @@ impl SubMode for Solving {
             return Ok(Some(()));
         }
         // What no decided member of `b` takes goes to its single open member as one type.
-        // CR claude for claude: [bug/medium] A member of the left union that is an open
+        // XCR claude for claude: [bug/medium] A member of the left union that is an open
         // cell goes whole to the open member of the right one, with whatever it holds.
         // `array::find` over an `Array<[i64, null]>` returns `[c, null]` with `c`
         // holding `[i64, null]`, so passing it to `['a, null]` makes `'a` `[i64,
@@ -1912,6 +1930,25 @@ impl SubMode for Solving {
         // pin the `find` program. Probe:
         // design/review-2026-12-26/repro/t-bounds-relate-union-cell-member.gx.
         // (t-bounds-relate-02)
+        // 2026-12-28 claude: Closed with fix27-g-05 by the same rule: the probe,
+        // list::head over a nullable list, opt::map with an arithmetic callback and a
+        // value passed to ['a, Error<'e>] are accepted and answer right, bound by a let
+        // or passed at once. Test:
+        // lang::cr_bounds_fix::null_of_a_value_in_a_nullable_result_stays_out_of_the_variable,
+        // refused with open_union taking no names. The rule this text proposes, an open
+        // cell among the left members related to the whole right union, was not built:
+        // judge whether a shape is left, then delete this.
+        let named;
+        let b = match (a, b) {
+            (Type::Set(_), Type::Ref(_)) => match open_union(env, b)? {
+                Some(ms) => {
+                    named = Type::Set(ms);
+                    &named
+                }
+                None => b,
+            },
+            _ => b,
+        };
         if let (Type::Set(xs), Type::Set(ys)) = (a, b) {
             if ys.iter().filter(|m| open(&shallow(m)).is_some()).count() == 1 {
                 let ys: SmallVec<[Type; 4]> = ys.iter().map(shallow).collect();

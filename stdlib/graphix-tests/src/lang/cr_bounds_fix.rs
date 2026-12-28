@@ -1127,3 +1127,84 @@ run!(
     refused("i64 does not contain string");
     FuseExpect::None
 );
+
+// A union that a call gives, written out or by a name, is each of its members
+// flowing on: a write through the reference in it reaches the reference's target.
+run!(
+    write_through_a_reference_a_callback_handed_back_reaches_its_target,
+    r#"{
+        type Maybe<'a> = [null, 'a];
+        let named = |x: ['a, null], f: fn('a) -> 'b| -> Maybe<'b> select x { null => null, v => f(v) };
+        let map = |ev| {
+            let mut st = `Menu;
+            st <- ev ~ `Edit;
+            let view = select st { `Menu => 1, `Edti => 2, _ => 3 };
+            let r = opt::map(1, |x| &mut st)$;
+            *r <- ev ~ `Edti;
+            (st, array::group(view, |n, _| n == 3))
+        };
+        let flat_map = |ev| {
+            let mut st = `Menu;
+            st <- ev ~ `Edit;
+            let view = select st { `Menu => 1, `Edti => 2, _ => 3 };
+            let r = opt::flat_map(1, |x| &mut st)$;
+            *r <- ev ~ `Edti;
+            (st, array::group(view, |n, _| n == 3))
+        };
+        let find_map = |ev| {
+            let mut st = `Menu;
+            st <- ev ~ `Edit;
+            let view = select st { `Menu => 1, `Edti => 2, _ => 3 };
+            let r = array::find_map([1], |x| &mut st)$;
+            *r <- ev ~ `Edti;
+            (st, array::group(view, |n, _| n == 3))
+        };
+        let by_name = |ev| {
+            let mut st = `Menu;
+            st <- ev ~ `Edit;
+            let view = select st { `Menu => 1, `Edti => 2, _ => 3 };
+            let r = named(1, |x| &mut st)$;
+            *r <- ev ~ `Edti;
+            (st, array::group(view, |n, _| n == 3))
+        };
+        (map(1), flat_map(1), find_map(1), by_name(1))
+    }"#,
+    prints(
+        r#"[["Edti", [i64:1, i64:3, i64:2]], ["Edti", [i64:1, i64:3, i64:2]], ["Edti", [i64:1, i64:3, i64:2]], ["Edti", [i64:1, i64:3, i64:2]]]"#
+    )
+);
+
+run!(
+    target_of_a_reference_a_callback_handed_back_has_what_is_written_refused,
+    r#"{
+        let f = |ev| {
+            let mut st = `Menu;
+            let r = array::find_map([1], |x| &mut st)$;
+            *r <- ev ~ `Edti;
+            st
+        };
+        select f(1) { `Menu => 1 }
+    }"#,
+    refused("nothing matches `Edti");
+    FuseExpect::None
+);
+
+// A nullable value in a nullable result gives its null to the null of the
+// parameter it is passed to, and only the rest to the variable.
+run!(
+    null_of_a_value_in_a_nullable_result_stays_out_of_the_variable,
+    r#"{
+        let unerr = |x: ['a, Error<'e>], y: 'a| -> 'a select x { error as _ => y, v => v };
+        let kept = |x: 'a, k: bool| -> ['a, Error<`E>] select k { true => x, false => error(`E) };
+        let xs: Array<[i64, null]> = [1, null, 3];
+        let l: List<[i64, null]> = [<2, null>];
+        let e: [i64, Error<`E>] = 4;
+        let a: i64 = opt::or_default(array::find(xs, |x| x == 3), 0);
+        let b: i64 = opt::or_default(list::head(l), 0);
+        let found = array::find(xs, |x| x == null);
+        let c: i64 = opt::or_default(found, 7);
+        let d: i64 = unerr(kept(e, true), 0);
+        (a, b, c, d)
+    }"#,
+    prints("[i64:3, i64:2, i64:7, i64:4]")
+);
