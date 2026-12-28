@@ -277,6 +277,18 @@ impl<'a> LocalScope<'a> {
         !key.starts_with('/') && t.methods.iter().any(|m| m.name.as_str() == key)
     }
 
+    // CR claude for claude: [bug/medium] This follows a glob's path by a rule of its own,
+    // not the compiler's, so a lambda in an `on` or `seq` block keeps the redirect of an
+    // outer `v` that a glob of its own list shadows, and reads the outer binding. In `{
+    // use a::a; use a::*; v }` the alias `a` is expanded up to 8 times, to
+    // `a::a::a::..`, where the path of a `use` never goes through that `use` itself. In
+    // `{ use c::*; use b::*; v }`, where `c` declares a `b`, the path `b` is looked up
+    // outside the lambda alone, and never through `c::*`. The same lambda outside the
+    // block reads the inner `v`; the check and the run agree, so nothing reports it.
+    // Install the list's `use`s in a scratch env with the compiler's own routines, as
+    // `EnvFreeRefs` (graphix-compiler/src/node/writes.rs) does, and ask that. See also
+    // (x-scoping-06), (x-scoping-07). probe:
+    // design/review-2026-12-26/repro/fix27-f-02-on-seq-lambda-use-path.sh (fix27-f-02)
     fn glob_binds(&self, prefix: &[&str], key: &str) -> bool {
         if let Some(m) = self.find_local_mod(prefix) {
             return self.module_binds(m, key);

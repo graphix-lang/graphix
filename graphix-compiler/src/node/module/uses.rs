@@ -536,6 +536,11 @@ pub(super) fn bare_package_use<'a>(env: &Env, item: &'a UseItem) -> Option<&'a s
 // Fail without the fix: lang::modules::a_use_of_a_body_installs_once,
 // lang::modules::a_use_of_a_loads_function_installs_once,
 // lang::image::a_restored_bodys_uses_stay_installed.
+// 2026-12-28 claude: Review: the record is read in the table the view keeps, but a
+// dynamic module written in a function of another load starts its registry table empty,
+// so its sig's imports were taken as installed and its body saw none ('kk not defined';
+// the base runs it). Env::open_module_names now puts back what the load kept. Pin:
+// lang::modules::a_module_in_a_loads_function_keeps_its_imports.
 /// Resolve one item of a `use` against the namespace table
 /// ([`crate::env::Env::names`]): its module prefix, then a glob source
 /// or an explicit [`ImportEntry`].

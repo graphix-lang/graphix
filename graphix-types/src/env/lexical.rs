@@ -560,6 +560,15 @@ impl LoadToken {
         own.state.read().names.as_ref()?.get(level).cloned()
     }
 
+    /// The tables at `scope` or any descendant that a view of this load
+    /// reads in place of the registry's.
+    fn names_under(&self, scope: &ModPath) -> Option<Map<ModPath, ScopeNames>> {
+        let own = self.chain().find(|b| scope_is_under(scope, &b.scope))?;
+        let st = own.state.read();
+        let under = |s: &ModPath, _: &ScopeNames| scope_is_under(s, scope);
+        Some(retain(st.names.as_ref()?, under))
+    }
+
     /// The id `id` of the abstract type `name` declared at `scope` takes
     /// in this view: the key of the innermost load around `scope` whose
     /// interface does not declare it (with `true`), else `(id, false)`.
@@ -1336,6 +1345,18 @@ impl Env {
             }
         }
         self.names.retain(|s, _| !scope_is_under(s, scope));
+    }
+
+    /// Begin a dynamic module's statement at `scope`: the registry holds
+    /// under it what this view keeps there, as when the statement was
+    /// checked, or nothing.
+    pub fn open_module_names(&mut self, scope: &ModPath) {
+        let own = self.lexical.input.clone();
+        self.clear_names_under(scope, own.as_ref());
+        let kept = self.lexical.load.own.as_ref().and_then(|b| b.names_under(scope));
+        if let Some(kept) = kept {
+            self.restore_names(&kept)
+        }
     }
 
     /// Every import table at `scope` or any descendant, and one at

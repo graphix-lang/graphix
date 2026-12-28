@@ -4148,6 +4148,40 @@ run!(
     ; FuseExpect::None
 );
 
+// A dynamic module written in a function of another's load is compiled
+// again at each call, and its body sees what its sig imports each time.
+run!(
+    a_module_in_a_loads_function_keeps_its_imports,
+    prints("[i64:6, i64:7, i64:16]"),
+    "/test.gx" => r##"
+        let k = 5;
+        let st = mod d dynamic {
+            sig {
+                use core;
+                use super::k;
+                val g: fn(p: i64) -> i64;
+                val h: fn(p: i64) -> i64
+            };
+            source r#"
+                let kk = k;
+                let g = |p: i64| -> i64 {
+                    let st = mod e dynamic {
+                        sig { use core; use super::kk; val v: i64 };
+                        source "let v = max(kk, 1)"
+                    };
+                    select st { error as e => never(dbg(e)), null as _ => e::v + p }
+                };
+                let h = |p: i64| -> i64 g(p) + 1
+            "#
+        };
+        let result = select st {
+            error as e => never(dbg(e)),
+            null as _ => [d::g(1), d::g(2), d::h(10)]
+        }
+    "##
+    ; FuseExpect::None
+);
+
 /// A module in a select arm that sleeps for ep 5 to 8, while a binding of
 /// the module is written through the `&mut` the arm hands out (`REF`), at
 /// ep 6 and 7. The writes stand and the wake (ep 9) fires nothing: the

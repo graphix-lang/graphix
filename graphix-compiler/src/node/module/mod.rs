@@ -348,8 +348,7 @@ impl Module {
         // the source expression compiles in the enclosing scope; only
         // the loaded text compiles under the module's own scope
         let source = compile(ctx, flags, (*source).clone(), enclosing, top_id)?;
-        let own = ctx.env.lexical.input.clone();
-        ctx.env.clear_names_under(&scope.lexical, own.as_ref());
+        ctx.env.open_module_names(&scope.lexical);
         ctx.env.declare_module_site(&scope.lexical, &spec.ori, spec.pos);
         let outside = ctx.env.clone();
         let sig_decls =

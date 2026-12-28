@@ -690,8 +690,12 @@ for. Each finds the statement recorded in the table its view reads
 (`Env::use_installed`) and installs nothing: resolved again, its path could go
 through what a later `use` of the list brought (`{ use sub::*; use m::*; v }`,
 where `m` has a `sub` of its own), and the instance would read another binding
-than the check did. Pins: `lang::modules::{a_use_of_a_body_installs_once,
-a_use_of_a_loads_function_installs_once}`,
+than the check did. A dynamic module's statement starts its table again
+(`Env::open_module_names`): in a function of another load the registry holds
+none, and takes back the one that load kept, which its interface's `use`s find
+filled. Pins: `lang::modules::{a_use_of_a_body_installs_once,
+a_use_of_a_loads_function_installs_once,
+a_module_in_a_loads_function_keeps_its_imports}`,
 `lang::image::a_restored_bodys_uses_stay_installed`.
 
 **A table goes with its input.** A scope that crosses a body (a `#`
