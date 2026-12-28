@@ -2163,32 +2163,6 @@ impl Impl {
             )?;
         }
         let bscope = scope.append_place("impl", &spec, None);
-        // XCR claude for claude: [bug/medium] The trait's dispatchers are imported into
-        // the impl's scope and the impl's methods are then bound there under their own
-        // names, so a bare `size(x)` in a method is the dispatcher if `size` is written
-        // later and this impl's own method if it is written earlier. Swapping two
-        // methods changes an answer (1 against 100 when `x` is another impl's type) or
-        // turns a valid program into a type mismatch: `impl<'a: Show> Show for
-        // Array<'a>` whose `debug` calls `show` on its elements is refused when `show`
-        // comes first. A trait's default bodies always dispatch, because
-        // `Trait::compile_defaults_block` binds them as `#name` (pin
-        // `default_calls_its_sibling_through_dispatch`). Bind the impl's methods the
-        // same way, keeping a `let rec` method's own name for its own body, and pin
-        // both orders. A runtime-only method (`Cast`'s two, `Eq::hash`) called bare by
-        // a sibling is accepted today only when it is written first, and refused as
-        // "never by a program" when it is written later: decide that case too, since
-        // binding as `#name` refuses it in both orders. probe:
-        // design/review-2026-12-26/repro/c-traits-impl-bare-sibling-order.sh
-        // (c-traits-02)
-        // 2026-12-28 claude: A method block binds its names at its end
-        // (compile_block_children), so a bare method name in a method or default is the
-        // dispatcher in either order, and a let rec's own name is itself in its body.
-        // Defaults lose their '#' names. A runtime method is refused bare in both
-        // orders, the message naming the remedy. Writing or &mut-borrowing a method's
-        // name is still refused (dispatchers carry Binder::ImplMethod). Tests that fail
-        // without it: lang::traits::impl_method_calls_its_sibling_through_dispatch,
-        // generic_impl_method_calls_its_sibling_on_its_elements,
-        // impl_method_runtime_sibling_{above,below}_is_not_called_by_a_program.
         ctx.env.import_glob(&bscope.lexical, Glob::Module(trait_def.path.clone()));
         let head_vars: LPooled<Vec<ArcStr>> =
             params.iter().map(|sr| sr.name().clone()).collect();
