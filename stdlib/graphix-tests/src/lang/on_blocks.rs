@@ -1332,6 +1332,47 @@ run!(
     )
 );
 
+// Waking an arm between two events reads nothing anew and is no call: a place
+// whose key moved during the sleep keeps the event's value, and a closure called
+// with no argument writes at the events alone.
+run!(
+    on_param_deref_rides_a_wake_between_events,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 30 => n + 1, _ => never() };
+    let k = select step { 3 => 1, 13 => 2, _ => never() };
+    let mut show = true;
+    show <- select step { 5 => false, 9 => true, 15 => false, 19 => true, _ => never() };
+    let mut sel = 0;
+    sel <- select step { 7 => 1, 17 => 2, _ => never() };
+    let rows = [10, 20, 30];
+    let place = &rows[sel];
+    let direct = select show { true => on k { *place }, false => 0 };
+    let call = select show {
+        true => on k { let read = |p: &i64| *p; read(place) },
+        false => 0
+    };
+    let map = on k {
+        select live(show) { true => array::map([place], |p| *p)[0]$, false => 0 }
+    };
+    let mut n = 0;
+    on k {
+        let mk = |p: &mut i64| || { *p <- *p + 1; null };
+        select live(show) { true => { let bump = mk(&mut n); bump() }, false => null }
+    };
+    let at = |s: i64| s ~! (direct, call, map, n);
+    let mut out = [];
+    out <- select step {
+        s@ 4 | s@ 11 | s@ 14 | s@ 21 => array::push(out, at(s)),
+        _ => never()
+    };
+    select step { 30 => out, _ => never() }
+}"#,
+    prints(
+        "[[i64:10, i64:10, i64:10, i64:1], [i64:10, i64:10, i64:10, i64:1], [i64:20, i64:20, i64:20, i64:2], [i64:20, i64:20, i64:20, i64:2]]"
+    )
+);
+
 // All callee spellings (`array::map`, `Collection::map`, annotated fn,
 // unannotated fn, labeled callback, struct field) clock `|r| *r` identically.
 run!(

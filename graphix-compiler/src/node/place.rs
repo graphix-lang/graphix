@@ -1441,6 +1441,17 @@ impl Deref {
     // over the rows that stand, as |_| cell in the same place does. Left to
     // (rev1228-03): in rev1228-01-on-arm-stale.gx the call still gives 20 at cycle 8,
     // since the arm was first taken after the event.
+    // 2026-12-27 claude: Reviewed. The two clocks hold: 34 shapes of a deref over 8
+    // references in 20 constructs, and 10 shapes of a write over 7 in 9, give what
+    // the deref written directly gives at every event, in both engines, forked,
+    // pruned and from a warm image. The differences left are not this CR's: a
+    // function value in a seq's step answers a cycle later, as on the base, and a
+    // wake that missed an event is (rev1228-03). Two neighbours were wrong and are
+    // fixed in the commit of this note, pinned by
+    // lang::on_blocks::on_param_deref_rides_a_wake_between_events: a place whose
+    // key moved while an arm slept was read anew at the wake (right on 02006be5a),
+    // and a closure called with no argument counted its wake as a call, so `|| *p
+    // <- *p + 1` wrote at the wake.
     fn update_on_clock(
         &mut self,
         ctx: &mut ExecCtx<'_>,
@@ -1496,7 +1507,11 @@ impl Deref {
         }
         let (id, path) = ref_target(ctx, cell);
         let path = path.clone();
+        let between = !trigger && !clock_missed;
         let moved = match &mut self.addr {
+            // the same reference between two reads: a place whose key moved
+            // while the arm slept is read at the next clock
+            Some(a) if between && a.cell == cell => Moved::No,
             Some(a) if a.id == id && a.path == path => {
                 a.cell = cell;
                 Moved::No
@@ -1515,7 +1530,7 @@ impl Deref {
                 moved
             }
         };
-        if !trigger && moved == Moved::No && !clock_missed {
+        if between && moved == Moved::No {
             if !addr.moved() {
                 return self.resident.ride();
             }

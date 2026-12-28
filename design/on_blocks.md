@@ -240,25 +240,27 @@ through a sampled reference is a second sample, `let #ond_r = #onk ~!
 *#ons_r`, shared the same way; a read through a reference the block
 makes is sampled where it stands.
 
-For lambdas written in the block, `on::desugar` marks the lowered block
-with an internal `#on-block` attribute and marks lambda derefs in place:
+For lambdas written in the block, `on::desugar` marks the lowered block with
+an internal `#on-block` attribute and marks lambda derefs in place:
 parameter-dependent derefs receive `#on-deref`, and parameter-independent
 local-alias derefs receive `#on-event-deref`. A block that makes a call,
-which may run such a lambda, has one latched event pulse, `let #onh =
-#onk ~! null` marked `#on-clock`. At compile time, `#on-block` pushes an
-`OnScope` onto `Scope::dynamic` (carrying `#onh`'s binding when present);
-the block's event, marked `#on-trigger`, is compiled outside it, and a
-nested seq's machine pushes one with no pulse. Each lambda instance whose definition's `OnScope` is active at its call site receives
-a per-instance call-clock binding (`on_call`, stamped in the store and
-forwarded from any enclosing `on`-latched lambda's `on_call` across
-nested lambdas and non-`on` helpers) for `#on-deref` nodes, which take
-the pulse of the innermost `OnScope` at the call as well, and its
-defining `OnScope`'s pulse (`on_event`) for `#on-event-deref` nodes,
-while instances called outside that `OnScope` compile as ordinary live
-`Deref` nodes. Clocked `Deref` nodes record their last sample cycle so
-waking a sleeping arm re-reads only when a clock fired while asleep or
-the target changed. `graphix --expand` prints the lowered block (hiding
-internal `#`-prefixed attributes).
+which may run such a lambda, has one latched event pulse, `let #onh = #onk ~!
+null` marked `#on-clock`. At compile time, `#on-block` pushes an `OnScope`
+onto `Scope::dynamic` (carrying `#onh`'s binding when present); the block's
+event, marked `#on-trigger`, is compiled outside it, and a nested seq's
+machine pushes one with no pulse. Each lambda instance whose definition's
+`OnScope` is active at its call site receives a per-instance call-clock
+binding (`on_call`, stamped in the store and forwarded from any enclosing
+`on`-latched lambda's `on_call` across nested lambdas and non-`on` helpers)
+for `#on-deref` nodes, which take the pulse of the innermost `OnScope` at the
+call as well, and its defining `OnScope`'s pulse (`on_event`) for
+`#on-event-deref` nodes, while instances called outside that `OnScope`
+compile as ordinary live `Deref` nodes. Clocked `Deref` nodes record their
+last sample cycle so waking a sleeping arm re-reads only when a clock fired
+while it slept or it holds another reference (a place whose key moved is the
+same one), and a wake is no call: a closure called with no argument acts at
+the events. `graphix --expand` prints the lowered block (hiding internal
+`#`-prefixed attributes).
 
 ## Why each read alone
 

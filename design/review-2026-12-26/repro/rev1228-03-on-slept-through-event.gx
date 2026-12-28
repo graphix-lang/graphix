@@ -1,0 +1,19 @@
+// title: in an `on` block, a call in an arm that slept through an event reads the target as it is at the wake, not at that event
+// command: graphix --no-cache rev1228-03-on-slept-through-event.gx     (same with --no-fusion)
+// `k` fires at 3 and 9; `v` is 10, 20 from 6 and 30 from 12; `show` is true until 7 and again from 15.
+// expected (design/on_blocks.md rule 1: "the value the last event took"): 10 at 3, 20 at 16 on every line, as `direct`
+// observed with (rev1228-01) fixed: call, map and local give 30 at 16.  On eaf5f7108 they give 10, the value of the event before
+let mut step = 0;
+step <- select step { n if n < 20 => n + 1, _ => never() };
+let mut v = 10;
+v <- select step { 5 => 20, 11 => 30, _ => never() };
+let k = select step { 3 => 1, 9 => 2, _ => never() };
+let mut show = true;
+show <- select step { 6 => false, 15 => true, _ => never() };
+let r = &v;
+let p = |n: string, v: Any| println(v ~ "[n]: [v] at [step]");
+p("direct", on k { select live(show) { true => *r, false => 0 } });
+p("call  ", on k { let read = |p: &i64| *p; select live(show) { true => read(r), false => 0 } });
+p("map   ", on k { select live(show) { true => array::map([r], |p| *p), false => [0] } });
+p("local ", on k { let read = |x: i64| { let q = &v; *q + x }; select live(show) { true => read(0), false => 0 } });
+sys::exit(select step { 20 => 0, _ => never() })

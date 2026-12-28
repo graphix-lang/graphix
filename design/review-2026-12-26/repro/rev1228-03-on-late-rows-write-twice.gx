@@ -1,0 +1,17 @@
+// title: in an `on` block, `|r| *r <- *r + 1` over rows that arrive after the event writes twice for one event
+// command: graphix --no-cache rev1228-03-on-late-rows-write-twice.gx     (same with --no-fusion)
+// `open` fires at 5 and 20; the rows it fetches arrive two cycles later.
+// observed with (rev1228-01) fixed: param is 1 at 8, 2 at 21 (the event, over the rows that stand) and 3 at 23 (the new rows).
+//   On eaf5f7108: 1 at 8, 2 at 23.  On 02006be5a: 1 at 21 only.
+let mut step = 0;
+step <- select step { n if n < 30 => n + 1, _ => never() };
+let open = select step { 5 => 1, 20 => 2, _ => never() };
+let mut n = 0; let mut c = 0; let mut d = 0;
+let fetch = |x: i64| -> Array<&mut i64> { let mut a = never(); let mut b = never(); a <- x; b <- a; select b { _ => [&mut n] } };
+let fetchi = |x: i64| -> Array<i64> { let mut a = never(); let mut b = never(); a <- x; b <- a; b ~ [0] };
+on open { array::map(fetch(open), |r| { *r <- *r + 1; null }) };
+on open { array::map(fetchi(open), |_| { c <- c + 1; null }) };
+on open { array::map(fetchi(open), |i| { d <- i ~ d + 1; null }) };
+let p = |n: string, v: Any| println(v ~ "[n]: [v] at [step]");
+p("param", n); p("captured", c); p("sampled on row", d);
+sys::exit(select step { 30 => 0, _ => never() })

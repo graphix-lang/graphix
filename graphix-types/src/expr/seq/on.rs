@@ -441,6 +441,15 @@ fn through(e: &Expr, derefs: &mut Derefs) -> Expr {
         // the late value for a callee that calls the callback on events of its own,
         // pinned by log_l in rev1227_32_on_callback_kept_later_and_nested_on (120,
         // 230).
+        // 2026-12-27 claude: Two more cases for this rule, both as (rev1228-01) leaves
+        // them. An arm that slept through an event reads the target as it is at the
+        // wake: rev1228-03-on-slept-through-event.gx gives 30 where `*r` written there
+        // gives 20 (eaf5f7108 gave 10, the event before). And a callback that writes
+        // through a row, `|r| *r <- *r + 1` over rows that arrive after the event,
+        // writes twice for one event: once at the event over the rows that stand, once
+        // when the new ones come: rev1228-03-on-late-rows-write-twice.gx, both under
+        // design/review-2026-12-26/repro/. If a late row reads the event's value and is
+        // no event, the second write goes.
         ExprKind::Deref(x) => {
             let inner = through(x, derefs);
             // CR claude for claude: [bug/medium] Only a deref of a sampled cell or a
