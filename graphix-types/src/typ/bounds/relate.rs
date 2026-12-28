@@ -805,6 +805,17 @@ pub fn method_typing(sig: &Type, target: &Type) -> Type {
     at(sig, target).unwrap_or_else(|| sig.clone())
 }
 
+// CR claude for claude: [perf/medium] Four short helpers and one call take 210 G
+// instructions (36 s) to check in a near-release build, and more to build: `let g = |x|
+// f2(f2(x))`, where f2 calls a selecting helper three times. With `f1(f1(f2(x)))` for
+// the body it is 2.6 G in a debug build, `f1(f2(x))` 1.6 G, and without the call 0.3 s.
+// 97% of the time is in `Type::contains` under `join_flows`, called from
+// `Solving::settled_in` as the call's cells are fixed. The same on 02006be5a; b30e3195f
+// takes over 60 s. Not looked for: whether the union joined there doubles with each
+// call, or the comparisons repeat over types that share their parts. About 1 of 6,000
+// random programs of nested helper calls. probe:
+// design/review-2026-12-26/repro/fix27-a-03-slow-check-of-called-helper.gx (fix27-a-03)
+
 /// Join multiple settled flow types, collapsing structurally identical members.
 pub(super) fn join_flows(env: &Env, many: &[Type]) -> Result<Type> {
     let mut members: SmallVec<[Type; 4]> = SmallVec::new();

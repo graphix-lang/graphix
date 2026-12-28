@@ -1,0 +1,12 @@
+// Four short helpers and one call that take the check half a minute.
+// check: graphix --no-cache --check fix27-a-03-slow-check-of-called-helper.gx
+// expected: accepted at once, as `f1(f1(f2(x)))` for g's body is
+// observed: 210 G instructions, 36 s, on eaf5f7108 and 02006be5a (quick builds); over 60 s on b30e3195f.
+//   A run, which builds too, was still going at 60 s on lane a of the round of 2026-12-27 (debug build).
+let f0 = |x, y| select (x, y) { ({f: a}, _) => select a { (b, _) => y, `N => x, w => w }, w => w };
+let f1 = |x| select x { `A(`A(a)) => a, [b] => f0(2, x), w => w };
+let f2 = |x| f1(f1({ let t = f1(x); f0(t, t) }));
+let g = |x| f2(f2(x));
+let r = g(`A(`A("z")));
+println("[r]");
+sys::exit(sys::time::after_idle(duration:100.ms, 0))
