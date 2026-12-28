@@ -7,8 +7,8 @@ use crate::{
     Apply, ApplyView, BindId, BindMode, CFlag, CompileCtx, FnArgIdentity, LambdaId, Node,
     NodeView, ResolvingLambda, Scope, TypArc, TypSlice, analysis, bailat, dbgenv,
     effects::RecursionKind,
-    env::TraitMethodRef,
-    expr::{At, Expr, ExprId},
+    env::{TraitMethodRef, scope_is_under},
+    expr::{At, Expr, ExprId, ModPath},
     fusion,
     node::{
         NOP, Nop,
@@ -320,19 +320,36 @@ fn arg_ref(ctx: &mut CompileCtx, top_id: ExprId, arg: &Arg, typ: &Type) -> Node 
     Ref::new(ctx, arg.id, typ, top_id, spec)
 }
 
-/// The walk of [`CallSite::reaches`].
-struct Reach<'a, H> {
+/// What a [`Reach`] does with a binding it meets.
+enum Step {
+    Found,
+    Into,
+    Past,
+}
+
+/// A walk of the bindings a call reads, itself or through the definitions
+/// they are bound to and, with `traits`, through each implementation of a
+/// trait method. `step` judges a binding by the scope of the text that reads
+/// it and the definition it is bound to.
+struct Reach<'a, F> {
     ctx: &'a CompileCtx,
     traits: bool,
-    hit: H,
+    step: F,
     seen: LPooled<IntSet<LambdaId>>,
     found: bool,
 }
 
-impl<H: Fn(BindId, Option<&LambdaDef>) -> bool> Reach<'_, H> {
-    fn node(&mut self, node: &Node) {
+impl<'a, F> Reach<'a, F>
+where
+    F: FnMut(&ModPath, BindId, Option<&'a LambdaDef>) -> Step,
+{
+    fn new(ctx: &'a CompileCtx, traits: bool, step: F) -> Self {
+        Self { ctx, traits, step, seen: LPooled::take(), found: false }
+    }
+
+    fn node(&mut self, from: &ModPath, node: &Node) {
         fusion::for_each_node(node, &mut |n| match n.view() {
-            NodeView::Ref(r) => self.bind(r.id),
+            NodeView::Ref(r) => self.bind(from, r.id),
             NodeView::Lambda(l) => {
                 if let Some(d) = l.def_value().downcast_ref::<LambdaDef>() {
                     self.def(d)
@@ -342,34 +359,49 @@ impl<H: Fn(BindId, Option<&LambdaDef>) -> bool> Reach<'_, H> {
         })
     }
 
-    fn bind(&mut self, id: BindId) {
-        let ctx = self.ctx;
-        let def = ctx.lambda_of(id);
-        self.found = self.found || (self.hit)(id, def);
-        if self.found || ctx.var_written(id) {
+    fn bind(&mut self, from: &ModPath, id: BindId) {
+        if self.found {
             return;
         }
-        if let Some(def) = def {
-            return self.def(def);
-        }
-        if self.traits
-            && let Some(tm) = ctx.env.trait_methods.get(&id)
-            && let Some(of) = ctx.env.trait_def(tm.trait_id)
-        {
-            let name = of.methods[tm.index].name.as_str();
-            for im in ctx.env.impls_of(tm.trait_id).iter().flat_map(|l| l.iter()) {
-                if let Some(id) = im.methods.get(name) {
-                    self.bind(*id)
-                }
-            }
+        let ctx = self.ctx;
+        let def = ctx.lambda_of(id);
+        match (self.step)(from, id, def) {
+            Step::Found => self.found = true,
+            Step::Past => (),
+            Step::Into if ctx.var_written(id) => (),
+            Step::Into => match def {
+                Some(def) => self.def(def),
+                None if self.traits => ctx.each_method(id, |id| self.bind(from, id)),
+                None => (),
+            },
         }
     }
 
     fn def(&mut self, def: &LambdaDef) {
         if !self.found && self.seen.insert(def.id) {
-            ensure_sufficient(|| def.captured_ids(&mut |id| self.bind(id)))
+            let from = def.body_scope();
+            let from = from.as_ref().unwrap_or(&def.scope.lexical);
+            ensure_sufficient(|| def.captured_ids(&mut |id| self.bind(from, id)))
         }
     }
+}
+
+/// Whether text in the scope `from` is part of the body of `def`.
+fn within(from: &ModPath, def: &LambdaDef) -> bool {
+    def.body_scope().is_some_and(|body| scope_is_under(from, &body))
+}
+
+/// Whether `def` leads back to itself through a definition written outside
+/// it: another method of a trait, or the function around it.
+fn in_outer_cycle(ctx: &CompileCtx, def: &LambdaDef) -> bool {
+    let mut reach = Reach::new(ctx, true, |from, _, d| match d {
+        Some(d) if d.source != def.source => Step::Into,
+        Some(_) if within(from, def) => Step::Past,
+        Some(_) => Step::Found,
+        None => Step::Into,
+    });
+    reach.def(def);
+    reach.found
 }
 
 impl CallSite {
@@ -887,50 +919,74 @@ impl CallSite {
     /// `resolving_lambdas`), so leaving it unbound until fusion or first
     /// dispatch produces the same static resolution if fusion later needs it.
     fn can_defer_collection(&self, ctx: &CompileCtx) -> bool {
-        !self.reaches(ctx, false, |id, def| {
-            ctx.fn_param_args.contains_key(&id)
+        !self.reaches(Reach::new(ctx, false, |_, id, def| {
+            let transient = ctx.fn_param_args.contains_key(&id)
                 || def.is_some_and(|d| {
                     ctx.is_resolving_def(d.id)
                         || *d.recursion.lock() != RecursionKind::NotRecursive
-                })
-        })
+                });
+            if transient { Step::Found } else { Step::Into }
+        }))
     }
 
-    /// Whether this call leads back into a recursion it was reached from: a
-    /// definition being resolved that names itself, or calls a trait method
-    /// (whose implementations may name each other).
+    /// Whether this call leads back into a definition being resolved, and so
+    /// into itself: by a name written in that definition's own body, through a
+    /// function parameter bound to it, or by a cycle of definitions. Any other
+    /// name is a nest's, and each level of a nest uses one up.
     fn recurs(&self, ctx: &CompileCtx) -> bool {
-        let mut recursions: LPooled<IntSet<ExprId>> = LPooled::take();
-        ctx.each_resolving_def(|def| {
-            def.captured_ids(&mut |id| {
-                if ctx.env.trait_methods.contains_key(&id)
-                    || ctx.lambda_of(id).is_some_and(|d| d.source == def.source)
+        let resolving = ctx.resolving_defs();
+        let mut outside: SmallVec<[&LambdaDef; 4]> = SmallVec::new();
+        let mut walked = 0;
+        let mut entered: Option<&LambdaDef> = None;
+        loop {
+            let mut reach = Reach::new(ctx, true, |from, id, def| {
+                let Some(def) = def else { return Step::Into };
+                if ctx.var_written(id) || entered.is_some_and(|e| e.source == def.source)
                 {
-                    recursions.insert(def.source);
+                    return Step::Past;
                 }
-            })
-        });
-        !recursions.is_empty()
-            && self.reaches(ctx, true, |_, def| {
-                def.is_some_and(|d| recursions.contains(&d.source))
-            })
+                if ctx.fn_param_args.contains_key(&id) {
+                    let again = resolving.iter().any(|d| d.id == def.id);
+                    return if again { Step::Found } else { Step::Into };
+                }
+                if !resolving.iter().any(|d| d.source == def.source) {
+                    return Step::Into;
+                }
+                if within(from, def) || in_outer_cycle(ctx, def) {
+                    return Step::Found;
+                }
+                if !outside.iter().any(|d| d.source == def.source) {
+                    outside.push(def)
+                }
+                Step::Past
+            });
+            let found = match entered {
+                None => self.reaches(reach),
+                Some(def) => {
+                    reach.def(def);
+                    reach.found
+                }
+            };
+            if found {
+                return true;
+            }
+            let Some(def) = outside.get(walked) else { return false };
+            entered = Some(*def);
+            walked += 1;
+        }
     }
 
-    /// Whether this call's function or arguments read a binding `hit` holds
-    /// of, with the definition it is bound to, themselves or through the
-    /// definitions they read; with `traits`, through each implementation of
-    /// a trait method they read too.
-    fn reaches(
-        &self,
-        ctx: &CompileCtx,
-        traits: bool,
-        hit: impl Fn(BindId, Option<&LambdaDef>) -> bool,
-    ) -> bool {
-        let mut reach = Reach { ctx, traits, hit, seen: LPooled::take(), found: false };
-        reach.node(&self.fnode);
+    /// Whether `reach` finds what it looks for from this call's function or
+    /// arguments.
+    fn reaches<'a, F>(&self, mut reach: Reach<'a, F>) -> bool
+    where
+        F: FnMut(&ModPath, BindId, Option<&'a LambdaDef>) -> Step,
+    {
+        let from = &self.scope.lexical;
+        reach.node(from, &self.fnode);
         for arg in self.args.values() {
             if let Some(n) = &arg.node {
-                reach.node(n);
+                reach.node(from, n);
             }
         }
         reach.found

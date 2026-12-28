@@ -1383,7 +1383,7 @@ modes!(rec_collection_callback_shrink_deletes_unreached_depths);
 // recurses in a collection's callback and hands down a closure over its own
 // function argument: no level's collection is built without end.
 async fn rec_collection_closure_arg_regrows(mode: Mode) -> Result<()> {
-    let cases: [(&str, &[i64]); 7] = [
+    let cases: [(&str, &[i64]); 11] = [
         (
             r#"{
                 let rec f = |n: i64, e: fn(x: i64) -> i64| -> i64 select n {
@@ -1485,6 +1485,66 @@ async fn rec_collection_closure_arg_regrows(mode: Mode) -> Result<()> {
                 G::g(1, array::iter([3, 1, 3, 0, 3]), |x| x)
             }"#,
             &[3, 2, 6, 0, 6],
+        ),
+        // a function handed to itself, with no `let rec`
+        (
+            r#"{
+                type W = fn(n: i64, e: fn(x: i64) -> i64, w: W) -> i64;
+                let f = |n: i64, e: fn(x: i64) -> i64, w: W| -> i64 select n {
+                    0 => e(0),
+                    _ => count(n) + array::fold([n - 1], 0, |a, x| a + w(x, |x| e(x) + 1, w))
+                };
+                f(array::iter([2, 0, 2, 1]), |x| x, f)
+            }"#,
+            &[4, 0, 5, 4],
+        ),
+        // a recursion that calls the one around it
+        (
+            r#"{
+                let rec f = |n: i64, e: fn(x: i64) -> i64, h: fn(x: i64) -> i64| -> i64 {
+                    let rec g = |m: i64, k: fn(x: i64) -> i64| -> i64 select m {
+                        0 => f(n - 1, |x| e(x) + 1, h),
+                        _ => array::fold([m - 1], 0, |a, x| a + g(x, |x| k(x)))
+                    };
+                    select n {
+                        0 => e(0),
+                        _ => count(n) + array::fold([2], 0, |a, x| a + g(x, |x| x) + h(0))
+                    }
+                };
+                f(array::iter([2, 0, 2, 1]), |x| x, |x| f(x, |y| y, |z| z))
+            }"#,
+            &[4, 0, 5, 4],
+        ),
+        // two traits whose methods call each other through a function
+        (
+            r#"{
+                trait A { val a: fn(self, n: i64, e: fn(x: i64) -> i64) -> i64 };
+                trait B { val b: fn(self, n: i64, e: fn(x: i64) -> i64) -> i64 };
+                let h = |n: i64, e: fn(x: i64) -> i64| -> i64 A::a(1, n, |y| e(y) + 1);
+                impl B for i64 { let b = |s, n, e| h(n, |y| e(y)) };
+                impl A for i64 {
+                    let a = |s, n, e| select n {
+                        0 => e(0),
+                        _ => count(n) + array::fold([n - 1], 0, |a, x| a + B::b(s, x, |y| e(y)))
+                    }
+                };
+                A::a(1, array::iter([2, 0, 2, 1]), |x| x)
+            }"#,
+            &[4, 0, 5, 4],
+        ),
+        // more collection calls between two levels than the cap allows
+        (
+            r#"{
+                let one = |x: i64, g: fn(x: i64) -> i64| -> i64 array::fold([x], 0, |a, x| a + g(x));
+                let rec f = |n: i64, e: fn(x: i64) -> i64| -> i64 select n {
+                    0 => e(0),
+                    _ => count(n) + one(n - 1, |x| one(x, |x| one(x, |x| one(x, |x| one(x, |x|
+                        one(x, |x| one(x, |x| one(x, |x| one(x, |x| one(x, |x|
+                            f(x, |x| e(x) + 1)))))))))))
+                };
+                f(array::iter([2, 0, 2, 1]), |x| x)
+            }"#,
+            &[4, 0, 5, 4],
         ),
     ];
     for (idx, (code, expected)) in cases.iter().enumerate() {
@@ -1691,6 +1751,41 @@ run!(
                 + array::fold(xs, 0, |s, d| s + d))))
     }"#,
     is(Value::I64(2040));
+    FuseExpect::Jit
+);
+
+// Nor is one whose helper calls a trait method, or calls itself.
+run!(
+    reentry_cap_does_not_stop_a_nest_through_a_trait_method_native,
+    r#"{
+        trait Sc { val sc: fn(self) -> i64 };
+        impl Sc for i64 { let sc = |x| x };
+        let sum = |xs: Array<i64>, g: fn(x: i64) -> i64| -> i64
+            array::fold(xs, 0, |a, x| a + Sc::sc(g(x)))
+                + array::fold(xs, 0, |a, x| a + g(x))
+                + array::fold(xs, 0, |a, x| a + g(x));
+        let xs = [1, 2];
+        #[native] sum(xs, |a| array::fold(xs, 0, |s, b| s + sum(xs, |c|
+            array::fold(xs, 0, |s, d| s + sum(xs, |e| sum(xs, |f| a * b * c * d * e * f))))))
+    }"#,
+    is(Value::I64(59049));
+    FuseExpect::Jit
+);
+
+run!(
+    reentry_cap_does_not_stop_a_nest_of_a_recursive_helper_native,
+    r#"{
+        let rec each = |xs: Array<i64>, g: fn(x: i64) -> i64| -> i64 select xs {
+            [] => 0,
+            [x, rest..] => array::fold([x], 0, |a, x| a + g(x))
+                + array::fold([x], 0, |a, x| a + g(x))
+                + each(rest, g)
+        };
+        let xs = [1, 2];
+        #[native] each(xs, |a| array::fold(xs, 0, |s, b| s + each(xs, |c|
+            array::fold(xs, 0, |s, d| s + each(xs, |e| each(xs, |f| a * b * c * d * e * f))))))
+    }"#,
+    is(Value::I64(11664));
     FuseExpect::Jit
 );
 

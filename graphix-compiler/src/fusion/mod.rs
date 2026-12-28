@@ -2027,6 +2027,18 @@ pub(crate) fn discover_lambda_calls<'n>(
 // Without the fix lang::functions::rec_collection_closure_arg_regrows::jit builds until
 // its memory runs out; without the exemption for written nests
 // reentry_cap_does_not_stop_a_written_collection_nest_native is refused.
+// 2026-12-28 claude: Review of b0b8811f6: a recursion with no let rec, whose function
+// is handed to itself as a parameter (type W = fn(.., w: W) -> ..), still built without
+// end, and #[native] refused finite nests of a helper that is itself recursive or calls
+// a trait method, which fused before (12 of 240 random nests with such helpers).
+// CallSite::recurs now asks how the call leads back: by a name written inside the
+// definition being resolved, through a parameter bound to it, or by a cycle of
+// definitions. Tests: rec_collection_closure_arg_regrows (4 programs added; the
+// self-handed one runs out of memory on b0b8811f6),
+// reentry_cap_does_not_stop_a_nest_through_a_trait_method_native and
+// reentry_cap_does_not_stop_a_nest_of_a_recursive_helper_native (both refused on
+// b0b8811f6). 700 random recursions over trees agree with a model of shrink = delete in
+// both engines, forked and pruned.
 /// Resolve any deferred collection callees inside `node` (and inside
 /// resolved callee bodies reachable from `node`) so a fusion attempt
 /// about to compile or reuse a kernel for `node` sees them.

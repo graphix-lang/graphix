@@ -924,6 +924,14 @@ impl LambdaDef {
         });
     }
 
+    /// The scope of its body in every instance, once one was built.
+    pub(crate) fn body_scope(&self) -> Option<ModPath> {
+        match &self.origin {
+            DefOrigin::Source { body_lexical, .. } => body_lexical.get().cloned(),
+            DefOrigin::Runtime(_) => None,
+        }
+    }
+
     pub(crate) fn captured_ids(&self, f: &mut impl FnMut(BindId)) {
         if let Some(captures) = self.table.captures() {
             for capture in captures {

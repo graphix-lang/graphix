@@ -189,7 +189,7 @@ different identity or distinct parameter types (such as a HOF nested under
 its own callback, or a generic recursive trait impl called at nested
 instantiations) builds a fresh static instance so it can fuse natively —
 up to `MAX_REENTRY_DEPTH` (16) and, once nested at depth ≥ 2, up to the
-per-chain call-site fanout budget `MAX_REENTRY_BUDGET` (32) computed from the
+per-chain call-site fanout budget `MAX_REENTRY_BUDGET` (8) computed from the
 second-outermost active frame of that source down the chain — so neither
 finished siblings nor parallel task scheduling can move the cap, while
 type-growing and branching recursions hit `ResolvingMatch::DepthCap`, fall
@@ -197,9 +197,14 @@ back to a lazy dynamic edge, and report the cap directly under
 `#[native]`. A collection call the cap stopped in a nest the program
 wrote out is resolved again where fusion wants its loop
 (`resolve_deferred_collection`), with an empty stack and so a new count;
-one that leads back into a recursion it was reached from
+one that leads back into a definition being resolved
 (`Capped::Recursion`) waits for its run-time bind, since a new count
-there would build level after level without end. An instantiation
+there would build level after level without end. It leads back
+(`CallSite::recurs`) by a name written in that definition's own body,
+through a function parameter bound to it (a function handed to itself),
+or by a cycle of definitions (two traits' methods); a name written
+outside it is one level of a nest, so a nest of a recursive helper, or
+of one that calls a trait method, still fuses. An instantiation
 snapshots its def's `LambdaIds`.
 Never special-case collection intrinsics here. A bind at
 run time (a fresh activation, a collection slot, a dynamic call)

@@ -530,13 +530,24 @@ impl CompileCtx {
     }
 
     /// The definition of each instantiation currently resolving.
-    pub(crate) fn each_resolving_def(&self, mut f: impl FnMut(&node::lambda::LambdaDef)) {
+    pub(crate) fn resolving_defs(&self) -> SmallVec<[&node::lambda::LambdaDef; 16]> {
         let stack = self.resolving_lambdas.lock().clone();
-        for frame in stack.iter() {
-            if let Some(d) =
-                self.lambda_defs.get(&frame.def).and_then(|v| v.downcast_ref())
-            {
-                f(d)
+        stack
+            .iter()
+            .filter_map(|f| self.lambda_defs.get(&f.def)?.downcast_ref())
+            .collect()
+    }
+
+    /// Visit what each implementation binds the trait method `id` to.
+    pub(crate) fn each_method(&self, id: BindId, mut f: impl FnMut(BindId)) {
+        if let Some(tm) = self.env.trait_methods.get(&id)
+            && let Some(of) = self.env.trait_def(tm.trait_id)
+        {
+            let name = of.methods[tm.index].name.as_str();
+            for im in self.env.impls_of(tm.trait_id).iter().flat_map(|l| l.iter()) {
+                if let Some(id) = im.methods.get(name) {
+                    f(*id)
+                }
             }
         }
     }
