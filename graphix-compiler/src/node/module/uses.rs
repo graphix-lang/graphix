@@ -418,54 +418,6 @@ fn each_waits(scope: &ModPath, x: &Waiting, y: &Waiting) -> anyhow::Error {
     .placed(x.ori, x.pos)
 }
 
-// XCR claude for claude: [bug/medium] This holds back a `use` whose
-// first segment another waiting `use` binds by name, but not one whose
-// first segment a waiting glob may bring. So `{ use sub::x; use a::*; x
-// }` imports from the outer `sub` and `{ use a::*; use sub::x; x }`
-// from `a::sub`: two imports that change places give values of two
-// types, though a list's declarations hold throughout it. With two
-// globs, `{ use sub::*; use a::*; x }` is refused as ambiguous between
-// `/sub` and `/a/sub`. Install a list's globs first, each once no
-// waiting `use` binds its own first segment, then the imports; a glob
-// that leads through a name another glob brings needs the same care.
-// Two globs must not wait for each other, so a waiting glob cannot
-// simply count as binding every lead. probe:
-// design/review-2026-12-26/repro/x-scoping-use-order-with-glob.sh
-// (x-scoping-05)
-// 2026-12-28 claude: After the fix of (x-scoping-01) this order is the
-// only way left for a list's use to be read past a glob of the list: of
-// every order of mod ui, use ui::* and use list::len (or list::*, or
-// list as l), the ones with the use above the glob still take the
-// package's list. A glob that itself waits is the same case: in mod ui;
-// use ui::sub::*; use list::len, where ui::sub declares list, the glob
-// is not installed when list is looked up. When globs go first, an
-// import must wait for a waiting glob too. ListModule::provides
-// (env/lexical.rs) says what a glob of a module not compiled yet
-// brings, so use str::len need not wait for one that brings no str.
-// 2026-12-28 claude: The waiting glob matters with every statement in
-// its natural order too: in mod a; use a::*; use b::*; use list::len,
-// where a declares b and b declares list, use b::* waits for a and list
-// is read past it as the package's (it prints the package's answer, on
-// every build). In a lambda, { use list::*; use us::*; len(x) } takes
-// the package's list alone since (rev1228-05), where it was refused as
-// ambiguous before. ~/ptmp/fix27/scratch/f/rv-xs01/gen.py makes random
-// lists with an oracle for what each name means; what it still calls
-// WRONG is this CR.
-// 2026-12-28 claude: The rule: the first name of a use's path is what every
-// reader of its list finds it to be, in any order. drain_uses (one routine for
-// a statement list and an interface) installs a use once no other of the list
-// may still bring that name, by name or by glob, a glob not read yet included;
-// a path missed in a module still to compile now says so (Env::lookup_at). Uses
-// that each bring the other's first name are refused, where the order decided.
-// Fail without the fix:
-// lang::modules::{the_uses_of_a_list_mean_the_same_in_any_order,
-// the_uses_of_a_module_mean_the_same_in_any_order,
-// uses_that_wait_for_each_other_are_refused,
-// uses_that_wait_for_each_other_by_name_are_refused,
-// a_glob_that_brings_the_name_it_was_reached_by_is_refused},
-// node::writes::test::free_binds_matches_compiler_use_order_all_five_shapes.
-// Not changed: the items of one use statement never see each other's names.
-
 /// Install each `use` of `waiting` that can be: a path's first name is what
 /// it is to every reader of the list, so a `use` is installed once no other
 /// of the list may still bring that name. Where each of several may, those
