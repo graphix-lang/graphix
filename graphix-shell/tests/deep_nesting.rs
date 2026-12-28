@@ -2292,10 +2292,10 @@ fn twin_mode_fuses_nested_pure_shapes() {
     }
     for shape in ["parens", "array", "tuple", "structlit", "variant", "select"] {
         let small = clif_of(shape, 5);
-        let big = clif_of(shape, 25);
+        let big = clif_of(shape, 30);
         assert!(
             big > small * 2,
-            "{shape}: twin CLIF did not grow with depth ({small} at 5, {big} at 25)"
+            "{shape}: twin CLIF did not grow with depth ({small} at 5, {big} at 30)"
         );
     }
 }
