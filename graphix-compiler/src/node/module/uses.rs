@@ -22,7 +22,7 @@ use netidx_core::path::Path;
 use netidx_value::Value;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
-use std::fmt;
+use std::{fmt, iter};
 use triomphe::Arc;
 
 /// What one item of a `use` installs.
@@ -242,6 +242,17 @@ impl<'a> Waiting<'a> {
         self.globs().next().is_some()
     }
 
+    fn compile(
+        &self,
+        env: &mut Env,
+        pending: &mut Vec<PendingImport>,
+        replace: bool,
+        scope: &ModPath,
+    ) -> Result<()> {
+        let Self { pos, ori, reexport, items, .. } = *self;
+        compile_use_items_at(env, pending, pos, ori, scope, replace, reexport, items)
+    }
+
     /// Install it, where its paths name something.
     fn install(
         &mut self,
@@ -250,15 +261,12 @@ impl<'a> Waiting<'a> {
         replace: bool,
         scope: &ModPath,
     ) -> Result<bool> {
-        let Self { pos, ori, reexport, items, .. } = *self;
-        match compile_use_items_at(
-            env, pending, pos, ori, scope, replace, reexport, items,
-        ) {
+        match self.compile(env, pending, replace, scope) {
             Ok(()) => {
                 mark_read(env, scope, self.dec);
                 Ok(true)
             }
-            Err(e) if e.is::<Redeclared>() => Err(e).placed(ori, pos),
+            Err(e) if e.is::<Redeclared>() => Err(e).placed(self.ori, self.pos),
             Err(e) => {
                 self.refused = e.is::<ChangesLater>().then_some(e);
                 Ok(false)
@@ -476,7 +484,8 @@ pub(super) fn drain_uses(
     waiting.retain(|w| {
         !env.use_installed(scope, &UseSite { pos: w.pos, ori: w.ori.clone() })
     });
-    let mut guessed: SmallVec<[Waiting; 2]> = SmallVec::new();
+    // with the first names it read that another may still bring
+    let mut guessed: SmallVec<[(Waiting, SmallVec<[&str; 2]>); 2]> = SmallVec::new();
     loop {
         let n = waiting.len();
         let order = Order { env, scope, waiting, later_trait };
@@ -507,21 +516,21 @@ pub(super) fn drain_uses(
             for i in (0..n).filter(|&i| ready[i][pick]) {
                 let w = &mut waiting[i - gone];
                 let now = Order { env, scope, waiting: &[], later_trait };
-                let misread = guessed.iter().find(|g| {
-                    open_leads(env, scope, g.items).any(|lead| {
-                        w.items.iter().any(|it| now.brings(it, lead) == Brings::Yes)
-                    })
-                });
-                if let Some(g) = misread {
+                let brings =
+                    |lead| w.items.iter().any(|it| now.brings(it, lead) == Brings::Yes);
+                let misread =
+                    guessed.iter().find(|(_, leads)| leads.iter().copied().any(brings));
+                if let Some((g, _)) = misread {
                     return Err(each_waits(scope, g, w));
                 }
+                let leads = open_leads(env, scope, w.items).collect();
                 if !w.install(env, pending, replace, scope)? {
                     continue;
                 }
                 let w = waiting.remove(i - gone);
                 gone += 1;
                 if pick == 1 {
-                    guessed.push(w)
+                    guessed.push((w, leads))
                 }
             }
             if gone > 0 {
@@ -538,24 +547,27 @@ pub(super) fn drain_uses(
                 Held::No => !ready[i][2] || w.refused.is_some(),
             }
         }
-        let mut waits = (0..n).filter_map(|i| match held[i] {
-            Held::By(j) => Some((i, j)),
-            _ => None,
-        });
-        let circular = waits.find(|&(i, _)| {
-            let mut at = i;
-            (0..n).all(|_| match held[at] {
-                Held::By(j) => {
-                    at = j;
-                    true
-                }
-                _ => false,
+        // the `use`s each waits for, one after the other
+        let chain = |i: usize| {
+            iter::successors(Some(i), |&at| match held[at] {
+                Held::By(j) => Some(j),
+                _ => None,
             })
-        });
-        return match circular {
-            Some((i, j)) => Err(each_waits(scope, &waiting[i], &waiting[j])),
-            None => Ok(()),
         };
+        let circular = (0..n).find(|&i| chain(i).nth(n).is_some());
+        if let Some((i, j)) = circular.and_then(|i| Some((i, chain(i).nth(1)?))) {
+            return Err(each_waits(scope, &waiting[i], &waiting[j]));
+        }
+        let settled = waiting.iter().all(|w| w.refused.is_none())
+            && held.iter().all(|h| matches!(h, Held::No | Held::By(_)));
+        // nothing to come brings what the last of a chain names
+        if settled
+            && let Some(i) = (0..n).find(|&i| moves(i))
+            && let Some(w) = chain(i).last().map(|j| &waiting[j])
+        {
+            return w.compile(env, pending, replace, scope).placed(w.ori, w.pos);
+        }
+        return Ok(());
     }
 }
 

@@ -814,12 +814,15 @@ several waits for what the others turn out to bring (`use gui::text; use
 text::*; use tui::block; use block::*`), those that nothing found so far holds
 and another needs go first, and a later one that brings a segment one of them
 read is refused, as are `use`s that wait for each other: neither can be read
-first. The items of one statement never see what their siblings bring, and
+first. A `use` that others wait for and that names nothing without them is
+refused as one that names nothing. The items of one statement never see what their siblings bring, and
 `use m` alone leaves `m` the meaning it has without it. Pins:
 `lang::modules::{the_uses_of_a_list_mean_the_same_in_any_order,
 the_uses_of_a_module_mean_the_same_in_any_order,
 uses_that_wait_for_each_other_are_refused,
 uses_that_wait_for_each_other_by_name_are_refused,
+a_use_that_binds_the_name_it_read_is_refused,
+a_use_that_names_only_what_waits_for_it_is_refused,
 a_glob_that_brings_the_name_it_was_reached_by_is_refused}`.
 
 A `use` whose first segment a module of its own list may bring waits for

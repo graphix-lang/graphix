@@ -4294,6 +4294,29 @@ run!(
     ; FuseExpect::None
 );
 
+// So is a statement that itself binds the name it read.
+run!(
+    a_use_that_binds_the_name_it_read_is_refused,
+    refused("the first name of `use {a::x, c as a}` is one `use a::*` of this block brings, and `use a::*` is read only after `use {a::x, c as a}`"),
+    "/test.gx" => "mod a; mod c; let result = { use {c as a, a::x}; use a::*; x }",
+    "/test/a.gx" => "let x = 1",
+    "/test/c.gx" => "mod a; let y = 2",
+    "/test/c/a.gx" => "let x = 3"
+    ; FuseExpect::None
+);
+
+// `use a::*` waits for a `use` that names nothing without it: refused
+// where the glob is written first too.
+run!(
+    a_use_that_names_only_what_waits_for_it_is_refused,
+    refused("use: no module `list::c` in scope"),
+    "/test.gx" => "mod a; let result = { use a::*; use {a::list as a, list::c::*}; x }",
+    "/test/a.gx" => "mod list; let y = 1",
+    "/test/a/list.gx" => "mod c; let y = 2",
+    "/test/a/list/c.gx" => "let x = 3"
+    ; FuseExpect::None
+);
+
 run!(
     a_name_of_a_module_reached_by_name,
     is(Value::I64(1)),
