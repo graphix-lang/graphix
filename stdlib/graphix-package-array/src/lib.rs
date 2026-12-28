@@ -267,28 +267,30 @@ impl Apply for Group {
                 }
             }
         }
+        // while `f` is ready nothing waits but what fired in this cycle
+        let mut fed = None;
         if self.ready
             && let Some(v) = self.queue.pop_front()
         {
             self.ready = false;
             self.buf.push(v.clone());
             let len = Value::I64(self.buf.len() as i64);
-            self.pred.feed_arg(ctx, 0, TagValue::fired(len));
-            self.pred.feed_arg(ctx, 1, TagValue::fired(v));
+            self.pred.feed_arg(ctx, 0, TagValue::tagged(len, x_tag));
+            self.pred.feed_arg(ctx, 1, TagValue::tagged(v, x_tag));
+            fed = Some(x_tag);
         }
-        let res = match seam_tick(self.pred.update(ctx)).map(|tv| tv.value_cloned()) {
+        let res = match seam_tick(self.pred.update(ctx)) {
             // only an element waiting is answered: f re-fired by what
             // else it reads answers nothing
             None => None,
             Some(_) if self.ready => None,
             Some(answer) => {
                 self.ready = true;
-                let group = match answer {
-                    Value::Bool(true) => {
-                        Some(Value::Array(ValArray::from_iter_exact(self.buf.drain(..))))
-                    }
-                    _ => None,
-                };
+                let group = answer.with_value(|a| *a == Value::Bool(true)).then(|| {
+                    let tag = fed.map_or(answer.tag(), |t| t.join(answer.tag()));
+                    let group = ValArray::from_iter_exact(self.buf.drain(..));
+                    TagValue::tagged(Value::Array(group), tag)
+                });
                 // what queued while f answered starts next cycle: what fired f
                 // now would fire it again, and that is no answer for the next
                 // element
@@ -306,7 +308,7 @@ impl Apply for Group {
         // a group of earlier elements delivers; a bottom input stands in
         // place of a ride
         match res {
-            Some(v) => self.out.set(TagValue::fired(v)),
+            Some(tv) => self.out.set(tv),
             None => self.out.ride_or(bottom_of([f_tag, x_tag])),
         }
     }

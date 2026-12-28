@@ -139,20 +139,25 @@ impl Apply for Rand {
         let res = match self.args.update(ctx, from) {
             Invocation::Bottom(tag) => return self.out.set_bottom_as(tag),
             Invocation::Quiet => None,
-            Invocation::Fired => {
+            Invocation::Fired(tag) => {
                 use crate::sig::rand::index as a;
                 let args = &self.args;
-                match (args.value(a::start), args.value(a::end), args.value(a::clock)) {
+                let sampled = match (
+                    args.value(a::start),
+                    args.value(a::end),
+                    args.value(a::clock),
+                ) {
                     (Some(start), Some(end), Some(_)) => gen_cases!(
                         start, end; F32, F64; I8, I16, I32, I64, Z32, Z64, U8, U16, U32,
                         U64, V32, V64
                     ),
                     _ => None,
-                }
+                };
+                sampled.map(|v| TagValue::tagged(v, tag))
             }
         };
         match res {
-            Some(v) => self.out.set(TagValue::fired(v)),
+            Some(tv) => self.out.set(tv),
             None => self.out.ride(),
         }
     }
@@ -213,12 +218,13 @@ impl Apply for Pick {
         }
         let res = seam_tick(tv).and_then(|a| match a.value_cloned() {
             Value::Array(a) if a.len() > 0 => {
-                Some(a[rng().random_range(0..a.len())].clone())
+                let v = a[rng().random_range(0..a.len())].clone();
+                Some(TagValue::tagged(v, tv.tag()))
             }
             _ => None,
         });
         match res {
-            Some(v) => self.out.set(TagValue::fired(v)),
+            Some(tv) => self.out.set(tv),
             None => self.out.ride(),
         }
     }
@@ -279,12 +285,13 @@ impl Apply for Shuffle {
             Value::Array(a) => {
                 let mut elems: LPooled<Vec<Value>> = a.iter().cloned().collect();
                 elems.shuffle(&mut rng());
-                Some(Value::Array(ValArray::from_iter_exact(elems.drain(..))))
+                let v = Value::Array(ValArray::from_iter_exact(elems.drain(..)));
+                Some(TagValue::tagged(v, tv.tag()))
             }
             _ => None,
         });
         match res {
-            Some(v) => self.out.set(TagValue::fired(v)),
+            Some(tv) => self.out.set(tv),
             None => self.out.ride(),
         }
     }

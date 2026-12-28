@@ -121,7 +121,14 @@ step of the run read: one that arrived while an earlier step worked is
 taken at once, one from before the run or between runs is waited past,
 and two awaits in a row take two events. A value the function a step
 calls makes of constants alone (a default, a literal) is new in every run
-and taken; one that reads what stands is as old as what it reads. It
+and taken; one that reads what stands is as old as what it reads, a
+builtin's answer included (`json::read(rep)$`, `rand::pick([rep])`).
+**A write is a new event**, however old the value: in the function a step
+calls, `let mut t = never(); t <- rep` writes the reply that stood as the
+call starts, and `await(t)` takes it. Await `rep`, or `let t = rep`, not
+a written copy. The same goes for what a builtin gives in a later cycle
+than its input fired in: an element of `array::iter` or `range`, a value
+out of a `queue`, an async answer, a timer's tick. It
 holds one event: where every
 event matters, make the stream a `seqq`'s trigger. Nested in a larger
 expression it is refused; a step that is a bare `live(v)` is warned of,

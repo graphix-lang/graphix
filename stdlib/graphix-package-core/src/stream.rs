@@ -733,7 +733,7 @@ impl Apply for Range {
         if delivered.is_some() {
             self.in_flight = false;
         }
-        if invocation == Invocation::Fired {
+        if let Invocation::Fired(_) = invocation {
             match (self.args.value(a::i), self.args.value(a::j)) {
                 (Some(Value::I64(i)), Some(Value::I64(j))) if i <= j => {
                     if i < j {

@@ -7,7 +7,7 @@ use bytes::Bytes;
 use futures::{SinkExt, channel::mpsc};
 use graphix_compiler::{
     Apply, BindId, BuiltIn, CBATCH_POOL, CompileCtx, CustomBuiltinType, ExecCtx, Node,
-    Scope, TagValue,
+    Scope, Tag, TagValue,
     arg::Arity,
     effects::Effect,
     expr::ExprId,
@@ -353,7 +353,9 @@ impl<S: StreamFormat> Apply for ReadOne<S> {
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         self.site.labels(ctx, from, S::READ_LABELS);
-        if let (Some(input), true) = seam_arg(ctx, &mut from[S::READ_INPUT]) {
+        let mut tag = Tag::FIRED;
+        let (input, input_tag) = seam_arg(ctx, &mut from[S::READ_INPUT]);
+        if let Some(input) = input.filter(|_| input_tag.is_fired()) {
             match stream_of(&input) {
                 Some(stream) => self.asked.push_back(stream),
                 None => {
@@ -361,6 +363,10 @@ impl<S: StreamFormat> Apply for ReadOne<S> {
                         let (parsed, unnamed) =
                             (S::Text::parse(args), unnamed(self.site.strict));
                         let target = &self.site.target;
+                        // text read behind no other answer answers now
+                        if self.ready.is_empty() {
+                            tag = input_tag
+                        }
                         self.ready.push_back(coretraits::with_display_hooks(ctx, |env| {
                             S::Text::read(target, env, parsed, unnamed)
                         }))
@@ -385,7 +391,7 @@ impl<S: StreamFormat> Apply for ReadOne<S> {
                 if !self.ready.is_empty() {
                     ctx.rt.set_var(self.site.var.id, Value::Null)
                 }
-                self.out.set(TagValue::fired(v))
+                self.out.set(TagValue::tagged(v, tag))
             }
             None => self.out.ride(),
         }
@@ -517,16 +523,17 @@ impl<S: StreamFormat> Apply for ReadMany<S> {
             (Some(_), _) => self.batch = usize::MAX,
             (None, _) => (),
         }
-        let (clock, clock_fired) = seam_arg(ctx, &mut from[S::MANY_CLOCK]);
+        let (clock, clock_tag) = seam_arg(ctx, &mut from[S::MANY_CLOCK]);
         let clock = clock.as_ref().and_then(rep::variant).map(|(tag, _)| tag.clone());
         self.free = clock.as_deref() == Some("Free");
-        if let (Some(stream), true) = seam_arg(ctx, &mut from[S::MANY_STREAM])
+        if let (Some(stream), tag) = seam_arg(ctx, &mut from[S::MANY_STREAM])
+            && tag.is_fired()
             && self.run.is_none()
             && let Some(stream) = stream_of(&stream)
         {
             self.run = Some(Run { stream, asked: 1, started: 0, reading: None })
         }
-        if clock_fired {
+        if clock_tag.is_fired() {
             match clock.as_deref() {
                 Some("Next") => {
                     if let Some(run) = &mut self.run {

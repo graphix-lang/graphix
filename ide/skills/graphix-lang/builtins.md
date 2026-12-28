@@ -285,7 +285,12 @@ derive `Pack` (`netidx-derive`; its expansion needs `netidx-core` and
 (drives its argument nodes itself, calls a function value, answers
 before every argument arrives) destructures its `from` slice by name:
 `let crate::sig::mylib_once::Args { v } =
-crate::sig::mylib_once::args_mut(from);`. `EFFECT` is the one
+crate::sig::mylib_once::args_mut(from);`. A value it gives in the cycle an
+argument fired in takes that argument's tag, `TagValue::tagged(v,
+tv.tag())` (the `join` of several, which `seam_arg` and
+`Invocation::Fired` hand over): `TagValue::fired` is for an event of its
+own, a tick or a reply, and `await` would read an old value given under it
+as a new one. `EFFECT` is the one
 classification, and a wrong `Stateless` is a semantics bug: `Stateless`
 (pure, same cycle), `Sync` (same cycle, keeps state), `Async` (answers
 later), `Io` (stateless, acts on the world at its trigger's fire).

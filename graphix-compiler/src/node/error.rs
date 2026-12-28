@@ -1787,7 +1787,7 @@ impl SeqGuard {
                         GuardState::Running { generation, passed: true, owed: false };
                     self.poller_state
                         .store(PollerState::Running as u8, Ordering::Relaxed);
-                    let tag = if value.is_fired() { value.tag() } else { Tag::FIRED };
+                    let tag = value.tag().or_fired();
                     let _ =
                         self.resident.set(TagValue::tagged(value.value_cloned(), tag));
                     return;

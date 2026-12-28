@@ -434,18 +434,18 @@ impl<S: Service> Apply for Serve<S> {
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         let woke = self.slept.take();
-        let (addr, mut arg_fired) = seam_arg(ctx, &mut from[S::ADDR]);
+        let (addr, mut arg_tag) = seam_arg(ctx, &mut from[S::ADDR]);
         // a bottom argument bottoms the call, and no server runs
         let mut args: SmallVec<[Value; 8]> = SmallVec::new();
         for arg in &mut from[S::SETTINGS] {
-            let (v, f) = seam_arg(ctx, arg);
+            let (v, tag) = seam_arg(ctx, arg);
             args.extend(v);
-            arg_fired |= f;
+            arg_tag = arg_tag.join(tag);
         }
-        let (f, f_fired) = seam_arg(ctx, &mut from[S::HANDLER]);
-        self.handler.set_fn(ctx, f, f_fired);
+        let (f, f_tag) = seam_arg(ctx, &mut from[S::HANDLER]);
+        self.handler.set_fn(ctx, f, f_tag.is_fired());
         let mut started = None;
-        if arg_fired || woke {
+        if arg_tag.is_fired() || woke {
             self.stop();
             started = Some(match &addr {
                 Some(Value::String(addr)) if args.len() == S::SETTINGS.len() => {
@@ -467,10 +467,10 @@ impl<S: Service> Apply for Serve<S> {
         self.handler.update(ctx);
         match started {
             Some(Some(v)) => {
-                let tag = if arg_fired { Tag::FIRED } else { Tag::MOVED };
+                let tag = if arg_tag.is_fired() { arg_tag } else { Tag::MOVED };
                 self.out.set(TagValue::tagged(v, tag))
             }
-            Some(None) => self.out.set_bottom(arg_fired),
+            Some(None) => self.out.set_bottom(arg_tag.is_fired()),
             None => self.out.ride(),
         }
     }

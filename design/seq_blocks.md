@@ -666,6 +666,19 @@ no earlier step of the run read.**
   `await_takes_a_value_made_of_constants`,
   `a_constant_beside_an_event_is_as_old_as_the_event`,
   `an_arm_in_a_step_awaits_its_constants`).
+- The mark of an old event lasts its cycle. What a builtin gives in the
+  cycle an input fires in answers that input and carries its tag
+  (`Invocation::Fired`, `seam_arg`, `seam_tick`), so an `await` of
+  `rand::pick([rep])` waits past the reply that stands. What lands in a
+  later cycle is an event of its own, whatever it was made of: a write
+  (`t <- rep` in the callee delivers the reply that stood as a new event,
+  and `await(t)` takes it), and what a builtin sends itself or is sent
+  (an element of `iter` or `range`, a value out of a `queue`, an async
+  answer, a timer's tick, an update of a subscription). So a callee can
+  walk a standing array with `array::iter` and await its elements (pins:
+  `an_answer_is_as_old_as_the_input_it_answers`,
+  `an_answer_to_a_constant_is_this_runs`,
+  `what_lands_in_a_later_cycle_is_a_new_event`).
 - One fire completes one `await`: two in a row take two events, the
   second no sooner than the cycle after the first.
 - It is a mailbox of one. Two fires between two reads leave the later

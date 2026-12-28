@@ -156,6 +156,17 @@ impl Tag {
         }
     }
 
+    /// This tag where it fired with a value, an event of its own where it
+    /// did not: how what a node gives this cycle fired, over the join of
+    /// its inputs.
+    #[inline]
+    pub fn or_fired(self) -> Tag {
+        match self.is_fired() {
+            true => self,
+            false => Tag::FIRED,
+        }
+    }
+
     /// This event caught up when `caught_up`; a constant's fire and a quiet
     /// tag are unchanged.
     #[inline]
@@ -251,7 +262,7 @@ impl TagValue {
         TagValue { disc: disc | ((tag.bits() as u64) << 56), payload, owns: PhantomData }
     }
 
-    // CR claude for claude: [bug/medium] (rev1227-31) is still open where the awaited
+    // XCR claude for claude: [bug/medium] (rev1227-31) is still open where the awaited
     // value passes through a builtin that makes its own tag. `let t =
     // rand::pick([rep]); seq n { req <- n; let r = await(t); r }` answers with the
     // reply to the run before, as does `rand::rand`, and `sys::time::now` by reading;
@@ -263,7 +274,21 @@ impl TagValue {
     // the same. Every build so far has this. probe:
     // design/review-2026-12-26/repro/rev1228-27-await-behind-clocked-builtins.gx
     // (rev1228-27)
-    /// An untagged `TagValue`: fired this cycle.
+    // 2026-12-28 claude: What a builtin gives in the cycle an input fires in takes that
+    // input's tag: seam_arg returns the tag, Invocation::Fired carries the join, and
+    // rand, now, group, the typed reads of text, call_id, db's subscription, serve,
+    // watch and the errors of net, timer and the async calls use them. TagValue::fired
+    // stays, for an event of a builtin's own. What lands in a later cycle is such an
+    // event: a write, iter, iterq, queue, range, async replies, timers, updates of a
+    // subscription; said in seq.md, the skill and design/seq_blocks.md. So the iter and
+    // write lines of the probe answer as before, by design. Pins:
+    // lang::seq_await::an_answer_is_as_old_as_the_input_it_answers and
+    // an_error_is_as_old_as_the_input_it_answers fail in all four modes without the
+    // fix; what_lands_in_a_later_cycle_is_a_new_event and
+    // an_answer_to_a_constant_is_this_runs pin the rest.
+    /// An event of its own: a write, a reply, a timer's fire. A value that
+    /// answers an input in the input's cycle takes the input's tag
+    /// ([`Self::tagged`]), or `await` reads an old event as a new one.
     #[inline]
     pub fn fired(v: Value) -> Self {
         Self::tagged(v, Tag::FIRED)
@@ -466,12 +491,6 @@ impl fmt::Display for TagValue {
     /// The masked value's Display; tags show only in `Debug`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.with_value(|v| write!(f, "{v}"))
-    }
-}
-
-impl From<Value> for TagValue {
-    fn from(v: Value) -> Self {
-        Self::fired(v)
     }
 }
 

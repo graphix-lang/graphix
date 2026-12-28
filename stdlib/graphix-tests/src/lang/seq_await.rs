@@ -572,3 +572,149 @@ run!(
          [\"[\\\"30!\\\"]\", i64:44]]]"
     )
 );
+
+// What a builtin gives in the cycle an input fires in answers that input: it
+// is as old as the input, a reply that stands or this run's.
+run!(
+    an_answer_is_as_old_as_the_input_it_answers,
+    runs!(
+        r#"let mut req = 0; let mut wire = 0; wire <- req; let rep = wire * 10; let text = "[rep]";
+           let now = |n: i64| {
+               let t = sys::time::now(rep); seq n { req <- n; await(t); rep }
+           };
+           let rand = |n: i64| {
+               let t = rand::rand(#start: 0., #end: 1., #clock: rep);
+               seq n { req <- n; await(t); rep }
+           };
+           let pick = |n: i64| {
+               let t = rand::pick([rep]); seq n { req <- n; let r = await(t); r }
+           };
+           let shuffle = |n: i64| {
+               let t = rand::shuffle([rep]); seq n { req <- n; let r = await(t); r }
+           };
+           let group = |n: i64| {
+               let t = array::group(rep, |n, _| n == 1);
+               seq n { req <- n; let r = await(t); r }
+           };
+           let read = |n: i64| {
+               let t: i64 = json::read(text)$; seq n { req <- n; let r = await(t); r }
+           };"#,
+        ["now(go)", "rand(go)", "pick(go)", "shuffle(go)", "group(go)", "read(go)"]
+    ),
+    prints(
+        "[[[\"10\", i64:9], [\"20\", i64:24], [\"30\", i64:39]], \
+         [[\"10\", i64:9], [\"20\", i64:24], [\"30\", i64:39]], \
+         [[\"10\", i64:9], [\"20\", i64:24], [\"30\", i64:39]], \
+         [[\"[10]\", i64:9], [\"[20]\", i64:24], [\"[30]\", i64:39]], \
+         [[\"[10]\", i64:9], [\"[20]\", i64:24], [\"[30]\", i64:39]], \
+         [[\"10\", i64:9], [\"20\", i64:24], [\"30\", i64:39]]]"
+    )
+);
+
+// So it is where the builtin acts on the world, and where it answers with an
+// error.
+run!(
+    an_error_is_as_old_as_the_input_it_answers,
+    runs!(
+        r#"let mut req = 0; let mut wire = 0; wire <- req; let rep = wire * 10; let text = "[rep]";
+           let call_id = |n: i64| {
+               let t = sys::net::call_id(rep); seq n { req <- n; await(t); rep }
+           };
+           let subscribe = |n: i64| {
+               let t: Result<i64, [`InvalidCast(string), `SubscribeError(string)]> =
+                   sys::net::subscribe(text);
+               seq n { req <- n; await(t); rep }
+           };
+           let write = |n: i64| {
+               let t = sys::net::write(text, 1); seq n { req <- n; await(t); rep }
+           };
+           let publish = |n: i64| {
+               let t = sys::net::publish(text, 1); seq n { req <- n; await(t); rep }
+           };
+           let list = |n: i64| {
+               let t = sys::net::list(text); seq n { req <- n; await(t); rep }
+           };
+           let timer = |n: i64| {
+               let t = sys::time::timer(duration:1.s, rep - 100);
+               seq n { req <- n; await(t); rep }
+           };
+           let watcher = |n: i64| {
+               let t = sys::fs::watch::create(rep); seq n { req <- n; await(t); rep }
+           };"#,
+        [
+            "call_id(go)",
+            "subscribe(go)",
+            "write(go)",
+            "publish(go)",
+            "list(go)",
+            "timer(go)",
+            "watcher(go)",
+        ]
+    ),
+    prints(
+        "[[[\"10\", i64:9], [\"20\", i64:24], [\"30\", i64:39]], \
+         [[\"10\", i64:9], [\"20\", i64:24], [\"30\", i64:39]], \
+         [[\"10\", i64:9], [\"20\", i64:24], [\"30\", i64:39]], \
+         [[\"10\", i64:9], [\"20\", i64:24], [\"30\", i64:39]], \
+         [[\"10\", i64:10], [\"20\", i64:25], [\"30\", i64:40]], \
+         [[\"10\", i64:9], [\"20\", i64:24], [\"30\", i64:39]], \
+         [[\"10\", i64:9], [\"20\", i64:24], [\"30\", i64:39]]]"
+    )
+);
+
+// An answer made of constants alone is new where it is born, as they are.
+run!(
+    an_answer_to_a_constant_is_this_runs,
+    runs!(
+        r#"let pick = |n: i64| { let t = rand::pick([7]); seq n { let r = await(t); r } };
+           let group = |n: i64| {
+               let t = array::group(7, |n, _| n == 1); seq n { let r = await(t); r }
+           };
+           let read = |n: i64| {
+               let t: i64 = json::read("7")$; seq n { let r = await(t); r }
+           };"#,
+        ["pick(go)", "group(go)", "read(go)"]
+    ),
+    prints(
+        "[[[\"7\", i64:7], [\"7\", i64:22], [\"7\", i64:37]], \
+         [[\"[7]\", i64:7], [\"[7]\", i64:22], [\"[7]\", i64:37]], \
+         [[\"7\", i64:7], [\"7\", i64:22], [\"7\", i64:37]]]"
+    )
+);
+
+// What lands in a later cycle than what it was made of is an event of its
+// own: a write, and what a builtin gives an element or a tick at a time. An
+// `await` of one takes a copy of the reply that stood.
+run!(
+    what_lands_in_a_later_cycle_is_a_new_event,
+    runs!(
+        r#"let mut req = 0; let mut wire = 0; wire <- req; let rep = wire * 10; let xs = [5, 6];
+           let read = |n: i64| {
+               let t = rep; seq n { req <- n; let r = await(t); r }
+           };
+           let write = |n: i64| {
+               let mut t = never(); t <- rep; seq n { req <- n; let r = await(t); r }
+           };
+           let iter = |n: i64| {
+               let t = array::iter([rep]); seq n { req <- n; let r = await(t); r }
+           };
+           let queue = |n: i64| {
+               let t = queue(#clock: rep, rep); seq n { req <- n; let r = await(t); r }
+           };
+           let range = |n: i64| {
+               let t = range(rep, rep + 1); seq n { req <- n; let r = await(t); r }
+           };
+           let level = |n: i64| {
+               let t = array::iter(xs); seq n { let r = await(t); r }
+           };"#,
+        ["read(go)", "write(go)", "iter(go)", "queue(go)", "range(go)", "level(go)"]
+    ),
+    prints(
+        "[[[\"10\", i64:9], [\"20\", i64:24], [\"30\", i64:39]], \
+         [[\"0\", i64:8], [\"10\", i64:23], [\"20\", i64:38]], \
+         [[\"0\", i64:8], [\"10\", i64:23], [\"20\", i64:38]], \
+         [[\"0\", i64:8], [\"10\", i64:23], [\"20\", i64:38]], \
+         [[\"0\", i64:8], [\"10\", i64:23], [\"20\", i64:38]], \
+         [[\"5\", i64:7], [\"5\", i64:22], [\"5\", i64:37]]]"
+    )
+);

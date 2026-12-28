@@ -390,6 +390,38 @@ that no earlier step of the run has read:
 first is gone; where every event matters, make the stream the trigger of
 a `seqq`, which queues them.
 
+A value computed from an event is as old as the event, so with `let v =
+json::read(reply)$` you can `await(v)` as you would `reply`. A write is
+different. It is an event of its own, a cycle after the value it writes
+was made, and nothing says how old that value was. So await the stream,
+not a variable the stream is written to:
+
+```graphix
+let mut request = 0;
+let mut wire = 0;
+wire <- request;
+let reply = wire * 10;
+
+let ask = |n: i64| {
+    let answer = reply;
+    seq n { request <- n; let r = await(answer); r }
+};
+
+let ask_copy = |n: i64| {
+    let mut answer = never();
+    answer <- reply;
+    seq n { request <- n; let r = await(answer); r }
+};
+```
+
+`ask` answers with the reply to its own request. When it is called from
+a step, the reply to the request before still stands, and the `await`
+waits past it. `ask_copy` answers with that old reply: `answer <- reply`
+writes it when the call starts, and the write is new. What a built-in
+gives in a later cycle than the one its input fired in is an event of its
+own too: each element of `array::iter`, `list::iter` and `range`, a value
+let out of a `queue`, the answer of an async call, a timer's tick.
+
 `await` is a step of its own: write `let r = await(e);` and use `r`
 after, or a bare `await(e);` to wait and discard. A step written
 `let r = live(e)` does not wait, it reads what `e` holds, and the check

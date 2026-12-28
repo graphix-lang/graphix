@@ -198,7 +198,11 @@ error, or a stop generation (seek/TLS upgrade) restart at the current
 position; active readers ignore the same handle. Re-delivery never
 rewinds. Queued lines at an unchanged position drain before the new
 reader reads (`design/async_sleep_outputs.md`). Raw `Apply` authors read args through
-`seam_arg`/`seam_tick`/`seam_value`. Configuration a fast fn derives
+`seam_arg`/`seam_tick`/`seam_value`. A value given in the cycle an
+argument fired in carries that argument's tag, or the join of the tags of
+those that fired: `seam_arg` and `Invocation::Fired` hand it over.
+`TagValue::fired` is for an event of the builtin's own, a reply or a
+tick (`design/seq_blocks.md`, `await(e)`). Configuration a fast fn derives
 from its args (a regex, a template registry) lives in a bounded
 thread-local `FastMemo`, never in state. A type-directed builtin
 (`str::parse`, the reads) declares its target `'b: Concrete`; the checker

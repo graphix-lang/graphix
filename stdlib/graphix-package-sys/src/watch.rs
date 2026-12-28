@@ -275,15 +275,15 @@ impl Apply for CreateWatcher {
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         use crate::sig::sys_watch_create::index as a;
-        let (poll_interval, pi_fired) = seam_arg(ctx, &mut from[a::poll_interval]);
-        let (batch_size, bs_fired) = seam_arg(ctx, &mut from[a::poll_batch_size]);
-        let trigger = seam_tick(from[a::trigger].update(ctx)).is_some();
+        let (poll_interval, pi_tag) = seam_arg(ctx, &mut from[a::poll_interval]);
+        let (batch_size, bs_tag) = seam_arg(ctx, &mut from[a::poll_batch_size]);
+        let trigger = seam_tick(from[a::trigger].update(ctx)).map(|tv| tv.tag());
         // a bad setting is an error when it is delivered, not every cycle after
         match poll_interval.and_then(|v| v.cast_to::<Option<Duration>>().ok().flatten()) {
             Some(pi) if pi < Duration::from_millis(100) => {
-                if pi_fired {
+                if pi_tag.is_fired() {
                     let e = errf!("WatchError", "poll_interval must be >= 100ms");
-                    return self.out.set(TagValue::fired(e));
+                    return self.out.set(TagValue::tagged(e, pi_tag));
                 }
             }
             Some(pi) => self.poll_interval = Some(pi),
@@ -291,15 +291,15 @@ impl Apply for CreateWatcher {
         }
         match batch_size.and_then(|v| v.cast_to::<Option<i64>>().ok().flatten()) {
             Some(bs) if bs < 0 => {
-                if bs_fired {
+                if bs_tag.is_fired() {
                     let e = errf!("WatchError", "batch_size must be >= 0");
-                    return self.out.set(TagValue::fired(e));
+                    return self.out.set(TagValue::tagged(e, bs_tag));
                 }
             }
             Some(bs) => self.batch_size = Some(bs),
             None => (),
         }
-        if trigger {
+        if let Some(tag) = trigger {
             let idmap = Arc::new(Mutex::new(AHashMap::default()));
             let (notify_tx, notify_rx) = mpsc::channel(10);
             let notify_tx = NotifyChan { tx: notify_tx, idmap: idmap.clone() };
@@ -315,18 +315,14 @@ impl Apply for CreateWatcher {
                 .build()
                 .map_err(|e| anyhow::anyhow!("{e:#}"))
                 .and_then(|c| c.start());
-            match watcher_result {
+            let v = match watcher_result {
                 Ok(watcher) => {
                     ctx.rt.watch(notify_rx);
-                    self.out.set(TagValue::fired(
-                        WATCHER_WRAPPER.wrap(WatcherValue { watcher, idmap }),
-                    ))
+                    WATCHER_WRAPPER.wrap(WatcherValue { watcher, idmap })
                 }
-                Err(e) => self.out.set(TagValue::fired(errf!(
-                    "WatchError",
-                    "failed to create watcher: {e:#}"
-                ))),
-            }
+                Err(e) => errf!("WatchError", "failed to create watcher: {e:#}"),
+            };
+            self.out.set(TagValue::tagged(v, tag))
         } else {
             self.out.ride()
         }
@@ -399,11 +395,11 @@ impl Apply for WatchApply {
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         use crate::sig::sys_watch_watch::index as a;
         let woke = self.slept.take();
-        let (interest, interest_fired) = seam_arg(ctx, &mut from[a::interest]);
-        let (watcher, watcher_fired) = seam_arg(ctx, &mut from[a::watcher]);
-        let (path, path_fired) = seam_arg(ctx, &mut from[a::path]);
-        let arg_fired = interest_fired || watcher_fired || path_fired;
-        let up = woke || arg_fired;
+        let (interest, interest_tag) = seam_arg(ctx, &mut from[a::interest]);
+        let (watcher, watcher_tag) = seam_arg(ctx, &mut from[a::watcher]);
+        let (path, path_tag) = seam_arg(ctx, &mut from[a::path]);
+        let arg_tag = interest_tag.join(watcher_tag).join(path_tag);
+        let up = woke || arg_tag.is_fired();
         if let Some(Ok(mut int)) =
             interest.map(|v| v.cast_to::<LPooled<Vec<WInterest>>>())
         {
@@ -426,7 +422,7 @@ impl Apply for WatchApply {
         {
             if let Some(wv) = a.downcast_ref::<WatcherValue>() {
                 let bind_id = BindId::new();
-                let tag = if arg_fired { Tag::FIRED } else { Tag::MOVED };
+                let tag = if arg_tag.is_fired() { arg_tag } else { Tag::MOVED };
                 let v = match wv.add(bind_id, path, interest) {
                     Ok(watched) => WATCH_VALUE_WRAPPER
                         .wrap(WatchValue { _watched: Arc::new(watched), bind_id }),

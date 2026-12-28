@@ -264,9 +264,10 @@ impl Apply for Timer {
             self.arm(ctx);
         }
         use crate::sig::sys_time_timer::index as a;
-        let (timeout, timeout_fired) = seam_arg(ctx, &mut from[a::timeout]);
-        let (repeat, repeat_fired) = seam_arg(ctx, &mut from[a::repeat]);
-        if (timeout_fired || repeat_fired)
+        let (timeout, timeout_tag) = seam_arg(ctx, &mut from[a::timeout]);
+        let (repeat, repeat_tag) = seam_arg(ctx, &mut from[a::repeat]);
+        let tag = timeout_tag.join(repeat_tag);
+        if tag.is_fired()
             && let (Some(Value::Duration(dur)), Some(repeat)) = (timeout, repeat)
         {
             match fires(&repeat) {
@@ -278,10 +279,11 @@ impl Apply for Timer {
                 None => {
                     self.stop(ctx);
                     self.timeout = None;
-                    return self.out.set(TagValue::fired(err!(
+                    let e = err!(
                         literal!("TimerError"),
                         "timer: repeat must be a bool or a number that is not negative"
-                    )));
+                    );
+                    return self.out.set(TagValue::tagged(e, tag));
                 }
             }
         }
@@ -362,10 +364,12 @@ impl Apply for Now {
         if tv.tag().is_bottom() {
             return self.out.set_bottom(tv.tag().triggers());
         }
-        if seam_tick(tv).is_some() {
-            self.out.set(TagValue::fired(Value::from(Utc::now())))
-        } else {
-            self.out.ride()
+        match seam_tick(tv) {
+            Some(tv) => {
+                let now = Value::from(Utc::now());
+                self.out.set(TagValue::tagged(now, tv.tag()))
+            }
+            None => self.out.ride(),
         }
     }
 

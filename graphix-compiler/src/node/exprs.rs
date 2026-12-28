@@ -1192,8 +1192,7 @@ impl Payments {
             && matches!(self.pending.front(), Some(Payment::Ready(_)))
             && let Some(Payment::Ready(value)) = self.pending.pop_front()
         {
-            let tag = if trigger.is_fired() { trigger.tag() } else { Tag::FIRED };
-            answer = Some(TagValue::tagged(value, tag));
+            answer = Some(TagValue::tagged(value, trigger.tag().or_fired()));
         }
         for payment in self.pending.iter().skip(self.sent) {
             let Payment::Ready(value) = payment else { break };

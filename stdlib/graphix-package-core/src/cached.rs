@@ -133,16 +133,14 @@ pub fn seam_value<'a>(tv: &'a TagValue) -> Option<&'a TagValue> {
 }
 
 /// The per-arg read for raw-Apply builtins: update the arg node and
-/// return `(value, fired)` — `None` for bottoms, and whether this
-/// delivery is an event. Every arg must be read every cycle, so call
-/// this for each of `from` unconditionally before any early return.
-pub fn seam_arg(ctx: &mut ExecCtx<'_>, node: &mut Node) -> (Option<Value>, bool) {
+/// return its value, `None` for a bottom, and how it fired, a bottom
+/// quiet: the join of several arguments' tags fired iff one of them did.
+/// Every arg must be read every cycle, so call this for each of `from`
+/// unconditionally before any early return.
+pub fn seam_arg(ctx: &mut ExecCtx<'_>, node: &mut Node) -> (Option<Value>, Tag) {
     match seam_value(node.update(ctx)) {
-        Some(tv) => {
-            let fired = tv.is_fired();
-            (Some(tv.value_cloned()), fired)
-        }
-        None => (None, false),
+        Some(tv) => (Some(tv.value_cloned()), tv.tag()),
+        None => (None, Tag::STALE),
     }
 }
 
@@ -151,8 +149,9 @@ pub fn seam_arg(ctx: &mut ExecCtx<'_>, node: &mut Node) -> (Option<Value>, bool)
 pub enum Invocation {
     /// nothing fired
     Quiet,
-    /// an argument fired and every argument holds a value
-    Fired,
+    /// an argument fired and every argument holds a value: the join of
+    /// their tags, which an answer given in this cycle carries
+    Fired(Tag),
     /// an argument is bottom, so the invocation is, carrying the joined
     /// production tag (triggers and `Tag::MOVED` preserved)
     Bottom(Tag),
@@ -352,13 +351,12 @@ impl CachedVals {
     /// its slot silently; a tainted one marks the slot's tag but keeps the
     /// value) and say what that means for the invocation.
     pub fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> Invocation {
-        let prod = self.update_full(ctx, from);
-        if self.any_bottom() {
-            Invocation::Bottom(prod.unwrap_or(Tag::STALE_BOTTOM))
-        } else if prod.is_some_and(|t| t.triggers()) {
-            Invocation::Fired
-        } else {
-            Invocation::Quiet
+        match self.update_full(ctx, from) {
+            tag if self.any_bottom() => {
+                Invocation::Bottom(tag.unwrap_or(Tag::STALE_BOTTOM))
+            }
+            Some(tag) if tag.triggers() => Invocation::Fired(tag),
+            Some(_) | None => Invocation::Quiet,
         }
     }
 
@@ -1113,7 +1111,7 @@ impl<T: EvalCachedAsync> Apply for CachedArgsAsync<T> {
     fn update(&mut self, ctx: &mut ExecCtx<'_>, from: &mut [Node]) -> &TagValue {
         self.t.attach(ctx);
         let invocation = self.cached.update(ctx, from);
-        let start = invocation == Invocation::Fired;
+        let start = matches!(invocation, Invocation::Fired(_));
         let event = ctx.event.variables.remove(&self.var.id);
         let mut reply = match &self.kept {
             None => event.map(|tv| tv.value()),
@@ -1233,20 +1231,17 @@ impl<T: EvalCachedAsync> Apply for CachedArgsAsync<T> {
                 }
             });
         }
-        let res = match (res, not_data) {
+        if let Some(v) = res {
             // a completed reply from a prior invocation wins the cycle
-            (Some(v), Some(e)) => {
+            if let Some(e) = not_data {
                 self.answer_next_cycle(ctx, e);
-                Some(v)
             }
-            (res, e) => res.or(e),
-        };
-        match res {
-            Some(v) => self.out.set(TagValue::fired(v)),
-            None => match invocation {
-                Invocation::Bottom(tag) => self.out.set_bottom_as(tag),
-                Invocation::Quiet | Invocation::Fired => self.out.ride(),
-            },
+            return self.out.set(TagValue::fired(v));
+        }
+        match (invocation, not_data) {
+            (Invocation::Fired(tag), Some(e)) => self.out.set(TagValue::tagged(e, tag)),
+            (Invocation::Bottom(tag), _) => self.out.set_bottom_as(tag),
+            (Invocation::Quiet | Invocation::Fired(_), _) => self.out.ride(),
         }
     }
 

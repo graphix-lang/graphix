@@ -3,7 +3,7 @@ use arcstr::literal;
 use futures::{channel::mpsc, future, prelude::*};
 use graphix_compiler::{
     Apply, BindId, BuiltIn, CBATCH_POOL, CompileCtx, CustomBuiltinType, Event, ExecCtx,
-    Node, Scope, Tag, TagValue,
+    Node, Scope, TagValue,
     effects::Effect,
     errf,
     expr::ExprId,
@@ -272,20 +272,20 @@ impl Apply for DbSubscribe {
                 self.stop();
                 self.out.set_bottom_as(tag)
             }
-            Invocation::Fired => {
+            Invocation::Fired(tag) => {
                 self.slept = WakeBit::default();
                 if self.abort.is_some()
                     && self.args.value(a::prefix) == prefix.as_ref()
                     && self.args.value(a::t) == t.as_ref()
                 {
-                    return self.out.retag(Tag::FIRED);
+                    return self.out.retag(tag);
                 }
                 self.bind_id = BindId::new();
                 if let Err(e) = self.watch(ctx) {
                     self.report(ctx, e);
                 }
                 let sub = SubscriptionValue { bind_id: self.bind_id };
-                self.out.set(TagValue::fired(SUBSCRIPTION_WRAPPER.wrap(sub)))
+                self.out.set(TagValue::tagged(SUBSCRIPTION_WRAPPER.wrap(sub), tag))
             }
             Invocation::Quiet => {
                 // a prefix's error was reported when the subscription fired
@@ -415,7 +415,7 @@ macro_rules! db_event_accessor {
                     }
                     // after a sleep, the standing subscription again
                     Invocation::Quiet if self.bind_id.is_some() => (),
-                    Invocation::Quiet | Invocation::Fired => {
+                    Invocation::Quiet | Invocation::Fired(_) => {
                         let sub = self.cached.value(crate::sig::$sig::index::sub);
                         let new_bid = sub.and_then(extract_sub_bind_id);
                         if new_bid != self.bind_id {

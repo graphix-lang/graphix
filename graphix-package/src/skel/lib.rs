@@ -111,7 +111,8 @@ impl Apply for Example {
             tv.with_value(|v| Value::Bool(matches!(v, Value::Error(_))))
         };
         match arg.update(ctx).view() {
-            TagView::Fired(tv) => self.out.set(TagValue::fired(is_err(tv))),
+            // the result is as new as what fired it: it keeps its tag
+            TagView::Fired(tv) => self.out.set(TagValue::tagged(is_err(tv), tv.tag())),
             TagView::Stale(tv) => self.out.set(TagValue::stale(is_err(tv))),
             // A bottom input sets the result bottom: it never rides the
             // value from before.
