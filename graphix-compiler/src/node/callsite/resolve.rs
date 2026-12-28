@@ -214,36 +214,6 @@ fn fn_def_fingerprint(def: &LambdaDef, ctx: &CompileCtx) -> u64 {
     walk.visit(def).0
 }
 
-// XCR claude for claude: [perf/high] A recursion whose arms each call a helper of their
-// own takes seconds to minutes to build. A small document editor with four helpers (the
-// probe) takes 8.6 s, against 0.27 s on 02006be5a and 1.2 s on b30e3195f; with helpers
-// added one at a time it is 1.1 s for 2, 4.4 s for 3, 19 s for 4 and about 2 minutes of
-// CPU for 6, where 02006be5a stays under 0.5 s. `--check` is instant. This counts a
-// call only when its target is already on the resolving stack, and skips a helper that
-// leads back to the recursion through its function argument, so the product stays at 1
-// down to the depth cap while the tree branches at every level. Count a call that is
-// handed, or captures, a function that reaches a source being resolved. (rev1227-36) is
-// fixed for one helper only. probe:
-// design/review-2026-12-26/repro/rev1228-30-helper-per-arm-compile.gx (rev1228-30)
-// 2026-12-27 claude: Seen while fixing (rev1228-29), which leaves this open: two
-// collection calls a level cost the same way with no helper at all. A recursion of
-// depth 2 that sums a list::map and a map::fold, each callback recursing with a new
-// closure, takes 23 G instructions under --no-fusion and 46 G fused, where 02006be5a
-// takes 1.4 G; either collection alone takes 2.2 G. probe:
-// design/review-2026-12-26/repro/rev1228-30-two-collections-per-level.gx
-// 2026-12-28 claude: A body's fan-out now counts each call that leads back into a
-// definition being resolved, by a function it is handed, by one its callee captures, or
-// by a let name of either, and the cap applies to a call that leads back only where the
-// definition it leads to is over it, so a nest in the body of a plain recursion stays
-// whole. Instructions, before to after (02006be5a): the editor probe 119 G to 2.2 G
-// (2.8 G); four helpers 110 G to 1.15 G (2.0 G); ten 1.3 G (3.1 G); two-collections 53
-// G to 4.3 G (1.7 G), and with one argument value, so without a level opening again,
-// 1.71 G (1.65 G): the rest is (fix27-d-01).
-// lang::image::a_recursion_with_a_helper_per_arm_builds_few_instances and
-// a_recursion_that_branches_builds_few_instances pin the instances built and fail
-// without the fix, as do the jit runs of
-// lang::functions::reentry_cap_does_not_stop_a_nest_inside_a_recursion_native and
-// .._of_a_handed_helper_native.
 /// How many calls of the body of `apply`, and of the defaults in `args`, make
 /// a recursion's tree branch: each of a definition being resolved, or that
 /// leads back into one. 1 where the cap has no use for the number.
