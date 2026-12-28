@@ -457,9 +457,6 @@ pub struct Known {
     /// it and no value meets all that is demanded of it, it is no type:
     /// no use of the instance gives it a value.
     pub(crate) copied: bool,
-    /// A copied scheme cell that had no lower bounds or feeders in its
-    /// definition (a formal parameter whose sibling arguments constrain it).
-    pub(crate) copied_formal: bool,
     /// The check that bounded it has it in its list.
     pub(crate) listed: bool,
     /// The uses waiting on what flows into the cell, whether each has met a
@@ -516,7 +513,6 @@ impl Known {
             demanded,
             made,
             copied,
-            copied_formal,
             listed,
             uses,
             left,
@@ -527,7 +523,6 @@ impl Known {
             && !demanded
             && !made
             && !copied
-            && !copied_formal
             && !listed
             && uses.is_empty()
             && left.is_empty()
@@ -2068,10 +2063,6 @@ fn quantified(v: &TVar) -> bool {
 /// ([`Known::copied`]).
 fn copied(v: &TVar) -> bool {
     v.peek(|c| c.solving.as_ref().is_some_and(|k| k.copied))
-}
-
-fn copied_formal(v: &TVar) -> bool {
-    v.peek(|c| c.solving.as_ref().is_some_and(|k| k.copied_formal))
 }
 
 /// Whether `v` is a cell of the definition closing over `depth` that its

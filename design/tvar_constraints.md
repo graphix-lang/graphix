@@ -121,6 +121,8 @@ Each line is `ok PROGRAM` or `no "text" PROGRAM`, as `--check` judges it.
 | a destructuring `let`'s annotation gives each name its part, as a bound above and below: no write widens one. A bare variable writes no part | `Solving::select_route_at`, `destructure_let` |
 | a use decides nothing | `Solving::arrive` |
 | a value a type-directed operation makes takes its type from what is asked of it | `Solving::fixed` (`made_by_type`) |
+| what is asked of it through a generic function is what is asked of the instance's own cells, however many functions the program put between: the type of an argument beside it is asked only where nothing else is, and only through a parameter that may hold more than the variable (`['a, null]`) | `Solving::upper_demand`, `Known::copied` |
+| a cell the value passed as open on its way to what is asked, and that was decided meanwhile, asks its type too, so the value is all that every cell above it takes | `Solving::upper_demand` |
 
 ```graphix,cases
 ok let mut x = never(); x <- 1; x <- "s"; x
@@ -131,6 +133,9 @@ no "i64 does not contain string" let mut {x}: {x: i64} = {x: 1}; let r = &mut x;
 ok let mut (a, b): ([i64, string], i64) = (1, 2); a <- "s"; a
 ok let (a, b): 'x = any((1, 2), ("s", 3)); a
 ok let v: i64 = str::parse("1")$; v
+ok let w = |x, y| opt::or_default(x, y); let v: Array<[i64, null]> = w(json::read("null")$, [1]); v
+ok let w = |x, y| opt::or_default(x, y); w(str::parse("1")$, 0) + 1
+no "JsonData refuses" let w = |x, y| opt::or_default(x, y); let v: [i64, string] = w(json::read("1")$, 1); v
 no "must be known here" let f = |x: 'a, y: 'a| -> 'a y; f(str::parse("1"), 1)
 ```
 
@@ -177,10 +182,10 @@ no "must be known here" let f = |x: 'a, y: 'a| -> 'a y; f(str::parse("1"), 1)
 | two reads of a definition (a field, an element, a call, an update, a select, the parts of a type above a cell) give the same only where they do the same with the same types and all that either takes is the same, cells already found to be one counted as one (so two equal chains of reads become one at once): of `f0(f0(x))`, where an arm of `f0` gives `x`, both selects take `x` and the outer one alone takes what the inner one gives, so as one they would give the inner one's bindings its own result | `Read::alike` |
 | a type-directed cell nothing flows into is no type where the type demanded of it holds a cell it flows into: fixed at that type it would hold itself | `Solving::fixed`, `bounds::takes` |
 | a type-directed cell nothing flows into that is asked for as one declared variable of a definition is that variable where the variable's own bounds hold whatever else is asked of the cell: the result of `math::zero()` used as a function's `'a: Number + Singleton` is `'a`, each instance's own type, where the cell's bound `Number` alone made it `Number`, which no declared variable takes | `Solving::fixed` (`as_declared`) |
-| the types demanded of a type-directed cell nothing flows into are met by picking an existing demand (or unique member of a union demand) that every other demand holds | `Solving::meet` |
+| the types demanded of a type-directed cell nothing flows into are met by picking an existing demand (or unique member of a union demand) that every other demand holds, one with no open cell before one that has any: `[Array<Row>, null]` and `Array<'a>` meet in `Array<Row>` | `Solving::meet` |
 | a cell that flows into a deeper cell held to one type is held to one type too: a bound is kept by the deeper side, so the shallower cell keeps the types the deeper one is held to and not the cell. With nothing flowing into it it is no type, where fixed at those types it would flow on as a value of each; given two, it is refused whether they come before the deeper cell's definition or after | `Solving::arrive` |
 | a type with a part nothing reaches (a tuple, struct or variant holding bottom) is judged by its shape in every relation, the part fitting any type as bottom does: the check and the build hold it alike, written in place or bound first. A select routes such a type down no arm, so what its arms' tests admit judges its shape where it is routed, as the bound they put on a scrutinee nothing has decided does | `Solving::select_shape`, `bounds::admitted` |
-| a type-directed cell fixed by what is asked of it holds that type for the cells fixed after it, and `fix_cells` fixes constraining flowing cells (`copied_formal` / `singleton`), then `reads_type` empty cells, then remaining flowing and empty cells; `Solving::fixed` walks upward through open undecided cells without forcing sibling lower bounds. A cell nothing decided while a cell that flows into it was being fixed around it is fixed again once that cell is, and asks nothing of it meanwhile | `Solving::settled`, `Solving::fix_cells`, `Solving::fixed`, `Solving::fix_cell` |
+| a type-directed cell fixed by what is asked of it holds that type for the cells fixed after it, and `fix_cells` fixes constraining flowing cells (`singleton`), then `reads_type` empty cells, then remaining flowing and empty cells; `Solving::fixed` walks upward through open undecided cells without forcing sibling lower bounds. A cell nothing decided while a cell that flows into it was being fixed around it is fixed again once that cell is, and asks nothing of it meanwhile | `Solving::settled`, `Solving::fix_cells`, `Solving::fixed`, `Solving::fix_cell` |
 | a scheme's variable no instance could change is copied as its value, the union of what flows into it and into each cell it holds as a bound: a cell that closed before a shallower one took its type holds that one as a bound and was given nothing since | `Solving::copy_frozen`, `bounds::frozen` |
 | a write through a reference takes its shape from a writable reference asked of the cell, never from a read-only one: a read of `*r` asks only that `r` be a reference, so a parameter read and written through is each call's reference | `Use::Write`, `Solving::apply_use` |
 | a writable place through a dereference (`&mut (*r)[i]`, `&mut *r`) writes through `r`: what `*r` reads is written back whole, so the place's root is exactly `r`'s referent and `r` is writable | `node/place.rs` (`ByRef::typecheck0_with`) |

@@ -125,7 +125,8 @@ type, an annotation, an operator, the annotation its call's result goes
 to. It takes nothing from a sibling argument, so passed for a bare
 variable it is refused, "the type 'b must be known here, an operation
 reads it to know what to make: annotate where its result goes": annotate
-the read, or the call's result.
+the read, or the call's result. A function you write around the generic
+one changes none of this: `w` below is annotated as `opt::or_default` is.
 
 ```graphix,cases
 ok opt::or_default(str::parse("5")$, 0)
@@ -133,6 +134,7 @@ no "annotate where its result goes" let f = |x: 'a, y: 'a| -> 'a y; f(1, str::pa
 no "annotate where its result goes" let f = |x: 'a, y: 'a, k: fn(v: 'a) -> i64| -> 'a y; f(str::parse("5"), 1, |v| 0)
 ok let f = |x: 'a, y: 'a| -> 'a y; let p: [i64, Error<`ParseError(string)>] = str::parse("1"); f(p, 1)
 ok let f = |x: 'a, y: 'a| -> 'a y; let r: [i64, Error<`ParseError(string)>] = f(str::parse("1"), 1); r
+ok let w = |x, y| opt::or_default(x, y); let r: [i64, string] = w(str::parse("a")$, 1); r
 ```
 
 ## Unions in a signature

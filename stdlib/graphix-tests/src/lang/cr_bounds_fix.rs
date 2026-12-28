@@ -212,6 +212,138 @@ run!(
     )
 );
 
+// A generic function called through functions the program writes asks of a
+// read what it asks called directly: the result's annotation, whatever the
+// argument beside it is.
+run!(
+    typed_read_through_wrappers_uses_result_annotation,
+    r#"{
+        let j = r"[1, null]";
+        let w = |x, y| opt::or_default(x, y);
+        let w2 = |x, y| w(x, y);
+        let three = |x, y, z| { let u = z + 1; opt::or_default(x, y) };
+        let make = |k| |x, y| opt::or_default(x, y);
+        let made = make(0);
+        let s = {f: |x, y| opt::or_default(x, y)};
+        let rec again = |n, x, y| select n { 0 => opt::or_default(x, y), n => again(n - 1, x, y) };
+        let load = |s, d| w(json::read(s)$, d);
+        let fold = |x, y| array::fold([x, y], [], |a, e| array::concat(a, e));
+        let push = |x, y| array::push(x, y);
+        let a: Array<[i64, null]> = w(json::read(j)$, [1]);
+        let b: Array<[i64, null]> = w2(json::read(j)$, [1]);
+        let c: Array<[i64, null]> = three(json::read(j)$, [1], 2);
+        let d: Array<[i64, null]> = made(json::read(j)$, [1]);
+        let e: Array<[i64, null]> = s.f(json::read(j)$, [1]);
+        let f: Array<[i64, null]> = again(2, json::read(j)$, [1]);
+        let g: Array<[i64, null]> = load(j, [1]);
+        let h: Array<[i64, null]> = fold(json::read(j)$, [1]);
+        let i: Array<[i64, null]> = push(json::read(j)$, 1);
+        let k: [i64, string] = w2(str::parse("a")$, 1);
+        let l: Array<[i64, null]> = w2(pack::read(pack::write_bytes([1, null])$)$, [1]);
+        (a, b, c, d, e, f, g, h, i, k, l)
+    }"#,
+    prints(
+        r#"[[i64:1, null], [i64:1, null], [i64:1, null], [i64:1, null], [i64:1, null], [i64:1, null], [i64:1, null], [i64:1, null, i64:1], [i64:1, null, i64:1], "a", [i64:1, null]]"#
+    )
+);
+
+// A read asked for by two variables, one of which may itself be the null the
+// other one allows, is asked for as one flat union.
+run!(
+    typed_read_asked_through_nested_options,
+    r#"{
+        let w = |x, y| opt::or_default([x, opt::or_default(x, y)][0]$, y);
+        let r: Array<[i64, null]> = w(json::read(r"[1, null]")$, [1]);
+        r
+    }"#,
+    prints("[i64:1, null]")
+);
+
+// A read asked for as `['a, null]` and as `'a`, with only the argument beside
+// it to say what `'a` is, is an `'a`: never the wider of the two.
+run!(
+    typed_read_asked_twice_by_one_variable,
+    r#"{
+        let f = |x, y: ['a, null]| -> 'a opt::or_default(select true { true => x, false => y }, x);
+        let w = |x, y| f(x, y);
+        let r = w(json::read(r"[2]")$, [1]);
+        (f(json::read(r"[3]")$, [1]), r)
+    }"#,
+    prints("[[i64:3], [i64:2]]")
+);
+
+// A read given to a generic call and to an annotated place is what the place
+// asks: the argument beside it in the call decides nothing while something
+// else is asked. Where nothing else is, it does.
+run!(
+    typed_read_asked_by_a_place_and_beside_an_argument,
+    r#"{
+        let a = json::read(r"[2]")$;
+        let used = opt::or_default(a, [null]);
+        let r: Array<[i64, null]> = a;
+        let f = |x, y| { let u = opt::or_default(y, x); (y, u) };
+        let g: (Array<[i64, null]>, Any) = f([null], json::read(r"[3]")$);
+        let b = str::parse("2")$;
+        let sum = opt::or_default(b, 1) + 1;
+        let whole: [i64, f64, null] = b;
+        let c = json::read(r"[4]")$;
+        let d = opt::or_default(c, [1]);
+        (r, used, g, whole, sum, d)
+    }"#,
+    prints("[[i64:2], [i64:2], [[i64:3], [i64:3]], i64:2, i64:3, [i64:4]]")
+);
+
+// A read asked for as a record of two variables takes each field from what is
+// asked of its variable: one from the annotation, the other from its argument.
+run!(
+    typed_read_of_a_record_asks_each_variable,
+    r##"{
+        let j = r#"{"a": [1, null], "b": 2}"#;
+        let first = |x: {a: 'a, b: 'b}, y: 'a, z: 'b| -> 'a select true { true => x.a, false => y };
+        let or = |x: ['c, null], d: 'c| -> 'c opt::or_default(x, d);
+        let w = |x, y, z| first(x, y, z);
+        let nested = |x, y, z| first(or(x, {a: y, b: z}), y, z);
+        let r: Array<[i64, null]> = w(json::read(j)$, [1], 2);
+        let s: Array<[i64, null]> = nested(json::read(j)$, [1], 2);
+        let v = json::read(r#"{"a": [1], "b": null}"#)$;
+        let q: Array<i64> = first(v, [1], 2);
+        let t: {a: Array<i64>, b: [i64, null]} = v;
+        (r, s, q, t)
+    }"##,
+    prints(r#"[[i64:1, null], [i64:1, null], [i64:1], [["a", [i64:1]], ["b", null]]]"#)
+);
+
+// A read asked for as a union by a place and as an array by a generic call is
+// the one member of the union the call takes, whole: not the array of what the
+// call's other argument holds.
+run!(
+    typed_read_asked_as_a_union_and_as_an_array_is_the_member,
+    r#"{
+        let v = json::read(r"[1, null]")$;
+        let c: [Array<[i64, null]>, null] = v;
+        let w = |v| array::concat([2], v);
+        let x = json::read(r"[3, null]")$;
+        let d: [Array<[i64, null]>, null] = x;
+        let mut cache: [Array<i64>, null] = null;
+        let rows = json::read(r"[4, 5]")$;
+        cache <- rows;
+        (array::concat([1], v), w(x), array::len(rows))
+    }"#,
+    prints("[[i64:1, i64:1, null], [i64:2, i64:3, null], i64:2]")
+);
+
+// What a direct call refuses of the annotation, a call through a wrapper does.
+run!(
+    typed_read_through_wrapper_refuses_an_untagged_annotation,
+    r#"{
+        let w = |x, y| opt::or_default(x, y);
+        let r: [i64, string] = w(json::read("1")$, 1);
+        r
+    }"#,
+    refused("JsonData refuses [i64, null, string]");
+    FuseExpect::None
+);
+
 run!(
     typed_read_unannotated_generic_sibling_refused,
     r#"{

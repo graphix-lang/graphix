@@ -2,10 +2,10 @@ use super::generalize::negative_cells;
 use super::uses::{shaped, strippable};
 use super::{
     Asked, CallRole, Cells, Comparison, HeldBack, Kept, Left, Pending, Polarity,
-    ScopeMark, Solving, TypeSeen, Use, cells_of, collect_negative_open_in, copied_formal,
-    debug, decided, decided_in, deep, demanded, feeders, fixes, flowing,
-    for_each_head_member, inflow_cells, is_predicate, known, made_by_type, map_cells,
-    open, open_cells, outflow_cells, placed, quantified, reads_type,
+    ScopeMark, Solving, TypeSeen, Use, cells_of, collect_negative_open_in, copied, debug,
+    decided, decided_in, deep, demanded, feeders, fixes, flowing, for_each_head_member,
+    inflow_cells, is_predicate, known, made_by_type, map_cells, open, open_cells,
+    outflow_cells, placed, quantified, reads_type,
     relate::{join_flows, stands_for, within_no_error},
     rep, shallow, singleton, takes, traced_cells, union_of, unmet_use, use_at, use_count,
     use_outs, uses, with,
@@ -3068,13 +3068,16 @@ impl Solving {
     /// Walk upper bounds above `v` (skipping open non-quantified non-singleton
     /// cells), meet them with `q_group` skolemization, and resolve against
     /// declared `variables` (`as_declared`). When `explicit_only` is `true`,
-    /// probes only explicit upper demands above an open `copied_formal` without
-    /// sibling fallback or side effects on `v`.
+    /// probes only explicit upper demands above an instance's open cell
+    /// (`copied`), without sibling fallback or side effects on `v`. A demand
+    /// that names an instance's cell only an argument beside `v` decides
+    /// counts where nothing else is demanded (`ask_beside`).
     fn upper_demand(
         &mut self,
         env: &Env,
         v: &TVar,
         explicit_only: bool,
+        mut ask_beside: bool,
         visiting: &mut SmallVec<[usize; 4]>,
         mut substituted_uppers: Option<&mut SmallVec<[Type; 2]>>,
     ) -> Result<Option<Type>> {
@@ -3096,7 +3099,7 @@ impl Solving {
             let mut demands: SmallVec<[Type; 4]> = SmallVec::new();
             let mut variables: SmallVec<[Type; 2]> = SmallVec::new();
             let mut predicates: SmallVec<[Type; 4]> = SmallVec::new();
-            let mut fallback_formals: SmallVec<[TVar; 2]> = SmallVec::new();
+            let mut passed: SmallVec<[TVar; 4]> = SmallVec::new();
             let mut seen_above: LPooled<AHashSet<usize>> = LPooled::take();
             seen_above.insert(addr);
             let mut above_work: SmallVec<[Type; 4]> = SmallVec::new();
@@ -3112,7 +3115,19 @@ impl Solving {
                 above_work.extend(v.cell_upper());
             }
             let mut idx = 0;
-            while idx < above_work.len() {
+            let mut beside: SmallVec<[Type; 2]> = SmallVec::new();
+            loop {
+                if idx == above_work.len() {
+                    ask_beside = !explicit_only
+                        && !ask_beside
+                        && demands.is_empty()
+                        && variables.is_empty()
+                        && !beside.is_empty();
+                    if !ask_beside {
+                        break;
+                    }
+                    above_work.append(&mut beside);
+                }
                 let u = above_work[idx].clone();
                 idx += 1;
                 if let Type::TVar(c) = &u
@@ -3129,12 +3144,9 @@ impl Solving {
                 {
                     if !explicit_only
                         && !c.is_bound()
-                        && decided_in(Some(env), c)
-                        && copied_formal(c)
-                        && !self.fixing.contains(&c.cell_addr())
-                        && !fallback_formals.iter().any(|f| f.same_cell(c))
+                        && !passed.iter().any(|p| p.same_cell(c))
                     {
-                        fallback_formals.push(c.clone());
+                        passed.push(c.clone());
                     }
                     if seen_above.insert(c.cell_addr()) {
                         above_work.extend(c.cell_declared().into_iter().filter(|u| {
@@ -3157,16 +3169,27 @@ impl Solving {
                     let mut neg: SmallVec<[TVar; 8]> = SmallVec::new();
                     negative_cells(&u, true, &mut neg);
                     let mut repl: SmallVec<[(usize, Type); 2]> = SmallVec::new();
+                    let mut unasked = false;
                     for w in open_cells(&u) {
-                        if copied_formal(&w)
+                        if copied(&w)
                             && !singleton(&w)
                             && !quantified(&w)
                             && !neg.iter().any(|n| n.same_cell(&w))
-                            && let Some(d) =
-                                self.upper_demand(env, &w, true, visiting, None)?
                         {
-                            repl.push((w.cell_addr(), d));
+                            match self
+                                .upper_demand(env, &w, true, ask_beside, visiting, None)?
+                            {
+                                Some(d) => repl.push((w.cell_addr(), d)),
+                                None => {
+                                    unasked |= !visiting.contains(&w.cell_addr())
+                                        && !self.singleton_above(&w)
+                                }
+                            }
                         }
+                    }
+                    if unasked && !ask_beside {
+                        beside.push(u);
+                        continue;
                     }
                     let resolved = if repl.is_empty() {
                         u
@@ -3179,6 +3202,7 @@ impl Solving {
                                 .find(|(a, _)| *a == cell.cell_addr())
                                 .map(|(_, d)| d.clone())
                         })
+                        .normalize()
                     };
                     for w in open_cells(&resolved) {
                         if !visiting.contains(&w.cell_addr())
@@ -3229,14 +3253,25 @@ impl Solving {
                     demands.push(u)
                 }
             }
+            match (demands.is_empty(), substituted_uppers) {
+                (false, _) => demands.append(&mut beside),
+                (true, Some(sub)) => sub.append(&mut beside),
+                (true, None) => (),
+            }
             if !explicit_only {
-                if demands.is_empty()
+                let by_sibling = demands.is_empty()
                     && variables.is_empty()
-                    && !fallback_formals.is_empty()
-                    && !(made_by_type(v) && !self.asked_of_above(env, v))
-                {
-                    for c in fallback_formals {
+                    && !(made_by_type(v) && !self.asked_of_above(env, v));
+                for c in passed {
+                    if by_sibling
+                        && copied(&c)
+                        && decided_in(Some(env), &c)
+                        && !self.fixing.contains(&c.cell_addr())
+                    {
                         self.fix(env, &c)?;
+                    }
+                    // the walk decided a cell it had passed as open
+                    if c.is_bound() && !self.fixed_again_after(&c, v) {
                         let u = shallow(&Type::TVar(c));
                         if says(env, &u) && !matches!(u, Type::Bottom) {
                             demands.push(u);
@@ -3386,7 +3421,7 @@ impl Solving {
         let mut flows: SmallVec<[Type; 4]> = SmallVec::new();
         let mut around: Option<TVar> = None;
         let single = singleton(v);
-        let fix_made = !decided_in(Some(env), v) && !(copied_formal(v) || single);
+        let fix_made = !decided_in(Some(env), v) && !(copied(v) || single);
         let fed = feeders(v).into_iter().filter(|u| !quantified(u)).map(Type::TVar);
         let mut lowers: SmallVec<[Type; 4]> =
             v.cell_lower().into_iter().chain(fed).collect();
@@ -3477,6 +3512,7 @@ impl Solving {
                     .upper_demand(
                         env,
                         v,
+                        false,
                         false,
                         &mut SmallVec::new(),
                         Some(substituted_uppers),
@@ -3662,6 +3698,15 @@ impl Solving {
         })
     }
 
+    // CR claude for claude: [bug/low] What is asked of a cell through a field of it is
+    // not among what `upper_demand` walks (a `Use::Field`'s `out`, not an upper bound),
+    // so `let v = opt::or_default(json::read(k)$, {a: [1], b: 2}); let r: Array<[i64,
+    // null]> = v.a` makes the read at the type of the argument beside it and fails at
+    // run time on a null in `a`, where annotating `v` reads it. Count the `out` of a
+    // cell's fields as a demand of that field, or stop asking the argument where a
+    // field is asked. Every build so far has this. probe:
+    // design/review-2026-12-26/repro/fix27-b-02-read-asked-through-a-field.gx
+    // (fix27-b-02)
     /// Whether a type is asked of the cell `v`, read up through the cells
     /// it flows into and never from what else flows into those.
     fn asked_of_above(&self, env: &Env, v: &TVar) -> bool {
@@ -3868,16 +3913,16 @@ mod test {
     }
 
     #[test]
-    fn fixed_prefers_explicit_upper_demand_over_sibling_copied_formal() {
+    fn fixed_prefers_explicit_upper_demand_over_sibling_copied() {
         crate::typ::bounds::scoped(|| {
             let (env, _) = typed(&[], "null");
-            // 1) Direct copied_formal with sibling i64 and explicit upper [i64, f64].
+            // 1) Direct copied with sibling i64 and explicit upper [i64, f64].
             let mut s = Solving::default();
             let (r, tr) = var("r");
             let (a, ta) = var("a");
             s.track(&r);
             s.track(&a);
-            super::super::known_mut(&a, |k| k.copied_formal = true);
+            super::super::known_mut(&a, |k| k.copied = true);
             s.declare(&r, Type::Bound(Bound::Concrete));
             s.constrain(&env, &parsed(&env, "i64"), &ta).unwrap();
             s.constrain(&env, &tr, &ta).unwrap();
@@ -3894,7 +3939,7 @@ mod test {
             for cell in [&r2, &a2, &e2] {
                 s2.track(cell);
             }
-            super::super::known_mut(&a2, |k| k.copied_formal = true);
+            super::super::known_mut(&a2, |k| k.copied = true);
             s2.declare(&r2, Type::Bound(Bound::Concrete));
             let arr_e = Type::Array(crate::TypArc::new(te2));
             s2.constrain(&env, &arr_e, &ta2).unwrap();
@@ -3912,7 +3957,7 @@ mod test {
             let (a3, ta3) = var("a3");
             s3.track(&r3);
             s3.track(&a3);
-            super::super::known_mut(&a3, |k| k.copied_formal = true);
+            super::super::known_mut(&a3, |k| k.copied = true);
             s3.declare(&r3, Type::Bound(Bound::Concrete));
             s3.constrain(&env, &parsed(&env, "i64"), &ta3).unwrap();
             let opt_a3 =
@@ -3926,14 +3971,14 @@ mod test {
                     && got3.contains(&env, &want3).unwrap()
             );
 
-            // 4) Unannotated direct copied_formal (`r <= 'a` with sibling `i64` only)
+            // 4) Unannotated direct copied (`r <= 'a` with sibling `i64` only)
             //    has no explicit demand above, so `Concrete` refuses it.
             let mut s4 = Solving::default();
             let (r4, tr4) = var("r4");
             let (a4, ta4) = var("a4");
             s4.track(&r4);
             s4.track(&a4);
-            super::super::known_mut(&a4, |k| k.copied_formal = true);
+            super::super::known_mut(&a4, |k| k.copied = true);
             s4.declare(&r4, Type::Bound(Bound::Concrete));
             s4.constrain(&env, &parsed(&env, "i64"), &ta4).unwrap();
             s4.constrain(&env, &tr4, &ta4).unwrap();
@@ -3955,7 +4000,7 @@ mod test {
                 let (a, ta) = var("a");
                 s.track(&r);
                 s.track(&a);
-                super::super::known_mut(&a, |k| k.copied_formal = true);
+                super::super::known_mut(&a, |k| k.copied = true);
                 s.declare(&a, parsed(&env, bound_src));
                 s.declare(&r, Type::Bound(Bound::Concrete));
                 s.declare(&r, Type::Bound(Bound::NoError));
@@ -3975,7 +4020,7 @@ mod test {
             let (a, ta) = var("a");
             s.track(&r);
             s.track(&a);
-            super::super::known_mut(&a, |k| k.copied_formal = true);
+            super::super::known_mut(&a, |k| k.copied = true);
             s.declare(&a, parsed(&env, "Any"));
             s.declare(&r, Type::Bound(Bound::Concrete));
             s.declare(&r, Type::Bound(Bound::NoError));

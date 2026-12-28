@@ -1,0 +1,11 @@
+// A read whose value is asked for only through a field is made at the type of the
+// argument beside it, not at the field's annotation.
+// run: graphix --no-cache fix27-b-02-read-asked-through-a-field.gx
+// expected: r [1, null], as `let v: {a: Array<[i64, null]>, b: i64} = ..; let r = v.a` gives
+// observed on 02006be5a, b30e3195f, 1c39084dd and fix27-b: nothing printed;
+//   `InvalidCast("a\[1\]: can't cast null to i64: no primitive conversion")`
+let k = r#"{"a": [1, null], "b": 2}"#;
+let v = opt::or_default(json::read(k)$, {a: [1], b: 2});
+let r: Array<[i64, null]> = v.a;
+println("r [r]");
+sys::exit(sys::time::after_idle(duration:300.ms, 0))

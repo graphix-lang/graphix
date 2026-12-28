@@ -1330,8 +1330,6 @@ impl Solving {
         for (graph, slot_idx, n) in made_schemes {
             let slot = &graph.slots[slot_idx as usize];
             let dlen = slot.declared_len as usize;
-            let orig_lower_empty = slot.lower.is_empty();
-            let orig_feeders_empty = slot.feeders.is_empty();
             let mut lower: SmallVec<[Type; 1]> = slot
                 .lower
                 .iter()
@@ -1447,7 +1445,7 @@ impl Solving {
                 c.above.set(declared, upper);
                 let k = c.solving.get_or_insert_default();
                 k.copied = true;
-                // CR claude for claude: [bug/high] The wrong read of (rev1227-19) is
+                // XCR claude for claude: [bug/high] The wrong read of (rev1227-19) is
                 // still there one wrapper away. `let w = |x, y| opt::or_default(x, y);
                 // let r: Array<[i64, null]> = w(json::read(r"[1, null]")$, [1])` fails
                 // at run time, "can't cast null to i64", where the direct call gives
@@ -1459,7 +1457,25 @@ impl Solving {
                 // build so far has this. probe:
                 // design/review-2026-12-26/repro/rev1228-39-wrapped-read-sibling.gx
                 // (rev1228-39)
-                k.copied_formal = orig_lower_empty && orig_feeders_empty;
+                // 2026-12-28 claude: What is asked of a read through a generic
+                // function is now walked through every cell an instance copied
+                // (Known::copied), not only through those whose scheme cell was empty:
+                // the copied_formal mark and both places that set it are deleted.
+                // Three neighbours fixed in Solving::upper_demand: a demand only the
+                // argument beside the read decides is asked only where nothing else is
+                // (a read used in the call and in an annotated place failed the same
+                // way); a cell passed while open and decided by the walk asks its type
+                // too (a read asked for as 'a and ['a, null] got the wider one, and
+                // its instance panicked the build); and the union put together from a
+                // substituted demand is flat. Tests that fail without the fix:
+                // lang::cr_bounds_fix::{typed_read_through_wrappers_uses_result_annotation,
+                // typed_read_asked_through_nested_options,
+                // typed_read_asked_twice_by_one_variable,
+                // typed_read_asked_by_a_place_and_beside_an_argument,
+                // typed_read_of_a_record_asks_each_variable,
+                // typed_read_asked_as_a_union_and_as_an_array_is_the_member,
+                // typed_read_through_wrapper_refuses_an_untagged_annotation}, and
+                // the refused line of w in design/tvar_constraints.md.
                 k.feeders = feeds;
                 k.from = sent_from;
                 k.made = slot.made;
@@ -1708,9 +1724,8 @@ impl Solving {
                         })
                         .collect()
                 };
-            let orig_lower = lower;
             let mut lower: SmallVec<[Type; 1]> =
-                all(self, &orig_lower, copies, schemes, copied_selects);
+                all(self, &lower, copies, schemes, copied_selects);
             let declared: SmallVec<[Type; 1]> =
                 all(self, &declared, copies, schemes, copied_selects);
             let upper: SmallVec<[Type; 1]> =
@@ -1756,7 +1771,6 @@ impl Solving {
                 c.above.set(declared, upper);
                 let k = c.solving.get_or_insert_default();
                 k.copied = true;
-                k.copied_formal = orig_lower.is_empty() && fed.is_empty();
                 k.feeders = feeds;
                 k.from = sent_from;
                 // a call the definition makes makes it in every instance
