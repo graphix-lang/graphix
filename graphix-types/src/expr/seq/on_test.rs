@@ -362,6 +362,12 @@ fn on_block_and_lambda_derefs_mark_uniformly_in_place() {
              false => 0 } }, `None => 0 }",
         ),
         (
+            "on k { array::map([r], |o| select o { `Some(p) if (select live(show) { true => *p \
+             > 5, false => false }) => select live(show) { true => *p, false => 0 }, _ => 0 }) }",
+            "`Some(p) if { let #onp_0_p = *p; (select show { true => #onp_0_p > 5, false => \
+             false }) } => { let #onp_1_p = *p; select show { true => #onp_1_p, false => 0 } }",
+        ),
+        (
             "on k { let f = |p| |x| select live(show) { true => *p + x, false => 0 }; cb <- \
              f(r) }",
             "|p| |x| { let #onp_0_p = *p; select show { true => #onp_0_p + x, false => 0 } }",

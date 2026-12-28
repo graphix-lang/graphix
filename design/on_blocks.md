@@ -132,10 +132,11 @@ shares the seq's rewrite:
   reads as it is called, and an operand that can fail (`*(refs[i]$)`)
   stays in its arm. A place that dangles is then reported in an untaken
   arm too, as it is for a `*r` in the block's own text;
-- no event read a reference for a call that was not running at it: one
-  over rows that arrive later, or in an arm of the block that was asleep.
-  Such a call reads the target as it stands when it is made or wakes, not
-  as it stood at the event;
+- no event read through what was not running at it: a call over rows that
+  arrive later or in an arm of the block that was asleep, and in a lambda
+  a reference that an arm which was asleep binds itself, by its pattern
+  or a `let`. Such a read takes the target as it stands when the call is
+  made or the arm wakes, not as it stood at the event;
 - a function called by name is never sampled: the call resolves it where
   it stands, and what the callee reads is its own business;
 - a name a `use` in the text imports from outside is read as the path it
@@ -256,7 +257,8 @@ parameter-dependent derefs receive `#on-deref`, and parameter-independent
 local-alias derefs receive `#on-event-deref`. One with a select arm between
 it and the binding it reads through is a cell right after that binding or at
 the head of its own lambda, whichever is further in (`let #onp_p = *p`,
-`LambdaDerefs::ahead_of_arms`). A block that makes a call,
+`LambdaDerefs::ahead_of_arms`). An arm's guard and its body each have a
+head of their own under what the pattern binds. A block that makes a call,
 which may run such a lambda, has one latched event pulse, `let #onh = #onk ~!
 null` marked `#on-clock`. At compile time, `#on-block` pushes an `OnScope`
 onto `Scope::dynamic` (carrying `#onh`'s binding when present); the block's

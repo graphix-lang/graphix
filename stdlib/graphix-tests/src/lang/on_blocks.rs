@@ -1365,6 +1365,35 @@ run!(
     )
 );
 
+// A guard that holds a select of its own reads the reference its arm's pattern
+// binds, at the event. `v` is 10 at the first event, 20 from 7 and 30 at the second;
+// `show` is true from 10. The arm is taken at every event, its inner arms from 10.
+run!(
+    on_lambda_guard_with_a_select_reads_its_patterns_reference,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 30 => n + 1, _ => never() };
+    let k = select step { 5 => 1, 16 => 2, _ => never() };
+    let mut v = 10;
+    v <- select step { 6 => 20, 12 => 30, 18 => 40, _ => never() };
+    let mut show = false;
+    show <- select step { 9 => true, _ => never() };
+    let r = &v;
+    let f = on k {
+        array::map([`Some(r)], |o: [`Some(&i64), `None]| select o {
+            `Some(p) if (select live(show) { true => *p < 15, false => true }) =>
+                select live(show) { true => *p, false => 0 },
+            `Some(p) => -*p,
+            `None => -1
+        })
+    };
+    let mut out = [];
+    out <- select step { s@ 8 | s@ 11 | s@ 14 | s@ 22 => array::push(out, s ~! f), _ => never() };
+    select step { 30 => out, _ => never() }
+}"#,
+    prints("[[i64:0], [i64:10], [i64:10], [i64:-30]]")
+);
+
 // An arm that slept through events reads its call's parameter anew when it
 // wakes, as `*r` written there does, and not the value of an event before them.
 run!(

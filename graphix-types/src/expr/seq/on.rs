@@ -480,6 +480,22 @@ fn through(e: &Expr, derefs: &mut Derefs) -> Expr {
         // *r) } may not answer when its rows come, which (rev1227-32) called a bug. (c)
         // Keep, for each on block, the values that changed since its event: a new
         // mechanism on every write. I recommend (a).
+        // 2026-12-28 claude: Review of 516439f23: what it fixes holds (1260 generated
+        // lambda bodies equal the same text with every reference written as the outer
+        // one). One fault corrected: a select inside an arm's guard over a reference
+        // the arm's pattern binds got its cell in the arm's body, so a valid program
+        // was refused with '#onp.. not defined'; guard and body now have a head each
+        // (LambdaDerefs::matched;
+        // on_lambda_guard_with_a_select_reads_its_patterns_reference). The question for
+        // Eric covers two more reads than the note above says. (1) In a lambda running
+        // at the event, a reference bound by the arm itself: |p| select live(show) {
+        // true => { let q = p; *q }, .. } and select o { `Some(p) if live(show) => *p,
+        // .. } give 20 for 10 when the arm was not taken at the event, 10 when it was;
+        // design/on_blocks.md now says so beside the late calls. (2) A call one of
+        // whose arguments is live: with f(r, live(x)), or a labelled default that reads
+        // a live value, *p in f is read again when x fires between two events (the call
+        // clock, (rev1228-01)), where *r in the block's own text is not. Both are as
+        // before 516439f23, on eaf5f7108 too; 02006be5a kept the event's value in (2).
         ExprKind::Deref(x) => {
             let inner = through(x, derefs);
             // CR claude for claude: [bug/medium] Only a deref of a sampled cell or a
@@ -819,6 +835,17 @@ impl<'a> LambdaDerefs<'a> {
         self.close_over(e)
     }
 
+    /// The guard or the body of an arm, each with a head of its own under what
+    /// the arm's pattern binds.
+    fn matched(&mut self, pat: &Pattern, uses_param: bool, e: &Expr) -> Expr {
+        let mark = self.locals.len();
+        self.open();
+        pat.structure_predicate.with_names(&mut |n| self.bind(n, uses_param));
+        let e = self.expr(e);
+        self.locals.truncate(mark);
+        self.close_over(e)
+    }
+
     /// Rewrite every remaining non-live `Deref` inside a lambda written in an
     /// `on` block: derefs reading only outer bindings are sampled on `clock`;
     /// parameter-dependent derefs receive `ON_DEREF` (clocked to the lambda's
@@ -867,16 +894,11 @@ impl<'a> LambdaDerefs<'a> {
                     .arms
                     .iter()
                     .map(|(pat, arm)| {
-                        let mark = self.locals.len();
                         self.arms += 1;
-                        self.open();
-                        pat.structure_predicate
-                            .with_names(&mut |n| self.bind(n, scrut_param));
-                        let guard = pat.guard.as_ref().map(|g| self.expr(g));
-                        let arm = self.expr(arm);
-                        let arm = self.close_over(arm);
+                        let guard =
+                            pat.guard.as_ref().map(|g| self.matched(pat, scrut_param, g));
+                        let arm = self.matched(pat, scrut_param, arm);
                         self.arms -= 1;
-                        self.locals.truncate(mark);
                         (Pattern { guard, ..pat.clone() }, arm)
                     })
                     .collect();
