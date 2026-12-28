@@ -906,8 +906,9 @@ run!(
 );
 
 // A variable a `seqq` body lends by `&mut` counts as written by the run:
-// what is derived from it is read as under `seq`. A reference made outside
-// the body, a `&` lend and a shadowing local leave the request's snapshot.
+// what is derived from it is read as under `seq`, a later body `let` of the
+// name notwithstanding. A reference made outside the body, a `&` lend and a
+// shadowing local leave the request's snapshot.
 run!(
     seqq_lent_variable_makes_derived_capture_live,
     r#"{
@@ -936,6 +937,9 @@ run!(
         seqq t { set(&mut x, 5); until live(step) > 8; (x, x1) }
     };
     let activation = f(1);
+    let mut j = 0;
+    let j1 = j + 0;
+    let later = seqq t { set(&mut j, 5); until live(step) > 8; let r = (j, j1); let j = 1; r };
     let mut trig = 0;
     let trig1 = trig + 0;
     let lent_trigger = once(seqq trig {
@@ -957,7 +961,7 @@ run!(
     let held = seqq t { *p <- 5; until live(step) > 8; (*p, i1) };
     select step {
         19 => (
-            (call, local, place, callback, nested, activation),
+            (call, local, place, callback, nested, activation, later),
             lent_trigger,
             (shadowed, read_only, held)
         ),
@@ -966,7 +970,7 @@ run!(
 }"#,
     |v: Result<&Value>| matches!(v, Ok(v) if v.to_string() == concat!(
         "[[[i64:5, i64:5], [i64:5, i64:5], [i64:5, i64:5], [i64:5, i64:5], ",
-        "[i64:5, i64:5], [i64:5, i64:5]], [i64:0, i64:5], ",
+        "[i64:5, i64:5], [i64:5, i64:5], [i64:5, i64:5]], [i64:0, i64:5], ",
         "[[i64:5, i64:0], [i64:7, i64:0], [i64:5, i64:0]]]"
     ))
 );

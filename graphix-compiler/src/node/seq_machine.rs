@@ -322,7 +322,7 @@ impl SeqMachine {
             };
             scopes.push(s);
         }
-        let steps = Self::compile_steps(ctx, flags, top_id, m, &scopes)?;
+        // resolved before the steps, whose `let`s bind in scope 0 and hide outer names
         let lent = m
             .lent
             .iter()
@@ -331,6 +331,7 @@ impl SeqMachine {
                 None => bail!("BUG: a seq lends the unknown variable {name}"),
             })
             .collect::<Result<Box<[_]>>>()?;
+        let steps = Self::compile_steps(ctx, flags, top_id, m, &scopes)?;
         Ok(Self::with(
             spec,
             m.id,
