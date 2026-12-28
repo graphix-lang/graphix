@@ -1611,6 +1611,71 @@ run!(
     FuseExpect::None
 );
 
+run!(
+    an_import_of_a_trait_its_list_declares_is_refused,
+    refused("`Show` is already defined in this scope; use `as` to rename"),
+    "/test.gx" => r#"
+        mod tr;
+        use tr::Show;
+        trait Show { val show: fn(self) -> i64 };
+        let result = 0
+    "#,
+    "/test/tr.gx" => "trait Show { val show: fn(self) -> i64 }"
+    ; FuseExpect::None
+);
+
+run!(
+    an_import_below_a_trait_of_its_block_is_refused,
+    refused("`Show` is already defined in this scope; use `as` to rename"),
+    "/test.gx" => r#"
+        mod tr;
+        let result = {
+            trait Show { val show: fn(self) -> i64 };
+            use tr::Show;
+            0
+        }
+    "#,
+    "/test/tr.gx" => "trait Show { val show: fn(self) -> i64 }"
+    ; FuseExpect::None
+);
+
+run!(
+    an_import_of_a_module_its_list_declares_is_refused,
+    refused("`foo` is already defined in this scope; use `as` to rename"),
+    "/test.gx" => "mod bar; use bar::foo; mod foo; let result = foo::x",
+    "/test/bar.gx" => "mod foo",
+    "/test/bar/foo.gx" => "let x = 1",
+    "/test/foo.gx" => "let x = 2"
+    ; FuseExpect::None
+);
+
+run!(
+    an_interface_import_of_a_module_its_body_declares_is_refused,
+    refused("`foo` is already defined in this scope; use `as` to rename"),
+    "/test.gx" => "mod m; let result = m::y",
+    "/test/m.gxi" => "mod bar; use bar::foo; val y: i64",
+    "/test/m.gx" => "mod foo; let y = foo::x",
+    "/test/m/bar.gx" => "mod foo",
+    "/test/m/bar/foo.gx" => "let x = 1",
+    "/test/m/foo.gx" => "let x = 2"
+    ; FuseExpect::None
+);
+
+// A value and a module may share a name, an imported value too.
+run!(
+    an_imported_value_named_like_a_module_of_its_list,
+    is(Value::I64(12)),
+    "/test.gx" => r#"
+        mod bar;
+        use bar::x as foo;
+        mod foo;
+        let result = foo * 10 + foo::x
+    "#,
+    "/test/bar.gx" => "let x = 1",
+    "/test/foo.gx" => "let x = 2"
+    ; FuseExpect::Jit
+);
+
 // Under `CFlag::ReplaceImports`, a later `use` of a name shadows an
 // earlier one across inputs.
 async fn replace_imports_shadows_earlier_use(mode: Mode) -> Result<()> {

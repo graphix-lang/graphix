@@ -29,8 +29,10 @@ A `use` is in force throughout its statement list, above it as below,
 as in Rust: `type Op = {mode: Mode}`, `let m: Mode = ..` or a cast above
 `use sys::fs::Mode` means the imported `Mode`, never an outer or prelude
 type of the name. A name is declared once in a list: a second `use` of
-it, and a `use` of a name the list declares as a type, are refused; a
-`.gx` reads what its `.gxi` imports. A `let` still rebinds from where it
+it, a `use` of a name the list declares as a type or a trait, and a
+`use` of a module under the name of one of its `mod`s are refused (an
+imported value may share a module's name); a `.gx` reads what its `.gxi`
+imports. A `let` still rebinds from where it
 stands, an imported name included, and an inner block may shadow what an
 outer one declares or imports. A `mod` is ordered: a name a `use` imports
 from a module declared further down is not read by a cast, a type test
@@ -44,6 +46,7 @@ ok let m: Mode = `Read; use sys::fs::Mode; m
 ok let m = cast<Mode>(`Read); use sys::fs::*; m
 no "`Mode` is already imported here: remove the repeated import" use sys::fs::Mode; use sys::fs::Mode; 0
 no "`Mode` is already defined in this scope" use sys::fs::Mode; type Mode = i64; 0
+no "`Mode` is already defined in this scope" use sys::fs::Mode; trait Mode { val f: fn(self) -> i64 }; 0
 ok { let len = 1; use array::len; len }
 ok trait Show { val show: fn(self) -> i64 }; let r = { let f = |x: Show| Show::show(x); use array::*; 0 }; r
 ok trait Show { val show: fn(self) -> i64 }; let r = { use array::*; let f = |x: Show| Show::show(x); 0 }; r

@@ -1140,8 +1140,8 @@ away the element it had in hand. Build the final row there:
   its declaration: in `type L = i64; { let f = |x: i64| { let b: L = 3; b
   }; type L = string; f(1) }` the `L` in `f` is the string (the check
   warns), and so is an abstract `W(v)` or pattern `W(p)` there. A name is
-  declared once in a list: two `use`s of it, or a `use` and a `type`, are
-  refused (`modules.md`).
+  declared once in a list: two `use`s of it, or a `use` beside a `type`,
+  a `trait` or (for a module) a `mod` of it, are refused (`modules.md`).
 - Each REPL statement, a script and a dynamic module's load is checked
   alone, and what it leaves undecided is `_` from its end: after `let mut e
   = []`, a later `e <- [1]` is refused (write `let mut e: Array<i64> = []`),

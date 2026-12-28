@@ -404,6 +404,11 @@ pub(crate) fn compile_block_children<'a>(
             later.traits.push((i, t.name.as_str().into()));
         }
     }
+    // each module and trait the list declares, `true` for a module
+    let declared_once: SmallVec<[(CompactString, bool); 8]> = (later.modules.iter())
+        .map(|(_, name)| (name.clone(), true))
+        .chain(later.traits.iter().map(|(_, name)| (name.clone(), false)))
+        .collect();
     waiting_uses.record_unsettled(&mut later);
     let brings = !later.is_empty();
     let reopened = ctx.env.open_list(list, later);
@@ -526,6 +531,11 @@ pub(crate) fn compile_block_children<'a>(
     if declares_types {
         ctx.block_typedefs.pop();
     }
+    let compiled = compiled.and_then(|()| {
+        declared_once
+            .iter()
+            .try_for_each(|(n, module)| ctx.env.check_import_beside(list, n, *module))
+    });
     if compiled.is_ok() {
         module::settle_list_imports(ctx, pending)
     }

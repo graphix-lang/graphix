@@ -168,9 +168,11 @@ $ graphix test.gx
 
 The error cases:
 
-- a type and an import of the same name in the same scope: error,
-  whichever is written first. A `let` is different: it rebinds from
-  where it stands, an imported name as any other
+- a type or a trait and an import of the same name in the same scope:
+  error, whichever is written first. So is a `mod` and an import of a
+  module under its name; an import of a value may share a module's name.
+  A `let` is different: it rebinds from where it stands, an imported name
+  as any other
 - two explicit imports of the same name: error. Rename one, or, where
   both import the same item, remove the second. A module's
   implementation reads what its interface imports, and may not import it

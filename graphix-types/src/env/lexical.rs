@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     BindId, SourcePosition,
-    expr::{ModPath, Origin},
+    expr::{At, ModPath, Origin},
     mod_root,
     tracked::TrackedMap,
     typ::{AbstractId, TraitId},
@@ -292,6 +292,14 @@ impl fmt::Display for Redeclared {
 }
 
 impl std::error::Error for Redeclared {}
+
+impl Redeclared {
+    fn defined(name: &str) -> Self {
+        Self(format_compact!(
+            "`{name}` is already defined in this scope; use `as` to rename"
+        ))
+    }
+}
 
 /// The refusal of a name read through a level whose list may still
 /// change it ([`Env::unsettled`]).
@@ -798,7 +806,7 @@ impl Env {
                 };
                 return Err(anyhow!(Redeclared(told)));
             }
-            // CR claude for claude: [bug/medium] A name is declared once per list, but
+            // XCR claude for claude: [bug/medium] A name is declared once per list, but
             // this refuses an import only beside a `type`: the list's traits are not
             // registered when its `use`s install, and modules are not looked at. With
             // `use tr::Show` and a `trait Show` in one list, `Show::show(1)` calls the
@@ -813,6 +821,16 @@ impl Env {
             // shadows it silently, which holds only for a `let`. probe:
             // design/review-2026-12-26/repro/t-env-a-import-beside-mod-trait.sh
             // (t-env-a-05)
+            // 2026-12-28 claude: Env::check_import_beside refuses, once a list has
+            // compiled and every import's target exists, a use under the name of a
+            // trait of the list, or of a module under the name of one of its mods (an
+            // imported value may share it); compile_block_children asks it, which
+            // covers file modules with their spliced interfaces (a dynamic sig cannot
+            // declare a mod, and bind_sig already refused the trait). Fail without it:
+            // lang::modules::{an_import_of_a_trait_its_list_declares_is_refused,
+            // an_import_below_a_trait_of_its_block_is_refused,
+            // an_import_of_a_module_its_list_declares_is_refused,
+            // an_interface_import_of_a_module_its_body_declares_is_refused}.
             let declared = self.declares(scope, key)
                 || self
                     .lexical
@@ -820,9 +838,7 @@ impl Env {
                     .get(scope)
                     .is_some_and(|bn| bn.names.get(key).is_some());
             if declared {
-                return Err(anyhow!(Redeclared(format_compact!(
-                    "`{key}` is already defined in this scope; use `as` to rename"
-                ))));
+                return Err(anyhow!(Redeclared::defined(key)));
             }
         }
         if self
@@ -1187,6 +1203,24 @@ impl Env {
         self.lexical.binds.get(level).is_some_and(|v| v.get(name).is_some())
             || self.lexical.typedefs.get(level).is_some_and(|v| v.get(name).is_some())
             || self.lexical.traits.get(level).is_some_and(|v| v.get(name).is_some())
+    }
+
+    /// Refuse the import at `scope` under `name`, which its list declares
+    /// too: as a trait, or with `module` as a module, a name an import of
+    /// anything but a module may share. Asked once the list has compiled,
+    /// when every import's target exists.
+    pub fn check_import_beside(
+        &self,
+        scope: &ModPath,
+        name: &str,
+        module: bool,
+    ) -> Result<()> {
+        match self.names.get(scope).and_then(|sn| sn.imports.get(name)) {
+            Some(e) if !module || self.import_target_is_module(e) => {
+                Err(anyhow!(Redeclared::defined(name))).placed(&e.ori, e.pos)
+            }
+            Some(_) | None => Ok(()),
+        }
     }
 
     fn import_target_is_module(&self, e: &ImportEntry) -> bool {

@@ -131,10 +131,13 @@ values are not pre-registered, so a value must be bound before the
 Precedence, first hit wins, kind-filtered: own declaration → explicit
 import → glob → package prelude → core prelude.
 
-- A `use` colliding with an existing same-scope declaration errors at
-  the import; a declaration AFTER an import shadows it silently (`let`
-  re-binding is idiomatic Graphix and own-first precedence makes it
-  well-defined).
+- A name is declared once in a statement list: a `use` of a name the
+  list declares as a type or a trait, or of a module under the name of
+  one of its `mod`s, errors at the import wherever each stands
+  (`Env::import`, `Env::check_import_beside` once the list has compiled).
+  A `use` colliding with a declaration the scope already holds errors
+  too. A `let` after an import rebinds the name (idiomatic Graphix, and
+  own-first precedence makes it well-defined).
 - Two explicit imports of one name: error (rename one). The REPL
   compiles with `CFlag::ReplaceImports` so a re-`use` shadows, like a
   `let` re-binding; file modules keep the error.
