@@ -4389,8 +4389,6 @@ impl Solving {
                 // rev1228-20-repeated-argument-refused.gx,
                 // rev1228-20-inference-cycle.gx. rev-gen.py lists them as
                 // NEWREFUSE-GOOD: bring that count to the arms that are dead.
-                // Pass 5a: duplicate `!met` uses (`Field`, `Index`, `Element`,
-                // dead-instance `Routed`) and `Left::Waiting` on the same cell.
                 // 2026-12-28 claude: What was left was in pass 5, in the step for
                 // Left::Waiting: it made two selects one where they wait on one common
                 // value, though one of them takes another value besides. In f0(f0(x)),
@@ -4413,6 +4411,9 @@ impl Solving {
                 // _through_a_helper, _refused and _are_no_cycle.
                 // select_of_two_parameters_called_twice and its _refused pin the two
                 // programs of this text, which 7ea2353bf fixed.
+
+                // Pass 5a: duplicate `!met` uses (`Field`, `Index`, `Element`,
+                // dead-instance `Routed`) and `Left::Waiting` on the same cell.
                 for (vi, v) in own_cells.iter().enumerate() {
                     if !active[vi] {
                         continue;
