@@ -1290,7 +1290,7 @@ impl Solving {
                     self.sent(w, v)
                 }
                 if let Some(w) = vb {
-                    if w.level().depth() == self.cell_depth(v) {
+                    if self.cell_depth(w) == self.cell_depth(v) {
                         self.write(w, Kept::Feeder(v.clone()));
                     }
                 }
@@ -1871,6 +1871,17 @@ impl SubMode for Solving {
         // shift_register_fold_widens_every_slot,
         // strips_of_values_a_definition_passes_on,
         // strip_over_a_select_each_call_decides (lang::cr_bounds_fix).
+        // 2026-12-28 claude: Reviewed for soundness: it holds, with a correction. What
+        // a paid strip left reached a second strip or a select too late, so the
+        // parameter was fixed to _ and a right call refused (|a| { let t = opt::or(a,
+        // null)$; opt::or(t, null)$ }, or a select over a call of t):
+        // Solving::quantify_paid. A strip beside another parameter's strip was refused
+        // for a feeder that Solving::cells did not record. Tests:
+        // strip_beside_a_strip_of_another_parameter,
+        // value_a_strip_leaves_reaches_a_select_and_a_strip,
+        // value_a_strip_leaves_keeps_its_type_in_the_instance. Left: (fix27-b-01). A
+        // select in the arm of a chain with a strip in it is a coverage hole on this
+        // branch alone and right with the fix of (rev1228-36).
         if let Type::Set(ms) = a
             && let Some(vb) = open(b)
             && ms.iter().any(|m| open(&shallow(m)).is_some())

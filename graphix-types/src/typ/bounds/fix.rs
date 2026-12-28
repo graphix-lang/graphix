@@ -1903,6 +1903,9 @@ impl Solving {
                     }
                 }
             }
+            if progress {
+                self.quantify_paid(min, mark);
+            }
             any |= progress;
         }
         Ok(any)

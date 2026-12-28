@@ -525,3 +525,53 @@ run!(
     }"#,
     prints(r#"[i64:2, "s", i64:4]"#)
 );
+
+run!(
+    strip_beside_a_strip_of_another_parameter,
+    r#"{
+        let f = |k: bool, a, b| (select k {
+            true => opt::or(b, null),
+            false => opt::or(a, null)$
+        })$;
+        let g = |k: bool, a, b| (select k {
+            true => opt::or(a, null)$,
+            false => opt::or(b, null)
+        })$;
+        (f(true, "a", "b"), f(false, 1, 2), g(true, 3, 4), g(false, "c", "d"))
+    }"#,
+    prints(r#"["b", i64:1, i64:3, "d"]"#)
+);
+
+run!(
+    value_a_strip_leaves_reaches_a_select_and_a_strip,
+    r#"{
+        let or_error = |x: 'a, k: bool| -> ['a, Error<`R>] select k {
+            true => x,
+            false => error(`R)
+        };
+        let f = |a, k: bool| {
+            let t = opt::or(a, null)$;
+            select or_error(t, k) { error as _ => 0, v => v }
+        };
+        let g = |a| {
+            let t = opt::or(a, null)$;
+            opt::or(t, null)$
+        };
+        (f("s", true), f(1, false) + 1, g("t"), g(2) + 1)
+    }"#,
+    prints(r#"["s", i64:1, "t", i64:3]"#)
+);
+
+run!(
+    value_a_strip_leaves_keeps_its_type_in_the_instance,
+    r#"{
+        let g = |a| {
+            let t = opt::or(a, null)$;
+            opt::or(t, null)$
+        };
+        let r: string = g(1);
+        r
+    }"#,
+    refused("string does not contain i64");
+    FuseExpect::None
+);

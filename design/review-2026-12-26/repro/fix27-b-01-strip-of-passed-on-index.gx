@@ -1,0 +1,8 @@
+// Refused: "the type of the operand of ? or $ is not known here: annotate it".
+// 1c39084dd and b30e3195f print (1, 1); 02006be5a refuses it.
+// xs[0]$, id([a, b])[0]$ and id(xs[0])$ over xs: Array<'a> all check.
+let id = |x| x;
+let first = |xs| id(xs[0])$;
+let left = |a, b| id([a, b][0])$;
+println("[(first([1, 2]), left(1, 2))]");
+sys::exit(sys::time::after_idle(duration:50.ms, 0))

@@ -729,6 +729,22 @@ impl Solving {
         out
     }
 
+    /// What a paid `?` or `$` hands on of a closing scheme's variables is the
+    /// scheme's before any cell it reaches is fixed.
+    pub(super) fn quantify_paid(&mut self, min: u32, mark: ScopeMark) {
+        let Some(closing) = self.closing.as_ref().filter(|_| self.closing_touched) else {
+            return;
+        };
+        let start = mark.cells.min(self.cells.len());
+        let mut scheme = Cells::new();
+        for v in self.cells[start..].iter() {
+            if closing.contains(&v.cell_addr()) {
+                scheme.insert(v);
+            }
+        }
+        self.quantify_fed(min - 1, start, &mut scheme, &mut Cells::new(), None);
+    }
+
     /// A use of `v` that met no value: it needs a shape nothing gave it.
     pub(super) fn unread(&self, v: &TVar) -> Result<()> {
         let waits = |u: &Use| {

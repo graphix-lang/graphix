@@ -95,6 +95,18 @@ pub(super) fn shaped(
     }
     let varies = parts.iter().any(|p| open(p).is_some());
     let shape = union_of(parts);
+    // CR claude for claude: [bug/low] An index passed through a generic function is
+    // refused under a `$` where its elements come from an untyped parameter: `|xs|
+    // id(xs[0])$` and `|a, b| id([a, b][0])$`. The base of the fix of (rev1228-19)
+    // accepts both and runs them right; 02006be5a refuses them too. `xs[0]$`, `id([a,
+    // b])[0]$` and `id(xs[0])$` over `xs: Array<'a>` check, so the refusal's advice
+    // holds. The callee's variable takes the element and the index error together, so
+    // it holds what is taken and cannot stand for itself. The errors are known there,
+    // so what goes is decided: standing the variable's own members in its place would
+    // do, if every flow into it shows in its bounds, which a use's output does not.
+    // No file of the repo or of netidx has the shape. probe:
+    // design/review-2026-12-26/repro/fix27-b-01-strip-of-passed-on-index.gx
+    // (fix27-b-01)
     // with a variable beside them, the null or the errors must be there to
     // take, and not in the variable, which would keep them
     let known = if varies {
