@@ -117,7 +117,7 @@ Each line is `ok PROGRAM` or `no "text" PROGRAM`, as `--check` judges it.
 |---|---|
 | an unannotated binding is the union of what is written to it | `Solving::fixed` |
 | an annotation is the binding's type, and a wider write names the union to declare | `node/bind.rs`, `Connect` |
-| a destructuring `let`'s annotation gives each name its part, as a bound above and below: no write widens one | `Solving::select_route_at` |
+| a destructuring `let`'s annotation gives each name its part, as a bound above and below: no write widens one. A bare variable writes no part | `Solving::select_route_at`, `destructure_let` |
 | a use decides nothing | `Solving::arrive` |
 | a value a type-directed operation makes takes its type from what is asked of it | `Solving::fixed` (`made_by_type`) |
 
@@ -128,6 +128,7 @@ no "declare x: [i64, string]" let mut x: i64 = 0; x <- "s"; x
 no "i64 does not contain string" let mut (a, b): (i64, i64) = (1, 2); a <- "s"; a
 no "i64 does not contain string" let mut {x}: {x: i64} = {x: 1}; let r = &mut x; *r <- "s"; x
 ok let mut (a, b): ([i64, string], i64) = (1, 2); a <- "s"; a
+ok let (a, b): 'x = any((1, 2), ("s", 3)); a
 ok let v: i64 = str::parse("1")$; v
 no "must be known here" let f = |x: 'a, y: 'a| -> 'a y; f(str::parse("1"), 1)
 ```

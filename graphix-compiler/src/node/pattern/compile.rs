@@ -141,6 +141,9 @@ pub(crate) fn destructure_let(
     t: &Type,
     pos: SourcePosition,
 ) -> Result<()> {
+    // a bare open variable writes no part, and is routed once for each type
+    // that reaches it: a bound above would have to hold them all
+    let annotated = annotated && t.with_deref(|t| t.is_some());
     destructure_with(ctx, pat, Some((written, annotated)), t, pos)
 }
 

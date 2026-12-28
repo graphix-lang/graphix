@@ -1750,6 +1750,13 @@ impl Solving {
             })?;
             Some(anyhow!("{} ({})", taken.untold("this pattern"), template.at))
         };
+        // CR claude for claude: [bug/low] A debug build's zonk audit panics on a
+        // destructuring `let` whose annotation gives one name `Any` in one member
+        // and an unfilled variable in another, `let (a, b): [(i64, Any), (string,
+        // 'x)] = (1, [1])`: nothing settles `'x`. A release build checks and runs
+        // it, and a `let` of one name over the same union does not panic. probe:
+        // design/review-2026-12-26/repro/fix27-h-03-destructure-any-beside-variable.gx
+        // (fix27-h-03)
         let annotated = template.annotated_let();
         for (v, ts, i) in names.drain(..) {
             *arm_at = Some(i);

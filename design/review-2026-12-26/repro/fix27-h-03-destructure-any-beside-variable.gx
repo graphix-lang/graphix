@@ -1,0 +1,10 @@
+// A debug build's zonk audit panics on a destructuring `let` where one member
+// of the annotation has `Any` and another an unfilled variable for one name.
+//
+// run:      graphix --no-cache --check fix27-h-03-destructure-any-beside-variable.gx
+// expected: checks, as a release build does (and prints 1 [1] when run)
+// observed: a debug build exits 1, "the check panicked: BUG: Type::TVar
+//           survived zonk on node `let (a, b): [(i64, Any), (string, 'x)] = ..`"
+let (a, b): [(i64, Any), (string, 'x)] = (1, [1]);
+println("[a] [b]");
+sys::exit(sys::time::after_idle(duration:100.ms, 0))

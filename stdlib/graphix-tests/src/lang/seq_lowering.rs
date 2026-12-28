@@ -342,11 +342,16 @@ run!(
         b <- t ~ 5;
         *r <- t ~ 6;
         y <- t ~ null;
-        array::group((a, b, x, y, f(1), f("z")), |i, _| i == 2)
+        // a bare variable writes no part: it takes each type that reaches it
+        let c = true;
+        let (d, _): 'd = select c { true => (7, 8), false => ("s", 9) };
+        let mut (g, _): 'g = (1, 2);
+        g <- t ~ "w";
+        array::group((a, b, x, y, f(1), f("z"), d, g), |i, _| i == 2)
     }"#,
     prints(
-        "[[i64:1, \"x\", i64:3, i64:4, i64:1, \"z\"], \
-          [\"s\", i64:5, i64:6, null, i64:1, \"z\"]]"
+        "[[i64:1, \"x\", i64:3, i64:4, i64:1, \"z\", i64:7, i64:1], \
+          [\"s\", i64:5, i64:6, null, i64:1, \"z\", i64:7, \"w\"]]"
     );
     FuseExpect::Jit
 );
