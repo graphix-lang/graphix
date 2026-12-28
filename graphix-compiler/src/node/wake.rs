@@ -1111,6 +1111,7 @@ impl TrackedFires {
     /// boundary `holds(i, b)` says arm `i` holds: the walk passed the arm
     /// when the fire was made, so the arm owes it if it does not run this
     /// cycle. `holds` answers false for an arm awake this cycle.
+    #[inline(never)]
     pub(crate) fn observe_late(
         &mut self,
         ctx: &ExecCtx<'_>,
