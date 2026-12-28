@@ -972,28 +972,6 @@ impl Bind {
                     });
                 }
                 checked?;
-                // XCR claude for claude: [bug/medium] The annotation of a destructuring
-                // `let mut` does not hold its names: `let mut (a, b): (i64, i64) = (1,
-                // 2); a <- "bad"; a` checks and prints "bad", where `let mut a: i64 =
-                // 1; a <- "bad"` is refused. `destructure_let` only routes the
-                // annotated type into each name's cell, so a write joins its own type
-                // in beside it. A write through `&mut a` and the annotated lets of
-                // `seq`, `seqq`, `on` and `fresh` do the same (`trigger_snapshot`
-                // declares the cells of a seq with an annotated pattern and relies on
-                // it to seal them). Where the let is annotated, bound each name's cell
-                // above by its part of the annotation, and pin the destructured forms
-                // beside `seq_let_annotation_seals_trigger_cell`, which covers one name
-                // only. probe:
-                // design/review-2026-12-26/repro/x-rerun-3-annotated-destructure-write.gx
-                // (x-rerun-3-02)
-                // 2026-12-28 claude: An annotated destructuring let bounds each name
-                // above by its part of the annotation too: its select is marked
-                // (Template::annotated_let) and select_route_at relates name <= part
-                // beside part <= name, so <-, &mut, seq/seqq/on/fresh lets and a lowered
-                // seq trigger pattern are covered.
-                // lang::seq_lowering::let_annotation_seals_destructured_names fails
-                // without it. Not covered: a `_` in the annotation (let (a, b): (_, i64))
-                // routes no part, so no name of it is bounded.
                 if b.pattern.single_bind().is_none() {
                     let pat = self.pattern.by_bounds(ctx).at(&self.spec)?;
                     super::pattern::destructure_let(
