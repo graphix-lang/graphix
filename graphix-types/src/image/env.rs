@@ -10,7 +10,7 @@ use crate::{
     BindId,
     env::{
         AbstractRep, ActiveLoads, Bind, BlockNames, BlockType, BlockTypes, Env, ImplDef,
-        ImportEntry, Lexical, Map, ScopeNames, TraitDef, TypeDef,
+        ImportEntry, Lexical, Map, ScopeNames, TraitDef, TypeDef, UseSite,
     },
     expr::ModPath,
     shared_map::{self, RelocatedMap, RelocatedSet, SharedMap, SharedSet},
@@ -229,6 +229,21 @@ impl Pack for ImportEntry {
             name_at: crate::expr::WrittenAt::NOWHERE.0,
             used: Arc::new(AtomicBool::new(false)),
         })
+    }
+}
+
+impl Pack for UseSite {
+    fn encoded_len(&self) -> usize {
+        pos_len(&self.pos) + origin_len(&self.ori)
+    }
+
+    fn encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
+        pos_encode(&self.pos, buf)?;
+        origin_encode(&self.ori, buf)
+    }
+
+    fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
+        Ok(UseSite { pos: pos_decode(buf)?, ori: origin_decode(buf)? })
     }
 }
 

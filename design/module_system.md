@@ -669,7 +669,8 @@ the value restriction (`Bind::forwards`).
 
 `Env.names: Map<ModPath, ScopeNames>`, where a `ScopeNames` is
 `imports: name → ImportEntry { scope, name, keyword_anchored }` plus the scope's
-glob source list in declaration order. Scope paths are globally
+glob source list in declaration order and the `use` statements that filled
+the two (`installed`, each a place in a source). Scope paths are globally
 unique, so `names` is a per-context registry of every module's and
 block's import table, and it is EXEMPT from `Env::swap_lexical` (the
 context's `with_restored`) — never swapped out by the module privacy
@@ -681,6 +682,17 @@ resolve through the DEFINING module's table whenever they run. The
 places that used to rely on `Use::delete` scrub explicitly: a dynamic
 module recompile clears `names` under its scope; `unbind_scope_subtree`
 scrubs it for the LSP.
+
+**A `use` installs once in a table** (`compile_use_items_at`). A function's
+body compiles again at the same scope path for each instance, a warm start's
+included, and an interface's `use` is spliced into the body it was registered
+for. Each finds the statement recorded in the table its view reads
+(`Env::use_installed`) and installs nothing: resolved again, its path could go
+through what a later `use` of the list brought (`{ use sub::*; use m::*; v }`,
+where `m` has a `sub` of its own), and the instance would read another binding
+than the check did. Pins: `lang::modules::{a_use_of_a_body_installs_once,
+a_use_of_a_loads_function_installs_once}`,
+`lang::image::a_restored_bodys_uses_stay_installed`.
 
 **A table goes with its input.** A scope that crosses a body (a `#`
 component) is named by one top-level input's compile and no other, and

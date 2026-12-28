@@ -4084,6 +4084,70 @@ run!(glob_in_forked_slots, GLOB_IN_FORKED_SLOTS, |v: Result<&Value>| matches!(
     Ok(Value::Array(a)) if &a[..] == [Value::I64(3), Value::I64(4)]
 ); FuseExpect::Jit);
 
+// An instance compiles its body again over the import table the check
+// made: a `use` there installs nothing again, or `sub::*` would find the
+// `sub` that `m::*` and `k::*` bring. A function reads what a block does.
+run!(
+    a_use_of_a_body_installs_once,
+    prints(
+        r#"[["outer", "outer", "outer", "outer"], ["outer-1", "outer-2"], ["outer", i64:1], [i64:1, "m", i64:1]]"#
+    ),
+    "/test.gx" => r#"
+        mod sub;
+        mod m;
+        mod k;
+        let v = "outer";
+        let block = { use sub::*; use m::*; v };
+        let two = |p| { use sub::*; use m::*; v };
+        let group = |p| { use {m::*, sub::*}; v };
+        let rec deep = |n: i64| -> string select n {
+            0 => { use sub::*; use m::*; v },
+            n => deep(n - 1)
+        };
+        let each = array::map([1, 2], |x| { use sub::*; use m::*; "[v]-[x]" });
+        let pair = |#d = { use sub::*; use m::*; v }, p| (d, p);
+        let three = |p| { use sub::*; use list; use m::*; use k::*; (q, w, kk) };
+        let result = ((block, two(1), group(1), deep(2)), each, pair(1), three(1))
+    "#,
+    "/test/sub.gx" => "let q = 1",
+    "/test/m.gx" => r#"mod sub; mod list; let w = "m""#,
+    "/test/m/sub.gx" => "let v = 4702111234474983745",
+    "/test/m/list.gx" => "let len = 2",
+    "/test/k.gx" => "mod sub; mod list; let kk = 1",
+    "/test/k/sub.gx" => "let v = 7",
+    "/test/k/list.gx" => "let len = 3"
+    ; FuseExpect::Jit
+);
+
+// A function a dynamic module's load made reads the load's own table.
+run!(
+    a_use_of_a_loads_function_installs_once,
+    is(Value::from("outer")),
+    "/test.gx" => r##"
+        mod sub;
+        mod m;
+        mod k;
+        let v = "outer";
+        let st = mod d dynamic {
+            sig {
+                use super::v;
+                use super::sub;
+                use super::m;
+                use super::k;
+                val g: fn(p: i64) -> string
+            };
+            source r#"let g = |p: i64| -> string { use sub::*; use m::*; use k::*; v }"#
+        };
+        let result = select st { error as e => never(dbg(e)), null as _ => d::g(2) }
+    "##,
+    "/test/sub.gx" => "let q = 1",
+    "/test/m.gx" => "mod sub; let w = 1",
+    "/test/m/sub.gx" => "let v = 5",
+    "/test/k.gx" => "mod sub; let kk = 1",
+    "/test/k/sub.gx" => "let v = 7"
+    ; FuseExpect::None
+);
+
 /// A module in a select arm that sleeps for ep 5 to 8, while a binding of
 /// the module is written through the `&mut` the arm hands out (`REF`), at
 /// ep 6 and 7. The writes stand and the wake (ep 9) fires nothing: the

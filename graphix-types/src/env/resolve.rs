@@ -306,13 +306,7 @@ impl Env {
                 }
             }
         }
-        let kept = self
-            .lexical
-            .load
-            .own
-            .as_ref()
-            .and_then(|b| b.names_at(level))
-            .or_else(|| self.displaced_at(level));
+        let kept = self.kept_names(level);
         let mut later_module = None;
         if let Some(sn) = kept.as_ref().or_else(|| self.names.get(level)) {
             debug_assert!(
@@ -943,13 +937,7 @@ impl Env {
     fn completion_levels(&self, scope: &str, mut f: impl FnMut(Visit<'_>)) {
         for lvl in chain_levels(scope) {
             f(Visit::Level(lvl));
-            let kept = self
-                .lexical
-                .load
-                .own
-                .as_ref()
-                .and_then(|b| b.names_at(lvl))
-                .or_else(|| self.displaced_at(lvl));
+            let kept = self.kept_names(lvl);
             if let Some(sn) = kept.as_ref().or_else(|| self.names.get(lvl)) {
                 for (name, e) in &sn.imports {
                     f(Visit::Import(name, e));

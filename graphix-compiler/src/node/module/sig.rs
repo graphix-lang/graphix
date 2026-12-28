@@ -1243,6 +1243,14 @@ pub(super) fn interface_env(env: &Env, scope: &ModPath, sig: &Sig) -> Result<Env
         |n| declared.contains(n),
         |m| declared_mods.contains(m),
     );
+    // CR claude for claude: [bug/low] `base` holds none of the interface's globs, so a
+    // glob whose path goes through what another glob brings finds no module: `use
+    // super::m::*; use sub::*`, where `m` declares `sub`, is refused in a `.gxi` with
+    // "use: no module `sub` in scope", and a block takes the same two lines. `bind_sig`
+    // has installed both by here. Keep what each statement installed beside its place
+    // in `ScopeNames::installed` and read it here, in place of resolving the path again.
+    // probe: design/review-2026-12-26/repro/fix27-f-01-interface-glob-through-glob.sh
+    // (fix27-f-01)
     let mut globs: LPooled<Vec<Glob>> = LPooled::take();
     for si in sig.items.iter() {
         if let SigKind::Use { names, .. } = &si.kind {

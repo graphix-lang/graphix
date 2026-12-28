@@ -2219,6 +2219,41 @@ async fn warm_image_static_module_delete_preserves_scope_names() -> Result<()> {
     Ok(())
 }
 
+/// A function bound after the restore compiles its body over the restored
+/// import table, whose `use` statements stand installed.
+#[tokio::test]
+async fn a_restored_bodys_uses_stay_installed() -> Result<()> {
+    let files = || -> Vec<std::sync::Arc<dyn ModuleResolver>> {
+        let file = |path: &'static str, text: ArcStr| {
+            (netidx_core::path::Path::from(path), VfsEntry::from(text))
+        };
+        vec![VfsResolver::new(ahash::AHashMap::from_iter([
+            file("/sub.gx", literal!("let q = 1")),
+            file("/m.gx", literal!("mod sub; let w = 1")),
+            file("/m/sub.gx", literal!("let v = 5")),
+        ]))]
+    };
+    let program = r#"
+        mod sub;
+        mod m;
+        let v = "outer";
+        let mut h = |p: i64| -> string "first";
+        h <- |p: i64| -> string { use sub::*; use m::*; v };
+        h(1)
+    "#;
+    let flags: BitFlags<CFlag> = CFlag::FusionDisabled.into();
+    let expected = [Value::from("first"), Value::from("outer")];
+    let (cold, mut cold_rx, image) = start_cold(program, flags, files(), |_| {}).await?;
+    assert_eq!(first_values(&cold.rt, &mut cold_rx).await?, expected);
+    cold.shutdown().await;
+    let (warm, mut warm_rx) = start_warm(image, flags, files(), None, |_| {}).await?;
+    // the root's owner; dropping it deletes the program
+    let _program = warm.rt.program().await?.expect("the program restored");
+    assert_eq!(first_values(&warm.rt, &mut warm_rx).await?, expected);
+    warm.shutdown().await;
+    Ok(())
+}
+
 /// A node or `Apply` without an image codec (`ApplyView::Opaque`) refuses the
 /// image write with `NOT_IMAGED`: nothing is saved and the runtime runs cold.
 #[tokio::test]

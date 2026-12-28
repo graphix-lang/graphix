@@ -1,6 +1,8 @@
 use crate::{
     CFlag, CompileCtx, Node, PendingImport, Scope,
-    env::{Env, Glob, ImportEntry, Redeclared, UseAnchor, WaitingGlob, WaitingUse},
+    env::{
+        Env, Glob, ImportEntry, Redeclared, UseAnchor, UseSite, WaitingGlob, WaitingUse,
+    },
     expr::{
         At, CatchRole, Expr, ExprKind, ModPath, ModuleKind, Name, Origin, SeqKind,
         UseItem, seq::SEQ_READS,
@@ -28,9 +30,7 @@ enum UseInstall {
         key: CompactString,
         entry: ImportEntry,
     },
-    /// Nothing: the prelude provides it, or this site was compiled
-    /// here already (a `.gxi` use is registered by the signature and
-    /// again where it is spliced into the body).
+    /// Nothing: the prelude provides it.
     Nothing,
 }
 
@@ -515,7 +515,7 @@ pub(super) fn bare_package_use<'a>(env: &Env, item: &'a UseItem) -> Option<&'a s
     }
 }
 
-// CR claude for claude: [bug/high] A program the check accepts dies with SIGSEGV. A
+// XCR claude for claude: [bug/high] A program the check accepts dies with SIGSEGV. A
 // function's body is compiled again for each instance at the same scope path, over the
 // import table the check left. `compiled_here` skips a named import that is already
 // there, but not a glob, so in `{ use sub::*; use m::*; v }`, where `m` has a submodule
@@ -528,6 +528,14 @@ pub(super) fn bare_package_use<'a>(env: &Env, item: &'a UseItem) -> Option<&'a s
 // run agree in all six, in both engines; the record must go in the image too, which the
 // trial leaves out. probe:
 // design/review-2026-12-26/repro/rev1228-05-glob-use-reinstalled.sh (rev1228-05)
+// 2026-12-28 claude: A table records each `use` statement that has filled it
+// (ScopeNames::installed, by pos and ori, in the image too) and compile_use_items_at
+// installs nothing for one already there; the per-import test compiled_here is gone.
+// The record is read in the table the view reads (Env::use_installed), so a function of
+// a dynamic module's load finds its own. All six shapes print the same in both engines.
+// Fail without the fix: lang::modules::a_use_of_a_body_installs_once,
+// lang::modules::a_use_of_a_loads_function_installs_once,
+// lang::image::a_restored_bodys_uses_stay_installed.
 /// Resolve one item of a `use` against the namespace table
 /// ([`crate::env::Env::names`]): its module prefix, then a glob source
 /// or an explicit [`ImportEntry`].
@@ -542,14 +550,6 @@ fn resolve_use_item(
     let parts: LPooled<Vec<&str>> = Path::parts(&*item.path.0).collect();
     let Some((&base, prefix)) = parts.split_last() else { bail!("use: empty path") };
     let key: &str = item.bound_name().unwrap_or(base);
-    let compiled_here = env
-        .names
-        .get(scope)
-        .and_then(|sn| sn.imports.get(key))
-        .is_some_and(|e| e.pos == pos && *e.ori == **ori);
-    if compiled_here {
-        return Ok(UseInstall::Nothing);
-    }
     if let Some(g) = use_glob(env, scope, item)? {
         return Ok(UseInstall::Glob(g));
     }
@@ -624,7 +624,10 @@ fn mark_read(env: &Env, scope: &ModPath, stmt: &Expr) {
 /// Compile the items of a `use` statement, or of a signature's `use`,
 /// into the namespace table at `scope`. Every item's prefix resolves
 /// against the scope as it stood before the statement: an item never
-/// sees a name its sibling installs.
+/// sees a name its sibling installs. A statement the table holds already
+/// installs nothing: a `.gxi` use is registered by the signature and again
+/// where it is spliced into the body, and a function's body is compiled
+/// again, over the table its check made, for each instance.
 pub(crate) fn compile_use_items_at(
     env: &mut Env,
     pending: &mut Vec<PendingImport>,
@@ -637,6 +640,10 @@ pub(crate) fn compile_use_items_at(
 ) -> Result<()> {
     if reexport {
         bail!("re-exports (`pub use`) are not yet supported")
+    }
+    let site = UseSite { pos, ori: ori.clone() };
+    if env.use_installed(scope, &site) {
+        return Ok(());
     }
     let installs = items
         .iter()
@@ -660,6 +667,7 @@ pub(crate) fn compile_use_items_at(
             }
         }
     }
+    env.record_use(scope, site);
     Ok(())
 }
 

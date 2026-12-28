@@ -55,6 +55,13 @@ pub struct ImportEntry {
     pub used: Arc<AtomicBool>,
 }
 
+/// A `use` statement as its source holds it: one place of one text.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UseSite {
+    pub pos: SourcePosition,
+    pub ori: Arc<Origin>,
+}
+
 /// A scope's explicit namespace: what its `use` declarations
 /// imported. Lives in [`Env::names`], keyed by the scope path.
 #[derive(Debug, Clone, Default)]
@@ -62,6 +69,9 @@ pub struct ScopeNames {
     pub imports: Map<CompactString, ImportEntry>,
     /// Glob (`use m::*`) sources, in declaration order.
     pub globs: Arc<Vec<Glob>>,
+    /// The `use` statements whose names `imports` and `globs` hold: each
+    /// installs once.
+    pub installed: Arc<Vec<UseSite>>,
     /// Where the dynamic module at this scope is declared, for one whose
     /// path crosses a body: its source is the statement, so this tells its
     /// abstract types from a same-named module's in another body
@@ -166,7 +176,8 @@ fn same_imports(
 impl crate::tracked::SameValue for ScopeNames {
     fn same_value(&self, other: &Self) -> bool {
         same_imports(&self.imports, &other.imports)
-            && (Arc::ptr_eq(&self.globs, &other.globs) || *self.globs == *other.globs)
+            && self.globs == other.globs
+            && self.installed == other.installed
             && self.site == other.site
     }
 }
@@ -210,6 +221,7 @@ impl Pack for ScopeNames {
     fn encoded_len(&self) -> usize {
         crate::shared_map::map_len(&self.imports)
             + self.globs.encoded_len()
+            + self.installed.encoded_len()
             + self.site.encoded_len()
     }
 
@@ -219,6 +231,7 @@ impl Pack for ScopeNames {
             v.encode(buf)
         })?;
         self.globs.encode(buf)?;
+        self.installed.encode(buf)?;
         self.site.encode(buf)
     }
 
@@ -229,6 +242,7 @@ impl Pack for ScopeNames {
         Ok(Self {
             imports,
             globs: Pack::decode(buf)?,
+            installed: Pack::decode(buf)?,
             site: Pack::decode(buf)?,
             input: None,
         })
@@ -541,7 +555,7 @@ impl LoadToken {
         self.state.write().names = Some(names);
     }
 
-    pub(super) fn names_at(&self, level: &str) -> Option<ScopeNames> {
+    fn names_at(&self, level: &str) -> Option<ScopeNames> {
         let own = self.chain().find(|b| scope_is_under(level, &b.scope))?;
         own.state.read().names.as_ref()?.get(level).cloned()
     }
@@ -825,12 +839,7 @@ impl Env {
             return Ok(());
         }
         self.names_mut(scope).imports.insert_cow(key.into(), entry);
-        if &*scope.0 == "/"
-            && let Some(input) = &self.lexical.input
-            && let Some(sn) = self.names.get(scope)
-        {
-            input.set_root(sn.clone());
-        }
+        self.update_root_view(scope);
         Ok(())
     }
 
@@ -875,15 +884,12 @@ impl Env {
             let sn = ScopeNames {
                 imports: retain(&sn.imports, |k, _| import(k)),
                 globs: Arc::new(sn.globs.iter().filter(|g| glob(g)).cloned().collect()),
-                site: sn.site.clone(),
-                input: sn.input.clone(),
+                ..sn.clone()
             };
-            if &*scope.0 == "/"
-                && let Some(old) = &view.lexical.input
-            {
-                view.lexical.input = Some(old.clone_with_root(sn.clone()));
-            }
             view.names.insert(scope.clone(), sn);
+            if &*scope.0 == "/" {
+                view.detach_root()
+            }
         }
         if let Some(defs) = view.lexical.typedefs.get_mut_cow(scope) {
             *defs = retain(defs, |k, _| declared(k));
@@ -1006,6 +1012,37 @@ impl Env {
             return;
         }
         Arc::make_mut(&mut self.names_mut(scope).globs).push(src);
+        self.update_root_view(scope);
+    }
+
+    /// Whether the table a view at `scope` reads holds what the `use`
+    /// statement at `site` names.
+    pub fn use_installed(&self, scope: &ModPath, site: &UseSite) -> bool {
+        let kept = self.kept_names(scope);
+        kept.as_ref()
+            .or_else(|| self.names.get(scope))
+            .is_some_and(|sn| sn.installed.contains(site))
+    }
+
+    /// Record that the table at `scope` holds what the `use` statement at
+    /// `site` names.
+    pub fn record_use(&mut self, scope: &ModPath, site: UseSite) {
+        Arc::make_mut(&mut self.names_mut(scope).installed).push(site);
+        self.update_root_view(scope);
+    }
+
+    /// Give this copy of an env a root of its own: what is imported at the
+    /// root of one is not read through the other.
+    pub fn detach_root(&mut self) {
+        if let Some(input) = &self.lexical.input {
+            let root = self.names.get("/").cloned().unwrap_or_default();
+            self.lexical.input = Some(input.clone_with_root(root));
+        }
+    }
+
+    /// Give the views of the input being compiled the root's table, when
+    /// `scope`, just written, is the root.
+    fn update_root_view(&self, scope: &ModPath) {
         if &*scope.0 == "/"
             && let Some(input) = &self.lexical.input
             && let Some(sn) = self.names.get(scope)
@@ -1061,10 +1098,20 @@ impl Env {
         sn
     }
 
+    /// The table at `level` this view reads in place of the registry's.
+    pub(super) fn kept_names(&self, level: &str) -> Option<ScopeNames> {
+        self.lexical
+            .load
+            .own
+            .as_ref()
+            .and_then(|b| b.names_at(level))
+            .or_else(|| self.displaced_at(level))
+    }
+
     /// The table at `level` a module declared there took the registry's
     /// slot of — or this input's root snapshot for `/` — which the views
     /// of the input that made it read.
-    pub(super) fn displaced_at(&self, level: &str) -> Option<ScopeNames> {
+    fn displaced_at(&self, level: &str) -> Option<ScopeNames> {
         let tables = &self.lexical.input.as_ref()?.0;
         if level == "/" {
             return tables

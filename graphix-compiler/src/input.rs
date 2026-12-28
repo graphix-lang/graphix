@@ -841,6 +841,7 @@ pub fn compile_stmt(
 /// compiles.
 fn script_scratch_env(env: &Env, scope: &Scope, sig: &expr::Sig) -> Env {
     let mut scratch = env.clone();
+    scratch.detach_root();
     scratch.ide = ide::IdeMode::Off;
     let mut pending = Default::default();
     let mut waiting: SmallVec<[&expr::SigItem; 4]> = sig
