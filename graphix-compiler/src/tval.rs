@@ -51,7 +51,7 @@ impl Tag {
     /// A value-channel refresh: present, valid, did not fire.
     pub const STALE: Tag = Tag(Self::MOVED.0 | Self::UNMOVED_BIT);
     /// What a join starts from: it changes no tag, and is no production's.
-    pub(crate) const IDENTITY: Tag = Tag(Self::STALE.0 | Self::CONSTANT_BIT);
+    pub const IDENTITY: Tag = Tag(Self::STALE.0 | Self::CONSTANT_BIT);
     /// A bottom that is an event.
     pub const FRESH_BOTTOM: Tag = Tag(Self::TAINT_BIT);
     /// A standing bottom, and the phantom initial state of a slot that
@@ -262,30 +262,6 @@ impl TagValue {
         TagValue { disc: disc | ((tag.bits() as u64) << 56), payload, owns: PhantomData }
     }
 
-    // XCR claude for claude: [bug/medium] (rev1227-31) is still open where the awaited
-    // value passes through a builtin that makes its own tag. `let t =
-    // rand::pick([rep]); seq n { req <- n; let r = await(t); r }` answers with the
-    // reply to the run before, as does `rand::rand`, and `sys::time::now` by reading;
-    // they call this and lose the input's mark, where `mean` keeps it. `array::iter`,
-    // `array::group` and a plain `t <- rep` fail too, since a write drops the mark by
-    // design; that wants a line in seq.md or a rule. A constructor that takes the tag
-    // of the input that fired, in place of this one, would keep the next builtin from
-    // repeating it. By reading, `net`, `db::subscribe`, `watch`, `queue` and `range` do
-    // the same. Every build so far has this. probe:
-    // design/review-2026-12-26/repro/rev1228-27-await-behind-clocked-builtins.gx
-    // (rev1228-27)
-    // 2026-12-28 claude: What a builtin gives in the cycle an input fires in takes that
-    // input's tag: seam_arg returns the tag, Invocation::Fired carries the join, and
-    // rand, now, group, the typed reads of text, call_id, db's subscription, serve,
-    // watch and the errors of net, timer and the async calls use them. TagValue::fired
-    // stays, for an event of a builtin's own. What lands in a later cycle is such an
-    // event: a write, iter, iterq, queue, range, async replies, timers, updates of a
-    // subscription; said in seq.md, the skill and design/seq_blocks.md. So the iter and
-    // write lines of the probe answer as before, by design. Pins:
-    // lang::seq_await::an_answer_is_as_old_as_the_input_it_answers and
-    // an_error_is_as_old_as_the_input_it_answers fail in all four modes without the
-    // fix; what_lands_in_a_later_cycle_is_a_new_event and
-    // an_answer_to_a_constant_is_this_runs pin the rest.
     /// An event of its own: a write, a reply, a timer's fire. A value that
     /// answers an input in the input's cycle takes the input's tag
     /// ([`Self::tagged`]), or `await` reads an old event as a new one.

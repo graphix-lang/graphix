@@ -200,7 +200,9 @@ rewinds. Queued lines at an unchanged position drain before the new
 reader reads (`design/async_sleep_outputs.md`). Raw `Apply` authors read args through
 `seam_arg`/`seam_tick`/`seam_value`. A value given in the cycle an
 argument fired in carries that argument's tag, or the join of the tags of
-those that fired: `seam_arg` and `Invocation::Fired` hand it over.
+all that hold a value: `seam_arg` and `Invocation::Fired` hand it over. An
+argument with no value adds nothing to the join (`Tag::IDENTITY`), so a
+constant's answer beside one is still new.
 `TagValue::fired` is for an event of the builtin's own, a reply or a
 tick (`design/seq_blocks.md`, `await(e)`). Configuration a fast fn derives
 from its args (a regex, a template registry) lives in a bounded

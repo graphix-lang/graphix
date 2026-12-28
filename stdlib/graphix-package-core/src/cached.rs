@@ -133,14 +133,15 @@ pub fn seam_value<'a>(tv: &'a TagValue) -> Option<&'a TagValue> {
 }
 
 /// The per-arg read for raw-Apply builtins: update the arg node and
-/// return its value, `None` for a bottom, and how it fired, a bottom
-/// quiet: the join of several arguments' tags fired iff one of them did.
+/// return its value, `None` for a bottom, and how it fired, for a bottom
+/// the tag that changes no join: the join of several arguments' tags fired
+/// iff one of them did, and is no output's tag where none did.
 /// Every arg must be read every cycle, so call this for each of `from`
 /// unconditionally before any early return.
 pub fn seam_arg(ctx: &mut ExecCtx<'_>, node: &mut Node) -> (Option<Value>, Tag) {
     match seam_value(node.update(ctx)) {
         Some(tv) => (Some(tv.value_cloned()), tv.tag()),
-        None => (None, Tag::STALE),
+        None => (None, Tag::IDENTITY),
     }
 }
 

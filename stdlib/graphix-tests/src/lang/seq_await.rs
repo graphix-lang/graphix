@@ -662,7 +662,8 @@ run!(
     )
 );
 
-// An answer made of constants alone is new where it is born, as they are.
+// An answer made of constants alone is new where it is born, as they are, and
+// an argument with no value (`list`'s trigger by default) does not age it.
 run!(
     an_answer_to_a_constant_is_this_runs,
     runs!(
@@ -672,13 +673,19 @@ run!(
            };
            let read = |n: i64| {
                let t: i64 = json::read("7")$; seq n { let r = await(t); r }
+           };
+           let list = |n: i64| { let t = sys::net::list("7"); seq n { await(t); n } };
+           let write = |n: i64| {
+               let t = sys::net::write("7", never()); seq n { await(t); n }
            };"#,
-        ["pick(go)", "group(go)", "read(go)"]
+        ["pick(go)", "group(go)", "read(go)", "list(go)", "write(go)"]
     ),
     prints(
         "[[[\"7\", i64:7], [\"7\", i64:22], [\"7\", i64:37]], \
          [[\"[7]\", i64:7], [\"[7]\", i64:22], [\"[7]\", i64:37]], \
-         [[\"7\", i64:7], [\"7\", i64:22], [\"7\", i64:37]]]"
+         [[\"7\", i64:7], [\"7\", i64:22], [\"7\", i64:37]], \
+         [[\"1\", i64:8], [\"2\", i64:23], [\"3\", i64:38]], \
+         [[\"1\", i64:7], [\"2\", i64:22], [\"3\", i64:37]]]"
     )
 );
 
