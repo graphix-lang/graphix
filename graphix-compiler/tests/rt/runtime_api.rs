@@ -1645,6 +1645,12 @@ async fn fn_def_fingerprint_dag_and_closure_chain_scale_linearly() -> Result<()>
     // Deep closure-wrapping chain (rev1227-28): at depth 5000, unmemoized
     // fingerprinting takes >10s (cubic in depth), while memoized finishes well
     // under 3s.
+    // CR claude for claude: [test-gap/low] The timing asserts of this test
+    // count seconds, so they fail under the whole suite's load: the depth-5000
+    // chain took 3.2 s of its 3 s in a gate at load 250, and the whole test
+    // takes 1.1 s alone. Its instructions are the same on the base and on the
+    // fix round's lane (3.85G for the chain). Count the fingerprint walks
+    // instead, as `WIRE_STEPS` does for the wire bounds. (fix27-h-04)
     let (gx, mut rx) = start(CFlag::FusionDisabled.into()).await?;
     let t1 = std::time::Instant::now();
     let comp = gx
