@@ -188,6 +188,16 @@ run!(tcp_write_returns_len, TCP_WRITE_RETURNS_LEN, |v: Result<&Value>| {
     matches!(v, Ok(Value::U64(5)))
 }; FuseExpect::Jit);
 
+// CR claude for claude: [test-gap/low] This test goes on connecting to a port it gave
+// up, and the kernel may hand that port to another test's server: this one then
+// answers false, and the other serves a client that is not its own. In one gate of
+// about ten `tcp_serve_deleted::par` gave false and `tcp_serve_handed_on_stream::jit`,
+// which ran beside it, gave "". Both pass alone and squeezed onto two cores (73 runs),
+// and most runs fail where there are 41 ports to hand out. Have the test connect only
+// while no other server can take the port, or let it judge by the server's own log
+// that the listener closed. probe:
+// design/review-2026-12-26/repro/fix27-a-06-tcp-test-ports.sh (fix27-a-06)
+
 // A deleted server frees its port. The drop is the tokio runtime's, after
 // the server's task is aborted: a connect is tried every 100 ms until one
 // is refused.
