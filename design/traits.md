@@ -421,9 +421,11 @@ lowers directly to a three-way `Cmp` node calling `Value::cmp` once), and
 `other` is `self` too, since no member is tested (`Type::bound_refusal`).
 A call's self is the union of its arguments' types, and `==` compares both
 at it, so `Eq::eq(1, "a")` is false where `1 == "a"` is refused (pin
-`lang::traits::core_comparison_methods_take_a_union`). So
-`trait_contains` answers true for the three and the dispatchers work on
-every value. A core-trait impl method (`Eq`, `Ord`, `Display`, or `Cast`)
+`lang::traits::core_comparison_methods_take_a_union`). The
+dispatchers work on every value, and a known type holds all three but for
+what `==` and `<` refuse and the unions `Display::fmt` does (above); a
+declared variable holds the ones its bound implies. A core-trait impl
+method (`Eq`, `Ord`, `Display`, or `Cast`)
 may capture a `let` only if that `let` stands above the first statement
 in the compilation unit that mentions the type (other than the type's
 own declaration and the `let` itself — `coretraits::check_core_impl_captures`,

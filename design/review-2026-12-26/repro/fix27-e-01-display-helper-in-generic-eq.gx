@@ -1,6 +1,6 @@
 // Title: a generic Eq that prints its payload through a helper, where two instances of its type meet
 // Command: graphix --no-cache fix27-e-01-display-helper-in-generic-eq.gx   (a debug build)
-// Expected: 6 6 true. Observed with rev1228-08 fixed: a release build prints it, a debug build panics as
+// Expected: 6 6 true, or a refusal at the check. Observed with rev1228-08 fixed: a release build prints it, a debug build panics as
 // fix27-e-01-display-over-a-union-panics.gx does.
 let g = |x: ['q, null]| Display::fmt(x);
 type T<'a> = Abstract<['a, null]>;

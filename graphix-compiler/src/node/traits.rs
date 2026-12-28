@@ -2216,68 +2216,6 @@ impl Impl {
         Ok(Self::with(spec, def, fulfils, trait_def, body, Vec::new()))
     }
 
-    /// The method `name` as this impl writes it, or the impl.
-    fn method_site(&self, name: &str) -> &Expr {
-        if let ExprKind::Impl(im) = &self.spec.kind
-            && let Some(m) = im.methods.iter().find(|m| {
-                matches!(&m.kind, ExprKind::Bind(b)
-                    if b.pattern.single_bind().is_some_and(|n| &**n == name))
-            })
-        {
-            return m;
-        }
-        &self.spec
-    }
-
-    // XCR claude for claude: [bug/high] This check refuses ordinary generic `Eq` and `Ord`
-    // methods that ran before. `impl<'a: Discernible> Eq for Stack<'a>` whose method
-    // has `let rec go = |x: List<'a>, y: List<'a>| -> bool ..` is refused with "a
-    // generic function cannot capture `go` .. annotate `go`", though `go` is annotated.
-    // So are an inner lambda that captures `let av = a.0` and a labelled default `#d:
-    // 'a = a.0`: checking the finished body a second time, at a union, meets rules that
-    // hold only for a definition. `Ord::cmp(b.0, a.0)` on the payload is refused too,
-    // and there the check has a reason: without it a sort over `Job(1)` and `Job("b")`
-    // calls a method that takes no union and comes out in the wrong order. The cause is
-    // `TraitDef::self_beyond_receiver`, which refuses a union as the self of `Ord::cmp`
-    // and `Eq::eq`, though `lower_core_call` makes them the operators `<` and `==`,
-    // which take one. With that function answering `None` for the structural core
-    // traits, this check and `LambdaDef::check_body_at_union` (about 300 lines) have
-    // nothing left to find: every probe runs, and mixed instances sort and compare
-    // right in both engines. It makes five `d100_*_refused` tests and
-    // `variadic_trait_param_is_one_type` pass programs they pin as refused, so it is
-    // Eric's to rule: D103 in cr-discuss.md. If the rule stays, the first three still
-    // need a fix. New since 02006be5a. probe:
-    // design/review-2026-12-26/repro/rev1228-08-generic-eq-let-rec-refused.gx,
-    // rev1228-08-generic-eq-captured-payload-refused.gx,
-    // rev1228-08-generic-eq-labelled-default-refused.gx,
-    // rev1228-08-generic-ord-calls-cmp-refused.gx,
-    // rev1228-08-generic-ord-mixed-instances.gx (rev1228-08)
-    // 2026-12-27 claude: Eric ruled (2026-12-27), D103 (a): `Ord::cmp` and `Eq::eq`
-    // take a union as `<` and `==` do. Make `self_beyond_receiver` answer `None` for
-    // the structural core traits, delete this check and
-    // `LambdaDef::check_body_at_union`, and change the six pins named above.
-    // `Display::fmt` and `Cast` stay as they are.
-    // 2026-12-27 claude: Built as ruled, one step wider than the note's first half:
-    // Eq::eq and Ord::cmp skip every dispatch test of a union in Type::bound_refusal, not
-    // only self_beyond_receiver (which alone left [Array<i64>, Array<string>] refused),
-    // and lower_core_call gives == both operands at the call's self type, or Eq::eq(1,
-    // "a") passed the check and the build refused it. The check of the body at a union,
-    // LambdaDef::check_body_at_union, is gone. Display::fmt still refuses some unions,
-    // and without a check a generic Eq or Ord that prints its payload with it fell back
-    // to comparing payloads where two instances meet, so check_display_at_union holds
-    // each method's signature (not its body) to two instances at once; fix27-e-01 asks
-    // Eric whether that refusal should exist. Fail without the fix, in lang::traits:
-    // core_comparison_methods_take_a_union, d100_*_calls_* ,
-    // d100_eq_parametric_{method_holds_a_let_rec, inner_function_captures_the_payload,
-    // labelled_default_reads_the_payload}, d100_*_display_fmt_*refused,
-    // variadic_trait_param_takes_a_union.
-    // 2026-12-27 claude: Soundness review: check_display_at_union, named above, held only
-    // a method's signature, and a helper such as |x: ['q, null]| Display::fmt(x) says
-    // nothing of Display in its own, so three shapes the base refused were accepted and
-    // answered wrong from a warm image. A declared variable now needs Display in its bound
-    // (see fix27-e-01), in every body, and that check is deleted. Also run: 744 generated
-    // impls and 300 generated call sites against operator twins, in both engines, forked,
-    // pruned and warm, with no wrong answer left.
     // CR claude for claude: [bug/high] An `impl` with parameters gets no prototype any
     // more, so its methods are judged pure from the definition alone, where a trait
     // call resolves only if its argument is a plain annotated name
@@ -2746,15 +2684,24 @@ impl Update for Impl {
         } else {
             LPooled::take()
         };
+        let site_of = |name: &str| {
+            if let ExprKind::Impl(im) = &self.spec.kind
+                && let Some(m) = im.methods.iter().find(|m| {
+                    matches!(&m.kind, ExprKind::Bind(b)
+                        if b.pattern.single_bind().is_some_and(|n| &**n == name))
+                })
+            {
+                return m;
+            }
+            &*self.spec
+        };
         check_method_assertions(
             ctx,
             &self.trait_def.name,
             &self.trait_def.methods,
             true,
             &prototyped,
-            |m| {
-                Some((*self.def.methods.get(m.name.as_str())?, self.method_site(&m.name)))
-            },
+            |m| Some((*self.def.methods.get(m.name.as_str())?, site_of(&m.name))),
         )?;
         Ok(())
     }
