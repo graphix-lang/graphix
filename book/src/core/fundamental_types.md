@@ -343,9 +343,11 @@ before one it would have to convert for: `("A", "007")` published and
 read back under `` [`A(i64), (string, string)] `` is the pair of strings,
 not `` `A(7) ``. For the same reason a struct member that would fill a
 field the data leaves out with null comes after every member the data is
-written as, though still before the arrays, and an empty array is never a
-struct: `[["b", 1]]` under `[{b: i64}, {a: [i64, null], b: i64}]` is
-`{b: 1}`. Text tries
+written as, though still before the arrays: `[["b", 1]]` under `[{b:
+i64}, {a: [i64, null], b: i64}]` is `{b: 1}`. An empty array is no
+struct's data, so `[]` under `[{a: [i64, null]}, Array<i64>]` is the
+array, and `{a: null}` only where no member holds it, as under `[{a:
+[i64, null]}, null]`. Text tries
 the members of the kind it parses as next: `cast<[duration, decimal]>("3.0")`
 is the decimal 3.0, as `cast<[duration, decimal]>(3.0)` is. Among the
 members of one kind, one that holds the value exactly comes first, then one

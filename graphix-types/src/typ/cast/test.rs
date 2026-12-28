@@ -503,6 +503,12 @@ fn a_union_fills_a_field_only_where_no_member_is_written_so() {
     let cases = [
         (opt, r#"[["b", 1]]"#, "{b: 1}"),
         (opt, r#"[["b", "7"]]"#, "{b: 7}"),
+        // a member after the last struct that fills nothing keeps its place
+        (
+            "[{b: null}, {a: [i64, null], b: i64}, Map<string, i64>]",
+            r#"[["b", "7"]]"#,
+            "{a: null, b: 7}",
+        ),
         (opt, r#"[["b", 1], ["z", 2]]"#, "{b: 1}"),
         ("[{a: [i64, null]}, Array<i64>]", "[]", "[]"),
         ("[{a: [i64, null]}, {b: [i64, null]}, null]", "[]", "{a: null}"),

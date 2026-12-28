@@ -1582,15 +1582,16 @@ impl Type {
                 groups[WAITING].extend(filled)
             }
         }
-        // among the members that convert too, after a struct the data fills
+        // among the members that convert too, after the last struct that
+        // fills nothing and no further
         let fills = |t: &Type| match (v, rep_head(env, t).as_deref()) {
             (Value::Array(a), Some(Type::Struct(fs))) if rep::kind(v).is_none() => {
                 Some(lacks_field(fs, a))
             }
             _ => None,
         };
-        if rest.iter().any(|t| fills(t) == Some(false)) {
-            rest.sort_by_key(|t| fills(t) == Some(true));
+        if let Some(last) = rest.iter().rposition(|t| fills(t) == Some(false)) {
+            rest[..=last].sort_by_key(|t| fills(t) == Some(true));
         }
         // a tagged member that refuses the whole value falls through, so a
         // member that already holds the value can still read it

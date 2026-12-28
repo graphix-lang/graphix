@@ -160,7 +160,9 @@ read it winning:
 
 A struct with a field to fill waits behind the rest of 2 and 3 where a
 tuple, a struct or an abstract member is written as the data, and behind
-a struct that fills nothing in 6. An empty array is never a struct. So
+a struct that fills nothing in 6. `[]` is no struct's data: it becomes a
+struct of nulls only by conversion (6), as under `[{a: [i64, null]},
+null]`. So
 `{b: 1}` published under `[{b: i64}, {a: [i64, null], b: i64}]` reads back
 whole, and `[]` under `[{a: [i64, null]}, Array<i64>]` is the array.
 Steps 2 to 4 share one judgment of exactness, as each other step has its
