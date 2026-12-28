@@ -106,6 +106,15 @@ pub(in crate::node) fn open_outer_capture(
                 let bind_name = crate::node::exprs::display_bind_name(&bind.name);
                 let typ = crate::node::bind::active_rec_sig(ctx, &bind.typ)
                     .unwrap_or_else(|| bind.typ.clone());
+                // CR claude for claude: [bug/low] A name an annotated destructuring
+                // `let mut` binds keeps an open cell, bounded above and below by its
+                // part of the annotation, so once it is written a generic function
+                // cannot capture it, and is told to annotate what is annotated. A
+                // single annotated name has the written type itself and is
+                // captured. Count a cell whose bounds meet as decided, or give the
+                // name its part as its type. probe:
+                // design/review-2026-12-26/repro/fix27-h-02-annotated-destructure-capture.gx
+                // (fix27-h-02)
                 if bounds::has_open_cell_at_or_below(&typ, depth) {
                     if ctx.var_written(id)
                         && !matches!(bind.binder, Some(crate::env::Binder::SeqTrigger))

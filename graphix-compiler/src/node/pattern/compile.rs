@@ -131,21 +131,23 @@ pub(crate) fn destructure(
 }
 
 /// [`destructure`] for a `let` binding, carrying the pattern as written so
-/// refusals name `let` and the written pattern.
+/// refusals name `let` and the written pattern. `annotated`: `t` is the
+/// `let`'s written type, which each name's part of bounds.
 pub(crate) fn destructure_let(
     ctx: &CompileCtx,
     pat: Pat,
     written: &StructurePattern,
+    annotated: bool,
     t: &Type,
     pos: SourcePosition,
 ) -> Result<()> {
-    destructure_with(ctx, pat, Some(written), t, pos)
+    destructure_with(ctx, pat, Some((written, annotated)), t, pos)
 }
 
 fn destructure_with(
     ctx: &CompileCtx,
     pat: Pat,
-    written: Option<&StructurePattern>,
+    written: Option<(&StructurePattern, bool)>,
     t: &Type,
     pos: SourcePosition,
 ) -> Result<()> {
@@ -156,7 +158,7 @@ fn destructure_with(
     {
         solving(|s| s.constrain(&ctx.env, t, &shape)).map_err(|e| {
             match (written, e.downcast_ref::<TypeMismatch>()) {
-                (Some(w), Some(m)) => {
+                (Some((w, _)), Some(m)) => {
                     anyhow!("let pattern {w} does not match {} ({at})", m.actual())
                 }
                 _ => e,
@@ -165,8 +167,9 @@ fn destructure_with(
     }
     solving(|s| {
         let id = s.select(vec![Arm { pat, guarded: false }], at.as_str().into());
-        if let Some(w) = written {
-            s.destructure_written(id, format_compact!("{w}").as_str().into());
+        if let Some((w, annotated)) = written {
+            let w = format_compact!("{w}").as_str().into();
+            s.destructure_written(id, w, annotated);
         }
         s.watch(&ctx.env, t, Use::Select(id))
     })

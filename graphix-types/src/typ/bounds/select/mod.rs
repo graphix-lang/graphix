@@ -1090,22 +1090,26 @@ pub fn admitted(arms: &[Arm]) -> Option<Type> {
 pub struct Template<V = TVar> {
     pub(super) arms: Vec<Arm<V>>,
     at: ArcStr,
-    let_pattern: Option<ArcStr>,
+    let_pattern: Option<LetPattern>,
 }
+
+/// A destructuring `let`'s pattern as written, and whether the `let` writes
+/// a type: each name is then bounded above by its part of it.
+pub(in crate::typ) type LetPattern = (ArcStr, bool);
 
 impl<V> Template<V> {
     pub(in crate::typ) fn arms(&self) -> &[Arm<V>] {
         &self.arms
     }
 
-    pub(in crate::typ) fn parts(&self) -> (&[Arm<V>], &ArcStr, &Option<ArcStr>) {
+    pub(in crate::typ) fn parts(&self) -> (&[Arm<V>], &ArcStr, &Option<LetPattern>) {
         (&self.arms, &self.at, &self.let_pattern)
     }
 
     pub(in crate::typ) fn of_parts(
         arms: Vec<Arm<V>>,
         at: ArcStr,
-        let_pattern: Option<ArcStr>,
+        let_pattern: Option<LetPattern>,
     ) -> Self {
         Self { arms, at, let_pattern }
     }
@@ -1161,9 +1165,13 @@ impl<V: Clone> Template<V> {
 }
 
 impl Template {
+    pub(super) fn annotated_let(&self) -> bool {
+        matches!(self.let_pattern, Some((_, true)))
+    }
+
     fn missing_case(&self, what: &impl std::fmt::Display) -> anyhow::Error {
         match &self.let_pattern {
-            Some(written) => {
+            Some((written, _)) => {
                 anyhow!("let pattern {written} does not match {what} ({})", self.at)
             }
             None => anyhow!("missing match cases: nothing matches {what} ({})", self.at),
@@ -1583,10 +1591,11 @@ impl Solving {
         id
     }
 
-    /// Record the written pattern text for a one-arm `let` destructure select
-    /// so non-exhaustive refusals name `let` and the written pattern.
-    pub fn destructure_written(&mut self, id: usize, written: ArcStr) {
-        Arc::make_mut(&mut self.selects[id].template).let_pattern = Some(written);
+    /// Mark the one-arm select `id` a `let`'s destructuring of the pattern
+    /// `written`, `annotated` if the `let` writes a type.
+    pub fn destructure_written(&mut self, id: usize, written: ArcStr, annotated: bool) {
+        Arc::make_mut(&mut self.selects[id].template).let_pattern =
+            Some((written, annotated));
         self.touch_select(id);
     }
 
@@ -1634,8 +1643,8 @@ impl Solving {
             })
             .collect();
         let new = self.select(arms, of.at.clone());
-        if let Some(written) = &of.let_pattern {
-            self.destructure_written(new, written.clone());
+        if let Some((written, annotated)) = &of.let_pattern {
+            self.destructure_written(new, written.clone(), *annotated);
         }
         self.selects[new].instance = true;
         self.selects[new].made = self.site();
@@ -1672,7 +1681,7 @@ impl Solving {
         &mut self,
         arms: Vec<Arm>,
         at: &ArcStr,
-        let_pattern: &Option<ArcStr>,
+        let_pattern: &Option<LetPattern>,
         dedup: &mut AHashMap<SelectCopyKey, usize>,
     ) -> usize {
         let mut binders: SmallVec<[TVar; 4]> = SmallVec::new();
@@ -1689,8 +1698,8 @@ impl Solving {
             return existing;
         }
         let new = self.select(arms, at.clone());
-        if let Some(written) = let_pattern {
-            self.destructure_written(new, written.clone());
+        if let Some((written, annotated)) = let_pattern {
+            self.destructure_written(new, written.clone(), *annotated);
         }
         self.selects[new].instance = true;
         self.selects[new].made = self.site();
@@ -1980,7 +1989,7 @@ impl Solving {
 #[derive(PartialEq, Eq, Hash)]
 pub(super) struct SelectCopyKey {
     at: ArcStr,
-    let_pattern: Option<ArcStr>,
+    let_pattern: Option<LetPattern>,
     arms_len: usize,
     binders: SmallVec<[usize; 4]>,
 }

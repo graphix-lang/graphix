@@ -1750,11 +1750,15 @@ impl Solving {
             })?;
             Some(anyhow!("{} ({})", taken.untold("this pattern"), template.at))
         };
+        let annotated = template.annotated_let();
         for (v, ts, i) in names.drain(..) {
             *arm_at = Some(i);
             let t = self.absorbed(env, &union_of(ts));
-            self.constrain(env, &t, &Type::TVar(v))
-                .map_err(|e| by_form(i).unwrap_or(e))?
+            let v = Type::TVar(v);
+            self.constrain(env, &t, &v).map_err(|e| by_form(i).unwrap_or(e))?;
+            if annotated {
+                self.constrain(env, &v, &t)?
+            }
         }
         Ok(())
     }

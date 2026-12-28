@@ -1,0 +1,11 @@
+// A generic function cannot capture a written name of an annotated
+// destructuring `let mut`, where it captures a single annotated one.
+//
+// run:      graphix --no-cache --check fix27-h-02-annotated-destructure-capture.gx
+// expected: checks, as `let mut a: i64 = 1` in place of the first line does
+// observed: a generic function cannot capture `a` whose type is not yet
+//           decided: annotate `a` where it is bound
+let mut (a, b): (i64, i64) = (1, 2);
+let g = 'c: Any |x: 'c| -> ('c, i64) (x, a);
+println("[g(1)] [g("s")] [b]");
+a <- once(5)

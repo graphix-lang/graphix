@@ -252,7 +252,7 @@ impl<V: Pack> Template<V> {
             });
         }
         let at = ArcStr::decode(buf)?;
-        let let_pattern = Option::<ArcStr>::decode(buf)?;
+        let let_pattern = Option::<(ArcStr, bool)>::decode(buf)?;
         Ok(Self::of_parts(arms, at, let_pattern))
     }
 }

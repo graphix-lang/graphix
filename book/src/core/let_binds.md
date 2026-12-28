@@ -67,6 +67,10 @@ You can mix type annotations with pattern matches
 let (x, y): (i64, string) = (3, "hello")
 ```
 
+The annotation is each name's type, exactly as it is for a single name: `x`
+above is an `i64`, so a `let mut` written this way takes no other type into
+`x`.
+
 ## Mutable Bindings
 
 Bindings are immutable by default. To update a binding later with

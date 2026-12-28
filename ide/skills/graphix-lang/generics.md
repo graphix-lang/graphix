@@ -486,7 +486,9 @@ monomorphic type, decided by its initializer and all writes to it. Generic
 `let` bindings are always immutable, so a later write or `&mut` to one is
 refused. Direct writes (`<-`) and `&mut` are restricted to bindings declared
 in the same module, so another module's `val` cannot be written directly at
-all (export a `&mut` or a setter function instead).
+all (export a `&mut` or a setter function instead). A written type
+holds: `let mut (a, b): (i64, i64) = ..` takes only an `i64` into `a`, by
+`<-` or through `&mut`.
 
 ## A generic function at a written function type
 

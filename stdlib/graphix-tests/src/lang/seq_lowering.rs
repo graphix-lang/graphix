@@ -6,7 +6,7 @@ use super::{dense_deltas::run_delta, refused_everywhere};
 use anyhow::Result;
 use graphix_package_core::{
     run,
-    testing::{FuseExpect, Mode, as_i64s, eval, is, refused},
+    testing::{FuseExpect, Mode, as_i64s, eval, is, prints, refused},
 };
 use netidx::publisher::Value;
 
@@ -283,6 +283,72 @@ run!(
     }"#,
     refused("i64 does not contain string");
     FuseExpect::None
+);
+
+// An annotated destructuring `let` bounds each name by its part of the
+// annotation: no write or `&mut` widens one.
+#[tokio::test]
+async fn let_annotation_seals_destructured_names() -> Result<()> {
+    const PAIR: &str = "(a, b): (i64, i64)";
+    let lets = [
+        format!("let mut {PAIR} = (1, 2); a <- \"bad\"; a"),
+        format!("let mut {PAIR} = (1, 2); let r = &mut b; *r <- \"bad\"; b"),
+        format!("let mut {PAIR} = (1, 2); let f = |r| *r <- \"bad\"; f(&mut a); a"),
+        format!("let v = seq let mut {PAIR} = (1, 2) {{ a <- \"bad\"; a }}; v"),
+        format!("let v = seq 0 {{ let mut {PAIR} = (1, 2); a <- \"bad\"; a }}; v"),
+        format!("let v = seqq let mut {PAIR} = (1, 2) {{ a <- \"bad\"; a }}; v"),
+        format!("let v = on let mut {PAIR} = (1, 2) {{ a <- \"bad\"; a }}; v"),
+        format!("let v = fresh let mut {PAIR} = (1, 2) {{ a <- \"bad\"; a }}; v"),
+        "let mut {x, y}: {x: i64, y: i64} = {x: 1, y: 2}; y <- \"bad\"; y".into(),
+        "let mut (a, (b, _)): (i64, (i64, i64)) = (1, (2, 3)); b <- \"bad\"; b".into(),
+        "let mut (a, (b, c)): (i64, 'c) = (1, (2, 3)); a <- \"bad\"; a".into(),
+        "let f = |v: i64| { let mut (a, _): (i64, i64) = (v, v); a <- \"bad\"; a }; f(1)"
+            .into(),
+    ];
+    for l in lets {
+        let code = format!("{{ {l} }}");
+        refused_everywhere(&code, "i64 does not contain string").await?;
+    }
+    refused_everywhere(
+        "{ let mut all@ (a, _): (i64, i64) = (1, 2); all <- (3, \"bad\"); a }",
+        "(i64, i64) does not contain (i64, string)",
+    )
+    .await?;
+    refused_everywhere(
+        "{ type T = [(i64, string), (string, i64)]; \
+         let mut (a, b): T = (1, \"x\"); a <- 1.5; a }",
+        "[i64, string] does not contain f64",
+    )
+    .await?;
+    refused_everywhere(
+        "{ let f = |v: 'a| { let mut (a, _): ('a, i64) = (v, 1); a <- \"bad\"; a }; \
+         f(1) }",
+        "does not contain string",
+    )
+    .await
+}
+
+// A write of any part the annotation allows is taken.
+run!(
+    let_annotation_destructured_names_take_their_parts,
+    r#"{
+        type T = [(i64, string), (string, i64)];
+        let mut (a, b): T = (1, "x");
+        let mut {x, y}: {x: i64, y: [i64, null]} = {x: 3, y: 4};
+        let f = |v: 'a| { let mut (h, _): ('a, i64) = (v, 1); h <- once(v); h };
+        let r = &mut x;
+        let t = once(null);
+        a <- t ~ "s";
+        b <- t ~ 5;
+        *r <- t ~ 6;
+        y <- t ~ null;
+        array::group((a, b, x, y, f(1), f("z")), |i, _| i == 2)
+    }"#,
+    prints(
+        "[[i64:1, \"x\", i64:3, i64:4, i64:1, \"z\"], \
+          [\"s\", i64:5, i64:6, null, i64:1, \"z\"]]"
+    );
+    FuseExpect::Jit
 );
 
 // `seq let` trigger binding shadows an outer function of the same name.
