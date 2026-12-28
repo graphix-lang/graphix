@@ -1,6 +1,6 @@
-#[cfg(test)]
-use super::LITERALS;
 use super::{CastCx, CastInput, ref_key, shape::rep_head};
+#[cfg(test)]
+use super::{LITERALS, OWN_CLASS_WALKS};
 use crate::{
     abstract_value,
     env::Env,
@@ -250,7 +250,13 @@ pub(super) fn in_own_class(
             }
             _ => (),
         }
-        let key = (cx.built == 0)
+        // a scalar may be a passing one (the one text parses as), whose
+        // address another takes
+        let kept = matches!(
+            v,
+            Value::Array(_) | Value::Map(_) | Value::Error(_) | Value::Abstract(_)
+        );
+        let key = kept
             .then(|| t.part_key().map(|ta| (ta, (v as *const Value).addr(), form)))
             .flatten();
         if let Some(k) = key
@@ -258,6 +264,8 @@ pub(super) fn in_own_class(
         {
             return *r;
         }
+        #[cfg(test)]
+        OWN_CLASS_WALKS.with(|n| n.set(n.get() + 1));
         let cuts = cx.cuts;
         let r = match t {
             Type::Ref(tr) => {

@@ -6,7 +6,7 @@ use crate::{
 };
 use ahash::AHashMap;
 use arcstr::literal;
-use netidx_value::{Typ, Value};
+use netidx_value::{Map, Typ, Value};
 use std::{borrow::Cow, time::Duration};
 use triomphe::Arc;
 
@@ -1034,5 +1034,35 @@ fn a_union_reads_data_as_the_member_that_wrote_it() {
         let v = crate::expr::parser::parse_literal_value(v).unwrap();
         let data = crate::rep::strip(&v).unwrap_or_else(|| v.clone());
         assert_eq!(t.cast_value(&env, data), v, "{t}");
+    }
+}
+
+// A map read as pairs builds each pair: what is beneath one is still read
+// and placed once, whether the member read it, refused it, or is judged by
+// the form its data is written in.
+#[test]
+fn a_map_read_as_pairs_walks_its_values_once_a_part() {
+    const DEPTH: usize = 16;
+    for (typ, extra) in [
+        ("[(T, i64, i64), (T, string, string), null]", &["a", "b"][..]),
+        ("[`N(T, i64, i64), `N(T, string, string), null]", &["5", "7"][..]),
+    ] {
+        let (env, t) = typed(&[("T", typ)], "Array<(string, T)>");
+        let mut v = Value::Null;
+        for _ in 0..DEPTH {
+            let tag = typ.starts_with("[`").then(|| Value::from("N"));
+            let parts =
+                tag.into_iter().chain([v]).chain(extra.iter().map(|s| Value::from(*s)));
+            v = Value::from(parts.collect::<Vec<_>>());
+        }
+        let map = Value::Map(Map::from_iter([(Value::from("k"), v)]));
+        super::CAST_MEMBERS.with(|n| n.set(0));
+        super::OWN_CLASS_WALKS.with(|n| n.set(0));
+        let r = t.cast_with(&env, None, map, CastInput::Data, true, Unnamed::Refused);
+        let members = super::CAST_MEMBERS.with(|n| n.get());
+        let walks = super::OWN_CLASS_WALKS.with(|n| n.get());
+        assert!(r.is_ok(), "{typ}: {r:?}");
+        assert!(members <= 4 * DEPTH, "{typ}: {members} union readings");
+        assert!(walks <= 40 * DEPTH, "{typ}: {walks} walks");
     }
 }

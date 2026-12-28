@@ -34,6 +34,7 @@ use netidx_value::{Typ, ValArray, Value};
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::{borrow::Cow, cell::Cell, collections::hash_map::Entry, fmt, mem};
+use triomphe::Arc;
 
 #[derive(Debug, Clone, Copy)]
 #[bitflags]
@@ -124,16 +125,7 @@ fn deepest(kept: &mut Option<CastFail>, e: Option<CastFail>) {
 fn src_head(cx: &mut CastCx, src: Option<&Type>, env: &Env, v: &Value) -> Option<Type> {
     let mut heads: SmallVec<[Type; 4]> = SmallVec::new();
     src_heads(cx, env, src?.clone(), v, &mut SmallVec::new(), &mut heads)?;
-    // a value the walk built may leave its address to another
-    let mut fresh;
-    let hist = match cx.built {
-        0 => &mut cx.src_hist,
-        _ => {
-            fresh = MemberHist::default();
-            &mut fresh
-        }
-    };
-    let i = member_of_in(env, &heads, v, hist)?;
+    let i = member_of_in(env, &heads, v, &mut cx.src_hist)?;
     Some(heads.swap_remove(i))
 }
 
@@ -264,10 +256,9 @@ struct CastCx {
     abstracts_active: LPooled<AHashSet<(AbstractId, usize)>>,
     /// Whether the walk is inside a union's reading.
     in_union: bool,
-    /// How many values on the path are built by the walk, not held by
-    /// the cast's value: their addresses are reused, so no reading of a
-    /// value under one is remembered.
-    built: usize,
+    /// The values the walk built, kept to the end of the cast: the walk
+    /// remembers its answers by a value's address.
+    kept: LPooled<Vec<Arc<Value>>>,
     /// How many times the walk refused a type that recursed without
     /// consuming the value, which depends on the path: no reading that
     /// met one is remembered.
@@ -416,7 +407,7 @@ impl CastCx {
             own_class_active: LPooled::take(),
             abstracts_active: LPooled::take(),
             in_union: false,
-            built: 0,
+            kept: LPooled::take(),
             cuts: 0,
             transparent: false,
             holds: Holds::Overflowed,
@@ -493,12 +484,12 @@ impl CastCx {
         Some(x)
     }
 
-    /// `f` over a value the walk built.
-    fn over_built<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
-        self.built += 1;
-        let r = f(self);
-        self.built -= 1;
-        r
+    /// Keep `v`, a value the walk built, at an address no other value takes
+    /// before the cast ends.
+    fn keep(&mut self, v: Value) -> Arc<Value> {
+        let v = Arc::new(v);
+        self.kept.push(v.clone());
+        v
     }
 
     /// `v` as the f64 a float position reads, when it is a decimal that
@@ -581,8 +572,9 @@ impl Type {
             }
             Some(CastHook::Ran(Some(d))) => (d, None),
         };
-        let r = cx.over_built(|cx| self.cast_int(env, cx, src.as_ref(), &data));
-        r.map(|c| Some(c.unwrap_or(data)))
+        let data = cx.keep(data);
+        let r = self.cast_int(env, cx, src.as_ref(), &data);
+        r.map(|c| Some(c.unwrap_or_else(|| (*data).clone())))
     }
 
     fn cast_fail(&self, why: impl Into<Cow<'static, str>>, v: &Value) -> CastFail {
@@ -882,42 +874,48 @@ impl Type {
                         };
                         let mut out: LPooled<Vec<Value>> = LPooled::take();
                         for (k, val) in m.into_iter() {
-                            let pair = rep::tuple([k.clone(), val.clone()]);
-                            let c = cx
-                                // CR claude for claude: [perf/medium] `over_built`
-                                // turns off the memo of union readings (`CastCx::read`,
-                                // and `in_own_class`'s) for the whole subtree beneath
-                                // the pair, so a read there that fails, or that has to
-                                // drop a fraction, is exponential in the data's depth,
-                                // the cost the memo exists to prevent. With `type J =
-                                // [null, bool, i64, Array<J>, Map<string, J>]`,
-                                // `cast<Array<(string, J)>>` of a map read from a 127
-                                // byte JSON document 13 levels deep takes 4.5 s and
-                                // doubles with each level, where `cast<Map<string, J>>`
-                                // of it answers at once. A cast out of an abstract
-                                // value (`cast_out_abstract`) has the same cost. Keep
-                                // each built value alive in the `CastCx` until the cast
-                                // ends, boxed, since the memo keys on the address of
-                                // the `Value` itself, and use the memo beneath it.
-                                // `built` and `over_built` can go once the parsed
-                                // scalar `cast_member` hands to `in_own_class` is held
-                                // the same way. probe:
-                                // design/review-2026-12-26/repro/t-cast-map-to-pairs-exponential.py
-                                // (t-cast-02)
-                                // 2026-12-27 claude: For whoever fixes this: src_head (t-cast-01)
-                                // reads CastCx::built too, to use a fresh IsAHist for a value the
-                                // walk built; once built values are kept alive that branch can go
-                                // with over_built.
-                                // 2026-12-27 claude: Since t-cast-03, in_own_class walks into the
-                                // tuples, structs and variants of unmarked data, so under
-                                // over_built it has no memo there either: a part no member fits
-                                // costs each member's walk again at every union level. Keeping
-                                // built values alive, as this CR asks, fixes both.
-                                .over_built(|cx| {
-                                    et.cast_int(env, cx, pair_src.as_ref(), &pair)
-                                })
+                            // XCR claude for claude: [perf/medium] `over_built`
+                            // turns off the memo of union readings (`CastCx::read`,
+                            // and `in_own_class`'s) for the whole subtree beneath
+                            // the pair, so a read there that fails, or that has to
+                            // drop a fraction, is exponential in the data's depth,
+                            // the cost the memo exists to prevent. With `type J =
+                            // [null, bool, i64, Array<J>, Map<string, J>]`,
+                            // `cast<Array<(string, J)>>` of a map read from a 127
+                            // byte JSON document 13 levels deep takes 4.5 s and
+                            // doubles with each level, where `cast<Map<string, J>>`
+                            // of it answers at once. A cast out of an abstract
+                            // value (`cast_out_abstract`) has the same cost. Keep
+                            // each built value alive in the `CastCx` until the cast
+                            // ends, boxed, since the memo keys on the address of
+                            // the `Value` itself, and use the memo beneath it.
+                            // `built` and `over_built` can go once the parsed
+                            // scalar `cast_member` hands to `in_own_class` is held
+                            // the same way. probe:
+                            // design/review-2026-12-26/repro/t-cast-map-to-pairs-exponential.py
+                            // (t-cast-02)
+                            // 2026-12-27 claude: For whoever fixes this: src_head (t-cast-01)
+                            // reads CastCx::built too, to use a fresh IsAHist for a value the
+                            // walk built; once built values are kept alive that branch can go
+                            // with over_built.
+                            // 2026-12-27 claude: Since t-cast-03, in_own_class walks into the
+                            // tuples, structs and variants of unmarked data, so under
+                            // over_built it has no memo there either: a part no member fits
+                            // costs each member's walk again at every union level. Keeping
+                            // built values alive, as this CR asks, fixes both.
+                            // 2026-12-28 claude: Fixed while reviewing t-cast-03, whose walk
+                            // made a map of a recursive variant read as pairs quadratic: every
+                            // value the walk builds is kept to the end of the cast
+                            // (CastCx::keep), so built and over_built are gone and every memo
+                            // works beneath one. The probe's two columns now match at every
+                            // depth. Test
+                            // typ::cast::tests::a_map_read_as_pairs_walks_its_values_once_a_part
+                            // (3.6M walks without it).
+                            let pair = cx.keep(rep::tuple([k.clone(), val.clone()]));
+                            let c = et
+                                .cast_int(env, cx, pair_src.as_ref(), &pair)
                                 .map_err(|e| e.under(Step::Key(k.clone())))?;
-                            out.push(c.unwrap_or(pair));
+                            out.push(c.unwrap_or_else(|| (*pair).clone()));
                         }
                         Ok(Some(Value::Array(ValArray::from_iter_exact(out.drain(..)))))
                     }
@@ -1241,7 +1239,7 @@ impl Type {
                 let src_bits = (src.is_some() as u8)
                     | ((array as u8) << 1)
                     | ((array_converts as u8) << 2);
-                let key = (cx.in_union && cx.built == 0).then(|| {
+                let key = cx.in_union.then(|| {
                     (ts.as_ptr().addr(), (v as *const Value).addr(), cx.holds, src_bits)
                 });
                 if let Some(k) = &key
@@ -1336,18 +1334,14 @@ impl Type {
                 },
             };
             let stripped;
-            let (v, is_stripped) = if cx.input == CastInput::Marked
+            let mut v = v;
+            if cx.input == CastInput::Marked
                 && !env.read_as_representation_type(*id, params)
+                && let Some(s) = strip_abstract_markers(v)
             {
-                if let Some(s) = strip_abstract_markers(v) {
-                    stripped = s;
-                    (&stripped, true)
-                } else {
-                    (v, false)
-                }
-            } else {
-                (v, false)
-            };
+                stripped = cx.keep(s);
+                v = &stripped;
+            }
             let depth = CAST_ABSTRACT_DEPTH.with(|c| c.get());
             if depth >= abstract_value::MAX_DEPTH {
                 return Err(self.cast_fail(
@@ -1370,12 +1364,8 @@ impl Type {
                 }
                 Some(CastHook::Ran(Some(r))) => Ok(Some(r)),
                 Some(CastHook::Representation) => {
-                    let cast_res = if is_stripped {
-                        cx.over_built(|cx| inner().cast_int(env, cx, src, v))
-                    } else {
-                        inner().cast_int(env, cx, src, v)
-                    };
-                    wrap(cx, cast_res?, v)
+                    let read = inner().cast_int(env, cx, src, v)?;
+                    wrap(cx, read, v)
                 }
             }
         })
@@ -1481,30 +1471,6 @@ impl Type {
             false => &[Form::Held],
         };
         // a writer wrote the tuple or the struct the data reads back as
-        // XCR claude for claude: [bug/medium] This ranks a tuple or struct member by
-        // `in_own_class` of each part, which reads tuples, structs and variants by
-        // their markers, and data has none: a member with one nested in it is never
-        // ranked and falls in with the members that need conversions, where the
-        // integers come first. `{at: (1, 2), b: "5", c: "007"}` published and
-        // subscribed as `[{at: (i64, i64), b: i64, c: i64}, {at: (i64, i64), b: string,
-        // c: string}]` comes back with b 5 and c 7; with `at: i64` it comes back as
-        // written. The `tagged` group above has the same hole: `` `A("5", "007") ``
-        // over `` [`A(i64, i64), `A(string, string)] `` reads as `` `A(5, 7) ``. Judge
-        // a composite part by the data it would be read from, as `rep::read_tuple` and
-        // its siblings do, with a bare tag still a string first where another member
-        // takes a string there, and try the tagged members whose payload is in class
-        // first. probe:
-        // design/review-2026-12-26/repro/t-cast-nested-data-leaves-its-class.gx
-        // (t-cast-03)
-        // 2026-12-27 claude: A union judges unmarked data by the form it is written in
-        // at every depth (in_own_class, Form::Data then Form::Loose): tuples, structs
-        // naming every field, variants (a string is a tag only where no member takes a
-        // string), error payloads, abstract values with a representation Cast; a tagged
-        // member whose payload is not written that way is tried after the members that
-        // are. Marked data and typed arrays are judged as before. Tests:
-        // typ::cast::tests::a_union_reads_data_as_the_member_that_wrote_it and
-        // lang::cr_select_cast::a_union_reads_published_data_as_the_member_that_wrote_it,
-        // both failing without it.
         let fit = |cx: &mut CastCx, t: &Type, form| match (v, rep_head(env, t).as_deref())
         {
             (Value::Array(a), Some(Type::Tuple(es)))
@@ -1560,9 +1526,9 @@ impl Type {
                 Some((i, _)) if tagged => i,
                 Some((i, k)) => CLASS + i * KINDS + k,
                 None if tagged => UNFIT,
-                None if parsed.as_ref().is_some_and(|p| {
-                    cx.over_built(|cx| in_own_class(env, cx, t, p, Form::Held))
-                }) =>
+                None if parsed
+                    .as_ref()
+                    .is_some_and(|p| in_own_class(env, cx, t, p, Form::Held)) =>
                 {
                     PARSED
                 }
@@ -1998,4 +1964,5 @@ thread_local! {
     static HOLDS_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static WRITTEN_HOLDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CAST_MEMBERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static OWN_CLASS_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
