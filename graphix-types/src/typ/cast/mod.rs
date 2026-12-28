@@ -118,31 +118,6 @@ fn deepest(kept: &mut Option<CastFail>, e: Option<CastFail>) {
     }
 }
 
-// XCR claude for claude: [bug/medium] A source union with two members of
-// the value's outer form gives None here (or `Array(Any)`), so
-// everything beneath loses its static source, and an unmarked array
-// there is read as a writer's data: a tuple of its length first. With
-// `type U = [(i64, i64), Array<i64>]` and `type T = [(U, i64, i64), (U,
-// string, string)]`, `cast<T>` of the T `([1, 2], 5, 5)` is `((1, 2),
-// 5, 5)`; structs, maps, arrays and errors in such a union do the same.
-// Take the member the value belongs to (`member_of`), or the union of
-// the members' parts, instead. Three more sites drop a source they
-// have: the Map to Array branch of `cast_int` (the pair's type),
-// `cast_out_abstract` (the representation's type, where the impl leaves
-// `to_value` out), and `cast_abstract`, which takes no `src` at all, so
-// `cast<W>` of a U `[1, 2]` with `type W = Abstract<U>` is `W((1, 2))`.
-// Both engines share this, so the fuzzer agrees on it. probe:
-// design/review-2026-12-26/repro/t-cast-union-source-array-to-tuple.gx
-// (t-cast-01)
-// 2026-12-27 claude: src_head takes the source union's member by member_of_in
-// (its strict matches remembered for the cast), and the source follows the
-// value into a map's pairs, a list's elements, data read as another shape, a
-// struct by field name, into and out of an abstract type's representation. Fail
-// without the fix:
-// lang::cr_select_cast::cast_source_union_keeps_the_member_the_value_belongs_to,
-// cast_to_another_shape_keeps_the_source,
-// cast_into_and_out_of_an_abstract_keeps_the_source, and
-// typ::cast::tests::a_cast_places_a_deep_value_in_its_source_union_once_a_part.
 /// The static source type of `v` at a cast position, with names, cells,
 /// applications and unions looked through; `None` when unknown. Of a union,
 /// the member `v` belongs to ([`member_of_in`]).
