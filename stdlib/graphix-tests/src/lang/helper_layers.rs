@@ -269,3 +269,36 @@ run!(
     prints("[i64:2, i64:5]");
     FuseExpect::None
 );
+
+// Reads that do the same down two chains are one read a link; a third chain,
+// from another value, is not.
+run!(
+    chains_of_reads_are_each_values_own,
+    r#"{
+        let last = |v, w| {
+            let a = v.p; let b = v.p; let c = w.p;
+            let a = a[0]$; let b = b[0]$; let c = c[0]$;
+            (a.q, b.q, c.q, b.r)
+        };
+        let v = {p: [{q: 1, r: null}]};
+        let w = {p: [{q: "s", r: 2.5}]};
+        let r: (i64, i64, string, null) = last(v, w);
+        (r, last(w, v))
+    }"#,
+    prints(r#"[[i64:1, i64:1, "s", null], ["s", "s", i64:1, f64:2.5]]"#)
+);
+
+run!(
+    chains_of_reads_other_type_refused,
+    r#"{
+        let last = |v, w| {
+            let a = v.p; let b = v.p; let c = w.p;
+            let a = a[0]$; let b = b[0]$; let c = c[0]$;
+            (a.q, b.q, c.q)
+        };
+        let r: (i64, i64, i64) = last({p: [{q: 1}]}, {p: [{q: "s"}]});
+        r
+    }"#,
+    refused("i64 does not contain string");
+    FuseExpect::None
+);

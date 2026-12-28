@@ -1,8 +1,8 @@
 use super::{
     Arg, CallRole, Kept, Polarity, Solving, StructFields, TypeSeen, Use, WithShape,
     WithShapeKey, WithShapeUndo, WriteOutcome, deep, flowing, generalize::takes_nothing,
-    is_predicate, known, open, open_cells, quantified, rep, shallow, union_of, use_outs,
-    uses,
+    is_predicate, known, open, open_cells, quantified, rep, shallow, union_of, use_count,
+    use_outs,
 };
 use crate::{
     TypArc, TypSlice,
@@ -596,7 +596,7 @@ impl Solving {
             }
             let site = self.site();
             u.each(&mut |ut| self.track_open_non_generic(ut));
-            let idx = uses(&v).len();
+            let idx = use_count(&v);
             let kept_idx = self.kept.len();
             let outcome = self.write(&v, Kept::Use(u.clone(), false, site.clone()));
             self.track(&v);
@@ -611,7 +611,7 @@ impl Solving {
             }
             match outcome {
                 WriteOutcome::Applied => {
-                    met |= uses(&v).get(idx).is_some_and(|(_, m, _)| *m);
+                    met |= known(&v, |k| k.uses.get(idx).is_some_and(|u| u.1));
                 }
                 WriteOutcome::Kept if met => {
                     if let Some((_, Kept::Use(_, m, _))) = self.kept.get_mut(kept_idx) {

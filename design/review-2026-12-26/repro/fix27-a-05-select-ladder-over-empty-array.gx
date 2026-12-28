@@ -1,0 +1,17 @@
+// A helper that selects over two calls of the one below doubles its scheme a layer over a leaf that gives [].
+// check: graphix --no-cache --check fix27-a-05-select-ladder-over-empty-array.gx
+// expected: about what the same ladder costs over |x| x.a: 0.92 G instructions (an empty program: 0.86)
+// observed: 6.2 G on the round's lane a, 9.2 on its base, 5.2 on 02006be5a, 7.4 on b30e3195f (quick builds); 1.6 at 9 layers
+let f0 = |x| select x { [h, t..] => t, [] => [] };
+let f1 = |x| { let a = f0(x); let b = f0(x); select a { null as _ => b, v => v } };
+let f2 = |x| { let a = f1(x); let b = f1(x); select a { null as _ => b, v => v } };
+let f3 = |x| { let a = f2(x); let b = f2(x); select a { null as _ => b, v => v } };
+let f4 = |x| { let a = f3(x); let b = f3(x); select a { null as _ => b, v => v } };
+let f5 = |x| { let a = f4(x); let b = f4(x); select a { null as _ => b, v => v } };
+let f6 = |x| { let a = f5(x); let b = f5(x); select a { null as _ => b, v => v } };
+let f7 = |x| { let a = f6(x); let b = f6(x); select a { null as _ => b, v => v } };
+let f8 = |x| { let a = f7(x); let b = f7(x); select a { null as _ => b, v => v } };
+let f9 = |x| { let a = f8(x); let b = f8(x); select a { null as _ => b, v => v } };
+let f10 = |x| { let a = f9(x); let b = f9(x); select a { null as _ => b, v => v } };
+let f11 = |x| { let a = f10(x); let b = f10(x); select a { null as _ => b, v => v } };
+0

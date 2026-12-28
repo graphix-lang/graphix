@@ -1244,6 +1244,13 @@ impl TVar {
         self.peek(|c| c.above.all().into())
     }
 
+    /// [`Self::cell_above`] but for the cells of it nothing has decided.
+    pub fn cell_above_decided(&self) -> SmallVec<[Type; 1]> {
+        let open =
+            |t: &Type| matches!(t, Type::TVar(v) if !v.same_cell(self) && v.is_open());
+        self.peek(|c| c.above.all().iter().filter(|t| !open(t)).cloned().collect())
+    }
+
     /// Whether one of the cell's conjuncts implies the bound `c`
     /// ([`Type::implies`]).
     pub(crate) fn conjunct_implies(&self, env: &Env, c: &Type) -> Result<bool> {

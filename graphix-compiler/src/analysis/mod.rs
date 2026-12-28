@@ -662,7 +662,7 @@ pub(crate) fn may_be_function(t: &Type, env: &Env) -> bool {
                     Some(b) => walk(&b, env, seen, cells),
                     None => {
                         let lower = tv.cell_lower();
-                        let above = tv.cell_above();
+                        let above = tv.cell_above_decided();
                         var_may_be_function(&lower, &above, env, seen, cells)
                     }
                 }

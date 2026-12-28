@@ -2589,6 +2589,82 @@ fn contract_batches_many_calls_to_one_parameter_linearly() {
     });
 }
 
+/// Check that the work of checking and closing a definition over one untyped
+/// parameter, whose body `body` makes from a number, is no more than in
+/// proportion to that number.
+fn closes_in_linear_steps(what: &str, body: fn(&mut Solving, &Env, &TVar, usize)) {
+    use super::LIST_STEPS;
+    use crate::typ::setops::IDENTITY_STEPS;
+    let steps = |n: usize| {
+        crate::typ::bounds::scoped(|| {
+            let (env, _) = typed(&[], "null");
+            let mut s = Solving::default();
+            let m = s.mark();
+            let (x, tx) = var_at("_x", 1);
+            LIST_STEPS.with(|c| c.set(0));
+            IDENTITY_STEPS.with(|c| c.set(0));
+            body(&mut s, &env, &x, n);
+            let f = over(&env, "fn(x: 'a) -> null", &[("a", &tx)]);
+            s.generalize(&env, &f, 0, m).unwrap();
+            LIST_STEPS.with(|c| c.get()) + IDENTITY_STEPS.with(|c| c.get())
+        })
+    };
+    let (few, many) = (steps(200), steps(800));
+    assert!(few > 200, "{what}: nothing was counted ({few})");
+    assert!(many < few * 6, "{what}: {few} steps at 200, {many} at 800")
+}
+
+fn field_of(s: &mut Solving, env: &Env, of: &TVar, field: &str) -> TVar {
+    let (out, tout) = var_at("_out", 1);
+    let field = ArcStr::from(field);
+    s.watch(env, &Type::TVar(of.clone()), Use::Field { field, out: tout, write: false })
+        .unwrap();
+    out
+}
+
+#[test]
+fn many_reads_of_one_parameter_close_in_linear_steps() {
+    closes_in_linear_steps("one field read many times", |s, env, x, n| {
+        for _ in 0..n {
+            field_of(s, env, x, "a");
+        }
+    });
+    closes_in_linear_steps("many fields", |s, env, x, n| {
+        for i in 0..n {
+            field_of(s, env, x, &format!("a{i}"));
+        }
+    });
+    closes_in_linear_steps("many calls of a function that reads two", |s, env, x, n| {
+        let m = s.mark();
+        let (r, tr) = var_at("_r", 1);
+        field_of(s, env, &r, "a");
+        field_of(s, env, &r, "b");
+        let g = over(env, "fn(x: 'a) -> null", &[("a", &tr)]);
+        s.generalize(env, &g, 0, m).unwrap();
+        let g = crate::typ::SchemeGraph::seal(&g).typ;
+        for _ in 0..n {
+            let Type::Fn(ref ft) = s.instantiate(&g, 0, x.level()) else {
+                panic!("no fn")
+            };
+            s.constrain(env, &Type::TVar(x.clone()), &ft.args[0].typ).unwrap()
+        }
+    });
+    closes_in_linear_steps("a value that meets many reads", |s, env, _, n| {
+        let (y, ty) = var_at("_y", 1);
+        for _ in 0..n {
+            field_of(s, env, &y, "a");
+        }
+        s.constrain(env, &parsed(env, "{a: i64}"), &ty).unwrap()
+    });
+    closes_in_linear_steps("two chains of reads, one as the other", |s, env, x, n| {
+        let (mut a, mut b) = (x.clone(), x.clone());
+        for _ in 0..n / 2 {
+            a = field_of(s, env, &a, "a");
+            b = field_of(s, env, &b, "a")
+        }
+    });
+}
+
 #[test]
 fn dead_arm_over_untyped_param_refused_with_declared_helper() {
     use super::select::{Arm, Pat};

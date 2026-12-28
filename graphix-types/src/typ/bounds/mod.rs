@@ -1620,12 +1620,16 @@ fn known_mut(v: &TVar, f: impl FnOnce(&mut Known)) {
     v.try_write(|c| f(c.solving.get_or_insert_default()));
 }
 
+/// Whether one of the bounds asked of the cell `v` itself is `one`.
+fn asks(v: &TVar, one: impl Fn(&Bound) -> bool) -> bool {
+    let is = |t: &Type| matches!(t, Type::Bound(b) if one(b));
+    v.peek(|c| c.above.all().iter().any(is))
+}
+
 /// Whether an operation reads the type `v` stands for to know what to do:
 /// it is bounded `Concrete` or `Function`.
 fn reads_type(v: &TVar) -> bool {
-    v.cell_above()
-        .iter()
-        .any(|c| matches!(c, Type::Bound(Bound::Concrete | Bound::Function)))
+    asks(v, |b| matches!(b, Bound::Concrete | Bound::Function))
 }
 
 /// The cells `t` holds that nothing has decided, declared variables
@@ -2053,7 +2057,7 @@ fn use_outs(u: &Use) -> SmallVec<[TVar; 4]> {
 /// Whether a type-directed operation makes the values of the cell `v`
 /// from its type (`Concrete`).
 fn made_by_type(v: &TVar) -> bool {
-    v.cell_above().iter().any(|c| matches!(c, Type::Bound(Bound::Concrete)))
+    asks(v, |b| matches!(b, Bound::Concrete))
 }
 
 fn quantified(v: &TVar) -> bool {
@@ -2232,7 +2236,7 @@ fn feeders(v: &TVar) -> SmallVec<[TVar; 1]> {
 }
 
 fn singleton(v: &TVar) -> bool {
-    v.cell_above().iter().any(|c| matches!(c, Type::Bound(Bound::Singleton)))
+    asks(v, |b| matches!(b, Bound::Singleton))
 }
 
 /// Whether a definition closing at `min` may fix `v`: an open cell of
@@ -2436,7 +2440,36 @@ impl fmt::Display for SealedSink {
 impl std::error::Error for SealedSink {}
 
 fn uses(v: &TVar) -> SmallVec<[(Use, bool, Option<Made>); 1]> {
-    v.peek(|c| c.solving.as_ref().map(|k| k.uses.clone()).unwrap_or_default())
+    let uses = known(v, |k| k.uses.clone());
+    list_steps(uses.len());
+    uses
+}
+
+/// Count `n` things read out of the cells' lists.
+#[inline(always)]
+fn list_steps(_n: usize) {
+    #[cfg(test)]
+    LIST_STEPS.with(|n| n.set(n.get() + _n))
+}
+
+#[cfg(test)]
+thread_local! {
+    static LIST_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many uses wait on the cell `v`, and the one at `i`: a loop over them
+/// that relates types may add to them.
+fn use_count(v: &TVar) -> usize {
+    known(v, |k| k.uses.len())
+}
+
+fn use_at(v: &TVar, i: usize) -> (Use, bool, Option<Made>) {
+    known(v, |k| k.uses[i].clone())
+}
+
+/// Whether a use of the cell `v` that has met no value is `one`.
+fn unmet_use(v: &TVar, one: impl Fn(&Use) -> bool) -> bool {
+    known(v, |k| k.uses.iter().any(|(u, met, _)| !met && one(u)))
 }
 
 pub(in crate::typ) fn cell_uses(v: &TVar) -> SmallVec<[Use; 1]> {
@@ -2609,7 +2642,22 @@ impl Solving {
     /// it was added. The bound may hold the cell, so nothing is compared
     /// under the cell's lock.
     fn record(&mut self, v: &TVar, t: &Type, lower: bool) -> Option<SmallVec<[Type; 1]>> {
-        let had = v.peek(|c| if lower { c.lower.clone() } else { c.above.all().into() });
+        // an open cell is one type with itself and what is bound to it alone;
+        // `v` is not read again under its own lock
+        let end = shallow(t);
+        let cell = open(&end);
+        let apart = |b: &Type| match b {
+            Type::TVar(w) => {
+                let same = |u: &TVar| u.same_cell(w);
+                !same(v) && !cell.is_some_and(same) && w.is_open()
+            }
+            _ => false,
+        };
+        let had: SmallVec<[Type; 1]> = v.peek(|c| {
+            let had = if lower { &c.lower[..] } else { c.above.all() };
+            had.iter().filter(|b| !apart(b)).cloned().collect()
+        });
+        list_steps(had.len());
         if self.prints.among(&had, t) {
             return None;
         }

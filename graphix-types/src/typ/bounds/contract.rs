@@ -4,11 +4,11 @@
 //! hold the same values at every instance one.
 
 use super::{
-    Cells, Known, Left, ScopeMark, Solving, TypeSeen, Use, cells_in, cells_of, copied,
-    debug, feeders,
+    Cells, Known, Left, Made, ScopeMark, Solving, TypeSeen, Use, cells_in, cells_of,
+    copied, debug, feeders,
     fix::tarjan_scc,
     generalize::{negative_cells, negative_cells_seen},
-    known, map_cells, reads_type,
+    known, list_steps, map_cells, reads_type,
     select::Template,
     shallow, strict_hash_with, use_outs, uses,
     uses::same_use,
@@ -21,11 +21,15 @@ use crate::{
         tvar::CellFact,
     },
 };
-use ahash::{AHashMap, AHashSet};
+use ahash::{AHashMap, AHashSet, AHasher};
 use arcstr::ArcStr;
 use poolshark::local::LPooled;
 use smallvec::{SmallVec, smallvec};
+use std::hash::{Hash, Hasher};
 use triomphe::Arc;
+
+/// Cells by their places in [`Flows::own`].
+type Ends = SmallVec<[usize; 4]>;
 
 /// The cells a closing definition made its scheme's, and what flows into
 /// what among them.
@@ -34,8 +38,8 @@ struct Flows {
     /// Stands for each cell of a type compared by its shape.
     any: TVar,
     at: LPooled<AHashMap<usize, usize>>,
-    into: LPooled<Vec<SmallVec<[usize; 4]>>>,
-    out_of: LPooled<Vec<SmallVec<[usize; 4]>>>,
+    into: LPooled<Vec<Ends>>,
+    out_of: LPooled<Vec<Ends>>,
     /// A value reaches the cell by a way that is no edge and no read here.
     fed: LPooled<Vec<bool>>,
     reads: LPooled<Vec<Read>>,
@@ -70,8 +74,135 @@ struct Read {
     /// The cells it takes values from, with the type that waits on it where
     /// it is a check left ([`Left::Waiting`]).
     takes: SmallVec<[(usize, Option<Type>); 1]>,
-    /// The first read that is this one in every instance.
-    same: usize,
+}
+
+/// The first of the cells found to hold what each does: itself, if none is.
+struct One(LPooled<Vec<usize>>);
+
+impl One {
+    fn new(cells: usize) -> Self {
+        One((0..cells).collect())
+    }
+
+    fn of(&self, i: usize) -> usize {
+        self.0[i]
+    }
+
+    fn all(&self, cells: impl IntoIterator<Item = usize>) -> Ends {
+        let mut all: Ends = cells.into_iter().map(|i| self.of(i)).collect();
+        all.sort_unstable();
+        all.dedup();
+        all
+    }
+}
+
+/// Reads by what they take and a hash of what they do with it, each once.
+#[derive(Default)]
+struct KeptReads {
+    by: LPooled<AHashMap<(Ends, u64), SmallVec<[usize; 1]>>>,
+    hashes: Hashes,
+}
+
+impl KeptReads {
+    /// The first of `reads` that gives what the `i`th does.
+    fn first(&mut self, reads: &[Read], i: usize, one: &One) -> usize {
+        let r = &reads[i];
+        let key = (one.all(r.takes.iter().map(|t| t.0)), self.hashes.read(r));
+        let kept = self.by.entry(key).or_default();
+        list_steps(kept.len());
+        let first = kept.iter().copied().find(|&j| r.alike(&reads[j], one));
+        first.unwrap_or_else(|| {
+            kept.push(i);
+            i
+        })
+    }
+}
+
+/// Hashes that two things which are one share, while nothing is bound.
+#[derive(Default)]
+struct Hashes(LPooled<AHashMap<NodeKey, (u64, Type)>>);
+
+impl Hashes {
+    fn typ(&mut self, t: &Type) -> Option<u64> {
+        strict_hash_with(t, &mut self.0, &mut SmallVec::new())
+    }
+
+    fn of<'a>(&mut self, what: impl Hash, ts: impl IntoIterator<Item = &'a Type>) -> u64 {
+        let mut h = AHasher::default();
+        what.hash(&mut h);
+        ts.into_iter().for_each(|t| self.typ(t).hash(&mut h));
+        h.finish()
+    }
+
+    fn read(&mut self, r: &Read) -> u64 {
+        let named = match &r.does {
+            Reading::Select(of) => Some(of.parts().1),
+            Reading::Field(name) => Some(name),
+            _ => None,
+        };
+        self.of((std::mem::discriminant(&r.does), named), &r.with)
+    }
+
+    /// As [`same_use`] compares them.
+    fn used(&mut self, (u, met, _): &(Use, bool, Option<Made>)) -> u64 {
+        let what = (std::mem::discriminant(u), *met);
+        match u {
+            Use::Select(id) | Use::Routed(id, _) => self.of((what, *id), []),
+            Use::Write { value: t }
+            | Use::Element { out: t }
+            | Use::Field { out: t, .. }
+            | Use::Index { out: t, .. }
+            | Use::Call { out: t, .. }
+            | Use::With { out: t, .. }
+            | Use::Method { out: t, .. } => self.of(what, [t]),
+        }
+    }
+
+    /// As [`Left::same`] compares them.
+    fn left(&mut self, l: &Left) -> u64 {
+        let t = match l {
+            Left::Single(v) => return self.of(v.cell_addr(), []),
+            Left::Held(p) => &p.0,
+            Left::Compared(p) => &p.0,
+            Left::Asked(a) => &a.0,
+            Left::Waiting(_, w) => w,
+        };
+        self.of(std::mem::discriminant(l), [t])
+    }
+}
+
+/// Things each kept once, looked for by hash where there are many.
+struct Once<T> {
+    kept: SmallVec<[T; 1]>,
+    by: LPooled<AHashMap<u64, SmallVec<[usize; 1]>>>,
+}
+
+impl<T> Once<T> {
+    const FEW: usize = 8;
+
+    fn new() -> Self {
+        Once { kept: SmallVec::new(), by: LPooled::take() }
+    }
+
+    fn keep(&mut self, t: T, mut hash: impl FnMut(&T) -> u64, same: fn(&T, &T) -> bool) {
+        let n = self.kept.len();
+        if n < Self::FEW {
+            if !self.kept.iter().any(|k| same(k, &t)) {
+                self.kept.push(t)
+            }
+            return;
+        }
+        if self.by.is_empty() {
+            for (i, k) in self.kept.iter().enumerate() {
+                self.by.entry(hash(k)).or_default().push(i)
+            }
+        }
+        let with = self.by.entry(hash(&t)).or_default();
+        if !with.iter().any(|&i| same(&self.kept[i], &t)) {
+            with.push(n);
+            self.kept.push(t)
+        }
+    }
 }
 
 impl Read {
@@ -88,7 +219,7 @@ impl Read {
         let (with, gives) = parts;
         let does = Reading::Select(shape);
         let takes = SmallVec::new();
-        Read { of: Some(of.clone()), does, with, gives, takes, same: 0 }
+        Read { of: Some(of.clone()), does, with, gives, takes }
     }
 
     /// The read `u` makes of the values of the cell `from`, where it gives
@@ -122,7 +253,7 @@ impl Read {
         let cell = |t: &Type| bare(&shallow(t)).cloned();
         let gives = gives.into_iter().map(cell).collect::<Option<_>>()?;
         let takes = smallvec![(from, None)];
-        Some(Read { of: None, does, with, gives, takes, same: 0 })
+        Some(Read { of: None, does, with, gives, takes })
     }
 
     /// The read that being below `t` makes of the values of the cell `from`,
@@ -144,16 +275,17 @@ impl Read {
         });
         let (does, with) = (Reading::Parts, smallvec![shape]);
         let takes = smallvec![(from, None)];
-        Some(Read { of: None, does, with, gives: given, takes, same: 0 })
+        Some(Read { of: None, does, with, gives: given, takes })
     }
 
     /// Whether the two give the same: they do the same with the same types,
-    /// and all that either takes the other does.
-    fn alike(&self, other: &Self) -> bool {
+    /// and all that either takes the other does, where `one` says which cells
+    /// hold the same values.
+    fn alike(&self, other: &Self, one: &One) -> bool {
         let id = strictly_identical;
         let took = |(f, w): &(usize, Option<Type>)| {
             other.takes.iter().any(|(g, x)| {
-                f == g
+                one.of(*f) == one.of(*g)
                     && match (w, x) {
                         (Some(w), Some(x)) => id(w, x),
                         (w, x) => w.is_none() && x.is_none(),
@@ -239,6 +371,7 @@ impl Flows {
     /// type `t`.
     fn find(&mut self, t: &Type) {
         let n = self.own.len();
+        list_steps(n);
         for edges in [&mut self.into, &mut self.out_of] {
             edges.clear();
             edges.resize_with(n, SmallVec::new)
@@ -327,30 +460,14 @@ impl Flows {
             edges.dedup()
         }
         self.reads = reads;
-        self.find_reads()
-    }
-
-    /// Find which reads are one, and what each gives.
-    fn find_reads(&mut self) {
         self.given.clear();
-        self.given.resize_with(self.own.len(), SmallVec::new);
-        let mut over: LPooled<AHashMap<SmallVec<[usize; 2]>, SmallVec<[usize; 1]>>> =
-            LPooled::take();
-        for i in 0..self.reads.len() {
-            let r = &self.reads[i];
+        self.given.resize_with(n, SmallVec::new);
+        for (i, r) in self.reads.iter().enumerate() {
             for (at, v) in r.gives.iter().enumerate() {
                 if let Some(v) = self.end(v) {
                     self.given[v].push((i, at))
                 }
             }
-            let mut from: SmallVec<[usize; 2]> = r.takes.iter().map(|t| t.0).collect();
-            from.sort_unstable();
-            let over = over.entry(from).or_default();
-            let same = over.iter().copied().find(|&j| r.alike(&self.reads[j]));
-            if same.is_none() {
-                over.push(i)
-            }
-            self.reads[i].same = same.unwrap_or(i)
         }
     }
 
@@ -364,29 +481,31 @@ impl Flows {
 
     /// Forget each read that is another and gives to the cells it does.
     fn drop_doubled_reads(&self) {
+        let (none, mut kept) = (One::new(self.own.len()), KeptReads::default());
         let mut doubled: LPooled<Vec<usize>> = LPooled::take();
-        for (_, r) in self.reads.iter().enumerate().filter(|(i, r)| r.same != *i) {
-            let mut gives = r.gives.iter().zip(self.reads[r.same].gives.iter());
-            if !gives.all(|(a, b)| self.end(a).is_some_and(|a| Some(a) == self.end(b))) {
-                continue;
-            }
-            for (from, _) in r.takes.iter() {
-                let Some(of) = &r.of else {
-                    doubled.push(*from);
-                    continue;
-                };
-                self.own[*from].write_cell(|c| {
-                    if let Some(k) = c.solving.as_mut() {
-                        let is = |u: &Arc<Template>| Arc::ptr_eq(u, of);
-                        k.uses.retain(|u| !matches!(&u.0, Use::Routed(_, u) if is(u)));
-                        k.left.retain(|l| !matches!(l, Left::Waiting(u, _) if is(u)))
-                    }
-                })
+        let mut selects: LPooled<AHashSet<usize>> = LPooled::take();
+        for (i, r) in self.reads.iter().enumerate() {
+            let same = &self.reads[kept.first(&self.reads, i, &none)];
+            let mut gives = r.gives.iter().zip(same.gives.iter());
+            if !std::ptr::eq(r, same)
+                && gives.all(|(a, b)| self.end(a).is_some_and(|a| Some(a) == self.end(b)))
+            {
+                doubled.extend(r.takes.iter().map(|t| t.0));
+                selects.extend(r.of.as_ref().map(|of| Arc::as_ptr(of) as usize))
             }
         }
         doubled.sort_unstable();
         doubled.dedup();
-        doubled.iter().for_each(|&i| self.take(i, &[], &AHashMap::new()))
+        let stays = |of: &Arc<Template>| !selects.contains(&(Arc::as_ptr(of) as usize));
+        for &i in doubled.iter() {
+            self.own[i].write_cell(|c| {
+                if let Some(k) = c.solving.as_mut() {
+                    k.uses.retain(|u| !matches!(&u.0, Use::Routed(_, of) if !stays(of)));
+                    k.left.retain(|l| !matches!(l, Left::Waiting(of, _) if !stays(of)))
+                }
+            });
+            self.take(i, &[], &AHashMap::new())
+        }
     }
 }
 
@@ -597,7 +716,6 @@ impl Solving {
         let pins = self.pins(&flows, t, &selects, &retired, depth, mark);
         loop {
             flows.find(t);
-            flows.drop_doubled_reads();
             let names = Names::new(t);
             let mut one = flows.stand_ins(&flows.cycles(), &names.outer, &pins);
             if one.is_empty() {
@@ -612,6 +730,7 @@ impl Solving {
             debug(|| format!("contract {} scheme cells", one.len()));
             flows.merge(&one)
         }
+        flows.drop_doubled_reads();
         for &id in selects.iter().filter(|&&id| !self.selects[id].instance) {
             for s in self.selects[id].scrutinees.iter() {
                 for v in cells_in(s) {
@@ -675,11 +794,25 @@ impl Flows {
     fn twins(&self, relays: &[usize]) -> LPooled<Vec<(usize, usize)>> {
         let mut first: LPooled<AHashMap<_, usize>> = LPooled::take();
         let mut twins: LPooled<Vec<(usize, usize)>> = LPooled::take();
-        let mut memo: LPooled<AHashMap<NodeKey, (u64, Type)>> = LPooled::take();
+        let (mut one, mut kept) = (One::new(self.own.len()), KeptReads::default());
+        let mut same: LPooled<AHashMap<usize, usize>> = LPooled::take();
         for &i in relays {
+            // CR claude for claude: [perf/low] A select over two calls of the helper
+            // below still doubles a layer over a leaf with an arm `[] => []`. The
+            // element of `[]` is a cell nothing gives to, each call has one, and the
+            // selects above wait on `Array<it>`. Two such cells are not made one here,
+            // since something is asked of them; what is asked is the same select, but
+            // for the cell itself, so the cells are one only if the selects are and the
+            // selects only if the cells are. Finding both at once takes a refinement
+            // that starts from all such cells as one and splits them. `|x| x.a` and
+            // `|x| x[0]$` in place of the leaf are flat. probe:
+            // design/review-2026-12-26/repro/fix27-a-05-select-ladder-over-empty-array.gx
+            // (fix27-a-05)
             let lower = self.holds(i);
+            let mut first_read =
+                |r| *same.entry(r).or_insert_with(|| kept.first(&self.reads, r, &one));
             let mut given: SmallVec<[(usize, usize); 1]> =
-                self.given[i].iter().map(|&(r, at)| (self.reads[r].same, at)).collect();
+                self.given[i].iter().map(|&(r, at)| (first_read(r), at)).collect();
             given.sort_unstable();
             given.dedup();
             // what is asked of a cell that holds nothing decides its type
@@ -690,17 +823,19 @@ impl Flows {
             {
                 continue;
             }
-            let hash = |l| strict_hash_with(l, &mut memo, &mut SmallVec::new());
+            let hash = |l| kept.hashes.typ(l);
             let Some(mut hashes) =
                 lower.iter().map(hash).collect::<Option<SmallVec<[u64; 2]>>>()
             else {
                 continue;
             };
             hashes.sort_unstable();
-            let twin = *first.entry((&self.into[i], given, hashes)).or_insert(i);
+            let into = one.all(self.into[i].iter().copied());
+            let twin = *first.entry((into, given, hashes)).or_insert(i);
             let has = self.holds(twin);
             let shared = |l: &Type| has.iter().any(|h| strictly_identical(h, l));
             if twin != i && lower.iter().all(shared) {
+                one.0[i] = twin;
                 twins.push((twin, i))
             }
         }
@@ -755,7 +890,7 @@ impl Flows {
         one
     }
 
-    // CR claude for claude: [perf/medium] (rev1227-25) is fixed for the
+    // XCR claude for claude: [perf/medium] (rev1227-25) is fixed for the
     // shapes it names, and for others layered helpers are now far slower
     // than on 02006be5a. Each layer calling the one below twice, 12 layers
     // take 2.7 s to check for a leaf of `x.a + x.b` (0.18 s before), 2.7 s
@@ -808,6 +943,32 @@ impl Flows {
     // 1.54 and 3.37 at 50, 100 and 200 layers (1.30, 2.45 and 6.94 on
     // eaf5f7108; 1.21 and 2.17 at 50 and 100 on 02006be5a). Scripts:
     // ~/ptmp/fix27/scratch/a/rv35b.
+    // 2026-12-28 claude: Fixed what the two notes above left, but for the
+    // select ladder over a list tail, now (fix27-a-05). Quick builds, G
+    // instructions of a check, an empty one 0.86. The probe at 12 layers: every
+    // leaf 0.87 to 0.88 (1.5 to 3.5 on 02006be5a). 2,000 and 4,000 on one
+    // parameter: x.a + x.b 1.53 and 2.21 (5.72 and 18.9 before this commit,
+    // 7.96 and 27.9 on 02006be5a); calls of a helper that reads two fields 1.58
+    // and 2.49 (3.86 and 11.5). The two equal chains of 800 element reads: 1.29
+    // (15.2). The quadratic parts were not in the contraction alone:
+    // Solving::watch_inner, arrive and the fixing of a cell copied its whole
+    // list of uses for each use, and Solving::record its bounds for each bound.
+    // Uses and reads are now looked for by hash (Once, KeptReads), and twins
+    // counts cells it has found to be one as one, so a chain needs no round a
+    // link. Still quadratic, a little below b30e3195f: thousands of bounds of
+    // one cell that are types over cells of their own (x(1) 1.80 and 3.83,
+    // x[0]$ 1.93 and 4.10), which Solving::record compares one by one by their
+    // prints; and may_be_function in the compiler, asked of such a parameter
+    // once a call (2.28 and 4.60). Tests, each failing with its part undone:
+    // typ::bounds::test::many_reads_of_one_parameter_close_in_linear_steps
+    // counts the work of five shapes;
+    // lang::helper_layers::helper_schemes_do_not_grow_with_depth fails with
+    // drop_doubled_reads off; chains_of_reads_are_each_values_own and
+    // _other_type_refused hold that a chain from another value stays its own.
+    // 2026-12-28 claude: Left as it was, too: the growth by a cell or so a
+    // layer of |x, y| f{i-1}(x, y) * f0(x, x) over f0 = |x, y| x * 1.5 + y
+    // (item 2 of the note before): 1.06, 1.49 and 3.07 at 50, 100 and 200
+    // layers, about half of 02006be5a (1.21, 2.17, 5.90).
     /// Bind each cell of `one` to the cell it maps to, which takes what it
     /// held and all asked of it.
     fn merge(&self, one: &AHashMap<usize, usize>) {
@@ -863,7 +1024,8 @@ impl Flows {
         let (mut lower, mut declared, mut upper) =
             (TypeSeen::new(), TypeSeen::new(), TypeSeen::new());
         let (mut fed, mut from) = (Cells::new(), Cells::new());
-        let mut asked = Known::default();
+        let (mut uses, mut left) = (Once::new(), Once::new());
+        let mut hashes = Hashes::default();
         for v in std::iter::once(v).chain(parts.iter().map(|&i| &self.own[i])) {
             lower.extend(v.cell_lower().into_iter().filter_map(named));
             declared.extend(v.cell_declared());
@@ -871,27 +1033,27 @@ impl Flows {
             fed.extend(k.feeders.iter().filter_map(to));
             from.extend(k.from.iter().filter_map(to));
             for u in k.uses {
-                if !asked.uses.iter().any(|w| w.1 == u.1 && same_use(&w.0, &u.0)) {
-                    asked.uses.push(u)
-                }
+                uses.keep(
+                    u,
+                    |u| hashes.used(u),
+                    |u, w| u.1 == w.1 && same_use(&u.0, &w.0),
+                )
             }
             for l in k.left {
-                if !asked.left.iter().any(|m| m.same(&l)) {
-                    asked.left.push(l)
-                }
+                left.keep(l, |l| hashes.left(l), Left::same)
             }
         }
         // the bounds of a part stand where it did, so what a refusal names
         // first stays first
-        let mut left: LPooled<AHashSet<usize>> = parts.iter().copied().collect();
+        let mut rest: LPooled<AHashSet<usize>> = parts.iter().copied().collect();
         let mut work: LPooled<Vec<Type>> = LPooled::take();
-        left.insert(i);
+        rest.insert(i);
         for &i in std::iter::once(&i).chain(parts) {
-            if left.remove(&i) {
+            if rest.remove(&i) {
                 work.extend(self.own[i].cell_upper().into_iter().rev())
             }
             while let Some(t) = work.pop() {
-                match bare(&t).and_then(|u| self.of(u)).filter(|u| left.remove(u)) {
+                match bare(&t).and_then(|u| self.of(u)).filter(|u| rest.remove(u)) {
                     Some(u) => work.extend(self.own[u].cell_upper().into_iter().rev()),
                     None => upper.extend(named(t)),
                 }
@@ -906,8 +1068,8 @@ impl Flows {
             let k = c.solving.get_or_insert_default();
             k.feeders = fed.iter().cloned().collect();
             k.set_from(from.iter().cloned());
-            k.uses = asked.uses;
-            k.left = asked.left
+            k.uses = uses.kept;
+            k.left = left.kept.into_iter().collect()
         })
     }
 

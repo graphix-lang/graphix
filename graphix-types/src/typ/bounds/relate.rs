@@ -8,7 +8,7 @@ use super::{
     flowing,
     generalize::takes_nothing,
     is_predicate, isolated, known, open, placed, quantified, reads_type, scheme,
-    settled_told, shallow, singleton, traced_cells, union_of, uses, with,
+    settled_told, shallow, singleton, traced_cells, union_of, use_at, use_count, with,
 };
 use crate::{
     LambdaId, TypArc, TypSlice,
@@ -1369,8 +1369,8 @@ impl Solving {
             None => SmallVec::from_iter([a.clone()]),
         };
         for a in met.iter() {
-            for i in 0..uses(w).len() {
-                let (u, met_already, made) = uses(w)[i].clone();
+            for i in 0..use_count(w) {
+                let (u, met_already, made) = use_at(w, i);
                 if met_already
                     && let Use::Method { name, .. } = &u
                     && !matches!(shallow(a), Type::Bottom)

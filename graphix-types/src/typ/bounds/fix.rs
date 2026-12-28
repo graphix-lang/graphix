@@ -7,7 +7,8 @@ use super::{
     for_each_head_member, inflow_cells, is_predicate, known, made_by_type, map_cells,
     open, open_cells, outflow_cells, placed, quantified, reads_type,
     relate::{join_flows, stands_for, within_no_error},
-    rep, shallow, singleton, takes, traced_cells, union_of, use_outs, uses, with,
+    rep, shallow, singleton, takes, traced_cells, union_of, unmet_use, use_at, use_count,
+    use_outs, uses, with,
 };
 use crate::{
     TypSlice,
@@ -2118,7 +2119,7 @@ impl Solving {
                 && !self.mutable_cells.contains(&addr)
                 && !self.has_live_neg_owner(addr, max_depth)
                 && decided(u)
-                && !uses(u).iter().any(|(_, met, _)| !met)
+                && !unmet_use(u, |_| true)
         });
         if !ok { Some(false) } else { None }
     }
@@ -2154,7 +2155,7 @@ impl Solving {
                 if u.level().depth() > max_depth
                     || written_cells.contains(&addr)
                     || !decided_in(Some(env), u)
-                    || uses(u).iter().any(|(_, met, _)| !met)
+                    || unmet_use(u, |_| true)
                 {
                     return false;
                 }
@@ -2371,8 +2372,7 @@ impl Solving {
             self.fixed(env, v, &mut open_below, &mut substituted_uppers, shallow_handles);
         self.fixing.remove(&v.cell_addr());
         let Some(r) = r? else { return Ok(()) };
-        let routes =
-            || uses(v).iter().any(|(u, met, _)| !met && matches!(u, Use::Routed(..)));
+        let routes = || unmet_use(v, |u| matches!(u, Use::Routed(..)));
         if v.cell_lower().is_empty()
             && !matches!(r, Type::Bottom)
             && routes()
@@ -2421,8 +2421,8 @@ impl Solving {
             for upper in substituted_uppers.iter() {
                 self.constrain(env, &r, upper)?;
             }
-            for i in 0..uses(v).len() {
-                let (u, met, made) = uses(v)[i].clone();
+            for i in 0..use_count(v) {
+                let (u, met, made) = use_at(v, i);
                 if !met
                     && !matches!(u, Use::Select(_))
                     && self.apply(env, &u, &r).map_err(|e| placed(&made, e))?
