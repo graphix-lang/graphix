@@ -1803,33 +1803,6 @@ impl Solving {
                 if judged(s) && !t.has_unbound() {
                     continue;
                 }
-                // XCR claude for claude: [bug/medium] A dead arm is accepted when the
-                // function also returns the scrutinee. In `|ev| { let mut st = `Menu;
-                // st <- ev ~ `Edit; let view = select st { `Menu => 1, `Edti => 2, _ =>
-                // 3 }; (st, view) }` the arm `Edti` passes (so it does with a plain
-                // `let st = `Menu`); return `view` alone, annotate `st`, or write the
-                // statements at top level and it is refused. Returning `st` makes its
-                // type a scheme variable with lower bounds only, which no call can
-                // widen, but opening it here lets it stand for anything within its
-                // upper bound, so every arm counts as reached, and instances are not
-                // judged. Take a scheme variable that no parameter and no writable
-                // reference of the function's type reaches at the union of its lower
-                // bounds, and open only those a call can widen: a returned `&mut st` is
-                // one (`*r <- `Edti` by the caller reaches the arm) and must stay
-                // accepted. The decision `copy_frozen` and `compute_frozen` make is
-                // close but bars every variable a select reads, which is every one of
-                // these. probe:
-                // design/review-2026-12-26/repro/x-typecheck-bounds-dead-arm-state-returned.gx
-                // (x-typecheck-bounds-03)
-                // 2026-12-28 claude: a variable of a scheme no call can widen is opened at the
-                // union of what flows into it (ClosedVars in typ/scheme.rs: compute_frozen's
-                // closed set, selects not opening it, a waiting select's unbound names left
-                // open); a returned &mut or a function that writes it stays accepted. Without
-                // the fix lang::select::{returned_scrutinee_dead_arm_refused,
-                // returned_scrutinee_beside_a_parameter_dead_arm_refused,
-                // returned_array_literal_dead_arm_refused} fail;
-                // returned_scrutinee_a_caller_writes_is_live pins the accepted side. What is
-                // still accepted: (fix27-g-04)
                 let t = if t.has_scheme() {
                     closed.hold(&t, &mut opened_schemes);
                     let t =
