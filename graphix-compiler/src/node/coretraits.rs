@@ -1323,29 +1323,6 @@ impl<'a> Uses<'a, '_> {
     }
 }
 
-// XCR claude for claude: [bug/medium] A `let` inside a captured `let`'s own initializer
-// is collected as a capture of its own, and only the outer one is exempt. `let zero = {
-// let one = V(1); let off = 1; V(one.0 - off) }; impl Eq for V { .. zero .. }` is
-// refused for `off`, which the method never reads, with the advice to move `let off`
-// above the use. (rev1227-09) is fixed only for an initializer without a block. Do not
-// collect a `let` that sits inside a captured one. b30e3195f accepts it. probe:
-// design/review-2026-12-26/repro/rev1228-11-capture-inner-let-refused.gx (rev1228-11)
-// 2026-12-28 claude: The commit that closes rev1228-13 (D102 (a)) already changes this
-// one: a let inside the captured let is bound as the walk passes it, so off is no
-// longer the one named, and a block that only builds values ({ let one = V(1); let off
-// = 1; V(off) }) is accepted. The probe itself is still refused, now naming zero: its
-// initializer does more than build (one.0 - off), which the ruling's list makes a use
-// of V, the captured let included. Whether to go further (field reads and arithmetic
-// can run no core method) is a change to only_builds in coretraits.rs.
-// 2026-12-28 claude: Closed by 9bd4d230b (D102): a let inside a captured one's
-// initializer is bound as the walk passes it, before the captured one, so it is never
-// named and never refused by itself; an initializer block that only builds values is
-// accepted. Collecting the inner lets is harmless, so it stays. The probe is still
-// refused, as D102 rules (the captured let included; a field read is not on its list of
-// what only builds), and the message now names zero and its use one.0; computing 1 - 1
-// in a let above (let n = ..; let zero = V(n)) is accepted. Fails without 9bd4d230b:
-// lang::traits::core_trait_capture_whose_initializer_is_a_block_that_builds and
-// core_trait_capture_whose_block_reads_the_type_refused.
 fn collect_value_captures(
     start: &LambdaDef,
     defined_binds: &IntMap<BindId, &Bind>,
