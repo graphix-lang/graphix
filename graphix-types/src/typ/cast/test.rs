@@ -963,20 +963,27 @@ fn cast_abstract_caches_params_key_per_cast() {
 }
 
 // Placing a value in a member of its source union tests each part once a
-// cast, however deep the value: two members of one outer form at every
-// level are told apart only by what is at the bottom.
+// cast, however deep the value, under `Any` too, where no member matches
+// strictly and the plain matches decide.
 #[test]
 fn a_cast_places_a_deep_value_in_its_source_union_once_a_part() {
     const DEPTH: usize = 200;
-    let (env, t) = typed(&[("T", "[(T, i64, i64), (T, string, string), null]")], "T");
-    let mut v = Value::Null;
-    for _ in 0..DEPTH {
-        v = crate::rep::tuple([v, Value::from("x"), Value::from("y")]);
+    for typ in [
+        "[(T, string, i64, i64), (T, string, string, string), null]",
+        "[(T, Any, i64, i64), (T, Any, string, string), null]",
+    ] {
+        let (env, t) = typed(&[("T", typ)], "T");
+        let mut v = Value::Null;
+        for _ in 0..DEPTH {
+            let [x, y, z] = ["x", "y", "z"].map(Value::from);
+            v = crate::rep::tuple([v, x, y, z]);
+        }
+        super::IS_A_NAMES.with(|n| n.set(0));
+        let src = Some(&t);
+        let r =
+            t.cast_with(&env, src, v.clone(), CastInput::Data, true, Unnamed::Refused);
+        let n = super::IS_A_NAMES.with(|n| n.get());
+        assert_eq!(r, Ok(v));
+        assert!(n > 0 && n <= 4 * DEPTH, "{typ}: {n} names");
     }
-    super::IS_A_NAMES.with(|n| n.set(0));
-    let r =
-        t.cast_with(&env, Some(&t), v.clone(), CastInput::Data, true, Unnamed::Refused);
-    let n = super::IS_A_NAMES.with(|n| n.get());
-    assert_eq!(r, Ok(v));
-    assert!(n > 0 && n <= 2 * DEPTH, "{n} names");
 }

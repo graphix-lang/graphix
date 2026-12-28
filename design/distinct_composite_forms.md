@@ -137,7 +137,7 @@ member it inhabits before any of that. The source type follows the value
 into its parts whatever shape the target reads them as (a map's pairs, a
 list's elements), into and out of an abstract type's representation, and
 through a source union by the member the value belongs to
-(`member_of_in`, its strict matches remembered for the cast). It is
+(`member_of_in`, its matches remembered for the cast). It is
 unknown under `Any`, under an undecided type, and in what a `to_value` or
 `from_value` passes, all of which read as a writer's data. Within each group (`Type::tier`)
 a union tries its members three times (`Holds`): every leaf held exactly

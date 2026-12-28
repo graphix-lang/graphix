@@ -23,7 +23,7 @@ use crate::{
     stack::ensure_sufficient,
     typ::{
         AbstractId, MapType, NodeKey, PinnedNodeSet, RefKey, Type, TypeRef,
-        tval::{NakedPrefix, has_form, member_of_in},
+        tval::{MemberHist, NakedPrefix, has_form, member_of_in},
     },
 };
 use ahash::{AHashMap, AHashSet};
@@ -154,7 +154,7 @@ fn src_head(cx: &mut CastCx, src: Option<&Type>, env: &Env, v: &Value) -> Option
     let hist = match cx.built {
         0 => &mut cx.src_hist,
         _ => {
-            fresh = IsAHist::default();
+            fresh = MemberHist::default();
             &mut fresh
         }
     };
@@ -305,9 +305,9 @@ struct CastCx {
     overflow_refused: bool,
     /// How the reading so far took the numbers it met.
     nums: NumReads,
-    /// The strict tests that place a value in a member of its source union,
-    /// each decided once a cast.
-    src_hist: IsAHist,
+    /// The tests that place a value in a member of its source union, each
+    /// decided once a cast.
+    src_hist: MemberHist,
     /// The last text the walk parsed and the scalar it parses as, the
     /// text held so its address names it.
     text: Option<(ArcStr, Option<Value>)>,
@@ -443,7 +443,7 @@ impl CastCx {
             holds: Holds::Overflowed,
             overflow_refused: false,
             nums: NumReads::default(),
-            src_hist: IsAHist::default(),
+            src_hist: MemberHist::default(),
             text: None,
             input,
             check_keys,
@@ -1139,23 +1139,31 @@ impl Type {
                     sorted = false;
                 }
                 let head = src_head(cx, src, env, v);
-                let pair = elts.first().and_then(|p| match &head {
-                    Some(Type::Array(e)) => src_head(cx, Some(e), env, p),
-                    _ => None,
-                });
-                let field_src = |n: &ArcStr| match &head {
-                    Some(Type::Struct(ss)) => {
-                        ss.binary_search_by(|(f, _, _)| f.cmp(n)).ok().map(|i| &ss[i].1)
-                    }
-                    _ => part_src(&pair, 1),
-                };
                 let cast = cast_elts(
                     &fields[..],
                     |(_, fv)| *fv,
                     |_, (n, _)| Step::Field((*n).clone()),
-                    |i, fv| match omitted.iter_mut().find(|(j, _)| *j == i) {
-                        Some((_, read)) => Ok(read.take()),
-                        None => ts[i].1.cast_int(env, cx, field_src(fields[i].0), fv),
+                    |i, fv| {
+                        if let Some((_, read)) = omitted.iter_mut().find(|(j, _)| *j == i)
+                        {
+                            return Ok(read.take());
+                        }
+                        let n = fields[i].0;
+                        let pair = match &head {
+                            Some(Type::Array(e)) => elts
+                                .iter()
+                                .find(|p| rep::field(p).is_some_and(|(f, _)| f == n))
+                                .and_then(|p| src_head(cx, Some(e), env, p)),
+                            _ => None,
+                        };
+                        let src = match &head {
+                            Some(Type::Struct(ss)) => ss
+                                .binary_search_by(|(f, _, _)| f.cmp(n))
+                                .ok()
+                                .map(|j| &ss[j].1),
+                            _ => part_src(&pair, 1),
+                        };
+                        ts[i].1.cast_int(env, cx, src, fv)
                     },
                 )?;
                 if sorted && cast.is_none() && parts.held() {
@@ -1221,6 +1229,17 @@ impl Type {
             // (`Choice`). An infinity a finite value overflows to comes after
             // every group.
             Type::Set(ts) => {
+                // CR claude for claude: [risk/low] A source typed `array` (or a
+                // primitive union holding it, `Primitive`, `[string, array]`) does not
+                // count as one that says the value is an array, so `let a: array = [1,
+                // 2]; cast<[(i64, i64), Array<i64>]>(a)$` is the tuple `(1, 2)`, where
+                // an `Array<i64>` source gives `[1, 2]`. The same on every build before
+                // the 2026-12-27 round. Counting it (no conversion, as an array of
+                // unknown elements) also changes what a `Primitive`-typed netidx value
+                // casts to: a writer's `["A", "x"]` would read as `Array<string>`
+                // before the variant `` `A(string) ``. probe:
+                // design/review-2026-12-26/repro/fix27-g-array-source-read-as-data.gx
+                // (fix27-g-01)
                 let (array, array_converts) = match rep::array_elems(v) {
                     None => (false, false),
                     Some(_) if cx.input == CastInput::Marked => (true, true),

@@ -613,6 +613,9 @@ run!(
     let fields: Array<Array<[string, U]>> = [[name, value]];
     let tag: [string, U] = "A";
     let tagged: Array<[string, U]> = [tag, value];
+    let one: Array<[string, U]> = ["a", u];
+    let many: Array<[string, Array<U>]> = ["b", [u]];
+    let mixed: Array<[Array<[string, U]>, Array<[string, Array<U>]>]> = [one, many];
     [
         "[cast<Array<(string, U)>>(p)$]",
         "[cast<[Array<(string, U)>, string]>(p)$]",
@@ -622,11 +625,12 @@ run!(
         "[cast<(U, U)>(elems)$]",
         "[cast<{a: [i64, null], b: U}>(s)$]",
         "[cast<{b: U}>(fields)$]",
-        "[cast<`A(U)>(tagged)$]"
+        "[cast<`A(U)>(tagged)$]",
+        "[cast<{a: U, b: Array<U>}>(mixed)$]"
     ]
 }"#,
     prints(
-        r#"["[(\"a\", [1, 2])]", "[(\"a\", [1, 2])]", "[([1, 2], [3, 4])]", "{\"a\" => [1, 2]}", "{\"a\" => [1, 2]}", "([1, 2], [3, 4])", "{a: null, b: [1, 2]}", "{b: [1, 2]}", "`A([1, 2])"]"#
+        r#"["[(\"a\", [1, 2])]", "[(\"a\", [1, 2])]", "[([1, 2], [3, 4])]", "{\"a\" => [1, 2]}", "{\"a\" => [1, 2]}", "([1, 2], [3, 4])", "{a: null, b: [1, 2]}", "{b: [1, 2]}", "`A([1, 2])", "{a: [1, 2], b: [[1, 2]]}"]"#
     );
     FuseExpect::Jit
 );

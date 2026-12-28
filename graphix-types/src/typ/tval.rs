@@ -6,6 +6,7 @@ use crate::{
     AbstractTypeRegistry, abstract_value, env::Env, expr::print::Literal, list, rep,
     typ::format_with_flags,
 };
+use enumflags2::BitFlags;
 use netidx_value::{NakedValue, Typ, Value};
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
@@ -357,17 +358,25 @@ pub(super) fn has_form(t: &Type, v: &Value) -> bool {
 /// first strict match, else the first structured plain match, else the
 /// first plain match.
 pub fn member_of(env: &Env, ts: &[Type], v: &Value) -> Option<usize> {
-    member_of_in(env, ts, v, &mut IsAHist::default())
+    member_of_in(env, ts, v, &mut MemberHist::default())
 }
 
-/// [`member_of`], its strict matches remembered in `strict` for values that
-/// outlive it.
+/// The matches that place a value in a member, remembered for values that
+/// outlive them.
+#[derive(Default)]
+pub(super) struct MemberHist {
+    strict: IsAHist,
+    plain: IsAHist,
+}
+
+/// [`member_of`], remembering its matches in `hist`.
 pub(super) fn member_of_in(
     env: &Env,
     ts: &[Type],
     v: &Value,
-    strict: &mut IsAHist,
+    hist: &mut MemberHist,
 ) -> Option<usize> {
+    let MemberHist { strict, plain } = hist;
     let mut admits = ts.iter().enumerate().filter(|(_, t)| has_form(t, v));
     match (admits.next(), admits.next()) {
         (Some((i, _)), None) => return Some(i),
@@ -377,10 +386,14 @@ pub(super) fn member_of_in(
     let blind = |t: &Type| {
         t.with_deref(|t| matches!(t, None | Some(Type::Any) | Some(Type::Bottom)))
     };
-    ts.iter()
-        .position(|t| t.is_a_int(env, strict, IsAFlags::Strict.into(), v))
-        .or_else(|| ts.iter().position(|t| !blind(t) && t.is_a(env, v)))
-        .or_else(|| ts.iter().position(|t| t.is_a(env, v)))
+    ts.iter().position(|t| t.is_a_int(env, strict, IsAFlags::Strict.into(), v)).or_else(
+        || {
+            let mut is_a = |t: &Type| t.is_a_int(env, plain, BitFlags::empty(), v);
+            ts.iter()
+                .position(|t| !blind(t) && is_a(t))
+                .or_else(|| ts.iter().position(is_a))
+        },
+    )
 }
 
 impl<'a> fmt::Display for TVal<'a> {

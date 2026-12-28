@@ -1,0 +1,13 @@
+// fix27-g-01: a source typed `array` says its value is an array, yet a union
+// target reads it as a writer's data.
+//
+// graphix --no-cache --no-netidx design/review-2026-12-26/repro/fix27-g-array-source-read-as-data.gx
+//
+// observed:
+//   Array<i64> source: [1, 2]
+//   array source:      (1, 2)
+let a: Array<i64> = [1, 2];
+let b: array = [1, 2];
+println("Array<i64> source: [cast<[(i64, i64), Array<i64>]>(a)$]");
+println("array source:      [cast<[(i64, i64), Array<i64>]>(b)$]");
+sys::exit(sys::time::after_idle(duration:100.ms, 0))
