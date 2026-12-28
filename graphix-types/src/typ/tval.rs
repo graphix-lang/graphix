@@ -1,4 +1,7 @@
-use super::{PrintFlag, Type, cast::IsAFlags};
+use super::{
+    PrintFlag, Type,
+    cast::{IsAFlags, IsAHist},
+};
 use crate::{
     AbstractTypeRegistry, abstract_value, env::Env, expr::print::Literal, list, rep,
     typ::format_with_flags,
@@ -354,6 +357,17 @@ pub(super) fn has_form(t: &Type, v: &Value) -> bool {
 /// first strict match, else the first structured plain match, else the
 /// first plain match.
 pub fn member_of(env: &Env, ts: &[Type], v: &Value) -> Option<usize> {
+    member_of_in(env, ts, v, &mut IsAHist::default())
+}
+
+/// [`member_of`], its strict matches remembered in `strict` for values that
+/// outlive it.
+pub(super) fn member_of_in(
+    env: &Env,
+    ts: &[Type],
+    v: &Value,
+    strict: &mut IsAHist,
+) -> Option<usize> {
     let mut admits = ts.iter().enumerate().filter(|(_, t)| has_form(t, v));
     match (admits.next(), admits.next()) {
         (Some((i, _)), None) => return Some(i),
@@ -364,7 +378,7 @@ pub fn member_of(env: &Env, ts: &[Type], v: &Value) -> Option<usize> {
         t.with_deref(|t| matches!(t, None | Some(Type::Any) | Some(Type::Bottom)))
     };
     ts.iter()
-        .position(|t| t.is_a_with(env, IsAFlags::Strict.into(), v))
+        .position(|t| t.is_a_int(env, strict, IsAFlags::Strict.into(), v))
         .or_else(|| ts.iter().position(|t| !blind(t) && t.is_a(env, v)))
         .or_else(|| ts.iter().position(|t| t.is_a(env, v)))
 }

@@ -560,3 +560,105 @@ run!(
     refused("a name over the whole of a W needs its instance");
     FuseExpect::None
 );
+
+// An unmarked array the source type says is one stays an array, whichever
+// member of a source union it sits in: members of one outer form are told
+// apart by the value.
+run!(
+    cast_source_union_keeps_the_member_the_value_belongs_to,
+    r#"{
+    type U = [(i64, i64), Array<i64>];
+    type T = [(U, i64, i64), (U, string, string)];
+    type A = [Array<(U, i64)>, Array<(U, string)>];
+    type M = [Map<string, U>, Map<i64, U>];
+    type S = [{a: U, b: i64}, {c: U, d: i64}];
+    type E = [(Error<U>, i64, i64), (Error<U>, string, string)];
+    type R = [(R, i64, i64), (R, string, string), U];
+    let u: U = [1, 2];
+    let t: T = ([1, 2], 5, 5);
+    let a: A = [([1, 2], 3)];
+    let m: M = {"a" => [1, 2]};
+    let s: S = {c: [1, 2], d: 1};
+    let e: E = (error(u), 1, 2);
+    let r: R = (((u, "x", "y"), 1, 2), "v", "w");
+    [
+        "[cast<T>(t)$]",
+        "[cast<A>(a)$]",
+        "[cast<M>(m)$]",
+        "[cast<S>(s)$]",
+        "[cast<E>(e)$]",
+        "[cast<R>(r)$]"
+    ]
+}"#,
+    prints(
+        r#"["([1, 2], 5, 5)", "[([1, 2], 3)]", "{\"a\" => [1, 2]}", "{c: [1, 2], d: 1}", "(error:[1, 2], 1, 2)", "((([1, 2], \"x\", \"y\"), 1, 2), \"v\", \"w\")"]"#
+    );
+    FuseExpect::Jit
+);
+
+// The source type follows a value's parts into a target of another shape.
+run!(
+    cast_to_another_shape_keeps_the_source,
+    r#"{
+    type U = [(i64, i64), Array<i64>];
+    let u: U = [1, 2];
+    let p: Map<string, U> = {"a" => [1, 2]};
+    let keyed: Map<U, U> = {[1, 2] => [3, 4]};
+    let pairs: Array<(string, U)> = [("a", [1, 2])];
+    let either: Array<[(string, U), (i64, U)]> = [("a", [1, 2])];
+    let elems: Array<U> = [[1, 2], [3, 4]];
+    let s: {b: U} = {b: u};
+    let name: [string, U] = "b";
+    let value: [string, U] = u;
+    let fields: Array<Array<[string, U]>> = [[name, value]];
+    let tag: [string, U] = "A";
+    let tagged: Array<[string, U]> = [tag, value];
+    [
+        "[cast<Array<(string, U)>>(p)$]",
+        "[cast<[Array<(string, U)>, string]>(p)$]",
+        "[cast<Array<(U, U)>>(keyed)$]",
+        "[cast<Map<string, U>>(pairs)$]",
+        "[cast<Map<string, U>>(either)$]",
+        "[cast<(U, U)>(elems)$]",
+        "[cast<{a: [i64, null], b: U}>(s)$]",
+        "[cast<{b: U}>(fields)$]",
+        "[cast<`A(U)>(tagged)$]"
+    ]
+}"#,
+    prints(
+        r#"["[(\"a\", [1, 2])]", "[(\"a\", [1, 2])]", "[([1, 2], [3, 4])]", "{\"a\" => [1, 2]}", "{\"a\" => [1, 2]}", "([1, 2], [3, 4])", "{a: null, b: [1, 2]}", "{b: [1, 2]}", "`A([1, 2])"]"#
+    );
+    FuseExpect::Jit
+);
+
+// An abstract value is made from and read back to its representation with
+// the source type it has.
+run!(
+    cast_into_and_out_of_an_abstract_keeps_the_source,
+    r#"{
+    type U = [(i64, i64), Array<i64>];
+    type W = Abstract<U>;
+    impl Cast for W {};
+    type P = Abstract<(U, i64)>;
+    impl Cast for P {};
+    type G<'a> = Abstract<'a>;
+    impl<'a> Cast for G<'a> {};
+    let u: U = [1, 2];
+    let w = W([1, 2]);
+    let p = P((u, 1));
+    let g: G<U> = G(u);
+    [
+        "[cast<U>(w)$]",
+        "[cast<W>(u)$]",
+        "[cast<[W, i64]>(u)$]",
+        "[cast<P>((u, 1))$]",
+        "[cast<(U, i64)>(p)$]",
+        "[cast<U>(g)$]",
+        "[cast<G<U>>(u)$]"
+    ]
+}"#,
+    prints(
+        r#"["[1, 2]", "W([1, 2])", "W([1, 2])", "P(([1, 2], 1))", "([1, 2], 1)", "[1, 2]", "G([1, 2])"]"#
+    );
+    FuseExpect::Jit
+);

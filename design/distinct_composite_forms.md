@@ -133,7 +133,13 @@ as a tuple of its length, then a struct, before the rest of its class,
 so what a writer emits of a tuple or a struct reads back as it
 (`Type::cast_member`). An array the source type says is one
 (`Type::cast_with`, which both engines' casts call) reads as an array
-member it inhabits before any of that. Within each group (`Type::tier`)
+member it inhabits before any of that. The source type follows the value
+into its parts whatever shape the target reads them as (a map's pairs, a
+list's elements), into and out of an abstract type's representation, and
+through a source union by the member the value belongs to
+(`member_of_in`, its strict matches remembered for the cast). It is
+unknown under `Any`, under an undecided type, and in what a `to_value` or
+`from_value` passes, all of which read as a writer's data. Within each group (`Type::tier`)
 a union tries its members three times (`Holds`): every leaf held exactly
 (`holds_exactly`; a bool is held by the number 1 or 0), then held exactly
 or rounded to a real member's precision (`holds_rounded`: an f64 into an

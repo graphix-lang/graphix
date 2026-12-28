@@ -961,3 +961,22 @@ fn cast_abstract_caches_params_key_per_cast() {
     assert_eq!(first.payload, Value::I64(0));
     assert_eq!(last.payload, Value::I64(1999));
 }
+
+// Placing a value in a member of its source union tests each part once a
+// cast, however deep the value: two members of one outer form at every
+// level are told apart only by what is at the bottom.
+#[test]
+fn a_cast_places_a_deep_value_in_its_source_union_once_a_part() {
+    const DEPTH: usize = 200;
+    let (env, t) = typed(&[("T", "[(T, i64, i64), (T, string, string), null]")], "T");
+    let mut v = Value::Null;
+    for _ in 0..DEPTH {
+        v = crate::rep::tuple([v, Value::from("x"), Value::from("y")]);
+    }
+    super::IS_A_NAMES.with(|n| n.set(0));
+    let r =
+        t.cast_with(&env, Some(&t), v.clone(), CastInput::Data, true, Unnamed::Refused);
+    let n = super::IS_A_NAMES.with(|n| n.get());
+    assert_eq!(r, Ok(v));
+    assert!(n > 0 && n <= 2 * DEPTH, "{n} names");
+}

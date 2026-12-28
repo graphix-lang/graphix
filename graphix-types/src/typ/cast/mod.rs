@@ -16,14 +16,14 @@ use shape::rep_head;
 pub use shape::{Indiscernible, Open, ShallowScrutinee};
 
 use crate::{
-    AbstractTypeRegistry, CAST_ERR_TAG, TypArc, TypSlice,
+    AbstractTypeRegistry, CAST_ERR_TAG, TypSlice,
     abstract_value::{self, CastHook},
     env::Env,
     errf, list, rep,
     stack::ensure_sufficient,
     typ::{
         AbstractId, MapType, NodeKey, PinnedNodeSet, RefKey, Type, TypeRef,
-        tval::{NakedPrefix, has_form},
+        tval::{NakedPrefix, has_form, member_of_in},
     },
 };
 use ahash::{AHashMap, AHashSet};
@@ -118,65 +118,104 @@ fn deepest(kept: &mut Option<CastFail>, e: Option<CastFail>) {
     }
 }
 
-/// The static source type of `v` at a cast position, with names, cells
-/// and applications looked through; `None` when unknown. Of a union,
-/// the member whose outer form `v` has, or the kind of collection all
-/// such members are; `None` when they differ.
+// XCR claude for claude: [bug/medium] A source union with two members of
+// the value's outer form gives None here (or `Array(Any)`), so
+// everything beneath loses its static source, and an unmarked array
+// there is read as a writer's data: a tuple of its length first. With
+// `type U = [(i64, i64), Array<i64>]` and `type T = [(U, i64, i64), (U,
+// string, string)]`, `cast<T>` of the T `([1, 2], 5, 5)` is `((1, 2),
+// 5, 5)`; structs, maps, arrays and errors in such a union do the same.
+// Take the member the value belongs to (`member_of`), or the union of
+// the members' parts, instead. Three more sites drop a source they
+// have: the Map to Array branch of `cast_int` (the pair's type),
+// `cast_out_abstract` (the representation's type, where the impl leaves
+// `to_value` out), and `cast_abstract`, which takes no `src` at all, so
+// `cast<W>` of a U `[1, 2]` with `type W = Abstract<U>` is `W((1, 2))`.
+// Both engines share this, so the fuzzer agrees on it. probe:
+// design/review-2026-12-26/repro/t-cast-union-source-array-to-tuple.gx
+// (t-cast-01)
+// 2026-12-27 claude: src_head takes the source union's member by member_of_in
+// (its strict matches remembered for the cast), and the source follows the
+// value into a map's pairs, a list's elements, data read as another shape, a
+// struct by field name, into and out of an abstract type's representation. Fail
+// without the fix:
+// lang::cr_select_cast::cast_source_union_keeps_the_member_the_value_belongs_to,
+// cast_to_another_shape_keeps_the_source,
+// cast_into_and_out_of_an_abstract_keeps_the_source, and
+// typ::cast::tests::a_cast_places_a_deep_value_in_its_source_union_once_a_part.
+/// The static source type of `v` at a cast position, with names, cells,
+/// applications and unions looked through; `None` when unknown. Of a union,
+/// the member `v` belongs to ([`member_of_in`]).
 fn src_head(cx: &mut CastCx, src: Option<&Type>, env: &Env, v: &Value) -> Option<Type> {
-    let mut cur = src?.clone();
-    let mut seen_refs: SmallVec<[RefKey; 4]> = SmallVec::new();
+    let mut heads: SmallVec<[Type; 4]> = SmallVec::new();
+    src_heads(cx, env, src?.clone(), v, &mut SmallVec::new(), &mut heads)?;
+    // a value the walk built may leave its address to another
+    let mut fresh;
+    let hist = match cx.built {
+        0 => &mut cx.src_hist,
+        _ => {
+            fresh = IsAHist::default();
+            &mut fresh
+        }
+    };
+    let i = member_of_in(env, &heads, v, hist)?;
+    Some(heads.swap_remove(i))
+}
+
+/// Push each type `t` names that has `v`'s outer form, a union giving those
+/// of every member; a name met again adds none. `None` where a part of `t`
+/// says nothing about `v`.
+fn src_heads(
+    cx: &mut CastCx,
+    env: &Env,
+    mut t: Type,
+    v: &Value,
+    seen: &mut SmallVec<[RefKey; 4]>,
+    heads: &mut SmallVec<[Type; 4]>,
+) -> Option<()> {
     loop {
-        cur = match &cur {
+        t = match &t {
             Type::Settled(s) => s.typ.clone(),
-            Type::TVar(_) => cur.deref_cloned()?,
+            Type::TVar(_) => t.deref_cloned()?,
             Type::App(c, a) => Type::app_filled(c, a)?,
             Type::Ref(tr) => {
                 if let Some(k) = ref_key(tr) {
-                    if seen_refs.contains(&k) {
-                        return None;
+                    if seen.contains(&k) {
+                        return Some(());
                     }
-                    seen_refs.push(k);
+                    seen.push(k);
                 }
-                cx.expand(env, &cur, tr)?
+                cx.expand(env, &t, tr)?
             }
             Type::Set(ms) => {
-                let mut heads: SmallVec<[Type; 4]> = SmallVec::new();
-                for m in ms.iter() {
-                    let h = src_head(cx, Some(m), env, v)?;
-                    if has_form(&h, v) {
-                        heads.push(h)
-                    }
-                }
-                // CR claude for claude: [bug/medium] A source union with two members of
-                // the value's outer form gives None here (or `Array(Any)`), so
-                // everything beneath loses its static source, and an unmarked array
-                // there is read as a writer's data: a tuple of its length first. With
-                // `type U = [(i64, i64), Array<i64>]` and `type T = [(U, i64, i64), (U,
-                // string, string)]`, `cast<T>` of the T `([1, 2], 5, 5)` is `((1, 2),
-                // 5, 5)`; structs, maps, arrays and errors in such a union do the same.
-                // Take the member the value belongs to (`member_of`), or the union of
-                // the members' parts, instead. Three more sites drop a source they
-                // have: the Map to Array branch of `cast_int` (the pair's type),
-                // `cast_out_abstract` (the representation's type, where the impl leaves
-                // `to_value` out), and `cast_abstract`, which takes no `src` at all, so
-                // `cast<W>` of a U `[1, 2]` with `type W = Abstract<U>` is `W((1, 2))`.
-                // Both engines share this, so the fuzzer agrees on it. probe:
-                // design/review-2026-12-26/repro/t-cast-union-source-array-to-tuple.gx
-                // (t-cast-01)
-                return match &heads[..] {
-                    [one] => Some(one.clone()),
-                    [_, ..] if heads.iter().all(|h| matches!(h, Type::Array(_))) => {
-                        Some(Type::Array(TypArc::new(Type::Any)))
-                    }
-                    [_, ..] if heads.iter().all(|h| matches!(h, Type::List(_))) => {
-                        Some(Type::List(TypArc::new(Type::Any)))
-                    }
-                    _ => None,
-                };
+                return ms.iter().try_for_each(|m| {
+                    ensure_sufficient(|| src_heads(cx, env, m.clone(), v, seen, heads))
+                });
             }
-            Type::Any | Type::Bottom | Type::Hole => return None,
-            _ => return Some(cur),
+            Type::Bottom => return Some(()),
+            Type::Any
+            | Type::Hole
+            | Type::Param(_)
+            | Type::Rigid(_)
+            | Type::Scheme(_)
+            | Type::Local(_) => return None,
+            _ => {
+                if has_form(&t, v) {
+                    heads.push(t)
+                }
+                return Some(());
+            }
         };
+    }
+}
+
+/// The source type the source head gives part `i` of a value: a tuple's or
+/// a variant's own, else an element's.
+fn part_src(head: &Option<Type>, i: usize) -> Option<&Type> {
+    match head {
+        Some(Type::Tuple(ss) | Type::Variant(_, ss, _)) => ss.get(i),
+        Some(Type::Array(e) | Type::List(e)) => Some(e),
+        _ => None,
     }
 }
 
@@ -266,6 +305,9 @@ struct CastCx {
     overflow_refused: bool,
     /// How the reading so far took the numbers it met.
     nums: NumReads,
+    /// The strict tests that place a value in a member of its source union,
+    /// each decided once a cast.
+    src_hist: IsAHist,
     /// The last text the walk parsed and the scalar it parses as, the
     /// text held so its address names it.
     text: Option<(ArcStr, Option<Value>)>,
@@ -401,6 +443,7 @@ impl CastCx {
             holds: Holds::Overflowed,
             overflow_refused: false,
             nums: NumReads::default(),
+            src_hist: IsAHist::default(),
             text: None,
             input,
             check_keys,
@@ -501,7 +544,7 @@ impl CastCx {
 /// those allocations alive; every value a walk meets is borrowed from its
 /// root, so an address is one value.
 #[derive(Default)]
-struct IsAHist {
+pub(super) struct IsAHist {
     met: AHashMap<((super::TypeDefId, usize), usize), Met>,
     expanded: AHashMap<(super::TypeDefId, usize), (TypSlice<Type>, Option<Type>)>,
     cuts: usize,
@@ -548,15 +591,18 @@ impl Type {
             ));
         }
         let _restore = crate::Restore::replace(&CAST_ABSTRACT_DEPTH, depth + 1);
-        let data = match g.to_value() {
+        let (data, src) = match g.to_value() {
             None => return Err(self.cast_fail("it has no Cast implementation", v)),
-            Some(CastHook::Representation) => g.payload.clone(),
+            Some(CastHook::Representation) => {
+                let rep = env.abstract_reps.get(&g.id);
+                (g.payload.clone(), rep.map(|r| r.instantiate_with(&g.params)))
+            }
             Some(CastHook::Ran(None)) => {
                 return Err(self.cast_fail("its Cast implementation produced nothing", v));
             }
-            Some(CastHook::Ran(Some(d))) => d,
+            Some(CastHook::Ran(Some(d))) => (d, None),
         };
-        let r = cx.over_built(|cx| self.cast_int(env, cx, None, &data));
+        let r = cx.over_built(|cx| self.cast_int(env, cx, src.as_ref(), &data));
         r.map(|c| Some(c.unwrap_or(data)))
     }
 
@@ -657,7 +703,7 @@ impl Type {
                 let tr = mem::replace(&mut cx.transparent, false);
                 let wrapped = matches!(cx.input, CastInput::Text { .. })
                     && (!tr || *id == AbstractId::transparent());
-                return self.cast_abstract(env, cx, v, wrapped);
+                return self.cast_abstract(env, cx, src, v, wrapped);
             }
             Type::Set(_) => {
                 cx.transparent = false;
@@ -825,11 +871,8 @@ impl Type {
             // a list reads as the array of its elements, a map as the
             // array of its (key, value) pairs
             Type::Array(et) => {
-                let src = src_head(cx, src, env, v);
-                let src = match &src {
-                    Some(Type::Array(s) | Type::List(s)) => Some(&**s),
-                    _ => None,
-                };
+                let head = src_head(cx, src, env, v);
+                let src = part_src(&head, 0);
                 match v {
                     v if list::is_list(v) => {
                         let mut out: LPooled<Vec<Value>> = LPooled::take();
@@ -849,6 +892,15 @@ impl Type {
                     )?
                     .map(|mut a| Value::Array(ValArray::from_iter_exact(a.drain(..))))),
                     Value::Map(m) => {
+                        let pair_src = match &head {
+                            Some(Type::Map(s)) => {
+                                Some(Type::Tuple(TypSlice::from_iter([
+                                    s.key.clone(),
+                                    s.value.clone(),
+                                ])))
+                            }
+                            _ => None,
+                        };
                         let mut out: LPooled<Vec<Value>> = LPooled::take();
                         for (k, val) in m.into_iter() {
                             let pair = rep::tuple([k.clone(), val.clone()]);
@@ -873,7 +925,13 @@ impl Type {
                                 // the same way. probe:
                                 // design/review-2026-12-26/repro/t-cast-map-to-pairs-exponential.py
                                 // (t-cast-02)
-                                .over_built(|cx| et.cast_int(env, cx, None, &pair))
+                                // 2026-12-27 claude: For whoever fixes this: src_head (t-cast-01)
+                                // reads CastCx::built too, to use a fresh IsAHist for a value the
+                                // walk built; once built values are kept alive that branch can go
+                                // with over_built.
+                                .over_built(|cx| {
+                                    et.cast_int(env, cx, pair_src.as_ref(), &pair)
+                                })
                                 .map_err(|e| e.under(Step::Key(k.clone())))?;
                             out.push(c.unwrap_or(pair));
                         }
@@ -883,11 +941,8 @@ impl Type {
                 }
             }
             Type::List(et) => {
-                let src = src_head(cx, src, env, v);
-                let src = match &src {
-                    Some(Type::Array(s) | Type::List(s)) => Some(&**s),
-                    _ => None,
-                };
+                let head = src_head(cx, src, env, v);
+                let src = part_src(&head, 0);
                 match v {
                     v if list::is_list(v) => {
                         let mut out: LPooled<Vec<Value>> = LPooled::take();
@@ -921,14 +976,13 @@ impl Type {
             }
             Type::Map(m) => {
                 let MapType { key, value } = &**m;
-                let src = src_head(cx, src, env, v);
-                let (ks, vs) = match &src {
-                    Some(Type::Map(s)) => (Some(&s.key), Some(&s.value)),
-                    _ => (None, None),
-                };
+                let head = src_head(cx, src, env, v);
                 let check_keys = cx.check_keys && key.orders_refs(env);
-                let mut entry = |k: &Value,
-                                 v: &Value|
+                let entry = |cx: &mut CastCx,
+                             ks: Option<&Type>,
+                             vs: Option<&Type>,
+                             k: &Value,
+                             v: &Value|
                  -> std::result::Result<_, CastFail> {
                     let under = |e: CastFail| e.under(Step::Key(k.clone()));
                     let ck = key.cast_int(env, cx, ks, k).map_err(under)?;
@@ -947,10 +1001,14 @@ impl Type {
                 };
                 match v {
                     Value::Map(m) => {
+                        let (ks, vs) = match &head {
+                            Some(Type::Map(s)) => (Some(&s.key), Some(&s.value)),
+                            _ => (None, None),
+                        };
                         let mut out: LPooled<Vec<(Value, Value)>> = LPooled::take();
                         let mut changed = false;
                         for (k, v) in m.into_iter() {
-                            match entry(k, v)? {
+                            match entry(cx, ks, vs, k, v)? {
                                 Some(kv) => {
                                     changed = true;
                                     out.push(kv)
@@ -972,13 +1030,12 @@ impl Type {
                         let mut out: LPooled<Vec<(Value, Value)>> = LPooled::take();
                         for p in a.iter() {
                             match rep::read_tuple(p).map(|p| p.elems()) {
-                                Some(p @ [_, _]) => {
-                                    let kv = entry(&p[0], &p[1])?;
-                                    out.push(
-                                        kv.unwrap_or_else(|| {
-                                            (p[0].clone(), p[1].clone())
-                                        }),
-                                    )
+                                Some([k, v]) => {
+                                    let pair = src_head(cx, part_src(&head, 0), env, p);
+                                    let (ks, vs) =
+                                        (part_src(&pair, 0), part_src(&pair, 1));
+                                    let kv = entry(cx, ks, vs, k, v)?;
+                                    out.push(kv.unwrap_or_else(|| (k.clone(), v.clone())))
                                 }
                                 _ => {
                                     return Err(
@@ -998,11 +1055,7 @@ impl Type {
                 }
             }
             Type::Tuple(ts) => {
-                let src = src_head(cx, src, env, v);
-                let ss = match &src {
-                    Some(Type::Tuple(ss)) if ss.len() == ts.len() => Some(ss),
-                    _ => None,
-                };
+                let head = src_head(cx, src, env, v);
                 match rep::read_tuple(v) {
                     Some(parts) if parts.elems().len() == ts.len() => {
                         let elts = parts.elems();
@@ -1010,7 +1063,7 @@ impl Type {
                             elts,
                             |v| v,
                             |i, _| Step::Part(i),
-                            |i, el| ts[i].cast_int(env, cx, ss.map(|ss| &ss[i]), el),
+                            |i, el| ts[i].cast_int(env, cx, part_src(&head, i), el),
                         )?;
                         Ok(match (cast, parts.held()) {
                             (None, true) => None,
@@ -1085,10 +1138,16 @@ impl Type {
                     fields = filled;
                     sorted = false;
                 }
-                let src = src_head(cx, src, env, v);
-                let ss = match &src {
-                    Some(Type::Struct(ss)) if ss.len() == ts.len() => Some(ss),
+                let head = src_head(cx, src, env, v);
+                let pair = elts.first().and_then(|p| match &head {
+                    Some(Type::Array(e)) => src_head(cx, Some(e), env, p),
                     _ => None,
+                });
+                let field_src = |n: &ArcStr| match &head {
+                    Some(Type::Struct(ss)) => {
+                        ss.binary_search_by(|(f, _, _)| f.cmp(n)).ok().map(|i| &ss[i].1)
+                    }
+                    _ => part_src(&pair, 1),
                 };
                 let cast = cast_elts(
                     &fields[..],
@@ -1096,7 +1155,7 @@ impl Type {
                     |_, (n, _)| Step::Field((*n).clone()),
                     |i, fv| match omitted.iter_mut().find(|(j, _)| *j == i) {
                         Some((_, read)) => Ok(read.take()),
-                        None => ts[i].1.cast_int(env, cx, ss.map(|ss| &ss[i].1), fv),
+                        None => ts[i].1.cast_int(env, cx, field_src(fields[i].0), fv),
                     },
                 )?;
                 if sorted && cast.is_none() && parts.held() {
@@ -1119,16 +1178,7 @@ impl Type {
                 _ => Err(self.cast_fail("variant tag mismatch", v)),
             },
             Type::Variant(tag, ts, _) => {
-                let src = src_head(cx, src, env, v);
-                let ss = match &src {
-                    Some(Type::Variant(stag, ss, _))
-                        if stag == tag && ss.len() == ts.len() =>
-                    {
-                        Some(ss)
-                    }
-                    _ => None,
-                };
-                let payload = |i: usize| ss.map(|ss| &ss[i]);
+                let head = src_head(cx, src, env, v);
                 let read = rep::read_variant(v);
                 match (read, rep::array_elems(v)) {
                     (Some((t, parts)), _) if parts.elems().len() == ts.len() => {
@@ -1140,7 +1190,7 @@ impl Type {
                             elts,
                             |v| v,
                             |i, _| Step::Part(i),
-                            |i, el| ts[i].cast_int(env, cx, payload(i), el),
+                            |i, el| ts[i].cast_int(env, cx, part_src(&head, i), el),
                         )?;
                         Ok(match (cast, parts.held()) {
                             (None, true) => None,
@@ -1221,6 +1271,7 @@ impl Type {
         &self,
         env: &Env,
         cx: &mut CastCx,
+        src: Option<&Type>,
         v: &Value,
         wrapped: bool,
     ) -> Cast {
@@ -1257,21 +1308,22 @@ impl Type {
             let inner = || rep.instantiate_with(params);
             if wrapped && *id == AbstractId::transparent() {
                 let prev = mem::replace(&mut cx.transparent, true);
-                let payload = inner().cast_int(env, cx, None, v);
+                let payload = inner().cast_int(env, cx, src, v);
                 cx.transparent = prev;
                 return wrap(cx, payload?, v);
             }
-            let v = match wrapped {
+            // `src` types `v`, not the data inside a wrapper
+            let (v, src) = match wrapped {
                 false => match rep::abstract_data(v) {
-                    Some((name, inside)) if *name == rep.name => inside,
+                    Some((name, inside)) if *name == rep.name => (inside, None),
                     Some((name, _)) => {
                         return Err(self
                             .cast_fail(format!("expected {}, got {name}", rep.name), v));
                     }
-                    None => v,
+                    None => (v, src),
                 },
                 true => match unwrapped(&rep.name, v) {
-                    Some(inside) => inside,
+                    Some(inside) => (inside, None),
                     None => {
                         return Err(self.cast_fail(
                             format!("expected an object whose one key is {}", rep.name),
@@ -1316,9 +1368,9 @@ impl Type {
                 Some(CastHook::Ran(Some(r))) => Ok(Some(r)),
                 Some(CastHook::Representation) => {
                     let cast_res = if is_stripped {
-                        cx.over_built(|cx| inner().cast_int(env, cx, None, v))
+                        cx.over_built(|cx| inner().cast_int(env, cx, src, v))
                     } else {
-                        inner().cast_int(env, cx, None, v)
+                        inner().cast_int(env, cx, src, v)
                     };
                     wrap(cx, cast_res?, v)
                 }
@@ -1625,7 +1677,7 @@ impl Type {
         }
     }
 
-    fn is_a_int(
+    pub(super) fn is_a_int(
         &self,
         env: &Env,
         hist: &mut IsAHist,
