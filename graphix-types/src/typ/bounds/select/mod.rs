@@ -493,9 +493,7 @@ impl Pat {
 
     /// Whether every value `other` admits, this pattern admits, whatever
     /// the scrutinee's type: its structure alone takes all of `other`'s.
-    /// Slice coverage runs only when `judged` so unannotated polymorphic
-    /// slice ladders stay allowed until a concrete scrutinee is judged.
-    // CR claude for claude: [bug/medium] Slice arms are compared only when `judged`, so
+    // XCR claude for claude: [bug/medium] Slice arms are compared only when `judged`, so
     // over an unannotated parameter a slice arm that nothing can reach is accepted.
     // `let f = |x| select x { [a, ..] => a, [a, b, ..] => a + b, _ => 0 }; f([1, 2])`
     // checks and answers 1; with `x: Array<i64>` written it is refused, and so are the
@@ -508,72 +506,77 @@ impl Pat {
     // ladder. probe:
     // design/review-2026-12-26/repro/x-typecheck-patterns-dead-slice-arm.gx
     // (x-typecheck-patterns-02)
-    fn covers(&self, env: &Env, other: &Pat, judged: bool) -> bool {
+    // 2026-12-28 claude: judged is gone from Pat::covers and CoverIndex, so slice arms
+    // are compared on every select (census of the repo and netidx: only the CR's repro
+    // is newly refused). The pin nested_slice_dead_arm_unannotated_allowed held the old
+    // answer and is now nested_slice_dead_arm_unannotated_refused. Fail without the
+    // fix: that one and
+    // lang::select::unannotated_{slice,slice_literal_prefix,slice_suffix,list}_dead_arm_refused;
+    // a graphix,cases line in design/select_coverage.md.
+    fn covers(&self, env: &Env, other: &Pat) -> bool {
         ensure_sufficient(|| match (self, other) {
-            (Pat::Whole(_, p), q) => p.covers(env, q, judged),
-            (p, Pat::Whole(_, q)) => p.covers(env, q, judged),
+            (Pat::Whole(_, p), q) => p.covers(env, q),
+            (p, Pat::Whole(_, q)) => p.covers(env, q),
             (Pat::Any(_), _) => true,
-            (Pat::Or(ps), q) if ps.iter().any(|p| p.covers(env, q, judged)) => true,
-            (p, Pat::Or(qs)) => qs.iter().all(|q| p.covers(env, q, judged)),
+            (Pat::Or(ps), q) if ps.iter().any(|p| p.covers(env, q)) => true,
+            (p, Pat::Or(qs)) => qs.iter().all(|q| p.covers(env, q)),
             (Pat::Test(t, p), Pat::Test(u, q)) => {
-                t.contains(env, u).unwrap_or(false) && p.covers(env, q, judged)
+                t.contains(env, u).unwrap_or(false) && p.covers(env, q)
             }
             (Pat::Test(t, p), q) => {
                 (matches!(t, Type::Any)
                     || q.admits().is_some_and(|u| t.contains(env, &u).unwrap_or(false)))
-                    && p.covers(env, q, judged)
+                    && p.covers(env, q)
             }
-            (p, Pat::Test(_, q)) => p.covers(env, q, judged),
+            (p, Pat::Test(_, q)) => p.covers(env, q),
             (Pat::Bool(_, a), Pat::Bool(_, b)) => a == b,
             (Pat::Lit(t, true), Pat::Lit(u, true) | Pat::LitVal(u, _)) => t == u,
             (Pat::LitVal(t, v), Pat::Lit(u, true)) => matches!(v, Value::Null) && t == u,
             (Pat::LitVal(t, v1), Pat::LitVal(u, v2)) => t == u && v1 == v2,
             (Pat::Tuple(_, ps), Pat::Tuple(_, qs)) => {
-                ps.len() == qs.len()
-                    && ps.iter().zip(qs).all(|(p, q)| p.covers(env, q, judged))
+                ps.len() == qs.len() && ps.iter().zip(qs).all(|(p, q)| p.covers(env, q))
             }
             (Pat::Variant(_, a, ps), Pat::Variant(_, b, qs)) => {
                 a == b
                     && ps.len() == qs.len()
-                    && ps.iter().zip(qs).all(|(p, q)| p.covers(env, q, judged))
+                    && ps.iter().zip(qs).all(|(p, q)| p.covers(env, q))
             }
             (Pat::Struct(_, fs, exhaustive), Pat::Struct(_, gs, other_exhaustive)) => {
                 (!exhaustive || (*other_exhaustive && fs.len() == gs.len()))
                     && fs.iter().all(|(n, p)| {
                         gs.iter()
                             .find(|(m, _)| m == n)
-                            .is_some_and(|(_, q)| p.covers(env, q, judged))
+                            .is_some_and(|(_, q)| p.covers(env, q))
                     })
             }
             (p, q)
-                if judged
-                    && let Some((l1, s1, ps)) = p.slice_parts()
+                if let Some((l1, s1, ps)) = p.slice_parts()
                     && let Some((l2, s2, qs)) = q.slice_parts()
                     && l1 == l2 =>
             {
                 match (s1, s2) {
                     (SliceSide::Exact, SliceSide::Exact) => {
                         ps.len() == qs.len()
-                            && ps.iter().zip(qs).all(|(p, q)| p.covers(env, q, judged))
+                            && ps.iter().zip(qs).all(|(p, q)| p.covers(env, q))
                     }
                     (SliceSide::Exact, _) => false,
                     (SliceSide::Prefix, SliceSide::Exact | SliceSide::Prefix) => {
                         ps.len() <= qs.len()
-                            && ps.iter().zip(qs).all(|(p, q)| p.covers(env, q, judged))
+                            && ps.iter().zip(qs).all(|(p, q)| p.covers(env, q))
                     }
                     (SliceSide::Suffix, SliceSide::Exact | SliceSide::Suffix) => {
                         ps.len() <= qs.len()
                             && ps
                                 .iter()
                                 .zip(&qs[qs.len() - ps.len()..])
-                                .all(|(p, q)| p.covers(env, q, judged))
+                                .all(|(p, q)| p.covers(env, q))
                     }
                     (SliceSide::Open | SliceSide::Prefix | SliceSide::Suffix, _) => {
                         ps.len() <= qs.len() && ps.iter().all(|p| p.takes_all())
                     }
                 }
             }
-            (Pat::Abs(_, a, p), Pat::Abs(_, b, q)) => a == b && p.covers(env, q, judged),
+            (Pat::Abs(_, a, p), Pat::Abs(_, b, q)) => a == b && p.covers(env, q),
             _ => false,
         })
     }
@@ -1282,7 +1285,6 @@ fn type_head(t: &Type) -> Option<TypeHead> {
 
 /// Index of earlier unguarded arms for linear-time structural coverage checks.
 struct CoverIndex {
-    judged: bool,
     has_unguarded: bool,
     has_any: bool,
     bools: [Option<usize>; 2],
@@ -1303,9 +1305,8 @@ struct CoverIndex {
 }
 
 impl CoverIndex {
-    fn new(judged: bool) -> Self {
+    fn new() -> Self {
         Self {
-            judged,
             has_unguarded: false,
             has_any: false,
             bools: [None, None],
@@ -1369,7 +1370,7 @@ impl CoverIndex {
             Pat::Abs(_, id, _) => {
                 self.abstracts.entry(*id).or_default().push(i);
             }
-            Pat::Elems { list, elems, open, .. } if self.judged => match open {
+            Pat::Elems { list, elems, open, .. } => match open {
                 None => {
                     self.elems_exact.entry((*list, elems.len())).or_default().push(i);
                 }
@@ -1378,34 +1379,33 @@ impl CoverIndex {
                 }
                 Some(_) => (),
             },
-            Pat::ElemsPrefix { list, elems, .. } if self.judged => {
+            Pat::ElemsPrefix { list, elems, .. } => {
                 if elems.iter().all(|p| p.takes_all()) {
                     self.note_open_all(*list, elems.len(), i);
                 } else {
                     self.elems_prefix[*list as usize].push(i);
                 }
             }
-            Pat::ElemsSuffix { list, elems, .. } if self.judged => {
+            Pat::ElemsSuffix { list, elems, .. } => {
                 if elems.iter().all(|p| p.takes_all()) {
                     self.note_open_all(*list, elems.len(), i);
                 } else {
                     self.elems_suffix[*list as usize].push(i);
                 }
             }
-            Pat::Elems { .. } | Pat::ElemsPrefix { .. } | Pat::ElemsSuffix { .. } => (),
             Pat::Whole(..) => unreachable!(),
         }
     }
 
     fn any_covers(&self, env: &Env, arms: &[Arm], ids: &[usize], later: &Pat) -> bool {
-        ids.iter().any(|&i| arms[i].pat.covers(env, later, self.judged))
+        ids.iter().any(|&i| arms[i].pat.covers(env, later))
     }
 
     fn covered_by_nontest(&self, env: &Env, arms: &[Arm], q: &Pat, later: &Pat) -> bool {
         match q.strip_whole() {
             Pat::Any(_) => false,
             Pat::Bool(_, b) => self.bools[*b as usize]
-                .is_some_and(|idx| arms[idx].pat.covers(env, later, self.judged)),
+                .is_some_and(|idx| arms[idx].pat.covers(env, later)),
             Pat::Lit(_, true) | Pat::LitVal(_, Value::Null) => {
                 self.any_covers(env, arms, &self.whole_lits, later)
             }
@@ -1430,10 +1430,10 @@ impl CoverIndex {
                 .abstracts
                 .get(id)
                 .is_some_and(|ids| self.any_covers(env, arms, ids, later)),
-            Pat::Elems { list, elems, open, .. } if self.judged => {
+            Pat::Elems { list, elems, open, .. } => {
                 if let Some((min, idx)) = self.elems_open_all[*list as usize]
                     && min <= elems.len()
-                    && arms[idx].pat.covers(env, later, true)
+                    && arms[idx].pat.covers(env, later)
                 {
                     return true;
                 }
@@ -1455,26 +1455,23 @@ impl CoverIndex {
                             later,
                         ))
             }
-            Pat::ElemsPrefix { list, elems, .. } if self.judged => {
+            Pat::ElemsPrefix { list, elems, .. } => {
                 if let Some((min, idx)) = self.elems_open_all[*list as usize]
                     && min <= elems.len()
-                    && arms[idx].pat.covers(env, later, true)
+                    && arms[idx].pat.covers(env, later)
                 {
                     return true;
                 }
                 self.any_covers(env, arms, &self.elems_prefix[*list as usize], later)
             }
-            Pat::ElemsSuffix { list, elems, .. } if self.judged => {
+            Pat::ElemsSuffix { list, elems, .. } => {
                 if let Some((min, idx)) = self.elems_open_all[*list as usize]
                     && min <= elems.len()
-                    && arms[idx].pat.covers(env, later, true)
+                    && arms[idx].pat.covers(env, later)
                 {
                     return true;
                 }
                 self.any_covers(env, arms, &self.elems_suffix[*list as usize], later)
-            }
-            Pat::Elems { .. } | Pat::ElemsPrefix { .. } | Pat::ElemsSuffix { .. } => {
-                false
             }
             Pat::Test(_, inner) => self.covered_by_nontest(env, arms, inner, later),
             Pat::Or(qs) => qs
@@ -1775,7 +1772,7 @@ impl Solving {
         // whatever the scrutinee turns out to be
         for s in self.selects.iter().filter(|s| !judged(s) && !s.instance) {
             let arms = &s.template.arms;
-            let mut index = CoverIndex::new(false);
+            let mut index = CoverIndex::new();
             for (j, later) in arms.iter().enumerate() {
                 if index.is_covered(env, arms, &later.pat) {
                     return Err(s.at_arm(
@@ -1859,7 +1856,7 @@ impl Solving {
             }
             // an arm an earlier unguarded arm takes whole by its test or
             // structure receives no value that arm left
-            let mut index = CoverIndex::new(judged(s));
+            let mut index = CoverIndex::new();
             for (i, arm) in arms.iter().enumerate() {
                 if index.is_covered(env, arms, &arm.pat) {
                     hit[i] = false;

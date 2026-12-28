@@ -347,7 +347,8 @@ arms can never run and is refused — `[init.., y]` after `[x, tl..]`
 is dead (both match every non-empty array), and a `_` behind a
 complete ladder like the one above is dead exactly as it would be
 behind a full variant set. Order exact-length arms above the rest
-arm that subsumes them.
+arm that subsumes them. The arms are compared as written, so such an
+arm is dead over an unannotated parameter too.
 
 A slice inside a tuple, struct or variant counts the same way, at
 its own position, when its arm tests nothing else: `([], _)` and

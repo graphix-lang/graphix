@@ -76,6 +76,8 @@ Dead arms are judged once, at the end, over everything that was routed (`dead_ar
 ```graphix,cases
 no "pattern 5 will never match" let f = |x| select x { _ => 3, 5 => 1 }; f(5)
 no "pattern _ will never match" |x: i64| select x { _ => 0, _ => 1 }
+no "pattern [a, b, ..] will never match" |x| select x { [a, ..] => a, [a, b, ..] => a + b, _ => 0 }
+ok |x| select x { [1, ..] => 0, [a, 2, ..] => a, _ => 1 }
 no "pattern (`M, _) will never match" |x, b: bool| select (select b { true => (`K, x), false => (`L, 0) }) { (`K, _) => 1, (`L, 0) => 2, (`M, _) => 4, _ => 3 }
 ```
 

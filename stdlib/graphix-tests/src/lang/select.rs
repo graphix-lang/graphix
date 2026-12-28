@@ -621,13 +621,66 @@ run!(
     FuseExpect::None
 );
 
+// Coverage is of the patterns alone, so a dead slice arm is dead over an
+// unannotated parameter too.
 run!(
-    nested_slice_dead_arm_unannotated_allowed,
+    nested_slice_dead_arm_unannotated_refused,
     r#"{
   let f = |x| select (x, 0) { ([a, ..], _) => a, ([a, b, ..], _) => a + b, _ => 0 };
   f([5, 1])
 }"#,
-    prints("i64:5");
+    refused("pattern ([a, b, ..], _) will never match: nothing reaches it (2:22; an earlier arm takes every value it would)");
+    FuseExpect::None
+);
+
+run!(
+    unannotated_slice_dead_arm_refused,
+    r#"{
+  let f = |x| select x { [a, ..] => a, [a, b, ..] => a + b, _ => 0 };
+  f([1, 2])
+}"#,
+    refused("pattern [a, b, ..] will never match: nothing reaches it (2:22; an earlier arm takes every value it would)");
+    FuseExpect::None
+);
+
+run!(
+    unannotated_slice_literal_prefix_dead_arm_refused,
+    r#"{
+  let f = |x| select x { [1, ..] => 0, [1, 2, ..] => 3, _ => 1 };
+  f([1, 2])
+}"#,
+    refused("pattern [1, 2, ..] will never match: nothing reaches it (2:22; an earlier arm takes every value it would)");
+    FuseExpect::None
+);
+
+run!(
+    unannotated_slice_suffix_dead_arm_refused,
+    r#"{
+  let f = |x| select x { [.., a] => a, [.., a, b] => a + b, _ => 0 };
+  f([1, 2])
+}"#,
+    refused("pattern [.., a, b] will never match: nothing reaches it (2:22; an earlier arm takes every value it would)");
+    FuseExpect::None
+);
+
+run!(
+    unannotated_list_dead_arm_refused,
+    r#"{
+  let f = |x| select x { [<>] => 0, [<>] => 3, _ => 1 };
+  f([<1>])
+}"#,
+    refused("pattern [<>] will never match: nothing reaches it (2:22; an earlier arm takes every value it would)");
+    FuseExpect::None
+);
+
+// A refutable element or a guard leaves the later arm live.
+run!(
+    unannotated_slice_ladder_live,
+    r#"{
+  let f = |x| select x { [1, ..] => 10, [a, 2, ..] => a, [a, ..] if a > 5 => 20, [a, b, ..] => a + b, _ => 0 };
+  [f([1, 9]), f([3, 2]), f([7, 0]), f([3, 4]), f([3])]
+}"#,
+    prints("[i64:10, i64:3, i64:20, i64:7, i64:0]");
     FuseExpect::Jit
 );
 
