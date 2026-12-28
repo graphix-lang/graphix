@@ -1208,3 +1208,19 @@ run!(
     }"#,
     prints("[i64:3, i64:2, i64:7, i64:4]")
 );
+
+// Nothing flows from a type an operation reads: a select over the read's own
+// union asks it of the read, however the union is written.
+run!(
+    select_asks_a_read_its_type_through_a_wrapper,
+    r#"{
+        let written = 'a: Concrete + NoError |s: string| -> ['a, Error<`ParseError(string)>] str::parse(s);
+        let named = 'a: Concrete + NoError |s: string| -> Result<'a, `ParseError(string)> str::parse(s);
+        (
+            select written("1") { error as _ => 0, i64 as n => n },
+            select named("2") { error as _ => 0, i64 as n => n }
+        )
+    }"#,
+    prints("[i64:1, i64:2]");
+    FuseExpect::None
+);

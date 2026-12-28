@@ -1,6 +1,6 @@
 contained	ActivationBudget/ActivationBudget	abort-seam-jul2026/01_depth_trip_settled_taint.gx
-reject	N: type mismatch Number does not contain Option<'a>	abstract-opaque-overtag-jul2026/00_het_list_fn_fold.gx
-reject	N: type mismatch Number does not contain Option<'a>	abstract-opaque-overtag-jul2026/01_het_list_nested_list.gx
+reject	N: type mismatch Number does not contain null	abstract-opaque-overtag-jul2026/00_het_list_fn_fold.gx
+reject	N: type mismatch Number does not contain null	abstract-opaque-overtag-jul2026/01_het_list_nested_list.gx
 trace	abstract-ord-mixed-types-sep2026/00_map_key_union.gx
 reject	N: undefined type S at line: N, column: N in module /test	annotation-names-sep2026/00_undefined_name_in_a_callback_let.gx
 trace	any-return-narrowing-aug2026/01_any_arm_scalar_marshal.gx
@@ -684,7 +684,7 @@ trace	soak-jul2026/35_per_slot_lift_aliasing.gx
 trace	soak-jul2026/36_slot_prime_cached_replay.gx
 reject	N: type mismatch iN does not contain { b: fN, y: iN }	soak-jul2026/37_nested_select_rtype_orphan.gx
 trace	soak-jul2026/38_queuefn_clone_ftyp_lost.gx
-reject	N: type mismatch Number does not contain Option<'a>	soak-jul2026/39_nullable_callback_return.gx
+reject	N: type mismatch Number does not contain null	soak-jul2026/39_nullable_callback_return.gx
 reject	N: type mismatch iN does not contain fN	soak-jul2026/40_heterogeneous_callback_return.gx
 trace	soak-nov24e-nov2026/00_select_routed_in_the_last_round.gx
 trace	soak-nov24e-nov2026/01_omitted_default_holding_a_seq.gx

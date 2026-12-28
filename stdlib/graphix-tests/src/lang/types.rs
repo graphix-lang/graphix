@@ -7817,7 +7817,7 @@ const BARE_CYCLE_THROUGH_A_TYPEDEF_PARAMETER: &str = r#"
 run!(
     bare_cycle_through_a_typedef_parameter,
     BARE_CYCLE_THROUGH_A_TYPEDEF_PARAMETER,
-    refused("type mismatch i64 does not contain Opt<'a>");
+    refused("type mismatch i64 does not contain null");
     FuseExpect::None
 );
 
@@ -20607,7 +20607,7 @@ run!(
     let p = f(x, y);
     p + p
 }"#,
-    refused("cannot compute with Pair<i64, f64>");
+    refused("a value here is used as f64 and as i64, and no value is both");
     FuseExpect::None
 );
 

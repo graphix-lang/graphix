@@ -852,7 +852,8 @@ fn open_union(env: &Env, t: &Type) -> Result<Option<TypSlice<Type>>> {
         }
         _ => return Ok(None),
     };
-    Ok(ms.iter().any(|m| open(&shallow(m)).is_some()).then_some(ms))
+    let flows = |m: &Type| open(&shallow(m)).is_some_and(|v| !reads_type(v));
+    Ok(ms.iter().any(flows).then_some(ms))
 }
 
 /// Join multiple settled flow types, collapsing structurally identical members.

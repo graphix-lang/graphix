@@ -1124,7 +1124,7 @@ const OPERAND_REFUSES_NULLABLE_ELEMENT: &str = r#"
 run!(
     operand_refuses_nullable_element,
     OPERAND_REFUSES_NULLABLE_ELEMENT,
-    refused("type mismatch Number does not contain Option<'a>");
+    refused("type mismatch Number does not contain null");
     FuseExpect::None
 );
 
