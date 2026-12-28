@@ -332,6 +332,46 @@ run!(
     prints("[[i64:1, i64:1, null], [i64:2, i64:3, null], i64:2]")
 );
 
+// A union with an open member says of a read beside nothing else that it is not
+// known, never that it is the member that is.
+run!(
+    typed_read_asked_as_an_open_option_is_refused,
+    r#"opt::is_some(json::read(r"[1, null]")$)"#,
+    refused("the type [null, _] must be fully known here");
+    FuseExpect::None
+);
+
+run!(
+    typed_read_asked_as_an_open_variant_is_refused,
+    r#"{
+        let f = |x: [`A('a), `B]| select x { `B => 0, `A(a) => 1 };
+        f(str::parse("`A(2)")$)
+    }"#,
+    refused("the type [`A(_), `B] must be fully known here");
+    FuseExpect::None
+);
+
+// A read's type goes to the one member of a parameter's union that has room for
+// it before that member is fixed without it: as a read annotated in place does.
+run!(
+    typed_read_goes_to_the_open_member_of_a_union,
+    r#"{
+        let either = |x: ['a, 'b], y: 'a| -> ['a, 'b] x;
+        let boxed = |x: ['a, Array<'b>], y: 'a| -> ['a, Array<'b>] x;
+        let v = json::read("1")$;
+        let r: Any = either(v, null);
+        let s: string = v;
+        let x = str::parse("3")$;
+        let t: Any = either(x, 1);
+        let u: [f64, null] = x;
+        let y = json::read(r"[4]")$;
+        let z: Any = boxed(y, 1);
+        let q: Array<f64> = y;
+        (r, s, t, u, z, q)
+    }"#,
+    prints(r#"["1", "1", f64:3., f64:3., [f64:4.], [f64:4.]]"#)
+);
+
 // What a direct call refuses of the annotation, a call through a wrapper does.
 run!(
     typed_read_through_wrapper_refuses_an_untagged_annotation,

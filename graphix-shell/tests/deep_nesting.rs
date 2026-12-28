@@ -593,6 +593,30 @@ fn program(shape: &str, d: usize) -> String {
             s.push_str(&format!("let x = cast<A{d}>(`Z)$;\nx == x"));
             s
         }
+        // What is asked of the read is asked through every call of the chain.
+        "readchain" => {
+            let mut s = String::from(
+                "let w = |x, y| opt::or_default(x, y);\nlet x0 = str::parse(\"1\")$;\n",
+            );
+            for i in 1..=d {
+                s.push_str(&format!("let x{i} = w(x{}, 1);\n", i - 1));
+            }
+            s.push_str(&format!("let r: i64 = x{d};\nr == r"));
+            s
+        }
+        // The same, by two ways through each call, the last feeding the first.
+        "readloop" => {
+            let mut s = String::from(
+                "let two = |x: ['a, null], y: ['b, null]| -> ['a, 'b] select x {\n\
+                 null as _ => opt::or_default(y, never()), v => v };\n\
+                 let mut x0 = str::parse(\"1\")$;\n",
+            );
+            for i in 1..=d {
+                s.push_str(&format!("let x{i} = two(x{}, x{});\n", i - 1, i - 1));
+            }
+            s.push_str(&format!("x0 <- x{d};\nlet r: i64 = x{d};\nr == r"));
+            s
+        }
         _ => panic!("unknown shape {shape}"),
     }
 }
@@ -1053,6 +1077,22 @@ fn a_chain_of_waiting_bounds_settles_in_linear_time() {
     for shape in ["chainboundswaiting", "chainboundswaitingnever"] {
         checks_within(&program(shape, CHAIN_DEPTH), 6 * BILLION)
     }
+}
+
+/// A read asked its type through a chain of calls is asked on heap segments, on
+/// the worker's own stack as in a run.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_read_through_a_chain_of_calls_checks_in_linear_time() {
+    checks_within(&program("readchain", 3 * CHAIN_DEPTH), 40 * BILLION)
+}
+
+/// A read asked its type by two ways through each call of a chain, the last
+/// feeding the first, asks each call once and not once a way.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_read_through_a_loop_of_calls_checks_at_once() {
+    checks_within(&program("readloop", 40), 6 * BILLION)
 }
 
 /// An interface `val` carrying a chain of bounds matches its

@@ -1445,37 +1445,6 @@ impl Solving {
                 c.above.set(declared, upper);
                 let k = c.solving.get_or_insert_default();
                 k.copied = true;
-                // XCR claude for claude: [bug/high] The wrong read of (rev1227-19) is
-                // still there one wrapper away. `let w = |x, y| opt::or_default(x, y);
-                // let r: Array<[i64, null]> = w(json::read(r"[1, null]")$, [1])` fails
-                // at run time, "can't cast null to i64", where the direct call gives
-                // [1, null]. This marks a copied cell as a formal only when the
-                // scheme's own cell had no lower bound and no feeder; in a wrapper the
-                // inner variable is fed by the wrapper's parameters, so the sibling's
-                // type is taken for a demand. Mark it also when only the scheme's own
-                // parameters fed it, here and in the other place that sets it. Every
-                // build so far has this. probe:
-                // design/review-2026-12-26/repro/rev1228-39-wrapped-read-sibling.gx
-                // (rev1228-39)
-                // 2026-12-28 claude: What is asked of a read through a generic
-                // function is now walked through every cell an instance copied
-                // (Known::copied), not only through those whose scheme cell was empty:
-                // the copied_formal mark and both places that set it are deleted.
-                // Three neighbours fixed in Solving::upper_demand: a demand only the
-                // argument beside the read decides is asked only where nothing else is
-                // (a read used in the call and in an annotated place failed the same
-                // way); a cell passed while open and decided by the walk asks its type
-                // too (a read asked for as 'a and ['a, null] got the wider one, and
-                // its instance panicked the build); and the union put together from a
-                // substituted demand is flat. Tests that fail without the fix:
-                // lang::cr_bounds_fix::{typed_read_through_wrappers_uses_result_annotation,
-                // typed_read_asked_through_nested_options,
-                // typed_read_asked_twice_by_one_variable,
-                // typed_read_asked_by_a_place_and_beside_an_argument,
-                // typed_read_of_a_record_asks_each_variable,
-                // typed_read_asked_as_a_union_and_as_an_array_is_the_member,
-                // typed_read_through_wrapper_refuses_an_untagged_annotation}, and
-                // the refused line of w in design/tvar_constraints.md.
                 k.feeders = feeds;
                 k.from = sent_from;
                 k.made = slot.made;

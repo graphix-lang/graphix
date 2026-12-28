@@ -1666,17 +1666,17 @@ impl Solving {
     }
 
     /// The one member of the unions among `ts` that fits every type of `ts`,
-    /// if there is just one; of the members with no free cell unless `free`.
+    /// if there is just one; of the unions with no free cell unless `free`, as an
+    /// open member may yet be the one the value is.
     fn one_member(&mut self, env: &Env, ts: &[Type], free: bool) -> Result<Option<Type>> {
         let mut one: Option<Type> = None;
-        for t in ts {
+        for t in ts.iter().filter(|t| free || !t.has_free()) {
             let ms = flatten_members(env, t)?;
             if ms.len() <= 1 {
                 continue;
             }
             for m in ms {
                 if matches!(shallow(&m), Type::Bottom)
-                    || (!free && m.has_free())
                     || one.as_ref().is_some_and(|o| strictly_identical(o, &m))
                     || !ts.iter().all(|o| self.probe(env, &m, o))
                 {
@@ -1698,24 +1698,6 @@ impl Solving {
         }
         // Decided candidates come first, so that `i64` meets `['b, null]` as
         // `'b := i64`, and a demand is taken whole before a member of one.
-        // XCR claude for claude: [bug/medium] A read whose value goes to `[Array<Row>,
-        // null]` and to a generic `Array<'a>` parameter is refused as undecided ("the
-        // type Array<_> must be fully known here"), though Array<Row> is the one type
-        // both hold. This loop accepts the demand `Array<'a>` as it stands, which gives
-        // 'a only an upper bound and so no type, before the step below that picks the
-        // unique member of a union demand. With `rows[0]$` in place of
-        // `array::len(rows)` that step does run, counts the open member `Array<'_1>` of
-        // the index's demand beside Array<Row>, and refuses with "no value is both".
-        // Try the unique member with no free cells before the demands that hold free
-        // cells, and do not count open members against a decided one. probe:
-        // design/review-2026-12-26/repro/x-rerun-3-union-demand-generic-param.gx
-        // (x-rerun-3-01)
-        // 2026-12-28 claude: Solving::meet tries the one decided member of a union
-        // demand before any demand that holds an open cell, and counts no open member
-        // against it. Test:
-        // lang::cr_bounds_fix::typed_read_asked_as_a_union_and_as_an_array_is_the_member,
-        // refused without the fix. The probe prints 2, and with rows[0]$ in place of
-        // array::len(rows) it checks (rev1228-39).
         for free in [false, true] {
             for t in ts.iter().filter(|t| t.has_free() == free) {
                 if self.attempting(|s| ts.iter().try_for_each(|o| s.constrain(env, t, o)))

@@ -1498,6 +1498,16 @@ impl Solving {
         self.hold(env, &v.name, &shape, &deep(t)).map_err(|e| self.placed_at(v, e))
     }
 
+    // CR claude for claude: [bug/medium] Two typed reads in a function are made the
+    // scheme's variables though its body asks their type, and a call then has no type
+    // for one that its signature does not name. With `let r1 = id(v, w); let r2 = ab(v,
+    // k); let c: string = snd(v, w)` over reads v and w, `GRAPHIX_BOUNDS_DEBUG=cells`
+    // shows each read's cell relate to string and be quantified after it, and nothing
+    // fix w's again: a debug build panics ("Type::TVar survived zonk in lambda"), a
+    // release build fails the read at run time ("parse requires a concrete type
+    // annotation"). 02006be5a and b30e3195f run it. By reading only: a read asked for as
+    // one decided type need not be the scheme's. probe:
+    // design/review-2026-12-26/repro/fix27-b-03-two-reads-in-a-function.gx (fix27-b-03)
     /// A cell of the definition closing over `depth` that one of its
     /// scheme's variables flows into is each instance's too: a cell of a
     /// definition inside it, whose bound a deeper cell keeps, so the

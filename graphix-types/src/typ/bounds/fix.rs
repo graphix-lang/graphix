@@ -46,6 +46,22 @@ fn fed_by(
         })
 }
 
+/// One walk of [`Solving::upper_demand`].
+#[derive(Default)]
+struct Asking {
+    /// The cells being asked, each for the one before it.
+    cells: SmallVec<[usize; 4]>,
+    /// What each cell answered, by whether an argument beside it was asked too: a
+    /// cell is asked once a walk, as the ways to one double at each call.
+    answers: LPooled<AHashMap<(usize, bool), Option<Type>>>,
+}
+
+impl Asking {
+    fn holds(&self, v: &TVar) -> bool {
+        self.cells.contains(&v.cell_addr())
+    }
+}
+
 fn unknown_operand() -> anyhow::Error {
     anyhow!("the type of the operand of ? or $ is not known here: annotate it")
 }
@@ -2321,7 +2337,13 @@ impl Solving {
             Ok(any)
         };
         fixed |= fix_pass(self, constraining_flowing)?;
+        let choices = self.held.len();
         fixed |= fix_pass(self, reads_type_empty)?;
+        // a type made here that a union's open members wait for goes to one of them
+        // before any is fixed without it
+        if self.held.len() > choices {
+            return Ok(true);
+        }
         fixed |= fix_pass(self, rest_flowing)?;
         fixed |= fix_pass(self, rest_empty)?;
         if force {
@@ -2542,6 +2564,14 @@ impl Solving {
             }
         }
         again.iter().try_for_each(|w| self.fix_mode(env, w, shallow_handles))?;
+        // CR claude for claude: [bug/medium] A read that starts a loop is refused as an
+        // infinite type where a call in the loop holds a narrower value beside it: `let
+        // mut m = v; m <- fst(m, 1); let q: [i64, null] = m` over a read v, where
+        // annotating v with [i64, null] passes. The call's variable is fixed at what
+        // the argument gives while the read is still being fixed, and this then finds
+        // the two apart. `opt::or_default(v, m)` written back to m does the same. New
+        // since b30e3195f for `fst`; every build so far for `or_default`. probe:
+        // design/review-2026-12-26/repro/fix27-b-04-read-into-a-loop.gx (fix27-b-04)
         if self.fixing.is_empty() {
             let prev = std::mem::replace(&mut self.check_defaulted_labels, false);
             let res = std::mem::take(&mut self.cycles).into_iter().try_for_each(
@@ -3078,17 +3108,20 @@ impl Solving {
         v: &TVar,
         explicit_only: bool,
         mut ask_beside: bool,
-        visiting: &mut SmallVec<[usize; 4]>,
+        asking: &mut Asking,
         mut substituted_uppers: Option<&mut SmallVec<[Type; 2]>>,
     ) -> Result<Option<Type>> {
         let addr = v.cell_addr();
-        if explicit_only && (visiting.contains(&addr) || self.fixing.contains(&addr)) {
-            return Ok(None);
+        let asked = (addr, ask_beside);
+        if explicit_only {
+            if asking.holds(v) || self.fixing.contains(&addr) {
+                return Ok(None);
+            }
+            if let Some(t) = asking.answers.get(&asked) {
+                return Ok(t.clone());
+            }
         }
-        let pushed = !visiting.contains(&addr);
-        if pushed {
-            visiting.push(addr);
-        }
+        asking.cells.push(addr);
         let res = (|| -> Result<Option<Type>> {
             let says = |env: &Env, u: &Type| {
                 !matches!(
@@ -3160,7 +3193,7 @@ impl Solving {
                 let held = matches!(&u, Type::TVar(_));
                 let u = if held {
                     for w in open_cells(&u) {
-                        if !visiting.contains(&w.cell_addr()) {
+                        if !asking.holds(&w) {
                             self.fix(env, &w)?
                         }
                     }
@@ -3176,13 +3209,14 @@ impl Solving {
                             && !quantified(&w)
                             && !neg.iter().any(|n| n.same_cell(&w))
                         {
-                            match self
-                                .upper_demand(env, &w, true, ask_beside, visiting, None)?
-                            {
+                            let asked = ensure_sufficient(|| {
+                                self.upper_demand(env, &w, true, ask_beside, asking, None)
+                            })?;
+                            match asked {
                                 Some(d) => repl.push((w.cell_addr(), d)),
                                 None => {
-                                    unasked |= !visiting.contains(&w.cell_addr())
-                                        && !self.singleton_above(&w)
+                                    unasked |=
+                                        !asking.holds(&w) && !self.singleton_above(&w)
                                 }
                             }
                         }
@@ -3205,8 +3239,8 @@ impl Solving {
                         .normalize()
                     };
                     for w in open_cells(&resolved) {
-                        if !visiting.contains(&w.cell_addr())
-                            && (decided_in(Some(env), &w) || reads_type(&w))
+                        if (decided_in(Some(env), &w) || reads_type(&w))
+                            && !asking.holds(&w)
                         {
                             self.fix(env, &w)?
                         }
@@ -3404,8 +3438,9 @@ impl Solving {
             };
             Ok(Some(t))
         })();
-        if pushed {
-            visiting.pop();
+        asking.cells.pop();
+        if explicit_only && let Ok(t) = &res {
+            asking.answers.insert(asked, t.clone());
         }
         res
     }
@@ -3514,7 +3549,7 @@ impl Solving {
                         v,
                         false,
                         false,
-                        &mut SmallVec::new(),
+                        &mut Asking::default(),
                         Some(substituted_uppers),
                     )?
                     .unwrap_or(Type::Bottom);

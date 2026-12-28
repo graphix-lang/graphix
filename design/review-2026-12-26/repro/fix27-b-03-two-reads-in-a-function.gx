@@ -1,0 +1,21 @@
+// Two reads in a function, whose type its own body asks (`c: string`), are left to its
+// instances with no type: the build panics, and a release build fails at run time.
+// run: graphix --no-cache fix27-b-03-two-reads-in-a-function.gx
+// expected: r ("3", "3", "1.5"), as b30e3195f and 02006be5a print
+// observed on 1c39084dd and fix27-b: a debug build, "the check panicked: BUG: Type::TVar
+//   survived zonk in lambda .. DefTable::types"; a release build prints nothing and logs
+//   ParseError("parse requires a concrete type annotation")
+let snd = |x: 'a, y: 'a| -> 'a y;
+let ab = |x: ['a, 'b], y: 'a| -> ['a, 'b] x;
+let id = |x: 'a, y: 'b| -> 'a x;
+let g = |k| {
+    let v = str::parse("3")$;
+    let w = str::parse("1.5")$;
+    let r1 = id(v, w);
+    let r2 = ab(v, k);
+    let c: string = snd(v, w);
+    (r1, r2, c)
+};
+let r = g(1.5);
+println("r [r]");
+sys::exit(sys::time::after_idle(duration:300.ms, 0))

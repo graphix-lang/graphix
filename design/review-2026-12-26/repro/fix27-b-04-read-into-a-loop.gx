@@ -1,0 +1,13 @@
+// A read that starts a loop is refused where the loop's calls hold a narrower value
+// beside it, though one type fits every use.
+// run: graphix --check fix27-b-04-read-into-a-loop.gx
+// expected: accepted, everything [i64, null], as with `let v: [i64, null] = ..`
+// observed: "infinite type: a value here would hold a value of its own type", then
+//   "type mismatch i64 does not contain [i64, null]"; on b30e3195f accepted
+let fst = |x: 'a, y: 'a| -> 'a x;
+let v = str::parse("2")$;
+let mut m = v;
+m <- fst(m, 1);
+let q: [i64, null] = m;
+println("q [q]");
+sys::exit(sys::time::after_idle(duration:300.ms, 0))
