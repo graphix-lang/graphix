@@ -72,7 +72,8 @@ Dead arms are judged once, at the end, over everything that was routed (`dead_ar
 - A variable of a function's type that no call can widen holds what flows into it, so
   returning it hides no dead arm. A parameter, a writable reference, or a function
   that writes it widens it (`ClosedVars`). A name a waiting select has yet to bind is
-  widened too.
+  widened too, and so is what that select's scrutinee lets an arm write: the referent
+  of a `&mut` in it, and what a function in it writes from its arguments.
 - In a definition's own check an arm that looks into a part nothing has decided may be
   reached by an instance, and an instance's arm that nothing reaches is no dead arm:
   another instance may reach it.
@@ -85,6 +86,7 @@ ok |x| select x { [1, ..] => 0, [a, 2, ..] => a, _ => 1 }
 no "pattern `M will never match" let f = |x| { let mut s = `J; s <- x ~ `K; (s, select s { `J => 1, `M => 2, _ => 3 }) }; f(1)
 ok let f = |x| { let mut s = `J; s <- x ~ `K; (&mut s, select s { `J => 1, `M => 2, _ => 3 }) }; f(1)
 ok let f = |x| { let mut s = `J; (|v| s <- v, select s { `J => 1, `M => 2, _ => 3 }) }; f(1).0(`M)
+ok let f = |x| { let mut s = `J; s <- x ~ `K; let a = select s { `J => 1, `M => 2, _ => 3 }; select (x, &mut s) { (1, r) => *r <- x ~ `M, _ => never() }; (s, a) }; f(1)
 no "pattern (`M, _) will never match" |x, b: bool| select (select b { true => (`K, x), false => (`L, 0) }) { (`K, _) => 1, (`L, 0) => 2, (`M, _) => 4, _ => 3 }
 ```
 

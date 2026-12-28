@@ -744,6 +744,34 @@ run!(
     FuseExpect::Jit
 );
 
+// Nor does a write an arm makes through a name the select is yet to bind.
+run!(
+    returned_scrutinee_written_by_a_waiting_select_is_live,
+    r#"{
+  let by_ref = |ev| {
+    let mut st = `Menu;
+    st <- ev ~ `Edit;
+    let view = select st { `Menu => 1, `Edti => 2, _ => 3 };
+    select (ev, &mut st) { (`Go, r) => *r <- ev ~ `Edti, _ => never() };
+    (st, view)
+  };
+  let by_call = |ev| {
+    let mut st = `Menu;
+    st <- ev ~ `Edit;
+    let view = select st { `Menu => 1, `Edti => 2, _ => 3 };
+    select (ev, |v| st <- v) { (`Go, f) => f(ev ~ `Edti), _ => never() };
+    (st, view)
+  };
+  let a = by_ref(`Go);
+  let b = by_call(`Go);
+  (array::group(a, |n, _| n == 3), array::group(b, |n, _| n == 3))
+}"#,
+    prints(
+        r#"[[["Menu", i64:1], ["Edit", i64:3], ["Edti", i64:2]], [["Menu", i64:1], ["Edit", i64:3], ["Edti", i64:2]]]"#
+    );
+    FuseExpect::Jit
+);
+
 // A refutable element or a guard leaves the later arm live.
 run!(
     unannotated_slice_ladder_live,

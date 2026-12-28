@@ -1,0 +1,18 @@
+// A write through a reference a callback handed back is lost to the type of
+// its target
+// Command: graphix --no-cache --no-fusion fix27-g-mut-ref-through-callback.gx
+// Expected: (`Menu, 1), (`Edit, 3), (`Edti, 2)
+// Observed: "select st { .. }: no arm matches .. \"Edti\"]: a coverage hole in
+//   the check" and (`Edti, 3). `--check` refuses the arm `Edti instead, as one
+//   nothing reaches. 02006be5a answers as expected. `array::find_map` in place
+//   of `opt::map` fails on every build, 02006be5a included.
+let comp = |ev| {
+  let mut st = `Menu;
+  st <- ev ~ `Edit;
+  let view = select st { `Menu => 1, `Edti => 2, _ => 3 };
+  let r = opt::map(1, |x| &mut st)$;
+  *r <- ev ~ `Edti;
+  (st, view)
+};
+dbg(comp(1));
+sys::exit(sys::time::after_idle(duration:100.ms, 0))

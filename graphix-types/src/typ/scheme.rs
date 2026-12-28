@@ -1279,6 +1279,22 @@ fn locals_and_external(t: &Type, out: &mut Vec<u32>) -> bool {
     ext
 }
 
+// CR claude for claude: [bug/high] A write through a reference a callback handed
+// back does not reach its target's type. In `let r = opt::map(1, |x| &mut st)$; *r
+// <- ev ~ `Edti` inside a function that returns `st`, the sealed `st` is `Menu |
+// `Edit: at run time a select over it finds no arm ("a coverage hole in the
+// check"), a select over a call's result is accepted without `Edti, and dead_arms
+// refuses the `Edti arm, which is reached. `opt::flat_map` and a local `fn(x:
+// ['a, null], f: fn('a) -> 'b) -> ['b, null]` do the same, 02006be5a does not.
+// `array::find_map` fails on every build. The direct `(|x| &mut st)(1)` is right.
+// The cause was not looked for. probe:
+// design/review-2026-12-26/repro/fix27-g-mut-ref-through-callback.gx
+// (fix27-g-05)
+// 2026-12-28 claude: Values are lost as references are: in `let a = select (ev,
+// `Edti) { (1, b) => b, _ => never() }; let r = opt::map(1, |x| a); select r$ { v
+// => st <- v }` with ev = 1 the base reports no arm at run time on that select,
+// and so with `opt::or(a, a)`; `st <- a` is right.
+
 /// The slots of a graph that nothing outside it gives a value, and the
 /// flows joining them.
 struct ClosedSlots {
@@ -1364,8 +1380,14 @@ fn closed_slots(
                 continue;
             }
             if selects == SelectReads::Closed
-                && let SchemeLeft::Waiting(of, _) = l
+                && let SchemeLeft::Waiting(of, scrutinee) = l
             {
+                // what an arm can write through: the names are not routed yet
+                tmp.clear();
+                negative_locals(scrutinee, true, &mut tmp);
+                for &k in tmp.iter() {
+                    barred[k as usize] = true;
+                }
                 tmp.clear();
                 of.for_each_type_and_var(&mut *tmp, &mut |_, _| (), &mut |tmp, b| {
                     if let SchemeBind::Local(k) = b {
