@@ -90,7 +90,10 @@ bare inside the block, so one method may call another: a bare name there
 is the trait's method, dispatched on its argument as anywhere else, in
 whichever order the block writes the two. A method only the runtime
 calls (`Cast`'s two, `Eq::hash`) is not called by a sibling either; put
-what they share in a function outside the `impl`.
+what they share in a function outside the `impl`. In a default body and
+in a generic impl such a call is not settled until the method is used, so
+a method required `#[pure]` or `#[sync]` there calls only trait methods
+whose `val` requires it too.
 
 Inside an `impl`, the type `self` is the target wherever the block
 writes a type: a method's own annotations, its `let`'s, and any lambda,

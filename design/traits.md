@@ -377,7 +377,10 @@ conservative facts; a new call instance or a reloaded definition is
 judged afresh. Parametric impls do not synthesize prototype call sites
 (`Impl::build_prototypes`), so a generic core-trait impl's unresolved
 trait calls are judged conservatively by the effect analysis and refuse
-impure trait methods. `#[pure]` allows diagnostic
+impure trait methods. So in a generic impl or a default body a method
+required `#[pure]`/`#[sync]` calls only trait methods, siblings included,
+whose declaration requires it
+(`lang::traits::generic_impl_sync_method_*`). `#[pure]` allows diagnostic
 output (`IoCall::diagnostic`, `dbg`; `LambdaFacts::world` is Io
 without it) and warns of it once per definition, and refuses capturing a
 `let mut` binding (written or not) directly or through a callee

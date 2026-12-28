@@ -2870,6 +2870,37 @@ run!(
     refused("hash is called by hashing, never by a program: move what a program")
 );
 
+// A sibling call is a dispatch: a generic impl's method the trait requires
+// #[sync] of calls a sibling only if the trait requires it of that one too,
+// written above it or below.
+run!(
+    generic_impl_sync_method_needs_the_requirement_of_its_sibling,
+    r#"{
+    trait T { val size: fn(self) -> i64; #[sync] val twice: fn(self) -> i64 };
+    impl<'a> T for Array<'a> {
+        let size = |s| array::len(s);
+        let twice = |s| size(s) * 2
+    };
+    T::twice([1, 2])
+}"#,
+    refused("method twice of trait T requires #[sync]");
+    FuseExpect::None;
+    build_only
+);
+
+run!(
+    generic_impl_sync_method_calls_a_required_sync_sibling,
+    r#"{
+    trait T { #[sync] val size: fn(self) -> i64; #[sync] val twice: fn(self) -> i64 };
+    impl<'a> T for Array<'a> {
+        let size = |s| array::len(s);
+        let twice = |s| size(s) * 2
+    };
+    T::twice([1, 2])
+}"#,
+    prints("i64:4")
+);
+
 // An implementation is the declared signature: a union of primitives is no
 // target, an impl in a function body would register per call, and a method
 // may not need a bound the trait does not declare.
