@@ -2884,8 +2884,7 @@ run!(
     T::twice([1, 2])
 }"#,
     refused("method twice of trait T requires #[sync]");
-    FuseExpect::None;
-    build_only
+    FuseExpect::None
 );
 
 run!(

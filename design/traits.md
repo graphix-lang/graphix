@@ -384,8 +384,10 @@ decided (`OpenUses`: a trait's method by its receiver, an `==` or a
 builtin's equality by what it compares), and its callees' and callbacks'
 at the types they are used at; the types settle with the definition, and
 `analysis::settled_facts` then finds each receiver's implementation. One
-still open (a method called on the impl's own `'a`) has what the trait
-declares of the method, so the called trait must require `#[pure]` too.
+still open (a method called on the impl's own `'a`, or a sibling on its
+`Array<'a>`) has what the trait declares of the method, so the called trait
+must require `#[pure]` or `#[sync]` too
+(`lang::traits::generic_impl_sync_method_*`).
 A function the check cannot trace (held in a structure, the method's own
 `self` included, or returned by a call) is judged async. A label's default
 counts where a call leaves the label out, a recursion's own calls included,
