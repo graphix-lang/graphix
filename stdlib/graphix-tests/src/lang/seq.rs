@@ -2462,3 +2462,29 @@ run!(
     prints(r#""[(1, 12), (200, 32), (300, 52)] [((1, 200), 32), ((300, 0), 52)] [(1, 12), (100, 25), (200, 45)]""#);
     FuseExpect::Jit
 );
+
+// A nested select's unread fire is gone in the next run once an arm around it
+// took it, and stays owed where nobody did, also when the seq slept through a
+// newer one.
+run!(
+    a_nested_selects_unread_event_is_owed_until_taken,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 90 => n + 1, _ => never() };
+    let go = select step { 3 => 1, 23 => 2, 43 => 3, 63 => 4, _ => never() };
+    let mut m = 0; m <- select step { 14 => 1, 20 => 0, _ => never() };
+    let mut on_ = true; on_ <- select step { 12 => false, 20 => true, _ => never() };
+    let mut fin = 0; fin <- select step { 8 => 1, _ => never() };
+    let mut ev = never();
+    ev <- select step { 10 => 100, 30 => 200, 50 => 300, 70 => 400, _ => never() };
+    let mut ew = never();
+    ew <- select step { 5 => 100, 15 => 200, 50 => 300, 70 => 400, _ => never() };
+    let taken = seq go { let r = select live(m) { 0 => select go { 1 => never(), _ => live(once(ev)) }, _ => live(once(ev)) }; r };
+    let owed = select on_ { false => never(), true => seq go { let r = select go { 1 => 0, _ => 1 }; until live(fin) == 1; let q = select go { 1 => 0, _ => live(once(ew)) }; q } };
+    let mut a0 = []; a0 <- taken ~ array::push(a0, (taken, step));
+    let mut a1 = []; a1 <- owed ~ array::push(a1, (owed, step));
+    select step { 89 => "[a0] [a1]", _ => never() }
+}"#,
+    prints(r#""[(100, 16), (200, 32), (300, 52), (400, 72)] [(0, 10), (0, 21), (200, 25), (300, 52), (400, 72)]""#);
+    FuseExpect::Jit
+);

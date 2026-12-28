@@ -16,7 +16,7 @@ use nohash::{IntMap, IntSet};
 use parking_lot::Mutex;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
-use std::{cell::Cell, mem};
+use std::{cell::Cell, iter::successors, mem};
 use triomphe::Arc;
 
 thread_local! {
@@ -69,6 +69,8 @@ enum CatchUpKind {
         /// The pending fires this evaluation was owed: it read them, so it
         /// consumes their bits when it ends.
         taken: Mutex<IntSet<BindId>>,
+        /// [`TrackedFires::last_read`].
+        last_read: Arc<IntMap<BindId, u64>>,
     },
     /// A call issued as a fresh frame ([`FreshFrame`]): every input that
     /// stands is owed, unless a select inside it tracks the input.
@@ -106,7 +108,7 @@ impl CatchUp {
         while let Some(s) = scope {
             match &s.kind {
                 CatchUpKind::Body => (),
-                CatchUpKind::Tracker { tracked, pending, entry_owed, taken } => {
+                CatchUpKind::Tracker { tracked, pending, entry_owed, taken, .. } => {
                     if tracked.contains(id) {
                         let owed = pending.contains(id)
                             || entry_owed.as_ref().is_some_and(|e| e.contains(id));
@@ -121,6 +123,17 @@ impl CatchUp {
             scope = s.outer.as_deref();
         }
         true
+    }
+
+    /// Whether an evaluation under a tracker around this one read a fire
+    /// of `id` after `cycle`.
+    fn read_after(&self, id: &BindId, cycle: u64) -> bool {
+        successors(Some(self), |s| s.outer.as_deref()).any(|s| match &s.kind {
+            CatchUpKind::Tracker { last_read, .. } => {
+                last_read.get(id).is_some_and(|at| *at > cycle)
+            }
+            CatchUpKind::Fresh | CatchUpKind::Body => false,
+        })
     }
 }
 
@@ -338,6 +351,9 @@ pub(crate) struct TrackedFires {
     /// The cycle each `pending` entry last genuinely fired (excluding quiet
     /// `Tag::MOVED` stands that advance `store_get`'s `Stamp` without firing).
     fired_at: IntMap<BindId, u64>,
+    /// The last cycle an evaluation read a fire of an input in, for the
+    /// step's selects inside to know it from one nobody read.
+    last_read: Arc<IntMap<BindId, u64>>,
     /// Inputs read by `await(e)` steps in a `SeqMachine`.
     awaited: IntSet<BindId>,
     /// Consumer indices that hold an `await(e)` step.
@@ -594,6 +610,13 @@ impl TrackedFires {
                 }
             }
         }
+        if self.last_read.keys().any(|id| aliases.var(*id) != *id) {
+            let last_read = Arc::make_mut(&mut self.last_read);
+            for (id, c) in mem::take(last_read) {
+                let at = last_read.entry(aliases.var(id)).or_default();
+                *at = c.max(*at);
+            }
+        }
         if self.pending.iter().any(|id| aliases.var(*id) != *id) {
             let pending = Arc::make_mut(&mut self.pending);
             remap_set(pending);
@@ -637,6 +660,7 @@ impl TrackedFires {
             all: Inputs::default(),
             pending: Arc::default(),
             fired_at: IntMap::default(),
+            last_read: Arc::default(),
             awaited: IntSet::default(),
             await_consumers: ArmMask::default(),
             awaited_values: IntMap::default(),
@@ -714,21 +738,17 @@ impl TrackedFires {
     // an_event_taken_as_a_select_slept_is_not_its_next_runs} fail in all four modes
     // without it.
     /// The select is reborn for a new run of its step: every consumer is
-    /// owed the run's entry, and the `live` fires no consumer has read. An
-    /// input that fired again while the select slept is the tracker's
-    /// around it to deliver.
+    /// owed the run's entry, and the `live` fires no consumer has read,
+    /// nor another arm or step around the select since.
     pub(crate) fn reborn(&mut self, ctx: &ExecCtx<'_>) {
         self.sync_aliases(ctx.rt.var_aliases());
         let Self { step_select: Some(ss), pending, fired_at, .. } = self else { return };
-        let missed = |id: &BindId| {
-            fired_at.get(id).is_some_and(|seen| {
-                ctx.rt.store_get(id).is_some_and(|(tv, stamp)| {
-                    !tv.tag().moved() && stamp.delivered_after(*seen)
-                })
-            })
+        let taken = |id: &BindId| {
+            let around = ctx.catch_up.as_deref().zip(fired_at.get(id));
+            around.is_some_and(|(scope, fired)| scope.read_after(id, *fired))
         };
-        if pending.iter().any(missed) {
-            Arc::make_mut(pending).retain(|id| !missed(id));
+        if pending.iter().any(taken) {
+            Arc::make_mut(pending).retain(|id| !taken(id));
             fired_at.retain(|id, _| pending.contains(id));
         }
         ss.entry_fired.clear();
@@ -740,8 +760,9 @@ impl TrackedFires {
         }
     }
 
-    /// Consumer `i` read the fire of `id` it was owed.
-    fn spend(&mut self, i: usize, id: &BindId) {
+    /// Consumer `i` read, in `cycle`, the fire of `id` it was owed.
+    fn spend(&mut self, cycle: u64, i: usize, id: &BindId) {
+        let mut owed = false;
         if let Some(ss) = &mut self.step_select {
             if ss.entry_ids.contains(id) {
                 ss.entry_spent[i].insert(*id);
@@ -749,12 +770,17 @@ impl TrackedFires {
             }
             if ss.live_pending[i].contains(id) {
                 Arc::make_mut(&mut ss.live_pending[i]).remove(id);
+                owed = true;
             }
         }
         if self.pending.contains(id) {
             Arc::make_mut(&mut self.pending).remove(id);
             self.fired_at.remove(id);
             self.awaited_values.remove(id);
+            owed = true;
+        }
+        if owed {
+            Arc::make_mut(&mut self.last_read).insert(*id, cycle);
         }
     }
 
@@ -820,7 +846,7 @@ impl TrackedFires {
                     .store_get(id)
                     .is_some_and(|(_, stamp)| stamp.delivered_since(woke))
             {
-                self.spend(i, id);
+                self.spend(ctx.rt.cycle(), i, id);
             }
         }
         let Self {
@@ -828,6 +854,7 @@ impl TrackedFires {
             all,
             pending,
             fired_at,
+            last_read,
             awaited_values,
             step_select,
             carried,
@@ -841,6 +868,7 @@ impl TrackedFires {
                     all,
                     pending,
                     fired_at,
+                    last_read,
                     awaited_values,
                     carried,
                     step_select.as_mut(),
@@ -856,6 +884,7 @@ impl TrackedFires {
         all: &mut Inputs,
         pending: &mut Arc<IntSet<BindId>>,
         fired_at: &mut IntMap<BindId, u64>,
+        last_read: &mut Arc<IntMap<BindId, u64>>,
         awaited_values: &mut IntMap<BindId, Value>,
         carried: &mut IntSet<BindId>,
         step_select: Option<&mut StepSelectFires>,
@@ -866,6 +895,9 @@ impl TrackedFires {
                 Arc::make_mut(pending).remove(id);
                 fired_at.remove(id);
                 awaited_values.remove(id);
+            }
+            if last_read.contains_key(id) {
+                Arc::make_mut(last_read).remove(id);
             }
             carried.remove(id);
             if let Some(ss) = step_select {
@@ -918,7 +950,7 @@ impl TrackedFires {
                     {
                         ss.entry_ids.insert(id);
                     }
-                    self.spend(i, &id);
+                    self.spend(ctx.rt.cycle(), i, &id);
                 }
             }
         }
@@ -933,6 +965,7 @@ impl TrackedFires {
             all,
             pending,
             fired_at,
+            last_read,
             awaited_values,
             carried,
             step_select,
@@ -948,6 +981,7 @@ impl TrackedFires {
                     all,
                     pending,
                     fired_at,
+                    last_read,
                     awaited_values,
                     carried,
                     step_select.as_mut(),
@@ -961,7 +995,7 @@ impl TrackedFires {
                 && self.learned[i].insert(id)
                 && fires(ctx, &id)
             {
-                self.spend(i, &id);
+                self.spend(ctx.rt.cycle(), i, &id);
             }
         }
     }
@@ -1015,6 +1049,7 @@ impl TrackedFires {
             all,
             pending,
             fired_at,
+            last_read,
             awaited,
             awaited_values,
             carried: carried_bits,
@@ -1041,6 +1076,9 @@ impl TrackedFires {
         for id in all.keys.iter() {
             let carry = carry_vars.as_ref().is_some_and(|c| c.contains(id));
             if !(carry || !seen.contains(id)) {
+                if fires(ctx, id) {
+                    Arc::make_mut(last_read).insert(*id, cycle);
+                }
                 continue;
             }
             if !carry && awaited.contains(id) {
@@ -1246,6 +1284,7 @@ impl TrackedFires {
                 pending,
                 entry_owed,
                 taken: Mutex::default(),
+                last_read: self.last_read.clone(),
             },
             outer: ctx.catch_up.clone(),
         };
@@ -1268,7 +1307,7 @@ impl TrackedFires {
             };
             drop(scope);
             for id in taken.iter() {
-                self.spend(i, id);
+                self.spend(ctx.rt.cycle(), i, id);
             }
         }
         self.clock[i].ran(ctx.rt.cycle());
@@ -1357,7 +1396,7 @@ impl TrackedFires {
         let relearned: SmallVec<[BindId; 8]> =
             self.learned[i].iter().filter(|id| fires(ctx, id)).copied().collect();
         for id in relearned {
-            self.spend(i, &id);
+            self.spend(ctx.rt.cycle(), i, &id);
         }
         let set = &self.per_arm[i];
         let unread: SmallVec<[BindId; 8]> = common(&self.pending, set).collect();
@@ -1367,13 +1406,13 @@ impl TrackedFires {
         };
         if self.step_select.is_some() {
             for id in unread {
-                self.spend(i, &id);
+                self.spend(ctx.rt.cycle(), i, &id);
             }
         }
         let is_await = self.await_consumers.get(i);
         for id in read {
             let saved = self.awaited_values.remove(&id);
-            self.spend(i, &id);
+            self.spend(ctx.rt.cycle(), i, &id);
             if is_await && self.awaited.contains(&id) {
                 inject_awaited(ctx, id, saved, &mut injected);
             } else {

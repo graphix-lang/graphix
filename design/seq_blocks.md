@@ -596,11 +596,14 @@ select (`CFlag::SeqStep`) each keep their own pending set for `live`
 inputs as well as for step-entry inputs: another arm reading a `live`
 change does not spend it for a sleeping arm or guard that wakes later in
 the run. That holds for one run. A new run of the step owes its arms and
-guards what a step would be owed: the fires none of them read, and of
-those only the ones no newer fire replaced while the select slept, since
-the machine or the select around it knows who read that one
-(`TrackedFires::reborn`). So of an event an arm took in one run nothing
-is left for another arm in the next. A passed step is asleep from the
+guards what a step would be owed: the fires none of them read, less those
+whose input an arm or a step around the select has read since, that fire
+or a newer one (`TrackedFires::reborn`). So of an event an arm took in one
+run nothing is left for another arm in the next, however deep the arms
+are nested, and an event nobody read stays owed, also where the whole seq
+slept through a newer one. An arm counts as reading what an untaken arm
+nested in it names, as an awake step does, so such an event stays owed to
+the nested select alone. A passed step is asleep from the
 cycle it is passed, whatever its machine does after; a step selected when its machine falls asleep
 saw every write until then, walked or not (`all_fell_asleep`). A step's
 own `let` fire
@@ -751,17 +754,20 @@ what it reads nothing (`wake::in_body`, `design/bind_driven_bodies.md`).
   step-entry inputs (`#seqpc` and `#seqs...`) and `live` inputs are
   tracked per consumer (arms and guards alike) rather than in shared
   `pending`. Each consumer spends its own step-entry bit on its first
-  evaluation in the run (reset on rebirth via `clear_entry`), and keeps
+  evaluation in the run (reset on rebirth, `reborn`), and keeps
   its own `live_pending` set so one arm reading a `live` change does not
   spend it for another arm or guard that wakes later in the run. The
   fires no consumer has read are in `pending` as well, and a rebirth
-  makes that every consumer's `live_pending` (`reborn`), less those whose
-  input fired again after `fired_at`. A guard is evaluated as an arm is
+  makes that every consumer's `live_pending` (`reborn`), less those a
+  tracker around the select read a fire of after `fired_at`: each tracker
+  keeps the cycle it last read a fire of an input in (`last_read`), and its
+  scope shows it to the selects inside. A guard is evaluated as an arm is
   (`evaluate`), with its own consumer slot. The select's second `observe`
   of a cycle, after a deselect, leaves out the consumers that ran in it.
   Pins: `lang::seq::{an_event_a_selects_arm_took_is_not_the_next_runs,
   a_guard_sees_a_fire_once_as_the_arm_changes,
   an_event_taken_as_a_select_slept_is_not_its_next_runs,
+  a_nested_selects_unread_event_is_owed_until_taken,
   rev1227_34_live_level_after_other_arm}`.
 - `pending`: the fires no evaluation has consumed, one bit per input, so N fires
   conflate to one catch-up at the standing value (for `awaited` inputs,
