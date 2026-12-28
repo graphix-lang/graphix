@@ -2388,3 +2388,77 @@ run!(
     "/test/m.gx" => "let mut x = 0;\nlet bump = |v: i64| x <- v\n",
     "/test/m.gxi" => "val x: i64;\nval bump: fn(v: i64) -> _;\n"
 );
+
+// An event one arm or guard of a step's select takes is taken for every later
+// run: each run waits for its own event, as the same step without the select does.
+run!(
+    an_event_a_selects_arm_took_is_not_the_next_runs,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 100 => n + 1, _ => never() };
+    let go = select step { 3 => 1, 23 => 2, 43 => 3, 63 => 4, _ => never() };
+    let mut ev = never();
+    ev <- select step { 10 => 100, 30 => 200, 50 => 300, 70 => 400, _ => never() };
+    let rd = |u: i64| once(ev);
+    let rf = &ev;
+    let plain = seq go { let r = live(once(ev)); r };
+    let two = seq go { let r = select go % 2 { 1 => live(once(ev)), _ => live(once(ev)) }; r };
+    let slept = seq go { let r = select go { 1 => live(once(ev)), 2 | 3 => live(once(ev)), _ => live(once(ev)) }; r };
+    let call = seq go { let r = select go % 2 { 1 => live(rd(0)), _ => live(once(ev)) }; r };
+    let nested = seq go { let r = select go % 2 { 1 => select go { 1 => live(once(ev)), _ => live(once(ev)) }, _ => live(once(ev)) }; r };
+    let guard = seq go { let r = select go % 2 { 1 if live(once(ev)) > 0 => 7, 1 => 8, _ => live(once(ev)) }; r };
+    let guard_call = seq go { let r = select go % 2 { 1 if live(rd(0)) > 0 => 7, 1 => 8, _ => live(once(ev)) }; r };
+    let guard_ref = seq go { let r = select go % 2 { 1 if live(once(*rf)) > 0 => 7, 1 => 8, _ => live(once(ev)) }; r };
+    let mut a0 = []; a0 <- plain ~ array::push(a0, (plain, step));
+    let mut a1 = []; a1 <- two ~ array::push(a1, (two, step));
+    let mut a2 = []; a2 <- slept ~ array::push(a2, (slept, step));
+    let mut a3 = []; a3 <- call ~ array::push(a3, (call, step));
+    let mut a4 = []; a4 <- nested ~ array::push(a4, (nested, step));
+    let mut g0 = []; g0 <- guard ~ array::push(g0, (guard, step));
+    let mut g1 = []; g1 <- guard_call ~ array::push(g1, (guard_call, step));
+    let mut g2 = []; g2 <- guard_ref ~ array::push(g2, (guard_ref, step));
+    select step { 99 => ("[a0]", a1 == a0, a2 == a0, a3 == a0, a4 == a0, "[g0]", g1 == g0, g2 == g0), _ => never() }
+}"#,
+    prints(r#"["[(100, 12), (200, 32), (300, 52), (400, 72)]", true, true, true, true, "[(7, 12), (200, 32), (7, 52), (400, 72)]", true, true]"#);
+    FuseExpect::Jit
+);
+
+// A guard sees a fire once, also in the cycle the select changes arms.
+run!(
+    a_guard_sees_a_fire_once_as_the_arm_changes,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 60 => n + 1, _ => never() };
+    let go = select step { 3 => 1, _ => never() };
+    let mut a = 0; a <- select step { 10 => 1, 14 => 2, 18 => 3, 22 => 4, _ => never() };
+    let mut ev = 0; ev <- select step { 10 => 100, 18 => 200, _ => never() };
+    let r = seq go { let r = select live(a) { n if live(count(ev)) >= 3 => n, 0 => never(), 1 => never(), _ => never() }; r };
+    let mut at = []; at <- r ~ array::push(at, (r, step));
+    select step { 59 => "[at]", _ => never() }
+}"#,
+    prints(r#""[(3, 20)]""#);
+    FuseExpect::Jit
+);
+
+// A fire a select's untaken arm was owed is gone once the input fired again
+// where another arm or step took that.
+run!(
+    an_event_taken_as_a_select_slept_is_not_its_next_runs,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 70 => n + 1, _ => never() };
+    let go = select step { 3 => 1, 23 => 2, 43 => 3, _ => never() };
+    let mut ev = never();
+    ev <- select step { 5 => 100, 30 => 200, 50 => 300, _ => never() };
+    let mut other = never(); other <- select step { 10 => 1, _ => never() };
+    let arm = seq go { let r = select go { 2 => live(once(ev)), _ => select go { 1 => live(once(other)), _ => live(once(ev)) } }; r };
+    let later = seq go { let r = select go { 1 => live(once(other)), _ => live(once(ev)) }; let q = select go { 1 => live(once(ev)), _ => 0 }; (r, q) };
+    let owed = seq go { let r = select go { 1 => live(once(other)), _ => live(once(ev)) }; r };
+    let mut a0 = []; a0 <- arm ~ array::push(a0, (arm, step));
+    let mut a1 = []; a1 <- later ~ array::push(a1, (later, step));
+    let mut a2 = []; a2 <- owed ~ array::push(a2, (owed, step));
+    select step { 69 => "[a0] [a1] [a2]", _ => never() }
+}"#,
+    prints(r#""[(1, 12), (200, 32), (300, 52)] [((1, 200), 32), ((300, 0), 52)] [(1, 12), (100, 25), (200, 45)]""#);
+    FuseExpect::Jit
+);

@@ -147,6 +147,11 @@ live(count(ev))` counts an `ev` that fired while the `until` waited.
 A fire the step awake at the time read, by name or in a function it
 called, is not a missed one: after `until live(wait(0))`, with `ev` read
 inside `wait`, `live(count(ev))` is owed none of the fires `wait` saw.
+Between the arms and guards of one select in a step: within a run each is
+owed the fires made while it was not taken, also one another arm read, so
+a level that changed meanwhile reaches the arm taken again. The next run
+owes them only what none of them read: `select go % 2 { 1 =>
+live(once(ev)), _ => live(once(ev)) }` takes a new `ev` in every run.
 It counts the fire that ended the `until` only where it starts in that
 same cycle and reads the fire live, as it would reading `ev` by name.
 `graphix --expand` shows the machine.

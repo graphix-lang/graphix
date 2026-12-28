@@ -1012,7 +1012,7 @@ impl Update for Select {
                 guard_ran.clear(arms.len());
                 *guard_shaped = false;
                 if let Some(tracked) = tracked {
-                    tracked.clear_entry();
+                    tracked.reborn(ctx);
                 } else {
                     arm_owes_rebirth.set_all(arms.len());
                     guard_owes_rebirth.set_all(arms.len());
@@ -1114,9 +1114,13 @@ impl Update for Select {
                         let saved = pat.bind_tentative(ctx, v, arg_prod, held);
                         let mut run = |ctx: &mut ExecCtx<'_>| match tracked {
                             None => wake::in_body(ctx, |ctx| pat.update(ctx)),
-                            Some(tracked) => {
-                                tracked.run_guard(ctx, consumer, |ctx| pat.update(ctx))
-                            }
+                            Some(tracked) => tracked.evaluate(
+                                ctx,
+                                consumer,
+                                pat,
+                                |ctx, pat| pat.update(ctx),
+                                guard_refs,
+                            ),
                         };
                         let t = if seq_world(*flags) && !guard_reentry {
                             let view = if ctx.event.view == View::Birth {
