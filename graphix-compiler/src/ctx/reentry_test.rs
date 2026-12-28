@@ -12,15 +12,17 @@ use tokio::sync::mpsc;
 /// callee is `callee` and whose ids are `id`, is drawn inside itself at `events` events.
 async fn searched(callee: &str, id: &str, rows: usize, events: i64) -> Result<usize> {
     let table = |f: &str| {
-        (1..rows).fold(format_compact!("[{{act: {f}, id: {id}}}"), |s, _| {
-            format_compact!("{s}, {{act: |x| x + 1, id: {id}}}")
+        (1..rows).fold(format_compact!("[{{act: {f}, by: &{f}, id: {id}}}"), |s, _| {
+            format_compact!("{s}, {{act: |x| x + 1, by: &leaf, id: {id}}}")
         }) + "]"
     };
     let code = format_compact!(
         r#"{{
             let k = 0;
+            let ks = [0];
             let leaf = |x: i64| -> i64 x;
             let mut own: fn(x: i64) -> i64 = leaf;
+            let fs = [leaf];
             let inner_rows = {};
             let panel = |rows, x: i64| -> i64 {{ let f = {callee}; f(x) }};
             let inner = |x: i64| -> i64 panel(inner_rows, x);
@@ -59,6 +61,12 @@ async fn an_event_does_not_search_the_arguments_again() -> Result<()> {
         ("select x < 0 { true => own, false => rows[0]$.act }", "k"),
         ("select x < 0 { true => inner_rows[0]$.act, false => rows[0]$.act }", "k"),
         ("select rows[0] { error as _ => own, r => r.act }", "&k"),
+        ("select x < 0 { true => own, false => rows[0]$.act }", "&ks[0]"),
+        ("select x < 0 { true => own, false => rows[0]$.act }", "&leaf"),
+        ("select x < 0 { true => inner_rows[0]$.act, false => rows[0]$.act }", "&ks[0]"),
+        ("select x < 0 { true => inner_rows[0]$.act, false => rows[0]$.act }", "&leaf"),
+        ("select x < 0 { true => inner_rows[0]$.act, false => rows[0]$.act }", "&fs[0]"),
+        ("select x < 0 { true => own, false => *(rows[0]$.by) }", "k"),
     ] {
         let few = searched(callee, id, ROWS, 5).await?;
         let many = searched(callee, id, ROWS, 50).await?;

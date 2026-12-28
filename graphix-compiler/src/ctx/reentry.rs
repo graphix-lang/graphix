@@ -35,7 +35,7 @@ impl NotRecursion {
     }
 
     pub(super) fn found(&mut self, lambda: LambdaId, reads: Reads) {
-        self.0 = (!reads.references).then(|| Box::new((lambda, reads)))
+        self.0 = Some(Box::new((lambda, reads)))
     }
 }
 
@@ -43,9 +43,16 @@ impl NotRecursion {
 #[derive(Debug, Default)]
 pub(super) struct Reads {
     values: SmallVec<[(BindId, ReadAs); 2]>,
-    /// Whether one of them holds a reference, so that what it leads to
-    /// changes with no change of the value.
-    references: bool,
+    /// The cell of each reference followed, and the binding it led to.
+    led: Vec<(BindId, Option<BindId>)>,
+}
+
+/// What a search of a value for a function found.
+enum Search {
+    Held,
+    /// The function, in what a reference leads to.
+    HeldByReference,
+    NotHeld,
 }
 
 /// A binding's value at a read, by when it was last delivered and the
@@ -56,7 +63,12 @@ impl Reads {
     fn stand(&self, ctx: &ExecCtx<'_>) -> bool {
         self.values.iter().all(|(id, read)| {
             ctx.read_as(*id, ctx.current_bind_value(*id).as_ref()) == *read
-        })
+        }) && self.led.iter().all(|(cell, to)| ctx.leads_to(*cell) == *to)
+    }
+
+    fn append(&mut self, mut other: Self) {
+        self.values.append(&mut other.values);
+        self.led.append(&mut other.led)
     }
 }
 
@@ -299,6 +311,15 @@ impl ExecCtx<'_> {
         (self.rt.store_get(&id).map(|(_, stamp)| *stamp), alloc)
     }
 
+    /// The binding whose value, or a part of it, the reference `cell` names.
+    fn leads_to(&self, cell: BindId) -> Option<BindId> {
+        match self.rt.ref_path(&cell) {
+            Some(RefPath::At(root, _)) => Some(*root),
+            Some(RefPath::Nowhere) => None,
+            None => Some(*self.cx.env.byref_chain.get(&cell).unwrap_or(&cell)),
+        }
+    }
+
     /// Whether the value of `id` is or holds `target`.
     fn binding_reaches_lambda(
         &self,
@@ -311,104 +332,71 @@ impl ExecCtx<'_> {
         }
         let v = self.current_bind_value(id);
         reads.values.push((id, self.read_as(id, v.as_ref())));
-        v.is_some_and(|v| {
-            let mut allocs: LPooled<IntSet<usize>> = LPooled::take();
-            let mut binds: LPooled<IntSet<BindId>> = LPooled::take();
-            self.value_reaches_lambda(&v, target, &mut allocs, &mut binds, reads)
-        })
+        let Some(v) = v else { return false };
+        let mut followed = Reads::default();
+        let found = self.search(&v, target, &mut LPooled::take(), &mut followed);
+        if !matches!(found, Search::Held) {
+            reads.append(followed)
+        }
+        !matches!(found, Search::NotHeld)
     }
 
-    fn value_reaches_lambda(
+    /// Look for `target` in `root` and what its references lead to, which is
+    /// recorded in `followed`.
+    fn search(
         &self,
         root: &Value,
         target: LambdaId,
-        seen_allocs: &mut IntSet<usize>,
-        seen_binds: &mut IntSet<BindId>,
-        reads: &mut Reads,
-    ) -> bool {
-        let mut vals: LPooled<Vec<Value>> = LPooled::take();
-        vals.push(root.clone());
-        while let Some(v) = vals.pop() {
+        seen: &mut IntSet<usize>,
+        followed: &mut Reads,
+    ) -> Search {
+        let mut seen_binds: LPooled<IntSet<BindId>> = LPooled::take();
+        let mut vals: LPooled<Vec<(Value, bool)>> = LPooled::take();
+        vals.push((root.clone(), false));
+        while let Some((v, by_reference)) = vals.pop() {
             let mut edges: LPooled<Vec<Edge<'_>>> = LPooled::take();
             v.edges(|e| edges.push(e));
             while let Some(e) = edges.pop() {
-                if !seen_allocs.insert(e.id()) {
+                if !seen.insert(e.id()) {
                     continue;
                 }
                 #[cfg(test)]
                 SEARCHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                match e.as_abstract() {
-                    None => e.children(|c| edges.push(c)),
-                    Some(abs) => {
-                        if let Some(d) = abs.downcast_ref::<LambdaDef>() {
-                            if d.id == target {
-                                return true;
-                            }
-                        } else if let Some(x) =
-                            abs.downcast_ref::<abstract_value::GxAbstract>()
-                        {
-                            vals.push(x.payload.clone());
-                        } else if let Some(cell) =
-                            reference::cell(&Value::Abstract(abs.clone()))
-                        {
-                            let env = &self.cx.env;
-                            let root = match self.rt.ref_path(&cell) {
-                                Some(RefPath::At(root, _)) => Some(*root),
-                                Some(RefPath::Nowhere) => None,
-                                None => {
-                                    let id = env.byref_chain.get(&cell).unwrap_or(&cell);
-                                    let bind = env.by_id.get(id);
-                                    if bind.is_some_and(|b| !b.typ.may_hold_fn(env)) {
-                                        continue;
-                                    }
-                                    Some(*id)
-                                }
-                            };
-                            reads.references = true;
-                            if let Some(root) = root
-                                && seen_binds.insert(root)
-                                && let Some(val) = self.current_bind_value(root)
-                            {
-                                vals.push(val);
-                            }
-                        }
+                let Some(abs) = e.as_abstract() else {
+                    e.children(|c| edges.push(c));
+                    continue;
+                };
+                if let Some(d) = abs.downcast_ref::<LambdaDef>() {
+                    match by_reference {
+                        _ if d.id != target => (),
+                        true => return Search::HeldByReference,
+                        false => return Search::Held,
+                    }
+                } else if let Some(x) = abs.downcast_ref::<abstract_value::GxAbstract>() {
+                    vals.push((x.payload.clone(), by_reference));
+                } else {
+                    let r = Value::Abstract(abs.clone());
+                    let Some(cell) = reference::cell(&r) else { continue };
+                    if reference::ref_type(&r)
+                        .is_some_and(|(_, t)| !t.may_hold_fn(&self.cx.env))
+                    {
+                        continue;
+                    }
+                    let to = self.leads_to(cell);
+                    followed.led.push((cell, to));
+                    if let Some(id) = to
+                        && seen_binds.insert(id)
+                    {
+                        let v = self.current_bind_value(id);
+                        followed.values.push((id, self.read_as(id, v.as_ref())));
+                        vals.extend(v.map(|v| (v, true)))
                     }
                 }
             }
         }
-        false
+        Search::NotHeld
     }
 
-    // XCR claude for claude: [perf/medium] A nested higher-order call searches its whole
-    // argument at every event. 2,000 events over a table of 10,000 rows take 5.0 s,
-    // against 0.2 s on 02006be5a, with --no-fusion as well. A nested use is never
-    // marked recursive, so `value_reaches_lambda` walks every value of the arguments
-    // again on each call. Decide it from the arguments' types where they can hold no
-    // function, and otherwise keep the answer at the site until an argument that can
-    // hold one changes. probe:
-    // design/review-2026-12-26/repro/rev1228-32-nested-hof-argument-walk.gx
-    // (rev1228-32)
-    // 2026-12-28 claude: The fix of (rev1228-33) asks where a call's function came from
-    // before it looks at values, so a nested use no longer walks its arguments: the
-    // probe takes 5.1 G instructions for 128.7 G on this round's base and 3.0 G on
-    // 02006be5a (a near-release build; the other two are debug builds).
-    // args_contain_lambda is reached only for a callee that may be either the text's
-    // own or an argument, such as a select between the two; that shape still walks the
-    // arguments at every event.
-    // 2026-12-28 claude: A call site keeps that a call was found to be no recursion
-    // (NotRecursion in ctx/reentry.rs) and asks again only when it calls another
-    // function or a value it was decided by is delivered again, so a callee that may be
-    // the text's own or a row of an argument no longer searches the table at every
-    // event: 6.3 G instructions for the shapes that took 59 to 113 G, and 6.1 G on
-    // 02006be5a. A row's reference to a binding whose type can hold no function is not
-    // followed; a reference to one that may, or to a place, is still searched at every
-    // event. type_may_hold_fn is gone for Type::may_hold_fn, which walks each
-    // definition once, so (fix27-e-04), written in another lane, is closed too: 0.93 G
-    // for 80 G. Fail without the fix:
-    // ctx::reentry::test::an_event_does_not_search_the_arguments_again (values
-    // searched), lang::functions::rec_or_handed_is_judged_again_when_a_value_changes
-    // (if the answer is kept past a changed value),
-    // typ::cast::test::a_type_may_hold_a_function_it_names_or_carries.
     fn args_contain_lambda(
         &self,
         args: &ArgMap,
@@ -444,15 +432,16 @@ impl ExecCtx<'_> {
                 }
             }
         }
-        let mut allocs: LPooled<IntSet<usize>> = LPooled::take();
-        let mut binds: LPooled<IntSet<BindId>> = LPooled::take();
+        let mut seen: LPooled<IntSet<usize>> = LPooled::take();
         composites.iter().any(|(id, v)| {
-            let held =
-                self.value_reaches_lambda(v, target, &mut allocs, &mut binds, reads);
-            if held {
-                reads.values.push((*id, self.read_as(*id, Some(v))))
+            let mut followed = Reads::default();
+            match self.search(v, target, &mut seen, &mut followed) {
+                Search::NotHeld => return false,
+                Search::Held => (),
+                Search::HeldByReference => reads.append(followed),
             }
-            held
+            reads.values.push((*id, self.read_as(*id, Some(v))));
+            true
         })
     }
 }

@@ -231,11 +231,10 @@ true => body, false => leaf }`) is decided by the values: the one a name of
 its own text holds is not handed. The activations around a call site and
 their text never change, so a site asks once (`NotRecursion`): found to be no
 recursion, it asks again only when it calls another function or a value it was
-decided by is delivered again. A value that holds a reference to what may hold
-a function (or to a place, which can move) is the exception, asked at every
-call. A dynamic call that repeats an edge
-(`(caller source, callee)`) marks its cycle's first call too; one that only
-re-enters marks the calls since.
+decided by is delivered again, what the references in such a value lead to
+included, or one of them comes to lead elsewhere. A dynamic call that repeats
+an edge (`(caller source, callee)`) marks its cycle's first call too; one that
+only re-enters marks the calls since.
 Sleep is still pause for arms that PERSIST — an arm is a fixed position
 (pause/resume), a recursion depth is a transient invocation
 (delete/fresh). The JIT twin is `FusedKernel::update`'s reclaim of
