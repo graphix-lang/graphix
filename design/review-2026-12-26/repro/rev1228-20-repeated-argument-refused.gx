@@ -1,0 +1,11 @@
+// A helper called through one that takes the same argument twice: `contract_passthrough`
+// makes the check refuse the call. With that function off it checks.
+// check: graphix --no-cache --check rev1228-20-repeated-argument-refused.gx
+// expected: accepted, prints r = {f: [[{f: null}, {f: null}], [{f: null}, {f: null}]]}
+// observed on eaf5f7108: refused, "type mismatch _ does not contain { f: null }";
+//   b30e3195f prints it; 02006be5a accepts it and no arm matches at run time
+let f0 = |x| select x { [] => x, w => [w, w] };
+let f1 = |x, y| f0(f0({f: y}));
+let f4 = |x| {f: f1(x, x)};
+println("r = [f4(null)]");
+sys::exit(sys::time::after_idle(duration:100.ms, 0))

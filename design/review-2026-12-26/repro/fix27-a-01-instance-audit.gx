@@ -1,0 +1,10 @@
+// A debug build panics on a valid program; a release build runs it right.
+// run: graphix --no-cache fix27-a-01-instance-audit.gx, debug build
+// expected: prints r = (null, null)
+// observed on eaf5f7108 and 7ea2353bf, debug: "BUG: InstanceTypes::copied succeeded but
+//   bounds::instance failed", the instance's type has a bare null the definition's cannot give
+let f0 = |x| select x { `A(a1) => a1, {f: a4} => a4, [a11, ..] => x, w13 => (w13, w13) };
+let f1 = |x| f0(x);
+let f2 = |x| select x { `B(a14, b15) => f0(b15), (null, a16) => f1(2), (a18, _) => x, w20 => f0(w20) };
+println("r = [f2(null)]");
+sys::exit(sys::time::after_idle(duration:100.ms, 0))

@@ -1,0 +1,14 @@
+// A helper with an arm that gives its parameter, called three deep: `contract_passthrough`
+// makes the check refuse the call. With that function off (lane a of the round of
+// 2026-12-27, 7ea2353bf) it checks and gives the right value.
+// check: graphix --no-cache --check rev1228-20-three-calls-refused.gx
+// expected: accepted, prints f = [1, 1], g = `B(`B("s", "s"), `B("s", "s"))
+// observed on eaf5f7108: refused, "type mismatch [i64, Array<i64>] does not contain
+//   [Array<i64>, Array<Array<i64>>, (i64, i64)]"; 02006be5a and b30e3195f print both
+let f0 = |x| select x { [] => [x, x], [a] => (a, 2), null as _ => x, w => w };
+let f = |x| f0(f0(f0(x)));
+println("f = [f([1, 1])]");
+let g0 = |x| select x { [] => x, null as _ => x, w => `B(w, w) };
+let g = |x| g0(g0(x));
+println("g = [g("s")]");
+sys::exit(sys::time::after_idle(duration:100.ms, 0))

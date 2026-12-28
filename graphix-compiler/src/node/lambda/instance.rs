@@ -653,6 +653,17 @@ impl GXLambda {
         let (typing, types) = match typing {
             Typing::Prepared(b) => {
                 let (table, def, types) = *b;
+                // CR claude for claude: [bug/low] A debug build panics here on a valid
+                // program, "InstanceTypes::copied succeeded but bounds::instance
+                // failed": an instance at `fn(x: null) -> [i64, null, (i64, i64),
+                // (null, null)]`, where the definition's type gives every member but
+                // the bare `null`. The value is `(null, null)`, so the live copy's
+                // type is wider than it need be, not wrong, and a release build prints
+                // the right answer. The bare null comes from the arm `(a18, _) =>
+                // x`, which a null does not reach. Not caused by
+                // `contract_passthrough`: it stays with that function off. Found by
+                // random programs, about 1 of 1,500; eaf5f7108 has it too. probe:
+                // design/review-2026-12-26/repro/fix27-a-01-instance-audit.gx (fix27-a-01)
                 #[cfg(debug_assertions)]
                 if !typ.has_unbound() {
                     if let Err(e) = super::table::audit_derive(ctx, &def, &typ) {

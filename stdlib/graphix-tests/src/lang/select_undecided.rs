@@ -4135,3 +4135,32 @@ run!(
     refused("type mismatch i64 does not contain `A(string)");
     FuseExpect::None
 );
+
+// A value of the definition's own that a select waits on, built from the
+// parameter, is checked at each call, whatever becomes of the select's result.
+run!(
+    select_over_a_built_value_checks_each_call,
+    r#"{
+    let f0 = |x| select x { [] => x, v => v };
+    let f1 = |x| {
+        let t = [null, [x]];
+        let q = f0(t);
+        (t == [[1]], q == [null, [1]])
+    };
+    let f2 = |x| { let q = f0([null, [x]]); x };
+    (f1(1), f2("s"))
+}"#,
+    prints(r#"[[false, true], "s"]"#);
+    FuseExpect::Jit
+);
+
+run!(
+    select_over_a_built_value_refuses_a_call,
+    r#"{
+    let f0 = |x| select x { [] => x, v => v };
+    let f1 = |x| f0([null, [x]]) == [[1]];
+    f1("s")
+}"#,
+    refused("cannot compare Array<[null, Array<string>]> with Array<Array<i64>>");
+    FuseExpect::None
+);

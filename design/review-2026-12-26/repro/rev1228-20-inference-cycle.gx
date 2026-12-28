@@ -1,0 +1,10 @@
+// The same loss with another message. With `contract_passthrough` off it checks.
+// check: graphix --no-cache --check rev1228-20-inference-cycle.gx
+// expected: accepted, prints r = s
+// observed on eaf5f7108: refused, "type inference cycle: annotate one of the bindings";
+//   02006be5a and b30e3195f print it
+let f0 = |x, y| select x { a1@ null => a1, [a3] => y, w5 => x };
+let f1 = |x| select x { `N => x, a13@ `A(_) => [a13], null => x, w17 => f0(x, x) };
+let f2 = |x| f1(f1(f1(x)));
+println("r = [f2("s")]");
+sys::exit(sys::time::after_idle(duration:100.ms, 0))

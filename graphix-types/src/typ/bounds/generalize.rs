@@ -1298,7 +1298,8 @@ impl Solving {
                     left_here = true;
                 }
                 for c in cells.iter().filter(|c| {
-                    open_own(c, depth) && self.reaches_variable(c, &scheme_vars)
+                    after_newly.contains(&c.cell_addr())
+                        || open_own(c, depth) && self.reaches_variable(c, &scheme_vars)
                 }) {
                     for u in self.instances_own(c, depth, &mut gen_here).iter() {
                         self.leave(&Type::TVar(u.clone()), &waits)
@@ -4343,6 +4344,20 @@ impl Solving {
                 // string line refused) with contract_passthrough on. The two passes
                 // named here were not looked at, so whether they lose a call of some
                 // other shape is still to be checked.
+                // 2026-12-27 claude: Reviewing (rev1228-36) with a generator of random
+                // helpers (~/ptmp/fix27/scratch/a/rev-gen.py, about 7,500 programs):
+                // contract_passthrough also makes the check refuse programs that are
+                // right, about 1 of 200, with and without 7ea2353bf. With the function
+                // off every one of them checks. f0(f0(f0(x))) over a helper with an arm
+                // that gives its parameter is enough. The refusals read 'type mismatch
+                // _ does not contain ..', 'type inference cycle', and 'will never match
+                // .. the value is '_1' (some of the last kind are arms that are dead by
+                // the demand on the parameter, so check each). No accepted wrong type
+                // was found. probe:
+                // design/review-2026-12-26/repro/rev1228-20-three-calls-refused.gx,
+                // rev1228-20-repeated-argument-refused.gx,
+                // rev1228-20-inference-cycle.gx. rev-gen.py lists them as
+                // NEWREFUSE-GOOD: bring that count to the arms that are dead.
                 // Pass 5a: duplicate `!met` uses (`Field`, `Index`, `Element`,
                 // dead-instance `Routed`) and `Left::Waiting` on the same cell.
                 for (vi, v) in own_cells.iter().enumerate() {
@@ -5186,6 +5201,15 @@ impl Solving {
     // two_calls_wait_on_one_value and _refused. A generator of such chains (3,000
     // programs, each checked, checked against two or three wrong types, run and
     // compared with its computed value) finds 86 on the base and 0 now.
+    // 2026-12-27 claude: Review: 7ea2353bf lost checks. A cell quantify_selected takes
+    // was no longer open_own, so the select's wait was left on that cell alone and not
+    // on the variables it reaches; where the cell is built from the parameter ([null,
+    // [x]]) no instance had it. A debug build panicked (Type::TVar survived zonk) and a
+    // release build accepted f1("s") for |x| f0([null, [x]]) == [[1]], which every build
+    // before refused. generalize_closing_with_graphs now leaves the wait on what such a
+    // cell reaches. Fails without it:
+    // lang::select_undecided::select_over_a_built_value_checks_each_call and
+    // _refuses_a_call.
     /// A cell of the definition closing over `depth` that one of its
     /// scheme's variables flows into is each instance's too: a cell of a
     /// definition inside it, whose bound a deeper cell keeps, so the
