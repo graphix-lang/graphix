@@ -742,34 +742,6 @@ impl<'a> Walk<'a> {
         }
     }
 
-    // XCR claude for claude: [perf/medium] A result that rests on a type still being
-    // walked is not kept, so a set of types that name each other is walked along every
-    // path. `pack::write_bytes` of one of 8 such types takes 0.9 s to check, of 9 types
-    // 10 s, of 10 over 100 s; 02006be5a takes 0.02 s for each. An 18-type syntax tree
-    // with ten typed writes goes from 0.05 s to 1.2 s. `wire_meet` has the same rule
-    // for its pairs. This is the shape of (rev1227-06), which the walk was written for.
-    // Keep such results until the outermost type closes, as `matches.rs` does with
-    // `Rests`. Pin it with `WIRE_STEPS` on a ring and on a dense set; the new cost
-    // tests cover only chains of aliases. probe:
-    // design/review-2026-12-26/repro/rev1228-16-pack-recursive-types-exponential.py,
-    // rev1228-16-pack-syntax-tree-cost.gx (rev1228-16)
-    // 2026-12-28 claude: Fixed. Each type and pair of a PackData walk is asked once: an
-    // answer that rests on a type in progress is kept (Answers in textdata.rs), and
-    // when that type's own answer is of a higher rank than was assumed, the answers
-    // below that rank found since are dropped and asked again. The trial's rule,
-    // dropping only at the outermost type, is unsound: a type found to hold no abstract
-    // type, or a pair found not to collide, while the type it rests on was assumed so,
-    // was kept where the outer answer came out the same. The walk's answers are now
-    // shared by all its unions. Found beside it: a pair of recursive generic types with
-    // a nullable part (type L<'a> = {next: [L<'a>, null], ..}) never ended, since each
-    // expansion of L<i64> was a new node; an application is now expanded once a walk.
-    // The probe's d8 went from 22.0 G to 1.37 G instructions, 40 such types cost 13 M
-    // over the program without the write. Tests: textdata
-    // pack_refusal_walks_types_that_name_each_other_once,
-    // pack_refusal_asks_again_what_rested_on_a_wrong_assumption,
-    // pack_refusal_judges_as_the_walk_along_every_path;
-    // pack_refuses_same_name_abstracts_in_two_recursive_types and
-    // pack_tells_two_recursive_types_apart_by_another_part in lib_tests/pack.rs.
     fn find_abstract_or_open(
         &self,
         cx: &mut WireCx,
