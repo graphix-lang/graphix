@@ -11,8 +11,9 @@ type ReadError = [`PackError(string), `InvalidCast(string), sys::io::IOError, `E
 /// the error `` `Eof `` at its end, as `json::read` reads one.
 /// A struct of the target reads the fields it names and drops the rest
 /// (data a newer writer gave a field more), or refuses one under
-/// `#strict: true`. The target must satisfy `PackData`: unions of
-/// distinct abstract types sharing one unqualified name are refused.
+/// `#strict: true`. A union reads a value as the member that wrote it, and
+/// converts it only when no member could have. The target must satisfy
+/// `PackData` ([write_bytes]).
 val read: fn<'b: Concrete + PackData, 'r: BufRead>(?#strict: bool, ?#buf_size: u64, ?#limit: u64, input: [bytes, 'r]) -> Result<'b, ReadError>;
 
 /// Read the packed values of a stream to its end, delivering them in
@@ -22,9 +23,9 @@ val read_many: fn<'b: Concrete + PackData, 'r: BufRead>(?#strict: bool, ?#buf_si
 
 /// Encode a value to packed binary bytes, preserving tuple, struct,
 /// variant, list and abstract kinds. Abstract values carry their bare type
-/// name tag beside the data their Cast impl produces, so unions of abstract
-/// types with distinct names round-trip faithfully; unions of distinct
-/// abstract types sharing one bare name are refused by `PackData`.
+/// name tag beside the data their Cast impl produces. `PackData` refuses a
+/// union where two members could store one value and mean different
+/// abstract types of one bare name by it.
 ///
 /// To write to a stream, write the bytes — `Write::write_exact(f, pack::write_bytes(v)?)`.
 val write_bytes: fn<'a: PackData>(value: 'a) -> Result<bytes, `PackError(string)>;

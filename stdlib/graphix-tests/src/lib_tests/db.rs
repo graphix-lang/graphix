@@ -1939,17 +1939,39 @@ run!(
     FuseExpect::None
 );
 
-run!(
-    db_tree_refuses_numeric_sibling_value_beside_colliding_abstracts,
-    r#"{
-    type Id<'a> = Abstract<i64>;
-    impl<'a> Cast for Id<'a> {};
-    let d: db::Db = never();
-    let t: Result<db::Tree<i64, [(Id<`User>, i64), (Id<`Order>, u64)]>, `DbError(string)> = db::tree(d, "t");
-    t
-}"#,
-    refused("share the abstract tag Id");
-    FuseExpect::None
+// A row reads back as the member of its union that wrote it, a key as well as
+// a value, and two members that differ in one part's type alone are two keys.
+run_with_tempdir!(
+    name: db_reads_the_member_that_was_written_beside_an_abstract,
+    code: r#"{{
+        type Id<'a> = Abstract<i64>;
+        impl<'a> Cast for Id<'a> {{}};
+        let u: Id<`User> = Id(1);
+        let o: Id<`Order> = Id(1);
+        type Ev = [`Set(Id<`User>, i64, i64), `Set(Id<`User>, string, string)];
+        type Key = [(Id<`User>, i64), (Id<`Order>, u64)];
+        let k: Key = (u, 1);
+        let l: Key = (o, u64:1);
+        seq {{
+            let d = db::open("{}")$;
+            let t: db::Tree<Key, Ev> = db::tree(d, "t")$;
+            let a = db::insert(t, k, `Set(u, "5", "007"))$;
+            let b = db::insert(t, l, `Set(u, 5, 7))$;
+            let x = db::get(t, k)$;
+            let y = db::get(t, l)$;
+            let f = db::first(t)$;
+            let g = db::last(t)$;
+            "[x] [y] [f] [g]"
+        }}
+    }}"#,
+    setup: |td| { td.path().join("member_written.db") },
+    expect: |v: Value| -> Result<()> {
+        assert_eq!(
+            v.to_string(),
+            r#""`Set(Id(1), \"5\", \"007\") `Set(Id(1), 5, 7) ((Id(1), u64:1), `Set(Id(1), 5, 7)) ((Id(1), 1), `Set(Id(1), \"5\", \"007\"))""#
+        );
+        Ok(())
+    }
 );
 
 run_with_tempdir!(

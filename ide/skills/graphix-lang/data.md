@@ -62,12 +62,19 @@ write holds is one member beside null, or variants and abstract types
 under distinct tags: `[i64, string]`, `[Port, u8]` and `` [string, `A] ``
 are refused (`JsonData`/`TomlData`); tag the members, `` [`N(i64),
 `S(string)] ``. `pack` and `db` preserve composite and abstract kinds on
-the wire and require `PackData`: mixed primitive/composite unions,
-`bytes`, `datetime`, `duration`, non-string map keys, and unions of
-abstracts with distinct names all pass, while any union holding two
-distinct abstract types with the same bare name (such as
-`` [Id<`User>, Id<`Order>] `` or `[ma::Id, mb::Id]`) is refused; wrap
-colliding members in distinct variants.
+the wire, so a value of a union reads back as the member that wrote it,
+and converts only when no member could have (the type changed since). They
+require `PackData`: mixed primitive/composite unions, `bytes`, `datetime`,
+`duration`, non-string map keys, and unions of abstracts with distinct
+names all pass, while a union two members of which could store one value
+and mean different abstract types of one bare name by it (such as
+`` [Id<`User>, Id<`Order>] `` or `[ma::Id, mb::Id]`) is refused; wrap such
+members in distinct variants.
+
+```graphix,cases
+no "PackData" type Id<'a> = Abstract<i64>; impl<'a> Cast for Id<'a> {}; |x: [Id<`User>, Id<`Order>]| pack::write_bytes(x)
+ok type Id<'a> = Abstract<i64>; impl<'a> Cast for Id<'a> {}; |x: [(Id<`User>, i64), (Id<`Order>, u64)]| pack::write_bytes(x)
+```
 
 A datetime and a duration have TWO text forms: interpolation, `println`
 and `sprintf` write `2020-01-01 00:00:00 UTC` and `90.s`; `cast<string>`

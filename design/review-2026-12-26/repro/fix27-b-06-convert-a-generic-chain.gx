@@ -1,0 +1,11 @@
+// Stored data of a generic recursive type that converts costs twice as much a level.
+// Run:      graphix --no-cache fix27-b-06-convert-a-generic-chain.gx (change the 14; 50 never ends)
+// Expected: work linear in the depth, as with the parameter of L written out
+// Observed: about twice the instructions for each level more
+type W = Abstract<i64>; impl Cast for W {};
+type A<'a> = [`Cons('a, A<'a>), `Cons(u64, A<'a>), `Nil, `Nope];
+type L<'a> = [`Cons('a, L<'a>), `Cons(i64, L<'a>), `Nil];
+let v = array::fold(array::init(14, |i| i), { let z: A<W> = `Nil; z }, |acc: A<W>, i| -> A<W> `Cons(u64:1, acc));
+let b: Result<L<W>, pack::ReadError> = pack::read(pack::write_bytes(v)$);
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+println("[str::sub(#start: 0, #len: 60, "[b]")]")

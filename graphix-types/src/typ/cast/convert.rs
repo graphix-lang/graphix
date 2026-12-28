@@ -8,7 +8,7 @@ use crate::{
     list, rep,
     stack::ensure_sufficient,
     typ::{
-        RefKey, Type,
+        AbstractId, RefKey, Type,
         tval::{NakedPrefix, PlainScalar},
     },
 };
@@ -57,11 +57,16 @@ pub(super) fn carries_tag(env: &Env, t: &Type, v: &Value) -> bool {
             }
             None => false,
         },
-        Type::Abstract { id, .. } => env.abstract_reps.get(id).is_some_and(|rep| {
-            rep::abstract_data(v).is_some_and(|(name, _)| *name == rep.name)
-        }),
+        Type::Abstract { id, .. } => names_tag(env, id, v),
         _ => false,
     }
+}
+
+/// Whether `v` is marked abstract data tagged with the name of the type `id`.
+pub(super) fn names_tag(env: &Env, id: &AbstractId, v: &Value) -> bool {
+    env.abstract_reps.get(id).is_some_and(|rep| {
+        rep::abstract_data(v).is_some_and(|(name, _)| *name == rep.name)
+    })
 }
 
 /// The primitives `v` reads as without leaving its runtime class: every
@@ -209,7 +214,7 @@ impl Form {
     }
 }
 
-// CR claude for claude: [bug/high] `pack` and `db` read a value back as another member
+// XCR claude for claude: [bug/high] `pack` and `db` read a value back as another member
 // of its union, silently, once the members hold any abstract type. With `OrderId`
 // abstract, `` [`Put({id: OrderId, zip: string}), `Put({id: OrderId, zip: i64})] ``
 // writes the zip "02134" and reads 2134, `{id, n: u64:1}` beside an `i64` one comes
@@ -225,6 +230,19 @@ impl Form {
 // would remove most of what (rev1227-04) added. Every build so far has this. probe:
 // design/review-2026-12-26/repro/rev1228-15-pack-reads-other-member.gx,
 // rev1228-15-db-reads-other-member.sh (rev1228-15)
+// 2026-12-28 claude: Marked data is read by a member it was written as
+// (CastCx::written_as, is_a under IsAFlags::Stored: an abstract holds what carries its
+// tag), a member that names every part first; it converts only when it was written as
+// none. check_wire_pair refuses only two members that share a stored form (the cross
+// walks are gone from wire_meet). Fail without it:
+// typ::textdata::test::stored_values_read_back_as_the_member_that_wrote_them (random
+// unions, both directions),
+// lib_tests::pack::{pack_reads_the_member_that_was_written_beside_an_abstract,
+// pack_tells_same_name_abstracts_apart_by_the_parts_beside_them,
+// pack_reads_an_abstract_as_the_member_that_names_it,
+// pack_refused_by_the_member_that_was_written_is_an_error} and
+// lib_tests::db::db_reads_the_member_that_was_written_beside_an_abstract. Cost held by
+// a_stored_value_of_a_recursive_type_is_placed_in_one_walk.
 /// Whether `t` may read `v` without leaving `v`'s runtime class, which a
 /// union tries before any conversion across classes.
 pub(super) fn in_own_class(

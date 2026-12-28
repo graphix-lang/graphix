@@ -1147,3 +1147,10 @@ fn a_map_read_as_pairs_walks_its_values_once_a_part() {
         assert!(walks <= 40 * DEPTH, "{typ}: {walks} walks");
     }
 }
+
+/// How many names `is_a` walked under `f`.
+pub(crate) fn is_a_names(f: impl FnOnce()) -> usize {
+    super::IS_A_NAMES.with(|n| n.set(0));
+    f();
+    super::IS_A_NAMES.with(|n| n.get())
+}

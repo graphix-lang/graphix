@@ -1,5 +1,7 @@
 use super::*;
 use crate::{expr::parser::parse_type, typ::cast::tests::typed};
+use netidx_value::{Map, Value};
+use std::time::Duration;
 
 fn refused(t: &str) -> bool {
     let env = Env::default();
@@ -152,16 +154,42 @@ fn shared_dag_walks_linearly() {
     assert!(steps <= 128, "{steps} walk steps over a depth-30 shared DAG");
 }
 
-#[test]
-fn pack_refusal_catches_shared_abstract_tags_and_walks_dags_linearly() {
+/// Declare `impl Cast for T {}` in `env` of each abstract type `names` names.
+fn impl_cast(env: &mut Env, names: &[&str]) {
     use crate::{
         BindId, SourcePosition,
         env::ImplDef,
         expr::{ModPath, Origin},
         typ::CoreTrait,
     };
-    use imhm::Map;
     use triomphe::Arc;
+
+    let root = ModPath::root();
+    let ori = Arc::new(Origin::default());
+    let pos = SourcePosition::default();
+    for name in names {
+        env.register_impl(Arc::new(ImplDef {
+            trait_id: CoreTrait::Cast.id(),
+            trait_anchor: BindId::new(),
+            target: Type::Abstract {
+                id: AbstractId::of(&root, name),
+                params: TypSlice::from_iter([]),
+            },
+            params: Arc::from_iter([]),
+            scope: root.clone(),
+            methods: imhm::Map::new(),
+            declared: false,
+            load: None,
+            pos,
+            ori: ori.clone(),
+        }))
+        .unwrap();
+    }
+}
+
+#[test]
+fn pack_refusal_catches_shared_abstract_tags_and_walks_dags_linearly() {
+    use crate::expr::ModPath;
 
     let (mut env, _) = typed(
         &[
@@ -173,26 +201,7 @@ fn pack_refusal_catches_shared_abstract_tags_and_walks_dags_linearly() {
         "i64",
     );
     let root = ModPath::root();
-    let ori = Arc::new(Origin::default());
-    let pos = SourcePosition::default();
-    for name in ["Meters", "Feet", "Wrap"] {
-        env.register_impl(Arc::new(ImplDef {
-            trait_id: CoreTrait::Cast.id(),
-            trait_anchor: BindId::new(),
-            target: Type::Abstract {
-                id: AbstractId::of(&root, name),
-                params: TypSlice::from_iter([]),
-            },
-            params: Arc::from_iter([]),
-            scope: root.clone(),
-            methods: Map::new(),
-            declared: false,
-            load: None,
-            pos,
-            ori: ori.clone(),
-        }))
-        .unwrap();
-    }
+    impl_cast(&mut env, &["Meters", "Feet", "Wrap"]);
 
     let check = |s: &str| {
         let t = parse_type(s).unwrap().scope_refs(&root);
@@ -273,38 +282,11 @@ fn pack_refusal_checks_composites_nested_aliases_and_alias_dags() {
         "[(Map<i64, i64>, Id<`User>), (Map<string, string>, Id<`Order>)]",
         "[(Number, Id<`User>), (i64, Id<`Order>)]",
         "[([i64, f64], Id<`User>), (i64, Id<`Order>)]",
-        // Numeric siblings (int-vs-int and real-vs-real) convert with zero Choice penalty.
-        "[(Id<`User>, i64), (Id<`Order>, u64)]",
-        "[(Id<`User>, i8), (Id<`Order>, u8)]",
-        "[(Id<`User>, i32), (Id<`Order>, v64)]",
-        "[{id: Id<`User>, n: i64}, {id: Id<`Order>, n: u64}]",
-        "[Map<Id<`User>, i64>, Map<Id<`Order>, u64>]",
-        "[(Id<`User>, f32), (Id<`Order>, f64)]",
-        "[(Id<`Order>, decimal), (Id<`User>, f64)]",
-        // Array vs List inside composites share unmarked Array in in_own_class.
-        "[(Id<`User>, Array<i64>), (Id<`Order>, List<i64>)]",
-        "[(Id<`Order>, List<string>), (Id<`User>, Array<i64>)]",
-        "[{a: Id<`Order>, b: List<i64>}, {a: Id<`User>, b: Array<i64>}]",
-        "[`A(Id<`Order>, Array<i64>), `A(Id<`User>, List<i64>)]",
-        "[Array<Array<Id<`User>>>, Array<List<Id<`Order>>>]",
-        // Same-tag Variant and Error payloads cast across classes.
-        "[`A(Id<`User>, i64), `A(Id<`Order>, string)]",
-        "[`A(Id<`Order>, i64), `A(Id<`User>, string)]",
-        "[`A(Id<`Order>, string), `A(Id<`User>, bool)]",
-        "[`A(Id<`Order>, string), `A(Id<`User>, duration)]",
-        "[`A(Id<`Order>, string), `A(Id<`User>, datetime)]",
-        "[`A(Id<`Order>, string), `A(Id<`User>, `Foo)]",
-        "[`A(Id<`Order>, i64), `A(Id<`User>, bool)]",
-        "[`A(Id<`Order>, (i64, i64)), `A(Id<`User>, Array<i64>)]",
-        "[`A(Id<`Order>, bytes), `A(Id<`User>, Array<i64>)]",
-        "[`A(Id<`Order>, Meters), `A(Id<`User>, f64)]",
-        "[`A({id: Id<`User>}), `A({id: Id<`Order>, opt: [i64, null]})]",
-        "[Error<(Id<`Order>, string)>, Error<(Id<`User>, i64)>]",
-        "[Error<(Id<`Order>, string)>, Error<(Id<`User>, `Foo)>]",
         "[`A(Id<`User>), `A(Id<`Order>)]",
         "[Array<Id<`User>>, Array<Id<`Order>>]",
         "[List<Id<`User>>, List<Id<`Order>>]",
         "[Map<Id<`User>, i64>, Map<Id<`Order>, i64>]",
+        "[(array, Id<`User>), (Array<i64>, Id<`Order>)]",
         "[Map<i64, Id<`User>>, Map<i64, Id<`Order>>]",
         "[Error<Id<`User>>, Error<Id<`Order>>]",
         "[Rec<Id<`User>>, Rec<Id<`Order>>]",
@@ -332,6 +314,33 @@ fn pack_refusal_checks_composites_nested_aliases_and_alias_dags() {
         "[`A(Id<`Order>, Meters), `A(Id<`User>, null)]",
         "[`A({id: Id<`User>}), `A({id: Id<`Order>, req: i64})]",
         "[`A(Id<`User>, null), `A(Id<`Order>, i64)]",
+        // A stored value keeps its number type, its kind and its fields.
+        "[`A(Id<`User>, i64), `A(Id<`Order>, f64)]",
+        "[Array<Array<Id<`User>>>, Array<List<Id<`Order>>>]",
+        "[Map<Id<`User>, i64>, Map<Id<`Order>, u64>]",
+        "[(Id<`User>, i64), (Id<`Order>, u64)]",
+        "[(Id<`User>, i8), (Id<`Order>, u8)]",
+        "[(Id<`User>, i32), (Id<`Order>, v64)]",
+        "[{id: Id<`User>, n: i64}, {id: Id<`Order>, n: u64}]",
+        "[(Id<`User>, f32), (Id<`Order>, f64)]",
+        "[(Id<`Order>, decimal), (Id<`User>, f64)]",
+        "[(Id<`User>, Array<i64>), (Id<`Order>, List<i64>)]",
+        "[(Id<`Order>, List<string>), (Id<`User>, Array<i64>)]",
+        "[{a: Id<`Order>, b: List<i64>}, {a: Id<`User>, b: Array<i64>}]",
+        "[`A(Id<`Order>, Array<i64>), `A(Id<`User>, List<i64>)]",
+        "[`A(Id<`User>, i64), `A(Id<`Order>, string)]",
+        "[`A(Id<`Order>, i64), `A(Id<`User>, string)]",
+        "[`A(Id<`Order>, string), `A(Id<`User>, bool)]",
+        "[`A(Id<`Order>, string), `A(Id<`User>, duration)]",
+        "[`A(Id<`Order>, string), `A(Id<`User>, datetime)]",
+        "[`A(Id<`Order>, string), `A(Id<`User>, `Foo)]",
+        "[`A(Id<`Order>, i64), `A(Id<`User>, bool)]",
+        "[`A(Id<`Order>, (i64, i64)), `A(Id<`User>, Array<i64>)]",
+        "[`A(Id<`Order>, bytes), `A(Id<`User>, Array<i64>)]",
+        "[`A(Id<`Order>, Meters), `A(Id<`User>, f64)]",
+        "[`A({id: Id<`User>}), `A({id: Id<`Order>, opt: [i64, null]})]",
+        "[Error<(Id<`Order>, string)>, Error<(Id<`User>, i64)>]",
+        "[Error<(Id<`Order>, string)>, Error<(Id<`User>, `Foo)>]",
         "[Array<Meters>, Array<Feet>]",
         "[Array<Id<`User>>, List<Id<`Order>>]",
         "[Map<`A, Id<`User>>, Map<`B, Id<`Order>>]",
@@ -483,4 +492,281 @@ fn pack_refusal_checks_composites_nested_aliases_and_alias_dags() {
     assert!(parse("[(P25, Id<`User>), (Q25, Id<`Order>)]").pack_refusal(&env).is_some());
     let steps = WIRE_STEPS.with(|c| c.get());
     assert!(steps <= 512, "{steps} wire steps on depth-26 tuple alias DAG");
+}
+
+/// Random types of few names and shapes, so that a union's members are
+/// often alike, and values of them.
+struct Gen(u64);
+
+impl Gen {
+    fn pick(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 33) as usize % n
+    }
+
+    fn one<T: Copy>(&mut self, of: &[T]) -> T {
+        of[self.pick(of.len())]
+    }
+
+    /// A type with `?` for each leaf.
+    fn shape(&mut self, depth: usize) -> CompactString {
+        if depth == 0 {
+            return "?".into();
+        }
+        let list = |g: &mut Self, n: usize, each: &dyn Fn(usize) -> &'static str| {
+            let mut out = CompactString::default();
+            for i in 0..n {
+                let _ = write!(out, "{}{}", if i > 0 { ", " } else { "" }, each(i));
+                out.push_str(&g.shape(depth - 1));
+            }
+            out
+        };
+        match self.pick(10) {
+            0 | 1 => "?".into(),
+            2 => format_compact!("({})", list(self, 2, &|_| "")),
+            3 | 4 => {
+                let n = 1 + self.pick(3);
+                format_compact!("{{{}}}", list(self, n, &|i| ["a: ", "b: ", "c: "][i]))
+            }
+            5 | 6 => {
+                let n = 1 + self.pick(2);
+                format_compact!("{}({})", self.one(&["`A", "`B"]), list(self, n, &|_| ""))
+            }
+            7 => format_compact!(
+                "{}<{}>",
+                self.one(&["Array", "List", "Error"]),
+                self.shape(depth - 1)
+            ),
+            8 => format_compact!(
+                "Map<{}, {}>",
+                self.one(&["string", "`A", "[i64, u64]"]),
+                self.shape(depth - 1)
+            ),
+            _ => {
+                let n = 2 + self.pick(2);
+                format_compact!("[{}]", list(self, n, &|_| ""))
+            }
+        }
+    }
+
+    /// A union of a few types: most of one shape, alike in most leaves.
+    fn union(&mut self) -> CompactString {
+        const LEAVES: &[&str] = &[
+            "i64",
+            "i64",
+            "u64",
+            "z32",
+            "f64",
+            "f32",
+            "decimal",
+            "string",
+            "string",
+            "bool",
+            "null",
+            "duration",
+            "bytes",
+            "`A",
+            "`B",
+            "Meters",
+            "Feet",
+            "Box",
+            "Id<`User>",
+            "Id<`Order>",
+            "Id<`User>",
+            "Id<`Order>",
+        ];
+        let shape = self.shape(2);
+        let common: Vec<&str> = shape.matches('?').map(|_| self.one(LEAVES)).collect();
+        let mut out = CompactString::from("[");
+        for i in 0..2 + self.pick(3) {
+            let other = (self.pick(4) == 0).then(|| self.shape(2));
+            let mut leaf = 0;
+            out.push_str(if i > 0 { ", " } else { "" });
+            for c in other.as_ref().unwrap_or(&shape).chars() {
+                match c {
+                    '?' => {
+                        let same = other.is_none() && self.pick(3) > 0;
+                        out.push_str(if same { common[leaf] } else { self.one(LEAVES) });
+                        leaf += 1
+                    }
+                    c => out.push(c),
+                }
+            }
+        }
+        out.push(']');
+        out
+    }
+
+    fn value(&mut self, env: &Env, t: &Type) -> Value {
+        use crate::{list, rep};
+        let vals = |g: &mut Self, ts: &[Type]| -> Vec<Value> {
+            ts.iter().map(|t| g.value(env, t)).collect()
+        };
+        match t {
+            Type::Primitive(p) => {
+                let ts: Vec<Typ> = p.iter().collect();
+                let text = self.one(&["i64:5", "5", "true", "A", "1.5"]);
+                match self.one(&ts) {
+                    Typ::I64 => Value::I64(5),
+                    Typ::U64 => Value::U64(5),
+                    Typ::Z32 => Value::Z32(5),
+                    Typ::F64 => Value::F64(self.one(&[5.0, 1.5])),
+                    Typ::F32 => Value::F32(self.one(&[5.0, 1.5])),
+                    Typ::Decimal => Value::Decimal(triomphe::Arc::new(5.into())),
+                    Typ::String => Value::String(text.into()),
+                    Typ::Bool => Value::Bool(true),
+                    Typ::Null => Value::Null,
+                    Typ::Duration => {
+                        Value::Duration(triomphe::Arc::new(Duration::from_secs(5)))
+                    }
+                    Typ::Bytes => Value::Bytes(bytes::Bytes::from_static(&[5]).into()),
+                    t => panic!("no value of {t:?}"),
+                }
+            }
+            Type::Set(ts) => {
+                let t = &ts[self.pick(ts.len())];
+                self.value(env, t)
+            }
+            Type::Tuple(ts) => rep::tuple(vals(self, ts)),
+            Type::Struct(fs) => rep::structure(
+                fs.iter()
+                    .map(|(n, t, _)| (n.clone(), self.value(env, t)))
+                    .collect::<Vec<_>>(),
+            ),
+            Type::Variant(tag, ts, _) => rep::make_variant(tag.clone(), vals(self, ts)),
+            Type::Array(e) | Type::List(e) => {
+                let vs: Vec<Value> =
+                    (0..self.pick(3)).map(|_| self.value(env, e)).collect();
+                match t {
+                    Type::Array(_) => Value::Array(vs.into()),
+                    _ => list::from_iter(vs.into_iter()),
+                }
+            }
+            Type::Map(m) => {
+                let n = self.pick(3);
+                Value::Map(Map::from_iter(
+                    (0..n)
+                        .map(|_| (self.value(env, &m.key), self.value(env, &m.value)))
+                        .collect::<Vec<_>>(),
+                ))
+            }
+            Type::Error(e) => Value::Error(self.value(env, e).into()),
+            Type::Abstract { id, params } => {
+                let rep = env.abstract_reps.get(id).unwrap();
+                let inside = self.value(env, &rep.instantiate_with(params));
+                crate::abstract_value::wrap(*id, rep.name.clone(), params.clone(), inside)
+            }
+            Type::Ref(_) => self.value(env, &t.lookup_ref(env).unwrap()),
+            t => panic!("no value of {t}"),
+        }
+    }
+}
+
+/// Whether `a` and `b` are one value of one type.
+fn identical(a: &Value, b: &Value) -> bool {
+    use crate::{abstract_value::get, rep};
+    match (a, b) {
+        (Value::Array(x), Value::Array(y)) => {
+            rep::kind(a) == rep::kind(b)
+                && x.len() == y.len()
+                && x.iter().zip(y.iter()).all(|(x, y)| identical(x, y))
+        }
+        (Value::Map(x), Value::Map(y)) => {
+            x.len() == y.len()
+                && x.into_iter()
+                    .zip(y.into_iter())
+                    .all(|((k, v), (l, w))| identical(k, l) && identical(v, w))
+        }
+        (Value::Error(x), Value::Error(y)) => identical(x, y),
+        _ => match (get(a), get(b)) {
+            (Some(x), Some(y)) => {
+                x.id == y.id && x.params == y.params && identical(&x.payload, &y.payload)
+            }
+            _ => Typ::get(a) == Typ::get(b) && a == b,
+        },
+    }
+}
+
+// `PackData` admits a union where every value of it reads back as it was
+// written, in the member it was of, and refuses one where some value does
+// not.
+#[test]
+fn stored_values_read_back_as_the_member_that_wrote_them() {
+    use crate::{
+        abstract_value::{CastHook, ValueHookDispatch, to_marked_data, with_value_hooks},
+        rep::{decode_marked_data, encode_marked_data},
+    };
+
+    let (mut env, _) = typed(
+        &[
+            ("Id<'a>", "Abstract<i64>"),
+            ("Meters", "Abstract<f64>"),
+            ("Feet", "Abstract<f64>"),
+            ("Box", "Abstract<{a: [Meters, f64], b: [i64, string]}>"),
+        ],
+        "i64",
+    );
+    impl_cast(&mut env, &["Meters", "Feet", "Box"]);
+    let hooks = ValueHookDispatch {
+        state: std::ptr::null_mut(),
+        eq: |_, _, _| None,
+        eq_applies: |_, _| false,
+        hash: |_, _| None,
+        cmp: |_, _, _| None,
+        cmp_applies: |_, _| false,
+        fmt: |_, _| None,
+        to_value: |_, _| Some(CastHook::Representation),
+        from_value: |_, _, _| Some(CastHook::Representation),
+        read_as_rep: |_, _| true,
+    };
+    let mut g = Gen(0x9e3779b97f4a7c15);
+    let (mut admitted, mut refused) = (0, 0);
+    with_value_hooks(&hooks, || {
+        for _ in 0..4000 {
+            let t = parse_type(&g.union())
+                .unwrap()
+                .scope_refs(&crate::expr::ModPath::root())
+                .normalize();
+            t.seed_refs(&env);
+            let mut reads_back = || {
+                let v = g.value(&env, &t);
+                let mut buf = Vec::new();
+                encode_marked_data(&to_marked_data(&v).unwrap(), &mut buf).unwrap();
+                let stored = decode_marked_data(&mut &*buf).unwrap();
+                let back = t.cast_marked_value(&env, stored);
+                (identical(&v, &back), v, back)
+            };
+            match t.pack_refusal(&env) {
+                Some(_) => {
+                    refused += 1;
+                    assert!((0..1000).any(|_| !reads_back().0), "{t} refused needlessly");
+                }
+                None => {
+                    admitted += 1;
+                    for _ in 0..8 {
+                        let (same, v, back) = reads_back();
+                        assert!(same, "{t}: wrote {v:?}, read {back:?}");
+                    }
+                }
+            }
+        }
+    });
+    assert!(admitted > 2000 && refused > 100, "{admitted} admitted, {refused} refused");
+}
+
+// A union reads a stored value of a recursive type in one walk of it, not
+// one for each level: what a part was written as is decided once.
+#[test]
+fn a_stored_value_of_a_recursive_type_is_placed_in_one_walk() {
+    use crate::{rep, typ::cast::tests::is_a_names};
+
+    let l = "[`Cons(L<'a>, 'a), `Cons(L<'a>, i64), `Nil]";
+    let (env, t) = typed(&[("W", "Abstract<i64>"), ("L<'a>", l)], "L<W>");
+    let v = (0..200).fold(rep::make_variant(ArcStr::from("Nil"), []), |v, _| {
+        rep::make_variant(ArcStr::from("Cons"), [v, Value::I64(1)])
+    });
+    let names = is_a_names(|| assert_eq!(t.cast_marked_value(&env, v.clone()), v));
+    assert!(names <= 2 * 200, "{names} names for 200 levels");
 }

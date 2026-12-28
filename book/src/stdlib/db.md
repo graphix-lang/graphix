@@ -22,15 +22,15 @@ is not `array::sort`'s order.
 ## Interface
 
 Stored values preserve tuple, struct, variant, list, and abstract kinds
-(using compact 1-byte kind framing), including in unions: abstract values
-carry their bare type name tag alongside their `Cast` data, so unions of
-abstract types with distinct names — such as `[B, i64]`,
-`[Array<B>, Array<i64>]`, and `[Meters, Feet]` — round-trip faithfully
-across keys, values, cursors, and subscriptions. Because the tag is the
-bare type name, `db::tree` and `db::txn::tree` require `PackData`, which
-refuses any union holding two distinct abstract types with the same bare
-name (such as `[Id<`User>, Id<`Order>]` or `[ma::Id, mb::Id]`); wrap
-colliding members in distinct variants.
+(using compact 1-byte kind framing), and an abstract value carries its bare
+type name beside its `Cast` data, so a key or a value of a union type reads
+back as the member that wrote it, from a get, a cursor or a subscription.
+It is converted only when no member could have written it, as when the
+tree's type has changed since. Because the tag is the bare type name,
+`db::tree` and `db::txn::tree` require `PackData`, which refuses a union
+where two members could store the same value and mean different abstract
+types of one name by it (such as ``[Id<`User>, Id<`Order>]`` or
+`[ma::Id, mb::Id]`); wrap such members in distinct variants.
 
 Older unmarked records remain readable when their tree metadata is
 compatible, but an erased kind cannot be recovered at an ambiguous union.

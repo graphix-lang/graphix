@@ -8,7 +8,7 @@ pub(crate) mod tests;
 use convert::{
     Form, carries_tag, convert, convert_text, fields_in_own_class, holds_exactly,
     holds_rounded, in_own_class, lacks_field, map_from_entries, members_by_class,
-    merge_primitives, overflowed, own_class, parsed_scalar, refusal,
+    merge_primitives, names_tag, overflowed, own_class, parsed_scalar, refusal,
     strip_abstract_markers, takes_array, takes_scalar, text_scalars, unwrapped,
 };
 use shape::rep_head;
@@ -44,6 +44,9 @@ pub enum IsAFlags {
     /// nothing instead of everything: "does this type describe v"
     /// rather than "could v inhabit it".
     Strict,
+    /// `v` is marked data, in which an abstract value is data tagged with
+    /// its type's name: an abstract type holds what carries its tag.
+    Stored,
 }
 
 thread_local! {
@@ -254,6 +257,9 @@ struct CastCx {
     /// The abstract types whose representation `own_class` is judging,
     /// with the value.
     abstracts_active: LPooled<AHashSet<(AbstractId, usize)>>,
+    /// Which members marked data was written as, each name decided once a
+    /// value.
+    stored: IsAHist,
     /// Whether the walk is inside a union's reading.
     in_union: bool,
     /// The values the walk built, kept to the end of the cast: the walk
@@ -300,6 +306,8 @@ enum Holds {
 
 impl Holds {
     const KEEPING: [Holds; 3] = [Holds::Exactly, Holds::Rounded, Holds::Partly];
+    const ALL: [Holds; 4] =
+        [Holds::Exactly, Holds::Rounded, Holds::Partly, Holds::Overflowed];
 }
 
 /// Which side of the line between integers and reals a number is on.
@@ -406,6 +414,7 @@ impl CastCx {
             own_class: LPooled::take(),
             own_class_active: LPooled::take(),
             abstracts_active: LPooled::take(),
+            stored: IsAHist::default(),
             in_union: false,
             kept: LPooled::take(),
             cuts: 0,
@@ -472,6 +481,16 @@ impl CastCx {
         (r, d)
     }
 
+    // CR claude for claude: [perf/medium] Stored data of a GENERIC recursive type
+    // that must convert (written under an older declaration, so no member is one it
+    // was written as) costs twice as much a level to read back:
+    // `` L<'a> = [`Cons('a, L<'a>), `Cons(i64, L<'a>), `Nil] `` read from a chain of
+    // `u64` takes 1.57, 1.95 and 9.2 G debug instructions at 10, 12 and 16 levels,
+    // where the same type without the parameter is flat. Each member's expansion makes
+    // the parameters of the `L` inside it anew, and `read` and `own_class` are keyed by
+    // that allocation, so no level finds what another decided. All builds back to
+    // 02006be5a. probe:
+    // design/review-2026-12-26/repro/fix27-b-06-convert-a-generic-chain.gx (fix27-b-06)
     /// The expansion of the reference `t`, made once a cast.
     fn expand(&mut self, env: &Env, t: &Type, tr: &TypeRef) -> Option<Type> {
         let Some(def) = tr.def_key() else { return t.lookup_ref(env).ok() };
@@ -479,9 +498,25 @@ impl CastCx {
         if let Some((_, t)) = self.expanded.get(&ek) {
             return Some(t.clone());
         }
-        let x = t.lookup_ref(env).ok()?;
+        // one expansion for both, so what `stored` decided of its parts holds
+        let x = match self.stored.expanded.get(&ek) {
+            Some((_, Some(x))) => x.clone(),
+            _ => t.lookup_ref(env).ok()?,
+        };
         self.expanded.insert(ek, (tr.params.clone(), x.clone()));
         Some(x)
+    }
+
+    /// Whether the marked data `v` may be what a value of `t` was written
+    /// as; under `Strict`, where every part of `t` says so.
+    fn written_as(
+        &mut self,
+        env: &Env,
+        t: &Type,
+        v: &Value,
+        flags: BitFlags<IsAFlags>,
+    ) -> bool {
+        t.is_a_int(env, &mut self.stored, flags | IsAFlags::Stored, v)
     }
 
     /// Keep `v`, a value the walk built, at an address no other value takes
@@ -515,7 +550,7 @@ impl CastCx {
 /// root, so an address is one value.
 #[derive(Default)]
 pub(super) struct IsAHist {
-    met: AHashMap<((super::TypeDefId, usize), usize), Met>,
+    met: AHashMap<((super::TypeDefId, usize), usize, BitFlags<IsAFlags>), Met>,
     expanded: AHashMap<(super::TypeDefId, usize), (TypSlice<Type>, Option<Type>)>,
     cuts: usize,
 }
@@ -1372,13 +1407,15 @@ impl Type {
     }
 
     /// The union `ts`'s reading of `v`, as `cast_int` takes one, over its
-    /// members past every union in them ([`members_by_class`]): when `v`
-    /// is statically an array (`array`), an array member it inhabits; else
-    /// a member whose tag it carries and whose payload it is written as;
-    /// else the members it is written as ([`Form`]; for unmarked data a
-    /// tuple of its length and then a struct first), then the other tagged
-    /// members, then for text the members of the class of the scalar it
-    /// parses as, then the rest, each group as [`Self::tier`] reads it.
+    /// members past every union in them ([`members_by_class`]): marked
+    /// data by a member it was written as ([`CastCx::written_as`]), and as
+    /// other data only where it was written as none; when `v` is statically
+    /// an array (`array`), an array member it inhabits; else a member whose
+    /// tag it carries and whose payload it is written as; else the members
+    /// it is written as ([`Form`]; for unmarked data a tuple of its length
+    /// and then a struct first), then the other tagged members, then for
+    /// text the members of the class of the scalar it parses as, then the
+    /// rest, each group as [`Self::tier`] reads it.
     #[allow(clippy::too_many_arguments)]
     fn cast_member(
         &self,
@@ -1419,6 +1456,27 @@ impl Type {
         }
         let ts = || members.iter().map(|t| &**t);
         let marked = cx.input == CastInput::Marked;
+        if marked {
+            for flags in [IsAFlags::Strict.into(), BitFlags::empty()] {
+                let mut written = false;
+                let mut refused = None;
+                for t in ts() {
+                    if !cx.written_as(env, t, v, flags) {
+                        continue;
+                    }
+                    written = true;
+                    let one = SmallVec::from_iter([t]);
+                    match self.tier(env, cx, src, v, &[&one], true, &Holds::ALL) {
+                        Ok(r) => return Ok(r),
+                        Err(e) => deepest(&mut refused, e),
+                    }
+                }
+                if written {
+                    return Err(refused
+                        .unwrap_or_else(|| self.cast_fail("no member admits it", v)));
+                }
+            }
+        }
         let arrays: SmallVec<[&Type; 4]> = match array {
             false => SmallVec::new(),
             true => ts()
@@ -1781,7 +1839,7 @@ impl Type {
                     }
                 };
                 let Some(t) = t else { return false };
-                let key = (rk, (v as *const Value).addr());
+                let key = (rk, (v as *const Value).addr(), flags);
                 match hist.met.entry(key) {
                     Entry::Occupied(e) => match *e.get() {
                         Met::Decided(r) => return r,
@@ -1803,6 +1861,13 @@ impl Type {
                     false => hist.met.remove(&key),
                 };
                 r
+            }
+            // `array`, `map` and `error` say nothing of what `v` holds
+            Type::Primitive(_)
+                if flags.contains(IsAFlags::Stored | IsAFlags::Strict)
+                    && matches!(v, Value::Array(_) | Value::Map(_) | Value::Error(_)) =>
+            {
+                false
             }
             Type::Primitive(t) => rep::kind(v).is_none() && t.contains(Typ::get(&v)),
             Type::Abstract { id, params } => match v {
@@ -1830,7 +1895,7 @@ impl Type {
                         }
                     }
                 }
-                _ => false,
+                v => flags.contains(IsAFlags::Stored) && names_tag(env, id, v),
             },
             Type::Any => !flags.contains(IsAFlags::Strict),
             // `Any` elements: test the runtime class without walking.

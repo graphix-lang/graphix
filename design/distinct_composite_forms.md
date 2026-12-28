@@ -62,12 +62,13 @@ arrays need no tag.
   `validate_marked_data` (markers only in composite headers, sorted
   struct fields, variant tags, list tails, abstract tags). Other abstract
   values remain forbidden. Abstract values cross through `Cast` and carry
-  their `Kind::Abstract` bare type name tag, so unions of abstract types
-  with distinct names (such as `[B, i64]` and `[Meters, Feet]`) round-trip
-  faithfully; unions of distinct abstract types sharing one bare name
-  (such as `[Id<`User>, Id<`Order>]` or `[ma::Id, mb::Id]`) are refused
-  statically by the `PackData` bound on `pack` and `db` (keeping `Data`
-  permissive for `sys::net` and keeping the compact wire format unchanged).
+  their `Kind::Abstract` bare type name tag. A union reads such a value
+  back as the member it was written as (Casts, below), so the `PackData`
+  bound on `pack` and `db` refuses a union only where two members could
+  store one value and abstract types of one bare name in it differ:
+  `[Id<`User>, Id<`Order>]`, `[ma::Id, mb::Id]`, but not
+  `[(Id<`User>, i64), (Id<`Order>, u64)]`, which the numbers tell apart
+  (`wire_meet`, `typ/textdata.rs`). `sys::net` keeps `Data`.
 - Rust readers (the derives, and the gui/tui hand impls that read a
   bare variant as a string) either see stripped values or learn the
   marker.
@@ -116,7 +117,17 @@ orders apart as a value still does: a store's keys and values
 (`write_marked_data`). Every reader casts, and db reads every stored value
 back through its cast (`data_target`).
 
-**Casts.** A union target tries the members of the value's own class
+**Casts.** Marked data (pack, db, `str::parse`) reads as the member of a
+union it was written as: one its stored form is a value of, an abstract
+type holding what carries its tag (`CastCx::written_as`, `is_a` under
+`IsAFlags::Stored`). A member every part of which says so comes before one
+that holds it through a part taking any value (`Any`, an open variable, the
+primitive `array`, `map` or `error`), which would read an abstract as its
+data. A member it was written as that refuses it (a `from_value`'s error)
+is the answer, never another member. Only a value written as no member (by
+an older or newer declaration) converts, as all other data does.
+
+For other data, a union target tries the members of the value's own class
 first. A marked value's own class is its kind. Unmarked data is in the
 class of every member it is written as, at every depth (`in_own_class`):
 a tuple is an array of its length, a struct the pairs naming every field,
@@ -273,8 +284,8 @@ values in Rust use `rep` or a `GraphixShape` derive.
   their reader, `rep::decode_marked_data`, decodes compact framing and
   legacy `< 0x80` data, admitting markers only in well-formed composites
   and tagged abstracts, with no other abstract value admitted. `pack` and
-  `db` require `PackData` (`Data` plus no union holding two distinct
-  abstract types with the same bare name), while `sys::net` keeps `Data`.
+  `db` require `PackData` (`Data` plus no union two members of which could
+  store one value with different abstract types of one bare name in it), while `sys::net` keeps `Data`.
   Image reads admit markers within the image session.
   A primitive `array` holds
   arrays only; `cast<string>` of a bare variant is its tag.
