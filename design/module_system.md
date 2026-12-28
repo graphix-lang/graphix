@@ -799,7 +799,26 @@ forward `mod`s visible). The terminal name may not exist yet
 (`use self::sub::x` may legitimately precede `mod sub;` in body order):
 the entry is stored and re-checked when the enclosing top-level
 statement finishes compiling, so a typo'd import still errors at the
-right position. Glob items validate the module path only. Renames key
+right position. Glob items validate the module path only.
+
+A `use` whose first segment a module of its own list may bring waits for
+that module, and is never read past it: after `mod ui; use ui::*;` or
+`use ui::list;`, the `list` of `use list::len` is `ui::list` where `ui`
+declares one, not the package. The list is open (`Env::open_list`) before its
+uses install (`install_uses_in`), so the lookup refuses such a name
+(`ChangesLater`) and the `use` stays in `WaitingUses` until the `mod` has
+compiled; the names it binds are refused above that. What a glob of a
+module can bring as a path segment is known from the module's text
+(`ListModule::provides`: its interface's modules and traits, else its
+body's), so a `use str::len` beside `use ui::*` waits only where `ui`
+declares a `str`. An interface is bound before its implementation's
+modules compile, so its own `use` cannot wait: one that would is refused,
+and goes in the implementation (`drain_sig_uses_in`). Pins:
+`lang::modules::{a_use_goes_through_what_a_declared_module_brings,
+a_name_of_a_use_that_waits_is_refused_above_the_module,
+an_interface_use_through_its_own_module_is_refused}`.
+
+Renames key
 the entry under the `as` name; `use m` alone stores a module-kind entry.
 Use segments accept type names (an uppercase interior segment refuses
 at resolution), which `use super::{Client, Response}` needs.

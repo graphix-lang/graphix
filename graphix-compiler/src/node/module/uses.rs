@@ -1,11 +1,12 @@
 use crate::{
     CFlag, CompileCtx, Node, PendingImport, Scope,
     env::{
-        Env, Glob, ImportEntry, Redeclared, UseAnchor, UseSite, WaitingGlob, WaitingUse,
+        ChangesLater, Env, Glob, ImportEntry, ListModule, OpenList, Redeclared,
+        Unsettled, UseAnchor, UseSite, WaitingGlob, WaitingUse,
     },
     expr::{
-        At, CatchRole, Expr, ExprKind, ModPath, ModuleKind, Name, Origin, SeqKind,
-        UseItem, seq::SEQ_READS,
+        At, CatchRole, Expr, ExprKind, ModPath, ModuleKind, Name, Origin, SeqKind, Sig,
+        SigKind, UseItem, seq::SEQ_READS,
     },
     ide::ModuleRefSite,
     node::Nop,
@@ -104,6 +105,51 @@ pub(crate) fn declares_module(e: &Expr) -> bool {
     declares
 }
 
+/// The modules and traits a glob of the module `value` brings.
+fn provided_modules(value: &ModuleKind) -> Option<SmallVec<[CompactString; 4]>> {
+    let of_sig = |sig: &Sig| {
+        let named = sig.items.iter().filter_map(|si| match &si.kind {
+            SigKind::Module(m) => Some(m.as_str().into()),
+            SigKind::Trait(t) => Some(t.name.as_str().into()),
+            _ => None,
+        });
+        named.collect()
+    };
+    match value {
+        ModuleKind::Unresolved { .. } => None,
+        ModuleKind::Dynamic { sig, .. } | ModuleKind::Resolved { sig: Some(sig), .. } => {
+            Some(of_sig(sig))
+        }
+        ModuleKind::Resolved { sig: None, exprs, .. } => {
+            let mut names = SmallVec::new();
+            for e in exprs.iter() {
+                declared_modules(e, &mut |name| names.push(name.as_str().into()));
+                if let ExprKind::Trait(t) = &e.kind {
+                    names.push(t.name.as_str().into())
+                }
+            }
+            Some(names)
+        }
+    }
+}
+
+/// The modules the statements `exprs` declare in their own list.
+pub(crate) fn list_modules<'a>(
+    exprs: impl Iterator<Item = &'a Expr>,
+) -> SmallVec<[ListModule; 4]> {
+    let mut modules = SmallVec::new();
+    for (stmt, e) in exprs.enumerate() {
+        declared_module_decls(e, &mut |name, value| {
+            modules.push(ListModule {
+                stmt,
+                name: name.as_str().into(),
+                provides: provided_modules(value),
+            })
+        });
+    }
+    modules
+}
+
 /// Names a `use` item list binds in the current scope (non-glob items).
 pub(super) fn items_bound_names<'a>(
     items: &'a [UseItem],
@@ -176,11 +222,19 @@ fn use_trait_segments<'a>(
     items_trait_segments(items, at_mod_root)
 }
 
+/// A `use` statement not installed yet.
+struct Waiting<'a> {
+    stmt: usize,
+    e: &'a Expr,
+    /// Its path is read through what a declaration still to come may bring.
+    changes_later: bool,
+}
+
 /// `use` statements in a statement list that could not be installed when
 /// the list opened because their path crosses a `mod` or `trait` the list
 /// itself declares; retried after each such declaration compiles.
 pub(crate) struct WaitingUses<'a> {
-    waiting: SmallVec<[(usize, &'a Expr); 8]>,
+    waiting: SmallVec<[Waiting<'a>; 8]>,
     modules: SmallVec<[&'a str; 8]>,
     traits: SmallVec<[(usize, &'a str); 4]>,
     settled_from: usize,
@@ -205,7 +259,18 @@ fn item_first_segment(item: &UseItem, at_mod_root: bool) -> Option<(&str, usize)
 
 impl<'a> WaitingUses<'a> {
     pub(crate) fn is_waiting(&self, stmt: usize) -> bool {
-        self.waiting.iter().any(|(i, _)| *i == stmt)
+        self.waiting.iter().any(|w| w.stmt == stmt)
+    }
+
+    /// Whether the list declares a module or a trait.
+    pub(crate) fn brings(&self) -> bool {
+        !self.modules.is_empty() || !self.traits.is_empty()
+    }
+
+    /// Each module and trait the list declares, `true` for a module.
+    pub(crate) fn declared(&self) -> impl Iterator<Item = (&'a str, bool)> {
+        let modules = self.modules.iter().map(|m| (*m, true));
+        modules.chain(self.traits.iter().map(|(_, t)| (*t, false)))
     }
 
     fn unsettled_entries(
@@ -213,7 +278,7 @@ impl<'a> WaitingUses<'a> {
     ) -> (SmallVec<[WaitingUse; 8]>, SmallVec<[WaitingGlob; 4]>) {
         let mut uses = SmallVec::new();
         let mut globs = SmallVec::new();
-        if self.waiting.is_empty() {
+        if self.waiting.is_empty() || !self.brings() {
             return (uses, globs);
         }
         // Map reachable names to `Some(stmt_idx)` when they name an uncompiled
@@ -231,15 +296,18 @@ impl<'a> WaitingUses<'a> {
             smallvec::smallvec![false; self.waiting.len()];
         loop {
             let mut progress = false;
-            for (idx, &(_, e)) in self.waiting.iter().enumerate() {
+            for (idx, &Waiting { e, changes_later, .. }) in
+                self.waiting.iter().enumerate()
+            {
                 if marked[idx] {
                     continue;
                 }
                 let ExprKind::Use { names, .. } = &e.kind else { continue };
-                let depends = names.iter().any(|item| {
-                    item_first_segment(item, self.at_mod_root)
-                        .is_some_and(|(lead, _)| reachable.contains_key(lead))
-                });
+                let depends = changes_later
+                    || names.iter().any(|item| {
+                        item_first_segment(item, self.at_mod_root)
+                            .is_some_and(|(lead, _)| reachable.contains_key(lead))
+                    });
                 if depends {
                     marked[idx] = true;
                     progress = true;
@@ -263,7 +331,7 @@ impl<'a> WaitingUses<'a> {
                 break;
             }
         }
-        for (idx, &(_, e)) in self.waiting.iter().enumerate() {
+        for (idx, &Waiting { e, .. }) in self.waiting.iter().enumerate() {
             if !marked[idx] {
                 continue;
             }
@@ -298,13 +366,14 @@ impl<'a> WaitingUses<'a> {
         (uses, globs)
     }
 
-    pub(crate) fn record_unsettled(&self, later: &mut crate::env::Unsettled) {
+    fn record_waiting(&self, env: &mut Env, scope: &ModPath) {
         let (uses, globs) = self.unsettled_entries();
-        later.waiting_uses = uses;
-        later.waiting_globs = globs;
+        if !uses.is_empty() || !globs.is_empty() {
+            env.update_waiting_uses(scope, uses, globs)
+        }
     }
 
-    pub(crate) fn drain_installable_in(
+    fn drain_installable_in(
         &mut self,
         env: &mut Env,
         pending: &mut Vec<PendingImport>,
@@ -316,7 +385,7 @@ impl<'a> WaitingUses<'a> {
             let before = self.waiting.len();
             let mut i = 0;
             while i < self.waiting.len() {
-                let (_, e) = self.waiting[i];
+                let e = self.waiting[i].e;
                 // defer a path whose leading segment another waiting `use` in this
                 // list binds, so it never resolves against an outer module first
                 // CR claude for claude: [bug/medium] This holds back a `use` whose
@@ -333,16 +402,27 @@ impl<'a> WaitingUses<'a> {
                 // simply count as binding every lead. probe:
                 // design/review-2026-12-26/repro/x-scoping-use-order-with-glob.sh
                 // (x-scoping-05)
+                // 2026-12-28 claude: After the fix of (x-scoping-01) this order is the
+                // only way left for a list's use to be read past a glob of the list: of
+                // every order of mod ui, use ui::* and use list::len (or list::*, or
+                // list as l), the ones with the use above the glob still take the
+                // package's list. A glob that itself waits is the same case: in mod ui;
+                // use ui::sub::*; use list::len, where ui::sub declares list, the glob
+                // is not installed when list is looked up. When globs go first, an
+                // import must wait for a waiting glob too. ListModule::provides
+                // (env/lexical.rs) says what a glob of a module not compiled yet
+                // brings, so use str::len need not wait for one that brings no str.
                 let blocked = use_trait_segments(e, self.at_mod_root).any(|lead| {
                     self.traits
                         .iter()
                         .any(|(si, t)| *si >= self.settled_from && *t == lead)
                 }) || use_waiting_deps(e).any(|lead| {
-                    self.waiting.iter().enumerate().any(|(j, &(_, other))| {
-                        j != i && use_bound_names(other).any(|b| b == lead)
+                    self.waiting.iter().enumerate().any(|(j, other)| {
+                        j != i && use_bound_names(other.e).any(|b| b == lead)
                     })
                 });
                 if blocked {
+                    self.waiting[i].changes_later = false;
                     i += 1;
                     continue;
                 }
@@ -358,7 +438,10 @@ impl<'a> WaitingUses<'a> {
                     Err(err) if err.downcast_ref::<Redeclared>().is_some() => {
                         return Err(err).at(e);
                     }
-                    Err(_) => i += 1,
+                    Err(err) => {
+                        self.waiting[i].changes_later = err.is::<ChangesLater>();
+                        i += 1
+                    }
                 }
             }
             if self.waiting.is_empty() || self.waiting.len() == before {
@@ -379,12 +462,12 @@ impl<'a> WaitingUses<'a> {
         if self.waiting.is_empty() {
             return Ok(false);
         }
-        if self.drain_installable_in(env, pending, replace, scope)? {
-            let (uses, globs) = self.unsettled_entries();
-            env.update_waiting_uses(scope, uses, globs);
-            return Ok(true);
-        }
-        Ok(false)
+        // a waiting path is held back here, not by the entries of the list,
+        // its own among them
+        env.update_waiting_uses(scope, SmallVec::new(), SmallVec::new());
+        let installed = self.drain_installable_in(env, pending, replace, scope)?;
+        self.record_waiting(env, scope);
+        Ok(installed)
     }
 
     pub(crate) fn retry(
@@ -428,11 +511,15 @@ impl<'a> WaitingUses<'a> {
 /// throughout it. One whose path goes through a module another of the
 /// list imports is installed once that one is, whatever their order. One
 /// that cannot be installed yet (its path names a trait or submodule of a
-/// module the list declares) is returned in [`WaitingUses`] to record in
-/// [`crate::env::Unsettled`] and retry after each module or trait compiles;
-/// a `use` installed here is a no-op at its statement. An import whose
-/// target does not exist yet is pending, as one a statement installs is. A
-/// name the list declares twice is refused here ([`Redeclared`]).
+/// module the list declares, or goes through a name such a module may
+/// bring) is returned in [`WaitingUses`] to retry after each module or
+/// trait compiles; a `use` installed here is a no-op at its statement. An
+/// import whose target does not exist yet is pending, as one a statement
+/// installs is. A name the list declares twice is refused here
+/// ([`Redeclared`]).
+///
+/// Opens the list ([`Env::open_list`]): the entry it replaces is returned
+/// for [`Env::close_list`].
 pub(crate) fn install_uses_in<'a>(
     env: &mut Env,
     pending: &mut Vec<PendingImport>,
@@ -440,13 +527,14 @@ pub(crate) fn install_uses_in<'a>(
     scope: &ModPath,
     module: bool,
     exprs: &[&'a Expr],
-) -> Result<WaitingUses<'a>> {
+) -> Result<(WaitingUses<'a>, Option<OpenList>)> {
     let n = exprs.len();
     let waiting = exprs
         .iter()
         .copied()
         .enumerate()
         .filter(|&(i, e)| matches!(e.kind, ExprKind::Use { .. }) && (module || i + 1 < n))
+        .map(|(stmt, e)| Waiting { stmt, e, changes_later: false })
         .collect();
     let mut modules = SmallVec::new();
     let mut traits = SmallVec::new();
@@ -458,8 +546,18 @@ pub(crate) fn install_uses_in<'a>(
     }
     let at_mod_root = crate::mod_root(scope) == &*scope.0;
     let mut wu = WaitingUses { waiting, modules, traits, settled_from: 0, at_mod_root };
-    wu.drain_installable_in(env, pending, replace, scope)?;
-    Ok(wu)
+    let later = Unsettled {
+        modules: list_modules(exprs.iter().copied()),
+        traits: wu.traits.iter().map(|&(i, t)| (i, t.into())).collect(),
+        ..Unsettled::default()
+    };
+    let reopened = env.open_list(scope, later);
+    if let Err(e) = wu.drain_installable_in(env, pending, replace, scope) {
+        env.close_list(scope, reopened);
+        return Err(e);
+    }
+    wu.record_waiting(env, scope);
+    Ok((wu, reopened))
 }
 
 pub(crate) fn install_uses<'a>(
@@ -468,7 +566,7 @@ pub(crate) fn install_uses<'a>(
     scope: &Scope,
     module: bool,
     exprs: &[&'a Expr],
-) -> Result<WaitingUses<'a>> {
+) -> Result<(WaitingUses<'a>, Option<OpenList>)> {
     install_uses_in(
         &mut ctx.env,
         &mut ctx.pending_imports,
@@ -532,7 +630,7 @@ fn resolve_use_item(
     if let Some(g) = use_glob(env, scope, item)? {
         return Ok(UseInstall::Glob(g));
     }
-    // CR claude for claude: [bug/medium] The prefix is resolved before the list's own
+    // XCR claude for claude: [bug/medium] The prefix is resolved before the list's own
     // modules have compiled, by a lookup that does not refuse a name such a module may
     // still provide (`Env::use_anchor` goes through `canonical_modpath`, which does not
     // settle). In `mod ui; use ui::list; use list::len; len([<1, 2>])` the import of
@@ -544,6 +642,19 @@ fn resolve_use_item(
     // list's modules must then be recorded as unsettled before `install_uses` runs.
     // probe: design/review-2026-12-26/repro/x-scoping-use-prefix-takes-package.sh
     // (x-scoping-01)
+    // 2026-12-28 claude: The list is open (its modules and traits recorded,
+    // install_uses_in) before its uses install, so a prefix a module of the list may
+    // bring is refused by the settling lookup and the use waits in WaitingUses until
+    // the mod has compiled; the names it binds are refused above that. What a glob of a
+    // module brings as a path segment is read off the module's text
+    // (ListModule::provides), so use str::len beside use ui::* still installs at once.
+    // An interface's use through its own module's name took the package too and is
+    // refused with where to write it. Fail without the fix:
+    // lang::modules::{a_use_goes_through_what_a_declared_module_brings,
+    // a_name_of_a_use_that_waits_is_refused_above_the_module,
+    // an_interface_use_through_its_own_module_is_refused,
+    // an_interface_names_a_type_of_its_modules_module_by_path}. A use written above the
+    // glob it goes through is (x-scoping-05).
     let anchor = env.use_anchor(scope, prefix)?;
     let (target, keyword_anchored) = match anchor {
         Some(UseAnchor::Chain(a)) => (modpath(a), true),

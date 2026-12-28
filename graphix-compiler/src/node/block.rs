@@ -385,8 +385,9 @@ pub(crate) fn compile_block_children<'a>(
         }),
     );
     let pending = ctx.pending_imports.len();
-    let mut waiting_uses = match module::install_uses(ctx, flags, scope, module, &exprs) {
-        Ok(wu) => wu,
+    let installed = module::install_uses(ctx, flags, scope, module, &exprs);
+    let (mut waiting_uses, reopened) = match installed {
+        Ok(installed) => installed,
         Err(e) => {
             if declares_types {
                 ctx.block_typedefs.pop();
@@ -395,23 +396,7 @@ pub(crate) fn compile_block_children<'a>(
             return Err(e);
         }
     };
-    let mut later = env::Unsettled::default();
-    for (i, e) in exprs.iter().enumerate() {
-        module::declared_modules(e, &mut |name| {
-            later.modules.push((i, name.name.as_str().into()))
-        });
-        if let ExprKind::Trait(t) = &e.kind {
-            later.traits.push((i, t.name.as_str().into()));
-        }
-    }
-    // each module and trait the list declares, `true` for a module
-    let declared_once: SmallVec<[(CompactString, bool); 8]> = (later.modules.iter())
-        .map(|(_, name)| (name.clone(), true))
-        .chain(later.traits.iter().map(|(_, name)| (name.clone(), false)))
-        .collect();
-    waiting_uses.record_unsettled(&mut later);
-    let brings = !later.is_empty();
-    let reopened = ctx.env.open_list(list, later);
+    let brings = waiting_uses.brings();
     let mut scope = scope.clone();
     let mut children: LPooled<Vec<Node>> = LPooled::take();
     let mut catches: LPooled<Vec<usize>> = LPooled::take();
@@ -532,9 +517,9 @@ pub(crate) fn compile_block_children<'a>(
         ctx.block_typedefs.pop();
     }
     let compiled = compiled.and_then(|()| {
-        declared_once
-            .iter()
-            .try_for_each(|(n, module)| ctx.env.check_import_beside(list, n, *module))
+        waiting_uses
+            .declared()
+            .try_for_each(|(n, module)| ctx.env.check_import_beside(list, n, module))
     });
     if compiled.is_ok() {
         module::settle_list_imports(ctx, pending)

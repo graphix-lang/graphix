@@ -1,7 +1,7 @@
 use super::{
-    Bind, BlockHit, ChangesLater, Env, Glob, ImportEntry, WaitingGlob, WaitingUse,
-    chain_levels, crosses_body, is_block_scope, lexical::written_level, same_origin,
-    scope_is_under, scope_kind,
+    Bind, BlockHit, ChangesLater, Env, Glob, ImportEntry, ListModule, WaitingGlob,
+    WaitingUse, chain_levels, crosses_body, is_block_scope, lexical::written_level,
+    same_origin, scope_is_under, scope_kind,
 };
 use crate::{
     BindId,
@@ -332,7 +332,7 @@ impl Env {
                     e.used.store(true, Ordering::Relaxed);
                     return Ok(LookupHit::Found(t));
                 }
-                if settle && let Some(m) = self.unsettled_module(&e.scope) {
+                if settle && let Some((m, _)) = self.unsettled_module(&e.scope) {
                     return Err(anyhow!(ChangesLater(format_compact!(
                         "{n} names what a `use` of this {kind} imports from module \
                          {}, which a later statement declares: declare the module \
@@ -358,9 +358,17 @@ impl Env {
             for g in sn.globs.iter() {
                 if settle
                     && let Glob::Module(m) = g
-                    && let Some(m) = self.unsettled_module(m)
+                    && let Some((at, later)) = self.unsettled_module(m)
                 {
-                    later_module = Some(m);
+                    let brings = ns != NameNs::Module
+                        || at != m.as_ref()
+                        || later
+                            .provides
+                            .as_ref()
+                            .is_none_or(|p| p.iter().any(|k| k == n));
+                    if brings {
+                        later_module = Some(at);
+                    }
                     continue;
                 }
                 if let Some((at, t)) = g.find(n, &mut |lvl, name| f(lvl, name, false)) {
@@ -425,7 +433,7 @@ impl Env {
     pub fn list_declares_module(&self, level: &str, name: &str) -> bool {
         self.unsettled
             .get(level)
-            .is_some_and(|(l, _)| l.modules.iter().any(|(_, k)| k.as_str() == name))
+            .is_some_and(|(l, _)| l.modules.iter().any(|m| m.name == name))
     }
 
     /// Consume the pre-declaration of module `name` at `level`, returning
@@ -433,7 +441,7 @@ impl Env {
     /// hits the duplicate guard.
     pub fn claim_predeclared_module(&mut self, level: &str, name: &str) -> bool {
         let Some((l, _)) = self.unsettled.get_mut_cow(level) else { return false };
-        if !l.modules.iter().any(|(_, k)| k.as_str() == name)
+        if !l.modules.iter().any(|m| m.name == name)
             || l.claimed_modules.iter().any(|k| k.as_str() == name)
         {
             return false;
@@ -458,8 +466,9 @@ impl Env {
     }
 
     /// The module at or around `m` that a list being compiled declares
-    /// in a statement it has not reached: nothing it holds is known yet.
-    fn unsettled_module<'a>(&self, m: &'a str) -> Option<&'a str> {
+    /// in a statement it has not reached: of what it holds, only what
+    /// [`ListModule::provides`] says is known yet.
+    fn unsettled_module<'a>(&self, m: &'a str) -> Option<(&'a str, &ListModule)> {
         if self.unsettled.is_empty() && self.lexical.open.is_empty() {
             return None;
         }
@@ -469,9 +478,10 @@ impl Env {
             let name = Path::basename(at)?;
             if let Some((l, from)) =
                 self.unsettled.get(parent).or_else(|| self.lexical.open.get(parent))
-                && l.modules.iter().any(|(i, k)| i >= from && k.as_str() == name)
+                && let Some(m) =
+                    l.modules.iter().find(|m| m.stmt >= *from && m.name == name)
             {
-                return Some(at);
+                return Some((at, m));
             }
             at = parent;
         }

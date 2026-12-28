@@ -7,7 +7,7 @@ pub use sig::check_script_sig;
 pub(crate) use sig::{drain_sig_uses_in, format_sealed_sink};
 pub(crate) use uses::{
     compile_use, compile_use_items, compile_use_items_at, declared_modules,
-    declares_module, install_uses, install_uses_in, settle_list_imports,
+    declares_module, install_uses, install_uses_in, list_modules, settle_list_imports,
 };
 
 use sig::{
@@ -352,7 +352,7 @@ impl Module {
         ctx.env.declare_module_site(&scope.lexical, &spec.ori, spec.pos);
         let outside = ctx.env.clone();
         let sig_decls =
-            bind_sig(ctx, &scope, &sig).context("binding module signature")?;
+            bind_sig(ctx, &scope, &sig, &[]).context("binding module signature")?;
         // the body sees what the sig imports and nothing else, so an import
         // is a grant: it must name something here, and is never unused
         if let Some(names) = ctx.env.names.get(&scope.lexical) {
@@ -448,7 +448,7 @@ impl Module {
         let mut env = ctx.env.lexical();
         // the module's own path must be visible from inside it
         env.modules.insert_cow(scope.lexical.clone());
-        let sig_decls = bind_sig(ctx, &scope, &sig).with_context(|| {
+        let sig_decls = bind_sig(ctx, &scope, &sig, &exprs).with_context(|| {
             format_compact!("binding signature for module {}", scope.lexical)
         })?;
         let mut t = Self::with(

@@ -9,7 +9,7 @@ use crate::{
     ide::IdeMode,
     node::module::{
         compile_use_items_at, declared_modules, declares_module, drain_sig_uses_in,
-        install_uses_in,
+        install_uses_in, list_modules,
     },
     typ::Type,
 };
@@ -412,7 +412,7 @@ impl<'a> EnvFreeRefs<'a> {
                 self.env.lexical.modules.insert_cow(ModPath(scope.append(name)));
             });
         }
-        let mut waiting_uses = install_uses_in(
+        let (mut waiting_uses, reopened) = install_uses_in(
             &mut self.env,
             &mut self.pending,
             self.replace,
@@ -420,21 +420,8 @@ impl<'a> EnvFreeRefs<'a> {
             module,
             &refs,
         )
-        .ok();
-        let mut later = Unsettled::default();
-        for (i, e) in refs.iter().enumerate() {
-            declared_modules(e, &mut |name| {
-                later.modules.push((i, name.name.as_str().into()));
-            });
-            if let ExprKind::Trait(t) = &e.kind {
-                later.traits.push((i, t.name.as_str().into()));
-            }
-        }
-        if let Some(wu) = &waiting_uses {
-            wu.record_unsettled(&mut later);
-        }
-        let brings = !later.is_empty();
-        let reopened = self.env.open_list(scope, later);
+        .map_or((None, None), |(wu, reopened)| (Some(wu), reopened));
+        let brings = waiting_uses.as_ref().is_some_and(|wu| wu.brings());
         if let Some(pat) = prefix_pat {
             self.bind_pattern(scope, pat);
         }
@@ -507,10 +494,13 @@ impl<'a> EnvFreeRefs<'a> {
                 }
             }
         }
-        self.env.close_list(scope, reopened);
+        if waiting_uses.is_some() {
+            self.env.close_list(scope, reopened);
+        }
     }
 
-    fn bind_sig_for_names(&mut self, mod_scope: &ModPath, sig: &Sig) {
+    fn bind_sig_for_names(&mut self, mod_scope: &ModPath, sig: &Sig, body: &[Expr]) {
+        let modules = list_modules(body.iter());
         self.env.lexical.modules.insert_cow(mod_scope.clone());
         for si in sig.items.iter() {
             if let SigKind::Module(m) = &si.kind {
@@ -544,6 +534,7 @@ impl<'a> EnvFreeRefs<'a> {
             mod_scope,
             &mut waiting_uses,
             &uncompiled_traits,
+            &modules,
         );
         for (i, si) in sig.items.iter().enumerate() {
             if let SigKind::Trait(t) = &si.kind {
@@ -561,6 +552,7 @@ impl<'a> EnvFreeRefs<'a> {
                         mod_scope,
                         &mut waiting_uses,
                         &uncompiled_traits,
+                        &modules,
                     );
                 }
             }
@@ -617,7 +609,7 @@ impl<'a> EnvFreeRefs<'a> {
         let mod_scope = ModPath(scope.append(name));
         let mut inner_lexical = self.env.lexical.clone();
         inner_lexical.modules.insert_cow(mod_scope.clone());
-        self.bind_sig_for_names(&mod_scope, sig);
+        self.bind_sig_for_names(&mod_scope, sig, exprs);
         self.env.swap_lexical(&mut inner_lexical);
         self.walk_block_at(&mod_scope, exprs, true, None, None);
         self.env.swap_lexical(&mut inner_lexical);
@@ -808,7 +800,7 @@ impl<'a> EnvFreeRefs<'a> {
                 ModuleKind::Dynamic { sig, source } => {
                     self.expr(scope, source);
                     let mod_scope = ModPath(scope.append(name));
-                    self.bind_sig_for_names(&mod_scope, sig);
+                    self.bind_sig_for_names(&mod_scope, sig, &[]);
                     for si in sig.items.iter() {
                         if let SigKind::Trait(t) = &si.kind {
                             self.walk_trait_defaults(&mod_scope, t);

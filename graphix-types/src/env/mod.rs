@@ -11,7 +11,7 @@ pub use abstracts::{AbstractRep, EphemeralKeep, InAbstracts, current_abstracts};
 pub(crate) use abstracts::{EphemeralAbstract, current_abstracts_slot};
 pub use lexical::{
     ActiveLoads, BlockNames, ChangesLater, Glob, ImportEntry, InputHold, InputTables,
-    Lexical, LoadToken, OpenList, Redeclared, ScopeNames, Unsettled, UseSite,
+    Lexical, ListModule, LoadToken, OpenList, Redeclared, ScopeNames, Unsettled, UseSite,
     WaitingGlob, WaitingUse,
 };
 pub use resolve::{NameNs, TypeName, UseAnchor};

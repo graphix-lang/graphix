@@ -4119,6 +4119,81 @@ run!(
     ; FuseExpect::Jit
 );
 
+// A `use` read through what a module of its list brings waits for the
+// module; one no module of the list can bring installs at once.
+run!(
+    a_use_goes_through_what_a_declared_module_brings,
+    prints(
+        r#"[["ui", "ui", "ui", "ui", "ui", "ui"], ["ui", "ui"], ["ui", "ui", "ui"], [i64:3, "`Read", i64:3], "t"]"#
+    ),
+    "/test.gx" => r#"
+        let glob = { mod ui; use ui::*; use list::len; len([<1, 2>]) };
+        let import = { mod ui; use ui::list; use list::len; len([<1, 2>]) };
+        let through = { mod ui; use ui::*; use list::*; len([<1, 2>]) };
+        let renamed = { mod ui; use ui::*; use list as l; l::len([<1, 2>]) };
+        let bare = { mod ui; use ui::*; use list; list::len([<1, 2>]) };
+        let group = { mod ui; use ui::*; use {list::len, str::len as slen}; select slen("abc") { 3 => len([<1, 2>]), _ => "" } };
+        let called = |x| { mod ui; use ui::*; use list::len; len(x) };
+        let slots = array::map([[<1>]], |x| { mod ui; use ui::*; use list::len; len(x) });
+        let later = { mod a; use ui::*; mod ui; use list::len; len([<1, 2>]) };
+        let iface = { mod s; (s::r, s::q) };
+        let pkg = { use ui::*; use str::len; let n = len("abc"); mod ui; n };
+        let above = { use ui::*; use sys::fs::Mode; type Op = {mode: Mode}; let o: Op = {mode: `Read}; mod ui; "[o.mode]" };
+        let direct = { let n = str::len("abc"); use ui::*; mod ui; n };
+        let tr = { mod t; use t::*; use Collection::map; map(1) };
+        let result = (
+            (glob, import, through, renamed, bare, group),
+            (called([<1, 2>]), slots[0]$),
+            (later, iface.0, iface.1),
+            (pkg, above, direct),
+            tr
+        )
+    "#,
+    "/test/ui.gx" => "mod list",
+    "/test/ui/list.gx" => r#"let len = |x| "ui""#,
+    "/test/a.gx" => "let y = 1",
+    "/test/t.gx" => r#"trait Collection { val map: fn(self) -> string }; impl Collection for i64 { let map = |x| "t" }"#,
+    "/test/s.gxi" => "mod ui; use ui::*; use str::len as slen; val r: string; val q: string",
+    "/test/s.gx" => r#"use list::len; let r = len([<1, 2>]); let q = select slen("abc") { 3 => "ui", _ => "" }"#,
+    "/test/s/ui.gx" => "mod list",
+    "/test/s/ui/list.gx" => r#"let len = |x| "ui""#
+    ; FuseExpect::Jit
+);
+
+// The name such a `use` binds is read above the module as no other's.
+run!(
+    a_name_of_a_use_that_waits_is_refused_above_the_module,
+    refused("count names what a `use` of this module (`use list::count`) imports from a declaration later in this module"),
+    "/test.gx" => "use ui::list; let result = count(1); mod ui; use list::count",
+    "/test/ui.gx" => "mod list",
+    "/test/ui/list.gx" => "let count = |x| x"
+    ; FuseExpect::None
+);
+
+// An interface is bound before its modules compile: the package of the name
+// is not what its `use` means.
+run!(
+    an_interface_use_through_its_own_module_is_refused,
+    refused("write this `use` in the implementation"),
+    "/test.gx" => "mod s; let result = s::r",
+    "/test/s.gxi" => "mod ui; use ui::*; use list::len; val r: string",
+    "/test/s.gx" => r#"let r = "[len([<1, 2>])]""#,
+    "/test/s/ui.gx" => "mod list",
+    "/test/s/ui/list.gx" => r#"let len = |x| "ui""#
+    ; FuseExpect::None
+);
+
+run!(
+    an_interface_names_a_type_of_its_modules_module_by_path,
+    is(Value::I64(3)),
+    "/test.gx" => "mod s; let result = s::r.opt",
+    "/test/s.gxi" => "mod ui; val r: ui::list::Option<i64>",
+    "/test/s.gx" => "use ui::*; use list::Option; let r: Option<i64> = {opt: 3}",
+    "/test/s/ui.gx" => "mod list",
+    "/test/s/ui/list.gx" => "type Option<'a> = {opt: 'a}"
+    ; FuseExpect::Jit
+);
+
 // A function a dynamic module's load made reads the load's own table.
 run!(
     a_use_of_a_loads_function_installs_once,

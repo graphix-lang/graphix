@@ -268,13 +268,23 @@ pub struct WaitingGlob {
     pub lead_trait_stmt: Option<usize>,
 }
 
+/// A module a list declares.
+#[derive(Debug, Clone)]
+pub struct ListModule {
+    /// The index of the statement that declares it.
+    pub stmt: usize,
+    pub name: CompactString,
+    /// The modules and traits a glob of it brings, where its text is known.
+    pub provides: Option<SmallVec<[CompactString; 4]>>,
+}
+
 /// What the statements a list has still to compile may change of the
-/// names read through its level: the modules the list declares, each by
-/// its statement's index, whose names a `use` of the list imports, and
-/// any `use` statements waiting on those modules or traits of the list.
+/// names read through its level: the modules the list declares, whose
+/// names a `use` of the list imports, and any `use` statements waiting on
+/// those modules or traits of the list.
 #[derive(Debug, Default, Clone)]
 pub struct Unsettled {
-    pub modules: SmallVec<[(usize, CompactString); 8]>,
+    pub modules: SmallVec<[ListModule; 4]>,
     pub traits: SmallVec<[(usize, CompactString); 4]>,
     pub claimed_modules: SmallVec<[CompactString; 8]>,
     pub waiting_uses: SmallVec<[WaitingUse; 8]>,

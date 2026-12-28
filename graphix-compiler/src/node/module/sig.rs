@@ -1,17 +1,18 @@
 use super::uses::{
     compile_use_items, compile_use_items_at, items_bound_names, items_trait_segments,
-    items_waiting_deps, use_glob,
+    items_waiting_deps, list_modules, use_glob,
 };
 use crate::{
     BindId, CompileCtx, LambdaId, Node, PrintFlag, Scope, SourcePosition, TypArc,
     TypSlice, Update,
     env::{
-        Env, Glob, ImplDef, Lexical, Map, Redeclared, TraitDef, TypeDef, TypeName,
-        scope_params,
+        ChangesLater, Env, Glob, ImplDef, Lexical, ListModule, Map, Redeclared, TraitDef,
+        TypeDef, TypeName, Unsettled, scope_params,
     },
     expr::{
         At, BindSig, Doc, Expr, ExprId, ExprKind, ModPath, Origin, ParserContext, Sig,
-        SigItem, SigKind, Told, TypeDefBody, TypeDefExpr, declared::method_sig_at,
+        SigItem, SigKind, Told, TypeDefBody, TypeDefExpr, UseItem,
+        declared::method_sig_at,
     },
     format_with_flags,
     ide::{ModuleRefSite, SigImplLink, TypeSigImplLink},
@@ -52,7 +53,41 @@ impl SigDecls {
     }
 }
 
+/// Refuse an interface's `use` read through what a module of its own may
+/// bring: the interface is bound before its modules compile.
+fn waits_on_own_module(err: anyhow::Error, names: &[UseItem]) -> anyhow::Error {
+    let own = |item: &UseItem| {
+        !matches!(Path::parts(&*item.path.0).next(), Some("super" | "package"))
+    };
+    match names.iter().any(own) {
+        false => err,
+        true => anyhow!(
+            "an interface is read before its own modules, so its `use` cannot go \
+             through a name one of them brings: write this `use` in the \
+             implementation, and in the interface name a type by its path \
+             (`m::sub::T`)"
+        ),
+    }
+}
+
+/// Install each of an interface's `waiting` uses that can be. `modules` are
+/// those its implementation declares, none compiled yet.
 pub(crate) fn drain_sig_uses_in(
+    env: &mut Env,
+    pending: &mut Vec<crate::PendingImport>,
+    scope: &ModPath,
+    waiting: &mut SmallVec<[(usize, &SigItem); 8]>,
+    uncompiled_traits: &[&str],
+    modules: &[ListModule],
+) -> Result<bool> {
+    let later = Unsettled { modules: modules.into(), ..Unsettled::default() };
+    let reopened = env.open_list(scope, later);
+    let drained = drain_open_sig_uses(env, pending, scope, waiting, uncompiled_traits);
+    env.close_list(scope, reopened);
+    drained
+}
+
+fn drain_open_sig_uses(
     env: &mut Env,
     pending: &mut Vec<crate::PendingImport>,
     scope: &ModPath,
@@ -90,6 +125,9 @@ pub(crate) fn drain_sig_uses_in(
                 Err(err) if err.downcast_ref::<Redeclared>().is_some() => {
                     return Err(err).placed(&si.ori, si.pos);
                 }
+                Err(err) if err.is::<ChangesLater>() => {
+                    return Err(waits_on_own_module(err, names)).placed(&si.ori, si.pos);
+                }
                 Err(_) => idx += 1,
             }
         }
@@ -104,6 +142,7 @@ fn drain_sig_uses(
     scope: &Scope,
     waiting: &mut SmallVec<[(usize, &SigItem); 8]>,
     uncompiled_traits: &[&str],
+    modules: &[ListModule],
 ) -> Result<()> {
     if drain_sig_uses_in(
         &mut ctx.env,
@@ -111,6 +150,7 @@ fn drain_sig_uses(
         &scope.lexical,
         waiting,
         uncompiled_traits,
+        modules,
     )? {
         crate::recheck_pending_typedefs(ctx, crate::Completed::Use)?;
     }
@@ -121,6 +161,7 @@ pub(super) fn bind_sig(
     ctx: &mut CompileCtx,
     scope: &Scope,
     sig: &Sig,
+    body: &[Expr],
 ) -> Result<SigDecls> {
     ctx.env.lexical.modules.insert_cow(scope.lexical.clone());
     // a sig `use self::sub::…` may precede `mod sub;`
@@ -137,20 +178,35 @@ pub(super) fn bind_sig(
             _ => None,
         }),
     );
-    let mut later = crate::env::Unsettled::default();
+    let mut later = Unsettled::default();
     for (i, si) in sig.items.iter().enumerate() {
         if let SigKind::Trait(t) = &si.kind {
             later.traits.push((i, t.name.as_str().into()));
         }
     }
     let reopened = ctx.env.open_list(&scope.lexical, later);
-    let res = bind_sig_phased(ctx, scope, sig);
+    let res = bind_sig_phased(ctx, scope, sig, &list_modules(body.iter()));
     ctx.env.close_block(&scope.lexical);
     ctx.env.close_list(&scope.lexical, reopened);
     res
 }
 
-fn bind_sig_phased(ctx: &mut CompileCtx, scope: &Scope, sig: &Sig) -> Result<SigDecls> {
+// CR claude for claude: [bug/medium] A type an interface names by a bare name is
+// resolved here before the modules it declares compile, and a glob over one of them is
+// passed over. With `mod ui; use ui::*; val r: Option<i64>` in the `.gxi`, where `ui`
+// declares a `type Option`, `r` is the prelude's: `let r = null` checks and runs, and
+// `let r = {opt: 3}` is refused. The same three lines with `use ui::Option` mean `ui`'s
+// type, and in a block the name is refused above the `mod`. Hold the name open while a
+// glob of the interface reaches a module that has not compiled, as an import does; it
+// is `seed_refs` in `Module::compile_inner` that fills it if the binding does not.
+// probe: design/review-2026-12-26/repro/fix27-f-03-interface-type-through-own-glob.sh
+// (fix27-f-03)
+fn bind_sig_phased(
+    ctx: &mut CompileCtx,
+    scope: &Scope,
+    sig: &Sig,
+    modules: &[ListModule],
+) -> Result<SigDecls> {
     let mut decls = SigDecls::default();
     for (i, si) in sig.items.iter().enumerate() {
         if matches!(si.kind, SigKind::Module(_)) {
@@ -172,7 +228,7 @@ fn bind_sig_phased(ctx: &mut CompileCtx, scope: &Scope, sig: &Sig) -> Result<Sig
         .enumerate()
         .filter(|(_, si)| matches!(si.kind, SigKind::Use { .. }))
         .collect();
-    drain_sig_uses(ctx, scope, &mut waiting_uses, &uncompiled_traits)?;
+    drain_sig_uses(ctx, scope, &mut waiting_uses, &uncompiled_traits, modules)?;
     for (i, si) in sig.items.iter().enumerate() {
         if let SigKind::Trait(t) = &si.kind {
             bind_sig_item(ctx, &mut decls, scope, i, si, &si.ori)
@@ -180,12 +236,18 @@ fn bind_sig_phased(ctx: &mut CompileCtx, scope: &Scope, sig: &Sig) -> Result<Sig
             ctx.env.settle_statement(&scope.lexical, i);
             uncompiled_traits.retain(|name| *name != t.name.as_str());
             if !waiting_uses.is_empty() {
-                drain_sig_uses(ctx, scope, &mut waiting_uses, &uncompiled_traits)?;
+                drain_sig_uses(
+                    ctx,
+                    scope,
+                    &mut waiting_uses,
+                    &uncompiled_traits,
+                    modules,
+                )?;
             }
         }
     }
     if !waiting_uses.is_empty() {
-        drain_sig_uses(ctx, scope, &mut waiting_uses, &uncompiled_traits)?;
+        drain_sig_uses(ctx, scope, &mut waiting_uses, &uncompiled_traits, modules)?;
         // CR claude for claude: [bug/low] Only the first `use` still waiting is bound
         // and reported here; the rest are dropped without an error. So `sig { use
         // list::len; use nosuch::list; val v: i64 }` passes the check, though `use
