@@ -293,7 +293,7 @@ pub(crate) fn emit_ref_node(
 /// consumers classify on `abi_kind(node.typ())`. Arithmetic computes
 /// in the operands' scalar; if the node's type froze to a Value shape,
 /// widen the payload (a scalar's disc is already its Value disc).
-fn widen_to_declared_repr(
+pub(super) fn widen_to_declared_repr(
     cx: &mut BodyCx,
     out_typ: &Type,
     prim: PrimType,

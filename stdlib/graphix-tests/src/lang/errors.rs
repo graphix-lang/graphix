@@ -173,6 +173,16 @@ const CHECKED_DOLLAR: &str = r#"
 
 run!(checked_dollar, CHECKED_DOLLAR, is(Value::I64(4)); FuseExpect::Jit);
 
+run!(
+    strip_with_nothing_to_take_gives_the_union_its_type_is,
+    r#"{
+        let h = {g: |y: [i64, null, bool]| y$, r: |y: [string, f32, null, f64]| y$};
+        (h.g(true), h.g(3), h.r(1.5), h.r(f32:2.5))
+    }"#,
+    prints("[true, i64:3, f64:1.5, f32:2.5]");
+    FuseExpect::None
+);
+
 // Composite-success `$`.
 const COMPOSITE_DOLLAR: &str = r#"
 {

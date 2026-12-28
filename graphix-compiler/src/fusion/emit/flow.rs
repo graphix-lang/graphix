@@ -35,7 +35,10 @@ use super::{
         node_composite_source, scrutinee_delivery,
     },
     call::{CompositeSource, emit_drop_local, emit_owned_drop, owned_drop_kind},
-    nodes::{emit_bottom_placeholder, emit_bottom_placeholder_of_kind, emit_never},
+    nodes::{
+        emit_bottom_placeholder, emit_bottom_placeholder_of_kind, emit_never,
+        widen_to_declared_repr,
+    },
     scalar::{cast_u64_to_prim, zero_const},
     select::{classify_select_scrutinee, emit_let_binds, emit_select_arms},
 };
@@ -623,7 +626,11 @@ pub(crate) fn emit_qop_node(
             }
             // Nothing to strip: the sink never fires, and the result is
             // owned as every other strip's is.
-            return emit_owned_node(cx, inner);
+            let cv = emit_owned_node(cx, inner)?;
+            return Ok(match kernel_abi::abi_kind(&inner_typ) {
+                Some(AbiKind::Scalar(p)) => widen_to_declared_repr(cx, result_typ, p, cv),
+                _ => cv,
+            });
         }
         if !type_always(&inner_typ, marker) {
             return Err(anyhow!(
