@@ -4164,3 +4164,21 @@ run!(
     refused("cannot compare Array<[null, Array<string>]> with Array<Array<i64>>");
     FuseExpect::None
 );
+
+// So does a value that reaches the last select through a function inside the
+// definition, a function passed to another, or a second name of the chain.
+run!(
+    chained_selects_through_other_functions,
+    r#"{
+    let or0 = |x| select x { null as _ => 0, v => v };
+    let wrap = |x| or0([or0(x)]);
+    let inside = |x| { let g = |y| or0([or0(or0([x, y]))]); (g(1), g(null)) };
+    let ap = |g, x| or0([g(or0(x))]);
+    let passed = |x| ap(or0, ap(or0, x));
+    let named = wrap;
+    let again = |x| named(named(x));
+    (inside("q"), passed("s"), (again(1), again("s")))
+}"#,
+    prints(r#"[[[["q", i64:1]], [["q", null]]], [["s"]], [[[i64:1]], [["s"]]]]"#);
+    FuseExpect::Jit
+);
