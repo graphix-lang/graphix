@@ -3,7 +3,7 @@
 
 use anyhow::Result;
 use arcstr::{ArcStr, literal};
-use graphix_compiler::CFlag;
+use graphix_compiler::{CFlag, expr::Load};
 use tokio::sync::mpsc;
 
 use graphix_package_core::{
@@ -8216,7 +8216,7 @@ run!(
 // rev1227-05: an undecided `Opt(`None)` and a decided `Opt<i64>` compare equal
 // and deduplicate to 1 in every engine (JIT and --no-fusion alike).
 run!(
-    core_eq_undecided_bottom_param_dedup_matches_eq,
+    core_eq_undecided_param_dedup_matches_eq_control,
     r#"{
         type Opt<'a: Discernible> = Abstract<[`None, `Some('a)]>;
         impl<'a: Discernible> Eq for Opt<'a> {
@@ -8446,9 +8446,13 @@ run!(
     FuseExpect::None
 );
 
-run!(
-    core_trait_capture_multi_type_refusal_is_deterministic,
-    r#"{
+// Three types are at fault; every check and build names the first in the text.
+#[tokio::test(flavor = "current_thread")]
+async fn core_trait_capture_multi_type_refusal_is_deterministic() -> Result<()> {
+    let (tx, _rx) = mpsc::channel(100);
+    let ctx = TestCtx::start(config(tx, crate::TEST_REGISTER, vec![], |_| {})?).await?;
+    let src = literal!(
+        r#"{
         type P = Abstract<i64>;
         type Q = Abstract<i64>;
         type R = Abstract<i64>;
@@ -8458,10 +8462,19 @@ run!(
         impl Eq for Q { let eq = |x, y| x.0 % sq == y.0 % sq };
         impl Eq for R { let eq = |x, y| x.0 % sr == y.0 % sr };
         r
-    }"#,
-    refused("impl Eq for P: method eq captures `sp`");
-    FuseExpect::None
-);
+    }"#
+    );
+    for _ in 0..16 {
+        let checked = ctx.rt.check(Load::Text(src.clone()), None).await.map(|_| ());
+        let built = ctx.rt.compile(src.clone()).await.map(|_| ());
+        for verdict in [checked, built] {
+            let e = format!("{:#}", verdict.expect_err("a late capture is refused"));
+            assert!(e.contains("impl Eq for P: method eq captures `sp`"), "{e}");
+        }
+    }
+    ctx.shutdown().await;
+    Ok(())
+}
 
 // Blocker 1 regressions: core traits Eq, Ord, and Display are not union-closed
 // bounds for parametric Eq/Ord impls.

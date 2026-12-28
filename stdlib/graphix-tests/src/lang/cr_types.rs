@@ -2676,8 +2676,10 @@ run!(
     prints("[i64:42, null]")
 );
 
+/// Their cost is pinned by the slot and step counts of the
+/// `contract_passthrough` tests in graphix-types.
 #[tokio::test(flavor = "current_thread")]
-async fn layered_doubling_helpers_and_many_calls_scale_without_blowup() -> Result<()> {
+async fn layered_doubling_helpers_and_many_calls_check() -> Result<()> {
     let (tx, _rx) = tokio::sync::mpsc::channel(100);
     let ctx = TestCtx::start(config(tx, crate::TEST_REGISTER, vec![], |_| {})?).await?;
     let depth = 15;
@@ -2750,28 +2752,16 @@ async fn layered_doubling_helpers_and_many_calls_scale_without_blowup() -> Resul
         }
         src.push_str(&call.replace("{n}", &depth.to_string()));
         src.push_str("\n}");
-        let start = std::time::Instant::now();
         ctx.rt
             .check(Load::Text(ArcStr::from(src)), None)
             .await
             .map_err(|e| anyhow::anyhow!("shape {name} failed: {e:#}"))?;
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(5),
-            "shape {name} at depth {depth} took {:?}",
-            start.elapsed()
-        );
     }
 
-    // One untyped parameter passed to 600 helper calls stays linear.
+    // one untyped parameter passed to 600 helper calls
     let calls = vec!["g(x)"; 600].join(", ");
     let fanout_src = format!("{{\nlet g = |x| x;\nlet f = |x| [{calls}];\nf(1)\n}}");
-    let start = std::time::Instant::now();
     ctx.rt.check(Load::Text(ArcStr::from(fanout_src)), None).await?;
-    assert!(
-        start.elapsed() < std::time::Duration::from_secs(3),
-        "600-call fanout check took {:?}",
-        start.elapsed()
-    );
     ctx.shutdown().await;
     Ok(())
 }

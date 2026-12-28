@@ -1384,6 +1384,7 @@ mod test {
     use super::*;
     use crate::typ::{
         cast::tests::{parsed, typed},
+        setops::IDENTITY_STEPS,
         tvar::{AtLevel, Level},
     };
     use arcstr::literal;
@@ -1708,6 +1709,45 @@ mod test {
                 "5 distinct union arrivals must collapse past threshold"
             );
             s2.finish(&env).unwrap();
+        });
+    }
+
+    /// Twelve updates, each of the record before or that record itself: 2^12
+    /// records would reach the end if none were joined.
+    #[test]
+    fn struct_with_many_field_updates_collapses_linearly() {
+        const UPDATES: usize = 12;
+        crate::typ::bounds::scoped(|| {
+            let (env, _) = typed(&[], "null");
+            let mut s = Solving::default();
+            let states: SmallVec<[Type; UPDATES + 1]> = (0..=UPDATES)
+                .map(|_| {
+                    let (v, t) = var("s");
+                    s.track(&v);
+                    t
+                })
+                .collect();
+            let fields: SmallVec<[CompactString; UPDATES]> =
+                (0..UPDATES).map(|i| format_compact!("f{i}: null")).collect();
+            let start = parsed(&env, &format_compact!("{{ {} }}", fields.join(", ")));
+            IDENTITY_STEPS.with(|n| n.set(0));
+            for (i, pair) in states.windows(2).enumerate() {
+                let name = ArcStr::from(format_compact!("f{i}").as_str());
+                s.watch(
+                    &env,
+                    &pair[0],
+                    Use::With {
+                        fields: smallvec::smallvec![(name, parsed(&env, "i64"))],
+                        out: pair[1].clone(),
+                    },
+                )
+                .unwrap();
+                s.constrain(&env, &pair[0], &pair[1]).unwrap();
+            }
+            s.constrain(&env, &start, &states[0]).unwrap();
+            s.finish(&env).unwrap();
+            let steps = IDENTITY_STEPS.with(|n| n.get());
+            assert!(steps <= 200_000, "{steps} comparisons over {UPDATES} updates");
         });
     }
 }

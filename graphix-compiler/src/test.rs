@@ -91,10 +91,13 @@ mod late_fires_tests {
     use crate::{
         ctx::same_param_types,
         event::FEW_LATE,
+        node::callsite::FINGERPRINT_WALKS,
         prune::{BoundaryRef, ReadStamp, Reader},
         scope::PollerWake,
         typ::{FnType, Type},
     };
+    use arcstr::ArcStr;
+    use compact_str::{CompactString, format_compact};
     use netidx_value::Value;
     use std::sync::atomic::AtomicU8;
     use triomphe::Arc;
@@ -333,7 +336,7 @@ mod late_fires_tests {
             .expect("compile");
             nodes.push(n);
         };
-        let t0 = std::time::Instant::now();
+        FINGERPRINT_WALKS.with(|n| n.set(0));
         compile_top(
             &mut state,
             &mut nodes,
@@ -359,11 +362,8 @@ mod late_fires_tests {
             "let pick = |f: fn(x: i64) -> i64, x: i64| -> i64 x + 1",
         );
         compile_top(&mut state, &mut nodes, "pick(a27, 3) + pick(c0, 3)");
-        assert!(
-            t0.elapsed() < std::time::Duration::from_secs(3),
-            "28 layers over let rec took {:?}",
-            t0.elapsed()
-        );
+        let walks = FINGERPRINT_WALKS.with(|n| n.get());
+        assert!(walks <= 2 * 28 + 5, "{walks} walks over 28 layers");
         let by_name = |name: &str| {
             let bind_id = state
                 .cx
@@ -393,6 +393,106 @@ mod late_fires_tests {
         for mut n in nodes.drain(..) {
             n.delete(&mut state.view());
         }
+    }
+
+    /// The value of `src` in a runtime of its own, node-walked, and the
+    /// definitions its fingerprints walked.
+    async fn run_counting_walks(src: &str) -> (Value, usize) {
+        let ctx = rt::GXRt::new_state().expect("new_state");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(100);
+        let gx = rt::GXConfig::builder(ctx, tx)
+            .flags(CFlag::FusionDisabled.into())
+            .build()
+            .expect("config")
+            .start()
+            .await
+            .expect("start");
+        FINGERPRINT_WALKS.with(|n| n.set(0));
+        let comp = gx.compile(ArcStr::from(src)).await.expect("compile");
+        let id = comp.exprs[0].id;
+        gx.wait_settled().await.expect("settle");
+        let mut value = None;
+        while let Ok(mut batch) = rx.try_recv() {
+            for e in batch.drain(..) {
+                if let rt::GXEvent::Updated(i, v) = e
+                    && i == id
+                {
+                    value = Some(v)
+                }
+            }
+        }
+        (value.expect("a value"), FINGERPRINT_WALKS.with(|n| n.get()))
+    }
+
+    // CR claude for claude: [test-gap/low] The timing asserts of this test
+    // count seconds, so they fail under the whole suite's load: the depth-5000
+    // chain took 3.2 s of its 3 s in a gate at load 250, and the whole test
+    // takes 1.1 s alone. Its instructions are the same on the base and on the
+    // fix round's lane (3.85G for the chain). Count the fingerprint walks
+    // instead, as `WIRE_STEPS` does for the wire bounds. (fix27-h-04)
+    /// A fingerprint walks each definition it reaches once: through a DAG
+    /// of helpers, and as a recursion wraps its closure once a level.
+    #[tokio::test(flavor = "current_thread")]
+    async fn fn_def_fingerprint_dag_and_closure_chain_scale_linearly() {
+        let mut state = rt::GXRt::new_state().expect("new_state");
+        let mut stmts = vec![
+            CompactString::from("let a0 = |x: i64| -> i64 x + 1"),
+            CompactString::from("let b0 = |x: i64| -> i64 x + 2"),
+        ];
+        for i in 1..=26 {
+            let p = i - 1;
+            for name in ["a", "b"] {
+                stmts.push(format_compact!(
+                    "let {name}{i} = |x: i64| -> i64 select x {{ 0 => a{p}(x), _ => b{p}(x) }}"
+                ));
+            }
+        }
+        stmts.push("let app = |g: fn(x: i64) -> i64, x: i64| -> i64 x".into());
+        stmts.push("app(a26, 3)".into());
+        FINGERPRINT_WALKS.with(|n| n.set(0));
+        let mut nodes = vec![];
+        for stmt in &stmts {
+            let expr = crate::expr::parser::parse_one(stmt).expect("parse");
+            let node = crate::compile(
+                &mut state.view(),
+                CFlag::FusionDisabled.into(),
+                &Scope::root(),
+                expr,
+            )
+            .expect("compile");
+            nodes.push(node);
+        }
+        let walks = FINGERPRINT_WALKS.with(|n| n.get());
+        assert!(walks <= stmts.len(), "{walks} walks over 26 layers");
+        for mut node in nodes {
+            node.delete(&mut state.view());
+        }
+
+        let (v, walks) = run_counting_walks(
+            "{
+                let rec f = |n: i64, g: fn(x: i64) -> i64| -> i64 select n {
+                    0 => 0,
+                    _ => f(n - 1, |x| g(x) + 1)
+                };
+                f(5000, |x| x)
+            }",
+        )
+        .await;
+        assert_eq!(v, Value::I64(0));
+        assert!(walks <= 2 * 5000, "{walks} walks over 5000 levels");
+
+        let (v, walks) = run_counting_walks(
+            "{
+                let rec sum = |n: i64, k: fn(x: i64) -> i64| -> i64 select n {
+                    0 => k(0),
+                    n => sum(n - 1, |x| k(x + n))
+                };
+                sum(400, |x| x)
+            }",
+        )
+        .await;
+        assert_eq!(v, Value::I64(80200));
+        assert!(walks <= 2 * 400, "{walks} walks over 400 levels");
     }
 
     #[test]

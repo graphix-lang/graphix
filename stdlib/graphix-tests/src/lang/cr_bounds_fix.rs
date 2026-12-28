@@ -68,36 +68,68 @@ run!(
 );
 
 run!(
-    strip_waits_for_slice_select_callback_write_inside_fn,
+    strip_waits_for_callback_write_of_a_parameter_inside_fn,
     r#"{
-        let f = |x: i64, c: [bool, null]| {
+        let f = |x, c| {
             let mut a = null;
-            a <- [1];
+            a <- [x];
             let v = a$;
-            let _ = select (c$, [|e| a <- e]) { (true, [g, ..]) => g(x), _ => null };
+            let cb = select c { true => |e| a <- e, false => null };
+            let r = cb$;
+            r(x ~ 5);
             v
         };
-        let out: Array<i64> = f(5, true);
-        out
+        let v: Array<i64> = f(1, true);
+        v[0]$ + 1
     }"#,
-    refused("Array<i64> does not contain [i64, Array<i64>]");
+    refused("Array<i64> does not contain i64");
     FuseExpect::None
 );
 
 run!(
-    strip_waits_for_slice_select_callback_write_inside_fn_accepted,
+    strip_waits_for_callback_write_at_top_level_accepted,
     r#"{
-        let f = |x: i64, c: [bool, null]| {
+        let mut a = null;
+        a <- [1];
+        let v = a$;
+        let cb = select true { true => |e| a <- e, false => null };
+        let r = cb$;
+        r(5);
+        select v { i64 as n => n, _ => never() }
+    }"#,
+    prints("i64:5")
+);
+
+run!(
+    strip_waits_for_slice_select_callback_write_inside_fn,
+    r#"{
+        let f = |x| {
             let mut a = null;
-            a <- [1];
+            a <- [x];
             let v = a$;
-            let _ = select (c$, [|e| a <- e]) { (true, [g, ..]) => g(x), _ => null };
+            let _ = select [|e| a <- e] { [g, ..] => g(x ~ 5), _ => null };
             v
         };
-        f(5, false)
+        let v: Array<i64> = f(1);
+        v[0]$ + 1
     }"#,
-    prints("[i64:1]");
+    refused("the type of the operand of ? or $ is not known here");
     FuseExpect::None
+);
+
+run!(
+    strip_waits_for_slice_select_callback_write_at_top_level_accepted,
+    r#"{
+        let mut a = null;
+        a <- [1];
+        let v = a$;
+        let _ = select [select true { true => |e| a <- e, false => null }] {
+            [g, ..] => { let r = g$; r(5) },
+            _ => null
+        };
+        select v { i64 as n => n, _ => never() }
+    }"#,
+    prints("i64:5")
 );
 
 // Two strips over the same callback or `&mut` do not form a false cycle.
@@ -226,7 +258,7 @@ run!(
     prints(r#"[i64:1, "a"]"#)
 );
 
-// CR claude for claude: [test-gap/medium] Tests from the last round that pass without
+// XCR claude for claude: [test-gap/medium] Tests from the last round that pass without
 // the fix they are named for. `strip_waits_for_slice_select_callback_write_inside_fn`
 // and its `_accepted` twin give the same result on b30e3195f, which has the bug of
 // (t-bounds-fix-01); use that CR's own program. This one asserts at most 16 members,
@@ -244,48 +276,23 @@ run!(
 // `layered_doubling_helpers_and_many_calls_scale_without_blowup` and one in
 // bounds/test.rs, assert a wall time of 2 to 5 s and can fail under the gate's load;
 // count work, as `WIRE_STEPS` does. (rev1228-34)
-#[tokio::test(flavor = "current_thread")]
-async fn struct_with_many_field_updates_collapses_linearly() -> anyhow::Result<()> {
-    use arcstr::ArcStr;
-    use graphix_compiler::{Scope, expr::ModPath, typ::Type};
-    use graphix_package_core::testing::init;
-    let (tx, _rx) = tokio::sync::mpsc::channel(1000);
-    let ctx = init(tx, crate::TEST_REGISTER).await?;
-    let code = r#"
-        let b = false;
-        let s0 = { f0: null, f1: null, f2: null, f3: null, f4: null, f5: null, f6: null, f7: null, f8: null, f9: null, f10: null, f11: null };
-        let s1 = select b { true => { s0 with f0: 0 }, false => s0 };
-        let s2 = select b { true => { s1 with f1: 1 }, false => s1 };
-        let s3 = select b { true => { s2 with f2: 2 }, false => s2 };
-        let s4 = select b { true => { s3 with f3: 3 }, false => s3 };
-        let s5 = select b { true => { s4 with f4: 4 }, false => s4 };
-        let s6 = select b { true => { s5 with f5: 5 }, false => s5 };
-        let s7 = select b { true => { s6 with f6: 6 }, false => s6 };
-        let s8 = select b { true => { s7 with f7: 7 }, false => s7 };
-        let s9 = select b { true => { s8 with f8: 8 }, false => s8 };
-        let s10 = select b { true => { s9 with f9: 9 }, false => s9 };
-        let s11 = select b { true => { s10 with f10: 10 }, false => s10 };
-        let s12 = select b { true => { s11 with f11: 11 }, false => s11 };
-        select s12.f11 { null => 1, i64 as n => n }
-    "#;
-    let _c = ctx.rt.compile(ArcStr::from(code)).await?;
-    let env = ctx.rt.get_env().await?;
-    let (_, s12) = env
-        .lookup_bind(&Scope::root().lexical, &ModPath::from_iter(["s12"]))?
-        .ok_or_else(|| anyhow::anyhow!("s12 not in scope"))?;
-    let members = match &s12.typ {
-        Type::Set(ms) => ms.len(),
-        _ => 1,
-    };
-    assert!(
-        members <= 16,
-        "s12 must collapse instead of expanding to 2^12 structs, got {members}: {}",
-        s12.typ
-    );
-    ctx.shutdown().await;
-    Ok(())
-}
-
+// 2026-12-28 claude: Strip: the slice pair is now programs b30e3195f judges wrongly,
+// plus strip_waits_for_callback_write_of_a_parameter_inside_fn (this review's
+// t-bounds-fix-01 program) and its top-level accepted twin. Seconds are now counts:
+// struct update chain moved to typ/bounds/uses.rs (IDENTITY_STEPS), the freeze tests
+// read EXPANSIONS, fn_def_fingerprint_dag_and_closure_chain_scale_linearly moved to
+// graphix-compiler/src/test.rs (FINGERPRINT_WALKS), the batching test reads
+// IDENTITY_STEPS; layered_doubling_.._check asserts no time, and
+// contract_passthrough_keeps_doubling_library_shapes_constant counts the slots of its
+// max, array::map and null select shapes. Each count fails with its fix disabled.
+// core_trait_capture_multi_type_refusal_is_deterministic checks and builds 16 times.
+// Renamed _control: trait_default_with_later_other_trait_glob_use_refused,
+// alias_into_ctor_union_incompatible_element_refused,
+// core_eq_undecided_param_dedup_matches_eq.
+// trait_default_sees_later_use_of_own_method_over_outer keeps its name: it fails in all
+// four modes with f3a39180b's compiler change reversed (its bug came after 02006be5a).
+// Left as told: rev1227_32_on_callback_nested_event_and_untaken_arm (lane f),
+// d100_eq_parametric_calling_display_fmt_on_param_refused (lane e).
 run!(
     alias_into_ctor_union_and_nested_aliases,
     r#"{
@@ -313,7 +320,7 @@ run!(
 );
 
 run!(
-    alias_into_ctor_union_incompatible_element_refused,
+    alias_into_ctor_union_incompatible_element_refused_control,
     r#"{
         let f = 'c: Collection, 'e: Any |x: ['c<'e>, null]| 1;
         let v: Option<string> = never();

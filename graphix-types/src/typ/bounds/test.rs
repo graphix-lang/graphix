@@ -2153,6 +2153,150 @@ fn negative_cells_respects_typedef_alias_variance() {
     });
 }
 
+/// Layers that each call the one below twice, shaped as `max`,
+/// `array::map` and a select over null.
+#[test]
+fn contract_passthrough_keeps_doubling_library_shapes_constant() {
+    use super::select::{Arm, Pat};
+    crate::typ::bounds::scoped(|| {
+        let (env, _) = typed(&[], "null");
+        let array = |t: &Type| Type::Array(crate::TypArc::new(t.clone()));
+
+        // max: f0(x, y) = max(x, y); f_i = max(f_{i-1}(x, y), f_{i-1}(y, x))
+        {
+            let mut s = Solving::default();
+            let m0 = s.mark();
+            let (_x, tx) = var_at("_x0", 1);
+            let (_y, ty) = var_at("_y0", 1);
+            let (_m, tm) = var_at("_m0", 1);
+            s.constrain(&env, &tx, &tm).unwrap();
+            s.constrain(&env, &ty, &tm).unwrap();
+            let sig = "fn(x: 'a, y: 'b) -> 'm";
+            let f0 = over(&env, sig, &[("a", &tx), ("b", &ty), ("m", &tm)]);
+            s.generalize(&env, &f0, 0, m0).unwrap();
+
+            let mut prev = crate::typ::SchemeGraph::seal(&f0).typ;
+            for i in 1..=12 {
+                let mi = s.mark();
+                let (xi, tx) = var_at(&format!("_x{i}"), 1);
+                let (_y, ty) = var_at(&format!("_y{i}"), 1);
+                let (_m, tm) = var_at(&format!("_m{i}"), 1);
+                for (a, b) in [(&tx, &ty), (&ty, &tx)] {
+                    let inst = s.instantiate(&prev, 0, xi.level());
+                    let Type::Fn(ft) = &inst else { panic!("expected fn") };
+                    s.constrain(&env, a, &ft.args[0].typ).unwrap();
+                    s.constrain(&env, b, &ft.args[1].typ).unwrap();
+                    s.constrain(&env, &ft.rtype, &tm).unwrap();
+                }
+                let fi = over(&env, sig, &[("a", &tx), ("b", &ty), ("m", &tm)]);
+                s.generalize(&env, &fi, 0, mi).unwrap();
+                let sealed = crate::typ::SchemeGraph::seal(&fi);
+                assert!(
+                    sealed.map.len() <= 4,
+                    "max f{i} should keep <= 4 slots, got {}",
+                    sealed.map.len()
+                );
+                prev = sealed.typ;
+            }
+            s.finish(&env).unwrap();
+        }
+
+        // array::map: f0(a) = map(a, |x| x); f_i = concat(f_{i-1}(a), f_{i-1}(a))
+        {
+            let mut s = Solving::default();
+            let m0 = s.mark();
+            let (_a, ta) = var_at("_a0", 1);
+            let (_e, te) = var_at("_e0", 1);
+            let (_o, to) = var_at("_o0", 1);
+            s.constrain(&env, &ta, &array(&te)).unwrap();
+            s.constrain(&env, &te, &to).unwrap();
+            let sig = "fn(a: 'x) -> 'r";
+            let f0 = over(&env, sig, &[("x", &ta), ("r", &array(&to))]);
+            s.generalize(&env, &f0, 0, m0).unwrap();
+
+            let mut prev = crate::typ::SchemeGraph::seal(&f0).typ;
+            for i in 1..=12 {
+                let mi = s.mark();
+                let (ai, ta) = var_at(&format!("_a{i}"), 1);
+                let (_e, te) = var_at(&format!("_e{i}"), 1);
+                for _ in 0..2 {
+                    let inst = s.instantiate(&prev, 0, ai.level());
+                    let Type::Fn(ft) = &inst else { panic!("expected fn") };
+                    s.constrain(&env, &ta, &ft.args[0].typ).unwrap();
+                    s.constrain(&env, &ft.rtype, &array(&te)).unwrap();
+                }
+                let fi = over(&env, sig, &[("x", &ta), ("r", &array(&te))]);
+                s.generalize(&env, &fi, 0, mi).unwrap();
+                let sealed = crate::typ::SchemeGraph::seal(&fi);
+                assert!(
+                    sealed.map.len() <= 4,
+                    "map f{i} should keep <= 4 slots, got {}",
+                    sealed.map.len()
+                );
+                prev = sealed.typ;
+            }
+            s.finish(&env).unwrap();
+        }
+
+        // f0(s) = select s { null => null, v => v };
+        // f_i(s) = select f_{i-1}(s) { null => f_{i-1}(s), v => v }
+        {
+            let null = parsed(&env, "null");
+            let arms = |v| {
+                vec![
+                    Arm {
+                        pat: Pat::LitVal(null.clone(), netidx_value::Value::Null),
+                        guarded: false,
+                    },
+                    Arm { pat: Pat::Any(Some(v)), guarded: false },
+                ]
+            };
+            let mut s = Solving::default();
+            let m0 = s.mark();
+            let (_s, ts) = var_at("_s0", 1);
+            let (v, tv) = var_at("_v0", 1);
+            let (_r, tr) = var_at("_r0", 1);
+            let sid = s.select(arms(v), ArcStr::from("null_sel"));
+            s.select_scrutinee(sid, ts.clone());
+            s.watch(&env, &ts, Use::Select(sid)).unwrap();
+            s.constrain(&env, &null, &tr).unwrap();
+            s.constrain(&env, &tv, &tr).unwrap();
+            let sig = "fn(s: 'a) -> 'b";
+            let f0 = over(&env, sig, &[("a", &ts), ("b", &tr)]);
+            s.generalize(&env, &f0, 0, m0).unwrap();
+
+            let mut prev = crate::typ::SchemeGraph::seal(&f0).typ;
+            for i in 1..=12 {
+                let mi = s.mark();
+                let (si, ts) = var_at(&format!("_s{i}"), 1);
+                let (v, tv) = var_at(&format!("_v{i}"), 1);
+                let (_r, tr) = var_at(&format!("_r{i}"), 1);
+                let [a, b] = [(); 2].map(|()| {
+                    let inst = s.instantiate(&prev, 0, si.level());
+                    let Type::Fn(ft) = &inst else { panic!("expected fn") };
+                    s.constrain(&env, &ts, &ft.args[0].typ).unwrap();
+                    ft.rtype.clone()
+                });
+                let sid = s.select(arms(v), ArcStr::from("null_sel"));
+                s.select_scrutinee(sid, a.clone());
+                s.watch(&env, &a, Use::Select(sid)).unwrap();
+                s.constrain(&env, &b, &tr).unwrap();
+                s.constrain(&env, &tv, &tr).unwrap();
+                let fi = over(&env, sig, &[("a", &ts), ("b", &tr)]);
+                s.generalize(&env, &fi, 0, mi).unwrap();
+                let sealed = crate::typ::SchemeGraph::seal(&fi);
+                assert!(
+                    sealed.map.len() <= 2 * i + 3,
+                    "null select f{i} should grow linearly, got {} slots",
+                    sealed.map.len()
+                );
+                prev = sealed.typ;
+            }
+            s.finish(&env).unwrap();
+        }
+    });
+}
+
 #[test]
 fn contract_passthrough_keeps_doubling_helpers_constant_across_shapes() {
     use super::select::{Arm, Pat};
@@ -2388,6 +2532,7 @@ fn contract_passthrough_keeps_doubling_helpers_constant_across_shapes() {
 
 #[test]
 fn contract_passthrough_batches_many_calls_to_one_parameter_linearly() {
+    use crate::typ::setops::IDENTITY_STEPS;
     crate::typ::bounds::scoped(|| {
         let (env, _) = typed(&[], "null");
         let mut s = Solving::default();
@@ -2413,13 +2558,10 @@ fn contract_passthrough_batches_many_calls_to_one_parameter_linearly() {
         }
         let arr_r = Type::Array(crate::TypArc::new(telem));
         let f = over(&env, "fn(x: 'a) -> 'r", &[("a", &tfx), ("r", &arr_r)]);
-        let start = std::time::Instant::now();
+        IDENTITY_STEPS.with(|c| c.set(0));
         s.generalize(&env, &f, 0, mf).unwrap();
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(2),
-            "generalizing 800 calls on one param took {:?}",
-            start.elapsed()
-        );
+        let steps = IDENTITY_STEPS.with(|c| c.get());
+        assert!(steps <= 800, "{steps} comparisons generalizing 800 calls");
         let sealed = crate::typ::SchemeGraph::seal(&f);
         assert!(
             sealed.map.len() <= 2,

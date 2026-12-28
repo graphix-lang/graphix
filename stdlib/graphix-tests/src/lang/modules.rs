@@ -5210,7 +5210,7 @@ run!(
 );
 
 run!(
-    trait_default_with_later_other_trait_glob_use_refused,
+    trait_default_with_later_other_trait_glob_use_refused_control,
     r#"{
         trait Show { val f: fn(self) -> i64 = |s| count([1]) };
         trait Later { val count: fn(self) -> i64 };

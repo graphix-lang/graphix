@@ -6,6 +6,13 @@ mod resolve;
 #[cfg(test)]
 mod test;
 
+#[cfg(test)]
+thread_local! {
+    /// The definitions this thread's fingerprints have walked.
+    pub(crate) static FINGERPRINT_WALKS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 pub(crate) use dispatch::CallNode;
 pub(crate) use feeds::{Feeds, QuietAtRoot, publish_production};
 pub(crate) use image::{ImagedRefs, InstanceRefs, InstanceRefsTable};

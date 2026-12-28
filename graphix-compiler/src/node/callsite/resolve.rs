@@ -122,6 +122,8 @@ fn fn_def_fingerprint(def: &LambdaDef, ctx: &CompileCtx) -> u64 {
                 return (fp, usize::MAX, true);
             }
             ensure_sufficient(|| {
+                #[cfg(test)]
+                super::FINGERPRINT_WALKS.with(|n| n.set(n.get() + 1));
                 let my_depth = self.depth;
                 self.stack.insert(def.id, my_depth);
                 self.depth += 1;

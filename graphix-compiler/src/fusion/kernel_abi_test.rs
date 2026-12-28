@@ -130,9 +130,10 @@ fn two_wide_typedef_dag_freezes_once_per_definition() {
         defs.push((format!("B{i}"), format!("{{x: {a}, y: {b}}}")));
     }
     let (_env, t) = typed(&defs, "A0");
-    let started = std::time::Instant::now();
+    EXPANSIONS.with(|c| c.set(0));
     let frozen = freeze_for_abi(&t).expect("a finite typedef DAG freezes");
-    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    let expansions = EXPANSIONS.with(|c| c.get());
+    assert!(expansions <= defs.len(), "{expansions} expansions over {depth} layers");
     assert!(matches!(frozen, Type::Tuple(ref ts) if ts.len() == 2));
 }
 
@@ -169,9 +170,10 @@ fn typedef_chain_named_twice_at_the_top_freezes_once() {
         defs.push((format!("T{i}"), format!("[null, (T{}, T{})]", i + 1, i + 1)));
     }
     let (_env, t) = typed(&defs, "(T1, T1)");
-    let started = std::time::Instant::now();
+    EXPANSIONS.with(|c| c.set(0));
     assert!(freeze_for_abi_normalized(&t).is_some());
-    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    let expansions = EXPANSIONS.with(|c| c.get());
+    assert!(expansions <= defs.len(), "{expansions} expansions over {depth} layers");
 }
 
 /// Layers of two definitions each naming both of the layer below,
