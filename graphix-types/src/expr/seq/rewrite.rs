@@ -351,33 +351,6 @@ impl<'a> LocalScope<'a> {
         matches!(self.res.env.lookup_bind(self.res.scope, p), Ok(Some(_)))
     }
 
-    // XCR claude for claude: [bug/medium] A `use` inside a lambda
-    // drops its name from the redirects as if it were a new local
-    // binding, but it names a binding made outside the block. So
-    // `on ev { let f = |z| { use self::n; let q = 0; n + z + q };
-    // f(0) }` reads `n` live and gives a new value each time `n`
-    // moves, off the block's clock, where the plain `n` and the
-    // path `self::n` are sampled at the event; `use self::n as k`
-    // and `use self::*` do the same, and a `seq` step's lambda
-    // reads it live too. design/on_blocks.md says every outer
-    // binding the block's text reads is taken at the event.
-    // Redirect a name imported from outside the block to a sample
-    // of the path it names. A `use` in a lambda cannot be refused
-    // outright as one at the block's own level is: that refusal
-    // tells the author to write it inside a lambda, and an import
-    // of a function, a type or a module there is fine. probe:
-    // design/review-2026-12-26/repro/x-scoping-on-lambda-import-live.gx
-    // (x-scoping-07)
-    // 2026-12-28 claude: a name a use in an on/seq/seqq text imports from
-    // outside now reads as the path it names (LocalScope::import,
-    // imported_reads; respelled entries), so it is sampled or captured like
-    // that path, and a &mut lend through it counts; a function stays where the
-    // call resolves it. The lowering marks such a use #seq-reads so it is not
-    // reported unused. Tests:
-    // lang::on_blocks::{a_name_a_lambda_imports_is_taken_at_the_event,
-    // an_import_a_block_samples_is_used},
-    // lang::seq::a_name_a_step_lambda_imports_is_read_at_the_step (the values
-    // fail without the lowering change, the warning one without mark_read).
     /// Point `map` at what the `use` items `names` bring in: a name, or a
     /// path through one, imported from outside reads as the path it names
     /// does. Returns the names that took an entry of their path's.
