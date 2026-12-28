@@ -8,7 +8,7 @@
 //! with the trait's dispatchers glob-visible.
 
 use super::{
-    Block, Nop,
+    Block,
     bind::{Bind, lower_over_operands},
     callsite::{ArgKey, CallSite},
     coretraits::method_ftype,
@@ -1571,86 +1571,6 @@ fn non_union_closed_hint(env: &Env, bound: &Type) -> &'static str {
     ""
 }
 
-/// Whether `t` is a single concrete runtime type with no open union, predicate
-/// bound, function, or type variable inside it.
-fn is_monomorphic_concrete(env: &Env, t: &Type, seen: &mut AHashSet<TypeDefId>) -> bool {
-    ensure_sufficient(|| match t {
-        Type::Bottom => true,
-        Type::Primitive(p) => {
-            p.len() == 1
-                && !p.intersects(
-                    netidx_value::Typ::Array
-                        | netidx_value::Typ::Map
-                        | netidx_value::Typ::Error
-                        | netidx_value::Typ::Abstract,
-                )
-        }
-        Type::Settled(s) => is_monomorphic_concrete(env, &s.typ, seen),
-        Type::TVar(tv) => {
-            tv.binding().is_some_and(|b| is_monomorphic_concrete(env, &b, seen))
-        }
-        Type::Array(e) | Type::List(e) | Type::Error(e) | Type::ByRef(_, e) => {
-            is_monomorphic_concrete(env, e, seen)
-        }
-        Type::Tuple(ts) => ts.iter().all(|e| is_monomorphic_concrete(env, e, seen)),
-        Type::Struct(fs) => {
-            fs.iter().all(|(_, e, _)| is_monomorphic_concrete(env, e, seen))
-        }
-        Type::Variant(_, ts, _) => {
-            ts.iter().all(|e| is_monomorphic_concrete(env, e, seen))
-        }
-        Type::Map(m) => {
-            is_monomorphic_concrete(env, &m.key, seen)
-                && is_monomorphic_concrete(env, &m.value, seen)
-        }
-        Type::Abstract { params, .. } => {
-            params.iter().all(|p| is_monomorphic_concrete(env, p, seen))
-        }
-        Type::Ref(tr) if env.trait_of_ref(tr).is_none() => {
-            let Some((key, expanded)) = t.lookup_ref_probe(env) else { return false };
-            if !seen.insert(key) {
-                return true;
-            }
-            let ok = is_monomorphic_concrete(env, &expanded, seen);
-            seen.remove(&key);
-            ok
-        }
-        _ => false,
-    })
-}
-
-/// Whether `t` itself is already the exact maximal union of any two subtypes of
-/// `t` (so testing a parametric `Eq`/`Ord` impl at `t` directly is both sound
-/// and exact, without minting two synthetic rigids).
-fn is_exact_union_bound(env: &Env, t: &Type) -> bool {
-    let mut seen: LPooled<AHashSet<TypeDefId>> = LPooled::take();
-    fn go(env: &Env, t: &Type, seen: &mut AHashSet<TypeDefId>) -> bool {
-        match t {
-            Type::Settled(s) => go(env, &s.typ, seen),
-            Type::Primitive(p) => !p.intersects(
-                netidx_value::Typ::Array
-                    | netidx_value::Typ::Map
-                    | netidx_value::Typ::Error
-                    | netidx_value::Typ::Abstract,
-            ),
-            Type::Set(ms) => ms.iter().all(|m| go(env, m, seen)),
-            Type::Ref(tr) if env.trait_of_ref(tr).is_none() => {
-                let Some((key, expanded)) = t.lookup_ref_probe(env) else {
-                    return false;
-                };
-                if !seen.insert(key) {
-                    return true;
-                }
-                let ok = go(env, &expanded, seen);
-                seen.remove(&key);
-                ok
-            }
-            other => is_monomorphic_concrete(env, other, seen),
-        }
-    }
-    go(env, t, &mut seen)
-}
-
 /// D100(a): an `Eq` or `Ord` impl on a parametric abstract type must take the
 /// abstract type's own distinct parameters with no extra bounds beyond what the
 /// type declares, and every parameter bound must be union-closed so mixed
@@ -2296,7 +2216,20 @@ impl Impl {
         Ok(Self::with(spec, def, fulfils, trait_def, body, Vec::new()))
     }
 
-    // CR claude for claude: [bug/high] This check refuses ordinary generic `Eq` and `Ord`
+    /// The method `name` as this impl writes it, or the impl.
+    fn method_site(&self, name: &str) -> &Expr {
+        if let ExprKind::Impl(im) = &self.spec.kind
+            && let Some(m) = im.methods.iter().find(|m| {
+                matches!(&m.kind, ExprKind::Bind(b)
+                    if b.pattern.single_bind().is_some_and(|n| &**n == name))
+            })
+        {
+            return m;
+        }
+        &self.spec
+    }
+
+    // XCR claude for claude: [bug/high] This check refuses ordinary generic `Eq` and `Ord`
     // methods that ran before. `impl<'a: Discernible> Eq for Stack<'a>` whose method
     // has `let rec go = |x: List<'a>, y: List<'a>| -> bool ..` is refused with "a
     // generic function cannot capture `go` .. annotate `go`", though `go` is annotated.
@@ -2324,11 +2257,24 @@ impl Impl {
     // the structural core traits, delete this check and
     // `LambdaDef::check_body_at_union`, and change the six pins named above.
     // `Display::fmt` and `Cast` stay as they are.
-    /// Verify that every method of a parametric `Eq` or `Ord` impl typechecks
-    /// when two distinct instantiations of the abstract type meet at the union
-    /// of their parameters (closing runtime `build_site` failures such as
-    /// calling `Ord::cmp`/`Eq::eq`/`Display::fmt` on a parametric payload).
-    fn check_parametric_eq_ord_union_safe(&self, ctx: &mut CompileCtx) -> Result<()> {
+    // 2026-12-27 claude: Built as ruled, one step wider than the note's first half:
+    // Eq::eq and Ord::cmp skip every dispatch test of a union in Type::bound_refusal, not
+    // only self_beyond_receiver (which alone left [Array<i64>, Array<string>] refused),
+    // and lower_core_call gives == both operands at the call's self type, or Eq::eq(1,
+    // "a") passed the check and the build refused it. The check of the body at a union,
+    // LambdaDef::check_body_at_union, is gone. Display::fmt still refuses some unions,
+    // and without a check a generic Eq or Ord that prints its payload with it fell back
+    // to comparing payloads where two instances meet, so check_display_at_union holds
+    // each method's signature (not its body) to two instances at once; fix27-e-01 asks
+    // Eric whether that refusal should exist. Fail without the fix, in lang::traits:
+    // core_comparison_methods_take_a_union, d100_*_calls_* ,
+    // d100_eq_parametric_{method_holds_a_let_rec, inner_function_captures_the_payload,
+    // labelled_default_reads_the_payload}, d100_*_display_fmt_*refused,
+    // variadic_trait_param_takes_a_union.
+    /// A parametric `Eq` or `Ord` method runs over a union wherever two
+    /// instances of its type meet, and `Display::fmt` refuses some: a method's
+    /// signature, which holds what its body asks of the type, must take one.
+    fn check_display_at_union(&self, ctx: &mut CompileCtx) -> Result<()> {
         if !matches!(
             CoreTrait::of_id(self.def.trait_id),
             Some(CoreTrait::Eq | CoreTrait::Ord)
@@ -2336,246 +2282,75 @@ impl Impl {
         {
             return Ok(());
         }
-        let Ok(CanonicalTarget { typ: Type::Abstract { .. }, .. }) =
-            resolve_target(&ctx.env, &self.def.target)
-        else {
+        let canonical = resolve_target(&ctx.env, &self.def.target).at(&self.spec)?;
+        let Type::Abstract { id, .. } = &canonical.typ else { return Ok(()) };
+        let resolved = canonical.resolved.as_ref().map(|(r, _)| r.as_ref());
+        let Some(params) = ctx.env.abstract_declared_params(*id, resolved) else {
             return Ok(());
         };
-        let methods = self.def.methods.clone();
-        let site_of = |name: &str| {
-            if let ExprKind::Impl(im) = &self.spec.kind
-                && let Some(m) = im.methods.iter().find(|m| {
-                    matches!(&m.kind, ExprKind::Bind(b)
-                        if b.pattern.single_bind().is_some_and(|n| &**n == name))
+        let pairs: SmallVec<[[TVar; 2]; 4]> = params
+            .iter()
+            .map(|(name, _)| {
+                [1, 2].map(|n| {
+                    TVar::empty_named(format_compact!("{name}#{n}").as_str().into())
                 })
-            {
-                return m;
-            }
-            &*self.spec
-        };
-        let (res, _discarded) = bounds::in_task(true, || -> Result<()> {
-            let mut known: LPooled<AHashMap<usize, TVar>> = LPooled::take();
-            let opened_target = self.def.target.reset_tvars_with(&mut known);
-            let Ok(canonical) = resolve_target(&ctx.env, &opened_target) else {
-                return Ok(());
+            })
+            .collect();
+        // what the two instances' arguments make together: a union the bound
+        // writes, else a union of two types within the bound
+        let mut met: LPooled<AHashMap<ArcStr, Type>> = LPooled::take();
+        for ((name, bound), pair) in params.iter().zip(pairs.iter()) {
+            let two = pair.each_ref().map(|tv| Type::TVar(tv.clone()));
+            met.extend(pair.iter().map(|tv| tv.name.clone()).zip(two.iter().cloned()));
+            let bound = bound.as_ref().map(|b| resolve_target(&ctx.env, b));
+            let union = match bound.transpose().at(&self.spec)?.map(|b| b.typ) {
+                Some(b @ (Type::Primitive(_) | Type::Set(_))) => b,
+                _ => Type::Set(TypSlice::from_iter(two)),
             };
-            let Type::Abstract { id, params: opened_params } = &canonical.typ else {
-                return Ok(());
+            met.insert(name.clone(), union);
+        }
+        for _ in params {
+            for (name, _) in params {
+                let t = met[name].replace_tvars(&met);
+                met.insert(name.clone(), t);
+            }
+        }
+        for ((_, bound), pair) in params.iter().zip(pairs.iter()) {
+            let Some(bound) = bound else { continue };
+            let bound = bound.replace_tvars(&met);
+            pair.iter().for_each(|tv| tv.add_cell_constraint(bound.clone()))
+        }
+        let cells: SmallVec<[TVar; 8]> = pairs.iter().flatten().cloned().collect();
+        let met = TypSlice::from_iter(params.iter().map(|(name, _)| met[name].clone()));
+        let met = Type::Abstract { id: *id, params: met };
+        for (name, bind) in self.def.methods.into_iter() {
+            let value = self.annotated_value(*bind);
+            let ftype = match value.as_ref().or(ctx.env.by_id.get(bind).map(|b| &b.typ)) {
+                Some(Type::Fn(ft)) => ft.clone(),
+                _ => continue,
             };
-            let mut param_tvars: SmallVec<[TVar; 4]> =
-                SmallVec::with_capacity(opened_params.len());
-            for p in opened_params.iter() {
-                match p {
-                    Type::TVar(tv) => param_tvars.push(tv.clone()),
-                    _ => return Ok(()),
-                }
-            }
-            let decl_params = ctx
-                .env
-                .abstract_declared_params(
-                    *id,
-                    canonical.resolved.as_ref().map(|(r, _)| r.as_ref()),
-                )
-                .filter(|ps| ps.len() == param_tvars.len());
-            fn bound_mentions(t: &Type, cell: Option<&TVar>, name: &ArcStr) -> bool {
-                fn go(
-                    t: &Type,
-                    cell: Option<&TVar>,
-                    name: &ArcStr,
-                    seen: &mut crate::typ::PinnedNodeSet,
-                ) -> bool {
-                    ensure_sufficient(|| {
-                        if !seen.visit_node(t) {
-                            return false;
-                        }
-                        match t {
-                            Type::TVar(v) => {
-                                cell.is_some_and(|tv| v.same_cell(tv))
-                                    || v.name == *name
-                                    || v.binding()
-                                        .is_some_and(|b| go(&b, cell, name, seen))
-                            }
-                            Type::Param(n) => n == name,
-                            _ => {
-                                let mut hit = false;
-                                t.for_each_child(&mut |c| {
-                                    if !hit && go(c, cell, name, seen) {
-                                        hit = true;
-                                    }
-                                });
-                                hit
-                            }
-                        }
-                    })
-                }
-                go(t, cell, name, &mut crate::typ::PinnedNodeSet::new())
-            }
-            let n = param_tvars.len();
-            let mut order: SmallVec<[usize; 4]> = SmallVec::with_capacity(n);
-            let mut done: SmallVec<[bool; 4]> = smallvec::smallvec![false; n];
-            for _ in 0..n {
-                let mut progressed = false;
-                for i in 0..n {
-                    if done[i] {
-                        continue;
-                    }
-                    let ready = (0..n).all(|j| {
-                        j == i || done[j] || {
-                            let in_decl = decl_params.is_some_and(|ps| {
-                                ps[i]
-                                    .1
-                                    .as_ref()
-                                    .is_some_and(|b| bound_mentions(b, None, &ps[j].0))
-                            });
-                            let in_cell = param_tvars[i].cell_above().iter().any(|b| {
-                                bound_mentions(
-                                    b,
-                                    Some(&param_tvars[j]),
-                                    &param_tvars[j].name,
-                                )
-                            });
-                            !in_decl && !in_cell
-                        }
-                    });
-                    if ready {
-                        done[i] = true;
-                        order.push(i);
-                        progressed = true;
-                    }
-                }
-                if !progressed {
-                    for i in 0..n {
-                        if !done[i] {
-                            done[i] = true;
-                            order.push(i);
-                        }
-                    }
-                    break;
-                }
-            }
-            let mut union_subst: LPooled<AHashMap<usize, Type>> = LPooled::take();
-            let mut decl_name_subst: LPooled<AHashMap<ArcStr, Type>> = LPooled::take();
-            let mut impl_name_subst: LPooled<AHashMap<ArcStr, Type>> = LPooled::take();
-            for &i in order.iter() {
-                let tv = &param_tvars[i];
-                let mut bounds_list: SmallVec<[Type; 2]> = SmallVec::new();
-                if let Some(Some(db)) = decl_params.map(|ps| &ps[i].1) {
-                    let sub = db.replace_tvars(&decl_name_subst).normalize();
-                    if !matches!(sub, Type::Any) {
-                        bounds_list.push(sub);
-                    }
-                }
-                for c in tv.cell_above().iter() {
-                    let sub = c
-                        .replace_cells(&union_subst)
-                        .unwrap_or_else(|| c.clone())
-                        .replace_tvars(&impl_name_subst)
-                        .normalize();
-                    if !matches!(sub, Type::Any) && !bounds_list.contains(&sub) {
-                        bounds_list.push(sub);
-                    }
-                }
-                let union_ty = if bounds_list.len() == 1
-                    && (is_exact_union_bound(&ctx.env, &bounds_list[0])
-                        || matches!(&bounds_list[0], Type::Set(ms) if ms.len() >= 2))
-                {
-                    bounds_list[0].clone()
-                } else {
-                    let l_name = format_compact!("{}#l", tv.name);
-                    let r_name = format_compact!("{}#r", tv.name);
-                    let l_tv = TVar::empty_named(ArcStr::from(l_name.as_str()));
-                    let r_tv = TVar::empty_named(ArcStr::from(r_name.as_str()));
-                    for b in bounds_list.iter() {
-                        l_tv.add_cell_constraint(b.clone());
-                        r_tv.add_cell_constraint(b.clone());
-                    }
-                    let group = RigidGroup::from_tvars(
-                        &[l_tv.clone(), r_tv.clone()],
-                        Some(crate::typ::tvar::Level::TOP),
-                        false,
-                        0,
-                    );
-                    let l_r = group.map[&l_tv.cell_addr()].clone();
-                    let r_r = group.map[&r_tv.cell_addr()].clone();
-                    Type::Set(TypSlice::from_iter([l_r, r_r]))
-                };
-                union_subst.insert(tv.cell_addr(), union_ty.clone());
-                impl_name_subst.insert(tv.name.clone(), union_ty.clone());
-                if let Some((dname, _)) = decl_params.map(|ps| &ps[i]) {
-                    decl_name_subst.insert(dname.clone(), union_ty);
-                }
-            }
-            let union_target =
-                opened_target.replace_cells(&union_subst).unwrap_or(opened_target);
-
-            for (mname, bind) in methods.iter() {
-                let Some(ftype) = method_ftype(&ctx.env, *bind) else { continue };
-                let arity = ftype.args.len();
-                let arg_types: SmallVec<[Type; 2]> =
-                    (0..arity).map(|_| union_target.clone()).collect();
-                let site = site_of(mname.as_str());
-                let wrap_err = |e: anyhow::Error| {
-                    bounds::freeze_err(&e);
-                    Told::over(
-                        e,
-                        &format_compact!(
-                            "impl {} for {}: method {mname} must work when two \
-                             instantiations meet as a union (`{union_target}`); use \
-                             `<`/`>`/`==` or `\"[...]\"` instead of `Ord::cmp`/`Eq::eq`/\
-                             `Display::fmt` on a parametric payload",
-                            self.trait_def.name,
-                            self.def.target,
-                        ),
-                    )
-                    .at(site)
-                };
-                let (inst_res, _) = bounds::in_task(true, || -> Result<()> {
-                    let inst = ftype.instantiate(crate::typ::tvar::Level::TOP);
-                    for (formal, actual) in inst.args.iter().zip(arg_types.iter()) {
-                        formal
-                            .typ
-                            .check_contains(&ctx.env, actual)
-                            .inspect_err(bounds::freeze_err)?;
-                    }
-                    bounds::end(&ctx.env).inspect_err(bounds::freeze_err)
-                });
-                if let Err(e) = inst_res {
-                    return Err(wrap_err(e));
-                }
-                let def_val = ctx
-                    .bind_to_lambda
-                    .get(bind)
-                    .or_else(|| {
-                        ctx.fn_forward_resolutions
-                            .get(bind)
-                            .and_then(|lid| ctx.lambda_defs.get(lid))
-                    })
-                    .cloned();
-                if let Some(def) =
-                    def_val.as_ref().and_then(|v| v.downcast_ref::<LambdaDef>())
-                {
-                    let (body_res, _) = bounds::in_task(true, || -> Result<()> {
-                        let inst = ftype.instantiate(crate::typ::tvar::Level::TOP);
-                        for (formal, actual) in inst.args.iter().zip(arg_types.iter()) {
-                            formal
-                                .typ
-                                .check_contains(&ctx.env, actual)
-                                .inspect_err(bounds::freeze_err)?;
-                        }
-                        let mut args: SmallVec<[Node; 2]> =
-                            arg_types.iter().map(|t| Nop::new(t.clone())).collect();
-                        def.check_body_at_union(ctx, TypArc::new(inst), &mut args)
-                            .inspect_err(bounds::freeze_err)?;
-                        bounds::end(&ctx.env).inspect_err(bounds::freeze_err)
-                    });
-                    if let Err(e) = body_res {
-                        return Err(wrap_err(e));
-                    }
-                }
-            }
-            Ok(())
-        });
-        res
+            let (taken, _) = bounds::in_task(true, || -> Result<()> {
+                let level = Some(crate::typ::tvar::Level::TOP);
+                let rigid = RigidGroup::from_tvars(&cells, level, false, 0).map;
+                let met = met.replace_cells(&rigid).unwrap_or_else(|| met.clone());
+                let inst = ftype.instantiate(crate::typ::tvar::Level::TOP);
+                inst.args
+                    .iter()
+                    .try_for_each(|a| a.typ.check_contains(&ctx.env, &met))
+                    .and_then(|()| bounds::end(&ctx.env))
+                    .inspect_err(bounds::freeze_err)
+            });
+            taken.map_err(|e| {
+                let told = format_compact!(
+                    "impl {} for {}: {name} also runs over a union, where two instances \
+                     of the type meet; in place of `Display::fmt(x)` write `\"[x]\"`",
+                    self.trait_def.name,
+                    self.def.target,
+                );
+                Told::over(e, &told).at(self.method_site(name))
+            })?
+        }
+        Ok(())
     }
 
     // CR claude for claude: [bug/high] An `impl` with parameters gets no prototype any
@@ -3037,8 +2812,7 @@ impl Update for Impl {
             }
         }
         self.check_core_self_recursion(&ctx.env)?;
-        self.check_parametric_eq_ord_union_safe(ctx)?;
-        Ok(())
+        self.check_display_at_union(ctx)
     }
 
     fn typecheck1(&mut self, ctx: &mut CompileCtx) -> Result<()> {
@@ -3048,24 +2822,15 @@ impl Update for Impl {
         } else {
             LPooled::take()
         };
-        let site_of = |name: &str| {
-            if let ExprKind::Impl(im) = &self.spec.kind
-                && let Some(m) = im.methods.iter().find(|m| {
-                    matches!(&m.kind, ExprKind::Bind(b)
-                        if b.pattern.single_bind().is_some_and(|n| &**n == name))
-                })
-            {
-                return m;
-            }
-            &*self.spec
-        };
         check_method_assertions(
             ctx,
             &self.trait_def.name,
             &self.trait_def.methods,
             true,
             &prototyped,
-            |m| Some((*self.def.methods.get(m.name.as_str())?, site_of(&m.name))),
+            |m| {
+                Some((*self.def.methods.get(m.name.as_str())?, self.method_site(&m.name)))
+            },
         )?;
         Ok(())
     }
@@ -3202,7 +2967,7 @@ impl CallSite {
             )
         }
         if let Some(core) = CoreTrait::of_id(def.id).filter(|c| c.structural()) {
-            return self.lower_core_call(ctx, core);
+            return self.lower_core_call(ctx, core, &self_t);
         }
         // a union self dispatches per member, as the check judged it
         if !def.hole && Type::trait_dispatches_by_member(&ctx.env, def.id, &self_t)? {
@@ -3300,11 +3065,14 @@ impl CallSite {
 
     /// A core trait's dispatcher is the operator it stands behind:
     /// `Eq::eq(a, b)` is `a == b`, `Display::fmt(x)` is `"[x]"`,
-    /// `Ord::cmp(a, b)` is a three-way `Cmp` node.
+    /// `Ord::cmp(a, b)` is a three-way `Cmp` node. `==` takes both operands
+    /// at `self_t`, so it compares arguments neither of whose types holds the
+    /// other's.
     fn lower_core_call(
         &mut self,
         ctx: &mut CompileCtx,
         core: CoreTrait,
+        self_t: &Type,
     ) -> Result<Option<Node>> {
         let (mut operands, names) = self.take_operands(None)?;
         let spec = (*self.spec).clone();
@@ -3340,6 +3108,7 @@ impl CallSite {
             }
             (CoreTrait::Cast, _) => unreachable!("Cast has no operator"),
         };
+        let operand = (core == CoreTrait::Eq).then(|| self_t.clone());
         let scope = self.scope.clone();
         let node = lower_over_operands(
             ctx,
@@ -3347,7 +3116,7 @@ impl CallSite {
             &scope,
             &spec,
             self.top_id,
-            operands.drain(..).map(|(n, node)| (n, node, None)),
+            operands.drain(..).map(|(n, node)| (n, node, operand.clone())),
             e,
         )?;
         self.lowering(ctx, node).map(Some)

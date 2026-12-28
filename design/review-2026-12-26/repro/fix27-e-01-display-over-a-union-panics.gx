@@ -1,0 +1,9 @@
+// Title: Display::fmt over a union through a second function: the check accepts what it refuses of `g(u)`
+// Command: graphix --no-cache fix27-e-01-display-over-a-union-panics.gx   (a debug build)
+// Expected: [1], or a refusal at the check. Observed on 1c39084dd: a release build prints [1], a debug build
+// panics, "BUG: InstanceTypes::copied succeeded but bounds::instance failed". On 02006be5a: [1].
+let g = |x: ['q, null]| Display::fmt(x);
+let f = |x| g(x);
+let u: [Array<i64>, Array<string>] = [1];
+println(f(u));
+sys::exit(sys::time::after_idle(duration:50.ms, 0))

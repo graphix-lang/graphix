@@ -3322,10 +3322,11 @@ run!(variadic_trait_param, r#"{
     f(1, 1, 1)
 }"#, is(Value::I64(1)); FuseExpect::None);
 
-run!(variadic_trait_param_is_one_type, r#"{
-    let f = |a: i64, @args: Eq| -> Any 'core_all;
-    f(1, 1, "s")
-}"#, refused("a Eq call over [i64, string] narrows only its self argument, and Eq::eq takes `self` beyond it"); FuseExpect::None);
+run!(variadic_trait_param_takes_a_union, r#"{
+    let all_same = |a: i64, @args: Eq| -> Any 'core_all;
+    let greatest = |a: i64, @args: Ord| -> Any 'core_max;
+    any(all_same(1, 1, "s"), greatest(1, 1, "s"))
+}"#, is(Value::from("s")); FuseExpect::None);
 
 // A method's variable named like the impl target's is a variable of its
 // own: the two `'a`s are unrelated, in a file and across an interface.
@@ -8509,42 +8510,207 @@ run!(
     FuseExpect::None
 );
 
-// Blocker 2 regressions: parametric Eq/Ord impls calling union-rejecting
-// operations (Ord::cmp, Eq::eq, Display::fmt, directly or via a typed helper)
-// on a parametric payload are refused statically; using `<`/`>`/`==`/`"[...]"`
-// stays accepted and acyclic across mixed instantiations.
+// A method of a parametric `Eq` or `Ord` impl runs over a union where two
+// instances of the type meet, and `Ord::cmp` and `Eq::eq` take one as `<` and
+// `==` do: the payload may be compared by either, directly or in a helper.
 run!(
-    d100_ord_parametric_calling_ord_cmp_on_param_refused,
+    d100_ord_parametric_calls_ord_cmp_on_param,
     r#"{
         type Job<'a: Ordered> = Abstract<'a>;
-        impl<'a: Ordered> Ord for Job<'a> { let cmp = |a, b| Ord::cmp(a.0, b.0) };
-        1
+        impl<'a: Ordered> Ord for Job<'a> { let cmp = |a, b| Ord::cmp(b.0, a.0) };
+        let xs: Array<Any> = [Job(1), Job("b"), Job(3), Job("a")];
+        "[array::sort(xs)] [Job(1) < Job(2)] [map::len({Job(1) => 1, Job(2) => 2, Job(1) => 3})]"
     }"#,
-    refused("must work when two instantiations meet as a union");
-    FuseExpect::None
+    is(Value::from(r#"[Job("b"), Job("a"), Job(3), Job(1)] false 2"#))
 );
 
 run!(
-    d100_ord_parametric_calling_ord_cmp_via_typed_helper_refused,
+    d100_ord_parametric_calls_ord_cmp_in_a_typed_helper,
     r#"{
-        let helper = 'a: Ordered |u: 'a, v: 'a| Ord::cmp(u, v);
+        let helper = 'a: Ordered |u: 'a, v: 'a| Ord::cmp(v, u);
         type Job<'a: Ordered> = Abstract<'a>;
         impl<'a: Ordered> Ord for Job<'a> { let cmp = |a, b| helper(a.0, b.0) };
+        let xs: Array<Any> = [Job(1), Job("b"), Job(3), Job("a")];
+        "[array::sort(xs)] [Job(1) < Job(2)]"
+    }"#,
+    is(Value::from(r#"[Job("b"), Job("a"), Job(3), Job(1)] false"#))
+);
+
+run!(
+    d100_eq_parametric_calls_eq_eq_on_param,
+    r#"{
+        type Box<'a: Discernible> = Abstract<(i64, ['a, null])>;
+        impl<'a: Discernible> Eq for Box<'a> { let eq = |a, b| Eq::eq(a.0.1, b.0.1) };
+        let u: Any = Box((1, [1]));
+        let v: Any = Box((2, ["a"]));
+        let w: Any = Box((3, [1]));
+        let n: Any = Box((4, null));
+        let m: Any = Box((5, null));
+        (u == v, u == w, n == m, n == v)
+    }"#,
+    prints("[false, true, true, false]")
+);
+
+run!(
+    d100_ord_parametric_concrete_union_calls_ord_cmp,
+    r#"{
+        type U<'a: [i64, string]> = Abstract<'a>;
+        impl<'a: [i64, string]> Ord for U<'a> { let cmp = |a, b| Ord::cmp(b.0, a.0) };
+        let xs: Array<Any> = [U(1), U("z"), U(5)];
+        "[array::sort(xs)] [U(1) < U(5)]"
+    }"#,
+    is(Value::from(r#"[U("z"), U(5), U(1)] false"#))
+);
+
+run!(
+    d100_eq_parametric_method_holds_a_let_rec,
+    r#"{
+        type Stack<'a: Discernible> = Abstract<List<'a>>;
+        impl<'a: Discernible> Eq for Stack<'a> {
+            let eq = |a, b| {
+                let rec go = |x: List<'a>, y: List<'a>| -> bool select (x, y) {
+                    ([<>], [<>]) => true,
+                    ([<h, t..>], [<g, u..>]) => select h == g {
+                        true => go(t, u),
+                        false => false
+                    },
+                    _ => false
+                };
+                go(a.0, b.0)
+            }
+        };
+        let u: Any = Stack([<1, 2>]);
+        let v: Any = Stack([<"a">]);
+        (Stack([<1, 2>]) == Stack([<1, 2>]), Stack([<1, 2>]) == Stack([<1, 3>]), u == v)
+    }"#,
+    prints("[true, false, false]")
+);
+
+run!(
+    d100_eq_parametric_inner_function_captures_the_payload,
+    r#"{
+        type T<'a: Discernible> = Abstract<'a>;
+        impl<'a: Discernible> Eq for T<'a> {
+            let eq = |a, b| { let av = a.0; let f = |x: 'b| (x, av); f(1).1 == b.0 }
+        };
+        let u: Any = T(1);
+        let v: Any = T("1");
+        (T(1) == T(1), T(1) == T(2), u == v)
+    }"#,
+    prints("[true, false, false]")
+);
+
+run!(
+    d100_eq_parametric_labelled_default_reads_the_payload,
+    r#"{
+        type T<'a: Discernible> = Abstract<'a>;
+        impl<'a: Discernible> Eq for T<'a> {
+            let eq = |a, b| { let f = |#d: 'a = a.0, x: 'a| d == x; f(b.0) }
+        };
+        let u: Any = T(1);
+        let v: Any = T("1");
+        (T(1) == T(1), T(1) == T(2), u == v)
+    }"#,
+    prints("[true, false, false]")
+);
+
+// `Eq::eq` and `Ord::cmp` test no member of a union, so one whose members
+// share a runtime form is taken too, and a call's self is the union of what
+// its arguments hold.
+run!(
+    core_comparison_methods_take_a_union,
+    r#"{
+        let u: [i64, string] = 1;
+        let v: [i64, string] = "a";
+        let x: [Array<i64>, Array<string>] = [1];
+        let y: [Array<i64>, Array<string>] = ["a"];
+        let same = 'a: Eq |x: 'a, y: 'a| Eq::eq(x, y);
+        let app = |g: fn(a: i64, b: string) -> bool| g(1, "a");
+        (
+            (Ord::cmp(u, v), Ord::cmp(v, u), Eq::eq(u, v), Eq::eq(u, 1)),
+            (Ord::cmp(x, y), Eq::eq(x, y), Eq::eq(x, [1])),
+            (Eq::eq(1, "a"), Ord::cmp(1, 2.5), same(1, "a"), app(Eq::eq)),
+        )
+    }"#,
+    prints(
+        r#"[["Less", "Greater", false, true], ["Less", false, true], [false, "Less", false, false]]"#
+    )
+);
+
+run!(
+    ord_cmp_over_a_union_holding_a_function_refused,
+    r#"{
+        let u: [i64, fn(x: i64) -> i64] = 1;
+        Ord::cmp(u, u)
+    }"#,
+    refused("Ord does not contain [i64, fn(x: i64) -> i64]");
+    FuseExpect::None
+);
+
+// `Display::fmt` tests the members of a union, so a parametric `Eq` or `Ord`
+// method may not print a payload with it where two instances could make a
+// union it cannot tell apart; `"[x]"` prints any.
+run!(
+    d100_ord_parametric_printing_the_payload_by_display_fmt_refused,
+    r#"{
+        type Job<'a: Ordered> = Abstract<'a>;
+        impl<'a: Ordered> Ord for Job<'a> {
+            let cmp = |a, b| { let p = |x| Display::fmt(x); Ord::cmp(p(a.0), p(b.0)) }
+        };
         1
     }"#,
-    refused("must work when two instantiations meet as a union");
+    refused("in place of `Display::fmt(x)` write `\"[x]\"`");
     FuseExpect::None
 );
 
 run!(
-    d100_eq_parametric_calling_eq_eq_on_param_refused,
+    d100_ord_parametric_annotated_method_printing_by_display_fmt_refused,
     r#"{
-        type Box<'a: Discernible> = Abstract<'a>;
-        impl<'a: Discernible> Eq for Box<'a> { let eq = |a, b| Eq::eq(a.0, b.0) };
+        type Job<'a: Ordered> = Abstract<'a>;
+        impl<'a: Ordered> Ord for Job<'a> {
+            let cmp: fn(a: Job<'a>, b: Job<'a>) -> Ordering =
+                |a, b| Ord::cmp(Display::fmt(a.0), Display::fmt(b.0))
+        };
         1
     }"#,
-    refused("must work when two instantiations meet as a union");
+    refused("in place of `Display::fmt(x)` write `\"[x]\"`");
     FuseExpect::None
+);
+
+run!(
+    d100_eq_parametric_display_fmt_of_a_cross_bound_refused,
+    r#"{
+        let show = 'q: Display |x: 'q| Display::fmt(x);
+        type T<'a: ['b, null], 'b: Ordered> = Abstract<('a, 'b)>;
+        impl<'a: ['b, null], 'b: Ordered> Eq for T<'a, 'b> {
+            let eq = |a, b| show(a.0.0) == show(b.0.0)
+        };
+        1
+    }"#,
+    refused("in place of `Display::fmt(x)` write `\"[x]\"`");
+    FuseExpect::None
+);
+
+run!(
+    d100_eq_parametric_display_fmt_of_unlike_members_accepted,
+    r#"{
+        type T<'a: [i64, string]> = Abstract<'a>;
+        impl<'a: [i64, string]> Eq for T<'a> {
+            let eq = |a, b| Display::fmt(a.0) == Display::fmt(b.0)
+        };
+        type N<'a: Number> = Abstract<Array<'a>>;
+        impl<'a: Number> Eq for N<'a> {
+            let eq = |a, b| Display::fmt(a.0) == Display::fmt(b.0)
+        };
+        type J<'a: Ordered> = Abstract<'a>;
+        impl<'a: Ordered> Ord for J<'a> { let cmp = |a, b| Ord::cmp("[a.0]", "[b.0]") };
+        let u: Any = T(1);
+        let v: Any = T("1");
+        let j: Any = J([1]);
+        let k: Any = J(["1"]);
+        (u == v, N([1]) == N([2]), k < j)
+    }"#,
+    prints("[true, false, true]")
 );
 
 run!(
@@ -8555,17 +8721,6 @@ run!(
         1
     }"#,
     refused("add Display to the bound of 'a");
-    FuseExpect::None
-);
-
-run!(
-    d100_ord_parametric_concrete_union_ord_cmp_refused,
-    r#"{
-        type U<'a: [i64, string]> = Abstract<'a>;
-        impl<'a: [i64, string]> Ord for U<'a> { let cmp = |a, b| Ord::cmp(a.0, b.0) };
-        1
-    }"#,
-    refused("must work when two instantiations meet as a union");
     FuseExpect::None
 );
 
@@ -8752,16 +8907,17 @@ run!(
 );
 
 run!(
-    d100_ord_parametric_cross_param_bound_refuses_ord_cmp,
+    d100_ord_parametric_cross_param_bound_calls_ord_cmp,
     r#"{
         type Job<'a: ['b, null], 'b: Ordered> = Abstract<('a, 'b)>;
         impl<'a: ['b, null], 'b: Ordered> Ord for Job<'a, 'b> {
-            let cmp = |a, b| Ord::cmp(a.0.1, b.0.1)
+            let cmp = |a, b| Ord::cmp(b.0.1, a.0.1)
         };
-        1
+        let x: Any = Job((null, 1));
+        let y: Any = Job(("x", "y"));
+        (Job((null, 1)) < Job((null, 2)), x < y, y < x)
     }"#,
-    refused("must work when two instantiations meet as a union");
-    FuseExpect::None
+    prints("[false, false, true]")
 );
 
 run!(

@@ -200,6 +200,8 @@ member. Where one member holds another (`Array<i64>` beside
 only the `self` argument, so a trait with a method that takes `self`
 anywhere else (as another parameter's type, or in the bound of a type
 variable) cannot be called on a union: write the `select` yourself there.
+(`Eq::eq` and `Ord::cmp` are the exception: they are the operators, and
+test no member.)
 
 A call is refused where two members may share a value and neither holds
 the other: `[1]` is a value of both `Array<[i64, string]>` and
@@ -341,7 +343,10 @@ directly, nested inside an array or a struct, as a map key, in
 everything else takes the structural case (compare values, or print
 them as Graphix syntax). Every type has the structural default, so
 the core traits hold as bounds for every type, and the dispatchers
-work on every value: `Eq::eq(1, 1)` is `1 == 1`.
+work on every value: `Eq::eq(1, 1)` is `1 == 1`. `Eq::eq` and `Ord::cmp`
+take any union the operators take, though both of their parameters are
+`self`: with `u` and `v` of type `[i64, string]`, `Ord::cmp(u, v)` orders
+them as `u < v` does.
 
 Each comparison uses only its own trait implementation. An `Eq` implementation
 allows equality on its abstract type without examining the representation,
@@ -400,10 +405,11 @@ bounds beyond what `T` itself declares, and every parameter bound must
 be union-closed (`Any`, `Ordered`, `Discernible`, `Data`, `NoError`,
 `Concrete`, `Number`, `Real`, `Int`, `Primitive`, and concrete types or
 unions — not `Singleton`, `OneNumber`, `Function`, `JsonData`,
-`TomlData`, `PackData`, or any trait, including `Eq`/`Ord`/`Display`),
-and its methods must typecheck when two distinct instantiations meet as
-a union (use `<`/`>`/`==` or `"[...]"` rather than `Ord::cmp`/`Eq::eq`/
-`Display::fmt` on a parametric payload). That guarantees mixed
+`TomlData`, `PackData`, or any trait, including `Eq`/`Ord`/`Display`).
+Its methods compare the payload with the operators or with `Eq::eq` and
+`Ord::cmp`, and print it with `"[...]"`: `Display::fmt` of a value of the
+type's parameter is refused there, since it does not take every union two
+instantiations can make. That guarantees mixed
 instantiations of `T` (for example under `Any` or a union `[T<i64>,
 T<string>]`) compare through that single implementation rather than
 falling back to structural comparison. `Display` and `Cast` remain free

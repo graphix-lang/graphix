@@ -7,7 +7,7 @@ use crate::{
     effects::{LambdaFacts, NoLoop, RecursionKind},
     env::{Bind, Env, Lexical},
     expr::{Arg, Expr, ExprId, LambdaBody, ModPath},
-    ide::{ExprTypeSite, Ide, IdeMode},
+    ide::ExprTypeSite,
     image::ImageDecoder,
     node::collection::CollectionIntrinsic,
     reference::{Captures, Lives},
@@ -1220,69 +1220,6 @@ impl LambdaDef {
     }
 
     /// Build an instance of this definition at a call site (or definition check).
-    /// Typecheck a source definition's body at a synthetic argument signature
-    /// (`sig`, `args`) without modifying its recorded table, facts, or IDE
-    /// state, discarding the temporary instance on exit. Used to verify that a
-    /// parametric `Eq`/`Ord` impl method typechecks over unions of instances.
-    pub(crate) fn check_body_at_union(
-        &self,
-        ctx: &mut CompileCtx,
-        sig: TypArc<FnType>,
-        args: &mut [Node],
-    ) -> Result<()> {
-        let DefOrigin::Source { data, body_lexical, .. } = &self.origin else {
-            return Ok(());
-        };
-        let Some(source) = data.get() else {
-            return Ok(());
-        };
-        let SourceData { body, spec, enclosing } = source;
-        let DefBody::Expr(body) = body else {
-            return Ok(());
-        };
-        let lexical = body_lexical
-            .get_or_init(|| self.scope.append_place("fn", spec, None).lexical)
-            .clone();
-        let scope = Scope { lexical, ..Scope::root() };
-        let scratch_ide = if ctx.env.ide.is_lsp() {
-            IdeMode::Lsp(Some(Arc::new(Mutex::new(Ide::new()))))
-        } else {
-            IdeMode::Warnings(Arc::new(Mutex::new(Vec::new())))
-        };
-        let saved_ide = std::mem::replace(&mut ctx.env.ide, scratch_ide);
-        ctx.def_gate_depth += 1;
-        let res = ctx.with_restored(self.env.clone(), |ctx| {
-            let compiling = BodyCompile {
-                share: self.shared.get().clone(),
-                checking: true,
-                seed_specs: true,
-                types: None,
-                around: enclosing.clone(),
-            };
-            let outer = ctx.body.replace(compiling);
-            let built = GXLambda::new(
-                ctx,
-                CFlag::CheckOnly.into(),
-                self.id,
-                sig,
-                super::instance::Typing::Definition,
-                self.argspec.clone(),
-                args,
-                &scope,
-                ExprId::new(),
-                body.as_ref().clone(),
-            );
-            ctx.body = outer;
-            let mut f = built?;
-            let checked = f.typecheck0(ctx, args);
-            ctx.discard_apply(Box::new(f));
-            checked
-        });
-        ctx.def_gate_depth -= 1;
-        ctx.env.ide = saved_ide;
-        res
-    }
-
     pub(crate) fn instantiate(
         &self,
         scope: &Scope,

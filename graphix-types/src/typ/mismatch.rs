@@ -1217,8 +1217,12 @@ impl Type {
         let Self::Ref(r) = c else { return None };
         let tid = env.trait_of_ref(r)?;
         let def = env.trait_def(tid)?;
-        if let Some(kind @ (CoreTrait::Eq | CoreTrait::Ord)) = CoreTrait::of_id(tid) {
-            let ordered = matches!(kind, CoreTrait::Ord);
+        let compares = match CoreTrait::of_id(tid) {
+            Some(CoreTrait::Eq) => Some(false),
+            Some(CoreTrait::Ord) => Some(true),
+            _ => None,
+        };
+        if let Some(ordered) = compares {
             if let Some(why) = t.indiscernible(env, Open::Benign, ordered) {
                 let bound = Type::Bound(if ordered {
                     Bound::Ordered
@@ -1279,6 +1283,26 @@ impl Type {
                 ),
             });
         }
+        // `Eq::eq` and `Ord::cmp` are operators, which test no member
+        if compares.is_some() {
+            return None;
+        }
+        // CR claude for eric: [bug/medium] `Display::fmt(x)` is `"[x]"` (`lower_core_call`),
+        // yet a call of it over a union is refused where two members share a runtime form
+        // or one is a function, as a call of a user's trait is, though nothing tests the
+        // members. The refusal is missed through a second function: `let g = |x: ['q,
+        // null]| Display::fmt(x); let f = |x| g(x); f(u)` with `u: [Array<i64>,
+        // Array<string>]` passes the check. A release build prints the right answer; a
+        // debug build panics in the audit of the instance ("InstanceTypes::copied
+        // succeeded but bounds::instance failed"), and so does a generic `Eq` that calls
+        // `g(a.0)` when two instances of its type meet. `Impl::check_display_at_union`
+        // exists for this refusal alone. D103 left `Display::fmt` as it is, so this is
+        // yours to rule. Recommendation: let it take a union as `Eq::eq` and `Ord::cmp`
+        // do. The condition above becomes `CoreTrait::structural`, and
+        // `check_display_at_union` (about 90 lines) goes. Tried: every shape above then
+        // prints what `"[x]"` prints. probe:
+        // design/review-2026-12-26/repro/fix27-e-01-display-over-a-union-panics.gx,
+        // fix27-e-01-display-helper-in-generic-eq.gx (fix27-e-01)
         if members.len() > 1
             && let Some(m) = def.self_beyond_receiver(env)
         {

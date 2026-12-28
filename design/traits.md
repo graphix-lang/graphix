@@ -353,18 +353,23 @@ allowing `Any`, `Ordered`, `Discernible`, `Data`, `NoError`, `Concrete`,
 in head parameters; refusing `Singleton`, `OneNumber`, `Function`,
 `JsonData`/`TomlData`/`PackData`, all traits — including `Eq`, `Ord`,
 `Display`, `Cast`, user and constructor traits — and
-contravariant/invariant cross-parameter bounds). Each method of a
-parametric `Eq`/`Ord` impl is also checked in `Impl::typecheck0` against
-the union of two distinct instantiations
-(`Impl::check_parametric_eq_ord_union_safe`), refusing bodies that call
-union-rejecting operations such as `Ord::cmp`/`Eq::eq`/`Display::fmt` on
-a parametric payload (use `<`/`>`/`==` or `"[...]"` instead). Because one impl covers every instantiation and its bounds
-survive unioning, two values of `T` at different type arguments (or one
-holding `Bottom` from an undecided constructor) compare through that
-single impl at the union of their parameters (`GxAbstract::common_typ`
-lifts `Bottom` and unions differing parameters, e.g. `Job<[i64,
-string]>`) with zero structural fallback on mixed pairs. `Display` and
-`Cast` are unary and remain free to specialize or add bounds.
+contravariant/invariant cross-parameter bounds). A method therefore runs
+over a union wherever two instances meet, and what it may ask of its
+declared parameters holds there too: `Ord::cmp` and `Eq::eq` take a union
+as `<` and `==` do. `Display::fmt` alone does not take every union (it is
+refused as a user's trait is where two members share a runtime form or one
+holds a function), so each method's signature, which carries what its body
+asks of the type, is held to two distinct instances together
+(`Impl::check_display_at_union`), and the refusal says to write `"[x]"`.
+The body is not checked again. Pins `lang::traits::d100_*`.
+
+Because one impl covers every instantiation and its bounds survive
+unioning, two values of `T` at different type arguments (or one holding
+`Bottom` from an undecided constructor) compare through that single impl
+at the union of their parameters (`GxAbstract::common_typ` lifts
+`Bottom` and unions differing parameters, e.g. `Job<[i64, string]>`)
+with zero structural fallback on mixed pairs. `Display` and `Cast` are
+unary and remain free to specialize or add bounds.
 
 **Declared requirements.** A trait method may require `#[pure]` or
 `#[sync]` of every body (`TraitMethod::attrs`, `TraitMethodDef::
@@ -409,7 +414,12 @@ signature time a hidden `type X;` has no representation yet
 
 The dispatchers are the operators (`CallSite::lower_core_call`:
 `Eq::eq(a, b)` ≡ `a == b`, `Display::fmt(x)` ≡ `"[x]"`, `Ord::cmp(a, b)`
-lowers directly to a three-way `Cmp` node calling `Value::cmp` once), so
+lowers directly to a three-way `Cmp` node calling `Value::cmp` once), and
+`Eq::eq` and `Ord::cmp` take what the operators take: any union, though
+`other` is `self` too, since no member is tested (`Type::bound_refusal`).
+A call's self is the union of its arguments' types, and `==` compares both
+at it, so `Eq::eq(1, "a")` is false where `1 == "a"` is refused (pin
+`lang::traits::core_comparison_methods_take_a_union`). So
 `trait_contains` answers true for the three and the dispatchers work on
 every value. A core-trait impl method (`Eq`, `Ord`, `Display`, or `Cast`)
 may capture a `let` only if that `let` stands above the first statement
