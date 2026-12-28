@@ -2663,6 +2663,21 @@ fn many_reads_of_one_parameter_close_in_linear_steps() {
             b = field_of(s, env, &b, "a")
         }
     });
+    // every call of the two chains may raise to one cell
+    closes_in_linear_steps("two chains of calls, one as the other", |s, env, x, n| {
+        let (_, raised) = var_at("_t", 1);
+        let mut call = |f: &TVar| {
+            let (r, tr) = var_at("_r", 1);
+            let g =
+                over(env, "fn(x: i64) -> 'r throws 't", &[("r", &tr), ("t", &raised)]);
+            s.constrain(env, &Type::TVar(f.clone()), &g).unwrap();
+            r
+        };
+        let (mut a, mut b) = (x.clone(), x.clone());
+        for _ in 0..n / 2 {
+            (a, b) = (call(&a), call(&b))
+        }
+    });
 }
 
 #[test]

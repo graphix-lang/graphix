@@ -283,17 +283,19 @@ impl Read {
     /// hold the same values.
     fn alike(&self, other: &Self, one: &One) -> bool {
         let id = strictly_identical;
-        let took = |(f, w): &(usize, Option<Type>)| {
-            other.takes.iter().any(|(g, x)| {
-                one.of(*f) == one.of(*g)
-                    && match (w, x) {
-                        (Some(w), Some(x)) => id(w, x),
-                        (w, x) => w.is_none() && x.is_none(),
-                    }
+        let takes_all = |a: &Self, b: &Self| {
+            b.takes.iter().all(|(f, w)| {
+                a.takes.iter().any(|(g, x)| {
+                    one.of(*f) == one.of(*g)
+                        && match (w, x) {
+                            (Some(w), Some(x)) => id(w, x),
+                            (w, x) => w.is_none() && x.is_none(),
+                        }
+                })
             })
         };
-        self.takes.len() == other.takes.len()
-            && self.takes.iter().all(took)
+        takes_all(self, other)
+            && takes_all(other, self)
             && self.does == other.does
             && self.with.len() == other.with.len()
             && self.with.iter().zip(other.with.iter()).all(|(a, b)| id(a, b))
@@ -792,10 +794,9 @@ impl Flows {
     /// Relays that the same cells flow into, the same reads give to and that
     /// have the same lower bounds hold the same values.
     fn twins(&self, relays: &[usize]) -> LPooled<Vec<(usize, usize)>> {
-        let mut first: LPooled<AHashMap<_, usize>> = LPooled::take();
+        let mut met: LPooled<AHashMap<_, usize>> = LPooled::take();
         let mut twins: LPooled<Vec<(usize, usize)>> = LPooled::take();
         let (mut one, mut kept) = (One::new(self.own.len()), KeptReads::default());
-        let mut same: LPooled<AHashMap<usize, usize>> = LPooled::take();
         for &i in relays {
             // CR claude for claude: [perf/low] A select over two calls of the helper
             // below still doubles a layer over a leaf with an arm `[] => []`. The
@@ -809,10 +810,11 @@ impl Flows {
             // design/review-2026-12-26/repro/fix27-a-05-select-ladder-over-empty-array.gx
             // (fix27-a-05)
             let lower = self.holds(i);
-            let mut first_read =
-                |r| *same.entry(r).or_insert_with(|| kept.first(&self.reads, r, &one));
+            // looked for anew each time: a read may give to a cell met before
+            // the cells it takes from are found to be one
+            let mut first = |&(r, at): &_| (kept.first(&self.reads, r, &one), at);
             let mut given: SmallVec<[(usize, usize); 1]> =
-                self.given[i].iter().map(|&(r, at)| (first_read(r), at)).collect();
+                self.given[i].iter().map(&mut first).collect();
             given.sort_unstable();
             given.dedup();
             // what is asked of a cell that holds nothing decides its type
@@ -831,7 +833,7 @@ impl Flows {
             };
             hashes.sort_unstable();
             let into = one.all(self.into[i].iter().copied());
-            let twin = *first.entry((into, given, hashes)).or_insert(i);
+            let twin = *met.entry((into, given, hashes)).or_insert(i);
             let has = self.holds(twin);
             let shared = |l: &Type| has.iter().any(|h| strictly_identical(h, l));
             if twin != i && lower.iter().all(shared) {
