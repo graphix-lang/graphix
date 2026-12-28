@@ -968,9 +968,10 @@ fn cast_abstract_caches_params_key_per_cast() {
 #[test]
 fn a_cast_places_a_deep_value_in_its_source_union_once_a_part() {
     const DEPTH: usize = 200;
-    for typ in [
-        "[(T, string, i64, i64), (T, string, string, string), null]",
-        "[(T, Any, i64, i64), (T, Any, string, string), null]",
+    // under `Any` a strict walk and then a plain one
+    for (typ, walks) in [
+        ("[(T, string, i64, i64), (T, string, string, string), null]", 1),
+        ("[(T, Any, i64, i64), (T, Any, string, string), null]", 2),
     ] {
         let (env, t) = typed(&[("T", typ)], "T");
         let mut v = Value::Null;
@@ -984,6 +985,6 @@ fn a_cast_places_a_deep_value_in_its_source_union_once_a_part() {
             t.cast_with(&env, src, v.clone(), CastInput::Data, true, Unnamed::Refused);
         let n = super::IS_A_NAMES.with(|n| n.get());
         assert_eq!(r, Ok(v));
-        assert!(n > 0 && n <= 4 * DEPTH, "{typ}: {n} names");
+        assert!(n > 0 && n <= walks * 2 * DEPTH, "{typ}: {n} names");
     }
 }
