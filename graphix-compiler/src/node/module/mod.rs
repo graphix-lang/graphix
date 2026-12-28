@@ -6,8 +6,8 @@ mod uses;
 pub use sig::check_script_sig;
 pub(crate) use sig::{drain_sig_uses_in, format_sealed_sink};
 pub(crate) use uses::{
-    compile_use, compile_use_items, compile_use_items_at, declared_modules,
-    declares_module, install_uses, install_uses_in, list_modules, settle_list_imports,
+    compile_use, compile_use_items_at, declared_modules, declares_module, install_uses,
+    install_uses_in, list_modules, settle_list_imports, sig_uses,
 };
 
 use sig::{

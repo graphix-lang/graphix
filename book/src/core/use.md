@@ -142,6 +142,11 @@ imported from a module declared further down is not read by a cast, a
 type test or a destructuring `let` until the `mod`, so put `mod`
 statements at the top.
 
+The path of a `use` is read the same way: its first name may be one that
+another `use` of the list brings, before it or after it. `use fs::Mode;
+use sys::*;` imports `sys::fs::Mode`. Two `use`s that each bring the first
+name of the other's path are refused.
+
 ## Shadowing and collisions
 
 Within one scope, names resolve in precedence order: an explicit

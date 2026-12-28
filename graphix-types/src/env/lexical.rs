@@ -278,6 +278,13 @@ pub struct ListModule {
     pub provides: Option<SmallVec<[CompactString; 4]>>,
 }
 
+impl ListModule {
+    /// Whether a glob of it may bring a module or a trait `n`.
+    pub(super) fn may_provide(&self, n: &str) -> bool {
+        self.provides.as_ref().is_none_or(|p| p.iter().any(|k| k == n))
+    }
+}
+
 /// What the statements a list has still to compile may change of the
 /// names read through its level: the modules the list declares, whose
 /// names a `use` of the list imports, and any `use` statements waiting on

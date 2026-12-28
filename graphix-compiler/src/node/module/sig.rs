@@ -1,13 +1,12 @@
 use super::uses::{
-    compile_use_items, compile_use_items_at, items_bound_names, items_trait_segments,
-    items_waiting_deps, list_modules, use_glob,
+    WaitingList, compile_use_items_at, drain_uses, list_modules, sig_uses, use_glob,
 };
 use crate::{
     BindId, CompileCtx, LambdaId, Node, PrintFlag, Scope, SourcePosition, TypArc,
     TypSlice, Update,
     env::{
-        ChangesLater, Env, Glob, ImplDef, Lexical, ListModule, Map, Redeclared, TraitDef,
-        TypeDef, TypeName, Unsettled, scope_is_under, scope_params,
+        ChangesLater, Env, Glob, ImplDef, Lexical, ListModule, Map, TraitDef, TypeDef,
+        TypeName, Unsettled, scope_is_under, scope_params,
     },
     expr::{
         At, BindSig, Doc, Expr, ExprId, ExprKind, ModPath, Origin, ParserContext, Sig,
@@ -76,71 +75,29 @@ pub(crate) fn drain_sig_uses_in(
     env: &mut Env,
     pending: &mut Vec<crate::PendingImport>,
     scope: &ModPath,
-    waiting: &mut SmallVec<[(usize, &SigItem); 8]>,
+    waiting: &mut WaitingList,
     uncompiled_traits: &[&str],
     modules: &[ListModule],
 ) -> Result<bool> {
     let later = Unsettled { modules: modules.into(), ..Unsettled::default() };
     let reopened = env.open_list(scope, later);
-    let drained = drain_open_sig_uses(env, pending, scope, waiting, uncompiled_traits);
+    let before = waiting.len();
+    let later_trait = |lead: &str| uncompiled_traits.contains(&lead);
+    let drained = drain_uses(env, pending, false, scope, waiting, &later_trait);
+    let refused =
+        waiting.iter_mut().find_map(|w| Some((w.refused.take()?, w.ori, w.pos)));
+    let drained = drained.and_then(|()| match refused {
+        Some((e, ori, pos)) => Err(waits_on_module(e, scope)).placed(ori, pos),
+        None => Ok(waiting.len() < before),
+    });
     env.close_list(scope, reopened);
     drained
-}
-
-fn drain_open_sig_uses(
-    env: &mut Env,
-    pending: &mut Vec<crate::PendingImport>,
-    scope: &ModPath,
-    waiting: &mut SmallVec<[(usize, &SigItem); 8]>,
-    uncompiled_traits: &[&str],
-) -> Result<bool> {
-    let initial = waiting.len();
-    loop {
-        let before = waiting.len();
-        let mut idx = 0;
-        while idx < waiting.len() {
-            let (_, si) = waiting[idx];
-            let SigKind::Use { reexport, names } = &si.kind else { unreachable!() };
-            if *reexport {
-                return Err(anyhow!("re-exports (`pub use`) are not yet supported"))
-                    .placed(&si.ori, si.pos);
-            }
-            let blocked = items_trait_segments(names, true)
-                .any(|lead| uncompiled_traits.contains(&lead))
-                || items_waiting_deps(names).any(|lead| {
-                    waiting.iter().enumerate().any(|(j, (_, other))| {
-                        j != idx
-                            && matches!(&other.kind, SigKind::Use { names, .. }
-                                if items_bound_names(names).any(|b| b == lead))
-                    })
-                });
-            if blocked {
-                idx += 1;
-                continue;
-            }
-            match compile_use_items_at(
-                env, pending, si.pos, &si.ori, scope, false, false, names,
-            ) {
-                Ok(()) => drop(waiting.remove(idx)),
-                Err(err) if err.downcast_ref::<Redeclared>().is_some() => {
-                    return Err(err).placed(&si.ori, si.pos);
-                }
-                Err(err) if err.is::<ChangesLater>() => {
-                    return Err(waits_on_module(err, scope)).placed(&si.ori, si.pos);
-                }
-                Err(_) => idx += 1,
-            }
-        }
-        if waiting.is_empty() || waiting.len() == before {
-            return Ok(waiting.len() < initial);
-        }
-    }
 }
 
 fn drain_sig_uses(
     ctx: &mut CompileCtx,
     scope: &Scope,
-    waiting: &mut SmallVec<[(usize, &SigItem); 8]>,
+    waiting: &mut WaitingList,
     uncompiled_traits: &[&str],
     modules: &[ListModule],
 ) -> Result<()> {
@@ -222,12 +179,7 @@ fn bind_sig_phased(
             _ => None,
         })
         .collect();
-    let mut waiting_uses: SmallVec<[(usize, &SigItem); 8]> = sig
-        .items
-        .iter()
-        .enumerate()
-        .filter(|(_, si)| matches!(si.kind, SigKind::Use { .. }))
-        .collect();
+    let mut waiting_uses = sig_uses(sig);
     drain_sig_uses(ctx, scope, &mut waiting_uses, &uncompiled_traits, modules)?;
     for (i, si) in sig.items.iter().enumerate() {
         if let SigKind::Trait(t) = &si.kind {
@@ -256,8 +208,10 @@ fn bind_sig_phased(
         // the check. Bind every waiting `use` in order with `?`, draining again after
         // each that succeeds. probe:
         // design/review-2026-12-26/repro/c-module-sig-use-dropped.sh (c-module-04)
-        if let Some(&(i, si)) = waiting_uses.first() {
+        if let Some(i) = waiting_uses.first().map(|w| w.stmt) {
+            let si = &sig.items[i];
             bind_sig_item(ctx, &mut decls, scope, i, si, &si.ori)
+                .map_err(|e| waits_on_module(e, &scope.lexical))
                 .placed(&si.ori, si.pos)?;
         }
     }
@@ -331,12 +285,12 @@ fn bind_sig_item(
             }
             // `names` is a global registry keyed by scope path, so
             // registering in the outer env covers the impl compile too
-            compile_use_items(
+            compile_use_items_at(
                 &mut ctx.env,
                 &mut ctx.pending_imports,
                 si.pos,
                 si_ori,
-                scope,
+                &scope.lexical,
                 false,
                 false,
                 names,
@@ -1313,6 +1267,11 @@ pub(super) fn interface_env(env: &Env, scope: &ModPath, sig: &Sig) -> Result<Env
     // in `ScopeNames::installed` and read it here, in place of resolving the path again.
     // probe: design/review-2026-12-26/repro/fix27-f-01-interface-glob-through-glob.sh
     // (fix27-f-01)
+    // 2026-12-28 claude: Where the path does name a module from outside the list the
+    // glob is dropped with no word: use super::a::*; use list::*; val r: T (either
+    // order, a declares list, a::list the type T) installs a::list::* and is refused as
+    // 'undefined type T', since interface_env reads list as the package. Same cause,
+    // same remedy; after (x-scoping-05) too.
     let mut globs: LPooled<Vec<Glob>> = LPooled::take();
     for si in sig.items.iter() {
         if let SigKind::Use { names, .. } = &si.kind {

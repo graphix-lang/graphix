@@ -844,35 +844,14 @@ fn script_scratch_env(env: &Env, scope: &Scope, sig: &expr::Sig) -> Env {
     scratch.detach_root();
     scratch.ide = ide::IdeMode::Off;
     let mut pending = Default::default();
-    let mut waiting: SmallVec<[&expr::SigItem; 4]> = sig
-        .items
-        .iter()
-        .filter(|si| matches!(si.kind, expr::SigKind::Use { reexport: false, .. }))
-        .collect();
-    loop {
-        let before = waiting.len();
-        let mut i = 0;
-        while i < waiting.len() {
-            let si = waiting[i];
-            let expr::SigKind::Use { names, .. } = &si.kind else { unreachable!() };
-            match node::module::compile_use_items(
-                &mut scratch,
-                &mut pending,
-                si.pos,
-                &si.ori,
-                scope,
-                false,
-                false,
-                names,
-            ) {
-                Ok(()) => drop(waiting.remove(i)),
-                Err(_) => i += 1,
-            }
-        }
-        if waiting.is_empty() || waiting.len() == before {
-            break;
-        }
-    }
+    let _ = node::module::drain_sig_uses_in(
+        &mut scratch,
+        &mut pending,
+        &scope.lexical,
+        &mut node::module::sig_uses(sig),
+        &[],
+        &[],
+    );
     for si in sig.items.iter() {
         if let expr::SigKind::TypeDef(td) = &si.kind
             && matches!(td.body, expr::TypeDefBody::Alias(_))

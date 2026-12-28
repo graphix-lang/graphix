@@ -3,13 +3,11 @@
 use crate::{
     BindId, PendingImport, SourcePosition,
     env::{Env, Glob, Lexical, Unsettled},
-    expr::{
-        self, Expr, ExprKind, ModPath, ModuleKind, Name, Origin, Sig, SigItem, SigKind,
-    },
+    expr::{self, Expr, ExprKind, ModPath, ModuleKind, Name, Origin, Sig, SigKind},
     ide::IdeMode,
     node::module::{
         compile_use_items_at, declared_modules, declares_module, drain_sig_uses_in,
-        install_uses_in, list_modules,
+        install_uses_in, list_modules, sig_uses,
     },
     typ::Type,
 };
@@ -522,12 +520,7 @@ impl<'a> EnvFreeRefs<'a> {
                 _ => None,
             })
             .collect();
-        let mut waiting_uses: SmallVec<[(usize, &SigItem); 8]> = sig
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, si)| matches!(si.kind, SigKind::Use { .. }))
-            .collect();
+        let mut waiting_uses = sig_uses(sig);
         let _ = drain_sig_uses_in(
             &mut self.env,
             &mut self.pending,
@@ -557,7 +550,7 @@ impl<'a> EnvFreeRefs<'a> {
                 }
             }
         }
-        for (_, si) in waiting_uses.iter() {
+        for si in waiting_uses.iter().map(|w| &sig.items[w.stmt]) {
             if let SigKind::Use { reexport, names } = &si.kind {
                 let _ = compile_use_items_at(
                     &mut self.env,

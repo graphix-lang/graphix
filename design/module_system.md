@@ -688,7 +688,7 @@ body compiles again at the same scope path for each instance, a warm start's
 included, and an interface's `use` is spliced into the body it was registered
 for. Each finds the statement recorded in the table its view reads
 (`Env::use_installed`) and installs nothing: resolved again, its path could go
-through what a later `use` of the list brought (`{ use sub::*; use m::*; v }`,
+through what the statement itself brought (`{ use {sub::*, m::*}; v }`,
 where `m` has a `sub` of its own), and the instance would read another binding
 than the check did. A dynamic module's statement starts its table again
 (`Env::open_module_names`): in a function of another load the registry holds
@@ -800,6 +800,27 @@ forward `mod`s visible). The terminal name may not exist yet
 the entry is stored and re-checked when the enclosing top-level
 statement finishes compiling, so a typo'd import still errors at the
 right position. Glob items validate the module path only.
+
+The first segment of a `use`'s path is what every reader of its list finds
+it to be, in whatever order the list's `use`s are written: `{ use sub::x;
+use a::*; x }` reads `a::sub` where `a` declares a `sub`, as with the two
+swapped. `drain_uses`, which a statement list and an interface share, holds a
+`use` back while another of the list may still bring that segment, by name or
+by a glob; the list's own declarations and its installed imports by name are
+over any glob (`Env::shadows_globs`), so nothing holds a path that starts at
+one. The segment is the first after `self`, `package` or `super::m` where
+those lead back to the list's own level (`level_segment`). Where each of
+several waits for what the others turn out to bring (`use gui::text; use
+text::*; use tui::block; use block::*`), those that nothing found so far holds
+and another needs go first, and a later one that brings a segment one of them
+read is refused, as are `use`s that wait for each other: neither can be read
+first. The items of one statement never see what their siblings bring, and
+`use m` alone leaves `m` the meaning it has without it. Pins:
+`lang::modules::{the_uses_of_a_list_mean_the_same_in_any_order,
+the_uses_of_a_module_mean_the_same_in_any_order,
+uses_that_wait_for_each_other_are_refused,
+uses_that_wait_for_each_other_by_name_are_refused,
+a_glob_that_brings_the_name_it_was_reached_by_is_refused}`.
 
 A `use` whose first segment a module of its own list may bring waits for
 that module, and is never read past it: after `mod ui; use ui::*;` or

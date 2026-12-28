@@ -246,32 +246,38 @@ fn free_binds_matches_compiler_use_order_all_five_shapes() {
         env.lexical.modules.insert_cow(p.clone());
     }
     let open_sub_acc = bind(&mut env, &sub, "acc");
-    let _closed_a_sub_acc = bind(&mut env, &a_sub, "acc");
+    let a_sub_acc = bind(&mut env, &a_sub, "acc");
     let open_n_sub_acc = bind(&mut env, &n_sub, "acc");
 
-    // Shape 1: `use sub::acc; use a::*;`
-    assert_eq!(
-        lambda_binds(&env, &root, "|p| { use sub::acc; use a::*; (acc.a, p) }"),
-        vec![open_sub_acc]
-    );
+    // Shape 1: `use sub::acc; use a::*;`, in either order
+    for uses in ["use sub::acc; use a::*;", "use a::*; use sub::acc;"] {
+        assert_eq!(
+            lambda_binds(&env, &root, &format!("|p| {{ {uses} (acc.a, p) }}")),
+            vec![a_sub_acc]
+        );
+    }
     // Shape 2: `use {a::sub, sub::acc};`
     assert_eq!(
         lambda_binds(&env, &root, "|p| { use {a::sub, sub::acc}; (acc.a, p) }"),
         vec![open_sub_acc]
     );
-    // Shape 3: `use sub as t; use a::*;`
-    assert_eq!(
-        lambda_binds(&env, &root, "|p| { use sub as t; use a::*; (t::acc.a, p) }"),
-        vec![open_sub_acc]
-    );
+    // Shape 3: `use sub as t; use a::*;`, in either order
+    for uses in ["use sub as t; use a::*;", "use a::*; use sub as t;"] {
+        assert_eq!(
+            lambda_binds(&env, &root, &format!("|p| {{ {uses} (t::acc.a, p) }}")),
+            vec![a_sub_acc]
+        );
+    }
     // Shape 4: `use {m::*, sub::*};`
     assert_eq!(
         lambda_binds(&env, &root, "|p| { use {m::*, sub::*}; (acc.a, p) }"),
         vec![open_sub_acc]
     );
-    // Shape 5: `use n::sub; use sub::k as n;`
-    assert_eq!(
-        lambda_binds(&env, &root, "|p| { use n::sub; use sub::k as n; (sub::acc.a, p) }"),
-        vec![open_n_sub_acc]
-    );
+    // Shape 5: `use n::sub; use sub::k as t;`, in either order
+    for uses in ["use n::sub; use sub::k as t;", "use sub::k as t; use n::sub;"] {
+        assert_eq!(
+            lambda_binds(&env, &root, &format!("|p| {{ {uses} (sub::acc.a, p) }}")),
+            vec![open_n_sub_acc]
+        );
+    }
 }

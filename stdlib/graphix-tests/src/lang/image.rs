@@ -2238,7 +2238,7 @@ async fn a_restored_bodys_uses_stay_installed() -> Result<()> {
         mod m;
         let v = "outer";
         let mut h = |p: i64| -> string "first";
-        h <- |p: i64| -> string { use sub::*; use m::*; v };
+        h <- |p: i64| -> string { use {sub::*, m::*}; v };
         h(1)
     "#;
     let flags: BitFlags<CFlag> = CFlag::FusionDisabled.into();

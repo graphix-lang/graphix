@@ -4086,7 +4086,8 @@ run!(glob_in_forked_slots, GLOB_IN_FORKED_SLOTS, |v: Result<&Value>| matches!(
 
 // An instance compiles its body again over the import table the check
 // made: a `use` there installs nothing again, or `sub::*` would find the
-// `sub` that `m::*` and `k::*` bring. A function reads what a block does.
+// `sub` its own statement's `m::*` brings. A function reads what a block
+// does.
 run!(
     a_use_of_a_body_installs_once,
     prints(
@@ -4097,16 +4098,16 @@ run!(
         mod m;
         mod k;
         let v = "outer";
-        let block = { use sub::*; use m::*; v };
-        let two = |p| { use sub::*; use m::*; v };
+        let block = { use {sub::*, m::*}; v };
+        let two = |p| { use {sub::*, m::*}; v };
         let group = |p| { use {m::*, sub::*}; v };
         let rec deep = |n: i64| -> string select n {
-            0 => { use sub::*; use m::*; v },
+            0 => { use {sub::*, m::*}; v },
             n => deep(n - 1)
         };
-        let each = array::map([1, 2], |x| { use sub::*; use m::*; "[v]-[x]" });
-        let pair = |#d = { use sub::*; use m::*; v }, p| (d, p);
-        let three = |p| { use sub::*; use list; use m::*; use k::*; (q, w, kk) };
+        let each = array::map([1, 2], |x| { use {sub::*, m::*}; "[v]-[x]" });
+        let pair = |#d = { use {sub::*, m::*}; v }, p| (d, p);
+        let three = |p| { use {sub::*, m::*, k::*}; (q, w, kk) };
         let result = ((block, two(1), group(1), deep(2)), each, pair(1), three(1))
     "#,
     "/test/sub.gx" => "let q = 1",
@@ -4157,6 +4158,149 @@ run!(
     "/test/s.gx" => r#"use list::len; let r = len([<1, 2>]); let q = select slen("abc") { 3 => "ui", _ => "" }"#,
     "/test/s/ui.gx" => "mod list",
     "/test/s/ui/list.gx" => r#"let len = |x| "ui""#
+    ; FuseExpect::Jit
+);
+
+// The first name of a `use`'s path is what a reader of the list finds it
+// to be, wherever in the list the `use` that brings it stands. `a` and
+// `list` are read from what the others bring, not from around the list.
+run!(
+    the_uses_of_a_list_mean_the_same_in_any_order,
+    prints(
+        r#"[["a.sub", "a.sub", "a.sub"], ["b.a.sub", "b.a.sub", "b.a.sub"], ["a.sub", "a.sub"], ["a.sub", "a.sub"], ["b.c", "b.c"], ["c.list", "c.list"], ["ab.list", "ab.list", "ab.list"]]"#
+    ),
+    "/test.gx" => r#"
+        mod a;
+        mod b;
+        mod c;
+        mod sub;
+        let glob = { use a::*; use sub::x; x };
+        let glob_after = { use sub::x; use a::*; x };
+        let called = |z| { use sub::x; use a::*; x };
+        let chain = { use b::*; use a::*; use sub::*; x };
+        let chain_back = { use sub::*; use a::*; use b::*; x };
+        let chain_mixed = { use a::*; use sub::*; use b::*; x };
+        let bare = { use a::*; use sub; sub::x };
+        let bare_after = { use sub; use a::*; sub::x };
+        let renamed = { use a::*; use sub as s; s::x };
+        let renamed_after = { use sub as s; use a::*; s::x };
+        let value = { use c::x as b; use b::*; b };
+        let value_after = { use b::*; use c::x as b; b };
+        let reached = { use list::len; use inner::*; use c::*; len([<1>]) };
+        let reached_after = { use c::*; use inner::*; use list::len; len([<1>]) };
+        let waits = { mod ab; use ab::*; use inner::*; use list::len; len([<1>]) };
+        let waits_after = { mod ab; use list::len; use inner::*; use ab::*; len([<1>]) };
+        let waits_direct = { mod ab; use list::len; use ab::inner::*; len([<1>]) };
+        let result = (
+            (glob, glob_after, called(1)),
+            (chain, chain_back, chain_mixed),
+            (bare, bare_after),
+            (renamed, renamed_after),
+            (value, value_after),
+            (reached, reached_after),
+            (waits, waits_after, waits_direct)
+        )
+    "#,
+    "/test/a.gx" => "mod sub; let y = 1",
+    "/test/a/sub.gx" => r#"let x = "a.sub""#,
+    "/test/b.gx" => "mod a; mod c; let w = 1",
+    "/test/b/a.gx" => "mod sub; let q = 1",
+    "/test/b/a/sub.gx" => r#"let x = "b.a.sub""#,
+    "/test/b/c.gx" => r#"let x = "b.c""#,
+    "/test/c.gx" => r#"mod inner; let x = "c""#,
+    "/test/c/inner.gx" => "mod list",
+    "/test/c/inner/list.gx" => r#"let len = |x| "c.list""#,
+    "/test/sub.gx" => r#"let x = "sub""#,
+    "/test/ab.gx" => "mod inner",
+    "/test/ab/inner.gx" => "mod list",
+    "/test/ab/inner/list.gx" => r#"let len = |x| "ab.list""#
+    ; FuseExpect::Jit
+);
+
+// So it is in an interface, and where the path leads to its own module by
+// `self`, by `package` or by name.
+run!(
+    the_uses_of_a_module_mean_the_same_in_any_order,
+    prints(r#"["s", "t", "a.list", "a.list", "a.list", "a.list"]"#),
+    "/test.gx" => r#"
+        mod a;
+        mod s;
+        mod t;
+        mod by_self;
+        mod by_name;
+        mod renamed;
+        mod top;
+        let result = (s::r, t::r, by_self::r, by_name::r, renamed::r, top::r)
+    "#,
+    "/test/a.gx" => "mod list; let y = 1",
+    "/test/a/list.gx" => r#"type T = string; let x = "a.list""#,
+    "/test/s.gxi" => "use list::T; use super::a::*; val r: T",
+    "/test/s.gx" => r#"let r = "s""#,
+    "/test/t.gxi" => "use super::a::*; use list::T; val r: T",
+    "/test/t.gx" => r#"let r = "t""#,
+    "/test/by_self.gx" => "use self::list::x; use super::a::*; let r = x",
+    "/test/by_name.gx" => "use super::by_name::list::x; use super::a::*; let r = x",
+    "/test/renamed.gx" => "use self::l::x; use super::a::list as l; let r = x",
+    "/test/top.gx" => "use list as l; use l::x; use super::a::*; let r = x"
+    ; FuseExpect::Jit
+);
+
+// Each of the two brings the first name of the other's path: neither is
+// read first, whatever their order.
+run!(
+    uses_that_wait_for_each_other_are_refused,
+    refused("the first name of `use sub::*` is one `use a::*` of this block brings, and `use a::*` is read only after `use sub::*`"),
+    "/test.gx" => "mod a; mod sub; let result = { use sub::*; use a::*; x }",
+    "/test/a.gx" => "mod sub; let x = 1",
+    "/test/a/sub.gx" => "let x = 2",
+    "/test/sub.gx" => "mod a; let x = 3",
+    "/test/sub/a.gx" => "let x = 4"
+    ; FuseExpect::None
+);
+
+run!(
+    uses_that_wait_for_each_other_by_name_are_refused,
+    refused("the first name of `use a::sub` is one `use sub::a` of this block brings"),
+    "/test.gx" => "mod a; mod sub; let result = { use a::sub; use sub::a; (a::x, sub::x) }",
+    "/test/a.gx" => "mod sub; let x = 1",
+    "/test/a/sub.gx" => "mod a; let x = 2",
+    "/test/a/sub/a.gx" => "let x = 5",
+    "/test/sub.gx" => "mod a; let x = 3",
+    "/test/sub/a.gx" => "mod sub; let x = 4",
+    "/test/sub/a/sub.gx" => "let x = 6"
+    ; FuseExpect::None
+);
+
+run!(
+    uses_that_waited_for_each_other_renamed,
+    prints("[i64:4, i64:2]"),
+    "/test.gx" => "mod a; mod sub; let result = { use a::sub as s; use sub::a as q; (q::x, s::x) }",
+    "/test/a.gx" => "mod sub; let x = 1",
+    "/test/a/sub.gx" => "mod a; let x = 2",
+    "/test/a/sub/a.gx" => "let x = 5",
+    "/test/sub.gx" => "mod a; let x = 3",
+    "/test/sub/a.gx" => "mod sub; let x = 4",
+    "/test/sub/a/sub.gx" => "let x = 6"
+    ; FuseExpect::Jit
+);
+
+run!(
+    a_glob_that_brings_the_name_it_was_reached_by_is_refused,
+    refused("the first name of `use c::d` is one `use d::*` of this block brings, and `use d::*` is read only after `use c::d`"),
+    "/test.gx" => "mod c; let result = { use d::*; use c::d; x }",
+    "/test/c.gx" => "mod d",
+    "/test/c/d.gx" => "mod c; let x = 1",
+    "/test/c/d/c.gx" => "let x = 2"
+    ; FuseExpect::None
+);
+
+run!(
+    a_name_of_a_module_reached_by_name,
+    is(Value::I64(1)),
+    "/test.gx" => "mod c; let result = { use d::x; use c::d; x }",
+    "/test/c.gx" => "mod d",
+    "/test/c/d.gx" => "mod c; let x = 1",
+    "/test/c/d/c.gx" => "let x = 2"
     ; FuseExpect::Jit
 );
 
@@ -4222,7 +4366,7 @@ run!(
                 use super::k;
                 val g: fn(p: i64) -> string
             };
-            source r#"let g = |p: i64| -> string { use sub::*; use m::*; use k::*; v }"#
+            source r#"let g = |p: i64| -> string { use {sub::*, m::*, k::*}; v }"#
         };
         let result = select st { error as e => never(dbg(e)), null as _ => d::g(2) }
     "##,
@@ -5195,11 +5339,11 @@ run!(
         mod a;
         mod m;
         mod n;
-        let f1 = |p| { use sub::acc; use a::*; (acc.a, p) };
+        let f1 = |p| { use {sub::acc, a::*}; (acc.a, p) };
         let f2 = |p| { use {a::sub, sub::acc}; (acc.a, p) };
-        let f3 = |p| { use sub as t; use a::*; (t::acc.a, p) };
+        let f3 = |p| { use {sub as t, a::*}; (t::acc.a, p) };
         let f4 = |p| { use {m::*, sub::*}; (acc.a, p) };
-        let f5 = |p| { use n::sub; use sub::k as n; (sub::acc.a, p) };
+        let f5 = |p| { use n::sub; use sub::k as t; (sub::acc.a, p) };
         let z1 = f1(1);
         let z2 = f2(2);
         let z3 = f3(3);

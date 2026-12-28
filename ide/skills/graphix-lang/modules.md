@@ -37,8 +37,10 @@ stands, an imported name included, and an inner block may shadow what an
 outer one declares or imports. A `mod` is ordered: a name a `use` imports
 from a module declared further down is not read by a cast, a type test
 or a destructuring `let` until the `mod`. Put `mod` statements first.
-After `mod ui; use ui::*;` a later `use list::len` goes through `ui`'s
-`list` where it declares one, else the package's. A `.gxi` cannot import
+After `mod ui; use ui::*;` a `use list::len` goes through `ui`'s `list`
+where it declares one, else the package's, whichever of the two `use`s is
+written first. Two `use`s each of which brings the first name of the
+other's path are refused. A `.gxi` cannot import
 through a name its own `mod` brings: put that `use` in the `.gx`, and
 name the type by its path in the `.gxi` (`val r: ui::list::T`).
 
@@ -48,6 +50,7 @@ ok use sys::fs::Mode; let m = cast<Mode>(`Read); m
 ok type Op = {mode: Mode}; use sys::fs::Mode; let o: Op = {mode: `Read}; o.mode
 ok let m: Mode = `Read; use sys::fs::Mode; m
 ok let m = cast<Mode>(`Read); use sys::fs::*; m
+ok use fs::Mode; use sys::*; let m = cast<Mode>(`Read); m
 no "`Mode` is already imported here: remove the repeated import" use sys::fs::Mode; use sys::fs::Mode; 0
 no "`Mode` is already defined in this scope" use sys::fs::Mode; type Mode = i64; 0
 no "`Mode` is already defined in this scope" use sys::fs::Mode; trait Mode { val f: fn(self) -> i64 }; 0

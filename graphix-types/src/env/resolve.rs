@@ -146,7 +146,8 @@ impl Env {
     /// an error at use). Where `settle`, a name the level does not hold
     /// yet is refused while a statement its list has still to compile may
     /// bring it there ([`Self::unsettled`]): it is never read from a
-    /// glob such a statement may shadow, or from outside the level.
+    /// glob such a statement may shadow, or from outside the level. A
+    /// module missed in one still to compile is refused so too.
     fn lookup_at<T>(
         &self,
         origin: &str,
@@ -158,7 +159,22 @@ impl Env {
         f: &mut impl FnMut(&str, &str, bool) -> Option<T>,
     ) -> Result<LookupHit<T>> {
         let inside = scope_is_under(origin, mod_root(level));
-        self.lookup_in(origin, level, inside, n, ns, depth, settle, true, f)
+        let hit = self.lookup_in(origin, level, inside, n, ns, depth, settle, true, f)?;
+        if settle
+            && ns == NameNs::Module
+            && matches!(hit, LookupHit::Miss)
+            && let Some((at, later)) = self.unsettled_module(level)
+            && (at != level || later.may_provide(n))
+        {
+            let told = format_compact!(
+                "`{n}` is looked for in {}, which a later statement declares: declare \
+                 the module before its first use",
+                written_level(level)
+            );
+            let module = Some(ModPath(Path::from(ArcStr::from(at))));
+            return Err(anyhow!(ChangesLater { told, module }));
+        }
+        Ok(hit)
     }
 
     fn target_lookup<T>(
@@ -242,10 +258,7 @@ impl Env {
                     depth,
                     false,
                     &mut |lvl, n, pkg_ok| {
-                        (pkg_ok || !self.is_package_at(lvl, n))
-                            .then(|| self.module_at(lvl, n))
-                            .flatten()
-                            .map(|_| ())
+                        self.named_module_at(lvl, n, pkg_ok).map(|_| ())
                     },
                 )?,
                 LookupHit::Found(())
@@ -364,13 +377,7 @@ impl Env {
                     && let Glob::Module(m) = g
                     && let Some((at, later)) = self.unsettled_module(m)
                 {
-                    let brings = ns != NameNs::Module
-                        || at != m.as_ref()
-                        || later
-                            .provides
-                            .as_ref()
-                            .is_none_or(|p| p.iter().any(|k| k == n));
-                    if brings {
+                    if ns != NameNs::Module || at != m.as_ref() || later.may_provide(n) {
                         later_module = Some(at);
                     }
                     continue;
@@ -473,6 +480,48 @@ impl Env {
         }
     }
 
+    /// Whether `n` read as a module at `level` is one its list declares or
+    /// has imported by name, which no glob of the list shadows.
+    pub fn shadows_globs(&self, level: &ModPath, n: &str) -> bool {
+        let mut own =
+            |lvl: &str, n: &str, pkg_ok: bool| self.named_module_at(lvl, n, pkg_ok);
+        if own(level, n, false).is_some() {
+            return true;
+        }
+        let kept = self.kept_names(level);
+        let Some(e) = kept
+            .as_ref()
+            .or_else(|| self.names.get(level))
+            .and_then(|sn| sn.imports.get(n))
+        else {
+            return false;
+        };
+        let (at, key, ns) = (&e.scope, &e.name, NameNs::Module);
+        let hit = self.target_lookup(
+            level,
+            at,
+            key,
+            e.keyword_anchored,
+            ns,
+            1,
+            false,
+            &mut own,
+        );
+        matches!(hit, Ok(LookupHit::Found(_)))
+    }
+
+    /// Whether the glob `g` brings a module `n`, or may once the module it
+    /// is read from has compiled.
+    pub fn glob_brings_module(&self, g: &Glob, n: &str) -> bool {
+        if let Glob::Module(m) = g
+            && let Some((at, later)) = self.unsettled_module(m)
+        {
+            return at != m.as_ref() || later.may_provide(n);
+        }
+        let mut find = |lvl: &str, n: &str| self.named_module_at(lvl, n, false);
+        g.find(n, &mut find).is_some()
+    }
+
     /// The module at or around `m` that a list being compiled declares
     /// in a statement it has not reached: of what it holds, only what
     /// [`ListModule::provides`] says is known yet.
@@ -538,6 +587,11 @@ impl Env {
         self.lexical.modules.get(p.as_str()).cloned()
     }
 
+    /// [`Self::module_at`], a package only where `pkg_ok`.
+    fn named_module_at(&self, lvl: &str, n: &str, pkg_ok: bool) -> Option<ModPath> {
+        (pkg_ok || !self.is_package_at(lvl, n)).then(|| self.module_at(lvl, n)).flatten()
+    }
+
     /// Resolve the single segment `seg` as a module from `scope`: the
     /// lexical chain, then the package prelude, then the core prelude.
     fn resolve_module_seg(
@@ -546,11 +600,8 @@ impl Env {
         seg: &str,
         settle: bool,
     ) -> Result<Option<ModPath>> {
-        let mut f = |lvl: &str, n: &str, pkg_ok: bool| {
-            (pkg_ok || !self.is_package_at(lvl, n))
-                .then(|| self.module_at(lvl, n))
-                .flatten()
-        };
+        let mut f =
+            |lvl: &str, n: &str, pkg_ok: bool| self.named_module_at(lvl, n, pkg_ok);
         match self.chain_lookup(scope, scope, seg, NameNs::Module, 0, settle, &mut f)? {
             LookupHit::Found(p) => return Ok(Some(p)),
             LookupHit::Shadowed => return Ok(None),
@@ -677,11 +728,7 @@ impl Env {
                 NameNs::Module,
                 0,
                 settle,
-                &mut |lvl, n, pkg_ok| {
-                    (pkg_ok || !self.is_package_at(lvl, n))
-                        .then(|| self.module_at(lvl, n))
-                        .flatten()
-                },
+                &mut |lvl, n, pkg_ok| self.named_module_at(lvl, n, pkg_ok),
             )?
             .into_option()
         {
