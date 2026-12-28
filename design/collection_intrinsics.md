@@ -149,7 +149,7 @@ source fired and the loop resized or is empty, or, for `filter` and
 (`MapOp::reads_elements`; the JIT agrees); for the others a same-length
 refresh with a quiet body does not fire, and a resize under a quiet
 source is a quiet result that moved (`bind_driven_bodies.md`). In a fold each
-body evaluation's STALE folds into the slots word and the accumulator
+body evaluation's firing folds into the slots word and the accumulator
 carry is one more firing source (it alone covers the empty-source
 chain); taint rides the carry only, so an acc-ignoring callback
 recovers.

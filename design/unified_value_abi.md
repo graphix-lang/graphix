@@ -11,10 +11,9 @@ arguments and returns, fast-fn calls — a datum is a two-word
 encoding:
 
 - `disc` = the one-hot `Value` discriminant (bits 0–31) OR'd with the
-  graphix tag bits (`MOVED` bit 60, `STALE` bit 61, `TAINT` bit 62;
-  `tval.rs` reserves the top byte as `TAG_MASK`). `MOVED` marks a quiet
-  production whose consumers must recompute and is never treated as a
-  fire; kernels propagate it alongside `TAINT`. Disc 0 is never a real
+  graphix tag bits (`TAINT` bit 62, how it fired in bits 59 to 61;
+  `tval.rs` reserves the top byte as `TAG_MASK`; the patterns are in
+  `design/dense_delivery.md`). Disc 0 is never a real
   value — it is the pending sentinel, and `(0, 0)` is the uniform abort
   return.
 - `payload` = the genuine `Value` payload word for that disc:
@@ -53,7 +52,7 @@ encoding:
 
 Every kernel returns two words. Because every seam
 pair IS a tagged `Value`, the runtime decodes every kernel result
-through one arm (`TagValue::from_raw`), a callee's TAINT/STALE/MOVED travels
+through one arm (`TagValue::from_raw`), a callee's tag travels
 in-band in the disc, and a producer whose static type disagrees with a
 consumer's cannot manufacture a mis-encoded word: the encoding is the
 same on both sides by construction.

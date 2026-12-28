@@ -34,10 +34,8 @@ use std::{
 use triomphe::Arc;
 
 use super::{
-    abi::{JitEnv, LocalKind, ValueVar, local_payload_ty},
-    body::{
-        BodyCx, BodyRole, BodySource, CONSUMED_NONE, emit_interrupt_check_every, param_id,
-    },
+    abi::{JitEnv, LocalKind, QUIET, ValueVar, local_payload_ty},
+    body::{BodyCx, BodyRole, BodySource, emit_interrupt_check_every, param_id},
     call::BufKind,
     jit::{ChunkFn, Names},
     record::{EmitConst, KernelConst},
@@ -159,12 +157,12 @@ pub(super) fn compile_into_function<'a>(
     // A tail-call rebind truncates the env back to this mark.
     let param_mark = env.mark();
 
-    // What every tail-position select consumed (`CONSUMED_NONE`);
+    // What every tail-position select consumed (`apply_consumed`);
     // `emit_kernel_return` folds it into the returned disc. Defined in
     // the entry block so it dominates loop-carried uses.
     let tail_scrut_stale_acc = {
         let v = b.declare_var(types::I64);
-        let init = b.ins().iconst(types::I64, CONSUMED_NONE);
+        let init = b.ins().iconst(types::I64, QUIET);
         b.def_var(v, init);
         v
     };
@@ -406,12 +404,15 @@ pub(crate) struct SiteLayout {
     pub(crate) self_blocks: Arc<[kernel_abi::SelfBlock]>,
 }
 
-/// The context word (wire slot 0): three 0/1 flags and a 61-bit invocation
-/// generation.
+/// The context word (wire slot 0): three flags, each its own bit of the
+/// word where it stands, and a 61-bit invocation generation.
 #[derive(Clone, Copy)]
 pub(super) struct CtxWord {
+    /// [`kernel_abi::CTX_BORN`] or 0
     pub(super) born: ClifValue,
+    /// [`kernel_abi::CTX_WAKE`] or 0
     pub(super) wake: ClifValue,
+    /// [`kernel_abi::CTX_CAUGHT_UP_BIRTH`] or 0
     pub(super) caught_up_birth: ClifValue,
     pub(super) run_gen: ClifValue,
 }
@@ -419,25 +420,15 @@ pub(super) struct CtxWord {
 impl CtxWord {
     pub(super) fn decode(b: &mut FunctionBuilder, word: ClifValue) -> Self {
         let born = b.ins().band_imm_u(word, kernel_abi::CTX_BORN);
-        let w = b.ins().band_imm_u(word, kernel_abi::CTX_WAKE);
-        let wake = b.ins().ushr_imm_u(w, kernel_abi::CTX_WAKE.trailing_zeros() as i64);
-        let c = b.ins().band_imm_u(word, kernel_abi::CTX_CAUGHT_UP_BIRTH);
-        let caught_up_birth = b
-            .ins()
-            .ushr_imm_u(c, kernel_abi::CTX_CAUGHT_UP_BIRTH.trailing_zeros() as i64);
+        let wake = b.ins().band_imm_u(word, kernel_abi::CTX_WAKE);
+        let caught_up_birth = b.ins().band_imm_u(word, kernel_abi::CTX_CAUGHT_UP_BIRTH);
         let run_gen = b.ins().ushr_imm_u(word, kernel_abi::CTX_GEN_SHIFT);
         Self { born, wake, caught_up_birth, run_gen }
     }
 
     pub(super) fn encode(self, b: &mut FunctionBuilder) -> ClifValue {
-        let wake =
-            b.ins().ishl_imm_u(self.wake, kernel_abi::CTX_WAKE.trailing_zeros() as i64);
-        let cu = b.ins().ishl_imm_u(
-            self.caught_up_birth,
-            kernel_abi::CTX_CAUGHT_UP_BIRTH.trailing_zeros() as i64,
-        );
-        let flags = b.ins().bor(self.born, wake);
-        let flags = b.ins().bor(flags, cu);
+        let flags = b.ins().bor(self.born, self.wake);
+        let flags = b.ins().bor(flags, self.caught_up_birth);
         let gen_bits = b.ins().ishl_imm_u(self.run_gen, kernel_abi::CTX_GEN_SHIFT);
         b.ins().bor(flags, gen_bits)
     }
@@ -599,8 +590,8 @@ pub(super) struct TailCtx<'a> {
     /// The params a tail-call rebinds, by slot index.
     pub(super) call_slots: &'a [kernel_abi::KernelParam],
     /// The fold of every tail-position select scrutinee and consulted
-    /// guard on the executed path (`body::CONSUMED_NONE`: STALE ANDs,
-    /// MOVED ORs); `emit_kernel_return` folds it into the returned disc.
+    /// guard on the executed path (`body::apply_consumed`), which
+    /// `emit_kernel_return` folds into the returned disc.
     pub(super) tail_scrut_stale_acc: Variable,
 }
 

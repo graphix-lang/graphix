@@ -3,7 +3,7 @@
 
 use super::{
     self as emit, BodyCx, CompiledExpr, CompositeSource,
-    abi::{CAUGHT_UP, LocalKind, MOVED, STALE, TAINT, local_payload_ty},
+    abi::{LocalKind, QUIET, TAINT, local_payload_ty},
     body::{emit_into_slot, node_fits_slot},
     lower::{Channel, freeze_node_typ},
     scaffold::{self, Parts},
@@ -570,7 +570,7 @@ fn can_cache_loop(
 /// `src_disc` is present/stale/unmoved, every watched capture is stale/unmoved
 /// with matching bottomness, and the cache holds the immediately preceding
 /// invocation's result (`last_gen == run_gen - 1`), drop the unused source and
-/// return the cached result with `STALE` set and `MOVED` cleared.
+/// return the cached result, quiet.
 #[allow(clippy::too_many_arguments)]
 fn emit_cached_loop<'a, 'f, 'c>(
     cx: &mut BodyCx<'a, 'f, 'c>,
@@ -607,15 +607,15 @@ fn emit_cached_loop<'a, 'f, 'c>(
     let born = cx.born_flag();
     let not_born = cx.b.ins().icmp_imm_s(IntCC::Equal, born, 0);
     let not_wake = cx.b.ins().icmp_imm_s(IntCC::Equal, cx.ctx.wake_flag, 0);
-    let src_bits = cx.b.ins().band_imm_u(src_disc, STALE | TAINT | MOVED);
-    let src_quiet = cx.b.ins().icmp_imm_s(IntCC::Equal, src_bits, STALE);
+    let src_bits = cx.b.ins().band_imm_u(src_disc, TAINT | QUIET);
+    let src_quiet = cx.b.ins().icmp_imm_s(IntCC::Equal, src_bits, QUIET);
     let mut eligible = cx.b.ins().band(not_born, not_wake);
     eligible = cx.b.ins().band(eligible, src_quiet);
     let mut taint_mask = cx.b.ins().iconst(types::I64, 0);
     let mut caps_store_ok = cx.b.ins().iconst(types::I8, 1);
     for (idx, disc) in cap_discs.iter().copied().enumerate() {
-        let bits = cx.b.ins().band_imm_u(disc, STALE | MOVED);
-        let quiet = cx.b.ins().icmp_imm_s(IntCC::Equal, bits, STALE);
+        let bits = cx.b.ins().band_imm_u(disc, QUIET);
+        let quiet = cx.b.ins().icmp_imm_s(IntCC::Equal, bits, QUIET);
         eligible = cx.b.ins().band(eligible, quiet);
         let tainted = cx.b.ins().band_imm_u(disc, TAINT);
         if idx < 64 {
@@ -657,8 +657,7 @@ fn emit_cached_loop<'a, 'f, 'c>(
     drop_on_hit(cx)?;
     let raw_disc = cx.b.ins().load(types::I64, MemFlagsData::trusted(), ptr, 8);
     let raw_pay = cx.b.ins().load(types::I64, MemFlagsData::trusted(), ptr, 16);
-    let no_moved = cx.b.ins().band_imm_u(raw_disc, !(MOVED | CAUGHT_UP));
-    let hit_disc = cx.b.ins().bor_imm_u(no_moved, STALE);
+    let hit_disc = cx.b.ins().bor_imm_u(raw_disc, QUIET);
     let (out_disc, out_pay) = match result_kind {
         LocalKind::Scalar(p) => (hit_disc, payload_i64_to_scalar(cx.b, p, raw_pay)),
         LocalKind::Composite => {

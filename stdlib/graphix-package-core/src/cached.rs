@@ -276,7 +276,8 @@ impl CachedVals {
         }
         let mut tags = Vec::with_capacity(values.len());
         for p in present.drain(..) {
-            tags.push((Tag::from_raw(u8::decode(buf)?), p));
+            let tag = Tag::from_bits(u8::decode(buf)?).ok_or(PackError::InvalidFormat)?;
+            tags.push((tag, p));
         }
         Ok(CachedVals::with(values.into(), tags.into()))
     }

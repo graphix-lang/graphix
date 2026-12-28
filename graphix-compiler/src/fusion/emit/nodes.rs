@@ -28,9 +28,9 @@ use smallvec::{SmallVec, smallvec};
 
 use super::{
     abi::{
-        CompiledExpr, LocalKind, STALE, TAGS, TAINT, clean_disc, const_stale_gate,
-        is_tainted, prim_to_value_disc, propagate_flags, scalar_disc, taint_if,
-        value_disc,
+        CompiledExpr, FIRE_TEST, LocalKind, QUIET, TAGS, TAINT, clean_disc,
+        const_stale_gate, is_tainted, prim_to_value_disc, propagate_flags, scalar_disc,
+        taint_if, value_disc,
     },
     body::{
         BodyCx, ensure_owned_composite_src, ensure_owned_value_src,
@@ -132,7 +132,7 @@ pub(crate) fn emit_map_new_node(
         |cx| {
             let check = cx.b.ins().iconst(types::I64, check as i64);
             let call = cx.call_helper("graphix_map_finalize", &[buf, check])?;
-            Ok((cx.b.ins().band_imm_u(call[0], !STALE), call[1]))
+            Ok((cx.b.ins().band_imm_u(call[0], !QUIET), call[1]))
         },
     )?;
     let disc = producer_disc(cx, base, &discs);
@@ -448,7 +448,7 @@ fn report_int_div(
     })?;
     let overflow = msg("attempt to divide with overflow")?;
     let msg = cx.b.ins().select(zero, by_zero, overflow);
-    let quiet = cx.b.ins().band_imm_u(disc, TAINT | STALE);
+    let quiet = cx.b.ins().band_imm_u(disc, TAINT | FIRE_TEST);
     let fired = cx.b.ins().icmp_imm_s(IntCC::Equal, quiet, 0);
     let report = cx.b.ins().band(bad, fired);
     let report_bl = cx.b.create_block();
@@ -859,7 +859,7 @@ pub(crate) fn emit_three_way_cmp_node(
             let ptr = cx.b.ins().select(lt, less_ptr, eq_ptr);
             let ptr = cx.b.ins().select(gt, gt_ptr, ptr);
             let call = cx.call_helper("graphix_value_clone_from_static", &[ptr])?;
-            Ok((cx.b.ins().band_imm_u(call[0], !STALE), call[1]))
+            Ok((cx.b.ins().band_imm_u(call[0], !QUIET), call[1]))
         },
     )?;
     let disc = propagate_flags(cx.b, rdisc, &discs);
@@ -1730,7 +1730,7 @@ pub(super) fn emit_never(
         super::flow::emit_discard_result(cx, arg, av)?;
     }
     let cv = emit_bottom_of_kind(cx, kind)?;
-    Ok(CompiledExpr::new(cx.b.ins().bor_imm_u(cv.disc, STALE), cv.payload))
+    Ok(CompiledExpr::new(cx.b.ins().bor_imm_u(cv.disc, QUIET), cv.payload))
 }
 
 /// A fresh tainted placeholder of the given ABI kind: an owned empty
@@ -2016,7 +2016,7 @@ pub(crate) fn emit_map_ref_node(
                 "graphix_map_ref",
                 &[mcv.disc, mcv.payload, kcv.disc, kcv.payload, check],
             )?;
-            Ok((cx.b.ins().band_imm_u(call[0], !STALE), call[1]))
+            Ok((cx.b.ins().band_imm_u(call[0], !QUIET), call[1]))
         },
     )?;
     drop_operands(cx, &[m, k])?;

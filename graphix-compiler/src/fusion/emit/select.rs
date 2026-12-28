@@ -31,14 +31,13 @@ use triomphe::Arc;
 
 use super::{
     abi::{
-        CAUGHT_UP, CompiledExpr, LocalKind, MOVED, OwnedKind, STALE, TAINT, ValueVar,
-        bind_local, clean_disc, is_tainted, is_untainted, local_payload_ty, owned_words,
+        CompiledExpr, LocalKind, OwnedKind, QUIET, TAINT, ValueVar, bind_local,
+        clean_disc, is_tainted, is_untainted, local_payload_ty, owned_words,
         propagate_flags, scalar_disc, value_disc,
     },
     body::{
-        BodyCx, CONSUMED_NONE, apply_consumed, consumed_tag, emit_into_slot,
-        ensure_owned_composite_src, fold_consumed, node_composite_source,
-        scrutinee_delivery,
+        BodyCx, apply_consumed, emit_into_slot, ensure_owned_composite_src,
+        node_composite_source, scrutinee_delivery,
     },
     call::{CompositeSource, emit_drop_local},
     flow::emit_scope_drops,
@@ -310,7 +309,7 @@ pub(crate) fn emit_select_node(cx: &mut BodyCx, sel: &Select) -> Result<Compiled
         // A standing bottom scrutinee does not re-fire the select, and
         // one a wake moved moved it.
         &mut |cx| {
-            let s = cx.b.ins().band_imm_u(scrut_disc, STALE | MOVED | CAUGHT_UP);
+            let s = cx.b.ins().band_imm_u(scrut_disc, QUIET);
             emit_select_bottom_value(cx, merge_shape, merge, s)
         },
         &mut |cx, stale_bits| {
@@ -334,7 +333,7 @@ pub(crate) fn emit_select_node(cx: &mut BodyCx, sel: &Select) -> Result<Compiled
 }
 
 /// Jump to the merge with a drop-safe tainted bottom whose freshness
-/// is `stale_bits` (0 = fresh), with MOVED where a consumed input moved.
+/// is the firing bits `stale_bits` (0 = fresh).
 fn emit_select_bottom_value(
     cx: &mut BodyCx,
     merge_shape: SelectMerge,
@@ -1281,9 +1280,7 @@ fn emit_arm_condition(
         let pred = &pat.type_predicate;
         let nomatch = match nomatch {
             Some(b) => NoMatch::Fail(b),
-            None => NoMatch::Placeholders(
-                cx.b.ins().band_imm_u(scrut.disc(), STALE | MOVED | CAUGHT_UP),
-            ),
+            None => NoMatch::Placeholders(cx.b.ins().band_imm_u(scrut.disc(), QUIET)),
         };
         let mut alt = |cx: &mut BodyCx, k: usize| {
             emit_alt_match(cx, alts, k, &arm, pred, scrut, scrut_typ)
@@ -1304,11 +1301,11 @@ fn emit_arm_condition(
 /// `emit_arm` runs in the matched block with the arm's binds installed
 /// and must leave it terminated; it gets the env mark to truncate to,
 /// the mark every local above which it drops, and the fold of the
-/// consulted guards ([`CONSUMED_NONE`]) at its point (structure-failed
+/// consulted guards ([`apply_consumed`]) at its point (structure-failed
 /// arms and arms below the taken one contribute nothing). `emit_miss`
 /// handles a tainted scrutinee, which makes no selection and consults
 /// no guard; `emit_undet` the undecidable outcome (a bottom consulted
-/// guard), given its STALE and MOVED bits (0 = fresh).
+/// guard), given its firing bits (0 = fresh).
 pub(super) fn emit_select_arms(
     cx: &mut BodyCx,
     sel: &Select,
@@ -1340,7 +1337,7 @@ pub(super) fn emit_select_arms(
     // At any read this holds the fold over exactly the consultation
     // points control flow executed.
     let acc = cx.b.declare_var(types::I64);
-    let init = cx.b.ins().iconst(types::I64, CONSUMED_NONE);
+    let init = cx.b.ins().iconst(types::I64, QUIET);
     cx.b.def_var(acc, init);
     let chain_bl = cx.b.create_block();
     let clean = is_untainted(cx.b, sdisc);
@@ -1402,7 +1399,7 @@ pub(super) fn emit_select_arms(
             emit_scope_drops(cx, gmark)?;
             cx.env.truncate(gmark);
             let cur = cx.b.use_var(acc);
-            let n = fold_consumed(cx.b, cur, gcv.disc);
+            let n = cx.b.ins().band(cur, gcv.disc);
             cx.b.def_var(acc, n);
             let ub = *undet_bl.get_or_insert_with(|| cx.b.create_block());
             let cont = cx.b.create_block();
@@ -1456,9 +1453,8 @@ pub(super) fn emit_select_arms(
         // The undecidable outcome is fresh iff a consumed input fired,
         // the scrutinee or a consulted guard, and moved iff one did.
         let af = cx.b.use_var(acc);
-        let all = fold_consumed(cx.b, af, sdisc);
-        let undet_tag = consumed_tag(cx.b, all);
-        emit_undet(cx, undet_tag)?;
+        let all = cx.b.ins().band(af, sdisc);
+        emit_undet(cx, all)?;
     }
     Ok(())
 }
@@ -1837,7 +1833,7 @@ fn mask_unmatched(
     match cond {
         None => disc,
         Some(c) => {
-            let t = cx.b.ins().iconst(types::I64, TAINT | STALE);
+            let t = cx.b.ins().iconst(types::I64, TAINT | QUIET);
             let z = cx.b.ins().iconst(types::I64, 0);
             let m = cx.b.ins().select(c, z, t);
             cx.b.ins().bor(disc, m)
@@ -2121,7 +2117,7 @@ fn install_arm_binds(
                 )
             }
             SelectArmBind::Or(alts) => {
-                let stale = cx.b.ins().band_imm_u(sdisc, STALE | MOVED | CAUGHT_UP);
+                let stale = cx.b.ins().band_imm_u(sdisc, QUIET);
                 let nomatch = NoMatch::Placeholders(stale);
                 let mut alt = |_: &mut BodyCx, k: usize| Ok(alts[k].clone());
                 stack::ensure_sufficient(|| {
@@ -2139,7 +2135,7 @@ fn install_arm_binds(
 
 /// Value-position arm-body emission: widen the arm's result to the
 /// select's merge shape and jump to the merge block. `guards_stale` is
-/// the consulted guards' fold at this arm ([`CONSUMED_NONE`]).
+/// the consulted guards' fold at this arm ([`apply_consumed`]).
 fn emit_select_value_arm(
     cx: &mut BodyCx,
     body: &Node,

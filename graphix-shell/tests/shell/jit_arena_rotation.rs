@@ -45,8 +45,8 @@ fn run(dir: &Path, program: &str, arena: &str) -> Ran {
 fn arena_rotates(calling: bool) {
     let dir = tempfile::tempdir().expect("tempdir");
     let program = program(calling);
-    let cold = run(dir.path(), &program, "196608");
-    let warm = run(dir.path(), &program, "196608");
+    let cold = run(dir.path(), &program, "147456");
+    let warm = run(dir.path(), &program, "147456");
     let (cold_log, warm_log) = (&cold.log, &warm.log);
     assert!(
         cold.status.success(),
@@ -61,7 +61,7 @@ fn arena_rotates(calling: bool) {
     );
     assert!(
         cold_log.contains("JIT code arena exhausted: retired generation"),
-        "a 192KB arena never rotated:\n{cold_log}"
+        "a 144KB arena never rotated:\n{cold_log}"
     );
     assert!(cold_log.contains(MOVED), "the retired kernels never moved:\n{cold_log}");
     // the warm start installs the restored regions into the same arena

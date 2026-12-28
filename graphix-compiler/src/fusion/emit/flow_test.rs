@@ -1,6 +1,6 @@
 use super::{
     super::{
-        abi::{STALE, TAINT},
+        abi::{FIRE_TEST, QUIET, TAINT},
         call::test_rig::{EmitNode, emit_test_fn},
     },
     *,
@@ -60,10 +60,10 @@ fn qop_bool_error_clears_payload() -> Result<()> {
     };
     let err = ManuallyDrop::new(err);
     let [ed, ep] = value_words(&err);
-    let (out_d, out_b) = call((ed as i64) | STALE, ep as i64);
+    let (out_d, out_b) = call((ed as i64) | QUIET, ep as i64);
     assert_eq!(out_b, 0, "error path must produce valid bool 0, got 0x{out_b:02x}");
     assert_ne!(out_d & TAINT, 0);
-    assert_ne!(out_d & STALE, 0);
+    assert_ne!(out_d & FIRE_TEST, 0);
 
     let (td, tb) = call(value_disc::BOOL, 1);
     assert_eq!(tb, 1);

@@ -735,7 +735,7 @@ what it reads nothing (`wake::in_body`, `design/bind_driven_bodies.md`).
   conflate to one catch-up at the standing value (for `awaited` inputs,
   the last genuinely-fired `Value` is saved alongside the bit so an
   event on a stream that went bottom before `await` entry is still
-  delivered; catch-up deliveries carry `Tag::CAUGHT_UP_BIT`, propagated
+  delivered; catch-up deliveries carry `Tag::CAUGHT_UP`, propagated
   through joins and derived bindings in that cycle, so `await` ignores
   both injected variables and values computed solely from them). A
   select's `observe` records a cycle's fires of the tracked inputs before

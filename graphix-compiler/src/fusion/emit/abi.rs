@@ -1,9 +1,9 @@
 //! The value-shape ABI inside a kernel: [`CompiledExpr`], the
-//! TAINT/STALE disc-tag algebra, and [`JitEnv`] (name → local
+//! disc-tag algebra, and [`JitEnv`] (name → local
 //! binding, ownership kinds, scope truncation).
 
 use crate::{
-    BindId,
+    BindId, Tag,
     fusion::kernel_abi::{self, AbiKind, PrimType},
 };
 use arcstr::ArcStr;
@@ -148,8 +148,7 @@ impl ValueVar {
 }
 
 /// One emitted expression: a `(disc, payload)` register pair. `disc`
-/// is the `I64` discriminant and carries the [`TAINT`] and [`STALE`]
-/// bits; `payload` keeps its natural CLIF type. Taint is forced only
+/// is the `I64` discriminant and carries the tag bits ([`TAGS`]); `payload` keeps its natural CLIF type. Taint is forced only
 /// at the kernel output and at destructuring consumers, so a bottom an
 /// untaken arm never consumes cannot abort the kernel.
 #[derive(Debug, Clone, Copy)]
@@ -158,33 +157,44 @@ pub struct CompiledExpr {
     pub payload: ClifValue,
 }
 
+/// The bits of `tag` in a disc.
+const fn in_disc(tag: Tag) -> i64 {
+    (tag.bits() as i64) << 56
+}
+
 /// Disc bit 62: the value is a bottom; the payload under it is a
 /// placeholder (an owned empty one for a composite kind), never read.
 /// The runtime dispatch also sets it for a missing input. Independent
-/// of [`STALE`]: a fresh bottom is an event.
-pub(crate) const TAINT: i64 = (crate::tval::Tag::TAINT_BIT as i64) << 56;
+/// of the firing bits ([`QUIET`]): a fresh bottom is an event.
+pub(crate) const TAINT: i64 = in_disc(Tag::FRESH_BOTTOM);
 
-/// Disc bit 61: the value did not fire this cycle. When it is not
-/// tainted the payload is the standing value. Ops AND-reduce it
-/// ([`propagate_stale`]) while [`TAINT`] ORs.
-pub(crate) const STALE: i64 = (crate::tval::Tag::STALE_BIT as i64) << 56;
+/// The firing bits of a value that did not fire this cycle: all of them,
+/// so it is their mask and an AND's identity too. When it is not
+/// tainted the payload is the standing value. Ops AND the firing bits of
+/// their operands while [`TAINT`] ORs ([`propagate_flags`]). They are
+/// written whole, never one alone: `Tag`'s four firings are the only
+/// patterns a disc holds.
+pub(crate) const QUIET: i64 = in_disc(Tag::STALE);
 
-/// Whether a value fired: [`STALE`], read as a test.
-pub(crate) const FIRE_TEST: i64 = STALE;
+/// The firing bits of a quiet value recomputed at a wake from an input
+/// that fired while its region slept (`Tag::MOVED`). A kernel's result
+/// carries it to the node that stands the value.
+pub(crate) const MOVED: i64 = in_disc(Tag::MOVED);
 
-/// Disc bit 60: a quiet value recomputed at a wake from an input that
-/// fired while its region slept (`Tag::MOVED_BIT`). It rides wherever
-/// [`TAINT`] does, by OR, and nothing in a kernel tests it: the kernel's
-/// result carries it to the node that stands the value.
-pub(crate) const MOVED: i64 = (crate::tval::Tag::MOVED_BIT as i64) << 56;
+/// The firing bits of a catch-up delivery or step-birth fire, not a
+/// genuine event of this cycle (`Tag::CAUGHT_UP`).
+pub(crate) const CAUGHT_UP: i64 = in_disc(Tag::CAUGHT_UP);
 
-/// Disc bit 59: a catch-up delivery or step-birth fire, not a genuine
-/// event of this cycle (`Tag::CAUGHT_UP_BIT`). Held only when [`STALE`]
-/// is clear.
-pub(crate) const CAUGHT_UP: i64 = (crate::tval::Tag::CAUGHT_UP_BIT as i64) << 56;
+/// Disc bit 61, clear where a value fired this cycle: a test, never
+/// written alone.
+pub(crate) const FIRE_TEST: i64 = (Tag::STALE_BIT as i64) << 56;
+
+/// Disc bit 60, clear in a quiet value that moved: a test, never written
+/// alone.
+pub(crate) const UNMOVED: i64 = (Tag::UNMOVED_BIT as i64) << 56;
 
 /// The tag bits of a disc.
-pub(crate) const TAGS: i64 = TAINT | STALE | MOVED | CAUGHT_UP;
+pub(crate) const TAGS: i64 = TAINT | QUIET;
 
 impl CompiledExpr {
     pub fn new(disc: ClifValue, payload: ClifValue) -> Self {
@@ -197,30 +207,7 @@ pub(super) fn scalar_disc(b: &mut FunctionBuilder, prim: PrimType) -> ClifValue 
     b.ins().iconst(types::I64, prim_to_value_disc(prim))
 }
 
-/// Encode a disc's `(STALE, CAUGHT_UP)` bits as `(STALE, not_genuine)` in
-/// bits `(61, 59)`, where `not_genuine = STALE | CAUGHT_UP`: both planes
-/// then combine across operands by pure bitwise AND. Bit 57 may hold a
-/// shifted copy of `CAUGHT_UP` and is ignored by [`decode_stale_cu`] and
-/// callers that mask to `STALE`/`CAUGHT_UP`.
-pub(super) fn stale_not_genuine(b: &mut FunctionBuilder, disc: ClifValue) -> ClifValue {
-    const _: () = assert!((STALE as u64) >> 2 == CAUGHT_UP as u64);
-    let sc = b.ins().band_imm_u(disc, STALE | CAUGHT_UP);
-    let s_to_cu = b.ins().ushr_imm_u(sc, 2);
-    b.ins().bor(sc, s_to_cu)
-}
-
-/// Decode an AND-reduced `(STALE, not_genuine)` pair back into real
-/// `(STALE, CAUGHT_UP)` disc bits (clearing `CAUGHT_UP` whenever `STALE`
-/// is set).
-pub(super) fn decode_stale_cu(b: &mut FunctionBuilder, sn: ClifValue) -> ClifValue {
-    const _: () = assert!((STALE as u64) >> 2 == CAUGHT_UP as u64);
-    let sn = b.ins().band_imm_u(sn, STALE | CAUGHT_UP);
-    let s = b.ins().band_imm_u(sn, STALE);
-    let clear_cu = b.ins().ushr_imm_u(s, 2);
-    b.ins().bxor(sn, clear_cu)
-}
-
-// CR claude for claude: [perf/high] Native loops cost 1.5 to 2.1 times what they did on
+// XCR claude for claude: [perf/high] Native loops cost 1.5 to 2.1 times what they did on
 // 02006be5a. A tail loop of 3 million steps goes from 21.3G to 39.5G instructions and
 // from 1.02 s to 2.15 s of CPU, a tail call in a fold from 0.50 to 0.86 s, an i64 fold
 // from 0.41 to 0.66 s, an f64 one from 0.28 to 0.45 s; `map` and plain recursion are
@@ -232,34 +219,40 @@ pub(super) fn decode_stale_cu(b: &mut FunctionBuilder, sn: ClifValue) -> ClifVal
 // grow, and 664aae6d8 raised its depth from 25 to 30 so that it passes; put it back.
 // probe: design/review-2026-12-26/repro/rev1228-28-fused-loop-cost.gx,
 // rev1228-28-native-arith-cost.gx (rev1228-28)
-/// Join the tag planes (`TAINT`, `STALE`, `MOVED`, `CAUGHT_UP`) of
-/// `operands` into `base`, matching [`crate::tval::Tag::join`].
+// 2026-12-27 claude: The four firings of a tag are now a chain in which each has the
+// bits of the one before it and one more (genuine, caught up, moved, stale), so a join
+// of two tags is one OR (TAINT) and one AND (the three firing bits), in Tag::join and
+// in propagate_flags; MOVED went the same way, stored inverted. Instructions: the fused
+// loop 39.6G to 21.1G (02006be5a 21.4G), native arith 49.3G to 27.3G (31.8G).
+// Correction to the text above: twin_mode_fuses_nested_pure_shapes failed at depth 25
+// on its array case, whose kernel had become smaller a level, not larger (5895 bytes at
+// 5, 11772 at 25, against 7269 and 15779 on 02006be5a), so its fixed prologue
+// outweighed the growth. The context word's flags are no longer shifted down and up,
+// the prologue is shorter, and the test passes at 25 again. abi_test's
+// an_operand_costs_a_join_one_or_and_one_and fails with an encode put back,
+// a_kernel_joins_tags_as_the_node_walk_does with a wrong join, tval_test's
+// join_is_the_strongest_firing pins the node-walk's.
+/// Join the tags of `operands` into `base`, whose firing bits are clear,
+/// as [`Tag::join`] does.
 pub(super) fn propagate_flags(
     b: &mut FunctionBuilder,
     base: ClifValue,
     operands: &[ClifValue],
 ) -> ClifValue {
-    const _: () = assert!((STALE as u64) >> 1 == MOVED as u64);
     let Some((first, rest)) = operands.split_first() else { return base };
     if rest.is_empty() {
         let tags = b.ins().band_imm_u(*first, TAGS);
         return b.ins().bor(base, tags);
     }
-    let mut or_all = *first;
-    let mut all_sn = stale_not_genuine(b, *first);
+    let (mut any, mut all) = (*first, *first);
     for op in rest {
-        or_all = b.ins().bor(or_all, *op);
-        let sn = stale_not_genuine(b, *op);
-        all_sn = b.ins().band(all_sn, sn);
+        any = b.ins().bor(any, *op);
+        all = b.ins().band(all, *op);
     }
-    let stale_cu = decode_stale_cu(b, all_sn);
-    let taint = b.ins().band_imm_u(or_all, TAINT);
-    let stale = b.ins().band_imm_u(stale_cu, STALE);
-    let keep_moved = b.ins().ushr_imm_u(stale, 1);
-    let moved = b.ins().band(or_all, keep_moved);
+    let taint = b.ins().band_imm_u(any, TAINT);
+    let firing = b.ins().band_imm_u(all, QUIET);
     let d = b.ins().bor(base, taint);
-    let d = b.ins().bor(d, moved);
-    b.ins().bor(d, stale_cu)
+    b.ins().bor(d, firing)
 }
 
 /// OR [`TAINT`] into `base` when `cond` (I8 0/1) is true.
@@ -297,23 +290,33 @@ pub(super) fn is_fresh(b: &mut FunctionBuilder, disc: ClifValue) -> ClifValue {
     b.ins().icmp_imm_s(IntCC::Equal, m, 0)
 }
 
-/// OR [`STALE`] into a constant's `disc` when `born_flag` is 0, or
-/// [`CAUGHT_UP`] when `born_flag != 0 && caught_up_birth_flag != 0`: a
-/// constant fires only where it is born, caught-up in step/frame births.
+/// A constant's `disc`, whose firing bits are clear, as it fires: only
+/// where it is born, caught up in a step's or a frame's birth. The flags
+/// are the context word's (`lower::CtxWord`).
 pub(super) fn const_stale_gate(
     b: &mut FunctionBuilder,
     born_flag: ClifValue,
     caught_up_birth_flag: ClifValue,
     disc: ClifValue,
 ) -> ClifValue {
-    const _: () = assert!((STALE as u64) >> 2 == CAUGHT_UP as u64);
-    const CU_SHIFT: i64 = (CAUGHT_UP as u64).trailing_zeros() as i64;
-    let not_born = b.ins().bxor_imm_u(born_flag, 1);
-    let stale_bit = b.ins().ishl_imm_u(not_born, 2);
-    let cu_bit = b.ins().band(born_flag, caught_up_birth_flag);
-    let bits = b.ins().bor(stale_bit, cu_bit);
-    let tag = b.ins().ishl_imm_u(bits, CU_SHIFT);
-    b.ins().bor(disc, tag)
+    const _: () = assert!(kernel_abi::CTX_BORN == 1);
+    let unborn = b.ins().iadd_imm_s(born_flag, -1);
+    let quiet = b.ins().band_imm_u(unborn, QUIET);
+    let caught_up = caught_up_bits(b, caught_up_birth_flag);
+    let firing = b.ins().bor(quiet, caught_up);
+    b.ins().bor(disc, firing)
+}
+
+/// The firing bits of a birth's fire: [`CAUGHT_UP`] where the context
+/// word's `caught_up_birth_flag` is set, none where it is not.
+pub(super) fn caught_up_bits(
+    b: &mut FunctionBuilder,
+    caught_up_birth_flag: ClifValue,
+) -> ClifValue {
+    const FLAG: i64 = kernel_abi::CTX_CAUGHT_UP_BIRTH;
+    const SHIFT: u32 = CAUGHT_UP.trailing_zeros() - FLAG.trailing_zeros();
+    const _: () = assert!(FLAG << SHIFT == CAUGHT_UP);
+    b.ins().ishl_imm_u(caught_up_birth_flag, SHIFT as i64)
 }
 
 /// Strip the tag bits ([`TAGS`]), leaving the netidx discriminant: a
@@ -448,13 +451,10 @@ pub(crate) struct JitEnv {
 /// enclosing view.
 #[derive(Clone, Copy)]
 pub(super) struct SlotView {
-    /// ANDed into the disc of a read of a local bound before the loop:
-    /// clears STALE in a genuine birth (an init view, no wake), where a
-    /// standing value reads as delivered.
+    /// ANDed into the disc of a read of a quiet value bound before the
+    /// loop: in a genuine birth (an init view, no wake) it reads as the
+    /// birth's fire ([`caught_up_bits`]), elsewhere as it stands.
     pub(super) standing: ClifValue,
-    /// `CAUGHT_UP` when a `View::Birth` promotion of a standing local
-    /// carries `Tag::CAUGHT_UP`, else `0`.
-    pub(super) promote_cu: ClifValue,
     /// The locals below this index were bound before the loop.
     pub(super) mark: usize,
 }

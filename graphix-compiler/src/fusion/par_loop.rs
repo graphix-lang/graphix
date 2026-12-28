@@ -22,7 +22,7 @@ use std::{any::Any, cell::Cell};
 /// and fills `out`.
 type Chunk = unsafe extern "C" fn(frame: u64, lo: u64, hi: u64, out: *mut u64);
 
-/// A chunk's out record: its TAINT (OR) and STALE (AND) accumulators,
+/// A chunk's out record: its TAINT (OR) and firing (AND) accumulators,
 /// then its sink: an unfinalized value buf, or a find's found flag and
 /// taken `(disc, payload)`.
 pub(crate) const OUT_WORDS: usize = 5;

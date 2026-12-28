@@ -913,7 +913,7 @@ is synthetic, which no read names by id (`outline::handed` over
 `LoopBody::reads`), as a `(disc, payload)` pair. A chunk borrows those
 locals (its abort path drops only what it bound itself). Each chunk
 fills an out record: its own result buf (unfinalized) or its first
-match, its TAINT (OR) and STALE (AND) accumulators. The helper merges
+match, its TAINT (OR) and firing (AND) accumulators. The helper merges
 the records in index order: bufs concatenate, a find takes the lowest
 chunk's match, flags fold. The chunk is a second function of the
 kernel's record (`RecordKind::Chunk`, with its own constants;

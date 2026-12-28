@@ -1723,8 +1723,8 @@ impl SiteLeaf {
 ///
 /// Slot 0 is the cycle-context word: bit 0 = born (`View::born`, a
 /// Birth or a Step: constants fire), bit 1 = standing values read stale
-/// (a Wake, a Step, or the kernel's own slept bit). A Birth is
-/// `bit0 & !bit1`.
+/// (a Wake, a Step, or the kernel's own slept bit), bit 2 = what is born
+/// fires caught up ([`CTX_CAUGHT_UP_BIRTH`]). A Birth is `bit0 & !bit1`.
 ///
 /// Slot 1 is the per-instance state pointer (`*mut u64`, 0 when the
 /// kernel claimed no words); only the region's root body may claim

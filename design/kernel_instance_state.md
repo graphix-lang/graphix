@@ -55,7 +55,7 @@ touching the init flag:
   that gives back the source's elements (a filter, a find) the source's
   fire alone; a resize under a quiet source is a quiet result that moved
   (`Tag::MOVED`). `SlotFlags` (`emit/scaffold.rs`) folds it into the
-  loop's STALE and MOVED bits. A TAINTED source is never a resize and
+  loop's firing bits. A TAINTED source is never a resize and
   forgets the length (the word takes the `FORGOT` bit, so the source's
   return is one) but not the slots; the result is its bottom, moved
   where the source moved. A new slot is entered, not born: its iteration
@@ -80,7 +80,7 @@ and a new emission context only has to say which coordinates it adds.
 ### Region instance: wire slot 1
 
 The kernel ABI's four leading cycle-context words (`CTX_WIRE_SLOTS = 4`,
-`kernel_abi.rs`: slot 0 context word + 62-bit `run_gen`, slot 1
+`kernel_abi.rs`: slot 0 context word + 61-bit `run_gen`, slot 1
 `state: *mut u64`, slot 2 call-site block pointer, slot 3
 `region_inputs_ptr` pointing to the region's staged external inputs
 followed by `capture_slots` parent-body `let` captures so callees read

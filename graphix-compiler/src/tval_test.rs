@@ -8,8 +8,6 @@ fn tag_join_follows_kernel_propagation() {
     assert_eq!(T::FIRED.join(T::STALE_BOTTOM), T::FRESH_BOTTOM);
     assert_eq!(T::STALE.join(T::STALE_BOTTOM), T::STALE_BOTTOM);
     assert!(T::STALE_BOTTOM.is_bottom() && !T::STALE_BOTTOM.is_fired());
-    assert_eq!(T::from_raw(T::TAINT_BIT), T::FRESH_BOTTOM);
-    assert_eq!(T::from_raw(0x01), T::FIRED);
 }
 
 #[test]
@@ -20,7 +18,6 @@ fn moved_rides_quiet_joins_alone() {
     assert_eq!(T::MOVED.join(T::FIRED), T::FIRED);
     assert_eq!(T::MOVED.join(T::STALE_BOTTOM), T::STALE_BOTTOM.moved_if(true));
     assert_eq!(T::MOVED.join(T::FRESH_BOTTOM), T::FRESH_BOTTOM);
-    assert!(!T::from_raw(T::MOVED_BIT).moved() && T::from_raw(T::MOVED_BIT).is_fired());
     assert_eq!(T::MOVED.quiet(), T::STALE);
     assert_eq!(T::MOVED.fresh(), T::FIRED);
     assert_eq!(T::FIRED.moved_if(true), T::FIRED);
@@ -61,15 +58,45 @@ fn fresh_bottom_is_observable() {
     assert!(tv.tag().triggers() && tv.tag().is_bottom());
 }
 
+/// Every tag, by what its predicates say of it.
+fn all_tags() -> impl Iterator<Item = Tag> {
+    [Tag::FIRED, Tag::CAUGHT_UP, Tag::MOVED, Tag::STALE]
+        .into_iter()
+        .flat_map(|t| [t, t.bottom()])
+}
+
 #[test]
-fn from_raw_canonicalizes_moved() {
-    assert_eq!(Tag::from_raw(Tag::MOVED_BIT), Tag::FIRED);
-    assert_eq!(Tag::from_raw(Tag::TAINT_BIT | Tag::MOVED_BIT), Tag::FRESH_BOTTOM);
-    assert_eq!(Tag::from_raw(Tag::STALE_BIT | Tag::MOVED_BIT), Tag::MOVED);
-    assert_eq!(
-        Tag::from_raw(Tag::STALE_BIT | Tag::TAINT_BIT | Tag::MOVED_BIT),
-        Tag::STALE_BOTTOM.moved_if(true)
-    );
+fn only_the_tags_have_bits() {
+    let tags: Vec<Tag> = (0..=u8::MAX).filter_map(Tag::from_bits).collect();
+    assert_eq!(tags.len(), 8);
+    for t in all_tags() {
+        assert!(tags.contains(&t));
+        assert_eq!(Tag::from_bits(t.bits()), Some(t));
+        let states = [t.triggers() && !t.is_caught_up(), t.is_caught_up(), t.moved()];
+        assert!(states.iter().filter(|s| **s).count() <= 1, "{t:?}");
+        for u in
+            [t.quiet(), t.fresh(), t.bottom(), t.moved_if(true), t.caught_up_if(true)]
+        {
+            assert!(tags.contains(&u), "{t:?} led to {u:?}");
+        }
+    }
+}
+
+/// A join says of its result what each input's predicates say of it.
+#[test]
+fn join_is_the_strongest_firing() {
+    for a in all_tags() {
+        for b in all_tags() {
+            let j = a.join(b);
+            assert!(Tag::from_bits(j.bits()).is_some(), "{a:?} {b:?}");
+            let genuine = |t: Tag| t.triggers() && !t.is_caught_up();
+            let fires = a.triggers() || b.triggers();
+            assert_eq!(j.is_bottom(), a.is_bottom() || b.is_bottom(), "{a:?} {b:?}");
+            assert_eq!(j.triggers(), fires, "{a:?} {b:?}");
+            assert_eq!(genuine(j), genuine(a) || genuine(b), "{a:?} {b:?}");
+            assert_eq!(j.moved(), !fires && (a.moved() || b.moved()), "{a:?} {b:?}");
+        }
+    }
 }
 
 #[test]
@@ -91,12 +118,6 @@ fn caught_up_rides_triggering_joins_until_genuine_fire() {
     assert_eq!(T::CAUGHT_UP.join(T::FRESH_BOTTOM), T::FRESH_BOTTOM);
     assert_eq!(T::CAUGHT_UP.quiet(), T::STALE);
     assert_eq!(T::STALE.caught_up_if(true), T::STALE);
-    assert_eq!(T::from_raw(T::STALE_BIT | T::CAUGHT_UP_BIT), T::STALE);
-    assert_eq!(
-        T::from_raw(T::STALE_BIT | T::TAINT_BIT | T::CAUGHT_UP_BIT),
-        T::STALE_BOTTOM
-    );
-    assert_eq!(T::from_raw(T::CAUGHT_UP_BIT | T::MOVED_BIT), T::CAUGHT_UP);
     let mut tv = TagValue::caught_up(Value::from(7i64));
     assert!(matches!(tv.view(), TagView::Fired(x) if x.tag().is_caught_up()));
     assert_eq!(tv.ride().tag(), T::STALE);

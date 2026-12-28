@@ -1,14 +1,13 @@
 //! The tagged Value: what every awake node delivers every cycle, on
 //! both engines. Bit-identical to `Value` except that the upper 8 bits
-//! of the discriminant word carry a tag of two orthogonal bits, STALE
-//! (not an event this cycle) and TAINT (no usable value), giving the
-//! four states of [`TagView`], and a third that qualifies a quiet
-//! production, MOVED (recomputed where a body resumed or was entered: a
-//! consumer recomputes from it, and it is an event to no one). Over
-//! consumed inputs
-//! TAINT and MOVED join by OR and STALE by AND: a bottom anywhere
-//! bottoms, a fire anywhere fires, a moved input anywhere moved a quiet
-//! result ([`Tag::join`]). Consume through [`TagValue::view`]; the only
+//! of the discriminant word carry a tag: whether the value is a bottom,
+//! and how it fired. The two are orthogonal and give the four states of
+//! [`TagView`]. A production that fired did so genuinely or was only
+//! caught up with; a quiet one stands or moved (recomputed where a body
+//! resumed or was entered: a consumer recomputes from it, and it is an
+//! event to no one). Over consumed inputs a bottom anywhere bottoms and
+//! the strongest firing wins ([`Tag::join`]), one OR and one AND of the
+//! bits. Consume through [`TagValue::view`]; the only
 //! ways to recover a `Value` mask the tag first, so a tagged disc is
 //! never read as a `Value` discriminant.
 
@@ -24,49 +23,43 @@ pub(crate) const TAG_MASK: u64 = 0xFF00_0000_0000_0000;
 pub struct Tag(u8);
 
 impl Tag {
-    /// "not an event this cycle" (kernel disc bit 61).
-    pub const STALE_BIT: u8 = 0x20;
     /// "no usable value" (kernel disc bit 62). The payload under this
     /// bit is a placeholder, never usable.
     pub const TAINT_BIT: u8 = 0x40;
-    /// "recomputed where a body resumed or was entered" (kernel disc bit
-    /// 60). It says something of a quiet production alone
-    /// ([`Tag::moved`]): a fire says as much to every reader.
-    pub const MOVED_BIT: u8 = 0x10;
-    /// "a catch-up delivery or step-birth fire, not a genuine event of
-    /// this cycle" (kernel disc bit 59). Held only on a triggering
-    /// production ([`Tag::is_caught_up`]): going quiet clears it.
-    pub const CAUGHT_UP_BIT: u8 = 0x08;
+    /// "not an event this cycle" (kernel disc bit 61).
+    pub const STALE_BIT: u8 = 0x20;
+    /// "nothing to recompute from" (kernel disc bit 60): a quiet
+    /// production no resume or entry recomputed. Implies `STALE_BIT`.
+    pub const UNMOVED_BIT: u8 = 0x10;
+    /// "not a genuine event of this cycle" (kernel disc bit 59): a
+    /// catch-up delivery, a step-birth fire, or nothing at all.
+    /// `STALE_BIT` implies it.
+    pub const NOT_GENUINE_BIT: u8 = 0x08;
     /// Fired this cycle, not a bottom — the ordinary production.
     pub const FIRED: Tag = Tag(0);
     /// Fired this cycle as a catch-up or step-birth delivery.
-    pub const CAUGHT_UP: Tag = Tag(Self::CAUGHT_UP_BIT);
-    /// A value-channel refresh: present, valid, did not fire.
-    pub const STALE: Tag = Tag(Self::STALE_BIT);
+    pub const CAUGHT_UP: Tag = Tag(Self::NOT_GENUINE_BIT);
     /// A quiet value its readers recompute from: one a resume or an entry
     /// recomputed, or the error of a raise its catch gave up.
-    pub const MOVED: Tag = Tag(Self::STALE_BIT | Self::MOVED_BIT);
+    pub const MOVED: Tag = Tag(Self::CAUGHT_UP.0 | Self::STALE_BIT);
+    /// A value-channel refresh: present, valid, did not fire.
+    pub const STALE: Tag = Tag(Self::MOVED.0 | Self::UNMOVED_BIT);
     /// A bottom that is an event.
     pub const FRESH_BOTTOM: Tag = Tag(Self::TAINT_BIT);
     /// A standing bottom, and the phantom initial state of a slot that
     /// has never produced.
-    pub const STALE_BOTTOM: Tag = Tag(Self::TAINT_BIT | Self::STALE_BIT);
+    pub const STALE_BOTTOM: Tag = Tag(Self::TAINT_BIT | Self::STALE.0);
 
-    /// Wrap a raw tag byte; other bits are dropped, `MOVED` is kept only
-    /// under `STALE`, and `CAUGHT_UP` is kept only when not `STALE`.
+    /// The tag whose [`Tag::bits`] are `bits`; `None` where no tag has them.
     #[inline]
-    pub fn from_raw(bits: u8) -> Self {
-        const _: () = assert!(Tag::MOVED_BIT == Tag::STALE_BIT >> 1);
-        const _: () = assert!(Tag::CAUGHT_UP_BIT == Tag::STALE_BIT >> 2);
-        let masked = bits
-            & (Self::STALE_BIT | Self::TAINT_BIT | Self::MOVED_BIT | Self::CAUGHT_UP_BIT);
-        let keep_moved = (masked & Self::STALE_BIT) >> 1;
-        let keep_caught_up = (!masked & Self::STALE_BIT) >> 2;
-        Tag((masked & !(Self::MOVED_BIT | Self::CAUGHT_UP_BIT))
-            | (masked & (keep_moved | keep_caught_up)))
+    pub fn from_bits(bits: u8) -> Option<Self> {
+        let tag = Tag(bits);
+        [Tag::FIRED, Tag::CAUGHT_UP, Tag::MOVED, Tag::STALE]
+            .contains(&Tag(bits & !Self::TAINT_BIT))
+            .then_some(tag)
     }
 
-    pub fn bits(self) -> u8 {
+    pub const fn bits(self) -> u8 {
         self.0
     }
 
@@ -91,8 +84,7 @@ impl Tag {
     /// nothing.
     #[inline]
     pub fn moved(self) -> bool {
-        const QUIET_MOVED: u8 = Tag::STALE_BIT | Tag::MOVED_BIT;
-        self.0 & QUIET_MOVED == QUIET_MOVED
+        self.0 & (Self::STALE_BIT | Self::UNMOVED_BIT) == Self::STALE_BIT
     }
 
     /// A triggering production that came only from a catch-up delivery or
@@ -100,58 +92,54 @@ impl Tag {
     /// this cycle.
     #[inline]
     pub fn is_caught_up(self) -> bool {
-        self.0 & (Self::STALE_BIT | Self::CAUGHT_UP_BIT) == Self::CAUGHT_UP_BIT
+        self.0 & (Self::STALE_BIT | Self::NOT_GENUINE_BIT) == Self::NOT_GENUINE_BIT
     }
 
-    /// Bottom ORs, fired ORs (so the STALE bit ANDs), a quiet join moved
-    /// when an input did, and a triggering join is caught-up iff every
-    /// triggering input was caught-up. `FIRED` is the identity for bottom
-    /// and absorbing for genuine firing.
+    /// Bottom ORs, and the joined firing is the strongest of the two:
+    /// `FIRED` over `CAUGHT_UP` over `MOVED` over `STALE`, each of which
+    /// has the bits of the one before it and one more.
     #[inline]
     pub fn join(self, other: Tag) -> Tag {
-        const _: () = assert!(Tag::MOVED_BIT == Tag::STALE_BIT >> 1);
-        const _: () = assert!(Tag::CAUGHT_UP_BIT == Tag::STALE_BIT >> 2);
-        let either = self.0 | other.0;
-        let quiet = (self.0 & other.0) & Self::STALE_BIT;
-        let moved = either & Self::MOVED_BIT & (quiet >> 1);
-        let not_genuine_a =
-            (self.0 & Self::STALE_BIT) | ((self.0 & Self::CAUGHT_UP_BIT) << 2);
-        let not_genuine_b =
-            (other.0 & Self::STALE_BIT) | ((other.0 & Self::CAUGHT_UP_BIT) << 2);
-        let caught_up = ((not_genuine_a & not_genuine_b) & !quiet) >> 2;
-        Tag((either & Self::TAINT_BIT) | quiet | moved | caught_up)
+        let taint = (self.0 | other.0) & Self::TAINT_BIT;
+        Tag(taint | (self.0 & other.0))
     }
 
-    /// Set the STALE bit, keeping bottomness: the tag a resident
-    /// re-surfaces under when nothing triggered this cycle. A resident
-    /// moved in the cycle it was computed in, never after.
+    /// Not an event, keeping bottomness: the tag a resident re-surfaces
+    /// under when nothing triggered this cycle. A resident moved in the
+    /// cycle it was computed in, never after.
     #[inline]
     pub fn quiet(self) -> Tag {
-        Tag((self.0 | Self::STALE_BIT) & !(Self::MOVED_BIT | Self::CAUGHT_UP_BIT))
+        Tag(self.0 | Self::STALE.0)
     }
 
-    /// Clear the STALE bit, keeping bottomness: a fresh reader sees a
+    /// A genuine event, keeping bottomness: a fresh reader sees a
     /// standing value as new.
     #[inline]
     pub fn fresh(self) -> Tag {
         Tag(self.0 & Self::TAINT_BIT)
     }
 
-    /// This quiet tag with MOVED when `moved`; a fire is unchanged.
+    /// This tag as a bottom's.
+    #[inline]
+    pub fn bottom(self) -> Tag {
+        Tag(self.0 | Self::TAINT_BIT)
+    }
+
+    /// This quiet tag moved when `moved`; a fire is unchanged.
     #[inline]
     pub fn moved_if(self, moved: bool) -> Tag {
         match moved && !self.triggers() {
-            true => Tag(self.0 | Self::MOVED_BIT),
+            true => Tag(self.0 & !Self::UNMOVED_BIT),
             false => self,
         }
     }
 
-    /// This triggering tag with `CAUGHT_UP` when `caught_up`; a quiet tag
-    /// is unchanged.
+    /// This triggering tag caught up when `caught_up`; a quiet tag is
+    /// unchanged.
     #[inline]
     pub fn caught_up_if(self, caught_up: bool) -> Tag {
         match caught_up && self.triggers() {
-            true => Tag(self.0 | Self::CAUGHT_UP_BIT),
+            true => Tag(self.0 | Self::NOT_GENUINE_BIT),
             false => self,
         }
     }
@@ -306,11 +294,11 @@ impl TagValue {
     /// consumed productions whose join is `tag`.
     #[inline]
     pub fn set_bottom_as(&mut self, tag: Tag) -> &TagValue {
-        self.set(Self::tagged(Value::Null, Tag::from_raw(tag.bits() | Tag::TAINT_BIT)))
+        self.set(Self::tagged(Value::Null, tag.bottom()))
     }
 
-    /// The quiet-cycle production: set STALE in place, keep
-    /// bottomness, hand back the borrow.
+    /// The quiet-cycle production: quiet in place, keep bottomness,
+    /// hand back the borrow.
     #[inline]
     pub fn ride(&mut self) -> &TagValue {
         let t = self.tag().quiet();
@@ -332,7 +320,7 @@ impl TagValue {
     }
 
     /// The shared bottom production preserving `Tag::MOVED`:
-    /// `FreshBottom` when `triggering`, `StaleBottom | MOVED` when
+    /// `FreshBottom` when `triggering`, a moved `StaleBottom` when
     /// `!triggering && moved`, else `StaleBottom` (the phantom).
     pub fn bottom_null_as(triggering: bool, moved: bool) -> &'static TagValue {
         static FRESH: LazyLock<TagValue> =
@@ -349,10 +337,11 @@ impl TagValue {
         }
     }
 
-    /// The tag byte, invariant-restored.
     #[inline]
     pub fn tag(&self) -> Tag {
-        Tag::from_raw((self.disc >> 56) as u8)
+        let tag = Tag((self.disc >> 56) as u8);
+        debug_assert!(Tag::from_bits(tag.0).is_some(), "no tag has the bits of {tag:?}");
+        tag
     }
 
     #[inline]
@@ -369,7 +358,7 @@ impl TagValue {
     #[inline]
     pub fn view(&self) -> TagView<'_> {
         let tag = self.tag();
-        match (tag.is_bottom(), tag.bits() & Tag::STALE_BIT != 0) {
+        match (tag.is_bottom(), !tag.triggers()) {
             (false, false) => TagView::Fired(self),
             (false, true) => TagView::Stale(self),
             (true, false) => TagView::FreshBottom,

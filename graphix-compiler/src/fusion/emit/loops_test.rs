@@ -31,7 +31,7 @@ fn emit_fold_kind_rejects_bottom_init() -> Result<()> {
             let d = cx
                 .b
                 .ins()
-                .iconst(types::I64, super::super::abi::value_disc::NULL | TAINT | STALE);
+                .iconst(types::I64, super::super::abi::value_disc::NULL | TAINT | QUIET);
             let p = cx.b.ins().iconst(types::I64, 0);
             Ok(CompiledExpr::new(d, p))
         });
@@ -87,7 +87,7 @@ fn emit_fold_kind_rejects_mismatched_init_slot() -> Result<()> {
     let val_tuple_node = EmitNode::new(val_tuple_union, |cx| {
         let d =
             cx.b.ins()
-                .iconst(types::I64, super::super::abi::value_disc::NULL | TAINT | STALE);
+                .iconst(types::I64, super::super::abi::value_disc::NULL | TAINT | QUIET);
         let p = cx.b.ins().iconst(types::I64, 0);
         Ok(CompiledExpr::new(d, p))
     });

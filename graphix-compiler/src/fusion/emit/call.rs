@@ -27,9 +27,9 @@ use smallvec::SmallVec;
 
 use super::{
     abi::{
-        CAUGHT_UP, CompiledExpr, FIRE_TEST, JitEnv, LocalKind, MOVED, STALE, TAINT,
+        CompiledExpr, FIRE_TEST, JitEnv, LocalKind, MOVED, QUIET, TAINT, UNMOVED,
         ValueVar, clean_disc, emit_untainted_i64, is_tainted, prim_to_value_disc,
-        propagate_flags, scalar_disc, stale_not_genuine, value_disc,
+        propagate_flags, scalar_disc, value_disc,
     },
     body::{BodyCx, emit_into_slot, node_composite_source, node_is_bottom},
     lower::{
@@ -234,73 +234,28 @@ pub(crate) fn emit_builtin_call_node(
     };
     cx.b.append_block_param(dmerge, types::I64);
     cx.b.append_block_param(dmerge, pay_ty);
-    // a value the call computes moved when an argument it reads did; an
-    // `Io` call's result follows its trigger alone
-
-    const _: () = assert!((STALE as u64) >> 1 == MOVED as u64);
-    const _: () = assert!((TAINT as u64) >> 2 == MOVED as u64);
-    let raw_stale = cx.b.ins().band_imm_u(raw0, STALE);
-    let out_stale = cx.b.ins().ushr_imm_u(raw_stale, 1);
-    let raw_taint = cx.b.ins().band_imm_u(raw0, TAINT);
-    let raw_untainted = cx.b.ins().bxor_imm_u(raw_taint, TAINT);
-    let out_untainted = cx.b.ins().ushr_imm_u(raw_untainted, 2);
-    let moved = match trigger {
-        Some(t) => {
-            let mut m = cx.b.ins().band_imm_u(arg_discs[t], MOVED);
-            for (i, &d) in arg_discs.iter().enumerate() {
-                if i == t {
-                    continue;
-                }
-                let dt = cx.b.ins().band_imm_u(d, TAINT);
-                let d_tainted = cx.b.ins().ushr_imm_u(dt, 2);
-                let ds = cx.b.ins().band_imm_u(d, STALE);
-                let d_fired = cx.b.ins().bxor_imm_u(ds, STALE);
-                let d_not_stale = cx.b.ins().ushr_imm_u(d_fired, 1);
-                let d_moved = cx.b.ins().band_imm_u(d, MOVED);
-                let d_active = cx.b.ins().bor(d_not_stale, d_moved);
-                let on_live = cx.b.ins().band(out_untainted, d_active);
-                let on_tainted = cx.b.ins().band(d_tainted, d_moved);
-                let contrib = cx.b.ins().bor(on_live, on_tainted);
-                m = cx.b.ins().bor(m, contrib);
+    // A call joins its arguments' firing. An `Io` call joins its trigger's
+    // and the bottoms' alone, but the value it computed from the others
+    // moved where one of them fired or moved.
+    let mut firing = cx.b.ins().iconst(types::I64, QUIET);
+    for (i, &d) in arg_discs.iter().enumerate() {
+        let joined = match trigger {
+            Some(t) if i != t => {
+                const _: () = assert!(TAINT >> 2 == UNMOVED);
+                let moves = cx.b.ins().bor_imm_u(d, MOVED);
+                let bottomed = cx.b.ins().band_imm_u(raw0, TAINT);
+                let unmoved = cx.b.ins().ushr_imm_u(bottomed, 2);
+                let live = cx.b.ins().bor(moves, unmoved);
+                let tainted = is_tainted(cx.b, d);
+                cx.b.ins().select(tainted, d, live)
             }
-            m
-        }
-        None => {
-            let mut moved = cx.b.ins().iconst(types::I64, 0);
-            for d in arg_discs.iter() {
-                let m = cx.b.ins().band_imm_u(*d, MOVED);
-                moved = cx.b.ins().bor(moved, m);
-            }
-            moved
-        }
-    };
-    let moved = cx.b.ins().band(moved, out_stale);
-    // A triggering call result is CAUGHT_UP iff every triggering consumed
-    // argument was CAUGHT_UP.
-    const _: () = assert!((STALE as u64) >> 2 == CAUGHT_UP as u64);
-    let caught_up = {
-        let cu_id = cx.b.ins().iconst(types::I64, STALE | CAUGHT_UP);
-        let mut all_sn = cu_id;
-        for (i, &d) in arg_discs.iter().enumerate() {
-            let sn = stale_not_genuine(cx.b, d);
-            let contrib = match trigger {
-                Some(t) if i != t => {
-                    let dt = is_tainted(cx.b, d);
-                    cx.b.ins().select(dt, sn, cu_id)
-                }
-                _ => sn,
-            };
-            all_sn = cx.b.ins().band(all_sn, contrib);
-        }
-        let raw_firing = cx.b.ins().bxor_imm_u(raw_stale, STALE);
-        let out_firing_cu = cx.b.ins().ushr_imm_u(raw_firing, 2);
-        let all_ng_cu = cx.b.ins().band_imm_u(all_sn, CAUGHT_UP);
-        cx.b.ins().band(all_ng_cu, out_firing_cu)
-    };
-    // The returned disc's TAINT/STALE bits are the production's tag.
-    let extra = cx.b.ins().bor(moved, caught_up);
-    let tagbits = cx.b.ins().band_imm_u(raw0, TAINT | STALE);
-    let tagbits = cx.b.ins().bor(tagbits, extra);
+            _ => d,
+        };
+        firing = cx.b.ins().band(firing, joined);
+    }
+    // The returned disc's TAINT is the production's.
+    let taint = cx.b.ins().band_imm_u(raw0, TAINT);
+    let tagbits = cx.b.ins().bor(taint, firing);
     match ret_abi {
         Some(AbiKind::Scalar(p)) => {
             // A bottom's placeholder payload is harmless garbage, guarded
@@ -379,9 +334,10 @@ pub(crate) fn emit_builtin_call_node(
                     let base = cx.b.ins().iconst(types::I64, value_disc::ARRAY);
                     (cx.b.ins().bor(base, tagbits), raw1)
                 }
-                // `raw0` is the real Value disc with the tag already in-band,
-                // but for what its arguments moved or caught up
-                _ => (cx.b.ins().bor(raw0, extra), raw1),
+                _ => {
+                    let base = clean_disc(cx.b, raw0);
+                    (cx.b.ins().bor(base, tagbits), raw1)
+                }
             };
             cx.b.ins().jump(dmerge, &[BlockArg::Value(disc), BlockArg::Value(pay)]);
         }

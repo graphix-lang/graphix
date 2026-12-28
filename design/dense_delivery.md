@@ -11,11 +11,13 @@ Every awake node delivers every cycle. There is no "no production".
 ### The four states
 
 `Tag` is two orthogonal event/value bits — **fired** ("this is an event")
-× **bottom** ("there is no usable value") — plus a third bit,
-`MOVED_BIT` (`tval.rs`), carried on quiet productions (`Tag::MOVED` is
-`STALE | MOVED_BIT`) to mark a quiet production whose value a resume or
-entry recomputed and whose consumers must recompute from it
-(`design/bind_driven_bodies.md`, "5. How both engines compute it"):
+× **bottom** ("there is no usable value"). Each half of the event bit has
+a strong and a weak form (`tval.rs`). An event is genuine (`Tag::FIRED`)
+or only caught up with (`Tag::CAUGHT_UP`: a catch-up delivery or a step's
+birth, which `await` ignores; `design/seq_blocks.md`). A quiet production
+stands (`Tag::STALE`) or moved (`Tag::MOVED`: a resume or entry recomputed
+its value, and consumers must recompute from it;
+`design/bind_driven_bodies.md`, "5. How both engines compute it"):
 
 | state | meaning |
 |---|---|
@@ -24,14 +26,29 @@ entry recomputed and whose consumers must recompute from it
 | `FreshBottom` | the computation produced nothing THIS cycle (1/0 just happened) — an event with no value |
 | `StaleBottom` | a standing bottom, nothing new; includes the phantom "never produced" (with `MOVED` when a quiet bottom changed) |
 
-Fired and bottom propagate by OR over consumed inputs — one join rule,
-`Tag::join`, which ORs `MOVED` over quiet joins and drops it where the
-join fires. `MOVED` is an event to no reader (`Tag::triggers` and kernel
-fire tests ignore it). A fresh bottom is fired+bottom, which is exactly
-the bare `TAINT` disc the CLIF emitters mint at div0, `?`-errors and
-missing params; a standing bottom is `TAINT|STALE`. Kernel discs carry
-all three tag bits (`MOVED` bit 60, `STALE` bit 61, `TAINT` bit 62),
-propagating `MOVED` alongside `TAINT` and never treating it as a fire.
+One join rule holds over consumed inputs, `Tag::join`: a bottom anywhere
+bottoms, and the strongest firing wins, `FIRED` over `CAUGHT_UP` over
+`MOVED` over `STALE`. `MOVED` is an event to no reader (`Tag::triggers`
+and kernel fire tests ignore it).
+
+The four firings are stored so that the strongest of two is their AND:
+each has the bits of the one before it and one more. Bottom is an OR, so a
+join is one OR and one AND, in a kernel as in the node-walk; it is on
+every operator of every native loop, and nothing in it encodes or decodes.
+
+| firing | not genuine (bit 59) | unmoved (bit 60) | stale (bit 61) |
+|---|---|---|---|
+| `FIRED` | | | |
+| `CAUGHT_UP` | x | | |
+| `MOVED` | x | | x |
+| `STALE` | x | x | x |
+
+No other pattern is a tag (`Tag::from_bits`; `TagValue::tag` asserts it in
+a debug build), so an emitter writes a whole firing (`abi::QUIET`,
+`MOVED`, `CAUGHT_UP`) and never one of the bits. `TAINT` is bit 62. A
+fresh bottom is fired+bottom, which is exactly the bare `TAINT` disc the
+CLIF emitters mint at div0, `?`-errors and missing params; a standing
+bottom is `TAINT|QUIET`.
 
 Force points: an output becomes an event iff fired ∧ ¬bottom. The
 runtime boundary (`do_cycle` in `graphix-compiler/src/rt/`) is the sole dense→event
@@ -343,13 +360,14 @@ the JIT and the engine did not get simpler.
 ## The kernel boundary
 
 - **Input.** Feeder staging packs straight from each production's tag:
-  value for a fired param, value+`STALE` for a quiet ride, bare `TAINT`
-  for a triggering bottom, `TAINT|STALE` for a standing one — a
+  value for a fired param, value+`QUIET` for a quiet ride, bare `TAINT`
+  for a triggering bottom, `TAINT|QUIET` for a standing one — a
   standing bottom must not fire loop or select machinery. Wire slot 0 is
-  a context word: bit 0 init, bit 1 wake, upper 62 bits `run_gen`; wire
+  a context word: bit 0 born, bit 1 wake, bit 2 caught-up birth, upper 61
+  bits `run_gen`; wire
   slots 1–3 carry `state`, `site`, and `region_inputs_ptr`
   (`CTX_WIRE_SLOTS = 4`).
-- **Output.** Every kernel returns its result's honest TAINT/STALE tag
+- **Output.** Every kernel returns its result's honest tag
   in-band on the disc; `FusedKernel::update` decodes it — Fired/Stale carry
   the value into the resident, bottoms produce the shared
   FreshBottom/StaleBottom. A quiet poll rides the resident (R1).
@@ -407,5 +425,5 @@ what `dense_deltas.rs` cites.
   orthogonal fired×bottom algebra, plus `MOVED` on quiet productions that
   recomputed. A standing bottom re-delivers
   `StaleBottom` and never re-fires consumers; bottomness ORs over
-  consumed productions. In the JIT the bits ride each param's disc
-  (`MOVED` bit 60, `STALE` bit 61, `TAINT` bit 62).
+  consumed productions. In the JIT the tag rides each param's disc
+  (bits 59 to 62).

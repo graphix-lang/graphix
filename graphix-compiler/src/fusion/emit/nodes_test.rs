@@ -108,7 +108,7 @@ fn map_new_and_ref_strip_stale_and_skip_when_tainted() -> Result<()> {
     new_fn(value_disc::NULL | TAINT, 0, value_disc::I64, 1, &mut new_out);
     let [nd, _np] = new_out;
     assert_eq!(nd & TAINT, TAINT);
-    assert_eq!(nd & STALE, 0, "fired tainted map literal must be FRESH_BOTTOM");
+    assert_eq!(nd & FIRE_TEST, 0, "fired tainted map literal must be FRESH_BOTTOM");
 
     let (_m2, ref_ptr) = map_ref_ir.compile_jit()?;
     let ref_fn: extern "C" fn(i64, i64, i64, i64, *mut [i64; 2]) =
@@ -117,7 +117,7 @@ fn map_new_and_ref_strip_stale_and_skip_when_tainted() -> Result<()> {
     ref_fn(value_disc::NULL | TAINT, 0, value_disc::NULL | TAINT, 0, &mut ref_out);
     let [rd, _rp] = ref_out;
     assert_eq!(rd & TAINT, TAINT);
-    assert_eq!(rd & STALE, 0, "fired tainted map ref must be FRESH_BOTTOM");
+    assert_eq!(rd & FIRE_TEST, 0, "fired tainted map ref must be FRESH_BOTTOM");
     Ok(())
 }
 

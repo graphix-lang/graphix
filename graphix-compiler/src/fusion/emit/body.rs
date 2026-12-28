@@ -29,9 +29,8 @@ use std::any::Any;
 
 use super::{
     abi::{
-        CAUGHT_UP, CompiledExpr, JitEnv, LocalKind, MOVED, STALE, TAINT, ValueVar,
-        decode_stale_cu, emit_untainted_i64, propagate_flags, scalar_disc,
-        stale_not_genuine, value_disc,
+        CompiledExpr, FIRE_TEST, JitEnv, LocalKind, MOVED, QUIET, TAINT, ValueVar,
+        emit_untainted_i64, propagate_flags, scalar_disc, value_disc,
     },
     call::{CompositeSource, emit_drop_local, emit_pending_abort, owned_drop_kind},
     flow::{emit_body_tail, emit_scope_drops},
@@ -343,20 +342,10 @@ impl<'a, 'f, 'c> BodyCx<'a, 'f, 'c> {
         let disc = self.b.use_var(self.env.locals[index].words.disc);
         match self.env.slot {
             Some(s) if index < s.mark => {
-                const _: () = assert!((TAINT as u64) >> 1 == STALE as u64);
-                const _: () = assert!((STALE as u64) >> 1 == MOVED as u64);
-                const _: () = assert!((STALE as u64) >> 2 == CAUGHT_UP as u64);
-                let taint = self.b.ins().band_imm_u(disc, TAINT);
-                let keep_bottom_stale = self.b.ins().ushr_imm_u(taint, 1);
-                let mask = self.b.ins().bor(s.standing, keep_bottom_stale);
-                let out = self.b.ins().band(disc, mask);
-                let cleared_stale = self.b.ins().bxor(disc, out);
-                let promoted_cu = self.b.ins().ushr_imm_u(cleared_stale, 2);
-                let add_cu = self.b.ins().band(promoted_cu, s.promote_cu);
-                let out = self.b.ins().bor(out, add_cu);
-                let cleared_moved = self.b.ins().ushr_imm_u(cleared_stale, 1);
-                let keep_moved = self.b.ins().bnot(cleared_moved);
-                self.b.ins().band(out, keep_moved)
+                let test = self.b.ins().band_imm_u(disc, TAINT | FIRE_TEST);
+                let stands = self.b.ins().icmp_imm_s(IntCC::Equal, test, FIRE_TEST);
+                let as_read = self.b.ins().band(disc, s.standing);
+                self.b.ins().select(stands, as_read, disc)
             }
             _ => disc,
         }
@@ -1331,76 +1320,20 @@ pub(super) fn scrutinee_delivery(
     dispatch: bool,
     disc: ClifValue,
 ) -> ClifValue {
-    const _: () = assert!(MOVED == STALE >> 1);
-    if !dispatch {
-        return disc;
-    }
-    let quiet = b.ins().band_imm_u(disc, STALE);
-    let fired = b.ins().bxor_imm_u(quiet, STALE);
-    let moved = b.ins().ushr_imm_u(fired, 1);
-    let d = b.ins().band_imm_u(disc, !CAUGHT_UP);
-    let d = b.ins().bor_imm_u(d, STALE);
-    b.ins().bor(d, moved)
+    if dispatch { b.ins().bor_imm_u(disc, MOVED) } else { disc }
 }
 
-/// An accumulator of the consumed inputs whose TAINT control flow
-/// decides (a select's consulted guards, a tail loop's scrutinees),
-/// before any is folded: STALE while none fired, MOVED (inverted) while
-/// none moved, and CAUGHT_UP (`not_genuine`) while none genuinely fired.
-/// One AND folds all three planes and two accumulators.
-pub(super) const CONSUMED_NONE: i64 = STALE | MOVED | CAUGHT_UP;
-
-/// Fold a consumed input's `disc` into the accumulator `acc`
-/// ([`CONSUMED_NONE`]): STALE ANDs, MOVED ORs, CAUGHT_UP (`not_genuine`) ANDs.
-pub(super) fn fold_consumed(
-    b: &mut FunctionBuilder,
-    acc: ClifValue,
-    disc: ClifValue,
-) -> ClifValue {
-    const _: () = assert!((STALE as u64) >> 2 == CAUGHT_UP as u64);
-    let s = b.ins().band_imm_u(disc, STALE);
-    let s_to_cu = b.ins().ushr_imm_u(s, 2);
-    let planes = b.ins().bor(disc, s_to_cu);
-    let planes = b.ins().bxor_imm_u(planes, MOVED);
-    b.ins().band(acc, planes)
-}
-
-/// `disc` as the result of what the accumulator `acc` consumed too
-/// ([`CONSUMED_NONE`]): it fires when one of them fired (caught-up iff
-/// every triggering input was caught-up), and moved when quiet and one
-/// of them moved.
+/// `disc` as the result of what the accumulator `acc` consumed too. An
+/// accumulator holds the joined firing of the inputs whose TAINT control
+/// flow decides (a select's consulted guards, a tail loop's scrutinees):
+/// [`QUIET`] before any, each input's disc ANDed in.
 pub(super) fn apply_consumed(
     b: &mut FunctionBuilder,
     disc: ClifValue,
     acc: ClifValue,
 ) -> ClifValue {
-    const _: () = assert!((STALE as u64) >> 1 == MOVED as u64);
-    let disc_sn = stale_not_genuine(b, disc);
-    let acc_sn = b.ins().band_imm_u(acc, STALE | CAUGHT_UP);
-    let joined_sn = b.ins().band(disc_sn, acc_sn);
-    let stale_cu = decode_stale_cu(b, joined_sn);
-    let acc_unmoved = b.ins().bxor_imm_u(acc, MOVED);
-    let acc_moved = b.ins().band_imm_u(acc_unmoved, MOVED);
-    let disc_moved = b.ins().band_imm_u(disc, MOVED);
-    let either_moved = b.ins().bor(disc_moved, acc_moved);
-    let res_stale = b.ins().band_imm_u(stale_cu, STALE);
-    let keep_moved = b.ins().ushr_imm_u(res_stale, 1);
-    let res_moved = b.ins().band(either_moved, keep_moved);
-    let base = b.ins().band_imm_u(disc, !(STALE | MOVED | CAUGHT_UP));
-    let d = b.ins().bor(base, stale_cu);
-    b.ins().bor(d, res_moved)
-}
-
-/// The STALE, MOVED, and CAUGHT_UP bits of what the accumulator `acc`
-/// consumed ([`CONSUMED_NONE`]), as a disc holds them.
-pub(super) fn consumed_tag(b: &mut FunctionBuilder, acc: ClifValue) -> ClifValue {
-    const _: () = assert!((STALE as u64) >> 1 == MOVED as u64);
-    let stale_cu = decode_stale_cu(b, acc);
-    let unmoved = b.ins().bxor_imm_u(acc, MOVED);
-    let stale = b.ins().band_imm_u(stale_cu, STALE);
-    let keep_moved = b.ins().ushr_imm_u(stale, 1);
-    let moved = b.ins().band(unmoved, keep_moved);
-    b.ins().bor(stale_cu, moved)
+    let mask = b.ins().bor_imm_u(acc, !QUIET);
+    b.ins().band(disc, mask)
 }
 
 pub(super) fn emit_kernel_return(

@@ -29,10 +29,9 @@ use smallvec::SmallVec;
 pub(crate) use super::abi::LocalKind;
 use super::{
     abi::{
-        CAUGHT_UP, CompiledExpr, FIRE_TEST, MOVED, STALE, SlotView, TAGS, TAINT,
-        ValueVar, bind_local, bind_scalar_var_with_disc, clean_disc, is_fresh,
-        is_tainted, owned_words, prim_to_value_disc, scalar_disc, stale_not_genuine,
-        value_disc,
+        CompiledExpr, FIRE_TEST, MOVED, QUIET, SlotView, TAGS, TAINT, UNMOVED, ValueVar,
+        bind_local, bind_scalar_var_with_disc, caught_up_bits, clean_disc, is_fresh,
+        is_tainted, owned_words, prim_to_value_disc, scalar_disc, value_disc,
     },
     body::{
         BodyCx, emit_interrupt_check_every, ensure_owned_composite_src,
@@ -687,22 +686,16 @@ impl LoopFrame {
             rows.enter(cx, self.i);
         }
         let born = cx.born_flag();
-        let (standing, promote_cu) = {
+        let standing = {
             let born = cx.b.ins().icmp_imm_s(IntCC::NotEqual, born, 0);
             let no_wake = cx.b.ins().icmp_imm_s(IntCC::Equal, cx.ctx.wake_flag, 0);
             let genuine = cx.b.ins().band(born, no_wake);
-            let clear = cx.b.ins().iconst(types::I64, !STALE);
+            let caught_up = caught_up_bits(cx.b, cx.ctx.caught_up_birth_flag);
+            let fires = cx.b.ins().bor_imm_u(caught_up, !QUIET);
             let keep = cx.b.ins().iconst(types::I64, -1);
-            let standing = cx.b.ins().select(genuine, clear, keep);
-            let cu_birth =
-                cx.b.ins().icmp_imm_s(IntCC::NotEqual, cx.ctx.caught_up_birth_flag, 0);
-            let cu_on = cx.b.ins().band(genuine, cu_birth);
-            let cu = cx.b.ins().iconst(types::I64, CAUGHT_UP);
-            let zero = cx.b.ins().iconst(types::I64, 0);
-            let promote_cu = cx.b.ins().select(cu_on, cu, zero);
-            (standing, promote_cu)
+            cx.b.ins().select(genuine, fires, keep)
         };
-        cx.env.slot = Some(SlotView { standing, promote_cu, mark: cx.env.mark() });
+        cx.env.slot = Some(SlotView { standing, mark: cx.env.mark() });
         let r = bind(cx, self.i).and_then(|bound| {
             emit_interrupt_check_every(cx.b, cx.env, cx.ctx, self.i)?;
             Ok((bound, body(cx)?))
@@ -792,8 +785,8 @@ enum LoopKind {
     Fold,
 }
 
-/// Loop-carried slot-flags accumulators: per-slot TAINT and MOVED are
-/// OR-reduced and per-slot STALE is AND-reduced across the loop's slots.
+/// Loop-carried slot-flags accumulators: across the loop's slots TAINT is
+/// OR-reduced and the firing bits ([`QUIET`]) are AND-reduced.
 #[derive(Clone, Copy)]
 pub(super) struct Accs {
     pub(super) taint: Variable,
@@ -806,7 +799,7 @@ impl Accs {
         let z = cx.b.ins().iconst(types::I64, 0);
         cx.b.def_var(taint, z);
         let stale = cx.b.declare_var(types::I64);
-        let st = cx.b.ins().iconst(types::I64, STALE | CAUGHT_UP);
+        let st = cx.b.ins().iconst(types::I64, QUIET);
         cx.b.def_var(stale, st);
         Accs { taint, stale }
     }
@@ -814,18 +807,17 @@ impl Accs {
     /// Fold one slot's disc into the accumulators.
     fn fold(&self, cx: &mut BodyCx, disc: ClifValue) {
         let cur = cx.b.use_var(self.taint);
-        let t = cx.b.ins().band_imm_u(disc, TAINT | MOVED);
+        let t = cx.b.ins().band_imm_u(disc, TAINT);
         let n = cx.b.ins().bor(cur, t);
         cx.b.def_var(self.taint, n);
         self.fold_stale(cx, disc);
     }
 
-    /// Fold one slot's `(STALE, not_genuine)` bits alone: in a fold TAINT
-    /// rides only the acc carry, so an acc-ignoring callback recovers.
+    /// Fold one slot's firing alone: in a fold TAINT rides only the acc
+    /// carry, so an acc-ignoring callback recovers.
     fn fold_stale(&self, cx: &mut BodyCx, disc: ClifValue) {
         let cur = cx.b.use_var(self.stale);
-        let sn = stale_not_genuine(cx.b, disc);
-        let n = cx.b.ins().band(cur, sn);
+        let n = cx.b.ins().band(cur, disc);
         cx.b.def_var(self.stale, n);
     }
 }
@@ -865,7 +857,7 @@ impl SlotFlags {
         SlotFlags { accs, len, kind, word: word.0, keys_changed: None }
     }
 
-    /// Accumulated taint/moved bits across the loop's slots.
+    /// Accumulated taint across the loop's slots.
     pub(super) fn slot_taint(&self, cx: &mut BodyCx) -> ClifValue {
         cx.b.use_var(self.accs.taint)
     }
@@ -880,29 +872,17 @@ impl SlotFlags {
     ) -> CompiledExpr {
         let t = cx.b.use_var(self.accs.taint);
         r.disc = cx.b.ins().bor(r.disc, t);
-        // the slots' fold says whether a slot fired and whether all firing
-        // slots were caught-up
-        let slots_acc = cx.b.use_var(self.accs.stale);
-        let src_sn = stale_not_genuine(cx.b, src);
-        let src_taint = cx.b.ins().band_imm_u(src, TAINT);
-        // a non-bottom result moved with the source where it reads the
-        // source's elements
-        if self.kind == LoopKind::PassThrough {
-            let src_moved = cx.b.ins().band_imm_u(src, MOVED);
-            r.disc = cx.b.ins().bor(r.disc, src_moved);
+        let mut acc = cx.b.use_var(self.accs.stale);
+        // the final acc covers zero iterations
+        if self.kind == LoopKind::Fold {
+            acc = cx.b.ins().band(acc, r.disc);
         }
-        let acc = if self.kind == LoopKind::Fold {
-            let rsn = stale_not_genuine(cx.b, r.disc);
-            cx.b.ins().band(rsn, slots_acc)
-        } else {
-            slots_acc
-        };
-        let (fires, stale) = self.exact_stale(cx, acc, src_sn, src_taint);
+        let src_taint = cx.b.ins().band_imm_u(src, TAINT);
+        let from_src = self.source_firing(cx, src, src_taint);
+        let firing = cx.b.ins().band(acc, from_src);
         let untainted = {
-            let d = cx.b.ins().band_imm_u(r.disc, !(STALE | CAUGHT_UP));
-            let no_moved = cx.b.ins().band_imm_u(d, !MOVED);
-            let d = cx.b.ins().select(fires, no_moved, d);
-            cx.b.ins().bor(d, stale)
+            let d = cx.b.ins().band_imm_u(r.disc, !QUIET);
+            cx.b.ins().bor(d, firing)
         };
         // A bottom source returns its own tag verbatim (ignoring a Fold's
         // init tag) while keeping `r.disc`'s payload discriminant intact.
@@ -914,19 +894,17 @@ impl SlotFlags {
         r
     }
 
-    /// The exact firing rule's STALE, MOVED, and CAUGHT_UP contribution:
-    /// fires iff a slot fired, or the source fired and resized or is empty
-    /// (a pass-through loop, filter or find: the source fired at all),
-    /// against the prev-length word (stored `len + 1`; 0 = no previous
-    /// observation). A resize under a quiet source is a quiet result that
-    /// moved.
-    fn exact_stale(
+    /// The firing bits the source `src` adds to the slots' own: its fire
+    /// counts where it resized or is empty (a pass-through loop, filter or
+    /// find: always), against the prev-length word (stored `len + 1`; 0 =
+    /// no previous observation). A resize under a quiet source is a quiet
+    /// result that moved.
+    fn source_firing(
         &self,
         cx: &mut BodyCx,
-        acc: ClifValue,
-        src_sn: ClifValue,
+        src: ClifValue,
         src_taint: ClifValue,
-    ) -> (ClifValue, ClifValue) {
+    ) -> ClifValue {
         let (len, addr) = (self.len, self.word);
         let stored = cx.b.ins().load(types::I64, MemFlagsData::trusted(), addr, 0);
         let lenp1 = cx.b.ins().iadd_imm_s(len, 1);
@@ -946,29 +924,19 @@ impl SlotFlags {
         let forgot = cx.b.ins().bor_imm_u(stored, FORGOT);
         let recorded = cx.b.ins().select(valid, lenp1, forgot);
         cx.b.ins().store(MemFlagsData::trusted(), recorded, addr, 0);
-        let fired_word = cx.b.ins().band_imm_u(acc, FIRE_TEST);
-        let src_word = cx.b.ins().band_imm_u(src_sn, FIRE_TEST);
-        let slot_fired = cx.b.ins().icmp_imm_s(IntCC::Equal, fired_word, 0);
-        let src_fired = cx.b.ins().icmp_imm_s(IntCC::Equal, src_word, 0);
-        let empty = cx.b.ins().icmp_imm_s(IntCC::Equal, len, 0);
-        let src_empty = cx.b.ins().band(src_fired, empty);
-        let src_resized = cx.b.ins().band(resized, src_fired);
-        let src_counts = cx.b.ins().bor(src_resized, src_empty);
-        let src_counts = if self.kind == LoopKind::PassThrough {
-            cx.b.ins().bor(src_counts, src_fired)
+        // a pass-through result reads the source's elements
+        let stands = if self.kind == LoopKind::PassThrough {
+            src
         } else {
-            src_counts
+            let test = cx.b.ins().band_imm_u(src, FIRE_TEST);
+            let fired = cx.b.ins().icmp_imm_s(IntCC::Equal, test, 0);
+            let empty = cx.b.ins().icmp_imm_s(IntCC::Equal, len, 0);
+            let counts = cx.b.ins().band(fired, empty);
+            let quiet = cx.b.ins().iconst(types::I64, QUIET);
+            cx.b.ins().select(counts, src, quiet)
         };
-        let fires = cx.b.ins().bor(src_counts, slot_fired);
-        let cu_const = cx.b.ins().iconst(types::I64, CAUGHT_UP);
-        let slot_ng = cx.b.ins().select(slot_fired, acc, cu_const);
-        let src_ng = cx.b.ins().select(src_counts, src_sn, cu_const);
-        let fire_cu = cx.b.ins().band(slot_ng, src_ng);
-        let fire_cu = cx.b.ins().band_imm_u(fire_cu, CAUGHT_UP);
-        let quiet = cx.b.ins().iconst(types::I64, STALE);
-        let moved = cx.b.ins().iconst(types::I64, STALE | MOVED);
-        let quiet = cx.b.ins().select(resized, moved, quiet);
-        (fires, cx.b.ins().select(fires, fire_cu, quiet))
+        let moves = cx.b.ins().band_imm_u(src, MOVED);
+        cx.b.ins().select(resized, moves, stands)
     }
 }
 
@@ -1639,11 +1607,11 @@ fn reseat_acc_disc(
 ) -> Option<ClifValue> {
     let reseated = reseated?;
     let d = cx.b.use_var(disc);
-    let quiet = cx.b.ins().band_imm_u(d, STALE | TAINT);
-    let quiet = cx.b.ins().icmp_imm_s(IntCC::Equal, quiet, STALE);
+    let quiet = cx.b.ins().band_imm_u(d, TAINT | FIRE_TEST);
+    let quiet = cx.b.ins().icmp_imm_s(IntCC::Equal, quiet, FIRE_TEST);
     let reseated = cx.b.ins().icmp_imm_s(IntCC::NotEqual, reseated, 0);
     let moves = cx.b.ins().band(quiet, reseated);
-    let moved = cx.b.ins().bor_imm_u(d, MOVED);
+    let moved = cx.b.ins().band_imm_u(d, !UNMOVED);
     Some(cx.b.ins().select(moves, moved, d))
 }
 
