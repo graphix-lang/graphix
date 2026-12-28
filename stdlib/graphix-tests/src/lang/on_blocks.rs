@@ -3,16 +3,17 @@
 //! the event fires, a constant acts once an event, and nothing is paid
 //! late.
 
-use arcstr::ArcStr;
+use arcstr::{ArcStr, literal};
 use graphix_compiler::{
     CFlag,
-    expr::Load,
+    expr::{Load, VfsEntry, VfsResolver},
     rt::{GXEvent, RegistrationImage},
 };
 use graphix_package_core::{
     run,
     testing::{self, Mode, TestCtx, config, prints, refused},
 };
+use netidx_core::path::Path;
 use tokio::sync::{mpsc, oneshot};
 
 /// A clock of eight steps and an event `k` at steps 2, 5 and 7.
@@ -1429,3 +1430,125 @@ async fn drain_settled(
 }
 
 modes!(on_callback_program_image_round_trips);
+
+/// A module whose `x` follows what `bump` is called with.
+const IMPORTED_MOD: &str = "let mut x = 0;\nlet bump = |v: i64| x <- v\n";
+const IMPORTED_SIG: &str = "val x: i64;\nval bump: fn(v: i64) -> _;\n";
+
+/// Lambdas in `on` blocks that read module items through their own `use`s,
+/// each beside a clock that moves them every cycle.
+const IMPORTED: &str = r#"
+mod m;
+let mut step = 0;
+step <- select step { n if n < 8 => n + 1, _ => never() };
+let mut n = 0;
+n <- step * 10;
+m::bump(step * 100);
+let r = &n;
+let mut w = 0;
+w <- step;
+let mut g = |v: i64| v + 1;
+g <- select step { 4 => |v: i64| v + 2, _ => never() };
+let sq = |v: i64| v * v;
+let k = select step { 2 => step, 5 => step, _ => never() };
+let plain = on k { let f = |z: i64| { let q = 0; n + z + q }; f(0) };
+let name = on k { let f = |z: i64| { use self::n; let q = 0; n + z + q }; f(0) };
+let renamed = on k { let f = |z: i64| { use self::n as o; let q = 0; o + z + q }; f(0) };
+let globbed = on k { let f = |z: i64| { use self::*; let q = 0; n + z + q }; f(0) };
+let nested = on k {
+    let f = |z: i64| { use self::n as o; let g = |y: i64| o + y; let q = 0; g(z + q) };
+    f(0)
+};
+let item = on k { let f = |z: i64| { use self::m::x; let q = 0; x + z + q }; f(0) };
+let module = on k { let f = |z: i64| { use self::m as o; let q = 0; o::x + z + q }; f(0) };
+let chained = on k {
+    let f = |z: i64| { use self::m as o; use o::x as y; let q = 0; y + o::x + z + q };
+    f(0)
+};
+let module_glob = on k { let f = |z: i64| { use self::m::*; let q = 0; x + z + q }; f(0) };
+let shadowing = on k { let f = |n: i64| { use self::*; let q = 0; n + q }; f(1000) };
+let live_import = on k { let f = |z: i64| { use self::n as o; let q = 0; live(o) + z + q }; f(0) };
+let through = on k { let f = |z: i64| { use self::r as o; let q = 0; *o + z + q }; f(0) };
+let written = on k { let f = |z: i64| { use self::w as o; o <- z; o }; f(100) };
+let function = on k {
+    let f = |z: i64| { use self::g as o; let q = 0; array::map([z + q], o) };
+    f(100)
+};
+let native = on k {
+    let f = |z: i64| { use self::sq; let q = 0; #[native] array::map([z + q, 3], sq) };
+    f(2)
+};
+let result = (
+    array::group(plain, |i, _| i == 2),
+    array::group(name, |i, _| i == 2),
+    array::group(renamed, |i, _| i == 2),
+    array::group(globbed, |i, _| i == 2),
+    array::group(nested, |i, _| i == 2),
+    array::group(item, |i, _| i == 2),
+    array::group(module, |i, _| i == 2),
+    array::group(chained, |i, _| i == 2),
+    array::group(module_glob, |i, _| i == 2),
+    array::group(through, |i, _| i == 2),
+    array::group(written, |i, _| i == 2),
+    array::group(function, |i, _| i == 2),
+    array::group(native, |i, _| i == 2),
+    array::group(shadowing, |i, _| i == 2),
+    once(array::group(live_import, |i, _| i == 2))
+)
+"#;
+
+// A name a `use` in the block's text brings in is read as the path it names.
+run!(
+    a_name_a_lambda_imports_is_taken_at_the_event,
+    prints(concat!(
+        "[[i64:10, i64:40], [i64:10, i64:40], [i64:10, i64:40], [i64:10, i64:40], ",
+        "[i64:10, i64:40], [i64:100, i64:400], [i64:100, i64:400], ",
+        "[i64:200, i64:800], [i64:100, i64:400], [i64:10, i64:40], [i64:1, i64:3], ",
+        "[[i64:101], [i64:102]], [[i64:4, i64:9], [i64:4, i64:9]], ",
+        "[i64:10, i64:40], [i64:10, i64:20]]"
+    )),
+    "/test.gx" => IMPORTED,
+    "/test/m.gx" => IMPORTED_MOD,
+    "/test/m.gxi" => IMPORTED_SIG
+);
+
+// An import the lowering reads by its path still counts as used.
+async fn an_import_a_block_samples_is_used(mode: Mode) -> anyhow::Result<()> {
+    let (tx, _rx) = tokio::sync::mpsc::channel(32);
+    let unused = IMPORTED
+        .replace("n + z + q }; f(0) };\nlet renamed", "z + q }; f(0) };\nlet renamed");
+    assert_ne!(unused, IMPORTED);
+    for (program, warns) in [(IMPORTED, None), (&*unused, Some("unused import `n`"))] {
+        let files = ahash::AHashMap::from_iter(
+            [
+                ("/test.gx", program),
+                ("/test/m.gx", IMPORTED_MOD),
+                ("/test/m.gxi", IMPORTED_SIG),
+            ]
+            .map(|(p, c)| (Path::from(p), VfsEntry::from(ArcStr::from(c)))),
+        );
+        let ctx = TestCtx::start(
+            config(
+                tx.clone(),
+                &crate::TEST_REGISTER,
+                vec![VfsResolver::new(files)],
+                |ctx| ctx.control.set_par_mode(mode.par()),
+            )?
+            .flags(mode.flags() | CFlag::WarningsAreErrors),
+        )
+        .await?;
+        let program = Load::Text(literal!("{ mod test; test::result }"));
+        let got = ctx.rt.check(program, None).await;
+        match warns {
+            None => drop(got?),
+            Some(needle) => {
+                let msg = format!("{:#}", got.expect_err("an unused import"));
+                assert!(msg.contains(needle), "{msg}");
+            }
+        }
+        ctx.shutdown().await;
+    }
+    Ok(())
+}
+
+modes!(an_import_a_block_samples_is_used);

@@ -10,15 +10,17 @@ use super::{
     ON_BLOCK, ON_CLOCK, ON_DEREF, ON_EVENT_DEREF, Parts, block, callee_ref, captured,
     find_outside_lambdas, fold_outside_lambdas, inline_lambda, is_declaration, let_bind,
     let_pat, r#ref, ref_key, refuse_rec, renewed,
-    rewrite::{EntryBase, Names, Redirect, Resolve, Rewrite, rewrite_stmts},
-    simple_name, simple_ref_name, strip_live, written_cell,
+    rewrite::{
+        EntryBase, Names, Redirect, Resolve, Rewrite, imported_reads, rewrite_stmts,
+    },
+    simple_name, simple_ref_name, strip_live, with_internal_attr, written_cell,
 };
 use crate::{
     env::Env,
     expr::{
-        ApplyExpr, Arg, ArgKind, At, Attr, BinOp, BindExpr, CatchExpr, CatchRole,
-        ConnectKind, Expr, ExprKind, LambdaBody, LambdaExpr, ModPath, ModuleKind,
-        Pattern, SelectExpr, SeqTrigger, TryWithExpr,
+        ApplyExpr, Arg, ArgKind, At, BinOp, BindExpr, CatchExpr, CatchRole, ConnectKind,
+        Expr, ExprKind, LambdaBody, LambdaExpr, ModPath, ModuleKind, Pattern, SelectExpr,
+        SeqTrigger, TryWithExpr,
     },
     stack::ensure_sufficient,
 };
@@ -49,22 +51,6 @@ pub(super) const TARGET: &str = "#ond";
 /// The prefix of a constant fired by the event, `let #onc<id>_<n> =
 /// #onk<id> ~! c`.
 const FIRED: &str = "#onc";
-
-/// Attach an internal compiler attribute to `e`, preserving any existing
-/// decorations.
-fn with_internal_attr(mut e: Expr, name: ArcStr) -> Expr {
-    let mut dec = e.dec.as_deref().cloned().unwrap_or_default();
-    if !dec.attrs.iter().any(|a| a.name == name) {
-        dec.attrs = dec
-            .attrs
-            .iter()
-            .cloned()
-            .chain([Attr { name, args: Arc::from_iter([]) }])
-            .collect();
-        e.dec = Some(Arc::new(dec));
-    }
-    e
-}
 
 /// A block's clock and the constants the event fires, each a cell of its
 /// own ahead of the body, as a read's sample is: it stands between two
@@ -1007,7 +993,8 @@ pub(super) fn desugar(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
         });
     }
     let mut vars: LPooled<IndexMap<ArcStr, Expr>> = LPooled::take();
-    for stmt in seq.body.iter() {
+    let imports = imported_reads(seq.body, Resolve { env, scope });
+    for stmt in seq.body.iter().chain(imports.iter()) {
         captured(stmt, false, &mut |r| {
             let (name, at_pos) = match &r.kind {
                 ExprKind::Ref { name } => (name, r.pos),

@@ -186,7 +186,9 @@ which is handed the same `x`. The rule is lexical: a function the step
 calls by name is never snapshotted (the call reads the binding,
 whatever its type before the check), and it runs on its own terms, its
 state and its own captures live, as an async builtin's subscription or
-socket is. A step waits for the world
+socket is. A name a `use` in the text imports from outside is read
+as the path it names; a function it imports stays where the call
+resolves it. A step waits for the world
 to change only through `live(e)`, whose variables are read live:
 `until live(ready)`. An `until` whose condition has no `live` part and
 calls nothing cannot change after its entry, and the check warns of it.

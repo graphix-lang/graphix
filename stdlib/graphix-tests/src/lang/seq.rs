@@ -2316,3 +2316,75 @@ run!(
     prints(r#"["up", "up", "up", "up", i64:1]"#);
     FuseExpect::Jit
 );
+
+/// Lambdas in `seq` and `seqq` steps that read and lend module items
+/// through their own `use`s, each called after the items have moved.
+const STEP_IMPORTS: &str = r#"
+mod m;
+let mut step = 0;
+step <- select step { n if n < 20 => n + 1, _ => never() };
+let mut n = 0;
+n <- step * 10;
+m::bump(step * 100);
+let go = select step { 2 => step, _ => never() };
+let plain = seq go { let f = |z: i64| { let q = 0; n + z + q }; until live(step) > 6; f(0) };
+let name = seq go {
+    let f = |z: i64| { use self::n; let q = 0; n + z + q };
+    until live(step) > 6;
+    f(0)
+};
+let renamed = seqq go {
+    let f = |z: i64| { use self::n as o; let q = 0; o + z + q };
+    until live(step) > 6;
+    f(0)
+};
+let globbed = seqq go {
+    let f = |z: i64| { use self::*; let q = 0; n + z + q };
+    until live(step) > 6;
+    f(0)
+};
+let module = seq go {
+    let f = |z: i64| { use self::m as o; use o::x as y; let q = 0; y + o::x + z + q };
+    until live(step) > 6;
+    f(0)
+};
+let mut trig: i64 = never();
+trig <- select step { 2 => 1, 4 => 2, _ => never() };
+let trigger = seq trig {
+    let f = |z: i64| { use self::trig as o; let q = 0; o + z + q };
+    until live(step) > 8;
+    f(0)
+};
+let mut a = 0;
+let a1 = a + 0;
+let lent = seqq go {
+    let f = |v: i64| { use self::a as o; let p = &mut o; *p <- v; v };
+    f(5);
+    until live(step) > 8;
+    (a, a1)
+};
+let mut b = 0;
+let b1 = b + 0;
+let lent_glob = seqq go {
+    let f = |v: i64| { use self::*; let p = &mut b; *p <- v; v };
+    f(5);
+    until live(step) > 8;
+    (b, b1)
+};
+let result = select step {
+    19 => ((plain, name, renamed, globbed, module), trigger, lent, lent_glob),
+    _ => never()
+}
+"#;
+
+// A name a `use` in a step's text brings in is read, and lent, as the path
+// it names.
+run!(
+    a_name_a_step_lambda_imports_is_read_at_the_step,
+    prints(
+        "[[i64:20, i64:20, i64:10, i64:10, i64:400], i64:1, [i64:5, i64:5], [i64:5, i64:5]]"
+    ),
+    "/test.gx" => STEP_IMPORTS,
+    "/test/m.gx" => "let mut x = 0;\nlet bump = |v: i64| x <- v\n",
+    "/test/m.gxi" => "val x: i64;\nval bump: fn(v: i64) -> _;\n"
+);

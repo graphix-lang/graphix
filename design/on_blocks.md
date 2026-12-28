@@ -125,6 +125,9 @@ shares the seq's rewrite:
   widget) and is called outside it, the same derefs stay live;
 - a function called by name is never sampled: the call resolves it where
   it stands, and what the callee reads is its own business;
+- a name a `use` in the text imports from outside is read as the path it
+  names (`use self::n; n` as `self::n`), in a seq's text too. A function
+  it imports stays where the call resolves it;
 - a write's target, a `&x` and a `&mut x` reach the variable itself;
 - `live(e)` reads `e` where it stands;
 - a nested `on` or `seq` block is its own: the outer block samples

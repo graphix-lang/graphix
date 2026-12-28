@@ -648,7 +648,11 @@ fn compile_statement_with(
         ExprKind::Module { value, .. } => !matches!(&**value, ModuleKind::Dynamic { .. }),
         _ => false,
     };
-    if declaration && let Some(attr) = e.dec.as_ref().and_then(|d| d.attrs.first()) {
+    // a `#` name is a lowering's, which no source can spell
+    if declaration
+        && let Some(attr) =
+            e.dec.as_ref().and_then(|d| d.attrs.iter().find(|a| !a.name.starts_with('#')))
+    {
         bailat!(
             e,
             "#[{}] on a declaration: an attribute decorates a computation",

@@ -843,6 +843,13 @@ impl Env {
         Ok(())
     }
 
+    /// Count the import of `key` at `scope` as one a lookup went through.
+    pub fn mark_import_used(&self, scope: &ModPath, key: &str) {
+        if let Some(e) = self.names.get(scope).and_then(|sn| sn.imports.get(key)) {
+            e.used.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// The imports this env holds that `before` does not and that no
     /// lookup went through, with their keys.
     pub fn unused_imports_since<'a>(

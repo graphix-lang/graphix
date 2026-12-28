@@ -9,9 +9,9 @@
 //! consumes one argument snapshot per entry.
 
 use super::{
-    ApplyExpr, Arg, ArgKind, BinOp, BindExpr, BindKind, ConnectKind, Decorations, Expr,
-    ExprId, ExprKind, LambdaBody, LambdaExpr, ModPath, ModuleKind, Pattern, SelectExpr,
-    SeqExpr, SeqKind, SeqTrigger, StructurePattern, TryWithExpr, WrittenAt,
+    ApplyExpr, Arg, ArgKind, Attr, BinOp, BindExpr, BindKind, ConnectKind, Decorations,
+    Expr, ExprId, ExprKind, LambdaBody, LambdaExpr, ModPath, ModuleKind, Pattern,
+    SelectExpr, SeqExpr, SeqKind, SeqTrigger, StructurePattern, TryWithExpr, WrittenAt,
 };
 use crate::{
     SourcePosition,
@@ -28,7 +28,7 @@ use netidx_core::path::Path;
 use netidx_value::Value;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
-use std::cell::RefCell;
+use std::{cell::RefCell, iter, slice};
 use triomphe::Arc;
 
 mod fresh;
@@ -401,7 +401,13 @@ fn trigger_aliases(seq: &Parts, env: &Env, scope: &ModPath) -> SmallVec<[ArcStr;
     let ExprKind::Ref { name } = &e.unparen().kind else { return out };
     let Ok(Some((_, b))) = env.lookup_bind(scope, name) else { return out };
     let (id, key) = (b.id, ref_key(name));
-    let stmts = seq.body.iter().chain(seq.abort).chain(seq.flush);
+    let res = rewrite::Resolve { env, scope };
+    let clauses = seq.abort.into_iter().chain(seq.flush).map(slice::from_ref);
+    let mut imports: LPooled<Vec<Expr>> = LPooled::take();
+    for c in iter::once(&seq.body[..]).chain(clauses) {
+        imports.extend(rewrite::imported_reads(c, res).drain(..));
+    }
+    let stmts = seq.body.iter().chain(seq.abort).chain(seq.flush).chain(imports.iter());
     for s in stmts {
         s.fold((), &mut |(), e| {
             if let ExprKind::Ref { name: n }
@@ -416,6 +422,26 @@ fn trigger_aliases(seq: &Parts, env: &Env, scope: &ModPath) -> SmallVec<[ArcStr;
         })
     }
     out
+}
+
+/// The attribute the lowering puts on a `use` whose names it reads by the
+/// paths they import, so the import counts as read; no source can spell it.
+pub const SEQ_READS: ArcStr = literal!("#seq-reads");
+
+/// Attach an internal compiler attribute to `e`, preserving any existing
+/// decorations.
+fn with_internal_attr(mut e: Expr, name: ArcStr) -> Expr {
+    let mut dec = e.dec.as_deref().cloned().unwrap_or_default();
+    if !dec.attrs.iter().any(|a| a.name == name) {
+        dec.attrs = dec
+            .attrs
+            .iter()
+            .cloned()
+            .chain([Attr { name, args: Arc::from_iter([]) }])
+            .collect();
+        e.dec = Some(Arc::new(dec));
+    }
+    e
 }
 
 /// The attribute the lowering puts on a run event's select

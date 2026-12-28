@@ -5,8 +5,8 @@ use super::{
     mentions_name, never, place_root, reads_name, r#ref, ref_key, refuse_in_seq,
     refuse_rec,
     rewrite::{
-        Names, Redirect, Resolve, Rewrite, fn_position_args, rewrite, rewrite_stmts,
-        walk_scoped_stmts,
+        Names, Redirect, Resolve, Rewrite, fn_position_args, imported_reads, rewrite,
+        rewrite_stmts, walk_scoped_stmts,
     },
     sample, simple_name, trigger_aliases, written_cell,
 };
@@ -98,23 +98,21 @@ pub(super) fn desugar_queued(seq: &Parts, env: &Env, scope: &ModPath) -> Result<
     let mut lent: LPooled<IndexMap<BindId, ModPath>> = LPooled::take();
     walk_scoped_stmts(body, &[], res, |w, e| match &e.kind {
         ExprKind::Apply(a) => fn_position_args(a, w, env, scope, &mut fn_args),
-        ExprKind::Connect { name, kind: ConnectKind::Direct, .. }
-            if !w.is_shadowed(name) =>
-        {
-            if let Ok(Some((_, b))) = env.lookup_bind(scope, name)
+        ExprKind::Connect { name, kind: ConnectKind::Direct, .. } => {
+            if let Some(name) = w.outside(name)
+                && let Ok(Some((_, b))) = env.lookup_bind(scope, &name)
                 && Some(b.id) != trigger_id
             {
                 live_ids.insert(b.id);
             }
         }
         ExprKind::ByRef(m, place) => {
-            if let Some(name) = place_root(place)
-                && !w.is_shadowed(name)
-                && let Ok(Some((_, b))) = env.lookup_bind(scope, name)
+            if let Some(name) = place_root(place).and_then(|n| w.outside(n))
+                && let Ok(Some((_, b))) = env.lookup_bind(scope, &name)
             {
                 // a lent trigger variable is the outer one, not the request
                 if let Mutability::Mut = m {
-                    lent.insert(b.id, name.clone());
+                    lent.insert(b.id, name);
                 }
                 if Some(b.id) != trigger_id {
                     live_ids.insert(b.id);
@@ -124,7 +122,8 @@ pub(super) fn desugar_queued(seq: &Parts, env: &Env, scope: &ModPath) -> Result<
         _ => (),
     });
     let mut captures: LPooled<IndexMap<ArcStr, (Expr, ArcStr, BindId)>> = LPooled::take();
-    for stmt in body.iter() {
+    let imports = imported_reads(body, res);
+    for stmt in body.iter().chain(imports.iter()) {
         captured(stmt, true, &mut |e| {
             let (name, at_pos) = match &e.kind {
                 ExprKind::Ref { name } => (name, e.pos),

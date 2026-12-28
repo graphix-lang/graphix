@@ -1,14 +1,15 @@
 use super::{
-    block, callee_ref, direct_lambda, entry_fire, entry_snapshot, guard, inline_lambda,
-    is_function, let_bind, note_lowered, pat_bind, r#ref, ref_key, select,
+    SEQ_READS, block, callee_ref, direct_lambda, entry_fire, entry_snapshot, guard,
+    inline_lambda, is_function, let_bind, note_lowered, pat_bind, r#ref, ref_key, select,
+    with_internal_attr,
 };
 use crate::{
     SourcePosition,
     env::Env,
     expr::{
-        ApplyExpr, Arg, ArgKind, BinOp, CatchExpr, Expr, ExprId, ExprKind, LambdaBody,
-        LambdaExpr, ModPath, ModuleKind, SelectExpr, SeqExpr, SeqKind, SeqTrigger,
-        StructurePattern, TraitExpr, TraitMethod, TryWithExpr,
+        ApplyExpr, Arg, ArgKind, BinOp, CatchExpr, ConnectKind, Expr, ExprId, ExprKind,
+        LambdaBody, LambdaExpr, ModPath, ModuleKind, SelectExpr, SeqExpr, SeqKind,
+        SeqTrigger, StructurePattern, TraitExpr, TraitMethod, TryWithExpr, UseItem,
     },
     stack::ensure_sufficient,
     typ::Type,
@@ -19,6 +20,7 @@ use compact_str::{CompactString, format_compact};
 use netidx_core::path::Path;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
+use std::ops::Range;
 use triomphe::Arc;
 
 /// What a step's entry snapshot ([`Redirect::Entry`]) stands over: dropping
@@ -100,6 +102,26 @@ impl Redirect {
 }
 
 pub(super) type Names = AHashMap<ArcStr, Redirect>;
+
+/// The entries of `map` for the path `from` and the paths through it,
+/// keyed as they read where `from` is imported as `to`, or globbed.
+fn respelled(
+    map: &Names,
+    from: &ModPath,
+    to: Option<&str>,
+) -> SmallVec<[(ArcStr, Redirect); 2]> {
+    map.iter()
+        .filter_map(|(k, r)| {
+            let mut rest = Path::parts(k);
+            if !Path::parts(&from.0).all(|p| rest.next() == Some(p)) {
+                return None;
+            }
+            let name = ModPath::from(to.into_iter().chain(rest));
+            Path::parts(&name.0).next()?;
+            Some((ArcStr::from(ref_key(&name)), r.clone()))
+        })
+        .collect()
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Rewrite<'a> {
@@ -267,6 +289,127 @@ impl<'a> LocalScope<'a> {
         self.res.glob_binds(&expanded, key)
     }
 
+    /// What the path `p`, written where this scope stands, names from
+    /// outside the walked text: `p` with the module aliases its `use`s
+    /// give followed; `None` where it leads into a local module or trait.
+    fn outer_path(&self, p: &ModPath) -> Option<ModPath> {
+        let mut path = p.clone();
+        let mut followed: SmallVec<[usize; 2]> = SmallVec::new();
+        while Path::levels(&path.0) > 1 {
+            let first = Path::parts(&path.0).next()?;
+            if self.declared(first) {
+                return None;
+            }
+            // each alias once: `use a::a` names no path through itself
+            let alias = self.uses.iter().enumerate().rev().find(|(i, (n, target))| {
+                *n == first
+                    && !followed.contains(i)
+                    && target.0 != path.0
+                    && (self.module_at(target)
+                        || Path::parts(&target.0)
+                            .next()
+                            .is_some_and(|s| self.declared(s)))
+            });
+            let Some((i, (_, target))) = alias else { break };
+            followed.push(i);
+            let next =
+                ModPath::from(Path::parts(&target.0).chain(Path::parts(&path.0).skip(1)));
+            path = next;
+        }
+        Some(path)
+    }
+
+    /// Whether the walked text declares the module or trait `name`.
+    fn declared(&self, name: &str) -> bool {
+        self.mods.iter().any(|(n, _)| *n == name)
+            || self.traits.iter().any(|(n, _)| *n == name)
+    }
+
+    fn module_at(&self, p: &ModPath) -> bool {
+        matches!(self.res.env.canonical_modpath(self.res.scope, p), Ok(Some(_)))
+    }
+
+    fn value_at(&self, p: &ModPath) -> bool {
+        matches!(self.res.env.lookup_bind(self.res.scope, p), Ok(Some(_)))
+    }
+
+    // XCR claude for claude: [bug/medium] A `use` inside a lambda
+    // drops its name from the redirects as if it were a new local
+    // binding, but it names a binding made outside the block. So
+    // `on ev { let f = |z| { use self::n; let q = 0; n + z + q };
+    // f(0) }` reads `n` live and gives a new value each time `n`
+    // moves, off the block's clock, where the plain `n` and the
+    // path `self::n` are sampled at the event; `use self::n as k`
+    // and `use self::*` do the same, and a `seq` step's lambda
+    // reads it live too. design/on_blocks.md says every outer
+    // binding the block's text reads is taken at the event.
+    // Redirect a name imported from outside the block to a sample
+    // of the path it names. A `use` in a lambda cannot be refused
+    // outright as one at the block's own level is: that refusal
+    // tells the author to write it inside a lambda, and an import
+    // of a function, a type or a module there is fine. probe:
+    // design/review-2026-12-26/repro/x-scoping-on-lambda-import-live.gx
+    // (x-scoping-07)
+    // 2026-12-28 claude: a name a use in an on/seq/seqq text imports from
+    // outside now reads as the path it names (LocalScope::import,
+    // imported_reads; respelled entries), so it is sampled or captured like
+    // that path, and a &mut lend through it counts; a function stays where the
+    // call resolves it. The lowering marks such a use #seq-reads so it is not
+    // reported unused. Tests:
+    // lang::on_blocks::{a_name_a_lambda_imports_is_taken_at_the_event,
+    // an_import_a_block_samples_is_used},
+    // lang::seq::a_name_a_step_lambda_imports_is_read_at_the_step (the values
+    // fail without the lowering change, the warning one without mark_read).
+    /// Point `map` at what the `use` items `names` bring in: a name, or a
+    /// path through one, imported from outside reads as the path it names
+    /// does. Returns the names that took an entry of their path's.
+    fn import(
+        &mut self,
+        names: impl Iterator<Item = &'a UseItem> + Clone,
+        map: &mut Names,
+    ) -> SmallVec<[&'a str; 2]> {
+        for u in names.clone() {
+            if !u.is_glob()
+                && let Some(n) = u.bound_name()
+            {
+                self.uses.push((n, &u.path));
+            }
+        }
+        // globs first: a name imported by itself shadows a glob's
+        for u in names.clone().filter(|u| u.is_glob()) {
+            let parts: SmallVec<[&str; 4]> = Path::parts(&u.path.0).collect();
+            if let Some((_, prefix)) = parts.split_last() {
+                let found = self.outer_path(&u.path).and_then(|p| {
+                    let prefix = ModPath::from(Path::parts(Path::dirname(&p.0)?));
+                    Some(respelled(map, &prefix, None))
+                });
+                map.retain(|k, _| !self.glob_binds(prefix, k));
+                map.extend(found.into_iter().flatten());
+            }
+        }
+        let mut redirected = SmallVec::new();
+        for u in names.filter(|u| !u.is_glob()) {
+            let Some(n) = u.bound_name() else { continue };
+            match self.outer_path(&u.path) {
+                None => map.retain(|k, _| !Self::key_matches(k, n)),
+                Some(p) => {
+                    let value = self.value_at(&p);
+                    let module = self.module_at(&p);
+                    let found = respelled(map, &p, Some(n));
+                    map.retain(|k, _| match k.starts_with('/') {
+                        false => !(value && k == n),
+                        true => !(module && Self::key_matches(k, n)),
+                    });
+                    if !found.is_empty() {
+                        redirected.push(n);
+                    }
+                    map.extend(found);
+                }
+            }
+        }
+        redirected
+    }
+
     /// Drop from `map` the names statement `e` binds for the statements
     /// after it: a `let`'s, a `mod`'s, and a `use`'s (a glob drops only
     /// what its module binds). A `let` of one name to a lambda literal
@@ -289,36 +432,7 @@ impl<'a> LocalScope<'a> {
                 self.traits.push((t.name.as_str(), t));
                 map.retain(|k, _| !Self::key_matches(k, &t.name.name));
             }
-            ExprKind::Use { names, .. } => {
-                for u in names.iter() {
-                    if u.is_glob() {
-                        let parts: SmallVec<[&str; 4]> = Path::parts(&u.path.0).collect();
-                        if let Some((_, prefix)) = parts.split_last() {
-                            map.retain(|k, _| !self.glob_binds(prefix, k));
-                        }
-                    } else if let Some(n) = u.bound_name() {
-                        // CR claude for claude: [bug/medium] A `use` inside a lambda
-                        // drops its name from the redirects as if it were a new local
-                        // binding, but it names a binding made outside the block. So
-                        // `on ev { let f = |z| { use self::n; let q = 0; n + z + q };
-                        // f(0) }` reads `n` live and gives a new value each time `n`
-                        // moves, off the block's clock, where the plain `n` and the
-                        // path `self::n` are sampled at the event; `use self::n as k`
-                        // and `use self::*` do the same, and a `seq` step's lambda
-                        // reads it live too. design/on_blocks.md says every outer
-                        // binding the block's text reads is taken at the event.
-                        // Redirect a name imported from outside the block to a sample
-                        // of the path it names. A `use` in a lambda cannot be refused
-                        // outright as one at the block's own level is: that refusal
-                        // tells the author to write it inside a lambda, and an import
-                        // of a function, a type or a module there is fine. probe:
-                        // design/review-2026-12-26/repro/x-scoping-on-lambda-import-live.gx
-                        // (x-scoping-07)
-                        self.uses.push((n, &u.path));
-                        map.retain(|k, _| !Self::key_matches(k, n));
-                    }
-                }
-            }
+            ExprKind::Use { names, .. } => drop(self.import(names.iter(), map)),
             _ => (),
         }
     }
@@ -333,15 +447,18 @@ impl Rewrite<'_> {
     }
 }
 
+/// The bindings of one name in scope, innermost last: the globs in force
+/// when it was made, which it shadows, and the path a `use` imports it from
+/// (`None` for a binding of the walked text's own).
+type Binders<'a> = SmallVec<[(usize, Option<&'a ModPath>); 1]>;
+
 /// Scope-aware AST walker tracking local value bindings, module/trait
 /// declarations, and `use` imports so callers inspecting free references or
 /// writes never mistake shadowed local names for outer bindings.
 struct ScopeWalk<'a, F> {
     local: LocalScope<'a>,
-    val_shadow: LPooled<AHashMap<CompactString, usize>>,
+    val_shadow: LPooled<AHashMap<CompactString, Binders<'a>>>,
     val_stack: LPooled<Vec<CompactString>>,
-    mod_shadow: LPooled<AHashMap<CompactString, usize>>,
-    mod_stack: LPooled<Vec<CompactString>>,
     glob_stack: LPooled<Vec<SmallVec<[&'a str; 4]>>>,
     visit: F,
 }
@@ -355,8 +472,6 @@ where
             local: LocalScope::new(res),
             val_shadow: LPooled::take(),
             val_stack: LPooled::take(),
-            mod_shadow: LPooled::take(),
-            mod_stack: LPooled::take(),
             glob_stack: LPooled::take(),
             visit,
         };
@@ -367,15 +482,14 @@ where
     }
 
     fn bind_val(&mut self, n: &str) {
-        let k: CompactString = n.into();
-        *self.val_shadow.entry(k.clone()).or_insert(0) += 1;
-        self.val_stack.push(k);
+        self.bind_from(n, None)
     }
 
-    fn bind_mod(&mut self, n: &str) {
+    fn bind_from(&mut self, n: &str, import: Option<&'a ModPath>) {
         let k: CompactString = n.into();
-        *self.mod_shadow.entry(k.clone()).or_insert(0) += 1;
-        self.mod_stack.push(k);
+        let globs = self.glob_stack.len();
+        self.val_shadow.entry(k.clone()).or_default().push((globs, import));
+        self.val_stack.push(k);
     }
 
     fn bind_pat(&mut self, p: &StructurePattern) {
@@ -383,19 +497,13 @@ where
     }
 
     fn scoped(&mut self, f: impl FnOnce(&mut Self)) {
-        let (vl, ml, gl) =
-            (self.val_stack.len(), self.mod_stack.len(), self.glob_stack.len());
+        let (vl, gl) = (self.val_stack.len(), self.glob_stack.len());
         let (lm, lt, lu) =
             (self.local.mods.len(), self.local.traits.len(), self.local.uses.len());
         f(self);
         for k in self.val_stack.drain(vl..) {
-            if let Some(c) = self.val_shadow.get_mut(&k) {
-                *c -= 1;
-            }
-        }
-        for k in self.mod_stack.drain(ml..) {
-            if let Some(c) = self.mod_shadow.get_mut(&k) {
-                *c -= 1;
+            if let Some(b) = self.val_shadow.get_mut(&k) {
+                b.pop();
             }
         }
         self.glob_stack.truncate(gl);
@@ -406,29 +514,29 @@ where
 
     fn walk_stmts(&mut self, stmts: &'a [Expr]) {
         self.scoped(|w| {
-            // `mod`, `trait`, and `use` apply block-wide.
+            // `mod`, `trait`, and `use` apply block-wide, globs first: a
+            // name imported by itself shadows one of its block's.
+            for s in stmts {
+                if let ExprKind::Use { names, .. } = &s.kind {
+                    for u in names.iter().filter(|u| u.is_glob()) {
+                        let parts: SmallVec<[&str; 4]> = Path::parts(&u.path.0).collect();
+                        if let Some((_, prefix)) = parts.split_last() {
+                            w.glob_stack.push(prefix.iter().copied().collect());
+                        }
+                    }
+                }
+            }
             for s in stmts {
                 match &s.kind {
                     ExprKind::Module { name, value } => {
-                        w.local.mods.push((name.as_str(), value));
-                        w.bind_mod(name.as_str());
+                        w.local.mods.push((name.as_str(), value))
                     }
-                    ExprKind::Trait(t) => {
-                        w.local.traits.push((t.name.as_str(), t));
-                        w.bind_mod(t.name.as_str());
-                    }
+                    ExprKind::Trait(t) => w.local.traits.push((t.name.as_str(), t)),
                     ExprKind::Use { names, .. } => {
-                        for u in names.iter() {
-                            if u.is_glob() {
-                                let parts: SmallVec<[&str; 4]> =
-                                    Path::parts(&u.path.0).collect();
-                                if let Some((_, prefix)) = parts.split_last() {
-                                    w.glob_stack.push(prefix.iter().copied().collect());
-                                }
-                            } else if let Some(n) = u.bound_name() {
+                        for u in names.iter().filter(|u| !u.is_glob()) {
+                            if let Some(n) = u.bound_name() {
                                 w.local.uses.push((n, &u.path));
-                                w.bind_val(n);
-                                w.bind_mod(n);
+                                w.bind_from(n, Some(&u.path));
                             }
                         }
                     }
@@ -457,7 +565,6 @@ where
                 let view = ScopeWalkView {
                     local: &self.local,
                     val_shadow: &self.val_shadow,
-                    mod_shadow: &self.mod_shadow,
                     glob_stack: &self.glob_stack,
                 };
                 (self.visit)(&view, e);
@@ -536,7 +643,7 @@ where
                 }
                 ExprKind::Trait(t) => {
                     self.scoped(|w| {
-                        w.bind_mod(t.name.as_str());
+                        w.local.traits.push((t.name.as_str(), t));
                         for m in t.methods.iter() {
                             w.bind_val(m.name.as_str());
                         }
@@ -560,31 +667,88 @@ where
 
 pub(super) struct ScopeWalkView<'v, 'a> {
     local: &'v LocalScope<'a>,
-    val_shadow: &'v AHashMap<CompactString, usize>,
-    mod_shadow: &'v AHashMap<CompactString, usize>,
+    val_shadow: &'v AHashMap<CompactString, Binders<'a>>,
     glob_stack: &'v [SmallVec<[&'a str; 4]>],
 }
 
 impl ScopeWalkView<'_, '_> {
-    pub(super) fn is_shadowed(&self, p: &ModPath) -> bool {
+    /// Whether the value path `p` names here what it names outside the text.
+    fn is_free(&self, p: &ModPath) -> bool {
+        self.outside(p).is_some_and(|q| q == *p)
+    }
+
+    /// What the value path `p` names here, spelled from outside the walked
+    /// text: `None` where a binding the text makes hides it.
+    pub(super) fn outside(&self, p: &ModPath) -> Option<ModPath> {
+        let local = self.local;
+        let globbed = |globs: Range<usize>, key: &str| {
+            self.glob_stack[globs].iter().rev().find(|pre| local.glob_binds(pre, key))
+        };
+        let through = |pre: &[&str]| {
+            local.outer_path(&ModPath::from(pre.iter().copied().chain(Path::parts(&p.0))))
+        };
         let mut parts = Path::parts(&p.0);
-        let Some(first) = parts.next() else { return false };
+        let first = parts.next()?;
         if parts.next().is_none() {
-            self.val_shadow.get(first).is_some_and(|c| *c > 0)
-                || self
-                    .glob_stack
-                    .iter()
-                    .any(|prefix| self.local.glob_binds(prefix, first))
-        } else if matches!(first, "self" | "super" | "package") {
-            false
+            let mut upto = self.glob_stack.len();
+            for (globs, import) in self.val_shadow.get(first).into_iter().flatten().rev()
+            {
+                if let Some(pre) = globbed(*globs..upto, first) {
+                    return through(pre);
+                }
+                upto = *globs;
+                let path = local.outer_path((*import)?)?;
+                // an import of a module alone brings no value
+                if local.value_at(&path) {
+                    return Some(path);
+                }
+            }
+            match globbed(0..upto, first) {
+                Some(pre) => through(pre),
+                None => Some(p.clone()),
+            }
+        } else if matches!(first, "self" | "super" | "package")
+            || local.uses.iter().any(|(n, _)| *n == first)
+        {
+            local.outer_path(p)
         } else {
-            self.mod_shadow.get(first).is_some_and(|c| *c > 0)
-                || self
-                    .glob_stack
-                    .iter()
-                    .any(|prefix| self.local.glob_binds(prefix, p.0.as_ref()))
+            match globbed(0..self.glob_stack.len(), p.0.as_ref()) {
+                Some(pre) => through(pre),
+                None => local.outer_path(p),
+            }
         }
     }
+}
+
+/// Each read in `stmts` of a variable a `use` there imports from outside,
+/// spelled as the path it names, for the seq to take as it takes that
+/// path. A function stays where the call resolves it.
+pub(super) fn imported_reads(stmts: &[Expr], res: Resolve<'_>) -> LPooled<Vec<Expr>> {
+    let mut reads: LPooled<Vec<Expr>> = LPooled::take();
+    let imports = |e: &Expr| {
+        e.fold(false, &mut |found, e| found || matches!(e.kind, ExprKind::Use { .. }))
+    };
+    if !stmts.iter().any(imports) {
+        return reads;
+    }
+    walk_scoped_stmts(stmts, &[], res, |w, e| {
+        let (name, pos) = match &e.kind {
+            ExprKind::Ref { name } => (name, e.pos),
+            ExprKind::Connect { name, at, kind: ConnectKind::Deref, .. } => {
+                (name, at.get().unwrap_or(e.pos))
+            }
+            _ => return,
+        };
+        let Some(path) = w.outside(name).filter(|p| p != name) else { return };
+        if let Ok(Some((_, b))) = res.env.lookup_bind(res.scope, &path)
+            && (b.mutable || !is_function(res.env, b))
+        {
+            let mut read = e.with_kind(ExprKind::Ref { name: path });
+            read.pos = pos;
+            reads.push(read);
+        }
+    });
+    reads
 }
 
 pub(super) fn walk_scoped_stmts<'a>(
@@ -614,7 +778,7 @@ pub(super) fn fn_names(
         if let ExprKind::Apply(a) = &e.kind {
             for (_, arg) in a.args.iter() {
                 if let ExprKind::Ref { name } = &arg.unparen().kind
-                    && !w.is_shadowed(name)
+                    && w.is_free(name)
                 {
                     args.entry(ArcStr::from(ref_key(name)))
                         .or_insert_with(|| name.clone());
@@ -647,7 +811,7 @@ pub(super) fn fn_position_args(
     out: &mut AHashSet<ArcStr>,
 ) {
     if let ExprKind::Ref { name } = &a.function.unparen().kind
-        && !w.is_shadowed(name)
+        && w.is_free(name)
         && let Ok(Some((_, b))) = env.lookup_bind(scope, name)
         && let Some(Type::Fn(ref ft)) = b.typ.deref_cloned()
     {
@@ -658,7 +822,7 @@ pub(super) fn fn_position_args(
                 None => positional.next(),
             };
             if let ExprKind::Ref { name } = &arg.unparen().kind
-                && !w.is_shadowed(name)
+                && w.is_free(name)
                 && formal
                     .is_some_and(|f| f.typ.with_deref(|t| matches!(t, Some(Type::Fn(_)))))
             {
@@ -892,39 +1056,24 @@ pub(super) fn rewrite_stmts(
 ) -> Arc<[Expr]> {
     let mut inner = scope(map);
     let mut local = LocalScope::new(res);
-    // `mod`, `trait`, and `use` apply block-wide (`mod`/`trait` first, then
-    // non-glob `use` aliases, then glob `use` so aliases expand cleanly).
+    // `mod`, `trait`, and `use` apply block-wide, `mod` and `trait` first
     for x in stmts {
         if matches!(x.kind, ExprKind::Module { .. } | ExprKind::Trait(_)) {
             local.shadow(x, &mut inner);
         }
     }
-    for x in stmts {
-        if let ExprKind::Use { names, .. } = &x.kind {
-            for u in names.iter() {
-                if !u.is_glob()
-                    && let Some(n) = u.bound_name()
-                {
-                    local.uses.push((n, &u.path));
-                    inner.retain(|k, _| !LocalScope::key_matches(k, n));
-                }
-            }
-        }
-    }
-    for x in stmts {
-        if let ExprKind::Use { names, .. } = &x.kind {
-            for u in names.iter() {
-                if u.is_glob() {
-                    let parts: SmallVec<[&str; 4]> = Path::parts(&u.path.0).collect();
-                    if let Some((_, prefix)) = parts.split_last() {
-                        inner.retain(|k, _| !local.glob_binds(prefix, k));
-                    }
-                }
-            }
-        }
-    }
+    let uses = stmts.iter().filter_map(|x| match &x.kind {
+        ExprKind::Use { names, .. } => Some(names.iter()),
+        _ => None,
+    });
+    let redirected = local.import(uses.flatten(), &mut inner);
+    let reads = |u: &UseItem| u.bound_name().is_some_and(|n| redirected.contains(&n));
     Arc::from_iter(stmts.iter().map(|x| {
-        if matches!(
+        if let ExprKind::Use { names, .. } = &x.kind
+            && names.iter().any(reads)
+        {
+            with_internal_attr(x.clone(), SEQ_READS)
+        } else if matches!(
             x.kind,
             ExprKind::Module { .. } | ExprKind::Trait(_) | ExprKind::Use { .. }
         ) {

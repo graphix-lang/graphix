@@ -7,7 +7,8 @@ use super::{
     pat_lit, reads_name, r#ref, ref_key, refuse_in_seq, refuse_rec,
     rewrite::{
         EntryBase, Issue, LocalScope, Names, Redirect, Resolve, Rewrite, fn_names,
-        issue_expr, redirect, rewrite, rewrite_target, rewrite_with, scope,
+        imported_reads, issue_expr, redirect, rewrite, rewrite_target, rewrite_with,
+        scope,
     },
     sample, select, simple_name, strip_live, written_cell,
 };
@@ -142,7 +143,7 @@ fn trigger_snapshot(
             let inner = e.unparen();
             if let ExprKind::Ref { name } = &inner.kind
                 && let n = ArcStr::from(ref_key(name))
-                && (reads(&n) || aliases.iter().any(|a| reads(a)))
+                && (reads(&n) || !aliases.is_empty())
             {
                 let c = written_cell(&format_compact!("{IMMUT_TRIGGER}{id}"), &n);
                 decls.push(let_mut_bind(inner.pos, &c, None, never(inner.pos)));
@@ -620,16 +621,19 @@ impl<'a> Machine<'a> {
                 vars.insert(ArcStr::from(key), (read, base));
             }
         };
-        captured(e, false, &mut |r| {
-            let (name, pos) = match &r.kind {
-                ExprKind::Ref { name } => (name, r.pos),
-                ExprKind::Connect { name, at, kind: ConnectKind::Deref, .. } => {
-                    (name, at.get().unwrap_or(r.pos))
-                }
-                _ => return,
-            };
-            read(name, r, pos)
-        });
+        let imports = imported_reads(std::slice::from_ref(e), self.res());
+        for x in std::iter::once(e).chain(imports.iter()) {
+            captured(x, false, &mut |r| {
+                let (name, pos) = match &r.kind {
+                    ExprKind::Ref { name } => (name, r.pos),
+                    ExprKind::Connect { name, at, kind: ConnectKind::Deref, .. } => {
+                        (name, at.get().unwrap_or(r.pos))
+                    }
+                    _ => return,
+                };
+                read(name, r, pos)
+            });
+        }
         for w in sink {
             if let Write::Connect { name, at, kind: ConnectKind::Deref } = w {
                 read(name, e, at.get().unwrap_or(e.pos))

@@ -3,7 +3,7 @@ use crate::{
     env::{Env, Glob, ImportEntry, Redeclared, UseAnchor, WaitingGlob, WaitingUse},
     expr::{
         At, CatchRole, Expr, ExprKind, ModPath, ModuleKind, Name, Origin, SeqKind,
-        UseItem,
+        UseItem, seq::SEQ_READS,
     },
     ide::ModuleRefSite,
     node::Nop,
@@ -350,7 +350,10 @@ impl<'a> WaitingUses<'a> {
                     env, pending, e.pos, &e.ori, scope, replace, *reexport, names,
                 );
                 match installed {
-                    Ok(()) => drop(self.waiting.remove(i)),
+                    Ok(()) => {
+                        mark_read(env, scope, e);
+                        self.waiting.remove(i);
+                    }
                     Err(err) if err.downcast_ref::<Redeclared>().is_some() => {
                         return Err(err).at(e);
                     }
@@ -606,6 +609,18 @@ fn resolve_use_item(
     Ok(UseInstall::Import { key: key.into(), entry })
 }
 
+/// The imports of a `use` a lowering reads by the paths they name, which no
+/// lookup goes through.
+fn mark_read(env: &Env, scope: &ModPath, stmt: &Expr) {
+    let ExprKind::Use { names, .. } = &stmt.kind else { return };
+    let dec = stmt.dec.as_ref();
+    if dec.is_some_and(|d| d.attrs.iter().any(|a| a.name == SEQ_READS)) {
+        for n in names.iter().filter_map(|u| u.bound_name()) {
+            env.mark_import_used(scope, n)
+        }
+    }
+}
+
 /// Compile the items of a `use` statement, or of a signature's `use`,
 /// into the namespace table at `scope`. Every item's prefix resolves
 /// against the scope as it stood before the statement: an item never
@@ -686,6 +701,7 @@ pub(crate) fn compile_use(
         items,
     )
     .at(&spec)?;
+    mark_read(&ctx.env, &scope.lexical, &spec);
     crate::recheck_pending_typedefs(ctx, crate::Completed::Use)?;
     Ok(Nop::new(Type::Bottom))
 }
