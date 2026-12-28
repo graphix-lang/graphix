@@ -377,6 +377,9 @@ pub(crate) struct TrackedFires {
     /// it bound captures them, a reference took one as its target). It
     /// reads them live, and is delivered none of their owed fires.
     learned: Vec<IntSet<BindId>>,
+    /// Per arm: what it has stopped reading since it woke. A fire of one
+    /// is not the arm's, though its refs name it again once it sleeps.
+    passed: Vec<IntSet<BindId>>,
     /// The `VarAliases::read_at` generation this tracker's keys were last
     /// canonicalized against (`u64::MAX` before the first sync).
     aliases_read_at: u64,
@@ -593,7 +596,7 @@ impl TrackedFires {
                 rebuilt_all = true;
             }
         }
-        for set in self.learned.iter_mut() {
+        for set in self.learned.iter_mut().chain(self.passed.iter_mut()) {
             remap_set(set);
         }
         remap_set(&mut self.carried);
@@ -669,6 +672,7 @@ impl TrackedFires {
             ran: ArmMask::new(n),
             clock: vec![ArmClock::Asleep(cycle); n],
             learned: (0..n).map(|_| IntSet::default()).collect(),
+            passed: (0..n).map(|_| IntSet::default()).collect(),
             aliases_read_at: u64::MAX,
         };
         for i in 0..n {
@@ -766,14 +770,38 @@ impl TrackedFires {
         self.fired_at.insert(id, cycle);
     }
 
+    /// What consumer `i` reads, or read until it slept.
+    pub(crate) fn with_reads(&self, i: usize, mut f: impl FnMut(BindId)) {
+        let read = self.per_arm[i].iter().chain(self.learned[i].iter());
+        read.filter(|id| !self.passed[i].contains(id)).for_each(|id| f(*id))
+    }
+
+    /// Whether consumer `i`, which ran this cycle, reads `id`.
+    fn reads(&self, i: usize, id: &BindId) -> bool {
+        (self.per_arm[i].contains(id) || self.learned[i].contains(id))
+            && !self.passed[i].contains(id)
+    }
+
     /// The consumers that read `id` as they ran in `cycle`.
     fn read_in(&self, cycle: u64, id: &BindId) -> SmallVec<[usize; 4]> {
         (0..self.clock.len())
-            .filter(|&i| {
-                self.clock[i].ran_in(cycle)
-                    && (self.per_arm[i].contains(id) || self.learned[i].contains(id))
-            })
+            .filter(|&i| self.clock[i].ran_in(cycle) && self.reads(i, id))
             .collect()
+    }
+
+    /// The node holding the arms slept, without a deselect: collect again
+    /// what an arm that had stopped reading some of its inputs reads.
+    pub(crate) fn recollect(
+        &mut self,
+        ctx: &ExecCtx<'_>,
+        fill: impl Fn(usize, &mut Refs),
+    ) {
+        for i in 0..self.passed.len() {
+            if !self.passed[i].is_empty() {
+                self.deselect(ctx, i, true, |r| fill(i, r));
+                self.passed[i].clear()
+            }
+        }
     }
 
     /// Arm `i` is deselected: it falls asleep this cycle, and its refs
@@ -814,6 +842,7 @@ impl TrackedFires {
             };
             if owed
                 && !self.learned[i].contains(id)
+                && !self.passed[i].contains(id)
                 && let Some(woke) = woke
                 && ctx
                     .rt
@@ -944,13 +973,15 @@ impl TrackedFires {
             carried,
             step_select,
             learned,
+            passed,
             ..
         } = self;
-        let learned = &mut learned[i];
-        learned.retain(|id| inputs.contains(id));
+        let (learned, passed) = (&mut learned[i], &mut passed[i]);
+        passed.extend(learned.extract_if(|id| !inputs.contains(id)));
         per_arm[i].retain(|id| {
             let read = inputs.contains(id);
             if !read {
+                passed.insert(*id);
                 Self::unread(
                     all,
                     pending,
@@ -965,6 +996,7 @@ impl TrackedFires {
             read
         });
         for id in inputs.drain() {
+            self.passed[i].remove(&id);
             if !self.per_arm[i].contains(&id)
                 && self.learned[i].insert(id)
                 && fires(ctx, &id)
@@ -1019,6 +1051,12 @@ impl TrackedFires {
         let cycle = ctx.rt.cycle();
         let carry_vars: Option<Scratch> =
             carried.map(|c| c.iter().map(|id| ctx.rt.var(*id)).collect());
+        let mut seen: Scratch = LPooled::take();
+        for i in evaluated {
+            self.with_reads(*i, |id| {
+                seen.insert(id);
+            })
+        }
         let Self {
             all,
             pending,
@@ -1027,11 +1065,9 @@ impl TrackedFires {
             awaited,
             awaited_values,
             carried: carried_bits,
-            per_arm,
-            learned,
             ..
         } = self;
-        // CR claude for claude: [bug/medium] A seq step that names `ev` in plain text
+        // XCR claude for claude: [bug/medium] A seq step that names `ev` in plain text
         // reads it once, through its entry snapshot, but `ev` is in the step's
         // `per_arm` set, so every fire of it while the step is under way counts as seen
         // and is owed to no later step. In `seq t { let a = slow(ev); let b =
@@ -1043,10 +1079,16 @@ impl TrackedFires {
         // snapshot should not count as seen once the entry sample is taken. probe:
         // design/review-2026-12-26/repro/x-engine-seq-errors-await-loses-event-named-by-earlier-step.gx
         // (x-engine-seq-errors-03)
-        let seen: Scratch = evaluated
-            .iter()
-            .flat_map(|i| per_arm[*i].iter().chain(learned[*i].iter()).copied())
-            .collect();
+        // 2026-12-28 claude: Fixed. The let of the tuple a snapshot samples (a step's entry snapshot, a
+        // call's arguments) leaves its reads out of a tracker's walk from the cycle after the sample on
+        // (Bind::sampled), and a seq inside the step, written there or in a function it calls, does so
+        // for the steps its run has passed (SeqMachine::refs); a consumer's inputs that go this way are
+        // neither seen nor spent (TrackedFires::passed). Tests:
+        // lang::seq_await::{an_event_after_a_step_read_its_name_is_the_awaits,
+        // an_event_is_the_awaits_in_the_run_after_a_stopped_one,
+        // an_event_after_a_step_read_its_name_reaches_live} fail without it;
+        // an_event_a_step_reads_live_is_not_the_awaits holds the other side. Left: a seqq in the step
+        // (fix27-c-02), and an event named only by the with steps of a try in a nested seq.
         for id in all.keys.iter() {
             let carry = carry_vars.as_ref().is_some_and(|c| c.contains(id));
             if !(carry || !seen.contains(id)) {
@@ -1283,6 +1325,9 @@ impl TrackedFires {
             for id in taken.iter() {
                 self.spend(ctx.rt.cycle(), i, id);
             }
+        }
+        if let ArmClock::Asleep(_) = self.clock[i] {
+            self.passed[i].clear()
         }
         self.clock[i].ran(ctx.rt.cycle());
         changed

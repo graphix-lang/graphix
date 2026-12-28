@@ -188,10 +188,15 @@ const PC: &str = "#seqpc";
 /// request's snapshot of `v`, or `v` itself where a step writes it.
 const CAPTURE: &str = "#seqqcap";
 
-/// Whether `name` is the tuple a step's entry snapshot samples
-/// ([`ENTRY_INPUT`]).
-pub fn is_entry_input(name: &str) -> bool {
-    numbered(name, ENTRY_INPUT, &[2])
+/// The prefix of the tuple a call a step issues takes its arguments
+/// from, `let #seqargs<id> = (pc, ..)`.
+const ISSUE_INPUT: &str = "#seqargs";
+
+/// Whether `name` is the tuple a step's entry snapshot
+/// ([`ENTRY_INPUT`]) or a call it issues ([`ISSUE_INPUT`]) samples
+/// ([`entry_snapshot`]).
+pub fn is_sampled_input(name: &str) -> bool {
+    numbered(name, ENTRY_INPUT, &[2]) || numbered(name, ISSUE_INPUT, &[1])
 }
 
 /// Whether `name` is a step's entry clock (`#seqpc<id>`) or one of its entry

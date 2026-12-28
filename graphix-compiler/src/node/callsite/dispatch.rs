@@ -522,9 +522,7 @@ impl CallSite {
         // re-reaching this depth binds a fresh activation. A static callee
         // that has never been dispatched is not slept, matching an imaged
         // callee that decodes fresh on first dispatch.
-        if crate::node::in_deselected_arm() {
-            self.callee_refs.take();
-        }
+        self.callee_refs.take();
         if crate::node::in_deselected_arm()
             && (self.is_recursive_edge() || self.is_runtime_recursive())
             && !matches!(
@@ -960,6 +958,7 @@ impl CallSite {
             self.absent = None;
             self.set_callee(Callee::DynamicUnbound);
         } else if let Some(f) = self.callee.apply_mut() {
+            f.sleep(ctx);
             let absent = self.absent.get_or_insert_with(|| {
                 Box::new(Absent {
                     // a call a seq step issues is the step's: as built
@@ -979,7 +978,6 @@ impl CallSite {
                 absent.unborn = Some(Unborn { view: View::Birth, frame: true });
             }
             absent.observe(ctx, set, instance_boundary(&*f));
-            f.sleep(ctx);
             self.slept.set();
         }
         for id in set.drain(..) {

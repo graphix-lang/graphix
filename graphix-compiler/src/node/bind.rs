@@ -5,6 +5,7 @@ use super::{
     lambda::{DefKind, DefOrigin, LambdaDef},
     pattern::{Holder, StructPatternNode},
     read_var_by, solving,
+    wake::external_refs,
 };
 use crate::{
     BindId, BuiltinBindInfo, CFlag, CompileCtx, ExecCtx, LambdaId, Node, NodeView,
@@ -13,7 +14,9 @@ use crate::{
     dbgenv,
     env::Env,
     explain::Explain,
-    expr::{self, At, BinOp, Expr, ExprId, ExprKind, ModPath, Told},
+    expr::{
+        self, At, BinOp, Expr, ExprId, ExprKind, ModPath, Told, seq::is_sampled_input,
+    },
     fusion::{
         emit::{BodyCx, CompiledExpr, emit_ref_node},
         fuse,
@@ -351,6 +354,18 @@ fn forward_scheme_ref(
     }
 }
 
+/// Whether a `let` holds the tuple a snapshot of a seq step samples
+/// (`expr::seq::is_sampled_input`), once a run: when it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sampled {
+    /// It holds none.
+    Never,
+    NotYet,
+    /// The last time the `let` ran.
+    Now,
+    Before,
+}
+
 #[derive(Debug)]
 pub struct Bind {
     slept: WakeBit,
@@ -378,6 +393,7 @@ pub struct Bind {
     /// signature (`signature_of`), so its annotation variables stay rigid while
     /// checking the method value against it.
     rigid_annotation: bool,
+    sampled: Sampled,
 }
 
 /// Rewrite a node into a block: each already-compiled operand becomes a
@@ -418,7 +434,7 @@ pub(crate) fn lower_over_operands(
                 value: node.spec().clone(),
             })),
         );
-        children.push(Bind::with(Arc::new(bspec), typ, pattern, node));
+        children.push(Bind::with(Arc::new(bspec), typ, pattern, node, Sampled::Never));
     }
     // under a check by bounds what the build lowers to is checked by it
     let mut body = {
@@ -489,6 +505,7 @@ impl Bind {
         typ: Type,
         pattern: StructPatternNode,
         node: Node,
+        sampled: Sampled,
     ) -> Node {
         Node::new(Self {
             slept: WakeBit::default(),
@@ -503,6 +520,7 @@ impl Bind {
             held: Held::Value,
             machine_state: false,
             rigid_annotation: false,
+            sampled,
         })
     }
 
@@ -744,7 +762,11 @@ impl Bind {
             .dec
             .as_ref()
             .is_some_and(|d| d.attrs.iter().any(|a| a.name == expr::seq::MACHINE_STATE));
-        let mut bind = Self::with(spec, typ, pattern, node);
+        let sampled = match pat.single_bind() {
+            Some(n) if is_sampled_input(n) => Sampled::NotYet,
+            _ => Sampled::Never,
+        };
+        let mut bind = Self::with(spec, typ, pattern, node, sampled);
         if let Some(b) = bind.downcast_mut::<Self>() {
             b.held = held;
             b.machine_state = machine_state;
@@ -1085,7 +1107,11 @@ impl Bind {
         let pattern = StructPatternNode::decode(buf)?;
         let node = decode_node(ctx, buf)?;
         let machine_state = bool::decode(buf)?;
-        let mut bind = Self::with(spec, typ, pattern, node);
+        let sampled = match bool::decode(buf)? {
+            true => Sampled::NotYet,
+            false => Sampled::Never,
+        };
+        let mut bind = Self::with(spec, typ, pattern, node, sampled);
         if let Some(b) = bind.downcast_mut::<Self>() {
             b.machine_state = machine_state;
         }
@@ -1108,10 +1134,15 @@ impl Update for Bind {
         self.typ.encode(buf)?;
         self.pattern.encode(buf)?;
         self.node.image_encode(buf)?;
-        self.machine_state.encode(buf)
+        self.machine_state.encode(buf)?;
+        (self.sampled != Sampled::Never).encode(buf)
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
+        if self.sampled == Sampled::Now {
+            self.sampled = Sampled::Before;
+            ctx.event.learned = true
+        }
         let woke = self.slept.take();
         // a body catches nothing up: only a seq machine's own state (its
         // `pc`, reset while its arm slept) is re-raised
@@ -1131,6 +1162,9 @@ impl Update for Bind {
         let tv = self.node.update(ctx);
         ctx.event.view = view;
         let tag = tv.tag();
+        if self.sampled == Sampled::NotYet && tv.is_fired() {
+            self.sampled = Sampled::Now
+        }
         // At a wake (not a birth) a `<-` target holding a value keeps it
         // unless the initializer fired; at a birth a written binding whose
         // initializer is bottom resets to bottom.
@@ -1204,6 +1238,10 @@ impl Update for Bind {
         if refs.seeks_inside(&self.spec) {
             self.pattern.ids(&mut |id| refs.defines(id))
         }
+        // a tracker's walk asks what is read from now on
+        if self.sampled == Sampled::Before && external_refs() {
+            return;
+        }
         self.node.refs(refs);
     }
 
@@ -1219,6 +1257,9 @@ impl Update for Bind {
             self.slept_at = if walked { cycle } else { cycle.saturating_sub(1) };
         }
         self.slept.set();
+        if self.sampled != Sampled::Never {
+            self.sampled = Sampled::NotYet
+        }
         self.node.sleep(ctx);
     }
 

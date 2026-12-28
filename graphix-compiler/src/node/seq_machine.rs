@@ -10,7 +10,7 @@ use super::{
     compile_block_children,
     compiler::compile,
     evaluation_order, typecheck_in_order, typecheck1_statements,
-    wake::{ArmMask, TrackedFires},
+    wake::{ArmMask, TrackedFires, external_refs},
 };
 use crate::{
     BindId, CFlag, CompileCtx, ExecCtx, Node, NodeView, Notify, Refs, Scope, TagValue,
@@ -123,6 +123,12 @@ pub struct SeqMachine {
     /// A run is under way: a step has been entered since `pc` last was
     /// idle.
     running: bool,
+    /// The first step the run may still run: all of them before the first
+    /// run, none after a run.
+    ahead: usize,
+    /// `ahead` as of the last cycle: a tracker around the machine is told
+    /// a cycle late, the steps passed in this one having read its fires.
+    told: usize,
     /// Built on the first update, when the steps are materialized.
     tracked: Option<Tracking>,
     /// `--expand`: the analysis prints the plan it decides.
@@ -180,6 +186,8 @@ impl SeqMachine {
             lent,
             current: None,
             running: false,
+            ahead: 0,
+            told: 0,
             tracked: None,
             expand,
         })
@@ -195,9 +203,15 @@ impl SeqMachine {
             lent: _,
             current,
             running,
+            ahead,
+            told,
             tracked,
             expand: _,
         } = self;
+        if *told < *ahead {
+            *told = *ahead;
+            ctx.event.learned = true;
+        }
         let Tracking { fires: tracked, lets, awaited: awaits } = tracked
             .get_or_insert_with(|| {
                 let mut fires = TrackedFires::new(ctx.rt.cycle(), steps.len(), |i, r| {
@@ -237,7 +251,11 @@ impl SeqMachine {
         };
         let mut entered = false;
         match target {
-            Some(None) => *running = false,
+            Some(None) => {
+                if mem::take(running) {
+                    *ahead = steps.len()
+                }
+            }
             // a run starts a cycle after the trigger that started it
             Some(Some(_)) if !mem::replace(running, true) => {
                 tracked.forget_before(ctx, awaits, ctx.rt.last_program_cycle())
@@ -256,6 +274,11 @@ impl SeqMachine {
                     deselect(ctx, tracked, j, &mut steps[j]);
                 }
                 entered = true;
+                *ahead = k;
+                if *told > k {
+                    *told = k;
+                    ctx.event.learned = true;
+                }
             }
             None => (),
         }
@@ -268,6 +291,7 @@ impl SeqMachine {
             }
             deselect(ctx, tracked, k, &mut steps[k]);
             *current = None;
+            *ahead = steps[k].next.unwrap_or(steps.len());
             let Some(n) = steps[k].next else {
                 ctx.rt.set_var(*pc_id, Value::I64(crate::expr::seq::IDLE));
                 break;
@@ -606,9 +630,14 @@ impl Update for SeqMachine {
                 n.sleep(ctx)
             }
         }
+        self.ahead = 0;
+        if mem::take(&mut self.told) > 0 {
+            ctx.event.learned = true
+        }
         if let Some(t) = &mut self.tracked {
             t.fires.all_fell_asleep(super::wake::stopped(ctx));
             t.fires.forget_before(ctx, &t.awaited, u64::MAX);
+            t.fires.recollect(ctx, |i, r| self.steps[i].refs(r));
         }
         self.current = None;
         self.running = false;
@@ -616,7 +645,18 @@ impl Update for SeqMachine {
 
     fn refs(&self, refs: &mut Refs) {
         self.pc.refs(refs);
-        for s in self.steps.iter() {
+        let ahead = match &self.tracked {
+            Some(t) if external_refs() => {
+                t.lets.iter().for_each(|id| refs.mark_bound(*id));
+                // passed this cycle: what they read until then
+                for i in self.told..self.ahead {
+                    t.fires.with_reads(i, |id| refs.read(id))
+                }
+                self.ahead
+            }
+            _ => 0,
+        };
+        for s in self.steps[ahead..].iter() {
             s.refs(refs)
         }
     }

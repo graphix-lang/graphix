@@ -1,0 +1,16 @@
+// `await(ev)` misses an event that comes while a seqq in a function an earlier step calls is
+// running, if the seqq's body names `ev`. The request took `ev` once, as it was queued (1), so 60
+// is an event no step read. The same function over a `seq` leaves it to the `await`.
+// Run: timeout -s KILL 60 graphix --no-cache <this file>
+// expected: q [1, 60], s [1, 60]; observed: q [1, 160], s [1, 60]
+let mut step: i64 = 0; step <- select step { n if n < 40 => n + 1, _ => never() };
+let t = select step { 3 => 1, _ => never() };
+let mut ev = 1; ev <- select step { 6 => 60, 16 => 160, _ => never() };
+let slow = |x: i64| seq x { let a = x; until live(step) >= 10; a };
+let by_seqq = |n| seqq n { let r = slow(ev); r };
+let by_seq = |n| seq n { let r = slow(ev); r };
+let q = seq t { let a = by_seqq(0); let b = await(ev); [a, b] };
+let s = seq t { let a = by_seq(0); let b = await(ev); [a, b] };
+println("q [q]");
+println("s [s]");
+sys::exit(sys::time::after_idle(duration:200.ms, step))

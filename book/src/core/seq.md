@@ -378,7 +378,9 @@ that no earlier step of the run has read:
 
 - an event that arrived while an earlier step was still working is taken
   as soon as the `await` is reached, so a reply that comes back quickly
-  is not lost;
+  is not lost. A step reads a variable it names once, as it starts, so in
+  `let a = slow(e); let b = await(e);` an event that arrives while `slow`
+  works is still unread, and `b` is that event;
 - an event from before the run started, such as a greeting line, or from
   between two runs, is not this run's, and the `await` waits past it;
 - a value made of constants alone, such as an argument's default, is new

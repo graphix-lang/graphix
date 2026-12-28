@@ -385,7 +385,7 @@ pub struct CallSite {
     copies: Option<TArc<AHashMap<usize, Type>>>,
     /// Cached sorted external (`refed - bound`) refs of a bound lambda
     /// callee, populated lazily during `wake` ref walks and cleared when
-    /// the callee binds, sleeps in a deselected arm, or learns new refs.
+    /// the callee binds, sleeps, or learns new refs.
     callee_refs: OnceLock<Box<[BindId]>>,
 }
 

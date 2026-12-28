@@ -144,8 +144,10 @@ no "keyword" let await = 1; await
 
 A builtin under `live` is owed missed fires too: `until live(ready);
 live(count(ev))` counts an `ev` that fired while the `until` waited.
-A fire the step awake at the time read, by name or in a function it
-called, is not a missed one: after `until live(wait(0))`, with `ev` read
+A step reads what it names plainly once, at its entry, so `let a =
+slow(ev); let b = await(ev)` takes an `ev` that fired while `slow` worked,
+and `live(count(ev))` there counts it. A fire the step awake at the time
+read, under `live` or in a function it called, is not a missed one: after `until live(wait(0))`, with `ev` read
 inside `wait`, `live(count(ev))` is owed none of the fires `wait` saw.
 Between the arms and guards of one select in a step: within a run each is
 owed the fires made while it was not taken, also one another arm read, so

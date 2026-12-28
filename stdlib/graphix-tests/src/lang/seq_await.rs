@@ -2,6 +2,7 @@
 //! (`design/seq_blocks.md`). It completes on the first fire of `e` since
 //! its run was started that no earlier step of the run read.
 
+use super::dense_deltas::run_delta;
 use anyhow::Result;
 use arcstr::ArcStr;
 use graphix_compiler::CFlag;
@@ -724,4 +725,139 @@ run!(
          [[\"0\", i64:8], [\"10\", i64:23], [\"20\", i64:38]], \
          [[\"5\", i64:7], [\"5\", i64:22], [\"5\", i64:37]]]"
     )
+);
+
+/// Runs `seq` over the body `let a = <step>; let b = await(ev); (a, b)` with
+/// one event in each of `cycles`, and says whose it was, a letter a cycle:
+/// `r`, the step read it and the `await` took the next one; `a`, the step
+/// read what stood before it and the `await` took it. Runs start as `t`
+/// fires in cycle 5, and as `again` fires in 5 and in 20.
+async fn whose_event(
+    mode: Mode,
+    cycles: std::ops::Range<i64>,
+    step: &str,
+    seq: fn(&str) -> String,
+) -> Result<String> {
+    let mut code = String::from(
+        "{ let mut step = 0; step <- select step { n if n < 60 => n + 1, _ => never() };
+         let t = select step { 5 => 1, _ => never() };
+         let again = select step { 5 | 20 => 1, _ => never() };
+         let shown = select step { 10 | 11 | 12 => false, _ => true };
+         let stop = select step { 11 => 1, _ => never() };
+         let slow = |x, n| seq (x, n) { let a: i64 = x; until live(step) >= n; a };
+         let slowq = |x, n| seqq (x, n) { let a: i64 = x; until live(step) >= n; a };",
+    );
+    let body = seq(&format!("let a = {step}; let b = await(ev); (a, b)"));
+    for c in cycles.clone() {
+        code.push_str(&format!(
+            "{{ let mut ev = 1; ev <- select step {{ {} => {c}, 49 => 50, _ => never() }};
+             let r = &ev;
+             let called = |n| seq n {{ let q = slow(ev, n); q }};
+             let captures = |n| {{ let q = slow(0, n); q + ev }};
+             let v = {body};
+             println(\"{c} [v]\") }};",
+            c - 1,
+        ));
+    }
+    code.push_str("select step { 60 => 0, _ => never() } }");
+    let (_, out) = run_delta(&code, mode).await?;
+    let whose = |c| {
+        let line = out.lines().find(|l| l.starts_with(&format!("{c} ")));
+        match line {
+            Some(l) if l == format!("{c} ({c}, 50)") => 'r',
+            Some(l) if l == format!("{c} (1, {c})") => 'a',
+            l => {
+                panic!("{step}: the event of cycle {c} was nobody's or twice read: {l:?}")
+            }
+        }
+    };
+    Ok(cycles.map(whose).collect())
+}
+
+/// `r` for the events up to cycle `last` of `cycles`, then `a`.
+fn read_until(cycles: std::ops::Range<i64>, last: i64) -> String {
+    cycles.map(|c| if c <= last { 'r' } else { 'a' }).collect()
+}
+
+/// Steps that name `ev` in plain text and take until cycle {n}, each with
+/// how many cycles after its run starts it reads it.
+const PLAIN: [(&str, i64); 14] = [
+    ("slow(ev, {n})", 1),
+    ("slowq(ev, {n})", 1),
+    ("slow(*r, {n})", 1),
+    ("ev + slow(0, {n})", 1),
+    ("(|x| slow(x, {n}))(ev)", 1),
+    ("array::map([ev], |x| slow(x, {n}))[0]$", 1),
+    ("select ev { x => slow(x, {n}) }", 1),
+    ("select live(step) { 0 => ev, _ => slow(ev, {n}) }", 1),
+    ("try { let q = slow(ev, {n}); q } with(e) { 0 }", 1),
+    ("{ let q = slow(ev, {n}); q }", 1),
+    ("called({n})", 2),
+    ("seq { let q = slow(ev, {n}); q }", 2),
+    ("seq { let e = ev; let q = slow(0, {n}); e + q }", 2),
+    ("seq { let q = seq { let p = slow(ev, {n}); p }; q }", 3),
+];
+
+// A step reads what it names in plain text once, as it starts: an event
+// after that is the `await`'s, in whatever cycle it comes, and the one the
+// step read is not.
+async fn an_event_after_a_step_read_its_name_is_the_awaits(mode: Mode) -> Result<()> {
+    for (step, reads) in PLAIN {
+        let step = step.replace("{n}", "14");
+        let got = whose_event(mode, 2..20, &step, |b| format!("seq t {{ {b} }}")).await?;
+        assert_eq!(got, read_until(2..20, 5 + reads), "{step}");
+    }
+    Ok(())
+}
+
+// So in a run after one that was stopped as its step waited.
+async fn an_event_is_the_awaits_in_the_run_after_a_stopped_one(mode: Mode) -> Result<()> {
+    let stopped: [fn(&str) -> String; 2] = [
+        |b| format!("select shown {{ true => seq again {{ {b} }}, false => never() }}"),
+        |b| format!("seq again; abort(stop) {{ {b} }}"),
+    ];
+    for (step, reads) in &PLAIN[9..] {
+        let step = step.replace("{n}", "30");
+        for seq in stopped {
+            let got = whose_event(mode, 15..36, &step, seq).await?;
+            assert_eq!(got, read_until(15..36, 20 + reads), "{step}");
+        }
+    }
+    Ok(())
+}
+
+// What a step reads live, or a function it calls reads, it reads as long as
+// it runs: the `await` waits for the event after.
+async fn an_event_a_step_reads_live_is_not_the_awaits(mode: Mode) -> Result<()> {
+    for (step, last) in [
+        ("{ let q = slow(0, 14); live(ev) + q }", 15),
+        ("captures(14)", 15),
+        ("seq { let q = slow(0, 14); ev + q }", 15),
+        ("seq { until live(step) >= 14 && live(ev) > 0; ev }", 14),
+    ] {
+        let got = whose_event(mode, 2..20, step, |b| format!("seq t {{ {b} }}")).await?;
+        assert_eq!(got, read_until(2..20, last), "{step}");
+    }
+    Ok(())
+}
+
+// The fire is owed to whatever reads the stream live in a later step.
+async fn an_event_after_a_step_read_its_name_reaches_live(mode: Mode) -> Result<()> {
+    let code =
+        "{ let mut step = 0; step <- select step { n if n < 40 => n + 1, _ => never() };
+        let mut ev = 1; ev <- select step { 6 => 7, 29 => 30, _ => never() };
+        let t = select step { 3 => 1, _ => never() };
+        let slow = |x| seq x { until live(step) >= 12; x };
+        let v = seq t { let a = slow(ev); let n = live(count(ev)); (a, n, live(step)) };
+        println(\"[v]\"); select step { 40 => 0, _ => never() } }";
+    let (_, out) = run_delta(code, mode).await?;
+    assert_eq!(out.trim(), "(1, 1, 13)");
+    Ok(())
+}
+
+modes!(
+    an_event_after_a_step_read_its_name_is_the_awaits,
+    an_event_is_the_awaits_in_the_run_after_a_stopped_one,
+    an_event_a_step_reads_live_is_not_the_awaits,
+    an_event_after_a_step_read_its_name_reaches_live,
 );

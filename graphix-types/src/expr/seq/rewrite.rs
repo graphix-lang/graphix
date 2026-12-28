@@ -1,7 +1,7 @@
 use super::{
-    SEQ_READS, block, callee_ref, direct_lambda, entry_fire, entry_snapshot, guard,
-    inline_lambda, is_function, let_bind, note_lowered, pat_bind, qop, r#ref, ref_key,
-    select, with_attr,
+    ISSUE_INPUT, SEQ_READS, block, callee_ref, direct_lambda, entry_fire, entry_snapshot,
+    guard, inline_lambda, is_function, let_bind, note_lowered, pat_bind, qop, r#ref,
+    ref_key, select, with_attr,
 };
 use crate::{
     SourcePosition,
@@ -988,7 +988,7 @@ fn reads_live(e: &Expr, map: &Names) -> bool {
 fn issue_call(spec: &Expr, mut call: ApplyExpr, map: &Names, issue: Issue) -> Expr {
     let pc = issue.pc;
     let pos = spec.pos;
-    let input = format_compact!("#seqargs{}", spec.id.inner());
+    let input = format_compact!("{ISSUE_INPUT}{}", spec.id.inner());
     let issued = format_compact!("#seqissued{}", spec.id.inner());
     let mut args: LPooled<Vec<Expr>> = LPooled::take();
     args.reserve(call.args.len() + 1);

@@ -153,10 +153,7 @@ impl LazyArmFacts {
         let has_guards = arms.iter().any(|(pat, _)| pat.guard.is_some());
         let consumers = arms.len() * (1 + usize::from(has_guards));
         let tracked = seq_world(flags).then(|| {
-            let fill = |i: usize, r: &mut Refs| match arms.get(i) {
-                Some(arm) => arm_refs(arm, r),
-                None => guard_refs(&arms[i - arms.len()].0, r),
-            };
+            let fill = |i: usize, r: &mut Refs| consumer_refs(arms, i, r);
             if flags.contains(CFlag::SeqStep) {
                 TrackedFires::new_step_select(&ctx.env, ctx.rt.cycle(), consumers, fill)
             } else {
@@ -843,6 +840,15 @@ fn arm_refs((pat, body): &(PatternNode, Node), r: &mut Refs) {
     bound_by(pat, r)
 }
 
+/// The free reads of consumer `i` of a select's tracker: the arms, then
+/// their guards.
+fn consumer_refs(arms: &[(PatternNode, Node)], i: usize, r: &mut Refs) {
+    match arms.get(i) {
+        Some(arm) => arm_refs(arm, r),
+        None => guard_refs(&arms[i - arms.len()].0, r),
+    }
+}
+
 fn bound_by(pat: &PatternNode, r: &mut Refs) {
     pat.structure_predicate.ids(&mut |id| {
         r.bound.insert(id);
@@ -1338,6 +1344,9 @@ impl Update for Select {
             if let Some(n) = &mut pat.guard {
                 n.sleep(ctx)
             }
+        }
+        if let Some(tracked) = tracked {
+            tracked.recollect(ctx, |i, r| consumer_refs(arms, i, r))
         }
     }
 

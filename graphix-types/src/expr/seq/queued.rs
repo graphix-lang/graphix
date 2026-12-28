@@ -248,6 +248,15 @@ pub(super) fn desugar_queued(seq: &Parts, env: &Env, scope: &ModPath) -> Result<
         };
         queue_args.push((Some(literal!("flush_before")), before));
     }
+    // CR claude for claude: [bug/low] `await(ev)` misses an event that comes while a seqq
+    // in a function an earlier step calls (or in the step's text) is running, if the
+    // seqq's body names `ev`. A run takes `ev` once, with its request, but this sample's
+    // right side is a read of `ev` that stays among what the outer step reads until it
+    // passes, so the event is lost. The same function over a
+    // `seq` leaves the event to the `await`: its steps' snapshots tell the tracker when
+    // they are done reading (`Bind::sampled`, `SeqMachine::refs`). The banked sample could
+    // tell it the same once no request is owed. Old builds do this too. probe:
+    // design/review-2026-12-26/repro/fix27-c-02-await-after-nested-seqq.gx (fix27-c-02)
     // every queued request is paid its captures, however many find one
     // absent
     queue_args.push((

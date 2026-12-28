@@ -565,7 +565,12 @@ dispatch (`wake::owed`). A fire stays owed to the next step that reads
 its input until one does, so one made before the run, or in the last
 run after its readers passed, is caught up too. The step awake when an
 input fires
-spends the fire, also where it reads the input only through a reference
+spends the fire while it still reads the input. What its own text names
+it reads once, as its snapshot is taken, and so does a call it issues
+its arguments (`*r` among them); a `live(e)`, and a function it calls,
+read as long as the step runs. So in `let a = slow(ev); let b =
+await(ev)` an event that comes as `slow` works is the `await`'s. A step
+spends a fire also where it reads the input only through a reference
 whose target it learned as it ran, or through a callee it bound. The
 tracker is told of both in the cycle they happen: a call that binds a
 callee and a `Deref` that takes a target mark the cycle's event
@@ -585,6 +590,22 @@ callee replaced by one that drops the input) marks the event too
 that cycle, whether the step learned it in this run or an earlier one
 left it there. A fire of it from then on is nobody's, and a later step
 that names the input is owed it.
+An input a snapshot alone reads leaves the step's inputs the same way.
+The `let` of the tuple the snapshot samples (`expr::seq::is_sampled_input`,
+`Bind::sampled`) leaves its reads out of a tracker's walk once the sample
+is taken, from the next cycle on, a fire in the sample's own cycle being
+one it read. A seq inside the step, in its text or in a function it
+calls, does so for its steps: `SeqMachine::refs` names what the awake
+step reads and what the steps after it name, and nothing once its run is
+over. A step after it that a `try` may never take, its `with` steps, is
+named too: an event that comes as the `try` body waits is then nobody's.
+Until it sleeps the step is not said to read what it let go
+(`TrackedFires::passed`), and where the machine or the select sleeps with
+it, its refs are collected again (`recollect`). Pins:
+`lang::seq_await::{an_event_after_a_step_read_its_name_is_the_awaits,
+an_event_is_the_awaits_in_the_run_after_a_stopped_one,
+an_event_a_step_reads_live_is_not_the_awaits,
+an_event_after_a_step_read_its_name_reaches_live}`.
 What the step learned joins its inputs when it is deselected
 (`TrackedFires::deselect`), so a fire of it between two runs is owed to
 the step's next entry.
@@ -749,7 +770,10 @@ what it reads nothing (`wake::in_body`, `design/bind_driven_bodies.md`).
   counts it seen, `deliver` spends its bit where it fires this cycle and
   injects nothing for it, and a bit from before it was learned stays.
   `deselect` moves the set into `per_arm`; a sleep that is no deselect
-  (a machine's) keeps it.
+  (a machine's) keeps it, unless the consumer has let an input go.
+- `passed`: per consumer, the inputs it has stopped reading since it woke.
+  `observe_except` and `observe` do not count them seen, and `deselect`,
+  which names them again, does not spend them.
 - `step_select` (`StepSelectFires`): for a `CFlag::SeqStep` select, both
   step-entry inputs (`#seqpc` and `#seqs...`) and `live` inputs are
   tracked per consumer (arms and guards alike) rather than in shared
