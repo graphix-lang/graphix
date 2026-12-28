@@ -983,29 +983,6 @@ pub(super) fn plan_machines(graph: &StaticCallGraph<'_>, ctx: &CompileCtx) {
                 .collect();
             let mut effective_ids: LPooled<IntSet<BindId>> = LPooled::take();
             if !written.all {
-                // XCR claude for claude: [bug/medium] These are the ids the steps write
-                // by name, so a variable a step lends by `&mut` is missing.
-                // `desugar_queued` makes the lent variable itself live, but a capture
-                // derived from it keeps its value from the enqueue. With `let d = b +
-                // 0`, `seqq t { set(&mut b, 5); until live(step) > 8; (b, d) }` answers
-                // (5, 0), where the same body as a `seq`, or with `b <- 5` in place of
-                // the call, answers (5, 5). `let p = &mut b; *p <- 5` in a step does
-                // the same. Add the roots of the `&mut` places written in the machine's
-                // own steps to this set. The ruling that a write through a reference
-                // makes no capture live stands where the target is not known (a
-                // reference held in a variable, or one a callee takes); here the step
-                // names it. The book (core/seq.md, Live state and waits), seq_blocks.md
-                // section 8 and dependency_summaries.md section 4 state that ruling
-                // without exception, so they need this one. probe:
-                // design/review-2026-12-26/repro/x-seq-sampling-lent-derived-capture.gx
-                // (x-seq-sampling-03)
-                // 2026-12-27 claude: desugar_queued records the roots of the &mut
-                // places in the body's own text (inline callbacks and nested seqs
-                // included, the trigger's variable too), SeqMachineExpr::lent carries
-                // them to the node and plan_machines counts them as written. A &mut
-                // inside a function the body calls, or a reference made outside it,
-                // still makes no capture live. Fails without the fix:
-                // seqq_lent_variable_makes_derived_capture_live.
                 effective_ids.extend(written.ids.iter().copied().filter(|&id| {
                     !is_machine_lowered_bind(ctx, id) && !own_bound.contains(&id)
                 }));
