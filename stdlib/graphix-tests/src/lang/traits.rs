@@ -8747,6 +8747,51 @@ run!(
 );
 
 run!(
+    core_trait_function_built_in_a_block,
+    r#"{
+        type P = Abstract<i64>;
+        let f = { let k = 10; let q = [P(k)]; |x: i64| x % k };
+        impl Eq for P { let eq = |a, b| f(a.0) == f(b.0) };
+        (P(1) == P(11), P(1) == P(2))
+    }"#,
+    prints("[true, false]")
+);
+
+run!(
+    core_trait_function_built_in_a_block_below_a_use_refused,
+    r#"{ type P = Abstract<i64>; let r = P(1) == P(11); let f = { let k = 10; |x: i64| x % k }; impl Eq for P { let eq = |a, b| f(a.0) == f(b.0) }; r }"#,
+    refused("captures `f` (declared at line: 1, column: 67), which is evaluated after `P` is used at line: 1, column: 48 (`P(1) == P(11)`); move `let f` above the use");
+    FuseExpect::None
+);
+
+run!(
+    core_trait_function_whose_block_uses_the_type_refused,
+    r#"{ type P = Abstract<i64>; let f = { let q = P(1) == P(11); let k = 10; |x: i64| x % k }; impl Eq for P { let eq = |a, b| f(a.0) == f(b.0) }; P(1) == P(11) }"#,
+    refused("captures `f` (declared at line: 1, column: 44), whose own initializer uses `P` at line: 1, column: 58 (`P(1) == P(11)`), before `f` has a value; have `let f` only build values");
+    FuseExpect::None
+);
+
+run!(
+    core_trait_capture_whose_block_loads_a_module_below_a_use_refused,
+    refused("captures `scale` (declared at line: 4, column: 17), which is evaluated after `P` is used at line: 3, column: 17 (`P(1) == P(11)`); move `let scale` above the use"),
+    "/test.gx" => r#"
+        type P = Abstract<i64>;
+        let r = P(1) == P(11);
+        let (_, scale) = { mod m; (1, m::z) };
+        impl Eq for P { let eq = |a, b| a.0 % scale == b.0 % scale };
+        let result = r
+    "#,
+    "/test/m.gx" => "let ten = 10; let z = ten"
+);
+
+run!(
+    core_trait_capture_beside_an_impl_in_a_block_refused,
+    r#"{ type P = Abstract<i64>; let v = { let r = P(1) == P(11); let k = { let n = 10; n }; impl Eq for P { let eq = |a, b| a.0 % k == b.0 % k }; r }; v }"#,
+    refused("captures `k` (declared at line: 1, column: 77), which is evaluated after `P` is used at line: 1, column: 58 (`P(1) == P(11)`); move `let k` above the use");
+    FuseExpect::None
+);
+
+run!(
     core_trait_capture_whose_block_computes_above_the_type,
     r#"{
         type P = Abstract<i64>;

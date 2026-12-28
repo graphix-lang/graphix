@@ -447,12 +447,13 @@ representation too (comparing a wrapper compares what it wraps), or by reading
 a name whose own text mentions it, so the call `f(1)` of a function that
 compares is a use where the `let f` is not; no call is followed. A `trait` or
 an `impl` that mentions the type is a use where it stands, since a call of its
-methods need not name the type. A `let` inside a captured one's initializer is
-part of that initializer: it needs no place of its own and is never the one
-named. The refusal names the `let` and says to move it
+methods need not name the type. A `let` inside the initializer of one a method
+reads is part of it and needs no place of its own; the refusal names the
+outermost `let` the impl is not itself in (`Uses::outermost`), a function's too
+where its block makes what the function reads. It says to move that `let`
 above the use, or, where its own initializer is the use, to have it only
 build values (pins `lang::traits::core_trait_reads_*`,
-`core_trait_capture_*`). A dynamic module may not implement a core trait for a
+`core_trait_capture_*`, `core_trait_function_*`). A dynamic module may not implement a core trait for a
 `sig`-declared type without declaring the `impl` in `sig`. Maps built
 before a late `impl Ord` arrives (e.g. in a later REPL input) or before
 a dynamic module reload changes a `sig`-declared `Ord` method's text

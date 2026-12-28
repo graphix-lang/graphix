@@ -22,6 +22,7 @@ use crate::{
     branch::RtView,
     env::{Env, ImplDef},
     expr::{At, Expr, ExprId, ExprKind},
+    fusion::for_each_node,
     typ::{AbstractId, CoreTrait, FnType, TVar, Type, TypeDefId, TypeFlags},
 };
 use ahash::{AHashMap, AHashSet};
@@ -1209,12 +1210,36 @@ impl<'a> Uses<'a, '_> {
         late.map_or(Ok(()), |cap| Err(self.refusal(cap, site)))
     }
 
+    /// The outermost `let` that `cap` is part of and the impl is not, and the
+    /// name the method reads of it.
+    fn outermost(&self, cap: &CoreCapture<'_>) -> Option<(BindId, &'a Bind)> {
+        let holds = |b: &Bind, spec: &Expr| {
+            let mut found = false;
+            for_each_node(&b.node, &mut |n| found |= n.spec().id == spec.id);
+            found
+        };
+        let mut b = self.lets.get(&cap.cap_id).copied()?;
+        for outer in self.lets.values().copied() {
+            if holds(outer, &b.spec) && !holds(outer, &cap.im.spec) {
+                b = outer;
+            }
+        }
+        let read = self.targets.iter().flat_map(|(_, caps)| caps).find(|c| {
+            std::ptr::eq(c.im, cap.im)
+                && self.lets.get(&c.cap_id).is_some_and(|l| std::ptr::eq(*l, b))
+        });
+        let mut id = read.map(|c| c.cap_id);
+        b.pattern.ids(&mut |i| id = id.or(Some(i)));
+        Some((id?, b))
+    }
+
     fn refusal(&self, cap: &CoreCapture<'_>, site: &Site<'_>) -> anyhow::Error {
+        let outermost = self.outermost(cap);
         let (name, pos) = self
             .ctx
             .env
             .by_id
-            .get(&cap.cap_id)
+            .get(&outermost.map_or(cap.cap_id, |(id, _)| id))
             .map(|b| (b.name.as_str(), b.pos))
             .unwrap_or(("?", SourcePosition::default()));
         let at = site
@@ -1223,10 +1248,8 @@ impl<'a> Uses<'a, '_> {
             .find(|e| !e.mentions_lowered())
             .unwrap_or(site.spec);
         let typ = &cap.im.def.target;
-        let own = self
-            .lets
-            .get(&cap.cap_id)
-            .is_some_and(|b| site.chain().any(|s| s.spec.id == b.spec.id));
+        let own =
+            outermost.is_some_and(|(_, b)| site.chain().any(|s| s.spec.id == b.spec.id));
         let why = match own {
             true => format_compact!(
                 "whose own initializer uses `{typ}` at {} (`{at}`), before `{name}` has \
@@ -1356,7 +1379,7 @@ fn collect_value_captures(
         }
         while let Some(bid) = bind_work.pop() {
             let Some(bnode) = defined_binds.get(&bid) else { continue };
-            crate::fusion::for_each_node(&bnode.node, &mut |n| match n.view() {
+            for_each_node(&bnode.node, &mut |n| match n.view() {
                 NodeView::Ref(r) => {
                     if ctx.builtin_bindings.contains_key(&r.id) {
                         return;
