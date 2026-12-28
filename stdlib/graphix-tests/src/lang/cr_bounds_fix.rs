@@ -430,6 +430,153 @@ run!(
     prints(r#"[i64:1, "a"]"#)
 );
 
+// An update applies in each member of a union, so its result has a member for
+// each and not one record that joins them, however many members and updates.
+run!(
+    update_of_a_select_over_updates_keeps_three_records_apart,
+    r#"{
+        type Msg = [
+            {k: `A, v: i64, err: [string, null], n: i64},
+            {k: `B, v: string, err: [string, null], n: i64},
+            {k: `C, v: bool, err: [string, null], n: i64}
+        ];
+        let step = |m: Msg, ok: bool| -> Msg {
+            let a = select ok { true => {m with err: null}, false => {m with err: "bad"} };
+            {a with n: a.n + 1}
+        };
+        [step({k: `B, v: "x", err: null, n: 0}, false), step({k: `A, v: 1, err: "e", n: 4}, true)]
+    }"#,
+    prints(
+        r#"[[["err", "bad"], ["k", "B"], ["n", i64:1], ["v", "x"]], [["err", null], ["k", "A"], ["n", i64:5], ["v", i64:1]]]"#
+    )
+);
+
+run!(
+    update_over_five_literal_records_keeps_them_apart,
+    r#"{
+        type Msg = [
+            {k: `A, v: i64, n: i64}, {k: `B, v: string, n: i64}, {k: `C, v: bool, n: i64},
+            {k: `D, v: f64, n: i64}, {k: `E, v: null, n: i64}
+        ];
+        let xs = [
+            {k: `A, v: 1, n: 0}, {k: `B, v: "s", n: 0}, {k: `C, v: true, n: 0},
+            {k: `D, v: 1.5, n: 0}, {k: `E, v: null, n: 0}
+        ];
+        let ys: Array<Msg> = array::map(xs, |m| {m with n: m.n + 1});
+        array::map(ys, |y| select y { {k: `B, v, n} => "[v] [n]", {n, ..} => "[n]" })
+    }"#,
+    prints(r#"["1", "s 1", "1", "1", "1"]"#)
+);
+
+/// `kinds` records that differ in `k` and `v`, updated `updates` times in a row,
+/// over a parameter, a select and an array: each kind keeps its own `v`, and a
+/// result that leaves the last kind out is refused.
+#[tokio::test(flavor = "current_thread")]
+async fn updates_keep_records_apart_at_any_count() -> anyhow::Result<()> {
+    use arcstr::ArcStr;
+    use compact_str::{CompactString, format_compact};
+    use graphix_package_core::testing::init;
+    const VALUES: [(&str, &str); 3] =
+        [("i64", "1"), ("string", "\"s\""), ("null", "null")];
+    let list = |n: usize, f: &dyn Fn(usize) -> CompactString| -> String {
+        (0..n).map(f).collect::<Vec<_>>().join(", ")
+    };
+    let union = |n: usize| {
+        list(n, &|i| {
+            let v = VALUES[i % 3].0;
+            format_compact!("{{k: `K{i}, v: {v}, err: [string, null], n: i64}}")
+        })
+    };
+    let literal = |i: usize| {
+        let v = VALUES[i % 3].1;
+        format_compact!("{{k: `K{i}, v: {v}, err: null, n: 0}}")
+    };
+    let (tx, _rx) = tokio::sync::mpsc::channel(1000);
+    let ctx = init(tx, crate::TEST_REGISTER).await?;
+    for kinds in [3, 5, 33, 40] {
+        let declared = union(kinds);
+        let literals = list(kinds, &literal);
+        let arms = list(kinds, &|i| match i + 1 == kinds {
+            true => format_compact!("_ => {}", literal(i)),
+            false => format_compact!("{i} => {}", literal(i)),
+        });
+        for updates in [1, 2, 5] {
+            let body: String = (0..updates)
+                .map(|u| {
+                    let m = format_compact!("m{u}");
+                    let v = match u % 2 {
+                        0 => format_compact!(
+                            "select ok {{ true => {{{m} with err: null}}, false => {{{m} with err: \"bad\"}} }}"
+                        ),
+                        _ => format_compact!("{{{m} with n: {m}.n + 1}}"),
+                    };
+                    format_compact!("let m{} = {v}; ", u + 1)
+                })
+                .collect();
+            for (complete, result) in [(true, union(kinds)), (false, union(kinds - 1))] {
+                for code in [
+                    format!(
+                        "{{ let f = |m0: [{declared}], ok: bool| -> [{result}] {{ {body} m{updates} }}; \
+                         f({}, true) }}",
+                        literal(0)
+                    ),
+                    format!(
+                        "{{ let i = 1; let ok = true; let m0 = select i {{ {arms} }}; {body} \
+                         let r: [{result}] = m{updates}; r }}"
+                    ),
+                    format!(
+                        "{{ let ok = true; let r: Array<[{result}]> = \
+                         array::map([{literals}], |m0| {{ {body} m{updates} }}); r }}"
+                    ),
+                ] {
+                    let checked = ctx.rt.compile(ArcStr::from(code.as_str())).await;
+                    match checked {
+                        Ok(_) if complete => (),
+                        Err(e) if !complete => {
+                            let e = format_compact!("{e:?}");
+                            assert!(e.contains("does not contain"), "{e}\n{code}")
+                        }
+                        Ok(_) => panic!("accepted without its last kind: {code}"),
+                        Err(e) => {
+                            panic!("{kinds} kinds, {updates} updates: {e:?}\n{code}")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ctx.shutdown().await;
+    Ok(())
+}
+
+/// One update of forty kinds makes any of them the first, another counts:
+/// each function is accepted whichever is written first.
+#[tokio::test(flavor = "current_thread")]
+async fn an_update_elsewhere_joins_no_records() -> anyhow::Result<()> {
+    use arcstr::ArcStr;
+    use compact_str::format_compact;
+    use graphix_package_core::testing::init;
+    let (tx, _rx) = tokio::sync::mpsc::channel(1000);
+    let ctx = init(tx, crate::TEST_REGISTER).await?;
+    let kinds = (0..40)
+        .map(|i| {
+            let v = ["i64", "string", "null"][i % 3];
+            format_compact!("{{k: `K{i}, v: {v}, n: i64}}")
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let reset = "let reset = |m: Msg| -> Msg {m with k: `K0, v: 1};";
+    let bump = "let bump = |m: Msg| -> Msg {m with n: m.n + 1};";
+    for (a, b) in [(reset, bump), (bump, reset)] {
+        let code = format!(
+            "{{ type Msg = [{kinds}]; {a} {b} bump(reset({{k: `K1, v: \"s\", n: 0}})) }}"
+        );
+        ctx.rt.compile(ArcStr::from(code.as_str())).await?;
+    }
+    ctx.shutdown().await;
+    Ok(())
+}
+
 run!(
     alias_into_ctor_union_and_nested_aliases,
     r#"{

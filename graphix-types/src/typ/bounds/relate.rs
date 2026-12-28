@@ -36,6 +36,7 @@ use netidx_value::Typ;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::{
+    borrow::Cow,
     hash::{Hash, Hasher},
     ops::ControlFlow,
 };
@@ -223,6 +224,23 @@ fn join_head(env: &Env, t: &Type) -> JoinHead {
     JoinHead::Broad
 }
 
+/// Whether a field alone, a primitive or a bare tag in both, says that the
+/// record `a` does not hold the record `b` of the same field names.
+fn apart(a: &Type, b: &Type) -> bool {
+    fn leaf(t: &Type) -> Cow<'_, Type> {
+        match t {
+            Type::TVar(_) | Type::Settled(_) => Cow::Owned(shallow(t)),
+            t => Cow::Borrowed(t),
+        }
+    }
+    let (Type::Struct(xs), Type::Struct(ys)) = (a, b) else { return false };
+    xs.iter().zip(ys.iter()).any(|((_, x, _), (_, y, _))| match (&*leaf(x), &*leaf(y)) {
+        (Type::Primitive(x), Type::Primitive(y)) => !x.contains(*y),
+        (Type::Variant(x, ..), Type::Variant(y, ..)) => x != y,
+        _ => false,
+    })
+}
+
 /// The union of the decided types `ts`, less each one another holds: a
 /// name and what it stands for are one type.
 pub(super) fn join(env: &Env, ts: &[Type]) -> Result<Type> {
@@ -277,6 +295,7 @@ pub(super) fn join(env: &Env, ts: &[Type]) -> Result<Type> {
             if let Some(bucket) = by_head.get(&head) {
                 for &i in bucket.iter() {
                     if let Some((k, false)) = kept[i]
+                        && !apart(k, t)
                         && k.contains(env, t)?
                     {
                         held = true;
@@ -312,6 +331,7 @@ pub(super) fn join(env: &Env, ts: &[Type]) -> Result<Type> {
             if let Some(bucket) = by_head.get(&head) {
                 for &i in bucket.iter() {
                     if let Some((k, false)) = kept[i]
+                        && !apart(t, k)
                         && t.contains(env, k)?
                     {
                         kept[i] = None;
@@ -840,7 +860,8 @@ pub(super) fn join_flows(env: &Env, many: &[Type]) -> Result<Type> {
             let is_simple = simple(&t);
             if !is_simple
                 && complex.iter().any(|&i| {
-                    one_node(&members[i], &t) || union_identical(&members[i], &t)
+                    one_node(&members[i], &t)
+                        || !apart(&members[i], &t) && union_identical(&members[i], &t)
                 })
             {
                 continue;
