@@ -143,7 +143,33 @@ where a member may read a scalar outside the text's class (a number,
 bool, datetime or duration member: `takes_scalar`). Unmarked array data reads
 as a tuple of its length, then a struct, before the rest of its class,
 so what a writer emits of a tuple or a struct reads back as it
-(`Type::cast_member`). Where only one member of a union can read an array,
+(`Type::cast_member`). A writer of a struct writes every field, so a
+struct member that would fill one with null is not what the data was
+written as: it comes before the arrays of its form (data from elsewhere
+may leave a nullable field out), but where a tuple, a struct naming every
+field or an abstract member reads the data as written, in either form, it
+waits until both forms are done; among the members that convert it follows
+a struct that fills nothing; and an empty array is never ranked as a
+struct. Beneath the union's own members a struct is written as data only
+where the data names every field.
+
+The whole order for unmarked data, the first member to read it winning:
+
+1. variants whose tag the data carries and whose payload is written so
+   (`Form::Data`, then `Form::Loose`);
+2. in `Form::Data`: tuples of its length, structs naming every field,
+   structs with a field to fill, the rest of the class;
+3. the same in `Form::Loose`;
+4. structs with a field to fill that wait (above);
+5. tagged variants whose payload is not written so;
+6. for text, the members of the class of the scalar it parses as;
+7. the rest, converting, a struct that fills nothing before one that
+   fills.
+
+Steps 2 to 4 are one `Type::tier`, so its exactness rounds (below) come
+before the step; each other step is its own.
+
+Where only one member of a union can read an array,
 the data is not walked to place it (`takes_array`). An array the source type says is one
 (`Type::cast_with`, which both engines' casts call) reads as an array
 member it inhabits before any of that. The source type follows the value

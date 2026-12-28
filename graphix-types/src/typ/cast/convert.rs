@@ -384,6 +384,16 @@ pub(super) fn in_own_class(
     })
 }
 
+/// Whether the struct fields `fs` have one the data pairs `a` do not name,
+/// which a cast fills with null.
+pub(super) fn lacks_field(
+    fs: &[(ArcStr, Type, crate::typ::WrittenAt)],
+    a: &[Value],
+) -> bool {
+    fs.iter()
+        .any(|(f, _, _)| !a.iter().any(|p| rep::field(p).is_some_and(|(n, _)| n == f)))
+}
+
 /// Whether unmarked struct data, `[name, value]` pairs, reads into the
 /// fields `fs` with each value in its own class.
 pub(super) fn fields_in_own_class(
@@ -393,7 +403,7 @@ pub(super) fn fields_in_own_class(
     a: &[Value],
     form: Form,
 ) -> bool {
-    // CR claude for claude: [bug/medium] This never asks whether `fs` has fields the
+    // XCR claude for claude: [bug/medium] This never asks whether `fs` has fields the
     // data lacks, so a struct member that must fill one with null ranks beside the
     // member the data names in full, and an empty array passes for any struct. `{b: 1}`
     // published and subscribed as `[{b: i64}, {a: [i64, null], b: i64}]` comes back as
@@ -413,6 +423,16 @@ pub(super) fn fields_in_own_class(
     // closure in cast_member) still calls it with no such check: that is this CR. A
     // member whose nested part is now in class ranks in the same group as one that
     // omits a field, so the fix should cover that case too.
+    // 2026-12-28 claude: A struct member with a field to fill now ranks apart from one
+    // naming every field (Type::cast_member, lacks_field): it still comes before the
+    // array members, but waits for every tuple, struct or abstract member the data is
+    // written as, in either form; among the members that convert it follows a struct
+    // that fills nothing; an empty array ranks no struct. Fails without it:
+    // typ::cast::tests::a_union_fills_a_field_only_where_no_member_is_written_so,
+    // lang::cr_select_cast::a_union_fills_no_field_of_published_data_another_member_wrote.
+    // One judgment left as the CR words it: a writer's Array<(string, i64)> [("b", 1)]
+    // still reads as the fill struct over [{a: [i64, null], b: i64}, Array<Any>], which
+    // no writer of that struct emits.
     a.iter().all(|p| match p {
         Value::Array(kv) if kv.len() == 2 => match (&kv[0], &kv[1]) {
             (Value::String(n), x) => fs

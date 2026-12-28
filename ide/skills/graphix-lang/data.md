@@ -145,6 +145,28 @@ as `` `A(7) ``. Tag colliding members with distinct
 variants (`` [`Default, `Named(string)] ``) when both sides are Graphix
 and must round-trip unambiguously.
 
+A union tries its members for unmarked data in this order, the first to
+read it winning:
+
+1. a variant whose tag the data carries, its payload written that way;
+2. the members the data is written as, a data string staying a string: a
+   tuple of its length, a struct naming every field, a struct with a field
+   to fill with null, then the rest (arrays among them);
+3. the same again, a string now also read as a bare tag and data as an
+   abstract value's representation;
+4. a tagged variant whose payload would have to convert;
+5. for text, the members of the class of the scalar it parses as;
+6. every other member, converting.
+
+A struct with a field to fill waits behind the rest of 2 and 3 where a
+tuple, a struct or an abstract member is written as the data, and behind
+a struct that fills nothing in 6. An empty array is never a struct. So
+`{b: 1}` published under `[{b: i64}, {a: [i64, null], b: i64}]` reads back
+whole, and `[]` under `[{a: [i64, null]}, Array<i64>]` is the array.
+Steps 2 to 4 share one judgment of exactness, as each other step has its
+own: a member holding every number exactly comes before one that rounds it
+or drops a part; then the steps and the canonical order decide.
+
 ```graphix,cases
 no "JsonData refuses" let v: [i64, string] = 1; json::write_str(v)
 ok let v: [`N(i64), `S(string)] = `N(1); json::write_str(v)

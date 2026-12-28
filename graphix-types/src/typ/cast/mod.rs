@@ -7,9 +7,9 @@ pub(crate) mod tests;
 
 use convert::{
     Form, carries_tag, convert, convert_text, fields_in_own_class, holds_exactly,
-    holds_rounded, in_own_class, map_from_entries, members_by_class, merge_primitives,
-    overflowed, own_class, parsed_scalar, refusal, strip_abstract_markers, takes_array,
-    takes_scalar, text_scalars, unwrapped,
+    holds_rounded, in_own_class, lacks_field, map_from_entries, members_by_class,
+    merge_primitives, overflowed, own_class, parsed_scalar, refusal,
+    strip_abstract_markers, takes_array, takes_scalar, text_scalars, unwrapped,
 };
 use shape::rep_head;
 
@@ -1470,6 +1470,10 @@ impl Type {
             true => &[Form::Data, Form::Loose],
             false => &[Form::Held],
         };
+        const TUPLE: usize = 0;
+        const STRUCT: usize = 1;
+        const FILLED: usize = 2;
+        const OTHER: usize = 3;
         // a writer wrote the tuple or the struct the data reads back as
         let fit = |cx: &mut CastCx, t: &Type, form| match (v, rep_head(env, t).as_deref())
         {
@@ -1481,22 +1485,24 @@ impl Type {
                         .zip(a.iter())
                         .all(|(e, x)| in_own_class(env, cx, e, x, form)) =>
             {
-                Some(0)
+                Some(TUPLE)
             }
             (Value::Array(a), Some(Type::Struct(fs)))
                 if rep::kind(v).is_none()
+                    && !a.is_empty()
                     && fields_in_own_class(env, cx, fs, a, form) =>
             {
-                Some(1)
+                Some(if lacks_field(fs, a) { FILLED } else { STRUCT })
             }
-            _ => in_own_class(env, cx, t, v, form).then_some(2),
+            _ => in_own_class(env, cx, t, v, form).then_some(OTHER),
         };
-        // The groups: tagged members by form; then by form tuples, structs
-        // and the rest of the class; tagged members no form fits; the parsed
-        // scalar's class.
-        const KINDS: usize = 3;
+        // The groups: tagged members by form; then by form tuples, structs,
+        // structs with a field to fill and the rest of the class; the fills
+        // that wait; tagged members no form fits; the parsed scalar's class.
+        const KINDS: usize = 4;
         const CLASS: usize = 2;
-        const UNFIT: usize = CLASS + 2 * KINDS;
+        const WAITING: usize = CLASS + 2 * KINDS;
+        const UNFIT: usize = WAITING + 1;
         const PARSED: usize = UNFIT + 1;
         let mut groups: [SmallVec<[&Type; 4]>; PARSED + 1] = Default::default();
         let mut rest: SmallVec<[&Type; 4]> = SmallVec::new();
@@ -1505,6 +1511,8 @@ impl Type {
         let sole = data
             && matches!(v, Value::Array(_))
             && ts().filter(|t| takes_array(env, t)).nth(1).is_none();
+        // whether a tuple, a struct or an abstract member is written as the data
+        let mut whole = false;
         for t in ts() {
             let tagged = carries_tag(env, t, v);
             if !tagged
@@ -1516,7 +1524,7 @@ impl Type {
             }
             // marked data and a typed array try every tagged member first
             let fits = match (tagged && !data) || sole {
-                true => Some((0, 2)),
+                true => Some((0, OTHER)),
                 false => forms
                     .iter()
                     .enumerate()
@@ -1524,7 +1532,15 @@ impl Type {
             };
             let group = match fits {
                 Some((i, _)) if tagged => i,
-                Some((i, k)) => CLASS + i * KINDS + k,
+                Some((i, k)) => {
+                    whole |= k < FILLED
+                        || k == OTHER
+                            && matches!(
+                                rep_head(env, t).as_deref(),
+                                Some(Type::Abstract { .. })
+                            );
+                    CLASS + i * KINDS + k
+                }
                 None if tagged => UNFIT,
                 None if parsed
                     .as_ref()
@@ -1542,12 +1558,39 @@ impl Type {
                 // probe:
                 // design/review-2026-12-26/repro/fix27-g-conversion-order-over-parts.gx
                 // (fix27-g-02)
+                // 2026-12-28 claude: t-cast-04 orders a struct that fills a field
+                // behind one that fills nothing only where the two are members of the
+                // union itself. Under a tag or a field, among members no form fits,
+                // canonical order still decides: with `type S = [`A({b: i64}), `A({a:
+                // [i64, null], b: i64})]`, cast<S> of ["A", [["b", "7"]]] is `A({a:
+                // null, b: 7}), and [["p", [["b", "7"]]]] over [{p: {b: i64}}, {p: {a:
+                // [i64, null], b: i64}}] is {p: {a: null, b: 7}}. Counting what a
+                // reading fills and converts, as Choice counts its numbers, would
+                // answer both.
                 None => {
                     rest.push(t);
                     continue;
                 }
             };
             groups[group].push(t)
+        }
+        // a struct with a field to fill comes before the arrays, but after
+        // every other member the data is written as
+        if whole {
+            for i in 0..forms.len() {
+                let filled = mem::take(&mut groups[CLASS + i * KINDS + FILLED]);
+                groups[WAITING].extend(filled)
+            }
+        }
+        // among the members that convert too, after a struct the data fills
+        let fills = |t: &Type| match (v, rep_head(env, t).as_deref()) {
+            (Value::Array(a), Some(Type::Struct(fs))) if rep::kind(v).is_none() => {
+                Some(lacks_field(fs, a))
+            }
+            _ => None,
+        };
+        if rest.iter().any(|t| fills(t) == Some(false)) {
+            rest.sort_by_key(|t| fills(t) == Some(true));
         }
         // a tagged member that refuses the whole value falls through, so a
         // member that already holds the value can still read it

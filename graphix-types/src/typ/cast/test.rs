@@ -494,6 +494,40 @@ fn a_union_reads_a_struct_whole_before_it_drops_a_field() {
     assert_eq!(read(&env, &t, doc, Unnamed::Dropped), Ok(whole));
 }
 
+// A struct member that must fill a field with null comes after every
+// member other than an array the data is written as, and an empty array
+// is no struct.
+#[test]
+fn a_union_fills_a_field_only_where_no_member_is_written_so() {
+    let opt = "[{b: i64}, {a: [i64, null], b: i64}]";
+    let cases = [
+        (opt, r#"[["b", 1]]"#, "{b: 1}"),
+        (opt, r#"[["b", "7"]]"#, "{b: 7}"),
+        (opt, r#"[["b", 1], ["z", 2]]"#, "{b: 1}"),
+        ("[{a: [i64, null]}, Array<i64>]", "[]", "[]"),
+        ("[{a: [i64, null]}, {b: [i64, null]}, null]", "[]", "{a: null}"),
+        ("[{a: [i64, null]}, null]", "[]", "{a: null}"),
+        ("[{a: [i64, null], b: i64}, Array<Any>]", r#"[["b", 1]]"#, "{a: null, b: 1}"),
+        ("[{a: [i64, null], b: string}, {b: [`X, `Y]}]", r#"[["b", "X"]]"#, "{b: `X}"),
+        (
+            "[{x: Array<Any>, y: [i64, null]}, {x: (string, string)}]",
+            r#"[["x", ["a", "b"]]]"#,
+            r#"{x: ("a", "b")}"#,
+        ),
+        (
+            "Array<[{b: i64}, {a: [i64, null], b: i64}]>",
+            r#"[[["b", 1]], [["a", 2], ["b", 3]]]"#,
+            "[{b: 1}, {a: 2, b: 3}]",
+        ),
+    ];
+    let value = |v| crate::expr::parser::parse_literal_value(v).unwrap();
+    for (t, data, want) in cases {
+        let (env, typ) = typed(&[], t);
+        let got = read(&env, &typ, value(data), Unnamed::Dropped);
+        assert_eq!(got, Ok(value(want)), "{data} read as {t}");
+    }
+}
+
 // A refusal names the path from the cast's value to what it refused,
 // through a union too, whose own refusal stands where no member's was
 // raised inside the value.

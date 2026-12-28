@@ -706,3 +706,31 @@ run!(
     );
     FuseExpect::Jit
 );
+
+// What a writer emits of a union's value reads back as it where another
+// member could read it by filling a field, or an empty array as a struct.
+run!(
+    a_union_fills_no_field_of_published_data_another_member_wrote,
+    r#"{
+    type S = [{b: i64}, {a: [i64, null], b: i64}];
+    type E = [{a: [i64, null]}, Array<i64>];
+    type W = Abstract<{b: i64}>;
+    impl Cast for W {};
+    type A = [{a: [i64, null], b: i64}, W];
+    type M = [{a: [i64, null], b: i64}, Array<Any>];
+    let s: S = {b: 1};
+    let e: E = [];
+    let a: A = W({b: 1});
+    let raw: Any = [["b", 1]];
+    sys::net::publish("/local/filled/s", s)$;
+    sys::net::publish("/local/filled/e", e)$;
+    sys::net::publish("/local/filled/a", a)$;
+    let s2: S = sys::net::subscribe("/local/filled/s")$;
+    let e2: E = sys::net::subscribe("/local/filled/e")$;
+    let a2: A = sys::net::subscribe("/local/filled/a")$;
+    let arm = select s2 { {b: i64} as _ => "whole", _ => "filled" };
+    ["[s2]", "[e2]", "[a2]", arm, "[cast<M>(raw)$]"]
+}"#,
+    prints(r#"["{b: 1}", "[]", "W({b: 1})", "whole", "{a: null, b: 1}"]"#);
+    FuseExpect::Jit
+);

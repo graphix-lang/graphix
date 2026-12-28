@@ -341,7 +341,11 @@ not say whether an array was a tuple, a struct or a variant, so a union
 reads it as a member it could have been written by, parts included,
 before one it would have to convert for: `("A", "007")` published and
 read back under `` [`A(i64), (string, string)] `` is the pair of strings,
-not `` `A(7) ``. Text tries
+not `` `A(7) ``. For the same reason a struct member that would fill a
+field the data leaves out with null comes after every member the data is
+written as, though still before the arrays, and an empty array is never a
+struct: `[["b", 1]]` under `[{b: i64}, {a: [i64, null], b: i64}]` is
+`{b: 1}`. Text tries
 the members of the kind it parses as next: `cast<[duration, decimal]>("3.0")`
 is the decimal 3.0, as `cast<[duration, decimal]>(3.0)` is. Among the
 members of one kind, one that holds the value exactly comes first, then one
