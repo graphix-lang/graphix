@@ -1400,6 +1400,8 @@ impl TVar {
     // `bottom_fed`, that arm, `unbind` and `binding_holding`, and make `facts` a
     // `closed: bool`; design/type_operation_scaling.md still names `BottomFed`. Found
     // by reading; not run. (t-tvar-b-04)
+    // 2026-12-28 claude: `contract_passthrough` is gone: the mask on `Closed` is now
+    // in `Solving::pins`, bounds/contract.rs.
     fn mark(&self, fact: CellFact) {
         if !self.peek(|c| c.facts.contains(fact)) {
             let _ = self.try_decide_write(|| None, |c| c.facts |= fact);

@@ -2677,7 +2677,7 @@ run!(
 );
 
 /// Their cost is pinned by the slot and step counts of the
-/// `contract_passthrough` tests in graphix-types.
+/// `contract_` tests in graphix-types.
 #[tokio::test(flavor = "current_thread")]
 async fn layered_doubling_helpers_and_many_calls_check() -> Result<()> {
     let (tx, _rx) = tokio::sync::mpsc::channel(100);
