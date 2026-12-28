@@ -2983,6 +2983,35 @@ run!(
     FuseExpect::Jit
 );
 
+// A loop that nothing it reads fired gives its last result again: a bottom
+// one stays a bottom, so what reads it beside a later event is bottom.
+run!(
+    a_loops_kept_bottom_stays_a_bottom,
+    r#"{
+        let mut step = 0;
+        step <- select step { n if n < 12 => n + 1, _ => never() };
+        let ev = select step { 2 => 0, 5 => 7, 8 => 9, _ => never() };
+        let mut xs: Array<i64> = [];
+        xs <- select step { 3 => [0], 7 => [1], _ => never() };
+        let quot = #[native] {
+            let q = array::fold(xs, 1, |a, x| a / x);
+            select q { _ => ev }
+        };
+        let text = #[native] {
+            let s = array::fold(xs, "", |a, x| "[a][1 / x]");
+            "[s]:[ev]"
+        };
+        let mut lq = []; lq <- quot ~ array::push(lq, (step, quot));
+        let mut lt = []; lt <- text ~ array::push(lt, (step, text));
+        select step { 11 => (lq, lt), _ => never() }
+    }"#,
+    prints(
+        "[[[i64:2, i64:0], [i64:8, i64:9]], \
+         [[i64:2, \":0\"], [i64:8, \"1:9\"]]]"
+    );
+    FuseExpect::Jit
+);
+
 run!(
     fused_arith_with_bottom_operand,
     r#"{

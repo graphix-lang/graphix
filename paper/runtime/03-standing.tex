@@ -38,11 +38,11 @@ the caught-up and born marks maps every tag to one of the model's four kinds. Th
 reads and writes the same two words with the same bits, so a production crosses
 between the walker and a kernel with no conversion but a bottom's placeholder.
 
-Tags combine as productions do. Of the first five rows, each but \sym{BORN} has the
-bits of the one above it and one more, and \sym{BORN} has a bit no other has, so
-\sym{Tag::join} ORs the bottom bit and ANDs the other
-four, and a value stays born only where all it consumed is: one fired input makes a fire, and a join is moved only where it is \emph{quiet},
-that is standing, with no input fired, and an input moved. This is the model's
+Tags combine as productions do. Each of \sym{FIRED}, \sym{CAUGHT_UP}, \sym{MOVED} and
+\sym{STALE} has the bits of the one before it and one more, and \sym{BORN} has a bit no
+other has. So \sym{Tag::join} ORs the bottom bit and ANDs the other four: one fired input
+makes a fire, a value stays born only where all it consumed is, and a join is moved only
+where it is \emph{quiet}, that is standing, with no input fired, and an input moved. This is the model's
 $\otimes$ with three marks beside it.
 
 \subsection{Riding}
