@@ -403,36 +403,6 @@ pub(super) fn fields_in_own_class(
     a: &[Value],
     form: Form,
 ) -> bool {
-    // XCR claude for claude: [bug/medium] This never asks whether `fs` has fields the
-    // data lacks, so a struct member that must fill one with null ranks beside the
-    // member the data names in full, and an empty array passes for any struct. `{b: 1}`
-    // published and subscribed as `[{b: i64}, {a: [i64, null], b: i64}]` comes back as
-    // `{a: null, b: 1}` (name the extra field `z` and it comes back whole), and `[]`
-    // over `[{a: [i64, null]}, Array<i64>]` comes back as `{a: null}`, so a select on
-    // either takes the wrong arm. Try a member the data names in full before one with a
-    // field to fill, as a member that would drop a field already waits for one that
-    // reads the struct whole, and never rank an empty array as a struct. The last group
-    // needs the same order: data `[["b", "7"]]` over that union reads there as `{a:
-    // null, b: 7}`. A struct with a field to fill still comes before the array members,
-    // as a struct does now. probe:
-    // design/review-2026-12-26/repro/t-cast-omitted-field-beats-exact-member.gx
-    // (t-cast-04)
-    // 2026-12-27 claude: t-cast-03 changed fields_in_own_class: it takes the Form its
-    // values are judged in, and in_own_class calls it for a nested struct only where
-    // the data has as many pairs as the type has fields. The top-level rank (the fit
-    // closure in cast_member) still calls it with no such check: that is this CR. A
-    // member whose nested part is now in class ranks in the same group as one that
-    // omits a field, so the fix should cover that case too.
-    // 2026-12-28 claude: A struct member with a field to fill now ranks apart from one
-    // naming every field (Type::cast_member, lacks_field): it still comes before the
-    // array members, but waits for every tuple, struct or abstract member the data is
-    // written as, in either form; among the members that convert it follows a struct
-    // that fills nothing; an empty array ranks no struct. Fails without it:
-    // typ::cast::tests::a_union_fills_a_field_only_where_no_member_is_written_so,
-    // lang::cr_select_cast::a_union_fills_no_field_of_published_data_another_member_wrote.
-    // One judgment left as the CR words it: a writer's Array<(string, i64)> [("b", 1)]
-    // still reads as the fill struct over [{a: [i64, null], b: i64}, Array<Any>], which
-    // no writer of that struct emits.
     a.iter().all(|p| match p {
         Value::Array(kv) if kv.len() == 2 => match (&kv[0], &kv[1]) {
             (Value::String(n), x) => fs
