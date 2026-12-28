@@ -8599,6 +8599,120 @@ run!(
     prints(r#"[false, true, "+1"]"#)
 );
 
+// A statement that only builds values runs no method, so a `let` a core method
+// reads may stand below it, and every other statement that mentions the type,
+// the `let` itself included, stands below what the method reads.
+run!(
+    core_trait_reads_constants_of_the_type,
+    r#"{
+        type Sev = Abstract<string>;
+        let base = str::concat("lo", "w");
+        let low = Sev(base);
+        let high = Sev("high");
+        let order = [low, high];
+        let rank = |s: Sev| array::fold(array::enumerate(order), -1, |r, (i, o)| select o.0 == s.0 { true => i, false => r });
+        impl Ord for Sev { let cmp = |a, b| Ord::cmp(rank(a), rank(b)) };
+        (low < high, high < low, map::len({high => 1, low => 2, Sev("low") => 3}))
+    }"#,
+    prints("[true, false, i64:2]")
+);
+
+macro_rules! core_trait_reads_k {
+    ($($name:ident: $above:literal, $pred:expr, $fuse:ident);+ $(;)?) => {$(
+        run!(
+            $name,
+            concat!(
+                "{ type P = Abstract<i64>; ",
+                $above,
+                "; impl Eq for P { let eq = |a, b| a.0 % k == b.0 % k }; (r, P(1) == P(11), P(1) == P(2)) }"
+            ),
+            $pred;
+            FuseExpect::$fuse
+        );
+    )+};
+}
+
+core_trait_reads_k! {
+    core_trait_capture_below_a_function_and_data:
+        "let f = |x: i64| P(x) == P(2); let s = {f, a: [P(1)], b: [<P(2)>], c: `X((P(3), null))}; \
+         let (g, _) = (s, 1); let r = 0; let k = 10",
+        prints("[i64:0, true, false]"), Jit;
+    core_trait_capture_below_an_annotated_literal:
+        "let r: [P, i64] = 1; let k = 10",
+        prints("[i64:1, true, false]"), Jit;
+    core_trait_capture_below_a_block_that_builds:
+        "let r = { let a = 3; let b = P(a); [b]; a }; let k = 10",
+        prints("[i64:3, true, false]"), Jit;
+    core_trait_capture_below_a_call_of_a_function_refused:
+        "let f = |x: i64| P(x) == P(2); let r = f(12); let k = 10",
+        refused("captures `k` (declared at line: 1, column: 90), which is evaluated after `P` is used at line: 1, column: 79 (`f(12)`); move `let k` above the use"),
+        None;
+    core_trait_capture_below_a_call_through_two_functions_refused:
+        "let f = |x: i64| P(x) == P(2); let g = |x| f(x); let r = g(12); let k = 10",
+        refused("(`g(12)`); move `let k` above the use"), None;
+    core_trait_capture_below_a_call_of_a_destructured_function_refused:
+        "let f = |x: i64| P(x) == P(2); let (g, _) = (f, 1); let r = g(12); let k = 10",
+        refused("(`g(12)`); move `let k` above the use"), None;
+    core_trait_capture_below_a_callback_refused:
+        "let f = |x: i64| P(x) == P(2); let r = array::map([12], f); let k = 10",
+        refused("(`array::map([12], f)`); move `let k` above the use"), None;
+    core_trait_capture_below_a_default_refused:
+        "let f = |#b = P(12) == P(2), x| (b, x); let r = f(1); let k = 10",
+        refused("(`f(1)`); move `let k` above the use"), None;
+    core_trait_capture_below_a_map_in_a_tuple_refused:
+        "let r = ({P(1) => 1}, 1); let k = 10",
+        refused("(`{P(1) => 1}`); move `let k` above the use"), None;
+    core_trait_capture_whose_initializer_compares_refused:
+        "let r = 0; let k = select P(1) == P(2) { true => 1, false => 10 }",
+        refused("captures `k` (declared at line: 1, column: 55), whose own initializer uses `P` at line: 1, column: 66 (`P(1) == P(2)`), before `k` has a value; have `let k` only build values"),
+        None;
+    core_trait_capture_whose_initializer_keys_a_map_refused:
+        "let r = 0; let k = map::len({P(1) => 1, P(2) => 2})",
+        refused("whose own initializer uses `P`"), None;
+    core_trait_capture_whose_initializer_calls_a_function_refused:
+        "let f = |x: i64| P(x) == P(2); let r = 0; let k = { let b = f(12); select b { true => 1, false => 10 } }",
+        refused("whose own initializer uses `P` at line: 1, column: 100 (`f(12)`)"), None;
+}
+
+run!(
+    core_trait_capture_below_constants_in_an_arm,
+    r#"{
+        type P = Abstract<i64>;
+        select true {
+            true => {
+                let a = P(3);
+                let k = P(10);
+                impl Eq for P { let eq = |a, b| a.0 % k.0 == b.0 % k.0 };
+                (a == P(13), a == P(4))
+            },
+            false => (false, false)
+        }
+    }"#,
+    prints("[true, false]")
+);
+
+run!(
+    core_trait_capture_below_a_call_into_a_module_refused,
+    refused("(`a::g(12)`); move `let k` above the use"),
+    "/test.gx" => "mod p;\nlet result = p::r",
+    "/test/p.gxi" => "type P = Abstract<i64>;\nimpl Eq for P;\nval r: bool;\nmod a;",
+    "/test/p.gx" => "mod a;\nlet r = a::g(12);\nlet k = 10;\n\
+        impl Eq for P { let eq = |a, b| a.0 % k == b.0 % k }",
+    "/test/p/a.gxi" => "val g: fn(x: i64) -> bool;",
+    "/test/p/a.gx" => "use super::P;\nlet g = |x| P(x) == P(2);\nlet low = P(3)"
+);
+
+run!(
+    core_trait_capture_below_a_module_of_functions,
+    is(Value::Bool(true)),
+    "/test.gx" => "mod p;\nlet result = p::r",
+    "/test/p.gxi" => "type P = Abstract<i64>;\nimpl Eq for P;\nval r: bool;\nmod a;",
+    "/test/p.gx" => "mod a;\nlet k = 10;\n\
+        impl Eq for P { let eq = |a, b| a.0 % k == b.0 % k };\nlet r = a::g(12)",
+    "/test/p/a.gxi" => "val g: fn(x: i64) -> bool;",
+    "/test/p/a.gx" => "use super::P;\nlet g = |x| P(x) == P(2);\nlet low = P(3)"
+);
+
 // rev1227-10: D101(a) text-order rule catches indirect uses through structs,
 // arrays, references, let mut, selects, trait methods/defaults, and sibling
 // module interface vals.
@@ -9125,7 +9239,8 @@ run!(
 // Blocker 3 regressions: D101(a) text-order capture check catches scoped
 // `select` type predicates (in blocks and modules), `P(_)` constructor
 // patterns, and `let` type annotations (named and `_`) while keeping
-// `let zero: P = P(0)` allowed.
+// `let zero: P = P(0)` allowed. An annotated `let` counts when its value does
+// more than build.
 run!(
     core_trait_capture_below_select_type_pred_in_block_refused,
     r#"{
@@ -9174,7 +9289,7 @@ run!(
     core_trait_capture_below_bind_type_annotation_refused,
     r#"{
         type P = Abstract<i64>;
-        let x: [P, i64] = 1;
+        let x: [P, i64] = max(1, 2);
         let k = 10;
         impl Eq for P { let eq = |a, b| a.0 + k == b.0 + k };
         x
@@ -9187,7 +9302,7 @@ run!(
     core_trait_capture_below_wildcard_bind_type_annotation_refused,
     r#"{
         type P = Abstract<i64>;
-        let _: [P, i64] = 1;
+        let _: [P, i64] = max(1, 2);
         let k = 10;
         impl Eq for P { let eq = |a, b| a.0 + k == b.0 + k };
         P(1) == P(2)

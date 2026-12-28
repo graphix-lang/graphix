@@ -429,9 +429,26 @@ times as the comparison needs, a sort or a map lookup included, so core
 declares it `#[pure]`: a body that counts, prints, waits on a timer, or
 captures a `let mut` binding (written or not) is a compile error. Any
 `let` captured by an `Eq`, `Ord`, `Display`, or `Cast` implementation
-must stand above the first statement that mentions the type (other than
-the type's own declaration and the `let` itself) — declare such
-constants right after the `type` declaration or above it. Direct
+must stand above the first use of the type: a statement that mentions it,
+itself or through a function it names, and does more than build values.
+Literals, constructors, functions, tuples, structs, arrays and reads of
+other `let`s only build values, so constants of the type may stand in any
+order:
+
+```graphix
+type Level = Abstract<string>;
+let low = Level("low");
+let high = Level("high");
+impl Ord for Level {
+    let cmp = |a, b| Ord::cmp(a.0 == high.0, b.0 == high.0)
+};
+"[low < high]"
+```
+
+A map literal compares its keys, so it is a use, and so is a call or an
+operator. The `let` itself is held to this too: `let n =
+map::len({Level("low") => 1})` cannot be read by `Level`'s `Ord`, which
+would run before `n` has a value. Direct
 self-dispatch inside an `Eq`, `Ord`, or `Display` implementation (`a ==
 b`, `a < b`, `"[w]"`) is also refused at compile time — compare or format
 the payload (`a.0`) instead (structural recursion on pattern-bound

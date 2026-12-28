@@ -1050,42 +1050,245 @@ fn static_lambda_def<'a>(ctx: &'a CompileCtx, id: BindId) -> Option<&'a LambdaDe
     )
 }
 
-fn find_expr_by_ids<'a>(e: &'a Expr, ids: &AHashSet<ExprId>) -> Option<&'a Expr> {
-    crate::stack::ensure_sufficient(|| {
-        if ids.contains(&e.id) && !e.mentions_lowered() {
-            return Some(e);
-        }
-        let mut found = None;
-        e.for_each_child(&mut |c| {
-            if found.is_none() {
-                found = find_expr_by_ids(c, ids);
-            }
-        });
-        found
-    })
+/// What a piece of text names of the types whose impls read a `let`, and the
+/// bindings it reads, whose own text may name more.
+#[derive(Default)]
+struct Named {
+    types: LPooled<IntSet<AbstractId>>,
+    reads: LPooled<Vec<BindId>>,
 }
 
-fn collect_lambda_mentions(
-    def: &LambdaDef,
-    pending: &IntSet<AbstractId>,
-    ctx: &CompileCtx,
-    hits: &mut IntSet<AbstractId>,
-    hit_eids: &mut AHashMap<AbstractId, AHashSet<ExprId>>,
-) {
-    def.sig().for_each_type(&mut |part| {
-        collect_pending_ids(part, pending, &ctx.env, hits);
-    });
-    let mut local_hits: LPooled<IntSet<AbstractId>> = LPooled::take();
-    def.for_each_table_expr_type(&mut |_, eid, t| {
-        local_hits.clear();
-        collect_pending_ids(t, pending, &ctx.env, &mut local_hits);
-        for &tid in local_hits.iter() {
-            hits.insert(tid);
-            if let Some(eid) = eid {
-                hit_eids.entry(tid).or_default().insert(eid);
+/// An expression and the ones it stands in.
+struct Site<'a> {
+    spec: &'a Expr,
+    within: Option<&'a Site<'a>>,
+}
+
+impl<'a> Site<'a> {
+    fn chain(&self) -> impl Iterator<Item = &Site<'a>> {
+        std::iter::successors(Some(self), |s| s.within)
+    }
+}
+
+/// Whether `n` does no more than put its children's values together, so it
+/// can run no trait method. A map literal compares its keys.
+fn only_builds(n: &Node) -> bool {
+    use NodeView as V;
+    match n.view() {
+        V::Constant(_)
+        | V::Nop(_)
+        | V::TypeDef(_)
+        | V::Lambda(_)
+        | V::Ref(_)
+        | V::Bind(_)
+        | V::ExplicitParens(_)
+        | V::Construct(_)
+        | V::Variant(_)
+        | V::Tuple(_)
+        | V::Struct(_)
+        | V::Array(_)
+        | V::ListLit(_) => true,
+        V::Block(_) | V::Module(_) => !matches!(n.spec().kind, ExprKind::Trait(_)),
+        _ => false,
+    }
+}
+
+/// The walk of a unit's statements in text order that finds the first use
+/// of a type before a `let` its core impls read.
+struct Uses<'a, 'c> {
+    ctx: &'c CompileCtx,
+    lets: &'c IntMap<BindId, &'a Bind>,
+    targets: &'c [(AbstractId, SmallVec<[CoreCapture<'a>; 4]>)],
+    /// The targets that read a `let` not yet in `bound`.
+    pending: LPooled<IntSet<AbstractId>>,
+    bound: LPooled<IntSet<BindId>>,
+    /// The bindings whose text [`Self::used`] has looked in.
+    searched: LPooled<IntSet<BindId>>,
+}
+
+impl<'a> Uses<'a, '_> {
+    fn name_type(&self, t: &Type, named: &mut Named) {
+        collect_pending_ids(t, &self.pending, &self.ctx.env, &mut named.types)
+    }
+
+    fn name_pattern(&self, p: &StructPatternNode, named: &mut Named) {
+        collect_struct_pattern_pending(p, &self.pending, &self.ctx.env, &mut named.types)
+    }
+
+    fn name_let(&self, b: &Bind, named: &mut Named) {
+        self.name_type(&b.typ, named);
+        self.name_pattern(&b.pattern, named);
+        b.pattern.ids(&mut |id| {
+            if let Some(bind) = self.ctx.env.by_id.get(&id) {
+                self.name_type(&bind.typ, named);
+            }
+        });
+    }
+
+    /// What `n` names itself, its children left out.
+    fn name_node(&self, n: &Node, named: &mut Named) {
+        match n.view() {
+            NodeView::TypeDef(_)
+            | NodeView::Constant(_)
+            | NodeView::Nop(_)
+            | NodeView::Block(_)
+            | NodeView::Module(_)
+            | NodeView::ExplicitParens(_) => (),
+            NodeView::Bind(b) => self.name_let(b, named),
+            NodeView::Impl(im) => self.name_type(&im.def.target, named),
+            NodeView::Lambda(l) => {
+                let Some(def) = l.def_value().downcast_ref::<LambdaDef>() else { return };
+                def.sig().for_each_type(&mut |t| self.name_type(t, named));
+                def.for_each_table_expr_type(&mut |_, _, t| self.name_type(t, named));
+                def.captured_ids(&mut |id| named.reads.push(id));
+            }
+            view => {
+                self.name_type(n.typ(), named);
+                match view {
+                    NodeView::Ref(r) => named.reads.push(r.id),
+                    NodeView::TypeCast(tc) => self.name_type(&tc.target, named),
+                    NodeView::Select(sel) => {
+                        for (pat, _) in sel.arms.iter() {
+                            self.name_type(&pat.type_predicate, named);
+                            self.name_pattern(&pat.structure_predicate, named);
+                        }
+                    }
+                    _ => (),
+                }
             }
         }
-    });
+    }
+
+    fn search_let(&mut self, b: &Bind, named: &mut Named) {
+        let mut again = false;
+        b.pattern.ids(&mut |id| {
+            for id in self.ctx.static_callees.variable(id) {
+                again |= !self.searched.insert(id);
+            }
+        });
+        if !again {
+            self.name_let(b, named);
+            self.search(&b.node, named);
+        }
+    }
+
+    fn search(&mut self, n: &Node, named: &mut Named) {
+        crate::stack::ensure_sufficient(|| match n.view() {
+            NodeView::Bind(b) => self.search_let(b, named),
+            _ => {
+                self.name_node(n, named);
+                n.for_each_child(&mut |c| self.search(c, named));
+            }
+        })
+    }
+
+    /// Something that may run a method of the types `named` holds stands at
+    /// `site`: refuse if one of them reads a `let` that has no value yet.
+    fn used(&mut self, named: &mut Named, site: &Site<'_>) -> Result<()> {
+        while let Some(id) = named.reads.pop() {
+            if let Some(b) = self.lets.get(&id).copied()
+                && !self.searched.contains(&id)
+            {
+                self.search_let(b, named);
+            }
+        }
+        let late =
+            self.targets.iter().filter(|(id, _)| named.types.contains(id)).find_map(
+                |(_, caps)| caps.iter().find(|c| !self.bound.contains(&c.cap_id)),
+            );
+        named.types.clear();
+        late.map_or(Ok(()), |cap| Err(self.refusal(cap, site)))
+    }
+
+    fn refusal(&self, cap: &CoreCapture<'_>, site: &Site<'_>) -> anyhow::Error {
+        let (name, pos) = self
+            .ctx
+            .env
+            .by_id
+            .get(&cap.cap_id)
+            .map(|b| (b.name.as_str(), b.pos))
+            .unwrap_or(("?", SourcePosition::default()));
+        let at = site
+            .chain()
+            .map(|s| s.spec)
+            .find(|e| !e.mentions_lowered())
+            .unwrap_or(site.spec);
+        let typ = &cap.im.def.target;
+        let own = self
+            .lets
+            .get(&cap.cap_id)
+            .is_some_and(|b| site.chain().any(|s| s.spec.id == b.spec.id));
+        let why = match own {
+            true => format_compact!(
+                "whose own initializer uses `{typ}` at {} (`{at}`), before `{name}` has \
+                 a value; have `let {name}` only build values (literals, constructors, \
+                 functions, tuples, structs, arrays and reads of other `let`s), and \
+                 compute what it needs without `{typ}` in a `let` above it",
+                at.pos
+            ),
+            false => format_compact!(
+                "which is evaluated after `{typ}` is used at {} (`{at}`); move `let \
+                 {name}` above the use",
+                at.pos
+            ),
+        };
+        anyhow!(
+            "impl {} for {typ}: method {} captures `{name}` (declared at {pos}), {why}",
+            cap.im.trait_def.name,
+            cap.method,
+        )
+        .at(&cap.im.spec)
+    }
+
+    fn bind(&mut self, b: &Bind) {
+        b.pattern.ids(&mut |id| self.bound.extend(self.ctx.static_callees.variable(id)));
+        for (id, caps) in self.targets.iter() {
+            if caps.iter().all(|c| self.bound.contains(&c.cap_id)) {
+                self.pending.remove(id);
+            }
+        }
+    }
+
+    /// Walk `n` and add what it names to `outer`, less what a use inside it
+    /// already answered for. True if `n` only builds values.
+    fn walk(
+        &mut self,
+        n: &Node,
+        within: Option<&Site<'_>>,
+        outer: &mut Named,
+    ) -> Result<bool> {
+        if self.pending.is_empty() {
+            return Ok(true);
+        }
+        crate::stack::ensure_sufficient(|| {
+            let site = Site { spec: n.spec(), within };
+            let mut named = Named::default();
+            let assembles = only_builds(n);
+            let mut builds = assembles;
+            let mut res = Ok(());
+            n.for_each_child(&mut |c| {
+                if res.is_ok() {
+                    res = self.walk(c, Some(&site), &mut named).and_then(|b| {
+                        builds &= b;
+                        if assembles { Ok(()) } else { self.used(&mut named, &site) }
+                    });
+                }
+            });
+            res?;
+            self.name_node(n, &mut named);
+            // a list's statements each answered for themselves
+            let list = matches!(n.view(), NodeView::Block(_) | NodeView::Module(_));
+            if !builds && !list {
+                self.used(&mut named, &site)?;
+            }
+            if let NodeView::Bind(b) = n.view() {
+                self.bind(b);
+            }
+            outer.types.extend(named.types.drain());
+            outer.reads.append(&mut named.reads);
+            Ok(builds)
+        })
+    }
 }
 
 // CR claude for claude: [bug/medium] A `let` inside a captured `let`'s own initializer
@@ -1095,6 +1298,13 @@ fn collect_lambda_mentions(
 // above the use. (rev1227-09) is fixed only for an initializer without a block. Do not
 // collect a `let` that sits inside a captured one. b30e3195f accepts it. probe:
 // design/review-2026-12-26/repro/rev1228-11-capture-inner-let-refused.gx (rev1228-11)
+// 2026-12-28 claude: The commit that closes rev1228-13 (D102 (a)) already changes this
+// one: a let inside the captured let is bound as the walk passes it, so off is no
+// longer the one named, and a block that only builds values ({ let one = V(1); let off
+// = 1; V(off) }) is accepted. The probe itself is still refused, now naming zero: its
+// initializer does more than build (one.0 - off), which the ruling's list makes a use
+// of V, the captured let included. Whether to go further (field reads and arithmetic
+// can run no core method) is a change to only_builds in coretraits.rs.
 fn collect_value_captures(
     start: &LambdaDef,
     defined_binds: &IntMap<BindId, &Bind>,
@@ -1156,7 +1366,7 @@ fn collect_value_captures(
     }
 }
 
-// CR claude for claude: [bug/medium] D101 exempts "the `let` itself", so a method may
+// XCR claude for claude: [bug/medium] D101 exempts "the `let` itself", so a method may
 // read a `let` whose own initializer compares the type: `let n = map::len({V(1) => 1,
 // V(2) => 2, V(3) => 3}); impl Ord for V { .. n .. }` runs `cmp` before `n` has a value
 // and prints `1 true` with no message (02006be5a refused it). The other way round, two
@@ -1172,12 +1382,18 @@ fn collect_value_captures(
 // values (literals, constructors, functions, tuples, structs, arrays, reads of other
 // such `let`s, but no map literal) is not a use of the type. Every other statement that
 // mentions it is, the captured `let` included.
+// 2026-12-28 claude: D102 (a) built: only_builds in coretraits.rs says which nodes only
+// put values together, and Uses::walk refuses at the first statement that mentions the
+// type and does more, the captured let's own initializer included. A let that only
+// builds passes on what it mentions to whoever reads its name (f(1) of a function that
+// compares is a use, the let f is not); no call is followed. Fail without it:
+// lang::traits::core_trait_reads_constants_of_the_type, core_trait_capture_below_* and
+// core_trait_capture_whose_initializer_*.
 /// Verify two invariants on core-trait (`Eq`/`Ord`/`Display`/`Cast`) impls
 /// across `roots`:
-/// 1. D101(a): a core-trait impl method may read a `let` only if that `let`
-///    stands above the first statement that mentions the type (other than
-///    the type's own declaration and the `let` itself), naming the `let` to
-///    move up.
+/// 1. A core-trait impl method may read a `let` only if that `let` stands
+///    above the first use of the type: a statement that mentions it, by a
+///    type or by a name whose text does, and does more than build values.
 /// 2. Warn when a late `impl Ord` arrives in a later input than its type's
 ///    declaration, or when a dynamic module reload changes a `sig`-declared
 ///    `Ord` method's text, since maps already keyed by the type keep their
@@ -1320,50 +1536,6 @@ pub(crate) fn check_core_impl_captures(
         return Ok(());
     }
 
-    let mut pending: LPooled<IntSet<AbstractId>> =
-        targets.iter().map(|(id, _)| *id).collect();
-    let mut bound: LPooled<IntSet<BindId>> = LPooled::take();
-
-    fn refusal(
-        pending_cap: &CoreCapture<'_>,
-        at_spec: &Expr,
-        ctx: &CompileCtx,
-    ) -> anyhow::Error {
-        let (bname, bpos) = ctx
-            .env
-            .by_id
-            .get(&pending_cap.cap_id)
-            .map(|b| (b.name.as_str(), b.pos))
-            .unwrap_or(("?", SourcePosition::default()));
-        anyhow!(
-            "impl {} for {}: method {} captures `{bname}` (declared at {bpos}), which \
-             is evaluated after `{}` is used at {} (`{at_spec}`); move `let {bname}` \
-             above the use",
-            pending_cap.im.trait_def.name,
-            pending_cap.im.def.target,
-            pending_cap.method,
-            pending_cap.im.def.target,
-            at_spec.pos,
-        )
-        .at(&pending_cap.im.spec)
-    }
-
-    fn first_pending<'a, 'b>(
-        targets: &'b [(AbstractId, SmallVec<[CoreCapture<'a>; 4]>)],
-        hits: &IntSet<AbstractId>,
-        bound: &IntSet<BindId>,
-    ) -> Option<(AbstractId, &'b CoreCapture<'a>)> {
-        for (target_id, caps) in targets.iter() {
-            if !hits.contains(target_id) {
-                continue;
-            }
-            if let Some(cap) = caps.iter().find(|c| !bound.contains(&c.cap_id)) {
-                return Some((*target_id, cap));
-            }
-        }
-        None
-    }
-
     // CR claude for claude: [bug/medium] The rule of D101 looks for the first statement
     // that mentions the type, but an impl can run before that. `let r = T::m(1); let k
     // = 10; impl Ord for P { .. k .. }; impl T for i64 { let m = |x| map::len({P(x) =>
@@ -1373,140 +1545,16 @@ pub(crate) fn check_core_impl_captures(
     // mentions the type as standing at the first mention of its trait or its target.
     // Every build so far has this. probe:
     // design/review-2026-12-26/repro/rev1228-12-capture-late-trait-impl.gx (rev1228-12)
-    fn walk_order<'a>(
-        n: &'a Node,
-        ctx: &CompileCtx,
-        targets: &[(AbstractId, SmallVec<[CoreCapture<'a>; 4]>)],
-        pending: &mut IntSet<AbstractId>,
-        bound: &mut IntSet<BindId>,
-        fallback_spec: &'a Expr,
-    ) -> Result<()> {
-        if pending.is_empty() {
-            return Ok(());
-        }
-        let clean_spec =
-            if !n.spec().mentions_lowered() { n.spec() } else { fallback_spec };
-        crate::stack::ensure_sufficient(|| match n.view() {
-            NodeView::Bind(b) => {
-                b.pattern.ids(&mut |id| {
-                    for alias in ctx.static_callees.variable(id) {
-                        bound.insert(alias);
-                    }
-                });
-                for (target_id, caps) in targets.iter() {
-                    if pending.contains(target_id)
-                        && caps.iter().all(|c| bound.contains(&c.cap_id))
-                    {
-                        pending.remove(target_id);
-                    }
-                }
-                if pending.is_empty() {
-                    return Ok(());
-                }
-                walk_order(&b.node, ctx, targets, pending, bound, clean_spec)?;
-                if pending.is_empty() {
-                    return Ok(());
-                }
-                let mut hits: LPooled<IntSet<AbstractId>> = LPooled::take();
-                collect_pending_ids(&b.typ, pending, &ctx.env, &mut hits);
-                collect_struct_pattern_pending(&b.pattern, pending, &ctx.env, &mut hits);
-                b.pattern.ids(&mut |id| {
-                    if let Some(bind) = ctx.env.by_id.get(&id) {
-                        collect_pending_ids(&bind.typ, pending, &ctx.env, &mut hits);
-                    }
-                });
-                if let Some((_, cap)) = first_pending(targets, &hits, bound) {
-                    return Err(refusal(cap, clean_spec, ctx));
-                }
-                Ok(())
-            }
-            NodeView::TypeDef(_) | NodeView::Constant(_) | NodeView::Nop(_) => Ok(()),
-            NodeView::Impl(im) => {
-                let mut hits: LPooled<IntSet<AbstractId>> = LPooled::take();
-                collect_pending_ids(&im.def.target, pending, &ctx.env, &mut hits);
-                if let Some((_, cap)) = first_pending(targets, &hits, bound) {
-                    return Err(refusal(cap, clean_spec, ctx));
-                }
-                walk_order(&im.body, ctx, targets, pending, bound, clean_spec)
-            }
-            NodeView::Block(_) | NodeView::Module(_) | NodeView::ExplicitParens(_) => {
-                let mut res = Ok(());
-                n.for_each_child(&mut |c| {
-                    if res.is_ok() && !pending.is_empty() {
-                        res = walk_order(c, ctx, targets, pending, bound, clean_spec);
-                    }
-                });
-                res
-            }
-            NodeView::Lambda(l) => {
-                let Some(def) = l.def_value().downcast_ref::<LambdaDef>() else {
-                    return Ok(());
-                };
-                let mut hits: LPooled<IntSet<AbstractId>> = LPooled::take();
-                let mut hit_eids: LPooled<AHashMap<AbstractId, AHashSet<ExprId>>> =
-                    LPooled::take();
-                collect_lambda_mentions(def, pending, ctx, &mut hits, &mut hit_eids);
-                if let Some((tid, cap)) = first_pending(targets, &hits, bound) {
-                    let at_spec = hit_eids
-                        .get(&tid)
-                        .and_then(|eids| find_expr_by_ids(n.spec(), eids))
-                        .unwrap_or(clean_spec);
-                    return Err(refusal(cap, at_spec, ctx));
-                }
-                Ok(())
-            }
-            _ => {
-                let mut hits: LPooled<IntSet<AbstractId>> = LPooled::take();
-                collect_pending_ids(n.typ(), pending, &ctx.env, &mut hits);
-                match n.view() {
-                    NodeView::TypeCast(tc) => {
-                        collect_pending_ids(&tc.target, pending, &ctx.env, &mut hits);
-                    }
-                    NodeView::Select(sel) => {
-                        for (pat, _) in sel.arms.iter() {
-                            collect_pending_ids(
-                                &pat.type_predicate,
-                                pending,
-                                &ctx.env,
-                                &mut hits,
-                            );
-                            collect_struct_pattern_pending(
-                                &pat.structure_predicate,
-                                pending,
-                                &ctx.env,
-                                &mut hits,
-                            );
-                        }
-                    }
-                    _ => (),
-                }
-                if !hits.is_empty() && !n.spec().mentions_lowered() {
-                    if let Some((_, cap)) = first_pending(targets, &hits, bound) {
-                        return Err(refusal(cap, n.spec(), ctx));
-                    }
-                }
-                let mut res = Ok(());
-                n.for_each_child(&mut |c| {
-                    if res.is_ok() && !pending.is_empty() {
-                        res = walk_order(c, ctx, targets, pending, bound, clean_spec);
-                    }
-                });
-                res?;
-                if !hits.is_empty()
-                    && let Some((_, cap)) = first_pending(targets, &hits, bound)
-                {
-                    return Err(refusal(cap, clean_spec, ctx));
-                }
-                Ok(())
-            }
-        })
-    }
-
+    let mut uses = Uses {
+        ctx,
+        lets: &defined_binds,
+        targets: &targets,
+        pending: targets.iter().map(|(id, _)| *id).collect(),
+        bound: LPooled::take(),
+        searched: LPooled::take(),
+    };
     for r in roots {
-        if pending.is_empty() {
-            break;
-        }
-        walk_order(r, ctx, &targets, &mut pending, &mut bound, r.spec())?;
+        uses.walk(r, None, &mut Named::default())?;
     }
     Ok(())
 }

@@ -434,11 +434,20 @@ dispatchers work on every value, and a known type holds all three but for
 what `==` and `<` refuse and the unions `Display::fmt` does (above); a
 declared variable holds the ones its bound implies. A core-trait impl
 method (`Eq`, `Ord`, `Display`, or `Cast`)
-may capture a `let` only if that `let` stands above the first statement
-in the compilation unit that mentions the type (other than the type's
-own declaration and the `let` itself — `coretraits::check_core_impl_captures`,
-checked in a single text-order walk with deterministic source-order
-reporting), and a dynamic module may not implement a core trait for a
+may capture a `let` only if that `let` stands above the first use of the
+type in the compilation unit (`coretraits::check_core_impl_captures`, one
+walk in text order). A use is a statement that mentions the type and does
+more than build values, the captured `let`'s own initializer included. One
+that only builds values can run no method: literals, constructors,
+functions, tuples, structs, arrays, lists, reads of `let`s, and a block of
+such statements (`only_builds`; a map literal compares its keys, and any
+operator, access, call or interpolation may run code). A statement mentions
+the type by a type it holds or by reading a name whose own text mentions it,
+so the call `f(1)` of a function that compares is a use where the `let f` is
+not; no call is followed. The refusal names the `let` and says to move it
+above the use, or, where its own initializer is the use, to have it only
+build values (pins `lang::traits::core_trait_reads_*`,
+`core_trait_capture_*`). A dynamic module may not implement a core trait for a
 `sig`-declared type without declaring the `impl` in `sig`. Maps built
 before a late `impl Ord` arrives (e.g. in a later REPL input) or before
 a dynamic module reload changes a `sig`-declared `Ord` method's text

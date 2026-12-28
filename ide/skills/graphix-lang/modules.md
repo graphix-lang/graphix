@@ -146,6 +146,18 @@ no "string does not contain i64" let f = |c: Collection<string>| 1; f([1])
 no "CoreCollection is sealed" type Bag<'a> = Abstract<Array<'a>>; impl Collection for Bag<'_> { let fold = |b, init, f| array::fold(b.0, init, f); let filter_map = |b, f| Bag(array::filter_map(b.0, f)); let flat_map = |b, f| Bag(array::flat_map(b.0, |x| f(x).0)) }; impl CoreCollection for Bag<'_> {}; 1
 ```
 
+A `let` that an `Eq`, `Ord`, `Display` or `Cast` impl reads stands above the
+first use of the type, a statement that mentions it (itself or through a
+function it names) and does more than build values. Constructors, literals,
+functions, tuples, structs, arrays and reads of other `let`s build values; a
+map literal, a call or an operator does more, in the `let` itself too.
+
+```graphix,cases
+ok type V = Abstract<i64>; let lo = V(1); let hi = V(9); impl Ord for V { let cmp = |a, b| Ord::cmp(a.0 % hi.0 + lo.0, b.0 % hi.0 + lo.0) }; V(9) < V(1)
+no "move `let k` above the use" type V = Abstract<i64>; let r = V(1) == V(2); let k = 10; impl Eq for V { let eq = |a, b| a.0 % k == b.0 % k }; r
+no "move `let k` above the use" type V = Abstract<i64>; let f = |x| V(x) == V(2); let r = f(1); let k = 10; impl Eq for V { let eq = |a, b| a.0 % k == b.0 % k }; r
+no "whose own initializer uses `V`" type V = Abstract<i64>; let n = map::len({V(1) => 1, V(2) => 2}); impl Ord for V { let cmp = |a, b| Ord::cmp(a.0 % n, b.0 % n) }; n
+```
 
 Dispatch is static on the self argument's type; a union self tests
 each member and calls its method, and fires as a call does (when the
