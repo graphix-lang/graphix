@@ -1792,39 +1792,6 @@ impl Solving {
                         actions.push(StripAction::Shaped(shape));
                         any_strip_ready = true;
                     } else if varies {
-                        // CR claude for claude: [bug/medium] A `?` or `$` is refused
-                        // here whenever its operand's cell is quantified, even when
-                        // everything that reaches the cell is decided. A let becomes
-                        // quantified as soon as the function returns it, so `|x: [i64,
-                        // null]| { let y = x; println("[y$]"); y }` is refused as "not
-                        // known here" though `x` is annotated. So are the same body
-                        // over `cast<i64>(s)`, `sys::fs::read_all(p)` or `a[0]`, and
-                        // `|rows: Array<{age: [i64, null], name: string}>|
-                        // array::filter(rows, |r| r.age$ > 3)`. A `select` over the
-                        // same operand is accepted, and so is the strip once the let is
-                        // not returned. design/tvar_constraints.md says such a strip is
-                        // paid when the scheme closes, by the operand's shape. Try the
-                        // shape from the operand's lower bounds first (`shaped`,
-                        // looking through open cells whose own lower bounds are all
-                        // decided). Keep the refusal where a lower bound is undecided,
-                        // and where the cell is a parameter a caller of the
-                        // definition's result can still feed: in `|a: [i64, null]| {
-                        // let s = {h: |x| x$}; (s.h(a), s) }` the call inside gives `x`
-                        // a decided lower bound, but a later `s.h(error(`E))` widens
-                        // it. A callback's parameter that does not leave the definition
-                        // is not such a cell. probe:
-                        // design/review-2026-12-26/repro/c-error-op-strip-of-returned-let.gx
-                        // (c-error-op-01)
-                        // 2026-12-27 claude: The fix of (rev1228-19) pays a quantified
-                        // operand by its shape (Solving::given_by_instances,
-                        // bounds::shaped). The probe and all four variants of its header are
-                        // accepted now and run right (a returned let of an annotated
-                        // parameter, cast<i64>(s), sys::fs::read_all(p), array::map(xs, |x|
-                        // (x, x$)), array::filter(rows, |r| r.age$ > 3)), and {h: |x| x$}
-                        // that leaves the definition is still refused. Pins:
-                        // strips_of_values_a_definition_passes_on,
-                        // strip_of_an_escaping_parameter_refused. Left: judge whether any
-                        // other shape remains, then delete this.
                         return Err(placed(made, unknown_operand()));
                     } else {
                         actions.push(StripAction::Keep);

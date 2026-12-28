@@ -470,6 +470,31 @@ run!(
 );
 
 run!(
+    strip_of_a_variable_that_holds_the_error_refused,
+    r#"{
+        let two = |x: 'a, y: 'a| -> 'a x;
+        let f = |a, k: bool| (select k { true => two(a, error(`X)), false => error(`Q) })$;
+        f(1, true)
+    }"#,
+    refused("the type of the operand of ? or $ is not known here");
+    FuseExpect::None
+);
+
+run!(
+    strip_in_a_function_put_beside_a_parameter_refused,
+    r#"{
+        let f = |a: [i64, null], p| {
+            let h = {g: |y| y$};
+            h.g(a);
+            [h, p][0]$.g("s")
+        };
+        f(1, {g: |x| x})
+    }"#,
+    refused("the type of the operand of ? or $ is not known here");
+    FuseExpect::None
+);
+
+run!(
     strip_of_an_escaping_parameter_refused,
     r#"{
         let f = |a: [i64, null]| { let s = {h: |x| x$}; (s.h(a), s) };
