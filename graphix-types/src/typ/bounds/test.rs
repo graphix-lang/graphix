@@ -2156,7 +2156,7 @@ fn negative_cells_respects_typedef_alias_variance() {
 /// Layers that each call the one below twice, shaped as `max`,
 /// `array::map` and a select over null.
 #[test]
-fn contract_passthrough_keeps_doubling_library_shapes_constant() {
+fn contract_passthrough_bounds_doubling_library_shapes() {
     use super::select::{Arm, Pat};
     crate::typ::bounds::scoped(|| {
         let (env, _) = typed(&[], "null");

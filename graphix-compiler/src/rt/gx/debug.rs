@@ -278,6 +278,12 @@ impl Stop {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The bytes this thread's formatters have handed a [`CappedWrite`].
+    static OFFERED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 struct CappedWrite {
     buf: LPooled<String>,
     cap: usize,
@@ -299,6 +305,8 @@ impl CappedWrite {
 
 impl fmt::Write for CappedWrite {
     fn write_str(&mut self, s: &str) -> fmt::Result {
+        #[cfg(test)]
+        OFFERED.with(|n| n.set(n.get() + s.len()));
         if self.truncated {
             return Err(fmt::Error);
         }
@@ -1098,5 +1106,26 @@ impl GX {
             above.remove(&id);
         }
         Some(Why { held, source, reads, again: false })
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::{OFFERED, format_logged_value};
+    use arcstr::ArcStr;
+    use netidx_value::{ValArray, Value};
+
+    /// A logged value formats a prefix of a large leaf, not the whole leaf.
+    #[test]
+    fn logged_value_formats_a_prefix_of_large_leaves() {
+        let bytes = Value::Bytes(bytes::Bytes::from(vec![0x5au8; 1 << 20]).into());
+        let quoted = Value::String(ArcStr::from(r#"x"y[z]"#.repeat(1 << 16)));
+        for leaf in [bytes, quoted] {
+            let v = Value::Array(ValArray::from_iter([Value::I64(7), leaf]));
+            OFFERED.set(0);
+            let text = format_logged_value(&v);
+            let offered = OFFERED.get();
+            assert!(offered <= 1024, "{offered} bytes formatted for {text}");
+        }
     }
 }

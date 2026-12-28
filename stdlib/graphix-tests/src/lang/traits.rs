@@ -8213,10 +8213,8 @@ run!(
     prints("[true, true, true, true, true, true]")
 );
 
-// rev1227-05: an undecided `Opt(`None)` and a decided `Opt<i64>` compare equal
-// and deduplicate to 1 in every engine (JIT and --no-fusion alike).
 run!(
-    core_eq_undecided_param_dedup_matches_eq_control,
+    core_eq_undecided_bottom_param_dedup_matches_eq,
     r#"{
         type Opt<'a: Discernible> = Abstract<[`None, `Some('a)]>;
         impl<'a: Discernible> Eq for Opt<'a> {

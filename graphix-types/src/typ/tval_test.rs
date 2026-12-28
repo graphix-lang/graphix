@@ -168,15 +168,12 @@ fn naked_capped_and_prefix_truncate_nested_bytes_and_quoted_strings() {
     let nested_bytes = Value::Array([Value::I64(1), big_bytes].into());
     let nested_quoted = Value::Array([Value::I64(2), big_quoted].into());
 
-    let t0 = std::time::Instant::now();
     let mut out_bytes = String::new();
     super::Naked(&nested_bytes).fmt_capped(&mut out_bytes, 256).unwrap();
     let mut out_str = String::new();
     super::Naked(&nested_quoted).fmt_capped(&mut out_str, 256).unwrap();
     let pref_bytes = NakedPrefix(&nested_bytes).to_string();
     let pref_str = NakedPrefix(&nested_quoted).to_string();
-    assert!(t0.elapsed() < std::time::Duration::from_secs(1));
-
     assert!(
         out_bytes.starts_with("[1, bytes:") && out_bytes.contains('…'),
         "{out_bytes}"
