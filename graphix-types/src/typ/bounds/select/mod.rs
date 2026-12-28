@@ -1513,6 +1513,17 @@ impl CoverIndex {
             .is_some_and(|ids| self.any_covers(env, arms, ids, later))
     }
 
+    // CR claude for claude: [bug/low] An arm that only several earlier arms take
+    // together passes over an unannotated parameter with a catch-all below it:
+    // `[] => 0, [.., v] => 1, [] | [.., _] => 2, _ => 3`, `` `A => 0, `B => 1,
+    // `A | `B => 2, _ => 3 `` and `[] => 0, [_] => 1, [_, _, ..] => 2, [a, ..] => 3,
+    // _ => 4` check, and each is refused with the parameter's type written.
+    // `[1] => 0, [2] => 1, [1] | [2] => 2` passes even then. Every build so far does
+    // this. For the or-patterns, take a later `Pat::Or` as covered where each of its
+    // alternatives is. The ladder of lengths needs the lengths the earlier slice arms
+    // take counted here. probe:
+    // design/review-2026-12-26/repro/fix27-g-dead-arm-taken-by-several.gx
+    // (fix27-g-03)
     fn is_covered(&self, env: &Env, arms: &[Arm], later: &Pat) -> bool {
         if self.has_any {
             return true;

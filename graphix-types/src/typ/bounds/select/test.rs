@@ -241,7 +241,7 @@ fn dead_arms_checks_structural_covers_on_judged_selects() {
     let err = s.finish(&env).unwrap_err().to_string();
     assert!(err.contains("will never match"), "unexpected error: {err}");
 
-    // `[a, ..]` covers `[a, b]` on a judged select.
+    // `[a, ..]` covers `[a, b]`.
     let mut s = Solving::default();
     let arms = vec![
         Arm {
