@@ -934,46 +934,11 @@ impl LambdaDef {
         }
     }
 
-    /// Visit every type stored in this definition's `DefTable` and nested
-    /// lambdas' `DefTable`s.
-    pub(crate) fn for_each_table_type(&self, f: &mut dyn FnMut(&str, &Type)) {
-        let Some(tables) = self.table.get() else { return };
-        let imaged = DefTable::imaged(tables);
-        let mut work: SmallVec<[&DefTable; 4]> = SmallVec::from_iter([&*tables.table]);
-        if !SArc::ptr_eq(&imaged, &tables.table) {
-            work.push(&*imaged);
-        }
-        while let Some(table) = work.pop() {
-            for t in table.types.values() {
-                f("types", t);
-            }
-            for ts in table.aux.values() {
-                for t in ts.iter() {
-                    f("aux", t);
-                }
-            }
-            for t in table.formals.iter() {
-                f("formals", t);
-            }
-            for ft in table.ftypes.values() {
-                f("ftypes", &Type::Fn(ft.clone()));
-            }
-            for ps in table.copies.values() {
-                for (_, t) in ps.iter() {
-                    f("copies", t);
-                }
-            }
-            for inner in table.lambdas.values() {
-                work.push(inner);
-            }
-        }
-    }
-
-    /// Visit every `(Option<ExprId>, &Type)` stored in this definition's
+    /// Visit every `(kind, Option<ExprId>, &Type)` stored in this definition's
     /// `DefTable` and lexically nested lambdas' `DefTable`s.
     pub(crate) fn for_each_table_expr_type(
         &self,
-        f: &mut dyn FnMut(Option<ExprId>, &Type),
+        f: &mut dyn FnMut(&str, Option<ExprId>, &Type),
     ) {
         let Some(tables) = self.table.get() else { return };
         let imaged = DefTable::imaged(tables);
@@ -983,22 +948,22 @@ impl LambdaDef {
         }
         while let Some(table) = work.pop() {
             for (&id, t) in table.types.iter() {
-                f(Some(id), t);
+                f("types", Some(id), t);
             }
             for (&id, ts) in table.aux.iter() {
                 for t in ts.iter() {
-                    f(Some(id), t);
+                    f("aux", Some(id), t);
                 }
             }
             for t in table.formals.iter() {
-                f(None, t);
+                f("formals", None, t);
             }
             for (&id, ft) in table.ftypes.iter() {
-                f(Some(id), &Type::Fn(ft.clone()));
+                f("ftypes", Some(id), &Type::Fn(ft.clone()));
             }
             for (&id, ps) in table.copies.iter() {
                 for (_, t) in ps.iter() {
-                    f(Some(id), t);
+                    f("copies", Some(id), t);
                 }
             }
             for inner in table.lambdas.values() {

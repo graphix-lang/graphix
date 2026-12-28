@@ -299,7 +299,7 @@ fn assert_checked_zonked(
                     );
                 }
             }
-            def.for_each_table_type(&mut |kind, t| {
+            def.for_each_table_expr_type(&mut |kind, _, t| {
                 if let Some(tv) = t.first_tvar() {
                     panic!(
                         "BUG: Type::TVar survived zonk in lambda {id:?} ({}) DefTable::{kind}: tv={tv:?} in {t:?}",

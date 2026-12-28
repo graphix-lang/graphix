@@ -1061,7 +1061,7 @@ fn collect_lambda_mentions(
         collect_pending_ids(part, pending, &ctx.env, hits);
     });
     let mut local_hits: LPooled<IntSet<AbstractId>> = LPooled::take();
-    def.for_each_table_expr_type(&mut |eid, t| {
+    def.for_each_table_expr_type(&mut |_, eid, t| {
         local_hits.clear();
         collect_pending_ids(t, pending, &ctx.env, &mut local_hits);
         for &tid in local_hits.iter() {
