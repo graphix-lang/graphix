@@ -445,9 +445,21 @@ impl Ord for Level {
 "[low < high]"
 ```
 
-A map literal compares its keys, so it is a use, and so is a call, an
-operator, or another `trait` or `impl` that mentions the type. A type
-that holds `Level` in its representation counts as `Level` here. The
+A map literal compares its keys, so it is a use, and so is a call or an
+operator that mentions the type. An `impl` or a `trait` runs nothing where
+it stands: what its methods use counts at the first statement that can run
+them, wherever the `impl` is written. In
+
+```graphix,ignore
+let n = Show::show(1);
+let k = 10;
+impl Ord for Level { /* reads k */ };
+impl Show for i64 { let show = |x| map::len({Level("low") => x}) };
+```
+
+the call `Show::show(1)` compares `Level`s before `k` has a value, so it is
+refused: `let k` goes above it. The compiler does not ask which `impl` of
+`Show` a call takes. A type that holds `Level` in its representation counts as `Level` here. The
 `let` itself is held to this too: `let n = map::len({Level("low") =>
 1})` cannot be read by `Level`'s `Ord`, which would run before `n` has
 a value. Direct self-dispatch inside an `Eq`, `Ord`, or `Display`

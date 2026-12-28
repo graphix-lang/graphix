@@ -156,6 +156,8 @@ map literal, a call or an operator does more, in the `let` itself too.
 ok type V = Abstract<i64>; let lo = V(1); let hi = V(9); impl Ord for V { let cmp = |a, b| Ord::cmp(a.0 % hi.0 + lo.0, b.0 % hi.0 + lo.0) }; V(9) < V(1)
 no "move `let k` above the use" type V = Abstract<i64>; let r = V(1) == V(2); let k = 10; impl Eq for V { let eq = |a, b| a.0 % k == b.0 % k }; r
 no "move `let k` above the use" type V = Abstract<i64>; let f = |x| V(x) == V(2); let r = f(1); let k = 10; impl Eq for V { let eq = |a, b| a.0 % k == b.0 % k }; r
+no "through `impl T for i64`; move `let k` above the use" type V = Abstract<i64>; trait T { val m: fn(self) -> bool }; let r = T::m(1); let k = 10; impl Eq for V { let eq = |a, b| a.0 % k == b.0 % k }; impl T for i64 { let m = |x| V(x) == V(11) }; r
+ok type V = Abstract<i64>; trait T { val m: fn(self) -> bool }; impl T for i64 { let m = |x| V(x) == V(11) }; let k = 10; impl Eq for V { let eq = |a, b| a.0 % k == b.0 % k }; T::m(1)
 no "whose own initializer uses `V`" type V = Abstract<i64>; let n = map::len({V(1) => 1, V(2) => 2}); impl Ord for V { let cmp = |a, b| Ord::cmp(a.0 % n, b.0 % n) }; n
 ```
 

@@ -1348,3 +1348,33 @@ async fn uncalled_fn_with_inner_lambda_elaborates_in_later_input() -> Result<()>
     ])
     .await
 }
+
+/// A block's core impl may not read a `let` below a use of its type that only
+/// an earlier input's function, default or impl makes.
+#[tokio::test(flavor = "current_thread")]
+async fn core_impl_capture_below_a_use_in_an_earlier_input() -> Result<()> {
+    session(&[
+        Accept("trait T { val m: fn(self) -> bool }"),
+        Accept("type P = Abstract<i64>"),
+        Accept("let f = |x: i64| P(x) == P(2)"),
+        Accept("let d = |#b = P(12) == P(2), x: i64| (b, x)"),
+        Accept("impl T for i64 { let m = |x| P(x) == P(2) }"),
+        Refuse(
+            "{ let r = f(12); let k = 10; impl Eq for P { let eq = |a, b| a.0 % k == b.0 % k }; r }",
+            "after `P` is used at line: 1, column: 11 (`f(12)`); move `let k` above the use",
+        ),
+        Refuse(
+            "{ let r = d(1); let k = 10; impl Eq for P { let eq = |a, b| a.0 % k == b.0 % k }; r }",
+            "after `P` is used at line: 1, column: 11 (`d(1)`); move `let k` above the use",
+        ),
+        Refuse(
+            "{ let r = T::m(12); let k = 10; impl Eq for P { let eq = |a, b| a.0 % k == b.0 % k }; r }",
+            "(`T::m(12)`), through `impl T for i64`; move `let k` above the use",
+        ),
+        Produce(
+            "{ let k = 10; let r = T::m(12); impl Eq for P { let eq = |a, b| a.0 % k == b.0 % k }; r && f(12) && !f(3) }",
+            Value::Bool(true),
+        ),
+    ])
+    .await
+}

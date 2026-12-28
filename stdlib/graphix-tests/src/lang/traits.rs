@@ -8703,6 +8703,118 @@ run!(
     is(Value::I64(2))
 );
 
+// An impl can run wherever its trait and its target are first mentioned, so what
+// its text uses counts there, wherever it stands.
+macro_rules! core_trait_reads_k_below {
+    ($($name:ident: $above:literal, $below:literal, $pred:expr, $fuse:ident);+ $(;)?) => {$(
+        run!(
+            $name,
+            concat!(
+                "{ trait T { val m: fn(self) -> i64 }; type P = Abstract<i64>; type Q = Abstract<i64>; ",
+                "let keys = |x: i64| map::len({P(x) => 1, P(2) => 2, P(3) => 3}); ",
+                $above,
+                "; let k = 10; impl Ord for P { let cmp = |a, b| Ord::cmp(a.0 % k, b.0 % k) }; ",
+                $below,
+                "; (r, keys(1), keys(12)) }"
+            ),
+            $pred;
+            FuseExpect::$fuse
+        );
+    )+};
+}
+
+core_trait_reads_k_below! {
+    core_trait_capture_below_a_call_a_later_impl_answers_refused:
+        "let r = T::m(1)", "impl T for i64 { let m = |x| keys(x) }",
+        refused("(declared at line: 1, column: 186), which is evaluated after `P` is used at line: 1, column: 173 (`T::m(1)`), through `impl T for i64`; move `let k` above the use"),
+        None;
+    core_trait_capture_below_a_bounded_call_refused:
+        "let f = 'a: T |x: 'a| T::m(x); let r = f(1)", "impl T for i64 { let m = |x| keys(x) }",
+        refused("(`f(1)`), through `impl T for i64`; move `let k` above the use"), None;
+    core_trait_capture_below_a_dispatcher_handed_on_refused:
+        "let r = array::map([1], T::m)", "impl T for i64 { let m = |x| keys(x) }",
+        refused("(`array::map([1], T::m)`), through `impl T for i64`"), None;
+    core_trait_capture_below_a_call_a_later_default_answers_refused:
+        "trait U: T { val u: fn(self) -> i64 = |x| T::m(x) }; let r = U::u(1)",
+        "impl T for i64 { let m = |x| keys(x) }; impl U for i64 {}",
+        refused("(`U::u(1)`), through `impl T for i64`"), None;
+    core_trait_capture_below_a_comparison_of_another_type_refused:
+        "let r = Q(1) == Q(2)", "impl Eq for Q { let eq = |a, b| keys(a.0) == b.0 }",
+        refused("(`Q(1) == Q(2)`), through `impl Eq for Q`"), None;
+    core_trait_capture_below_a_print_of_another_type_refused:
+        "let r = \"[Q(1)]\"", "impl Display for Q { let fmt = |q| { let x = q.0; \"[keys(x)]\" } }",
+        refused("(`\"[Q(1)]\"`), through `impl Display for Q`"), None;
+    core_trait_capture_below_a_cast_of_another_type_refused:
+        "let r = cast<i64>(Q(1))", "impl Cast for Q { let to_value = |q: Q| -> Any keys(q.0) }",
+        refused("(`cast<i64>(Q(1))`), through `impl Cast for Q`"), None;
+    core_trait_capture_below_two_impls_refused:
+        "let r = T::m(1)", "impl T for i64 { let m = |x| select Q(x) == Q(2) { true => 1, false => 0 } }; impl Eq for Q { let eq = |a, b| keys(a.0) == b.0 }",
+        refused("(`T::m(1)`), through `impl Eq for Q`"), None;
+    core_trait_capture_below_the_second_mention_refused:
+        "let f = 'a: T |x: 'a| T::m(x); impl T for i64 { let m = |x| x }; let o = f(1); let r = f(Q(1))",
+        "impl T for Q { let m = |q| keys(q.0) }",
+        refused("(`f(Q(1))`), through `impl T for Q`"), None;
+    core_trait_capture_below_a_call_no_impl_of_the_type_answers:
+        "let r = T::m(1)", "impl T for i64 { let m = |x| x + 6 }; impl T for P { let m = |p| map::len({p => 1, P(3) => 2}) }",
+        prints("[i64:7, i64:3, i64:2]"), Jit;
+    core_trait_capture_below_impls_and_a_trait:
+        "trait U { val u: fn(self) -> i64 = |x| keys(1) }; impl T for i64 { let m = |x| keys(x) }; impl U for i64 {}; impl Eq for Q { let eq = |a, b| P(a.0) == P(b.0) }; let r = 0",
+        "let s = (T::m(12), U::u(1), Q(1) == Q(2))",
+        prints("[i64:0, i64:3, i64:2]"), Jit;
+}
+
+run!(
+    core_trait_capture_whose_initializer_a_later_impl_answers_refused,
+    r#"{ trait T { val m: fn(self) -> i64 }; type P = Abstract<i64>; let k = T::m(1); impl Ord for P { let cmp = |a, b| Ord::cmp(a.0 % k, b.0 % k) }; impl T for i64 { let m = |x| map::len({P(x) => 1, P(2) => 2}) }; k }"#,
+    refused("captures `k` (declared at line: 1, column: 80), whose own initializer uses `P` at line: 1, column: 84 (`T::m(1)`), through `impl T for i64`, before `k` has a value; have `let k` only build values");
+    FuseExpect::None
+);
+
+// The `let`s a method reads through a trait it calls are its own.
+run!(
+    core_trait_capture_through_a_trait_call_refused,
+    r#"{
+        trait T { val m: fn(self) -> i64 };
+        type P = Abstract<i64>;
+        let f = |x: i64| T::m(x);
+        let r = map::len({P(1) => 1, P(2) => 2, P(3) => 3});
+        let k = 10;
+        impl T for i64 { let m = |x| x % k };
+        impl Ord for P { let cmp = |a, b| Ord::cmp(f(a.0), f(b.0)) };
+        r
+    }"#,
+    refused("impl Ord for P: method cmp captures `k` (declared at line: 6, column: 13), which is evaluated after `P` is used at line: 5, column: 26 (`{P(1) => 1, P(2) => 2, P(3) => 3}`); move `let k` above the use");
+    FuseExpect::None
+);
+
+run!(
+    core_trait_capture_through_a_trait_call,
+    r#"{
+        trait T { val m: fn(self) -> i64 };
+        type P = Abstract<i64>;
+        let f = |x: i64| T::m(x);
+        let k = 10;
+        let r = map::len({P(1) => 1, P(2) => 2, P(11) => 3});
+        impl T for i64 { let m = |x| x % k };
+        impl Ord for P { let cmp = |a, b| Ord::cmp(f(a.0), f(b.0)) };
+        r
+    }"#,
+    is(Value::I64(2))
+);
+
+run!(
+    core_trait_capture_below_a_call_a_later_module_answers_refused,
+    refused("(`T::m(12)`), through `impl T for i64`; move `let k` above the use"),
+    "/test.gx" => "mod p;\nlet result = p::r",
+    "/test/p.gxi" => "type P = Abstract<i64>;\ntrait T { val m: fn(self) -> bool };\n\
+        impl Eq for P;\nimpl T for i64;\nval r: bool;\nmod a;",
+    "/test/p.gx" => "let r = T::m(12);\nlet k = 10;\n\
+        impl Eq for P { let eq = |a, b| a.0 % k == b.0 % k };\nmod a;\n\
+        impl T for i64 { let m = |x| a::g(x) }",
+    "/test/p/a.gxi" => "val g: fn(x: i64) -> bool;",
+    "/test/p/a.gx" => "use super::P;\nlet g = |x| P(x) == P(2)"
+);
+
 run!(
     core_trait_capture_below_constants_in_an_arm,
     r#"{

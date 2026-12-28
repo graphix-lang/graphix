@@ -446,14 +446,24 @@ the type by a type it holds, through an alias or another abstract type's
 representation too (comparing a wrapper compares what it wraps), or by reading
 a name whose own text mentions it, so the call `f(1)` of a function that
 compares is a use where the `let f` is not; no call is followed. A `trait` or
-an `impl` that mentions the type is a use where it stands, since a call of its
-methods need not name the type. A `let` inside the initializer of one a method
-reads is part of it and needs no place of its own; the refusal names the
-outermost `let` the impl is not itself in (`Uses::outermost`), a function's too
-where its block makes what the function reads. It says to move that `let`
-above the use, or, where its own initializer is the use, to have it only
-build values (pins `lang::traits::core_trait_reads_*`,
-`core_trait_capture_*`, `core_trait_function_*`). A dynamic module may not implement a core trait for a
+an `impl` runs nothing where it stands. The text of an impl belongs to the
+first use that can run it: one by which its trait has been mentioned (a core
+trait's impl needs no mention, an operator or a print runs it) and, where its
+target is an abstract type, that type too (`Uses::used`). So `T::m(1)` above
+`let k` is a use of `P` when an `impl T for i64` anywhere below it, in another
+module or in an earlier input compares two `P`s, and an `==` of two `Q`s is one
+when `Q`'s `Eq` does; the refusal ends "through `impl T for i64`". Which impl
+the call takes is not asked, so an impl of `T` for a type that is not abstract
+counts at every mention of `T`. In the same way a method that calls `T::m`
+reads the `let`s that every impl of `T` reads in `m` (`called_methods`). A
+`let` inside the initializer of one a method reads is part of it and needs no
+place of its own; the refusal names the outermost `let` the impl is not itself
+in (`Uses::outermost`), a function's too where its block makes what the
+function reads. It says to move that `let` above the use, or, where its own
+initializer is the use, to have it only build values (pins
+`lang::traits::core_trait_reads_*`, `core_trait_capture_*`,
+`core_trait_function_*`).
+A dynamic module may not implement a core trait for a
 `sig`-declared type without declaring the `impl` in `sig`. Maps built
 before a late `impl Ord` arrives (e.g. in a later REPL input) or before
 a dynamic module reload changes a `sig`-declared `Ord` method's text

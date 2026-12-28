@@ -20,10 +20,10 @@ use crate::{
     SourcePosition, TagValue, TypArc, TypSlice,
     abstract_value::{self, CastHook, GxAbstract, ValueHookDispatch},
     branch::RtView,
-    env::{Env, ImplDef},
+    env::{Env, ImplDef, TraitMethodRef},
     expr::{At, Expr, ExprId, ExprKind},
     fusion::for_each_node,
-    typ::{AbstractId, CoreTrait, FnType, TVar, Type, TypeDefId, TypeFlags},
+    typ::{AbstractId, CoreTrait, FnType, TVar, TraitId, Type, TypeDefId, TypeFlags},
 };
 use ahash::{AHashMap, AHashSet};
 use anyhow::{Result, anyhow};
@@ -1097,10 +1097,46 @@ fn only_builds(n: &Node) -> bool {
         | V::Tuple(_)
         | V::Struct(_)
         | V::Array(_)
-        | V::ListLit(_) => true,
-        V::Block(_) | V::Module(_) => !matches!(n.spec().kind, ExprKind::Trait(_)),
+        | V::ListLit(_)
+        | V::Block(_)
+        | V::Module(_) => true,
         _ => false,
     }
+}
+
+/// Whether `n` is a `trait` or an `impl`: standing there runs nothing, and its
+/// methods' text counts where they can first run ([`Uses::used`]).
+fn declares_methods(n: &Node) -> bool {
+    matches!(n.view(), NodeView::Impl(_)) || matches!(n.spec().kind, ExprKind::Trait(_))
+}
+
+/// An impl no statement walked so far can have run.
+struct Unreached {
+    def: Arc<ImplDef>,
+    /// The trait a call must name to run it. An operator or a print runs a
+    /// core trait's and names none.
+    called_by: Option<TraitId>,
+    /// The abstract type it is for. Any value may be of another target.
+    target: Option<AbstractId>,
+}
+
+fn unreached_impls(env: &Env) -> LPooled<Vec<Unreached>> {
+    let mut out: LPooled<Vec<Unreached>> = LPooled::take();
+    for (id, _) in env.impls.iter() {
+        for def in env.impls_of(*id).iter().flat_map(|l| l.iter()) {
+            out.push(Unreached {
+                def: def.clone(),
+                called_by: CoreTrait::of_id(*id).is_none().then_some(*id),
+                target: match resolve_target(env, &def.target) {
+                    Ok(CanonicalTarget { typ: Type::Abstract { id, .. }, .. }) => {
+                        Some(id)
+                    }
+                    _ => None,
+                },
+            });
+        }
+    }
+    out
 }
 
 /// The walk of a unit's statements in text order that finds the first use
@@ -1112,17 +1148,23 @@ struct Uses<'a, 'c> {
     /// The targets that read a `let` not yet in `bound`.
     pending: LPooled<IntSet<AbstractId>>,
     bound: LPooled<IntSet<BindId>>,
+    unreached: LPooled<Vec<Unreached>>,
+    /// The abstract types `targets` and `unreached` are about.
+    watched: LPooled<IntSet<AbstractId>>,
+    /// What the uses so far mention.
+    used_types: LPooled<IntSet<AbstractId>>,
+    used_traits: LPooled<IntSet<TraitId>>,
     /// The bindings whose text [`Self::used`] has looked in.
     searched: LPooled<IntSet<BindId>>,
 }
 
 impl<'a> Uses<'a, '_> {
     fn name_type(&self, t: &Type, named: &mut Named) {
-        collect_pending_ids(t, &self.pending, &self.ctx.env, &mut named.types)
+        collect_pending_ids(t, &self.watched, &self.ctx.env, &mut named.types)
     }
 
     fn name_pattern(&self, p: &StructPatternNode, named: &mut Named) {
-        collect_struct_pattern_pending(p, &self.pending, &self.ctx.env, &mut named.types)
+        collect_struct_pattern_pending(p, &self.watched, &self.ctx.env, &mut named.types)
     }
 
     fn name_let(&self, b: &Bind, named: &mut Named) {
@@ -1135,6 +1177,12 @@ impl<'a> Uses<'a, '_> {
         });
     }
 
+    fn name_def(&self, def: &LambdaDef, named: &mut Named) {
+        def.sig().for_each_type(&mut |t| self.name_type(t, named));
+        def.for_each_table_expr_type(&mut |_, _, t| self.name_type(t, named));
+        def.captured_ids(&mut |id| named.reads.push(id));
+    }
+
     /// What `n` names itself, its children left out.
     fn name_node(&self, n: &Node, named: &mut Named) {
         match n.view() {
@@ -1145,12 +1193,10 @@ impl<'a> Uses<'a, '_> {
             | NodeView::Module(_)
             | NodeView::ExplicitParens(_) => (),
             NodeView::Bind(b) => self.name_let(b, named),
-            NodeView::Impl(im) => self.name_type(&im.def.target, named),
             NodeView::Lambda(l) => {
-                let Some(def) = l.def_value().downcast_ref::<LambdaDef>() else { return };
-                def.sig().for_each_type(&mut |t| self.name_type(t, named));
-                def.for_each_table_expr_type(&mut |_, _, t| self.name_type(t, named));
-                def.captured_ids(&mut |id| named.reads.push(id));
+                if let Some(def) = l.def_value().downcast_ref::<LambdaDef>() {
+                    self.name_def(def, named)
+                }
             }
             view => {
                 self.name_type(n.typ(), named);
@@ -1185,6 +1231,7 @@ impl<'a> Uses<'a, '_> {
     fn search(&mut self, n: &Node, named: &mut Named) {
         crate::stack::ensure_sufficient(|| match n.view() {
             NodeView::Bind(b) => self.search_let(b, named),
+            _ if declares_methods(n) => (),
             _ => {
                 self.name_node(n, named);
                 n.for_each_child(&mut |c| self.search(c, named));
@@ -1192,22 +1239,54 @@ impl<'a> Uses<'a, '_> {
         })
     }
 
-    /// Something that may run a method of the types `named` holds stands at
-    /// `site`: refuse if one of them reads a `let` that has no value yet.
-    fn used(&mut self, named: &mut Named, site: &Site<'_>) -> Result<()> {
-        while let Some(id) = named.reads.pop() {
-            if let Some(b) = self.lets.get(&id).copied()
-                && !self.searched.contains(&id)
-            {
-                self.search_let(b, named);
-            }
+    fn search_read(&mut self, id: BindId, named: &mut Named) {
+        if self.searched.contains(&id) {
+            return;
         }
-        let late =
-            self.targets.iter().filter(|(id, _)| named.types.contains(id)).find_map(
-                |(_, caps)| caps.iter().find(|c| !self.bound.contains(&c.cap_id)),
-            );
-        named.types.clear();
-        late.map_or(Ok(()), |cap| Err(self.refusal(cap, site)))
+        let ctx = self.ctx;
+        if let Some(b) = self.lets.get(&id).copied() {
+            return self.search_let(b, named);
+        }
+        self.searched.insert(id);
+        if let Some(tm) = ctx.env.trait_methods.get(&id) {
+            self.used_traits.insert(tm.trait_id);
+            if let Some(def) = ctx.env.trait_def(tm.trait_id) {
+                named.reads.extend(def.methods.iter().filter_map(|m| m.default));
+            }
+        } else if let Some(def) = static_lambda_def(ctx, id) {
+            self.name_def(def, named);
+        }
+    }
+
+    /// Something that may run a method of the types `named` holds, or of a
+    /// trait it names, stands at `site`: refuse if a core impl that can then
+    /// run reads a `let` that has no value yet.
+    fn used(&mut self, named: &mut Named, site: &Site<'_>) -> Result<()> {
+        let mut through = None;
+        loop {
+            while let Some(id) = named.reads.pop() {
+                self.search_read(id, named);
+            }
+            self.used_types.extend(named.types.drain());
+            let late = self
+                .targets
+                .iter()
+                .filter(|(id, _)| self.used_types.contains(id))
+                .find_map(|(_, caps)| {
+                    caps.iter().find(|c| !self.bound.contains(&c.cap_id))
+                });
+            if let Some(cap) = late {
+                return Err(self.refusal(cap, through.as_deref(), site));
+            }
+            let reached = self.unreached.iter().position(|im| {
+                im.called_by.is_none_or(|t| self.used_traits.contains(&t))
+                    && im.target.is_none_or(|t| self.used_types.contains(&t))
+            });
+            let Some(i) = reached else { return Ok(()) };
+            let im = self.unreached.remove(i).def;
+            named.reads.extend(im.methods.into_iter().map(|(_, id)| *id));
+            through = Some(im);
+        }
     }
 
     /// The outermost `let` that `cap` is part of and the impl is not, and the
@@ -1233,7 +1312,14 @@ impl<'a> Uses<'a, '_> {
         Some((id?, b))
     }
 
-    fn refusal(&self, cap: &CoreCapture<'_>, site: &Site<'_>) -> anyhow::Error {
+    /// `through` is the impl whose text mentions the type, where `site` only
+    /// reaches it by that.
+    fn refusal(
+        &self,
+        cap: &CoreCapture<'_>,
+        through: Option<&ImplDef>,
+        site: &Site<'_>,
+    ) -> anyhow::Error {
         let outermost = self.outermost(cap);
         let (name, pos) = self
             .ctx
@@ -1250,17 +1336,23 @@ impl<'a> Uses<'a, '_> {
         let typ = &cap.im.def.target;
         let own =
             outermost.is_some_and(|(_, b)| site.chain().any(|s| s.spec.id == b.spec.id));
+        let through = through
+            .and_then(|im| Some((self.ctx.env.trait_def(im.trait_id)?, im)))
+            .map(|(t, im)| {
+                format_compact!(", through `impl {} for {}`", t.name, im.target)
+            })
+            .unwrap_or_default();
         let why = match own {
             true => format_compact!(
-                "whose own initializer uses `{typ}` at {} (`{at}`), before `{name}` has \
-                 a value; have `let {name}` only build values (literals, constructors, \
+                "whose own initializer uses `{typ}` at {} (`{at}`){through}, before \
+                 `{name}` has a value; have `let {name}` only build values (literals, constructors, \
                  functions, tuples, structs, arrays and reads of other `let`s), and \
                  compute what it needs without `{typ}` in a `let` above it",
                 at.pos
             ),
             false => format_compact!(
-                "which is evaluated after `{typ}` is used at {} (`{at}`); move `let \
-                 {name}` above the use",
+                "which is evaluated after `{typ}` is used at {} (`{at}`){through}; move \
+                 `let {name}` above the use",
                 at.pos
             ),
         };
@@ -1289,7 +1381,7 @@ impl<'a> Uses<'a, '_> {
         within: Option<&Site<'_>>,
         outer: &mut Named,
     ) -> Result<bool> {
-        if self.pending.is_empty() {
+        if self.pending.is_empty() || declares_methods(n) {
             return Ok(true);
         }
         crate::stack::ensure_sufficient(|| {
@@ -1323,6 +1415,8 @@ impl<'a> Uses<'a, '_> {
     }
 }
 
+/// The `let`s that running `start` reads, through the functions it names and
+/// the impls of the traits it calls.
 fn collect_value_captures(
     start: &LambdaDef,
     defined_binds: &IntMap<BindId, &Bind>,
@@ -1330,57 +1424,49 @@ fn collect_value_captures(
     out: &mut Vec<BindId>,
 ) {
     let mut seen_defs: LPooled<IntSet<LambdaId>> = LPooled::take();
-    let mut seen_binds: LPooled<IntSet<BindId>> = LPooled::take();
-    let mut def_work: LPooled<Vec<&LambdaDef>> = LPooled::take();
-    let mut bind_work: LPooled<Vec<BindId>> = LPooled::take();
-    if seen_defs.insert(start.id) {
-        def_work.push(start);
-    }
-    while !def_work.is_empty() || !bind_work.is_empty() {
-        while let Some(def) = def_work.pop() {
-            def.captured_ids(&mut |cap| {
-                if ctx.builtin_bindings.contains_key(&cap) {
-                    return;
-                }
-                if let Some(callee) = static_lambda_def(ctx, cap) {
-                    if seen_defs.insert(callee.id) {
-                        def_work.push(callee);
-                    }
-                    return;
-                }
-                if defined_binds.contains_key(&cap) && seen_binds.insert(cap) {
-                    out.push(cap);
-                    bind_work.push(cap);
-                }
-            });
+    let mut seen_ids: LPooled<IntSet<BindId>> = LPooled::take();
+    let mut defs: LPooled<Vec<&LambdaDef>> = LPooled::take();
+    let mut ids: LPooled<Vec<BindId>> = LPooled::take();
+    defs.push(start);
+    loop {
+        if let Some(def) = defs.pop() {
+            if seen_defs.insert(def.id) {
+                def.captured_ids(&mut |id| ids.push(id));
+            }
+            continue;
         }
-        while let Some(bid) = bind_work.pop() {
-            let Some(bnode) = defined_binds.get(&bid) else { continue };
-            for_each_node(&bnode.node, &mut |n| match n.view() {
-                NodeView::Ref(r) => {
-                    if ctx.builtin_bindings.contains_key(&r.id) {
-                        return;
-                    }
-                    if let Some(callee) = static_lambda_def(ctx, r.id) {
-                        if seen_defs.insert(callee.id) {
-                            def_work.push(callee);
-                        }
-                    } else if defined_binds.contains_key(&r.id) && seen_binds.insert(r.id)
-                    {
-                        out.push(r.id);
-                        bind_work.push(r.id);
-                    }
-                }
+        let Some(id) = ids.pop() else { break };
+        if !seen_ids.insert(id) || ctx.builtin_bindings.contains_key(&id) {
+            continue;
+        }
+        if let Some(def) = static_lambda_def(ctx, id) {
+            defs.push(def);
+        } else if let Some(tm) = ctx.env.trait_methods.get(&id) {
+            called_methods(&ctx.env, *tm, &mut ids);
+        } else if let Some(b) = defined_binds.get(&id) {
+            out.push(id);
+            for_each_node(&b.node, &mut |n| match n.view() {
+                NodeView::Ref(r) => ids.push(r.id),
                 NodeView::Lambda(l) => {
-                    if let Some(d) = l.def_value().downcast_ref::<LambdaDef>()
-                        && seen_defs.insert(d.id)
-                    {
-                        def_work.push(d);
-                    }
+                    defs.extend(l.def_value().downcast_ref::<LambdaDef>())
                 }
                 _ => (),
             });
         }
+    }
+}
+
+/// The methods a call of `tm` can run. A core trait's run by the types of the
+/// values compared or printed, so a call of one names none.
+fn called_methods(env: &Env, tm: TraitMethodRef, out: &mut Vec<BindId>) {
+    if CoreTrait::of_id(tm.trait_id).is_some() {
+        return;
+    }
+    let Some(def) = env.trait_def(tm.trait_id) else { return };
+    let method = &def.methods[tm.index];
+    out.extend(method.default);
+    for im in env.impls_of(tm.trait_id).iter().flat_map(|l| l.iter()) {
+        out.extend(im.methods.get(method.name.as_str()).copied());
     }
 }
 
@@ -1389,6 +1475,7 @@ fn collect_value_captures(
 /// 1. A core-trait impl method may read a `let` only if that `let` stands
 ///    above the first use of the type: a statement that mentions it, by a
 ///    type or by a name whose text does, and does more than build values.
+///    An impl's text belongs to the first use that can run it.
 /// 2. Warn when a late `impl Ord` arrives in a later input than its type's
 ///    declaration, or when a dynamic module reload changes a `sig`-declared
 ///    `Ord` method's text, since maps already keyed by the type keep their
@@ -1531,7 +1618,7 @@ pub(crate) fn check_core_impl_captures(
         return Ok(());
     }
 
-    // CR claude for claude: [bug/medium] The rule of D101 looks for the first statement
+    // XCR claude for claude: [bug/medium] The rule of D101 looks for the first statement
     // that mentions the type, but an impl can run before that. `let r = T::m(1); let k
     // = 10; impl Ord for P { .. k .. }; impl T for i64 { let m = |x| map::len({P(x) =>
     // ..}) }` calls P's `cmp` from the first statement, before `k` has a value: it
@@ -1540,6 +1627,14 @@ pub(crate) fn check_core_impl_captures(
     // mentions the type as standing at the first mention of its trait or its target.
     // Every build so far has this. probe:
     // design/review-2026-12-26/repro/rev1228-12-capture-late-trait-impl.gx (rev1228-12)
+    // 2026-12-28 claude: An impl's text now counts at the first use that can run it:
+    // one by which its trait (core traits aside) and, for an abstract target, its type
+    // have been mentioned, wherever it stands; an impl or trait is no longer a use
+    // where it stands. What a core method reads through a trait call counts too. The
+    // check follows functions and impls of earlier inputs. Tests that fail without it:
+    // lang::traits::core_trait_capture_below_a_call_a_later_impl_answers_refused and
+    // its 12 neighbours,
+    // lang::repl_inputs::core_impl_capture_below_a_use_in_an_earlier_input.
     // CR claude for claude: [bug/low] A `let` in a select arm counts as standing above
     // every use below the arm, but its arm may never be taken. `select n { 1 => { let k
     // = 10; impl Ord for P { .. k .. }; .. }, _ => map::len({P(1) => .., P(2) => ..,
@@ -1552,12 +1647,21 @@ pub(crate) fn check_core_impl_captures(
     // this. probe:
     // design/review-2026-12-26/repro/fix27-e-02-capture-in-an-arm-never-taken.gx
     // (fix27-e-02)
+    let unreached = unreached_impls(&ctx.env);
     let mut uses = Uses {
         ctx,
         lets: &defined_binds,
         targets: &targets,
         pending: targets.iter().map(|(id, _)| *id).collect(),
         bound: LPooled::take(),
+        watched: targets
+            .iter()
+            .map(|(id, _)| *id)
+            .chain(unreached.iter().filter_map(|im| im.target))
+            .collect(),
+        unreached,
+        used_types: LPooled::take(),
+        used_traits: LPooled::take(),
         searched: LPooled::take(),
     };
     for r in roots {
