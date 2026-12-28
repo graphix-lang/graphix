@@ -394,8 +394,9 @@ impl CallSite {
             let instance_ftype = apply.typ();
             // A recursive lazy bind: its body stays lazy once the same
             // `(def, identity, param types)` is active or past the reentry cap.
+            let ftype = Some(instance_ftype.as_ref());
             let already_active = !matches!(
-                ctx.resolving(f.id, f.source, &identity, Some(instance_ftype.as_ref())),
+                ctx.resolving(f.id, f.source, &identity, ftype, || true),
                 crate::ResolvingMatch::None
             );
             ctx.push_resolving(

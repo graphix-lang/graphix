@@ -1789,6 +1789,105 @@ run!(
     FuseExpect::Jit
 );
 
+// A nest of one helper's calls is the program's text, however many it writes.
+run!(
+    reentry_cap_does_not_stop_a_written_helper_nest_native,
+    r#"{
+        let sum_by = |xs: Array<i64>, f: fn(x: i64) -> i64| -> i64
+            array::fold(xs, 0, |acc, x| acc + f(x));
+        let g = |xs: Array<i64>| -> i64 sum_by(xs, |a| sum_by(xs, |b|
+            sum_by(xs, |c| sum_by(xs, |d| a + d) + sum_by(xs, |d| b + d)
+                + sum_by(xs, |d| c + d))
+                + sum_by(xs, |c| a * c) + sum_by(xs, |c| b * c)));
+        #[native] g([1, 2, 3])
+    }"#,
+    is(Value::I64(1188));
+    FuseExpect::Jit
+);
+
+// So is one through a wrapper, whose own call of the helper is written once.
+run!(
+    reentry_cap_does_not_stop_a_nest_through_a_wrapper_native,
+    r#"{
+        let ap = |x: i64, f: fn(x: i64) -> i64| -> i64 select x { 7 => 0, x => f(x) };
+        let w = |x: i64, f: fn(x: i64) -> i64| -> i64 ap(x + 1, f);
+        let g = |x: i64| -> i64 w(x, |a| w(a, |b| w(b, |c| c + a) + w(b, |c| c + b)
+            + w(b, |c| c * a) + w(b, |c| c - a) + w(b, |c| c - b) + w(b, |c| c * b)
+            + w(b, |c| a)
+            + w(b, |c| w(c, |d| w(d, |e| e + d) + w(d, |e| e)) + w(c, |d| d))));
+        #[native] g(1)
+    }"#,
+    is(Value::I64(60));
+    FuseExpect::Jit
+);
+
+run!(
+    reentry_cap_does_not_stop_a_nest_twenty_deep_native,
+    {
+        let nest = (1..20).rev().fold(String::from("a19"), |s, i| {
+            format!("ap(a{} + 1, |a{i}| {s})", i - 1)
+        });
+        format!(
+            r#"{{
+                let ap = |x: i64, f: fn(x: i64) -> i64| -> i64
+                    select x {{ 70 => 0, x => f(x) }};
+                let g = |x: i64| -> i64 ap(x, |a0| {nest});
+                #[native] g(1)
+            }}"#
+        )
+    },
+    is(Value::I64(20));
+    FuseExpect::Jit
+);
+
+// A trait method over the parts of a type ends where the type does.
+run!(
+    reentry_cap_does_not_stop_a_walk_of_a_nested_type_native,
+    r#"{
+        trait Sz { val sz: fn(self) -> i64 };
+        impl Sz for i64 { let sz = |x| x };
+        impl<'a: Sz, 'b: Sz> Sz for ('a, 'b) {
+            let sz = |x| Sz::sz(x.0) + Sz::sz(x.1)
+        };
+        let x = 1;
+        #[native] Sz::sz((((((x, 2), 3), 4), 5), ((6, 7), (8, 9))))
+    }"#,
+    is(Value::I64(45));
+    FuseExpect::Jit
+);
+
+// A callback for each arm of a recursion is no nest: its levels count, or the
+// build would make every order the arms can follow one another in.
+run!(
+    reentry_cap_stops_a_recursion_with_a_callback_per_arm,
+    r#"{
+        let a = |n: i64, g: fn(x: i64) -> i64| -> i64 g(n - 1);
+        let rec f = |n: i64, e: fn(x: i64) -> i64| -> i64
+            select n {
+                0 => e(0),
+                1 => a(n, |m| f(m, |x| e(x) + 1)),
+                2 => a(n, |m| f(m, |x| e(x) + 2)),
+                3 => a(n, |m| f(m, |x| e(x) + 3)),
+                4 => a(n, |m| f(m, |x| e(x) + 4)),
+                5 => a(n, |m| f(m, |x| e(x) + 5)),
+                _ => 0
+            };
+        let rec g = |n: i64, e: fn(x: i64) -> i64| -> i64
+            select n {
+                0 => e(0),
+                1 => array::fold([n - 1], 0, |s, m| s + g(m, |x| e(x) + 1)),
+                2 => array::fold([n - 1], 0, |s, m| s + g(m, |x| e(x) + 2)),
+                3 => array::fold([n - 1], 0, |s, m| s + g(m, |x| e(x) + 3)),
+                4 => array::fold([n - 1], 0, |s, m| s + g(m, |x| e(x) + 4)),
+                5 => array::fold([n - 1], 0, |s, m| s + g(m, |x| e(x) + 5)),
+                _ => 0
+            };
+        f(4, |x| x) * 100 + g(5, |x| x)
+    }"#,
+    is(Value::I64(1015));
+    FuseExpect::Jit
+);
+
 run!(
     native_reports_static_reentry_cap_reason,
     r#"{

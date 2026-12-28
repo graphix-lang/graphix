@@ -14,6 +14,7 @@ use crate::{
         place::RefPath,
     },
     profile, prune, reference, rt,
+    stack::ensure_sufficient,
     tracked::{TrackedMap, TrackedSet},
     typ::{AbstractId, Bound, FnType, Type, TypeDefId},
 };
@@ -292,11 +293,14 @@ pub(crate) struct ResolvingLambda {
 #[derive(Clone, Default)]
 pub(crate) struct Resolving(Option<Arc<ResolvingFrame>>);
 
+#[derive(Clone)]
 struct ResolvingFrame {
     def: LambdaId,
     source: ExprId,
     r: ResolvingLambda,
     fanout: usize,
+    /// No frame under this one is an instantiation of `source`.
+    first: bool,
     next: Resolving,
 }
 
@@ -306,8 +310,31 @@ impl Resolving {
     }
 
     fn push(&mut self, def: LambdaId, source: ExprId, r: ResolvingLambda) {
+        let first = !self.iter().any(|f| f.source == source);
         let next = mem::take(self);
-        self.0 = Some(Arc::new(ResolvingFrame { def, source, r, fanout: 1, next }));
+        self.0 =
+            Some(Arc::new(ResolvingFrame { def, source, r, fanout: 1, first, next }));
+    }
+
+    /// Replace the innermost frame of `def` for `instance`, and what is under
+    /// it, by what `with` makes of it.
+    fn splice(
+        &mut self,
+        def: LambdaId,
+        instance: LambdaInstanceId,
+        with: impl FnOnce(&ResolvingFrame) -> Resolving,
+    ) {
+        let mut above: SmallVec<[ResolvingFrame; 4]> = SmallVec::new();
+        for f in self.clone().iter() {
+            if f.def == def && f.r.instance == instance {
+                let under = with(f);
+                *self = above.drain(..).rfold(under, |next, f| {
+                    Resolving(Some(Arc::new(ResolvingFrame { next, ..f })))
+                });
+                return;
+            }
+            above.push(f.clone());
+        }
     }
 
     /// Update the cached `ftype` and call-site `fanout` of the innermost frame
@@ -319,61 +346,16 @@ impl Resolving {
         ftype: FnType,
         fanout: usize,
     ) {
-        let mut above: SmallVec<[(LambdaId, ExprId, ResolvingLambda, usize); 4]> =
-            SmallVec::new();
-        let mut at = self.clone();
-        while let Some(f) = at.0.clone() {
-            if f.def == def && f.r.instance == instance {
-                let mut r = f.r.clone();
-                r.ftype = ftype;
-                let mut rebuilt = Resolving(Some(Arc::new(ResolvingFrame {
-                    def: f.def,
-                    source: f.source,
-                    r,
-                    fanout: fanout.max(1),
-                    next: f.next.clone(),
-                })));
-                for (d, source, r, fanout) in above.drain(..).rev() {
-                    let next = mem::take(&mut rebuilt);
-                    rebuilt.0 = Some(Arc::new(ResolvingFrame {
-                        def: d,
-                        source,
-                        r,
-                        fanout,
-                        next,
-                    }));
-                }
-                *self = rebuilt;
-                return;
-            }
-            above.push((f.def, f.source, f.r.clone(), f.fanout));
-            at = f.next.clone();
-        }
+        self.splice(def, instance, |f| {
+            let mut f = f.clone();
+            f.r.ftype = ftype;
+            f.fanout = fanout.max(1);
+            Resolving(Some(Arc::new(f)))
+        })
     }
 
     fn remove(&mut self, def: LambdaId, instance: LambdaInstanceId) {
-        let mut above: SmallVec<[(LambdaId, ExprId, ResolvingLambda, usize); 4]> =
-            SmallVec::new();
-        let mut at = self.clone();
-        while let Some(f) = at.0.clone() {
-            if f.def == def && f.r.instance == instance {
-                at = f.next.clone();
-                for (d, source, r, fanout) in above.drain(..).rev() {
-                    let next = mem::take(&mut at);
-                    at.0 = Some(Arc::new(ResolvingFrame {
-                        def: d,
-                        source,
-                        r,
-                        fanout,
-                        next,
-                    }));
-                }
-                *self = at;
-                return;
-            }
-            above.push((f.def, f.source, f.r.clone(), f.fanout));
-            at = f.next.clone();
-        }
+        self.splice(def, instance, |f| f.next.clone())
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -394,7 +376,7 @@ impl Resolving {
 /// Maximum number of nested static instantiations of the same `def`
 /// at distinct identities or parameter types before falling back to a lazy dynamic edge.
 const MAX_REENTRY_DEPTH: usize = 16;
-// CR claude for claude: [perf/high] 8 is too small for a nest somebody writes by hand.
+// XCR claude for claude: [perf/high] 8 is too small for a nest somebody writes by hand.
 // One helper used at four levels with eight written calls under `#[native]` is refused,
 // "hit the static re-entry cap and was left dynamic", and one that computes ten sums
 // for each pair of columns takes 3.1 s where 02006be5a and b30e3195f take 0.2 s. Of 380
@@ -413,6 +395,21 @@ const MAX_REENTRY_DEPTH: usize = 16;
 // rec_collection_closure_arg_regrows. ~/ptmp/fix27/scratch/d/rnd.py makes random finite
 // nests and compares what #[native] accepts with the older builds: in 310 of them this
 // tree and 1c39084dd accept the same ones.
+// 2026-12-28 claude: The cap counts a written nest no longer: each of its levels enters
+// a function that is not yet on the resolving stack, so only the frames after the last
+// such entry (ResolvingFrame::first) count, all of them where the call leads back into
+// a recursion (CallSite::recurs). Counting re-entries through one written call was not
+// enough: a helper's own call of another helper is written once and comes round at
+// every level of a nest, and the arms of a recursion are different written calls. A
+// call whose parameters are a smaller type than the last instance's (a trait method
+// over a nested tuple, which 02006be5a fused too) is not capped. 8 stays.
+// finite-nest-cost: 34.6 G instructions to 1.6 G (02006be5a 1.55 G). Fail without the
+// fix:
+// lang::functions::reentry_cap_does_not_stop_{a_written_helper_nest,a_nest_through_a_wrapper,a_nest_twenty_deep,a_walk_of_a_nested_type}_native.
+// Without the recurs half reentry_cap_stops_a_recursion_with_a_callback_per_arm does
+// not end; without the other half
+// runtime_api::reentry_budget_allows_non_recursive_siblings_and_reports_cap takes a
+// minute.
 /// Maximum product of call-site fanouts along the active chain from the
 /// second-outermost frame of a source lambda down to the current site.
 const MAX_REENTRY_BUDGET: usize = 8;
@@ -440,27 +437,44 @@ pub(crate) fn same_param_types(a: &FnType, b: &FnType) -> bool {
         && a.throws.resolve_tvars() == b.throws.resolve_tvars()
 }
 
+/// How much type the parameters of `f` hold, unbounded where one is undecided.
+fn param_size(f: &FnType) -> usize {
+    fn size(t: &Type) -> usize {
+        let mut n = if let Type::TVar(_) = t { usize::MAX } else { 1 };
+        ensure_sufficient(|| {
+            t.for_each_child(&mut |c| n = n.saturating_add(size(c)));
+        });
+        n
+    }
+    let sizes = f.args.iter().map(|a| size(&a.typ.resolve_tvars()));
+    sizes.fold(0, usize::saturating_add)
+}
+
 impl CompileCtx {
     pub(crate) fn instance_node_type(&mut self, id: ExprId) -> Option<Type> {
         self.body.as_mut()?.types.as_mut()?.typ(id)
     }
 
     /// The active instantiation of `def` with this identity and parameter types,
-    /// or `DepthCap` once nested instantiations of `source` at distinct
-    /// identities or parameter types reach [`MAX_REENTRY_DEPTH`] or the
-    /// per-chain branching budget [`MAX_REENTRY_BUDGET`].
+    /// or `DepthCap` once nested instantiations of `source` reach
+    /// [`MAX_REENTRY_DEPTH`] or [`MAX_REENTRY_BUDGET`]. Each level of a written
+    /// nest enters a function of its own, so unless the call `recurs` only the
+    /// frames past the last such entry count. Parameters that shrink end alone.
     pub(crate) fn resolving(
         &self,
         def: LambdaId,
         source: ExprId,
         identity: &FnArgIdentity,
         site_ftype: Option<&FnType>,
+        recurs: impl FnOnce() -> bool,
     ) -> ResolvingMatch {
-        let stack = self.resolving_lambdas.lock();
+        let stack = self.resolving_lambdas.lock().clone();
         let mut depth = 0usize;
         let mut prod = 1usize;
         let mut outermost_prod = 1usize;
-        let mut second_outermost_prod = 1usize;
+        let mut innermost = None;
+        let mut over_since_first = None;
+        let mut over = false;
         for f in stack.iter() {
             if f.def == def
                 && f.r.identity == *identity
@@ -470,14 +484,20 @@ impl CompileCtx {
             }
             prod = prod.saturating_mul(f.fanout);
             if f.source == source {
+                innermost.get_or_insert(&f.r.ftype);
                 depth += 1;
-                second_outermost_prod = outermost_prod;
-                outermost_prod = prod;
+                let second_outermost_prod = mem::replace(&mut outermost_prod, prod);
+                over = depth >= MAX_REENTRY_DEPTH
+                    || (depth >= 2 && second_outermost_prod >= MAX_REENTRY_BUDGET);
+            }
+            if f.first {
+                over_since_first.get_or_insert(over);
             }
         }
-        if depth >= MAX_REENTRY_DEPTH
-            || (depth >= 2 && second_outermost_prod >= MAX_REENTRY_BUDGET)
-        {
+        let shrinks = || {
+            site_ftype.zip(innermost).is_some_and(|(s, f)| param_size(s) < param_size(f))
+        };
+        if over && !shrinks() && (over_since_first == Some(true) || recurs()) {
             ResolvingMatch::DepthCap
         } else {
             ResolvingMatch::None
@@ -2646,7 +2666,7 @@ fn type_may_hold_fn(env: &Env, t: &Type) -> bool {
         (res, cyc)
     }
     fn go(env: &Env, t: &Type, seen: &mut Seen) -> (bool, bool) {
-        crate::stack::ensure_sufficient(|| match t {
+        ensure_sufficient(|| match t {
             Type::Bottom
             | Type::Primitive(_)
             | Type::Bound(

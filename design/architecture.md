@@ -191,11 +191,19 @@ instantiations) builds a fresh static instance so it can fuse natively —
 up to `MAX_REENTRY_DEPTH` (16) and, once nested at depth ≥ 2, up to the
 per-chain call-site fanout budget `MAX_REENTRY_BUDGET` (8) computed from the
 second-outermost active frame of that source down the chain — so neither
-finished siblings nor parallel task scheduling can move the cap, while
-type-growing and branching recursions hit `ResolvingMatch::DepthCap`, fall
-back to a lazy dynamic edge, and report the cap directly under
-`#[native]`. A collection call the cap stopped in a nest the program
-wrote out is resolved again where fusion wants its loop
+finished siblings nor parallel task scheduling can move the cap. Past it
+`ResolvingMatch::DepthCap` leaves the call a lazy dynamic edge, which
+`#[native]` reports as the cap. The cap is for recursions that grow, by a
+type or by a closure a level, and for the trees of closures they leave. A
+nest the program wrote out ends where its text does, and each of its levels
+enters a function not yet on the stack (the callback written there), so only
+the frames after the last such entry (`ResolvingFrame::first`) count. Every
+frame counts for a call that leads back into a recursion (`CallSite::recurs`,
+below), since each arm of a recursion can write a function of its own too. A
+call whose parameters are a smaller type than
+the last instance's (a trait method over the parts of a nested type) is
+never capped: the type ends it. A capped collection call that does not
+lead back is resolved again where fusion wants its loop
 (`resolve_deferred_collection`), with an empty stack and so a new count;
 one that leads back into a definition being resolved
 (`Capped::Recursion`) waits for its run-time bind, since a new count

@@ -38,7 +38,7 @@ use nohash::{IntMap, IntSet};
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::{
-    cell::RefCell,
+    cell::{LazyCell, RefCell},
     hash::{BuildHasher, Hash, Hasher},
     mem,
     sync::LazyLock,
@@ -654,7 +654,9 @@ impl CallSite {
         // to the reentry depth cap, falling back to a lazy dynamic edge past
         // the cap.
         let identity = self.fn_arg_identity(ctx);
-        match ctx.resolving(def.id, def.source, &identity, self.ftype.as_deref()) {
+        let recurs = LazyCell::new(|| self.recurs(ctx));
+        let ftype = self.ftype.as_deref();
+        match ctx.resolving(def.id, def.source, &identity, ftype, || *recurs) {
             crate::ResolvingMatch::Same(active) => {
                 let scope = self.scope.clone();
                 self.prepare_bind(ctx, &scope, self.flags, def, KeptImpls::Current)?;
@@ -670,7 +672,7 @@ impl CallSite {
                 return Ok(());
             }
             crate::ResolvingMatch::DepthCap => {
-                self.capped = Some(match def.is_collection() && self.recurs(ctx) {
+                self.capped = Some(match def.is_collection() && *recurs {
                     true => Capped::Recursion,
                     false => Capped::Nest,
                 });
