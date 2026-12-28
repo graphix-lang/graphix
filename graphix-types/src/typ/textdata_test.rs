@@ -494,6 +494,212 @@ fn pack_refusal_checks_composites_nested_aliases_and_alias_dags() {
     assert!(steps <= 512, "{steps} wire steps on depth-26 tuple alias DAG");
 }
 
+/// `t` with a declared variable of the bounds `bounds` for its `'v`.
+fn with_var(t: &Type, bounds: &[Type]) -> Type {
+    use crate::typ::{RigidRef, tvar::Level};
+
+    let name = ArcStr::from("v");
+    let bounds = bounds.iter().cloned();
+    let var = RigidRef::single(name.clone(), bounds, [], Level::GENERIC, false, 0);
+    let mut known: LPooled<AHashMap<ArcStr, Type>> = LPooled::take();
+    known.insert(name, Type::Rigid(var));
+    t.replace_tvars(&known)
+}
+
+/// Whether `PackData` refuses `t` over the typedefs `defs`, and the steps of
+/// the walk that says so.
+fn pack_judged(defs: &[(String, String)], t: &str) -> (bool, usize) {
+    let mut all = vec![("Id<'a>", "Abstract<i64>")];
+    all.extend(defs.iter().map(|(name, body)| (&**name, &**body)));
+    let (env, t) = typed(&all, t);
+    let t = with_var(&t, &[]);
+    WIRE_STEPS.with(|c| c.set(0));
+    (t.pack_refusal(&env).is_some(), WIRE_STEPS.with(|c| c.get()))
+}
+
+/// `n` typedefs, `name`0 and on, each naming the `near` after it, or all of
+/// them, in a union's variants or in a struct's nullable fields.
+fn naming_each_other(
+    name: &str,
+    n: usize,
+    near: usize,
+    union: bool,
+    end: &str,
+) -> Vec<(String, String)> {
+    (0..n)
+        .map(|i| {
+            let mut body = String::from(if union { "[" } else { "{" });
+            for k in 1..=near {
+                let j = (i + k) % n;
+                let _ = match union {
+                    true => write!(body, "`T{i}_{j}({name}{j}<'a>, i64), "),
+                    false => write!(body, "f{j}: [{name}{j}<'a>, null], "),
+                };
+            }
+            let _ = match union {
+                true => write!(body, "`Z{i}({end})]"),
+                false => write!(body, "z: {end}}}"),
+            };
+            (format!("{name}{i}<'a>"), body)
+        })
+        .collect()
+}
+
+// `PackData` asks once of each type and of each pair of types that name each
+// other, not once along every path between them.
+#[test]
+fn pack_refusal_walks_types_that_name_each_other_once() {
+    let (user, order) = ("Id<`User>", "Id<`Order>");
+    for (t, ends, refuses) in [
+        ("A0<i64>", ["i64", "i64"], false),
+        ("A0<i64>", [user, order], false),
+        ("A0<'v>", ["'a", "i64"], false),
+        ("[(A0<i64>, Id<`User>), (B0<i64>, Id<`Order>)]", ["i64", "i64"], true),
+        ("[(A0<i64>, `A), (B0<i64>, `A)]", [user, order], true),
+        ("[(A0<i64>, i64), (B0<i64>, string)]", [user, order], false),
+        ("[(A0<'v>, `A), (B0<'v>, `A)]", ["('a, i64)", "('a, string)"], false),
+        ("[(A0<'v>, `A), (B0<'v>, `A)]", ["'a", order], true),
+    ] {
+        for union in [true, false] {
+            for (n, near) in [(40, 2), (6, 6), (12, 12), (24, 24)] {
+                let mut defs = naming_each_other("A", n, near, union, ends[0]);
+                defs.extend(naming_each_other("B", n, near, union, ends[1]));
+                let (refused, steps) = pack_judged(&defs, t);
+                let what = format!("{t} ending {ends:?}, {near} of {n}, union: {union}");
+                assert_eq!(refused, refuses, "{what}");
+                // a pair of unions compares each member with each
+                let pairs = if t.starts_with('[') && union { near } else { 1 };
+                let limit = 20 * n * (near + 1) * pairs;
+                assert!(steps <= limit, "{what}: {steps} steps, limit {limit}");
+            }
+        }
+    }
+}
+
+// An answer found while a type in progress was assumed to be what it turned
+// out not to be is found again.
+#[test]
+fn pack_refusal_asks_again_what_rested_on_a_wrong_assumption() {
+    let user_order = |name: &str, body: &str| {
+        [("1", "Id<`User>", "i64"), ("2", "Id<`Order>", "string")].map(
+            |(n, id, other)| {
+                let body = body.replace("ID", id).replace("OTHER", other).replace('#', n);
+                (format!("{name}{n}"), body)
+            },
+        )
+    };
+    let judged = |defs: &[(&str, &str)], t: &str| {
+        let defs: Vec<_> = defs.iter().flat_map(|(n, b)| user_order(n, b)).collect();
+        pack_judged(&defs, t).0
+    };
+    // Y holds no abstract but through K, whose pair is asked of first and
+    // collides where another part tells its two sides apart
+    let defs = [("K", "(Y#, ID)"), ("Y", "[`C(K#, i64), `N]")];
+    let t = "[`R([`P(K1, i64), `Q(Y1)]), `R([`P(K2, string), `Q(Y2)])]";
+    assert!(judged(&defs, t));
+    // the same of whether a type holds an abstract at all
+    assert!(judged(&defs, "[`J(K1), `K(K2), `M(Y1), `M(Y2)]"));
+    // Y collides only if K's two sides meet, and they do not
+    let defs = [("K", "(Y#, OTHER)"), ("Y", "[`B(Y#, i64), `C(K#, ID)]")];
+    assert!(!judged(&defs, "[`R([`P(K1), `Q(Y1)]), `R([`P(K2), `Q(Y2)])]"));
+}
+
+// `PackData` judges a type as the walk along every path of it does, which
+// keeps no answer.
+#[test]
+fn pack_refusal_judges_as_the_walk_along_every_path() {
+    /// A type over the names N0 to N`n` and G, a leaf as often as not.
+    fn part(g: &mut Gen, n: usize, leaves: &[&str], depth: usize) -> CompactString {
+        match g.pick(if depth == 0 { 6 } else { 12 }) {
+            0..2 => return g.one(leaves).into(),
+            2..5 => return format_compact!("N{}", g.pick(n)),
+            5 => return format_compact!("G<{}>", g.one(leaves)),
+            _ => (),
+        }
+        let a = part(g, n, leaves, depth - 1);
+        let b = part(g, n, leaves, depth - 1);
+        match g.pick(6) {
+            0 => format_compact!("G<{a}>"),
+            1 => format_compact!("Array<{a}>"),
+            2 => format_compact!("[{a}, null]"),
+            3 => format_compact!("[{a}, {b}]"),
+            4 => format_compact!("({a}, {b})"),
+            _ => format_compact!("{}({a}, {b})", g.one(&["`T", "`U"])),
+        }
+    }
+
+    let leaves = ["i64", "string", "`A", "array", "Id<`User>", "Id<`User>", "Id<`Order>"];
+    let open = [&leaves[..], &["'v", "'v"]].concat();
+    let mut g = Gen(0x2545f4914f6cdd1d);
+    let (mut admitted, mut refused) = (0, 0);
+    for _ in 0..4000 {
+        let n = 1 + g.pick(3);
+        let mut defs = vec![("Id<'a>".to_string(), "Abstract<i64>".to_string())];
+        // each name twice, alike but for what the second holds of the first's
+        for i in 0..n {
+            let mut member = |tag| {
+                let (a, b) = (part(&mut g, n, &leaves, 1), part(&mut g, n, &leaves, 1));
+                format!("{tag}({a}, {b})")
+            };
+            let body = format!("[{}, {}, `A]", member("`T"), member("`U"));
+            let other =
+                body.replace('N', "M").replace("G<", "H<").replace("User", "Order");
+            let other = match g.pick(3) {
+                0 => other.replace("i64", "string"),
+                _ => other,
+            };
+            defs.push((format!("N{i}"), body));
+            defs.push((format!("M{i}"), other));
+        }
+        let rec = format!("[`T(G<'a>, 'a), `U('a, N{}), `A]", g.pick(n));
+        defs.push(("H<'a>".into(), rec.replace('N', "M").replace("G<", "H<")));
+        defs.push(("G<'a>".into(), rec));
+        let defs: Vec<(&str, &str)> = defs.iter().map(|(k, v)| (&**k, &**v)).collect();
+        // the parts met one after another in one walk, the last to say what
+        // the ones before it left behind
+        let parts = [(); 3].map(|_| (g.pick(n), part(&mut g, n, &open, 1)));
+        let first = parts.each_ref().map(|(i, p)| format!("(N{i}, {p})"));
+        let second = parts.map(|(i, p)| {
+            let p = match g.pick(2) {
+                0 => p.replace('N', "M").replace("G<", "H<"),
+                _ => part(&mut g, n, &open, 1).into(),
+            };
+            format!("(M{i}, {p})")
+        });
+        let side = |[a, b, c]: [String; 3]| format!("`R([`P{a}, `Q{b}, `S{c}])");
+        let (first, second) = (side(first), side(second));
+        let Ok((env, t)) = Env::typed_at_root(&defs, &format!("[{first}, {second}]"))
+        else {
+            continue;
+        };
+        let bounds: Vec<Type> = (0..g.pick(3))
+            .map(|_| crate::typ::cast::tests::parsed(&env, &part(&mut g, n, &leaves, 1)))
+            .collect();
+        let t = with_var(&t, &bounds);
+        WIRE_STEPS.with(|c| c.set(0));
+        let kept = t.pack_refusal(&env);
+        // the paths of a larger one are too many to walk
+        if WIRE_STEPS.with(|c| c.get()) > 200 {
+            continue;
+        }
+        WIRE_EVERY_PATH.with(|p| p.set(true));
+        let every = t.pack_refusal(&env);
+        WIRE_EVERY_PATH.with(|p| p.set(false));
+        // which abstract type of several is named may differ
+        let why = |r: &Option<PackRefusal>| {
+            r.as_ref().map(|r| {
+                r.told(&t).1.split(" the abstract tag").next().unwrap().to_string()
+            })
+        };
+        assert_eq!(why(&kept), why(&every), "{t} where {defs:?}, 'v: {bounds:?}");
+        match kept {
+            Some(_) => refused += 1,
+            None => admitted += 1,
+        }
+    }
+    assert!(admitted > 500 && refused > 1000, "{admitted} admitted, {refused} refused");
+}
+
 /// Random types of few names and shapes, so that a union's members are
 /// often alike, and values of them.
 struct Gen(u64);

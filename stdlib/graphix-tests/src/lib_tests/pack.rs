@@ -347,6 +347,43 @@ run!(
     FuseExpect::None
 );
 
+// Two recursive types whose nullable parts name themselves: a part of one is
+// compared with the other whole, and the comparison ends.
+run!(
+    pack_refuses_same_name_abstracts_in_two_recursive_types,
+    r#"{
+    type Id<'a> = Abstract<i64>;
+    impl<'a> Cast for Id<'a> {};
+    type L<'a> = {next: [L<'a>, null], v: 'a, id: Id<`User>};
+    type M<'a> = {next: [M<'a>, null], v: 'a, id: Id<`Order>};
+    let x: [(L<i64>, `A), (M<i64>, `A)] = ({next: null, v: 1, id: Id(1)}, `A);
+    pack::write_bytes(x)
+}"#,
+    refused("share the abstract tag Id");
+    FuseExpect::None
+);
+
+run!(
+    pack_tells_two_recursive_types_apart_by_another_part,
+    r#"{
+    type Id<'a> = Abstract<i64>;
+    impl<'a> Cast for Id<'a> {};
+    type L<'a> = {next: [L<'a>, null], v: 'a, id: Id<`User>};
+    type M<'a> = {next: [M<'a>, null], v: 'a, id: Id<`Order>};
+    type U = [L<i64>, M<string>];
+    let l: L<i64> = {next: {next: null, v: 1, id: Id(2)}, v: 3, id: Id(4)};
+    let m: M<string> = {next: {next: null, v: "a", id: Id(5)}, v: "b", id: Id(6)};
+    let us: Array<U> = [l, m];
+    let r: Array<U> = pack::read(pack::write_bytes(us)?)?;
+    array::map(r, |u| select u {
+        L<i64> as l => (l.v, l.id.0, l.next$.id.0, "l"),
+        M<string> as m => (0, m.id.0, m.next$.id.0, m.v)
+    })
+}"#,
+    prints(r#"[[i64:3, i64:4, i64:2, "l"], [i64:0, i64:6, i64:5, "b"]]"#);
+    FuseExpect::Jit
+);
+
 run!(
     pack_refuses_different_module_same_name_abstract_union_write,
     refused("share the abstract tag Id"),
