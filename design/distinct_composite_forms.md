@@ -123,9 +123,10 @@ type holding what carries its tag (`CastCx::written_as`, `is_a` under
 `IsAFlags::Stored`). A part taking any value (`Any`, an open variable, the
 primitive `array`, `map` or `error`) reads an abstract as its data, so a
 member that reads the whole value back comes before one with an abstract
-under such a part. A member it was written as that refuses it (a `from_value`'s error)
-is the answer, never another member. Only a value written as no member (by
-an older or newer declaration) converts, as all other data does.
+under such a part. A member it was written as that refuses it (a
+`from_value`'s error) is the answer, never another member. Only a value
+written as no member (by an older or newer declaration) converts, as all
+other data does.
 
 For other data, a union target tries the members of the value's own class
 first. A marked value's own class is its kind. Unmarked data is in the
@@ -285,9 +286,9 @@ values in Rust use `rep` or a `GraphixShape` derive.
   legacy `< 0x80` data, admitting markers only in well-formed composites
   and tagged abstracts, with no other abstract value admitted. `pack` and
   `db` require `PackData` (`Data` plus no union two members of which could
-  store one value with different abstract types of one bare name in it), while `sys::net` keeps `Data`.
-  Image reads admit markers within the image session.
-  A primitive `array` holds
+  store one value with different abstract types of one bare name in it),
+  while `sys::net` keeps `Data`. Image reads admit markers within the image
+  session. A primitive `array` holds
   arrays only; `cast<string>` of a bare variant is its tag.
 
 - **One runtime form** (`typ/cast/shape.rs`, `typ/cast/check.rs`,

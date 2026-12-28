@@ -204,19 +204,6 @@ impl WireMeet {
     }
 }
 
-// XCR claude for claude: [bug/low] An integer beside a float inside a variant or an
-// error is refused (`` [`Set(Id<`U>, i64), `Set(Id<`O>, f64)] `` "share the abstract
-// tag Id"), though the reader keeps an integer an integer (`Choice::offer`) and all of
-// them come back right on 02006be5a. The same parts in a tuple are accepted. The fix of
-// (rev1228-15) would remove the question. probe:
-// design/review-2026-12-26/repro/rev1228-18-pack-variant-int-float-refused.gx
-// (rev1228-18)
-// 2026-12-28 claude: Gone with (rev1228-15): two primitives share a stored form only
-// where they are one, so an integer beside a float in a variant or an error is
-// accepted. Fails without it: the last two unions of
-// lib_tests::pack::pack_tells_same_name_abstracts_apart_by_the_parts_beside_them and
-// the admitted rows of
-// typ::textdata::test::pack_refusal_checks_composites_nested_aliases_and_alias_dags.
 fn combine_product(a: WireMeet, b: WireMeet) -> WireMeet {
     match (a, b) {
         (WireMeet::Disjoint, _) | (_, WireMeet::Disjoint) => WireMeet::Disjoint,

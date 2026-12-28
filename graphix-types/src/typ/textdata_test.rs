@@ -774,13 +774,25 @@ fn stored_values_read_back_as_the_member_that_wrote_them() {
 // one for each level: what a part was written as is decided once.
 #[test]
 fn a_stored_value_of_a_recursive_type_is_placed_in_one_walk() {
-    use crate::{rep, typ::cast::tests::is_a_names};
+    use crate::{rep, typ::cast::tests::is_a_steps};
 
     let l = "[`Cons(L<'a>, 'a), `Cons(L<'a>, i64), `Nil]";
     let (env, t) = typed(&[("W", "Abstract<i64>"), ("L<'a>", l)], "L<W>");
     let v = (0..200).fold(rep::make_variant(ArcStr::from("Nil"), []), |v, _| {
         rep::make_variant(ArcStr::from("Cons"), [v, Value::I64(1)])
     });
-    let names = is_a_names(|| assert_eq!(t.cast_marked_value(&env, v.clone()), v));
-    assert!(names <= 2 * 200, "{names} names for 200 levels");
+    let steps = is_a_steps(|| assert_eq!(t.cast_marked_value(&env, v.clone()), v));
+    assert!(steps <= 2 * 200, "{steps} steps for 200 levels");
+
+    // a member that takes the rest as `Any`, tried first at every level
+    let (env, t) = typed(
+        &[("W", "Abstract<i64>"), ("T", "[`A(Any, u8), `A(T, i64), `Nil]")],
+        "[(W, T), (W, T, i64)]",
+    );
+    let v = (0..200).fold(rep::make_variant(ArcStr::from("Nil"), []), |v, _| {
+        rep::make_variant(ArcStr::from("A"), [v, Value::I64(1)])
+    });
+    let v = rep::tuple([rep::make_abstract(ArcStr::from("W"), Value::I64(1)), v]);
+    let steps = is_a_steps(|| drop(t.cast_marked_value(&env, v)));
+    assert!(steps <= 4 * 200, "{steps} steps for 200 levels under `Any`");
 }

@@ -554,8 +554,9 @@ pub(super) struct IsAHist {
     met: AHashMap<((super::TypeDefId, usize), usize, BitFlags<IsAFlags>), Met>,
     expanded: AHashMap<(super::TypeDefId, usize), (TypSlice<Type>, Option<Type>)>,
     cuts: usize,
-    /// The marked data found to hold an abstract value.
-    abstracts: AHashSet<usize>,
+    /// Whether a composite of marked data holds an abstract value, each
+    /// decided once a walk.
+    abstracts: AHashMap<usize, bool>,
 }
 
 impl IsAHist {
@@ -570,16 +571,18 @@ impl IsAHist {
             return false;
         }
         let at = (v as *const Value).addr();
-        let r = self.abstracts.contains(&at)
-            || rep::abstract_data(v).is_some()
+        if let Some(r) = self.abstracts.get(&at) {
+            return *r;
+        }
+        #[cfg(test)]
+        IS_A_STEPS.with(|n| n.set(n.get() + 1));
+        let r = rep::abstract_data(v).is_some()
             || rep::map_parts(v, &mut |c| match self.holds_abstract(c) {
                 true => Err(()),
                 false => Ok(None),
             })
             .is_err();
-        if r {
-            self.abstracts.insert(at);
-        }
+        self.abstracts.insert(at, r);
         r
     }
 }
@@ -1485,6 +1488,17 @@ impl Type {
         }
         let ts = || members.iter().map(|t| &**t);
         let marked = cx.input == CastInput::Marked;
+        // CR claude for claude: [bug/medium] Stored data that is whole as no member goes
+        // by the order of the members' names. A record with a field the reader lacks (a
+        // newer writer) or without one it has (an older one) fits none, so `{id: 1, v:
+        // "05", x: 1}` over `[N1, N2]`, N1 `{id: i64, v: i64}` and N2 `{id: i64, v:
+        // string}`, reads as N1 with v 5, though every field both sides name is a
+        // string's. `pack::read` drops the unnamed field by default, so the change of v
+        // is silent. All builds back to b30e3195f, with an abstract inside or none.
+        // Before the conversions, try the members `is_a` admits with the fields only one
+        // side has left out (a filled one admitting null). probe:
+        // design/review-2026-12-26/repro/fix27-b-07-newer-record-other-member.gx
+        // (fix27-b-07)
         if marked {
             for flags in [IsAFlags::Strict.into(), BitFlags::empty()] {
                 let mut written = false;
@@ -1882,7 +1896,7 @@ impl Type {
                     }
                 }
                 #[cfg(test)]
-                IS_A_NAMES.with(|n| n.set(n.get() + 1));
+                IS_A_STEPS.with(|n| n.set(n.get() + 1));
                 let cuts = hist.cuts;
                 let r = t.is_a_int(env, hist, flags, v);
                 match hist.cuts == cuts {
@@ -2095,7 +2109,7 @@ impl Type {
 #[cfg(test)]
 thread_local! {
     static LITERALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static IS_A_NAMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static IS_A_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SHAPE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HOLDS_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static WRITTEN_HOLDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

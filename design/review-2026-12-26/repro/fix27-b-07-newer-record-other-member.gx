@@ -1,0 +1,16 @@
+// Data written with a field the reader lacks (a newer writer), or without one it adds (an older one), is read as another member of a union
+// Run:      graphix --no-cache fix27-b-07-newer-record-other-member.gx
+// Expected: v: "05" in every line
+// Observed: v: 5 in every line, and all builds back to b30e3195f do so. No abstract type is needed.
+// With the members' names swapped (N1 the string) every line is right.
+type N1 = {id: i64, v: i64};
+type N2 = {id: i64, v: string};
+type I1 = {i: {k: i64}, v: i64};
+type I2 = {i: {k: i64}, v: string};
+type O1 = {id: i64, v: i64, z: [i64, null]};
+type O2 = {id: i64, v: string, z: [i64, null]};
+let more: Result<[N1, N2], pack::ReadError> = pack::read(pack::write_bytes({id: 1, v: "05", x: 1})$);
+let inside: Result<[I1, I2], pack::ReadError> = pack::read(pack::write_bytes({i: {k: 1, x: 2}, v: "05"})$);
+let fewer: Result<[O1, O2], pack::ReadError> = pack::read(pack::write_bytes({id: 1, v: "05"})$);
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+println("a field more:        [more]\na field more inside: [inside]\na field fewer:       [fewer]")

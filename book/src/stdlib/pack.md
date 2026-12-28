@@ -36,7 +36,8 @@ kind framing), and an abstract value carries its bare type name beside its
 `[Meters, Feet]`, `[Array<B>, Array<i64>]` and
 ``[`Put({id: B, n: i64}), `Put({id: B, n: string})]`` all round-trip. It is
 converted only when no member could have written it, as when the type has
-changed since. Because the tag is the bare type name, `pack` requires
+changed since. A part of type `Any` reads an abstract value as its `Cast`
+data. Because the tag is the bare type name, `pack` requires
 `PackData`, which refuses a union where two members could store the same
 value and mean different abstract types of one name by it (such as
 ``[Id<`User>, Id<`Order>]`` or `[ma::Id, mb::Id]`); wrap such members in

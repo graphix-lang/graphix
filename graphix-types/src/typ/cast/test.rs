@@ -408,9 +408,9 @@ fn walks_over_a_union_dag_take_each_name_once() {
     let d = crate::rep::make_variant(arcstr::literal!("D"), [Value::I64(1)]);
     let c = crate::rep::make_variant(arcstr::literal!("C"), []);
     let names = |v: &Value| {
-        super::IS_A_NAMES.with(|n| n.set(0));
+        super::IS_A_STEPS.with(|n| n.set(0));
         let r = t.is_a(&env, v);
-        (r, super::IS_A_NAMES.with(|n| n.get()))
+        (r, super::IS_A_STEPS.with(|n| n.get()))
     };
     let (holds, n) = names(&d);
     assert!(!holds && n <= 2 * 39, "{n} names");
@@ -1060,11 +1060,11 @@ fn a_cast_places_a_deep_value_in_its_source_union_once_a_part() {
             let [x, y, z] = ["x", "y", "z"].map(Value::from);
             v = crate::rep::tuple([v, x, y, z]);
         }
-        super::IS_A_NAMES.with(|n| n.set(0));
+        super::IS_A_STEPS.with(|n| n.set(0));
         let src = Some(&t);
         let r =
             t.cast_with(&env, src, v.clone(), CastInput::Data, true, Unnamed::Refused);
-        let n = super::IS_A_NAMES.with(|n| n.get());
+        let n = super::IS_A_STEPS.with(|n| n.get());
         assert_eq!(r, Ok(v));
         assert!(n > 0 && n <= walks * 2 * DEPTH, "{typ}: {n} names");
     }
@@ -1148,9 +1148,10 @@ fn a_map_read_as_pairs_walks_its_values_once_a_part() {
     }
 }
 
-/// How many names `is_a` walked under `f`.
-pub(crate) fn is_a_names(f: impl FnOnce()) -> usize {
-    super::IS_A_NAMES.with(|n| n.set(0));
+/// How many names, and parts under a type that takes any value, `is_a` walked
+/// under `f`.
+pub(crate) fn is_a_steps(f: impl FnOnce()) -> usize {
+    super::IS_A_STEPS.with(|n| n.set(0));
     f();
-    super::IS_A_NAMES.with(|n| n.get())
+    super::IS_A_STEPS.with(|n| n.get())
 }

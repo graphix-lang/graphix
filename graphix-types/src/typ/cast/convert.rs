@@ -214,41 +214,6 @@ impl Form {
     }
 }
 
-// XCR claude for claude: [bug/high] `pack` and `db` read a value back as another member
-// of its union, silently, once the members hold any abstract type. With `OrderId`
-// abstract, `` [`Put({id: OrderId, zip: string}), `Put({id: OrderId, zip: i64})] ``
-// writes the zip "02134" and reads 2134, `{id, n: u64:1}` beside an `i64` one comes
-// back as an i64, and a member without a field comes back as the one that has it, null.
-// A db value `` `Set(id, "5", "007") `` comes back `` `Set(id, 5, 7) ``. `PackData`
-// accepts every one, and pack.gxi, design/distinct_composite_forms.md and data.md say
-// that abstracts with distinct names round-trip. With a plain i64 for the id it is
-// right, because `is_a` then finds the exact member; with an abstract inside every
-// member needs a conversion, and integer widths, tags and absent fields are then told
-// apart too loosely. For `CastInput::Marked`, take first the member the stored value
-// fits exactly, an abstract by its tag, and convert only when none fits.
-// `check_wire_pair` could then ask only whether two members share a stored form, which
-// would remove most of what (rev1227-04) added. Every build so far has this. probe:
-// design/review-2026-12-26/repro/rev1228-15-pack-reads-other-member.gx,
-// rev1228-15-db-reads-other-member.sh (rev1228-15)
-// 2026-12-28 claude: Marked data is read by a member it was written as
-// (CastCx::written_as, is_a under IsAFlags::Stored: an abstract holds what carries its
-// tag), a member that names every part first; it converts only when it was written as
-// none. check_wire_pair refuses only two members that share a stored form (the cross
-// walks are gone from wire_meet). Fail without it:
-// typ::textdata::test::stored_values_read_back_as_the_member_that_wrote_them (random
-// unions, both directions),
-// lib_tests::pack::{pack_reads_the_member_that_was_written_beside_an_abstract,
-// pack_tells_same_name_abstracts_apart_by_the_parts_beside_them,
-// pack_reads_an_abstract_as_the_member_that_names_it,
-// pack_refused_by_the_member_that_was_written_is_an_error} and
-// lib_tests::db::db_reads_the_member_that_was_written_beside_an_abstract. Cost held by
-// a_stored_value_of_a_recursive_type_is_placed_in_one_walk.
-// 2026-12-28 claude: Review: a member with `Any` or `array` in one part was passed over
-// whatever that part held, so `{p: 1, x: W(1)}` over `[{p: Any, x: Any}, {p: Any, x:
-// W}]` still came back with x 1. An open part now holds data with no abstract in it
-// (IsAHist::open_holds). Fails without it:
-// lib_tests::pack::pack_reads_an_abstract_beside_a_part_of_any_type, and the random
-// unions, which now hold `Any` and `array`.
 /// Whether `t` may read `v` without leaving `v`'s runtime class, which a
 /// union tries before any conversion across classes.
 pub(super) fn in_own_class(
