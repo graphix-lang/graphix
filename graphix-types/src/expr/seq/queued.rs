@@ -257,6 +257,12 @@ pub(super) fn desugar_queued(seq: &Parts, env: &Env, scope: &ModPath) -> Result<
     // they are done reading (`Bind::sampled`, `SeqMachine::refs`). The banked sample could
     // tell it the same once no request is owed. Old builds do this too. probe:
     // design/review-2026-12-26/repro/fix27-c-02-await-after-nested-seqq.gx (fix27-c-02)
+    // 2026-12-28 claude: An on block in a step does it too: seq t { let a = { let o = on 1
+    // { ev }; o + slow(0) }; let b = await(ev); (a, b) } loses an ev that fires while slow
+    // works, though the block read ev once, at its event. TrackedFires::tell_entry now
+    // lets a reader say it took what stands as it did, so the sample's right side need not
+    // stay among the step's reads.
+
     // every queued request is paid its captures, however many find one
     // absent
     queue_args.push((

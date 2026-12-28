@@ -8,6 +8,7 @@ use crate::{
     BindId, Event, ExecCtx, Refs, TagValue,
     branch::{Prior, Stamp, VarAliases},
     env::Env,
+    event::EntryReads,
     expr::seq::is_step_entry,
     prune::BoundaryRef,
 };
@@ -389,6 +390,7 @@ pub(crate) struct TrackedFires {
 struct Opened {
     scope: Option<Option<Arc<CatchUp>>>,
     learned: bool,
+    entry_reads: Option<EntryReads>,
 }
 
 /// Whether `id` is delivered fired this cycle.
@@ -774,6 +776,15 @@ impl TrackedFires {
     pub(crate) fn with_reads(&self, i: usize, mut f: impl FnMut(BindId)) {
         let read = self.per_arm[i].iter().chain(self.learned[i].iter());
         read.filter(|id| !self.passed[i].contains(id)).for_each(|id| f(*id))
+    }
+
+    /// Step `i` is entered: tell the tracker around this one what it reads
+    /// as it stands, and of what it awaits the fire it is owed.
+    pub(crate) fn tell_entry(&self, event: &mut Event, i: usize) {
+        let Some(reads) = &mut event.entry_reads else { return };
+        let awaits = self.await_consumers.get(i);
+        let names = self.per_arm[i].iter().chain(self.learned[i].iter());
+        reads.extend(names.filter(|id| !awaits || self.pending.contains(id)).copied())
     }
 
     /// Whether consumer `i`, which ran this cycle, reads `id`.
@@ -1266,8 +1277,9 @@ impl TrackedFires {
     fn open(&mut self, ctx: &mut ExecCtx<'_>, i: usize) -> Opened {
         self.sync_aliases(ctx.rt.var_aliases());
         let learned = mem::take(&mut ctx.event.learned);
+        let entry_reads = ctx.event.entry_reads.replace(EntryReads::new());
         if !ctx.event.init() {
-            return Opened { scope: None, learned };
+            return Opened { scope: None, learned, entry_reads };
         }
         // an arm sleeps whenever the arm around it does
         let unseen = match &ctx.catch_up {
@@ -1305,7 +1317,7 @@ impl TrackedFires {
             outer: ctx.catch_up.clone(),
         };
         let scope = Some(mem::replace(&mut ctx.catch_up, Some(Arc::new(scope))));
-        Opened { scope, learned }
+        Opened { scope, learned, entry_reads }
     }
 
     /// Arm `i` ran this cycle: close the scope [`Self::open`] opened.
@@ -1324,6 +1336,13 @@ impl TrackedFires {
             drop(scope);
             for id in taken.iter() {
                 self.spend(ctx.rt.cycle(), i, id);
+            }
+        }
+        let read = mem::replace(&mut ctx.event.entry_reads, opened.entry_reads);
+        for id in read.into_iter().flatten() {
+            self.spend(ctx.rt.cycle(), i, &ctx.rt.var(id));
+            if let Some(around) = &mut ctx.event.entry_reads {
+                around.push(id)
             }
         }
         if let ArmClock::Asleep(_) = self.clock[i] {

@@ -2,6 +2,7 @@ use super::{
     ArgIds, ArgTypes, CallKind, Callback, CollectionIntrinsic, Flavor, MapCollection,
     SlotCharge, SlotKind, SlotState, SourceSeen, bound_params, callback, decode_elements,
     each, element_args, encode_elements, fit_slots, fuse_callback, merge_tag,
+    prototype_refs,
     pure::{
         CallbackState, FoldSlots, PureFold, PureRunner, callback_state,
         callback_state_of, callback_value, external_activity, normalize_pure_tag,
@@ -754,7 +755,7 @@ impl<C: MapCollection> Update for FoldQ<C> {
         self.base.init.refs(refs);
         refs.bound.insert(self.base.prototype_acc);
         refs.bound.extend(self.base.prototype_elements.iter().copied());
-        self.base.prototype.refs(refs);
+        prototype_refs(&self.base.prototype, self.slots.len(), refs);
         self.slots.refs(refs);
     }
 

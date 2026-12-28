@@ -12,10 +12,10 @@ use mapq::MapQ;
 
 use super::{
     NOP, bind::Ref, callsite::CallNode, coretraits::with_value_hooks, genn,
-    lambda::GXLambda, list, pattern::StructPatternNode,
+    lambda::GXLambda, list, pattern::StructPatternNode, wake::external_refs,
 };
 use crate::{
-    ApplyView, BindId, CompileCtx, ExecCtx, Node, NodeView, Notify, Scope,
+    ApplyView, BindId, CompileCtx, ExecCtx, Node, NodeView, Notify, Refs, Scope,
     SourcePosition, Tag, TagValue, TypArc, TypSlice, View,
     cost::ProbeSite,
     env::Env,
@@ -1478,6 +1478,14 @@ fn callback(prototype: &Node) -> Option<&GXLambda> {
     let NodeView::CallSite(site) = prototype.view() else { return None };
     let ApplyView::Lambda(callback) = site.resolved_apply()? else { return None };
     Some(callback)
+}
+
+/// The reads of a collection's `prototype`: a tracker's walk asks what
+/// runs, which where there are any is the slots.
+fn prototype_refs(prototype: &Node, slots: usize, refs: &mut Refs) {
+    if slots == 0 || !external_refs() {
+        prototype.refs(refs)
+    }
 }
 
 /// Fuse the prototype's instance of a statically resolved callback,

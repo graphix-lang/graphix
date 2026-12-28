@@ -38,6 +38,7 @@ use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::{
     fmt::Write,
+    iter::successors,
     mem,
     sync::atomic::{AtomicBool, Ordering::Relaxed},
 };
@@ -123,12 +124,12 @@ pub struct SeqMachine {
     /// A run is under way: a step has been entered since `pc` last was
     /// idle.
     running: bool,
-    /// The first step the run may still run: all of them before the first
-    /// run, none after a run.
-    ahead: usize,
-    /// `ahead` as of the last cycle: a tracker around the machine is told
-    /// a cycle late, the steps passed in this one having read its fires.
-    told: usize,
+    /// The step the run is at, and past the last one after a run. None
+    /// before the first run since it slept.
+    at: Option<usize>,
+    /// `at` as of the last cycle: a tracker around the machine is told a
+    /// cycle late, the steps passed in this one having read its fires.
+    told: Option<usize>,
     /// Built on the first update, when the steps are materialized.
     tracked: Option<Tracking>,
     /// `--expand`: the analysis prints the plan it decides.
@@ -186,8 +187,8 @@ impl SeqMachine {
             lent,
             current: None,
             running: false,
-            ahead: 0,
-            told: 0,
+            at: None,
+            told: None,
             tracked: None,
             expand,
         })
@@ -203,13 +204,13 @@ impl SeqMachine {
             lent: _,
             current,
             running,
-            ahead,
+            at,
             told,
             tracked,
             expand: _,
         } = self;
-        if *told < *ahead {
-            *told = *ahead;
+        if *told != *at {
+            *told = *at;
             ctx.event.learned = true;
         }
         let Tracking { fires: tracked, lets, awaited: awaits } = tracked
@@ -240,9 +241,9 @@ impl SeqMachine {
                 }
                 Tracking { fires, lets, awaited: awaits }
             });
-        let at = pc.update(ctx);
-        let at = at.is_fired().then(|| at.value_cloned());
-        let target = match at {
+        let label = pc.update(ctx);
+        let label = label.is_fired().then(|| label.value_cloned());
+        let target = match label {
             Some(Value::I64(crate::expr::seq::IDLE)) => Some(None),
             Some(Value::I64(k)) => {
                 usize::try_from(k).ok().filter(|k| *k < steps.len()).map(Some)
@@ -253,7 +254,7 @@ impl SeqMachine {
         match target {
             Some(None) => {
                 if mem::take(running) {
-                    *ahead = steps.len()
+                    *at = Some(steps.len())
                 }
             }
             // a run starts a cycle after the trigger that started it
@@ -274,9 +275,12 @@ impl SeqMachine {
                     deselect(ctx, tracked, j, &mut steps[j]);
                 }
                 entered = true;
-                *ahead = k;
-                if *told > k {
-                    *told = k;
+                *at = Some(k);
+                let told = mem::replace(told, *at);
+                // asleep it names every step, a `try`'s `with` steps too
+                if told != *at
+                    && (told.is_some() || onward(steps, k).count() < steps.len())
+                {
                     ctx.event.learned = true;
                 }
             }
@@ -291,7 +295,7 @@ impl SeqMachine {
             }
             deselect(ctx, tracked, k, &mut steps[k]);
             *current = None;
-            *ahead = steps[k].next.unwrap_or(steps.len());
+            *at = Some(steps[k].next.unwrap_or(steps.len()));
             let Some(n) = steps[k].next else {
                 ctx.rt.set_var(*pc_id, Value::I64(crate::expr::seq::IDLE));
                 break;
@@ -488,6 +492,11 @@ impl SeqMachine {
     }
 }
 
+/// The steps a run goes through from `i` if none of them raises.
+fn onward(steps: &[Step], i: usize) -> impl Iterator<Item = usize> {
+    successors(steps.get(i).map(|_| i), |i| steps[*i].next).take(steps.len())
+}
+
 /// Put step `j` to sleep and re-collect what it reads, as a select
 /// deselects an arm (`select.rs::deselect`).
 fn deselect(
@@ -517,7 +526,8 @@ fn evaluate(
     let view = if entered { View::Step } else { View::Cycle };
     ctx.under(view, |ctx| {
         if entered {
-            tracked.enter(ctx, k)
+            tracked.enter(ctx, k);
+            tracked.tell_entry(ctx.event, k)
         }
         tracked.evaluate(
             ctx,
@@ -630,8 +640,8 @@ impl Update for SeqMachine {
                 n.sleep(ctx)
             }
         }
-        self.ahead = 0;
-        if mem::take(&mut self.told) > 0 {
+        self.at = None;
+        if self.told.take().is_some() {
             ctx.event.learned = true
         }
         if let Some(t) = &mut self.tracked {
@@ -645,20 +655,17 @@ impl Update for SeqMachine {
 
     fn refs(&self, refs: &mut Refs) {
         self.pc.refs(refs);
-        let ahead = match &self.tracked {
-            Some(t) if external_refs() => {
-                t.lets.iter().for_each(|id| refs.mark_bound(*id));
-                // passed this cycle: what they read until then
-                for i in self.told..self.ahead {
-                    t.fires.with_reads(i, |id| refs.read(id))
-                }
-                self.ahead
-            }
-            _ => 0,
+        let (Some(t), Some(told), Some(at), true) =
+            (&self.tracked, self.told, self.at, external_refs())
+        else {
+            return self.steps.iter().for_each(|s| s.refs(refs));
         };
-        for s in self.steps[ahead..].iter() {
-            s.refs(refs)
+        t.lets.iter().for_each(|id| refs.mark_bound(*id));
+        // passed this cycle: what they read until then
+        for i in onward(&self.steps, told).take_while(|i| *i != at) {
+            t.fires.with_reads(i, |id| refs.read(id))
         }
+        onward(&self.steps, at).for_each(|i| self.steps[i].refs(refs))
     }
 
     fn typ(&self) -> &Type {

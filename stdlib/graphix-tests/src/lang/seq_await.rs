@@ -744,6 +744,7 @@ async fn whose_event(
          let again = select step { 5 | 20 => 1, _ => never() };
          let shown = select step { 10 | 11 | 12 => false, _ => true };
          let stop = select step { 11 => 1, _ => never() };
+         let tick = select step { 6 | 10 => 1, _ => never() };
          let slow = |x, n| seq (x, n) { let a: i64 = x; until live(step) >= n; a };
          let slowq = |x, n| seqq (x, n) { let a: i64 = x; until live(step) >= n; a };",
     );
@@ -754,6 +755,7 @@ async fn whose_event(
              let r = &ev;
              let called = |n| seq n {{ let q = slow(ev, n); q }};
              let captures = |n| {{ let q = slow(0, n); q + ev }};
+             let held = &called;
              let v = {body};
              println(\"{c} [v]\") }};",
             c - 1,
@@ -781,7 +783,7 @@ fn read_until(cycles: std::ops::Range<i64>, last: i64) -> String {
 
 /// Steps that name `ev` in plain text and take until cycle {n}, each with
 /// how many cycles after its run starts it reads it.
-const PLAIN: [(&str, i64); 14] = [
+const PLAIN: [(&str, i64); 17] = [
     ("slow(ev, {n})", 1),
     ("slowq(ev, {n})", 1),
     ("slow(*r, {n})", 1),
@@ -793,6 +795,9 @@ const PLAIN: [(&str, i64); 14] = [
     ("try { let q = slow(ev, {n}); q } with(e) { 0 }", 1),
     ("{ let q = slow(ev, {n}); q }", 1),
     ("called({n})", 2),
+    ("(*held)({n})", 2),
+    ("array::map([1, 2], |_| called({n}))[0]$", 2),
+    ("array::fold([1, 2], 0, |_, _| called({n}))", 2),
     ("seq { let q = slow(ev, {n}); q }", 2),
     ("seq { let e = ev; let q = slow(0, {n}); e + q }", 2),
     ("seq { let q = seq { let p = slow(ev, {n}); p }; q }", 3),
@@ -822,6 +827,33 @@ async fn an_event_is_the_awaits_in_the_run_after_a_stopped_one(mode: Mode) -> Re
             let got = whose_event(mode, 15..36, &step, seq).await?;
             assert_eq!(got, read_until(15..36, 20 + reads), "{step}");
         }
+    }
+    Ok(())
+}
+
+// A seq inside the step may run more than once in it. Each run reads what
+// stands as its step starts, an event from between two runs too.
+async fn an_event_a_seq_run_again_in_a_step_read_is_not_the_awaits(
+    mode: Mode,
+) -> Result<()> {
+    for step in [
+        "{ let z = seq tick { ev }; let w = slow(0, 14); live(z) + w }",
+        "{ let z = seq tick { let k = slow(ev, 0); k }; let w = slow(0, 14); live(z) + w }",
+    ] {
+        let got = whose_event(mode, 2..20, step, |b| format!("seq t {{ {b} }}")).await?;
+        assert_eq!(got, read_until(2..20, 11), "{step}");
+    }
+    Ok(())
+}
+
+// A `with` step that has not run has read nothing.
+async fn an_event_an_untaken_with_names_is_the_awaits(mode: Mode) -> Result<()> {
+    for step in [
+        "seq { let q = try { let z = slow(0, 14); z + 1 } with(e) { ev }; q }",
+        "seq { let q = try { until live(step) >= 14; 1 } with(e) { ev }; q }",
+    ] {
+        let got = whose_event(mode, 7..20, step, |b| format!("seq t {{ {b} }}")).await?;
+        assert_eq!(got, read_until(7..20, 6), "{step}");
     }
     Ok(())
 }
@@ -858,6 +890,8 @@ async fn an_event_after_a_step_read_its_name_reaches_live(mode: Mode) -> Result<
 modes!(
     an_event_after_a_step_read_its_name_is_the_awaits,
     an_event_is_the_awaits_in_the_run_after_a_stopped_one,
+    an_event_a_seq_run_again_in_a_step_read_is_not_the_awaits,
+    an_event_an_untaken_with_names_is_the_awaits,
     an_event_a_step_reads_live_is_not_the_awaits,
     an_event_after_a_step_read_its_name_reaches_live,
 );

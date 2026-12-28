@@ -596,14 +596,25 @@ The `let` of the tuple the snapshot samples (`expr::seq::is_sampled_input`,
 is taken, from the next cycle on, a fire in the sample's own cycle being
 one it read. A seq inside the step, in its text or in a function it
 calls, does so for its steps: `SeqMachine::refs` names what the awake
-step reads and what the steps after it name, and nothing once its run is
-over. A step after it that a `try` may never take, its `with` steps, is
-named too: an event that comes as the `try` body waits is then nobody's.
+step reads and what the run goes on to if nothing raises, and nothing
+once the run is over. A step it did not name, a `try`'s `with` step or
+one of another run made in the same outer step, reads what stands as it
+is entered, so an event that came meanwhile was its own: the machine
+tells the tracker around it what each step it enters reads
+(`TrackedFires::tell_entry`, `Event::entry_reads`), and the outer step
+spends those fires. So does the seq of a function the step bound as it
+ran, though the function's own reads take no fire from before. An
+`await` it enters reads only the fire it is owed. Before the inner seq's
+first step in the outer step all of its steps are named, `with` steps
+too. A collection's walk names what its slots read, and its prototype,
+which never runs, only while it has none.
 Until it sleeps the step is not said to read what it let go
 (`TrackedFires::passed`), and where the machine or the select sleeps with
 it, its refs are collected again (`recollect`). Pins:
 `lang::seq_await::{an_event_after_a_step_read_its_name_is_the_awaits,
 an_event_is_the_awaits_in_the_run_after_a_stopped_one,
+an_event_a_seq_run_again_in_a_step_read_is_not_the_awaits,
+an_event_an_untaken_with_names_is_the_awaits,
 an_event_a_step_reads_live_is_not_the_awaits,
 an_event_after_a_step_read_its_name_reaches_live}`.
 What the step learned joins its inputs when it is deselected

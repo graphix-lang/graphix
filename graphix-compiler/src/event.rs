@@ -113,6 +113,10 @@ pub struct Event {
     /// callee, a reference took a target, or a reader was dropped
     /// (`node::wake::TrackedFires::evaluated`).
     pub(crate) learned: bool,
+    /// What the steps entered in the evaluation in progress read as they
+    /// were, for the fire tracker around it, which owes nobody else those
+    /// fires; none where there is no tracker.
+    pub(crate) entry_reads: Option<EntryReads>,
     /// Private evaluation whose local bindings cannot escape (e.g.
     /// `PureRunner::eval`): suppress cross-root `Notify::Roots` queuing.
     pub(crate) local_only: bool,
@@ -120,6 +124,8 @@ pub struct Event {
     /// which everything that stands is delivered as caught up.
     pub(crate) caught_up_birth: bool,
 }
+
+pub(crate) type EntryReads = SmallVec<[BindId; 4]>;
 
 pub(crate) const FEW_LATE: usize = 8;
 
@@ -249,6 +255,7 @@ impl Event {
             root: None,
             late: None,
             learned: false,
+            entry_reads: None,
             local_only: false,
             caught_up_birth: false,
         }
@@ -323,6 +330,7 @@ impl Event {
             root: self.root,
             late: self.late.clone(),
             learned: false,
+            entry_reads: self.entry_reads.as_ref().map(|_| EntryReads::new()),
             local_only: self.local_only,
             caught_up_birth: self.caught_up_birth,
         }
@@ -337,11 +345,15 @@ impl Event {
             root: _,
             late: _,
             learned,
+            entry_reads,
             local_only: _,
             caught_up_birth: _,
         } = child;
         self.variables.merge(variables);
         self.learned |= learned;
+        if let (Some(to), Some(from)) = (&mut self.entry_reads, entry_reads) {
+            to.extend(from)
+        }
     }
 
     pub fn clear(&mut self) {
@@ -352,6 +364,7 @@ impl Event {
             root,
             late,
             learned,
+            entry_reads,
             local_only,
             caught_up_birth,
         } = self;
@@ -361,6 +374,7 @@ impl Event {
         *root = None;
         *late = None;
         *learned = false;
+        *entry_reads = None;
         *local_only = false;
         *caught_up_birth = false;
     }

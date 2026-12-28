@@ -2,7 +2,7 @@ use super::{
     ArgIds, ArgTypes, CallKind, Callback, CollectionIntrinsic, Flavor, MapCollection,
     MapOp, SlotCharge, SlotKind, SlotState, SlotViews, SourceSeen, bound_params,
     callback, decode_elements, each, element_args, encode_elements, entries_to_map,
-    fit_slots, fuse_callback, kept, merge_tag, merge_tags,
+    fit_slots, fuse_callback, kept, merge_tag, merge_tags, prototype_refs,
     pure::{
         CallbackState, DepMask, MapSlots, PureMap, PureRunner, SourceArgs,
         callback_state, callback_state_of, callback_value, external_activity,
@@ -1101,7 +1101,7 @@ impl<C: MapCollection> Update for MapQ<C> {
     fn refs(&self, refs: &mut Refs) {
         self.base.source.refs(refs);
         refs.bound.extend(self.base.prototype_ids.iter().copied());
-        self.base.prototype.refs(refs);
+        prototype_refs(&self.base.prototype, self.slots.len(), refs);
         self.slots.refs(refs);
     }
 
