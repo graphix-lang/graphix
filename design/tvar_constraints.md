@@ -46,10 +46,11 @@ type.
 
 **Levels, schemes, instances.** A definition's check runs one level deeper than its
 surroundings. Closing it (`Solving::generalize`) quantifies the cells its type reaches,
-along with own cells fed by scheme variables (`quantify_fed`) and cells an instance needs
-its own copy of (`instances_own`), promotes cells fed by outer bindings to the enclosing
-level (`given_late`, `produced_from_outside`), leaves open cells reaching a cell decided
-later (`held_back`), and fixes the rest. A read of a generic binding copies the scheme
+along with own cells fed by scheme variables, through a bound (`quantify_fed`) or a
+waiting select (`quantify_selected`), and cells an instance needs its own copy of
+(`instances_own`), promotes cells fed by outer bindings to the enclosing level
+(`given_late`, `produced_from_outside`), leaves open cells reaching a cell decided later
+(`held_back`), and fixes the rest. A read of a generic binding copies the scheme
 (`instantiate_into`, `copy_in`): each variable's copy takes copies of its bounds and of
 what the definition left to each instance (`Left`: `Held`, `Single`, `Waiting`,
 `Compared`, `Asked`). A bound is kept by the deeper of its two sides; a type too deep
@@ -168,7 +169,8 @@ no "must be known here" let f = |x: 'a, y: 'a| -> 'a y; f(str::parse("1"), 1)
 | a cell of a definition that a variable of its scheme flows into (a call's cell in a function inside it) is the scheme's too, so each instance has its own | `Solving::quantify_fed` |
 | a cell a definition leaves undecided that must be one type is left to its instances only where it reaches a variable of its scheme; one that waits on a cell of the code around (arithmetic over an outer function's parameter) is left by the definition around whose variable it reaches | `Solving::generalize` |
 | an empty cell nothing flows into stays bottom (`_`) unless it carries `Concrete` or `Function` (`reads_type`): type-directed empty cells take the narrowest existing demand (or unique union member) above them (narrowed by `NoError` via `within_no_error`), while all other empty cells fix to bottom (`⊥ <: T`) | `Solving::fixed`, `bounds::reads_type`, `bounds::within_no_error` |
-| a waiting select left to a scheme's instances quantifies and generalizes its pattern-binding cells (and own cells they reach) so each instance copies its own bindings and the end of the input does not prematurely freeze the scheme's cells | `Solving::generalize` (`Left::Waiting`) |
+| what a select binds is each instance's where the value it waits on is decided by a variable of the scheme, as is every cell those bindings flow into, through as many selects as the value passes: a value goes through a select as it does through a bound, and none of these cells is fixed at the end of the input | `Solving::quantify_selected`, `Solving::quantify_fed` |
+| two selects left waiting are one only where they bind the same cells: two calls of a function wait at one place, may wait on one value, and give each its own result | `Left::same` (`Template::same_select`) |
 | a type-directed cell nothing flows into is no type where the type demanded of it holds a cell it flows into: fixed at that type it would hold itself | `Solving::fixed`, `bounds::takes` |
 | a type-directed cell nothing flows into that is asked for as one declared variable of a definition is that variable where the variable's own bounds hold whatever else is asked of the cell: the result of `math::zero()` used as a function's `'a: Number + Singleton` is `'a`, each instance's own type, where the cell's bound `Number` alone made it `Number`, which no declared variable takes | `Solving::fixed` (`as_declared`) |
 | the types demanded of a type-directed cell nothing flows into are met by picking an existing demand (or unique member of a union demand) that every other demand holds | `Solving::meet` |

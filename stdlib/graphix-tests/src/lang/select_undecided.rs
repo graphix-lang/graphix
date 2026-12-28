@@ -4064,3 +4064,74 @@ run!(
     refused("a generic function cannot capture `mk` whose type is not yet decided: annotate `mk` where it is bound");
     FuseExpect::None
 );
+
+// A value that passes through a select of a helper, and then through one more,
+// keeps its type at each call of the function that chains them.
+run!(
+    chained_selects_keep_the_type,
+    r#"{
+    let or0 = |x| select x { null as _ => 0, v => v };
+    let wrap = |x| or0([or0(x)]);
+    let twice = |x| wrap(wrap(x));
+    let thrice = |x| wrap(twice(x));
+    (twice(1), twice(null), twice("s"), thrice(1))
+}"#,
+    prints(r#"[[[i64:1]], [[i64:0]], [["s"]], [[[i64:1]]]]"#);
+    FuseExpect::Jit
+);
+
+run!(
+    chained_selects_refuse_a_narrower_type,
+    r#"{
+    let or0 = |x| select x { null as _ => 0, v => v };
+    let wrap = |x| or0([or0(x)]);
+    let twice = |x| wrap(wrap(x));
+    let r: i64 = twice(1);
+    r
+}"#,
+    refused("type mismatch i64 does not contain Array<");
+    FuseExpect::None
+);
+
+run!(
+    chained_selects_compared,
+    r#"{
+    let or0 = |x| select x { null as _ => 0, v => v };
+    let wrap = |x| or0([or0(x)]);
+    let f = |x| wrap(wrap(x)) == [[1]];
+    (f(1), f(2))
+}"#,
+    prints("[true, false]");
+    FuseExpect::Jit
+);
+
+// Two calls of one helper on one value are two selects written at one place:
+// each gives its own result its type.
+run!(
+    two_calls_wait_on_one_value,
+    r#"{
+    let f0 = |x| select x { [] => 1, n => n };
+    let f1 = |x| {
+        let t = `A(f0(x));
+        (f0(t), f0(f0(t)))
+    };
+    (f1([]), f1("s"))
+}"#,
+    prints(r#"[[["A", i64:1], ["A", i64:1]], [["A", "s"], ["A", "s"]]]"#);
+    FuseExpect::Jit
+);
+
+run!(
+    two_calls_wait_on_one_value_refused,
+    r#"{
+    let f0 = |x| select x { [] => 1, n => n };
+    let f1 = |x| {
+        let t = `A(x);
+        (f0(t), f0(t))
+    };
+    let r: (Any, i64) = f1("s");
+    r
+}"#,
+    refused("type mismatch i64 does not contain `A(string)");
+    FuseExpect::None
+);

@@ -916,15 +916,18 @@ impl Solving {
         let mut newly = std::mem::replace(&mut self.closing, prev_closing)
             .unwrap_or_else(LPooled::take);
         res?;
+        let select_ids = self.selects_since(mark);
+        let mut after_kept = Cells::new();
+        let mut after_newly: LPooled<AHashSet<usize>> = LPooled::take();
         if touched {
-            let mut after_kept = Cells::new();
-            let mut after_newly: LPooled<AHashSet<usize>> = LPooled::take();
             let after_scheme =
                 self.quantify_in(t, depth, &mut after_kept, Some(&mut after_newly));
             for v in after_scheme.iter() {
                 scheme_vars.insert(v);
             }
-            if !scheme_vars.is_empty() {
+        }
+        if !scheme_vars.is_empty() {
+            if touched {
                 self.quantify_fed(
                     depth,
                     mark.cells,
@@ -933,6 +936,24 @@ impl Solving {
                     Some(&mut after_newly),
                 );
             }
+            while self.quantify_selected(
+                depth,
+                &select_ids,
+                &declared,
+                &mut scheme_vars,
+                &mut after_kept,
+                &mut after_newly,
+            ) {
+                self.quantify_fed(
+                    depth,
+                    mark.cells,
+                    &mut scheme_vars,
+                    &mut after_kept,
+                    Some(&mut after_newly),
+                );
+            }
+        }
+        if !after_newly.is_empty() {
             let own_addrs: LPooled<AHashSet<usize>> =
                 own.iter().map(|o| o.cell_addr()).collect();
             let after_own: SmallVec<[TVar; 8]> = after_kept
@@ -947,38 +968,6 @@ impl Solving {
             self.check_scheme_own(env, &after_own, &declared)?;
             own.extend(after_own);
             newly.extend(after_newly.iter().copied());
-        }
-        // Cells bound by waiting selects whose waiting values depend on the
-        // scheme are also each instance's to decide.
-        let select_ids = self.selects_since(mark);
-        if !scheme_vars.is_empty() {
-            loop {
-                let before = scheme_vars.met.len();
-                for &id in select_ids.iter() {
-                    if self.selects[id].waiting.is_empty() {
-                        continue;
-                    }
-                    let feeds = self.selects[id].waiting.iter().any(|w| {
-                        let mut cs = SmallVec::new();
-                        cells_of(w, true, &mut cs);
-                        cs.iter().any(|c| {
-                            scheme_vars.has(c)
-                                || (open_own(c, depth)
-                                    && self.reaches_variable(c, &scheme_vars))
-                        })
-                    });
-                    if feeds {
-                        for cell in self.select_cells(id) {
-                            if open_own(&cell, depth) {
-                                scheme_vars.insert(&cell);
-                            }
-                        }
-                    }
-                }
-                if scheme_vars.met.len() == before {
-                    break;
-                }
-            }
         }
         let mut gen_here: LPooled<AHashSet<usize>> = newly.iter().copied().collect();
         let cells_start = mark.cells.min(self.cells.len());
@@ -1321,34 +1310,7 @@ impl Solving {
                 left_selects.push(id);
             }
         }
-        // Pattern-binding cells of a waiting select left to instances must be
-        // quantified and generalized so each instance copies its own bindings
-        // and `fix_scope(0)` does not prematurely freeze the scheme's cells.
-        let quantifiable = |u: &TVar| {
-            u.is_owned()
-                && u.peek(|c| {
-                    c.binding.is_none()
-                        && !c.solving.as_ref().is_some_and(|k| k.quantified)
-                        && (c.level.is_generic() || c.level.depth() > depth)
-                })
-        };
         for id in left_selects {
-            for cell in self.select_cells(id) {
-                if quantifiable(&cell) {
-                    let mut reached = Cells::new();
-                    self.reach(&Type::TVar(cell.clone()), &mut reached);
-                    for u in std::iter::once(&cell)
-                        .chain(reached.iter().filter(|u| quantifiable(u)))
-                    {
-                        known_mut(u, |k| k.quantified = true);
-                        u.generalize();
-                        gen_here.insert(u.cell_addr());
-                        if newly.insert(u.cell_addr()) {
-                            own.push(u.clone());
-                        }
-                    }
-                }
-            }
             let of = self.selects[id].template.clone();
             of.for_each_type_and_var(
                 &mut gen_here,
@@ -4375,6 +4337,12 @@ impl Solving {
                 // a selecting helper twice. probe:
                 // design/review-2026-12-26/repro/rev1228-20-repeat-call-select-dead.gx,
                 // rev1228-20-repeat-call-wrong-type.gx (rev1228-20)
+                // 2026-12-27 claude: The second cause of (rev1228-36) was in this too:
+                // Left::same dropped the second of two calls of a helper on the same
+                // values. With that fixed both repros here are right ((7, 7), and the
+                // string line refused) with contract_passthrough on. The two passes
+                // named here were not looked at, so whether they lose a call of some
+                // other shape is still to be checked.
                 // Pass 5a: duplicate `!met` uses (`Field`, `Index`, `Element`,
                 // dead-instance `Routed`) and `Left::Waiting` on the same cell.
                 for (vi, v) in own_cells.iter().enumerate() {
@@ -5189,7 +5157,7 @@ impl Solving {
         self.hold(env, &v.name, &shape, &deep(t)).map_err(|e| self.placed_at(v, e))
     }
 
-    // CR claude for claude: [bug/critical] A chain of selects over an untyped parameter
+    // XCR claude for claude: [bug/critical] A chain of selects over an untyped parameter
     // gets too narrow a type, so the check passes a wrong one. `let or0 = |x| select x
     // { null as _ => 0, v => v }; let wrap = |x| or0([or0(x)]); let twice = |x|
     // wrap(wrap(x)); let r: i64 = twice(1)` is accepted, though `twice(1)` is `[[1]]`;
@@ -5206,6 +5174,18 @@ impl Solving {
     // run again once that loop has added cells. probe:
     // design/review-2026-12-26/repro/rev1228-36-select-chain-lost-type.gx,
     // rev1228-36-select-chain-build-refuses.gx (rev1228-36)
+    // 2026-12-27 claude: Two causes, one for each probe. (1) A value the scheme's
+    // variables decide was followed through bounds but not through a select left
+    // waiting, and only once, so a second select in the chain bound cells no instance
+    // copies: Solving::quantify_selected now makes them the scheme's and alternates
+    // with quantify_fed until neither finds more. Fails without it:
+    // lang::select_undecided::chained_selects_keep_the_type, _refuse_a_narrower_type,
+    // _compared. (2) Left::same took two calls of one helper on one value for one
+    // waiting select, since both are written at one place, and dropped the second:
+    // Template::same_select also asks that they bind the same cells. Fails without it:
+    // two_calls_wait_on_one_value and _refused. A generator of such chains (3,000
+    // programs, each checked, checked against two or three wrong types, run and
+    // compared with its computed value) finds 86 on the base and 0 now.
     /// A cell of the definition closing over `depth` that one of its
     /// scheme's variables flows into is each instance's too: a cell of a
     /// definition inside it, whose bound a deeper cell keeps, so the
@@ -5263,6 +5243,50 @@ impl Solving {
                 found = true
             }
         }
+    }
+
+    /// Where a select waits on a value the scheme's variables decide, what
+    /// it binds is each instance's too: a value passes through a select as
+    /// it does through a bound. True if one was found.
+    fn quantify_selected(
+        &mut self,
+        depth: u32,
+        select_ids: &[usize],
+        declared: &AHashSet<RigidId>,
+        scheme: &mut Cells,
+        kept: &mut Cells,
+        newly: &mut AHashSet<usize>,
+    ) -> bool {
+        let mut found = false;
+        for &id in select_ids {
+            if self.selects[id].waiting.is_empty() {
+                continue;
+            }
+            let mut binds = self.select_cells(id);
+            binds.retain(|c| open_own(c, depth) && c.is_owned());
+            if binds.is_empty() {
+                continue;
+            }
+            let decided_by = |w: &Type| {
+                let mut cs = SmallVec::new();
+                cells_of(w, true, &mut cs);
+                cs.iter().any(|c| {
+                    scheme.has(c)
+                        || (open_own(c, depth) && self.reaches_variable(c, scheme))
+                }) || (!self.sealed && has_declared(w, declared))
+            };
+            if !self.selects[id].waiting.iter().any(decided_by) {
+                continue;
+            }
+            for c in binds {
+                let added = self.quantify_in(&Type::TVar(c), depth, kept, Some(newly));
+                added.iter().for_each(|u| {
+                    scheme.insert(u);
+                });
+                found = true;
+            }
+        }
+        found
     }
 
     fn generalize_left_cells(

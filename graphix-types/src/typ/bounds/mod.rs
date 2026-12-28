@@ -581,7 +581,7 @@ impl Left {
             }
             (Left::Single(u), Left::Single(w)) => u.same_cell(w),
             (Left::Waiting(s, u), Left::Waiting(t, w)) => {
-                (Arc::ptr_eq(s, t) || s.written_at(t)) && id(u, w)
+                (Arc::ptr_eq(s, t) || s.same_select(t)) && id(u, w)
             }
             _ => false,
         }

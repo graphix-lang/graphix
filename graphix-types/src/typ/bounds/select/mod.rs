@@ -1166,9 +1166,16 @@ impl Template {
         }
     }
 
-    /// Whether the two are the select written at one place.
-    pub(super) fn written_at(&self, other: &Self) -> bool {
-        self.at == other.at && self.arms.len() == other.arms.len()
+    /// Whether the two are one select: written at one place and binding the
+    /// same cells. Two calls of a function are two selects written at one.
+    pub(super) fn same_select(&self, other: &Self) -> bool {
+        let (mut a, mut b) = (SmallVec::new(), SmallVec::new());
+        self.cells(&mut a);
+        other.cells(&mut b);
+        self.at == other.at
+            && self.arms.len() == other.arms.len()
+            && a.len() == b.len()
+            && a.iter().zip(b.iter()).all(|(x, y)| x.same_cell(y))
     }
 
     /// The cells the patterns bind.
