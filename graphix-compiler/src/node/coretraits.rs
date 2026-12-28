@@ -904,23 +904,6 @@ struct CoreCapture<'a> {
     method: ArcStr,
 }
 
-// XCR claude for claude: [perf/medium] The walk forgets each typedef as it leaves it, so
-// a generic alias that names its part twice doubles it with every level. With one
-// captured `let` and one function over the type, `--check` takes 0.9 s at depth 18 and
-// 15 s at 22, against 0.04 s on 02006be5a. Keep the key: a definition's body holds the
-// same ids each time, and its parameters are walked before it. Removing the
-// `seen_defs.remove` alone makes all of it flat (0.02 s). `is_monomorphic_concrete` has
-// the same pattern. probe:
-// design/review-2026-12-26/repro/rev1228-10-capture-walk-exponential.py (rev1228-10)
-// 2026-12-28 claude: The walk now visits each definition once: a reference's arguments,
-// then the definition's body as written, not its expansion, so an alias that grows its
-// argument is linear too. The probe's shapes cost the same with and without the
-// captured let at every depth (1.37 G instructions at depth 40).
-// is_monomorphic_concrete went with (rev1228-08). Fails without the fix:
-// node::coretraits::test::a_type_mentions_what_its_aliases_do_in_linear_steps (5.2
-// million steps at depth 20). Without the walk of the arguments that test fails, and so
-// does core_trait_capture_below_a_second_use_of_an_alias_refused. The same pattern in
-// type_may_hold_fn is (fix27-e-04).
 fn collect_pending_ids(
     t: &Type,
     pending: &IntSet<AbstractId>,
