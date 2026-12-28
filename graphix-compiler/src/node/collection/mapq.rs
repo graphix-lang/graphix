@@ -475,7 +475,7 @@ fn update_ranges(
     Some(production)
 }
 
-// CR claude for claude: [bug/high] Walk pruning changes what an `on` block computes.
+// XCR claude for claude: [bug/high] Walk pruning changes what an `on` block computes.
 // `on save { let snap = |_| array::map([&name], |f| *f); snap(save) }` gives `["a"]` at
 // cycle 0, before any save, and then nothing; with GRAPHIX_PRUNE=off it answers at each
 // save, and GRAPHIX_PRUNE=audit panics with "a boundary nothing marked changed in a
@@ -487,6 +487,14 @@ fn update_ranges(
 // of its own, but not a callee that calls the callback on events of its own. New since
 // 02006be5a. probe: design/review-2026-12-26/repro/rev1228-02-on-pruned-slot.gx
 // (rev1228-02)
+// 2026-12-28 claude: The reader of the enclosing lambda's call clock is registered in
+// the boundary of the instance's body (GXLambda::outer_clock_reader, one definition for
+// compile, image decode and delete), so the clock's fire marks the slot skip_idle_slot
+// asks about. The probe above no longer shows the fault since (rev1228-01); a lambda of
+// the block called at live(tick) did.
+// lang::on_blocks::on_callback_reads_at_a_call_between_events fails in all four modes
+// without it: the calls between events answer nothing in jit and par, the audit panics
+// in interp and jit_par.
 fn skip_idle_slot(ctx: &mut ExecCtx<'_>, slot: &mut Slot) -> bool {
     let NodeView::CallSite(site) = slot.call.view() else { return false };
     if site.slept.is_set() || site.is_retired() || site.args.len() != slot.ids.len() {

@@ -25,7 +25,7 @@ use crate::{
         read_var_by,
     },
     profile::{self, Phase},
-    prune::BoundaryRef,
+    prune::{BoundaryRef, Reader},
     typ::{FnArgType, FnType, Type, bounds, tvar::current_level},
     wrap,
 };
@@ -217,6 +217,14 @@ impl GXLambda {
     /// The walk-pruning boundary around the body.
     pub(crate) fn body_boundary(&self) -> Option<&BoundaryRef> {
         self.body.as_prune().map(|p| p.boundary_ref())
+    }
+
+    /// The enclosing lambda's call clock and its reader, in the body's
+    /// boundary: a collection skips a slot when that boundary alone is clean.
+    fn outer_clock_reader(&self) -> Option<(BindId, Reader)> {
+        let (id, root) = self.outer_on_call?;
+        let boundary = self.body_boundary().cloned();
+        Some((id, Reader { root, boundary, late: true, read: None }))
     }
 
     /// The callback instance of a collection-bodied lambda, whose body a
@@ -575,9 +583,8 @@ impl Apply for GXLambda {
         if let Some(id) = self.on_call {
             ctx.rt.store_release(&id);
         }
-        if let Some((outer_id, tid)) = self.outer_on_call {
-            let reader = ctx.late_reader(tid);
-            ctx.unref_reader(outer_id, reader);
+        if let Some((id, reader)) = self.outer_clock_reader() {
+            ctx.unref_reader(id, reader);
         }
         for n in &self.args {
             n.ids(&mut |id| {
@@ -739,9 +746,8 @@ impl GXLambda {
             outer_on_call,
             build,
         )?;
-        if let Some((outer_id, tid)) = outer_on_call {
-            let reader = ctx.late_reader(tid);
-            ctx.record_reader(outer_id, reader);
+        if let Some((id, reader)) = instance.outer_clock_reader() {
+            ctx.record_reader(id, reader);
         }
         if let Some(types) = types
             && matches!(instance.typing, Typing::Substituted(..))
@@ -904,12 +910,8 @@ impl GXLambda {
         let env = lexical_decode(buf)?;
         let on_call = Option::<BindId>::decode(buf)?;
         let outer_on_call = Option::<(BindId, ExprId)>::decode(buf)?;
-        if let Some((outer_id, tid)) = outer_on_call {
-            let reader = ctx.late_reader(tid);
-            ctx.ref_reader(outer_id, reader);
-        }
         // an image holds compile-time instances, which no cycle charged
-        Ok(Self::with(
+        let instance = Self::with(
             id,
             instance_id,
             args,
@@ -921,7 +923,11 @@ impl GXLambda {
             ActivationCharge::none(),
             on_call,
             outer_on_call,
-        ))
+        );
+        if let Some((id, reader)) = instance.outer_clock_reader() {
+            ctx.ref_reader(id, reader);
+        }
+        Ok(instance)
     }
 }
 

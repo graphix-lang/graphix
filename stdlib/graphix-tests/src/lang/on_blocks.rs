@@ -1466,6 +1466,43 @@ run!(
     )
 );
 
+// A collection's callback reads at every call of the lambda it is written in,
+// whatever its elements do.
+run!(
+    on_callback_reads_at_a_call_between_events,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 30 => n + 1, _ => never() };
+    let save = select step { 3 => 1, 9 => 2, 16 => 3, _ => never() };
+    let tick = select step { 5 => 1, 11 => 2, 13 => 3, 20 => 4, _ => never() };
+    let mut name = "a";
+    name <- select step { 4 => "b", 7 => "c", 12 => "d", 18 => "e", _ => never() };
+    let each = |cb| array::map([&name], cb);
+    let got = on save {
+        let plain = |_| array::map([&name], |f| *f);
+        let nested = |_| array::map([1], |_| array::map([&name], |f| *f));
+        let wrapped = |_| each(|f| *f);
+        let inner = |_| array::map([&name], |f| { let g = |r| *r; g(f) });
+        let kept = |_| array::filter_map([&name], |f| `Keep(*f));
+        let mapped = |_| map::map({"k" => &name}, |f| *f);
+        (
+            plain(live(tick)),
+            nested(live(tick)),
+            wrapped(live(tick)),
+            inner(live(tick)),
+            kept(live(tick)),
+            mapped(live(tick)){"k"}$
+        )
+    };
+    let mut log = [];
+    log <- got ~ array::push(log, (step, got));
+    select step { 30 => log, _ => never() }
+}"#,
+    prints(
+        r#"[[i64:3, [["a"], [["a"]], ["a"], ["a"], ["a"], "a"]], [i64:5, [["b"], [["b"]], ["b"], ["b"], ["b"], "b"]], [i64:9, [["c"], [["c"]], ["c"], ["c"], ["c"], "c"]], [i64:11, [["c"], [["c"]], ["c"], ["c"], ["c"], "c"]], [i64:13, [["d"], [["d"]], ["d"], ["d"], ["d"], "d"]], [i64:16, [["d"], [["d"]], ["d"], ["d"], ["d"], "d"]], [i64:20, [["e"], [["e"]], ["e"], ["e"], ["e"], "e"]]]"#
+    )
+);
+
 // All callee spellings (`array::map`, `Collection::map`, annotated fn,
 // unannotated fn, labeled callback, struct field) clock `|r| *r` identically.
 run!(

@@ -6,6 +6,7 @@ Pins: `stdlib/graphix-tests/src/lang/prune.rs` (`Control::boundaries()`),
 `lang::par_attrs::run_auto_served`,
 `lang::test_builtins::prune_audit_refuses_a_queued_effect`,
 `lang::wake_outside::a_moved_scrutinee_moves_its_guards_bind`,
+`lang::on_blocks::on_callback_reads_at_a_call_between_events`,
 and the fuzzer's `Pair::Prune`.
 
 ## The problem
@@ -52,7 +53,10 @@ is clean and has run. This shortcut applies to an awake call with only
 its supplied element reference whose callee is a lambda (dynamic or
 static; defaults and builtin callees still run); the slot keeps its value
 or bottom and updates the body's visit stamp, and audit mode verifies the
-skipped call.
+skipped call. What the call reads outside its body is therefore
+registered in the body's boundary: the enclosing lambda's call clock,
+which an instance in an `on` block forwards to its own derefs
+(`GXLambda::outer_clock_reader`, `design/on_blocks.md`).
 
 ## The boundary tree and registration
 
