@@ -339,7 +339,7 @@ no "Number does not contain Any" |x: Any| select x { (a, b) => a + b + 1, _ => 0
 | rule | where |
 |---|---|
 | a value two undecided members could take is held; one nothing decides is refused | `Solving::below_union`, `fix_scope` |
-| an update of a union of records is one record for each member, so what the fields say of each other is kept (`lang::cr_bounds_fix::updates_keep_records_apart_at_any_count`). A chain of conditional updates makes a product of what each writes: past 32 records made from one the program wrote, one record stands for those, each field the union of theirs (`bounds::uses`, `struct_with_many_field_updates_collapses_linearly`) | `Solving::apply_with_record` |
+| an update of a union of records is one record for each member, so what the fields say of each other is kept (`lang::cr_bounds_fix::updates_keep_records_apart_at_any_count`). A chain of conditional updates makes a product of what each writes: past 32 records of one kind in one place, one record stands for those, each field the union of theirs. A kind is the tags of the record the updates started from, so records with different tags are never joined below 256 kinds; naming the union on a `let` between two updates starts a new count (`bounds::uses`, `struct_with_many_field_updates_collapses_linearly`) | `Solving::apply_with_record` |
 | a trait dispatch over a union tests each member; a folded member no impl holds whole is taken apart | `Type::dispatch_members_of` |
 | a method or a val is held to its declaration by one instance fitting it, the declaration's variables constants | `bounds::fits`, `node/traits.rs`, `node/module/` |
 

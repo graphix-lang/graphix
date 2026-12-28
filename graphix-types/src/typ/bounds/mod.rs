@@ -1179,42 +1179,43 @@ pub struct Solving {
     mono_capture_aliases: AHashMap<BindId, BindId>,
     /// Per-`(Use::With out cell, field-name set)` struct propagation state.
     with_shapes: AHashMap<WithShapeKey, WithShape>,
-    /// The records of each field-name set that updates read or made, each with
-    /// the record the program wrote that it comes from.
-    with_origins: AHashMap<FieldNames, Vec<(RecordOrigin, StructFields)>>,
-    /// Undo log for `with_shapes` and `with_origins` during speculative `trying`.
+    /// The records updates made, by node.
+    with_made: AHashMap<NodeKey, (RecordKind, Type)>,
+    /// Undo log for `with_shapes` and `with_made` during speculative `trying`.
     with_shapes_undo: Vec<WithShapeUndo>,
     /// Writes into cells owned by an enclosing arena ([`Kept`]), replayed at [`absorb`].
     kept: Vec<(TVar, Kept)>,
 }
 
-netidx_core::atomic_id!(OriginId);
+type FieldNames = SmallVec<[ArcStr; 8]>;
+type WithShapeKey = (usize, FieldNames);
 
-/// The record the program wrote that a record comes from through updates.
-#[derive(Clone, Copy)]
-struct RecordOrigin {
-    id: OriginId,
-    /// The record is one that stands for many of that origin.
+/// For each field of a record that is a variant, its tag and how many values
+/// that holds.
+type RecordTags = SmallVec<[Option<(ArcStr, usize)>; 8]>;
+
+/// What an update keeps of the record it reads.
+#[derive(Clone)]
+struct RecordKind {
+    /// The tags of the record the updates started from.
+    tags: RecordTags,
+    /// It stands for many of that kind.
     joined: bool,
 }
 
-type FieldNames = SmallVec<[ArcStr; 8]>;
-type WithShapeKey = (usize, FieldNames);
-type StructFields = TypSlice<(ArcStr, Type, crate::expr::WrittenAt)>;
-
-/// What one `out` holds of the updated records of one field-name set, each
-/// under its origin in `with_origins`.
+/// What one `out` holds of the updated records of one field-name set.
 #[derive(Default)]
 struct WithShape {
-    exact: SmallVec<[(OriginId, StructFields); 4]>,
-    /// A cell for each field of the one record that stands for an origin's.
-    joined: SmallVec<[(OriginId, SmallVec<[TVar; 8]>); 1]>,
+    held: SmallVec<[(RecordKind, Type); 4]>,
+    /// The record that stands for all `held` of a kind; under no tags, the one
+    /// that stands for all.
+    joined: SmallVec<[(RecordTags, Type); 1]>,
 }
 
 enum WithShapeUndo {
-    Exact(WithShapeKey),
+    Held(WithShapeKey),
     Joined(WithShapeKey),
-    Origin(FieldNames),
+    Made(NodeKey),
 }
 
 struct MonoCaptureDef {
@@ -2785,7 +2786,7 @@ impl Solving {
             mono_capture_defs,
             mono_capture_aliases,
             with_shapes,
-            with_origins,
+            with_made,
             with_shapes_undo: _,
             mut kept,
         } = task;
@@ -2851,12 +2852,10 @@ impl Solving {
         self.mono_capture_aliases.extend(mono_capture_aliases);
         for (k, v) in with_shapes {
             let shape = self.with_shapes.entry(k).or_default();
-            shape.exact.extend(v.exact);
+            shape.held.extend(v.held);
             shape.joined.extend(v.joined);
         }
-        for (k, v) in with_origins {
-            self.with_origins.entry(k).or_default().extend(v);
-        }
+        self.with_made.extend(with_made);
         for (v, k) in kept {
             match k {
                 Kept::Upper(t) => drop(self.record(&v, &t, false)),
@@ -2961,9 +2960,9 @@ impl Solving {
             }
             for u in self.with_shapes_undo.drain(with_shapes_undo_mark..).rev() {
                 match u {
-                    WithShapeUndo::Exact(k) => {
+                    WithShapeUndo::Held(k) => {
                         if let Some(s) = self.with_shapes.get_mut(&k) {
-                            s.exact.pop();
+                            s.held.pop();
                         }
                     }
                     WithShapeUndo::Joined(k) => {
@@ -2971,10 +2970,8 @@ impl Solving {
                             s.joined.pop();
                         }
                     }
-                    WithShapeUndo::Origin(k) => {
-                        if let Some(o) = self.with_origins.get_mut(&k) {
-                            o.pop();
-                        }
+                    WithShapeUndo::Made(k) => {
+                        self.with_made.remove(&k);
                     }
                 }
             }
@@ -3952,21 +3949,15 @@ impl Solving {
             if sealed_map.is_some_and(|m| m.contains_key(&k.0)) {
                 continue;
             }
-            for (_, fs) in shape.exact.iter() {
-                for (_, t, _) in fs.iter() {
-                    push_cells(
-                        t,
-                        &mut seen_cells,
-                        &mut seen_nodes,
-                        &mut seen_graphs,
-                        &mut work,
-                    );
-                }
-            }
-            for tv in shape.joined.iter().flat_map(|(_, cells)| cells.iter()) {
-                if seen_cells.insert(tv.cell_addr()) {
-                    work.push(tv.clone());
-                }
+            let held = shape.held.iter().map(|(_, t)| t);
+            for t in held.chain(shape.joined.iter().map(|(_, t)| t)) {
+                push_cells(
+                    t,
+                    &mut seen_cells,
+                    &mut seen_nodes,
+                    &mut seen_graphs,
+                    &mut work,
+                );
             }
         }
         for r in roots {
@@ -4172,24 +4163,26 @@ impl Solving {
                 _ => (),
             }
         }
-        let shapes = self.with_shapes.iter_mut();
-        for fs in shapes
+        for (_, shape) in self
+            .with_shapes
+            .iter_mut()
             .filter(|(k, _)| !sealed_map.is_some_and(|m| m.contains_key(&k.0)))
-            .flat_map(|(_, shape)| shape.exact.iter_mut().map(|(_, fs)| fs))
-            .chain(self.with_origins.values_mut().flatten().map(|(_, fs)| fs))
         {
-            let mut changed = false;
-            let mut rebuilt: SmallVec<[(ArcStr, Type, crate::expr::WrittenAt); 4]> =
-                SmallVec::with_capacity(fs.len());
-            for (n, t, at) in fs.iter() {
-                let mut nt = t.clone();
-                changed |= rw_ty(&mut nt, graphs, &mut memo, &mut rewrite);
-                rebuilt.push((n.clone(), nt, *at));
-            }
-            if changed {
-                *fs = TypSlice::from_iter(rebuilt);
+            let held = shape.held.iter_mut().map(|(_, t)| t);
+            for t in held.chain(shape.joined.iter_mut().map(|(_, t)| t)) {
+                rw_ty(t, graphs, &mut memo, &mut rewrite);
             }
         }
+        let mut renewed: LPooled<Vec<(NodeKey, (RecordKind, Type))>> = LPooled::take();
+        self.with_made.retain(|_, (kind, t)| {
+            let new = rewrite(t, graphs, &mut memo);
+            renewed
+                .extend(new.iter().filter_map(|t| {
+                    t.part_key().map(|k| (k, (kind.clone(), t.clone())))
+                }));
+            new.is_none()
+        });
+        self.with_made.extend(renewed.drain(..));
         let mut bumped_ground = false;
         for tv in to_rewrite.drain(..) {
             let update = tv.peek(|c| {

@@ -1288,11 +1288,11 @@ impl Solving {
     fn collapsed_with_cells(&self) -> LPooled<AHashMap<usize, SmallVec<[TVar; 4]>>> {
         let mut out: LPooled<AHashMap<usize, SmallVec<[TVar; 4]>>> = LPooled::take();
         for ((out_addr, _), shape) in self.with_shapes.iter() {
-            for (_, cells) in shape.joined.iter() {
+            for (_, record) in shape.joined.iter() {
                 let entry = out.entry(*out_addr).or_default();
-                for c in cells.iter() {
-                    if c.is_open() && !entry.iter().any(|w| w.same_cell(c)) {
-                        entry.push(c.clone());
+                for c in super::open_cells(record) {
+                    if !entry.iter().any(|w| w.same_cell(&c)) {
+                        entry.push(c);
                     }
                 }
             }

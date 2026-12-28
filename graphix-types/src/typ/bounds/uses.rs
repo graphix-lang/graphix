@@ -1,12 +1,13 @@
 use super::{
-    Arg, CallRole, FieldNames, Kept, OriginId, Polarity, RecordOrigin, Solving,
-    StructFields, TypeSeen, Use, WithShapeKey, WithShapeUndo, WriteOutcome, copied, deep,
-    flowing, generalize::takes_nothing, inflow_cells, is_predicate, known, open,
-    open_cells, quantified, reads_type, rep, shallow, union_of, use_count, use_outs,
+    Arg, CallRole, FieldNames, Kept, Polarity, RecordKind, RecordTags, Solving, TypeSeen,
+    Use, WithShape, WithShapeKey, WithShapeUndo, WriteOutcome, copied, deep, flowing,
+    generalize::takes_nothing, inflow_cells, is_predicate, known, open, open_cells,
+    quantified, reads_type, rep, shallow, union_of, use_count, use_outs,
 };
 use crate::{
     TypArc, TypSlice,
     env::Env,
+    expr::WrittenAt,
     stack::ensure_sufficient,
     typ::{
         FnArgKind, FnArgType, FnType, Mutability, PinnedNodeSet, PrintFlag, TVar, Type,
@@ -463,8 +464,29 @@ pub(super) fn same_use(a: &Use, b: &Use) -> bool {
     }
 }
 
-fn same_record(a: &StructFields, b: &StructFields) -> bool {
-    a.iter().zip(b.iter()).all(|((_, a, _), (_, b, _))| strictly_identical(a, b))
+impl WithShape {
+    /// The kinds whose records one record is now to stand for; no tags, for all.
+    fn to_join(&self) -> SmallVec<[RecordTags; 1]> {
+        const EXACT: usize = 32;
+        const KINDS: usize = 256;
+
+        let mut kinds: SmallVec<[(&RecordTags, usize); 8]> = SmallVec::new();
+        for (k, _) in self.held.iter() {
+            let n = if k.joined { EXACT + 1 } else { 1 };
+            match kinds.iter_mut().find(|(t, _)| **t == k.tags) {
+                Some((_, m)) => *m += n,
+                None => kinds.push((&k.tags, n)),
+            }
+        }
+        if kinds.len() > KINDS {
+            return SmallVec::from_iter([RecordTags::new()]);
+        }
+        kinds
+            .iter()
+            .filter(|(t, n)| *n > EXACT && !self.joined.iter().any(|(j, _)| j == *t))
+            .map(|(t, _)| (*t).clone())
+            .collect()
+    }
 }
 
 impl Solving {
@@ -1126,145 +1148,136 @@ impl Solving {
         Ok(any)
     }
 
-    // XCR claude for claude: [bug/high] (rev1227-24) is still open for two ordinary
-    // updates, both accepted by b30e3195f. `{a with n: ..}` over a `let a = select ok {
-    // true => {m with err: null}, false => {m with err: "x"} }` is refused when `m` is
-    // a union of three records, and passes with five. `array::map(xs, |m| {m with n:
-    // m.n + 1})` over an array of five record literals is refused, and passes with
-    // four. A union of up to 4 records is given out one record at a time, each counts
-    // as an arrival at the next update, and a fifth arrival collapses the union into
-    // one joined record. Give a batch out as one set at every size, and collapse on the
-    // number of distinct records held (say 32), not on arrivals. A unit test in uses.rs
-    // pins that five arrivals collapse, and
-    // `struct_with_many_field_updates_collapses_linearly` allows up to 16 members, so
-    // neither sees this. probe:
-    // design/review-2026-12-26/repro/rev1228-21-update-after-update-of-three.gx,
-    // rev1228-21-update-over-five-literals.gx (rev1228-21)
-    // 2026-12-28 claude: Each record of a union an update reads is one record of what
-    // it gives, at any count, and arrivals are not counted. What is counted is the
-    // product a chain of conditional updates makes: past 32 records in one place that
-    // come from one record the program wrote, one record stands for those
-    // (Solving::apply_with_record, with_origin). Without the fix these fail:
-    // lang::cr_bounds_fix::{update_of_a_select_over_updates_keeps_three_records_apart,
-    // update_over_five_literal_records_keeps_them_apart,
-    // updates_keep_records_apart_at_any_count}. The cost is held by
-    // struct_with_many_field_updates_collapses_linearly in this file: 57 M comparisons
-    // with no joining, 0.14 M or 0.62 M with it, by whether the first record arrives
-    // first or last.
     /// Apply a `Use::With` struct update to the record `a`. A chain of updates
-    /// makes a product of what each writes, so what reaches one `out` stays
-    /// apart, record by record, until more than `EXACT` of them come from one
-    /// record the program wrote. From there one record stands for those, as it
-    /// does wherever a record that stands for many arrives.
+    /// makes a product of what each writes, so past 32 records of one kind in
+    /// one `out`, or where one that stands for many of it arrives, one record
+    /// stands for that kind; past 256 kinds one stands for all.
     fn apply_with_record(
         &mut self,
         env: &Env,
         a: &Type,
-        fs: &StructFields,
+        fs: &[(ArcStr, Type, WrittenAt)],
         fields: &[(ArcStr, Type)],
         out: &Type,
     ) -> Result<()> {
-        const EXACT: usize = 32;
-
         if let Some((n, _)) =
             fields.iter().find(|(n, _)| !fs.iter().any(|(m, ..)| m == n))
         {
             bail!("{a} has no field {n}")
         }
-        let updated: StructFields = TypSlice::from_iter(fs.iter().map(|(n, t, at)| {
+        let updated = Type::Struct(TypSlice::from_iter(fs.iter().map(|(n, t, at)| {
             let t = fields.iter().find(|(m, _)| m == n).map_or(t, |(_, t)| t);
             (n.clone(), t.clone(), *at)
-        }));
+        })));
         let out_shallow = shallow(out);
         let Some(out_v) = open(&out_shallow).filter(|v| !v.level().is_generic()) else {
-            return self.constrain(env, &Type::Struct(updated), out);
+            return self.constrain(env, &updated, out);
         };
+        let kind = self.record_kind(a, fs);
         let names: FieldNames = fs.iter().map(|(n, ..)| n.clone()).collect();
-        let origin = self.with_origin(&names, fs, None);
         let key: WithShapeKey = (out_v.cell_addr(), names);
         let shape = self.with_shapes.entry(key.clone()).or_default();
-        if let Some((_, cells)) = shape.joined.iter().find(|(o, _)| *o == origin.id) {
-            let cells = cells.clone();
-            for ((_, t, _), cell) in updated.iter().zip(cells) {
-                self.constrain(env, t, &Type::TVar(cell))?
-            }
-            return Ok(());
+        let stands_for = |t: &RecordTags| t.is_empty() || *t == kind.tags;
+        if let Some((_, j)) = shape.joined.iter().rev().find(|(t, _)| stands_for(t)) {
+            let j = j.clone();
+            return self.constrain(env, &updated, &j);
         }
-        if shape.exact.iter().any(|(_, r)| same_record(r, &updated)) {
-            return Ok(());
-        }
-        let made: SmallVec<[StructFields; 4]> = shape
-            .exact
-            .iter()
-            .filter(|(o, _)| *o == origin.id)
-            .map(|(_, r)| r.clone())
-            .collect();
-        let undo = self.attempts > 0;
-        if made.len() < EXACT && !origin.joined {
-            shape.exact.push((origin.id, updated.clone()));
-            if undo {
-                self.with_shapes_undo.push(WithShapeUndo::Exact(key.clone()))
-            }
-            self.with_origin(&key.1, &updated, Some(origin));
-            return self.constrain(env, &Type::Struct(updated), out);
-        }
-        let cells: SmallVec<[TVar; 8]> = {
-            let _at = AtLevel::enter(out_v.level());
-            updated.iter().map(|_| TVar::default()).collect()
+        let mut same = shape.held.iter().filter(|(_, r)| strictly_identical(r, &updated));
+        let sent = match same.next() {
+            None => false,
+            Some((k, _)) if stands_for(&k.tags) => return Ok(()),
+            Some(_) if same.any(|(k, _)| stands_for(&k.tags)) => return Ok(()),
+            Some(_) => true,
         };
-        shape.joined.push((origin.id, cells.clone()));
-        if undo {
-            self.with_shapes_undo.push(WithShapeUndo::Joined(key.clone()))
+        shape.held.push((kind.clone(), updated.clone()));
+        let join = shape.to_join();
+        if self.attempts > 0 {
+            self.with_shapes_undo.push(WithShapeUndo::Held(key.clone()))
         }
-        for cell in cells.iter() {
-            self.track(cell)
+        self.made_record(&updated, &kind);
+        let alone = !join.iter().any(stands_for);
+        for tags in join {
+            self.join_records(env, &key, tags, fs, out_v.level(), out)?
         }
-        for r in made.iter().chain(std::iter::once(&updated)) {
-            for ((_, t, _), cell) in r.iter().zip(cells.iter()) {
-                self.constrain(env, t, &Type::TVar(cell.clone()))?
-            }
+        match alone && !sent {
+            true => self.constrain(env, &updated, out),
+            false => Ok(()),
         }
-        let joined: StructFields = TypSlice::from_iter(
-            updated
-                .iter()
-                .zip(cells)
-                .map(|((n, _, at), c)| (n.clone(), Type::TVar(c), *at)),
-        );
-        self.with_origin(&key.1, &joined, Some(RecordOrigin { joined: true, ..origin }));
-        self.constrain(env, &Type::Struct(joined), out)
     }
 
-    /// The record the program wrote that `record` comes from through updates:
-    /// the one known for it, else `from`, else `record` itself.
-    fn with_origin(
+    /// Give `out` one record that stands for all it holds of the kind `tags`,
+    /// or for all it holds where `tags` is empty. `like` has its fields.
+    fn join_records(
         &mut self,
-        names: &FieldNames,
-        record: &StructFields,
-        from: Option<RecordOrigin>,
-    ) -> RecordOrigin {
-        let known = self.with_origins.entry(names.clone()).or_default();
-        let one_node = known.iter().find(|(_, r)| TypSlice::ptr_eq(r, record));
-        if let Some((o, _)) =
-            one_node.or_else(|| known.iter().find(|(_, r)| same_record(r, record)))
-        {
-            return *o;
-        }
-        let origin =
-            from.unwrap_or_else(|| RecordOrigin { id: OriginId::new(), joined: false });
-        known.push((origin, record.clone()));
+        env: &Env,
+        key: &WithShapeKey,
+        tags: RecordTags,
+        like: &[(ArcStr, Type, WrittenAt)],
+        level: Level,
+        out: &Type,
+    ) -> Result<()> {
+        let mut cell = || {
+            let _at = AtLevel::enter(level);
+            let v = TVar::default();
+            self.track(&v);
+            Type::TVar(v)
+        };
+        let fs = like.iter().map(|(n, _, at)| (n.clone(), cell(), *at));
+        let joined = Type::Struct(TypSlice::from_iter(fs));
+        let shape = self.with_shapes.entry(key.clone()).or_default();
+        let held: SmallVec<[Type; 8]> = shape
+            .held
+            .iter()
+            .filter(|(k, _)| tags.is_empty() || k.tags == tags)
+            .map(|(_, r)| r.clone())
+            .collect();
+        shape.joined.push((tags.clone(), joined.clone()));
         if self.attempts > 0 {
-            self.with_shapes_undo.push(WithShapeUndo::Origin(names.clone()))
+            self.with_shapes_undo.push(WithShapeUndo::Joined(key.clone()))
         }
-        origin
+        self.made_record(&joined, &RecordKind { tags, joined: true });
+        for r in held.iter() {
+            self.constrain(env, r, &joined)?
+        }
+        self.constrain(env, &joined, out)
+    }
+
+    // CR claude for claude: [bug/low] A verdict can still turn on the order of two arms.
+    // Where two updates of records of different kinds give one record, and a select
+    // takes both results, the cell of the select keeps the first of the two and drops
+    // the other as one it holds, so at the next update the record counts for one kind
+    // alone (`apply_with_record` counts it for both where they meet in one `out`). It
+    // takes more than 32 records of one kind, some of them shared, and a declared
+    // type that keeps them apart. In the probe `let u = {t with n: 1}` is refused, and
+    // with the first two arms of `t` swapped it is accepted, as b30e3195f accepts both.
+    // `let t: [..] = select ..` with the union written passes in both. Let the kind of
+    // a dropped record join that of the one that stays (`Solving::record`). probe:
+    // design/review-2026-12-26/repro/fix27-b-05-update-order-of-arms.gx (fix27-b-05)
+    /// The kind of the record `a`, whose fields are `fs`: what the update that
+    /// made it kept, else what its own tags say.
+    fn record_kind(&self, a: &Type, fs: &[(ArcStr, Type, WrittenAt)]) -> RecordKind {
+        if let Some((k, _)) = a.part_key().and_then(|k| self.with_made.get(&k)) {
+            return k.clone();
+        }
+        let tag = |t: &Type| match &shallow(t) {
+            Type::Variant(tag, ts, _) => Some((tag.clone(), ts.len())),
+            _ => None,
+        };
+        RecordKind { tags: fs.iter().map(|(_, t, _)| tag(t)).collect(), joined: false }
+    }
+
+    fn made_record(&mut self, record: &Type, kind: &RecordKind) {
+        let Some(key) = record.part_key() else { return };
+        self.with_made.insert(key, (kind.clone(), record.clone()));
+        if self.attempts > 0 {
+            self.with_shapes_undo.push(WithShapeUndo::Made(key))
+        }
     }
 
     /// Whether `t` is a record an update made to stand for many.
     fn stands_for_many(&self, t: &Type) -> bool {
-        let Type::Struct(ref fs) = shallow(t) else { return false };
-        let names: FieldNames = fs.iter().map(|(n, ..)| n.clone()).collect();
-        self.with_origins.get(&names).is_some_and(|known| {
-            known.iter().any(|(o, r)| o.joined && same_record(r, fs))
-        })
+        let made = shallow(t).part_key().and_then(|k| self.with_made.get(&k));
+        made.is_some_and(|(k, _)| k.joined)
     }
 
     /// A call of a function whose type is known: each argument fits its
@@ -1440,18 +1453,11 @@ mod test {
         (tv.clone(), Type::TVar(tv))
     }
 
-    /// The records `tys` as updates of the first of them.
-    fn from_one(s: &mut Solving, env: &Env, tys: &[CompactString]) -> Vec<Type> {
-        let mut origin = None;
-        tys.iter()
-            .map(|ty| {
-                let t = parsed(env, ty);
-                let Type::Struct(fs) = &t else { panic!("{t} is no record") };
-                let names: FieldNames = fs.iter().map(|(n, ..)| n.clone()).collect();
-                origin = Some(s.with_origin(&names, fs, origin));
-                t
-            })
-            .collect()
+    const PRIMITIVES: [&str; 6] = ["i64", "string", "bool", "f64", "bytes", "null"];
+
+    /// The fields `a` and `b` of the record `i` of 36 that hold no tag.
+    fn untagged(i: usize) -> CompactString {
+        format_compact!("a: {}, b: {}", PRIMITIVES[i / 6], PRIMITIVES[i % 6])
     }
 
     fn joined(s: &Solving) -> bool {
@@ -1489,12 +1495,11 @@ mod test {
     }
 
     #[test]
-    fn with_joins_records_of_one_origin_past_the_limit_in_any_order() {
+    fn with_joins_untagged_records_past_the_limit_in_any_order() {
         crate::typ::bounds::scoped(|| {
             let (env, _) = typed(&[], "null");
-            let bs = ["i64", "string", "bool", "f64", "bytes", "null"];
-            let inputs: Vec<CompactString> = (0..34)
-                .map(|i| format_compact!("{{ a: `A{i}, b: {}, c: i64 }}", bs[i % 6]))
+            let records: Vec<Type> = (0..34)
+                .map(|i| parsed(&env, &format_compact!("{{ {}, c: i64 }}", untagged(i))))
                 .collect();
             let run = |order: &[usize]| -> Type {
                 let mut s = Solving::default();
@@ -1504,11 +1509,10 @@ mod test {
                 s.track(&out);
                 let fields = smallvec::smallvec![(literal!("c"), parsed(&env, "string"))];
                 s.watch(&env, &tsrc, Use::With { fields, out: tout.clone() }).unwrap();
-                let records = from_one(&mut s, &env, &inputs);
                 for &i in &order[..32] {
                     s.constrain(&env, &records[i], &tsrc).unwrap();
                 }
-                assert!(!joined(&s), "32 records of one origin stay apart");
+                assert!(!joined(&s), "32 records stay apart");
                 let committed = s.attempting(|s| {
                     s.constrain(&env, &records[order[32]], &tsrc)?;
                     assert!(joined(s));
@@ -1516,6 +1520,7 @@ mod test {
                 });
                 assert!(!committed);
                 assert!(!joined(&s), "a failed attempt joins nothing");
+                assert!(s.with_made.values().all(|(k, _)| !k.joined));
                 s.constrain(&env, &records[order[32]], &tsrc).unwrap();
                 assert!(joined(&s));
                 let lowers = out.cell_lower().len();
@@ -1531,20 +1536,109 @@ mod test {
             let order: Vec<usize> = (0..34).collect();
             let fwd = run(&order);
             let rev = run(&order.into_iter().rev().collect::<Vec<_>>());
-            let tags: Vec<CompactString> =
-                (0..34).map(|i| format_compact!("`A{i}")).collect();
-            let expected = parsed(
-                &env,
-                &format_compact!(
-                    "{{ a: [{}], b: [{}], c: string }}",
-                    tags.join(", "),
-                    bs.join(", ")
-                ),
-            );
+            let any = PRIMITIVES.join(", ");
+            let expected =
+                parsed(&env, &format_compact!("{{ a: [{any}], b: [{any}], c: string }}"));
             for got in [&fwd, &rev] {
                 assert!(expected.contains(&env, got).unwrap());
                 assert!(got.contains(&env, &expected).unwrap());
             }
+        });
+    }
+
+    /// Past the limit a tag, bare or with values, keeps its records apart from
+    /// another's, through a second update and in either order.
+    #[test]
+    fn with_joins_records_by_their_tags() {
+        crate::typ::bounds::scoped(|| {
+            let (env, _) = typed(&[], "null");
+            let kinds = [("`A", "i64"), ("`B(i64)", "string"), ("`B(i64, i64)", "null")];
+            let records: Vec<Type> = (0..108)
+                .map(|i| {
+                    let (k, v) = kinds[i % 3];
+                    let rest = untagged(i / 3);
+                    parsed(&env, &format_compact!("{{ {rest}, c: i64, k: {k}, v: {v} }}"))
+                })
+                .collect();
+            let run = |records: &mut dyn Iterator<Item = &Type>| {
+                let mut s = Solving::default();
+                let cells: [(TVar, Type); 3] = std::array::from_fn(|_| var("s"));
+                for (v, _) in &cells {
+                    s.track(v);
+                }
+                for (pair, c) in cells.windows(2).zip(["string", "null"]) {
+                    let fields = smallvec::smallvec![(literal!("c"), parsed(&env, c))];
+                    let out = pair[1].1.clone();
+                    s.watch(&env, &pair[0].1, Use::With { fields, out }).unwrap();
+                }
+                for t in records {
+                    s.constrain(&env, t, &cells[0].1).unwrap();
+                }
+                assert!(joined(&s));
+                let any = PRIMITIVES.join(", ");
+                let whole = kinds.map(|(k, v)| {
+                    format_compact!(
+                        "{{ a: [{any}], b: [{any}], c: null, k: {k}, v: {v} }}"
+                    )
+                });
+                let whole = parsed(&env, &format_compact!("[{}]", whole.join(", ")));
+                s.constrain(&env, &cells[2].1, &whole).unwrap();
+                s.finish(&env).unwrap();
+                deep(&cells[2].1)
+            };
+            let (fwd, rev) = (run(&mut records.iter()), run(&mut records.iter().rev()));
+            assert!(fwd.contains(&env, &rev).unwrap());
+            assert!(rev.contains(&env, &fwd).unwrap());
+        });
+    }
+
+    /// A record two kinds lead to counts for both, whichever comes first.
+    #[test]
+    fn with_counts_a_shared_record_for_each_kind() {
+        crate::typ::bounds::scoped(|| {
+            let (env, _) = typed(&[], "null");
+            let of = |k: &str, n: usize| -> Vec<Type> {
+                let record = |i| format_compact!("{{ {}, k: `{k} }}", untagged(i));
+                (0..n).map(|i| parsed(&env, &record(i))).collect()
+            };
+            let (many, few) = (of("A", 33), of("B", 20));
+            for records in [[&many, &few], [&few, &many]] {
+                let mut s = Solving::default();
+                let ((src, tsrc), (out, tout)) = (var("src"), var("out"));
+                s.track(&src);
+                s.track(&out);
+                let fields = smallvec::smallvec![(literal!("k"), parsed(&env, "`C"))];
+                s.watch(&env, &tsrc, Use::With { fields, out: tout.clone() }).unwrap();
+                for t in records.into_iter().flatten() {
+                    s.constrain(&env, t, &tsrc).unwrap();
+                }
+                assert!(joined(&s));
+                s.finish(&env).unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn with_joins_all_records_past_the_limit_of_tags() {
+        crate::typ::bounds::scoped(|| {
+            let (env, _) = typed(&[], "null");
+            let mut s = Solving::default();
+            let ((src, tsrc), (out, tout)) = (var("src"), var("out"));
+            s.track(&src);
+            s.track(&out);
+            let fields = smallvec::smallvec![(literal!("n"), parsed(&env, "null"))];
+            s.watch(&env, &tsrc, Use::With { fields, out: tout.clone() }).unwrap();
+            for i in 0..256 {
+                let t = parsed(&env, &format_compact!("{{ k: `K{i}, n: i64 }}"));
+                s.constrain(&env, &t, &tsrc).unwrap();
+            }
+            assert!(!joined(&s), "256 tags stay apart");
+            for i in 256..300 {
+                let t = parsed(&env, &format_compact!("{{ k: `K{i}, n: i64 }}"));
+                s.constrain(&env, &t, &tsrc).unwrap();
+            }
+            assert_eq!(out.cell_lower().len(), 257);
+            s.finish(&env).unwrap();
         });
     }
 
@@ -1577,20 +1671,18 @@ mod test {
                 },
             )
             .unwrap();
-            let mut tys: Vec<CompactString> =
-                (0..33).map(|i| format_compact!("{{ a: null, b: `B{i} }}")).collect();
-            tys.push("{ a: string, b: `B33 }".into());
-            let mut records = from_one(&mut s, &env, &tys);
-            let last = records.pop().unwrap();
-            for t in &records {
-                s.constrain(&env, t, &tsrc1).unwrap();
+            for i in 0..33 {
+                let [c, d] = [PRIMITIVES[i / 6], PRIMITIVES[i % 6]];
+                let t = format_compact!("{{ a: null, b: null, c: {c}, d: {d} }}");
+                s.constrain(&env, &parsed(&env, &t), &tsrc1).unwrap();
             }
             assert!(joined(&s));
-            // the other update of the same record writes `b` and keeps `a: string`
+            // the other update writes `b` and keeps `a: string`
+            let last = parsed(&env, "{ a: string, b: null, c: i64, d: i64 }");
             s.constrain(&env, &last, &tsrc2).unwrap();
             s.finish(&env).unwrap();
             let got = deep(&tout);
-            let sample = parsed(&env, "{ a: string, b: bytes }");
+            let sample = parsed(&env, "{ a: string, b: bytes, c: i64, d: i64 }");
             assert!(
                 got.contains(&env, &sample).unwrap(),
                 "collapsed shared-out With must receive both kept `a: string` and replaced `b: bytes`, got {got}"
@@ -1632,19 +1724,15 @@ mod test {
             .unwrap();
             // 33 records with `f5: null` are joined in `out`, with a cell for `f5`
             // that is already decided (`null`).
-            let mut tys: Vec<CompactString> = (0..33)
-                .map(|i| format_compact!("{{ a: `A{i}, f5: null, k: i64 }}"))
-                .collect();
-            tys.push("{ a: `A33, f5: string, k: i64 }".into());
-            let mut records = from_one(&mut s, &env, &tys);
-            let last = records.pop().unwrap();
-            for t in &records {
-                s.constrain(&env, t, &tsrc).unwrap();
+            for i in 0..33 {
+                let t = format_compact!("{{ {}, f5: null, k: i64 }}", untagged(i));
+                s.constrain(&env, &parsed(&env, &t), &tsrc).unwrap();
             }
+            let last = parsed(&env, "{ a: i64, b: i64, f5: string, k: i64 }");
             let join_f5 = s
                 .with_shapes
                 .values()
-                .find_map(|w| w.joined.first().map(|(_, cells)| cells[1].clone()))
+                .find_map(|w| w.joined.first().map(|(_, t)| open_cells(t)[2].clone()))
                 .expect("33 records must be joined in out");
             // Pending strip on `out.f5` plus a pending held choice (`deriving = true`)
             // feeding a last record with `f5: string` into `src` via `[maybe_last, null]$`.
@@ -1677,7 +1765,7 @@ mod test {
             s.deriving = true;
             s.fix_scope(&env, 0, None, true, mark).unwrap();
             let got = deep(&tout);
-            let sample = parsed(&env, "{ a: `A33, f5: string, k: i64 }");
+            let sample = parsed(&env, "{ a: i64, b: i64, f5: string, k: i64 }");
             assert!(
                 got.contains(&env, &sample).unwrap(),
                 "collapsed With join cells must wait for pending held choice, got {got}"
@@ -1687,7 +1775,7 @@ mod test {
     }
 
     #[test]
-    fn with_records_the_program_wrote_stay_apart_however_they_arrive() {
+    fn with_tagged_records_stay_apart_however_they_arrive() {
         crate::typ::bounds::scoped(|| {
             let (env, _) = typed(&[], "null");
             let mut s = Solving::default();
@@ -1743,12 +1831,67 @@ mod test {
         });
     }
 
+    /// An update of a record compares it with none that other updates read.
+    #[test]
+    fn updates_of_one_record_apart_compare_nothing() {
+        crate::typ::bounds::scoped(|| {
+            let (env, _) = typed(&[], "null");
+            let mut s = Solving::default();
+            let record = parsed(&env, "{ a: i64, b: [i64, null] }");
+            IDENTITY_STEPS.with(|n| n.set(0));
+            for i in 0..100 {
+                let (out, tout) = var("out");
+                s.track(&out);
+                let t = parsed(&env, &format_compact!("`T{i}"));
+                let fields = smallvec::smallvec![(literal!("a"), t)];
+                s.watch(&env, &record, Use::With { fields, out: tout }).unwrap();
+            }
+            s.finish(&env).unwrap();
+            let steps = IDENTITY_STEPS.with(|n| n.get());
+            assert!(steps <= 1_000, "{steps} comparisons over 100 updates");
+        });
+    }
+
+    /// Twelve functions, each updating what the one before returns or returning
+    /// it as it is: a result's records are new ones to its reader, and are still
+    /// counted as of one kind.
+    #[test]
+    fn updates_of_returned_records_stay_few() {
+        crate::typ::bounds::scoped(|| {
+            let (env, _) = typed(&[], "null");
+            let fields: SmallVec<[CompactString; 12]> =
+                (0..12).map(|i| format_compact!("f{i}: null")).collect();
+            let start = parsed(&env, &format_compact!("{{ {} }}", fields.join(", ")));
+            let mut returned: Vec<Type> = vec![start];
+            for i in 0..12 {
+                let mut s = Solving::default();
+                let ((src, tsrc), (out, tout)) = (var("src"), var("out"));
+                s.track(&src);
+                s.track(&out);
+                let name = ArcStr::from(format_compact!("f{i}").as_str());
+                let fields = smallvec::smallvec![(name, parsed(&env, "i64"))];
+                s.watch(&env, &tsrc, Use::With { fields, out: tout.clone() }).unwrap();
+                for record in returned.iter() {
+                    s.constrain(&env, record, &tsrc).unwrap();
+                    s.constrain(&env, record, &tout).unwrap();
+                }
+                returned.clear();
+                for record in out.cell_lower() {
+                    let Type::Struct(fs) = &record else { panic!("{record}") };
+                    let copy = TypSlice::from_iter(fs.iter().cloned());
+                    returned.push(Type::Struct(copy));
+                }
+                assert!(returned.len() <= 34 * (i + 1), "{} after {i}", returned.len());
+            }
+        });
+    }
+
     /// Twelve updates, each of the record before or that record itself: 2^12
     /// records would reach the end if none were joined.
     #[test]
     fn struct_with_many_field_updates_collapses_linearly() {
         const UPDATES: usize = 12;
-        let steps = |start_first: bool| {
+        let steps = |start_first: bool, from: &str, to: &str| {
             crate::typ::bounds::scoped(|| {
                 let (env, _) = typed(&[], "null");
                 let mut s = Solving::default();
@@ -1760,7 +1903,7 @@ mod test {
                     })
                     .collect();
                 let fields: SmallVec<[CompactString; UPDATES]> =
-                    (0..UPDATES).map(|i| format_compact!("f{i}: null")).collect();
+                    (0..UPDATES).map(|i| format_compact!("f{i}: {from}")).collect();
                 let start = parsed(&env, &format_compact!("{{ {} }}", fields.join(", ")));
                 IDENTITY_STEPS.with(|n| n.set(0));
                 if start_first {
@@ -1772,7 +1915,7 @@ mod test {
                         &env,
                         &pair[0],
                         Use::With {
-                            fields: smallvec::smallvec![(name, parsed(&env, "i64"))],
+                            fields: smallvec::smallvec![(name, parsed(&env, to))],
                             out: pair[1].clone(),
                         },
                     )
@@ -1786,8 +1929,10 @@ mod test {
                 IDENTITY_STEPS.with(|n| n.get())
             })
         };
-        let (first, last) = (steps(true), steps(false));
-        assert!(first <= 200_000, "{first} comparisons over {UPDATES} updates");
-        assert!(last <= 1_000_000, "{last} comparisons over {UPDATES} updates");
+        for (from, to, limit) in [("null", "i64", 200_000), ("`X", "`Y", 300_000)] {
+            let (first, last) = (steps(true, from, to), steps(false, from, to));
+            assert!(first <= limit, "{first} comparisons, {from} to {to}");
+            assert!(last <= 1_000_000, "{last} comparisons, {from} to {to}");
+        }
     }
 }

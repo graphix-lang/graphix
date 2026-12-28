@@ -549,8 +549,8 @@ async fn updates_keep_records_apart_at_any_count() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// One update of forty kinds makes any of them the first, another counts:
-/// each function is accepted whichever is written first.
+/// Updates of one record make each of forty kinds, or any of them the first,
+/// and another update counts: each is accepted whichever is written first.
 #[tokio::test(flavor = "current_thread")]
 async fn an_update_elsewhere_joins_no_records() -> anyhow::Result<()> {
     use arcstr::ArcStr;
@@ -567,10 +567,23 @@ async fn an_update_elsewhere_joins_no_records() -> anyhow::Result<()> {
         .join(", ");
     let reset = "let reset = |m: Msg| -> Msg {m with k: `K0, v: 1};";
     let bump = "let bump = |m: Msg| -> Msg {m with n: m.n + 1};";
-    for (a, b) in [(reset, bump), (bump, reset)] {
-        let code = format!(
-            "{{ type Msg = [{kinds}]; {a} {b} bump(reset({{k: `K1, v: \"s\", n: 0}})) }}"
-        );
+    let set = (0..40)
+        .map(|i| {
+            let v = ["1", "\"s\"", "null"][i % 3];
+            format_compact!(
+                "let set{i} = |n: i64| -> Msg {{base with k: `K{i}, v: {v}, n}};"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let set = format_compact!("let base = {{k: `K0, v: 1, n: 0}}; {set}");
+    let reset = (reset, "reset({k: `K1, v: \"s\", n: 0})");
+    let set = (set.as_str(), "set1(1)");
+    for ((make, made), first) in
+        [(reset, true), (reset, false), (set, true), (set, false)]
+    {
+        let (a, b) = if first { (make, bump) } else { (bump, make) };
+        let code = format!("{{ type Msg = [{kinds}]; {a} {b} bump({made}) }}");
         ctx.rt.compile(ArcStr::from(code.as_str())).await?;
     }
     ctx.shutdown().await;
