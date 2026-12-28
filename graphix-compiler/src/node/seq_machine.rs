@@ -314,6 +314,7 @@ impl SeqMachine {
     ) -> Result<Node> {
         let pc = compile(ctx, flags, (*m.pc).clone(), scope, top_id)?;
         let pc_id = pc_id(&pc)?;
+        let scope = scope.with_steps();
         let mut scopes: SmallVec<[Scope; 2]> = SmallVec::new();
         for (i, parent) in m.scopes.iter().enumerate() {
             let s = match i {

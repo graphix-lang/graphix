@@ -21,6 +21,7 @@ use crate::{
     },
     prune::ReadStamp,
     rep,
+    scope::DynScope,
     typ::{
         Bound, Mutability, Type,
         bounds::{self, Use},
@@ -1165,48 +1166,50 @@ impl Update for ByRef {
     }
 }
 
-/// Clock source for a `Deref` inside a lambda invoked within its defining `on`
-/// block: either the lambda's own call clock (for parameter-dependent derefs)
-/// or the defining `on` block's latched event pulse (for parameter-independent
-/// local derefs).
-#[derive(Debug, Clone, Copy)]
+/// What a `Deref` inside a lambda invoked within its defining `on` block is
+/// clocked by, besides its reference: the latched event pulse of a block, and
+/// for a parameter-dependent deref the lambda's own call clock (alone in a
+/// seq's step, which has no pulse).
+#[derive(Debug, Clone, Copy, netidx_derive::Pack)]
 enum OnClock {
     Call(BindId),
     Event(BindId),
+    Both { call: BindId, event: BindId },
 }
 
 impl OnClock {
-    fn id(self) -> BindId {
+    fn of(spec: &Expr, scope: &DynScope) -> Option<Self> {
+        spec.dec.as_ref()?.attrs.iter().find_map(|a| {
+            if a.name == expr::seq::ON_DEREF {
+                let call = scope.on_call()?;
+                Some(match scope.on_pulse() {
+                    Some(event) => Self::Both { call, event },
+                    None => Self::Call(call),
+                })
+            } else if a.name == expr::seq::ON_EVENT_DEREF {
+                scope.on_event().map(Self::Event)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn call(self) -> Option<BindId> {
         match self {
-            Self::Call(id) | Self::Event(id) => id,
+            Self::Call(call) | Self::Both { call, .. } => Some(call),
+            Self::Event(_) => None,
         }
     }
 
-    fn encode(clock: Option<Self>, buf: &mut impl BufMut) -> Result<(), PackError> {
-        match clock {
-            None => buf.put_u8(0),
-            Some(Self::Call(id)) => {
-                buf.put_u8(1);
-                id.encode(buf)?;
-            }
-            Some(Self::Event(id)) => {
-                buf.put_u8(2);
-                id.encode(buf)?;
-            }
+    fn event(self) -> Option<BindId> {
+        match self {
+            Self::Event(event) | Self::Both { event, .. } => Some(event),
+            Self::Call(_) => None,
         }
-        Ok(())
     }
 
-    fn decode(buf: &mut impl Buf) -> Result<Option<Self>, PackError> {
-        if !buf.has_remaining() {
-            return Err(PackError::BufferShort);
-        }
-        match buf.get_u8() {
-            0 => Ok(None),
-            1 => Ok(Some(Self::Call(BindId::decode(buf)?))),
-            2 => Ok(Some(Self::Event(BindId::decode(buf)?))),
-            _ => Err(PackError::UnknownTag),
-        }
+    fn ids(self) -> impl Iterator<Item = BindId> {
+        self.event().into_iter().chain(self.call())
     }
 }
 
@@ -1223,7 +1226,7 @@ pub struct Deref {
     /// nested block or a call after it in its statement makes it).
     read: ReadStamp,
     /// When `Some`, this deref sits inside a lambda invoked within its
-    /// defining `on` block: it subscribes to its clock binding rather than its
+    /// defining `on` block: it subscribes to its clocks rather than its
     /// referent, sampling the target on clock events and riding its last value
     /// between them.
     on_clock: Option<OnClock>,
@@ -1300,10 +1303,10 @@ impl Deref {
         let typ = Type::decode(buf)?;
         let child = decode_node(ctx, buf)?;
         let top_id = ExprId::decode(buf)?;
-        let on_clock = OnClock::decode(buf)?;
-        if let Some(clock) = on_clock {
+        let on_clock = Option::<OnClock>::decode(buf)?;
+        for id in on_clock.into_iter().flat_map(OnClock::ids) {
             let reader = ctx.late_reader(top_id);
-            ctx.ref_reader(clock.id(), reader);
+            ctx.ref_reader(id, reader);
         }
         Ok(Self::with(spec, typ, child, top_id, None, ReadStamp::default(), on_clock))
     }
@@ -1317,20 +1320,10 @@ impl Deref {
         expr: &Expr,
     ) -> Result<Node> {
         let child = compile(ctx, flags, expr.clone(), scope, top_id)?;
-        let on_clock = spec.dec.as_ref().and_then(|d| {
-            d.attrs.iter().find_map(|a| {
-                if a.name == expr::seq::ON_DEREF {
-                    scope.dynamic.on_call().map(OnClock::Call)
-                } else if a.name == expr::seq::ON_EVENT_DEREF {
-                    scope.dynamic.on_event().map(OnClock::Event)
-                } else {
-                    None
-                }
-            })
-        });
-        if let Some(clock) = on_clock {
+        let on_clock = OnClock::of(&spec, &scope.dynamic);
+        for id in on_clock.into_iter().flat_map(OnClock::ids) {
             let reader = ctx.late_reader(top_id);
-            ctx.record_reader(clock.id(), reader);
+            ctx.record_reader(id, reader);
         }
         let typ = Type::empty_tvar();
         Ok(Self::with(spec, typ, child, top_id, None, ReadStamp::default(), on_clock))
@@ -1415,7 +1408,7 @@ impl Deref {
         }
     }
 
-    // CR claude for claude: [bug/high] (rev1227-32)'s clock for a `*p` over a lambda's
+    // XCR claude for claude: [bug/high] (rev1227-32)'s clock for a `*p` over a lambda's
     // parameter reads only when the reference fires or the call has an argument that
     // fired, and at an event neither need happen. `on click { let read = |p: &i64| *p;
     // read(&rows[sel]) }` answers at the first click and never again while `sel`
@@ -1432,6 +1425,22 @@ impl Deref {
     // at cycle 8 where `*r` written directly gives 10. probe:
     // design/review-2026-12-26/repro/rev1228-01-on-call-without-fired-arg.gx,
     // rev1228-01-on-arm-stale.gx (rev1228-01)
+    // 2026-12-27 claude: Fixed. A deref of a lambda's parameter now takes two clocks,
+    // the call's and the pulse #onh of the innermost on block around the call
+    // (OnClock::Both), so it is read at every event whether or not the reference or an
+    // argument fired; a block that makes a call always has its pulse. The trial used
+    // the pulse of the block that defined the lambda, which was wrong one step over: a
+    // call in a nested on answered at the outer event and not at its own, and a call
+    // in a nested seq's step ran again on an event during the run. So a seq's machine
+    // is a scope with no pulse (Scope::with_steps), and an on block's own event is
+    // compiled outside its scope (Scope::outside_on). Tests that fail without it:
+    // lang::on_blocks::on_param_deref_is_read_at_every_event,
+    // on_param_deref_follows_the_block_of_the_call,
+    // on_param_deref_in_an_arm_that_slept_through_events. Changed pin:
+    // rev1227_32_on_callback_late_rows_and_arms, log_a only, which now answers at 25
+    // over the rows that stand, as |_| cell in the same place does. Left to
+    // (rev1228-03): in rev1228-01-on-arm-stale.gx the call still gives 20 at cycle 8,
+    // since the arm was first taken after the event.
     fn update_on_clock(
         &mut self,
         ctx: &mut ExecCtx<'_>,
@@ -1439,59 +1448,46 @@ impl Deref {
         cell: BindId,
         addr: Tag,
     ) -> &TagValue {
-        let (trigger_tag, clock_cycle) = match clock {
-            OnClock::Call(clock_id) => {
-                let (clock_tag, clock_cycle) =
-                    match read_var_by(ctx, &clock_id, self.top_id, None) {
-                        Some(VarRead::Late(tv)) if tv.tag().is_fired() => {
-                            (Some(tv.tag()), Some(ctx.rt.cycle()))
-                        }
-                        Some(VarRead::Delivered(tv)) => {
-                            let t = delivered_view(ctx.event, tv).tag();
-                            (t.is_fired().then_some(t), Some(ctx.rt.cycle()))
-                        }
-                        Some(VarRead::Standing((_, stamp))) => (None, stamp.cycle()),
-                        Some(VarRead::Late(_)) | None => (None, None),
-                    };
-                let trigger_tag = match (addr.triggers().then_some(addr), clock_tag) {
-                    (Some(a), Some(c)) => Some(a.join(c)),
-                    (Some(t), None) | (None, Some(t)) => Some(t),
-                    (None, None) => None,
-                };
-                (trigger_tag, clock_cycle)
+        let mut trigger_tag = addr.triggers().then_some(addr);
+        let mut fired = |t: Tag| {
+            if t.is_fired() {
+                trigger_tag = Some(trigger_tag.map_or(t, |prev| prev.join(t)));
             }
-            OnClock::Event(event_id) => {
-                let read = read_var_by(ctx, &event_id, self.top_id, None);
-                let (fired_tag, clock_cycle, present) = match &read {
-                    Some(VarRead::Late(tv)) => {
-                        let t = tv.tag();
-                        let f = t.is_fired();
-                        (f.then_some(t), f.then(|| ctx.rt.cycle()), !t.is_bottom())
-                    }
-                    Some(VarRead::Delivered(tv)) => {
-                        let t = delivered_view(ctx.event, tv).tag();
-                        let f = t.is_fired();
-                        (f.then_some(t), f.then(|| ctx.rt.cycle()), !t.is_bottom())
-                    }
-                    Some(VarRead::Standing((tv, stamp))) => {
-                        let p = !tv.tag().is_bottom();
-                        (None, p.then(|| stamp.cycle()).flatten(), p)
-                    }
-                    None => (None, None, false),
-                };
-                if !present {
-                    self.addr = None;
-                    self.last_sample = None;
-                    return self.resident.set_bottom_as(Tag::STALE_BOTTOM);
-                }
-                let trigger_tag = match (addr.triggers().then_some(addr), fired_tag) {
-                    (Some(a), Some(c)) => Some(a.join(c)),
-                    (Some(t), None) | (None, Some(t)) => Some(t),
-                    (None, None) => None,
-                };
-                (trigger_tag, clock_cycle)
-            }
+            t.is_fired().then(|| ctx.rt.cycle())
         };
+        let mut clock_cycle = None;
+        if let Some(id) = clock.event() {
+            let (cycle, present) = match read_var_by(ctx, &id, self.top_id, None) {
+                Some(VarRead::Late(tv)) => (fired(tv.tag()), !tv.tag().is_bottom()),
+                Some(VarRead::Delivered(tv)) => {
+                    let t = delivered_view(ctx.event, tv).tag();
+                    (fired(t), !t.is_bottom())
+                }
+                Some(VarRead::Standing((tv, stamp))) => {
+                    (stamp.cycle(), !tv.tag().is_bottom())
+                }
+                None => (None, false),
+            };
+            // nothing is read before the first event
+            if !present {
+                self.addr = None;
+                self.last_sample = None;
+                return self.resident.set_bottom_as(Tag::STALE_BOTTOM);
+            }
+            clock_cycle = cycle;
+        }
+        if let Some(id) = clock.call() {
+            let cycle = match read_var_by(ctx, &id, self.top_id, None) {
+                Some(VarRead::Late(tv)) => fired(tv.tag()),
+                Some(VarRead::Delivered(tv)) => {
+                    fired(delivered_view(ctx.event, tv).tag());
+                    Some(ctx.rt.cycle())
+                }
+                Some(VarRead::Standing((_, stamp))) => stamp.cycle(),
+                None => None,
+            };
+            clock_cycle = clock_cycle.max(cycle);
+        }
         let trigger = trigger_tag.is_some();
         let clock_missed =
             clock_cycle.is_some_and(|c| self.last_sample.is_none_or(|last| c > last));
@@ -1605,7 +1601,7 @@ impl Update for Deref {
         self.typ.encode(buf)?;
         self.child.image_encode(buf)?;
         self.top_id.encode(buf)?;
-        OnClock::encode(self.on_clock, buf)
+        self.on_clock.encode(buf)
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
@@ -1698,9 +1694,9 @@ impl Update for Deref {
 
     fn delete(&mut self, ctx: &mut ExecCtx<'_>) {
         self.release(ctx);
-        if let Some(clock) = self.on_clock {
+        for id in self.on_clock.into_iter().flat_map(OnClock::ids) {
             let reader = ctx.late_reader(self.top_id);
-            ctx.unref_reader(clock.id(), reader);
+            ctx.unref_reader(id, reader);
         }
         self.child.delete(ctx);
     }
@@ -1720,7 +1716,7 @@ impl Update for Deref {
     fn refs(&self, refs: &mut Refs) {
         self.child.refs(refs);
         if let Some(clock) = self.on_clock {
-            refs.read(clock.id());
+            clock.ids().for_each(|id| refs.read(id));
         } else if let Some(a) = &self.addr {
             refs.read(a.id);
             if a.watch_cell {

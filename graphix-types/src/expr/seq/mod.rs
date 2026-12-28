@@ -461,6 +461,10 @@ pub const RUN_EVENT: ArcStr = literal!("seq-run");
 /// tracks its dynamic scope; no source can spell it.
 pub const ON_BLOCK: ArcStr = literal!("#on-block");
 
+/// The attribute the lowering puts on an `on` block's event (`let #onk = e`),
+/// which stands outside the block's scope; no source can spell it.
+pub const ON_TRIGGER: ArcStr = literal!("#on-trigger");
+
 /// The attribute the lowering puts on an `on` block's latched event pulse cell
 /// (`let #onh = #onk ~! null`) so the compiler binds it onto the enclosing
 /// `OnScope`; no source can spell it.
@@ -468,7 +472,8 @@ pub const ON_CLOCK: ArcStr = literal!("#on-clock");
 
 /// The attribute the lowering puts on a parameter-dependent `Deref` inside a
 /// lambda written in an `on` block so the compiler clocks it to the lambda's
-/// own call events when invoked within that `on` block; no source can spell it.
+/// own call events and to the event of the innermost block around the call
+/// when invoked within that `on` block; no source can spell it.
 pub const ON_DEREF: ArcStr = literal!("#on-deref");
 
 /// The attribute the lowering puts on a parameter-independent local `Deref`

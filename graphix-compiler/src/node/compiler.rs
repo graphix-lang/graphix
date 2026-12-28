@@ -239,6 +239,7 @@ fn compile_inner(
     let mut fork: Option<ForkKind> = None;
     let mut on_block = false;
     let mut on_clock_bind = false;
+    let mut on_trigger = false;
     let mut flags = flags;
     if let Some(dec) = &spec.dec {
         for attr in dec.attrs.iter() {
@@ -248,6 +249,10 @@ fn compile_inner(
             }
             if attr.name == crate::expr::seq::ON_BLOCK {
                 on_block = true;
+                continue;
+            }
+            if attr.name == crate::expr::seq::ON_TRIGGER {
+                on_trigger = true;
                 continue;
             }
             if attr.name == crate::expr::seq::ON_CLOCK {
@@ -309,6 +314,9 @@ fn compile_inner(
     let on_scope;
     let scope = if on_block {
         on_scope = scope.with_on();
+        &on_scope
+    } else if on_trigger {
+        on_scope = scope.outside_on();
         &on_scope
     } else {
         scope

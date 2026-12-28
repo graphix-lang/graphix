@@ -827,7 +827,7 @@ run!(
     }
 }"#,
     prints(
-        r#"[[[i64:7, [i64:10]], [i64:27, [i64:30]]], [[i64:5, [i64:0]], [i64:11, [i64:20]], [i64:25, [i64:30]]], [[i64:7, i64:10], [i64:25, i64:30], [i64:27, i64:30]], [i64:20], [i64:30], [[i64:5, i64:11], [i64:25, i64:31]], [[i64:7, [i64:10]], [i64:25, [i64:30]]], [[i64:25, [i64:99]]], [[i64:7, [i64:10]], [i64:25, [i64:30]], [i64:27, [i64:30]]]]"#
+        r#"[[[i64:7, [i64:10]], [i64:25, [i64:30]], [i64:27, [i64:30]]], [[i64:5, [i64:0]], [i64:11, [i64:20]], [i64:25, [i64:30]]], [[i64:7, i64:10], [i64:25, i64:30], [i64:27, i64:30]], [i64:20], [i64:30], [[i64:5, i64:11], [i64:25, i64:31]], [[i64:7, [i64:10]], [i64:25, [i64:30]]], [[i64:25, [i64:99]]], [[i64:7, [i64:10]], [i64:25, [i64:30]], [i64:27, [i64:30]]]]"#
     )
 );
 
@@ -1183,6 +1183,155 @@ run!(
     )
 );
 
+// A deref of a lambda's parameter is read at every event of the block, whether
+// or not the reference or an argument of the call fired at it: `direct`'s times
+// and values on every line, and a write that reads through the parameter acts
+// once an event.
+run!(
+    on_param_deref_is_read_at_every_event,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 25 => n + 1, _ => never() };
+    let click = select step { 3 => 1, 9 => 2, 16 => 3, _ => never() };
+    let mut rows = [1, 2, 3];
+    rows <- select step { 6 => [10, 20, 30], 12 => [100, 200, 300], _ => never() };
+    let sel = 1;
+    let cell = &rows[1];
+    let with_row = |f: fn(p: &i64) -> i64| -> i64 f(&rows[1]);
+    let with_row2 = |f| with_row(|p| f(p));
+    let log = |v| {
+        let mut l = [];
+        l <- v ~ array::push(l, (step, v));
+        l
+    };
+    let direct = log(on click { *(&rows[sel]) });
+    let place = log(on click { let read = |p: &i64| *p; read(&rows[sel]) });
+    let map = log(on click { array::map([&rows[sel]], |p| *p)[0]$ });
+    let live_arg = log(on click { let read = |p: &i64| *p; read(live(cell)) });
+    let nested = log(on click {
+        let read = |p: &i64| *p;
+        let f = |c: i64| c ~ read(&rows[1]);
+        f(click)
+    });
+    let closure = log(on click {
+        let read = |p: &i64| { let g = || *p; g() };
+        read(&rows[sel])
+    });
+    let field = log(on click {
+        let read = |s: {r: &i64}| *(s.r);
+        read({r: &rows[sel]})
+    });
+    let helper = log(on click { with_row(|p| *p) });
+    let helper2 = log(on click { with_row2(|p| *p) });
+    let mut called = [0, 0];
+    on click { let bump = |p: &mut i64| *p <- *p + 1; bump(&mut called[sel]) };
+    let mut mapped = [0, 0];
+    on click { array::map([&mut mapped[sel]], |p| { *p <- *p + 1; null }) };
+    select step {
+        25 => (
+            direct,
+            [place, map, live_arg, nested, closure, field, helper, helper2] == [
+                direct, direct, direct, direct, direct, direct, direct, direct
+            ],
+            called,
+            mapped
+        ),
+        _ => never()
+    }
+}"#,
+    prints(
+        "[[[i64:3, i64:2], [i64:9, i64:20], [i64:16, i64:200]], true, [i64:0, i64:3], [i64:0, i64:3]]"
+    )
+);
+
+// The construct a call stands in is what its parameter derefs follow: in a
+// nested `on` the nested block's event and not the outer one's, in that block's
+// own event the outer one's, and in a step of a nested `seq` the call alone, so
+// an event during a run acts on nothing.
+run!(
+    on_param_deref_follows_the_block_of_the_call,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 30 => n + 1, _ => never() };
+    let outer = select step { 2 => 1, 5 => 2, 20 => 3, _ => never() };
+    let inner = select step { 3 => 1, 9 => 2, 16 => 3, _ => never() };
+    let mut rows = [1, 2, 3];
+    rows <- select step { 4 => [10, 20, 30], 12 => [100, 200, 300], _ => never() };
+    let sel = 1;
+    let mut place = [];
+    on outer {
+        let f = |p: &i64| *p;
+        on inner { place <- array::push(place, (inner, f(&rows[sel]))) }
+    };
+    let mut map = [];
+    on outer {
+        let f = |p: &i64| *p;
+        on inner { map <- array::push(map, (inner, array::map([&rows[sel]], f)[0]$)) }
+    };
+    let mut event = [];
+    on outer {
+        let f = |p: &i64| *p;
+        on let x = f(&rows[sel]) { event <- array::push(event, x) }
+    };
+    let slow = |x: i64| -> i64 {
+        let mut a = never();
+        let mut b = never();
+        let mut c = never();
+        a <- x;
+        b <- a;
+        c <- b;
+        c
+    };
+    let mut asked = 0;
+    let mut n = 0;
+    let ran = on outer {
+        let ask = |p: &i64| { let v = *p; asked <- v ~ asked + 1; slow(v) };
+        let bump = |p: &mut i64| { *p <- *p + 1; slow(1) };
+        seq outer {
+            bump(&mut n);
+            ask(&rows[sel])
+        }
+    };
+    let mut runs = [];
+    runs <- ran ~ array::push(runs, ran);
+    select step { 30 => (place, map, event, runs, asked, n), _ => never() }
+}"#,
+    prints(
+        "[[[i64:1, i64:2], [i64:2, i64:20], [i64:3, i64:200]], [[i64:1, i64:2], [i64:2, i64:20], [i64:3, i64:200]], [i64:2, i64:20, i64:200], [i64:20, i64:200], i64:2, i64:2]"
+    )
+);
+
+// An arm that slept through events reads its call's parameter anew when it
+// wakes, as `*r` written there does, and not the value of an event before them.
+run!(
+    on_param_deref_in_an_arm_that_slept_through_events,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 30 => n + 1, _ => never() };
+    let mut v = 10;
+    v <- select step { 5 => 20, 12 => 30, 20 => 40, _ => never() };
+    let k = select step { 3 => 1, 9 => 2, 16 => 3, 23 => 4, _ => never() };
+    let mut show = false;
+    show <- select step {
+        7 => true, 14 => false, 18 => true, 22 => false, 25 => true, _ => never()
+    };
+    let r = &v;
+    let direct = on k { select live(show) { true => *r, false => 0 } };
+    let call = on k {
+        let read = |p: &i64| *p;
+        select live(show) { true => read(r), false => 0 }
+    };
+    let map = on k { select live(show) { true => array::map([r], |p| *p), false => [0] } };
+    let at = |s: i64| s ~! (direct, call, map);
+    let mut out = [];
+    out <- select step { s@ 10 | s@ 19 | s@ 26 => array::push(out, at(s)), _ => never() };
+    select step { 30 => out, _ => never() }
+}"#,
+    prints(
+        "[[i64:20, i64:20, [i64:20]], [i64:30, i64:30, [i64:30]], [i64:40, i64:40, [i64:40]]]"
+    )
+);
+
 // All callee spellings (`array::map`, `Collection::map`, annotated fn,
 // unannotated fn, labeled callback, struct field) clock `|r| *r` identically.
 run!(
@@ -1333,6 +1482,9 @@ async fn on_callback_program_image_round_trips(mode: Mode) -> anyhow::Result<()>
         };
         nest_ev <- f(live(&cell), ev)
     };
+    let sel = 0;
+    let cells = [cell];
+    let place = on ev { array::map([&cells[sel]], |r| *r) };
     let cm = count(m);
     let ct = count(t);
     let cfld = count(fld);
@@ -1345,7 +1497,7 @@ async fn on_callback_program_image_round_trips(mode: Mode) -> anyhow::Result<()>
     };
     let mut at20 = never();
     at20 <- select step {
-        s@ 20 => (s ~! m, s ~! t, s ~! fld, s ~! zero_ev, s ~! nest_ev, s ~! cm, s ~! ct, s ~! cfld, s ~! cz, s ~! cnest, s ~! log_s),
+        s@ 20 => (s ~! m, s ~! t, s ~! fld, s ~! zero_ev, s ~! nest_ev, s ~! cm, s ~! ct, s ~! cfld, s ~! cz, s ~! cnest, s ~! log_s, s ~! place),
         _ => never()
     };
     (at12, at20)
@@ -1388,7 +1540,7 @@ async fn on_callback_program_image_round_trips(mode: Mode) -> anyhow::Result<()>
         warm_vals.last().map(String::as_str),
         Some(
             "[[[i64:10], [i64:10], i64:10, i64:10, i64:12, i64:1, i64:1, i64:1, i64:2, i64:2], \
-             [[i64:30], [i64:30], i64:30, i64:30, i64:33, i64:2, i64:2, i64:2, i64:3, i64:3, [i64:120, i64:230]]]"
+             [[i64:30], [i64:30], i64:30, i64:30, i64:33, i64:2, i64:2, i64:2, i64:3, i64:3, [i64:120, i64:230], [i64:30]]]"
         )
     );
     Ok(())

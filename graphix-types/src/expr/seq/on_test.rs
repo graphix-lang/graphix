@@ -297,13 +297,14 @@ fn on_block_and_lambda_derefs_mark_uniformly_in_place() {
 
     // Every callback spelling and escaping lambda receives identical ON_BLOCK
     // and ON_DEREF markers; internal `#`-prefixed attrs never leak into printed text.
-    for src in [
-        "on k { saved <- array::map(fields, |f| *f) }",
-        "on k { saved <- Collection::map(fields, |f| *f) }",
-        "on k { saved <- inferred(|f| *f, r) }",
-        "on k { saved <- label(#f: |f| *f, r) }",
-        "on k { saved <- (h.typed)(|f| *f, r) }",
-        "on k { cb <- |f| *f }",
+    // The event pulse is there wherever the block makes a call, which may run one.
+    for (src, pulses) in [
+        ("on k { saved <- array::map(fields, |f| *f) }", 1),
+        ("on k { saved <- Collection::map(fields, |f| *f) }", 1),
+        ("on k { saved <- inferred(|f| *f, r) }", 1),
+        ("on k { saved <- label(#f: |f| *f, r) }", 1),
+        ("on k { saved <- (h.typed)(|f| *f, r) }", 1),
+        ("on k { cb <- |f| *f }", 0),
     ] {
         let (l, text) = desugar_in(src);
         assert!(has_attr(&l, &ON_BLOCK), "{src}: missing ON_BLOCK");
@@ -313,7 +314,7 @@ fn on_block_and_lambda_derefs_mark_uniformly_in_place() {
             0,
             "{src}: unexpected ON_EVENT_DEREF"
         );
-        assert_eq!(count_attr(&l, &ON_CLOCK), 0, "{src}: unexpected ON_CLOCK");
+        assert_eq!(count_attr(&l, &ON_CLOCK), pulses, "{src}: {text}");
         assert!(
             !text.contains("#on-block")
                 && !text.contains("#on-clock")

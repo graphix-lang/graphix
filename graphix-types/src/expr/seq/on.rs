@@ -7,9 +7,9 @@
 //! next.
 
 use super::{
-    ON_BLOCK, ON_CLOCK, ON_DEREF, ON_EVENT_DEREF, Parts, block, callee_ref, captured,
-    find_outside_lambdas, fold_outside_lambdas, inline_lambda, is_declaration, let_bind,
-    let_pat, r#ref, ref_key, refuse_rec, renewed,
+    ON_BLOCK, ON_CLOCK, ON_DEREF, ON_EVENT_DEREF, ON_TRIGGER, Parts, block, callee_ref,
+    captured, find_outside_lambdas, fold_outside_lambdas, inline_lambda, is_declaration,
+    let_bind, let_pat, r#ref, ref_key, refuse_rec, renewed,
     rewrite::{
         EntryBase, Names, Redirect, Resolve, Rewrite, imported_reads, rewrite_stmts,
     },
@@ -37,7 +37,8 @@ use triomphe::Arc;
 const CLOCK: &str = "#onk";
 
 /// The prefix of a block's latched event pulse, `let #onh<id> = #onk<id> ~! null`,
-/// emitted when a lambda in the block holds a parameter-independent local deref.
+/// emitted when the block's text makes a call, which may run a lambda whose
+/// derefs are clocked to it.
 const PULSE: &str = "#onh";
 
 /// The prefix of a block's sample of a binding it reads, `let
@@ -67,8 +68,6 @@ struct Clock<'a> {
     /// Local `let f = |...| ...` inline lambda bindings currently in scope
     /// (standing values that do not fire on the clock).
     standing_fns: LPooled<AHashSet<ArcStr>>,
-    /// Whether any lambda in the block emitted an `ON_EVENT_DEREF`.
-    has_event_deref: bool,
 }
 
 impl Clock<'_> {
@@ -433,6 +432,15 @@ fn through(e: &Expr, derefs: &mut Derefs) -> Expr {
         // is bound, or change rule 1 and the skill to say that this case is live, and
         // make the pin say why. probe:
         // design/review-2026-12-26/repro/rev1228-03-on-late-reads-live.gx (rev1228-03)
+        // 2026-12-27 claude: After the fix of (rev1228-01) the probe prints the same:
+        // arm, local and rows give 20. The line at cycle 8 of
+        // rev1228-01-on-arm-stale.gx (call and map 20, direct 10) is this CR too, for a
+        // whole call in the arm. A parameter's deref now has two clocks, the call and
+        // the pulse of the innermost on block around the call; if rule 1 is taken
+        // strictly, the call clock (GXLambda::on_call and outer_on_call) is what gives
+        // the late value for a callee that calls the callback on events of its own,
+        // pinned by log_l in rev1227_32_on_callback_kept_later_and_nested_on (120,
+        // 230).
         ExprKind::Deref(x) => {
             let inner = through(x, derefs);
             // CR claude for claude: [bug/medium] Only a deref of a sampled cell or a
@@ -617,7 +625,6 @@ fn expr_local_flags(
 
 struct LambdaDerefs<'a> {
     clock: &'a str,
-    has_event_deref: &'a mut bool,
     /// `(name, uses_param)` stack for bindings introduced inside lambdas.
     locals: LPooled<Vec<(ArcStr, bool)>>,
 }
@@ -664,7 +671,8 @@ impl LambdaDerefs<'_> {
     /// `on` block in place (never hoisting across `select` arms or nested
     /// lambdas): derefs reading only outer bindings are sampled on `clock`;
     /// parameter-dependent derefs receive `ON_DEREF` (clocked to the lambda's
-    /// call events when invoked within the `on` block); parameter-independent
+    /// call events and to the event of the block it is called in, when invoked
+    /// within the `on` block); parameter-independent
     /// local derefs receive `ON_EVENT_DEREF` (clocked to the `on` block's
     /// event pulse when invoked within the `on` block, live if escaped).
     fn expr(&mut self, e: &Expr) -> Expr {
@@ -776,7 +784,6 @@ impl LambdaDerefs<'_> {
                 } else if reads_param {
                     with_internal_attr(read, ON_DEREF)
                 } else {
-                    *self.has_event_deref = true;
                     with_internal_attr(read, ON_EVENT_DEREF)
                 }
             }
@@ -797,11 +804,7 @@ impl LambdaDerefs<'_> {
 fn clocked(e: &Expr, clock: &mut Clock) -> Expr {
     ensure_sufficient(|| match &e.kind {
         ExprKind::Lambda(_) => {
-            let mut ld = LambdaDerefs {
-                clock: clock.name,
-                has_event_deref: &mut clock.has_event_deref,
-                locals: LPooled::take(),
-            };
+            let mut ld = LambdaDerefs { clock: clock.name, locals: LPooled::take() };
             ld.expr(e)
         }
         ExprKind::Seq(_) | ExprKind::Module { .. } | ExprKind::Live(_) => e.clone(),
@@ -964,6 +967,11 @@ fn bound_in(body: &[Expr]) -> LPooled<AHashSet<ArcStr>> {
     bound
 }
 
+/// Whether `e` makes a call, in a lambda or a nested block too.
+fn calls(e: &Expr) -> bool {
+    e.fold(false, &mut |found, x| found || matches!(x.kind, ExprKind::Apply(_)))
+}
+
 /// Every name `e` reads as a variable or writes through, by its key.
 fn names_read(e: &Expr, out: &mut AHashSet<ArcStr>) {
     e.fold((), &mut |(), x| {
@@ -1057,7 +1065,6 @@ pub(super) fn desugar(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
         fired: Vec::new(),
         bound: &bound,
         standing_fns: LPooled::take(),
-        has_event_deref: false,
     };
     let body = clocked_stmts(&body, &mut fired);
     let body: LPooled<Vec<Expr>> = body.iter().map(strip_live).collect();
@@ -1074,8 +1081,11 @@ pub(super) fn desugar(seq: &Parts, env: &Env, scope: &ModPath) -> Result<Expr> {
         }
     }
     let mut out: LPooled<Vec<Expr>> = LPooled::take();
-    out.push(let_bind(pos, &clock, None, trigger.expr().clone()));
-    if fired.has_event_deref {
+    out.push(with_internal_attr(
+        let_bind(pos, &clock, None, trigger.expr().clone()),
+        ON_TRIGGER,
+    ));
+    if seq.body.iter().any(calls) {
         let pulse = ArcStr::from(format_compact!("{PULSE}{id}").as_str());
         let null_expr = ExprKind::Constant(Value::Null).to_expr(pos);
         out.push(with_internal_attr(

@@ -112,11 +112,14 @@ shares the seq's rewrite:
   unannotated helper, via a labelled argument or a struct field), derefs
   of its own or an enclosing lambda's parameters (`array::map(fields, |f| *f)`,
   `Collection::map(fields, |f| *f)`, `let get = |r| *r; get(&x)`, nested
-  closures) are clocked to the lambda's call events (and any enclosing
-  `on`-latched lambda's call events) — answering when late rows or arms
-  arrive, riding their last value when the target changes between calls,
-  and keeping that cached value if a sleeping arm wakes between events
-  (re-reading only if a clock fired while asleep) — while
+  closures) are clocked to the event of the innermost block around the
+  call and to the lambda's call events (and any enclosing `on`-latched
+  lambda's call events) — answering at every event, whether or not the
+  reference or an argument of the call fired at it (a place whose path
+  stands, a reference a helper makes, a `live` argument), and when late
+  rows or arms arrive, riding their last value when the target changes
+  in between, and keeping that cached value if a sleeping arm wakes
+  between events (re-reading only if a clock fired while asleep) — while
   parameter-independent local-alias derefs (`let q = &v; *q`,
   `let q = r; *q`) are clocked to the defining `on` block's event pulse
   (plus any local rebinding of the reference itself). Deref nodes stay in
@@ -131,7 +134,10 @@ shares the seq's rewrite:
 - a write's target, a `&x` and a `&mut x` reach the variable itself;
 - `live(e)` reads `e` where it stands;
 - a nested `on` or `seq` block is its own: the outer block samples
-  nothing in it, its event and trigger included; a triggerless or
+  nothing in it, its event and trigger included, and a lambda of the
+  outer block called in it reads its parameters at the nested block's
+  event, or at the call alone in a seq's step, which an event during the
+  run does not run again; a triggerless or
   constant-triggered `seq`/`seqq` inside an `on` block warns, pointing
   to `seq <ev> { .. }`;
 - the event itself is held at the event like every other captured
@@ -237,14 +243,16 @@ makes is sampled where it stands.
 For lambdas written in the block, `on::desugar` marks the lowered block
 with an internal `#on-block` attribute and marks lambda derefs in place:
 parameter-dependent derefs receive `#on-deref`, and parameter-independent
-local-alias derefs receive `#on-event-deref` (emitting one latched event
-pulse `let #onh = #onk ~! null` marked `#on-clock` when any lambda in
-the block has one). At compile time, `#on-block` pushes an `OnScope` onto
-`Scope::dynamic` (carrying `#onh`'s binding when present); each lambda
-instance whose definition's `OnScope` is active at its call site receives
+local-alias derefs receive `#on-event-deref`. A block that makes a call,
+which may run such a lambda, has one latched event pulse, `let #onh =
+#onk ~! null` marked `#on-clock`. At compile time, `#on-block` pushes an
+`OnScope` onto `Scope::dynamic` (carrying `#onh`'s binding when present);
+the block's event, marked `#on-trigger`, is compiled outside it, and a
+nested seq's machine pushes one with no pulse. Each lambda instance whose definition's `OnScope` is active at its call site receives
 a per-instance call-clock binding (`on_call`, stamped in the store and
 forwarded from any enclosing `on`-latched lambda's `on_call` across
-nested lambdas and non-`on` helpers) for `#on-deref` nodes and its
+nested lambdas and non-`on` helpers) for `#on-deref` nodes, which take
+the pulse of the innermost `OnScope` at the call as well, and its
 defining `OnScope`'s pulse (`on_event`) for `#on-event-deref` nodes,
 while instances called outside that `OnScope` compile as ordinary live
 `Deref` nodes. Clocked `Deref` nodes record their last sample cycle so

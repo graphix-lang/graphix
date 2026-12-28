@@ -72,6 +72,20 @@ impl Scope {
         Self { dynamic: self.dynamic.with_on(), ..self.clone() }
     }
 
+    /// The scope of an `on` block's event, which the blocks around it clock.
+    pub(crate) fn outside_on(&self) -> Self {
+        Self { dynamic: self.dynamic.outside_on(), ..self.clone() }
+    }
+
+    /// The scope inside a seq machine compiled here: in an `on` block, a
+    /// scope with no pulse, since the block's event does not run a step again.
+    pub(crate) fn with_steps(&self) -> Self {
+        match self.dynamic.on_scope() {
+            Some(_) => self.with_on(),
+            None => self.clone(),
+        }
+    }
+
     /// The scope inside a lambda instance's body, carrying its call-clock and
     /// defining `on`-event pulse bindings when invoked inside the `on` block
     /// that defined it.
@@ -519,6 +533,11 @@ impl DynScope {
         }
     }
 
+    pub(crate) fn outside_on(&self) -> Self {
+        let on = self.on.as_ref().and_then(OnScope::parent);
+        Self::from_parts(self.handler.clone(), on, None, None)
+    }
+
     pub(crate) fn with_on_clocks(
         &self,
         on_call: Option<BindId>,
@@ -550,6 +569,11 @@ impl DynScope {
             cur = on.0.parent.as_ref();
         }
         false
+    }
+
+    /// The pulse of the innermost `on` block around this point.
+    pub(crate) fn on_pulse(&self) -> Option<BindId> {
+        self.on.as_ref().and_then(OnScope::clock)
     }
 
     pub(crate) fn on_call(&self) -> Option<BindId> {
