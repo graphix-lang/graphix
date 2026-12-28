@@ -258,41 +258,6 @@ run!(
     prints(r#"[i64:1, "a"]"#)
 );
 
-// XCR claude for claude: [test-gap/medium] Tests from the last round that pass without
-// the fix they are named for. `strip_waits_for_slice_select_callback_write_inside_fn`
-// and its `_accepted` twin give the same result on b30e3195f, which has the bug of
-// (t-bounds-fix-01); use that CR's own program. This one asserts at most 16 members,
-// and the old build already ended with one, only 57 s later: count steps instead.
-// `core_eq_undecided_bottom_param_dedup_matches_eq` passes on 02006be5a, as do
-// `trait_default_sees_later_use_of_own_method_over_outer`,
-// `trait_default_with_later_other_trait_glob_use_refused` and
-// `rev1227_32_on_callback_nested_event_and_untaken_arm`. So do
-// `alias_into_ctor_union_incompatible_element_refused` and
-// `d100_eq_parametric_calling_display_fmt_on_param_refused`, which are controls; say so
-// in their names. `core_trait_capture_multi_type_refusal_is_deterministic` runs once,
-// and the random build passed it 6 times in 10: run it several times. Several new cost
-// tests, two in kernel_abi_test.rs,
-// `fn_def_fingerprint_dag_and_closure_chain_scale_linearly`,
-// `layered_doubling_helpers_and_many_calls_scale_without_blowup` and one in
-// bounds/test.rs, assert a wall time of 2 to 5 s and can fail under the gate's load;
-// count work, as `WIRE_STEPS` does. (rev1228-34)
-// 2026-12-28 claude: Strip: the slice pair is now programs b30e3195f judges wrongly,
-// plus strip_waits_for_callback_write_of_a_parameter_inside_fn (this review's
-// t-bounds-fix-01 program) and its top-level accepted twin. Seconds are now counts:
-// struct update chain moved to typ/bounds/uses.rs (IDENTITY_STEPS), the freeze tests
-// read EXPANSIONS, fn_def_fingerprint_dag_and_closure_chain_scale_linearly moved to
-// graphix-compiler/src/test.rs (FINGERPRINT_WALKS), the batching test reads
-// IDENTITY_STEPS; layered_doubling_.._check asserts no time, and
-// contract_passthrough_keeps_doubling_library_shapes_constant counts the slots of its
-// max, array::map and null select shapes. Each count fails with its fix disabled.
-// core_trait_capture_multi_type_refusal_is_deterministic checks and builds 16 times.
-// Renamed _control: trait_default_with_later_other_trait_glob_use_refused,
-// alias_into_ctor_union_incompatible_element_refused,
-// core_eq_undecided_param_dedup_matches_eq.
-// trait_default_sees_later_use_of_own_method_over_outer keeps its name: it fails in all
-// four modes with f3a39180b's compiler change reversed (its bug came after 02006be5a).
-// Left as told: rev1227_32_on_callback_nested_event_and_untaken_arm (lane f),
-// d100_eq_parametric_calling_display_fmt_on_param_refused (lane e).
 run!(
     alias_into_ctor_union_and_nested_aliases,
     r#"{
