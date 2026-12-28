@@ -731,9 +731,9 @@ run!(
     prints(r#"[["row 2", "bare 2", i64:2], [[i64:2, i64:3], [i64:2, i64:3]]]"#)
 );
 
-// Callbacks invoked inside an `on` block answer when late rows or late-waking
-// select arms arrive, do not leak target writes between calls, do not pay a
-// bottom target late, and update on the next event.
+// Callbacks invoked inside an `on` block answer when late rows arrive, read the
+// event's value in an arm that wakes later, do not leak target writes between
+// calls, do not pay a bottom target late, and update on the next event.
 run!(
     rev1227_32_on_callback_late_rows_and_arms,
     r#"{
@@ -827,14 +827,14 @@ run!(
     }
 }"#,
     prints(
-        r#"[[[i64:7, [i64:10]], [i64:25, [i64:30]], [i64:27, [i64:30]]], [[i64:5, [i64:0]], [i64:11, [i64:20]], [i64:25, [i64:30]]], [[i64:7, i64:10], [i64:25, i64:30], [i64:27, i64:30]], [i64:20], [i64:30], [[i64:5, i64:11], [i64:25, i64:31]], [[i64:7, [i64:10]], [i64:25, [i64:30]]], [[i64:25, [i64:99]]], [[i64:7, [i64:10]], [i64:25, [i64:30]], [i64:27, [i64:30]]]]"#
+        r#"[[[i64:7, [i64:10]], [i64:25, [i64:30]], [i64:27, [i64:30]]], [[i64:5, [i64:0]], [i64:11, [i64:10]], [i64:25, [i64:30]]], [[i64:7, i64:10], [i64:25, i64:30], [i64:27, i64:30]], [i64:10], [i64:30], [[i64:5, i64:11], [i64:25, i64:31]], [[i64:7, [i64:10]], [i64:25, [i64:30]]], [[i64:25, [i64:99]]], [[i64:7, [i64:10]], [i64:25, [i64:30]], [i64:27, [i64:30]]]]"#
     )
 );
 
 // Zero-arg and nested constant-arg lambdas with local `&v` follow each `on`
 // event without leaking between events (and stay live when escaped); nested
 // lambdas capturing an outer parameter stay live on escape and follow `live`
-// calls in-block; untaken `select` arms are never evaluated eagerly.
+// calls in-block; a place that dangles in an untaken arm does not reach the value.
 run!(
     rev1227_32_on_callback_nested_event_and_untaken_arm,
     r#"{
@@ -1298,6 +1298,70 @@ run!(
 }"#,
     prints(
         "[[[i64:1, i64:2], [i64:2, i64:20], [i64:3, i64:200]], [[i64:1, i64:2], [i64:2, i64:20], [i64:3, i64:200]], [i64:2, i64:20, i64:200], [i64:20, i64:200], i64:2, i64:2]"
+    )
+);
+
+// A lambda of the block reads through a reference it holds at the event, and an
+// arm of it that wakes later finds that value, whether or not it was awake at the
+// event; called outside the block it reads live. `v` is 10 at the first event, 20
+// from 7 and 30 at the second; the arm is first taken at 10 and sleeps through the
+// second event.
+run!(
+    on_lambda_arm_deref_is_the_events_value,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 30 => n + 1, _ => never() };
+    let k = select step { 5 => 1, 16 => 2, _ => never() };
+    let mut v = 10;
+    v <- select step { 6 => 20, 12 => 30, 18 => 40, _ => never() };
+    let mut show = false;
+    show <- select step { 9 => true, 14 => false, 20 => true, _ => never() };
+    let r = &v;
+    let arm = on k { array::map([r], |p| select live(show) { true => *p, false => 0 }) };
+    let guard = on k {
+        let f = |p: &i64| select live(show) { s if s && *p > 15 => 1, _ => 0 };
+        f(r)
+    };
+    let alias = on k {
+        let f = |p: &i64| { let q = p; select live(show) { true => *q, false => 0 } };
+        f(r)
+    };
+    let own = on k {
+        let f = |x: i64| { let q = &v; select live(show) { true => *q + x, false => 0 } };
+        f(1)
+    };
+    let pattern = on k {
+        array::map([`Some({ at: r })], |o: [`Some({ at: &i64 }), `None]| select o {
+            `Some(p) => select live(show) { true => *(p.at), false => 0 },
+            `None => 0
+        })
+    };
+    let inner = on k {
+        let f = |pp: &&i64| {
+            let g = |x: i64| select live(show) { true => **pp + x, false => 0 };
+            g(1)
+        };
+        f(&r)
+    };
+    let nullable: [i64, null] = null;
+    let mut raised = "";
+    let _ = {
+        catch(e) raised <- "[e.0.error]";
+        on k {
+            let f = |p: &[i64, null]| select k { 1 => (*p)?, _ => 0 };
+            f(&nullable)
+        }
+    };
+    let mut kept: [fn(&i64) -> i64, null] = null;
+    on k { kept <- |p: &i64| select live(show) { true => *p, false => 0 } };
+    let live_kept = (kept$)(r);
+    let at = |s: i64| s ~! (arm, guard, alias, own, pattern, inner, live_kept);
+    let mut out = [];
+    out <- select step { s@ 11 | s@ 13 | s@ 22 => array::push(out, at(s)), _ => never() };
+    select step { 30 => (out, raised), _ => never() }
+}"#,
+    prints(
+        r#"[[[[i64:10], i64:0, i64:10, i64:11, [i64:10], i64:11, i64:20], [[i64:10], i64:0, i64:10, i64:11, [i64:10], i64:11, i64:30], [[i64:30], i64:1, i64:30, i64:31, [i64:30], i64:31, i64:40]], "`NullError(\"(*p)\")"]"#
     )
 );
 

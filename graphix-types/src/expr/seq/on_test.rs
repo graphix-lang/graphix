@@ -339,18 +339,62 @@ fn on_block_and_lambda_derefs_mark_uniformly_in_place() {
         assert!(text.contains("let #onh = #onk ~! null;"), "{src}: {text}");
     }
 
-    // Parameter derefs inside select arms or nested lambdas stay in place (never
-    // hoisted, so untaken arms do not run and escaping nested closures stay live).
+    // A deref in a select arm or a guard is read where the lambda binds its
+    // reference, never outside the lambda that makes it, so a closure that
+    // escapes reads as it is called.
+    for (src, body) in [
+        (
+            "on k { array::map([r], |p| select live(show) { true => *p, false => 0 }) }",
+            "|p| { let #onp_0_p = *p; select show { true => #onp_0_p, false => 0 } }",
+        ),
+        (
+            "on k { array::map([r], |p| select p.ok { true => *(p.r), false => -1 }) }",
+            "|p| { let #onp_0_p = *(p.r); select p.ok { true => #onp_0_p, false => -1 } }",
+        ),
+        (
+            "on k { array::map([r], |p| select live(n) { s if s > *p => 1, _ => 0 }) }",
+            "|p| { let #onp_0_p = *p; select n { s if s > #onp_0_p => 1, _ => 0 } }",
+        ),
+        (
+            "on k { array::map([r], |o| select o { `Some(p) => select live(show) { true => \
+             *p, false => 0 }, `None => 0 }) }",
+            "|o| select o { `Some(p) => { let #onp_0_p = *p; select show { true => #onp_0_p, \
+             false => 0 } }, `None => 0 }",
+        ),
+        (
+            "on k { let f = |p| |x| select live(show) { true => *p + x, false => 0 }; cb <- \
+             f(r) }",
+            "|p| |x| { let #onp_0_p = *p; select show { true => #onp_0_p + x, false => 0 } }",
+        ),
+        (
+            "on k { let f = |p| { let q = p; select live(show) { true => *q, false => 0 } }; \
+             f(r) }",
+            "|p| { let q = p; let #onp_0_q = *q; select show { true => #onp_0_q, false => 0 } }",
+        ),
+        (
+            "on k { array::map([r], |p| select live(show) { true => **p, false => 0 }) }",
+            "|p| { let #onp_0_p = *p; let #onp_1_p = *#onp_0_p; select show { true => \
+             #onp_1_p, false => 0 } }",
+        ),
+    ] {
+        let (_, text) = desugar_in(src);
+        let id = text.split("#onp").nth(1).and_then(|t| t.split('_').next());
+        let id = id.unwrap_or_else(|| panic!("{src}: {text}")).to_string();
+        let text = text.replace(&format!("#onp{id}"), "#onp");
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(text.contains(body), "{src}: {text}");
+    }
+
+    // A deref with no arm between it and its reference, and one whose operand can
+    // fail, stay in place.
     for src in [
-        "on k { array::map([r], |p| select live(show) { true => *p, false => 0 }) }",
-        "on k { array::map([r], |p| select p.ok { true => *(p.r), false => -1 }) }",
         "on k { let f = |p| |x| *p + x; cb <- f(r) }",
         "on k { array::map([r], |opt| select opt { `Some(p) => *p, `None => 0 }) }",
         "on k { array::map([r], |arr| select live(show) { true => *(arr[0]$), false => 0 }) }",
     ] {
         let (l, text) = desugar_in(src);
         assert_eq!(count_attr(&l, &ON_DEREF), 1, "{src}: {text}");
-        assert!(!text.contains("#ondp"), "{src}: must not hoist: {text}");
+        assert!(!text.contains("#onp"), "{src}: must not hoist: {text}");
     }
 
     // Mixed captured-collection + parameter index derefs (`*(fields[i]$)`)

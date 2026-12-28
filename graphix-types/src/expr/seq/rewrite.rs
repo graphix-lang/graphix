@@ -1,7 +1,7 @@
 use super::{
     SEQ_READS, block, callee_ref, direct_lambda, entry_fire, entry_snapshot, guard,
-    inline_lambda, is_function, let_bind, note_lowered, pat_bind, r#ref, ref_key, select,
-    with_attr,
+    inline_lambda, is_function, let_bind, note_lowered, pat_bind, qop, r#ref, ref_key,
+    select, with_attr,
 };
 use crate::{
     SourcePosition,
@@ -1200,7 +1200,7 @@ fn rewrite_with_inner(
             }
         }
         ExprKind::Qop { arg: x, written } => {
-            let original = written.clone().unwrap_or_else(|| x.clone());
+            let original = x;
             let x = rewrite(x, map);
             let arg = match mode {
                 // A `?` over a level fires at entry as it stands, so a
@@ -1210,8 +1210,7 @@ fn rewrite_with_inner(
                 }
                 _ => Arc::new(x),
             };
-            let written = (arg != original).then_some(original);
-            ExprKind::Qop { arg, written }
+            qop(original, written.as_ref(), arg)
         }
         // a place's root reaches the variable itself; its indices, keys,
         // dereferenced roots and any non-place operand read through the full map

@@ -122,10 +122,20 @@ shares the seq's rewrite:
   between events (re-reading only if a clock fired while asleep) — while
   parameter-independent local-alias derefs (`let q = &v; *q`,
   `let q = r; *q`) are clocked to the defining `on` block's event pulse
-  (plus any local rebinding of the reference itself). Deref nodes stay in
-  place (never hoisted out of `select` arms or nested lambdas). When the
+  (plus any local rebinding of the reference itself). When the
   lambda leaves the block (returned, written via `<-`, stored in data or a
   widget) and is called outside it, the same derefs stay live;
+- a deref in a select arm or a guard of such a lambda is read where the
+  lambda binds the reference, so an arm that was not running at the event
+  finds the event's value when it wakes, as rule 1 says. It goes no
+  further out than the lambda that makes it, so a closure that escapes
+  reads as it is called, and an operand that can fail (`*(refs[i]$)`)
+  stays in its arm. A place that dangles is then reported in an untaken
+  arm too, as it is for a `*r` in the block's own text;
+- no event read a reference for a call that was not running at it: one
+  over rows that arrive later, or in an arm of the block that was asleep.
+  Such a call reads the target as it stands when it is made or wakes, not
+  as it stood at the event;
 - a function called by name is never sampled: the call resolves it where
   it stands, and what the callee reads is its own business;
 - a name a `use` in the text imports from outside is read as the path it
@@ -241,9 +251,12 @@ through a sampled reference is a second sample, `let #ond_r = #onk ~!
 makes is sampled where it stands.
 
 For lambdas written in the block, `on::desugar` marks the lowered block with
-an internal `#on-block` attribute and marks lambda derefs in place:
+an internal `#on-block` attribute and marks lambda derefs where they stand:
 parameter-dependent derefs receive `#on-deref`, and parameter-independent
-local-alias derefs receive `#on-event-deref`. A block that makes a call,
+local-alias derefs receive `#on-event-deref`. One with a select arm between
+it and the binding it reads through is a cell right after that binding or at
+the head of its own lambda, whichever is further in (`let #onp_p = *p`,
+`LambdaDerefs::ahead_of_arms`). A block that makes a call,
 which may run such a lambda, has one latched event pulse, `let #onh = #onk ~!
 null` marked `#on-clock`. At compile time, `#on-block` pushes an `OnScope`
 onto `Scope::dynamic` (carrying `#onh`'s binding when present); the block's

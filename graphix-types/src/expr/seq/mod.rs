@@ -70,7 +70,7 @@ const CAUGHT: &str = "#seqe";
 
 /// The cells named for what the program wrote, and how many numbers
 /// precede the written name in each.
-const WRITTEN_CELLS: [(&str, usize); 7] = [
+const WRITTEN_CELLS: [(&str, usize); 8] = [
     (IMMUT_TRIGGER, 1),
     (TRIGGER, 1),
     (ENTRY_SNAPSHOT, 3),
@@ -78,6 +78,7 @@ const WRITTEN_CELLS: [(&str, usize); 7] = [
     (CAUGHT, 1),
     (on::SAMPLE, 2),
     (on::TARGET, 2),
+    (on::BOUND_READ, 2),
 ];
 
 /// Whether `cell` is an immutable `seq let` trigger cell (`#seqti<id>_<name>`).
@@ -239,6 +240,14 @@ fn renewed(e: &Expr, kind: ExprKind) -> Expr {
         radix: e.radix,
         end: e.end,
     }
+}
+
+/// `arg?` where the program wrote `original?`, or, lowered before, `written?`:
+/// what a null raises names the operand as it was written.
+fn qop(original: &Arc<Expr>, written: Option<&Arc<Expr>>, arg: Arc<Expr>) -> ExprKind {
+    let original = written.unwrap_or(original);
+    let written = (arg != *original).then(|| original.clone());
+    ExprKind::Qop { arg, written }
 }
 
 /// `stmts` with each `await(e)` that is a statement of its own, or a
