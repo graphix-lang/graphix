@@ -2004,41 +2004,6 @@ pub(crate) fn discover_lambda_calls<'n>(
     d
 }
 
-// XCR claude for claude: [bug/critical] A level of a recursion that closes and opens
-// again takes all memory. A tree view, `let rec lines = |t, indent| select t.open {
-// false => .., true => { let seen = count(t); .. array::map(t.kids, |k| lines(k, |s|
-// indent("  [s]"))) .. } }`, over a root that is open, closed and open prints `3 1` and
-// then grows past 8 GB in 40 s, where 02006be5a prints `3 1 3` in 0.2 s. It takes state
-// in the body, a collection callback, and a new closure over the function's own
-// argument at each level; --no-fusion is right. In a profile this,
-// `resolve_deferred_collection` and `resolve_static` call each other without end: each
-// deferred collection is resolved with an empty resolving stack, so no re-entry cap
-// sees the recursion. Keep the enclosing instances on that stack here. b30e3195f does
-// the same; 02006be5a escapes, it seems because it kept the depths that (rev1227-37)
-// now deletes. probe: design/review-2026-12-26/repro/rev1228-29-tree-reopen-memory.gx,
-// rev1228-29-regrow-memory.gx (rev1228-29)
-// 2026-12-27 claude: The endless part was a collection call the re-entry cap itself had
-// left dynamic: fusion took it for a deferred one and resolved it with an empty stack,
-// whose innermost level the cap stopped again. A capped collection call now says
-// whether it leads back into a recursion it was reached from (CallSite::recurs); one
-// that does waits for its run-time bind, and one in a nest the program wrote out is
-// still resolved with a new count, as before. Keeping the enclosing instances on the
-// stack was tried and refuses finite nests that fuse today (32 of 160 random ones).
-// Without the fix lang::functions::rec_collection_closure_arg_regrows::jit builds until
-// its memory runs out; without the exemption for written nests
-// reentry_cap_does_not_stop_a_written_collection_nest_native is refused.
-// 2026-12-28 claude: Review of b0b8811f6: a recursion with no let rec, whose function
-// is handed to itself as a parameter (type W = fn(.., w: W) -> ..), still built without
-// end, and #[native] refused finite nests of a helper that is itself recursive or calls
-// a trait method, which fused before (12 of 240 random nests with such helpers).
-// CallSite::recurs now asks how the call leads back: by a name written inside the
-// definition being resolved, through a parameter bound to it, or by a cycle of
-// definitions. Tests: rec_collection_closure_arg_regrows (4 programs added; the
-// self-handed one runs out of memory on b0b8811f6),
-// reentry_cap_does_not_stop_a_nest_through_a_trait_method_native and
-// reentry_cap_does_not_stop_a_nest_of_a_recursive_helper_native (both refused on
-// b0b8811f6). 700 random recursions over trees agree with a model of shrink = delete in
-// both engines, forked and pruned.
 /// Resolve any deferred collection callees inside `node` (and inside
 /// resolved callee bodies reachable from `node`) so a fusion attempt
 /// about to compile or reuse a kernel for `node` sees them.

@@ -1,0 +1,14 @@
+// Title: a depth that shrinks and grows again keeps its count where the recursion goes through functions it is handed
+// command: graphix --no-cache --no-fusion x-recursion-02-handed-functions.gx (the same fused)
+// expected: (4, 4, 4) (0, 0, 0) (5, 5, 5), as b30e3195f prints
+// observed: the last is (6, 6, 6); 02006be5a the same under --no-fusion
+type W = fn(n: i64, e: fn(x: i64) -> i64, w: W) -> i64;
+let f = |n: i64, e: fn(x: i64) -> i64, w: W| -> i64 select n { 0 => e(0), _ => count(n) + array::fold([n - 1], 0, |a, x| a + w(x, |x| e(x) + 1, w)) };
+type V = fn(n: i64, e: fn(x: i64) -> i64, a: V, b: V) -> i64;
+let p = |n: i64, e: fn(x: i64) -> i64, a: V, b: V| -> i64 select n { 0 => e(0), _ => count(n) + array::fold([n - 1], 0, |s, x| s + b(x, |x| e(x) + 1, a, b)) };
+let q = |n: i64, e: fn(x: i64) -> i64, a: V, b: V| -> i64 select n { 0 => e(0), _ => count(n) + array::fold([n - 1], 0, |s, x| s + a(x, |x| e(x) + 1, a, b)) };
+let step = |go: fn(n: i64, e: fn(x: i64) -> i64) -> i64, n: i64, e: fn(x: i64) -> i64| -> i64 select n { 0 => e(0), _ => count(n) + array::fold([n - 1], 0, |a, x| a + go(x, |x| e(x) + 1)) };
+let rec fix = |h: fn(go: fn(n: i64, e: fn(x: i64) -> i64) -> i64, n: i64, e: fn(x: i64) -> i64) -> i64, n: i64, e: fn(x: i64) -> i64| -> i64 h(|n, e| fix(h, n, e), n, e);
+let t = array::iter([2, 0, 2]);
+println((f(t, |x| x, |n, e, w| f(n, e, w)), p(t, |x| x, p, q), fix(step, t, |x| x)));
+sys::exit(sys::time::after_idle(duration:3.s, 0))

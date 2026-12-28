@@ -1,0 +1,22 @@
+// Title: a tree view of seven nodes takes 0.7 G instructions (about 0.15 s) each time its root opens again
+// command: perf stat -e instructions:u graphix --no-cache --no-fusion fix27-d-01-reopen-cost.gx
+// observed: 77 G instructions for 100 reopenings (fused 83 G); b30e3195f 74 G, 02006be5a 1.3 G. Memory stays level.
+// expected: (200, 201, 7), with the cost of a reopening near that of the levels the tree has
+type Tree = {name: string, open: bool, kids: Array<Tree>};
+let rec lines = |t: Tree, indent: fn(s: string) -> string| -> Array<string> select t.open {
+  false => [indent("+ [t.name]")],
+  true => {
+    let seen = count(t);
+    array::push(array::flatten(array::map(t.kids, |k| lines(k, |s| indent("  [s]")))), indent("- [t.name] ([seen])"))
+  }
+};
+let leaf = |n: string| -> Tree {name: n, open: true, kids: []};
+let mid = |n: string| -> Tree {name: n, open: true, kids: [leaf("x"), leaf("y")]};
+let root = |open: bool| -> Tree {name: "root", open, kids: [mid("a"), mid("b")]};
+let mut i = 0;
+i <- select i { n if n < 200 => n + 1, _ => never() };
+let r = array::len(lines(root(i % 2 == 0), |s| s));
+let c = count(r);
+let fin = select i { n if n == 200 => (n, c, r), _ => never() };
+println(fin);
+sys::exit(fin ~ 0)

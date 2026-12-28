@@ -381,6 +381,16 @@ impl Resolving {
     }
 }
 
+// CR claude for claude: [perf/medium] Opening a level of a recursion again builds levels
+// it does not have. A shrink deletes the depths below it, and the run-time bind that
+// brings one back resolves statically down to this cap, sixteen levels for the one or two
+// the data needs, wherever each level hands down a new closure. A tree view of seven
+// nodes takes 0.7 G instructions each time its root opens, in both engines and at every
+// opening; 02006be5a, which kept the depths, takes almost nothing. With a cap of 2 the
+// same program with twenty toggles takes 2.0 G and not 14.5 G. A run-time bind of a
+// recursion's own edge could resolve one level and leave the next to its own bind, as the
+// levels past the cap are left; (rev1228-30) is the same cap where each level branches.
+// probe: design/review-2026-12-26/repro/fix27-d-01-reopen-cost.gx (fix27-d-01)
 /// Maximum number of nested static instantiations of the same `def`
 /// at distinct identities or parameter types before falling back to a lazy dynamic edge.
 const MAX_REENTRY_DEPTH: usize = 16;

@@ -480,6 +480,13 @@ pub(super) fn mark_recursion(
         // `static_nested_hof_pauses_not_deletes` pins. probe:
         // design/review-2026-12-26/repro/x-recursion-closure-arg-retains-depths.gx
         // (x-recursion-02)
+        // 2026-12-28 claude: Review of (rev1228-29): three more shapes keep the depths,
+        // where the recursion goes through functions it is handed: a wrapper of the
+        // function handed to itself (|n, e, w| f(n, e, w)), two functions handed to
+        // each other, and a fixed point (fix(h, n, e) = h(|n, e| fix(h, n, e), n, e)).
+        // Depths 2 0 2 give 4 0 6 where b30e3195f gives 4 0 5; both engines agree. The
+        // function handed to itself with no wrapper is right. probe:
+        // design/review-2026-12-26/repro/x-recursion-02-handed-functions.gx
         edge.site.set_recursive_edge(recursive);
     }
     // a blocker reads its callees' self-calls (`lowering::site_memory`),
