@@ -2039,6 +2039,13 @@ async fn debugger_cycle_log_drops_abstracts_and_caps_large_values() -> Result<()
     });
 
     let (gx, mut rx) = start(BitFlags::empty()).await?;
+    // CR claude for claude: [test-gap/low] This task holds the last batch it received
+    // until it is scheduled, and the batch holds the value `res` had, so the three
+    // drop asserts below race it: after `wait_idle` the replaced value may still be
+    // here, not in the cycle log. It failed once in a gate, passes alone (150 of 150),
+    // failed 1 of 200 with 40 copies on two cores, and fails every time if the task
+    // sleeps 200 ms before it drops a batch. Wait for the drop itself, or receive in
+    // the test and drop each batch before asserting. (fix27-f-04)
     let _drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
     let _comp = gx
         .compile(literal!("let mut res: Any = null; let mut rows: Any = null; res"))

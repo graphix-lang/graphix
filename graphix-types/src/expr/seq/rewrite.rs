@@ -289,6 +289,12 @@ impl<'a> LocalScope<'a> {
     // `EnvFreeRefs` (graphix-compiler/src/node/writes.rs) does, and ask that. See also
     // (x-scoping-06), (x-scoping-07). probe:
     // design/review-2026-12-26/repro/fix27-f-02-on-seq-lambda-use-path.sh (fix27-f-02)
+    // 2026-12-28 claude: Still so after (x-scoping-07) and (x-scoping-05): that lane's
+    // LocalScope::import and outer_path follow an import by name and a glob's own path,
+    // but glob_binds here still expands an alias through itself (case 1), and nothing
+    // looks a glob's first name up through another glob of the list (case 2). Both cases
+    // of the probe print inner, outer, outer on the merged tree; { use b::v; use a::*; v
+    // } in either order, where a brings b, reads as the plain text does.
     fn glob_binds(&self, prefix: &[&str], key: &str) -> bool {
         if let Some(m) = self.find_local_mod(prefix) {
             return self.module_binds(m, key);
