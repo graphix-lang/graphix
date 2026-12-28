@@ -1541,6 +1541,11 @@ impl Solving {
     // written once and the condition for it (what a select, a use or a waiting check
     // still reads) checked there; make each pass a method on it; and give each pass a
     // test that fails without it, or delete it. (rev1228-35)
+    // 2026-12-28 claude: (rev1228-20) is fixed (7749d2599): pass 5 makes two selects
+    // one only where all that either takes is the same (take_same). take_same knows a
+    // select by its Arc, as implicit_inflow does, and pass 4 gives each cell its own
+    // copy of a template it rewrites. A restructure must keep the two counting alike,
+    // or know a select by the cells it binds (Template::same_select).
     /// Contract internal scheme cells newly quantified by this closing scheme:
     /// collapse mutually-bounded SCCs into one cell, bypass single-in relays
     /// (forwarding bounds, movable uses and waiting checks onto the lower end),
@@ -4348,69 +4353,6 @@ impl Solving {
                         }
                         Some(planned)
                     };
-
-                // XCR claude for claude: [bug/critical] Calling an unannotated helper
-                // twice with the same arguments gives it no answer. `let f = |a, b|
-                // select (a, b) { (0, y) => y, (x, y) => x + y }; let g = |a, b| (f(a,
-                // b), f(a, b)); g(2, 5)` prints nothing, "no arm matches .. a coverage
-                // hole in the check", in both engines, where 02006be5a gives (7, 7).
-                // With `{ let q = f(a, b); f(a, b) }` for the body, `let n: string =
-                // g(2, 5)` is accepted over an i64. `f(a, b) * f(a, b)` and `select
-                // f(a, b) > 3 { true => f(a, b), .. }` fail too; annotating a parameter
-                // hides it. The cause is in `contract_passthrough`: with the function
-                // off the answer is right, and so it is with passes 2 and 5 both off,
-                // while either one alone breaks it. Dropping duplicate `Use::Routed` is
-                // not the step: with that off everywhere it still fails. By reading,
-                // both passes merge the cells the two calls copied from the helper's
-                // scrutinee, one cell of the tuple at a time, which leaves the second
-                // call's routed select on cells nothing feeds, and they are fixed to
-                // `_`. Do not contract a cell that a routed select reads unless every
-                // cell of that select goes with it. New since 02006be5a; no test calls
-                // a selecting helper twice. probe:
-                // design/review-2026-12-26/repro/rev1228-20-repeat-call-select-dead.gx,
-                // rev1228-20-repeat-call-wrong-type.gx (rev1228-20)
-                // 2026-12-27 claude: The second cause of (rev1228-36) was in this too:
-                // Left::same dropped the second of two calls of a helper on the same
-                // values. With that fixed both repros here are right ((7, 7), and the
-                // string line refused) with contract_passthrough on. The two passes
-                // named here were not looked at, so whether they lose a call of some
-                // other shape is still to be checked.
-                // 2026-12-27 claude: Reviewing (rev1228-36) with a generator of random
-                // helpers (~/ptmp/fix27/scratch/a/rev-gen.py, about 7,500 programs):
-                // contract_passthrough also makes the check refuse programs that are
-                // right, about 1 of 200, with and without 7ea2353bf. With the function
-                // off every one of them checks. f0(f0(f0(x))) over a helper with an arm
-                // that gives its parameter is enough. The refusals read 'type mismatch
-                // _ does not contain ..', 'type inference cycle', and 'will never match
-                // .. the value is '_1' (some of the last kind are arms that are dead by
-                // the demand on the parameter, so check each). No accepted wrong type
-                // was found. probe:
-                // design/review-2026-12-26/repro/rev1228-20-three-calls-refused.gx,
-                // rev1228-20-repeated-argument-refused.gx,
-                // rev1228-20-inference-cycle.gx. rev-gen.py lists them as
-                // NEWREFUSE-GOOD: bring that count to the arms that are dead.
-                // 2026-12-28 claude: What was left was in pass 5, in the step for
-                // Left::Waiting: it made two selects one where they wait on one common
-                // value, though one of them takes another value besides. In f0(f0(x)),
-                // where an arm of f0 gives x, both take x and the outer one alone takes
-                // what the inner one gives, so as one the inner one's bindings got its
-                // own result ('type inference cycle', '_ does not contain'). Two selects
-                // are now one only where all that either takes is the same (take_same).
-                // The step for Use::Routed has the same condition; I found no program
-                // that needs it there. I found no loss in the other passes: 8,900 random
-                // programs of repeated and nested calls get the same verdict and type
-                // with contract_passthrough as without (cp-diff.py, cp-calls.py), and
-                // 3,900 print the computed value and are refused at three wrong types a
-                // call (cp-wrong.py), all in ~/ptmp/fix27/scratch/a; cp-switch.py there
-                // adds a switch for each pass. What still differs is arms dead by a
-                // demand on the parameter, 51 of 5,473 calls in the mix with arithmetic,
-                // all 'will never match': I read eleven, all dead, and for four of them
-                // called with such a value, which is refused with the function off too.
-                // Fail without take_same:
-                // lang::select_undecided::calls_that_take_one_value_and_another and its
-                // _through_a_helper, _refused and _are_no_cycle.
-                // select_of_two_parameters_called_twice and its _refused pin the two
-                // programs of this text, which 7ea2353bf fixed.
 
                 // Pass 5a: duplicate `!met` uses (`Field`, `Index`, `Element`,
                 // dead-instance `Routed`) and `Left::Waiting` on the same cell.
