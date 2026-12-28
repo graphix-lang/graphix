@@ -424,12 +424,6 @@ mod late_fires_tests {
         (value.expect("a value"), FINGERPRINT_WALKS.with(|n| n.get()))
     }
 
-    // CR claude for claude: [test-gap/low] The timing asserts of this test
-    // count seconds, so they fail under the whole suite's load: the depth-5000
-    // chain took 3.2 s of its 3 s in a gate at load 250, and the whole test
-    // takes 1.1 s alone. Its instructions are the same on the base and on the
-    // fix round's lane (3.85G for the chain). Count the fingerprint walks
-    // instead, as `WIRE_STEPS` does for the wire bounds. (fix27-h-04)
     /// A fingerprint walks each definition it reaches once: through a DAG
     /// of helpers, and as a recursion wraps its closure once a level.
     #[tokio::test(flavor = "current_thread")]
