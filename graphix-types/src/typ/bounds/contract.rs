@@ -27,63 +27,6 @@ use poolshark::local::LPooled;
 use smallvec::{SmallVec, smallvec};
 use triomphe::Arc;
 
-// XCR claude for claude: [structure/medium] This one function is 3,541 lines, up
-// from 1,475 on 02006be5a and 372 on b30e3195f, in nine passes that share about
-// twenty tables and rebuild the graph between them. It is an optimization: with it
-// off, the repros of (rev1228-20) are right. Two of its passes each cause that bug
-// alone, and finding which took a switch in every pass, since none can be run or
-// tested by itself. Give the graph a type of its own, with the merge of two cells
-// written once and the condition for it (what a select, a use or a waiting check
-// still reads) checked there; make each pass a method on it; and give each pass a
-// test that fails without it, or delete it. (rev1228-35)
-// 2026-12-28 claude: (rev1228-20) is fixed (7749d2599): pass 5 makes two selects
-// one only where all that either takes is the same (take_same). take_same knows a
-// select by its Arc, as implicit_inflow does, and pass 4 gives each cell its own
-// copy of a template it rewrites. A restructure must keep the two counting alike,
-// or know a select by the cells it binds (Template::same_select).
-// 2026-12-28 claude: contract_passthrough (3,541 lines) is gone;
-// bounds/contract.rs (900) has the graph as a type, Flows, and Solving::contract
-// over it. Three methods say which cells hold the same in every instance: cycles,
-// chains and twins. stand_ins alone decides which of them may go (Pins holds what
-// the rest of the check still names), merge and take make them one, Read::alike
-// says when two reads are one and drop_doubled_reads forgets the second,
-// ask_what_is_asked_above gives a select's scrutinee what is asked above it. With
-// each switched off in turn a test fails:
-// lang::helper_layers::helper_schemes_do_not_grow_with_depth and
-// helper_schemes_grow_by_what_each_layer_asks (cycles, chains, twins,
-// drop_doubled_reads, each kind of read),
-// value_put_with_others_keeps_its_type (a chain that a read gives to),
-// updates_with_two_values_stay_two and
-// select_undecided::calls_that_take_one_value_and_another (Read::alike),
-// quantified::a_decided_cell_merged_with_a_callee_prints_named_throughout
-// (stand_ins), interfaces::val_over_a_call_result_names_a_lambda (chains),
-// typ::bounds::test::contract_keeps_covariant_upper_cells.. (fed) and
-// dead_arm_over_untyped_param_refused_with_declared_helper
-// (ask_what_is_asked_above). Pass 1b, which bound a cell squeezed between f64 and
-// f64, is deleted. No verdict changed in the census; one kind of dead arm is newly
-// refused, noted on (rev1228-40).
-// 2026-12-28 claude: First review (soundness): it holds. About 2,500 random
-// programs (~/ptmp/fix27/scratch/a/rv35/gen35.py: helpers called twice with the
-// same, renamed and exchanged arguments, updates, functions passed and returned,
-// references, selects) against quick, 02006be5a, b30e3195f and this code with
-// contraction off, run in both engines: no wrong value, no wrong type accepted,
-// and no call refused that contraction off accepts. The one kind of new refusal,
-// 12 definitions of the 2,500, is an arm dead by what is asked of the value
-// through a call: the direct form was already refused by every build, and no call
-// tried takes such an arm. Each condition was undone alone (rv35/mutants.py) and
-// run on the unit tests of graphix-types and seven groups of lang tests
-// (helper_layers, select_undecided, quantified, interfaces, inference,
-// cr_bounds_fix, generic).
-// lang::helper_layers::reads_through_two_references_stay_two is new: nothing there
-// failed when Read::below let a cell be both taken and given, or when the values a
-// &mut gives were not counted as fed. These still fail none of those tests, nor
-// any of 160 to 250 random programs each: Read::alike's comparison of the types
-// that wait, a read already met, the outs of the other uses, Left::Held, the
-// parameters of a call's arguments, the three signs of a flow from outside, and
-// three of the Pins (reads_type, demanded or made, the cells that are no
-// variable). Undoing one makes more cells one, so each is there for soundness; no
-// witness was found.
-
 /// The cells a closing definition made its scheme's, and what flows into
 /// what among them.
 struct Flows {
@@ -115,8 +58,8 @@ enum Reading {
     Parts,
 }
 
-/// Something the scheme's cells keep that takes a value apart: what it gives
-/// is decided by what it takes.
+/// Something the scheme's cells keep that takes a value apart: what it takes
+/// decides what it gives.
 struct Read {
     /// The select it is.
     of: Option<Arc<Template>>,
@@ -447,6 +390,17 @@ impl Flows {
     }
 }
 
+// CR claude for claude: [test-gap/low] Some conditions of the contraction have no
+// test. Each was undone alone, and graphix-types' unit tests and all of
+// graphix-tests' fixtures (jit and jit_par) passed: in Pins::has as stand_ins asks
+// it (two pinned cells of one cycle), and in Solving::pins reads_type, demanded or
+// made, and the cells that are no variable of the scheme; in Read::alike the
+// comparison of the types that wait; in Flows::find a read already met, the outs of
+// a use that is no read, Left::Held, the parameters of a call's arguments, and a
+// feeder or a flow from outside. Undoing one makes more cells one, so each is there
+// for soundness, and some are said twice (a met read pins its cells too). For each,
+// find the program that needs it and pin it, or show that another one covers it and
+// delete it. (fix27-a-04)
 /// The cells the rest of the check still names, which no other may stand
 /// for.
 #[derive(Default)]
@@ -696,10 +650,9 @@ impl Flows {
         lower
     }
 
-    /// A relay that holds only what one cell flowing into it does holds the
-    /// same values. A type prints a value it takes and one it gives as two,
-    /// so a cell the definition's names stays apart from one that takes
-    /// values, but for a cell only its parts name from one it does.
+    /// A relay that holds only what the one cell flowing into it does holds the
+    /// same values. A type prints a value it takes and one it gives as two, so
+    /// a cell it names (but for one only its parts do) stays apart.
     fn chains(&self, relays: &[usize], names: &Names) -> LPooled<Vec<(usize, usize)>> {
         let from = |&i: &usize| {
             let &[from] = self.into[i].as_slice() else { return None };
@@ -754,10 +707,9 @@ impl Flows {
         twins
     }
 
-    /// Of each group of cells the pairs `same` say hold the same values, the
-    /// one that stands for the rest: each other that may go, with it. A cell
-    /// the rest of the check names stays, and so does one written with a name
-    /// where the one that stands for it has none.
+    /// Each cell that may go, with the one that stands for it, of those the
+    /// pairs `same` say hold the same values. A cell the rest of the check names
+    /// stays, as does a written name with none to stand for it.
     fn stand_ins(
         &self,
         same: &[(usize, usize)],
@@ -839,6 +791,23 @@ impl Flows {
     // helper that selects over two calls of the one below, over a leaf of
     // select x { [h, t..] => t, [] => [] }, still doubles a layer, as it did
     // before.
+    // 2026-12-28 claude: Measured by the second review of (rev1228-35), quick
+    // builds, G instructions of a check, where an empty one is 0.87. Of 15
+    // layered shapes at 11 layers, 14 are flat (0.87 to 0.95; three calls a
+    // layer cost 45.6 on 02006be5a, 41.6 on b30e3195f, over 400 on eaf5f7108
+    // and 0.88 now); the select ladder over a list tail still doubles (0.94,
+    // 1.67 and 6.82 at 6, 9 and 11 layers; 5.72 at 11 on 02006be5a, 7.37 on
+    // b30e3195f). Two more costs are left, both past what real code does. (1)
+    // Solving::contract makes one level of a doubled chain one per round and
+    // finds the whole graph again each round, so let a1 = v[0]$; let b1 =
+    // v[0]$; let a2 = a1[0]$; let b2 = b1[0]$; .. costs the square of its
+    // length: 1.13, 1.82, 4.48 and 15.16 at 100, 200, 400 and 800 levels, where
+    // eaf5f7108 takes 0.94 to 1.41. (2) The scheme of a helper that calls the
+    // one below and another helper over floats, |x, y| f{i-1}(x, y) * f0(x, x)
+    // over f0 = |x, y| x * 1.5 + y, still grows by a cell or so a layer: 1.07,
+    // 1.54 and 3.37 at 50, 100 and 200 layers (1.30, 2.45 and 6.94 on
+    // eaf5f7108; 1.21 and 2.17 at 50 and 100 on 02006be5a). Scripts:
+    // ~/ptmp/fix27/scratch/a/rv35b.
     /// Bind each cell of `one` to the cell it maps to, which takes what it
     /// held and all asked of it.
     fn merge(&self, one: &AHashMap<usize, usize>) {

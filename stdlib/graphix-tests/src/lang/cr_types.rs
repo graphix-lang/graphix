@@ -2429,7 +2429,7 @@ run!(
 );
 
 run!(
-    contract_passthrough_preserves_dead_end_ordered_sink_on_tuple_refused,
+    contract_preserves_dead_end_ordered_sink_on_tuple_refused,
     r#"{
         let g0 = |y| { let t = (y, 1); let _ = t < t; t };
         g0(|z: i64| z)
@@ -2439,7 +2439,7 @@ run!(
 );
 
 run!(
-    contract_passthrough_preserves_dead_end_ordered_sink_through_array_refused,
+    contract_preserves_dead_end_ordered_sink_through_array_refused,
     r#"{
         let g0 = |y| { let t = (y, 1); let _ = t < t; let arr = [t]; arr };
         g0(|z: i64| z)
@@ -2449,7 +2449,7 @@ run!(
 );
 
 run!(
-    contract_passthrough_preserves_dead_end_data_and_trait_sinks_valid,
+    contract_preserves_dead_end_data_and_trait_sinks_valid,
     r#"{
         trait Tr { val f: fn(self) -> i64 };
         impl Tr for (i64, i64) { let f = |x| x.0 };
@@ -2463,7 +2463,7 @@ run!(
 );
 
 run!(
-    contract_passthrough_preserves_dead_end_json_data_sink_refused,
+    contract_preserves_dead_end_json_data_sink_refused,
     r#"{
         let g0 = |y| { let t = (y, 1); let _ = json::write_str(t); t };
         g0(|z: i64| z)
@@ -2473,7 +2473,7 @@ run!(
 );
 
 run!(
-    contract_passthrough_preserves_dead_end_trait_sink_refused,
+    contract_preserves_dead_end_trait_sink_refused,
     r#"{
         trait Tr { val f: fn(self) -> i64 };
         impl Tr for (i64, i64) { let f = |x| x.0 };

@@ -24,7 +24,7 @@ trace	audit-jul2026/01_shadowed_name_cross_kernel.gx
 trace	audit-jul2026/02_two_monomorphizations_one_region.gx
 trace	audit-jul2026/03_fold_callback_shared_adt_double_count.gx
 reject	N: recursive type B refers back to itself through unions and aliases alone, so it names no value; a recursive type must recurse through a structural body (variant, tuple, struct, array, ...)	bare-alias-cycle-aug2026/00_alias_cycle_absorbs_all.gx
-reject	N: type mismatch Number does not contain Array<'a: string>	bottom-connect-target-aug2026/00_typedef_let.gx
+reject	N: type mismatch Number does not contain Array<string>	bottom-connect-target-aug2026/00_typedef_let.gx
 reject	N: a connect (`<-`) produces no value — it may only appear as a statement, select arm body, lambda body, or block's last expression (for less-than a negative number, add a space: `< -`)	bottom-connect-target-aug2026/01_connect_let.gx
 trace	bottom-feeder-decided-dec2026/01_bottom_default_bounded_param_instance.gx
 trace	bottom-out-aug2026/00_class5_witness.gx
