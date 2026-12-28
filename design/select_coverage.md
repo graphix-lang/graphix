@@ -54,12 +54,21 @@ A value may reach a select while part of it is still an open cell.
   cannot be routed until the cell is decided: the value waits (`Select::waiting`,
   `looked`) and is routed when the cell is, or at the input's end, where what nothing
   decided is fixed (`select_waiting`).
-- A pattern looks into a member only where its tags could match (`of_another_tag`): the
-  literal of a `` `L `` arm does not wait on what a `` `K `` member holds.
+- A pattern looks into a member only where its tags and its tests could match
+  (`of_another_form`): the literal of a `` `L `` arm does not wait on what a `` `K ``
+  member holds, nor a `null` arm on what a reference beside it refers to.
+- A slice pattern looks into its elements, and into the element's type as far as it
+  decides whether there can be an element: not through a `&mut` or a function.
+- What a waiting select's arms look into, and nothing they only name, is an input of the
+  select, and none of its outputs: it is fixed before any arm is taken, so nothing an arm
+  writes widens it. A variable whose reference an arm only names is an output, and stays
+  open for every write (`pending_reaches`).
 
 ```graphix,cases
 no "will never match" let mut x = never(); let y = select x { null as _ => 0, i64 as i => i }; x <- 1; y
 ok |x, b: bool| select (select b { true => (`K, x), false => (`L, 0) }) { (`K, _) => 1, (`L, 0) => 2, _ => 3 }
+ok let set = |#out = null, v| select out { null as _ => v, w => { *w <- v; v } }; let mut n = 1; let a = set(#out: &mut n, 1); set(#out: &mut n, "s")
+no "i64 does not contain string" let set = |#out = null, v| select out { null as _ => v, &mut i64 as w => { *w <- v; v } }; let mut n = 1; n <- "s"; set(#out: &mut n, 1)
 ```
 
 ## Dead arms

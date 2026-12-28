@@ -1,4 +1,6 @@
-use super::super::{ScopeMark, Solving, alike, deep, map_cells, rep, union_of};
+use super::super::{
+    ScopeMark, Solving, alike, deep, fix::positive_open_cells, map_cells, rep, union_of,
+};
 use super::{Pat, SelectUndo, admitted, blind, empty, normalize_sets, nothing, rem::Rem};
 use crate::{
     TypArc, TypSlice,
@@ -464,25 +466,28 @@ fn undecided(t: &Type, out: &mut SmallVec<[TVar; 4]>) {
     undecided_in(t, &mut seen, out);
 }
 
-/// Whether a tag `t` holds, of a variant or of one inside a tuple or a
-/// payload, is not the one `pat` tests there: the pattern takes nothing of
-/// `t`, whatever its undecided parts turn out to be.
-fn of_another_tag(pat: &Pat, t: &Type) -> bool {
+/// Whether `pat` takes nothing of `t`, whatever the undecided parts of `t`
+/// turn out to be: the tag or the type it tests, there or inside a tuple or
+/// a payload, is of another run-time form.
+fn of_another_form(env: &Env, pat: &Pat, t: &Type) -> bool {
     let parts = |ps: &[Pat], ts: &[Type]| {
         ps.len() == ts.len()
-            && ps.iter().zip(ts.iter()).any(|(p, t)| of_another_tag(p, t))
+            && ps.iter().zip(ts.iter()).any(|(p, t)| of_another_form(env, p, t))
     };
-    match (pat, t) {
-        (Pat::Whole(_, p), _) => of_another_tag(p, t),
+    ensure_sufficient(|| match (pat, t) {
+        (Pat::Whole(_, p), _) => of_another_form(env, p, t),
         (Pat::Variant(_, tag, ps), Type::Variant(u, ts, _)) => tag != u || parts(ps, ts),
         (Pat::Tuple(_, ps), Type::Tuple(ts)) => parts(ps, ts),
+        (Pat::Test(test, _) | Pat::Lit(test, _) | Pat::LitVal(test, _), _) => {
+            !test.may_pass_test(env, t)
+        }
         _ => false,
-    }
+    })
 }
 
 /// The cells of `t`, undecided, that `pat` looks into: a name or a
 /// wildcard takes whatever is there, decided or not, and a member of
-/// another tag is not the pattern's, whatever it holds.
+/// another tag or kind is not the pattern's, whatever it holds.
 pub(super) fn looked(env: &Env, pat: &Pat, t: &Type, out: &mut SmallVec<[TVar; 4]>) {
     ensure_sufficient(|| match (pat, t) {
         (Pat::Any(_), _) => (),
@@ -494,9 +499,8 @@ pub(super) fn looked(env: &Env, pat: &Pat, t: &Type, out: &mut SmallVec<[TVar; 4
             Ok(body) => looked(env, pat, &body, out),
             Err(_) => undecided(t, out),
         },
-        (Pat::Bool(..), Type::TVar(_) | Type::App(..)) => undecided(t, out),
-        (Pat::Bool(..), _) => (),
-        _ if of_another_tag(pat, t) => (),
+        (_, Type::TVar(_) | Type::App(..)) => undecided(t, out),
+        _ if of_another_form(env, pat, t) => (),
         (Pat::Tuple(_, ps), Type::Tuple(ts)) if ps.len() == ts.len() => {
             ps.iter().zip(ts.iter()).for_each(|(p, t)| looked(env, p, t, out))
         }
@@ -523,9 +527,21 @@ pub(super) fn looked(env: &Env, pat: &Pat, t: &Type, out: &mut SmallVec<[TVar; 4
                 looked(env, p, &body, out);
             }
         }
-        // Slice patterns fall through to `undecided`: whether an Array/List can
-        // have length >= 1 depends on whether its element type is inhabited.
-        _ => undecided(t, out),
+        // whether an array can have an element depends on whether its element
+        // type is inhabited, which what a reference refers to does not change
+        (
+            Pat::Elems { elems, .. }
+            | Pat::ElemsPrefix { elems, .. }
+            | Pat::ElemsSuffix { elems, .. },
+            Type::Array(e) | Type::List(e),
+        ) => {
+            positive_open_cells(env, e, out);
+            elems.iter().for_each(|p| looked(env, p, e, out))
+        }
+        (Pat::Test(..), _)
+        | (Pat::Tuple(..), Type::Tuple(_))
+        | (Pat::Variant(..), Type::Variant(..)) => undecided(t, out),
+        _ => (),
     })
 }
 

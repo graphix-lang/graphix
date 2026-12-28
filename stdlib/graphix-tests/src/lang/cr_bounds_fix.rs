@@ -186,7 +186,7 @@ run!(
         b <- a$;
         a
     }"#,
-    refused("type inference cycle");
+    refused("type inference cycle: each of these waits for the type of another (4:14, 5:14); annotate a binding one of them reads");
     FuseExpect::None
 );
 
@@ -598,5 +598,151 @@ run!(
         r
     }"#,
     refused("string does not contain i64");
+    FuseExpect::None
+);
+
+// What a reference refers to does not choose an arm that tests for another
+// kind, or for an element's presence, so the selects of two calls that write
+// one variable do not wait for each other.
+run!(
+    optional_writable_references_to_one_variable,
+    r#"{
+        let set = |#out = null, v| select out { null as _ => v, w => { *w <- v; v } };
+        let wrap = |#o = null, v| set(#out: o, v);
+        let pair = |#out = null, v| select (out, v) {
+            (null, x) => x,
+            (w, x) => { *w <- x; x }
+        };
+        let field = |s, v| select s { {o: null, ..} => v, {o: w, ..} => { *w <- v; v } };
+        let first = |a, v| select a { [] => v, [w, ..] => { *w <- v; v } };
+        let mut n = 0;
+        let mut m = 0;
+        let mut p = 0;
+        let mut q = 0;
+        let mut r = 0;
+        let a = (set(#out: &mut n, 1), set(#out: &mut n, 2), set(9), set(#out: &mut n, 3));
+        let b = (wrap(#o: &mut m, 4), wrap(#o: &mut m, 5));
+        let c = (pair(#out: &mut p, 6), pair(#out: &mut p, 7));
+        let d = (field({o: &mut q, z: 0}, 8), field({o: &mut q, z: 0}, 9));
+        let e = (first([&mut r], 10), first([&mut r], 11));
+        (
+            (a, b, c, d, e),
+            array::group(n, |k, _| k == 4),
+            array::group(m, |k, _| k == 3),
+            array::group(p, |k, _| k == 3),
+            array::group(q, |k, _| k == 3),
+            array::group(r, |k, _| k == 3)
+        )
+    }"#,
+    prints(
+        "[[[i64:1, i64:2, i64:9, i64:3], [i64:4, i64:5], [i64:6, i64:7], \
+         [i64:8, i64:9], [i64:10, i64:11]], [i64:0, i64:1, i64:2, i64:3], \
+         [i64:0, i64:4, i64:5], [i64:0, i64:6, i64:7], [i64:0, i64:8, i64:9], \
+         [i64:0, i64:10, i64:11]]"
+    );
+    FuseExpect::None
+);
+
+// A name over the reference leaves the variable open, so it takes what every
+// call and every arm writes.
+run!(
+    optional_writable_references_widen_one_variable,
+    r#"{
+        let set = |#out = null, v| select out { null as _ => v, w => { *w <- v; v } };
+        let first = |a, v| select a { [] => v, [w, ..] => { *w <- v; v } };
+        let mut n = null;
+        set(#out: &mut n, 1);
+        set(#out: &mut n, "s");
+        let mut m = null;
+        first([&mut m], 2);
+        first([&mut m], "t");
+        let mut p = null;
+        let c = true;
+        let o = select c { true => &mut p, false => null };
+        select o { null as _ => never(), w => *w <- 3 };
+        select o { null as _ => never(), w => *w <- "u" };
+        (
+            array::group(n, |k, _| k == 3),
+            array::group(m, |k, _| k == 3),
+            array::group(p, |k, _| k == 3)
+        )
+    }"#,
+    prints(r#"[[null, i64:1, "s"], [null, i64:2, "t"], [null, i64:3, "u"]]"#);
+    FuseExpect::None
+);
+
+run!(
+    optional_writable_references_widen_one_variable_refused,
+    r#"{
+        let set = |#out = null, v| select out { null as _ => v, w => { *w <- v; v } };
+        let mut n = null;
+        set(#out: &mut n, 1);
+        set(#out: &mut n, "s");
+        let r: [i64, null] = n;
+        r
+    }"#,
+    refused("[i64, null] does not contain string");
+    FuseExpect::None
+);
+
+// A select waits only for what its arms look into: the variable's own value
+// beside its reference is named, and what another call writes to it is no
+// reason to wait.
+run!(
+    value_of_the_variable_beside_its_optional_reference,
+    r#"{
+        let add = |#out = null, v| select (out, v) {
+            (null, _) => 0,
+            (w, x) => { *w <- once(x) + 1; 1 }
+        };
+        let wrap = |#o = null, v| add(#out: o, v);
+        let mut n = 1;
+        let a = wrap(#o: &mut n, n);
+        let b = add(#out: &mut n, n);
+        (a, b, wrap(5), array::group(n, |k, _| k == 3))
+    }"#,
+    prints("[i64:1, i64:1, i64:0, [i64:1, i64:2, i64:2]]");
+    FuseExpect::Jit
+);
+
+// An arm that tests what the reference refers to waits for it, and nothing
+// the arm writes can then widen it.
+run!(
+    tested_writable_references_to_one_variable,
+    r#"{
+        let set = |#out = null, v| select out {
+            null as _ => v,
+            &mut i64 as w => { *w <- v; v }
+        };
+        let first = |a, v| select a {
+            [] => v,
+            Array<&mut i64> as [w, ..] => { *w <- v; v }
+        };
+        let mut n = 0;
+        let mut m = 0;
+        let a = (set(#out: &mut n, 1), set(#out: &mut n, 2));
+        let b = (first([&mut m], 3), first([&mut m], 4));
+        (a, b, array::group(n, |k, _| k == 3), array::group(m, |k, _| k == 3))
+    }"#,
+    prints(
+        "[[i64:1, i64:2], [i64:3, i64:4], [i64:0, i64:1, i64:2], \
+         [i64:0, i64:3, i64:4]]"
+    );
+    FuseExpect::None
+);
+
+run!(
+    tested_writable_reference_beside_another_type_refused,
+    r#"{
+        let set = |#out = null, v| select out {
+            null as _ => v,
+            &mut i64 as w => { *w <- v; v }
+        };
+        let set_any = |#out = null, v| select out { null as _ => v, w => { *w <- v; v } };
+        let mut n = 0;
+        set(#out: &mut n, 1);
+        set_any(#out: &mut n, "s")
+    }"#,
+    refused("i64 does not contain string");
     FuseExpect::None
 );
