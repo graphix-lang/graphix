@@ -297,10 +297,10 @@ fn assert_checked_zonked(
     }
     for (id, calls) in ctx.open_uses.lock().iter() {
         if *id >= since_lambda {
-            for (u, t) in calls.0.iter() {
+            for u in calls.uses.iter() {
                 debug_assert!(
-                    !t.has_tvar(),
-                    "BUG: Type::TVar survived zonk on open use {id:?} {u:?}: {t:?}",
+                    !u.typ.has_tvar(),
+                    "BUG: Type::TVar survived zonk on open use {id:?} {u:?}",
                 );
             }
         }

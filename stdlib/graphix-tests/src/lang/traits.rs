@@ -8396,6 +8396,157 @@ generic_impl_reaches_state! {
     generic_impl_compares_references_in_a_builtin: "[all(d.0.2, d.0.2)]",
 }
 
+// What a method reaches where it hands a function on: to a recursion, which
+// hands it to itself, or out of the value it is a method of.
+macro_rules! impl_is_judged {
+    ($($name:ident: $defs:literal, $body:literal => $pred:expr, $fuse:ident);+ $(;)?) => {$(
+        run!(
+            $name,
+            concat!(
+                "{ type W = Abstract<{n: i64, f: fn(x: i64) -> i64}>;\n",
+                $defs,
+                "impl Display for W { let fmt = |w| { let n = w.0.n; \"[",
+                $body,
+                "]\" } };\n\"[W({n: 2, f: |x| x})]\" }"
+            ),
+            $pred;
+            FuseExpect::$fuse
+        );
+    )+};
+}
+
+const IMPURE_FMT: &str = "method fmt of trait Display requires #[pure]";
+
+impl_is_judged! {
+    impl_calls_a_recursion_that_hands_itself_state:
+        "let rec it = |f, n: i64, x: i64| -> i64 select n { 0 => f(x), _ => it(|x| count(x), n - 1, x) };\n",
+        "it(|x| x, 1, n)" => refused(IMPURE_FMT), None;
+    impl_calls_a_recursion_that_swaps_its_functions:
+        "let rec it = |f, g, n: i64, x: i64| -> i64 select n { 0 => f(x), _ => it(g, f, n - 1, x) };\n",
+        "it(|x| x, |x| count(x), 1, n)" => refused(IMPURE_FMT), None;
+    impl_calls_a_recursion_that_swaps_pure_functions:
+        "let rec it = |f, g, n: i64, x: i64| -> i64 select n { 0 => f(x), _ => it(g, f, n - 1, x) };\n",
+        "it(|x| x, |x| x + 5, 1, n)" => prints("\"7\""), None;
+    impl_calls_a_recursion_through_a_callback_that_hands_it_state:
+        "let rec it = |f, n: i64| -> i64 select n { 0 => f(0), _ => array::fold([1, 2], 0, |a, _| a + it(|x| count(x), n - 1)) };\n",
+        "it(|x| x, 1)" => refused(IMPURE_FMT), None;
+    impl_calls_a_recursion_through_a_callback_that_swaps_its_functions:
+        "let rec it = |f, g, n: i64| -> i64 select n > 0 { true => array::fold([1], 0, |a, _| a + it(g, f, n - 1)), false => f(0) };\n",
+        "it(|x| x, |x| count(x), 1)" => refused(IMPURE_FMT), None;
+    impl_calls_a_recursion_through_a_callback_that_keeps_data:
+        "let rec it = |f, t, n: i64| -> i64 select n > 0 { true => array::fold([1], 0, |a, _| a + it(f, t, n - 1)), false => f(array::len(t)) };\n",
+        "it(|x| x, [n], 1)" => prints("\"1\""), None;
+    impl_calls_a_recursion_through_a_callback:
+        "let rec it = |f, n: i64| -> i64 select n { 0 => f(1), _ => array::fold([1, 2], 0, |a, _| a + it(f, n - 1)) };\n",
+        "it(|x| x + 1, 1)" => prints("\"4\""), None;
+    impl_calls_a_recursion_that_takes_its_impure_default:
+        "let rec it = |#f = |x| count(x), n: i64| -> i64 select n { 0 => f(0), _ => it(n - 1) };\n",
+        "it(#f: |x| x, 1)" => refused(IMPURE_FMT), None;
+    impl_calls_a_recursion_that_takes_its_default:
+        "let rec it = |#f = |x| x + 1, #k = 1 + 2, n: i64| -> i64 select n { 0 => f(k), _ => array::fold([1], 0, |a, _| a + it(n - 1)) };\n",
+        "it(1)" => prints("\"4\""), None;
+    impl_calls_a_recursion_that_keeps_a_held_function:
+        "let rec it = |s: {f: fn(x: i64) -> i64}, n: i64| -> i64 select n { 0 => 1, _ => it(s, n - 1) };\n",
+        "it({f: |x| x}, 1)" => prints("\"1\""), None;
+    impl_takes_an_impure_default:
+        "let c = |#k = count(1), x| x + k;\n",
+        "c(n)" => refused(IMPURE_FMT), None;
+    impl_takes_a_default_of_an_impure_default:
+        "let c = |#k = count(1), x| x + k; let d = |#k = c(1), x| x + k;\n",
+        "d(n)" => refused(IMPURE_FMT), None;
+    impl_gives_the_label_of_an_impure_default:
+        "let c = |#k = count(1), #f = |x| count(x), x| f(x) + k;\n",
+        "c(#k: 1, #f: |x| x, n)" => prints("\"3\""), None;
+    impl_takes_a_default_read_from_a_written_binding:
+        "let mut v: i64 = 1; v <- 2; let b: i64 = v % 2; let c = |#k = b, x| x + k;\n",
+        "c(n)" => refused(IMPURE_FMT), None;
+    impl_gives_the_label_of_a_default_read_from_a_written_binding:
+        "let mut v: i64 = 1; v <- 2; let b: i64 = v % 2; let c = |#k = b, x| x + k;\n",
+        "c(#k: 1, n)" => prints("\"3\""), Jit;
+    impl_calls_the_function_its_value_holds:
+        "",
+        "w.0.f(n)" => refused(IMPURE_FMT), None;
+}
+
+// Taken out by the parameter's pattern, the function is held all the same: no
+// call of the method is written that could judge it.
+run!(
+    impl_calls_a_function_its_pattern_takes_out,
+    r#"{
+        type W = Abstract<fn(x: i64) -> i64>;
+        impl Display for W { let fmt = |W(f)| "[f(3)]" };
+        "[W(|x| count(x))]"
+    }"#,
+    refused("method fmt of trait Display requires #[pure]");
+    FuseExpect::None
+);
+
+// Modules whose interfaces say all of them are checked side by side: a method
+// that calls the other's function is judged once both have ended.
+macro_rules! impl_calls_a_module_checked_beside_it {
+    ($($name:ident: $b:literal, $bi:literal, $body:literal => $pred:expr, $fuse:ident);+ $(;)?) => {$(
+        run!(
+            $name,
+            $pred,
+            "/test.gx" => "mod b;\nmod a;\nlet result = \"[a::mk(3)]\"",
+            "/test/b.gxi" => $bi,
+            "/test/b.gx" => $b,
+            "/test/a.gxi" => "type W;\nimpl Display for W;\nval mk: fn(x: i64) -> W;",
+            "/test/a.gx" => concat!(
+                "use super::b;\ntype W = Abstract<G<i64>>;\ntype G<'a> = Abstract<(i64, 'a)>;\n",
+                "impl<'a> Display for G<'a> { let fmt = |g| { let n = g.0.0; \"[",
+                $body,
+                "]\" } };\nimpl Display for W { let fmt = |w| { let n = 3; \"[w.0] [",
+                $body,
+                "]\" } };\nlet mk = |x: i64| W(G((x, x)))"
+            )
+            ; FuseExpect::$fuse
+        );
+    )+};
+}
+
+impl_calls_a_module_checked_beside_it! {
+    impl_calls_a_function_of_a_module_beside_it:
+        "let h = |x| x + 1", "val h: fn(x: i64) -> i64;",
+        "b::h(n)" => prints("\"4 4\""), Jit;
+    impl_calls_a_function_that_counts_of_a_module_beside_it:
+        "let h = |x| count(x)", "val h: fn(x: i64) -> i64;",
+        "b::h(n)" => refused(IMPURE_FMT), None;
+    impl_hands_on_a_function_of_a_module_beside_it:
+        "let h = |x| x + 1", "val h: fn(x: i64) -> i64;",
+        "array::map([n], b::h)" => prints("\"[4] [4]\""), Jit;
+    impl_hands_on_a_function_that_counts_of_a_module_beside_it:
+        "let h = |x| count(x)", "val h: fn(x: i64) -> i64;",
+        "array::map([n], b::h)" => refused(IMPURE_FMT), None;
+    impl_hands_state_to_a_module_beside_it:
+        "let h = |f, x| f(x)",
+        "val h: fn(f: fn(x: 'a) -> 'b throws 'e, x: 'a) -> 'b throws 'e;",
+        "b::h(|x| count(x), n)" => refused(IMPURE_FMT), None;
+    impl_gives_a_label_of_a_module_beside_it:
+        "let h = |#k = count(1), x| x + k", "val h: fn(?#k: i64, x: i64) -> i64;",
+        "b::h(#k: 1, n)" => prints("\"4 4\""), Jit;
+    impl_leaves_out_a_label_of_a_module_beside_it:
+        "let h = |#k = count(1), x| x + k", "val h: fn(?#k: i64, x: i64) -> i64;",
+        "b::h(n)" => refused(IMPURE_FMT), None;
+}
+
+// One that doubles its receiver's type is refused while the type is small.
+run!(
+    generic_impl_doubling_receiver_refused,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        type B<'a, 'b> = Abstract<('a, 'b, i64)>;
+        impl<'a: Show, 'b: Show> Show for B<'a, 'b> {
+            let show = |b| select b.0.2 { 0 => Show::show(B((b, b, 1))), _ => "e" }
+        };
+        impl Show for i64 { let show = |x| "[x]" };
+        type D<'a> = Abstract<(i64, 'a)>;
+        impl<'a> Display for D<'a> { let fmt = |d| Show::show(B((d.0.0, d.0.0, 0))) };
+        "[D((1, 2))]"
+    }"#,
+    refused("method fmt of trait Display requires #[pure]")
+);
+
 // A `#[sync]` requirement finds the receiver the same way.
 run!(
     generic_impl_sync_method_calls_a_sync_method,

@@ -385,8 +385,12 @@ at the types they are used at; the types settle with the definition, and
 `analysis::settled_facts` then finds each receiver's implementation. One
 still open (a method called on the impl's own `'a`) has what the trait
 declares of the method, so the called trait must require `#[pure]` too.
-A function the check cannot trace (held in a structure, returned by a
-call) is judged async. The method's own function parameters stay the
+A function the check cannot trace (held in a structure, the method's own
+`self` included, or returned by a call) is judged async. A label's default
+counts where a call leaves the label out, a recursion's own calls included,
+and a recursion counts what it hands to a parameter it calls. A function of
+a module checked beside this one has no definition yet: its call is an
+`OpenUse` too (`Calls`, `Hands`). The method's own function parameters stay the
 caller's to supply: both assertions are compiled onto the body as well,
 and the analysis judges each instance like a written one's. A passed
 `#[pure]` assertion is recorded on the definition

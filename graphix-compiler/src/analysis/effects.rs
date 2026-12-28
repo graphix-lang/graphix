@@ -6,10 +6,10 @@ use super::{
 };
 use crate::{
     ApplyView, BindId, CompileCtx, LambdaId, LambdaInstanceId, Node, NodeView, OpenUse,
-    OpenUses, Refs,
+    OpenUseAt, OpenUses, Refs,
     dbgenv::gxdbg_effect,
     effects::LambdaFacts,
-    env::{Env, TraitMethodRef},
+    env::{Env, TraitMethodDef, TraitMethodRef, scope_is_under},
     expr::{Expr, ExprKind},
     fusion,
     node::{
@@ -18,13 +18,19 @@ use crate::{
     },
     profile::{self, Phase},
     tracked::TrackedMap,
-    typ::{CoreTrait, FnArgType, FnType, Type, strictly_identical},
+    typ::{
+        Bound, CoreTrait, FnArgKind, FnArgType, FnType, PinnedNodeSet, Type,
+        strictly_identical,
+    },
 };
 use ahash::AHashMap;
 use nohash::{IntMap, IntSet};
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
-use std::cell::OnceCell;
+use std::{
+    cell::{OnceCell, RefCell},
+    mem,
+};
 
 /// The facts inferred for the instances of this analysis, by instance.
 pub(super) type InstanceFacts = LPooled<IntMap<LambdaInstanceId, LambdaFacts>>;
@@ -306,8 +312,10 @@ fn match_signature(
 struct Reached(LPooled<Vec<(LambdaId, Type)>>);
 
 impl Reached {
-    /// A method that calls its trait at ever larger types reaches no end.
+    /// A method that calls its trait at ever larger types reaches no end,
+    /// and one that doubles its type has no room for so many.
     const MOST: usize = 256;
+    const LARGEST: usize = 4096;
 
     /// Whether `id` was not yet reached at `recv`; `None` past the most a
     /// judgement goes through.
@@ -315,7 +323,7 @@ impl Reached {
         if self.0.iter().any(|(i, t)| *i == id && strictly_identical(t, recv)) {
             return Some(false);
         }
-        if self.0.len() == Self::MOST {
+        if self.0.len() == Self::MOST || !within(recv, &mut { Self::LARGEST }) {
             return None;
         }
         self.0.push((id, recv.clone()));
@@ -323,29 +331,82 @@ impl Reached {
     }
 }
 
-/// What each variable of `d`'s signature is where `d` is used.
-type Subst = LPooled<AHashMap<usize, Type>>;
-
-/// [`Subst`] of `d` handed on at type `at`.
-fn subst_at(d: &LambdaDef, at: &Type, env: &Env) -> Subst {
-    let mut map = Subst::take();
-    match_scheme_args(&Type::Fn(d.sig().clone()), at, env, &mut map);
-    map
+/// Whether `t` has fewer than `left` parts, which it takes off.
+fn within(t: &Type, left: &mut usize) -> bool {
+    crate::stack::ensure_sufficient(|| {
+        *left = left.saturating_sub(1);
+        let mut fits = *left > 0;
+        t.for_each_child(&mut |c| fits = fits && within(c, left));
+        fits
+    })
 }
 
-/// [`Subst`] of `d` called by `cs`.
-fn subst_called(d: &LambdaDef, cs: &CallSite, env: &Env) -> Subst {
-    let mut map = match cs.ftype() {
-        None => subst_at(d, cs.fnode().typ(), env),
-        Some(ft) => {
-            let mut map = Subst::take();
-            match_signature(d.sig(), ft, env, &mut map);
-            map
-        }
-    };
-    let copies = cs.copies().into_iter().flatten();
-    map.extend(copies.map(|(slot, t)| (*slot, t.clone())));
-    map
+/// How a definition is used: what each variable of its signature is there,
+/// and the parameters, by position, left to their defaults.
+#[derive(Default)]
+struct Used {
+    vars: LPooled<AHashMap<usize, Type>>,
+    omits: SmallVec<[u32; 2]>,
+}
+
+impl Used {
+    /// `d` used at type `at`, whose calls may leave out any label it does
+    /// not require.
+    fn at(d: &LambdaDef, at: &Type, env: &Env) -> Self {
+        let mut vars = LPooled::take();
+        match_scheme_args(&Type::Fn(d.sig().clone()), at, env, &mut vars);
+        let required = |i: &u32| {
+            let label = d.sig().args[*i as usize].label();
+            at.with_deref(|t| match t {
+                Some(Type::Fn(ft)) => {
+                    let arg = ft.args.iter().find(|a| a.label() == label);
+                    arg.is_some_and(|a| a.kind.default().is_none())
+                }
+                _ => false,
+            })
+        };
+        Self { vars, omits: defaulted(d.sig()).filter(|i| !required(i)).collect() }
+    }
+
+    /// `d` called by `cs`.
+    fn called(d: &LambdaDef, cs: &CallSite, env: &Env) -> Self {
+        let mut used = match cs.ftype() {
+            None => Self::at(d, cs.fnode().typ(), env),
+            Some(ft) => {
+                let mut vars = LPooled::take();
+                match_signature(d.sig(), ft, env, &mut vars);
+                Self { vars, omits: SmallVec::new() }
+            }
+        };
+        used.omits = omitted(cs, d.sig()).collect();
+        let copies = cs.copies().into_iter().flatten();
+        used.vars.extend(copies.map(|(slot, t)| (*slot, t.clone())));
+        used
+    }
+
+    /// What `d` does here at types its check left open.
+    fn of(&self, uses: &OpenUses) -> impl Iterator<Item = (OpenUse, Type)> {
+        let stands = |u: &&OpenUseAt| u.default.is_none_or(|i| self.omits.contains(&i));
+        uses.uses
+            .iter()
+            .filter(stands)
+            .map(|u| (u.does, replace_scheme_slots(&u.typ, &self.vars)))
+    }
+}
+
+/// The positions of the parameters of `sig` that `cs` leaves to their defaults.
+fn omitted(cs: &CallSite, sig: &FnType) -> impl Iterator<Item = u32> {
+    defaulted(sig).filter(|i| {
+        let label = sig.args[*i as usize].label().cloned();
+        let arg = label.and_then(|l| cs.args.get(&ArgKey::Named(l)));
+        arg.is_none_or(|a| a.stage.is_default())
+    })
+}
+
+/// The positions of the parameters with a default.
+fn defaulted(sig: &FnType) -> impl Iterator<Item = u32> {
+    let args = sig.args.iter().enumerate();
+    args.filter(|(_, a)| a.kind.default().is_some()).map(|(i, _)| i as u32)
 }
 
 // XCR claude for claude: [bug/low] An argument that holds a function (a
@@ -381,6 +442,40 @@ enum Called<'a> {
     ByBody(&'a LambdaDef),
     /// A builtin known by name alone: any argument that may be a function.
     AnyFunction,
+    /// Those of a call to a definition whose check has yet to say what it
+    /// calls: any that holds a function.
+    Unsaid,
+}
+
+/// Whether `t` holds a function by what a check still open asks of it, a
+/// variable by its bounds and those of the variables among them.
+fn asked_function(t: &Type, env: &Env) -> bool {
+    let seen = RefCell::new(PinnedNodeSet::new());
+    let mut next: LPooled<Vec<Type>> = LPooled::take();
+    next.push(t.clone());
+    while let Some(t) = next.pop() {
+        if matches!(t, Type::Bound(Bound::Function)) || t.holds_fn(env) {
+            return true;
+        }
+        let bounds = RefCell::new(&mut *next);
+        t.first_open(&|tv| {
+            if seen.borrow_mut().insert_id(tv.cell_addr()) {
+                bounds.borrow_mut().extend(tv.cell_lower());
+                bounds.borrow_mut().extend(tv.cell_above());
+            }
+            false
+        });
+    }
+    false
+}
+
+/// The definition whose check is open that `cs` calls.
+fn recursive_def<'a>(cs: &CallSite, ctx: &'a CompileCtx) -> Option<&'a LambdaDef> {
+    let id = cs.fnode().typ().with_deref(|t| match t {
+        Some(Type::Fn(ft)) => ft.lambda_ids.own(),
+        _ => None,
+    })?;
+    ctx.rec_defs.contains_key(&id).then(|| lambda_def(ctx, id)).flatten()
 }
 
 impl<'a> Called<'a> {
@@ -414,8 +509,253 @@ impl<'a> Called<'a> {
                     .is_some_and(|i| own.contains(&(i as u32)))
             }
             Self::AnyFunction => may_be_function(typ, env),
+            Self::Unsaid => typ.holds_fn(env),
         }
     }
+}
+
+/// What a definition's body leaves to its users, gathered by its check.
+struct Left<'a, 'b> {
+    ctx: &'a CompileCtx,
+    def: LambdaId,
+    /// The definition's parameters, by position.
+    params: &'b IntMap<BindId, u32>,
+    guess: &'b Unresolved<'b>,
+    calls: ParamCalls,
+    /// The check has not decided the cells of the body yet, so a type is
+    /// recorded as it stands, and settles with the definition.
+    uses: OpenUses,
+    /// The calls the body makes of the definition itself.
+    own_calls: LPooled<Vec<&'a CallSite>>,
+    /// The parameters some call within the body leaves to their defaults.
+    omits: SmallVec<[u32; 2]>,
+    /// Whether it uses a function of a module checked beside this one.
+    beside: bool,
+}
+
+impl<'a> Left<'a, '_> {
+    /// Whether `id`, called or handed on, is the caller's to judge: a parameter.
+    fn param(&mut self, id: BindId) -> bool {
+        match self.params.get(&id) {
+            Some(i) => {
+                if !self.calls.own.contains(i) {
+                    self.calls.own.push(*i)
+                }
+                true
+            }
+            None if self.ctx.def_gate_params.contains_key(&id) => {
+                if !self.calls.captured.contains(&id) {
+                    self.calls.captured.push(id)
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// What `d` leaves to this definition; `default` is the parameter whose
+    /// default uses it.
+    fn used(&mut self, d: &LambdaDef, at: impl FnOnce() -> Used, default: Option<u32>) {
+        // `d` may have been checked before its captures were known functions
+        for &id in d.param_calls.lock().captured.iter() {
+            let env = &self.ctx.env;
+            let data = env.by_id.get(&id).is_some_and(|b| !asked_function(&b.typ, env));
+            if !(data && self.params.contains_key(&id)) {
+                self.param(id);
+            }
+        }
+        if let Some(open) = self.ctx.open_uses.lock().get(&d.id) {
+            self.beside |= open.facts.is_some();
+            for (does, typ) in at().of(open) {
+                match does {
+                    OpenUse::Omits(id, i) if id == self.def => self.omits.push(i),
+                    _ => self.uses.add(does, typ, default),
+                }
+            }
+        }
+    }
+
+    /// Whether `n`, handed to an enclosing definition, is a parameter around
+    /// this one that may yet turn out a function.
+    fn passes_open(&self, called: &Called, n: &Node) -> bool {
+        let NodeView::Ref(r) = n.view() else { return false };
+        matches!(called, Called::Unsaid)
+            && !self.params.contains_key(&r.id)
+            && self.ctx.def_gate_params.contains_key(&r.id)
+            && may_be_function(n.typ(), &self.ctx.env)
+    }
+
+    /// `n` is handed on to be called.
+    fn handed(&mut self, n: &'a Node, default: Option<u32>) {
+        if let NodeView::Ref(r) = n.view()
+            && !self.param(r.id)
+            && checked_beside(r.id, self.ctx)
+        {
+            self.beside = true;
+            self.uses.add(OpenUse::Hands(r.id), n.typ().clone(), default)
+        }
+        if let Some(cb) = handed_def(n, self.ctx).filter(|cb| cb.id != self.def) {
+            self.used(cb, || Used::at(cb, n.typ(), &self.ctx.env), default)
+        }
+    }
+
+    fn compared(&mut self, t: &Type, default: Option<u32>) {
+        if t.has_tvar() || t.compares_refs(&self.ctx.env) {
+            self.uses.add(OpenUse::Compared, t.clone(), default)
+        }
+    }
+
+    /// The proven and conservative facts of `n` where it is a call.
+    fn call(
+        &mut self,
+        n: &'a Node,
+        default: Option<u32>,
+    ) -> Option<(LambdaFacts, LambdaFacts)> {
+        let ctx = self.ctx;
+        let NodeView::CallSite(cs) = n.view() else {
+            for t in compared_types(n).into_iter().flatten() {
+                self.compared(t, default)
+            }
+            return None;
+        };
+        let callee = match cs.fnode().view() {
+            NodeView::Ref(r) => Some(r.id),
+            _ => None,
+        };
+        if callee.is_some_and(|id| self.param(id)) {
+            return Some((LambdaFacts::PURE, LambdaFacts::PURE));
+        }
+        let beside = callee.filter(|id| checked_beside(*id, ctx));
+        let recursive = recursive_def(cs, ctx);
+        if recursive.is_some_and(|d| d.id == self.def) {
+            self.own_calls.push(cs);
+            return Some((LambdaFacts::PURE, LambdaFacts::PURE));
+        }
+        let method = callee.and_then(|id| ctx.env.trait_methods.get(&id));
+        if let Some(d) = recursive {
+            for i in omitted(cs, d.sig()) {
+                self.uses.add(OpenUse::Omits(d.id, i), Type::Bottom, default)
+            }
+        } else if let Some(&tm) = method {
+            if let Some(recv) = trait_call_receiver_type(cs, tm, &ctx.env) {
+                self.uses.add(OpenUse::Method(tm), recv.clone(), default)
+            }
+        } else if let Some(name) = static_builtin(ctx, cs) {
+            builtin_compared(cs, name, ctx).for_each(|t| self.compared(t, default))
+        } else if let Some(d) = callee_def(cs, ctx) {
+            self.used(d, || Used::called(d, cs, &ctx.env), default)
+        } else if let Some(id) = beside {
+            self.beside = true;
+            self.uses.add(OpenUse::Calls(id), called_type(cs), default)
+        }
+        let called = match recursive.is_some() || beside.is_some() {
+            true => Some(Called::Unsaid),
+            false => Called::of(cs, ctx),
+        };
+        if let Some(called) = &called {
+            for (key, arg) in cs.args.iter() {
+                if arg.stage != ArgStage::Placeholder
+                    && let Some(a) = &arg.node
+                    && (called.includes(key, a.typ(), &ctx.env)
+                        || self.passes_open(called, a))
+                {
+                    self.handed(a, default)
+                }
+            }
+        }
+        if let Some(called @ Called::Unsaid) = &called {
+            let handed = callback_facts(cs, called, ctx, self.guess);
+            return Some((LambdaFacts::PURE, handed));
+        }
+        let facts = |unresolved| callee_facts(cs, None, ctx, unresolved, &mut |_| ());
+        let proven =
+            Unresolved { facts: LambdaFacts::PURE, proven_only: true, ..*self.guess };
+        Some((facts(&proven), facts(self.guess)))
+    }
+
+    /// The facts of the functions the definition hands to itself where its
+    /// body calls them.
+    fn own_calls(&mut self, sig: &FnType) -> LambdaFacts {
+        let mut facts = LambdaFacts::PURE;
+        let calls = mem::take(&mut self.own_calls);
+        self.omits.extend(calls.iter().flat_map(|cs| omitted(cs, sig)));
+        let args = || calls.iter().flat_map(|cs| cs.args.iter());
+        // handing one parameter to another the body calls makes it one too
+        let mut next = 0;
+        while let Some(&i) = self.calls.own.get(next) {
+            next += 1;
+            let Some(called) = ArgKey::of_formals(&sig.args).nth(i as usize) else {
+                continue;
+            };
+            for (key, arg) in args() {
+                if *key == called
+                    && !arg.stage.is_default()
+                    && let Some(n) = &arg.node
+                {
+                    self.handed(n, None);
+                    facts = facts.join(handed_facts(n, self.ctx, self.guess))
+                }
+            }
+        }
+        facts
+    }
+}
+
+/// Whether `id` names a function of a module checked beside this one, whose
+/// definition is there once both checks end.
+fn checked_beside(id: BindId, ctx: &CompileCtx) -> bool {
+    let hidden = &ctx.env.hidden_impls;
+    !hidden.is_empty()
+        && ctx
+            .env
+            .by_id
+            .get(&id)
+            .is_some_and(|b| hidden.iter().any(|m| scope_is_under(&b.scope, m)))
+        && !ctx.env.trait_methods.contains_key(&id)
+        && !ctx.var_written(id)
+        && bound_def(id, ctx).is_none()
+        && ctx.builtin_binding(id).is_none()
+}
+
+/// The type `cs` calls its function at, a label it gives required.
+fn called_type(cs: &CallSite) -> Type {
+    let given = |ft: &FnType| {
+        let args = ft.args.iter().map(|a| {
+            let mut a = a.clone();
+            if let FnArgKind::Labeled { name, default } = &mut a.kind
+                && let Some(arg) = cs.args.get(&ArgKey::Named(name.clone()))
+                && !arg.stage.is_default()
+            {
+                *default = None
+            }
+            a
+        });
+        Type::Fn(crate::TypArc::new(FnType {
+            args: crate::TypSlice::from_iter(args),
+            ..ft.clone()
+        }))
+    };
+    let typ = cs.fnode().typ();
+    match cs.ftype() {
+        Some(ft) => given(ft),
+        None => typ.with_deref(|t| match t {
+            Some(Type::Fn(ft)) => given(ft),
+            _ => typ.clone(),
+        }),
+    }
+}
+
+/// Each binding the text of `n` reads.
+fn text_reads(n: &Node, f: &mut impl FnMut(BindId)) {
+    fusion::for_each_node(n, &mut |n| match n.view() {
+        NodeView::Ref(r) => f(r.id),
+        NodeView::Lambda(l) => {
+            if let Some(d) = l.def_value().downcast_ref::<LambdaDef>() {
+                d.captured_ids(f)
+            }
+        }
+        _ => (),
+    })
 }
 
 /// The facts a definition's check gives its body before any instance is
@@ -423,9 +763,8 @@ impl<'a> Called<'a> {
 /// conservative facts including unresolved guesses (returned for
 /// `LambdaDef::facts` and `DefTable::facts`). A call through one of the
 /// definition's own function parameters, or a builtin handed one,
-/// contributes nothing, since the caller's argument joins at the call,
-/// nor does a call not resolved yet (a `let rec`'s own), which an
-/// instance's analysis judges.
+/// contributes nothing, since the caller's argument joins at the call; a
+/// recursive call contributes the functions it is handed.
 pub(crate) fn def_body_facts(
     g: &GXLambda,
     defaults: &[Node],
@@ -437,118 +776,70 @@ pub(crate) fn def_body_facts(
             params.insert(id, i as u32);
         });
     }
-    // a call through one of the definition's own parameters is the
-    // caller's to judge, and a recursive call (to a definition whose check
-    // is open) an instance's analysis judges; any other call it cannot
-    // resolve may be async
-    let recursive = |cs: &CallSite| {
-        cs.fnode().typ().with_deref(|t| match t {
-            Some(Type::Fn(ft)) => {
-                ft.lambda_ids.own().is_some_and(|id| ctx.rec_defs.contains_key(&id))
-            }
-            _ => false,
-        })
-    };
-    let open_param =
-        |id: BindId| params.contains_key(&id) || ctx.def_gate_params.contains_key(&id);
-    let unresolved = |facts, proven_only| Unresolved {
-        params: &open_param,
-        facts,
-        proven_only,
+    let guess = Unresolved {
+        params: &|id| {
+            params.contains_key(&id)
+                || ctx.def_gate_params.contains_key(&id)
+                || checked_beside(id, ctx)
+        },
+        facts: LambdaFacts::ASYNC,
+        proven_only: false,
         defers_open: true,
     };
-    let guess = unresolved(LambdaFacts::ASYNC, false);
-    let proven = unresolved(LambdaFacts::PURE, true);
-    let mut calls = ParamCalls::default();
-    let param = |id: BindId, calls: &mut ParamCalls| match params.get(&id) {
-        Some(i) => {
-            if !calls.own.contains(i) {
-                calls.own.push(*i)
-            }
-            true
-        }
-        None if ctx.def_gate_params.contains_key(&id) => {
-            if !calls.captured.contains(&id) {
-                calls.captured.push(id)
-            }
-            true
-        }
-        None => false,
+    let mut left = Left {
+        ctx,
+        def: g.id(),
+        params: &params,
+        guess: &guess,
+        calls: ParamCalls::default(),
+        uses: OpenUses::default(),
+        own_calls: LPooled::take(),
+        omits: SmallVec::new(),
+        beside: false,
     };
-    // The check has not decided the cells of the body yet, so a type is
-    // recorded as it stands, and settles with the definition.
-    let mut uses = OpenUses::default();
-    // what `d` leaves to its users
-    let used = |d: &LambdaDef,
-                subst: &dyn Fn() -> Subst,
-                calls: &mut ParamCalls,
-                uses: &mut OpenUses| {
-        for &id in d.param_calls.lock().captured.iter() {
-            param(id, calls);
-        }
-        if let Some(open) = ctx.open_uses.lock().get(&d.id) {
-            let subst = subst();
-            for (u, typ) in open.0.iter() {
-                uses.add(*u, replace_scheme_slots(typ, &subst))
-            }
-        }
-    };
-    let compared = |t: &Type, uses: &mut OpenUses| {
-        if t.has_tvar() || t.compares_refs(&ctx.env) {
-            uses.add(OpenUse::Compared, t.clone())
-        }
-    };
-    for n in defaults {
-        if let Some(d) = handed_def(n, ctx) {
-            used(d, &|| subst_at(d, n.typ(), &ctx.env), &mut calls, &mut uses)
-        }
-    }
+    let sig = g.typ();
     let bind_reads = ctx.bind_reads.lock();
-    let (known, full) = walk_body_pair(g, ctx, &bind_reads, &mut |n| {
-        let NodeView::CallSite(cs) = n.view() else {
-            compared_types(n).into_iter().flatten().for_each(|t| compared(t, &mut uses));
-            return None;
-        };
-        if let NodeView::Ref(r) = cs.fnode().view()
-            && param(r.id, &mut calls)
-        {
-            return Some((LambdaFacts::PURE, LambdaFacts::PURE));
-        }
-        if recursive(cs) {
-            return Some((LambdaFacts::PURE, LambdaFacts::PURE));
-        }
-        if let NodeView::Ref(r) = cs.fnode().view()
-            && let Some(&tm) = ctx.env.trait_methods.get(&r.id)
-        {
-            if let Some(recv) = trait_call_receiver_type(cs, tm, &ctx.env) {
-                uses.add(OpenUse::Method(tm), recv.clone())
-            }
-        } else if let Some(name) = static_builtin(ctx, cs) {
-            builtin_compared(cs, name, ctx).for_each(|t| compared(t, &mut uses))
-        } else if let Some(d) = callee_def(cs, ctx).filter(|d| d.id != g.id()) {
-            used(d, &|| subst_called(d, cs, &ctx.env), &mut calls, &mut uses)
-        }
-        if let Some(called) = Called::of(cs, ctx) {
-            for (key, arg) in cs.args.iter() {
-                let Some(a) = arg.node.as_ref() else { continue };
-                if arg.stage == ArgStage::Placeholder
-                    || !called.includes(key, a.typ(), &ctx.env)
-                {
-                    continue;
-                }
-                if let NodeView::Ref(r) = a.view() {
-                    param(r.id, &mut calls);
-                }
-                if let Some(cb) = handed_def(a, ctx).filter(|cb| cb.id != g.id()) {
-                    used(cb, &|| subst_at(cb, a.typ(), &ctx.env), &mut calls, &mut uses)
-                }
+    let (known, mut full) =
+        walk_body_pair(g, g.body(), ctx, &bind_reads, &mut |n| left.call(n, None));
+    full = full.join(left.own_calls(sig));
+    let body: OnceCell<LPooled<IntSet<BindId>>> = OnceCell::new();
+    // a default counts where a call leaves its label out, the body's own
+    // calls included
+    for (i, n) in defaulted(sig).zip(defaults) {
+        let of = (!left.omits.contains(&i)).then_some(i);
+        let (_, mut facts) =
+            walk_body_pair(g, n, ctx, &bind_reads, &mut |n| left.call(n, of));
+        if left.calls.own.contains(&i) {
+            left.handed(n, of);
+            if of.is_none() {
+                facts = facts.join(handed_facts(n, ctx, &guess))
             }
         }
-        let facts = |unresolved| callee_facts(cs, None, ctx, unresolved, &mut |_| ());
-        Some((facts(&proven), facts(&guess)))
-    });
+        match of {
+            None => full = full.join(facts),
+            Some(_) if facts == LambdaFacts::PURE => (),
+            Some(_) => left.uses.add(OpenUse::Does(facts), Type::Bottom, of),
+        }
+        text_reads(n, &mut |id| {
+            let body = body.get_or_init(|| {
+                let mut body: LPooled<IntSet<BindId>> = LPooled::take();
+                text_reads(g.body(), &mut |id| {
+                    body.insert(id);
+                });
+                body
+            });
+            if !body.contains(&id) {
+                left.uses.add(OpenUse::Reads(id), Type::Bottom, of)
+            }
+        })
+    }
     drop(bind_reads);
-    if !uses.0.is_empty() {
+    let Left { calls, mut uses, beside, .. } = left;
+    if beside {
+        uses.facts = Some(known.join(full));
+        full = full.join(LambdaFacts::ASYNC)
+    }
+    if beside || !uses.uses.is_empty() {
         ctx.open_uses.lock().insert(g.id(), uses);
     }
     if let Some(d) = lambda_def(ctx, g.id()) {
@@ -557,15 +848,15 @@ pub(crate) fn def_body_facts(
     (known.join(full), calls)
 }
 
-/// One body's proven and conservative facts, nested lambda bodies
-/// excluded, a node's from `of` where it gives them.
-fn walk_body_pair(
+/// The proven and conservative facts of `body`, `g`'s or a default's, nested
+/// lambda bodies excluded, a node's from `of` where it gives them.
+fn walk_body_pair<'a>(
     g: &GXLambda,
+    body: &'a Node,
     ctx: &CompileCtx,
     bind_reads: &TrackedMap<BindId, BindReads>,
-    of: &mut dyn FnMut(&Node) -> Option<(LambdaFacts, LambdaFacts)>,
+    of: &mut dyn FnMut(&'a Node) -> Option<(LambdaFacts, LambdaFacts)>,
 ) -> (LambdaFacts, LambdaFacts) {
-    let body = g.body();
     let local: OnceCell<LPooled<IntSet<BindId>>> = OnceCell::new();
     let is_local = |id: BindId| {
         local
@@ -895,8 +1186,6 @@ fn method_facts(
     let self_pos = m
         .self_index
         .map(|idx| m.typ.args[..idx].iter().filter(|a| a.is_positional()).count());
-    // the call's own judgement covers what the method types as a function
-    let is_cb = |a: &FnArgType| is_callback_formal(&m.typ, &a.typ, &ctx.env);
     let of_member =
         |member: &Type, recv_whole: &Type, seen: &mut Reached| -> LambdaFacts {
             let Ok(Some(im)) = ctx.env.find_impl(def.id, member) else {
@@ -916,30 +1205,17 @@ fn method_facts(
                         Some(false) => return LambdaFacts::PURE,
                         None => return floor,
                     }
-                    let uncovered = match md.is_collection() {
-                        true => !m.typ.args.iter().any(is_cb),
-                        false => md
-                            .param_calls
-                            .lock()
-                            .own
-                            .iter()
-                            .any(|i| !m.typ.args.get(*i as usize).is_some_and(is_cb)),
-                    };
-                    let own = match uncovered {
-                        true => LambdaFacts::ASYNC,
-                        false => LambdaFacts::PURE,
-                    };
-                    let mut self_map: LPooled<AHashMap<usize, Type>> = LPooled::take();
+                    let mut at = Used::default();
                     if let Some(pos) = self_pos
                         && let Some(formal) =
                             formal_type_of_key(md.sig(), &ArgKey::Positional(pos))
                     {
-                        match_scheme_args(formal, recv_whole, &ctx.env, &mut self_map);
+                        match_scheme_args(formal, recv_whole, &ctx.env, &mut at.vars);
                     }
-                    def_facts(md)
-                        .join(own)
+                    own_facts(md, ctx)
+                        .join(held_facts(md, m, &ctx.env))
                         .join(captured_param_facts(md, ctx, unresolved))
-                        .join(open_facts(md, &self_map, ctx, unresolved, seen))
+                        .join(open_facts(md, &at, ctx, unresolved, seen))
                 }
                 None => floor,
             }
@@ -973,23 +1249,79 @@ fn method_facts(
     }
 }
 
-/// The facts of what `d` does at types its check left open, its signature's
-/// variables standing for what `subst` maps them to.
+/// The facts of the functions `d`, a body of method `m`, takes out of
+/// parameters `m` does not type as functions: no call of `m` judges them.
+fn held_facts(d: &LambdaDef, m: &TraitMethodDef, env: &Env) -> LambdaFacts {
+    let is_cb = |a: &FnArgType| is_callback_formal(&m.typ, &a.typ, env);
+    let held = match d.is_collection() {
+        true => !m.typ.args.iter().any(is_cb),
+        false => {
+            let own = &d.param_calls.lock().own;
+            own.iter().any(|i| !m.typ.args.get(*i as usize).is_some_and(is_cb))
+        }
+    };
+    match held {
+        true => LambdaFacts::ASYNC,
+        false => LambdaFacts::PURE,
+    }
+}
+
+/// The facts of `d` apart from its [`OpenUses`].
+fn own_facts(d: &LambdaDef, ctx: &CompileCtx) -> LambdaFacts {
+    let open = ctx.open_uses.lock().get(&d.id).and_then(|u| u.facts);
+    open.unwrap_or_else(|| def_facts(d))
+}
+
+/// Whether `d`, handed on, calls a function its caller would hand it.
+fn calls_handed(d: &LambdaDef) -> bool {
+    d.is_collection() || !d.param_calls.lock().own.is_empty()
+}
+
+/// The facts of what `d` does at types its check left open, used as `at`.
 fn open_facts(
     d: &LambdaDef,
-    subst: &AHashMap<usize, Type>,
+    at: &Used,
     ctx: &CompileCtx,
     unresolved: &Unresolved,
     seen: &mut Reached,
 ) -> LambdaFacts {
     let uses = match ctx.open_uses.lock().get(&d.id) {
-        Some(u) if !u.0.is_empty() => u.clone(),
-        _ => return LambdaFacts::PURE,
+        Some(u) => u.clone(),
+        None => return LambdaFacts::PURE,
     };
-    uses.0.iter().fold(LambdaFacts::PURE, |acc, (u, typ)| {
-        let typ = replace_scheme_slots(typ, subst);
-        acc.join(match u {
-            OpenUse::Method(tm) => method_facts(*tm, &typ, ctx, unresolved, seen),
+    at.of(&uses).fold(LambdaFacts::PURE, |acc, (does, typ)| {
+        acc.join(match does {
+            OpenUse::Does(facts) => facts,
+            OpenUse::Reads(id) if ctx.var_written(id) => LambdaFacts::READS_WRITTEN,
+            OpenUse::Reads(_) | OpenUse::Omits(..) => LambdaFacts::PURE,
+            OpenUse::Calls(id) | OpenUse::Hands(id) if ctx.var_written(id) => {
+                LambdaFacts::ASYNC
+            }
+            OpenUse::Calls(id) | OpenUse::Hands(id) => match bound_def(id, ctx) {
+                None => match ctx.builtin_binding(id) {
+                    Some(b) => ctx.builtin_effect(b.name.as_str()).facts(),
+                    None => LambdaFacts::ASYNC,
+                },
+                Some(d) => {
+                    let hands = matches!(does, OpenUse::Hands(_));
+                    let calls_own = hands && calls_handed(d);
+                    own_facts(d, ctx)
+                        .join(captured_param_facts(d, ctx, unresolved))
+                        .join(open_facts(
+                            d,
+                            &Used::at(d, &typ, &ctx.env),
+                            ctx,
+                            unresolved,
+                            seen,
+                        ))
+                        .join(if calls_own {
+                            LambdaFacts::ASYNC
+                        } else {
+                            LambdaFacts::PURE
+                        })
+                }
+            },
+            OpenUse::Method(tm) => method_facts(tm, &typ, ctx, unresolved, seen),
             OpenUse::Compared if typ.compares_refs(&ctx.env) => {
                 LambdaFacts::READS_WRITTEN
             }
@@ -1001,7 +1333,35 @@ fn open_facts(
 /// A definition's facts, its trait calls judged as its check left them.
 pub(crate) fn settled_facts(d: &LambdaDef, ctx: &CompileCtx) -> LambdaFacts {
     let seen = &mut Reached::default();
-    def_facts(d).join(open_facts(d, &AHashMap::default(), ctx, &Unresolved::ASYNC, seen))
+    own_facts(d, ctx).join(open_facts(d, &Used::default(), ctx, &Unresolved::ASYNC, seen))
+}
+
+/// [`settled_facts`] of `d` as a body of method `m`.
+pub(crate) fn method_def_facts(
+    d: &LambdaDef,
+    m: &TraitMethodDef,
+    ctx: &CompileCtx,
+) -> LambdaFacts {
+    settled_facts(d, ctx).join(held_facts(d, m, &ctx.env))
+}
+
+/// The bindings read by the defaults that calls within `d`, used as `at`, take.
+fn default_reads(d: &LambdaDef, at: &Used, ctx: &CompileCtx, out: &mut Vec<BindId>) {
+    let Some(open) = ctx.open_uses.lock().get(&d.id).cloned() else { return };
+    for (does, typ) in at.of(&open) {
+        match does {
+            OpenUse::Reads(id) => out.push(id),
+            OpenUse::Calls(id) | OpenUse::Hands(id) => {
+                if let Some(d) = bound_def(id, ctx) {
+                    default_reads(d, &Used::at(d, &typ, &ctx.env), ctx, out)
+                }
+            }
+            OpenUse::Method(_)
+            | OpenUse::Compared
+            | OpenUse::Does(_)
+            | OpenUse::Omits(..) => (),
+        }
+    }
 }
 
 /// How the statements of a checked input initialize its bindings.
@@ -1028,7 +1388,22 @@ impl<'a> Initializers<'a> {
         };
         let mut seen: LPooled<IntSet<BindId>> = LPooled::take();
         let mut stack: LPooled<Vec<BindId>> = LPooled::take();
-        d.captured_ids(&mut |id| stack.push(id));
+        // what only a default reads is among the uses of the calls that take it
+        let read_by = |d: &LambdaDef, stack: &mut Vec<BindId>| {
+            let open = ctx.open_uses.lock().get(&d.id).cloned().unwrap_or_default();
+            let of_default = |id: BindId| {
+                let reads =
+                    |u: &OpenUseAt| u.default.is_some() && u.does == OpenUse::Reads(id);
+                open.uses.iter().any(reads)
+            };
+            d.captured_ids(&mut |id| {
+                if !of_default(id) {
+                    stack.push(id)
+                }
+            });
+            default_reads(d, &Used::default(), ctx, stack);
+        };
+        read_by(d, &mut stack);
         while let Some(id) = stack.pop() {
             if !seen.insert(id) {
                 continue;
@@ -1037,7 +1412,7 @@ impl<'a> Initializers<'a> {
                 return true;
             }
             if let Some(d) = bound_def(id, ctx) {
-                d.captured_ids(&mut |id| stack.push(id));
+                read_by(d, &mut stack);
                 continue;
             }
             let (inits, exports) = self.index.get_or_init(|| {
@@ -1083,7 +1458,7 @@ impl<'a> Initializers<'a> {
 /// parameters around it that its body calls, and those of its trait calls.
 fn used_def_facts(
     d: &LambdaDef,
-    subst: impl FnOnce() -> Subst,
+    at: impl FnOnce() -> Used,
     ctx: &CompileCtx,
     unresolved: &Unresolved,
 ) -> LambdaFacts {
@@ -1091,11 +1466,36 @@ fn used_def_facts(
     if unresolved.proven_only {
         return def_known_facts(d).join(captured);
     }
-    let facts = def_facts(d).join(captured);
+    let facts = own_facts(d, ctx).join(captured);
     if unresolved.defers_open {
         return facts;
     }
-    facts.join(open_facts(d, &subst(), ctx, unresolved, &mut Reached::default()))
+    facts.join(open_facts(d, &at(), ctx, unresolved, &mut Reached::default()))
+}
+
+/// The facts of `d` handed on at type `at` to be called.
+fn callback_def_facts(
+    d: &LambdaDef,
+    at: &Type,
+    ctx: &CompileCtx,
+    unresolved: &Unresolved,
+) -> LambdaFacts {
+    let facts = used_def_facts(d, || Used::at(d, at, &ctx.env), ctx, unresolved);
+    match calls_handed(d) && !unresolved.proven_only {
+        true => facts.join(LambdaFacts::ASYNC),
+        false => facts,
+    }
+}
+
+/// The facts of `n` handed on to be called, by the definition it is, else
+/// `unresolved`'s.
+fn handed_facts(n: &Node, ctx: &CompileCtx, unresolved: &Unresolved) -> LambdaFacts {
+    match n.view() {
+        NodeView::Ref(r) if (unresolved.params)(r.id) => LambdaFacts::PURE,
+        _ => handed_def(n, ctx).map_or(unresolved.facts, |d| {
+            callback_def_facts(d, n.typ(), ctx, unresolved)
+        }),
+    }
 }
 
 /// The facts of the functions a builtin, collection, or higher-order call is
@@ -1107,20 +1507,6 @@ fn callback_facts(
     ctx: &CompileCtx,
     unresolved: &Unresolved,
 ) -> LambdaFacts {
-    let of_def = |d: &LambdaDef, at: &Type| -> LambdaFacts {
-        let facts = used_def_facts(d, || subst_at(d, at, &ctx.env), ctx, unresolved);
-        let calls_own = d.is_collection() || !d.param_calls.lock().own.is_empty();
-        match calls_own && !unresolved.proven_only {
-            true => facts.join(LambdaFacts::ASYNC),
-            false => facts,
-        }
-    };
-    let function = |n: &Node| -> LambdaFacts {
-        match n.view() {
-            NodeView::Ref(r) if (unresolved.params)(r.id) => LambdaFacts::PURE,
-            _ => handed_def(n, ctx).map_or(unresolved.facts, |d| of_def(d, n.typ())),
-        }
-    };
     // a default's own trait calls are among its definition's
     let omitted = |key: &ArgKey| -> LambdaFacts {
         let ArgKey::Named(name) = key else { return LambdaFacts::PURE };
@@ -1150,7 +1536,7 @@ fn callback_facts(
             return unresolved.facts;
         }
         if let Some(def) = bound_def(bind.id, ctx) {
-            return of_def(def, &bind.typ);
+            return callback_def_facts(def, &bind.typ, ctx, unresolved);
         }
         if let Some(info) = ctx.builtin_binding(bind.id) {
             return ctx.builtin_effect(info.name.as_str()).facts();
@@ -1168,7 +1554,7 @@ fn callback_facts(
         match (a.stage, a.node.as_ref()) {
             (ArgStage::Placeholder, _) if unresolved.proven_only => acc,
             (ArgStage::Placeholder, _) => acc.join(omitted(key)),
-            (_, Some(n)) => acc.join(function(n)),
+            (_, Some(n)) => acc.join(handed_facts(n, ctx, unresolved)),
             (_, None) => acc,
         }
     })
@@ -1191,7 +1577,7 @@ fn callee_own_facts(
 ) -> LambdaFacts {
     let of_def = |lid: LambdaId| -> LambdaFacts {
         lambda_def(ctx, lid).map_or(unresolved.facts, |d| {
-            used_def_facts(d, || subst_called(d, cs, &ctx.env), ctx, unresolved)
+            used_def_facts(d, || Used::called(d, cs, &ctx.env), ctx, unresolved)
         })
     };
     let mut instance = |iid: LambdaInstanceId, lid: LambdaId| match graph {

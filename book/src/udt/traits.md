@@ -62,8 +62,10 @@ so the lines it prints say how often it ran, not how often it was
 needed. `#[sync]` holds a body to the same cycle only.
 
 The check must be able to tell what a body calls. A function held in a
-structure or returned by a call counts as one that may do anything, so call
-functions by name, or pass them as arguments. A trait's method called on a
+structure (the value the method is called on included) or returned by a call
+counts as one that may do anything, so call functions by name, or pass them as
+arguments. A labeled argument's default counts only where a call leaves the
+label out. A trait's method called on a
 type variable (`Show::show(x)` where `x: 'a`) may be any implementation's, so
 that trait must require `#[pure]` of the method too.
 

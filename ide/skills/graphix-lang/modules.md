@@ -306,8 +306,9 @@ no "trait methods do not support defaulted labels" trait T { val cb: fn(?#d: 'z,
 A trait method's `#[pure]` or `#[sync]` holds for every implementation, even
 an uncalled one, and `Eq`, `Ord`, `Display` and `Cast` require `#[pure]`. The
 check judges each body; a dynamic module's fail to load. A function held in a
-structure or returned by a call may do anything, so call one by name or pass
-it as an argument. A method called on a type variable is pure only where its
+structure (`self` included) or returned by a call may do anything, so call one
+by name or pass it as an argument. A label's default counts only where a call
+leaves the label out. A method called on a type variable is pure only where its
 trait requires it. Callback parameters retain caller-dependent effects, as in
 ordinary definitions, which a build judges.
 
@@ -319,6 +320,9 @@ no "requires #[pure]" trait Show { val show: fn(self) -> string }; type W<'a> = 
 ok trait Show { #[pure] val show: fn(self) -> string }; type W<'a> = Abstract<'a>; impl<'a: Show> Display for W<'a> { let fmt = |w| Show::show(w.0) }; 0
 no "requires #[pure]" let app = |{f}, x| f(x); type W = Abstract<i64>; impl Display for W { let fmt = |w| "[app({f: |v| v + 1}, w.0)]" }; "[W(1)]"
 ok let app = |f, x| f(x); type W = Abstract<i64>; impl Display for W { let fmt = |w| "[app(|v| v + 1, w.0)]" }; "[W(1)]"
+no "requires #[pure]" type W = Abstract<fn(x: i64) -> i64>; impl Display for W { let fmt = |W(f)| "[f(1)]" }; "[W(|x| x)]"
+no "requires #[pure]" let c = |#n = count(1), x| x + n; type W = Abstract<i64>; impl Display for W { let fmt = |w| "[c(w.0)]" }; "[W(1)]"
+ok let c = |#n = count(1), x| x + n; type W = Abstract<i64>; impl Display for W { let fmt = |w| "[c(#n: 1, w.0)]" }; "[W(1)]"
 ```
 
 ## A `val`

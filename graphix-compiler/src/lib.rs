@@ -48,8 +48,8 @@ pub use cranelift_codegen;
 pub use cranelift_frontend;
 pub use ctx::{CompileCtx, DefAssertionId, DefAssertionKind, ExecCtx, ExecState};
 pub(crate) use ctx::{
-    DefAssertion, DefAssertions, FnArgIdentity, OpenUse, OpenUses, ResolvingLambda,
-    ResolvingMatch,
+    DefAssertion, DefAssertions, FnArgIdentity, OpenUse, OpenUseAt, OpenUses,
+    ResolvingLambda, ResolvingMatch,
 };
 pub use effects::Effect;
 pub use enumflags2::BitFlags;

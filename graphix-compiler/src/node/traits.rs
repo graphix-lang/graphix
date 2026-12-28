@@ -266,8 +266,7 @@ fn check_required_lambda(
 pub(crate) struct Requirement {
     bind: BindId,
     trait_name: ArcStr,
-    method: ArcStr,
-    requires: Arc<[ArcStr]>,
+    method: TraitMethodDef,
     at: Expr,
 }
 
@@ -283,8 +282,7 @@ impl Requirement {
             ctx.pending_names.push(crate::Pending::Method(Self {
                 bind,
                 trait_name: of.name.clone(),
-                method: m.name.clone(),
-                requires: m.requires.clone(),
+                method: m.clone(),
                 at: at.clone(),
             }))
         }
@@ -295,7 +293,8 @@ impl Requirement {
         ctx: &mut CompileCtx,
         inits: &analysis::Initializers,
     ) -> Result<()> {
-        let Self { bind, trait_name, method, requires, at } = self;
+        let Self { bind, trait_name, method: m, at } = self;
+        let (method, requires) = (&m.name, &m.requires);
         let def = ctx.bind_to_lambda.get(bind).cloned();
         let Some(def) = def.as_ref().and_then(|v| v.downcast_ref::<LambdaDef>()) else {
             bailat!(at, "method {method} of trait {trait_name} has no checked definition")
@@ -308,7 +307,7 @@ impl Requirement {
         // an implementation private to a dynamic module's load is found
         // only in the view of its body
         ctx.with_restored(def.env.clone(), |ctx| {
-            let mut facts = analysis::settled_facts(def, ctx);
+            let mut facts = analysis::method_def_facts(def, m, ctx);
             if inits.captures_varying(def, ctx) {
                 facts = facts.join(LambdaFacts::READS_WRITTEN)
             }

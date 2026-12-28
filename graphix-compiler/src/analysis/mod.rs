@@ -15,7 +15,7 @@ mod seq_plan;
 mod tail_loops;
 
 pub(crate) use effects::{
-    Initializers, arm_sleeps_on_deselect, def_body_facts, settled_facts,
+    Initializers, arm_sleeps_on_deselect, def_body_facts, method_def_facts, settled_facts,
 };
 pub(crate) use fork::{check_parallel, independent, plan_block, two_work};
 pub(crate) use region::{RegionFacts, Sites, region_facts};

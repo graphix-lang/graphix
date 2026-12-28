@@ -4,6 +4,7 @@ use crate::{
     BuiltinBindInfo, CFlag, Control, Effect, Event, LambdaId, LambdaInstanceId, LibState,
     Native, Node, NodeView, Notify, ParMode, Pending, PendingImport, PruneMode, Refs,
     StaticCallees, TagValue, View, WriteTarget, abstract_value, analysis, arg, branch,
+    effects::LambdaFacts,
     env::{Env, ImplDef, Lexical, TraitDef, TraitMethodRef},
     expr::{Expr, ExprId, ModPath},
     fusion, image,
@@ -104,37 +105,66 @@ pub(crate) enum OpenUse {
     Method(TraitMethodRef),
     /// An equality, which reads what the references it meets name.
     Compared,
+    /// What evaluating a default does, at any type.
+    Does(LambdaFacts),
+    /// A binding a default reads and the body does not.
+    Reads(BindId),
+    /// A call that leaves a parameter of an enclosing definition, by
+    /// position, to its default.
+    Omits(LambdaId, u32),
+    /// A call, at its type, of a function of a module checked beside this one.
+    Calls(BindId),
+    /// Such a function handed on to be called.
+    Hands(BindId),
 }
 
-/// Each [`OpenUse`] of a definition with its type, judged where the
-/// definition is used.
+/// An [`OpenUse`] of a definition and its type. One of a labeled default,
+/// by its parameter's position, counts where a call leaves the label out.
+#[derive(Debug, Clone, netidx_derive::Pack)]
+pub(crate) struct OpenUseAt {
+    pub(crate) does: OpenUse,
+    pub(crate) typ: Type,
+    pub(crate) default: Option<u32>,
+}
+
+impl OpenUseAt {
+    /// A cell the check has not decided is only itself.
+    fn same(&self, other: &Self) -> bool {
+        self.does == other.does
+            && self.default == other.default
+            && crate::typ::strictly_identical(&self.typ, &other.typ)
+    }
+}
+
+/// Each [`OpenUse`] of a definition, judged where the definition is used.
 #[derive(Debug, Clone, Default, netidx_derive::Pack)]
-pub(crate) struct OpenUses(pub(crate) SmallVec<[(OpenUse, Type); 2]>);
+pub(crate) struct OpenUses {
+    pub(crate) uses: SmallVec<[OpenUseAt; 2]>,
+    /// The definition's own facts, where [`LambdaDef::facts`] holds a function
+    /// of a module checked beside it async.
+    pub(crate) facts: Option<LambdaFacts>,
+}
 
 impl graphix_types::tracked::SameValue for OpenUses {
     fn same_value(&self, other: &Self) -> bool {
-        self.0.len() == other.0.len()
-            && self.0.iter().zip(other.0.iter()).all(|(a, b)| Self::same(a, b))
+        self.facts == other.facts
+            && self.uses.len() == other.uses.len()
+            && self.uses.iter().zip(other.uses.iter()).all(|(a, b)| a.same(b))
     }
 }
 
 impl OpenUses {
-    /// A cell the check has not decided is only itself.
-    fn same((u0, t0): &(OpenUse, Type), (u1, t1): &(OpenUse, Type)) -> bool {
-        u0 == u1 && crate::typ::strictly_identical(t0, t1)
-    }
-
-    pub(crate) fn add(&mut self, u: OpenUse, typ: Type) {
-        let u = (u, typ);
-        if !self.0.iter().any(|o| Self::same(o, &u)) {
-            self.0.push(u)
+    pub(crate) fn add(&mut self, does: OpenUse, typ: Type, default: Option<u32>) {
+        let u = OpenUseAt { does, typ, default };
+        if !self.uses.iter().any(|o| o.same(&u)) {
+            self.uses.push(u)
         }
     }
 
     pub(crate) fn union(&self, other: &Self) -> Self {
         let mut out = self.clone();
-        for (u, typ) in other.0.iter() {
-            out.add(*u, typ.clone())
+        for u in other.uses.iter() {
+            out.add(u.does, u.typ.clone(), u.default)
         }
         out
     }
@@ -145,14 +175,14 @@ impl OpenUses {
         mut f: impl FnMut(&Type) -> Option<Type>,
     ) -> Option<Self> {
         let mut changed = false;
-        let uses = self.0.iter().map(|(u, typ)| match f(typ) {
+        let uses = self.uses.iter().map(|u| match f(&u.typ) {
             Some(typ) => {
                 changed = true;
-                (*u, typ)
+                OpenUseAt { typ, ..*u }
             }
-            None => (*u, typ.clone()),
+            None => u.clone(),
         });
-        let uses = Self(uses.collect());
+        let uses = Self { uses: uses.collect(), facts: self.facts };
         changed.then_some(uses)
     }
 }
@@ -657,9 +687,8 @@ pub struct CompileCtx {
     /// across compile batches and dynamic closures. `delete_binding` removes
     /// deleted ids.
     pub(crate) bind_reads: Mutex<TrackedMap<BindId, analysis::BindReads>>,
-    /// Trait method calls left unresolved by `def_body_facts`, by definition,
-    /// so `callback_facts` and uncalled `assertion_failure` resolve them once
-    /// impls are registered instead of treating them as `PURE`.
+    /// What each definition does at types its check left open, judged where
+    /// the definition is used, once its implementations stand.
     pub(crate) open_uses: Mutex<TrackedMap<LambdaId, OpenUses>>,
     /// Per block being compiled that declares types, innermost last: its
     /// scope and the names its type definitions declare
