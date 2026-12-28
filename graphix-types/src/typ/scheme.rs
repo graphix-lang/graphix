@@ -1279,31 +1279,45 @@ fn locals_and_external(t: &Type, out: &mut Vec<u32>) -> bool {
     ext
 }
 
-/// Precompute `frozen_value` for each slot of a `SchemeGraph` (the exact same
-/// fixed-point decision as `Solving::copy_frozen`, computed once at seal/specialize
-/// time instead of on every instantiation).
-fn compute_frozen(slots: &mut [SchemeSlot], left: &mut Vec<SchemeLeft>) {
+/// The slots of a graph that nothing outside it gives a value, and the
+/// flows joining them.
+struct ClosedSlots {
+    in_set: LPooled<Vec<bool>>,
+    adj: LPooled<Vec<SmallVec<[u32; 4]>>>,
+}
+
+/// Whether a select reading a slot opens it. An instance routes the value
+/// again, so a copy must not take it as made; the select itself gives the
+/// slot no value, only the names it has yet to bind.
+#[derive(Clone, Copy, PartialEq)]
+enum SelectReads {
+    Open,
+    Closed,
+}
+
+fn closed_slots(
+    slots: &[SchemeSlot],
+    left: &[SchemeLeft],
+    selects: SelectReads,
+) -> Option<ClosedSlots> {
     let n = slots.len();
-    if n == 0 {
-        return;
-    }
-    for s in slots.iter_mut() {
-        s.frozen_value = None;
-    }
     if !slots.iter().any(|s| s.from_solver) {
-        return;
+        return None;
     }
-    let closed_proj = |u: &SchemeUse, met: bool| {
-        met && matches!(
-            u,
-            SchemeUse::Field { write: false, .. }
-                | SchemeUse::Index { write: false, .. }
-                | SchemeUse::Element { .. }
-        )
+    let closed_use = |u: &SchemeUse, met: bool| match u {
+        SchemeUse::Field { write: false, .. }
+        | SchemeUse::Index { write: false, .. }
+        | SchemeUse::Element { .. } => met,
+        SchemeUse::Routed(_) => selects == SelectReads::Closed,
+        _ => false,
     };
     let mut barred: LPooled<Vec<bool>> = LPooled::take();
     barred.resize(n, false);
     let mut tmp: LPooled<Vec<u32>> = LPooled::take();
+    // names a waiting select has given nothing: unknown, and taking nothing
+    // back to what they are read from
+    let mut unbound: LPooled<Vec<bool>> = LPooled::take();
+    unbound.resize(n, false);
     for (i, slot) in slots.iter().enumerate() {
         if slot.root_negative {
             barred[i] = true;
@@ -1325,7 +1339,7 @@ fn compute_frozen(slots: &mut [SchemeSlot], left: &mut Vec<SchemeLeft>) {
             }
         }
         for (u, met, _) in slot.uses.iter() {
-            if closed_proj(u, *met) {
+            if closed_use(u, *met) {
                 continue;
             }
             tmp.clear();
@@ -1347,6 +1361,21 @@ fn compute_frozen(slots: &mut [SchemeSlot], left: &mut Vec<SchemeLeft>) {
         for &li in slot.left.iter() {
             let l = &left[li as usize];
             if matches!(l, SchemeLeft::Single(_)) {
+                continue;
+            }
+            if selects == SelectReads::Closed
+                && let SchemeLeft::Waiting(of, _) = l
+            {
+                tmp.clear();
+                of.for_each_type_and_var(&mut *tmp, &mut |_, _| (), &mut |tmp, b| {
+                    if let SchemeBind::Local(k) = b {
+                        tmp.push(*k);
+                    }
+                });
+                for k in tmp.drain(..) {
+                    barred[k as usize] = true;
+                    unbound[k as usize] = true;
+                }
                 continue;
             }
             if let SchemeLeft::Asked(t, preds, _) = l
@@ -1384,7 +1413,7 @@ fn compute_frozen(slots: &mut [SchemeSlot], left: &mut Vec<SchemeLeft>) {
         let open = !slot.from_solver
             || (!slot.name.starts_with('_') && !slot.copied)
             || barred[i]
-            || slot.uses.iter().any(|(u, met, _)| !closed_proj(u, *met))
+            || slot.uses.iter().any(|(u, met, _)| !closed_use(u, *met))
             || slot.made
             || slot.demanded
             || (reads_type && slot.lower.is_empty());
@@ -1394,8 +1423,16 @@ fn compute_frozen(slots: &mut [SchemeSlot], left: &mut Vec<SchemeLeft>) {
         }
     }
     if !any_in {
-        return;
+        return None;
     }
+    // CR claude for claude: [bug/low] A dead arm is still accepted where its scrutinee
+    // only shares a flow with a slot a caller can widen. The eviction below is
+    // undirected, as a copy needs, so in `let mut t = st; (&mut t, st, select st { `Menu
+    // => 1, `Edti => 2, _ => 3 })` `st` is open though only `t` is written. For
+    // `SelectReads::Closed` evict from a source to its sink only (`from`, `feeders`, an
+    // upper edge). A name a waiting select has yet to bind is open too, so a select
+    // nested on it keeps its dead arms. probe:
+    // design/review-2026-12-26/repro/fix27-g-dead-arm-state-shared.gx (fix27-g-04)
     let mut adj: LPooled<Vec<SmallVec<[u32; 4]>>> = LPooled::take();
     adj.resize_with(n, SmallVec::new);
     let mut evict: LPooled<Vec<u32>> = LPooled::take();
@@ -1406,7 +1443,8 @@ fn compute_frozen(slots: &mut [SchemeSlot], left: &mut Vec<SchemeLeft>) {
         for t in slot.lower.iter().chain(slot.bounds.iter()) {
             ext |= locals_and_external(t, &mut tmp);
         }
-        for b in slot.feeders.iter().chain(slot.from.iter()) {
+        let sources = slot.feeders.iter().chain(slot.from.iter());
+        for b in sources.filter(|_| !unbound[i]) {
             match b {
                 SchemeBind::Local(k) => tmp.push(*k),
                 SchemeBind::External(t) => ext |= locals_and_external(t, &mut tmp),
@@ -1450,126 +1488,140 @@ fn compute_frozen(slots: &mut [SchemeSlot], left: &mut Vec<SchemeLeft>) {
             }
         }
     }
-    if !in_set.iter().any(|&b| b) {
-        return;
+    in_set.iter().any(|&b| b).then_some(ClosedSlots { in_set, adj })
+}
+
+fn replace_locals_frozen(
+    t: &Type,
+    slots: &[SchemeSlot],
+    in_set: &[bool],
+    memo: &mut [Option<Option<Type>>],
+    settled: &mut bool,
+) -> Option<Type> {
+    if t.is_tvar_free() {
+        return None;
     }
-    fn replace_locals_frozen(
-        t: &Type,
-        slots: &[SchemeSlot],
-        in_set: &[bool],
-        memo: &mut [Option<Option<Type>>],
-        settled: &mut bool,
-    ) -> Option<Type> {
-        if t.is_tvar_free() {
-            return None;
-        }
-        ensure_sufficient(|| match t {
-            Type::Local(k) if *k & RIGID_LOCAL_BIT == 0 => {
-                match frozen_slot(*k as usize, slots, in_set, memo) {
-                    Some(v) => Some(v),
-                    None => {
-                        *settled = false;
-                        None
-                    }
-                }
-            }
-            Type::Local(_) => {
-                *settled = false;
-                None
-            }
-            Type::TVar(tv) => match tv.binding() {
-                Some(b) => Some(
-                    replace_locals_frozen(&b, slots, in_set, memo, settled).unwrap_or(b),
-                ),
+    ensure_sufficient(|| match t {
+        Type::Local(k) if *k & RIGID_LOCAL_BIT == 0 => {
+            match frozen_slot(*k as usize, slots, in_set, memo) {
+                Some(v) => Some(v),
                 None => {
                     *settled = false;
                     None
                 }
-            },
-            Type::Rigid(_) | Type::Scheme(_) => {
+            }
+        }
+        Type::Local(_) => {
+            *settled = false;
+            None
+        }
+        Type::TVar(tv) => match tv.binding() {
+            Some(b) => {
+                Some(replace_locals_frozen(&b, slots, in_set, memo, settled).unwrap_or(b))
+            }
+            None => {
                 *settled = false;
                 None
             }
-            t => t.cow_children(&mut |c| {
-                replace_locals_frozen(c, slots, in_set, memo, settled)
-            }),
-        })
-    }
-    fn frozen_slot(
-        idx: usize,
-        slots: &[SchemeSlot],
-        in_set: &[bool],
-        memo: &mut [Option<Option<Type>>],
-    ) -> Option<Type> {
-        ensure_sufficient(|| {
-            if !in_set[idx] {
-                return None;
-            }
-            if let Some(cached) = &memo[idx] {
-                return cached.clone();
-            }
-            memo[idx] = Some(None);
-            let mut parts: SmallVec<[Type; 2]> = SmallVec::new();
-            let mut settled = true;
-            let mut straight: SmallVec<[usize; 4]> = SmallVec::from_iter([idx]);
-            let mut seen: SmallVec<[usize; 8]> = SmallVec::from_iter([idx]);
-            // CR claude for claude: [perf/medium] This walk visits every slot reachable
-            // through straight lower edges for each slot, and never reads `memo` for a
-            // slot it reaches, so a chain of N cells is walked N times. `seen.contains`
-            // is a linear scan and `union_of` over the gathered parts is quadratic too
-            // (`Kept::merge_with` scans merged-away members), so the check is cubic in
-            // a chain of unannotated lets inside a function: 0.25 s at 200 lets, 1.7 s
-            // at 400, 23.5 s at 1000 (debug binary). A `seq` in a function that writes
-            // a `let mut v = 0` takes 1 s at 100 step pairs and 7.6 s at 200. Declaring
-            // the return type or the `let mut`'s type makes both linear, and so is the
-            // same code at top level. Take a finished slot's memoized value as one part
-            // instead of descending, with an in-progress state told apart from a
-            // finished None so cycles are still walked, and mark seen slots by index.
-            // probe: design/review-2026-12-26/repro/x-perf-compile-frozen-slot-cubic.py
-            // Also reported as (f-gate-03) with f-gate-scheme-seal-cubic.py,
-            // (x-stack-02) with x-stack-frozen-cubic.sh. (x-perf-compile-02)
-            while let Some(w) = straight.pop() {
-                let slot = &slots[w];
-                for l in slot.lower.iter() {
-                    let s = bounds::shallow(l);
-                    if matches!(s, Type::Bottom) {
-                        continue;
-                    }
-                    if let Type::Local(u) = s
-                        && u & RIGID_LOCAL_BIT == 0
-                        && in_set[u as usize]
-                    {
-                        if !seen.contains(&(u as usize)) {
-                            seen.push(u as usize);
-                            straight.push(u as usize);
-                        }
-                        continue;
-                    }
-                    let l = replace_locals_frozen(l, slots, in_set, memo, &mut settled)
-                        .unwrap_or_else(|| l.clone());
-                    parts.push(bounds::deep(&l));
+        },
+        Type::Rigid(_) | Type::Scheme(_) => {
+            *settled = false;
+            None
+        }
+        t => t.cow_children(&mut |c| {
+            replace_locals_frozen(c, slots, in_set, memo, settled)
+        }),
+    })
+}
+fn frozen_slot(
+    idx: usize,
+    slots: &[SchemeSlot],
+    in_set: &[bool],
+    memo: &mut [Option<Option<Type>>],
+) -> Option<Type> {
+    ensure_sufficient(|| {
+        if !in_set[idx] {
+            return None;
+        }
+        if let Some(cached) = &memo[idx] {
+            return cached.clone();
+        }
+        memo[idx] = Some(None);
+        let mut parts: SmallVec<[Type; 2]> = SmallVec::new();
+        let mut settled = true;
+        let mut straight: SmallVec<[usize; 4]> = SmallVec::from_iter([idx]);
+        let mut seen: SmallVec<[usize; 8]> = SmallVec::from_iter([idx]);
+        // CR claude for claude: [perf/medium] This walk visits every slot reachable
+        // through straight lower edges for each slot, and never reads `memo` for a
+        // slot it reaches, so a chain of N cells is walked N times. `seen.contains`
+        // is a linear scan and `union_of` over the gathered parts is quadratic too
+        // (`Kept::merge_with` scans merged-away members), so the check is cubic in
+        // a chain of unannotated lets inside a function: 0.25 s at 200 lets, 1.7 s
+        // at 400, 23.5 s at 1000 (debug binary). A `seq` in a function that writes
+        // a `let mut v = 0` takes 1 s at 100 step pairs and 7.6 s at 200. Declaring
+        // the return type or the `let mut`'s type makes both linear, and so is the
+        // same code at top level. Take a finished slot's memoized value as one part
+        // instead of descending, with an in-progress state told apart from a
+        // finished None so cycles are still walked, and mark seen slots by index.
+        // probe: design/review-2026-12-26/repro/x-perf-compile-frozen-slot-cubic.py
+        // Also reported as (f-gate-03) with f-gate-scheme-seal-cubic.py,
+        // (x-stack-02) with x-stack-frozen-cubic.sh. (x-perf-compile-02)
+        while let Some(w) = straight.pop() {
+            let slot = &slots[w];
+            for l in slot.lower.iter() {
+                let s = bounds::shallow(l);
+                if matches!(s, Type::Bottom) {
+                    continue;
                 }
-                for f in slot.feeders.iter() {
-                    if let SchemeBind::Local(u) = f
-                        && in_set[*u as usize]
-                    {
-                        if !seen.contains(&(*u as usize)) {
-                            seen.push(*u as usize);
-                            straight.push(*u as usize);
-                        }
-                    } else {
-                        settled = false;
+                if let Type::Local(u) = s
+                    && u & RIGID_LOCAL_BIT == 0
+                    && in_set[u as usize]
+                {
+                    if !seen.contains(&(u as usize)) {
+                        seen.push(u as usize);
+                        straight.push(u as usize);
                     }
+                    continue;
+                }
+                let l = replace_locals_frozen(l, slots, in_set, memo, &mut settled)
+                    .unwrap_or_else(|| l.clone());
+                parts.push(bounds::deep(&l));
+            }
+            for f in slot.feeders.iter() {
+                if let SchemeBind::Local(u) = f
+                    && in_set[*u as usize]
+                {
+                    if !seen.contains(&(*u as usize)) {
+                        seen.push(*u as usize);
+                        straight.push(*u as usize);
+                    }
+                } else {
+                    settled = false;
                 }
             }
-            let r = settled.then(|| match &parts[..] {
-                [] => Type::Bottom,
-                _ => bounds::union_of(parts.drain(..)),
-            });
-            memo[idx] = Some(r.clone());
-            r
-        })
+        }
+        let r = settled.then(|| match &parts[..] {
+            [] => Type::Bottom,
+            _ => bounds::union_of(parts.drain(..)),
+        });
+        memo[idx] = Some(r.clone());
+        r
+    })
+}
+
+/// Precompute `frozen_value` for each slot of a `SchemeGraph` (the exact same
+/// fixed-point decision as `Solving::copy_frozen`, computed once at seal/specialize
+/// time instead of on every instantiation).
+fn compute_frozen(slots: &mut [SchemeSlot], left: &mut Vec<SchemeLeft>) {
+    for s in slots.iter_mut() {
+        s.frozen_value = None;
     }
+    let Some(ClosedSlots { mut in_set, adj }) =
+        closed_slots(slots, left, SelectReads::Open)
+    else {
+        return;
+    };
+    let n = slots.len();
     let mut memo: LPooled<Vec<Option<Option<Type>>>> = LPooled::take();
     memo.resize(n, None);
     let mut checks: SmallVec<[(usize, Type, SmallVec<[Type; 1]>, ArcStr); 4]> =
@@ -1656,6 +1708,54 @@ fn compute_frozen(slots: &mut [SchemeSlot], left: &mut Vec<SchemeLeft>) {
                         stack.push(vu);
                     }
                 }
+            }
+        }
+    }
+}
+
+/// The variables of the schemes met that no call of theirs can widen.
+#[derive(Default)]
+pub(crate) struct ClosedVars {
+    graphs: LPooled<AHashMap<SchemeGraphId, Option<ClosedSlots>>>,
+}
+
+impl ClosedVars {
+    /// Give `opened` each of them that `t` names, at the union of what
+    /// flows into it: opened empty it would stand for anything within its
+    /// bounds.
+    pub(crate) fn hold(&mut self, t: &Type, opened: &mut AHashMap<usize, TVar>) {
+        fn refs(t: &Type, out: &mut SmallVec<[SchemeRef; 4]>, seen: &mut PinnedNodeSet) {
+            if !t.has_scheme() {
+                return;
+            }
+            ensure_sufficient(|| match t {
+                Type::Scheme(sr) => out.push(sr.clone()),
+                Type::TVar(tv) => {
+                    if seen.insert_id(tv.cell_addr())
+                        && let Some(b) = tv.binding()
+                    {
+                        refs(&b, out, seen)
+                    }
+                }
+                t if !seen.visit_part(t) => (),
+                t => t.for_each_child(&mut |c| refs(c, out, seen)),
+            })
+        }
+        let mut named: SmallVec<[SchemeRef; 4]> = SmallVec::new();
+        refs(t, &mut named, &mut PinnedNodeSet::new());
+        for sr in named {
+            let g = &sr.graph;
+            let closed = self
+                .graphs
+                .entry(g.id())
+                .or_insert_with(|| closed_slots(&g.slots, &g.left, SelectReads::Closed));
+            let Some(ClosedSlots { in_set, .. }) = closed else { continue };
+            let mut memo: LPooled<Vec<Option<Option<Type>>>> = LPooled::take();
+            memo.resize(g.slots.len(), None);
+            let value = frozen_slot(sr.slot as usize, &g.slots, in_set, &mut memo);
+            if let Some(value) = value.filter(|v| !matches!(v, Type::Bottom)) {
+                let _at = AtLevel::enter(Level::GENERIC);
+                opened.insert(sr.slot_addr(), TVar::named(sr.name.clone(), value));
             }
         }
     }

@@ -18,7 +18,12 @@ use crate::{
     env::Env,
     expr::{At, Expr, WrittenAt},
     stack::ensure_sufficient,
-    typ::{AbstractId, PinnedNodeMap, TVar, Type, setops::strictly_identical},
+    typ::{
+        AbstractId, PinnedNodeMap, TVar, Type,
+        scheme::{ClosedVars, open_schemes_raw},
+        setops::strictly_identical,
+        tvar::Level,
+    },
 };
 use ahash::AHashMap;
 use anyhow::{Result, anyhow, bail};
@@ -1783,6 +1788,7 @@ impl Solving {
         }
         // an instance's arm nothing reaches is no dead arm: another
         // instance may reach it
+        let mut closed = ClosedVars::default();
         for s in self.selects.iter().filter(|s| !s.instance) {
             let arms = &s.template.arms;
             let mut hit = s.hit.clone();
@@ -1797,7 +1803,7 @@ impl Solving {
                 if judged(s) && !t.has_unbound() {
                     continue;
                 }
-                // CR claude for claude: [bug/medium] A dead arm is accepted when the
+                // XCR claude for claude: [bug/medium] A dead arm is accepted when the
                 // function also returns the scrutinee. In `|ev| { let mut st = `Menu;
                 // st <- ev ~ `Edit; let view = select st { `Menu => 1, `Edti => 2, _ =>
                 // 3 }; (st, view) }` the arm `Edti` passes (so it does with a plain
@@ -1815,13 +1821,20 @@ impl Solving {
                 // these. probe:
                 // design/review-2026-12-26/repro/x-typecheck-bounds-dead-arm-state-returned.gx
                 // (x-typecheck-bounds-03)
+                // 2026-12-28 claude: a variable of a scheme no call can widen is opened at the
+                // union of what flows into it (ClosedVars in typ/scheme.rs: compute_frozen's
+                // closed set, selects not opening it, a waiting select's unbound names left
+                // open); a returned &mut or a function that writes it stays accepted. Without
+                // the fix lang::select::{returned_scrutinee_dead_arm_refused,
+                // returned_scrutinee_beside_a_parameter_dead_arm_refused,
+                // returned_array_literal_dead_arm_refused} fail;
+                // returned_scrutinee_a_caller_writes_is_live pins the accepted side. What is
+                // still accepted: (fix27-g-04)
                 let t = if t.has_scheme() {
-                    crate::typ::scheme::open_schemes_raw(
-                        &t,
-                        crate::typ::tvar::Level::GENERIC,
-                        false,
-                        &mut opened_schemes,
-                    )
+                    closed.hold(&t, &mut opened_schemes);
+                    let t =
+                        open_schemes_raw(&t, Level::GENERIC, false, &mut opened_schemes);
+                    deep(&t)
                 } else {
                     t
                 };

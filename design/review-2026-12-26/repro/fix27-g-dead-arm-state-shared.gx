@@ -1,0 +1,14 @@
+// A dead select arm is accepted when its returned scrutinee also flows into a
+// variable the caller can write
+// Command: graphix --no-cache --check fix27-g-dead-arm-state-shared.gx
+// Expected: refused, "pattern `Edti will never match": `st` holds `Menu or
+//   `Edit, and the caller writes `t`, a copy.
+// Observed: exit 0. Return `st` and `t` by value and the arm is refused.
+let comp = |ev| {
+  let mut st = `Menu;
+  st <- ev ~ `Edit;
+  let mut t = st;
+  let view = select st { `Menu => 1, `Edti => 2, _ => 3 };
+  (&mut t, st, view)
+};
+comp(1)

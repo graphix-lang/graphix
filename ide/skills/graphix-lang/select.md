@@ -13,6 +13,9 @@ the check refuses and what to write.
   included ("pattern `` `M `` will never match: nothing reaches it"),
   and a written value no arm takes is a missing case. Declare the let
   at the union its arms cover: ``let mut v: [`J, `M] = never()``.
+  Inside a function, returning the binding changes nothing; a caller
+  who can write it (`&mut v`, a function that writes it) reaches any
+  arm.
 - An unannotated parameter is what its arms take. With no arm that
   takes everything, a call that passes anything else is refused at the
   call ("missing match cases: nothing matches `` `K ``"); with a
@@ -156,6 +159,8 @@ the check refuses and what to write.
 ```graphix,cases
 no "pattern `M will never match: nothing reaches it" let mut v = never(); let z = select v { `J => 1, `M => 2 }; v <- `J; z
 no "pattern _ will never match" let mut v = never(); let z = select v { `J => 1, _ => 2 }; v <- `J; z
+no "pattern `M will never match" let f = |x| { let mut v = `J; v <- x ~ `K; (v, select v { `J => 1, `M => 2, _ => 3 }) }; f(1)
+ok let f = |x| { let mut v = `J; v <- x ~ `K; (&mut v, select v { `J => 1, `M => 2, _ => 3 }) }; f(1)
 no "missing match cases: nothing matches `K" let mut v = never(); let z = select v { `J => 1, `M => 2 }; v <- `K; z
 ok let mut v: [`J, `M] = never(); let z = select v { `J => 1, `M => 2 }; v <- `J; z
 ok let b = true; let mut z = never(); let v = select b { true => {a: [1], c: 1}, false => z }; let r = select v { {a, ..} => "[a]" }; z <- {a: ["s"], c: "w"}; r

@@ -673,6 +673,77 @@ run!(
     FuseExpect::None
 );
 
+// Returning the scrutinee opens nothing: no caller can widen what it holds.
+run!(
+    returned_scrutinee_dead_arm_refused,
+    r#"{
+  let comp = |ev| {
+    let mut st = `Menu;
+    st <- ev ~ `Edit;
+    let view = select st { `Menu => 1, `Edti => 2, _ => 3 };
+    (st, view)
+  };
+  comp(1)
+}"#,
+    refused("pattern `Edti will never match: nothing reaches it (5:23; the value is `Menu | `Edit)");
+    FuseExpect::None
+);
+
+run!(
+    returned_scrutinee_beside_a_parameter_dead_arm_refused,
+    r#"{
+  let comp = |ev| {
+    let mut st = `Menu;
+    let view = select (st, ev) { (`Menu, _) => 1, (`Edti, _) => 2, _ => 3 };
+    (st, view)
+  };
+  comp(1)
+}"#,
+    refused("pattern (`Edti, _) will never match: nothing reaches it");
+    FuseExpect::None
+);
+
+run!(
+    returned_array_literal_dead_arm_refused,
+    r#"{
+  let comp = |ev| {
+    let mut st = [`Menu];
+    st <- ev ~ [`Edit];
+    let view = select st { [`Menu, ..] => 1, [`Edti, ..] => 2, _ => 3 };
+    (st, view)
+  };
+  comp(1)
+}"#,
+    refused("pattern [`Edti, ..] will never match: nothing reaches it");
+    FuseExpect::None
+);
+
+// A caller that can write the scrutinee reaches the arm.
+run!(
+    returned_scrutinee_a_caller_writes_is_live,
+    r#"{
+  let by_ref = |ev| {
+    let mut st = `Menu;
+    st <- ev ~ `Edit;
+    let view = select st { `Menu => 1, `Edti => 2, _ => 3 };
+    (&mut st, view)
+  };
+  let by_call = |ev| {
+    let mut st = `Menu;
+    st <- ev ~ `Edit;
+    let view = select st { `Menu => 1, `Edti => 2, _ => 3 };
+    (st, view, |v| st <- v)
+  };
+  let (r, a) = by_ref(1);
+  *r <- `Edti;
+  let (s, b, set) = by_call(1);
+  set(`Edti);
+  (array::group(a, |n, _| n == 3), array::group(b, |n, _| n == 3))
+}"#,
+    prints("[[i64:1, i64:3, i64:2], [i64:1, i64:3, i64:2]]");
+    FuseExpect::Jit
+);
+
 // A refutable element or a guard leaves the later arm live.
 run!(
     unannotated_slice_ladder_live,
