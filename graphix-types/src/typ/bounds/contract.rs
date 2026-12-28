@@ -62,6 +62,27 @@ use triomphe::Arc;
 // (ask_what_is_asked_above). Pass 1b, which bound a cell squeezed between f64 and
 // f64, is deleted. No verdict changed in the census; one kind of dead arm is newly
 // refused, noted on (rev1228-40).
+// 2026-12-28 claude: First review (soundness): it holds. About 2,500 random
+// programs (~/ptmp/fix27/scratch/a/rv35/gen35.py: helpers called twice with the
+// same, renamed and exchanged arguments, updates, functions passed and returned,
+// references, selects) against quick, 02006be5a, b30e3195f and this code with
+// contraction off, run in both engines: no wrong value, no wrong type accepted,
+// and no call refused that contraction off accepts. The one kind of new refusal,
+// 12 definitions of the 2,500, is an arm dead by what is asked of the value
+// through a call: the direct form was already refused by every build, and no call
+// tried takes such an arm. Each condition was undone alone (rv35/mutants.py) and
+// run on the unit tests of graphix-types and seven groups of lang tests
+// (helper_layers, select_undecided, quantified, interfaces, inference,
+// cr_bounds_fix, generic).
+// lang::helper_layers::reads_through_two_references_stay_two is new: nothing there
+// failed when Read::below let a cell be both taken and given, or when the values a
+// &mut gives were not counted as fed. These still fail none of those tests, nor
+// any of 160 to 250 random programs each: Read::alike's comparison of the types
+// that wait, a read already met, the outs of the other uses, Left::Held, the
+// parameters of a call's arguments, the three signs of a flow from outside, and
+// three of the Pins (reads_type, demanded or made, the cells that are no
+// variable). Undoing one makes more cells one, so each is there for soundness; no
+// witness was found.
 
 /// The cells a closing definition made its scheme's, and what flows into
 /// what among them.

@@ -221,6 +221,36 @@ run!(
     prints("i64:1")
 );
 
+// What a writable reference refers to is both taken and given: two of them that
+// nothing else is asked of are two types.
+run!(
+    reads_through_two_references_stay_two,
+    r#"{
+        let get = |r: &mut 'a| *r;
+        let two = |r, s| (get(r), get(s), get(r));
+        let mut m = 1;
+        let mut n = "s";
+        let r: (i64, string, i64) = two(&mut m, &mut n);
+        (r, two(&mut n, &mut m))
+    }"#,
+    prints(r#"[[i64:1, "s", i64:1], ["s", i64:1, "s"]]"#);
+    FuseExpect::None
+);
+
+run!(
+    reads_through_two_references_other_type_refused,
+    r#"{
+        let get = |r: &mut 'a| *r;
+        let two = |r, s| (get(r), get(s), get(r));
+        let mut m = 1;
+        let mut n = "s";
+        let r: (i64, i64, i64) = two(&mut m, &mut n);
+        r
+    }"#,
+    refused("i64 does not contain string");
+    FuseExpect::None
+);
+
 // The value of `once(x)` is the value of `x`: what is asked of one is asked
 // of the other, and an arm that takes neither is dead.
 run!(
