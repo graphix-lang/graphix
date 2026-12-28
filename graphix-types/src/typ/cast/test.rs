@@ -60,6 +60,47 @@ fn a_search_walks_a_dag_of_applications_once() {
     }
 }
 
+// What may hold a function is found through an abstract type's payload and
+// parameters, and each alias of a chain that names the one below twice is
+// walked once.
+#[test]
+fn a_type_may_hold_a_function_it_names_or_carries() {
+    let mut defs: Vec<(String, String)> = [
+        ("F", "fn(x: i64) -> i64"),
+        ("H", "Abstract<{f: F}>"),
+        ("Bx<'a>", "Abstract<['a, null]>"),
+        ("Tree", "Abstract<[Array<Tree>, i64]>"),
+        ("Fs", "Abstract<[Array<Fs>, F]>"),
+        ("A0<'x>", "{x: 'x}"),
+    ]
+    .map(|(n, d)| (n.to_string(), d.to_string()))
+    .into();
+    defs.extend((1..=20).map(|i| {
+        (format!("A{i}<'x>"), format!("{{l: A{0}<'x>, r: [A{0}<'x>, null]}}", i - 1))
+    }));
+    let defs: Vec<_> = defs.iter().map(|(n, d)| (n.as_str(), d.as_str())).collect();
+    let (env, _) = typed(&defs, "i64");
+    for (t, held) in [
+        ("Array<{id: i64, name: string}>", false),
+        ("Array<{id: i64, act: F}>", true),
+        ("Any", true),
+        ("&i64", false),
+        ("&F", true),
+        ("H", true),
+        ("(Bx<i64>, Bx<string>)", false),
+        ("(Bx<i64>, Bx<F>)", true),
+        ("Tree", false),
+        ("Fs", true),
+        ("A20<i64>", false),
+        ("A20<F>", true),
+    ] {
+        super::HOLDS_STEPS.with(|s| s.set(0));
+        assert_eq!(parsed(&env, t).may_hold_fn(&env), held, "{t}");
+        let steps = super::HOLDS_STEPS.with(|s| s.get());
+        assert!(steps <= 400, "{t}: {steps} steps");
+    }
+}
+
 // A search that finds nothing under an application while a definition
 // it names is being decided says nothing of the application: `B`'s
 // `C<i64>` is first met inside `A`, before `A`'s own `_`, and `W`

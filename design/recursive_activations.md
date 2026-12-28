@@ -228,7 +228,12 @@ another name for a function (`let h = b; h(..)`), a field, a reference or a
 helper that hands it back changes nothing, and neither does a function an
 argument also happens to hold. Only a callee that may be either (`select c {
 true => body, false => leaf }`) is decided by the values: the one a name of
-its own text holds is not handed. A dynamic call that repeats an edge
+its own text holds is not handed. The activations around a call site and
+their text never change, so a site asks once (`NotRecursion`): found to be no
+recursion, it asks again only when it calls another function or a value it was
+decided by is delivered again. A value that holds a reference to what may hold
+a function (or to a place, which can move) is the exception, asked at every
+call. A dynamic call that repeats an edge
 (`(caller source, callee)`) marks its cycle's first call too; one that only
 re-enters marks the calls since.
 Sleep is still pause for arms that PERSIST — an arm is a fixed position
@@ -251,6 +256,8 @@ shrink, pure or not. Pins:
 `static_nested_hof_pauses_not_deletes`,
 `nested_hof_over_a_function_variable_pauses_not_deletes`,
 `rec_under_its_own_callback_leaves_the_caller_paused`,
+`rec_or_handed_is_judged_again_when_a_value_changes`,
+`ctx::reentry::test::an_event_does_not_search_the_arguments_again`,
 `rec_pure_depth_swing_answers_each_cycle`,
 `rec_regrown_depth_reads_its_capture_as_it_stands`.
 

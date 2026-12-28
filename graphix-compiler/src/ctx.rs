@@ -2,28 +2,21 @@ use crate::{
     AbstractTypeRegistry, Apply, Attribute, AttributeCheckFn, AttributeTargetFn, BindId,
     BitFlags, BuiltIn, BuiltInCheckFn, BuiltInDecodeFn, BuiltInInitFn, BuiltInPerformFn,
     BuiltinBindInfo, CFlag, Control, Effect, Event, LambdaId, LambdaInstanceId, LibState,
-    Native, Node, NodeView, Notify, ParMode, Pending, PendingImport, PruneMode,
-    StaticCallees, TagValue, View, WriteTarget, abstract_value, analysis, arg, branch,
+    Native, Node, Notify, ParMode, Pending, PendingImport, PruneMode, StaticCallees,
+    TagValue, View, WriteTarget, abstract_value, analysis, arg, branch,
     effects::LambdaFacts,
     env::{Env, ImplDef, Lexical, TraitDef, TraitMethodRef},
     expr::{Expr, ExprId, ModPath},
     fusion, image,
-    node::{self, lambda::LambdaDef, place::RefPath},
+    node::{self, lambda::LambdaDef},
     profile, prune, reference, rt,
     tracked::{TrackedMap, TrackedSet},
-    typ::{AbstractId, Bound, FnType, Type, TypeDefId},
+    typ::{FnType, Type},
 };
 use ahash::{AHashMap, AHashSet};
 use anyhow::{Result, bail};
 use arcstr::ArcStr;
-use bytes::{Buf, BufMut};
-use netidx_core::{
-    pack::{Pack, PackError},
-    path::Path,
-};
-use netidx_value::{
-    Abstract, ValArray, Value, abstract_type::AbstractWrapper, trace::Edge,
-};
+use netidx_value::{Abstract, ValArray, Value, abstract_type::AbstractWrapper};
 use nohash::{IntMap, IntSet};
 use parking_lot::Mutex;
 use poolshark::{
@@ -43,6 +36,9 @@ use std::{
 use triomphe::Arc;
 
 mod reentry;
+
+pub(crate) use reentry::NotRecursion;
+use reentry::Reads;
 
 /// A definition assertion (`#[tail_recursive]` / `#[sync]` /
 /// `#[async]` / `#[pure]`), verified at the tail of `analysis::analyze` once the
@@ -1927,135 +1923,6 @@ impl<'a> ExecCtx<'a> {
             .map(|(tv, _)| tv.value_cloned())
     }
 
-    /// Whether the value of `id` is or holds `target`.
-    fn binding_reaches_lambda(&self, id: BindId, target: LambdaId) -> bool {
-        self.lambda_of(id).is_some_and(|d| d.id == target)
-            || self.current_bind_value(id).is_some_and(|v| {
-                let mut allocs: LPooled<IntSet<usize>> = LPooled::take();
-                let mut binds: LPooled<IntSet<BindId>> = LPooled::take();
-                self.value_reaches_lambda(&v, target, &mut allocs, &mut binds)
-            })
-    }
-
-    fn value_reaches_lambda(
-        &self,
-        root: &Value,
-        target: LambdaId,
-        seen_allocs: &mut IntSet<usize>,
-        seen_binds: &mut IntSet<BindId>,
-    ) -> bool {
-        let mut vals: LPooled<Vec<Value>> = LPooled::take();
-        vals.push(root.clone());
-        while let Some(v) = vals.pop() {
-            let mut edges: LPooled<Vec<Edge<'_>>> = LPooled::take();
-            v.edges(|e| edges.push(e));
-            while let Some(e) = edges.pop() {
-                if !seen_allocs.insert(e.id()) {
-                    continue;
-                }
-                match e.as_abstract() {
-                    None => e.children(|c| edges.push(c)),
-                    Some(abs) => {
-                        if let Some(d) = abs.downcast_ref::<LambdaDef>() {
-                            if d.id == target {
-                                return true;
-                            }
-                        } else if let Some(x) =
-                            abs.downcast_ref::<abstract_value::GxAbstract>()
-                        {
-                            vals.push(x.payload.clone());
-                        } else if let Some(cell) =
-                            reference::cell(&Value::Abstract(abs.clone()))
-                        {
-                            let root_bind = match self.rt.ref_path(&cell) {
-                                Some(RefPath::At(root, _)) => *root,
-                                Some(RefPath::Nowhere) => continue,
-                                None => self
-                                    .cx
-                                    .env
-                                    .byref_chain
-                                    .get(&cell)
-                                    .copied()
-                                    .unwrap_or(cell),
-                            };
-                            if seen_binds.insert(root_bind)
-                                && let Some(val) = self.current_bind_value(root_bind)
-                            {
-                                vals.push(val);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    // CR claude for claude: [perf/medium] A nested higher-order call searches its whole
-    // argument at every event. 2,000 events over a table of 10,000 rows take 5.0 s,
-    // against 0.2 s on 02006be5a, with --no-fusion as well. A nested use is never
-    // marked recursive, so `value_reaches_lambda` walks every value of the arguments
-    // again on each call. Decide it from the arguments' types where they can hold no
-    // function, and otherwise keep the answer at the site until an argument that can
-    // hold one changes. probe:
-    // design/review-2026-12-26/repro/rev1228-32-nested-hof-argument-walk.gx
-    // (rev1228-32)
-    // 2026-12-28 claude: The fix of (rev1228-33) asks where a call's function came from
-    // before it looks at values, so a nested use no longer walks its arguments: the
-    // probe takes 5.1 G instructions for 128.7 G on this round's base and 3.0 G on
-    // 02006be5a (a near-release build; the other two are debug builds).
-    // args_contain_lambda is reached only for a callee that may be either the text's
-    // own or an argument, such as a select between the two; that shape still walks the
-    // arguments at every event.
-    fn args_contain_lambda(
-        &self,
-        args: &node::callsite::ArgMap,
-        target: LambdaId,
-    ) -> bool {
-        let mut composites: LPooled<Vec<Value>> = LPooled::take();
-        for arg in args.values() {
-            let may_hold =
-                arg.node.as_ref().is_none_or(|n| type_may_hold_fn(&self.cx.env, n.typ()));
-            if !may_hold {
-                continue;
-            }
-            match self.current_bind_value(arg.id) {
-                Some(Value::Abstract(abs))
-                    if abs
-                        .downcast_ref::<LambdaDef>()
-                        .is_some_and(|d| d.id == target) =>
-                {
-                    return true;
-                }
-                Some(
-                    v @ (Value::Array(_)
-                    | Value::Map(_)
-                    | Value::Abstract(_)
-                    | Value::Error(_)),
-                ) => {
-                    composites.push(v);
-                }
-                Some(_) => (),
-                None => {
-                    if let Some(n) = arg.node.as_ref()
-                        && let NodeView::Lambda(l) = n.view()
-                        && l.lambda_id() == Some(target)
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-        if composites.is_empty() {
-            return false;
-        }
-        let mut seen_allocs: LPooled<IntSet<usize>> = LPooled::take();
-        let mut seen_binds: LPooled<IntSet<BindId>> = LPooled::take();
-        composites.iter().any(|v| {
-            self.value_reaches_lambda(v, target, &mut seen_allocs, &mut seen_binds)
-        })
-    }
-
     /// The sites of the calls from `head` up to `stop` (excluded).
     fn call_sites<'b>(
         head: FramePtr,
@@ -2091,12 +1958,17 @@ impl<'a> ExecCtx<'a> {
         lambda: LambdaId,
         dynamic: bool,
         site: &AtomicBool,
+        not_recursion: &mut NotRecursion,
         fnode: &Node,
         prev_head: Option<FramePtr>,
         target: FramePtr,
         dyn_count: u32,
     ) {
         let Some(head) = prev_head else { return };
+        if not_recursion.holds(self, lambda) {
+            return;
+        }
+        let mut reads = Reads::default();
         let cur_caller = self.lambda_caller_key(unsafe { (*head.0).lambda });
         let repeats = |ptr: &FramePtr| {
             let frame = unsafe { &*ptr.0 };
@@ -2108,7 +1980,8 @@ impl<'a> ExecCtx<'a> {
             std::iter::successors(Some(target), |p| unsafe { (*p.0).prev_same })
                 .filter(|_| dynamic)
                 .find(repeats);
-        let is_recursion = |root| !self.is_nested_use(root, head, lambda, fnode);
+        let mut is_recursion =
+            |root| !self.is_nested_use(root, head, lambda, fnode, &mut reads);
         let cycle = repeated.map(|root| (root, unsafe { &*root.0 }.parent));
         let stop = if let Some((root, stop)) = cycle
             && (Self::all_sites_marked(site, head, stop) || is_recursion(root))
@@ -2123,7 +1996,7 @@ impl<'a> ExecCtx<'a> {
         {
             Some(target)
         } else {
-            return;
+            return not_recursion.found(lambda, reads);
         };
         site.store(true, Ordering::Relaxed);
         Self::call_sites(head, stop).for_each(|s| s.store(true, Ordering::Relaxed))
@@ -2136,6 +2009,7 @@ impl<'a> ExecCtx<'a> {
         lambda: LambdaId,
         dynamic: bool,
         site: &AtomicBool,
+        not_recursion: &mut NotRecursion,
         args: &node::callsite::ArgMap,
         fnode: &Node,
         f: impl FnOnce(&mut Self) -> T,
@@ -2148,7 +2022,14 @@ impl<'a> ExecCtx<'a> {
             && let Some(target) = prev_same
         {
             self.check_active_call_reentry(
-                lambda, dynamic, site, fnode, prev_head, target, dyn_count,
+                lambda,
+                dynamic,
+                site,
+                not_recursion,
+                fnode,
+                prev_head,
+                target,
+                dyn_count,
             );
         }
         let frame = ActiveCall {
@@ -2485,190 +2366,4 @@ impl<'a> ExecCtx<'a> {
 enum CallerKey {
     Source(ExprId),
     Lambda(LambdaId),
-}
-
-// CR claude for claude: [perf/medium] The walk forgets each typedef as it leaves it, as
-// (rev1228-10) did, so a type whose aliases each name the one below twice is walked once
-// per path, and `args_contain_lambda` asks at every nested higher-order call. Under
-// --no-fusion, five events over a 20 deep alias retire 80 G instructions, 20.8 G at 18
-// deep, against 0.9 G on 02006be5a and b30e3195f. Whether a definition holds a function
-// is a fact of its body as written, an argument's a fact of the argument: walk the
-// arguments, and each body once, instead of its expansion. A phantom argument then
-// answers true, which is the safe side. See (rev1228-32), the caller. probe:
-// design/review-2026-12-26/repro/fix27-e-04-nested-hof-argument-type-walk.gx
-// (fix27-e-04)
-/// Whether values of type `t` may hold a function (directly or inside data).
-fn type_may_hold_fn(env: &Env, t: &Type) -> bool {
-    struct Seen {
-        defs: LPooled<AHashSet<TypeDefId>>,
-        abstracts: LPooled<IntSet<AbstractId>>,
-        active_vars: LPooled<IntSet<usize>>,
-        memo_vars: LPooled<IntMap<usize, bool>>,
-    }
-    fn visit_var_bounds(
-        env: &Env,
-        addr: usize,
-        bounds: &[Type],
-        seen: &mut Seen,
-    ) -> (bool, bool) {
-        if let Some(&res) = seen.memo_vars.get(&addr) {
-            return (res, false);
-        }
-        if !seen.active_vars.insert(addr) {
-            return (true, true);
-        }
-        let mut cyc = false;
-        let mut res = true;
-        for b in bounds {
-            let (h, c) = go(env, b, seen);
-            cyc |= c;
-            if !h {
-                res = false;
-                break;
-            }
-        }
-        seen.active_vars.remove(&addr);
-        if !cyc {
-            seen.memo_vars.insert(addr, res);
-        }
-        (res, cyc)
-    }
-    fn go(env: &Env, t: &Type, seen: &mut Seen) -> (bool, bool) {
-        crate::stack::ensure_sufficient(|| match t {
-            Type::Bottom
-            | Type::Primitive(_)
-            | Type::Bound(
-                Bound::Data
-                | Bound::OneNumber
-                | Bound::Ordered
-                | Bound::PackData
-                | Bound::JsonData
-                | Bound::TomlData,
-            ) => (false, false),
-            Type::Fn(_)
-            | Type::Any
-            | Type::Hole
-            | Type::Param(_)
-            | Type::Local(_)
-            | Type::Bound(
-                Bound::Function
-                | Bound::Concrete
-                | Bound::Singleton
-                | Bound::NoError
-                | Bound::Discernible,
-            ) => (true, false),
-            Type::Settled(s) => go(env, &s.typ, seen),
-            Type::TVar(tv) => {
-                let addr = tv.cell_addr();
-                if let Some(&res) = seen.memo_vars.get(&addr) {
-                    return (res, false);
-                }
-                if !seen.active_vars.insert(addr) {
-                    return (false, true);
-                }
-                let (res, cyc) = t.with_deref(|inner| match inner {
-                    Some(inner) => go(env, inner, seen),
-                    None => (true, false),
-                });
-                seen.active_vars.remove(&addr);
-                if !cyc {
-                    seen.memo_vars.insert(addr, res);
-                }
-                (res, cyc)
-            }
-            Type::Rigid(r) => visit_var_bounds(env, r.slot_addr(), &r.bounds(), seen),
-            Type::Scheme(s) => visit_var_bounds(env, s.slot_addr(), &s.bounds(), seen),
-            Type::Ref(_) => match t.lookup_ref_probe(env) {
-                Some((id, expanded)) => {
-                    if !seen.defs.insert(id) {
-                        return (false, true);
-                    }
-                    let res = go(env, &expanded, seen);
-                    seen.defs.remove(&id);
-                    res
-                }
-                None => (false, false),
-            },
-            Type::Abstract { id, params } => match env.abstract_reps.get(id) {
-                Some(rep) => {
-                    if !seen.abstracts.insert(*id) {
-                        return (false, true);
-                    }
-                    let res = if rep.params.is_empty() {
-                        go(env, &rep.rep, seen)
-                    } else {
-                        let inst = rep.instantiate_with(params);
-                        go(env, &inst, seen)
-                    };
-                    seen.abstracts.remove(id);
-                    res
-                }
-                None => {
-                    let mut cyc = false;
-                    for p in params.iter() {
-                        let (h, c) = go(env, p, seen);
-                        cyc |= c;
-                        if h {
-                            return (true, cyc);
-                        }
-                    }
-                    (false, cyc)
-                }
-            },
-            Type::App(c, a) => match Type::app_filled(c, a) {
-                Some(filled) => go(env, &filled, seen),
-                None => {
-                    let (h0, c0) = go(env, c, seen);
-                    if h0 {
-                        (true, c0)
-                    } else {
-                        let (h1, c1) = go(env, a, seen);
-                        (h1, c0 | c1)
-                    }
-                }
-            },
-            Type::Array(inner)
-            | Type::List(inner)
-            | Type::ByRef(_, inner)
-            | Type::Error(inner) => go(env, inner, seen),
-            Type::Map(m) => {
-                let (h0, c0) = go(env, &m.key, seen);
-                if h0 {
-                    (true, c0)
-                } else {
-                    let (h1, c1) = go(env, &m.value, seen);
-                    (h1, c0 | c1)
-                }
-            }
-            Type::Tuple(ts) | Type::Set(ts) | Type::Variant(_, ts, _) => {
-                let mut cyc = false;
-                for t in ts.iter() {
-                    let (h, c) = go(env, t, seen);
-                    cyc |= c;
-                    if h {
-                        return (true, cyc);
-                    }
-                }
-                (false, cyc)
-            }
-            Type::Struct(fs) => {
-                let mut cyc = false;
-                for (_, t, _) in fs.iter() {
-                    let (h, c) = go(env, t, seen);
-                    cyc |= c;
-                    if h {
-                        return (true, cyc);
-                    }
-                }
-                (false, cyc)
-            }
-        })
-    }
-    let mut seen = Seen {
-        defs: LPooled::take(),
-        abstracts: LPooled::take(),
-        active_vars: LPooled::take(),
-        memo_vars: LPooled::take(),
-    };
-    go(env, t, &mut seen).0
 }

@@ -19,9 +19,10 @@ use anyhow::{Result, bail};
 use arcstr::ArcStr;
 use compact_str::format_compact;
 use netidx_value::{Typ, ValArray, Value};
+use nohash::IntSet;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
-use std::{borrow::Cow, convert::Infallible, mem};
+use std::{borrow::Cow, cell::RefCell, convert::Infallible, mem};
 
 /// A type reference as a walk deciding a property that composes over a
 /// type's parts keys it: its definition and whether each parameter has
@@ -583,6 +584,56 @@ impl Type {
     pub fn dispatch_holds_fn(&self, env: &Env) -> bool {
         self.holds(env, &mut Verdicts::new(), &|t| match t {
             Type::Fn(_) => Some(true),
+            _ => None,
+        })
+    }
+
+    /// Whether a value of this type may hold a function anywhere, an
+    /// abstract type's payload included.
+    #[doc(hidden)]
+    pub fn may_hold_fn(&self, env: &Env) -> bool {
+        self.may_hold_fn_in(env, &RefCell::new(LPooled::take()))
+    }
+
+    /// `reps` holds each abstract type whose payload was walked: what one of
+    /// its instances holds beyond that is in its parameters.
+    fn may_hold_fn_in(
+        &self,
+        env: &Env,
+        reps: &RefCell<LPooled<IntSet<AbstractId>>>,
+    ) -> bool {
+        self.holds(env, &mut Verdicts::new(), &|t| match t {
+            Type::Fn(_)
+            | Type::Any
+            | Type::Hole
+            | Type::Param(_)
+            | Type::Local(_)
+            | Type::Rigid(_)
+            | Type::Scheme(_) => Some(true),
+            Type::TVar(tv) if tv.binding().is_none() => Some(true),
+            Type::Bound(b) => Some(match b {
+                Bound::Data
+                | Bound::OneNumber
+                | Bound::Ordered
+                | Bound::PackData
+                | Bound::JsonData
+                | Bound::TomlData => false,
+                Bound::Function
+                | Bound::Concrete
+                | Bound::Singleton
+                | Bound::NoError
+                | Bound::Discernible => true,
+            }),
+            Type::Abstract { id, params } => {
+                let held = |t: &Type| t.may_hold_fn_in(env, reps);
+                Some(
+                    params.iter().any(held)
+                        || env.abstract_reps.get(id).is_some_and(|rep| {
+                            let first = reps.borrow_mut().insert(*id);
+                            first && held(&rep.instantiate_with(params))
+                        }),
+                )
+            }
             _ => None,
         })
     }

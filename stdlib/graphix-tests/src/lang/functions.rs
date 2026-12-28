@@ -2236,6 +2236,42 @@ async fn rec_under_its_own_callback_leaves_the_caller_paused(mode: Mode) -> Resu
 
 modes!(rec_under_its_own_callback_leaves_the_caller_paused);
 
+// A callee that is the text's own function or an argument's row is judged by
+// what each holds now: the row's while `own` holds another, a recursion once
+// `own` is written the same function.
+async fn rec_or_handed_is_judged_again_when_a_value_changes(mode: Mode) -> Result<()> {
+    let cases: [(&str, &[i64]); 2] =
+        [("99", &[1, 2, -1, 3, 4, 5, -1, 6, 7]), ("3", &[1, 2, -1, 3, 4, 5, -1, 1, 2])];
+    for (written_at, expected) in cases {
+        let code = format!(
+            r#"{{
+                type F = fn(x: i64) -> i64;
+                let leaf = |x: i64| -> i64 count(x);
+                let mut own: F = leaf;
+                let mut show: fn(open: bool, rows: Array<{{act: F}}>, x: i64) -> i64 =
+                    never();
+                show <- |open, rows, x| select open {{
+                    true => {{
+                        let f = select x > 100 {{ true => own, false => rows[0]$.act }};
+                        f(x)
+                    }},
+                    false => -1
+                }};
+                let step = array::iter(once(show) ~ [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+                let open = select step {{ 2 | 6 => false, _ => true }};
+                let inner = |x: i64| -> i64 show(true, [{{act: leaf}}], x);
+                own <- select step {{ s@ {written_at} => s ~ inner, _ => never() }};
+                show(open, [{{act: inner}}], step)
+            }}"#
+        );
+        let (values, _) = run_delta(&code, mode).await?;
+        assert_eq!(as_i64s(&values), expected, "written at {written_at}, {mode:?}");
+    }
+    Ok(())
+}
+
+modes!(rec_or_handed_is_judged_again_when_a_value_changes);
+
 // Nested HOF calls where the callback arrives inside a struct, behind a `&`
 // reference, or invoked through a nested closure pause and resume rather than
 // deleting state.

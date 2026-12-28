@@ -12,6 +12,7 @@ use crate::{
     Apply, ApplyView, BindMode, CFlag, CompileCtx, DefAssertionKind, ExecCtx, Node,
     NodeView, Refs, ResolvingLambda, Scope, Tag, TagValue, Update, View, analysis,
     cost::ForkSite,
+    ctx::NotRecursion,
     dbgenv,
     expr::Expr,
     fusion::{
@@ -46,6 +47,7 @@ impl CallSite {
         }
         self.callee_refs.take();
         self.runtime_recursive.store(false, Relaxed);
+        self.not_recursion = NotRecursion::default();
         if let Some(apply) = self.callee.take_apply() {
             ctx.discard_apply(apply);
         }
@@ -846,6 +848,7 @@ impl CallSite {
                 id,
                 dynamic,
                 runtime_recursive,
+                &mut self.not_recursion,
                 &self.args,
                 &self.fnode,
                 |ctx| dispatch(ctx, &mut self.callee, &mut self.arg_refs, self.step_due),
