@@ -1,0 +1,12 @@
+// Title: a cycle of three functions keeps the depths a shrink leaves before it first closed
+// command: graphix --no-cache [--no-fusion] fix27-d-03-cycle-not-yet-closed.gx
+// expected: 2 0 3 (a depth no fire reaches is deleted with its count)
+// observed: 2 0 4, in both engines, and on b30e3195f; first depth 3 gives 3 0 4
+let mut f1: fn(n: i64) -> i64 = never();
+let mut f2: fn(n: i64) -> i64 = never();
+let f0 = |n: i64| -> i64 select n { 0 => 0, _ => count(n) + f1(n - 1) };
+f1 <- |n| select n { 0 => 0, _ => count(n) + f2(n - 1) };
+f2 <- |n| select n { 0 => 0, _ => count(n) + f0(n - 1) };
+let t = array::iter(once((f1, f2)) ~ [2, 0, 2]);
+println("[f0(t)]");
+sys::exit(sys::time::after_idle(duration:200.ms, 0))

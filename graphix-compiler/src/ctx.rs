@@ -2,17 +2,13 @@ use crate::{
     AbstractTypeRegistry, Apply, Attribute, AttributeCheckFn, AttributeTargetFn, BindId,
     BitFlags, BuiltIn, BuiltInCheckFn, BuiltInDecodeFn, BuiltInInitFn, BuiltInPerformFn,
     BuiltinBindInfo, CFlag, Control, Effect, Event, LambdaId, LambdaInstanceId, LibState,
-    Native, Node, NodeView, Notify, ParMode, Pending, PendingImport, PruneMode, Refs,
+    Native, Node, NodeView, Notify, ParMode, Pending, PendingImport, PruneMode,
     StaticCallees, TagValue, View, WriteTarget, abstract_value, analysis, arg, branch,
     effects::LambdaFacts,
     env::{Env, ImplDef, Lexical, TraitDef, TraitMethodRef},
     expr::{Expr, ExprId, ModPath},
     fusion, image,
-    node::{
-        self,
-        lambda::{DefOrigin, LambdaDef},
-        place::RefPath,
-    },
+    node::{self, lambda::LambdaDef, place::RefPath},
     profile, prune, reference, rt,
     tracked::{TrackedMap, TrackedSet},
     typ::{AbstractId, Bound, FnType, Type, TypeDefId},
@@ -20,7 +16,11 @@ use crate::{
 use ahash::{AHashMap, AHashSet};
 use anyhow::{Result, bail};
 use arcstr::ArcStr;
-use netidx_core::path::Path;
+use bytes::{Buf, BufMut};
+use netidx_core::{
+    pack::{Pack, PackError},
+    path::Path,
+};
 use netidx_value::{
     Abstract, ValArray, Value, abstract_type::AbstractWrapper, trace::Edge,
 };
@@ -41,6 +41,8 @@ use std::{
     },
 };
 use triomphe::Arc;
+
+mod reentry;
 
 /// A definition assertion (`#[tail_recursive]` / `#[sync]` /
 /// `#[async]` / `#[pure]`), verified at the tail of `analysis::analyze` once the
@@ -1925,6 +1927,16 @@ impl<'a> ExecCtx<'a> {
             .map(|(tv, _)| tv.value_cloned())
     }
 
+    /// Whether the value of `id` is or holds `target`.
+    fn binding_reaches_lambda(&self, id: BindId, target: LambdaId) -> bool {
+        self.lambda_of(id).is_some_and(|d| d.id == target)
+            || self.current_bind_value(id).is_some_and(|v| {
+                let mut allocs: LPooled<IntSet<usize>> = LPooled::take();
+                let mut binds: LPooled<IntSet<BindId>> = LPooled::take();
+                self.value_reaches_lambda(&v, target, &mut allocs, &mut binds)
+            })
+    }
+
     fn value_reaches_lambda(
         &self,
         root: &Value,
@@ -1988,6 +2000,13 @@ impl<'a> ExecCtx<'a> {
     // hold one changes. probe:
     // design/review-2026-12-26/repro/rev1228-32-nested-hof-argument-walk.gx
     // (rev1228-32)
+    // 2026-12-28 claude: The fix of (rev1228-33) asks where a call's function came from
+    // before it looks at values, so a nested use no longer walks its arguments: the
+    // probe takes 5.1 G instructions for 128.7 G on this round's base and 3.0 G on
+    // 02006be5a (a near-release build; the other two are debug builds).
+    // args_contain_lambda is reached only for a callee that may be either the text's
+    // own or an argument, such as a select between the two; that shape still walks the
+    // arguments at every event.
     fn args_contain_lambda(
         &self,
         args: &node::callsite::ArgMap,
@@ -2037,143 +2056,34 @@ impl<'a> ExecCtx<'a> {
         })
     }
 
-    fn def_captures_id(def: &LambdaDef, id: BindId) -> bool {
-        let mut found = false;
-        def.captured_ids(&mut |cid| {
-            if cid == id {
-                found = true;
-            }
-        });
-        found
-    }
-
-    // CR claude for claude: [bug/medium] (rev1227-37) is still open when the function
-    // is called by a local name. With `f: Any` holding `b`, `{ let h = b; h(n - 1, f)
-    // }` gives 2 0 4 over depths 2, 0, 2, where `b(n - 1, f)` gives 2 0 3, as b30e3195f
-    // does in both. Any name the caller does not capture is taken for a possible
-    // argument, and a local alias is one. Follow the binding to what it reads. An older
-    // neighbour, in `check_active_call_reentry`: the first rule never asks
-    // `entered_via_arg`, so a nested higher-order function called through a function
-    // variable starts its state over (the second probe's column `c` ends 1, 2 where 3,
-    // 4 is right). probe:
-    // design/review-2026-12-26/repro/rev1228-33-mutual-recursion-alias.gx,
-    // rev1228-33-nested-hof-dynamic-wrapper.gx (rev1228-33)
-    /// Whether `frame`'s callee expression (`frame.fnode`, inside `frame.parent`)
-    /// could carry a value passed into `target` as an argument (as opposed to only
-    /// reading bindings captured from outside `target`).
-    fn fnode_may_carry_arg(&self, target: FramePtr, frame: FramePtr) -> bool {
-        let f = unsafe { &*frame.0 };
-        let Some(parent_ptr) = f.parent else {
-            return false;
-        };
-        let parent = unsafe { &*parent_ptr.0 };
-        let Some(p_def) = self
-            .cx
-            .lambda_defs
-            .get(&parent.lambda)
-            .and_then(|v| v.downcast_ref::<LambdaDef>())
-        else {
-            return true;
-        };
-        if p_def.is_collection() {
-            return true;
-        }
-        let fnode = unsafe { &*f.fnode };
-        let mut refs = Refs::default();
-        fnode.refs(&mut refs);
-        for &id in refs.refed.iter() {
-            if refs.bound.contains(&id) {
-                continue;
-            }
-            if !Self::def_captures_id(p_def, id) {
-                return true;
-            }
-            let Some(b) = self.cx.env.by_id.get(&id) else {
-                continue;
-            };
-            if parent_ptr.0 != target.0 {
-                let mut anc = parent.parent;
-                while let Some(anc_ptr) = anc {
-                    let anc_frame = unsafe { &*anc_ptr.0 };
-                    if let Some(anc_def) = self
-                        .cx
-                        .lambda_defs
-                        .get(&anc_frame.lambda)
-                        .and_then(|v| v.downcast_ref::<LambdaDef>())
-                    {
-                        let inside = match &anc_def.origin {
-                            DefOrigin::Source { body_lexical, .. } => {
-                                match body_lexical.get() {
-                                    Some(bl) => Path::is_parent(&**bl, &*b.scope),
-                                    None => {
-                                        Path::is_parent(
-                                            &*anc_def.scope.lexical,
-                                            &*b.scope,
-                                        ) && *b.scope != *anc_def.scope.lexical
-                                            && !Self::def_captures_id(anc_def, id)
-                                    }
-                                }
-                            }
-                            DefOrigin::Runtime(_) => false,
-                        };
-                        if inside {
-                            return true;
-                        }
-                    }
-                    if anc_ptr.0 == target.0 {
-                        break;
-                    }
-                    anc = anc_frame.parent;
-                }
-            }
-        }
-        false
+    /// The sites of the calls from `head` up to `stop` (excluded).
+    fn call_sites<'b>(
+        head: FramePtr,
+        stop: Option<FramePtr>,
+    ) -> impl Iterator<Item = &'b AtomicBool> {
+        std::iter::successors(Some(head), |ptr| unsafe { &*ptr.0 }.parent)
+            .take_while(move |ptr| stop.is_none_or(|s| ptr.0 != s.0))
+            .map(|ptr| unsafe { &*(*ptr.0).site })
     }
 
     fn all_sites_marked(
-        &self,
         site: &AtomicBool,
-        prev_head: Option<FramePtr>,
-        target: FramePtr,
+        head: FramePtr,
+        stop: Option<FramePtr>,
     ) -> bool {
-        if !site.load(Ordering::Relaxed) {
-            return false;
-        }
-        let mut cur = prev_head;
-        while let Some(ptr) = cur {
-            if ptr.0 == target.0 {
-                break;
-            }
-            let frame = unsafe { &*ptr.0 };
-            if !unsafe { &*frame.site }.load(Ordering::Relaxed) {
-                return false;
-            }
-            cur = frame.parent;
-        }
-        true
+        site.load(Ordering::Relaxed)
+            && Self::call_sites(head, stop).all(|s| s.load(Ordering::Relaxed))
     }
 
-    /// Whether the chain strictly between `target` and the current call stepped
-    /// into a function passed in `target`'s own arguments (nested HOF use rather
-    /// than recursion).
-    fn entered_via_arg(&self, target: FramePtr, prev_head: Option<FramePtr>) -> bool {
-        let target_args = unsafe { &*(*target.0).args };
-        let mut cur = prev_head;
-        while let Some(ptr) = cur {
-            if ptr.0 == target.0 {
-                break;
-            }
-            let frame = unsafe { &*ptr.0 };
-            if self.args_contain_lambda(target_args, frame.lambda)
-                && self.fnode_may_carry_arg(target, ptr)
-            {
-                return true;
-            }
-            cur = frame.parent;
-        }
-        false
-    }
-
+    // CR claude for claude: [bug/low] A recursion is known only once a function is
+    // called again under itself, so a shrink before that keeps the depths it leaves.
+    // f0 calls f1, f1 calls f2 and f2 calls f0, each through a `let mut`, over
+    // depths 2, 0, 2: 2 0 4 where 2 0 3 is right, in both engines and as far back as
+    // b30e3195f. A cycle of k functions needs a first run of depth k. At depth 2
+    // nothing tells the three from a chain of three calls, but the text does: each
+    // names the next. probe:
+    // design/review-2026-12-26/repro/fix27-d-03-cycle-not-yet-closed.gx
+    // (fix27-d-03)
     #[cold]
     #[inline(never)]
     fn check_active_call_reentry(
@@ -2181,61 +2091,42 @@ impl<'a> ExecCtx<'a> {
         lambda: LambdaId,
         dynamic: bool,
         site: &AtomicBool,
+        fnode: &Node,
         prev_head: Option<FramePtr>,
         target: FramePtr,
         dyn_count: u32,
     ) {
-        let stop_before = if dynamic {
-            let cur_caller =
-                prev_head.map(|p| self.lambda_caller_key(unsafe { (*p.0).lambda }));
-            let mut matched = None;
-            let mut anc = Some(target);
-            while let Some(ptr) = anc {
-                let frame = unsafe { &*ptr.0 };
-                if frame.dynamic {
-                    let anc_caller = frame
-                        .parent
-                        .map(|p| self.lambda_caller_key(unsafe { (*p.0).lambda }));
-                    if anc_caller == cur_caller {
-                        matched = Some(ptr);
-                        break;
-                    }
-                }
-                anc = frame.prev_same;
-            }
-            if let Some(matched_ptr) = matched {
-                let matched_frame = unsafe { &*matched_ptr.0 };
-                Some(matched_frame.prev_same.or(matched_frame.parent))
-            } else if cur_caller == Some(self.lambda_caller_key(lambda)) {
-                Some(prev_head)
-            } else if dyn_count > unsafe { (*target.0).dyn_count }
-                && !self.all_sites_marked(site, prev_head, target)
-                && !self.entered_via_arg(target, prev_head)
-            {
-                Some(Some(target))
-            } else {
-                None
-            }
-        } else if dyn_count > unsafe { (*target.0).dyn_count }
-            && !self.all_sites_marked(site, prev_head, target)
-            && !self.entered_via_arg(target, prev_head)
-        {
-            Some(Some(target))
-        } else {
-            None
+        let Some(head) = prev_head else { return };
+        let cur_caller = self.lambda_caller_key(unsafe { (*head.0).lambda });
+        let repeats = |ptr: &FramePtr| {
+            let frame = unsafe { &*ptr.0 };
+            let caller = frame.parent.map(|p| unsafe { (*p.0).lambda });
+            frame.dynamic
+                && caller.is_some_and(|c| self.lambda_caller_key(c) == cur_caller)
         };
-        if let Some(stop_before) = stop_before {
-            site.store(true, Ordering::Relaxed);
-            let mut cur = prev_head;
-            while let Some(ptr) = cur {
-                if stop_before.is_some_and(|s| ptr.0 == s.0) {
-                    break;
-                }
-                let frame = unsafe { &*ptr.0 };
-                unsafe { &*frame.site }.store(true, Ordering::Relaxed);
-                cur = frame.parent;
-            }
-        }
+        let repeated =
+            std::iter::successors(Some(target), |p| unsafe { (*p.0).prev_same })
+                .filter(|_| dynamic)
+                .find(repeats);
+        let is_recursion = |root| !self.is_nested_use(root, head, lambda, fnode);
+        let cycle = repeated.map(|root| (root, unsafe { &*root.0 }.parent));
+        let stop = if let Some((root, stop)) = cycle
+            && (Self::all_sites_marked(site, head, stop) || is_recursion(root))
+        {
+            stop
+        } else if dynamic && cur_caller == self.lambda_caller_key(lambda) {
+            Some(head)
+        } else if dyn_count > unsafe { (*target.0).dyn_count }
+            && repeated.is_none_or(|root| root.0 != target.0)
+            && !Self::all_sites_marked(site, head, Some(target))
+            && is_recursion(target)
+        {
+            Some(target)
+        } else {
+            return;
+        };
+        site.store(true, Ordering::Relaxed);
+        Self::call_sites(head, stop).for_each(|s| s.store(true, Ordering::Relaxed))
     }
 
     /// Run `f` with a lambda invocation recorded on the active call chain.
@@ -2257,7 +2148,7 @@ impl<'a> ExecCtx<'a> {
             && let Some(target) = prev_same
         {
             self.check_active_call_reentry(
-                lambda, dynamic, site, prev_head, target, dyn_count,
+                lambda, dynamic, site, fnode, prev_head, target, dyn_count,
             );
         }
         let frame = ActiveCall {

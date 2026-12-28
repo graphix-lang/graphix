@@ -2088,6 +2088,154 @@ async fn rec_mutual_dynamic_with_fn_or_any_param_deletes_unreached_depth(
 
 modes!(rec_mutual_dynamic_with_fn_or_any_param_deletes_unreached_depth);
 
+// The mutual recursion of `b` through every way of naming it, handed `b` itself:
+// what the call names says it is a recursion, whatever the arguments hold.
+async fn rec_mutual_dynamic_by_another_name_deletes_unreached_depth(
+    mode: Mode,
+) -> Result<()> {
+    let calls = [
+        "let h = b; h(n - 1, f)",
+        "let h = b; let k = h; k(n - 1, f)",
+        "let mut h = b; h(n - 1, f)",
+        "let r = {g: b, f}; (r.g)(n - 1, f)",
+        "let (h, z) = (b, f); h(n - 1, f)",
+        "let r = &b; (*r)(n - 1, f)",
+        "let h = select n % 2 { 0 => b, _ => b }; h(n - 1, f)",
+        "0; (select n % 2 { 0 => b, _ => b })(n - 1, f)",
+        "0; select b { h => h(n - 1, f) }",
+        "let h = first(b, f); h(n - 1, f)",
+        "0; app(b, n - 1, f)",
+        "let h = b; app(|x, y| h(x, y), n - 1, f)",
+        "let h = b; array::fold([n - 1], 0, |acc, x| acc + h(x, f))",
+    ];
+    for call in calls {
+        for handed in ["b", "{g: b, k: 1}"] {
+            let code = format!(
+                r#"{{
+                    let mut b: fn(n: i64, f: Any) -> i64 = never();
+                    let first = |g: fn(n: i64, f: Any) -> i64, z: Any| g;
+                    let app = |g: fn(n: i64, f: Any) -> i64, n: i64, f: Any| -> i64 g(n, f);
+                    let a = |n: i64, f: Any| -> i64
+                        select n {{ 0 => 0, _ => count(n) + {{ {call} }} }};
+                    b <- |m: i64, f: Any| -> i64
+                        select m {{ 0 => 0, _ => count(m) + a(m - 1, f) }};
+                    let t = array::iter(once(b) ~ [2, 0, 2]);
+                    a(t, {handed})
+                }}"#
+            );
+            let (values, _) = run_delta(&code, mode).await?;
+            assert_eq!(as_i64s(&values), [2, 0, 3], "{call}, handed {handed}, {mode:?}");
+        }
+    }
+    // two functions, each calling the one it is handed and handing it itself
+    let code = r#"{
+        type W = fn(n: i64, w: W) -> i64;
+        let mut a: W = never();
+        let mut b: W = never();
+        a <- |n, w| select n { 0 => 0, _ => count(n) + w(n - 1, a) };
+        b <- |n, w| select n { 0 => 0, _ => count(n) + w(n - 1, b) };
+        let t = array::iter(once((a, b)) ~ [2, 0, 2]);
+        a(t, b)
+    }"#;
+    let (values, _) = run_delta(code, mode).await?;
+    assert_eq!(as_i64s(&values), [2, 0, 3], "handed to each other, {mode:?}");
+    Ok(())
+}
+
+modes!(rec_mutual_dynamic_by_another_name_deletes_unreached_depth);
+
+// A higher-order function that calls another through a function variable, used
+// under its own callback: a nested use, so what closes pauses.
+async fn nested_hof_over_a_function_variable_pauses_not_deletes(
+    mode: Mode,
+) -> Result<()> {
+    let opened = [
+        "h0(true, body, x)",
+        "h0(true, |y| body(y), x)",
+        "{ let h = h0; let k = body; h(true, k, x) }",
+        "{ let mut k = body; k <- body; h0(true, k, x) }",
+        "{ let r = {d: body}; h0(true, r.d, x) }",
+        "{ let r = &body; h0(true, *r, x) }",
+        "{ let k = first(body, leaf); h0(true, k, x) }",
+        "{ let k = select x > 100 { true => leaf, false => body }; h0(true, k, x) }",
+        "array::fold([x], 0, |a, x| a + h0(true, body, x))",
+    ];
+    let uses = [
+        "h1(true, |x| h1(open, |x| h0(true, leaf, x), x), step)",
+        "h0(true, |x| h1(open, |x| h0(true, leaf, x), x), step)",
+        "h1(open, |x| h0(true, leaf, x), step)",
+        "Draw::draw(P(|x| Draw::draw(P(|x| h0(true, leaf, x)), open, x)), true, step)",
+    ];
+    for used in uses {
+        for arm in opened {
+            let code = format!(
+                r#"{{
+                    type P = Abstract<fn(x: i64) -> i64>;
+                    trait Draw {{ val draw: fn(self, show: bool, x: i64) -> i64 }};
+                    let leaf = |x: i64| -> i64 count(x);
+                    let first = |g: fn(x: i64) -> i64, z: fn(x: i64) -> i64| {{ let q = g; q }};
+                    let mut h0: fn(show: bool, body: fn(x: i64) -> i64, x: i64) -> i64 = never();
+                    h0 <- |show, body, x| select show {{ true => body(x), false => -1 }};
+                    let h1 = |show: bool, body: fn(x: i64) -> i64, x: i64| -> i64
+                        select show {{ true => {arm}, false => -1 }};
+                    impl Draw for P {{ let draw = |s, show, x| h1(show, s.0, x) }};
+                    let step = array::iter(once(h0) ~ [0, 1, 2, 3, 4, 5]);
+                    let open = select step {{ 2 | 3 => false, _ => true }};
+                    {used}
+                }}"#
+            );
+            let (values, _) = run_delta(&code, mode).await?;
+            assert_eq!(
+                as_i64s(&values),
+                [1, 2, -1, -1, 3, 4],
+                "{used} of {arm}, {mode:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+modes!(nested_hof_over_a_function_variable_pauses_not_deletes);
+
+// A recursion entered from a function handed to one of its own functions: the
+// calls that led to it are not its depths, and closing them pauses.
+async fn rec_under_its_own_callback_leaves_the_caller_paused(mode: Mode) -> Result<()> {
+    let cases: [(&str, &[i64]); 2] = [
+        (
+            r#"{
+                let mut k: fn(n: i64, body: fn(x: i64) -> i64, x: i64) -> i64 = never();
+                let mut f: fn(n: i64) -> i64 = never();
+                f <- |n| k(n - 1, |x| x, n);
+                k <- |n, body, x| select n { 99 => body(x), 0 => 0, 98 => -1, _ => f(n) };
+                let step = array::iter(once((k, f)) ~ [0, 1, 2, 3, 4, 5]);
+                let sel = select step { 2 | 3 => 98, _ => 99 };
+                k(sel, |x| count(x) + f(x ~ 5), step)
+            }"#,
+            &[1, 2, -1, -1, 3, 4],
+        ),
+        (
+            r#"{
+                let mut h0: fn(show: bool, body: fn(x: i64) -> i64, x: i64) -> i64 = never();
+                h0 <- |show, body, x| select show { true => body(x), false => -1 };
+                let mut f: fn(n: i64, e: i64) -> i64 = never();
+                f <- |n, e| count(e)
+                    + (select n { 0 => 0, _ => h0(true, |x| f(x, e), n - 1) });
+                let step = array::iter(once((h0, f)) ~ [0, 1, 2, 3, 4, 5]);
+                let open = select step { 2 | 3 => false, _ => true };
+                h0(open, |x| f(2, x), step)
+            }"#,
+            &[3, 6, -1, -1, 9, 12],
+        ),
+    ];
+    for (code, expected) in cases {
+        let (values, _) = run_delta(code, mode).await?;
+        assert_eq!(as_i64s(&values), expected, "{code} {mode:?}");
+    }
+    Ok(())
+}
+
+modes!(rec_under_its_own_callback_leaves_the_caller_paused);
+
 // Nested HOF calls where the callback arrives inside a struct, behind a `&`
 // reference, or invoked through a nested closure pause and resume rather than
 // deleting state.

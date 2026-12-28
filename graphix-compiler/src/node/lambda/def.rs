@@ -786,6 +786,13 @@ pub enum DefOrigin {
 }
 
 impl DefOrigin {
+    fn source(&self) -> Option<&SourceData> {
+        match self {
+            DefOrigin::Source { data, .. } => data.get(),
+            DefOrigin::Runtime(_) => None,
+        }
+    }
+
     pub fn spec(&self) -> Option<&Arc<Expr>> {
         match self {
             DefOrigin::Source { data, .. } => data.get().map(|d| &d.spec),
@@ -930,6 +937,22 @@ impl LambdaDef {
             DefOrigin::Source { body_lexical, .. } => body_lexical.get().cloned(),
             DefOrigin::Runtime(_) => None,
         }
+    }
+
+    /// [`Self::body_scope`], also of a definition no instance of which was
+    /// built since an image restored it.
+    pub(crate) fn body_lexical(&self) -> Option<&ModPath> {
+        let DefOrigin::Source { data, body_lexical, .. } = &self.origin else {
+            return None;
+        };
+        if let Some(lexical) = body_lexical.get() {
+            return Some(lexical);
+        }
+        let spec = &data.get()?.spec;
+        Some(
+            body_lexical
+                .get_or_init(|| self.scope.append_place("fn", spec, None).lexical),
+        )
     }
 
     pub(crate) fn captured_ids(&self, f: &mut impl FnMut(BindId)) {
@@ -1220,17 +1243,16 @@ impl LambdaDef {
         mode: BindMode<'_>,
         tid: ExprId,
     ) -> Result<Box<dyn Apply>> {
-        let DefOrigin::Source { flags, data, body_lexical, .. } = &self.origin else {
-            let DefOrigin::Runtime(init) = &self.origin else { unreachable!() };
-            return init(scope, ctx, args, mode, tid);
+        let flags = match &self.origin {
+            DefOrigin::Source { flags, .. } => flags,
+            DefOrigin::Runtime(init) => return init(scope, ctx, args, mode, tid),
         };
-        let Some(source) = data.get() else {
+        let (Some(source), Some(lexical)) = (self.origin.source(), self.body_lexical())
+        else {
             bail!("a restored definition's body did not decode")
         };
+        let lexical = lexical.clone();
         let SourceData { body, spec, enclosing } = source;
-        let lexical = body_lexical
-            .get_or_init(|| self.scope.append_place("fn", spec, None).lexical)
-            .clone();
         let env = match mode {
             BindMode::Definition => self.env.clone(),
             BindMode::Static { .. } => {

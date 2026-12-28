@@ -328,6 +328,21 @@ pub fn build_only_refusal(msg: &str) -> bool {
     BUILD_ONLY_REFUSALS.iter().any(|h| msg.contains(h))
 }
 
+impl CompileCtx {
+    /// Each binding the value of `id` may be read from, and whether it may
+    /// also be a function made where `id` is bound or written.
+    pub(crate) fn each_value_read(&self, id: BindId, f: &mut dyn FnMut(BindId)) -> bool {
+        let map = self.bind_reads.lock();
+        let Some(reads) = map.get(&id) else { return false };
+        reads.ids.iter().for_each(|id| f(*id));
+        // a write's reads are recorded with what the lambdas in it capture
+        if self.var_written(id) {
+            reads.captures.iter().for_each(|id| f(*id))
+        }
+        reads.untraced || !reads.captures.is_empty()
+    }
+}
+
 fn var_varies(
     id: BindId,
     bind_reads: &TrackedMap<BindId, BindReads>,

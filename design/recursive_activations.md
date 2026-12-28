@@ -211,15 +211,26 @@ whole-recursion pause and external calls in the deselected arm retain.
 A call site is recognized as recursive both statically (`is_recursive_edge`
 on SCCs in `analysis::tail_loops`) and dynamically at run time
 (`is_runtime_recursive`, marked via `ExecCtx::with_active_call` when a
-dynamic call repeats an active `(caller source, callee lambda)` edge, when
-a lambda calls itself directly across a dynamic edge, or when an active
-lambda is re-entered across a dynamic call without having stepped through a
-function passed in its own arguments, covering single-turn variable, direct
-HOF self-recursion, and dynamic mutual recursion including functions with
-`fn(..)`, `Any`, container, or generic parameters, closure-argument
-recursion, and collection-callback recursion without mistaking nested uses
-of a higher-order function such as `array::map` or a data-dispatched view
-for recursion).
+dynamic call enters a function already active above it).
+
+A function entered again under itself is a recursion, whose depths are
+deleted, or a nested use of a higher-order function (`panel(a, || panel(b,
+..))`, `array::map` in its own callback), whose arms pause. What tells them
+apart is where the function that makes the call came from
+(`ctx/reentry.rs`): the call is a **nested use** iff it is written in a
+function the outer activation was handed, or in one such a function made or
+named; else the outer activation's own text led back to itself. The calls
+between the two activations are traced from the outer one down, each callee
+expression followed through the names it reads: a `let`, a pattern's binding
+and a written variable to what they read (`CompileCtx::bind_reads`), a formal
+to the argument of its call, any other name to the text it stands in. So
+another name for a function (`let h = b; h(..)`), a field, a reference or a
+helper that hands it back changes nothing, and neither does a function an
+argument also happens to hold. Only a callee that may be either (`select c {
+true => body, false => leaf }`) is decided by the values: the one a name of
+its own text holds is not handed. A dynamic call that repeats an edge
+(`(caller source, callee)`) marks its cycle's first call too; one that only
+re-enters marks the calls since.
 Sleep is still pause for arms that PERSIST — an arm is a fixed position
 (pause/resume), a recursion depth is a transient invocation
 (delete/fresh). The JIT twin is `FusedKernel::update`'s reclaim of
@@ -236,7 +247,10 @@ shrink, pure or not. Pins:
 `rec_mutual_dynamic_shrink_deletes_unreached_depths`,
 `rec_closure_arg_shrink_deletes_unreached_depths`,
 `rec_collection_callback_shrink_deletes_unreached_depths`,
+`rec_mutual_dynamic_by_another_name_deletes_unreached_depth`,
 `static_nested_hof_pauses_not_deletes`,
+`nested_hof_over_a_function_variable_pauses_not_deletes`,
+`rec_under_its_own_callback_leaves_the_caller_paused`,
 `rec_pure_depth_swing_answers_each_cycle`,
 `rec_regrown_depth_reads_its_capture_as_it_stands`.
 
