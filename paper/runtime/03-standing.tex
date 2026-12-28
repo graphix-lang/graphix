@@ -11,33 +11,36 @@ A value in the implementation is a \sym{Value} of the netidx value library: sixt
 bytes, a discriminant word and a payload word, where the payload is a scalar or a
 pointer to shared data. The discriminant uses its low bits only. A \sym{TagValue} is
 the same two words with a \emph{tag} in the top byte of the discriminant word.
-Three bits of the tag are used:
+Four bits of the tag are used:
 
 \begin{center}\small
-\begin{tabular}{@{}lllll@{}}
+\begin{tabular}{@{}llllll@{}}
 \toprule
-\sym{Tag} & \sym{STALE} (bit 61) & \sym{TAINT} (bit 62) & \sym{MOVED} (bit 60) & the model's production \\
+\sym{Tag} & bottom (62) & stale (61) & unmoved (60) & not genuine (59) & the model's production \\
 \midrule
-\sym{FIRED} & 0 & 0 & 0 & $\F\,v$ \\
-\sym{STALE} & 1 & 0 & 0 & $\St\,v$ \\
-\sym{MOVED} & 1 & 0 & 1 & $\St\,v$, recomputed by a wake \\
-\sym{FRESH_BOTTOM} & 0 & 1 & 0 & $\F\bot$ \\
-\sym{STALE_BOTTOM} & 1 & 1 & 0 & $\St\bot$ \\
+\sym{FIRED} & 0 & 0 & 0 & 0 & $\F\,v$ \\
+\sym{CAUGHT_UP} & 0 & 0 & 0 & 1 & $\F\,v$, of an earlier event \\
+\sym{MOVED} & 0 & 1 & 0 & 1 & $\St\,v$, recomputed by a wake \\
+\sym{STALE} & 0 & 1 & 1 & 1 & $\St\,v$ \\
+\sym{FRESH_BOTTOM} & 1 & 0 & 0 & 0 & $\F\bot$ \\
+\sym{STALE_BOTTOM} & 1 & 1 & 1 & 1 & $\St\bot$ \\
 \bottomrule
 \end{tabular}
 \end{center}
 
 \noindent Bottom is the \sym{TAINT} bit over a placeholder payload, so it needs no
-word of its own. \sym{MOVED} is kept only under
-\sym{STALE} (\sym{Tag::from_raw} drops it from a fire). Erasing \sym{MOVED} maps every
-tag to one of the model's four kinds. The native code of Section~\ref{sec:fusion}
+word of its own. A \sym{CAUGHT_UP} fire is one a \gx{seq} step's start delivers of a
+value that already stood; only \gx{await} tells it from another fire. Below, the
+\emph{moved bit} is the unmoved one read inverted under a set stale bit. Erasing it and
+the caught-up mark maps every tag to one of the model's four kinds. The native code of Section~\ref{sec:fusion}
 reads and writes the same two words with the same bits, so a production crosses
 between the walker and a kernel with no conversion but a bottom's placeholder.
 
-Tags combine as productions do. \sym{Tag::join} ORs the bottom bit, ANDs the stale
-bit, so that one fired input makes a fire, and keeps the moved bit only where the
-join is \emph{quiet}, that is standing, with no input fired, and an input moved. This is the model's $\otimes$ with a third bit
-beside it.
+Tags combine as productions do. Each of the first four rows has the bits of the one
+above it and one more, so \sym{Tag::join} ORs the bottom bit and ANDs the other
+three: one fired input makes a fire, and a join is moved only where it is \emph{quiet},
+that is standing, with no input fired, and an input moved. This is the model's
+$\otimes$ with two marks beside it.
 
 \subsection{Riding}
 

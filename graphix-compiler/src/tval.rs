@@ -18,7 +18,7 @@ use std::{fmt, marker::PhantomData, mem::ManuallyDrop, sync::LazyLock};
 pub(crate) const TAG_MASK: u64 = 0xFF00_0000_0000_0000;
 
 /// The tag byte of a [`TagValue`]. The kernel's disc constants
-/// (`fusion/emit.rs` `STALE`/`TAINT`) are these bits `<< 56`.
+/// (`fusion/emit/abi.rs` `TAINT`/`QUIET`) are these bits `<< 56`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tag(u8);
 

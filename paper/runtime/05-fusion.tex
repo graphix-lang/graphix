@@ -97,10 +97,8 @@ Section~\ref{sec:forking}, and calls the native code when a feeder fired or move
 cycle is a birth, a wake or a step, when the kernel itself woke, or when the set of
 feeders that stand bottom has changed, which it has before the first run.
 Otherwise it rides its resident, as any node does. Inside, the native code computes
-the tags as the walker's nodes do: where the walker joins tags it ORs the bottom and
-moved bits and ANDs the stale bit. It does not clear the moved bit beside a fire as
-\sym{Tag::join} does, but the bit means nothing there: a tag is moved only when it is
-also stale (\sym{Tag::moved}), and \sym{Tag::from_raw} drops the bit from a fire.
+the tags as the walker's nodes do: where the walker joins tags it ORs the bottom bit
+and ANDs the other three, as \sym{Tag::join} does.
 
 What the region's nodes would hold, the kernel holds in an array of words that starts
 at zero: the length an array or list traversal saw last, the map a map traversal saw

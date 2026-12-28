@@ -393,7 +393,7 @@ def constants():
     mask = int(re.search(r'const TAG_MASK: u64 = (0x[0-9A-Fa-f_]+);', tval)
                .group(1).replace('_', ''), 16)
     shift = (mask & -mask).bit_length() - 1
-    for bit in ('STALE_BIT', 'TAINT_BIT', 'MOVED_BIT'):
+    for bit in ('TAINT_BIT', 'STALE_BIT', 'UNMOVED_BIT', 'NOT_GENUINE_BIT'):
         v = int(re.search(rf'const {bit}: u8 = (0x[0-9A-Fa-f]+);', tval).group(1), 16)
         out[f'{bit}.disc_bit'] = shift + v.bit_length() - 1
     return out
