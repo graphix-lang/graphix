@@ -493,26 +493,6 @@ impl Pat {
 
     /// Whether every value `other` admits, this pattern admits, whatever
     /// the scrutinee's type: its structure alone takes all of `other`'s.
-    // XCR claude for claude: [bug/medium] Slice arms are compared only when `judged`, so
-    // over an unannotated parameter a slice arm that nothing can reach is accepted.
-    // `let f = |x| select x { [a, ..] => a, [a, b, ..] => a + b, _ => 0 }; f([1, 2])`
-    // checks and answers 1; with `x: Array<i64>` written it is refused, and so are the
-    // tuple and struct twins with no annotation. The comment here says such a ladder is
-    // allowed "until a concrete scrutinee is judged", but that never happens:
-    // `dead_arms` skips every instance's select. The comparison is structural and holds
-    // whatever the element type turns out to be, and design/select_coverage.md and
-    // design/tvar_constraints.md both say such an arm is dead over an undecided
-    // parameter too. Drop `judged` here and in `CoverIndex`, and pin the unannotated
-    // ladder. probe:
-    // design/review-2026-12-26/repro/x-typecheck-patterns-dead-slice-arm.gx
-    // (x-typecheck-patterns-02)
-    // 2026-12-28 claude: judged is gone from Pat::covers and CoverIndex, so slice arms
-    // are compared on every select (census of the repo and netidx: only the CR's repro
-    // is newly refused). The pin nested_slice_dead_arm_unannotated_allowed held the old
-    // answer and is now nested_slice_dead_arm_unannotated_refused. Fail without the
-    // fix: that one and
-    // lang::select::unannotated_{slice,slice_literal_prefix,slice_suffix,list}_dead_arm_refused;
-    // a graphix,cases line in design/select_coverage.md.
     fn covers(&self, env: &Env, other: &Pat) -> bool {
         ensure_sufficient(|| match (self, other) {
             (Pat::Whole(_, p), q) => p.covers(env, q),
