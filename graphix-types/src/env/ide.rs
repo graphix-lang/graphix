@@ -25,6 +25,16 @@ impl Env {
         }
     }
 
+    // CR claude for claude: [bug/low] Find-references misses reads in an `on` or
+    // `seq` text whose cell's `written` is a path. In
+    // `on k { self::n + self::n }` the language server records the first only,
+    // the lowering's own sample: a read redirected to the cell records nothing,
+    // the lookup below taking `written` as one segment. A name a `use` imports
+    // shares its path's cell, so where the path is noted first, as in
+    // `{ let a = m::x; let f = |z| { use m::x as o; o + z }; .. }`, nothing is
+    // recorded at `o` either. A simple name is recorded at each site.
+    // probe: design/review-2026-12-26/repro/fix27-h-path-read-unreferenced.gx
+    // (fix27-h-01)
     /// A reference written in the source. One a lowering redirected to a
     /// cell of its own is told under the name written there: the binding
     /// that name resolves to, or the cell, when the seq declared the name.

@@ -1,0 +1,10 @@
+// The language server records a path read in an `on` text once, not at each place it is written.
+// Command: ask an editor for the references of `n`, or read `ide.references` of a check.
+// Expected: `o` and both `self::n` reads.
+// Observed: `o` and the first `self::n` only.
+let n = 1;
+let k = sys::time::after_idle(duration:10.ms, 0);
+on k {
+    let f = |z: i64| { use self::n as o; let q = 0; o + z + q };
+    self::n + self::n + f(0)
+}
