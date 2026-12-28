@@ -899,15 +899,27 @@ impl Type {
     /// Whether a call of `tid` (`Display`) takes every union of types within
     /// the bound `c`: `c` declares it, or no two of those share a form and
     /// none holds a function. A `part` is one type only; a tuple, struct or
-    /// variant with one part that is not varies as that part does.
+    /// variant with one part that is not varies as that part does. `seen`
+    /// holds the answer for each named type and union asked, `false` while it
+    /// is asked, which is where a recursive type comes back to.
     fn unions_dispatch(
         env: &Env,
         tid: TraitId,
         c: &Self,
         part: bool,
-        seen: &mut AHashSet<TypeDefId>,
+        seen: &mut AHashMap<(u128, bool), bool>,
     ) -> Result<bool> {
-        let parts = |mut varies: bool, seen: &mut AHashSet<TypeDefId>| -> Result<bool> {
+        #[cfg(test)]
+        UNION_STEPS.with(|n| n.set(n.get() + 1));
+        let key = matches!(c, Self::Ref(_) | Self::Set(_))
+            .then(|| (sub::identity(env, c), part));
+        if let Some(key) = key {
+            if let Some(ans) = seen.get(&key) {
+                return Ok(*ans);
+            }
+            seen.insert(key, false);
+        }
+        let parts = |mut varies: bool, seen: &mut AHashMap<_, _>| -> Result<bool> {
             let mut all = Ok(true);
             c.for_each_child(&mut |t| {
                 if matches!(all, Ok(true)) {
@@ -919,7 +931,7 @@ impl Type {
             });
             all
         };
-        ensure_sufficient(|| match c {
+        let ans = ensure_sufficient(|| match c {
             Self::Bottom => Ok(true),
             Self::Settled(s) => Self::unions_dispatch(env, tid, &s.typ, part, seen),
             Self::Primitive(p) => Ok(!p
@@ -929,15 +941,10 @@ impl Type {
                 if let Some(o) = env.trait_of_ref(tr) {
                     return Ok(!part && env.trait_extends(o, tid));
                 }
-                let Some((def, body)) = c.lookup_ref_probe(env) else {
+                let Some((_, body)) = c.lookup_ref_probe(env) else {
                     return Ok(false);
                 };
-                if !seen.insert(def) {
-                    return Ok(false);
-                }
-                let ans = Self::unions_dispatch(env, tid, &body, part, seen);
-                seen.remove(&def);
-                ans
+                Self::unions_dispatch(env, tid, &body, part, seen)
             }
             Self::Rigid(r) if !part => {
                 let key = (tid, r.slot_addr());
@@ -975,7 +982,11 @@ impl Type {
             | Self::Abstract { .. } => parts(false, seen),
             Self::Tuple(_) | Self::Struct(_) | Self::Variant(..) => parts(!part, seen),
             _ => Ok(false),
-        })
+        })?;
+        if let Some(key) = key {
+            seen.insert(key, ans);
+        }
+        Ok(ans)
     }
 
     /// Whether visible impl(s) of `tid` cover every non-bottom subtype of
@@ -1790,3 +1801,12 @@ fn find_impl_in(
     }
     Ok(None)
 }
+
+#[cfg(test)]
+thread_local! {
+    static UNION_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[path = "trait_dispatch_test.rs"]
+mod test;

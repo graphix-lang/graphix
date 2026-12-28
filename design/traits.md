@@ -359,9 +359,10 @@ as `<` and `==` do, so the body is checked once. `Display::fmt` alone does
 not take every union (it is refused, as a user's trait is, where two members
 share a runtime form or one holds a function), so a declared variable takes
 it only where its bound says so: the bound is `Display`, or admits no such
-union (`Type::unions_dispatch`: `Number` and `[i64, string]` do, `Ordered`
-and `Array<Ordered>` do not). That holds in any body; the head of an `Eq` or
-`Ord` impl may not name `Display`, so its methods write `"[x]"`. Pins
+union (`Type::unions_dispatch`: `Number` and `[i64, string]` do, `Ordered`,
+`Array<Ordered>` and a recursive type do not). That holds in any body; the
+head of an `Eq` or `Ord` impl may not name `Display`, so its methods write
+`"[x]"`. Pins
 `lang::traits::d100_*`, `display_fmt_*`.
 
 Because one impl covers every instantiation and its bounds survive

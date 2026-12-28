@@ -9394,6 +9394,29 @@ run!(
 );
 
 run!(
+    display_fmt_of_a_recursive_bound_refused,
+    r#"{
+        type Node = {v: i64, next: [Node, null]};
+        let show = 'q: Node |x: 'q| Display::fmt(x);
+        show({v: 1, next: null})
+    }"#,
+    refused("write 'q: Node + Display");
+    FuseExpect::None
+);
+
+run!(
+    display_fmt_of_a_bound_that_names_one_type_twice,
+    r#"{
+        type Node = {v: i64, next: [Node, null]};
+        type Two<'a> = ('a, 'a);
+        let node = 'q: Node + Display |x: 'q| Display::fmt(x);
+        let two = 'q: Two<Two<i64>> |x: 'q| Display::fmt(x);
+        (node({v: 1, next: null}), two(((1, 2), (3, 4))))
+    }"#,
+    prints(r#"["{next: null, v: 1}", "((1, 2), (3, 4))"]"#)
+);
+
+run!(
     d100_eq_parametric_display_fmt_of_unlike_members_accepted,
     r#"{
         type T<'a: [i64, string]> = Abstract<'a>;
