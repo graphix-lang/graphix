@@ -454,13 +454,29 @@ println([red, red]);
 println({fg: red, n: 3})
 </code></pre>
 <p>Outside core only an abstract type may implement a core trait (the
-rule of the previous section). A core trait's method runs inside the comparison or the print, as many
+rule of the previous section). For a parametric abstract type
+<code>T&lt;'a, ..&gt;</code>, an <code>Eq</code> or <code>Ord</code> implementation must be uniform across all
+instantiations of <code>T</code>: it takes <code>T</code>'s own distinct parameters with no
+concrete specialization (<code>impl Eq for Opt&lt;i64&gt;</code> is refused), adds no
+bounds beyond what <code>T</code> itself declares, and every parameter bound must
+be union-closed (<code>Any</code>, <code>Ordered</code>, <code>Discernible</code>, <code>Data</code>, <code>NoError</code>,
+<code>Concrete</code>, <code>Number</code>, <code>Real</code>, <code>Int</code>, <code>Primitive</code>, and concrete types or
+unions — not <code>Singleton</code>, <code>OneNumber</code>, <code>Function</code>, <code>JsonData</code>,
+<code>TomlData</code>, <code>PackData</code>, or any trait, including <code>Eq</code>/<code>Ord</code>/<code>Display</code>),
+and its methods must typecheck when two distinct instantiations meet as
+a union (use <code>&lt;</code>/<code>&gt;</code>/<code>==</code> or <code>"[...]"</code> rather than <code>Ord::cmp</code>/<code>Eq::eq</code>/
+<code>Display::fmt</code> on a parametric payload). That guarantees mixed
+instantiations of <code>T</code> (for example under <code>Any</code> or a union <code>[T&lt;i64&gt;, T&lt;string&gt;]</code>) compare through that single implementation rather than
+falling back to structural comparison. <code>Display</code> and <code>Cast</code> remain free
+to specialize or add bounds.</p>
+<p>A core trait's method runs inside the comparison or the print, as many
 times as the comparison needs, a sort or a map lookup included, so core
 declares it <code>#[pure]</code>: a body that counts, prints, waits on a timer, or
 captures a <code>let mut</code> binding (written or not) is a compile error. Any
-value <code>let</code> captured by a core-trait implementation must also be evaluated
-before any use of the type in the same compilation unit — declare such
-constants above the first use (or above the <code>type</code> declaration). Direct
+<code>let</code> captured by an <code>Eq</code>, <code>Ord</code>, <code>Display</code>, or <code>Cast</code> implementation
+must stand above the first statement that mentions the type (other than
+the type's own declaration and the <code>let</code> itself) — declare such
+constants right after the <code>type</code> declaration or above it. Direct
 self-dispatch inside an <code>Eq</code>, <code>Ord</code>, or <code>Display</code> implementation (<code>a == b</code>, <code>a &lt; b</code>, <code>"[w]"</code>) is also refused at compile time — compare or format
 the payload (<code>a.0</code>) instead (structural recursion on pattern-bound
 sub-values in <code>select</code> arms stays allowed), and an <code>Eq::hash</code> returning
@@ -492,7 +508,8 @@ when they were built, any map already keyed by a type before a late
 dynamic module reload changes a <code>sig</code>-declared <code>Ord</code> keeps its
 previous order and must be rebuilt (for example with
 <code>map::from_array(map::to_array(m))</code>) for lookups to use the new order;
-the compiler warns when a late or reloaded <code>impl Ord</code> is registered.</p>
+the compiler warns when a late <code>impl Ord</code> is registered or when a
+dynamic module reload changes the <code>Ord</code> method's text.</p>
 <p>If an implementation produces no value for some pair (an error
 dropped with <code>$</code>, say), the comparison still needs an answer that
 preserves the total order — for the comparison operators (<code>==</code>, <code>!=</code>,
