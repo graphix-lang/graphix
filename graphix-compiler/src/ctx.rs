@@ -385,6 +385,14 @@ impl Resolving {
 /// Maximum number of nested static instantiations of the same `def`
 /// at distinct identities or parameter types before falling back to a lazy dynamic edge.
 const MAX_REENTRY_DEPTH: usize = 16;
+// CR claude for claude: [perf/low] A recursion of many arms is built two levels deep
+// whatever its width, so its instances go with the square of its arms: the budget is not
+// read before the second instantiation, and leaves out the fan-out of the first. An
+// evaluator whose N arms each hand it to a helper of their own makes 318, 1083 and 3963
+// static binds for 15, 30 and 60 arms (1.7, 4.0 and 15.5 G instructions), and 02006be5a
+// about the same at 60. The fan-out of the outermost level could cap the second one by
+// itself, if the finite nests the budget lets through keep fusing. probe:
+// design/review-2026-12-26/repro/fix27-d-02-many-arms.py (fix27-d-02)
 /// Maximum product of call-site fanouts along the active chain from the
 /// second-outermost frame of a source lambda down to the current site.
 const MAX_REENTRY_BUDGET: usize = 8;
@@ -518,6 +526,12 @@ impl CompileCtx {
     /// Whether an instantiation written at `source` is currently resolving.
     pub(crate) fn is_resolving_source(&self, source: ExprId) -> bool {
         self.resolving_lambdas.lock().iter().any(|f| f.source == source)
+    }
+
+    /// Whether any instantiation currently resolving is inside another of the same
+    /// source. Only the fan-outs from one such on count against the re-entry cap.
+    pub(crate) fn is_resolving_again(&self) -> bool {
+        self.resolving_lambdas.lock().iter().any(|f| !f.first)
     }
 
     /// The definition of each instantiation currently resolving.

@@ -246,7 +246,7 @@ fn fn_def_fingerprint(def: &LambdaDef, ctx: &CompileCtx) -> u64 {
 // .._of_a_handed_helper_native.
 /// How many calls of the body of `apply`, and of the defaults in `args`, make
 /// a recursion's tree branch: each of a definition being resolved, or that
-/// leads back into one.
+/// leads back into one. 1 where the cap has no use for the number.
 fn body_call_fanout<'a>(
     ctx: &CompileCtx,
     apply: &'a dyn Apply,
@@ -254,6 +254,9 @@ fn body_call_fanout<'a>(
     source: ExprId,
     ftype: &FnType,
 ) -> usize {
+    if !ctx.is_resolving_again() {
+        return 1;
+    }
     let mut calls: SmallVec<[&'a CallSite; 8]> = SmallVec::new();
     let mut visit = |node: &'a Node| {
         fusion::for_each_node(node, &mut |n| {

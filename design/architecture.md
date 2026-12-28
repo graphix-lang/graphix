@@ -205,9 +205,12 @@ a recursion that hands down no new function is one level of it, and is built
 whole. A body's fan-out (`body_call_fanout`) is the number of its calls that
 make the tree branch: those of a definition being resolved, and those that lead
 back into one, by a function the call is handed or by one its callee captures.
+It is worked out only inside a second instantiation of some source
+(`is_resolving_again`), the only place the budget reads it.
 So a recursion with a helper per arm is built a few levels deep however many
 arms it has. A trait method that calls itself on parts of its receiver has a
-fan-out of 1 where the parts are together a smaller type than the whole (`walks_a_type`):
+fan-out of 1 where the parts are together a smaller type than the whole
+(`walks_a_type`):
 it makes no more instances than the type has parts. One that takes a part
 twice, as in two arms of a select, makes a tree and is counted as one. A
 capped collection call that does not lead back is resolved again where
@@ -219,9 +222,10 @@ there would build level after level without end. It leads back
 (`CallSite::leads_back`) by a name written in that definition's own body,
 through a function parameter bound to it once it was being resolved (a
 function handed to itself, or a helper handed the recursion), whatever name
-a `let` gives the parameter (`fn_forward_resolutions`), or by a cycle of definitions (two traits' methods); a name written
-outside it is one level of a nest, so a nest of a recursive helper, or
-of one that calls a trait method, still fuses. An instantiation
+a `let` gives the parameter (`fn_forward_resolutions`), or by a cycle of
+definitions (two traits' methods); a name written outside it is one level
+of a nest, so a nest of a recursive helper, or of one that calls a trait
+method, still fuses. An instantiation
 snapshots its def's `LambdaIds`.
 Never special-case collection intrinsics here. A bind at
 run time (a fresh activation, a collection slot, a dynamic call)
