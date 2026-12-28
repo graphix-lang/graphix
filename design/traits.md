@@ -447,7 +447,9 @@ representation too (comparing a wrapper compares what it wraps), or by reading
 a name whose own text mentions it, so the call `f(1)` of a function that
 compares is a use where the `let f` is not; no call is followed. A `trait` or
 an `impl` that mentions the type is a use where it stands, since a call of its
-methods need not name the type. The refusal names the `let` and says to move it
+methods need not name the type. A `let` inside a captured one's initializer is
+part of that initializer: it needs no place of its own and is never the one
+named. The refusal names the `let` and says to move it
 above the use, or, where its own initializer is the use, to have it only
 build values (pins `lang::traits::core_trait_reads_*`,
 `core_trait_capture_*`). A dynamic module may not implement a core trait for a

@@ -8720,6 +8720,44 @@ run!(
     prints("[true, false]")
 );
 
+// The `let`s inside the initializer of the one a method reads are part of it:
+// they need no place of their own, and a refusal names the outer one.
+run!(
+    core_trait_capture_whose_initializer_is_a_block_that_builds,
+    r#"{
+        type P = Abstract<i64>;
+        let (k, _) = {
+            let one = P(1);
+            let off = 10;
+            let part = { let deep = P(off); [deep, one] };
+            let near = |x| x == one;
+            (P(off), (part, near))
+        };
+        impl Eq for P { let eq = |a, b| a.0 % k.0 == b.0 % k.0 };
+        (P(1) == P(11), P(1) == P(2))
+    }"#,
+    prints("[true, false]")
+);
+
+run!(
+    core_trait_capture_whose_block_reads_the_type_refused,
+    r#"{ type P = Abstract<i64>; let k = { let one = P(11); let off = 1; P(one.0 - off) }; impl Eq for P { let eq = |a, b| a.0 % k.0 == b.0 % k.0 }; P(1) == P(11) }"#,
+    refused("captures `k` (declared at line: 1, column: 44), whose own initializer uses `P` at line: 1, column: 82 (`one.0`), before `k` has a value; have `let k` only build values");
+    FuseExpect::None
+);
+
+run!(
+    core_trait_capture_whose_block_computes_above_the_type,
+    r#"{
+        type P = Abstract<i64>;
+        let n = { let one = 11; let off = 1; one - off };
+        let k = P(n);
+        impl Eq for P { let eq = |a, b| a.0 % k.0 == b.0 % k.0 };
+        (P(1) == P(11), P(1) == P(2))
+    }"#,
+    prints("[true, false]")
+);
+
 run!(
     core_trait_capture_below_a_call_into_a_module_refused,
     refused("(`a::g(12)`); move `let k` above the use"),
