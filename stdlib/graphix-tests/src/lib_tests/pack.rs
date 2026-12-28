@@ -952,6 +952,29 @@ run!(
     FuseExpect::Jit
 );
 
+// `Any` or `array` in another part, where it holds plain data, changes nothing
+// of that: the member that reads the whole value back is the one.
+run!(
+    pack_reads_an_abstract_beside_a_part_of_any_type,
+    r#"{
+    type W = Abstract<i64>;
+    impl Cast for W {};
+    type A1 = {p: Any, x: Any};
+    type A2 = {p: Any, x: W};
+    type A = [A1, A2];
+    let a: Array<A> = [{p: 1, x: W(1)}, {p: [2], x: "s"}];
+    let a_back: Array<A> = pack::read(pack::write_bytes(a)$)$;
+    type B1 = `B(array, Any);
+    type B2 = `B(array, Array<W>);
+    type B = [B1, B2];
+    let b: Array<B> = [`B([1], [W(1)]), `B([1], 2)];
+    let b_back: Array<B> = pack::read(pack::write_bytes(b)$)$;
+    "[a_back] [b_back]"
+}"#,
+    prints(r#""[{p: 1, x: W(1)}, {p: [2], x: \"s\"}] [`B([1], [W(1)]), `B([1], 2)]""#);
+    FuseExpect::Jit
+);
+
 // What was written as one member and that member's `from_value` refuses is
 // an error, never another member.
 run!(

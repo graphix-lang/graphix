@@ -120,10 +120,10 @@ back through its cast (`data_target`).
 **Casts.** Marked data (pack, db, `str::parse`) reads as the member of a
 union it was written as: one its stored form is a value of, an abstract
 type holding what carries its tag (`CastCx::written_as`, `is_a` under
-`IsAFlags::Stored`). A member every part of which says so comes before one
-that holds it through a part taking any value (`Any`, an open variable, the
-primitive `array`, `map` or `error`), which would read an abstract as its
-data. A member it was written as that refuses it (a `from_value`'s error)
+`IsAFlags::Stored`). A part taking any value (`Any`, an open variable, the
+primitive `array`, `map` or `error`) reads an abstract as its data, so a
+member that reads the whole value back comes before one with an abstract
+under such a part. A member it was written as that refuses it (a `from_value`'s error)
 is the answer, never another member. Only a value written as no member (by
 an older or newer declaration) converts, as all other data does.
 

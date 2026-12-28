@@ -243,6 +243,12 @@ impl Form {
 // pack_refused_by_the_member_that_was_written_is_an_error} and
 // lib_tests::db::db_reads_the_member_that_was_written_beside_an_abstract. Cost held by
 // a_stored_value_of_a_recursive_type_is_placed_in_one_walk.
+// 2026-12-28 claude: Review: a member with `Any` or `array` in one part was passed over
+// whatever that part held, so `{p: 1, x: W(1)}` over `[{p: Any, x: Any}, {p: Any, x:
+// W}]` still came back with x 1. An open part now holds data with no abstract in it
+// (IsAHist::open_holds). Fails without it:
+// lib_tests::pack::pack_reads_an_abstract_beside_a_part_of_any_type, and the random
+// unions, which now hold `Any` and `array`.
 /// Whether `t` may read `v` without leaving `v`'s runtime class, which a
 /// union tries before any conversion across classes.
 pub(super) fn in_own_class(

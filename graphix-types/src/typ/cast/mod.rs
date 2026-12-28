@@ -45,7 +45,8 @@ pub enum IsAFlags {
     /// rather than "could v inhabit it".
     Strict,
     /// `v` is marked data, in which an abstract value is data tagged with
-    /// its type's name: an abstract type holds what carries its tag.
+    /// its type's name: an abstract type holds what carries its tag, and
+    /// under `Strict` an open type (`Any`, `array`) holds what has none in it.
     Stored,
 }
 
@@ -508,7 +509,7 @@ impl CastCx {
     }
 
     /// Whether the marked data `v` may be what a value of `t` was written
-    /// as; under `Strict`, where every part of `t` says so.
+    /// as; under `Strict`, where `t` reads it back whole.
     fn written_as(
         &mut self,
         env: &Env,
@@ -553,6 +554,34 @@ pub(super) struct IsAHist {
     met: AHashMap<((super::TypeDefId, usize), usize, BitFlags<IsAFlags>), Met>,
     expanded: AHashMap<(super::TypeDefId, usize), (TypSlice<Type>, Option<Type>)>,
     cuts: usize,
+    /// The marked data found to hold an abstract value.
+    abstracts: AHashSet<usize>,
+}
+
+impl IsAHist {
+    /// Whether a type that says nothing of what it holds may hold `v`.
+    fn open_holds(&mut self, flags: BitFlags<IsAFlags>, v: &Value) -> bool {
+        !flags.contains(IsAFlags::Strict)
+            || (flags.contains(IsAFlags::Stored) && !self.holds_abstract(v))
+    }
+
+    fn holds_abstract(&mut self, v: &Value) -> bool {
+        if !matches!(v, Value::Array(_) | Value::Map(_) | Value::Error(_)) {
+            return false;
+        }
+        let at = (v as *const Value).addr();
+        let r = self.abstracts.contains(&at)
+            || rep::abstract_data(v).is_some()
+            || rep::map_parts(v, &mut |c| match self.holds_abstract(c) {
+                true => Err(()),
+                false => Ok(None),
+            })
+            .is_err();
+        if r {
+            self.abstracts.insert(at);
+        }
+        r
+    }
 }
 
 /// A reference met at a value: being decided on the path, or decided.
@@ -1817,7 +1846,7 @@ impl Type {
         match self {
             Type::App(c, a) => match Type::app_filled(c, a) {
                 Some(t) => t.is_a_int(env, hist, flags, v),
-                None => !flags.contains(IsAFlags::Strict),
+                None => hist.open_holds(flags, v),
             },
             Type::Settled(s) => s.typ.is_a_int(env, hist, flags, v),
             Type::Hole | Type::Bound(_) => false,
@@ -1862,14 +1891,12 @@ impl Type {
                 };
                 r
             }
-            // `array`, `map` and `error` say nothing of what `v` holds
-            Type::Primitive(_)
-                if flags.contains(IsAFlags::Stored | IsAFlags::Strict)
-                    && matches!(v, Value::Array(_) | Value::Map(_) | Value::Error(_)) =>
-            {
-                false
+            Type::Primitive(t) => {
+                rep::kind(v).is_none()
+                    && t.contains(Typ::get(&v))
+                    // `array`, `map` and `error` say nothing of what `v` holds
+                    && (!flags.contains(IsAFlags::Stored) || hist.open_holds(flags, v))
             }
-            Type::Primitive(t) => rep::kind(v).is_none() && t.contains(Typ::get(&v)),
             Type::Abstract { id, params } => match v {
                 Value::Abstract(a) => {
                     match a.downcast_ref::<crate::abstract_value::GxAbstract>() {
@@ -1897,7 +1924,7 @@ impl Type {
                 }
                 v => flags.contains(IsAFlags::Stored) && names_tag(env, id, v),
             },
-            Type::Any => !flags.contains(IsAFlags::Strict),
+            Type::Any => hist.open_holds(flags, v),
             // `Any` elements: test the runtime class without walking.
             Type::Array(et)
                 if matches!(&**et, Type::Any) && !flags.contains(IsAFlags::Strict) =>
@@ -1986,10 +2013,10 @@ impl Type {
                 None => false,
             },
             Type::Param(_) | Type::Rigid(_) | Type::Scheme(_) | Type::Local(_) => {
-                !flags.contains(IsAFlags::Strict)
+                hist.open_holds(flags, v)
             }
             Type::TVar(tv) => match tv.binding() {
-                None => !flags.contains(IsAFlags::Strict),
+                None => hist.open_holds(flags, v),
                 Some(t) => t.is_a_int(env, hist, flags, v),
             },
             Type::Fn(_) => match v {

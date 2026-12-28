@@ -576,6 +576,8 @@ impl Gen {
             "Id<`Order>",
             "Id<`User>",
             "Id<`Order>",
+            "Any",
+            "array",
         ];
         let shape = self.shape(2);
         let common: Vec<&str> = shape.matches('?').map(|_| self.one(LEAVES)).collect();
@@ -622,6 +624,7 @@ impl Gen {
                         Value::Duration(triomphe::Arc::new(Duration::from_secs(5)))
                     }
                     Typ::Bytes => Value::Bytes(bytes::Bytes::from_static(&[5]).into()),
+                    Typ::Array => Value::Array([Value::I64(5)].into()),
                     t => panic!("no value of {t:?}"),
                 }
             }
@@ -659,6 +662,11 @@ impl Gen {
                 crate::abstract_value::wrap(*id, rep.name.clone(), params.clone(), inside)
             }
             Type::Ref(_) => self.value(env, &t.lookup_ref(env).unwrap()),
+            // data alone: what reads an abstract as `Any` reads its data
+            Type::Any => match self.pick(2) {
+                0 => Value::I64(5),
+                _ => Value::Array([Value::Null].into()),
+            },
             t => panic!("no value of {t}"),
         }
     }
@@ -725,7 +733,10 @@ fn stored_values_read_back_as_the_member_that_wrote_them() {
     let (mut admitted, mut refused) = (0, 0);
     with_value_hooks(&hooks, || {
         for _ in 0..4000 {
-            let t = parse_type(&g.union())
+            let union = g.union();
+            // no value here holds an abstract as `Any` does
+            let open = union.contains("Any") || union.contains("array");
+            let t = parse_type(&union)
                 .unwrap()
                 .scope_refs(&crate::expr::ModPath::root())
                 .normalize();
@@ -741,7 +752,10 @@ fn stored_values_read_back_as_the_member_that_wrote_them() {
             match t.pack_refusal(&env) {
                 Some(_) => {
                     refused += 1;
-                    assert!((0..1000).any(|_| !reads_back().0), "{t} refused needlessly");
+                    assert!(
+                        open || (0..1000).any(|_| !reads_back().0),
+                        "{t} refused needlessly"
+                    );
                 }
                 None => {
                     admitted += 1;
