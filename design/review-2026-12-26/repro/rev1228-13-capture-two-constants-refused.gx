@@ -1,0 +1,13 @@
+// Title: two constants of the type that its Ord reads are refused, with advice that cannot be followed
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// Command: graphix --no-cache rev1228-13-capture-two-constants-refused.gx
+// Expected: true. D101's words refuse it (`high` stands below `low`, which mentions the type), but nothing is read before it has a value.
+// Observed on head and base: refused, "move `let high` above the use"; swapped, it names `low`. b30e3195f: true.
+type Sev = Abstract<string>;
+let low = Sev("low");
+let high = Sev("high");
+let order = [low, high];
+let rank = |s: Sev| array::fold(array::enumerate(order), -1, |r, (i, o)| select o.0 == s.0 { true => i, false => r });
+impl Ord for Sev { let cmp = |a, b| Ord::cmp(rank(a), rank(b)) };
+println("[low < high]");
+sys::exit(sys::time::after_idle(duration:50.ms, 0))

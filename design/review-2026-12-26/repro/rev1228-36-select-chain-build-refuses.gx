@@ -1,0 +1,9 @@
+// Same cause as rev1228-36-select-chain-lost-type.gx: --check accepts what the build refuses
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// check: graphix --check rev1228-36-select-chain-build-refuses.gx   build: graphix --expand rev1228-36-select-chain-build-refuses.gx
+// expected: accepted by both (every select is exhaustive over what reaches it)
+// observed on head, base and b30e3195f: --check exits 0; the build refuses, "an instance at
+//   fn(x: `A(i64)) -> i64 of a definition typed fn(x: '_1: unbound) -> i64"
+let f0 = |x| select x { [] => 1, n => n };
+let f1 = |x| { let t = `A(f0(x)); (f0(t), f0(f0(t))) };
+f1([])

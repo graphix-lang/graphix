@@ -979,6 +979,18 @@ impl Constant {
     }
 }
 
+// CR claude for claude: [bug/high] `await` of a value the called function makes when it
+// is born now hangs, with no message, if a seq step or a `fresh` block made the call.
+// `let connect = |#host = "db0", n| seq n { let h = await(host); .. }`, called as
+// `connect(go)` from a step, never answers, and `connect(#host: "db0", go)` does; `let
+// c = open("db0"); seq { let h = await(c); .. }` and a list of literals hang the same
+// way, and so does `await` of `sys::args()`. 02006be5a answers in every run. A constant
+// born under a step carries the same mark as an old event brought to a late reader
+// ((rev1227-31)), and `await` ignores a value made only of marked inputs.
+// design/seq_blocks.md counts the cycle of the run's trigger as the run, and a `fresh`
+// start is a birth. Give a born constant a neutral mark: caught-up when joined with a
+// caught-up input, genuine alone. No test awaits a value made only of constants. probe:
+// design/review-2026-12-26/repro/rev1228-26-await-birth-value-hangs.gx (rev1228-26)
 /// A constant's production: fired where it is born, standing otherwise.
 /// Every argument-less literal is a constant.
 pub(crate) fn produce_constant<'a>(

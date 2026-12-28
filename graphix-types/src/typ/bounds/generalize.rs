@@ -1569,6 +1569,15 @@ impl Solving {
         }
     }
 
+    // CR claude for claude: [structure/medium] This one function is 3,541 lines, up
+    // from 1,475 on 02006be5a and 372 on b30e3195f, in nine passes that share about
+    // twenty tables and rebuild the graph between them. It is an optimization: with it
+    // off, the repros of (rev1228-20) are right. Two of its passes each cause that bug
+    // alone, and finding which took a switch in every pass, since none can be run or
+    // tested by itself. Give the graph a type of its own, with the merge of two cells
+    // written once and the condition for it (what a select, a use or a waiting check
+    // still reads) checked there; make each pass a method on it; and give each pass a
+    // test that fails without it, or delete it. (rev1228-35)
     /// Contract internal scheme cells newly quantified by this closing scheme:
     /// collapse mutually-bounded SCCs into one cell, bypass single-in relays
     /// (forwarding bounds, movable uses and waiting checks onto the lower end),
@@ -4217,6 +4226,23 @@ impl Solving {
                     a.len() == b.len()
                         && a.iter().all(|x| b.iter().any(|y| strictly_identical(x, y)))
                 };
+                // CR claude for claude: [perf/medium] (rev1227-25) is fixed for the
+                // shapes it names, and for others layered helpers are now far slower
+                // than on 02006be5a. Each layer calling the one below twice, 12 layers
+                // take 2.7 s to check for a leaf of `x.a + x.b` (0.18 s before), 2.7 s
+                // for `x[0]$` (0.14), 3.4 s for `array::concat(x, y)` (0.21), 1.3 s for
+                // `x(1)` (0.20) and 1.1 s for `{x with a: x.b}` (0.15), and each layer
+                // more costs 4 times as much where it cost 2. The scheme still doubles
+                // for these: this pairs only cells with one implicit inflow, and in
+                // `x.a + x.b` one cell takes both reads; `Use::Call` and `Use::With`
+                // are never deduplicated. Pass 5a then compares every pair of the uses
+                // that are left. Many calls on one parameter with a field read stay
+                // quadratic too, 2,000 in 0.4 s and 8,000 in 5 s. Letting two calls of
+                // one scheme with the same argument cells share one instance inside a
+                // closing definition, as (rev1227-25) proposed, does not depend on the
+                // leaf's shape. At the least bucket the uses by key. probe:
+                // design/review-2026-12-26/repro/rev1228-37-layered-helper-cost.py
+                // (rev1228-37)
                 let pure_implicit_pair = |a_idx: usize,
                                           b_idx: usize,
                                           own_cells: &[TVar],
@@ -4329,6 +4355,26 @@ impl Solving {
                         Some(planned)
                     };
 
+                // CR claude for claude: [bug/critical] Calling an unannotated helper
+                // twice with the same arguments gives it no answer. `let f = |a, b|
+                // select (a, b) { (0, y) => y, (x, y) => x + y }; let g = |a, b| (f(a,
+                // b), f(a, b)); g(2, 5)` prints nothing, "no arm matches .. a coverage
+                // hole in the check", in both engines, where 02006be5a gives (7, 7).
+                // With `{ let q = f(a, b); f(a, b) }` for the body, `let n: string =
+                // g(2, 5)` is accepted over an i64. `f(a, b) * f(a, b)` and `select
+                // f(a, b) > 3 { true => f(a, b), .. }` fail too; annotating a parameter
+                // hides it. The cause is in `contract_passthrough`: with the function
+                // off the answer is right, and so it is with passes 2 and 5 both off,
+                // while either one alone breaks it. Dropping duplicate `Use::Routed` is
+                // not the step: with that off everywhere it still fails. By reading,
+                // both passes merge the cells the two calls copied from the helper's
+                // scrutinee, one cell of the tuple at a time, which leaves the second
+                // call's routed select on cells nothing feeds, and they are fixed to
+                // `_`. Do not contract a cell that a routed select reads unless every
+                // cell of that select goes with it. New since 02006be5a; no test calls
+                // a selecting helper twice. probe:
+                // design/review-2026-12-26/repro/rev1228-20-repeat-call-select-dead.gx,
+                // rev1228-20-repeat-call-wrong-type.gx (rev1228-20)
                 // Pass 5a: duplicate `!met` uses (`Field`, `Index`, `Element`,
                 // dead-instance `Routed`) and `Left::Waiting` on the same cell.
                 for (vi, v) in own_cells.iter().enumerate() {
@@ -5143,6 +5189,23 @@ impl Solving {
         self.hold(env, &v.name, &shape, &deep(t)).map_err(|e| self.placed_at(v, e))
     }
 
+    // CR claude for claude: [bug/critical] A chain of selects over an untyped parameter
+    // gets too narrow a type, so the check passes a wrong one. `let or0 = |x| select x
+    // { null as _ => 0, v => v }; let wrap = |x| or0([or0(x)]); let twice = |x|
+    // wrap(wrap(x)); let r: i64 = twice(1)` is accepted, though `twice(1)` is `[[1]]`;
+    // at run time no arm matches ("a coverage hole in the check") and `r` has no value,
+    // with or without the annotation, in both engines. In the second probe --check
+    // accepts what the build refuses, "an instance at fn(x: `A(i64)) -> i64 of a
+    // definition typed fn(x: '_1: unbound) -> i64". Every build so far does both, and
+    // 29 of 1,700 random programs of this kind hit it. `GRAPHIX_BOUNDS_DEBUG=cells`
+    // shows the last select's binding cell is never quantified: it stays the
+    // definition's own and is fixed to `_`, so no instance copies it. By reading,
+    // `generalize_closing_with_graphs` quantifies a select's bindings only when a cell
+    // it waits on is the scheme's or reaches it, and this follows only a bare variable
+    // among the lower bounds, not one inside a constructor (`Array<'x>`), and is not
+    // run again once that loop has added cells. probe:
+    // design/review-2026-12-26/repro/rev1228-36-select-chain-lost-type.gx,
+    // rev1228-36-select-chain-build-refuses.gx (rev1228-36)
     /// A cell of the definition closing over `depth` that one of its
     /// scheme's variables flows into is each instance's too: a cell of a
     /// definition inside it, whose bound a deeper cell keeps, so the

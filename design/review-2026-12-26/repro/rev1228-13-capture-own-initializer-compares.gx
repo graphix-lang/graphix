@@ -1,0 +1,14 @@
+// Title: a captured `let` whose own initializer compares its type is accepted, and the comparison runs before the `let` has a value
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// Command: graphix --no-cache [--no-fusion] rev1228-13-capture-own-initializer-compares.gx
+// Expected: refused as on base, or "3 false"
+// Observed on head: "1 true" (three keys, one entry; V(1) == V(2)), both engines, no message
+// Observed on base: refused, "method cmp captures `n` .. move `let n` above the use". b30e3195f: 1 true.
+type V = Abstract<i64>;
+let n = map::len({V(1) => 1, V(2) => 2, V(3) => 3});
+impl Ord for V { let cmp = |a, b| Ord::cmp(a.0 % (n * 100), b.0 % (n * 100)) };
+type W = Abstract<i64>;
+let big = select W(1) == W(2) { true => 1, false => 1000 };
+impl Eq for W { let eq = |a, b| a.0 % big == b.0 % big };
+println("[n] [W(1) == W(2)]");
+sys::exit(sys::time::after_idle(duration:50.ms, 0))

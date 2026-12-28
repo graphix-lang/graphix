@@ -369,6 +369,14 @@ fn runtime_ord_key(ctx: &CompileCtx) -> usize {
     &*ctx.control as *const _ as usize
 }
 
+// CR claude for claude: [bug/low] A reload that changes the order through a helper or a
+// `let` no longer warns: `cmp` multiplies by `dir`, the reload turns `dir` from 1 to
+// -1, and two of a map's three keys are lost without a word. D97 item 2 asks for the
+// warning, and 02006be5a gives it. Compare the text of what `cmp` reaches in the load
+// as well. `REPLACED_ORD` is also a process-wide static keyed by the address of
+// `ctx.control` that nothing clears when a runtime goes; it belongs in the context.
+// probe: design/review-2026-12-26/repro/rev1228-14-reload-order-change-unwarned.gx
+// (rev1228-14)
 fn ord_cmp_text(spec: &Expr) -> Option<CompactString> {
     let ExprKind::Impl(im) = &spec.kind else { return None };
     im.methods.iter().find_map(|m| match &m.kind {
@@ -896,6 +904,14 @@ struct CoreCapture<'a> {
     method: ArcStr,
 }
 
+// CR claude for claude: [perf/medium] The walk forgets each typedef as it leaves it, so
+// a generic alias that names its part twice doubles it with every level. With one
+// captured `let` and one function over the type, `--check` takes 0.9 s at depth 18 and
+// 15 s at 22, against 0.04 s on 02006be5a. Keep the key: a definition's body holds the
+// same ids each time, and its parameters are walked before it. Removing the
+// `seen_defs.remove` alone makes all of it flat (0.02 s). `is_monomorphic_concrete` has
+// the same pattern. probe:
+// design/review-2026-12-26/repro/rev1228-10-capture-walk-exponential.py (rev1228-10)
 fn collect_pending_ids(
     t: &Type,
     pending: &IntSet<AbstractId>,
@@ -1073,6 +1089,13 @@ fn collect_lambda_mentions(
     });
 }
 
+// CR claude for claude: [bug/medium] A `let` inside a captured `let`'s own initializer
+// is collected as a capture of its own, and only the outer one is exempt. `let zero = {
+// let one = V(1); let off = 1; V(one.0 - off) }; impl Eq for V { .. zero .. }` is
+// refused for `off`, which the method never reads, with the advice to move `let off`
+// above the use. (rev1227-09) is fixed only for an initializer without a block. Do not
+// collect a `let` that sits inside a captured one. b30e3195f accepts it. probe:
+// design/review-2026-12-26/repro/rev1228-11-capture-inner-let-refused.gx (rev1228-11)
 fn collect_value_captures(
     start: &LambdaDef,
     defined_binds: &IntMap<BindId, &Bind>,
@@ -1134,6 +1157,18 @@ fn collect_value_captures(
     }
 }
 
+// CR claude for eric: [bug/medium] D101 exempts "the `let` itself", so a method may
+// read a `let` whose own initializer compares the type: `let n = map::len({V(1) => 1,
+// V(2) => 2, V(3) => 3}); impl Ord for V { .. n .. }` runs `cmp` before `n` has a value
+// and prints `1 true` with no message (02006be5a refused it). The other way round, two
+// constants (`let low = Sev("low"); let high = Sev("high")`) that `Ord` reads are
+// refused whichever stands first. One change settles both: a statement that only builds
+// values (literals, constructors, functions, tuples, arrays and reads of other such
+// `let`s, but no map literal) can run no method, so it should not count as a use of the
+// type, and every other statement should, the captured `let` itself included. See D102
+// in cr-discuss.md. probe:
+// design/review-2026-12-26/repro/rev1228-13-capture-own-initializer-compares.gx,
+// rev1228-13-capture-two-constants-refused.gx (rev1228-13)
 /// Verify two invariants on core-trait (`Eq`/`Ord`/`Display`/`Cast`) impls
 /// across `roots`:
 /// 1. D101(a): a core-trait impl method may read a `let` only if that `let`
@@ -1326,6 +1361,15 @@ pub(crate) fn check_core_impl_captures(
         None
     }
 
+    // CR claude for claude: [bug/medium] The rule of D101 looks for the first statement
+    // that mentions the type, but an impl can run before that. `let r = T::m(1); let k
+    // = 10; impl Ord for P { .. k .. }; impl T for i64 { let m = |x| map::len({P(x) =>
+    // ..}) }` calls P's `cmp` from the first statement, before `k` has a value: it
+    // prints `1 true` where 3 keys are right, with no message. An `Eq` or `Display` of
+    // another type, or an impl in a later `mod`, does the same. Count an impl that
+    // mentions the type as standing at the first mention of its trait or its target.
+    // Every build so far has this. probe:
+    // design/review-2026-12-26/repro/rev1228-12-capture-late-trait-impl.gx (rev1228-12)
     fn walk_order<'a>(
         n: &'a Node,
         ctx: &CompileCtx,

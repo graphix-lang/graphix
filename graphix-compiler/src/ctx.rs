@@ -353,6 +353,16 @@ impl Resolving {
 /// Maximum number of nested static instantiations of the same `def`
 /// at distinct identities or parameter types before falling back to a lazy dynamic edge.
 const MAX_REENTRY_DEPTH: usize = 16;
+// CR claude for claude: [perf/high] 8 is too small for a nest somebody writes by hand.
+// One helper used at four levels with eight written calls under `#[native]` is refused,
+// "hit the static re-entry cap and was left dynamic", and one that computes ten sums
+// for each pair of columns takes 3.1 s where 02006be5a and b30e3195f take 0.2 s. Of 380
+// random nests, 16 that 02006be5a fuses are refused and 35 it refuses now fuse. My
+// trial for (rev1227-35) suggested this number, and did not try such a program. A nest
+// of distinct written calls cannot outgrow its text, so count only the re-entries that
+// come through the same written call. probe:
+// design/review-2026-12-26/repro/rev1228-31-finite-nest-refused.gx,
+// rev1228-31-finite-nest-cost.gx (rev1228-31)
 /// Maximum product of call-site fanouts along the active chain from the
 /// second-outermost frame of a source lambda down to the current site.
 const MAX_REENTRY_BUDGET: usize = 8;
@@ -1896,6 +1906,15 @@ impl<'a> ExecCtx<'a> {
         false
     }
 
+    // CR claude for claude: [perf/medium] A nested higher-order call searches its whole
+    // argument at every event. 2,000 events over a table of 10,000 rows take 5.0 s,
+    // against 0.2 s on 02006be5a, with --no-fusion as well. A nested use is never
+    // marked recursive, so `value_reaches_lambda` walks every value of the arguments
+    // again on each call. Decide it from the arguments' types where they can hold no
+    // function, and otherwise keep the answer at the site until an argument that can
+    // hold one changes. probe:
+    // design/review-2026-12-26/repro/rev1228-32-nested-hof-argument-walk.gx
+    // (rev1228-32)
     fn args_contain_lambda(
         &self,
         args: &node::callsite::ArgMap,
@@ -1955,6 +1974,17 @@ impl<'a> ExecCtx<'a> {
         found
     }
 
+    // CR claude for claude: [bug/medium] (rev1227-37) is still open when the function
+    // is called by a local name. With `f: Any` holding `b`, `{ let h = b; h(n - 1, f)
+    // }` gives 2 0 4 over depths 2, 0, 2, where `b(n - 1, f)` gives 2 0 3, as b30e3195f
+    // does in both. Any name the caller does not capture is taken for a possible
+    // argument, and a local alias is one. Follow the binding to what it reads. An older
+    // neighbour, in `check_active_call_reentry`: the first rule never asks
+    // `entered_via_arg`, so a nested higher-order function called through a function
+    // variable starts its state over (the second probe's column `c` ends 1, 2 where 3,
+    // 4 is right). probe:
+    // design/review-2026-12-26/repro/rev1228-33-mutual-recursion-alias.gx,
+    // rev1228-33-nested-hof-dynamic-wrapper.gx (rev1228-33)
     /// Whether `frame`'s callee expression (`frame.fnode`, inside `frame.parent`)
     /// could carry a value passed into `target` as an argument (as opposed to only
     /// reading bindings captured from outside `target`).

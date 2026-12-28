@@ -241,6 +241,18 @@ impl TagValue {
         TagValue { disc: disc | ((tag.bits() as u64) << 56), payload, owns: PhantomData }
     }
 
+    // CR claude for claude: [bug/medium] (rev1227-31) is still open where the awaited
+    // value passes through a builtin that makes its own tag. `let t =
+    // rand::pick([rep]); seq n { req <- n; let r = await(t); r }` answers with the
+    // reply to the run before, as does `rand::rand`, and `sys::time::now` by reading;
+    // they call this and lose the input's mark, where `mean` keeps it. `array::iter`,
+    // `array::group` and a plain `t <- rep` fail too, since a write drops the mark by
+    // design; that wants a line in seq.md or a rule. A constructor that takes the tag
+    // of the input that fired, in place of this one, would keep the next builtin from
+    // repeating it. By reading, `net`, `db::subscribe`, `watch`, `queue` and `range` do
+    // the same. Every build so far has this. probe:
+    // design/review-2026-12-26/repro/rev1228-27-await-behind-clocked-builtins.gx
+    // (rev1228-27)
     /// An untagged `TagValue`: fired this cycle.
     #[inline]
     pub fn fired(v: Value) -> Self {

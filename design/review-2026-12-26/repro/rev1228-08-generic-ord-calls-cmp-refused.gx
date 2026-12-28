@@ -1,0 +1,9 @@
+// Title: a generic Ord that calls Ord::cmp on its payload is refused
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// Command: graphix --no-cache [--no-fusion] rev1228-08-generic-ord-calls-cmp-refused.gx
+// Expected: true false
+// Observed: head refused, "must work when two instantiations meet as a union"; 02006be5a true false
+type Rev<'a: Ordered> = Abstract<'a>;
+impl<'a: Ordered> Ord for Rev<'a> { let cmp = |a, b| Ord::cmp(b.0, a.0) };
+println("[Rev(2) < Rev(1)] [Rev(1) < Rev(2)]");
+sys::exit(sys::time::after_idle(duration:100.ms, 0))

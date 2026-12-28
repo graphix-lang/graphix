@@ -475,6 +475,18 @@ fn update_ranges(
     Some(production)
 }
 
+// CR claude for claude: [bug/high] Walk pruning changes what an `on` block computes.
+// `on save { let snap = |_| array::map([&name], |f| *f); snap(save) }` gives `["a"]` at
+// cycle 0, before any save, and then nothing; with GRAPHIX_PRUNE=off it answers at each
+// save, and GRAPHIX_PRUNE=audit panics with "a boundary nothing marked changed in a
+// cycle". This asks only whether the callback's body is dirty, but the reader of the
+// caller's clock (`GXLambda::outer_on_call`) is recorded outside the body's boundary,
+// so the clock's fire marks nothing here and `GXLambda::update`, which forwards it, is
+// not called. Record that reader inside the boundary, in `compile` and `image_decode`
+// both. The pulse of (rev1228-01) hides this probe, since the deref then reads a clock
+// of its own, but not a callee that calls the callback on events of its own. New since
+// 02006be5a. probe: design/review-2026-12-26/repro/rev1228-02-on-pruned-slot.gx
+// (rev1228-02)
 fn skip_idle_slot(ctx: &mut ExecCtx<'_>, slot: &mut Slot) -> bool {
     let NodeView::CallSite(site) = slot.call.view() else { return false };
     if site.slept.is_set() || site.is_retired() || site.args.len() != slot.ids.len() {

@@ -1,0 +1,10 @@
+// rev1227-20's write, with the null taken off by a select and not by `$`.
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// Run:      graphix --check rev1228-24-optional-mut-select-write.gx
+// Expected: accepted, as `let r = p$; *r <- 5` is on head
+// Head/base/old: refused, "type mismatch null does not contain i64"
+let c = true;
+let mut a = null;
+let p = select c { true => &mut a, false => null };
+select p { null as _ => never(), r => *r <- 5 };
+a

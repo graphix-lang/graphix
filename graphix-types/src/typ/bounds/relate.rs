@@ -1830,6 +1830,24 @@ impl SubMode for Solving {
             self.track_open_non_generic(b);
             return Ok(Some(()));
         }
+        // CR claude for claude: [bug/critical] An unannotated function can now get a
+        // wrong type, and the check passes it. `let f = |cur, prev| select (cur, prev)
+        // { (0, _) => 0, (n, p) => select opt::or(p, n) { null as _ => 0, v => v } };
+        // f(4, p)` with a null `p` answers nothing: stderr says "no arm matches i64:4:
+        // a coverage hole in the check", in both engines, where 02006be5a answers 4.
+        // With a `[string, null]` for the nullable, `let r: string = f(4, "s")` is
+        // accepted over an i64. The same change refuses a state that rotates, `st <-
+        // select (ev, ev ~ st) { (n, (a, b, c)) => (c, a, b) }` over `(0, 0, null)`,
+        // and a fold that keeps the last two values; 02006be5a runs both. A union with
+        // an open member that meets an open cell used to be related member by member;
+        // it now goes in whole unless the member is that very cell, so the cell is
+        // fixed before its open part is decided and the arms are routed over `_`.
+        // Putting the old condition back makes all four right, and refuses the repro of
+        // (rev1227-16) again, which this change was for, so the strip needs its union
+        // some other way. No test covers any of the four. probe:
+        // design/review-2026-12-26/repro/rev1228-19-nested-select-open-union.gx,
+        // rev1228-19-nested-select-wrong-type.gx, rev1228-19-rotate-state.gx,
+        // rev1228-19-shift-register-fold.gx (rev1228-19)
         if let Type::Set(ms) = a
             && let Some(vb) = open(b)
             && ms.iter().any(|m| open(&shallow(m)).is_some_and(|w| w.same_cell(vb)))
@@ -2237,6 +2255,14 @@ impl SubMode for Solving {
     // design/review-2026-12-26/repro/x-typecheck-patterns-union-arg-merged-variants.gx
     // (x-typecheck-patterns-03)
 
+    // CR claude for claude: [perf/medium] Each taker is now related once inside
+    // `trying` and once for real, at every level, so nesting doubles the work:
+    // `Option<'c<..>>` against `Option<L<..>>` with `type L<'a> = Array<'a>` takes 0.13
+    // s to check at depth 14, 1.7 s at 18 and 6.8 s at 20, against 0.02 s at every
+    // depth on 02006be5a. Keep what the trial decided, or try only the constructors.
+    // From (rev1227-15). probe:
+    // design/review-2026-12-26/repro/rev1228-23-nested-alias-exponential.sh
+    // (rev1228-23)
     fn below_union(&mut self, env: &Env, a: &Type, ms: &[Type], b: &Type) -> SubResult {
         #[derive(Clone, Copy)]
         enum Taker<'a> {

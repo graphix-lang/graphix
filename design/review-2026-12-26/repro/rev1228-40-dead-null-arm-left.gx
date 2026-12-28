@@ -1,0 +1,8 @@
+// rev1227-27's dead null arm is still accepted when the arithmetic is over another read of the value
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// run: graphix --check rev1228-40-dead-null-arm-left.gx
+// expected: refused, "pattern null will never match", as it is with `let dbl = |s| s.f + s.f`
+// observed on head, base and b30e3195f: accepted
+let dbl = |s: {f: i64}| s.f + s.f;
+let g = |s| (dbl(s), select s.f { null as _ => 0, v => v });
+g({f: 1})

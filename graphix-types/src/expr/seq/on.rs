@@ -288,6 +288,13 @@ fn at(clock: &str, v: Expr) -> Expr {
     .to_expr(pos)
 }
 
+// CR claude for claude: [bug/low] `&rows[sel]` counts as firing at the event because
+// its index does, but `ByRef` rides while the place it names is unchanged. So `on click
+// { hits(&rows[sel]) }` is issued at the first click only, where `hits(&row)` is issued
+// at each ("every argument of a call in the block is the event's"). Treat a `&place`
+// that dereferences no pointer as standing, so that it is sampled on the clock. Older
+// than this round. probe:
+// design/review-2026-12-26/repro/rev1228-04-on-place-arg-not-issued.gx (rev1228-04)
 /// Whether anything in a place expression fires on the clock: a `Ref` place
 /// root is the variable's address (does not fire); an inner `Deref` pointer,
 /// array index, or map key fires when its expression does.
@@ -429,6 +436,17 @@ fn through(e: &Expr, derefs: &mut Derefs) -> Expr {
             let inner = map_place(x, &mut |c| through(c, derefs));
             renewed(e, ExprKind::ByRef(*m, Arc::new(inner)))
         }
+        // CR claude for claude: [bug/medium] A `*r` in a lambda of an `on` block whose
+        // arm or row arrives after the event reads the target as it is then. With
+        // `cell` 10 at the event and 20 when the rows arrive, `|r| *r` over them gives
+        // 20, where `*one` written directly in the block gives 10; if the same arm was
+        // also awake at the event it gives 10, so the answer depends on the arm's
+        // history. design/on_blocks.md rule 1 says a lambda in the block reads "the
+        // value the last event took". `rev1227_32_on_callback_late_rows_and_arms` pins
+        // the late value (`[11, [20]]` and `[20]`). Take the sample where the reference
+        // is bound, or change rule 1 and the skill to say that this case is live, and
+        // make the pin say why. probe:
+        // design/review-2026-12-26/repro/rev1228-03-on-late-reads-live.gx (rev1228-03)
         ExprKind::Deref(x) => {
             let inner = through(x, derefs);
             // CR claude for claude: [bug/medium] Only a deref of a sampled cell or a

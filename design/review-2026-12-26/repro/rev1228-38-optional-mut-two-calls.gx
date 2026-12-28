@@ -1,0 +1,11 @@
+// Two calls of an untyped helper with an optional `&mut` on one unannotated `let mut` are refused
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// run: graphix --check rev1228-38-optional-mut-two-calls.gx
+// expected: accepted (one call is, and so are both with `let mut n: i64`)
+// observed on head and base: "type inference cycle: annotate one of the bindings or expressions in this cycle"
+// observed on b30e3195f: accepted
+let set = |#out = null, v| select out { null as _ => v, w => { *w <- v; v } };
+let mut n = 1;
+let a = set(#out: &mut n, 1);
+let b = set(#out: &mut n, 2);
+a + b

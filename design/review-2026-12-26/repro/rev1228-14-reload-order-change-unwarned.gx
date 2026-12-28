@@ -1,0 +1,14 @@
+// Title: a reload that changes the order through a `let` or a helper that `cmp` reads no longer warns; the map loses its keys silently
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// Command: graphix --no-cache [--no-fusion] rev1228-14-reload-order-change-unwarned.gx
+// Expected: the warning "maps already keyed by K keep their previous order and must be rebuilt" at the second load (D97 2(a), book udt/traits.md)
+// Observed on head: no warning; keys 1 and 3 of the map are not found after the reload (true true)
+// Observed on base: the same lookups, with the warning
+let body = |d: i64| "type K = Abstract<i64>; let dir = [d]; let mk = |s| K(s); impl Ord for K { let cmp = |a, b| Ord::cmp(a.0 * dir, b.0 * dir) }";
+let mut src = body(1);
+let st = mod d dynamic { sig { use core; type K; impl Ord for K; val mk: fn(s: i64) -> K }; source src };
+let mut m = {};
+m <- once(st) ~ {d::mk(1) => 1, d::mk(2) => 2, d::mk(3) => 3};
+src <- once(m{d::mk(1)}$) ~ body(-1);
+println("[st] lost: [is_err(m{d::mk(1)})] [is_err(m{d::mk(3)})]");
+sys::exit(sys::time::after_idle(duration:50.ms, 0))

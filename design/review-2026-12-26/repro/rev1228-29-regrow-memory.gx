@@ -1,0 +1,12 @@
+// Title: a let rec that recurses in a collection callback, passes a closure over its own and holds state, never answers once it shrinks and grows again
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// command: graphix --no-cache rev1228-29-regrow-memory.gx (fused; --no-fusion prints 1 0 2)
+// expected: 1, 0, then 2 (x-recursion-02 aside)
+// observed: head prints 1 0 and then builds without end until 8 GB (48 s); base 1 0 2; b30e3195f hangs like head
+let rec f = |n: i64, e: fn(x: i64) -> i64| -> i64 select n {
+  0 => 0,
+  _ => count(n) + array::fold([n - 1], 0, |acc, x| acc + f(x, |x| e(x)))
+};
+let t = array::iter([1, 0, 1]);
+println("[f(t, |x| x)]");
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

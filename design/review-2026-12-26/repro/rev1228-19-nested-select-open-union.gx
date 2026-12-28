@@ -1,0 +1,14 @@
+// A select over `opt::or(p, n)` inside an arm of a select over two untyped
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// parameters: its arms are given the type `_`, so no arm matches at run time.
+// Run:      graphix --no-cache rev1228-19-nested-select-open-union.gx   (same with --no-fusion)
+// Expected: 4
+// Head:     exit 0, no output; stderr "no arm matches i64:4: a coverage hole in the check"
+// Base:     4.   Old (b30e3195f): as head.
+let f = |cur, prev| select (cur, prev) {
+    (0, _) => 0,
+    (n, p) => select opt::or(p, n) { null as _ => 0, v => v }
+};
+let p: [i64, null] = null;
+println("[f(4, p)]");
+sys::exit(sys::time::after_idle(duration:20.ms, 0))

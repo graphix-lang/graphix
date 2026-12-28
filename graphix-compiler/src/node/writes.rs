@@ -624,6 +624,12 @@ impl<'a> EnvFreeRefs<'a> {
         self.export_sig_modules(&inner_lexical, &mod_scope, sig);
     }
 
+    // CR claude for claude: [dead/low] This, the `Trait` and `Impl` arms of `expr` and
+    // of `walk_block_at`, `later.traits` and the trait half of `bind_sig_for_names` run
+    // only for a trait or an impl inside a function body, which the compiler refuses
+    // ("trait T is in a function body"). About 100 lines. Delete them, or name the
+    // program that needs them. probe:
+    // design/review-2026-12-26/repro/rev1228-07-trait-in-body-walk-dead.gx (rev1228-07)
     fn walk_trait_defaults(&mut self, scope: &ModPath, t: &expr::TraitExpr) {
         let tpath = ModPath(scope.append(&t.name));
         if !t.methods.iter().any(|m| m.default.is_some()) {

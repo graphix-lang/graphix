@@ -1,0 +1,14 @@
+// Title: a generic Eq/Ord/Display impl that counts through a function held in a struct is now accepted
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// Command: graphix --no-cache [--no-fusion] rev1228-09-generic-impl-held-callback-impure.gx
+// Expected: refused, "method cmp of trait Ord requires #[pure]" (design/traits.md "Declared requirements")
+// Observed on head: runs; the same value prints n=1, n=2, n=3 and a map of three different keys holds 1 entry (both engines)
+// Observed on base and on b30e3195f: refused
+type P<'a> = Abstract<(i64, 'a)>;
+let app = |{f}, x| f(x);
+impl<'a> Ord for P<'a> { let cmp = |a, b| select app({f: |v| count(v)}, 1) % 2 { 0 => `Less, _ => `Greater } };
+impl<'a> Display for P<'a> { let fmt = |p| "n=[app({f: |v| count(v)}, p.0.0)]" };
+let p = P((3, 1));
+println("[p]"); println("[p]"); println("[p]");
+println("[map::len({P((1, 1)) => 1, P((2, 1)) => 1, P((3, 1)) => 1})]");
+sys::exit(sys::time::after_idle(duration:50.ms, 0))

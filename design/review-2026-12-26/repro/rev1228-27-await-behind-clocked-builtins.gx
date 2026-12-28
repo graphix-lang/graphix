@@ -1,0 +1,32 @@
+// F3: rev1227-31 still wrong when the awaited value comes through a builtin that builds its own tag
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// run: graphix --no-cache FILE   (and with --no-fusion: same)
+// expected: (1, 10) (2, 20) (3, 30) for each (await takes the reply to this run's request)
+// head: now, rand, pick, group, iter, write: (1, 0) (2, 10) (3, 20), the reply to the run before; mean: right
+// base: all of them give the reply to the run before
+let mut step = 0;
+step <- select step { n if n < 90 => n + 1, _ => never() };
+let go = select step { 3 => 1, 28 => 2, 53 => 3, _ => never() };
+let p = |n: string, v: Any| println(v ~ "[n] [v]");
+{ let mut req = 0; let mut wire = 0; wire <- req; let rep = wire * 10;
+  let ask = |n: i64| { let t = sys::time::now(rep); seq n { req <- n; await(t); rep } };
+  p("now", seq go { let x = ask(go); (go, x) }) };
+{ let mut req = 0; let mut wire = 0; wire <- req; let rep = wire * 10;
+  let ask = |n: i64| { let t = rand::rand(#start: 0., #end: 1., #clock: rep); seq n { req <- n; await(t); rep } };
+  p("rand", seq go { let x = ask(go); (go, x) }) };
+{ let mut req = 0; let mut wire = 0; wire <- req; let rep = wire * 10;
+  let ask = |n: i64| { let t = rand::pick([rep]); seq n { req <- n; let r = await(t); r } };
+  p("pick", seq go { let x = ask(go); (go, x) }) };
+{ let mut req = 0; let mut wire = 0; wire <- req; let rep = wire * 10;
+  let ask = |n: i64| { let t = array::iter([rep]); seq n { req <- n; let r = await(t); r } };
+  p("iter", seq go { let x = ask(go); (go, x) }) };
+{ let mut req = 0; let mut wire = 0; wire <- req; let rep = wire * 10;
+  let ask = |n: i64| { let mut t = never(); t <- rep; seq n { req <- n; let r = await(t); r } };
+  p("write", seq go { let x = ask(go); (go, x) }) };
+{ let mut req = 0; let mut wire = 0; wire <- req; let rep = wire * 10;
+  let ask = |n: i64| { let t = array::group(rep, |n, _| n == 1); seq n { req <- n; let r = await(t); r[0]$ } };
+  p("group", seq go { let x = ask(go); (go, x) }) };
+{ let mut req = 0; let mut wire = 0; wire <- req; let rep = wire * 10;
+  let ask = |n: i64| { let t = mean(rep); seq n { req <- n; await(t); rep } };
+  p("mean", seq go { let x = ask(go); (go, x) }) };
+sys::exit(select step { 90 => 0, _ => never() })

@@ -1,0 +1,19 @@
+// Title: a tree view: closing the root and opening it again hangs and eats all memory
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// command: graphix --no-cache rev1228-29-tree-reopen-memory.gx
+// expected: 3, 1, 3
+// observed: head prints 3 1, then runs out of 8 GB; base 3 1 3; b30e3195f hangs like head
+// the same through array::map, with the closed directory an arm of its own
+type Tree = {name: string, open: bool, kids: Array<Tree>};
+let rec lines = |t: Tree, indent: fn(s: string) -> string| -> Array<string> select t.open {
+  false => [indent("+ [t.name]")],
+  true => {
+    let seen = count(t);
+    array::push(array::flatten(array::map(t.kids, |k| lines(k, |s| indent("  [s]")))), indent("- [t.name] ([seen])"))
+  }
+};
+let leaf = |n: string| -> Tree {name: n, open: true, kids: []};
+let root = |open: bool| -> Tree {name: "root", open, kids: [leaf("a"), leaf("b")]};
+let tree = array::iter([root(true), root(false), root(true)]);
+println("[array::len(lines(tree, |s| s))]");
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

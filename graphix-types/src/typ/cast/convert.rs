@@ -174,6 +174,22 @@ pub(super) fn strip_abstract_markers(v: &Value) -> Option<Value> {
     })
 }
 
+// CR claude for claude: [bug/high] `pack` and `db` read a value back as another member
+// of its union, silently, once the members hold any abstract type. With `OrderId`
+// abstract, `` [`Put({id: OrderId, zip: string}), `Put({id: OrderId, zip: i64})] ``
+// writes the zip "02134" and reads 2134, `{id, n: u64:1}` beside an `i64` one comes
+// back as an i64, and a member without a field comes back as the one that has it, null.
+// A db value `` `Set(id, "5", "007") `` comes back `` `Set(id, 5, 7) ``. `PackData`
+// accepts every one, and pack.gxi, design/distinct_composite_forms.md and data.md say
+// that abstracts with distinct names round-trip. With a plain i64 for the id it is
+// right, because `is_a` then finds the exact member; with an abstract inside every
+// member needs a conversion, and integer widths, tags and absent fields are then told
+// apart too loosely. For `CastInput::Marked`, take first the member the stored value
+// fits exactly, an abstract by its tag, and convert only when none fits.
+// `check_wire_pair` could then ask only whether two members share a stored form, which
+// would remove most of what (rev1227-04) added. Every build so far has this. probe:
+// design/review-2026-12-26/repro/rev1228-15-pack-reads-other-member.gx,
+// rev1228-15-db-reads-other-member.sh (rev1228-15)
 /// Whether `t` may read `v` without leaving `v`'s runtime class, which a
 /// union tries before any conversion across classes.
 pub(super) fn in_own_class(env: &Env, cx: &mut CastCx, t: &Type, v: &Value) -> bool {

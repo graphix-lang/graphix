@@ -1,0 +1,23 @@
+// Title: ten sums for each pair of columns, all through one helper: the inner sums lose native code
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// command: graphix --no-cache rev1228-31-finite-nest-cost.gx
+// expected: 48515884.19 in about 0.3 s
+// observed: head 3.2 s (6.6 s CPU) on a quiet machine, 4.9 s (7.5 s CPU) on a busy one; base and b30e3195f 0.2-0.3 s
+let sum_by = |n: i64, f: fn(i: i64) -> f64| -> f64 array::fold(array::init(n, |i| i), 0.0, |acc, i| acc + f(i));
+let at = |c: i64, r: i64| -> f64 cast<f64>((c * 31 + r * 17) % 23)$;
+// the covariance-like score of every pair of columns over `rows` rows
+let score = |cols: i64, rows: i64| -> f64 sum_by(cols, |i| sum_by(cols, |j| {
+  let sx = sum_by(rows, |r| at(i, r));
+  let sy = sum_by(rows, |r| at(j, r));
+  let sxx = sum_by(rows, |r| at(i, r) * at(i, r));
+  let syy = sum_by(rows, |r| at(j, r) * at(j, r));
+  let sxy = sum_by(rows, |r| at(i, r) * at(j, r));
+  let mx = sx / cast<f64>(rows)$;
+  let my = sy / cast<f64>(rows)$;
+  let dx = sum_by(rows, |r| (at(i, r) - mx) * (at(i, r) - mx));
+  let dy = sum_by(rows, |r| (at(j, r) - my) * (at(j, r) - my));
+  let dxy = sum_by(rows, |r| (at(i, r) - mx) * (at(j, r) - my));
+  sxx + syy + sxy + dx + dy + dxy
+}));
+println("[score(30, 100)]");
+sys::exit(sys::time::after_idle(duration:50.ms, 0))

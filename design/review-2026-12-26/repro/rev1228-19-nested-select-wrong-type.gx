@@ -1,0 +1,12 @@
+// Second half of rev1228-19-nested-select-open-union.gx: the check admits a wrong type.
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// Run:      graphix --check rev1228-19-nested-select-wrong-type.gx
+// Expected: refused, "string does not contain i64" (base)
+// Head/old: accepted; the run gives no value ("no arm matches i64:4").
+let none: [string, null] = null;
+let f = |x, z| select (x, z) {
+    (0, _) => "z",
+    (n, _) => select opt::or(none, n) { null as _ => "n", v => v }
+};
+let r: string = f(4, "s");
+r

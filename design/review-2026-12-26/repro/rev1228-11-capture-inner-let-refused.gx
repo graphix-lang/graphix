@@ -1,0 +1,11 @@
+// Title: a captured `let` built in a block is refused, naming a `let` inside its own initializer that the method never reads
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// Command: graphix --no-cache [--no-fusion] rev1228-11-capture-inner-let-refused.gx
+// Expected: "false true" (D101: the `let` itself is exempt)
+// Observed on head: refused, "method eq captures `off` (declared at line 9, column 34) .. move `let off` above the use"
+// Observed on base: refused naming `zero`. b30e3195f: false true.
+type V = Abstract<i64>;
+let zero = { let one = V(1); let off = 1; V(one.0 - off) };
+impl Eq for V { let eq = |a, b| a.0 - zero.0 == b.0 - zero.0 };
+println("[V(1) == V(2)] [V(1) == V(1)]");
+sys::exit(sys::time::after_idle(duration:50.ms, 0))

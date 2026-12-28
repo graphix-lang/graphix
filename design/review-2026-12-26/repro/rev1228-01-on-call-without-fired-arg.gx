@@ -1,0 +1,35 @@
+// title: in an `on` block, `*p` over a lambda's parameter is read at the first event only when the call's own argument does not fire
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// command: graphix --no-cache rev1228-01-on-call-without-fired-arg.gx     (same with --no-fusion)
+// `click` fires at 3, 9 and 16; `rows[1]` is 2, then 20 (from 6), then 200 (from 12). `sel` never changes.
+// expected (SKILL.md `on`: "`*r` is read at the event too", "runs once" per event; design/on_blocks.md rule 1): every line as `direct`,
+//   2 at 3, 20 at 9, 200 at 16; `open` flips at every click: true, false, true
+// observed on head eaf5f7108:
+//   place, map, live: one answer (live's before any click, at 0), then nothing
+//   nested, helper: answer at every click with the first value, 2
+//   toggle: flips once, every later click is ignored
+// observed on base 02006be5a: every line as expected
+let mut step = 0;
+step <- select step { n if n < 30 => n + 1, _ => never() };
+let click = select step { 3 => 1, 9 => 2, 16 => 3, _ => never() };
+let mut rows = [1, 2, 3];
+rows <- select step { 6 => [10, 20, 30], 12 => [100, 200, 300], _ => never() };
+let sel = 1;
+let show = |n: string, v: Any| println(v ~ "[n]: [v] at [step]");
+show("direct", on click { *(&rows[sel]) });
+// (1) `&rows[sel]` does not fire when `sel` stands
+show("place ", on click { let read = |p: &i64| *p; read(&rows[sel]) });
+show("map   ", on click { array::map([&rows[sel]], |p| *p) });
+// (2) the only argument is `live`
+let cell = &rows[1];
+show("live  ", on click { let read = |p: &i64| *p; read(live(cell)) });
+// (3) the reference is made in a lambda of the block
+show("nested", on click { let read = |p: &i64| *p; let f = |c: i64| c ~ read(&rows[1]); f(click) });
+// (4) the function called passes the callback a reference of its own
+let with_row = |f: fn(p: &i64) -> i64| -> i64 f(&rows[1]);
+show("helper", on click { with_row(|p| *p) });
+// a write that reads through the parameter
+let mut open = [false, false];
+on click { let toggle = |p: &mut bool| *p <- !*p; toggle(&mut open[sel]) };
+show("toggle", open);
+sys::exit(select step { 30 => 0, _ => never() })

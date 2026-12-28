@@ -1,0 +1,14 @@
+// The check gives a chain of selects over an untyped parameter too narrow a type: a value of
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// the wrong type passes, and at run time no arm matches
+// check: graphix --check rev1228-36-select-chain-lost-type.gx     run: graphix --no-cache [--no-fusion] rev1228-36-select-chain-lost-type.gx
+// expected: without the `: i64`, prints [[1]]; with it, refused, "i64 does not contain Array<..>"
+//   (as `let once: i64 = wrap(1)` is, and as the same body over `|x: i64|` is)
+// observed on head, base and b30e3195f: --check accepts; the run prints nothing and logs
+//   "select x { null as _ => 0, v => v }: no arm matches [[i64:1]]: a coverage hole in the check"
+let or0 = |x| select x { null as _ => 0, v => v };
+let wrap = |x| or0([or0(x)]);
+let twice = |x| wrap(wrap(x));
+let r: i64 = twice(1);
+println("r = [r]");
+sys::exit(sys::time::after_idle(duration:300.ms, 0))

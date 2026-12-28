@@ -1,0 +1,25 @@
+// Title: a recursive editor whose arms are each their own function no longer compiles in reasonable time
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// command: graphix --no-cache rev1228-30-helper-per-arm-compile.gx
+// expected: prints 2 in under a second
+// observed: head 9.3 s (15.3 s CPU) on a quiet machine, 18.6 s on a busy one; base 0.26 s; b30e3195f 1.2 s. rev1228-30-gen-helpers.py N outer|inner: N=3 4.9 s, 4 20 s, 5 54 s, 6 112 s CPU on head, 0.3-0.4 s on base
+type Doc = [`Text(string), `Num(i64), `Pair(Doc, Doc), `Titled(string, Doc), `Neg(Doc), `Opt([Doc, null])];
+type Emit = fn(d: Doc) -> i64;
+let pair = |edit: fn(d: Doc, emit: Emit) -> i64, a: Doc, b: Doc, emit: Emit| -> i64
+  edit(a, |d| emit(`Pair(d, b))) + edit(b, |d| emit(`Pair(a, d)));
+let titled = |edit: fn(d: Doc, emit: Emit) -> i64, t: string, a: Doc, emit: Emit| -> i64
+  edit(a, |d| emit(`Titled(t, d)));
+let neg = |edit: fn(d: Doc, emit: Emit) -> i64, a: Doc, emit: Emit| -> i64
+  edit(a, |d| emit(`Neg(d)));
+let maybe = |edit: fn(d: Doc, emit: Emit) -> i64, a: [Doc, null], emit: Emit| -> i64
+  select a { null as _ => 0, d => edit(d, |d| emit(`Opt(d))) };
+let rec edit = |d: Doc, emit: Emit| -> i64 select d {
+  `Text(s) => emit(`Text("[s]!")),
+  `Num(n) => emit(`Num(n + 1)),
+  `Pair(a, b) => pair(edit, a, b, emit),
+  `Titled(t, a) => titled(edit, t, a, emit),
+  `Neg(a) => neg(edit, a, emit),
+  `Opt(a) => maybe(edit, a, emit)
+};
+println("[edit(`Pair(`Num(1), `Titled("x", `Neg(`Text("a")))), |d| 1)]");
+sys::exit(sys::time::after_idle(duration:50.ms, 0))

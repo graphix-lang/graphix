@@ -673,6 +673,20 @@ impl TrackedFires {
         self.aliases_read_at = u64::MAX;
     }
 
+    // CR claude for claude: [bug/high] An event that one arm of a step's select took in
+    // run 1 is delivered again to another arm in run 2. `seq go { let r = select go % 2
+    // { 1 => live(once(ev)), _ => live(once(ev)) }; (go, r) }`, with `ev` firing 100,
+    // 200, 300 and 400, one in each run, gives (1, 100) (2, 100) (3, 200) (4, 300);
+    // 02006be5a gives (2, 200) (3, 300) (4, 400), and so does the same step without the
+    // select. Each arm and guard has its own `live_pending` set since (rev1227-34), and
+    // this clears `entry_fired` and `entry_spent` for the new run but leaves those, so
+    // the bit of the arm that slept through run 1 is still owed in run 2. At the
+    // rebirth, drop from every set what any other consumer has spent. seq.md's "A fire
+    // the step awake at the time read .. is not a missed one" should then say what
+    // holds between the arms of one select. `rev1227_34_live_level_after_other_arm` has
+    // a single run and a level: it needs a second run and an event. probe:
+    // design/review-2026-12-26/repro/rev1228-25-live-event-redelivered-next-run.gx
+    // (rev1228-25)
     /// Clear per-consumer step-entry tracking when the select is reborn for a
     /// new run of its step.
     pub(crate) fn clear_entry(&mut self) {

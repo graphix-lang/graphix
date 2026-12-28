@@ -1329,6 +1329,17 @@ impl Solving {
         fed
     }
 
+    // CR claude for claude: [bug/high] Two calls of a helper with an optional `&mut` on
+    // one `let mut` are refused. `let set = |#out = null, v| select out { null as _ =>
+    // v, w => { *w <- v; v } }; let mut n = 1; let a = set(#out: &mut n, 1); let b =
+    // set(#out: &mut n, 2)` gives "type inference cycle: annotate one of the bindings
+    // or expressions in this cycle", without naming one. One call is accepted, and so
+    // are both with `let mut n: i64`; b30e3195f accepts all of them, 02006be5a does
+    // not. By reading, `n`'s cell stands under the `&mut`, so it is an input and an
+    // output of both waiting selects, which makes a cycle of two. Only the cells that
+    // choose the arm are a select's inputs, as `strip_head_cells` has it for `$`. The
+    // message should name the binding. probe:
+    // design/review-2026-12-26/repro/rev1228-38-optional-mut-two-calls.gx (rev1228-38)
     /// At `last`, refuse any unblocked ambiguous union choice, or any actual
     /// directed cycle among pending `held`/`select`/`strip` uses.
     fn refuse_pending_cycle(&self, env: &Env, min: u32, mark: ScopeMark) -> Result<()> {
@@ -1744,6 +1755,9 @@ impl Solving {
                                 // under a function or `&mut` open. probe:
                                 // design/review-2026-12-26/repro/t-bounds-fix-strip-fixes-inside.sh
                                 // (t-bounds-fix-03)
+                                // 2026-12-27 claude: Fixed by eaf5f7108: all six lines of the probe
+                                // are accepted, where 02006be5a refuses 1 and 4. No test has either
+                                // of them. Add both as tests, then delete this.
                                 let raises = raised.is_some();
                                 let mut ins = SmallVec::new();
                                 strip_head_cells(env, &operand, raises, &mut ins);
@@ -2329,6 +2343,13 @@ impl Solving {
         self.fix_mode(env, v, false)
     }
 
+    // CR claude for claude: [bug/medium] (rev1227-20) is fixed for `$` only. `let p:
+    // [&mut i64, null] = ..; select p { null as _ => never(), r => *r <- 5 }` is still
+    // refused, "null does not contain i64", where `*(p$) <- 5` passes. The write waits
+    // on `r`, and only a strip pays its waiting operand this way; pay a waiting select
+    // the same. Older than this round. probe:
+    // design/review-2026-12-26/repro/rev1228-24-optional-mut-select-write.gx
+    // (rev1228-24)
     /// Like [`Self::fix`], but leaves cells inside `&mut` and `Fn` handles
     /// open while resolving a `?`/`$` strip operand's head members.
     fn fix_strip_head(&mut self, env: &Env, v: &TVar) -> Result<()> {
@@ -2961,6 +2982,14 @@ impl Solving {
         }
     }
 
+    // CR claude for claude: [bug/medium] What a callback's parameter demands is lost
+    // when it equals the declared bound. `let f = 'a: Row |y: 'a, k: fn(x: 'a) -> i64|
+    // k(y); f(json::read("..")$, |r: Row| r.a)` is told to "annotate where its result
+    // goes", and passes once `'a: Row` is taken off. `record` skips an upper bound that
+    // is already among the declared ones, and this now ignores the declared ones
+    // ((rev1227-18)). Record it when the only match is a declared bound. New since
+    // 02006be5a. probe:
+    // design/review-2026-12-26/repro/rev1228-22-demand-equal-to-bound.gx (rev1228-22)
     /// Walk upper bounds above `v` (skipping open non-quantified non-singleton
     /// cells), meet them with `q_group` skolemization, and resolve against
     /// declared `variables` (`as_declared`). When `explicit_only` is `true`,

@@ -1,0 +1,12 @@
+// Title: a finite nest of one helper, four levels deep and eight calls long, is refused by #[native]
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// command: graphix --no-cache rev1228-31-finite-nest-refused.gx
+// expected: 1188, as b30e3195f and base print
+// observed: head: 'hit the static re-entry cap and was left dynamic'
+let sum_by = |xs: Array<i64>, f: fn(x: i64) -> i64| -> i64 array::fold(xs, 0, |acc, x| acc + f(x));
+let g = |xs: Array<i64>| -> i64 sum_by(xs, |a| sum_by(xs, |b|
+  sum_by(xs, |c| sum_by(xs, |d| a + d) + sum_by(xs, |d| b + d) + sum_by(xs, |d| c + d)) +
+  sum_by(xs, |c| a * c) + sum_by(xs, |c| b * c)));
+let r = #[native] g([1, 2, 3]);
+println("[r]");
+sys::exit(sys::time::after_idle(duration:50.ms, 0))

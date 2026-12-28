@@ -209,6 +209,17 @@ fn fn_def_fingerprint(def: &LambdaDef, ctx: &CompileCtx) -> u64 {
     walk.visit(def).0
 }
 
+// CR claude for claude: [perf/high] A recursion whose arms each call a helper of their
+// own takes seconds to minutes to build. A small document editor with four helpers (the
+// probe) takes 8.6 s, against 0.27 s on 02006be5a and 1.2 s on b30e3195f; with helpers
+// added one at a time it is 1.1 s for 2, 4.4 s for 3, 19 s for 4 and about 2 minutes of
+// CPU for 6, where 02006be5a stays under 0.5 s. `--check` is instant. This counts a
+// call only when its target is already on the resolving stack, and skips a helper that
+// leads back to the recursion through its function argument, so the product stays at 1
+// down to the depth cap while the tree branches at every level. Count a call that is
+// handed, or captures, a function that reaches a source being resolved. (rev1227-36) is
+// fixed for one helper only. probe:
+// design/review-2026-12-26/repro/rev1228-30-helper-per-arm-compile.gx (rev1228-30)
 fn body_call_fanout(ctx: &CompileCtx, apply: &dyn Apply, args: &ArgMap) -> usize {
     let mut count = 0usize;
     let mut visit = |node: &Node| {

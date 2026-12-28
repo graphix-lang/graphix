@@ -220,6 +220,18 @@ pub(super) fn decode_stale_cu(b: &mut FunctionBuilder, sn: ClifValue) -> ClifVal
     b.ins().bxor(sn, clear_cu)
 }
 
+// CR claude for claude: [perf/high] Native loops cost 1.5 to 2.1 times what they did on
+// 02006be5a. A tail loop of 3 million steps goes from 21.3G to 39.5G instructions and
+// from 1.02 s to 2.15 s of CPU, a tail call in a fold from 0.50 to 0.86 s, an i64 fold
+// from 0.41 to 0.66 s, an f64 one from 0.28 to 0.45 s; `map` and plain recursion are
+// unchanged. Every operator now encodes, joins and decodes the caught-up bit, and the
+// tail loop's kernel grew from 137 to 215 instructions, all of it tag arithmetic. Store
+// the bit as "not genuine", set whenever STALE is: the join of the two planes is then a
+// single AND with nothing to encode or decode, about what it cost before, and
+// `Tag::join` gets simpler too. `twin_mode_fuses_nested_pure_shapes` saw the kernels
+// grow, and 664aae6d8 raised its depth from 25 to 30 so that it passes; put it back.
+// probe: design/review-2026-12-26/repro/rev1228-28-fused-loop-cost.gx,
+// rev1228-28-native-arith-cost.gx (rev1228-28)
 /// Join the tag planes (`TAINT`, `STALE`, `MOVED`, `CAUGHT_UP`) of
 /// `operands` into `base`, matching [`crate::tval::Tag::join`].
 pub(super) fn propagate_flags(

@@ -2319,6 +2319,29 @@ impl Impl {
         Ok(Self::with(spec, def, fulfils, trait_def, body, Vec::new()))
     }
 
+    // CR claude for eric: [bug/high] This check refuses ordinary generic `Eq` and `Ord`
+    // methods that ran before. `impl<'a: Discernible> Eq for Stack<'a>` whose method
+    // has `let rec go = |x: List<'a>, y: List<'a>| -> bool ..` is refused with "a
+    // generic function cannot capture `go` .. annotate `go`", though `go` is annotated.
+    // So are an inner lambda that captures `let av = a.0` and a labelled default `#d:
+    // 'a = a.0`: checking the finished body a second time, at a union, meets rules that
+    // hold only for a definition. `Ord::cmp(b.0, a.0)` on the payload is refused too,
+    // and there the check has a reason: without it a sort over `Job(1)` and `Job("b")`
+    // calls a method that takes no union and comes out in the wrong order. The cause is
+    // `TraitDef::self_beyond_receiver`, which refuses a union as the self of `Ord::cmp`
+    // and `Eq::eq`, though `lower_core_call` makes them the operators `<` and `==`,
+    // which take one. With that function answering `None` for the structural core
+    // traits, this check and `LambdaDef::check_body_at_union` (about 300 lines) have
+    // nothing left to find: every probe runs, and mixed instances sort and compare
+    // right in both engines. It makes five `d100_*_refused` tests and
+    // `variadic_trait_param_is_one_type` pass programs they pin as refused, so it is
+    // Eric's to rule: D103 in cr-discuss.md. If the rule stays, the first three still
+    // need a fix. New since 02006be5a. probe:
+    // design/review-2026-12-26/repro/rev1228-08-generic-eq-let-rec-refused.gx,
+    // rev1228-08-generic-eq-captured-payload-refused.gx,
+    // rev1228-08-generic-eq-labelled-default-refused.gx,
+    // rev1228-08-generic-ord-calls-cmp-refused.gx,
+    // rev1228-08-generic-ord-mixed-instances.gx (rev1228-08)
     /// Verify that every method of a parametric `Eq` or `Ord` impl typechecks
     /// when two distinct instantiations of the abstract type meet at the union
     /// of their parameters (closing runtime `build_site` failures such as
@@ -2573,6 +2596,21 @@ impl Impl {
         res
     }
 
+    // CR claude for claude: [bug/high] An `impl` with parameters gets no prototype any
+    // more, so its methods are judged pure from the definition alone, where a trait
+    // call resolves only if its argument is a plain annotated name
+    // (`trait_call_receiver_type`). A generic `Eq` whose method calls
+    // `Show::show(a.0.0)`, `array::sum([n, 1])`, `array::max` or `Collection::len` on a
+    // concrete type is refused as impure at the build, after `--check` accepted it;
+    // `let n: i64 = a.0.0; Show::show(n)` passes. 02006be5a runs it. The same change
+    // lets an impure one through: a `Display` that calls `app({f: |v| count(v)},
+    // p.0.0)`, with `let app = |{f}, x| f(x)`, builds and prints n=1, n=2, n=3 for one
+    // value, and a map with such an `Ord` keeps one of three keys. That half is
+    // (c-lambda-b-03), which the prototype used to cover. Read the receiver's type once
+    // the definition has settled, or build the prototype at the impl's own parameters.
+    // probe:
+    // design/review-2026-12-26/repro/rev1228-09-generic-impl-trait-call-refused.gx,
+    // rev1228-09-generic-impl-held-callback-impure.gx (rev1228-09)
     /// The core-trait prototypes: a call site per method over
     /// synthesized argument bindings of the target type, typechecked
     /// and statically resolved like any call, never updated. Returns the

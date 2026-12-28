@@ -1,0 +1,11 @@
+// The same regression without a `<-`, and with no rotation: a fold that keeps
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// the last two values and a number computed from them.
+// Run:      graphix --check rev1228-19-shift-register-fold.gx
+// Expected: accepted, prints 3 (base prints it)
+// Head:     refused, "type mismatch i64 does not contain null".  Base: accepted.  Old: refused.
+let r = array::fold([1, 2], (null, null, 0), |st, x| select (x, st) {
+    (n, (u, v, w)) => (v, n, opt::or_default(u, n))
+}).2 + 1;
+println("[r]");
+sys::exit(sys::time::after_idle(duration:20.ms, 0))

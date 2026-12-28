@@ -1747,6 +1747,13 @@ impl Solving {
         !s.waiting.is_empty() || (!s.routed && !self.select_ins(id).is_empty())
     }
 
+    // CR claude for claude: [bug/low] (rev1227-27) leaves some dead arms accepted. `let
+    // dbl = |s: {f: i64}| s.f + s.f; let g = |s| (dbl(s), select s.f { null as _ => 0,
+    // v => v }); g({f: 1})` passes with its null arm, and is refused when `dbl`'s
+    // parameter is untyped. A select over `once(x)`, over `let y = x`, or over `x[0]$`
+    // beside a helper that takes an `Array<i64>` passes too. Every build so far does
+    // this. probe: design/review-2026-12-26/repro/rev1228-40-dead-null-arm-left.gx
+    // (rev1228-40)
     /// An arm of a select that nothing reaches.
     pub(super) fn dead_arms(&self, env: &Env) -> Result<()> {
         let judged = |s: &Select| s.routed && !s.instance && s.waiting.is_empty();

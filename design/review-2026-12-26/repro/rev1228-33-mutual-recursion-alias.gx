@@ -1,0 +1,12 @@
+// Title: calling the function by a local name brings rev1227-37 back when an argument holds it
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// command: graphix --no-cache [--no-fusion] rev1228-33-mutual-recursion-alias.gx
+// expected: 2 0 3, as with b(n - 1, f) written directly
+// observed: head and base 2 0 4; b30e3195f 2 0 3
+let mut b: fn(n: i64, f: Any) -> i64 = never();
+let app = |g: fn(x: i64) -> i64, x: i64| -> i64 g(x);
+let a = |n: i64, f: Any| -> i64 select n { 0 => 0, _ => count(n) + { let h = b; h(n - 1, f) } };
+b <- |m: i64, f: Any| -> i64 select m { 0 => 0, _ => count(m) + a(m - 1, f) };
+let t = array::iter(once(b) ~ [2, 0, 2]);
+println("[a(t, b)]");
+sys::exit(sys::time::after_idle(duration:200.ms, 0))

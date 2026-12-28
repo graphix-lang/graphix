@@ -1,0 +1,9 @@
+// Second half of rev1228-20-repeat-call-select-dead.gx: the result type is wrong.
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// Run:      graphix --check rev1228-20-repeat-call-wrong-type.gx
+// Expected: refused, "type mismatch string does not contain i64"
+// Head:     accepted (exit 0).   Base/old: refused as expected.
+let f = |a, b| select (a, b) { (0, y) => y, (x, y) => x + y };
+let g = |a, b| { let q = f(a, b); f(a, b) };
+let n: string = g(2, 5);
+n

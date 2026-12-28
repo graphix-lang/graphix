@@ -1,0 +1,16 @@
+// Title: a generic Eq/Ord/Display/Cast method that calls array::sum, array::max, Collection::len or a pure user trait on a concrete type is refused as impure
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// Command: graphix --no-cache [--no-fusion] rev1228-09-generic-impl-trait-call-refused.gx
+// Expected: "true true <1>" (nothing here holds state; design/traits.md "Purity is checked"; the same impl on a type without parameters is accepted)
+// Observed on head: refused at `let eq` of T, "method eq of trait Eq requires #[pure]: .. holds state .."
+// Observed on base: true true <1> (with rev1227-07's false message on stderr). b30e3195f: refused.
+trait Show { val show: fn(self) -> string };
+impl Show for i64 { let show = |x| "<[x]>" };
+type T<'a> = Abstract<(i64, 'a)>;
+impl<'a> Eq for T<'a> { let eq = |a, b| array::sum([a.0.0, 1]) == array::sum([b.0.0, 1]) };
+type L<'a> = Abstract<Array<'a>>;
+impl<'a> Eq for L<'a> { let eq = |a, b| Collection::len(a.0) == Collection::len(b.0) };
+type D<'a> = Abstract<(i64, 'a)>;
+impl<'a> Display for D<'a> { let fmt = |a| Show::show(a.0.0) };
+println("[T((1, 2)) == T((1, 3))] [L([1, 2]) == L([1, 3])] [D((1, 2))]");
+sys::exit(sys::time::after_idle(duration:50.ms, 0))

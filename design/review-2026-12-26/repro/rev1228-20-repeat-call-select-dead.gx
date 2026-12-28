@@ -1,0 +1,14 @@
+// A helper that selects over its two untyped parameters, called twice with the
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// same arguments inside an untyped function: the check gives the second call the
+// type `_`, and at run time none of its arms match.
+// Run:      graphix --no-cache rev1228-20-repeat-call-select-dead.gx   (same with --no-fusion)
+//           graphix --check with `let n: string = g(2, 5)` in place of the println
+// Expected: (7, 7); and the `string` line refused, "string does not contain i64"
+// Head:     exit 0, no output; stderr "no arm matches [.., i64:2, i64:5]: a coverage
+//           hole in the check". The `string` line is accepted by --check.
+// Base/old: (7, 7); the `string` line is refused.
+let f = |a, b| select (a, b) { (0, y) => y, (x, y) => x + y };
+let g = |a, b| (f(a, b), f(a, b));
+println("[g(2, 5)]");
+sys::exit(sys::time::after_idle(duration:20.ms, 0))

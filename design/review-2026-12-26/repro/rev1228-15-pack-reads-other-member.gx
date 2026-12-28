@@ -1,0 +1,42 @@
+// Title: pack reads a value back as another member of its union, silently, once the members hold ANY abstract type (no two share a name)
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// Command: graphix --no-cache rev1228-15-pack-reads-other-member.gx   (and with --no-fusion)
+// PackData accepts these. pack.gxi write_bytes: "unions of abstract types with distinct names round-trip faithfully";
+// distinct_composite_forms.md:66 and the skill's data.md say the same of mixed unions.
+// Expected: every line "same"
+// Observed, head = base = gx-old, both engines: a-d CHANGED, control same
+//   a: zip "02134" -> 2134; b: "007" -> 7; c: u64:1 -> i64 1; d: a value with no field n comes back with `n: null`
+type OrderId = Abstract<i64>;
+impl Cast for OrderId {};
+let same = |x, y| select x == y { true => "same", false => "CHANGED" };
+let id = OrderId(1);
+
+type ZipText = `Put({id: OrderId, zip: string});
+type ZipNum = `Put({id: OrderId, zip: i64});
+let a: Array<[ZipText, ZipNum]> = [`Put({id, zip: "02134"}), `Put({id, zip: 2134})];
+let a2: Array<[ZipText, ZipNum]> = pack::read(pack::write_bytes(a)$)$;
+
+type B1 = `Set(OrderId, i64);
+type B2 = `Set(OrderId, string);
+let b: Array<[B1, B2]> = [`Set(id, 7), `Set(id, "007")];
+let b2: Array<[B1, B2]> = pack::read(pack::write_bytes(b)$)$;
+
+type C1 = {id: OrderId, n: i64};
+type C2 = {id: OrderId, n: u64};
+let c: Array<[C1, C2]> = [{id, n: 1}, {id, n: u64:1}];
+let c2: Array<[C1, C2]> = pack::read(pack::write_bytes(c)$)$;
+
+// the member read is the first by alias name: call D1 `D3` and this line is "same"
+type D1 = `Ev({id: OrderId, n: [i64, null]});
+type D2 = `Ev({id: OrderId});
+let d: Array<[D1, D2]> = [`Ev({id}), `Ev({id, n: 1})];
+let d2: Array<[D1, D2]> = pack::read(pack::write_bytes(d)$)$;
+
+// control: the same unions with the id a plain i64
+type E1 = `Put({id: i64, zip: string});
+type E2 = `Put({id: i64, zip: i64});
+let e: Array<[E1, E2]> = [`Put({id: 1, zip: "02134"}), `Put({id: 1, zip: 2134})];
+let e2: Array<[E1, E2]> = pack::read(pack::write_bytes(e)$)$;
+
+sys::exit(sys::time::after_idle(duration:200.ms, 0));
+println("a [same(a, a2)] [a2]\nb [same(b, b2)] [b2]\nc [same(c, c2)] [c2]\nd [same(d, d2)] [d2]\ncontrol [same(e, e2)] [e2]")

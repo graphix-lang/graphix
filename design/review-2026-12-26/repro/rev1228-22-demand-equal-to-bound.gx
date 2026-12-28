@@ -1,0 +1,10 @@
+// A demand made by a callback parameter is lost when it equals the declared bound.
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// Run:      graphix --check rev1228-22-demand-equal-to-bound.gx
+// Expected: accepted: `k` asks a Row of 'a, so the read knows what to make
+// Head:     refused, "the type 'b must be known here .. annotate where its result goes";
+//           accepted again if `'a: Row` is taken off.
+// Base/old: accepted.
+type Row = {a: i64};
+let f = 'a: Row |y: 'a, k: fn(x: 'a) -> i64| k(y);
+f(json::read("{\"a\": 1}")$, |r: Row| r.a)

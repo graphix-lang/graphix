@@ -1,0 +1,14 @@
+// Title: a panel drawn inside a panel looks through its whole table argument at every event
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// command: graphix --no-cache rev1228-32-nested-hof-argument-walk.gx
+// expected: 22001 in about 0.25 s
+// observed: head 5.5 s, in both engines; base 0.25 s; b30e3195f 0.24 s (2000 events, 10000 rows; 1000 rows 0.54 s)
+type Row = {id: i64, act: fn(x: i64) -> i64};
+let table = array::init(10000, |i| {id: i, act: |x| x + i});
+let panel = |rows: Array<Row>, body: fn(x: i64) -> i64, x: i64| -> i64 body(x) + array::len(rows);
+let inner = |x: i64| -> i64 panel(table, |y| y + 1, x);
+let bodies = [|x: i64| -> i64 inner(x)];
+let mut n = 0;
+n <- select n { k if k < 2000 => k + 1, _ => never() };
+let r = panel(table, bodies[0]$, n);
+select n { 2000 => { println("[r]"); sys::exit(n ~ 0) }, _ => never() }

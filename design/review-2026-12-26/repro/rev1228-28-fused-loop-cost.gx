@@ -1,0 +1,7 @@
+// Title: a fused tail loop takes twice the instructions it did
+// Command: perf stat -e instructions:u graphix --no-cache rev1228-28-fused-loop-cost.gx (pinned to one core)
+// Expected: 21.3G instructions, 1.02 s, as 02006be5a. Observed on eaf5f7108: 39.5G, 2.15 s.
+let rec f = |i: i64, acc: i64| -> i64 select i { 0 => acc, _ => f(i - 1, (acc * 31 + i) % 1000003) };
+let mut n = 0; n <- select n { x if x < 100 => x + 1, _ => never() };
+let r = f(3000000 + n, n);
+select n { 100 => { println("[r]"); sys::exit(r ~ 0) }, _ => never() }

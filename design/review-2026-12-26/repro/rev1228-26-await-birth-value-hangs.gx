@@ -1,0 +1,24 @@
+// F2: an await of a value the callee makes at its own birth never completes when a step made the call
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// run: graphix --no-cache FILE   (and with --no-fusion: same)
+// expected: every line answers at every run (the trigger's cycle "counts as the run", design/seq_blocks.md;
+//   a fresh start "is a birth, as the program's first cycle is", the skill)
+// head: `step`, `default`, `rows` and `fresh` never answer (hang); `top` and `given` do: the same function
+//   called at top level, or the default's own value passed by hand
+// base: all answer
+let mut step = 0;
+step <- select step { n if n < 60 => n + 1, _ => never() };
+let go = select step { 3 => 1, 18 => 2, 33 => 3, _ => never() };
+let p = |n: string, v: Any| println(v ~ "[n] [v] @[step]");
+let open = |host: string| -> string "conn to [host]";
+let hello = || { let c = open("db0"); seq { let h = await(c); "hi [h]" } };
+p("top", hello());
+p("step", seq go { let r = hello(); (go, r) });
+let connect = |#host = "db0", n: i64| seq n { let h = await(host); "[n] to [h]" };
+p("default", seq go { let r = connect(go); (go, r) });
+p("given", seq go { let r = connect(#host: "db0", go); (go, r) });
+let table = |n: i64| { let rows = array::map([1, 2], |x| x * 2); seq n { let b = await(rows); b } };
+p("rows", seq go { let r = table(go); (go, r) });
+let mut g = never(); g <- go;
+p("fresh", fresh g { let c = open("db0"); seq { let h = await(c); "hi [h]" } });
+sys::exit(select step { 60 => 0, _ => never() })

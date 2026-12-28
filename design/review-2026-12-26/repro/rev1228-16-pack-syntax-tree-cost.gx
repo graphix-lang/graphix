@@ -1,0 +1,37 @@
+// Title: --check of ten typed pack writes over an ordinary 18-type syntax tree is 20 times slower (PackData walks every path)
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// Command: time graphix --check rev1228-16-pack-syntax-tree-cost.gx
+// Expected: as base. Base 58-67 ms; head 1200-1450 ms. No abstract type is involved. Same cause as rev1228-16-pack-recursive-types-exponential.py
+type Lit = [`Int(i64), `Str(string), `Bool(bool)];
+type Path = {segs: Array<Seg>, global: bool};
+type Seg = {name: string, args: Array<GenericArg>};
+type GenericArg = [`Ty(Ty), `Const(Expr), `Assoc(string, Ty)];
+type Expr = [
+  `Lit(Lit), `Path(Path), `Call(Expr, Array<Arg>), `Lambda(Lambda), `Block(Block),
+  `If(Expr, Block, [Expr, null]), `Match(Expr, Array<Arm>), `Cast(Expr, Ty), `Struct(Path, Array<Field>),
+  `Method(Expr, Seg, Array<Arg>), `Macro(Macro)
+];
+type Arg = {label: [string, null], value: Expr};
+type Field = {name: string, value: Expr, attrs: Array<Attr>};
+type Lambda = {params: Array<Param>, body: Expr, ret: [Ty, null]};
+type Param = {pat: Pat, ty: [Ty, null], default: [Expr, null], attrs: Array<Attr>};
+type Block = {stmts: Array<Stmt>, value: [Expr, null]};
+type Stmt = [`Let(Pat, [Ty, null], Expr), `Do(Expr), `Item(Item), `Macro(Macro)];
+type Arm = {pat: Pat, guard: [Expr, null], body: Expr, attrs: Array<Attr>};
+type Pat = [`Bind(string, [Pat, null]), `Tuple(Array<Pat>), `Lit(Lit), `Struct(Path, Array<Pat>), `Macro(Macro), `Const(Block)];
+type Ty = [`Path(Path), `Tuple(Array<Ty>), `Fn(Array<Param>, Ty), `Array(Ty, Expr), `Macro(Macro)];
+type Macro = {path: Path, args: Array<Expr>};
+type Attr = {path: Path, args: Array<Expr>};
+type Item = {attrs: Array<Attr>, kind: ItemKind};
+type ItemKind = [`Fn(string, Lambda), `Module(string, Array<Item>), `Type(string, Array<Param>, Ty), `Const(string, Ty, Expr), `Impl(Path, Ty, Array<Item>)];
+let s0 = |m: Item| pack::write_bytes(m);
+let s1 = |m: Expr| pack::write_bytes(m);
+let s2 = |m: Stmt| pack::write_bytes(m);
+let s3 = |m: Block| pack::write_bytes(m);
+let s4 = |m: Ty| pack::write_bytes(m);
+let s5 = |m: Pat| pack::write_bytes(m);
+let s6 = |m: Item| pack::write_bytes(m);
+let s7 = |m: Expr| pack::write_bytes(m);
+let s8 = |m: Stmt| pack::write_bytes(m);
+let s9 = |m: Block| pack::write_bytes(m);
+0

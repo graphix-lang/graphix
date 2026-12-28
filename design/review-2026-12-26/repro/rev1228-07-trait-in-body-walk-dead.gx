@@ -1,0 +1,9 @@
+// The capture walk's trait code runs only for a program the compiler refuses.
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// Command: graphix --check rev1228-07-trait-in-body-walk-dead.gx
+// Expected and observed on eaf5f7108 (head) and 02006be5a (base): refused, "trait T is in a function body; a trait is
+//   declared once, declare it outside every function".
+let mut acc = {a: ["s"]};
+let f = |x| { trait T { val m: fn(self) -> Array<string> = |s| acc.a }; (T::m(1), x) };
+println("[f(1)]");
+sys::exit(sys::time::after_idle(duration:100.ms, 0))

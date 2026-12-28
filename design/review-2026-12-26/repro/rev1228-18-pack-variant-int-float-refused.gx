@@ -1,0 +1,16 @@
+// Title: PackData refuses a variant union its reader always tells apart (an integer against a float beside same-named abstracts)
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// Command: graphix --no-cache rev1228-18-pack-variant-int-float-refused.gx
+// The tuple form [(Id<`U>, i64), (Id<`O>, f64)] is accepted (and pinned as accepted); a variant or an error of the same parts is refused.
+// Expected (and base, both engines): (["u5", "o5.0", "o5.5", "u9007199254740993"], [the same])
+// Head: refused, "share the abstract tag Id"
+type Id<'a> = Abstract<i64>;
+impl<'a> Cast for Id<'a> {};
+let u: Id<`U> = Id(1);
+let o: Id<`O> = Id(1);
+type V = [`Set(Id<`U>, i64), `Set(Id<`O>, f64)];
+let v: Array<V> = [`Set(u, 5), `Set(o, 5.0), `Set(o, 5.5), `Set(u, 9007199254740993)];
+let k = |x: V| select x { `Set(Id<`U>, i64) as `Set(_, n) => "u[n]", `Set(Id<`O>, f64) as `Set(_, n) => "o[n]" };
+let r: Array<V> = pack::read(pack::write_bytes(v)$)$;
+sys::exit(sys::time::after_idle(duration:100.ms, 0));
+(array::map(v, k), array::map(r, k))

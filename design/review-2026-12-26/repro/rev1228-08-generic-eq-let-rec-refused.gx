@@ -1,0 +1,19 @@
+// Title: a generic Eq/Ord method with an inner function annotated with the impl's own variable is refused
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// Command: graphix --no-cache [--no-fusion] rev1228-08-generic-eq-let-rec-refused.gx   (--check refuses too)
+// Expected: "true false" (graphix-lang skill: a `let rec` in a method body; `go` IS annotated)
+// Observed on head (eaf5f7108): refused, "a generic function cannot capture `go` whose type is not yet decided: annotate `go`"
+// Observed on base (02006be5a) and on b30e3195f: true false, both engines
+type Stack<'a: Discernible> = Abstract<List<'a>>;
+impl<'a: Discernible> Eq for Stack<'a> {
+  let eq = |a, b| {
+    let rec go = |x: List<'a>, y: List<'a>| -> bool select (x, y) {
+      ([<>], [<>]) => true,
+      ([<h, t..>], [<g, u..>]) => select h == g { true => go(t, u), false => false },
+      _ => false
+    };
+    go(a.0, b.0)
+  }
+};
+println("[Stack([<1, 2>]) == Stack([<1, 2>])] [Stack([<1, 2>]) == Stack([<1, 3>])]");
+sys::exit(sys::time::after_idle(duration:50.ms, 0))

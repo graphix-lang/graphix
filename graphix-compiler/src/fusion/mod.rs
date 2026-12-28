@@ -2004,6 +2004,19 @@ pub(crate) fn discover_lambda_calls<'n>(
     d
 }
 
+// CR claude for claude: [bug/critical] A level of a recursion that closes and opens
+// again takes all memory. A tree view, `let rec lines = |t, indent| select t.open {
+// false => .., true => { let seen = count(t); .. array::map(t.kids, |k| lines(k, |s|
+// indent("  [s]"))) .. } }`, over a root that is open, closed and open prints `3 1` and
+// then grows past 8 GB in 40 s, where 02006be5a prints `3 1 3` in 0.2 s. It takes state
+// in the body, a collection callback, and a new closure over the function's own
+// argument at each level; --no-fusion is right. In a profile this,
+// `resolve_deferred_collection` and `resolve_static` call each other without end: each
+// deferred collection is resolved with an empty resolving stack, so no re-entry cap
+// sees the recursion. Keep the enclosing instances on that stack here. b30e3195f does
+// the same; 02006be5a escapes, it seems because it kept the depths that (rev1227-37)
+// now deletes. probe: design/review-2026-12-26/repro/rev1228-29-tree-reopen-memory.gx,
+// rev1228-29-regrow-memory.gx (rev1228-29)
 /// Resolve any deferred collection callees inside `node` (and inside
 /// resolved callee bodies reachable from `node`) so a fusion attempt
 /// about to compile or reuse a kernel for `node` sees them.

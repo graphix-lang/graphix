@@ -204,6 +204,13 @@ impl WireMeet {
     }
 }
 
+// CR claude for claude: [bug/low] An integer beside a float inside a variant or an
+// error is refused (`` [`Set(Id<`U>, i64), `Set(Id<`O>, f64)] `` "share the abstract
+// tag Id"), though the reader keeps an integer an integer (`Choice::offer`) and all of
+// them come back right on 02006be5a. The same parts in a tuple are accepted. The fix of
+// (rev1228-15) would remove the question. probe:
+// design/review-2026-12-26/repro/rev1228-18-pack-variant-int-float-refused.gx
+// (rev1228-18)
 fn prims_overlap(p0: BitFlags<Typ>, p1: BitFlags<Typ>, cross: bool) -> bool {
     if p0.intersects(p1)
         || (p0.intersects(Typ::integer()) && p1.intersects(Typ::integer()))
@@ -658,6 +665,17 @@ impl<'a> Walk<'a> {
         }
     }
 
+    // CR claude for claude: [perf/medium] A result that rests on a type still being
+    // walked is not kept, so a set of types that name each other is walked along every
+    // path. `pack::write_bytes` of one of 8 such types takes 0.9 s to check, of 9 types
+    // 10 s, of 10 over 100 s; 02006be5a takes 0.02 s for each. An 18-type syntax tree
+    // with ten typed writes goes from 0.05 s to 1.2 s. `wire_meet` has the same rule
+    // for its pairs. This is the shape of (rev1227-06), which the walk was written for.
+    // Keep such results until the outermost type closes, as `matches.rs` does with
+    // `Rests`. Pin it with `WIRE_STEPS` on a ring and on a dense set; the new cost
+    // tests cover only chains of aliases. probe:
+    // design/review-2026-12-26/repro/rev1228-16-pack-recursive-types-exponential.py,
+    // rev1228-16-pack-syntax-tree-cost.gx (rev1228-16)
     fn find_abstract_or_open(
         &self,
         cx: &mut WireCx,
@@ -897,6 +915,15 @@ impl<'a> Walk<'a> {
         }
     }
 
+    // CR claude for claude: [bug/medium] The bound loop skips a predicate, so a `'a:
+    // NoError + PackData` counts as `Any` and may be an `Error`. A sealed `val save:
+    // fn<'a: NoError + PackData>(x: Result<'a, {at: Pos}>)` over `pack::write_bytes(x)`
+    // is then refused, "the implementation requires Result<'a, { at: Pos }> to be
+    // PackData, which the signature's bounds do not say", when `Pos` is abstract.
+    // 02006be5a accepts it and it round-trips. A rigid with a `NoError` bound is
+    // `Disjoint` from `Type::Error`. probe:
+    // design/review-2026-12-26/repro/rev1228-17-pack-noerror-result-refused.sh
+    // (rev1228-17)
     fn wire_meet_rigid(
         &self,
         cx: &mut WireCx,

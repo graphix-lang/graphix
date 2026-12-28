@@ -1,0 +1,9 @@
+// An update over an unannotated array of five record literals.
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// Run:      graphix --check rev1228-21-update-over-five-literals.gx
+// Expected: accepted.   Head and base: refused, "[..] does not contain { k: [`A, ..], .. }"
+// Old (b30e3195f): accepted. With four literals, or `let xs: Array<Msg>`, all accept.
+type Msg = [{k: `A, v: i64, n: i64}, {k: `B, v: string, n: i64}, {k: `C, v: bool, n: i64}, {k: `D, v: f64, n: i64}, {k: `E, v: null, n: i64}];
+let xs = [{k: `A, v: 1, n: 0}, {k: `B, v: "s", n: 0}, {k: `C, v: true, n: 0}, {k: `D, v: 1.5, n: 0}, {k: `E, v: null, n: 0}];
+let ys: Array<Msg> = array::map(xs, |m| {m with n: m.n + 1});
+ys

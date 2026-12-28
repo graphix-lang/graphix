@@ -1,0 +1,13 @@
+// Title: what the second check is for: instances over different types in one sort
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// Command: graphix --no-cache [--no-fusion] rev1228-08-generic-ord-mixed-instances.gx
+// Expected: [Job("b"), Job("a"), Job(3), Job(1), U("z"), U(5), U(1)] 2
+// Observed: head refused; 02006be5a sorts wrong, [Job(3), Job(1), Job("b"), Job("a"), U(5), U(1), U("z")] 2
+let helper = 'a: Ordered |u: 'a, v: 'a| Ord::cmp(v, u);
+type Job<'a: Ordered> = Abstract<'a>;
+impl<'a: Ordered> Ord for Job<'a> { let cmp = |a, b| helper(a.0, b.0) };
+type U<'a: [i64, string]> = Abstract<'a>;
+impl<'a: [i64, string]> Ord for U<'a> { let cmp = |a, b| Ord::cmp(b.0, a.0) };
+let xs: Array<Any> = [Job(1), Job("b"), Job(3), Job("a"), U(1), U("z"), U(5)];
+println("[array::sort(xs)] [map::len({Job(1) => 1, Job(2) => 2, Job(1) => 3})]");
+sys::exit(sys::time::after_idle(duration:100.ms, 0))

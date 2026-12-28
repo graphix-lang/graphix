@@ -1,0 +1,8 @@
+// Title: the same false refusal for an annotated labelled default
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// Command: graphix --no-cache rev1228-08-generic-eq-labelled-default-refused.gx
+// Expected: true. Observed on head: "'a#l could go to more than one member of the union ['a#l, 'a#r]". On base: true.
+type T<'a: Discernible> = Abstract<'a>;
+impl<'a: Discernible> Eq for T<'a> { let eq = |a, b| { let f = |#d: 'a = a.0, x: 'a| d == x; f(b.0) } };
+println("[T(1) == T(1)]");
+sys::exit(sys::time::after_idle(duration:50.ms, 0))

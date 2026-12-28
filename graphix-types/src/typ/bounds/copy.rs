@@ -1447,6 +1447,18 @@ impl Solving {
                 c.above.set(declared, upper);
                 let k = c.solving.get_or_insert_default();
                 k.copied = true;
+                // CR claude for claude: [bug/high] The wrong read of (rev1227-19) is
+                // still there one wrapper away. `let w = |x, y| opt::or_default(x, y);
+                // let r: Array<[i64, null]> = w(json::read(r"[1, null]")$, [1])` fails
+                // at run time, "can't cast null to i64", where the direct call gives
+                // [1, null]. This marks a copied cell as a formal only when the
+                // scheme's own cell had no lower bound and no feeder; in a wrapper the
+                // inner variable is fed by the wrapper's parameters, so the sibling's
+                // type is taken for a demand. Mark it also when only the scheme's own
+                // parameters fed it, here and in the other place that sets it. Every
+                // build so far has this. probe:
+                // design/review-2026-12-26/repro/rev1228-39-wrapped-read-sibling.gx
+                // (rev1228-39)
                 k.copied_formal = orig_lower_empty && orig_feeders_empty;
                 k.feeders = feeds;
                 k.from = sent_from;

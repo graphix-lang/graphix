@@ -1,0 +1,12 @@
+// A trait's own name written as a bare parameter type of its own val, where core has a trait of that name.
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// Command: graphix --check rev1228-06-trait-own-name-bare-param.gx   (the same text in a .gxi says the same)
+// Expected: the message a trait with a new name gets (write Ordr for Ord throughout): "trait Ordr used as a type above
+//   its declaration: a trait is a bound, of a parameter or of a quantifier written below it".
+// Observed on eaf5f7108 (head): "Ord names the trait a later statement of this module declares: declare it before its
+//   first use". It is this trait, so nothing can be moved.
+// Observed on 02006be5a (base): the val is accepted against core's Ord and the impl is refused; in a .gxi, the expected message.
+trait Ord { val rank: fn(self) -> i64; val above: fn(self, o: Ord) -> bool };
+impl Ord for i64 { let rank = |s| s; let above = |s, o| s > Ord::rank(o) };
+println("[Ord::above(2, 1)]");
+sys::exit(sys::time::after_idle(duration:100.ms, 0))

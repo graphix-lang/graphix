@@ -1,0 +1,12 @@
+// An update of a select over two updates of a three-record union.
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// Run:      graphix --check rev1228-21-update-after-update-of-three.gx
+// Expected: accepted (an update applies in every member: skill, "Field access")
+// Head:     refused, "[..] does not contain { err: [null, string], k: [`A, `B, `C], .. }"
+// Base:     refused the same.   Old (b30e3195f): accepted. Five records: head accepts.
+type Msg = [{k: `A, v: i64, err: [string, null], n: i64}, {k: `B, v: string, err: [string, null], n: i64}, {k: `C, v: bool, err: [string, null], n: i64}];
+let step = |m: Msg, ok: bool| -> Msg {
+    let a = select ok { true => {m with err: null}, false => {m with err: "bad"} };
+    {a with n: a.n + 1}
+};
+step({k: `A, v: 1, err: null, n: 0}, true)

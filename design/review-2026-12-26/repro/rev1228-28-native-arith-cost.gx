@@ -1,0 +1,12 @@
+// Title: native scalar code runs 2 to 2.4 times slower
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// command: graphix --no-cache rev1228-28-native-arith-cost.gx ; also bench/{leibniz_pi,mandelbrot,tail_sum,fold_floatmath}.gx, which time themselves
+// expected: about 1.6 s, as base
+// observed: head 3.6 s; base 1.6 s; b30e3195f 1.6 s (three runs each, same answers)
+let f = |n: i64| -> i64 array::fold(array::init(200000, |i| i), n, |acc, i| { let b = acc + i; let c = b * 3 + acc; let d = c - acc + b; let e = d * 5 + c - i; let g = e + d + c * b; g + e });
+let rec go = |k: i64, acc: i64| -> i64 select k { 0 => acc, k => go(k - 1, acc + f(acc)) };
+let mut a = 1;
+a <- 2;
+let res = #[native] go(300, a);
+println("[res]");
+sys::exit(sys::time::after_idle(duration:50.ms, 0))

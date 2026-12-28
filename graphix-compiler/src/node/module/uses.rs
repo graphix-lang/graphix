@@ -511,6 +511,19 @@ pub(super) fn bare_package_use<'a>(env: &Env, item: &'a UseItem) -> Option<&'a s
     }
 }
 
+// CR claude for claude: [bug/high] A program the check accepts dies with SIGSEGV. A
+// function's body is compiled again for each instance at the same scope path, over the
+// import table the check left. `compiled_here` skips a named import that is already
+// there, but not a glob, so in `{ use sub::*; use m::*; v }`, where `m` has a submodule
+// `sub` of its own, the instance finds `sub` through `m::*` and globs `m::sub` besides.
+// The check read `v` as the outer array and the instance reads `m::sub::v`, an i64 the
+// program picks: exit 139 in native code, a wrong value with --no-fusion, and in two of
+// the six shapes a refusal at the run. b30e3195f does not have it; the fixes of 12-27
+// brought it in. Record each glob's `pos`, `ori` and path in `ScopeNames` and install
+// nothing for one already there, as imports do. A trial of that makes the check and the
+// run agree in all six, in both engines; the record must go in the image too, which the
+// trial leaves out. probe:
+// design/review-2026-12-26/repro/rev1228-05-glob-use-reinstalled.sh (rev1228-05)
 /// Resolve one item of a `use` against the namespace table
 /// ([`crate::env::Env::names`]): its module prefix, then a glob source
 /// or an explicit [`ImportEntry`].

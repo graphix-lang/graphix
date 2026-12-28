@@ -1,0 +1,15 @@
+// Title: a higher-order function used inside its own callback loses its state when it calls a function variable
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// command: graphix --no-cache [--no-fusion] rev1228-33-nested-hof-dynamic-wrapper.gx
+// expected: all three columns end 3, 4 (a nested use pauses)
+// observed: the first, wrapped twice, ends 1, 2 on head, base and b30e3195f; the second does on b30e3195f only
+let mut h0: fn(show: bool, body: fn(x: i64) -> i64, x: i64) -> i64 = never();
+h0 <- |show, body, x| select show { true => body(x), false => -1 };
+let h1 = |show: bool, body: fn(x: i64) -> i64, x: i64| -> i64 select show { true => h0(true, body, x), false => -1 };
+let step = array::iter(once(h0) ~ [0, 1, 2, 3, 4, 5]);
+let open = select step { 2 | 3 => false, _ => true };
+let leaf = |x: i64| -> i64 count(x);
+println("[h1(true, |x| h1(open, |x| h0(true, leaf, x), x), step)]");
+println("b [h0(true, |x| h1(open, |x| h0(true, leaf, x), x), step)]");
+println("c [h1(open, |x| h0(true, leaf, x), step)]");
+sys::exit(sys::time::after_idle(duration:60.ms, 0))

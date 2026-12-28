@@ -747,6 +747,15 @@ impl Env {
         }
     }
 
+    // CR claude for claude: [readability/low] A trait that uses its own name as a
+    // parameter's type is told "Ord names the trait a later statement of this module
+    // declares: declare it before its first use", and it is this same trait. A trait
+    // with a name of its own gets the advice that works ("a trait is a bound, of a
+    // parameter or of a quantifier written below it"), as this one did in a `.gxi`
+    // before (rev1227-21). Tell the trait being declared from a later one.
+    // `trait_self_supertrait_cycle_refused` pins the start of the wrong message. probe:
+    // design/review-2026-12-26/repro/rev1228-06-trait-own-name-bare-param.gx
+    // (rev1228-06)
     /// [`Self::trait_of_ref`] for a reader that takes a trait for a bound
     /// as it compiles, where a type waits for the check: a name that means
     /// a trait as the scopes stand and that a statement not compiled yet

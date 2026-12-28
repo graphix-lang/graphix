@@ -1405,6 +1405,23 @@ impl Deref {
         }
     }
 
+    // CR claude for claude: [bug/high] (rev1227-32)'s clock for a `*p` over a lambda's
+    // parameter reads only when the reference fires or the call has an argument that
+    // fired, and at an event neither need happen. `on click { let read = |p: &i64| *p;
+    // read(&rows[sel]) }` answers at the first click and never again while `sel`
+    // stands, and so does `array::map([&rows[sel]], |p| *p)`; `toggle(&mut open[sel])`
+    // flips once and ignores every later click. Where the reference is made inside
+    // another lambda of the block, or by the helper that calls the callback, every
+    // click answers with the first click's value. 02006be5a is right in all of them,
+    // and both engines agree on the wrong answer. Give every clocked deref the block's
+    // pulse `#onh` besides its reference and its call clock, with nothing read before
+    // the first event, as `OnClock::Event` already does. A trial of that is right on
+    // every line of both probes; it also answers at the event over rows that already
+    // stand, which `rev1227_32_on_callback_late_rows_and_arms` pins otherwise. The
+    // second probe is older: in an arm that slept through events, `read(r)` answers 20
+    // at cycle 8 where `*r` written directly gives 10. probe:
+    // design/review-2026-12-26/repro/rev1228-01-on-call-without-fired-arg.gx,
+    // rev1228-01-on-arm-stale.gx (rev1228-01)
     fn update_on_clock(
         &mut self,
         ctx: &mut ExecCtx<'_>,

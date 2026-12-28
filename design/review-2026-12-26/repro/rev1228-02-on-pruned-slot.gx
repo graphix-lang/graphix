@@ -1,0 +1,16 @@
+// title: walk pruning changes what an `on` block computes: a callback's slot whose element stands misses its caller's call clock
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// command: graphix --no-cache rev1228-02-on-pruned-slot.gx; the same with GRAPHIX_PRUNE=off, and with GRAPHIX_PRUNE=audit (also --no-fusion)
+// `save` fires at 3, 9 and 16; `name` is "a", then "b" (from 6), then "c" (from 12).
+// expected: ["a"] at 3, ["b"] at 9, ["c"] at 16 and nothing else, whatever GRAPHIX_PRUNE is (CLAUDE.md: walk pruning never changes what a program computes)
+// observed on head eaf5f7108: ["a"] at 0, before any save, and nothing at the saves. GRAPHIX_PRUNE=off: at 0, 3, 9 and 16, with the right values.
+//   GRAPHIX_PRUNE=audit: panics, "a boundary nothing marked changed in a cycle"
+// observed on base 02006be5a: as expected, in all three modes
+let mut step = 0;
+step <- select step { n if n < 30 => n + 1, _ => never() };
+let save = select step { 3 => 1, 9 => 2, 16 => 3, _ => never() };
+let mut name = "a";
+name <- select step { 6 => "b", 12 => "c", _ => never() };
+let saved = on save { let snap = |_| array::map([&name], |f| *f); snap(save) };
+println(saved ~ "saved [saved] at [step]");
+sys::exit(select step { 30 => 0, _ => never() })

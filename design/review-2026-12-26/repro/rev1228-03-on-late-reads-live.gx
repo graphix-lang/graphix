@@ -1,0 +1,27 @@
+// title: in an `on` block, a callback's `*p` in an arm or a row that arrives after the event reads the target as it is then, not at the event
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// command: graphix --no-cache rev1228-03-on-late-reads-live.gx     (same with --no-fusion)
+// `open` fires at 5; `cell` is 10 there and 20 from 8. The arm is taken at 10, the rows arrive at 9.
+// expected (design/on_blocks.md rule 1: "an arm that wakes between two events and a lambda the block writes read the value the last
+//   event took"): 10 on every line, as the two `direct` ones
+// observed on head eaf5f7108: arm, local and rows give 20; with `show` true at the event as well (arm2) the same callback gives 10
+// observed on base 02006be5a: arm, local and rows give nothing; arm2 gives 10.  On b30e3195f: 20, and again at every change of cell
+let mut step = 0;
+step <- select step { n if n < 30 => n + 1, _ => never() };
+let open = select step { 5 => 1, _ => never() };
+let mut cell = 10;
+cell <- select step { 8 => 20, _ => never() };
+let mut show = false;
+show <- select step { 10 => true, _ => never() };
+let mut show2 = true;
+show2 <- select step { 7 => false, 10 => true, _ => never() };
+let one = &cell;
+let p = |n: string, v: Any| println(v ~ "[n]: [v] at [step]");
+p("direct arm ", on open { select live(show) { true => *one, false => 0 } });
+p("arm        ", on open { array::map([one], |r| select live(show) { true => *r, false => 0 }) });
+p("arm2       ", on open { array::map([one], |r| select live(show2) { true => *r, false => 0 }) });
+let fetch = |x: i64| -> Array<i64> { let mut a = never(); let mut b = never(); let mut c = never(); let mut d = never(); a <- x; b <- a; c <- b; d <- c; select d { _ => [0] } };
+p("direct rows", on open { array::map(fetch(open), |_| *one) });
+p("local      ", on open { array::map(fetch(open), |_| { let q = one; *q }) });
+p("rows       ", on open { let read = |r: &i64| *r; array::map(fetch(open), |_| read(one)) });
+sys::exit(select step { 30 => 0, _ => never() })

@@ -1,0 +1,12 @@
+// A typed read passed through an untyped wrapper is made at its sibling's type
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// run: graphix --no-cache rev1228-39-wrapped-read-sibling.gx
+// expected: a [1, null]   b [1, null]   (r's annotation decides the read, as in the direct call)
+// observed on head, base and b30e3195f: only the direct call prints; the wrapped one
+//   logs `InvalidCast("[1]: can't cast null to i64: no primitive conversion")
+let direct: Array<[i64, null]> = opt::or_default(json::read(r"[1, null]")$, [1]);
+println("a [direct]");
+let w = |x, y| opt::or_default(x, y);
+let wrapped: Array<[i64, null]> = w(json::read(r"[1, null]")$, [1]);
+println("b [wrapped]");
+sys::exit(sys::time::after_idle(duration:300.ms, 0))

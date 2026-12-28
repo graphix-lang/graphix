@@ -1,0 +1,10 @@
+// Rotating a state of three slots is refused (x-engine-collections-02 again).
+// Builds: head = eaf5f7108, base = 02006be5a, old = b30e3195f.
+// Run:      graphix --check rev1228-19-rotate-state.gx
+// Expected: accepted; st is ([i64, null], [i64, null], [i64, null])
+// Head:     refused, "type mismatch i64 does not contain [i64, null]"
+// Base:     accepted.   Old: refused, "a variable holds itself in [i64, '_1]"
+let ev = 1;
+let mut st = (0, 0, null);
+st <- select (ev, ev ~ st) { (n, (a, b, c)) => (c, a, b) };
+st

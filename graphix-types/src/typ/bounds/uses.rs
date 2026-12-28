@@ -1031,6 +1031,20 @@ impl Solving {
         Ok(any)
     }
 
+    // CR claude for claude: [bug/high] (rev1227-24) is still open for two ordinary
+    // updates, both accepted by b30e3195f. `{a with n: ..}` over a `let a = select ok {
+    // true => {m with err: null}, false => {m with err: "x"} }` is refused when `m` is
+    // a union of three records, and passes with five. `array::map(xs, |m| {m with n:
+    // m.n + 1})` over an array of five record literals is refused, and passes with
+    // four. A union of up to 4 records is given out one record at a time, each counts
+    // as an arrival at the next update, and a fifth arrival collapses the union into
+    // one joined record. Give a batch out as one set at every size, and collapse on the
+    // number of distinct records held (say 32), not on arrivals. A unit test in uses.rs
+    // pins that five arrivals collapse, and
+    // `struct_with_many_field_updates_collapses_linearly` allows up to 16 members, so
+    // neither sees this. probe:
+    // design/review-2026-12-26/repro/rev1228-21-update-after-update-of-three.gx,
+    // rev1228-21-update-over-five-literals.gx (rev1228-21)
     /// Apply a `Use::With` struct update to one arrival batch of structs.
     /// Distinct arrivals of one `(out, field-name-set)` propagate individually
     /// up to `WITH_COLLAPSE_THRESHOLD` (with all records arriving together
