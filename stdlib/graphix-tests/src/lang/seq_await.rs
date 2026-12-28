@@ -344,3 +344,39 @@ run!(
         "[[[i64:1, i64:101], [i64:2, i64:201]], [[i64:1, i64:101], [i64:2, i64:201]]]"
     )
 );
+
+// A collection in a function a step calls is new in every run, so its result
+// fires as its source does, whether or not the callback reads an element.
+run!(
+    a_collection_in_a_steps_call_answers_in_every_run,
+    r#"{
+        let mut step = 0;
+        step <- select step { n if n < 40 => n + 1, _ => never() };
+        let go = select step { 3 => 1, 13 => 2, 23 => 3, _ => never() };
+        let k = 6;
+        let fold = |n: i64| {
+            let y = array::fold([n, 1], 0, |a, _| a + k);
+            seq n { let r = await(y); (r, live(step)) }
+        };
+        let map = |n: i64| {
+            let y = array::map([n, 1], |_| k);
+            seq n { let r = await(y); (r, live(step)) }
+        };
+        let list = |n: i64| {
+            let y = list::fold([<n, 1>], 0, |a, _| a + k);
+            seq n { let r = await(y); (r, live(step)) }
+        };
+        let a = seq go { fold(go) };
+        let b = seq go { map(go) };
+        let c = seq go { list(go) };
+        let mut ra = []; ra <- a ~ array::push(ra, a);
+        let mut rb = []; rb <- b ~ array::push(rb, b);
+        let mut rc = []; rc <- c ~ array::push(rc, c);
+        select step { 39 => (ra, rb, rc), _ => never() }
+    }"#,
+    prints(
+        "[[[i64:12, i64:5], [i64:12, i64:15], [i64:12, i64:25]], \
+         [[[i64:6, i64:6], i64:5], [[i64:6, i64:6], i64:15], [[i64:6, i64:6], i64:25]], \
+         [[i64:12, i64:5], [i64:12, i64:15], [i64:12, i64:25]]]"
+    )
+);

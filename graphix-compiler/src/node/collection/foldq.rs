@@ -390,12 +390,12 @@ impl<C: MapCollection> Update for FoldQ<C> {
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         let woke = self.slept.take();
-        if woke && ctx.event.reborn() && !ctx.event.born() {
-            if !matches!(self.slots, FoldSlots::Empty) {
+        if woke && ctx.event.reborn() {
+            if !ctx.event.born() && !matches!(self.slots, FoldSlots::Empty) {
                 let mut old = std::mem::replace(&mut self.slots, FoldSlots::Empty);
                 old.delete(ctx);
+                self.current = C::default();
             }
-            self.current = C::default();
             self.seen = SourceSeen::Absent;
         }
         let has_elements = self.slots.len() > 0;

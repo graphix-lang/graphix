@@ -148,7 +148,9 @@ source fired and the loop resized or is empty, or, for `filter` and
 `find`, whose result reads the source's elements, the source fired
 (`MapOp::reads_elements`; the JIT agrees); for the others a same-length
 refresh with a quiet body does not fire, and a resize under a quiet
-source is a quiet result that moved (`bind_driven_bodies.md`). In a fold each
+source is a quiet result that moved (`bind_driven_bodies.md`). Born again at a
+step's run (`View::Step`), either engine has forgotten the length, so the source
+counts as resized (pin: `lang::seq_await`). In a fold each
 body evaluation's firing folds into the slots word and the accumulator
 carry is one more firing source (it alone covers the empty-source
 chain); taint rides the carry only, so an acc-ignoring callback
