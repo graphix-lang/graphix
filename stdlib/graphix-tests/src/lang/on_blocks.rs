@@ -1526,6 +1526,7 @@ async fn on_callback_program_image_round_trips(mode: Mode) -> anyhow::Result<()>
     let sel = 0;
     let cells = [cell];
     let place = on ev { array::map([&cells[sel]], |r| *r) };
+    let called = on ev { let read = |r: &i64| *r; read(&cells[sel]) };
     let cm = count(m);
     let ct = count(t);
     let cfld = count(fld);
@@ -1538,7 +1539,7 @@ async fn on_callback_program_image_round_trips(mode: Mode) -> anyhow::Result<()>
     };
     let mut at20 = never();
     at20 <- select step {
-        s@ 20 => (s ~! m, s ~! t, s ~! fld, s ~! zero_ev, s ~! nest_ev, s ~! cm, s ~! ct, s ~! cfld, s ~! cz, s ~! cnest, s ~! log_s, s ~! place),
+        s@ 20 => (s ~! m, s ~! t, s ~! fld, s ~! zero_ev, s ~! nest_ev, s ~! cm, s ~! ct, s ~! cfld, s ~! cz, s ~! cnest, s ~! log_s, s ~! place, s ~! called),
         _ => never()
     };
     (at12, at20)
@@ -1581,7 +1582,7 @@ async fn on_callback_program_image_round_trips(mode: Mode) -> anyhow::Result<()>
         warm_vals.last().map(String::as_str),
         Some(
             "[[[i64:10], [i64:10], i64:10, i64:10, i64:12, i64:1, i64:1, i64:1, i64:2, i64:2], \
-             [[i64:30], [i64:30], i64:30, i64:30, i64:33, i64:2, i64:2, i64:2, i64:3, i64:3, [i64:120, i64:230], [i64:30]]]"
+             [[i64:30], [i64:30], i64:30, i64:30, i64:33, i64:2, i64:2, i64:2, i64:3, i64:3, [i64:120, i64:230], [i64:30], i64:30]]"
         )
     );
     Ok(())
