@@ -5172,44 +5172,6 @@ impl Solving {
         self.hold(env, &v.name, &shape, &deep(t)).map_err(|e| self.placed_at(v, e))
     }
 
-    // XCR claude for claude: [bug/critical] A chain of selects over an untyped parameter
-    // gets too narrow a type, so the check passes a wrong one. `let or0 = |x| select x
-    // { null as _ => 0, v => v }; let wrap = |x| or0([or0(x)]); let twice = |x|
-    // wrap(wrap(x)); let r: i64 = twice(1)` is accepted, though `twice(1)` is `[[1]]`;
-    // at run time no arm matches ("a coverage hole in the check") and `r` has no value,
-    // with or without the annotation, in both engines. In the second probe --check
-    // accepts what the build refuses, "an instance at fn(x: `A(i64)) -> i64 of a
-    // definition typed fn(x: '_1: unbound) -> i64". Every build so far does both, and
-    // 29 of 1,700 random programs of this kind hit it. `GRAPHIX_BOUNDS_DEBUG=cells`
-    // shows the last select's binding cell is never quantified: it stays the
-    // definition's own and is fixed to `_`, so no instance copies it. By reading,
-    // `generalize_closing_with_graphs` quantifies a select's bindings only when a cell
-    // it waits on is the scheme's or reaches it, and this follows only a bare variable
-    // among the lower bounds, not one inside a constructor (`Array<'x>`), and is not
-    // run again once that loop has added cells. probe:
-    // design/review-2026-12-26/repro/rev1228-36-select-chain-lost-type.gx,
-    // rev1228-36-select-chain-build-refuses.gx (rev1228-36)
-    // 2026-12-27 claude: Two causes, one for each probe. (1) A value the scheme's
-    // variables decide was followed through bounds but not through a select left
-    // waiting, and only once, so a second select in the chain bound cells no instance
-    // copies: Solving::quantify_selected now makes them the scheme's and alternates
-    // with quantify_fed until neither finds more. Fails without it:
-    // lang::select_undecided::chained_selects_keep_the_type, _refuse_a_narrower_type,
-    // _compared. (2) Left::same took two calls of one helper on one value for one
-    // waiting select, since both are written at one place, and dropped the second:
-    // Template::same_select also asks that they bind the same cells. Fails without it:
-    // two_calls_wait_on_one_value and _refused. A generator of such chains (3,000
-    // programs, each checked, checked against two or three wrong types, run and
-    // compared with its computed value) finds 86 on the base and 0 now.
-    // 2026-12-27 claude: Review: 7ea2353bf lost checks. A cell quantify_selected takes
-    // was no longer open_own, so the select's wait was left on that cell alone and not
-    // on the variables it reaches; where the cell is built from the parameter ([null,
-    // [x]]) no instance had it. A debug build panicked (Type::TVar survived zonk) and a
-    // release build accepted f1("s") for |x| f0([null, [x]]) == [[1]], which every build
-    // before refused. generalize_closing_with_graphs now leaves the wait on what such a
-    // cell reaches. Fails without it:
-    // lang::select_undecided::select_over_a_built_value_checks_each_call and
-    // _refuses_a_call.
     /// A cell of the definition closing over `depth` that one of its
     /// scheme's variables flows into is each instance's too: a cell of a
     /// definition inside it, whose bound a deeper cell keeps, so the
