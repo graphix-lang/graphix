@@ -459,10 +459,10 @@ impl Show for i64 { let show = |x| map::len({Level("low") => x}) };
 
 the call `Show::show(1)` compares `Level`s before `k` has a value, so it is
 refused: `let k` goes above it. The compiler does not ask which `impl` of
-`Show` a call takes. A type that holds `Level` in its representation counts as `Level` here. The
-`let` itself is held to this too: `let n = map::len({Level("low") =>
-1})` cannot be read by `Level`'s `Ord`, which would run before `n` has
-a value. Direct self-dispatch inside an `Eq`, `Ord`, or `Display`
+`Show` a call takes. A type that holds `Level` in its representation
+counts as `Level` here. The `let` itself is held to this too: `let n =
+map::len({Level("low") => 1})` cannot be read by `Level`'s `Ord`, which
+would run before `n` has a value. Direct self-dispatch inside an `Eq`, `Ord`, or `Display`
 implementation (`a == b`, `a < b`, `"[w]"`) is also refused at compile
 time — compare or format the payload (`a.0`) instead (structural
 recursion on pattern-bound sub-values in `select` arms stays allowed),

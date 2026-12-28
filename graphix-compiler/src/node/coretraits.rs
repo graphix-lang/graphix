@@ -1247,6 +1247,16 @@ impl<'a> Uses<'a, '_> {
         if let Some(b) = self.lets.get(&id).copied() {
             return self.search_let(b, named);
         }
+        // CR claude for claude: [bug/low] The text of a value from an earlier REPL input is
+        // not at hand here unless it is a function's own, so a function held in data, or an
+        // `Any`, names nothing. After the inputs `type P = Abstract<i64>` and `let s = {f:
+        // |x: i64| P(x) == P(2)}`, the input `{ let r = s.f(3); let k = 10; impl Eq for P {
+        // let eq = |a, b| a.0 % k == b.0 % k }; r }` prints true where false is right, with
+        // no message; with `let f = |x: i64| ..` in place of `s` it is refused. A `let` of
+        // an earlier input whose type holds a function or `Any` could count as a use of
+        // every type and trait. Every build so far has this. probe:
+        // design/review-2026-12-26/repro/fix27-e-03-capture-below-a-use-in-an-earlier-value.gx
+        // (fix27-e-03)
         self.searched.insert(id);
         if let Some(tm) = ctx.env.trait_methods.get(&id) {
             self.used_traits.insert(tm.trait_id);
@@ -1345,9 +1355,9 @@ impl<'a> Uses<'a, '_> {
         let why = match own {
             true => format_compact!(
                 "whose own initializer uses `{typ}` at {} (`{at}`){through}, before \
-                 `{name}` has a value; have `let {name}` only build values (literals, constructors, \
-                 functions, tuples, structs, arrays and reads of other `let`s), and \
-                 compute what it needs without `{typ}` in a `let` above it",
+                 `{name}` has a value; have `let {name}` only build values (literals, \
+                 constructors, functions, tuples, structs, arrays and reads of other \
+                 `let`s), and compute what it needs without `{typ}` in a `let` above it",
                 at.pos
             ),
             false => format_compact!(
@@ -1618,23 +1628,6 @@ pub(crate) fn check_core_impl_captures(
         return Ok(());
     }
 
-    // XCR claude for claude: [bug/medium] The rule of D101 looks for the first statement
-    // that mentions the type, but an impl can run before that. `let r = T::m(1); let k
-    // = 10; impl Ord for P { .. k .. }; impl T for i64 { let m = |x| map::len({P(x) =>
-    // ..}) }` calls P's `cmp` from the first statement, before `k` has a value: it
-    // prints `1 true` where 3 keys are right, with no message. An `Eq` or `Display` of
-    // another type, or an impl in a later `mod`, does the same. Count an impl that
-    // mentions the type as standing at the first mention of its trait or its target.
-    // Every build so far has this. probe:
-    // design/review-2026-12-26/repro/rev1228-12-capture-late-trait-impl.gx (rev1228-12)
-    // 2026-12-28 claude: An impl's text now counts at the first use that can run it:
-    // one by which its trait (core traits aside) and, for an abstract target, its type
-    // have been mentioned, wherever it stands; an impl or trait is no longer a use
-    // where it stands. What a core method reads through a trait call counts too. The
-    // check follows functions and impls of earlier inputs. Tests that fail without it:
-    // lang::traits::core_trait_capture_below_a_call_a_later_impl_answers_refused and
-    // its 12 neighbours,
-    // lang::repl_inputs::core_impl_capture_below_a_use_in_an_earlier_input.
     // CR claude for claude: [bug/low] A `let` in a select arm counts as standing above
     // every use below the arm, but its arm may never be taken. `select n { 1 => { let k
     // = 10; impl Ord for P { .. k .. }; .. }, _ => map::len({P(1) => .., P(2) => ..,

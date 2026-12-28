@@ -1,0 +1,19 @@
+// Title: a core impl reads a `let` below a use of its type that only an earlier input's value makes
+// Command: feed the three lines below to the REPL, one input each
+//   (cat inputs; sleep 3) | graphix --no-cache
+// Expected: the third is refused, as it is with `let f = |x: i64| P(x) == P(2)` and `f(3)`;
+//   or false
+// Observed: true, no message
+//
+//   type P = Abstract<i64>
+//   let s = {f: |x: i64| P(x) == P(2)}
+//   { let r = s.f(3); let k = 10; impl Eq for P { let eq = |a, b| a.0 % k == b.0 % k }; r }
+//
+// The same as one script, which is refused:
+type P = Abstract<i64>;
+let s = {f: |x: i64| P(x) == P(2)};
+let r = s.f(3);
+let k = 10;
+impl Eq for P { let eq = |a, b| a.0 % k == b.0 % k };
+println("[r]");
+sys::exit(sys::time::after_idle(duration:50.ms, 0))
