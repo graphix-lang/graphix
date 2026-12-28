@@ -1,4 +1,6 @@
-use super::{Env, Lexical, LoadToken, Map, in_scope, same_origin, scope_is_under};
+use super::{
+    Binder, Env, Lexical, LoadToken, Map, in_scope, same_origin, scope_is_under,
+};
 use crate::{
     BindId, SourcePosition, TypArc, TypSlice,
     expr::{ModPath, Origin},
@@ -371,6 +373,7 @@ impl Env {
                 ori.clone(),
             );
             let dispatcher = bind.id;
+            self.mark_binder(dispatcher, Binder::ImplMethod);
             let index = defs.len();
             self.trait_methods.insert(dispatcher, TraitMethodRef { trait_id: id, index });
             self.poly_binds.insert(dispatcher);

@@ -456,7 +456,15 @@ bindings live there — which is all it takes for `T::m` paths and `use
 T::m` to ride the import engine. Default bodies compile as typed
 bindings in a block under the DECLARING module (so they see its items)
 with the trait scope glob-imported (so siblings are callable bare);
-impl methods likewise under a per-impl scope. A method lambda takes the
+impl methods likewise under a per-impl scope. A method block binds its
+names at its end (`compile_block_children`), so in a method a bare
+method name is the dispatcher, whether the method it names is written
+above or below; only a `let rec` method's own name is itself, in its
+own body. A runtime method is so never called bare either, and no
+method's name is written or borrowed `&mut`. Pins:
+`lang::traits::impl_method_calls_its_sibling_through_dispatch`,
+`generic_impl_method_calls_its_sibling_on_its_elements`,
+`impl_method_runtime_sibling_*`. A method lambda takes the
 declared signature (at the target) as its own parameter annotations
 (`annotate_lambda`), which is what lets `|c| c.0` see `c: Counter`.
 A method's `let` takes the signature as its annotation, where it writes

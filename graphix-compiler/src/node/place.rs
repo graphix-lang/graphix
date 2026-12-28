@@ -833,6 +833,16 @@ impl ByRef {
                 (Referent::Channel(child), Type::ByRef(mutability, TypArc::new(referent)))
             }
         };
+        // a trait's method named as a value lowers to a lambda of its own,
+        // which the check of the referent below does not see
+        if let Mutability::Mut = mutability
+            && let ExprKind::Ref { name } = &expr.unparen().kind
+            && let Some((_, bind)) = ctx.env.lookup_bind(&scope.lexical, name)?
+            && matches!(bind.binder, Some(env::Binder::ImplMethod))
+        {
+            super::check_mutable_write(bind, scope, true, false)
+                .map_err(|e| e.at(&spec))?;
+        }
         // a writable reference may target only a mutable binding in this module
         if let Mutability::Mut = mutability {
             let target = match &referent {

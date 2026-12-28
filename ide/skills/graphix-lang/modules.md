@@ -110,7 +110,10 @@ Traits: `trait Show { val show: fn(self) -> string; val twice: fn(self)
 show = |c| .. }`, `impl<'a: Show> Show for Array<'a> { .. }`, bounds
 `'a: Show + Eq`, `|x: Show|` sugar. A trait's methods live under its
 name: outside its default bodies and impls, call `Show::show(x)` (or
-`use Show::{show}`); a bare `show(x)` is "show not defined". Core
+`use Show::{show}`); a bare `show(x)` is "show not defined". Inside
+them a bare method name dispatches on its argument, in either order of
+the methods (a `let rec` method's own name is itself); a runtime method
+(`Cast`'s, `Eq::hash`) is not called by a sibling. Core
 `Eq`/`Ord`/`Display` ride the value everywhere (map keys, sort,
 operators, printing); only abstract types may implement them outside
 core. The io
@@ -133,6 +136,8 @@ accepts any of the three; a collection a program defines is a
 ok trait Base { val f: fn(self) -> i64 }; trait Sub: Base {}; impl Base for i64 { let f = |s| s }; impl Sub for i64 {}; let g = |x: Sub| Base::f(x); g(1)
 no "Base is a supertrait of Sub" trait Base { val f: fn(self) -> i64 }; trait Sub: Base {}; impl Sub for i64 {}; 1
 no "is no trait in scope" trait Sub: Nope {}; 1
+ok trait T { val a: fn(self) -> i64; val b: fn(self) -> i64 }; type C = Abstract<i64>; impl T for C { let a = |c| b(c) + 1; let b = |c| c.0 }; T::a(C(1))
+no "called by hashing" type M = Abstract<i64>; impl Eq for M { let hash = |m| m.0; let eq = |a, b| hash(a) == hash(b) }; 1
 ok let f = |c: CoreCollection<string>| Collection::len(c); (f(["a"]), f([<"a">]), f({1 => "a"}))
 no "string does not contain i64" let f = |c: Collection<string>| 1; f([1])
 no "CoreCollection is sealed" type Bag<'a> = Abstract<Array<'a>>; impl Collection for Bag<'_> { let fold = |b, init, f| array::fold(b.0, init, f); let filter_map = |b, f| Bag(array::filter_map(b.0, f)); let flat_map = |b, f| Bag(array::flat_map(b.0, |x| f(x).0)) }; impl CoreCollection for Bag<'_> {}; 1

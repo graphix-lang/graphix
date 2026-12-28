@@ -2778,6 +2778,98 @@ run!(default_calls_its_sibling_through_dispatch, r#"{
     "[Show::before(B("y"))] [Show::after(B("y"))]"
 }"#, |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "BBy+By BBy+By"); FuseExpect::Jit);
 
+// A bare method name in an impl is the dispatcher whether the method it
+// names is written above or below: `wrong_first` and `wrong_last` reach the
+// other impl's `size`, `pin_first` a `D`'s `k` from a `C`'s method.
+run!(
+    impl_method_calls_its_sibling_through_dispatch,
+    r#"{
+    trait T { val size: fn(self) -> i64; val total: fn(self) -> i64 };
+    impl T for Array<i64> { let size = |s| 100; let total = |s| 0 };
+    impl T for Array<[i64, string]> {
+        let size = |s| 1;
+        let total = |s| { let a: Array<i64> = [1]; size(a) }
+    };
+    type W = Abstract<i64>;
+    impl T for W {
+        let total = |s| { let a: Array<i64> = [1]; size(a) };
+        let size = |s| 1
+    };
+    trait Sh { val sh: fn(self) -> i64; val k: fn(self) -> i64 };
+    type D = Abstract<i64>;
+    impl Sh for D { let sh = |d: D| 0; let k = |d: D| d.0 };
+    type C = Abstract<i64>;
+    impl Sh for C { let k = |c: C| c.0 * 2; let sh = |c: C| k(D(c.0)) + 1 };
+    let x: Array<[i64, string]> = [1, "a"];
+    (T::total(x), T::total(W(1)), Sh::sh(C(2)))
+}"#,
+    prints("[i64:100, i64:100, i64:3]")
+);
+
+// A method of a generic impl calls a sibling on its elements, written
+// above it (`Array`) or below it (`List`).
+run!(
+    generic_impl_method_calls_its_sibling_on_its_elements,
+    r#"{
+    trait Show { val show: fn(self) -> string; val debug: fn(self) -> string };
+    impl Show for i64 { let show = |s| "[s]"; let debug = |s| "i64:[s]" };
+    impl<'a: Show> Show for Array<'a> {
+        let show = |s| str::join(#sep: ", ", array::map(s, |x| show(x)));
+        let debug = |s| str::join(#sep: "; ", array::map(s, |x| show(x)))
+    };
+    impl<'a: Show> Show for List<'a> {
+        let debug = |s| str::join(#sep: "; ", array::map(list::to_array(s), |x| show(x)));
+        let show = |s| str::join(#sep: ", ", array::map(list::to_array(s), |x| show(x)))
+    };
+    "[Show::debug([1, 2])]|[Show::debug([<3, 4>])]"
+}"#,
+    |v: Result<&Value>| matches!(v, Ok(Value::String(s)) if &**s == "1; 2|3; 4")
+);
+
+// Methods that call each other, a sibling passed as a value, and a `let rec`
+// method whose own name is itself while its sibling's is the trait's.
+run!(impl_methods_call_each_other, r#"{
+    trait P {
+        val even: fn(self, n: i64) -> bool;
+        val odd: fn(self, n: i64) -> bool;
+        val count: fn(self, n: i64) -> i64;
+        val all: fn(self, ns: Array<i64>) -> Array<bool>
+    };
+    type C = Abstract<i64>;
+    impl P for C {
+        let all = |c, ns| array::map(ns, |n| even(c, n));
+        let even = |c, n| select n { 0 => true, _ => odd(c, n - 1) };
+        let odd = |c, n| select n { 0 => false, _ => even(c, n - 1) };
+        let rec count = |c, n| select n {
+            0 => select even(c, 2) { true => 0, false => -1 },
+            _ => count(c, n - 1) + 1
+        }
+    };
+    (P::all(C(0), [0, 1, 2]), P::odd(C(0), 7), P::count(C(0), 3))
+}"#, prints("[[true, false, true], true, i64:3]"); FuseExpect::None);
+
+// A method the runtime calls is refused by its bare name too, written above
+// the method that names it or below.
+run!(
+    impl_method_runtime_sibling_above_is_not_called_by_a_program,
+    r#"{
+    type Mod = Abstract<i64>;
+    impl Eq for Mod { let hash = |a| a.0; let eq = |a, b| hash(a) == hash(b) };
+    Mod(1) == Mod(1)
+}"#,
+    refused("hash is called by hashing, never by a program: move what a program")
+);
+
+run!(
+    impl_method_runtime_sibling_below_is_not_called_by_a_program,
+    r#"{
+    type Mod = Abstract<i64>;
+    impl Eq for Mod { let eq = |a, b| hash(a) == hash(b); let hash = |a| a.0 };
+    Mod(1) == Mod(1)
+}"#,
+    refused("hash is called by hashing, never by a program: move what a program")
+);
+
 // An implementation is the declared signature: a union of primitives is no
 // target, an impl in a function body would register per call, and a method
 // may not need a bound the trait does not declare.

@@ -24,9 +24,9 @@ use crate::{
     },
     expr::{
         ApplyExpr, At, Attr, BinOp, BindExpr, BindKind, Decorations, ErrorSite, Expr,
-        ExprId, ExprKind, ImplExpr, ImplHead, LambdaBody, ModPath, ModuleKind, Name,
-        Origin, Pattern, SelectExpr, SigKind, StructurePattern, Told, TraitExpr,
-        TraitMethod, WrittenAt,
+        ExprId, ExprKind, ImplExpr, ImplHead, LambdaBody, ModPath, ModuleKind, Origin,
+        Pattern, SelectExpr, SigKind, StructurePattern, Told, TraitExpr, TraitMethod,
+        WrittenAt,
         declared::{annotate_lambda, has_lambda_tail, method_sig_at},
     },
     ide::ModuleRefSite,
@@ -793,18 +793,13 @@ impl Trait {
         ctx.env.import_glob(&dscope.lexical, Glob::Module(def.path.clone()));
         let mut exprs: LPooled<Vec<Expr>> = LPooled::take();
         for (m, d) in t.methods.iter().zip(def.methods.iter()) {
-            // bound under a name no method call reaches (`#show`): a
-            // bare `show` in a sibling default is the dispatcher
             if let Some(body) = &m.default {
                 check_required_lambda(&t.name, d, body, body)?;
                 default_module_sigs(body)?;
                 let sig = &d.typ;
-                let private = format_compact!("#{}", m.name.name);
-                let name =
-                    Name { name: ArcStr::from(private.as_str()), ..m.name.clone() };
                 let b = BindExpr {
                     kind: BindKind::Plain,
-                    pattern: StructurePattern::Bind(name),
+                    pattern: StructurePattern::Bind(m.name.clone()),
                     typ: signature_of(body, sig),
                     value: annotate_lambda(body, sig, &[literal!("self")]),
                 };
@@ -827,8 +822,7 @@ impl Trait {
         let mut defaults_by_name: LPooled<Vec<(CompactString, BindId)>> = LPooled::take();
         if let Some(binds) = ctx.env.lexical.binds.get(&dscope.lexical) {
             for (n, id) in binds.into_iter() {
-                let n = n.strip_prefix('#').unwrap_or(n);
-                defaults_by_name.push((CompactString::from(n), *id));
+                defaults_by_name.push((n.clone(), *id));
             }
         }
         ctx.env.set_trait_defaults(def.id, defaults_by_name.drain(..));
@@ -2169,7 +2163,7 @@ impl Impl {
             )?;
         }
         let bscope = scope.append_place("impl", &spec, None);
-        // CR claude for claude: [bug/medium] The trait's dispatchers are imported into
+        // XCR claude for claude: [bug/medium] The trait's dispatchers are imported into
         // the impl's scope and the impl's methods are then bound there under their own
         // names, so a bare `size(x)` in a method is the dispatcher if `size` is written
         // later and this impl's own method if it is written earlier. Swapping two
@@ -2186,6 +2180,15 @@ impl Impl {
         // binding as `#name` refuses it in both orders. probe:
         // design/review-2026-12-26/repro/c-traits-impl-bare-sibling-order.sh
         // (c-traits-02)
+        // 2026-12-28 claude: A method block binds its names at its end
+        // (compile_block_children), so a bare method name in a method or default is the
+        // dispatcher in either order, and a let rec's own name is itself in its body.
+        // Defaults lose their '#' names. A runtime method is refused bare in both
+        // orders, the message naming the remedy. Writing or &mut-borrowing a method's
+        // name is still refused (dispatchers carry Binder::ImplMethod). Tests that fail
+        // without it: lang::traits::impl_method_calls_its_sibling_through_dispatch,
+        // generic_impl_method_calls_its_sibling_on_its_elements,
+        // impl_method_runtime_sibling_{above,below}_is_not_called_by_a_program.
         ctx.env.import_glob(&bscope.lexical, Glob::Module(trait_def.path.clone()));
         let head_vars: LPooled<Vec<ArcStr>> =
             params.iter().map(|sr| sr.name().clone()).collect();

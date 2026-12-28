@@ -85,7 +85,7 @@ pub enum Binder {
     /// An immutable `seq let` trigger cell, which the seq machine writes on
     /// each run while user code may not write or take `&mut` of it.
     SeqTrigger,
-    /// A method bound inside a trait `impl` block.
+    /// A trait's method: its dispatcher, or one bound in an `impl` block.
     ImplMethod,
 }
 

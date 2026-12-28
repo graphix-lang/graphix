@@ -264,11 +264,15 @@ pub(crate) fn check_mutable_write(
     by_ref: bool,
     internal: bool,
 ) -> Result<()> {
-    check_same_module_write(bind, scope, by_ref)?;
     let what = match by_ref {
         true => "take a writable reference (&mut) to",
         false => "write",
     };
+    // ahead of the module check: no module writes a trait's method
+    if matches!(bind.binder, Some(env::Binder::ImplMethod)) {
+        bail!("cannot {what} `{}`: impl methods are immutable", bind_display_name(bind))
+    }
+    check_same_module_write(bind, scope, by_ref)?;
     if matches!(bind.binder, Some(env::Binder::SeqTrigger)) {
         if internal && !by_ref {
             return Ok(());
@@ -298,9 +302,6 @@ pub(crate) fn check_mutable_write(
         Some(env::Binder::Rec) => {
             bail!("cannot {what} `{name}`: recursive bindings are immutable")
         }
-        Some(env::Binder::ImplMethod) => {
-            bail!("cannot {what} `{name}`: impl methods are immutable")
-        }
         Some(env::Binder::Referent) => {
             bail!("cannot {what} `{name}`: binding is not declared `mut`")
         }
@@ -308,7 +309,7 @@ pub(crate) fn check_mutable_write(
             "cannot {what} `{name}`: binding is not declared `mut`; \
              declare it with `let mut`"
         ),
-        Some(env::Binder::SeqTrigger) => unreachable!(),
+        Some(env::Binder::SeqTrigger | env::Binder::ImplMethod) => unreachable!(),
     }
 }
 

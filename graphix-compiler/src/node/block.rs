@@ -4,7 +4,8 @@ use super::{
     error, lambda, module, prune, traits,
 };
 use crate::{
-    CFlag, CompileCtx, ExecCtx, Node, NodeView, ParMode, Scope, TagValue, Update, bailat,
+    BindId, CFlag, CompileCtx, ExecCtx, Node, NodeView, ParMode, Scope, TagValue, Update,
+    bailat,
     branch::{Live, as_part, fork_point, on_pool, timed},
     cost::{ForkSite, Meter},
     defer_unresolved_names, env,
@@ -472,6 +473,11 @@ pub(crate) fn compile_block_children<'a>(
     })();
     types.sort_unstable_by_key(|(i, _)| *i);
     let mut types = types.into_iter().peekable();
+    // a method's name is its own body's alone, in another's a bare name is
+    // the trait's dispatcher: a method block binds its names at its end
+    let mut methods = Path::basename(&**list)
+        .is_some_and(crate::is_method_block)
+        .then(env::Map::<CompactString, BindId>::new);
     let compiled = declared.and_then(|()| {
         exprs.iter().copied().enumerate().try_for_each(|(i, e)| {
             if matches!(e.kind, ExprKind::Catch(_)) {
@@ -502,6 +508,13 @@ pub(crate) fn compile_block_children<'a>(
                     )?;
                     scope = next;
                     children.push(node);
+                    if let Some(methods) = &mut methods
+                        && let Some(bound) = ctx.env.lexical.binds.remove_cow(list)
+                    {
+                        for (name, id) in &bound {
+                            methods.insert_cow(name.clone(), *id);
+                        }
+                    }
                     if declares_mod {
                         waiting_uses.retry(ctx, flags, &scope, i + 1)?;
                     }
@@ -518,6 +531,11 @@ pub(crate) fn compile_block_children<'a>(
     }
     ctx.env.close_block(list);
     ctx.env.close_list(list, reopened);
+    if let Some(methods) = methods
+        && methods.len() > 0
+    {
+        ctx.env.lexical.binds.insert_cow(list.clone(), methods);
+    }
     compiled?;
     for n in children.iter() {
         defer_typedef_names(ctx, n)?;

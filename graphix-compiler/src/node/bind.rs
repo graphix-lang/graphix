@@ -1515,7 +1515,11 @@ impl Ref {
                         Some(CoreTrait::Cast) => "casts and writers",
                         _ => "hashing",
                     };
-                    bailat!(spec, "{name} is called by {by}, never by a program")
+                    bailat!(
+                        spec,
+                        "{name} is called by {by}, never by a program: move what \
+                         a program shares with it into a function of its own"
+                    )
                 }
                 if let Some(flags) = value
                     && let Some(eta) = super::compiler::lowering(ctx, &spec, |ctx| {
