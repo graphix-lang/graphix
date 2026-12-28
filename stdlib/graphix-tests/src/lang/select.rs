@@ -704,6 +704,55 @@ run!(
 );
 
 run!(
+    scrutinee_returned_with_a_parameter_dead_arm_refused,
+    r#"{
+  let comp = |ev, k| {
+    let mut st = `Menu;
+    st <- ev ~ `Edit;
+    let view = select st { `Menu => k, `Edti => 2, _ => 3 };
+    (st, view, ev)
+  };
+  comp(1, 2)
+}"#,
+    refused("pattern `Edti will never match: nothing reaches it");
+    FuseExpect::None
+);
+
+run!(
+    scrutinee_a_written_copy_is_made_of_dead_arm_refused,
+    r#"{
+  let comp = |ev| {
+    let mut st = `Menu;
+    st <- ev ~ `Edit;
+    let mut t = st;
+    let view = select st { `Menu => 1, `Edti => 2, _ => 3 };
+    (&mut t, st, view)
+  };
+  comp(1)
+}"#,
+    refused("pattern `Edti will never match: nothing reaches it");
+    FuseExpect::None
+);
+
+run!(
+    scrutinee_copied_from_what_a_caller_writes_is_live,
+    r#"{
+  let comp = |ev| {
+    let mut st = `Menu;
+    st <- ev ~ `Edit;
+    let copy = st;
+    let view = select copy { `Menu => 1, `Edti => 2, _ => 3 };
+    (&mut st, copy, view)
+  };
+  let (r, _, view) = comp(1);
+  *r <- `Edti;
+  array::group(view, |n, _| n == 3)
+}"#,
+    prints("[i64:1, i64:3, i64:2]");
+    FuseExpect::Jit
+);
+
+run!(
     returned_array_literal_dead_arm_refused,
     r#"{
   let comp = |ev| {

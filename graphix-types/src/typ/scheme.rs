@@ -1455,49 +1455,61 @@ fn closed_slots(
     // upper edge). A name a waiting select has yet to bind is open too, so a select
     // nested on it keeps its dead arms. probe:
     // design/review-2026-12-26/repro/fix27-g-dead-arm-state-shared.gx (fix27-g-04)
+    // 2026-12-28 claude: The eviction is directed now for `SelectReads::Closed`, and the
+    // probe is refused. Left: a name a waiting select has yet to bind.
     let mut adj: LPooled<Vec<SmallVec<[u32; 4]>>> = LPooled::take();
     adj.resize_with(n, SmallVec::new);
     let mut evict: LPooled<Vec<u32>> = LPooled::take();
+    // a value goes from its source to its sinks only, but a copy takes what a
+    // slot holds as made only where all that shares it is
+    let ways = match selects {
+        SelectReads::Open => 2,
+        SelectReads::Closed => 1,
+    };
+    let mut flow = |from: u32, to: u32, ways: usize, evict: &mut Vec<u32>| {
+        for (of, k) in [(from, to), (to, from)].into_iter().take(ways) {
+            if of != k && in_set[k as usize] {
+                match in_set[of as usize] {
+                    true => adj[of as usize].push(k),
+                    false => evict.push(k),
+                }
+            }
+        }
+    };
+    let mut sinks: LPooled<Vec<u32>> = LPooled::take();
     for (i, slot) in slots.iter().enumerate() {
-        let i_in = in_set[i];
+        let iu = i as u32;
         tmp.clear();
+        sinks.clear();
         let mut ext = false;
-        for t in slot.lower.iter().chain(slot.bounds.iter()) {
+        for t in slot.lower.iter() {
             ext |= locals_and_external(t, &mut tmp);
         }
-        let sources = slot.feeders.iter().chain(slot.from.iter());
-        for b in sources.filter(|_| !unbound[i]) {
+        for b in slot.feeders.iter().chain(slot.from.iter()).filter(|_| !unbound[i]) {
             match b {
                 SchemeBind::Local(k) => tmp.push(*k),
                 SchemeBind::External(t) => ext |= locals_and_external(t, &mut tmp),
             }
         }
+        for t in slot.bounds.iter() {
+            let bare = matches!(t, Type::Local(_) | Type::TVar(_));
+            let to = if bare { &mut sinks } else { &mut tmp };
+            ext |= locals_and_external(t, to);
+        }
+        tmp.iter().for_each(|&k| flow(k, iu, ways, &mut evict));
+        sinks.iter().for_each(|&k| flow(iu, k, ways, &mut evict));
         for &li in slot.left.iter() {
             if let SchemeLeft::Single(b) = &left[li as usize] {
+                tmp.clear();
                 match b {
                     SchemeBind::Local(k) => tmp.push(*k),
                     SchemeBind::External(t) => ext |= locals_and_external(t, &mut tmp),
                 }
+                tmp.iter().for_each(|&k| flow(k, iu, 2, &mut evict))
             }
         }
-        if ext && i_in {
-            evict.push(i as u32);
-        }
-        for &k in tmp.iter() {
-            let ku = k as usize;
-            if ku == i {
-                continue;
-            }
-            let k_in = in_set[ku];
-            match (i_in, k_in) {
-                (true, true) => {
-                    adj[i].push(k);
-                    adj[ku].push(i as u32);
-                }
-                (true, false) => evict.push(i as u32),
-                (false, true) => evict.push(k),
-                (false, false) => (),
-            }
+        if ext && in_set[i] {
+            evict.push(iu);
         }
     }
     while let Some(a) = evict.pop() {
