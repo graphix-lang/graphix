@@ -2,14 +2,14 @@
 //! both engines. Bit-identical to `Value` except that the upper 8 bits
 //! of the discriminant word carry a tag: whether the value is a bottom,
 //! and how it fired. The two are orthogonal and give the four states of
-//! [`TagView`]. A production that fired did so genuinely or was only
-//! caught up with; a quiet one stands or moved (recomputed where a body
-//! resumed or was entered: a consumer recomputes from it, and it is an
-//! event to no one). Over consumed inputs a bottom anywhere bottoms and
-//! the strongest firing wins ([`Tag::join`]), one OR and one AND of the
-//! bits. Consume through [`TagValue::view`]; the only
-//! ways to recover a `Value` mask the tag first, so a tagged disc is
-//! never read as a `Value` discriminant.
+//! [`TagView`]. A production that fired did so genuinely, was only caught
+//! up with, or is a constant's where it is born; a quiet one stands or
+//! moved (recomputed where a body resumed or was entered: a consumer
+//! recomputes from it, and it is an event to no one). Over consumed
+//! inputs a bottom anywhere bottoms and the strongest firing wins
+//! ([`Tag::join`]), one OR and one AND of the bits. Consume through
+//! [`TagValue::view`]; the only ways to recover a `Value` mask the tag
+//! first, so a tagged disc is never read as a `Value` discriminant.
 
 use netidx_value::Value;
 use std::{fmt, marker::PhantomData, mem::ManuallyDrop, sync::LazyLock};
@@ -32,18 +32,26 @@ impl Tag {
     /// production no resume or entry recomputed. Implies `STALE_BIT`.
     pub const UNMOVED_BIT: u8 = 0x10;
     /// "not a genuine event of this cycle" (kernel disc bit 59): a
-    /// catch-up delivery, a step-birth fire, or nothing at all.
-    /// `STALE_BIT` implies it.
+    /// catch-up delivery, a constant, or nothing at all.
     pub const NOT_GENUINE_BIT: u8 = 0x08;
+    /// "made of constants alone" (kernel disc bit 58): lost beside any
+    /// other production, one that stands included.
+    pub const CONSTANT_BIT: u8 = 0x04;
     /// Fired this cycle, not a bottom — the ordinary production.
     pub const FIRED: Tag = Tag(0);
-    /// Fired this cycle as a catch-up or step-birth delivery.
+    /// Fired this cycle as a catch-up delivery: an old event.
     pub const CAUGHT_UP: Tag = Tag(Self::NOT_GENUINE_BIT);
+    /// Fired this cycle, made of nothing but constants born in it: new
+    /// alone, as old or as new as an event beside it, and an old event
+    /// beside a value that stands.
+    pub const BORN: Tag = Tag(Self::CAUGHT_UP.0 | Self::CONSTANT_BIT);
     /// A quiet value its readers recompute from: one a resume or an entry
     /// recomputed, or the error of a raise its catch gave up.
     pub const MOVED: Tag = Tag(Self::CAUGHT_UP.0 | Self::STALE_BIT);
     /// A value-channel refresh: present, valid, did not fire.
     pub const STALE: Tag = Tag(Self::MOVED.0 | Self::UNMOVED_BIT);
+    /// What a join starts from: it changes no tag, and is no production's.
+    pub(crate) const IDENTITY: Tag = Tag(Self::STALE.0 | Self::CONSTANT_BIT);
     /// A bottom that is an event.
     pub const FRESH_BOTTOM: Tag = Tag(Self::TAINT_BIT);
     /// A standing bottom, and the phantom initial state of a slot that
@@ -54,7 +62,7 @@ impl Tag {
     #[inline]
     pub fn from_bits(bits: u8) -> Option<Self> {
         let tag = Tag(bits);
-        [Tag::FIRED, Tag::CAUGHT_UP, Tag::MOVED, Tag::STALE]
+        [Tag::FIRED, Tag::CAUGHT_UP, Tag::BORN, Tag::MOVED, Tag::STALE]
             .contains(&Tag(bits & !Self::TAINT_BIT))
             .then_some(tag)
     }
@@ -87,17 +95,18 @@ impl Tag {
         self.0 & (Self::STALE_BIT | Self::UNMOVED_BIT) == Self::STALE_BIT
     }
 
-    /// A triggering production that came only from a catch-up delivery or
-    /// step-birth constant/standing promotion, not from a genuine event of
-    /// this cycle.
+    /// A triggering production of an old event: one that consumed a
+    /// catch-up delivery or a standing value read as new, and no genuine
+    /// event of this cycle.
     #[inline]
     pub fn is_caught_up(self) -> bool {
-        self.0 & (Self::STALE_BIT | Self::NOT_GENUINE_BIT) == Self::NOT_GENUINE_BIT
+        self.firing() == Self::CAUGHT_UP
     }
 
     /// Bottom ORs, and the joined firing is the strongest of the two:
     /// `FIRED` over `CAUGHT_UP` over `MOVED` over `STALE`, each of which
-    /// has the bits of the one before it and one more.
+    /// has the bits of the one before it and one more. `BORN` joins as
+    /// `CAUGHT_UP` with every firing but itself.
     #[inline]
     pub fn join(self, other: Tag) -> Tag {
         let taint = (self.0 | other.0) & Self::TAINT_BIT;
@@ -109,7 +118,7 @@ impl Tag {
     /// cycle it was computed in, never after.
     #[inline]
     pub fn quiet(self) -> Tag {
-        Tag(self.0 | Self::STALE.0)
+        Tag((self.0 & Self::TAINT_BIT) | Self::STALE.0)
     }
 
     /// A genuine event, keeping bottomness: a fresh reader sees a
@@ -117,6 +126,19 @@ impl Tag {
     #[inline]
     pub fn fresh(self) -> Tag {
         Tag(self.0 & Self::TAINT_BIT)
+    }
+
+    /// What a production whose fire does not count adds to a join: only
+    /// whether it is made of constants.
+    #[inline]
+    pub(crate) fn uncounted(self) -> Tag {
+        Tag(Self::STALE.0 | (self.0 & Self::CONSTANT_BIT))
+    }
+
+    /// How it fired, bottomness dropped.
+    #[inline]
+    pub fn firing(self) -> Tag {
+        Tag(self.0 & !Self::TAINT_BIT)
     }
 
     /// This tag as a bottom's.
@@ -134,8 +156,8 @@ impl Tag {
         }
     }
 
-    /// This triggering tag caught up when `caught_up`; a quiet tag is
-    /// unchanged.
+    /// This event caught up when `caught_up`; a constant's fire and a quiet
+    /// tag are unchanged.
     #[inline]
     pub fn caught_up_if(self, caught_up: bool) -> Tag {
         match caught_up && self.triggers() {
@@ -247,7 +269,7 @@ impl TagValue {
         Self::tagged(v, Tag::FIRED)
     }
 
-    /// A catch-up or step-birth delivery: fires consumers, not a genuine
+    /// A catch-up delivery: fires consumers, not a genuine
     /// event of this cycle for `await`.
     #[inline]
     pub fn caught_up(v: Value) -> Self {

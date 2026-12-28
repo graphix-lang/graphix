@@ -4,7 +4,7 @@
 //! `design/parallel_eval.md` §10).
 
 use super::{
-    abi::{JitEnv, Local, QUIET, ValueVar, local_payload_ty},
+    abi::{FIRING, JitEnv, Local, ValueVar, local_payload_ty},
     body::{BodyCx, emit_kernel_abort},
     call::{BufKind, close_buf, open_buf},
     jit::{ChunkFn, chunk_signature},
@@ -262,7 +262,7 @@ fn emit_chunk(
         run_gen,
     } = CtxWord::decode(&mut b, ctx_word);
     let tail_scrut_stale_acc = b.declare_var(types::I64);
-    let none = b.ins().iconst(types::I64, QUIET);
+    let none = b.ins().iconst(types::I64, FIRING);
     b.def_var(tail_scrut_stale_acc, none);
     let callee_refs: BTreeMap<KernelKey, KernelFns<FuncRef>> = p
         .callee_ids

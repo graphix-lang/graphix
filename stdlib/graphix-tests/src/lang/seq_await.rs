@@ -380,3 +380,195 @@ run!(
          [[i64:12, i64:5], [i64:12, i64:15], [i64:12, i64:25]]]"
     )
 );
+
+/// Three runs of each `step`, its answers logged with the step it answered at.
+macro_rules! runs {
+    ($defs:literal, [$($step:literal),+ $(,)?]) => {
+        concat!(
+            "{ let mut step = 0; step <- select step { n if n < 60 => n + 1, _ => never() }; ",
+            "let go = select step { 3 => 1, 18 => 2, 33 => 3, _ => never() }; ",
+            "let log = |r| { let mut l = []; l <- r ~ array::push(l, (r, step)); l }; ",
+            $defs,
+            "let all = [", $("log(seq go { let r = ", $step, "; \"[r]\" }),",)+ "];",
+            "select step { 59 => all, _ => never() } }"
+        )
+    };
+}
+
+// A value a called function makes of constants alone is born with the call,
+// in the run: `await` takes it, in every run, however it was made.
+run!(
+    await_takes_a_value_made_of_constants,
+    runs!(
+        r#"let lit = |n: i64| { let c = "a"; seq n { let r = await(c); r } };
+           let two = |n: i64| lit(n);
+           let dflt = |#h = "d", n: i64| seq n { let r = await(h); r };
+           let dflt2 = |n: i64| dflt(n);
+           let open = |h: string| "to [h]";
+           let call = |n: i64| { let c = open("db0"); seq n { let r = await(c); r } };
+           let list = |n: i64| { let c = [<1, 2>]; seq n { let r = await(c); r } };
+           let empty = |n: i64| { let c: Array<i64> = []; seq n { let r = await(c); r } };
+           let map = |n: i64| {
+               let c = array::map([1, 2], |x| x * 2);
+               seq n { let r = await(c); r }
+           };
+           let args = |n: i64| {
+               let c = sys::args();
+               let l = array::len(c) >= 0;
+               seq n { let r = await(l); r }
+           };
+           let place = |n: i64| {
+               let v = [5, 6];
+               let p = &v[1];
+               let c = *p;
+               seq n { let r = await(c); r }
+           };
+           let rec sum = |i: i64| -> i64 select i { x if x <= 0 => 0, _ => i + sum(i - 1) };
+           let deep = |n: i64| { let c = sum(3); seq n { let r = await(c); r } };
+           let mut inc = |x: i64| x + 1;
+           let dynamic = |n: i64| { let c = inc(1); seq n { let r = await(c); r } };
+           let nested = |n: i64| seq n { let r = lit(n); r };"#,
+        [
+            "lit(go)",
+            "two(go)",
+            "dflt(go)",
+            "dflt2(go)",
+            "call(go)",
+            "list(go)",
+            "empty(go)",
+            "map(go)",
+            "args(go)",
+            "place(go)",
+            "deep(go)",
+            "dynamic(go)",
+            "nested(go)",
+        ]
+    ),
+    prints(
+        "[[[\"a\", i64:7], [\"a\", i64:22], [\"a\", i64:37]], \
+         [[\"a\", i64:7], [\"a\", i64:22], [\"a\", i64:37]], \
+         [[\"d\", i64:7], [\"d\", i64:22], [\"d\", i64:37]], \
+         [[\"d\", i64:7], [\"d\", i64:22], [\"d\", i64:37]], \
+         [[\"to db0\", i64:7], [\"to db0\", i64:22], [\"to db0\", i64:37]], \
+         [[\"[<1, 2>]\", i64:7], [\"[<1, 2>]\", i64:22], [\"[<1, 2>]\", i64:37]], \
+         [[\"[]\", i64:7], [\"[]\", i64:22], [\"[]\", i64:37]], \
+         [[\"[2, 4]\", i64:7], [\"[2, 4]\", i64:22], [\"[2, 4]\", i64:37]], \
+         [[\"true\", i64:7], [\"true\", i64:22], [\"true\", i64:37]], \
+         [[\"6\", i64:7], [\"6\", i64:22], [\"6\", i64:37]], \
+         [[\"6\", i64:7], [\"6\", i64:22], [\"6\", i64:37]], \
+         [[\"2\", i64:8], [\"2\", i64:23], [\"2\", i64:38]], \
+         [[\"a\", i64:9], [\"a\", i64:24], [\"a\", i64:39]]]"
+    )
+);
+
+// A value made of a constant and an event is as old as the event: `await`
+// waits past one made of the reply that stands, the run before's, and
+// takes one made of this run's request. `kept` never fires: its slots read no
+// element, and the length that decides it stands.
+run!(
+    a_constant_beside_an_event_is_as_old_as_the_event,
+    runs!(
+        r#"let mut req = 0; let mut wire = 0; wire <- req; let rep = wire * 10; let reps = [rep, 7];
+           let str = |n: i64| {
+               let y = "x[rep]"; seq n { req <- n; let r = await(y); r }
+           };
+           let deep = |n: i64| str(n);
+           let array = |n: i64| {
+               let y = [1, rep]; seq n { req <- n; let r = await(y); r }
+           };
+           let fold = |n: i64| {
+               let y = array::fold([1, 2], 0, |a, x| a + x + rep);
+               seq n { req <- n; let r = await(y); r }
+           };
+           let arm = |n: i64| {
+               let y = select rep { 1000 => 1, m => m + 1 };
+               seq n { req <- n; let r = await(y); r }
+           };
+           let kept = |n: i64| {
+               let y = array::map(reps, |_| 1); seq n { req <- n; let r = await(y); r }
+           };
+           let taken = |n: i64| {
+               let y = select rep { 1000 => 1, _ => 2 };
+               seq n { req <- n; let r = await(y); r }
+           };
+           let place = |n: i64| {
+               let p = &reps[0]; let y = *p + 1;
+               seq n { req <- n; let r = await(y); r }
+           };
+           let arg = |n: i64, y: i64| seq n { req <- n; let r = await(y); r };
+           let spent = |n: i64| seq n { let _ = rep; let r = arg(n, live(rep) + 1); r };
+           let trigger = |n: i64| { let y = "n[n]"; seq n { let r = await(y); r } };"#,
+        [
+            "str(go)",
+            "deep(go)",
+            "array(go)",
+            "fold(go)",
+            "arm(go)",
+            "kept(go)",
+            "taken(go)",
+            "place(go)",
+            "arg(go, live(rep) + 1)",
+            "spent(go)",
+            "trigger(go)",
+        ]
+    ),
+    prints(
+        "[[[\"x10\", i64:9], [\"x20\", i64:24], [\"x30\", i64:39]], \
+         [[\"x10\", i64:9], [\"x20\", i64:24], [\"x30\", i64:39]], \
+         [[\"[1, 10]\", i64:9], [\"[1, 20]\", i64:24], [\"[1, 30]\", i64:39]], \
+         [[\"23\", i64:9], [\"43\", i64:24], [\"63\", i64:39]], \
+         [[\"11\", i64:9], [\"21\", i64:24], [\"31\", i64:39]], \
+         [], \
+         [[\"2\", i64:9], [\"2\", i64:24], [\"2\", i64:39]], \
+         [[\"11\", i64:9], [\"21\", i64:24], [\"31\", i64:39]], \
+         [[\"11\", i64:9], [\"21\", i64:24], [\"31\", i64:39]], \
+         [[\"11\", i64:10], [\"21\", i64:25], [\"31\", i64:40]], \
+         [[\"n1\", i64:7], [\"n2\", i64:22], [\"n3\", i64:37]]]"
+    )
+);
+
+// A fresh block's start is a birth, as a step's call is.
+run!(
+    await_takes_a_constant_of_a_fresh_block,
+    r#"{
+        let mut step = 0;
+        step <- select step { n if n < 60 => n + 1, _ => never() };
+        let mut go = never();
+        go <- select step { 3 => 1, 18 => 2, 33 => 3, _ => never() };
+        let mut ev = 0;
+        ev <- select step { 10 => 10, 25 => 25, 40 => 40, _ => never() };
+        let open = |h: string| "to [h]";
+        let a = fresh go { let c = open("db0"); seq { let r = await(c); (r, live(step)) } };
+        let b = fresh go { let c = "ev [ev]"; seq { let r = await(c); (r, live(step)) } };
+        let mut la = []; la <- a ~ array::push(la, a);
+        let mut lb = []; lb <- b ~ array::push(lb, b);
+        select step { 59 => (la, lb), _ => never() }
+    }"#,
+    prints(
+        "[[[\"to db0\", i64:5], [\"to db0\", i64:20], [\"to db0\", i64:35]], \
+         [[\"ev 10\", i64:11], [\"ev 25\", i64:26], [\"ev 40\", i64:41]]]"
+    )
+);
+
+// In an arm a step enters, which nothing calls: a constant is this run's,
+// a value that reads what stands is not.
+run!(
+    an_arm_in_a_step_awaits_its_constants,
+    runs!(
+        r#"let mut req = 0; let mut wire = 0; wire <- req; let rep = wire * 10;
+           req <- select step { 10 => 1, 25 => 2, 40 => 3, _ => never() };"#,
+        [
+            r#"select go { _ => { let y = "k"; seq go { let r = await(y); r } } }"#,
+            "select go { _ => { let y = array::map([1, 2], |x| x + 1); seq go { let r = await(y); r } } }",
+            "select go { _ => { let y = live(rep) + 1; seq go { let r = await(y); r } } }",
+            r#"select go { _ => { let y = ["[live(rep)]!"]; seq go { let r = await(y); r } } }"#,
+        ]
+    ),
+    prints(
+        "[[[\"k\", i64:7], [\"k\", i64:22], [\"k\", i64:37]], \
+         [[\"[2, 3]\", i64:7], [\"[2, 3]\", i64:22], [\"[2, 3]\", i64:37]], \
+         [[\"11\", i64:14], [\"21\", i64:29], [\"31\", i64:44]], \
+         [[\"[\\\"10!\\\"]\", i64:14], [\"[\\\"20!\\\"]\", i64:29], \
+         [\"[\\\"30!\\\"]\", i64:44]]]"
+    )
+);

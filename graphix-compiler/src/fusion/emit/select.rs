@@ -31,7 +31,7 @@ use triomphe::Arc;
 
 use super::{
     abi::{
-        CompiledExpr, LocalKind, OwnedKind, QUIET, TAINT, ValueVar, bind_local,
+        CompiledExpr, FIRING, LocalKind, OwnedKind, QUIET, TAINT, ValueVar, bind_local,
         clean_disc, is_tainted, is_untainted, local_payload_ty, owned_words,
         propagate_flags, scalar_disc, value_disc,
     },
@@ -309,7 +309,7 @@ pub(crate) fn emit_select_node(cx: &mut BodyCx, sel: &Select) -> Result<Compiled
         // A standing bottom scrutinee does not re-fire the select, and
         // one a wake moved moved it.
         &mut |cx| {
-            let s = cx.b.ins().band_imm_u(scrut_disc, QUIET);
+            let s = cx.b.ins().band_imm_u(scrut_disc, FIRING);
             emit_select_bottom_value(cx, merge_shape, merge, s)
         },
         &mut |cx, stale_bits| {
@@ -1280,7 +1280,7 @@ fn emit_arm_condition(
         let pred = &pat.type_predicate;
         let nomatch = match nomatch {
             Some(b) => NoMatch::Fail(b),
-            None => NoMatch::Placeholders(cx.b.ins().band_imm_u(scrut.disc(), QUIET)),
+            None => NoMatch::Placeholders(cx.b.ins().band_imm_u(scrut.disc(), FIRING)),
         };
         let mut alt = |cx: &mut BodyCx, k: usize| {
             emit_alt_match(cx, alts, k, &arm, pred, scrut, scrut_typ)
@@ -1337,7 +1337,7 @@ pub(super) fn emit_select_arms(
     // At any read this holds the fold over exactly the consultation
     // points control flow executed.
     let acc = cx.b.declare_var(types::I64);
-    let init = cx.b.ins().iconst(types::I64, QUIET);
+    let init = cx.b.ins().iconst(types::I64, FIRING);
     cx.b.def_var(acc, init);
     let chain_bl = cx.b.create_block();
     let clean = is_untainted(cx.b, sdisc);
@@ -2117,7 +2117,7 @@ fn install_arm_binds(
                 )
             }
             SelectArmBind::Or(alts) => {
-                let stale = cx.b.ins().band_imm_u(sdisc, QUIET);
+                let stale = cx.b.ins().band_imm_u(sdisc, FIRING);
                 let nomatch = NoMatch::Placeholders(stale);
                 let mut alt = |_: &mut BodyCx, k: usize| Ok(alts[k].clone());
                 stack::ensure_sufficient(|| {

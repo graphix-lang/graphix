@@ -566,14 +566,14 @@ impl Place {
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> Resolved<'_> {
         let root = self.root.update(ctx).clone();
-        let mut tag = event_tag(root.tag());
+        let mut tag = root.tag().firing();
         let mut suffix: LPooled<Vec<Step>> = LPooled::take();
         let mut complete = true;
         for step in &mut self.steps {
             match step {
                 PlaceStep::Index(n) => {
                     let tv = n.update(ctx);
-                    tag = tag.join(event_tag(tv.tag()));
+                    tag = tag.join(tv.tag().firing());
                     let i = if tv.tag().is_bottom() {
                         None
                     } else {
@@ -588,7 +588,7 @@ impl Place {
                 PlaceStep::Field(name) => suffix.push(Step::Field(name.name.clone())),
                 PlaceStep::Key(n, check) => {
                     let tv = n.update(ctx);
-                    tag = tag.join(event_tag(tv.tag()));
+                    tag = tag.join(tv.tag().firing());
                     if tv.tag().is_bottom() {
                         complete = false
                     } else {
@@ -977,11 +977,10 @@ impl Update for ByRef {
                 let Resolved { address, root, tag } = place.update(ctx);
                 let fired = tag.triggers();
                 let moved = tag.moved();
-                let born_tag = Tag::FIRED.caught_up_if(ctx.event.caught_up_birth());
+                // born with nothing fired, the element it reads stood
                 let fire_tag = match (fired, ctx.event.born()) {
-                    (true, true) => tag.join(born_tag),
-                    (true, false) => tag,
-                    (false, true) => born_tag,
+                    (true, _) => tag,
+                    (false, true) => Tag::FIRED.caught_up_if(ctx.event.caught_up_birth()),
                     (false, false) => Tag::STALE,
                 };
                 let Some(Address { bind, path, steps }) = address else {
@@ -992,7 +991,7 @@ impl Update for ByRef {
                     }
                     if lost {
                         let btag = if fired || ctx.event.born() {
-                            Tag::FRESH_BOTTOM.caught_up_if(fire_tag.is_caught_up())
+                            fire_tag.bottom()
                         } else {
                             Tag::STALE_BOTTOM.moved_if(true)
                         };
@@ -1063,9 +1062,7 @@ impl Update for ByRef {
         let first = self.resident.tag().is_bottom() && self.keep.is_none();
         let emit_tag = match change {
             Some(tag) => Some(tag),
-            None if ctx.event.born() => {
-                Some(Tag::FIRED.caught_up_if(ctx.event.caught_up_birth()))
-            }
+            None if ctx.event.born() => Some(ctx.event.constant_tag()),
             None if first => Some(Tag::STALE),
             None => None,
         };
@@ -1258,17 +1255,6 @@ enum Moved {
     Target,
     /// The first binding since it read none.
     First,
-}
-
-/// The non-bottom eventness/movedness of `tag`, stripping any taint bit.
-fn event_tag(tag: Tag) -> Tag {
-    if tag.triggers() {
-        Tag::FIRED.caught_up_if(tag.is_caught_up())
-    } else if tag.moved() {
-        Tag::MOVED
-    } else {
-        Tag::STALE
-    }
 }
 
 impl Deref {
@@ -1534,7 +1520,8 @@ impl Deref {
         match res {
             Some(tv) if !tv.tag().is_bottom() => {
                 let tag = match trigger_tag {
-                    Some(t) => t,
+                    // a reference made of constants says nothing of what it reads
+                    Some(t) => t.join(tv.tag()),
                     None if ctx.event.view == super::View::Birth => {
                         Tag::FIRED.caught_up_if(ctx.event.caught_up_birth())
                     }
@@ -1603,14 +1590,14 @@ impl Update for Deref {
             && self.addr.as_ref().is_some_and(|a| a.watch_cell)
         {
             match read_var_by(ctx, &cell, self.top_id, Some(&self.read)) {
-                Some(VarRead::Late(ctv)) => event_tag(ctv.tag()),
+                Some(VarRead::Late(ctv)) => ctv.tag().firing(),
                 Some(VarRead::Delivered(ctv)) => {
-                    event_tag(delivered_view(ctx.event, ctv).tag())
+                    delivered_view(ctx.event, ctv).tag().firing()
                 }
                 Some(VarRead::Standing(..)) | None => Tag::STALE,
             }
         } else {
-            Tag::STALE
+            Tag::IDENTITY
         };
         let move_tag = addr.join(cell_tag);
         let res = read_var_by(ctx, &id, self.top_id, Some(&self.read)).map(|read| {

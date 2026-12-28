@@ -1,5 +1,5 @@
 use crate::{
-    BindId, CustomBuiltinType, LambdaInstanceId, TagValue, TypArc, branch, expr,
+    BindId, CustomBuiltinType, LambdaInstanceId, Tag, TagValue, TypArc, branch, expr,
     expr::ExprId, prune, seek, typ,
 };
 use ahash::AHashMap;
@@ -116,8 +116,8 @@ pub struct Event {
     /// Private evaluation whose local bindings cannot escape (e.g.
     /// `PureRunner::eval`): suppress cross-root `Notify::Roots` queuing.
     pub(crate) local_only: bool,
-    /// Births inside this evaluation (a `FreshFrame` or `#[fresh]` renew)
-    /// mark born constants as caught-up rather than genuine cycle events.
+    /// This evaluation is a birth (a `FreshFrame` or `#[fresh]` renew) to
+    /// which everything that stands is delivered as caught up.
     pub(crate) caught_up_birth: bool,
 }
 
@@ -274,13 +274,23 @@ impl Event {
         self.view.reborn()
     }
 
-    /// Whether constants born in this evaluation carry `Tag::CAUGHT_UP`
-    /// rather than counting as genuine events of this cycle: true under
-    /// `View::Step` (any `wake()` view) and inside a `FreshFrame` or
-    /// `#[fresh]` birth.
+    /// Whether a standing value a birth reads as new carries
+    /// `Tag::CAUGHT_UP` rather than counting as a genuine event of this
+    /// cycle: true under `View::Step` (any `wake()` view) and inside a
+    /// `FreshFrame` or `#[fresh]` birth.
     #[inline]
     pub fn caught_up_birth(&self) -> bool {
         self.wake() || self.caught_up_birth
+    }
+
+    /// The tag of a constant: it fires where it is born, and stands
+    /// elsewhere.
+    #[inline]
+    pub fn constant_tag(&self) -> Tag {
+        match self.born() {
+            true => Tag::BORN,
+            false => Tag::STALE,
+        }
     }
 
     /// Take the cycle's custom delivery for `id`.

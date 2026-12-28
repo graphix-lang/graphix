@@ -166,24 +166,32 @@ const fn in_disc(tag: Tag) -> i64 {
 /// Disc bit 62: the value is a bottom; the payload under it is a
 /// placeholder (an owned empty one for a composite kind), never read.
 /// The runtime dispatch also sets it for a missing input. Independent
-/// of the firing bits ([`QUIET`]): a fresh bottom is an event.
+/// of the firing bits ([`FIRING`]): a fresh bottom is an event.
 pub(crate) const TAINT: i64 = in_disc(Tag::FRESH_BOTTOM);
 
-/// The firing bits of a value that did not fire this cycle: all of them,
-/// so it is their mask and an AND's identity too. When it is not
-/// tainted the payload is the standing value. Ops AND the firing bits of
-/// their operands while [`TAINT`] ORs ([`propagate_flags`]). They are
-/// written whole, never one alone: `Tag`'s four firings are the only
-/// patterns a disc holds.
+/// The firing bits of a value that did not fire this cycle. When it is
+/// not tainted the payload is the standing value.
 pub(crate) const QUIET: i64 = in_disc(Tag::STALE);
+
+/// The firing bits of a disc, their mask and an AND's identity. Ops AND
+/// the firing bits of their operands while [`TAINT`] ORs
+/// ([`propagate_flags`]). They are written whole, never one alone: `Tag`'s
+/// five firings are the only patterns a disc holds.
+pub(crate) const FIRING: i64 = in_disc(Tag::IDENTITY);
+
+/// The firing bits of a constant where it is born (`Tag::BORN`).
+pub(crate) const BORN: i64 = in_disc(Tag::BORN);
+
+/// The bits that say a fire does not count but moved what it reached:
+/// ORed into a disc, they leave a constant one.
+pub(crate) const MOVES: i64 = MOVED | in_disc(Tag::BORN);
 
 /// The firing bits of a quiet value recomputed at a wake from an input
 /// that fired while its region slept (`Tag::MOVED`). A kernel's result
 /// carries it to the node that stands the value.
 pub(crate) const MOVED: i64 = in_disc(Tag::MOVED);
 
-/// The firing bits of a catch-up delivery or step-birth fire, not a
-/// genuine event of this cycle (`Tag::CAUGHT_UP`).
+/// The firing bits of a catch-up delivery, an old event (`Tag::CAUGHT_UP`).
 pub(crate) const CAUGHT_UP: i64 = in_disc(Tag::CAUGHT_UP);
 
 /// Disc bit 61, clear where a value fired this cycle: a test, never
@@ -195,7 +203,7 @@ pub(crate) const FIRE_TEST: i64 = (Tag::STALE_BIT as i64) << 56;
 pub(crate) const UNMOVED: i64 = (Tag::UNMOVED_BIT as i64) << 56;
 
 /// The tag bits of a disc.
-pub(crate) const TAGS: i64 = TAINT | QUIET;
+pub(crate) const TAGS: i64 = TAINT | FIRING;
 
 impl CompiledExpr {
     pub fn new(disc: ClifValue, payload: ClifValue) -> Self {
@@ -226,7 +234,7 @@ pub(super) fn propagate_flags(
         all = b.ins().band(all, *op);
     }
     let taint = b.ins().band_imm_u(any, TAINT);
-    let firing = b.ins().band_imm_u(all, QUIET);
+    let firing = b.ins().band_imm_u(all, FIRING);
     let d = b.ins().bor(base, taint);
     b.ins().bor(d, firing)
 }
@@ -267,24 +275,23 @@ pub(super) fn is_fresh(b: &mut FunctionBuilder, disc: ClifValue) -> ClifValue {
 }
 
 /// A constant's `disc`, whose firing bits are clear, as it fires: only
-/// where it is born, caught up in a step's or a frame's birth. The flags
-/// are the context word's (`lower::CtxWord`).
-pub(super) fn const_stale_gate(
+/// where it is born (`Event::constant_tag`). `born_flag` is the context
+/// word's (`lower::CtxWord`).
+pub(super) fn constant_disc(
     b: &mut FunctionBuilder,
     born_flag: ClifValue,
-    caught_up_birth_flag: ClifValue,
     disc: ClifValue,
 ) -> ClifValue {
     const _: () = assert!(kernel_abi::CTX_BORN == 1);
+    let born = b.ins().bor_imm_u(disc, BORN);
     let unborn = b.ins().iadd_imm_s(born_flag, -1);
-    let quiet = b.ins().band_imm_u(unborn, QUIET);
-    let caught_up = caught_up_bits(b, caught_up_birth_flag);
-    let firing = b.ins().bor(quiet, caught_up);
-    b.ins().bor(disc, firing)
+    let flip = b.ins().band_imm_u(unborn, BORN ^ QUIET);
+    b.ins().bxor(born, flip)
 }
 
-/// The firing bits of a birth's fire: [`CAUGHT_UP`] where the context
-/// word's `caught_up_birth_flag` is set, none where it is not.
+/// The firing bits of what stands as a birth reads it: [`CAUGHT_UP`]
+/// where the context word's `caught_up_birth_flag` is set, none where it
+/// is not.
 pub(super) fn caught_up_bits(
     b: &mut FunctionBuilder,
     caught_up_birth_flag: ClifValue,

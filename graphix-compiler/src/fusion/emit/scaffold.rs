@@ -29,9 +29,9 @@ use smallvec::SmallVec;
 pub(crate) use super::abi::LocalKind;
 use super::{
     abi::{
-        CompiledExpr, FIRE_TEST, MOVED, QUIET, SlotView, TAGS, TAINT, UNMOVED, ValueVar,
-        bind_local, bind_scalar_var_with_disc, caught_up_bits, clean_disc, is_fresh,
-        is_tainted, owned_words, prim_to_value_disc, scalar_disc, value_disc,
+        CompiledExpr, FIRE_TEST, FIRING, MOVES, QUIET, SlotView, TAGS, TAINT, UNMOVED,
+        ValueVar, bind_local, bind_scalar_var_with_disc, caught_up_bits, clean_disc,
+        is_fresh, is_tainted, owned_words, prim_to_value_disc, scalar_disc, value_disc,
     },
     body::{
         BodyCx, emit_interrupt_check_every, ensure_owned_composite_src,
@@ -786,7 +786,7 @@ enum LoopKind {
 }
 
 /// Loop-carried slot-flags accumulators: across the loop's slots TAINT is
-/// OR-reduced and the firing bits ([`QUIET`]) are AND-reduced.
+/// OR-reduced and the firing bits ([`FIRING`]) are AND-reduced.
 #[derive(Clone, Copy)]
 pub(super) struct Accs {
     pub(super) taint: Variable,
@@ -799,7 +799,7 @@ impl Accs {
         let z = cx.b.ins().iconst(types::I64, 0);
         cx.b.def_var(taint, z);
         let stale = cx.b.declare_var(types::I64);
-        let st = cx.b.ins().iconst(types::I64, QUIET);
+        let st = cx.b.ins().iconst(types::I64, FIRING);
         cx.b.def_var(stale, st);
         Accs { taint, stale }
     }
@@ -881,7 +881,7 @@ impl SlotFlags {
         let from_src = self.source_firing(cx, src, src_taint);
         let firing = cx.b.ins().band(acc, from_src);
         let untainted = {
-            let d = cx.b.ins().band_imm_u(r.disc, !QUIET);
+            let d = cx.b.ins().band_imm_u(r.disc, !FIRING);
             cx.b.ins().bor(d, firing)
         };
         // A bottom source returns its own tag verbatim (ignoring a Fold's
@@ -932,10 +932,10 @@ impl SlotFlags {
             let fired = cx.b.ins().icmp_imm_s(IntCC::Equal, test, 0);
             let empty = cx.b.ins().icmp_imm_s(IntCC::Equal, len, 0);
             let counts = cx.b.ins().band(fired, empty);
-            let quiet = cx.b.ins().iconst(types::I64, QUIET);
-            cx.b.ins().select(counts, src, quiet)
+            let uncounted = cx.b.ins().bor_imm_u(src, QUIET);
+            cx.b.ins().select(counts, src, uncounted)
         };
-        let moves = cx.b.ins().band_imm_u(src, MOVED);
+        let moves = cx.b.ins().band_imm_u(src, MOVES);
         cx.b.ins().select(resized, moves, stands)
     }
 }

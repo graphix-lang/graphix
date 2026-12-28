@@ -29,7 +29,7 @@ use std::any::Any;
 
 use super::{
     abi::{
-        CompiledExpr, FIRE_TEST, JitEnv, LocalKind, MOVED, QUIET, TAINT, ValueVar,
+        CompiledExpr, FIRE_TEST, FIRING, JitEnv, LocalKind, MOVES, TAINT, ValueVar,
         emit_untainted_i64, propagate_flags, scalar_disc, value_disc,
     },
     call::{CompositeSource, emit_drop_local, emit_pending_abort, owned_drop_kind},
@@ -331,7 +331,7 @@ impl<'a, 'f, 'c> BodyCx<'a, 'f, 'c> {
         self.ctx.born_flag
     }
 
-    /// Nonzero where born constants and standing promotions carry
+    /// Nonzero where a standing value a birth reads as new carries
     /// `Tag::CAUGHT_UP` (`Event::caught_up_birth`).
     pub fn caught_up_birth_flag(&self) -> ClifValue {
         self.ctx.caught_up_birth_flag
@@ -1320,19 +1320,19 @@ pub(super) fn scrutinee_delivery(
     dispatch: bool,
     disc: ClifValue,
 ) -> ClifValue {
-    if dispatch { b.ins().bor_imm_u(disc, MOVED) } else { disc }
+    if dispatch { b.ins().bor_imm_u(disc, MOVES) } else { disc }
 }
 
 /// `disc` as the result of what the accumulator `acc` consumed too. An
 /// accumulator holds the joined firing of the inputs whose TAINT control
 /// flow decides (a select's consulted guards, a tail loop's scrutinees):
-/// [`QUIET`] before any, each input's disc ANDed in.
+/// [`FIRING`] before any, each input's disc ANDed in.
 pub(super) fn apply_consumed(
     b: &mut FunctionBuilder,
     disc: ClifValue,
     acc: ClifValue,
 ) -> ClifValue {
-    let mask = b.ins().bor_imm_u(acc, !QUIET);
+    let mask = b.ins().bor_imm_u(acc, !FIRING);
     b.ins().band(disc, mask)
 }
 

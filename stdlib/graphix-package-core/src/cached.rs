@@ -585,13 +585,9 @@ impl<T> CachedArgs<T> {
                 return last_result.ride();
             }
             cached.evaluated = Evaluated(true);
-            let born = ctx.event.born();
+            let tag = ctx.event.constant_tag();
             return match ev.eval(ctx, cached) {
-                Some(v) if born => last_result.set(TagValue::tagged(
-                    v,
-                    Tag::FIRED.caught_up_if(ctx.event.caught_up_birth()),
-                )),
-                Some(v) => last_result.set(TagValue::stale(v)),
+                Some(v) => last_result.set(TagValue::tagged(v, tag)),
                 None => last_result.ride(),
             };
         }

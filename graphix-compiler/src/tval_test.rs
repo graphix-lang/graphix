@@ -60,7 +60,7 @@ fn fresh_bottom_is_observable() {
 
 /// Every tag, by what its predicates say of it.
 fn all_tags() -> impl Iterator<Item = Tag> {
-    [Tag::FIRED, Tag::CAUGHT_UP, Tag::MOVED, Tag::STALE]
+    [Tag::FIRED, Tag::CAUGHT_UP, Tag::BORN, Tag::MOVED, Tag::STALE]
         .into_iter()
         .flat_map(|t| [t, t.bottom()])
 }
@@ -68,15 +68,20 @@ fn all_tags() -> impl Iterator<Item = Tag> {
 #[test]
 fn only_the_tags_have_bits() {
     let tags: Vec<Tag> = (0..=u8::MAX).filter_map(Tag::from_bits).collect();
-    assert_eq!(tags.len(), 8);
+    assert_eq!(tags.len(), 10);
     for t in all_tags() {
         assert!(tags.contains(&t));
         assert_eq!(Tag::from_bits(t.bits()), Some(t));
         let states = [t.triggers() && !t.is_caught_up(), t.is_caught_up(), t.moved()];
         assert!(states.iter().filter(|s| **s).count() <= 1, "{t:?}");
-        for u in
-            [t.quiet(), t.fresh(), t.bottom(), t.moved_if(true), t.caught_up_if(true)]
-        {
+        for u in [
+            t.quiet(),
+            t.fresh(),
+            t.firing(),
+            t.bottom(),
+            t.moved_if(true),
+            t.caught_up_if(true),
+        ] {
             assert!(tags.contains(&u), "{t:?} led to {u:?}");
         }
     }
@@ -89,13 +94,19 @@ fn join_is_the_strongest_firing() {
         for b in all_tags() {
             let j = a.join(b);
             assert!(Tag::from_bits(j.bits()).is_some(), "{a:?} {b:?}");
-            let genuine = |t: Tag| t.triggers() && !t.is_caught_up();
             let fires = a.triggers() || b.triggers();
             assert_eq!(j.is_bottom(), a.is_bottom() || b.is_bottom(), "{a:?} {b:?}");
             assert_eq!(j.triggers(), fires, "{a:?} {b:?}");
-            assert_eq!(genuine(j), genuine(a) || genuine(b), "{a:?} {b:?}");
+            let is = |t: Tag| a.firing() == t || b.firing() == t;
+            let genuine = j.firing() == Tag::FIRED;
+            assert_eq!(genuine, is(Tag::FIRED), "{a:?} {b:?}");
+            let born = a.firing() == Tag::BORN && b.firing() == Tag::BORN;
+            assert_eq!(j.firing() == Tag::BORN, born, "{a:?} {b:?}");
+            assert_eq!(j.is_caught_up(), fires && !genuine && !born, "{a:?} {b:?}");
             assert_eq!(j.moved(), !fires && (a.moved() || b.moved()), "{a:?} {b:?}");
         }
+        assert_eq!(a.join(Tag::IDENTITY), a);
+        assert_eq!(a.uncounted().join(Tag::BORN).is_caught_up(), a.firing() != Tag::BORN);
     }
 }
 
@@ -118,6 +129,11 @@ fn caught_up_rides_triggering_joins_until_genuine_fire() {
     assert_eq!(T::CAUGHT_UP.join(T::FRESH_BOTTOM), T::FRESH_BOTTOM);
     assert_eq!(T::CAUGHT_UP.quiet(), T::STALE);
     assert_eq!(T::STALE.caught_up_if(true), T::STALE);
+    assert!(T::BORN.is_fired() && !T::BORN.is_caught_up());
+    assert_eq!(T::BORN.join(T::CAUGHT_UP), T::CAUGHT_UP);
+    assert_eq!(T::BORN.join(T::FIRED), T::FIRED);
+    assert_eq!(T::BORN.join(T::STALE), T::CAUGHT_UP);
+    assert_eq!(T::BORN.quiet(), T::STALE);
     let mut tv = TagValue::caught_up(Value::from(7i64));
     assert!(matches!(tv.view(), TagView::Fired(x) if x.tag().is_caught_up()));
     assert_eq!(tv.ride().tag(), T::STALE);

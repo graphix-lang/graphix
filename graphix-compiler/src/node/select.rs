@@ -189,45 +189,26 @@ impl LazyArmFacts {
 /// What this cycle's consumed inputs say about the emission: the
 /// scrutinee's production and the guards the last re-match consulted.
 struct EmissionPlanes {
-    /// A consulted guard's production fired.
-    guard_fire: bool,
-    /// Joined tag of sound (non-bottom) triggering consumed inputs.
-    sound_tag: Option<Tag>,
-    /// Joined tag of any triggering consumed inputs, bottom or not.
-    fire_tag: Option<Tag>,
+    /// Joined firing of the consumed inputs that hold a value.
+    sound: Tag,
+    /// Joined firing of every consumed input, bottom or not.
+    all: Tag,
     /// A consulted guard's current channel is bottom.
     consulted_bottom: bool,
-    /// A consumed input moved at a wake ([`Tag::moved`]).
-    moved: bool,
 }
 
 impl EmissionPlanes {
     /// `arg_prod` is a non-bottom scrutinee production.
     fn new(guard_tags: &[(usize, Tag)], arg_prod: Tag, mask: &ArmMask) -> Self {
-        let mut planes = EmissionPlanes {
-            guard_fire: false,
-            sound_tag: arg_prod.triggers().then_some(arg_prod),
-            fire_tag: arg_prod.triggers().then_some(arg_prod),
-            consulted_bottom: false,
-            moved: arg_prod.moved(),
-        };
+        let mut planes =
+            EmissionPlanes { sound: arg_prod, all: arg_prod, consulted_bottom: false };
         let consulted = guard_tags.iter().filter(|(i, _)| mask.get(*i));
         for t in consulted.map(|(_, t)| *t) {
-            if t.triggers() {
-                planes.guard_fire = true;
-                planes.fire_tag = Some(match planes.fire_tag {
-                    None => t,
-                    Some(p) => p.join(t),
-                });
-                if !t.is_bottom() {
-                    planes.sound_tag = Some(match planes.sound_tag {
-                        None => t,
-                        Some(p) => p.join(t),
-                    });
-                }
+            planes.all = planes.all.join(t.firing());
+            match t.is_bottom() {
+                true => planes.consulted_bottom = true,
+                false => planes.sound = planes.sound.join(t),
             }
-            planes.consulted_bottom |= t.is_bottom();
-            planes.moved |= t.moved();
         }
         planes
     }
@@ -236,12 +217,11 @@ impl EmissionPlanes {
     /// `arg_prod` fires nothing of its own, and a quiet result it reaches
     /// may be another member's method's, so it moved.
     fn call(arg_prod: Tag) -> Self {
+        let moved = arg_prod.triggers() || arg_prod.moved();
         EmissionPlanes {
-            guard_fire: false,
-            sound_tag: None,
-            fire_tag: None,
+            sound: Tag::IDENTITY.moved_if(moved),
+            all: Tag::STALE.moved_if(moved),
             consulted_bottom: false,
-            moved: arg_prod.triggers() || arg_prod.moved(),
         }
     }
 
@@ -250,26 +230,10 @@ impl EmissionPlanes {
     /// sets the select bottom, fresh on the same condition; a quiet one
     /// moved when the arm or a consumed input did.
     fn emit(&self, t: Tag, v: Option<Value>) -> TagValue {
-        let moved = t.moved() || self.moved;
-        let caught_up = |a: Option<Tag>, b: Option<Tag>| match (a, b) {
-            (Some(a), Some(b)) => a.is_caught_up() && b.is_caught_up(),
-            (Some(a), None) => a.is_caught_up(),
-            (None, Some(b)) => b.is_caught_up(),
-            (None, None) => false,
-        };
+        let tag = self.sound.join(t).firing();
         match v {
-            Some(v) if t.is_fired() || self.sound_tag.is_some() => {
-                let tag = Tag::FIRED
-                    .caught_up_if(caught_up(t.is_fired().then_some(t), self.sound_tag));
-                TagValue::tagged(v, tag)
-            }
-            Some(v) => TagValue::tagged(v, Tag::STALE.moved_if(moved)),
-            None if t.triggers() || self.sound_tag.is_some() => {
-                let tag = Tag::FRESH_BOTTOM
-                    .caught_up_if(caught_up(t.triggers().then_some(t), self.sound_tag));
-                TagValue::tagged(Value::Null, tag)
-            }
-            None => TagValue::tagged(Value::Null, Tag::STALE_BOTTOM.moved_if(moved)),
+            Some(v) => TagValue::tagged(v, tag),
+            None => TagValue::tagged(Value::Null, tag.bottom()),
         }
     }
 }
@@ -1223,11 +1187,7 @@ impl Update for Select {
                 if let Some(j) = selected.take().or(held) {
                     deselect(ctx, tracked, j, &mut arms[j], sleep_on_deselect.get(j));
                 }
-                let tag = match planes.fire_tag {
-                    Some(f) => Tag::FRESH_BOTTOM.caught_up_if(f.is_caught_up()),
-                    None => Tag::STALE_BOTTOM.moved_if(planes.moved),
-                };
-                return resident.set_bottom_as(tag);
+                return resident.set_bottom_as(planes.all);
             }
             ChainOut::Quiet(i) => {
                 let (t, v) = evaluate_arm(tracked, &mut arms[i], i, ctx);

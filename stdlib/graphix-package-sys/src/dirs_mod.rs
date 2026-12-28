@@ -55,17 +55,10 @@ macro_rules! born_builtin {
                 _from: &mut [::graphix_compiler::Node],
             ) -> &::graphix_compiler::TagValue {
                 if self.once.take() {
-                    let born = ctx.event.born();
-                    let caught_up = ctx.event.caught_up_birth();
+                    let tag = ctx.event.constant_tag();
                     let $ctx = &mut *ctx;
                     let v = $value;
-                    self.out.set(match born {
-                        true => ::graphix_compiler::TagValue::tagged(
-                            v,
-                            ::graphix_compiler::Tag::FIRED.caught_up_if(caught_up),
-                        ),
-                        false => ::graphix_compiler::TagValue::stale(v),
-                    })
+                    self.out.set(::graphix_compiler::TagValue::tagged(v, tag))
                 } else {
                     self.out.ride()
                 }

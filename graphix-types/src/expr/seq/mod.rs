@@ -728,6 +728,17 @@ fn ref_key(p: &ModPath) -> &str {
     simple_name(p).unwrap_or(p.0.as_ref())
 }
 
+// CR claude for claude: [bug/low] `await` takes an event from before its run where the
+// awaited value reads it through an expression this function wraps. In an arm of a
+// step's select, `let y = select live(rep) { v => v + 1 }; seq go { let r = await(y); r }`
+// answers at once with the `rep` that stood before the run, where `let y = live(rep) + 1`
+// waits for the next one, as design/seq_blocks.md says (`await(e)`: a fire from before
+// the run is not the run's). The scrutinee is lowered to `any(pc ~! v, v)`, and `pc` is a
+// genuine event of this cycle, so the sample is `Tag::FIRED` whatever `v` is. A `let` in
+// a step's block and an argument of a call there are wrapped too. The sample is what lets
+// a step complete at its entry, so the wrapped value would have to keep the age of `v`.
+// Both engines do this, and b30e3195f did. probe:
+// design/review-2026-12-26/repro/fix27-c-01-await-select-in-step-arm.gx (fix27-c-01)
 /// `e` fired at entry with its standing value, then tracked: `any(pc
 /// ~! e, e)`. A compound `e` is bound once so its nodes are not
 /// duplicated (a `?` inside it must raise once).

@@ -609,6 +609,7 @@ impl<C: MapCollection> Update for MapQ<C> {
         let old_len = self.slots.len();
         let new_len = su.source.len();
         let resized = old_len != new_len;
+        let uncounted = su.tag.uncounted();
         let mut production = None;
         {
             // a resize or a return is a new result, fired as the source
@@ -937,7 +938,7 @@ impl<C: MapCollection> Update for MapQ<C> {
             pure.len = new_len;
             let poisoned = out.iter().any(SlotState::is_bottom);
             let tag = match production {
-                Some(tag) => tag,
+                Some(tag) => tag.join(uncounted),
                 None if poisoned => return self.resident.set_bottom(false),
                 None if woke => Tag::STALE,
                 None => return self.resident.ride(),
@@ -1034,7 +1035,7 @@ impl<C: MapCollection> Update for MapQ<C> {
             );
         }
         let tag = match production {
-            Some(tag) => tag,
+            Some(tag) => tag.join(uncounted),
             None if poisoned => return self.resident.set_bottom(false),
             // After a sleep the resident may lag the stale-refreshed
             // slots; rebuild quietly (design/sleep_and_wake.md).

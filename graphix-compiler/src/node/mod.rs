@@ -708,7 +708,7 @@ fn gather_in_order<'a>(
     nodes: &'a mut [Node],
     mut meter: Option<&mut Meter<'_>>,
 ) -> (Tag, SmallVec<[&'a TagValue; 32]>) {
-    let mut tag = Tag::STALE;
+    let mut tag = Tag::IDENTITY;
     let prods = nodes
         .iter_mut()
         .enumerate()
@@ -979,7 +979,7 @@ impl Constant {
     }
 }
 
-// CR claude for claude: [bug/high] `await` of a value the called function makes when it
+// XCR claude for claude: [bug/high] `await` of a value the called function makes when it
 // is born now hangs, with no message, if a seq step or a `fresh` block made the call.
 // `let connect = |#host = "db0", n| seq n { let h = await(host); .. }`, called as
 // `connect(go)` from a step, never answers, and `connect(#host: "db0", go)` does; `let
@@ -991,6 +991,16 @@ impl Constant {
 // start is a birth. Give a born constant a neutral mark: caught-up when joined with a
 // caught-up input, genuine alone. No test awaits a value made only of constants. probe:
 // design/review-2026-12-26/repro/rev1228-26-await-birth-value-hangs.gx (rev1228-26)
+// 2026-12-28 claude: A constant now fires as Tag::BORN, which has a bit of its own
+// (CONSTANT_BIT) that every other tag lacks. The join is still one OR and one AND: made
+// of constants alone a value stays BORN and await takes it, beside a genuine event it
+// is genuine, and beside an old event or a value that stands it is caught up. A join
+// starts from Tag::IDENTITY (abi::FIRING in a kernel), not STALE. What fails without
+// it, in lang::seq_await: await_takes_a_value_made_of_constants,
+// await_takes_a_constant_of_a_fresh_block and an_arm_in_a_step_awaits_its_constants;
+// a_constant_beside_an_event_is_as_old_as_the_event fails if a standing value keeps the
+// bit. The repro answers as 02006be5a does in both engines, and both rev1227-31 repros
+// as before. A second way to the stale answer, not made of constants, is (fix27-c-01).
 /// A constant's production: fired where it is born, standing otherwise.
 /// Every argument-less literal is a constant.
 pub(crate) fn produce_constant<'a>(
@@ -998,13 +1008,10 @@ pub(crate) fn produce_constant<'a>(
     resident: &'a mut TagValue,
     value: impl FnOnce() -> Value,
 ) -> &'a TagValue {
-    // a constant fires where it is born (marked caught-up under `View::Step`
-    // so step-born constants do not look like genuine events to `await`);
     // off a birth, a resume included, it stands stale with its value, as a
     // kernel's does
     if event.born() {
-        let tag = Tag::FIRED.caught_up_if(event.caught_up_birth());
-        resident.set(TagValue::tagged(value(), tag))
+        resident.set(TagValue::tagged(value(), event.constant_tag()))
     } else if resident.is_bottom() {
         resident.set(TagValue::stale(value()))
     } else {

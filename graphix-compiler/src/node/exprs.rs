@@ -1390,16 +1390,10 @@ impl Update for Sample {
             Banking::Strict => {
                 return match (fired, self.arg.value.as_ref(), self.arg.tag.is_bottom()) {
                     (true, Some(v), false) => {
-                        let tag = if arg_tag.is_fired() {
-                            trig_tag.join(arg_tag)
-                        } else {
-                            trig_tag
-                        };
+                        let tag = trig_tag.join(arg_tag);
                         self.resident.set(TagValue::tagged(v.clone(), tag))
                     }
-                    (true, _, _) => self.resident.set_bottom_as(
-                        Tag::FRESH_BOTTOM.caught_up_if(trig_tag.is_caught_up()),
-                    ),
+                    (true, _, _) => self.resident.set_bottom_as(trig_tag),
                     (false, _, _) => self.resident.ride(),
                 };
             }
@@ -1421,8 +1415,7 @@ impl Update for Sample {
             Some(value) if *owed && (fired || arg_tag.triggers()) => {
                 *owed = false;
                 let tag = match (fired, arg_tag.is_fired()) {
-                    (true, true) => trig_tag.join(arg_tag),
-                    (true, false) => trig_tag,
+                    (true, _) => trig_tag.join(arg_tag),
                     (false, true) => arg_tag,
                     (false, false) => Tag::FIRED,
                 };

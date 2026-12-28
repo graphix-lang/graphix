@@ -34,7 +34,7 @@ use std::{
 use triomphe::Arc;
 
 use super::{
-    abi::{JitEnv, LocalKind, QUIET, ValueVar, local_payload_ty},
+    abi::{FIRING, JitEnv, LocalKind, ValueVar, local_payload_ty},
     body::{BodyCx, BodyRole, BodySource, emit_interrupt_check_every, param_id},
     call::BufKind,
     jit::{ChunkFn, Names},
@@ -162,7 +162,7 @@ pub(super) fn compile_into_function<'a>(
     // the entry block so it dominates loop-carried uses.
     let tail_scrut_stale_acc = {
         let v = b.declare_var(types::I64);
-        let init = b.ins().iconst(types::I64, QUIET);
+        let init = b.ins().iconst(types::I64, FIRING);
         b.def_var(v, init);
         v
     };
@@ -612,7 +612,7 @@ pub(crate) struct LowerCtx<'a> {
     /// Wire slot 0 bit 1: a wake view, under which init is not genuine
     /// (`init & !wake`).
     pub(super) wake_flag: ClifValue,
-    /// Wire slot 0 bit 2: born constants and standing promotions carry
+    /// Wire slot 0 bit 2: a standing value a birth reads as new carries
     /// `Tag::CAUGHT_UP` (`Event::caught_up_birth`).
     pub(super) caught_up_birth_flag: ClifValue,
     /// Wire slot 0 bits 3..64: the kernel's monotonic invocation generation.

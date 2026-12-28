@@ -27,7 +27,7 @@ use smallvec::SmallVec;
 
 use super::{
     abi::{
-        CompiledExpr, FIRE_TEST, JitEnv, LocalKind, MOVED, QUIET, TAINT, UNMOVED,
+        CompiledExpr, FIRE_TEST, FIRING, JitEnv, LocalKind, MOVES, TAINT, UNMOVED,
         ValueVar, clean_disc, emit_untainted_i64, is_tainted, prim_to_value_disc,
         propagate_flags, scalar_disc, value_disc,
     },
@@ -237,12 +237,12 @@ pub(crate) fn emit_builtin_call_node(
     // A call joins its arguments' firing. An `Io` call joins its trigger's
     // and the bottoms' alone, but the value it computed from the others
     // moved where one of them fired or moved.
-    let mut firing = cx.b.ins().iconst(types::I64, QUIET);
+    let mut firing = cx.b.ins().iconst(types::I64, FIRING);
     for (i, &d) in arg_discs.iter().enumerate() {
         let joined = match trigger {
             Some(t) if i != t => {
                 const _: () = assert!(TAINT >> 2 == UNMOVED);
-                let moves = cx.b.ins().bor_imm_u(d, MOVED);
+                let moves = cx.b.ins().bor_imm_u(d, MOVES);
                 let bottomed = cx.b.ins().band_imm_u(raw0, TAINT);
                 let unmoved = cx.b.ins().ushr_imm_u(bottomed, 2);
                 let live = cx.b.ins().bor(moves, unmoved);

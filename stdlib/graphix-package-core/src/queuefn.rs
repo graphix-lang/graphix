@@ -709,10 +709,10 @@ impl Apply for QueueFn {
         if ctx.event.view == View::Birth {
             match &self.lambda {
                 Some(v) if !f_tag.is_bottom() => {
-                    let tag = Tag::FIRED.caught_up_if(
-                        f_tag.is_caught_up()
-                            || (!f_tag.triggers() && ctx.event.caught_up_birth()),
-                    );
+                    let tag = match f_tag.triggers() {
+                        true => f_tag,
+                        false => Tag::FIRED.caught_up_if(ctx.event.caught_up_birth()),
+                    };
                     self.out.set(TagValue::tagged(v.clone(), tag))
                 }
                 _ => self.out.ride(),

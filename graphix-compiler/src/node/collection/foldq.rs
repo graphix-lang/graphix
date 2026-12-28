@@ -424,6 +424,7 @@ impl<C: MapCollection> Update for FoldQ<C> {
                 return self.resident.set_bottom_as(tag);
             }
         };
+        let uncounted = su.tag.uncounted();
         let old_len = self.slots.len();
         let new_len = su.source.len();
         let resized = old_len != new_len;
@@ -580,14 +581,11 @@ impl<C: MapCollection> Update for FoldQ<C> {
                 pure.live_mask = Some(live);
             }
             pure.len = new_len;
-            let prod = prod.unwrap_or(Tag::STALE);
+            let prod = prod.map_or(Tag::STALE, |t| t.join(uncounted));
             return if acc.tag().is_bottom() {
                 self.resident.set_bottom_as(prod)
             } else {
-                let tag = match prod.triggers() {
-                    true => Tag::FIRED.caught_up_if(prod.is_caught_up()),
-                    false => Tag::STALE.moved_if(prod.moved()),
-                };
+                let tag = prod.firing();
                 self.resident.set(TagValue::tagged(acc.value_cloned(), tag))
             };
         }
@@ -694,16 +692,13 @@ impl<C: MapCollection> Update for FoldQ<C> {
         let Some(prod) = prod else { return self.resident.ride() };
         // An interior slot's poison bottoms the fold only if a downstream
         // callback consumes it; only the last slot's state is the result.
-        let prod = prod.unwrap_or(Tag::STALE);
+        let prod = prod.map_or(Tag::STALE, |t| t.join(uncounted));
         match slots.last().map(|s| &s.state) {
             Some(SlotState::Bottom) => self.resident.set_bottom_as(prod),
             // A fold fires iff it resized, a slot fired, or the source came
             // back from bottom.
             Some(SlotState::Value(v)) => {
-                let tag = match prod.triggers() {
-                    true => Tag::FIRED.caught_up_if(prod.is_caught_up()),
-                    false => Tag::STALE.moved_if(prod.moved()),
-                };
+                let tag = prod.firing();
                 let v = v.clone();
                 self.resident.set(TagValue::tagged(v, tag))
             }

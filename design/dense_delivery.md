@@ -12,9 +12,13 @@ Every awake node delivers every cycle. There is no "no production".
 
 `Tag` is two orthogonal event/value bits — **fired** ("this is an event")
 × **bottom** ("there is no usable value"). Each half of the event bit has
-a strong and a weak form (`tval.rs`). An event is genuine (`Tag::FIRED`)
-or only caught up with (`Tag::CAUGHT_UP`: a catch-up delivery or a step's
-birth, which `await` ignores; `design/seq_blocks.md`). A quiet production
+stronger and weaker forms (`tval.rs`). An event is genuine (`Tag::FIRED`)
+or only caught up with (`Tag::CAUGHT_UP`: a catch-up delivery, an old
+event, which `await` ignores; `design/seq_blocks.md`). A constant fires
+where it is born (`Tag::BORN`, `Event::constant_tag`) and says nothing of
+an event's age: a value made of constants alone is new, one made of
+constants and an event is as old as the event, and one made of constants
+and a value that stands is an old event. A quiet production
 stands (`Tag::STALE`) or moved (`Tag::MOVED`: a resume or entry recomputed
 its value, and consumers must recompute from it;
 `design/bind_driven_bodies.md`, "5. How both engines compute it"):
@@ -28,20 +32,27 @@ its value, and consumers must recompute from it;
 
 One join rule holds over consumed inputs, `Tag::join`: a bottom anywhere
 bottoms, and the strongest firing wins, `FIRED` over `CAUGHT_UP` over
-`MOVED` over `STALE`. `MOVED` is an event to no reader (`Tag::triggers`
+`MOVED` over `STALE`. `BORN` joins as `CAUGHT_UP` with every firing but
+itself, so it means "made of constants alone". A production whose fire
+does not count (a loop's source that kept its length) still takes the mark
+off (`Tag::uncounted`). `MOVED` is an event to no reader (`Tag::triggers`
 and kernel fire tests ignore it).
 
-The four firings are stored so that the strongest of two is their AND:
-each has the bits of the one before it and one more. Bottom is an OR, so a
+The five firings are stored so that the strongest of two is their AND:
+each of `FIRED`, `CAUGHT_UP`, `MOVED` and `STALE` has the bits of the one
+before it and one more, and `BORN` has a bit no other has. Bottom is an OR, so a
 join is one OR and one AND, in a kernel as in the node-walk; it is on
 every operator of every native loop, and nothing in it encodes or decodes.
+A join starts from every bit (`Tag::IDENTITY`, `abi::FIRING`), which is no
+production's tag.
 
-| firing | not genuine (bit 59) | unmoved (bit 60) | stale (bit 61) |
-|---|---|---|---|
-| `FIRED` | | | |
-| `CAUGHT_UP` | x | | |
-| `MOVED` | x | | x |
-| `STALE` | x | x | x |
+| firing | not genuine (bit 59) | constant (bit 58) | stale (bit 61) | unmoved (bit 60) |
+|---|---|---|---|---|
+| `FIRED` | | | | |
+| `CAUGHT_UP` | x | | | |
+| `BORN` | x | x | | |
+| `MOVED` | x | | x | |
+| `STALE` | x | | x | x |
 
 No other pattern is a tag (`Tag::from_bits`; `TagValue::tag` asserts it in
 a debug build), so an emitter writes a whole firing (`abi::QUIET`,

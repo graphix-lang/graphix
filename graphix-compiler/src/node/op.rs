@@ -508,7 +508,7 @@ impl TargetWatch {
     }
 
     fn watch_tag(&self, ctx: &ExecCtx<'_>, top_id: ExprId) -> Tag {
-        let mut out = Tag::STALE;
+        let mut out = Tag::IDENTITY;
         for (cell, prev) in self.watched.iter() {
             if let crate::branch::RtView::Fork(f) = &ctx.rt {
                 f.note_read(*cell);
@@ -525,14 +525,7 @@ impl TargetWatch {
                 Some(VarRead::Delivered(ctv)) => delivered_view(ctx.event, ctv).tag(),
                 Some(VarRead::Standing(..)) | None => Tag::STALE,
             };
-            let etag = if ctag.triggers() {
-                Tag::FIRED.caught_up_if(ctag.is_caught_up())
-            } else if ctag.moved() {
-                Tag::MOVED
-            } else {
-                Tag::STALE
-            };
-            out = out.join(etag);
+            out = out.join(ctag.firing());
         }
         out
     }

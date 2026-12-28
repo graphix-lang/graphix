@@ -658,6 +658,14 @@ no earlier step of the run read.**
 - A fire from before the run was started, or between two runs, is not
   the run's, and the `await` waits past it. The cycle the run's trigger
   fired in, or its request was dequeued in, counts as the run.
+- A value made of constants alone is new where it is born: where a step,
+  its call or a `fresh` block's start makes it (a default, a literal,
+  `sys::args()`), `await` takes it in every run. Made of constants and an
+  event or a value that stands, it is as old as that: `await` of
+  `"to [rep]"` waits past the reply that stands (pins:
+  `await_takes_a_value_made_of_constants`,
+  `a_constant_beside_an_event_is_as_old_as_the_event`,
+  `an_arm_in_a_step_awaits_its_constants`).
 - One fire completes one `await`: two in a row take two events, the
   second no sooner than the cycle after the first.
 - It is a mailbox of one. Two fires between two reads leave the later
@@ -737,7 +745,9 @@ what it reads nothing (`wake::in_body`, `design/bind_driven_bodies.md`).
   event on a stream that went bottom before `await` entry is still
   delivered; catch-up deliveries carry `Tag::CAUGHT_UP`, propagated
   through joins and derived bindings in that cycle, so `await` ignores
-  both injected variables and values computed solely from them). A
+  both injected variables and values computed from them and constants. A
+  constant fires as `Tag::BORN`, which only a join with another constant's
+  keeps, so a value made of constants alone is taken). A
   select's `observe` records a cycle's fires of the tracked inputs before
   any routing, and again after a deselect; the machine records them once
   its steps ran, but for those an evaluated step reads (`observe_except`);

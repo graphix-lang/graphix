@@ -1723,8 +1723,8 @@ impl SiteLeaf {
 ///
 /// Slot 0 is the cycle-context word: bit 0 = born (`View::born`, a
 /// Birth or a Step: constants fire), bit 1 = standing values read stale
-/// (a Wake, a Step, or the kernel's own slept bit), bit 2 = what is born
-/// fires caught up ([`CTX_CAUGHT_UP_BIRTH`]). A Birth is `bit0 & !bit1`.
+/// (a Wake, a Step, or the kernel's own slept bit), bit 2 = what
+/// stands reads as an old event ([`CTX_CAUGHT_UP_BIRTH`]). A Birth is `bit0 & !bit1`.
 ///
 /// Slot 1 is the per-instance state pointer (`*mut u64`, 0 when the
 /// kernel claimed no words); only the region's root body may claim
@@ -1745,8 +1745,8 @@ pub(crate) const CTX_WIRE_SLOTS: usize = 4;
 pub(crate) const CTX_BORN: i64 = 1;
 /// The context word's wake bit (slot 0).
 pub(crate) const CTX_WAKE: i64 = 2;
-/// The context word's caught-up-birth bit (slot 0): born constants and
-/// standing promotions carry `Tag::CAUGHT_UP` instead of genuine `Tag::FIRED`.
+/// The context word's caught-up-birth bit (slot 0): a standing value a birth
+/// reads as new carries `Tag::CAUGHT_UP` instead of genuine `Tag::FIRED`.
 pub(crate) const CTX_CAUGHT_UP_BIRTH: i64 = 4;
 /// Bit shift of the 61-bit invocation generation in slot 0.
 pub(crate) const CTX_GEN_SHIFT: i64 = 3;
@@ -1754,7 +1754,7 @@ pub(crate) const CTX_GEN_SHIFT: i64 = 3;
 pub(crate) const CTX_GEN_MASK: u64 = (1u64 << 61) - 1;
 
 /// The context word of a run, `born` or not, reading standing values
-/// stale or not (`wake`), whether born constants carry `CAUGHT_UP`
+/// stale or not (`wake`), whether one a birth reads as new is `CAUGHT_UP`
 /// (`caught_up_birth`), carrying the kernel's invocation generation
 /// (`run_gen`, non-zero on every live run).
 pub(crate) fn ctx_word(

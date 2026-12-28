@@ -1,0 +1,22 @@
+// await in a seq that an arm of a step's select holds: a value read
+// through `live` from before the run is waited past when an operator or a
+// literal made it, and taken at once when a select did.
+//
+//   timeout -s KILL 30 graphix --no-cache fix27-c-01-await-select-in-step-arm.gx
+//
+// `rep` is 10 from step 11 and 20 from step 26; the run starts at step 18.
+// design/seq_blocks.md, `await(e)`: a fire from before the run is not the
+// run's.
+//
+// expected: both answer after step 26 ("op 21", "select 21")
+// observed: "select 11" at step 22, "op 21" at step 28
+let mut step = 0;
+step <- select step { n if n < 40 => n + 1, _ => never() };
+let go = select step { 18 => 1, _ => never() };
+let mut rep = 0;
+rep <- select step { 10 => 10, 25 => 20, _ => never() };
+let op = seq go { select go { _ => { let y = live(rep) + 1; seq go { let r = await(y); r } } } };
+let sel = seq go { select go { _ => { let y = select live(rep) { v => v + 1 }; seq go { let r = await(y); r } } } };
+println(op ~ "op [op] @[step]");
+println(sel ~ "select [sel] @[step]");
+sys::exit(select step { 40 => 0, _ => never() })

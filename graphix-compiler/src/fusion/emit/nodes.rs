@@ -28,8 +28,8 @@ use smallvec::{SmallVec, smallvec};
 
 use super::{
     abi::{
-        CompiledExpr, FIRE_TEST, LocalKind, QUIET, TAGS, TAINT, clean_disc,
-        const_stale_gate, is_tainted, prim_to_value_disc, propagate_flags, scalar_disc,
+        CompiledExpr, FIRE_TEST, FIRING, LocalKind, QUIET, TAGS, TAINT, clean_disc,
+        constant_disc, is_tainted, prim_to_value_disc, propagate_flags, scalar_disc,
         taint_if, value_disc,
     },
     body::{
@@ -65,11 +65,10 @@ pub(crate) fn emit_const_node(
 ) -> Result<CompiledExpr> {
     // A constant fires where it is born and is never tainted.
     let born = cx.born_flag();
-    let cu_birth = cx.caught_up_birth_flag();
     match kernel_abi::abi_kind(typ) {
         Some(AbiKind::Scalar(prim)) => {
             let disc = scalar_disc(cx.b, prim);
-            let disc = const_stale_gate(cx.b, born, cu_birth, disc);
+            let disc = constant_disc(cx.b, born, disc);
             Ok(CompiledExpr::new(disc, compile_const(cx.b, value, prim)?))
         }
         Some(AbiKind::String) => {
@@ -83,19 +82,19 @@ pub(crate) fn emit_const_node(
             let call = cx.call_helper("graphix_arcstr_clone_from_static", &[ptr])?;
             let payload = call[0];
             let disc = cx.b.ins().iconst(types::I64, value_disc::STRING);
-            let disc = const_stale_gate(cx.b, born, cu_birth, disc);
+            let disc = constant_disc(cx.b, born, disc);
             Ok(CompiledExpr::new(disc, payload))
         }
         Some(AbiKind::Value) => {
             let ptr = cx.interned_value(value)?;
             let call = cx.call_helper("graphix_value_clone_from_static", &[ptr])?;
             let (r0, r1) = (call[0], call[1]);
-            let disc = const_stale_gate(cx.b, born, cu_birth, r0);
+            let disc = constant_disc(cx.b, born, r0);
             Ok(CompiledExpr::new(disc, r1))
         }
         Some(AbiKind::Null) => {
             let disc = cx.b.ins().iconst(types::I64, value_disc::NULL);
-            let disc = const_stale_gate(cx.b, born, cu_birth, disc);
+            let disc = constant_disc(cx.b, born, disc);
             let payload = cx.b.ins().iconst(types::I64, 0);
             Ok(CompiledExpr::new(disc, payload))
         }
@@ -132,7 +131,7 @@ pub(crate) fn emit_map_new_node(
         |cx| {
             let check = cx.b.ins().iconst(types::I64, check as i64);
             let call = cx.call_helper("graphix_map_finalize", &[buf, check])?;
-            Ok((cx.b.ins().band_imm_u(call[0], !QUIET), call[1]))
+            Ok((cx.b.ins().band_imm_u(call[0], !FIRING), call[1]))
         },
     )?;
     let disc = producer_disc(cx, base, &discs);
@@ -859,7 +858,7 @@ pub(crate) fn emit_three_way_cmp_node(
             let ptr = cx.b.ins().select(lt, less_ptr, eq_ptr);
             let ptr = cx.b.ins().select(gt, gt_ptr, ptr);
             let call = cx.call_helper("graphix_value_clone_from_static", &[ptr])?;
-            Ok((cx.b.ins().band_imm_u(call[0], !QUIET), call[1]))
+            Ok((cx.b.ins().band_imm_u(call[0], !FIRING), call[1]))
         },
     )?;
     let disc = propagate_flags(cx.b, rdisc, &discs);
@@ -1368,8 +1367,7 @@ fn producer_disc(
 ) -> ClifValue {
     if field_discs.is_empty() {
         let born = cx.born_flag();
-        let cu_birth = cx.caught_up_birth_flag();
-        const_stale_gate(cx.b, born, cu_birth, base)
+        constant_disc(cx.b, born, base)
     } else {
         propagate_flags(cx.b, base, field_discs)
     }
@@ -2016,7 +2014,7 @@ pub(crate) fn emit_map_ref_node(
                 "graphix_map_ref",
                 &[mcv.disc, mcv.payload, kcv.disc, kcv.payload, check],
             )?;
-            Ok((cx.b.ins().band_imm_u(call[0], !QUIET), call[1]))
+            Ok((cx.b.ins().band_imm_u(call[0], !FIRING), call[1]))
         },
     )?;
     drop_operands(cx, &[m, k])?;

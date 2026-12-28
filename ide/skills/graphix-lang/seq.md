@@ -119,7 +119,10 @@ is the event before: after a request is written, `let r = lines`,
 completes on the first fire of `e` since the run started that no earlier
 step of the run read: one that arrived while an earlier step worked is
 taken at once, one from before the run or between runs is waited past,
-and two awaits in a row take two events. It holds one event: where every
+and two awaits in a row take two events. A value the function a step
+calls makes of constants alone (a default, a literal) is new in every run
+and taken; one that reads what stands is as old as what it reads. It
+holds one event: where every
 event matters, make the stream a `seqq`'s trigger. Nested in a larger
 expression it is refused; a step that is a bare `live(v)` is warned of,
 since it waits for nothing.

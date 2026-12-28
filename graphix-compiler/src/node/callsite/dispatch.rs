@@ -746,8 +746,11 @@ impl CallSite {
                     continue;
                 }
                 let tv = if reissue && !arg.stage.is_default() {
-                    let cu = !tv.tag().triggers() || tv.tag().is_caught_up();
-                    TagValue::tagged(tv.value_cloned(), tv.tag().fresh().caught_up_if(cu))
+                    let tag = match tv.tag().triggers() {
+                        true => tv.tag(),
+                        false => Tag::CAUGHT_UP,
+                    };
+                    TagValue::tagged(tv.value_cloned(), tag)
                 } else {
                     tv
                 };
@@ -905,10 +908,11 @@ impl CallSite {
             Some(mut tv)
                 if force_fresh && !(tv.tag().is_bottom() && ctx.event.reborn()) =>
             {
-                let caught_up = (!tv.tag().triggers() || tv.tag().is_caught_up())
-                    && fnode_tag.is_caught_up();
-                let tag = tv.tag().fresh().caught_up_if(caught_up);
-                tv.retag(tag);
+                // a function that stood says nothing of what its body computed
+                if !(tv.tag().triggers() && fnode_tag.is_caught_up()) {
+                    let tag = tv.tag().join(fnode_tag.firing());
+                    tv.retag(tag);
+                }
                 self.resident.set(tv)
             }
             // a function that moved at a wake moved what its call gives,

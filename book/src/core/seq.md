@@ -381,6 +381,9 @@ that no earlier step of the run has read:
   is not lost;
 - an event from before the run started, such as a greeting line, or from
   between two runs, is not this run's, and the `await` waits past it;
+- a value made of constants alone, such as an argument's default, is new
+  in each call of the function that makes it, so an `await` of it in
+  that function finishes at once;
 - each event finishes one `await`, so two in a row read two events.
 
 `e` holds one event at a time. If two arrive before the seq reads, the

@@ -3,7 +3,7 @@
 
 use super::{
     self as emit, BodyCx, CompiledExpr, CompositeSource,
-    abi::{LocalKind, QUIET, TAINT, local_payload_ty},
+    abi::{LocalKind, QUIET, TAINT, clean_disc, local_payload_ty},
     body::{emit_into_slot, node_fits_slot},
     lower::{Channel, freeze_node_typ},
     scaffold::{self, Parts},
@@ -657,7 +657,8 @@ fn emit_cached_loop<'a, 'f, 'c>(
     drop_on_hit(cx)?;
     let raw_disc = cx.b.ins().load(types::I64, MemFlagsData::trusted(), ptr, 8);
     let raw_pay = cx.b.ins().load(types::I64, MemFlagsData::trusted(), ptr, 16);
-    let hit_disc = cx.b.ins().bor_imm_u(raw_disc, QUIET);
+    let hit_disc = clean_disc(cx.b, raw_disc);
+    let hit_disc = cx.b.ins().bor_imm_u(hit_disc, QUIET);
     let (out_disc, out_pay) = match result_kind {
         LocalKind::Scalar(p) => (hit_disc, payload_i64_to_scalar(cx.b, p, raw_pay)),
         LocalKind::Composite => {
