@@ -600,7 +600,7 @@
 0	soak-dec14a/05_builtin_arity_mismatch_rejected_cold_and_warm.gx
 1	soak-dec14a/06_omitted_default_capturing_fnode_local_updates.gx
 0	soak-dec14a/07_abstract_union_below_union_soundness.gx
-31	soak-dec14a/08_branching_closure_recursion_reentry_cap.gx
+15	soak-dec14a/08_branching_closure_recursion_reentry_cap.gx
 0	soak-dec14a/09_holds_union_containing_unfilled_type_app.gx
 0	soak-dec14a/10_routed_select_late_outer_arrival.gx
 4	soak-dec14a/11_collapse_untouched_no_cross_scheme_defer.gx
@@ -615,7 +615,7 @@
 0	soak-dec16a/02_holds_shared_byref_union.gx
 0	soak-dec16a/03_holds_shared_byref_tuple_union.gx
 0	soak-dec16a/04_place_held_unmade_contravariant_param.gx
-6	soak-dec16a/05_resolving_frame_source_expr_reentry_cap.gx
+5	soak-dec16a/05_resolving_frame_source_expr_reentry_cap.gx
 0	soak-dec18a/00_frozen_scheme_tvar_in_impl_fits.gx
 3	soak-dec18b/00_select_scrutinee_strip_waits_for_ready_cells.gx
 0	soak-dec18c/00_settle_input_check_build_dyn_module_in_lambda.gx
