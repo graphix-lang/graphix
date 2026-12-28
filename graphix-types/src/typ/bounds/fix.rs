@@ -46,6 +46,10 @@ fn fed_by(
         })
 }
 
+fn unknown_operand() -> anyhow::Error {
+    anyhow!("the type of the operand of ? or $ is not known here: annotate it")
+}
+
 /// Collect open cells inside `t` that sit behind a writable `&mut` handle (and,
 /// when `include_fn` is `true`, behind a callable `Fn` handle) so fixing an
 /// enclosing cell leaves those targets and parameters open for pending writes
@@ -1022,7 +1026,7 @@ pub(super) fn check_toml_write_rigid(
 impl Solving {
     /// Fix every cell an input left open.
     pub fn finish(&mut self, env: &Env) -> Result<()> {
-        self.fix_scope(env, 0, true, ScopeMark::default())?;
+        self.fix_scope(env, 0, None, true, ScopeMark::default())?;
         // a cell only what the check decided holds (an empty literal's
         // element) is one it left open too
         loop {
@@ -1038,7 +1042,7 @@ impl Solving {
             if self.cells.len() == before {
                 break;
             }
-            self.fix_scope(env, 0, true, ScopeMark::default())?
+            self.fix_scope(env, 0, None, true, ScopeMark::default())?
         }
         for v in self.cells.iter() {
             if v.is_owned()
@@ -1063,6 +1067,7 @@ impl Solving {
         &mut self,
         env: &Env,
         min: u32,
+        closes: Option<&Type>,
         last: bool,
         mark: ScopeMark,
     ) -> Result<()> {
@@ -1070,7 +1075,7 @@ impl Solving {
         let res = (|| {
             loop {
                 loop {
-                    let p = self.fix_pending(env, min, mark)?;
+                    let p = self.fix_pending(env, min, closes, mark)?;
                     let c = self.fix_cells(env, min, last, mark, false)?;
                     if !p && !c {
                         break;
@@ -1088,27 +1093,95 @@ impl Solving {
                 }
             }
             let strip_start = mark.strips.min(self.strips.len());
-            if last && strip_start < self.strips.len() {
+            if strip_start < self.strips.len() {
                 let held = self.pending_held_back(min, mark);
                 if let Some((_, _, _, _, made)) =
                     self.strips[strip_start..].iter().find(|(op, _, raised, _, _)| {
                         let mut ins = SmallVec::new();
                         strip_head_cells(env, op, raised.is_some(), &mut ins);
-                        ins.iter().all(|v| self.fixable(&held, v, min))
+                        ins.iter().any(quantified)
+                            || last && ins.iter().all(|v| self.fixable(&held, v, min))
                     })
                 {
-                    return Err(placed(
-                        made,
-                        anyhow!(
-                            "the type of the operand of ? or $ is not known here: annotate it"
-                        ),
-                    ));
+                    return Err(placed(made, unknown_operand()));
                 }
             }
             Ok(())
         })();
         self.fixing_min = prev_min;
         res
+    }
+
+    /// The open cells an instance of the definition closing as `t` gives values
+    /// to itself, by its arguments, by what those are used for and by the
+    /// selects that wait for them. What reaches any other cell is in that
+    /// cell's bounds.
+    fn given_by_instances(
+        &self,
+        env: &Env,
+        t: &Type,
+        mark: ScopeMark,
+    ) -> LPooled<AHashSet<usize>> {
+        let mut given: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut passed_on: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut seen_cells: LPooled<AHashSet<usize>> = LPooled::take();
+        let mut seen_neg = PinnedKeySet::new();
+        let mut direct: SmallVec<[TVar; 8]> = SmallVec::new();
+        negative_open_vars_in(env, t, &mut direct, &mut seen_cells, &mut seen_neg);
+        let mut selects = self.selects_since(mark);
+        selects.retain(|&id| self.select_pending(id));
+        loop {
+            while let Some(v) = direct.pop() {
+                if !v.is_open() || !given.insert(v.cell_addr()) {
+                    continue;
+                }
+                let mut flows: SmallVec<[TVar; 8]> = SmallVec::from_iter([v]);
+                while let Some(v) = flows.pop() {
+                    if !passed_on.insert(v.cell_addr()) {
+                        continue;
+                    }
+                    let mut met = |t: &Type, direct: &mut SmallVec<[TVar; 8]>| {
+                        direct.extend(open_cells(t));
+                        negative_open_vars_in(
+                            env,
+                            t,
+                            direct,
+                            &mut seen_cells,
+                            &mut seen_neg,
+                        );
+                    };
+                    for u in v.cell_upper().iter() {
+                        let shown = |w: &TVar| {
+                            let mut into = SmallVec::new();
+                            inflow_cells(w, false, false, &mut into);
+                            into.iter().any(|f| f.same_cell(&v))
+                        };
+                        match open(&shallow(u)) {
+                            Some(w) if shown(w) => flows.push(w.clone()),
+                            _ => met(u, &mut direct),
+                        }
+                    }
+                    direct.extend(known(&v, |k| k.sinks.clone()));
+                    for (u, _, _) in uses(&v).iter() {
+                        u.each(&mut |t| met(t, &mut direct));
+                        direct.extend(use_outs(u));
+                    }
+                }
+            }
+            selects.retain(|&id| {
+                let s = &self.selects[id];
+                let waits = s.scrutinees.iter().chain(s.waiting.iter()).any(|t| {
+                    open_cells(t).iter().any(|v| passed_on.contains(&v.cell_addr()))
+                });
+                if waits {
+                    direct.extend(self.select_cells(id));
+                }
+                !waits
+            });
+            if direct.is_empty() {
+                break given;
+            }
+        }
     }
 
     fn has_pending(&self, mark: ScopeMark) -> bool {
@@ -1213,11 +1286,12 @@ impl Solving {
 
     /// Directed forward reach from each pending use's output cells (and
     /// negative-position open cells flowing through its operand/scrutinee)
-    /// since `mark`.
+    /// since `mark`, through no cell of `given`.
     pub(super) fn pending_reaches(
         &self,
         env: &Env,
         mark: ScopeMark,
+        given: Option<&AHashSet<usize>>,
     ) -> LPooled<AHashMap<usize, SmallVec<[(Pending, usize); 1]>>> {
         let lower_into = self.positive_lower_into(env, mark.cells);
         let collapsed_with = self.collapsed_with_cells();
@@ -1226,7 +1300,10 @@ impl Solving {
         let mut reach_from = |key: (Pending, usize), mut work: SmallVec<[TVar; 8]>| {
             let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
             while let Some(v) = work.pop() {
-                if !v.is_open() || !seen.insert(v.cell_addr()) {
+                if !v.is_open()
+                    || given.is_some_and(|g| g.contains(&v.cell_addr()))
+                    || !seen.insert(v.cell_addr())
+                {
                     continue;
                 }
                 fed.entry(v.cell_addr()).or_default().push(key);
@@ -1348,7 +1425,7 @@ impl Solving {
             return Ok(());
         }
         let held = self.pending_held_back(min, mark);
-        let fed = self.pending_reaches(env, mark);
+        let fed = self.pending_reaches(env, mark, None);
         let held_start = mark.held.min(self.held.len());
         for i in held_start..self.held.len() {
             let (a, b, scheme) = &self.held[i];
@@ -1486,7 +1563,7 @@ impl Solving {
             return Ok(false);
         }
         let held = self.pending_held_back(min, mark);
-        let fed = self.pending_reaches(env, mark);
+        let fed = self.pending_reaches(env, mark, None);
         let Some(idx) = (held_start..self.held.len()).find_map(|i| {
             let (a, b, scheme) = &self.held[i];
             if *scheme || a.has_scheme() || b.has_scheme() {
@@ -1539,13 +1616,19 @@ impl Solving {
     }
 
     /// Pay every pending use ready in directed dataflow (`!fed_by`) order.
-    fn fix_pending(&mut self, env: &Env, min: u32, mark: ScopeMark) -> Result<bool> {
+    fn fix_pending(
+        &mut self,
+        env: &Env,
+        min: u32,
+        closes: Option<&Type>,
+        mark: ScopeMark,
+    ) -> Result<bool> {
         let mut any = false;
         let mut progress = true;
         while progress && self.has_pending(mark) {
             progress = false;
             let held = self.pending_held_back(min, mark);
-            let fed = self.pending_reaches(env, mark);
+            let fed = self.pending_reaches(env, mark, None);
             let free = |key: (Pending, usize), ins: &[TVar]| !fed_by(&fed, key, ins);
             let held_start = mark.held.min(self.held.len());
             let held_len = self.held.len() - held_start;
@@ -1672,6 +1755,7 @@ impl Solving {
                 let mut actions: LPooled<Vec<StripAction>> = LPooled::take();
                 actions.reserve(strip_len);
                 let mut any_strip_ready = false;
+                let mut given = None;
                 for i in strip_start..self.strips.len() {
                     let (operand, _, raised, _, made) = &self.strips[i];
                     if operand.has_scheme() {
@@ -1684,7 +1768,30 @@ impl Solving {
                     if ins.iter().all(|v| self.fixable(&held, v, min)) && unfed {
                         actions.push(StripAction::Ready);
                         any_strip_ready = true;
-                    } else if ins.iter().any(quantified) {
+                        continue;
+                    }
+                    let varies = ins.iter().any(quantified);
+                    let shape = match closes {
+                        Some(t) => {
+                            let (given, fed) = given.get_or_insert_with(|| {
+                                let given = self.given_by_instances(env, t, mark);
+                                let fed = self.pending_reaches(env, mark, Some(&given));
+                                (given, fed)
+                            });
+                            // a use that waits for what an instance gives is no
+                            // wait: what it hands on stands for itself
+                            if fed_by(fed, (Pending::Strip, i), &ins) {
+                                actions.push(StripAction::Keep);
+                                continue;
+                            }
+                            shaped(env, operand, raised.is_some(), given, min)?
+                        }
+                        None => None,
+                    };
+                    if let Some(shape) = shape {
+                        actions.push(StripAction::Shaped(shape));
+                        any_strip_ready = true;
+                    } else if varies {
                         // CR claude for claude: [bug/medium] A `?` or `$` is refused
                         // here whenever its operand's cell is quantified, even when
                         // everything that reaches the cell is decided. A let becomes
@@ -1708,17 +1815,17 @@ impl Solving {
                         // is not such a cell. probe:
                         // design/review-2026-12-26/repro/c-error-op-strip-of-returned-let.gx
                         // (c-error-op-01)
-                        let unknown = anyhow!(
-                            "the type of the operand of ? or $ is not known here: \
-                             annotate it"
-                        );
-                        return Err(placed(made, unknown));
-                    } else if unfed
-                        && self.reaches_scheme(operand)
-                        && let Some(shape) = shaped(env, operand, raised.is_some())?
-                    {
-                        actions.push(StripAction::Shaped(shape));
-                        any_strip_ready = true;
+                        // 2026-12-27 claude: The fix of (rev1228-19) pays a quantified
+                        // operand by its shape (Solving::given_by_instances,
+                        // bounds::shaped). The probe and all four variants of its header are
+                        // accepted now and run right (a returned let of an annotated
+                        // parameter, cast<i64>(s), sys::fs::read_all(p), array::map(xs, |x|
+                        // (x, x$)), array::filter(rows, |r| r.age$ > 3)), and {h: |x| x$}
+                        // that leaves the definition is still refused. Pins:
+                        // strips_of_values_a_definition_passes_on,
+                        // strip_of_an_escaping_parameter_refused. Left: judge whether any
+                        // other shape remains, then delete this.
+                        return Err(placed(made, unknown_operand()));
                     } else {
                         actions.push(StripAction::Keep);
                     }
@@ -1733,32 +1840,13 @@ impl Solving {
                             StripAction::Shaped(shape) => work.push((entry, Some(shape))),
                         }
                     }
-                    for ((operand, out, raised, extends, made), shape) in work.drain(..) {
+                    for ((operand, out, raised, taken, made), shape) in work.drain(..) {
                         match shape {
                             Some(shape) => {
-                                self.stripped(env, &shape, &out, &raised, &extends, min)
+                                self.stripped(env, &shape, &out, &raised, &taken, min)
                                     .map_err(|e| placed(&made, e))?;
                             }
                             None => {
-                                // CR claude for claude: [bug/medium] This fixes every
-                                // open cell in the strip's operand, including a
-                                // callback's parameters and a `&mut`'s referent, where
-                                // the strip only needs to know which members are errors
-                                // or null. With `let g = select c { true => |v| [v],
-                                // false => null }` and `n: [i64, null]`, `g$(1)` then
-                                // `g$(n)` is refused ("i64 does not contain [i64,
-                                // null]"), while the two calls swapped, or one `let h =
-                                // g$`, are accepted. An optional `&mut last` over `let
-                                // mut last = null` refuses `*q <- 5` after `let q =
-                                // r$`, where a plain `&mut last` accepts it. Statement
-                                // order must not change a verdict. Fix only the cells
-                                // that decide the operand's members and leave those
-                                // under a function or `&mut` open. probe:
-                                // design/review-2026-12-26/repro/t-bounds-fix-strip-fixes-inside.sh
-                                // (t-bounds-fix-03)
-                                // 2026-12-27 claude: Fixed by eaf5f7108: all six lines of the probe
-                                // are accepted, where 02006be5a refuses 1 and 4. No test has either
-                                // of them. Add both as tests, then delete this.
                                 let raises = raised.is_some();
                                 let mut ins = SmallVec::new();
                                 strip_head_cells(env, &operand, raises, &mut ins);
@@ -1781,11 +1869,7 @@ impl Solving {
                                     strip_head_cells(env, &operand, raises, &mut rem);
                                     if operand.has_scheme() || rem.iter().any(quantified)
                                     {
-                                        let unknown = anyhow!(
-                                            "the type of the operand of ? or $ is not \
-                                             known here: annotate it"
-                                        );
-                                        return Err(placed(&made, unknown));
+                                        return Err(placed(&made, unknown_operand()));
                                     }
                                 }
                                 // CR claude for claude: [bug/medium] A `$` or `?` over
@@ -1809,7 +1893,7 @@ impl Solving {
                                     &deep(&operand),
                                     &out,
                                     &raised,
-                                    &extends,
+                                    &taken,
                                     min,
                                 )
                                 .map_err(|e| placed(&made, e))?;
@@ -3710,11 +3794,11 @@ mod test {
                 .replace_tvars(&AHashMap::from_iter([(literal!("e"), te.clone())]));
             s.constrain(&env, &fn_ty, &tcb).unwrap();
             s.constrain(&env, &parsed(&env, "null"), &tcb).unwrap();
-            s.hold_strip(ta.clone(), tv.clone(), None, None);
-            s.hold_strip(tcb.clone(), tr1.clone(), None, None);
-            s.hold_strip(tcb.clone(), tr2.clone(), None, None);
+            s.hold_strip(ta.clone(), tv.clone(), None, Default::default());
+            s.hold_strip(tcb.clone(), tr1.clone(), None, Default::default());
+            s.hold_strip(tcb.clone(), tr2.clone(), None, Default::default());
 
-            let fed = s.pending_reaches(&env, mark);
+            let fed = s.pending_reaches(&env, mark, None);
             let a_feeders = fed.get(&a.cell_addr()).expect("a must be reached by cb$");
             assert!(a_feeders.contains(&(Pending::Strip, 1)));
             assert!(a_feeders.contains(&(Pending::Strip, 2)));
@@ -3741,8 +3825,8 @@ mod test {
             for cell in [&a, &b, &c] {
                 dag.track(cell);
             }
-            dag.hold_strip(ta, tb.clone(), None, None);
-            dag.hold_strip(tb, tc, None, None);
+            dag.hold_strip(ta, tb.clone(), None, Default::default());
+            dag.hold_strip(tb, tc, None, Default::default());
             assert!(
                 dag.refuse_pending_cycle(&env, 0, mark).is_ok(),
                 "acyclic pending DAG must not be reported as a cycle"
@@ -3755,8 +3839,8 @@ mod test {
             let (y, ty) = var("y");
             cyc.track(&x);
             cyc.track(&y);
-            cyc.hold_strip(tx.clone(), ty.clone(), None, None);
-            cyc.hold_strip(ty, tx, None, None);
+            cyc.hold_strip(tx.clone(), ty.clone(), None, Default::default());
+            cyc.hold_strip(ty, tx, None, Default::default());
             let err = cyc.refuse_pending_cycle(&env, 0, mark).unwrap_err();
             assert!(
                 format!("{err:#}").contains("type inference cycle"),
@@ -3927,11 +4011,11 @@ mod test {
             }
             s.constrain(&env, &parsed(&env, "null"), &ta).unwrap();
             s.constrain(&env, &parsed(&env, "Array<i64>"), &ta).unwrap();
-            s.hold_strip(ta.clone(), tv.clone(), None, None);
+            s.hold_strip(ta.clone(), tv.clone(), None, Default::default());
             let mut_a = Type::ByRef(Mutability::Mut, crate::TypArc::new(ta.clone()));
             s.constrain(&env, &mut_a, &tp).unwrap();
             s.constrain(&env, &parsed(&env, "null"), &tp).unwrap();
-            s.hold_strip(tp.clone(), tr.clone(), None, None);
+            s.hold_strip(tp.clone(), tr.clone(), None, Default::default());
             s.watch(&env, &tr, Use::Write { value: parsed(&env, "i64") }).unwrap();
             s.finish(&env).unwrap();
             let got_v = deep(&tv);

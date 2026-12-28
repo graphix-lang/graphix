@@ -1906,7 +1906,7 @@ fn fixed_keeps_open_reads_type_member_for_pending_strip() {
         let union =
             Type::Set(TypSlice::from_iter([tb.clone(), parsed(&env, "Error<string>")]));
         s.constrain(&env, &union, &treply).unwrap();
-        s.hold_strip(treply.clone(), tout.clone(), None, None);
+        s.hold_strip(treply.clone(), tout.clone(), None, Default::default());
         s.constrain(&env, &tout, &parsed(&env, "Array<string>")).unwrap();
         s.finish(&env).unwrap();
         assert_eq!(fixed(&b), "Array<string>");
@@ -1922,7 +1922,7 @@ fn fixed_keeps_open_reads_type_member_for_pending_strip() {
         let union =
             Type::Set(TypSlice::from_iter([tb.clone(), parsed(&env, "Error<string>")]));
         s.constrain(&env, &union, &treply).unwrap();
-        s.hold_strip(treply, tout, None, None);
+        s.hold_strip(treply, tout, None, Default::default());
         let err = s.finish(&env).unwrap_err();
         assert!(
             format!("{err:#}").contains("must be known here"),
@@ -2014,7 +2014,7 @@ fn positive_open_cells_stops_at_fn_avoiding_false_strip_cycle() {
         s.constrain(&env, &parsed(&env, "null"), &topt).unwrap();
 
         let (stripped, tstripped) = var("f");
-        s.hold_strip(topt, tstripped.clone(), None, None);
+        s.hold_strip(topt, tstripped.clone(), None, Default::default());
         let (call_out, tcall_out) = var("res");
         s.watch(
             &env,

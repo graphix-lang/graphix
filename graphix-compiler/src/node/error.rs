@@ -20,7 +20,10 @@ use crate::{
     },
     prune::{BoundaryRef, ReadStamp},
     rep,
-    typ::{Type, bounds},
+    typ::{
+        Type,
+        bounds::{self, Taken},
+    },
     wrap,
 };
 use anyhow::{Result, anyhow, bail};
@@ -33,7 +36,7 @@ use std::{
     fmt,
     sync::{
         OnceLock,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicU8, Ordering},
     },
 };
 use triomphe::Arc;
@@ -867,6 +870,15 @@ pub(crate) enum Strip {
     Null,
 }
 
+impl From<Taken> for Strip {
+    fn from(taken: Taken) -> Self {
+        match taken {
+            Taken::Null => Self::Null,
+            Taken::Errors { .. } => Self::Error,
+        }
+    }
+}
+
 impl Strip {
     fn of(ctx: &CompileCtx, op: char, typ: &Type) -> Result<Self> {
         // an open operand would take the strip here before what it holds
@@ -939,17 +951,7 @@ impl Strip {
         }
     }
 
-    /// What a check by bounds says goes from an operand of the type `t`,
-    /// where `t` is decided enough to say.
-    fn by_bounds(env: &Env, t: &Type, raises: bool) -> Result<Option<Self>> {
-        Ok(match (bounds::strippable(env, t, raises)?, bounds::strips_errors(env, t)?) {
-            (false, _) => None,
-            (true, true) => Some(Self::Error),
-            (true, false) => Some(Self::Null),
-        })
-    }
-
-    pub(crate) fn removed(self) -> Type {
+    fn removed(self) -> Type {
         match self {
             Self::Error => Type::Primitive(Typ::Error.into()),
             Self::Null => Type::Primitive(Typ::Null.into()),
@@ -989,13 +991,14 @@ impl Strip {
             Self::Null => matches!(v, Value::Null),
         }
     }
+}
 
-    fn decode(buf: &mut &[u8]) -> Result<Self, PackError> {
-        Ok(if bool::decode(buf)? { Self::Null } else { Self::Error })
-    }
-
-    fn encode(self, buf: &mut ImageBuf) -> Result<(), PackError> {
-        (self == Self::Null).encode(buf)
+/// What a `?` (`raises`) or `$` takes off an operand of the type `t`, where
+/// `t` is decided enough to say.
+fn taken_of(env: &Env, t: &Type, raises: bool) -> Result<Option<Taken>> {
+    match bounds::strippable(env, t, raises)? {
+        true => Ok(Some(bounds::strip(env, t, raises)?.2)),
+        false => Ok(None),
     }
 }
 
@@ -1144,22 +1147,36 @@ pub(crate) fn deliver_error(
     }
 }
 
-/// Whether a `?` site extends a visibly typed `ErrChain` rather than wrapping
-/// a new chain. Deferred `?` sites share an atomic flag filled when `fix_scope`
-/// resolves the strip.
+/// What a `?` or `$` site takes off its operand. The check fills a deferred
+/// site's slot when it pays the strip, after the site itself was checked.
 #[derive(Debug, Clone)]
-pub(crate) enum QopExtends {
-    Fixed(bool),
-    Deferred(Arc<AtomicBool>),
+pub(crate) enum QopTakes {
+    Known(Taken),
+    Deferred(Arc<OnceLock<Taken>>),
 }
 
-impl QopExtends {
-    pub(crate) fn is_true(&self) -> bool {
+impl QopTakes {
+    pub(crate) fn taken(&self) -> Option<Taken> {
         match self {
-            Self::Fixed(b) => *b,
-            Self::Deferred(slot) => slot.load(Ordering::Relaxed),
+            Self::Known(taken) => Some(*taken),
+            Self::Deferred(slot) => slot.get().copied(),
         }
     }
+}
+
+pub(crate) fn taken_encode(taken: Taken, buf: &mut ImageBuf) -> Result<(), PackError> {
+    match taken {
+        Taken::Null => None,
+        Taken::Errors { extends } => Some(extends),
+    }
+    .encode(buf)
+}
+
+pub(crate) fn taken_decode(buf: &mut &[u8]) -> Result<Taken, PackError> {
+    Ok(match Option::<bool>::decode(buf)? {
+        None => Taken::Null,
+        Some(extends) => Taken::Errors { extends },
+    })
 }
 
 /// A fused handler-ful `?` site: what the kernel's delivery drain needs
@@ -1231,34 +1248,14 @@ pub struct Qop {
     pub(crate) spec: Arc<Expr>,
     pub typ: Type,
     pub n: Node,
-    pub(crate) strip: Strip,
+    pub(crate) takes: QopTakes,
     pub(crate) mode: QopMode,
-    /// Whether this `?` site extends a visibly typed `ErrChain`.
-    pub(crate) extends: QopExtends,
-    /// An instance whose strip its definition decided.
-    of_definition: bool,
     resident: TagValue,
 }
 
 impl Qop {
-    fn with(
-        spec: Arc<Expr>,
-        typ: Type,
-        n: Node,
-        strip: Strip,
-        mode: QopMode,
-        extends: bool,
-    ) -> Node {
-        Node::new(Self {
-            spec,
-            typ,
-            n,
-            strip,
-            mode,
-            extends: QopExtends::Fixed(extends),
-            of_definition: false,
-            resident: TagValue::phantom(),
-        })
+    fn with(spec: Arc<Expr>, typ: Type, n: Node, takes: QopTakes, mode: QopMode) -> Node {
+        Node::new(Self { spec, typ, n, takes, mode, resident: TagValue::phantom() })
     }
 
     pub(crate) fn image_decode(
@@ -1268,10 +1265,9 @@ impl Qop {
         let spec = Arc::new(Expr::decode(buf)?);
         let typ = Type::decode(buf)?;
         let n = decode_node(ctx, buf)?;
-        let strip = Strip::decode(buf)?;
+        let takes = QopTakes::Known(taken_decode(buf)?);
         let mode = QopMode::decode(buf)?;
-        let extends = bool::decode(buf)?;
-        Ok(Self::with(spec, typ, n, strip, mode, extends))
+        Ok(Self::with(spec, typ, n, takes, mode))
     }
 
     pub(crate) fn compile(
@@ -1289,8 +1285,8 @@ impl Qop {
         };
         let extends = matches!(spec.kind, ExprKind::Rethrow(_));
         let typ = if extends { Type::Bottom } else { Type::empty_tvar() };
-        let strip = Strip::Error;
-        Ok(Self::with(spec, typ, n, strip, mode, extends))
+        let takes = QopTakes::Known(Taken::Errors { extends });
+        Ok(Self::with(spec, typ, n, takes, mode))
     }
 
     pub(crate) fn check_unhandled(
@@ -1333,13 +1329,12 @@ impl Qop {
         }
     }
 
-    /// Take off what a check by bounds says goes from an operand of the
-    /// type `t`, where `t` is decided enough to say.
-    fn strip_of(&mut self, env: &Env, t: &Type) -> Result<()> {
-        if let Some(strip) = Strip::by_bounds(env, t, self.raises())? {
-            self.strip = strip;
-        }
-        Ok(())
+    fn taken(&self) -> Taken {
+        self.takes.taken().unwrap_or(Taken::Errors { extends: false })
+    }
+
+    fn extends(&self) -> bool {
+        self.taken() == Taken::Errors { extends: true }
     }
 
     /// The handler a raise here goes to and the top this node lives under.
@@ -1374,10 +1369,9 @@ impl Qop {
         // reported as (x-debugger-11) with x-debugger-why-false-leads.sh.
         // (x-node-contract-03)
         let operand = self.n.standing().filter(|tv| explain::valued(tv));
-        let stripped = operand.map(|tv| tv.value_cloned()).filter(|v| match self.strip {
-            Strip::Error => matches!(v, Value::Error(_)),
-            Strip::Null => matches!(v, Value::Null),
-        });
+        let stripped = operand
+            .map(|tv| tv.value_cloned())
+            .filter(|v| Strip::from(self.taken()).strips(v));
         match stripped {
             None => cx.explain(&self.n, out),
             Some(value) => {
@@ -1400,14 +1394,13 @@ impl Update for Qop {
 
     fn typecheck1(&mut self, ctx: &mut CompileCtx) -> Result<()> {
         wrap!(self.n, self.n.typecheck1(ctx))?;
-        if let QopExtends::Deferred(slot) = &self.extends {
-            self.extends = QopExtends::Fixed(slot.load(Ordering::Relaxed));
-        }
-        // an operand the check decided after this node was checked says
-        // what goes only now
-        if !self.of_definition && !matches!(self.spec.kind, ExprKind::Rethrow(_)) {
-            let t = self.n.typ().clone();
-            wrap!(self, self.strip_of(&ctx.env, &t))?
+        if let QopTakes::Deferred(slot) = &self.takes {
+            let t = self.n.typ();
+            let taken = match slot.get() {
+                Some(taken) => Some(*taken),
+                None => wrap!(self, taken_of(&ctx.env, t, self.raises()))?,
+            };
+            self.takes = QopTakes::Known(taken.unwrap_or(self.taken()));
         }
         Ok(())
     }
@@ -1417,18 +1410,18 @@ impl Update for Qop {
         self.spec.encode(buf)?;
         self.typ.encode(buf)?;
         self.n.image_encode(buf)?;
-        self.strip.encode(buf)?;
-        self.mode.encode(buf)?;
-        self.extends.is_true().encode(buf)
+        taken_encode(self.taken(), buf)?;
+        self.mode.encode(buf)
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
+        let (strip, extends) = (Strip::from(self.taken()), self.extends());
         let tv = self.n.update(ctx);
         if ctx.control.interrupted() {
             return self.resident.ride();
         }
-        let (spec, mode, extends) = (&self.spec, &self.mode, self.extends.is_true());
-        strip_production(self.strip, tv, &mut self.resident, |v| match mode {
+        let (spec, mode) = (&self.spec, &self.mode);
+        strip_production(strip, tv, &mut self.resident, |v| match mode {
             QopMode::Raise { handler, top_id, values, .. } => {
                 let e = match v {
                     Value::Error(e) => (**e).clone(),
@@ -1518,38 +1511,35 @@ impl Update for Qop {
         types: &mut super::lambda::InstanceTypes,
     ) -> Result<()> {
         let row = types.settle(ctx, &self.spec, &mut self.typ)?;
-        let seen = types.definitions(self.n.spec().id).cloned();
-        let decided = match &seen {
-            Some(t) => Strip::by_bounds(&ctx.env, t, self.raises())?,
-            None => None,
+        let rethrow = matches!(self.spec.kind, ExprKind::Rethrow(_));
+        let op = if self.raises() { '?' } else { '$' };
+        let taken = match types.qop_taken(self.spec.id).filter(|_| !rethrow) {
+            Some(taken) => Some(taken),
+            None => match types.definitions(self.n.spec().id) {
+                Some(t) => wrap!(self, taken_of(&ctx.env, t, self.raises()))?,
+                None => None,
+            },
         };
-        self.of_definition = decided.is_some();
         wrap!(self.n, self.n.typecheck0_instance(ctx, types))?;
         // a handler nothing raises to takes its type from what it is used
         // as, which need hold no error: there is none to pass on
-        if matches!(self.spec.kind, ExprKind::Rethrow(_))
-            && !bounds::strips_errors(&ctx.env, self.n.typ())?
-        {
+        if rethrow && !bounds::strips_errors(&ctx.env, self.n.typ())? {
             return Ok(());
         }
-        let op = if self.raises() { '?' } else { '$' };
-        if op == '?'
-            && matches!(decided, Some(Strip::Error))
-            && let Some(t) = &seen
-        {
-            wrap!(self, bounds::check_open_member_no_error(&ctx.env, t))?;
-        }
+        let decided = taken.map(Strip::from);
         let (strip, left) = wrap!(self, strip_typ(ctx, op, self.n.typ(), decided))?;
-        self.strip = strip;
-        let extends = if matches!(self.spec.kind, ExprKind::Rethrow(_)) {
-            true
-        } else if let Some(ext) = types.qop_extends(self.spec.id) {
-            ext
-        } else {
-            self.raises()
-                && bounds::strip(&ctx.env, self.n.typ(), true).is_ok_and(|(_, _, e)| e)
-        };
-        self.extends = QopExtends::Fixed(extends);
+        if !rethrow {
+            let taken = taken.unwrap_or_else(|| match strip {
+                Strip::Null => Taken::Null,
+                Strip::Error => {
+                    let extends = self.raises()
+                        && bounds::strip(&ctx.env, self.n.typ(), true)
+                            .is_ok_and(|(_, _, t)| t == Taken::Errors { extends: true });
+                    Taken::Errors { extends }
+                }
+            });
+            self.takes = QopTakes::Known(taken);
+        }
         // where the definition's check left this node no row, its type is
         // what the strip leaves of the operand
         if !row {
@@ -1566,7 +1556,7 @@ impl Update for Qop {
     }
 
     fn emit_clif(&self, cx: &mut BodyCx) -> Result<CompiledExpr> {
-        let sink = match (&self.mode, self.strip) {
+        let sink = match (&self.mode, Strip::from(self.taken())) {
             (QopMode::Ignore, Strip::Error) => QopSink::Log {
                 site: cx.interned_str(&diagnostic_site(&self.spec))?,
                 unhandled: false,
@@ -1586,7 +1576,7 @@ impl Update for Qop {
                     handler: handler.clone(),
                     own_top: *top_id,
                     spec: self.spec.clone(),
-                    extends: self.extends.is_true(),
+                    extends: self.extends(),
                     values: SiteValues::default(),
                 })?;
                 match strip {
@@ -2091,7 +2081,6 @@ impl Qop {
         let handler = self.handler().and_then(|h| handler_target_type(env, h));
         let sealed = self.handler().is_some_and(|h| h.sealed());
         if matches!(self.spec.kind, ExprKind::Rethrow(_)) {
-            self.extends = QopExtends::Fixed(true);
             return match handler {
                 Some(h) => h
                     .check_contains(env, self.n.typ())
@@ -2123,10 +2112,8 @@ impl Qop {
         };
         match self.n.typ().with_deref(|t| t.cloned()) {
             Some(t) if bounds::strippable(env, &t, payload.is_some())? => {
-                self.strip_of(env, &t)?;
-                let (left, payloads, extends) =
-                    bounds::strip(env, &t, payload.is_some())?;
-                self.extends = QopExtends::Fixed(extends);
+                let (left, payloads, taken) = bounds::strip(env, &t, payload.is_some())?;
+                self.takes = QopTakes::Known(taken);
                 for (p, to) in
                     payloads.iter().flat_map(|p| payload.iter().map(move |to| (p, to)))
                 {
@@ -2139,11 +2126,8 @@ impl Qop {
             }
             _ => {
                 let (operand, out) = (self.n.typ().clone(), self.typ.clone());
-                let slot = payload.is_some().then(|| Arc::new(AtomicBool::new(false)));
-                self.extends = match &slot {
-                    Some(s) => QopExtends::Deferred(s.clone()),
-                    None => QopExtends::Fixed(false),
-                };
+                let slot = Arc::new(OnceLock::new());
+                self.takes = QopTakes::Deferred(slot.clone());
                 super::solving(|s| s.hold_strip(operand, out, payload, slot));
                 Ok(())
             }

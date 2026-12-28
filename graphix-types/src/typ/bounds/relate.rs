@@ -659,7 +659,7 @@ pub fn fits(env: &Env, made: &Type, declared: &Type, outer: Level) -> Result<()>
             // the instance is decided here, where the declaration's
             // variables are still constants and sealed remains active
             s.generalize(env, &held, outer.depth(), mark)?;
-            s.fix_scope(env, outer.depth() + 1, true, mark)?;
+            s.fix_scope(env, outer.depth() + 1, None, true, mark)?;
             let mentions = |t: &Type| t.has_rigid_group(group_id);
             let check_predicates = |s: &mut Solving,
                                     name: &ArcStr,
@@ -1841,7 +1841,7 @@ impl SubMode for Solving {
             self.track_open_non_generic(b);
             return Ok(Some(()));
         }
-        // CR claude for claude: [bug/critical] An unannotated function can now get a
+        // XCR claude for claude: [bug/critical] An unannotated function can now get a
         // wrong type, and the check passes it. `let f = |cur, prev| select (cur, prev)
         // { (0, _) => 0, (n, p) => select opt::or(p, n) { null as _ => 0, v => v } };
         // f(4, p)` with a null `p` answers nothing: stderr says "no arm matches i64:4:
@@ -1859,17 +1859,26 @@ impl SubMode for Solving {
         // design/review-2026-12-26/repro/rev1228-19-nested-select-open-union.gx,
         // rev1228-19-nested-select-wrong-type.gx, rev1228-19-rotate-state.gx,
         // rev1228-19-shift-register-fold.gx (rev1228-19)
+        // 2026-12-27 claude: A union that flows into an open cell is each of its
+        // members flowing in (Solving::handle_cells), so the cell is the scheme's and
+        // each instance has its own. The strip of (rev1227-16) no longer needs the
+        // union whole: a `?` or `$` left when its definition closes is paid by what
+        // reaches its operand (Solving::given_by_instances, bounds::shaped), and every
+        // instance takes off what the definition decided (bounds::Taken, QopTakes).
+        // Without the fix these fail: select_of_generic_result_over_captured_arm_binds,
+        // select_of_generic_result_keeps_its_types_in_the_instance,
+        // state_rotated_through_a_select_widens_every_slot,
+        // shift_register_fold_widens_every_slot,
+        // strips_of_values_a_definition_passes_on,
+        // strip_over_a_select_each_call_decides (lang::cr_bounds_fix).
         if let Type::Set(ms) = a
             && let Some(vb) = open(b)
-            && ms.iter().any(|m| open(&shallow(m)).is_some_and(|w| w.same_cell(vb)))
+            && ms.iter().any(|m| open(&shallow(m)).is_some())
         {
-            let rest: SmallVec<[Type; 4]> = ms
-                .iter()
-                .filter(|m| !open(&shallow(m)).is_some_and(|w| w.same_cell(vb)))
-                .cloned()
-                .collect();
-            if !rest.is_empty() {
-                self.relate_sub(env, &union_of(rest), b)?;
+            for m in ms.iter() {
+                if !open(&shallow(m)).is_some_and(|w| w.same_cell(vb)) {
+                    self.relate_sub(env, m, b)?
+                }
             }
             return Ok(Some(()));
         }

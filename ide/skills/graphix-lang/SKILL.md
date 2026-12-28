@@ -422,7 +422,8 @@ chain (`(k ~ sel)$.name`). Their operand's type must be known: over an
 untyped parameter every call is refused, so annotate it, a nullable
 (`|t, scope: [Scope, null]| .. (t ~ scope)$`) and a Result
 (`|r: Result<T, `E>| r?`) alike. A binding the program decides
-elsewhere, before or after, is known.
+elsewhere, before or after, is known, and so is a call's result by the
+callee's signature (`|a, b| opt::or(a, b)$`).
 `datetime - datetime` is refused: use `sys::time::diff(later, earlier)
 -> duration`, `add`/`sub` for datetime ± duration. A duration prints in
 its largest whole-ish unit (`duration:1800.s` prints `30.m`).
@@ -457,6 +458,8 @@ no "Number does not contain datetime" let d = datetime:"2020-01-01T00:00:00Z"; d
 ok let d = datetime:"2020-01-01T00:00:00Z"; sys::time::diff(d, d)
 no "not known here" let f = |r| r?; f(1)
 ok |r: Result<i64, `E>| r?
+ok let f = |a, b| opt::or(a, b)$; f(null, 1)
+no "not known here" let f = |x, k| (select k { true => x, false => null })$; f(1, true)
 ok let x = never(); let y = never(); let u = select true { true => x, false => y }; u$
 ok let x: null = never(); let y: i64 = never(); let u = select true { true => x, false => y }; u$
 no "declare 'a: NoError" let f = |x: ['a, Error<`A>]| x?; f

@@ -32,7 +32,7 @@ use std::{
     fmt,
     hash::{Hash, Hasher},
     ops::ControlFlow,
-    sync::{LazyLock, atomic::AtomicBool},
+    sync::{LazyLock, OnceLock},
 };
 use triomphe::Arc;
 
@@ -63,7 +63,7 @@ pub use relate::{
 };
 pub use select::{Arm, Pat, Template, admitted};
 pub use uses::{
-    check_open_member_no_error, raised_payload, strip, strip_payloads, strippable,
+    Taken, check_open_member_no_error, raised_payload, strip, strip_payloads, strippable,
     strips_errors, strips_nothing,
 };
 
@@ -1069,9 +1069,9 @@ pub struct Solving {
     closing_touched: bool,
     /// The operand and the result of each `?` or `$` whose operand is not
     /// decided yet; the third is where the payloads of the errors a `?`
-    /// raises go, the fourth records whether `?` flattened a visibly typed
-    /// `ErrChain`, and the last the expression checked when it was held.
-    strips: Vec<(Type, Type, Option<Type>, Option<Arc<AtomicBool>>, Option<Made>)>,
+    /// raises go, the fourth records what it was found to take, and the last
+    /// the expression checked when it was held.
+    strips: Vec<(Type, Type, Option<Type>, Arc<OnceLock<Taken>>, Option<Made>)>,
     /// The copy each part of the scheme an instantiation is copying has
     /// made, by address: a part its type and a cell's bound share is
     /// copied once.

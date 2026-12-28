@@ -675,20 +675,6 @@ impl Solving {
         held
     }
 
-    /// Whether `t` reaches a scheme's variable.
-    pub(super) fn reaches_scheme(&self, t: &Type) -> bool {
-        if t.has_scheme() {
-            return true;
-        }
-        let mut all = Cells::new();
-        self.reach(t, &mut all);
-        all.iter().any(|v| {
-            quantified(v)
-                || v.cell_lower().iter().any(Type::has_scheme)
-                || v.cell_above().iter().any(Type::has_scheme)
-        })
-    }
-
     /// Whether `v` may be fixed by a definition closing at `min`: nothing
     /// it reaches is decided later ([`later`]).
     pub(super) fn fixable(&self, held: &HeldBack, v: &TVar, min: u32) -> bool {
@@ -906,7 +892,7 @@ impl Solving {
             false => self.closing.replace(newly),
         };
         let prev_touched = std::mem::replace(&mut self.closing_touched, false);
-        let res = self.fix_scope(env, depth + 1, false, mark);
+        let res = self.fix_scope(env, depth + 1, Some(t), false, mark);
         let touched = std::mem::replace(&mut self.closing_touched, prev_touched);
         let mut newly = std::mem::replace(&mut self.closing, prev_closing)
             .unwrap_or_else(LPooled::take);

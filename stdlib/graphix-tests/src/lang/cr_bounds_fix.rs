@@ -369,3 +369,159 @@ run!(
     }"#,
     prints("[i64:2, i64:3, i64:2, i64:0]")
 );
+
+run!(
+    select_of_generic_result_over_captured_arm_binds,
+    r#"{
+        let f = |cur, prev| select (cur, prev) {
+            (0, _) => 0,
+            (n, p) => select opt::or(p, n) { null as _ => 0, v => v }
+        };
+        let p: [i64, null] = null;
+        let q: [i64, null] = 9;
+        (f(4, p), f(4, q), f(0, q))
+    }"#,
+    prints("[i64:4, i64:9, i64:0]")
+);
+
+run!(
+    select_of_generic_result_keeps_its_types_in_the_instance,
+    r#"{
+        let none: [string, null] = null;
+        let f = |x, z| select (x, z) {
+            (0, _) => "z",
+            (n, _) => select opt::or(none, n) { null as _ => "n", v => v }
+        };
+        let r: string = f(4, "s");
+        r
+    }"#,
+    refused("string does not contain i64");
+    FuseExpect::None
+);
+
+run!(
+    state_rotated_through_a_select_widens_every_slot,
+    r#"{
+        let ev = 1;
+        let mut st = (0, 1, null);
+        st <- select (ev, ev ~ st) { (n, (a, b, c)) => (c, a, b) };
+        let t: ([i64, null], [i64, null], [i64, null]) = st;
+        array::group(t, |n, _| n == 2)
+    }"#,
+    prints("[[i64:0, i64:1, null], [null, i64:0, i64:1]]")
+);
+
+run!(
+    shift_register_fold_widens_every_slot,
+    r#"array::fold([1, 2], (null, null, 0), |st, x| select (x, st) {
+        (n, (u, v, w)) => (v, n, opt::or_default(u, n))
+    }).2 + 1"#,
+    prints("i64:3")
+);
+
+run!(
+    instance_strips_what_its_definition_decided,
+    r#"{
+        let f = |a, b| opt::or(a, b)?;
+        let mut heard = never();
+        catch(e) heard <- select e.0.error { `NullError(s) => s };
+        let kept = f(error(`E), null);
+        let raised = f(null, null);
+        (select kept { error as e => e.0 }, heard)
+    }"#,
+    prints(r#"["E", "opt::or(a, b)"]"#)
+);
+
+run!(
+    strips_of_values_a_definition_passes_on,
+    r#"{
+        let returned = |x: [i64, null]| { let y = x; (y$, y) };
+        let chained = |a| {
+            let t = select a { null as _ => 2, v => v };
+            let r = opt::or(t, null);
+            r$
+        };
+        let g = |a| opt::or(a, null);
+        let twice = |a| g(g(a))$;
+        let each = |xs: Array<[i64, null]>| array::map(xs, |x| (x, x$));
+        (returned(3), chained(4), twice(5) + 1, each([7]))
+    }"#,
+    prints("[[i64:3, i64:3], i64:4, i64:6, [[i64:7, i64:7]]]")
+);
+
+run!(
+    strip_of_a_parameter_beside_null_refused,
+    r#"{
+        let f = |x, k| (select k { true => x, false => null })$;
+        f(1, true)
+    }"#,
+    refused("the type of the operand of ? or $ is not known here");
+    FuseExpect::None
+);
+
+run!(
+    strip_of_a_variable_that_holds_the_null_refused,
+    r#"{
+        let f = |xs| array::fold(xs, null, |acc, x| select acc { null as _ => x, v => v })$;
+        f([1, 2])
+    }"#,
+    refused("the type of the operand of ? or $ is not known here");
+    FuseExpect::None
+);
+
+run!(
+    strip_of_an_escaping_parameter_refused,
+    r#"{
+        let f = |a: [i64, null]| { let s = {h: |x| x$}; (s.h(a), s) };
+        f(1).0
+    }"#,
+    refused("the type of the operand of ? or $ is not known here");
+    FuseExpect::None
+);
+
+run!(
+    strip_of_an_untyped_parameters_field_refused,
+    r#"{
+        let f = |r| r.age$;
+        f({age: 1})
+    }"#,
+    refused("the type of the operand of ? or $ is not known here");
+    FuseExpect::None
+);
+
+run!(
+    strip_of_an_optional_function_leaves_its_parameter_open,
+    r#"{
+        let c = true;
+        let g = select c { true => |v| [v], false => null };
+        let n: [i64, null] = null;
+        let r = g$(1);
+        let s = g$(n);
+        (r, s)
+    }"#,
+    prints("[[i64:1], [null]]")
+);
+
+run!(
+    strip_of_an_optional_reference_leaves_its_referent_open,
+    r#"{
+        let c = true;
+        let mut last = null;
+        let r = select c { true => &mut last, false => null };
+        let q = r$;
+        *q <- 5;
+        array::group(last, |n, _| n == 2)
+    }"#,
+    prints("[null, i64:5]");
+    FuseExpect::None
+);
+
+run!(
+    strip_over_a_select_each_call_decides,
+    r#"{
+        let last = |st, x| opt::or(select (st, x) { ((a, b), n) => b }, x)$;
+        let first = |p, y: [i64, null]| opt::or(select (p, y) { (0, _) => 1, (n, v) => n }, y)$;
+        (last((1, null), 2), last((1, "s"), "t"), first(3, null) + 1)
+    }"#,
+    prints(r#"[i64:2, "s", i64:4]"#)
+);

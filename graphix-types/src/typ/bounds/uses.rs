@@ -1,8 +1,8 @@
 use super::{
     Arg, CallRole, Kept, Polarity, Solving, StructFields, TypeSeen, Use, WithShape,
-    WithShapeKey, WithShapeUndo, WriteOutcome, deep, flowing, generalize::takes_nothing,
-    is_predicate, known, open, open_cells, quantified, rep, shallow, union_of, use_count,
-    use_outs,
+    WithShapeKey, WithShapeUndo, WriteOutcome, copied, deep, flowing,
+    generalize::takes_nothing, inflow_cells, is_predicate, known, open, open_cells,
+    quantified, reads_type, rep, shallow, union_of, use_count, use_outs,
 };
 use crate::{
     TypArc, TypSlice,
@@ -22,23 +22,105 @@ use compact_str::{CompactString, format_compact};
 use netidx_value::Typ;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
-use std::{
-    ops::ControlFlow,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::{ops::ControlFlow, sync::OnceLock};
 use triomphe::Arc;
 
-/// The shape of a strip's operand `t` where it is an open cell whose
-/// lower bounds decide it: their union, if a strip can take it apart.
-pub(super) fn shaped(env: &Env, t: &Type, raises: bool) -> Result<Option<Type>> {
+/// The shape of a strip's operand `t`, in the definition closing at `min`,
+/// where what flows into it decides it and a strip can take it apart. Where an
+/// instance gives a type to a cell (`given`) that reaches the operand, a
+/// variable of a called function's signature stands for itself, and an
+/// untyped parameter's own value is not known.
+pub(super) fn shaped(
+    env: &Env,
+    t: &Type,
+    raises: bool,
+    given: &AHashSet<usize>,
+    min: u32,
+) -> Result<Option<Type>> {
     let t = shallow(t);
-    let Type::TVar(v) = &t else { return Ok(None) };
-    let lower = v.cell_lower();
-    if lower.is_empty() || lower.iter().any(|l| open(&shallow(l)).is_some()) {
+    let Some(root) = open(&t) else { return Ok(None) };
+    let mut seen: LPooled<AHashSet<usize>> = LPooled::take();
+    let mut cells: SmallVec<[(TVar, SmallVec<[TVar; 4]>); 4]> = SmallVec::new();
+    let mut work: SmallVec<[TVar; 4]> = SmallVec::from_iter([root.clone()]);
+    while let Some(v) = work.pop() {
+        if given.contains(&v.cell_addr()) || !seen.insert(v.cell_addr()) {
+            continue;
+        }
+        let from = work.len();
+        inflow_cells(&v, false, true, &mut work);
+        // decided later, by the code around the definition or by what is asked
+        // of a value made from its type
+        let made = reads_type(&v) && v.cell_lower().is_empty() && work.len() == from;
+        if made || v.level().depth() < min {
+            return Ok(None);
+        }
+        let mut inflow = SmallVec::new();
+        inflow_cells(&v, false, false, &mut inflow);
+        cells.push((v, inflow));
+    }
+    let mut varies: LPooled<AHashSet<usize>> = LPooled::take();
+    varies.extend(given.iter().copied());
+    loop {
+        let before = varies.len();
+        for (v, inflow) in cells.iter().rev() {
+            if inflow.iter().any(|u| varies.contains(&u.cell_addr()) && !copied(u)) {
+                varies.insert(v.cell_addr());
+            }
+        }
+        if varies.len() == before {
+            break;
+        }
+    }
+    if varies.contains(&root.cell_addr()) {
         return Ok(None);
     }
-    let shape = union_of(lower.iter().cloned());
-    Ok(strippable(env, &shape, raises)?.then_some(shape))
+    let mut parts: SmallVec<[Type; 4]> = SmallVec::new();
+    let mut stands: SmallVec<[Type; 4]> = SmallVec::new();
+    seen.clear();
+    work.push(root.clone());
+    while let Some(v) = work.pop() {
+        if !seen.insert(v.cell_addr()) {
+            continue;
+        }
+        if varies.contains(&v.cell_addr()) {
+            stands.extend(v.cell_lower());
+            parts.push(Type::TVar(v));
+            continue;
+        }
+        parts.extend(v.cell_lower().into_iter().filter(|l| open(&shallow(l)).is_none()));
+        inflow_cells(&v, false, false, &mut work);
+    }
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    let varies = parts.iter().any(|p| open(p).is_some());
+    let shape = union_of(parts);
+    // with a variable beside them, the null or the errors must be there to
+    // take, and not in the variable, which would keep them
+    let known = if varies {
+        let mut members: SmallVec<[Type; 4]> = SmallVec::new();
+        members_of(env, &shape, &mut members)?;
+        if holds_errors(&members) {
+            !holds_errors(&stands)
+        } else {
+            members.iter().any(holds_null) && !stands.iter().any(holds_null)
+        }
+    } else {
+        strippable(env, &shape, raises)?
+    };
+    Ok(known.then_some(shape))
+}
+
+/// What a `?` or a `$` takes off its operand. Every instance of a definition
+/// takes what the definition's check decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Taken {
+    Null,
+    /// `extends`: a `?` extends the visibly typed `ErrChain` it takes off
+    /// rather than wrapping it in a new one.
+    Errors {
+        extends: bool,
+    },
 }
 
 /// The refusal of `op`, a `?` or a `$`, over an operand of the decided
@@ -50,13 +132,12 @@ pub fn strips_nothing(op: char, t: &Type) -> anyhow::Error {
 /// What `?` and `$` leave of the decided type `t`: `t` less its errors,
 /// or, where it holds none, less null, and one of the two it must hold.
 /// With it, the payloads of the errors taken off, which a `?` raises
-/// (`raises`) and so must know, and whether a `?` extends a visibly typed
-/// `ErrChain` rather than wrapping a new one.
+/// (`raises`) and so must know, and what was taken.
 pub fn strip(
     env: &Env,
     t: &Type,
     raises: bool,
-) -> Result<(Type, SmallVec<[Type; 2]>, bool)> {
+) -> Result<(Type, SmallVec<[Type; 2]>, Taken)> {
     strip_inner(env, t, raises, raises)
 }
 
@@ -71,7 +152,7 @@ fn strip_inner(
     t: &Type,
     raises: bool,
     check_open: bool,
-) -> Result<(Type, SmallVec<[Type; 2]>, bool)> {
+) -> Result<(Type, SmallVec<[Type; 2]>, Taken)> {
     let mut members: SmallVec<[Type; 4]> = SmallVec::new();
     members_of(env, t, &mut members)?;
     if raises && members.iter().any(|m| matches!(m, Type::Any)) {
@@ -81,9 +162,8 @@ fn strip_inner(
         )
     }
     let null = !holds_errors(&members);
-    let has_null = |m: &Type| matches!(m, Type::Primitive(p) if p.contains(Typ::Null));
-    let nulls = members.iter().any(has_null);
-    let nullable = |m: &Type| matches!(m, Type::Bottom) || has_null(m);
+    let nulls = members.iter().any(holds_null);
+    let nullable = |m: &Type| matches!(m, Type::Bottom) || holds_null(m);
     if null && !members.is_empty() && !members.iter().any(nullable) {
         return Err(strips_nothing(if raises { '?' } else { '$' }, t));
     }
@@ -109,7 +189,8 @@ fn strip_inner(
             extends = true;
         }
     }
-    Ok((left, payloads, extends))
+    let taken = if null { Taken::Null } else { Taken::Errors { extends } };
+    Ok((left, payloads, taken))
 }
 
 /// `?` raises the errors its operand's decided members hold, and the handler
@@ -265,6 +346,10 @@ fn holds_errors(members: &[Type]) -> bool {
     })
 }
 
+fn holds_null(m: &Type) -> bool {
+    matches!(m, Type::Primitive(p) if p.contains(Typ::Null))
+}
+
 fn collect_error_payloads(members: &[Type]) -> SmallVec<[Type; 2]> {
     members
         .iter()
@@ -369,21 +454,20 @@ pub(super) fn same_use(a: &Use, b: &Use) -> bool {
 impl Solving {
     /// Hold a `?` or `$` whose operand is not decided yet: `out` takes
     /// what it leaves of the operand once that is, `raised` the payloads of
-    /// the errors a `?` takes off, and `extends` records whether a `?`
-    /// flattened a visibly typed `ErrChain`.
+    /// the errors a `?` takes off, and `taken` what it was found to take.
     pub fn hold_strip(
         &mut self,
         operand: Type,
         out: Type,
         raised: Option<Type>,
-        extends: Option<Arc<AtomicBool>>,
+        taken: Arc<OnceLock<Taken>>,
     ) {
         self.track_open_non_generic(&operand);
         self.track_open_non_generic(&out);
         if let Some(r) = &raised {
             self.track_open_non_generic(r);
         }
-        self.strips.push((operand, out, raised, extends, self.site()))
+        self.strips.push((operand, out, raised, taken, self.site()))
     }
 
     /// What a `?` or `$` leaves of the decided operand `shape` goes to
@@ -397,13 +481,11 @@ impl Solving {
         shape: &Type,
         out: &Type,
         raised: &Option<Type>,
-        extends: &Option<Arc<AtomicBool>>,
+        slot: &OnceLock<Taken>,
         min: u32,
     ) -> Result<()> {
-        let (left, payloads, ext) = strip(env, shape, raised.is_some())?;
-        if let Some(slot) = extends {
-            slot.store(ext, Ordering::Relaxed);
-        }
+        let (left, payloads, taken) = strip(env, shape, raised.is_some())?;
+        slot.get_or_init(|| taken);
         self.constrain(env, &left, out)?;
         for to in raised.iter() {
             payloads.iter().try_for_each(|p| self.constrain(env, p, to))?
@@ -1610,10 +1692,10 @@ mod test {
                 .expect("5 structs must collapse out");
             // Pending strip on `out.f5` plus a pending held choice (`deriving = true`)
             // feeding a 6th struct with `f5: string` into `src` via `[maybe6, null]$`.
-            s.hold_strip(tf5.clone(), tf5_stripped.clone(), None, None);
+            s.hold_strip(tf5.clone(), tf5_stripped.clone(), None, Default::default());
             let maybe6_opt =
                 Type::Set(TypSlice::from_iter([tmaybe6.clone(), parsed(&env, "null")]));
-            s.hold_strip(maybe6_opt, ts6.clone(), None, None);
+            s.hold_strip(maybe6_opt, ts6.clone(), None, Default::default());
             s.constrain(&env, &ts6, &tsrc).unwrap();
             let sixth = parsed(&env, "{ a: `A5, f5: string, k: i64 }");
             let union = Type::Set(TypSlice::from_iter([tmaybe6.clone(), tzalt.clone()]));
@@ -1624,7 +1706,7 @@ mod test {
             // into its collapsed join cell `join_f5` (and downstream `f5_cell`).
             let waiting = s.waiting_cells(&env, mark);
             assert!(waiting.has(&join_f5), "join_f5 must be held in waiting");
-            let reaches = s.pending_reaches(&env, mark);
+            let reaches = s.pending_reaches(&env, mark, None);
             assert!(
                 reaches.get(&join_f5.cell_addr()).is_some_and(|fs| !fs.is_empty()),
                 "pending_reaches must propagate from collapsed out to join_f5"
@@ -1635,7 +1717,7 @@ mod test {
             );
 
             s.deriving = true;
-            s.fix_scope(&env, 0, true, mark).unwrap();
+            s.fix_scope(&env, 0, None, true, mark).unwrap();
             let got = deep(&tout);
             let sample = parsed(&env, "{ a: `A5, f5: string, k: i64 }");
             assert!(

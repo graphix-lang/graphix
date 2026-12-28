@@ -6175,7 +6175,7 @@ run!(
 // be the declared signature.
 run!(
     method_annotated_as_declared_over_a_narrower_lambda_refused,
-    refused("the implementation requires ['a, `X] to be NoError, which the signature's bounds do not say"),
+    refused("the implementation requires 'a: NoError, which the signature does not declare"),
     "/test.gx" => r#"
         trait T { val m: fn(self, x: ['a, `X]) -> i64 };
         impl T for i64 { let m: fn(self, x: ['a, `X]) -> i64 = 'q: NoError |s, x: 'q| -> i64 0 };
