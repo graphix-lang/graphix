@@ -468,7 +468,8 @@ fresh frame (`SeqGuard`, `wake::FreshFrame`): for that update every
 input of the call that stands (its arguments, a function value and a
 `live` read included, its callee's captures, nested callees' included)
 is delivered fired, and so is every input of a callee it binds as it
-runs (a catch-up scope that owes everything standing). The view stays
+runs and of the omitted defaults that bind compiles (a catch-up scope
+that owes everything standing). The view stays
 the step's (`View::Step`), so the callee's body, slept since the last
 run, is born again: constants fire, its builtins are reborn, an async
 one holding no answer (`CachedArgsAsync::reborn`, `RpcCall::reborn`,

@@ -460,7 +460,7 @@ impl CallSite {
                     && let Some(node) = &mut arg.node
                 {
                     arg.stage = ArgStage::Running;
-                    // CR claude for claude: [bug/medium] Inside a seq step's fresh
+                    // XCR claude for claude: [bug/medium] Inside a seq step's fresh
                     // frame this takes the `else` branch, which runs the default for
                     // the first time without delivering what the frame owes it. A
                     // statically resolved callee's default gets its captures fired when
@@ -479,13 +479,23 @@ impl CallSite {
                     // deeper. probe:
                     // design/review-2026-12-26/repro/c-callsite-step-dynamic-default.gx
                     // (c-callsite-02)
+                    // 2026-12-27 claude: prime_bound delivers what the catch-up scope
+                    // owes a default node (deliver_owed) before its first update and
+                    // restores after, as the dispatch does for the instance. Fails
+                    // without it:
+                    // lang::seq_calls::a_function_values_default_reads_what_stands (a
+                    // function value called by the step, one call deeper, nested, in a
+                    // callback, a read_all default, a function written between runs).
                     let tv = if birth && !crate::node::wake::in_fresh_frame(ctx) {
                         let frame = FreshFrame::open(ctx, |r| node.refs(r));
                         let tv = node.update(ctx).clone();
                         frame.close(ctx);
                         tv
                     } else {
-                        node.update(ctx).clone()
+                        let owed = crate::node::wake::deliver_owed(ctx, |r| node.refs(r));
+                        let tv = node.update(ctx).clone();
+                        TrackedFires::restore(ctx.event, owed);
+                        tv
                     };
                     if ctx.control.interrupted() {
                         break;

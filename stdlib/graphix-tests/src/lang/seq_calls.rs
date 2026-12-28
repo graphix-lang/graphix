@@ -141,6 +141,51 @@ async fn reference_argument_writes(mode: Mode) -> Result<()> {
     Ok(())
 }
 
+// An omitted default of a function value is compiled by the bind, inside
+// the frame of the run that makes it: what it reads that stands is
+// delivered to it, as to the body it feeds.
+async fn a_function_values_default_reads_what_stands(mode: Mode) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = escape_path(dir.path().join("f.txt").display());
+    for (call, expect) in [
+        ("g(n)", [101, 102, 103]),
+        ("wrap(n)", [101, 102, 103]),
+        ("g(g(n))", [201, 202, 203]),
+        ("array::map([n], |x| g(x))[0]$", [101, 102, 103]),
+        ("nested(n)", [107001, 107002, 107003]),
+        ("read(n)", [101, 202, 303]),
+        ("{ let a = swapped(n); swapped <- a ~ other; a }", [101, 502, 503]),
+    ] {
+        let code = r#"{
+            let path = "PATH";
+            let k = 5;
+            let mut g = |#d: i64 = count(k), x: i64| -> i64 d * 100 + x;
+            let wrap = |x: i64| -> i64 g(x);
+            let mut nested = |#e: i64 = g(7), x: i64| -> i64 e * 1000 + x;
+            let mut read = |#d: i64 = cast<i64>(sys::fs::read_all(path)$)$, x: i64|
+                -> i64 d * 100 + x;
+            let mut swapped = |#d: i64 = count(k), x: i64| -> i64 d * 100 + x;
+            let other = |#d: i64 = count(k) * 5, x: i64| -> i64 d * 100 + x;
+            let mut next = never<i64>();
+            let mut runs = 0;
+            let t = select (any(0, next) ~ runs) { i if i < 3 => i, _ => never() };
+            let r = seq t {
+                let n = runs + 1;
+                runs <- n;
+                sys::fs::write_all(#path: path, "[n]")$;
+                CALL
+            };
+            next <- r ~ 1;
+            r
+        }"#
+        .replace("PATH", &path)
+        .replace("CALL", call);
+        let (values, _) = run_delta(&code, mode).await?;
+        assert_eq!(as_i64s(&values), expect, "{call}");
+    }
+    Ok(())
+}
+
 modes!(
     carried_arguments,
     inputs_ready_together,
@@ -518,4 +563,5 @@ modes!(
     a_call_outside_a_seq_resumes,
     a_callee_bottom_at_the_issue_is_born_when_it_returns,
     a_callee_answers_a_captured_event_as_it_stands,
+    a_function_values_default_reads_what_stands,
 );
