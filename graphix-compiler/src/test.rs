@@ -201,7 +201,7 @@ mod late_fires_tests {
         assert!(!state.cx.var_written(pinned_id));
         assert!(!state.cx.bind_reads.lock().contains_key(&pinned_id));
         let lid = LambdaId::new();
-        state.cx.unresolved_trait_calls.lock().insert(lid, Default::default());
+        state.cx.open_uses.lock().insert(lid, Default::default());
         {
             let _cap = reference::Lives::capture_lambda(
                 state.cx.control.lives(),
@@ -210,7 +210,7 @@ mod late_fires_tests {
             );
         }
         state.view().release_references();
-        assert!(!state.cx.unresolved_trait_calls.lock().contains_key(&lid));
+        assert!(!state.cx.open_uses.lock().contains_key(&lid));
 
         let cached = LambdaId::new();
         state.cx.insert_fingerprint(cached, 0xdead_beef);

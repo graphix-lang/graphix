@@ -834,9 +834,9 @@ impl DefBody {
 /// resolves (`CompileCtx::fn_forward_resolutions`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, netidx_derive::Pack)]
 pub struct ParamCalls {
-    /// It calls its own, or an enclosing instance's that the instance did
-    /// not name: resolved by no instance.
-    pub own: bool,
+    /// Its own, by position in its signature: the parameter it calls, or
+    /// calls a function inside.
+    pub own: SmallVec<[u32; 2]>,
     pub captured: SmallVec<[BindId; 2]>,
 }
 
@@ -1023,7 +1023,7 @@ impl LambdaDef {
     /// Whether the definition's body calls a function parameter (its own or captured).
     pub(crate) fn calls_param(&self) -> bool {
         let pc = self.param_calls.lock();
-        pc.own || !pc.captured.is_empty()
+        !pc.own.is_empty() || !pc.captured.is_empty()
     }
 
     /// The Rust builtin the definition is, by its registered name.
@@ -1155,34 +1155,18 @@ impl LambdaDef {
             let wrapped = ctx.registry.lambdawrap.wrap(rebuilt);
             ctx.lambda_defs.insert(hid, wrapped);
         }
-        let mut updated_calls: SmallVec<[(LambdaId, crate::UnresolvedTraitCalls); 2]> =
+        let mut updated_calls: SmallVec<[(LambdaId, crate::OpenUses); 2]> =
             SmallVec::new();
         {
-            let calls = ctx.unresolved_trait_calls.lock();
+            let calls = ctx.open_uses.lock();
             for id in std::iter::once(self.id).chain(held_ids.iter().copied()) {
-                let Some(utc) = calls.get(&id) else { continue };
-                let mut changed = false;
-                let items = utc
-                    .0
-                    .iter()
-                    .map(|(m, ty)| {
-                        let new_ty = ty.as_ref().map(|t| match rw.typ(t) {
-                            Some(u) => {
-                                changed = true;
-                                u
-                            }
-                            None => t.clone(),
-                        });
-                        (*m, new_ty)
-                    })
-                    .collect();
-                if changed {
-                    updated_calls.push((id, crate::UnresolvedTraitCalls(items)));
+                if let Some(u) = calls.get(&id).and_then(|u| u.map_types(|t| rw.typ(t))) {
+                    updated_calls.push((id, u));
                 }
             }
         }
         if !updated_calls.is_empty() {
-            let mut calls = ctx.unresolved_trait_calls.lock();
+            let mut calls = ctx.open_uses.lock();
             for (id, utc) in updated_calls {
                 calls.insert(id, utc);
             }
@@ -1214,7 +1198,7 @@ impl LambdaDef {
                         *t = u;
                     }
                 }
-                crate::Pending::Typedef(..) => (),
+                crate::Pending::Typedef(..) | crate::Pending::Method(_) => (),
             }
         }
     }

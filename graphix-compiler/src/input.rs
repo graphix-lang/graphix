@@ -76,28 +76,6 @@ pub(crate) fn check_and_fuse_with(
     Ok(())
 }
 
-fn zonk_unresolved_calls(
-    calls: &crate::UnresolvedTraitCalls,
-    memo: &mut typ::ZonkMemo,
-) -> Option<crate::UnresolvedTraitCalls> {
-    let mut changed = false;
-    let mut out = SmallVec::with_capacity(calls.0.len());
-    for (tm, recv) in calls.0.iter() {
-        let nrecv = match recv {
-            Some(t) => match t.zonk_with(memo) {
-                Some(z) => {
-                    changed = true;
-                    Some(z)
-                }
-                None => Some(t.clone()),
-            },
-            None => None,
-        };
-        out.push((*tm, nrecv));
-    }
-    changed.then_some(crate::UnresolvedTraitCalls(out))
-}
-
 /// Scoped write mark over the `CompileCtx` maps that hold types, so dynamic
 /// binds and static elaborations zonk only the entries they created (O(K)
 /// instead of scanning every live binding/def in the runtime).
@@ -114,7 +92,7 @@ impl ZonkMark {
             binds: ctx.env.by_id.mark_writes(),
             lambdas: ctx.lambda_defs.mark_writes(),
             builtins: ctx.builtin_bindings.mark_writes(),
-            trait_calls: ctx.unresolved_trait_calls.lock().mark_writes(),
+            trait_calls: ctx.open_uses.lock().mark_writes(),
         }
     }
 
@@ -122,7 +100,7 @@ impl ZonkMark {
         let _ = ctx.env.by_id.finish_writes(self.binds);
         let _ = ctx.lambda_defs.finish_writes(self.lambdas);
         let _ = ctx.builtin_bindings.finish_writes(self.builtins);
-        let _ = ctx.unresolved_trait_calls.lock().finish_writes(self.trait_calls);
+        let _ = ctx.open_uses.lock().finish_writes(self.trait_calls);
     }
 
     pub(crate) fn zonk(
@@ -133,8 +111,7 @@ impl ZonkMark {
         let binds = ctx.env.by_id.finish_writes(self.binds);
         let lambdas = ctx.lambda_defs.finish_writes(self.lambdas);
         let builtins = ctx.builtin_bindings.finish_writes(self.builtins);
-        let trait_calls =
-            ctx.unresolved_trait_calls.lock().finish_writes(self.trait_calls);
+        let trait_calls = ctx.open_uses.lock().finish_writes(self.trait_calls);
         ctx.env.zonk_binds(&binds, memo);
         for &id in lambdas.iter() {
             if let Some(def) = ctx
@@ -158,10 +135,10 @@ impl ZonkMark {
             }
         }
         if !trait_calls.is_empty() {
-            let mut ut = ctx.unresolved_trait_calls.lock();
+            let mut ut = ctx.open_uses.lock();
             for &id in trait_calls.iter() {
                 if let Some(updated) =
-                    ut.get(&id).and_then(|c| zonk_unresolved_calls(c, memo))
+                    ut.get(&id).and_then(|u| u.map_types(|t| t.zonk_with(memo)))
                 {
                     ut.insert(id, updated);
                 }
@@ -206,12 +183,11 @@ pub(crate) fn zonk_ctx(
         ctx.builtin_bindings.insert(id, info);
     }
     {
-        let mut ut = ctx.unresolved_trait_calls.lock();
-        let mut updates: LPooled<Vec<(LambdaId, crate::UnresolvedTraitCalls)>> =
-            LPooled::take();
+        let mut ut = ctx.open_uses.lock();
+        let mut updates: LPooled<Vec<(LambdaId, crate::OpenUses)>> = LPooled::take();
         for (id, calls) in ut.iter() {
             if *id >= since_lambda
-                && let Some(updated) = zonk_unresolved_calls(calls, memo)
+                && let Some(updated) = calls.map_types(|t| t.zonk_with(memo))
             {
                 updates.push((*id, updated));
             }
@@ -319,15 +295,13 @@ fn assert_checked_zonked(
             );
         }
     }
-    for (id, calls) in ctx.unresolved_trait_calls.lock().iter() {
+    for (id, calls) in ctx.open_uses.lock().iter() {
         if *id >= since_lambda {
-            for (tm, recv) in calls.0.iter() {
-                if let Some(t) = recv {
-                    debug_assert!(
-                        !t.has_tvar(),
-                        "BUG: Type::TVar survived zonk on unresolved trait call {id:?} {tm:?}: {t:?}",
-                    );
-                }
+            for (u, t) in calls.0.iter() {
+                debug_assert!(
+                    !t.has_tvar(),
+                    "BUG: Type::TVar survived zonk on open use {id:?} {u:?}: {t:?}",
+                );
             }
         }
     }
@@ -446,7 +420,7 @@ fn check_and_fuse_inner(
                 ctx,
             )
         })
-        .and_then(|()| check_pending_names(ctx))
+        .and_then(|()| check_pending_names(ctx, std::slice::from_ref(node)))
         .and_then(|()| check_pending_imports(ctx))
         .and_then(|()| verify(ctx, node))
     {
@@ -538,6 +512,8 @@ pub(crate) enum Pending {
     /// the check ends: one that settles to `Type::Bottom` warns under
     /// `CFlag::WarnUnhandled`.
     SilentCatch { binder: Type, at: Arc<Expr>, flags: BitFlags<CFlag> },
+    /// What a trait requires of a method's body.
+    Method(node::traits::Requirement),
 }
 
 /// Queue a catch handler for the post-solve silent-catch warning check
@@ -575,9 +551,11 @@ pub(crate) enum Completed {
 }
 
 /// A written type name that did not resolve at its definition's check
-/// must name something once the check ends, applied rightly.
-pub(crate) fn check_pending_names(ctx: &mut CompileCtx) -> Result<()> {
+/// must name something once the check ends, applied rightly. `roots` are
+/// the input's statements.
+pub(crate) fn check_pending_names(ctx: &mut CompileCtx, roots: &[Node]) -> Result<()> {
     use expr::At;
+    let inits = analysis::Initializers::of(roots);
     for p in mem::take(&mut ctx.pending_names) {
         match p {
             Pending::Name(tr, spec) => {
@@ -594,6 +572,7 @@ pub(crate) fn check_pending_names(ctx: &mut CompileCtx) -> Result<()> {
             Pending::Typedef(scope, name, spec, _) => {
                 ctx.env.check_typedef(&scope, &name).at(&spec)?;
             }
+            Pending::Method(m) => m.check(ctx, &inits)?,
             Pending::Body(t, spec) => {
                 t.rewrite_trait_args(&ctx.env).at(&spec)?;
             }
@@ -714,6 +693,7 @@ pub(crate) fn recheck_pending_typedefs(
         | Pending::Body(..)
         | Pending::Written(..)
         | Pending::Raise { .. }
+        | Pending::Method(_)
         | Pending::SilentCatch { .. } => true,
     });
     res

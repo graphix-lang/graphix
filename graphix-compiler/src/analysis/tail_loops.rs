@@ -1,6 +1,6 @@
 use super::{
     call_graph::{StaticCallGraph, StaticEdge, strongly_connected},
-    effects::{InstanceFacts, def_facts, def_known_facts, unresolved_trait_facts},
+    effects::{InstanceFacts, def_facts, def_known_facts, settled_facts},
     lambda_def, var_varies,
 };
 use crate::{
@@ -299,10 +299,9 @@ pub(super) fn check_def_assertions(
         if a.kind == DefAssertionKind::Pure {
             d.mark_pure_passed();
         }
-        if !is_covered {
-            continue;
-        }
-        if a.kind == DefAssertionKind::Pure && !a.said && d_facts.io {
+        // the program calls a core method where no call is written
+        let runs = is_covered || d.trait_method.get().is_some();
+        if a.kind == DefAssertionKind::Pure && !a.said && runs && d_facts.io {
             let (spec, flags) = (a.spec.clone(), a.flags);
             if let Some(p) = pending.get_mut(key) {
                 p.said = true;
@@ -317,6 +316,9 @@ pub(super) fn check_def_assertions(
                  than the program reads its result (a comparison, a sort, a map \
                  lookup, a kernel recomputing), as many times as each engine needs",
             )?;
+        }
+        if !is_covered {
+            continue;
         }
         let Some(kind) = pending.get(key).map(|a| a.kind) else { continue };
         // an instance a later analysis reaches can still make the
@@ -352,8 +354,7 @@ pub(crate) fn assertion_failure(
     facts: Option<LambdaFacts>,
     ctx: &CompileCtx,
 ) -> Option<CompactString> {
-    let d_facts =
-        facts.unwrap_or_else(|| def_facts(d).join(unresolved_trait_facts(d, ctx)));
+    let d_facts = facts.unwrap_or_else(|| settled_facts(d, ctx));
     let effect = d_facts.effect;
     let said = |s: &str| Some(CompactString::from(s));
     match kind {
@@ -366,7 +367,9 @@ pub(crate) fn assertion_failure(
                      `println`; `dbg` is allowed), raises to a handler, writes a binding \
                      it does not own, reads a written binding (directly, through a \
                      derived binding, or through a reference), is async, or reaches such \
-                     a callee",
+                     a callee, or one the check cannot tell to be pure: a function \
+                     held in a structure or returned by a call, or a method called on \
+                     a type variable whose trait does not require it to be pure",
                 )
             })
         }

@@ -864,7 +864,7 @@ impl Lambda {
             if res.is_ok()
                 && let ApplyView::Lambda(g) = f.view()
             {
-                let (facts, calls) = crate::analysis::def_body_facts(g, ctx);
+                let (facts, calls) = crate::analysis::def_body_facts(g, &defaults, ctx);
                 def.join_facts(facts);
                 if let DefOrigin::Source { flags, .. } = &def.origin {
                     crate::node::select::warn_undriven_effect(ctx, *flags, spec, g)?
@@ -880,7 +880,7 @@ impl Lambda {
                     &g.env,
                     &ctx.env,
                     facts,
-                    calls.own,
+                    Box::from(&*calls.own),
                     captured,
                     &mut captures,
                     record_binds,

@@ -1522,7 +1522,7 @@ run!(
         impl Display for Key { let fmt = |k| sys::time::timer(duration:0.01s, false) ~ k.0 };
         let result = "[Key("a")]"
     "##
-    ; FuseExpect::None; build_only
+    ; FuseExpect::None
 );
 
 run!(
@@ -1533,7 +1533,7 @@ run!(
         impl Display for K { let fmt = |a| "k[count(a)]" };
         let result = "[K(5)]"
     "##
-    ; FuseExpect::None; build_only
+    ; FuseExpect::None
 );
 
 run!(
@@ -1544,7 +1544,7 @@ run!(
         impl Eq for K { let eq = |a, b| { println("eq"); a.0 == b.0 } };
         let result = K(1) == K(1)
     "##
-    ; FuseExpect::None; build_only
+    ; FuseExpect::None
 );
 
 // A method whose only `self` is its result has no call that could
@@ -1614,7 +1614,7 @@ run!(
         impl Score for i64 { let score = |x| count(x) + x };
         let result = Score::score(3)
     "##
-    ; FuseExpect::None; build_only
+    ; FuseExpect::None
 );
 
 run!(
@@ -1628,7 +1628,7 @@ run!(
         impl Score for i64;
         let result = Score::score(3)
     "##
-    ; FuseExpect::None; build_only
+    ; FuseExpect::None
 );
 
 run!(
@@ -1644,7 +1644,7 @@ run!(
         };
         let result = Later::later(3)
     "##
-    ; FuseExpect::None; build_only
+    ; FuseExpect::None
 );
 
 run!(
@@ -3956,7 +3956,7 @@ run!(
     impl Score for i64 { let score = |x| count(x) + x };
     0
 }"#,
-    refused("#[pure]: this function is not a pure function"); FuseExpect::None; build_only
+    refused("#[pure]: this function is not a pure function"); FuseExpect::None
 );
 
 run!(
@@ -3968,7 +3968,7 @@ run!(
     };
     0
 }"#,
-    refused("#[sync]: this function is async"); FuseExpect::None; build_only
+    refused("#[sync]: this function is async"); FuseExpect::None
 );
 
 run!(
@@ -4027,7 +4027,7 @@ run!(
     impl Score for i64 { let score = |x| x; let bump = |x| x };
     0
 }"#,
-    refused("#[pure]: this function is not a pure function"); FuseExpect::None; build_only
+    refused("#[pure]: this function is not a pure function"); FuseExpect::None
 );
 
 run!(
@@ -7541,8 +7541,7 @@ run!(
         "[T(4)]"
     }"#,
     refused("method fmt of trait Display requires #[pure]: this function is not a pure function");
-    FuseExpect::None;
-    build_only
+    FuseExpect::None
 );
 
 run!(
@@ -8290,8 +8289,7 @@ run!(
         "[P(1)]"
     }"#,
     refused("method fmt of trait Display requires #[pure]");
-    FuseExpect::None;
-    build_only
+    FuseExpect::None
 );
 
 run!(
@@ -8304,6 +8302,130 @@ run!(
         "[P(41)]"
     }"#,
     prints("\"42\"")
+);
+
+// An impl with parameters calls traits on types it names or infers, its own
+// parameter apart: each is found once the check has settled the receiver.
+run!(
+    generic_core_impl_calls_traits_on_known_types,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl Show for i64 { let show = |x| "<[x]>" };
+        impl<'a: Show> Show for Array<'a> { let show = |x| Show::show(x[0]$) };
+        type B<'a> = Abstract<('a, i64)>;
+        impl<'a: Show> Show for B<'a> { let show = |b| Show::show(b.0.0) };
+        type Al = B<i64>;
+        let apply = |f, x| f(x);
+        let twice = |f, x| { let g = |y| apply(f, y); g(x) };
+        let pair = |x, y| "[Show::show(x)][Show::show(y)]";
+        let field = 'a: Show |x: {a: 'a, b: i64}| Show::show(x.a);
+        let some = 'a: Show + NoError |x: ['a, null]| Show::show(x$);
+        let alias = |b: Al| Show::show(b);
+        let dflt = |#f = |x| Show::show(x), x| f(x);
+        let rec down = 'a: Show |n: i64, x: 'a| -> string select n {
+            0 => "e",
+            n => "[Show::show(x)][down(n - 1, x)]"
+        };
+        type D<'a> = Abstract<(i64, 'a)>;
+        impl<'a> Display for D<'a> {
+            let fmt = |d| {
+                let n = d.0.0;
+                let shown = [
+                    Show::show(n),
+                    Show::show([[n]]),
+                    Show::show(B((B((n, 1)), 1))),
+                    twice(|v| Show::show(v), n),
+                    pair(n, n + 1),
+                    field({a: n, b: 1}),
+                    some(n),
+                    alias(B((n, 1))),
+                    dflt(n),
+                    down(2, n),
+                    array::map([n], |v| Show::show(v))[0]$,
+                    apply(Show::show, n)
+                ];
+                "[str::join(#sep: " ", shown)] [array::sum([n, 1])] [array::max([n, 2])$]"
+            }
+        };
+        "[D((1, "p"))]"
+    }"#,
+    prints("\"<1> <1> <1> <1> <1><2> <1> <1> <1> <1> <1><1>e <1> <1> 2 2\"")
+);
+
+// The same calls where the implementation reached counts: the check refuses
+// each, however the call comes by its receiver.
+macro_rules! generic_impl_reaches_state {
+    ($($name:ident: $body:literal),+ $(,)?) => {$(
+        run!(
+            $name,
+            concat!(
+                r#"{
+        trait Show { val show: fn(self) -> string };
+        impl Show for i64 { let show = |x| "<[count(x)]>" };
+        impl<'a: Show> Show for Array<'a> { let show = |x| Show::show(x[0]$) };
+        let apply = |f, x| f(x);
+        let app = |{f}, x| f(x);
+        let twice = |f, x| { let g = |y| apply(f, y); g(x) };
+        let dflt = |#f = |x| Show::show(x), x| f(x);
+        let same = |x, y| x == y;
+        let mut st = 1;
+        type D<'a> = Abstract<(i64, 'a, &i64)>;
+        impl<'a> Display for D<'a> { let fmt = |d| ""#,
+                $body,
+                r#"" };
+        "[D((1, "p", &st))]"
+    }"#
+            ),
+            refused("method fmt of trait Display requires #[pure]");
+            FuseExpect::None
+        );
+    )+};
+}
+
+generic_impl_reaches_state! {
+    generic_impl_counts: "[count(d.0.0)]",
+    generic_impl_calls_a_method_that_counts: "[Show::show(d.0.0)]",
+    generic_impl_reaches_state_through_one_impl_at_two_types: "[Show::show([[d.0.0]])]",
+    generic_impl_reaches_state_through_a_callback: "[twice(|v| Show::show(v), d.0.0)]",
+    generic_impl_reaches_state_through_a_default: "[dflt(d.0.0)]",
+    generic_impl_hands_on_a_counting_method: "[apply(Show::show, d.0.0)]",
+    generic_impl_hands_state_in_a_struct: "[app({f: |v| count(v)}, d.0.0)]",
+    generic_impl_maps_a_counting_method: "[array::map([d.0.0], |v| Show::show(v))]",
+    generic_impl_compares_references: "[d.0.2 == d.0.2]",
+    generic_impl_compares_references_in_a_helper: "[same(d.0.2, d.0.2)]",
+    generic_impl_compares_references_in_a_builtin: "[all(d.0.2, d.0.2)]",
+}
+
+// A `#[sync]` requirement finds the receiver the same way.
+run!(
+    generic_impl_sync_method_calls_a_sync_method,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        impl Show for i64 { let show = |x| "<[count(x)]>" };
+        trait Now { #[sync] val now: fn(self) -> string };
+        type D<'a> = Abstract<(i64, 'a)>;
+        impl<'a> Now for D<'a> { let now = |d| Show::show(d.0.0) };
+        Now::now(D((7, "p")))
+    }"#,
+    prints("\"<1>\"");
+    FuseExpect::None
+);
+
+// A method whose trait is called at an ever larger type ends in a refusal.
+run!(
+    generic_impl_growing_receiver_refused,
+    r#"{
+        trait Show { val show: fn(self) -> string };
+        type B<'a> = Abstract<('a, i64)>;
+        impl<'a: Show> Show for B<'a> {
+            let show = |b| select b.0.1 { 0 => Show::show(B((b, 1))), _ => "e" }
+        };
+        impl Show for i64 { let show = |x| "[x]" };
+        type D<'a> = Abstract<(i64, 'a)>;
+        impl<'a> Display for D<'a> { let fmt = |d| Show::show(B((d.0.0, 0))) };
+        "[D((1, 2))]"
+    }"#,
+    refused("method fmt of trait Display requires #[pure]")
 );
 
 // rev1227-09: a captured `let` whose own initializer constructs the type is

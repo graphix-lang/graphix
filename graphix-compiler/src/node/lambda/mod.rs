@@ -523,7 +523,7 @@ impl Update for Lambda {
                 .retain(|a| a.id != def.id && !released.contains(&a.id));
             ctx.fusion.forget_def(def.id);
             if def.captures.get().is_none() {
-                ctx.unresolved_trait_calls.lock().remove(&def.id);
+                ctx.open_uses.lock().remove(&def.id);
             }
             for id in released {
                 ctx.fusion.forget_def(id);
@@ -613,7 +613,7 @@ impl Update for Lambda {
                 }
             }
         }
-        let own = tables.table.calls_own;
+        let own = SmallVec::from_slice(&tables.table.calls_own);
         let mut facts = tables.table.facts;
         let mut captured = SmallVec::new();
         for k in tables.table.calls_captured.iter() {

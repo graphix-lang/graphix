@@ -11,13 +11,12 @@ use super::{
     Block,
     bind::{Bind, lower_over_operands},
     callsite::{ArgKey, CallSite},
-    coretraits::method_ftype,
-    genn::SynthCall,
     lambda::{LambdaDef, MethodRequirement},
 };
 use crate::{
     AddrSet, BindId, CFlag, CompileCtx, DefAssertionKind, ExecCtx, Node, NodeView, Scope,
-    SourcePosition, TagValue, TypArc, TypSlice, Update, bailat,
+    SourcePosition, TagValue, TypArc, TypSlice, Update, analysis, bailat,
+    effects::LambdaFacts,
     env::{
         Env, Glob, ImplDef, Map, TraitDef, TraitMethodDef, TraitMethodRef,
         TraitMethodSig, scope_is_under,
@@ -48,10 +47,9 @@ use arcstr::{ArcStr, literal};
 use compact_str::{CompactString, format_compact};
 use enumflags2::BitFlags;
 use netidx_core::{
-    pack::{Pack, PackError, encode_varint},
+    pack::{Pack, PackError},
     path::Path,
 };
-use nohash::IntSet;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::fmt::{Display, Write};
@@ -239,49 +237,95 @@ fn check_required_lambda(
     )
 }
 
-/// Verify every `#[pure]` / `#[sync]` requirement of `methods` on the checked
-/// lambda bound by `lookup`, siting any refusal at the method's expression.
-/// Methods that get a prototype (`prototyped`) are judged here only by what
-/// the definition's check proved (leaving unresolved trait calls to
-/// `check_def_assertions` after prototype analysis).
-fn check_method_assertions<'a>(
-    ctx: &CompileCtx,
-    trait_name: &str,
-    methods: &[TraitMethodDef],
-    require_def: bool,
-    prototyped: &IntSet<BindId>,
-    mut lookup: impl FnMut(&TraitMethodDef) -> Option<(BindId, &'a Expr)>,
-) -> Result<()> {
-    for method in methods.iter().filter(|m| !m.requires.is_empty()) {
-        let Some((bind, site)) = lookup(method) else { continue };
-        let Some(def) =
-            ctx.bind_to_lambda.get(&bind).and_then(|v| v.downcast_ref::<LambdaDef>())
-        else {
-            if require_def {
-                bailat!(site, "impl method {} has no checked definition", method.name);
-            }
-            continue;
-        };
-        let _ = def.trait_method.set(MethodRequirement::new(
-            ArcStr::from(trait_name),
-            method.name.clone(),
-            &method.requires,
-        ));
-        let proven = prototyped.contains(&bind).then(|| *def.known_facts.lock());
-        for name in method.requires.iter() {
-            let kind = DefAssertionKind::from_name(name).expect("method requirement");
-            if let Some(message) =
-                crate::analysis::assertion_failure(kind, def, proven, ctx)
-            {
-                return Err(anyhow!(
-                    "method {} of trait {trait_name} requires {message}",
-                    method.name
-                )
-                .at(site));
-            }
+// XCR claude for claude: [bug/high] An `impl` with parameters gets no prototype any
+// more, so its methods are judged pure from the definition alone, where a trait
+// call resolves only if its argument is a plain annotated name
+// (`trait_call_receiver_type`). A generic `Eq` whose method calls
+// `Show::show(a.0.0)`, `array::sum([n, 1])`, `array::max` or `Collection::len` on a
+// concrete type is refused as impure at the build, after `--check` accepted it;
+// `let n: i64 = a.0.0; Show::show(n)` passes. 02006be5a runs it. The same change
+// lets an impure one through: a `Display` that calls `app({f: |v| count(v)},
+// p.0.0)`, with `let app = |{f}, x| f(x)`, builds and prints n=1, n=2, n=3 for one
+// value, and a map with such an `Ord` keeps one of three keys. That half is
+// (c-lambda-b-03), which the prototype used to cover. Read the receiver's type once
+// the definition has settled, or build the prototype at the impl's own parameters.
+// probe:
+// design/review-2026-12-26/repro/rev1228-09-generic-impl-trait-call-refused.gx,
+// rev1228-09-generic-impl-held-callback-impure.gx (rev1228-09)
+// 2026-12-28 claude: Fixed. A definition's check records what it does at types it
+// has not decided (OpenUses: a trait's method by its receiver, an equality by what
+// it compares), its callees' and callbacks' at the types they are used at, and what
+// a trait requires of a method is judged from that when the check ends
+// (traits::Requirement), so --check refuses what the build would. An impl without
+// parameters is judged the same way and build_prototypes is gone. Fail without it:
+// lang::traits generic_core_impl_calls_traits_on_known_types, the generic_impl_*
+// refusals, and the trait requirement pins, which now hold the check to the build.
+/// What a trait requires (`#[pure]`, `#[sync]`) of the method `bind`
+/// holds, judged when the check ends and every implementation stands.
+#[derive(Debug, Clone)]
+pub(crate) struct Requirement {
+    bind: BindId,
+    trait_name: ArcStr,
+    method: ArcStr,
+    requires: Arc<[ArcStr]>,
+    at: Expr,
+}
+
+impl Requirement {
+    fn defer(
+        ctx: &mut CompileCtx,
+        of: &TraitDef,
+        m: &TraitMethodDef,
+        bind: BindId,
+        at: &Expr,
+    ) {
+        if !m.requires.is_empty() {
+            ctx.pending_names.push(crate::Pending::Method(Self {
+                bind,
+                trait_name: of.name.clone(),
+                method: m.name.clone(),
+                requires: m.requires.clone(),
+                at: at.clone(),
+            }))
         }
     }
-    Ok(())
+
+    pub(crate) fn check(
+        &self,
+        ctx: &mut CompileCtx,
+        inits: &analysis::Initializers,
+    ) -> Result<()> {
+        let Self { bind, trait_name, method, requires, at } = self;
+        let def = ctx.bind_to_lambda.get(bind).cloned();
+        let Some(def) = def.as_ref().and_then(|v| v.downcast_ref::<LambdaDef>()) else {
+            bailat!(at, "method {method} of trait {trait_name} has no checked definition")
+        };
+        let _ = def.trait_method.set(MethodRequirement::new(
+            trait_name.clone(),
+            method.clone(),
+            requires,
+        ));
+        // an implementation private to a dynamic module's load is found
+        // only in the view of its body
+        ctx.with_restored(def.env.clone(), |ctx| {
+            let mut facts = analysis::settled_facts(def, ctx);
+            if inits.captures_varying(def, ctx) {
+                facts = facts.join(LambdaFacts::READS_WRITTEN)
+            }
+            for name in requires.iter() {
+                let kind = DefAssertionKind::from_name(name).expect("method requirement");
+                if let Some(message) =
+                    analysis::assertion_failure(kind, def, Some(facts), ctx)
+                {
+                    return Err(anyhow!(
+                        "method {method} of trait {trait_name} requires {message}"
+                    )
+                    .at(at));
+                }
+            }
+            Ok(())
+        })
+    }
 }
 
 /// The binding an impl provides for `m`, falling back to `m`'s default.
@@ -893,6 +937,13 @@ impl Trait {
 }
 
 impl Trait {
+    /// The default of method `name` as written.
+    fn default_body(&self, name: &str) -> &Expr {
+        let ExprKind::Trait(t) = &self.spec.kind else { return &self.spec };
+        let m = t.methods.iter().find(|m| &*m.name.name == name);
+        m.and_then(|m| m.default.as_ref()).unwrap_or(&self.spec)
+    }
+
     /// Whether the default of method `name` took its value's type
     /// ([`signature_of`]).
     fn default_reads_binding(&self, name: &str) -> bool {
@@ -945,32 +996,8 @@ impl Update for Trait {
         TagValue::phantom_ref()
     }
 
-    /// A default is held to its method's `#[pure]` or `#[sync]` whether
-    /// or not an impl or a call takes it, as each impl's method is.
     fn typecheck1(&mut self, ctx: &mut CompileCtx) -> Result<()> {
-        wrap!(self.defaults, self.defaults.typecheck1(ctx))?;
-        let Some(record) = ctx.env.trait_def(self.def.id) else { return Ok(()) };
-        let site_of = |name: &str| {
-            if let ExprKind::Trait(t) = &self.spec.kind
-                && let Some(body) = t
-                    .methods
-                    .iter()
-                    .find(|tm| tm.name.name.as_str() == name)
-                    .and_then(|tm| tm.default.as_ref())
-            {
-                return body;
-            }
-            &*self.spec
-        };
-        let empty = IntSet::default();
-        check_method_assertions(
-            ctx,
-            &self.def.name,
-            &record.methods,
-            false,
-            &empty,
-            |m| Some((m.default?, site_of(&m.name))),
-        )
+        wrap!(self.defaults, self.defaults.typecheck1(ctx))
     }
 
     fn typecheck0(&mut self, ctx: &mut CompileCtx) -> Result<()> {
@@ -999,6 +1026,8 @@ impl Update for Trait {
         }
         for m in record.methods.iter() {
             let Some(id) = m.default else { continue };
+            // a default is held to it whether or not an impl or a call takes it
+            Requirement::defer(ctx, &self.def, m, id, self.default_body(&m.name));
             let Some(bind) = ctx.env.by_id.get(&id) else { continue };
             let declared = Type::Fn(m.typ.clone());
             fits_declared(ctx, &bind.typ.clone(), &declared).map_err(|e| {
@@ -1094,10 +1123,6 @@ pub struct Impl {
     pub(crate) fulfils: Option<Fulfils>,
     pub(crate) trait_def: Arc<TraitDef>,
     pub(crate) body: Node,
-    /// For a core trait, one never-run call site per method so the
-    /// analysis reaches the method's body and verifies its implicit
-    /// `#[sync]`.
-    pub(crate) prototypes: Vec<SynthCall>,
 }
 
 /// Whether every member of a constructor typedef's union body is a tagged
@@ -2032,9 +2057,8 @@ impl Impl {
         fulfils: Option<Fulfils>,
         trait_def: Arc<TraitDef>,
         body: Node,
-        prototypes: Vec<SynthCall>,
     ) -> Node {
-        Node::new(Self { spec, def, fulfils, trait_def, body, prototypes })
+        Node::new(Self { spec, def, fulfils, trait_def, body })
     }
 
     pub(crate) fn compile(
@@ -2213,99 +2237,7 @@ impl Impl {
             .register_impl(def.clone())
             .at(&spec)?
             .map(|declared| narrow_to_implementation(ctx, declared, &def));
-        Ok(Self::with(spec, def, fulfils, trait_def, body, Vec::new()))
-    }
-
-    // CR claude for claude: [bug/high] An `impl` with parameters gets no prototype any
-    // more, so its methods are judged pure from the definition alone, where a trait
-    // call resolves only if its argument is a plain annotated name
-    // (`trait_call_receiver_type`). A generic `Eq` whose method calls
-    // `Show::show(a.0.0)`, `array::sum([n, 1])`, `array::max` or `Collection::len` on a
-    // concrete type is refused as impure at the build, after `--check` accepted it;
-    // `let n: i64 = a.0.0; Show::show(n)` passes. 02006be5a runs it. The same change
-    // lets an impure one through: a `Display` that calls `app({f: |v| count(v)},
-    // p.0.0)`, with `let app = |{f}, x| f(x)`, builds and prints n=1, n=2, n=3 for one
-    // value, and a map with such an `Ord` keeps one of three keys. That half is
-    // (c-lambda-b-03), which the prototype used to cover. Read the receiver's type once
-    // the definition has settled, or build the prototype at the impl's own parameters.
-    // probe:
-    // design/review-2026-12-26/repro/rev1228-09-generic-impl-trait-call-refused.gx,
-    // rev1228-09-generic-impl-held-callback-impure.gx (rev1228-09)
-    /// The core-trait prototypes: a call site per method over
-    /// synthesized argument bindings of the target type, typechecked
-    /// and statically resolved like any call, never updated. Returns the
-    /// method bindings that received a prototype.
-    fn build_prototypes(
-        &mut self,
-        ctx: &mut CompileCtx,
-    ) -> Result<LPooled<IntSet<BindId>>> {
-        let mut built: LPooled<IntSet<BindId>> = LPooled::take();
-        let is_core = CoreTrait::of_id(self.def.trait_id).is_some();
-        if !self.def.params.is_empty()
-            || (!is_core
-                && !self.trait_def.methods.iter().any(|m| !m.requires.is_empty()))
-        {
-            return Ok(built);
-        }
-        let scope = Scope { lexical: self.def.scope.clone(), ..Scope::root() };
-        let top_id = self.spec.id;
-        for (k, (name, bind)) in self.def.methods.clone().into_iter().enumerate() {
-            if !is_core
-                && !self
-                    .trait_def
-                    .methods
-                    .iter()
-                    .any(|m| *name == m.name && !m.requires.is_empty())
-            {
-                continue;
-            }
-            let Some(ftype) = method_ftype(&ctx.env, *bind) else {
-                bail!("impl method {:?} is not a function", bind)
-            };
-            if !is_core
-                && (ftype.vargs.is_some()
-                    || !ftype.quantifiers.is_empty()
-                    || ftype.args.iter().any(|a| !a.is_positional()))
-            {
-                continue;
-            }
-            let prefix = format_compact!("#proto{}_{k}", self.spec.id.inner());
-            let call = bounds::scoped(|| -> Result<Option<SynthCall>> {
-                let zmark = crate::ZonkMark::begin(ctx);
-                let res = (|| -> Result<Option<SynthCall>> {
-                    let instance = ftype.instantiate(current_level());
-                    if !is_core
-                        && instance.args.iter().any(|a| {
-                            a.typ.has_unbound()
-                                || crate::analysis::may_be_function(&a.typ, &ctx.env)
-                        })
-                    {
-                        return Ok(None);
-                    }
-                    let types = instance.args.iter().map(|a| a.typ.clone());
-                    Ok(Some(SynthCall::build(
-                        ctx, &scope, &prefix, *bind, &ftype, types, top_id,
-                    )?))
-                })();
-                match res {
-                    Ok(call) => {
-                        let mut memo = crate::typ::ZonkMemo::input_end();
-                        zmark.zonk(ctx, &mut memo);
-                        Ok(call)
-                    }
-                    Err(e) => {
-                        bounds::freeze_err(&e);
-                        zmark.discard(ctx);
-                        Err(e)
-                    }
-                }
-            })?;
-            if let Some(call) = call {
-                built.insert(*bind);
-                self.prototypes.push(call);
-            }
-        }
-        Ok(built)
+        Ok(Self::with(spec, def, fulfils, trait_def, body))
     }
 }
 
@@ -2387,6 +2319,16 @@ pub(crate) fn check_supertraits_implemented(
 }
 
 impl Impl {
+    /// Method `name` as the impl writes it.
+    fn written_method(&self, name: &str) -> &Expr {
+        let ExprKind::Impl(im) = &self.spec.kind else { return &self.spec };
+        let m = im.methods.iter().find(|m| {
+            matches!(&m.kind, ExprKind::Bind(b)
+                if b.pattern.single_bind().is_some_and(|n| &**n == name))
+        });
+        m.unwrap_or(&self.spec)
+    }
+
     /// An implementation of a trait stands on one of each supertrait for
     /// the same target: what holds the trait is used where a supertrait is
     /// asked for. Judged once every implementation of the block is
@@ -2553,14 +2495,7 @@ impl Impl {
         let fulfils = Option::<Fulfils>::decode(buf)?;
         let trait_def = Arc::<TraitDef>::decode(buf)?;
         let body = decode_node(ctx, buf)?;
-        let n = crate::image::count_decode(buf)?;
-        let mut prototypes = Vec::with_capacity(crate::image::prealloc(n));
-        for _ in 0..n {
-            let site = decode_node(ctx, buf)?;
-            let args = SmallVec::<[BindId; 2]>::decode(buf)?;
-            prototypes.push(SynthCall { site, args });
-        }
-        Ok(Self::with(spec, def, fulfils, trait_def, body, prototypes))
+        Ok(Self::with(spec, def, fulfils, trait_def, body))
     }
 }
 
@@ -2575,13 +2510,11 @@ impl Update for Impl {
     }
 
     fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Node)) {
-        f(&self.body);
-        self.prototypes.iter().for_each(|p| f(&p.site))
+        f(&self.body)
     }
 
     fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Node)) {
-        f(&mut self.body);
-        self.prototypes.iter_mut().for_each(|p| f(&mut p.site))
+        f(&mut self.body)
     }
 
     fn image_encode(&self, buf: &mut ImageBuf) -> Result<(), PackError> {
@@ -2591,11 +2524,6 @@ impl Update for Impl {
         self.fulfils.encode(buf)?;
         self.trait_def.encode(buf)?;
         self.body.image_encode(buf)?;
-        encode_varint(self.prototypes.len() as u64, buf);
-        for p in self.prototypes.iter() {
-            p.site.image_encode(buf)?;
-            p.args.encode(buf)?;
-        }
         Ok(())
     }
 
@@ -2654,6 +2582,13 @@ impl Update for Impl {
         wrap!(self.body, self.body.typecheck0(ctx).map_err(|e| self.method_written(e)))?;
         for d in self.trait_def.methods.iter() {
             let Some(id) = self.def.methods.get(d.name.as_str()) else { continue };
+            Requirement::defer(
+                ctx,
+                &self.trait_def,
+                d,
+                *id,
+                self.written_method(&d.name),
+            );
             let Some(bind) = ctx.env.by_id.get(id) else { continue };
             let declared = Type::Fn(TypArc::new(method_sig_at(&d.typ, &self.def.target)));
             let told = |e: anyhow::Error| {
@@ -2678,32 +2613,7 @@ impl Update for Impl {
     }
 
     fn typecheck1(&mut self, ctx: &mut CompileCtx) -> Result<()> {
-        wrap!(self.body, self.body.typecheck1(ctx))?;
-        let prototyped = if self.prototypes.is_empty() {
-            wrap!(self.body, self.build_prototypes(ctx))?
-        } else {
-            LPooled::take()
-        };
-        let site_of = |name: &str| {
-            if let ExprKind::Impl(im) = &self.spec.kind
-                && let Some(m) = im.methods.iter().find(|m| {
-                    matches!(&m.kind, ExprKind::Bind(b)
-                        if b.pattern.single_bind().is_some_and(|n| &**n == name))
-                })
-            {
-                return m;
-            }
-            &*self.spec
-        };
-        check_method_assertions(
-            ctx,
-            &self.trait_def.name,
-            &self.trait_def.methods,
-            true,
-            &prototyped,
-            |m| Some((*self.def.methods.get(m.name.as_str())?, site_of(&m.name))),
-        )?;
-        Ok(())
+        wrap!(self.body, self.body.typecheck1(ctx))
     }
 
     fn spec(&self) -> &Expr {
@@ -2721,9 +2631,6 @@ impl Update for Impl {
             );
         }
         self.body.delete(ctx);
-        for p in self.prototypes.iter_mut() {
-            p.delete(ctx)
-        }
         self.give_back(ctx);
     }
 

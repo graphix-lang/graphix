@@ -4,7 +4,7 @@ use crate::{
     BuiltinBindInfo, CFlag, Control, Effect, Event, LambdaId, LambdaInstanceId, LibState,
     Native, Node, NodeView, Notify, ParMode, Pending, PendingImport, PruneMode, Refs,
     StaticCallees, TagValue, View, WriteTarget, abstract_value, analysis, arg, branch,
-    env::{Env, ImplDef, Lexical, TraitDef},
+    env::{Env, ImplDef, Lexical, TraitDef, TraitMethodRef},
     expr::{Expr, ExprId, ModPath},
     fusion, image,
     node::{
@@ -19,11 +19,7 @@ use crate::{
 use ahash::{AHashMap, AHashSet};
 use anyhow::{Result, bail};
 use arcstr::ArcStr;
-use bytes::{Buf, BufMut};
-use netidx_core::{
-    pack::{Pack, PackError},
-    path::Path,
-};
+use netidx_core::path::Path;
 use netidx_value::{
     Abstract, ValArray, Value, abstract_type::AbstractWrapper, trace::Edge,
 };
@@ -101,58 +97,63 @@ impl graphix_types::tracked::SameValue for DefAssertion {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
-pub(crate) struct UnresolvedTraitCalls(
-    pub(crate) SmallVec<[(crate::env::TraitMethodRef, Option<Type>); 2]>,
-);
+/// What a definition's body does at a type its check may have left open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, netidx_derive::Pack)]
+pub(crate) enum OpenUse {
+    /// A call of a trait's method, which the receiver's type picks.
+    Method(TraitMethodRef),
+    /// An equality, which reads what the references it meets name.
+    Compared,
+}
 
-impl graphix_types::tracked::SameValue for UnresolvedTraitCalls {
+/// Each [`OpenUse`] of a definition with its type, judged where the
+/// definition is used.
+#[derive(Debug, Clone, Default, netidx_derive::Pack)]
+pub(crate) struct OpenUses(pub(crate) SmallVec<[(OpenUse, Type); 2]>);
+
+impl graphix_types::tracked::SameValue for OpenUses {
     fn same_value(&self, other: &Self) -> bool {
-        self == other
+        self.0.len() == other.0.len()
+            && self.0.iter().zip(other.0.iter()).all(|(a, b)| Self::same(a, b))
     }
 }
 
-impl UnresolvedTraitCalls {
+impl OpenUses {
+    /// A cell the check has not decided is only itself.
+    fn same((u0, t0): &(OpenUse, Type), (u1, t1): &(OpenUse, Type)) -> bool {
+        u0 == u1 && crate::typ::strictly_identical(t0, t1)
+    }
+
+    pub(crate) fn add(&mut self, u: OpenUse, typ: Type) {
+        let u = (u, typ);
+        if !self.0.iter().any(|o| Self::same(o, &u)) {
+            self.0.push(u)
+        }
+    }
+
     pub(crate) fn union(&self, other: &Self) -> Self {
-        let mut out = self.0.clone();
-        for item in other.0.iter() {
-            if !out.contains(item) {
-                out.push(item.clone());
+        let mut out = self.clone();
+        for (u, typ) in other.0.iter() {
+            out.add(*u, typ.clone())
+        }
+        out
+    }
+
+    /// With each type `f` changes, or `None` where it changes none.
+    pub(crate) fn map_types(
+        &self,
+        mut f: impl FnMut(&Type) -> Option<Type>,
+    ) -> Option<Self> {
+        let mut changed = false;
+        let uses = self.0.iter().map(|(u, typ)| match f(typ) {
+            Some(typ) => {
+                changed = true;
+                (*u, typ)
             }
-        }
-        Self(out)
-    }
-}
-
-impl Pack for UnresolvedTraitCalls {
-    fn encoded_len(&self) -> usize {
-        use netidx_core::pack::varint_len;
-        varint_len(self.0.len() as u64)
-            + self
-                .0
-                .iter()
-                .map(|(tm, t)| tm.encoded_len() + t.encoded_len())
-                .sum::<usize>()
-    }
-
-    fn encode(&self, buf: &mut impl BufMut) -> Result<(), PackError> {
-        netidx_core::pack::encode_varint(self.0.len() as u64, buf);
-        for (tm, t) in self.0.iter() {
-            tm.encode(buf)?;
-            t.encode(buf)?;
-        }
-        Ok(())
-    }
-
-    fn decode(buf: &mut impl Buf) -> Result<Self, PackError> {
-        let n = netidx_core::pack::decode_varint(buf)? as usize;
-        let mut out = SmallVec::with_capacity(crate::image::prealloc(n));
-        for _ in 0..n {
-            let tm = crate::env::TraitMethodRef::decode(buf)?;
-            let t = Option::<Type>::decode(buf)?;
-            out.push((tm, t));
-        }
-        Ok(Self(out))
+            None => (*u, typ.clone()),
+        });
+        let uses = Self(uses.collect());
+        changed.then_some(uses)
     }
 }
 
@@ -659,7 +660,7 @@ pub struct CompileCtx {
     /// Trait method calls left unresolved by `def_body_facts`, by definition,
     /// so `callback_facts` and uncalled `assertion_failure` resolve them once
     /// impls are registered instead of treating them as `PURE`.
-    pub(crate) unresolved_trait_calls: Mutex<TrackedMap<LambdaId, UnresolvedTraitCalls>>,
+    pub(crate) open_uses: Mutex<TrackedMap<LambdaId, OpenUses>>,
     /// Per block being compiled that declares types, innermost last: its
     /// scope and the names its type definitions declare
     /// ([`node::later_typedef`]).
@@ -981,7 +982,7 @@ impl CompileCtx {
             static_callees: self.static_callees.clone(),
             joined_log: Vec::new(),
             bind_reads: Mutex::new(self.bind_reads.lock().fork()),
-            unresolved_trait_calls: Mutex::new(self.unresolved_trait_calls.lock().fork()),
+            open_uses: Mutex::new(self.open_uses.lock().fork()),
             block_typedefs: self.block_typedefs.clone(),
             declared_returns: AHashSet::new(),
             declared_vals: AHashMap::new(),
@@ -1046,7 +1047,7 @@ impl CompileCtx {
             static_callees: _,
             joined_log,
             bind_reads,
-            unresolved_trait_calls,
+            open_uses,
             block_typedefs: _,
             declared_returns: _,
             declared_vals: _,
@@ -1084,13 +1085,12 @@ impl CompileCtx {
             (Some(a), Some(b)) => Some(a.union(b)),
             _ => None,
         });
-        self.unresolved_trait_calls.lock().join_with(
-            unresolved_trait_calls.into_inner(),
-            |mine, theirs| match (mine, theirs) {
+        self.open_uses.lock().join_with(open_uses.into_inner(), |mine, theirs| {
+            match (mine, theirs) {
                 (Some(a), Some(b)) => Some(a.union(b)),
                 _ => None,
-            },
-        );
+            }
+        });
         self.builtin_bindings.join(builtin_bindings);
         self.fn_forward_resolutions.join(fn_forward_resolutions);
         self.pending_imports.extend(pending_imports);
@@ -1384,7 +1384,7 @@ impl ExecState {
                 static_callees: Arc::new(StaticCallees::default()),
                 joined_log: Vec::new(),
                 bind_reads: Mutex::new(TrackedMap::default()),
-                unresolved_trait_calls: Mutex::new(TrackedMap::default()),
+                open_uses: Mutex::new(TrackedMap::default()),
                 block_typedefs: Vec::new(),
                 declared_returns: AHashSet::new(),
                 declared_vals: AHashMap::new(),
@@ -1830,7 +1830,7 @@ impl<'a> ExecCtx<'a> {
         }
         lives.dead_lambdas(|id| {
             self.cx.fusion.forget_def(id);
-            self.cx.unresolved_trait_calls.lock().remove(&id);
+            self.cx.open_uses.lock().remove(&id);
             self.cx.registry.forget_fingerprint(id);
         });
     }

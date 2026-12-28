@@ -733,7 +733,7 @@ impl Module {
                 // both sides. probe:
                 // design/review-2026-12-26/repro/x-dyn-modules-unimported-type-loads.gx
                 // (x-dyn-modules-01)
-                .and_then(|()| crate::check_pending_names(ctx))
+                .and_then(|()| crate::check_pending_names(ctx, &self.loaded.nodes))
                 .map_err(|e| crate::resite_pending_name(ctx, e))?;
             {
                 let mut memo = crate::typ::ZonkMemo::input_end();

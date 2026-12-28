@@ -1486,7 +1486,7 @@ fn source_is_constant(ctx: &CompileCtx, n: &Node) -> bool {
         NodeView::Lambda(l) => l
             .def_value()
             .downcast_ref::<LambdaDef>()
-            .is_some_and(|d| d.facts.lock().is_pure_function()),
+            .is_some_and(|d| analysis::settled_facts(d, ctx).is_pure_function()),
         NodeView::CallSite(cs) => {
             let pure_callee = if let Some(b) = static_builtin(ctx, cs) {
                 matches!(ctx.builtin_effect(b), crate::Effect::Stateless(_))
@@ -1499,7 +1499,7 @@ fn source_is_constant(ctx: &CompileCtx, n: &Node) -> bool {
             {
                 match &def.origin {
                     DefOrigin::Source { kind: DefKind::Collection(_), .. } => true,
-                    _ => def.facts.lock().is_pure_function(),
+                    _ => analysis::settled_facts(def, ctx).is_pure_function(),
                 }
             } else {
                 false

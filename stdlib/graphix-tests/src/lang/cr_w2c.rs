@@ -497,8 +497,7 @@ run!(
         (st, T(1) == T(2))
     }"#,
     refused("#[pure]: this function is not a pure function");
-    FuseExpect::None;
-    build_only
+    FuseExpect::None
 );
 
 // c-analysis-07: #[sync] refuses callback calling an async trait method.
@@ -537,8 +536,7 @@ run!(
         0
     }"#,
     refused("#[pure]: this function is not a pure function");
-    FuseExpect::None;
-    build_only
+    FuseExpect::None
 );
 
 // c-analysis-03: #[pure] refuses core::all comparing reference places.
@@ -553,8 +551,7 @@ run!(
         K(&a) == K(&a)
     }"#,
     refused("#[pure]: this function is not a pure function");
-    FuseExpect::None;
-    build_only
+    FuseExpect::None
 );
 
 // c-lambda-04: typedef-typed callback sleeps on select-arm deselect.

@@ -99,7 +99,7 @@ struct Tables<'a> {
     builtin_bindings: Vec<(BindId, BuiltinBindInfo)>,
     fn_forward_resolutions: Vec<(BindId, LambdaId)>,
     bind_reads: Vec<(BindId, BindReads)>,
-    unresolved_trait_calls: Vec<(LambdaId, crate::UnresolvedTraitCalls)>,
+    open_uses: Vec<(LambdaId, crate::OpenUses)>,
     tags: Vec<ArcStr>,
     /// The definition assertions a later compile or run-time bind still
     /// checks.
@@ -132,13 +132,9 @@ impl<'a> Tables<'a> {
         let mut bind_reads: Vec<_> =
             ctx.bind_reads.lock().iter().map(|(b, r)| (*b, r.clone())).collect();
         bind_reads.sort_by_key(|(b, _)| *b);
-        let mut unresolved_trait_calls: Vec<_> = ctx
-            .unresolved_trait_calls
-            .lock()
-            .iter()
-            .map(|(l, u)| (*l, u.clone()))
-            .collect();
-        unresolved_trait_calls.sort_by_key(|(l, _)| *l);
+        let mut open_uses: Vec<_> =
+            ctx.open_uses.lock().iter().map(|(l, u)| (*l, u.clone())).collect();
+        open_uses.sort_by_key(|(l, _)| *l);
         let mut tags: Vec<_> = ctx.tags.iter().cloned().collect();
         tags.sort();
         let def_assertions = ctx.def_assertions.lock().to_vec_sorted();
@@ -148,7 +144,7 @@ impl<'a> Tables<'a> {
             builtin_bindings,
             fn_forward_resolutions,
             bind_reads,
-            unresolved_trait_calls,
+            open_uses,
             tags,
             def_assertions,
         })
@@ -163,7 +159,7 @@ impl<'a> Tables<'a> {
         self.builtin_bindings.encode(buf)?;
         self.fn_forward_resolutions.encode(buf)?;
         self.bind_reads.encode(buf)?;
-        self.unresolved_trait_calls.encode(buf)?;
+        self.open_uses.encode(buf)?;
         self.tags.encode(buf)?;
         self.def_assertions.encode(buf)
     }
@@ -185,9 +181,7 @@ fn restore_tables(ctx: &mut ExecCtx<'_>, buf: &mut impl Buf) -> Result<(), PackE
     }
     ctx.fn_forward_resolutions.extend(<Vec<(BindId, LambdaId)> as Pack>::decode(buf)?);
     ctx.bind_reads.lock().extend(<Vec<(BindId, BindReads)> as Pack>::decode(buf)?);
-    ctx.unresolved_trait_calls
-        .lock()
-        .extend(<Vec<(LambdaId, crate::UnresolvedTraitCalls)> as Pack>::decode(buf)?);
+    ctx.open_uses.lock().extend(<Vec<(LambdaId, crate::OpenUses)> as Pack>::decode(buf)?);
     ctx.tags.extend(<Vec<ArcStr> as Pack>::decode(buf)?);
     ctx.def_assertions.lock().extend(<Vec<DefAssertion> as Pack>::decode(buf)?);
     Ok(())

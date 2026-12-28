@@ -304,9 +304,22 @@ no "trait methods do not support defaulted labels" trait T { val cb: fn(?#d: 'z,
 ```
 
 A trait method's `#[pure]` or `#[sync]` holds for every implementation, even
-an uncalled one. Builds reject violating bodies; dynamic modules fail to load.
-Callback parameters retain caller-dependent effects, as in ordinary definitions.
-`--check` does not elaborate these body assertions.
+an uncalled one, and `Eq`, `Ord`, `Display` and `Cast` require `#[pure]`. The
+check judges each body; a dynamic module's fail to load. A function held in a
+structure or returned by a call may do anything, so call one by name or pass
+it as an argument. A method called on a type variable is pure only where its
+trait requires it. Callback parameters retain caller-dependent effects, as in
+ordinary definitions, which a build judges.
+
+```graphix,cases
+no "method fmt of trait Display requires #[pure]" type W<'a> = Abstract<(i64, 'a)>; impl<'a> Display for W<'a> { let fmt = |w| "[count(w.0.0)]" }; "[W((1, 2))]"
+ok trait Show { val show: fn(self) -> string }; impl Show for i64 { let show = |x| "<[x]>" }; type W<'a> = Abstract<(i64, 'a)>; impl<'a> Display for W<'a> { let fmt = |w| Show::show(w.0.0) }; "[W((1, 2))]"
+no "requires #[pure]" trait Show { val show: fn(self) -> string }; impl Show for i64 { let show = |x| "<[count(x)]>" }; type W<'a> = Abstract<(i64, 'a)>; impl<'a> Display for W<'a> { let fmt = |w| Show::show(w.0.0) }; "[W((1, 2))]"
+no "requires #[pure]" trait Show { val show: fn(self) -> string }; type W<'a> = Abstract<'a>; impl<'a: Show> Display for W<'a> { let fmt = |w| Show::show(w.0) }; 0
+ok trait Show { #[pure] val show: fn(self) -> string }; type W<'a> = Abstract<'a>; impl<'a: Show> Display for W<'a> { let fmt = |w| Show::show(w.0) }; 0
+no "requires #[pure]" let app = |{f}, x| f(x); type W = Abstract<i64>; impl Display for W { let fmt = |w| "[app({f: |v| v + 1}, w.0)]" }; "[W(1)]"
+ok let app = |f, x| f(x); type W = Abstract<i64>; impl Display for W { let fmt = |w| "[app(|v| v + 1, w.0)]" }; "[W(1)]"
+```
 
 ## A `val`
 

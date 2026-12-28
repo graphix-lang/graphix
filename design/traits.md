@@ -321,9 +321,8 @@ type) mints a fresh site per activation. Every dispatch delivers its
 arguments FIRED: a dispatch is a fresh logical invocation. A dispatch runs as often as its consumer
 compares or prints (a sort, a map's rebalance, the self-probes, a
 kernel recomputing a stale part), so core declares every core-trait
-method `#[pure]`; prototype call sites on the `Impl` node
-(`NodeView::Impl`) put each method under the effect analysis, which
-enforces it.
+method `#[pure]`, which the check holds each body to (**Declared
+requirements** below).
 
 **THE BOTTOM-KEY RULE.** A bottoming implementation inside a Value
 comparison cannot bottom the chunkmap, and a structural fallback per
@@ -376,18 +375,23 @@ unary and remain free to specialize or add bounds.
 **Declared requirements.** A trait method may require `#[pure]` or
 `#[sync]` of every body (`TraitMethod::attrs`, `TraitMethodDef::
 requires`, validated by `traits::method_decl`): an implementation's
-method and the default are compiled carrying the assertion, which the
-analysis verifies like a written one. A passed `#[pure]` assertion is
-recorded on the definition (`LambdaDef::pure_passed`) so subsequent
-compiles that do not instantiate it again do not re-judge it from
-conservative facts; a new call instance or a reloaded definition is
-judged afresh. Parametric impls do not synthesize prototype call sites
-(`Impl::build_prototypes`), so a generic core-trait impl's unresolved
-trait calls are judged conservatively by the effect analysis and refuse
-impure trait methods. So in a generic impl or a default body a method
-required `#[pure]`/`#[sync]` calls only trait methods, siblings included,
-whose declaration requires it
-(`lang::traits::generic_impl_sync_method_*`). `#[pure]` allows diagnostic
+method and the default are judged from the definition alone when the check
+ends (`traits::Requirement`, a `Pending` of the input), so `--check`
+refuses what a build would, and an impl with parameters is judged as one
+without. The definition's check records what it does at types it has not
+decided (`OpenUses`: a trait's method by its receiver, an `==` or a
+builtin's equality by what it compares), and its callees' and callbacks'
+at the types they are used at; the types settle with the definition, and
+`analysis::settled_facts` then finds each receiver's implementation. One
+still open (a method called on the impl's own `'a`) has what the trait
+declares of the method, so the called trait must require `#[pure]` too.
+A function the check cannot trace (held in a structure, returned by a
+call) is judged async. The method's own function parameters stay the
+caller's to supply: both assertions are compiled onto the body as well,
+and the analysis judges each instance like a written one's. A passed
+`#[pure]` assertion is recorded on the definition
+(`LambdaDef::pure_passed`) so later compiles do not judge it again; a new
+call instance or a reloaded definition is. `#[pure]` allows diagnostic
 output (`IoCall::diagnostic`, `dbg`; `LambdaFacts::world` is Io
 without it) and warns of it once per definition, and refuses capturing a
 `let mut` binding (written or not) directly or through a callee
@@ -976,7 +980,7 @@ through `an_interface_signature_holds_the_element_of_its_trait_parameter`).
   methods are never called by a program); a method
   may take `self` only in its result, and no call dispatches it. A
   method's `#[pure]`/`#[sync]` (above its `val`) is asserted of every
-  body, each impl's and the default (`traits::method_decl`); core's
+  body, each impl's and the default, by the check (`traits::Requirement`); core's
   methods are `#[pure]`, since a hook runs as often as its consumer
   needs. A quantifier bounded by
   constructor traits alone (`'c: Collection`) is a constructor applied

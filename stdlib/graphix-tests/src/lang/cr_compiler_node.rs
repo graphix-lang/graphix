@@ -451,8 +451,7 @@ run!(
     select n { 4 => (h, x == y), _ => never() }
 }"#,
     refused("reads a written binding");
-    FuseExpect::None;
-    build_only
+    FuseExpect::None
 );
 
 // Alias-spelled abstract instantiations share Eq/Ord dispatch with canonical ones.
@@ -1239,8 +1238,7 @@ run!(
         s.contains("method fmt of trait Show requires #[pure]: this function is not a pure function")
             && s.contains("line: 5")
     });
-    FuseExpect::None;
-    build_only
+    FuseExpect::None
 );
 
 // A dynamic module declared inside a function body blames the module declaration when a load writes an impl.
@@ -3139,8 +3137,7 @@ run!(
     K(1) < K(2)
 }"#,
     refused("reads a written binding");
-    FuseExpect::None;
-    build_only
+    FuseExpect::None
 );
 
 run!(
@@ -3154,8 +3151,7 @@ run!(
     K(1) == K(1)
 }"#,
     refused("reads a written binding");
-    FuseExpect::None;
-    build_only
+    FuseExpect::None
 );
 
 run!(
@@ -3188,8 +3184,7 @@ run!(
     (mk(-1), C(1) < C(2))
 }"#,
     refused("reads a written binding");
-    FuseExpect::None;
-    build_only
+    FuseExpect::None
 );
 
 run!(
@@ -3228,8 +3223,7 @@ run!(
     C(1) == C(2)
 }"#,
     refused("reads a written binding");
-    FuseExpect::None;
-    build_only
+    FuseExpect::None
 );
 
 run!(
@@ -3243,8 +3237,7 @@ run!(
     C(1) == C(2)
 }"#,
     refused("reads a written binding");
-    FuseExpect::None;
-    build_only
+    FuseExpect::None
 );
 
 run!(
@@ -3266,8 +3259,7 @@ run!(
     (mk(1), {0 => 1, C(1) => 2, C(30) => 3})
 }"#,
     refused("reads a written binding");
-    FuseExpect::None;
-    build_only
+    FuseExpect::None
 );
 
 run!(
@@ -3282,8 +3274,7 @@ run!(
     C(1) == C(1)
 }"#,
     refused("reads a written binding");
-    FuseExpect::None;
-    build_only
+    FuseExpect::None
 );
 
 run!(

@@ -39,9 +39,9 @@ module.
 
 A trait can require something of every body of a method by writing
 `#[pure]` or `#[sync]` above its `val`. Each implementation's body, and
-the default, then carries that assertion, and a body that breaks it
-fails the build even when no call reaches the method. A dynamic module with
-an invalid implementation fails to load. A function parameter's effects remain
+the default, then carries that assertion, and a body that breaks it is
+refused by the check even when no call reaches the method. A dynamic module
+with an invalid implementation fails to load. A function parameter's effects remain
 the caller's to supply, as for an assertion on an ordinary function definition:
 
 ```graphix
@@ -60,6 +60,12 @@ handler, nothing async, and no callee that does any of these. `dbg` is allowed, 
 pure function may run more often than the program reads its result,
 so the lines it prints say how often it ran, not how often it was
 needed. `#[sync]` holds a body to the same cycle only.
+
+The check must be able to tell what a body calls. A function held in a
+structure or returned by a call counts as one that may do anything, so call
+functions by name, or pass them as arguments. A trait's method called on a
+type variable (`Show::show(x)` where `x: 'a`) may be any implementation's, so
+that trait must require `#[pure]` of the method too.
 
 Trait declarations are legal in `.gx` files and in `.gxi` interface
 files; an interface's declaration applies to the implementation file

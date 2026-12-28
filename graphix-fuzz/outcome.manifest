@@ -589,7 +589,7 @@ trace	soak-dec11a/01_dead_select_blocks_strip_in_generalize.gx
 trace	soak-dec11a/02_fold_stale_bottom_source_with_firing_init.gx
 trace	soak-dec11b/01_copy_in_bound_outer_cell_default_select.gx
 trace	soak-dec11b/02_checked_default_inherits_bind_builtins.gx
-reject	N: method cmp of trait Ord requires #[pure]: this function is not a pure function of its arguments — its body holds state (a stateful builtin such as `count`, a `<-` to one of its own bindings), acts on the world (an Io builtin such as `println`; `dbg` is allowed), raises to a handler, writes a binding it does not own, reads a written binding (directly, through a derived binding, or through a reference), is async, or reaches such a callee	soak-dec11b/03_pure_refuses_derived_written_and_deref_in_ord_hook.gx
+reject	N: method cmp of trait Ord requires #[pure]: this function is not a pure function of its arguments — its body holds state (a stateful builtin such as `count`, a `<-` to one of its own bindings), acts on the world (an Io builtin such as `println`; `dbg` is allowed), raises to a handler, writes a binding it does not own, reads a written binding (directly, through a derived binding, or through a reference), is async, or reaches such a callee, or one the check cannot tell to be pure: a function held in a structure or returned by a call, or a method called on a type variable whose trait does not require it to be pure	soak-dec11b/03_pure_refuses_derived_written_and_deref_in_ord_hook.gx
 trace	soak-dec12a-dec2026/01_holder_extruded_negative_twin_discernible.gx
 trace	soak-dec12a-dec2026/02_extrude_tracks_unconstrained_negative_twin.gx
 trace	soak-dec14a/00_specialize_outer_bound_cell_with_scheme_var.gx

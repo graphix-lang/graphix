@@ -14,7 +14,9 @@ mod region;
 mod seq_plan;
 mod tail_loops;
 
-pub(crate) use effects::{arm_sleeps_on_deselect, def_body_facts};
+pub(crate) use effects::{
+    Initializers, arm_sleeps_on_deselect, def_body_facts, settled_facts,
+};
 pub(crate) use fork::{check_parallel, independent, plan_block, two_work};
 pub(crate) use region::{RegionFacts, Sites, region_facts};
 pub use tail_loops::{TailLoops, check_tail_loops};
@@ -569,9 +571,6 @@ fn is_local_name(name: &ModPath, locals: &[ArcStr]) -> bool {
     )
 }
 
-/// The facts of the functions a builtin, collection, or higher-order call is
-/// handed: each argument of function type, by the definition it is, else
-/// `unresolved`'s.
 fn formal_type_of_key<'a>(ft: &'a FnType, key: &ArgKey) -> Option<&'a Type> {
     match key {
         ArgKey::Named(name) => {
@@ -745,12 +744,23 @@ fn is_callback_formal(ft: &FnType, formal: &Type, env: &Env) -> bool {
     walk(ft, formal, env, &mut seen)
 }
 
-fn builtin_compares_places(cs: &CallSite, name: &str, ctx: &CompileCtx) -> bool {
-    let Some(start) = ctx.builtin_eq_arg(name) else { return false };
-    cs.args.iter().any(|(k, a)| {
-        matches!(k, ArgKey::Positional(i) if *i >= start)
-            && a.node.as_ref().is_some_and(|n| n.typ().compares_refs(&ctx.env))
+/// The types of the arguments the builtin `name` compares for equality.
+fn builtin_compared<'a>(
+    cs: &'a CallSite,
+    name: &str,
+    ctx: &CompileCtx,
+) -> impl Iterator<Item = &'a Type> {
+    let start = ctx.builtin_eq_arg(name);
+    cs.args.iter().filter_map(move |(k, a)| match k {
+        ArgKey::Positional(i) if start.is_some_and(|s| *i >= s) => {
+            a.node.as_ref().map(|n| n.typ())
+        }
+        _ => None,
     })
+}
+
+fn builtin_compares_places(cs: &CallSite, name: &str, ctx: &CompileCtx) -> bool {
+    builtin_compared(cs, name, ctx).any(|t| t.compares_refs(&ctx.env))
 }
 
 /// The definition a function argument `n` is: a lambda literal, bare or
@@ -813,14 +823,19 @@ fn can_use_self_bind(cs: &CallSite, bind: BindId, ctx: &CompileCtx) -> bool {
         .any(|a| a.typ().reaches_out(&ctx.env) || a.typ().holds_abstract(&ctx.env))
 }
 
+/// The types an `==` or `!=` compares.
+fn compared_types(n: &Node) -> Option<[&Type; 2]> {
+    match n.view() {
+        NodeView::Eq(o) => Some([o.lhs.typ(), o.rhs.typ()]),
+        NodeView::Ne(o) => Some([o.lhs.typ(), o.rhs.typ()]),
+        _ => None,
+    }
+}
+
 /// Whether `n` is an `==` or `!=` over references, which compares what
 /// each names where it stands this cycle.
 fn compares_places(n: &Node, env: &Env) -> bool {
-    match n.view() {
-        NodeView::Eq(o) => compared_refs(env, o.lhs.typ(), o.rhs.typ()),
-        NodeView::Ne(o) => compared_refs(env, o.lhs.typ(), o.rhs.typ()),
-        _ => false,
-    }
+    compared_types(n).is_some_and(|[l, r]| compared_refs(env, l, r))
 }
 
 fn calls_recursive(n: &Node, ctx: &CompileCtx) -> bool {

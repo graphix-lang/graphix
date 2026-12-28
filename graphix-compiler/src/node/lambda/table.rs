@@ -71,7 +71,7 @@ pub struct DefTable {
     /// The body's calls through its own parameters, and the enclosing
     /// definitions' parameters it calls, by definition and position, which
     /// an instance resolves to its own formals (`ParamCalls`).
-    pub(super) calls_own: bool,
+    pub(super) calls_own: Box<[u32]>,
     pub(super) calls_captured: Box<[(ExprId, u32)]>,
     pub(super) captures: Box<[Captured]>,
     /// Under a check by bounds, the copy of a generic binding's scheme
@@ -410,7 +410,7 @@ impl DefTable {
         lambdas: AHashMap<ExprId, SArc<DefTable>>,
         typedefs: Vec<SArc<ResolvedRef>>,
         facts: LambdaFacts,
-        calls_own: bool,
+        calls_own: Box<[u32]>,
         calls_captured: Box<[(ExprId, u32)]>,
         captures: Box<[Captured]>,
     ) -> Self {
@@ -461,7 +461,7 @@ impl DefTable {
         def_env: &Lexical,
         checked: &Env,
         facts: LambdaFacts,
-        calls_own: bool,
+        calls_own: Box<[u32]>,
         calls_captured: Box<[(ExprId, u32)]>,
         captures: &mut AHashSet<(ModPath, CompactString)>,
         record_binds: bool,
@@ -746,7 +746,7 @@ impl DefTable {
             lambdas,
             self.typedefs.clone(),
             self.facts,
-            self.calls_own,
+            self.calls_own.clone(),
             self.calls_captured.clone(),
             self.captures.clone(),
         );
@@ -925,7 +925,7 @@ impl DefTable {
             lambdas,
             typedefs: self.typedefs.clone(),
             facts: self.facts,
-            calls_own: self.calls_own,
+            calls_own: self.calls_own.clone(),
             calls_captured: self.calls_captured.clone(),
             captures: self.captures.clone(),
             copies,
@@ -1070,7 +1070,7 @@ impl DefTable {
             lambdas,
             self.typedefs.clone(),
             self.facts,
-            self.calls_own,
+            self.calls_own.clone(),
             self.calls_captured.clone(),
             self.captures.clone(),
         );
@@ -1280,7 +1280,7 @@ impl DefTable {
                 lambdas,
                 self.typedefs.clone(),
                 self.facts,
-                self.calls_own,
+                self.calls_own.clone(),
                 self.calls_captured.clone(),
                 self.captures.clone(),
             );
@@ -1382,7 +1382,10 @@ impl DefTable {
                     capture.encode(buf)?;
                 }
                 table.facts.encode(buf)?;
-                table.calls_own.encode(buf)?;
+                encode_varint(table.calls_own.len() as u64, buf);
+                for i in table.calls_own.iter() {
+                    i.encode(buf)?;
+                }
                 encode_varint(table.calls_captured.len() as u64, buf);
                 for (source, i) in table.calls_captured.iter() {
                     source.encode(buf)?;
@@ -1452,7 +1455,12 @@ impl DefTable {
                         }
                         let captures = captures.into_boxed_slice();
                         let facts = LambdaFacts::decode(sub)?;
-                        let calls_own = bool::decode(sub)?;
+                        let n = image::count_decode(sub)?;
+                        let mut calls_own = Vec::with_capacity(image::prealloc(n));
+                        for _ in 0..n {
+                            calls_own.push(u32::decode(sub)?);
+                        }
+                        let calls_own = calls_own.into_boxed_slice();
                         let n = image::count_decode(sub)?;
                         let mut calls_captured = Vec::with_capacity(image::prealloc(n));
                         for _ in 0..n {

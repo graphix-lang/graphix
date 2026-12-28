@@ -14,7 +14,8 @@ typecheck (`typecheck0`, ending with `typ::bounds::end` in `input.rs`
 `check_and_fuse_inner`, then `typecheck1` elaboration) → analysis
 (`analysis::analyze`: infers effects, marks recursion, plans seq
 machines and forks, and runs the `#[parallel]` and definition
-assertions, which are build-only) → fuse (`fusion/`, when enabled).
+assertions, which are build-only; what a trait requires of its methods'
+bodies the check judges, `traits::Requirement`) → fuse (`fusion/`, when enabled).
 `typecheck0` also builds `ctx.bind_to_lambda`;
 `CallSite::typecheck1` pre-binds statically resolvable calls and
 pre-materializes HOF callbacks. The check is `typecheck0` and its bounds

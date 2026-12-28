@@ -220,9 +220,8 @@ fn impls_on(
         })
 }
 
-/// The method signature behind a binding, for the `Impl` node's
-/// prototype call sites.
-pub(crate) fn method_ftype(env: &Env, bind: BindId) -> Option<TypArc<FnType>> {
+/// The method signature behind a binding.
+fn method_ftype(env: &Env, bind: BindId) -> Option<TypArc<FnType>> {
     match env.by_id.get(&bind).map(|b| &b.typ) {
         Some(Type::Fn(ft)) => Some(ft.clone()),
         _ => None,

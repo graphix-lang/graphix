@@ -1,6 +1,6 @@
 use crate::{
-    BindId, BuiltinBindInfo, CompileCtx, Control, DefAssertions, LambdaId,
-    UnresolvedTraitCalls, analysis, branch,
+    BindId, BuiltinBindInfo, CompileCtx, Control, DefAssertions, LambdaId, OpenUses,
+    analysis, branch,
     env::Env,
     node,
     tracked::{TrackedMap, TrackedSet},
@@ -308,7 +308,7 @@ pub struct Saved {
     builtin_bindings: TrackedMap<BindId, BuiltinBindInfo>,
     fn_forward_resolutions: TrackedMap<BindId, LambdaId>,
     bind_reads: TrackedMap<BindId, analysis::BindReads>,
-    unresolved_trait_calls: TrackedMap<LambdaId, UnresolvedTraitCalls>,
+    open_uses: TrackedMap<LambdaId, OpenUses>,
     tags: TrackedSet<ArcStr>,
     def_assertions: DefAssertions,
     joined_log_mark: usize,
@@ -331,7 +331,7 @@ impl Saved {
             static_callees: _,
             joined_log,
             bind_reads,
-            unresolved_trait_calls,
+            open_uses,
             block_typedefs: _,
             declared_returns: _,
             declared_vals: _,
@@ -370,7 +370,7 @@ impl Saved {
             builtin_bindings: builtin_bindings.clone(),
             fn_forward_resolutions: fn_forward_resolutions.clone(),
             bind_reads: bind_reads.lock().clone(),
-            unresolved_trait_calls: unresolved_trait_calls.lock().clone(),
+            open_uses: open_uses.lock().clone(),
             tags: tags.clone(),
             def_assertions: def_assertions.lock().clone(),
             joined_log_mark,
@@ -401,7 +401,7 @@ impl Saved {
             builtin_bindings,
             fn_forward_resolutions,
             bind_reads,
-            unresolved_trait_calls,
+            open_uses,
             tags,
             def_assertions,
             joined_log_mark,
@@ -413,7 +413,7 @@ impl Saved {
         ctx.builtin_bindings = builtin_bindings;
         ctx.fn_forward_resolutions = fn_forward_resolutions;
         *ctx.bind_reads.lock() = bind_reads;
-        *ctx.unresolved_trait_calls.lock() = unresolved_trait_calls;
+        *ctx.open_uses.lock() = open_uses;
         ctx.tags = tags;
         *ctx.def_assertions.lock() = def_assertions;
         let mark = joined_log_mark.min(ctx.joined_log.len());
