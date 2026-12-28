@@ -6,10 +6,10 @@ mod shape;
 pub(crate) mod tests;
 
 use convert::{
-    carries_tag, convert, convert_text, fields_in_own_class, holds_exactly,
+    Form, carries_tag, convert, convert_text, fields_in_own_class, holds_exactly,
     holds_rounded, in_own_class, map_from_entries, members_by_class, merge_primitives,
-    overflowed, own_class, parsed_scalar, refusal, strip_abstract_markers, takes_scalar,
-    text_scalars, unwrapped,
+    overflowed, own_class, parsed_scalar, refusal, strip_abstract_markers, takes_array,
+    takes_scalar, text_scalars, unwrapped,
 };
 use shape::rep_head;
 
@@ -257,8 +257,11 @@ struct CastCx {
     /// one value, so without it a failing read is exponential in the
     /// data's depth.
     read: LPooled<AHashMap<(usize, usize, Holds, u8), (Type, Cast, NumReads)>>,
-    own_class: LPooled<AHashMap<(NodeKey, usize), (Type, bool)>>,
+    own_class: LPooled<AHashMap<(NodeKey, usize, Form), (Type, bool)>>,
     own_class_active: LPooled<AHashSet<(RefKey, usize)>>,
+    /// The abstract types whose representation `own_class` is judging,
+    /// with the value.
+    abstracts_active: LPooled<AHashSet<(AbstractId, usize)>>,
     /// Whether the walk is inside a union's reading.
     in_union: bool,
     /// How many values on the path are built by the walk, not held by
@@ -411,6 +414,7 @@ impl CastCx {
             read: LPooled::take(),
             own_class: LPooled::take(),
             own_class_active: LPooled::take(),
+            abstracts_active: LPooled::take(),
             in_union: false,
             built: 0,
             cuts: 0,
@@ -904,6 +908,11 @@ impl Type {
                                 // reads CastCx::built too, to use a fresh IsAHist for a value the
                                 // walk built; once built values are kept alive that branch can go
                                 // with over_built.
+                                // 2026-12-27 claude: Since t-cast-03, in_own_class walks into the
+                                // tuples, structs and variants of unmarked data, so under
+                                // over_built it has no memo there either: a part no member fits
+                                // costs each member's walk again at every union level. Keeping
+                                // built values alive, as this CR asks, fixes both.
                                 .over_built(|cx| {
                                     et.cast_int(env, cx, pair_src.as_ref(), &pair)
                                 })
@@ -1193,7 +1202,7 @@ impl Type {
                 }
             }
             // The members of the value's class come first: one it already
-            // inhabits, a tuple or a struct its unmarked data reads back as,
+            // inhabits, one its unmarked data is written as ([`Form`]),
             // then the rest of the class; then, for text, the members of the
             // class of the scalar it parses as; then the rest. Within each, a
             // member that holds the value exactly comes before one that holds
@@ -1375,10 +1384,11 @@ impl Type {
     /// The union `ts`'s reading of `v`, as `cast_int` takes one, over its
     /// members past every union in them ([`members_by_class`]): when `v`
     /// is statically an array (`array`), an array member it inhabits; else
-    /// a member whose tag it carries; else the members of `v`'s class (for
-    /// unmarked data a tuple of its length and then a struct first), then
-    /// for text the members of the class of the scalar it parses as, then
-    /// the rest, each group as [`Self::tier`] reads it.
+    /// a member whose tag it carries and whose payload it is written as;
+    /// else the members it is written as ([`Form`]; for unmarked data a
+    /// tuple of its length and then a struct first), then the other tagged
+    /// members, then for text the members of the class of the scalar it
+    /// parses as, then the rest, each group as [`Self::tier`] reads it.
     #[allow(clippy::too_many_arguments)]
     fn cast_member(
         &self,
@@ -1432,7 +1442,10 @@ impl Type {
         let (own_arrays, rest_arrays): (SmallVec<[&Type; 4]>, SmallVec<[&Type; 4]>) =
             match marked || converts {
                 false => (SmallVec::new(), SmallVec::new()),
-                true => arrays.iter().copied().partition(|t| in_own_class(env, cx, t, v)),
+                true => arrays
+                    .iter()
+                    .copied()
+                    .partition(|t| in_own_class(env, cx, t, v, Form::Held)),
             };
         let mut refused = None;
         if marked {
@@ -1460,25 +1473,15 @@ impl Type {
                 }
             }
         }
-        // a member whose tag the value carries is tried first; on refusal
-        // fall through so a member the value already inhabits can still read it
-        let tagged: SmallVec<[&Type; 4]> =
-            ts().filter(|t| carries_tag(env, t, v)).collect();
-        let mut tagged_refused = None;
-        if !tagged.is_empty() {
-            match self.tier(env, cx, src, v, &[&tagged], true, &Holds::KEEPING) {
-                Ok(r) => return Ok(r),
-                Err(e) => {
-                    if e.as_ref().is_some_and(|e| e.depth() == 0) {
-                        tagged_refused = e;
-                    } else {
-                        deepest(&mut refused, e);
-                    }
-                }
-            }
-        }
+        // The parts of `v` are a writer's data unless it is marked data or
+        // its source says it is an array.
+        let data = !marked && !converts;
+        let forms: &[Form] = match data {
+            true => &[Form::Data, Form::Loose],
+            false => &[Form::Held],
+        };
         // a writer wrote the tuple or the struct the data reads back as
-        // CR claude for claude: [bug/medium] This ranks a tuple or struct member by
+        // XCR claude for claude: [bug/medium] This ranks a tuple or struct member by
         // `in_own_class` of each part, which reads tuples, structs and variants by
         // their markers, and data has none: a member with one nested in it is never
         // ranked and falls in with the members that need conversions, where the
@@ -1493,72 +1496,127 @@ impl Type {
         // first. probe:
         // design/review-2026-12-26/repro/t-cast-nested-data-leaves-its-class.gx
         // (t-cast-03)
-        let rank = |cx: &mut CastCx, t: &Type| match (v, rep_head(env, t).as_deref()) {
+        // 2026-12-27 claude: A union judges unmarked data by the form it is written in
+        // at every depth (in_own_class, Form::Data then Form::Loose): tuples, structs
+        // naming every field, variants (a string is a tag only where no member takes a
+        // string), error payloads, abstract values with a representation Cast; a tagged
+        // member whose payload is not written that way is tried after the members that
+        // are. Marked data and typed arrays are judged as before. Tests:
+        // typ::cast::tests::a_union_reads_data_as_the_member_that_wrote_it and
+        // lang::cr_select_cast::a_union_reads_published_data_as_the_member_that_wrote_it,
+        // both failing without it.
+        let fit = |cx: &mut CastCx, t: &Type, form| match (v, rep_head(env, t).as_deref())
+        {
             (Value::Array(a), Some(Type::Tuple(es)))
                 if rep::kind(v).is_none()
                     && es.len() == a.len()
                     && es
                         .iter()
                         .zip(a.iter())
-                        .all(|(e, x)| in_own_class(env, cx, e, x)) =>
+                        .all(|(e, x)| in_own_class(env, cx, e, x, form)) =>
             {
                 Some(0)
             }
             (Value::Array(a), Some(Type::Struct(fs)))
-                if rep::kind(v).is_none() && fields_in_own_class(env, cx, fs, a) =>
+                if rep::kind(v).is_none()
+                    && fields_in_own_class(env, cx, fs, a, form) =>
             {
                 Some(1)
             }
-            _ => None,
+            _ => in_own_class(env, cx, t, v, form).then_some(2),
         };
-        let mut groups: [SmallVec<[&Type; 4]>; 5] = Default::default();
+        // The groups: tagged members by form; then by form tuples, structs
+        // and the rest of the class; tagged members no form fits; the parsed
+        // scalar's class.
+        const KINDS: usize = 3;
+        const CLASS: usize = 2;
+        const UNFIT: usize = CLASS + 2 * KINDS;
+        const PARSED: usize = UNFIT + 1;
+        let mut groups: [SmallVec<[&Type; 4]>; PARSED + 1] = Default::default();
+        let mut rest: SmallVec<[&Type; 4]> = SmallVec::new();
+        // where one member alone can read an array the order decides
+        // nothing, and no walk of the data is owed
+        let sole = data
+            && matches!(v, Value::Array(_))
+            && ts().filter(|t| takes_array(env, t)).nth(1).is_none();
         for t in ts() {
-            if tagged.iter().any(|u| std::ptr::eq(*u, t))
-                || (!marked
-                    && converts
-                    && rest_arrays.iter().any(|u| std::ptr::eq(*u, t)))
+            let tagged = carries_tag(env, t, v);
+            if !tagged
+                && !marked
+                && converts
+                && rest_arrays.iter().any(|u| std::ptr::eq(*u, t))
             {
                 continue;
             }
-            let g = match rank(cx, t) {
-                Some(r) => r,
-                None if in_own_class(env, cx, t, v) => 2,
-                None if parsed
-                    .as_ref()
-                    .is_some_and(|p| cx.over_built(|cx| in_own_class(env, cx, t, p))) =>
-                {
-                    3
-                }
-                None => 4,
+            // marked data and a typed array try every tagged member first
+            let fits = match (tagged && !data) || sole {
+                true => Some((0, 2)),
+                false => forms
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, f)| fit(cx, t, *f).map(|k| (i, k))),
             };
-            groups[g].push(t)
+            let group = match fits {
+                Some((i, _)) if tagged => i,
+                Some((i, k)) => CLASS + i * KINDS + k,
+                None if tagged => UNFIT,
+                None if parsed.as_ref().is_some_and(|p| {
+                    cx.over_built(|cx| in_own_class(env, cx, t, p, Form::Held))
+                }) =>
+                {
+                    PARSED
+                }
+                // CR claude for claude: [risk/low] The members no form fits are
+                // told apart by canonical order alone, however much of the data
+                // each would have to convert. Data `[["on", "true"], ["s", "007"],
+                // ["t", "008"]]` over `[{on: bool, s: i64, t: i64}, {on: bool, s:
+                // string, t: string}]` reads as `{on: true, s: 7, t: 8}`: both
+                // convert `on`, and the first also converts the strings the second
+                // keeps. The same on every build before the 2026-12-27 round.
+                // probe:
+                // design/review-2026-12-26/repro/fix27-g-conversion-order-over-parts.gx
+                // (fix27-g-02)
+                None => {
+                    rest.push(t);
+                    continue;
+                }
+            };
+            groups[group].push(t)
         }
-        let [tuples, structs, own, as_parsed, rest] = groups;
+        // a tagged member that refuses the whole value falls through, so a
+        // member that already holds the value can still read it
+        let mut tagged_refused = None;
+        let groups = groups.each_ref();
+        for (tier, tagged) in [
+            (0..CLASS, true),
+            (CLASS..UNFIT, false),
+            (UNFIT..PARSED, true),
+            (PARSED..PARSED + 1, false),
+        ] {
+            match self.tier(env, cx, src, v, &groups[tier], true, &Holds::KEEPING) {
+                Ok(r) => return Ok(r),
+                Err(Some(e)) if tagged && e.depth() == 0 => tagged_refused = Some(e),
+                Err(e) => deepest(&mut refused, e),
+            }
+        }
         let rest_tier: &[&SmallVec<[&Type; 4]>] = match !marked && converts {
             true => &[&rest_arrays, &rest],
             false => &[&rest],
         };
-        for tier in [&[&tuples, &structs, &own][..], &[&as_parsed], rest_tier] {
-            match self.tier(env, cx, src, v, tier, true, &Holds::KEEPING) {
-                Ok(r) => return Ok(r),
-                Err(e) => deepest(&mut refused, e),
-            }
+        match self.tier(env, cx, src, v, rest_tier, true, &Holds::KEEPING) {
+            Ok(r) => return Ok(r),
+            Err(e) => deepest(&mut refused, e),
         }
         let none = SmallVec::new();
         let (last_own_arr, last_rest_arr) = match marked || converts {
             true => (&own_arrays, &rest_arrays),
             false => (&none, &none),
         };
-        let last = [
-            &tagged,
-            last_own_arr,
-            &tuples,
-            &structs,
-            &own,
-            &as_parsed,
-            last_rest_arr,
-            &rest,
-        ];
+        let mut last: SmallVec<[&SmallVec<[&Type; 4]>; 16]> = SmallVec::new();
+        last.extend_from_slice(&groups[..CLASS]);
+        last.push(last_own_arr);
+        last.extend_from_slice(&groups[CLASS..]);
+        last.extend([last_rest_arr, &rest]);
         if cx.overflow_refused {
             match self.tier(env, cx, src, v, &last, true, &[Holds::Overflowed]) {
                 Ok(r) => return Ok(r),

@@ -117,10 +117,22 @@ orders apart as a value still does: a store's keys and values
 back through its cast (`data_target`).
 
 **Casts.** A union target tries the members of the value's own class
-first, a marked value's own class being its kind and a data string's
-being `string` (`in_own_class`, `carries_tag` read strictly): data `"A"`
-cast to `` [string, `A] `` stays a string, to `` [`A, `B] `` becomes the
-variant. The class comes before exactness: every member of the class is
+first. A marked value's own class is its kind. Unmarked data is in the
+class of every member it is written as, at every depth (`in_own_class`):
+a tuple is an array of its length, a struct the pairs naming every field,
+a variant its tag or `[tag, payload..]`, an error its payload's data, an
+abstract value with a representation `Cast` that representation. So
+`("5", "007")` published under `[(P, i64, i64), (P, string, string)]`
+reads back as the strings it is, `P` being a tuple. A data string stays a
+string where a member takes one, and is a bare tag where none does: data
+`"A"` cast to `` [string, `A] `` stays a string, to `` [`A, `B] ``
+becomes the variant. Bare tags and abstract representations are judged
+after every other written form (`Form::Data`, then `Form::Loose`); within
+one tier the number kinds decide between them (below). A variant whose
+tag the data carries is tried before the other members only where its
+payload is written that way; otherwise after them. An array the source
+type says is one, and marked data, are judged by their own forms only
+(`Form::Held`). The class comes before exactness: every member of the class is
 tried at every degree of exactness before any other member, so
 `cast<[f32, string]>(0.1)` is the f32 and `cast<[i64, string]>(3.5)` the
 integer 3; text then tries the members of the class of the scalar it
@@ -131,7 +143,8 @@ where a member may read a scalar outside the text's class (a number,
 bool, datetime or duration member: `takes_scalar`). Unmarked array data reads
 as a tuple of its length, then a struct, before the rest of its class,
 so what a writer emits of a tuple or a struct reads back as it
-(`Type::cast_member`). An array the source type says is one
+(`Type::cast_member`). Where only one member of a union can read an array,
+the data is not walked to place it (`takes_array`). An array the source type says is one
 (`Type::cast_with`, which both engines' casts call) reads as an array
 member it inhabits before any of that. The source type follows the value
 into its parts whatever shape the target reads them as (a map's pairs, a

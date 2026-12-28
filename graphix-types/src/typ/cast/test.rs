@@ -988,3 +988,51 @@ fn a_cast_places_a_deep_value_in_its_source_union_once_a_part() {
         assert!(n > 0 && n <= walks * 2 * DEPTH, "{typ}: {n} names");
     }
 }
+
+// Data carries no markers: a union reads it as a member it is written as,
+// parts included, before one it has to convert for, a string as a string
+// where a member takes one and as a bare tag where none does.
+#[test]
+fn a_union_reads_data_as_the_member_that_wrote_it() {
+    let p = [("P", "(i64, i64)")];
+    let rec = [("R", "[(i64, R, i64), (string, R, string), null]")];
+    let cases: &[(&[(&str, &str)], &str, &str)] = &[
+        (&p, "[{at: P, b: i64}, {at: P, b: string}]", r#"{at: (1, 2), b: "007"}"#),
+        (&p, "[(P, i64, i64), (P, string, string)]", r#"((1, 2), "5", "007")"#),
+        (&p, "[(List<P>, i64), (List<P>, string)]", r#"([<(1, 2)>], "007")"#),
+        (&p, "[Array<(P, i64)>, Array<(P, string)>]", r#"[((1, 2), "007")]"#),
+        (&[], "[`A(i64, i64), `A(string, string)]", r#"`A("5", "007")"#),
+        (
+            &[],
+            "[`X(`Y(i64, i64), i64), `X(`Y(string, string), string)]",
+            r#"`X(`Y("1", "2"), "007")"#,
+        ),
+        (&[], "[`A(i64), (string, string)]", r#"("A", "007")"#),
+        (&[], "[`A(i64), (string, string)]", "`A(7)"),
+        (
+            &[],
+            "[{x: `A, s: i64, t: i64}, {x: `A, s: string, t: string}]",
+            r#"{s: "007", t: "008", x: `A}"#,
+        ),
+        (&[], "[(`A, i64, i64), (string, string, string)]", r#"("A", "5", "007")"#),
+        (&[], "[(string, i64), (`A, string)]", r#"(`A, "007")"#),
+        (&[], "[(string, f64), (`A, i64)]", "(`A, 7)"),
+        (
+            &[],
+            "[{a: {b: i64}, s: i64}, {a: {b: i64}, s: string}]",
+            r#"{a: {b: 1}, s: "7"}"#,
+        ),
+        (
+            &[],
+            "[{m: Map<string, (i64, i64)>, s: i64}, {m: Map<string, (i64, i64)>, s: string}]",
+            r#"{m: {"k" => (1, 2)}, s: "007"}"#,
+        ),
+        (&rec, "R", r#"("1", ("2", null, "3"), "007")"#),
+    ];
+    for (defs, t, v) in cases {
+        let (env, t) = typed(defs, t);
+        let v = crate::expr::parser::parse_literal_value(v).unwrap();
+        let data = crate::rep::strip(&v).unwrap_or_else(|| v.clone());
+        assert_eq!(t.cast_value(&env, data), v, "{t}");
+    }
+}

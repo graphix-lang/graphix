@@ -1,6 +1,6 @@
 #[cfg(test)]
 use super::LITERALS;
-use super::{CastCx, ref_key, shape::rep_head};
+use super::{CastCx, CastInput, ref_key, shape::rep_head};
 use crate::{
     abstract_value,
     env::Env,
@@ -16,7 +16,7 @@ use anyhow::Result;
 use arcstr::ArcStr;
 use compact_str::format_compact;
 use enumflags2::BitFlags;
-use netidx_value::{Map, Typ, ValArray, Value};
+use netidx_value::{Map, Typ, Value};
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::{borrow::Cow, convert::Infallible};
@@ -155,6 +155,15 @@ pub(super) fn takes_scalar(env: &Env, t: &Type) -> bool {
     }
 }
 
+/// Whether the union member `t`, past [`members_by_class`], may read an
+/// array.
+pub(super) fn takes_array(env: &Env, t: &Type) -> bool {
+    match rep_head(env, t).as_deref() {
+        Some(Type::Primitive(p)) => p.intersects(Typ::Array | Typ::Bytes),
+        _ => true,
+    }
+}
+
 /// The classes of the scalars a text parses as ([`parsed_scalar`]).
 pub(super) fn text_scalars() -> BitFlags<Typ> {
     Typ::number() | Typ::Bool | Typ::DateTime | Typ::Duration
@@ -172,6 +181,32 @@ pub(super) fn strip_abstract_markers(v: &Value) -> Option<Value> {
         rep::map_parts(v, &mut |c| Ok::<_, Infallible>(strip_abstract_markers(c)))
             .unwrap_or_else(|never| match never {})
     })
+}
+
+/// What [`in_own_class`] takes for a tuple, struct, variant or abstract
+/// value, at every depth of `v`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Form {
+    /// Only a value of its own kind.
+    Held,
+    /// Also the unmarked data one is written as, a string staying a
+    /// string.
+    Data,
+    /// [`Form::Data`], and a string may be a bare tag, data an abstract
+    /// value's representation.
+    Loose,
+}
+
+impl Form {
+    /// The form the parts of `p` are judged in, `None` where `p` is data
+    /// and `self` takes none.
+    fn of(self, p: rep::Parts) -> Option<Form> {
+        match (p.held(), self) {
+            (true, _) => Some(Form::Held),
+            (false, Form::Held) => None,
+            (false, f) => Some(f),
+        }
+    }
 }
 
 // CR claude for claude: [bug/high] `pack` and `db` read a value back as another member
@@ -192,25 +227,31 @@ pub(super) fn strip_abstract_markers(v: &Value) -> Option<Value> {
 // rev1228-15-db-reads-other-member.sh (rev1228-15)
 /// Whether `t` may read `v` without leaving `v`'s runtime class, which a
 /// union tries before any conversion across classes.
-pub(super) fn in_own_class(env: &Env, cx: &mut CastCx, t: &Type, v: &Value) -> bool {
+pub(super) fn in_own_class(
+    env: &Env,
+    cx: &mut CastCx,
+    t: &Type,
+    v: &Value,
+    form: Form,
+) -> bool {
     ensure_sufficient(|| {
         match t {
             Type::TVar(tv) => {
                 return match tv.binding() {
-                    Some(b) => in_own_class(env, cx, &b, v),
+                    Some(b) => in_own_class(env, cx, &b, v, form),
                     None => true,
                 };
             }
             Type::App(c, a) => {
                 return match Type::app_filled(c, a) {
-                    Some(f) => in_own_class(env, cx, &f, v),
+                    Some(f) => in_own_class(env, cx, &f, v, form),
                     None => true,
                 };
             }
             _ => (),
         }
         let key = (cx.built == 0)
-            .then(|| t.part_key().map(|ta| (ta, (v as *const Value).addr())))
+            .then(|| t.part_key().map(|ta| (ta, (v as *const Value).addr(), form)))
             .flatten();
         if let Some(k) = key
             && let Some((_, r)) = cx.own_class.get(&k)
@@ -231,49 +272,96 @@ pub(super) fn in_own_class(env: &Env, cx: &mut CastCx, t: &Type, v: &Value) -> b
                     cx.cuts += 1;
                     return false;
                 }
-                let r = in_own_class(env, cx, &expanded, v);
+                let r = in_own_class(env, cx, &expanded, v, form);
                 cx.own_class_active.remove(&rk);
                 r
             }
             Type::Any | Type::Bottom | Type::Hole | Type::Bound(_) => true,
             Type::Primitive(s) => rep::kind(v).is_none() && s.intersects(own_class(v)),
-            Type::Set(ts) => ts.iter().any(|t| in_own_class(env, cx, t, v)),
+            Type::Set(ts) => ts.iter().any(|t| in_own_class(env, cx, t, v, form)),
             Type::Array(e) => rep::array_elems(v)
-                .is_some_and(|a| a.iter().all(|x| in_own_class(env, cx, e, x))),
+                .is_some_and(|a| a.iter().all(|x| in_own_class(env, cx, e, x, form))),
             Type::List(e) if list::is_list(v) => {
-                list::heads(v).all(|x| in_own_class(env, cx, e, x))
+                list::heads(v).all(|x| in_own_class(env, cx, e, x, Form::Held))
             }
             Type::List(e) => {
                 rep::kind(v).is_none()
-                    && rep::array_elems(v)
-                        .is_some_and(|a| a.iter().all(|x| in_own_class(env, cx, e, x)))
-            }
-            Type::Tuple(ts) => rep::tuple_elems(v).is_some_and(|a| {
-                a.len() == ts.len()
-                    && ts.iter().zip(a).all(|(t, x)| in_own_class(env, cx, t, x))
-            }),
-            Type::Struct(fs) => rep::struct_fields(v).is_some_and(|a| {
-                a.len() == fs.len()
-                    && fs.iter().zip(a).all(|((_, t, _), f)| {
-                        rep::field(f).is_some_and(|(_, x)| in_own_class(env, cx, t, x))
+                    && rep::array_elems(v).is_some_and(|a| {
+                        a.iter().all(|x| in_own_class(env, cx, e, x, form))
                     })
+            }
+            Type::Tuple(ts) => rep::read_tuple(v).is_some_and(|p| {
+                let a = p.elems();
+                form.of(p).is_some_and(|f| {
+                    a.len() == ts.len()
+                        && ts.iter().zip(a).all(|(t, x)| in_own_class(env, cx, t, x, f))
+                })
             }),
-            Type::Variant(tag, ps, _) => rep::variant(v).is_some_and(|(t, a)| {
-                t == tag
-                    && a.len() == ps.len()
-                    && ps.iter().zip(a).all(|(p, x)| in_own_class(env, cx, p, x))
+            Type::Struct(fs) => rep::read_struct(v).is_some_and(|p| match p {
+                rep::Parts::Held(a) => {
+                    a.len() == fs.len()
+                        && fs.iter().zip(a).all(|((_, t, _), x)| {
+                            rep::field(x).is_some_and(|(_, x)| {
+                                in_own_class(env, cx, t, x, Form::Held)
+                            })
+                        })
+                }
+                // data that names every field
+                rep::Parts::Data(a) => {
+                    form != Form::Held
+                        && a.len() == fs.len()
+                        && fields_in_own_class(env, cx, fs, a, form)
+                }
             }),
+            Type::Variant(tag, ps, _) => {
+                rep::read_variant(v).is_some_and(|(t, p)| {
+                    let a = p.elems();
+                    // data with no payload is a string, the tag itself
+                    let string = !p.held() && a.is_empty();
+                    t == tag
+                        && a.len() == ps.len()
+                        && (!string || form == Form::Loose)
+                        && form.of(p).is_some_and(|f| {
+                            ps.iter().zip(a).all(|(p, x)| in_own_class(env, cx, p, x, f))
+                        })
+                })
+            }
             Type::Map(t) => match v {
                 Value::Map(m) => m.into_iter().all(|(k, x)| {
-                    in_own_class(env, cx, &t.key, k) && in_own_class(env, cx, &t.value, x)
+                    in_own_class(env, cx, &t.key, k, form)
+                        && in_own_class(env, cx, &t.value, x, form)
                 }),
                 _ => false,
             },
-            Type::Error(_) => matches!(v, Value::Error(_)),
-            Type::Abstract { id, .. } => match v {
+            Type::Error(e) => match v {
+                Value::Error(x) => {
+                    form == Form::Held || in_own_class(env, cx, e, x, form)
+                }
+                _ => false,
+            },
+            Type::Abstract { id, params } => match v {
                 Value::Abstract(_) => true,
                 v => env.abstract_reps.get(id).is_some_and(|rep| {
-                    rep::abstract_data(v).is_some_and(|(name, _)| *name == rep.name)
+                    if let Some((name, _)) = rep::abstract_data(v) {
+                        return *name == rep.name;
+                    }
+                    // published data is the representation
+                    let at = (*id, (v as *const Value).addr());
+                    if form != Form::Loose
+                        || cx.input != CastInput::Data
+                        || rep::kind(v).is_some()
+                        || !env.read_as_representation_type(*id, params)
+                    {
+                        return false;
+                    }
+                    if !cx.abstracts_active.insert(at) {
+                        cx.cuts += 1;
+                        return false;
+                    }
+                    let inner = rep.instantiate_with(params);
+                    let r = in_own_class(env, cx, &inner, v, form);
+                    cx.abstracts_active.remove(&at);
+                    r
                 }),
             },
             Type::TVar(_) | Type::App(..) => unreachable!("handled above"),
@@ -294,7 +382,8 @@ pub(super) fn fields_in_own_class(
     env: &Env,
     cx: &mut CastCx,
     fs: &[(ArcStr, Type, crate::typ::WrittenAt)],
-    a: &ValArray,
+    a: &[Value],
+    form: Form,
 ) -> bool {
     // CR claude for claude: [bug/medium] This never asks whether `fs` has fields the
     // data lacks, so a struct member that must fill one with null ranks beside the
@@ -310,12 +399,18 @@ pub(super) fn fields_in_own_class(
     // as a struct does now. probe:
     // design/review-2026-12-26/repro/t-cast-omitted-field-beats-exact-member.gx
     // (t-cast-04)
+    // 2026-12-27 claude: t-cast-03 changed fields_in_own_class: it takes the Form its
+    // values are judged in, and in_own_class calls it for a nested struct only where
+    // the data has as many pairs as the type has fields. The top-level rank (the fit
+    // closure in cast_member) still calls it with no such check: that is this CR. A
+    // member whose nested part is now in class ranks in the same group as one that
+    // omits a field, so the fix should cover that case too.
     a.iter().all(|p| match p {
         Value::Array(kv) if kv.len() == 2 => match (&kv[0], &kv[1]) {
             (Value::String(n), x) => fs
                 .iter()
                 .find(|(f, _, _)| f == n)
-                .is_some_and(|(_, t, _)| in_own_class(env, cx, t, x)),
+                .is_some_and(|(_, t, _)| in_own_class(env, cx, t, x, form)),
             _ => false,
         },
         _ => false,

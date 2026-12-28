@@ -138,7 +138,10 @@ programs can read arbitrary unmarked data from non-Graphix services. A
 union whose members share an unmarked wire form (`[Array<i64>, (i64,
 i64)]`, `` [string, `A] ``) therefore resolves on read by cast priority
 and order rather than preserving the sender's arm (`[1, 2]` reads as
-`(1, 2)`, `` `A `` reads as `"A"`). Tag colliding members with distinct
+`(1, 2)`, `` `A `` reads as `"A"`). A member the data is written as, parts
+included, comes before one it would be converted into: `("A", "007")`
+reads as the `(string, string)` of `` [`A(i64), (string, string)] ``, not
+as `` `A(7) ``. Tag colliding members with distinct
 variants (`` [`Default, `Named(string)] ``) when both sides are Graphix
 and must round-trip unambiguously.
 

@@ -336,7 +336,12 @@ the value's own kind first, whatever another kind's member would keep, so
 is the `f32` 0.1 and `cast<[i64, string]>(3.5)` the integer 3, whatever
 other members stand beside them (`` cast<[i64, string, `A]>(3.5) `` is 3
 too: a union reads by the members of every union and type name in it).
-Text tries
+What netidx carries does
+not say whether an array was a tuple, a struct or a variant, so a union
+reads it as a member it could have been written by, parts included,
+before one it would have to convert for: `("A", "007")` published and
+read back under `` [`A(i64), (string, string)] `` is the pair of strings,
+not `` `A(7) ``. Text tries
 the members of the kind it parses as next: `cast<[duration, decimal]>("3.0")`
 is the decimal 3.0, as `cast<[duration, decimal]>(3.0)` is. Among the
 members of one kind, one that holds the value exactly comes first, then one

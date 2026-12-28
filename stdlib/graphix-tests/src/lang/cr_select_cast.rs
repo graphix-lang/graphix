@@ -666,3 +666,43 @@ run!(
     );
     FuseExpect::Jit
 );
+
+// Published data carries no markers: a union reads it as a member it is
+// written as, parts included, before one it has to convert for.
+run!(
+    a_union_reads_published_data_as_the_member_that_wrote_it,
+    r#"{
+    type P = (i64, i64);
+    type S = [{at: P, b: i64, c: i64}, {at: P, b: string, c: string}];
+    type T = [(P, i64, i64), (P, string, string)];
+    type V = [`A(i64, i64), `A(string, string)];
+    type Tu = [`A(i64), (string, string)];
+    type E = [{e: Error<i64>, s: i64}, {e: Error<string>, s: string}];
+    type Id = Abstract<i64>;
+    impl Cast for Id {};
+    type I = [{id: Id, s: i64, t: i64}, {id: Id, s: string, t: string}];
+    let s: S = {at: (1, 2), b: "5", c: "007"};
+    let t: T = ((1, 2), "5", "007");
+    let v: V = `A("5", "007");
+    let tu: Tu = ("A", "007");
+    let e: E = {e: error("007"), s: "008"};
+    let i: I = {id: Id(1), s: "007", t: "008"};
+    sys::net::publish("/local/wrote/s", s)$;
+    sys::net::publish("/local/wrote/t", t)$;
+    sys::net::publish("/local/wrote/v", v)$;
+    sys::net::publish("/local/wrote/tu", tu)$;
+    sys::net::publish("/local/wrote/e", e)$;
+    sys::net::publish("/local/wrote/i", i)$;
+    let s2: S = sys::net::subscribe("/local/wrote/s")$;
+    let t2: T = sys::net::subscribe("/local/wrote/t")$;
+    let v2: V = sys::net::subscribe("/local/wrote/v")$;
+    let tu2: Tu = sys::net::subscribe("/local/wrote/tu")$;
+    let e2: E = sys::net::subscribe("/local/wrote/e")$;
+    let i2: I = sys::net::subscribe("/local/wrote/i")$;
+    ["[s2]", "[t2]", "[v2]", "[tu2]", "[e2]", "[i2]"]
+}"#,
+    prints(
+        r#"["{at: (1, 2), b: \"5\", c: \"007\"}", "((1, 2), \"5\", \"007\")", "`A(\"5\", \"007\")", "(\"A\", \"007\")", "{e: error:\"007\", s: \"008\"}", "{id: Id(1), s: \"007\", t: \"008\"}"]"#
+    );
+    FuseExpect::Jit
+);

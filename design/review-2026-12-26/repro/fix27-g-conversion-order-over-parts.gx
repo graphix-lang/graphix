@@ -1,0 +1,11 @@
+// fix27-g-02: where every member of a union has to convert some part, the
+// canonical order picks, so a string another member would keep converts.
+//
+// graphix --no-cache --no-netidx design/review-2026-12-26/repro/fix27-g-conversion-order-over-parts.gx
+//
+// expected: {on: true, s: "007", t: "008"}
+// observed: {on: true, s: 7, t: 8}
+type U = [{on: bool, s: i64, t: i64}, {on: bool, s: string, t: string}];
+let d: Any = [["on", "true"], ["s", "007"], ["t", "008"]];
+println("[cast<U>(d)$]");
+sys::exit(sys::time::after_idle(duration:100.ms, 0))
