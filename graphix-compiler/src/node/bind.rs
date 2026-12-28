@@ -1067,6 +1067,7 @@ impl Bind {
             }
             Some(fv)
         } else {
+            self.forward_formal(ctx);
             self.aliased_lambda(ctx)
         };
         if let Some(fv) = fv {
@@ -1079,14 +1080,28 @@ impl Bind {
         }
     }
 
-    /// The LambdaDef `Value` of the immutable binding this one aliases
-    /// (`let h = f`), when `f` resolves statically.
+    /// The immutable binding this one is another name of (`let h = f`).
+    fn aliased(&self, ctx: &CompileCtx) -> Option<BindId> {
+        match value_of(&self.node).view() {
+            NodeView::Ref(r) if !ctx.var_written(r.id) => Some(r.id),
+            _ => None,
+        }
+    }
+
+    /// The LambdaDef `Value` of the binding this one aliases, when that
+    /// resolves statically.
     fn aliased_lambda(&self, ctx: &CompileCtx) -> Option<Value> {
-        let id = match value_of(&self.node).view() {
-            NodeView::Ref(r) if !ctx.var_written(r.id) => r.id,
-            _ => return None,
-        };
-        ctx.bind_to_lambda.get(&id).cloned()
+        ctx.bind_to_lambda.get(&self.aliased(ctx)?).cloned()
+    }
+
+    /// Another name of an instance's formal is handed what the formal was.
+    fn forward_formal(&self, ctx: &mut CompileCtx) {
+        if let Some(id) = self.pattern.single_bind_id()
+            && let Some(formal) = self.aliased(ctx)
+            && let Some(def) = ctx.fn_forward_resolutions.get(&formal).copied()
+        {
+            ctx.fn_forward_resolutions.insert(id, def);
+        }
     }
 
     /// The LambdaDef `Value` this binding holds when its value node is

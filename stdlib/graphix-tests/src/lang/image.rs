@@ -2401,3 +2401,77 @@ async fn ord_cmp_node_image_roundtrip() -> Result<()> {
     }
     Ok(())
 }
+
+/// The instances a cold compile of `program` builds, and the values it gives.
+async fn built(program: &str) -> Result<(usize, Vec<Value>)> {
+    let Session { values, image, .. } = session(program, None, ParMode::Off).await?;
+    Ok((instance_count(&image.expect("the cold run wrote its image")), values))
+}
+
+/// A recursion that hands each level a new function is built down to the
+/// re-entry cap, and each call that leads back into it counts, whether it is
+/// handed the recursion, under any name, or captures it: arms added do not
+/// multiply the build.
+#[tokio::test]
+async fn a_recursion_with_a_helper_per_arm_builds_few_instances() -> Result<()> {
+    let k = "fn(x: i64) -> i64";
+    for (n, instances) in [(2, 94), (3, 86), (4, 162), (6, 422), (8, 98), (10, 142)] {
+        let each = |f: &dyn Fn(usize) -> String, sep: &str| {
+            (0..n).map(f).collect::<Vec<_>>().join(sep)
+        };
+        let typ = each(&|i| format!("`Op{i}(E)"), ", ");
+        let handed = |by: &str| {
+            format!(
+                "{{ type E = [`Lit(i64), {typ}]; {};
+                 let rec eval = |e: E, k: {k}| -> i64 select e {{ `Lit(x) => k(x), {} }};
+                 eval(`Op0(`Op1(`Lit(1))), |x| x) }}",
+                each(
+                    &|i| format!(
+                        "let op{i} = |ev: fn(e: E, k: {k}) -> i64, a: E, k: {k}| -> i64
+                             {by}"
+                    ),
+                    "; "
+                ),
+                each(&|i| format!("`Op{i}(a) => op{i}(eval, a, k)"), ", "),
+            )
+        };
+        let captured = format!(
+            "{{ type E = [`Lit(i64), {typ}];
+             let rec eval = |e: E, k: {k}| -> i64 {{ {};
+                 select e {{ `Lit(x) => k(x), {} }} }};
+             eval(`Op0(`Op1(`Lit(1))), |x| x) }}",
+            each(&|i| format!("let op{i} = |a: E| -> i64 eval(a, |x| k(x + 1))"), "; "),
+            each(&|i| format!("`Op{i}(a) => op{i}(a)"), ", "),
+        );
+        let named = handed("{ let f = ev; let g = |x: i64| k(x + 1); f(a, g) }");
+        for program in [handed("ev(a, |x| k(x + 1))"), named, captured] {
+            let want = (instances, vec![Value::I64(3)]);
+            assert_eq!(built(&program).await?, want, "{n} helpers: {program}");
+        }
+    }
+    Ok(())
+}
+
+/// So do two collection calls a level, and two calls a level of the function
+/// the level before made.
+#[tokio::test]
+async fn a_recursion_that_branches_builds_few_instances() -> Result<()> {
+    let collections = "{
+        let rec f = |n: i64, e: fn(x: i64) -> i64| -> i64 select n {
+            0 => e(0),
+            _ => list::fold(list::map([<n - 1>], |x| f(x, |x| e(x) + 1)), 0, |a, b| a + b)
+                + map::fold({\"a\" => n - 1}, 0, |acc, kv| acc + f(kv, |x| e(x)))
+        };
+        f(2, |x| x)
+    }";
+    assert_eq!(built(collections).await?, (199, vec![Value::I64(4)]));
+    let closures = "{
+        let rec f = |n: i64, e: fn(x: i64) -> i64| -> i64 select n {
+            0 => e(0),
+            _ => f(n - 1, |x| e(x) + e(1))
+        };
+        f(3, |x| x)
+    }";
+    assert_eq!(built(closures).await?, (238, vec![Value::I64(7)]));
+    Ok(())
+}

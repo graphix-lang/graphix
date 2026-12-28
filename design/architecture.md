@@ -198,10 +198,16 @@ type or by a closure a level, and for the trees of closures they leave. A
 nest the program wrote out ends where its text does, and each of its levels
 enters a function not yet on the stack (the callback written there), so only
 the frames after the last such entry (`ResolvingFrame::first`) count. Every
-frame counts for a call that leads back into a recursion (`CallSite::recurs`,
-below), since each arm of a recursion can write a function of its own too. A
-trait method that calls itself on parts of its receiver has a fan-out of 1
-where the parts are together a smaller type than the whole (`walks_a_type`):
+frame counts for a call that leads back into a definition
+(`CallSite::leads_back`, below) whose own levels are over the cap, since each
+arm of a recursion can write a function of its own too; a nest in the body of
+a recursion that hands down no new function is one level of it, and is built
+whole. A body's fan-out (`body_call_fanout`) is the number of its calls that
+make the tree branch: those of a definition being resolved, and those that lead
+back into one, by a function the call is handed or by one its callee captures.
+So a recursion with a helper per arm is built a few levels deep however many
+arms it has. A trait method that calls itself on parts of its receiver has a
+fan-out of 1 where the parts are together a smaller type than the whole (`walks_a_type`):
 it makes no more instances than the type has parts. One that takes a part
 twice, as in two arms of a select, makes a tree and is counted as one. A
 capped collection call that does not lead back is resolved again where
@@ -210,9 +216,10 @@ fusion wants its loop
 one that leads back into a definition being resolved
 (`Capped::Recursion`) waits for its run-time bind, since a new count
 there would build level after level without end. It leads back
-(`CallSite::recurs`) by a name written in that definition's own body,
-through a function parameter bound to it (a function handed to itself),
-or by a cycle of definitions (two traits' methods); a name written
+(`CallSite::leads_back`) by a name written in that definition's own body,
+through a function parameter bound to it once it was being resolved (a
+function handed to itself, or a helper handed the recursion), whatever name
+a `let` gives the parameter (`fn_forward_resolutions`), or by a cycle of definitions (two traits' methods); a name written
 outside it is one level of a nest, so a nest of a recursive helper, or
 of one that calls a trait method, still fuses. An instantiation
 snapshots its def's `LambdaIds`.

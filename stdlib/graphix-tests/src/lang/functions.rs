@@ -1840,6 +1840,60 @@ run!(
     FuseExpect::Jit
 );
 
+// So is one whose helper was handed to the function that writes it.
+run!(
+    reentry_cap_does_not_stop_a_nest_of_a_handed_helper_native,
+    r#"{
+        let sum_by = |xs: Array<i64>, f: fn(x: i64) -> i64| -> i64
+            array::fold(xs, 0, |acc, x| acc + f(x));
+        let g = |
+            xs: Array<i64>,
+            sb: fn(xs: Array<i64>, f: fn(x: i64) -> i64) -> i64
+        | -> i64 sum_by(xs, |a| sb(xs, |b|
+            sum_by(xs, |c| sb(xs, |d| a + d) + sum_by(xs, |d| b + d)
+                + sum_by(xs, |d| c + d))
+                + sb(xs, |c| a * c) + sum_by(xs, |c| b * c)));
+        #[native] g([1, 2, 3], sum_by)
+    }"#,
+    is(Value::I64(1188));
+    FuseExpect::Jit
+);
+
+// So is one in the body of a recursion that hands down no new function.
+run!(
+    reentry_cap_does_not_stop_a_nest_inside_a_recursion_native,
+    r#"{
+        let rec f = |n: i64, xs: Array<i64>| -> i64 select n {
+            0 => 1,
+            _ => array::fold(xs, 0, |a, x| a + array::fold(xs, 0, |a, y| a
+                + array::fold(xs, 0, |a, z| a
+                    + array::fold(xs, 0, |a, w| a + w * f(n - 1, xs))
+                    + array::fold(xs, 0, |a, w| a + f(n - 1, xs))
+                    + array::fold(xs, 0, |a, w| a + x * f(n - 1, xs)))
+                + array::fold(xs, 0, |a, z| a + y * f(n - 1, xs))
+                + array::fold(xs, 0, |a, z| a + z * f(n - 1, xs))))
+        };
+        #[native] f(1, [1, 2])
+    }"#,
+    is(Value::I64(88));
+    FuseExpect::Jit
+);
+
+// Nor does a helper around a method's call of itself make a tree of the walk.
+run!(
+    reentry_cap_does_not_stop_a_walk_through_a_helper_native,
+    r#"{
+        trait Sz { val sz: fn(self) -> i64 };
+        let add = |a: i64, b: i64| -> i64 a + b;
+        impl Sz for i64 { let sz = |x| x };
+        impl<'a: Sz, 'b: Sz> Sz for ('a, 'b) { let sz = |x| add(Sz::sz(x.0), Sz::sz(x.1)) };
+        let x = 1;
+        #[native] Sz::sz((((((x, 2), 3), 4), 5), ((6, 7), (8, 9))))
+    }"#,
+    is(Value::I64(45));
+    FuseExpect::Jit
+);
+
 // A trait method over the parts of a type ends where the type does.
 run!(
     reentry_cap_does_not_stop_a_walk_of_a_nested_type_native,

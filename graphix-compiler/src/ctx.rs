@@ -308,6 +308,11 @@ impl Resolving {
         std::iter::successors(self.0.as_deref(), |f| f.next.0.as_deref())
     }
 
+    /// The frames down to the last one entered for the first time.
+    fn since_first(&self) -> impl Iterator<Item = &ResolvingFrame> {
+        self.iter().scan(false, |past, f| (!mem::replace(past, f.first)).then_some(f))
+    }
+
     fn push(&mut self, def: LambdaId, source: ExprId, r: ResolvingLambda) {
         let first = !self.iter().any(|f| f.source == source);
         let next = mem::take(self);
@@ -372,12 +377,35 @@ impl Resolving {
 // recursion's own edge could resolve one level and leave the next to its own bind, as the
 // levels past the cap are left; (rev1228-30) is the same cap where each level branches.
 // probe: design/review-2026-12-26/repro/fix27-d-01-reopen-cost.gx (fix27-d-01)
+// 2026-12-28 claude: Measured after (rev1228-30): what is left of rv/cost19.gx
+// (~/ptmp/fix27/scratch/d), 72 G instructions for 2.1 G on 02006be5a, is this: 80
+// thousand static binds for 11 nodes and 8 events, a chain of sixteen levels at each
+// opening. Where a level has two calls that lead back the budget stops it at three or
+// four and the same kind of program takes 4 G.
 /// Maximum number of nested static instantiations of the same `def`
 /// at distinct identities or parameter types before falling back to a lazy dynamic edge.
 const MAX_REENTRY_DEPTH: usize = 16;
 /// Maximum product of call-site fanouts along the active chain from the
 /// second-outermost frame of a source lambda down to the current site.
 const MAX_REENTRY_BUDGET: usize = 8;
+
+/// Whether the instantiations of `source` in `frames`, innermost first, reach
+/// [`MAX_REENTRY_DEPTH`] or [`MAX_REENTRY_BUDGET`].
+fn over_cap<'a>(
+    frames: impl Iterator<Item = &'a ResolvingFrame>,
+    source: ExprId,
+) -> bool {
+    let mut depth = 0;
+    let (mut prod, mut outermost, mut second_outermost) = (1usize, 1, 1);
+    for f in frames {
+        prod = prod.saturating_mul(f.fanout);
+        if f.source == source {
+            depth += 1;
+            second_outermost = mem::replace(&mut outermost, prod);
+        }
+    }
+    depth >= MAX_REENTRY_DEPTH || (depth >= 2 && second_outermost >= MAX_REENTRY_BUDGET)
+}
 
 /// Outcome of looking up `(def, identity, site_ftype)` on the active
 /// instantiation stack.
@@ -408,24 +436,19 @@ impl CompileCtx {
     }
 
     /// The active instantiation of `def` with this identity and parameter types,
-    /// or `DepthCap` once nested instantiations of `source` reach
-    /// [`MAX_REENTRY_DEPTH`] or [`MAX_REENTRY_BUDGET`]. Each level of a written
-    /// nest enters a function of its own, so unless the call `recurs` only the
-    /// frames past the last such entry count.
+    /// or `DepthCap` once the instantiations of `source` are over the cap. Each
+    /// level of a written nest enters a function of its own, so they count only
+    /// past the last such entry, unless the call `leads_back` into a definition
+    /// that is over the cap too.
     pub(crate) fn resolving(
         &self,
         def: LambdaId,
         source: ExprId,
         identity: &FnArgIdentity,
         site_ftype: Option<&FnType>,
-        recurs: impl FnOnce() -> bool,
+        leads_back: impl FnOnce(&dyn Fn(ExprId) -> bool) -> bool,
     ) -> ResolvingMatch {
         let stack = self.resolving_lambdas.lock().clone();
-        let mut depth = 0usize;
-        let mut prod = 1usize;
-        let mut outermost_prod = 1usize;
-        let mut over_since_first = None;
-        let mut over = false;
         for f in stack.iter() {
             if f.def == def
                 && f.r.identity == *identity
@@ -433,18 +456,9 @@ impl CompileCtx {
             {
                 return ResolvingMatch::Same(f.r.clone());
             }
-            prod = prod.saturating_mul(f.fanout);
-            if f.source == source {
-                depth += 1;
-                let second_outermost_prod = mem::replace(&mut outermost_prod, prod);
-                over = depth >= MAX_REENTRY_DEPTH
-                    || (depth >= 2 && second_outermost_prod >= MAX_REENTRY_BUDGET);
-            }
-            if f.first {
-                over_since_first.get_or_insert(over);
-            }
         }
-        if over && (over_since_first == Some(true) || recurs()) {
+        let over = |source| over_cap(stack.iter(), source);
+        if over(source) && (over_cap(stack.since_first(), source) || leads_back(&over)) {
             ResolvingMatch::DepthCap
         } else {
             ResolvingMatch::None
@@ -742,7 +756,8 @@ pub struct CompileCtx {
     /// innermost last: a site its own omitted default's elaboration
     /// reaches stays dynamic.
     pub(crate) defaults_in_check: SmallVec<[(LambdaId, ArcStr); 4]>,
-    /// Per-instance fn-formal BindId → the `LambdaId` forwarded to it:
+    /// Per-instance fn-formal BindId, and each `let` name of one → the
+    /// `LambdaId` forwarded to it:
     /// the persistent record the kernel cache fingerprint reads after
     /// the re-drive's `bind_to_lambda` entry is gone.
     pub fn_forward_resolutions: TrackedMap<BindId, LambdaId>,
@@ -1720,6 +1735,7 @@ impl<'a> ExecCtx<'a> {
     fn forget_function_records(&mut self, id: BindId) {
         self.bind_to_lambda.remove(&id);
         self.builtin_bindings.remove(&id);
+        self.fn_forward_resolutions.remove(&id);
     }
 
     /// `inner` and the val `outer` it implements, which

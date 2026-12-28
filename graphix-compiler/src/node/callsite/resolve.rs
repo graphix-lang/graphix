@@ -41,7 +41,7 @@ use nohash::{IntMap, IntSet};
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
 use std::{
-    cell::{LazyCell, RefCell},
+    cell::RefCell,
     hash::{BuildHasher, Hash, Hasher},
     mem,
     sync::LazyLock,
@@ -214,7 +214,7 @@ fn fn_def_fingerprint(def: &LambdaDef, ctx: &CompileCtx) -> u64 {
     walk.visit(def).0
 }
 
-// CR claude for claude: [perf/high] A recursion whose arms each call a helper of their
+// XCR claude for claude: [perf/high] A recursion whose arms each call a helper of their
 // own takes seconds to minutes to build. A small document editor with four helpers (the
 // probe) takes 8.6 s, against 0.27 s on 02006be5a and 1.2 s on b30e3195f; with helpers
 // added one at a time it is 1.1 s for 2, 4.4 s for 3, 19 s for 4 and about 2 minutes of
@@ -231,6 +231,22 @@ fn fn_def_fingerprint(def: &LambdaDef, ctx: &CompileCtx) -> u64 {
 // closure, takes 23 G instructions under --no-fusion and 46 G fused, where 02006be5a
 // takes 1.4 G; either collection alone takes 2.2 G. probe:
 // design/review-2026-12-26/repro/rev1228-30-two-collections-per-level.gx
+// 2026-12-28 claude: A body's fan-out now counts each call that leads back into a
+// definition being resolved, by a function it is handed, by one its callee captures, or
+// by a let name of either, and the cap applies to a call that leads back only where the
+// definition it leads to is over it, so a nest in the body of a plain recursion stays
+// whole. Instructions, before to after (02006be5a): the editor probe 119 G to 2.2 G
+// (2.8 G); four helpers 110 G to 1.15 G (2.0 G); ten 1.3 G (3.1 G); two-collections 53
+// G to 4.3 G (1.7 G), and with one argument value, so without a level opening again,
+// 1.71 G (1.65 G): the rest is (fix27-d-01).
+// lang::image::a_recursion_with_a_helper_per_arm_builds_few_instances and
+// a_recursion_that_branches_builds_few_instances pin the instances built and fail
+// without the fix, as do the jit runs of
+// lang::functions::reentry_cap_does_not_stop_a_nest_inside_a_recursion_native and
+// .._of_a_handed_helper_native.
+/// How many calls of the body of `apply`, and of the defaults in `args`, make
+/// a recursion's tree branch: each of a definition being resolved, or that
+/// leads back into one.
 fn body_call_fanout<'a>(
     ctx: &CompileCtx,
     apply: &'a dyn Apply,
@@ -243,8 +259,6 @@ fn body_call_fanout<'a>(
         fusion::for_each_node(node, &mut |n| {
             if let NodeView::CallSite(cs) = n.view()
                 && static_builtin(ctx, cs).is_none()
-                && crate::analysis::callee_def(cs, ctx)
-                    .is_none_or(|d| ctx.is_resolving_source(d.source))
             {
                 calls.push(cs);
             }
@@ -259,6 +273,13 @@ fn body_call_fanout<'a>(
         {
             visit(n);
         }
+    }
+    if calls.len() > 1 {
+        calls.retain(|cs| {
+            analysis::callee_def(cs, ctx)
+                .is_none_or(|d| ctx.is_resolving_source(d.source))
+                || cs.leads_back(ctx, |_| true)
+        });
     }
     match calls.len() {
         0 | 1 => 1,
@@ -424,6 +445,12 @@ where
             ensure_sufficient(|| def.captured_ids(&mut |id| self.bind(from, id)))
         }
     }
+}
+
+/// Whether `arg` is a lambda or a name, the arguments an instance binds its
+/// function parameters to.
+fn is_function_named(arg: &Node) -> bool {
+    lambda_literal(arg).is_some() || matches!(arg.view(), NodeView::Ref(_))
 }
 
 /// Whether text in the scope `from` is part of the body of `def`.
@@ -694,9 +721,9 @@ impl CallSite {
         // to the reentry depth cap, falling back to a lazy dynamic edge past
         // the cap.
         let identity = self.fn_arg_identity(ctx);
-        let recurs = LazyCell::new(|| self.recurs(ctx));
         let ftype = self.ftype.as_deref();
-        match ctx.resolving(def.id, def.source, &identity, ftype, || *recurs) {
+        let leads_back = |over: &dyn Fn(ExprId) -> bool| self.leads_back(ctx, over);
+        match ctx.resolving(def.id, def.source, &identity, ftype, leads_back) {
             crate::ResolvingMatch::Same(active) => {
                 let scope = self.scope.clone();
                 self.prepare_bind(ctx, &scope, self.flags, def, KeptImpls::Current)?;
@@ -712,10 +739,11 @@ impl CallSite {
                 return Ok(());
             }
             crate::ResolvingMatch::DepthCap => {
-                self.capped = Some(match def.is_collection() && *recurs {
-                    true => Capped::Recursion,
-                    false => Capped::Nest,
-                });
+                self.capped =
+                    Some(match def.is_collection() && self.leads_back(ctx, |_| true) {
+                        true => Capped::Recursion,
+                        false => Capped::Nest,
+                    });
                 return Ok(());
             }
             crate::ResolvingMatch::None => (),
@@ -966,21 +994,26 @@ impl CallSite {
     /// `resolving_lambdas`), so leaving it unbound until fusion or first
     /// dispatch produces the same static resolution if fusion later needs it.
     fn can_defer_collection(&self, ctx: &CompileCtx) -> bool {
-        !self.reaches(Reach::new(ctx, false, |_, id, def| {
+        let mut reach = Reach::new(ctx, false, |_, id, def| {
             let transient = ctx.fn_param_args.contains_key(&id)
                 || def.is_some_and(|d| {
                     ctx.is_resolving_def(d.id)
                         || *d.recursion.lock() != RecursionKind::NotRecursive
                 });
             if transient { Step::Found } else { Step::Into }
-        }))
+        });
+        reach.node(&self.scope.lexical, &self.fnode);
+        for n in self.args.values().filter_map(|a| a.node.as_ref()) {
+            reach.node(&self.scope.lexical, n)
+        }
+        !reach.found
     }
 
-    /// Whether this call leads back into a definition being resolved, and so
-    /// into itself: by a name written in that definition's own body, through a
-    /// function parameter bound to it, or by a cycle of definitions. Any other
-    /// name is a nest's, and each level of a nest uses one up.
-    fn recurs(&self, ctx: &CompileCtx) -> bool {
+    /// Whether this call leads back into a definition being resolved whose
+    /// source `counts`: by a name written in that definition's own body, by a
+    /// function parameter bound to it once it was being resolved, or by a cycle of
+    /// definitions. Any other name is a nest's, and each level of one uses it up.
+    fn leads_back(&self, ctx: &CompileCtx, counts: impl Fn(ExprId) -> bool) -> bool {
         let resolving = ctx.resolving_defs();
         let mut outside: SmallVec<[&LambdaDef; 4]> = SmallVec::new();
         let mut walked = 0;
@@ -992,51 +1025,47 @@ impl CallSite {
                 {
                     return Step::Past;
                 }
-                if ctx.fn_param_args.contains_key(&id) {
-                    let again = resolving.iter().any(|d| d.id == def.id);
-                    return if again { Step::Found } else { Step::Into };
+                if ctx.fn_forward_resolutions.contains_key(&id) {
+                    if !resolving.iter().any(|d| d.id == def.id) {
+                        return Step::Into;
+                    }
+                    let scope = ctx.env.by_id.get(&id).map(|b| &b.scope);
+                    let holder = resolving
+                        .iter()
+                        .position(|d| scope.is_some_and(|scope| within(scope, d)));
+                    let since = &resolving[holder.unwrap_or(0)..];
+                    if since.iter().any(|d| d.id == def.id) {
+                        return if counts(def.source) { Step::Found } else { Step::Past };
+                    }
                 }
                 if !resolving.iter().any(|d| d.source == def.source) {
                     return Step::Into;
                 }
                 if within(from, def) || in_outer_cycle(ctx, def) {
-                    return Step::Found;
+                    return if counts(def.source) { Step::Found } else { Step::Past };
                 }
                 if !outside.iter().any(|d| d.source == def.source) {
                     outside.push(def)
                 }
                 Step::Past
             });
-            let found = match entered {
-                None => self.reaches(reach),
-                Some(def) => {
-                    reach.def(def);
-                    reach.found
+            match entered {
+                Some(def) => reach.def(def),
+                None => {
+                    reach.node(&self.scope.lexical, &self.fnode);
+                    let args = self.args.values().filter_map(|a| a.node.as_ref());
+                    for f in args.filter(|n| is_function_named(n)) {
+                        reach.node(&self.scope.lexical, f)
+                    }
                 }
-            };
-            if found {
+            }
+            if reach.found {
                 return true;
             }
             let Some(def) = outside.get(walked) else { return false };
             entered = Some(*def);
             walked += 1;
         }
-    }
-
-    /// Whether `reach` finds what it looks for from this call's function or
-    /// arguments.
-    fn reaches<'a, F>(&self, mut reach: Reach<'a, F>) -> bool
-    where
-        F: FnMut(&ModPath, BindId, Option<&'a LambdaDef>) -> Step,
-    {
-        let from = &self.scope.lexical;
-        reach.node(from, &self.fnode);
-        for arg in self.args.values() {
-            if let Some(n) = &arg.node {
-                reach.node(from, n);
-            }
-        }
-        reach.found
     }
 
     /// The `LambdaDef` value of a collection call that

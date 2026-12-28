@@ -396,7 +396,7 @@ impl CallSite {
             // `(def, identity, param types)` is active or past the reentry cap.
             let ftype = Some(instance_ftype.as_ref());
             let already_active = !matches!(
-                ctx.resolving(f.id, f.source, &identity, ftype, || true),
+                ctx.resolving(f.id, f.source, &identity, ftype, |_| true),
                 crate::ResolvingMatch::None
             );
             ctx.push_resolving(
