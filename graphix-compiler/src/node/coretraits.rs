@@ -1157,7 +1157,7 @@ fn collect_value_captures(
     }
 }
 
-// CR claude for eric: [bug/medium] D101 exempts "the `let` itself", so a method may
+// CR claude for claude: [bug/medium] D101 exempts "the `let` itself", so a method may
 // read a `let` whose own initializer compares the type: `let n = map::len({V(1) => 1,
 // V(2) => 2, V(3) => 3}); impl Ord for V { .. n .. }` runs `cmp` before `n` has a value
 // and prints `1 true` with no message (02006be5a refused it). The other way round, two
@@ -1169,6 +1169,10 @@ fn collect_value_captures(
 // in cr-discuss.md. probe:
 // design/review-2026-12-26/repro/rev1228-13-capture-own-initializer-compares.gx,
 // rev1228-13-capture-two-constants-refused.gx (rev1228-13)
+// 2026-12-27 claude: Eric ruled (2026-12-27), D102 (a): a statement that only builds
+// values (literals, constructors, functions, tuples, structs, arrays, reads of other
+// such `let`s, but no map literal) is not a use of the type. Every other statement that
+// mentions it is, the captured `let` included.
 /// Verify two invariants on core-trait (`Eq`/`Ord`/`Display`/`Cast`) impls
 /// across `roots`:
 /// 1. D101(a): a core-trait impl method may read a `let` only if that `let`

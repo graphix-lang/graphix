@@ -2319,7 +2319,7 @@ impl Impl {
         Ok(Self::with(spec, def, fulfils, trait_def, body, Vec::new()))
     }
 
-    // CR claude for eric: [bug/high] This check refuses ordinary generic `Eq` and `Ord`
+    // CR claude for claude: [bug/high] This check refuses ordinary generic `Eq` and `Ord`
     // methods that ran before. `impl<'a: Discernible> Eq for Stack<'a>` whose method
     // has `let rec go = |x: List<'a>, y: List<'a>| -> bool ..` is refused with "a
     // generic function cannot capture `go` .. annotate `go`", though `go` is annotated.
@@ -2342,6 +2342,11 @@ impl Impl {
     // rev1228-08-generic-eq-labelled-default-refused.gx,
     // rev1228-08-generic-ord-calls-cmp-refused.gx,
     // rev1228-08-generic-ord-mixed-instances.gx (rev1228-08)
+    // 2026-12-27 claude: Eric ruled (2026-12-27), D103 (a): `Ord::cmp` and `Eq::eq`
+    // take a union as `<` and `==` do. Make `self_beyond_receiver` answer `None` for
+    // the structural core traits, delete this check and
+    // `LambdaDef::check_body_at_union`, and change the six pins named above.
+    // `Display::fmt` and `Cast` stay as they are.
     /// Verify that every method of a parametric `Eq` or `Ord` impl typechecks
     /// when two distinct instantiations of the abstract type meet at the union
     /// of their parameters (closing runtime `build_site` failures such as
