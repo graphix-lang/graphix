@@ -407,9 +407,10 @@ be union-closed (`Any`, `Ordered`, `Discernible`, `Data`, `NoError`,
 unions — not `Singleton`, `OneNumber`, `Function`, `JsonData`,
 `TomlData`, `PackData`, or any trait, including `Eq`/`Ord`/`Display`).
 Its methods compare the payload with the operators or with `Eq::eq` and
-`Ord::cmp`, and print it with `"[...]"`: `Display::fmt` of a value of the
-type's parameter is refused there, since it does not take every union two
-instantiations can make. That guarantees mixed
+`Ord::cmp`, and print it with `"[...]"`: `Display::fmt` does not take every
+union two instantiations can make, so it needs `Display` in the parameter's
+bound (as in any function), or a bound such as `Number` or `[i64, string]`
+whose types it can always tell apart. That guarantees mixed
 instantiations of `T` (for example under `Any` or a union `[T<i64>,
 T<string>]`) compare through that single implementation rather than
 falling back to structural comparison. `Display` and `Cast` remain free

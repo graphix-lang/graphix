@@ -13,6 +13,7 @@ use anyhow::Result;
 use netidx_value::Typ;
 use poolshark::local::LPooled;
 use smallvec::SmallVec;
+use std::mem;
 use triomphe::Arc;
 
 /// Per-query coinductive memo shared across [`Type::trait_holds`],
@@ -846,7 +847,9 @@ impl Type {
             c = &s.typ;
         }
         match CoreTrait::of_id(tid) {
-            Some(CoreTrait::Display) => Ok(true),
+            Some(CoreTrait::Display) => {
+                Self::unions_dispatch(env, tid, c, false, &mut LPooled::take())
+            }
             Some(kind @ (CoreTrait::Ord | CoreTrait::Eq)) => {
                 let ordered = matches!(kind, CoreTrait::Ord);
                 match c {
@@ -891,6 +894,88 @@ impl Type {
             }
             _ => Self::rigid_bound_implements_in(tid, env, c),
         }
+    }
+
+    /// Whether a call of `tid` (`Display`) takes every union of types within
+    /// the bound `c`: `c` declares it, or no two of those share a form and
+    /// none holds a function. A `part` is one type only; a tuple, struct or
+    /// variant with one part that is not varies as that part does.
+    fn unions_dispatch(
+        env: &Env,
+        tid: TraitId,
+        c: &Self,
+        part: bool,
+        seen: &mut AHashSet<TypeDefId>,
+    ) -> Result<bool> {
+        let parts = |mut varies: bool, seen: &mut AHashSet<TypeDefId>| -> Result<bool> {
+            let mut all = Ok(true);
+            c.for_each_child(&mut |t| {
+                if matches!(all, Ok(true)) {
+                    all = Self::unions_dispatch(env, tid, t, true, seen);
+                    if matches!(all, Ok(false)) && mem::take(&mut varies) {
+                        all = Self::unions_dispatch(env, tid, t, false, seen);
+                    }
+                }
+            });
+            all
+        };
+        ensure_sufficient(|| match c {
+            Self::Bottom => Ok(true),
+            Self::Settled(s) => Self::unions_dispatch(env, tid, &s.typ, part, seen),
+            Self::Primitive(p) => Ok(!p
+                .intersects(Typ::Array | Typ::Map | Typ::Error | Typ::Abstract)
+                && (!part || p.len() == 1)),
+            Self::Ref(tr) => {
+                if let Some(o) = env.trait_of_ref(tr) {
+                    return Ok(!part && env.trait_extends(o, tid));
+                }
+                let Some((def, body)) = c.lookup_ref_probe(env) else {
+                    return Ok(false);
+                };
+                if !seen.insert(def) {
+                    return Ok(false);
+                }
+                let ans = Self::unions_dispatch(env, tid, &body, part, seen);
+                seen.remove(&def);
+                ans
+            }
+            Self::Rigid(r) if !part => {
+                let key = (tid, r.slot_addr());
+                if RIGID_ASKED.with_borrow(|a| a.contains(&key)) {
+                    memo_mark_neg_cycle();
+                    return Ok(false);
+                }
+                let _asking = Asking::push(&RIGID_ASKED, key);
+                for b in r.bounds().iter() {
+                    if Self::unions_dispatch(env, tid, b, false, seen)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Self::Set(_) if !part => {
+                let members = Self::dispatch_members_of(env, tid, c)?;
+                if Self::dispatch_collision(env, &members).is_some()
+                    || Self::dispatch_crossing(env, &members)?.is_some()
+                {
+                    return Ok(false);
+                }
+                for m in members.iter() {
+                    if !Self::unions_dispatch(env, tid, m, false, seen)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            Self::Array(_)
+            | Self::List(_)
+            | Self::Error(_)
+            | Self::Map(_)
+            | Self::ByRef(..)
+            | Self::Abstract { .. } => parts(false, seen),
+            Self::Tuple(_) | Self::Struct(_) | Self::Variant(..) => parts(!part, seen),
+            _ => Ok(false),
+        })
     }
 
     /// Whether visible impl(s) of `tid` cover every non-bottom subtype of
@@ -1275,6 +1360,28 @@ impl Type {
         }
     }
 
+    /// Whether `Display::fmt` takes `t` whatever its declared variables stand
+    /// for. A decided union it does not take is [`Self::bound_refusal`]'s.
+    fn display_holds(tid: TraitId, env: &Env, t: &Self) -> Result<bool> {
+        if !t.has_rigid() {
+            return Ok(true);
+        }
+        let members = Self::dispatch_members_of(env, tid, t)?;
+        if members.len() > 1
+            && (members.iter().any(|m| m.dispatch_holds_fn(env))
+                || Self::dispatch_collision(env, &members).is_some()
+                || Self::dispatch_crossing(env, &members)?.is_some())
+        {
+            return Ok(false);
+        }
+        for m in members.iter() {
+            if matches!(m, Self::Rigid(_)) && !m.bound_implies_trait_in(env, tid)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn trait_holds_in(tid: TraitId, env: &Env, t: &Self, may_fit: bool) -> Result<bool> {
         let mut t = t;
         while let Self::Settled(s) = t {
@@ -1283,7 +1390,8 @@ impl Type {
         let may_fit = may_fit && t.has_free();
         // Eq, Ord and Display have a structural default for every type
         match CoreTrait::of_id(tid) {
-            Some(CoreTrait::Display) => return Ok(true),
+            Some(CoreTrait::Display) if may_fit => return Ok(true),
+            Some(CoreTrait::Display) => return Self::display_holds(tid, env, t),
             Some(CoreTrait::Ord) => return Self::core_cmp_trait_holds(tid, env, t, true),
             Some(CoreTrait::Eq) => return Self::core_cmp_trait_holds(tid, env, t, false),
             _ => (),

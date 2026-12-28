@@ -8647,9 +8647,9 @@ run!(
     FuseExpect::None
 );
 
-// `Display::fmt` tests the members of a union, so a parametric `Eq` or `Ord`
-// method may not print a payload with it where two instances could make a
-// union it cannot tell apart; `"[x]"` prints any.
+// `Display::fmt` does not take every union, so a declared variable is printed
+// by it only where its bound says so, and a parametric `Eq` or `Ord` method,
+// whose head may not say so, writes `"[x]"`.
 run!(
     d100_ord_parametric_printing_the_payload_by_display_fmt_refused,
     r#"{
@@ -8659,7 +8659,7 @@ run!(
         };
         1
     }"#,
-    refused("in place of `Display::fmt(x)` write `\"[x]\"`");
+    refused("write `\"[..]\"`, which prints any value");
     FuseExpect::None
 );
 
@@ -8673,7 +8673,7 @@ run!(
         };
         1
     }"#,
-    refused("in place of `Display::fmt(x)` write `\"[x]\"`");
+    refused("write `\"[..]\"`, which prints any value");
     FuseExpect::None
 );
 
@@ -8687,8 +8687,84 @@ run!(
         };
         1
     }"#,
-    refused("in place of `Display::fmt(x)` write `\"[x]\"`");
+    refused("write `\"[..]\"`, which prints any value");
     FuseExpect::None
+);
+
+run!(
+    d100_eq_parametric_printing_the_payload_in_a_helper_refused,
+    r#"{
+        type P<'a: Ordered> = Abstract<'a>;
+        let show = |x: ['q, null]| Display::fmt(x);
+        impl<'a: Ordered> Eq for P<'a> { let eq = |a, b| show(a.0) == show(b.0) };
+        1
+    }"#,
+    refused("the body needs 'q within Display, which the signature does not declare: write 'q: Display");
+    FuseExpect::None
+);
+
+// The bound reaches a caller of the caller, so the union is refused there.
+run!(
+    display_fmt_of_an_ordered_variable_refused,
+    r#"{
+        let show = 'q: Ordered |x: 'q| Display::fmt(x);
+        let through = |x| show(x);
+        let u: [Array<i64>, Array<string>] = [1];
+        through(u)
+    }"#,
+    refused("write 'q: Ordered + Display");
+    FuseExpect::None
+);
+
+run!(
+    display_fmt_of_two_declared_arrays_refused,
+    r#"{
+        let show = |x: [Array<'p>, Array<'q>]| Display::fmt(x);
+        show([1])
+    }"#,
+    refused("a Display call over");
+    FuseExpect::None
+);
+
+run!(
+    display_fmt_of_a_bound_with_two_varying_parts_refused,
+    r#"{
+        let show = 'q: ([i64, string], [i64, string]) |x: 'q| Display::fmt(x);
+        let through = |x| show(x);
+        let u: [(i64, [i64, string]), ([i64, string], i64)] = (1, 1);
+        through(u)
+    }"#,
+    refused("the body needs 'q within Display, which the signature does not declare");
+    FuseExpect::None
+);
+
+run!(
+    display_fmt_through_a_second_function_refused,
+    r#"{
+        let show = 'q: Ordered + Display |x: ['q, null]| Display::fmt(x);
+        let through = |x| show(x);
+        let u: [Array<i64>, Array<string>] = [1];
+        through(u)
+    }"#,
+    refused("a Display call over [Array<i64>, Array<string>] tests each member");
+    FuseExpect::None
+);
+
+run!(
+    display_fmt_of_a_declared_variable,
+    r#"{
+        type W = Abstract<i64>;
+        let some = 'q: Ordered + Display |x: ['q, null]| Display::fmt(x);
+        let number = 'q: Number |x: ['q, null]| Display::fmt(x);
+        let few = 'q: [W, {x: i64}, (i64, string), Array<i64>] |x: 'q| Display::fmt(x);
+        let tagged = 'q: [`N, `C([i64, string])] |x: 'q| Display::fmt(x);
+        let through = |x| some(x);
+        let tag = |x| tagged(x);
+        let u: [i64, string] = 1;
+        let c: [`C(i64), `C(string)] = `C(1);
+        (through(u), through([1]), number(2.5), few(W(1)), few({x: 1}), few([1]), tag(c))
+    }"#,
+    prints(r#"["1", "[1]", "2.5", "W(1)", "{x: 1}", "[1]", "`C(1)"]"#)
 );
 
 run!(
@@ -8720,7 +8796,7 @@ run!(
         impl<'a> Eq for Box<'a> { let eq = |a, b| Display::fmt(a.0) == Display::fmt(b.0) };
         1
     }"#,
-    refused("add Display to the bound of 'a");
+    refused("the body needs 'a within Display, which the signature does not declare: write 'a: Display, or write `\"[..]\"`, which prints any value");
     FuseExpect::None
 );
 

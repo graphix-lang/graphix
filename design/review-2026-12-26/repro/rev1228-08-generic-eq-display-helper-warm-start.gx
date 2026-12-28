@@ -1,0 +1,12 @@
+// Title: a generic Eq that prints its payload in a helper answers wrong from a warm image
+// Command: graphix rev1228-08-generic-eq-display-helper-warm-start.gx   (twice, a release build, no --no-cache)
+// Expected: a refusal at the check, or true true true at both runs. Observed on 8f7933e94: true true true, then
+// false true true and "core trait Eq site .." on stderr. On 1c39084dd: refused.
+type P<'a: Ordered> = Abstract<'a>;
+let show = |x: ['q, null]| Display::fmt(x);
+impl<'a: Ordered> Eq for P<'a> { let eq = |a, b| str::len(show(a.0)) > 0 && str::len(show(b.0)) > 0 };
+let u: Any = P([1]);
+let v: Any = P(["1"]);
+let w: Any = P([1]);
+println("[u == v] [u == w] [v == v]");
+sys::exit(sys::time::after_idle(duration:50.ms, 0))

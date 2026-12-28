@@ -356,12 +356,14 @@ in head parameters; refusing `Singleton`, `OneNumber`, `Function`,
 contravariant/invariant cross-parameter bounds). A method therefore runs
 over a union wherever two instances meet, and what it may ask of its
 declared parameters holds there too: `Ord::cmp` and `Eq::eq` take a union
-as `<` and `==` do. `Display::fmt` alone does not take every union (it is
-refused as a user's trait is where two members share a runtime form or one
-holds a function), so each method's signature, which carries what its body
-asks of the type, is held to two distinct instances together
-(`Impl::check_display_at_union`), and the refusal says to write `"[x]"`.
-The body is not checked again. Pins `lang::traits::d100_*`.
+as `<` and `==` do, so the body is checked once. `Display::fmt` alone does
+not take every union (it is refused, as a user's trait is, where two members
+share a runtime form or one holds a function), so a declared variable takes
+it only where its bound says so: the bound is `Display`, or admits no such
+union (`Type::unions_dispatch`: `Number` and `[i64, string]` do, `Ordered`
+and `Array<Ordered>` do not). That holds in any body; the head of an `Eq` or
+`Ord` impl may not name `Display`, so its methods write `"[x]"`. Pins
+`lang::traits::d100_*`, `display_fmt_*`.
 
 Because one impl covers every instantiation and its bounds survive
 unioning, two values of `T` at different type arguments (or one holding

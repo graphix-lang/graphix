@@ -166,15 +166,19 @@ refusal names the cause and a `select` to write when only one member holds a
 function. A parameterless abstract wrapper (`type W = Abstract<fn(q: i64) -> i64>`)
 carries its own runtime tag and dispatches fine. `Eq::eq` and `Ord::cmp` are
 the operators and test no member, so they take any union `==` and `<` take; a
-generic `Eq` or `Ord` impl may call them on its payload. There `Display::fmt`
-of a value of the type's parameter is refused, since two instances may meet:
-write `"[x]"`.
+generic `Eq` or `Ord` impl may call them on its payload. `Display::fmt` of a
+declared variable needs `Display` in its bound, `Ordered` not being enough
+(`Number` or `[i64, string]` is); an `Eq` or `Ord` impl may not write that
+bound, so there, and anywhere, write `"[x]"`, which prints any value.
 
 ```graphix,cases
 ok let u: [i64, string] = 1; let v: [i64, string] = "a"; (Ord::cmp(u, v), Eq::eq(u, v))
 ok type Rev<'a: Ordered> = Abstract<'a>; impl<'a: Ordered> Ord for Rev<'a> { let cmp = |a, b| Ord::cmp(b.0, a.0) }; Rev(2) < Rev(1)
-no "in place of `Display::fmt(x)` write" type P<'a: Ordered> = Abstract<'a>; impl<'a: Ordered> Ord for P<'a> { let cmp = |a, b| Ord::cmp(Display::fmt(a.0), Display::fmt(b.0)) }; P(2) < P(1)
+no "which prints any value" type P<'a: Ordered> = Abstract<'a>; impl<'a: Ordered> Ord for P<'a> { let cmp = |a, b| Ord::cmp(Display::fmt(a.0), Display::fmt(b.0)) }; P(2) < P(1)
 ok type P<'a: Ordered> = Abstract<'a>; impl<'a: Ordered> Ord for P<'a> { let cmp = |a, b| Ord::cmp("[a.0]", "[b.0]") }; P(2) < P(1)
+no "write 'a: Ordered + Display" let show = 'a: Ordered |x: 'a| Display::fmt(x); show(1)
+ok let show = 'a: Ordered + Display |x: 'a| Display::fmt(x); show(1)
+ok let show = 'a: Number |x: 'a| Display::fmt(x); show(1)
 ok trait T { val m: fn(self) -> i64 }; impl T for i64 { let m = |s| 1 }; impl T for string { let m = |s| 2 }; let v: [i64, string] = 1; T::m(v)
 no "T does not contain [i64, null, string]" trait T { val m: fn(self) -> i64 }; impl T for i64 { let m = |s| 1 }; impl T for string { let m = |s| 2 }; let v: [i64, string, null] = 1; T::m(v)
 no "T does not contain [i64, string]" trait T { val m: fn<'b: [self, null]>(self, x: 'b) -> 'b }; impl T for i64 { let m = |s, x| x }; impl T for string { let m = |s, x| x }; let v: [i64, string] = 1; T::m(v, null)

@@ -7,8 +7,8 @@ use crate::{
     env::Env,
     stack::ensure_sufficient,
     typ::{
-        FnType, PRINT_FLAGS, PinnedNodeMap, PinnedNodeSet, PrintFlag, RigidRef,
-        SchemeRef, Type, rigid::QuantVar, setops::written_identical,
+        CoreTrait, FnType, PRINT_FLAGS, PinnedNodeMap, PinnedNodeSet, PrintFlag,
+        RigidRef, SchemeRef, Type, rigid::QuantVar, setops::written_identical,
     },
 };
 use ahash::{AHashMap, AHashSet};
@@ -769,6 +769,8 @@ pub(in crate::typ) struct UndeclaredBound {
     var: RigidRef,
     own: SmallVec<[Type; 2]>,
     needs: SmallVec<[Type; 2]>,
+    /// What does the work without the bound, where something does.
+    instead: &'static str,
 }
 
 impl UndeclaredBound {
@@ -782,8 +784,16 @@ impl UndeclaredBound {
             })
             .cloned()
             .collect();
+        let prints = |c: &&Type| {
+            matches!(c, Type::Ref(r)
+                if env.trait_of_ref(r) == Some(CoreTrait::Display.id()))
+        };
+        let instead = match needs.iter().any(prints) {
+            true => ", or write `\"[..]\"`, which prints any value",
+            false => "",
+        };
         let needs = needs.iter().map(|c| (*c).clone()).collect();
-        Self { var: var.clone(), own, needs }
+        Self { var: var.clone(), own, needs, instead }
     }
 }
 
@@ -857,7 +867,7 @@ impl fmt::Display for UndeclaredBound {
                 };
                 write!(f, ": write '{var}: {bound} |{param}: '{var}|")?;
             }
-            return Ok(());
+            return f.write_str(self.instead);
         }
         let shown = match crate::print_standing() {
             true => {
@@ -874,7 +884,7 @@ impl fmt::Display for UndeclaredBound {
         if writable {
             write!(f, ": write '{}: {bound}", ShortName(&shown))?;
         }
-        Ok(())
+        f.write_str(self.instead)
     }
 }
 

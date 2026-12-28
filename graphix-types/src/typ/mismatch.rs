@@ -1287,7 +1287,7 @@ impl Type {
         if compares.is_some() {
             return None;
         }
-        // CR claude for eric: [bug/medium] `Display::fmt(x)` is `"[x]"` (`lower_core_call`),
+        // XCR claude for claude: [bug/medium] `Display::fmt(x)` is `"[x]"` (`lower_core_call`),
         // yet a call of it over a union is refused where two members share a runtime form
         // or one is a function, as a call of a user's trait is, though nothing tests the
         // members. The refusal is missed through a second function: `let g = |x: ['q,
@@ -1303,6 +1303,22 @@ impl Type {
         // prints what `"[x]"` prints. probe:
         // design/review-2026-12-26/repro/fix27-e-01-display-over-a-union-panics.gx,
         // fix27-e-01-display-helper-in-generic-eq.gx (fix27-e-01)
+        // 2026-12-27 claude: Closed in the check, not by a ruling: the refusal was missed
+        // because a declared variable's bound (none beside another member of a union, or
+        // Ordered, Ord, Array<..>) counted as implying Display, so the need left the
+        // function's signature and no caller saw it. It mattered more than the CR says: under
+        // the default image cache a RELEASE build failed the instance too, fell back to
+        // comparing payloads and answered wrong
+        // (rev1228-08-generic-eq-display-helper-warm-start.gx prints false true true on the
+        // second run). Type::display_holds and Type::unions_dispatch now ask for Display in
+        // the bound, as Eq, Ord and a user's trait always did, or for a bound that admits no
+        // union Display::fmt refuses (Number, [i64, string]). Impl::check_display_at_union is
+        // gone. Both probes are refused, and the message names the bound and the
+        // interpolation. Whether Display::fmt should take unions as Eq::eq does stays a wish,
+        // not a bug. Fail without the fix, in lang::traits:
+        // display_fmt_of_an_ordered_variable_refused,
+        // display_fmt_of_two_declared_arrays_refused,
+        // d100_eq_parametric_printing_the_payload_in_a_helper_refused.
         if members.len() > 1
             && let Some(m) = def.self_beyond_receiver(env)
         {

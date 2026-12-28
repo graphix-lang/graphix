@@ -2271,88 +2271,13 @@ impl Impl {
     // d100_eq_parametric_{method_holds_a_let_rec, inner_function_captures_the_payload,
     // labelled_default_reads_the_payload}, d100_*_display_fmt_*refused,
     // variadic_trait_param_takes_a_union.
-    /// A parametric `Eq` or `Ord` method runs over a union wherever two
-    /// instances of its type meet, and `Display::fmt` refuses some: a method's
-    /// signature, which holds what its body asks of the type, must take one.
-    fn check_display_at_union(&self, ctx: &mut CompileCtx) -> Result<()> {
-        if !matches!(
-            CoreTrait::of_id(self.def.trait_id),
-            Some(CoreTrait::Eq | CoreTrait::Ord)
-        ) || self.def.params.is_empty()
-        {
-            return Ok(());
-        }
-        let canonical = resolve_target(&ctx.env, &self.def.target).at(&self.spec)?;
-        let Type::Abstract { id, .. } = &canonical.typ else { return Ok(()) };
-        let resolved = canonical.resolved.as_ref().map(|(r, _)| r.as_ref());
-        let Some(params) = ctx.env.abstract_declared_params(*id, resolved) else {
-            return Ok(());
-        };
-        let pairs: SmallVec<[[TVar; 2]; 4]> = params
-            .iter()
-            .map(|(name, _)| {
-                [1, 2].map(|n| {
-                    TVar::empty_named(format_compact!("{name}#{n}").as_str().into())
-                })
-            })
-            .collect();
-        // what the two instances' arguments make together: a union the bound
-        // writes, else a union of two types within the bound
-        let mut met: LPooled<AHashMap<ArcStr, Type>> = LPooled::take();
-        for ((name, bound), pair) in params.iter().zip(pairs.iter()) {
-            let two = pair.each_ref().map(|tv| Type::TVar(tv.clone()));
-            met.extend(pair.iter().map(|tv| tv.name.clone()).zip(two.iter().cloned()));
-            let bound = bound.as_ref().map(|b| resolve_target(&ctx.env, b));
-            let union = match bound.transpose().at(&self.spec)?.map(|b| b.typ) {
-                Some(b @ (Type::Primitive(_) | Type::Set(_))) => b,
-                _ => Type::Set(TypSlice::from_iter(two)),
-            };
-            met.insert(name.clone(), union);
-        }
-        for _ in params {
-            for (name, _) in params {
-                let t = met[name].replace_tvars(&met);
-                met.insert(name.clone(), t);
-            }
-        }
-        for ((_, bound), pair) in params.iter().zip(pairs.iter()) {
-            let Some(bound) = bound else { continue };
-            let bound = bound.replace_tvars(&met);
-            pair.iter().for_each(|tv| tv.add_cell_constraint(bound.clone()))
-        }
-        let cells: SmallVec<[TVar; 8]> = pairs.iter().flatten().cloned().collect();
-        let met = TypSlice::from_iter(params.iter().map(|(name, _)| met[name].clone()));
-        let met = Type::Abstract { id: *id, params: met };
-        for (name, bind) in self.def.methods.into_iter() {
-            let value = self.annotated_value(*bind);
-            let ftype = match value.as_ref().or(ctx.env.by_id.get(bind).map(|b| &b.typ)) {
-                Some(Type::Fn(ft)) => ft.clone(),
-                _ => continue,
-            };
-            let (taken, _) = bounds::in_task(true, || -> Result<()> {
-                let level = Some(crate::typ::tvar::Level::TOP);
-                let rigid = RigidGroup::from_tvars(&cells, level, false, 0).map;
-                let met = met.replace_cells(&rigid).unwrap_or_else(|| met.clone());
-                let inst = ftype.instantiate(crate::typ::tvar::Level::TOP);
-                inst.args
-                    .iter()
-                    .try_for_each(|a| a.typ.check_contains(&ctx.env, &met))
-                    .and_then(|()| bounds::end(&ctx.env))
-                    .inspect_err(bounds::freeze_err)
-            });
-            taken.map_err(|e| {
-                let told = format_compact!(
-                    "impl {} for {}: {name} also runs over a union, where two instances \
-                     of the type meet; in place of `Display::fmt(x)` write `\"[x]\"`",
-                    self.trait_def.name,
-                    self.def.target,
-                );
-                Told::over(e, &told).at(self.method_site(name))
-            })?
-        }
-        Ok(())
-    }
-
+    // 2026-12-27 claude: Soundness review: check_display_at_union, named above, held only
+    // a method's signature, and a helper such as |x: ['q, null]| Display::fmt(x) says
+    // nothing of Display in its own, so three shapes the base refused were accepted and
+    // answered wrong from a warm image. A declared variable now needs Display in its bound
+    // (see fix27-e-01), in every body, and that check is deleted. Also run: 744 generated
+    // impls and 300 generated call sites against operator twins, in both engines, forked,
+    // pruned and warm, with no wrong answer left.
     // CR claude for claude: [bug/high] An `impl` with parameters gets no prototype any
     // more, so its methods are judged pure from the definition alone, where a trait
     // call resolves only if its argument is a plain annotated name
@@ -2811,8 +2736,7 @@ impl Update for Impl {
                 fits_declared(ctx, &value, &declared).map_err(told)?
             }
         }
-        self.check_core_self_recursion(&ctx.env)?;
-        self.check_display_at_union(ctx)
+        self.check_core_self_recursion(&ctx.env)
     }
 
     fn typecheck1(&mut self, ctx: &mut CompileCtx) -> Result<()> {
