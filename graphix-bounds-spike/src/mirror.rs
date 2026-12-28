@@ -508,7 +508,7 @@ impl Mirror {
         let (operand, out) = (self.typ(s, operand), self.typ(s, out));
         let raised = raised.as_ref().map(|t| self.typ(s, t));
         if self.live() {
-            self.port.hold_strip(operand, out, raised, None);
+            self.port.hold_strip(operand, out, raised, Default::default());
             self.done(s, Ok(()))
         }
     }
