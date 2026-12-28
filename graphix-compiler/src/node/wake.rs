@@ -1078,28 +1078,6 @@ impl TrackedFires {
             carried: carried_bits,
             ..
         } = self;
-        // XCR claude for claude: [bug/medium] A seq step that names `ev` in plain text
-        // reads it once, through its entry snapshot, but `ev` is in the step's
-        // `per_arm` set, so every fire of it while the step is under way counts as seen
-        // and is owed to no later step. In `seq t { let a = slow(ev); let b =
-        // await(ev); (a, b) }` an event that arrives while `slow` works is lost: the
-        // `await` takes the one after it, or the run stalls for good if there is none.
-        // With `let p = ev; let a = slow(p);` the same event is taken. seq_blocks.md
-        // says the step's `ev` does not change while it runs, and that `await` takes
-        // the first fire no earlier step read. A variable read only by the entry
-        // snapshot should not count as seen once the entry sample is taken. probe:
-        // design/review-2026-12-26/repro/x-engine-seq-errors-await-loses-event-named-by-earlier-step.gx
-        // (x-engine-seq-errors-03)
-        // 2026-12-28 claude: Fixed. The let of the tuple a snapshot samples (a step's entry snapshot, a
-        // call's arguments) leaves its reads out of a tracker's walk from the cycle after the sample on
-        // (Bind::sampled), and a seq inside the step, written there or in a function it calls, does so
-        // for the steps its run has passed (SeqMachine::refs); a consumer's inputs that go this way are
-        // neither seen nor spent (TrackedFires::passed). Tests:
-        // lang::seq_await::{an_event_after_a_step_read_its_name_is_the_awaits,
-        // an_event_is_the_awaits_in_the_run_after_a_stopped_one,
-        // an_event_after_a_step_read_its_name_reaches_live} fail without it;
-        // an_event_a_step_reads_live_is_not_the_awaits holds the other side. Left: a seqq in the step
-        // (fix27-c-02), and an event named only by the with steps of a try in a nested seq.
         for id in all.keys.iter() {
             let carry = carry_vars.as_ref().is_some_and(|c| c.contains(id));
             if !(carry || !seen.contains(id)) {
