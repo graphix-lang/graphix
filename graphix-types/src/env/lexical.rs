@@ -806,31 +806,6 @@ impl Env {
                 };
                 return Err(anyhow!(Redeclared(told)));
             }
-            // XCR claude for claude: [bug/medium] A name is declared once per list, but
-            // this refuses an import only beside a `type`: the list's traits are not
-            // registered when its `use`s install, and modules are not looked at. With
-            // `use tr::Show` and a `trait Show` in one list, `Show::show(1)` calls the
-            // import above the trait and the file's own below it, giving ("tr 1", "own
-            // 1") with no warning; with `use bar::foo` and `mod foo` the import does
-            // nothing but warn that it is unused. An interface already refuses the
-            // trait case, since `bind_sig` gives `open_block` its traits' names and
-            // `compile_block_children` gives only its types'. Refuse in both an import
-            // of one of the list's traits' names, and a module imported under one of
-            // its modules' names (a value of that name is fine).
-            // design/module_system.md also still says a declaration after an import
-            // shadows it silently, which holds only for a `let`. probe:
-            // design/review-2026-12-26/repro/t-env-a-import-beside-mod-trait.sh
-            // (t-env-a-05)
-            // 2026-12-28 claude: Env::check_import_beside refuses, once a list has
-            // compiled and every import's target exists, a use under the name of a
-            // trait of the list, or of a module under the name of one of its mods (an
-            // imported value may share it); compile_block_children asks it, which
-            // covers file modules with their spliced interfaces (a dynamic sig cannot
-            // declare a mod, and bind_sig already refused the trait). Fail without it:
-            // lang::modules::{an_import_of_a_trait_its_list_declares_is_refused,
-            // an_import_below_a_trait_of_its_block_is_refused,
-            // an_import_of_a_module_its_list_declares_is_refused,
-            // an_interface_import_of_a_module_its_body_declares_is_refused}.
             let declared = self.declares(scope, key)
                 || self
                     .lexical
