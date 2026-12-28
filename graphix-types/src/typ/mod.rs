@@ -1358,14 +1358,15 @@ impl TypeRef {
         Ok(())
     }
 
-    /// The filled cell's definition, else the name's in its scope now;
-    /// fills nothing.
     /// The canonical [`TypeDefId`] this ref resolves to, without caching.
     pub fn def_key_peek(&self, env: &Env) -> Option<TypeDefId> {
         self.resolve_peek(env).map(|d| d.def_key())
     }
 
-    pub(crate) fn resolve_peek(&self, env: &Env) -> Option<sync::Arc<ResolvedRef>> {
+    /// The filled cell's definition, else the name's in its scope now;
+    /// fills nothing.
+    #[doc(hidden)]
+    pub fn resolve_peek(&self, env: &Env) -> Option<sync::Arc<ResolvedRef>> {
         match self.peek_target(env) {
             Peeked::Def(d) => Some(d),
             Peeked::Trait(_) | Peeked::Dead(_) | Peeked::Unresolved => None,

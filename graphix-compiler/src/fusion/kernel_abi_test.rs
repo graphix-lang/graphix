@@ -89,7 +89,7 @@ fn composite_union_freeze_preserves_shared_cells() {
 
 /// The type `name` in an env holding `defs` at the root, each named
 /// `Name` or `Name<'a, ..>`.
-fn typed(defs: &[(String, String)], name: &str) -> (crate::env::Env, Type) {
+pub(crate) fn typed(defs: &[(String, String)], name: &str) -> (crate::env::Env, Type) {
     use crate::expr::{TypeDefBody, parser::parse_type};
     let mut env = crate::env::Env::default();
     for (name, body) in defs {

@@ -8691,6 +8691,21 @@ run!(
 );
 
 run!(
+    core_trait_capture_below_a_second_use_of_an_alias_refused,
+    r#"{
+        type P = Abstract<i64>;
+        type Two<'a> = {l: 'a, r: ['a, null]};
+        let v: (Two<i64>, Two<P>) = never();
+        let r = v == v;
+        let scale = 10;
+        impl Eq for P { let eq = |x, y| x.0 % scale == y.0 % scale };
+        r
+    }"#,
+    refused("captures `scale`");
+    FuseExpect::None
+);
+
+run!(
     core_trait_capture_above_a_wrapper_of_the_type,
     r#"{
         type P = Abstract<i64>;

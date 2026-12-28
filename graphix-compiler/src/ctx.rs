@@ -2552,6 +2552,16 @@ enum CallerKey {
     Lambda(LambdaId),
 }
 
+// CR claude for claude: [perf/medium] The walk forgets each typedef as it leaves it, as
+// (rev1228-10) did, so a type whose aliases each name the one below twice is walked once
+// per path, and `args_contain_lambda` asks at every nested higher-order call. Under
+// --no-fusion, five events over a 20 deep alias retire 80 G instructions, 20.8 G at 18
+// deep, against 0.9 G on 02006be5a and b30e3195f. Whether a definition holds a function
+// is a fact of its body as written, an argument's a fact of the argument: walk the
+// arguments, and each body once, instead of its expansion. A phantom argument then
+// answers true, which is the safe side. See (rev1228-32), the caller. probe:
+// design/review-2026-12-26/repro/fix27-e-04-nested-hof-argument-type-walk.gx
+// (fix27-e-04)
 /// Whether values of type `t` may hold a function (directly or inside data).
 fn type_may_hold_fn(env: &Env, t: &Type) -> bool {
     struct Seen {

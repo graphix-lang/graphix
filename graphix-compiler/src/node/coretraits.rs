@@ -904,7 +904,7 @@ struct CoreCapture<'a> {
     method: ArcStr,
 }
 
-// CR claude for claude: [perf/medium] The walk forgets each typedef as it leaves it, so
+// XCR claude for claude: [perf/medium] The walk forgets each typedef as it leaves it, so
 // a generic alias that names its part twice doubles it with every level. With one
 // captured `let` and one function over the type, `--check` takes 0.9 s at depth 18 and
 // 15 s at 22, against 0.04 s on 02006be5a. Keep the key: a definition's body holds the
@@ -912,6 +912,15 @@ struct CoreCapture<'a> {
 // `seen_defs.remove` alone makes all of it flat (0.02 s). `is_monomorphic_concrete` has
 // the same pattern. probe:
 // design/review-2026-12-26/repro/rev1228-10-capture-walk-exponential.py (rev1228-10)
+// 2026-12-28 claude: The walk now visits each definition once: a reference's arguments,
+// then the definition's body as written, not its expansion, so an alias that grows its
+// argument is linear too. The probe's shapes cost the same with and without the
+// captured let at every depth (1.37 G instructions at depth 40).
+// is_monomorphic_concrete went with (rev1228-08). Fails without the fix:
+// node::coretraits::test::a_type_mentions_what_its_aliases_do_in_linear_steps (5.2
+// million steps at depth 20). Without the walk of the arguments that test fails, and so
+// does core_trait_capture_below_a_second_use_of_an_alias_refused. The same pattern in
+// type_may_hold_fn is (fix27-e-04).
 fn collect_pending_ids(
     t: &Type,
     pending: &IntSet<AbstractId>,
@@ -945,6 +954,8 @@ fn collect_pending_ids(
             {
                 return;
             }
+            #[cfg(test)]
+            PENDING_STEPS.with(|n| n.set(n.get() + 1));
             match t {
                 Type::Abstract { id, params } => {
                     if pending.contains(id) {
@@ -976,14 +987,12 @@ fn collect_pending_ids(
                     for p in tr.params.iter() {
                         walk(p, pending, env, seen, seen_defs, seen_abs, hits);
                     }
-                    let Some((def_key, expanded)) = t.lookup_ref_probe(env) else {
-                        return;
-                    };
-                    if !seen_defs.insert(def_key) {
-                        return;
+                    // the arguments are walked, so the body is walked as written
+                    if let Some(def) = tr.resolve_peek(env)
+                        && seen_defs.insert(def.def_key())
+                    {
+                        walk(def.typ(), pending, env, seen, seen_defs, seen_abs, hits);
                     }
-                    walk(&expanded, pending, env, seen, seen_defs, seen_abs, hits);
-                    seen_defs.remove(&def_key);
                 }
                 t => {
                     t.for_each_child(&mut |c| {
@@ -997,6 +1006,11 @@ fn collect_pending_ids(
     let mut seen_defs: LPooled<AHashSet<TypeDefId>> = LPooled::take();
     let mut seen_abs: LPooled<IntSet<AbstractId>> = LPooled::take();
     walk(t, pending, env, &mut seen, &mut seen_defs, &mut seen_abs, hits);
+}
+
+#[cfg(test)]
+thread_local! {
+    static PENDING_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn collect_struct_pattern_pending(
@@ -1785,3 +1799,7 @@ pub fn ordered_at(v: &Value, spec: Option<&Expr>) -> bool {
 pub fn ordered(v: &Value) -> bool {
     ordered_at(v, None)
 }
+
+#[cfg(test)]
+#[path = "coretraits_test.rs"]
+mod test;

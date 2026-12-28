@@ -1,0 +1,35 @@
+// Title: a nested higher-order call walks its argument's type once per path, exponential in the aliases
+// Builds: head = 1c39084dd (quick), base = 02006be5a, old = b30e3195f.
+// command: graphix --no-cache --no-fusion fix27-e-04-nested-hof-argument-type-walk.gx
+// expected: 8 in about 0.9 G instructions
+// observed: head 80 G instructions (20.8 G two aliases shallower); base and b30e3195f 0.9 G. Five events.
+// Fused, it is right: the calls are native there.
+type A0<'x> = {x: 'x};
+type A1<'x> = {l: A0<'x>, r: [A0<'x>, null]};
+type A2<'x> = {l: A1<'x>, r: [A1<'x>, null]};
+type A3<'x> = {l: A2<'x>, r: [A2<'x>, null]};
+type A4<'x> = {l: A3<'x>, r: [A3<'x>, null]};
+type A5<'x> = {l: A4<'x>, r: [A4<'x>, null]};
+type A6<'x> = {l: A5<'x>, r: [A5<'x>, null]};
+type A7<'x> = {l: A6<'x>, r: [A6<'x>, null]};
+type A8<'x> = {l: A7<'x>, r: [A7<'x>, null]};
+type A9<'x> = {l: A8<'x>, r: [A8<'x>, null]};
+type A10<'x> = {l: A9<'x>, r: [A9<'x>, null]};
+type A11<'x> = {l: A10<'x>, r: [A10<'x>, null]};
+type A12<'x> = {l: A11<'x>, r: [A11<'x>, null]};
+type A13<'x> = {l: A12<'x>, r: [A12<'x>, null]};
+type A14<'x> = {l: A13<'x>, r: [A13<'x>, null]};
+type A15<'x> = {l: A14<'x>, r: [A14<'x>, null]};
+type A16<'x> = {l: A15<'x>, r: [A15<'x>, null]};
+type A17<'x> = {l: A16<'x>, r: [A16<'x>, null]};
+type A18<'x> = {l: A17<'x>, r: [A17<'x>, null]};
+type A19<'x> = {l: A18<'x>, r: [A18<'x>, null]};
+type T = [A19<i64>, null];
+let table: T = null;
+let panel = |rows: T, body: fn(x: i64) -> i64, x: i64| -> i64 body(x) + select rows { null as _ => 1, _ => 0 };
+let inner = |x: i64| -> i64 panel(table, |y| y + 1, x);
+let bodies = [|x: i64| -> i64 inner(x)];
+let mut n = 0;
+n <- select n { k if k < 5 => k + 1, _ => never() };
+let r = panel(table, bodies[0]$, n);
+select n { 5 => { println("[r]"); sys::exit(n ~ 0) }, _ => never() }

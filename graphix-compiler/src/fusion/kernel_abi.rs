@@ -2008,4 +2008,4 @@ pub(crate) fn kernel_sig_decode(buf: &mut impl Buf) -> Result<Arc<KernelSig>, Pa
 
 #[cfg(test)]
 #[path = "kernel_abi_test.rs"]
-mod test;
+pub(crate) mod test;
