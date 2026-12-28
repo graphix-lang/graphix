@@ -929,6 +929,7 @@ fn collect_pending_ids(
         env: &Env,
         seen: &mut crate::typ::PinnedNodeSet,
         seen_defs: &mut AHashSet<TypeDefId>,
+        seen_abs: &mut IntSet<AbstractId>,
         hits: &mut IntSet<AbstractId>,
     ) {
         crate::stack::ensure_sufficient(|| {
@@ -949,23 +950,30 @@ fn collect_pending_ids(
                         hits.insert(*id);
                     }
                     for p in params.iter() {
-                        walk(p, pending, env, seen, seen_defs, hits);
+                        walk(p, pending, env, seen, seen_defs, seen_abs, hits);
+                    }
+                    if seen_abs.insert(*id)
+                        && let Some(def) = env.abstract_reps.get(id)
+                    {
+                        walk(&def.rep, pending, env, seen, seen_defs, seen_abs, hits);
                     }
                 }
                 Type::TVar(tv) => {
                     if let Some(b) = tv.binding() {
-                        walk(&b, pending, env, seen, seen_defs, hits);
+                        walk(&b, pending, env, seen, seen_defs, seen_abs, hits);
                     }
                 }
-                Type::Settled(s) => walk(&s.typ, pending, env, seen, seen_defs, hits),
+                Type::Settled(s) => {
+                    walk(&s.typ, pending, env, seen, seen_defs, seen_abs, hits)
+                }
                 Type::Fn(ft) => {
                     ft.for_each_type(&mut |part| {
-                        walk(part, pending, env, seen, seen_defs, hits);
+                        walk(part, pending, env, seen, seen_defs, seen_abs, hits);
                     });
                 }
                 Type::Ref(tr) => {
                     for p in tr.params.iter() {
-                        walk(p, pending, env, seen, seen_defs, hits);
+                        walk(p, pending, env, seen, seen_defs, seen_abs, hits);
                     }
                     let Some((def_key, expanded)) = t.lookup_ref_probe(env) else {
                         return;
@@ -973,12 +981,12 @@ fn collect_pending_ids(
                     if !seen_defs.insert(def_key) {
                         return;
                     }
-                    walk(&expanded, pending, env, seen, seen_defs, hits);
+                    walk(&expanded, pending, env, seen, seen_defs, seen_abs, hits);
                     seen_defs.remove(&def_key);
                 }
                 t => {
                     t.for_each_child(&mut |c| {
-                        walk(c, pending, env, seen, seen_defs, hits);
+                        walk(c, pending, env, seen, seen_defs, seen_abs, hits);
                     });
                 }
             }
@@ -986,7 +994,8 @@ fn collect_pending_ids(
     }
     let mut seen = crate::typ::PinnedNodeSet::new();
     let mut seen_defs: LPooled<AHashSet<TypeDefId>> = LPooled::take();
-    walk(t, pending, env, &mut seen, &mut seen_defs, hits);
+    let mut seen_abs: LPooled<IntSet<AbstractId>> = LPooled::take();
+    walk(t, pending, env, &mut seen, &mut seen_defs, &mut seen_abs, hits);
 }
 
 fn collect_struct_pattern_pending(
@@ -1366,29 +1375,6 @@ fn collect_value_captures(
     }
 }
 
-// XCR claude for claude: [bug/medium] D101 exempts "the `let` itself", so a method may
-// read a `let` whose own initializer compares the type: `let n = map::len({V(1) => 1,
-// V(2) => 2, V(3) => 3}); impl Ord for V { .. n .. }` runs `cmp` before `n` has a value
-// and prints `1 true` with no message (02006be5a refused it). The other way round, two
-// constants (`let low = Sev("low"); let high = Sev("high")`) that `Ord` reads are
-// refused whichever stands first. One change settles both: a statement that only builds
-// values (literals, constructors, functions, tuples, arrays and reads of other such
-// `let`s, but no map literal) can run no method, so it should not count as a use of the
-// type, and every other statement should, the captured `let` itself included. See D102
-// in cr-discuss.md. probe:
-// design/review-2026-12-26/repro/rev1228-13-capture-own-initializer-compares.gx,
-// rev1228-13-capture-two-constants-refused.gx (rev1228-13)
-// 2026-12-27 claude: Eric ruled (2026-12-27), D102 (a): a statement that only builds
-// values (literals, constructors, functions, tuples, structs, arrays, reads of other
-// such `let`s, but no map literal) is not a use of the type. Every other statement that
-// mentions it is, the captured `let` included.
-// 2026-12-28 claude: D102 (a) built: only_builds in coretraits.rs says which nodes only
-// put values together, and Uses::walk refuses at the first statement that mentions the
-// type and does more, the captured let's own initializer included. A let that only
-// builds passes on what it mentions to whoever reads its name (f(1) of a function that
-// compares is a use, the let f is not); no call is followed. Fail without it:
-// lang::traits::core_trait_reads_constants_of_the_type, core_trait_capture_below_* and
-// core_trait_capture_whose_initializer_*.
 /// Verify two invariants on core-trait (`Eq`/`Ord`/`Display`/`Cast`) impls
 /// across `roots`:
 /// 1. A core-trait impl method may read a `let` only if that `let` stands
@@ -1545,6 +1531,18 @@ pub(crate) fn check_core_impl_captures(
     // mentions the type as standing at the first mention of its trait or its target.
     // Every build so far has this. probe:
     // design/review-2026-12-26/repro/rev1228-12-capture-late-trait-impl.gx (rev1228-12)
+    // CR claude for claude: [bug/low] A `let` in a select arm counts as standing above
+    // every use below the arm, but its arm may never be taken. `select n { 1 => { let k
+    // = 10; impl Ord for P { .. k .. }; .. }, _ => map::len({P(1) => .., P(2) => ..,
+    // P(3) => ..}) }` over 2 prints 1 where 3 keys are right, both engines, no message:
+    // the impl is global and `k` has no value. An impl in a function body is refused for
+    // that reason ("an implementation is global"), and in a `fresh` block with it.
+    // Refuse one in an arm that reads a `let` of the arm the same way, or count the
+    // arm's `let`s as bound only until the arm ends, which keeps a program that is one
+    // arm (pin core_trait_capture_below_constants_in_an_arm). Every build so far has
+    // this. probe:
+    // design/review-2026-12-26/repro/fix27-e-02-capture-in-an-arm-never-taken.gx
+    // (fix27-e-02)
     let mut uses = Uses {
         ctx,
         lets: &defined_binds,

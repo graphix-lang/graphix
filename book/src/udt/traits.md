@@ -445,15 +445,16 @@ impl Ord for Level {
 "[low < high]"
 ```
 
-A map literal compares its keys, so it is a use, and so is a call or an
-operator. The `let` itself is held to this too: `let n =
-map::len({Level("low") => 1})` cannot be read by `Level`'s `Ord`, which
-would run before `n` has a value. Direct
-self-dispatch inside an `Eq`, `Ord`, or `Display` implementation (`a ==
-b`, `a < b`, `"[w]"`) is also refused at compile time — compare or format
-the payload (`a.0`) instead (structural recursion on pattern-bound
-sub-values in `select` arms stays allowed), and an `Eq::hash` returning
-`self` hashes its payload.
+A map literal compares its keys, so it is a use, and so is a call, an
+operator, or another `trait` or `impl` that mentions the type. A type
+that holds `Level` in its representation counts as `Level` here. The
+`let` itself is held to this too: `let n = map::len({Level("low") =>
+1})` cannot be read by `Level`'s `Ord`, which would run before `n` has
+a value. Direct self-dispatch inside an `Eq`, `Ord`, or `Display`
+implementation (`a == b`, `a < b`, `"[w]"`) is also refused at compile
+time — compare or format the payload (`a.0`) instead (structural
+recursion on pattern-bound sub-values in `select` arms stays allowed),
+and an `Eq::hash` returning `self` hashes its payload.
 
 Because the implementation rides the value, a MAP is keyed by the
 user's `Ord`:

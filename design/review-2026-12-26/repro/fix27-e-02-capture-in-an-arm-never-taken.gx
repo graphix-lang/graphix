@@ -1,0 +1,18 @@
+// Title: a core impl that reads a `let` of a select arm runs while the arm is not taken, before the `let` has a value
+// Command: graphix --no-cache [--no-fusion] fix27-e-02-capture-in-an-arm-never-taken.gx
+// Expected: refused, or "3"
+// Observed on 1c39084dd, 02006be5a, b30e3195f and lane e: "1" (three keys, one entry), both engines, no message
+type P = Abstract<i64>;
+let n = 2;
+let mut hits = 0;
+let r = select n {
+    1 => {
+        let k = 10;
+        impl Ord for P { let cmp = |a, b| Ord::cmp(a.0 % k, b.0 % k) };
+        hits <- n ~ 1;
+        0
+    },
+    _ => map::len({P(1) => 1, P(2) => 2, P(3) => 3})
+};
+println("[r]");
+sys::exit(sys::time::after_idle(duration:50.ms, 0))

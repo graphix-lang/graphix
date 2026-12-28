@@ -8674,6 +8674,35 @@ core_trait_reads_k! {
         refused("whose own initializer uses `P` at line: 1, column: 100 (`f(12)`)"), None;
 }
 
+// Comparing a type whose representation holds `P` runs `P`'s methods.
+run!(
+    core_trait_capture_below_a_wrapper_of_the_type_refused,
+    r#"{
+        type P = Abstract<i64>;
+        type W = Abstract<{p: [P, null]}>;
+        let r = |a: W, b: W| map::len({a => 1, b => 2});
+        let n = r(never(), never());
+        let k = 10;
+        impl Ord for P { let cmp = |a, b| Ord::cmp(a.0 % k, b.0 % k) };
+        n
+    }"#,
+    refused("(`r(never(), never())`); move `let k` above the use");
+    FuseExpect::None
+);
+
+run!(
+    core_trait_capture_above_a_wrapper_of_the_type,
+    r#"{
+        type P = Abstract<i64>;
+        type W = Abstract<{p: [P, null]}>;
+        let w = |x: i64| W({p: P(x)});
+        let k = 10;
+        impl Ord for P { let cmp = |a, b| Ord::cmp(a.0 % k, b.0 % k) };
+        map::len({w(1) => 1, w(11) => 2, w(2) => 3})
+    }"#,
+    is(Value::I64(2))
+);
+
 run!(
     core_trait_capture_below_constants_in_an_arm,
     r#"{
