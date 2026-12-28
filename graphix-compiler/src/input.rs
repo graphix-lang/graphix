@@ -14,7 +14,6 @@ use arcstr::ArcStr;
 use compact_str::format_compact;
 use log::info;
 use poolshark::local::LPooled;
-use smallvec::SmallVec;
 use std::mem;
 use tokio::time::Instant;
 use triomphe::Arc;

@@ -1224,3 +1224,42 @@ run!(
     prints("[i64:1, i64:2]");
     FuseExpect::None
 );
+
+// Two reads in a function whose body asks their type have that type, whatever
+// else the function does with them.
+run!(
+    reads_a_function_asks_the_type_of_are_not_its_callers_to_type,
+    r#"{
+        let snd = |x: 'a, y: 'a| -> 'a y;
+        let fst = |x: 'a, y: 'a| -> 'a x;
+        let ab = |x: ['a, 'b], y: 'a| -> ['a, 'b] x;
+        let id = |x: 'a, y: 'b| -> 'a x;
+        let text = |k| {
+            let v = str::parse("3")$;
+            let w = str::parse("1.5")$;
+            let r1 = id(v, w);
+            let r2 = ab(v, k);
+            let c: string = snd(v, w);
+            (r1, r2, c)
+        };
+        let int = |k| {
+            let v = str::parse("3")$;
+            let w = str::parse("1")$;
+            let r1 = id(v, w);
+            let r2 = ab(v, k);
+            let c: i64 = snd(v, w);
+            (r1, c + 1, r2)
+        };
+        let one = |k, s| {
+            let v = str::parse(s)$;
+            let w = str::parse(s)$;
+            let r = ab(w, k);
+            let c: i64 = fst(v, w);
+            c + 1
+        };
+        (text(1.5), int(1), int(2), one(1, "4"), one("z", "5"))
+    }"#,
+    prints(
+        r#"[["3", "3", "1.5"], [i64:3, i64:2, i64:3], [i64:3, i64:2, i64:3], i64:5, i64:6]"#
+    )
+);

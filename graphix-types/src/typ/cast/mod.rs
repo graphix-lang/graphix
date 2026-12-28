@@ -941,43 +941,6 @@ impl Type {
                         };
                         let mut out: LPooled<Vec<Value>> = LPooled::take();
                         for (k, val) in m.into_iter() {
-                            // XCR claude for claude: [perf/medium] `over_built`
-                            // turns off the memo of union readings (`CastCx::read`,
-                            // and `in_own_class`'s) for the whole subtree beneath
-                            // the pair, so a read there that fails, or that has to
-                            // drop a fraction, is exponential in the data's depth,
-                            // the cost the memo exists to prevent. With `type J =
-                            // [null, bool, i64, Array<J>, Map<string, J>]`,
-                            // `cast<Array<(string, J)>>` of a map read from a 127
-                            // byte JSON document 13 levels deep takes 4.5 s and
-                            // doubles with each level, where `cast<Map<string, J>>`
-                            // of it answers at once. A cast out of an abstract
-                            // value (`cast_out_abstract`) has the same cost. Keep
-                            // each built value alive in the `CastCx` until the cast
-                            // ends, boxed, since the memo keys on the address of
-                            // the `Value` itself, and use the memo beneath it.
-                            // `built` and `over_built` can go once the parsed
-                            // scalar `cast_member` hands to `in_own_class` is held
-                            // the same way. probe:
-                            // design/review-2026-12-26/repro/t-cast-map-to-pairs-exponential.py
-                            // (t-cast-02)
-                            // 2026-12-27 claude: For whoever fixes this: src_head (t-cast-01)
-                            // reads CastCx::built too, to use a fresh IsAHist for a value the
-                            // walk built; once built values are kept alive that branch can go
-                            // with over_built.
-                            // 2026-12-27 claude: Since t-cast-03, in_own_class walks into the
-                            // tuples, structs and variants of unmarked data, so under
-                            // over_built it has no memo there either: a part no member fits
-                            // costs each member's walk again at every union level. Keeping
-                            // built values alive, as this CR asks, fixes both.
-                            // 2026-12-28 claude: Fixed while reviewing t-cast-03, whose walk
-                            // made a map of a recursive variant read as pairs quadratic: every
-                            // value the walk builds is kept to the end of the cast
-                            // (CastCx::keep), so built and over_built are gone and every memo
-                            // works beneath one. The probe's two columns now match at every
-                            // depth. Test
-                            // typ::cast::tests::a_map_read_as_pairs_walks_its_values_once_a_part
-                            // (3.6M walks without it).
                             let pair = cx.keep(rep::tuple([k.clone(), val.clone()]));
                             let c = et
                                 .cast_int(env, cx, pair_src.as_ref(), &pair)

@@ -1279,32 +1279,6 @@ fn locals_and_external(t: &Type, out: &mut Vec<u32>) -> bool {
     ext
 }
 
-// XCR claude for claude: [bug/high] A write through a reference a callback handed
-// back does not reach its target's type. In `let r = opt::map(1, |x| &mut st)$; *r
-// <- ev ~ `Edti` inside a function that returns `st`, the sealed `st` is `Menu |
-// `Edit: at run time a select over it finds no arm ("a coverage hole in the
-// check"), a select over a call's result is accepted without `Edti, and dead_arms
-// refuses the `Edti arm, which is reached. `opt::flat_map` and a local `fn(x:
-// ['a, null], f: fn('a) -> 'b) -> ['b, null]` do the same, 02006be5a does not.
-// `array::find_map` fails on every build. The direct `(|x| &mut st)(1)` is right.
-// The cause was not looked for. probe:
-// design/review-2026-12-26/repro/fix27-g-mut-ref-through-callback.gx
-// (fix27-g-05)
-// 2026-12-28 claude: Values are lost as references are: in `let a = select (ev,
-// `Edti) { (1, b) => b, _ => never() }; let r = opt::map(1, |x| a); select r$ { v
-// => st <- v }` with ev = 1 the base reports no arm at run time on that select,
-// and so with `opt::or(a, a)`; `st <- a` is right.
-// 2026-12-28 claude: Closed by lane b: a union that flows into an open cell is
-// each of its members flowing in (the fix of rev1228-19), which covers opt::map,
-// opt::flat_map and a function written with ['b, null]; the same for the name of a
-// union (open_union in bounds/relate.rs), which covers array::find_map and
-// list::find_map, both declared with Option<'b>. The probe, its variants, the
-// value case of the note above and both engines answer as expected. Fail without
-// it:
-// lang::cr_bounds_fix::{write_through_a_reference_a_callback_handed_back_reaches_its_target,
-// target_of_a_reference_a_callback_handed_back_has_what_is_written_refused}.
-// Nobody has reviewed the part about names.
-
 /// The slots of a graph that nothing outside it gives a value, and the
 /// flows joining them.
 struct ClosedSlots {

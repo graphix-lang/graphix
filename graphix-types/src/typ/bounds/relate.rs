@@ -1913,32 +1913,6 @@ impl SubMode for Solving {
             return Ok(Some(()));
         }
         // What no decided member of `b` takes goes to its single open member as one type.
-        // XCR claude for claude: [bug/medium] A member of the left union that is an open
-        // cell goes whole to the open member of the right one, with whatever it holds.
-        // `array::find` over an `Array<[i64, null]>` returns `[c, null]` with `c`
-        // holding `[i64, null]`, so passing it to `['a, null]` makes `'a` `[i64,
-        // null]`, and `opt::or_default(array::find(xs, p), 0)` is refused where an
-        // `i64` is wanted ("i64 does not contain [i64, null]"). `list::head` over a
-        // nullable list, `opt::map` with an arithmetic callback and a value passed to
-        // `['a, Error<'e>]` fail alike. The same value checks when it is bound with
-        // `let u: [i64, null] = ..`, or when the `find` and the `or_default` are two
-        // REPL inputs. The rule is that each type goes to the written member that takes
-        // it and only the rest to the variable
-        // (`covered_primitive_stays_out_of_the_open_member`). Fix: relate an open cell
-        // among the left members to the whole right union, as a cell passed alone is,
-        // so each value it holds goes to the member that takes it. Check what that does
-        // to inferred signatures, since the cell then keeps the union as a bound, and
-        // pin the `find` program. Probe:
-        // design/review-2026-12-26/repro/t-bounds-relate-union-cell-member.gx.
-        // (t-bounds-relate-02)
-        // 2026-12-28 claude: Closed with fix27-g-05 by the same rule: the probe,
-        // list::head over a nullable list, opt::map with an arithmetic callback and a
-        // value passed to ['a, Error<'e>] are accepted and answer right, bound by a let
-        // or passed at once. Test:
-        // lang::cr_bounds_fix::null_of_a_value_in_a_nullable_result_stays_out_of_the_variable,
-        // refused with open_union taking no names. The rule this text proposes, an open
-        // cell among the left members related to the whole right union, was not built:
-        // judge whether a shape is left, then delete this.
         let named;
         let b = match (a, b) {
             (Type::Set(_), Type::Ref(_)) => match open_union(env, b)? {
