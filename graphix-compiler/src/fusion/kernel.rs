@@ -81,7 +81,7 @@ pub struct FusedKernel {
     self_gen: u64,
     /// The activation blocks live after the last invocation.
     tree_size: u64,
-    /// Monotonic invocation generation carried in slot 0's upper 62 bits so
+    /// Monotonic invocation generation carried in slot 0's upper 61 bits so
     /// cached loops detect skipped arms or aborted runs.
     run_gen: u64,
     /// A slot's kernel shared with its prototype delivers these raises

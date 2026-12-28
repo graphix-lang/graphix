@@ -182,7 +182,7 @@ and its consulted guards), a call, a collection and a `Stateless` builtin carry 
 call site marks its quiet result moved when an argument moved, whatever its `Apply` made of the tag
 (`CallSite::update_call`): `CachedArgs` computes the value again from the slots and tags it with its
 arguments' join, for an `Io` builtin too (`EvalCached::quiet`), a builtin that is its own `Apply` computes
-from its arguments at every update, and a kernel's fast call ORs the bit as an operator does. A bottom made
+from its arguments at every update, and a kernel's fast call joins it as an operator does. A bottom made
 of a moved value carries it too: the bottom `$` or `?` makes of a null or an error that stands
 (`node/error.rs::strip_production`; nothing is raised or reported, since nothing
 fired), and a loop's bottom over a bottom source, which ran no slot to carry it
@@ -192,9 +192,9 @@ actual fire of its argument, never on a quiet or `MOVED` arrival, and drops its 
 just as `ConnectDeref` drops any pending pre-arrival write on `sleep`), an `Io` call does not act and its
 result moved when its trigger argument did. An `any` keeps its value too, except at a wake that finds the
 child the value came from bottom: it stands bottom then, moved (`node::Any::update`). A resident never
-keeps the bit (`Tag::quiet`). A kernel ORs the bit into a disc wherever it ORs `TAINT`
-(`emit::abi::propagate_taint`, the slot accumulators, `emit::body::fold_consumed`) and tests it nowhere;
-it runs, and never rides, when a feeder moved. A guard's tentative binds are retracted and stand nowhere:
+keeps the mark (`Tag::quiet`). A kernel joins it with the rest of a disc's firing bits, by AND
+(`emit::abi::propagate_flags`, the slot accumulators, `emit::body::apply_consumed`;
+`design/dense_delivery.md`); it runs, and never rides, when a feeder moved. A guard's tentative binds are retracted and stand nowhere:
 the store holds them quiet, so no reader outside the guard takes one as a stand that moved, and the guard
 reads them from the event, moved where its scrutinee moved, so it recomputes
 (`PatternNode::bind_tentative`; pin: `lang::wake_outside::a_moved_scrutinee_moves_its_guards_bind`).

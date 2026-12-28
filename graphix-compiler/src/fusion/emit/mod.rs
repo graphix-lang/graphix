@@ -16,7 +16,7 @@
 //! `CTX_WIRE_SLOTS` context words (the cycle context, the state block,
 //! the site block) come first, then the parameters in source order from
 //! [`KernelSig::abi_params`], each a `(disc, payload)` pair: the disc is an `I64` holding the `Value`
-//! discriminant plus the TAINT/STALE bits; a scalar payload keeps its
+//! discriminant plus the tag bits; a scalar payload keeps its
 //! natural CLIF register class between kernels and is widened only at
 //! the wrapper/packer seams. The runtime calls through [`WrappedKernel`].
 

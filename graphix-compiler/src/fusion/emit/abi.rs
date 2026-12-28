@@ -148,7 +148,8 @@ impl ValueVar {
 }
 
 /// One emitted expression: a `(disc, payload)` register pair. `disc`
-/// is the `I64` discriminant and carries the tag bits ([`TAGS`]); `payload` keeps its natural CLIF type. Taint is forced only
+/// is the `I64` discriminant and carries the tag bits ([`TAGS`]);
+/// `payload` keeps its natural CLIF type. Taint is forced only
 /// at the kernel output and at destructuring consumers, so a bottom an
 /// untaken arm never consumes cannot abort the kernel.
 #[derive(Debug, Clone, Copy)]

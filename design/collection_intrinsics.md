@@ -192,7 +192,7 @@ ABI rule: a recursive type freezes to an OPAQUE LEAF (`kernel_abi::freeze_for_ab
 returns the matched, cell-filled outer ref instead of refusing), so a
 List crosses kernel boundaries as a two-word Value. Fold accumulators
 may be Value-shaped too (`FoldAcc::Value`): an owned two-word loop slot
-whose real disc is carried whole with TAINT|STALE riding the tag bits,
+whose real disc is carried whole with its tag bits,
 so nullable max-by and map group-by folds fuse.
 
 A `filter_map` callback returns `` [`Keep('b), null] ``: `null` drops

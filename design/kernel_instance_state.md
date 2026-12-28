@@ -32,7 +32,7 @@ It needs one word of memory that survives across kernel invocations
 and belongs to the kernel instance — never a selection.
 Under strict fusion (`strict_fusion.md`), beside this firing-bookkeeping
 word, a fused collection loop may also hold a semantically transparent
-per-instance result cache (`SiteLeaf::loop_cache()`, keyed on the 62-bit
+per-instance result cache (`SiteLeaf::loop_cache()`, keyed on the 61-bit
 monotonic `run_gen` in slot 0 and invalidated on birth, wake, source or
 capture fires/moves, `taint_mask` changes, skipped arms, aborts, or
 under tail loops) so a standing collection loop runs in O(1) when an

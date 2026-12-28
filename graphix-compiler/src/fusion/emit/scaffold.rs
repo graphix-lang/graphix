@@ -1555,7 +1555,7 @@ where
     let fl = src.open(cx, len, &facts.sites)?;
     // The acc binds before the interrupt poll so the poll's abort cleanup
     // drops an owned acc. Acc leaves carry the acc's loop-carried
-    // TAINT|STALE; unlike an element, the acc can be tainted.
+    // tag; unlike an element, the acc can be tainted.
     let ((bound, acc_leaves), (new_acc, new_src)) = fl.lp.run(
         cx,
         |cx, i| {

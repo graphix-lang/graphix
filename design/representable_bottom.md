@@ -40,9 +40,9 @@ bottom input instead of aborting:
 - A bottom kernel input is staged as a **taint-marked, helper-safe
   placeholder** (`Value::Null`, an empty `ValArray`, an empty `ArcStr`)
   with the `TAINT` bit set in its discriminant word; a standing bottom
-  carries `TAINT|STALE`, a triggering one bare `TAINT`.
+  carries `TAINT|QUIET`, a triggering one bare `TAINT`.
 - Pure ops **propagate taint** into their result disc
-  (`propagate_taint`); helpers mask the tag off before use, so a
+  (`propagate_flags`); helpers mask the tag off before use, so a
   tainted disc never corrupts an operation.
 - The kernel's result is bottom only where the taken output path
   consumes a tainted value (`is_tainted` at the output and at

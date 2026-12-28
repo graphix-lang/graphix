@@ -1809,7 +1809,7 @@ fn emit_null_cond(cx: &mut BodyCx, scrut: SelectScrut, typ: &Type) -> Result<Cli
     }
 }
 
-/// OR `TAINT|STALE` into `disc` when `cond` is false: the pattern did
+/// OR `TAINT|QUIET` into `disc` when `cond` is false: the pattern did
 /// not match, so nothing was delivered to this bind and a guard reading
 /// it bottoms. `None` = the caller already branched on the condition.
 // CR claude for claude: [dead/low] This never does anything: every caller of
