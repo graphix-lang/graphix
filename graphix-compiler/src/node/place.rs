@@ -1408,50 +1408,6 @@ impl Deref {
         }
     }
 
-    // XCR claude for claude: [bug/high] (rev1227-32)'s clock for a `*p` over a lambda's
-    // parameter reads only when the reference fires or the call has an argument that
-    // fired, and at an event neither need happen. `on click { let read = |p: &i64| *p;
-    // read(&rows[sel]) }` answers at the first click and never again while `sel`
-    // stands, and so does `array::map([&rows[sel]], |p| *p)`; `toggle(&mut open[sel])`
-    // flips once and ignores every later click. Where the reference is made inside
-    // another lambda of the block, or by the helper that calls the callback, every
-    // click answers with the first click's value. 02006be5a is right in all of them,
-    // and both engines agree on the wrong answer. Give every clocked deref the block's
-    // pulse `#onh` besides its reference and its call clock, with nothing read before
-    // the first event, as `OnClock::Event` already does. A trial of that is right on
-    // every line of both probes; it also answers at the event over rows that already
-    // stand, which `rev1227_32_on_callback_late_rows_and_arms` pins otherwise. The
-    // second probe is older: in an arm that slept through events, `read(r)` answers 20
-    // at cycle 8 where `*r` written directly gives 10. probe:
-    // design/review-2026-12-26/repro/rev1228-01-on-call-without-fired-arg.gx,
-    // rev1228-01-on-arm-stale.gx (rev1228-01)
-    // 2026-12-27 claude: Fixed. A deref of a lambda's parameter now takes two clocks,
-    // the call's and the pulse #onh of the innermost on block around the call
-    // (OnClock::Both), so it is read at every event whether or not the reference or an
-    // argument fired; a block that makes a call always has its pulse. The trial used
-    // the pulse of the block that defined the lambda, which was wrong one step over: a
-    // call in a nested on answered at the outer event and not at its own, and a call
-    // in a nested seq's step ran again on an event during the run. So a seq's machine
-    // is a scope with no pulse (Scope::with_steps), and an on block's own event is
-    // compiled outside its scope (Scope::outside_on). Tests that fail without it:
-    // lang::on_blocks::on_param_deref_is_read_at_every_event,
-    // on_param_deref_follows_the_block_of_the_call,
-    // on_param_deref_in_an_arm_that_slept_through_events. Changed pin:
-    // rev1227_32_on_callback_late_rows_and_arms, log_a only, which now answers at 25
-    // over the rows that stand, as |_| cell in the same place does. Left to
-    // (rev1228-03): in rev1228-01-on-arm-stale.gx the call still gives 20 at cycle 8,
-    // since the arm was first taken after the event.
-    // 2026-12-27 claude: Reviewed. The two clocks hold: 34 shapes of a deref over 8
-    // references in 20 constructs, and 10 shapes of a write over 7 in 9, give what
-    // the deref written directly gives at every event, in both engines, forked,
-    // pruned and from a warm image. The differences left are not this CR's: a
-    // function value in a seq's step answers a cycle later, as on the base, and a
-    // wake that missed an event is (rev1228-03). Two neighbours were wrong and are
-    // fixed in the commit of this note, pinned by
-    // lang::on_blocks::on_param_deref_rides_a_wake_between_events: a place whose
-    // key moved while an arm slept was read anew at the wake (right on 02006be5a),
-    // and a closure called with no argument counted its wake as a call, so `|| *p
-    // <- *p + 1` wrote at the wake.
     fn update_on_clock(
         &mut self,
         ctx: &mut ExecCtx<'_>,
