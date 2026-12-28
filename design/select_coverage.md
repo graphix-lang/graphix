@@ -54,9 +54,11 @@ A value may reach a select while part of it is still an open cell.
   cannot be routed until the cell is decided: the value waits (`Select::waiting`,
   `looked`) and is routed when the cell is, or at the input's end, where what nothing
   decided is fixed (`select_waiting`).
-- A pattern looks into a member only where its tags and its tests could match
+- A pattern looks into a member only where all it tests could match
   (`of_another_form`): the literal of a `` `L `` arm does not wait on what a `` `K ``
-  member holds, nor a `null` arm on what a reference beside it refers to.
+  member holds, nor a `null` arm on what a reference beside it refers to, nor any part
+  of `{o: null, k: 0}` on a member whose `o` is a reference. A tuple or a tag's payload
+  of another length is the exception: it waits for all of it.
 - A slice pattern looks into its elements, and into the element's type as far as it
   decides whether there can be an element: not through a `&mut` or a function.
 - What a waiting select's arms look into, and nothing they only name, is an input of the
@@ -68,6 +70,8 @@ A value may reach a select while part of it is still an open cell.
 no "will never match" let mut x = never(); let y = select x { null as _ => 0, i64 as i => i }; x <- 1; y
 ok |x, b: bool| select (select b { true => (`K, x), false => (`L, 0) }) { (`K, _) => 1, (`L, 0) => 2, _ => 3 }
 ok let set = |#out = null, v| select out { null as _ => v, w => { *w <- v; v } }; let mut n = 1; let a = set(#out: &mut n, 1); set(#out: &mut n, "s")
+ok let f = |s| select s { {o: null, k: 0} => 0, {o: w, k} => { *w <- "s"; 1 } }; let mut n = 1; f({o: &mut n, k: n})
+no "i64 does not contain string" let f = |s| select s { {o: _, k: 0} => 0, {o: w, k} => { *w <- "s"; 1 } }; let mut n = 1; f({o: &mut n, k: n})
 no "i64 does not contain string" let set = |#out = null, v| select out { null as _ => v, &mut i64 as w => { *w <- v; v } }; let mut n = 1; n <- "s"; set(#out: &mut n, 1)
 ```
 

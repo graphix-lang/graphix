@@ -746,3 +746,52 @@ run!(
     refused("i64 does not contain string");
     FuseExpect::None
 );
+
+// An arm that takes nothing of a member looks into no part of it, whatever
+// keeps the arm out and whatever the parts are written in: the literal beside
+// the reference is not asked of the variable, which takes what is written.
+run!(
+    arms_of_another_kind_look_into_no_part_of_the_product,
+    r#"{
+        type W<'a> = Abstract<'a>;
+        let tuple = |s| select s { (null, 0) => 0, (w, k) => { *w <- "a"; 1 } };
+        let record = |s| select s { {o: null, k: 0} => 0, {o: w, k} => { *w <- "b"; 1 } };
+        let either = |s| select s { (null | true, 0) => 0, (w, k) => { *w <- "c"; 1 } };
+        let slice = |s| select s { ([], 0) => 0, (w, k) => { *w <- "d"; 1 } };
+        let tag = |s| select s { `P(`A, 0) => 0, `P(w, k) => { *w <- "e"; 1 } };
+        let inner = |s| select s { ({a: _}, 0) => 0, (W(_), 0) => 0, (w, k) => { *w <- "f"; 1 } };
+        let mut n = 0;
+        let mut m = 1;
+        let mut p = 2;
+        let mut q = 3;
+        let mut r = 4;
+        let mut u = 5;
+        let t = (
+            tuple((&mut n, n)),
+            record({o: &mut m, k: m}),
+            either((&mut p, p)),
+            slice((&mut q, q)),
+            tag(`P(&mut r, r)),
+            inner((&mut u, u))
+        );
+        let two = |v| array::group(v, |k, _| k == 2);
+        (t, two(n), two(m), two(p), two(q), two(r), two(u))
+    }"#,
+    prints(
+        r#"[[i64:1, i64:1, i64:1, i64:1, i64:1, i64:1], [i64:0, "a"], [i64:1, "b"], [i64:2, "c"], [i64:3, "d"], [i64:4, "e"], [i64:5, "f"]]"#
+    );
+    FuseExpect::None
+);
+
+// An arm that may take the member does ask its literal of the variable, so
+// the variable is fixed before the arm that writes it.
+run!(
+    arm_that_may_take_the_product_looks_into_its_parts_refused,
+    r#"{
+        let f = |s| select s { {o: _, k: 0} => 0, {o: w, k} => { *w <- "a"; 1 } };
+        let mut n = 0;
+        f({o: &mut n, k: n})
+    }"#,
+    refused("i64 does not contain string");
+    FuseExpect::None
+);

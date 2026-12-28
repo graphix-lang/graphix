@@ -467,20 +467,52 @@ fn undecided(t: &Type, out: &mut SmallVec<[TVar; 4]>) {
 }
 
 /// Whether `pat` takes nothing of `t`, whatever the undecided parts of `t`
-/// turn out to be: the tag or the type it tests, there or inside a tuple or
-/// a payload, is of another run-time form.
+/// turn out to be: something it tests, there or inside, is of another
+/// run-time form.
 fn of_another_form(env: &Env, pat: &Pat, t: &Type) -> bool {
+    let part = |p: &Pat, t: &Type| of_another_form(env, p, t);
     let parts = |ps: &[Pat], ts: &[Type]| {
-        ps.len() == ts.len()
-            && ps.iter().zip(ts.iter()).any(|(p, t)| of_another_form(env, p, t))
+        ps.len() == ts.len() && ps.iter().zip(ts.iter()).any(|(p, t)| part(p, t))
     };
     ensure_sufficient(|| match (pat, t) {
-        (Pat::Whole(_, p), _) => of_another_form(env, p, t),
-        (Pat::Variant(_, tag, ps), Type::Variant(u, ts, _)) => tag != u || parts(ps, ts),
-        (Pat::Tuple(_, ps), Type::Tuple(ts)) => parts(ps, ts),
+        (Pat::Any(_), _) => false,
+        (Pat::Whole(_, p), _) => part(p, t),
+        (Pat::Or(ps), _) => ps.iter().all(|p| part(p, t)),
         (Pat::Test(test, _) | Pat::Lit(test, _) | Pat::LitVal(test, _), _) => {
             !test.may_pass_test(env, t)
         }
+        (Pat::Bool(..), _) => !Type::Primitive(Typ::Bool.into()).may_pass_test(env, t),
+        (_, Type::Set(ms)) => ms.iter().all(|m| part(pat, m)),
+        (_, Type::Ref(_)) => t.lookup_ref(env).is_ok_and(|body| part(pat, &body)),
+        (Pat::Variant(_, tag, ps), Type::Variant(u, ts, _)) => tag != u || parts(ps, ts),
+        (Pat::Tuple(_, ps), Type::Tuple(ts)) => parts(ps, ts),
+        (Pat::Struct(_, fs, exhaustive), Type::Struct(ts)) => {
+            (*exhaustive && fs.len() != ts.len())
+                || fs.iter().any(|(n, p)| {
+                    ts.iter().find(|(m, ..)| m == n).is_none_or(|(_, t, _)| part(p, t))
+                })
+        }
+        (Pat::Abs(_, id, p), Type::Abstract { id: have, params }) => {
+            id != have || rep(env, have, params).is_none_or(|body| part(p, &body))
+        }
+        (_, Type::Array(e) | Type::List(e))
+            if let Some((_, list, elems, _)) = pat.elems_parts() =>
+        {
+            list != matches!(t, Type::List(_)) || elems.iter().any(|p| part(p, e))
+        }
+        (
+            _,
+            Type::Tuple(_)
+            | Type::Struct(_)
+            | Type::Variant(..)
+            | Type::Array(_)
+            | Type::List(_)
+            | Type::Map(_)
+            | Type::Error(_)
+            | Type::ByRef(..)
+            | Type::Fn(_)
+            | Type::Abstract { .. },
+        ) => true,
         _ => false,
     })
 }
@@ -501,46 +533,37 @@ pub(super) fn looked(env: &Env, pat: &Pat, t: &Type, out: &mut SmallVec<[TVar; 4
         },
         (_, Type::TVar(_) | Type::App(..)) => undecided(t, out),
         _ if of_another_form(env, pat, t) => (),
-        (Pat::Tuple(_, ps), Type::Tuple(ts)) if ps.len() == ts.len() => {
-            ps.iter().zip(ts.iter()).for_each(|(p, t)| looked(env, p, t, out))
-        }
-        (Pat::Variant(_, tag, ps), Type::Variant(u, ts, _))
-            if tag == u && ps.len() == ts.len() =>
+        (Pat::Test(..), _) => undecided(t, out),
+        (Pat::Tuple(_, ps), Type::Tuple(ts))
+        | (Pat::Variant(_, _, ps), Type::Variant(_, ts, _))
+            if ps.len() == ts.len() =>
         {
             ps.iter().zip(ts.iter()).for_each(|(p, t)| looked(env, p, t, out))
         }
-        (Pat::Struct(_, fs, exhaustive), Type::Struct(ts)) => {
-            if (!exhaustive || fs.len() == ts.len())
-                && fs.iter().all(|(n, _)| ts.iter().any(|(m, ..)| m == n))
-            {
-                for (n, p) in fs.iter() {
-                    if let Some((_, ft, _)) = ts.iter().find(|(m, ..)| m == n) {
-                        looked(env, p, ft, out);
-                    }
+        (Pat::Struct(_, fs, _), Type::Struct(ts)) => {
+            for (n, p) in fs.iter() {
+                if let Some((_, ft, _)) = ts.iter().find(|(m, ..)| m == n) {
+                    looked(env, p, ft, out);
                 }
             }
         }
-        (Pat::Abs(_, id, p), Type::Abstract { id: have, params }) => {
-            if id == have
-                && let Some(body) = rep(env, have, params)
-            {
+        (Pat::Abs(_, _, p), Type::Abstract { id, params }) => {
+            if let Some(body) = rep(env, id, params) {
                 looked(env, p, &body, out);
             }
         }
-        // whether an array can have an element depends on whether its element
-        // type is inhabited, which what a reference refers to does not change
-        (
-            Pat::Elems { elems, .. }
-            | Pat::ElemsPrefix { elems, .. }
-            | Pat::ElemsSuffix { elems, .. },
-            Type::Array(e) | Type::List(e),
-        ) => {
+        (_, Type::Array(e) | Type::List(e))
+            if let Some((_, _, elems, _)) = pat.elems_parts() =>
+        {
+            // whether an array can have an element depends on whether its
+            // element type is inhabited, which what a `&mut` refers to does
+            // not change
             positive_open_cells(env, e, out);
             elems.iter().for_each(|p| looked(env, p, e, out))
         }
-        (Pat::Test(..), _)
-        | (Pat::Tuple(..), Type::Tuple(_))
-        | (Pat::Variant(..), Type::Variant(..)) => undecided(t, out),
+        (Pat::Tuple(..), Type::Tuple(_)) | (Pat::Variant(..), Type::Variant(..)) => {
+            undecided(t, out)
+        }
         _ => (),
     })
 }
