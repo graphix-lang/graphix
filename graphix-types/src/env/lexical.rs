@@ -328,15 +328,26 @@ impl Redeclared {
 /// The refusal of a name read through a level whose list may still
 /// change it ([`Env::unsettled`]).
 #[derive(Debug)]
-pub struct ChangesLater(pub(super) CompactString);
+pub struct ChangesLater {
+    pub(super) told: CompactString,
+    /// The module still to compile whose names are not known yet, where
+    /// that is why.
+    pub module: Option<ModPath>,
+}
 
 impl fmt::Display for ChangesLater {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.told)
     }
 }
 
 impl std::error::Error for ChangesLater {}
+
+impl From<CompactString> for ChangesLater {
+    fn from(told: CompactString) -> Self {
+        Self { told, module: None }
+    }
+}
 
 /// Type names declared in a statement list together with the inputs that
 /// opened it (empty when untracked, e.g. non-block scopes or decoded images).

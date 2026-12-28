@@ -412,6 +412,15 @@ impl<'a> WaitingUses<'a> {
                 // import must wait for a waiting glob too. ListModule::provides
                 // (env/lexical.rs) says what a glob of a module not compiled yet
                 // brings, so use str::len need not wait for one that brings no str.
+                // 2026-12-28 claude: The waiting glob matters with every statement in
+                // its natural order too: in mod a; use a::*; use b::*; use list::len,
+                // where a declares b and b declares list, use b::* waits for a and list
+                // is read past it as the package's (it prints the package's answer, on
+                // every build). In a lambda, { use list::*; use us::*; len(x) } takes
+                // the package's list alone since (rev1228-05), where it was refused as
+                // ambiguous before. ~/ptmp/fix27/scratch/f/rv-xs01/gen.py makes random
+                // lists with an oracle for what each name means; what it still calls
+                // WRONG is this CR.
                 let blocked = use_trait_segments(e, self.at_mod_root).any(|lead| {
                     self.traits
                         .iter()
@@ -630,31 +639,6 @@ fn resolve_use_item(
     if let Some(g) = use_glob(env, scope, item)? {
         return Ok(UseInstall::Glob(g));
     }
-    // XCR claude for claude: [bug/medium] The prefix is resolved before the list's own
-    // modules have compiled, by a lookup that does not refuse a name such a module may
-    // still provide (`Env::use_anchor` goes through `canonical_modpath`, which does not
-    // settle). In `mod ui; use ui::list; use list::len; len([<1, 2>])` the import of
-    // `list` finds nothing yet, so the lookup falls through to the package prelude and
-    // `len` is the package `list`'s: the program prints 2 in place of calling
-    // `ui::list::len`. The same happens through `use ui::*`, and `use list::*` is
-    // refused as ambiguous between the two. Resolve the prefix with the settling
-    // lookup, so that the `use` waits in `WaitingUses` until the `mod` is compiled; the
-    // list's modules must then be recorded as unsettled before `install_uses` runs.
-    // probe: design/review-2026-12-26/repro/x-scoping-use-prefix-takes-package.sh
-    // (x-scoping-01)
-    // 2026-12-28 claude: The list is open (its modules and traits recorded,
-    // install_uses_in) before its uses install, so a prefix a module of the list may
-    // bring is refused by the settling lookup and the use waits in WaitingUses until
-    // the mod has compiled; the names it binds are refused above that. What a glob of a
-    // module brings as a path segment is read off the module's text
-    // (ListModule::provides), so use str::len beside use ui::* still installs at once.
-    // An interface's use through its own module's name took the package too and is
-    // refused with where to write it. Fail without the fix:
-    // lang::modules::{a_use_goes_through_what_a_declared_module_brings,
-    // a_name_of_a_use_that_waits_is_refused_above_the_module,
-    // an_interface_use_through_its_own_module_is_refused,
-    // an_interface_names_a_type_of_its_modules_module_by_path}. A use written above the
-    // glob it goes through is (x-scoping-05).
     let anchor = env.use_anchor(scope, prefix)?;
     let (target, keyword_anchored) = match anchor {
         Some(UseAnchor::Chain(a)) => (modpath(a), true),

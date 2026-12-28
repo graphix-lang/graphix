@@ -807,16 +807,19 @@ that module, and is never read past it: after `mod ui; use ui::*;` or
 declares one, not the package. The list is open (`Env::open_list`) before its
 uses install (`install_uses_in`), so the lookup refuses such a name
 (`ChangesLater`) and the `use` stays in `WaitingUses` until the `mod` has
-compiled; the names it binds are refused above that. What a glob of a
+compiled; the names it binds are refused above that, and so is the `use`
+itself where it is written above the `mod`. What a glob of a
 module can bring as a path segment is known from the module's text
 (`ListModule::provides`: its interface's modules and traits, else its
 body's), so a `use str::len` beside `use ui::*` waits only where `ui`
 declares a `str`. An interface is bound before its implementation's
 modules compile, so its own `use` cannot wait: one that would is refused,
-and goes in the implementation (`drain_sig_uses_in`). Pins:
+and goes in the implementation (`drain_sig_uses_in`); one that a later
+sibling of the module may bring is refused naming the sibling. Pins:
 `lang::modules::{a_use_goes_through_what_a_declared_module_brings,
 a_name_of_a_use_that_waits_is_refused_above_the_module,
-an_interface_use_through_its_own_module_is_refused}`.
+an_interface_use_through_its_own_module_is_refused,
+an_interface_use_through_a_later_sibling_is_refused_by_its_name}`.
 
 Renames key
 the entry under the `as` name; `use m` alone stores a module-kind entry.

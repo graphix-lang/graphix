@@ -7,12 +7,11 @@ use crate::{
     TypSlice, Update,
     env::{
         ChangesLater, Env, Glob, ImplDef, Lexical, ListModule, Map, Redeclared, TraitDef,
-        TypeDef, TypeName, Unsettled, scope_params,
+        TypeDef, TypeName, Unsettled, scope_is_under, scope_params,
     },
     expr::{
         At, BindSig, Doc, Expr, ExprId, ExprKind, ModPath, Origin, ParserContext, Sig,
-        SigItem, SigKind, Told, TypeDefBody, TypeDefExpr, UseItem,
-        declared::method_sig_at,
+        SigItem, SigKind, Told, TypeDefBody, TypeDefExpr, declared::method_sig_at,
     },
     format_with_flags,
     ide::{ModuleRefSite, SigImplLink, TypeSigImplLink},
@@ -53,13 +52,14 @@ impl SigDecls {
     }
 }
 
-/// Refuse an interface's `use` read through what a module of its own may
-/// bring: the interface is bound before its modules compile.
-fn waits_on_own_module(err: anyhow::Error, names: &[UseItem]) -> anyhow::Error {
-    let own = |item: &UseItem| {
-        !matches!(Path::parts(&*item.path.0).next(), Some("super" | "package"))
-    };
-    match names.iter().any(own) {
+/// Refuse the `use` of the interface at `scope` that `err` says a module
+/// still to compile may change: the interface is bound before its own do.
+fn waits_on_module(err: anyhow::Error, scope: &ModPath) -> anyhow::Error {
+    let own = err
+        .downcast_ref::<ChangesLater>()
+        .and_then(|e| e.module.as_ref())
+        .is_some_and(|m| scope_is_under(m, scope));
+    match own {
         false => err,
         true => anyhow!(
             "an interface is read before its own modules, so its `use` cannot go \
@@ -126,7 +126,7 @@ fn drain_open_sig_uses(
                     return Err(err).placed(&si.ori, si.pos);
                 }
                 Err(err) if err.is::<ChangesLater>() => {
-                    return Err(waits_on_own_module(err, names)).placed(&si.ori, si.pos);
+                    return Err(waits_on_module(err, scope)).placed(&si.ori, si.pos);
                 }
                 Err(_) => idx += 1,
             }

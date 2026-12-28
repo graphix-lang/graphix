@@ -285,7 +285,7 @@ impl Env {
             if ns != NameNs::Value
                 && l.traits.iter().any(|(si, k)| *si >= *from && k.as_str() == n)
             {
-                return Err(anyhow!(ChangesLater(format_compact!(
+                return Err(anyhow!(ChangesLater::from(format_compact!(
                     "{n} names the trait a later statement of this {kind} declares: \
                      declare it before its first use",
                     kind = kind()
@@ -296,7 +296,7 @@ impl Env {
                     && (!wu.values_only || ns == NameNs::Value)
                     && wu.lead_trait_stmt.is_none_or(|si| si >= *from)
                 {
-                    return Err(anyhow!(ChangesLater(format_compact!(
+                    return Err(anyhow!(ChangesLater::from(format_compact!(
                         "{n} names what a `use` of this {kind} (`use {}`) imports \
                          from a declaration later in this {kind}: declare it before \
                          the name's first use",
@@ -333,13 +333,17 @@ impl Env {
                     return Ok(LookupHit::Found(t));
                 }
                 if settle && let Some((m, _)) = self.unsettled_module(&e.scope) {
-                    return Err(anyhow!(ChangesLater(format_compact!(
+                    let told = format_compact!(
                         "{n} names what a `use` of this {kind} imports from module \
                          {}, which a later statement declares: declare the module \
                          before the name's first use",
                         written_level(m),
                         kind = kind()
-                    ))));
+                    );
+                    return Err(anyhow!(ChangesLater {
+                        told,
+                        module: Some(ModPath(Path::from(ArcStr::from(m))))
+                    }));
                 }
                 if !self.target_hits_other_ns(
                     origin,
@@ -402,20 +406,24 @@ impl Env {
             }
         }
         if let Some(m) = later_module {
-            return Err(anyhow!(ChangesLater(format_compact!(
+            let told = format_compact!(
                 "{n} may name what a glob `use` of this {kind} imports from module \
                  {}, which a later statement declares: declare the module before \
                  the name's first use",
                 written_level(m),
                 kind = kind()
-            ))));
+            );
+            return Err(anyhow!(ChangesLater {
+                told,
+                module: Some(ModPath(Path::from(ArcStr::from(m))))
+            }));
         }
         if let Some((l, from)) = open_at {
             for wg in l.waiting_globs.iter() {
                 if (!wg.values_only || ns == NameNs::Value)
                     && wg.lead_trait_stmt.is_none_or(|si| si >= *from)
                 {
-                    return Err(anyhow!(ChangesLater(format_compact!(
+                    return Err(anyhow!(ChangesLater::from(format_compact!(
                         "{n} may name what a glob `use` of this {kind} (`use {}`) \
                          imports from a declaration later in this {kind}: declare it \
                          before the name's first use",

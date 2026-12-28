@@ -4184,6 +4184,17 @@ run!(
 );
 
 run!(
+    an_interface_use_through_a_later_sibling_is_refused_by_its_name,
+    refused("imports from module `/test/ui`, which a later statement declares"),
+    "/test.gx" => "mod s; mod ui; let result = s::r",
+    "/test/s.gxi" => "use super::ui::*; use list::T; val r: T",
+    "/test/s.gx" => "let r = 3",
+    "/test/ui.gx" => "mod list",
+    "/test/ui/list.gx" => "type T = i64"
+    ; FuseExpect::None
+);
+
+run!(
     an_interface_names_a_type_of_its_modules_module_by_path,
     is(Value::I64(3)),
     "/test.gx" => "mod s; let result = s::r.opt",
