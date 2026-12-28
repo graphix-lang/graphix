@@ -711,32 +711,6 @@ impl TrackedFires {
         self.aliases_read_at = u64::MAX;
     }
 
-    // XCR claude for claude: [bug/high] An event that one arm of a step's select took in
-    // run 1 is delivered again to another arm in run 2. `seq go { let r = select go % 2
-    // { 1 => live(once(ev)), _ => live(once(ev)) }; (go, r) }`, with `ev` firing 100,
-    // 200, 300 and 400, one in each run, gives (1, 100) (2, 100) (3, 200) (4, 300);
-    // 02006be5a gives (2, 200) (3, 300) (4, 400), and so does the same step without the
-    // select. Each arm and guard has its own `live_pending` set since (rev1227-34), and
-    // this clears `entry_fired` and `entry_spent` for the new run but leaves those, so
-    // the bit of the arm that slept through run 1 is still owed in run 2. At the
-    // rebirth, drop from every set what any other consumer has spent. seq.md's "A fire
-    // the step awake at the time read .. is not a missed one" should then say what
-    // holds between the arms of one select. `rev1227_34_live_level_after_other_arm` has
-    // a single run and a level: it needs a second run and an event. probe:
-    // design/review-2026-12-26/repro/rev1228-25-live-event-redelivered-next-run.gx
-    // (rev1228-25)
-    // 2026-12-28 claude: A select reborn for a new run gives every arm and guard the
-    // fires no consumer has read (TrackedFires::pending, kept for a step's select too),
-    // in place of what each was still owed (TrackedFires::reborn). Two neighbours are
-    // closed with it: a guard was handed a fire again that it had read in the cycle the
-    // select changed arms (since dc199ed45), and an unread bit of a select that slept
-    // delivered the newer event another arm or step had taken since (02006be5a did that
-    // too). A guard now also spends what it reads through a callee or a reference.
-    // seq.md and seq_blocks.md say what holds between the arms.
-    // lang::seq::{an_event_a_selects_arm_took_is_not_the_next_runs,
-    // a_guard_sees_a_fire_once_as_the_arm_changes,
-    // an_event_taken_as_a_select_slept_is_not_its_next_runs} fail in all four modes
-    // without it.
     /// The select is reborn for a new run of its step: every consumer is
     /// owed the run's entry, and the `live` fires no consumer has read,
     /// nor another arm or step around the select since.
