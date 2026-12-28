@@ -144,6 +144,11 @@ snapshot is.
 | A seq written in a body | the machine is as built; its trigger is an expression of the body. A missing or constant trigger fires only in a birth, so such a seq never runs in a body entered later |
 | The machine's own state (`pc`, a `seqq`'s first credit) | made at the machine's first update, wherever that is |
 
+The lowering marks the lets that are the machine's own state (`expr::seq::MACHINE_STATE`); only those are
+born with the machine and catch up at a wake. A constant the program wrote is a constant wherever the
+lowering binds it (`on 7`'s event, `seqq 7`'s request, `seqq let k = 7`; pin:
+`lang::seqq::a_later_arm_births_only_the_machines_state`).
+
 A select's image carries `CFlag::SeqStep` and `CFlag::RunEvent`, so a cached start runs a step's select as
 a cold start does.
 

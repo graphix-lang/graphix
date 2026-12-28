@@ -2,8 +2,8 @@ use super::{
     CAPTURE, Parts, apply_core, block, boolean, captured, connect, is_function, let_bind,
     let_mut_bind, let_pat,
     machine::{Queue, desugar_plain},
-    mentions_name, never, place_root, reads_name, r#ref, ref_key, refuse_in_seq,
-    refuse_rec,
+    machine_state, mentions_name, never, place_root, reads_name, r#ref, ref_key,
+    refuse_in_seq, refuse_rec,
     rewrite::{
         Names, Redirect, Resolve, Rewrite, fn_position_args, imported_reads, rewrite,
         rewrite_stmts, walk_scoped_stmts,
@@ -180,7 +180,7 @@ pub(super) fn desugar_queued(seq: &Parts, env: &Env, scope: &ModPath) -> Result<
     let mut prelude: LPooled<Vec<Expr>> = LPooled::take();
     prelude.extend([
         let_mut_bind(pos, &clock, None, never(pos)),
-        let_bind(pos, &activation, None, boolean(pos, true)),
+        machine_state(let_bind(pos, &activation, None, boolean(pos, true))),
         let_bind(
             pos,
             &request,

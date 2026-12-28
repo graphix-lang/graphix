@@ -429,6 +429,15 @@ fn trigger_aliases(seq: &Parts, env: &Env, scope: &ModPath) -> SmallVec<[ArcStr;
 /// each import counts as read; no source can spell it.
 pub const SEQ_READS: ArcStr = literal!("#seq-reads");
 
+/// The attribute the lowering puts on a `let` of the machine's own state (its
+/// `pc`, its cells, a `seqq`'s first credit), which is made at the machine's
+/// first update and catches up at a wake; no source can spell it.
+pub const MACHINE_STATE: ArcStr = literal!("#seq-state");
+
+fn machine_state(e: Expr) -> Expr {
+    with_internal_attr(e, MACHINE_STATE)
+}
+
 /// Attach an internal compiler attribute to `e`, preserving any existing
 /// decorations.
 fn with_internal_attr(e: Expr, name: ArcStr) -> Expr {
@@ -914,7 +923,8 @@ fn let_bind(pos: SourcePosition, name: &str, typ: Option<Type>, value: Expr) -> 
 }
 
 fn let_mut_bind(pos: SourcePosition, name: &str, typ: Option<Type>, value: Expr) -> Expr {
-    let_pat(pos, BindKind::Mut, StructurePattern::Bind(Name::from(name)), typ, value)
+    let pat = StructurePattern::Bind(Name::from(name));
+    machine_state(let_pat(pos, BindKind::Mut, pat, typ, value))
 }
 
 fn let_pat(

@@ -547,3 +547,52 @@ async fn a_write_a_run_left_does_not_fire_in_the_next(mode: Mode) -> Result<()> 
 }
 
 modes!(a_write_a_run_left_does_not_fire_in_the_next);
+
+// The arm, the second slot and the call are entered at clk 2: the machine's
+// state is made there, and no constant the program wrote fires. The first
+// slot is born with the program (`f`). The flush at clk 9 drops the run of
+// request 1 and the queued request 2; the abort drops `seq`'s run.
+async fn a_later_arm_births_only_the_machines_state(mode: Mode) -> Result<()> {
+    let code = r#"{
+        let mut clk = 0;
+        clk <- select clk { n if n < 30 => n + 1, _ => never() };
+        let t = select clk { 0 | 1 => 0, _ => 1 };
+        let xs = select clk { 0 | 1 => [1], _ => [1, 2] };
+        let req = select clk { 6 => 1, 7 => 2, 16 => 3, _ => never() };
+        let cancel = select clk { 9 => true, _ => never() };
+        let mut a = 0; let mut b = 0; let mut c = 0; let mut d = 0; let mut e = 0;
+        let mut f = 0; let mut g = 0; let mut queued = 0; let mut ran = 0;
+        select t { 1 => { on 7 { a <- a + 1 }; 0 }, _ => 0 };
+        select t { 1 => { seqq 7 { b <- b + 1 }; 0 }, _ => 0 };
+        select t { 1 => { seqq { c <- c + 1 }; 0 }, _ => 0 };
+        select t { 1 => { seqq let k = 7 { d <- d + k }; 0 }, _ => 0 };
+        select t { 1 => { seq let k: i64 = 7 { e <- e + k }; 0 }, _ => 0 };
+        array::map(xs, |x| { seqq 7 { f <- f + 1 }; x });
+        let h = |x: i64| { on 7 { g <- g + 1 }; x };
+        select t { 1 => h(0), _ => 0 };
+        select t {
+            1 => {
+                seqq req; flush(cancel) {
+                    until live(clk) > 14;
+                    queued <- queued * 10 + req
+                };
+                0
+            },
+            _ => 0
+        };
+        select t {
+            1 => {
+                seq req; abort(cancel) { until live(clk) > 14; ran <- ran * 10 + req };
+                0
+            },
+            _ => 0
+        };
+        select clk { 30 => (a, b, c, d, e, f, g, queued, ran), _ => never() }
+    }"#;
+    let (values, _) = run_delta(code, mode).await?;
+    let expected = [0, 0, 0, 0, 0, 1, 0, 3, 3].map(Value::I64);
+    assert_eq!(values, [Value::Array(ValArray::from(expected))]);
+    Ok(())
+}
+
+modes!(a_later_arm_births_only_the_machines_state);

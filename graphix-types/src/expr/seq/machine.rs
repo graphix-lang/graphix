@@ -3,8 +3,8 @@ use super::{
     RUN_EVENT, STATEMENT_VALUE, STEP_VALUE, TRIGGER, apply_core, apply_filter, block,
     boolean, captured, connect, connect_path, declaration_refused, decorated,
     direct_lambda, entry_fire, entry_snapshot, guard, idle_of, integer, is_declaration,
-    is_function, lambda_sampling, let_bind, let_mut_bind, let_pat, never, note_lowered,
-    pat_lit, reads_name, r#ref, ref_key, refuse_in_seq, refuse_rec,
+    is_function, lambda_sampling, let_bind, let_mut_bind, let_pat, machine_state, never,
+    note_lowered, pat_lit, reads_name, r#ref, ref_key, refuse_in_seq, refuse_rec,
     rewrite::{
         EntryBase, Issue, LocalScope, Names, Redirect, Resolve, Rewrite, fn_names,
         imported_reads, issue_expr, redirect, rewrite, rewrite_target, rewrite_with,
@@ -185,13 +185,13 @@ fn trigger_snapshot(
                 visible.insert(n.name.clone(), Redirect::Cell(c));
             });
             if !single && b.typ.is_some() && has_names {
-                decls.push(let_pat(
+                decls.push(machine_state(let_pat(
                     vpos,
                     BindKind::Mut,
                     rename_pattern(&b.pattern, &cell),
                     b.typ.clone(),
                     never(vpos),
-                ));
+                )));
             }
             writes.push(block(pos, body.drain(..)));
             Ok(match &b.typ {
@@ -938,12 +938,12 @@ impl<'a> Machine<'a> {
         }
         let e_cell =
             written_cell(&format_compact!("{CAUGHT}{}", spec.id.inner()), &t.bind.name);
-        self.decls.push(let_bind(
+        self.decls.push(machine_state(let_bind(
             t.bind.pos_or(pos),
             &e_cell,
             t.constraint.clone(),
             never(pos),
-        ));
+        )));
         // a try whose value only writes variables has each body write them,
         // typed as they are
         let direct = !sink.is_empty()

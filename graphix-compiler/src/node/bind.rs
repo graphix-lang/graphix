@@ -371,6 +371,9 @@ pub struct Bind {
     pub(crate) around: Option<super::Lets>,
     /// What the name holds, where the check is by bounds.
     held: Held,
+    /// Whether this is a seq machine's own state
+    /// ([`expr::seq::MACHINE_STATE`]).
+    machine_state: bool,
     /// Set by `Trait`/`Impl` when this binding took its declared method
     /// signature (`signature_of`), so its annotation variables stay rigid while
     /// checking the method value against it.
@@ -498,6 +501,7 @@ impl Bind {
             reraised: SmallVec::new(),
             around: None,
             held: Held::Value,
+            machine_state: false,
             rigid_annotation: false,
         })
     }
@@ -532,15 +536,6 @@ impl Bind {
         if !self.reraised.is_empty() {
             self.around.iter().for_each(super::Lets::mark)
         }
-    }
-
-    /// Whether the binding is a lowering's (a seq machine's state).
-    fn binds_lowered(&self, ctx: &ExecCtx<'_>) -> bool {
-        let mut lowered = false;
-        self.pattern.ids(&mut |id| {
-            lowered |= ctx.env.by_id.get(&id).is_some_and(|b| crate::is_lowered(&b.name))
-        });
-        lowered
     }
 
     pub(crate) fn holds_reraised(&self) -> bool {
@@ -745,9 +740,14 @@ impl Bind {
         {
             ctx.builtin_bindings.insert(id, info);
         }
+        let machine_state = spec
+            .dec
+            .as_ref()
+            .is_some_and(|d| d.attrs.iter().any(|a| a.name == expr::seq::MACHINE_STATE));
         let mut bind = Self::with(spec, typ, pattern, node);
         if let Some(b) = bind.downcast_mut::<Self>() {
             b.held = held;
+            b.machine_state = machine_state;
         }
         Ok(bind)
     }
@@ -1097,7 +1097,12 @@ impl Bind {
         let typ = Type::decode(buf)?;
         let pattern = StructPatternNode::decode(buf)?;
         let node = decode_node(ctx, buf)?;
-        Ok(Self::with(spec, typ, pattern, node))
+        let machine_state = bool::decode(buf)?;
+        let mut bind = Self::with(spec, typ, pattern, node);
+        if let Some(b) = bind.downcast_mut::<Self>() {
+            b.machine_state = machine_state;
+        }
+        Ok(bind)
     }
 }
 
@@ -1115,19 +1120,20 @@ impl Update for Bind {
         self.spec.encode(buf)?;
         self.typ.encode(buf)?;
         self.pattern.encode(buf)?;
-        self.node.image_encode(buf)
+        self.node.image_encode(buf)?;
+        self.machine_state.encode(buf)
     }
 
     fn update(&mut self, ctx: &mut ExecCtx<'_>) -> &TagValue {
         let woke = self.slept.take();
-        // a body catches nothing up: only a seq machine's own names (its
-        // `pc`, reset while its arm slept) are re-raised, as built
-        if woke && !ctx.event.reborn() && self.binds_lowered(ctx) {
+        // a body catches nothing up: only a seq machine's own state (its
+        // `pc`, reset while its arm slept) is re-raised
+        if woke && !ctx.event.reborn() && self.machine_state {
             self.reraise_writes_while_asleep(ctx);
         }
-        // a seq machine's own state (its `pc`, a `seqq`'s first credit)
-        // is born with the machine, in whatever body it is first run
-        // CR claude for claude: [bug/medium] This births more than a machine's own
+        // a seq machine's own state is born with the machine, in whatever
+        // body it is first run
+        // XCR claude for claude: [bug/medium] This births more than a machine's own
         // state. Any lowered name bound to a constant passes, and the lowering also
         // gives `#` names to the program's own constant event: `#onk` for `on 7`,
         // `#seqqrequest` for `seqq 7` and for a `seqq { .. }` with no trigger (bound to
@@ -1142,10 +1148,16 @@ impl Update for Bind {
         // four forms in an arm entered later. probe:
         // design/review-2026-12-26/repro/x-sleep-wake-constant-on-seqq-runs-at-entry.gx
         // (x-sleep-wake-02)
-        let machine_birth = (!self.ever_published || ctx.event.reborn())
+        // 2026-12-28 claude: The lowering marks the machine's own lets
+        // (expr::seq::MACHINE_STATE: its let mut cells, a try's caught cell, a seqq's
+        // first credit); Bind keeps the mark (imaged) and births and wake re-raise read
+        // it, not the '#'. on 7, seqq 7, seqq {}, seqq let k = 7 and also seq let k:
+        // i64 = 7 no longer run in an arm, slot or callee entered later. Fails without
+        // the fix: lang::seqq::a_later_arm_births_only_the_machines_state
+        let machine_birth = self.machine_state
+            && (!self.ever_published || ctx.event.reborn())
             && !ctx.event.born()
-            && matches!(self.node.view(), NodeView::Constant(_))
-            && self.binds_lowered(ctx);
+            && matches!(self.node.view(), NodeView::Constant(_));
         let view = ctx.event.view;
         if machine_birth {
             ctx.event.view = view.join(crate::View::Step)
