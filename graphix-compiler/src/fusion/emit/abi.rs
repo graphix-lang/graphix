@@ -208,31 +208,6 @@ pub(super) fn scalar_disc(b: &mut FunctionBuilder, prim: PrimType) -> ClifValue 
     b.ins().iconst(types::I64, prim_to_value_disc(prim))
 }
 
-// XCR claude for claude: [perf/high] Native loops cost 1.5 to 2.1 times what they did on
-// 02006be5a. A tail loop of 3 million steps goes from 21.3G to 39.5G instructions and
-// from 1.02 s to 2.15 s of CPU, a tail call in a fold from 0.50 to 0.86 s, an i64 fold
-// from 0.41 to 0.66 s, an f64 one from 0.28 to 0.45 s; `map` and plain recursion are
-// unchanged. Every operator now encodes, joins and decodes the caught-up bit, and the
-// tail loop's kernel grew from 137 to 215 instructions, all of it tag arithmetic. Store
-// the bit as "not genuine", set whenever STALE is: the join of the two planes is then a
-// single AND with nothing to encode or decode, about what it cost before, and
-// `Tag::join` gets simpler too. `twin_mode_fuses_nested_pure_shapes` saw the kernels
-// grow, and 664aae6d8 raised its depth from 25 to 30 so that it passes; put it back.
-// probe: design/review-2026-12-26/repro/rev1228-28-fused-loop-cost.gx,
-// rev1228-28-native-arith-cost.gx (rev1228-28)
-// 2026-12-27 claude: The four firings of a tag are now a chain in which each has the
-// bits of the one before it and one more (genuine, caught up, moved, stale), so a join
-// of two tags is one OR (TAINT) and one AND (the three firing bits), in Tag::join and
-// in propagate_flags; MOVED went the same way, stored inverted. Instructions: the fused
-// loop 39.6G to 21.1G (02006be5a 21.4G), native arith 49.3G to 27.3G (31.8G).
-// Correction to the text above: twin_mode_fuses_nested_pure_shapes failed at depth 25
-// on its array case, whose kernel had become smaller a level, not larger (5895 bytes at
-// 5, 11772 at 25, against 7269 and 15779 on 02006be5a), so its fixed prologue
-// outweighed the growth. The context word's flags are no longer shifted down and up,
-// the prologue is shorter, and the test passes at 25 again. abi_test's
-// an_operand_costs_a_join_one_or_and_one_and fails with an encode put back,
-// a_kernel_joins_tags_as_the_node_walk_does with a wrong join, tval_test's
-// join_is_the_strongest_firing pins the node-walk's.
 /// Join the tags of `operands` into `base`, whose firing bits are clear,
 /// as [`Tag::join`] does.
 pub(super) fn propagate_flags(
