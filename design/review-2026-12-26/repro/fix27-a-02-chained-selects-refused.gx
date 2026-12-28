@@ -1,0 +1,11 @@
+// Calls of two selecting helpers, chained: the check refuses a program that is right.
+// check: graphix --no-cache --check fix27-a-02-chained-selects-refused.gx
+// expected: accepted, prints ((((1, 1), 1), ((1, 1), 1)), ((1, 1), 1))
+// observed: refused, "type mismatch _ does not contain (((i64, i64), i64), ((i64, i64), i64))",
+//   on eaf5f7108, 02006be5a and lane a of the round of 2026-12-27; b30e3195f: "type inference cycle". Without `id` it checks.
+let id = |x| select x { `N => x, w => w };
+let h = |x, y| select (x, y) { (null, a) => id(a), w => w };
+let g0 = |x| h(h(x, x), x);
+let g1 = |x| { let t = g0(x); h(h(t, t), t) };
+println("[g1(1)]");
+sys::exit(sys::time::after_idle(duration:100.ms, 0))

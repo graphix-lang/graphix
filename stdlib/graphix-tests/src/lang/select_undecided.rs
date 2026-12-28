@@ -4136,6 +4136,88 @@ run!(
     FuseExpect::None
 );
 
+run!(
+    select_of_two_parameters_called_twice,
+    r#"{
+    let f = |a, b| select (a, b) { (0, y) => y, (x, y) => x + y };
+    let g = |a, b| (f(a, b), f(a, b));
+    let h = |a, b| { let q = f(a, b); f(a, b) };
+    let i = |a, b| f(a, b) * f(a, b);
+    let j = |a, b| select f(a, b) > 3 { true => f(a, b), false => 0 };
+    (g(2, 5), h(0, 5), i(2, 5), j(2, 5))
+}"#,
+    prints("[[i64:7, i64:7], i64:5, i64:49, i64:7]");
+    FuseExpect::Jit
+);
+
+run!(
+    select_of_two_parameters_called_twice_refused,
+    r#"{
+    let f = |a, b| select (a, b) { (0, y) => y, (x, y) => x + y };
+    let g = |a, b| { let q = f(a, b); f(a, b) };
+    let n: string = g(2, 5);
+    n
+}"#,
+    refused("type mismatch string does not contain i64");
+    FuseExpect::None
+);
+
+// Two calls of one helper that share a value are two selects where the later
+// one takes the earlier one's result besides.
+run!(
+    calls_that_take_one_value_and_another,
+    r#"{
+    let f0 = |x| select x { [] => [x, x], [a] => (a, 2), null as _ => x, w => w };
+    let three = |x| f0(f0(f0(x)));
+    let g0 = |x| select x { [] => x, null as _ => x, w => `B(w, w) };
+    let two = |x| g0(g0(x));
+    (three([1, 1]), three([[1]]), two("s"))
+}"#,
+    prints(
+        r#"[[i64:1, i64:1], [[i64:1], i64:2], ["B", ["B", "s", "s"], ["B", "s", "s"]]]"#
+    );
+    FuseExpect::Jit
+);
+
+run!(
+    calls_that_take_one_value_and_another_through_a_helper,
+    r#"{
+    let f0 = |x| select x { [] => x, w => [w, w] };
+    let f1 = |x, y| f0(f0({f: y}));
+    let f4 = |x| {f: f1(x, x)};
+    f4(null).f
+}"#,
+    prints(
+        r#"[[[["f", null]], [["f", null]]], [[["f", null]], [["f", null]]]]"#
+    );
+    FuseExpect::Jit
+);
+
+run!(
+    calls_that_take_one_value_and_another_refused,
+    r#"{
+    let f0 = |x| select x { [] => x, w => [w, w] };
+    let f1 = |x, y| f0(f0({f: y}));
+    let f4 = |x| {f: f1(x, x)};
+    let r: {f: [Array<null>, {f: null}]} = f4(null);
+    r
+}"#,
+    refused("type mismatch null does not contain { f: null }");
+    FuseExpect::None
+);
+
+run!(
+    calls_that_take_one_value_and_another_are_no_cycle,
+    r#"{
+    let f0 = |x, y| select x { a1@ null => a1, [a3] => y, w5 => x };
+    let f1 = |x| select x { `N => x, a13@ `A(_) => [a13], null => x, w17 => f0(x, x) };
+    let f2 = |x| f1(f1(f1(x)));
+    (f2("s"), f2(`N), f2(`A(1)))
+}"#,
+    prints(r#"["s", "N", [["A", i64:1]]]"#);
+    FuseExpect::Jit
+);
+
 // A value of the definition's own that a select waits on, built from the
 // parameter, is checked at each call, whatever becomes of the select's result.
 run!(

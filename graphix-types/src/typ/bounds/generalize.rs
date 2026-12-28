@@ -4185,9 +4185,40 @@ impl Solving {
                     }
                     Some(nvl)
                 };
-                let same_nvl = |a: &[Type], b: &[Type]| -> bool {
+                let same_types = |a: &[Type], b: &[Type]| -> bool {
                     a.len() == b.len()
                         && a.iter().all(|x| b.iter().any(|y| strictly_identical(x, y)))
+                };
+                // Two selects are one only where all that either takes is the
+                // same: a value one of them takes alone never reaches what the
+                // other binds.
+                let mut taken: LPooled<AHashMap<usize, SmallVec<[Type; 1]>>> =
+                    LPooled::take();
+                let mut take = |of: &Arc<Template>, t: &Type| {
+                    let ts = taken.entry(Arc::as_ptr(of) as usize).or_default();
+                    if !ts.iter().any(|x| strictly_identical(x, t)) {
+                        ts.push(t.clone())
+                    }
+                };
+                for v in own_cells.iter().filter(|v| !v.is_bound()) {
+                    let (v_uses, v_left) = known(v, |k| (k.uses.clone(), k.left.clone()));
+                    for (u, _, _) in v_uses.iter() {
+                        if let Use::Routed(_, of) = u {
+                            take(of, &Type::TVar(v.clone()))
+                        }
+                    }
+                    for l in v_left.iter() {
+                        if let Left::Waiting(of, w) = l {
+                            take(of, w)
+                        }
+                    }
+                }
+                let take_same = |a: &Arc<Template>, b: &Arc<Template>| -> bool {
+                    let of = |t: &Arc<Template>| taken.get(&(Arc::as_ptr(t) as usize));
+                    match (of(a), of(b)) {
+                        (Some(a), Some(b)) => same_types(a, b),
+                        _ => false,
+                    }
                 };
                 // CR claude for claude: [perf/medium] (rev1227-25) is fixed for the
                 // shapes it names, and for others layered helpers are now far slower
@@ -4237,7 +4268,7 @@ impl Solving {
                     else {
                         return None;
                     };
-                    if !same_nvl(&na, &nb) {
+                    if !same_types(&na, &nb) {
                         return None;
                     }
                     let can_ab = !hard_pinned.contains(&ba)
@@ -4318,7 +4349,7 @@ impl Solving {
                         Some(planned)
                     };
 
-                // CR claude for claude: [bug/critical] Calling an unannotated helper
+                // XCR claude for claude: [bug/critical] Calling an unannotated helper
                 // twice with the same arguments gives it no answer. `let f = |a, b|
                 // select (a, b) { (0, y) => y, (x, y) => x + y }; let g = |a, b| (f(a,
                 // b), f(a, b)); g(2, 5)` prints nothing, "no arm matches .. a coverage
@@ -4360,6 +4391,28 @@ impl Solving {
                 // NEWREFUSE-GOOD: bring that count to the arms that are dead.
                 // Pass 5a: duplicate `!met` uses (`Field`, `Index`, `Element`,
                 // dead-instance `Routed`) and `Left::Waiting` on the same cell.
+                // 2026-12-28 claude: What was left was in pass 5, in the step for
+                // Left::Waiting: it made two selects one where they wait on one common
+                // value, though one of them takes another value besides. In f0(f0(x)),
+                // where an arm of f0 gives x, both take x and the outer one alone takes
+                // what the inner one gives, so as one the inner one's bindings got its
+                // own result ('type inference cycle', '_ does not contain'). Two selects
+                // are now one only where all that either takes is the same (take_same).
+                // The step for Use::Routed has the same condition; I found no program
+                // that needs it there. I found no loss in the other passes: 8,900 random
+                // programs of repeated and nested calls get the same verdict and type
+                // with contract_passthrough as without (cp-diff.py, cp-calls.py), and
+                // 3,900 print the computed value and are refused at three wrong types a
+                // call (cp-wrong.py), all in ~/ptmp/fix27/scratch/a; cp-switch.py there
+                // adds a switch for each pass. What still differs is arms dead by a
+                // demand on the parameter, 51 of 5,473 calls in the mix with arithmetic,
+                // all 'will never match': I read eleven, all dead, and for four of them
+                // called with such a value, which is refused with the function off too.
+                // Fail without take_same:
+                // lang::select_undecided::calls_that_take_one_value_and_another and its
+                // _through_a_helper, _refused and _are_no_cycle.
+                // select_of_two_parameters_called_twice and its _refused pin the two
+                // programs of this text, which 7ea2353bf fixed.
                 for (vi, v) in own_cells.iter().enumerate() {
                     if !active[vi] {
                         continue;
@@ -4454,7 +4507,9 @@ impl Solving {
                                     if d0 || d1 {
                                         let mut pairs: SmallVec<[(TVar, TVar); 4]> =
                                             SmallVec::new();
-                                        if match_templates(t0, t1, &mut pairs) {
+                                        if take_same(t0, t1)
+                                            && match_templates(t0, t1, &mut pairs)
+                                        {
                                             if d1
                                                 && let Some(planned) = plan_implicit_pairs(
                                                     &pairs,
@@ -4534,7 +4589,8 @@ impl Solving {
                                 {
                                     let mut pairs: SmallVec<[(TVar, TVar); 4]> =
                                         SmallVec::new();
-                                    if match_templates(t0, t1, &mut pairs)
+                                    if take_same(t0, t1)
+                                        && match_templates(t0, t1, &mut pairs)
                                         && let Some(planned) = plan_implicit_pairs(
                                             &pairs,
                                             false,
@@ -4686,7 +4742,7 @@ impl Solving {
                             SmallVec::new();
                         for &idx in bucket.iter() {
                             if let Some(g) = grouped.iter_mut().find(|g| {
-                                same_nvl(&non_var_lowers[g[0]], &non_var_lowers[idx])
+                                same_types(&non_var_lowers[g[0]], &non_var_lowers[idx])
                             }) {
                                 g.push(idx);
                             } else {
@@ -5231,6 +5287,18 @@ impl Solving {
         }
     }
 
+    // CR claude for claude: [bug/low] The check refuses a right program that chains
+    // calls of two selecting helpers: `let id = |x| select x { `N => x, w => w };
+    // let h = |x, y| select (x, y) { (null, a) => id(a), w => w }; let g0 = |x|
+    // h(h(x, x), x); let g1 = |x| { let t = g0(x); h(h(t, t), t) }; g1(1)` reads
+    // "type mismatch _ does not contain (((i64, i64), i64), ((i64, i64), i64))".
+    // The program it was reduced from is refused with `contract_passthrough` off
+    // too, and eaf5f7108 and 02006be5a refuse this one. By the message a cell was
+    // fixed at `_` though a value reaches it. The cause was not looked for: this is
+    // where a chain of waiting selects is followed. About 1 of 800 random programs
+    // of such chains (~/ptmp/fix27/scratch/a/cp-wrong.py). probe:
+    // design/review-2026-12-26/repro/fix27-a-02-chained-selects-refused.gx
+    // (fix27-a-02)
     /// Where a select waits on a value the scheme's variables decide, what
     /// it binds is each instance's too: a value passes through a select as
     /// it does through a bound. True if one was found.
