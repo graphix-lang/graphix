@@ -260,7 +260,7 @@ fn compile_inner(
                 continue;
             }
             if attr.name == crate::expr::seq::ON_DEREF
-                || attr.name == crate::expr::seq::ON_EVENT_DEREF
+                || attr.name == crate::expr::seq::ON_ARM_DEREF
                 || attr.name == crate::expr::seq::MACHINE_STATE
             {
                 continue;

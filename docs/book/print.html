@@ -974,7 +974,16 @@ the value's own kind first, whatever another kind's member would keep, so
 is the <code>f32</code> 0.1 and <code>cast&lt;[i64, string]&gt;(3.5)</code> the integer 3, whatever
 other members stand beside them (<code>cast&lt;[i64, string, `A]&gt;(3.5)</code> is 3
 too: a union reads by the members of every union and type name in it).
-Text tries
+What netidx carries does
+not say whether an array was a tuple, a struct or a variant, so a union
+reads it as a member it could have been written by, parts included,
+before one it would have to convert for: <code>("A", "007")</code> published and
+read back under <code>[`A(i64), (string, string)]</code> is the pair of strings,
+not <code>`A(7)</code>. For the same reason a struct member that would fill a
+field the data leaves out with null comes after every member the data is
+written as, though still before the arrays: <code>[["b", 1]]</code> under <code>[{b: i64}, {a: [i64, null], b: i64}]</code> is <code>{b: 1}</code>. An empty array is no
+struct's data, so <code>[]</code> under <code>[{a: [i64, null]}, Array&lt;i64&gt;]</code> is the
+array, and <code>{a: null}</code> only where no member holds it, as under <code>[{a: [i64, null]}, null]</code>. Text tries
 the members of the kind it parses as next: <code>cast&lt;[duration, decimal]&gt;("3.0")</code>
 is the decimal 3.0, as <code>cast&lt;[duration, decimal]&gt;(3.0)</code> is. Among the
 members of one kind, one that holds the value exactly comes first, then one
@@ -1574,6 +1583,9 @@ y == "hello"
 <p>You can mix type annotations with pattern matches</p>
 <pre><code class="language-graphix">let (x, y): (i64, string) = (3, "hello")
 </code></pre>
+<p>The annotation is each name's type, exactly as it is for a single name: <code>x</code>
+above is an <code>i64</code>, so a <code>let mut</code> written this way takes no other type into
+<code>x</code>.</p>
 <h2 id="mutable-bindings"><a class="header" href="#mutable-bindings">Mutable Bindings</a></h2>
 <p>Bindings are immutable by default. To update a binding later with
 <a href="core/./connect.html">connect</a> (<code>&lt;-</code>) or take a writable reference to it (<code>&amp;mut</code>),
@@ -1912,6 +1924,9 @@ never an outer type of that name. A module is the exception: a name
 imported from a module declared further down is not read by a cast, a
 type test or a destructuring <code>let</code> until the <code>mod</code>, so put <code>mod</code>
 statements at the top.</p>
+<p>The path of a <code>use</code> is read the same way: its first name may be one that
+another <code>use</code> of the list brings, before it or after it. <code>use fs::Mode; use sys::*;</code> imports <code>sys::fs::Mode</code>. Two <code>use</code>s that each bring the first
+name of the other's path are refused.</p>
 <h2 id="shadowing-and-collisions"><a class="header" href="#shadowing-and-collisions">Shadowing and collisions</a></h2>
 <p>Within one scope, names resolve in precedence order: an explicit
 declaration beats an import, an import beats a glob, a glob beats the
@@ -1931,9 +1946,11 @@ let list = {
 </code></pre>
 <p>The error cases:</p>
 <ul>
-<li>a type and an import of the same name in the same scope: error,
-whichever is written first. A <code>let</code> is different: it rebinds from
-where it stands, an imported name as any other</li>
+<li>a type or a trait and an import of the same name in the same scope:
+error, whichever is written first. So is a <code>mod</code> and an import of a
+module under its name; an import of a value may share a module's name.
+A <code>let</code> is different: it rebinds from where it stands, an imported name
+as any other</li>
 <li>two explicit imports of the same name: error. Rename one, or, where
 both import the same item, remove the second. A module's
 implementation reads what its interface imports, and may not import it
@@ -2232,7 +2249,9 @@ arms can never run and is refused — <code>[init.., y]</code> after <code>[x, t
 is dead (both match every non-empty array), and a <code>_</code> behind a
 complete ladder like the one above is dead exactly as it would be
 behind a full variant set. Order exact-length arms above the rest
-arm that subsumes them.</p>
+arm that subsumes them. An arm that one earlier unguarded arm takes
+whole is refused even where the scrutinee's type is not known, as over
+an unannotated parameter.</p>
 <p>A slice inside a tuple, struct or variant counts the same way, at
 its own position, when its arm tests nothing else: <code>([], _)</code> and
 <code>([x, ..], _)</code> cover <code>(Array&lt;i64&gt;, i64)</code>, and <code>([x, y, ..], _)</code> after
@@ -2832,12 +2851,16 @@ Connect destinations remain the original variables. An external variable
 the block writes, directly or through a function it calls, also remains
 live when read, so queued <code>count &lt;- count + 1</code> operations can accumulate
 rather than overwrite one another with an old count. Taking <code>&amp;state</code>
-refers to the original state. A write through a reference does not make
-anything live: the reference's target stays what it was captured as. So a
-body that writes through a reference and reads the target by name,
-<code>*r &lt;- a + 1</code> with <code>r = &amp;mut a</code>, reads <code>a</code> from each request's snapshot,
-and queued requests overwrite one another. Read through the reference
-too: <code>*r &lt;- *r + 1</code> reads the target live and accumulates.</p>
+refers to the original state. A variable the block lends by <code>&amp;mut</code> in its
+own text (<code>set(&amp;mut b, 5)</code>, <code>let p = &amp;mut b</code>) counts as written: it and
+what is derived from it are read live.</p>
+<p>Otherwise a write through a reference does not make anything live: the
+reference's target stays what it was captured as. So a body that writes
+through a reference made outside it and reads the target by name,
+<code>*r &lt;- a + 1</code> with <code>let r = &amp;mut a</code> above the block, reads <code>a</code> from each
+request's snapshot, and queued requests overwrite one another. Read through
+the reference too: <code>*r &lt;- *r + 1</code> reads the target live and accumulates.
+The same holds for a <code>&amp;mut</code> taken inside a function the block calls.</p>
 <p>Keep persistent effects such as subscriptions and <code>tui::suspend</code> outside
 the block; steps can update their inputs and wait for their responses.</p>
 <h2 id="waiting-for-the-next-event"><a class="header" href="#waiting-for-the-next-event">Waiting for the next event</a></h2>
@@ -2859,14 +2882,46 @@ that no earlier step of the run has read:</p>
 <ul>
 <li>an event that arrived while an earlier step was still working is taken
 as soon as the <code>await</code> is reached, so a reply that comes back quickly
-is not lost;</li>
+is not lost. A step reads a variable it names once, as it starts, so in
+<code>let a = slow(e); let b = await(e);</code> an event that arrives while <code>slow</code>
+works is still unread, and <code>b</code> is that event;</li>
 <li>an event from before the run started, such as a greeting line, or from
 between two runs, is not this run's, and the <code>await</code> waits past it;</li>
+<li>a value made of constants alone, such as an argument's default, is new
+in each call of the function that makes it, so an <code>await</code> of it in
+that function finishes at once;</li>
 <li>each event finishes one <code>await</code>, so two in a row read two events.</li>
 </ul>
 <p><code>e</code> holds one event at a time. If two arrive before the seq reads, the
 first is gone; where every event matters, make the stream the trigger of
 a <code>seqq</code>, which queues them.</p>
+<p>A value computed from an event is as old as the event, so with <code>let v = json::read(reply)$</code> you can <code>await(v)</code> as you would <code>reply</code>. A write is
+different. It is an event of its own, a cycle after the value it writes
+was made, and nothing says how old that value was. So await the stream,
+not a variable the stream is written to:</p>
+<pre><code class="language-graphix">let mut request = 0;
+let mut wire = 0;
+wire &lt;- request;
+let reply = wire * 10;
+
+let ask = |n: i64| {
+    let answer = reply;
+    seq n { request &lt;- n; let r = await(answer); r }
+};
+
+let ask_copy = |n: i64| {
+    let mut answer = never();
+    answer &lt;- reply;
+    seq n { request &lt;- n; let r = await(answer); r }
+};
+</code></pre>
+<p><code>ask</code> answers with the reply to its own request. When it is called from
+a step, the reply to the request before still stands, and the <code>await</code>
+waits past it. <code>ask_copy</code> answers with that old reply: <code>answer &lt;- reply</code>
+writes it when the call starts, and the write is new. What a built-in
+gives in a later cycle than the one its input fired in is an event of its
+own too: each element of <code>array::iter</code>, <code>list::iter</code> and <code>range</code>, a value
+let out of a <code>queue</code>, the answer of an async call, a timer's tick.</p>
 <p><code>await</code> is a step of its own: write <code>let r = await(e);</code> and use <code>r</code>
 after, or a bare <code>await(e);</code> to wait and discard. A step written
 <code>let r = live(e)</code> does not wait, it reads what <code>e</code> holds, and the check
@@ -3037,6 +3092,12 @@ outside is taken as it stands when the event fires. A latch that is
 still empty releases nothing: what reads it does not happen, and it is
 not made up later when the value arrives. The rest of the block is not
 held back.</p>
+<p>A read through a reference, <code>*r</code>, is made when it runs. In the block's own
+statements that is the event. In a <code>select</code> arm it is also when the arm
+wakes, and in a lambda it is also each call, so a callback over rows that
+arrive after the event reads the target as it is by then. For the target
+as it was at the event, write <code>let v = *r</code> at the top of the block and
+use <code>v</code>.</p>
 <p><strong>A constant acts once an event.</strong> <code>menu_sel &lt;- 0</code> writes at every key,
 <code>`Stop</code> is answered at every key, and every argument of a call is the
 event's, a constant among them. So a function whose work follows one of
@@ -4731,9 +4792,9 @@ are visible bare (<code>show(s)</code> above), as are the items of the declaring
 module.</p>
 <p>A trait can require something of every body of a method by writing
 <code>#[pure]</code> or <code>#[sync]</code> above its <code>val</code>. Each implementation's body, and
-the default, then carries that assertion, and a body that breaks it
-fails the build even when no call reaches the method. A dynamic module with
-an invalid implementation fails to load. A function parameter's effects remain
+the default, then carries that assertion, and a body that breaks it is
+refused by the check even when no call reaches the method. A dynamic module
+with an invalid implementation fails to load. A function parameter's effects remain
 the caller's to supply, as for an assertion on an ordinary function definition:</p>
 <pre><code class="language-graphix">trait Score {
     #[pure]
@@ -4749,6 +4810,13 @@ handler, nothing async, and no callee that does any of these. <code>dbg</code> i
 pure function may run more often than the program reads its result,
 so the lines it prints say how often it ran, not how often it was
 needed. <code>#[sync]</code> holds a body to the same cycle only.</p>
+<p>The check must be able to tell what a body calls. A function held in a
+structure (the value the method is called on included) or returned by a call
+counts as one that may do anything, so call functions by name, or pass them as
+arguments. A labeled argument's default counts only where a call leaves the
+label out. A trait's method called on a
+type variable (<code>Show::show(x)</code> where <code>x: 'a</code>) may be any implementation's, so
+that trait must require <code>#[pure]</code> of the method too.</p>
 <p>Trait declarations are legal in <code>.gx</code> files and in <code>.gxi</code> interface
 files; an interface's declaration applies to the implementation file
 automatically, like a <code>type</code>, and must not be repeated there.</p>
@@ -4770,7 +4838,15 @@ against the trait's signature with <code>self</code> replaced by the target
 (<code>fn(self: Counter) -&gt; string</code> above), so the lambdas need no
 annotations. A required method left out is a compile error; a method
 the trait does not declare is too. The trait's methods are visible
-bare inside the block, so one method may call another.</p>
+bare inside the block, so one method may call another: a bare name there
+is the trait's method, dispatched on its argument as anywhere else, in
+whichever order the block writes the two. A method only the runtime
+calls (<code>Cast</code>'s two, <code>Eq::hash</code>) is not called by a sibling either; put
+what they share in a function outside the <code>impl</code>. In a default body, and
+in a generic impl where the argument's type holds a type parameter
+(<code>Array&lt;'a&gt;</code>), such a call is not settled until the method is used, so a
+method required <code>#[pure]</code> or <code>#[sync]</code> calls there only trait methods whose
+<code>val</code> requires it too.</p>
 <p>Inside an <code>impl</code>, the type <code>self</code> is the target wherever the block
 writes a type: a method's own annotations, its <code>let</code>'s, and any lambda,
 cast or type test inside it. In <code>impl Show for i64</code>, <code>|x: self| "int [x + 1]"</code> reads <code>x: i64</code>.</p>
@@ -4853,7 +4929,9 @@ member. Where one member holds another (<code>Array&lt;i64&gt;</code> beside
 <code>Array&lt;[i64, string]&gt;</code>) the narrower is tested first. The call narrows
 only the <code>self</code> argument, so a trait with a method that takes <code>self</code>
 anywhere else (as another parameter's type, or in the bound of a type
-variable) cannot be called on a union: write the <code>select</code> yourself there.</p>
+variable) cannot be called on a union: write the <code>select</code> yourself there.
+(<code>Eq::eq</code> and <code>Ord::cmp</code> are the exception: they are the operators, and
+test no member.)</p>
 <p>A call is refused where two members may share a value and neither holds
 the other: <code>[1]</code> is a value of both <code>Array&lt;[i64, string]&gt;</code> and
 <code>Array&lt;[i64, null]&gt;</code>, and the empty array is a value of every array type
@@ -4958,7 +5036,10 @@ directly, nested inside an array or a struct, as a map key, in
 everything else takes the structural case (compare values, or print
 them as Graphix syntax). Every type has the structural default, so
 the core traits hold as bounds for every type, and the dispatchers
-work on every value: <code>Eq::eq(1, 1)</code> is <code>1 == 1</code>.</p>
+work on every value: <code>Eq::eq(1, 1)</code> is <code>1 == 1</code>. <code>Eq::eq</code> and <code>Ord::cmp</code>
+take any union the operators take, though both of their parameters are
+<code>self</code>: with <code>u</code> and <code>v</code> of type <code>[i64, string]</code>, <code>Ord::cmp(u, v)</code> orders
+them as <code>u &lt; v</code> does.</p>
 <p>Each comparison uses only its own trait implementation. An <code>Eq</code> implementation
 allows equality on its abstract type without examining the representation,
 but ordering still requires that representation to be ordered unless <code>Ord</code>
@@ -5006,10 +5087,12 @@ bounds beyond what <code>T</code> itself declares, and every parameter bound mus
 be union-closed (<code>Any</code>, <code>Ordered</code>, <code>Discernible</code>, <code>Data</code>, <code>NoError</code>,
 <code>Concrete</code>, <code>Number</code>, <code>Real</code>, <code>Int</code>, <code>Primitive</code>, and concrete types or
 unions — not <code>Singleton</code>, <code>OneNumber</code>, <code>Function</code>, <code>JsonData</code>,
-<code>TomlData</code>, <code>PackData</code>, or any trait, including <code>Eq</code>/<code>Ord</code>/<code>Display</code>),
-and its methods must typecheck when two distinct instantiations meet as
-a union (use <code>&lt;</code>/<code>&gt;</code>/<code>==</code> or <code>"[...]"</code> rather than <code>Ord::cmp</code>/<code>Eq::eq</code>/
-<code>Display::fmt</code> on a parametric payload). That guarantees mixed
+<code>TomlData</code>, <code>PackData</code>, or any trait, including <code>Eq</code>/<code>Ord</code>/<code>Display</code>).
+Its methods compare the payload with the operators or with <code>Eq::eq</code> and
+<code>Ord::cmp</code>, and print it with <code>"[...]"</code>: <code>Display::fmt</code> does not take every
+union two instantiations can make, so it needs <code>Display</code> in the parameter's
+bound (as in any function), or a bound such as <code>Number</code> or <code>[i64, string]</code>
+whose types it can always tell apart. That guarantees mixed
 instantiations of <code>T</code> (for example under <code>Any</code> or a union <code>[T&lt;i64&gt;, T&lt;string&gt;]</code>) compare through that single implementation rather than
 falling back to structural comparison. <code>Display</code> and <code>Cast</code> remain free
 to specialize or add bounds.</p>
@@ -5018,13 +5101,37 @@ times as the comparison needs, a sort or a map lookup included, so core
 declares it <code>#[pure]</code>: a body that counts, prints, waits on a timer, or
 captures a <code>let mut</code> binding (written or not) is a compile error. Any
 <code>let</code> captured by an <code>Eq</code>, <code>Ord</code>, <code>Display</code>, or <code>Cast</code> implementation
-must stand above the first statement that mentions the type (other than
-the type's own declaration and the <code>let</code> itself) — declare such
-constants right after the <code>type</code> declaration or above it. Direct
-self-dispatch inside an <code>Eq</code>, <code>Ord</code>, or <code>Display</code> implementation (<code>a == b</code>, <code>a &lt; b</code>, <code>"[w]"</code>) is also refused at compile time — compare or format
-the payload (<code>a.0</code>) instead (structural recursion on pattern-bound
-sub-values in <code>select</code> arms stays allowed), and an <code>Eq::hash</code> returning
-<code>self</code> hashes its payload.</p>
+must stand above the first use of the type: a statement that mentions it,
+itself or through a function it names, and does more than build values.
+Literals, constructors, functions, tuples, structs, arrays and reads of
+other <code>let</code>s only build values, so constants of the type may stand in any
+order:</p>
+<pre><code class="language-graphix">type Level = Abstract&lt;string&gt;;
+let low = Level("low");
+let high = Level("high");
+impl Ord for Level {
+    let cmp = |a, b| Ord::cmp(a.0 == high.0, b.0 == high.0)
+};
+"[low &lt; high]"
+</code></pre>
+<p>A map literal compares its keys, so it is a use, and so is a call or an
+operator that mentions the type. An <code>impl</code> or a <code>trait</code> runs nothing where
+it stands: what its methods use counts at the first statement that can run
+them, wherever the <code>impl</code> is written. In</p>
+<pre><code class="language-graphix ignore">let n = Show::show(1);
+let k = 10;
+impl Ord for Level { /* reads k */ };
+impl Show for i64 { let show = |x| map::len({Level("low") =&gt; x}) };
+</code></pre>
+<p>the call <code>Show::show(1)</code> compares <code>Level</code>s before <code>k</code> has a value, so it is
+refused: <code>let k</code> goes above it. The compiler does not ask which <code>impl</code> of
+<code>Show</code> a call takes. A type that holds <code>Level</code> in its representation
+counts as <code>Level</code> here. The <code>let</code> itself is held to this too: <code>let n = map::len({Level("low") =&gt; 1})</code> cannot be read by <code>Level</code>'s <code>Ord</code>, which
+would run before <code>n</code> has a value. Direct self-dispatch inside an <code>Eq</code>, <code>Ord</code>, or <code>Display</code>
+implementation (<code>a == b</code>, <code>a &lt; b</code>, <code>"[w]"</code>) is also refused at compile
+time — compare or format the payload (<code>a.0</code>) instead (structural
+recursion on pattern-bound sub-values in <code>select</code> arms stays allowed),
+and an <code>Eq::hash</code> returning <code>self</code> hashes its payload.</p>
 <p>Because the implementation rides the value, a MAP is keyed by the
 user's <code>Ord</code>:</p>
 <pre><code class="language-graphix">type T = Abstract&lt;i64&gt;;
@@ -6277,7 +6384,9 @@ check the language server runs. It does not build the program: it
 compiles no native code and analyzes no instance, so fusion verification
 and instance assertions (<code>#[native]</code> fusion, <code>#[parallel]</code>,
 <code>#[tail_recursive]</code>, <code>#[sync]</code>, <code>#[async]</code> and <code>#[pure]</code>) are checked by
-a run (<code>--expand</code> builds, to show each instance's steps); invalid
+a run (<code>--expand</code> builds, to show each instance's steps); what a trait
+requires of its methods (<code>#[pure]</code> or <code>#[sync]</code> above a <code>val</code>) is checked
+of every implementation's body here too; invalid
 <code>#[native]</code> target placement (such as on a function or bare variable) is
 still refused by <code>--check</code>, the language server, and <code>--no-fusion</code>. Files parse in
 parallel, so a large module split into several files checks faster.</p>
@@ -10311,8 +10420,9 @@ type ReadError = [`PackError(string), `InvalidCast(string), sys::io::IOError, `E
 /// the error `` `Eof `` at its end, as `json::read` reads one.
 /// A struct of the target reads the fields it names and drops the rest
 /// (data a newer writer gave a field more), or refuses one under
-/// `#strict: true`. The target must satisfy `PackData`: unions of
-/// distinct abstract types sharing one unqualified name are refused.
+/// `#strict: true`. A union reads a value as the member that wrote it, and
+/// converts it only when no member could have. The target must satisfy
+/// `PackData` ([write_bytes]).
 val read: fn&lt;'b: Concrete + PackData, 'r: BufRead&gt;(?#strict: bool, ?#buf_size: u64, ?#limit: u64, input: [bytes, 'r]) -&gt; Result&lt;'b, ReadError&gt;;
 
 /// Read the packed values of a stream to its end, delivering them in
@@ -10322,9 +10432,9 @@ val read_many: fn&lt;'b: Concrete + PackData, 'r: BufRead&gt;(?#strict: bool, ?#
 
 /// Encode a value to packed binary bytes, preserving tuple, struct,
 /// variant, list and abstract kinds. Abstract values carry their bare type
-/// name tag beside the data their Cast impl produces, so unions of abstract
-/// types with distinct names round-trip faithfully; unions of distinct
-/// abstract types sharing one bare name are refused by `PackData`.
+/// name tag beside the data their Cast impl produces. `PackData` refuses a
+/// union where two members could store one value and mean different
+/// abstract types of one bare name by it.
 ///
 /// To write to a stream, write the bytes — `Write::write_exact(f, pack::write_bytes(v)?)`.
 val write_bytes: fn&lt;'a: PackData&gt;(value: 'a) -&gt; Result&lt;bytes, `PackError(string)&gt;;
@@ -10362,14 +10472,18 @@ frame themselves, so nothing separates them.</p>
 more space-efficient than JSON or TOML and supports the full range of
 data types including bytes, datetime, and duration. Tuple, struct,
 variant, list, and abstract kinds are preserved (using compact 1-byte
-kind framing), so a value in a union reads back as the same kind:
-abstract values carry their bare type name tag alongside their <code>Cast</code>
-data, so unions of abstract types with distinct names — such as
-<code>[B, i64]</code>, <code>[Array&lt;B&gt;, Array&lt;i64&gt;]</code>, and <code>[Meters, Feet]</code> — round-trip
-faithfully. Because the tag is the bare type name, <code>pack</code> requires
-<code>PackData</code>, which refuses any union holding two distinct abstract types
-with the same bare name (such as <code>[Id&lt;</code>User&gt;, Id&lt;<code>Order&gt;]</code> or
-<code>[ma::Id, mb::Id]</code>); wrap colliding members in distinct variants.</p>
+kind framing), and an abstract value carries its bare type name beside its
+<code>Cast</code> data, so a value in a union reads back as the member that wrote it:
+<code>[Meters, Feet]</code>, <code>[Array&lt;B&gt;, Array&lt;i64&gt;]</code> and
+<code>[`Put({id: B, n: i64}), `Put({id: B, n: string})]</code> all round-trip. It is
+converted only when no member could have written it, as when the type has
+changed since. A part of type <code>Any</code> reads an abstract value as its <code>Cast</code>
+data. Because the tag is the bare type name, <code>pack</code> requires
+<code>PackData</code>, which refuses a union where two members could store the same
+value and mean different abstract types of one name by it (such as
+<code>[Id&lt;`User&gt;, Id&lt;`Order&gt;]</code> or <code>[ma::Id, mb::Id]</code>); wrap such members in
+distinct variants. <code>[(Id&lt;`User&gt;, i64), (Id&lt;`Order&gt;, string)]</code> is
+accepted: the other part tells them apart.</p>
 <p>The reader also accepts older unmarked or legacy-marked data. A kind
 erased by an older writer cannot be recovered from an ambiguous union
 target; rewrite such values from a source that still knows their original
@@ -10507,15 +10621,15 @@ orders numbers by value and before every other kind: iterating such a tree
 is not <code>array::sort</code>'s order.</p>
 <h2 id="interface-2"><a class="header" href="#interface-2">Interface</a></h2>
 <p>Stored values preserve tuple, struct, variant, list, and abstract kinds
-(using compact 1-byte kind framing), including in unions: abstract values
-carry their bare type name tag alongside their <code>Cast</code> data, so unions of
-abstract types with distinct names — such as <code>[B, i64]</code>,
-<code>[Array&lt;B&gt;, Array&lt;i64&gt;]</code>, and <code>[Meters, Feet]</code> — round-trip faithfully
-across keys, values, cursors, and subscriptions. Because the tag is the
-bare type name, <code>db::tree</code> and <code>db::txn::tree</code> require <code>PackData</code>, which
-refuses any union holding two distinct abstract types with the same bare
-name (such as <code>[Id&lt;</code>User&gt;, Id&lt;<code>Order&gt;]</code> or <code>[ma::Id, mb::Id]</code>); wrap
-colliding members in distinct variants.</p>
+(using compact 1-byte kind framing), and an abstract value carries its bare
+type name beside its <code>Cast</code> data, so a key or a value of a union type reads
+back as the member that wrote it, from a get, a cursor or a subscription.
+It is converted only when no member could have written it, as when the
+tree's type has changed since. Because the tag is the bare type name,
+<code>db::tree</code> and <code>db::txn::tree</code> require <code>PackData</code>, which refuses a union
+where two members could store the same value and mean different abstract
+types of one name by it (such as <code>[Id&lt;`User&gt;, Id&lt;`Order&gt;]</code> or
+<code>[ma::Id, mb::Id]</code>); wrap such members in distinct variants.</p>
 <p>Older unmarked records remain readable when their tree metadata is
 compatible, but an erased kind cannot be recovered at an ambiguous union.
 In particular, a tuple written by a build that erased composite kinds
@@ -20951,7 +21065,7 @@ impl Apply for Once {
         match seam_tick(x) {
             Some(tv) if !self.done =&gt; {
                 self.done = true;
-                self.out.set(TagValue::fired(tv.value_cloned()))
+                self.out.set(tv.clone())
             }
             _ =&gt; self.out.ride(),
         }
@@ -21004,8 +21118,16 @@ returns. <code>seam_tick</code> is <code>Some</code> only for a <code>Fired</cod
 that advances a builtin's state; <code>seam_value</code> is <code>Some</code> for any
 delivery holding a value, fired or stale, for an argument read as
 configuration; <code>seam_arg</code> updates an argument node and returns its
-value and whether it fired. Every argument is updated every cycle,
+value and how it fired, a <code>Tag</code>. Every argument is updated every cycle,
 before any early return.</p>
+<p>A <code>Fired</code> value may be an old event: a step of a <code>seq</code> that calls a
+function delivers what stands outside it <code>Fired</code>, marked as caught up,
+and <code>await</code> waits past what is so marked. <code>once</code> hands on the
+<code>TagValue</code> it was given, mark and all. A built-in that computes a new
+value from an argument keeps the argument's tag,
+<code>TagValue::tagged(result, tv.tag())</code>, or the <code>join</code> of the tags when it
+has several. <code>TagValue::fired</code> makes a new event, and is for one that is
+the built-in's own: a timer's tick, a reply from the network.</p>
 <p><code>sleep</code> is called when the node's select arm is unselected, and sleep
 is a pause: values and other semantic state are kept, so the node
 resumes from them when the arm wakes, and a wake starts nothing an

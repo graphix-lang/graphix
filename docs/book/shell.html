@@ -262,7 +262,9 @@ check the language server runs. It does not build the program: it
 compiles no native code and analyzes no instance, so fusion verification
 and instance assertions (<code>#[native]</code> fusion, <code>#[parallel]</code>,
 <code>#[tail_recursive]</code>, <code>#[sync]</code>, <code>#[async]</code> and <code>#[pure]</code>) are checked by
-a run (<code>--expand</code> builds, to show each instance's steps); invalid
+a run (<code>--expand</code> builds, to show each instance's steps); what a trait
+requires of its methods (<code>#[pure]</code> or <code>#[sync]</code> above a <code>val</code>) is checked
+of every implementation's body here too; invalid
 <code>#[native]</code> target placement (such as on a function or bare variable) is
 still refused by <code>--check</code>, the language server, and <code>--no-fusion</code>. Files parse in
 parallel, so a large module split into several files checks faster.</p>

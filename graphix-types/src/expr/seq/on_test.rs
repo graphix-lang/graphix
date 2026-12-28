@@ -275,153 +275,97 @@ fn count_attr(e: &Expr, name: &str) -> usize {
     n
 }
 
+/// A read through a reference is one sample of the event at the block's own
+/// level, and is marked where it stands in an arm, a guard or a lambda, whatever
+/// the reference is called and wherever it was bound.
 #[test]
-fn on_block_and_lambda_derefs_mark_uniformly_in_place() {
+fn derefs_are_clocked_by_where_they_stand() {
     let mut env = Env::default();
     let root = ModPath::root();
     let ori = Arc::new(Origin::default());
-    env.bind_variable(&root, "r", Type::Bottom, Default::default(), ori.clone());
-    env.bind_variable(&root, "fields", Type::Bottom, Default::default(), ori);
-
-    let desugar_in = |src: &str| {
+    for name in ["r", "fields", "show"] {
+        env.bind_variable(&root, name, Type::Bottom, Default::default(), ori.clone());
+    }
+    // (source, reads marked in a lambda, in an arm, pulses, cells, samples in place)
+    for (src, lambda, arm, pulses, cells, placed) in [
+        ("on k { a <- *r }", 0, 0, 0, 1, 0),
+        ("on k { a <- *r + *r }", 0, 0, 0, 1, 0),
+        ("on k { a <- **r }", 0, 0, 0, 2, 0),
+        ("on k { a <- *(r.p) }", 0, 0, 0, 1, 0),
+        ("on k { let q = r; a <- *q }", 0, 0, 0, 0, 1),
+        ("on k { a <- *(fields[0]$) }", 0, 0, 0, 0, 1),
+        (
+            "on k { select live(show) { true => a <- *r, false => a <- 0 } }",
+            0,
+            1,
+            1,
+            0,
+            0,
+        ),
+        (
+            "on k { let q = r; select live(show) { true => a <- *q, false => a <- 0 } }",
+            0,
+            1,
+            1,
+            0,
+            0,
+        ),
+        (
+            "on k { select live(show) { true => { let q = r; a <- *q }, false => a <- 0 } }",
+            0,
+            1,
+            1,
+            0,
+            0,
+        ),
+        (
+            "on k { a <- select live(show) { s if s && *r > 1 => 1, _ => 0 } }",
+            0,
+            1,
+            1,
+            0,
+            0,
+        ),
+        ("on k { a <- array::map(fields, |f| *f) }", 1, 0, 1, 0, 0),
+        ("on k { a <- array::map(fields, |_| *r) }", 1, 0, 1, 0, 0),
+        ("on k { a <- array::map(fields, |_| { let q = r; *q }) }", 1, 0, 1, 0, 0),
+        ("on k { let q = r; a <- array::map(fields, |_| *q) }", 1, 0, 1, 0, 0),
+        ("on k { a <- array::map([0], |i| *(fields[i]$)) }", 1, 0, 1, 0, 0),
+        (
+            "on k { a <- array::map(fields, |f| select live(show) { true => *f, false => 0 }) }",
+            1,
+            0,
+            1,
+            0,
+            0,
+        ),
+        ("on k { cb <- |f| *f }", 1, 0, 0, 0, 0),
+        ("on k { a <- array::map([r], |p| live(*p)) }", 0, 0, 1, 0, 0),
+        (
+            "on k { array::map([r], |p| { let s = &mut (*p)[0]; *s <- 5; 0 }) }",
+            0,
+            0,
+            1,
+            0,
+            0,
+        ),
+    ] {
         let e = parse_one(src).unwrap_or_else(|e| panic!("{src}: {e:#}"));
         let l = crate::expr::seq::desugar(&e, &env, &root)
             .unwrap_or_else(|e| panic!("{src}: {e:#}"));
-        let clock = format_compact!("{CLOCK}{}", e.id.inner());
-        let pulse = format_compact!("{PULSE}{}", e.id.inner());
-        let text = crate::format_with_flags(PrintFlag::Lowered, || l.to_string())
-            .replace(clock.as_str(), CLOCK)
-            .replace(pulse.as_str(), PULSE);
-        (l, text)
-    };
-
-    // Every callback spelling and escaping lambda receives identical ON_BLOCK
-    // and ON_DEREF markers; internal `#`-prefixed attrs never leak into printed text.
-    // The event pulse is there wherever the block makes a call, which may run one.
-    for (src, pulses) in [
-        ("on k { saved <- array::map(fields, |f| *f) }", 1),
-        ("on k { saved <- Collection::map(fields, |f| *f) }", 1),
-        ("on k { saved <- inferred(|f| *f, r) }", 1),
-        ("on k { saved <- label(#f: |f| *f, r) }", 1),
-        ("on k { saved <- (h.typed)(|f| *f, r) }", 1),
-        ("on k { cb <- |f| *f }", 0),
-    ] {
-        let (l, text) = desugar_in(src);
-        assert!(has_attr(&l, &ON_BLOCK), "{src}: missing ON_BLOCK");
-        assert_eq!(count_attr(&l, &ON_DEREF), 1, "{src}: expected 1 ON_DEREF");
-        assert_eq!(
-            count_attr(&l, &ON_EVENT_DEREF),
-            0,
-            "{src}: unexpected ON_EVENT_DEREF"
+        let text = crate::format_with_flags(PrintFlag::Lowered, || l.to_string());
+        assert!(has_attr(&l, &ON_BLOCK), "{src}: {text}");
+        let clock = format!("{CLOCK}{}", e.id.inner());
+        let text = text.replace(&clock, CLOCK);
+        let in_cells = text.matches(&format!("let {TARGET}")).count();
+        let found = (
+            count_attr(&l, &ON_DEREF),
+            count_attr(&l, &ON_ARM_DEREF),
+            count_attr(&l, &ON_CLOCK),
+            in_cells,
+            text.matches("#onk ~! *").count() - in_cells,
         );
-        assert_eq!(count_attr(&l, &ON_CLOCK), pulses, "{src}: {text}");
-        assert!(
-            !text.contains("#on-block")
-                && !text.contains("#on-clock")
-                && !text.contains("#on-deref")
-                && !text.contains("#on-event-deref"),
-            "{text}"
-        );
-        assert!(!text.contains("#onk ~! *"), "{src}: {text}");
-    }
-
-    // Parameter-independent local-alias derefs (`let q = &v; *q`, `let q = r; *q`)
-    // receive ON_EVENT_DEREF and emit the `#onh = #onk ~! null` pulse marked ON_CLOCK.
-    for src in [
-        "on k { a <- array::fold([1], 0, |acc, _| { let q = r; acc + *q }) }",
-        "on k { let f = || { let q = &r; *q }; f() }",
-        "on k { let f = |p| { let g = |x| { let p = &r; *p + x }; g(1) }; f(r) }",
-    ] {
-        let (l, text) = desugar_in(src);
-        assert_eq!(count_attr(&l, &ON_DEREF), 0, "{src}: {text}");
-        assert_eq!(count_attr(&l, &ON_EVENT_DEREF), 1, "{src}: {text}");
-        assert_eq!(count_attr(&l, &ON_CLOCK), 1, "{src}: {text}");
-        assert!(text.contains("let #onh = #onk ~! null;"), "{src}: {text}");
-    }
-
-    // A deref in a select arm or a guard is read where the lambda binds its
-    // reference, never outside the lambda that makes it, so a closure that
-    // escapes reads as it is called.
-    for (src, body) in [
-        (
-            "on k { array::map([r], |p| select live(show) { true => *p, false => 0 }) }",
-            "|p| { let #onp_0_p = *p; select show { true => #onp_0_p, false => 0 } }",
-        ),
-        (
-            "on k { array::map([r], |p| select p.ok { true => *(p.r), false => -1 }) }",
-            "|p| { let #onp_0_p = *(p.r); select p.ok { true => #onp_0_p, false => -1 } }",
-        ),
-        (
-            "on k { array::map([r], |p| select live(n) { s if s > *p => 1, _ => 0 }) }",
-            "|p| { let #onp_0_p = *p; select n { s if s > #onp_0_p => 1, _ => 0 } }",
-        ),
-        (
-            "on k { array::map([r], |o| select o { `Some(p) => select live(show) { true => \
-             *p, false => 0 }, `None => 0 }) }",
-            "|o| select o { `Some(p) => { let #onp_0_p = *p; select show { true => #onp_0_p, \
-             false => 0 } }, `None => 0 }",
-        ),
-        (
-            "on k { array::map([r], |o| select o { `Some(p) if (select live(show) { true => *p \
-             > 5, false => false }) => select live(show) { true => *p, false => 0 }, _ => 0 }) }",
-            "`Some(p) if { let #onp_0_p = *p; (select show { true => #onp_0_p > 5, false => \
-             false }) } => { let #onp_1_p = *p; select show { true => #onp_1_p, false => 0 } }",
-        ),
-        (
-            "on k { let f = |p| |x| select live(show) { true => *p + x, false => 0 }; cb <- \
-             f(r) }",
-            "|p| |x| { let #onp_0_p = *p; select show { true => #onp_0_p + x, false => 0 } }",
-        ),
-        (
-            "on k { let f = |p| { let q = p; select live(show) { true => *q, false => 0 } }; \
-             f(r) }",
-            "|p| { let q = p; let #onp_0_q = *q; select show { true => #onp_0_q, false => 0 } }",
-        ),
-        (
-            "on k { array::map([r], |p| select live(show) { true => **p, false => 0 }) }",
-            "|p| { let #onp_0_p = *p; let #onp_1_p = *#onp_0_p; select show { true => \
-             #onp_1_p, false => 0 } }",
-        ),
-    ] {
-        let (_, text) = desugar_in(src);
-        let id = text.split("#onp").nth(1).and_then(|t| t.split('_').next());
-        let id = id.unwrap_or_else(|| panic!("{src}: {text}")).to_string();
-        let text = text.replace(&format!("#onp{id}"), "#onp");
-        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(text.contains(body), "{src}: {text}");
-    }
-
-    // A deref with no arm between it and its reference, and one whose operand can
-    // fail, stay in place.
-    for src in [
-        "on k { let f = |p| |x| *p + x; cb <- f(r) }",
-        "on k { array::map([r], |opt| select opt { `Some(p) => *p, `None => 0 }) }",
-        "on k { array::map([r], |arr| select live(show) { true => *(arr[0]$), false => 0 }) }",
-    ] {
-        let (l, text) = desugar_in(src);
-        assert_eq!(count_attr(&l, &ON_DEREF), 1, "{src}: {text}");
-        assert!(!text.contains("#onp"), "{src}: must not hoist: {text}");
-    }
-
-    // Mixed captured-collection + parameter index derefs (`*(fields[i]$)`)
-    // depend on the lambda's parameter, so they receive ON_DEREF rather than
-    // `#onk ~!`; purely captured block-local derefs keep `#onk ~!`.
-    let (l, text) = desugar_in("on k { array::map([0], |i| *(fields[i]$)) }");
-    assert_eq!(count_attr(&l, &ON_DEREF), 1, "{text}");
-    assert!(!text.contains("#onk ~! *"), "{text}");
-
-    let (l, text) = desugar_in("on k { let loc = fields[0]$; cb <- |u| u ~ *loc }");
-    assert_eq!(count_attr(&l, &ON_DEREF), 0, "{text}");
-    assert_eq!(count_attr(&l, &ON_EVENT_DEREF), 0, "{text}");
-    assert!(text.contains("#onk ~! *loc"), "{text}");
-
-    // `live(*p)` and `&mut (*p)[0]` place roots are never marked ON_DEREF / ON_EVENT_DEREF.
-    for src in [
-        "on k { array::map([r], |p| live(*p)) }",
-        "on k { array::map([r], |p| { let s = &mut (*p)[0]; *s <- 5; 0 }) }",
-    ] {
-        let (l, text) = desugar_in(src);
-        assert_eq!(count_attr(&l, &ON_DEREF), 0, "{src}: {text}");
-        assert_eq!(count_attr(&l, &ON_EVENT_DEREF), 0, "{src}: {text}");
+        assert_eq!(found, (lambda, arm, pulses, cells, placed), "{src}: {text}");
+        assert!(!text.contains("#on-"), "a mark is printed: {text}");
     }
 }

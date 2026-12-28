@@ -51,6 +51,13 @@ still empty releases nothing: what reads it does not happen, and it is
 not made up later when the value arrives. The rest of the block is not
 held back.
 
+A read through a reference, `*r`, is made when it runs. In the block's own
+statements that is the event. In a `select` arm it is also when the arm
+wakes, and in a lambda it is also each call, so a callback over rows that
+arrive after the event reads the target as it is by then. For the target
+as it was at the event, write `let v = *r` at the top of the block and
+use `v`.
+
 **A constant acts once an event.** `menu_sel <- 0` writes at every key,
 `` `Stop `` is answered at every key, and every argument of a call is the
 event's, a constant among them. So a function whose work follows one of

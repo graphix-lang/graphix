@@ -187,9 +187,9 @@ are visible bare (<code>show(s)</code> above), as are the items of the declaring
 module.</p>
 <p>A trait can require something of every body of a method by writing
 <code>#[pure]</code> or <code>#[sync]</code> above its <code>val</code>. Each implementation's body, and
-the default, then carries that assertion, and a body that breaks it
-fails the build even when no call reaches the method. A dynamic module with
-an invalid implementation fails to load. A function parameter's effects remain
+the default, then carries that assertion, and a body that breaks it is
+refused by the check even when no call reaches the method. A dynamic module
+with an invalid implementation fails to load. A function parameter's effects remain
 the caller's to supply, as for an assertion on an ordinary function definition:</p>
 <pre><code class="language-graphix">trait Score {
     #[pure]
@@ -205,6 +205,13 @@ handler, nothing async, and no callee that does any of these. <code>dbg</code> i
 pure function may run more often than the program reads its result,
 so the lines it prints say how often it ran, not how often it was
 needed. <code>#[sync]</code> holds a body to the same cycle only.</p>
+<p>The check must be able to tell what a body calls. A function held in a
+structure (the value the method is called on included) or returned by a call
+counts as one that may do anything, so call functions by name, or pass them as
+arguments. A labeled argument's default counts only where a call leaves the
+label out. A trait's method called on a
+type variable (<code>Show::show(x)</code> where <code>x: 'a</code>) may be any implementation's, so
+that trait must require <code>#[pure]</code> of the method too.</p>
 <p>Trait declarations are legal in <code>.gx</code> files and in <code>.gxi</code> interface
 files; an interface's declaration applies to the implementation file
 automatically, like a <code>type</code>, and must not be repeated there.</p>
@@ -226,7 +233,15 @@ against the trait's signature with <code>self</code> replaced by the target
 (<code>fn(self: Counter) -&gt; string</code> above), so the lambdas need no
 annotations. A required method left out is a compile error; a method
 the trait does not declare is too. The trait's methods are visible
-bare inside the block, so one method may call another.</p>
+bare inside the block, so one method may call another: a bare name there
+is the trait's method, dispatched on its argument as anywhere else, in
+whichever order the block writes the two. A method only the runtime
+calls (<code>Cast</code>'s two, <code>Eq::hash</code>) is not called by a sibling either; put
+what they share in a function outside the <code>impl</code>. In a default body, and
+in a generic impl where the argument's type holds a type parameter
+(<code>Array&lt;'a&gt;</code>), such a call is not settled until the method is used, so a
+method required <code>#[pure]</code> or <code>#[sync]</code> calls there only trait methods whose
+<code>val</code> requires it too.</p>
 <p>Inside an <code>impl</code>, the type <code>self</code> is the target wherever the block
 writes a type: a method's own annotations, its <code>let</code>'s, and any lambda,
 cast or type test inside it. In <code>impl Show for i64</code>, <code>|x: self| "int [x + 1]"</code> reads <code>x: i64</code>.</p>
@@ -309,7 +324,9 @@ member. Where one member holds another (<code>Array&lt;i64&gt;</code> beside
 <code>Array&lt;[i64, string]&gt;</code>) the narrower is tested first. The call narrows
 only the <code>self</code> argument, so a trait with a method that takes <code>self</code>
 anywhere else (as another parameter's type, or in the bound of a type
-variable) cannot be called on a union: write the <code>select</code> yourself there.</p>
+variable) cannot be called on a union: write the <code>select</code> yourself there.
+(<code>Eq::eq</code> and <code>Ord::cmp</code> are the exception: they are the operators, and
+test no member.)</p>
 <p>A call is refused where two members may share a value and neither holds
 the other: <code>[1]</code> is a value of both <code>Array&lt;[i64, string]&gt;</code> and
 <code>Array&lt;[i64, null]&gt;</code>, and the empty array is a value of every array type
@@ -414,7 +431,10 @@ directly, nested inside an array or a struct, as a map key, in
 everything else takes the structural case (compare values, or print
 them as Graphix syntax). Every type has the structural default, so
 the core traits hold as bounds for every type, and the dispatchers
-work on every value: <code>Eq::eq(1, 1)</code> is <code>1 == 1</code>.</p>
+work on every value: <code>Eq::eq(1, 1)</code> is <code>1 == 1</code>. <code>Eq::eq</code> and <code>Ord::cmp</code>
+take any union the operators take, though both of their parameters are
+<code>self</code>: with <code>u</code> and <code>v</code> of type <code>[i64, string]</code>, <code>Ord::cmp(u, v)</code> orders
+them as <code>u &lt; v</code> does.</p>
 <p>Each comparison uses only its own trait implementation. An <code>Eq</code> implementation
 allows equality on its abstract type without examining the representation,
 but ordering still requires that representation to be ordered unless <code>Ord</code>
@@ -462,10 +482,12 @@ bounds beyond what <code>T</code> itself declares, and every parameter bound mus
 be union-closed (<code>Any</code>, <code>Ordered</code>, <code>Discernible</code>, <code>Data</code>, <code>NoError</code>,
 <code>Concrete</code>, <code>Number</code>, <code>Real</code>, <code>Int</code>, <code>Primitive</code>, and concrete types or
 unions — not <code>Singleton</code>, <code>OneNumber</code>, <code>Function</code>, <code>JsonData</code>,
-<code>TomlData</code>, <code>PackData</code>, or any trait, including <code>Eq</code>/<code>Ord</code>/<code>Display</code>),
-and its methods must typecheck when two distinct instantiations meet as
-a union (use <code>&lt;</code>/<code>&gt;</code>/<code>==</code> or <code>"[...]"</code> rather than <code>Ord::cmp</code>/<code>Eq::eq</code>/
-<code>Display::fmt</code> on a parametric payload). That guarantees mixed
+<code>TomlData</code>, <code>PackData</code>, or any trait, including <code>Eq</code>/<code>Ord</code>/<code>Display</code>).
+Its methods compare the payload with the operators or with <code>Eq::eq</code> and
+<code>Ord::cmp</code>, and print it with <code>"[...]"</code>: <code>Display::fmt</code> does not take every
+union two instantiations can make, so it needs <code>Display</code> in the parameter's
+bound (as in any function), or a bound such as <code>Number</code> or <code>[i64, string]</code>
+whose types it can always tell apart. That guarantees mixed
 instantiations of <code>T</code> (for example under <code>Any</code> or a union <code>[T&lt;i64&gt;, T&lt;string&gt;]</code>) compare through that single implementation rather than
 falling back to structural comparison. <code>Display</code> and <code>Cast</code> remain free
 to specialize or add bounds.</p>
@@ -474,13 +496,37 @@ times as the comparison needs, a sort or a map lookup included, so core
 declares it <code>#[pure]</code>: a body that counts, prints, waits on a timer, or
 captures a <code>let mut</code> binding (written or not) is a compile error. Any
 <code>let</code> captured by an <code>Eq</code>, <code>Ord</code>, <code>Display</code>, or <code>Cast</code> implementation
-must stand above the first statement that mentions the type (other than
-the type's own declaration and the <code>let</code> itself) — declare such
-constants right after the <code>type</code> declaration or above it. Direct
-self-dispatch inside an <code>Eq</code>, <code>Ord</code>, or <code>Display</code> implementation (<code>a == b</code>, <code>a &lt; b</code>, <code>"[w]"</code>) is also refused at compile time — compare or format
-the payload (<code>a.0</code>) instead (structural recursion on pattern-bound
-sub-values in <code>select</code> arms stays allowed), and an <code>Eq::hash</code> returning
-<code>self</code> hashes its payload.</p>
+must stand above the first use of the type: a statement that mentions it,
+itself or through a function it names, and does more than build values.
+Literals, constructors, functions, tuples, structs, arrays and reads of
+other <code>let</code>s only build values, so constants of the type may stand in any
+order:</p>
+<pre><code class="language-graphix">type Level = Abstract&lt;string&gt;;
+let low = Level("low");
+let high = Level("high");
+impl Ord for Level {
+    let cmp = |a, b| Ord::cmp(a.0 == high.0, b.0 == high.0)
+};
+"[low &lt; high]"
+</code></pre>
+<p>A map literal compares its keys, so it is a use, and so is a call or an
+operator that mentions the type. An <code>impl</code> or a <code>trait</code> runs nothing where
+it stands: what its methods use counts at the first statement that can run
+them, wherever the <code>impl</code> is written. In</p>
+<pre><code class="language-graphix ignore">let n = Show::show(1);
+let k = 10;
+impl Ord for Level { /* reads k */ };
+impl Show for i64 { let show = |x| map::len({Level("low") =&gt; x}) };
+</code></pre>
+<p>the call <code>Show::show(1)</code> compares <code>Level</code>s before <code>k</code> has a value, so it is
+refused: <code>let k</code> goes above it. The compiler does not ask which <code>impl</code> of
+<code>Show</code> a call takes. A type that holds <code>Level</code> in its representation
+counts as <code>Level</code> here. The <code>let</code> itself is held to this too: <code>let n = map::len({Level("low") =&gt; 1})</code> cannot be read by <code>Level</code>'s <code>Ord</code>, which
+would run before <code>n</code> has a value. Direct self-dispatch inside an <code>Eq</code>, <code>Ord</code>, or <code>Display</code>
+implementation (<code>a == b</code>, <code>a &lt; b</code>, <code>"[w]"</code>) is also refused at compile
+time — compare or format the payload (<code>a.0</code>) instead (structural
+recursion on pattern-bound sub-values in <code>select</code> arms stays allowed),
+and an <code>Eq::hash</code> returning <code>self</code> hashes its payload.</p>
 <p>Because the implementation rides the value, a MAP is keyed by the
 user's <code>Ord</code>:</p>
 <pre><code class="language-graphix">type T = Abstract&lt;i64&gt;;

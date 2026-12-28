@@ -204,6 +204,9 @@ y == "hello"
 <p>You can mix type annotations with pattern matches</p>
 <pre><code class="language-graphix">let (x, y): (i64, string) = (3, "hello")
 </code></pre>
+<p>The annotation is each name's type, exactly as it is for a single name: <code>x</code>
+above is an <code>i64</code>, so a <code>let mut</code> written this way takes no other type into
+<code>x</code>.</p>
 <h2 id="mutable-bindings"><a class="header" href="#mutable-bindings">Mutable Bindings</a></h2>
 <p>Bindings are immutable by default. To update a binding later with
 <a href="./connect.html">connect</a> (<code>&lt;-</code>) or take a writable reference to it (<code>&amp;mut</code>),

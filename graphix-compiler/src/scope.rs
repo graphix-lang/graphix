@@ -86,15 +86,10 @@ impl Scope {
         }
     }
 
-    /// The scope inside a lambda instance's body, carrying its call-clock and
-    /// defining `on`-event pulse bindings when invoked inside the `on` block
-    /// that defined it.
-    pub(crate) fn with_on_clocks(
-        &self,
-        on_call: Option<BindId>,
-        on_event: Option<BindId>,
-    ) -> Self {
-        Self { dynamic: self.dynamic.with_on_clocks(on_call, on_event), ..self.clone() }
+    /// The scope inside a lambda instance's body, carrying its call clock when
+    /// it is called inside the `on` block that wrote it.
+    pub(crate) fn with_on_call(&self, on_call: Option<BindId>) -> Self {
+        Self { dynamic: self.dynamic.with_on_call(on_call), ..self.clone() }
     }
 
     pub fn root() -> Self {
@@ -165,14 +160,12 @@ impl OnScope {
 
 /// The dynamic scope visible at a point: the chain of installed error
 /// handlers (innermost first), the chain of enclosing `on` blocks, and the
-/// active call/event clock bindings inside a lambda invoked within its
-/// defining `on` block.
+/// call clock inside a lambda called within the `on` block that wrote it.
 #[derive(Clone, Default)]
 pub struct DynScope {
     handler: Option<ErrorHandler>,
     on: Option<OnScope>,
     on_call: Option<BindId>,
-    on_event: Option<BindId>,
 }
 
 /// What installed a handler. A seq machine's and a `try`'s count the
@@ -459,7 +452,7 @@ impl ErrorHandler {
     }
 
     pub(crate) fn parent(&self) -> DynScope {
-        DynScope::from_parts(self.0.parent.clone(), None, None, None)
+        DynScope::from_parts(self.0.parent.clone(), None, None)
     }
 
     pub(crate) fn parent_handler(&self) -> Option<ErrorHandler> {
@@ -487,16 +480,15 @@ impl Debug for ErrorHandler {
 
 impl DynScope {
     pub fn root() -> Self {
-        Self { handler: None, on: None, on_call: None, on_event: None }
+        Self { handler: None, on: None, on_call: None }
     }
 
     pub(crate) fn from_parts(
         handler: Option<ErrorHandler>,
         on: Option<OnScope>,
         on_call: Option<BindId>,
-        on_event: Option<BindId>,
     ) -> Self {
-        Self { handler, on, on_call, on_event }
+        Self { handler, on, on_call }
     }
 
     pub fn with_catch(&self, catch: (BindId, ExprId), kind: HandlerKind) -> Self {
@@ -520,7 +512,6 @@ impl DynScope {
             }))),
             on: self.on.clone(),
             on_call: self.on_call,
-            on_event: self.on_event,
         }
     }
 
@@ -529,21 +520,16 @@ impl DynScope {
             handler: self.handler.clone(),
             on: Some(OnScope::new(self.on.clone())),
             on_call: None,
-            on_event: None,
         }
     }
 
     pub(crate) fn outside_on(&self) -> Self {
         let on = self.on.as_ref().and_then(OnScope::parent);
-        Self::from_parts(self.handler.clone(), on, None, None)
+        Self::from_parts(self.handler.clone(), on, None)
     }
 
-    pub(crate) fn with_on_clocks(
-        &self,
-        on_call: Option<BindId>,
-        on_event: Option<BindId>,
-    ) -> Self {
-        Self { handler: self.handler.clone(), on: self.on.clone(), on_call, on_event }
+    pub(crate) fn with_on_call(&self, on_call: Option<BindId>) -> Self {
+        Self { handler: self.handler.clone(), on: self.on.clone(), on_call }
     }
 
     /// The innermost visible handler, if any.
@@ -578,10 +564,6 @@ impl DynScope {
 
     pub(crate) fn on_call(&self) -> Option<BindId> {
         self.on_call
-    }
-
-    pub(crate) fn on_event(&self) -> Option<BindId> {
-        self.on_event
     }
 
     /// The number of handlers visible from here.

@@ -193,6 +193,12 @@ outside is taken as it stands when the event fires. A latch that is
 still empty releases nothing: what reads it does not happen, and it is
 not made up later when the value arrives. The rest of the block is not
 held back.</p>
+<p>A read through a reference, <code>*r</code>, is made when it runs. In the block's own
+statements that is the event. In a <code>select</code> arm it is also when the arm
+wakes, and in a lambda it is also each call, so a callback over rows that
+arrive after the event reads the target as it is by then. For the target
+as it was at the event, write <code>let v = *r</code> at the top of the block and
+use <code>v</code>.</p>
 <p><strong>A constant acts once an event.</strong> <code>menu_sel &lt;- 0</code> writes at every key,
 <code>`Stop</code> is answered at every key, and every argument of a call is the
 event's, a constant among them. So a function whose work follows one of

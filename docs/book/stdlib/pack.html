@@ -172,8 +172,9 @@ type ReadError = [`PackError(string), `InvalidCast(string), sys::io::IOError, `E
 /// the error `` `Eof `` at its end, as `json::read` reads one.
 /// A struct of the target reads the fields it names and drops the rest
 /// (data a newer writer gave a field more), or refuses one under
-/// `#strict: true`. The target must satisfy `PackData`: unions of
-/// distinct abstract types sharing one unqualified name are refused.
+/// `#strict: true`. A union reads a value as the member that wrote it, and
+/// converts it only when no member could have. The target must satisfy
+/// `PackData` ([write_bytes]).
 val read: fn&lt;'b: Concrete + PackData, 'r: BufRead&gt;(?#strict: bool, ?#buf_size: u64, ?#limit: u64, input: [bytes, 'r]) -&gt; Result&lt;'b, ReadError&gt;;
 
 /// Read the packed values of a stream to its end, delivering them in
@@ -183,9 +184,9 @@ val read_many: fn&lt;'b: Concrete + PackData, 'r: BufRead&gt;(?#strict: bool, ?#
 
 /// Encode a value to packed binary bytes, preserving tuple, struct,
 /// variant, list and abstract kinds. Abstract values carry their bare type
-/// name tag beside the data their Cast impl produces, so unions of abstract
-/// types with distinct names round-trip faithfully; unions of distinct
-/// abstract types sharing one bare name are refused by `PackData`.
+/// name tag beside the data their Cast impl produces. `PackData` refuses a
+/// union where two members could store one value and mean different
+/// abstract types of one bare name by it.
 ///
 /// To write to a stream, write the bytes — `Write::write_exact(f, pack::write_bytes(v)?)`.
 val write_bytes: fn&lt;'a: PackData&gt;(value: 'a) -&gt; Result&lt;bytes, `PackError(string)&gt;;
@@ -223,14 +224,18 @@ frame themselves, so nothing separates them.</p>
 more space-efficient than JSON or TOML and supports the full range of
 data types including bytes, datetime, and duration. Tuple, struct,
 variant, list, and abstract kinds are preserved (using compact 1-byte
-kind framing), so a value in a union reads back as the same kind:
-abstract values carry their bare type name tag alongside their <code>Cast</code>
-data, so unions of abstract types with distinct names — such as
-<code>[B, i64]</code>, <code>[Array&lt;B&gt;, Array&lt;i64&gt;]</code>, and <code>[Meters, Feet]</code> — round-trip
-faithfully. Because the tag is the bare type name, <code>pack</code> requires
-<code>PackData</code>, which refuses any union holding two distinct abstract types
-with the same bare name (such as <code>[Id&lt;</code>User&gt;, Id&lt;<code>Order&gt;]</code> or
-<code>[ma::Id, mb::Id]</code>); wrap colliding members in distinct variants.</p>
+kind framing), and an abstract value carries its bare type name beside its
+<code>Cast</code> data, so a value in a union reads back as the member that wrote it:
+<code>[Meters, Feet]</code>, <code>[Array&lt;B&gt;, Array&lt;i64&gt;]</code> and
+<code>[`Put({id: B, n: i64}), `Put({id: B, n: string})]</code> all round-trip. It is
+converted only when no member could have written it, as when the type has
+changed since. A part of type <code>Any</code> reads an abstract value as its <code>Cast</code>
+data. Because the tag is the bare type name, <code>pack</code> requires
+<code>PackData</code>, which refuses a union where two members could store the same
+value and mean different abstract types of one name by it (such as
+<code>[Id&lt;`User&gt;, Id&lt;`Order&gt;]</code> or <code>[ma::Id, mb::Id]</code>); wrap such members in
+distinct variants. <code>[(Id&lt;`User&gt;, i64), (Id&lt;`Order&gt;, string)]</code> is
+accepted: the other part tells them apart.</p>
 <p>The reader also accepts older unmarked or legacy-marked data. A kind
 erased by an older writer cannot be recovered from an ambiguous union
 target; rewrite such values from a source that still knows their original

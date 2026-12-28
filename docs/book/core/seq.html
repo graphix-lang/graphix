@@ -434,12 +434,16 @@ Connect destinations remain the original variables. An external variable
 the block writes, directly or through a function it calls, also remains
 live when read, so queued <code>count &lt;- count + 1</code> operations can accumulate
 rather than overwrite one another with an old count. Taking <code>&amp;state</code>
-refers to the original state. A write through a reference does not make
-anything live: the reference's target stays what it was captured as. So a
-body that writes through a reference and reads the target by name,
-<code>*r &lt;- a + 1</code> with <code>r = &amp;mut a</code>, reads <code>a</code> from each request's snapshot,
-and queued requests overwrite one another. Read through the reference
-too: <code>*r &lt;- *r + 1</code> reads the target live and accumulates.</p>
+refers to the original state. A variable the block lends by <code>&amp;mut</code> in its
+own text (<code>set(&amp;mut b, 5)</code>, <code>let p = &amp;mut b</code>) counts as written: it and
+what is derived from it are read live.</p>
+<p>Otherwise a write through a reference does not make anything live: the
+reference's target stays what it was captured as. So a body that writes
+through a reference made outside it and reads the target by name,
+<code>*r &lt;- a + 1</code> with <code>let r = &amp;mut a</code> above the block, reads <code>a</code> from each
+request's snapshot, and queued requests overwrite one another. Read through
+the reference too: <code>*r &lt;- *r + 1</code> reads the target live and accumulates.
+The same holds for a <code>&amp;mut</code> taken inside a function the block calls.</p>
 <p>Keep persistent effects such as subscriptions and <code>tui::suspend</code> outside
 the block; steps can update their inputs and wait for their responses.</p>
 <h2 id="waiting-for-the-next-event"><a class="header" href="#waiting-for-the-next-event">Waiting for the next event</a></h2>
@@ -461,14 +465,46 @@ that no earlier step of the run has read:</p>
 <ul>
 <li>an event that arrived while an earlier step was still working is taken
 as soon as the <code>await</code> is reached, so a reply that comes back quickly
-is not lost;</li>
+is not lost. A step reads a variable it names once, as it starts, so in
+<code>let a = slow(e); let b = await(e);</code> an event that arrives while <code>slow</code>
+works is still unread, and <code>b</code> is that event;</li>
 <li>an event from before the run started, such as a greeting line, or from
 between two runs, is not this run's, and the <code>await</code> waits past it;</li>
+<li>a value made of constants alone, such as an argument's default, is new
+in each call of the function that makes it, so an <code>await</code> of it in
+that function finishes at once;</li>
 <li>each event finishes one <code>await</code>, so two in a row read two events.</li>
 </ul>
 <p><code>e</code> holds one event at a time. If two arrive before the seq reads, the
 first is gone; where every event matters, make the stream the trigger of
 a <code>seqq</code>, which queues them.</p>
+<p>A value computed from an event is as old as the event, so with <code>let v = json::read(reply)$</code> you can <code>await(v)</code> as you would <code>reply</code>. A write is
+different. It is an event of its own, a cycle after the value it writes
+was made, and nothing says how old that value was. So await the stream,
+not a variable the stream is written to:</p>
+<pre><code class="language-graphix">let mut request = 0;
+let mut wire = 0;
+wire &lt;- request;
+let reply = wire * 10;
+
+let ask = |n: i64| {
+    let answer = reply;
+    seq n { request &lt;- n; let r = await(answer); r }
+};
+
+let ask_copy = |n: i64| {
+    let mut answer = never();
+    answer &lt;- reply;
+    seq n { request &lt;- n; let r = await(answer); r }
+};
+</code></pre>
+<p><code>ask</code> answers with the reply to its own request. When it is called from
+a step, the reply to the request before still stands, and the <code>await</code>
+waits past it. <code>ask_copy</code> answers with that old reply: <code>answer &lt;- reply</code>
+writes it when the call starts, and the write is new. What a built-in
+gives in a later cycle than the one its input fired in is an event of its
+own too: each element of <code>array::iter</code>, <code>list::iter</code> and <code>range</code>, a value
+let out of a <code>queue</code>, the answer of an async call, a timer's tick.</p>
 <p><code>await</code> is a step of its own: write <code>let r = await(e);</code> and use <code>r</code>
 after, or a bare <code>await(e);</code> to wait and discard. A step written
 <code>let r = live(e)</code> does not wait, it reads what <code>e</code> holds, and the check

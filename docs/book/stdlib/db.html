@@ -174,15 +174,15 @@ orders numbers by value and before every other kind: iterating such a tree
 is not <code>array::sort</code>'s order.</p>
 <h2 id="interface"><a class="header" href="#interface">Interface</a></h2>
 <p>Stored values preserve tuple, struct, variant, list, and abstract kinds
-(using compact 1-byte kind framing), including in unions: abstract values
-carry their bare type name tag alongside their <code>Cast</code> data, so unions of
-abstract types with distinct names — such as <code>[B, i64]</code>,
-<code>[Array&lt;B&gt;, Array&lt;i64&gt;]</code>, and <code>[Meters, Feet]</code> — round-trip faithfully
-across keys, values, cursors, and subscriptions. Because the tag is the
-bare type name, <code>db::tree</code> and <code>db::txn::tree</code> require <code>PackData</code>, which
-refuses any union holding two distinct abstract types with the same bare
-name (such as <code>[Id&lt;</code>User&gt;, Id&lt;<code>Order&gt;]</code> or <code>[ma::Id, mb::Id]</code>); wrap
-colliding members in distinct variants.</p>
+(using compact 1-byte kind framing), and an abstract value carries its bare
+type name beside its <code>Cast</code> data, so a key or a value of a union type reads
+back as the member that wrote it, from a get, a cursor or a subscription.
+It is converted only when no member could have written it, as when the
+tree's type has changed since. Because the tag is the bare type name,
+<code>db::tree</code> and <code>db::txn::tree</code> require <code>PackData</code>, which refuses a union
+where two members could store the same value and mean different abstract
+types of one name by it (such as <code>[Id&lt;`User&gt;, Id&lt;`Order&gt;]</code> or
+<code>[ma::Id, mb::Id]</code>); wrap such members in distinct variants.</p>
 <p>Older unmarked records remain readable when their tree metadata is
 compatible, but an erased kind cannot be recovered at an ambiguous union.
 In particular, a tuple written by a build that erased composite kinds

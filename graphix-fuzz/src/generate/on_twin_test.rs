@@ -8,7 +8,7 @@ use super::*;
 fn on_twin_shapes_are_drawn() {
     let mut rng = Rng::new(7);
     const N: usize = 400;
-    let mut seen = [0usize; 9];
+    let mut seen = [0usize; 11];
     for _ in 0..N {
         let p = gen_on_twin(&mut rng);
         let on = p.lines().find(|l| l.starts_with("  let va = ")).unwrap();
@@ -19,6 +19,8 @@ fn on_twin_shapes_are_drawn() {
             on.contains("on let "),
             on.contains("live("),
             on.contains("*r"),
+            hand.contains("~! *r_at"),
+            hand.contains("let rr = r"),
             hand.contains("let lit"),
             on.contains("h2("),
             on.contains("select (live("),
@@ -77,4 +79,31 @@ async fn on_twin_untaken_arms_hold_and_catch_hoist_fault() {
         }
     }
     assert!(caught >= 4, "Fault::HoistUntaken caught in only {caught}/32");
+}
+
+/// A naming twin holds, and one whose other side reads the reference live trips
+/// `Pair::Twin`, so what a late read gives is compared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reference_reads_the_same_under_any_name() {
+    use crate::{Pair, check};
+    use std::time::Duration;
+
+    let timeout = Duration::from_secs(60);
+    let mut rng = Rng::new(0x0d104);
+    let (mut held, mut caught) = (0, 0);
+    while held < 12 {
+        let p = gen_on_twin(&mut rng);
+        if p.contains("let rr = r") {
+            let d = check(&p, timeout).await;
+            assert!(d.is_none(), "naming twin diverged: {d:?}\n{p}");
+            held += 1
+        }
+    }
+    for _ in 0..32 {
+        let p = gen_on_twin_faulty(&mut rng, Fault::LiveNamed);
+        if matches!(check(&p, timeout).await, Some(d) if d.pair == Pair::Twin) {
+            caught += 1
+        }
+    }
+    assert!(caught >= 4, "Fault::LiveNamed caught in only {caught}/32");
 }

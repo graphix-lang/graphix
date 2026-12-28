@@ -70,7 +70,7 @@ const CAUGHT: &str = "#seqe";
 
 /// The cells named for what the program wrote, and how many numbers
 /// precede the written name in each.
-const WRITTEN_CELLS: [(&str, usize); 8] = [
+const WRITTEN_CELLS: [(&str, usize); 7] = [
     (IMMUT_TRIGGER, 1),
     (TRIGGER, 1),
     (ENTRY_SNAPSHOT, 3),
@@ -78,7 +78,6 @@ const WRITTEN_CELLS: [(&str, usize); 8] = [
     (CAUGHT, 1),
     (on::SAMPLE, 2),
     (on::TARGET, 2),
-    (on::BOUND_READ, 2),
 ];
 
 /// Whether `cell` is an immutable `seq let` trigger cell (`#seqti<id>_<name>`).
@@ -484,17 +483,16 @@ pub const ON_TRIGGER: ArcStr = literal!("#on-trigger");
 /// `OnScope`; no source can spell it.
 pub const ON_CLOCK: ArcStr = literal!("#on-clock");
 
-/// The attribute the lowering puts on a parameter-dependent `Deref` inside a
-/// lambda written in an `on` block so the compiler clocks it to the lambda's
-/// own call events and to the event of the innermost block around the call
-/// when invoked within that `on` block; no source can spell it.
+/// The attribute the lowering puts on a `Deref` in a lambda written in an `on`
+/// block. Called within that block, it is read at the lambda's calls and at the
+/// event of the innermost block around the call; called outside it, it is an
+/// ordinary one. No source can spell it.
 pub const ON_DEREF: ArcStr = literal!("#on-deref");
 
-/// The attribute the lowering puts on a parameter-independent local `Deref`
-/// inside a lambda written in an `on` block (such as `let q = &v; *q`) so the
-/// compiler clocks it to the `on` block's event pulse when invoked within that
-/// `on` block and leaves it live if the lambda escapes; no source can spell it.
-pub const ON_EVENT_DEREF: ArcStr = literal!("#on-event-deref");
+/// The attribute the lowering puts on a `Deref` in a select arm or a guard of an
+/// `on` block's own text, which is read at the block's event; no source can
+/// spell it.
+pub const ON_ARM_DEREF: ArcStr = literal!("#on-arm-deref");
 
 /// Whether a binding is a function: a trait method, or of a function type.
 fn is_function(env: &Env, bind: &crate::env::Bind) -> bool {

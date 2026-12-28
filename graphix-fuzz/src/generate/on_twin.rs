@@ -9,6 +9,12 @@
 //! which are taken at the event, and the program compares the two: each
 //! state variable's writes and each block's value, cycle by cycle.
 //!
+//! A read through a reference is made again when the arm it is in wakes, which
+//! nothing written out by hand does without firing. So the hand-written form has
+//! none in an arm that can wake between two events, and one program in four is a
+//! naming twin instead: the block beside itself with every `*r` made through a
+//! `let` of `r`, in any arm. What a reference is called changes nothing.
+//!
 //! Not drawn: a glob `use` in the block (not modeled by the twin's
 //! syntax tree), `catch` and dynamic modules (refused), a nested `seq`.
 
@@ -38,6 +44,8 @@ pub(crate) enum Fault {
     /// Non-hoistable expressions (0-arg call, `?`, `1/0`, `&mut <const>`) in an
     /// untaken select arm are hoisted ahead of the block.
     HoistUntaken,
+    /// The other side of a naming twin reads its reference live.
+    LiveNamed,
 }
 
 #[derive(Clone, Copy)]
@@ -117,9 +125,59 @@ struct Scope {
     outer: Vec<String>,
     lams: Vec<String>,
     writers: Vec<String>,
+    /// The values and functions here that can fire between two events.
+    moving: Vec<String>,
+    /// The functions here that read through `r` where they are called.
+    through: Vec<String>,
+    /// Whether this is in an arm that can wake between two events.
+    wakes: bool,
 }
 
 impl Scope {
+    fn moves(&self, e: &E) -> bool {
+        match e {
+            E::Lit(_) | E::Outer(_) | E::State(_) | E::Deref => false,
+            E::Live(_) => true,
+            E::Own(n) => self.moving.contains(n),
+            E::Bin(a, _, b) | E::Call2(a, b) => self.moves(a) || self.moves(b),
+            E::Call(f, a) => f == "h" || self.moving.contains(f) || self.moves(a),
+            E::Sel(s, arms) => {
+                self.moves(s)
+                    || arms.iter().any(|(_, g, x)| {
+                        g.as_ref().is_some_and(|g| self.moves(g)) || self.moves(x)
+                    })
+            }
+            E::Blk(_, v, x) => self.moves(v) || self.moves(x),
+        }
+    }
+
+    /// `n` made here as `value` is.
+    fn with_value(&self, n: &str, value: &E) -> Scope {
+        let mut sc = self.with_own(n);
+        if self.moves(value) {
+            sc.moving.push(n.to_string())
+        }
+        sc
+    }
+
+    /// The function `f` made here, of `body`.
+    fn made(&mut self, f: &str, body: &E) {
+        if self.moves(body) {
+            self.moving.push(f.to_string())
+        }
+        if derefs(body) {
+            self.through.push(f.to_string())
+        }
+    }
+
+    /// Without the functions that read through `r`, where a call of one has no
+    /// hand-written form.
+    fn reads_nothing_through(&mut self) {
+        let through = &self.through;
+        self.lams.retain(|l| !through.contains(l));
+        self.writers.retain(|w| !through.contains(w));
+    }
+
     fn with_own(&self, n: &str) -> Scope {
         let mut sc = self.clone();
         sc.outer.retain(|o| o != n);
@@ -130,9 +188,28 @@ impl Scope {
     }
 }
 
+/// Whether `e` reads through `r`.
+fn derefs(e: &E) -> bool {
+    match e {
+        E::Deref => true,
+        E::Lit(_) | E::Outer(_) | E::State(_) | E::Own(_) | E::Live(_) => false,
+        E::Bin(a, _, b) | E::Call2(a, b) => derefs(a) || derefs(b),
+        E::Call(_, a) => derefs(a),
+        E::Sel(s, arms) => {
+            derefs(s)
+                || arms
+                    .iter()
+                    .any(|(_, g, x)| g.as_ref().is_some_and(derefs) || derefs(x))
+        }
+        E::Blk(_, v, x) => derefs(v) || derefs(x),
+    }
+}
+
 struct Gen<'a> {
     rng: &'a mut Rng,
     next: usize,
+    /// Whether this is a naming twin, which reads through `r` anywhere.
+    naming: bool,
 }
 
 impl Gen<'_> {
@@ -163,7 +240,7 @@ impl Gen<'_> {
                     false => self.lit(),
                 }
             }
-            11 => E::Deref,
+            11 if self.naming || !sc.wakes => E::Deref,
             _ => self.lit(),
         }
     }
@@ -198,13 +275,13 @@ impl Gen<'_> {
             }
             7 | 8 => {
                 let scrutinee = self.scrutinee(sc, depth - 1);
-                let arms = self.arms(sc, |g, sc, _| g.expr(sc, depth - 1));
+                let arms = self.arms(sc, &scrutinee, |g, sc, _| g.expr(sc, depth - 1));
                 E::Sel(Box::new(scrutinee), arms)
             }
             _ => {
                 let n = self.fresh("t");
                 let v = self.expr(sc, depth - 1);
-                let x = self.expr(&sc.with_own(&n), depth - 1);
+                let x = self.expr(&sc.with_value(&n, &v), depth - 1);
                 E::Blk(n, Box::new(v), Box::new(x))
             }
         }
@@ -222,31 +299,41 @@ impl Gen<'_> {
         }
     }
 
-    /// The arms of a select over an i64: literals, a guarded binder now
+    /// The arms of a select of `scrutinee`: literals, a guarded binder now
     /// and then, and a last arm that takes the rest. `body` is told
     /// whether its arm is the last.
     fn arms<T>(
         &mut self,
         sc: &Scope,
+        scrutinee: &E,
         mut body: impl FnMut(&mut Self, &Scope, bool) -> T,
     ) -> Vec<(Pat, Option<E>, T)> {
+        let mut sc = sc.clone();
+        sc.wakes |= sc.moves(scrutinee);
+        let guarded = chance(self.rng, 0.4).then(|| {
+            let n = self.binder(&sc, "n");
+            let inner = sc.with_value(&n, scrutinee);
+            let than = self.leaf(&inner);
+            sc.wakes |= inner.moves(&than);
+            (n.clone(), E::Bin(Box::new(E::Own(n)), ">", Box::new(than)))
+        });
+        if sc.wakes && !self.naming {
+            sc.reads_nothing_through()
+        }
         let mut arms = Vec::new();
         let first = self.rng.below(3);
         for i in 0..self.rng.below(3) {
-            arms.push((Pat::Lit(((first + i) % 3) as i64), None, body(self, sc, false)))
+            arms.push((Pat::Lit(((first + i) % 3) as i64), None, body(self, &sc, false)))
         }
-        if chance(self.rng, 0.4) {
-            let n = self.binder(sc, "n");
-            let inner = sc.with_own(&n);
-            let than = self.leaf(&inner);
-            let guard = E::Bin(Box::new(E::Own(n.clone())), ">", Box::new(than));
+        if let Some((n, guard)) = guarded {
+            let inner = sc.with_value(&n, scrutinee);
             arms.push((Pat::Bind(n), Some(guard), body(self, &inner, false)))
         }
         if chance(self.rng, 0.5) {
-            arms.push((Pat::Wild, None, body(self, sc, true)))
+            arms.push((Pat::Wild, None, body(self, &sc, true)))
         } else {
-            let n = self.binder(sc, "n");
-            let inner = sc.with_own(&n);
+            let n = self.binder(&sc, "n");
+            let inner = sc.with_value(&n, scrutinee);
             arms.push((Pat::Bind(n), None, body(self, &inner, true)))
         }
         arms
@@ -277,7 +364,7 @@ impl Gen<'_> {
         };
         let Some(wakes) = live(sc, "y") else { return self.write(sc) };
         let scrutinee = E::Bin(wakes, "%", Box::new(E::Lit(3)));
-        let arms = self.arms(sc, |g, sc, _| {
+        let arms = self.arms(sc, &scrutinee, |g, sc, _| {
             let Some(read) = live(sc, v) else { return vec![g.write(sc)] };
             let value = match g.rng.below(3) {
                 0 => E::Call2(Box::new(g.lit()), read),
@@ -333,13 +420,15 @@ impl Gen<'_> {
             }
             5 | 6 => {
                 let n = self.binder(sc, "m");
-                out.push(S::Let(n.clone(), self.value(sc, 2)));
-                *sc = sc.with_own(&n)
+                let v = self.value(sc, 2);
+                *sc = sc.with_value(&n, &v);
+                out.push(S::Let(n, v));
             }
             7 => {
                 let (g, q) = (self.fresh("g"), self.fresh("q"));
                 let read = self.lambda_body(sc, &q, 1);
                 let body = self.bin(E::Own(q.clone()), read);
+                sc.made(&g, &body);
                 out.push(S::Lam(g.clone(), q, body));
                 sc.lams.push(g)
             }
@@ -347,13 +436,14 @@ impl Gen<'_> {
                 let (w, q) = (self.fresh("w"), self.fresh("q"));
                 let read = self.lambda_body(sc, &q, 1);
                 let body = E::Bin(Box::new(E::Own(q.clone())), "+", Box::new(read));
+                sc.made(&w, &body);
                 out.push(S::Writer(w.clone(), q, self.rng.below(STATES), body));
                 out.push(S::Do(w.clone(), self.value(sc, 1)));
                 sc.writers.push(w)
             }
             9..=11 => {
                 let scrutinee = self.scrutinee(sc, 1);
-                let arms = self.arms(sc, |g, sc, last| {
+                let arms = self.arms(sc, &scrutinee, |g, sc, last| {
                     let n = match last && chance(g.rng, 0.4) {
                         true => 0,
                         false => 1 + g.rng.below(2),
@@ -366,7 +456,8 @@ impl Gen<'_> {
                 let inner = self.block(Some(sc), depth - 1);
                 let bind = chance(self.rng, 0.4).then(|| self.fresh("v"));
                 if let Some(n) = &bind {
-                    sc.own.push(n.clone())
+                    sc.own.push(n.clone());
+                    sc.moving.push(n.clone())
                 }
                 out.push(S::On(bind, Box::new(inner)))
             }
@@ -407,7 +498,16 @@ impl Gen<'_> {
             outer,
             lams: parent.map(|p| p.lams.clone()).unwrap_or_default(),
             writers: parent.map(|p| p.writers.clone()).unwrap_or_default(),
+            moving: parent.map(|p| p.moving.clone()).unwrap_or_default(),
+            through: parent.map(|p| p.through.clone()).unwrap_or_default(),
+            wakes: false,
         };
+        // the names of the block around it are its samples, and its functions
+        // are still functions
+        sc.moving.retain(|m| sc.lams.contains(m));
+        if !self.naming {
+            sc.reads_nothing_through()
+        }
         let mut body = Vec::new();
         for _ in 0..2 + self.rng.below(4) {
             self.stmt(&mut sc, depth, &mut body)
@@ -443,71 +543,88 @@ fn arm_body(stmts: Vec<String>) -> String {
     }
 }
 
-/// The block as written.
-fn on_e(e: &E) -> String {
-    match e {
-        E::Lit(n) => n.to_string(),
-        E::Outer(v) | E::Own(v) => v.clone(),
-        E::State(i) => format!("a{i}"),
-        E::Live(v) => format!("live({v})"),
-        E::Deref => "*r".to_string(),
-        E::Bin(a, op, b) => format!("({} {op} {})", on_e(a), on_e(b)),
-        E::Call(f, a) => format!("{f}({})", on_e(a)),
-        E::Call2(a, b) => format!("h2({}, {})", on_e(a), on_e(b)),
-        E::Sel(s, arms) => {
-            let arms: Vec<String> = arms
-                .iter()
-                .map(|(p, g, x)| arm(p, g.as_ref().map(on_e), on_e(x)))
-                .collect();
-            format!("select {} {{ {} }}", on_e(s), arms.join(", "))
-        }
-        E::Blk(n, v, x) => format!("{{ let {n} = {}; {} }}", on_e(v), on_e(x)),
-    }
+/// The block as written, over one side's state.
+#[derive(Clone, Copy)]
+struct On {
+    side: char,
+    /// How it reads through `r`.
+    deref: &'static str,
 }
 
-fn on_s(s: &S) -> String {
-    match s {
-        S::Write(i, e) => format!("a{i} <- {}", on_e(e)),
-        S::Let(n, e) => format!("let {n} = {}", on_e(e)),
-        S::Lam(g, q, e) => format!("let {g} = |{q}: i64| {}", on_e(e)),
-        S::Writer(w, q, i, e) => format!("let {w} = |{q}: i64| a{i} <- {}", on_e(e)),
-        S::Do(w, e) => format!("{w}({})", on_e(e)),
-        S::Sel(sc, arms) => {
-            let arms: Vec<String> = arms
-                .iter()
-                .map(|(p, g, body)| {
-                    let body = arm_body(body.iter().map(on_s).collect());
-                    arm(p, g.as_ref().map(on_e), body)
-                })
-                .collect();
-            format!("select {} {{ {} }}", on_e(sc), arms.join(", "))
-        }
-        S::On(None, b) => on_block(b),
-        S::On(Some(n), b) => format!("let {n} = {}", on_block(b)),
-        S::Untaken(kind, i, e) => {
-            let dead = match kind {
-                UntakenKind::ZeroCall => format!("{{ let u = booma(); a{i} <- u }}"),
-                UntakenKind::QopCast => {
-                    format!("{{ let u = cast<i64>(\"bad\")?; a{i} <- u }}")
-                }
-                UntakenKind::DivZero => format!("{{ let u = 1 / 0; a{i} <- u }}"),
-                UntakenKind::MutConst => {
-                    format!("{{ let mr = &mut 0; *mr <- 7; a{i} <- *mr }}")
-                }
-            };
-            format!("select flg {{ true => {dead}, false => a{i} <- {} }}", on_e(e))
+impl On {
+    fn e(self, e: &E) -> String {
+        match e {
+            E::Lit(n) => n.to_string(),
+            E::Outer(v) | E::Own(v) => v.clone(),
+            E::State(i) => format!("{}{i}", self.side),
+            E::Live(v) => format!("live({v})"),
+            E::Deref => self.deref.to_string(),
+            E::Bin(a, op, b) => format!("({} {op} {})", self.e(a), self.e(b)),
+            E::Call(f, a) => format!("{f}({})", self.e(a)),
+            E::Call2(a, b) => format!("h2({}, {})", self.e(a), self.e(b)),
+            E::Sel(s, arms) => {
+                let arms: Vec<String> = arms
+                    .iter()
+                    .map(|(p, g, x)| arm(p, g.as_ref().map(|g| self.e(g)), self.e(x)))
+                    .collect();
+                format!("select {} {{ {} }}", self.e(s), arms.join(", "))
+            }
+            E::Blk(n, v, x) => format!("{{ let {n} = {}; {} }}", self.e(v), self.e(x)),
         }
     }
-}
 
-fn on_block(b: &Block) -> String {
-    let head = match &b.clock {
-        Clock::Name(n) => n.clone(),
-        Clock::Expr(e) => e.clone(),
-        Clock::Let(p, e) => format!("let {p} = {e}"),
-    };
-    let body: Vec<String> = b.body.iter().map(on_s).collect();
-    format!("on {head} {{ {}; {} }}", body.join("; "), on_e(&b.tail))
+    fn s(self, s: &S) -> String {
+        let a = self.side;
+        match s {
+            S::Write(i, e) => format!("{a}{i} <- {}", self.e(e)),
+            S::Let(n, e) => format!("let {n} = {}", self.e(e)),
+            S::Lam(g, q, e) => format!("let {g} = |{q}: i64| {}", self.e(e)),
+            S::Writer(w, q, i, e) => {
+                format!("let {w} = |{q}: i64| {a}{i} <- {}", self.e(e))
+            }
+            S::Do(w, e) => format!("{w}({})", self.e(e)),
+            S::Sel(sc, arms) => {
+                let arms: Vec<String> = arms
+                    .iter()
+                    .map(|(p, g, body)| {
+                        let body = arm_body(body.iter().map(|s| self.s(s)).collect());
+                        arm(p, g.as_ref().map(|g| self.e(g)), body)
+                    })
+                    .collect();
+                format!("select {} {{ {} }}", self.e(sc), arms.join(", "))
+            }
+            S::On(None, b) => self.block(b),
+            S::On(Some(n), b) => format!("let {n} = {}", self.block(b)),
+            S::Untaken(kind, i, e) => {
+                let dead = match kind {
+                    UntakenKind::ZeroCall => {
+                        format!("{{ let u = boom{a}(); {a}{i} <- u }}")
+                    }
+                    UntakenKind::QopCast => {
+                        format!("{{ let u = cast<i64>(\"bad\")?; {a}{i} <- u }}")
+                    }
+                    UntakenKind::DivZero => format!("{{ let u = 1 / 0; {a}{i} <- u }}"),
+                    UntakenKind::MutConst => {
+                        format!("{{ let mr = &mut 0; *mr <- 7; {a}{i} <- *mr }}")
+                    }
+                };
+                format!(
+                    "select flg {{ true => {dead}, false => {a}{i} <- {} }}",
+                    self.e(e)
+                )
+            }
+        }
+    }
+
+    fn block(self, b: &Block) -> String {
+        let head = match &b.clock {
+            Clock::Name(n) => n.clone(),
+            Clock::Expr(e) => e.clone(),
+            Clock::Let(p, e) => format!("let {p} = {e}"),
+        };
+        let body: Vec<String> = b.body.iter().map(|s| self.s(s)).collect();
+        format!("on {head} {{ {}; {} }}", body.join("; "), self.e(&b.tail))
+    }
 }
 
 /// Whether anything in `e` fires once the event's rule is applied to it: a
@@ -554,19 +671,19 @@ impl Hand<'_> {
     }
 
     fn root(&mut self, e: &E) -> String {
-        let s = self.e(e, false);
+        let s = self.e(e, None);
         self.fired(e, s)
     }
 
-    fn call(&mut self, f: &str, arg: &E, lambda: bool) -> String {
-        let s = self.e(arg, lambda);
-        match lambda {
-            true => format!("{f}({s})"),
-            false => format!("{f}({})", self.fired(arg, s)),
+    fn call(&mut self, f: &str, arg: &E, param: Option<&str>) -> String {
+        let s = self.e(arg, param);
+        match param {
+            Some(_) => format!("{f}({s})"),
+            None => format!("{f}({})", self.fired(arg, s)),
         }
     }
 
-    fn e(&mut self, e: &E, lambda: bool) -> String {
+    fn e(&mut self, e: &E, param: Option<&str>) -> String {
         match e {
             E::Lit(n) => n.to_string(),
             E::Outer(v) if self.fault == Fault::LiveOuter => v.clone(),
@@ -576,17 +693,20 @@ impl Hand<'_> {
             E::Deref if self.fault == Fault::LiveOuter => "*r".to_string(),
             E::Deref => {
                 let r = self.at("r");
-                self.sample(format!("rd_at{}", self.id), format!("*{r}"))
+                match param {
+                    Some(q) => format!("(({q}, {}) ~! *{r})", self.clock),
+                    None => self.sample(format!("rd_at{}", self.id), format!("*{r}")),
+                }
             }
             E::Bin(a, op, b) => {
-                format!("({} {op} {})", self.e(a, lambda), self.e(b, lambda))
+                format!("({} {op} {})", self.e(a, param), self.e(b, param))
             }
-            E::Call(f, a) => self.call(f, a, lambda),
+            E::Call(f, a) => self.call(f, a, param),
             E::Call2(a, b) => {
-                let (sa, sb) = (self.e(a, lambda), self.e(b, lambda));
+                let (sa, sb) = (self.e(a, param), self.e(b, param));
                 // the fault leaves a constant bare beside an argument that fires
                 let bare = self.fault == Fault::BareArg && (fires(a) || fires(b));
-                match lambda || bare {
+                match param.is_some() || bare {
                     true => format!("h2({sa}, {sb})"),
                     false => {
                         let (sa, sb) = (self.fired(a, sa), self.fired(b, sb));
@@ -599,8 +719,8 @@ impl Hand<'_> {
                 let arms: Vec<String> = arms
                     .iter()
                     .map(|(p, g, x)| {
-                        let g = g.as_ref().map(|g| self.e(g, false));
-                        arm(p, g, self.e(x, false))
+                        let g = g.as_ref().map(|g| self.e(g, None));
+                        arm(p, g, self.e(x, None))
                     })
                     .collect();
                 format!("select {s} {{ {} }}", arms.join(", "))
@@ -615,17 +735,17 @@ impl Hand<'_> {
         match s {
             S::Write(i, e) => format!("b{i} <- {}", self.root(e)),
             S::Let(n, e) => format!("let {n} = {}", self.root(e)),
-            S::Lam(g, q, e) => format!("let {g} = |{q}: i64| {}", self.e(e, true)),
+            S::Lam(g, q, e) => format!("let {g} = |{q}: i64| {}", self.e(e, Some(q))),
             S::Writer(w, q, i, e) => {
-                format!("let {w} = |{q}: i64| b{i} <- {}", self.e(e, true))
+                format!("let {w} = |{q}: i64| b{i} <- {}", self.e(e, Some(q)))
             }
-            S::Do(w, e) => self.call(w, e, false),
+            S::Do(w, e) => self.call(w, e, None),
             S::Sel(sc, arms) => {
                 let sc = self.root(sc);
                 let arms: Vec<String> = arms
                     .iter()
                     .map(|(p, g, body)| {
-                        let g = g.as_ref().map(|g| self.e(g, false));
+                        let g = g.as_ref().map(|g| self.e(g, None));
                         arm(p, g, arm_body(body.iter().map(|s| self.s(s)).collect()))
                     })
                     .collect();
@@ -732,9 +852,17 @@ pub(crate) fn gen_on_twin_faulty(rng: &mut Rng, fault: Fault) -> String {
     let k = event(rng, end);
     let j = event(rng, end);
     let late = 2 + rng.below(end / 2);
-    let block = Gen { rng, next: 0 }.block(None, 1);
-    let on = on_block(&block);
-    let hand = hand_block(&block, fault, &mut 0);
+    let naming = match fault {
+        Fault::None => chance(rng, 0.25),
+        fault => fault == Fault::LiveNamed,
+    };
+    let block = Gen { rng, next: 0, naming }.block(None, 1);
+    let on = On { side: 'a', deref: "*r" }.block(&block);
+    let hand = match (naming, fault) {
+        (false, _) => hand_block(&block, fault, &mut 0),
+        (true, Fault::LiveNamed) => On { side: 'b', deref: "live(*r)" }.block(&block),
+        (true, _) => On { side: 'b', deref: "{ let rr = r; *rr }" }.block(&block),
+    };
     let mut code = format!(
         "{{
   let mut c = 0;

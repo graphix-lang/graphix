@@ -275,7 +275,7 @@ impl Apply for Once {
         match seam_tick(x) {
             Some(tv) if !self.done =&gt; {
                 self.done = true;
-                self.out.set(TagValue::fired(tv.value_cloned()))
+                self.out.set(tv.clone())
             }
             _ =&gt; self.out.ride(),
         }
@@ -328,8 +328,16 @@ returns. <code>seam_tick</code> is <code>Some</code> only for a <code>Fired</cod
 that advances a builtin's state; <code>seam_value</code> is <code>Some</code> for any
 delivery holding a value, fired or stale, for an argument read as
 configuration; <code>seam_arg</code> updates an argument node and returns its
-value and whether it fired. Every argument is updated every cycle,
+value and how it fired, a <code>Tag</code>. Every argument is updated every cycle,
 before any early return.</p>
+<p>A <code>Fired</code> value may be an old event: a step of a <code>seq</code> that calls a
+function delivers what stands outside it <code>Fired</code>, marked as caught up,
+and <code>await</code> waits past what is so marked. <code>once</code> hands on the
+<code>TagValue</code> it was given, mark and all. A built-in that computes a new
+value from an argument keeps the argument's tag,
+<code>TagValue::tagged(result, tv.tag())</code>, or the <code>join</code> of the tags when it
+has several. <code>TagValue::fired</code> makes a new event, and is for one that is
+the built-in's own: a timer's tick, a reply from the network.</p>
 <p><code>sleep</code> is called when the node's select arm is unselected, and sleep
 is a pause: values and other semantic state are kept, so the node
 resumes from them when the arm wakes, and a wake starts nothing an

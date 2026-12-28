@@ -112,12 +112,9 @@ pub struct GXLambda {
     outer_on_call: Option<(BindId, ExprId)>,
 }
 
-/// `(has_call, has_event)` for `ON_DEREF` / `ON_EVENT_DEREF` derefs in `e`:
-/// `has_call` descends into nested lambdas (so an enclosing lambda creates a
-/// call clock for nested 0-arg/constant-arg closures reading its parameters);
-/// `has_event` inspects only this lambda's direct body. Both skip `seq`/`on`
-/// blocks, modules, and `live` escapes.
-fn body_on_deref_kinds(e: &Expr, in_nested: bool) -> (bool, bool) {
+/// Whether `e`, a lambda's body, reads through a reference on a call clock
+/// (`ON_DEREF`), in a lambda it makes too, which a call of this one may run.
+fn call_clocked(e: &Expr) -> bool {
     crate::stack::ensure_sufficient(|| {
         if matches!(
             e.kind,
@@ -125,27 +122,15 @@ fn body_on_deref_kinds(e: &Expr, in_nested: bool) -> (bool, bool) {
                 | expr::ExprKind::Module { .. }
                 | expr::ExprKind::Live(_)
         ) {
-            return (false, false);
+            return false;
         }
-        let next_nested = in_nested || matches!(e.kind, expr::ExprKind::Lambda(_));
-        let mut call = false;
-        let mut event = false;
-        if matches!(e.kind, expr::ExprKind::Deref(_))
-            && let Some(d) = &e.dec
-        {
-            for a in d.attrs.iter() {
-                call |= a.name == expr::seq::ON_DEREF;
-                if !in_nested {
-                    event |= a.name == expr::seq::ON_EVENT_DEREF;
-                }
-            }
-        }
-        e.for_each_child(&mut |c| {
-            let (cc, ce) = body_on_deref_kinds(c, next_nested);
-            call |= cc;
-            event |= ce;
-        });
-        (call, event)
+        let marked = |d: &Arc<expr::Decorations>| {
+            d.attrs.iter().any(|a| a.name == expr::seq::ON_DEREF)
+        };
+        let mut found = matches!(e.kind, expr::ExprKind::Deref(_))
+            && e.dec.as_ref().is_some_and(marked);
+        e.for_each_child(&mut |c| found = found || call_clocked(c));
+        found
     })
 }
 
@@ -700,13 +685,12 @@ impl GXLambda {
             .and_then(|d| d.scope.dynamic.on_scope())
             .cloned();
         let (on_call, outer_on_call, body_scope) = match (&typing, def_on_raw) {
-            (Typing::Definition, _) => (None, None, scope.with_on_clocks(None, None)),
+            (Typing::Definition, _) => (None, None, scope.with_on_call(None)),
             // A helper defined outside every `on` block passes the caller's
             // active `on` clocks through to callbacks it invokes.
             (_, None) => (None, None, scope.clone()),
             (_, Some(os)) if scope.dynamic.has_on_scope(&os) => {
-                let (has_call, has_event) = body_on_deref_kinds(&body, false);
-                let on_event = has_event.then(|| os.clock()).flatten();
+                let has_call = call_clocked(&body);
                 let caller_clock = scope.dynamic.on_call();
                 let (on_call, outer_on_call, body_call) = match (has_call, caller_clock) {
                     (false, _) => (None, None, caller_clock),
@@ -716,9 +700,9 @@ impl GXLambda {
                         (Some(own_clock), outer.map(|o| (o, tid)), Some(own_clock))
                     }
                 };
-                (on_call, outer_on_call, scope.with_on_clocks(body_call, on_event))
+                (on_call, outer_on_call, scope.with_on_call(body_call))
             }
-            (_, Some(_)) => (None, None, scope.with_on_clocks(None, None)),
+            (_, Some(_)) => (None, None, scope.with_on_call(None)),
         };
         let build = |ctx: &mut CompileCtx, _argpats: &[StructPatternNode]| {
             let outer = ctx.body.as_mut().map(|b| {

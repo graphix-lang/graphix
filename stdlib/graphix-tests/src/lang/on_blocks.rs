@@ -228,16 +228,79 @@ run!(
     prints("[i64:-1, i64:2, i64:5, i64:7]")
 );
 
-// And in an arm that wakes between two events: the arm slept through the
-// events at 5 and 7, and reads the value they took.
+// And where the read runs: in an arm that wakes between two events it is made at
+// the wake, so each entry at an even step gives that step.
 run!(
-    a_reference_read_in_an_arm_that_wakes_late_is_the_last_events,
+    a_reference_read_in_an_arm_is_made_when_the_arm_wakes,
     clocked!(
         "let r = &step; let mut out = -1; \
          on k { out <- select live(step) % 2 { 0 => *r, _ => -5 } }; \
          array::group(out, |i, _| i == 9)"
     ),
-    prints("[i64:-1, i64:-5, i64:2, i64:-5, i64:2, i64:-5, i64:5, i64:-5, i64:7]")
+    prints("[i64:-1, i64:-5, i64:2, i64:-5, i64:4, i64:-5, i64:6, i64:-5, i64:8]")
+);
+
+// What a reference is called says nothing of when it is read. The event is at 5,
+// where the target is 10; it is 20 from 9, the late rows call at 9 and the arms
+// are taken at 11. The target's own value at the event is a read of the variable,
+// or of a `let` of `*one` at the head of the block.
+run!(
+    a_reference_reads_when_the_read_runs_whatever_it_is_called,
+    r#"{
+    let mut step = 0;
+    step <- select step { n if n < 20 => n + 1, _ => never() };
+    let open = select step { 5 => 1, _ => never() };
+    let mut cell = 10;
+    cell <- select step { 8 => 20, _ => never() };
+    let mut show = false;
+    show <- select step { 10 => true, _ => never() };
+    let one = &cell;
+    let fetch = |x: i64| -> Array<i64> {
+        let mut a = never();
+        let mut b = never();
+        let mut c = never();
+        let mut d = never();
+        a <- x;
+        b <- a;
+        c <- b;
+        d <- c;
+        select d { _ => [0] }
+    };
+    let rows = (
+        on open { array::map(fetch(open), |_| *one) },
+        on open { array::map(fetch(open), |_| { let q = one; *q }) },
+        on open { let q = one; array::map(fetch(open), |_| *q) },
+        on open { let read = |r: &i64| *r; array::map(fetch(open), |_| read(one)) }
+    );
+    let arms = (
+        on open { select live(show) { true => *one, false => 0 } },
+        on open { select live(show) { true => { let q = one; *q }, false => 0 } },
+        on open { let q = one; select live(show) { true => *q, false => 0 } }
+    );
+    let callback_arms = (
+        on open { array::map([0], |_| select live(show) { true => *one, false => 0 }) },
+        on open {
+            array::map([0], |_| select live(show) { true => { let q = one; *q }, false => 0 })
+        },
+        on open {
+            array::map([0], |_| { let q = one; select live(show) { true => *q, false => 0 } })
+        }
+    );
+    let awake = on open { let q = one; (*q, *one) };
+    let at_the_event = (
+        on open { let v = *one; array::map(fetch(open), |_| v) },
+        on open { let v = *one; select live(show) { true => v, false => 0 } },
+        on open { array::map(fetch(open), |_| cell) },
+        on open { select live(show) { true => cell, false => 0 } }
+    );
+    select step {
+        s@ 20 => s ~! (rows, arms, callback_arms, awake, at_the_event),
+        _ => never()
+    }
+}"#,
+    prints(
+        "[[[i64:20], [i64:20], [i64:20], [i64:20]], [i64:20, i64:20, i64:20], [[i64:20], [i64:20], [i64:20]], [i64:10, i64:10], [[i64:10], i64:10, [i64:10], i64:10]]"
+    )
 );
 
 // An on block nested in another is clocked by its own event alone.
@@ -446,8 +509,8 @@ run!(
     prints("[[i64:4, i64:0, i64:30], [i64:7, i64:0, i64:70], [i64:8, i64:555, i64:70]]")
 );
 
-// x-on-fresh-07: compound derefs and derefs in lambdas inside `on` stay clocked and
-// stand across woken arms.
+// Compound derefs and derefs in lambdas are read at the event, and in an arm that
+// wakes later at the wake.
 run!(
     on_compound_and_lambda_derefs_are_clocked,
     r#"{
@@ -479,7 +542,7 @@ run!(
     (at4, at8)
 }"#,
     prints(
-        "[[i64:30, i64:30, i64:30, i64:30, i64:30, i64:30, i64:30, i64:30, i64:30, i64:31], [i64:70, i64:70, i64:70, i64:70, i64:70, i64:71]]"
+        "[[i64:30, i64:30, i64:30, i64:30, i64:30, i64:40, i64:40, i64:40, i64:40, i64:31], [i64:70, i64:70, i64:70, i64:70, i64:70, i64:71]]"
     )
 );
 
@@ -732,7 +795,7 @@ run!(
 );
 
 // Callbacks invoked inside an `on` block answer when late rows arrive, read the
-// event's value in an arm that wakes later, do not leak target writes between
+// target anew in an arm that wakes later, do not leak target writes between
 // calls, do not pay a bottom target late, and update on the next event.
 run!(
     rev1227_32_on_callback_late_rows_and_arms,
@@ -827,7 +890,7 @@ run!(
     }
 }"#,
     prints(
-        r#"[[[i64:7, [i64:10]], [i64:25, [i64:30]], [i64:27, [i64:30]]], [[i64:5, [i64:0]], [i64:11, [i64:10]], [i64:25, [i64:30]]], [[i64:7, i64:10], [i64:25, i64:30], [i64:27, i64:30]], [i64:10], [i64:30], [[i64:5, i64:11], [i64:25, i64:31]], [[i64:7, [i64:10]], [i64:25, [i64:30]]], [[i64:25, [i64:99]]], [[i64:7, [i64:10]], [i64:25, [i64:30]], [i64:27, [i64:30]]]]"#
+        r#"[[[i64:7, [i64:10]], [i64:25, [i64:30]], [i64:27, [i64:30]]], [[i64:5, [i64:0]], [i64:11, [i64:20]], [i64:25, [i64:30]]], [[i64:7, i64:10], [i64:25, i64:30], [i64:27, i64:30]], [i64:20], [i64:30], [[i64:5, i64:11], [i64:25, i64:31]], [[i64:7, [i64:10]], [i64:25, [i64:30]], [i64:27, [i64:30]]], [[i64:25, [i64:99]]], [[i64:7, [i64:10]], [i64:25, [i64:30]], [i64:27, [i64:30]]]]"#
     )
 );
 
@@ -937,10 +1000,10 @@ run!(
     )
 );
 
-// Waking a sleeping `select` arm between `on` events keeps the cached deref
-// value (without leaking referent writes), re-reading only if an `on` event
-// fired while asleep; `OnClock::Event` follows local reference target writes
-// (`q <- p`); nested 0-arg and constant-arg lambdas inherit their enclosing
+// A `select` arm that wakes between `on` events reads its target anew, whether or
+// not an event fired while it slept, and a lambda's read in a block that sleeps
+// whole does too, where the block's own is a sample and stands; a read follows a
+// local reference that is written (`q <- p`); nested 0-arg and constant-arg lambdas inherit their enclosing
 // lambda's call clock (including across a non-`on` helper).
 run!(
     rev1227_32_on_callback_wake_rebind_and_outer_call_clock,
@@ -1105,7 +1168,7 @@ run!(
     }
 }"#,
     prints(
-        r#"[[i64:10, i64:11, [i64:11], i64:11], [i64:21, [i64:21], i64:21], [i64:20, i64:22, [i64:21], i64:21], [i64:11, i64:-1, i64:11, i64:22, i64:-1, i64:22, i64:33], [i64:11, i64:-1, i64:11, i64:22, i64:-1, i64:22, i64:33], [i64:0, i64:10, i64:100, i64:200, i64:200, i64:300, i64:300], [i64:0, i64:10, i64:100, i64:200, i64:300], [i64:0, i64:11, i64:22, i64:33], [i64:0, i64:12, i64:23, i64:34], [i64:0, i64:12, i64:23, i64:34]]"#
+        r#"[[i64:20, i64:21, [i64:21], i64:21], [i64:21, [i64:21], i64:21], [i64:30, i64:32, [i64:31], i64:31], [i64:11, i64:-1, i64:11, i64:22, i64:-1, i64:22, i64:33], [i64:11, i64:-1, i64:21, i64:22, i64:-1, i64:32, i64:33], [i64:0, i64:10, i64:100, i64:200, i64:200, i64:300, i64:300], [i64:0, i64:10, i64:100, i64:200, i64:300], [i64:0, i64:11, i64:22, i64:33], [i64:0, i64:12, i64:23, i64:34], [i64:0, i64:12, i64:23, i64:34]]"#
     )
 );
 
@@ -1301,13 +1364,13 @@ run!(
     )
 );
 
-// A lambda of the block reads through a reference it holds at the event, and an
-// arm of it that wakes later finds that value, whether or not it was awake at the
-// event; called outside the block it reads live. `v` is 10 at the first event, 20
-// from 7 and 30 at the second; the arm is first taken at 10 and sleeps through the
-// second event.
+// A lambda of the block reads through a reference at the event, and an arm of it
+// that wakes later reads then, whether or not it was awake at the event; called
+// outside the block it reads live. `v` is 10 at the first event, 20 from 7, 30 from
+// 13 and 40 from 19; the arm is first taken at 10, sleeps through the second event
+// and wakes at 21. The guard is consulted throughout, so it reads at the events.
 run!(
-    on_lambda_arm_deref_is_the_events_value,
+    on_lambda_arm_deref_is_read_when_the_arm_wakes,
     r#"{
     let mut step = 0;
     step <- select step { n if n < 30 => n + 1, _ => never() };
@@ -1361,13 +1424,14 @@ run!(
     select step { 30 => (out, raised), _ => never() }
 }"#,
     prints(
-        r#"[[[[i64:10], i64:0, i64:10, i64:11, [i64:10], i64:11, i64:20], [[i64:10], i64:0, i64:10, i64:11, [i64:10], i64:11, i64:30], [[i64:30], i64:1, i64:30, i64:31, [i64:30], i64:31, i64:40]], "`NullError(\"(*p)\")"]"#
+        r#"[[[[i64:20], i64:0, i64:20, i64:21, [i64:20], i64:21, i64:20], [[i64:20], i64:0, i64:20, i64:21, [i64:20], i64:21, i64:30], [[i64:40], i64:1, i64:40, i64:41, [i64:40], i64:41, i64:40]], "`NullError(\"(*p)\")"]"#
     )
 );
 
 // A guard that holds a select of its own reads the reference its arm's pattern
-// binds, at the event. `v` is 10 at the first event, 20 from 7 and 30 at the second;
-// `show` is true from 10. The arm is taken at every event, its inner arms from 10.
+// binds, at the event and when its arm wakes. `v` is 10 at the first event, 20 from
+// 7 and 30 at the second; `show` is true from 10, where the guard's inner arm finds
+// 20, so the second arm is taken and reads it too.
 run!(
     on_lambda_guard_with_a_select_reads_its_patterns_reference,
     r#"{
@@ -1391,7 +1455,7 @@ run!(
     out <- select step { s@ 8 | s@ 11 | s@ 14 | s@ 22 => array::push(out, s ~! f), _ => never() };
     select step { 30 => out, _ => never() }
 }"#,
-    prints("[[i64:0], [i64:10], [i64:10], [i64:-30]]")
+    prints("[[i64:0], [i64:-20], [i64:-20], [i64:-30]]")
 );
 
 // An arm that slept through events reads its call's parameter anew when it
@@ -1425,11 +1489,12 @@ run!(
     )
 );
 
-// Waking an arm between two events reads nothing anew and is no call: a place
-// whose key moved during the sleep keeps the event's value, and a closure called
-// with no argument writes at the events alone.
+// Waking an arm between two events is no call: a closure called with no argument
+// writes at the events alone. A place whose key moved during the sleep is read anew
+// in an arm of the block and in a lambda; the block's own read is a sample of the
+// event, and stands while the whole block sleeps.
 run!(
-    on_param_deref_rides_a_wake_between_events,
+    on_param_deref_is_read_at_a_wake_between_events,
     r#"{
     let mut step = 0;
     step <- select step { n if n < 30 => n + 1, _ => never() };
@@ -1462,7 +1527,7 @@ run!(
     select step { 30 => out, _ => never() }
 }"#,
     prints(
-        "[[i64:10, i64:10, i64:10, i64:1], [i64:10, i64:10, i64:10, i64:1], [i64:20, i64:20, i64:20, i64:2], [i64:20, i64:20, i64:20, i64:2]]"
+        "[[i64:10, i64:10, i64:10, i64:1], [i64:10, i64:20, i64:20, i64:1], [i64:20, i64:20, i64:20, i64:2], [i64:20, i64:30, i64:30, i64:2]]"
     )
 );
 

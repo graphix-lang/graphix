@@ -776,7 +776,10 @@ on let (x, y) = click { cursor <- (x, y) }
 - Every binding outside the block that its text reads is its value at
   the event, each alone: one with no value yet stops only what reads it,
   and is never paid later (use `~` by hand where a late payment is
-  wanted). `*r` is read at the event too.
+  wanted). `*r` is read when the read runs, whatever the reference is
+  called: at the event, at each call of a lambda it is in, and when an
+  arm it is in wakes. For the target's value at the event, read the
+  variable itself or write `let v = *r` at the head of the block.
 - A constant acts once an event: `menu_sel <- 0`, the answer `` `Stop ``,
   a call whose arguments are all constants. Between two events it stands,
   as a read of a binding that held it does, in an arm a `live` read wakes
