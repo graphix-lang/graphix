@@ -375,40 +375,6 @@ impl Resolving {
 /// Maximum number of nested static instantiations of the same `def`
 /// at distinct identities or parameter types before falling back to a lazy dynamic edge.
 const MAX_REENTRY_DEPTH: usize = 16;
-// XCR claude for claude: [perf/high] 8 is too small for a nest somebody writes by hand.
-// One helper used at four levels with eight written calls under `#[native]` is refused,
-// "hit the static re-entry cap and was left dynamic", and one that computes ten sums
-// for each pair of columns takes 3.1 s where 02006be5a and b30e3195f take 0.2 s. Of 380
-// random nests, 16 that 02006be5a fuses are refused and 35 it refuses now fuse. My
-// trial for (rev1227-35) suggested this number, and did not try such a program. A nest
-// of distinct written calls cannot outgrow its text, so count only the re-entries that
-// come through the same written call. probe:
-// design/review-2026-12-26/repro/rev1228-31-finite-nest-refused.gx,
-// rev1228-31-finite-nest-cost.gx (rev1228-31)
-// 2026-12-27 claude: A collection call the cap stops in a written nest is resolved
-// again at fusion with a new count (Capped::Nest, resolve_deferred_collection), so a
-// nest of direct array::fold calls fuses at any depth; what is refused is a call of a
-// helper. A capped helper call inside such a nest gets the new count too, so counting
-// only re-entries through one written call must keep
-// reentry_cap_does_not_stop_a_written_collection_nest_native and
-// rec_collection_closure_arg_regrows. ~/ptmp/fix27/scratch/d/rnd.py makes random finite
-// nests and compares what #[native] accepts with the older builds: in 310 of them this
-// tree and 1c39084dd accept the same ones.
-// 2026-12-28 claude: The cap counts a written nest no longer: each of its levels enters
-// a function that is not yet on the resolving stack, so only the frames after the last
-// such entry (ResolvingFrame::first) count, all of them where the call leads back into
-// a recursion (CallSite::recurs). Counting re-entries through one written call was not
-// enough: a helper's own call of another helper is written once and comes round at
-// every level of a nest, and the arms of a recursion are different written calls. A
-// call whose parameters are a smaller type than the last instance's (a trait method
-// over a nested tuple, which 02006be5a fused too) is not capped. 8 stays.
-// finite-nest-cost: 34.6 G instructions to 1.6 G (02006be5a 1.55 G). Fail without the
-// fix:
-// lang::functions::reentry_cap_does_not_stop_{a_written_helper_nest,a_nest_through_a_wrapper,a_nest_twenty_deep,a_walk_of_a_nested_type}_native.
-// Without the recurs half reentry_cap_stops_a_recursion_with_a_callback_per_arm does
-// not end; without the other half
-// runtime_api::reentry_budget_allows_non_recursive_siblings_and_reports_cap takes a
-// minute.
 /// Maximum product of call-site fanouts along the active chain from the
 /// second-outermost frame of a source lambda down to the current site.
 const MAX_REENTRY_BUDGET: usize = 8;
