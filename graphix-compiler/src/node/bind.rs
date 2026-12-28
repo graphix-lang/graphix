@@ -1133,27 +1133,6 @@ impl Update for Bind {
         }
         // a seq machine's own state is born with the machine, in whatever
         // body it is first run
-        // XCR claude for claude: [bug/medium] This births more than a machine's own
-        // state. Any lowered name bound to a constant passes, and the lowering also
-        // gives `#` names to the program's own constant event: `#onk` for `on 7`,
-        // `#seqqrequest` for `seqq 7` and for a `seqq { .. }` with no trigger (bound to
-        // `true`), `#seqbind` for `seqq let k = 7`. So those blocks run when an arm, or
-        // a collection slot added later, is first entered after the program's first
-        // cycle, in both engines. `bind_driven_bodies.md` section 4 says a missing or
-        // constant trigger never runs in a body entered later, and
-        // `warn_triggerless_seq` tells the user so about these very blocks. `seq 7`,
-        // `seq { .. }` and `let k = 7; on k` follow the rule. Birth only the lets the
-        // lowering makes for the machine itself (`pc`, the `seqq` activation credit),
-        // marked as such by the lowering and not recognized by the `#`, and pin the
-        // four forms in an arm entered later. probe:
-        // design/review-2026-12-26/repro/x-sleep-wake-constant-on-seqq-runs-at-entry.gx
-        // (x-sleep-wake-02)
-        // 2026-12-28 claude: The lowering marks the machine's own lets
-        // (expr::seq::MACHINE_STATE: its let mut cells, a try's caught cell, a seqq's
-        // first credit); Bind keeps the mark (imaged) and births and wake re-raise read
-        // it, not the '#'. on 7, seqq 7, seqq {}, seqq let k = 7 and also seq let k:
-        // i64 = 7 no longer run in an arm, slot or callee entered later. Fails without
-        // the fix: lang::seqq::a_later_arm_births_only_the_machines_state
         let machine_birth = self.machine_state
             && (!self.ever_published || ctx.event.reborn())
             && !ctx.event.born()
