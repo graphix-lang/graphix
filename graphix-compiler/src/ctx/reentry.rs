@@ -224,28 +224,6 @@ fn is_function(v: &Value) -> bool {
 }
 
 impl ExecCtx<'_> {
-    // XCR claude for claude: [bug/medium] (rev1227-37) is still open when the function
-    // is called by a local name. With `f: Any` holding `b`, `{ let h = b; h(n - 1, f)
-    // }` gives 2 0 4 over depths 2, 0, 2, where `b(n - 1, f)` gives 2 0 3, as b30e3195f
-    // does in both. Any name the caller does not capture is taken for a possible
-    // argument, and a local alias is one. Follow the binding to what it reads. An older
-    // neighbour, in `check_active_call_reentry`: the first rule never asks
-    // `entered_via_arg`, so a nested higher-order function called through a function
-    // variable starts its state over (the second probe's column `c` ends 1, 2 where 3,
-    // 4 is right). probe:
-    // design/review-2026-12-26/repro/rev1228-33-mutual-recursion-alias.gx,
-    // rev1228-33-nested-hof-dynamic-wrapper.gx (rev1228-33)
-    // 2026-12-28 claude: A re-entry is judged by where the function making the call
-    // came from (ctx/reentry.rs): each callee expression between the two activations is
-    // followed through lets, pattern bindings, writes, formals and their arguments, and
-    // the call is a nested use only where it is written in a function the outer
-    // activation was handed. Both rules of check_active_call_reentry ask it, and a
-    // repeated edge marks one cycle, not the calls that led to it. Fail without it, in
-    // all four modes:
-    // lang::functions::rec_mutual_dynamic_by_another_name_deletes_unreached_depth,
-    // nested_hof_over_a_function_variable_pauses_not_deletes,
-    // rec_under_its_own_callback_leaves_the_caller_paused. A cycle not yet closed is
-    // (fix27-d-03).
     /// Whether the call of `lambda` by `fnode` in the body of `head`, inside
     /// the activation `root` of `lambda`, is a nested use of it and not a
     /// recursion: it is written in a function `root` was handed.
