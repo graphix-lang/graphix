@@ -1206,9 +1206,10 @@ impl Env {
     }
 
     /// Refuse the import at `scope` under `name`, which its list declares
-    /// too: as a trait, or with `module` as a module, a name an import of
-    /// anything but a module may share. Asked once the list has compiled,
-    /// when every import's target exists.
+    /// too: as a trait, or with `module` as a module, a name only an import
+    /// whose target exists and brings no module may share. Asked once the
+    /// list has compiled: a target still missing then may be a module
+    /// declared after it.
     pub fn check_import_beside(
         &self,
         scope: &ModPath,
@@ -1216,7 +1217,11 @@ impl Env {
         module: bool,
     ) -> Result<()> {
         match self.names.get(scope).and_then(|sn| sn.imports.get(name)) {
-            Some(e) if !module || self.import_target_is_module(e) => {
+            Some(e)
+                if !module
+                    || self.import_target_is_module(e)
+                    || !self.import_target_exists(e) =>
+            {
                 Err(anyhow!(Redeclared::defined(name))).placed(&e.ori, e.pos)
             }
             Some(_) | None => Ok(()),

@@ -135,6 +135,8 @@ import → glob → package prelude → core prelude.
   list declares as a type or a trait, or of a module under the name of
   one of its `mod`s, errors at the import wherever each stands
   (`Env::import`, `Env::check_import_beside` once the list has compiled).
+  A target still missing then counts as a module: a later module may
+  declare it.
   A `use` colliding with a declaration the scope already holds errors
   too. A `let` after an import rebinds the name (idiomatic Graphix, and
   own-first precedence makes it well-defined).

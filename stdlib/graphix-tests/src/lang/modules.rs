@@ -1661,6 +1661,17 @@ run!(
     ; FuseExpect::None
 );
 
+run!(
+    an_import_of_a_later_module_under_a_mod_name_is_refused,
+    refused("`foo` is already defined in this scope; use `as` to rename"),
+    "/test.gx" => "mod a; mod b; let result = a::y",
+    "/test/a.gx" => "use super::b::foo; mod foo; let y = foo::x",
+    "/test/a/foo.gx" => "let x = 1",
+    "/test/b.gx" => "mod foo",
+    "/test/b/foo.gx" => "let x = 2"
+    ; FuseExpect::None
+);
+
 // A value and a module may share a name, an imported value too.
 run!(
     an_imported_value_named_like_a_module_of_its_list,
