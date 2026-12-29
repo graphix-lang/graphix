@@ -680,6 +680,9 @@ impl Update for SeqMachine {
     // by a raise tells the seq around it what it no longer reads. probe:
     // design/review-2026-12-26/repro/rev1229-21-event-lost-nested-untaken.gx,
     // rev1229-21-event-lost-nested-first.gx (rev1229-21)
+    // 2026-12-29 gemini: Eric ruled (2026-12-29, D108(a)): keep the new untaken-arm
+    // rule matching D62, fix the nested-seq leftovers in (rev1229-20) and (rev1229-21),
+    // and add a line to seq.md.
     fn refs(&self, refs: &mut Refs) {
         self.pc.refs(refs);
         let (Some(t), Some(told), Some(at), true) =

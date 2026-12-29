@@ -320,6 +320,9 @@ fn node_part_path(
 // tasks run in, would cover every shape and could take the place of the nest budget
 // (rev1229-44). probe:
 // design/review-2026-12-26/repro/rev1229-47-two-helper-nest-exponential.py (rev1229-47)
+// 2026-12-29 gemini: Eric ruled (2026-12-29, D109): pair D109(a) with a deterministic
+// per-statement static-instance cap (independent of task order) so distinct-helper
+// branching nests are capped without affecting ordinary written code.
 /// How many calls of the body of `apply`, and of the defaults in `args`, make
 /// a recursion's or written nest's tree branch: `(fanout, nest_fanout)`.
 fn body_call_fanout<'a>(

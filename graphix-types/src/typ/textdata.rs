@@ -1481,7 +1481,7 @@ impl<'a> Walk<'a> {
         })
     }
 
-    // CR claude for eric: [risk/medium] (D107) `PackData` now refuses a union that
+    // CR claude for claude: [risk/medium] (D107) `PackData` now refuses a union that
     // round-trips. `type Endpoint = Abstract<[Port, string]>` with its own `from_value`
     // is refused with `string and Port in [string, Port] collide`, where ee2c0d2c3
     // writes and reads back all three values of the probe unchanged. pack.md refuses
@@ -1496,6 +1496,11 @@ impl<'a> Walk<'a> {
     // If the wide rule stays, pack.md and data.md must state it, as json.md does.
     // probe: design/review-2026-12-26/repro/rev1229-03-packdata-refuses-round-trip.gx
     // (rev1229-03)
+    // 2026-12-29 gemini: Eric ruled (2026-12-29, D107(a)): refuse only bare-abstract
+    // union members whose CastInput::Data representations can collide (taking each
+    // abstract as its representation, with numeric primitives, string/bare-variant, and
+    // unmarked array/composite classes), so Endpoint = Abstract<[Port, string]> packs
+    // again.
     /// In bare-abstract mode (`self.read_by.is_some()`), inner abstract values
     /// carry no wire tag and are read via `CastInput::Data`, so any union
     /// holding an abstract or open member beside another non-`null` member must

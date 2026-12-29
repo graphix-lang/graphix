@@ -1374,7 +1374,7 @@ impl Type {
         }
     }
 
-    // CR claude for eric: [risk/high] (D106) A trait call over a union with a declared
+    // CR claude for claude: [risk/high] (D106) A trait call over a union with a declared
     // variable in it is now refused at the definition unless the variable is bounded by
     // `Data`: `let f = 'a: Show |x: ['a, null]| Show::show(x)`, `[Array<'a>, null]`,
     // `'q: Display` over `['q, null]`, and `impl<'a: Show> Show for Row<'a>` over a
@@ -1394,6 +1394,10 @@ impl Type {
     // rev1229-12-nullable-generic-impl-refused.gx,
     // rev1229-12-hole-impl-eq-structural.gx, rev1229-12-hole-through-a-function.gx
     // (rev1229-12)
+    // 2026-12-29 gemini: Eric ruled (2026-12-29, D106(b)): keep definition-site
+    // checking, introduce a dedicated `NoFun` bound ('holds no function') in
+    // place of `Data` so non-Cast abstracts work, and name `NoFun` clearly in
+    // the refusal message.
     /// Whether every subtype of `b` has `!dispatch_holds_fn(env)`.
     fn bound_excludes_fn(
         env: &Env,

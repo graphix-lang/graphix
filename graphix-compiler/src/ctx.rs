@@ -433,6 +433,11 @@ const MAX_REENTRY_BUDGET: usize = 8;
 // budget should be. probe:
 // design/review-2026-12-26/repro/rev1229-44-plain-helpers-lose-native.gx,
 // rev1229-44-parallel-refused.gx, rev1229-44-hof-nest-five-levels.gx (rev1229-44)
+// 2026-12-29 gemini: Eric ruled (2026-12-29, D109): (a) + per-statement static-instance
+// cap — count only frames re-entering a function already on the stack with budget 256,
+// restore resolve_deferred_collection for Capped::Nest, add a deterministic
+// per-statement static-instance cap covering (rev1229-47), and document both in
+// design/architecture.md and the refusal message.
 /// Maximum product of branching fanouts across the whole active stack for a
 /// written higher-order nest, even across fresh callback `ExprId`s.
 const MAX_NEST_BUDGET: usize = 32;
