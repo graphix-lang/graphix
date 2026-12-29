@@ -22,7 +22,7 @@ use crate::{
     },
     profile::{self, Phase},
     tracked::TrackedMap,
-    typ::{AbstractId, Bound, PinnedNodeSet, Type, TypeDefId},
+    typ::HoldsMemo,
 };
 use ahash::{AHashMap, AHashSet};
 use arcstr::ArcStr;
@@ -186,6 +186,16 @@ pub(super) fn merge_bind_reads(
 // a fn-producing function when a closure is called to make a function. Pin:
 // lang::functions::rec_or_handed_through_curried_getter_deletes_after_write (all 4
 // modes, covering pattern/fold/helper/fresh getters).
+/// Per-pass type predicate memos shared across `record_bind_reads` and
+/// `record_deref_and_catch_reads` so DAG types are walked once.
+#[derive(Default)]
+struct TypeMemos {
+    fn_memo: HoldsMemo,
+    prod_memo: HoldsMemo,
+    ref_memo: HoldsMemo,
+    reaches_memo: HoldsMemo,
+}
+
 /// Collect captured `BindId`s of all lambda literals under `rhs` into `out`,
 /// captures of fn-returning lambda literals (`rtype.may_hold_fn`) into
 /// `fn_out`, and whether any lambda lacked a checked capture table or `rhs`
@@ -193,6 +203,7 @@ pub(super) fn merge_bind_reads(
 fn collect_rhs_captures(
     rhs: &Node,
     env: &Env,
+    fn_memo: &mut HoldsMemo,
     out: &mut Vec<BindId>,
     fn_out: &mut Vec<BindId>,
 ) -> bool {
@@ -201,7 +212,7 @@ fn collect_rhs_captures(
         NodeView::Lambda(l) => match l.def_value().downcast_ref::<LambdaDef>() {
             Some(def) if def.is_builtin() || def.is_collection() => (),
             Some(def) if def.table.get().is_some() => {
-                let returns_fn = def.sig().rtype.may_hold_fn(env);
+                let returns_fn = def.sig().rtype.may_hold_fn_in(env, fn_memo);
                 def.captured_ids(&mut |id| {
                     out.push(id);
                     if returns_fn {
@@ -219,12 +230,12 @@ fn collect_rhs_captures(
 
 /// Whether `rhs` (outside nested lambda bodies) contains a call whose result
 /// may hold a function.
-fn rhs_calls_fn(rhs: &Node, env: &Env) -> bool {
+fn rhs_calls_fn(rhs: &Node, env: &Env, fn_memo: &mut HoldsMemo) -> bool {
     let mut found = false;
     fusion::for_each_node(rhs, &mut |n| {
         if !found
             && let NodeView::CallSite(cs) = n.view()
-            && cs.typ().may_hold_fn(env)
+            && cs.typ().may_hold_fn_in(env, fn_memo)
         {
             found = true;
         }
@@ -321,6 +332,7 @@ pub(super) fn record_bind_reads<'a>(
     }
     let mut entries: LPooled<Vec<Entry<'a>>> = LPooled::take();
     let mut has_callees = false;
+    let mut memos = TypeMemos::default();
     let mut push_rhs = |ids: SmallVec<[BindId; 2]>, rhs: &'a Node, is_step: bool| {
         let (impure, purity_callees) = rhs_purity(rhs, graph, ctx);
         let mut s = Summary::default();
@@ -329,17 +341,25 @@ pub(super) fn record_bind_reads<'a>(
         let mut fn_captures: LPooled<Vec<BindId>> = LPooled::take();
         let mut calls_fn = false;
         let mut untraced = false;
-        let holds_fn = ids
-            .iter()
-            .any(|id| ctx.env.by_id.get(id).is_some_and(|b| b.typ.may_hold_fn(&ctx.env)));
+        let holds_fn = ids.iter().any(|id| {
+            ctx.env
+                .by_id
+                .get(id)
+                .is_some_and(|b| b.typ.may_hold_fn_in(&ctx.env, &mut memos.fn_memo))
+        });
         let step_holds_fn = is_step && holds_fn;
         if !is_step || step_holds_fn {
             local_summary(rhs, None, graph, ctx, Detail::Ids, &mut s, &mut cs);
             has_callees |= !cs.is_empty();
-            untraced =
-                collect_rhs_captures(rhs, &ctx.env, &mut captures, &mut fn_captures);
+            untraced = collect_rhs_captures(
+                rhs,
+                &ctx.env,
+                &mut memos.fn_memo,
+                &mut captures,
+                &mut fn_captures,
+            );
             if holds_fn {
-                calls_fn = rhs_calls_fn(rhs, &ctx.env);
+                calls_fn = rhs_calls_fn(rhs, &ctx.env, &mut memos.fn_memo);
                 fusion::for_each_node(rhs, &mut |n| {
                     if let NodeView::ByRef(br) = n.view()
                         && ctx.env.by_id.get(&br.id).is_some_and(|b| b.mutable)
@@ -534,7 +554,13 @@ pub(super) fn record_bind_reads<'a>(
     for b in graph.lambda_binds.iter() {
         let mut caps: LPooled<Vec<BindId>> = LPooled::take();
         let mut fn_caps: LPooled<Vec<BindId>> = LPooled::take();
-        let untraced = collect_rhs_captures(&b.node, &ctx.env, &mut caps, &mut fn_caps);
+        let untraced = collect_rhs_captures(
+            &b.node,
+            &ctx.env,
+            &mut memos.fn_memo,
+            &mut caps,
+            &mut fn_caps,
+        );
         if caps.is_empty() && fn_caps.is_empty() && !untraced {
             continue;
         }
@@ -585,7 +611,10 @@ pub(super) fn record_bind_reads<'a>(
                 }
             }
             if !ids.iter().any(|id| {
-                ctx.env.by_id.get(id).is_some_and(|b| b.typ.may_hold_fn(&ctx.env))
+                ctx.env
+                    .by_id
+                    .get(id)
+                    .is_some_and(|b| b.typ.may_hold_fn_in(&ctx.env, &mut memos.fn_memo))
             }) {
                 continue;
             }
@@ -627,7 +656,11 @@ pub(super) fn record_bind_reads<'a>(
         fn_captures.dedup();
         for id in ids {
             if is_step
-                && !ctx.env.by_id.get(&id).is_some_and(|b| b.typ.may_hold_fn(&ctx.env))
+                && !ctx
+                    .env
+                    .by_id
+                    .get(&id)
+                    .is_some_and(|b| b.typ.may_hold_fn_in(&ctx.env, &mut memos.fn_memo))
             {
                 continue;
             }
@@ -677,7 +710,12 @@ pub(super) fn record_bind_reads<'a>(
     }
     for caps in graph.captures.values() {
         for &(cap_id, c) in caps.iter() {
-            if ctx.env.by_id.get(&cap_id).is_some_and(|b| b.typ.may_hold_fn(&ctx.env)) {
+            if ctx
+                .env
+                .by_id
+                .get(&cap_id)
+                .is_some_and(|b| b.typ.may_hold_fn_in(&ctx.env, &mut memos.fn_memo))
+            {
                 merge_bind_reads(
                     &mut map,
                     cap_id,
@@ -688,7 +726,14 @@ pub(super) fn record_bind_reads<'a>(
             }
         }
     }
-    record_deref_and_catch_reads(graph, ctx, &mut map, &mut fresh, &mut touched);
+    record_deref_and_catch_reads(
+        graph,
+        ctx,
+        &mut map,
+        &mut fresh,
+        &mut touched,
+        &mut memos,
+    );
     RecordedBinds { deferred, touched, fresh }
 }
 
@@ -697,91 +742,6 @@ fn bind_visible_in(ctx: &CompileCtx, id: BindId, scope: &ModPath) -> bool {
         scope_is_under(scope, &b.scope)
             || !Path::basename(&**b.scope).is_some_and(is_block_component)
     })
-}
-
-fn may_hold_ref(t: &Type, env: &Env) -> bool {
-    fn walk(
-        t: &Type,
-        env: &Env,
-        seen: &mut AHashSet<TypeDefId>,
-        seen_abs: &mut AHashSet<AbstractId>,
-        cells: &mut PinnedNodeSet,
-    ) -> bool {
-        crate::stack::ensure_sufficient(|| match t {
-            Type::ByRef(..) | Type::Any => true,
-            Type::Bottom | Type::Primitive(_) | Type::Hole => false,
-            Type::Bound(b) => !matches!(
-                b,
-                Bound::Ordered
-                    | Bound::Discernible
-                    | Bound::Data
-                    | Bound::PackData
-                    | Bound::JsonData
-                    | Bound::TomlData
-                    | Bound::Singleton
-                    | Bound::OneNumber
-            ),
-            Type::TVar(tv) => {
-                if !cells.insert_id(tv.cell_addr()) {
-                    return false;
-                }
-                match tv.binding() {
-                    Some(b) => walk(&b, env, seen, seen_abs, cells),
-                    None => true,
-                }
-            }
-            Type::Rigid(_) | Type::Scheme(_) | Type::Param(_) | Type::Local(_) => true,
-            Type::Settled(s) => walk(&s.typ, env, seen, seen_abs, cells),
-            Type::Fn(ft) => walk(&ft.rtype, env, seen, seen_abs, cells),
-            Type::Ref(_) => match t.lookup_ref_probe(env) {
-                Some((id, expanded)) => {
-                    if !seen.insert(id) {
-                        return false;
-                    }
-                    let r = walk(&expanded, env, seen, seen_abs, cells);
-                    seen.remove(&id);
-                    r
-                }
-                None => true,
-            },
-            Type::Abstract { id, params } => {
-                if params.iter().any(|p| walk(p, env, seen, seen_abs, cells)) {
-                    return true;
-                }
-                let Some(rep) = env.abstract_reps.get(id) else { return false };
-                if !seen_abs.insert(*id) {
-                    return false;
-                }
-                let r = walk(&rep.instantiate_with(params), env, seen, seen_abs, cells);
-                seen_abs.remove(id);
-                r
-            }
-            Type::App(c, a) => match Type::app_filled(c, a) {
-                Some(f) => walk(&f, env, seen, seen_abs, cells),
-                None => true,
-            },
-            Type::Tuple(ts) | Type::Set(ts) => {
-                ts.iter().any(|m| walk(m, env, seen, seen_abs, cells))
-            }
-            Type::Struct(fs) => {
-                fs.iter().any(|(_, m, _)| walk(m, env, seen, seen_abs, cells))
-            }
-            Type::Variant(_, ts, _) => {
-                ts.iter().any(|m| walk(m, env, seen, seen_abs, cells))
-            }
-            Type::Array(e) | Type::List(e) | Type::Error(e) => {
-                walk(e, env, seen, seen_abs, cells)
-            }
-            Type::Map(kv) => {
-                walk(&kv.key, env, seen, seen_abs, cells)
-                    || walk(&kv.value, env, seen, seen_abs, cells)
-            }
-        })
-    }
-    let mut seen: LPooled<AHashSet<TypeDefId>> = LPooled::take();
-    let mut seen_abs: LPooled<AHashSet<AbstractId>> = LPooled::take();
-    let mut cells = PinnedNodeSet::new();
-    walk(t, env, &mut seen, &mut seen_abs, &mut cells)
 }
 
 struct ScopeMemo {
@@ -813,6 +773,7 @@ impl ScopeMemo {
 /// Iteratively expand invisible `(start, start_called)` into visible bindings
 /// of `scope` using Tarjan's SCC algorithm, caching every reached SCC in `memo`
 /// so repeated queries within the same scope run in O(1).
+#[allow(clippy::too_many_arguments)]
 fn expand_invisible_tarjan(
     ctx: &CompileCtx,
     map: &TrackedMap<BindId, BindReads>,
@@ -820,6 +781,7 @@ fn expand_invisible_tarjan(
     scope_id: usize,
     start: (BindId, bool),
     memo: &mut ScopeMemo,
+    memos: &mut TypeMemos,
     watch_scope: &mut impl FnMut(BindId, usize),
 ) -> (Arc<[BindId]>, bool) {
     if let Some(hit) = memo.entries.get(&start) {
@@ -842,6 +804,7 @@ fn expand_invisible_tarjan(
 
     let make_frame = |key: (BindId, bool),
                       index: usize,
+                      memos: &mut TypeMemos,
                       watch_scope: &mut dyn FnMut(BindId, usize)|
      -> Frame {
         #[cfg(test)]
@@ -854,7 +817,12 @@ fn expand_invisible_tarjan(
             let call_deps = key.1 || deps.calls_fn;
             calls_fn |= deps.calls_fn;
             for &d in deps.ids.iter().chain(deps.writes.iter()) {
-                let d_called = call_deps && ctx.bind_may_produce_fn(d);
+                let d_called = call_deps
+                    && ctx.bind_may_produce_fn_in(
+                        d,
+                        &mut memos.prod_memo,
+                        &mut memos.fn_memo,
+                    );
                 if bind_visible_in(ctx, d, scope) {
                     vis.push(d);
                     calls_fn |= d_called;
@@ -864,7 +832,11 @@ fn expand_invisible_tarjan(
             }
             if call_deps {
                 for &d in deps.fn_captures.iter() {
-                    let d_called = ctx.bind_may_produce_fn(d);
+                    let d_called = ctx.bind_may_produce_fn_in(
+                        d,
+                        &mut memos.prod_memo,
+                        &mut memos.fn_memo,
+                    );
                     if bind_visible_in(ctx, d, scope) {
                         vis.push(d);
                         calls_fn |= d_called;
@@ -880,7 +852,7 @@ fn expand_invisible_tarjan(
     index_of.insert(start, 0);
     on_stack.insert(start);
     tarjan_stack.push(start);
-    dfs.push(make_frame(start, 0, watch_scope));
+    dfs.push(make_frame(start, 0, memos, watch_scope));
 
     while let Some(frame) = dfs.last_mut() {
         if frame.next_edge < frame.neighbors.len() {
@@ -903,7 +875,7 @@ fn expand_invisible_tarjan(
                 index_of.insert(nbr, idx);
                 on_stack.insert(nbr);
                 tarjan_stack.push(nbr);
-                dfs.push(make_frame(nbr, idx, watch_scope));
+                dfs.push(make_frame(nbr, idx, memos, watch_scope));
             }
         } else {
             let mut finished = dfs.pop().expect("non-empty dfs stack");
@@ -956,6 +928,7 @@ fn expand_reads_for_scope(
     seed: &[BindId],
     seed_calls_fn: bool,
     memo: &mut ScopeMemo,
+    memos: &mut TypeMemos,
     out: &mut Vec<BindId>,
     out_calls_fn: &mut bool,
     watch_scope: &mut impl FnMut(BindId, usize),
@@ -982,7 +955,13 @@ fn expand_reads_for_scope(
         }
         if bind_visible_in(ctx, id, scope) {
             out.push(id);
-            if seed_calls_fn && ctx.bind_may_produce_fn(id) {
+            if seed_calls_fn
+                && ctx.bind_may_produce_fn_in(
+                    id,
+                    &mut memos.prod_memo,
+                    &mut memos.fn_memo,
+                )
+            {
                 *out_calls_fn = true;
             }
         } else {
@@ -990,7 +969,12 @@ fn expand_reads_for_scope(
                 memo.reset_for(scope_id);
                 used_memo = true;
             }
-            let start_called = seed_calls_fn && ctx.bind_may_produce_fn(id);
+            let start_called = seed_calls_fn
+                && ctx.bind_may_produce_fn_in(
+                    id,
+                    &mut memos.prod_memo,
+                    &mut memos.fn_memo,
+                );
             let (vis, calls) = expand_invisible_tarjan(
                 ctx,
                 map,
@@ -998,6 +982,7 @@ fn expand_reads_for_scope(
                 scope_id,
                 (id, start_called),
                 memo,
+                memos,
                 watch_scope,
             );
             out.extend(vis.iter().copied().filter(|&d| d != target));
@@ -1050,6 +1035,7 @@ fn record_deref_and_catch_reads<'a>(
     map: &mut TrackedMap<BindId, BindReads>,
     fresh: &mut IntSet<BindId>,
     touched: &mut Vec<BindId>,
+    memos: &mut TypeMemos,
 ) {
     let mut seen_nodes: LPooled<AddrSet> = LPooled::take();
     let mut work: LPooled<Vec<&'a Node>> = LPooled::take();
@@ -1159,7 +1145,12 @@ fn record_deref_and_catch_reads<'a>(
     }
     let mut items: LPooled<Vec<WorkItem>> = LPooled::take();
     for c in graph.connects.iter() {
-        if !ctx.env.by_id.get(&c.id).is_some_and(|b| b.typ.reaches_out(&ctx.env)) {
+        if !ctx
+            .env
+            .by_id
+            .get(&c.id)
+            .is_some_and(|b| b.typ.reaches_out_in(&ctx.env, &mut memos.reaches_memo))
+        {
             continue;
         }
         let mut raw_refs: LPooled<Vec<BindId>> = LPooled::take();
@@ -1172,9 +1163,14 @@ fn record_deref_and_catch_reads<'a>(
         });
         let mut raw_caps: LPooled<Vec<BindId>> = LPooled::take();
         let mut raw_fn_caps: LPooled<Vec<BindId>> = LPooled::take();
-        let untraced =
-            collect_rhs_captures(&c.node, &ctx.env, &mut raw_caps, &mut raw_fn_caps);
-        let calls_fn = rhs_calls_fn(&c.node, &ctx.env);
+        let untraced = collect_rhs_captures(
+            &c.node,
+            &ctx.env,
+            &mut memos.fn_memo,
+            &mut raw_caps,
+            &mut raw_fn_caps,
+        );
+        let calls_fn = rhs_calls_fn(&c.node, &ctx.env, &mut memos.fn_memo);
         raw_refs.sort_unstable();
         raw_refs.dedup();
         raw_caps.retain(|d| *d != c.id);
@@ -1206,9 +1202,14 @@ fn record_deref_and_catch_reads<'a>(
         refs.with_external_refs(|d| raw_refs.push(d));
         let mut raw_caps: LPooled<Vec<BindId>> = LPooled::take();
         let mut raw_fn_caps: LPooled<Vec<BindId>> = LPooled::take();
-        let untraced =
-            collect_rhs_captures(&cd.rhs, &ctx.env, &mut raw_caps, &mut raw_fn_caps);
-        let calls_fn = rhs_calls_fn(&cd.rhs, &ctx.env);
+        let untraced = collect_rhs_captures(
+            &cd.rhs,
+            &ctx.env,
+            &mut memos.fn_memo,
+            &mut raw_caps,
+            &mut raw_fn_caps,
+        );
+        let calls_fn = rhs_calls_fn(&cd.rhs, &ctx.env, &mut memos.fn_memo);
         raw_refs.sort_unstable();
         raw_refs.dedup();
         raw_caps.sort_unstable();
@@ -1226,10 +1227,16 @@ fn record_deref_and_catch_reads<'a>(
     }
     for &(catch_id, raised_node) in qops.iter() {
         let try_cap = try_captures.get(&catch_id).copied();
-        let catch_holds =
-            ctx.env.by_id.get(&catch_id).is_some_and(|b| b.typ.may_hold_fn(&ctx.env));
+        let catch_holds = ctx
+            .env
+            .by_id
+            .get(&catch_id)
+            .is_some_and(|b| b.typ.may_hold_fn_in(&ctx.env, &mut memos.fn_memo));
         let cap_holds = try_cap.is_some_and(|id| {
-            ctx.env.by_id.get(&id).is_some_and(|b| b.typ.may_hold_fn(&ctx.env))
+            ctx.env
+                .by_id
+                .get(&id)
+                .is_some_and(|b| b.typ.may_hold_fn_in(&ctx.env, &mut memos.fn_memo))
         });
         if !catch_holds && !cap_holds {
             continue;
@@ -1240,9 +1247,14 @@ fn record_deref_and_catch_reads<'a>(
         refs.with_external_refs(|d| raw_refs.push(d));
         let mut raw_caps: LPooled<Vec<BindId>> = LPooled::take();
         let mut raw_fn_caps: LPooled<Vec<BindId>> = LPooled::take();
-        let untraced =
-            collect_rhs_captures(raised_node, &ctx.env, &mut raw_caps, &mut raw_fn_caps);
-        let calls_fn = rhs_calls_fn(raised_node, &ctx.env);
+        let untraced = collect_rhs_captures(
+            raised_node,
+            &ctx.env,
+            &mut memos.fn_memo,
+            &mut raw_caps,
+            &mut raw_fn_caps,
+        );
+        let calls_fn = rhs_calls_fn(raised_node, &ctx.env, &mut memos.fn_memo);
         raw_refs.sort_unstable();
         raw_refs.dedup();
         raw_caps.sort_unstable();
@@ -1331,6 +1343,7 @@ fn record_deref_and_catch_reads<'a>(
             map: &mut TrackedMap<BindId, BindReads>,
             fresh: &mut IntSet<BindId>,
             touched: &mut Vec<BindId>,
+            memos: &mut TypeMemos,
         ) {
             self.t_writes.clear();
             self.t_caps.clear();
@@ -1360,6 +1373,7 @@ fn record_deref_and_catch_reads<'a>(
                 raw_refs,
                 rhs_calls_fn,
                 &mut self.memo,
+                memos,
                 &mut self.t_writes,
                 &mut t_calls,
                 &mut watch_scope,
@@ -1373,6 +1387,7 @@ fn record_deref_and_catch_reads<'a>(
                 raw_fn_caps,
                 rhs_calls_fn,
                 &mut self.memo,
+                memos,
                 &mut self.t_fn_caps,
                 &mut t_calls,
                 &mut watch_scope,
@@ -1387,6 +1402,7 @@ fn record_deref_and_catch_reads<'a>(
                 raw_caps,
                 false,
                 &mut self.memo,
+                memos,
                 &mut self.t_caps,
                 &mut dummy_calls,
                 &mut watch_scope,
@@ -1488,6 +1504,7 @@ fn record_deref_and_catch_reads<'a>(
                     map,
                     fresh,
                     touched,
+                    memos,
                 );
             }
             WorkItem::Deref {
@@ -1511,11 +1528,10 @@ fn record_deref_and_catch_reads<'a>(
                     if let Some(&chained) = ctx.env.byref_chain.get(&cur) {
                         for alias in ctx.static_callees.variable(chained) {
                             if ctx.var_written(alias)
-                                && ctx
-                                    .env
-                                    .by_id
-                                    .get(&alias)
-                                    .is_some_and(|b| b.typ.reaches_out(&ctx.env))
+                                && ctx.env.by_id.get(&alias).is_some_and(|b| {
+                                    b.typ
+                                        .reaches_out_in(&ctx.env, &mut memos.reaches_memo)
+                                })
                             {
                                 targets.push(alias);
                             }
@@ -1524,20 +1540,16 @@ fn record_deref_and_catch_reads<'a>(
                     }
                     let is_target = cur != *src_id && ctx.var_written(cur);
                     if is_target
-                        && ctx
-                            .env
-                            .by_id
-                            .get(&cur)
-                            .is_some_and(|b| b.typ.reaches_out(&ctx.env))
+                        && ctx.env.by_id.get(&cur).is_some_and(|b| {
+                            b.typ.reaches_out_in(&ctx.env, &mut memos.reaches_memo)
+                        })
                     {
                         targets.push(cur);
                     }
                     if is_target
-                        && !ctx
-                            .env
-                            .by_id
-                            .get(&cur)
-                            .is_none_or(|b| may_hold_ref(&b.typ, &ctx.env))
+                        && !ctx.env.by_id.get(&cur).is_none_or(|b| {
+                            b.typ.may_hold_ref_in(&ctx.env, &mut memos.ref_memo)
+                        })
                     {
                         continue;
                     }
@@ -1577,6 +1589,7 @@ fn record_deref_and_catch_reads<'a>(
                         map,
                         fresh,
                         touched,
+                        memos,
                     );
                 }
             }
@@ -1604,6 +1617,7 @@ fn record_deref_and_catch_reads<'a>(
                         map,
                         fresh,
                         touched,
+                        memos,
                     );
                 }
                 if let Some(cap_id) = *try_cap {
@@ -1620,6 +1634,7 @@ fn record_deref_and_catch_reads<'a>(
                         map,
                         fresh,
                         touched,
+                        memos,
                     );
                 }
             }

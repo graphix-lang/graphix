@@ -43,7 +43,9 @@ mod arc;
 pub use arc::{HasTypeFlags, TypArc, TypSlice, TypeFlags};
 pub mod bounds;
 mod cast;
-pub use cast::{CastInput, Indiscernible, IsAFlags, Open, ShallowScrutinee, Unnamed};
+pub use cast::{
+    CastInput, HoldsMemo, Indiscernible, IsAFlags, Open, ShallowScrutinee, Unnamed,
+};
 mod cmp;
 pub(crate) use cmp::{CmpMemo, FilledRef, HashMemo, LexicalRef, PeekRef, RefCmp};
 pub use cmp::{DefFnType, DefSlice, DefType};

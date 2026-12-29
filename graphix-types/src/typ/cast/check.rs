@@ -43,6 +43,30 @@ enum Verdict<T> {
     Provisional { read: usize, t: T },
 }
 
+/// Reusable memo for repeated structural type predicates (`may_hold_fn_in`,
+/// `may_hold_fn_producer_in`, `may_hold_ref_in`, `reaches_out_in`) over a
+/// shared `Env`.
+#[doc(hidden)]
+pub struct HoldsMemo(Verdicts<bool>);
+
+impl Default for HoldsMemo {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HoldsMemo {
+    pub fn new() -> Self {
+        Self(Verdicts::new())
+    }
+}
+
+enum HoldsMode<'a> {
+    Plain { walk_reps: bool },
+    RefOnly,
+    FnProducer(&'a mut HoldsMemo),
+}
+
 pub(super) struct Verdicts<T> {
     known: LPooled<AHashMap<ShapeKey, Verdict<T>>>,
     /// The provisional verdicts, each with the depth it was decided at.
@@ -597,29 +621,107 @@ impl Type {
     /// abstract type's payload included.
     #[doc(hidden)]
     pub fn may_hold_fn(&self, env: &Env) -> bool {
-        self.holds_in(env, &mut Verdicts::new(), true, &|t| match t {
-            Type::Fn(_)
-            | Type::Any
+        self.may_hold_fn_in(env, &mut HoldsMemo::new())
+    }
+
+    /// [`Self::may_hold_fn`], sharing cached node verdicts across queries over
+    /// the same `env`.
+    #[doc(hidden)]
+    pub fn may_hold_fn_in(&self, env: &Env, seen: &mut HoldsMemo) -> bool {
+        self.holds_in(env, &mut seen.0, &mut HoldsMode::Plain { walk_reps: true }, &|t| {
+            match t {
+                Type::Fn(_)
+                | Type::Any
+                | Type::Hole
+                | Type::Param(_)
+                | Type::Local(_)
+                | Type::Rigid(_)
+                | Type::Scheme(_) => Some(true),
+                Type::TVar(tv) if tv.binding().is_none() => Some(true),
+                Type::Bound(b) => Some(match b {
+                    Bound::Data
+                    | Bound::OneNumber
+                    | Bound::Ordered
+                    | Bound::PackData
+                    | Bound::JsonData
+                    | Bound::TomlData => false,
+                    Bound::Function
+                    | Bound::Concrete
+                    | Bound::Singleton
+                    | Bound::NoError
+                    | Bound::NoFun
+                    | Bound::Discernible => true,
+                }),
+                _ => None,
+            }
+        })
+    }
+
+    /// Whether a value of this type may be or contain a function whose return
+    /// type may hold a function.
+    #[doc(hidden)]
+    pub fn may_hold_fn_producer(&self, env: &Env) -> bool {
+        self.may_hold_fn_producer_in(env, &mut HoldsMemo::new(), &mut HoldsMemo::new())
+    }
+
+    /// [`Self::may_hold_fn_producer`], sharing cached node verdicts across
+    /// queries over the same `env`.
+    #[doc(hidden)]
+    pub fn may_hold_fn_producer_in(
+        &self,
+        env: &Env,
+        seen: &mut HoldsMemo,
+        fn_seen: &mut HoldsMemo,
+    ) -> bool {
+        self.holds_in(env, &mut seen.0, &mut HoldsMode::FnProducer(fn_seen), &|t| match t
+        {
+            Type::Any
             | Type::Hole
             | Type::Param(_)
             | Type::Local(_)
             | Type::Rigid(_)
             | Type::Scheme(_) => Some(true),
+            Type::Bottom | Type::Primitive(_) => Some(false),
             Type::TVar(tv) if tv.binding().is_none() => Some(true),
-            Type::Bound(b) => Some(match b {
+            Type::App(c, a) if Type::app_filled(c, a).is_none() => Some(true),
+            Type::Bound(b) => Some(!matches!(
+                b,
                 Bound::Data
-                | Bound::OneNumber
-                | Bound::Ordered
-                | Bound::PackData
-                | Bound::JsonData
-                | Bound::TomlData => false,
-                Bound::Function
-                | Bound::Concrete
-                | Bound::Singleton
-                | Bound::NoError
-                | Bound::NoFun
-                | Bound::Discernible => true,
-            }),
+                    | Bound::OneNumber
+                    | Bound::Ordered
+                    | Bound::PackData
+                    | Bound::JsonData
+                    | Bound::TomlData
+            )),
+            _ => None,
+        })
+    }
+
+    /// Whether a value of this type may hold a reference (or a function
+    /// returning one), conservatively treating open/unresolved shapes as true.
+    #[doc(hidden)]
+    pub fn may_hold_ref_in(&self, env: &Env, seen: &mut HoldsMemo) -> bool {
+        self.holds_in(env, &mut seen.0, &mut HoldsMode::RefOnly, &|t| match t {
+            Type::ByRef(..)
+            | Type::Any
+            | Type::Rigid(_)
+            | Type::Scheme(_)
+            | Type::Param(_)
+            | Type::Local(_) => Some(true),
+            Type::Bottom | Type::Primitive(_) | Type::Hole => Some(false),
+            Type::TVar(tv) if tv.binding().is_none() => Some(true),
+            Type::App(c, a) if Type::app_filled(c, a).is_none() => Some(true),
+            Type::Bound(b) => Some(!matches!(
+                b,
+                Bound::Ordered
+                    | Bound::Discernible
+                    | Bound::Data
+                    | Bound::PackData
+                    | Bound::JsonData
+                    | Bound::TomlData
+                    | Bound::Singleton
+                    | Bound::OneNumber
+            )),
             _ => None,
         })
     }
@@ -639,7 +741,14 @@ impl Type {
     /// `Any` anywhere: what a builtin given one may reach through.
     #[doc(hidden)]
     pub fn reaches_out(&self, env: &Env) -> bool {
-        self.holds(env, &mut Verdicts::new(), &|t| match t {
+        self.reaches_out_in(env, &mut HoldsMemo::new())
+    }
+
+    /// [`Self::reaches_out`], sharing cached node verdicts across queries over
+    /// the same `env`.
+    #[doc(hidden)]
+    pub fn reaches_out_in(&self, env: &Env, seen: &mut HoldsMemo) -> bool {
+        self.holds(env, &mut seen.0, &|t| match t {
             Type::ByRef(..) | Type::Fn(_) | Type::Any => Some(true),
             Type::Primitive(p) if p.intersects(SHARED_PRIMS | Typ::Abstract) => {
                 Some(true)
@@ -746,14 +855,14 @@ impl Type {
         seen: &mut Verdicts<bool>,
         leaf: &dyn Fn(&Type) -> Option<bool>,
     ) -> bool {
-        self.holds_in(env, seen, false, leaf)
+        self.holds_in(env, seen, &mut HoldsMode::Plain { walk_reps: false }, leaf)
     }
 
     fn holds_in(
         &self,
         env: &Env,
         seen: &mut Verdicts<bool>,
-        walk_reps: bool,
+        mode: &mut HoldsMode<'_>,
         leaf: &dyn Fn(&Type) -> Option<bool>,
     ) -> bool {
         ensure_sufficient(|| {
@@ -762,6 +871,9 @@ impl Type {
             if let Some(v) = leaf(self) {
                 return v;
             }
+            let walk_reps = !matches!(mode, HoldsMode::Plain { walk_reps: false });
+            let unknown_ref =
+                matches!(mode, HoldsMode::RefOnly | HoldsMode::FnProducer(_));
             match self {
                 // with no application in progress, what a ground cell's
                 // binding holds rests on nothing the walk assumed
@@ -770,7 +882,7 @@ impl Type {
                         && let Some(j) = seen.judgment
                         && let Some(found) = tv.ground_holds(j, |b| {
                             let outer = mem::replace(&mut seen.looked_up, false);
-                            let found = b.holds_in(env, seen, walk_reps, leaf);
+                            let found = b.holds_in(env, seen, mode, leaf);
                             let keep = !seen.looked_up;
                             seen.looked_up |= outer;
                             (found, keep)
@@ -780,7 +892,7 @@ impl Type {
                 }
                 // an open cell will hold what bounds it from below
                 Type::TVar(tv) => match self.deref_cloned() {
-                    Some(t) => t.holds_in(env, seen, walk_reps, leaf),
+                    Some(t) => t.holds_in(env, seen, mode, leaf),
                     None => tv.open_cell().is_some_and(|c| {
                         let addr = c.cell_addr();
                         if seen.beneath.contains(&addr) {
@@ -790,7 +902,7 @@ impl Type {
                         let found = c
                             .cell_lower()
                             .iter()
-                            .any(|l| l.holds_in(env, seen, walk_reps, leaf));
+                            .any(|l| l.holds_in(env, seen, mode, leaf));
                         seen.beneath.pop();
                         found
                     }),
@@ -802,7 +914,7 @@ impl Type {
                     }
                     seen.beneath.push(addr);
                     let found =
-                        r.lower().iter().any(|l| l.holds_in(env, seen, walk_reps, leaf));
+                        r.lower().iter().any(|l| l.holds_in(env, seen, mode, leaf));
                     seen.beneath.pop();
                     found
                 }
@@ -813,62 +925,82 @@ impl Type {
                     }
                     seen.beneath.push(addr);
                     let found =
-                        sr.lower().iter().any(|l| l.holds_in(env, seen, walk_reps, leaf));
+                        sr.lower().iter().any(|l| l.holds_in(env, seen, mode, leaf));
                     seen.beneath.pop();
                     found
                 }
                 // an open constructor is unknown like an open cell: its
                 // argument decides
                 Type::App(c, a) => match Type::app_filled(c, a) {
-                    Some(f) => f.holds_in(env, seen, walk_reps, leaf),
-                    None => a.holds_in(env, seen, walk_reps, leaf),
+                    Some(f) => f.holds_in(env, seen, mode, leaf),
+                    None => a.holds_in(env, seen, mode, leaf),
+                },
+                Type::Fn(ft) if !matches!(mode, HoldsMode::Plain { .. }) => match mode {
+                    HoldsMode::RefOnly => seen.search_once(self, |seen| {
+                        ft.rtype.holds_in(env, seen, mode, leaf)
+                    }),
+                    HoldsMode::FnProducer(fn_seen) => {
+                        ft.rtype.may_hold_fn_in(env, fn_seen)
+                    }
+                    HoldsMode::Plain { .. } => unreachable!(),
                 },
                 Type::Abstract { id, params } if walk_reps => {
                     seen.search_once(self, |seen| {
-                        if params.iter().any(|p| p.holds_in(env, seen, true, leaf)) {
+                        if params.iter().any(|p| p.holds_in(env, seen, mode, leaf)) {
                             return true;
                         }
                         let Some(rep) = env.abstract_reps.get(id) else {
                             return false;
                         };
                         seen.looked_up = true;
+                        let shape: SmallVec<[bool; 4]> = match mode {
+                            HoldsMode::FnProducer(fn_seen) => params
+                                .iter()
+                                .map(|p| p.may_hold_fn_in(env, fn_seen))
+                                .collect(),
+                            _ => SmallVec::new(),
+                        };
                         decide_once(
                             seen,
-                            (ShapeDef::Abstract(*id), SmallVec::new()),
+                            (ShapeDef::Abstract(*id), shape),
                             false,
                             |seen| {
                                 rep.instantiate_with(params)
-                                    .holds_in(env, seen, true, leaf)
+                                    .holds_in(env, seen, mode, leaf)
                             },
                         )
                     })
                 }
                 Type::Ref(tr) => seen.search_once(self, |seen| {
                     seen.looked_up = true;
-                    let Some(resolved) = tr.resolve_in(env) else { return false };
+                    let Some(resolved) = tr.resolve_in(env) else {
+                        return unknown_ref;
+                    };
                     if tr.params.len() != resolved.params().len() {
-                        return false;
+                        return unknown_ref;
                     }
-                    let shape = tr
-                        .params
-                        .iter()
-                        .map(|p| p.holds_in(env, seen, walk_reps, leaf))
-                        .collect();
+                    let mut shape: SmallVec<[bool; 4]> = SmallVec::new();
+                    for p in tr.params.iter() {
+                        shape.push(p.holds_in(env, seen, mode, leaf));
+                        if let HoldsMode::FnProducer(fn_seen) = mode {
+                            shape.push(p.may_hold_fn_in(env, fn_seen));
+                        }
+                    }
                     decide_once(
                         seen,
                         (ShapeDef::Ref(resolved.def_key()), shape),
                         false,
                         |seen| {
-                            let Ok(t) = self.lookup_ref(env) else { return false };
-                            t.holds_in(env, seen, walk_reps, leaf)
+                            let Ok(t) = self.lookup_ref(env) else {
+                                return unknown_ref;
+                            };
+                            t.holds_in(env, seen, mode, leaf)
                         },
                     )
                 }),
                 t => seen.search_once(t, |seen| {
                     let mut r = false;
-                    t.for_each_child(&mut |c| {
-                        r = r || c.holds_in(env, seen, walk_reps, leaf)
-                    });
+                    t.for_each_child(&mut |c| r = r || c.holds_in(env, seen, mode, leaf));
                     r
                 }),
             }

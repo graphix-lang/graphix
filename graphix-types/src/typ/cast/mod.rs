@@ -13,6 +13,7 @@ use convert::{
 };
 use shape::{FieldsChanged, fields_changed, rep_head};
 
+pub use check::HoldsMemo;
 pub use shape::{Indiscernible, Open, ShallowScrutinee};
 
 use crate::{

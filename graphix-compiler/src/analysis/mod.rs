@@ -38,7 +38,7 @@ use crate::{
     },
     profile::{self, Phase},
     tracked::{SameValue, TrackedMap},
-    typ::{Bound, FnType, Type, TypeDefId},
+    typ::{Bound, FnType, HoldsMemo, Type, TypeDefId},
 };
 use ahash::AHashSet;
 use anyhow::Result;
@@ -382,7 +382,20 @@ impl CompileCtx {
     /// Whether the binding `id` has a type that may hold a function returning
     /// something that may hold a function.
     pub(crate) fn bind_may_produce_fn(&self, id: BindId) -> bool {
-        self.env.by_id.get(&id).is_none_or(|b| may_hold_fn_producer(&b.typ, &self.env))
+        self.env.by_id.get(&id).is_none_or(|b| b.typ.may_hold_fn_producer(&self.env))
+    }
+
+    /// [`Self::bind_may_produce_fn`], reusing shared memos across queries.
+    pub(crate) fn bind_may_produce_fn_in(
+        &self,
+        id: BindId,
+        prod: &mut HoldsMemo,
+        fn_memo: &mut HoldsMemo,
+    ) -> bool {
+        self.env
+            .by_id
+            .get(&id)
+            .is_none_or(|b| b.typ.may_hold_fn_producer_in(&self.env, prod, fn_memo))
     }
 
     /// Each binding the value of `id` may be read from, paired with whether it
@@ -727,91 +740,7 @@ fn rules_out_function(t: &Type, env: &Env, seen: &mut AHashSet<TypeDefId>) -> bo
 /// may hold a function. Ordinary callbacks returning non-function data return
 /// `false`.
 pub(crate) fn may_hold_fn_producer(t: &Type, env: &Env) -> bool {
-    fn walk(
-        t: &Type,
-        env: &Env,
-        seen: &mut AHashSet<TypeDefId>,
-        seen_abs: &mut AHashSet<crate::typ::AbstractId>,
-        cells: &mut crate::typ::PinnedNodeSet,
-    ) -> bool {
-        crate::stack::ensure_sufficient(|| match t {
-            Type::Fn(ft) => ft.rtype.may_hold_fn(env),
-            Type::Any
-            | Type::Hole
-            | Type::Param(_)
-            | Type::Local(_)
-            | Type::Rigid(_)
-            | Type::Scheme(_) => true,
-            Type::Bottom | Type::Primitive(_) => false,
-            Type::Bound(b) => !matches!(
-                b,
-                Bound::Data
-                    | Bound::OneNumber
-                    | Bound::Ordered
-                    | Bound::PackData
-                    | Bound::JsonData
-                    | Bound::TomlData
-            ),
-            Type::TVar(tv) => {
-                if !cells.insert_id(tv.cell_addr()) {
-                    return false;
-                }
-                match tv.binding() {
-                    Some(b) => walk(&b, env, seen, seen_abs, cells),
-                    None => true,
-                }
-            }
-            Type::Settled(s) => walk(&s.typ, env, seen, seen_abs, cells),
-            Type::App(c, a) => match Type::app_filled(c, a) {
-                Some(f) => walk(&f, env, seen, seen_abs, cells),
-                None => true,
-            },
-            Type::Ref(_) => match t.lookup_ref_probe(env) {
-                Some((id, expanded)) => {
-                    if !seen.insert(id) {
-                        return false;
-                    }
-                    let r = walk(&expanded, env, seen, seen_abs, cells);
-                    seen.remove(&id);
-                    r
-                }
-                None => true,
-            },
-            Type::Abstract { id, params } => {
-                if params.iter().any(|p| walk(p, env, seen, seen_abs, cells)) {
-                    return true;
-                }
-                let Some(rep) = env.abstract_reps.get(id) else { return false };
-                if !seen_abs.insert(*id) {
-                    return false;
-                }
-                let r = walk(&rep.instantiate_with(params), env, seen, seen_abs, cells);
-                seen_abs.remove(id);
-                r
-            }
-            Type::ByRef(_, inner)
-            | Type::Array(inner)
-            | Type::List(inner)
-            | Type::Error(inner) => walk(inner, env, seen, seen_abs, cells),
-            Type::Tuple(ts) | Type::Set(ts) => {
-                ts.iter().any(|m| walk(m, env, seen, seen_abs, cells))
-            }
-            Type::Struct(fs) => {
-                fs.iter().any(|(_, m, _)| walk(m, env, seen, seen_abs, cells))
-            }
-            Type::Variant(_, ts, _) => {
-                ts.iter().any(|m| walk(m, env, seen, seen_abs, cells))
-            }
-            Type::Map(kv) => {
-                walk(&kv.key, env, seen, seen_abs, cells)
-                    || walk(&kv.value, env, seen, seen_abs, cells)
-            }
-        })
-    }
-    let mut seen: LPooled<AHashSet<TypeDefId>> = LPooled::take();
-    let mut seen_abs: LPooled<AHashSet<crate::typ::AbstractId>> = LPooled::take();
-    let mut cells = crate::typ::PinnedNodeSet::new();
-    walk(t, env, &mut seen, &mut seen_abs, &mut cells)
+    t.may_hold_fn_producer(env)
 }
 
 pub(crate) fn may_be_function(t: &Type, env: &Env) -> bool {

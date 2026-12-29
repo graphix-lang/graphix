@@ -2256,3 +2256,87 @@ fn shared_abstract_dag_cast_is_linear_in_depth() {
         assert!(steps <= 4 * depth, "custom to_value depth {depth} took {steps} steps");
     });
 }
+
+#[test]
+fn holds_memo_linear_on_shared_dags_and_distinguishes_fn_producer_params() {
+    use super::{HOLDS_STEPS, HoldsMemo};
+
+    let (env, _) =
+        typed(&[("H<'a>", "fn() -> 'a"), ("Box<'a>", "Abstract<fn() -> 'a>")], "null");
+
+    // Depth-60 shared pair DAG holding a non-fn-producing callback and i64.
+    let cb = parsed(&env, "fn(i64) -> i64");
+    let int = Type::Primitive(Typ::I64.into());
+    let mut links = Vec::with_capacity(61);
+    let mut cur = Type::Tuple(TypSlice::from_iter([cb.clone(), int.clone()]));
+    links.push(cur.clone());
+    for _ in 0..60 {
+        cur = Type::Tuple(TypSlice::from_iter([cur.clone(), cur]));
+        links.push(cur.clone());
+    }
+
+    HOLDS_STEPS.with(|n| n.set(0));
+    let mut prod_memo = HoldsMemo::new();
+    let mut fn_memo = HoldsMemo::new();
+    for t in &links {
+        assert!(!t.may_hold_fn_producer_in(&env, &mut prod_memo, &mut fn_memo));
+    }
+    let prod_steps = HOLDS_STEPS.with(|n| n.get());
+    assert!(
+        prod_steps <= 400,
+        "may_hold_fn_producer_in over 61 shared DAG links took {prod_steps} steps"
+    );
+
+    HOLDS_STEPS.with(|n| n.set(0));
+    let mut ref_memo = HoldsMemo::new();
+    for t in &links {
+        assert!(!t.may_hold_ref_in(&env, &mut ref_memo));
+    }
+    let ref_steps = HOLDS_STEPS.with(|n| n.get());
+    assert!(
+        ref_steps <= 400,
+        "may_hold_ref_in over 61 shared DAG links took {ref_steps} steps"
+    );
+
+    // Shared data DAG over 61 links: shared HoldsMemo keeps may_hold_fn_in linear.
+    let mut data_links = Vec::with_capacity(61);
+    let mut dcur = int.clone();
+    data_links.push(dcur.clone());
+    for _ in 0..60 {
+        dcur = Type::Tuple(TypSlice::from_iter([dcur.clone(), dcur]));
+        data_links.push(dcur.clone());
+    }
+    HOLDS_STEPS.with(|n| n.set(0));
+    let mut data_fn_memo = HoldsMemo::new();
+    for t in &data_links {
+        assert!(!t.may_hold_fn_in(&env, &mut data_fn_memo));
+    }
+    let fn_steps = HOLDS_STEPS.with(|n| n.get());
+    assert!(
+        fn_steps <= 250,
+        "may_hold_fn_in over 61 shared data DAG links took {fn_steps} steps"
+    );
+
+    // Parameterized Ref / Abstract promoting fn(i64)->i64 to a fn producer must
+    // not collide in Verdicts::known with i64 under either query order.
+    let h_int = parsed(&env, "H<i64>");
+    let h_fn = parsed(&env, "H<fn(i64) -> i64>");
+    let b_int = parsed(&env, "Box<i64>");
+    let b_fn = parsed(&env, "Box<fn(i64) -> i64>");
+    for (a, a_exp, b, b_exp) in [
+        (&h_int, false, &h_fn, true),
+        (&h_fn, true, &h_int, false),
+        (&b_int, false, &b_fn, true),
+        (&b_fn, true, &b_int, false),
+    ] {
+        let mut p = HoldsMemo::new();
+        let mut f = HoldsMemo::new();
+        assert_eq!(a.may_hold_fn_producer_in(&env, &mut p, &mut f), a_exp);
+        assert_eq!(b.may_hold_fn_producer_in(&env, &mut p, &mut f), b_exp);
+    }
+
+    // may_hold_ref_in inspects only Fn::rtype, not Fn::args.
+    let mut rm = HoldsMemo::new();
+    assert!(!parsed(&env, "fn(&mut i64) -> i64").may_hold_ref_in(&env, &mut rm));
+    assert!(parsed(&env, "fn(i64) -> &mut i64").may_hold_ref_in(&env, &mut rm));
+}
