@@ -2518,6 +2518,13 @@ impl Solving {
             for upper in substituted_uppers.iter() {
                 self.constrain(env, &r, upper)?;
             }
+            // a read made nothing for the cells above it to take until it was
+            // given a type; one that refuses it says so when it is fixed itself
+            if fixed_from_bound && made_by_type(v) {
+                for w in v.cell_upper().iter().filter(|u| open(u).is_some()) {
+                    self.attempt(env, &r, w);
+                }
+            }
             for i in 0..use_count(v) {
                 let (u, met, made) = use_at(v, i);
                 if !met
@@ -2564,14 +2571,6 @@ impl Solving {
             }
         }
         again.iter().try_for_each(|w| self.fix_mode(env, w, shallow_handles))?;
-        // CR claude for claude: [bug/medium] A read that starts a loop is refused as an
-        // infinite type where a call in the loop holds a narrower value beside it: `let
-        // mut m = v; m <- fst(m, 1); let q: [i64, null] = m` over a read v, where
-        // annotating v with [i64, null] passes. The call's variable is fixed at what
-        // the argument gives while the read is still being fixed, and this then finds
-        // the two apart. `opt::or_default(v, m)` written back to m does the same. New
-        // since b30e3195f for `fst`; every build so far for `or_default`. probe:
-        // design/review-2026-12-26/repro/fix27-b-04-read-into-a-loop.gx (fix27-b-04)
         if self.fixing.is_empty() {
             let prev = std::mem::replace(&mut self.check_defaulted_labels, false);
             let res = std::mem::take(&mut self.cycles).into_iter().try_for_each(

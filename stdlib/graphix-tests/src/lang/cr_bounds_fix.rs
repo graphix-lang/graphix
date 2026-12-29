@@ -1263,3 +1263,42 @@ run!(
         r#"[["3", "3", "1.5"], [i64:3, i64:2, i64:3], [i64:3, i64:2, i64:3], i64:5, i64:6]"#
     )
 );
+
+// A read that starts a loop has the type asked of it all round the loop, beside
+// a value of a narrower type and wherever its statement stands.
+run!(
+    typed_read_that_starts_a_loop,
+    r#"{
+        let fst = |x: 'a, y: 'a| -> 'a x;
+        let v = str::parse("2")$;
+        let mut m = v;
+        m <- once(fst(m, 1));
+        let q: [i64, null] = m;
+        let w = str::parse("null")$;
+        let mut n = w;
+        n <- once(opt::or_default(w, n));
+        let r: [i64, null] = n;
+        let x = str::parse("null")$;
+        let mut k = x;
+        let mut l = never();
+        let s: [i64, null] = k;
+        l <- once(select true { true => k, false => 1 });
+        k <- once(fst(1, l));
+        (q, r, s)
+    }"#,
+    prints("[i64:2, null, null]")
+);
+
+// Nothing asks this one its type: what the loop holds beside it does not say.
+run!(
+    typed_read_that_starts_a_loop_asked_nothing_refused,
+    r#"{
+        let fst = |x: 'a, y: 'a| -> 'a x;
+        let v = str::parse("2")$;
+        let mut m = v;
+        m <- once(fst(m, 1));
+        m
+    }"#,
+    refused("must be known here");
+    FuseExpect::None
+);
